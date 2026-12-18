@@ -1,4 +1,4 @@
-"""`MerRequest[CafeEnv]` environment-bridge (`run_with_env`), bounded body reader, and rate limiter."""
+"""Unparameterized `MerRequest` environment-bridge (`run_with_env`), bounded body reader, and rate limiter."""
 
 from effect import Effect, EffectConstruction
 from effect.core.capture import UnsafeAuditedCapture, require_owned_capture
@@ -32,21 +32,21 @@ def run_with_env[
     F: def(var Cap, mut CafeEnv) thin -> Effect[
         MerResponse, MerError[CafeError], CafeEnv
     ],
-](req: MerRequest[CafeEnv], var cap: Cap) -> Effect[
+](req: MerRequest, var cap: Cap) -> Effect[
     MerResponse, MerError[CafeError], CafeEnv
 ]:
-    """Lift a `MerRequest[CafeEnv]` into an effectful step receiving `(cap^, mut env)`.
+    """Lift a `MerRequest` into an effectful step receiving `(cap^, mut env)`.
     """
     require_owned_capture[Cap]()
     var c: EffectConstruction[MerError[CafeError], CafeEnv]
     try:
-        c = req.effect_construction[CafeError]()
+        c = req.effect_construction[CafeError, CafeEnv]()
     except mem_err:
         _ = cap^
         return Effect[MerResponse, MerError[CafeError], CafeEnv].refused(
             mem_err^, on_mer_cafe_mem
         )
-    return req.succeed[NoneType, CafeError](
+    return req.succeed[NoneType, CafeError, CafeEnv](
         NoneType()
     ).flat_map_once_with_storage[Cap, MerResponse, _invoke_with_env[Cap, F]](
         c, cap^
@@ -54,12 +54,12 @@ def run_with_env[
 
 
 def read_cafe_body(
-    req: MerRequest[CafeEnv],
+    req: MerRequest,
     max_bytes: Int = CAFE_MAX_REQUEST_BODY_BYTES,
 ) -> Effect[EncodingBytes, MerError[CafeError], CafeEnv]:
     """Read HTTP request body bytes bounded by `max_bytes` via `MerRequest.read_body_bounded`.
     """
-    return req.read_body_bounded[CafeError](max_bytes)
+    return req.read_body_bounded[CafeError, CafeEnv](max_bytes)
 
 
 struct _RateLimitCap(Movable, UnsafeAuditedCapture):
@@ -114,7 +114,7 @@ def _apply_rate_limit(
 
 
 def enforce_cafe_rate_limit(
-    req: MerRequest[CafeEnv],
+    req: MerRequest,
     var key: String,
     var inner: Effect[MerResponse, MerError[CafeError], CafeEnv],
 ) -> Effect[MerResponse, MerError[CafeError], CafeEnv]:

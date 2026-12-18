@@ -1,6 +1,9 @@
-"""Shared `effect_sql` database setup, unified `_sqlx_migrations` catalog, and Cafe SQL Effects."""
+"""Shared `effect_sql` database setup, compile-time verified `CAFE_MIGRATIONS`/`CAFE_DB_SCHEMA`, and `MerDbSession` workflows."""
 
-from .bootstrap import migrate_and_seed_cafe_db_effect
+from .bootstrap import (
+    migrate_and_seed_cafe_db_effect,
+    seed_cafe_menu_only_effect,
+)
 from .models import (
     MenuItem,
     OrderCustomization,
@@ -11,10 +14,10 @@ from .models import (
     on_sql_mem,
 )
 from .order_tx import (
-    advance_barista_order,
-    cancel_customer_order,
-    collect_existing_order,
-    place_coffee_order,
+    advance_barista_order_in_session,
+    cancel_customer_order_in_session,
+    collect_existing_order_in_session,
+    place_coffee_order_in_session,
 )
 from .pricing import (
     EXTRA_SHOT_SURCHARGE_CENTS,
@@ -29,26 +32,53 @@ from .pricing import (
     validate_order_customization,
 )
 from .queries import (
+    MenuItemDecoder,
+    PickupOrderDecoder,
+    Q_DAILY_REVENUE_CTE,
+    build_count_open_barista_orders_stmt,
+    build_count_pickup_orders_stmt,
+    build_daily_revenue_cte_stmt,
+    build_featured_menu_item_stmt,
     build_find_menu_price_stmt,
     build_get_order_by_id_stmt,
     build_insert_full_order_stmt,
     build_insert_pickup_order_stmt,
+    build_last_insert_rowid_stmt,
     build_list_active_orders_stmt,
     build_list_menu_stmt,
     build_list_pickup_orders_stmt,
     build_update_order_status_stmt,
     count_open_barista_orders,
+    count_open_barista_orders_on_session,
     count_pickup_orders,
+    count_pickup_orders_on_session,
     decode_menu_items,
     decode_pickup_orders,
+    fail_sql_effect,
+    find_order_by_id_on_session,
+    list_active_order_rows_on_session,
     list_active_orders_for_barista,
+    list_active_orders_for_barista_decoded,
+    list_active_orders_on_session,
     list_menu_items,
+    list_menu_items_decoded,
+    list_menu_items_on_session,
+    list_menu_rows_on_session,
+    list_pickup_order_rows_on_session,
     list_pickup_orders_for_user,
+    list_pickup_orders_for_user_decoded,
+    list_pickup_orders_on_session,
     query_featured_menu_item,
+    query_featured_menu_item_on_session,
+    succeed_sql_effect,
 )
 from .schema import (
+    CAFE_DB_SCHEMA,
+    CAFE_MIGRATIONS,
+    CAFE_MIGRATION_JOURNAL,
     build_cafe_migration_steps,
+    build_cafe_verification_queries,
     build_seed_menu_batch,
     build_seed_menu_statements,
+    verify_cafe_sql_comptime,
 )
-from .tx_api import collect_pickup_order, create_pickup_order

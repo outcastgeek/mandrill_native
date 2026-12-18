@@ -1,17 +1,8 @@
-"""Authenticated Pickup Counter page view (`GET /{lang}/pickup`) with `authorize_once` + SQL orders & menu."""
+"""Authenticated Pickup Counter page view (`GET /{lang}/pickup`) loading SQL orders & menu."""
 
 from effect import Effect, EffectConstruction
 from effect.core.capture import UnsafeAuditedCapture
-from asgi import AsgiScope
 from effect_sql import SqlError, SqlRowSet
-from effect_server_identity import (
-    IdentityError,
-    PERM_OP_APPLICATION,
-    PERM_TARGET_APPLICATION,
-    PermissionGrant,
-    Uuid16,
-    read_scope_identity_grant,
-)
 from effect_html import frag, thread
 from effect_html.asgi import render_html_bytes
 from effect_server_web import read_scope_web_nonce
@@ -37,57 +28,17 @@ from ...env import CafeEnv
 from ...i18n import CafeI18n
 from ...pages import (
     CafeDocHead,
-    PICKUP_JS_SRC,
     cafe_document,
     pickup_header,
+    pickup_js_src,
     pickup_order_form,
     pickup_orders_card,
     standard_group,
 )
 from ...routes import CafeRouteCfg
 from ...schemas import encode_menu_catalog_json, encode_page_bootstrap_json
-from ..errors import (
-    CafeError,
-    mer_http_err,
-    on_id_mem,
-    on_mer_cafe_mem,
-    pickup_authz_err_to_mer,
-    sql_err_to_mer,
-)
+from ..errors import CafeError, mer_http_err, on_mer_cafe_mem, sql_err_to_mer
 from ..http import run_with_env
-
-
-struct _PickupReqCap(Movable, UnsafeAuditedCapture):
-    var scope_opt: Optional[AsgiScope]
-    var canon_lang: StaticString
-    var req_origin: String
-    var current_path: String
-
-    @staticmethod
-    def audit_capture():
-        pass
-
-    def __init__(
-        out self,
-        var scope_opt: Optional[AsgiScope],
-        canon_lang: StaticString,
-        var req_origin: String,
-        var current_path: String,
-    ):
-        self.scope_opt = scope_opt^
-        self.canon_lang = canon_lang
-        self.req_origin = req_origin^
-        self.current_path = current_path^
-
-    def into_parts(
-        deinit self,
-    ) -> Tuple[Optional[AsgiScope], StaticString, String, String]:
-        return (
-            self.scope_opt^,
-            self.canon_lang,
-            self.req_origin^,
-            self.current_path^,
-        )
 
 
 struct PickupUserCap(Movable, UnsafeAuditedCapture):
@@ -202,7 +153,7 @@ def _render_pickup_page_from_menu(
             title^,
             nonce^,
             bootstrap_json^,
-            PICKUP_JS_SRC,
+            pickup_js_src(),
             menu_json=menu_json^,
             origin=req_origin^,
             current_path=current_path.copy(),
@@ -269,7 +220,7 @@ def _after_pickup_orders(
     except sql_err:
         return Effect[MerResponse, MerError[CafeError], CafeEnv].fail_once[
             on_mer_cafe_mem
-        ](MerError[CafeError].domain(CafeError.from_sql(sql_err)), c.memory())
+        ](MerError[CafeError].from_sql(sql_err), c.memory())
     return (
         list_menu_items(env.sql_client(), sql_c)
         .map_error_with_storage[Int, MerError[CafeError], sql_err_to_mer](c, 0)
@@ -284,10 +235,9 @@ def _after_pickup_orders(
     )
 
 
-def _pickup_after_authz(
-    var cap: PickupUserCap, var perm: PermissionGrant, mut env: CafeEnv
+def _start_pickup_page(
+    var cap: PickupUserCap, mut env: CafeEnv
 ) -> Effect[MerResponse, MerError[CafeError], CafeEnv]:
-    _ = perm^
     var c: EffectConstruction[MerError[CafeError], CafeEnv]
     var sql_c: EffectConstruction[SqlError, CafeEnv]
     try:
@@ -310,71 +260,26 @@ def _pickup_after_authz(
     )
 
 
-def _start_pickup_page(
-    var cap: _PickupReqCap, mut env: CafeEnv
-) -> Effect[MerResponse, MerError[CafeError], CafeEnv]:
-    var scope_opt, canon_lang, req_origin, current_path = cap^.into_parts()
-    var c: EffectConstruction[MerError[CafeError], CafeEnv]
-    var id_c: EffectConstruction[IdentityError, CafeEnv]
-    try:
-        c = EffectConstruction[MerError[CafeError], CafeEnv](
-            env.memory().try_clone(), on_mer_cafe_mem
-        )
-        id_c = EffectConstruction[IdentityError, CafeEnv](
-            env.memory().try_clone(), on_id_mem
-        )
-    except err:
-        return Effect[MerResponse, MerError[CafeError], CafeEnv].refused(
-            err^, on_mer_cafe_mem
-        )
-    guard case .some(scope) = scope_opt else:
-        return Effect[MerResponse, MerError[CafeError], CafeEnv].fail_once[
-            on_mer_cafe_mem
-        ](mer_http_err(UInt16(401), "unauthorized"), c.memory())
-    var grant_opt = read_scope_identity_grant(scope)
-    if not grant_opt:
-        return Effect[MerResponse, MerError[CafeError], CafeEnv].fail_once[
-            on_mer_cafe_mem
-        ](mer_http_err(UInt16(401), "unauthorized"), c.memory())
-    var sg = grant_opt.take()
-    var actor = sg.borrow_self_grant(env.identity().raw_handle())
-    var authz_eff = env.identity().authorize_once_permission(
-        id_c,
-        actor,
-        String("orders.write"),
-        String("orders"),
-        PERM_TARGET_APPLICATION,
-        Uuid16.nil(),
-        PERM_OP_APPLICATION,
-    )
-    return authz_eff^.map_error_with_storage[
-        Int, MerError[CafeError], pickup_authz_err_to_mer
-    ](c, 0).flat_map_once_with_storage[
-        PickupUserCap, MerResponse, _pickup_after_authz
-    ](
-        c,
-        PickupUserCap(
-            sg.username.copy(), canon_lang, req_origin^, current_path^
-        ),
-    )
-
-
 def pickup_page_view(
-    mut req: MerRequest[CafeEnv],
+    mut req: MerRequest,
 ) -> Effect[MerResponse, MerError[CafeError], CafeEnv]:
-    """Bound `@mpkgs/mer` view for `GET /{lang}/pickup`."""
+    """Bound `@mpkgs/mer` view for `GET /{lang}/pickup` (permission `"orders.read"` enforced by `IdentitySecurityPolicy`)."""
     guard case .some(canon_lang) = validate_matchdict_locale[CafeI18n](
         req
     ) else:
-        return req.fail[MerResponse, CafeError](
+        return req.fail[MerResponse, CafeError, CafeEnv](
             mer_http_err(UInt16(404), "not_found")
+        )
+    guard case .some(var uname) = req.authenticated_userid() else:
+        return req.fail[MerResponse, CafeError, CafeEnv](
+            mer_http_err(UInt16(401), "unauthorized")
         )
     var req_root_path = String("")
     if case .some(sc) = req.scope():
         req_root_path = sc.root_path_string()
     var req_origin = resolve_url_origin(req.scheme(), req.host(), req_root_path)
     var current_path = req.path()
-    return run_with_env[_PickupReqCap, _start_pickup_page](
+    return run_with_env[PickupUserCap, _start_pickup_page](
         req,
-        _PickupReqCap(req.scope(), canon_lang, req_origin^, current_path^),
+        PickupUserCap(uname^, canon_lang, req_origin^, current_path^),
     )

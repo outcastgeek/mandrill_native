@@ -17,6 +17,8 @@ comptime _FR_THEME = (
     .add["fr", "nav_pickup", "Comptoir de retrait"]()
     .add["fr", "nav_stream", "SSR en continu"]()
     .add["fr", "nav_dashboard", "Tableau de bord"]()
+    .add["fr", "nav_admin_roles", "Rôles RBAC"]()
+    .add["fr", "nav_admin_accounts", "Comptes RBAC"]()
     .add["fr", "nav_health", "Santé"]()
     .add[
         "fr",
@@ -327,9 +329,8 @@ comptime _FR_PICKUP = (
         "fr",
         "pickup_header_desc",
         (
-            "Protégé par IdentityAsgiHook +"
-            " authorize_once_permission(orders.write) + SqlTransaction"
-            " linéaire vérifiée par CSRF."
+            "Protégé par Pyramid IdentitySecurityPolicy + Turso MVCC"
+            " mer_tm (BEGIN CONCURRENT) + mer_retry + vérification CSRF."
         ),
     ]()
     .add["fr", "pickup_stream_link", "SSR Suspense en continu ({path})"]()
@@ -574,6 +575,123 @@ comptime _FR_DASHBOARD = (
     ]()
 )
 
+comptime _FR_ADMIN = (
+    static_locale_bundle(CAFE_I18N)
+    .add["fr", "admin_roles_title", "Gestion des rôles RBAC"]()
+    .add["fr", "admin_roles_heading", "Rôles et revendications RBAC"]()
+    .add[
+        "fr",
+        "admin_roles_desc",
+        (
+            "Gérez les rôles et revendications en direct via la vérification"
+            " renforcée RecentSelfGrant, le verrouillage optimiste"
+            " ConcurrencyStamp et RoleGrant."
+        ),
+    ]()
+    .add["fr", "admin_badge", "Admin RBAC · {user}"]()
+    .add["fr", "admin_nav_accounts_btn", "Gérer les comptes"]()
+    .add["fr", "admin_nav_roles_btn", "Gérer les rôles"]()
+    .add["fr", "admin_roles_list_heading", "Rôles autorisés"]()
+    .add["fr", "admin_roles_empty", "Aucun rôle autorisé visible."]()
+    .add["fr", "admin_role_id_label", "ID du rôle"]()
+    .add["fr", "admin_role_stamp_label", "Jeton de concurrence"]()
+    .add[
+        "fr",
+        "admin_create_role_heading",
+        "Créer un rôle (Auth renforcée)",
+    ]()
+    .add[
+        "fr",
+        "admin_create_role_desc",
+        "POST {path} exige votre mot de passe pour émettre un RecentSelfGrant.",
+    ]()
+    .add["fr", "admin_field_role_name", "Nom du rôle"]()
+    .add["fr", "admin_placeholder_role_name", "ex. chef_equipe"]()
+    .add[
+        "fr",
+        "admin_field_stepup_password",
+        "Mot de passe administrateur (Vérification)",
+    ]()
+    .add[
+        "fr",
+        "admin_placeholder_stepup_password",
+        "Saisissez à nouveau votre mot de passe",
+    ]()
+    .add["fr", "admin_create_role_btn", "Créer le rôle"]()
+    .add[
+        "fr",
+        "admin_rename_role_heading",
+        "Renommer un rôle (Vérification + Jeton)",
+    ]()
+    .add[
+        "fr",
+        "admin_rename_role_desc",
+        "POST {path} vérifie ConcurrencyStamp et RecentSelfGrant avant renommage.",
+    ]()
+    .add["fr", "admin_field_role_id", "UUID du rôle"]()
+    .add["fr", "admin_field_new_role_name", "Nouveau nom du rôle"]()
+    .add["fr", "admin_field_concurrency_stamp", "Jeton de concurrence"]()
+    .add["fr", "admin_rename_role_btn", "Renommer le rôle"]()
+    .add[
+        "fr",
+        "admin_delete_role_heading",
+        "Supprimer un rôle (Vérification + Jeton)",
+    ]()
+    .add[
+        "fr",
+        "admin_delete_role_desc",
+        "POST {path} vérifie RecentSelfGrant et ConcurrencyStamp avant suppression.",
+    ]()
+    .add["fr", "admin_delete_role_btn", "Supprimer le rôle"]()
+    .add[
+        "fr",
+        "admin_role_claims_heading",
+        "Revendications de permission du rôle",
+    ]()
+    .add[
+        "fr",
+        "admin_role_claims_desc",
+        "Ajoutez ou retirez des revendications via POST {add_path} ou POST {remove_path}.",
+    ]()
+    .add["fr", "admin_field_claim_type", "Type de revendication"]()
+    .add["fr", "admin_field_claim_value", "Valeur de revendication"]()
+    .add["fr", "admin_add_claim_btn", "Ajouter la revendication"]()
+    .add["fr", "admin_remove_claim_btn", "Retirer la revendication"]()
+    .add["fr", "admin_accounts_title", "Gestion des comptes RBAC"]()
+    .add["fr", "admin_accounts_heading", "Comptes et droits RBAC"]()
+    .add[
+        "fr",
+        "admin_accounts_desc",
+        (
+            "Inspectez les comptes autorisés et gérez les attributions de"
+            " rôles et revendications utilisateur via PermissionGrant."
+        ),
+    ]()
+    .add["fr", "admin_accounts_list_heading", "Comptes autorisés"]()
+    .add["fr", "admin_accounts_empty", "Aucun compte autorisé visible."]()
+    .add["fr", "admin_account_locked_badge", "Verrouillé"]()
+    .add["fr", "admin_account_active_badge", "Actif"]()
+    .add[
+        "fr",
+        "admin_account_roles_heading",
+        "Attribuer ou révoquer un rôle utilisateur",
+    ]()
+    .add[
+        "fr",
+        "admin_account_roles_desc",
+        "Mettez à jour les rôles via POST {assign_path} ou POST {revoke_path}.",
+    ]()
+    .add["fr", "admin_field_user_id", "UUID du compte"]()
+    .add["fr", "admin_assign_role_btn", "Attribuer le rôle"]()
+    .add["fr", "admin_revoke_role_btn", "Révoquer le rôle"]()
+    .add["fr", "admin_account_claims_heading", "Revendications directes du compte"]()
+    .add[
+        "fr",
+        "admin_account_claims_desc",
+        "Ajoutez ou retirez des revendications de compte via POST {add_path} ou POST {remove_path}.",
+    ]()
+)
+
 comptime FR_BUNDLE = (
     static_locale_bundle(CAFE_I18N)
     .include(_FR_THEME)
@@ -582,4 +700,5 @@ comptime FR_BUNDLE = (
     .include(_FR_AUTH)
     .include(_FR_PICKUP)
     .include(_FR_DASHBOARD)
+    .include(_FR_ADMIN)
 )

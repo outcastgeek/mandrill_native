@@ -1,40 +1,112 @@
-"""Reusable Cafe SQL statement builders, Effect queries, and row decoders."""
+"""Comptime Turso-verified Cafe SQL statement builders, `RowDecoder`s, and `SqlClient`/`MerDbSession` queries."""
 
 from effect import Effect, EffectConstruction, HasMemory
 from effect_sql import (
+    BorrowedSqlRow,
+    CellCodec,
     OneShotStatement,
+    RowDecoder,
     SqlClient,
     SqlError,
-    SqlParamValue,
     SqlRowSet,
-    StatementBuilder,
-    StaticCol,
-    StaticInsert,
+    StaticChoices,
 )
+from mer import MerDbSession
 from .models import MenuItem, OrderCustomization, PickupOrder, on_sql_mem
+from .schema import (
+    Q_COUNT_OPEN_BARISTA_ORDERS,
+    Q_COUNT_PICKUP_ORDERS,
+    Q_DAILY_REVENUE_CTE,
+    Q_LAST_INSERT_ROWID,
+    Q_LIST_ACTIVE_ORDERS,
+    SCHEMA_Q_FEATURED_MENU_ITEM,
+    SCHEMA_Q_FIND_MENU_PRICE,
+    SCHEMA_Q_GET_ORDER_BY_ID,
+    SCHEMA_Q_INSERT_FULL_ORDER,
+    SCHEMA_Q_LIST_MENU,
+    SCHEMA_Q_LIST_PICKUP_ORDERS,
+    SCHEMA_Q_UPDATE_ORDER_STATUS,
+)
 
-comptime INSERT_PICKUP_ORDER = StaticInsert[
-    "cafe_pickup_orders",
-    Tuple[
-        StaticCol["username"], StaticCol["item_slug"], StaticCol["status"], StaticCol["note"],
-        StaticCol["size"], StaticCol["temperature"], StaticCol["milk"], StaticCol["extra_shot"],
-        StaticCol["quantity"], StaticCol["unit_price_cents"], StaticCol["total_price_cents"],
-    ],
-]
 
-comptime _SELECT_ORDER_COLS: StaticString = (
-    "SELECT id, username, item_slug, status, note, size, temperature, milk,"
-    " extra_shot, quantity, unit_price_cents, total_price_cents FROM cafe_pickup_orders "
-)
-comptime _LIST_MENU_SQL: StaticString = (
-    "SELECT id, slug, name_en, name_fr, description_en, description_fr, price_cents"
-    " FROM cafe_menu_items ORDER BY id ASC"
-)
-comptime _LIST_ACTIVE_SQL: StaticString = (
-    "SELECT id, username, item_slug, status, note, size, temperature, milk,"
-    " extra_shot, quantity, unit_price_cents, total_price_cents FROM cafe_pickup_orders"
-    " WHERE status IN ('placed', 'preparing', 'ready') ORDER BY id ASC"
-)
+# ---------------------------------------------------------------------------
+# 1. Typed `RowDecoder` Implementations over `effect_sql.CellCodec`
+# ---------------------------------------------------------------------------
+
+
+struct MenuItemDecoder(RowDecoder):
+    """Validated zero-copy `RowDecoder` for `cafe_menu_items` rows."""
+
+    comptime Output = MenuItem
+
+    @staticmethod
+    def decode[o: ImmOrigin](row: BorrowedSqlRow[o]) raises SqlError -> MenuItem:
+        return MenuItem(
+            CellCodec.i64_positive(row, "id"),
+            CellCodec.non_empty_text(row, "slug"),
+            CellCodec.non_empty_text(row, "name_en"),
+            CellCodec.non_empty_text(row, "name_fr"),
+            CellCodec.text(row, "description_en"),
+            CellCodec.text(row, "description_fr"),
+            CellCodec.i64_non_negative(row, "price_cents"),
+        )
+
+
+struct PickupOrderDecoder(RowDecoder):
+    """Validated zero-copy `RowDecoder` for `cafe_pickup_orders` rows."""
+
+    comptime Output = PickupOrder
+
+    @staticmethod
+    def decode[
+        o: ImmOrigin
+    ](row: BorrowedSqlRow[o]) raises SqlError -> PickupOrder:
+        return PickupOrder(
+            CellCodec.i64_positive(row, "id"),
+            CellCodec.non_empty_text(row, "username"),
+            CellCodec.non_empty_text(row, "item_slug"),
+            CellCodec.choice_text(
+                row,
+                "status",
+                StaticChoices[
+                    "placed", "preparing", "ready", "collected", "cancelled"
+                ](),
+            ),
+            CellCodec.text(row, "note"),
+            CellCodec.text(row, "size"),
+            CellCodec.text(row, "temperature"),
+            CellCodec.text(row, "milk"),
+            CellCodec.bool_strict(row, "extra_shot"),
+            CellCodec.i64_positive(row, "quantity"),
+            CellCodec.i64_non_negative(row, "unit_price_cents"),
+            CellCodec.i64_non_negative(row, "total_price_cents"),
+        )
+
+
+def decode_menu_items(rows: SqlRowSet) raises SqlError -> List[MenuItem]:
+    """Decode all rows in `rows` via `MenuItemDecoder` (`CellCodec`)."""
+    return rows.decode_all[MenuItemDecoder]()
+
+
+def decode_pickup_orders(rows: SqlRowSet) raises SqlError -> List[PickupOrder]:
+    """Decode all rows in `rows` via `PickupOrderDecoder` (`CellCodec`)."""
+    return rows.decode_all[PickupOrderDecoder]()
+
+
+# ---------------------------------------------------------------------------
+# 2. Regional `Effect[A, SqlError, R]` Value/Error Lifts
+# ---------------------------------------------------------------------------
+
+
+def succeed_sql_effect[A: Movable & Deinitable, R: HasMemory & Deinitable](
+    sql_c: EffectConstruction[SqlError, R], var value: A
+) -> Effect[A, SqlError, R]:
+    """Lift a synchronous value into a regional `Effect[A, SqlError, R]`."""
+    try:
+        var mem = sql_c.memory().try_clone()
+        return Effect[A, SqlError, R].succeed_once[on_sql_mem](value^, mem)
+    except mem_err:
+        return Effect[A, SqlError, R].refused(mem_err^, on_sql_mem)
 
 
 def fail_sql_effect[A: Movable & Deinitable, R: HasMemory & Deinitable](
@@ -48,148 +120,312 @@ def fail_sql_effect[A: Movable & Deinitable, R: HasMemory & Deinitable](
         return Effect[A, SqlError, R].refused(mem_err^, on_sql_mem)
 
 
-def build_list_menu_stmt() raises SqlError -> OneShotStatement:
-    return OneShotStatement.static_sql(_LIST_MENU_SQL)
+# ---------------------------------------------------------------------------
+# 3. Infallible Comptime-Verified Statement Builders (`SCHEMA_Q_*` / `Q_*`)
+# ---------------------------------------------------------------------------
 
 
-def build_find_menu_price_stmt(slug: String) raises SqlError -> OneShotStatement:
-    var sb = StatementBuilder()
-    sb.text("SELECT price_cents FROM cafe_menu_items WHERE slug = ")
-    sb.param_text(slug.copy())
-    sb.text(" LIMIT 1")
-    return sb^.finish()
+def build_list_menu_stmt() -> OneShotStatement:
+    return SCHEMA_Q_LIST_MENU.bind()
 
 
-def build_list_pickup_orders_stmt(username: String) raises SqlError -> OneShotStatement:
-    var sb = StatementBuilder()
-    sb.text(_SELECT_ORDER_COLS)
-    sb.text("WHERE username = ")
-    sb.param_text(username.copy())
-    sb.text(" ORDER BY id DESC")
-    return sb^.finish()
+def build_find_menu_price_stmt(slug: String) -> OneShotStatement:
+    return SCHEMA_Q_FIND_MENU_PRICE.bind(slug)
 
 
-def build_list_active_orders_stmt() raises SqlError -> OneShotStatement:
-    return OneShotStatement.static_sql(_LIST_ACTIVE_SQL)
+def build_list_pickup_orders_stmt(username: String) -> OneShotStatement:
+    return SCHEMA_Q_LIST_PICKUP_ORDERS.bind(username)
 
 
-def build_get_order_by_id_stmt(order_id: Int64) raises SqlError -> OneShotStatement:
-    var sb = StatementBuilder()
-    sb.text(_SELECT_ORDER_COLS)
-    sb.text("WHERE id = ")
-    sb.param_i64(order_id)
-    sb.text(" LIMIT 1")
-    return sb^.finish()
+def build_list_active_orders_stmt() -> OneShotStatement:
+    return Q_LIST_ACTIVE_ORDERS.bind()
 
 
-def build_update_order_status_stmt(order_id: Int64, new_status: String) raises SqlError -> OneShotStatement:
-    var sb = StatementBuilder()
-    sb.text("UPDATE cafe_pickup_orders SET status = ")
-    sb.param_text(new_status.copy())
-    sb.text(" WHERE id = ")
-    sb.param_i64(order_id)
-    return sb^.finish()
+def build_get_order_by_id_stmt(order_id: Int64) -> OneShotStatement:
+    return SCHEMA_Q_GET_ORDER_BY_ID.bind(order_id)
+
+
+def build_update_order_status_stmt(
+    order_id: Int64, new_status: String
+) -> OneShotStatement:
+    return SCHEMA_Q_UPDATE_ORDER_STATUS.bind(new_status, order_id)
 
 
 def build_insert_full_order_stmt(
-    username: String, item_slug: String, status: String, custom: OrderCustomization, unit_price_cents: Int64, total_price_cents: Int64
-) raises SqlError -> OneShotStatement:
-    var params = List[SqlParamValue](capacity=11)
-    params.append(SqlParamValue.text(username.copy()))
-    params.append(SqlParamValue.text(item_slug.copy()))
-    params.append(SqlParamValue.text(status.copy()))
-    params.append(SqlParamValue.text(custom.note.copy()))
-    params.append(SqlParamValue.text(custom.size.copy()))
-    params.append(SqlParamValue.text(custom.temperature.copy()))
-    params.append(SqlParamValue.text(custom.milk.copy()))
-    params.append(SqlParamValue.int64(Int64(1) if custom.extra_shot else Int64(0)))
-    params.append(SqlParamValue.int64(custom.quantity))
-    params.append(SqlParamValue.int64(unit_price_cents))
-    params.append(SqlParamValue.int64(total_price_cents))
-    return INSERT_PICKUP_ORDER().build(params^)
+    username: String,
+    item_slug: String,
+    status: String,
+    custom: OrderCustomization,
+    unit_price_cents: Int64,
+    total_price_cents: Int64,
+) -> OneShotStatement:
+    return SCHEMA_Q_INSERT_FULL_ORDER.bind(
+        username,
+        item_slug,
+        status,
+        custom.note,
+        custom.size,
+        custom.temperature,
+        custom.milk,
+        custom.extra_shot,
+        custom.quantity,
+        unit_price_cents,
+        total_price_cents,
+    )
 
 
-def build_insert_pickup_order_stmt(username: String, item_slug: String, status: String, note: String) raises SqlError -> OneShotStatement:
-    return build_insert_full_order_stmt(username, item_slug, status, OrderCustomization.standard(note.copy()), Int64(0), Int64(0))
+def build_insert_pickup_order_stmt(
+    username: String, item_slug: String, status: String, note: String
+) -> OneShotStatement:
+    return build_insert_full_order_stmt(
+        username,
+        item_slug,
+        status,
+        OrderCustomization.standard(note.copy()),
+        Int64(0),
+        Int64(0),
+    )
 
 
-def _query_static_rows[R: HasMemory & Deinitable](
-    sql_client: SqlClient, sql_c: EffectConstruction[SqlError, R], sql: StaticString
+def build_count_pickup_orders_stmt() -> OneShotStatement:
+    return Q_COUNT_PICKUP_ORDERS.bind()
+
+
+def build_count_open_barista_orders_stmt() -> OneShotStatement:
+    return Q_COUNT_OPEN_BARISTA_ORDERS.bind()
+
+
+def build_featured_menu_item_stmt() -> OneShotStatement:
+    return SCHEMA_Q_FEATURED_MENU_ITEM.bind()
+
+
+def build_last_insert_rowid_stmt() -> OneShotStatement:
+    return Q_LAST_INSERT_ROWID.bind()
+
+
+def build_daily_revenue_cte_stmt() -> OneShotStatement:
+    """Bind the compile-time Turso-verified daily revenue CTE (`Q_DAILY_REVENUE_CTE`)."""
+    return Q_DAILY_REVENUE_CTE.bind()
+
+
+# ---------------------------------------------------------------------------
+# 4. `SqlClient` Query Effects (Background Cache Loaders, SSE/WS, Startup)
+# ---------------------------------------------------------------------------
+
+
+def list_menu_items[
+    R: HasMemory & Deinitable
+](
+    sql_client: SqlClient, sql_c: EffectConstruction[SqlError, R]
 ) -> Effect[SqlRowSet, SqlError, R]:
-    try:
-        return sql_client.query_rows(sql_c, OneShotStatement.static_sql(sql))
-    except err:
-        return fail_sql_effect[SqlRowSet, R](sql_c, err)
-
-
-def _scalar_static_i64[R: HasMemory & Deinitable](
-    sql_client: SqlClient, sql_c: EffectConstruction[SqlError, R], sql: StaticString
-) -> Effect[Int64, SqlError, R]:
-    try:
-        return sql_client.scalar_i64(sql_c, OneShotStatement.static_sql(sql))
-    except err:
-        return fail_sql_effect[Int64, R](sql_c, err)
-
-
-def list_menu_items[R: HasMemory & Deinitable](sql_client: SqlClient, sql_c: EffectConstruction[SqlError, R]) -> Effect[SqlRowSet, SqlError, R]:
     """Return a lazy `Effect` querying all cafe menu items from `cafe_menu_items`."""
-    return _query_static_rows(sql_client, sql_c, _LIST_MENU_SQL)
+    return sql_client.query_rows(sql_c, build_list_menu_stmt())
 
 
-def list_pickup_orders_for_user[R: HasMemory & Deinitable](
-    sql_client: SqlClient, sql_c: EffectConstruction[SqlError, R], username: String
+def list_menu_items_decoded[
+    R: HasMemory & Deinitable
+](
+    sql_client: SqlClient, sql_c: EffectConstruction[SqlError, R]
+) -> Effect[List[MenuItem], SqlError, R]:
+    """Return a lazy `Effect` querying and decoding all cafe menu items."""
+    return sql_client.query_decoded[MenuItemDecoder, R](
+        sql_c, build_list_menu_stmt()
+    )
+
+
+def list_pickup_orders_for_user[
+    R: HasMemory & Deinitable
+](
+    sql_client: SqlClient,
+    sql_c: EffectConstruction[SqlError, R],
+    username: String,
 ) -> Effect[SqlRowSet, SqlError, R]:
     """Return a lazy `Effect` querying persisted orders for `username`."""
-    try:
-        return sql_client.query_rows(sql_c, build_list_pickup_orders_stmt(username))
-    except err:
-        return fail_sql_effect[SqlRowSet, R](sql_c, err)
+    return sql_client.query_rows(sql_c, build_list_pickup_orders_stmt(username))
 
 
-def list_active_orders_for_barista[R: HasMemory & Deinitable](sql_client: SqlClient, sql_c: EffectConstruction[SqlError, R]) -> Effect[SqlRowSet, SqlError, R]:
+def list_pickup_orders_for_user_decoded[
+    R: HasMemory & Deinitable
+](
+    sql_client: SqlClient,
+    sql_c: EffectConstruction[SqlError, R],
+    username: String,
+) -> Effect[List[PickupOrder], SqlError, R]:
+    """Return a lazy `Effect` querying and decoding persisted orders for `username`."""
+    return sql_client.query_decoded[PickupOrderDecoder, R](
+        sql_c, build_list_pickup_orders_stmt(username)
+    )
+
+
+def list_active_orders_for_barista[
+    R: HasMemory & Deinitable
+](
+    sql_client: SqlClient, sql_c: EffectConstruction[SqlError, R]
+) -> Effect[SqlRowSet, SqlError, R]:
     """Return a lazy `Effect` querying open barista queue orders (`placed`/`preparing`/`ready`)."""
-    return _query_static_rows(sql_client, sql_c, _LIST_ACTIVE_SQL)
+    return sql_client.query_rows(sql_c, build_list_active_orders_stmt())
 
 
-def count_pickup_orders[R: HasMemory & Deinitable](sql_client: SqlClient, sql_c: EffectConstruction[SqlError, R]) -> Effect[Int64, SqlError, R]:
+def list_active_orders_for_barista_decoded[
+    R: HasMemory & Deinitable
+](
+    sql_client: SqlClient, sql_c: EffectConstruction[SqlError, R]
+) -> Effect[List[PickupOrder], SqlError, R]:
+    """Return a lazy `Effect` querying and decoding open barista queue orders."""
+    return sql_client.query_decoded[PickupOrderDecoder, R](
+        sql_c, build_list_active_orders_stmt()
+    )
+
+
+def count_pickup_orders[
+    R: HasMemory & Deinitable
+](
+    sql_client: SqlClient, sql_c: EffectConstruction[SqlError, R]
+) -> Effect[Int64, SqlError, R]:
     """Return a lazy `Effect` counting persisted orders in `cafe_pickup_orders`."""
-    return _scalar_static_i64(sql_client, sql_c, "SELECT COUNT(*) FROM cafe_pickup_orders")
+    return sql_client.scalar_i64(sql_c, build_count_pickup_orders_stmt())
 
 
-def count_open_barista_orders[R: HasMemory & Deinitable](sql_client: SqlClient, sql_c: EffectConstruction[SqlError, R]) -> Effect[Int64, SqlError, R]:
+def count_open_barista_orders[
+    R: HasMemory & Deinitable
+](
+    sql_client: SqlClient, sql_c: EffectConstruction[SqlError, R]
+) -> Effect[Int64, SqlError, R]:
     """Return a lazy `Effect` counting active orders waiting on the barista bar."""
-    return _scalar_static_i64(
-        sql_client, sql_c, "SELECT COUNT(*) FROM cafe_pickup_orders WHERE status IN ('placed', 'preparing', 'ready')"
-    )
+    return sql_client.scalar_i64(sql_c, build_count_open_barista_orders_stmt())
 
 
-def query_featured_menu_item[R: HasMemory & Deinitable](sql_client: SqlClient, sql_c: EffectConstruction[SqlError, R]) -> Effect[SqlRowSet, SqlError, R]:
+def query_featured_menu_item[
+    R: HasMemory & Deinitable
+](
+    sql_client: SqlClient, sql_c: EffectConstruction[SqlError, R]
+) -> Effect[SqlRowSet, SqlError, R]:
     """Return a lazy `Effect` loading the featured signature drink for `ReadThrough` cache."""
-    return _query_static_rows(
-        sql_client, sql_c, "SELECT name_en, name_fr FROM cafe_menu_items ORDER BY price_cents DESC LIMIT 1"
+    return sql_client.query_rows(sql_c, build_featured_menu_item_stmt())
+
+
+def query_daily_revenue[
+    R: HasMemory & Deinitable
+](
+    sql_client: SqlClient, sql_c: EffectConstruction[SqlError, R]
+) -> Effect[SqlRowSet, SqlError, R]:
+    """Return a lazy `Effect` executing the comptime-verified daily revenue CTE."""
+    return sql_client.query_rows(sql_c, build_daily_revenue_cte_stmt())
+
+
+# ---------------------------------------------------------------------------
+# 5. Pyramid `MerDbSession` Query Effects (Managed by `mer_tm` + `mer_retry`)
+# ---------------------------------------------------------------------------
+
+
+def list_menu_items_on_session[
+    R: HasMemory & Deinitable
+](
+    dbsession: MerDbSession, sql_c: EffectConstruction[SqlError, R]
+) -> Effect[List[MenuItem], SqlError, R]:
+    """Query and decode all cafe menu items inside the active `mer_tm` transaction."""
+    return dbsession.query_decoded[MenuItemDecoder, R](
+        sql_c, build_list_menu_stmt()
     )
 
 
-def decode_menu_items(rows: SqlRowSet) raises SqlError -> List[MenuItem]:
-    var n = rows.len()
-    var out = List[MenuItem](capacity=n)
-    for i in range(n):
-        var r = rows.row(i)
-        out.append(MenuItem(
-            r.get_i64(0), String(r.get_text(1)), String(r.get_text(2)),
-            String(r.get_text(3)), String(r.get_text(4)), String(r.get_text(5)), r.get_i64(6),
-        ))
-    return out^
+def list_menu_rows_on_session[
+    R: HasMemory & Deinitable
+](
+    dbsession: MerDbSession, sql_c: EffectConstruction[SqlError, R]
+) -> Effect[SqlRowSet, SqlError, R]:
+    """Query raw `cafe_menu_items` rows inside the active `mer_tm` transaction."""
+    return dbsession.query_rows(sql_c, build_list_menu_stmt())
 
 
-def decode_pickup_orders(rows: SqlRowSet) raises SqlError -> List[PickupOrder]:
-    var n = rows.len()
-    var out = List[PickupOrder](capacity=n)
-    for i in range(n):
-        var r = rows.row(i)
-        out.append(PickupOrder(
-            r.get_i64(0), String(r.get_text(1)), String(r.get_text(2)), String(r.get_text(3)),
-            String(r.get_text(4)), String(r.get_text(5)), String(r.get_text(6)), String(r.get_text(7)),
-            r.get_i64(8) != Int64(0), r.get_i64(9), r.get_i64(10), r.get_i64(11),
-        ))
-    return out^
+def list_pickup_orders_on_session[
+    R: HasMemory & Deinitable
+](
+    dbsession: MerDbSession,
+    sql_c: EffectConstruction[SqlError, R],
+    username: String,
+) -> Effect[List[PickupOrder], SqlError, R]:
+    """Query and decode persisted orders for `username` inside the active `mer_tm` transaction."""
+    return dbsession.query_decoded[PickupOrderDecoder, R](
+        sql_c, build_list_pickup_orders_stmt(username)
+    )
+
+
+def list_pickup_order_rows_on_session[
+    R: HasMemory & Deinitable
+](
+    dbsession: MerDbSession,
+    sql_c: EffectConstruction[SqlError, R],
+    username: String,
+) -> Effect[SqlRowSet, SqlError, R]:
+    """Query raw persisted orders for `username` inside the active `mer_tm` transaction."""
+    return dbsession.query_rows(sql_c, build_list_pickup_orders_stmt(username))
+
+
+def list_active_orders_on_session[
+    R: HasMemory & Deinitable
+](
+    dbsession: MerDbSession, sql_c: EffectConstruction[SqlError, R]
+) -> Effect[List[PickupOrder], SqlError, R]:
+    """Query and decode open barista orders inside the active `mer_tm` transaction."""
+    return dbsession.query_decoded[PickupOrderDecoder, R](
+        sql_c, build_list_active_orders_stmt()
+    )
+
+
+def list_active_order_rows_on_session[
+    R: HasMemory & Deinitable
+](
+    dbsession: MerDbSession, sql_c: EffectConstruction[SqlError, R]
+) -> Effect[SqlRowSet, SqlError, R]:
+    """Query raw open barista orders inside the active `mer_tm` transaction."""
+    return dbsession.query_rows(sql_c, build_list_active_orders_stmt())
+
+
+def find_order_by_id_on_session[
+    R: HasMemory & Deinitable
+](
+    dbsession: MerDbSession,
+    sql_c: EffectConstruction[SqlError, R],
+    order_id: Int64,
+) -> Effect[Optional[PickupOrder], SqlError, R]:
+    """Load and decode a single order by primary key inside the active `mer_tm` transaction."""
+    return dbsession.first_decoded[PickupOrderDecoder, R](
+        sql_c, build_get_order_by_id_stmt(order_id)
+    )
+
+
+def count_pickup_orders_on_session[
+    R: HasMemory & Deinitable
+](
+    dbsession: MerDbSession, sql_c: EffectConstruction[SqlError, R]
+) -> Effect[Int64, SqlError, R]:
+    """Count all persisted orders inside the active `mer_tm` transaction."""
+    return dbsession.scalar_i64(sql_c, build_count_pickup_orders_stmt())
+
+
+def count_open_barista_orders_on_session[
+    R: HasMemory & Deinitable
+](
+    dbsession: MerDbSession, sql_c: EffectConstruction[SqlError, R]
+) -> Effect[Int64, SqlError, R]:
+    """Count open barista orders inside the active `mer_tm` transaction."""
+    return dbsession.scalar_i64(sql_c, build_count_open_barista_orders_stmt())
+
+
+def query_featured_menu_item_on_session[
+    R: HasMemory & Deinitable
+](
+    dbsession: MerDbSession, sql_c: EffectConstruction[SqlError, R]
+) -> Effect[SqlRowSet, SqlError, R]:
+    """Load the featured signature drink inside the active `mer_tm` transaction."""
+    return dbsession.query_rows(sql_c, build_featured_menu_item_stmt())
+
+
+def query_daily_revenue_on_session[
+    R: HasMemory & Deinitable
+](
+    dbsession: MerDbSession, sql_c: EffectConstruction[SqlError, R]
+) -> Effect[SqlRowSet, SqlError, R]:
+    """Execute the comptime-verified daily revenue CTE inside the active `mer_tm` transaction."""
+    return dbsession.query_rows(sql_c, build_daily_revenue_cte_stmt())

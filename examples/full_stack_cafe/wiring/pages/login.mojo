@@ -20,9 +20,9 @@ from ...budget import CAFE_MAX_REQUEST_BODY_BYTES
 from ...env import CafeEnv
 from ...i18n import CafeI18n
 from ...pages import (
-    AUTH_JS_SRC,
     AuthPageView,
     CafeDocHead,
+    auth_js_src,
     cafe_document,
     standard_group,
 )
@@ -82,7 +82,7 @@ def _render_login_page(
             title^,
             nonce^,
             bootstrap_json^,
-            AUTH_JS_SRC,
+            auth_js_src(),
             origin=req_origin^,
             current_path=req_path.copy(),
         )
@@ -120,12 +120,12 @@ def _render_login_page(
 
 
 def login_page_view(
-    mut req: MerRequest[CafeEnv],
+    mut req: MerRequest,
 ) -> Effect[MerResponse, MerError[CafeError], CafeEnv]:
     """Bound `@mpkgs/mer` view for `GET /{lang}/login`."""
     var lang_opt = validate_matchdict_locale[CafeI18n](req)
     guard case .some(canonical_lang) = lang_opt else:
-        return req.http_error[MerResponse, CafeError](
+        return req.http_error[MerResponse, CafeError, CafeEnv](
             HttpError.not_found(String("Unsupported locale"))
         )
     var req_origin = request_origin(req)

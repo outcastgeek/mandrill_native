@@ -1,7 +1,7 @@
 """Re-exported `CafeError`, monotonic clock readers, and `MerError[CafeError]` mappers."""
 
 from effect import MemoryError
-from asgi import AsgiError, HTTP_DONE, HttpResponseHandle, TokioSleepingClock
+from asgi import AsgiError, HttpPhase, HttpResponseHandle, TokioSleepingClock
 from effect_sql import SqlError
 from effect_server_identity import IdentityError
 from effect_html import HtmlError
@@ -60,12 +60,12 @@ def html_err_to_mer(var err: HtmlError) -> MerError[CafeError]:
 
 def sql_err_to_mer(cap: Int, var err: SqlError) -> MerError[CafeError]:
     _ = cap
-    return MerError[CafeError].domain(CafeError.from_sql(err))
+    return MerError[CafeError].from_sql(err)
 
 
 def id_err_to_mer(cap: Int, var err: IdentityError) -> MerError[CafeError]:
     _ = cap
-    return MerError[CafeError].domain(CafeError.from_identity(err))
+    return MerError[CafeError].from_identity(err)
 
 
 def login_id_err_to_mer(
@@ -89,16 +89,7 @@ def register_id_err_to_mer(
         return mer_http_err(UInt16(400), "registration_rejected")
     if err.code == IdentityError.RecordConflict:
         return mer_http_err(UInt16(409), "account_exists")
-    return MerError[CafeError].domain(CafeError.from_identity(err))
-
-
-def pickup_authz_err_to_mer(
-    cap: Int, var err: IdentityError
-) -> MerError[CafeError]:
-    _ = cap
-    if err.is_forbidden() or err.http_status == UInt16(403):
-        return mer_http_err(UInt16(403), "orders_write_forbidden")
-    return MerError[CafeError].domain(CafeError.from_identity(err))
+    return MerError[CafeError].from_identity(err)
 
 
 def web_err_to_mer(var err: WebError) -> MerError[CafeError]:
@@ -119,9 +110,9 @@ def on_mer_rate_denied(dec: RateLimitDecision) -> MerError[CafeError]:
 
 
 def drop_http_done_committed(
-    cap: Int, var done: HttpResponseHandle[HTTP_DONE, False, True]
+    cap: Int, var done: HttpResponseHandle[HttpPhase.complete, False, True]
 ) -> MerResponse:
-    """Retire a completed linear `HttpResponseHandle[HTTP_DONE]` as `already_committed`.
+    """Retire a completed linear `HttpResponseHandle[HttpPhase.complete]` as `already_committed`.
     """
     _ = cap
     _ = done^

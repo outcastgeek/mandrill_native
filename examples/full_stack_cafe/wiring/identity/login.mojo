@@ -1,4 +1,4 @@
-"""Password login view (`POST /identity/login`) with `RateLimiter` and regional `SecretBytes` decoding."""
+"""Password login view (`POST /identity/login`) with `RateLimiter`, regional `SecretBytes`, and Pyramid `remember`."""
 
 from effect import Effect, EffectConstruction, RegionAllocator
 from effect.encoding.owned import EncodingBytes
@@ -20,9 +20,8 @@ from ..http import (
     enforce_cafe_rate_limit,
     parse_body_media_type,
     read_cafe_body,
-    scope_header_or_empty,
 )
-from .login_cookies import LoginCap, login_after_password
+from .login_cookies import login_after_password
 
 
 def _handle_login_body(
@@ -41,10 +40,6 @@ def _handle_login_body(
         return Effect[MerResponse, MerError[CafeError], CafeEnv].refused(
             err^, on_mer_cafe_mem
         )
-    guard case .some(conn) = env.asgi_connection() else:
-        return Effect[MerResponse, MerError[CafeError], CafeEnv].succeed_once[
-            on_mer_cafe_mem
-        ](MerResponse.empty(UInt16(200)), c.memory())
     var ctrl_alloc: RegionAllocator
     try:
         ctrl_alloc = RegionAllocator(env.control_memory())
@@ -73,9 +68,6 @@ def _handle_login_body(
             mer_http_err(UInt16(400), "username_and_password_required"),
             c.memory(),
         )
-    var scope = conn.scope()
-    var origin = scope_header_or_empty(scope, "origin")
-    var sfs = scope_header_or_empty(scope, "sec-fetch-site")
     var login_eff = env.identity().login(
         id_c,
         username.copy(),
@@ -86,28 +78,28 @@ def _handle_login_body(
     return login_eff^.map_error_with_storage[
         Int, MerError[CafeError], login_id_err_to_mer
     ](c, 0).flat_map_once_with_storage[
-        LoginCap, MerResponse, login_after_password
+        String, MerResponse, login_after_password
     ](
-        c, LoginCap(username^, origin^, sfs^)
+        c, username^
     )
 
 
 def login_view(
-    mut req: MerRequest[CafeEnv],
+    mut req: MerRequest,
 ) -> Effect[MerResponse, MerError[CafeError], CafeEnv]:
     """Bound `@mpkgs/mer` view for `POST /identity/login`."""
     guard case .some(scope) = req.scope() else:
-        return req.fail[MerResponse, CafeError](
+        return req.fail[MerResponse, CafeError, CafeEnv](
             mer_http_err(UInt16(400), "invalid_request")
         )
     var media = parse_body_media_type(scope)
     if media == BODY_MEDIA_UNSUPPORTED:
-        return req.fail[MerResponse, CafeError](
+        return req.fail[MerResponse, CafeError, CafeEnv](
             mer_http_err(UInt16(415), "unsupported_media_type")
         )
     var c: EffectConstruction[MerError[CafeError], CafeEnv]
     try:
-        c = req.effect_construction[CafeError]()
+        c = req.effect_construction[CafeError, CafeEnv]()
     except mem_err:
         return Effect[MerResponse, MerError[CafeError], CafeEnv].refused(
             mem_err^, on_mer_cafe_mem

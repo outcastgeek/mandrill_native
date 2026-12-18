@@ -133,6 +133,28 @@ def build_cafe_error_response(
         return build_cafe_api_error_response(
             UInt16(404), "not_found", ctrl, pay, max_bytes
         )
+    if err.is_sql():
+        if case .some(ref se) = err.sql_error():
+            var ce = CafeError.from_sql(se)
+            return build_cafe_api_error_response(
+                ce.http_status,
+                ce.code,
+                ctrl,
+                pay,
+                max_bytes,
+                ce.retry_after_secs,
+            )
+    if err.is_identity():
+        if case .some(ref ie) = err.identity_error():
+            var ce = CafeError.from_identity(ie)
+            return build_cafe_api_error_response(
+                ce.http_status,
+                ce.code,
+                ctrl,
+                pay,
+                max_bytes,
+                ce.retry_after_secs,
+            )
     if err.is_web():
         if case .some(ref we) = err.web_error():
             var ce = CafeError.from_web(we)

@@ -5,9 +5,12 @@ from .identity import (
     CAFE_SEED_OPERATOR_PASS,
     CAFE_SEED_OPERATOR_USER,
     CAFE_TRUSTED_ORIGIN,
+    build_cafe_admin_policies,
+    build_cafe_bootstrap_plan,
     build_cafe_identity_config,
     build_cafe_trusted_origins,
     seed_cafe_identity_effect,
+    seed_cafe_identity_in_env,
 )
 from .localization import build_cafe_locale_catalog_inputs
 from .state import CafeEnv, CafeServices, CafeState, init_cafe_state

@@ -11,10 +11,9 @@ from effect_html import (
     p,
     section,
 )
-from vite_manifest import asset_url
 from ...i18n import CafeTranslator
-from ...routes import CAFE_ROUTES
 from ..theme import (
+    CAFE_VITE_ASSETS,
     UiTabsTab,
     ui_tabs,
     ui_tabs_list,
@@ -24,9 +23,11 @@ from .register_card import RegisterCardNode
 from .session_banner import auth_session_banner
 from .signin_card import SigninCardNode
 
-comptime AUTH_JS_SRC: StaticString = CAFE_ROUTES.static_path_const[
-    "static", asset_url["assets/js/auth.js"]()
-]()
+
+@inline(.always)
+def auth_js_src() -> StaticString:
+    """Resolve the hashed Vite auth page script URL zero-copy from `.rodata`."""
+    return CAFE_VITE_ASSETS.asset_url["assets/js/auth.js"]()
 
 
 @fieldwise_init

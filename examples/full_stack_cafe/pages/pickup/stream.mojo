@@ -19,14 +19,15 @@ from effect_html import (
     stream_outlet,
 )
 from mer import arg
-from vite_manifest import asset_url
 from ...i18n import CafeTranslator
-from ...routes import CAFE_ROUTES
-from ..theme import CAFE_CSS_HREF, ui_link, ui_progress
+from ..theme import CAFE_VITE_ASSETS, cafe_css_href, ui_link, ui_progress
 
-comptime PICKUP_STREAM_JS_SRC: StaticString = CAFE_ROUTES.static_path_const[
-    "static", asset_url["assets/js/pickup_stream.js"]()
-]()
+
+@inline(.always)
+def pickup_stream_js_src() -> StaticString:
+    """Resolve the hashed Vite pickup stream script URL zero-copy from `.rodata`.
+    """
+    return CAFE_VITE_ASSETS.asset_url["assets/js/pickup_stream.js"]()
 
 
 @fieldwise_init
@@ -62,7 +63,7 @@ struct PickupStreamView[tr_o: ImmOrigin](HtmlNode):
             ],
             main_el(id="pickup-suspense-host", cls="suspense-host")[
                 shadow_root[
-                    link(rel="stylesheet", href=CAFE_CSS_HREF),
+                    link(rel="stylesheet", href=cafe_css_href()),
                     div(cls="suspense-grid")[
                         slot(name="active-orders")[
                             section(cls="card skeleton-card")[

@@ -149,25 +149,16 @@ def _start_dashboard_stream(
 
 
 def dashboard_stream_view(
-    mut req: MerRequest[CafeEnv],
+    mut req: MerRequest,
 ) -> Effect[MerResponse, MerError[CafeError], CafeEnv]:
-    """Bound `@mpkgs/mer` view for `GET /dashboard/stream`."""
+    """Bound `@mpkgs/mer` view for `GET /dashboard/stream` (permission `"dashboard.view"` enforced by `IdentitySecurityPolicy`)."""
     guard case .some(scope) = req.scope() else:
-        return req.fail[MerResponse, CafeError](
+        return req.fail[MerResponse, CafeError, CafeEnv](
             mer_http_err(UInt16(401), "unauthorized")
         )
-    var grant_opt = req.identity_grant()
-    if not grant_opt:
-        return req.fail[MerResponse, CafeError](
+    if not req.is_authenticated():
+        return req.fail[MerResponse, CafeError, CafeEnv](
             mer_http_err(UInt16(401), "unauthorized")
-        )
-    var sg = grant_opt.take()
-    var is_op = sg.authenticated and (
-        sg.has_role("operator") or sg.has_role("OPERATOR")
-    )
-    if not is_op:
-        return req.fail[MerResponse, CafeError](
-            mer_http_err(UInt16(403), "operator_required")
         )
     return run_with_env[_DashStreamCap, _start_dashboard_stream](
         req, _DashStreamCap(_parse_max_events(scope))

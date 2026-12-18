@@ -1,9 +1,10 @@
 //! Unified Zig build for the SQL-Persisted Hybrid Traversal CMS (`examples/mer_traversal_cms/`).
 //!
-//! Builds Vite `@ui-sdk/web` assets (`zig build assets`), embeds `public/static/` into cached
-//! `.rodata` (`cms_vite_asset_lookup` + compile-time `vite_manifest.mojo`), imports all 9
-//! precompiled `.mojoc` packages from `../../dist/mojo/`, tracks `cms/*.mojo`, and links the
-//! shared 6-crate Rust staticlib bundle reusing `../../mpkgs/effect_server_web/rust/Cargo.lock`.
+//! Orchestrates Vite `@ui-sdk/web` builds (`zig build assets`), passes the host-only
+//! `mandrill_comptime` plugin via `--interpreter-libs` (for pure-Mojo comptime Vite embedding,
+//! Turso SQL verification, and exact Rust demand validation), imports all 9 precompiled `.mojoc`
+//! packages from `../../dist/mojo/`, tracks `cms/*.mojo`, and links the unified workspace
+//! `libmojo_effect_bundle.a` staticlib.
 const std = @import("std");
 const native_build = @import("native_build");
 
@@ -15,29 +16,24 @@ pub fn build(b: *std.Build) void {
     const mojo_threads = native_build.mojo.resolveMojoThreads(b, native_build.mojo.default_mojo_threads);
 
     // 0. Zig-cached Vite build step (`zig build assets`): skips `bun install && bun run build`
-    //    when `client/package.json`, lockfiles, `vite.config.*`, and `client/assets/**` are unchanged.
-    const vite_build = native_build.vite_assets.addCachedViteBuild(b, .{});
+    //    when `client/package.json`, lockfiles, `vite.config.*`, and `client/{assets,src}/**` are unchanged.
+    const vite = native_build.vite_assets.addCachedViteBuild(b, .{});
     const assets_step = b.step("assets", "Incrementally build Vite CSS/JS static assets into public/static/");
-    assets_step.dependOn(&vite_build.step);
+    assets_step.dependOn(&vite.run.step);
 
-    // 1. Reuse the single canonical 6-crate Rust staticlib bundle installed into `../../dist/lib/{debug,release}/`
-    //    by root `build.zig` (incrementally rebuilt only when Rust sources change).
+    // 1. Reuse the unified workspace staticlib (`libmojo_effect_bundle.a`) and host-only
+    //    comptime plugin (`libmandrill_comptime_v1.{dylib,so}`) installed into `../../dist/lib/` by root `build.zig`.
     const opt_dir = if (optimize == .debug) "debug" else "release";
     const bundle_archive = b.graph.cwdRelativePath(
-        absolutePath(b, b.fmt("../../dist/lib/{s}/libmer_runtime_test_bundle.a", .{opt_dir})),
+        absolutePath(b, b.fmt("../../dist/lib/{s}/libmojo_effect_bundle.a", .{opt_dir})),
     );
+    const comptime_filename = native_build.rust.artifactFilename(b, b.graph.host.result, "mandrill_comptime_v1", .cdylib);
+    const comptime_plugin = b.graph.cwdRelativePath(
+        absolutePath(b, b.fmt("../../dist/lib/{s}", .{comptime_filename})),
+    );
+    const plugin_libs = [_]std.Build.LazyPath{comptime_plugin};
 
-    // 2. Embed Vite-built `public/static/` assets + `manifest.json` into cached `.rodata` `.o`
-    //    and emit compile-time `vite_manifest.mojo` (`asset_url["assets/..."]()`).
-    const vite_assets = native_build.vite_assets.addEmbeddedViteAssets(b, .{
-        .public_static_dir = "public/static",
-        .manifest_filename = "manifest.json",
-        .url_prefix = "/static/",
-        .symbol_name = "cms_vite_asset_lookup",
-        .manifest_module_name = "vite_manifest.mojo",
-    });
-
-    // 3. Compile `main.mojo` + `cms/*.mojo` importing all 9 precompiled `.mojoc` packages.
+    // 2. Compile `main.mojo` + `cms/*.mojo` importing all 9 precompiled `.mojoc` packages.
     const dist_mojo_dir = absolutePath(b, "../../dist/mojo");
     const app_root_dir = absolutePath(b, ".");
     const dep_mojocs = [_][]const u8{
@@ -67,13 +63,11 @@ pub fn build(b: *std.Build) void {
         "-I",
         app_root_dir,
     });
+    native_build.mojo.addOptionalBuildFlags(b, mojo_cmd);
+    native_build.mojo.addInterpreterLibs(mojo_cmd, &plugin_libs);
     mojo_cmd.setCwd(b.path("."));
-    if (vite_assets.fail_step) |fail| {
-        mojo_cmd.step.dependOn(fail);
-    }
-    mojo_cmd.addArg("-I");
-    mojo_cmd.addDirectoryArg(vite_assets.mojo_include_dir);
-    mojo_cmd.addFileInput(vite_assets.manifest_mojo);
+    mojo_cmd.addFileInput(vite.stamp);
+    mojo_cmd.addFileInput(b.path("public/static/manifest.json"));
     for (dep_mojocs) |dep| {
         mojo_cmd.addFileInput(b.graph.cwdRelativePath(dep));
     }
@@ -95,13 +89,10 @@ pub fn build(b: *std.Build) void {
     mojo_cmd.addArg("-o");
     const app_obj = mojo_cmd.addOutputFileArg("mer_traversal_cms.o");
 
-    // 4. Link `mer_traversal_cms.o` + embedded Vite `.rodata` + shared Rust staticlib bundle.
+    // 3. Link `mer_traversal_cms.o` + unified workspace Rust staticlib.
     const cc = b.addSystemCommand(&.{ b.graph.zig_exe, "cc" });
-    if (vite_assets.fail_step) |fail| {
-        cc.step.dependOn(fail);
-    }
+    native_build.mojo.addOptionalLinkFlags(b, cc);
     cc.addFileArg(app_obj);
-    cc.addFileArg(vite_assets.object_file);
     cc.addFileArg(bundle_archive);
     native_build.mojo.addMojoRuntimeLinkFlagsEx(b, cc, os, &.{ "Security", "CoreFoundation" });
     cc.addArg("-o");
@@ -110,16 +101,8 @@ pub fn build(b: *std.Build) void {
 
     b.getInstallStep().dependOn(&install.step);
 
-    const generated_step = b.step("generated", "Install generated Mojo manifest module into zig-out/generated/ for IDE/LSP");
-    if (vite_assets.fail_step == null) {
-        const install_manifest = b.addInstallFile(vite_assets.manifest_mojo, "generated/vite_manifest.mojo");
-        generated_step.dependOn(&install_manifest.step);
-        b.getInstallStep().dependOn(&install_manifest.step);
-    }
-
     const check_step = b.step("check", "Compile Mojo mer_traversal_cms object without linking");
     check_step.dependOn(&mojo_cmd.step);
-    check_step.dependOn(generated_step);
 }
 
 fn absolutePath(b: *std.Build, path: []const u8) []const u8 {

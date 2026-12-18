@@ -74,7 +74,7 @@ struct _MenuSelectOptions[tr_o: ImmOrigin, items_o: ImmOrigin](HtmlNode):
         var use_fr = self.tr.is_lang("fr")
         for_each(
             self.items,
-            lambda (mut w: HtmlWriter, item: MenuItem) {use_fr}: w
+            lambda [bo: MutOrigin, so: MutOrigin](mut w, item) {use_fr}: w
             << ui_select_item(value=item.slug)[
                 either(use_fr, item.name_fr, item.name_en),
                 " (",

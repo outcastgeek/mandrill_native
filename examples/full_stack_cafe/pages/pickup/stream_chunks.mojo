@@ -42,9 +42,7 @@ struct CafeStreamOrdersSlotNode[tr_o: ImmOrigin](HtmlNode):
                 ul(id="stream-orders-list", cls="order-list")[
                     for_each(
                         self.orders,
-                        lambda (mut w: HtmlWriter, ord: PickupOrder) {
-                            imm self
-                        }: w
+                        lambda [bo: MutOrigin, so: MutOrigin](mut w, ord) {imm self}: w
                         << pickup_order_row(
                             self.tr, ord, "order-card stream-order-row", False
                         ),
@@ -74,7 +72,7 @@ struct CafeStreamSpecialsSlotNode[tr_o: ImmOrigin](HtmlNode):
             ul(cls="order-list")[
                 for_each(
                     self.items,
-                    lambda (mut w: HtmlWriter, item: MenuItem) {use_fr}: w
+                    lambda [bo: MutOrigin, so: MutOrigin](mut w, item) {use_fr}: w
                     << li(cls="order-row")[
                         strong[either(use_fr, item.name_fr, item.name_en)],
                         ui_badge(item.formatted_price(), "price-pill"),

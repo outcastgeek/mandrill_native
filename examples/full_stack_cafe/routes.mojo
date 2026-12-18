@@ -3,8 +3,8 @@ static asset prefixes in `examples/full_stack_cafe`.
 
 Uses authentic Pyramid `.route_prefix_context["/{lang}"](CAFE_SITE_ROUTES_MOD)` to mount
 all HTML storefront & application pages under `/{lang}` with zero per-route flags, while
-keeping root redirect (`/`), operational probes, API endpoints, SSE, WebSocket, and static
-asset routes unprefixed.
+keeping root redirect (`/`), operational probes, API endpoints, RBAC admin endpoints, SSE,
+WebSocket, and static asset routes unprefixed.
 
 Both `wiring/mer_config.mojo` (which binds HTTP/WebSocket views onto these exact
 route modules), `i18n/` (`CafeTranslator`), and `pages/**` import from this leaf module
@@ -30,9 +30,10 @@ comptime CAFE_IDENTITY_PREFIX: StaticString = "/identity"
 comptime CAFE_ORDERS_PREFIX: StaticString = "/orders"
 comptime CAFE_PICKUP_PREFIX: StaticString = "/pickup"
 comptime CAFE_DASHBOARD_PREFIX: StaticString = "/dashboard"
+comptime CAFE_ADMIN_PREFIX: StaticString = "/admin"
 
 # ---------------------------------------------------------------------------
-# 2. Route-Only Pyramid Feature Modules (23 Canonical Routes)
+# 2. Route-Only Pyramid Feature Modules (35 Canonical Routes)
 # ---------------------------------------------------------------------------
 
 comptime CAFE_OPS_ROUTES_MOD = (
@@ -53,6 +54,8 @@ comptime CAFE_SITE_ROUTES_MOD = (
     .add_route["pickup_page", "/pickup", GET]()
     .add_route["pickup_stream", "/pickup/stream", GET]()
     .add_route["dashboard_page", "/dashboard", GET]()
+    .add_route["admin_roles_page", "/admin/roles", GET]()
+    .add_route["admin_accounts_page", "/admin/accounts", GET]()
 )
 
 comptime CAFE_IDENTITY_ROUTES_MOD = (
@@ -79,6 +82,22 @@ comptime CAFE_DASHBOARD_API_ROUTES_MOD = (
     .add_route["dashboard_advance", "/orders/advance", POST]()
 )
 
+comptime CAFE_ADMIN_API_ROUTES_MOD = (
+    Configurator()
+    .add_route["admin_roles", "/roles", GET | POST]()
+    .add_route["admin_roles_rename", "/roles/rename", POST]()
+    .add_route["admin_roles_delete", "/roles/delete", POST]()
+    .add_route["admin_roles_claims_add", "/roles/claims/add", POST]()
+    .add_route["admin_roles_claims_remove", "/roles/claims/remove", POST]()
+    .add_route["admin_accounts", "/accounts", GET]()
+    .add_route["admin_accounts_roles_assign", "/accounts/roles/assign", POST]()
+    .add_route["admin_accounts_roles_revoke", "/accounts/roles/revoke", POST]()
+    .add_route["admin_accounts_claims_add", "/accounts/claims/add", POST]()
+    .add_route[
+        "admin_accounts_claims_remove", "/accounts/claims/remove", POST
+    ]()
+)
+
 comptime CAFE_WS_ROUTES_MOD = (
     Configurator().add_route["ws_orders", "/ws/orders", GET]()
 )
@@ -98,6 +117,7 @@ comptime CAFE_ROUTE_CFG = (
     .include["dashboard_api", CAFE_DASHBOARD_PREFIX](
         CAFE_DASHBOARD_API_ROUTES_MOD
     )
+    .include["admin_api", CAFE_ADMIN_PREFIX](CAFE_ADMIN_API_ROUTES_MOD)
     .include["ws"](CAFE_WS_ROUTES_MOD)
     .route_prefix_context[CAFE_LANG_PREFIX](CAFE_SITE_ROUTES_MOD)
     .commit()

@@ -12,15 +12,20 @@ from effect_html import (
     title,
     when,
 )
-from effect_server_web import WebHtmlContext
+from effect_server_web import EmbeddedViteAssets, WebHtmlContext
 from mer import seo_locale_links
-from vite_manifest import asset_url
 from ...i18n import CafeI18n
-from ...routes import CAFE_ROUTES
+from ...routes import CAFE_STATIC_PREFIX
 
-comptime CAFE_CSS_HREF: StaticString = CAFE_ROUTES.static_path_const[
-    "static", asset_url["assets/styles/cafe.css"]()
-]()
+comptime CAFE_VITE_ASSETS = EmbeddedViteAssets[
+    "public/static", CAFE_STATIC_PREFIX
+]
+
+
+@inline(.always)
+def cafe_css_href() -> StaticString:
+    """Resolve the hashed Vite CSS stylesheet URL zero-copy from `.rodata`."""
+    return CAFE_VITE_ASSETS.asset_url["assets/styles/cafe.css"]()
 
 
 struct CafeHeadNode[
@@ -83,7 +88,7 @@ struct CafeHeadNode[
                 ),
             ],
             link(rel="icon", href="data:,"),
-            link(rel="stylesheet", href=CAFE_CSS_HREF),
+            link(rel="stylesheet", href=cafe_css_href()),
             when(has_bootstrap)[
                 sec.script_json_data(self.bootstrap_json, id="cafe-page-data"),
             ],

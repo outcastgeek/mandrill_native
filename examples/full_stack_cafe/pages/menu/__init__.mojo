@@ -1,3 +1,3 @@
 """Localized Coffeehouse Menu Board page (`GET /{lang}/menu`)."""
 
-from .page import MENU_JS_SRC, MenuPageView
+from .page import MenuPageView, menu_js_src

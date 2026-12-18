@@ -2,19 +2,27 @@
 
 from effect_html import HtmlNode, HtmlSink, aria_w, attr, button, frag
 from effect_server_web import AvailabilityReport, DiagnosticsSnapshot
-from vite_manifest import asset_url
 from ...database import PickupOrder
 from ...i18n import CafeTranslator
-from ...routes import CAFE_ROUTES
-from ..theme import ui_tabs, ui_tabs_list, ui_tabs_panel, ui_tabs_tab
+from ..theme import (
+    CAFE_VITE_ASSETS,
+    ui_tabs,
+    ui_tabs_list,
+    ui_tabs_panel,
+    ui_tabs_tab,
+)
 from .barista_queue import DashboardBaristaQueueNode
 from .consoles import DashboardConsolesNode, DashboardProbesNode
 from .header import dashboard_header
 from .snapshot import dashboard_snapshot
 
-comptime DASHBOARD_JS_SRC: StaticString = CAFE_ROUTES.static_path_const[
-    "static", asset_url["assets/js/dashboard.js"]()
-]()
+
+@inline(.always)
+def dashboard_js_src() -> StaticString:
+    """Resolve the hashed Vite dashboard script URL zero-copy from `.rodata`."""
+    return CAFE_VITE_ASSETS.asset_url["assets/js/dashboard.js"]()
+
+
 comptime DASHBOARD_TITLE: StaticString = (
     "Mandrill Cafe · Operator Telemetry Dashboard"
 )

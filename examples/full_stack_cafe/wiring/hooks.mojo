@@ -1,6 +1,5 @@
-"""Consumer `WebSecurityConfig` and `IdentityAsgiHook` builders for `MerServer`."""
+"""Consumer `WebSecurityConfig` builder for `MerServer`."""
 
-from effect_server_identity import IdentityAsgiHook, ProtectedRouteRule
 from effect_server_web import (
     COMPRESS_GZIP,
     COMPRESS_ZSTD,
@@ -17,15 +16,13 @@ from effect_server_web import (
     WebCspSourceConfig,
     WebSecurityConfig,
 )
-from mer import param
 from ..budget import (
     CAFE_CORS_POLICY,
     CAFE_HSTS_POLICY,
     CAFE_MAX_REQUEST_BODY_BYTES,
 )
 from ..env import CAFE_TRUSTED_ORIGIN
-from ..i18n import CafeI18n
-from ..routes import CAFE_ROUTES, CAFE_STATIC_VIEW_PREFIX
+from ..routes import CAFE_STATIC_VIEW_PREFIX
 
 
 def build_cafe_web_security_config(
@@ -104,80 +101,3 @@ def build_cafe_web_security_config(
             String(CAFE_STATIC_VIEW_PREFIX), static_dir.copy(), False
         )
     return sec_cfg^
-
-
-def build_cafe_identity_hook() -> IdentityAsgiHook:
-    """Build Full-Stack Cafe's Layer-1 `IdentityAsgiHook` route protection rules for `MerServer`.
-    """
-    var id_hook = IdentityAsgiHook(
-        enable_cookie_auth=True,
-        enable_bearer_auth=True,
-        enforce_global_csrf_on_unsafe=False,
-    )
-    comptime for i in range(CafeI18n.LOCALE_COUNT):
-        comptime loc = CafeI18n.locale_at(i)
-        id_hook.add_route(
-            ProtectedRouteRule(
-                CAFE_ROUTES.path["pickup_page"](param["lang"](loc)),
-                require_auth=True,
-                require_csrf=False,
-                required_role=String("customer"),
-            )
-        )
-        id_hook.add_route(
-            ProtectedRouteRule(
-                CAFE_ROUTES.path["pickup_stream"](param["lang"](loc)),
-                require_auth=True,
-                require_csrf=False,
-                required_role=String("customer"),
-            )
-        )
-        id_hook.add_route(
-            ProtectedRouteRule(
-                CAFE_ROUTES.path["dashboard_page"](param["lang"](loc)),
-                require_auth=True,
-                require_csrf=False,
-                required_role=String("operator"),
-            )
-        )
-    id_hook.add_route(
-        ProtectedRouteRule(
-            String(CAFE_ROUTES.path["pickup_collect"]()),
-            require_auth=True,
-            require_csrf=True,
-            required_role=String("customer"),
-        )
-    )
-    id_hook.add_route(
-        ProtectedRouteRule(
-            String(CAFE_ROUTES.path["orders"]()),
-            require_auth=True,
-            require_csrf=True,
-            required_role=String("customer"),
-        )
-    )
-    id_hook.add_route(
-        ProtectedRouteRule(
-            String(CAFE_ROUTES.path["orders_cancel"]()),
-            require_auth=True,
-            require_csrf=True,
-            required_role=String("customer"),
-        )
-    )
-    id_hook.add_route(
-        ProtectedRouteRule(
-            String(CAFE_ROUTES.path["dashboard_stream"]()),
-            require_auth=True,
-            require_csrf=False,
-            required_role=String("operator"),
-        )
-    )
-    id_hook.add_route(
-        ProtectedRouteRule(
-            String(CAFE_ROUTES.path["dashboard_advance"]()),
-            require_auth=True,
-            require_csrf=True,
-            required_role=String("operator"),
-        )
-    )
-    return id_hook^

@@ -1,9 +1,10 @@
 //! Unified Zig build for the Full-Stack Cafe Reference Application (`examples/full_stack_cafe/`).
 //!
-//! Composes ALL 9 active Mojo Effect packages (`dist/mojo/*.mojoc`, including `@mpkgs/mer`), embeds Vite-built
-//! static assets from `public/static/` via `native_build.vite_assets`, and links ONE
-//! deduplicated Rust staticlib bundle combining all 6 Rust bridges plus the executable-root
-//! `asgi-rust-program-allocator` (`aws-lc-allocator`) `#[global_allocator]` shim.
+//! Composes ALL 9 active Mojo Effect packages (`dist/mojo/*.mojoc`, including `@mpkgs/mer`),
+//! orchestrates Vite builds (`zig build assets`), passes the host-only `mandrill_comptime`
+//! plugin via `--interpreter-libs` (pure-Mojo comptime Vite embedding, Turso SQL verification,
+//! and exact Rust demand validation), and links ONE checked-in workspace staticlib
+//! (`crates/mojo_effect_bundle`, `--features full-with-allocator`).
 const std = @import("std");
 const native_build = @import("native_build");
 
@@ -15,79 +16,33 @@ pub fn build(b: *std.Build) void {
     const mojo_threads = native_build.mojo.resolveMojoThreads(b, native_build.mojo.default_mojo_threads);
 
     // 0. Zig-cached Vite build step (`zig build assets`): skips `bun install && bun run build`
-    //    when `client/package.json`, lockfiles, `vite.config.*`, and `client/assets/**` are unchanged.
-    const vite_build = native_build.vite_assets.addCachedViteBuild(b, .{});
+    //    when `client/package.json`, lockfiles, `vite.config.*`, and `client/{assets,src}/**` are unchanged.
+    const vite = native_build.vite_assets.addCachedViteBuild(b, .{});
     const assets_step = b.step("assets", "Incrementally build Vite CSS/JS static assets into public/static/");
-    assets_step.dependOn(&vite_build.step);
+    assets_step.dependOn(&vite.run.step);
 
-    // 1. Single deduplicated Rust staticlib bundle combining all 6 native bridges plus
-    //    the executable-root `asgi-rust-program-allocator` (`aws-lc-allocator`) shim.
-    //    Guarantees zero duplicate Rust `std` symbols, ONE consumer-funded `#[global_allocator]`,
-    //    and exact shared `TypeId` across hooks!
+    // 1. Single unified workspace staticlib combining all native bridges plus the executable-root
+    //    `mojo_program_allocator` (`aws-lc-allocator`) `#[global_allocator]` via `crates/mojo_effect_bundle`.
     const rust = native_build.rust;
     const support_dir = b.dependency("native_build", .{}).path(".");
     const rust_ctx = rust.createWithSupport(b, b.graph.host, optimize, support_dir);
-    const bundle = rust.addBundle(rust_ctx, .{
-        .name = "full-stack-cafe-bundle",
-        .lockfile = "../../mpkgs/effect_server_web/rust/Cargo.lock",
-        .crates = &.{
-            .{
-                .package = "asgi-server-core",
-                .crate_name = "asgi_server",
-                .path = "../../mpkgs/asgi/rust",
-                .features = &.{"otel"},
-            },
-            .{
-                .package = "effect-tracing-mojo-bridge",
-                .crate_name = "effect_tracing_bridge",
-                .path = "../../mpkgs/effect_tracing/rust",
-            },
-            .{
-                .package = "effect-otel-mojo-bridge",
-                .crate_name = "effect_otel_bridge",
-                .path = "../../mpkgs/effect_otel/rust",
-                .features = &.{"server"},
-            },
-            .{
-                .package = "effect-sql-mojo-bridge",
-                .crate_name = "effect_sql_bridge",
-                .path = "../../mpkgs/effect_sql/rust",
-            },
-            .{
-                .package = "effect-server-identity-mojo-bridge",
-                .crate_name = "effect_server_identity_bridge",
-                .path = "../../mpkgs/effect_server_identity/rust",
-            },
-            .{
-                .package = "effect-server-web-mojo-bridge",
-                .crate_name = "effect_server_web_bridge",
-                .path = "../../mpkgs/effect_server_web/rust",
-                .features = &.{ "identity", "otel", "sqlx-turso", "prometheus" },
-            },
-            .{
-                .package = "asgi-rust-program-allocator",
-                .crate_name = "asgi_rust_program_allocator",
-                .path = "../../mpkgs/asgi/rust_program_allocator",
-                .features = &.{"aws-lc-allocator"},
-            },
-        },
+    const bundle = rust.addWorkspacePackage(rust_ctx, .{
+        .name = "mojo-effect-bundle-cafe",
+        .package = "mojo-effect-bundle",
+        .crate_name = "mojo_effect_bundle",
+        .package_dir = "crates/mojo_effect_bundle",
+        .no_default_features = true,
+        .features = &.{"full-with-allocator"},
         .cargo_args = &.{"--offline"},
     });
 
-    // 2. Embed Vite-built `public/static/` assets + `manifest.json` into cached `.rodata` `.o`
-    //    and emit compile-time `vite_manifest.mojo` (`asset_url["assets/..."]()`).
-    const vite_assets = native_build.vite_assets.addEmbeddedViteAssets(b, .{
-        .public_static_dir = "public/static",
-        .manifest_filename = "manifest.json",
-        .url_prefix = "/static/",
-        .symbol_name = "cafe_vite_asset_lookup",
-        .manifest_module_name = "vite_manifest.mojo",
-    });
+    const comptime_filename = rust.artifactFilename(b, b.graph.host.result, "mandrill_comptime_v1", .cdylib);
+    const comptime_plugin = b.graph.cwdRelativePath(
+        absolutePath(b, b.fmt("../../dist/lib/{s}", .{comptime_filename})),
+    );
+    const plugin_libs = [_]std.Build.LazyPath{comptime_plugin};
 
-    // 3. Pure-Mojo i18n: CafeI18n catalog & translations live 100% in Mojo (`i18n/`),
-    //    with ZERO Zig codegen or Zig-synthesized C .rodata shims.
-
-    // 4. Compile Mojo application object importing ALL 9 precompiled `.mojoc` packages (including `mer.mojoc`).
+    // 2. Compile Mojo application object importing ALL 9 precompiled `.mojoc` packages (including `mer.mojoc`).
     const dist_mojo_dir = absolutePath(b, "../../dist/mojo");
     const examples_dir = absolutePath(b, "..");
     const dep_mojocs = [_][]const u8{
@@ -117,18 +72,16 @@ pub fn build(b: *std.Build) void {
         "-I",
         examples_dir,
     });
+    native_build.mojo.addOptionalBuildFlags(b, mojo_cmd);
+    native_build.mojo.addInterpreterLibs(mojo_cmd, &plugin_libs);
     mojo_cmd.setCwd(b.path("."));
-    if (vite_assets.fail_step) |fail| {
-        mojo_cmd.step.dependOn(fail);
-    }
-    mojo_cmd.addArg("-I");
-    mojo_cmd.addDirectoryArg(vite_assets.mojo_include_dir);
-    mojo_cmd.addFileInput(vite_assets.manifest_mojo);
+    mojo_cmd.addFileInput(vite.stamp);
+    mojo_cmd.addFileInput(b.path("public/static/manifest.json"));
     for (dep_mojocs) |dep| {
         mojo_cmd.addFileInput(b.graph.cwdRelativePath(dep));
     }
     // Automatically track every `.mojo` file across root & modular subfolders
-    // (`app/`, `budget/`, `database/`, `env/`, `pages/`, `schemas/`, `wiring/`).
+    // (`app/`, `budget/`, `database/`, `env/`, `i18n/`, `pages/`, `schemas/`, `wiring/`).
     native_build.mojo.trackMojoDir(b, mojo_cmd, ".", .{
         .ignore_dirs = &.{
             ".zig-cache",
@@ -148,13 +101,10 @@ pub fn build(b: *std.Build) void {
     mojo_cmd.addArg("-o");
     const app_obj = mojo_cmd.addOutputFileArg("full_stack_cafe.o");
 
-    // 5. Link `full_stack_cafe.o` + cached `.rodata` `.o` objects + unified Rust staticlib bundle.
+    // 3. Link `full_stack_cafe.o` + unified workspace Rust staticlib.
     const cc = b.addSystemCommand(&.{ b.graph.zig_exe, "cc" });
-    if (vite_assets.fail_step) |fail| {
-        cc.step.dependOn(fail);
-    }
+    native_build.mojo.addOptionalLinkFlags(b, cc);
     cc.addFileArg(app_obj);
-    cc.addFileArg(vite_assets.object_file);
     cc.addFileArg(bundle.archive);
     native_build.mojo.addMojoRuntimeLinkFlagsEx(b, cc, os, &.{ "Security", "CoreFoundation" });
     cc.addArg("-o");
@@ -163,18 +113,10 @@ pub fn build(b: *std.Build) void {
 
     b.getInstallStep().dependOn(&install.step);
 
-    const generated_step = b.step("generated", "Install generated Vite manifest module into zig-out/generated/ for IDE/LSP");
-    if (vite_assets.fail_step == null) {
-        const install_manifest = b.addInstallFile(vite_assets.manifest_mojo, "generated/vite_manifest.mojo");
-        generated_step.dependOn(&install_manifest.step);
-        b.getInstallStep().dependOn(&install_manifest.step);
-    }
-
     const check_step = b.step("check", "Compile Mojo full_stack_cafe object without linking");
     check_step.dependOn(&mojo_cmd.step);
-    check_step.dependOn(generated_step);
 
-    const bundle_step = b.step("rust-bundle", "Build the unified 7-crate Rust staticlib bundle");
+    const bundle_step = b.step("rust-bundle", "Build the unified workspace Rust staticlib (full-with-allocator)");
     bundle_step.dependOn(&bundle.build.step);
 }
 

@@ -548,7 +548,7 @@ struct UiSelect[N: Int](Copyable, HtmlNode):
             ui_select_content(hidden=True)[
                 for_each(
                     self.options,
-                    lambda (mut w: HtmlWriter, opt: UiOption): w
+                    lambda [bo: MutOrigin, so: MutOrigin](mut w, opt): w
                     << ui_select_item(value=opt.value)[opt.label],
                 ),
             ],
@@ -571,7 +571,7 @@ struct UiSegmented[N: Int](Copyable, HtmlNode):
             ui_segmented_control_indicator(),
             for_each(
                 self.options,
-                lambda (mut w: HtmlWriter, opt: UiOption): w
+                lambda [bo: MutOrigin, so: MutOrigin](mut w, opt): w
                 << ui_segmented_control_item(value=opt.value)[opt.label],
             ),
         ].emit_node(
@@ -607,7 +607,7 @@ struct UiRadioGroup[N: Int](Copyable, HtmlNode):
         )[
             for_each(
                 self.options,
-                lambda (mut w: HtmlWriter, opt: UiOption): w
+                lambda [bo: MutOrigin, so: MutOrigin](mut w, opt): w
                 << label(cls="radio-label")[
                     ui_radio(value=opt.value)[ui_radio_indicator()],
                     opt.label,

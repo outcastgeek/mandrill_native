@@ -127,4 +127,9 @@ comptime FR_CA_BUNDLE = (
     .add["fr-CA", "pickup_mark_collected_btn", "Marquer cueillie #{id}"]()
     .add["fr-CA", "stream_back_btn", "Retour au comptoir de cueillette"]()
     .add["fr-CA", "snapshot_stat_collected", "Commandes cueillies"]()
+    .add[
+        "fr-CA",
+        "admin_placeholder_stepup_password",
+        "Entrez à nouveau votre mot de passe",
+    ]()
 )

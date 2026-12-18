@@ -151,9 +151,7 @@ struct DashboardBaristaQueueNode[tr_o: ImmOrigin, origin: ImmOrigin](HtmlNode):
                 ].or_else(
                     for_each(
                         self.orders,
-                        lambda (mut w: HtmlWriter, ord: PickupOrder) {
-                            imm self
-                        }: w
+                        lambda [bo: MutOrigin, so: MutOrigin](mut w, ord) {imm self}: w
                         << _barista_order_card(self.tr, ord),
                     )
                 ),

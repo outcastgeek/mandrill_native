@@ -82,24 +82,19 @@ def _start_list_orders(
 
 
 def list_orders_view(
-    mut req: MerRequest[CafeEnv],
+    mut req: MerRequest,
 ) -> Effect[MerResponse, MerError[CafeError], CafeEnv]:
     """Bound `@mpkgs/mer` view for `GET /orders`."""
-    var grant_opt = req.identity_grant()
-    if not grant_opt:
-        return req.fail[MerResponse, CafeError](
+    guard case .some(var uname) = req.authenticated_userid() else:
+        return req.fail[MerResponse, CafeError, CafeEnv](
             mer_http_err(UInt16(401), "unauthorized")
         )
-    var sg = grant_opt.take()
     var wants_barista = "scope=barista" in req.query_string()
     if wants_barista:
-        var is_op = sg.authenticated and (
-            sg.has_role("operator") or sg.has_role("OPERATOR")
-        )
-        if not is_op:
-            return req.fail[MerResponse, CafeError](
+        if not req.has_permission(String("dashboard.view")).is_allowed():
+            return req.fail[MerResponse, CafeError, CafeEnv](
                 mer_http_err(UInt16(403), "operator_required")
             )
     return run_with_env[_ListOrdersCap, _start_list_orders](
-        req, _ListOrdersCap(sg.username.copy(), wants_barista)
+        req, _ListOrdersCap(uname^, wants_barista)
     )

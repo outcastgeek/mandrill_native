@@ -1,13 +1,13 @@
-"""Customer coffee order placement view (`POST /orders`) with CSRF, rate limiting, and server pricing."""
+"""Customer coffee order placement view (`POST /orders`) running inside `mer_tm` `dbsession`."""
 
 from effect import Effect, EffectConstruction
 from effect.core.capture import UnsafeAuditedCapture
 from effect.encoding.owned import EncodingBytes
 from effect_sql import SqlError
-from mer import MerError, MerRequest, MerResponse
+from mer import MerDbSession, MerError, MerRequest, MerResponse
 from ...database import (
     on_sql_mem,
-    place_coffee_order,
+    place_coffee_order_in_session,
     validate_order_customization,
 )
 from ...env import CafeEnv
@@ -53,6 +53,13 @@ def _handle_place_body(
         return Effect[MerResponse, MerError[CafeError], CafeEnv].refused(
             err^, on_mer_cafe_mem
         )
+    var dbsess: MerDbSession
+    try:
+        dbsess = env.dbsession().copy()
+    except tm_err:
+        return Effect[MerResponse, MerError[CafeError], CafeEnv].fail_once[
+            on_mer_cafe_mem
+        ](MerError[CafeError].config(tm_err.detail_message()), c.memory())
     try:
         var inp = extract_place_order_input(
             body.as_slice(),
@@ -63,11 +70,12 @@ def _handle_place_body(
         var slug, custom = inp^.into_parts()
         var v_err = validate_order_customization(slug, custom)
         if len(v_err.as_bytes()) > 0:
+            env.doom_dbsession()
             return Effect[MerResponse, MerError[CafeError], CafeEnv].fail_once[
                 on_mer_cafe_mem
             ](mer_http_err(UInt16(400), v_err), c.memory())
         return (
-            place_coffee_order(env.sql_client(), sql_c, uname, slug, custom)
+            place_coffee_order_in_session(dbsess, sql_c, uname, slug, custom)
             .map_error_with_storage[Int, MerError[CafeError], sql_err_to_mer](
                 c, 0
             )
@@ -76,44 +84,37 @@ def _handle_place_body(
             ](c, "placed")
         )
     except werr:
+        env.doom_dbsession()
         return Effect[MerResponse, MerError[CafeError], CafeEnv].fail_once[
             on_mer_cafe_mem
         ](MerError[CafeError].domain(CafeError.from_web(werr)), c.memory())
 
 
 def place_order_view(
-    mut req: MerRequest[CafeEnv],
+    mut req: MerRequest,
 ) -> Effect[MerResponse, MerError[CafeError], CafeEnv]:
-    """Bound `@mpkgs/mer` view for `POST /orders`."""
+    """Bound `@mpkgs/mer` view for `POST /orders` (permission `"orders.place"` + CSRF enforced by derivers)."""
     guard case .some(scope) = req.scope() else:
-        return req.fail[MerResponse, CafeError](
+        return req.fail[MerResponse, CafeError, CafeEnv](
             mer_http_err(UInt16(400), "invalid_request")
         )
-    var grant_opt = req.identity_grant()
-    if not grant_opt:
-        return req.fail[MerResponse, CafeError](
+    guard case .some(var uname) = req.authenticated_userid() else:
+        return req.fail[MerResponse, CafeError, CafeEnv](
             mer_http_err(UInt16(401), "unauthorized")
-        )
-    var sg = grant_opt.take()
-    if not sg.csrf_verified:
-        return req.fail[MerResponse, CafeError](
-            mer_http_err(UInt16(403), "csrf_required")
         )
     var media = parse_body_media_type(scope)
     if media == BODY_MEDIA_UNSUPPORTED:
-        return req.fail[MerResponse, CafeError](
+        return req.fail[MerResponse, CafeError, CafeEnv](
             mer_http_err(UInt16(415), "unsupported_media_type")
         )
     var c: EffectConstruction[MerError[CafeError], CafeEnv]
     try:
-        c = req.effect_construction[CafeError]()
+        c = req.effect_construction[CafeError, CafeEnv]()
     except mem_err:
         return Effect[MerResponse, MerError[CafeError], CafeEnv].refused(
             mem_err^, on_mer_cafe_mem
         )
     var body_eff = read_cafe_body(req).flat_map_once_with_storage[
         _PlaceBodyCap, MerResponse, _handle_place_body
-    ](c, _PlaceBodyCap(sg.username.copy(), media))
-    return enforce_cafe_rate_limit(
-        req, String("order:") + sg.username, body_eff^
-    )
+    ](c, _PlaceBodyCap(uname.copy(), media))
+    return enforce_cafe_rate_limit(req, String("order:") + uname, body_eff^)

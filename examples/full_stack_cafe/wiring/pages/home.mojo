@@ -24,9 +24,9 @@ from ...env import CafeEnv
 from ...i18n import CafeI18n
 from ...pages import (
     CafeDocHead,
-    HOME_JS_SRC,
     HomePageView,
     cafe_document,
+    home_js_src,
     storefront_group,
 )
 from ...routes import CafeRouteCfg
@@ -58,10 +58,10 @@ def _run_root_redirect(
     var cap: _RootRedirectCap, mut env: CafeEnv
 ) -> Effect[MerResponse, MerError[CafeError], CafeEnv]:
     var locale_name, cookie_hdr, accept_lang = cap^.into_parts()
-    var req_view: MerRequest[CafeEnv]
+    var req_view: MerRequest
     try:
         if case .some(conn) = env.asgi_connection():
-            req_view = MerRequest[CafeEnv].from_asgi(
+            req_view = MerRequest.from_asgi(
                 conn.scope(),
                 conn,
                 env.memory(),
@@ -70,7 +70,7 @@ def _run_root_redirect(
             if locale_name.byte_length() > 0:
                 req_view.locale_name = locale_name^
         else:
-            req_view = MerRequest[CafeEnv].dummy(
+            req_view = MerRequest.dummy(
                 String("GET"),
                 String("/"),
                 env.memory(),
@@ -105,7 +105,7 @@ def _run_root_redirect(
 
 
 def root_locale_redirect_view(
-    mut req: MerRequest[CafeEnv],
+    mut req: MerRequest,
 ) -> Effect[MerResponse, MerError[CafeError], CafeEnv]:
     """Bound `@mpkgs/mer` view for `GET /` and `HEAD /` redirecting to `/{negotiated_lang}`.
     """
@@ -215,7 +215,7 @@ def _render_home_with_caches(
             title^,
             nonce^,
             bootstrap_json^,
-            HOME_JS_SRC,
+            home_js_src(),
             menu_json=menu_json^,
             origin=req_origin^,
             current_path=req_path.copy(),
@@ -332,12 +332,12 @@ def _start_home(
 
 
 def home_view(
-    mut req: MerRequest[CafeEnv],
+    mut req: MerRequest,
 ) -> Effect[MerResponse, MerError[CafeError], CafeEnv]:
     """Bound `@mpkgs/mer` view for `GET /{lang}` and `HEAD /{lang}`."""
     var lang_opt = validate_matchdict_locale[CafeI18n](req)
     guard case .some(canonical_lang) = lang_opt else:
-        return req.http_error[MerResponse, CafeError](
+        return req.http_error[MerResponse, CafeError, CafeEnv](
             HttpError.not_found(String("Unsupported locale"))
         )
     var req_origin = request_origin(req)

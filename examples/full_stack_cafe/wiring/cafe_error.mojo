@@ -61,7 +61,7 @@ struct CafeError(
             return Self(UInt16(503), "service_unavailable", UInt64(5), False)
         if err.is_output_limit():
             return Self(UInt16(413), "payload_too_large", UInt64(0), False)
-        if err.code == AsgiError.Invalid:
+        if err.is_invalid():
             return Self(UInt16(400), "invalid_request", UInt64(0), False)
         return Self(UInt16(500), "transport_error", UInt64(0), False)
 

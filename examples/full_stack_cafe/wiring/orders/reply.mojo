@@ -93,6 +93,7 @@ def after_order_tx_outcome(
             err^, on_mer_cafe_mem
         )
     if not outcome.ok or not outcome.order:
+        env.doom_dbsession()
         return Effect[MerResponse, MerError[CafeError], CafeEnv].fail_once[
             on_mer_cafe_mem
         ](mer_http_err(outcome.http_status, outcome.error_code), c.memory())

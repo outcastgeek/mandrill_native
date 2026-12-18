@@ -1,9 +1,20 @@
-"""Identity Data Protection keyring, trusted origin builder, and `IdentityServiceConfig`."""
+"""Identity Data Protection keyring, trusted origin builder, `AdminPolicyMap`, and `IdentityServiceConfig`."""
 
 from effect_server_identity import (
+    AdminPolicyMap,
     COOKIE_SAMESITE_LAX,
     CookiePolicy,
     IdentityServiceConfig,
+    PERM_OP_ACCOUNTS_READ,
+    PERM_OP_ACCOUNT_MUTATION,
+    PERM_OP_MEMBERSHIP_ADD,
+    PERM_OP_MEMBERSHIP_REMOVE,
+    PERM_OP_ROLES_READ,
+    PERM_OP_ROLE_CLAIM_ADD,
+    PERM_OP_ROLE_CLAIM_REMOVE,
+    PERM_OP_ROLE_CREATE,
+    PERM_OP_ROLE_DELETE,
+    PERM_OP_ROLE_RENAME,
     PasswordCryptoConfig,
 )
 from ...budget import CAFE_GRANT_POLICY
@@ -44,6 +55,42 @@ def build_cafe_trusted_origins(host: String, port: Int) -> String:
     return String(CAFE_TRUSTED_ORIGIN)
 
 
+def build_cafe_admin_policies() -> AdminPolicyMap:
+    """Configure live DB fail-closed admin RBAC policies with step-up `RecentSelfGrant` on role mutations."""
+    var policies = AdminPolicyMap()
+    policies.require_role(
+        PERM_OP_ACCOUNTS_READ, String("operator"), require_recent=False
+    )
+    policies.require_role(
+        PERM_OP_ACCOUNT_MUTATION, String("operator"), require_recent=False
+    )
+    policies.require_role(
+        PERM_OP_MEMBERSHIP_ADD, String("operator"), require_recent=False
+    )
+    policies.require_role(
+        PERM_OP_MEMBERSHIP_REMOVE, String("operator"), require_recent=False
+    )
+    policies.require_role(
+        PERM_OP_ROLES_READ, String("operator"), require_recent=False
+    )
+    policies.require_role(
+        PERM_OP_ROLE_CREATE, String("operator"), require_recent=True
+    )
+    policies.require_role(
+        PERM_OP_ROLE_RENAME, String("operator"), require_recent=True
+    )
+    policies.require_role(
+        PERM_OP_ROLE_DELETE, String("operator"), require_recent=True
+    )
+    policies.require_role(
+        PERM_OP_ROLE_CLAIM_ADD, String("operator"), require_recent=False
+    )
+    policies.require_role(
+        PERM_OP_ROLE_CLAIM_REMOVE, String("operator"), require_recent=False
+    )
+    return policies^
+
+
 def build_cafe_identity_config(
     host: String = String("127.0.0.1"), port: Int = 8080
 ) -> IdentityServiceConfig:
@@ -72,4 +119,6 @@ def build_cafe_identity_config(
         passkey_origin=String(CAFE_TRUSTED_ORIGIN),
         external_shared_secret=String("full-stack-cafe-ext-secret"),
         key_repo_owner=String("full-stack-cafe-host"),
+        default_registration_roles=String("customer"),
+        admin_policies=build_cafe_admin_policies(),
     )

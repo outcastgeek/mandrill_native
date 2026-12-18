@@ -1,8 +1,7 @@
-"""Pyramid middleware, security policy, auto-dispatched static/i18n sources, live probes, and exception views."""
+"""Pyramid middleware, auto-dispatched static/i18n sources, live probes, and lossless exception views."""
 
 from std.collections.string import StringSpan
 from effect import Effect, EffectConstruction, PreparedMemory
-from effect.core.capture import UnsafeAuditedCapture
 from asgi import AsgiScope, HasAsgiPayloadMemory, HasAsgiRequest
 from effect_otel import (
     OTEL_SPAN_INTERNAL,
@@ -28,17 +27,11 @@ from effect_server_web import (
     sql_readiness_async_effect,
 )
 from mer import (
-    ACLHelper,
-    IdentitySecurityPolicy,
-    MerAclAce,
+    MerEnvHandler,
     MerError,
-    MerHandler,
-    MerIdentity,
     MerLocaleBundleSource,
-    MerPermissionResult,
     MerRequest,
     MerResponse,
-    MerSecurityPolicy,
     MerStaticAssetSource,
     mer_on_asgi_error,
     mer_on_memory_error,
@@ -65,7 +58,6 @@ from .http import (
 from .op_timer import wrap_tracked_http_effect
 
 # Embedded Vite static assets & locale JSON bundle policies.
-comptime CAFE_VITE_LOOKUP_SYMBOL: StaticString = "cafe_vite_asset_lookup"
 comptime CAFE_STATIC_LOGICAL_CC: StaticString = "public, max-age=3600"
 comptime CAFE_STATIC_IMMUTABLE_CC: StaticString = (
     "public, max-age=31536000, immutable"
@@ -76,12 +68,12 @@ comptime CAFE_I18N_POLICY = I18nJsonPolicy(CAFE_I18N_PREFIX, CAFE_I18N_CC)
 
 
 # ---------------------------------------------------------------------------
-# 1. Auto-Dispatched Static Assets & Locale JSON Sources
+# 1. Auto-Dispatched Pure-Mojo Static Assets & Locale JSON Sources
 # ---------------------------------------------------------------------------
 
 
 struct CafeViteStaticAssets(MerStaticAssetSource):
-    """Auto-dispatched embedded Vite static asset source (`/static/*`)."""
+    """Auto-dispatched pure-Mojo `.rodata` Vite static asset source (`/static/*`)."""
 
     @staticmethod
     def try_serve[
@@ -90,7 +82,7 @@ struct CafeViteStaticAssets(MerStaticAssetSource):
     ](scope: AsgiScope, c: EffectConstruction[MerError[E], R]) -> Optional[
         Effect[NoneType, MerError[E], R]
     ]:
-        var assets = EmbeddedViteAssets[CAFE_VITE_LOOKUP_SYMBOL](
+        var assets = EmbeddedViteAssets["public/static", CAFE_STATIC_PREFIX](
             ViteAssetPolicy(
                 CAFE_STATIC_PREFIX,
                 CAFE_STATIC_LOGICAL_CC,
@@ -100,7 +92,11 @@ struct CafeViteStaticAssets(MerStaticAssetSource):
         if not assets.matches_scope(scope):
             return None
         return serve_vite_effect[
-            CAFE_VITE_LOOKUP_SYMBOL, MerError[E], R, mer_on_asgi_error[E]
+            "public/static",
+            CAFE_STATIC_PREFIX,
+            MerError[E],
+            R,
+            mer_on_asgi_error[E],
         ](c, scope, assets)
 
 
@@ -133,74 +129,7 @@ struct CafeStaticI18nSource(MerLocaleBundleSource):
 
 
 # ---------------------------------------------------------------------------
-# 2. Cafe Security Policy (Delegating to `IdentitySecurityPolicy[CafeEnv]`)
-# ---------------------------------------------------------------------------
-
-
-struct CafeSecurityPolicy(
-    Copyable, Defaultable, MerSecurityPolicy, Movable, UnsafeAuditedCapture
-):
-    """Cafe `MerSecurityPolicy` over `IdentitySecurityPolicy[CafeEnv]` with root role ACL.
-    """
-
-    comptime Env = CafeEnv
-
-    @staticmethod
-    def audit_capture():
-        pass
-
-    def __init__(out self):
-        pass
-
-    def __init__(out self, *, copy: Self):
-        pass
-
-    def identity(self, req: MerRequest[CafeEnv]) -> MerIdentity:
-        return IdentitySecurityPolicy[CafeEnv]().identity(req)
-
-    def authenticated_userid(
-        self, req: MerRequest[CafeEnv]
-    ) -> Optional[String]:
-        return IdentitySecurityPolicy[CafeEnv]().authenticated_userid(req)
-
-    def permits(
-        self,
-        req: MerRequest[CafeEnv],
-        acl_lineage: List[List[MerAclAce]],
-        permission: String,
-    ) -> MerPermissionResult:
-        var ident = self.identity(req)
-        if len(acl_lineage) > 0:
-            return ACLHelper.permits(acl_lineage, ident.principals, permission)
-        var root_acl = List[MerAclAce]()
-        root_acl.append(
-            MerAclAce.allow_static("role:customer", "role:customer")
-        )
-        root_acl.append(
-            MerAclAce.allow_static("role:operator", "role:customer")
-        )
-        root_acl.append(
-            MerAclAce.allow_static("role:operator", "role:operator")
-        )
-        root_acl.append(
-            MerAclAce.allow_static("role:OPERATOR", "role:customer")
-        )
-        root_acl.append(
-            MerAclAce.allow_static("role:OPERATOR", "role:operator")
-        )
-        var lineage = List[List[MerAclAce]]()
-        lineage.append(root_acl^)
-        return ACLHelper.permits(lineage, ident.principals, permission)
-
-    def remember(self, mut resp: MerResponse, userid: String):
-        IdentitySecurityPolicy[CafeEnv]().remember(resp, userid)
-
-    def forget(self, mut resp: MerResponse):
-        IdentitySecurityPolicy[CafeEnv]().forget(resp)
-
-
-# ---------------------------------------------------------------------------
-# 3. Live SQL Operational Probe View (`/live*`, `/ready*`, `/health*`)
+# 2. Live SQL Operational Probe View (`/live*`, `/ready*`, `/health*`)
 # ---------------------------------------------------------------------------
 
 
@@ -260,7 +189,7 @@ def _run_op_probe(
 
 
 def op_probe_view(
-    mut req: MerRequest[CafeEnv],
+    mut req: MerRequest,
 ) -> Effect[MerResponse, MerError[CafeError], CafeEnv]:
     """Handle `/live`, `/livez`, `/ready`, `/readyz`, `/health`, `/healthz` with live SQL readiness.
     """
@@ -268,7 +197,7 @@ def op_probe_view(
 
 
 # ---------------------------------------------------------------------------
-# 4. Observability & Maintenance Tween (`under=INGRESS, over=EXCVIEW`)
+# 3. Lazy Env-First Observability & Maintenance Tween (`over=mer.retry, under=INGRESS`)
 # ---------------------------------------------------------------------------
 
 
@@ -319,54 +248,6 @@ def wrap_otel_route(
     return spanned^
 
 
-struct _ObsTweenCap(Movable, UnsafeAuditedCapture):
-    var path: String
-    var scope_opt: Optional[AsgiScope]
-    var is_probe: Bool
-    var admission_class: UInt8
-    var max_render_bytes: Int
-    var inner: Effect[MerResponse, MerError[CafeError], CafeEnv]
-
-    @staticmethod
-    def audit_capture():
-        AsgiScope.audit_capture()
-
-    def __init__(
-        out self,
-        var path: String,
-        scope_opt: Optional[AsgiScope],
-        is_probe: Bool,
-        admission_class: UInt8,
-        max_render_bytes: Int,
-        var inner: Effect[MerResponse, MerError[CafeError], CafeEnv],
-    ):
-        self.path = path^
-        self.scope_opt = scope_opt
-        self.is_probe = is_probe
-        self.admission_class = admission_class
-        self.max_render_bytes = max_render_bytes
-        self.inner = inner^
-
-    def into_parts(
-        deinit self,
-    ) -> Tuple[
-        String,
-        Optional[AsgiScope],
-        Bool,
-        UInt8,
-        Int,
-        Effect[MerResponse, MerError[CafeError], CafeEnv],
-    ]:
-        return (
-            self.path^,
-            self.scope_opt,
-            self.is_probe,
-            self.admission_class,
-            self.max_render_bytes,
-            self.inner^,
-        )
-
-
 def _recover_obs_error(
     max_render_bytes: Int,
     var err: MerError[CafeError],
@@ -391,23 +272,39 @@ def _recover_obs_error(
     ](resp^, mem)
 
 
-def _run_cafe_obs_tween(
-    var cap: _ObsTweenCap, mut env: CafeEnv
+def cafe_observability_tween(
+    mut env: CafeEnv,
+    next: MerEnvHandler[CafeError, CafeEnv],
 ) -> Effect[MerResponse, MerError[CafeError], CafeEnv]:
-    var path, scope_opt, is_probe, admission_class, max_render_bytes, inner = (
-        cap^.into_parts()
-    )
+    """Lazy env-first Pyramid tween (`over=mer.retry, under=INGRESS`) running metrics, maintenance, OTel, and tracker.
+    """
     var c: EffectConstruction[MerError[CafeError], CafeEnv]
     try:
         c = EffectConstruction[MerError[CafeError], CafeEnv](
             env.memory().try_clone(), on_mer_cafe_mem
         )
     except mem_err:
-        _ = inner^
         return Effect[MerResponse, MerError[CafeError], CafeEnv].refused(
             mem_err^, on_mer_cafe_mem
         )
+    var path = env.mer_request().path()
+    var method = env.mer_request().method()
+    var scope_opt = env.mer_request().scope()
+    var max_render_bytes = env.mer_request().max_render_bytes
+    var is_probe = Bool(match_operational_path(StringSpan(path)))
+    var admission_class = ADMISSION_READ
+    if is_probe:
+        admission_class = ADMISSION_OPERATIONAL
+    elif (
+        env.mer_request().matched_route_name() == "pickup_stream"
+        or StringSpan(path) == CAFE_ROUTES.path["dashboard_stream"]()
+    ):
+        admission_class = ADMISSION_NEW_SESSION
+    elif method != "GET" and method != "HEAD" and method != "OPTIONS":
+        admission_class = ADMISSION_MUTATION
+
     record_http_request_counter(env)
+    var inner = next(env)
     var admitted: Effect[MerResponse, MerError[CafeError], CafeEnv]
     if is_probe:
         admitted = inner^
@@ -430,60 +327,32 @@ def _run_cafe_obs_tween(
     ](c, max_render_bytes)
 
 
-def cafe_observability_tween(
-    mut req: MerRequest[CafeEnv],
-    next: MerHandler[CafeError, CafeEnv],
-) -> Effect[MerResponse, MerError[CafeError], CafeEnv]:
-    """Pyramid tween (`under=INGRESS, over=EXCVIEW`) running metrics, maintenance, OTel, and tracker.
-    """
-    var path = req.path()
-    var method = req.method()
-    var is_probe = Bool(match_operational_path(StringSpan(path)))
-    var admission_class = ADMISSION_READ
-    if is_probe:
-        admission_class = ADMISSION_OPERATIONAL
-    elif (
-        req.matched_route_name() == "pickup_stream"
-        or StringSpan(path) == CAFE_ROUTES.path["dashboard_stream"]()
-    ):
-        admission_class = ADMISSION_NEW_SESSION
-    elif method != "GET" and method != "HEAD" and method != "OPTIONS":
-        admission_class = ADMISSION_MUTATION
-    var inner = next(req)
-    return run_with_env[_ObsTweenCap, _run_cafe_obs_tween](
-        req,
-        _ObsTweenCap(
-            path^,
-            req.scope(),
-            is_probe,
-            admission_class,
-            req.max_render_bytes,
-            inner^,
-        ),
-    )
-
-
 # ---------------------------------------------------------------------------
-# 5. Exception, NotFound & Forbidden Views
+# 4. Lossless Exception, NotFound & Forbidden Views
 # ---------------------------------------------------------------------------
 
 
 def cafe_exception_view(
-    mut req: MerRequest[CafeEnv], var err: MerError[CafeError]
+    mut req: MerRequest, var err: MerError[CafeError]
 ) -> Effect[MerResponse, MerError[CafeError], CafeEnv]:
-    """Translate domain/HTTP/web/ASGI errors into redacted Cafe JSON preserving RFC 9110 headers.
+    """Translate domain/HTTP/SQL/identity/web/ASGI errors into redacted Cafe JSON.
+
+    Propagates retryable Turso MVCC SQL conflicts directly so `mer_tm` aborts and
+    `mer_retry` retries before outer `cafe_obs` converts any final exhausted error.
     """
+    if err.is_sql_retryable_conflict():
+        return req.fail[MerResponse, CafeError, CafeEnv](err^)
     var resp = build_cafe_error_response(
         err^,
         req.construction_memory(),
         req.payload_allocator(),
         req.max_render_bytes,
     )
-    return req.succeed[MerResponse, CafeError](resp^)
+    return req.succeed[MerResponse, CafeError, CafeEnv](resp^)
 
 
 def cafe_notfound_view(
-    mut req: MerRequest[CafeEnv], var err: MerError[CafeError]
+    mut req: MerRequest, var err: MerError[CafeError]
 ) -> Effect[MerResponse, MerError[CafeError], CafeEnv]:
     """Return redacted 404 JSON for unmatched routes."""
     _ = err^
@@ -494,11 +363,11 @@ def cafe_notfound_view(
         req.payload_allocator(),
         req.max_render_bytes,
     )
-    return req.succeed[MerResponse, CafeError](resp^)
+    return req.succeed[MerResponse, CafeError, CafeEnv](resp^)
 
 
 def cafe_forbidden_view(
-    mut req: MerRequest[CafeEnv], var err: MerError[CafeError]
+    mut req: MerRequest, var err: MerError[CafeError]
 ) -> Effect[MerResponse, MerError[CafeError], CafeEnv]:
     """Return 401 when unauthenticated, 403 `csrf_required` on CSRF failure, or 403 `forbidden`.
     """
@@ -506,13 +375,9 @@ def cafe_forbidden_view(
     var code: StaticString = "forbidden"
     if err.is_csrf():
         code = "csrf_required"
-    else:
-        var authed = False
-        if case .some(ref g) = req.identity_grant():
-            authed = g.authenticated
-        if not authed:
-            status = UInt16(401)
-            code = "unauthorized"
+    elif not req.is_authenticated():
+        status = UInt16(401)
+        code = "unauthorized"
     _ = err^
     var resp = build_cafe_api_error_response(
         status,
@@ -521,4 +386,4 @@ def cafe_forbidden_view(
         req.payload_allocator(),
         req.max_render_bytes,
     )
-    return req.succeed[MerResponse, CafeError](resp^)
+    return req.succeed[MerResponse, CafeError, CafeEnv](resp^)

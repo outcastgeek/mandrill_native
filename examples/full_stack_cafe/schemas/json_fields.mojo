@@ -37,10 +37,9 @@ def _decode_form(
 
 
 def _try_parse_i64_span(s: StringSpan) -> Optional[Int64]:
-    var parsed = ManagedNumber.parse(s.as_bytes())
-    if not parsed:
-        return None
-    return parsed.value().as_i64()
+    if case .some(num) = ManagedNumber.parse(s.as_bytes()):
+        return num.as_i64()
+    return None
 
 
 def _json_opt_str[
@@ -180,10 +179,9 @@ def extract_collect_input[
     var oid_str = params.get_string("order_id").or_else(String(""))
     var order_id = Int64(0)
     if oid_str.byte_length() > 0:
-        var parsed = _try_parse_i64_span(StringSpan(oid_str))
-        if not parsed:
+        guard case .some(val) = _try_parse_i64_span(StringSpan(oid_str)) else:
             raise WebError.metadata(String("invalid order_id form field"))
-        order_id = parsed.value()
+        order_id = val
     return CollectInput(
         order_id,
         params.get_string("item").or_else(String("")),
@@ -265,10 +263,11 @@ def extract_place_order_input[
     )
     var form_qty = Int64(1)
     if form_qty_str.byte_length() > 0:
-        var parsed = _try_parse_i64_span(StringSpan(form_qty_str))
-        if not parsed:
+        guard case .some(val) = _try_parse_i64_span(
+            StringSpan(form_qty_str)
+        ) else:
             raise WebError.metadata(String("invalid quantity form field"))
-        form_qty = parsed.value()
+        form_qty = val
     return PlaceOrderInput(
         form_item^,
         OrderCustomization(
@@ -307,7 +306,8 @@ def extract_order_id_field[
         oid_str = params.require_string("order_id")
     except err:
         raise _map_asgi_form_error(err, "order_id must be positive")
-    var parsed = _try_parse_i64_span(StringSpan(oid_str))
-    if not parsed or parsed.value() <= Int64(0):
+    guard case .some(val) = _try_parse_i64_span(StringSpan(oid_str)) else:
         raise WebError.metadata(String("order_id must be positive"))
-    return parsed.value()
+    if val <= Int64(0):
+        raise WebError.metadata(String("order_id must be positive"))
+    return val

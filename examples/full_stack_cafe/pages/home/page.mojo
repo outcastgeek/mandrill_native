@@ -1,18 +1,19 @@
 """Pure-Mojo `effect_html` `HomePageView` content node for `GET /{lang}`."""
 
 from effect_html import HtmlNode, HtmlSink, frag
-from vite_manifest import asset_url
 from ...database import MenuItem
 from ...i18n import CafeTranslator
-from ...routes import CAFE_ROUTES
+from ..theme import CAFE_VITE_ASSETS
 from .drinks import HomeDrinksNode
 from .hero_stats import HomeStatsNode, home_hero
 from .stack_tour import HomeStackTourNode
 from .ws_widget import HomeWsConsoleNode
 
-comptime HOME_JS_SRC: StaticString = CAFE_ROUTES.static_path_const[
-    "static", asset_url["assets/js/home.js"]()
-]()
+
+@inline(.always)
+def home_js_src() -> StaticString:
+    """Resolve the hashed Vite home page script URL zero-copy from `.rodata`."""
+    return CAFE_VITE_ASSETS.asset_url["assets/js/home.js"]()
 
 
 @fieldwise_init
@@ -41,7 +42,7 @@ struct HomePageView[tr_o: ImmOrigin](HtmlNode):
                 self.orders_collected,
                 self.ws_messages,
             ),
-            HomeDrinksNode(self.tr, self.items),
+            HomeDrinksNode(self.tr, Span(self.items)),
             HomeWsConsoleNode(self.tr),
             HomeStackTourNode(self.tr),
         ].emit_node(sink)

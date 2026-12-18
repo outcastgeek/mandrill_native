@@ -1,16 +1,17 @@
 """Pure-Mojo `effect_html` `MenuPageView` content node for `GET /{lang}/menu`."""
 
 from effect_html import HtmlNode, HtmlSink, frag
-from vite_manifest import asset_url
 from ...database import MenuItem
 from ...i18n import CafeTranslator
-from ...routes import CAFE_ROUTES
+from ..theme import CAFE_VITE_ASSETS
 from .cards import MenuCtaNode, MenuDrinkBoardNode
 from .header import menu_header
 
-comptime MENU_JS_SRC: StaticString = CAFE_ROUTES.static_path_const[
-    "static", asset_url["assets/js/menu.js"]()
-]()
+
+@inline(.always)
+def menu_js_src() -> StaticString:
+    """Resolve the hashed Vite menu page script URL zero-copy from `.rodata`."""
+    return CAFE_VITE_ASSETS.asset_url["assets/js/menu.js"]()
 
 
 @fieldwise_init
@@ -26,6 +27,6 @@ struct MenuPageView[tr_o: ImmOrigin](HtmlNode):
     def emit_node[o: MutOrigin](self, mut sink: HtmlSink[o]):
         frag[
             menu_header(self.tr, self.roast_batch, self.orders_summary),
-            MenuDrinkBoardNode(self.tr, self.items),
+            MenuDrinkBoardNode(self.tr, Span(self.items)),
             MenuCtaNode(self.tr),
         ].emit_node(sink)

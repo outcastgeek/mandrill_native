@@ -81,7 +81,7 @@ def _start_csrf(
 
 
 def csrf_view(
-    mut req: MerRequest[CafeEnv],
+    mut req: MerRequest,
 ) -> Effect[MerResponse, MerError[CafeError], CafeEnv]:
     """Bound `@mpkgs/mer` view for `GET /identity/csrf`."""
     return run_with_env[Optional[AsgiScope], _start_csrf](req, req.scope())

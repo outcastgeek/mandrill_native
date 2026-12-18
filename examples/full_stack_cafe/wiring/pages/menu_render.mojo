@@ -29,9 +29,9 @@ from ...env import CafeEnv
 from ...i18n import CafeI18n
 from ...pages import (
     CafeDocHead,
-    MENU_JS_SRC,
     MenuPageView,
     cafe_document,
+    menu_js_src,
     storefront_group,
 )
 from ...routes import CafeRouteCfg
@@ -172,7 +172,7 @@ def render_menu_with_caches(
             tr.str["menu_title"](),
             nonce^,
             bootstrap_json^,
-            MENU_JS_SRC,
+            menu_js_src(),
             menu_json=menu_json^,
             origin=req_origin^,
             current_path=req_path.copy(),

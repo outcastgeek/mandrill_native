@@ -3,7 +3,7 @@
 from .bag_drawer import CafeOrderOverlaysNode, OrderBagDrawerNode
 from .chrome import CafeFooterNode, CafeNavbarNode
 from .customizer_dialog import DrinkCustomizerDialogNode
-from .head import CAFE_CSS_HREF, CafeHeadNode, cafe_head
+from .head import CAFE_VITE_ASSETS, CafeHeadNode, cafe_css_href, cafe_head
 from .layout import (
     CafeContainerWrap,
     CafeDocHead,

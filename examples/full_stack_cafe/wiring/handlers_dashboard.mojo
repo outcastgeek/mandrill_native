@@ -25,9 +25,9 @@ from ..env import CafeEnv
 from ..i18n import CafeI18n
 from ..pages import (
     CafeDocHead,
-    DASHBOARD_JS_SRC,
     DashboardPageView,
     cafe_document,
+    dashboard_js_src,
     standard_group,
 )
 from ..routes import CafeRouteCfg
@@ -150,7 +150,7 @@ def _render_dashboard_html(
             title^,
             nonce^,
             bootstrap_json^,
-            DASHBOARD_JS_SRC,
+            dashboard_js_src(),
             body_data_init=datastar_init^,
             origin=req_origin^,
             current_path=current_path.copy(),
@@ -251,27 +251,18 @@ def _start_dashboard_page(
 
 
 def dashboard_page_view(
-    mut req: MerRequest[CafeEnv],
+    mut req: MerRequest,
 ) -> Effect[MerResponse, MerError[CafeError], CafeEnv]:
-    """Bound `@mpkgs/mer` view for `GET /{lang}/dashboard`."""
+    """Bound `@mpkgs/mer` view for `GET /{lang}/dashboard` (permission `"dashboard.view"` enforced by `IdentitySecurityPolicy`)."""
     guard case .some(canon_lang) = validate_matchdict_locale[CafeI18n](
         req
     ) else:
-        return req.fail[MerResponse, CafeError](
+        return req.fail[MerResponse, CafeError, CafeEnv](
             mer_http_err(UInt16(404), "not_found")
         )
-    var grant_opt = req.identity_grant()
-    if not grant_opt:
-        return req.fail[MerResponse, CafeError](
+    guard case .some(var uname) = req.authenticated_userid() else:
+        return req.fail[MerResponse, CafeError, CafeEnv](
             mer_http_err(UInt16(401), "unauthorized")
-        )
-    var sg = grant_opt.take()
-    var is_op = sg.authenticated and (
-        sg.has_role("operator") or sg.has_role("OPERATOR")
-    )
-    if not is_op:
-        return req.fail[MerResponse, CafeError](
-            mer_http_err(UInt16(403), "operator_required")
         )
     var req_root_path = String("")
     if case .some(sc) = req.scope():
@@ -280,7 +271,5 @@ def dashboard_page_view(
     var current_path = req.path()
     return run_with_env[_DashUserCap, _start_dashboard_page](
         req,
-        _DashUserCap(
-            sg.username.copy(), canon_lang, req_origin^, current_path^
-        ),
+        _DashUserCap(uname^, canon_lang, req_origin^, current_path^),
     )

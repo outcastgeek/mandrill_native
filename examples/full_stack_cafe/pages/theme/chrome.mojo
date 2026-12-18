@@ -66,6 +66,8 @@ struct CafeNavbarNode[tr_o: ImmOrigin, p_o: ImmOrigin](HtmlNode):
         var pickup_href = self.tr.path["pickup_page"]()
         var stream_href = self.tr.path["pickup_stream"]()
         var dashboard_href = self.tr.path["dashboard_page"]()
+        var admin_roles_href = self.tr.path["admin_roles_page"]()
+        var admin_accounts_href = self.tr.path["admin_accounts_page"]()
         var health_href = self.tr.path["health"]()
         var en_href = self.tr.switch_locale(self.current_path, "en-US")
         var fr_href = self.tr.switch_locale(self.current_path, "fr")
@@ -113,6 +115,22 @@ struct CafeNavbarNode[tr_o: ImmOrigin, p_o: ImmOrigin](HtmlNode):
                         href=dashboard_href,
                         cls="nav-link",
                     )[self.tr.t["nav_dashboard"]()],
+                    a(
+                        when_attr(
+                            self.active_route == "admin_roles_page",
+                            cls("active"),
+                        ),
+                        href=admin_roles_href,
+                        cls="nav-link",
+                    )[self.tr.t["nav_admin_roles"]()],
+                    a(
+                        when_attr(
+                            self.active_route == "admin_accounts_page",
+                            cls("active"),
+                        ),
+                        href=admin_accounts_href,
+                        cls="nav-link",
+                    )[self.tr.t["nav_admin_accounts"]()],
                 ],
                 div(cls="nav-tools")[
                     when(self.show_bag_trigger)[

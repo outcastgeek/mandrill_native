@@ -1,6 +1,6 @@
-"""Async SQL views, auth/CSRF mutations, outer headers tween, `BeforeRender` subscriber,
-custom 404/403 exception views, and live SQL HTML5 DSD Suspense stream for
-`examples/mer_traversal_cms`.
+"""Async Turso MVCC views, Pyramid 2.0 `IdentitySecurityPolicy` auth/CSRF workflows,
+env-first outer headers tween, native `BeforeRender` subscriber, lossless `EXCVIEW`
+404/403 views, and live SQL HTML5 DSD Suspense stream for `examples/mer_traversal_cms`.
 """
 
 from std.collections.string import StringSpan
@@ -8,30 +8,42 @@ from effect import (
     Effect,
     EffectConstruction,
     Outcome,
-    PreparedMemory,
     RegionAllocator,
 )
 from effect.core.capture import UnsafeAuditedCapture
-from asgi import FieldBounds, FormPolicy, HTTP_UNSTARTED, HttpResponseHandle
+from asgi import FieldBounds, FormPolicy, HttpPhase, HttpResponseHandle
 from effect_html import HtmlNode, frag, h1, thread
-from effect_sql import OneShotStatement, SqlBatch, SqlError, SqlRowSet
+from effect_sql import SqlBatch, SqlError, SqlRowSet
+from effect_server_identity import (
+    AntiforgeryBundle,
+    CompletedLogin,
+    HttpHeader,
+    IdentityError,
+    LoginResult,
+    SecretBytes,
+)
 from mer import (
     BeforeRenderEvent,
-    DefaultCsrfOptions,
     HttpError,
+    MerAuthHeaders,
+    MerConfigSpec,
+    MerEnvHandler,
     MerError,
     MerFormParams,
-    MerHandler,
     MerIdentity,
     MerRequest,
     MerResponse,
-    MerSession,
+    MerSubscriberRegistry,
     mer_on_memory_error,
+    notify_configured_before_render,
     render_html_response,
     render_writable_json,
-    verify_csrf_or_raise,
 )
-from mer.renderers import stream_suspense_dsd_slot_response
+from mer.renderers import (
+    render_to_response_for_config,
+    stream_suspense_dsd_slot_response,
+)
+from mer.security import forget, remember
 from mer.security.csrf import DEFAULT_CSRF_HEADER
 from .db import (
     CMS_DASHBOARD_RECENT_LIMIT,
@@ -48,6 +60,7 @@ from .db import (
     build_node_lineage,
     build_restore_revision_batch,
     build_update_node_batch,
+    cms_identity_construction,
     cms_sql_construction,
     decode_nodes,
     decode_recent_revisions,
@@ -57,6 +70,7 @@ from .db import (
     is_valid_acl_preset,
     is_valid_kind,
     is_valid_slug,
+    lift_identity_effect,
     lift_sql_effect,
     list_children_of,
     sql_err_to_mer,
@@ -93,13 +107,9 @@ from .routes import (
 )
 from .traversal import (
     CMS_NODE_ID_KEY,
-    authenticate_demo_user,
+    build_acl_lineage_child_to_root,
     can_identity_view_node,
-    derive_cms_csrf_token,
-    identity_from_session,
     identity_has_role,
-    load_cms_session,
-    save_cms_session,
 )
 
 comptime CMS_FORM_POLICY = FormPolicy.bytes(
@@ -115,83 +125,23 @@ comptime CMS_MAX_STREAM_SUFFIX_BYTES: Int = 4096
 
 
 # ---------------------------------------------------------------------------
-# 1. Shared Request Snapshot, CSRF/Session Helpers & Async Pipelines
+# 1. Shared Captures, Identity/CSRF Helpers & Async DB Pipelines
 # ---------------------------------------------------------------------------
 
 
-struct _CmsReqSnap(Movable, UnsafeAuditedCapture):
-    var construction: PreparedMemory
-    var payload_alloc: RegionAllocator
-    var max_render_bytes: Int
-    var node_id: Int64
-    var path: String
-    var route_name: String
-    var view_name: String
-    var virtual_root: String
-    var nonce: String
-    var search_query: String
-    var csrf_header: String
-    var scheme: String
-    var host: String
-    var origin_hdr: String
-    var referer_hdr: String
-    var session: MerSession
+@fieldwise_init
+struct _CsrfBundle(Copyable, Movable, UnsafeAuditedCapture):
+    var token: String
+    var set_cookie: String
 
     @staticmethod
     def audit_capture():
-        MerSession.audit_capture()
-
-    def __init__(
-        out self,
-        var construction: PreparedMemory,
-        var payload_alloc: RegionAllocator,
-        max_render_bytes: Int,
-        node_id: Int64,
-        path: String,
-        route_name: String,
-        view_name: String,
-        virtual_root: String,
-        nonce: String,
-        search_query: String,
-        csrf_header: String,
-        scheme: String,
-        host: String,
-        origin_hdr: String,
-        referer_hdr: String,
-        var session: MerSession,
-    ):
-        self.construction = construction^
-        self.payload_alloc = payload_alloc^
-        self.max_render_bytes = max_render_bytes
-        self.node_id = node_id
-        self.path = path.copy()
-        self.route_name = route_name.copy()
-        self.view_name = view_name.copy()
-        self.virtual_root = virtual_root.copy()
-        self.nonce = nonce.copy()
-        self.search_query = search_query.copy()
-        self.csrf_header = csrf_header.copy()
-        self.scheme = scheme.copy()
-        self.host = host.copy()
-        self.origin_hdr = origin_hdr.copy()
-        self.referer_hdr = referer_hdr.copy()
-        self.session = session^
-
-    def mer_c(
-        self,
-    ) raises MerError[NoneType] -> EffectConstruction[
-        MerError[NoneType], CmsEnv
-    ]:
-        try:
-            return EffectConstruction[MerError[NoneType], CmsEnv](
-                self.construction.try_clone(), mer_on_memory_error[NoneType]
-            )
-        except mem_err:
-            raise MerError[NoneType].from_memory(mem_err)
+        pass
 
 
 @fieldwise_init
-struct _FormFields(Copyable, UnsafeAuditedCapture):
+struct _FormFields(Copyable, Movable, UnsafeAuditedCapture):
+    var csrf_token: String
     var title: String
     var summary: String
     var body_md: String
@@ -207,58 +157,78 @@ struct _FormFields(Copyable, UnsafeAuditedCapture):
         pass
 
 
-struct _FormCap(Movable, UnsafeAuditedCapture):
-    var snap: _CmsReqSnap
-    var fields: _FormFields
+struct _QueryCsrfCap(Movable, UnsafeAuditedCapture):
+    var search_query: String
+    var csrf: _CsrfBundle
 
     @staticmethod
     def audit_capture():
-        _CmsReqSnap.audit_capture()
-        _FormFields.audit_capture()
+        _CsrfBundle.audit_capture()
 
-    def __init__(out self, var snap: _CmsReqSnap, var fields: _FormFields):
-        self.snap = snap^
-        self.fields = fields^
+    def __init__(out self, search_query: String, var csrf: _CsrfBundle):
+        self.search_query = search_query.copy()
+        self.csrf = csrf^
 
-    def into_parts(deinit self) -> Tuple[_CmsReqSnap, _FormFields]:
-        return (self.snap^, self.fields^)
+    def into_parts(deinit self) -> Tuple[String, _CsrfBundle]:
+        return (self.search_query^, self.csrf^)
 
 
-struct _NodesSnapCap(Movable, UnsafeAuditedCapture):
-    var snap: _CmsReqSnap
+struct _NodesCsrfCap(Movable, UnsafeAuditedCapture):
+    var search_query: String
+    var csrf: _CsrfBundle
     var all_nodes: List[CmsNode]
 
     @staticmethod
     def audit_capture():
-        _CmsReqSnap.audit_capture()
+        _CsrfBundle.audit_capture()
         CmsNode.audit_capture()
 
-    def __init__(out self, var snap: _CmsReqSnap, var all_nodes: List[CmsNode]):
-        self.snap = snap^
+    def __init__(
+        out self,
+        search_query: String,
+        var csrf: _CsrfBundle,
+        var all_nodes: List[CmsNode],
+    ):
+        self.search_query = search_query.copy()
+        self.csrf = csrf^
         self.all_nodes = all_nodes^
 
-    def into_parts(deinit self) -> Tuple[_CmsReqSnap, List[CmsNode]]:
-        return (self.snap^, self.all_nodes^)
+    def into_parts(deinit self) -> Tuple[String, _CsrfBundle, List[CmsNode]]:
+        return (self.search_query^, self.csrf^, self.all_nodes^)
 
 
 struct _RedirectCap(Movable, UnsafeAuditedCapture):
-    var snap: _CmsReqSnap
     var location: String
     var flash_msg: String
 
     @staticmethod
     def audit_capture():
-        _CmsReqSnap.audit_capture()
+        pass
 
-    def __init__(
-        out self, var snap: _CmsReqSnap, location: String, flash_msg: String
-    ):
-        self.snap = snap^
+    def __init__(out self, location: String, flash_msg: String):
         self.location = location.copy()
         self.flash_msg = flash_msg.copy()
 
-    def into_parts(deinit self) -> Tuple[_CmsReqSnap, String, String]:
-        return (self.snap^, self.location^, self.flash_msg^)
+    def into_parts(deinit self) -> Tuple[String, String]:
+        return (self.location^, self.flash_msg^)
+
+
+struct _RestoreCap(Movable, UnsafeAuditedCapture):
+    var node: CmsNode
+    var dest: String
+    var target_rev: Int64
+
+    @staticmethod
+    def audit_capture():
+        CmsNode.audit_capture()
+
+    def __init__(out self, node: CmsNode, dest: String, target_rev: Int64):
+        self.node = node.copy()
+        self.dest = dest.copy()
+        self.target_rev = target_rev
+
+    def into_parts(deinit self) -> Tuple[CmsNode, String, Int64]:
+        return (self.node^, self.dest^, self.target_rev)
 
 
 def _parse_i64_or(text: String, default: Int64) -> Int64:
@@ -299,156 +269,147 @@ def _trim_ws(s: String) -> String:
     )
 
 
-def _snapshot_request(
-    req: MerRequest[CmsEnv], search_query: String = String("")
-) raises MerError[NoneType] -> _CmsReqSnap:
+def _resolve_max_render_bytes(
+    req: MerRequest,
+) raises MerError[NoneType] -> Int:
     if req.max_render_bytes <= 0:
         raise MerError[NoneType].config(
             String("CMS views require strictly positive req.max_render_bytes")
         )
-    var c_mem: PreparedMemory
-    var p_alloc: RegionAllocator
-    try:
-        c_mem = req.construction_memory().try_clone()
-        p_alloc = req.payload_allocator().try_clone()
-    except mem_err:
-        raise MerError[NoneType].from_memory(mem_err)
-    return _CmsReqSnap(
-        c_mem^,
-        p_alloc^,
-        req.max_render_bytes,
-        _parse_i64_or(req.matchdict_or(CMS_NODE_ID_KEY, String("0")), Int64(0)),
-        req.path(),
-        req.matched_route_name(),
-        req.view_name.copy(),
-        req.virtual_root_path.copy(),
-        _opt_str(req.nonce()),
-        search_query,
-        _opt_str(req.header(DEFAULT_CSRF_HEADER)),
-        req.scheme(),
-        req.host(),
-        _opt_str(req.header("origin")),
-        _opt_str(req.header("referer")),
-        load_cms_session(req),
+    return req.max_render_bytes
+
+
+def _current_node_id(req: MerRequest) -> Int64:
+    return _parse_i64_or(
+        req.matchdict_or(CMS_NODE_ID_KEY, String("0")), Int64(0)
     )
 
 
-def _snap_succeed(
-    snap: _CmsReqSnap, var resp: MerResponse
-) -> Effect[MerResponse, MerError[NoneType], CmsEnv]:
-    var mc: EffectConstruction[MerError[NoneType], CmsEnv]
-    try:
-        mc = EffectConstruction[MerError[NoneType], CmsEnv](
-            snap.construction.try_clone(), mer_on_memory_error[NoneType]
-        )
-    except mem_err:
-        _ = resp^
-        return Effect[MerResponse, MerError[NoneType], CmsEnv].refused(
-            mem_err^, mer_on_memory_error[NoneType]
-        )
-    return Effect[
-        MerResponse, MerError[NoneType], CmsEnv
-    ].from_result_once_with_storage(
-        mc, Outcome[MerResponse, MerError[NoneType]].success(resp^)
-    )
-
-
-def _snap_fail(
-    snap: _CmsReqSnap, var err: MerError[NoneType]
-) -> Effect[MerResponse, MerError[NoneType], CmsEnv]:
-    var mc: EffectConstruction[MerError[NoneType], CmsEnv]
-    try:
-        mc = EffectConstruction[MerError[NoneType], CmsEnv](
-            snap.construction.try_clone(), mer_on_memory_error[NoneType]
-        )
-    except mem_err:
-        _ = err^
-        return Effect[MerResponse, MerError[NoneType], CmsEnv].refused(
-            mem_err^, mer_on_memory_error[NoneType]
-        )
-    return Effect[
-        MerResponse, MerError[NoneType], CmsEnv
-    ].from_result_once_with_storage(
-        mc, Outcome[MerResponse, MerError[NoneType]].failure(err^)
-    )
-
-
-def _verify_form_csrf(
-    snap: _CmsReqSnap, form: MerFormParams
-) raises MerError[NoneType]:
-    var check_req: MerRequest[CmsEnv]
-    try:
-        check_req = MerRequest[CmsEnv].dummy(
-            String("POST"),
-            snap.path,
-            snap.construction,
-            snap.payload_alloc,
-            scheme=snap.scheme,
-            host=snap.host,
-        )
-    except mem_err:
-        raise MerError[NoneType].from_memory(mem_err)
-    if snap.csrf_header.byte_length() > 0:
-        check_req.set_dummy_header(
-            String(DEFAULT_CSRF_HEADER), snap.csrf_header
-        )
-    if snap.origin_hdr.byte_length() > 0:
-        check_req.set_dummy_header(String("origin"), snap.origin_hdr)
-    if snap.referer_hdr.byte_length() > 0:
-        check_req.set_dummy_header(String("referer"), snap.referer_hdr)
-    verify_csrf_or_raise[NoneType, CmsEnv](
-        check_req,
-        snap.session.csrf_token(),
-        DefaultCsrfOptions(),
-        form.get_string("csrf_token"),
-    )
-
-
-def _filter_visible(id: MerIdentity, all_nodes: List[CmsNode]) -> List[CmsNode]:
+def _filter_visible(
+    req: MerRequest, all_nodes: List[CmsNode]
+) -> List[CmsNode]:
     var out = List[CmsNode]()
     for i in range(len(all_nodes)):
-        if can_identity_view_node(id, all_nodes[i].id, all_nodes):
+        var acl_lineage = build_acl_lineage_child_to_root(
+            build_node_lineage(all_nodes[i].id, all_nodes)
+        )
+        if req.has_permission(String("view"), acl_lineage).is_allowed():
             out.append(all_nodes[i].copy())
     return out^
 
 
-def _render_shell_snap[
+def _can_req_view_node(
+    req: MerRequest, node_id: Int64, all_nodes: List[CmsNode]
+) -> Bool:
+    var acl_lineage = build_acl_lineage_child_to_root(
+        build_node_lineage(node_id, all_nodes)
+    )
+    return req.has_permission(String("view"), acl_lineage).is_allowed()
+
+
+def _collect_antiforgery_headers(
+    req: MerRequest,
+    include_csrf_header: Bool = False,
+    override_csrf_token: String = String(""),
+) -> List[HttpHeader]:
+    var hdrs = List[HttpHeader]()
+    if case .some(ref cookie_val) = req.header("cookie"):
+        if cookie_val.byte_length() > 0:
+            hdrs.append(HttpHeader(String("cookie"), cookie_val.copy()))
+    if case .some(ref origin_val) = req.header("origin"):
+        if origin_val.byte_length() > 0:
+            hdrs.append(HttpHeader(String("origin"), origin_val.copy()))
+    if case .some(ref sfs_val) = req.header("sec-fetch-site"):
+        if sfs_val.byte_length() > 0:
+            hdrs.append(HttpHeader(String("sec-fetch-site"), sfs_val.copy()))
+    if override_csrf_token.byte_length() > 0:
+        hdrs.append(
+            HttpHeader(String("x-csrf-token"), override_csrf_token.copy())
+        )
+    elif include_csrf_header:
+        if case .some(ref tok) = req.header(DEFAULT_CSRF_HEADER):
+            if tok.byte_length() > 0:
+                hdrs.append(HttpHeader(String("x-csrf-token"), tok.copy()))
+        elif case .some(ref native_tok) = req.header("x-identity-csrf"):
+            if native_tok.byte_length() > 0:
+                hdrs.append(
+                    HttpHeader(String("x-identity-csrf"), native_tok.copy())
+                )
+    return hdrs^
+
+
+def _antiforgery_bundle_to_csrf(
+    cap: NoneType, var bundle: AntiforgeryBundle
+) -> _CsrfBundle:
+    _ = cap
+    var tok = bundle.token.copy_to_string()
+    var sc = bundle.set_cookie_header.copy_to_string()
+    _ = bundle^
+    return _CsrfBundle(tok^, sc^)
+
+
+def _issue_csrf_if_authenticated(
+    mut env: CmsEnv,
+) -> Effect[_CsrfBundle, MerError[NoneType], CmsEnv]:
+    if not env.mer_request().is_authenticated():
+        return env.succeed[_CsrfBundle, NoneType](
+            _CsrfBundle(String(""), String(""))
+        )
+    var mer_c: EffectConstruction[MerError[NoneType], CmsEnv]
+    var id_c: EffectConstruction[IdentityError, CmsEnv]
+    try:
+        mer_c = env.effect_construction[NoneType]()
+        id_c = cms_identity_construction(env.memory())
+    except mem_err:
+        return Effect[_CsrfBundle, MerError[NoneType], CmsEnv].refused(
+            mem_err^, mer_on_memory_error[NoneType]
+        )
+    var hdrs = _collect_antiforgery_headers(
+        env.mer_request(), include_csrf_header=False
+    )
+    var csrf_eff = env.identity().issue_antiforgery(id_c, hdrs^)
+    var mapped = csrf_eff^.map_with_storage[
+        NoneType, _CsrfBundle, _antiforgery_bundle_to_csrf
+    ](id_c, NoneType())
+    return lift_identity_effect(mapped^, mer_c)
+
+
+def _render_shell_for_request[
     Body: HtmlNode
 ](
-    mut snap: _CmsReqSnap,
+    req: MerRequest,
     page_name: String,
     page_title: String,
     active_rel: String,
     var visible: List[CmsNode],
     var body: Body,
+    csrf: _CsrfBundle,
+    search_query: String = String(""),
     status_code: UInt16 = UInt16(200),
 ) raises MerError[NoneType] -> MerResponse:
-    var id = identity_from_session(snap.session)
-    var username = _opt_str(id.userid)
+    var max_rb = _resolve_max_render_bytes(req)
+    var id = req.identity()
+    var username = _opt_str(req.authenticated_userid())
     var is_admin = identity_has_role(id, String("admin"))
     var is_editor = identity_has_role(id, String("editor"))
     var primary_role = String("admin") if is_admin else (
         String("editor") if is_editor else (
-            String("viewer") if username.byte_length() > 0 else String("guest")
+            String("viewer") if req.is_authenticated() else String("guest")
         )
     )
     var roles_label = String(
         "admin, editor"
     ) if is_admin else primary_role.copy()
-    var flashes = snap.session.pop_flash()
-    var flash_msg = String("")
-    for fi in range(len(flashes)):
-        if fi > 0:
-            flash_msg += " · "
-        flash_msg += flashes[fi]
-    var flash_tone = String("success") if len(flashes) > 0 else String("info")
-    var csrf_token = snap.session.csrf_token()
+    var flash_msg = req.query_param("flash")
+    var flash_tone = String("success") if flash_msg.byte_length() > 0 else String(
+        "info"
+    )
     var page = thread(
         cms_document(
             page_title.copy(),
-            snap.nonce.copy(),
+            _opt_str(req.nonce()),
             page_id=page_name.copy(),
-            csrf_token=csrf_token.copy(),
+            csrf_token=csrf.token.copy(),
             flash_msg=flash_msg.copy(),
             flash_tone=flash_tone^,
         ),
@@ -456,22 +417,23 @@ def _render_shell_snap[
             username^,
             roles_label^,
             primary_role^,
-            csrf_token^,
+            csrf.token.copy(),
             active_rel.copy(),
             flash_msg^,
-            snap.search_query.copy(),
-            snap.virtual_root.copy(),
+            search_query.copy(),
+            req.virtual_root_path.copy(),
             visible^,
         ),
         body^,
     )
     var resp = render_html_response[type_of(page)](
         page,
-        snap.payload_alloc,
-        snap.max_render_bytes,
+        req.payload_allocator(),
+        max_rb,
         status_code=status_code,
     )
-    save_cms_session(snap.session, resp)
+    if csrf.set_cookie.byte_length() > 0:
+        resp = resp^.add_header(String("set-cookie"), csrf.set_cookie.copy())
     return resp^.set_header(String("X-Mer-Renderer"), String("html"))
 
 
@@ -479,108 +441,150 @@ def _finish_batch_redirect(
     var cap: _RedirectCap, var affected: UInt64, mut env: CmsEnv
 ) -> Effect[MerResponse, MerError[NoneType], CmsEnv]:
     _ = affected
-    _ = env
-    var snap, loc, flash_msg = cap^.into_parts()
-    snap.session.flash(flash_msg)
+    var loc, flash_msg = cap^.into_parts()
     var resp = MerResponse.redirect(loc, status_code=UInt16(303))
-    try:
-        save_cms_session(snap.session, resp)
-    except mer_err:
-        return _snap_fail(snap, mer_err^)
-    return _snap_succeed(snap, resp^)
+    if flash_msg.byte_length() > 0:
+        resp = resp^.set_header(String("X-Mer-Flash"), flash_msg)
+    return env.succeed[MerResponse, NoneType](resp^)
 
 
-def _run_batch_redirect(
-    var snap: _CmsReqSnap,
+def _run_dbsession_batch_redirect(
     var batch: SqlBatch,
     dest: String,
     flash_msg: String,
     mut env: CmsEnv,
 ) -> Effect[MerResponse, MerError[NoneType], CmsEnv]:
+    """Execute write batch inside the active `mer_tm` Turso MVCC `BEGIN CONCURRENT` transaction."""
     var mer_c: EffectConstruction[MerError[NoneType], CmsEnv]
     var sql_c: EffectConstruction[SqlError, CmsEnv]
     try:
-        mer_c = EffectConstruction[MerError[NoneType], CmsEnv](
-            snap.construction.try_clone(), mer_on_memory_error[NoneType]
-        )
+        mer_c = env.effect_construction[NoneType]()
         sql_c = cms_sql_construction(env.memory())
     except mem_err:
         _ = batch^
-        return _snap_fail(snap, MerError[NoneType].from_memory(mem_err))
-    return lift_sql_effect(
-        env.sql_client().batch(sql_c, batch^), mer_c
-    ).flat_map_once_with_storage[
+        return Effect[MerResponse, MerError[NoneType], CmsEnv].refused(
+            mem_err^, mer_on_memory_error[NoneType]
+        )
+    var batch_eff: Effect[UInt64, SqlError, CmsEnv]
+    try:
+        batch_eff = env.dbsession().batch(sql_c, batch^)
+    except mer_err:
+        return env.fail[MerResponse, NoneType](mer_err^)
+    return lift_sql_effect(batch_eff^, mer_c).flat_map_once_with_storage[
         _RedirectCap, MerResponse, _finish_batch_redirect
-    ](
-        mer_c, _RedirectCap(snap^, dest, flash_msg)
+    ](mer_c, _RedirectCap(dest, flash_msg))
+
+
+def _query_all_nodes_after_csrf[
+    Cont: def(var _QueryCsrfCap, var SqlRowSet, mut CmsEnv) thin -> Effect[
+        MerResponse, MerError[NoneType], CmsEnv
+    ]
+](var search_query: String, var csrf: _CsrfBundle, mut env: CmsEnv) -> Effect[
+    MerResponse, MerError[NoneType], CmsEnv
+]:
+    var mer_c: EffectConstruction[MerError[NoneType], CmsEnv]
+    var sql_c: EffectConstruction[SqlError, CmsEnv]
+    try:
+        mer_c = env.effect_construction[NoneType]()
+        sql_c = cms_sql_construction(env.memory())
+    except mem_err:
+        return Effect[MerResponse, MerError[NoneType], CmsEnv].refused(
+            mem_err^, mer_on_memory_error[NoneType]
+        )
+    var stmt = stmt_list_all_nodes()
+    return lift_sql_effect(
+        env.sql_client().query_rows(sql_c, stmt^), mer_c
+    ).flat_map_once_with_storage[_QueryCsrfCap, MerResponse, Cont](
+        mer_c, _QueryCsrfCap(search_query, csrf^)
     )
 
 
-def _run_all_nodes_query[
-    Cont: def(var _CmsReqSnap, var SqlRowSet, mut CmsEnv) thin -> Effect[
+def _with_csrf_and_all_nodes[
+    Cont: def(var _QueryCsrfCap, var SqlRowSet, mut CmsEnv) thin -> Effect[
         MerResponse, MerError[NoneType], CmsEnv
     ]
-](var s: _CmsReqSnap, var unused: NoneType, mut env: CmsEnv) -> Effect[
+](mut env: CmsEnv, search_query: String = String("")) -> Effect[
     MerResponse, MerError[NoneType], CmsEnv
 ]:
-    _ = unused
-    var mc: EffectConstruction[MerError[NoneType], CmsEnv]
-    var sc: EffectConstruction[SqlError, CmsEnv]
-    try:
-        mc = EffectConstruction[MerError[NoneType], CmsEnv](
-            s.construction.try_clone(), mer_on_memory_error[NoneType]
-        )
-        sc = cms_sql_construction(env.memory())
-    except mem_err:
-        return _snap_fail(s, MerError[NoneType].from_memory(mem_err))
-    var stmt: OneShotStatement
-    try:
-        stmt = stmt_list_all_nodes()
-    except sql_err:
-        return _snap_fail(s, sql_err_to_mer(NoneType(), sql_err^))
-    return lift_sql_effect(
-        env.sql_client().query_rows(sc, stmt^), mc
-    ).flat_map_once_with_storage[_CmsReqSnap, MerResponse, Cont](mc, s^)
-
-
-def _with_all_nodes[
-    Cont: def(var _CmsReqSnap, var SqlRowSet, mut CmsEnv) thin -> Effect[
-        MerResponse, MerError[NoneType], CmsEnv
-    ]
-](req: MerRequest[CmsEnv], search_query: String = String("")) -> Effect[
-    MerResponse, MerError[NoneType], CmsEnv
-]:
-    var snap: _CmsReqSnap
     var mer_c: EffectConstruction[MerError[NoneType], CmsEnv]
     try:
-        snap = _snapshot_request(req, search_query)
-        mer_c = snap.mer_c()
-    except mer_err:
-        return req.fail[MerResponse, NoneType](mer_err^)
-    return (
-        Effect[NoneType, MerError[NoneType], CmsEnv]
-        .from_result_once_with_storage(
-            mer_c, Outcome[NoneType, MerError[NoneType]].success(NoneType())
+        mer_c = env.effect_construction[NoneType]()
+    except mem_err:
+        return Effect[MerResponse, MerError[NoneType], CmsEnv].refused(
+            mem_err^, mer_on_memory_error[NoneType]
         )
-        .flat_map_once_with_storage[
-            _CmsReqSnap, MerResponse, _run_all_nodes_query[Cont]
-        ](mer_c, snap^)
+    return _issue_csrf_if_authenticated(env).flat_map_once_with_storage[
+        String, MerResponse, _query_all_nodes_after_csrf[Cont]
+    ](mer_c, search_query.copy())
+
+
+def _with_all_nodes_no_csrf[
+    Cont: def(var String, var SqlRowSet, mut CmsEnv) thin -> Effect[
+        MerResponse, MerError[NoneType], CmsEnv
+    ]
+](mut env: CmsEnv, search_query: String = String("")) -> Effect[
+    MerResponse, MerError[NoneType], CmsEnv
+]:
+    var mer_c: EffectConstruction[MerError[NoneType], CmsEnv]
+    var sql_c: EffectConstruction[SqlError, CmsEnv]
+    try:
+        mer_c = env.effect_construction[NoneType]()
+        sql_c = cms_sql_construction(env.memory())
+    except mem_err:
+        return Effect[MerResponse, MerError[NoneType], CmsEnv].refused(
+            mem_err^, mer_on_memory_error[NoneType]
+        )
+    var stmt = stmt_list_all_nodes()
+    return lift_sql_effect(
+        env.sql_client().query_rows(sql_c, stmt^), mer_c
+    ).flat_map_once_with_storage[String, MerResponse, Cont](
+        mer_c, search_query.copy()
     )
+
+
+def _validate_csrf_result_then_nodes[
+    Apply: def(var _FormFields, var SqlRowSet, mut CmsEnv) thin -> Effect[
+        MerResponse, MerError[NoneType], CmsEnv
+    ]
+](var fields: _FormFields, var valid: Bool, mut env: CmsEnv) -> Effect[
+    MerResponse, MerError[NoneType], CmsEnv
+]:
+    if not valid:
+        return env.fail[MerResponse, NoneType](
+            MerError[NoneType].csrf_rejected(
+                String("Antiforgery CSRF token verification failed")
+            )
+        )
+    var mer_c: EffectConstruction[MerError[NoneType], CmsEnv]
+    var sql_c: EffectConstruction[SqlError, CmsEnv]
+    try:
+        mer_c = env.effect_construction[NoneType]()
+        sql_c = cms_sql_construction(env.memory())
+    except mem_err:
+        return Effect[MerResponse, MerError[NoneType], CmsEnv].refused(
+            mem_err^, mer_on_memory_error[NoneType]
+        )
+    var stmt = stmt_list_all_nodes()
+    var q_eff: Effect[SqlRowSet, SqlError, CmsEnv]
+    try:
+        q_eff = env.dbsession().query_rows(sql_c, stmt^)
+    except mer_err:
+        return env.fail[MerResponse, NoneType](mer_err^)
+    return lift_sql_effect(q_eff^, mer_c).flat_map_once_with_storage[
+        _FormFields, MerResponse, Apply
+    ](mer_c, fields^)
 
 
 def _csrf_form_then_nodes[
-    Apply: def(var _FormCap, var SqlRowSet, mut CmsEnv) thin -> Effect[
+    Apply: def(var _FormFields, var SqlRowSet, mut CmsEnv) thin -> Effect[
         MerResponse, MerError[NoneType], CmsEnv
     ]
-](var snap: _CmsReqSnap, var form: MerFormParams, mut env: CmsEnv) -> Effect[
+](var unused: NoneType, var form: MerFormParams, mut env: CmsEnv) -> Effect[
     MerResponse, MerError[NoneType], CmsEnv
 ]:
-    try:
-        _verify_form_csrf(snap, form)
-    except mer_err:
-        _ = form^
-        return _snap_fail(snap, mer_err^)
+    _ = unused
     var fields = _FormFields(
+        _trim_ws(_opt_str(form.get_string("csrf_token"))),
         _trim_ws(_opt_str(form.get_string("title"))),
         _trim_ws(_opt_str(form.get_string("summary"))),
         _opt_str(form.get_string("body_md")),
@@ -592,46 +596,55 @@ def _csrf_form_then_nodes[
         _trim_ws(_opt_str(form.get_string("rev_num"))),
     )
     _ = form^
-    var mc: EffectConstruction[MerError[NoneType], CmsEnv]
-    var sc: EffectConstruction[SqlError, CmsEnv]
+    # Honor Layer-1 `identity_rs` `ProtectedRequestGrant` directly when minted!
+    if env.mer_request().antiforgery_verified():
+        return _validate_csrf_result_then_nodes[Apply](fields^, True, env)
+    var mer_c: EffectConstruction[MerError[NoneType], CmsEnv]
+    var id_c: EffectConstruction[IdentityError, CmsEnv]
     try:
-        mc = EffectConstruction[MerError[NoneType], CmsEnv](
-            snap.construction.try_clone(), mer_on_memory_error[NoneType]
-        )
-        sc = cms_sql_construction(env.memory())
+        mer_c = env.effect_construction[NoneType]()
+        id_c = cms_identity_construction(env.memory())
     except mem_err:
-        return _snap_fail(snap, MerError[NoneType].from_memory(mem_err))
-    var stmt: OneShotStatement
-    try:
-        stmt = stmt_list_all_nodes()
-    except sql_err:
-        return _snap_fail(snap, sql_err_to_mer(NoneType(), sql_err^))
-    return lift_sql_effect(
-        env.sql_client().query_rows(sc, stmt^), mc
-    ).flat_map_once_with_storage[_FormCap, MerResponse, Apply](
-        mc, _FormCap(snap^, fields^)
+        return Effect[MerResponse, MerError[NoneType], CmsEnv].refused(
+            mem_err^, mer_on_memory_error[NoneType]
+        )
+    var hdrs = _collect_antiforgery_headers(
+        env.mer_request(),
+        include_csrf_header=True,
+        override_csrf_token=fields.csrf_token,
+    )
+    return lift_identity_effect(
+        env.identity().validate_antiforgery(id_c, hdrs^), mer_c
+    ).flat_map_once_with_storage[
+        _FormFields, MerResponse, _validate_csrf_result_then_nodes[Apply]
+    ](
+        mer_c, fields^
     )
 
 
 def _with_csrf_form_and_nodes[
-    Apply: def(var _FormCap, var SqlRowSet, mut CmsEnv) thin -> Effect[
+    Apply: def(var _FormFields, var SqlRowSet, mut CmsEnv) thin -> Effect[
         MerResponse, MerError[NoneType], CmsEnv
     ]
-](req: MerRequest[CmsEnv]) -> Effect[MerResponse, MerError[NoneType], CmsEnv]:
-    var snap: _CmsReqSnap
+](mut env: CmsEnv) -> Effect[MerResponse, MerError[NoneType], CmsEnv]:
     var mer_c: EffectConstruction[MerError[NoneType], CmsEnv]
     try:
-        snap = _snapshot_request(req)
-        mer_c = snap.mer_c()
-    except mer_err:
-        return req.fail[MerResponse, NoneType](mer_err^)
-    return req.read_form[NoneType](CMS_FORM_POLICY).flat_map_once_with_storage[
-        _CmsReqSnap, MerResponse, _csrf_form_then_nodes[Apply]
-    ](mer_c, snap^)
+        mer_c = env.effect_construction[NoneType]()
+    except mem_err:
+        return Effect[MerResponse, MerError[NoneType], CmsEnv].refused(
+            mem_err^, mer_on_memory_error[NoneType]
+        )
+    return env.mer_request().read_form[NoneType, CmsEnv](
+        CMS_FORM_POLICY
+    ).flat_map_once_with_storage[
+        NoneType, MerResponse, _csrf_form_then_nodes[Apply]
+    ](
+        mer_c, NoneType()
+    )
 
 
 # ---------------------------------------------------------------------------
-# 2. Subscriber, Outer Tween & Custom Exception Views (`404` & `403`)
+# 2. Subscriber, Lazy Env-First Outer Tween & Lossless EXCVIEW (`404` & `403`)
 # ---------------------------------------------------------------------------
 
 
@@ -651,12 +664,13 @@ def _attach_cms_tween_header(
 
 
 def cms_headers_tween(
-    mut req: MerRequest[CmsEnv], next: MerHandler[NoneType, CmsEnv]
+    mut env: CmsEnv, next: MerEnvHandler[NoneType, CmsEnv]
 ) -> Effect[MerResponse, MerError[NoneType], CmsEnv]:
-    var inner = next(req)
+    """Lazy env-first Pyramid tween anchored under `INGRESS`, over `mer.retry`."""
+    var inner = next(env)
     var mer_c: EffectConstruction[MerError[NoneType], CmsEnv]
     try:
-        mer_c = req.effect_construction[NoneType]()
+        mer_c = env.effect_construction[NoneType]()
     except mem_err:
         _ = inner^
         return Effect[MerResponse, MerError[NoneType], CmsEnv].refused(
@@ -668,7 +682,7 @@ def cms_headers_tween(
 
 
 def _render_error_view(
-    mut req: MerRequest[CmsEnv],
+    mut req: MerRequest,
     var err: MerError[NoneType],
     code: UInt16,
     heading: StaticString,
@@ -681,29 +695,29 @@ def _render_error_view(
     )
     _ = err^
     try:
-        var snap = _snapshot_request(req)
         var title = String(Int(code)) + String(" ") + String(heading)
         var body = CmsErrorBodyNode(
-            code, String(heading), detail^, snap.path.copy()
+            code, String(heading), detail^, req.path()
         )
-        var resp = _render_shell_snap(
-            snap,
+        var resp = _render_shell_for_request(
+            req,
             String("error"),
             title,
             String(""),
             List[CmsNode](),
             body^,
+            _CsrfBundle(String(""), String("")),
             status_code=code,
         )
-        return req.succeed[MerResponse, NoneType](
+        return req.succeed[MerResponse, NoneType, CmsEnv](
             resp^.set_header(String("X-Mer-Exception-View"), String(tag))
         )
     except mer_err:
-        return req.fail[MerResponse, NoneType](mer_err^)
+        return req.fail[MerResponse, NoneType, CmsEnv](mer_err^)
 
 
 def cms_notfound_view(
-    mut req: MerRequest[CmsEnv], var err: MerError[NoneType]
+    mut req: MerRequest, var err: MerError[NoneType]
 ) -> Effect[MerResponse, MerError[NoneType], CmsEnv]:
     return _render_error_view(
         req, err^, UInt16(404), "Page Not Found", "notfound"
@@ -711,7 +725,7 @@ def cms_notfound_view(
 
 
 def cms_forbidden_view(
-    mut req: MerRequest[CmsEnv], var err: MerError[NoneType]
+    mut req: MerRequest, var err: MerError[NoneType]
 ) -> Effect[MerResponse, MerError[NoneType], CmsEnv]:
     return _render_error_view(
         req, err^, UInt16(403), "Access Forbidden", "forbidden"
@@ -719,299 +733,461 @@ def cms_forbidden_view(
 
 
 # ---------------------------------------------------------------------------
-# 3. Home, Auth & Search Views
+# 3. Home, Pyramid 2.0 Identity Auth (`remember`/`forget`) & Search Views
 # ---------------------------------------------------------------------------
 
 
 def _finish_home(
-    var cap: _NodesSnapCap, var rows: SqlRowSet, mut env: CmsEnv
+    var cap: _NodesCsrfCap, var rows: SqlRowSet, mut env: CmsEnv
 ) -> Effect[MerResponse, MerError[NoneType], CmsEnv]:
-    _ = env
-    var snap, all_nodes = cap^.into_parts()
+    var _q, csrf, all_nodes = cap^.into_parts()
+    _ = _q^
     var recent_all: List[CmsRecentRev]
     try:
         recent_all = decode_recent_revisions(rows)
     except sql_err:
         _ = rows^
-        return _snap_fail(snap, sql_err_to_mer(NoneType(), sql_err^))
+        return env.fail[MerResponse, NoneType](
+            sql_err_to_mer(NoneType(), sql_err)
+        )
     _ = rows^
-    var id = identity_from_session(snap.session)
-    var visible = _filter_visible(id, all_nodes)
+    var visible = _filter_visible(env.mer_request(), all_nodes)
     var top_nodes = list_children_of(Int64(0), visible)
+    var vroot = env.mer_request().virtual_root_path.copy()
     var vis_recent = List[CmsRecentRev]()
     for i in range(len(recent_all)):
-        if can_identity_view_node(id, recent_all[i].node_id, all_nodes):
+        if _can_req_view_node(
+            env.mer_request(), recent_all[i].node_id, all_nodes
+        ):
             var rv = recent_all[i].copy()
-            rv.node_path = cms_node_path(
-                rv.node_id, all_nodes, snap.virtual_root
-            )
+            rv.node_path = cms_node_path(rv.node_id, all_nodes, vroot)
             vis_recent.append(rv^)
     try:
         var body = CmsHomeBodyNode(
-            top_nodes^, visible.copy(), vis_recent^, snap.virtual_root.copy()
+            top_nodes^, visible.copy(), vis_recent^, vroot^
         )
-        var resp = _render_shell_snap(
-            snap,
+        var resp = _render_shell_for_request(
+            env.mer_request(),
             String("home"),
             String("Workspace"),
             String(""),
             visible^,
             body^,
+            csrf,
         )
-        return _snap_succeed(snap, resp^)
+        return env.succeed[MerResponse, NoneType](resp^)
     except mer_err:
-        return _snap_fail(snap, mer_err^)
+        return env.fail[MerResponse, NoneType](mer_err^)
 
 
 def _home_after_nodes(
-    var snap: _CmsReqSnap, var rows: SqlRowSet, mut env: CmsEnv
+    var cap: _QueryCsrfCap, var rows: SqlRowSet, mut env: CmsEnv
 ) -> Effect[MerResponse, MerError[NoneType], CmsEnv]:
+    var q, csrf = cap^.into_parts()
     var all_nodes: List[CmsNode]
-    var stmt: OneShotStatement
     try:
         all_nodes = decode_nodes(rows)
-        stmt = stmt_recent_revisions(CMS_DASHBOARD_RECENT_LIMIT)
     except sql_err:
         _ = rows^
-        return _snap_fail(snap, sql_err_to_mer(NoneType(), sql_err^))
-    _ = rows^
-    var mc: EffectConstruction[MerError[NoneType], CmsEnv]
-    var sc: EffectConstruction[SqlError, CmsEnv]
-    try:
-        mc = EffectConstruction[MerError[NoneType], CmsEnv](
-            snap.construction.try_clone(), mer_on_memory_error[NoneType]
+        return env.fail[MerResponse, NoneType](
+            sql_err_to_mer(NoneType(), sql_err)
         )
-        sc = cms_sql_construction(env.memory())
+    _ = rows^
+    var mer_c: EffectConstruction[MerError[NoneType], CmsEnv]
+    var sql_c: EffectConstruction[SqlError, CmsEnv]
+    try:
+        mer_c = env.effect_construction[NoneType]()
+        sql_c = cms_sql_construction(env.memory())
     except mem_err:
-        _ = stmt^
-        return _snap_fail(snap, MerError[NoneType].from_memory(mem_err))
+        return Effect[MerResponse, MerError[NoneType], CmsEnv].refused(
+            mem_err^, mer_on_memory_error[NoneType]
+        )
+    var stmt = stmt_recent_revisions(CMS_DASHBOARD_RECENT_LIMIT)
     return lift_sql_effect(
-        env.sql_client().query_rows(sc, stmt^), mc
-    ).flat_map_once_with_storage[_NodesSnapCap, MerResponse, _finish_home](
-        mc, _NodesSnapCap(snap^, all_nodes^)
+        env.sql_client().query_rows(sql_c, stmt^), mer_c
+    ).flat_map_once_with_storage[_NodesCsrfCap, MerResponse, _finish_home](
+        mer_c, _NodesCsrfCap(q, csrf^, all_nodes^)
     )
 
 
 def home_view(
-    mut req: MerRequest[CmsEnv],
+    mut env: CmsEnv,
 ) -> Effect[MerResponse, MerError[NoneType], CmsEnv]:
-    return _with_all_nodes[_home_after_nodes](req)
+    return _with_csrf_and_all_nodes[_home_after_nodes](env)
 
 
 def _login_after_nodes(
-    var snap: _CmsReqSnap, var rows: SqlRowSet, mut env: CmsEnv
+    var cap: _QueryCsrfCap, var rows: SqlRowSet, mut env: CmsEnv
 ) -> Effect[MerResponse, MerError[NoneType], CmsEnv]:
-    _ = env
+    var _q, csrf = cap^.into_parts()
+    _ = _q^
     var all_nodes: List[CmsNode]
     try:
         all_nodes = decode_nodes(rows)
     except sql_err:
         _ = rows^
-        return _snap_fail(snap, sql_err_to_mer(NoneType(), sql_err^))
+        return env.fail[MerResponse, NoneType](
+            sql_err_to_mer(NoneType(), sql_err)
+        )
     _ = rows^
-    var visible = _filter_visible(
-        identity_from_session(snap.session), all_nodes
-    )
+    var visible = _filter_visible(env.mer_request(), all_nodes)
     try:
-        var resp = _render_shell_snap(
-            snap,
+        var resp = _render_shell_for_request(
+            env.mer_request(),
             String("login"),
             String("Sign In"),
             String(""),
             visible^,
             CmsLoginBodyNode(),
+            csrf,
         )
-        return _snap_succeed(snap, resp^)
+        return env.succeed[MerResponse, NoneType](resp^)
     except mer_err:
-        return _snap_fail(snap, mer_err^)
+        return env.fail[MerResponse, NoneType](mer_err^)
 
 
 def login_page_view(
-    mut req: MerRequest[CmsEnv],
+    mut env: CmsEnv,
 ) -> Effect[MerResponse, MerError[NoneType], CmsEnv]:
-    return _with_all_nodes[_login_after_nodes](req)
+    return _with_csrf_and_all_nodes[_login_after_nodes](env)
 
 
-def _finish_login_submit(
-    var snap: _CmsReqSnap, var form: MerFormParams, mut env: CmsEnv
+def _render_invalid_login(
+    mut env: CmsEnv,
 ) -> Effect[MerResponse, MerError[NoneType], CmsEnv]:
-    _ = env
-    var user = _trim_ws(_opt_str(form.get_string("username")))
-    var pw = _opt_str(form.get_string("password"))
-    _ = form^
-    var auth_opt = authenticate_demo_user(user, pw)
-    guard case .some(ref creds) = auth_opt else:
-        try:
-            var resp = _render_shell_snap(
-                snap,
-                String("login"),
-                String("Sign In"),
-                String(""),
-                List[CmsNode](),
-                CmsLoginBodyNode(String("Invalid username or password.")),
-                status_code=UInt16(401),
-            )
-            return _snap_succeed(snap, resp^)
-        except mer_err:
-            return _snap_fail(snap, mer_err^)
-    var uid = creds[0].copy()
-    var roles_csv = creds[1].copy()
-    var sess = MerSession.empty()
-    sess.set_principal_id(Optional(uid.copy()))
-    sess.set(String("roles"), roles_csv.copy())
-    sess.set_csrf_token(derive_cms_csrf_token(uid + String(":") + roles_csv))
-    sess.flash(String("Signed in as ") + uid)
+    try:
+        var resp = _render_shell_for_request(
+            env.mer_request(),
+            String("login"),
+            String("Sign In"),
+            String(""),
+            List[CmsNode](),
+            CmsLoginBodyNode(String("Invalid username or password.")),
+            _CsrfBundle(String(""), String("")),
+            status_code=UInt16(401),
+        )
+        return env.succeed[MerResponse, NoneType](resp^)
+    except mer_err:
+        return env.fail[MerResponse, NoneType](mer_err^)
+
+
+def _login_after_remember(
+    var user: String, var auth_headers: MerAuthHeaders, mut env: CmsEnv
+) -> Effect[MerResponse, MerError[NoneType], CmsEnv]:
     var resp = MerResponse.redirect(
         String(CMS_ROUTES.path["wiki_index"]()), status_code=UInt16(303)
     )
+    resp = auth_headers.apply_to(resp^).set_header(
+        String("X-Mer-Flash"), String("Signed in as ") + user
+    )
+    return env.succeed[MerResponse, NoneType](resp^)
+
+
+def _login_after_auth[
+    Cfg: MerConfigSpec
+](var user: String, var login_res: LoginResult, mut env: CmsEnv) -> Effect[
+    MerResponse, MerError[NoneType], CmsEnv
+]:
+    if not login_res.is_completed():
+        _ = login_res^
+        return _render_invalid_login(env)
+    var completed = login_res.take_completed()
+    _ = login_res^
+    var mer_c: EffectConstruction[MerError[NoneType], CmsEnv]
     try:
-        save_cms_session(sess, resp)
-    except mer_err:
-        return _snap_fail(snap, mer_err^)
-    return _snap_succeed(snap, resp^)
+        mer_c = env.effect_construction[NoneType]()
+    except mem_err:
+        completed^.discard()
+        return Effect[MerResponse, MerError[NoneType], CmsEnv].refused(
+            mem_err^, mer_on_memory_error[NoneType]
+        )
+    return remember[Cfg, NoneType, CmsEnv, CompletedLogin](
+        env, completed^
+    ).flat_map_once_with_storage[String, MerResponse, _login_after_remember](
+        mer_c, user^
+    )
 
 
-def login_submit_view(
-    mut req: MerRequest[CmsEnv],
+def _login_on_identity_error(
+    cap: NoneType, var err: MerError[NoneType], mut env: CmsEnv
 ) -> Effect[MerResponse, MerError[NoneType], CmsEnv]:
-    var snap: _CmsReqSnap
-    var mc: EffectConstruction[MerError[NoneType], CmsEnv]
-    try:
-        snap = _snapshot_request(req)
-        mc = snap.mer_c()
-    except mer_err:
-        return req.fail[MerResponse, NoneType](mer_err^)
-    return req.read_form[NoneType](CMS_FORM_POLICY).flat_map_once_with_storage[
-        _CmsReqSnap, MerResponse, _finish_login_submit
-    ](mc, snap^)
+    _ = cap
+    var status = err.to_http_error().status_code
+    if status == UInt16(400) or status == UInt16(401) or status == UInt16(403):
+        _ = err^
+        return _render_invalid_login(env)
+    return env.fail[MerResponse, NoneType](err^)
 
 
-def _finish_logout(
-    var snap: _CmsReqSnap, var form: MerFormParams, mut env: CmsEnv
-) -> Effect[MerResponse, MerError[NoneType], CmsEnv]:
-    _ = env
-    try:
-        _verify_form_csrf(snap, form)
-    except mer_err:
-        _ = form^
-        return _snap_fail(snap, mer_err^)
+def _login_after_form[
+    Cfg: MerConfigSpec
+](var unused: NoneType, var form: MerFormParams, mut env: CmsEnv) -> Effect[
+    MerResponse, MerError[NoneType], CmsEnv
+]:
+    _ = unused
+    var user = _trim_ws(_opt_str(form.get_string("username")))
+    var pw = _opt_str(form.get_string("password"))
     _ = form^
-    snap.session.invalidate()
+    if user.byte_length() == 0 or pw.byte_length() == 0:
+        return _render_invalid_login(env)
+    var mer_c: EffectConstruction[MerError[NoneType], CmsEnv]
+    var id_c: EffectConstruction[IdentityError, CmsEnv]
+    var secret_pw: SecretBytes
+    try:
+        mer_c = env.effect_construction[NoneType]()
+        id_c = cms_identity_construction(env.memory())
+        secret_pw = SecretBytes.from_region_str(
+            env.mer_request().payload_allocator(), pw
+        )
+    except mem_err:
+        return Effect[MerResponse, MerError[NoneType], CmsEnv].refused(
+            mem_err^, mer_on_memory_error[NoneType]
+        )
+    var login_eff = lift_identity_effect(
+        env.identity().login(id_c, user, secret_pw^), mer_c
+    )
+    return (
+        login_eff^.flat_map_once_with_storage[
+            String, MerResponse, _login_after_auth[Cfg]
+        ](mer_c, user^)
+        .catch_all_with_storage[NoneType, _login_on_identity_error](
+            mer_c, NoneType()
+        )
+    )
+
+
+def login_submit_view[
+    Cfg: MerConfigSpec
+](mut env: CmsEnv) -> Effect[MerResponse, MerError[NoneType], CmsEnv]:
+    var mer_c: EffectConstruction[MerError[NoneType], CmsEnv]
+    try:
+        mer_c = env.effect_construction[NoneType]()
+    except mem_err:
+        return Effect[MerResponse, MerError[NoneType], CmsEnv].refused(
+            mem_err^, mer_on_memory_error[NoneType]
+        )
+    return env.mer_request().read_form[NoneType, CmsEnv](
+        CMS_FORM_POLICY
+    ).flat_map_once_with_storage[NoneType, MerResponse, _login_after_form[Cfg]](
+        mer_c, NoneType()
+    )
+
+
+def _logout_after_forget(
+    var cap: NoneType, var auth_headers: MerAuthHeaders, mut env: CmsEnv
+) -> Effect[MerResponse, MerError[NoneType], CmsEnv]:
+    _ = cap
     var resp = MerResponse.redirect(
         String(CMS_ROUTES.path["login"]()), status_code=UInt16(303)
     )
-    try:
-        save_cms_session(snap.session, resp)
-    except mer_err:
-        return _snap_fail(snap, mer_err^)
-    return _snap_succeed(snap, resp^)
+    resp = auth_headers.apply_to(resp^)
+    return env.succeed[MerResponse, NoneType](resp^)
 
 
-def logout_submit_view(
-    mut req: MerRequest[CmsEnv],
-) -> Effect[MerResponse, MerError[NoneType], CmsEnv]:
-    var snap: _CmsReqSnap
-    var mc: EffectConstruction[MerError[NoneType], CmsEnv]
+def _logout_after_csrf[
+    Cfg: MerConfigSpec
+](var cap: NoneType, var valid: Bool, mut env: CmsEnv) -> Effect[
+    MerResponse, MerError[NoneType], CmsEnv
+]:
+    _ = cap
+    if not valid:
+        return env.fail[MerResponse, NoneType](
+            MerError[NoneType].csrf_rejected(
+                String("Antiforgery CSRF token verification failed")
+            )
+        )
+    var mer_c: EffectConstruction[MerError[NoneType], CmsEnv]
     try:
-        snap = _snapshot_request(req)
-        mc = snap.mer_c()
-    except mer_err:
-        return req.fail[MerResponse, NoneType](mer_err^)
-    return req.read_form[NoneType](CMS_FORM_POLICY).flat_map_once_with_storage[
-        _CmsReqSnap, MerResponse, _finish_logout
-    ](mc, snap^)
+        mer_c = env.effect_construction[NoneType]()
+    except mem_err:
+        return Effect[MerResponse, MerError[NoneType], CmsEnv].refused(
+            mem_err^, mer_on_memory_error[NoneType]
+        )
+    return forget[Cfg, NoneType, CmsEnv](env).flat_map_once_with_storage[
+        NoneType, MerResponse, _logout_after_forget
+    ](mer_c, NoneType())
+
+
+def _logout_after_form[
+    Cfg: MerConfigSpec
+](var cap: NoneType, var form: MerFormParams, mut env: CmsEnv) -> Effect[
+    MerResponse, MerError[NoneType], CmsEnv
+]:
+    _ = cap
+    var form_csrf = _trim_ws(_opt_str(form.get_string("csrf_token")))
+    _ = form^
+    if env.mer_request().antiforgery_verified():
+        return _logout_after_csrf[Cfg](NoneType(), True, env)
+    var mer_c: EffectConstruction[MerError[NoneType], CmsEnv]
+    var id_c: EffectConstruction[IdentityError, CmsEnv]
+    try:
+        mer_c = env.effect_construction[NoneType]()
+        id_c = cms_identity_construction(env.memory())
+    except mem_err:
+        return Effect[MerResponse, MerError[NoneType], CmsEnv].refused(
+            mem_err^, mer_on_memory_error[NoneType]
+        )
+    var hdrs = _collect_antiforgery_headers(
+        env.mer_request(),
+        include_csrf_header=True,
+        override_csrf_token=form_csrf,
+    )
+    return lift_identity_effect(
+        env.identity().validate_antiforgery(id_c, hdrs^), mer_c
+    ).flat_map_once_with_storage[
+        NoneType, MerResponse, _logout_after_csrf[Cfg]
+    ](
+        mer_c, NoneType()
+    )
+
+
+def logout_submit_view[
+    Cfg: MerConfigSpec
+](mut env: CmsEnv) -> Effect[MerResponse, MerError[NoneType], CmsEnv]:
+    var mer_c: EffectConstruction[MerError[NoneType], CmsEnv]
+    try:
+        mer_c = env.effect_construction[NoneType]()
+    except mem_err:
+        return Effect[MerResponse, MerError[NoneType], CmsEnv].refused(
+            mem_err^, mer_on_memory_error[NoneType]
+        )
+    return env.mer_request().read_form[NoneType, CmsEnv](
+        CMS_FORM_POLICY
+    ).flat_map_once_with_storage[
+        NoneType, MerResponse, _logout_after_form[Cfg]
+    ](
+        mer_c, NoneType()
+    )
 
 
 def _finish_search[
     AsJson: Bool
-](var cap: _NodesSnapCap, var rows: SqlRowSet, mut env: CmsEnv) -> Effect[
+](var cap: _NodesCsrfCap, var rows: SqlRowSet, mut env: CmsEnv) -> Effect[
     MerResponse, MerError[NoneType], CmsEnv
 ]:
-    _ = env
-    var snap, all_nodes = cap^.into_parts()
+    var query, csrf, all_nodes = cap^.into_parts()
     var matched: List[CmsNode]
     try:
         matched = decode_nodes(rows)
     except sql_err:
         _ = rows^
-        return _snap_fail(snap, sql_err_to_mer(NoneType(), sql_err^))
+        return env.fail[MerResponse, NoneType](
+            sql_err_to_mer(NoneType(), sql_err)
+        )
     _ = rows^
-    var id = identity_from_session(snap.session)
-    var visible = _filter_visible(id, all_nodes)
+    var visible = _filter_visible(env.mer_request(), all_nodes)
+    var vroot = env.mer_request().virtual_root_path.copy()
     var hits = List[CmsSearchHit]()
     for i in range(len(matched)):
-        if can_identity_view_node(id, matched[i].id, all_nodes):
+        if _can_req_view_node(env.mer_request(), matched[i].id, all_nodes):
             hits.append(
                 CmsSearchHit(
                     matched[i].copy(),
-                    cms_node_path(matched[i].id, all_nodes, snap.virtual_root),
+                    cms_node_path(matched[i].id, all_nodes, vroot),
                 )
             )
     try:
         comptime if AsJson:
+            var max_rb = _resolve_max_render_bytes(env.mer_request())
             var resp = render_writable_json[CmsSearchJson, NoneType](
-                CmsSearchJson(snap.search_query.copy(), hits^),
-                snap.construction,
-                snap.payload_alloc,
-                snap.max_render_bytes,
+                CmsSearchJson(query.copy(), hits^),
+                env.mer_request().construction_memory(),
+                env.mer_request().payload_allocator(),
+                max_rb,
             )
-            return _snap_succeed(
-                snap, resp^.set_header(String("X-Mer-Renderer"), String("json"))
+            return env.succeed[MerResponse, NoneType](
+                resp^.set_header(String("X-Mer-Renderer"), String("json"))
             )
         else:
-            var body = CmsSearchBodyNode(snap.search_query.copy(), hits^)
-            var resp = _render_shell_snap(
-                snap,
+            var body = CmsSearchBodyNode(query.copy(), hits^)
+            var resp = _render_shell_for_request(
+                env.mer_request(),
                 String("search"),
                 String("Search"),
                 String(""),
                 visible^,
                 body^,
+                csrf,
+                search_query=query,
             )
-            return _snap_succeed(snap, resp^)
+            return env.succeed[MerResponse, NoneType](resp^)
     except mer_err:
-        return _snap_fail(snap, mer_err^)
+        return env.fail[MerResponse, NoneType](mer_err^)
 
 
-def _search_after_nodes[
-    AsJson: Bool
-](var snap: _CmsReqSnap, var rows: SqlRowSet, mut env: CmsEnv) -> Effect[
-    MerResponse, MerError[NoneType], CmsEnv
-]:
+def _search_html_after_nodes(
+    var cap: _QueryCsrfCap, var rows: SqlRowSet, mut env: CmsEnv
+) -> Effect[MerResponse, MerError[NoneType], CmsEnv]:
+    var query, csrf = cap^.into_parts()
     var all_nodes: List[CmsNode]
-    var stmt: OneShotStatement
     try:
         all_nodes = decode_nodes(rows)
-        stmt = (
-            stmt_search_nodes(
-                snap.search_query
-            ) if snap.search_query.byte_length()
-            > 0 else stmt_list_all_nodes()
-        )
     except sql_err:
         _ = rows^
-        return _snap_fail(snap, sql_err_to_mer(NoneType(), sql_err^))
-    _ = rows^
-    var mc: EffectConstruction[MerError[NoneType], CmsEnv]
-    var sc: EffectConstruction[SqlError, CmsEnv]
-    try:
-        mc = EffectConstruction[MerError[NoneType], CmsEnv](
-            snap.construction.try_clone(), mer_on_memory_error[NoneType]
+        return env.fail[MerResponse, NoneType](
+            sql_err_to_mer(NoneType(), sql_err)
         )
-        sc = cms_sql_construction(env.memory())
+    _ = rows^
+    var stmt = (
+        stmt_search_nodes(query) if query.byte_length()
+        > 0 else stmt_list_all_nodes()
+    )
+    var mer_c: EffectConstruction[MerError[NoneType], CmsEnv]
+    var sql_c: EffectConstruction[SqlError, CmsEnv]
+    try:
+        mer_c = env.effect_construction[NoneType]()
+        sql_c = cms_sql_construction(env.memory())
     except mem_err:
         _ = stmt^
-        return _snap_fail(snap, MerError[NoneType].from_memory(mem_err))
+        return Effect[MerResponse, MerError[NoneType], CmsEnv].refused(
+            mem_err^, mer_on_memory_error[NoneType]
+        )
     return lift_sql_effect(
-        env.sql_client().query_rows(sc, stmt^), mc
+        env.sql_client().query_rows(sql_c, stmt^), mer_c
     ).flat_map_once_with_storage[
-        _NodesSnapCap, MerResponse, _finish_search[AsJson]
+        _NodesCsrfCap, MerResponse, _finish_search[False]
     ](
-        mc, _NodesSnapCap(snap^, all_nodes^)
+        mer_c, _NodesCsrfCap(query, csrf^, all_nodes^)
     )
 
 
-def _extract_q(req: MerRequest[CmsEnv]) raises MerError[NoneType] -> String:
+def _search_json_after_nodes(
+    var query: String, var rows: SqlRowSet, mut env: CmsEnv
+) -> Effect[MerResponse, MerError[NoneType], CmsEnv]:
+    var all_nodes: List[CmsNode]
+    try:
+        all_nodes = decode_nodes(rows)
+    except sql_err:
+        _ = rows^
+        return env.fail[MerResponse, NoneType](
+            sql_err_to_mer(NoneType(), sql_err)
+        )
+    _ = rows^
+    var stmt = (
+        stmt_search_nodes(query) if query.byte_length()
+        > 0 else stmt_list_all_nodes()
+    )
+    var mer_c: EffectConstruction[MerError[NoneType], CmsEnv]
+    var sql_c: EffectConstruction[SqlError, CmsEnv]
+    try:
+        mer_c = env.effect_construction[NoneType]()
+        sql_c = cms_sql_construction(env.memory())
+    except mem_err:
+        _ = stmt^
+        return Effect[MerResponse, MerError[NoneType], CmsEnv].refused(
+            mem_err^, mer_on_memory_error[NoneType]
+        )
+    return lift_sql_effect(
+        env.sql_client().query_rows(sql_c, stmt^), mer_c
+    ).flat_map_once_with_storage[
+        _NodesCsrfCap, MerResponse, _finish_search[True]
+    ](
+        mer_c,
+        _NodesCsrfCap(query, _CsrfBundle(String(""), String("")), all_nodes^),
+    )
+
+
+def _extract_q(req: MerRequest) raises MerError[NoneType] -> String:
     try:
         var q_opt = req.query_optional("q", CMS_QUERY_BOUNDS)
         if case .some(ref alloc) = q_opt:
@@ -1024,21 +1200,25 @@ def _extract_q(req: MerRequest[CmsEnv]) raises MerError[NoneType] -> String:
 
 
 def search_html_view(
-    mut req: MerRequest[CmsEnv],
+    mut env: CmsEnv,
 ) -> Effect[MerResponse, MerError[NoneType], CmsEnv]:
+    var q: String
     try:
-        return _with_all_nodes[_search_after_nodes[False]](req, _extract_q(req))
+        q = _extract_q(env.mer_request())
     except mer_err:
-        return req.fail[MerResponse, NoneType](mer_err^)
+        return env.fail[MerResponse, NoneType](mer_err^)
+    return _with_csrf_and_all_nodes[_search_html_after_nodes](env, q)
 
 
 def search_json_view(
-    mut req: MerRequest[CmsEnv],
+    mut env: CmsEnv,
 ) -> Effect[MerResponse, MerError[NoneType], CmsEnv]:
+    var q: String
     try:
-        return _with_all_nodes[_search_after_nodes[True]](req, _extract_q(req))
+        q = _extract_q(env.mer_request())
     except mer_err:
-        return req.fail[MerResponse, NoneType](mer_err^)
+        return env.fail[MerResponse, NoneType](mer_err^)
+    return _with_all_nodes_no_csrf[_search_json_after_nodes](env, q)
 
 
 # ---------------------------------------------------------------------------
@@ -1047,199 +1227,274 @@ def search_json_view(
 
 
 def _wiki_index_after_nodes(
-    var snap: _CmsReqSnap, var rows: SqlRowSet, mut env: CmsEnv
+    var cap: _QueryCsrfCap, var rows: SqlRowSet, mut env: CmsEnv
 ) -> Effect[MerResponse, MerError[NoneType], CmsEnv]:
-    _ = env
+    var _q, csrf = cap^.into_parts()
+    _ = _q^
     var all_nodes: List[CmsNode]
     try:
         all_nodes = decode_nodes(rows)
     except sql_err:
         _ = rows^
-        return _snap_fail(snap, sql_err_to_mer(NoneType(), sql_err^))
+        return env.fail[MerResponse, NoneType](
+            sql_err_to_mer(NoneType(), sql_err)
+        )
     _ = rows^
-    var id = identity_from_session(snap.session)
-    var visible = _filter_visible(id, all_nodes)
-    var can_edit = identity_has_role(id, String("admin")) or identity_has_role(
-        id, String("editor")
-    )
+    var visible = _filter_visible(env.mer_request(), all_nodes)
+    var can_edit = env.mer_request().has_permission(String("edit")).is_allowed()
+    var vroot = env.mer_request().virtual_root_path.copy()
     try:
         var body = CmsWikiIndexBodyNode(
             list_children_of(Int64(0), visible),
             visible.copy(),
-            snap.virtual_root.copy(),
+            vroot^,
             can_edit,
-            snap.session.csrf_token(),
+            csrf.token.copy(),
         )
-        var resp = _render_shell_snap(
-            snap, String("wiki"), String("Wiki"), String(""), visible^, body^
+        var resp = _render_shell_for_request(
+            env.mer_request(),
+            String("wiki"),
+            String("Wiki"),
+            String(""),
+            visible^,
+            body^,
+            csrf,
         )
-        return _snap_succeed(snap, resp^)
+        return env.succeed[MerResponse, NoneType](resp^)
     except mer_err:
-        return _snap_fail(snap, mer_err^)
+        return env.fail[MerResponse, NoneType](mer_err^)
 
 
 def wiki_index_view(
-    mut req: MerRequest[CmsEnv],
+    mut env: CmsEnv,
 ) -> Effect[MerResponse, MerError[NoneType], CmsEnv]:
-    return _with_all_nodes[_wiki_index_after_nodes](req)
+    return _with_csrf_and_all_nodes[_wiki_index_after_nodes](env)
 
 
-def _wiki_read_after_nodes[
-    Mode: Int
-](var snap: _CmsReqSnap, var rows: SqlRowSet, mut env: CmsEnv) -> Effect[
+def _wiki_html_or_edit_after_nodes[
+    IsEdit: Bool
+](var cap: _QueryCsrfCap, var rows: SqlRowSet, mut env: CmsEnv) -> Effect[
     MerResponse, MerError[NoneType], CmsEnv
 ]:
-    """Mode 0 = HTML, 1 = Markdown, 2 = JSON, 3 = Edit form."""
-    _ = env
+    var _q, csrf = cap^.into_parts()
+    _ = _q^
     var all_nodes: List[CmsNode]
     try:
         all_nodes = decode_nodes(rows)
     except sql_err:
         _ = rows^
-        return _snap_fail(snap, sql_err_to_mer(NoneType(), sql_err^))
-    _ = rows^
-    var node_opt = find_node_by_id(snap.node_id, all_nodes)
-    guard case .some(ref node) = node_opt else:
-        return _snap_fail(
-            snap, MerError[NoneType].not_found(String("Wiki page not found"))
+        return env.fail[MerResponse, NoneType](
+            sql_err_to_mer(NoneType(), sql_err)
         )
-    var path = cms_node_path(node.id, all_nodes, snap.virtual_root)
+    _ = rows^
+    var node_id = _current_node_id(env.mer_request())
+    var node_opt = find_node_by_id(node_id, all_nodes)
+    guard case .some(ref node) = node_opt else:
+        return env.fail[MerResponse, NoneType](
+            MerError[NoneType].not_found(String("Wiki page not found"))
+        )
+    var vroot = env.mer_request().virtual_root_path.copy()
+    var path = cms_node_path(node.id, all_nodes, vroot)
+    var visible = _filter_visible(env.mer_request(), all_nodes)
+    var lineage = build_node_lineage(node.id, all_nodes)
+    var rel = cms_rel_path_from_lineage(lineage)
     try:
-        comptime if Mode == 1:
-            var ev = BeforeRenderEvent(
-                renderer_name=String("markdown"),
-                route_name=snap.route_name,
-                view_name=snap.view_name,
-                context_kind=node.kind,
+        comptime if IsEdit:
+            var edit_action = cms_node_view_path(
+                node.id, all_nodes, "@@edit", vroot
             )
-            cms_before_render_subscriber(ev)
-            var resp = MarkdownRenderer().render(
-                CmsMarkdownDoc(node.copy(), path^),
-                ev.globals,
-                snap.payload_alloc,
-                snap.max_render_bytes,
+            var edit_body = CmsEditBodyNode(
+                node.copy(), path^, edit_action^, csrf.token.copy()
             )
-            return _snap_succeed(snap, resp^)
-        elif Mode == 2:
-            var ev = BeforeRenderEvent(
-                renderer_name=String("json"),
-                route_name=snap.route_name,
-                view_name=snap.view_name,
-                context_kind=node.kind,
+            var resp = _render_shell_for_request(
+                env.mer_request(),
+                String("edit"),
+                String("Edit ") + node.title,
+                rel,
+                visible^,
+                edit_body^,
+                csrf,
             )
-            cms_before_render_subscriber(ev)
-            var site = String("Mer Traversal CMS")
-            if case .some(ref s) = ev.globals.get(String("site_name")):
-                site = s.copy()
-            var resp = render_writable_json[CmsPageJson, NoneType](
-                CmsPageJson(
-                    node.copy(), path^, snap.virtual_root.copy(), site^
-                ),
-                snap.construction,
-                snap.payload_alloc,
-                snap.max_render_bytes,
-            )
-            return _snap_succeed(
-                snap, resp^.set_header(String("X-Mer-Renderer"), String("json"))
+            return env.succeed[MerResponse, NoneType](
+                resp^.set_header(String("X-Mer-View"), String("edit"))
             )
         else:
-            var id = identity_from_session(snap.session)
-            var visible = _filter_visible(id, all_nodes)
-            var lineage = build_node_lineage(node.id, all_nodes)
-            var rel = cms_rel_path_from_lineage(lineage)
-            comptime if Mode == 3:
-                var edit_action = cms_node_view_path(
-                    node.id, all_nodes, "@@edit", snap.virtual_root
-                )
-                var edit_body = CmsEditBodyNode(
-                    node.copy(), path^, edit_action^, snap.session.csrf_token()
-                )
-                var resp = _render_shell_snap(
-                    snap,
-                    String("edit"),
-                    String("Edit ") + node.title,
-                    rel,
-                    visible^,
-                    edit_body^,
-                )
-                return _snap_succeed(
-                    snap, resp^.set_header(String("X-Mer-View"), String("edit"))
-                )
-            else:
-                var can_del = identity_has_role(id, String("admin"))
-                var can_edit = can_del or identity_has_role(
-                    id, String("editor")
-                )
-                var body = CmsWikiNodeBodyNode(
-                    node.copy(),
-                    path^,
-                    lineage^,
-                    list_children_of(node.id, visible),
-                    visible.copy(),
-                    snap.virtual_root.copy(),
-                    can_edit,
-                    can_del,
-                    snap.session.csrf_token(),
-                )
-                var resp = _render_shell_snap(
-                    snap, String("wiki"), node.title, rel, visible^, body^
-                )
-                return _snap_succeed(snap, resp^)
+            var node_acl = build_acl_lineage_child_to_root(lineage)
+            var can_edit = env.mer_request().has_permission(
+                String("edit"), node_acl
+            ).is_allowed()
+            var can_del = env.mer_request().has_permission(
+                String("delete"), node_acl
+            ).is_allowed()
+            var body = CmsWikiNodeBodyNode(
+                node.copy(),
+                path^,
+                lineage^,
+                list_children_of(node.id, visible),
+                visible.copy(),
+                vroot^,
+                can_edit,
+                can_del,
+                csrf.token.copy(),
+            )
+            var resp = _render_shell_for_request(
+                env.mer_request(),
+                String("wiki"),
+                node.title,
+                rel,
+                visible^,
+                body^,
+                csrf,
+            )
+            return env.succeed[MerResponse, NoneType](resp^)
     except mer_err:
-        return _snap_fail(snap, mer_err^)
+        return env.fail[MerResponse, NoneType](mer_err^)
+
+
+def _wiki_markdown_after_nodes[
+    Cfg: MerConfigSpec
+](var _q: String, var rows: SqlRowSet, mut env: CmsEnv) -> Effect[
+    MerResponse, MerError[NoneType], CmsEnv
+]:
+    _ = _q^
+    var all_nodes: List[CmsNode]
+    try:
+        all_nodes = decode_nodes(rows)
+    except sql_err:
+        _ = rows^
+        return env.fail[MerResponse, NoneType](
+            sql_err_to_mer(NoneType(), sql_err)
+        )
+    _ = rows^
+    var node_id = _current_node_id(env.mer_request())
+    var node_opt = find_node_by_id(node_id, all_nodes)
+    guard case .some(ref node) = node_opt else:
+        return env.fail[MerResponse, NoneType](
+            MerError[NoneType].not_found(String("Wiki page not found"))
+        )
+    var vroot = env.mer_request().virtual_root_path.copy()
+    var path = cms_node_path(node.id, all_nodes, vroot)
+    try:
+        var max_rb = _resolve_max_render_bytes(env.mer_request())
+        var resp = render_to_response_for_config[
+            Cfg, "markdown", MarkdownRenderer
+        ](
+            MarkdownRenderer(),
+            CmsMarkdownDoc(node.copy(), path^),
+            env.mer_request(),
+            MerSubscriberRegistry(),
+            max_rb,
+            node.kind,
+        )
+        return env.succeed[MerResponse, NoneType](resp^)
+    except mer_err:
+        return env.fail[MerResponse, NoneType](mer_err^)
+
+
+def _wiki_json_after_nodes[
+    Cfg: MerConfigSpec
+](var _q: String, var rows: SqlRowSet, mut env: CmsEnv) -> Effect[
+    MerResponse, MerError[NoneType], CmsEnv
+]:
+    _ = _q^
+    var all_nodes: List[CmsNode]
+    try:
+        all_nodes = decode_nodes(rows)
+    except sql_err:
+        _ = rows^
+        return env.fail[MerResponse, NoneType](
+            sql_err_to_mer(NoneType(), sql_err)
+        )
+    _ = rows^
+    var node_id = _current_node_id(env.mer_request())
+    var node_opt = find_node_by_id(node_id, all_nodes)
+    guard case .some(ref node) = node_opt else:
+        return env.fail[MerResponse, NoneType](
+            MerError[NoneType].not_found(String("Wiki page not found"))
+        )
+    var vroot = env.mer_request().virtual_root_path.copy()
+    var path = cms_node_path(node.id, all_nodes, vroot)
+    try:
+        var max_rb = _resolve_max_render_bytes(env.mer_request())
+        var ev = BeforeRenderEvent(
+            renderer_name=String("json"),
+            route_name=env.mer_request().matched_route_name(),
+            view_name=env.mer_request().view_name,
+            context_kind=node.kind,
+        )
+        notify_configured_before_render[Cfg](ev)
+        var site = String("Mer Traversal CMS")
+        if case .some(ref s) = ev.globals.get(String("site_name")):
+            site = s.copy()
+        var resp = render_writable_json[CmsPageJson, NoneType](
+            CmsPageJson(node.copy(), path^, vroot^, site^),
+            env.mer_request().construction_memory(),
+            env.mer_request().payload_allocator(),
+            max_rb,
+        )
+        return env.succeed[MerResponse, NoneType](
+            resp^.set_header(String("X-Mer-Renderer"), String("json"))
+        )
+    except mer_err:
+        return env.fail[MerResponse, NoneType](mer_err^)
 
 
 def wiki_html_view(
-    mut req: MerRequest[CmsEnv],
+    mut env: CmsEnv,
 ) -> Effect[MerResponse, MerError[NoneType], CmsEnv]:
-    return _with_all_nodes[_wiki_read_after_nodes[0]](req)
+    return _with_csrf_and_all_nodes[_wiki_html_or_edit_after_nodes[False]](env)
 
 
-def wiki_markdown_view(
-    mut req: MerRequest[CmsEnv],
-) -> Effect[MerResponse, MerError[NoneType], CmsEnv]:
-    return _with_all_nodes[_wiki_read_after_nodes[1]](req)
+def wiki_markdown_view[
+    Cfg: MerConfigSpec
+](mut env: CmsEnv) -> Effect[MerResponse, MerError[NoneType], CmsEnv]:
+    return _with_all_nodes_no_csrf[_wiki_markdown_after_nodes[Cfg]](env)
 
 
-def wiki_json_view(
-    mut req: MerRequest[CmsEnv],
-) -> Effect[MerResponse, MerError[NoneType], CmsEnv]:
-    return _with_all_nodes[_wiki_read_after_nodes[2]](req)
+def wiki_json_view[
+    Cfg: MerConfigSpec
+](mut env: CmsEnv) -> Effect[MerResponse, MerError[NoneType], CmsEnv]:
+    return _with_all_nodes_no_csrf[_wiki_json_after_nodes[Cfg]](env)
 
 
 def wiki_edit_get_view(
-    mut req: MerRequest[CmsEnv],
+    mut env: CmsEnv,
 ) -> Effect[MerResponse, MerError[NoneType], CmsEnv]:
-    return _with_all_nodes[_wiki_read_after_nodes[3]](req)
+    return _with_csrf_and_all_nodes[_wiki_html_or_edit_after_nodes[True]](env)
 
 
 def _finish_history(
-    var cap: _NodesSnapCap, var rows: SqlRowSet, mut env: CmsEnv
+    var cap: _NodesCsrfCap, var rows: SqlRowSet, mut env: CmsEnv
 ) -> Effect[MerResponse, MerError[NoneType], CmsEnv]:
-    _ = env
-    var snap, all_nodes = cap^.into_parts()
+    var _q, csrf, all_nodes = cap^.into_parts()
+    _ = _q^
     var revs: List[CmsRevision]
     try:
         revs = decode_revisions(rows)
     except sql_err:
         _ = rows^
-        return _snap_fail(snap, sql_err_to_mer(NoneType(), sql_err^))
-    _ = rows^
-    var node_opt = find_node_by_id(snap.node_id, all_nodes)
-    guard case .some(ref node) = node_opt else:
-        return _snap_fail(
-            snap, MerError[NoneType].not_found(String("Wiki page not found"))
+        return env.fail[MerResponse, NoneType](
+            sql_err_to_mer(NoneType(), sql_err)
         )
-    var id = identity_from_session(snap.session)
-    var visible = _filter_visible(id, all_nodes)
-    var rel = cms_rel_path_from_lineage(build_node_lineage(node.id, all_nodes))
-    var path = cms_node_path(node.id, all_nodes, snap.virtual_root)
+    _ = rows^
+    var node_id = _current_node_id(env.mer_request())
+    var node_opt = find_node_by_id(node_id, all_nodes)
+    guard case .some(ref node) = node_opt else:
+        return env.fail[MerResponse, NoneType](
+            MerError[NoneType].not_found(String("Wiki page not found"))
+        )
+    var visible = _filter_visible(env.mer_request(), all_nodes)
+    var lineage = build_node_lineage(node.id, all_nodes)
+    var rel = cms_rel_path_from_lineage(lineage)
+    var vroot = env.mer_request().virtual_root_path.copy()
+    var path = cms_node_path(node.id, all_nodes, vroot)
     var restore_action = cms_node_view_path(
-        node.id, all_nodes, "@@restore", snap.virtual_root
+        node.id, all_nodes, "@@restore", vroot
     )
-    var can_edit = identity_has_role(id, String("admin")) or identity_has_role(
-        id, String("editor")
-    )
+    var node_acl = build_acl_lineage_child_to_root(lineage)
+    var can_edit = env.mer_request().has_permission(
+        String("edit"), node_acl
+    ).is_allowed()
     try:
         var hist_body = CmsHistoryBodyNode(
             node.copy(),
@@ -1247,76 +1502,81 @@ def _finish_history(
             restore_action^,
             revs^,
             can_edit,
-            snap.session.csrf_token(),
+            csrf.token.copy(),
         )
-        var resp = _render_shell_snap(
-            snap,
+        var resp = _render_shell_for_request(
+            env.mer_request(),
             String("history"),
             String("History: ") + node.title,
             rel,
             visible^,
             hist_body^,
+            csrf,
         )
-        return _snap_succeed(snap, resp^)
+        return env.succeed[MerResponse, NoneType](resp^)
     except mer_err:
-        return _snap_fail(snap, mer_err^)
+        return env.fail[MerResponse, NoneType](mer_err^)
 
 
 def _history_after_nodes(
-    var snap: _CmsReqSnap, var rows: SqlRowSet, mut env: CmsEnv
+    var cap: _QueryCsrfCap, var rows: SqlRowSet, mut env: CmsEnv
 ) -> Effect[MerResponse, MerError[NoneType], CmsEnv]:
+    var q, csrf = cap^.into_parts()
     var all_nodes: List[CmsNode]
-    var stmt: OneShotStatement
     try:
         all_nodes = decode_nodes(rows)
-        stmt = stmt_revisions_for_node(snap.node_id)
     except sql_err:
         _ = rows^
-        return _snap_fail(snap, sql_err_to_mer(NoneType(), sql_err^))
-    _ = rows^
-    var mc: EffectConstruction[MerError[NoneType], CmsEnv]
-    var sc: EffectConstruction[SqlError, CmsEnv]
-    try:
-        mc = EffectConstruction[MerError[NoneType], CmsEnv](
-            snap.construction.try_clone(), mer_on_memory_error[NoneType]
+        return env.fail[MerResponse, NoneType](
+            sql_err_to_mer(NoneType(), sql_err)
         )
-        sc = cms_sql_construction(env.memory())
+    _ = rows^
+    var stmt = stmt_revisions_for_node(_current_node_id(env.mer_request()))
+    var mer_c: EffectConstruction[MerError[NoneType], CmsEnv]
+    var sql_c: EffectConstruction[SqlError, CmsEnv]
+    try:
+        mer_c = env.effect_construction[NoneType]()
+        sql_c = cms_sql_construction(env.memory())
     except mem_err:
         _ = stmt^
-        return _snap_fail(snap, MerError[NoneType].from_memory(mem_err))
+        return Effect[MerResponse, MerError[NoneType], CmsEnv].refused(
+            mem_err^, mer_on_memory_error[NoneType]
+        )
     return lift_sql_effect(
-        env.sql_client().query_rows(sc, stmt^), mc
-    ).flat_map_once_with_storage[_NodesSnapCap, MerResponse, _finish_history](
-        mc, _NodesSnapCap(snap^, all_nodes^)
+        env.sql_client().query_rows(sql_c, stmt^), mer_c
+    ).flat_map_once_with_storage[_NodesCsrfCap, MerResponse, _finish_history](
+        mer_c, _NodesCsrfCap(q, csrf^, all_nodes^)
     )
 
 
 def wiki_history_view(
-    mut req: MerRequest[CmsEnv],
+    mut env: CmsEnv,
 ) -> Effect[MerResponse, MerError[NoneType], CmsEnv]:
-    return _with_all_nodes[_history_after_nodes](req)
+    return _with_csrf_and_all_nodes[_history_after_nodes](env)
 
 
 # ---------------------------------------------------------------------------
-# 5. CSRF-Protected SQL Mutations (`@@edit`, `@@new`, `@@restore`, `@@delete`)
+# 5. CSRF-Protected `mer_tm` (`env.dbsession()`) Turso MVCC Mutations
 # ---------------------------------------------------------------------------
 
 
 def _apply_edit(
-    var cap: _FormCap, var rows: SqlRowSet, mut env: CmsEnv
+    var f: _FormFields, var rows: SqlRowSet, mut env: CmsEnv
 ) -> Effect[MerResponse, MerError[NoneType], CmsEnv]:
-    var snap, f = cap^.into_parts()
     var all_nodes: List[CmsNode]
     try:
         all_nodes = decode_nodes(rows)
     except sql_err:
         _ = rows^
-        return _snap_fail(snap, sql_err_to_mer(NoneType(), sql_err^))
+        return env.fail[MerResponse, NoneType](
+            sql_err_to_mer(NoneType(), sql_err)
+        )
     _ = rows^
-    var node_opt = find_node_by_id(snap.node_id, all_nodes)
+    var node_id = _current_node_id(env.mer_request())
+    var node_opt = find_node_by_id(node_id, all_nodes)
     guard case .some(ref node) = node_opt else:
-        return _snap_fail(
-            snap, MerError[NoneType].not_found(String("Wiki page not found"))
+        return env.fail[MerResponse, NoneType](
+            MerError[NoneType].not_found(String("Wiki page not found"))
         )
     var title = (
         f.title.copy() if f.title.byte_length() > 0 else node.title.copy()
@@ -1326,25 +1586,26 @@ def _apply_edit(
         > 0 else node.acl_preset.copy()
     )
     if not is_valid_acl_preset(acl):
-        return _snap_fail(
-            snap,
+        return env.fail[MerResponse, NoneType](
             MerError[NoneType].http(
                 HttpError.bad_request(String("Invalid acl_preset"))
-            ),
+            )
         )
     var published = node.published if f.published_str.byte_length() == 0 else (
         f.published_str == "1"
         or f.published_str == "true"
         or f.published_str == "on"
     )
-    var author = _opt_str(snap.session.principal_id())
+    var author = _opt_str(env.mer_request().authenticated_userid())
     if author.byte_length() == 0:
         author = String("editor")
     var note = f.note.copy() if f.note.byte_length() > 0 else String(
         "Updated via editor"
     )
     var next_rev = node.current_rev + Int64(1)
-    var dest = cms_node_path(node.id, all_nodes, snap.virtual_root)
+    var dest = cms_node_path(
+        node.id, all_nodes, env.mer_request().virtual_root_path
+    )
     var batch: SqlBatch
     try:
         batch = build_update_node_batch(
@@ -1359,63 +1620,62 @@ def _apply_edit(
             note,
         )
     except sql_err:
-        return _snap_fail(snap, sql_err_to_mer(NoneType(), sql_err^))
-    return _run_batch_redirect(
-        snap^, batch^, dest, String("Saved rev #") + String(next_rev), env
+        return env.fail[MerResponse, NoneType](
+            sql_err_to_mer(NoneType(), sql_err)
+        )
+    return _run_dbsession_batch_redirect(
+        batch^, dest, String("Saved rev #") + String(next_rev), env
     )
 
 
 def _apply_new(
-    var cap: _FormCap, var rows: SqlRowSet, mut env: CmsEnv
+    var f: _FormFields, var rows: SqlRowSet, mut env: CmsEnv
 ) -> Effect[MerResponse, MerError[NoneType], CmsEnv]:
-    var snap, f = cap^.into_parts()
     var all_nodes: List[CmsNode]
     try:
         all_nodes = decode_nodes(rows)
     except sql_err:
         _ = rows^
-        return _snap_fail(snap, sql_err_to_mer(NoneType(), sql_err^))
+        return env.fail[MerResponse, NoneType](
+            sql_err_to_mer(NoneType(), sql_err)
+        )
     _ = rows^
     if not is_valid_slug(f.slug):
-        return _snap_fail(
-            snap,
+        return env.fail[MerResponse, NoneType](
             MerError[NoneType].http(
                 HttpError.bad_request(String("Invalid slug"))
-            ),
+            )
         )
     if f.title.byte_length() == 0:
-        return _snap_fail(
-            snap,
+        return env.fail[MerResponse, NoneType](
             MerError[NoneType].http(
                 HttpError.bad_request(String("Title is required"))
-            ),
+            )
         )
     var kind = f.kind.copy() if f.kind.byte_length() > 0 else String("page")
     if not is_valid_kind(kind):
-        return _snap_fail(
-            snap,
+        return env.fail[MerResponse, NoneType](
             MerError[NoneType].http(
                 HttpError.bad_request(String("Invalid kind"))
-            ),
+            )
         )
     var acl = f.acl_preset.copy() if f.acl_preset.byte_length() > 0 else String(
         "public"
     )
     if not is_valid_acl_preset(acl):
-        return _snap_fail(
-            snap,
+        return env.fail[MerResponse, NoneType](
             MerError[NoneType].http(
                 HttpError.bad_request(String("Invalid acl_preset"))
-            ),
+            )
         )
-    if Bool(find_child_by_slug(snap.node_id, f.slug, all_nodes)):
-        return _snap_fail(
-            snap,
+    var parent_id = _current_node_id(env.mer_request())
+    if Bool(find_child_by_slug(parent_id, f.slug, all_nodes)):
+        return env.fail[MerResponse, NoneType](
             MerError[NoneType].http(
                 HttpError.conflict(String("Duplicate sibling slug"))
-            ),
+            )
         )
-    var author = _opt_str(snap.session.principal_id())
+    var author = _opt_str(env.mer_request().authenticated_userid())
     if author.byte_length() == 0:
         author = String("editor")
     var body_md = f.body_md.copy() if f.body_md.byte_length() > 0 else String(
@@ -1425,12 +1685,12 @@ def _apply_new(
         f.summary.copy() if f.summary.byte_length() > 0 else f.title.copy()
     )
     var dest = cms_child_path(
-        snap.node_id, f.slug, all_nodes, snap.virtual_root
+        parent_id, f.slug, all_nodes, env.mer_request().virtual_root_path
     )
     var batch: SqlBatch
     try:
         batch = build_create_node_batch(
-            snap.node_id,
+            parent_id,
             f.slug,
             kind,
             f.title,
@@ -1442,55 +1702,32 @@ def _apply_new(
             String("Initial creation"),
         )
     except sql_err:
-        return _snap_fail(snap, sql_err_to_mer(NoneType(), sql_err^))
-    return _run_batch_redirect(
-        snap^, batch^, dest, String("Created ") + f.title, env
+        return env.fail[MerResponse, NoneType](
+            sql_err_to_mer(NoneType(), sql_err)
+        )
+    return _run_dbsession_batch_redirect(
+        batch^, dest, String("Created ") + f.title, env
     )
-
-
-struct _RestoreCap(Movable, UnsafeAuditedCapture):
-    var snap: _CmsReqSnap
-    var node: CmsNode
-    var dest: String
-    var target_rev: Int64
-
-    @staticmethod
-    def audit_capture():
-        _CmsReqSnap.audit_capture()
-        CmsNode.audit_capture()
-
-    def __init__(
-        out self,
-        var snap: _CmsReqSnap,
-        node: CmsNode,
-        dest: String,
-        target_rev: Int64,
-    ):
-        self.snap = snap^
-        self.node = node.copy()
-        self.dest = dest.copy()
-        self.target_rev = target_rev
-
-    def into_parts(deinit self) -> Tuple[_CmsReqSnap, CmsNode, String, Int64]:
-        return (self.snap^, self.node^, self.dest^, self.target_rev)
 
 
 def _apply_restore_row(
     var cap: _RestoreCap, var rows: SqlRowSet, mut env: CmsEnv
 ) -> Effect[MerResponse, MerError[NoneType], CmsEnv]:
-    var snap, node, dest, target_rev = cap^.into_parts()
+    var node, dest, target_rev = cap^.into_parts()
     var revs: List[CmsRevision]
     try:
         revs = decode_revisions(rows)
     except sql_err:
         _ = rows^
-        return _snap_fail(snap, sql_err_to_mer(NoneType(), sql_err^))
+        return env.fail[MerResponse, NoneType](
+            sql_err_to_mer(NoneType(), sql_err)
+        )
     _ = rows^
     if len(revs) == 0:
-        return _snap_fail(
-            snap, MerError[NoneType].not_found(String("Revision not found"))
+        return env.fail[MerResponse, NoneType](
+            MerError[NoneType].not_found(String("Revision not found"))
         )
-    var author = _opt_str(snap.session.principal_id())
+    var author = _opt_str(env.mer_request().authenticated_userid())
     if author.byte_length() == 0:
         author = String("editor")
     var batch: SqlBatch
@@ -1504,109 +1741,118 @@ def _apply_restore_row(
             target_rev,
         )
     except sql_err:
-        return _snap_fail(snap, sql_err_to_mer(NoneType(), sql_err^))
-    return _run_batch_redirect(
-        snap^, batch^, dest, String("Restored rev #") + String(target_rev), env
+        return env.fail[MerResponse, NoneType](
+            sql_err_to_mer(NoneType(), sql_err)
+        )
+    return _run_dbsession_batch_redirect(
+        batch^, dest, String("Restored rev #") + String(target_rev), env
     )
 
 
 def _apply_restore(
-    var cap: _FormCap, var rows: SqlRowSet, mut env: CmsEnv
+    var f: _FormFields, var rows: SqlRowSet, mut env: CmsEnv
 ) -> Effect[MerResponse, MerError[NoneType], CmsEnv]:
-    var snap, f = cap^.into_parts()
     var all_nodes: List[CmsNode]
     try:
         all_nodes = decode_nodes(rows)
     except sql_err:
         _ = rows^
-        return _snap_fail(snap, sql_err_to_mer(NoneType(), sql_err^))
+        return env.fail[MerResponse, NoneType](
+            sql_err_to_mer(NoneType(), sql_err)
+        )
     _ = rows^
-    var node_opt = find_node_by_id(snap.node_id, all_nodes)
+    var node_id = _current_node_id(env.mer_request())
+    var node_opt = find_node_by_id(node_id, all_nodes)
     guard case .some(ref node) = node_opt else:
-        return _snap_fail(
-            snap, MerError[NoneType].not_found(String("Wiki page not found"))
+        return env.fail[MerResponse, NoneType](
+            MerError[NoneType].not_found(String("Wiki page not found"))
         )
     var target_rev = _parse_i64_or(f.rev_num_str, Int64(0))
     if target_rev <= Int64(0):
-        return _snap_fail(
-            snap,
+        return env.fail[MerResponse, NoneType](
             MerError[NoneType].http(
                 HttpError.bad_request(String("Valid rev_num required"))
-            ),
+            )
         )
-    var dest = cms_node_path(node.id, all_nodes, snap.virtual_root)
-    var mc: EffectConstruction[MerError[NoneType], CmsEnv]
-    var sc: EffectConstruction[SqlError, CmsEnv]
-    try:
-        mc = EffectConstruction[MerError[NoneType], CmsEnv](
-            snap.construction.try_clone(), mer_on_memory_error[NoneType]
-        )
-        sc = cms_sql_construction(env.memory())
-    except mem_err:
-        return _snap_fail(snap, MerError[NoneType].from_memory(mem_err))
-    var stmt: OneShotStatement
-    try:
-        stmt = stmt_revision_by_num(node.id, target_rev)
-    except sql_err:
-        return _snap_fail(snap, sql_err_to_mer(NoneType(), sql_err^))
-    return lift_sql_effect(
-        env.sql_client().query_rows(sc, stmt^), mc
-    ).flat_map_once_with_storage[_RestoreCap, MerResponse, _apply_restore_row](
-        mc, _RestoreCap(snap^, node, dest, target_rev)
+    var dest = cms_node_path(
+        node.id, all_nodes, env.mer_request().virtual_root_path
     )
+    var mer_c: EffectConstruction[MerError[NoneType], CmsEnv]
+    var sql_c: EffectConstruction[SqlError, CmsEnv]
+    try:
+        mer_c = env.effect_construction[NoneType]()
+        sql_c = cms_sql_construction(env.memory())
+    except mem_err:
+        return Effect[MerResponse, MerError[NoneType], CmsEnv].refused(
+            mem_err^, mer_on_memory_error[NoneType]
+        )
+    var stmt = stmt_revision_by_num(node.id, target_rev)
+    var q_eff: Effect[SqlRowSet, SqlError, CmsEnv]
+    try:
+        q_eff = env.dbsession().query_rows(sql_c, stmt^)
+    except mer_err:
+        return env.fail[MerResponse, NoneType](mer_err^)
+    return lift_sql_effect(q_eff^, mer_c).flat_map_once_with_storage[
+        _RestoreCap, MerResponse, _apply_restore_row
+    ](mer_c, _RestoreCap(node, dest, target_rev))
 
 
 def _apply_delete(
-    var cap: _FormCap, var rows: SqlRowSet, mut env: CmsEnv
+    var f: _FormFields, var rows: SqlRowSet, mut env: CmsEnv
 ) -> Effect[MerResponse, MerError[NoneType], CmsEnv]:
-    var snap, _ = cap^.into_parts()
+    _ = f^
     var all_nodes: List[CmsNode]
     try:
         all_nodes = decode_nodes(rows)
     except sql_err:
         _ = rows^
-        return _snap_fail(snap, sql_err_to_mer(NoneType(), sql_err^))
+        return env.fail[MerResponse, NoneType](
+            sql_err_to_mer(NoneType(), sql_err)
+        )
     _ = rows^
-    var node_opt = find_node_by_id(snap.node_id, all_nodes)
+    var node_id = _current_node_id(env.mer_request())
+    var node_opt = find_node_by_id(node_id, all_nodes)
     guard case .some(ref node) = node_opt else:
-        return _snap_fail(
-            snap, MerError[NoneType].not_found(String("Wiki page not found"))
+        return env.fail[MerResponse, NoneType](
+            MerError[NoneType].not_found(String("Wiki page not found"))
         )
     var parent_dest = cms_node_path(
-        node.parent_id, all_nodes, snap.virtual_root
+        node.parent_id, all_nodes, env.mer_request().virtual_root_path
     )
     var batch: SqlBatch
     try:
         batch = build_delete_subtree_batch(node.id, all_nodes)
     except sql_err:
-        return _snap_fail(snap, sql_err_to_mer(NoneType(), sql_err^))
-    return _run_batch_redirect(
-        snap^, batch^, parent_dest, String("Deleted ") + node.title, env
+        return env.fail[MerResponse, NoneType](
+            sql_err_to_mer(NoneType(), sql_err)
+        )
+    return _run_dbsession_batch_redirect(
+        batch^, parent_dest, String("Deleted ") + node.title, env
     )
 
 
 def wiki_edit_post_view(
-    mut req: MerRequest[CmsEnv],
+    mut env: CmsEnv,
 ) -> Effect[MerResponse, MerError[NoneType], CmsEnv]:
-    return _with_csrf_form_and_nodes[_apply_edit](req)
+    return _with_csrf_form_and_nodes[_apply_edit](env)
 
 
 def wiki_new_post_view(
-    mut req: MerRequest[CmsEnv],
+    mut env: CmsEnv,
 ) -> Effect[MerResponse, MerError[NoneType], CmsEnv]:
-    return _with_csrf_form_and_nodes[_apply_new](req)
+    return _with_csrf_form_and_nodes[_apply_new](env)
 
 
 def wiki_restore_post_view(
-    mut req: MerRequest[CmsEnv],
+    mut env: CmsEnv,
 ) -> Effect[MerResponse, MerError[NoneType], CmsEnv]:
-    return _with_csrf_form_and_nodes[_apply_restore](req)
+    return _with_csrf_form_and_nodes[_apply_restore](env)
 
 
 def wiki_delete_post_view(
-    mut req: MerRequest[CmsEnv],
+    mut env: CmsEnv,
 ) -> Effect[MerResponse, MerError[NoneType], CmsEnv]:
-    return _with_csrf_form_and_nodes[_apply_delete](req)
+    return _with_csrf_form_and_nodes[_apply_delete](env)
 
 
 # ---------------------------------------------------------------------------
@@ -1657,21 +1903,7 @@ struct _StreamSlotCap(Movable, UnsafeAuditedCapture):
 def _fail_slot(
     mut env: CmsEnv, var err: MerError[NoneType]
 ) -> Effect[CmsStreamFeedSlotNode, MerError[NoneType], CmsEnv]:
-    var mc: EffectConstruction[MerError[NoneType], CmsEnv]
-    try:
-        mc = EffectConstruction[MerError[NoneType], CmsEnv](
-            env.memory().try_clone(), mer_on_memory_error[NoneType]
-        )
-    except mem_err:
-        _ = err^
-        return Effect[
-            CmsStreamFeedSlotNode, MerError[NoneType], CmsEnv
-        ].refused(mem_err^, mer_on_memory_error[NoneType])
-    return Effect[
-        CmsStreamFeedSlotNode, MerError[NoneType], CmsEnv
-    ].from_result_once_with_storage(
-        mc, Outcome[CmsStreamFeedSlotNode, MerError[NoneType]].failure(err^)
-    )
+    return env.fail[CmsStreamFeedSlotNode, NoneType](err^)
 
 
 def _slot_from_recent(
@@ -1683,7 +1915,7 @@ def _slot_from_recent(
         recent_all = decode_recent_revisions(rows)
     except sql_err:
         _ = rows^
-        return _fail_slot(env, sql_err_to_mer(NoneType(), sql_err^))
+        return _fail_slot(env, sql_err_to_mer(NoneType(), sql_err))
     _ = rows^
     var vis = List[CmsRecentRev]()
     for i in range(len(recent_all)):
@@ -1691,22 +1923,8 @@ def _slot_from_recent(
             var rv = recent_all[i].copy()
             rv.node_path = cms_node_path(rv.node_id, all_nodes, virtual_root)
             vis.append(rv^)
-    var mc: EffectConstruction[MerError[NoneType], CmsEnv]
-    try:
-        mc = EffectConstruction[MerError[NoneType], CmsEnv](
-            env.memory().try_clone(), mer_on_memory_error[NoneType]
-        )
-    except mem_err:
-        return Effect[
-            CmsStreamFeedSlotNode, MerError[NoneType], CmsEnv
-        ].refused(mem_err^, mer_on_memory_error[NoneType])
-    return Effect[
-        CmsStreamFeedSlotNode, MerError[NoneType], CmsEnv
-    ].from_result_once_with_storage(
-        mc,
-        Outcome[CmsStreamFeedSlotNode, MerError[NoneType]].success(
-            CmsStreamFeedSlotNode(vis^)
-        ),
+    return env.succeed[CmsStreamFeedSlotNode, NoneType](
+        CmsStreamFeedSlotNode(vis^)
     )
 
 
@@ -1715,32 +1933,29 @@ def _slot_after_nodes(
 ) -> Effect[CmsStreamFeedSlotNode, MerError[NoneType], CmsEnv]:
     var id, virtual_root = init_cap^.into_parts()
     var all_nodes: List[CmsNode]
-    var stmt: OneShotStatement
     try:
         all_nodes = decode_nodes(rows)
-        stmt = stmt_recent_revisions(CMS_STREAM_FEED_LIMIT)
     except sql_err:
         _ = rows^
-        return _fail_slot(env, sql_err_to_mer(NoneType(), sql_err^))
+        return _fail_slot(env, sql_err_to_mer(NoneType(), sql_err))
     _ = rows^
-    var mc: EffectConstruction[MerError[NoneType], CmsEnv]
-    var sc: EffectConstruction[SqlError, CmsEnv]
+    var stmt = stmt_recent_revisions(CMS_STREAM_FEED_LIMIT)
+    var mer_c: EffectConstruction[MerError[NoneType], CmsEnv]
+    var sql_c: EffectConstruction[SqlError, CmsEnv]
     try:
-        mc = EffectConstruction[MerError[NoneType], CmsEnv](
-            env.memory().try_clone(), mer_on_memory_error[NoneType]
-        )
-        sc = cms_sql_construction(env.memory())
+        mer_c = env.effect_construction[NoneType]()
+        sql_c = cms_sql_construction(env.memory())
     except mem_err:
         _ = stmt^
         return Effect[
             CmsStreamFeedSlotNode, MerError[NoneType], CmsEnv
         ].refused(mem_err^, mer_on_memory_error[NoneType])
     return lift_sql_effect(
-        env.sql_client().query_rows(sc, stmt^), mc
+        env.sql_client().query_rows(sql_c, stmt^), mer_c
     ).flat_map_once_with_storage[
         _StreamSlotCap, CmsStreamFeedSlotNode, _slot_from_recent
     ](
-        mc, _StreamSlotCap(id^, virtual_root, all_nodes^)
+        mer_c, _StreamSlotCap(id^, virtual_root, all_nodes^)
     )
 
 
@@ -1748,36 +1963,30 @@ def _start_stream_slot(
     var init_cap: _StreamInitCap, var unused: NoneType, mut env: CmsEnv
 ) -> Effect[CmsStreamFeedSlotNode, MerError[NoneType], CmsEnv]:
     _ = unused
-    var mc: EffectConstruction[MerError[NoneType], CmsEnv]
-    var sc: EffectConstruction[SqlError, CmsEnv]
+    var mer_c: EffectConstruction[MerError[NoneType], CmsEnv]
+    var sql_c: EffectConstruction[SqlError, CmsEnv]
     try:
-        mc = EffectConstruction[MerError[NoneType], CmsEnv](
-            env.memory().try_clone(), mer_on_memory_error[NoneType]
-        )
-        sc = cms_sql_construction(env.memory())
+        mer_c = env.effect_construction[NoneType]()
+        sql_c = cms_sql_construction(env.memory())
     except mem_err:
         return Effect[
             CmsStreamFeedSlotNode, MerError[NoneType], CmsEnv
         ].refused(mem_err^, mer_on_memory_error[NoneType])
-    var stmt: OneShotStatement
-    try:
-        stmt = stmt_list_all_nodes()
-    except sql_err:
-        return _fail_slot(env, sql_err_to_mer(NoneType(), sql_err^))
+    var stmt = stmt_list_all_nodes()
     return lift_sql_effect(
-        env.sql_client().query_rows(sc, stmt^), mc
+        env.sql_client().query_rows(sql_c, stmt^), mer_c
     ).flat_map_once_with_storage[
         _StreamInitCap, CmsStreamFeedSlotNode, _slot_after_nodes
     ](
-        mc, init_cap^
+        mer_c, init_cap^
     )
 
 
 def stream_view(
-    mut req: MerRequest[CmsEnv],
+    mut env: CmsEnv,
 ) -> Effect[MerResponse, MerError[NoneType], CmsEnv]:
-    guard case .some(conn) = req.connection() else:
-        return req.fail[MerResponse, NoneType](
+    guard case .some(conn) = env.mer_request().connection() else:
+        return env.fail[MerResponse, NoneType](
             MerError[NoneType].config(
                 String("GET /stream requires a live ASGI HTTP connection")
             )
@@ -1785,17 +1994,17 @@ def stream_view(
     var eff_c: EffectConstruction[MerError[NoneType], CmsEnv]
     var pay: RegionAllocator
     try:
-        eff_c = req.effect_construction[NoneType]()
-        pay = req.payload_allocator().try_clone()
+        eff_c = env.effect_construction[NoneType]()
+        pay = env.mer_request().payload_allocator().try_clone()
     except mem_err:
         return Effect[MerResponse, MerError[NoneType], CmsEnv].refused(
             mem_err^, mer_on_memory_error[NoneType]
         )
-    var id = identity_from_session(load_cms_session(req))
+    var id = env.mer_request().identity()
     var page = thread(
         cms_document(
             String("Live SQL Revision Feed"),
-            _opt_str(req.nonce()),
+            _opt_str(env.mer_request().nonce()),
             page_id=String("stream"),
         ),
         cms_stream_shell,
@@ -1804,7 +2013,7 @@ def stream_view(
             CmsStreamSuspenseHost(),
         ],
     )
-    var init_cap = _StreamInitCap(id^, req.virtual_root_path)
+    var init_cap = _StreamInitCap(id^, env.mer_request().virtual_root_path)
     var slot_effect = (
         Effect[NoneType, MerError[NoneType], CmsEnv]
         .from_result_once_with_storage(
@@ -1814,7 +2023,7 @@ def stream_view(
             _StreamInitCap, CmsStreamFeedSlotNode, _start_stream_slot
         ](eff_c, init_cap^)
     )
-    var handle = HttpResponseHandle[HTTP_UNSTARTED].begin(conn)
+    var handle = HttpResponseHandle[HttpPhase.unstarted].begin(conn)
     return stream_suspense_dsd_slot_response[
         NoneType, CmsEnv, type_of(page), CmsStreamFeedSlotNode
     ](

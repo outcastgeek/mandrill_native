@@ -1,12 +1,13 @@
-"""Async SQL resource traversal (`SqlCmsRootFactory`), signed-cookie ACL security policy
-(`CmsSecurityPolicy`), and embedded Vite static asset source (`CmsStaticAssets`).
+"""Async SQL resource traversal (`SqlCmsRootFactory`), child-to-root Pyramid ACL lineage
+helpers, and pure-Mojo `EmbeddedViteAssets["public/static"]` static asset source
+(`CmsStaticAssets`) for `examples/mer_traversal_cms`.
 """
 
 from std.collections.string import StringSpan
 from effect import Effect, EffectConstruction, Outcome
 from effect.core.capture import UnsafeAuditedCapture
 from asgi import AsgiScope, HasAsgiPayloadMemory, HasAsgiRequest
-from effect_sql import OneShotStatement, SqlError, SqlRowSet
+from effect_sql import SqlError, SqlRowSet
 from mer import (
     ACLHelper,
     ALL_PERMISSIONS,
@@ -18,21 +19,13 @@ from mer import (
     MerEffectCallableRootFactory,
     MerError,
     MerIdentity,
-    MerPermissionResult,
     MerRequest,
-    MerResponse,
-    MerSecurityPolicy,
-    MerSession,
     MerStaticAssetSource,
-    SAMESITE_LAX,
-    SignedCookieSessionCodec,
-    SignedCookieSessionConfig,
     ViteAssetPolicy,
     mer_on_asgi_error,
     mer_on_memory_error,
     serve_vite_effect,
 )
-from mer.session.signed_cookie import base64url_encode, hmac_sha256
 from mer.traversal import (
     VH_ROOT_HEADER,
     extract_hybrid_traverse_path_from_request,
@@ -49,14 +42,7 @@ from .db import (
     stmt_list_all_nodes,
 )
 
-comptime CMS_SESSION_COOKIE_NAME: StaticString = StaticString("mer_cms_session")
-comptime CMS_SESSION_SECRET: StaticString = StaticString(
-    "mer-traversal-cms-hmac-sha256-session-key-v1"
-)
-comptime CMS_MAX_COOKIE_BYTES: Int = 4096
-comptime CMS_VITE_LOOKUP_SYMBOL: StaticString = StaticString(
-    "cms_vite_asset_lookup"
-)
+comptime CMS_STATIC_DIR: StaticString = StaticString("public/static")
 comptime CMS_STATIC_PREFIX: StaticString = StaticString("/static/")
 comptime CMS_STATIC_LOGICAL_CC: StaticString = StaticString(
     "public, max-age=3600"
@@ -64,101 +50,14 @@ comptime CMS_STATIC_LOGICAL_CC: StaticString = StaticString(
 comptime CMS_STATIC_IMMUTABLE_CC: StaticString = StaticString(
     "public, max-age=31536000, immutable"
 )
+comptime CMS_VITE_ASSETS = EmbeddedViteAssets[
+    CMS_STATIC_DIR, CMS_STATIC_PREFIX
+]
 comptime CMS_NODE_ID_KEY: StaticString = StaticString("_cms_node_id")
 
 
-def _static_secret_bytes() -> List[UInt8]:
-    var raw = CMS_SESSION_SECRET.as_bytes()
-    var out = List[UInt8](capacity=len(raw))
-    for i in range(len(raw)):
-        out.append(raw[i])
-    return out^
-
-
-def cms_session_codec() -> SignedCookieSessionCodec:
-    var cfg = SignedCookieSessionConfig(
-        cookie_name=String(CMS_SESSION_COOKIE_NAME),
-        secret_key=_static_secret_bytes(),
-        max_cookie_bytes=CMS_MAX_COOKIE_BYTES,
-        path=String("/"),
-        secure=False,
-        http_only=True,
-        same_site=SAMESITE_LAX,
-    )
-    return SignedCookieSessionCodec(cfg^)
-
-
-def derive_cms_csrf_token(subject: String) -> String:
-    var key = _static_secret_bytes()
-    var msg = String("cms-csrf-v1:") + subject
-    var mac = hmac_sha256(Span(key), msg.as_bytes())
-    return base64url_encode(Span(mac))
-
-
-def load_cms_session(req: MerRequest[CmsEnv]) -> MerSession:
-    return cms_session_codec().load_from_request(req)
-
-
-def save_cms_session(
-    session: MerSession, mut resp: MerResponse
-) raises MerError[NoneType]:
-    cms_session_codec().save_to_response[NoneType](session, resp)
-
-
-def authenticate_demo_user(
-    username: String, password: String
-) -> Optional[Tuple[String, String]]:
-    if username == "editor" and password == "editor-demo":
-        return (String("editor"), String("editor"))
-    if username == "admin" and password == "admin-demo":
-        return (String("admin"), String("admin,editor"))
-    if username == "viewer" and password == "viewer-demo":
-        return (String("viewer"), String("viewer"))
-    return None
-
-
-def split_csv_roles(roles_csv: String) -> List[String]:
-    var out = List[String]()
-    var raw = roles_csv.as_bytes()
-    var start = 0
-    for i in range(len(raw) + 1):
-        if i == len(raw) or raw[i] == UInt8(ord(",")):
-            if i > start:
-                out.append(String(StringSpan(unsafe_from_utf8=raw[start:i])))
-            start = i + 1
-    return out^
-
-
-def roles_for_userid(userid: String) -> List[String]:
-    if userid == "admin":
-        return split_csv_roles(String("admin,editor"))
-    if userid == "editor":
-        return split_csv_roles(String("editor"))
-    if userid == "viewer":
-        return split_csv_roles(String("viewer"))
-    return List[String]()
-
-
-def identity_from_session(session: MerSession) -> MerIdentity:
-    var uid_opt = session.principal_id()
-    guard case .some(ref uid) = uid_opt else:
-        return MerIdentity.anonymous()
-    if uid.byte_length() == 0:
-        return MerIdentity.anonymous()
-    var roles_csv = session.get_or(String("roles"), String(""))
-    var roles = split_csv_roles(
-        roles_csv
-    ) if roles_csv.byte_length() > 0 else roles_for_userid(uid)
-    return MerIdentity.authenticated_user(uid, roles=roles^)
-
-
 def identity_has_role(id: MerIdentity, role: String) -> Bool:
-    var target = String("role:") + role
-    var principals = id.effective_principals()
-    for i in range(len(principals)):
-        if principals[i] == target:
-            return True
-    return False
+    return id.has_role(role)
 
 
 def root_cms_acl() -> List[MerAclAce]:
@@ -211,64 +110,6 @@ def can_identity_view_node(
     ).is_allowed()
 
 
-struct CmsSecurityPolicy(
-    Copyable, Defaultable, MerSecurityPolicy, Movable, UnsafeAuditedCapture
-):
-    comptime Env = CmsEnv
-
-    @staticmethod
-    def audit_capture():
-        pass
-
-    def __init__(out self):
-        pass
-
-    def __init__(out self, *, copy: Self):
-        pass
-
-    def identity(self, req: MerRequest[Self.Env]) -> MerIdentity:
-        return identity_from_session(load_cms_session(req))
-
-    def authenticated_userid(
-        self, req: MerRequest[Self.Env]
-    ) -> Optional[String]:
-        return self.identity(req).userid
-
-    def permits(
-        self,
-        req: MerRequest[Self.Env],
-        acl_lineage: List[List[MerAclAce]],
-        permission: String,
-    ) -> MerPermissionResult:
-        return ACLHelper.permits(
-            acl_lineage, self.identity(req).effective_principals(), permission
-        )
-
-    def remember(self, mut resp: MerResponse, userid: String):
-        var session = MerSession.empty()
-        session.set_principal_id(Optional(userid.copy()))
-        var roles = roles_for_userid(userid)
-        var csv = String("")
-        for i in range(len(roles)):
-            if i > 0:
-                csv += ","
-            csv += roles[i]
-        session.set(String("roles"), csv)
-        session.set_csrf_token(derive_cms_csrf_token(userid))
-        try:
-            save_cms_session(session, resp)
-        except:
-            pass
-
-    def forget(self, mut resp: MerResponse):
-        var session = MerSession.empty()
-        session.invalidate()
-        try:
-            save_cms_session(session, resp)
-        except:
-            pass
-
-
 def _split_path_segments(path: String) -> List[String]:
     var out = List[String]()
     var raw = path.as_bytes()
@@ -298,17 +139,17 @@ def _normalize_vhm_root(raw: String) -> String:
 
 
 struct _TraverseResolveCap(Movable, UnsafeAuditedCapture):
-    var req: MerRequest[CmsEnv]
+    var req: MerRequest
     var trav_path: String
     var vhm_root: String
 
     @staticmethod
     def audit_capture():
-        MerRequest[CmsEnv].audit_capture()
+        MerRequest.audit_capture()
 
     def __init__(
         out self,
-        var req: MerRequest[CmsEnv],
+        var req: MerRequest,
         trav_path: String,
         vhm_root: String,
     ):
@@ -316,31 +157,31 @@ struct _TraverseResolveCap(Movable, UnsafeAuditedCapture):
         self.trav_path = trav_path.copy()
         self.vhm_root = vhm_root.copy()
 
-    def into_parts(deinit self) -> Tuple[MerRequest[CmsEnv], String, String]:
+    def into_parts(deinit self) -> Tuple[MerRequest, String, String]:
         return (self.req^, self.trav_path^, self.vhm_root^)
 
 
 def _succeed_request(
-    var req: MerRequest[CmsEnv],
-) -> Effect[MerRequest[CmsEnv], MerError[NoneType], CmsEnv]:
+    var req: MerRequest,
+) -> Effect[MerRequest, MerError[NoneType], CmsEnv]:
     var mer_c: EffectConstruction[MerError[NoneType], CmsEnv]
     try:
-        mer_c = req.effect_construction[NoneType]()
+        mer_c = req.effect_construction[NoneType, CmsEnv]()
     except mem_err:
         _ = req^
-        return Effect[MerRequest[CmsEnv], MerError[NoneType], CmsEnv].refused(
+        return Effect[MerRequest, MerError[NoneType], CmsEnv].refused(
             mem_err^, mer_on_memory_error[NoneType]
         )
     return Effect[
-        MerRequest[CmsEnv], MerError[NoneType], CmsEnv
+        MerRequest, MerError[NoneType], CmsEnv
     ].from_result_once_with_storage(
-        mer_c, Outcome[MerRequest[CmsEnv], MerError[NoneType]].success(req^)
+        mer_c, Outcome[MerRequest, MerError[NoneType]].success(req^)
     )
 
 
 def _finish_sql_traversal(
     var cap: _TraverseResolveCap, var rows: SqlRowSet, mut env: CmsEnv
-) -> Effect[MerRequest[CmsEnv], MerError[NoneType], CmsEnv]:
+) -> Effect[MerRequest, MerError[NoneType], CmsEnv]:
     _ = env
     var req, trav_path, vhm_root = cap^.into_parts()
     var all_nodes: List[CmsNode]
@@ -348,8 +189,8 @@ def _finish_sql_traversal(
         all_nodes = decode_nodes(rows)
     except sql_err:
         _ = rows^
-        return req.fail[MerRequest[CmsEnv], NoneType](
-            sql_err_to_mer(NoneType(), sql_err^)
+        return req.fail[MerRequest, NoneType, CmsEnv](
+            sql_err_to_mer(NoneType(), sql_err)
         )
     _ = rows^
 
@@ -377,7 +218,7 @@ def _finish_sql_traversal(
             break
         var child_opt = find_child_by_slug(cur_parent, seg, all_nodes)
         guard case .some(ref child) = child_opt else:
-            return req.fail[MerRequest[CmsEnv], NoneType](
+            return req.fail[MerRequest, NoneType, CmsEnv](
                 MerError[NoneType].not_found(
                     String("Wiki page not found: ") + seg
                 )
@@ -399,30 +240,24 @@ def _finish_sql_traversal(
 
 def _run_sql_traversal_with_env(
     var cap: _TraverseResolveCap, var unused: NoneType, mut env: CmsEnv
-) -> Effect[MerRequest[CmsEnv], MerError[NoneType], CmsEnv]:
+) -> Effect[MerRequest, MerError[NoneType], CmsEnv]:
     _ = unused
     var req, trav_path, vhm_root = cap^.into_parts()
     var mer_c: EffectConstruction[MerError[NoneType], CmsEnv]
     var sql_c: EffectConstruction[SqlError, CmsEnv]
     try:
-        mer_c = req.effect_construction[NoneType]()
+        mer_c = req.effect_construction[NoneType, CmsEnv]()
         sql_c = cms_sql_construction(env.memory())
     except mem_err:
-        return req.fail[MerRequest[CmsEnv], NoneType](
+        return req.fail[MerRequest, NoneType, CmsEnv](
             MerError[NoneType].from_memory(mem_err)
         )
-    var stmt: OneShotStatement
-    try:
-        stmt = stmt_list_all_nodes()
-    except sql_err:
-        return req.fail[MerRequest[CmsEnv], NoneType](
-            sql_err_to_mer(NoneType(), sql_err^)
-        )
+    var stmt = stmt_list_all_nodes()
     var next_cap = _TraverseResolveCap(req^, trav_path, vhm_root)
     return lift_sql_effect(
         env.sql_client().query_rows(sql_c, stmt^), mer_c
     ).flat_map_once_with_storage[
-        _TraverseResolveCap, MerRequest[CmsEnv], _finish_sql_traversal
+        _TraverseResolveCap, MerRequest, _finish_sql_traversal
     ](
         mer_c, next_cap^
     )
@@ -434,16 +269,8 @@ struct SqlCmsRootFactory(MerEffectCallableRootFactory):
 
     @staticmethod
     def traverse_request(
-        var req: MerRequest[CmsEnv],
-    ) -> Effect[MerRequest[CmsEnv], MerError[NoneType], CmsEnv]:
-        var session = load_cms_session(req)
-        var uid_opt = session.principal_id()
-        if case .some(ref uid) = uid_opt:
-            if uid.byte_length() > 0:
-                req.principal_id = uid.copy()
-        if session.has_csrf_token():
-            req.set_expected_csrf_token(session.csrf_token())
-
+        var req: MerRequest,
+    ) -> Effect[MerRequest, MerError[NoneType], CmsEnv]:
         var vhm_root = String("")
         if case .some(ref vh) = req.header(VH_ROOT_HEADER):
             vhm_root = _normalize_vhm_root(vh)
@@ -459,22 +286,22 @@ struct SqlCmsRootFactory(MerEffectCallableRootFactory):
         var trav_path: String
         try:
             var maybe_path = extract_hybrid_traverse_path_from_request[
-                CmsEnv, NoneType
+                NoneType
             ](StaticString("/wiki/*traverse"), req)
             if case .some(ref p) = maybe_path:
                 trav_path = p.copy()
             else:
                 trav_path = req.path()
         except mer_err:
-            return req.fail[MerRequest[CmsEnv], NoneType](mer_err^)
+            return req.fail[MerRequest, NoneType, CmsEnv](mer_err^)
 
         var mer_c: EffectConstruction[MerError[NoneType], CmsEnv]
         try:
-            mer_c = req.effect_construction[NoneType]()
+            mer_c = req.effect_construction[NoneType, CmsEnv]()
         except mem_err:
-            return Effect[
-                MerRequest[CmsEnv], MerError[NoneType], CmsEnv
-            ].refused(mem_err^, mer_on_memory_error[NoneType])
+            return Effect[MerRequest, MerError[NoneType], CmsEnv].refused(
+                mem_err^, mer_on_memory_error[NoneType]
+            )
         var cap = _TraverseResolveCap(req^, trav_path, vhm_root)
         return (
             Effect[NoneType, MerError[NoneType], CmsEnv]
@@ -483,7 +310,7 @@ struct SqlCmsRootFactory(MerEffectCallableRootFactory):
             )
             .flat_map_once_with_storage[
                 _TraverseResolveCap,
-                MerRequest[CmsEnv],
+                MerRequest,
                 _run_sql_traversal_with_env,
             ](mer_c, cap^)
         )
@@ -497,7 +324,7 @@ struct CmsStaticAssets(MerStaticAssetSource):
     ](scope: AsgiScope, c: EffectConstruction[MerError[E], R]) -> Optional[
         Effect[NoneType, MerError[E], R]
     ]:
-        var assets = EmbeddedViteAssets[CMS_VITE_LOOKUP_SYMBOL](
+        var assets = CMS_VITE_ASSETS(
             ViteAssetPolicy(
                 CMS_STATIC_PREFIX,
                 CMS_STATIC_LOGICAL_CC,
@@ -507,5 +334,9 @@ struct CmsStaticAssets(MerStaticAssetSource):
         if not assets.matches_scope(scope):
             return None
         return serve_vite_effect[
-            CMS_VITE_LOOKUP_SYMBOL, MerError[E], R, mer_on_asgi_error[E]
+            CMS_STATIC_DIR,
+            CMS_STATIC_PREFIX,
+            MerError[E],
+            R,
+            mer_on_asgi_error[E],
         ](c, scope, assets)

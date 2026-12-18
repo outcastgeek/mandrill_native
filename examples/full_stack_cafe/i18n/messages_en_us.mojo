@@ -13,6 +13,8 @@ comptime _EN_THEME = (
     .add["en-US", "nav_pickup", "Pickup Counter"]()
     .add["en-US", "nav_stream", "Streaming SSR"]()
     .add["en-US", "nav_dashboard", "Dashboard"]()
+    .add["en-US", "nav_admin_roles", "RBAC Roles"]()
+    .add["en-US", "nav_admin_accounts", "RBAC Accounts"]()
     .add["en-US", "nav_health", "Health"]()
     .add["en-US", "lang_en_short", "EN"]()
     .add["en-US", "lang_fr_short", "FR"]()
@@ -310,9 +312,8 @@ comptime _EN_PICKUP = (
         "en-US",
         "pickup_header_desc",
         (
-            "Protected by IdentityAsgiHook +"
-            " authorize_once_permission(orders.write) + CSRF-verified linear"
-            " SqlTransaction."
+            "Protected by Pyramid IdentitySecurityPolicy + Turso MVCC"
+            " mer_tm (BEGIN CONCURRENT) + mer_retry + CSRF verification."
         ),
     ]()
     .add["en-US", "pickup_stream_link", "Streaming Suspense SSR ({path})"]()
@@ -551,6 +552,99 @@ comptime _EN_DASHBOARD = (
     ]()
 )
 
+comptime _EN_ADMIN = (
+    static_locale_bundle(CAFE_I18N)
+    .add["en-US", "admin_roles_title", "RBAC Role Management"]()
+    .add["en-US", "admin_roles_heading", "Runtime RBAC Roles & Claims"]()
+    .add[
+        "en-US",
+        "admin_roles_desc",
+        (
+            "Manage roles and role permission claims live through"
+            " identity_rs RecentSelfGrant step-up verification,"
+            " ConcurrencyStamp optimistic locking, and RoleGrant authority."
+        ),
+    ]()
+    .add["en-US", "admin_badge", "RBAC Admin · {user}"]()
+    .add["en-US", "admin_nav_accounts_btn", "Manage Accounts"]()
+    .add["en-US", "admin_nav_roles_btn", "Manage Roles"]()
+    .add["en-US", "admin_roles_list_heading", "Authorized Roles"]()
+    .add["en-US", "admin_roles_empty", "No authorized roles visible."]()
+    .add["en-US", "admin_role_id_label", "Role ID"]()
+    .add["en-US", "admin_role_stamp_label", "Concurrency Stamp"]()
+    .add["en-US", "admin_create_role_heading", "Create Role (Step-Up Auth)"]()
+    .add[
+        "en-US",
+        "admin_create_role_desc",
+        "POST {path} requires password step-up to mint a RecentSelfGrant.",
+    ]()
+    .add["en-US", "admin_field_role_name", "Role Name"]()
+    .add["en-US", "admin_placeholder_role_name", "e.g. shift_lead"]()
+    .add["en-US", "admin_field_stepup_password", "Admin Password (Step-Up)"]()
+    .add[
+        "en-US",
+        "admin_placeholder_stepup_password",
+        "Re-enter your password",
+    ]()
+    .add["en-US", "admin_create_role_btn", "Create Role"]()
+    .add["en-US", "admin_rename_role_heading", "Rename Role (Step-Up + Stamp)"]()
+    .add[
+        "en-US",
+        "admin_rename_role_desc",
+        "POST {path} checks ConcurrencyStamp and RecentSelfGrant before rename.",
+    ]()
+    .add["en-US", "admin_field_role_id", "Role UUID"]()
+    .add["en-US", "admin_field_new_role_name", "New Role Name"]()
+    .add["en-US", "admin_field_concurrency_stamp", "Concurrency Stamp"]()
+    .add["en-US", "admin_rename_role_btn", "Rename Role"]()
+    .add["en-US", "admin_delete_role_heading", "Delete Role (Step-Up + Stamp)"]()
+    .add[
+        "en-US",
+        "admin_delete_role_desc",
+        "POST {path} verifies RecentSelfGrant and ConcurrencyStamp before deletion.",
+    ]()
+    .add["en-US", "admin_delete_role_btn", "Delete Role"]()
+    .add["en-US", "admin_role_claims_heading", "Role Permission Claims"]()
+    .add[
+        "en-US",
+        "admin_role_claims_desc",
+        "Grant or revoke role claims via POST {add_path} or POST {remove_path}.",
+    ]()
+    .add["en-US", "admin_field_claim_type", "Claim Type"]()
+    .add["en-US", "admin_field_claim_value", "Claim Value"]()
+    .add["en-US", "admin_add_claim_btn", "Add Claim"]()
+    .add["en-US", "admin_remove_claim_btn", "Remove Claim"]()
+    .add["en-US", "admin_accounts_title", "RBAC Account Management"]()
+    .add["en-US", "admin_accounts_heading", "Runtime RBAC Accounts & Grants"]()
+    .add[
+        "en-US",
+        "admin_accounts_desc",
+        (
+            "Inspect authorized accounts and manage role assignments and user"
+            " permission claims via PermissionGrant authority."
+        ),
+    ]()
+    .add["en-US", "admin_accounts_list_heading", "Authorized Accounts"]()
+    .add["en-US", "admin_accounts_empty", "No authorized accounts visible."]()
+    .add["en-US", "admin_account_locked_badge", "Locked Out"]()
+    .add["en-US", "admin_account_active_badge", "Active"]()
+    .add["en-US", "admin_account_roles_heading", "Assign or Revoke User Role"]()
+    .add[
+        "en-US",
+        "admin_account_roles_desc",
+        "Update role memberships via POST {assign_path} or POST {revoke_path}.",
+    ]()
+    .add["en-US", "admin_field_user_id", "Account UUID"]()
+    .add["en-US", "admin_assign_role_btn", "Assign Role"]()
+    .add["en-US", "admin_revoke_role_btn", "Revoke Role"]()
+    .add["en-US", "admin_account_claims_heading", "User Direct Claims"]()
+    .add[
+        "en-US",
+        "admin_account_claims_desc",
+        "Grant or revoke direct account claims via POST {add_path} or POST {remove_path}.",
+    ]()
+)
+
 comptime EN_US_BUNDLE = (
     static_locale_bundle(CAFE_I18N)
     .include(_EN_THEME)
@@ -559,4 +653,5 @@ comptime EN_US_BUNDLE = (
     .include(_EN_AUTH)
     .include(_EN_PICKUP)
     .include(_EN_DASHBOARD)
+    .include(_EN_ADMIN)
 )

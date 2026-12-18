@@ -8,7 +8,7 @@ from effect import (
     RegionAllocator,
 )
 from effect.core.capture import UnsafeAuditedCapture
-from asgi import AsgiBytes, HTTP_DONE, HttpResponseHandle
+from asgi import AsgiBytes, HttpPhase, HttpResponseHandle
 from effect_sql import SqlError, SqlRowSet
 from effect_server_identity import read_scope_identity_grant
 from effect_html import HtmlError, thread
@@ -48,9 +48,9 @@ from ...pages import (
     CafeStreamOrdersSlotNode,
     CafeStreamSlotFallbackNode,
     CafeStreamSpecialsSlotNode,
-    PICKUP_STREAM_JS_SRC,
     PickupStreamView,
     cafe_document,
+    pickup_stream_js_src,
     stream_group,
 )
 from ...routes import CafeRouteCfg
@@ -228,7 +228,7 @@ def _render_barista_queue_fallback(
 
 def _release_stream_permit(
     var permit: SessionPermit,
-    var done: HttpResponseHandle[HTTP_DONE, False, True],
+    var done: HttpResponseHandle[HttpPhase.complete, False, True],
     mut env: CafeEnv,
 ) -> Effect[MerResponse, MerError[CafeError], CafeEnv]:
     permit^.release()
@@ -309,7 +309,7 @@ def _start_pickup_stream(
         title^,
         nonce^,
         bootstrap_json^,
-        PICKUP_STREAM_JS_SRC,
+        pickup_stream_js_src(),
         origin=req_origin^,
         current_path=current_path.copy(),
     )
@@ -422,14 +422,14 @@ def _start_pickup_stream(
 
 
 def pickup_stream_view(
-    mut req: MerRequest[CafeEnv],
+    mut req: MerRequest,
 ) -> Effect[MerResponse, MerError[CafeError], CafeEnv]:
     """Bound `@mpkgs/mer` view for `GET /{lang}/pickup/stream` (out-of-order DSD Suspense SSR).
     """
     guard case .some(canon_lang) = validate_matchdict_locale[CafeI18n](
         req
     ) else:
-        return req.fail[MerResponse, CafeError](
+        return req.fail[MerResponse, CafeError, CafeEnv](
             mer_http_err(UInt16(404), "not_found")
         )
     var req_root_path = String("")

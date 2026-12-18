@@ -5,6 +5,7 @@ for `examples/full_stack_cafe` — zero Zig codegen, zero C `.rodata` shims.
 from mer import MerTranslator, static_locale_bundle
 from ..routes import CafeRouteCfg
 from .catalog import (
+    ADMIN_I18N,
     AUTH_I18N,
     CAFE_I18N,
     CafeI18n,

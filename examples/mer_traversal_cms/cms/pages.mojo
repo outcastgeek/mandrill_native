@@ -67,12 +67,12 @@ from effect_html import (
     wrap,
 )
 from mer import (
+    EmbeddedViteAssets,
     MerError,
     MerRenderGlobals,
     MerRenderer,
     MerResponse,
 )
-from vite_manifest import asset_url
 from .db import (
     CmsNode,
     CmsRecentRev,
@@ -147,11 +147,12 @@ comptime CMS_CT_MARKDOWN: StaticString = StaticString(
 )
 comptime CMS_SUSPENSE_SLOT_NAME: StaticString = StaticString("cms-feed")
 comptime CMS_CSRF_FIELD_NAME: StaticString = StaticString("csrf_token")
-comptime CMS_CSS_HREF: StaticString = CMS_ROUTES.static_path_const[
-    "static", asset_url["assets/styles/cms.css"]()
+comptime CMS_VITE_ASSETS = EmbeddedViteAssets["public/static"]
+comptime CMS_CSS_HREF: StaticString = CMS_VITE_ASSETS.asset_url[
+    "assets/styles/cms.css"
 ]()
-comptime CMS_JS_SRC: StaticString = CMS_ROUTES.static_path_const[
-    "static", asset_url["assets/js/cms.ts"]()
+comptime CMS_JS_SRC: StaticString = CMS_VITE_ASSETS.asset_url[
+    "assets/js/cms.ts"
 ]()
 
 
@@ -477,11 +478,11 @@ struct _CmsChildCards[co: ImmOrigin, ao: ImmOrigin, vo: ImmOrigin](HtmlNode):
 
     def __init__(
         out self,
-        ref[Self.co] children: List[CmsNode],
+        children: Span[mut=False, CmsNode, Self.co],
         ref[Self.ao] all_visible: List[CmsNode],
         ref[Self.vo] virtual_root: String,
     ):
-        self.children = Span(children)
+        self.children = children
         self.all_visible = Pointer(to=all_visible)
         self.virtual_root = Pointer(to=virtual_root)
 
@@ -509,15 +510,15 @@ struct _CmsChildCards[co: ImmOrigin, ao: ImmOrigin, vo: ImmOrigin](HtmlNode):
 struct _CmsRecentRevs[ro: ImmOrigin](HtmlNode):
     var recent: Span[mut=False, CmsRecentRev, Self.ro]
 
-    def __init__(out self, ref[Self.ro] recent: List[CmsRecentRev]):
-        self.recent = Span(recent)
+    def __init__(out self, recent: Span[mut=False, CmsRecentRev, Self.ro]):
+        self.recent = recent
 
     def emit_node[o: MutOrigin](self, mut sink: HtmlSink[o]):
         when(len(self.recent) == 0)[p["No revisions recorded yet."]].or_else(
             ul(cls="cms-search-list")[
                 for_each(
                     self.recent,
-                    lambda (mut w: HtmlWriter, rv: CmsRecentRev): w
+                    lambda [bo: MutOrigin, so: MutOrigin](mut w, rv): w
                     << li[
                         a(href=rv.node_path)[rv.node_title],
                         span(cls="cms-meta-row")[
@@ -904,9 +905,9 @@ struct CmsHomeBodyNode(HtmlNode):
                 div[
                     h1(cls="cms-page-title")["Mer Traversal CMS"],
                     p(cls="cms-meta-row")[
-                        "SQL-persisted hierarchical wiki powered by @mpkgs/mer"
-                        " hybrid traversal, child-to-root ACLs, signed"
-                        " sessions, and @ui-sdk/web."
+                        "Turso MVCC hierarchical wiki powered by @mpkgs/mer"
+                        " hybrid traversal, child-to-root ACLs, Data Protection"
+                        " identity sessions, and @ui-sdk/web."
                     ],
                 ],
                 div(cls="cms-toolbar-row")[
@@ -921,10 +922,12 @@ struct CmsHomeBodyNode(HtmlNode):
                     ],
                 ],
             ],
-            _CmsChildCards(self.top_nodes, self.all_visible, self.virtual_root),
+            _CmsChildCards(
+                Span(self.top_nodes), self.all_visible, self.virtual_root
+            ),
             section(cls="cms-card")[
                 h2["Recent Revisions"],
-                _CmsRecentRevs(self.recent),
+                _CmsRecentRevs(Span(self.recent)),
             ],
         ].emit_node(sink)
 
@@ -953,7 +956,9 @@ struct CmsWikiIndexBodyNode(HtmlNode):
                     ],
                 ],
             ],
-            _CmsChildCards(self.top_nodes, self.all_visible, self.virtual_root),
+            _CmsChildCards(
+                Span(self.top_nodes), self.all_visible, self.virtual_root
+            ),
         ].emit_node(sink)
 
 
@@ -1076,7 +1081,9 @@ struct CmsWikiNodeBodyNode(HtmlNode):
             article(cls="cms-card cms-prose")[
                 MarkdownProse(self.node.body_md.copy()),
             ],
-            _CmsChildCards(self.children, self.all_visible, self.virtual_root),
+            _CmsChildCards(
+                Span(self.children), self.all_visible, self.virtual_root
+            ),
         ].emit_node(sink)
 
 
@@ -1266,7 +1273,7 @@ struct CmsSearchBodyNode(HtmlNode):
                 ul(cls="cms-search-list")[
                     for_each(
                         self.hits,
-                        lambda (mut w: HtmlWriter, hit: CmsSearchHit): w
+                        lambda [bo: MutOrigin, so: MutOrigin](mut w, hit): w
                         << li(cls="cms-card")[
                             h2[a(href=hit.path)[hit.node.title]],
                             p[hit.node.summary],
@@ -1329,8 +1336,9 @@ struct CmsLoginBodyNode(HtmlNode):
                 ],
             ],
             p(cls="cms-meta-row")[
-                "Demo accounts: editor / editor-demo (edit), admin / admin-demo"
-                " (all permissions), viewer / viewer-demo (read-only)."
+                "Demo accounts: editor / Editor-Demo-1! (edit), admin /"
+                " Admin-Demo-1! (all permissions), viewer / Viewer-Demo-1!"
+                " (read-only)."
             ],
         ].emit_node(sink)
 
@@ -1402,5 +1410,5 @@ struct CmsStreamFeedSlotNode(Copyable, HtmlNode, UnsafeAuditedCapture):
     def emit_node[o: MutOrigin](self, mut sink: HtmlSink[o]):
         section(cls="cms-card")[
             h2["Resolved Wiki Revision Feed"],
-            _CmsRecentRevs(self.recent),
+            _CmsRecentRevs(Span(self.recent)),
         ].emit_node(sink)

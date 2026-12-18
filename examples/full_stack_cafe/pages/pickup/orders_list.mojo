@@ -204,9 +204,7 @@ struct PickupOrdersCardNode[tr_o: ImmOrigin, items_origin: ImmOrigin](HtmlNode):
                 ul(id="orders-list", cls="order-list")[
                     for_each(
                         self.orders,
-                        lambda (mut w: HtmlWriter, ord: PickupOrder) {
-                            imm self
-                        }: w
+                        lambda [bo: MutOrigin, so: MutOrigin](mut w, ord) {imm self}: w
                         << pickup_order_row(self.tr, ord),
                     ),
                 ]

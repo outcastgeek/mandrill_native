@@ -19,7 +19,6 @@ from effect_html import (
 )
 from effect_server_web import (
     AvailabilityReport,
-    ProbeResult,
     SIGNAL_AVAILABLE,
     signal_state_name,
 )
@@ -80,7 +79,7 @@ struct DashboardProbesNode[tr_o: ImmOrigin, origin: ImmOrigin](HtmlNode):
             ul(cls="order-list")[
                 for_each(
                     self.availability[].signals,
-                    lambda (mut w: HtmlWriter, sig: ProbeResult): w
+                    lambda [bo: MutOrigin, so: MutOrigin](mut w, sig): w
                     << li(cls="order-row")[
                         strong[sig.name],
                         ui_badge(

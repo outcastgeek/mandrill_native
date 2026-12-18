@@ -1,5 +1,5 @@
-"""Single source of truth for compile-time-verified routes, static views, and
-Pyramid traversal/resource URL builders in `examples/mer_traversal_cms`.
+"""Single source of truth for compile-time-verified capability includes, routes,
+static views, and Pyramid traversal/resource URL builders in `examples/mer_traversal_cms`.
 """
 
 from std.collections.string import StringSpan
@@ -8,18 +8,30 @@ from mer import (
     GET,
     POST,
     QueryParam,
+    mer_identity_sql,
+    mer_retry,
     mer_sql,
+    mer_tm,
     mer_web_security,
     param,
 )
 from mer.http.url_helpers import url_build_resource_path
-from .db import CmsNode, build_node_lineage
+from .db import (
+    CmsEnv,
+    CmsNode,
+    CmsRetryPolicy,
+    CmsTmPolicy,
+    build_node_lineage,
+)
 from .traversal import CmsStaticAssets
 
 comptime CMS_ROUTE_CFG = (
     Configurator()
     .include["sql"](mer_sql())
+    .include["identity"](mer_identity_sql())
     .include["web_security"](mer_web_security())
+    .include["retry"](mer_retry[CmsRetryPolicy, CmsEnv]())
+    .include["tm"](mer_tm[CmsTmPolicy, NoneType, CmsEnv]())
     .add_static_view["static", "/static", CmsStaticAssets, is_vite=True]()
     .add_route["home", "/", GET]()
     .add_route["login", "/login", GET | POST]()

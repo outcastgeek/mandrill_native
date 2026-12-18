@@ -293,7 +293,7 @@ def verify_cafe_default_limits[
     """Verify `ServerLimits` at `DEFAULT_ROOT_BUDGET_BYTES` (512 MiB) at compile time.
 
     Enforces exact `sum(11+1 pcts) == 100`, 1:1 feature gating for all 12 extensions + WS,
-    and all Mojo + probed Rust `.a` segment layout floors automatically inside `@mpkgs/mer`.
+    and all Mojo + live `mandrill_comptime` Rust segment layout floors automatically inside `@mpkgs/mer`.
     """
     var proof_limits = ServerLimits[
         CfgType,
@@ -338,7 +338,9 @@ def verify_cafe_default_limits[
             build_otel_capacities(),
             build_otel_export_limits(True),
         ),
-        sql=SqlLimits.advanced(String(":memory:"), build_sql_capacities()),
+        sql=SqlLimits.advanced(
+            String(":memory:"), build_sql_capacities(), mvcc=True
+        ),
         identity=IdentityLimits.advanced(build_identity_capacities()),
         web=WebSecurityLimits.advanced(
             build_web_capacities(),
@@ -418,7 +420,7 @@ def build_cafe_server_limits[
             build_otel_capacities(),
             build_otel_export_limits(otel_console),
         ),
-        sql=SqlLimits.advanced(db_path, build_sql_capacities()),
+        sql=SqlLimits.advanced(db_path, build_sql_capacities(), mvcc=True),
         identity=IdentityLimits.advanced(build_identity_capacities()),
         web=WebSecurityLimits.advanced(
             build_web_capacities(),

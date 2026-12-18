@@ -28,7 +28,7 @@ from ..errors import (
 )
 
 
-def request_origin(req: MerRequest[CafeEnv]) -> String:
+def request_origin(req: MerRequest) -> String:
     """Derive `scheme://host[:port][root_path]` for SEO canonical & `hreflang` `<link>` tags.
     """
     var host = req.host()

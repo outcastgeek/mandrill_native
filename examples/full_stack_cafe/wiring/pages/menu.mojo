@@ -125,13 +125,13 @@ def _start_menu(
 
 
 def menu_view(
-    mut req: MerRequest[CafeEnv],
+    mut req: MerRequest,
 ) -> Effect[MerResponse, MerError[CafeError], CafeEnv]:
     """Bound `@mpkgs/mer` view for `GET /{lang}/menu` and `HEAD /{lang}/menu` (Tier-2 cache miss path).
     """
     var lang_opt = validate_matchdict_locale[CafeI18n](req)
     guard case .some(canonical_lang) = lang_opt else:
-        return req.http_error[MerResponse, CafeError](
+        return req.http_error[MerResponse, CafeError, CafeEnv](
             HttpError.not_found(String("Unsupported locale"))
         )
     var req_origin = request_origin(req)

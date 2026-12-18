@@ -33,23 +33,13 @@ struct MenuDrinkBoardNode[tr_o: ImmOrigin, origin: ImmOrigin](HtmlNode):
         self.tr = tr
         self.items = items
 
-    def __init__(
-        out self,
-        tr: CafeTranslator[Self.tr_o],
-        ref[Self.origin] items: List[MenuItem],
-    ):
-        self.tr = tr
-        self.items = Span(items)
-
     def emit_node[o: MutOrigin](self, mut sink: HtmlSink[o]):
         var is_fr_sql = self.tr.is_lang("fr")
         section(id="menu-board")[
             ul(id="menu-items", cls="drink-grid")[
                 for_each(
                     self.items,
-                    lambda (mut w: HtmlWriter, item: MenuItem) {
-                        imm self, is_fr_sql
-                    }: w
+                    lambda [bo: MutOrigin, so: MutOrigin](mut w, item) {imm self, is_fr_sql}: w
                     << li(data["slug"](item.slug), cls="drink-card menu-item")[
                         div[
                             div(cls="drink-top")[
