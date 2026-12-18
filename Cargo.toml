@@ -19,6 +19,7 @@ members = [
     "crates/effect_server",
     "crates/effect_server_identity",
     "crates/effect_server_web",
+    "crates/effect_html",
     "crates/effect_otel",
     "crates/effect_cms",
     "crates/web_components",

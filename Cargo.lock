@@ -1592,6 +1592,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "effect-html"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "effect",
+ "effect-macros",
+ "effect-server",
+ "effect-server-web",
+ "effect-tokio",
+ "futures-util",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "effect-macros"
 version = "0.1.0"
 dependencies = [

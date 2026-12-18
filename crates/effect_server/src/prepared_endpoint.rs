@@ -52,6 +52,17 @@ impl PreparedEndpointBytePools {
         }
     }
 
+    /// Select just the shared response output buffer for finite zero-copy replies such as HTML.
+    #[must_use]
+    pub const fn output_only(output: SlotPool<'static, Buffer<'static>>) -> Self {
+        Self {
+            body: None,
+            decoded: None,
+            output: Some(output),
+            response_headers: None,
+        }
+    }
+
     /// Select generated-header backing without claiming a body buffer.
     #[must_use]
     pub const fn response_headers_only(headers: SlotPool<'static, Buffer<'static>>) -> Self {

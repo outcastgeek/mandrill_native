@@ -848,7 +848,10 @@ impl<C: Send + Sync + 'static> PinnedCatalog<C> {
     }
 
     /// Format a typed message under this pinned catalog generation into a bounded append destination.
-    pub(crate) fn write_text<M: MessageContract<Catalogue = C>>(
+    ///
+    /// # Errors
+    /// Returns catalogue lookup, missing-message, formatting, or append-callback failures.
+    pub fn write_text<M: MessageContract<Catalogue = C>>(
         &self,
         message: &BoundMessage<M>,
         mut append: impl FnMut(&str) -> Result<(), LocalizationError>,

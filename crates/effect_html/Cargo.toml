@@ -1,0 +1,34 @@
+[package]
+name = "effect-html"
+version = "0.1.0"
+edition = "2024"
+rust-version.workspace = true
+publish = false
+
+[features]
+default = []
+server = ["dep:bytes", "dep:effect-server", "dep:futures-util", "dep:http"]
+web = ["server", "dep:effect-server-web"]
+full = ["server", "web"]
+
+[dependencies]
+bytes = { workspace = true, optional = true }
+effect = { path = "../effect" }
+effect-macros = { path = "../effect_macros" }
+futures-util = { workspace = true, optional = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+effect-server = { path = "../effect_server", optional = true }
+http = { workspace = true, optional = true }
+effect-server-web = { path = "../effect_server_web", optional = true }
+
+[dev-dependencies]
+effect-tokio = { path = "../effect_tokio" }
+http-body-util = { workspace = true }
+hyper = { workspace = true, features = ["client", "http1"] }
+hyper-util = { workspace = true, features = ["tokio"] }
+serde = { workspace = true, features = ["derive"] }
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt-multi-thread", "time"] }
+
+[lints]
+workspace = true

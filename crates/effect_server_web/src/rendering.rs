@@ -194,6 +194,25 @@ impl PreparedHtmlWriter<'_> {
         }
         self.write_bytes(markup.as_bytes())
     }
+
+    /// Render directly into the underlying preadmitted regional output buffer with atomic rollback on error.
+    ///
+    /// # Errors
+    /// Returns any prior recorded write failure or the callback's error after truncating partial bytes.
+    pub fn write_into_output_buffer<E>(
+        &mut self,
+        render: impl FnOnce(&mut Buffer<'static>) -> Result<(), E>,
+        on_prior_failure: impl FnOnce(ServerError) -> E,
+    ) -> Result<(), E> {
+        if let Some(failure) = self.failure {
+            return Err(on_prior_failure(failure.into_error()));
+        }
+        let start = self.output.len();
+        let mut guard = std::mem::DropGuard::new(&mut *self.output, |buf| buf.truncate(start));
+        render(&mut guard)?;
+        let _ = std::mem::DropGuard::dismiss(guard);
+        Ok(())
+    }
 }
 
 /// Formatting adapter routing every text fragment through HTML escaping.

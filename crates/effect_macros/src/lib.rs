@@ -28,6 +28,10 @@ mod error_label_expand;
 mod expand;
 /// CMS route registration and response-preparation expansion.
 mod extension_cms;
+/// Zero-heap typestate `#[html_component]` attribute macro expansion.
+mod component_expand;
+/// Compact Maud-style HTML5/SVG/DSD markup, streaming, Suspense, and attribute macro expansion.
+mod html_expand;
 /// Explicit memory configuration, capacity and allocation-operation syntax.
 mod memory_expand;
 /// Scope, resource, state and demand callback expansion.
@@ -1775,6 +1779,36 @@ pub fn codec(input: TokenStream) -> TokenStream {
 pub fn effect_schema_parse(input: TokenStream) -> TokenStream {
     let definition = parse_macro_input!(input as callback_expand::Input);
     codec_expand::parse(definition)
+        .unwrap_or_else(syn::Error::into_compile_error)
+        .into()
+}
+
+/// Compact Maud-style `Tag/Component + Attrs + Children` HTML5/SVG/DSD markup macro.
+///
+/// Compiles directly into zero-allocation `HtmlWriter` calls, balanced top-down `ProgressivePage`
+/// streams (`@flush`, `@await`, `@for_stream`), or concurrent out-of-order DSD `SuspensePage`
+/// trees (`@shadow`, `@boundary`).
+#[proc_macro]
+pub fn html(input: TokenStream) -> TokenStream {
+    html_expand::expand_html(input.into())
+        .unwrap_or_else(syn::Error::into_compile_error)
+        .into()
+}
+
+/// Turn a plain Rust function into a zero-heap, typestate-checked, once-compiled inline `html!` component.
+#[proc_macro_attribute]
+pub fn html_component(args: TokenStream, input: TokenStream) -> TokenStream {
+    parse_macro_input!(args as syn::parse::Nothing);
+    let item = parse_macro_input!(input as syn::ItemFn);
+    component_expand::expand_html_component(&item)
+        .unwrap_or_else(syn::Error::into_compile_error)
+        .into()
+}
+
+/// Compact Maud-style HTML attribute bundle macro for reusable `..spread` attributes.
+#[proc_macro]
+pub fn html_attrs(input: TokenStream) -> TokenStream {
+    html_expand::expand_html_attrs(input.into())
         .unwrap_or_else(syn::Error::into_compile_error)
         .into()
 }

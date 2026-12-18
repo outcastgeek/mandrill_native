@@ -3,6 +3,7 @@ pub const SOURCES: &[(&str, u64)] = &[
     ("async_expand.rs", 0x14ca016a0b31a082),
     ("callback_expand.rs", 0x0c053e962bffc7a5),
     ("codec_expand.rs", 0x446a36411b5d058a),
+    ("component_expand.rs", 0x9f51ac8a0b32ca42),
     ("context_expand.rs", 0xa59d6c6f1ee8a212),
     ("descriptor_expand.rs", 0x49f604d04f57bdf0),
     ("domain_expand.rs", 0x6cc7af5d93df4dd2),
@@ -15,9 +16,10 @@ pub const SOURCES: &[(&str, u64)] = &[
     ("extension_otel.rs", 0xe9cfabd42b21df9b),
     ("extension_server.rs", 0x2a055a6e3da5be6f),
     ("extension_sql.rs", 0x7591da0baff11a40),
-    ("extension_support.rs", 0x12cf6920a30e32e4),
+    ("extension_support.rs", 0x61254fbf5daf9450),
     ("extension_web.rs", 0x6b8746b2dc62b20d),
-    ("lib.rs", 0x8e971ffc55421e52),
+    ("html_expand.rs", 0xd2796cdfa0fc6d45),
+    ("lib.rs", 0x9ad15088f77f42e3),
     ("memory_expand.rs", 0x29c3907cdde95de1),
     ("ownership_expand.rs", 0x9a5ca8f01125f9ab),
     ("parse.rs", 0x5f5d889bb2b440b1),
@@ -36,4 +38,3 @@ pub const SOURCES: &[(&str, u64)] = &[
     ("stream_expand.rs", 0xae2db81d053579cb),
     ("transaction_expand.rs", 0x79e8e0dc1dad46e6),
 ];
-

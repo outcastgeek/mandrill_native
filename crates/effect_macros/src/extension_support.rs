@@ -5,12 +5,13 @@ use proc_macro2::{Ident, Span, TokenStream};
 use quote::quote;
 
 /// Package names eligible for resolving the Effect facade through extension crates.
-pub const EFFECT_FACADE_PACKAGES: [&str; 5] = [
+pub const EFFECT_FACADE_PACKAGES: [&str; 6] = [
     "effect-sql",
     "effect-server",
     "effect-server-identity",
     "effect-server-web",
     "effect-otel",
+    "effect-html",
 ];
 
 /// Resolve an extension's Cargo package through the consumer's dependency alias.

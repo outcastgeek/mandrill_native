@@ -12,6 +12,7 @@ pub fn facade(name: &str) -> bool {
             | "effect_server_web"
             | "effect_otel"
             | "effect_cms"
+            | "effect_html"
     )
 }
 /// Trusted procedural macro export identities used to recognize reviewed generated spans.
@@ -133,6 +134,8 @@ pub const MACROS: &[&str] = &[
     "effect_socket",
     "codec",
     "effect_schema_parse",
+    "html",
+    "html_attrs",
 ];
 
 /// Public lowerings shared by the Effect block, callback and ownership macros.
@@ -1146,6 +1149,7 @@ pub fn protected(krate: &str, owner: Option<&str>, name: &str, kind: DefKind, pa
             | "effect_server_identity"
             | "effect_server_web"
             | "effect_otel"
+            | "effect_html"
     ) {
         return false;
     }
@@ -1505,4 +1509,6 @@ pub const MACRO_OWNERS: &[(&str, &[&str])] = &[
         "effect_schema_parse",
         &["Codec", "PureCodec", "ConfiguredCodec", "EffectSchema"],
     ),
+    ("html", &["BlockNode", "HtmlWriter"]),
+    ("html_attrs", &["AttrPair", "NoAttrs"]),
 ];
