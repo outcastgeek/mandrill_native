@@ -8,8 +8,8 @@ Integrates `effect_html` with `mpkgs/asgi` without any additional FFI or hidden 
 - `datastar_patch_elements` + `datastar_patch_signals` + linear SSE senders: Datastar v1 SSE frames
 """
 
-from std.builtin.rebind import rebind_var
 from std.collections.string import StringSpan
+from std.ffi import c_size_t
 from effect import (
     Effect,
     EffectConstruction,
@@ -27,25 +27,18 @@ from asgi import (
     AsgiQuickReply,
     BodyStatus,
     CAsgiQuickReply,
-    HTTP_DONE,
-    HTTP_STREAMING,
-    HTTP_UNSTARTED,
     HasAsgiPayloadMemory,
     HasAsgiRequest,
     HeaderBuf,
+    HttpPhase,
     HttpResponseHandle,
     HttpStatus,
 )
 from .effect import render_to_allocation
 from .elements import HtmlNode
-from .sink import (
-    HtmlError,
-    HtmlSink,
-    _SSE_PREFIX_ELEMENTS,
-    _SSE_PREFIX_NONE,
-    _SSE_PREFIX_SIGNALS,
-)
+from .sink import HtmlError, HtmlSink
 from .stream_writer import (
+    _suspend_http_handle,
     finish_html_bytes,
     finish_html_stream,
     render_split_html,
@@ -391,7 +384,7 @@ struct _StreamStepRenderSlotCap[
     SlotCtx: Movable & Deinitable,
 ](Movable, UnsafeAuditedCapture):
     var plan: HtmlStreamPlan
-    var handle: HttpResponseHandle[HTTP_STREAMING, False, True]
+    var invocation: c_size_t
     var slot_ctx: Self.SlotCtx
     var tail_node: Self.TailNode
 
@@ -404,12 +397,12 @@ struct _StreamStepRenderSlotCap[
     def __init__(
         out self,
         plan: HtmlStreamPlan,
-        var handle: HttpResponseHandle[HTTP_STREAMING, False, True],
+        invocation: c_size_t,
         var slot_ctx: Self.SlotCtx,
         var tail_node: Self.TailNode,
     ):
         self.plan = plan
-        self.handle = handle^
+        self.invocation = invocation
         self.slot_ctx = slot_ctx^
         self.tail_node = tail_node^
 
@@ -417,13 +410,13 @@ struct _StreamStepRenderSlotCap[
         deinit self,
     ) -> Tuple[
         HtmlStreamPlan,
-        HttpResponseHandle[HTTP_STREAMING, False, True],
+        c_size_t,
         Self.SlotCtx,
         Self.TailNode,
     ]:
         return (
             self.plan,
-            self.handle^,
+            self.invocation,
             self.slot_ctx^,
             self.tail_node^,
         )
@@ -454,24 +447,26 @@ def _stream_finish_tail[
     on_memory: def(MemoryError) thin -> E,
 ](
     var cap: _StreamStepTailCap[TailNode],
-    var handle: HttpResponseHandle[HTTP_STREAMING, False, True],
+    var handle: HttpResponseHandle[HttpPhase.body_streaming, False, True],
     mut env: R,
-) -> Effect[HttpResponseHandle[HTTP_DONE, False, True], E, R]:
+) -> Effect[HttpResponseHandle[HttpPhase.complete, False, True], E, R]:
     var c: EffectConstruction[E, R]
     try:
         c = EffectConstruction[E, R](env.memory().try_clone(), on_memory)
     except mem_err:
-        return Effect[HttpResponseHandle[HTTP_DONE, False, True], E, R].refused(
-            mem_err^, on_memory
-        )
+        handle^.abort()
+        return Effect[
+            HttpResponseHandle[HttpPhase.complete, False, True], E, R
+        ].refused(mem_err^, on_memory)
     var tail_bytes: AsgiBytes
     try:
         tail_bytes = render_html_bytes(
             cap.tail_node, env.asgi_payload_allocator(), cap.max_tail_bytes
         )
     except html_err:
+        handle^.abort()
         return Effect[
-            HttpResponseHandle[HTTP_DONE, False, True], E, R
+            HttpResponseHandle[HttpPhase.complete, False, True], E, R
         ].fail_once[on_memory](on_html_error(html_err^), c.memory())
     return handle^.finish_body[E, R](c, native_error, tail_bytes^)
 
@@ -492,15 +487,15 @@ def _stream_after_slot_value[
     var cap: _StreamStepRenderSlotCap[TailNode, SlotCtx],
     var slot_val: SlotVal,
     mut env: R,
-) -> Effect[HttpResponseHandle[HTTP_DONE, False, True], E, R]:
+) -> Effect[HttpResponseHandle[HttpPhase.complete, False, True], E, R]:
+    var plan, inv, slot_ctx, tail_node = cap^.into_parts()
     var c: EffectConstruction[E, R]
     try:
         c = EffectConstruction[E, R](env.memory().try_clone(), on_memory)
     except mem_err:
-        return Effect[HttpResponseHandle[HTTP_DONE, False, True], E, R].refused(
-            mem_err^, on_memory
-        )
-    var plan, handle, slot_ctx, tail_node = cap^.into_parts()
+        return Effect[
+            HttpResponseHandle[HttpPhase.complete, False, True], E, R
+        ].refused(mem_err^, on_memory)
     var slot_bytes: AsgiBytes
     try:
         slot_bytes = render_slot(
@@ -512,18 +507,21 @@ def _stream_after_slot_value[
         )
     except html_err:
         return Effect[
-            HttpResponseHandle[HTTP_DONE, False, True], E, R
+            HttpResponseHandle[HttpPhase.complete, False, True], E, R
         ].fail_once[on_memory](on_html_error(html_err^), c.memory())
-    return handle^.send_chunk[E, R](
-        c, native_error, slot_bytes^
-    ).flat_map_once_with_storage[
+    var handle = HttpResponseHandle[HttpPhase.body_streaming, False, True](inv)
+    return handle^.send_chunk[
         _StreamStepTailCap[TailNode],
-        HttpResponseHandle[HTTP_DONE, False, True],
+        HttpResponseHandle[HttpPhase.complete, False, True],
+        E,
+        R,
         _stream_finish_tail[
             TailNode, E, R, native_error, on_html_error, on_memory
         ],
     ](
         c,
+        native_error,
+        slot_bytes^,
         _StreamStepTailCap[TailNode](plan.max_tail_bytes, tail_node^),
     )
 
@@ -542,20 +540,21 @@ def _stream_after_head_chunk[
     on_memory: def(MemoryError) thin -> E,
 ](
     var cap: _StreamStepSlotCap[TailNode, SlotVal, SlotCtx, E, R],
-    var handle: HttpResponseHandle[HTTP_STREAMING, False, True],
+    var handle: HttpResponseHandle[HttpPhase.body_streaming, False, True],
     mut env: R,
-) -> Effect[HttpResponseHandle[HTTP_DONE, False, True], E, R]:
+) -> Effect[HttpResponseHandle[HttpPhase.complete, False, True], E, R]:
+    var inv = _suspend_http_handle(handle^)
     var c: EffectConstruction[E, R]
     try:
         c = EffectConstruction[E, R](env.memory().try_clone(), on_memory)
     except mem_err:
-        return Effect[HttpResponseHandle[HTTP_DONE, False, True], E, R].refused(
-            mem_err^, on_memory
-        )
+        return Effect[
+            HttpResponseHandle[HttpPhase.complete, False, True], E, R
+        ].refused(mem_err^, on_memory)
     var plan, slot_effect, slot_ctx, tail_node = cap^.into_parts()
     return slot_effect^.flat_map_once_with_storage[
         _StreamStepRenderSlotCap[TailNode, SlotCtx],
-        HttpResponseHandle[HTTP_DONE, False, True],
+        HttpResponseHandle[HttpPhase.complete, False, True],
         _stream_after_slot_value[
             TailNode,
             SlotVal,
@@ -570,7 +569,7 @@ def _stream_after_head_chunk[
     ](
         c,
         _StreamStepRenderSlotCap[TailNode, SlotCtx](
-            plan, handle^, slot_ctx^, tail_node^
+            plan, inv, slot_ctx^, tail_node^
         ),
     )
 
@@ -590,16 +589,17 @@ def _stream_after_start[
     on_memory: def(MemoryError) thin -> E,
 ](
     var cap: _StreamStepHeadCap[HeadNode, TailNode, SlotVal, SlotCtx, E, R],
-    var handle: HttpResponseHandle[HTTP_STREAMING, False, True],
+    var handle: HttpResponseHandle[HttpPhase.started, False, True],
     mut env: R,
-) -> Effect[HttpResponseHandle[HTTP_DONE, False, True], E, R]:
+) -> Effect[HttpResponseHandle[HttpPhase.complete, False, True], E, R]:
     var c: EffectConstruction[E, R]
     try:
         c = EffectConstruction[E, R](env.memory().try_clone(), on_memory)
     except mem_err:
-        return Effect[HttpResponseHandle[HTTP_DONE, False, True], E, R].refused(
-            mem_err^, on_memory
-        )
+        handle^.abort()
+        return Effect[
+            HttpResponseHandle[HttpPhase.complete, False, True], E, R
+        ].refused(mem_err^, on_memory)
     var plan, head_node, slot_effect, slot_ctx, tail_node = cap^.into_parts()
     var head_bytes: AsgiBytes
     try:
@@ -609,14 +609,15 @@ def _stream_after_start[
             plan.max_head_bytes,
         )
     except html_err:
+        handle^.abort()
         return Effect[
-            HttpResponseHandle[HTTP_DONE, False, True], E, R
+            HttpResponseHandle[HttpPhase.complete, False, True], E, R
         ].fail_once[on_memory](on_html_error(html_err^), c.memory())
-    return handle^.send_chunk[E, R](
-        c, native_error, head_bytes^
-    ).flat_map_once_with_storage[
+    return handle^.send_chunk[
         _StreamStepSlotCap[TailNode, SlotVal, SlotCtx, E, R],
-        HttpResponseHandle[HTTP_DONE, False, True],
+        HttpResponseHandle[HttpPhase.complete, False, True],
+        E,
+        R,
         _stream_after_head_chunk[
             TailNode,
             SlotVal,
@@ -630,6 +631,8 @@ def _stream_after_start[
         ],
     ](
         c,
+        native_error,
+        head_bytes^,
         _StreamStepSlotCap[TailNode, SlotVal, SlotCtx, E, R](
             plan, slot_effect^, slot_ctx^, tail_node^
         ),
@@ -650,31 +653,32 @@ def stream_html_with_slot[
     on_html_error: def(var HtmlError) thin -> E,
     on_memory: def(MemoryError) thin -> E,
 ](
-    var handle: HttpResponseHandle[HTTP_UNSTARTED, False, True],
+    var handle: HttpResponseHandle[HttpPhase.unstarted, False, True],
     construction: EffectConstruction[E, R],
     plan: HtmlStreamPlan,
     var head_node: HeadNode,
     var slot_effect: Effect[SlotVal, E, R],
     var slot_ctx: SlotCtx,
     var tail_node: TailNode,
-) -> Effect[HttpResponseHandle[HTTP_DONE, False, True], E, R]:
+) -> Effect[HttpResponseHandle[HttpPhase.complete, False, True], E, R]:
     """Progressive Streaming SSR over linear `HttpResponseHandle`.
 
     1. Commits `200 text/html; charset=utf-8` + `cache-control: no-cache`
     2. Flushes `head_node` immediately (`more_body=True`) so the browser renders `<head>` + shell
     3. Suspends on `slot_effect: Effect[SlotVal, E, R]` (e.g. SQL/blocking/CPU query)
     4. Renders the resolved slot into `AsgiPayloadSegment` and streams it
-    5. Streams `tail_node` and completes the linear handle (`HTTP_DONE`) with zero leaked bytes
+    5. Streams `tail_node` and completes the linear handle (`HttpPhase.complete`) with zero leaked bytes
     """
     var headers = HeaderBuf[2]()
     _ = headers.push_static["content-type", "text/html; charset=utf-8"]()
     _ = headers.push_static["cache-control", "no-cache"]()
-    var started = rebind_var[
-        Effect[HttpResponseHandle[HTTP_STREAMING, False, True], E, R]
-    ](handle^.start[200, False, E, R, 2](construction, native_error, headers))
-    return started^.flat_map_once_with_storage[
+    return handle^.start[
+        200,
+        False,
         _StreamStepHeadCap[HeadNode, TailNode, SlotVal, SlotCtx, E, R],
-        HttpResponseHandle[HTTP_DONE, False, True],
+        HttpResponseHandle[HttpPhase.complete, False, True],
+        E,
+        R,
         _stream_after_start[
             HeadNode,
             TailNode,
@@ -687,11 +691,14 @@ def stream_html_with_slot[
             on_html_error,
             on_memory,
         ],
+        2,
     ](
         construction,
+        native_error,
         _StreamStepHeadCap[HeadNode, TailNode, SlotVal, SlotCtx, E, R](
             plan, head_node^, slot_effect^, slot_ctx^, tail_node^
         ),
+        headers,
     )
 
 
@@ -734,9 +741,9 @@ def _emit_datastar_patch_elements_into[
         sink.write_bytes(mode.as_bytes())
         sink.write_byte(UInt8(0x0A))
     sink.write_static["data: elements "]()
-    sink._set_sse_prefix_mode(_SSE_PREFIX_ELEMENTS)
+    sink._set_sse_prefix_mode(.elements)
     node.emit_node(sink)
-    sink._set_sse_prefix_mode(_SSE_PREFIX_NONE)
+    sink._set_sse_prefix_mode(.none)
     sink.write_static["\n\n"]()
 
 
@@ -764,7 +771,7 @@ def datastar_patch_elements[
     _validate_sse_single_line(selector.as_bytes())
     _validate_sse_single_line(mode.as_bytes())
     _validate_sse_single_line(event_id.as_bytes())
-    var measure_sink = HtmlSink[MutUntrackedOrigin].measuring(max_frame_bytes)
+    var measure_sink = HtmlSink[MutUnsafeUntrackedOrigin].measuring(max_frame_bytes)
     _emit_datastar_patch_elements_into(
         measure_sink, node, selector, mode, event_id
     )
@@ -807,9 +814,9 @@ def _emit_datastar_patch_signals_into[
     if only_if_missing:
         sink.write_static["data: onlyIfMissing true\n"]()
     sink.write_static["data: signals "]()
-    sink._set_sse_prefix_mode(_SSE_PREFIX_SIGNALS)
+    sink._set_sse_prefix_mode(.signals)
     sink.write_bytes(raw)
-    sink._set_sse_prefix_mode(_SSE_PREFIX_NONE)
+    sink._set_sse_prefix_mode(.none)
     sink.write_static["\n\n"]()
 
 
@@ -830,7 +837,7 @@ def datastar_patch_signals(
       `\\n`
     """
     _validate_sse_single_line(event_id.as_bytes())
-    var measure_sink = HtmlSink[MutUntrackedOrigin].measuring(max_frame_bytes)
+    var measure_sink = HtmlSink[MutUnsafeUntrackedOrigin].measuring(max_frame_bytes)
     _emit_datastar_patch_signals_into(
         measure_sink, signals_json, only_if_missing, event_id
     )
@@ -852,80 +859,126 @@ def datastar_patch_signals(
 
 
 def start_datastar_sse[
+    C: Movable & Deinitable,
+    B: Movable & Deinitable,
     E: Movable & Deinitable,
     R: HasAsgiRequest & Deinitable,
+    cont: def(
+        var C,
+        var HttpResponseHandle[HttpPhase.started, False, True],
+        mut R,
+    ) thin -> Effect[B, E, R],
 ](
-    var handle: HttpResponseHandle[HTTP_UNSTARTED, False, True],
+    var handle: HttpResponseHandle[HttpPhase.unstarted, False, True],
     construction: EffectConstruction[E, R],
     native_error: def(AsgiError) thin -> E,
-) -> Effect[HttpResponseHandle[HTTP_STREAMING, False, True], E, R]:
-    """Commit `200 text/event-stream` + `cache-control: no-cache` on linear `HttpResponseHandle`.
+    var capture: C,
+) -> Effect[B, E, R]:
+    """Commit `200 text/event-stream` + `cache-control: no-cache` and deliver linear `.started` handle to `cont`.
     """
     var headers = HeaderBuf[2]()
     _ = headers.push_static["content-type", "text/event-stream"]()
     _ = headers.push_static["cache-control", "no-cache"]()
-    return rebind_var[
-        Effect[HttpResponseHandle[HTTP_STREAMING, False, True], E, R]
-    ](handle^.start[200, False, E, R, 2](construction, native_error, headers))
+    return handle^.start[200, False, C, B, E, R, cont, 2](
+        construction, native_error, capture^, headers
+    )
 
 
 def send_datastar_patch_elements[
+    phase: Int,
+    //,
     Node: HtmlNode,
+    C: Movable & Deinitable,
+    B: Movable & Deinitable,
     E: Movable & Deinitable,
     R: HasAsgiRequest & Deinitable,
+    cont: def(
+        var C,
+        var HttpResponseHandle[HttpPhase.body_streaming, False, True],
+        mut R,
+    ) thin -> Effect[B, E, R],
 ](
-    var handle: HttpResponseHandle[HTTP_STREAMING, False, True],
+    var handle: HttpResponseHandle[phase, False, True],
     construction: EffectConstruction[E, R],
     native_error: def(AsgiError) thin -> E,
     node: Node,
     selector: StringSpan,
     alloc: RegionAllocator,
     max_frame_bytes: Int,
+    var capture: C,
     mode: StringSpan = StringSpan("outer"),
     event_id: StringSpan = StringSpan(""),
-) raises HtmlError -> Effect[
-    HttpResponseHandle[HTTP_STREAMING, False, True], E, R
-]:
+) raises HtmlError -> Effect[B, E, R] where (
+    phase == HttpPhase.started or phase == HttpPhase.body_streaming
+):
     """Render and stream a `datastar-patch-elements` SSE chunk on a linear `HttpResponseHandle`.
     """
-    var frame = datastar_patch_elements(
-        node, selector, alloc, max_frame_bytes, mode, event_id
+    var frame: AsgiBytes
+    try:
+        frame = datastar_patch_elements(
+            node, selector, alloc, max_frame_bytes, mode, event_id
+        )
+    except html_err:
+        handle^.abort()
+        raise html_err^
+    return handle^.send_chunk[C, B, E, R, cont](
+        construction, native_error, frame^, capture^
     )
-    return handle^.send_chunk[E, R](construction, native_error, frame^)
 
 
 def send_datastar_patch_signals[
+    phase: Int,
+    //,
+    C: Movable & Deinitable,
+    B: Movable & Deinitable,
     E: Movable & Deinitable,
     R: HasAsgiRequest & Deinitable,
+    cont: def(
+        var C,
+        var HttpResponseHandle[HttpPhase.body_streaming, False, True],
+        mut R,
+    ) thin -> Effect[B, E, R],
 ](
-    var handle: HttpResponseHandle[HTTP_STREAMING, False, True],
+    var handle: HttpResponseHandle[phase, False, True],
     construction: EffectConstruction[E, R],
     native_error: def(AsgiError) thin -> E,
     signals_json: StringSpan,
     alloc: RegionAllocator,
     max_frame_bytes: Int,
+    var capture: C,
     only_if_missing: Bool = False,
     event_id: StringSpan = StringSpan(""),
-) raises HtmlError -> Effect[
-    HttpResponseHandle[HTTP_STREAMING, False, True], E, R
-]:
+) raises HtmlError -> Effect[B, E, R] where (
+    phase == HttpPhase.started or phase == HttpPhase.body_streaming
+):
     """Build and stream a `datastar-patch-signals` SSE chunk on a linear `HttpResponseHandle`.
     """
-    var frame = datastar_patch_signals(
-        signals_json, alloc, max_frame_bytes, only_if_missing, event_id
+    var frame: AsgiBytes
+    try:
+        frame = datastar_patch_signals(
+            signals_json, alloc, max_frame_bytes, only_if_missing, event_id
+        )
+    except html_err:
+        handle^.abort()
+        raise html_err^
+    return handle^.send_chunk[C, B, E, R, cont](
+        construction, native_error, frame^, capture^
     )
-    return handle^.send_chunk[E, R](construction, native_error, frame^)
 
 
 def finish_datastar_sse[
+    phase: Int,
+    //,
     E: Movable & Deinitable,
     R: HasAsgiRequest & Deinitable,
 ](
-    var handle: HttpResponseHandle[HTTP_STREAMING, False, True],
+    var handle: HttpResponseHandle[phase, False, True],
     construction: EffectConstruction[E, R],
     native_error: def(AsgiError) thin -> E,
     var final_frame: AsgiBytes = AsgiBytes.empty(),
-) -> Effect[HttpResponseHandle[HTTP_DONE, False, True], E, R]:
-    """Finish a Datastar SSE stream cleanly (`more_body=False`) transitioning to `HTTP_DONE`.
+) -> Effect[HttpResponseHandle[HttpPhase.complete, False, True], E, R] where (
+    phase == HttpPhase.started or phase == HttpPhase.body_streaming
+):
+    """Finish a Datastar SSE stream cleanly (`more_body=False`) transitioning to `HttpPhase.complete`.
     """
     return handle^.finish_body[E, R](construction, native_error, final_frame^)

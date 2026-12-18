@@ -250,6 +250,39 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d3fb67a6e08acf24fdeccbac2cb6ac4305825bd1f117462e0e6f2f193345ad56"
 
 [[package]]
+name = "asgi-server-core"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "bytes",
+ "cookie",
+ "effect",
+ "effect-otel",
+ "effect-server",
+ "effect-tokio",
+ "effect-tracing",
+ "futures-core",
+ "futures-util",
+ "h2",
+ "http",
+ "http-body",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "mojo-effect-bridge",
+ "native-interop",
+ "opentelemetry",
+ "opentelemetry_sdk",
+ "percent-encoding",
+ "regex-automata",
+ "tokio",
+ "tokio-tungstenite",
+ "tower",
+ "tracing",
+ "tungstenite",
+]
+
+[[package]]
 name = "assoc"
 version = "0.1.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1601,6 +1634,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "effect-otel-mojo-bridge"
+version = "0.1.0"
+dependencies = [
+ "asgi-server-core",
+ "effect",
+ "effect-otel",
+ "effect-server",
+ "effect-tracing",
+ "effect-tracing-mojo-bridge",
+ "mojo-effect-bridge",
+ "native-interop",
+ "opentelemetry",
+ "opentelemetry_sdk",
+ "tokio",
+]
+
+[[package]]
 name = "effect-rayon"
 version = "0.1.0"
 dependencies = [
@@ -1652,10 +1702,38 @@ dependencies = [
  "maud",
  "serde",
  "serde_json",
+ "sha2 0.11.1",
  "sqlx-turso-sqlx",
  "time",
  "tokio",
  "uuid",
+]
+
+[[package]]
+name = "effect-server-identity-mojo-bridge"
+version = "0.1.0"
+dependencies = [
+ "asgi-server-core",
+ "cookie",
+ "effect",
+ "effect-server",
+ "effect-server-identity",
+ "effect-sql",
+ "effect-sql-mojo-bridge",
+ "hmac",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "identity_rs",
+ "mojo-effect-bridge",
+ "native-interop",
+ "serde",
+ "serde_json",
+ "sha1 0.11.0",
+ "time",
+ "tokio",
+ "uuid",
+ "zeroize",
 ]
 
 [[package]]
@@ -1689,6 +1767,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "effect-server-web-mojo-bridge"
+version = "0.1.0"
+dependencies = [
+ "asgi-server-core",
+ "effect",
+ "effect-otel-mojo-bridge",
+ "effect-server",
+ "effect-server-identity-mojo-bridge",
+ "effect-server-web",
+ "effect-sql",
+ "effect-sql-mojo-bridge",
+ "effect-tokio",
+ "getrandom 0.2.17",
+ "mojo-effect-bridge",
+ "native-interop",
+ "prometheus",
+ "tokio",
+ "tower-http",
+ "zstd 0.14.3",
+]
+
+[[package]]
 name = "effect-sql"
 version = "0.1.0"
 dependencies = [
@@ -1699,6 +1799,19 @@ dependencies = [
  "futures-util",
  "rustls",
  "sqlx-turso-sqlx",
+ "tokio",
+ "zstd 0.14.3",
+]
+
+[[package]]
+name = "effect-sql-mojo-bridge"
+version = "0.1.0"
+dependencies = [
+ "effect",
+ "effect-sql",
+ "effect-tokio",
+ "mojo-effect-bridge",
+ "native-interop",
  "tokio",
  "zstd 0.14.3",
 ]
@@ -1718,6 +1831,17 @@ version = "0.1.0"
 dependencies = [
  "effect",
  "futures-executor",
+ "tracing",
+]
+
+[[package]]
+name = "effect-tracing-mojo-bridge"
+version = "0.1.0"
+dependencies = [
+ "effect",
+ "effect-tracing",
+ "mojo-effect-bridge",
+ "native-interop",
  "tracing",
 ]
 
@@ -3038,6 +3162,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "mandrill-comptime"
+version = "0.1.0"
+dependencies = [
+ "asgi-server-core",
+ "effect-otel-mojo-bridge",
+ "effect-server-identity-mojo-bridge",
+ "effect-server-web-mojo-bridge",
+ "effect-sql",
+ "effect-sql-mojo-bridge",
+ "effect-tracing-mojo-bridge",
+ "native-interop",
+ "serde_json",
+ "sqlx-turso-sqlx",
+ "sqlx_turso",
+ "tokio",
+]
+
+[[package]]
 name = "markup5ever"
 version = "0.40.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3202,6 +3344,40 @@ dependencies = [
  "libc",
  "wasi",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "mojo-effect-bridge"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "effect",
+ "effect-tokio",
+ "native-interop",
+ "tokio",
+]
+
+[[package]]
+name = "mojo-effect-bundle"
+version = "0.1.0"
+dependencies = [
+ "asgi-server-core",
+ "effect-otel-mojo-bridge",
+ "effect-server-identity-mojo-bridge",
+ "effect-server-web-mojo-bridge",
+ "effect-sql-mojo-bridge",
+ "effect-tracing-mojo-bridge",
+ "mojo-effect-bridge",
+ "mojo-program-allocator",
+]
+
+[[package]]
+name = "mojo-program-allocator"
+version = "0.1.0"
+dependencies = [
+ "effect",
+ "effect-sql",
+ "native-interop",
 ]
 
 [[package]]

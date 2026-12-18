@@ -151,7 +151,7 @@ struct _Entry[R: HasMemory](Movable, UnsafeAuditedCapture):
     var identity: _Identity
     var owner: SharedErasedLease
     var invoke: def(
-        Pointer[UInt8, MutUntrackedOrigin],
+        Pointer[UInt8, MutUnsafeUntrackedOrigin],
         ClusterAddress,
         var RpcEnvelope,
         RpcEnvelopePolicy,
@@ -198,7 +198,7 @@ struct _Addressed[
 
     @staticmethod
     def invoke(
-        owner: Pointer[UInt8, MutUntrackedOrigin],
+        owner: Pointer[UInt8, MutUnsafeUntrackedOrigin],
         address: ClusterAddress,
         var envelope: RpcEnvelope,
         policy: RpcEnvelopePolicy,

@@ -55,7 +55,7 @@ struct PreparedValues[T: Movable & Deinitable](
 
     def __deinit__(deinit self):
         if self._unsafe_buffer:
-            var pointer = Pointer[Self.T, MutUntrackedOrigin](
+            var pointer = Pointer[Self.T, MutUnsafeUntrackedOrigin](
                 unsafe_from_address=self._unsafe_buffer.value().address()
             ).unsafe_offset(self._unsafe_head)
             for index in range(self._unsafe_length - 1, -1, -1):
@@ -77,9 +77,9 @@ struct PreparedValues[T: Movable & Deinitable](
     ](ref[origin] self) -> Pointer[Self.T, Self._InteriorOrigin[origin]]:
         # The owner retains this admitted allocation. Match std List/Allocation:
         # use an owned interior origin so mutating the owner invalidates views.
-        var raw = Pointer[Self.T, MutUntrackedOrigin].unsafe_dangling()
+        var raw = Pointer[Self.T, MutUnsafeUntrackedOrigin].unsafe_dangling()
         if self._unsafe_buffer:
-            raw = Pointer[Self.T, MutUntrackedOrigin](
+            raw = Pointer[Self.T, MutUnsafeUntrackedOrigin](
                 unsafe_from_address=self._unsafe_buffer.value().address()
             ).unsafe_offset(self._unsafe_head)
         return Pointer(
@@ -121,7 +121,7 @@ struct PreparedValues[T: Movable & Deinitable](
         if head == 0:
             return
         if self._unsafe_length > 0:
-            var base = Pointer[Self.T, MutUntrackedOrigin](
+            var base = Pointer[Self.T, MutUnsafeUntrackedOrigin](
                 unsafe_from_address=self._unsafe_buffer.value().address()
             )
             for index in range(self._unsafe_length):
@@ -143,7 +143,7 @@ struct PreparedValues[T: Movable & Deinitable](
             self._unsafe_head = 0
         elif self._unsafe_head + self._unsafe_length == self._unsafe_capacity:
             self._unsafe_compact()
-        var pointer = Pointer[Self.T, MutUntrackedOrigin](
+        var pointer = Pointer[Self.T, MutUnsafeUntrackedOrigin](
             unsafe_from_address=self._unsafe_buffer.value().address()
         )
         pointer.unsafe_offset(
@@ -167,7 +167,7 @@ struct PreparedValues[T: Movable & Deinitable](
         var replacement = Self(memory, new_capacity)
         var length = self._unsafe_length
         if length:
-            var pointer = Pointer[Self.T, MutUntrackedOrigin](
+            var pointer = Pointer[Self.T, MutUnsafeUntrackedOrigin](
                 unsafe_from_address=self._unsafe_buffer.value().address()
             ).unsafe_offset(self._unsafe_head)
             for index in range(length):
@@ -191,7 +191,7 @@ struct PreparedValues[T: Movable & Deinitable](
         if self._unsafe_length == 0:
             return None
         self._unsafe_length -= 1
-        var pointer = Pointer[Self.T, MutUntrackedOrigin](
+        var pointer = Pointer[Self.T, MutUnsafeUntrackedOrigin](
             unsafe_from_address=self._unsafe_buffer.value().address()
         )
         var value = pointer.unsafe_offset(
@@ -209,7 +209,7 @@ struct PreparedValues[T: Movable & Deinitable](
         """
         if self._unsafe_length == 0:
             return None
-        var pointer = Pointer[Self.T, MutUntrackedOrigin](
+        var pointer = Pointer[Self.T, MutUnsafeUntrackedOrigin](
             unsafe_from_address=self._unsafe_buffer.value().address()
         )
         var first = pointer.unsafe_offset(

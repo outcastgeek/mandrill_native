@@ -78,7 +78,7 @@ struct RpcStreamProducer[
     R: HasMemory & Deinitable,
 ](Movable, UnsafeAuditedCapture):
     var _owner: SharedErasedLease
-    var _pull: def(Pointer[UInt8, MutUntrackedOrigin]) thin -> Effect[
+    var _pull: def(Pointer[UInt8, MutUnsafeUntrackedOrigin]) thin -> Effect[
         RpcProduced[Self.C, Self.T], Self.E, Self.R
     ]
 
@@ -103,7 +103,7 @@ struct RpcStreamProducer[
     @staticmethod
     def _invoke[
         F: def() -> Effect[RpcProduced[Self.C, Self.T], Self.E, Self.R]
-    ](owner: Pointer[UInt8, MutUntrackedOrigin]) -> Effect[
+    ](owner: Pointer[UInt8, MutUnsafeUntrackedOrigin]) -> Effect[
         RpcProduced[Self.C, Self.T], Self.E, Self.R
     ]:
         return owner.unsafe_bitcast[F]()[]()

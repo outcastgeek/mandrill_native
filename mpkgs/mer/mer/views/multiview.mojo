@@ -2,8 +2,9 @@
 for `@mpkgs/mer` (`mer.views.multiview`).
 
 Maintains deterministic Pyramid candidate ordering by `(predicate_order, registration_order)`:
-- Filters by `(route_name, context_kind, view_name)` with empty `route_name` and `"*"`
-  `context_kind` acting as wildcards.
+- Filters by `(route_name, context_kind, view_name)` with real `ContextType` resolution
+  (never hardcoding `"*"` when a concrete `ContextType` is registered!) and optional
+  custom `PredType` (`ViewPredicate`) filtering.
 - Tracks aggregated `allow_mask` across all method-mismatched candidates to emit exact
   RFC 9110 `405 Method Not Allowed` with `Allow` header (including `HEAD`-to-`GET` fallback).
 - Delegates 100% of `Accept` / `Accept-Language` content negotiation directly to Phase 0A
@@ -12,8 +13,10 @@ Maintains deterministic Pyramid candidate ordering by `(predicate_order, registr
   and no wildcard fallback view exists.
 """
 
+from std.collections.string import StringSpan
+from std.reflection import reflect
 from std.sys import align_of, size_of
-from effect import HasMemory, MemoryError, RegionAllocation
+from effect import MemoryError, RegionAllocation
 from effect.core.capture import UnsafeAuditedCapture
 from asgi import (
     ASGI_METHOD_ALL_STANDARD_MASK,
@@ -23,6 +26,7 @@ from asgi import (
 )
 from ..config import (
     ACTION_VIEW,
+    AnyContext,
     MerActionSpec,
     MerConfigSpec,
     resolve_conflicts,
@@ -46,6 +50,51 @@ from .predicates import (
 
 
 # ---------------------------------------------------------------------------
+# 0. Context Kind Name Resolution (`MerNamedContext` + `get_type_name`)
+# ---------------------------------------------------------------------------
+
+
+trait MerNamedContext:
+    """Optional trait for traversal context types supplying an explicit short kind name."""
+
+    @staticmethod
+    def context_kind_name() -> StaticString:
+        ...
+
+
+def mer_context_kind_name[T: AnyType]() -> String:
+    """Resolve `ContextType` from `ViewAction` into its canonical Pyramid context kind string."""
+    comptime if T == AnyContext:
+        return String("*")
+    elif conforms_to(T, MerNamedContext):
+        return String(T.context_kind_name())
+    else:
+        return String(reflect[T].base_name())
+
+
+def _unqualified_type_tail(name: String) -> String:
+    var b = name.as_bytes()
+    var last_dot = -1
+    for i in range(len(b)):
+        if b[i] == UInt8(ord(".")):
+            last_dot = i
+    if last_dot < 0:
+        return name.copy()
+    return String(StringSpan(unsafe_from_utf8=b[last_dot + 1 :]))
+
+
+def context_kind_matches(registered: String, actual: String) -> Bool:
+    """Return True iff `registered` context kind matches `actual` (`"*"` is wildcard,
+    and qualified `mod.Type` matches unqualified `Type`).
+    """
+    if registered.byte_length() == 0 or registered == "*":
+        return True
+    if registered == actual:
+        return True
+    return _unqualified_type_tail(registered) == _unqualified_type_tail(actual)
+
+
+# ---------------------------------------------------------------------------
 # 1. View Candidate Descriptor (`MerViewCandidate`)
 # ---------------------------------------------------------------------------
 
@@ -57,6 +106,7 @@ struct MerViewCandidate(
     """
 
     var view_id: Int
+    var action_index: Int
     var route_name: String
     var context_kind: String
     var view_name: String
@@ -84,8 +134,10 @@ struct MerViewCandidate(
         registration_order: Int = 0,
         renderer: String = String(""),
         permission: String = String(""),
+        action_index: Int = -1,
     ):
         self.view_id = view_id
+        self.action_index = action_index
         self.route_name = route_name.copy()
         self.context_kind = context_kind.copy()
         self.view_name = view_name.copy()
@@ -98,6 +150,7 @@ struct MerViewCandidate(
 
     def __init__(out self, *, copy: Self):
         self.view_id = copy.view_id
+        self.action_index = copy.action_index
         self.route_name = copy.route_name.copy()
         self.context_kind = copy.context_kind.copy()
         self.view_name = copy.view_name.copy()
@@ -115,11 +168,7 @@ struct MerViewCandidate(
         """
         if self.route_name.byte_length() > 0 and self.route_name != route_name:
             return False
-        if (
-            self.context_kind.byte_length() > 0
-            and self.context_kind != "*"
-            and self.context_kind != context_kind
-        ):
+        if not context_kind_matches(self.context_kind, context_kind):
             return False
         return self.view_name == view_name
 
@@ -133,6 +182,7 @@ struct MerViewCandidate(
     def __eq__(self, other: Self) -> Bool:
         return (
             self.view_id == other.view_id
+            and self.action_index == other.action_index
             and self.route_name == other.route_name
             and self.context_kind == other.context_kind
             and self.view_name == other.view_name
@@ -177,6 +227,7 @@ struct MerMultiViewSelection(
 
     var matched: Bool
     var view_id: Int
+    var action_index: Int
     var selected_media_type: String
     var status_code: UInt16
     var allow_mask: UInt32
@@ -193,9 +244,11 @@ struct MerMultiViewSelection(
         selected_media_type: String,
         status_code: UInt16,
         allow_mask: UInt32,
+        action_index: Int = -1,
     ):
         self.matched = matched
         self.view_id = view_id
+        self.action_index = action_index
         self.selected_media_type = selected_media_type.copy()
         self.status_code = status_code
         self.allow_mask = allow_mask
@@ -203,25 +256,37 @@ struct MerMultiViewSelection(
     def __init__(out self, *, copy: Self):
         self.matched = copy.matched
         self.view_id = copy.view_id
+        self.action_index = copy.action_index
         self.selected_media_type = copy.selected_media_type.copy()
         self.status_code = copy.status_code
         self.allow_mask = copy.allow_mask
 
     @staticmethod
-    def hit(view_id: Int, selected_media_type: String = String("")) -> Self:
-        return Self(True, view_id, selected_media_type, UInt16(200), UInt32(0))
+    def hit(
+        view_id: Int,
+        selected_media_type: String = String(""),
+        action_index: Int = -1,
+    ) -> Self:
+        return Self(
+            True,
+            view_id,
+            selected_media_type,
+            UInt16(200),
+            UInt32(0),
+            action_index,
+        )
 
     @staticmethod
     def not_found() -> Self:
-        return Self(False, -1, String(""), UInt16(404), UInt32(0))
+        return Self(False, -1, String(""), UInt16(404), UInt32(0), -1)
 
     @staticmethod
     def method_not_allowed(allow_mask: UInt32) -> Self:
-        return Self(False, -1, String(""), UInt16(405), allow_mask)
+        return Self(False, -1, String(""), UInt16(405), allow_mask, -1)
 
     @staticmethod
     def not_acceptable() -> Self:
-        return Self(False, -1, String(""), UInt16(406), UInt32(0))
+        return Self(False, -1, String(""), UInt16(406), UInt32(0), -1)
 
     def allow_header(self) -> String:
         """Format `self.allow_mask` as a canonical RFC 9110 `Allow` header value.
@@ -241,6 +306,7 @@ struct MerMultiViewSelection(
         return (
             self.matched == other.matched
             and self.view_id == other.view_id
+            and self.action_index == other.action_index
             and self.selected_media_type == other.selected_media_type
             and self.status_code == other.status_code
             and self.allow_mask == other.allow_mask
@@ -329,6 +395,7 @@ struct MerMultiView(Movable, UnsafeAuditedCapture):
         predicate_order: Int = MAX_PREDICATE_ORDER,
         renderer: String = String(""),
         permission: String = String(""),
+        action_index: Int = -1,
     ):
         """Construct and register a `MerViewCandidate` in sorted specificity order.
         """
@@ -343,12 +410,14 @@ struct MerMultiView(Movable, UnsafeAuditedCapture):
                 predicate_order=predicate_order,
                 renderer=renderer,
                 permission=permission,
+                action_index=action_index,
             )
         )
 
     @staticmethod
     def from_config[Cfg: MerConfigSpec]() -> Self:
-        """Populate a `MerMultiView` from all active `ACTION_VIEW` actions in a validated `MerConfigSpec`.
+        """Populate a `MerMultiView` from all active `ACTION_VIEW` actions in a validated `MerConfigSpec`
+        with real `ContextType` resolution and exact action indices.
         """
         validate_committed_config[Cfg.ActionsType, Cfg.ExtensionsMask]()
         comptime flat = TypeList[
@@ -364,6 +433,7 @@ struct MerMultiView(Movable, UnsafeAuditedCapture):
                     var vname = String(flat[i].ViewName)
                     var accept_str = String(flat[i].Accept)
                     var mmask = flat[i].MethodMask
+                    var ctx_kind = mer_context_kind_name[flat[i].ContextType]()
                     var order: Int
                     if flat[i].PredicateWeight > 0:
                         order = flat[i].PredicateWeight
@@ -379,13 +449,14 @@ struct MerMultiView(Movable, UnsafeAuditedCapture):
                     mv.add_candidate(
                         view_id=next_id,
                         route_name=rname,
-                        context_kind=String("*"),
+                        context_kind=ctx_kind,
                         view_name=vname,
                         method_mask=mmask,
                         accept=accept_str,
                         predicate_order=order,
                         renderer=String(flat[i].RendererName),
                         permission=String(flat[i].Permission),
+                        action_index=i,
                     )
                     next_id += 1
         return mv^
@@ -398,29 +469,23 @@ struct MerMultiView(Movable, UnsafeAuditedCapture):
             return None
         return self.candidates[idx].copy()
 
-    def select_view[
-        R: HasMemory & Deinitable
+    def select_view_filtered[
+        filter_fn: def(Int, MerRequest) thin -> Bool
     ](
         self,
-        req: MerRequest[R],
+        req: MerRequest,
         route_name: String,
         context_kind: String,
         view_name: String,
     ) raises AsgiError -> MerMultiViewSelection:
-        """Select the winning view candidate for `(route_name, context_kind, view_name)`.
-
-        - Returns `404` when no candidate matches the `(route_name, context_kind, view_name)` triad.
-        - Returns `405` with exact aggregated `allow_mask` when triad matches but HTTP method does not.
-        - Delegates `Accept` negotiation 100% directly to `asgi.negotiation` (`MediaOffer` +
-          `negotiate_accept` / `negotiate_accept_headers`) staged in `req.payload_allocator()`;
-          returns `406` if no media-typed candidate is acceptable and no wildcard fallback exists.
-        """
+        """Select the winning view candidate, filtering custom `PredType` via `filter_fn(action_index, req)`."""
         var triad_indices = List[Int]()
         for i in range(len(self.candidates)):
             if self.candidates[i].matches_triad(
                 route_name, context_kind, view_name
             ):
-                triad_indices.append(i)
+                if filter_fn(self.candidates[i].action_index, req):
+                    triad_indices.append(i)
 
         if len(triad_indices) == 0:
             return MerMultiViewSelection.not_found()
@@ -446,7 +511,9 @@ struct MerMultiView(Movable, UnsafeAuditedCapture):
 
         if len(accept_indices) == 0:
             ref winner = self.candidates[fallback_indices[0]]
-            return MerMultiViewSelection.hit(winner.view_id, String(""))
+            return MerMultiViewSelection.hit(
+                winner.view_id, String(""), winner.action_index
+            )
 
         # Stage `CAsgiMediaOffer` alternatives inside consumer `req.payload_allocator()`
         # and delegate 100% of RFC 9110 q-value/specificity negotiation to `asgi.negotiation`.
@@ -490,11 +557,31 @@ struct MerMultiView(Movable, UnsafeAuditedCapture):
         if case .some(offer_idx) = selected_opt:
             ref winner = self.candidates[accept_indices[offer_idx]]
             return MerMultiViewSelection.hit(
-                winner.view_id, winner.accept.copy()
+                winner.view_id, winner.accept.copy(), winner.action_index
             )
 
         if len(fallback_indices) > 0:
             ref fallback = self.candidates[fallback_indices[0]]
-            return MerMultiViewSelection.hit(fallback.view_id, String(""))
+            return MerMultiViewSelection.hit(
+                fallback.view_id, String(""), fallback.action_index
+            )
 
         return MerMultiViewSelection.not_acceptable()
+
+    def select_view(
+        self,
+        req: MerRequest,
+        route_name: String,
+        context_kind: String,
+        view_name: String,
+    ) raises AsgiError -> MerMultiViewSelection:
+        """Select the winning view candidate for `(route_name, context_kind, view_name)`."""
+        return self.select_view_filtered[_accept_all_candidates](
+            req, route_name, context_kind, view_name
+        )
+
+
+def _accept_all_candidates(action_index: Int, req: MerRequest) -> Bool:
+    _ = action_index
+    _ = req.is_live()
+    return True

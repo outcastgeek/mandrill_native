@@ -57,6 +57,99 @@ comptime OTEL_PHASE_ACQUIRE = UInt8(1)
 comptime OTEL_PHASE_FLUSH = UInt8(2)
 comptime OTEL_PHASE_SHUTDOWN = UInt8(3)
 
+# Lifecycle failure cause identifiers matching `effect_otel_bridge::abi::OTEL_CAUSE_*`
+comptime OTEL_CAUSE_NONE = UInt8(0)
+comptime OTEL_CAUSE_SDK = UInt8(1)
+comptime OTEL_CAUSE_NATIVE = UInt8(2)
+comptime OTEL_CAUSE_BUDGET_EXPIRED = UInt8(3)
+comptime OTEL_CAUSE_REFUSAL = UInt8(4)
+
+
+enum ExportOutcome(
+    Equatable,
+    TrivialRegisterPassable,
+    UnsafeAuditedCapture,
+    Writable,
+):
+    """Typed Mojo 1.3 export / lifecycle settlement outcome mirroring `effect_otel_bridge::abi`."""
+
+    case succeeded
+    case sdk_error
+    case native_defect
+    case budget_expired
+    case refused
+    case provider_closed
+    case failed
+
+    @staticmethod
+    @inline(.always)
+    def audit_capture():
+        pass
+
+    def to_wire(self) -> UInt8:
+        match self:
+            case .succeeded:
+                return UInt8(0)
+            case .sdk_error:
+                return OTEL_CAUSE_SDK
+            case .native_defect:
+                return OTEL_CAUSE_NATIVE
+            case .budget_expired:
+                return OTEL_CAUSE_BUDGET_EXPIRED
+            case .refused:
+                return OTEL_CAUSE_REFUSAL
+            case .provider_closed:
+                return UInt8(5)
+            case .failed:
+                return UInt8(6)
+
+    @staticmethod
+    def from_wire(code: UInt8) -> Optional[Self]:
+        match code:
+            case 0:
+                return Self.succeeded
+            case == OTEL_CAUSE_SDK:
+                return Self.sdk_error
+            case == OTEL_CAUSE_NATIVE:
+                return Self.native_defect
+            case == OTEL_CAUSE_BUDGET_EXPIRED:
+                return Self.budget_expired
+            case == OTEL_CAUSE_REFUSAL:
+                return Self.refused
+            case 5:
+                return Self.provider_closed
+            case 6:
+                return Self.failed
+            case _:
+                return None
+
+    def is_ok(self) -> Bool:
+        match self:
+            case .succeeded:
+                return True
+            case .sdk_error | .native_defect | .budget_expired | .refused | .provider_closed | .failed:
+                return False
+
+    def __eq__(self, other: Self) -> Bool:
+        return self.to_wire() == other.to_wire()
+
+    def write_to(self, mut writer: Some[Writer]):
+        match self:
+            case .succeeded:
+                writer.write("ExportOutcome.succeeded")
+            case .sdk_error:
+                writer.write("ExportOutcome.sdk_error")
+            case .native_defect:
+                writer.write("ExportOutcome.native_defect")
+            case .budget_expired:
+                writer.write("ExportOutcome.budget_expired")
+            case .refused:
+                writer.write("ExportOutcome.refused")
+            case .provider_closed:
+                writer.write("ExportOutcome.provider_closed")
+            case .failed:
+                writer.write("ExportOutcome.failed")
+
 # Packed typed attribute value tags
 comptime OTEL_ATTR_BOOL = UInt8(0)
 comptime OTEL_ATTR_I64 = UInt8(1)

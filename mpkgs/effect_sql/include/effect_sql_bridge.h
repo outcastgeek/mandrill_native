@@ -92,13 +92,41 @@ typedef enum SqlStatus {
 #define SQL_PARAM_TEXT    ((uint8_t)3)
 #define SQL_PARAM_BLOB    ((uint8_t)4)
 
-/* Migration direction & recovery discriminants */
+/* Migration direction, transaction mode, recovery & telemetry discriminants */
 #define SQL_MIGRATION_DIR_NONE ((uint8_t)0)
 #define SQL_MIGRATION_DIR_UP   ((uint8_t)1)
 #define SQL_MIGRATION_DIR_DOWN ((uint8_t)2)
 
+#define SQL_TX_DEFERRED   ((uint8_t)0)
+#define SQL_TX_IMMEDIATE  ((uint8_t)1)
+#define SQL_TX_EXCLUSIVE  ((uint8_t)2)
+#define SQL_TX_CONCURRENT ((uint8_t)3)
+
+#define SQL_RECOVERY_ABORT            ((uint8_t)0)
 #define SQL_RECOVERY_STEP_APPLIED     ((uint8_t)1)
 #define SQL_RECOVERY_STEP_NOT_APPLIED ((uint8_t)2)
+
+/* Native Turso experimental feature bitmask flags (matches `abi.rs`) */
+#define SQL_EXP_ATTACH                  ((uint32_t)(1u << 0))
+#define SQL_EXP_CUSTOM_TYPES            ((uint32_t)(1u << 1))
+#define SQL_EXP_GENERATED_COLUMNS       ((uint32_t)(1u << 2))
+#define SQL_EXP_INDEX_METHOD            ((uint32_t)(1u << 3))
+#define SQL_EXP_MATERIALIZED_VIEWS      ((uint32_t)(1u << 4))
+#define SQL_EXP_MULTIPROCESS_WAL        ((uint32_t)(1u << 5))
+#define SQL_EXP_MVCC_PASSIVE_CHECKPOINT ((uint32_t)(1u << 6))
+#define SQL_EXP_VACUUM                  ((uint32_t)(1u << 7))
+#define SQL_EXP_WITHOUT_ROWID           ((uint32_t)(1u << 8))
+
+/* Redacted SQL telemetry observer operation codes (matches `effect_sql::SqlOperation`) */
+#define SQL_OBS_OP_EXECUTE      ((uint8_t)0)
+#define SQL_OBS_OP_QUERY        ((uint8_t)1)
+#define SQL_OBS_OP_FIRST        ((uint8_t)2)
+#define SQL_OBS_OP_SCALAR       ((uint8_t)3)
+#define SQL_OBS_OP_FOLD         ((uint8_t)4)
+#define SQL_OBS_OP_BATCH        ((uint8_t)5)
+#define SQL_OBS_OP_TRANSACTION  ((uint8_t)6)
+#define SQL_OBS_OP_SAVEPOINT    ((uint8_t)7)
+#define SQL_OBS_OP_MIGRATION    ((uint8_t)8)
 
 typedef struct SqlCapacities {
     uint32_t max_connections;
@@ -166,15 +194,23 @@ typedef struct SqlConnectOptions {
     MojoSlice url_or_path;
     MojoSlice sync_remote_url;
     MojoSlice sync_auth_token;
+    MojoSlice encryption_cipher;
+    MojoSlice encryption_hexkey;
+    MojoSlice sync_client_name;
+    uint64_t sync_long_poll_timeout_ms;
     uint32_t statement_cache_capacity;
     uint32_t busy_timeout_ms;
+    uint32_t experimental_features_mask;
     uint8_t foreign_keys;
     uint8_t create_if_missing;
     uint8_t read_only;
     uint8_t experimental_fts;
     uint8_t acknowledge_native_turso_memory;
     uint8_t in_memory;
-    uint8_t pad[2];
+    uint8_t mvcc;
+    uint8_t sync_bootstrap_if_empty;
+    int8_t sync_logical_mvcc_pull;
+    uint8_t pad[3];
 } SqlConnectOptions;
 
 typedef struct SqlParam {
@@ -232,8 +268,42 @@ typedef struct SqlOpOutcome {
     uint8_t has_migration_version;
     uint64_t u64_val;
     int64_t i64_val;
+    double f64_val;
     void* handle;
 } SqlOpOutcome;
+
+typedef struct SqlCompletionRecord {
+    uint8_t operation;
+    uint8_t succeeded;
+    uint8_t defected;
+    uint8_t interrupted;
+    uint8_t cleanup_failed;
+    uint8_t has_result_count;
+    uint8_t pad[2];
+    uint64_t duration_nanos;
+    uint64_t result_count;
+} SqlCompletionRecord;
+
+typedef void (*SqlObserverCompletedFn)(void* ctx, const SqlCompletionRecord* record);
+
+typedef struct SqlObserverCallbacks {
+    void* ctx;
+    SqlObserverCompletedFn on_completed;
+    MojoDropCtxFn drop_ctx;
+} SqlObserverCallbacks;
+
+typedef struct SqlVerificationQueryEntry {
+    MojoSlice name;
+    MojoSlice sql;
+    int64_t expected_params;
+} SqlVerificationQueryEntry;
+
+typedef struct SqlVerificationSummary {
+    size_t migrations_applied;
+    size_t queries_verified;
+    uint8_t reversibility_verified;
+    uint8_t pad[7];
+} SqlVerificationSummary;
 
 /* Opaque bridge handles */
 typedef struct StandaloneTokioRuntime StandaloneTokioRuntime;
@@ -241,9 +311,14 @@ typedef struct SharedTokioHandle SharedTokioHandle;
 typedef struct SqlBridgeClient SqlBridgeClient;
 typedef struct SqlSessionHandle SqlSessionHandle;
 typedef struct SqlRowSet SqlRowSet;
+typedef struct SqlBatchResultSet SqlBatchResultSet;
 typedef struct SqlCursorHandle SqlCursorHandle;
 typedef struct SqlAsyncOp SqlAsyncOp;
 typedef struct SqlMigratorHandle SqlMigratorHandle;
+typedef struct SqlVersionList SqlVersionList;
+typedef struct SqlDownPlanHandle SqlDownPlanHandle;
+typedef struct SqlDirtyMigrationHandle SqlDirtyMigrationHandle;
+typedef struct SqlRecoverySessionHandle SqlRecoverySessionHandle;
 
 /* Shared standalone Tokio runtime (from mojo_effect_bridge) */
 StandaloneTokioRuntime* mojo_bridge_tokio_create(
@@ -275,6 +350,10 @@ void effect_sql_client_destroy(SqlBridgeClient* client);
 const void* effect_sql_client_kernel_ptr(const SqlBridgeClient* client);
 const void* effect_sql_client_ptr(const SqlBridgeClient* client);
 uint8_t effect_sql_client_is_sync_replica(const SqlBridgeClient* client);
+int32_t effect_sql_set_observer(
+    const SqlBridgeClient* client,
+    const SqlObserverCallbacks* callbacks
+);
 
 /* Outer 0%-CPU Mojo Effect runner */
 int32_t effect_sql_run_mojo_effect_blocking(
@@ -312,6 +391,26 @@ SqlAsyncOp* effect_sql_scalar_i64_start(
     MojoWakeFn mojo_wake_fn,
     int32_t* out_status
 );
+SqlAsyncOp* effect_sql_scalar_f64_start(
+    const SqlBridgeClient* client,
+    const SqlSessionHandle* session_opt,
+    const MojoSlice* sql,
+    const SqlParam* params,
+    size_t param_count,
+    void* mojo_wake_ctx,
+    MojoWakeFn mojo_wake_fn,
+    int32_t* out_status
+);
+SqlAsyncOp* effect_sql_first_row_start(
+    const SqlBridgeClient* client,
+    const SqlSessionHandle* session_opt,
+    const MojoSlice* sql,
+    const SqlParam* params,
+    size_t param_count,
+    void* mojo_wake_ctx,
+    MojoWakeFn mojo_wake_fn,
+    int32_t* out_status
+);
 SqlAsyncOp* effect_sql_query_rows_start(
     const SqlBridgeClient* client,
     const SqlSessionHandle* session_opt,
@@ -323,6 +422,15 @@ SqlAsyncOp* effect_sql_query_rows_start(
     int32_t* out_status
 );
 SqlAsyncOp* effect_sql_batch_start(
+    const SqlBridgeClient* client,
+    const SqlSessionHandle* session_opt,
+    const SqlBatchStatement* stmts,
+    size_t stmt_count,
+    void* mojo_wake_ctx,
+    MojoWakeFn mojo_wake_fn,
+    int32_t* out_status
+);
+SqlAsyncOp* effect_sql_batch_results_start(
     const SqlBridgeClient* client,
     const SqlSessionHandle* session_opt,
     const SqlBatchStatement* stmts,
@@ -371,6 +479,13 @@ SqlAsyncOp* effect_sql_session_close_start(
     int32_t* out_status
 );
 void effect_sql_session_destroy(SqlSessionHandle* session);
+SqlAsyncOp* effect_sql_tx_begin_with_mode_start(
+    const SqlSessionHandle* session,
+    uint8_t mode_code,
+    void* mojo_wake_ctx,
+    MojoWakeFn mojo_wake_fn,
+    int32_t* out_status
+);
 SqlAsyncOp* effect_sql_tx_begin_start(
     const SqlSessionHandle* session,
     void* mojo_wake_ctx,
@@ -434,10 +549,49 @@ int32_t effect_sql_rows_get_blob(
 );
 void effect_sql_rows_destroy(SqlRowSet* rows);
 
+/* Zero-copy borrowed accessors (SqlBatchResultSet) */
+size_t effect_sql_batch_results_len(const SqlBatchResultSet* results);
+int32_t effect_sql_batch_results_item_info(
+    const SqlBatchResultSet* results,
+    size_t item_idx,
+    size_t* out_statement_idx,
+    uint8_t* out_is_row,
+    uint64_t* out_rows_affected,
+    int64_t* out_last_insert_rowid
+);
+size_t effect_sql_batch_results_row_column_count(
+    const SqlBatchResultSet* results, size_t item_idx
+);
+int32_t effect_sql_batch_results_row_column_name(
+    const SqlBatchResultSet* results, size_t item_idx, size_t col_idx, MojoSlice* out_slice
+);
+int32_t effect_sql_batch_results_row_column_index(
+    const SqlBatchResultSet* results, size_t item_idx, const MojoSlice* name, size_t* out_col_idx
+);
+int32_t effect_sql_batch_results_row_is_null(
+    const SqlBatchResultSet* results, size_t item_idx, size_t col_idx, uint8_t* out_is_null
+);
+int32_t effect_sql_batch_results_row_get_i64(
+    const SqlBatchResultSet* results, size_t item_idx, size_t col_idx, int64_t* out_val
+);
+int32_t effect_sql_batch_results_row_get_f64(
+    const SqlBatchResultSet* results, size_t item_idx, size_t col_idx, double* out_val
+);
+int32_t effect_sql_batch_results_row_get_text(
+    const SqlBatchResultSet* results, size_t item_idx, size_t col_idx, MojoSlice* out_slice
+);
+int32_t effect_sql_batch_results_row_get_blob(
+    const SqlBatchResultSet* results, size_t item_idx, size_t col_idx, MojoSlice* out_slice
+);
+void effect_sql_batch_results_destroy(SqlBatchResultSet* results);
+
 /* Zero-copy borrowed row accessors (SqlCursorHandle current row) */
 size_t effect_sql_cursor_row_column_count(const SqlCursorHandle* cursor);
 int32_t effect_sql_cursor_row_column_name(
     const SqlCursorHandle* cursor, size_t col_idx, MojoSlice* out_slice
+);
+int32_t effect_sql_cursor_row_column_index(
+    const SqlCursorHandle* cursor, const MojoSlice* name, size_t* out_col_idx
 );
 int32_t effect_sql_cursor_row_is_null(
     const SqlCursorHandle* cursor, size_t col_idx, uint8_t* out_is_null
@@ -455,7 +609,15 @@ int32_t effect_sql_cursor_row_get_blob(
     const SqlCursorHandle* cursor, size_t col_idx, MojoSlice* out_slice
 );
 
-/* SqlMigrator */
+/* SqlMigrator & runtime SqlVerifier */
+SqlMigratorHandle* effect_sql_migrator_create_with_options(
+    const SqlBridgeClient* client,
+    const MojoSlice* journal_name,
+    const SqlMigrationEntry* entries,
+    size_t entry_count,
+    uint8_t allow_local_maintenance,
+    int32_t* out_status
+);
 SqlMigratorHandle* effect_sql_migrator_create(
     const SqlBridgeClient* client,
     const MojoSlice* journal_name,
@@ -463,8 +625,44 @@ SqlMigratorHandle* effect_sql_migrator_create(
     size_t entry_count,
     int32_t* out_status
 );
+SqlAsyncOp* effect_sql_migrator_initialize_start(
+    const SqlMigratorHandle* migrator,
+    void* mojo_wake_ctx,
+    MojoWakeFn mojo_wake_fn,
+    int32_t* out_status
+);
+SqlAsyncOp* effect_sql_migrator_plan_up_start(
+    const SqlMigratorHandle* migrator,
+    void* mojo_wake_ctx,
+    MojoWakeFn mojo_wake_fn,
+    int32_t* out_status
+);
+size_t effect_sql_version_list_len(const SqlVersionList* list);
+int32_t effect_sql_version_list_get(
+    const SqlVersionList* list, size_t idx, int64_t* out_version
+);
+void effect_sql_version_list_destroy(SqlVersionList* list);
 SqlAsyncOp* effect_sql_migrator_up_start(
     const SqlMigratorHandle* migrator,
+    void* mojo_wake_ctx,
+    MojoWakeFn mojo_wake_fn,
+    int32_t* out_status
+);
+SqlAsyncOp* effect_sql_migrator_plan_down_start(
+    const SqlMigratorHandle* migrator,
+    size_t count,
+    void* mojo_wake_ctx,
+    MojoWakeFn mojo_wake_fn,
+    int32_t* out_status
+);
+size_t effect_sql_down_plan_len(const SqlDownPlanHandle* plan);
+int32_t effect_sql_down_plan_version_at(
+    const SqlDownPlanHandle* plan, size_t idx, int64_t* out_version
+);
+void effect_sql_down_plan_destroy(SqlDownPlanHandle* plan);
+SqlAsyncOp* effect_sql_migrator_down_plan_start(
+    const SqlMigratorHandle* migrator,
+    SqlDownPlanHandle* plan,
     void* mojo_wake_ctx,
     MojoWakeFn mojo_wake_fn,
     int32_t* out_status
@@ -476,6 +674,17 @@ SqlAsyncOp* effect_sql_migrator_down_start(
     MojoWakeFn mojo_wake_fn,
     int32_t* out_status
 );
+SqlAsyncOp* effect_sql_migrator_inspect_dirty_start(
+    const SqlMigratorHandle* migrator,
+    void* mojo_wake_ctx,
+    MojoWakeFn mojo_wake_fn,
+    int32_t* out_status
+);
+int32_t effect_sql_dirty_handle_read(
+    const SqlDirtyMigrationHandle* handle,
+    SqlDirtyMigrationInfo* out_info
+);
+void effect_sql_dirty_handle_destroy(SqlDirtyMigrationHandle* handle);
 int32_t effect_sql_migrator_inspect_dirty_blocking(
     const SqlMigratorHandle* migrator,
     SqlDirtyMigrationInfo* out_info
@@ -487,6 +696,68 @@ SqlAsyncOp* effect_sql_migrator_recover_start(
     MojoWakeFn mojo_wake_fn,
     int32_t* out_status
 );
+SqlAsyncOp* effect_sql_migrator_recover_begin_start(
+    const SqlMigratorHandle* migrator,
+    void* mojo_wake_ctx,
+    MojoWakeFn mojo_wake_fn,
+    int32_t* out_status
+);
+int32_t effect_sql_recovery_dirty_info(
+    const SqlRecoverySessionHandle* session,
+    SqlDirtyMigrationInfo* out_info
+);
+SqlAsyncOp* effect_sql_recovery_query_rows_start(
+    const SqlRecoverySessionHandle* session,
+    const MojoSlice* sql,
+    const SqlParam* params,
+    size_t param_count,
+    void* mojo_wake_ctx,
+    MojoWakeFn mojo_wake_fn,
+    int32_t* out_status
+);
+SqlAsyncOp* effect_sql_recovery_scalar_i64_start(
+    const SqlRecoverySessionHandle* session,
+    const MojoSlice* sql,
+    const SqlParam* params,
+    size_t param_count,
+    void* mojo_wake_ctx,
+    MojoWakeFn mojo_wake_fn,
+    int32_t* out_status
+);
+SqlAsyncOp* effect_sql_recovery_execute_start(
+    const SqlRecoverySessionHandle* session,
+    const MojoSlice* sql,
+    const SqlParam* params,
+    size_t param_count,
+    void* mojo_wake_ctx,
+    MojoWakeFn mojo_wake_fn,
+    int32_t* out_status
+);
+SqlAsyncOp* effect_sql_recovery_settle_start(
+    SqlRecoverySessionHandle* session,
+    uint8_t decision_code,
+    void* mojo_wake_ctx,
+    MojoWakeFn mojo_wake_fn,
+    int32_t* out_status
+);
+void effect_sql_recovery_destroy(SqlRecoverySessionHandle* session);
+SqlAsyncOp* effect_sql_verify_catalog_start(
+    const SqlBridgeClient* client,
+    const MojoSlice* journal_name,
+    const SqlMigrationEntry* entries,
+    size_t entry_count,
+    const SqlVerificationQueryEntry* queries,
+    size_t query_count,
+    uint8_t verify_reversibility,
+    void* mojo_wake_ctx,
+    MojoWakeFn mojo_wake_fn,
+    int32_t* out_status
+);
+int32_t effect_sql_verify_summary_read(
+    const SqlVerificationSummary* summary,
+    SqlVerificationSummary* out_summary
+);
+void effect_sql_verify_summary_destroy(SqlVerificationSummary* summary);
 void effect_sql_migrator_destroy(SqlMigratorHandle* migrator);
 
 /* Turso sync */

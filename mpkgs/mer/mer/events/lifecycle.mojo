@@ -10,7 +10,6 @@ Mirrors `pyramid.events`:
 - `NewResponseEvent` (`EVENT_NEW_RESPONSE = 6`)
 """
 
-from effect import HasMemory
 from effect.core.capture import UnsafeAuditedCapture
 from ..config import MerConfigSpec, MerIntrospector
 from ..http import MerRequest, MerResponse
@@ -345,7 +344,7 @@ struct NewRequestEvent(
         self.host = copy.host.copy()
 
     @staticmethod
-    def from_request[R: HasMemory & Deinitable](req: MerRequest[R]) -> Self:
+    def from_request(req: MerRequest) -> Self:
         """Build a `NewRequestEvent` snapshot from `req`."""
         return Self(
             method=req.method(),
@@ -413,9 +412,9 @@ struct BeforeTraversalEvent(
         self.traverse_path = copy.traverse_path.copy()
 
     @staticmethod
-    def from_request[
-        R: HasMemory & Deinitable
-    ](req: MerRequest[R], traverse_path: String = String("")) -> Self:
+    def from_request(
+        req: MerRequest, traverse_path: String = String("")
+    ) -> Self:
         """Build a `BeforeTraversalEvent` from `req` and optional hybrid `traverse_path`.
         """
         return Self(
@@ -484,9 +483,9 @@ struct ContextFoundEvent(
         self.traversed = copy.traversed.copy()
 
     @staticmethod
-    def from_request[
-        R: HasMemory & Deinitable
-    ](req: MerRequest[R], context_kind: String = String("")) -> Self:
+    def from_request(
+        req: MerRequest, context_kind: String = String("")
+    ) -> Self:
         """Build a `ContextFoundEvent` from `req`'s traversal metadata and `context_kind`.
         """
         return Self(

@@ -1,7 +1,8 @@
 //! Unified workspace example targets (`mer-hello`, `mer-cms`, `cafe`) wired directly into
-//! the root `build.zig` DAG so ALL 9 `.mojoc` packages, shared Rust staticlib bundles, and
+//! the root `build.zig` DAG so ALL 9 `.mojoc` packages, the host-only `mandrill_comptime`
+//! compiler plugin (`--interpreter-libs`), workspace `mojo_effect_bundle` staticlibs, and
 //! Vite assets participate in ONE single `.zig-cache` with true incremental invalidation
-//! (zero `-Duse-dist-package` / `-Duse-dist-bundle` flags, zero stale reads, zero duplicate builds).
+//! (zero Zig production codegen, zero stale reads, zero duplicate builds).
 const std = @import("std");
 const mojo = @import("mojo.zig");
 const rust = @import("rust.zig");
@@ -23,6 +24,7 @@ pub fn configure(
     b: *std.Build,
     optimize: std.lang.Optimize,
     pkgs: []const std.Build.LazyPath,
+    comptime_plugin: rust.Library,
     mer_bundle: rust.Library,
 ) void {
     const mojo_exe = mojo.sharedStringOption(b, "mojo", "Mojo compiler executable") orelse "mojo";
@@ -30,9 +32,9 @@ pub fn configure(
     const mojo_threads = mojo.resolveMojoThreads(b, mojo.default_mojo_threads);
     const os = b.graph.host.result.os.tag;
 
-    configureMerHello(b, mojo_exe, mojo_opt, mojo_threads, os, pkgs, mer_bundle);
-    configureMerCms(b, mojo_exe, mojo_opt, mojo_threads, os, pkgs, mer_bundle);
-    configureCafe(b, optimize, mojo_exe, mojo_opt, mojo_threads, os, pkgs);
+    configureMerHello(b, mojo_exe, mojo_opt, mojo_threads, os, pkgs, comptime_plugin, mer_bundle);
+    configureMerCms(b, mojo_exe, mojo_opt, mojo_threads, os, pkgs, comptime_plugin, mer_bundle);
+    configureCafe(b, optimize, mojo_exe, mojo_opt, mojo_threads, os, pkgs, comptime_plugin);
 }
 
 fn configureMerHello(
@@ -42,8 +44,10 @@ fn configureMerHello(
     mojo_threads: []const u8,
     os: std.Target.Os.Tag,
     pkgs: []const std.Build.LazyPath,
+    comptime_plugin: rust.Library,
     mer_bundle: rust.Library,
 ) void {
+    const plugin_libs = [_]std.Build.LazyPath{comptime_plugin.archive};
     const mojo_cmd = b.addSystemCommand(&.{
         mojo_exe,
         "build",
@@ -55,6 +59,9 @@ fn configureMerHello(
         "--emit",
         "object",
     });
+    mojo_cmd.setCwd(b.path("examples/mer_hello"));
+    mojo.addOptionalBuildFlags(b, mojo_cmd);
+    mojo.addInterpreterLibs(mojo_cmd, &plugin_libs);
     for (pkgs) |pkg| {
         mojo.addPackageImport(mojo_cmd, pkg);
     }
@@ -63,6 +70,7 @@ fn configureMerHello(
     const app_obj = mojo_cmd.addOutputFileArg("mer_hello.o");
 
     const cc = b.addSystemCommand(&.{ b.graph.zig_exe, "cc" });
+    mojo.addOptionalLinkFlags(b, cc);
     cc.addFileArg(app_obj);
     cc.addFileArg(mer_bundle.archive);
     mojo.addMojoRuntimeLinkFlagsEx(b, cc, os, &.{ "Security", "CoreFoundation" });
@@ -84,23 +92,17 @@ fn configureMerCms(
     mojo_threads: []const u8,
     os: std.Target.Os.Tag,
     pkgs: []const std.Build.LazyPath,
+    comptime_plugin: rust.Library,
     mer_bundle: rust.Library,
 ) void {
-    const vite_build = vite_assets.addCachedViteBuild(b, .{
+    const plugin_libs = [_]std.Build.LazyPath{comptime_plugin.archive};
+    const vite = vite_assets.addCachedViteBuild(b, .{
         .client_dir = "examples/mer_traversal_cms/client",
         .manifest_rel = "examples/mer_traversal_cms/public/static/manifest.json",
         .stamp_name = "mer-cms-vite-assets.ok",
     });
     const assets_step = b.step("mer-cms-assets", "Incrementally build Wiki/CMS Vite static assets");
-    assets_step.dependOn(&vite_build.step);
-
-    const embedded = vite_assets.addEmbeddedViteAssets(b, .{
-        .public_static_dir = "examples/mer_traversal_cms/public/static",
-        .manifest_filename = "manifest.json",
-        .url_prefix = "/static/",
-        .symbol_name = "cms_vite_asset_lookup",
-        .manifest_module_name = "vite_manifest.mojo",
-    });
+    assets_step.dependOn(&vite.run.step);
 
     const mojo_cmd = b.addSystemCommand(&.{
         mojo_exe,
@@ -113,17 +115,16 @@ fn configureMerCms(
         "--emit",
         "object",
     });
-    if (embedded.fail_step) |fail| {
-        mojo_cmd.step.dependOn(fail);
-    }
+    mojo_cmd.setCwd(b.path("examples/mer_traversal_cms"));
+    mojo.addOptionalBuildFlags(b, mojo_cmd);
+    mojo.addInterpreterLibs(mojo_cmd, &plugin_libs);
+    mojo_cmd.addFileInput(vite.stamp);
+    mojo_cmd.addFileInput(b.path("examples/mer_traversal_cms/public/static/manifest.json"));
     for (pkgs) |pkg| {
         mojo.addPackageImport(mojo_cmd, pkg);
     }
     mojo_cmd.addArg("-I");
     mojo_cmd.addDirectoryArg(b.path("examples/mer_traversal_cms"));
-    mojo_cmd.addArg("-I");
-    mojo_cmd.addDirectoryArg(embedded.mojo_include_dir);
-    mojo_cmd.addFileInput(embedded.manifest_mojo);
     mojo.trackMojoDir(b, mojo_cmd, "examples/mer_traversal_cms", .{
         .ignore_dirs = example_ignore_dirs,
         .track_root_dir = true,
@@ -133,11 +134,8 @@ fn configureMerCms(
     const app_obj = mojo_cmd.addOutputFileArg("mer_traversal_cms.o");
 
     const cc = b.addSystemCommand(&.{ b.graph.zig_exe, "cc" });
-    if (embedded.fail_step) |fail| {
-        cc.step.dependOn(fail);
-    }
+    mojo.addOptionalLinkFlags(b, cc);
     cc.addFileArg(app_obj);
-    cc.addFileArg(embedded.object_file);
     cc.addFileArg(mer_bundle.archive);
     mojo.addMojoRuntimeLinkFlagsEx(b, cc, os, &.{ "Security", "CoreFoundation" });
     cc.addArg("-o");
@@ -149,12 +147,6 @@ fn configureMerCms(
 
     const check_step = b.step("mer-cms-check", "Compile-check examples/mer_traversal_cms incrementally without linking");
     check_step.dependOn(&mojo_cmd.step);
-
-    if (embedded.fail_step == null) {
-        const install_manifest = b.addInstallFile(embedded.manifest_mojo, "generated/mer_cms/vite_manifest.mojo");
-        build_step.dependOn(&install_manifest.step);
-        check_step.dependOn(&install_manifest.step);
-    }
 }
 
 fn configureCafe(
@@ -165,69 +157,26 @@ fn configureCafe(
     mojo_threads: []const u8,
     os: std.Target.Os.Tag,
     pkgs: []const std.Build.LazyPath,
+    comptime_plugin: rust.Library,
 ) void {
-    const vite_build = vite_assets.addCachedViteBuild(b, .{
+    const plugin_libs = [_]std.Build.LazyPath{comptime_plugin.archive};
+    const vite = vite_assets.addCachedViteBuild(b, .{
         .client_dir = "examples/full_stack_cafe/client",
         .manifest_rel = "examples/full_stack_cafe/public/static/manifest.json",
         .stamp_name = "cafe-vite-assets.ok",
     });
     const assets_step = b.step("cafe-assets", "Incrementally build Cafe Vite static assets");
-    assets_step.dependOn(&vite_build.step);
+    assets_step.dependOn(&vite.run.step);
 
     const rust_ctx = rust.createWithSupport(b, b.graph.host, optimize, b.path("native_build"));
-    const cafe_bundle = rust.addBundle(rust_ctx, .{
-        .name = "full-stack-cafe-bundle",
-        .lockfile = "mpkgs/effect_server_web/rust/Cargo.lock",
-        .crates = &.{
-            .{
-                .package = "asgi-server-core",
-                .crate_name = "asgi_server",
-                .path = "mpkgs/asgi/rust",
-                .features = &.{"otel"},
-            },
-            .{
-                .package = "effect-tracing-mojo-bridge",
-                .crate_name = "effect_tracing_bridge",
-                .path = "mpkgs/effect_tracing/rust",
-            },
-            .{
-                .package = "effect-otel-mojo-bridge",
-                .crate_name = "effect_otel_bridge",
-                .path = "mpkgs/effect_otel/rust",
-                .features = &.{"server"},
-            },
-            .{
-                .package = "effect-sql-mojo-bridge",
-                .crate_name = "effect_sql_bridge",
-                .path = "mpkgs/effect_sql/rust",
-            },
-            .{
-                .package = "effect-server-identity-mojo-bridge",
-                .crate_name = "effect_server_identity_bridge",
-                .path = "mpkgs/effect_server_identity/rust",
-            },
-            .{
-                .package = "effect-server-web-mojo-bridge",
-                .crate_name = "effect_server_web_bridge",
-                .path = "mpkgs/effect_server_web/rust",
-                .features = &.{ "identity", "otel", "sqlx-turso", "prometheus" },
-            },
-            .{
-                .package = "asgi-rust-program-allocator",
-                .crate_name = "asgi_rust_program_allocator",
-                .path = "mpkgs/asgi/rust_program_allocator",
-                .features = &.{"aws-lc-allocator"},
-            },
-        },
+    const cafe_bundle = rust.addWorkspacePackage(rust_ctx, .{
+        .name = "mojo-effect-bundle-cafe",
+        .package = "mojo-effect-bundle",
+        .crate_name = "mojo_effect_bundle",
+        .package_dir = "crates/mojo_effect_bundle",
+        .no_default_features = true,
+        .features = &.{"full-with-allocator"},
         .cargo_args = &.{"--offline"},
-    });
-
-    const embedded = vite_assets.addEmbeddedViteAssets(b, .{
-        .public_static_dir = "examples/full_stack_cafe/public/static",
-        .manifest_filename = "manifest.json",
-        .url_prefix = "/static/",
-        .symbol_name = "cafe_vite_asset_lookup",
-        .manifest_module_name = "vite_manifest.mojo",
     });
 
     const mojo_cmd = b.addSystemCommand(&.{
@@ -241,17 +190,16 @@ fn configureCafe(
         "--emit",
         "object",
     });
-    if (embedded.fail_step) |fail| {
-        mojo_cmd.step.dependOn(fail);
-    }
+    mojo_cmd.setCwd(b.path("examples/full_stack_cafe"));
+    mojo.addOptionalBuildFlags(b, mojo_cmd);
+    mojo.addInterpreterLibs(mojo_cmd, &plugin_libs);
+    mojo_cmd.addFileInput(vite.stamp);
+    mojo_cmd.addFileInput(b.path("examples/full_stack_cafe/public/static/manifest.json"));
     for (pkgs) |pkg| {
         mojo.addPackageImport(mojo_cmd, pkg);
     }
     mojo_cmd.addArg("-I");
     mojo_cmd.addDirectoryArg(b.path("examples"));
-    mojo_cmd.addArg("-I");
-    mojo_cmd.addDirectoryArg(embedded.mojo_include_dir);
-    mojo_cmd.addFileInput(embedded.manifest_mojo);
     mojo.trackMojoDir(b, mojo_cmd, "examples/full_stack_cafe", .{
         .ignore_dirs = example_ignore_dirs,
         .track_root_dir = true,
@@ -261,11 +209,8 @@ fn configureCafe(
     const app_obj = mojo_cmd.addOutputFileArg("full_stack_cafe.o");
 
     const cc = b.addSystemCommand(&.{ b.graph.zig_exe, "cc" });
-    if (embedded.fail_step) |fail| {
-        cc.step.dependOn(fail);
-    }
+    mojo.addOptionalLinkFlags(b, cc);
     cc.addFileArg(app_obj);
-    cc.addFileArg(embedded.object_file);
     cc.addFileArg(cafe_bundle.archive);
     mojo.addMojoRuntimeLinkFlagsEx(b, cc, os, &.{ "Security", "CoreFoundation" });
     cc.addArg("-o");
@@ -277,10 +222,4 @@ fn configureCafe(
 
     const check_step = b.step("cafe-check", "Compile-check examples/full_stack_cafe incrementally without linking");
     check_step.dependOn(&mojo_cmd.step);
-
-    if (embedded.fail_step == null) {
-        const install_manifest = b.addInstallFile(embedded.manifest_mojo, "generated/cafe/vite_manifest.mojo");
-        build_step.dependOn(&install_manifest.step);
-        check_step.dependOn(&install_manifest.step);
-    }
 }

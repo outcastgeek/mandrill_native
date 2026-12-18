@@ -57,7 +57,7 @@ struct CacheSelectionError[E: Movable & Deinitable](
 struct _CapturedMemoryMapper[E: Movable & Deinitable](Movable):
     var owner: SharedErasedLease
     var invoke: def(
-        Pointer[UInt8, MutUntrackedOrigin], MemoryError
+        Pointer[UInt8, MutUnsafeUntrackedOrigin], MemoryError
     ) thin -> SharedValue[Self.E]
 
 
@@ -79,7 +79,7 @@ struct _ErrorAdapter[E: Movable & Deinitable, Mapper: def(MemoryError) -> E](
 struct _TypedMemoryMapper[E: Movable & Deinitable](Movable):
     var owner: SharedErasedLease
     var invoke: def(
-        Pointer[UInt8, MutUntrackedOrigin], MemoryError
+        Pointer[UInt8, MutUnsafeUntrackedOrigin], MemoryError
     ) thin raises MemoryError -> SharedValue[Self.E]
 
 
@@ -146,7 +146,7 @@ struct CacheMemoryMapper[E: Movable & Deinitable](
     def _captured(
         var owner: SharedErasedLease,
         invoke: def(
-            Pointer[UInt8, MutUntrackedOrigin], MemoryError
+            Pointer[UInt8, MutUnsafeUntrackedOrigin], MemoryError
         ) thin -> SharedValue[Self.E],
     ) -> Self:
         var callback = _CapturedMemoryMapper[Self.E](owner^, invoke)
@@ -164,7 +164,7 @@ struct CacheMemoryMapper[E: Movable & Deinitable](
         C: Movable & Deinitable,
         mapper: def(C, MemoryError) thin -> SharedValue[Self.E],
     ](
-        capture: Pointer[UInt8, MutUntrackedOrigin], error: MemoryError
+        capture: Pointer[UInt8, MutUnsafeUntrackedOrigin], error: MemoryError
     ) -> SharedValue[Self.E]:
         return mapper(capture.unsafe_bitcast[C]()[], error)
 
@@ -201,7 +201,7 @@ struct CacheMemoryMapper[E: Movable & Deinitable](
     def _invoke_error[
         Mapper: def(MemoryError) -> Self.E
     ](
-        capture: Pointer[UInt8, MutUntrackedOrigin], error: MemoryError
+        capture: Pointer[UInt8, MutUnsafeUntrackedOrigin], error: MemoryError
     ) raises MemoryError -> SharedValue[Self.E]:
         ref adapter = capture.unsafe_bitcast[_ErrorAdapter[Self.E, Mapper]]()[]
         var reservation = PreparedSharedValueReservation[Self.E](
@@ -271,9 +271,9 @@ struct _RefusalFunctions[E: Movable & Deinitable](Movable):
 struct _RefusalCapture[E: Movable & Deinitable](Movable):
     var owner: SharedErasedLease
     var memory: def(
-        Pointer[UInt8, MutUntrackedOrigin], MemoryError
+        Pointer[UInt8, MutUnsafeUntrackedOrigin], MemoryError
     ) thin -> SharedValue[Self.E]
-    var active: def(Pointer[UInt8, MutUntrackedOrigin]) thin -> SharedValue[
+    var active: def(Pointer[UInt8, MutUnsafeUntrackedOrigin]) thin -> SharedValue[
         Self.E
     ]
 
@@ -329,14 +329,14 @@ struct PreparedCacheRefusals[E: Movable & Deinitable](
         C: Movable & Deinitable,
         callback: def(C, MemoryError) thin -> SharedValue[Self.E],
     ](
-        capture: Pointer[UInt8, MutUntrackedOrigin], error: MemoryError
+        capture: Pointer[UInt8, MutUnsafeUntrackedOrigin], error: MemoryError
     ) -> SharedValue[Self.E]:
         return callback(capture.unsafe_bitcast[C]()[], error)
 
     @staticmethod
     def _active[
         C: Movable & Deinitable, callback: def(C) thin -> SharedValue[Self.E]
-    ](capture: Pointer[UInt8, MutUntrackedOrigin]) -> SharedValue[Self.E]:
+    ](capture: Pointer[UInt8, MutUnsafeUntrackedOrigin]) -> SharedValue[Self.E]:
         return callback(capture.unsafe_bitcast[C]()[])
 
     def memory(self, error: MemoryError) -> SharedValue[Self.E]:

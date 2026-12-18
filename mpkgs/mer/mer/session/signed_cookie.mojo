@@ -13,15 +13,29 @@ Zero hardcoded default secrets, zero silent clamps/truncation, and zero hand-con
 
 from std.collections import Array
 from std.collections.string import StringSpan
-from effect import HasMemory, RegionAllocator
+from effect import RegionAllocator
 from effect.core.capture import UnsafeAuditedCapture
 from asgi import SameSite
 from effect_server_web import ascii_lower_eq
 from ..http import MerCookie, MerError, MerRequest, MerResponse, SAMESITE_LAX
 from ..security import constant_time_eq
-from ..security.identity_adapter import _opt_i64_copy, _upsert_response_cookie
 from .flash import MerFlashBucket, MerFlashQueue
 from .session import MerSession, MerSessionEntry
+
+
+def _opt_i64_copy(src: Optional[Int64]) -> Optional[Int64]:
+    var out: Optional[Int64] = None
+    if case .some(v) = src:
+        out = v
+    return out^
+
+
+def _upsert_response_cookie(mut resp: MerResponse, cookie: MerCookie):
+    for i in range(len(resp.cookies)):
+        if resp.cookies[i].name() == cookie.name():
+            resp.cookies[i] = cookie.copy()
+            return
+    resp.cookies.append(cookie.copy())
 
 
 # ---------------------------------------------------------------------------
@@ -654,18 +668,6 @@ struct SignedCookieSessionConfig(
         self.max_cookie_bytes = max_cookie_bytes
         self.timeout_secs = _opt_i64_copy(timeout_secs)
 
-    def __init__(out self, *, copy: Self):
-        self.cookie_name = copy.cookie_name.copy()
-        self.secret_key = copy.secret_key.copy()
-        self.path = copy.path.copy()
-        self.domain = copy.domain.copy()
-        self.max_age_secs = _opt_i64_copy(copy.max_age_secs)
-        self.secure = copy.secure
-        self.http_only = copy.http_only
-        self.same_site = copy.same_site
-        self.max_cookie_bytes = copy.max_cookie_bytes
-        self.timeout_secs = _opt_i64_copy(copy.timeout_secs)
-
     def validate[E: Movable & Deinitable = NoneType](self) raises MerError[E]:
         """Validate all required consumer fields without silent clamping or fallback secrets.
         """
@@ -748,9 +750,9 @@ struct SignedCookieSessionConfig(
 # ---------------------------------------------------------------------------
 
 
-def _extract_request_cookie[
-    R: HasMemory & Deinitable
-](req: MerRequest[R], cookie_name: String) -> Optional[String]:
+def _extract_request_cookie(
+    req: MerRequest, cookie_name: String
+) -> Optional[String]:
     """Extract a unique named cookie from `req` (live `AsgiScope` or `DummyRequest`).
 
     Fails closed (`None`) if duplicate cookies share `cookie_name` to prevent cookie tossing.
@@ -1074,9 +1076,9 @@ struct SignedCookieSessionCodec(Copyable, Movable, UnsafeAuditedCapture):
         var cookie = self.build_cookie[E](session)
         _upsert_response_cookie(resp, cookie)
 
-    def load_from_request[
-        R: HasMemory & Deinitable
-    ](self, req: MerRequest[R], now_unix_secs: Int64 = Int64(0)) -> MerSession:
+    def load_from_request(
+        self, req: MerRequest, now_unix_secs: Int64 = Int64(0)
+    ) -> MerSession:
         """Load and authenticate a `MerSession` from `req`'s cookie header, or create a fresh session.
         """
         var cookie_opt = _extract_request_cookie(req, self.config.cookie_name)

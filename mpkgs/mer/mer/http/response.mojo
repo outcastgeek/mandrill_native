@@ -9,7 +9,7 @@ clamps/truncation, and zero allocations outside consumer-owned `R` regional budg
 - Dynamic header/cookie bytes pack into ONE regional `RegionAllocation` held by
   `MerPinnedResponseHeaders` across the entire ASGI send effect and reclaimed on drop.
 - `commit_response_to_handle` enforces the caller's explicit `MaxHeaders` without clamping,
-  consumes the linear `HttpResponseHandle[HTTP_UNSTARTED]`, and auto-retires `HTTP_DONE`.
+  consumes the linear `HttpResponseHandle[HttpPhase.unstarted]`, and auto-retires `HttpPhase.complete`.
 """
 
 from std.collections import Array
@@ -34,14 +34,12 @@ from asgi import (
     AsgiError,
     CAsgiSlice,
     FileRangeRequest,
-    HTTP_DONE,
-    HTTP_UNSTARTED,
     HasAsgiPayloadMemory,
     HasAsgiRequest,
     HeaderBuf,
+    HttpPhase,
     HttpResponseHandle,
     PROBLEM_JSON_CONTENT_TYPE,
-    asgi_send_http_complete,
 )
 from effect_server_web import (
     WebError,
@@ -151,11 +149,11 @@ def _checked_add_bytes[
 
 def _c_slice_to_span(
     sl: CAsgiSlice,
-) -> Span[mut=False, UInt8, ImmUntrackedOrigin]:
+) -> Span[mut=False, UInt8, ImmUnsafeUntrackedOrigin]:
     if sl.data == c_size_t(0) or sl.len == c_size_t(0):
-        return Span[mut=False, UInt8, ImmUntrackedOrigin]()
-    return Span[mut=False, UInt8, ImmUntrackedOrigin](
-        unsafe_ptr=Pointer[UInt8, ImmUntrackedOrigin](
+        return Span[mut=False, UInt8, ImmUnsafeUntrackedOrigin]()
+    return Span[mut=False, UInt8, ImmUnsafeUntrackedOrigin](
+        unsafe_ptr=Pointer[UInt8, ImmUnsafeUntrackedOrigin](
             unsafe_from_address=Int(sl.data)
         ),
         length=Int(sl.len),
@@ -1340,25 +1338,17 @@ struct MerPinnedResponseHeaders(Movable, UnsafeAuditedCapture):
 
 
 # ---------------------------------------------------------------------------
-# 5. Linear `HttpResponseHandle[HTTP_UNSTARTED]` Auto-Commitment
+# 5. Linear `HttpResponseHandle[HttpPhase.unstarted]` Auto-Commitment
 # ---------------------------------------------------------------------------
-
-
-def _keep_pinned_until_exit[
-    E: Movable & Deinitable
-](
-    pinned: MerPinnedResponseHeaders,
-    var exit: Exit[NoneType, MerError[E]],
-) -> Exit[NoneType, MerError[E]]:
-    _ = pinned
-    return exit^
 
 
 def _retire_done_with_pinned[
     E: Movable & Deinitable
 ](
     pinned: MerPinnedResponseHeaders,
-    var exit: Exit[HttpResponseHandle[HTTP_DONE, False, True], MerError[E]],
+    var exit: Exit[
+        HttpResponseHandle[HttpPhase.complete, False, True], MerError[E]
+    ],
 ) -> Exit[NoneType, MerError[E]]:
     _ = pinned
     try:
@@ -1375,11 +1365,11 @@ def commit_response_to_handle[
     MaxHeaders: Int,
 ](
     var response: MerResponse,
-    var handle: HttpResponseHandle[HTTP_UNSTARTED],
+    var handle: HttpResponseHandle[HttpPhase.unstarted],
     construction: PreparedMemory,
     payload_alloc: RegionAllocator,
 ) -> Effect[NoneType, MerError[E], R]:
-    """Commit `response` through a linear `HttpResponseHandle[HTTP_UNSTARTED]` and auto-retire `HTTP_DONE`.
+    """Commit `response` through a linear `HttpResponseHandle[HttpPhase.unstarted]` and auto-retire `HttpPhase.complete`.
 
     - Enforces explicit caller `MaxHeaders` without clamping (returns `MerError[E].config(...)` on overflow).
     - Pins `MerPinnedResponseHeaders` strictly across the entire send operation (including `ASGI_PENDING`
@@ -1395,14 +1385,14 @@ def commit_response_to_handle[
             construction.try_clone(), _mer_on_memory[E]
         )
     except mem_err:
-        _ = handle^
+        handle^.abort()
         _ = response^
         return Effect[NoneType, MerError[E], R].refused(
             mem_err^, _mer_on_memory[E]
         )
 
     if response.body_kind == MER_BODY_ALREADY_COMMITTED:
-        _ = handle^
+        handle^.abort()
         _ = response^
         return Effect[NoneType, MerError[E], R].from_result_once_with_storage(
             c, Outcome[NoneType, MerError[E]].success(None)
@@ -1410,7 +1400,7 @@ def commit_response_to_handle[
 
     if response.body_kind == MER_BODY_FILE_RANGE:
         if not response.file_range_req:
-            _ = handle^
+            handle^.abort()
             _ = response^
             return Effect[
                 NoneType, MerError[E], R
@@ -1429,7 +1419,7 @@ def commit_response_to_handle[
                 MaxHeaders, 8, E
             ](response, fr.headers, payload_alloc, include_content_type=False)
         except mer_err:
-            _ = handle^
+            handle^.abort()
             _ = response^
             return Effect[
                 NoneType, MerError[E], R
@@ -1462,7 +1452,7 @@ def commit_response_to_handle[
 
     var status = response.status_code
     if status < UInt16(100) or status > UInt16(599):
-        _ = handle^
+        handle^.abort()
         _ = response^
         return Effect[NoneType, MerError[E], R].from_result_once_with_storage(
             c,
@@ -1490,7 +1480,7 @@ def commit_response_to_handle[
                     payload_alloc, response.body_text.as_bytes()
                 )
             except mem_err:
-                _ = handle^
+                handle^.abort()
                 _ = response^
                 return Effect[
                     NoneType, MerError[E], R
@@ -1501,7 +1491,7 @@ def commit_response_to_handle[
                     ),
                 )
     else:
-        _ = handle^
+        handle^.abort()
         _ = response^
         return Effect[NoneType, MerError[E], R].from_result_once_with_storage(
             c,
@@ -1512,7 +1502,7 @@ def commit_response_to_handle[
 
     if _is_bodyless_http_status(status) and len(body) > 0:
         _ = body^
-        _ = handle^
+        handle^.abort()
         _ = response^
         return Effect[NoneType, MerError[E], R].from_result_once_with_storage(
             c,
@@ -1533,7 +1523,7 @@ def commit_response_to_handle[
         )
     except mer_err:
         _ = body^
-        _ = handle^
+        handle^.abort()
         _ = response^
         return Effect[NoneType, MerError[E], R].from_result_once_with_storage(
             c, Outcome[NoneType, MerError[E]].failure(mer_err^)
@@ -1541,15 +1531,14 @@ def commit_response_to_handle[
     var hdr_buf, pinned = materialized^
 
     # Consume the linear unstarted handle and commit atomically while pinning headers until exit.
-    _ = handle^
     _ = response^
-    return asgi_send_http_complete[MerError[E], R, MaxHeaders](
+    return handle^.complete_headers_and_bytes[MerError[E], R, MaxHeaders](
         c, _mer_on_asgi[E], status, hdr_buf, body^
     ).fold_exit_with_storage[
         MerPinnedResponseHeaders,
         NoneType,
         MerError[E],
-        _keep_pinned_until_exit[E],
+        _retire_done_with_pinned[E],
     ](
         c, pinned^
     )

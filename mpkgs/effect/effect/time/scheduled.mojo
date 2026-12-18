@@ -277,9 +277,7 @@ struct _Iteration[
                     var previous = self._previous.take()
                     try:
                         var acknowledgment = previous^.take()
-                        self._source_acknowledgment = rebind_var[
-                            Self.SourceAcknowledgment
-                        ](acknowledgment^)
+                        self._source_acknowledgment = acknowledgment^
                     except reason:
                         _ = reason^
             else:

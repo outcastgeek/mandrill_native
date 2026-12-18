@@ -28,7 +28,7 @@ struct _OperationCell[S: Movable & Deinitable](Movable):
 
 @fieldwise_init
 struct StateAccess[S: Movable & Deinitable, origin: ImmOrigin](Movable):
-    var _cell: Pointer[_OperationCell[Self.S], MutUntrackedOrigin]
+    var _cell: Pointer[_OperationCell[Self.S], MutUnsafeUntrackedOrigin]
     var _anchor: Pointer[OperationHandle[Self.S], Self.origin]
     var state: Optional[Self.S]
 

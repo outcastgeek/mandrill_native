@@ -6,7 +6,7 @@ statically balanced `HtmlNode` tree around `h.stream_outlet()` into exact-fit
 of typed `HtmlNode` chunks over linear `HttpResponseHandle`.
 """
 
-from std.builtin.rebind import rebind_var
+from std.ffi import c_size_t
 from effect import (
     Effect,
     EffectConstruction,
@@ -20,17 +20,32 @@ from asgi import (
     AsgiBytes,
     AsgiError,
     CAsgiSlice,
-    HTTP_DONE,
-    HTTP_STREAMING,
-    HTTP_UNSTARTED,
     HasAsgiPayloadMemory,
     HasAsgiRequest,
     HeaderBuf,
+    HttpPhase,
     HttpResponseHandle,
 )
 from .effect import render_split_allocations
 from .elements import HtmlNode
 from .sink import HtmlError
+
+
+@inline(.always)
+def _suspend_http_handle[
+    phase: Int, //
+](var handle: HttpResponseHandle[phase, False, True]) -> c_size_t where (
+    phase == HttpPhase.started or phase == HttpPhase.body_streaming
+):
+    """Extract invocation handle and dispose of linear `HttpResponseHandle` across an Effect suspension.
+
+    Mirrors `asgi.typestate._LinearContCapture`: public streaming APIs remain strictly
+    linear (`HttpPhase.unstarted` -> `HttpPhase.complete`) while internal `Effect`
+    suspension points store only the `Deinitable` invocation token.
+    """
+    var inv = handle._invocation
+    handle^.abort()
+    return inv
 
 
 def render_split_html[
@@ -73,17 +88,25 @@ def render_split_html[
 
 
 def start_html_stream[
+    C: Movable & Deinitable,
+    B: Movable & Deinitable,
     E: Movable & Deinitable,
     R: HasAsgiRequest & Deinitable,
+    cont: def(
+        var C,
+        var HttpResponseHandle[HttpPhase.started, False, True],
+        mut R,
+    ) thin -> Effect[B, E, R],
 ](
-    var handle: HttpResponseHandle[HTTP_UNSTARTED, False, True],
+    var handle: HttpResponseHandle[HttpPhase.unstarted, False, True],
     construction: EffectConstruction[E, R],
     native_error: def(AsgiError) thin -> E,
+    var capture: C,
     content_language: StaticString = StaticString(""),
     vary: StaticString = StaticString(""),
-) -> Effect[HttpResponseHandle[HTTP_STREAMING, False, True], E, R]:
+) -> Effect[B, E, R]:
     """Commit `200 text/html; charset=utf-8` + `cache-control: no-cache` (plus optional static
-    `content-language` and `vary` headers) on a linear `HttpResponseHandle`.
+    `content-language` and `vary` headers) and deliver linear `HttpResponseHandle[.started]` to `cont`.
     """
     var headers = HeaderBuf[4]()
     _ = headers.push_static["content-type", "text/html; charset=utf-8"]()
@@ -98,64 +121,94 @@ def start_html_stream[
             CAsgiSlice.from_static("vary"),
             CAsgiSlice.from_static(vary),
         )
-    return rebind_var[
-        Effect[HttpResponseHandle[HTTP_STREAMING, False, True], E, R]
-    ](handle^.start[200, False, E, R, 4](construction, native_error, headers))
+    return handle^.start[200, False, C, B, E, R, cont, 4](
+        construction, native_error, capture^, headers
+    )
 
 
 def send_html_chunk[
+    phase: Int,
+    //,
+    Node: HtmlNode,
+    C: Movable & Deinitable,
+    B: Movable & Deinitable,
+    E: Movable & Deinitable,
+    R: HasAsgiRequest & Deinitable,
+    cont: def(
+        var C,
+        var HttpResponseHandle[HttpPhase.body_streaming, False, True],
+        mut R,
+    ) thin -> Effect[B, E, R],
+](
+    var handle: HttpResponseHandle[phase, False, True],
+    construction: EffectConstruction[E, R],
+    native_error: def(AsgiError) thin -> E,
+    node: Node,
+    alloc: RegionAllocator,
+    max_bytes: Int,
+    var capture: C,
+) raises HtmlError -> Effect[B, E, R] where (
+    phase == HttpPhase.started or phase == HttpPhase.body_streaming
+):
+    """Render `node` into ONE exact-fit `AsgiBytes` chunk, flush (`more_body=True`), and continue.
+    """
+    from .asgi import render_html_bytes
+
+    var chunk: AsgiBytes
+    try:
+        chunk = render_html_bytes(node, alloc, max_bytes)
+    except html_err:
+        handle^.abort()
+        raise html_err^
+    return handle^.send_chunk[C, B, E, R, cont](
+        construction, native_error, chunk^, capture^
+    )
+
+
+def finish_html_bytes[
+    phase: Int,
+    //,
+    E: Movable & Deinitable,
+    R: HasAsgiRequest & Deinitable,
+](
+    var handle: HttpResponseHandle[phase, False, True],
+    construction: EffectConstruction[E, R],
+    native_error: def(AsgiError) thin -> E,
+    var suffix_bytes: AsgiBytes = AsgiBytes.empty(),
+) -> Effect[HttpResponseHandle[HttpPhase.complete, False, True], E, R] where (
+    phase == HttpPhase.started or phase == HttpPhase.body_streaming
+):
+    """Flush final `suffix_bytes` and complete the linear `HttpResponseHandle` (`HttpPhase.complete`).
+    """
+    return handle^.finish_body[E, R](construction, native_error, suffix_bytes^)
+
+
+def finish_html_stream[
+    phase: Int,
+    //,
     Node: HtmlNode,
     E: Movable & Deinitable,
     R: HasAsgiRequest & Deinitable,
 ](
-    var handle: HttpResponseHandle[HTTP_STREAMING, False, True],
+    var handle: HttpResponseHandle[phase, False, True],
     construction: EffectConstruction[E, R],
     native_error: def(AsgiError) thin -> E,
     node: Node,
     alloc: RegionAllocator,
     max_bytes: Int,
 ) raises HtmlError -> Effect[
-    HttpResponseHandle[HTTP_STREAMING, False, True], E, R
-]:
-    """Render `node` into ONE exact-fit `AsgiBytes` chunk and flush it (`more_body=True`).
+    HttpResponseHandle[HttpPhase.complete, False, True], E, R
+] where (phase == HttpPhase.started or phase == HttpPhase.body_streaming):
+    """Render a final `HtmlNode` chunk and complete the linear `HttpResponseHandle` (`HttpPhase.complete`).
     """
     from .asgi import render_html_bytes
 
-    var chunk = render_html_bytes(node, alloc, max_bytes)
-    return handle^.send_chunk[E, R](construction, native_error, chunk^)
-
-
-def finish_html_bytes[
-    E: Movable & Deinitable,
-    R: HasAsgiRequest & Deinitable,
-](
-    var handle: HttpResponseHandle[HTTP_STREAMING, False, True],
-    construction: EffectConstruction[E, R],
-    native_error: def(AsgiError) thin -> E,
-    var suffix_bytes: AsgiBytes = AsgiBytes.empty(),
-) -> Effect[HttpResponseHandle[HTTP_DONE, False, True], E, R]:
-    """Flush final `suffix_bytes` and complete the linear `HttpResponseHandle` (`HTTP_DONE`).
-    """
-    return handle^.finish_body[E, R](construction, native_error, suffix_bytes^)
-
-
-def finish_html_stream[
-    Node: HtmlNode,
-    E: Movable & Deinitable,
-    R: HasAsgiRequest & Deinitable,
-](
-    var handle: HttpResponseHandle[HTTP_STREAMING, False, True],
-    construction: EffectConstruction[E, R],
-    native_error: def(AsgiError) thin -> E,
-    node: Node,
-    alloc: RegionAllocator,
-    max_bytes: Int,
-) raises HtmlError -> Effect[HttpResponseHandle[HTTP_DONE, False, True], E, R]:
-    """Render a final `HtmlNode` chunk and complete the linear `HttpResponseHandle` (`HTTP_DONE`).
-    """
-    from .asgi import render_html_bytes
-
-    var tail = render_html_bytes(node, alloc, max_bytes)
+    var tail: AsgiBytes
+    try:
+        tail = render_html_bytes(node, alloc, max_bytes)
+    except html_err:
+        handle^.abort()
+        raise html_err^
     return handle^.finish_body[E, R](construction, native_error, tail^)
 
 
@@ -263,7 +316,7 @@ struct _SplitAfterPrefixCap[
 struct _SplitRenderCap[SlotCtx: Movable & Deinitable](
     Movable, UnsafeAuditedCapture
 ):
-    var handle: HttpResponseHandle[HTTP_STREAMING, False, True]
+    var invocation: c_size_t
     var suffix_bytes: AsgiBytes
     var max_slot_bytes: Int
     var slot_ctx: Self.SlotCtx
@@ -275,12 +328,12 @@ struct _SplitRenderCap[SlotCtx: Movable & Deinitable](
 
     def __init__(
         out self,
-        var handle: HttpResponseHandle[HTTP_STREAMING, False, True],
+        invocation: c_size_t,
         var suffix_bytes: AsgiBytes,
         max_slot_bytes: Int,
         var slot_ctx: Self.SlotCtx,
     ):
-        self.handle = handle^
+        self.invocation = invocation
         self.suffix_bytes = suffix_bytes^
         self.max_slot_bytes = max_slot_bytes
         self.slot_ctx = slot_ctx^
@@ -288,13 +341,13 @@ struct _SplitRenderCap[SlotCtx: Movable & Deinitable](
     def into_parts(
         deinit self,
     ) -> Tuple[
-        HttpResponseHandle[HTTP_STREAMING, False, True],
+        c_size_t,
         AsgiBytes,
         Int,
         Self.SlotCtx,
     ]:
         return (
-            self.handle^,
+            self.invocation,
             self.suffix_bytes^,
             self.max_slot_bytes,
             self.slot_ctx^,
@@ -308,16 +361,17 @@ def _split_finish_suffix[
     on_memory: def(MemoryError) thin -> E,
 ](
     var suffix_bytes: AsgiBytes,
-    var handle: HttpResponseHandle[HTTP_STREAMING, False, True],
+    var handle: HttpResponseHandle[HttpPhase.body_streaming, False, True],
     mut env: R,
-) -> Effect[HttpResponseHandle[HTTP_DONE, False, True], E, R]:
+) -> Effect[HttpResponseHandle[HttpPhase.complete, False, True], E, R]:
     var c: EffectConstruction[E, R]
     try:
         c = EffectConstruction[E, R](env.memory().try_clone(), on_memory)
     except mem_err:
-        return Effect[HttpResponseHandle[HTTP_DONE, False, True], E, R].refused(
-            mem_err^, on_memory
-        )
+        handle^.abort()
+        return Effect[
+            HttpResponseHandle[HttpPhase.complete, False, True], E, R
+        ].refused(mem_err^, on_memory)
     return handle^.finish_body[E, R](c, native_error, suffix_bytes^)
 
 
@@ -336,15 +390,16 @@ def _split_after_slot_val[
     var cap: _SplitRenderCap[SlotCtx],
     var slot_val: SlotVal,
     mut env: R,
-) -> Effect[HttpResponseHandle[HTTP_DONE, False, True], E, R]:
+) -> Effect[HttpResponseHandle[HttpPhase.complete, False, True], E, R]:
+    var inv, suffix_bytes, max_slot_bytes, slot_ctx = cap^.into_parts()
     var c: EffectConstruction[E, R]
     try:
         c = EffectConstruction[E, R](env.memory().try_clone(), on_memory)
     except mem_err:
-        return Effect[HttpResponseHandle[HTTP_DONE, False, True], E, R].refused(
-            mem_err^, on_memory
-        )
-    var handle, suffix_bytes, max_slot_bytes, slot_ctx = cap^.into_parts()
+        _ = suffix_bytes^
+        return Effect[
+            HttpResponseHandle[HttpPhase.complete, False, True], E, R
+        ].refused(mem_err^, on_memory)
     var slot_bytes: AsgiBytes
     try:
         slot_bytes = render_slot(
@@ -357,17 +412,16 @@ def _split_after_slot_val[
     except html_err:
         _ = suffix_bytes^
         return Effect[
-            HttpResponseHandle[HTTP_DONE, False, True], E, R
+            HttpResponseHandle[HttpPhase.complete, False, True], E, R
         ].fail_once[on_memory](on_html_error(html_err^), c.memory())
-    return handle^.send_chunk[E, R](
-        c, native_error, slot_bytes^
-    ).flat_map_once_with_storage[
+    var handle = HttpResponseHandle[HttpPhase.body_streaming, False, True](inv)
+    return handle^.send_chunk[
         AsgiBytes,
-        HttpResponseHandle[HTTP_DONE, False, True],
+        HttpResponseHandle[HttpPhase.complete, False, True],
+        E,
+        R,
         _split_finish_suffix[E, R, native_error, on_memory],
-    ](
-        c, suffix_bytes^
-    )
+    ](c, native_error, slot_bytes^, suffix_bytes^)
 
 
 def _split_after_prefix[
@@ -383,20 +437,21 @@ def _split_after_prefix[
     on_memory: def(MemoryError) thin -> E,
 ](
     var cap: _SplitAfterPrefixCap[SlotVal, SlotCtx, E, R],
-    var handle: HttpResponseHandle[HTTP_STREAMING, False, True],
+    var handle: HttpResponseHandle[HttpPhase.body_streaming, False, True],
     mut env: R,
-) -> Effect[HttpResponseHandle[HTTP_DONE, False, True], E, R]:
+) -> Effect[HttpResponseHandle[HttpPhase.complete, False, True], E, R]:
+    var inv = _suspend_http_handle(handle^)
     var c: EffectConstruction[E, R]
     try:
         c = EffectConstruction[E, R](env.memory().try_clone(), on_memory)
     except mem_err:
-        return Effect[HttpResponseHandle[HTTP_DONE, False, True], E, R].refused(
-            mem_err^, on_memory
-        )
+        return Effect[
+            HttpResponseHandle[HttpPhase.complete, False, True], E, R
+        ].refused(mem_err^, on_memory)
     var suffix_bytes, max_slot_bytes, slot_effect, slot_ctx = cap^.into_parts()
     return slot_effect^.flat_map_once_with_storage[
         _SplitRenderCap[SlotCtx],
-        HttpResponseHandle[HTTP_DONE, False, True],
+        HttpResponseHandle[HttpPhase.complete, False, True],
         _split_after_slot_val[
             SlotVal,
             SlotCtx,
@@ -410,7 +465,7 @@ def _split_after_prefix[
     ](
         c,
         _SplitRenderCap[SlotCtx](
-            handle^, suffix_bytes^, max_slot_bytes, slot_ctx^
+            inv, suffix_bytes^, max_slot_bytes, slot_ctx^
         ),
     )
 
@@ -428,16 +483,17 @@ def _split_after_start[
     on_memory: def(MemoryError) thin -> E,
 ](
     var cap: _SplitPrefixCap[SlotVal, SlotCtx, E, R],
-    var handle: HttpResponseHandle[HTTP_STREAMING, False, True],
+    var handle: HttpResponseHandle[HttpPhase.started, False, True],
     mut env: R,
-) -> Effect[HttpResponseHandle[HTTP_DONE, False, True], E, R]:
+) -> Effect[HttpResponseHandle[HttpPhase.complete, False, True], E, R]:
     var c: EffectConstruction[E, R]
     try:
         c = EffectConstruction[E, R](env.memory().try_clone(), on_memory)
     except mem_err:
-        return Effect[HttpResponseHandle[HTTP_DONE, False, True], E, R].refused(
-            mem_err^, on_memory
-        )
+        handle^.abort()
+        return Effect[
+            HttpResponseHandle[HttpPhase.complete, False, True], E, R
+        ].refused(mem_err^, on_memory)
     var (
         prefix_bytes,
         suffix_bytes,
@@ -447,11 +503,11 @@ def _split_after_start[
     ) = (
         cap^.into_parts()
     )
-    return handle^.send_chunk[E, R](
-        c, native_error, prefix_bytes^
-    ).flat_map_once_with_storage[
+    return handle^.send_chunk[
         _SplitAfterPrefixCap[SlotVal, SlotCtx, E, R],
-        HttpResponseHandle[HTTP_DONE, False, True],
+        HttpResponseHandle[HttpPhase.complete, False, True],
+        E,
+        R,
         _split_after_prefix[
             SlotVal,
             SlotCtx,
@@ -464,6 +520,8 @@ def _split_after_start[
         ],
     ](
         c,
+        native_error,
+        prefix_bytes^,
         _SplitAfterPrefixCap[SlotVal, SlotCtx, E, R](
             suffix_bytes^, max_slot_bytes, slot_effect^, slot_ctx^
         ),
@@ -483,7 +541,7 @@ def stream_html_split_with_slot[
     on_html_error: def(var HtmlError) thin -> E,
     on_memory: def(MemoryError) thin -> E,
 ](
-    var handle: HttpResponseHandle[HTTP_UNSTARTED, False, True],
+    var handle: HttpResponseHandle[HttpPhase.unstarted, False, True],
     construction: EffectConstruction[E, R],
     alloc: RegionAllocator,
     max_prefix_bytes: Int,
@@ -492,7 +550,7 @@ def stream_html_split_with_slot[
     page: PageNode,
     var slot_effect: Effect[SlotVal, E, R],
     var slot_ctx: SlotCtx,
-) -> Effect[HttpResponseHandle[HTTP_DONE, False, True], E, R]:
+) -> Effect[HttpResponseHandle[HttpPhase.complete, False, True], E, R]:
     """Single-tree progressive SSR: splits ONE complete `page` at `h.stream_outlet()` before HTTP 200.
 
     `page` may borrow zero-copy `StringSpan`s and needs no manual closing tags or `"</body></html>"`.
@@ -504,19 +562,20 @@ def stream_html_split_with_slot[
             page, alloc, max_prefix_bytes, max_suffix_bytes
         )
     except html_err:
+        handle^.abort()
         return Effect[
-            HttpResponseHandle[HTTP_DONE, False, True], E, R
+            HttpResponseHandle[HttpPhase.complete, False, True], E, R
         ].from_exit_once_with_storage(
             construction,
-            Exit[HttpResponseHandle[HTTP_DONE, False, True], E].failure(
+            Exit[HttpResponseHandle[HttpPhase.complete, False, True], E].failure(
                 FailureReason[E].expected(on_html_error(html_err^))
             ),
         )
-    return start_html_stream[E, R](
-        handle^, construction, native_error
-    ).flat_map_once_with_storage[
+    return start_html_stream[
         _SplitPrefixCap[SlotVal, SlotCtx, E, R],
-        HttpResponseHandle[HTTP_DONE, False, True],
+        HttpResponseHandle[HttpPhase.complete, False, True],
+        E,
+        R,
         _split_after_start[
             SlotVal,
             SlotCtx,
@@ -528,7 +587,9 @@ def stream_html_split_with_slot[
             on_memory,
         ],
     ](
+        handle^,
         construction,
+        native_error,
         _SplitPrefixCap[SlotVal, SlotCtx, E, R](
             prefix_bytes^,
             suffix_bytes^,

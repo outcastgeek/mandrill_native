@@ -1,5 +1,4 @@
 """Caller-selected mutation controls; retaining these prepares no new bank."""
-from std.builtin.rebind import rebind_var
 from .capability import ReactiveRpcClient, ReactiveRpcMiddleware
 from .mutation_mode import (
     MutationMode,

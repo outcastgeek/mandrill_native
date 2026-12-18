@@ -1,15 +1,14 @@
-"""Pyramid URL dispatcher (`MerUrlDispatcher`) bridging `CommittedMerConfig`, Phase 0A
+"""Pyramid URL dispatcher (`MerUrlDispatcher`) bridging `CommittedConfigurator`, Phase 0A
 `asgi.AsgiRouteTable` (`effect_server::Router`), and zero-socket pure-Mojo dispatch.
 
 - On live ASGI requests when `EXT_ASGI_ROUTE_MATCH` is present, projects the authoritative
-  Axum `matched_route_id` and percent-decoded captures directly onto `MerRequest[R]`.
+  Axum `matched_route_id` and percent-decoded captures directly onto `MerRequest`.
 - On `DummyRequest` tests (or when no `AsgiRouteTable` is mounted), evaluates compiled routes
   in exact Pyramid registration order with RFC 9110 `405 Method Not Allowed` + aggregated
   `Allow` header calculation and `HEAD`->`GET` fallback.
 """
 
 from effect import (
-    HasMemory,
     MemoryError,
     PreparedMemory,
     RegionAllocation,
@@ -119,15 +118,17 @@ struct MerUrlDispatcher(Movable, UnsafeAuditedCapture):
                     next_id += 1
         return Self(compiled^, None)
 
-    def mount_asgi_table[
+    def build_asgi_table[
         E: Movable & Deinitable = NoneType
     ](
         mut self,
-        extensions: AsgiExtensions,
         memory: PreparedMemory,
         enable_asgi_fallback: Bool = True,
-    ) raises MerError[E]:
-        """Compile and attach a Phase 0A `AsgiRouteTable` onto `extensions` inside `memory`.
+    ) raises MerError[E] -> AsgiRouteTable:
+        """Compile a Phase 0A `AsgiRouteTable` inside `memory` (without attaching it yet).
+
+        Retains a handle on `self` and returns a cloned handle suitable for
+        `AsgiServerMiddlewareRegistry.set_route_table(...)`.
         """
         var table: AsgiRouteTable
         try:
@@ -143,12 +144,32 @@ struct MerUrlDispatcher(Movable, UnsafeAuditedCapture):
             except asgi_err:
                 raise MerError[E].from_asgi(asgi_err)
 
+        var out: AsgiRouteTable
+        try:
+            out = table.try_clone()
+        except mem_err:
+            raise MerError[E].from_memory(mem_err)
+        self._asgi_table = table^
+        return out^
+
+    def mount_asgi_table[
+        E: Movable & Deinitable = NoneType
+    ](
+        mut self,
+        extensions: AsgiExtensions,
+        memory: PreparedMemory,
+        enable_asgi_fallback: Bool = True,
+    ) raises MerError[E]:
+        """Compile and attach a Phase 0A `AsgiRouteTable` onto `extensions` inside `memory`.
+        """
+        var table = self.build_asgi_table[E](
+            memory, enable_asgi_fallback=enable_asgi_fallback
+        )
         try:
             table.attach_to(extensions)
         except asgi_err:
             raise MerError[E].from_asgi(asgi_err)
-
-        self._asgi_table = table^
+        _ = table^
 
     @staticmethod
     def mount_asgi_table_from_config[
@@ -268,9 +289,9 @@ struct MerUrlDispatcher(Movable, UnsafeAuditedCapture):
                 )
         return (String(""), String(""))
 
-    def _project_live_match[
-        R: HasMemory & Deinitable
-    ](self, req: MerRequest[R]) -> Optional[MerRouteMatchResult]:
+    def _project_live_match(
+        self, req: MerRequest
+    ) -> Optional[MerRouteMatchResult]:
         if not req.is_live():
             return None
         guard case .some(sc) = req.scope() else:
@@ -290,16 +311,12 @@ struct MerUrlDispatcher(Movable, UnsafeAuditedCapture):
         return MerRouteMatchResult.hit(rid, rname, caps^, trav)
 
     @staticmethod
-    def _apply_match_to_request[
-        R: HasMemory & Deinitable
-    ](mut req: MerRequest[R], res: MerRouteMatchResult):
+    def _apply_match_to_request(mut req: MerRequest, res: MerRouteMatchResult):
         req.set_matched_route(UInt32(res.route_id), res.route_name)
         for j in range(len(res.captures)):
             req.set_matchdict_entry(res.captures[j].key, res.captures[j].value)
 
-    def dispatch_request[
-        R: HasMemory & Deinitable
-    ](self, mut req: MerRequest[R]) -> MerRouteMatchResult:
+    def dispatch_request(self, mut req: MerRequest) -> MerRouteMatchResult:
         """Dispatch `req`, projecting Axum `EXT_ASGI_ROUTE_MATCH` when live or matching in order.
         """
         if case .some(ref tbl) = self._asgi_table:
@@ -332,8 +349,8 @@ struct MerUrlDispatcher(Movable, UnsafeAuditedCapture):
         return MerRouteMatchResult.no_match()
 
     def dispatch_request_with_predicate[
-        P: RoutePredicate, R: HasMemory & Deinitable
-    ](self, mut req: MerRequest[R], predicate: P) -> MerRouteMatchResult:
+        P: RoutePredicate
+    ](self, mut req: MerRequest, predicate: P) -> MerRouteMatchResult:
         """Dispatch `req` requiring `predicate.matches(req, candidate)` before accepting a route.
         """
         if case .some(ref tbl) = self._asgi_table:
@@ -368,6 +385,22 @@ struct MerUrlDispatcher(Movable, UnsafeAuditedCapture):
         if saw_method_not_allowed:
             return MerRouteMatchResult.method_denied(denied_allow_mask)
         return MerRouteMatchResult.no_match()
+
+
+def build_asgi_route_table[
+    Cfg: MerConfigSpec, E: Movable & Deinitable = NoneType
+](
+    memory: PreparedMemory,
+    enable_asgi_fallback: Bool = True,
+) raises MerError[E] -> AsgiRouteTable:
+    """Compile `Cfg`'s active routes into an `AsgiRouteTable` ready for `AsgiServerMiddlewareRegistry`.
+    """
+    var dispatcher = MerUrlDispatcher.from_config[Cfg, E]()
+    var table = dispatcher.build_asgi_table[E](
+        memory, enable_asgi_fallback=enable_asgi_fallback
+    )
+    _ = dispatcher^
+    return table^
 
 
 def mount_asgi_table[

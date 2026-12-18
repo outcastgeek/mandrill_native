@@ -546,7 +546,7 @@ def _joined[
             ),
         )
     var slot, value = result^
-    var pointer = Pointer[_Active[R], MutUntrackedOrigin](
+    var pointer = Pointer[_Active[R], MutUnsafeUntrackedOrigin](
         unsafe_from_address=state.value()
         .active._unsafe_buffer.value()
         .address()

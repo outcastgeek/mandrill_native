@@ -143,7 +143,7 @@ def provider_code(error: ProviderFailure) -> Int:
 @fieldwise_init
 struct Policy(Copyable, FailurePolicy, UnsafeAuditedCapture):
     comptime E = Int
-    var counts: Pointer[Counts, MutUntrackedOrigin]
+    var counts: Pointer[Counts, MutUnsafeUntrackedOrigin]
 
     @staticmethod
     def audit_capture():
@@ -154,7 +154,7 @@ struct Policy(Copyable, FailurePolicy, UnsafeAuditedCapture):
             reflect[Self].field_count() == 1
         ), "fixture ownership shape changed; review audit"
         comptime assert (
-            fields[0] == Pointer[Counts, MutUntrackedOrigin]
+            fields[0] == Pointer[Counts, MutUnsafeUntrackedOrigin]
         ), "fixture ownership shape changed; review audit"
         require_owned_capture[Counts]()
 
@@ -254,7 +254,7 @@ def exercise(memory: PreparedMemory) raises:
         Counts(Atomic(Int64(0)), Atomic(Int64(0)), Atomic(Int64(0)))
     )
     # Instrumentation owner remains live through driver teardown and final policy.
-    var counters = Pointer[Counts, MutUntrackedOrigin](
+    var counters = Pointer[Counts, MutUnsafeUntrackedOrigin](
         unsafe_from_address=counter_owner.address()
     )
     var reserved = memory.reserve[Gate]()
@@ -322,7 +322,7 @@ def exercise(memory: PreparedMemory) raises:
     comptime Driver = type_of(driver)
     var drop_record = memory.reserve[Optional[Driver]]()
     var held_driver = drop_record^.initialize(Optional[Driver](driver^))
-    var pointer = Pointer[Optional[Driver], MutUntrackedOrigin](
+    var pointer = Pointer[Optional[Driver], MutUnsafeUntrackedOrigin](
         unsafe_from_address=held_driver.address()
     )
     var controller = DeviceContext.CPU(api="cpu")

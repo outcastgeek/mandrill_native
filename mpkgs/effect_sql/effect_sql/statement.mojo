@@ -1,30 +1,20 @@
 """Compile-time SQL identifier/schema validators, explicit WHERE predicates, and affine statements.
 
-Enforces three structural safety invariants at compile time in Mojo 1.3:
+Enforces three structural safety invariants at compile time in Mojo 1.3.0:
   1. `StaticIdentifier[Name]` rejects empty, NUL-containing, or whitespace-only dot segments.
   2. `StaticInsert[Table, Cols]` and `StaticUpdate[Table, Cols]` reject duplicate columns
      and empty column lists at compile time, and `StaticUpdate.build` requires an explicit
      `SqlPredicate` `WHERE` clause by type.
   3. `OneShotStatement` and `SqlBatch` are affine move-only (`Movable`, NOT `Copyable`),
      preventing accidental statement reuse after submission.
+  4. `SqlParam` is a native Mojo 1.3.0 `union` (zero manual tag integers).
 """
 
 from std.builtin.tuple import __TupleLike
 from effect import MemoryError, PreparedMemory, PreparedValues
 from effect.core.capture import UnsafeAuditedCapture
 from .errors import SqlError
-from .ffi import (
-    CMojoSlice,
-    CSqlParam,
-    SQL_PARAM_BLOB,
-    SQL_PARAM_FLOAT64,
-    SQL_PARAM_INT64,
-    SQL_PARAM_NULL,
-    SQL_PARAM_TEXT,
-)
-
-# Internal discriminant for zero-heap `StaticString` text parameters (emitted as `SQL_PARAM_TEXT`).
-comptime _SQL_PARAM_TEXT_STATIC = UInt8(5)
+from .ffi import CMojoSlice, CSqlParam
 
 
 # Authoritative ASCII byte codes for SQL identifier validation & double-quote escaping.
@@ -38,8 +28,7 @@ comptime _ASCII_DOT = UInt8(46)
 
 
 def _is_valid_sql_ident(name: StaticString) -> Bool:
-    """Validate SQL identifier rules matching `crates/effect_sql/src/statement.rs`.
-    """
+    """Validate SQL identifier rules matching `crates/effect_sql/src/statement.rs`."""
     var raw = name.as_bytes()
     var n = len(raw)
     if n == 0:
@@ -76,8 +65,7 @@ def _static_str_eq(a: StaticString, b: StaticString) -> Bool:
 
 
 def _write_quoted_ident(mut out: String, raw: StaticString):
-    """Append double-quoted dot-separated SQL identifier segments (doubling inner quotes).
-    """
+    """Append double-quoted dot-separated SQL identifier segments (doubling inner quotes)."""
     var bytes = raw.as_bytes()
     var n = len(bytes)
     var seg_start = 0
@@ -108,8 +96,7 @@ def _write_quoted_ident(mut out: String, raw: StaticString):
 struct StaticIdentifier[Name: StaticString](
     Copyable, ImplicitlyCopyable, Movable, UnsafeAuditedCapture
 ):
-    """Compile-time validated SQL identifier (table, column, or schema-qualified name).
-    """
+    """Compile-time validated SQL identifier (table, column, or schema-qualified name)."""
 
     @staticmethod
     @inline(.always)
@@ -142,8 +129,7 @@ trait StaticColSpec:
 struct StaticCol[Name: StaticString](
     Copyable, ImplicitlyCopyable, Movable, StaticColSpec, UnsafeAuditedCapture
 ):
-    """Validated compile-time column marker for `StaticInsert` and `StaticUpdate`.
-    """
+    """Validated compile-time column marker for `StaticInsert` and `StaticUpdate`."""
 
     comptime ColName = Self.Name
 
@@ -158,101 +144,63 @@ struct StaticCol[Name: StaticString](
         ), "StaticCol requires a valid non-empty SQL column identifier"
 
 
-struct SqlParamValue(Copyable, Movable, UnsafeAuditedCapture):
-    """Owned typed SQL bind value bridged cleanly into `PreparedSqlStatementPool`.
-    """
+union SqlParam(Copyable, Movable, UnsafeAuditedCapture):
+    """Native Mojo 1.3.0 typed SQL bind parameter union bridged into `PreparedSqlStatementPool`."""
 
-    var kind: UInt8
-    var i64_val: Int64
-    var f64_val: Float64
-    var static_text: StaticString
-    var text_val: String
-    var blob_val: List[UInt8]
+    case null_val()
+    case i64(Int64)
+    case f64(Float64)
+    case text_owned(String)
+    case text_lit(StaticString)
+    case blob_owned(List[UInt8])
 
     @staticmethod
     @inline(.always)
     def audit_capture():
         pass
 
-    def __init__(
-        out self,
-        kind: UInt8,
-        i64_val: Int64,
-        f64_val: Float64,
-        var text_val: String,
-        var blob_val: List[UInt8],
-        static_text: StaticString = "",
-    ):
-        self.kind = kind
-        self.i64_val = i64_val
-        self.f64_val = f64_val
-        self.static_text = static_text
-        self.text_val = text_val^
-        self.blob_val = blob_val^
-
-    def __init__(out self, *, copy: Self):
-        self.kind = copy.kind
-        self.i64_val = copy.i64_val
-        self.f64_val = copy.f64_val
-        self.static_text = copy.static_text
-        self.text_val = copy.text_val.copy()
-        self.blob_val = copy.blob_val.copy()
-
     @staticmethod
     def null() -> Self:
-        return Self(
-            SQL_PARAM_NULL, Int64(0), Float64(0.0), String(""), List[UInt8]()
-        )
+        return Self.null_val()
 
     @staticmethod
     def int64(val: Int64) -> Self:
-        return Self(
-            SQL_PARAM_INT64, val, Float64(0.0), String(""), List[UInt8]()
-        )
+        return Self.i64(val)
 
     @staticmethod
     def float64(val: Float64) -> Self:
-        return Self(SQL_PARAM_FLOAT64, Int64(0), val, String(""), List[UInt8]())
+        return Self.f64(val)
 
     @staticmethod
     def text(var val: String) -> Self:
-        return Self(SQL_PARAM_TEXT, Int64(0), Float64(0.0), val^, List[UInt8]())
+        return Self.text_owned(val^)
 
     @staticmethod
     def text_static(val: StaticString) -> Self:
-        return Self(
-            _SQL_PARAM_TEXT_STATIC,
-            Int64(0),
-            Float64(0.0),
-            String(""),
-            List[UInt8](),
-            val,
-        )
+        return Self.text_lit(val)
 
     @staticmethod
     def blob(var val: List[UInt8]) -> Self:
-        return Self(SQL_PARAM_BLOB, Int64(0), Float64(0.0), String(""), val^)
+        return Self.blob_owned(val^)
 
     def to_c_param(self) -> CSqlParam:
-        """Borrow a `CSqlParam` pointing into `self` for synchronous Rust FFI staging.
-        """
-        match self.kind:
-            case == SQL_PARAM_NULL:
+        """Borrow a `CSqlParam` pointing into `self` for synchronous Rust FFI staging."""
+        match self:
+            case Self.null_val():
                 return CSqlParam.null()
-            case == SQL_PARAM_INT64:
-                return CSqlParam.int64(self.i64_val)
-            case == SQL_PARAM_FLOAT64:
-                return CSqlParam.float64(self.f64_val)
-            case == SQL_PARAM_TEXT:
-                return CSqlParam.text(
-                    CMojoSlice.from_span(self.text_val.as_bytes())
-                )
-            case == _SQL_PARAM_TEXT_STATIC:
-                return CSqlParam.text(CMojoSlice.from_static(self.static_text))
-            case == SQL_PARAM_BLOB:
-                return CSqlParam.blob(CMojoSlice.from_span(Span(self.blob_val)))
-            case _:
-                return CSqlParam.null()
+            case Self.i64(v):
+                return CSqlParam.int64(v)
+            case Self.f64(v):
+                return CSqlParam.float64(v)
+            case Self.text_owned(ref s):
+                return CSqlParam.text(CMojoSlice.from_span(s.as_bytes()))
+            case Self.text_lit(lit):
+                return CSqlParam.text(CMojoSlice.from_static(lit))
+            case Self.blob_owned(ref b):
+                return CSqlParam.blob(CMojoSlice.from_span(Span(b)))
+
+
+comptime SqlParamValue = SqlParam
 
 
 struct OneShotStatement(Movable, UnsafeAuditedCapture):
@@ -265,14 +213,14 @@ struct OneShotStatement(Movable, UnsafeAuditedCapture):
 
     var _static_sql: StaticString
     var _sql: String
-    var _params: List[SqlParamValue]
+    var _params: List[SqlParam]
 
     @staticmethod
     @inline(.always)
     def audit_capture():
         pass
 
-    def __init__(out self, var sql: String, var params: List[SqlParamValue]):
+    def __init__(out self, var sql: String, var params: List[SqlParam]):
         self._static_sql = ""
         self._sql = sql^
         self._params = params^
@@ -280,7 +228,14 @@ struct OneShotStatement(Movable, UnsafeAuditedCapture):
     def __init__(out self, *, static_sql: StaticString):
         self._static_sql = static_sql
         self._sql = String("")
-        self._params = List[SqlParamValue]()
+        self._params = List[SqlParam]()
+
+    def __init__(
+        out self, *, static_sql: StaticString, var params: List[SqlParam]
+    ):
+        self._static_sql = static_sql
+        self._sql = String("")
+        self._params = params^
 
     @staticmethod
     def static_sql(sql: StaticString) raises SqlError -> Self:
@@ -302,8 +257,7 @@ struct OneShotStatement(Movable, UnsafeAuditedCapture):
     def build_c_params_in(
         self, memory: PreparedMemory
     ) raises MemoryError -> PreparedValues[CSqlParam]:
-        """Stage C-ABI parameter descriptors strictly inside consumer's regional `memory`.
-        """
+        """Stage C-ABI parameter descriptors strictly inside consumer's regional `memory`."""
         var n = len(self._params)
         var out = PreparedValues[CSqlParam](memory, n)
         for i in range(n):
@@ -312,18 +266,17 @@ struct OneShotStatement(Movable, UnsafeAuditedCapture):
 
 
 struct SqlPredicate(Movable, UnsafeAuditedCapture):
-    """Explicit structured SQL `WHERE` predicate required by `StaticUpdate.build`.
-    """
+    """Explicit structured SQL `WHERE` predicate required by `StaticUpdate.build`."""
 
     var _sql: String
-    var _params: List[SqlParamValue]
+    var _params: List[SqlParam]
 
     @staticmethod
     @inline(.always)
     def audit_capture():
         pass
 
-    def __init__(out self, var sql: String, var params: List[SqlParamValue]):
+    def __init__(out self, var sql: String, var params: List[SqlParam]):
         self._sql = sql^
         self._params = params^
 
@@ -333,8 +286,8 @@ struct SqlPredicate(Movable, UnsafeAuditedCapture):
         var sql = String("")
         ident.write_quoted(sql)
         sql += " = ?"
-        var params = List[SqlParamValue](capacity=1)
-        params.append(SqlParamValue.int64(val))
+        var params = List[SqlParam](capacity=1)
+        params.append(SqlParam.int64(val))
         return Self(sql^, params^)
 
     @staticmethod
@@ -343,8 +296,8 @@ struct SqlPredicate(Movable, UnsafeAuditedCapture):
         var sql = String("")
         ident.write_quoted(sql)
         sql += " = ?"
-        var params = List[SqlParamValue](capacity=1)
-        params.append(SqlParamValue.float64(val))
+        var params = List[SqlParam](capacity=1)
+        params.append(SqlParam.float64(val))
         return Self(sql^, params^)
 
     @staticmethod
@@ -353,8 +306,8 @@ struct SqlPredicate(Movable, UnsafeAuditedCapture):
         var sql = String("")
         ident.write_quoted(sql)
         sql += " = ?"
-        var params = List[SqlParamValue](capacity=1)
-        params.append(SqlParamValue.text(val^))
+        var params = List[SqlParam](capacity=1)
+        params.append(SqlParam.text(val^))
         return Self(sql^, params^)
 
     @staticmethod
@@ -363,8 +316,8 @@ struct SqlPredicate(Movable, UnsafeAuditedCapture):
         var sql = String("")
         ident.write_quoted(sql)
         sql += " = ?"
-        var params = List[SqlParamValue](capacity=1)
-        params.append(SqlParamValue.text_static(val))
+        var params = List[SqlParam](capacity=1)
+        params.append(SqlParam.text_static(val))
         return Self(sql^, params^)
 
     @staticmethod
@@ -373,7 +326,7 @@ struct SqlPredicate(Movable, UnsafeAuditedCapture):
         var sql = String("")
         ident.write_quoted(sql)
         sql += " IS NULL"
-        return Self(sql^, List[SqlParamValue]())
+        return Self(sql^, List[SqlParam]())
 
     @staticmethod
     def is_not_null[Col: StaticString]() -> Self:
@@ -381,7 +334,7 @@ struct SqlPredicate(Movable, UnsafeAuditedCapture):
         var sql = String("")
         ident.write_quoted(sql)
         sql += " IS NOT NULL"
-        return Self(sql^, List[SqlParamValue]())
+        return Self(sql^, List[SqlParam]())
 
     def and_(deinit self, var rhs: SqlPredicate) -> Self:
         var combined = String("(")
@@ -396,11 +349,10 @@ struct SqlPredicate(Movable, UnsafeAuditedCapture):
 
 
 struct StatementBuilder(Movable, UnsafeAuditedCapture):
-    """Composable SQL statement builder emitting affine `OneShotStatement` values.
-    """
+    """Composable SQL statement builder emitting affine `OneShotStatement` values."""
 
     var _sql: String
-    var _params: List[SqlParamValue]
+    var _params: List[SqlParam]
 
     @staticmethod
     @inline(.always)
@@ -409,7 +361,7 @@ struct StatementBuilder(Movable, UnsafeAuditedCapture):
 
     def __init__(out self):
         self._sql = String("")
-        self._params = List[SqlParamValue]()
+        self._params = List[SqlParam]()
 
     def text(mut self, fragment: StaticString):
         self._sql += fragment
@@ -423,31 +375,30 @@ struct StatementBuilder(Movable, UnsafeAuditedCapture):
 
     def param_null(mut self):
         self._sql += "?"
-        self._params.append(SqlParamValue.null())
+        self._params.append(SqlParam.null())
 
     def param_i64(mut self, val: Int64):
         self._sql += "?"
-        self._params.append(SqlParamValue.int64(val))
+        self._params.append(SqlParam.int64(val))
 
     def param_f64(mut self, val: Float64):
         self._sql += "?"
-        self._params.append(SqlParamValue.float64(val))
+        self._params.append(SqlParam.float64(val))
 
     def param_text(mut self, var val: String):
         self._sql += "?"
-        self._params.append(SqlParamValue.text(val^))
+        self._params.append(SqlParam.text(val^))
 
     def param_text_static(mut self, val: StaticString):
         self._sql += "?"
-        self._params.append(SqlParamValue.text_static(val))
+        self._params.append(SqlParam.text_static(val))
 
     def param_blob(mut self, var val: List[UInt8]):
         self._sql += "?"
-        self._params.append(SqlParamValue.blob(val^))
+        self._params.append(SqlParam.blob(val^))
 
-    def bind_param_only(mut self, var val: SqlParamValue):
-        """Append a bind parameter when `?` was already written via `.text(...)`.
-        """
+    def bind_param_only(mut self, var val: SqlParam):
+        """Append a bind parameter when `?` was already written via `.text(...)`."""
         self._params.append(val^)
 
     def where_predicate(mut self, var pred: SqlPredicate):
@@ -494,11 +445,7 @@ def _validate_table_and_cols[Table: StaticString, Cols: __TupleLike]():
 struct StaticInsert[Table: StaticString, Cols: __TupleLike](
     Copyable, ImplicitlyCopyable, Movable, UnsafeAuditedCapture
 ):
-    """Compile-time validated `INSERT INTO <table> (<cols>) VALUES (?, ...)`.
-
-    Rejects invalid table/column identifiers, empty column lists, and duplicate column
-    names at compile time via Mojo 1.3 `comptime assert`.
-    """
+    """Compile-time validated `INSERT INTO <table> (<cols>) VALUES (?, ...)`."""
 
     @staticmethod
     @inline(.always)
@@ -514,7 +461,7 @@ struct StaticInsert[Table: StaticString, Cols: __TupleLike](
         return len(entries)
 
     def build(
-        self, var values: List[SqlParamValue]
+        self, var values: List[SqlParam]
     ) raises SqlError -> OneShotStatement:
         comptime entries = TypeList[Trait=AnyType, Self.Cols.__element_types]()
         comptime n = len(entries)
@@ -540,11 +487,7 @@ struct StaticInsert[Table: StaticString, Cols: __TupleLike](
 struct StaticUpdate[Table: StaticString, Cols: __TupleLike](
     Copyable, ImplicitlyCopyable, Movable, UnsafeAuditedCapture
 ):
-    """Compile-time validated `UPDATE <table> SET <col> = ?, ... WHERE <predicate>`.
-
-    Rejects invalid identifiers and duplicate SET columns at compile time, and requires
-    an explicit `SqlPredicate` `WHERE` clause in `build(...)` by type.
-    """
+    """Compile-time validated `UPDATE <table> SET <col> = ?, ... WHERE <predicate>`."""
 
     @staticmethod
     @inline(.always)
@@ -560,7 +503,7 @@ struct StaticUpdate[Table: StaticString, Cols: __TupleLike](
         return len(entries)
 
     def build(
-        self, var values: List[SqlParamValue], var predicate: SqlPredicate
+        self, var values: List[SqlParam], var predicate: SqlPredicate
     ) raises SqlError -> OneShotStatement:
         comptime entries = TypeList[Trait=AnyType, Self.Cols.__element_types]()
         comptime n = len(entries)
@@ -583,8 +526,7 @@ struct StaticUpdate[Table: StaticString, Cols: __TupleLike](
 
 
 struct SqlBatch(Movable, UnsafeAuditedCapture):
-    """Affine move-only batch of `OneShotStatement`s executed atomically in one transaction.
-    """
+    """Affine move-only batch of `OneShotStatement`s executed atomically in one transaction."""
 
     var _statements: List[OneShotStatement]
 
@@ -604,3 +546,51 @@ struct SqlBatch(Movable, UnsafeAuditedCapture):
 
     def is_empty(self) -> Bool:
         return len(self._statements) == 0
+
+
+struct MigrationStep(Copyable, Movable, UnsafeAuditedCapture):
+    """One versioned forward/rollback SQL migration step."""
+
+    var version: Int64
+    var name: String
+    var up_sql: String
+    var down_sql: String
+    var no_tx: Bool
+
+    @staticmethod
+    @inline(.always)
+    def audit_capture():
+        pass
+
+    def __init__(
+        out self,
+        version: Int64,
+        var name: String,
+        var up_sql: String,
+        var down_sql: String = String(""),
+        no_tx: Bool = False,
+    ):
+        self.version = version
+        self.name = name^
+        self.up_sql = up_sql^
+        self.down_sql = down_sql^
+        self.no_tx = no_tx
+
+    def __init__(out self, *, copy: Self):
+        self.version = copy.version
+        self.name = copy.name.copy()
+        self.up_sql = copy.up_sql.copy()
+        self.down_sql = copy.down_sql.copy()
+        self.no_tx = copy.no_tx
+
+    @staticmethod
+    def static_step(
+        version: Int64,
+        name: StaticString,
+        up_sql: StaticString,
+        down_sql: StaticString = "",
+        no_tx: Bool = False,
+    ) -> Self:
+        return Self(
+            version, String(name), String(up_sql), String(down_sql), no_tx
+        )

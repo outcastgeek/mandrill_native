@@ -20,7 +20,7 @@ from effect import (
     RegionAllocation,
     RegionAllocator,
 )
-from effect.core.capture import UnsafeAuditedCapture
+from effect.core.capture import UnsafeAuditedCapture, require_owned_capture
 from effect.schema.codec import JsonWritingCodec
 from effect.schema.writer_state import JsonWriterPolicy
 from asgi import (
@@ -28,10 +28,8 @@ from asgi import (
     AsgiConnection,
     AsgiError,
     AsgiScope,
-    HTTP_DONE,
-    HTTP_STREAMING,
-    HTTP_UNSTARTED,
     HasAsgiRequest,
+    HttpPhase,
     HttpResponseHandle,
     SSE_CONTENT_TYPE,
     SsePolicy,
@@ -413,143 +411,222 @@ struct DatastarSignalsSseRenderer(
 
 
 def _adopt_sse_stream(
-    unused: Int, var stream: MerSseStream[False]
-) -> MerDatastarSseStream:
+    unused: Int, var stream: MerSseStream[HttpPhase.started, False]
+) -> MerDatastarSseStream[HttpPhase.started]:
     _ = unused
-    return MerDatastarSseStream(stream^)
+    return MerDatastarSseStream[HttpPhase.started](stream^)
 
 
-def _wrap_datastar_stream(
-    policy: SsePolicy,
-    var handle: HttpResponseHandle[HTTP_STREAMING, False, True],
-) -> MerDatastarSseStream:
-    return MerDatastarSseStream(
-        MerSseStream[False].from_handle(handle^, policy)
+struct _DatastarContCap[C: Movable & Deinitable](Movable, UnsafeAuditedCapture):
+    var policy: SsePolicy
+    var inner: Self.C
+
+    @staticmethod
+    @inline(.always)
+    def audit_capture():
+        require_owned_capture[Self.C]()
+
+    def __init__(out self, policy: SsePolicy, var inner: Self.C):
+        self.policy = policy
+        self.inner = inner^
+
+    def into_parts(deinit self) -> Tuple[SsePolicy, Self.C]:
+        return (self.policy, self.inner^)
+
+
+def _adapt_datastar_start[
+    C: Movable & Deinitable,
+    B: Movable & Deinitable,
+    E: Movable & Deinitable,
+    R: HasAsgiRequest & Deinitable,
+    cont: def(
+        var C, var MerDatastarSseStream[HttpPhase.started], mut R
+    ) thin -> Effect[B, MerError[E], R],
+](
+    var cap: C,
+    var stream: MerSseStream[HttpPhase.started, False],
+    mut env: R,
+) -> Effect[B, MerError[E], R]:
+    var ds = MerDatastarSseStream[HttpPhase.started](stream^)
+    return cont(cap^, ds^, env)
+
+
+def _adapt_datastar_body[
+    C: Movable & Deinitable,
+    B: Movable & Deinitable,
+    E: Movable & Deinitable,
+    R: HasAsgiRequest & Deinitable,
+    cont: def(
+        var C, var MerDatastarSseStream[HttpPhase.body_streaming], mut R
+    ) thin -> Effect[B, MerError[E], R],
+](
+    var cap: _DatastarContCap[C],
+    var handle: HttpResponseHandle[HttpPhase.body_streaming, False, True],
+    mut env: R,
+) -> Effect[B, MerError[E], R]:
+    var policy, inner = cap^.into_parts()
+    var ds = MerDatastarSseStream[HttpPhase.body_streaming](
+        MerSseStream[HttpPhase.body_streaming, False].from_handle(
+            handle^, policy
+        )
     )
+    return cont(inner^, ds^, env)
 
 
 def _retire_datastar_done(
-    unused: Int, var done: HttpResponseHandle[HTTP_DONE, False, True]
+    unused: Int,
+    var done: HttpResponseHandle[HttpPhase.complete, False, True],
 ) -> MerResponse:
     _ = unused
     _ = done^
     return MerResponse.already_committed()
 
 
-struct MerDatastarSseStream(Movable, UnsafeAuditedCapture):
-    """Linear Datastar v1 SSE stream composing `mer.http.MerSseStream[False]` + `SsePolicy`
+struct MerDatastarSseStream[phase: Int = HttpPhase.started](
+    Movable,
+    UnsafeAuditedCapture,
+    Deinitable where phase == HttpPhase.complete else (
+        "MerDatastarSseStream is linear and must be finished via finish() or"
+        " abort() before leaving scope"
+    ),
+):
+    """Conditional linear Datastar v1 SSE stream composing `MerSseStream` + `SsePolicy`
     with `effect_html.asgi` zero-copy Datastar patch senders.
     """
 
-    var _stream: MerSseStream[False]
+    var _stream: MerSseStream[Self.phase, False]
 
     @staticmethod
     @inline(.always)
     def audit_capture():
-        MerSseStream[False].audit_capture()
+        MerSseStream[Self.phase, False].audit_capture()
 
-    def __init__(out self, var stream: MerSseStream[False]):
+    def __init__(out self, var stream: MerSseStream[Self.phase, False]):
         self._stream = stream^
 
     @staticmethod
-    def from_sse_stream(var stream: MerSseStream[False]) -> Self:
+    def from_sse_stream(var stream: MerSseStream[Self.phase, False]) -> Self:
         return Self(stream^)
+
+    def abort(deinit self):
+        """Explicitly discard an unfinished Datastar SSE stream on an unrecoverable error path."""
+        self._stream^.abort()
 
     @staticmethod
     def start[
+        C: Movable & Deinitable,
+        B: Movable & Deinitable,
         E: Movable & Deinitable,
         R: HasAsgiRequest & Deinitable,
+        cont: def(
+            var C, var MerDatastarSseStream[HttpPhase.started], mut R
+        ) thin -> Effect[B, MerError[E], R],
     ](
-        var handle: HttpResponseHandle[HTTP_UNSTARTED, False, True],
+        var handle: HttpResponseHandle[HttpPhase.unstarted, False, True],
         construction: EffectConstruction[MerError[E], R],
         policy: SsePolicy,
-    ) -> Effect[Self, MerError[E], R]:
-        """Validate `policy` and commit `200 text/event-stream; charset=utf-8` + `cache-control: no-cache`.
-        """
+        var capture: C,
+    ) -> Effect[B, MerError[E], R]:
+        """Validate `policy` and commit `200 text/event-stream; charset=utf-8` + `cache-control: no-cache`."""
         try:
             _ = policy.to_c()
         except asgi_err:
-            _ = handle^
-            return Effect[Self, MerError[E], R].from_result_once_with_storage(
+            handle^.abort()
+            _ = capture^
+            return Effect[B, MerError[E], R].from_result_once_with_storage(
                 construction,
-                Outcome[Self, MerError[E]].failure(
-                    MerError[E].from_asgi(asgi_err)
-                ),
+                Outcome[B, MerError[E]].failure(MerError[E].from_asgi(asgi_err)),
             )
-        return (
-            MerSseStream[False]
-            .start[MerError[E], R](
-                handle^, construction, _mer_on_asgi[E], policy
-            )
-            .map_with_storage[Int, Self, _adopt_sse_stream](construction, 0)
-        )
+        return MerSseStream[HttpPhase.started, False].start[
+            C,
+            B,
+            MerError[E],
+            R,
+            _adapt_datastar_start[C, B, E, R, cont],
+        ](handle^, construction, _mer_on_asgi[E], policy, capture^)
 
     @staticmethod
     def begin[
+        C: Movable & Deinitable,
+        B: Movable & Deinitable,
         E: Movable & Deinitable,
         R: HasAsgiRequest & Deinitable,
+        cont: def(
+            var C, var MerDatastarSseStream[HttpPhase.started], mut R
+        ) thin -> Effect[B, MerError[E], R],
     ](
         conn: AsgiConnection,
         construction: EffectConstruction[MerError[E], R],
         policy: SsePolicy,
-    ) -> Effect[Self, MerError[E], R]:
-        """Begin a Datastar v1 SSE stream directly from a bound `AsgiConnection`.
-        """
-        return Self.start[E, R](
-            HttpResponseHandle[HTTP_UNSTARTED, False, True].begin(conn),
+        var capture: C,
+    ) -> Effect[B, MerError[E], R]:
+        """Begin a Datastar v1 SSE stream directly from a bound `AsgiConnection`."""
+        return Self.start[C, B, E, R, cont](
+            HttpResponseHandle[HttpPhase.unstarted, False, True].begin(conn),
             construction,
             policy,
+            capture^,
         )
 
     def policy(self) -> SsePolicy:
         return self._stream.policy()
 
-    def into_sse_stream(deinit self) -> MerSseStream[False]:
+    def into_sse_stream(deinit self) -> MerSseStream[Self.phase, False]:
         return self._stream^
 
     def read_cursor(
         self, scope: AsgiScope, alloc: RegionAllocator
     ) raises AsgiError -> Optional[RegionAllocation]:
-        """Read and validate `Last-Event-ID` on `scope` under this stream's `SsePolicy`.
-        """
         return self._stream.read_cursor(scope, alloc)
 
     def read_cursor_string(
         self, scope: AsgiScope, alloc: RegionAllocator
     ) raises AsgiError -> Optional[String]:
-        """Read and validate `Last-Event-ID` on `scope` as a UTF-8 `String`."""
         return self._stream.read_cursor_string(scope, alloc)
 
     def patch_elements[
         Node: HtmlNode,
+        C: Movable & Deinitable,
+        B: Movable & Deinitable,
         E: Movable & Deinitable,
         R: HasAsgiRequest & Deinitable,
+        cont: def(
+            var C, var MerDatastarSseStream[HttpPhase.body_streaming], mut R
+        ) thin -> Effect[B, MerError[E], R],
     ](
         deinit self,
         construction: EffectConstruction[MerError[E], R],
         node: Node,
         selector: StringSpan,
         alloc: RegionAllocator,
+        var capture: C,
         mode: StringSpan = StringSpan(DATASTAR_MODE_OUTER),
         event_id: StringSpan = StringSpan(""),
-    ) -> Effect[Self, MerError[E], R]:
-        """Render and stream a `datastar-patch-elements` chunk bounded by `self.policy().frame_bytes`.
-        """
+    ) -> Effect[B, MerError[E], R] where (
+        Self.phase == HttpPhase.started or Self.phase == HttpPhase.body_streaming
+    ):
+        """Render and stream a `datastar-patch-elements` chunk bounded by `self.policy().frame_bytes`."""
         var stream = self._stream^
         var pol = stream.policy()
         try:
             _ = pol.to_c()
         except asgi_err:
-            _ = stream^
-            return Effect[Self, MerError[E], R].from_result_once_with_storage(
+            stream^.abort()
+            _ = capture^
+            return Effect[B, MerError[E], R].from_result_once_with_storage(
                 construction,
-                Outcome[Self, MerError[E]].failure(
-                    MerError[E].from_asgi(asgi_err)
-                ),
+                Outcome[B, MerError[E]].failure(MerError[E].from_asgi(asgi_err)),
             )
         var handle = stream^.into_handle()
         try:
-            return send_datastar_patch_elements[Node, MerError[E], R](
+            return send_datastar_patch_elements[
+                Node,
+                _DatastarContCap[C],
+                B,
+                MerError[E],
+                R,
+                _adapt_datastar_body[C, B, E, R, cont],
+            ](
                 handle^,
                 construction,
                 _mer_on_asgi[E],
@@ -557,70 +634,85 @@ struct MerDatastarSseStream(Movable, UnsafeAuditedCapture):
                 selector,
                 alloc,
                 pol.frame_bytes,
+                _DatastarContCap[C](pol, capture^),
                 mode,
                 event_id,
-            ).map_with_storage[SsePolicy, Self, _wrap_datastar_stream](
-                construction, pol
             )
         except html_err:
-            return Effect[Self, MerError[E], R].from_result_once_with_storage(
+            return Effect[B, MerError[E], R].from_result_once_with_storage(
                 construction,
-                Outcome[Self, MerError[E]].failure(
+                Outcome[B, MerError[E]].failure(
                     map_html_error_to_mer[E](html_err^)
                 ),
             )
 
     def patch_signals[
+        C: Movable & Deinitable,
+        B: Movable & Deinitable,
         E: Movable & Deinitable,
         R: HasAsgiRequest & Deinitable,
+        cont: def(
+            var C, var MerDatastarSseStream[HttpPhase.body_streaming], mut R
+        ) thin -> Effect[B, MerError[E], R],
     ](
         deinit self,
         construction: EffectConstruction[MerError[E], R],
         signals_json: StringSpan,
         alloc: RegionAllocator,
+        var capture: C,
         only_if_missing: Bool = False,
         event_id: StringSpan = StringSpan(""),
-    ) -> Effect[Self, MerError[E], R]:
-        """Build and stream a `datastar-patch-signals` chunk bounded by `self.policy().frame_bytes`.
-        """
+    ) -> Effect[B, MerError[E], R] where (
+        Self.phase == HttpPhase.started or Self.phase == HttpPhase.body_streaming
+    ):
+        """Build and stream a `datastar-patch-signals` chunk bounded by `self.policy().frame_bytes`."""
         var stream = self._stream^
         var pol = stream.policy()
         try:
             _ = pol.to_c()
         except asgi_err:
-            _ = stream^
-            return Effect[Self, MerError[E], R].from_result_once_with_storage(
+            stream^.abort()
+            _ = capture^
+            return Effect[B, MerError[E], R].from_result_once_with_storage(
                 construction,
-                Outcome[Self, MerError[E]].failure(
-                    MerError[E].from_asgi(asgi_err)
-                ),
+                Outcome[B, MerError[E]].failure(MerError[E].from_asgi(asgi_err)),
             )
         var handle = stream^.into_handle()
         try:
-            return send_datastar_patch_signals[MerError[E], R](
+            return send_datastar_patch_signals[
+                _DatastarContCap[C],
+                B,
+                MerError[E],
+                R,
+                _adapt_datastar_body[C, B, E, R, cont],
+            ](
                 handle^,
                 construction,
                 _mer_on_asgi[E],
                 signals_json,
                 alloc,
                 pol.frame_bytes,
+                _DatastarContCap[C](pol, capture^),
                 only_if_missing,
                 event_id,
-            ).map_with_storage[SsePolicy, Self, _wrap_datastar_stream](
-                construction, pol
             )
         except html_err:
-            return Effect[Self, MerError[E], R].from_result_once_with_storage(
+            return Effect[B, MerError[E], R].from_result_once_with_storage(
                 construction,
-                Outcome[Self, MerError[E]].failure(
+                Outcome[B, MerError[E]].failure(
                     map_html_error_to_mer[E](html_err^)
                 ),
             )
 
     def patch_signals_schema[
         S: JsonWritingCodec,
+        C: Movable & Deinitable,
+        B: Movable & Deinitable,
         E: Movable & Deinitable,
         R: HasAsgiRequest & Deinitable,
+        cont: def(
+            var C, var MerDatastarSseStream[HttpPhase.body_streaming], mut R
+        ) thin -> Effect[B, MerError[E], R],
     ](
         deinit self,
         construction: EffectConstruction[MerError[E], R],
@@ -629,28 +721,32 @@ struct MerDatastarSseStream(Movable, UnsafeAuditedCapture):
         control_memory: PreparedMemory,
         alloc: RegionAllocator,
         writer_policy: JsonWriterPolicy,
+        var capture: C,
         only_if_missing: Bool = False,
         event_id: StringSpan = StringSpan(""),
-    ) -> Effect[Self, MerError[E], R]:
-        """Encode `value` via `effect.schema` and stream it as a `datastar-patch-signals` chunk.
-        """
+    ) -> Effect[B, MerError[E], R] where (
+        Self.phase == HttpPhase.started or Self.phase == HttpPhase.body_streaming
+    ):
+        """Encode `value` via `effect.schema` and stream it as a `datastar-patch-signals` chunk."""
         var signals_json: String
         try:
             signals_json = render_schema_json_string(
                 schema, value, control_memory, writer_policy
             )
         except mer_err:
-            _ = self^
-            return Effect[Self, MerError[E], R].from_result_once_with_storage(
+            self^.abort()
+            _ = capture^
+            return Effect[B, MerError[E], R].from_result_once_with_storage(
                 construction,
-                Outcome[Self, MerError[E]].failure(
+                Outcome[B, MerError[E]].failure(
                     lift_renderer_error[E](mer_err^)
                 ),
             )
-        return self^.patch_signals[E, R](
+        return self^.patch_signals[C, B, E, R, cont](
             construction,
             StringSpan(signals_json),
             alloc,
+            capture^,
             only_if_missing=only_if_missing,
             event_id=event_id,
         )
@@ -662,9 +758,10 @@ struct MerDatastarSseStream(Movable, UnsafeAuditedCapture):
         deinit self,
         construction: EffectConstruction[MerError[E], R],
         var final_frame: AsgiBytes = AsgiBytes.empty(),
-    ) -> Effect[MerResponse, MerError[E], R]:
-        """Close the Datastar SSE stream (`more_body=False`) and return `MerResponse.already_committed()`.
-        """
+    ) -> Effect[MerResponse, MerError[E], R] where (
+        Self.phase == HttpPhase.started or Self.phase == HttpPhase.body_streaming
+    ):
+        """Close the Datastar SSE stream (`more_body=False`) and return `MerResponse.already_committed()`."""
         var handle = self._stream^.into_handle()
         return finish_datastar_sse[MerError[E], R](
             handle^, construction, _mer_on_asgi[E], final_frame^

@@ -47,7 +47,7 @@ from effect import (
 )
 from effect.core.capture import UnsafeAuditedCapture
 from effect.memory.ffi_bridge import export_ffi_region_allocator
-from .config import TracingCapacity, TracingSegmentBudget
+from .config import LogSeverity, SpanStatus, TracingCapacity, TracingSegmentBudget
 from .errors import TracingError
 from .ffi import (
     CTracingAllocatorVTable,
@@ -170,11 +170,10 @@ def _encoded_shared_annotations_bytes(
     var count = annotations.count()
     var total = 0
     for idx in range(count):
-        var maybe_pair = annotations.entry(idx)
-        if not maybe_pair:
+        guard case .some((key_span, val_span)) = annotations.entry(idx) else:
             continue
-        var key_bytes = maybe_pair.value()[0].as_bytes()
-        var val_bytes = maybe_pair.value()[1].as_bytes()
+        var key_bytes = key_span.as_bytes()
+        var val_bytes = val_span.as_bytes()
         var needed = 2 * WORD + len(key_bytes) + len(val_bytes)
         if needed > max_bytes - total:
             raise Defect.library(LibraryDefect.ProviderCapacityFull)
@@ -196,11 +195,10 @@ def _pack_shared_annotations_into(
     var count = annotations.count()
     var offset = 0
     for idx in range(count):
-        var maybe_pair = annotations.entry(idx)
-        if not maybe_pair:
+        guard case .some((key_span, val_span)) = annotations.entry(idx) else:
             continue
-        var key_bytes = maybe_pair.value()[0].as_bytes()
-        var val_bytes = maybe_pair.value()[1].as_bytes()
+        var key_bytes = key_span.as_bytes()
+        var val_bytes = val_span.as_bytes()
         var needed = 2 * WORD + len(key_bytes) + len(val_bytes)
         if needed > max_bytes - offset:
             raise Defect.library(LibraryDefect.ProviderCapacityFull)
@@ -226,11 +224,10 @@ def _encoded_prepared_annotations_bytes(
     var count = context.count()
     var total = 0
     for idx in range(count):
-        var maybe_pair = context.entry(idx)
-        if not maybe_pair:
+        guard case .some((key_span, val_span)) = context.entry(idx) else:
             continue
-        var key_bytes = maybe_pair.value()[0].as_bytes()
-        var val_bytes = maybe_pair.value()[1].as_bytes()
+        var key_bytes = key_span.as_bytes()
+        var val_bytes = val_span.as_bytes()
         var needed = 2 * WORD + len(key_bytes) + len(val_bytes)
         if needed > max_bytes - total:
             raise Defect.library(LibraryDefect.ProviderCapacityFull)
@@ -252,11 +249,10 @@ def _pack_prepared_annotations_into(
     var count = context.count()
     var offset = 0
     for idx in range(count):
-        var maybe_pair = context.entry(idx)
-        if not maybe_pair:
+        guard case .some((key_span, val_span)) = context.entry(idx) else:
             continue
-        var key_bytes = maybe_pair.value()[0].as_bytes()
-        var val_bytes = maybe_pair.value()[1].as_bytes()
+        var key_bytes = key_span.as_bytes()
+        var val_bytes = val_span.as_bytes()
         var needed = 2 * WORD + len(key_bytes) + len(val_bytes)
         if needed > max_bytes - offset:
             raise Defect.library(LibraryDefect.ProviderCapacityFull)
@@ -541,10 +537,9 @@ struct RustTracingAdapter(Tracing, UnsafeAuditedCapture):
         self, source: PreparedTraceContext, mut output: PreparedTraceAnnotations
     ) raises Defect:
         for idx in range(source.count()):
-            var pair = source.entry(idx)
-            if pair:
+            if case .some((key_span, val_span)) = source.entry(idx):
                 try:
-                    output.push(pair.value()[0], pair.value()[1])
+                    output.push(key_span, val_span)
                 except:
                     raise Defect.library(LibraryDefect.ProviderCapacityFull)
 
@@ -674,7 +669,7 @@ struct RustTracingAdapter(Tracing, UnsafeAuditedCapture):
         var status = ffi_tracing_span_finish(
             self._owner.value().ptr,
             raw_id,
-            UInt8(event.outcome.code),
+            SpanStatus.from_span_outcome(event.outcome).to_wire(),
             event.cleanup_failed,
             finished_ns,
         )
@@ -703,10 +698,9 @@ struct PreparedRustTracingAdapter(Tracing, UnsafeAuditedCapture):
         self, source: PreparedTraceContext, mut output: PreparedTraceAnnotations
     ) raises Defect:
         for idx in range(source.count()):
-            var pair = source.entry(idx)
-            if pair:
+            if case .some((key_span, val_span)) = source.entry(idx):
                 try:
-                    output.push(pair.value()[0], pair.value()[1])
+                    output.push(key_span, val_span)
                 except:
                     raise Defect.library(LibraryDefect.ProviderCapacityFull)
 
@@ -780,7 +774,7 @@ struct PreparedRustTracingAdapter(Tracing, UnsafeAuditedCapture):
         var status = ffi_tracing_span_finish(
             self._owner.value().ptr,
             raw_id,
-            UInt8(event.outcome.code),
+            SpanStatus.from_span_outcome(event.outcome).to_wire(),
             event.cleanup_failed,
             finished_ns,
         )
@@ -807,9 +801,8 @@ struct RustLoggingAdapter(Logging, UnsafeAuditedCapture):
     def redact(self, source: SharedAnnotations) raises Defect -> Annotations:
         var out = Annotations()
         for idx in range(source.count()):
-            var pair = source.entry(idx)
-            if pair:
-                out.values[String(pair.value()[0])] = String(pair.value()[1])
+            if case .some((key_span, val_span)) = source.entry(idx):
+                out.values[String(key_span)] = String(val_span)
         return out^
 
     def _emit_with_packed_slice[
@@ -824,7 +817,7 @@ struct RustLoggingAdapter(Logging, UnsafeAuditedCapture):
         var parent_id = _optional_span_id_to_u64(event.context.span)
         var status = ffi_tracing_log_emit(
             self._owner.value().ptr,
-            UInt8(event.level.code),
+            LogSeverity.from_effect_log_level(event.level).to_log_level_wire(),
             msg_slice,
             parent_id,
             ann_slice,
@@ -880,10 +873,9 @@ struct PreparedRustLoggingAdapter(Logging, UnsafeAuditedCapture):
         self, source: PreparedTraceContext, mut output: PreparedTraceAnnotations
     ) raises Defect:
         for idx in range(source.count()):
-            var pair = source.entry(idx)
-            if pair:
+            if case .some((key_span, val_span)) = source.entry(idx):
                 try:
-                    output.push(pair.value()[0], pair.value()[1])
+                    output.push(key_span, val_span)
                 except:
                     raise Defect.library(LibraryDefect.ProviderCapacityFull)
 
@@ -902,7 +894,7 @@ struct PreparedRustLoggingAdapter(Logging, UnsafeAuditedCapture):
         var parent_id = _optional_span_str_to_u64(event.context().span())
         var status = ffi_tracing_log_emit(
             self._owner.value().ptr,
-            UInt8(event.level.code),
+            LogSeverity.from_effect_log_level(event.level).to_log_level_wire(),
             msg_slice,
             parent_id,
             ann_slice,

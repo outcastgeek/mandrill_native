@@ -142,36 +142,36 @@ comptime ASGI_SAMESITE_NONE = UInt8(3)
 
 # C function pointer aliases (pointer-sized, thin C ABI)
 comptime CAsgiAllocFn = def(
-    c_size_t, c_size_t, c_size_t, Pointer[Int32, MutUntrackedOrigin]
-) abi("C") thin -> c_size_t
-comptime CAsgiDeallocFn = def(c_size_t, c_size_t, c_size_t, c_size_t) abi(
-    "C"
-) thin -> None
-comptime CAsgiDropCtxFn = def(c_size_t) abi("C") thin -> None
-comptime CAsgiWakeFn = def(c_size_t) abi("C") thin -> None
+    c_size_t, c_size_t, c_size_t, Pointer[Int32, MutUnsafeUntrackedOrigin]
+) abi(.c) thin -> c_size_t
+comptime CAsgiDeallocFn = def(
+    c_size_t, c_size_t, c_size_t, c_size_t
+) abi(.c) thin -> None
+comptime CAsgiDropCtxFn = def(c_size_t) abi(.c) thin -> None
+comptime CAsgiWakeFn = def(c_size_t) abi(.c) thin -> None
 comptime CAsgiAppStartFn = def(
     c_size_t,
     c_size_t,
     UInt8,
-    Pointer[CAsgiScopeHeaderView, ImmUntrackedOrigin],
+    Pointer[CAsgiScopeHeaderView, ImmUnsafeUntrackedOrigin],
     c_size_t,
     CAsgiWakeFn,
-    Pointer[CAsgiQuickReply, MutUntrackedOrigin],
-    Pointer[c_size_t, MutUntrackedOrigin],
-) abi("C") thin -> Int32
+    Pointer[CAsgiQuickReply, MutUnsafeUntrackedOrigin],
+    Pointer[c_size_t, MutUnsafeUntrackedOrigin],
+) abi(.c) thin -> Int32
 comptime CAsgiAppFastSyncFn = def(
     c_size_t,
     c_size_t,
-    Pointer[CAsgiScopeHeaderView, ImmUntrackedOrigin],
-    Pointer[CAsgiQuickReply, MutUntrackedOrigin],
-) abi("C") thin -> Int32
-comptime CAsgiDriverPollFn = def(c_size_t) abi("C") thin -> Int32
-comptime CAsgiDriverCancelFn = def(c_size_t) abi("C") thin -> None
-comptime CAsgiDriverDestroyFn = def(c_size_t) abi("C") thin -> None
-comptime CAsgiDriverInstallWakerFn = def(c_size_t, c_size_t, CAsgiWakeFn) abi(
-    "C"
-) thin -> None
-comptime CAsgiBlockingJobFn = def(c_size_t) abi("C") thin -> Int32
+    Pointer[CAsgiScopeHeaderView, ImmUnsafeUntrackedOrigin],
+    Pointer[CAsgiQuickReply, MutUnsafeUntrackedOrigin],
+) abi(.c) thin -> Int32
+comptime CAsgiDriverPollFn = def(c_size_t) abi(.c) thin -> Int32
+comptime CAsgiDriverCancelFn = def(c_size_t) abi(.c) thin -> None
+comptime CAsgiDriverDestroyFn = def(c_size_t) abi(.c) thin -> None
+comptime CAsgiDriverInstallWakerFn = def(
+    c_size_t, c_size_t, CAsgiWakeFn
+) abi(.c) thin -> None
+comptime CAsgiBlockingJobFn = def(c_size_t) abi(.c) thin -> Int32
 
 
 @fieldwise_init
@@ -294,6 +294,23 @@ struct CAsgiHostCapacities(Copyable, ImplicitlyCopyable, Movable):
             UInt8(1) if cap.enable_websockets else UInt8(0),
             UInt8(1) if cap.enable_lifespan else UInt8(0),
             UInt8(0),
+        )
+
+
+@fieldwise_init
+struct CAsgiComptimeDemandInput(Copyable, ImplicitlyCopyable, Movable):
+    """Exact 124-byte C-ABI mirror of `mandrill_comptime::AsgiComptimeDemandInput`."""
+
+    var tokio: CAsgiTokioConfig
+    var host: CAsgiHostCapacities
+
+    @staticmethod
+    def from_configs(
+        tokio_cfg: AsgiTokioConfig, host_caps: AsgiHostCapacities
+    ) -> Self:
+        return Self(
+            CAsgiTokioConfig.from_config(tokio_cfg),
+            CAsgiHostCapacities.from_config(host_caps),
         )
 
 
@@ -430,7 +447,7 @@ struct CAsgiExtensionEntry(Copyable, ImplicitlyCopyable, Movable):
         return Self(UInt64(0), CAsgiSlice.empty(), c_size_t(0))
 
 
-def _noop_drop_ctx(ctx: c_size_t) abi("C"):
+def _noop_drop_ctx(ctx: c_size_t) abi(.c):
     pass
 
 
@@ -873,6 +890,12 @@ def assert_c_abi_layouts():
     comptime assert (
         align_of[CAsgiHostCapacities]() == 4
     ), "CAsgiHostCapacities align drift"
+    comptime assert (
+        size_of[CAsgiComptimeDemandInput]() == 124
+    ), "CAsgiComptimeDemandInput size drift"
+    comptime assert (
+        align_of[CAsgiComptimeDemandInput]() == 4
+    ), "CAsgiComptimeDemandInput align drift"
     comptime assert (
         size_of[CAsgiRustDemand]() == 8 * PTR
     ), "CAsgiRustDemand size drift"

@@ -15,25 +15,95 @@ use crate::{Turso, connection::TursoConnection, executor::map_turso_error};
 /// `SQLx`-compatible transaction handle for Turso connections
 pub type TursoTransaction<'c> = sqlx_core::transaction::Transaction<'c, Turso>;
 
+/// Explicit Turso transaction start mode, including native Turso MVCC `BEGIN CONCURRENT`.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash)]
+pub enum TursoTransactionMode {
+    /// Start a deferred transaction (`BEGIN DEFERRED`).
+    #[default]
+    Deferred,
+    /// Start an immediate transaction (`BEGIN IMMEDIATE`).
+    Immediate,
+    /// Start an exclusive transaction (`BEGIN EXCLUSIVE`).
+    Exclusive,
+    /// Start a native Turso MVCC optimistic concurrent transaction (`BEGIN CONCURRENT`).
+    Concurrent,
+}
+
+impl TursoTransactionMode {
+    /// Return the exact SQL `BEGIN` statement for this transaction mode.
+    #[must_use]
+    pub const fn begin_sql(self) -> &'static str {
+        match self {
+            Self::Deferred => "BEGIN DEFERRED",
+            Self::Immediate => "BEGIN IMMEDIATE",
+            Self::Exclusive => "BEGIN EXCLUSIVE",
+            Self::Concurrent => "BEGIN CONCURRENT",
+        }
+    }
+
+    /// Encode this transaction mode as a stable wire discriminant (`0..=3`).
+    #[must_use]
+    pub const fn as_u8(self) -> u8 {
+        match self {
+            Self::Deferred => 0,
+            Self::Immediate => 1,
+            Self::Exclusive => 2,
+            Self::Concurrent => 3,
+        }
+    }
+
+    /// Decode a stable wire discriminant (`0..=3`) into a `TursoTransactionMode`.
+    #[must_use]
+    pub const fn from_u8(raw: u8) -> Option<Self> {
+        match raw {
+            0 => Some(Self::Deferred),
+            1 => Some(Self::Immediate),
+            2 => Some(Self::Exclusive),
+            3 => Some(Self::Concurrent),
+            _ => None,
+        }
+    }
+}
+
 /// `SQLx` transaction manager for Turso connections
 #[derive(Debug)]
 pub struct TursoTransactionManager;
 
 impl TursoTransactionManager {
-    /// Begin an operation-owned transaction through the existing `SQLx` manager.
+    /// Begin an operation-owned root transaction in the explicitly selected `TursoTransactionMode`.
     /// Callers must retain exclusive connection ownership until explicit settlement.
     ///
     /// # Errors
     /// Returns the native begin/pending rollback error or an invalid savepoint statement error.
     pub async fn begin_owned(
         connection: &mut TursoConnection,
-        immediate: bool,
+        mode: TursoTransactionMode,
+    ) -> Result<(), Error> {
+        Self::begin_owned_with_mode(connection, mode).await
+    }
+
+    /// Begin an operation-owned root transaction in the explicitly selected `TursoTransactionMode`
+    /// (including Turso native MVCC `BEGIN CONCURRENT`).
+    ///
+    /// # Errors
+    /// Returns the native begin/pending rollback error or an invalid savepoint statement error.
+    pub async fn begin_owned_with_mode(
+        connection: &mut TursoConnection,
+        mode: TursoTransactionMode,
     ) -> Result<(), Error> {
         <Self as TransactionManager>::begin(
             connection,
-            immediate.then(|| sqlx_core::sql_str::AssertSqlSafe("BEGIN IMMEDIATE").into_sql_str()),
+            Some(sqlx_core::sql_str::AssertSqlSafe(mode.begin_sql()).into_sql_str()),
         )
         .await
+    }
+
+    /// Begin a nested operation-owned savepoint through the `SQLx` transaction manager.
+    ///
+    /// # Errors
+    /// Returns the native savepoint or pending rollback error.
+    pub async fn begin_owned_savepoint(connection: &mut TursoConnection) -> Result<(), Error> {
+        <Self as TransactionManager>::begin(connection, None).await
     }
 
     /// Await commit and publish the existing driver's depth update together.
@@ -150,6 +220,32 @@ mod tests {
             .fetch_one("SELECT COUNT(*) AS count FROM test")
             .await?;
         assert_eq!(row.try_get::<i64, _>("count")?, 1);
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    /// Verify Turso native MVCC `BEGIN CONCURRENT` commits cleanly through `TursoTransactionMode::Concurrent`.
+    async fn supports_turso_mvcc_concurrent_transaction_mode() -> sqlx_core::Result<()> {
+        let mut connection = TursoConnectOptions::new().mvcc(true).connect().await?;
+        (&mut connection)
+            .execute("CREATE TABLE mvcc_items (id INTEGER PRIMARY KEY, label TEXT NOT NULL)")
+            .await?;
+
+        crate::TursoTransactionManager::begin_owned_with_mode(
+            &mut connection,
+            crate::TursoTransactionMode::Concurrent,
+        )
+        .await?;
+        (&mut connection)
+            .execute("INSERT INTO mvcc_items (id, label) VALUES (1, 'espresso')")
+            .await?;
+        crate::TursoTransactionManager::commit_owned(&mut connection).await?;
+
+        let row = (&mut connection)
+            .fetch_one("SELECT label FROM mvcc_items WHERE id = 1")
+            .await?;
+        assert_eq!(row.try_get::<String, _>("label")?, "espresso");
 
         Ok(())
     }

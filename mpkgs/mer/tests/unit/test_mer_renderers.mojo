@@ -2,7 +2,7 @@
 
 Links with ZERO Rust archives (`isPureCoreTest` in `build.zig`):
 - Verifies `ProblemJsonRenderer` trait conformance, `RendererName`, `Value == HttpError`,
-  `default_content_type()`, `HttpError.to_http_problem()`, and `MerConfig` wiring WITHOUT
+  `default_content_type()`, `HttpError.to_http_problem()`, and `Configurator` wiring WITHOUT
   invoking `asgi_bridge_render_problem` FFI.
 - Thoroughly verifies `StringRenderer`, `JsonRenderer` (over a real `EffectJsonSchema`
   `RecordSchemaBuilder` codec with round-trip parse), `HtmlRenderer` (over `effect_html`
@@ -18,7 +18,7 @@ Links with ZERO Rust archives (`isPureCoreTest` in `build.zig`):
 
 from std.builtin.rebind import rebind_var
 from std.collections.string import StringSpan
-from std.testing import assert_equal, assert_false, assert_true
+from std.testing import assert_equal, assert_true
 from effect import (
     CACHE_LINE_ALIGNMENT,
     Defect,
@@ -55,7 +55,6 @@ from effect.schema import (
 from asgi import PROBLEM_JSON_CONTENT_TYPE, SSE_CONTENT_TYPE, SsePolicy
 from effect_html import (
     SHADOW_ROOT_CLOSED,
-    SHADOW_ROOT_OPEN,
     inert_html,
 )
 from effect_server_web import (
@@ -65,11 +64,11 @@ from effect_server_web import (
     parse_json_with_schema,
 )
 from mer.config import (
-    MerConfig,
     has_active_renderer,
     resolve_effective_renderer_name,
     static_str_eq,
 )
+from mer.configurator import Configurator
 from mer.events import (
     BeforeRenderEvent,
     EVENT_BEFORE_RENDER,
@@ -89,7 +88,6 @@ from mer.http import (
 )
 from mer.renderers import (
     DATASTAR_MODE_INNER,
-    DATASTAR_MODE_OUTER,
     DatastarElementsPatch,
     DatastarSignalsPatch,
     DatastarSignalsSseRenderer,
@@ -107,7 +105,6 @@ from mer.renderers import (
     RENDERER_NAME_PROBLEM_JSON,
     RENDERER_NAME_STRING,
     RENDERER_NAME_SUSPENSE,
-    SplitHtmlDocument,
     StringRenderer,
     SuspenseRenderer,
     active_renderer_name,
@@ -119,15 +116,12 @@ from mer.renderers import (
     make_dsd_shadow_slot,
     prepare_split_document,
     render,
-    render_datastar_patch_elements,
-    render_datastar_patch_signals,
     render_datastar_patch_signals_schema,
     render_dsd_shadow_root_chunk,
     render_dsd_slot_chunk,
     render_html_response,
     render_localized_nonced_response,
     render_schema_json,
-    render_schema_json_string,
     render_string_response,
     render_to_response,
     render_to_response_effect,
@@ -162,7 +156,7 @@ struct _TestEnv(HasMemory, Movable, UnsafeAuditedCapture):
         return self.mem
 
 
-struct _TestMerPolicy(FailurePolicy):
+struct _TestMerPolicy(Copyable, FailurePolicy, Movable):
     comptime E = MerError[NoneType]
 
     def __init__(out self):
@@ -281,10 +275,6 @@ struct _CsvRenderer(
         if case .some(ref rname) = maybe_route:
             resp = resp^.set_header(String("X-Seen-Route"), rname.copy())
         return resp^
-
-
-struct _BeforeRenderSubMarker:
-    pass
 
 
 struct _DummyViewMarker:
@@ -611,7 +601,7 @@ def test_json_renderer_effect_schema_and_roundtrip() raises:
 
 
 # ---------------------------------------------------------------------------
-# 3. `ProblemJsonRenderer` Pure Metadata & `MerConfig` Wiring (0 Rust FFI Calls)
+# 3. `ProblemJsonRenderer` Pure Metadata & `Configurator` Wiring (0 Rust FFI Calls)
 # ---------------------------------------------------------------------------
 
 
@@ -645,7 +635,7 @@ def test_problem_json_renderer_metadata_and_wiring() raises:
     assert_true(http_err.has_validation_errors())
 
     comptime ProblemCfg = (
-        MerConfig()
+        Configurator()
         .add_route["orders", "/orders"]()
         .add_view[_DummyViewMarker, route="orders", renderer="problem_json"]()
         .commit()
@@ -724,13 +714,13 @@ def test_html_renderer_xss_and_web_html_context() raises:
     assert_equal(pay_mem.usage().active, 0)
 
     # 3. `build_web_html_context` + `html_builder_for_request` auto-wires nonce, locale, CSRF.
-    var req = MerRequest[_TestEnv].dummy(
+    var req = MerRequest.dummy(
         String("GET"), String("/dashboard"), ctrl_mem, pay_alloc
     )
     req.set_dummy_nonce(String("nonce-abc123"))
     req.locale_name = String("fr-CA")
 
-    var subs = MerSubscriberRegistry[_TestEnv]()
+    var subs = MerSubscriberRegistry()
     subs.add_before_render(_inject_html_csrf_global)
     var ev = MerRenderContext.from_request(
         req, String("html"), 2048
@@ -1228,12 +1218,12 @@ def test_datastar_sse_renderer_framing_and_policy() raises:
 
 def test_before_render_override_renderer_draft_merge_and_custom_csv() raises:
     comptime CsvCfg = (
-        MerConfig()
+        Configurator()
         .add_renderer["csv", _CsvRenderer]()
         .override_renderer["string", "csv"]()
         .add_route["report", "/report"]()
         .add_view[_DummyViewMarker, route="report", renderer="csv"]()
-        .add_subscriber[EVENT_BEFORE_RENDER, _BeforeRenderSubMarker]()
+        .add_subscriber[EVENT_BEFORE_RENDER, _inject_csv_globals]()
         .commit()
     )
     comptime assert has_active_renderer[type_of(CsvCfg).ActionsType, "csv"]()
@@ -1256,7 +1246,7 @@ def test_before_render_override_renderer_draft_merge_and_custom_csv() raises:
     var pay_mem = pay_reg.select(RegionKey[_PaySeg]()).try_clone()
     var pay_alloc = RegionAllocator(pay_mem)
 
-    var req = MerRequest[_TestEnv].dummy(
+    var req = MerRequest.dummy(
         String("GET"), String("/report"), ctrl_mem, pay_alloc
     )
     req.set_matched_route(UInt32(1), String("report"))
@@ -1299,7 +1289,7 @@ def test_before_render_override_renderer_draft_merge_and_custom_csv() raises:
     req.response.set_etag(String('"v1"'))
     req.response.set_vary(String("Accept"))
 
-    var subs = MerSubscriberRegistry[_TestEnv]()
+    var subs = MerSubscriberRegistry()
     subs.add_before_render(_inject_csv_globals)
 
     var row = _CsvRow(String("latte"), String("4"), String("ok"))
@@ -1318,9 +1308,18 @@ def test_before_render_override_renderer_draft_merge_and_custom_csv() raises:
     assert_equal(resp.status_code, UInt16(201))
     assert_equal(resp.content_type, "text/csv; charset=utf-8")
     assert_equal(_response_bytes_str(resp), "REPORT;latte;4;ok")
-    assert_equal(resp.header(StaticString("X-Seen-Renderer")).value(), "csv")
-    assert_equal(resp.header(StaticString("X-Seen-Route")).value(), "report")
-    assert_equal(resp.header(StaticString("X-Request-Id")).value(), "req-99")
+    if case .some(seen_rend) = resp.header(StaticString("X-Seen-Renderer")):
+        assert_equal(seen_rend, "csv")
+    else:
+        assert_true(False)
+    if case .some(seen_route) = resp.header(StaticString("X-Seen-Route")):
+        assert_equal(seen_route, "report")
+    else:
+        assert_true(False)
+    if case .some(req_id) = resp.header(StaticString("X-Request-Id")):
+        assert_equal(req_id, "req-99")
+    else:
+        assert_true(False)
     assert_equal(len(resp.cookies), 1)
     assert_equal(resp.cookies[0].name(), "sid")
     assert_equal(resp.cache_control, "private, max-age=60")
@@ -1339,20 +1338,50 @@ def test_before_render_override_renderer_draft_merge_and_custom_csv() raises:
         512,
         context_kind=String("ReportResource"),
     )
-    assert_equal(
-        ov_resp.header(StaticString("X-Seen-Renderer")).value(), "csv_override"
-    )
+    if case .some(ov_rend) = ov_resp.header(StaticString("X-Seen-Renderer")):
+        assert_equal(ov_rend, "csv_override")
+    else:
+        assert_true(False)
     _ = ov_resp^
     req.set_override_renderer(String(""))
     assert_equal(pay_mem.usage().active, 0)
 
-    # 5. Config-aware `render_to_response_for_config` fires configured `BeforeRender` subscriber.
+    # 5. Config-aware `render_to_response_for_config` fires configured `BeforeRender` subscriber
+    #    both via runtime `subs` and directly via comptime `Configurator.add_subscriber`.
     var cfg_resp = render_to_response_for_config[type_of(CsvCfg), "string"](
         csv_renderer, row, req, subs, 512, context_kind=String("ReportResource")
     )
     assert_equal(_response_bytes_str(cfg_resp), "REPORT;latte;4;ok")
     assert_equal(cfg_resp.status_code, UInt16(201))
     _ = cfg_resp^
+    assert_equal(pay_mem.usage().active, 0)
+
+    var empty_subs = MerSubscriberRegistry()
+    var comptime_cfg_resp = render_to_response_for_config[
+        type_of(CsvCfg), "string"
+    ](
+        csv_renderer,
+        row,
+        req,
+        empty_subs,
+        512,
+        context_kind=String("ReportResource"),
+    )
+    assert_equal(_response_bytes_str(comptime_cfg_resp), "REPORT;latte;4;ok")
+    assert_equal(comptime_cfg_resp.status_code, UInt16(201))
+    if case .some(ct_rend) = comptime_cfg_resp.header(
+        StaticString("X-Seen-Renderer")
+    ):
+        assert_equal(ct_rend, "csv")
+    else:
+        assert_true(False)
+    if case .some(ct_route) = comptime_cfg_resp.header(
+        StaticString("X-Seen-Route")
+    ):
+        assert_equal(ct_route, "report")
+    else:
+        assert_true(False)
+    _ = comptime_cfg_resp^
     assert_equal(pay_mem.usage().active, 0)
 
     # 6. `render_to_response_effect` runs cleanly inside consumer `R` memory with 0 leaks.
@@ -1370,9 +1399,10 @@ def test_before_render_override_renderer_draft_merge_and_custom_csv() raises:
     var eff_resp = outcome^.take()
     assert_equal(eff_resp.status_code, UInt16(201))
     assert_equal(_response_bytes_str(eff_resp), "REPORT;latte;4;ok")
-    assert_equal(
-        eff_resp.header(StaticString("X-Request-Id")).value(), "req-99"
-    )
+    if case .some(eff_req_id) = eff_resp.header(StaticString("X-Request-Id")):
+        assert_equal(eff_req_id, "req-99")
+    else:
+        assert_true(False)
     _ = eff_resp^
     _ = eff^
     _ = env^

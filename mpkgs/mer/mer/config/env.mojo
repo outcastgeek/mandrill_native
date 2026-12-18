@@ -10,6 +10,8 @@ thread-locals and zero bytes allocated for disabled extensions:
 
 from std.builtin.rebind import rebind_var
 from effect import (
+    Effect,
+    EffectConstruction,
     HasCancellation,
     HasClock,
     HasLogger,
@@ -25,11 +27,13 @@ from effect import (
     RegionAllocator,
     RunCancellation,
     SharedSlot,
+    SlotLease,
     Tracer,
 )
 from effect.core.capture import UnsafeAuditedCapture, require_owned_capture
 from asgi import (
     AsgiConnection,
+    AsgiRouteTable,
     AsgiTokioRuntime,
     HasAsgiHostMemory,
     HasAsgiPayloadMemory,
@@ -90,6 +94,138 @@ from .extensions import (
     MER_EXT_WEB_SECURITY,
     validate_extension_dependencies,
 )
+from .db_session import MerDbSession
+from .request_state import (
+    MerRequestState,
+    MerStateFinishedCallback,
+    MerStateFinishedCallbackWithServices,
+    MerStatePureFinishedCallback,
+    MerStatePureResponseCallback,
+    MerStateResponseCallback,
+    MerStateResponseCallbackWithServices,
+)
+from ..http.errors import MerError
+from ..http.request import MerRequest
+from ..http.response import MerResponse, _mer_on_memory
+
+
+# ---------------------------------------------------------------------------
+# 0. Structural Per-Request Environment Trait (`HasMerRequest`)
+# ---------------------------------------------------------------------------
+
+
+trait HasMerRequest(HasMemory):
+    """Capability trait implemented by every `MerEnv` carrying live per-request Pyramid state."""
+
+    comptime ServicesType: Movable & Deinitable
+
+    def has_request_state(self) -> Bool:
+        ...
+
+    def mer_request(ref self) -> ref[self] MerRequest:
+        ...
+
+    def mer_request_state(
+        ref self,
+    ) -> ref[self] MerRequestState:
+        ...
+
+    def services_ref(ref self) -> ref[self] Self.ServicesType:
+        ...
+
+    def control_memory(ref self) -> ref[self] PreparedMemory:
+        ...
+
+    def asgi_cleanup_memory(ref self) -> ref[self] PreparedMemory:
+        ...
+
+    def asgi_payload_allocator(ref self) -> ref[self] RegionAllocator:
+        ...
+
+    def max_render_bytes(self) -> Int:
+        ...
+
+    def max_problem_bytes(self) -> Int:
+        ...
+
+    def attach_request(
+        mut self, var request: MerRequest, subrequest_depth: Int = 0
+    ) raises MemoryError -> Optional[
+        SlotLease[MerRequestState]
+    ]:
+        ...
+
+    def attach_request_state(
+        mut self,
+        var lease: Optional[SlotLease[MerRequestState]],
+    ) -> Optional[SlotLease[MerRequestState]]:
+        ...
+
+    def detach_request_state(
+        mut self,
+    ) -> Optional[SlotLease[MerRequestState]]:
+        ...
+
+    def push_subrequest(
+        mut self, var request: MerRequest
+    ) raises MemoryError:
+        ...
+
+    def pop_subrequest(mut self):
+        ...
+
+    def finish_active_request(mut self):
+        ...
+
+    def add_response_callback(mut self, cb: MerStateResponseCallback):
+        ...
+
+    def add_finished_callback(mut self, cb: MerStateFinishedCallback):
+        ...
+
+    def drain_response_callbacks(mut self, mut resp: MerResponse):
+        ...
+
+
+def env_effect_construction[
+    E: Movable & Deinitable, R: HasMemory & Deinitable
+](env: R) raises MemoryError -> EffectConstruction[MerError[E], R]:
+    """Build an `EffectConstruction[MerError[E], R]` from any `HasMemory` environment."""
+    return EffectConstruction[MerError[E], R](
+        env.memory().try_clone(), _mer_on_memory[E]
+    )
+
+
+def env_succeed[
+    A: Movable & Deinitable,
+    E: Movable & Deinitable,
+    R: HasMemory & Deinitable,
+](env: R, var value: A) -> Effect[A, MerError[E], R]:
+    """Lift `value` into a succeeding `Effect[A, MerError[E], R]` using `env.memory()`."""
+    var mem: PreparedMemory
+    try:
+        mem = env.memory().try_clone()
+    except mem_err:
+        _ = value^
+        return Effect[A, MerError[E], R].refused(mem_err^, _mer_on_memory[E])
+    return Effect[A, MerError[E], R].succeed_once[_mer_on_memory[E]](
+        value^, mem
+    )
+
+
+def env_fail[
+    A: Movable & Deinitable,
+    E: Movable & Deinitable,
+    R: HasMemory & Deinitable,
+](env: R, var error: MerError[E]) -> Effect[A, MerError[E], R]:
+    """Lift `error` into a failing `Effect[A, MerError[E], R]` using `env.memory()`."""
+    var mem: PreparedMemory
+    try:
+        mem = env.memory().try_clone()
+    except mem_err:
+        _ = error^
+        return Effect[A, MerError[E], R].refused(mem_err^, _mer_on_memory[E])
+    return Effect[A, MerError[E], R].fail_once[_mer_on_memory[E]](error^, mem)
 
 
 # ---------------------------------------------------------------------------
@@ -256,6 +392,8 @@ struct MerServices[
     # Runtime render & RFC 9457 problem response bounds resolved from `MerResolvedPlan`
     var max_render_bytes: Int
     var max_problem_bytes: Int
+    # Optional startup-built ASGI route table shared across all requests (0 per-request rebuild)
+    var route_table: Optional[AsgiRouteTable]
 
     @staticmethod
     @inline(.always)
@@ -297,6 +435,7 @@ struct MerServices[
         var app_state: Self.AppState,
         max_render_bytes: Int = 0,
         max_problem_bytes: Int = 0,
+        var route_table: Optional[AsgiRouteTable] = None,
     ):
         validate_extension_dependencies[Self.Extensions]()
         require_owned_capture[Self.AppState]()
@@ -336,6 +475,7 @@ struct MerServices[
         self.app_state = app_state^
         self.max_render_bytes = max_render_bytes
         self.max_problem_bytes = max_problem_bytes
+        self.route_table = route_table^
 
     @staticmethod
     def core(
@@ -414,6 +554,7 @@ struct MerEnv[
     HasLogger where (Extensions & MER_EXT_OTEL) != 0,
     HasMAXTaskProvider where (Extensions & MER_EXT_MAX_TASKS) != 0,
     HasMemory,
+    HasMerRequest,
     HasMetricRecorder where (Extensions & MER_EXT_OTEL) != 0,
     HasOtel where (Extensions & MER_EXT_OTEL) != 0,
     HasOtelMemory where (Extensions & MER_EXT_OTEL) != 0,
@@ -452,6 +593,8 @@ struct MerEnv[
     var services: Self.SharedServices
     var cancel: RunCancellation
     var conn: Optional[AsgiConnection]
+    var _request: Optional[SlotLease[MerRequestState]]
+    var _parent_requests: List[SlotLease[MerRequestState]]
 
     @staticmethod
     @inline(.always)
@@ -463,6 +606,9 @@ struct MerEnv[
         var services: Self.SharedServices,
         var cancel: RunCancellation,
         conn: Optional[AsgiConnection] = None,
+        var request_state: Optional[
+            SlotLease[MerRequestState]
+        ] = None,
     ):
         validate_extension_dependencies[Self.Extensions]()
         require_owned_capture[Self.AppState]()
@@ -472,6 +618,10 @@ struct MerEnv[
         self.services = services^
         self.cancel = cancel^
         self.conn = conn
+        self._request = request_state^
+        self._parent_requests = List[
+            SlotLease[MerRequestState]
+        ]()
 
     @staticmethod
     def share_services(
@@ -525,8 +675,11 @@ struct MerEnv[
         return self.conn
 
     def task_environment(self) raises MemoryError -> Self:
+        """Clone shared host services for a forked child fiber (`_request` stays `None` so
+        child fibers NEVER alias mutable per-request state or `MerDbSession`).
+        """
         return Self(
-            self.services.try_clone(), self.cancel.try_clone(), self.conn
+            self.services.try_clone(), self.cancel.try_clone(), self.conn, None
         )
 
     def snapshot_host_services(self) raises MemoryError -> Self.SharedServices:
@@ -538,7 +691,186 @@ struct MerEnv[
         var connection: AsgiConnection,
         var cancel: RunCancellation,
     ) raises MemoryError -> Self:
-        return Self(services.try_clone(), cancel^, connection)
+        return Self(services.try_clone(), cancel^, connection, None)
+
+    # -----------------------------------------------------------------------
+    # Per-Request Linear `MerRequestState` Attachment & Access (`HasMerRequest`)
+    # -----------------------------------------------------------------------
+
+    def attach_request(
+        mut self, var request: MerRequest, subrequest_depth: Int = 0
+    ) raises MemoryError -> Optional[
+        SlotLease[MerRequestState]
+    ]:
+        """Lease a `MerRequestState` slot from `control_mem`, bind it on `self`, and return any
+        previous lease (supporting nested `invoke_subrequest` cleanly).
+        """
+        var reserved = self.control_memory().reserve[
+            MerRequestState
+        ]()
+        var leased = reserved^.initialize(
+            MerRequestState(request^, subrequest_depth)
+        )
+        var prev = self._request^
+        self._request = Optional(leased^)
+        return prev^
+
+    def attach_request_state(
+        mut self,
+        var lease: Optional[SlotLease[MerRequestState]],
+    ) -> Optional[SlotLease[MerRequestState]]:
+        """Swap a leased `MerRequestState` into `self` and return the prior lease."""
+        var prev = self._request^
+        self._request = lease^
+        return prev^
+
+    def detach_request_state(
+        mut self,
+    ) -> Optional[SlotLease[MerRequestState]]:
+        """Take ownership of the leased `MerRequestState` out of `self`."""
+        var prev = self._request^
+        self._request = None
+        return prev^
+
+    def push_subrequest(mut self, var request: MerRequest) raises MemoryError:
+        """Push the active request onto the LIFO subrequest stack and bind `request` in `control_mem`."""
+        var next_depth = 1
+        if case .some(ref cur) = self._request:
+            next_depth = cur.value().subrequest_depth + 1
+        var reserved = self.control_memory().reserve[
+            MerRequestState
+        ]()
+        var leased = reserved^.initialize(
+            MerRequestState(request^, next_depth)
+        )
+        var prev = self._request^
+        self._request = Optional(leased^)
+        if prev:
+            self._parent_requests.append(prev.take())
+
+    def pop_subrequest(mut self):
+        """Drain finished callbacks on the active subrequest, release its slot, and restore parent."""
+        if self._request:
+            self._request.value().value().drain_finished_callbacks(
+                self.services.value()
+            )
+            var dropped = self._request^
+            self._request = None
+            _ = dropped^
+        if len(self._parent_requests) > 0:
+            self._request = Optional(self._parent_requests.pop())
+
+    def finish_active_request(mut self):
+        """Unconditionally drain finished callbacks on the active request and release its `SlotLease`."""
+        if self._request:
+            self._request.value().value().drain_finished_callbacks(
+                self.services.value()
+            )
+            var dropped = self._request^
+            self._request = None
+            _ = dropped^
+
+    def has_request_state(self) -> Bool:
+        return Bool(self._request)
+
+    def mer_request_state(
+        ref self,
+    ) -> ref[self] MerRequestState:
+        """Borrow the active `MerRequestState` (mutable when `mut self`)."""
+        return _rebind[origin_of(self)](self._request.value().value())
+
+    def mer_request(ref self) -> ref[self] MerRequest:
+        """Borrow the active `MerRequest` (mutable when `mut self`)."""
+        return _rebind[origin_of(self)](self._request.value().value().request)
+
+    def services_ref(ref self) -> ref[self] Self.ServicesType:
+        """Borrow the shared host-lifetime `MerServices` bag."""
+        return _rebind[origin_of(self)](self.services.value())
+
+    def max_render_bytes(self) -> Int:
+        """Return the resolved maximum rendered response size bound."""
+        return self.services.value().max_render_bytes
+
+    def max_problem_bytes(self) -> Int:
+        """Return the resolved maximum RFC 9457 error response size bound."""
+        return self.services.value().max_problem_bytes
+
+    def has_route_table(self) -> Bool:
+        """Return True iff a startup-built `AsgiRouteTable` is installed on `MerServices`."""
+        return Bool(self.services.value().route_table)
+
+    def route_table(ref self) -> ref[self] AsgiRouteTable:
+        """Borrow the startup-built `AsgiRouteTable` from `MerServices`."""
+        return _rebind[origin_of(self)](self.services.value().route_table.value())
+
+    def add_response_callback(mut self, cb: MerStateResponseCallback):
+        """Register a FIFO Pyramid response callback on the active request."""
+        if self._request:
+            self._request.value().value().add_response_callback(cb)
+
+    def add_response_callback_with_services[
+        cb: MerStateResponseCallbackWithServices[Self.ServicesType],
+    ](mut self):
+        """Register a FIFO Pyramid response callback with `ref Services` access."""
+        if self._request:
+            self._request.value().value().add_response_callback_with_services[
+                Self.ServicesType, cb
+            ]()
+
+    def add_pure_response_callback(mut self, cb: MerStatePureResponseCallback):
+        """Register a FIFO pure response callback on the active request."""
+        if self._request:
+            self._request.value().value().add_pure_response_callback(cb)
+
+    def add_finished_callback(mut self, cb: MerStateFinishedCallback):
+        """Register an unconditional FIFO Pyramid finished callback on the active request."""
+        if self._request:
+            self._request.value().value().add_finished_callback(cb)
+
+    def add_finished_callback_with_services[
+        cb: MerStateFinishedCallbackWithServices[Self.ServicesType],
+    ](mut self):
+        """Register an unconditional FIFO Pyramid finished callback with `ref Services` access."""
+        if self._request:
+            self._request.value().value().add_finished_callback_with_services[
+                Self.ServicesType, cb
+            ]()
+
+    def add_pure_finished_callback(mut self, cb: MerStatePureFinishedCallback):
+        """Register an unconditional FIFO nullary finished callback on the active request."""
+        if self._request:
+            self._request.value().value().add_pure_finished_callback(cb)
+
+    def drain_response_callbacks(mut self, mut resp: MerResponse):
+        """Drain registered FIFO response callbacks using disjoint request/service fields."""
+        if self._request:
+            self._request.value().value().drain_response_callbacks(
+                resp, self.services.value()
+            )
+
+    # -----------------------------------------------------------------------
+    # Ergonomic `Effect[A, MerError[E], Self]` Construction Helpers
+    # -----------------------------------------------------------------------
+
+    def effect_construction[
+        E: Movable & Deinitable = NoneType
+    ](self) raises MemoryError -> EffectConstruction[MerError[E], Self]:
+        """Clone driver `PreparedMemory` into a ready `EffectConstruction[MerError[E], Self]`."""
+        return EffectConstruction[MerError[E], Self](
+            self.memory().try_clone(), _mer_on_memory[E]
+        )
+
+    def succeed[
+        A: Movable & Deinitable, E: Movable & Deinitable = NoneType
+    ](self, var value: A) -> Effect[A, MerError[E], Self]:
+        """Lift `value` into a pure succeeding `Effect[A, MerError[E], Self]`."""
+        return env_succeed[A, E, Self](self, value^)
+
+    def fail[
+        A: Movable & Deinitable, E: Movable & Deinitable = NoneType
+    ](self, var error: MerError[E]) -> Effect[A, MerError[E], Self]:
+        """Lift `error` into a typed failing `Effect[A, MerError[E], Self]`."""
+        return env_fail[A, E, Self](self, error^)
 
     # -----------------------------------------------------------------------
     # Conditional Tracing Capability (`MER_EXT_TRACING`)
@@ -647,6 +979,49 @@ struct MerEnv[
         return _rebind_typed_ref[SqlClient, origin_of(self)](
             self.services.value().sql_client
         )
+
+    def sql(
+        ref self,
+    ) -> ref[self] SqlClient where (Self.Extensions & MER_EXT_SQL) != 0:
+        """Ergonomic alias for `sql_client()` (comptime-gated on `MER_EXT_SQL`)."""
+        return _rebind_typed_ref[SqlClient, origin_of(self)](
+            self.services.value().sql_client
+        )
+
+    def has_dbsession(self) -> Bool where (Self.Extensions & MER_EXT_SQL) != 0:
+        """Return True iff `mer_tm` has bound an active `MerDbSession` on this request."""
+        if case .some(ref lease) = self._request:
+            return lease.value().has_db_session()
+        return False
+
+    def dbsession(
+        ref self,
+    ) raises MerError[NoneType] -> ref[self] MerDbSession where (
+        Self.Extensions & MER_EXT_SQL
+    ) != 0:
+        """Borrow the active Pyramid `MerDbSession` bound by `mer_tm` (comptime-gated on `MER_EXT_SQL`).
+
+        Fails compilation when `MER_EXT_SQL` is not enabled on the `Configurator` (Negative Proof #61).
+        """
+        guard case .some(ref lease) = self._request else:
+            raise MerError[NoneType].config(
+                String("MerEnv.dbsession() called without an active request")
+            )
+        guard case .some(ref sess) = lease.value().db_session else:
+            raise MerError[NoneType].config(
+                String(
+                    "MerEnv.dbsession() called without an active mer_tm"
+                    " transaction; include mer_tm() in your Configurator"
+                )
+            )
+        return _rebind[origin_of(self)](sess)
+
+    def doom_dbsession(
+        mut self,
+    ) where (Self.Extensions & MER_EXT_SQL) != 0:
+        """Mark the current `mer_tm` transaction doomed (mirrors `transaction.doom()`)."""
+        if self._request:
+            self._request.value().value().doom_db_session()
 
     def sql_tokio_runtime(
         ref self,

@@ -71,7 +71,7 @@ def _copy_bytes(
     var count = len(source)
     var buffer = memory.allocate_bytes(count, alignment=1)
     if count > 0:
-        var dest = Pointer[UInt8, MutUntrackedOrigin](
+        var dest = Pointer[UInt8, MutUnsafeUntrackedOrigin](
             unsafe_from_address=buffer.address()
         )
         unsafe_memcpy(dest=dest, src=source.unsafe_ptr(), count=count)
@@ -499,7 +499,7 @@ def _encoded_key_size[
 
 
 def _write_word_ptr(
-    dest: Pointer[UInt8, MutUntrackedOrigin], mut cursor: Int, value: UInt64
+    dest: Pointer[UInt8, MutUnsafeUntrackedOrigin], mut cursor: Int, value: UInt64
 ):
     for offset in range(8):
         dest[unsafe_offset=cursor + offset] = UInt8(
@@ -511,7 +511,7 @@ def _write_word_ptr(
 def _write_key_to_ptr[
     D: KeyDomain, Parts: KeyParts
 ](
-    dest: Pointer[UInt8, MutUntrackedOrigin],
+    dest: Pointer[UInt8, MutUnsafeUntrackedOrigin],
     namespace: KeyNamespace[D],
     parts: Parts,
     count: Int,
@@ -604,7 +604,7 @@ def encode_key[
     try:
         var record = memory.reserve[BufferLease]()
         var bytes = memory.allocate_bytes(length, alignment=1)
-        var dest = Pointer[UInt8, MutUntrackedOrigin](
+        var dest = Pointer[UInt8, MutUnsafeUntrackedOrigin](
             unsafe_from_address=bytes.address()
         )
         _write_key_to_ptr(dest, namespace, parts, count)
@@ -952,7 +952,7 @@ struct KeySegment(KeyParts, Movable, UnsafeAuditedCapture):
         # Encoder supplies only validated in-range offsets; retain the owner
         # across this immutable raw read without allocating an intermediate.
         ref owner = self.payload.value().value()
-        var pointer = Pointer[UInt8, ImmUntrackedOrigin](
+        var pointer = Pointer[UInt8, ImmUnsafeUntrackedOrigin](
             unsafe_from_address=owner.address()
         )
         var byte = pointer[unsafe_offset=offset]

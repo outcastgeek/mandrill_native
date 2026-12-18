@@ -155,6 +155,83 @@ impl<B: NativeBackend + identity_rs::identity::store::BrowserContextStore> Brows
         )
     }
 }
+/// Native `RoleClaimsPrincipalSource` adapter loading persisted `effect_identity_role_claims`
+/// from any backend implementing `RoleStore + RoleClaimStore`.
+pub struct BackendRoleClaimsSource<'a, B> {
+    /// Scoped identity backend retaining role and role-claim persistence.
+    backend: &'a B,
+}
+impl<'a, B> BackendRoleClaimsSource<'a, B> {
+    /// Borrow an invocation-scoped backend to supply role claims during principal construction.
+    #[must_use]
+    pub const fn new(backend: &'a B) -> Self {
+        Self { backend }
+    }
+}
+impl<B> identity_rs::identity::principal::RoleClaimsPrincipalSource
+    for BackendRoleClaimsSource<'_, B>
+where
+    B: identity_rs::identity::store::RoleStore
+        + identity_rs::identity::store::RoleClaimStore
+        + Send
+        + Sync,
+{
+    /// Normalize `role_name`, resolve its stable role record, and load all attached role claims.
+    async fn get_claims_for_role_name(
+        &self,
+        role_name: &str,
+    ) -> Result<Vec<identity_rs::identity::models::IdentityClaim>, IdentityResult> {
+        use identity_rs::identity::{
+            error::DefaultIdentityErrorDescriber,
+            models::NormalizedUserName,
+            normalization::{LookupNormalizer, UpperInvariantLookupNormalizer},
+        };
+        let Some(raw_normalized) =
+            UpperInvariantLookupNormalizer::new().normalize_name(Some(role_name))
+        else {
+            return Ok(Vec::new());
+        };
+        let Ok(normalized) = NormalizedUserName::parse(raw_normalized) else {
+            return Ok(Vec::new());
+        };
+        let Some(role) = self
+            .backend
+            .find_role_by_normalized_name(&normalized)
+            .await
+            .map_err(|_| {
+                IdentityResult::failed(vec![DefaultIdentityErrorDescriber::default_error()])
+            })?
+        else {
+            return Ok(Vec::new());
+        };
+        self.backend.get_role_claims(&role.id()).await.map_err(|_| {
+            IdentityResult::failed(vec![DefaultIdentityErrorDescriber::default_error()])
+        })
+    }
+}
+/// Internal `RoleClaimsPrincipalSource` bridge over any `NativeBackend` (delegating to
+/// `BackendRoleClaimsSource` for `SqlxIdentityStore`).
+pub(crate) struct NativeBackendRoleClaimsSource<'a, B> {
+    /// Scoped native backend supplying role claims when supported.
+    backend: &'a B,
+}
+impl<'a, B> NativeBackendRoleClaimsSource<'a, B> {
+    /// Borrow an invocation-scoped native backend for principal construction.
+    pub(crate) const fn new(backend: &'a B) -> Self {
+        Self { backend }
+    }
+}
+impl<B: NativeBackend> identity_rs::identity::principal::RoleClaimsPrincipalSource
+    for NativeBackendRoleClaimsSource<'_, B>
+{
+    /// Delegate role-claim lookup to the selected native backend implementation.
+    async fn get_claims_for_role_name(
+        &self,
+        role_name: &str,
+    ) -> Result<Vec<identity_rs::identity::models::IdentityClaim>, IdentityResult> {
+        self.backend.role_claims_for_name(role_name).await
+    }
+}
 /// Selected native principal generation over the invocation's actual account service.
 pub trait PrincipalComponents<U: Send + Sync>: Send + Sync {
     /// Use native sources/algorithms; a public caller cannot turn the result into proof.
@@ -166,6 +243,22 @@ pub trait PrincipalComponents<U: Send + Sync>: Send + Sync {
         Output = Result<identity_rs::identity::principal::ClaimsPrincipal, IdentityResult>,
     > + Send
     + 'a;
+    /// Build a claims principal incorporating both user claims/roles and role-attached claims.
+    fn create_with_roles<'a, R>(
+        &'a self,
+        users: &'a U,
+        roles: &'a R,
+        user: &'a IdentityUser,
+    ) -> impl std::future::Future<
+        Output = Result<identity_rs::identity::principal::ClaimsPrincipal, IdentityResult>,
+    > + Send
+    + 'a
+    where
+        R: identity_rs::identity::principal::RoleClaimsPrincipalSource + 'a,
+    {
+        let _ = roles;
+        self.create(users, user)
+    }
     /// Exact native claim mapping retained by issuance and authentication.
     fn claims_options(&self) -> &identity_rs::identity::principal::ClaimsIdentityOptions;
 }
@@ -193,6 +286,31 @@ impl<U: identity_rs::identity::principal::UserClaimsPrincipalSource<IdentityUser
         use identity_rs::identity::principal::UserClaimsPrincipalFactory;
         let factory =
             identity_rs::identity::principal::DefaultUserClaimsPrincipalFactory::new(users);
+        if is_default_claims_options(&self.options) {
+            factory.create(user).await
+        } else {
+            factory
+                .with_options(self.options.clone())
+                .create(user)
+                .await
+        }
+    }
+    /// Build a claims principal including all role-attached claims via
+    /// `DefaultUserClaimsPrincipalFactoryWithRoles`.
+    async fn create_with_roles<'a, R>(
+        &'a self,
+        users: &'a U,
+        roles: &'a R,
+        user: &'a IdentityUser,
+    ) -> Result<identity_rs::identity::principal::ClaimsPrincipal, IdentityResult>
+    where
+        R: identity_rs::identity::principal::RoleClaimsPrincipalSource + 'a,
+    {
+        use identity_rs::identity::principal::UserClaimsPrincipalFactory;
+        let factory =
+            identity_rs::identity::principal::DefaultUserClaimsPrincipalFactoryWithRoles::new(
+                users, roles,
+            );
         if is_default_claims_options(&self.options) {
             factory.create(user).await
         } else {

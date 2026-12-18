@@ -125,7 +125,7 @@ struct Key[
 
     def take_load(self) -> Optional[Effect[Self.A, Self.E, WeakEnvironment]]:
         """Transfer the one cold recipe; competing consumers receive None."""
-        var pointer = Pointer[Self, MutUntrackedOrigin](
+        var pointer = Pointer[Self, MutUnsafeUntrackedOrigin](
             unsafe_from_address=Int(Pointer(to=self))
         )
         var result: Optional[Effect[Self.A, Self.E, WeakEnvironment]] = None

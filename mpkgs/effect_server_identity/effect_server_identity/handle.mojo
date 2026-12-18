@@ -26,6 +26,9 @@ from effect import (
 from effect.core.capture import UnsafeAuditedCapture
 from effect_sql import SharedTokioRuntime
 from .config import (
+    AdminPolicyMap,
+    AuthRequirement,
+    BootstrapPlan,
     CAP_ADMIN,
     CAP_CONSENT,
     CAP_CONTACT,
@@ -51,7 +54,12 @@ from .config import (
 )
 from .errors import IdentityError
 from .ffi import (
+    CIdentityAdminPolicyRule,
     CIdentityAllocatorVTable,
+    CIdentityAuthRequirement,
+    CIdentityBootstrapAccount,
+    CIdentityBootstrapPlan,
+    CIdentityBootstrapRoleClaim,
     CIdentityCapacities,
     CIdentityConfig,
     CIdentityHeaderPair,
@@ -72,8 +80,13 @@ from .ffi import (
     ffi_identity_authenticate_bearer_start,
     ffi_identity_authenticate_cookie_start,
     ffi_identity_authenticate_stored_session_start,
+    ffi_identity_authorize_once_recent_start,
     ffi_identity_authorize_once_start,
+    ffi_identity_authorize_policy_start,
     ffi_identity_begin_passkey_enrollment_start,
+    ffi_identity_bootstrap_acquire,
+    ffi_identity_bootstrap_apply_start,
+    ffi_identity_bootstrap_seal,
     ffi_identity_change_password_start,
     ffi_identity_complete_authenticator_start,
     ffi_identity_complete_recovery_code_start,
@@ -91,6 +104,7 @@ from .ffi import (
     ffi_identity_enroll_passkey_start,
     ffi_identity_external_login_start,
     ffi_identity_grant_active_count,
+    ffi_identity_grant_release,
     ffi_identity_issue_antiforgery_start,
     ffi_identity_keyring_revision,
     ffi_identity_link_external_start,
@@ -143,6 +157,7 @@ from .grants import (
     CookieAuthResult,
     CookieSignInResult,
     EnrollmentGrant,
+    IdentityBootstrapHandle,
     LoginResult,
     PageListing,
     PendingLoginGrant,
@@ -262,6 +277,9 @@ comptime _ID_OP_PERSONAL_DATA_JOB = UInt8(55)
 comptime _ID_OP_UPDATE_SECURITY_STAMP = UInt8(56)
 comptime _ID_OP_ROTATE_KEYRING = UInt8(57)
 comptime _ID_OP_RELOAD_KEYRING = UInt8(58)
+comptime _ID_OP_AUTHORIZE_ONCE_RECENT = UInt8(59)
+comptime _ID_OP_AUTHORIZE_POLICY = UInt8(60)
+comptime _ID_OP_BOOTSTRAP_APPLY = UInt8(61)
 
 
 struct _IdentityOwner(Movable, UnsafeAuditedCapture):
@@ -308,7 +326,10 @@ struct _IdentityOpCapture(Movable, UnsafeAuditedCapture):
     var sec_b: SecretBytes
     var bytes_a: List[UInt8]
     var headers: List[HttpHeader]
+    var auth_reqs: List[AuthRequirement]
+    var bootstrap_plan: Optional[BootstrapPlan]
     var init_error: Optional[IdentityError]
+    var owns_grant_a: Bool
     var consumed: Bool
 
     @staticmethod
@@ -336,7 +357,10 @@ struct _IdentityOpCapture(Movable, UnsafeAuditedCapture):
         var sec_b: SecretBytes = SecretBytes(),
         var bytes_a: List[UInt8] = List[UInt8](),
         var headers: List[HttpHeader] = List[HttpHeader](),
+        var auth_reqs: List[AuthRequirement] = List[AuthRequirement](),
+        var bootstrap_plan: Optional[BootstrapPlan] = None,
         var init_error: Optional[IdentityError] = None,
+        owns_grant_a: Bool = False,
     ):
         self.kind = kind
         self.bridge = bridge
@@ -356,8 +380,70 @@ struct _IdentityOpCapture(Movable, UnsafeAuditedCapture):
         self.sec_b = sec_b^
         self.bytes_a = bytes_a^
         self.headers = headers^
+        self.auth_reqs = auth_reqs^
+        self.bootstrap_plan = bootstrap_plan^
         self.init_error = init_error^
+        self.owns_grant_a = owns_grant_a
         self.consumed = False
+
+    def __deinit__(deinit self):
+        if (
+            self.owns_grant_a
+            and not self.consumed
+            and self.bridge != c_size_t(0)
+            and self.grant_a != UInt64(0)
+        ):
+            ffi_identity_grant_release(self.bridge, self.grant_a)
+
+
+def _build_c_admin_policies(
+    control_mem: PreparedMemory,
+    policies: AdminPolicyMap,
+) raises MemoryError -> PreparedValues[CIdentityAdminPolicyRule]:
+    var n = len(policies.rules)
+    var out = PreparedValues[CIdentityAdminPolicyRule](control_mem, n)
+    for i in range(n):
+        ref r = policies.rules[i]
+        out.append(
+            CIdentityAdminPolicyRule(
+                r.op_kind,
+                r.req_kind,
+                UInt8(1) if r.require_recent else UInt8(0),
+                UInt8(0),
+                UInt8(0),
+                UInt8(0),
+                UInt8(0),
+                UInt8(0),
+                CIdentitySlice.from_span(r.primary.as_bytes()),
+                CIdentitySlice.from_span(r.secondary.as_bytes()),
+            )
+        )
+    return out^
+
+
+def _build_c_auth_requirements(
+    control_mem: PreparedMemory,
+    reqs: List[AuthRequirement],
+) raises MemoryError -> PreparedValues[CIdentityAuthRequirement]:
+    var n = len(reqs)
+    var out = PreparedValues[CIdentityAuthRequirement](control_mem, n)
+    for i in range(n):
+        ref r = reqs[i]
+        out.append(
+            CIdentityAuthRequirement(
+                r.kind,
+                UInt8(0),
+                UInt8(0),
+                UInt8(0),
+                UInt8(0),
+                UInt8(0),
+                UInt8(0),
+                UInt8(0),
+                CIdentitySlice.from_span(r.primary.as_bytes()),
+                CIdentitySlice.from_span(r.secondary.as_bytes()),
+            )
+        )
+    return out^
 
 
 def _build_c_headers(
@@ -416,6 +502,14 @@ struct _IdentityPendingOp[
         if self.wake_ctx != c_size_t(0):
             unpin_and_drop[_IdentityWakeBox](self.wake_ctx)
             self.wake_ctx = c_size_t(0)
+        if (
+            self.cap.owns_grant_a
+            and not self.cap.consumed
+            and self.cap.bridge != c_size_t(0)
+            and self.cap.grant_a != UInt64(0)
+        ):
+            ffi_identity_grant_release(self.cap.bridge, self.cap.grant_a)
+            self.cap.consumed = True
         self.cap.sec_a.zeroize()
         self.cap.sec_b.zeroize()
         self.cap.owner_keepalive = None
@@ -648,6 +742,112 @@ struct _IdentityPendingOp[
                 _wake_identity_from_rust,
                 out_status,
             )
+        if k == _ID_OP_AUTHORIZE_ONCE_RECENT:
+            return ffi_identity_authorize_once_recent_start(
+                b,
+                self.cap.grant_a,
+                CIdentitySlice.from_span(self.cap.str_a.as_bytes()),
+                CIdentitySlice.from_span(self.cap.str_b.as_bytes()),
+                self.cap.flag_a,
+                self.cap.uuid_a.bytes,
+                self.cap.flag_b,
+                self.cap.flag_c,
+                w,
+                _wake_identity_from_rust,
+                out_status,
+            )
+        if k == _ID_OP_AUTHORIZE_POLICY:
+            var creqs: PreparedValues[CIdentityAuthRequirement]
+            try:
+                creqs = _build_c_auth_requirements(
+                    self.control_mem, self.cap.auth_reqs
+                )
+            except err:
+                out_status = IdentityError.from_memory(err).code
+                return c_size_t(0)
+            var ptr = c_size_t(Int(creqs.as_span().unsafe_ptr())) if len(
+                creqs
+            ) > 0 else c_size_t(0)
+            var h = ffi_identity_authorize_policy_start(
+                b,
+                self.cap.grant_a,
+                ptr,
+                c_size_t(len(creqs)),
+                w,
+                _wake_identity_from_rust,
+                out_status,
+            )
+            _ = creqs^
+            return h
+        if k == _ID_OP_BOOTSTRAP_APPLY:
+            if not self.cap.bootstrap_plan:
+                out_status = IdentityError.Invalid
+                return c_size_t(0)
+            ref plan = self.cap.bootstrap_plan.value()
+            var c_roles: PreparedValues[CIdentitySlice]
+            var c_claims: PreparedValues[CIdentityBootstrapRoleClaim]
+            var c_accts: PreparedValues[CIdentityBootstrapAccount]
+            try:
+                c_roles = PreparedValues[CIdentitySlice](
+                    self.control_mem, len(plan.roles)
+                )
+                for i in range(len(plan.roles)):
+                    c_roles.append(
+                        CIdentitySlice.from_span(plan.roles[i].as_bytes())
+                    )
+                c_claims = PreparedValues[CIdentityBootstrapRoleClaim](
+                    self.control_mem, len(plan.role_claims)
+                )
+                for i in range(len(plan.role_claims)):
+                    ref rc = plan.role_claims[i]
+                    c_claims.append(
+                        CIdentityBootstrapRoleClaim(
+                            CIdentitySlice.from_span(rc.role_name.as_bytes()),
+                            CIdentitySlice.from_span(rc.claim_type.as_bytes()),
+                            CIdentitySlice.from_span(rc.claim_value.as_bytes()),
+                        )
+                    )
+                c_accts = PreparedValues[CIdentityBootstrapAccount](
+                    self.control_mem, len(plan.accounts)
+                )
+                for i in range(len(plan.accounts)):
+                    ref ac = plan.accounts[i]
+                    c_accts.append(
+                        CIdentityBootstrapAccount(
+                            CIdentitySlice.from_span(ac.username.as_bytes()),
+                            CIdentitySlice.from_span(ac.password.as_bytes()),
+                            CIdentitySlice.from_span(ac.roles_csv.as_bytes()),
+                        )
+                    )
+            except err:
+                out_status = IdentityError.from_memory(err).code
+                return c_size_t(0)
+            var c_plan = CIdentityBootstrapPlan(
+                c_size_t(Int(c_roles.as_span().unsafe_ptr())) if len(
+                    c_roles
+                ) > 0 else c_size_t(0),
+                c_size_t(len(c_roles)),
+                c_size_t(Int(c_claims.as_span().unsafe_ptr())) if len(
+                    c_claims
+                ) > 0 else c_size_t(0),
+                c_size_t(len(c_claims)),
+                c_size_t(Int(c_accts.as_span().unsafe_ptr())) if len(
+                    c_accts
+                ) > 0 else c_size_t(0),
+                c_size_t(len(c_accts)),
+            )
+            var h = ffi_identity_bootstrap_apply_start(
+                b,
+                self.cap.grant_a,
+                c_plan,
+                w,
+                _wake_identity_from_rust,
+                out_status,
+            )
+            _ = c_accts^
+            _ = c_claims^
+            _ = c_roles^
+            return h
         if k == _ID_OP_CREATE_ROLE:
             return ffi_identity_create_role_start(
                 b,
@@ -1044,6 +1244,7 @@ struct _IdentityPendingOp[
                 return Outcome[Self.A, Self.E].failure(
                     Self.E.expected(IdentityError.from_status(start_st))
                 )
+            self.cap.consumed = True
         var outcome = CIdentityOpOutcome.zeroed()
         var poll_res = ffi_identity_op_poll(self.op_handle, outcome)
         if poll_res == IDENTITY_PENDING:
@@ -1184,7 +1385,8 @@ def _extract_login(
         return Outcome[LoginResult, IdentityError].success(
             LoginResult(
                 outcome.outcome_kind,
-                CompletedLogin(bridge, outcome.primary_grant_id, uid),
+                bridge,
+                outcome.primary_grant_id,
                 None,
                 uid,
             )
@@ -1193,13 +1395,14 @@ def _extract_login(
         return Outcome[LoginResult, IdentityError].success(
             LoginResult(
                 outcome.outcome_kind,
-                None,
+                c_size_t(0),
+                UInt64(0),
                 PendingLoginGrant(bridge, outcome.primary_grant_id),
                 uid,
             )
         )
     return Outcome[LoginResult, IdentityError].success(
-        LoginResult(outcome.outcome_kind, None, None, uid)
+        LoginResult(outcome.outcome_kind, c_size_t(0), UInt64(0), None, uid)
     )
 
 
@@ -1441,7 +1644,11 @@ def _extract_preference(
 
 def _build_c_config[
     Caps: UInt32, Policies: UInt32
-](config: IdentityServiceConfig) raises IdentityError -> CIdentityConfig:
+](
+    config: IdentityServiceConfig,
+    admin_policies_ptr: c_size_t,
+    admin_policies_len: c_size_t,
+) raises IdentityError -> CIdentityConfig:
     if (
         config.cookie_policy.cookie_header_limit_bytes <= 0
         or config.bearer_header_limit_bytes <= 0
@@ -1471,6 +1678,9 @@ def _build_c_config[
         CIdentitySlice.from_span(config.passkey_origin.as_bytes()),
         CIdentitySlice.from_span(config.external_shared_secret.as_bytes()),
         CIdentitySlice.from_span(config.key_repo_owner.as_bytes()),
+        CIdentitySlice.from_span(config.default_registration_roles.as_bytes()),
+        admin_policies_ptr,
+        admin_policies_len,
     )
 
 
@@ -1509,16 +1719,25 @@ struct IdentityHandle[Caps: UInt32, Policies: UInt32](
         """
         if not validate_identity_capacities(capacities):
             raise IdentityError.invalid()
-        var c_cfg = _build_c_config[Self.Caps, Self.Policies](config)
+        var c_admin_rules: PreparedValues[CIdentityAdminPolicyRule]
         var tokio_clone: SharedTokioRuntime
         var vtable: CIdentityAllocatorVTable
         try:
+            c_admin_rules = _build_c_admin_policies(
+                control_memory, config.admin_policies
+            )
             tokio_clone = tokio_runtime.try_clone()
             vtable = export_identity_region_allocator(
                 identity_segment_allocator, control_memory
             )
         except err:
             raise IdentityError.from_memory(err)
+        var ap_ptr = c_size_t(
+            Int(c_admin_rules.as_span().unsafe_ptr())
+        ) if len(c_admin_rules) > 0 else c_size_t(0)
+        var c_cfg = _build_c_config[Self.Caps, Self.Policies](
+            config, ap_ptr, c_size_t(len(c_admin_rules))
+        )
 
         var status = IDENTITY_ERR_DEFECT
         var raw = ffi_identity_create_memory(
@@ -1529,6 +1748,7 @@ struct IdentityHandle[Caps: UInt32, Policies: UInt32](
             c_cfg,
             status,
         )
+        _ = c_admin_rules^
         if raw == c_size_t(0) or status != IDENTITY_OK:
             raise IdentityError.from_status(status)
 
@@ -1560,16 +1780,25 @@ struct IdentityHandle[Caps: UInt32, Policies: UInt32](
             capacities
         ):
             raise IdentityError.invalid()
-        var c_cfg = _build_c_config[Self.Caps, Self.Policies](config)
+        var c_admin_rules: PreparedValues[CIdentityAdminPolicyRule]
         var tokio_clone: SharedTokioRuntime
         var vtable: CIdentityAllocatorVTable
         try:
+            c_admin_rules = _build_c_admin_policies(
+                control_memory, config.admin_policies
+            )
             tokio_clone = tokio_runtime.try_clone()
             vtable = export_identity_region_allocator(
                 identity_segment_allocator, control_memory
             )
         except err:
             raise IdentityError.from_memory(err)
+        var ap_ptr = c_size_t(
+            Int(c_admin_rules.as_span().unsafe_ptr())
+        ) if len(c_admin_rules) > 0 else c_size_t(0)
+        var c_cfg = _build_c_config[Self.Caps, Self.Policies](
+            config, ap_ptr, c_size_t(len(c_admin_rules))
+        )
 
         var status = IDENTITY_ERR_DEFECT
         var raw = ffi_identity_create_from_sql_kernel(
@@ -1581,6 +1810,7 @@ struct IdentityHandle[Caps: UInt32, Policies: UInt32](
             c_cfg,
             status,
         )
+        _ = c_admin_rules^
         if raw == c_size_t(0) or status != IDENTITY_OK:
             raise IdentityError.from_status(status)
 
@@ -1624,12 +1854,57 @@ struct IdentityHandle[Caps: UInt32, Policies: UInt32](
             raise IdentityError.from_status(st)
         return rev^
 
+    def take_bootstrap_handle(
+        self,
+    ) raises IdentityError -> IdentityBootstrapHandle:
+        """Acquire the single-use linear startup `IdentityBootstrapHandle`.
+
+        Succeeds at most once before `seal_bootstrap()` is called; all subsequent
+        calls fail with `IdentityError.unauthorized()`.
+        """
+        var gid = UInt64(0)
+        var st = ffi_identity_bootstrap_acquire(self.raw_handle(), gid)
+        if st != IDENTITY_OK or gid == UInt64(0):
+            raise IdentityError.from_status(st)
+        return IdentityBootstrapHandle(self.raw_handle(), gid)
+
+    def seal_bootstrap(self):
+        """Permanently seal startup bootstrap so no future `IdentityBootstrapHandle` can be acquired.
+        """
+        ffi_identity_bootstrap_seal(self.raw_handle())
+
+    def apply_bootstrap[
+        R: HasMemory & Deinitable
+    ](
+        self,
+        construction: EffectConstruction[IdentityError, R],
+        var bootstrap: IdentityBootstrapHandle,
+        plan: BootstrapPlan,
+    ) -> Effect[NoneType, IdentityError, R]:
+        """Execute an idempotent startup RBAC seed plan consuming linear `IdentityBootstrapHandle`.
+        """
+        var gid = bootstrap^._consume_id()
+        var err: Optional[IdentityError] = None
+        var ka = self._clone_owner(err)
+        return _make_identity_effect[NoneType, _extract_unit, R](
+            construction,
+            _IdentityOpCapture(
+                _ID_OP_BOOTSTRAP_APPLY,
+                self.raw_handle(),
+                owner_keepalive=ka^,
+                grant_a=gid,
+                bootstrap_plan=plan.copy(),
+                init_error=err^,
+                owns_grant_a=True,
+            ),
+        )
+
     def split_completed_login(
         self, var completed: CompletedLogin
     ) raises IdentityError -> SplitGrants:
-        """Consume a `CompletedLogin` into ordinary `SelfGrant` + affine single-use `RecentSelfGrant`.
+        """Consume a linear `CompletedLogin` into ordinary `SelfGrant` + affine single-use `RecentSelfGrant`.
         """
-        var gid = completed._consume_id()
+        var gid = completed^._consume_id()
         var out = CIdentityOpOutcome.zeroed()
         var st = ffi_identity_split_completed_login(self.raw_handle(), gid, out)
         if st != IDENTITY_OK:
@@ -1872,7 +2147,7 @@ struct IdentityHandle[Caps: UInt32, Policies: UInt32](
         comptime assert (Self.Policies & POL_COOKIES) != UInt32(
             0
         ), "sign_in_cookie requires POL_COOKIES"
-        var gid = completed._consume_id()
+        var gid = completed^._consume_id()
         var err: Optional[IdentityError] = None
         var ka = self._clone_owner(err)
         return _make_identity_effect[
@@ -1885,6 +2160,7 @@ struct IdentityHandle[Caps: UInt32, Policies: UInt32](
                 owner_keepalive=ka^,
                 grant_a=gid,
                 init_error=err^,
+                owns_grant_a=True,
             ),
         )
 
@@ -1960,7 +2236,7 @@ struct IdentityHandle[Caps: UInt32, Policies: UInt32](
         comptime assert (Self.Policies & POL_BEARER) != UInt32(
             0
         ), "issue_bearer requires POL_BEARER"
-        var gid = completed._consume_id()
+        var gid = completed^._consume_id()
         var err: Optional[IdentityError] = None
         var ka = self._clone_owner(err)
         return _make_identity_effect[BearerTokens, _extract_bearer, R](
@@ -1971,6 +2247,7 @@ struct IdentityHandle[Caps: UInt32, Policies: UInt32](
                 owner_keepalive=ka^,
                 grant_a=gid,
                 init_error=err^,
+                owns_grant_a=True,
             ),
         )
 
@@ -2074,7 +2351,7 @@ struct IdentityHandle[Caps: UInt32, Policies: UInt32](
         comptime assert (Self.Caps & CAP_SESSIONS) != UInt32(
             0
         ), "store_session requires CAP_SESSIONS"
-        var gid = completed._consume_id()
+        var gid = completed^._consume_id()
         var err: Optional[IdentityError] = None
         var ka = self._clone_owner(err)
         return _make_identity_effect[
@@ -2088,6 +2365,7 @@ struct IdentityHandle[Caps: UInt32, Policies: UInt32](
                 grant_a=gid,
                 uuid_a=session_id,
                 init_error=err^,
+                owns_grant_a=True,
             ),
         )
 
@@ -2306,6 +2584,135 @@ struct IdentityHandle[Caps: UInt32, Policies: UInt32](
             ),
         )
 
+    def authorize_once_permission_recent[
+        R: HasMemory & Deinitable
+    ](
+        self,
+        construction: EffectConstruction[IdentityError, R],
+        var recent: RecentSelfGrant,
+        action: String,
+        resource: String,
+        target_kind: UInt8,
+        target_id: Uuid16,
+        op_kind: UInt8,
+    ) -> Effect[PermissionGrant, IdentityError, R]:
+        """Authorize a recent-auth-gated permission grant consuming affine `RecentSelfGrant`.
+        """
+        var gid = recent._consume_id()
+        var err: Optional[IdentityError] = None
+        var ka = self._clone_owner(err)
+        return _make_identity_effect[
+            PermissionGrant, _extract_permission_grant, R
+        ](
+            construction,
+            _IdentityOpCapture(
+                _ID_OP_AUTHORIZE_ONCE_RECENT,
+                self.raw_handle(),
+                owner_keepalive=ka^,
+                grant_a=gid,
+                uuid_a=target_id,
+                flag_a=target_kind,
+                flag_b=op_kind,
+                flag_c=UInt8(0),
+                str_a=action.copy(),
+                str_b=resource.copy(),
+                init_error=err^,
+                owns_grant_a=True,
+            ),
+        )
+
+    def authorize_once_scope_recent[
+        R: HasMemory & Deinitable
+    ](
+        self,
+        construction: EffectConstruction[IdentityError, R],
+        var recent: RecentSelfGrant,
+        action: String,
+        resource: String,
+        target_kind: UInt8,
+        op_kind: UInt8,
+    ) -> Effect[ScopeGrant, IdentityError, R]:
+        """Authorize a recent-auth-gated scope grant consuming affine `RecentSelfGrant`.
+        """
+        var gid = recent._consume_id()
+        var err: Optional[IdentityError] = None
+        var ka = self._clone_owner(err)
+        return _make_identity_effect[ScopeGrant, _extract_scope_grant, R](
+            construction,
+            _IdentityOpCapture(
+                _ID_OP_AUTHORIZE_ONCE_RECENT,
+                self.raw_handle(),
+                owner_keepalive=ka^,
+                grant_a=gid,
+                uuid_a=Uuid16.nil(),
+                flag_a=target_kind,
+                flag_b=op_kind,
+                flag_c=UInt8(1),
+                str_a=action.copy(),
+                str_b=resource.copy(),
+                init_error=err^,
+                owns_grant_a=True,
+            ),
+        )
+
+    def authorize_once_role_recent[
+        R: HasMemory & Deinitable
+    ](
+        self,
+        construction: EffectConstruction[IdentityError, R],
+        var recent: RecentSelfGrant,
+        action: String,
+        resource: String,
+        role_id: Uuid16,
+        op_kind: UInt8,
+    ) -> Effect[RoleGrant, IdentityError, R]:
+        """Authorize a recent-auth-gated role grant consuming affine `RecentSelfGrant`.
+        """
+        var gid = recent._consume_id()
+        var err: Optional[IdentityError] = None
+        var ka = self._clone_owner(err)
+        return _make_identity_effect[RoleGrant, _extract_role_grant, R](
+            construction,
+            _IdentityOpCapture(
+                _ID_OP_AUTHORIZE_ONCE_RECENT,
+                self.raw_handle(),
+                owner_keepalive=ka^,
+                grant_a=gid,
+                uuid_a=role_id,
+                flag_a=PERM_TARGET_ROLE,
+                flag_b=op_kind,
+                flag_c=UInt8(0),
+                str_a=action.copy(),
+                str_b=resource.copy(),
+                init_error=err^,
+                owns_grant_a=True,
+            ),
+        )
+
+    def authorize_policy[
+        R: HasMemory & Deinitable
+    ](
+        self,
+        construction: EffectConstruction[IdentityError, R],
+        actor: SelfGrant,
+        var requirements: List[AuthRequirement],
+    ) -> Effect[Bool, IdentityError, R]:
+        """Evaluate a live DB `RoleClaimAuthorizationPolicy` (including `effect_identity_role_claims`) for `actor`.
+        """
+        var err: Optional[IdentityError] = None
+        var ka = self._clone_owner(err)
+        return _make_identity_effect[Bool, _extract_bool, R](
+            construction,
+            _IdentityOpCapture(
+                _ID_OP_AUTHORIZE_POLICY,
+                self.raw_handle(),
+                owner_keepalive=ka^,
+                grant_a=actor.grant_id(),
+                auth_reqs=requirements^,
+                init_error=err^,
+            ),
+        )
+
     def create_role[
         R: HasMemory & Deinitable
     ](
@@ -2333,6 +2740,7 @@ struct IdentityHandle[Caps: UInt32, Policies: UInt32](
                 grant_a=gid,
                 str_a=role_name.copy(),
                 init_error=err^,
+                owns_grant_a=True,
             ),
         )
 
@@ -2363,6 +2771,7 @@ struct IdentityHandle[Caps: UInt32, Policies: UInt32](
                 grant_a=gid,
                 str_a=new_name.copy(),
                 init_error=err^,
+                owns_grant_a=True,
             ),
         )
 
@@ -2391,6 +2800,7 @@ struct IdentityHandle[Caps: UInt32, Policies: UInt32](
                 owner_keepalive=ka^,
                 grant_a=gid,
                 init_error=err^,
+                owns_grant_a=True,
             ),
         )
 
@@ -2424,6 +2834,7 @@ struct IdentityHandle[Caps: UInt32, Policies: UInt32](
                 str_a=claim_type.copy(),
                 str_b=claim_value.copy(),
                 init_error=err^,
+                owns_grant_a=True,
             ),
         )
 
@@ -2457,6 +2868,7 @@ struct IdentityHandle[Caps: UInt32, Policies: UInt32](
                 str_a=claim_type.copy(),
                 str_b=claim_value.copy(),
                 init_error=err^,
+                owns_grant_a=True,
             ),
         )
 
@@ -2490,6 +2902,7 @@ struct IdentityHandle[Caps: UInt32, Policies: UInt32](
                 flag_a=UInt8(1),
                 str_a=role_name.copy(),
                 init_error=err^,
+                owns_grant_a=True,
             ),
         )
 
@@ -2523,6 +2936,7 @@ struct IdentityHandle[Caps: UInt32, Policies: UInt32](
                 flag_a=UInt8(0),
                 str_a=role_name.copy(),
                 init_error=err^,
+                owns_grant_a=True,
             ),
         )
 
@@ -2531,7 +2945,7 @@ struct IdentityHandle[Caps: UInt32, Policies: UInt32](
     ](
         self,
         construction: EffectConstruction[IdentityError, R],
-        actor: SelfGrant,
+        var grant: PermissionGrant,
         target_user: Uuid16,
         claim_type: String,
         claim_value: String,
@@ -2543,6 +2957,7 @@ struct IdentityHandle[Caps: UInt32, Policies: UInt32](
         comptime assert (Self.Caps & CAP_ADMIN) != UInt32(
             0
         ), "admin_add_user_claim requires CAP_ADMIN"
+        var gid = grant._consume_id()
         var err: Optional[IdentityError] = None
         var ka = self._clone_owner(err)
         return _make_identity_effect[NoneType, _extract_unit, R](
@@ -2551,12 +2966,49 @@ struct IdentityHandle[Caps: UInt32, Policies: UInt32](
                 _ID_OP_MUTATE_USER_CLAIM,
                 self.raw_handle(),
                 owner_keepalive=ka^,
-                grant_a=actor.grant_id(),
+                grant_a=gid,
                 uuid_a=target_user,
                 flag_a=UInt8(1),
                 str_a=claim_type.copy(),
                 str_b=claim_value.copy(),
                 init_error=err^,
+                owns_grant_a=True,
+            ),
+        )
+
+    def admin_remove_user_claim[
+        R: HasMemory & Deinitable
+    ](
+        self,
+        construction: EffectConstruction[IdentityError, R],
+        var grant: PermissionGrant,
+        target_user: Uuid16,
+        claim_type: String,
+        claim_value: String,
+    ) -> Effect[NoneType, IdentityError, R] where (
+        Self.Caps & CAP_ADMIN
+    ) != UInt32(
+        0
+    ):
+        comptime assert (Self.Caps & CAP_ADMIN) != UInt32(
+            0
+        ), "admin_remove_user_claim requires CAP_ADMIN"
+        var gid = grant._consume_id()
+        var err: Optional[IdentityError] = None
+        var ka = self._clone_owner(err)
+        return _make_identity_effect[NoneType, _extract_unit, R](
+            construction,
+            _IdentityOpCapture(
+                _ID_OP_MUTATE_USER_CLAIM,
+                self.raw_handle(),
+                owner_keepalive=ka^,
+                grant_a=gid,
+                uuid_a=target_user,
+                flag_a=UInt8(0),
+                str_a=claim_type.copy(),
+                str_b=claim_value.copy(),
+                init_error=err^,
+                owns_grant_a=True,
             ),
         )
 
@@ -2587,6 +3039,7 @@ struct IdentityHandle[Caps: UInt32, Policies: UInt32](
                 grant_a=gid,
                 count_u64=UInt64(limit),
                 init_error=err^,
+                owns_grant_a=True,
             ),
         )
 
@@ -2617,6 +3070,7 @@ struct IdentityHandle[Caps: UInt32, Policies: UInt32](
                 grant_a=gid,
                 count_u64=UInt64(limit),
                 init_error=err^,
+                owns_grant_a=True,
             ),
         )
 

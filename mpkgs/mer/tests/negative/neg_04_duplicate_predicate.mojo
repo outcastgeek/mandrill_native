@@ -1,6 +1,7 @@
+# expected-error: ConfigurationConflictError: conflicting actions share the same discriminator without a strict outer includepath override
 """Negative proof #4: Duplicate custom predicate name in the same includepath MUST fail to compile."""
 
-from mer.config import MerConfig
+from mer import Configurator
 
 
 struct PredA:
@@ -13,7 +14,7 @@ struct PredB:
 
 def main():
     var cfg = (
-        MerConfig()
+        Configurator()
         .add_view_predicate["custom_flag", PredA]()
         .add_view_predicate["custom_flag", PredB]()
         .commit()

@@ -76,7 +76,6 @@ struct _OptionCapture[A: Movable & Deinitable, C: Movable & Deinitable](
         return (self.value^, self.missing^)
 
 
-@inline(.always)
 def _lift[
     A: Movable & Deinitable, E: Movable & Deinitable
 ](var value: Outcome[A, E]) -> Exit[A, E]:
@@ -86,7 +85,6 @@ def _lift[
         return Exit[A, E].failure(FailureReason[E].expected(error^))
 
 
-@inline(.always)
 def _cancel_success[
     A: Movable & Deinitable, E: Movable & Deinitable
 ](var exit: Exit[A, E], context: RunContext) -> Exit[A, E]:
@@ -99,7 +97,6 @@ def _cancel_success[
         return Exit[A, E].failure(reason^)
 
 
-@inline(.always)
 def _refused[
     A: Movable & Deinitable, E: Movable & Deinitable
 ](error: MemoryError) -> Exit[A, E]:
@@ -117,7 +114,6 @@ def _capacity_exit[
     return Exit[A, E].failure(FailureReason[E].expected(map_error(error)))
 
 
-@inline(.always)
 def _capacity_exit[
     A: Movable & Deinitable, E: Movable & Deinitable
 ](map_error: Optional[def(MemoryError) thin -> E], error: MemoryError) -> Exit[
@@ -126,7 +122,6 @@ def _capacity_exit[
     return Exit[A, E].failure(_capacity_reason[E](map_error, error))
 
 
-@inline(.always)
 def _capacity_reason[
     E: Movable & Deinitable
 ](
@@ -139,7 +134,6 @@ def _capacity_reason[
     )
 
 
-@inline(.always)
 def _classify_capacity[
     E: Movable & Deinitable, P: FailurePolicy
 ](
@@ -364,7 +358,7 @@ struct PreparedSyncDescription[
     comptime Operation = Self.Leaf.Operation
     var _owner: ErasedLease
     var _invoke: def(
-        Pointer[UInt8, MutUntrackedOrigin], mut Self.R
+        Pointer[UInt8, MutUnsafeUntrackedOrigin], mut Self.R
     ) thin -> Outcome[Self.A, Self.E]
 
     def __init__(
@@ -372,7 +366,7 @@ struct PreparedSyncDescription[
         *,
         var unsafe_owner: ErasedLease,
         unsafe_invoke: def(
-            Pointer[UInt8, MutUntrackedOrigin], mut Self.R
+            Pointer[UInt8, MutUnsafeUntrackedOrigin], mut Self.R
         ) thin -> Outcome[Self.A, Self.E],
     ):
         self._owner = unsafe_owner^
@@ -485,7 +479,6 @@ struct _RefusedRecipe[E: Movable & Deinitable]:
     var error: MemoryError
 
 
-@inline(.always)
 def _reserve_step[
     T: Movable & Deinitable, R: HasMemory
 ](
@@ -497,7 +490,6 @@ def _reserve_step[
     return env.memory().reserve[T]()
 
 
-@inline(.always)
 def _reserve_step[
     T: Movable & Deinitable, R: HasMemory
 ](
@@ -512,7 +504,6 @@ def _reserve_step[
     return _reserve_step[T](fallback, env)
 
 
-@inline(.always)
 def _forward_failure[
     A: Movable & Deinitable, B: Movable & Deinitable, E: Movable & Deinitable
 ](var source: Exit[A, E]) -> Exit[B, E]:
@@ -523,7 +514,6 @@ def _forward_failure[
     return _refused[B, E](MemoryError(MemoryError.InvalidLayout))
 
 
-@inline(.always)
 def _replace_exit[
     A: Movable & Deinitable, E: Movable & Deinitable
 ](var owner: ErasedLease, var exit: Exit[A, E]) -> ErasedLease:
@@ -535,7 +525,6 @@ def _replace_exit[
     return owner^
 
 
-@inline(.always)
 def _root_refusal_exit[
     A: Movable & Deinitable, E: Movable & Deinitable
 ](var exit: Exit[A, E],) -> Exit[A, E]:
@@ -568,12 +557,12 @@ struct _Once[C: Movable & Deinitable](Movable, UnsafeAuditedCapture):
 struct _Pending(Movable, UnsafeAuditedCapture):
     var frame: ErasedLease
     var poll: def(
-        Pointer[UInt8, MutUntrackedOrigin], mut RunContext
+        Pointer[UInt8, MutUnsafeUntrackedOrigin], mut RunContext
     ) thin -> Optional[ErasedLease]
-    var settle_loss: def(Pointer[UInt8, MutUntrackedOrigin]) thin -> Optional[
+    var settle_loss: def(Pointer[UInt8, MutUnsafeUntrackedOrigin]) thin -> Optional[
         ErasedLease
     ]
-    var interrupt: def(Pointer[UInt8, MutUntrackedOrigin]) thin -> None
+    var interrupt: def(Pointer[UInt8, MutUnsafeUntrackedOrigin]) thin -> None
 
     @staticmethod
     @inline(.always)
@@ -612,7 +601,6 @@ struct _PendingFrame[Op: PendingOperation, E: Movable & Deinitable](
             return result^
         return _poll_operation(self.operation, context)
 
-    @inline(.always)
     def exit(
         self, var value: Exit[Self.Op.A, Self.E], context: RunContext
     ) -> Exit[Self.Op.A, Self.E]:
@@ -664,7 +652,6 @@ def _reject_storage_root[
     )
 
 
-@inline(.always)
 def _typed_transition[
     A: Movable & Deinitable, E: Movable & Deinitable
 ](
@@ -681,8 +668,8 @@ def _typed_transition[
 @fieldwise_init
 struct _RunFrame[R: HasMemory](Movable, UnsafeAuditedCapture):
     var graph: Optional[ErasedLease]
-    var entry: Pointer[_Node[Self.R], MutUntrackedOrigin]
-    var resume: Optional[Pointer[_Node[Self.R], MutUntrackedOrigin]]
+    var entry: Pointer[_Node[Self.R], MutUnsafeUntrackedOrigin]
+    var resume: Optional[Pointer[_Node[Self.R], MutUnsafeUntrackedOrigin]]
     var previous: Optional[ErasedLease]
     var refuse: Optional[
         def(
@@ -790,7 +777,7 @@ struct _Node[R: HasMemory](Movable, UnsafeAuditedCapture):
     # Only instructions that ignore the capture argument omit its lease.
     var capture: Optional[ErasedLease]
     var invoke: def(
-        Pointer[UInt8, MutUntrackedOrigin],
+        Pointer[UInt8, MutUnsafeUntrackedOrigin],
         var Optional[ErasedLease],
         var Optional[ErasedLease],
         mut Self.R,
@@ -801,7 +788,7 @@ struct _Node[R: HasMemory](Movable, UnsafeAuditedCapture):
     var imported: Bool
     var prepare: Optional[
         def(
-            Optional[Pointer[UInt8, MutUntrackedOrigin]],
+            Optional[Pointer[UInt8, MutUnsafeUntrackedOrigin]],
             mut Self.R,
             PreparedMemory,
             PreparedMemory,
@@ -823,14 +810,14 @@ struct _Node[R: HasMemory](Movable, UnsafeAuditedCapture):
 
 struct _RecipeRoot[R: HasMemory](Movable, UnsafeAuditedCapture):
     var _unsafe_head: Optional[ErasedLease]
-    var _unsafe_tail: Optional[Pointer[_Node[Self.R], MutUntrackedOrigin]]
+    var _unsafe_tail: Optional[Pointer[_Node[Self.R], MutUnsafeUntrackedOrigin]]
     var _needs_prepare: Bool
 
     def __init__(
         out self,
         *,
         var unsafe_head: ErasedLease,
-        unsafe_tail: Optional[Pointer[_Node[Self.R], MutUntrackedOrigin]],
+        unsafe_tail: Optional[Pointer[_Node[Self.R], MutUnsafeUntrackedOrigin]],
         needs_prepare: Bool = True,
     ):
         """Unsafe: head/tail must describe one constructor-verified Node chain.
@@ -901,7 +888,7 @@ struct _ProvidedOperation[
     comptime A = Self.Value
     comptime E = FailureReason[Self.ErrorType]
     var _program: Pointer[
-        Effect[Self.A, Self.ErrorType, Self.R], ImmUntrackedOrigin
+        Effect[Self.A, Self.ErrorType, Self.R], ImmUnsafeUntrackedOrigin
     ]
     var _environment: Optional[Self.R]
     var _failure: Optional[Self.E]
@@ -912,7 +899,7 @@ struct _ProvidedOperation[
         out self,
         *,
         unsafe_program: Pointer[
-            Effect[Self.A, Self.ErrorType, Self.R], ImmUntrackedOrigin
+            Effect[Self.A, Self.ErrorType, Self.R], ImmUnsafeUntrackedOrigin
         ],
         var environment: Optional[Self.R],
         var failure: Optional[Self.E],
@@ -1060,9 +1047,9 @@ struct _DirectPendingCapture[
     var factory: def(Self.C, mut Self.R, RunContext) thin -> Self.Op
     var on_memory: def(MemoryError) thin -> Self.E
     var poll: def(
-        Pointer[UInt8, MutUntrackedOrigin], mut RunContext
+        Pointer[UInt8, MutUnsafeUntrackedOrigin], mut RunContext
     ) thin -> Optional[ErasedLease]
-    var settle_loss: def(Pointer[UInt8, MutUntrackedOrigin]) thin -> Optional[
+    var settle_loss: def(Pointer[UInt8, MutUnsafeUntrackedOrigin]) thin -> Optional[
         ErasedLease
     ]
 
@@ -1083,7 +1070,6 @@ struct EffectConstruction[E: Movable & Deinitable, R: HasMemory](
     var _storage: PreparedMemory
     var _on_memory: def(MemoryError) thin -> Self.E
 
-    @inline(.always)
     def __init__(
         out self,
         var storage: PreparedMemory,
@@ -1100,7 +1086,6 @@ struct EffectConstruction[E: Movable & Deinitable, R: HasMemory](
         require_owned_capture[Self.E]()
 
     @staticmethod
-    @inline(.always)
     def from_environment(
         environment: Self.R,
         on_memory: def(MemoryError) thin -> Self.E,
@@ -1109,7 +1094,6 @@ struct EffectConstruction[E: Movable & Deinitable, R: HasMemory](
         return Self(environment.memory().try_clone(), on_memory)
 
     @staticmethod
-    @inline(.always)
     def from_selected_environment[
         select: def(Self.R) thin raises MemoryError -> PreparedMemory,
     ](
@@ -1171,7 +1155,6 @@ struct EffectConstruction[E: Movable & Deinitable, R: HasMemory](
     def capacity_error(self, error: MemoryError) -> Self.E:
         return self._on_memory(error)
 
-    @inline(.always)
     def capture[
         T: Movable & Deinitable
     ](self, var value: T) raises MemoryError -> SharedSlot[T]:
@@ -1184,7 +1167,6 @@ struct EffectConstruction[E: Movable & Deinitable, R: HasMemory](
     def try_clone(self) raises MemoryError -> Self:
         return Self(self._storage.try_clone(), self._on_memory)
 
-    @inline(.always)
     def with_capacity[
         E2: Movable & Deinitable
     ](
@@ -1210,7 +1192,7 @@ struct Effect[A: Movable & Deinitable, E: Movable & Deinitable, R: HasMemory](
     comptime Environment = Self.R
 
     var _unsafe_head: Optional[ErasedLease]
-    var _unsafe_tail: Optional[Pointer[_Node[Self.R], MutUntrackedOrigin]]
+    var _unsafe_tail: Optional[Pointer[_Node[Self.R], MutUnsafeUntrackedOrigin]]
     var _unsafe_retained: Optional[SharedSlot[_RecipeRoot[Self.R]]]
     var _refusal: Optional[MemoryError]
     var _on_memory: Optional[def(MemoryError) thin -> Self.E]
@@ -1218,16 +1200,15 @@ struct Effect[A: Movable & Deinitable, E: Movable & Deinitable, R: HasMemory](
     var _unsafe_prepared_owner: Optional[ErasedLease]
     var _unsafe_prepared_identity: StaticString
     var _unsafe_reserved_node: Optional[
-        Pointer[_Node[Self.R], MutUntrackedOrigin]
+        Pointer[_Node[Self.R], MutUnsafeUntrackedOrigin]
     ]
     var _unsafe_reserved_invoke: Optional[
         def(
-            Pointer[UInt8, MutUntrackedOrigin], mut Self.R
+            Pointer[UInt8, MutUnsafeUntrackedOrigin], mut Self.R
         ) thin -> Outcome[Self.A, Self.E]
     ]
     var _needs_prepare: Bool
 
-    @inline(.always)
     def __init__(
         out self, on_memory: Optional[def(MemoryError) thin -> Self.E] = None
     ):
@@ -1248,7 +1229,6 @@ struct Effect[A: Movable & Deinitable, E: Movable & Deinitable, R: HasMemory](
         self = Self(Optional[def(MemoryError) thin -> Self.E](on_memory))
 
     @staticmethod
-    @inline(.always)
     def refused(
         var error: MemoryError,
         on_memory: Optional[def(MemoryError) thin -> Self.E] = None,
@@ -1259,7 +1239,6 @@ struct Effect[A: Movable & Deinitable, E: Movable & Deinitable, R: HasMemory](
         return result^
 
     @staticmethod
-    @inline(.always)
     def refused(
         var error: MemoryError, on_memory: def(MemoryError) thin -> Self.E
     ) -> Self:
@@ -1267,7 +1246,6 @@ struct Effect[A: Movable & Deinitable, E: Movable & Deinitable, R: HasMemory](
             error^, Optional[def(MemoryError) thin -> Self.E](on_memory)
         )
 
-    @inline(.always)
     def _set_refusal(mut self, var error: MemoryError):
         """Retire unreachable construction storage and retain its refusal."""
         _unsafe_retire_nodes[Self.R](self._unsafe_head^)
@@ -1298,7 +1276,7 @@ struct Effect[A: Movable & Deinitable, E: Movable & Deinitable, R: HasMemory](
 
     def _unsafe_entry(
         self,
-    ) -> Optional[Pointer[_Node[Self.R], MutUntrackedOrigin]]:
+    ) -> Optional[Pointer[_Node[Self.R], MutUnsafeUntrackedOrigin]]:
         """Borrow raw topology while retaining the recipe and its verified layout.
         """
         if self._unsafe_head:
@@ -1487,7 +1465,7 @@ struct Effect[A: Movable & Deinitable, E: Movable & Deinitable, R: HasMemory](
 
     @staticmethod
     def _invoke_refused_recipe(
-        capture: Pointer[UInt8, MutUntrackedOrigin],
+        capture: Pointer[UInt8, MutUnsafeUntrackedOrigin],
         var input: Optional[ErasedLease],
         var admission: Optional[ErasedLease],
         mut env: Self.R,
@@ -1510,7 +1488,7 @@ struct Effect[A: Movable & Deinitable, E: Movable & Deinitable, R: HasMemory](
 
     @staticmethod
     def _invoke_import(
-        capture: Pointer[UInt8, MutUntrackedOrigin],
+        capture: Pointer[UInt8, MutUnsafeUntrackedOrigin],
         var input: Optional[ErasedLease],
         var admission: Optional[ErasedLease],
         mut env: Self.R,
@@ -1541,7 +1519,6 @@ struct Effect[A: Movable & Deinitable, E: Movable & Deinitable, R: HasMemory](
         return _Transition(None, frame^, None, None)
 
     @staticmethod
-    @inline(.always)
     def leaf[
         C: Movable & Deinitable,
         apply: def(C, mut Self.R) thin -> Outcome[Self.A, Self.E],
@@ -1557,7 +1534,6 @@ struct Effect[A: Movable & Deinitable, E: Movable & Deinitable, R: HasMemory](
         return Self.unsafe_leaf[C, apply, on_memory](capture^, storage)
 
     @staticmethod
-    @inline(.always)
     def leaf_once[
         C: Movable & Deinitable,
         apply: def(var C, mut Self.R) thin -> Outcome[Self.A, Self.E],
@@ -1573,7 +1549,6 @@ struct Effect[A: Movable & Deinitable, E: Movable & Deinitable, R: HasMemory](
         return Self.unsafe_leaf_once[C, apply, on_memory](capture^, storage)
 
     @staticmethod
-    @inline(.always)
     def leaf_once_bounded[
         C: Movable & Deinitable,
         cleanup_bound: Int,
@@ -1609,7 +1584,6 @@ struct Effect[A: Movable & Deinitable, E: Movable & Deinitable, R: HasMemory](
             return Exit[Self.A, Self.E].failure(reason^.into_reason())
 
     @staticmethod
-    @inline(.always)
     def leaf_reason[
         C: Movable & Deinitable,
         apply: def(C, mut Self.R) thin -> Exit[Self.A, Self.E],
@@ -1625,7 +1599,6 @@ struct Effect[A: Movable & Deinitable, E: Movable & Deinitable, R: HasMemory](
         return Self.unsafe_leaf_reason[C, apply, on_memory](capture^, storage)
 
     @staticmethod
-    @inline(.always)
     def leaf_reason_unclassified[
         C: Movable & Deinitable,
         apply: def(C, mut Self.R) thin -> Exit[Self.A, Self.E],
@@ -1637,7 +1610,6 @@ struct Effect[A: Movable & Deinitable, E: Movable & Deinitable, R: HasMemory](
         return Self._unsafe_reason_selected[C, apply](capture^, storage, None)
 
     @staticmethod
-    @inline(.always)
     def leaf_reason_with_storage[
         C: Movable & Deinitable,
         apply: def(C, mut Self.R) thin -> Exit[Self.A, Self.E],
@@ -3028,7 +3000,7 @@ struct Effect[A: Movable & Deinitable, E: Movable & Deinitable, R: HasMemory](
         C: Movable & Deinitable,
         apply: def(C, mut Self.R) thin -> Outcome[Self.A, Self.E],
     ](
-        capture: Pointer[UInt8, MutUntrackedOrigin], mut environment: Self.R
+        capture: Pointer[UInt8, MutUnsafeUntrackedOrigin], mut environment: Self.R
     ) -> Outcome[Self.A, Self.E]:
         return apply(capture.unsafe_bitcast[C]()[], environment)
 
@@ -3481,7 +3453,6 @@ struct Effect[A: Movable & Deinitable, E: Movable & Deinitable, R: HasMemory](
         return exit^
 
     @staticmethod
-    @inline(.always)
     def sync_with_storage[
         C: Movable & Deinitable, apply: def(C) thin -> Self.A
     ](construction: EffectConstruction[Self.E, Self.R], var capture: C) -> Self:
@@ -3496,7 +3467,6 @@ struct Effect[A: Movable & Deinitable, E: Movable & Deinitable, R: HasMemory](
         return result^
 
     @staticmethod
-    @inline(.always)
     def _leaf_with_storage[
         C: Movable & Deinitable,
         apply: def(C, mut Self.R) thin -> Outcome[Self.A, Self.E],
@@ -3513,7 +3483,6 @@ struct Effect[A: Movable & Deinitable, E: Movable & Deinitable, R: HasMemory](
         )
 
     @staticmethod
-    @inline(.always)
     def _once_with_storage[
         C: Movable & Deinitable,
         apply: def(var C, mut Self.R) thin -> Exit[Self.A, Self.E],
@@ -3530,7 +3499,6 @@ struct Effect[A: Movable & Deinitable, E: Movable & Deinitable, R: HasMemory](
         )
 
     @staticmethod
-    @inline(.always)
     def leaf_once_reason_with_storage[
         C: Movable & Deinitable,
         apply: def(var C, mut Self.R) thin -> Exit[Self.A, Self.E],
@@ -3542,7 +3510,6 @@ struct Effect[A: Movable & Deinitable, E: Movable & Deinitable, R: HasMemory](
         return result^
 
     @staticmethod
-    @inline(.always)
     def leaf_once_bounded_with_storage[
         C: Movable & Deinitable,
         cleanup_bound: Int,
@@ -3559,7 +3526,6 @@ struct Effect[A: Movable & Deinitable, E: Movable & Deinitable, R: HasMemory](
         return result^
 
     @staticmethod
-    @inline(.always)
     def sync_once_with_storage[
         C: Movable & Deinitable, apply: def(var C) thin -> Self.A
     ](construction: EffectConstruction[Self.E, Self.R], var capture: C) -> Self:
@@ -3568,7 +3534,6 @@ struct Effect[A: Movable & Deinitable, E: Movable & Deinitable, R: HasMemory](
         ](construction, capture^)
 
     @staticmethod
-    @inline(.always)
     def try_sync_with_storage[
         C: Movable & Deinitable,
         X: Movable & Deinitable,
@@ -3580,7 +3545,6 @@ struct Effect[A: Movable & Deinitable, E: Movable & Deinitable, R: HasMemory](
         ](construction, capture^)
 
     @staticmethod
-    @inline(.always)
     def try_sync_once_with_storage[
         C: Movable & Deinitable,
         X: Movable & Deinitable,
@@ -3592,7 +3556,6 @@ struct Effect[A: Movable & Deinitable, E: Movable & Deinitable, R: HasMemory](
         ](construction, capture^)
 
     @staticmethod
-    @inline(.always)
     def fail_with_storage[
         C: Movable & Deinitable, apply: def(C) thin -> Self.E
     ](construction: EffectConstruction[Self.E, Self.R], var capture: C) -> Self:
@@ -3783,7 +3746,6 @@ struct Effect[A: Movable & Deinitable, E: Movable & Deinitable, R: HasMemory](
         return rebind_var[Self](program^)
 
     @staticmethod
-    @inline(.always)
     def construction_refused_from_pool(
         pool: PreparedMemory,
         var error: MemoryError,
@@ -3792,7 +3754,6 @@ struct Effect[A: Movable & Deinitable, E: Movable & Deinitable, R: HasMemory](
         return Self.refused(error^, on_memory)
 
     @staticmethod
-    @inline(.always)
     def succeed[
         T: Copyable & Deinitable,
         //,
@@ -3810,7 +3771,6 @@ struct Effect[A: Movable & Deinitable, E: Movable & Deinitable, R: HasMemory](
         return Outcome[Self.A, Self.E].success(exact^)
 
     @staticmethod
-    @inline(.always)
     def succeed_once[
         on_memory: def(MemoryError) thin -> Self.E
     ](var value: Self.A, mut storage: PreparedMemory) -> Self:
@@ -3826,7 +3786,6 @@ struct Effect[A: Movable & Deinitable, E: Movable & Deinitable, R: HasMemory](
         return Outcome[Self.A, Self.E].success(value^)
 
     @staticmethod
-    @inline(.always)
     def fail[
         T: Copyable & Deinitable,
         //,
@@ -3844,7 +3803,6 @@ struct Effect[A: Movable & Deinitable, E: Movable & Deinitable, R: HasMemory](
         return Outcome[Self.A, Self.E].failure(exact^)
 
     @staticmethod
-    @inline(.always)
     def fail_once[
         on_memory: def(MemoryError) thin -> Self.E
     ](var error: Self.E, mut storage: PreparedMemory) -> Self:
@@ -4093,7 +4051,7 @@ struct Effect[A: Movable & Deinitable, E: Movable & Deinitable, R: HasMemory](
         on_memory: def(MemoryError) thin -> Self.E,
         child_cleanup_bound: Int,
     ](
-        capture: Pointer[UInt8, MutUntrackedOrigin],
+        capture: Pointer[UInt8, MutUnsafeUntrackedOrigin],
         var input: Optional[ErasedLease],
         var admission: Optional[ErasedLease],
         mut env: Self.R,
@@ -4243,7 +4201,7 @@ struct Effect[A: Movable & Deinitable, E: Movable & Deinitable, R: HasMemory](
         C: Movable & Deinitable,
         apply: def(C, mut Self.R) thin -> Outcome[Self.A, Self.E],
     ](
-        capture: Pointer[UInt8, MutUntrackedOrigin],
+        capture: Pointer[UInt8, MutUnsafeUntrackedOrigin],
         var input: Optional[ErasedLease],
         var admission: Optional[ErasedLease],
         mut env: Self.R,
@@ -4332,7 +4290,7 @@ struct Effect[A: Movable & Deinitable, E: Movable & Deinitable, R: HasMemory](
         C: Movable & Deinitable,
         apply: def(C, mut Self.R) thin -> Exit[Self.A, Self.E],
     ](
-        capture: Pointer[UInt8, MutUntrackedOrigin],
+        capture: Pointer[UInt8, MutUnsafeUntrackedOrigin],
         var input: Optional[ErasedLease],
         var admission: Optional[ErasedLease],
         mut env: Self.R,
@@ -4421,7 +4379,7 @@ struct Effect[A: Movable & Deinitable, E: Movable & Deinitable, R: HasMemory](
         C: Movable & Deinitable,
         apply: def(C, mut Self.R, mut RunContext) thin -> Exit[Self.A, Self.E],
     ](
-        capture: Pointer[UInt8, MutUntrackedOrigin],
+        capture: Pointer[UInt8, MutUnsafeUntrackedOrigin],
         var input: Optional[ErasedLease],
         var admission: Optional[ErasedLease],
         mut env: Self.R,
@@ -4501,7 +4459,7 @@ struct Effect[A: Movable & Deinitable, E: Movable & Deinitable, R: HasMemory](
             Self.A, Self.E, cleanup_bound
         ],
     ](
-        capture: Pointer[UInt8, MutUntrackedOrigin],
+        capture: Pointer[UInt8, MutUnsafeUntrackedOrigin],
         var input: Optional[ErasedLease],
         var admission: Optional[ErasedLease],
         mut env: Self.R,
@@ -4583,7 +4541,7 @@ struct Effect[A: Movable & Deinitable, E: Movable & Deinitable, R: HasMemory](
             Self.A, Self.E, cleanup_bound
         ],
     ](
-        capture: Pointer[UInt8, MutUntrackedOrigin],
+        capture: Pointer[UInt8, MutUnsafeUntrackedOrigin],
         var input: Optional[ErasedLease],
         var admission: Optional[ErasedLease],
         mut env: Self.R,
@@ -4725,7 +4683,7 @@ struct Effect[A: Movable & Deinitable, E: Movable & Deinitable, R: HasMemory](
             Self.E
         ] = Self._default_once_consumed,
     ](
-        capture: Pointer[UInt8, MutUntrackedOrigin],
+        capture: Pointer[UInt8, MutUnsafeUntrackedOrigin],
         var input: Optional[ErasedLease],
         var admission: Optional[ErasedLease],
         mut env: Self.R,
@@ -4874,7 +4832,7 @@ struct Effect[A: Movable & Deinitable, E: Movable & Deinitable, R: HasMemory](
     def _invoke_stored_pending[
         C: Movable & Deinitable, Op: PendingOperation
     ](
-        capture: Pointer[UInt8, MutUntrackedOrigin],
+        capture: Pointer[UInt8, MutUnsafeUntrackedOrigin],
         var input: Optional[ErasedLease],
         var admission: Optional[ErasedLease],
         mut env: Self.R,
@@ -4902,7 +4860,7 @@ struct Effect[A: Movable & Deinitable, E: Movable & Deinitable, R: HasMemory](
         C: Movable & Deinitable,
         Op: PendingOperation,
     ](
-        capture: Pointer[UInt8, MutUntrackedOrigin],
+        capture: Pointer[UInt8, MutUnsafeUntrackedOrigin],
         var input: Optional[ErasedLease],
         var admission: Optional[ErasedLease],
         mut env: Self.R,
@@ -4911,9 +4869,9 @@ struct Effect[A: Movable & Deinitable, E: Movable & Deinitable, R: HasMemory](
         factory: def(C, mut Self.R, RunContext) thin -> Op,
         on_memory: def(MemoryError) thin -> Self.E,
         poll: def(
-            Pointer[UInt8, MutUntrackedOrigin], mut RunContext
+            Pointer[UInt8, MutUnsafeUntrackedOrigin], mut RunContext
         ) thin -> Optional[ErasedLease],
-        settle_loss: def(Pointer[UInt8, MutUntrackedOrigin]) thin -> Optional[
+        settle_loss: def(Pointer[UInt8, MutUnsafeUntrackedOrigin]) thin -> Optional[
             ErasedLease
         ],
     ) -> _Transition:
@@ -4973,7 +4931,7 @@ struct Effect[A: Movable & Deinitable, E: Movable & Deinitable, R: HasMemory](
         C: Movable & Deinitable,
         Op: PendingOperation,
     ](
-        capture: Pointer[UInt8, MutUntrackedOrigin],
+        capture: Pointer[UInt8, MutUnsafeUntrackedOrigin],
         var input: Optional[ErasedLease],
         var admission: Optional[ErasedLease],
         mut env: Self.R,
@@ -5072,7 +5030,7 @@ struct Effect[A: Movable & Deinitable, E: Movable & Deinitable, R: HasMemory](
         C: Movable & Deinitable,
         Op: PendingOperation,
     ](
-        capture: Pointer[UInt8, MutUntrackedOrigin],
+        capture: Pointer[UInt8, MutUnsafeUntrackedOrigin],
         var input: Optional[ErasedLease],
         var admission: Optional[ErasedLease],
         mut env: Self.R,
@@ -5100,7 +5058,7 @@ struct Effect[A: Movable & Deinitable, E: Movable & Deinitable, R: HasMemory](
         C: Movable & Deinitable,
         Op: PendingOperation,
     ](
-        capture: Pointer[UInt8, MutUntrackedOrigin],
+        capture: Pointer[UInt8, MutUnsafeUntrackedOrigin],
         var input: Optional[ErasedLease],
         var admission: Optional[ErasedLease],
         mut env: Self.R,
@@ -5109,9 +5067,9 @@ struct Effect[A: Movable & Deinitable, E: Movable & Deinitable, R: HasMemory](
         on_memory: Optional[def(MemoryError) thin -> Self.E],
         factory: def(C, mut Self.R, RunContext) thin raises MemoryError -> Op,
         poll: def(
-            Pointer[UInt8, MutUntrackedOrigin], mut RunContext
+            Pointer[UInt8, MutUnsafeUntrackedOrigin], mut RunContext
         ) thin -> Optional[ErasedLease],
-        settle_loss: def(Pointer[UInt8, MutUntrackedOrigin]) thin -> Optional[
+        settle_loss: def(Pointer[UInt8, MutUnsafeUntrackedOrigin]) thin -> Optional[
             ErasedLease
         ],
     ) -> _Transition:
@@ -5181,7 +5139,7 @@ struct Effect[A: Movable & Deinitable, E: Movable & Deinitable, R: HasMemory](
     @staticmethod
     def _interrupt_pending[
         Op: PendingOperation
-    ](pointer: Pointer[UInt8, MutUntrackedOrigin],):
+    ](pointer: Pointer[UInt8, MutUnsafeUntrackedOrigin],):
         var frame = pointer.unsafe_bitcast[_PendingFrame[Op, Self.E]]()
         if not frame[].refused_root:
             frame[].operation.request_interrupt()
@@ -5190,7 +5148,7 @@ struct Effect[A: Movable & Deinitable, E: Movable & Deinitable, R: HasMemory](
     def _poll_pending[
         Op: PendingOperation
     ](
-        pointer: Pointer[UInt8, MutUntrackedOrigin], mut context: RunContext
+        pointer: Pointer[UInt8, MutUnsafeUntrackedOrigin], mut context: RunContext
     ) -> Optional[ErasedLease]:
         var frame = pointer.unsafe_bitcast[_PendingFrame[Op, Self.E]]()
         var outcome = frame[].poll(context)
@@ -5328,7 +5286,7 @@ struct Effect[A: Movable & Deinitable, E: Movable & Deinitable, R: HasMemory](
     def _poll_pending_reason[
         Op: PendingOperation
     ](
-        pointer: Pointer[UInt8, MutUntrackedOrigin], mut context: RunContext
+        pointer: Pointer[UInt8, MutUnsafeUntrackedOrigin], mut context: RunContext
     ) -> Optional[ErasedLease]:
         var frame = pointer.unsafe_bitcast[_PendingFrame[Op, Self.E]]()
         var outcome = frame[].poll(context)
@@ -5402,7 +5360,7 @@ struct Effect[A: Movable & Deinitable, E: Movable & Deinitable, R: HasMemory](
     def _poll_pending_bounded[
         Op: PendingOperation, cleanup_bound: Int
     ](
-        pointer: Pointer[UInt8, MutUntrackedOrigin], mut context: RunContext
+        pointer: Pointer[UInt8, MutUnsafeUntrackedOrigin], mut context: RunContext
     ) -> Optional[ErasedLease]:
         var frame = pointer.unsafe_bitcast[_PendingFrame[Op, Self.E]]()
         var outcome = frame[].poll(context)
@@ -5423,7 +5381,7 @@ struct Effect[A: Movable & Deinitable, E: Movable & Deinitable, R: HasMemory](
     @staticmethod
     def _loss_pending[
         Op: PendingOperation
-    ](pointer: Pointer[UInt8, MutUntrackedOrigin]) -> Optional[ErasedLease]:
+    ](pointer: Pointer[UInt8, MutUnsafeUntrackedOrigin]) -> Optional[ErasedLease]:
         # SAFETY: constructor-paired Op/E/bound matches this retained frame;
         # its terminal output was admitted before the business factory.
         var frame = pointer.unsafe_bitcast[_PendingFrame[Op, Self.E]]()
@@ -5453,7 +5411,7 @@ struct Effect[A: Movable & Deinitable, E: Movable & Deinitable, R: HasMemory](
     @staticmethod
     def _loss_pending_reason[
         Op: PendingOperation
-    ](pointer: Pointer[UInt8, MutUntrackedOrigin]) -> Optional[ErasedLease]:
+    ](pointer: Pointer[UInt8, MutUnsafeUntrackedOrigin]) -> Optional[ErasedLease]:
         # SAFETY: constructor-paired Op/E/bound matches this retained frame;
         # its terminal output was admitted before the business factory.
         var frame = pointer.unsafe_bitcast[_PendingFrame[Op, Self.E]]()
@@ -5476,7 +5434,7 @@ struct Effect[A: Movable & Deinitable, E: Movable & Deinitable, R: HasMemory](
     @staticmethod
     def _loss_pending_bounded[
         Op: PendingOperation, cleanup_bound: Int
-    ](pointer: Pointer[UInt8, MutUntrackedOrigin]) -> Optional[ErasedLease]:
+    ](pointer: Pointer[UInt8, MutUnsafeUntrackedOrigin]) -> Optional[ErasedLease]:
         # SAFETY: constructor-paired Op/E/bound matches this retained frame;
         # its terminal output was admitted before the business factory.
         var frame = pointer.unsafe_bitcast[_PendingFrame[Op, Self.E]]()
@@ -5505,7 +5463,6 @@ struct Effect[A: Movable & Deinitable, E: Movable & Deinitable, R: HasMemory](
             exit = _root_refusal_exit(exit^)
         return slot^.initialize(exit^)._unsafe_erase()
 
-    @inline(.always)
     def map[
         B: Movable & Deinitable,
         transform: def(var Self.A) thin -> B,
@@ -5574,7 +5531,7 @@ struct Effect[A: Movable & Deinitable, E: Movable & Deinitable, R: HasMemory](
         B: Movable & Deinitable,
         next_step: def(var Self.A, mut Self.R) thin -> Outcome[B, Self.E],
     ](
-        capture: Pointer[UInt8, MutUntrackedOrigin],
+        capture: Pointer[UInt8, MutUnsafeUntrackedOrigin],
         var input: Optional[ErasedLease],
         var admission: Optional[ErasedLease],
         mut env: Self.R,
@@ -5676,7 +5633,7 @@ struct Effect[A: Movable & Deinitable, E: Movable & Deinitable, R: HasMemory](
         on_memory: def(MemoryError) thin -> Self.E,
         child_cleanup_bound: Int,
     ](
-        capture: Pointer[UInt8, MutUntrackedOrigin],
+        capture: Pointer[UInt8, MutUnsafeUntrackedOrigin],
         var input: Optional[ErasedLease],
         var admission: Optional[ErasedLease],
         mut env: Self.R,
@@ -5700,13 +5657,12 @@ struct Effect[A: Movable & Deinitable, E: Movable & Deinitable, R: HasMemory](
         )
 
     @staticmethod
-    @inline(.always)
     def _invoke_bind_policy[
         B: Movable & Deinitable,
         child_cleanup_bound: Int,
         Next: def(var Self.A, mut Self.R) -> Effect[B, Self.E, Self.R],
     ](
-        capture: Pointer[UInt8, MutUntrackedOrigin],
+        capture: Pointer[UInt8, MutUnsafeUntrackedOrigin],
         var input: Optional[ErasedLease],
         var admission: Optional[ErasedLease],
         mut env: Self.R,
@@ -5848,7 +5804,7 @@ struct Effect[A: Movable & Deinitable, E: Movable & Deinitable, R: HasMemory](
         B: Movable & Deinitable,
         on_memory: def(MemoryError) thin -> Self.E,
     ](
-        capture: Pointer[UInt8, MutUntrackedOrigin],
+        capture: Pointer[UInt8, MutUnsafeUntrackedOrigin],
         var input: Optional[ErasedLease],
         var admission: Optional[ErasedLease],
         mut env: Self.R,
@@ -5978,7 +5934,7 @@ struct Effect[A: Movable & Deinitable, E: Movable & Deinitable, R: HasMemory](
     def _invoke_zip_pair[
         B: Movable & Deinitable
     ](
-        capture: Pointer[UInt8, MutUntrackedOrigin],
+        capture: Pointer[UInt8, MutUnsafeUntrackedOrigin],
         var input: Optional[ErasedLease],
         var admission: Optional[ErasedLease],
         mut env: Self.R,
@@ -6289,7 +6245,7 @@ struct Effect[A: Movable & Deinitable, E: Movable & Deinitable, R: HasMemory](
         var loss_context = context._cleanup_context()
         var environment = clone_environment(capture.environment)
         var program = Pointer[
-            Effect[Self.A, Self.E, Inner], ImmUntrackedOrigin
+            Effect[Self.A, Self.E, Inner], ImmUnsafeUntrackedOrigin
         ](unsafe_from_address=Int(Pointer(to=capture.program)))
         return _ProvidedOperation[Self.A, Self.E, Inner](
             unsafe_program=program,
@@ -6310,7 +6266,7 @@ struct Effect[A: Movable & Deinitable, E: Movable & Deinitable, R: HasMemory](
         # SAFETY: the pending node retains capture until this operation and
         # its borrowed cursor have settled and retired.
         var program = Pointer[
-            Effect[Self.A, Self.E, Inner], ImmUntrackedOrigin
+            Effect[Self.A, Self.E, Inner], ImmUnsafeUntrackedOrigin
         ](unsafe_from_address=Int(Pointer(to=capture.program)))
         try:
             var environment = clone_environment(capture.environment)
@@ -6502,7 +6458,7 @@ struct Effect[A: Movable & Deinitable, E: Movable & Deinitable, R: HasMemory](
         transform: def(var Self.E) thin -> E2,
         cleanup_bound: Int,
     ](
-        capture: Pointer[UInt8, MutUntrackedOrigin],
+        capture: Pointer[UInt8, MutUnsafeUntrackedOrigin],
         var input: Optional[ErasedLease],
         var admission: Optional[ErasedLease],
         mut env: Self.R,
@@ -6565,7 +6521,7 @@ struct Effect[A: Movable & Deinitable, E: Movable & Deinitable, R: HasMemory](
         transform: def(C, var Self.E) thin -> E2,
         cleanup_bound: Int,
     ](
-        capture: Pointer[UInt8, MutUntrackedOrigin],
+        capture: Pointer[UInt8, MutUnsafeUntrackedOrigin],
         var input: Optional[ErasedLease],
         var admission: Optional[ErasedLease],
         mut env: Self.R,
@@ -6685,7 +6641,7 @@ struct Effect[A: Movable & Deinitable, E: Movable & Deinitable, R: HasMemory](
         E2: Movable & Deinitable,
         cleanup_bound: Int,
     ](
-        capture: Optional[Pointer[UInt8, MutUntrackedOrigin]],
+        capture: Optional[Pointer[UInt8, MutUnsafeUntrackedOrigin]],
         mut env: Self.R,
         work: PreparedMemory,
         cleanup: PreparedMemory,
@@ -6716,7 +6672,7 @@ struct Effect[A: Movable & Deinitable, E: Movable & Deinitable, R: HasMemory](
     def _prepare_error[
         E2: Movable & Deinitable, cleanup_bound: Int
     ](
-        capture: Optional[Pointer[UInt8, MutUntrackedOrigin]],
+        capture: Optional[Pointer[UInt8, MutUnsafeUntrackedOrigin]],
         mut env: Self.R,
         work: PreparedMemory,
         cleanup: PreparedMemory,
@@ -6839,7 +6795,7 @@ struct Effect[A: Movable & Deinitable, E: Movable & Deinitable, R: HasMemory](
         transform: def(C, var Exit[Self.A, Self.E]) thin -> Exit[B, E2],
         cancel_success: Bool,
     ](
-        capture: Pointer[UInt8, MutUntrackedOrigin],
+        capture: Pointer[UInt8, MutUnsafeUntrackedOrigin],
         var input: Optional[ErasedLease],
         var admission: Optional[ErasedLease],
         mut env: Self.R,
@@ -7069,7 +7025,7 @@ struct Effect[A: Movable & Deinitable, E: Movable & Deinitable, R: HasMemory](
         next: def(C, var Self.A, mut Self.R) thin -> Effect[B, Self.E, Self.R],
         child_cleanup_bound: Int,
     ](
-        capture: Pointer[UInt8, MutUntrackedOrigin],
+        capture: Pointer[UInt8, MutUnsafeUntrackedOrigin],
         var input: Optional[ErasedLease],
         var admission: Optional[ErasedLease],
         mut env: Self.R,
@@ -7174,7 +7130,7 @@ struct Effect[A: Movable & Deinitable, E: Movable & Deinitable, R: HasMemory](
         ],
         child_cleanup_bound: Int,
     ](
-        capture: Pointer[UInt8, MutUntrackedOrigin],
+        capture: Pointer[UInt8, MutUnsafeUntrackedOrigin],
         var input: Optional[ErasedLease],
         var admission: Optional[ErasedLease],
         mut env: Self.R,
@@ -7213,7 +7169,6 @@ struct Effect[A: Movable & Deinitable, E: Movable & Deinitable, R: HasMemory](
             next_step,
         )
 
-    @inline(.always)
     def flat_map[
         B: Movable & Deinitable,
         next: def(var Self.A, mut Self.R) thin -> Effect[B, Self.E, Self.R],
@@ -7225,7 +7180,6 @@ struct Effect[A: Movable & Deinitable, E: Movable & Deinitable, R: HasMemory](
             B, next, on_memory, child_cleanup_bound=child_cleanup_bound
         ](storage)
 
-    @inline(.always)
     def catch_all[
         handler: def(var Self.E, mut Self.R) thin -> Self,
         on_memory: def(MemoryError) thin -> Self.E,
@@ -7240,7 +7194,6 @@ struct Effect[A: Movable & Deinitable, E: Movable & Deinitable, R: HasMemory](
     ](capture: NoneType, var error: Self.E, mut env: Self.R) -> Self:
         return handler(error^, env)
 
-    @inline(.always)
     def catch_all_with[
         C: Movable & Deinitable,
         handler: def(C, var Self.E, mut Self.R) thin -> Self,
@@ -7308,7 +7261,7 @@ struct Effect[A: Movable & Deinitable, E: Movable & Deinitable, R: HasMemory](
         C: Movable & Deinitable,
         handler: def(C, var Self.E, mut Self.R) thin -> Self,
     ](
-        capture: Pointer[UInt8, MutUntrackedOrigin],
+        capture: Pointer[UInt8, MutUnsafeUntrackedOrigin],
         var input: Optional[ErasedLease],
         var admission: Optional[ErasedLease],
         mut env: Self.R,
@@ -7420,7 +7373,7 @@ struct Effect[A: Movable & Deinitable, E: Movable & Deinitable, R: HasMemory](
         E2: Movable & Deinitable,
         transform: def(var Exit[Self.A, Self.E]) thin -> Exit[B, E2],
     ](
-        capture: Pointer[UInt8, MutUntrackedOrigin],
+        capture: Pointer[UInt8, MutUnsafeUntrackedOrigin],
         var input: Optional[ErasedLease],
         var admission: Optional[ErasedLease],
         mut env: Self.R,
@@ -7512,7 +7465,7 @@ struct Effect[A: Movable & Deinitable, E: Movable & Deinitable, R: HasMemory](
 
     @staticmethod
     def _invoke_mask_start(
-        capture: Pointer[UInt8, MutUntrackedOrigin],
+        capture: Pointer[UInt8, MutUnsafeUntrackedOrigin],
         var input: Optional[ErasedLease],
         var admission: Optional[ErasedLease],
         mut env: Self.R,
@@ -7526,7 +7479,7 @@ struct Effect[A: Movable & Deinitable, E: Movable & Deinitable, R: HasMemory](
 
     @staticmethod
     def _prepare_unmask(
-        capture: Optional[Pointer[UInt8, MutUntrackedOrigin]],
+        capture: Optional[Pointer[UInt8, MutUnsafeUntrackedOrigin]],
         mut env: Self.R,
         work: PreparedMemory,
         cleanup: PreparedMemory,
@@ -7542,7 +7495,7 @@ struct Effect[A: Movable & Deinitable, E: Movable & Deinitable, R: HasMemory](
 
     @staticmethod
     def _invoke_unmask(
-        capture: Pointer[UInt8, MutUntrackedOrigin],
+        capture: Pointer[UInt8, MutUnsafeUntrackedOrigin],
         var input: Optional[ErasedLease],
         var admission: Optional[ErasedLease],
         mut env: Self.R,
@@ -7814,7 +7767,6 @@ struct Effect[A: Movable & Deinitable, E: Movable & Deinitable, R: HasMemory](
         result._unsafe_cleanup_bound = bound
         return result^
 
-    @inline(.always)
     def flat_map_with_storage[
         C: Movable & Deinitable,
         B: Movable & Deinitable,
@@ -7837,7 +7789,6 @@ struct Effect[A: Movable & Deinitable, E: Movable & Deinitable, R: HasMemory](
             capture^, storage, construction._on_memory
         )
 
-    @inline(.always)
     def flat_map_once_with_storage[
         C: Movable & Deinitable,
         B: Movable & Deinitable,
@@ -8177,16 +8128,16 @@ struct Effect[A: Movable & Deinitable, E: Movable & Deinitable, R: HasMemory](
 
 
 struct _MaskRestore(Movable):
-    var _unsafe_context: Pointer[RunContext, MutUntrackedOrigin]
+    var _unsafe_context: Pointer[RunContext, MutUnsafeUntrackedOrigin]
     var base: Int
     var preserve_terminal_success: Bool
-    var step_frames: Optional[Pointer[_PreparedStepFrames, MutUntrackedOrigin]]
+    var step_frames: Optional[Pointer[_PreparedStepFrames, MutUnsafeUntrackedOrigin]]
     var continuation_frontier: Int
 
     def __init__(out self, mut context: RunContext):
         # SAFETY: this guard is confined to _unsafe_poll's call and explicitly
         # retired before that borrowed context can leave or move.
-        self._unsafe_context = Pointer[RunContext, MutUntrackedOrigin](
+        self._unsafe_context = Pointer[RunContext, MutUnsafeUntrackedOrigin](
             unsafe_from_address=Int(Pointer(to=context))
         )
         self.base = context.mask_depth
@@ -8216,11 +8167,11 @@ struct _GraphState[
 
     var _unsafe_input: Optional[ErasedLease]
     var _unsafe_stack: Optional[ErasedLease]
-    var _unsafe_cursor: Optional[Pointer[_Node[Self.R], MutUntrackedOrigin]]
+    var _unsafe_cursor: Optional[Pointer[_Node[Self.R], MutUnsafeUntrackedOrigin]]
     var _unsafe_pending: Optional[_Pending]
     var _unsafe_admissions: Optional[ErasedLease]
     var _unsafe_admission_tail: Optional[
-        Pointer[_Admission, MutUntrackedOrigin]
+        Pointer[_Admission, MutUnsafeUntrackedOrigin]
     ]
     var _selected_memory: Optional[PreparedMemory]
     var _environment_memory: Optional[PreparedMemory]
@@ -8285,7 +8236,7 @@ struct _GraphState[
 
     def _prepare_graph(
         mut self,
-        entry: Pointer[_Node[Self.R], MutUntrackedOrigin],
+        entry: Pointer[_Node[Self.R], MutUnsafeUntrackedOrigin],
         mut env: Self.R,
         context: RunContext,
     ) raises MemoryError:
@@ -8305,7 +8256,7 @@ struct _GraphState[
                     if not cleanup:
                         cleanup = context.cleanup_memory(self._work_memory())
                     var capture: Optional[
-                        Pointer[UInt8, MutUntrackedOrigin]
+                        Pointer[UInt8, MutUnsafeUntrackedOrigin]
                     ] = None
                     if case .some(ref owner) = cursor[].capture:
                         capture = owner._unsafe_data()
@@ -8337,7 +8288,7 @@ struct _GraphState[
                             _RunFrame[Self.R]
                         ]()
                         var resume: Optional[
-                            Pointer[_Node[Self.R], MutUntrackedOrigin]
+                            Pointer[_Node[Self.R], MutUnsafeUntrackedOrigin]
                         ] = None
                         if cursor[].next:
                             resume = (
@@ -8573,7 +8524,7 @@ struct _GraphState[
             )
         if self._prepared_frames:
             context._unsafe_step_frames = Pointer[
-                _PreparedStepFrames, MutUntrackedOrigin
+                _PreparedStepFrames, MutUnsafeUntrackedOrigin
             ](
                 unsafe_from_address=Int(
                     Pointer(to=self._prepared_frames.value())

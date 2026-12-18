@@ -85,7 +85,7 @@ struct _Traversal[
     var scope: SharedScope[Self.S.E]
     var construction: EffectConstruction[Self.S.E, Self.S.R]
     var memory: PreparedMemory
-    var environment: Pointer[Self.S.R, MutUntrackedOrigin]
+    var environment: Pointer[Self.S.R, MutUnsafeUntrackedOrigin]
     var order: Optional[SharedSlot[_TraversalOrder]]
     var slots: PreparedValues[Self.Slot]
     var values: PreparedValues[Optional[Self.S.A]]
@@ -118,7 +118,7 @@ struct _Traversal[
         var scope: SharedScope[Self.S.E],
         var construction: EffectConstruction[Self.S.E, Self.S.R],
         var memory: PreparedMemory,
-        environment: Pointer[Self.S.R, MutUntrackedOrigin],
+        environment: Pointer[Self.S.R, MutUnsafeUntrackedOrigin],
         count: Int,
     ):
         self.source = source^
@@ -155,7 +155,7 @@ struct _Traversal[
             capture.scope.try_clone(),
             capture.construction.try_clone(),
             context.work_memory(env.memory()).try_clone(),
-            Pointer[Self.S.R, MutUntrackedOrigin](
+            Pointer[Self.S.R, MutUnsafeUntrackedOrigin](
                 unsafe_from_address=Int(Pointer(to=env))
             ),
             count,

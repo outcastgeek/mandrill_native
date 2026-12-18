@@ -85,7 +85,26 @@ def validate_child_tuple[Children: __TupleLike & Movable & Deinitable]():
         ), "Every HTML child must conform to HtmlNode or Writable"
 
 
-@inline(.always)
+trait _EmitChildTuple:
+    def _emit_child_tuple_impl[
+        origin: MutOrigin
+    ](self, mut sink: HtmlSink[origin]):
+        ...
+
+
+__extension Tuple(_EmitChildTuple):
+    def _emit_child_tuple_impl[
+        origin: MutOrigin
+    ](self, mut sink: HtmlSink[origin]):
+        comptime n = len(Self.Ts)
+        comptime if n == 0:
+            return
+        comptime for i in range(n):
+            emit_child_item(self[i], sink)
+            if sink.has_error():
+                return
+
+
 def emit_child_tuple[
     Children: __TupleLike & Movable & Deinitable, origin: MutOrigin
 ](children: Children, mut sink: HtmlSink[origin]):
@@ -93,14 +112,10 @@ def emit_child_tuple[
     """
     comptime child_types = TypeList[Trait=AnyType, Children.__element_types]()
     comptime assert Children == Tuple[*child_types]
-    comptime n = len(child_types)
-    comptime if n == 0:
-        return
-    ref tup = rebind[Tuple[*child_types]](children)
-    comptime for i in range(n):
-        emit_child_item(tup[i], sink)
-        if sink.has_error():
-            return
+    comptime if conforms_to(Children, _EmitChildTuple):
+        children._emit_child_tuple_impl(sink)
+    else:
+        comptime assert False, "HTML children container must be a Tuple"
 
 
 def audit_child_tuple[Children: __TupleLike & Movable & Deinitable]():
@@ -125,12 +140,10 @@ struct RefNode[Inner: HtmlNode, origin: ImmOrigin](
     def __init__(out self, ptr: Pointer[Self.Inner, Self.origin]):
         self._ptr = ptr
 
-    @inline(.always)
     def emit_node[o: MutOrigin](self, mut sink: HtmlSink[o]):
         self._ptr[].emit_node(sink)
 
 
-@inline(.always)
 def ref_node[
     Inner: HtmlNode, o: ImmOrigin
 ](ref[o] inner: Inner) -> RefNode[Inner, o]:
@@ -164,7 +177,6 @@ struct EitherNode[T: AnyType, F: AnyType](
         require_owned_capture[Self.T]()
         require_owned_capture[Self.F]()
 
-    @inline(.always)
     def __init__(
         out self,
         condition: Bool,
@@ -181,7 +193,6 @@ struct EitherNode[T: AnyType, F: AnyType](
         self.when_true = when_true^
         self.when_false = when_false^
 
-    @inline(.always)
     def emit_node[o: MutOrigin](self, mut sink: HtmlSink[o]):
         if self.condition:
             emit_child_item(self.when_true, sink)
@@ -189,7 +200,6 @@ struct EitherNode[T: AnyType, F: AnyType](
             emit_child_item(self.when_false, sink)
 
 
-@inline(.always)
 def either[
     T: AnyType, F: AnyType
 ](condition: Bool, var when_true: T, var when_false: F) -> EitherNode[
@@ -222,7 +232,6 @@ struct WhenGroup[Children: HtmlNode](HtmlNode, UnsafeAuditedCapture):
         self.condition = condition
         self.children = children^
 
-    @inline(.always)
     def or_else[
         Alt: AnyType
     ](deinit self, var alt: Alt) -> EitherNode[
@@ -232,9 +241,8 @@ struct WhenGroup[Children: HtmlNode](HtmlNode, UnsafeAuditedCapture):
             self.condition, self.children^, alt^
         )
 
-    @inline(.always)
     def emit_node[o: MutOrigin](self, mut sink: HtmlSink[o]):
-        if not self.condition:
+        guard self.condition else:
             return
         self.children.emit_node(sink)
 
@@ -259,7 +267,6 @@ struct WhenMulti[*Cs: AnyType](HtmlNode, UnsafeAuditedCapture) where (
         self.condition = condition
         self.children = children^
 
-    @inline(.always)
     def or_else[
         Alt: AnyType
     ](deinit self, var alt: Alt) -> EitherNode[
@@ -271,9 +278,8 @@ struct WhenMulti[*Cs: AnyType](HtmlNode, UnsafeAuditedCapture) where (
             self.condition, FragMulti[*Self.Cs](self.children^), alt^
         )
 
-    @inline(.always)
     def emit_node[o: MutOrigin](self, mut sink: HtmlSink[o]):
-        if not self.condition:
+        guard self.condition else:
             return
         emit_child_tuple(self.children, sink)
 
@@ -285,13 +291,11 @@ struct WhenGate(Copyable, ImplicitlyCopyable, Movable):
 
     var condition: Bool
 
-    @inline(.always)
     def __getitem__[
         C0: Movable & Deinitable
     ](self, var c0: C0) -> WhenGroup[_Children1[C0]]:
         return WhenGroup[_Children1[C0]](self.condition, _Children1[C0](c0^))
 
-    @inline(.always)
     def __getitem__[
         C0: Movable & Deinitable, C1: Movable & Deinitable
     ](self, var c0: C0, var c1: C1) -> WhenGroup[_Children2[C0, C1]]:
@@ -299,7 +303,6 @@ struct WhenGate(Copyable, ImplicitlyCopyable, Movable):
             self.condition, _Children2[C0, C1](c0^, c1^)
         )
 
-    @inline(.always)
     def __getitem__[
         C0: Movable & Deinitable,
         C1: Movable & Deinitable,
@@ -311,7 +314,6 @@ struct WhenGate(Copyable, ImplicitlyCopyable, Movable):
             self.condition, _Children3[C0, C1, C2](c0^, c1^, c2^)
         )
 
-    @inline(.always)
     def __getitem__[
         C0: Movable & Deinitable,
         C1: Movable & Deinitable,
@@ -324,7 +326,6 @@ struct WhenGate(Copyable, ImplicitlyCopyable, Movable):
             self.condition, _Children4[C0, C1, C2, C3](c0^, c1^, c2^, c3^)
         )
 
-    @inline(.always)
     def __getitem__[
         C0: Movable & Deinitable,
         C1: Movable & Deinitable,
@@ -339,7 +340,6 @@ struct WhenGate(Copyable, ImplicitlyCopyable, Movable):
             _Children5[C0, C1, C2, C3, C4](c0^, c1^, c2^, c3^, c4^),
         )
 
-    @inline(.always)
     def __getitem__[
         C0: Movable & Deinitable,
         C1: Movable & Deinitable,
@@ -361,7 +361,6 @@ struct WhenGate(Copyable, ImplicitlyCopyable, Movable):
             _Children6[C0, C1, C2, C3, C4, C5](c0^, c1^, c2^, c3^, c4^, c5^),
         )
 
-    @inline(.always)
     def __getitem__[
         C0: Movable & Deinitable,
         C1: Movable & Deinitable,
@@ -387,7 +386,6 @@ struct WhenGate(Copyable, ImplicitlyCopyable, Movable):
             ),
         )
 
-    @inline(.always)
     def __getitem__[
         C0: Movable & Deinitable,
         C1: Movable & Deinitable,
@@ -415,7 +413,6 @@ struct WhenGate(Copyable, ImplicitlyCopyable, Movable):
             ),
         )
 
-    @inline(.always)
     def __getitem__[
         *Cs: AnyType
     ](self, var *children: *Cs) -> WhenMulti[*Cs] where (
@@ -454,7 +451,6 @@ struct FragMulti[*Cs: AnyType](HtmlNode, UnsafeAuditedCapture) where (
         validate_child_pack[*Self.Cs]()
         self.children = children^
 
-    @inline(.always)
     def emit_node[o: MutOrigin](self, mut sink: HtmlSink[o]):
         emit_child_tuple(self.children, sink)
 
@@ -465,23 +461,19 @@ struct FragBuilder(Copyable, ImplicitlyCopyable, Movable):
     def __init__(out self):
         pass
 
-    @inline(.always)
     def __call__(self) -> EmptyNode:
         return EmptyNode()
 
-    @inline(.always)
     def __getitem__[
         C0: Movable & Deinitable
     ](self, var c0: C0) -> _Children1[C0]:
         return _Children1[C0](c0^)
 
-    @inline(.always)
     def __getitem__[
         C0: Movable & Deinitable, C1: Movable & Deinitable
     ](self, var c0: C0, var c1: C1) -> _Children2[C0, C1]:
         return _Children2[C0, C1](c0^, c1^)
 
-    @inline(.always)
     def __getitem__[
         C0: Movable & Deinitable,
         C1: Movable & Deinitable,
@@ -489,7 +481,6 @@ struct FragBuilder(Copyable, ImplicitlyCopyable, Movable):
     ](self, var c0: C0, var c1: C1, var c2: C2) -> _Children3[C0, C1, C2]:
         return _Children3[C0, C1, C2](c0^, c1^, c2^)
 
-    @inline(.always)
     def __getitem__[
         C0: Movable & Deinitable,
         C1: Movable & Deinitable,
@@ -500,7 +491,6 @@ struct FragBuilder(Copyable, ImplicitlyCopyable, Movable):
     ]:
         return _Children4[C0, C1, C2, C3](c0^, c1^, c2^, c3^)
 
-    @inline(.always)
     def __getitem__[
         C0: Movable & Deinitable,
         C1: Movable & Deinitable,
@@ -512,7 +502,6 @@ struct FragBuilder(Copyable, ImplicitlyCopyable, Movable):
     ) -> _Children5[C0, C1, C2, C3, C4]:
         return _Children5[C0, C1, C2, C3, C4](c0^, c1^, c2^, c3^, c4^)
 
-    @inline(.always)
     def __getitem__[
         C0: Movable & Deinitable,
         C1: Movable & Deinitable,
@@ -531,7 +520,6 @@ struct FragBuilder(Copyable, ImplicitlyCopyable, Movable):
     ) -> _Children6[C0, C1, C2, C3, C4, C5]:
         return _Children6[C0, C1, C2, C3, C4, C5](c0^, c1^, c2^, c3^, c4^, c5^)
 
-    @inline(.always)
     def __getitem__[
         C0: Movable & Deinitable,
         C1: Movable & Deinitable,
@@ -554,7 +542,6 @@ struct FragBuilder(Copyable, ImplicitlyCopyable, Movable):
             c0^, c1^, c2^, c3^, c4^, c5^, c6^
         )
 
-    @inline(.always)
     def __getitem__[
         C0: Movable & Deinitable,
         C1: Movable & Deinitable,
@@ -579,7 +566,6 @@ struct FragBuilder(Copyable, ImplicitlyCopyable, Movable):
             c0^, c1^, c2^, c3^, c4^, c5^, c6^, c7^
         )
 
-    @inline(.always)
     def __getitem__[
         C0: Movable & Deinitable,
         C1: Movable & Deinitable,
@@ -606,7 +592,6 @@ struct FragBuilder(Copyable, ImplicitlyCopyable, Movable):
             c0^, c1^, c2^, c3^, c4^, c5^, c6^, c7^, c8^
         )
 
-    @inline(.always)
     def __getitem__[
         C0: Movable & Deinitable,
         C1: Movable & Deinitable,
@@ -635,7 +620,6 @@ struct FragBuilder(Copyable, ImplicitlyCopyable, Movable):
             c0^, c1^, c2^, c3^, c4^, c5^, c6^, c7^, c8^, c9^
         )
 
-    @inline(.always)
     def __getitem__[
         C0: Movable & Deinitable,
         C1: Movable & Deinitable,
@@ -666,7 +650,6 @@ struct FragBuilder(Copyable, ImplicitlyCopyable, Movable):
             c0^, c1^, c2^, c3^, c4^, c5^, c6^, c7^, c8^, c9^, c10^
         )
 
-    @inline(.always)
     def __getitem__[
         C0: Movable & Deinitable,
         C1: Movable & Deinitable,
@@ -699,7 +682,6 @@ struct FragBuilder(Copyable, ImplicitlyCopyable, Movable):
             c0^, c1^, c2^, c3^, c4^, c5^, c6^, c7^, c8^, c9^, c10^, c11^
         )
 
-    @inline(.always)
     def __getitem__[
         *Cs: AnyType
     ](self, var *children: *Cs) -> FragMulti[*Cs] where (
@@ -1077,7 +1059,6 @@ struct ConditionalAttr[A: HtmlAttr](HtmlAttr, UnsafeAuditedCapture):
         if self.condition:
             self.attr.emit_class_parts(sink, has_any)
 
-    @inline(.always)
     def emit_style_parts[
         o: MutOrigin
     ](
@@ -1096,7 +1077,6 @@ struct ConditionalAttr[A: HtmlAttr](HtmlAttr, UnsafeAuditedCapture):
         if self.condition:
             self.attr.collect_event_suffixes(names)
 
-    @inline(.always)
     def emit_event_parts[
         o: MutOrigin
     ](
@@ -1112,29 +1092,26 @@ struct ConditionalAttr[A: HtmlAttr](HtmlAttr, UnsafeAuditedCapture):
             )
 
 
-@inline(.always)
 def nonempty_attr[
     o: ImmOrigin, //, Name: StaticString
 ](val: StringSpan[o]) -> OptionalAttr[Name, o]:
     """Emit `<Name>="..."` only when `val` is non-empty (zero heap allocation).
     """
-    if len(val.as_bytes()) == 0:
+    guard len(val.as_bytes()) > 0 else:
         return OptionalAttr[Name, o](None)
     return OptionalAttr[Name, o](Optional(val))
 
 
-@inline(.always)
 def nonempty_url_attr[
     o: ImmOrigin, //, Name: StaticString
 ](val: StringSpan[o]) -> OptionalUrlAttr[Name, o]:
     """Emit sanitized URL `<Name>="..."` only when `val` is non-empty (zero heap allocation).
     """
-    if len(val.as_bytes()) == 0:
+    guard len(val.as_bytes()) > 0 else:
         return OptionalUrlAttr[Name, o](None)
     return OptionalUrlAttr[Name, o](Optional(val))
 
 
-@inline(.always)
 def data[
     o: ImmOrigin, //, Suffix: StaticString
 ](val: StringSpan[o]) -> PrefixedStaticAttr["data-", Suffix, o]:
@@ -1143,7 +1120,6 @@ def data[
     return PrefixedStaticAttr["data-", Suffix, o](val)
 
 
-@inline(.always)
 def data_w[
     Suffix: StaticString, V: Writable & Movable & Deinitable
 ](var val: V) -> PrefixedWritableAttr["data-", Suffix, V]:
@@ -1152,17 +1128,15 @@ def data_w[
     return PrefixedWritableAttr["data-", Suffix, V](val^)
 
 
-@inline(.always)
 def data_nonempty[
     o: ImmOrigin, //, Suffix: StaticString
 ](val: StringSpan[o]) -> OptionalPrefixedAttr["data-", Suffix, o]:
     """Emit `data-<Suffix>="..."` only when `val` is non-empty."""
-    if len(val.as_bytes()) == 0:
+    guard len(val.as_bytes()) > 0 else:
         return OptionalPrefixedAttr["data-", Suffix, o](None)
     return OptionalPrefixedAttr["data-", Suffix, o](Optional(val))
 
 
-@inline(.always)
 def aria[
     o: ImmOrigin, //, Suffix: StaticString
 ](val: StringSpan[o]) -> PrefixedStaticAttr["aria-", Suffix, o]:
@@ -1171,7 +1145,6 @@ def aria[
     return PrefixedStaticAttr["aria-", Suffix, o](val)
 
 
-@inline(.always)
 def aria_w[
     Suffix: StaticString, V: Writable & Movable & Deinitable
 ](var val: V) -> PrefixedWritableAttr["aria-", Suffix, V]:
@@ -1204,7 +1177,6 @@ struct OpenTagScope[
     var _sink: Pointer[HtmlSink[Self.buf_origin], Self.sink_origin]
     var _opened: Bool
 
-    @inline(.always)
     def __init__(
         out self,
         var tag: Self.OpenT,
@@ -1257,11 +1229,10 @@ struct HtmlWriter[
         """Emit HTML-escaped text directly into the underlying `HtmlSink`."""
         self._sink[].write_escaped_bytes(content.as_bytes())
 
-    @inline(.always)
     def write_writable[T: Writable](mut self, value: T):
         """Format and HTML-escape any `Writable` directly into the underlying `HtmlSink`.
         """
-        if not self._sink[].is_emitting():
+        guard self._sink[].is_emitting() else:
             return
         var writer = HtmlEscapingWriter(self._sink)
         value.write_to(writer)
@@ -1272,7 +1243,6 @@ struct HtmlWriter[
         """
         return self._sink[].has_error()
 
-    @inline(.always)
     def open[
         OpenT: OpenableTag
     ](mut self, var open_tag: OpenT) -> OpenTagScope[
@@ -1297,13 +1267,11 @@ struct BlockNode[
     def __init__(out self, var f: Self.F):
         self._f = f^
 
-    @inline(.always)
     def emit_node[o: MutOrigin](self, mut sink: HtmlSink[o]):
         var writer = HtmlWriter(Pointer(to=sink))
         self._f(writer)
 
 
-@inline(.always)
 def block[
     F: def[bo: MutOrigin, so: MutOrigin](mut HtmlWriter[bo, so]) -> None
 ](var f: F) -> BlockNode[F]:
@@ -1313,19 +1281,18 @@ def block[
 
 
 struct EachBlockNode[
-    T: Copyable & Deinitable,
+    T: Movable & Deinitable,
     io: ImmOrigin,
     F: def[bo: MutOrigin, so: MutOrigin](
         mut HtmlWriter[bo, so], T, Int
     ) -> None,
 ](HtmlNode):
-    """Dynamic iteration over a borrowed `Span[T]` invoking a capturing closure per item.
+    """Zero-copy dynamic iteration over a borrowed `Span[T]` invoking a capturing closure per item.
     """
 
     var items: Span[mut=False, Self.T, Self.io]
     var _f: Self.F
 
-    @inline(.always)
     def __init__(
         out self,
         items: Span[mut=False, Self.T, Self.io],
@@ -1334,32 +1301,59 @@ struct EachBlockNode[
         self.items = items
         self._f = f^
 
-    @inline(.always)
     def emit_node[o: MutOrigin](self, mut sink: HtmlSink[o]):
         var writer = HtmlWriter(Pointer(to=sink))
         for i in range(len(self.items)):
-            self._f(writer, self.items[i].copy(), i)
+            self._f(writer, self.items[i], i)
             if sink.has_error():
                 return
 
 
-@inline(.always)
 def each_block[
-    T: Copyable & Deinitable,
+    T: Movable & Deinitable,
     io: ImmOrigin,
+    //,
     F: def[bo: MutOrigin, so: MutOrigin](
         mut HtmlWriter[bo, so], T, Int
     ) -> None,
 ](items: Span[mut=False, T, io], var f: F) -> EachBlockNode[T, io, F]:
-    """Iterate `items` calling a capturing `def(mut w: HtmlWriter, item: T, idx: Int)` closure.
+    """Iterate `items` calling a zero-copy capturing `def(mut w: HtmlWriter, item: T, idx: Int)` closure.
     """
     return EachBlockNode[T, io, F](items, f^)
 
 
-@inline(.always)
-def each[
-    T: Copyable & Deinitable,
+def each_block[
+    T: Movable & Deinitable,
     io: ImmOrigin,
+    //,
+    F: def[bo: MutOrigin, so: MutOrigin](
+        mut HtmlWriter[bo, so], T, Int
+    ) -> None,
+](ref[io] items: List[T], var f: F) -> EachBlockNode[
+    T, List[T]._InteriorOrigin[io], F
+]:
+    """Iterate a `List[T]` directly with interior-origin tracking and zero item copies.
+    """
+    return EachBlockNode[T, List[T]._InteriorOrigin[io], F](Span(items), f^)
+
+
+def each_block[
+    T: Movable & Deinitable,
+    N: Int,
+    io: ImmOrigin,
+    //,
+    F: def[bo: MutOrigin, so: MutOrigin](
+        mut HtmlWriter[bo, so], T, Int
+    ) -> None,
+](ref[io] items: Array[T, N], var f: F) -> EachBlockNode[T, io, F]:
+    """Iterate a fixed-size `Array[T, N]` directly with zero item copies."""
+    return EachBlockNode[T, io, F](Span(items), f^)
+
+
+def each[
+    T: Movable & Deinitable,
+    io: ImmOrigin,
+    //,
     F: def[bo: MutOrigin, so: MutOrigin](
         mut HtmlWriter[bo, so], T, Int
     ) -> None,
@@ -1368,18 +1362,45 @@ def each[
     return EachBlockNode[T, io, F](items, f^)
 
 
+def each[
+    T: Movable & Deinitable,
+    io: ImmOrigin,
+    //,
+    F: def[bo: MutOrigin, so: MutOrigin](
+        mut HtmlWriter[bo, so], T, Int
+    ) -> None,
+](ref[io] items: List[T], var f: F) -> EachBlockNode[
+    T, List[T]._InteriorOrigin[io], F
+]:
+    """Shorthand alias for `each_block(list, f^)` with interior-origin tracking.
+    """
+    return EachBlockNode[T, List[T]._InteriorOrigin[io], F](Span(items), f^)
+
+
+def each[
+    T: Movable & Deinitable,
+    N: Int,
+    io: ImmOrigin,
+    //,
+    F: def[bo: MutOrigin, so: MutOrigin](
+        mut HtmlWriter[bo, so], T, Int
+    ) -> None,
+](ref[io] items: Array[T, N], var f: F) -> EachBlockNode[T, io, F]:
+    """Shorthand alias for `each_block(array, f^)`."""
+    return EachBlockNode[T, io, F](Span(items), f^)
+
+
 struct ForEachNode[
     T: Movable & Deinitable,
     io: ImmOrigin,
     F: def[bo: MutOrigin, so: MutOrigin](mut HtmlWriter[bo, so], T) -> None,
 ](HtmlNode):
-    """Zero-copy loop over `Span[T]` / `List[T]` / `Array[T, N]` invoking `lambda (mut w: HtmlWriter, item: T)`.
+    """Zero-copy loop over `Span[T]` / `List[T]` / `Array[T, N]` invoking `lambda (mut w: HtmlWriter, item)`.
     """
 
     var items: Span[mut=False, Self.T, Self.io]
     var _f: Self.F
 
-    @inline(.always)
     def __init__(
         out self,
         items: Span[mut=False, Self.T, Self.io],
@@ -1388,7 +1409,6 @@ struct ForEachNode[
         self.items = items
         self._f = f^
 
-    @inline(.always)
     def emit_node[o: MutOrigin](self, mut sink: HtmlSink[o]):
         var writer = HtmlWriter(Pointer(to=sink))
         for i in range(len(self.items)):
@@ -1404,13 +1424,12 @@ struct ForEachIndexedNode[
         mut HtmlWriter[bo, so], T, Int
     ) -> None,
 ](HtmlNode):
-    """Zero-copy indexed loop over `Span[T]` / `List[T]` / `Array[T, N]` invoking `lambda (mut w: HtmlWriter, item: T, idx: Int)`.
+    """Zero-copy indexed loop over `Span[T]` / `List[T]` / `Array[T, N]` invoking `lambda (mut w: HtmlWriter, item, idx)`.
     """
 
     var items: Span[mut=False, Self.T, Self.io]
     var _f: Self.F
 
-    @inline(.always)
     def __init__(
         out self,
         items: Span[mut=False, Self.T, Self.io],
@@ -1419,7 +1438,6 @@ struct ForEachIndexedNode[
         self.items = items
         self._f = f^
 
-    @inline(.always)
     def emit_node[o: MutOrigin](self, mut sink: HtmlSink[o]):
         var writer = HtmlWriter(Pointer(to=sink))
         for i in range(len(self.items)):
@@ -1428,33 +1446,35 @@ struct ForEachIndexedNode[
                 return
 
 
-@inline(.always)
 def for_each[
     T: Movable & Deinitable,
     io: ImmOrigin,
+    //,
     F: def[bo: MutOrigin, so: MutOrigin](mut HtmlWriter[bo, so], T) -> None,
 ](items: Span[mut=False, T, io], var f: F) -> ForEachNode[T, io, F]:
-    """Iterate a borrowed `Span[T]` with zero item copies (`lambda (mut w: HtmlWriter, item: T): w << ...`).
+    """Iterate a borrowed `Span[T]` with zero item copies (`lambda (mut w: HtmlWriter, item): w << ...`).
     """
     return ForEachNode[T, io, F](items, f^)
 
 
-@inline(.always)
 def for_each[
     T: Movable & Deinitable,
     io: ImmOrigin,
+    //,
     F: def[bo: MutOrigin, so: MutOrigin](mut HtmlWriter[bo, so], T) -> None,
-](ref[io] items: List[T], var f: F) -> ForEachNode[T, io, F]:
+](ref[io] items: List[T], var f: F) -> ForEachNode[
+    T, List[T]._InteriorOrigin[io], F
+]:
     """Iterate a `List[T]` directly without `Span(...)` wrapper noise or item copies.
     """
-    return ForEachNode[T, io, F](Span(items), f^)
+    return ForEachNode[T, List[T]._InteriorOrigin[io], F](Span(items), f^)
 
 
-@inline(.always)
 def for_each[
     T: Movable & Deinitable,
     N: Int,
     io: ImmOrigin,
+    //,
     F: def[bo: MutOrigin, so: MutOrigin](mut HtmlWriter[bo, so], T) -> None,
 ](ref[io] items: Array[T, N], var f: F) -> ForEachNode[T, io, F]:
     """Iterate a fixed-size `Array[T, N]` directly without `Span(...)` wrapper noise or item copies.
@@ -1462,42 +1482,46 @@ def for_each[
     return ForEachNode[T, io, F](Span(items), f^)
 
 
-@inline(.always)
 def for_each[
     T: Movable & Deinitable,
     io: ImmOrigin,
+    //,
     F: def[bo: MutOrigin, so: MutOrigin](
         mut HtmlWriter[bo, so], T, Int
     ) -> None,
 ](items: Span[mut=False, T, io], var f: F) -> ForEachIndexedNode[T, io, F]:
-    """Iterate a borrowed `Span[T]` with index (`lambda (mut w: HtmlWriter, item: T, idx: Int): w << ...`).
+    """Iterate a borrowed `Span[T]` with index (`lambda (mut w: HtmlWriter, item, idx): w << ...`).
     """
     return ForEachIndexedNode[T, io, F](items, f^)
 
 
-@inline(.always)
 def for_each[
     T: Movable & Deinitable,
     io: ImmOrigin,
+    //,
     F: def[bo: MutOrigin, so: MutOrigin](
         mut HtmlWriter[bo, so], T, Int
     ) -> None,
-](ref[io] items: List[T], var f: F) -> ForEachIndexedNode[T, io, F]:
-    """Iterate a `List[T]` with index (`lambda (mut w: HtmlWriter, item: T, idx: Int): w << ...`).
+](ref[io] items: List[T], var f: F) -> ForEachIndexedNode[
+    T, List[T]._InteriorOrigin[io], F
+]:
+    """Iterate a `List[T]` with index (`lambda (mut w: HtmlWriter, item, idx): w << ...`).
     """
-    return ForEachIndexedNode[T, io, F](Span(items), f^)
+    return ForEachIndexedNode[T, List[T]._InteriorOrigin[io], F](
+        Span(items), f^
+    )
 
 
-@inline(.always)
 def for_each[
     T: Movable & Deinitable,
     N: Int,
     io: ImmOrigin,
+    //,
     F: def[bo: MutOrigin, so: MutOrigin](
         mut HtmlWriter[bo, so], T, Int
     ) -> None,
 ](ref[io] items: Array[T, N], var f: F) -> ForEachIndexedNode[T, io, F]:
-    """Iterate an `Array[T, N]` with index (`lambda (mut w: HtmlWriter, item: T, idx: Int): w << ...`).
+    """Iterate an `Array[T, N]` with index (`lambda (mut w: HtmlWriter, item, idx): w << ...`).
     """
     return ForEachIndexedNode[T, io, F](Span(items), f^)
 
@@ -1505,7 +1529,7 @@ def for_each[
 struct RepeatNode[
     F: def[bo: MutOrigin, so: MutOrigin](mut HtmlWriter[bo, so], Int) -> None
 ](HtmlNode):
-    """Declarative index loop `0 .. count - 1` invoking `lambda (mut w: HtmlWriter, i: Int)`.
+    """Declarative index loop `0 .. count - 1` invoking `lambda (mut w: HtmlWriter, i)`.
     """
 
     var count: Int
@@ -1526,9 +1550,43 @@ struct RepeatNode[
 def repeat[
     F: def[bo: MutOrigin, so: MutOrigin](mut HtmlWriter[bo, so], Int) -> None
 ](count: Int, var f: F) -> RepeatNode[F]:
-    """Emit `count` items using `lambda (mut w: HtmlWriter, i: Int): w << ...`.
+    """Emit `count` items using `lambda (mut w: HtmlWriter, i): w << ...`.
     """
     return RepeatNode[F](count, f^)
+
+
+struct WhenSomeOrNode[
+    T: Movable & Deinitable,
+    io: ImmOrigin,
+    F: def[bo: MutOrigin, so: MutOrigin](mut HtmlWriter[bo, so], T) -> None,
+    Alt: AnyType,
+](HtmlNode) where (conforms_to(Alt, Movable) and conforms_to(Alt, Deinitable)):
+    """Conditional `Optional[T]` emitter invoking `f` when `.some(val)` or emitting `alt` when `.none`.
+    """
+
+    var opt: Pointer[Optional[Self.T], Self.io]
+    var _f: Self.F
+    var alt: Self.Alt
+
+    def __init__(
+        out self,
+        opt: Pointer[Optional[Self.T], Self.io],
+        var f: Self.F,
+        var alt: Self.Alt,
+    ):
+        comptime assert conforms_to(Self.Alt, HtmlNode) or conforms_to(
+            Self.Alt, Writable
+        ), "WhenSomeOrNode fallback must conform to HtmlNode or Writable"
+        self.opt = opt
+        self._f = f^
+        self.alt = alt^
+
+    def emit_node[o: MutOrigin](self, mut sink: HtmlSink[o]):
+        if case .some(ref val) = self.opt[]:
+            var writer = HtmlWriter(Pointer(to=sink))
+            self._f(writer, val)
+        else:
+            emit_child_item(self.alt, sink)
 
 
 struct WhenSomeNode[
@@ -1536,7 +1594,7 @@ struct WhenSomeNode[
     io: ImmOrigin,
     F: def[bo: MutOrigin, so: MutOrigin](mut HtmlWriter[bo, so], T) -> None,
 ](HtmlNode):
-    """Conditional `Optional[T]` emitter invoking `lambda (mut w: HtmlWriter, val: T)` when present.
+    """Conditional `Optional[T]` emitter invoking `lambda (mut w: HtmlWriter, val)` when present.
     """
 
     var opt: Pointer[Optional[Self.T], Self.io]
@@ -1548,6 +1606,16 @@ struct WhenSomeNode[
         self.opt = opt
         self._f = f^
 
+    def or_else[
+        Alt: AnyType
+    ](deinit self, var alt: Alt) -> WhenSomeOrNode[
+        Self.T, Self.io, Self.F, Alt
+    ] where (conforms_to(Alt, Movable) and conforms_to(Alt, Deinitable)):
+        """Emit `alt` (`HtmlNode` or `Writable`) when `opt` is `.none`."""
+        return WhenSomeOrNode[Self.T, Self.io, Self.F, Alt](
+            self.opt, self._f^, alt^
+        )
+
     def emit_node[o: MutOrigin](self, mut sink: HtmlSink[o]):
         if case .some(ref val) = self.opt[]:
             var writer = HtmlWriter(Pointer(to=sink))
@@ -1557,6 +1625,7 @@ struct WhenSomeNode[
 def when_some[
     T: Movable & Deinitable,
     io: ImmOrigin,
+    //,
     F: def[bo: MutOrigin, so: MutOrigin](mut HtmlWriter[bo, so], T) -> None,
 ](ref[io] opt: Optional[T], var f: F) -> WhenSomeNode[T, io, F]:
     """Emit when `opt` is `.some(val)`, borrowing `val` with zero copies."""
@@ -1744,7 +1813,6 @@ struct Wrap[
         """
         return WrappedHtml[Self.W, View](self.wrapper^, view^)
 
-    @inline(.always)
     def __getitem__[
         C0: Movable & Deinitable
     ](deinit self, var c0: C0) -> WrappedHtml[Self.W, _Children1[C0]]:
@@ -1752,7 +1820,6 @@ struct Wrap[
             self.wrapper^, _Children1[C0](c0^)
         )
 
-    @inline(.always)
     def __getitem__[
         C0: Movable & Deinitable, C1: Movable & Deinitable
     ](deinit self, var c0: C0, var c1: C1) -> WrappedHtml[
@@ -1762,7 +1829,6 @@ struct Wrap[
             self.wrapper^, _Children2[C0, C1](c0^, c1^)
         )
 
-    @inline(.always)
     def __getitem__[
         C0: Movable & Deinitable,
         C1: Movable & Deinitable,
@@ -1774,7 +1840,6 @@ struct Wrap[
             self.wrapper^, _Children3[C0, C1, C2](c0^, c1^, c2^)
         )
 
-    @inline(.always)
     def __getitem__[
         C0: Movable & Deinitable,
         C1: Movable & Deinitable,
@@ -1787,7 +1852,6 @@ struct Wrap[
             self.wrapper^, _Children4[C0, C1, C2, C3](c0^, c1^, c2^, c3^)
         )
 
-    @inline(.always)
     def __getitem__[
         C0: Movable & Deinitable,
         C1: Movable & Deinitable,
@@ -1802,7 +1866,6 @@ struct Wrap[
             _Children5[C0, C1, C2, C3, C4](c0^, c1^, c2^, c3^, c4^),
         )
 
-    @inline(.always)
     def __getitem__[
         C0: Movable & Deinitable,
         C1: Movable & Deinitable,
@@ -1824,7 +1887,6 @@ struct Wrap[
             _Children6[C0, C1, C2, C3, C4, C5](c0^, c1^, c2^, c3^, c4^, c5^),
         )
 
-    @inline(.always)
     def __getitem__[
         *Cs: AnyType
     ](deinit self, var *children: *Cs) -> WrappedHtml[
@@ -2100,13 +2162,11 @@ struct HtmlPipe[
         """
         return BoundPipe[Self.Wrapper, View](view^)
 
-    @inline(.always)
     def __getitem__[
         C0: Movable & Deinitable
     ](self, var c0: C0) -> BoundPipe[Self.Wrapper, _Children1[C0]]:
         return BoundPipe[Self.Wrapper, _Children1[C0]](_Children1[C0](c0^))
 
-    @inline(.always)
     def __getitem__[
         C0: Movable & Deinitable, C1: Movable & Deinitable
     ](self, var c0: C0, var c1: C1) -> BoundPipe[
@@ -2116,7 +2176,6 @@ struct HtmlPipe[
             _Children2[C0, C1](c0^, c1^)
         )
 
-    @inline(.always)
     def __getitem__[
         C0: Movable & Deinitable,
         C1: Movable & Deinitable,
@@ -2128,7 +2187,6 @@ struct HtmlPipe[
             _Children3[C0, C1, C2](c0^, c1^, c2^)
         )
 
-    @inline(.always)
     def __getitem__[
         C0: Movable & Deinitable,
         C1: Movable & Deinitable,
@@ -2141,7 +2199,6 @@ struct HtmlPipe[
             _Children4[C0, C1, C2, C3](c0^, c1^, c2^, c3^)
         )
 
-    @inline(.always)
     def __getitem__[
         C0: Movable & Deinitable,
         C1: Movable & Deinitable,
@@ -2155,7 +2212,6 @@ struct HtmlPipe[
             _Children5[C0, C1, C2, C3, C4](c0^, c1^, c2^, c3^, c4^)
         )
 
-    @inline(.always)
     def __getitem__[
         C0: Movable & Deinitable,
         C1: Movable & Deinitable,
@@ -2176,7 +2232,6 @@ struct HtmlPipe[
             _Children6[C0, C1, C2, C3, C4, C5](c0^, c1^, c2^, c3^, c4^, c5^)
         )
 
-    @inline(.always)
     def __getitem__[
         *Cs: AnyType
     ](self, var *children: *Cs) -> BoundPipe[
@@ -2240,7 +2295,6 @@ def pipe[
     return HtmlPipe[ComposedWrapper[W1, ComposedWrapper[W2, W3]]]()
 
 
-@inline(.always)
 def pipe[
     W1: HtmlWrapper, W2: HtmlWrapper, W3: HtmlWrapper, W4: HtmlWrapper
 ]() -> HtmlPipe[
@@ -2256,7 +2310,6 @@ def pipe[
     ]()
 
 
-@inline(.always)
 def pipe[
     W1: HtmlWrapper,
     W2: HtmlWrapper,
@@ -2284,7 +2337,6 @@ def pipe[
     ]()
 
 
-@inline(.always)
 def pipe[
     W1: HtmlWrapper,
     W2: HtmlWrapper,
@@ -2315,7 +2367,6 @@ def pipe[
     return HtmlPipe[ComposedWrapper[W1, Tail1]]()
 
 
-@inline(.always)
 def _apply_step_wrapper[
     W: AnyType, Inner: HtmlNode, o: MutOrigin
 ](wrapper: W, inner: Inner, mut sink: HtmlSink[o]):
@@ -2352,7 +2403,6 @@ struct _ThreadWrapStep[
     var _tup: Pointer[Tuple[*Self.Ws], Self.tup_origin]
     var _inner: Pointer[Self.Inner, Self.inner_origin]
 
-    @inline(.always)
     def __init__(
         out self,
         tup: Pointer[Tuple[*Self.Ws], Self.tup_origin],
@@ -2361,7 +2411,6 @@ struct _ThreadWrapStep[
         self._tup = tup
         self._inner = inner
 
-    @inline(.always)
     def emit_node[o: MutOrigin](self, mut sink: HtmlSink[o]):
         comptime if Self.idx >= len(Self.Ws):
             self._inner[].emit_node(sink)
@@ -2389,7 +2438,6 @@ struct ThreadWrap[*Ws: AnyType](NodeWrapper, UnsafeAuditedCapture) where (
     def audit_capture():
         require_owned_capture[Tuple[*Self.Ws]]()
 
-    @inline(.always)
     def __init__(out self, var wrappers: Tuple[*Self.Ws]):
         comptime for i in range(len(Self.Ws)):
             comptime assert conforms_to(Self.Ws[i], NodeWrapper) or conforms_to(
@@ -2400,7 +2448,6 @@ struct ThreadWrap[*Ws: AnyType](NodeWrapper, UnsafeAuditedCapture) where (
             )
         self.wrappers = wrappers^
 
-    @inline(.always)
     def wrap[
         Inner: HtmlNode, o: MutOrigin
     ](self, inner: Inner, mut sink: HtmlSink[o]):
@@ -2423,7 +2470,6 @@ struct _ThreadNodeStep[
     def __init__(out self, tup: Pointer[Tuple[*Self.Steps], Self.tup_origin]):
         self._tup = tup
 
-    @inline(.always)
     def emit_node[o: MutOrigin](self, mut sink: HtmlSink[o]):
         comptime last = len(Self.Steps) - 1
         comptime if Self.idx == last:
@@ -2448,7 +2494,6 @@ struct ThreadNode[*Steps: AnyType](HtmlNode, UnsafeAuditedCapture) where (
     def audit_capture():
         require_owned_capture[Tuple[*Self.Steps]]()
 
-    @inline(.always)
     def __init__(out self, var steps: Tuple[*Self.Steps]):
         comptime assert (
             len(Self.Steps) >= 1
@@ -2466,7 +2511,6 @@ struct ThreadNode[*Steps: AnyType](HtmlNode, UnsafeAuditedCapture) where (
         ), "Final step in thread(...) must conform to HtmlNode or Writable"
         self.steps = steps^
 
-    @inline(.always)
     def emit_node[o: MutOrigin](self, mut sink: HtmlSink[o]):
         var step = _ThreadNodeStep[0, origin_of(self.steps), *Self.Steps](
             Pointer(to=self.steps)
@@ -2474,7 +2518,6 @@ struct ThreadNode[*Steps: AnyType](HtmlNode, UnsafeAuditedCapture) where (
         step.emit_node(sink)
 
 
-@inline(.always)
 def chain[
     *Ws: AnyType
 ](var *wrappers: *Ws) -> Wrap[ThreadWrap[*Ws]] where (
@@ -2485,7 +2528,6 @@ def chain[
     return Wrap[ThreadWrap[*Ws]](ThreadWrap[*Ws](Tuple[*Ws](*wrappers^)))
 
 
-@inline(.always)
 def thread[
     *Steps: AnyType
 ](var *steps: *Steps) -> ThreadNode[*Steps] where (

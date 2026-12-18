@@ -1,15 +1,14 @@
-"""Views subsystem for `@mpkgs/mer` (`mer.views`): Pyramid `@view_defaults` / `RouteGroup`,
+"""Views subsystem for `@mpkgs/mer` (`mer.views`): runtime `MerViewOptions`,
 zero-vtable higher-order `thin` view composition, bitmask predicate weight ordering and
-built-in view predicates, compile-time monomorphized View Derivers, `MerMultiView` specificity
-and RFC 9110 `Accept` negotiation, exception/notfound/forbidden views (`append_slash=True`),
-and linear typestate WebSocket views (`MerWebSocketSession`).
+built-in view predicates, compile-time monomorphized View Derivers (`MerViewDeriver`),
+`MerMultiView` specificity and RFC 9110 `Accept` negotiation, exception/notfound/forbidden
+views (`append_slash=True`), conditional linear typestate WebSocket views
+(`MerWebSocketSession`), and callable binding adapters.
 """
 
 from .view_spec import (
     HTTP_CACHE_DISABLED,
     MerViewOptions,
-    RouteGroup,
-    ViewDefaults,
 )
 from .compose import (
     ComposedView1,
@@ -18,6 +17,8 @@ from .compose import (
     ComposedView4,
     MerBeforeHook,
     MerComposedView,
+    MerEnvHandler,
+    MerEnvMiddleware,
     MerHandler,
     MerResponseTransform,
     MerTypedHandler,
@@ -73,6 +74,7 @@ from .derivers import (
     CsrfCheckFn,
     DerivedView,
     DeriverContext,
+    MerViewDeriver,
     PermissionCheckFn,
     ResponseRenderFn,
     ViewPredicateFn,
@@ -103,7 +105,10 @@ from .derivers import (
 from .multiview import (
     MerMultiView,
     MerMultiViewSelection,
+    MerNamedContext,
     MerViewCandidate,
+    context_kind_matches,
+    mer_context_kind_name,
 )
 from .exceptions import (
     EXC_MATCH_ANY,
@@ -119,30 +124,41 @@ from .exceptions import (
     default_exception_response,
 )
 from .websocket import (
-    MerLinearWsHandler,
+    MerEnvWsHandler,
     MerWebSocketSession,
     MerWsHandler,
+    begin_websocket_session,
+    is_websocket_upgrade,
     mer_deny_websocket,
-    mer_echo_websocket,
-    mer_retire_websocket_closed,
+    retire_ws_session,
 )
 from .bindings import (
     BeforeRenderBinding,
+    DecoratorBinding,
+    EffectEnvExceptionView,
+    EffectEnvHandlerExceptionView,
+    EffectEnvHtmlView,
+    EffectEnvJsonWritableView,
+    EffectEnvView,
     EffectErrExceptionView,
     EffectExceptionView,
     EffectHandlerExceptionView,
     EffectHtmlView,
     EffectJsonWritableView,
+    EffectReqEnvView,
     EffectView,
     MerBeforeRenderCallable,
     MerCallableExceptionView,
     MerCallableTween,
     MerCallableWsView,
     MerEffectCallableView,
+    MerEnvEffectCallableView,
     MerLocaleBundleSource,
     MerStaticAssetSource,
     MerSyncCallableExceptionView,
     MerSyncCallableView,
+    MerTweenFactory,
+    MerViewDecorator,
     RenderedSyncView,
     SyncExceptionView,
     SyncHtmlExceptionView,
@@ -162,5 +178,6 @@ from .bindings import (
     SyncReadStringView,
     SyncReadView,
     TweenBinding,
+    WsEnvViewBinding,
     WsViewBinding,
 )

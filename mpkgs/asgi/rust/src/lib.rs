@@ -1,4 +1,4 @@
-//! `asgi_server` (`rlib` + `staticlib`): Effect-based cross-platform Rust ASGI 3.0 server
+//! `asgi_server` (`rlib`): Effect-based cross-platform Rust ASGI 3.0 server
 //! built purely on top of untouched `crates/effect`, `crates/effect_tokio`, `crates/effect_server`,
 //! and `crates/native_interop`.
 //!

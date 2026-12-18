@@ -1,0 +1,55 @@
+[package]
+name = "mojo-effect-bundle"
+version = "0.1.0"
+edition = "2024"
+rust-version.workspace = true
+publish = false
+
+[lib]
+name = "mojo_effect_bundle"
+crate-type = ["staticlib"]
+
+[features]
+default = []
+asgi = ["dep:asgi-server-core"]
+tracing = ["dep:effect-tracing-mojo-bridge"]
+otel = ["tracing", "dep:effect-otel-mojo-bridge", "asgi-server-core?/otel"]
+otel-server = ["otel", "asgi", "effect-otel-mojo-bridge/server"]
+sql = ["dep:effect-sql-mojo-bridge"]
+sql-sync = ["sql", "effect-sql-mojo-bridge/sync"]
+sql-fts = ["sql", "effect-sql-mojo-bridge/fts"]
+identity = ["asgi", "sql", "dep:effect-server-identity-mojo-bridge"]
+web = ["asgi", "dep:effect-server-web-mojo-bridge"]
+web-identity = ["web", "identity", "effect-server-web-mojo-bridge/identity"]
+web-otel = ["web", "otel", "otel-server", "effect-server-web-mojo-bridge/otel"]
+web-sql = ["web", "sql", "effect-server-web-mojo-bridge/sqlx-turso"]
+prometheus = ["web", "effect-server-web-mojo-bridge/prometheus"]
+program-allocator = ["dep:mojo-program-allocator"]
+aws-lc-allocator = ["program-allocator", "mojo-program-allocator/aws-lc-allocator"]
+full = [
+    "asgi",
+    "tracing",
+    "otel",
+    "otel-server",
+    "sql",
+    "identity",
+    "web",
+    "web-identity",
+    "web-otel",
+    "web-sql",
+    "prometheus",
+]
+full-with-allocator = ["full", "program-allocator", "aws-lc-allocator"]
+
+[dependencies]
+mojo-effect-bridge = { path = "../../native_build/mojo_effect_bridge" }
+asgi-server-core = { path = "../../mpkgs/asgi/rust", optional = true }
+effect-tracing-mojo-bridge = { path = "../../mpkgs/effect_tracing/rust", optional = true }
+effect-otel-mojo-bridge = { path = "../../mpkgs/effect_otel/rust", optional = true }
+effect-sql-mojo-bridge = { path = "../../mpkgs/effect_sql/rust", optional = true }
+effect-server-identity-mojo-bridge = { path = "../../mpkgs/effect_server_identity/rust", optional = true }
+effect-server-web-mojo-bridge = { path = "../../mpkgs/effect_server_web/rust", optional = true }
+mojo-program-allocator = { path = "../mojo_program_allocator", optional = true }
+
+[lints]
+workspace = true

@@ -9,7 +9,9 @@ from .capture import UnsafeAuditedCapture, require_owned_capture
 from .defect import (
     Defect,
     DefectKind,
+    DefectKindTag,
     LibraryDefect,
+    LibraryDefectCode,
     Utf8Diagnostic,
     PanicMessageOverflow,
     PreparedPanicConfig,
@@ -23,7 +25,10 @@ from .defect import (
 
 @fieldwise_init
 struct _Success[A: Movable](
-    Deinitable where conforms_to(A, Deinitable), Movable
+    Deinitable where conforms_to(
+        A, Deinitable
+    ) else "consume linear _Success payload via take()",
+    Movable,
 ):
     var value: Self.A
 
@@ -34,7 +39,10 @@ struct _Success[A: Movable](
 
 @fieldwise_init
 struct _Failure[E: Movable](
-    Deinitable where conforms_to(E, Deinitable), Movable
+    Deinitable where conforms_to(
+        E, Deinitable
+    ) else "consume linear _Failure error via take()",
+    Movable,
 ):
     var error: Self.E
 
@@ -44,7 +52,10 @@ struct _Failure[E: Movable](
 
 
 struct Outcome[A: Movable, E: Movable](
-    Deinitable where conforms_to(A, Deinitable) and conforms_to(E, Deinitable),
+    Deinitable where conforms_to(A, Deinitable)
+    and conforms_to(
+        E, Deinitable
+    ) else "Outcome holds a linear payload; consume it via take(), map(), or map_error()",
     Movable,
     UnsafeAuditedCapture,
 ):
@@ -94,7 +105,6 @@ struct Outcome[A: Movable, E: Movable](
         """Whether the failure arm is initialized."""
         return self._arm.isa[_Failure[Self.E]]()
 
-    @inline(.always)
     def visit[
         B: Movable, FS: def(Self.A) -> B, FE: def(Self.E) -> B
     ](self, success: FS, failure: FE) -> B:
@@ -103,7 +113,6 @@ struct Outcome[A: Movable, E: Movable](
             return success(self._arm[_Success[Self.A]].value)
         return failure(self._arm[_Failure[Self.E]].error)
 
-    @inline(.always)
     def take(deinit self) raises Self.E -> Self.A:
         """Consume the active arm, returning A or raising the original E."""
         if self.is_success():
@@ -112,7 +121,6 @@ struct Outcome[A: Movable, E: Movable](
         var arm = self._arm^.unwrap[_Failure[Self.E]]()
         raise arm^.take()
 
-    @inline(.always)
     def map[
         B: Movable, F: def(var Self.A) -> B
     ](deinit self, transform: F) -> Outcome[B, Self.E]:
@@ -122,7 +130,6 @@ struct Outcome[A: Movable, E: Movable](
         except error:
             return Outcome[B, Self.E].failure(error^)
 
-    @inline(.always)
     def map_error[
         E2: Movable, F: def(var Self.E) -> E2
     ](deinit self, transform: F) -> Outcome[Self.A, E2]:
@@ -286,7 +293,6 @@ struct PrimaryOutcome[E: Movable & Deinitable](Movable, UnsafeAuditedCapture):
         Defect.audit_capture()
         require_owned_capture[Self.E]()
 
-    @inline(.always)
     def __init__[T: Movable](out self, var arm: T):
         self._arm = Variant[
             Succeeded,
@@ -759,7 +765,7 @@ struct CleanupCustody[E: Movable & Deinitable](Movable, UnsafeAuditedCapture):
 
     var _unsafe_head: Optional[SlotLease[CleanupRecord[Self.E]]]
     var _unsafe_tail: Optional[
-        Pointer[CleanupRecord[Self.E], MutUntrackedOrigin]
+        Pointer[CleanupRecord[Self.E], MutUnsafeUntrackedOrigin]
     ]
     var _unsafe_count: Int
     var _unsafe_admission: Optional[_CleanupAdmissionState[Self.E]]
@@ -793,7 +799,7 @@ struct CleanupCustody[E: Movable & Deinitable](Movable, UnsafeAuditedCapture):
         var owner = ready^._take_owner()
         # SAFETY: the linked unique SlotLease chain retains this pool address.
         # Append/pop are exclusive; the pointer is cleared before last retirement.
-        var tail = Pointer[CleanupRecord[Self.E], MutUntrackedOrigin](
+        var tail = Pointer[CleanupRecord[Self.E], MutUnsafeUntrackedOrigin](
             unsafe_from_address=owner.address()
         )
         if case .some(tail_owner) = self._unsafe_tail:

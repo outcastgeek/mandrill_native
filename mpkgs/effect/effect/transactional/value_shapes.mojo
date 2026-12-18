@@ -1,5 +1,5 @@
 """Exact native recursive TxValue shapes; ownership alone is insufficient."""
-from std.builtin.enum_like import EnumLike
+from std.builtin._enum import EnumLike
 from std.builtin.tuple import __TupleLike
 
 

@@ -52,7 +52,7 @@ struct _ErasedProviderMap[P: Movable & Deinitable, E: Movable & Deinitable](
 ):
     var owner: SharedErasedLease
     var apply: def(
-        Pointer[UInt8, MutUntrackedOrigin], var Self.P
+        Pointer[UInt8, MutUnsafeUntrackedOrigin], var Self.P
     ) thin -> Self.E
 
     @staticmethod
@@ -75,7 +75,7 @@ def _apply_typed_mapper[
     To: Movable & Deinitable,
     ExpectedTo: Movable & Deinitable,
     M: def(var ExpectedFrom) -> ExpectedTo,
-](raw: Pointer[UInt8, MutUntrackedOrigin], var error: From) -> To:
+](raw: Pointer[UInt8, MutUnsafeUntrackedOrigin], var error: From) -> To:
     comptime assert (
         From == ExpectedFrom and To == ExpectedTo
     ), "provider error mapper roles must match"

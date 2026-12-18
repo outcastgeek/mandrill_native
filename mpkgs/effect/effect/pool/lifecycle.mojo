@@ -16,7 +16,7 @@ from ..memory.storage import (
 from ..runtime.poll import RunContext, _ContinuationBorrow
 from ..time.schedule import Duration
 
-comptime _Address = Pointer[UInt8, MutUntrackedOrigin]
+comptime _Address = Pointer[UInt8, MutUnsafeUntrackedOrigin]
 
 
 @fieldwise_init
@@ -85,7 +85,7 @@ struct _Lifecycle[T: Movable & Deinitable, E: Movable & Deinitable](
         Exit[Self.T, Self.E]
     ]
     var validate: def(
-        _Address, Int, Pointer[Self.T, ImmUntrackedOrigin], mut RunContext
+        _Address, Int, Pointer[Self.T, ImmUnsafeUntrackedOrigin], mut RunContext
     ) thin -> Optional[Exit[Bool, Self.E]]
     var dispose: def(
         _Address, Int, mut Optional[Self.T], mut RunContext
@@ -136,7 +136,7 @@ struct _Lifecycle[T: Movable & Deinitable, E: Movable & Deinitable](
             Exit[Self.T, Self.E]
         ],
         validate: def(
-            _Address, Int, Pointer[Self.T, ImmUntrackedOrigin], mut RunContext
+            _Address, Int, Pointer[Self.T, ImmUnsafeUntrackedOrigin], mut RunContext
         ) thin -> Optional[Exit[Bool, Self.E]],
         dispose: def(
             _Address, Int, mut Optional[Self.T], mut RunContext
@@ -355,7 +355,7 @@ struct _Lifecycle[T: Movable & Deinitable, E: Movable & Deinitable](
     def poll_validate(
         mut self,
         identity: Int,
-        pointer: Pointer[Self.T, ImmUntrackedOrigin],
+        pointer: Pointer[Self.T, ImmUnsafeUntrackedOrigin],
         mut context: RunContext,
     ) -> Optional[Exit[Bool, Self.E]]:
         var result = self.validate(
@@ -577,7 +577,7 @@ struct _BoundLifecycle[
     def _validate(
         address: _Address,
         identity: Int,
-        value: Pointer[Self.T, ImmUntrackedOrigin],
+        value: Pointer[Self.T, ImmUnsafeUntrackedOrigin],
         mut context: RunContext,
     ) -> Optional[Exit[Bool, Self.E]]:
         var state = address.unsafe_bitcast[Self]()

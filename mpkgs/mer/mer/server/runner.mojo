@@ -7,9 +7,11 @@ applications (up to 11 application segments plus optional executable-root `MerPr
   when `plan.segment_plan.process_alloc_bytes > 0` before initializing any Rust bridge.
 - Prepares ONLY enabled extensions under `comptime if` (disabled `MerServices` fields remain
   `NoneType` = 0 bytes) with zero duplicate Tokio thread pools.
-- Packs `MerServices` into ONE `SharedSlot` in `MerControlSeg`, mounts `AsgiRouteTable`,
-  installs active Layer-1 extension hooks, invokes `ConfigureExtensions`, serves at 0% idle
-  CPU until OS signal, tears down in strict reverse order, and asserts `check_mer_zero_leaks == 0`.
+- Packs `MerServices` into ONE `SharedSlot` in `MerControlSeg`, compiles Tier-1 Rust
+  middleware strictly through `asgi.AsgiServerMiddlewareRegistry` in exact canonical
+  layer order (`web_security -> otel -> identity [auto-derived from Cfg!] ->
+  identity_endpoints` + `AsgiRouteTable`), serves at 0% idle CPU until OS signal, tears
+  down in strict reverse order, and asserts `check_mer_zero_leaks == 0`.
 """
 
 from std.builtin.rebind import rebind_var
@@ -40,8 +42,12 @@ from effect.persistence import RateLimitPolicy
 from asgi import (
     ASGI_AWS_LC_ERR_UNSUPPORTED_TARGET,
     ASGI_AWS_LC_OK,
+    AsgiError,
     AsgiExtensions,
+    AsgiLayerInstaller,
+    AsgiMiddlewareLayer,
     AsgiRouteTable,
+    AsgiServerMiddlewareRegistry,
     AsgiTokioRuntime,
     TokioSleepingClock,
     activate_rust_global_allocator,
@@ -145,8 +151,9 @@ from ..includes import (
     verify_mer_identity_zero_active_grants,
 )
 from ..limits import MerResolvedPlan
-from ..routing import mount_asgi_table
-from ..views import MerHandler
+from ..routing import build_asgi_route_table
+from ..security import build_identity_asgi_hook
+from ..views import MerEnvHandler
 from .hooks import (
     BoundAddress,
     MerAppInitContext,
@@ -248,10 +255,13 @@ struct MerServerExtensionOptions(Movable, UnsafeAuditedCapture):
     var otel_flush_before_close: Bool
     var otel_fail_if_active_spans: Bool
     var sql_db_path: String
+    var sql_mvcc: Bool
     var sql_acknowledge_native_turso_memory: Bool
     var sql_connect_options: Optional[SqlConnectOptions]
     var identity_config: Optional[IdentityServiceConfig]
-    var identity_hook: Optional[IdentityAsgiHook]
+    var identity_enable_cookie_auth: Bool
+    var identity_enable_bearer_auth: Bool
+    var identity_edge_authz: Bool
     var identity_endpoints_config: Optional[IdentityEndpointConfig]
     var identity_endpoints_budget: Optional[IdentityEndpointBudget]
     var web_metrics_bind: String
@@ -277,6 +287,7 @@ struct MerServerExtensionOptions(Movable, UnsafeAuditedCapture):
         var otel_service_name: String = String(""),
         var otel_scope_name: String = String(""),
         var sql_db_path: String = String(""),
+        sql_mvcc: Bool = False,
         var web_metrics_bind: String = String(""),
         var web_metrics_path: String = String(""),
     ):
@@ -288,10 +299,13 @@ struct MerServerExtensionOptions(Movable, UnsafeAuditedCapture):
         self.otel_flush_before_close = True
         self.otel_fail_if_active_spans = True
         self.sql_db_path = sql_db_path^
+        self.sql_mvcc = sql_mvcc
         self.sql_acknowledge_native_turso_memory = False
         self.sql_connect_options = None
         self.identity_config = None
-        self.identity_hook = None
+        self.identity_enable_cookie_auth = True
+        self.identity_enable_bearer_auth = True
+        self.identity_edge_authz = False
         self.identity_endpoints_config = None
         self.identity_endpoints_budget = None
         self.web_metrics_bind = web_metrics_bind^
@@ -585,6 +599,170 @@ struct _MerRuntimeHolders[
 
 
 # ---------------------------------------------------------------------------
+# 2b. Canonical Tier-1 Rust Middleware Installers (`AsgiServerMiddlewareRegistry`)
+# ---------------------------------------------------------------------------
+
+
+struct _MerWebSecurityInstaller[
+    o_rt: ImmOrigin,
+    o_cfg: ImmOrigin,
+](AsgiLayerInstaller):
+    comptime LAYER = AsgiMiddlewareLayer.web_security
+    comptime OUTPUT = NoneType
+
+    var web_rt: Pointer[WebRuntimeHandle, Self.o_rt]
+    var config: Pointer[WebSecurityConfig, Self.o_cfg]
+    var response_header_buffers: Int
+    var response_header_bytes: Int
+    var ensure_otel_fallback: Bool
+
+    def __init__(
+        out self,
+        ref[Self.o_rt] web_rt: WebRuntimeHandle,
+        ref[Self.o_cfg] config: WebSecurityConfig,
+        response_header_buffers: Int,
+        response_header_bytes: Int,
+        ensure_otel_fallback: Bool,
+    ):
+        self.web_rt = Pointer(to=web_rt)
+        self.config = Pointer(to=config)
+        self.response_header_buffers = response_header_buffers
+        self.response_header_bytes = response_header_bytes
+        self.ensure_otel_fallback = ensure_otel_fallback
+
+    def install(self, extensions: AsgiExtensions) raises AsgiError -> NoneType:
+        try:
+            _ = install_mer_web_security_hook(
+                self.web_rt[],
+                extensions,
+                self.config[],
+                response_header_buffers=self.response_header_buffers,
+                response_header_bytes=self.response_header_bytes,
+                ensure_otel_fallback=self.ensure_otel_fallback,
+            )
+        except wb_err:
+            _ = wb_err
+            raise AsgiError.config()
+        return NoneType()
+
+
+struct _MerOtelInstaller[
+    o_prov: ImmOrigin,
+    o_pref: ImmOrigin,
+](AsgiLayerInstaller):
+    comptime LAYER = AsgiMiddlewareLayer.otel
+    comptime OUTPUT = OtelAsgiHook
+
+    var providers: Pointer[PreparedOwnedProviders, Self.o_prov]
+    var span_prefix: Pointer[String, Self.o_pref]
+    var emit_completion_logs: Bool
+
+    def __init__(
+        out self,
+        ref[Self.o_prov] providers: PreparedOwnedProviders,
+        ref[Self.o_pref] span_prefix: String,
+        emit_completion_logs: Bool,
+    ):
+        self.providers = Pointer(to=providers)
+        self.span_prefix = Pointer(to=span_prefix)
+        self.emit_completion_logs = emit_completion_logs
+
+    def install(
+        self, extensions: AsgiExtensions
+    ) raises AsgiError -> OtelAsgiHook:
+        try:
+            return install_mer_otel_hook_str(
+                extensions,
+                self.providers[],
+                StringSpan(self.span_prefix[]),
+                self.emit_completion_logs,
+            )
+        except ot_err:
+            _ = ot_err
+            raise AsgiError.config()
+
+
+struct _MerIdentityInstaller[
+    Caps: UInt32,
+    Policies: UInt32,
+    o_id: ImmOrigin,
+    o_hook: ImmOrigin,
+](AsgiLayerInstaller):
+    comptime LAYER = AsgiMiddlewareLayer.identity
+    comptime OUTPUT = NoneType
+
+    var identity: Pointer[IdentityHandle[Self.Caps, Self.Policies], Self.o_id]
+    var hook: Pointer[IdentityAsgiHook, Self.o_hook]
+
+    def __init__(
+        out self,
+        ref[Self.o_id] identity: IdentityHandle[Self.Caps, Self.Policies],
+        ref[Self.o_hook] hook: IdentityAsgiHook,
+    ):
+        self.identity = Pointer(to=identity)
+        self.hook = Pointer(to=hook)
+
+    def install(self, extensions: AsgiExtensions) raises AsgiError -> NoneType:
+        try:
+            install_mer_identity_hook[Self.Caps, Self.Policies](
+                self.identity[], extensions, self.hook[]
+            )
+        except id_err:
+            _ = id_err
+            raise AsgiError.config()
+        return NoneType()
+
+
+struct _MerIdentityEndpointsInstaller[
+    Caps: UInt32,
+    Policies: UInt32,
+    o_id: ImmOrigin,
+    o_alloc: ImmOrigin,
+    o_ctrl: ImmOrigin,
+    o_cfg: ImmOrigin,
+    o_bud: ImmOrigin,
+](AsgiLayerInstaller):
+    comptime LAYER = AsgiMiddlewareLayer.identity_endpoints
+    comptime OUTPUT = IdentityEndpointsMount
+
+    var identity: Pointer[IdentityHandle[Self.Caps, Self.Policies], Self.o_id]
+    var id_alloc: Pointer[RegionAllocator, Self.o_alloc]
+    var control_mem: Pointer[PreparedMemory, Self.o_ctrl]
+    var config: Pointer[IdentityEndpointConfig, Self.o_cfg]
+    var budget: Pointer[IdentityEndpointBudget, Self.o_bud]
+
+    def __init__(
+        out self,
+        ref[Self.o_id] identity: IdentityHandle[Self.Caps, Self.Policies],
+        ref[Self.o_alloc] id_alloc: RegionAllocator,
+        ref[Self.o_ctrl] control_mem: PreparedMemory,
+        ref[Self.o_cfg] config: IdentityEndpointConfig,
+        ref[Self.o_bud] budget: IdentityEndpointBudget,
+    ):
+        self.identity = Pointer(to=identity)
+        self.id_alloc = Pointer(to=id_alloc)
+        self.control_mem = Pointer(to=control_mem)
+        self.config = Pointer(to=config)
+        self.budget = Pointer(to=budget)
+
+    def install(
+        self, extensions: AsgiExtensions
+    ) raises AsgiError -> IdentityEndpointsMount:
+        try:
+            return install_mer_identity_endpoints[Self.Caps, Self.Policies](
+                self.identity[],
+                self.id_alloc[],
+                self.control_mem[],
+                extensions,
+                self.config[],
+                self.budget[],
+            )
+        except ep_err:
+            _ = ep_err
+            raise AsgiError.config()
+
+
+# ---------------------------------------------------------------------------
 # 3. Inner Lifetime-Scoped Preparation & Execution Helper
 # ---------------------------------------------------------------------------
 
@@ -592,7 +770,7 @@ struct _MerRuntimeHolders[
 def _prepare_and_serve_with_holders[
     Cfg: MerConfigSpec,
     E: Movable & Deinitable,
-    HttpHandler: MerHandler[
+    HttpHandler: MerEnvHandler[
         E,
         MerEnv[
             Cfg.ExtensionsMask,
@@ -622,16 +800,6 @@ def _prepare_and_serve_with_holders[
             Cfg.AppStateType,
         ]
     ) thin -> None,
-    ConfigureExtensions: def(
-        mut AsgiExtensions,
-        mut MerEnv[
-            Cfg.ExtensionsMask,
-            Cfg.IdentityCapsMask,
-            Cfg.IdentityPoliciesMask,
-            Cfg.TaskWidthValue,
-            Cfg.AppStateType,
-        ],
-    ) thin raises -> None,
     EnableProgramAllocator: Bool = False,
     InitAppState: def(
         MerAppInitContext[Cfg.ExtensionsMask]
@@ -924,6 +1092,7 @@ def _prepare_and_serve_with_holders[
                 in_memory=(ext_opts.sql_db_path == ":memory:"),
                 sync_remote_url=String(""),
                 sync_auth_token=String(""),
+                mvcc=ext_opts.sql_mvcc,
             )
         try:
             var sa = RegionAllocator(segs.sql_memory())
@@ -1295,7 +1464,7 @@ def _prepare_and_serve_with_holders[
     # 5. Pack `MerServices` into ONE `SharedSlot` in `MerControlSeg` and build `MerEnv`.
     var svc_slot: SharedSlot[SvcType]
     var root_cancel: RunCancellation
-    var exts: AsgiExtensions
+    var registry: AsgiServerMiddlewareRegistry
     try:
         var services = SvcType(
             res.driver_mem.value().try_clone(),
@@ -1334,26 +1503,54 @@ def _prepare_and_serve_with_holders[
         )
         svc_slot = EnvType.share_services(services^, res.control_mem.value())
         root_cancel = RunCancellation.prepare(res.driver_mem.value())
-        exts = AsgiExtensions.create(res.driver_mem.value())
+        registry = AsgiServerMiddlewareRegistry.create(
+            res.driver_mem.value(),
+            enable_asgi_fallback=enable_asgi_fallback,
+        )
     except mem_err:
         raise MerError[E].from_memory(mem_err)
 
     var env = EnvType(svc_slot^, root_cancel^, None)
 
-    # 6. Mount authoritative `AsgiRouteTable`, active Layer-1 extension hooks, and user hook.
-    var mounted_disp = mount_asgi_table[Cfg, E](
-        exts,
+    # 6. Compile Tier-1 Rust middleware strictly through `AsgiServerMiddlewareRegistry`
+    #    in exact canonical order: `web_security -> otel -> identity -> identity_endpoints`,
+    #    plus the authoritative Axum `AsgiRouteTable` derived from `Cfg`.
+    var route_table = build_asgi_route_table[Cfg, E](
         res.driver_mem.value(),
         enable_asgi_fallback=enable_asgi_fallback,
     )
     var mounted_table: Optional[AsgiRouteTable]
     try:
-        mounted_table = mounted_disp.clone_asgi_table()
+        mounted_table = route_table.try_clone()
     except mem_err:
-        _ = mounted_disp^
+        _ = route_table^
         raise MerError[E].from_memory(mem_err)
-    _ = mounted_disp^
+    try:
+        registry.set_route_table(route_table^)
+    except asgi_err:
+        raise MerError[E].from_asgi(asgi_err)
 
+    # Layer 1: `web_security` (`configure_app`, `before_routing_checked`, `after_response`)
+    comptime if ext_has(Ext, MER_EXT_WEB_SECURITY):
+        if case .some(ref ws_cfg) = ext_opts.web_security_config:
+            try:
+                _ = registry.register(
+                    _MerWebSecurityInstaller(
+                        res.web_rt.value(),
+                        ws_cfg,
+                        response_header_buffers=Int(
+                            plan.host_capacities.max_concurrent_requests
+                        ),
+                        response_header_bytes=Int(
+                            plan.host_capacities.max_response_header_bytes
+                        ),
+                        ensure_otel_fallback=(not ext_needs_otel_seg(Ext)),
+                    )
+                )
+            except asgi_err:
+                raise MerError[E].from_asgi(asgi_err)
+
+    # Layer 2: `otel` (`around_selection`, `on_exit`)
     comptime if ext_needs_otel_seg(Ext):
         var span_prefix = (
             ext_opts.otel_span_prefix.copy() if len(
@@ -1362,81 +1559,68 @@ def _prepare_and_serve_with_holders[
             > 0 else ext_opts.otel_scope_name.copy()
         )
         try:
-            var ot_hook = install_mer_otel_hook_str(
-                exts,
-                res.otel_providers.value(),
-                StringSpan(span_prefix),
-                ext_opts.otel_emit_completion_logs,
+            var ot_hook = registry.register(
+                _MerOtelInstaller(
+                    res.otel_providers.value(),
+                    span_prefix,
+                    ext_opts.otel_emit_completion_logs,
+                )
             )
             res.otel_hook = ot_hook^
-        except ot_err:
+        except asgi_err:
             raise MerError[E].config(
                 String("MerServer: failed to install OTel ASGI hook: ")
-                + String(ot_err)
+                + String(asgi_err)
             )
 
+    # Layer 3 & 4: `identity` (auto-derived from `Cfg`!) -> `identity_endpoints`
     comptime if ext_needs_identity_seg(Ext):
-        if case .some(ref id_hook_cfg) = ext_opts.identity_hook:
-            try:
-                install_mer_identity_hook[IdCaps, IdPolicies](
-                    res.identity_handle.value(), exts, id_hook_cfg
+        var id_hook_cfg = build_identity_asgi_hook[Cfg](
+            enable_cookie_auth=ext_opts.identity_enable_cookie_auth,
+            enable_bearer_auth=ext_opts.identity_enable_bearer_auth,
+            edge_authz=ext_opts.identity_edge_authz,
+        )
+        try:
+            _ = registry.register(
+                _MerIdentityInstaller[IdCaps, IdPolicies](
+                    res.identity_handle.value(), id_hook_cfg
                 )
-            except id_err:
-                raise MerError[E].config(
-                    String("MerServer: failed to install Identity ASGI hook: ")
-                    + String(id_err)
-                )
+            )
+        except asgi_err:
+            raise MerError[E].config(
+                String("MerServer: failed to install Identity ASGI hook: ")
+                + String(asgi_err)
+            )
         comptime if ext_has(Ext, MER_EXT_IDENTITY_ENDPOINTS):
             if case .some(ref ep_cfg) = ext_opts.identity_endpoints_config:
                 if case .some(ref ep_budget) = (
                     ext_opts.identity_endpoints_budget
                 ):
                     try:
-                        var ep_mount = install_mer_identity_endpoints[
-                            IdCaps, IdPolicies
-                        ](
-                            res.identity_handle.value(),
-                            res.id_alloc.value(),
-                            res.control_mem.value(),
-                            exts,
-                            ep_cfg,
-                            ep_budget,
+                        var ep_mount = registry.register(
+                            _MerIdentityEndpointsInstaller[IdCaps, IdPolicies](
+                                res.identity_handle.value(),
+                                res.id_alloc.value(),
+                                res.control_mem.value(),
+                                ep_cfg,
+                                ep_budget,
+                            )
                         )
                         res.id_endpoints_mount = ep_mount^
-                    except ep_err:
+                    except asgi_err:
                         raise MerError[E].config(
                             String(
                                 "MerServer: failed to mount Identity endpoints:"
                                 " "
                             )
-                            + String(ep_err)
+                            + String(asgi_err)
                         )
 
-    comptime if ext_has(Ext, MER_EXT_WEB_SECURITY):
-        if case .some(ref ws_cfg) = ext_opts.web_security_config:
-            try:
-                _ = install_mer_web_security_hook(
-                    res.web_rt.value(),
-                    exts,
-                    ws_cfg,
-                    response_header_buffers=Int(
-                        plan.host_capacities.max_concurrent_requests
-                    ),
-                    response_header_bytes=Int(
-                        plan.host_capacities.max_response_header_bytes
-                    ),
-                    ensure_otel_fallback=(not ext_needs_otel_seg(Ext)),
-                )
-            except wb_err:
-                raise MerError[E].from_web(wb_err)
-
+    var exts: AsgiExtensions
     try:
-        ConfigureExtensions(exts, env)
-    except ext_err:
-        raise MerError[E].config(
-            String("MerServer: ConfigureExtensions hook failed: ")
-            + String(ext_err)
-        )
+        exts = registry^.into_extensions()
+    except asgi_err:
+        raise MerError[E].from_asgi(asgi_err)
 
     # 7. Build inert `AsgiServer`, drop `MerApp` before serving, and run until OS signal.
     var eff_c: EffectConstruction[MerError[E], EnvType]
@@ -1506,7 +1690,7 @@ def _prepare_and_serve_with_holders[
 def serve_resolved_mer_app[
     Cfg: MerConfigSpec,
     E: Movable & Deinitable,
-    HttpHandler: MerHandler[
+    HttpHandler: MerEnvHandler[
         E,
         MerEnv[
             Cfg.ExtensionsMask,
@@ -1536,16 +1720,6 @@ def serve_resolved_mer_app[
             Cfg.AppStateType,
         ]
     ) thin -> None,
-    ConfigureExtensions: def(
-        mut AsgiExtensions,
-        mut MerEnv[
-            Cfg.ExtensionsMask,
-            Cfg.IdentityCapsMask,
-            Cfg.IdentityPoliciesMask,
-            Cfg.TaskWidthValue,
-            Cfg.AppStateType,
-        ],
-    ) thin raises -> None,
     EnableProgramAllocator: Bool = False,
     InitAppState: def(
         MerAppInitContext[Cfg.ExtensionsMask]
@@ -1715,7 +1889,6 @@ def serve_resolved_mer_app[
             OnReady,
             OnStartup,
             OnShutdown,
-            ConfigureExtensions,
             EnableProgramAllocator,
             InitAppState,
             OnStartupEffect,

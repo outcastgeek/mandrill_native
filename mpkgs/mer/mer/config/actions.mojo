@@ -41,6 +41,10 @@ comptime ACTION_DEFAULT_CSRF: Int = 16
 comptime ACTION_LOCALES: Int = 17
 comptime ACTION_NOTFOUND_VIEW: Int = 18
 comptime ACTION_FORBIDDEN_VIEW: Int = 19
+comptime ACTION_PERMISSION: Int = 20
+comptime ACTION_DEFAULT_PERMISSION: Int = 21
+comptime ACTION_EXPLICIT_TWEENS: Int = 22
+comptime ACTION_REQUEST_METHOD: Int = 23
 
 comptime DISC_NONE: Int = 0
 comptime DISC_ROUTE: Int = 1
@@ -61,6 +65,10 @@ comptime DISC_DEFAULT_CSRF: Int = 15
 comptime DISC_LOCALES: Int = 16
 comptime DISC_NOTFOUND_VIEW: Int = 17
 comptime DISC_FORBIDDEN_VIEW: Int = 18
+comptime DISC_PERMISSION: Int = 19
+comptime DISC_DEFAULT_PERMISSION: Int = 20
+comptime DISC_EXPLICIT_TWEENS: Int = 21
+comptime DISC_REQUEST_METHOD: Int = 22
 
 # Predicate category flags (disambiguates route/view/subscriber predicate namespaces)
 comptime PRED_KIND_ROUTE: Int = 1
@@ -75,6 +83,7 @@ comptime ACT_FLAG_EXEMPT_CSRF: UInt32 = 1 << 2
 comptime ACT_FLAG_CONTAINMENT: UInt32 = 1 << 3
 comptime ACT_FLAG_APPEND_SLASH: UInt32 = 1 << 4
 comptime ACT_FLAG_STATIC_VITE: UInt32 = 1 << 5
+comptime ACT_FLAG_REIFY: UInt32 = 1 << 6
 
 # Pyramid sentinel names
 comptime TWEEN_INGRESS: StaticString = StaticString("INGRESS")
@@ -183,16 +192,42 @@ struct EmptyPath(Copyable, ImplicitlyCopyable, Movable, PathList):
 
     @staticmethod
     def segment_types() -> _MLIR.KGENParamListType[PathSegmentSpec]:
-        return TypeList.of[Trait=PathSegmentSpec]().values
+        return TypeList.Of[Trait=PathSegmentSpec]().values
+
+
+comptime _ConcatPathSegMapper[
+    A: _MLIR.KGENParamListType[PathSegmentSpec],
+    B: _MLIR.KGENParamListType[PathSegmentSpec],
+    idx: Int,
+] = (
+    TypeList[A]()[idx]
+    if idx < TypeList[A]().length
+    else TypeList[B]()[idx - TypeList[A]().length]
+)
+
+
+def concat_path_segments[
+    A: _MLIR.KGENParamListType[PathSegmentSpec],
+    B: _MLIR.KGENParamListType[PathSegmentSpec],
+]() -> _MLIR.KGENParamListType[PathSegmentSpec]:
+    return TypeList.Tabulate[
+        Trait=PathSegmentSpec,
+        TypeList[A]().length + TypeList[B]().length,
+        _ConcatPathSegMapper[A, B, _],
+    ]().values
 
 
 struct PushPath[Base: PathList, Segment: StaticString](
     Copyable, ImplicitlyCopyable, Movable, PathList
 ):
     comptime Depth: Int = Self.Base.Depth + 1
-    comptime SegTypes = TypeList._concat[
-        Self.Base.segment_types(),
-        TypeList.of[Trait=PathSegmentSpec, PathSegment[Self.Segment]]().values,
+    comptime _Head = TypeList.Of[
+        Trait=PathSegmentSpec, PathSegment[Self.Segment]
+    ]().values
+    comptime SegTypes = TypeList.Tabulate[
+        Trait=PathSegmentSpec,
+        TypeList[Self.Base.segment_types()]().length + 1,
+        _ConcatPathSegMapper[Self.Base.segment_types(), Self._Head, _],
     ]()
 
     @staticmethod
@@ -213,21 +248,25 @@ struct OptionalPushPath[Base: PathList, Segment: StaticString](
         comptime if len(Self.Segment.as_bytes()) == 0:
             return Self.Base.segment_types()
         else:
-            return TypeList._concat[
+            return concat_path_segments[
                 Self.Base.segment_types(),
-                TypeList.of[
+                TypeList.Of[
                     Trait=PathSegmentSpec, PathSegment[Self.Segment]
                 ]().values,
-            ]().values
+            ]()
 
 
 struct ConcatPath[Outer: PathList, Inner: PathList](
     Copyable, ImplicitlyCopyable, Movable, PathList
 ):
     comptime Depth: Int = Self.Outer.Depth + Self.Inner.Depth
-    comptime SegTypes = TypeList._concat[
-        Self.Outer.segment_types(),
-        Self.Inner.segment_types(),
+    comptime SegTypes = TypeList.Tabulate[
+        Trait=PathSegmentSpec,
+        TypeList[Self.Outer.segment_types()]().length
+        + TypeList[Self.Inner.segment_types()]().length,
+        _ConcatPathSegMapper[
+            Self.Outer.segment_types(), Self.Inner.segment_types(), _
+        ],
     ]()
 
     @staticmethod
@@ -688,10 +727,12 @@ trait MerActionSpec:
     comptime TraverseTemplate: StaticString
     comptime MethodMask: UInt32
     comptime PredicateWeight: Int
+    comptime HttpCacheSeconds: Int
     comptime Flags: UInt32
     comptime TargetType: AnyType
     comptime ContextType: AnyType
     comptime AuxType: AnyType
+    comptime DecoratorType: AnyType
     comptime IncludePathType: PathList
     comptime RoutePrefixType: PathList
 
@@ -727,10 +768,12 @@ struct RouteAction[
     comptime TraverseTemplate: StaticString = Self.TraverseParam
     comptime MethodMask: UInt32 = Self.MethodMaskParam
     comptime PredicateWeight: Int = 0
+    comptime HttpCacheSeconds: Int = -1
     comptime Flags: UInt32 = Self.FlagsParam
     comptime TargetType = Self.FactoryType
     comptime ContextType = AnyContext
     comptime AuxType = Self.PredType
+    comptime DecoratorType = NoTarget
     comptime IncludePathType = EmptyPath
     comptime RoutePrefixType = EmptyPath
 
@@ -749,6 +792,8 @@ struct ViewAction[
     PredicateWeightParam: Int = 0,
     FlagsParam: UInt32 = ACT_FLAG_NONE,
     PredType: AnyType = NoTarget,
+    HttpCacheParam: Int = -1,
+    DecoratorParam: AnyType = NoTarget,
 ](Copyable, ImplicitlyCopyable, MerActionSpec, Movable):
     comptime Kind: Int = ACTION_VIEW
     comptime PhaseOrder: Int = PHASE3_CONFIG
@@ -767,10 +812,12 @@ struct ViewAction[
     comptime TraverseTemplate: StaticString = StaticString("")
     comptime MethodMask: UInt32 = Self.MethodMaskParam
     comptime PredicateWeight: Int = Self.PredicateWeightParam
+    comptime HttpCacheSeconds: Int = Self.HttpCacheParam
     comptime Flags: UInt32 = Self.FlagsParam
     comptime TargetType = Self.HandlerType
     comptime ContextType = Self.ContextParam
     comptime AuxType = Self.PredType
+    comptime DecoratorType = Self.DecoratorParam
     comptime IncludePathType = EmptyPath
     comptime RoutePrefixType = EmptyPath
 
@@ -804,10 +851,12 @@ struct ExceptionViewAction[
     comptime TraverseTemplate: StaticString = StaticString("")
     comptime MethodMask: UInt32 = Self.MethodMaskParam
     comptime PredicateWeight: Int = 0
+    comptime HttpCacheSeconds: Int = -1
     comptime Flags: UInt32 = Self.FlagsParam
     comptime TargetType = Self.HandlerType
     comptime ContextType = Self.ExcType
     comptime AuxType = NoTarget
+    comptime DecoratorType = NoTarget
     comptime IncludePathType = EmptyPath
     comptime RoutePrefixType = EmptyPath
 
@@ -835,10 +884,12 @@ struct WebSocketViewAction[
     comptime TraverseTemplate: StaticString = StaticString("")
     comptime MethodMask: UInt32 = ASGI_METHOD_ALL_STANDARD_MASK
     comptime PredicateWeight: Int = 0
+    comptime HttpCacheSeconds: Int = -1
     comptime Flags: UInt32 = ACT_FLAG_NONE
     comptime TargetType = Self.HandlerType
     comptime ContextType = AnyContext
     comptime AuxType = NoTarget
+    comptime DecoratorType = NoTarget
     comptime IncludePathType = EmptyPath
     comptime RoutePrefixType = EmptyPath
 
@@ -864,10 +915,12 @@ struct RendererAction[
     comptime TraverseTemplate: StaticString = StaticString("")
     comptime MethodMask: UInt32 = 0
     comptime PredicateWeight: Int = 0
+    comptime HttpCacheSeconds: Int = -1
     comptime Flags: UInt32 = ACT_FLAG_NONE
     comptime TargetType = Self.RendererType
     comptime ContextType = AnyContext
     comptime AuxType = NoTarget
+    comptime DecoratorType = NoTarget
     comptime IncludePathType = EmptyPath
     comptime RoutePrefixType = EmptyPath
 
@@ -893,10 +946,12 @@ struct OverrideRendererAction[
     comptime TraverseTemplate: StaticString = StaticString("")
     comptime MethodMask: UInt32 = 0
     comptime PredicateWeight: Int = 0
+    comptime HttpCacheSeconds: Int = -1
     comptime Flags: UInt32 = ACT_FLAG_NONE
     comptime TargetType = NoTarget
     comptime ContextType = AnyContext
     comptime AuxType = NoTarget
+    comptime DecoratorType = NoTarget
     comptime IncludePathType = EmptyPath
     comptime RoutePrefixType = EmptyPath
 
@@ -923,10 +978,12 @@ struct PredicateAction[
     comptime TraverseTemplate: StaticString = StaticString("")
     comptime MethodMask: UInt32 = 0
     comptime PredicateWeight: Int = 0
+    comptime HttpCacheSeconds: Int = -1
     comptime Flags: UInt32 = UInt32(Self.PredKindParam)
     comptime TargetType = Self.PredType
     comptime ContextType = AnyContext
     comptime AuxType = NoTarget
+    comptime DecoratorType = NoTarget
     comptime IncludePathType = EmptyPath
     comptime RoutePrefixType = EmptyPath
 
@@ -954,10 +1011,12 @@ struct TweenAction[
     comptime TraverseTemplate: StaticString = StaticString("")
     comptime MethodMask: UInt32 = 0
     comptime PredicateWeight: Int = 0
+    comptime HttpCacheSeconds: Int = -1
     comptime Flags: UInt32 = ACT_FLAG_NONE
     comptime TargetType = Self.TweenType
     comptime ContextType = AnyContext
     comptime AuxType = NoTarget
+    comptime DecoratorType = NoTarget
     comptime IncludePathType = EmptyPath
     comptime RoutePrefixType = EmptyPath
 
@@ -985,10 +1044,12 @@ struct DeriverAction[
     comptime TraverseTemplate: StaticString = StaticString("")
     comptime MethodMask: UInt32 = 0
     comptime PredicateWeight: Int = 0
+    comptime HttpCacheSeconds: Int = -1
     comptime Flags: UInt32 = ACT_FLAG_NONE
     comptime TargetType = Self.DeriverType
     comptime ContextType = AnyContext
     comptime AuxType = NoTarget
+    comptime DecoratorType = NoTarget
     comptime IncludePathType = EmptyPath
     comptime RoutePrefixType = EmptyPath
 
@@ -1009,6 +1070,68 @@ struct SingletonAction[
     comptime Pattern: StaticString = StaticString("")
     comptime ViewName: StaticString = StaticString("")
     comptime RendererName: StaticString = StaticString("")
+    comptime Permission: StaticString = Self.NameParam
+    comptime WrapperName: StaticString = StaticString("")
+    comptime OverAnchor: StaticString = StaticString("")
+    comptime UnderAnchor: StaticString = StaticString("")
+    comptime Phash: StaticString = StaticString("")
+    comptime Accept: StaticString = StaticString("")
+    comptime TraverseTemplate: StaticString = StaticString("")
+    comptime MethodMask: UInt32 = 0
+    comptime PredicateWeight: Int = 0
+    comptime HttpCacheSeconds: Int = -1
+    comptime Flags: UInt32 = Self.FlagsParam
+    comptime TargetType = Self.TargetParam
+    comptime ContextType = AnyContext
+    comptime AuxType = NoTarget
+    comptime DecoratorType = NoTarget
+    comptime IncludePathType = EmptyPath
+    comptime RoutePrefixType = EmptyPath
+
+
+struct PermissionAction[
+    NameParam: StaticString,
+](Copyable, ImplicitlyCopyable, MerActionSpec, Movable):
+    comptime Kind: Int = ACTION_PERMISSION
+    comptime PhaseOrder: Int = PHASE0_CONFIG
+    comptime DiscriminatorKind: Int = DISC_PERMISSION
+    comptime Name: StaticString = Self.NameParam
+    comptime RouteName: StaticString = StaticString("")
+    comptime Pattern: StaticString = StaticString("")
+    comptime ViewName: StaticString = StaticString("")
+    comptime RendererName: StaticString = StaticString("")
+    comptime Permission: StaticString = Self.NameParam
+    comptime WrapperName: StaticString = StaticString("")
+    comptime OverAnchor: StaticString = StaticString("")
+    comptime UnderAnchor: StaticString = StaticString("")
+    comptime Phash: StaticString = StaticString("")
+    comptime Accept: StaticString = StaticString("")
+    comptime TraverseTemplate: StaticString = StaticString("")
+    comptime MethodMask: UInt32 = 0
+    comptime PredicateWeight: Int = 0
+    comptime HttpCacheSeconds: Int = -1
+    comptime Flags: UInt32 = ACT_FLAG_NONE
+    comptime TargetType = NoTarget
+    comptime ContextType = AnyContext
+    comptime AuxType = NoTarget
+    comptime DecoratorType = NoTarget
+    comptime IncludePathType = EmptyPath
+    comptime RoutePrefixType = EmptyPath
+
+
+struct RequestMethodAction[
+    NameParam: StaticString,
+    ProviderType: AnyType = NoTarget,
+    ReifyParam: Bool = True,
+](Copyable, ImplicitlyCopyable, MerActionSpec, Movable):
+    comptime Kind: Int = ACTION_REQUEST_METHOD
+    comptime PhaseOrder: Int = PHASE1_CONFIG
+    comptime DiscriminatorKind: Int = DISC_REQUEST_METHOD
+    comptime Name: StaticString = Self.NameParam
+    comptime RouteName: StaticString = StaticString("")
+    comptime Pattern: StaticString = StaticString("")
+    comptime ViewName: StaticString = StaticString("")
+    comptime RendererName: StaticString = StaticString("")
     comptime Permission: StaticString = StaticString("")
     comptime WrapperName: StaticString = StaticString("")
     comptime OverAnchor: StaticString = StaticString("")
@@ -1018,10 +1141,14 @@ struct SingletonAction[
     comptime TraverseTemplate: StaticString = StaticString("")
     comptime MethodMask: UInt32 = 0
     comptime PredicateWeight: Int = 0
-    comptime Flags: UInt32 = Self.FlagsParam
-    comptime TargetType = Self.TargetParam
+    comptime HttpCacheSeconds: Int = -1
+    comptime Flags: UInt32 = (
+        ACT_FLAG_REIFY if Self.ReifyParam else ACT_FLAG_NONE
+    )
+    comptime TargetType = Self.ProviderType
     comptime ContextType = AnyContext
     comptime AuxType = NoTarget
+    comptime DecoratorType = NoTarget
     comptime IncludePathType = EmptyPath
     comptime RoutePrefixType = EmptyPath
 
@@ -1049,10 +1176,12 @@ struct StaticViewAction[
     comptime TraverseTemplate: StaticString = StaticString("")
     comptime MethodMask: UInt32 = ASGI_METHOD_ALL_STANDARD_MASK
     comptime PredicateWeight: Int = 0
+    comptime HttpCacheSeconds: Int = -1
     comptime Flags: UInt32 = Self.FlagsParam
     comptime TargetType = Self.AssetsType
     comptime ContextType = AnyContext
     comptime AuxType = NoTarget
+    comptime DecoratorType = NoTarget
     comptime IncludePathType = EmptyPath
     comptime RoutePrefixType = EmptyPath
 
@@ -1079,10 +1208,12 @@ struct SubscriberAction[
     comptime TraverseTemplate: StaticString = StaticString("")
     comptime MethodMask: UInt32 = 0
     comptime PredicateWeight: Int = 0
+    comptime HttpCacheSeconds: Int = -1
     comptime Flags: UInt32 = UInt32(Self.EventKindParam)
     comptime TargetType = Self.SubscriberType
     comptime ContextType = AnyContext
     comptime AuxType = Self.PredType
+    comptime DecoratorType = NoTarget
     comptime IncludePathType = EmptyPath
     comptime RoutePrefixType = EmptyPath
 
@@ -1112,10 +1243,12 @@ struct ScopedMerAction[
     comptime TraverseTemplate: StaticString = Self.Inner.TraverseTemplate
     comptime MethodMask: UInt32 = Self.Inner.MethodMask
     comptime PredicateWeight: Int = Self.Inner.PredicateWeight
+    comptime HttpCacheSeconds: Int = Self.Inner.HttpCacheSeconds
     comptime Flags: UInt32 = Self.Inner.Flags
     comptime TargetType = Self.Inner.TargetType
     comptime ContextType = Self.Inner.ContextType
     comptime AuxType = Self.Inner.AuxType
+    comptime DecoratorType = Self.Inner.DecoratorType
     comptime IncludePathType = ConcatPath[
         Self.OuterInc, Self.Inner.IncludePathType
     ]
@@ -1148,7 +1281,58 @@ struct ActionEmpty(ActionList, Copyable, ImplicitlyCopyable, Movable):
         OuterInc: PathList = EmptyPath,
         OuterPrefix: PathList = EmptyPath,
     ]() -> _MLIR.KGENParamListType[MerActionSpec]:
-        return TypeList.of[Trait=MerActionSpec]().values
+        return TypeList.Of[Trait=MerActionSpec]().values
+
+
+comptime _ScopedActionAt[
+    Values: _MLIR.KGENParamListType[MerActionSpec],
+    OuterInc: PathList,
+    OuterPrefix: PathList,
+    idx: Int,
+] = ScopedMerAction[TypeList[Values]()[idx], OuterInc, OuterPrefix]
+
+
+struct ActionFlat[Values: _MLIR.KGENParamListType[MerActionSpec]](
+    ActionList, Copyable, ImplicitlyCopyable, Movable
+):
+    """Pre-flattened `ActionList` produced once by `Configurator.commit()` for O(1) `flat_types()`."""
+
+    comptime Count: Int = TypeList[Self.Values]().length
+
+    @staticmethod
+    def flat_types[
+        OuterInc: PathList = EmptyPath,
+        OuterPrefix: PathList = EmptyPath,
+    ]() -> _MLIR.KGENParamListType[MerActionSpec]:
+        comptime if OuterInc.Depth == 0 and OuterPrefix.Depth == 0:
+            return Self.Values
+        return TypeList.Tabulate[
+            Trait=MerActionSpec,
+            Self.Count,
+            _ScopedActionAt[Self.Values, OuterInc, OuterPrefix, _],
+        ]().values
+
+
+comptime _ConcatActionMapper[
+    A: _MLIR.KGENParamListType[MerActionSpec],
+    B: _MLIR.KGENParamListType[MerActionSpec],
+    idx: Int,
+] = (
+    TypeList[A]()[idx]
+    if idx < TypeList[A]().length
+    else TypeList[B]()[idx - TypeList[A]().length]
+)
+
+
+def _concat_actions[
+    A: _MLIR.KGENParamListType[MerActionSpec],
+    B: _MLIR.KGENParamListType[MerActionSpec],
+]() -> _MLIR.KGENParamListType[MerActionSpec]:
+    return TypeList.Tabulate[
+        Trait=MerActionSpec,
+        TypeList[A]().length + TypeList[B]().length,
+        _ConcatActionMapper[A, B, _],
+    ]().values
 
 
 struct ActionAppend[Prev: ActionList, Act: MerActionSpec](
@@ -1161,13 +1345,18 @@ struct ActionAppend[Prev: ActionList, Act: MerActionSpec](
         OuterInc: PathList = EmptyPath,
         OuterPrefix: PathList = EmptyPath,
     ]() -> _MLIR.KGENParamListType[MerActionSpec]:
-        return TypeList._concat[
+        comptime if OuterInc.Depth == 0 and OuterPrefix.Depth == 0:
+            return _concat_actions[
+                Self.Prev.flat_types[OuterInc, OuterPrefix](),
+                TypeList.Of[Trait=MerActionSpec, Self.Act]().values,
+            ]()
+        return _concat_actions[
             Self.Prev.flat_types[OuterInc, OuterPrefix](),
-            TypeList.of[
+            TypeList.Of[
                 Trait=MerActionSpec,
                 ScopedMerAction[Self.Act, OuterInc, OuterPrefix],
             ]().values,
-        ]().values
+        ]()
 
 
 struct ActionInclude[
@@ -1188,10 +1377,10 @@ struct ActionInclude[
     ]() -> _MLIR.KGENParamListType[MerActionSpec]:
         comptime NextInc = PushPath[OuterInc, Self.IncName]
         comptime NextPrefix = OptionalPushPath[OuterPrefix, Self.Prefix]
-        return TypeList._concat[
+        return _concat_actions[
             Self.Prev.flat_types[OuterInc, OuterPrefix](),
             Self.Included.flat_types[NextInc, NextPrefix](),
-        ]().values
+        ]()
 
 
 struct ActionPrefixScope[
@@ -1210,7 +1399,7 @@ struct ActionPrefixScope[
         OuterPrefix: PathList = EmptyPath,
     ]() -> _MLIR.KGENParamListType[MerActionSpec]:
         comptime NextPrefix = OptionalPushPath[OuterPrefix, Self.Prefix]
-        return TypeList._concat[
+        return _concat_actions[
             Self.Prev.flat_types[OuterInc, OuterPrefix](),
             Self.Inner.flat_types[OuterInc, NextPrefix](),
-        ]().values
+        ]()

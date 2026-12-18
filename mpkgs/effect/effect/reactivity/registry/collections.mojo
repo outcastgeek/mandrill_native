@@ -190,7 +190,7 @@ struct AtomMap[V: Movable & Deinitable, K: RegistryKey = AtomId](
     ) raises MemoryError -> Optional[Self.V]:
         var index = self.position(key)
         if index < len(self) and self.key_at(index).equals(key):
-            var pointer = Pointer[Self.V, MutUntrackedOrigin](
+            var pointer = Pointer[Self.V, MutUnsafeUntrackedOrigin](
                 unsafe_from_address=Int(Pointer(to=self.at_index(index)))
             )
             var previous = pointer.unsafe_take_pointee()

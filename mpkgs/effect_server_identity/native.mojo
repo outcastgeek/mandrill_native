@@ -9,7 +9,7 @@ from effect_server_identity import (
 
 
 @export("effect_server_identity_native_demand_smoke")
-def native_identity_demand_smoke(password_workers: UInt32) abi("C") -> Int32:
+def native_identity_demand_smoke(password_workers: UInt32) abi(.c) -> Int32:
     """Return 1 when C-ABI layout locks and Rust identity demand query succeed, 0 on error.
     """
     assert_identity_c_abi_layouts()

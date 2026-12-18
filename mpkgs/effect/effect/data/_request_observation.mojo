@@ -27,8 +27,8 @@ struct _ObservationSource[A: Movable & Deinitable, E: Movable & Deinitable](
 
     @staticmethod
     def reason(
-        source: Pointer[UInt8, MutUntrackedOrigin]
-    ) -> Optional[Pointer[UInt8, ImmUntrackedOrigin]]:
+        source: Pointer[UInt8, MutUnsafeUntrackedOrigin]
+    ) -> Optional[Pointer[UInt8, ImmUnsafeUntrackedOrigin]]:
         # This descriptor is installed only with this exact initialized source.
         # Entry's completion is first-write and has no consuming reader exposed
         # by the resolver. The retained entry keeps its canonical exit alive.
@@ -37,11 +37,11 @@ struct _ObservationSource[A: Movable & Deinitable, E: Movable & Deinitable](
         if not cell.outcome:
             return None
         comptime Reason = FailureReason[RequestResolverError[Self.E]]
-        comptime Result = Optional[Pointer[UInt8, ImmUntrackedOrigin]]
+        comptime Result = Optional[Pointer[UInt8, ImmUnsafeUntrackedOrigin]]
         return cell.outcome.value().visit(
             lambda (value: SharedSlot[Self.A]) -> Result: None,
             lambda (reason: Reason) -> Result: Pointer[
-                UInt8, ImmUntrackedOrigin
+                UInt8, ImmUnsafeUntrackedOrigin
             ](unsafe_from_address=Int(Pointer(to=reason))),
         )
 

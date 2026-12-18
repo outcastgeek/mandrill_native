@@ -16,7 +16,6 @@ Implements:
 """
 
 from std.collections import Array
-from effect import HasMemory
 from effect.core.capture import UnsafeAuditedCapture
 from asgi import AsgiError, CAsgiMediaOffer, MediaOffer
 from ..config import (
@@ -333,10 +332,9 @@ struct MerExceptionViewEntry(
 
 def default_exception_response[
     E: Movable & Deinitable,
-    R: HasMemory & Deinitable,
 ](
     err: MerError[E],
-    req: MerRequest[R],
+    req: MerRequest,
     max_problem_bytes: Int,
 ) raises AsgiError -> MerResponse:
     """Produce a safe default `MerResponse` for `err` using RFC 9110 `Accept` negotiation.
@@ -427,9 +425,9 @@ def _is_more_specific(
     return accept_spec > best_accept_spec
 
 
-def _accept_matches_entry[
-    R: HasMemory & Deinitable
-](req: MerRequest[R], accept: String) raises AsgiError -> Bool:
+def _accept_matches_entry(
+    req: MerRequest, accept: String
+) raises AsgiError -> Bool:
     if accept.byte_length() == 0:
         return True
     var offer = MediaOffer.from_spans(
@@ -544,11 +542,10 @@ struct MerExceptionDispatcher(Movable, UnsafeAuditedCapture):
 
     def match_exception[
         E: Movable & Deinitable,
-        R: HasMemory & Deinitable,
     ](
         self,
         err: MerError[E],
-        req: MerRequest[R],
+        req: MerRequest,
         url_dispatcher: MerUrlDispatcher,
     ) raises AsgiError -> MerExceptionMatch:
         """Select the most specific exception view matching `err` on `req`, applying Pyramid's
@@ -606,9 +603,9 @@ struct MerExceptionDispatcher(Movable, UnsafeAuditedCapture):
             )
             if not ends_with_slash:
                 var slash_path = path + String("/")
-                var probe_req: MerRequest[R]
+                var probe_req: MerRequest
                 try:
-                    probe_req = MerRequest[R].dummy(
+                    probe_req = MerRequest.dummy(
                         req.method(),
                         slash_path,
                         req.construction_memory(),
@@ -638,9 +635,8 @@ struct MerExceptionDispatcher(Movable, UnsafeAuditedCapture):
 
     def match_exception_without_routes[
         E: Movable & Deinitable,
-        R: HasMemory & Deinitable,
     ](
-        self, err: MerError[E], req: MerRequest[R]
+        self, err: MerError[E], req: MerRequest
     ) raises AsgiError -> MerExceptionMatch:
         """Match `err` against registered exception views without an `append_slash` route table.
         """
@@ -651,11 +647,10 @@ struct MerExceptionDispatcher(Movable, UnsafeAuditedCapture):
 
     def resolve_exception_response[
         E: Movable & Deinitable,
-        R: HasMemory & Deinitable,
     ](
         self,
         err: MerError[E],
-        req: MerRequest[R],
+        req: MerRequest,
         url_dispatcher: MerUrlDispatcher,
         max_problem_bytes: Int,
     ) raises AsgiError -> Tuple[MerExceptionMatch, Optional[MerResponse]]:

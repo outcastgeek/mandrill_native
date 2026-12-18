@@ -457,6 +457,18 @@ impl SqlKernel {
     {
         crate::sql! { transaction_operation; kernel: self, operation: ClosureOperation(body), }
     }
+    /// Execute one operation-owned transaction in the explicitly selected [`crate::SqlTransactionMode`]
+    /// (including native Turso MVCC `BEGIN CONCURRENT`) and await commit or rollback.
+    pub fn transaction_with_mode<'k, A: Send + 'k, F>(
+        &'k self,
+        mode: sqlx::TursoTransactionMode,
+        body: F,
+    ) -> NativeFuture<'k, A>
+    where
+        F: for<'a> FnOnce(&'a mut TursoConnection) -> NativeFuture<'a, A> + Send + 'k,
+    {
+        self.transaction_operation_with_mode(mode, ClosureOperation(body))
+    }
     /// Execute one operation-owned BEGIN IMMEDIATE transaction for borrowed native inputs.
     /// This is the same native settlement path used by the closure API. The kernel
     /// retains exclusive ownership through commit/rollback and acknowledged close;
@@ -466,10 +478,19 @@ impl SqlKernel {
         &'op self,
         operation: O,
     ) -> NativeFuture<'op, A> {
+        self.transaction_operation_with_mode(sqlx::TursoTransactionMode::Immediate, operation)
+    }
+    /// Execute one operation-owned transaction in the explicitly selected [`crate::SqlTransactionMode`]
+    /// for borrowed native inputs.
+    pub fn transaction_operation_with_mode<'op, A: Send + 'op, O: NativeOperation<A> + 'op>(
+        &'op self,
+        mode: sqlx::TursoTransactionMode,
+        operation: O,
+    ) -> NativeFuture<'op, A> {
         Box::pin(async move {
             self.require_authoritative()?;
             let lease = self.open_operation_lease().await?;
-            run_transaction_operation(lease, operation).await
+            run_transaction_operation_with_mode(lease, mode, operation).await
         })
     }
 
@@ -548,7 +569,8 @@ impl NativeTransactionReservation<'_> {
             .kernel
             .open_reserved_operation_lease(self.session, self.pending)
             .await?;
-        run_transaction_operation(lease, operation).await
+        run_transaction_operation_with_mode(lease, sqlx::TursoTransactionMode::Immediate, operation)
+            .await
     }
 }
 
@@ -556,12 +578,13 @@ impl NativeTransactionReservation<'_> {
     clippy::result_large_err,
     reason = "retains the owned SQL error representation without an extra heap allocation"
 )]
-/// Begin native transaction work, retain the lease through settlement, and join disposal failures.
-async fn run_transaction_operation<A: Send, O: NativeOperation<A>>(
+/// Begin native transaction work in `mode`, retain the lease through settlement, and join disposal failures.
+async fn run_transaction_operation_with_mode<A: Send, O: NativeOperation<A>>(
     mut lease: NativeOperationLease,
+    mode: sqlx::TursoTransactionMode,
     operation: O,
 ) -> Result<A, SqlError> {
-    if let Err(error) = begin_native(lease.connection()?, true).await {
+    if let Err(error) = begin_native_with_mode(lease.connection()?, mode).await {
         return join_cleanup(Err(error), lease.finish().await.map_or(Ok(()), Err));
     }
     let outcome = match run_transaction_work(lease.connection()?, operation).await {
@@ -2329,15 +2352,36 @@ impl NativeSession {
     /// # Errors
     /// Returns a session validation, transaction frame admission, or native begin error.
     pub async fn begin(&self) -> Result<Self, SqlError> {
-        self.begin_direct().await.map_err(CloseFault::into_sql)
+        self.begin_with_mode(sqlx::TursoTransactionMode::Immediate)
+            .await
+    }
+    /// Start an operation-owned transaction in the explicitly selected [`crate::SqlTransactionMode`]
+    /// (including native Turso MVCC `BEGIN CONCURRENT`).
+    #[expect(
+        clippy::result_large_err,
+        reason = "retains the owned SQL error representation without an extra heap allocation"
+    )]
+    ///
+    /// # Errors
+    /// Returns a session validation, transaction frame admission, or native begin error.
+    pub async fn begin_with_mode(
+        &self,
+        mode: sqlx::TursoTransactionMode,
+    ) -> Result<Self, SqlError> {
+        self.begin_direct_with_mode(mode)
+            .await
+            .map_err(CloseFault::into_sql)
     }
     #[expect(
         clippy::result_large_err,
         reason = "retains owned SQL diagnostics without an extra heap allocation"
     )]
-    /// Begin native root transaction work without a dedicated panic reservation.
-    pub(crate) async fn begin_direct(&self) -> Result<Self, CloseFault> {
-        self.begin_direct_with_panic(&mut None).await
+    /// Begin native root transaction work in `mode` without a dedicated panic reservation.
+    pub(crate) async fn begin_direct_with_mode(
+        &self,
+        mode: sqlx::TursoTransactionMode,
+    ) -> Result<Self, CloseFault> {
+        self.begin_direct_with_mode_and_panic(mode, &mut None).await
     }
     #[expect(
         clippy::result_large_err,
@@ -2346,6 +2390,19 @@ impl NativeSession {
     /// Validate the session and publish root transaction authority only after native begin succeeds.
     pub(crate) async fn begin_direct_with_panic(
         &self,
+        diagnostic: &mut Option<effect::PreparedPanicReservation>,
+    ) -> Result<Self, CloseFault> {
+        self.begin_direct_with_mode_and_panic(sqlx::TursoTransactionMode::Immediate, diagnostic)
+            .await
+    }
+    #[expect(
+        clippy::result_large_err,
+        reason = "retains owned SQL diagnostics without an extra heap allocation"
+    )]
+    /// Validate the session and publish root transaction authority in `mode` after native begin succeeds.
+    pub(crate) async fn begin_direct_with_mode_and_panic(
+        &self,
+        mode: sqlx::TursoTransactionMode,
         diagnostic: &mut Option<effect::PreparedPanicReservation>,
     ) -> Result<Self, CloseFault> {
         self.check_cursor()?;
@@ -2373,13 +2430,13 @@ impl NativeSession {
             .retire();
         state.retired = true;
         state.phase = Phase::Finishing;
-        let result = begin_fault_with(
+        let result = begin_fault_with_mode(
             state
                 .owner
                 .as_mut()
                 .ok_or(SqlError::InactiveSession)?
                 .connection(),
-            true,
+            mode,
             diagnostic,
         )
         .await;
@@ -2477,13 +2534,12 @@ impl NativeSession {
             None => self.try_loan().map_err(SqlError::Memory)?,
         };
         state.phase = Phase::Finishing;
-        let result = begin_fault_with(
+        let result = begin_savepoint_fault_with(
             state
                 .owner
                 .as_mut()
                 .ok_or(SqlError::InactiveSession)?
                 .connection(),
-            false,
             diagnostic,
         )
         .await;
@@ -2821,13 +2877,16 @@ impl BorrowedNativeCursor<'_> {
     }
 }
 
-/// Start through `SQLx`'s existing manager while retaining native defects in an invocation-local carrier.
+/// Start through `SQLx`'s existing manager in `mode` while retaining native defects in an invocation-local carrier.
 #[expect(
     clippy::result_large_err,
     reason = "retains the owned SQL error representation without an extra heap allocation"
 )]
-async fn begin_native(connection: &mut TursoConnection, immediate: bool) -> Result<(), SqlError> {
-    begin_fault(connection, immediate)
+async fn begin_native_with_mode(
+    connection: &mut TursoConnection,
+    mode: sqlx::TursoTransactionMode,
+) -> Result<(), SqlError> {
+    begin_fault_with_mode(connection, mode, &mut None)
         .await
         .map_err(CloseFault::into_sql)
 }
@@ -2835,22 +2894,33 @@ async fn begin_native(connection: &mut TursoConnection, immediate: bool) -> Resu
     clippy::result_large_err,
     reason = "retains owned SQL diagnostics without an extra heap allocation"
 )]
-/// Begin a native transaction without a separate panic reservation.
-async fn begin_fault(connection: &mut TursoConnection, immediate: bool) -> Result<(), CloseFault> {
-    begin_fault_with(connection, immediate, &mut None).await
+/// Begin native root transaction work in `mode` and capture a provider panic when present.
+async fn begin_fault_with_mode(
+    connection: &mut TursoConnection,
+    mode: sqlx::TursoTransactionMode,
+    diagnostic: &mut Option<effect::PreparedPanicReservation>,
+) -> Result<(), CloseFault> {
+    match std::panic::AssertUnwindSafe(sqlx::TursoTransactionManager::begin_owned_with_mode(
+        connection, mode,
+    ))
+    .catch_unwind()
+    .await
+    {
+        Ok(result) => result.map_err(|error| CloseFault::Sql(SqlError::Provider(error))),
+        Err(panic) => Err(CloseFault::Defect(capture_panic(diagnostic, panic))),
+    }
 }
 #[expect(
     clippy::result_large_err,
     reason = "retains owned SQL diagnostics without an extra heap allocation"
 )]
-/// Begin native work and capture a provider panic using its admitted diagnostic when present.
-async fn begin_fault_with(
+/// Begin a nested savepoint and capture a provider panic when present.
+async fn begin_savepoint_fault_with(
     connection: &mut TursoConnection,
-    immediate: bool,
     diagnostic: &mut Option<effect::PreparedPanicReservation>,
 ) -> Result<(), CloseFault> {
-    match std::panic::AssertUnwindSafe(sqlx::TursoTransactionManager::begin_owned(
-        connection, immediate,
+    match std::panic::AssertUnwindSafe(sqlx::TursoTransactionManager::begin_owned_savepoint(
+        connection,
     ))
     .catch_unwind()
     .await

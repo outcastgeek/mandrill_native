@@ -3,27 +3,34 @@
 
 Replaces phantom marker structs with real Mojo function bindings stored inside
 `MerActionSpec.TargetType` and dispatched at `comptime` via `conforms_to(...)`:
-- Views: `MerSyncCallableView`, `MerEffectCallableView`, `SyncReadView`, `SyncMutView`,
-  `SyncReadStringView`, `SyncMutStringView`, `SyncRaisingView`, `EffectView`,
-  `SyncReadHtmlView`, `SyncMutHtmlView`, `SyncRaisingHtmlView`, `EffectHtmlView`,
-  `SyncReadJsonWritableView`, `SyncMutJsonWritableView`, `SyncRaisingJsonWritableView`,
-  `EffectJsonWritableView`, `RenderedSyncView`.
-- Tweens: `MerCallableTween`, `TweenBinding`.
+- Sync Views (env-agnostic, zero `[R]` parameter): `MerSyncCallableView`, `SyncReadView`,
+  `SyncMutView`, `SyncReadStringView`, `SyncMutStringView`, `SyncReadHtmlView`,
+  `SyncMutHtmlView`, `SyncReadJsonWritableView`, `SyncMutJsonWritableView`,
+  `RenderedSyncView`.
+- Effect Views (request-first & env-first `def(mut R)`): `MerEffectCallableView`,
+  `SyncRaisingView`, `EffectView`, `EffectEnvView`, `SyncRaisingHtmlView`, `EffectHtmlView`,
+  `EffectEnvHtmlView`, `SyncRaisingJsonWritableView`, `EffectJsonWritableView`,
+  `EffectEnvJsonWritableView`.
+- Tweens & Factories: `MerCallableTween`, `TweenBinding`, `MerTweenFactory`.
+- View Decorators: `MerViewDecorator`, `DecoratorBinding`.
 - Exception / NotFound / Forbidden views: `MerCallableExceptionView`,
   `MerSyncCallableExceptionView`, `EffectExceptionView`, `EffectErrExceptionView`,
-  `EffectHandlerExceptionView`, `SyncExceptionView`, `SyncMutExceptionView`,
-  `SyncHtmlExceptionView`, `SyncMutHtmlExceptionView`, `SyncJsonWritableExceptionView`,
+  `EffectHandlerExceptionView`, `EffectEnvExceptionView`, `EffectEnvHandlerExceptionView`,
+  `SyncExceptionView`, `SyncMutExceptionView`, `SyncHtmlExceptionView`,
+  `SyncMutHtmlExceptionView`, `SyncJsonWritableExceptionView`,
   `SyncMutJsonWritableExceptionView`.
-- Subscribers: `MerBeforeRenderCallable`, `BeforeRenderBinding`.
-- WebSocket views: `MerCallableWsView`, `WsViewBinding`.
+- All 6 Pyramid Lifecycle Subscribers: `MerBeforeRenderCallable`, `BeforeRenderBinding`,
+  `ApplicationCreatedBinding`, `NewRequestBinding`, `BeforeTraversalBinding`,
+  `ContextFoundBinding`, `NewResponseBinding`.
+- Linear WebSocket views: `MerCallableWsView`, `WsViewBinding`, `WsEnvViewBinding`.
 - Static asset & locale bundle auto-dispatch sources: `MerStaticAssetSource`,
   `MerLocaleBundleSource`.
 
-All traits follow Mojo 1.3's associated `comptime` type convention (`Env`, `Err`)
+All traits follow Mojo 1.3.0's associated `comptime` type convention (`Env`, `Err`)
 with zero vtables, zero heap closures, zero magic numbers, and zero silent clamps.
 """
 
-from std.builtin.rebind import rebind
+from std.builtin.rebind import rebind, rebind_var
 from effect import (
     Effect,
     EffectConstruction,
@@ -37,10 +44,16 @@ from asgi import (
     AsgiScope,
     HasAsgiPayloadMemory,
     HasAsgiRequest,
-    WS_CONNECTING,
+    WsPhase,
 )
 from effect_html import HtmlNode
-from ..events import BeforeRenderEvent, MerSubscriberRegistry
+from ..config import HasMerRequest
+from ..events import (
+    BeforeRenderEvent,
+    BeforeRenderSubscriberFn,
+    MerBeforeRenderSubscriber,
+    MerSubscriberRegistry,
+)
 from ..http import (
     HttpError,
     MerError,
@@ -61,8 +74,13 @@ from ..renderers import (
     lift_renderer_error,
     render_to_response_effect,
 )
-from .compose import MerHandler
-from .websocket import MerWebSocketSession, MerWsHandler
+from .compose import MerEnvHandler, MerEnvMiddleware, MerHandler
+from .websocket import (
+    MerEnvWsHandler,
+    MerWebSocketSession,
+    MerWsHandler,
+    retire_ws_session,
+)
 
 
 # ---------------------------------------------------------------------------
@@ -71,19 +89,34 @@ from .websocket import MerWebSocketSession, MerWsHandler
 
 
 trait MerSyncCallableView:
-    """Zero-vtable `comptime` trait for synchronous views bound into `Configurator`.
+    """Zero-vtable `comptime` trait for env-agnostic synchronous views bound into `Configurator`.
     """
-
-    comptime Env: HasMemory & Deinitable
 
     @staticmethod
     def invoke_sync[
-        E: Movable & Deinitable
+        E: Movable & Deinitable, R: HasMemory & Deinitable
     ](
-        mut req: MerRequest[Self.Env],
+        mut req: MerRequest,
         max_render_bytes: Int,
-        subs: MerSubscriberRegistry[Self.Env],
-    ) -> Effect[MerResponse, MerError[E], Self.Env]:
+        subs: MerSubscriberRegistry,
+    ) -> Effect[MerResponse, MerError[E], R]:
+        ...
+
+
+trait MerEnvEffectCallableView:
+    """Zero-vtable `comptime` trait for env-first effectful views that access and mutate
+    `env.mer_request()` directly without cloning `MerRequest` across the call boundary.
+    """
+
+    comptime Err: Movable & Deinitable
+    comptime Env: HasMerRequest & Deinitable
+
+    @staticmethod
+    def invoke_env_effect(
+        mut env: Self.Env,
+        max_render_bytes: Int,
+        subs: MerSubscriberRegistry,
+    ) -> Effect[MerResponse, MerError[Self.Err], Self.Env]:
         ...
 
 
@@ -96,146 +129,150 @@ trait MerEffectCallableView:
 
     @staticmethod
     def invoke_effect(
-        mut req: MerRequest[Self.Env],
+        mut req: MerRequest,
+        mut env: Self.Env,
         max_render_bytes: Int,
-        subs: MerSubscriberRegistry[Self.Env],
+        subs: MerSubscriberRegistry,
     ) -> Effect[MerResponse, MerError[Self.Err], Self.Env]:
         ...
 
 
 struct SyncReadView[
-    R: HasMemory & Deinitable,
-    F: def(MerRequest[R]) thin -> MerResponse,
+    F: def(MerRequest) thin -> MerResponse,
 ](Copyable, ImplicitlyCopyable, MerSyncCallableView, Movable):
-    """Zero-sized adapter binding a read-only sync `def(MerRequest[R]) -> MerResponse` view.
+    """Zero-sized adapter binding a read-only sync `def(MerRequest) -> MerResponse` view.
     """
-
-    comptime Env = Self.R
 
     def __init__(out self):
         pass
 
     @staticmethod
     def invoke_sync[
-        E: Movable & Deinitable
+        E: Movable & Deinitable, R: HasMemory & Deinitable
     ](
-        mut req: MerRequest[Self.Env],
+        mut req: MerRequest,
         max_render_bytes: Int,
-        subs: MerSubscriberRegistry[Self.Env],
-    ) -> Effect[MerResponse, MerError[E], Self.Env]:
+        subs: MerSubscriberRegistry,
+    ) -> Effect[MerResponse, MerError[E], R]:
         _ = max_render_bytes
         _ = subs
         var resp = Self.F(req)
-        return req.succeed[MerResponse, E](resp^)
+        return req.succeed[MerResponse, E, R](resp^)
 
 
 struct SyncMutView[
-    R: HasMemory & Deinitable,
-    F: def(mut MerRequest[R]) thin -> MerResponse,
+    F: def(mut MerRequest) thin -> MerResponse,
 ](Copyable, ImplicitlyCopyable, MerSyncCallableView, Movable):
-    """Zero-sized adapter binding a mutable sync `def(mut MerRequest[R]) -> MerResponse` view.
+    """Zero-sized adapter binding a mutable sync `def(mut MerRequest) -> MerResponse` view.
     """
-
-    comptime Env = Self.R
 
     def __init__(out self):
         pass
 
     @staticmethod
     def invoke_sync[
-        E: Movable & Deinitable
+        E: Movable & Deinitable, R: HasMemory & Deinitable
     ](
-        mut req: MerRequest[Self.Env],
+        mut req: MerRequest,
         max_render_bytes: Int,
-        subs: MerSubscriberRegistry[Self.Env],
-    ) -> Effect[MerResponse, MerError[E], Self.Env]:
+        subs: MerSubscriberRegistry,
+    ) -> Effect[MerResponse, MerError[E], R]:
         _ = max_render_bytes
         _ = subs
         var resp = Self.F(req)
-        return req.succeed[MerResponse, E](resp^)
+        return req.succeed[MerResponse, E, R](resp^)
 
 
 struct SyncReadStringView[
-    R: HasMemory & Deinitable,
-    F: def(MerRequest[R]) thin -> String,
+    F: def(MerRequest) thin -> String,
 ](Copyable, ImplicitlyCopyable, MerSyncCallableView, Movable):
-    """Zero-sized adapter binding a read-only sync `def(MerRequest[R]) -> String` view
+    """Zero-sized adapter binding a read-only sync `def(MerRequest) -> String` view
     rendered through `StringRenderer` + `render_to_response_effect` (firing `BeforeRender`).
     """
-
-    comptime Env = Self.R
 
     def __init__(out self):
         pass
 
     @staticmethod
     def invoke_sync[
-        E: Movable & Deinitable
+        E: Movable & Deinitable, R: HasMemory & Deinitable
     ](
-        mut req: MerRequest[Self.Env],
+        mut req: MerRequest,
         max_render_bytes: Int,
-        subs: MerSubscriberRegistry[Self.Env],
-    ) -> Effect[MerResponse, MerError[E], Self.Env]:
+        subs: MerSubscriberRegistry,
+    ) -> Effect[MerResponse, MerError[E], R]:
         var value = Self.F(req)
-        return render_to_response_effect[StringRenderer, E, Self.Env](
+        return render_to_response_effect[StringRenderer, E, R](
             StringRenderer(), value, req, subs, max_render_bytes
         )
 
 
 struct SyncMutStringView[
-    R: HasMemory & Deinitable,
-    F: def(mut MerRequest[R]) thin -> String,
+    F: def(mut MerRequest) thin -> String,
 ](Copyable, ImplicitlyCopyable, MerSyncCallableView, Movable):
-    """Zero-sized adapter binding a mutable sync `def(mut MerRequest[R]) -> String` view
+    """Zero-sized adapter binding a mutable sync `def(mut MerRequest) -> String` view
     rendered through `StringRenderer` + `render_to_response_effect` (firing `BeforeRender`).
     """
-
-    comptime Env = Self.R
 
     def __init__(out self):
         pass
 
     @staticmethod
     def invoke_sync[
-        E: Movable & Deinitable
+        E: Movable & Deinitable, R: HasMemory & Deinitable
     ](
-        mut req: MerRequest[Self.Env],
+        mut req: MerRequest,
         max_render_bytes: Int,
-        subs: MerSubscriberRegistry[Self.Env],
-    ) -> Effect[MerResponse, MerError[E], Self.Env]:
+        subs: MerSubscriberRegistry,
+    ) -> Effect[MerResponse, MerError[E], R]:
         var value = Self.F(req)
-        return render_to_response_effect[StringRenderer, E, Self.Env](
+        return render_to_response_effect[StringRenderer, E, R](
             StringRenderer(), value, req, subs, max_render_bytes
         )
 
 
-struct SyncRaisingView[
-    E: Movable & Deinitable,
-    R: HasMemory & Deinitable,
-    F: def(mut MerRequest[R]) thin raises MerError[E] -> MerResponse,
-](Copyable, ImplicitlyCopyable, MerEffectCallableView, Movable):
-    """Zero-sized adapter binding a raising sync `def(mut MerRequest[R]) raises MerError[E] -> MerResponse` view.
-    """
+def _lift_sync_raising_err[
+    SrcE: Movable & Deinitable, DstE: Movable & Deinitable
+](var err: MerError[SrcE]) -> MerError[DstE]:
+    comptime if SrcE == DstE:
+        return rebind_var[MerError[DstE]](err^)
+    elif SrcE == NoneType:
+        return err^.lift_framework_error[DstE]()
+    else:
+        comptime assert False, (
+            "ViewErrorMismatch: raising sync view error domain must match"
+            " app E (or be NoneType)"
+        )
 
-    comptime Err = Self.E
-    comptime Env = Self.R
+
+struct SyncRaisingView[
+    Err: Movable & Deinitable,
+    F: def(mut MerRequest) thin raises MerError[Err] -> MerResponse,
+](Copyable, ImplicitlyCopyable, MerSyncCallableView, Movable):
+    """Zero-sized env-agnostic adapter binding a raising sync
+    `def(mut MerRequest) raises MerError[Err] -> MerResponse` view.
+    """
 
     def __init__(out self):
         pass
 
     @staticmethod
-    def invoke_effect(
-        mut req: MerRequest[Self.Env],
+    def invoke_sync[
+        E: Movable & Deinitable, R: HasMemory & Deinitable
+    ](
+        mut req: MerRequest,
         max_render_bytes: Int,
-        subs: MerSubscriberRegistry[Self.Env],
-    ) -> Effect[MerResponse, MerError[Self.Err], Self.Env]:
+        subs: MerSubscriberRegistry,
+    ) -> Effect[MerResponse, MerError[E], R]:
         _ = max_render_bytes
         _ = subs
         try:
             var resp = Self.F(req)
-            return req.succeed[MerResponse, Self.Err](resp^)
+            return req.succeed[MerResponse, E, R](resp^)
         except err:
-            return req.fail[MerResponse, Self.Err](err^)
+            return req.fail[MerResponse, E, R](
+                _lift_sync_raising_err[Self.Err, E](err^)
+            )
 
 
 struct EffectView[
@@ -243,7 +280,7 @@ struct EffectView[
     R: HasMemory & Deinitable,
     F: MerHandler[E, R],
 ](Copyable, ImplicitlyCopyable, MerEffectCallableView, Movable):
-    """Zero-sized adapter binding a full effectful `MerHandler[E, R]` view."""
+    """Zero-sized adapter binding a request-first effectful `MerHandler[E, R]` view."""
 
     comptime Err = Self.E
     comptime Env = Self.R
@@ -253,13 +290,80 @@ struct EffectView[
 
     @staticmethod
     def invoke_effect(
-        mut req: MerRequest[Self.Env],
+        mut req: MerRequest,
+        mut env: Self.Env,
         max_render_bytes: Int,
-        subs: MerSubscriberRegistry[Self.Env],
+        subs: MerSubscriberRegistry,
     ) -> Effect[MerResponse, MerError[Self.Err], Self.Env]:
+        _ = env
         _ = max_render_bytes
         _ = subs
         return Self.F(req)
+
+
+struct EffectEnvView[
+    E: Movable & Deinitable,
+    R: HasMerRequest & Deinitable,
+    F: MerEnvHandler[E, R],
+](
+    Copyable,
+    ImplicitlyCopyable,
+    MerEffectCallableView,
+    MerEnvEffectCallableView,
+    Movable,
+):
+    """Zero-sized adapter binding an env-first effectful `def(mut R) -> Effect[MerResponse, ...]` view."""
+
+    comptime Err = Self.E
+    comptime Env = Self.R
+
+    def __init__(out self):
+        pass
+
+    @staticmethod
+    def invoke_env_effect(
+        mut env: Self.Env,
+        max_render_bytes: Int,
+        subs: MerSubscriberRegistry,
+    ) -> Effect[MerResponse, MerError[Self.Err], Self.Env]:
+        _ = max_render_bytes
+        _ = subs
+        return Self.F(env)
+
+    @staticmethod
+    def invoke_effect(
+        mut req: MerRequest,
+        mut env: Self.Env,
+        max_render_bytes: Int,
+        subs: MerSubscriberRegistry,
+    ) -> Effect[MerResponse, MerError[Self.Err], Self.Env]:
+        _ = req
+        return Self.invoke_env_effect(env, max_render_bytes, subs)
+
+
+struct EffectReqEnvView[
+    E: Movable & Deinitable,
+    R: HasMemory & Deinitable,
+    F: def(mut MerRequest, mut R) thin -> Effect[MerResponse, MerError[E], R],
+](Copyable, ImplicitlyCopyable, MerEffectCallableView, Movable):
+    """Zero-sized adapter binding a `(mut MerRequest, mut R) -> Effect[MerResponse, ...]` view."""
+
+    comptime Err = Self.E
+    comptime Env = Self.R
+
+    def __init__(out self):
+        pass
+
+    @staticmethod
+    def invoke_effect(
+        mut req: MerRequest,
+        mut env: Self.Env,
+        max_render_bytes: Int,
+        subs: MerSubscriberRegistry,
+    ) -> Effect[MerResponse, MerError[Self.Err], Self.Env]:
+        _ = max_render_bytes
+        _ = subs
+        return Self.F(req, env)
 
 
 # ---------------------------------------------------------------------------
@@ -267,9 +371,7 @@ struct EffectView[
 # ---------------------------------------------------------------------------
 
 
-struct _EffectRenderCapture[R: HasMemory & Deinitable](
-    Movable, UnsafeAuditedCapture
-):
+struct _EffectRenderCapture(Movable, UnsafeAuditedCapture):
     """Owned capture carried into `flat_map_once_with_storage` to render an
     asynchronously produced `HtmlNode` or `MerJsonWritable` into a `MerResponse`,
     firing `BeforeRender` subscribers and merging staged `req.response` metadata.
@@ -277,7 +379,7 @@ struct _EffectRenderCapture[R: HasMemory & Deinitable](
 
     var construction: PreparedMemory
     var payload_alloc: RegionAllocator
-    var subs: MerSubscriberRegistry[Self.R]
+    var subs: MerSubscriberRegistry
     var render_ctx: MerRenderContext
     var draft: MerResponseDraft
     var max_render_bytes: Int
@@ -287,7 +389,7 @@ struct _EffectRenderCapture[R: HasMemory & Deinitable](
     def audit_capture():
         require_owned_capture[PreparedMemory]()
         require_owned_capture[RegionAllocator]()
-        MerSubscriberRegistry[Self.R].audit_capture()
+        MerSubscriberRegistry.audit_capture()
         MerRenderContext.audit_capture()
         MerResponseDraft.audit_capture()
 
@@ -295,7 +397,7 @@ struct _EffectRenderCapture[R: HasMemory & Deinitable](
         out self,
         var construction: PreparedMemory,
         var payload_alloc: RegionAllocator,
-        var subs: MerSubscriberRegistry[Self.R],
+        var subs: MerSubscriberRegistry,
         var render_ctx: MerRenderContext,
         var draft: MerResponseDraft,
         max_render_bytes: Int,
@@ -313,7 +415,7 @@ def _render_effect_html[
     R: HasMemory & Deinitable,
     Node: HtmlNode,
 ](
-    var cap: _EffectRenderCapture[R],
+    var cap: _EffectRenderCapture,
     var node: Node,
     mut env: R,
 ) -> Effect[
@@ -379,7 +481,7 @@ def _render_effect_json_writable[
     R: HasMemory & Deinitable,
     T: MerJsonWritable,
 ](
-    var cap: _EffectRenderCapture[R],
+    var cap: _EffectRenderCapture,
     var value: T,
     mut env: R,
 ) -> Effect[
@@ -441,30 +543,27 @@ def _render_effect_json_writable[
 
 
 struct SyncReadHtmlView[
-    R: HasMemory & Deinitable,
     Node: HtmlNode,
-    F: def(MerRequest[R]) thin -> Node,
+    F: def(MerRequest) thin -> Node,
 ](Copyable, ImplicitlyCopyable, MerSyncCallableView, Movable):
-    """Zero-sized adapter binding a read-only sync `def(MerRequest[R]) -> Node` view
+    """Zero-sized adapter binding a read-only sync `def(MerRequest) -> Node` view
     rendered through `HtmlRenderer[Node]` + `render_to_response_effect` (firing `BeforeRender`).
     """
-
-    comptime Env = Self.R
 
     def __init__(out self):
         pass
 
     @staticmethod
     def invoke_sync[
-        E: Movable & Deinitable
+        E: Movable & Deinitable, R: HasMemory & Deinitable
     ](
-        mut req: MerRequest[Self.Env],
+        mut req: MerRequest,
         max_render_bytes: Int,
-        subs: MerSubscriberRegistry[Self.Env],
-    ) -> Effect[MerResponse, MerError[E], Self.Env]:
+        subs: MerSubscriberRegistry,
+    ) -> Effect[MerResponse, MerError[E], R]:
         var node = Self.F(req)
         var ctx_kind = req.context_type_name.copy()
-        return render_to_response_effect[HtmlRenderer[Self.Node], E, Self.Env](
+        return render_to_response_effect[HtmlRenderer[Self.Node], E, R](
             HtmlRenderer[Self.Node](),
             node,
             req,
@@ -475,30 +574,27 @@ struct SyncReadHtmlView[
 
 
 struct SyncMutHtmlView[
-    R: HasMemory & Deinitable,
     Node: HtmlNode,
-    F: def(mut MerRequest[R]) thin -> Node,
+    F: def(mut MerRequest) thin -> Node,
 ](Copyable, ImplicitlyCopyable, MerSyncCallableView, Movable):
-    """Zero-sized adapter binding a mutable sync `def(mut MerRequest[R]) -> Node` view
+    """Zero-sized adapter binding a mutable sync `def(mut MerRequest) -> Node` view
     rendered through `HtmlRenderer[Node]` + `render_to_response_effect` (firing `BeforeRender`).
     """
-
-    comptime Env = Self.R
 
     def __init__(out self):
         pass
 
     @staticmethod
     def invoke_sync[
-        E: Movable & Deinitable
+        E: Movable & Deinitable, R: HasMemory & Deinitable
     ](
-        mut req: MerRequest[Self.Env],
+        mut req: MerRequest,
         max_render_bytes: Int,
-        subs: MerSubscriberRegistry[Self.Env],
-    ) -> Effect[MerResponse, MerError[E], Self.Env]:
+        subs: MerSubscriberRegistry,
+    ) -> Effect[MerResponse, MerError[E], R]:
         var node = Self.F(req)
         var ctx_kind = req.context_type_name.copy()
-        return render_to_response_effect[HtmlRenderer[Self.Node], E, Self.Env](
+        return render_to_response_effect[HtmlRenderer[Self.Node], E, R](
             HtmlRenderer[Self.Node](),
             node,
             req,
@@ -509,33 +605,29 @@ struct SyncMutHtmlView[
 
 
 struct SyncRaisingHtmlView[
-    E: Movable & Deinitable,
-    R: HasMemory & Deinitable,
+    Err: Movable & Deinitable,
     Node: HtmlNode,
-    F: def(mut MerRequest[R]) thin raises MerError[E] -> Node,
-](Copyable, ImplicitlyCopyable, MerEffectCallableView, Movable):
-    """Zero-sized adapter binding a raising sync `def(mut MerRequest[R]) raises MerError[E] -> Node`
-    view rendered through `HtmlRenderer[Node]` + `render_to_response_effect` (firing `BeforeRender`).
+    F: def(mut MerRequest) thin raises MerError[Err] -> Node,
+](Copyable, ImplicitlyCopyable, MerSyncCallableView, Movable):
+    """Zero-sized env-agnostic adapter binding a raising sync
+    `def(mut MerRequest) raises MerError[Err] -> Node` view rendered through `HtmlRenderer[Node]`.
     """
-
-    comptime Err = Self.E
-    comptime Env = Self.R
 
     def __init__(out self):
         pass
 
     @staticmethod
-    def invoke_effect(
-        mut req: MerRequest[Self.Env],
+    def invoke_sync[
+        E: Movable & Deinitable, R: HasMemory & Deinitable
+    ](
+        mut req: MerRequest,
         max_render_bytes: Int,
-        subs: MerSubscriberRegistry[Self.Env],
-    ) -> Effect[MerResponse, MerError[Self.Err], Self.Env]:
+        subs: MerSubscriberRegistry,
+    ) -> Effect[MerResponse, MerError[E], R]:
         try:
             var node = Self.F(req)
             var ctx_kind = req.context_type_name.copy()
-            return render_to_response_effect[
-                HtmlRenderer[Self.Node], Self.Err, Self.Env
-            ](
+            return render_to_response_effect[HtmlRenderer[Self.Node], E, R](
                 HtmlRenderer[Self.Node](),
                 node,
                 req,
@@ -544,18 +636,19 @@ struct SyncRaisingHtmlView[
                 ctx_kind,
             )
         except err:
-            return req.fail[MerResponse, Self.Err](err^)
+            return req.fail[MerResponse, E, R](
+                _lift_sync_raising_err[Self.Err, E](err^)
+            )
 
 
 struct EffectHtmlView[
     E: Movable & Deinitable,
     R: HasMemory & Deinitable,
     Node: HtmlNode,
-    F: def(mut MerRequest[R]) thin -> Effect[Node, MerError[E], R],
+    F: def(mut MerRequest) thin -> Effect[Node, MerError[E], R],
 ](Copyable, ImplicitlyCopyable, MerEffectCallableView, Movable):
-    """Zero-sized adapter binding an effectful `def(mut MerRequest[R]) -> Effect[Node, MerError[E], R]`
-    view rendered through `HtmlRenderer[Node]` via `flat_map_once_with_storage` (auto-firing
-    `BeforeRender` and merging staged `req.response` metadata inside consumer `R` memory).
+    """Zero-sized adapter binding a request-first effectful `def(mut MerRequest) -> Effect[Node, ...]`
+    view rendered through `HtmlRenderer[Node]` via `flat_map_once_with_storage`.
     """
 
     comptime Err = Self.E
@@ -566,16 +659,18 @@ struct EffectHtmlView[
 
     @staticmethod
     def invoke_effect(
-        mut req: MerRequest[Self.Env],
+        mut req: MerRequest,
+        mut env: Self.Env,
         max_render_bytes: Int,
-        subs: MerSubscriberRegistry[Self.Env],
+        subs: MerSubscriberRegistry,
     ) -> Effect[MerResponse, MerError[Self.Err], Self.Env]:
+        _ = env
         var eff = Self.F(req)
         var c: EffectConstruction[MerError[Self.Err], Self.Env]
         var c_mem: PreparedMemory
         var p_alloc: RegionAllocator
         try:
-            c = req.effect_construction[Self.Err]()
+            c = req.effect_construction[Self.Err, Self.Env]()
             c_mem = req.construction_memory().try_clone()
             p_alloc = req.payload_allocator().try_clone()
         except mem_err:
@@ -583,13 +678,11 @@ struct EffectHtmlView[
             return Effect[MerResponse, MerError[Self.Err], Self.Env].refused(
                 mem_err^, _mer_on_memory[Self.Err]
             )
-        var active_name = active_renderer_name[
-            HtmlRenderer[Self.Node], Self.Env
-        ](req)
+        var active_name = active_renderer_name[HtmlRenderer[Self.Node]](req)
         var render_ctx = MerRenderContext.from_request(
             req, active_name, max_render_bytes, req.context_type_name
         )
-        var cap = _EffectRenderCapture[Self.Env](
+        var cap = _EffectRenderCapture(
             c_mem^,
             p_alloc^,
             subs.copy(),
@@ -598,39 +691,107 @@ struct EffectHtmlView[
             max_render_bytes,
         )
         return eff^.flat_map_once_with_storage[
-            _EffectRenderCapture[Self.Env],
+            _EffectRenderCapture,
             MerResponse,
             _render_effect_html[Self.Err, Self.Env, Self.Node],
         ](c, cap^)
 
 
-struct SyncReadJsonWritableView[
-    R: HasMemory & Deinitable,
-    T: MerJsonWritable,
-    F: def(MerRequest[R]) thin -> T,
-](Copyable, ImplicitlyCopyable, MerSyncCallableView, Movable):
-    """Zero-sized adapter binding a read-only sync `def(MerRequest[R]) -> T` view
-    rendered through `JsonWritableRenderer[T]` + `render_to_response_effect` (firing `BeforeRender`).
+struct EffectEnvHtmlView[
+    E: Movable & Deinitable,
+    R: HasMerRequest & Deinitable,
+    Node: HtmlNode,
+    F: def(mut R) thin -> Effect[Node, MerError[E], R],
+](
+    Copyable,
+    ImplicitlyCopyable,
+    MerEffectCallableView,
+    MerEnvEffectCallableView,
+    Movable,
+):
+    """Zero-sized adapter binding an env-first effectful `def(mut R) -> Effect[Node, ...]`
+    view rendered through `HtmlRenderer[Node]` via `flat_map_once_with_storage`.
     """
 
+    comptime Err = Self.E
     comptime Env = Self.R
 
     def __init__(out self):
         pass
 
     @staticmethod
-    def invoke_sync[
-        E: Movable & Deinitable
-    ](
-        mut req: MerRequest[Self.Env],
+    def invoke_env_effect(
+        mut env: Self.Env,
         max_render_bytes: Int,
-        subs: MerSubscriberRegistry[Self.Env],
-    ) -> Effect[MerResponse, MerError[E], Self.Env]:
+        subs: MerSubscriberRegistry,
+    ) -> Effect[MerResponse, MerError[Self.Err], Self.Env]:
+        var eff = Self.F(env)
+        ref live_req = env.mer_request()
+        var c: EffectConstruction[MerError[Self.Err], Self.Env]
+        var c_mem: PreparedMemory
+        var p_alloc: RegionAllocator
+        try:
+            c = live_req.effect_construction[Self.Err, Self.Env]()
+            c_mem = live_req.construction_memory().try_clone()
+            p_alloc = live_req.payload_allocator().try_clone()
+        except mem_err:
+            _ = eff^
+            return Effect[MerResponse, MerError[Self.Err], Self.Env].refused(
+                mem_err^, _mer_on_memory[Self.Err]
+            )
+        var active_name = active_renderer_name[HtmlRenderer[Self.Node]](
+            live_req
+        )
+        var render_ctx = MerRenderContext.from_request(
+            live_req, active_name, max_render_bytes, live_req.context_type_name
+        )
+        var cap = _EffectRenderCapture(
+            c_mem^,
+            p_alloc^,
+            subs.copy(),
+            render_ctx^,
+            live_req.response.copy(),
+            max_render_bytes,
+        )
+        return eff^.flat_map_once_with_storage[
+            _EffectRenderCapture,
+            MerResponse,
+            _render_effect_html[Self.Err, Self.Env, Self.Node],
+        ](c, cap^)
+
+    @staticmethod
+    def invoke_effect(
+        mut req: MerRequest,
+        mut env: Self.Env,
+        max_render_bytes: Int,
+        subs: MerSubscriberRegistry,
+    ) -> Effect[MerResponse, MerError[Self.Err], Self.Env]:
+        _ = req
+        return Self.invoke_env_effect(env, max_render_bytes, subs)
+
+
+struct SyncReadJsonWritableView[
+    T: MerJsonWritable,
+    F: def(MerRequest) thin -> T,
+](Copyable, ImplicitlyCopyable, MerSyncCallableView, Movable):
+    """Zero-sized adapter binding a read-only sync `def(MerRequest) -> T` view
+    rendered through `JsonWritableRenderer[T]` + `render_to_response_effect` (firing `BeforeRender`).
+    """
+
+    def __init__(out self):
+        pass
+
+    @staticmethod
+    def invoke_sync[
+        E: Movable & Deinitable, R: HasMemory & Deinitable
+    ](
+        mut req: MerRequest,
+        max_render_bytes: Int,
+        subs: MerSubscriberRegistry,
+    ) -> Effect[MerResponse, MerError[E], R]:
         var value = Self.F(req)
         var ctx_kind = req.context_type_name.copy()
-        return render_to_response_effect[
-            JsonWritableRenderer[Self.T], E, Self.Env
-        ](
+        return render_to_response_effect[JsonWritableRenderer[Self.T], E, R](
             JsonWritableRenderer[Self.T](),
             value,
             req,
@@ -641,32 +802,27 @@ struct SyncReadJsonWritableView[
 
 
 struct SyncMutJsonWritableView[
-    R: HasMemory & Deinitable,
     T: MerJsonWritable,
-    F: def(mut MerRequest[R]) thin -> T,
+    F: def(mut MerRequest) thin -> T,
 ](Copyable, ImplicitlyCopyable, MerSyncCallableView, Movable):
-    """Zero-sized adapter binding a mutable sync `def(mut MerRequest[R]) -> T` view
+    """Zero-sized adapter binding a mutable sync `def(mut MerRequest) -> T` view
     rendered through `JsonWritableRenderer[T]` + `render_to_response_effect` (firing `BeforeRender`).
     """
-
-    comptime Env = Self.R
 
     def __init__(out self):
         pass
 
     @staticmethod
     def invoke_sync[
-        E: Movable & Deinitable
+        E: Movable & Deinitable, R: HasMemory & Deinitable
     ](
-        mut req: MerRequest[Self.Env],
+        mut req: MerRequest,
         max_render_bytes: Int,
-        subs: MerSubscriberRegistry[Self.Env],
-    ) -> Effect[MerResponse, MerError[E], Self.Env]:
+        subs: MerSubscriberRegistry,
+    ) -> Effect[MerResponse, MerError[E], R]:
         var value = Self.F(req)
         var ctx_kind = req.context_type_name.copy()
-        return render_to_response_effect[
-            JsonWritableRenderer[Self.T], E, Self.Env
-        ](
+        return render_to_response_effect[JsonWritableRenderer[Self.T], E, R](
             JsonWritableRenderer[Self.T](),
             value,
             req,
@@ -677,32 +833,30 @@ struct SyncMutJsonWritableView[
 
 
 struct SyncRaisingJsonWritableView[
-    E: Movable & Deinitable,
-    R: HasMemory & Deinitable,
+    Err: Movable & Deinitable,
     T: MerJsonWritable,
-    F: def(mut MerRequest[R]) thin raises MerError[E] -> T,
-](Copyable, ImplicitlyCopyable, MerEffectCallableView, Movable):
-    """Zero-sized adapter binding a raising sync `def(mut MerRequest[R]) raises MerError[E] -> T`
-    view rendered through `JsonWritableRenderer[T]` + `render_to_response_effect` (firing `BeforeRender`).
+    F: def(mut MerRequest) thin raises MerError[Err] -> T,
+](Copyable, ImplicitlyCopyable, MerSyncCallableView, Movable):
+    """Zero-sized env-agnostic adapter binding a raising sync
+    `def(mut MerRequest) raises MerError[Err] -> T` view rendered through `JsonWritableRenderer[T]`.
     """
-
-    comptime Err = Self.E
-    comptime Env = Self.R
 
     def __init__(out self):
         pass
 
     @staticmethod
-    def invoke_effect(
-        mut req: MerRequest[Self.Env],
+    def invoke_sync[
+        E: Movable & Deinitable, R: HasMemory & Deinitable
+    ](
+        mut req: MerRequest,
         max_render_bytes: Int,
-        subs: MerSubscriberRegistry[Self.Env],
-    ) -> Effect[MerResponse, MerError[Self.Err], Self.Env]:
+        subs: MerSubscriberRegistry,
+    ) -> Effect[MerResponse, MerError[E], R]:
         try:
             var value = Self.F(req)
             var ctx_kind = req.context_type_name.copy()
             return render_to_response_effect[
-                JsonWritableRenderer[Self.T], Self.Err, Self.Env
+                JsonWritableRenderer[Self.T], E, R
             ](
                 JsonWritableRenderer[Self.T](),
                 value,
@@ -712,18 +866,19 @@ struct SyncRaisingJsonWritableView[
                 ctx_kind,
             )
         except err:
-            return req.fail[MerResponse, Self.Err](err^)
+            return req.fail[MerResponse, E, R](
+                _lift_sync_raising_err[Self.Err, E](err^)
+            )
 
 
 struct EffectJsonWritableView[
     E: Movable & Deinitable,
     R: HasMemory & Deinitable,
     T: MerJsonWritable,
-    F: def(mut MerRequest[R]) thin -> Effect[T, MerError[E], R],
+    F: def(mut MerRequest) thin -> Effect[T, MerError[E], R],
 ](Copyable, ImplicitlyCopyable, MerEffectCallableView, Movable):
-    """Zero-sized adapter binding an effectful `def(mut MerRequest[R]) -> Effect[T, MerError[E], R]`
-    view rendered through `JsonWritableRenderer[T]` via `flat_map_once_with_storage` (auto-firing
-    `BeforeRender` and merging staged `req.response` metadata inside consumer `R` memory).
+    """Zero-sized adapter binding a request-first effectful `def(mut MerRequest) -> Effect[T, ...]`
+    view rendered through `JsonWritableRenderer[T]` via `flat_map_once_with_storage`.
     """
 
     comptime Err = Self.E
@@ -734,16 +889,18 @@ struct EffectJsonWritableView[
 
     @staticmethod
     def invoke_effect(
-        mut req: MerRequest[Self.Env],
+        mut req: MerRequest,
+        mut env: Self.Env,
         max_render_bytes: Int,
-        subs: MerSubscriberRegistry[Self.Env],
+        subs: MerSubscriberRegistry,
     ) -> Effect[MerResponse, MerError[Self.Err], Self.Env]:
+        _ = env
         var eff = Self.F(req)
         var c: EffectConstruction[MerError[Self.Err], Self.Env]
         var c_mem: PreparedMemory
         var p_alloc: RegionAllocator
         try:
-            c = req.effect_construction[Self.Err]()
+            c = req.effect_construction[Self.Err, Self.Env]()
             c_mem = req.construction_memory().try_clone()
             p_alloc = req.payload_allocator().try_clone()
         except mem_err:
@@ -751,13 +908,13 @@ struct EffectJsonWritableView[
             return Effect[MerResponse, MerError[Self.Err], Self.Env].refused(
                 mem_err^, _mer_on_memory[Self.Err]
             )
-        var active_name = active_renderer_name[
-            JsonWritableRenderer[Self.T], Self.Env
-        ](req)
+        var active_name = active_renderer_name[JsonWritableRenderer[Self.T]](
+            req
+        )
         var render_ctx = MerRenderContext.from_request(
             req, active_name, max_render_bytes, req.context_type_name
         )
-        var cap = _EffectRenderCapture[Self.Env](
+        var cap = _EffectRenderCapture(
             c_mem^,
             p_alloc^,
             subs.copy(),
@@ -766,36 +923,106 @@ struct EffectJsonWritableView[
             max_render_bytes,
         )
         return eff^.flat_map_once_with_storage[
-            _EffectRenderCapture[Self.Env],
+            _EffectRenderCapture,
             MerResponse,
             _render_effect_json_writable[Self.Err, Self.Env, Self.T],
         ](c, cap^)
 
 
-struct RenderedSyncView[
-    R: HasMemory & Deinitable,
-    T: Movable & Deinitable,
-    Renderer: MerRenderer,
-    F: def(mut MerRequest[R]) thin -> T,
-](Copyable, ImplicitlyCopyable, MerSyncCallableView, Movable):
-    """Zero-sized adapter binding a sync `def(mut MerRequest[R]) -> T` view rendered via
-    `Renderer` (`StringRenderer`, `ProblemJsonRenderer`, `HtmlRenderer[T]`, or any
-    `Defaultable` `MerRenderer` whose `Value == T`) + `render_to_response_effect`.
+struct EffectEnvJsonWritableView[
+    E: Movable & Deinitable,
+    R: HasMerRequest & Deinitable,
+    T: MerJsonWritable,
+    F: def(mut R) thin -> Effect[T, MerError[E], R],
+](
+    Copyable,
+    ImplicitlyCopyable,
+    MerEffectCallableView,
+    MerEnvEffectCallableView,
+    Movable,
+):
+    """Zero-sized adapter binding an env-first effectful `def(mut R) -> Effect[T, ...]`
+    view rendered through `JsonWritableRenderer[T]` via `flat_map_once_with_storage`.
     """
 
+    comptime Err = Self.E
     comptime Env = Self.R
 
     def __init__(out self):
         pass
 
     @staticmethod
-    def invoke_sync[
-        E: Movable & Deinitable
-    ](
-        mut req: MerRequest[Self.Env],
+    def invoke_env_effect(
+        mut env: Self.Env,
         max_render_bytes: Int,
-        subs: MerSubscriberRegistry[Self.Env],
-    ) -> Effect[MerResponse, MerError[E], Self.Env]:
+        subs: MerSubscriberRegistry,
+    ) -> Effect[MerResponse, MerError[Self.Err], Self.Env]:
+        var eff = Self.F(env)
+        ref live_req = env.mer_request()
+        var c: EffectConstruction[MerError[Self.Err], Self.Env]
+        var c_mem: PreparedMemory
+        var p_alloc: RegionAllocator
+        try:
+            c = live_req.effect_construction[Self.Err, Self.Env]()
+            c_mem = live_req.construction_memory().try_clone()
+            p_alloc = live_req.payload_allocator().try_clone()
+        except mem_err:
+            _ = eff^
+            return Effect[MerResponse, MerError[Self.Err], Self.Env].refused(
+                mem_err^, _mer_on_memory[Self.Err]
+            )
+        var active_name = active_renderer_name[JsonWritableRenderer[Self.T]](
+            live_req
+        )
+        var render_ctx = MerRenderContext.from_request(
+            live_req, active_name, max_render_bytes, live_req.context_type_name
+        )
+        var cap = _EffectRenderCapture(
+            c_mem^,
+            p_alloc^,
+            subs.copy(),
+            render_ctx^,
+            live_req.response.copy(),
+            max_render_bytes,
+        )
+        return eff^.flat_map_once_with_storage[
+            _EffectRenderCapture,
+            MerResponse,
+            _render_effect_json_writable[Self.Err, Self.Env, Self.T],
+        ](c, cap^)
+
+    @staticmethod
+    def invoke_effect(
+        mut req: MerRequest,
+        mut env: Self.Env,
+        max_render_bytes: Int,
+        subs: MerSubscriberRegistry,
+    ) -> Effect[MerResponse, MerError[Self.Err], Self.Env]:
+        _ = req
+        return Self.invoke_env_effect(env, max_render_bytes, subs)
+
+
+struct RenderedSyncView[
+    T: Movable & Deinitable,
+    Renderer: MerRenderer,
+    F: def(mut MerRequest) thin -> T,
+](Copyable, ImplicitlyCopyable, MerSyncCallableView, Movable):
+    """Zero-sized adapter binding a sync `def(mut MerRequest) -> T` view rendered via
+    `Renderer` (`StringRenderer`, `ProblemJsonRenderer`, `HtmlRenderer[T]`, or any
+    `Defaultable` `MerRenderer` whose `Value == T`) + `render_to_response_effect`.
+    """
+
+    def __init__(out self):
+        pass
+
+    @staticmethod
+    def invoke_sync[
+        E: Movable & Deinitable, R: HasMemory & Deinitable
+    ](
+        mut req: MerRequest,
+        max_render_bytes: Int,
+        subs: MerSubscriberRegistry,
+    ) -> Effect[MerResponse, MerError[E], R]:
         comptime assert (
             Self.Renderer.Value == Self.T
         ), "RenderedSyncView: Renderer.Value must match handler return type T"
@@ -804,7 +1031,7 @@ struct RenderedSyncView[
         comptime ValT = Self.T
         comptime if Rend == StringRenderer:
             var renderer = StringRenderer()
-            return render_to_response_effect[StringRenderer, E, Self.Env](
+            return render_to_response_effect[StringRenderer, E, R](
                 renderer,
                 rebind[String](value),
                 req,
@@ -813,7 +1040,7 @@ struct RenderedSyncView[
             )
         elif Rend == ProblemJsonRenderer:
             var renderer = ProblemJsonRenderer()
-            return render_to_response_effect[ProblemJsonRenderer, E, Self.Env](
+            return render_to_response_effect[ProblemJsonRenderer, E, R](
                 renderer,
                 rebind[HttpError](value),
                 req,
@@ -822,7 +1049,7 @@ struct RenderedSyncView[
             )
         elif conforms_to(Rend, Defaultable):
             var renderer = Rend()
-            return render_to_response_effect[Rend, E, Self.Env](
+            return render_to_response_effect[Rend, E, R](
                 renderer,
                 rebind[Rend.Value](value),
                 req,
@@ -833,9 +1060,7 @@ struct RenderedSyncView[
             comptime if conforms_to(ValT, HtmlNode):
                 comptime if Rend == HtmlRenderer[ValT]:
                     var renderer = HtmlRenderer[ValT]()
-                    return render_to_response_effect[
-                        HtmlRenderer[ValT], E, Self.Env
-                    ](
+                    return render_to_response_effect[HtmlRenderer[ValT], E, R](
                         renderer,
                         rebind[ValT](value),
                         req,
@@ -846,7 +1071,7 @@ struct RenderedSyncView[
                     comptime if Rend == JsonWritableRenderer[ValT]:
                         var renderer = JsonWritableRenderer[ValT]()
                         return render_to_response_effect[
-                            JsonWritableRenderer[ValT], E, Self.Env
+                            JsonWritableRenderer[ValT], E, R
                         ](
                             renderer,
                             rebind[ValT](value),
@@ -872,7 +1097,7 @@ struct RenderedSyncView[
                 comptime if Rend == JsonWritableRenderer[ValT]:
                     var renderer = JsonWritableRenderer[ValT]()
                     return render_to_response_effect[
-                        JsonWritableRenderer[ValT], E, Self.Env
+                        JsonWritableRenderer[ValT], E, R
                     ](
                         renderer,
                         rebind[ValT](value),
@@ -896,34 +1121,37 @@ struct RenderedSyncView[
 
 
 # ---------------------------------------------------------------------------
-# 2. Callable Tween Trait & Zero-Sized Adapter
+# 2. Callable Tween, TweenFactory & View Decorator Traits + Adapters
 # ---------------------------------------------------------------------------
 
 
 trait MerCallableTween:
     """Zero-vtable `comptime` trait for Pyramid tweens bound into `Configurator`.
+
+    Receives live `mut env: Self.Env` (carrying `env.mer_request()`) and a lazy 8-byte
+    `thin` `next: MerEnvHandler[Self.Err, Self.Env]` continuation so async pre-processing
+    (DB transactions, rate limiting, retries, auth) can defer or skip `next(env)`.
     """
 
     comptime Err: Movable & Deinitable
-    comptime Env: HasMemory & Deinitable
+    comptime Env: HasMerRequest & Deinitable
 
     @staticmethod
     def apply(
-        mut req: MerRequest[Self.Env],
-        next: MerHandler[Self.Err, Self.Env],
+        mut env: Self.Env,
+        next: MerEnvHandler[Self.Err, Self.Env],
     ) -> Effect[MerResponse, MerError[Self.Err], Self.Env]:
         ...
 
 
 struct TweenBinding[
     E: Movable & Deinitable,
-    R: HasMemory & Deinitable,
-    F: def(mut MerRequest[R], MerHandler[E, R]) thin -> Effect[
+    R: HasMerRequest & Deinitable,
+    F: def(mut R, MerEnvHandler[E, R]) thin -> Effect[
         MerResponse, MerError[E], R
     ],
 ](Copyable, ImplicitlyCopyable, MerCallableTween, Movable):
-    """Zero-sized adapter binding a `MerTweenFn[E, R]` function at `comptime`.
-    """
+    """Zero-sized adapter binding an env-first lazy `MerTweenFn[E, R]` at `comptime`."""
 
     comptime Err = Self.E
     comptime Env = Self.R
@@ -933,10 +1161,69 @@ struct TweenBinding[
 
     @staticmethod
     def apply(
-        mut req: MerRequest[Self.Env],
-        next: MerHandler[Self.Err, Self.Env],
+        mut env: Self.Env,
+        next: MerEnvHandler[Self.Err, Self.Env],
     ) -> Effect[MerResponse, MerError[Self.Err], Self.Env]:
-        return Self.F(req, next)
+        return Self.F(env, next)
+
+
+trait MerTweenFactory:
+    """Pyramid `tween_factory(handler, registry)` analogue with startup state initialization
+    and lazy `Effect[MerResponse, MerError[Err], Env]` invocation.
+    """
+
+    comptime Err: Movable & Deinitable
+    comptime Env: HasMerRequest & Deinitable
+    comptime State: Movable & Deinitable
+
+    @staticmethod
+    def init_state(
+        services: Self.Env.ServicesType,
+    ) raises MerError[Self.Err] -> Self.State:
+        ...
+
+    @staticmethod
+    def handle(
+        mut env: Self.Env,
+        state: Self.State,
+        next: MerEnvHandler[Self.Err, Self.Env],
+    ) -> Effect[MerResponse, MerError[Self.Err], Self.Env]:
+        ...
+
+
+trait MerViewDecorator:
+    """Zero-vtable `comptime` trait for Pyramid per-view `decorator=` wrappers."""
+
+    comptime Err: Movable & Deinitable
+    comptime Env: HasMerRequest & Deinitable
+
+    @staticmethod
+    def decorate(
+        mut env: Self.Env,
+        next: MerEnvHandler[Self.Err, Self.Env],
+    ) -> Effect[MerResponse, MerError[Self.Err], Self.Env]:
+        ...
+
+
+struct DecoratorBinding[
+    E: Movable & Deinitable,
+    R: HasMerRequest & Deinitable,
+    F: MerEnvMiddleware[E, R],
+](Copyable, ImplicitlyCopyable, MerViewDecorator, Movable):
+    """Zero-sized adapter binding a `MerEnvMiddleware[E, R]` function as a view `decorator=`."""
+
+    comptime Err = Self.E
+    comptime Env = Self.R
+
+    def __init__(out self):
+        pass
+
+    @staticmethod
+    def decorate(
+        mut env: Self.Env,
+        next: MerEnvHandler[Self.Err, Self.Env],
+    ) -> Effect[MerResponse, MerError[Self.Err], Self.Env]:
+        return Self.F(env, next)
 
 
 # ---------------------------------------------------------------------------
@@ -953,37 +1240,35 @@ trait MerCallableExceptionView:
 
     @staticmethod
     def handle_exception(
-        mut req: MerRequest[Self.Env],
+        mut req: MerRequest,
         var err: MerError[Self.Err],
         mut env: Self.Env,
         max_render_bytes: Int,
-        subs: MerSubscriberRegistry[Self.Env],
+        subs: MerSubscriberRegistry,
     ) -> Effect[MerResponse, MerError[Self.Err], Self.Env]:
         ...
 
 
 trait MerSyncCallableExceptionView:
-    """Zero-vtable `comptime` trait for pure sync exception, notfound, and forbidden views.
+    """Zero-vtable `comptime` trait for env-agnostic sync exception, notfound, and forbidden views.
     """
-
-    comptime Env: HasMemory & Deinitable
 
     @staticmethod
     def handle_exception_sync[
-        E: Movable & Deinitable
+        E: Movable & Deinitable, R: HasMemory & Deinitable
     ](
-        mut req: MerRequest[Self.Env],
+        mut req: MerRequest,
         var err: MerError[E],
         max_render_bytes: Int,
-        subs: MerSubscriberRegistry[Self.Env],
-    ) -> Effect[MerResponse, MerError[E], Self.Env]:
+        subs: MerSubscriberRegistry,
+    ) -> Effect[MerResponse, MerError[E], R]:
         ...
 
 
 struct EffectExceptionView[
     E: Movable & Deinitable,
     R: HasMemory & Deinitable,
-    F: def(mut MerRequest[R], var MerError[E], mut R) thin -> Effect[
+    F: def(mut MerRequest, var MerError[E], mut R) thin -> Effect[
         MerResponse, MerError[E], R
     ],
 ](Copyable, ImplicitlyCopyable, MerCallableExceptionView, Movable):
@@ -998,21 +1283,78 @@ struct EffectExceptionView[
 
     @staticmethod
     def handle_exception(
-        mut req: MerRequest[Self.Env],
+        mut req: MerRequest,
         var err: MerError[Self.Err],
         mut env: Self.Env,
         max_render_bytes: Int,
-        subs: MerSubscriberRegistry[Self.Env],
+        subs: MerSubscriberRegistry,
     ) -> Effect[MerResponse, MerError[Self.Err], Self.Env]:
         _ = max_render_bytes
         _ = subs
         return Self.F(req, err^, env)
 
 
+struct EffectEnvExceptionView[
+    E: Movable & Deinitable,
+    R: HasMerRequest & Deinitable,
+    F: def(mut R, var MerError[E]) thin -> Effect[
+        MerResponse, MerError[E], R
+    ],
+](Copyable, ImplicitlyCopyable, MerCallableExceptionView, Movable):
+    """Zero-sized adapter binding an env-first `(mut env, var err) -> Effect` exception view."""
+
+    comptime Err = Self.E
+    comptime Env = Self.R
+
+    def __init__(out self):
+        pass
+
+    @staticmethod
+    def handle_exception(
+        mut req: MerRequest,
+        var err: MerError[Self.Err],
+        mut env: Self.Env,
+        max_render_bytes: Int,
+        subs: MerSubscriberRegistry,
+    ) -> Effect[MerResponse, MerError[Self.Err], Self.Env]:
+        _ = req
+        _ = max_render_bytes
+        _ = subs
+        return Self.F(env, err^)
+
+
+struct EffectEnvHandlerExceptionView[
+    E: Movable & Deinitable,
+    R: HasMerRequest & Deinitable,
+    F: MerEnvHandler[E, R],
+](Copyable, ImplicitlyCopyable, MerCallableExceptionView, Movable):
+    """Zero-sized adapter binding an env-first `MerEnvHandler[E, R]` as an exception/notfound/forbidden view."""
+
+    comptime Err = Self.E
+    comptime Env = Self.R
+
+    def __init__(out self):
+        pass
+
+    @staticmethod
+    def handle_exception(
+        mut req: MerRequest,
+        var err: MerError[Self.Err],
+        mut env: Self.Env,
+        max_render_bytes: Int,
+        subs: MerSubscriberRegistry,
+    ) -> Effect[MerResponse, MerError[Self.Err], Self.Env]:
+        _ = req
+        _ = err^
+        _ = max_render_bytes
+        _ = subs
+        return Self.F(env)
+
+
 struct EffectErrExceptionView[
     E: Movable & Deinitable,
     R: HasMemory & Deinitable,
-    F: def(mut MerRequest[R], var MerError[E]) thin -> Effect[
+    F: def(mut MerRequest, var MerError[E]) thin -> Effect[
         MerResponse, MerError[E], R
     ],
 ](Copyable, ImplicitlyCopyable, MerCallableExceptionView, Movable):
@@ -1027,11 +1369,11 @@ struct EffectErrExceptionView[
 
     @staticmethod
     def handle_exception(
-        mut req: MerRequest[Self.Env],
+        mut req: MerRequest,
         var err: MerError[Self.Err],
         mut env: Self.Env,
         max_render_bytes: Int,
-        subs: MerSubscriberRegistry[Self.Env],
+        subs: MerSubscriberRegistry,
     ) -> Effect[MerResponse, MerError[Self.Err], Self.Env]:
         _ = env
         _ = max_render_bytes
@@ -1055,11 +1397,11 @@ struct EffectHandlerExceptionView[
 
     @staticmethod
     def handle_exception(
-        mut req: MerRequest[Self.Env],
+        mut req: MerRequest,
         var err: MerError[Self.Err],
         mut env: Self.Env,
         max_render_bytes: Int,
-        subs: MerSubscriberRegistry[Self.Env],
+        subs: MerSubscriberRegistry,
     ) -> Effect[MerResponse, MerError[Self.Err], Self.Env]:
         _ = err^
         _ = env
@@ -1069,89 +1411,80 @@ struct EffectHandlerExceptionView[
 
 
 struct SyncExceptionView[
-    R: HasMemory & Deinitable,
-    F: def(MerRequest[R]) thin -> MerResponse,
+    F: def(MerRequest) thin -> MerResponse,
 ](Copyable, ImplicitlyCopyable, MerSyncCallableExceptionView, Movable):
-    """Zero-sized adapter binding a read-only sync `def(MerRequest[R]) -> MerResponse` exception view.
+    """Zero-sized adapter binding a read-only sync `def(MerRequest) -> MerResponse` exception view.
     """
-
-    comptime Env = Self.R
 
     def __init__(out self):
         pass
 
     @staticmethod
     def handle_exception_sync[
-        E: Movable & Deinitable
+        E: Movable & Deinitable, R: HasMemory & Deinitable
     ](
-        mut req: MerRequest[Self.Env],
+        mut req: MerRequest,
         var err: MerError[E],
         max_render_bytes: Int,
-        subs: MerSubscriberRegistry[Self.Env],
-    ) -> Effect[MerResponse, MerError[E], Self.Env]:
+        subs: MerSubscriberRegistry,
+    ) -> Effect[MerResponse, MerError[E], R]:
         _ = err^
         _ = max_render_bytes
         _ = subs
         var resp = Self.F(req)
-        return req.succeed[MerResponse, E](resp^)
+        return req.succeed[MerResponse, E, R](resp^)
 
 
 struct SyncMutExceptionView[
-    R: HasMemory & Deinitable,
-    F: def(mut MerRequest[R]) thin -> MerResponse,
+    F: def(mut MerRequest) thin -> MerResponse,
 ](Copyable, ImplicitlyCopyable, MerSyncCallableExceptionView, Movable):
-    """Zero-sized adapter binding a mutable sync `def(mut MerRequest[R]) -> MerResponse` exception view.
+    """Zero-sized adapter binding a mutable sync `def(mut MerRequest) -> MerResponse` exception view.
     """
-
-    comptime Env = Self.R
 
     def __init__(out self):
         pass
 
     @staticmethod
     def handle_exception_sync[
-        E: Movable & Deinitable
+        E: Movable & Deinitable, R: HasMemory & Deinitable
     ](
-        mut req: MerRequest[Self.Env],
+        mut req: MerRequest,
         var err: MerError[E],
         max_render_bytes: Int,
-        subs: MerSubscriberRegistry[Self.Env],
-    ) -> Effect[MerResponse, MerError[E], Self.Env]:
+        subs: MerSubscriberRegistry,
+    ) -> Effect[MerResponse, MerError[E], R]:
         _ = err^
         _ = max_render_bytes
         _ = subs
         var resp = Self.F(req)
-        return req.succeed[MerResponse, E](resp^)
+        return req.succeed[MerResponse, E, R](resp^)
 
 
 struct SyncHtmlExceptionView[
-    R: HasMemory & Deinitable,
     Node: HtmlNode,
-    F: def(MerRequest[R]) thin -> Node,
+    F: def(MerRequest) thin -> Node,
 ](Copyable, ImplicitlyCopyable, MerSyncCallableExceptionView, Movable):
-    """Zero-sized adapter binding a read-only sync `def(MerRequest[R]) -> Node` exception view
+    """Zero-sized adapter binding a read-only sync `def(MerRequest) -> Node` exception view
     rendered through `HtmlRenderer[Node]` preserving `err`'s HTTP status code and firing `BeforeRender`.
     """
-
-    comptime Env = Self.R
 
     def __init__(out self):
         pass
 
     @staticmethod
     def handle_exception_sync[
-        E: Movable & Deinitable
+        E: Movable & Deinitable, R: HasMemory & Deinitable
     ](
-        mut req: MerRequest[Self.Env],
+        mut req: MerRequest,
         var err: MerError[E],
         max_render_bytes: Int,
-        subs: MerSubscriberRegistry[Self.Env],
-    ) -> Effect[MerResponse, MerError[E], Self.Env]:
+        subs: MerSubscriberRegistry,
+    ) -> Effect[MerResponse, MerError[E], R]:
         var status = err.to_http_error().status_code
         _ = err^
         var node = Self.F(req)
         var ctx_kind = req.context_type_name.copy()
-        return render_to_response_effect[HtmlRenderer[Self.Node], E, Self.Env](
+        return render_to_response_effect[HtmlRenderer[Self.Node], E, R](
             HtmlRenderer[Self.Node](status_code=status),
             node,
             req,
@@ -1162,34 +1495,30 @@ struct SyncHtmlExceptionView[
 
 
 struct SyncMutHtmlExceptionView[
-    R: HasMemory & Deinitable,
     Node: HtmlNode,
-    F: def(mut MerRequest[R]) thin -> Node,
+    F: def(mut MerRequest) thin -> Node,
 ](Copyable, ImplicitlyCopyable, MerSyncCallableExceptionView, Movable):
-    """Zero-sized adapter binding a mutable sync `def(mut MerRequest[R]) -> Node` exception view
-    rendered through `HtmlRenderer[Node]` preserving `err`'s HTTP status code (unless overridden via
-    `req.response.set_status(...)`) and firing `BeforeRender`.
+    """Zero-sized adapter binding a mutable sync `def(mut MerRequest) -> Node` exception view
+    rendered through `HtmlRenderer[Node]` preserving `err`'s HTTP status code and firing `BeforeRender`.
     """
-
-    comptime Env = Self.R
 
     def __init__(out self):
         pass
 
     @staticmethod
     def handle_exception_sync[
-        E: Movable & Deinitable
+        E: Movable & Deinitable, R: HasMemory & Deinitable
     ](
-        mut req: MerRequest[Self.Env],
+        mut req: MerRequest,
         var err: MerError[E],
         max_render_bytes: Int,
-        subs: MerSubscriberRegistry[Self.Env],
-    ) -> Effect[MerResponse, MerError[E], Self.Env]:
+        subs: MerSubscriberRegistry,
+    ) -> Effect[MerResponse, MerError[E], R]:
         var status = err.to_http_error().status_code
         _ = err^
         var node = Self.F(req)
         var ctx_kind = req.context_type_name.copy()
-        return render_to_response_effect[HtmlRenderer[Self.Node], E, Self.Env](
+        return render_to_response_effect[HtmlRenderer[Self.Node], E, R](
             HtmlRenderer[Self.Node](status_code=status),
             node,
             req,
@@ -1200,35 +1529,30 @@ struct SyncMutHtmlExceptionView[
 
 
 struct SyncJsonWritableExceptionView[
-    R: HasMemory & Deinitable,
     T: MerJsonWritable,
-    F: def(MerRequest[R]) thin -> T,
+    F: def(MerRequest) thin -> T,
 ](Copyable, ImplicitlyCopyable, MerSyncCallableExceptionView, Movable):
-    """Zero-sized adapter binding a read-only sync `def(MerRequest[R]) -> T` exception view
+    """Zero-sized adapter binding a read-only sync `def(MerRequest) -> T` exception view
     rendered through `JsonWritableRenderer[T]` preserving `err`'s HTTP status code and firing `BeforeRender`.
     """
-
-    comptime Env = Self.R
 
     def __init__(out self):
         pass
 
     @staticmethod
     def handle_exception_sync[
-        E: Movable & Deinitable
+        E: Movable & Deinitable, R: HasMemory & Deinitable
     ](
-        mut req: MerRequest[Self.Env],
+        mut req: MerRequest,
         var err: MerError[E],
         max_render_bytes: Int,
-        subs: MerSubscriberRegistry[Self.Env],
-    ) -> Effect[MerResponse, MerError[E], Self.Env]:
+        subs: MerSubscriberRegistry,
+    ) -> Effect[MerResponse, MerError[E], R]:
         var status = err.to_http_error().status_code
         _ = err^
         var value = Self.F(req)
         var ctx_kind = req.context_type_name.copy()
-        return render_to_response_effect[
-            JsonWritableRenderer[Self.T], E, Self.Env
-        ](
+        return render_to_response_effect[JsonWritableRenderer[Self.T], E, R](
             JsonWritableRenderer[Self.T](status_code=status),
             value,
             req,
@@ -1239,36 +1563,30 @@ struct SyncJsonWritableExceptionView[
 
 
 struct SyncMutJsonWritableExceptionView[
-    R: HasMemory & Deinitable,
     T: MerJsonWritable,
-    F: def(mut MerRequest[R]) thin -> T,
+    F: def(mut MerRequest) thin -> T,
 ](Copyable, ImplicitlyCopyable, MerSyncCallableExceptionView, Movable):
-    """Zero-sized adapter binding a mutable sync `def(mut MerRequest[R]) -> T` exception view
-    rendered through `JsonWritableRenderer[T]` preserving `err`'s HTTP status code (unless overridden
-    via `req.response.set_status(...)`) and firing `BeforeRender`.
+    """Zero-sized adapter binding a mutable sync `def(mut MerRequest) -> T` exception view
+    rendered through `JsonWritableRenderer[T]` preserving `err`'s HTTP status code and firing `BeforeRender`.
     """
-
-    comptime Env = Self.R
 
     def __init__(out self):
         pass
 
     @staticmethod
     def handle_exception_sync[
-        E: Movable & Deinitable
+        E: Movable & Deinitable, R: HasMemory & Deinitable
     ](
-        mut req: MerRequest[Self.Env],
+        mut req: MerRequest,
         var err: MerError[E],
         max_render_bytes: Int,
-        subs: MerSubscriberRegistry[Self.Env],
-    ) -> Effect[MerResponse, MerError[E], Self.Env]:
+        subs: MerSubscriberRegistry,
+    ) -> Effect[MerResponse, MerError[E], R]:
         var status = err.to_http_error().status_code
         _ = err^
         var value = Self.F(req)
         var ctx_kind = req.context_type_name.copy()
-        return render_to_response_effect[
-            JsonWritableRenderer[Self.T], E, Self.Env
-        ](
+        return render_to_response_effect[JsonWritableRenderer[Self.T], E, R](
             JsonWritableRenderer[Self.T](status_code=status),
             value,
             req,
@@ -1279,7 +1597,7 @@ struct SyncMutJsonWritableExceptionView[
 
 
 # ---------------------------------------------------------------------------
-# 4. Callable Lifecycle Subscriber Trait & Zero-Sized Adapter
+# 4. Callable Lifecycle Subscriber Traits & Zero-Sized Adapters (All 6 Events)
 # ---------------------------------------------------------------------------
 
 
@@ -1292,7 +1610,11 @@ trait MerBeforeRenderCallable:
 
 
 struct BeforeRenderBinding[F: def(mut BeforeRenderEvent) thin -> None](
-    Copyable, ImplicitlyCopyable, MerBeforeRenderCallable, Movable
+    Copyable,
+    ImplicitlyCopyable,
+    MerBeforeRenderCallable,
+    MerBeforeRenderSubscriber,
+    Movable,
 ):
     """Zero-sized adapter binding a `BeforeRenderSubscriberFn` function."""
 
@@ -1303,22 +1625,27 @@ struct BeforeRenderBinding[F: def(mut BeforeRenderEvent) thin -> None](
     def fire(mut ev: BeforeRenderEvent):
         Self.F(ev)
 
+    @staticmethod
+    def subscriber_fn() -> BeforeRenderSubscriberFn:
+        return Self.F
+
 
 # ---------------------------------------------------------------------------
-# 5. Callable WebSocket View Trait & Zero-Sized Adapter
+# 5. Callable WebSocket View Trait & Zero-Sized Adapters (Linear Typestate)
 # ---------------------------------------------------------------------------
 
 
 trait MerCallableWsView:
-    """Zero-vtable `comptime` trait for WebSocket route views."""
+    """Zero-vtable `comptime` trait for linear WebSocket route views."""
 
     comptime Err: Movable & Deinitable
-    comptime Env: HasMemory & Deinitable
+    comptime Env: HasAsgiRequest & Deinitable
 
     @staticmethod
     def invoke_ws(
-        mut req: MerRequest[Self.Env],
-        var session: MerWebSocketSession[WS_CONNECTING],
+        mut req: MerRequest,
+        mut env: Self.Env,
+        var session: MerWebSocketSession[WsPhase.connecting],
     ) -> Effect[NoneType, MerError[Self.Err], Self.Env]:
         ...
 
@@ -1328,7 +1655,7 @@ struct WsViewBinding[
     R: HasAsgiRequest & Deinitable,
     F: MerWsHandler[E, R],
 ](Copyable, ImplicitlyCopyable, MerCallableWsView, Movable):
-    """Zero-sized adapter binding a `MerWsHandler[E, R]` function."""
+    """Zero-sized adapter binding a linear request-first `MerWsHandler[E, R]` function."""
 
     comptime Err = Self.E
     comptime Env = Self.R
@@ -1338,10 +1665,52 @@ struct WsViewBinding[
 
     @staticmethod
     def invoke_ws(
-        mut req: MerRequest[Self.Env],
-        var session: MerWebSocketSession[WS_CONNECTING],
+        mut req: MerRequest,
+        mut env: Self.Env,
+        var session: MerWebSocketSession[WsPhase.connecting],
     ) -> Effect[NoneType, MerError[Self.Err], Self.Env]:
-        return Self.F(req, session^)
+        _ = env
+        var c: EffectConstruction[MerError[Self.Err], Self.Env]
+        try:
+            c = req.effect_construction[Self.Err, Self.Env]()
+        except mem_err:
+            session^.abort()
+            return Effect[NoneType, MerError[Self.Err], Self.Env].refused(
+                mem_err^, _mer_on_memory[Self.Err]
+            )
+        var closed_eff = Self.F(req, session^)
+        return retire_ws_session[Self.Err, Self.Env](closed_eff^, c)
+
+
+struct WsEnvViewBinding[
+    E: Movable & Deinitable,
+    R: HasAsgiRequest & HasMerRequest & Deinitable,
+    F: MerEnvWsHandler[E, R],
+](Copyable, ImplicitlyCopyable, MerCallableWsView, Movable):
+    """Zero-sized adapter binding a linear env-first `MerEnvWsHandler[E, R]` function."""
+
+    comptime Err = Self.E
+    comptime Env = Self.R
+
+    def __init__(out self):
+        pass
+
+    @staticmethod
+    def invoke_ws(
+        mut req: MerRequest,
+        mut env: Self.Env,
+        var session: MerWebSocketSession[WsPhase.connecting],
+    ) -> Effect[NoneType, MerError[Self.Err], Self.Env]:
+        var c: EffectConstruction[MerError[Self.Err], Self.Env]
+        try:
+            c = req.effect_construction[Self.Err, Self.Env]()
+        except mem_err:
+            session^.abort()
+            return Effect[NoneType, MerError[Self.Err], Self.Env].refused(
+                mem_err^, _mer_on_memory[Self.Err]
+            )
+        var closed_eff = Self.F(env, session^)
+        return retire_ws_session[Self.Err, Self.Env](closed_eff^, c)
 
 
 # ---------------------------------------------------------------------------

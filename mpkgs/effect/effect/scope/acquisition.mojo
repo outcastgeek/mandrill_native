@@ -438,18 +438,18 @@ struct _EffectAcquire[
     comptime A = Self.T
     comptime E = FailureReason[Self.EType]
     var _unsafe_program: Pointer[
-        Effect[Self.T, Self.EType, Self.R], ImmUntrackedOrigin
+        Effect[Self.T, Self.EType, Self.R], ImmUnsafeUntrackedOrigin
     ]
-    var _unsafe_env: Pointer[Self.R, MutUntrackedOrigin]
+    var _unsafe_env: Pointer[Self.R, MutUnsafeUntrackedOrigin]
     var _state: _GraphState[Self.T, Self.EType, Self.R]
 
     def __init__(
         out self,
         *,
         unsafe_program: Pointer[
-            Effect[Self.T, Self.EType, Self.R], ImmUntrackedOrigin
+            Effect[Self.T, Self.EType, Self.R], ImmUnsafeUntrackedOrigin
         ],
-        unsafe_env: Pointer[Self.R, MutUntrackedOrigin],
+        unsafe_env: Pointer[Self.R, MutUnsafeUntrackedOrigin],
     ):
         self._unsafe_program = unsafe_program
         self._unsafe_env = unsafe_env
@@ -532,10 +532,10 @@ def _unsafe_start_effect_resource[
         )
         return result^
     result._acquire = _EffectAcquire[T, R.E, R](
-        unsafe_program=Pointer[Effect[T, R.E, R], ImmUntrackedOrigin](
+        unsafe_program=Pointer[Effect[T, R.E, R], ImmUnsafeUntrackedOrigin](
             unsafe_from_address=Int(Pointer(to=recipe.program))
         ),
-        unsafe_env=Pointer[R, MutUntrackedOrigin](
+        unsafe_env=Pointer[R, MutUnsafeUntrackedOrigin](
             unsafe_from_address=Int(Pointer(to=env))
         ),
     )
@@ -631,10 +631,10 @@ def _unsafe_start_bound_resource[
         )
         return result^
     result._acquire = _EffectAcquire[T, E, R](
-        unsafe_program=Pointer[Effect[T, E, R], ImmUntrackedOrigin](
+        unsafe_program=Pointer[Effect[T, E, R], ImmUnsafeUntrackedOrigin](
             unsafe_from_address=Int(Pointer(to=recipe.program))
         ),
-        unsafe_env=Pointer[R, MutUntrackedOrigin](
+        unsafe_env=Pointer[R, MutUnsafeUntrackedOrigin](
             unsafe_from_address=Int(Pointer(to=env))
         ),
     )
@@ -747,10 +747,10 @@ def _unsafe_start_bound_resource_with_storage[
         cleanup^,
     )
     admitted._acquire = _EffectAcquire[T, E, R](
-        unsafe_program=Pointer[Effect[T, E, R], ImmUntrackedOrigin](
+        unsafe_program=Pointer[Effect[T, E, R], ImmUnsafeUntrackedOrigin](
             unsafe_from_address=Int(Pointer(to=recipe.program))
         ),
-        unsafe_env=Pointer[R, MutUntrackedOrigin](
+        unsafe_env=Pointer[R, MutUnsafeUntrackedOrigin](
             unsafe_from_address=Int(Pointer(to=env))
         ),
     )

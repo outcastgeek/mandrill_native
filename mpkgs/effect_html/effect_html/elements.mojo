@@ -44,20 +44,44 @@ def validate_node_tuple[Children: __TupleLike & Movable & Deinitable]():
         ), "Every child tuple element must conform to HtmlNode"
 
 
+def _emit_node_item[
+    T: AnyType, origin: MutOrigin
+](item: T, mut sink: HtmlSink[origin]):
+    comptime if conforms_to(T, HtmlNode):
+        item.emit_node(sink)
+
+
+trait _EmitNodeTuple:
+    def _emit_node_tuple_impl[
+        origin: MutOrigin
+    ](self, mut sink: HtmlSink[origin]):
+        ...
+
+
+__extension Tuple(_EmitNodeTuple):
+    def _emit_node_tuple_impl[
+        origin: MutOrigin
+    ](self, mut sink: HtmlSink[origin]):
+        comptime n = len(Self.Ts)
+        comptime if n == 0:
+            return
+        comptime for i in range(n):
+            _emit_node_item(self[i], sink)
+            if sink.has_error():
+                return
+
+
 def emit_node_tuple[
     Children: __TupleLike & Movable & Deinitable, origin: MutOrigin
 ](children: Children, mut sink: HtmlSink[origin]):
     comptime child_types = TypeList[Trait=AnyType, Children.__element_types]()
     comptime assert Children == Tuple[*child_types]
-    comptime n = len(child_types)
-    comptime if n == 0:
-        return
-    ref tup = rebind[Tuple[*child_types]](children)
-    comptime for i in range(n):
-        comptime if conforms_to(child_types[i], HtmlNode):
-            tup[i].emit_node(sink)
-            if sink.has_error():
-                return
+    comptime if conforms_to(Children, _EmitNodeTuple):
+        children._emit_node_tuple_impl(sink)
+    else:
+        comptime assert (
+            False
+        ), "Element children must be a Tuple of HtmlNode values"
 
 
 # ---------------------------------------------------------------------------

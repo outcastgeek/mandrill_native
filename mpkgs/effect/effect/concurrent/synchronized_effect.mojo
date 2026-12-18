@@ -119,7 +119,7 @@ struct _Modify[
     var state: _GraphState[Tuple[Self.B, Self.R.Value], Self.ErrorType, Self.R]
     var failure: Optional[Self.E]
     var cleanup: Optional[Reservation[CleanupRecord[Self.ErrorType]]]
-    var _unsafe_environment: Pointer[Self.R, MutUntrackedOrigin]
+    var _unsafe_environment: Pointer[Self.R, MutUnsafeUntrackedOrigin]
     var interrupted: Bool
     var done: Bool
     var loss_context: Optional[RunContext]
@@ -142,7 +142,7 @@ struct _Modify[
         ]()
         self.failure = None
         self.cleanup = None
-        self._unsafe_environment = Pointer[Self.R, MutUntrackedOrigin](
+        self._unsafe_environment = Pointer[Self.R, MutUnsafeUntrackedOrigin](
             unsafe_from_address=Int(Pointer(to=environment))
         )
         self.interrupted = False

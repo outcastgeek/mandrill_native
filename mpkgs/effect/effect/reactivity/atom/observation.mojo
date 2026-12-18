@@ -47,7 +47,7 @@ struct _Subscription(Movable, UnsafeAuditedCapture):
         # A scoped resource owns this pinned row. Closing only changes the hub's
         # guarded subscriber state; the retained handle fields are not moved.
         var pointer = Pointer[
-            PreparedSubscription[InvalidationBatch], MutUntrackedOrigin
+            PreparedSubscription[InvalidationBatch], MutUnsafeUntrackedOrigin
         ](unsafe_from_address=Int(Pointer(to=self.subscription)))
         _ = pointer[].close_now()
 

@@ -68,7 +68,7 @@ struct _Cursor[A: Movable & Deinitable](Movable):
         # This cursor is pinned by ResourceValue or exclusively owned by release.
         # PubSub close changes its own guarded hub; subscription owner fields stay.
         var pointer = Pointer[
-            PreparedSubscription[InvalidationBatch], MutUntrackedOrigin
+            PreparedSubscription[InvalidationBatch], MutUnsafeUntrackedOrigin
         ](unsafe_from_address=Int(Pointer(to=self.subscription)))
         _ = pointer[].close_now()
 

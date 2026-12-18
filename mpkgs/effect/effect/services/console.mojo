@@ -1,7 +1,6 @@
 """Application-selected console output and physically bounded formatting."""
 from std.io.error import IOError
-from std.sync import Mutex
-from std.io.file import _platform_write
+from std.experimental.sync import Mutex
 from std.sys import stdout, stderr
 from .text import PreparedText
 from ..core.capture import UnsafeAuditedCapture, require_owned_capture
@@ -27,14 +26,21 @@ from ..memory.storage import (
 )
 
 
-@fieldwise_init
-struct ConsoleChannel(Equatable, ImplicitlyCopyable):
-    var code: Int
-    comptime output = Self(0)
-    comptime error = Self(1)
+enum ConsoleChannel(
+    Copyable,
+    Equatable,
+    ImplicitlyCopyable,
+    Movable,
+    UnsafeAuditedCapture,
+    Writable,
+):
+    case output
+    case error
 
-    def __eq__(self, other: Self) -> Bool:
-        return self.code == other.code
+    @staticmethod
+    @inline(.always)
+    def audit_capture():
+        pass
 
 
 trait Console(Deinitable, Movable):
@@ -102,19 +108,7 @@ struct ConsoleOutput(Movable):
         channel: ConsoleChannel, message: Span[mut=False, UInt8, _]
     ) raises IOError:
         var selected = stdout if channel == .output else stderr
-        var written = 0
-        while written < len(message):
-            # Stock FileHandle helper borrows the descriptor without closing it.
-            var count = Int(_platform_write(selected._value, message[written:]))
-            if count < 0:
-                raise IOError.last_os_error("write")
-            if count == 0:
-                raise IOError(
-                    .write_zero,
-                    "failed to write whole buffer",
-                    operation="write",
-                )
-            written += count
+        selected.write_bytes(message)
 
     def write(
         mut self, channel: ConsoleChannel, message: StringSpan
@@ -124,8 +118,6 @@ struct ConsoleOutput(Movable):
     def write_fmt[
         T: Writable
     ](mut self, channel: ConsoleChannel, value: T) raises Defect:
-        if channel != .output and channel != .error:
-            raise Defect.library(LibraryDefect.InvalidConsoleChannel)
         var diagnostic: Reservation[EncodingBytes]
         var diagnostic_bytes: EncodingBytes
         try:

@@ -712,14 +712,14 @@ struct _MapOriginal[
     comptime E = FailureReason[Self.TargetError]
     var program: Effect[Self.AType, Self.SourceError, Self.R]
     var graph: _GraphState[Self.AType, Self.SourceError, Self.R]
-    var environment: Pointer[Self.R, MutUntrackedOrigin]
+    var environment: Pointer[Self.R, MutUnsafeUntrackedOrigin]
     var loss: RunContext
     var done: Bool
 
     def __init__(
         out self,
         var program: Effect[Self.AType, Self.SourceError, Self.R],
-        environment: Pointer[Self.R, MutUntrackedOrigin],
+        environment: Pointer[Self.R, MutUnsafeUntrackedOrigin],
         var loss: RunContext,
     ):
         self.program = program^
@@ -801,7 +801,7 @@ def _start_original[
         )
     return _MapOriginal[A, E, F, R](
         capture.program.try_clone_shared(),
-        Pointer[R, MutUntrackedOrigin](
+        Pointer[R, MutUnsafeUntrackedOrigin](
             unsafe_from_address=Int(Pointer(to=environment))
         ),
         loss^,

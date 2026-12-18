@@ -54,28 +54,58 @@ comptime SQL_PARAM_FLOAT64 = UInt8(2)
 comptime SQL_PARAM_TEXT = UInt8(3)
 comptime SQL_PARAM_BLOB = UInt8(4)
 
-# Migration direction & recovery discriminants
+# Migration direction, transaction mode, recovery, experimental & telemetry discriminants
 comptime SQL_MIGRATION_DIR_NONE = UInt8(0)
 comptime SQL_MIGRATION_DIR_UP = UInt8(1)
 comptime SQL_MIGRATION_DIR_DOWN = UInt8(2)
+
+comptime SQL_TX_DEFERRED = UInt8(0)
+comptime SQL_TX_IMMEDIATE = UInt8(1)
+comptime SQL_TX_EXCLUSIVE = UInt8(2)
+comptime SQL_TX_CONCURRENT = UInt8(3)
+
+comptime SQL_RECOVERY_ABORT = UInt8(0)
 comptime SQL_RECOVERY_STEP_APPLIED = UInt8(1)
 comptime SQL_RECOVERY_STEP_NOT_APPLIED = UInt8(2)
 
+comptime SQL_EXP_ATTACH = UInt32(1) << UInt32(0)
+comptime SQL_EXP_CUSTOM_TYPES = UInt32(1) << UInt32(1)
+comptime SQL_EXP_GENERATED_COLUMNS = UInt32(1) << UInt32(2)
+comptime SQL_EXP_INDEX_METHOD = UInt32(1) << UInt32(3)
+comptime SQL_EXP_MATERIALIZED_VIEWS = UInt32(1) << UInt32(4)
+comptime SQL_EXP_MULTIPROCESS_WAL = UInt32(1) << UInt32(5)
+comptime SQL_EXP_MVCC_PASSIVE_CHECKPOINT = UInt32(1) << UInt32(6)
+comptime SQL_EXP_VACUUM = UInt32(1) << UInt32(7)
+comptime SQL_EXP_WITHOUT_ROWID = UInt32(1) << UInt32(8)
+
+comptime SQL_OBS_OP_EXECUTE = UInt8(0)
+comptime SQL_OBS_OP_QUERY = UInt8(1)
+comptime SQL_OBS_OP_FIRST = UInt8(2)
+comptime SQL_OBS_OP_SCALAR = UInt8(3)
+comptime SQL_OBS_OP_FOLD = UInt8(4)
+comptime SQL_OBS_OP_BATCH = UInt8(5)
+comptime SQL_OBS_OP_TRANSACTION = UInt8(6)
+comptime SQL_OBS_OP_SAVEPOINT = UInt8(7)
+comptime SQL_OBS_OP_MIGRATION = UInt8(8)
+
 # C function pointer aliases (thin C ABI)
 comptime CMojoAllocFn = def(
-    c_size_t, c_size_t, c_size_t, Pointer[Int32, MutUntrackedOrigin]
-) abi("C") thin -> c_size_t
-comptime CMojoDeallocFn = def(c_size_t, c_size_t, c_size_t, c_size_t) abi(
-    "C"
-) thin -> None
-comptime CMojoDropCtxFn = def(c_size_t) abi("C") thin -> None
-comptime CMojoWakeFn = def(c_size_t) abi("C") thin -> None
-comptime CSqlDriverPollFn = def(c_size_t) abi("C") thin -> Int32
-comptime CSqlDriverCancelFn = def(c_size_t) abi("C") thin -> None
-comptime CSqlDriverDestroyFn = def(c_size_t) abi("C") thin -> None
-comptime CSqlDriverInstallWakerFn = def(c_size_t, c_size_t, CMojoWakeFn) abi(
-    "C"
-) thin -> None
+    c_size_t, c_size_t, c_size_t, Pointer[Int32, MutUnsafeUntrackedOrigin]
+) abi(.c) thin -> c_size_t
+comptime CMojoDeallocFn = def(
+    c_size_t, c_size_t, c_size_t, c_size_t
+) abi(.c) thin -> None
+comptime CMojoDropCtxFn = def(c_size_t) abi(.c) thin -> None
+comptime CMojoWakeFn = def(c_size_t) abi(.c) thin -> None
+comptime CSqlDriverPollFn = def(c_size_t) abi(.c) thin -> Int32
+comptime CSqlDriverCancelFn = def(c_size_t) abi(.c) thin -> None
+comptime CSqlDriverDestroyFn = def(c_size_t) abi(.c) thin -> None
+comptime CSqlDriverInstallWakerFn = def(
+    c_size_t, c_size_t, CMojoWakeFn
+) abi(.c) thin -> None
+comptime CSqlObserverCompletedFn = def(
+    c_size_t, Pointer[CSqlCompletionRecord, ImmUnsafeUntrackedOrigin]
+) abi(.c) thin -> None
 
 
 @fieldwise_init
@@ -297,16 +327,25 @@ struct CSqlConnectOptions(Copyable, ImplicitlyCopyable, Movable):
     var url_or_path: CMojoSlice
     var sync_remote_url: CMojoSlice
     var sync_auth_token: CMojoSlice
+    var encryption_cipher: CMojoSlice
+    var encryption_hexkey: CMojoSlice
+    var sync_client_name: CMojoSlice
+    var sync_long_poll_timeout_ms: UInt64
     var statement_cache_capacity: UInt32
     var busy_timeout_ms: UInt32
+    var experimental_features_mask: UInt32
     var foreign_keys: UInt8
     var create_if_missing: UInt8
     var read_only: UInt8
     var experimental_fts: UInt8
     var acknowledge_native_turso_memory: UInt8
     var in_memory: UInt8
+    var mvcc: UInt8
+    var sync_bootstrap_if_empty: UInt8
+    var sync_logical_mvcc_pull: Int8
     var pad0: UInt8
     var pad1: UInt8
+    var pad2: UInt8
 
 
 @fieldwise_init
@@ -534,6 +573,7 @@ struct CSqlOpOutcome(Copyable, ImplicitlyCopyable, Movable):
     var has_migration_version: UInt8
     var u64_val: UInt64
     var i64_val: Int64
+    var f64_val: Float64
     var handle: c_size_t
 
     @staticmethod
@@ -546,7 +586,86 @@ struct CSqlOpOutcome(Copyable, ImplicitlyCopyable, Movable):
             UInt8(0),
             UInt64(0),
             Int64(0),
+            Float64(0.0),
             c_size_t(0),
+        )
+
+
+@fieldwise_init
+struct CSqlCompletionRecord(
+    Copyable, ImplicitlyCopyable, Movable, UnsafeAuditedCapture
+):
+    var operation: UInt8
+    var succeeded: UInt8
+    var defected: UInt8
+    var interrupted: UInt8
+    var cleanup_failed: UInt8
+    var has_result_count: UInt8
+    var pad0: UInt8
+    var pad1: UInt8
+    var duration_nanos: UInt64
+    var result_count: UInt64
+
+    @staticmethod
+    @inline(.always)
+    def audit_capture():
+        pass
+
+
+@fieldwise_init
+struct CSqlObserverCallbacks(Copyable, ImplicitlyCopyable, Movable):
+    var ctx: c_size_t
+    var on_completed: CSqlObserverCompletedFn
+    var drop_ctx: CMojoDropCtxFn
+
+
+@fieldwise_init
+struct CSqlVerificationQueryEntry(
+    Copyable, ImplicitlyCopyable, Movable, UnsafeAuditedCapture
+):
+    var name: CMojoSlice
+    var sql: CMojoSlice
+    var expected_params: Int64
+
+    @staticmethod
+    @inline(.always)
+    def audit_capture():
+        pass
+
+
+@fieldwise_init
+struct CSqlVerificationSummary(
+    Copyable, ImplicitlyCopyable, Movable, UnsafeAuditedCapture
+):
+    var migrations_applied: c_size_t
+    var queries_verified: c_size_t
+    var reversibility_verified: UInt8
+    var pad0: UInt8
+    var pad1: UInt8
+    var pad2: UInt8
+    var pad3: UInt8
+    var pad4: UInt8
+    var pad5: UInt8
+    var pad6: UInt8
+
+    @staticmethod
+    @inline(.always)
+    def audit_capture():
+        pass
+
+    @staticmethod
+    def zeroed() -> Self:
+        return Self(
+            c_size_t(0),
+            c_size_t(0),
+            UInt8(0),
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
         )
 
 
@@ -599,10 +718,10 @@ def assert_sql_c_abi_layouts():
         align_of[CSqlMemoryReport]() == align_of[c_size_t]()
     ), "CSqlMemoryReport align drift"
     comptime assert (
-        size_of[CSqlConnectOptions]() == 6 * PTR + 16
+        size_of[CSqlConnectOptions]() == 12 * PTR + 32
     ), "CSqlConnectOptions size drift"
     comptime assert (
-        align_of[CSqlConnectOptions]() == align_of[c_size_t]()
+        align_of[CSqlConnectOptions]() == 8
     ), "CSqlConnectOptions align drift"
     comptime assert size_of[CSqlParam]() == 24 + 2 * PTR, "CSqlParam size drift"
     comptime assert align_of[CSqlParam]() == 8, "CSqlParam align drift"
@@ -629,9 +748,33 @@ def assert_sql_c_abi_layouts():
     ), "CSqlSyncStats size drift"
     comptime assert align_of[CSqlSyncStats]() == 8, "CSqlSyncStats align drift"
     comptime assert (
-        size_of[CSqlOpOutcome]() == 24 + PTR
+        size_of[CSqlOpOutcome]() == 32 + PTR
     ), "CSqlOpOutcome size drift"
     comptime assert align_of[CSqlOpOutcome]() == 8, "CSqlOpOutcome align drift"
+    comptime assert (
+        size_of[CSqlCompletionRecord]() == 24
+    ), "CSqlCompletionRecord size drift"
+    comptime assert (
+        align_of[CSqlCompletionRecord]() == 8
+    ), "CSqlCompletionRecord align drift"
+    comptime assert (
+        size_of[CSqlObserverCallbacks]() == 3 * PTR
+    ), "CSqlObserverCallbacks size drift"
+    comptime assert (
+        align_of[CSqlObserverCallbacks]() == align_of[c_size_t]()
+    ), "CSqlObserverCallbacks align drift"
+    comptime assert (
+        size_of[CSqlVerificationQueryEntry]() == 4 * PTR + 8
+    ), "CSqlVerificationQueryEntry size drift"
+    comptime assert (
+        align_of[CSqlVerificationQueryEntry]() == 8
+    ), "CSqlVerificationQueryEntry align drift"
+    comptime assert (
+        size_of[CSqlVerificationSummary]() == 2 * PTR + 8
+    ), "CSqlVerificationSummary size drift"
+    comptime assert (
+        align_of[CSqlVerificationSummary]() == 8
+    ), "CSqlVerificationSummary align drift"
 
 
 # ---------------------------------------------------------------------------
@@ -731,6 +874,15 @@ def ffi_sql_client_is_sync_replica(client: c_size_t) -> UInt8:
     return external_call["effect_sql_client_is_sync_replica", UInt8](client)
 
 
+def ffi_sql_set_observer(
+    client: c_size_t, callbacks: CSqlObserverCallbacks
+) -> Int32:
+    var cb = callbacks
+    return external_call["effect_sql_set_observer", Int32](
+        client, Pointer(to=cb)
+    )
+
+
 def ffi_sql_run_mojo_effect_blocking(
     shared_tokio: c_size_t,
     mojo_driver: c_size_t,
@@ -812,6 +964,52 @@ def ffi_sql_scalar_i64_start(
     )
 
 
+def ffi_sql_scalar_f64_start(
+    client: c_size_t,
+    session_opt: c_size_t,
+    sql: CMojoSlice,
+    params_ptr: c_size_t,
+    param_count: c_size_t,
+    wake_ctx: c_size_t,
+    wake_fn: CMojoWakeFn,
+    mut out_status: Int32,
+) -> c_size_t:
+    var s = sql
+    return external_call["effect_sql_scalar_f64_start", c_size_t](
+        client,
+        session_opt,
+        Pointer(to=s),
+        params_ptr,
+        param_count,
+        wake_ctx,
+        wake_fn,
+        Pointer(to=out_status),
+    )
+
+
+def ffi_sql_first_row_start(
+    client: c_size_t,
+    session_opt: c_size_t,
+    sql: CMojoSlice,
+    params_ptr: c_size_t,
+    param_count: c_size_t,
+    wake_ctx: c_size_t,
+    wake_fn: CMojoWakeFn,
+    mut out_status: Int32,
+) -> c_size_t:
+    var s = sql
+    return external_call["effect_sql_first_row_start", c_size_t](
+        client,
+        session_opt,
+        Pointer(to=s),
+        params_ptr,
+        param_count,
+        wake_ctx,
+        wake_fn,
+        Pointer(to=out_status),
+    )
+
+
 def ffi_sql_query_rows_start(
     client: c_size_t,
     session_opt: c_size_t,
@@ -845,6 +1043,26 @@ def ffi_sql_batch_start(
     mut out_status: Int32,
 ) -> c_size_t:
     return external_call["effect_sql_batch_start", c_size_t](
+        client,
+        session_opt,
+        stmts_ptr,
+        stmt_count,
+        wake_ctx,
+        wake_fn,
+        Pointer(to=out_status),
+    )
+
+
+def ffi_sql_batch_results_start(
+    client: c_size_t,
+    session_opt: c_size_t,
+    stmts_ptr: c_size_t,
+    stmt_count: c_size_t,
+    wake_ctx: c_size_t,
+    wake_fn: CMojoWakeFn,
+    mut out_status: Int32,
+) -> c_size_t:
+    return external_call["effect_sql_batch_results_start", c_size_t](
         client,
         session_opt,
         stmts_ptr,
@@ -928,6 +1146,18 @@ def ffi_sql_session_close_start(
 
 def ffi_sql_session_destroy(session: c_size_t):
     external_call["effect_sql_session_destroy", NoneType](session)
+
+
+def ffi_sql_tx_begin_with_mode_start(
+    session: c_size_t,
+    mode_code: UInt8,
+    wake_ctx: c_size_t,
+    wake_fn: CMojoWakeFn,
+    mut out_status: Int32,
+) -> c_size_t:
+    return external_call["effect_sql_tx_begin_with_mode_start", c_size_t](
+        session, mode_code, wake_ctx, wake_fn, Pointer(to=out_status)
+    )
 
 
 def ffi_sql_tx_begin_start(
@@ -1092,6 +1322,128 @@ def ffi_sql_rows_destroy(rows: c_size_t):
 
 
 @inline(.always)
+def ffi_sql_batch_results_len(results: c_size_t) -> c_size_t:
+    return external_call["effect_sql_batch_results_len", c_size_t](results)
+
+
+@inline(.always)
+def ffi_sql_batch_results_item_info(
+    results: c_size_t,
+    item_idx: c_size_t,
+    mut out_statement_idx: c_size_t,
+    mut out_is_row: UInt8,
+    mut out_rows_affected: UInt64,
+    mut out_last_insert_rowid: Int64,
+) -> Int32:
+    return external_call["effect_sql_batch_results_item_info", Int32](
+        results,
+        item_idx,
+        Pointer(to=out_statement_idx),
+        Pointer(to=out_is_row),
+        Pointer(to=out_rows_affected),
+        Pointer(to=out_last_insert_rowid),
+    )
+
+
+@inline(.always)
+def ffi_sql_batch_results_row_column_count(
+    results: c_size_t, item_idx: c_size_t
+) -> c_size_t:
+    return external_call["effect_sql_batch_results_row_column_count", c_size_t](
+        results, item_idx
+    )
+
+
+@inline(.always)
+def ffi_sql_batch_results_row_column_name(
+    results: c_size_t,
+    item_idx: c_size_t,
+    col_idx: c_size_t,
+    mut out_slice: CMojoSlice,
+) -> Int32:
+    return external_call["effect_sql_batch_results_row_column_name", Int32](
+        results, item_idx, col_idx, Pointer(to=out_slice)
+    )
+
+
+@inline(.always)
+def ffi_sql_batch_results_row_column_index(
+    results: c_size_t,
+    item_idx: c_size_t,
+    name: CMojoSlice,
+    mut out_col_idx: c_size_t,
+) -> Int32:
+    var n = name
+    return external_call["effect_sql_batch_results_row_column_index", Int32](
+        results, item_idx, Pointer(to=n), Pointer(to=out_col_idx)
+    )
+
+
+@inline(.always)
+def ffi_sql_batch_results_row_is_null(
+    results: c_size_t,
+    item_idx: c_size_t,
+    col_idx: c_size_t,
+    mut out_is_null: UInt8,
+) -> Int32:
+    return external_call["effect_sql_batch_results_row_is_null", Int32](
+        results, item_idx, col_idx, Pointer(to=out_is_null)
+    )
+
+
+@inline(.always)
+def ffi_sql_batch_results_row_get_i64(
+    results: c_size_t,
+    item_idx: c_size_t,
+    col_idx: c_size_t,
+    mut out_val: Int64,
+) -> Int32:
+    return external_call["effect_sql_batch_results_row_get_i64", Int32](
+        results, item_idx, col_idx, Pointer(to=out_val)
+    )
+
+
+@inline(.always)
+def ffi_sql_batch_results_row_get_f64(
+    results: c_size_t,
+    item_idx: c_size_t,
+    col_idx: c_size_t,
+    mut out_val: Float64,
+) -> Int32:
+    return external_call["effect_sql_batch_results_row_get_f64", Int32](
+        results, item_idx, col_idx, Pointer(to=out_val)
+    )
+
+
+@inline(.always)
+def ffi_sql_batch_results_row_get_text(
+    results: c_size_t,
+    item_idx: c_size_t,
+    col_idx: c_size_t,
+    mut out_slice: CMojoSlice,
+) -> Int32:
+    return external_call["effect_sql_batch_results_row_get_text", Int32](
+        results, item_idx, col_idx, Pointer(to=out_slice)
+    )
+
+
+@inline(.always)
+def ffi_sql_batch_results_row_get_blob(
+    results: c_size_t,
+    item_idx: c_size_t,
+    col_idx: c_size_t,
+    mut out_slice: CMojoSlice,
+) -> Int32:
+    return external_call["effect_sql_batch_results_row_get_blob", Int32](
+        results, item_idx, col_idx, Pointer(to=out_slice)
+    )
+
+
+def ffi_sql_batch_results_destroy(results: c_size_t):
+    external_call["effect_sql_batch_results_destroy", NoneType](results)
+
+
+@inline(.always)
 def ffi_sql_cursor_row_column_count(cursor: c_size_t) -> c_size_t:
     return external_call["effect_sql_cursor_row_column_count", c_size_t](cursor)
 
@@ -1102,6 +1454,16 @@ def ffi_sql_cursor_row_column_name(
 ) -> Int32:
     return external_call["effect_sql_cursor_row_column_name", Int32](
         cursor, col_idx, Pointer(to=out_slice)
+    )
+
+
+@inline(.always)
+def ffi_sql_cursor_row_column_index(
+    cursor: c_size_t, name: CMojoSlice, mut out_col_idx: c_size_t
+) -> Int32:
+    var n = name
+    return external_call["effect_sql_cursor_row_column_index", Int32](
+        cursor, Pointer(to=n), Pointer(to=out_col_idx)
     )
 
 
@@ -1150,6 +1512,25 @@ def ffi_sql_cursor_row_get_blob(
     )
 
 
+def ffi_sql_migrator_create_with_options(
+    client: c_size_t,
+    journal_name: CMojoSlice,
+    entries_ptr: c_size_t,
+    entry_count: c_size_t,
+    allow_local_maintenance: UInt8,
+    mut out_status: Int32,
+) -> c_size_t:
+    var j = journal_name
+    return external_call["effect_sql_migrator_create_with_options", c_size_t](
+        client,
+        Pointer(to=j),
+        entries_ptr,
+        entry_count,
+        allow_local_maintenance,
+        Pointer(to=out_status),
+    )
+
+
 def ffi_sql_migrator_create(
     client: c_size_t,
     journal_name: CMojoSlice,
@@ -1167,6 +1548,44 @@ def ffi_sql_migrator_create(
     )
 
 
+def ffi_sql_migrator_initialize_start(
+    migrator: c_size_t,
+    wake_ctx: c_size_t,
+    wake_fn: CMojoWakeFn,
+    mut out_status: Int32,
+) -> c_size_t:
+    return external_call["effect_sql_migrator_initialize_start", c_size_t](
+        migrator, wake_ctx, wake_fn, Pointer(to=out_status)
+    )
+
+
+def ffi_sql_migrator_plan_up_start(
+    migrator: c_size_t,
+    wake_ctx: c_size_t,
+    wake_fn: CMojoWakeFn,
+    mut out_status: Int32,
+) -> c_size_t:
+    return external_call["effect_sql_migrator_plan_up_start", c_size_t](
+        migrator, wake_ctx, wake_fn, Pointer(to=out_status)
+    )
+
+
+def ffi_sql_version_list_len(list: c_size_t) -> c_size_t:
+    return external_call["effect_sql_version_list_len", c_size_t](list)
+
+
+def ffi_sql_version_list_get(
+    list: c_size_t, idx: c_size_t, mut out_version: Int64
+) -> Int32:
+    return external_call["effect_sql_version_list_get", Int32](
+        list, idx, Pointer(to=out_version)
+    )
+
+
+def ffi_sql_version_list_destroy(list: c_size_t):
+    external_call["effect_sql_version_list_destroy", NoneType](list)
+
+
 def ffi_sql_migrator_up_start(
     migrator: c_size_t,
     wake_ctx: c_size_t,
@@ -1175,6 +1594,46 @@ def ffi_sql_migrator_up_start(
 ) -> c_size_t:
     return external_call["effect_sql_migrator_up_start", c_size_t](
         migrator, wake_ctx, wake_fn, Pointer(to=out_status)
+    )
+
+
+def ffi_sql_migrator_plan_down_start(
+    migrator: c_size_t,
+    count: c_size_t,
+    wake_ctx: c_size_t,
+    wake_fn: CMojoWakeFn,
+    mut out_status: Int32,
+) -> c_size_t:
+    return external_call["effect_sql_migrator_plan_down_start", c_size_t](
+        migrator, count, wake_ctx, wake_fn, Pointer(to=out_status)
+    )
+
+
+def ffi_sql_down_plan_len(plan: c_size_t) -> c_size_t:
+    return external_call["effect_sql_down_plan_len", c_size_t](plan)
+
+
+def ffi_sql_down_plan_version_at(
+    plan: c_size_t, idx: c_size_t, mut out_version: Int64
+) -> Int32:
+    return external_call["effect_sql_down_plan_version_at", Int32](
+        plan, idx, Pointer(to=out_version)
+    )
+
+
+def ffi_sql_down_plan_destroy(plan: c_size_t):
+    external_call["effect_sql_down_plan_destroy", NoneType](plan)
+
+
+def ffi_sql_migrator_down_plan_start(
+    migrator: c_size_t,
+    plan: c_size_t,
+    wake_ctx: c_size_t,
+    wake_fn: CMojoWakeFn,
+    mut out_status: Int32,
+) -> c_size_t:
+    return external_call["effect_sql_migrator_down_plan_start", c_size_t](
+        migrator, plan, wake_ctx, wake_fn, Pointer(to=out_status)
     )
 
 
@@ -1188,6 +1647,29 @@ def ffi_sql_migrator_down_start(
     return external_call["effect_sql_migrator_down_start", c_size_t](
         migrator, count, wake_ctx, wake_fn, Pointer(to=out_status)
     )
+
+
+def ffi_sql_migrator_inspect_dirty_start(
+    migrator: c_size_t,
+    wake_ctx: c_size_t,
+    wake_fn: CMojoWakeFn,
+    mut out_status: Int32,
+) -> c_size_t:
+    return external_call["effect_sql_migrator_inspect_dirty_start", c_size_t](
+        migrator, wake_ctx, wake_fn, Pointer(to=out_status)
+    )
+
+
+def ffi_sql_dirty_handle_read(
+    handle: c_size_t, mut out_info: CSqlDirtyMigrationInfo
+) -> Int32:
+    return external_call["effect_sql_dirty_handle_read", Int32](
+        handle, Pointer(to=out_info)
+    )
+
+
+def ffi_sql_dirty_handle_destroy(handle: c_size_t):
+    external_call["effect_sql_dirty_handle_destroy", NoneType](handle)
 
 
 def ffi_sql_migrator_inspect_dirty_blocking(
@@ -1208,6 +1690,143 @@ def ffi_sql_migrator_recover_start(
     return external_call["effect_sql_migrator_recover_start", c_size_t](
         migrator, decision_code, wake_ctx, wake_fn, Pointer(to=out_status)
     )
+
+
+def ffi_sql_migrator_recover_begin_start(
+    migrator: c_size_t,
+    wake_ctx: c_size_t,
+    wake_fn: CMojoWakeFn,
+    mut out_status: Int32,
+) -> c_size_t:
+    return external_call["effect_sql_migrator_recover_begin_start", c_size_t](
+        migrator, wake_ctx, wake_fn, Pointer(to=out_status)
+    )
+
+
+def ffi_sql_recovery_dirty_info(
+    session: c_size_t, mut out_info: CSqlDirtyMigrationInfo
+) -> Int32:
+    return external_call["effect_sql_recovery_dirty_info", Int32](
+        session, Pointer(to=out_info)
+    )
+
+
+def ffi_sql_recovery_query_rows_start(
+    session: c_size_t,
+    sql: CMojoSlice,
+    params_ptr: c_size_t,
+    param_count: c_size_t,
+    wake_ctx: c_size_t,
+    wake_fn: CMojoWakeFn,
+    mut out_status: Int32,
+) -> c_size_t:
+    var s = sql
+    return external_call["effect_sql_recovery_query_rows_start", c_size_t](
+        session,
+        Pointer(to=s),
+        params_ptr,
+        param_count,
+        wake_ctx,
+        wake_fn,
+        Pointer(to=out_status),
+    )
+
+
+def ffi_sql_recovery_scalar_i64_start(
+    session: c_size_t,
+    sql: CMojoSlice,
+    params_ptr: c_size_t,
+    param_count: c_size_t,
+    wake_ctx: c_size_t,
+    wake_fn: CMojoWakeFn,
+    mut out_status: Int32,
+) -> c_size_t:
+    var s = sql
+    return external_call["effect_sql_recovery_scalar_i64_start", c_size_t](
+        session,
+        Pointer(to=s),
+        params_ptr,
+        param_count,
+        wake_ctx,
+        wake_fn,
+        Pointer(to=out_status),
+    )
+
+
+def ffi_sql_recovery_execute_start(
+    session: c_size_t,
+    sql: CMojoSlice,
+    params_ptr: c_size_t,
+    param_count: c_size_t,
+    wake_ctx: c_size_t,
+    wake_fn: CMojoWakeFn,
+    mut out_status: Int32,
+) -> c_size_t:
+    var s = sql
+    return external_call["effect_sql_recovery_execute_start", c_size_t](
+        session,
+        Pointer(to=s),
+        params_ptr,
+        param_count,
+        wake_ctx,
+        wake_fn,
+        Pointer(to=out_status),
+    )
+
+
+def ffi_sql_recovery_settle_start(
+    session: c_size_t,
+    decision_code: UInt8,
+    wake_ctx: c_size_t,
+    wake_fn: CMojoWakeFn,
+    mut out_status: Int32,
+) -> c_size_t:
+    return external_call["effect_sql_recovery_settle_start", c_size_t](
+        session, decision_code, wake_ctx, wake_fn, Pointer(to=out_status)
+    )
+
+
+def ffi_sql_recovery_destroy(session: c_size_t):
+    external_call["effect_sql_recovery_destroy", NoneType](session)
+
+
+def ffi_sql_verify_catalog_start(
+    client: c_size_t,
+    journal_name: CMojoSlice,
+    entries_ptr: c_size_t,
+    entry_count: c_size_t,
+    queries_ptr: c_size_t,
+    query_count: c_size_t,
+    verify_reversibility: UInt8,
+    wake_ctx: c_size_t,
+    wake_fn: CMojoWakeFn,
+    mut out_status: Int32,
+) -> c_size_t:
+    var j = journal_name
+    return external_call["effect_sql_verify_catalog_start", c_size_t](
+        client,
+        Pointer(to=j),
+        entries_ptr,
+        entry_count,
+        queries_ptr,
+        query_count,
+        verify_reversibility,
+        wake_ctx,
+        wake_fn,
+        Pointer(to=out_status),
+    )
+
+
+def ffi_sql_verify_summary_read(
+    summary: c_size_t, mut out_summary: CSqlVerificationSummary
+) -> Int32:
+    return external_call["effect_sql_verify_summary_read", Int32](
+        summary, Pointer(to=out_summary)
+    )
+
+
+def ffi_sql_verify_summary_destroy(summary: c_size_t):
+    external_call["effect_sql_verify_summary_destroy", NoneType](summary)
 
 
 def ffi_sql_migrator_destroy(migrator: c_size_t):

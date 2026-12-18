@@ -234,9 +234,9 @@ struct _EffectRace[
     var done: Bool
     var started: Bool
     var recipes: Pointer[
-        _RaceCapture[Self.A, Self.Domain, Self.R], ImmUntrackedOrigin
+        _RaceCapture[Self.A, Self.Domain, Self.R], ImmUnsafeUntrackedOrigin
     ]
-    var environment: Pointer[Self.R, MutUntrackedOrigin]
+    var environment: Pointer[Self.R, MutUnsafeUntrackedOrigin]
 
     @staticmethod
     @inline(.always)
@@ -250,9 +250,9 @@ struct _EffectRace[
         var cleanup: Reservation[CleanupRecord[Self.Domain]],
         var loss_context: RunContext,
         recipes: Pointer[
-            _RaceCapture[Self.A, Self.Domain, Self.R], ImmUntrackedOrigin
+            _RaceCapture[Self.A, Self.Domain, Self.R], ImmUnsafeUntrackedOrigin
         ],
-        environment: Pointer[Self.R, MutUntrackedOrigin],
+        environment: Pointer[Self.R, MutUnsafeUntrackedOrigin],
     ):
         self.left = None
         self.right = None
@@ -358,9 +358,9 @@ struct _EffectRace[
         except error:
             raise _capacity_reason[Self.Domain](on_memory, error)
         var provider = Pointer[
-            MAXCPUProvider[Self.R.task_width], MutUntrackedOrigin
+            MAXCPUProvider[Self.R.task_width], MutUnsafeUntrackedOrigin
         ](unsafe_from_address=Int(Pointer(to=env.task_provider())))
-        var parent = Pointer[Self.R, ImmUntrackedOrigin](
+        var parent = Pointer[Self.R, ImmUnsafeUntrackedOrigin](
             unsafe_from_address=Int(Pointer(to=env))
         )
 
@@ -485,9 +485,9 @@ struct _EffectRace[
             cleanup^,
             context._cleanup_context(),
             Pointer[
-                _RaceCapture[Self.A, Self.Domain, Self.R], ImmUntrackedOrigin
+                _RaceCapture[Self.A, Self.Domain, Self.R], ImmUnsafeUntrackedOrigin
             ](unsafe_from_address=Int(Pointer(to=capture))),
-            Pointer[Self.R, MutUntrackedOrigin](
+            Pointer[Self.R, MutUnsafeUntrackedOrigin](
                 unsafe_from_address=Int(Pointer(to=env))
             ),
         )

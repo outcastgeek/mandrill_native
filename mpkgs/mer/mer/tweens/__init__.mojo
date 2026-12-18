@@ -1,6 +1,6 @@
 """Tweens subsystem for `@mpkgs/mer` (`mer.tweens`): Pyramid sentinel anchors
-(`INGRESS`, `EXCVIEW`, `MAIN`), zero-vtable `thin` tween types (`MerTweenFn`, `TweenSpec`,
-`identity_tween`), built-in `EXCVIEW` exception recovery (`excview_tween`,
+(`INGRESS`, `EXCVIEW`, `MAIN`), env-first lazy `MerTweenFn`, `MerTweenFactory`,
+`invoke_subrequest`, lossless built-in `EXCVIEW` exception recovery (`excview_tween`,
 `apply_excview_tween`, `excview_tween_sync`, `excview_tween_effect`,
 `excview_tween_with_dispatcher`, `default_mer_error_recovery`), and compile-time
 monomorphized tween pipelines (`TweenBound`, `TweenPipeline1`..`TweenPipeline4`,
@@ -11,15 +11,19 @@ from .tween import (
     EXCVIEW,
     INGRESS,
     MAIN,
+    MerCallableTween,
+    MerTweenFactory,
     MerTweenFn,
+    TweenBinding,
     TweenSpec,
     identity_tween,
+    invoke_subrequest,
+    wrap_request_lifecycle_ensuring,
 )
 from .excview import (
     ExcViewBound,
     ExceptionResolverFn,
     ExceptionViewDispatchFn,
-    MerExceptionRequestSnapshot,
     SyncExceptionOutcomeFn,
     SyncExceptionRecoveryFn,
     apply_excview_tween,
@@ -54,6 +58,7 @@ from .pipeline import (
     apply_tweens_2,
     apply_tweens_3,
     apply_tweens_4,
+    assert_configured_tweens_valid,
     assert_tween_pipeline_matches_config,
     pipe_tweens,
     sorted_tween_specs,

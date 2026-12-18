@@ -1,3 +1,4 @@
+# expected-error: ServerLimits: cannot mix app_pct with fine-grained driver_pct/payload_pct/cleanup_pct/control_pct
 """Negative proof #22: Mixing coarse `app_pct` with fine-grained Mojo splits MUST fail to compile."""
 
 from mer import Configurator, GET, MB, ServerLimits

@@ -1,7 +1,6 @@
 const std = @import("std");
 const mojo = @import("native_build/mojo.zig");
 const rust = @import("native_build/rust.zig");
-const rust_floors = @import("native_build/rust_floors.zig");
 const examples = @import("native_build/examples.zig");
 const asgi = @import("mpkgs/asgi/build.zig");
 const effect = @import("mpkgs/effect/build.zig");
@@ -10,7 +9,6 @@ const effect_otel = @import("mpkgs/effect_otel/build.zig");
 const effect_sql = @import("mpkgs/effect_sql/build.zig");
 const effect_server_identity = @import("mpkgs/effect_server_identity/build.zig");
 const effect_server_web = @import("mpkgs/effect_server_web/build.zig");
-const server_memory_example = @import("mpkgs/server_memory_example/build.zig");
 
 const effect_library: mojo.Library = .{
     .name = "effect",
@@ -34,15 +32,59 @@ const rust_supported_targets: []const []const u8 = &.{
 pub fn build(b: *std.Build) void {
     const optimize = b.standardOptimizeOption(.{});
     const packages_only = b.option(bool, "packages-only", "Skip native Rust backend graph setup when only precompiling .mojoc packages") orelse false;
-    const app_filter = mojo.sharedStringOption(b, "app", "App name or 'all' (default: all)") orelse "all";
     const target_filter = mojo.sharedStringOption(b, "target-name", "Target name, group (macos/ios/linux/android/windows), or 'all' (default: all)") orelse "all";
     const lib_filter = mojo.sharedStringOption(b, "library", "Library name or 'all'") orelse "all";
-    const want_asgi_links = !packages_only and (mojo.matches(lib_filter, "asgi") or mojo.matches(app_filter, "runnable_program_example"));
+    const want_asgi_links = !packages_only and mojo.matches(lib_filter, "asgi");
     const want_tracing_links = !packages_only and mojo.matches(lib_filter, "effect_tracing");
     const want_sql_links = !packages_only and mojo.matches(lib_filter, "effect_sql");
     const want_otel_links = !packages_only and mojo.matches(lib_filter, "effect_otel");
     const want_identity_links = !packages_only and mojo.matches(lib_filter, "effect_server_identity");
     const want_web_links = !packages_only and mojo.matches(lib_filter, "effect_server_web");
+
+    const host_rust_ctx = rust.createWithSupport(b, b.graph.host, optimize, b.path("native_build"));
+
+    // Host-only Mojo 1.3.0 `--interpreter-libs` compiler plugin (`libmandrill_comptime_v1.{dylib,so}`).
+    // NEVER linked into shipping target binaries!
+    const comptime_plugin = rust.addWorkspacePackage(host_rust_ctx, .{
+        .name = "mandrill-comptime",
+        .package = "mandrill-comptime",
+        .crate_name = "mandrill_comptime_v1",
+        .package_dir = "crates/mandrill_comptime",
+        .kind = .cdylib,
+        .cargo_args = &.{"--offline"},
+    });
+    const install_comptime_plugin = b.addInstallFile(
+        comptime_plugin.archive,
+        b.fmt("lib/{s}", .{comptime_plugin.filename}),
+    );
+    const comptime_plugin_step = b.step(
+        "comptime-plugin",
+        "Build and install host-only mandrill_comptime Mojo 1.3.0 compiler plugin",
+    );
+    comptime_plugin_step.dependOn(&install_comptime_plugin.step);
+    const comptime_plugin_libs = [_]std.Build.LazyPath{comptime_plugin.archive};
+
+    // Unified workspace staticlib (`crates/mojo_effect_bundle`, `--features full`) shared across
+    // `effect_server_web` tests, `mer` tests, `mer-hello`, and `mer-cms`.
+    const opt_dir = if (optimize == .debug) "debug" else "release";
+    const mer_bundle = rust.addWorkspacePackage(host_rust_ctx, .{
+        .name = "mojo-effect-bundle-full",
+        .package = "mojo-effect-bundle",
+        .crate_name = "mojo_effect_bundle",
+        .package_dir = "crates/mojo_effect_bundle",
+        .no_default_features = true,
+        .features = &.{"full"},
+        .cargo_args = &.{"--offline"},
+    });
+    const install_mer_bundle = b.addInstallFile(
+        mer_bundle.archive,
+        b.fmt("lib/{s}/{s}", .{ opt_dir, mer_bundle.filename }),
+    );
+    const mer_bundle_step = b.step(
+        "mojo-effect-bundle",
+        "Build and install unified full libmojo_effect_bundle.a static archive",
+    );
+    mer_bundle_step.dependOn(&install_mer_bundle.step);
 
     const asgi_library: mojo.Library = .{
         .name = "asgi",
@@ -55,6 +97,8 @@ pub fn build(b: *std.Build) void {
             .{ .generated = asgi.backendLinks(b, mojo, rust, optimize, target_filter) },
         } else &.{},
         .targets = rust_supported_targets,
+        .interpreter_libs = &comptime_plugin_libs,
+        .package_extra_step = &install_comptime_plugin.step,
     };
     const effect_tracing_library: mojo.Library = .{
         .name = "effect_tracing",
@@ -65,6 +109,8 @@ pub fn build(b: *std.Build) void {
             .{ .generated = effect_tracing.backendLinks(b, mojo, rust, optimize, target_filter) },
         } else &.{},
         .targets = rust_supported_targets,
+        .interpreter_libs = &comptime_plugin_libs,
+        .package_extra_step = &install_comptime_plugin.step,
     };
     const effect_sql_library: mojo.Library = .{
         .name = "effect_sql",
@@ -75,6 +121,8 @@ pub fn build(b: *std.Build) void {
             .{ .generated = effect_sql.backendLinks(b, mojo, rust, optimize, target_filter) },
         } else &.{},
         .targets = rust_supported_targets,
+        .interpreter_libs = &comptime_plugin_libs,
+        .package_extra_step = &install_comptime_plugin.step,
     };
     const effect_html_library: mojo.Library = .{
         .name = "effect_html",
@@ -91,6 +139,8 @@ pub fn build(b: *std.Build) void {
             .{ .generated = effect_otel.backendLinks(b, mojo, rust, optimize, target_filter) },
         } else &.{},
         .targets = rust_supported_targets,
+        .interpreter_libs = &comptime_plugin_libs,
+        .package_extra_step = &install_comptime_plugin.step,
     };
     const effect_server_identity_library: mojo.Library = .{
         .name = "effect_server_identity",
@@ -101,6 +151,8 @@ pub fn build(b: *std.Build) void {
             .{ .generated = effect_server_identity.backendLinks(b, mojo, rust, optimize, target_filter) },
         } else &.{},
         .targets = rust_supported_targets,
+        .interpreter_libs = &comptime_plugin_libs,
+        .package_extra_step = &install_comptime_plugin.step,
     };
     const effect_server_web_library: mojo.Library = .{
         .name = "effect_server_web",
@@ -119,74 +171,9 @@ pub fn build(b: *std.Build) void {
             .{ .generated = effect_server_web.backendLinks(b, mojo, rust, optimize, target_filter) },
         } else &.{},
         .targets = rust_supported_targets,
+        .interpreter_libs = &comptime_plugin_libs,
+        .package_extra_step = &install_mer_bundle.step,
     };
-    const want_mer_pkg = mojo.matches(lib_filter, "mer");
-    var mer_bundle_install_step: ?*std.Build.Step = null;
-    var mer_bundle_lib: ?rust.Library = null;
-    const mer_staged: ?rust_floors.StagedMerPackage = if (want_mer_pkg) blk: {
-        const rust_ctx = rust.createWithSupport(b, b.graph.host, optimize, b.path("native_build"));
-        const mer_bundle = rust.addBundle(rust_ctx, .{
-            .name = "mer-runtime-test-bundle",
-            .lockfile = "mpkgs/effect_server_web/rust/Cargo.lock",
-            .crates = &.{
-                .{
-                    .package = "asgi-server-core",
-                    .crate_name = "asgi_server",
-                    .path = "mpkgs/asgi/rust",
-                    .features = &.{"otel"},
-                },
-                .{
-                    .package = "effect-tracing-mojo-bridge",
-                    .crate_name = "effect_tracing_bridge",
-                    .path = "mpkgs/effect_tracing/rust",
-                },
-                .{
-                    .package = "effect-otel-mojo-bridge",
-                    .crate_name = "effect_otel_bridge",
-                    .path = "mpkgs/effect_otel/rust",
-                    .features = &.{"server"},
-                },
-                .{
-                    .package = "effect-sql-mojo-bridge",
-                    .crate_name = "effect_sql_bridge",
-                    .path = "mpkgs/effect_sql/rust",
-                },
-                .{
-                    .package = "effect-server-identity-mojo-bridge",
-                    .crate_name = "effect_server_identity_bridge",
-                    .path = "mpkgs/effect_server_identity/rust",
-                },
-                .{
-                    .package = "effect-server-web-mojo-bridge",
-                    .crate_name = "effect_server_web_bridge",
-                    .path = "mpkgs/effect_server_web/rust",
-                    .features = &.{ "identity", "otel", "sqlx-turso", "prometheus" },
-                },
-            },
-            .cargo_args = &.{"--offline"},
-        });
-        mer_bundle_lib = mer_bundle;
-        const opt_dir = if (optimize == .debug) "debug" else "release";
-        const install_mer_bundle = b.addInstallFile(
-            mer_bundle.archive,
-            b.fmt("lib/{s}/libmer_runtime_test_bundle.a", .{opt_dir}),
-        );
-        mer_bundle_install_step = &install_mer_bundle.step;
-        const probed = rust_floors.addProbedRustFloors(b, .{
-            .archive = mer_bundle.archive,
-            .archive_step = &mer_bundle.build.step,
-            .support_dir = b.path("native_build"),
-            .workspace_root = b.path("."),
-            .target = b.graph.host,
-        });
-        break :blk rust_floors.stageMerPackageWithNativeFloors(b, "mpkgs/mer/mer", probed);
-    } else null;
-    const mer_extra_inputs: []const std.Build.LazyPath = if (mer_staged) |s| blk: {
-        const arr = b.allocator.alloc(std.Build.LazyPath, 1) catch @panic("OOM");
-        arr[0] = s.floors_file;
-        break :blk arr;
-    } else &.{};
-
     const mer_library: mojo.Library = .{
         .name = "mer",
         .src_dir = "mpkgs/mer",
@@ -201,25 +188,12 @@ pub fn build(b: *std.Build) void {
             "effect_server_identity",
             "effect_server_web",
         },
-        .precompile_pkg_dir = if (mer_staged) |s| s.pkg_dir else null,
-        .precompile_dep_step = if (mer_staged) |s| s.step else null,
-        .precompile_extra_inputs = mer_extra_inputs,
-        .package_extra_step = mer_bundle_install_step,
-    };
-    const apps: []const mojo.App = if (packages_only) &.{} else &.{
-        .{
-            .name = "runnable_program_example",
-            .src_dir = "mpkgs/runnable_program_example",
-            .link = &.{
-                .{ .static = "asgi" },
-                .{ .shared = "effect" },
-            },
-        },
-        server_memory_example.app(b, mojo, rust, target_filter),
+        .interpreter_libs = &comptime_plugin_libs,
+        .package_extra_step = &install_mer_bundle.step,
     };
     const config: mojo.ProjectConfig = .{
         .rt_shim = "csrc/mojo_rt_shim.c",
-        .apps = apps,
+        .apps = &.{},
         .libs = &.{
             effect_library,
             asgi_library,
@@ -233,9 +207,10 @@ pub fn build(b: *std.Build) void {
         },
     };
     const configured = mojo.configure(b, config);
-    if (mer_bundle_lib) |mb| {
-        examples.configure(b, optimize, configured.pkgs, mb);
+    if (mojo.matches(lib_filter, "mer") or mojo.matches(lib_filter, "effect_server_web")) {
+        configured.pkgs_step.dependOn(&install_comptime_plugin.step);
     }
+    examples.configure(b, optimize, configured.pkgs, comptime_plugin, mer_bundle);
     if (!packages_only) {
         effect.addPatternBackend(b, mojo, rust);
         asgi.addAsgiBackend(b, mojo, rust, optimize);

@@ -158,14 +158,14 @@ fn test_capacity() -> COtelCapacity {
         shutdown_panic_bytes: 256,
         shutdown_worker_stack_bytes: 1024 * 1024,
         parker_slots: 8,
-        run_frame_size: 2048,
+        run_frame_size: min_run_frame_bytes(),
         blocking_queue_capacity: 4,
         blocking_workers: 1,
         context_slots: 8,
     }
 }
 
-fn test_limits(provider_mode: u8) -> COtelExportLimits {
+const fn test_limits(provider_mode: u8) -> COtelExportLimits {
     COtelExportLimits {
         trace_interval_ms: 100,
         log_interval_ms: 100,
@@ -199,7 +199,7 @@ fn test_limits(provider_mode: u8) -> COtelExportLimits {
     }
 }
 
-fn exact_budget_from_demand(d: COtelDemand) -> COtelSegmentBudget {
+const fn exact_budget_from_demand(d: COtelDemand) -> COtelSegmentBudget {
     COtelSegmentBudget {
         total_segment_bytes: d.min_total_bytes,
         alignment: d.required_alignment,
@@ -212,7 +212,7 @@ fn exact_budget_from_demand(d: COtelDemand) -> COtelSegmentBudget {
     }
 }
 
-fn budget_from_demand(d: COtelDemand) -> COtelSegmentBudget {
+const fn budget_from_demand(d: COtelDemand) -> COtelSegmentBudget {
     let signals = d.min_signals_bytes + 64 * 1024;
     let metrics = d.min_metrics_bytes + 64 * 1024;
     let carriers = d.min_carriers_bytes + 32 * 1024;

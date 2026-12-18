@@ -236,7 +236,7 @@ def _map_aws_lc_status(status: Int32) -> AsgiError:
     ):
         return AsgiError.config()
     if status == ASGI_AWS_LC_ERR_MEMORY_BUDGET:
-        return AsgiError.from_status(AsgiError.MemoryBudget)
+        return AsgiError.memory_budget()
     return AsgiError.defect()
 
 

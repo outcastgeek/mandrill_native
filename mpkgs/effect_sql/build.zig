@@ -1,6 +1,6 @@
-//! effect_sql-local Zig build: cross-target Rust SQL bridge archive, optional
-//! executable-only AWS-LC allocator shim, local `effect_sql.mojoc` precompilation,
-//! compile-fail negative verification, and runnable Mojo runtime tests.
+//! effect_sql-local Zig build: cross-target Rust SQL bridge archive via `crates/mojo_effect_bundle`,
+//! compile-fail negative verification (with `--interpreter-libs` comptime Turso verifier),
+//! and runnable Mojo runtime tests.
 const std = @import("std");
 const native_build = @import("native_build");
 
@@ -13,7 +13,6 @@ pub fn backendLinks(
     optimize: std.lang.Optimize,
     target_filter: []const u8,
 ) []const mojo.GeneratedLink {
-    const src_dir = std.fs.path.dirname(@src().file) orelse @panic("Missing effect_sql source directory");
     const support_dir = b.root.joinString(b.allocator, "native_build") catch @panic("out of memory");
     const host = b.graph.host;
     var links: std.ArrayList(mojo.GeneratedLink) = .empty;
@@ -32,11 +31,13 @@ pub fn backendLinks(
             optimize,
             b.graph.cwdRelativePath(support_dir),
         );
-        const backend = rust.addLibrary(context, .{
+        const backend = rust.addWorkspacePackage(context, .{
             .name = b.fmt("effect-sql-bridge-{s}", .{spec.name}),
-            .project_dir = ".",
-            .manifest_name = b.pathJoin(&.{ src_dir, "rust/Cargo.toml" }),
-            .crate_name = "effect_sql_bridge",
+            .package = "mojo-effect-bundle",
+            .crate_name = "mojo_effect_bundle",
+            .package_dir = "crates/mojo_effect_bundle",
+            .no_default_features = true,
+            .features = &.{"sql"},
             .cargo_args = &.{"--offline"},
         });
         links.append(b.allocator, .{ .target = spec.name, .file = backend.archive }) catch @panic("out of memory");
@@ -44,17 +45,15 @@ pub fn backendLinks(
     return links.toOwnedSlice(b.allocator) catch @panic("out of memory");
 }
 
-/// Register the Rust `effect_sql_bridge` & optional AWS-LC allocator steps in root build.
+/// Register the Rust `effect_sql_bridge` step in root build.
 pub fn addSqlBackend(
     b: *std.Build,
     comptime mojo: type,
     comptime rust: type,
     optimize: std.lang.Optimize,
 ) void {
-    const src_dir = std.fs.path.dirname(@src().file) orelse @panic("Missing effect_sql source directory");
     const support_dir = b.root.joinString(b.allocator, "native_build") catch @panic("out of memory");
     const step = b.step("effect-sql-backend", "Build the Rust effect_sql_bridge static archive");
-    const alloc_step = b.step("effect-sql-aws-lc-allocator", "Build the optional executable-only AWS-LC allocator shim");
     const selected = b.option([]const u8, "sql-target", "Target name for effect-sql-backend (default: host)");
     var matched = false;
     const host = b.graph.host;
@@ -76,70 +75,81 @@ pub fn addSqlBackend(
             optimize,
             b.graph.cwdRelativePath(support_dir),
         );
-        const backend = rust.addLibrary(context, .{
+        const backend = rust.addWorkspacePackage(context, .{
             .name = "effect-sql-backend",
-            .project_dir = ".",
-            .manifest_name = b.pathJoin(&.{ src_dir, "rust/Cargo.toml" }),
-            .crate_name = "effect_sql_bridge",
+            .package = "mojo-effect-bundle",
+            .crate_name = "mojo_effect_bundle",
+            .package_dir = "crates/mojo_effect_bundle",
+            .no_default_features = true,
+            .features = &.{"sql"},
             .cargo_args = &.{"--offline"},
         });
         const install = b.addInstallFile(backend.archive, b.fmt("{s}/libeffect_sql_bridge.a", .{spec.name}));
         step.dependOn(&install.step);
-
-        const opt_alloc = rust.addLibrary(context, .{
-            .name = "effect-sql-aws-lc-allocator",
-            .project_dir = ".",
-            .manifest_name = b.pathJoin(&.{ src_dir, "rust_aws_lc_allocator/Cargo.toml" }),
-            .crate_name = "effect_sql_aws_lc_allocator",
-            .cargo_args = &.{"--offline"},
-        });
-        const install_alloc = b.addInstallFile(opt_alloc.archive, b.fmt("{s}/libeffect_sql_aws_lc_allocator.a", .{spec.name}));
-        alloc_step.dependOn(&install_alloc.step);
     }
     if (!matched) {
         const fail = b.addFail(b.fmt("Unsupported sql-target: '{s}'", .{selected orelse "host"}));
         step.dependOn(&fail.step);
-        alloc_step.dependOn(&fail.step);
     }
 }
 
 pub fn build(b: *std.Build) void {
     const optimize = b.standardOptimizeOption(.{});
-    const cargo_features = b.option([]const u8, "features", "Optional Cargo features for effect_sql_bridge (e.g. 'fts' or 'fts,sync')");
+    const cargo_features = b.option([]const u8, "features", "Optional Cargo features for effect_sql_bridge (e.g. 'sql-fts' or 'sql-fts,sql-sync')");
 
     const support_dir = b.dependency("native_build", .{}).path(".");
     const rust_ctx = native_build.rust.createWithSupport(b, b.graph.host, optimize, support_dir);
 
-    const backend = native_build.rust.addLibrary(rust_ctx, .{
+    var feature_list: std.ArrayList([]const u8) = .empty;
+    feature_list.append(b.allocator, "sql") catch @panic("OOM");
+    if (cargo_features) |raw| {
+        var parts = std.mem.splitScalar(u8, raw, ',');
+        while (parts.next()) |part| {
+            const trimmed = std.mem.trim(u8, part, " \t");
+            if (trimmed.len == 0 or std.mem.eql(u8, trimmed, "sql") or std.mem.eql(u8, trimmed, "turso")) continue;
+            const mapped: []const u8 = if (std.mem.eql(u8, trimmed, "fts"))
+                "sql-fts"
+            else if (std.mem.eql(u8, trimmed, "sync"))
+                "sql-sync"
+            else
+                trimmed;
+            feature_list.append(b.allocator, mapped) catch @panic("OOM");
+        }
+    }
+
+    const backend = native_build.rust.addWorkspacePackage(rust_ctx, .{
         .name = "effect-sql-backend",
-        .project_dir = ".",
-        .manifest_name = "rust/Cargo.toml",
-        .crate_name = "effect_sql_bridge",
-        .features = if (cargo_features) |feats| &.{feats} else &.{},
+        .package = "mojo-effect-bundle",
+        .crate_name = "mojo_effect_bundle",
+        .package_dir = "crates/mojo_effect_bundle",
+        .no_default_features = true,
+        .features = feature_list.items,
         .cargo_args = &.{"--offline"},
     });
     const install = b.addInstallFile(backend.archive, "native/libeffect_sql_bridge.a");
     const step = b.step("effect-sql-backend", "Build the host target's Rust effect_sql_bridge archive");
     step.dependOn(&install.step);
 
-    const opt_alloc = native_build.rust.addLibrary(rust_ctx, .{
-        .name = "effect-sql-aws-lc-allocator",
-        .project_dir = ".",
-        .manifest_name = "rust_aws_lc_allocator/Cargo.toml",
-        .crate_name = "effect_sql_aws_lc_allocator",
-        .cargo_args = &.{"--offline"},
-    });
-    const install_alloc = b.addInstallFile(opt_alloc.archive, "native/libeffect_sql_aws_lc_allocator.a");
-    const alloc_step = b.step("effect-sql-aws-lc-allocator", "Build the optional executable-only AWS-LC allocator shim");
-    alloc_step.dependOn(&install_alloc.step);
+    // Reuse the single canonical workspace staticlib bundle installed into `../../dist/lib/{debug,release}/`
+    // unless custom `-Dfeatures=...` were explicitly requested.
+    const opt_dir = if (optimize == .debug) "debug" else "release";
+    const dist_bundle_archive = b.graph.cwdRelativePath(
+        absolutePath(b, b.fmt("../../dist/lib/{s}/libmojo_effect_bundle.a", .{opt_dir})),
+    );
+    const test_archive = if (cargo_features != null) backend.archive else dist_bundle_archive;
+    const comptime_filename = native_build.rust.artifactFilename(b, b.graph.host.result, "mandrill_comptime_v1", .cdylib);
+    const comptime_plugin = b.graph.cwdRelativePath(
+        absolutePath(b, b.fmt("../../dist/lib/{s}", .{comptime_filename})),
+    );
 
-    addConsumerChecks(b, optimize, backend.archive) catch |err| @panic(@errorName(err));
+    addConsumerChecks(b, optimize, test_archive, comptime_plugin) catch |err| @panic(@errorName(err));
 }
 
 fn addConsumerChecks(
     b: *std.Build,
     optimize: std.lang.Optimize,
     bridge_archive: std.Build.LazyPath,
+    comptime_plugin: std.Build.LazyPath,
 ) !void {
     const sources = b.step("check-sources", "Compile positive effect_sql Mojo test sources to cached objects");
     const negatives = b.step("check-negative", "Verify compile-fail negative tests are rejected by Mojo 1.3");
@@ -150,6 +160,7 @@ fn addConsumerChecks(
     const effect_dist_dir = absolutePath(b, "../../dist/mojo");
     const effect_mojoc = b.graph.cwdRelativePath(absolutePath(b, "../../dist/mojo/effect.mojoc"));
     const sql_mojoc = b.graph.cwdRelativePath(absolutePath(b, "../../dist/mojo/effect_sql.mojoc"));
+    const plugin_libs = [_]std.Build.LazyPath{comptime_plugin};
     const os = b.graph.host.result.os.tag;
     const mojo_opt = if (optimize == .debug) "-O0" else "-O3";
 
@@ -168,6 +179,8 @@ fn addConsumerChecks(
             "-I",
             effect_dist_dir,
         });
+        native_build.mojo.addOptionalBuildFlags(b, native_cmd);
+        native_build.mojo.addInterpreterLibs(native_cmd, &plugin_libs);
         native_cmd.setCwd(b.path("."));
         native_cmd.addFileInput(effect_mojoc);
         native_cmd.addFileInput(sql_mojoc);
@@ -200,6 +213,7 @@ fn addConsumerChecks(
                 &.{},
                 &.{ sql_mojoc, effect_mojoc },
             );
+            native_build.mojo.addInterpreterLibs(neg, &plugin_libs);
             negatives.dependOn(&neg.step);
             continue;
         }
@@ -217,6 +231,8 @@ fn addConsumerChecks(
             "-I",
             effect_dist_dir,
         });
+        native_build.mojo.addOptionalBuildFlags(b, command);
+        native_build.mojo.addInterpreterLibs(command, &plugin_libs);
         command.setCwd(b.path("."));
         command.addFileInput(effect_mojoc);
         command.addFileInput(sql_mojoc);
@@ -229,6 +245,7 @@ fn addConsumerChecks(
         if (std.mem.startsWith(u8, path, "tests/unit/test_")) {
             const bin_name = std.fs.path.stem(path);
             const cc = b.addSystemCommand(&.{ b.graph.zig_exe, "cc" });
+            native_build.mojo.addOptionalLinkFlags(b, cc);
             cc.addFileArg(obj);
             cc.addFileArg(bridge_archive);
             native_build.mojo.addMojoRuntimeLinkFlagsEx(b, cc, os, &.{ "Security", "CoreFoundation" });

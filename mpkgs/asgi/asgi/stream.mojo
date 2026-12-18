@@ -46,7 +46,7 @@ from .operations import (
     asgi_send_ws_close,
 )
 from .types import AsgiEvent
-from .typestate import LIFESPAN_DONE, LIFESPAN_RUNNING, LifespanHandle
+from .typestate import LifespanHandle, LifespanPhase
 
 # ---------------------------------------------------------------------------
 # 1. Full-Duplex Zero-Copy HTTP Echo Loop (single fused PendingOperation)
@@ -784,7 +784,7 @@ def _noop_lifespan_hook[R: HasAsgiRequest & Deinitable](mut env: R):
 
 
 def _drop_lifespan_done(
-    cap: Int, var done: LifespanHandle[LIFESPAN_DONE]
+    cap: Int, var done: LifespanHandle[LifespanPhase.done]
 ) -> NoneType:
     return None
 
@@ -796,7 +796,8 @@ def _lifespan_on_shutdown_event[
     on_mem: def(MemoryError) thin -> E,
     on_shutdown: def(mut R) thin -> None,
 ](
-    var cap: LifespanHandle[LIFESPAN_RUNNING],
+    var cap: Int,
+    var running: LifespanHandle[LifespanPhase.running],
     var ev: AsgiEvent,
     mut env: R,
 ) -> Effect[NoneType, E, R]:
@@ -804,12 +805,14 @@ def _lifespan_on_shutdown_event[
     try:
         c = EffectConstruction[E, R](env.memory().try_clone(), on_mem)
     except err:
+        running^.abort()
         return Effect[NoneType, E, R].refused(err^, on_mem)
     if ev.is_lifespan_shutdown():
         on_shutdown(env)
-        return cap^.shutdown_complete[E, R](c, map_err).map_with_storage[
+        return running^.shutdown_complete[E, R](c, map_err).map_with_storage[
             Int, NoneType, _drop_lifespan_done
         ](c, 0)
+    running^.abort()
     return Effect[NoneType, E, R].succeed[on_mem](NoneType(), c.memory())
 
 
@@ -820,19 +823,23 @@ def _lifespan_wait_for_shutdown[
     on_mem: def(MemoryError) thin -> E,
     on_shutdown: def(mut R) thin -> None,
 ](
-    cap: Int,
-    var running: LifespanHandle[LIFESPAN_RUNNING],
+    var cap: Int,
+    var running: LifespanHandle[LifespanPhase.running],
     mut env: R,
 ) -> Effect[NoneType, E, R]:
+    var c: EffectConstruction[E, R]
     try:
-        var c = EffectConstruction[E, R](env.memory().try_clone(), on_mem)
-        return asgi_receive[E, R](c, map_err).flat_map_once_with_storage[
-            LifespanHandle[LIFESPAN_RUNNING],
-            NoneType,
-            _lifespan_on_shutdown_event[E, R, map_err, on_mem, on_shutdown],
-        ](c, running^)
+        c = EffectConstruction[E, R](env.memory().try_clone(), on_mem)
     except err:
+        running^.abort()
         return Effect[NoneType, E, R].refused(err^, on_mem)
+    return running^.receive_shutdown[
+        Int,
+        NoneType,
+        E,
+        R,
+        _lifespan_on_shutdown_event[E, R, map_err, on_mem, on_shutdown],
+    ](c, map_err, 0)
 
 
 def _lifespan_on_startup_event[
@@ -852,15 +859,13 @@ def _lifespan_on_startup_event[
         return Effect[NoneType, E, R].succeed[on_mem](NoneType(), c.memory())
     if ev.is_lifespan_startup():
         on_startup(env)
-        return (
-            LifespanHandle.begin(conn)
-            .startup_complete[E, R](c, map_err)
-            .flat_map_with_storage[
-                Int,
-                NoneType,
-                _lifespan_wait_for_shutdown[E, R, map_err, on_mem, on_shutdown],
-            ](c, 0)
-        )
+        return LifespanHandle.begin(conn).startup_complete[
+            Int,
+            NoneType,
+            E,
+            R,
+            _lifespan_wait_for_shutdown[E, R, map_err, on_mem, on_shutdown],
+        ](c, map_err, 0)
     return Effect[NoneType, E, R].succeed[on_mem](NoneType(), c.memory())
 
 

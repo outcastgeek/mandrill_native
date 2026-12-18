@@ -1,4 +1,4 @@
-//! Pure-Mojo `effect_html` local Zig build: package precompilation, positive compile checks,
+//! Pure-Mojo `effect_html` local Zig build: positive compile checks,
 //! cached compile-fail negative verification, and runnable unit/live-ASGI test binaries.
 const std = @import("std");
 const native_build = @import("native_build");
@@ -9,7 +9,7 @@ pub fn build(b: *std.Build) void {
     const asgi_archive = b.option(
         []const u8,
         "asgi-archive",
-        "Optional explicit path to libasgi_server.a for linking ASGI-integrated runtime tests",
+        "Optional explicit path to ASGI static archive for linking ASGI-integrated runtime tests",
     );
     const os = b.graph.host.result.os.tag;
     const mojo_opt = if (optimize == .debug) "-O0" else "-O3";
@@ -19,20 +19,15 @@ pub fn build(b: *std.Build) void {
     const asgi_mojoc = b.graph.cwdRelativePath(absolutePath(b, "../../dist/mojo/asgi.mojoc"));
     const pkg_file = b.graph.cwdRelativePath(absolutePath(b, "../../dist/mojo/effect_html.mojoc"));
 
-    // Tracked ASGI Rust archive via shared workspace Cargo cache (never uncached Dir.accessAbsolute!).
+    // Reuse the single canonical workspace staticlib bundle installed into `../../dist/lib/{debug,release}/`
+    // unless an explicit `-Dasgi-archive=...` path is supplied.
+    const opt_dir = if (optimize == .debug) "debug" else "release";
     const asgi_archive_lp: std.Build.LazyPath = if (asgi_archive) |explicit|
         b.graph.cwdRelativePath(explicit)
-    else blk: {
-        const support_dir = b.dependency("native_build", .{}).path(".");
-        const rust_ctx = native_build.rust.createWithSupport(b, b.graph.host, optimize, support_dir);
-        const asgi_lib = native_build.rust.addLibrary(rust_ctx, .{
-            .name = "asgi-server-backend",
-            .project_dir = "../asgi/rust",
-            .crate_name = "asgi_server",
-            .cargo_args = &.{"--offline"},
-        });
-        break :blk asgi_lib.archive;
-    };
+    else
+        b.graph.cwdRelativePath(
+            absolutePath(b, b.fmt("../../dist/lib/{s}/libmojo_effect_bundle.a", .{opt_dir})),
+        );
 
     // -----------------------------------------------------------------------
     // 2. Positive sources, cached compile-fail negatives & runnable unit test binaries
@@ -106,6 +101,7 @@ fn addChecks(
             "--emit",
             "object",
         });
+        native_build.mojo.addOptionalBuildFlags(b, command);
         command.addArgs(&.{ "-I", dist_mojo_dir });
         command.setCwd(b.path("."));
         command.addFileInput(pkg_file);
@@ -120,12 +116,15 @@ fn addChecks(
         if (std.mem.startsWith(u8, path, "tests/unit/test_")) {
             const is_pure_core = std.mem.eql(u8, stem, "test_effect_html_core") or std.mem.eql(u8, stem, "test_effect_html_dsl");
             const cc = b.addSystemCommand(&.{ b.graph.zig_exe, "cc" });
+            native_build.mojo.addOptionalLinkFlags(b, cc);
             cc.setCwd(b.path("."));
             cc.addFileArg(obj);
             if (!is_pure_core) {
                 cc.addFileArg(asgi_archive_lp);
+                native_build.mojo.addMojoRuntimeLinkFlagsEx(b, cc, os, &.{ "Security", "CoreFoundation" });
+            } else {
+                native_build.mojo.addMojoRuntimeLinkFlagsEx(b, cc, os, &.{});
             }
-            native_build.mojo.addMojoRuntimeLinkFlagsEx(b, cc, os, &.{});
             cc.addArg("-o");
             const bin = cc.addOutputFileArg(stem);
             const install = b.addInstallBinFile(bin, stem);

@@ -11,34 +11,51 @@
     clippy::too_many_lines,
     clippy::significant_drop_tightening,
     clippy::unnecessary_box_returns,
-    clippy::float_cmp
+    clippy::float_cmp,
+    clippy::similar_names,
+    clippy::items_after_statements
 )]
 
 use core::ffi::c_void;
 use effect_sql::SqlError;
 use effect_sql_bridge::abi::{
-    SQL_PHASE_VALIDATE, SqlBatchStatement, SqlCapacities, SqlConnectOptions, SqlDemand,
-    SqlDirtyMigrationInfo, SqlMemoryReport, SqlMigrationEntry, SqlOpOutcome, SqlParam,
-    SqlSegmentBudget, SqlStatus,
+    SQL_OBS_OP_EXECUTE, SQL_OBS_OP_FIRST, SQL_OBS_OP_QUERY, SQL_PHASE_VALIDATE,
+    SQL_RECOVERY_STEP_APPLIED, SQL_TX_CONCURRENT, SqlBatchStatement, SqlCapacities,
+    SqlCompletionRecord, SqlConnectOptions, SqlDemand, SqlDirtyMigrationInfo, SqlMemoryReport,
+    SqlMigrationEntry, SqlObserverCallbacks, SqlOpOutcome, SqlParam, SqlSegmentBudget, SqlStatus,
+    SqlVerificationQueryEntry, SqlVerificationSummary,
 };
 use effect_sql_bridge::client::SqlBridgeClient;
 use effect_sql_bridge::{
-    effect_sql_batch_start, effect_sql_client_close, effect_sql_client_destroy,
-    effect_sql_client_kernel_ptr, effect_sql_client_open, effect_sql_client_ptr,
-    effect_sql_cursor_close_start, effect_sql_cursor_destroy, effect_sql_cursor_next_start,
-    effect_sql_cursor_open_start, effect_sql_cursor_row_get_i64, effect_sql_cursor_row_get_text,
-    effect_sql_execute_blocking, effect_sql_execute_start, effect_sql_memory_report,
-    effect_sql_migrator_create, effect_sql_migrator_destroy, effect_sql_migrator_down_start,
-    effect_sql_migrator_inspect_dirty_blocking, effect_sql_migrator_up_start,
-    effect_sql_op_destroy, effect_sql_op_poll, effect_sql_query_demand,
-    effect_sql_query_rows_blocking, effect_sql_query_rows_start, effect_sql_rows_column_count,
-    effect_sql_rows_column_index, effect_sql_rows_column_name, effect_sql_rows_destroy,
-    effect_sql_rows_get_blob, effect_sql_rows_get_f64, effect_sql_rows_get_i64,
-    effect_sql_rows_get_text, effect_sql_rows_is_null, effect_sql_rows_len,
-    effect_sql_savepoint_begin_start, effect_sql_savepoint_release_start,
-    effect_sql_savepoint_rollback_to_start, effect_sql_scalar_i64_blocking,
-    effect_sql_session_close_start, effect_sql_session_destroy, effect_sql_session_open_start,
-    effect_sql_tx_begin_start, effect_sql_tx_commit_start, effect_sql_tx_rollback_start,
+    effect_sql_batch_results_destroy, effect_sql_batch_results_item_info,
+    effect_sql_batch_results_len, effect_sql_batch_results_row_get_i64,
+    effect_sql_batch_results_row_get_text, effect_sql_batch_results_start, effect_sql_batch_start,
+    effect_sql_client_close, effect_sql_client_destroy, effect_sql_client_kernel_ptr,
+    effect_sql_client_open, effect_sql_client_ptr, effect_sql_cursor_close_start,
+    effect_sql_cursor_destroy, effect_sql_cursor_next_start, effect_sql_cursor_open_start,
+    effect_sql_cursor_row_column_index, effect_sql_cursor_row_get_i64,
+    effect_sql_cursor_row_get_text, effect_sql_dirty_handle_destroy, effect_sql_dirty_handle_read,
+    effect_sql_down_plan_destroy, effect_sql_down_plan_len, effect_sql_down_plan_version_at,
+    effect_sql_execute_blocking, effect_sql_execute_start, effect_sql_first_row_start,
+    effect_sql_memory_report, effect_sql_migrator_create, effect_sql_migrator_create_with_options,
+    effect_sql_migrator_destroy, effect_sql_migrator_down_plan_start,
+    effect_sql_migrator_down_start, effect_sql_migrator_initialize_start,
+    effect_sql_migrator_inspect_dirty_blocking, effect_sql_migrator_inspect_dirty_start,
+    effect_sql_migrator_plan_down_start, effect_sql_migrator_plan_up_start,
+    effect_sql_migrator_recover_begin_start, effect_sql_migrator_up_start, effect_sql_op_destroy,
+    effect_sql_op_poll, effect_sql_query_demand, effect_sql_query_rows_blocking,
+    effect_sql_query_rows_start, effect_sql_recovery_dirty_info, effect_sql_recovery_scalar_i64_start,
+    effect_sql_recovery_settle_start, effect_sql_rows_column_count, effect_sql_rows_column_index,
+    effect_sql_rows_column_name, effect_sql_rows_destroy, effect_sql_rows_get_blob,
+    effect_sql_rows_get_f64, effect_sql_rows_get_i64, effect_sql_rows_get_text,
+    effect_sql_rows_is_null, effect_sql_rows_len, effect_sql_savepoint_begin_start,
+    effect_sql_savepoint_release_start, effect_sql_savepoint_rollback_to_start,
+    effect_sql_scalar_f64_start, effect_sql_scalar_i64_blocking, effect_sql_session_close_start,
+    effect_sql_session_destroy, effect_sql_session_open_start, effect_sql_set_observer,
+    effect_sql_tx_begin_start, effect_sql_tx_begin_with_mode_start, effect_sql_tx_commit_start,
+    effect_sql_tx_rollback_start, effect_sql_verify_catalog_start,
+    effect_sql_verify_summary_destroy, effect_sql_verify_summary_read,
+    effect_sql_version_list_destroy, effect_sql_version_list_get, effect_sql_version_list_len,
 };
 use mojo_effect_bridge::abi::{BridgeStatus, MojoAllocatorVTable, MojoSlice, MojoTokioConfig};
 use mojo_effect_bridge::tokio_runtime::StandaloneTokioRuntime;
@@ -189,7 +206,7 @@ fn await_async_op(op: *mut effect_sql_bridge::ops::SqlAsyncOp, flag: &WakeFlag) 
     outcome
 }
 
-fn test_capacities() -> SqlCapacities {
+const fn test_capacities() -> SqlCapacities {
     SqlCapacities {
         max_connections: 2,
         sessions: 4,
@@ -244,15 +261,23 @@ fn in_memory_options(ack_native: bool, experimental_fts: bool) -> SqlConnectOpti
         url_or_path: MojoSlice::from_bytes(b":memory:"),
         sync_remote_url: MojoSlice::empty(),
         sync_auth_token: MojoSlice::empty(),
+        encryption_cipher: MojoSlice::empty(),
+        encryption_hexkey: MojoSlice::empty(),
+        sync_client_name: MojoSlice::empty(),
+        sync_long_poll_timeout_ms: 0,
         statement_cache_capacity: 0,
         busy_timeout_ms: 2000,
+        experimental_features_mask: 0,
         foreign_keys: 1,
         create_if_missing: 1,
         read_only: 0,
         experimental_fts: u8::from(experimental_fts),
         acknowledge_native_turso_memory: u8::from(ack_native),
         in_memory: 1,
-        pad: [0; 2],
+        mvcc: 0,
+        sync_bootstrap_if_empty: 1,
+        sync_logical_mvcc_pull: -1,
+        pad: [0; 3],
     }
 }
 
@@ -2038,15 +2063,23 @@ fn regional_gt8_batch_cursor_open_error_cleanup_and_readonly_resource_query() ->
         url_or_path: MojoSlice::from_bytes(path_str.as_bytes()),
         sync_remote_url: MojoSlice::empty(),
         sync_auth_token: MojoSlice::empty(),
+        encryption_cipher: MojoSlice::empty(),
+        encryption_hexkey: MojoSlice::empty(),
+        sync_client_name: MojoSlice::empty(),
+        sync_long_poll_timeout_ms: 0,
         statement_cache_capacity: 0,
         busy_timeout_ms: 2000,
+        experimental_features_mask: 0,
         foreign_keys: 1,
         create_if_missing: 1,
         read_only: 0,
         experimental_fts: 0,
         acknowledge_native_turso_memory: 1,
         in_memory: 0,
-        pad: [0; 2],
+        mvcc: 0,
+        sync_bootstrap_if_empty: 1,
+        sync_logical_mvcc_pull: -1,
+        pad: [0; 3],
     };
 
     let mut status = -1;
@@ -2900,6 +2933,915 @@ fn runner_precancelled_skips_wait_and_exhausted_listeners_refuse_without_heap_fa
     assert!(d2.load(Ordering::SeqCst));
 
     drop(held_wait);
+    drop(rt);
+    assert_eq!(rt_alloc.active_bytes.load(Ordering::SeqCst), 0);
+    Ok(())
+}
+
+#[test]
+fn mvcc_concurrent_tx_first_row_scalar_f64_batch_results_and_observer() -> Result<(), String> {
+    let mut cap = test_capacities();
+    cap.max_connections = 4;
+    cap.sessions = 6;
+    cap.prepared_statements = 16;
+    cap.statement_bindings = 16;
+    cap.statements_per_batch = 12;
+    cap.rows_per_output = 16;
+    let mut demand = SqlDemand::default();
+    let rc = unsafe { effect_sql_query_demand(&raw const cap, &raw mut demand) };
+    assert_eq!(rc, SqlStatus::Ok.as_i32());
+    let budget = budget_from_demand(&demand);
+
+    let (rt_alloc, rt) = make_standalone_tokio()?;
+    let sql_alloc = TrackedAllocatorState::new();
+    let vt = TrackedAllocatorState::vtable(&sql_alloc);
+
+    let tmp_path = std::env::temp_dir().join(format!(
+        "effect-sql-mvcc-bridge-{}-{}.db",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos())
+    ));
+    let _ = std::fs::remove_file(&tmp_path);
+    let path_str = tmp_path.to_string_lossy().into_owned();
+    let mut opts = in_memory_options(true, false);
+    opts.url_or_path = MojoSlice::from_bytes(path_str.as_bytes());
+    opts.in_memory = 0;
+    opts.mvcc = 1;
+
+    let mut st = -1;
+    let client = unsafe {
+        effect_sql_client_open(
+            &raw const vt,
+            &raw const rt.shared,
+            &raw const cap,
+            &raw const budget,
+            &raw const opts,
+            &raw mut st,
+        )
+    };
+    assert_eq!(st, SqlStatus::Ok.as_i32());
+    assert!(!client.is_null());
+
+    // Register redacted SQL observer and verify completion counts/ops arrive cleanly.
+    struct ObsCounters {
+        executes: AtomicUsize,
+        queries: AtomicUsize,
+        firsts: AtomicUsize,
+        dropped: AtomicUsize,
+    }
+    unsafe extern "C" fn on_obs_completed(ctx: *mut c_void, rec: *const SqlCompletionRecord) {
+        // SAFETY: test passes live `Box<ObsCounters>`.
+        let c = unsafe { &*ctx.cast::<ObsCounters>() };
+        let r = unsafe { &*rec };
+        if r.succeeded == 1 {
+            match r.operation {
+                SQL_OBS_OP_EXECUTE => {
+                    c.executes.fetch_add(1, Ordering::SeqCst);
+                }
+                SQL_OBS_OP_QUERY => {
+                    c.queries.fetch_add(1, Ordering::SeqCst);
+                }
+                SQL_OBS_OP_FIRST => {
+                    c.firsts.fetch_add(1, Ordering::SeqCst);
+                }
+                _ => {}
+            }
+        }
+    }
+    unsafe extern "C" fn on_obs_drop(ctx: *mut c_void) {
+        // SAFETY: test passes `&ObsCounters` owned on stack until client destroy.
+        let c = unsafe { &*ctx.cast::<ObsCounters>() };
+        c.dropped.fetch_add(1, Ordering::SeqCst);
+    }
+    let obs_state = Box::new(ObsCounters {
+        executes: AtomicUsize::new(0),
+        queries: AtomicUsize::new(0),
+        firsts: AtomicUsize::new(0),
+        dropped: AtomicUsize::new(0),
+    });
+    let obs_cb = SqlObserverCallbacks {
+        ctx: core::ptr::from_ref(&*obs_state).cast_mut().cast::<c_void>(),
+        on_completed: Some(on_obs_completed),
+        drop_ctx: Some(on_obs_drop),
+    };
+    assert_eq!(
+        unsafe { effect_sql_set_observer(client, &raw const obs_cb) },
+        SqlStatus::Ok.as_i32()
+    );
+    // Duplicate registration rejected deterministically.
+    assert_eq!(
+        unsafe { effect_sql_set_observer(client, &raw const obs_cb) },
+        SqlStatus::Consumed.as_i32()
+    );
+
+    // 1. Create table and insert with 6 parameters (> old 2-param direct ceiling, zero heap fallback).
+    let ddl = MojoSlice::from_bytes(
+        b"CREATE TABLE items (id INTEGER PRIMARY KEY, a TEXT, b TEXT, c TEXT, d TEXT, score REAL)",
+    );
+    let flag = WakeFlag::new();
+    let op = unsafe {
+        effect_sql_execute_start(
+            client,
+            core::ptr::null(),
+            &raw const ddl,
+            core::ptr::null(),
+            0,
+            Arc::as_ptr(&flag).cast_mut().cast::<c_void>(),
+            wake_flag_cb,
+            &raw mut st,
+        )
+    };
+    assert_eq!(st, SqlStatus::Ok.as_i32());
+    assert_eq!(await_async_op(op, &flag).status, SqlStatus::Ok.as_i32());
+
+    let ins = MojoSlice::from_bytes(
+        b"INSERT INTO items (id, a, b, c, d, score) VALUES (?, ?, ?, ?, ?, ?)",
+    );
+    let ins_params = [
+        SqlParam::int64(1),
+        SqlParam::text(b"alpha"),
+        SqlParam::text(b"beta"),
+        SqlParam::text(b"gamma"),
+        SqlParam::text(b"delta"),
+        SqlParam::float64(98.5),
+    ];
+    let flag2 = WakeFlag::new();
+    let op2 = unsafe {
+        effect_sql_execute_start(
+            client,
+            core::ptr::null(),
+            &raw const ins,
+            ins_params.as_ptr(),
+            ins_params.len(),
+            Arc::as_ptr(&flag2).cast_mut().cast::<c_void>(),
+            wake_flag_cb,
+            &raw mut st,
+        )
+    };
+    assert_eq!(st, SqlStatus::Ok.as_i32());
+    let out2 = await_async_op(op2, &flag2);
+    assert_eq!(out2.status, SqlStatus::Ok.as_i32());
+    assert_eq!(out2.u64_val, 1);
+
+    // 2. Native Turso MVCC `BEGIN CONCURRENT` on two disjoint sessions simultaneously!
+    let f_s1 = WakeFlag::new();
+    let s1_out = await_async_op(
+        unsafe {
+            effect_sql_session_open_start(
+                client,
+                Arc::as_ptr(&f_s1).cast_mut().cast::<c_void>(),
+                wake_flag_cb,
+                &raw mut st,
+            )
+        },
+        &f_s1,
+    );
+    assert_eq!(s1_out.status, SqlStatus::Ok.as_i32());
+    let s1 = s1_out.handle.cast::<effect_sql_bridge::ops::SqlSessionHandle>();
+
+    let f_s2 = WakeFlag::new();
+    let s2_out = await_async_op(
+        unsafe {
+            effect_sql_session_open_start(
+                client,
+                Arc::as_ptr(&f_s2).cast_mut().cast::<c_void>(),
+                wake_flag_cb,
+                &raw mut st,
+            )
+        },
+        &f_s2,
+    );
+    assert_eq!(s2_out.status, SqlStatus::Ok.as_i32());
+    let s2 = s2_out.handle.cast::<effect_sql_bridge::ops::SqlSessionHandle>();
+
+    let f_tx1 = WakeFlag::new();
+    let tx1_out = await_async_op(
+        unsafe {
+            effect_sql_tx_begin_with_mode_start(
+                s1,
+                SQL_TX_CONCURRENT,
+                Arc::as_ptr(&f_tx1).cast_mut().cast::<c_void>(),
+                wake_flag_cb,
+                &raw mut st,
+            )
+        },
+        &f_tx1,
+    );
+    assert_eq!(tx1_out.status, SqlStatus::Ok.as_i32());
+    let tx1 = tx1_out.handle.cast::<effect_sql_bridge::ops::SqlSessionHandle>();
+
+    let f_tx2 = WakeFlag::new();
+    let tx2_out = await_async_op(
+        unsafe {
+            effect_sql_tx_begin_with_mode_start(
+                s2,
+                SQL_TX_CONCURRENT,
+                Arc::as_ptr(&f_tx2).cast_mut().cast::<c_void>(),
+                wake_flag_cb,
+                &raw mut st,
+            )
+        },
+        &f_tx2,
+    );
+    assert_eq!(tx2_out.status, SqlStatus::Ok.as_i32());
+    let tx2 = tx2_out.handle.cast::<effect_sql_bridge::ops::SqlSessionHandle>();
+
+    let ins_row = MojoSlice::from_bytes(
+        b"INSERT INTO items (id, a, b, c, d, score) VALUES (?, 'x', 'y', 'z', 'w', ?)",
+    );
+    let p_t1 = [SqlParam::int64(2), SqlParam::float64(42.25)];
+    let p_t2 = [SqlParam::int64(3), SqlParam::float64(77.75)];
+    let f_w1 = WakeFlag::new();
+    assert_eq!(
+        await_async_op(
+            unsafe {
+                effect_sql_execute_start(
+                    client,
+                    tx1,
+                    &raw const ins_row,
+                    p_t1.as_ptr(),
+                    p_t1.len(),
+                    Arc::as_ptr(&f_w1).cast_mut().cast::<c_void>(),
+                    wake_flag_cb,
+                    &raw mut st,
+                )
+            },
+            &f_w1
+        )
+        .status,
+        SqlStatus::Ok.as_i32()
+    );
+    let f_w2 = WakeFlag::new();
+    assert_eq!(
+        await_async_op(
+            unsafe {
+                effect_sql_execute_start(
+                    client,
+                    tx2,
+                    &raw const ins_row,
+                    p_t2.as_ptr(),
+                    p_t2.len(),
+                    Arc::as_ptr(&f_w2).cast_mut().cast::<c_void>(),
+                    wake_flag_cb,
+                    &raw mut st,
+                )
+            },
+            &f_w2
+        )
+        .status,
+        SqlStatus::Ok.as_i32()
+    );
+
+    let f_c1 = WakeFlag::new();
+    assert_eq!(
+        await_async_op(
+            unsafe {
+                effect_sql_tx_commit_start(
+                    tx1,
+                    Arc::as_ptr(&f_c1).cast_mut().cast::<c_void>(),
+                    wake_flag_cb,
+                    &raw mut st,
+                )
+            },
+            &f_c1
+        )
+        .status,
+        SqlStatus::Ok.as_i32()
+    );
+    let f_c2 = WakeFlag::new();
+    assert_eq!(
+        await_async_op(
+            unsafe {
+                effect_sql_tx_commit_start(
+                    tx2,
+                    Arc::as_ptr(&f_c2).cast_mut().cast::<c_void>(),
+                    wake_flag_cb,
+                    &raw mut st,
+                )
+            },
+            &f_c2
+        )
+        .status,
+        SqlStatus::Ok.as_i32()
+    );
+    unsafe {
+        effect_sql_session_destroy(tx1);
+        effect_sql_session_destroy(tx2);
+    }
+    for sess in [s1, s2] {
+        let fc = WakeFlag::new();
+        assert_eq!(
+            await_async_op(
+                unsafe {
+                    effect_sql_session_close_start(
+                        sess,
+                        Arc::as_ptr(&fc).cast_mut().cast::<c_void>(),
+                        wake_flag_cb,
+                        &raw mut st,
+                    )
+                },
+                &fc
+            )
+            .status,
+            SqlStatus::Ok.as_i32()
+        );
+        unsafe { effect_sql_session_destroy(sess) };
+    }
+
+    // 3. `scalar_f64_start` + `first_row_start` (present & absent) + `cursor_row_column_index`.
+    let q_score = MojoSlice::from_bytes(b"SELECT score FROM items WHERE id = ?");
+    let p_id1 = [SqlParam::int64(1)];
+    let f_sf = WakeFlag::new();
+    let sf_out = await_async_op(
+        unsafe {
+            effect_sql_scalar_f64_start(
+                client,
+                core::ptr::null(),
+                &raw const q_score,
+                p_id1.as_ptr(),
+                p_id1.len(),
+                Arc::as_ptr(&f_sf).cast_mut().cast::<c_void>(),
+                wake_flag_cb,
+                &raw mut st,
+            )
+        },
+        &f_sf,
+    );
+    assert_eq!(sf_out.status, SqlStatus::Ok.as_i32());
+    assert_eq!(sf_out.f64_val, 98.5);
+
+    let f_first = WakeFlag::new();
+    let first_out = await_async_op(
+        unsafe {
+            effect_sql_first_row_start(
+                client,
+                core::ptr::null(),
+                &raw const q_score,
+                p_id1.as_ptr(),
+                p_id1.len(),
+                Arc::as_ptr(&f_first).cast_mut().cast::<c_void>(),
+                wake_flag_cb,
+                &raw mut st,
+            )
+        },
+        &f_first,
+    );
+    assert_eq!(first_out.status, SqlStatus::Ok.as_i32());
+    assert_eq!(first_out.bool_val, 1);
+    assert!(!first_out.handle.is_null());
+    unsafe { effect_sql_rows_destroy(first_out.handle.cast()) };
+
+    let p_missing = [SqlParam::int64(999)];
+    let f_miss = WakeFlag::new();
+    let miss_out = await_async_op(
+        unsafe {
+            effect_sql_first_row_start(
+                client,
+                core::ptr::null(),
+                &raw const q_score,
+                p_missing.as_ptr(),
+                p_missing.len(),
+                Arc::as_ptr(&f_miss).cast_mut().cast::<c_void>(),
+                wake_flag_cb,
+                &raw mut st,
+            )
+        },
+        &f_miss,
+    );
+    assert_eq!(miss_out.status, SqlStatus::Ok.as_i32());
+    assert_eq!(miss_out.bool_val, 0);
+    assert!(miss_out.handle.is_null());
+
+    // Cursor column_index lookup.
+    let q_cur = MojoSlice::from_bytes(b"SELECT id, a FROM items ORDER BY id");
+    let f_co = WakeFlag::new();
+    let co_out = await_async_op(
+        unsafe {
+            effect_sql_cursor_open_start(
+                client,
+                core::ptr::null(),
+                &raw const q_cur,
+                core::ptr::null(),
+                0,
+                Arc::as_ptr(&f_co).cast_mut().cast::<c_void>(),
+                wake_flag_cb,
+                &raw mut st,
+            )
+        },
+        &f_co,
+    );
+    assert_eq!(co_out.status, SqlStatus::Ok.as_i32());
+    let cur = co_out.handle.cast::<effect_sql_bridge::ops::SqlCursorHandle>();
+    let f_cn = WakeFlag::new();
+    assert_eq!(
+        await_async_op(
+            unsafe {
+                effect_sql_cursor_next_start(
+                    cur,
+                    Arc::as_ptr(&f_cn).cast_mut().cast::<c_void>(),
+                    wake_flag_cb,
+                    &raw mut st,
+                )
+            },
+            &f_cn
+        )
+        .bool_val,
+        1
+    );
+    let col_a = MojoSlice::from_bytes(b"a");
+    let mut col_idx: usize = 99;
+    assert_eq!(
+        unsafe { effect_sql_cursor_row_column_index(cur, &raw const col_a, &raw mut col_idx) },
+        SqlStatus::Ok.as_i32()
+    );
+    assert_eq!(col_idx, 1);
+    let f_cc = WakeFlag::new();
+    assert_eq!(
+        await_async_op(
+            unsafe {
+                effect_sql_cursor_close_start(
+                    cur,
+                    Arc::as_ptr(&f_cc).cast_mut().cast::<c_void>(),
+                    wake_flag_cb,
+                    &raw mut st,
+                )
+            },
+            &f_cc
+        )
+        .status,
+        SqlStatus::Ok.as_i32()
+    );
+    unsafe { effect_sql_cursor_destroy(cur) };
+
+    // 4. Row-returning `batch_results_start` with 10 statements (> old 8-stmt ceiling!).
+    let b_ins = MojoSlice::from_bytes(
+        b"INSERT INTO items (id, a, b, c, d, score) VALUES (?, 'm', 'n', 'o', 'p', 1.0)",
+    );
+    let b_sel = MojoSlice::from_bytes(b"SELECT id, a FROM items WHERE id = ? ORDER BY id");
+    let p_b: [SqlParam; 9] = [
+        SqlParam::int64(10),
+        SqlParam::int64(11),
+        SqlParam::int64(12),
+        SqlParam::int64(13),
+        SqlParam::int64(14),
+        SqlParam::int64(15),
+        SqlParam::int64(16),
+        SqlParam::int64(17),
+        SqlParam::int64(18),
+    ];
+    let p_sel = [SqlParam::int64(18)];
+    let batch_stmts: [SqlBatchStatement; 10] = [
+        SqlBatchStatement { sql: b_ins, params: &raw const p_b[0], param_count: 1 },
+        SqlBatchStatement { sql: b_ins, params: &raw const p_b[1], param_count: 1 },
+        SqlBatchStatement { sql: b_ins, params: &raw const p_b[2], param_count: 1 },
+        SqlBatchStatement { sql: b_ins, params: &raw const p_b[3], param_count: 1 },
+        SqlBatchStatement { sql: b_ins, params: &raw const p_b[4], param_count: 1 },
+        SqlBatchStatement { sql: b_ins, params: &raw const p_b[5], param_count: 1 },
+        SqlBatchStatement { sql: b_ins, params: &raw const p_b[6], param_count: 1 },
+        SqlBatchStatement { sql: b_ins, params: &raw const p_b[7], param_count: 1 },
+        SqlBatchStatement { sql: b_ins, params: &raw const p_b[8], param_count: 1 },
+        SqlBatchStatement { sql: b_sel, params: p_sel.as_ptr(), param_count: 1 },
+    ];
+    let f_br = WakeFlag::new();
+    let br_out = await_async_op(
+        unsafe {
+            effect_sql_batch_results_start(
+                client,
+                core::ptr::null(),
+                batch_stmts.as_ptr(),
+                batch_stmts.len(),
+                Arc::as_ptr(&f_br).cast_mut().cast::<c_void>(),
+                wake_flag_cb,
+                &raw mut st,
+            )
+        },
+        &f_br,
+    );
+    assert_eq!(br_out.status, SqlStatus::Ok.as_i32());
+    let br_handle = br_out.handle.cast::<effect_sql_bridge::ops::SqlBatchResultSet>();
+    let br_len = unsafe { effect_sql_batch_results_len(br_handle) };
+    assert!(br_len >= 10);
+    let mut found_row_18 = false;
+    for idx in 0..br_len {
+        let (mut s_idx, mut is_row, mut aff, mut lid) = (0usize, 0u8, 0u64, 0i64);
+        assert_eq!(
+            unsafe {
+                effect_sql_batch_results_item_info(
+                    br_handle,
+                    idx,
+                    &raw mut s_idx,
+                    &raw mut is_row,
+                    &raw mut aff,
+                    &raw mut lid,
+                )
+            },
+            SqlStatus::Ok.as_i32()
+        );
+        if is_row == 1 {
+            let mut id_val = 0i64;
+            let mut a_slice = MojoSlice::empty();
+            assert_eq!(
+                unsafe { effect_sql_batch_results_row_get_i64(br_handle, idx, 0, &raw mut id_val) },
+                SqlStatus::Ok.as_i32()
+            );
+            assert_eq!(
+                unsafe { effect_sql_batch_results_row_get_text(br_handle, idx, 1, &raw mut a_slice) },
+                SqlStatus::Ok.as_i32()
+            );
+            assert_eq!(id_val, 18);
+            assert_eq!(unsafe { a_slice.as_bytes() }, Some(b"m".as_slice()));
+            found_row_18 = true;
+        }
+    }
+    assert!(found_row_18);
+    unsafe { effect_sql_batch_results_destroy(br_handle) };
+
+    assert!(obs_state.executes.load(Ordering::SeqCst) >= 2);
+    assert_eq!(obs_state.queries.load(Ordering::SeqCst), 0);
+    assert!(obs_state.firsts.load(Ordering::SeqCst) >= 2);
+
+    unsafe {
+        effect_sql_client_close(client);
+        effect_sql_client_destroy(client);
+    }
+    assert_eq!(obs_state.dropped.load(Ordering::SeqCst), 1);
+    assert_eq!(sql_alloc.active_bytes.load(Ordering::SeqCst), 0);
+    drop(rt);
+    assert_eq!(rt_alloc.active_bytes.load(Ordering::SeqCst), 0);
+    let _ = std::fs::remove_file(&tmp_path);
+    let _ = std::fs::remove_file(tmp_path.with_extension("db-wal"));
+    let _ = std::fs::remove_file(tmp_path.with_extension("db-shm"));
+    Ok(())
+}
+
+#[test]
+fn migrator_plan_up_down_plan_interactive_recovery_no_tx_and_verifier() -> Result<(), String> {
+    let mut cap = test_capacities();
+    cap.max_connections = 4;
+    cap.sessions = 6;
+    cap.prepared_statements = 16;
+    let mut demand = SqlDemand::default();
+    assert_eq!(
+        unsafe { effect_sql_query_demand(&raw const cap, &raw mut demand) },
+        SqlStatus::Ok.as_i32()
+    );
+    let budget = budget_from_demand(&demand);
+    let (rt_alloc, rt) = make_standalone_tokio()?;
+    let sql_alloc = TrackedAllocatorState::new();
+    let vt = TrackedAllocatorState::vtable(&sql_alloc);
+    let opts = in_memory_options(true, false);
+
+    let mut st = -1;
+    let client = unsafe {
+        effect_sql_client_open(
+            &raw const vt,
+            &raw const rt.shared,
+            &raw const cap,
+            &raw const budget,
+            &raw const opts,
+            &raw mut st,
+        )
+    };
+    assert_eq!(st, SqlStatus::Ok.as_i32());
+
+    let entries = [
+        SqlMigrationEntry {
+            version: 1,
+            no_tx: 0,
+            pad: [0; 7],
+            name: MojoSlice::from_bytes(b"create_notes"),
+            up_sql: MojoSlice::from_bytes(
+                b"CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT NOT NULL)",
+            ),
+            down_sql: MojoSlice::from_bytes(b"DROP TABLE notes"),
+        },
+        SqlMigrationEntry {
+            version: 2,
+            no_tx: 0,
+            pad: [0; 7],
+            name: MojoSlice::from_bytes(b"add_tag"),
+            up_sql: MojoSlice::from_bytes(b"ALTER TABLE notes ADD COLUMN tag TEXT"),
+            down_sql: MojoSlice::from_bytes(b"ALTER TABLE notes DROP COLUMN tag"),
+        },
+    ];
+    let journal = MojoSlice::empty();
+    let mig = unsafe {
+        effect_sql_migrator_create_with_options(
+            client,
+            &raw const journal,
+            entries.as_ptr(),
+            entries.len(),
+            1,
+            &raw mut st,
+        )
+    };
+    assert_eq!(st, SqlStatus::Ok.as_i32());
+
+    // 1. `initialize` + `plan_up` -> [1, 2] -> `up` -> 2.
+    let f_init = WakeFlag::new();
+    assert_eq!(
+        await_async_op(
+            unsafe {
+                effect_sql_migrator_initialize_start(
+                    mig,
+                    Arc::as_ptr(&f_init).cast_mut().cast::<c_void>(),
+                    wake_flag_cb,
+                    &raw mut st,
+                )
+            },
+            &f_init
+        )
+        .status,
+        SqlStatus::Ok.as_i32()
+    );
+
+    let f_pu = WakeFlag::new();
+    let pu_out = await_async_op(
+        unsafe {
+            effect_sql_migrator_plan_up_start(
+                mig,
+                Arc::as_ptr(&f_pu).cast_mut().cast::<c_void>(),
+                wake_flag_cb,
+                &raw mut st,
+            )
+        },
+        &f_pu,
+    );
+    assert_eq!(pu_out.status, SqlStatus::Ok.as_i32());
+    let vlist = pu_out.handle.cast::<effect_sql_bridge::migrator::SqlVersionList>();
+    assert_eq!(unsafe { effect_sql_version_list_len(vlist) }, 2);
+    let mut v0 = 0i64;
+    let mut v1 = 0i64;
+    assert_eq!(
+        unsafe { effect_sql_version_list_get(vlist, 0, &raw mut v0) },
+        SqlStatus::Ok.as_i32()
+    );
+    assert_eq!(
+        unsafe { effect_sql_version_list_get(vlist, 1, &raw mut v1) },
+        SqlStatus::Ok.as_i32()
+    );
+    assert_eq!((v0, v1), (1, 2));
+    unsafe { effect_sql_version_list_destroy(vlist) };
+
+    let f_up = WakeFlag::new();
+    let up_out = await_async_op(
+        unsafe {
+            effect_sql_migrator_up_start(
+                mig,
+                Arc::as_ptr(&f_up).cast_mut().cast::<c_void>(),
+                wake_flag_cb,
+                &raw mut st,
+            )
+        },
+        &f_up,
+    );
+    assert_eq!(up_out.status, SqlStatus::Ok.as_i32());
+    assert_eq!(up_out.u64_val, 2);
+
+    // 2. Two-phase `plan_down` -> inspect version 2 -> consume linearly in `down_plan_start`
+    //    (verifies native Turso `ALTER TABLE ... DROP COLUMN` works without table rebuilds!).
+    let f_pd = WakeFlag::new();
+    let pd_out = await_async_op(
+        unsafe {
+            effect_sql_migrator_plan_down_start(
+                mig,
+                1,
+                Arc::as_ptr(&f_pd).cast_mut().cast::<c_void>(),
+                wake_flag_cb,
+                &raw mut st,
+            )
+        },
+        &f_pd,
+    );
+    assert_eq!(pd_out.status, SqlStatus::Ok.as_i32());
+    let plan = pd_out.handle.cast::<effect_sql_bridge::migrator::SqlDownPlanHandle>();
+    assert_eq!(unsafe { effect_sql_down_plan_len(plan) }, 1);
+    let mut dv = 0i64;
+    assert_eq!(
+        unsafe { effect_sql_down_plan_version_at(plan, 0, &raw mut dv) },
+        SqlStatus::Ok.as_i32()
+    );
+    assert_eq!(dv, 2);
+
+    let f_dp = WakeFlag::new();
+    let dp_out = await_async_op(
+        unsafe {
+            effect_sql_migrator_down_plan_start(
+                mig,
+                plan,
+                Arc::as_ptr(&f_dp).cast_mut().cast::<c_void>(),
+                wake_flag_cb,
+                &raw mut st,
+            )
+        },
+        &f_dp,
+    );
+    assert_eq!(dp_out.status, SqlStatus::Ok.as_i32());
+    assert_eq!(dp_out.u64_val, 1);
+
+    // Also verify discarding an unexecuted down plan reclaims its regional slot cleanly.
+    let f_pd2 = WakeFlag::new();
+    let pd2_out = await_async_op(
+        unsafe {
+            effect_sql_migrator_plan_down_start(
+                mig,
+                1,
+                Arc::as_ptr(&f_pd2).cast_mut().cast::<c_void>(),
+                wake_flag_cb,
+                &raw mut st,
+            )
+        },
+        &f_pd2,
+    );
+    assert_eq!(pd2_out.status, SqlStatus::Ok.as_i32());
+    let plan2 = pd2_out.handle.cast::<effect_sql_bridge::migrator::SqlDownPlanHandle>();
+    assert_eq!(unsafe { effect_sql_down_plan_len(plan2) }, 1);
+    unsafe { effect_sql_down_plan_destroy(plan2) };
+
+    // 3. Async `inspect_dirty_start` cleanly reports clean state (`present == 0`).
+    let f_id = WakeFlag::new();
+    let id_out = await_async_op(
+        unsafe {
+            effect_sql_migrator_inspect_dirty_start(
+                mig,
+                Arc::as_ptr(&f_id).cast_mut().cast::<c_void>(),
+                wake_flag_cb,
+                &raw mut st,
+            )
+        },
+        &f_id,
+    );
+    assert_eq!(id_out.status, SqlStatus::Ok.as_i32());
+    assert_eq!(id_out.bool_val, 0);
+    let dh = id_out.handle.cast::<effect_sql_bridge::migrator::SqlDirtyMigrationHandle>();
+    let mut dirty_info = SqlDirtyMigrationInfo::default();
+    assert_eq!(
+        unsafe { effect_sql_dirty_handle_read(dh, &raw mut dirty_info) },
+        SqlStatus::Ok.as_i32()
+    );
+    assert_eq!(dirty_info.present, 0);
+    unsafe { effect_sql_dirty_handle_destroy(dh) };
+
+    // 4. Mark migration 2 dirty (success = 0) using its exact SHA-384 checksum and resolve via
+    //    interactive locked-tx recovery!
+    use effect_sql::sqlx::SqlSafeStr;
+    let mig2_checksum = effect_sql::sqlx::migrate::Migration::new(
+        2,
+        std::borrow::Cow::Borrowed("add_tag"),
+        effect_sql::sqlx::migrate::MigrationType::ReversibleUp,
+        effect_sql::sqlx::AssertSqlSafe("ALTER TABLE notes ADD COLUMN tag TEXT").into_sql_str(),
+        false,
+    )
+    .checksum;
+    let mark_dirty = MojoSlice::from_bytes(
+        b"INSERT INTO _sqlx_migrations (version, description, installed_on, success, checksum, execution_time) VALUES (2, 'add_tag', CURRENT_TIMESTAMP, 0, ?, 0)",
+    );
+    let mark_dirty_params = [SqlParam {
+        kind: effect_sql_bridge::abi::SQL_PARAM_BLOB,
+        pad: [0; 7],
+        i64_val: 0,
+        f64_val: 0.0,
+        bytes: MojoSlice::from_bytes(mig2_checksum.as_ref()),
+    }];
+    assert_eq!(
+        unsafe {
+            effect_sql_execute_blocking(
+                client,
+                core::ptr::null(),
+                &raw const mark_dirty,
+                mark_dirty_params.as_ptr(),
+                mark_dirty_params.len(),
+                core::ptr::null_mut(),
+            )
+        },
+        SqlStatus::Ok.as_i32()
+    );
+    let f_rb = WakeFlag::new();
+    let rb_out = await_async_op(
+        unsafe {
+            effect_sql_migrator_recover_begin_start(
+                mig,
+                Arc::as_ptr(&f_rb).cast_mut().cast::<c_void>(),
+                wake_flag_cb,
+                &raw mut st,
+            )
+        },
+        &f_rb,
+    );
+    assert_eq!(rb_out.status, SqlStatus::Ok.as_i32());
+    let rec = rb_out.handle.cast::<effect_sql_bridge::migrator::SqlRecoverySessionHandle>();
+    let mut rec_dirty = SqlDirtyMigrationInfo::default();
+    assert_eq!(
+        unsafe { effect_sql_recovery_dirty_info(rec, &raw mut rec_dirty) },
+        SqlStatus::Ok.as_i32()
+    );
+    assert_eq!(rec_dirty.present, 1);
+    assert_eq!(rec_dirty.version, 2);
+    // Run async SQL query on the locked recovery transaction!
+    let q_cnt = MojoSlice::from_bytes(b"SELECT COUNT(*) FROM notes");
+    let f_rq = WakeFlag::new();
+    let rq_out = await_async_op(
+        unsafe {
+            effect_sql_recovery_scalar_i64_start(
+                rec,
+                &raw const q_cnt,
+                core::ptr::null(),
+                0,
+                Arc::as_ptr(&f_rq).cast_mut().cast::<c_void>(),
+                wake_flag_cb,
+                &raw mut st,
+            )
+        },
+        &f_rq,
+    );
+    assert_eq!(rq_out.status, SqlStatus::Ok.as_i32());
+    assert_eq!(rq_out.i64_val, 0);
+    // Settle recovery session linearly (consumes `rec`).
+    let f_rs = WakeFlag::new();
+    let rs_out = await_async_op(
+        unsafe {
+            effect_sql_recovery_settle_start(
+                rec,
+                SQL_RECOVERY_STEP_APPLIED,
+                Arc::as_ptr(&f_rs).cast_mut().cast::<c_void>(),
+                wake_flag_cb,
+                &raw mut st,
+            )
+        },
+        &f_rs,
+    );
+    assert_eq!(rs_out.status, SqlStatus::Ok.as_i32());
+
+    // 5. Runtime `effect_sql_verify_catalog_start` (positive + negative bad-column query).
+    let good_queries = [SqlVerificationQueryEntry {
+        name: MojoSlice::from_bytes(b"select_notes"),
+        sql: MojoSlice::from_bytes(b"SELECT id, body, tag FROM notes WHERE id = ?"),
+        expected_params: 1,
+    }];
+    let f_vg = WakeFlag::new();
+    let vg_out = await_async_op(
+        unsafe {
+            effect_sql_verify_catalog_start(
+                client,
+                &raw const journal,
+                entries.as_ptr(),
+                entries.len(),
+                good_queries.as_ptr(),
+                good_queries.len(),
+                1,
+                Arc::as_ptr(&f_vg).cast_mut().cast::<c_void>(),
+                wake_flag_cb,
+                &raw mut st,
+            )
+        },
+        &f_vg,
+    );
+    assert_eq!(vg_out.status, SqlStatus::Ok.as_i32());
+    let sum_h = vg_out.handle.cast::<SqlVerificationSummary>();
+    let mut summary = SqlVerificationSummary::default();
+    assert_eq!(
+        unsafe { effect_sql_verify_summary_read(sum_h, &raw mut summary) },
+        SqlStatus::Ok.as_i32()
+    );
+    assert_eq!(summary.migrations_applied, 2);
+    assert_eq!(summary.queries_verified, 1);
+    assert_eq!(summary.reversibility_verified, 1);
+    unsafe { effect_sql_verify_summary_destroy(sum_h) };
+
+    let bad_queries = [SqlVerificationQueryEntry {
+        name: MojoSlice::from_bytes(b"bad_col"),
+        sql: MojoSlice::from_bytes(b"SELECT nonexistent_col FROM notes"),
+        expected_params: 0,
+    }];
+    let f_vb = WakeFlag::new();
+    let vb_out = await_async_op(
+        unsafe {
+            effect_sql_verify_catalog_start(
+                client,
+                &raw const journal,
+                entries.as_ptr(),
+                entries.len(),
+                bad_queries.as_ptr(),
+                bad_queries.len(),
+                0,
+                Arc::as_ptr(&f_vb).cast_mut().cast::<c_void>(),
+                wake_flag_cb,
+                &raw mut st,
+            )
+        },
+        &f_vb,
+    );
+    assert_ne!(vb_out.status, SqlStatus::Ok.as_i32());
+
+    // Clean teardown verifies 0 leaked bytes across all partitions!
+    unsafe {
+        effect_sql_migrator_destroy(mig);
+        effect_sql_client_close(client);
+        effect_sql_client_destroy(client);
+    }
+    assert_eq!(sql_alloc.active_bytes.load(Ordering::SeqCst), 0);
     drop(rt);
     assert_eq!(rt_alloc.active_bytes.load(Ordering::SeqCst), 0);
     Ok(())

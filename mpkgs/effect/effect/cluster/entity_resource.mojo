@@ -43,7 +43,7 @@ struct EntityResourcePlan[
     var _factory: Optional[SharedErasedLease]
     var _invoke: Optional[
         def(
-            Pointer[UInt8, MutUntrackedOrigin],
+            Pointer[UInt8, MutUnsafeUntrackedOrigin],
             SharedScope[Self.E],
             ClusterOwner,
         ) thin -> Effect[Self.A, Self.E, Self.R]
@@ -87,7 +87,7 @@ struct EntityResourcePlan[
             Self.A, Self.E, Self.R
         ]
     ](
-        owner: Pointer[UInt8, MutUntrackedOrigin],
+        owner: Pointer[UInt8, MutUnsafeUntrackedOrigin],
         scope: SharedScope[Self.E],
         activation: ClusterOwner,
     ) -> Effect[Self.A, Self.E, Self.R]:
@@ -499,10 +499,10 @@ struct EntityResource[
     var _acquire: SharedErasedLease
     var _release: SharedErasedLease
     var _get: def(
-        Pointer[UInt8, MutUntrackedOrigin], ClusterOwner
+        Pointer[UInt8, MutUnsafeUntrackedOrigin], ClusterOwner
     ) thin -> Effect[Self.T, Self.E, Self.R]
     var _put: def(
-        Pointer[UInt8, MutUntrackedOrigin], var Self.T
+        Pointer[UInt8, MutUnsafeUntrackedOrigin], var Self.T
     ) thin -> Effect[NoneType, Self.E, Self.R]
     var _construction: EffectConstruction[Self.E, Self.R]
 
@@ -544,14 +544,14 @@ struct EntityResource[
     def _acquire_call[
         F: def(ClusterOwner) -> Effect[Self.T, Self.E, Self.R]
     ](
-        owner: Pointer[UInt8, MutUntrackedOrigin], activation: ClusterOwner
+        owner: Pointer[UInt8, MutUnsafeUntrackedOrigin], activation: ClusterOwner
     ) -> Effect[Self.T, Self.E, Self.R]:
         return owner.unsafe_bitcast[F]()[](activation)
 
     @staticmethod
     def _release_call[
         G: def(var Self.T) -> Effect[NoneType, Self.E, Self.R]
-    ](owner: Pointer[UInt8, MutUntrackedOrigin], var value: Self.T) -> Effect[
+    ](owner: Pointer[UInt8, MutUnsafeUntrackedOrigin], var value: Self.T) -> Effect[
         NoneType, Self.E, Self.R
     ]:
         return owner.unsafe_bitcast[G]()[](value^)

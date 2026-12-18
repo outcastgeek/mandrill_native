@@ -71,34 +71,55 @@ from .sink import (
 # ---------------------------------------------------------------------------
 
 
-def _emit_nonempty_attr[
-    Name: StaticString, o: MutOrigin
-](val: StringSpan, mut sink: HtmlSink[o]):
+def _emit_nonempty_attr_rt[
+    o: MutOrigin
+](name: StaticString, val: StringSpan, mut sink: HtmlSink[o]):
     if len(val.as_bytes()) > 0:
         sink.write_byte(UInt8(0x20))
-        sink.write_static[Name]()
-        sink.write_static['="']()
+        sink.write_bytes(name.as_bytes())
+        sink.write_bytes(StaticString('="').as_bytes())
         sink.write_escaped_attr(val)
         sink.write_byte(UInt8(ord('"')))
 
 
-def _emit_nonempty_url[
+@inline(.always)
+def _emit_nonempty_attr[
     Name: StaticString, o: MutOrigin
 ](val: StringSpan, mut sink: HtmlSink[o]):
+    _emit_nonempty_attr_rt(Name, val, sink)
+
+
+def _emit_nonempty_url_rt[
+    o: MutOrigin
+](name: StaticString, val: StringSpan, mut sink: HtmlSink[o]):
     if len(val.as_bytes()) > 0:
         sink.write_byte(UInt8(0x20))
-        sink.write_static[Name]()
-        sink.write_static['="']()
+        sink.write_bytes(name.as_bytes())
+        sink.write_bytes(StaticString('="').as_bytes())
         sink.write_sanitized_url(val)
         sink.write_byte(UInt8(ord('"')))
 
 
+@inline(.always)
+def _emit_nonempty_url[
+    Name: StaticString, o: MutOrigin
+](val: StringSpan, mut sink: HtmlSink[o]):
+    _emit_nonempty_url_rt(Name, val, sink)
+
+
+def _emit_bool_flag_rt[
+    o: MutOrigin
+](name: StaticString, enabled: Bool, mut sink: HtmlSink[o]):
+    if enabled:
+        sink.write_byte(UInt8(0x20))
+        sink.write_bytes(name.as_bytes())
+
+
+@inline(.always)
 def _emit_bool_flag[
     Name: StaticString, o: MutOrigin
 ](enabled: Bool, mut sink: HtmlSink[o]):
-    if enabled:
-        sink.write_byte(UInt8(0x20))
-        sink.write_static[Name]()
+    _emit_bool_flag_rt(Name, enabled, sink)
 
 
 struct _AttrPack[*As: AnyType](HtmlAttr, UnsafeAuditedCapture) where (
@@ -121,7 +142,6 @@ struct _AttrPack[*As: AnyType](HtmlAttr, UnsafeAuditedCapture) where (
         validate_attr_tuple[Tuple[*Self.As]]()
         self.attrs = attrs^
 
-    @inline(.always)
     def emit_direct[o: MutOrigin](self, mut sink: HtmlSink[o]):
         comptime n = len(Self.As)
         comptime if n == 0:
@@ -132,7 +152,6 @@ struct _AttrPack[*As: AnyType](HtmlAttr, UnsafeAuditedCapture) where (
                 if sink.has_error():
                     return
 
-    @inline(.always)
     def emit_class_parts[
         o: MutOrigin
     ](self, mut sink: HtmlSink[o], mut has_any: Bool):
@@ -145,7 +164,6 @@ struct _AttrPack[*As: AnyType](HtmlAttr, UnsafeAuditedCapture) where (
                 if sink.has_error():
                     return
 
-    @inline(.always)
     def emit_style_parts[
         o: MutOrigin
     ](
@@ -163,7 +181,6 @@ struct _AttrPack[*As: AnyType](HtmlAttr, UnsafeAuditedCapture) where (
                 if sink.has_error():
                     return
 
-    @inline(.always)
     def collect_event_suffixes[
         MaxEvents: Int
     ](self, mut names: _EventNameSet[MaxEvents]):
@@ -174,7 +191,6 @@ struct _AttrPack[*As: AnyType](HtmlAttr, UnsafeAuditedCapture) where (
             comptime if conforms_to(Self.As[i], HtmlAttr):
                 self.attrs[i].collect_event_suffixes(names)
 
-    @inline(.always)
     def emit_event_parts[
         o: MutOrigin
     ](
@@ -231,7 +247,6 @@ struct _GlobalAttrs[attr_o: ImmOrigin](
     var hidden: Bool
     var open_: Bool
 
-    @inline(.always)
     def __init__(
         out self,
         var fields: Array[StringSpan[Self.attr_o], _GA_FIELD_COUNT],
@@ -286,7 +301,6 @@ struct _GlobalAttrs[attr_o: ImmOrigin](
         if len(self.fields[_GA_CLS].as_bytes()) > 0:
             _emit_class_fragment(self.fields[_GA_CLS].as_bytes(), sink, has_any)
 
-    @inline(.always)
     def emit_style_parts[
         o: MutOrigin
     ](
@@ -306,7 +320,6 @@ struct _GlobalAttrs[attr_o: ImmOrigin](
     ](self, mut names: _EventNameSet[MaxEvents]):
         pass
 
-    @inline(.always)
     def emit_event_parts[
         o: MutOrigin
     ](
@@ -441,7 +454,6 @@ struct _AnchorAttrs[attr_o: ImmOrigin](
         self.fields = fields^
 
     @staticmethod
-    @inline(.always)
     def make[
         href_o: ImmOrigin,
         target_o: ImmOrigin,
@@ -492,7 +504,6 @@ struct _AnchorAttrs[attr_o: ImmOrigin](
     ](self, mut sink: HtmlSink[o], mut has_any: Bool):
         pass
 
-    @inline(.always)
     def emit_style_parts[
         o: MutOrigin
     ](
@@ -509,7 +520,6 @@ struct _AnchorAttrs[attr_o: ImmOrigin](
     ](self, mut names: _EventNameSet[MaxEvents]):
         pass
 
-    @inline(.always)
     def emit_event_parts[
         o: MutOrigin
     ](
@@ -530,7 +540,6 @@ struct _FormAttrs[attr_o: ImmOrigin](
     var fields: Array[StringSpan[Self.attr_o], 3]
     var novalidate: Bool
 
-    @inline(.always)
     def __init__(
         out self,
         var fields: Array[StringSpan[Self.attr_o], 3],
@@ -540,7 +549,6 @@ struct _FormAttrs[attr_o: ImmOrigin](
         self.novalidate = novalidate
 
     @staticmethod
-    @inline(.always)
     def make[
         action_o: ImmOrigin, method_o: ImmOrigin, enctype_o: ImmOrigin, //
     ](
@@ -580,7 +588,6 @@ struct _FormAttrs[attr_o: ImmOrigin](
     ](self, mut sink: HtmlSink[o], mut has_any: Bool):
         pass
 
-    @inline(.always)
     def emit_style_parts[
         o: MutOrigin
     ](
@@ -597,7 +604,6 @@ struct _FormAttrs[attr_o: ImmOrigin](
     ](self, mut names: _EventNameSet[MaxEvents]):
         pass
 
-    @inline(.always)
     def emit_event_parts[
         o: MutOrigin
     ](
@@ -626,7 +632,6 @@ struct _ButtonAttrs[attr_o: ImmOrigin](
         self.disabled = disabled
 
     @staticmethod
-    @inline(.always)
     def make[
         type_o: ImmOrigin, formaction_o: ImmOrigin, //
     ](
@@ -659,7 +664,6 @@ struct _ButtonAttrs[attr_o: ImmOrigin](
     ](self, mut sink: HtmlSink[o], mut has_any: Bool):
         pass
 
-    @inline(.always)
     def emit_style_parts[
         o: MutOrigin
     ](
@@ -676,7 +680,6 @@ struct _ButtonAttrs[attr_o: ImmOrigin](
     ](self, mut names: _EventNameSet[MaxEvents]):
         pass
 
-    @inline(.always)
     def emit_event_parts[
         o: MutOrigin
     ](
@@ -700,7 +703,6 @@ struct _InputAttrs[attr_o: ImmOrigin](
     var checked: Bool
     var readonly: Bool
 
-    @inline(.always)
     def __init__(
         out self,
         var fields: Array[StringSpan[Self.attr_o], 6],
@@ -716,7 +718,6 @@ struct _InputAttrs[attr_o: ImmOrigin](
         self.readonly = readonly
 
     @staticmethod
-    @inline(.always)
     def make[
         type_o: ImmOrigin,
         placeholder_o: ImmOrigin,
@@ -787,7 +788,6 @@ struct _InputAttrs[attr_o: ImmOrigin](
     ](self, mut sink: HtmlSink[o], mut has_any: Bool):
         pass
 
-    @inline(.always)
     def emit_style_parts[
         o: MutOrigin
     ](
@@ -804,7 +804,6 @@ struct _InputAttrs[attr_o: ImmOrigin](
     ](self, mut names: _EventNameSet[MaxEvents]):
         pass
 
-    @inline(.always)
     def emit_event_parts[
         o: MutOrigin
     ](
@@ -827,7 +826,6 @@ struct _TextAreaAttrs[attr_o: ImmOrigin](
     var disabled: Bool
     var readonly: Bool
 
-    @inline(.always)
     def __init__(
         out self,
         var fields: Array[StringSpan[Self.attr_o], 3],
@@ -841,7 +839,6 @@ struct _TextAreaAttrs[attr_o: ImmOrigin](
         self.readonly = readonly
 
     @staticmethod
-    @inline(.always)
     def make[
         rows_o: ImmOrigin, cols_o: ImmOrigin, placeholder_o: ImmOrigin, //
     ](
@@ -885,7 +882,6 @@ struct _TextAreaAttrs[attr_o: ImmOrigin](
     ](self, mut sink: HtmlSink[o], mut has_any: Bool):
         pass
 
-    @inline(.always)
     def emit_style_parts[
         o: MutOrigin
     ](
@@ -902,7 +898,6 @@ struct _TextAreaAttrs[attr_o: ImmOrigin](
     ](self, mut names: _EventNameSet[MaxEvents]):
         pass
 
-    @inline(.always)
     def emit_event_parts[
         o: MutOrigin
     ](
@@ -939,7 +934,6 @@ struct _LabelAttrs[for_o: ImmOrigin](
     ](self, mut sink: HtmlSink[o], mut has_any: Bool):
         pass
 
-    @inline(.always)
     def emit_style_parts[
         o: MutOrigin
     ](
@@ -956,7 +950,6 @@ struct _LabelAttrs[for_o: ImmOrigin](
     ](self, mut names: _EventNameSet[MaxEvents]):
         pass
 
-    @inline(.always)
     def emit_event_parts[
         o: MutOrigin
     ](
@@ -995,7 +988,6 @@ struct _SelectAttrs(
     ](self, mut sink: HtmlSink[o], mut has_any: Bool):
         pass
 
-    @inline(.always)
     def emit_style_parts[
         o: MutOrigin
     ](
@@ -1012,7 +1004,6 @@ struct _SelectAttrs(
     ](self, mut names: _EventNameSet[MaxEvents]):
         pass
 
-    @inline(.always)
     def emit_event_parts[
         o: MutOrigin
     ](
@@ -1049,7 +1040,6 @@ struct _OptionAttrs(
     ](self, mut sink: HtmlSink[o], mut has_any: Bool):
         pass
 
-    @inline(.always)
     def emit_style_parts[
         o: MutOrigin
     ](
@@ -1066,7 +1056,6 @@ struct _OptionAttrs(
     ](self, mut names: _EventNameSet[MaxEvents]):
         pass
 
-    @inline(.always)
     def emit_event_parts[
         o: MutOrigin
     ](
@@ -1091,7 +1080,6 @@ struct _LinkAttrs[attr_o: ImmOrigin](
         self.fields = fields^
 
     @staticmethod
-    @inline(.always)
     def make[
         rel_o: ImmOrigin,
         href_o: ImmOrigin,
@@ -1148,7 +1136,6 @@ struct _LinkAttrs[attr_o: ImmOrigin](
     ](self, mut sink: HtmlSink[o], mut has_any: Bool):
         pass
 
-    @inline(.always)
     def emit_style_parts[
         o: MutOrigin
     ](
@@ -1165,7 +1152,6 @@ struct _LinkAttrs[attr_o: ImmOrigin](
     ](self, mut names: _EventNameSet[MaxEvents]):
         pass
 
-    @inline(.always)
     def emit_event_parts[
         o: MutOrigin
     ](
@@ -1190,7 +1176,6 @@ struct _MetaAttrs[attr_o: ImmOrigin](
         self.fields = fields^
 
     @staticmethod
-    @inline(.always)
     def make[
         charset_o: ImmOrigin, content_o: ImmOrigin, property_o: ImmOrigin, //
     ](
@@ -1232,7 +1217,6 @@ struct _MetaAttrs[attr_o: ImmOrigin](
     ](self, mut sink: HtmlSink[o], mut has_any: Bool):
         pass
 
-    @inline(.always)
     def emit_style_parts[
         o: MutOrigin
     ](
@@ -1249,7 +1233,6 @@ struct _MetaAttrs[attr_o: ImmOrigin](
     ](self, mut names: _EventNameSet[MaxEvents]):
         pass
 
-    @inline(.always)
     def emit_event_parts[
         o: MutOrigin
     ](
@@ -1274,7 +1257,6 @@ struct _ImgAttrs[attr_o: ImmOrigin](
         self.fields = fields^
 
     @staticmethod
-    @inline(.always)
     def make[
         src_o: ImmOrigin,
         alt_o: ImmOrigin,
@@ -1331,7 +1313,6 @@ struct _ImgAttrs[attr_o: ImmOrigin](
     ](self, mut sink: HtmlSink[o], mut has_any: Bool):
         pass
 
-    @inline(.always)
     def emit_style_parts[
         o: MutOrigin
     ](
@@ -1348,7 +1329,6 @@ struct _ImgAttrs[attr_o: ImmOrigin](
     ](self, mut names: _EventNameSet[MaxEvents]):
         pass
 
-    @inline(.always)
     def emit_event_parts[
         o: MutOrigin
     ](
@@ -1385,7 +1365,6 @@ struct _TimeAttrs[datetime_o: ImmOrigin](
     ](self, mut sink: HtmlSink[o], mut has_any: Bool):
         pass
 
-    @inline(.always)
     def emit_style_parts[
         o: MutOrigin
     ](
@@ -1402,7 +1381,6 @@ struct _TimeAttrs[datetime_o: ImmOrigin](
     ](self, mut names: _EventNameSet[MaxEvents]):
         pass
 
-    @inline(.always)
     def emit_event_parts[
         o: MutOrigin
     ](
@@ -1441,7 +1419,6 @@ struct _ShadowRootFlags(
     ](self, mut sink: HtmlSink[o], mut has_any: Bool):
         pass
 
-    @inline(.always)
     def emit_style_parts[
         o: MutOrigin
     ](
@@ -1458,7 +1435,6 @@ struct _ShadowRootFlags(
     ](self, mut names: _EventNameSet[MaxEvents]):
         pass
 
-    @inline(.always)
     def emit_event_parts[
         o: MutOrigin
     ](
@@ -1493,7 +1469,6 @@ struct BoundElemNode[
         require_owned_capture[Self.Attrs]()
         require_owned_capture[Self.Children]()
 
-    @inline(.always)
     def __init__(out self, var attrs: Self.Attrs, var children: Self.Children):
         comptime assert is_valid_html_tag(
             Self.TagName
@@ -1509,7 +1484,6 @@ struct BoundElemNode[
         self.attrs = attrs^
         self.children = children^
 
-    @inline(.always)
     def emit_node[origin: MutOrigin](self, mut sink: HtmlSink[origin]):
         sink.write_byte(UInt8(ord("<")))
         sink.write_static[Self.TagName]()
@@ -1544,7 +1518,6 @@ struct BoundElem[
         require_owned_capture[Self.Attrs]()
         audit_child_tuple[Tuple[*Self.Cs]]()
 
-    @inline(.always)
     def __init__(
         out self,
         var attrs: Self.Attrs,
@@ -1565,7 +1538,6 @@ struct BoundElem[
         self.attrs = attrs^
         self.children = children^
 
-    @inline(.always)
     def emit_node[origin: MutOrigin](self, mut sink: HtmlSink[origin]):
         sink.write_byte(UInt8(ord("<")))
         sink.write_static[Self.TagName]()
@@ -1595,7 +1567,6 @@ struct BoundVoidElem[
     def audit_capture():
         require_owned_capture[Self.Attrs]()
 
-    @inline(.always)
     def __init__(out self, var attrs: Self.Attrs):
         comptime assert is_valid_html_tag(
             Self.TagName
@@ -1605,7 +1576,6 @@ struct BoundVoidElem[
         ), "BoundVoidElem requires an HTML5 void tag"
         self.attrs = attrs^
 
-    @inline(.always)
     def emit_node[origin: MutOrigin](self, mut sink: HtmlSink[origin]):
         sink.write_byte(UInt8(ord("<")))
         sink.write_static[Self.TagName]()
@@ -1633,7 +1603,6 @@ struct BoundTextArea[
             Self == BoundTextArea[Self.Attrs, ImmStaticOrigin]
         ), "BoundTextArea stored in an Effect capture must have ImmStaticOrigin"
 
-    @inline(.always)
     def __init__(
         out self,
         var attrs: Self.Attrs,
@@ -1642,7 +1611,6 @@ struct BoundTextArea[
         self.attrs = attrs^
         self.value = value
 
-    @inline(.always)
     def emit_node[origin: MutOrigin](self, mut sink: HtmlSink[origin]):
         sink.write_static["<textarea"]()
         emit_html_attr(self.attrs, sink)
@@ -1669,7 +1637,6 @@ struct OpenTag[
     def audit_capture():
         require_owned_capture[Self.Attrs]()
 
-    @inline(.always)
     def __init__(out self, var attrs: Self.Attrs):
         comptime assert is_valid_html_tag(
             Self.TagName
@@ -1684,7 +1651,6 @@ struct OpenTag[
         )
         self.attrs = attrs^
 
-    @inline(.always)
     def emit_open[origin: MutOrigin](self, mut sink: HtmlSink[origin]):
         sink.write_byte(UInt8(ord("<")))
         sink.write_static[Self.TagName]()
@@ -1706,7 +1672,6 @@ struct OpenTag[
             return
         self.emit_close(sink)
 
-    @inline(.always)
     def __getitem__[
         C0: Movable & Deinitable
     ](deinit self, var c0: C0) -> BoundElemNode[
@@ -1716,7 +1681,6 @@ struct OpenTag[
             self.attrs^, _Children1[C0](c0^)
         )
 
-    @inline(.always)
     def __getitem__[
         C0: Movable & Deinitable, C1: Movable & Deinitable
     ](deinit self, var c0: C0, var c1: C1) -> BoundElemNode[
@@ -1726,7 +1690,6 @@ struct OpenTag[
             self.attrs^, _Children2[C0, C1](c0^, c1^)
         )
 
-    @inline(.always)
     def __getitem__[
         C0: Movable & Deinitable,
         C1: Movable & Deinitable,
@@ -1738,7 +1701,6 @@ struct OpenTag[
             self.attrs^, _Children3[C0, C1, C2](c0^, c1^, c2^)
         )
 
-    @inline(.always)
     def __getitem__[
         C0: Movable & Deinitable,
         C1: Movable & Deinitable,
@@ -1751,7 +1713,6 @@ struct OpenTag[
             Self.TagName, Self.Attrs, _Children4[C0, C1, C2, C3]
         ](self.attrs^, _Children4[C0, C1, C2, C3](c0^, c1^, c2^, c3^))
 
-    @inline(.always)
     def __getitem__[
         C0: Movable & Deinitable,
         C1: Movable & Deinitable,
@@ -1767,7 +1728,6 @@ struct OpenTag[
             Self.TagName, Self.Attrs, _Children5[C0, C1, C2, C3, C4]
         ](self.attrs^, _Children5[C0, C1, C2, C3, C4](c0^, c1^, c2^, c3^, c4^))
 
-    @inline(.always)
     def __getitem__[
         C0: Movable & Deinitable,
         C1: Movable & Deinitable,
@@ -1793,7 +1753,6 @@ struct OpenTag[
             _Children6[C0, C1, C2, C3, C4, C5](c0^, c1^, c2^, c3^, c4^, c5^),
         )
 
-    @inline(.always)
     def __getitem__[
         C0: Movable & Deinitable,
         C1: Movable & Deinitable,
@@ -1823,7 +1782,6 @@ struct OpenTag[
             ),
         )
 
-    @inline(.always)
     def __getitem__[
         C0: Movable & Deinitable,
         C1: Movable & Deinitable,
@@ -1855,7 +1813,6 @@ struct OpenTag[
             ),
         )
 
-    @inline(.always)
     def __getitem__[
         C0: Movable & Deinitable,
         C1: Movable & Deinitable,
@@ -1891,7 +1848,6 @@ struct OpenTag[
             ),
         )
 
-    @inline(.always)
     def __getitem__[
         C0: Movable & Deinitable,
         C1: Movable & Deinitable,
@@ -1931,7 +1887,6 @@ struct OpenTag[
             ),
         )
 
-    @inline(.always)
     def __getitem__[
         C0: Movable & Deinitable,
         C1: Movable & Deinitable,
@@ -1973,7 +1928,6 @@ struct OpenTag[
             ),
         )
 
-    @inline(.always)
     def __getitem__[
         C0: Movable & Deinitable,
         C1: Movable & Deinitable,
@@ -2017,7 +1971,6 @@ struct OpenTag[
             ),
         )
 
-    @inline(.always)
     def __getitem__[
         *Cs: AnyType
     ](deinit self, var *children: *Cs) -> BoundElem[
@@ -2060,7 +2013,6 @@ struct Tag[TagName: StaticString](
         sink.write_static[Self.TagName]()
         sink.write_byte(UInt8(ord(">")))
 
-    @inline(.always)
     def __getitem__[
         C0: Movable & Deinitable
     ](self, var c0: C0) -> BoundElemNode[
@@ -2070,7 +2022,6 @@ struct Tag[TagName: StaticString](
             _NoAttrs(), _Children1[C0](c0^)
         )
 
-    @inline(.always)
     def __getitem__[
         C0: Movable & Deinitable, C1: Movable & Deinitable
     ](self, var c0: C0, var c1: C1) -> BoundElemNode[
@@ -2080,7 +2031,6 @@ struct Tag[TagName: StaticString](
             _NoAttrs(), _Children2[C0, C1](c0^, c1^)
         )
 
-    @inline(.always)
     def __getitem__[
         C0: Movable & Deinitable,
         C1: Movable & Deinitable,
@@ -2092,7 +2042,6 @@ struct Tag[TagName: StaticString](
             _NoAttrs(), _Children3[C0, C1, C2](c0^, c1^, c2^)
         )
 
-    @inline(.always)
     def __getitem__[
         C0: Movable & Deinitable,
         C1: Movable & Deinitable,
@@ -2105,7 +2054,6 @@ struct Tag[TagName: StaticString](
             Self.TagName, _NoAttrs, _Children4[C0, C1, C2, C3]
         ](_NoAttrs(), _Children4[C0, C1, C2, C3](c0^, c1^, c2^, c3^))
 
-    @inline(.always)
     def __getitem__[
         C0: Movable & Deinitable,
         C1: Movable & Deinitable,
@@ -2119,7 +2067,6 @@ struct Tag[TagName: StaticString](
             Self.TagName, _NoAttrs, _Children5[C0, C1, C2, C3, C4]
         ](_NoAttrs(), _Children5[C0, C1, C2, C3, C4](c0^, c1^, c2^, c3^, c4^))
 
-    @inline(.always)
     def __getitem__[
         C0: Movable & Deinitable,
         C1: Movable & Deinitable,
@@ -2145,7 +2092,6 @@ struct Tag[TagName: StaticString](
             _Children6[C0, C1, C2, C3, C4, C5](c0^, c1^, c2^, c3^, c4^, c5^),
         )
 
-    @inline(.always)
     def __getitem__[
         C0: Movable & Deinitable,
         C1: Movable & Deinitable,
@@ -2175,7 +2121,6 @@ struct Tag[TagName: StaticString](
             ),
         )
 
-    @inline(.always)
     def __getitem__[
         C0: Movable & Deinitable,
         C1: Movable & Deinitable,
@@ -2207,7 +2152,6 @@ struct Tag[TagName: StaticString](
             ),
         )
 
-    @inline(.always)
     def __getitem__[
         C0: Movable & Deinitable,
         C1: Movable & Deinitable,
@@ -2243,7 +2187,6 @@ struct Tag[TagName: StaticString](
             ),
         )
 
-    @inline(.always)
     def __getitem__[
         C0: Movable & Deinitable,
         C1: Movable & Deinitable,
@@ -2283,7 +2226,6 @@ struct Tag[TagName: StaticString](
             ),
         )
 
-    @inline(.always)
     def __getitem__[
         C0: Movable & Deinitable,
         C1: Movable & Deinitable,
@@ -2325,7 +2267,6 @@ struct Tag[TagName: StaticString](
             ),
         )
 
-    @inline(.always)
     def __getitem__[
         C0: Movable & Deinitable,
         C1: Movable & Deinitable,
@@ -2369,7 +2310,6 @@ struct Tag[TagName: StaticString](
             ),
         )
 
-    @inline(.always)
     def __getitem__[
         *Cs: AnyType
     ](self, var *children: *Cs) -> BoundElem[
@@ -2381,7 +2321,6 @@ struct Tag[TagName: StaticString](
             _NoAttrs(), Tuple[*Cs](*children^)
         )
 
-    @inline(.always)
     def __call__[
         id_o: ImmOrigin = ImmStaticOrigin,
         cls_o: ImmOrigin = ImmStaticOrigin,
@@ -2499,7 +2438,6 @@ struct Tag[TagName: StaticString](
         )
         return OpenTag[Self.TagName, _GlobalAttrs[UG]](g^)
 
-    @inline(.always)
     def __call__[
         A0: HtmlAttr,
         id_o: ImmOrigin = ImmStaticOrigin,
@@ -2624,7 +2562,6 @@ struct Tag[TagName: StaticString](
             AttrMerge[_GlobalAttrs[UG], A0](g^, a0^)
         )
 
-    @inline(.always)
     def __call__[
         A0: HtmlAttr,
         A1: HtmlAttr,
@@ -2755,7 +2692,6 @@ struct Tag[TagName: StaticString](
             )
         )
 
-    @inline(.always)
     def __call__[
         A0: HtmlAttr,
         A1: HtmlAttr,
@@ -2932,7 +2868,6 @@ struct VoidTag[TagName: StaticString](
         sink.write_static[Self.TagName]()
         sink.write_byte(UInt8(ord(">")))
 
-    @inline(.always)
     def __call__[
         id_o: ImmOrigin = ImmStaticOrigin,
         cls_o: ImmOrigin = ImmStaticOrigin,
@@ -3050,7 +2985,6 @@ struct VoidTag[TagName: StaticString](
         )
         return BoundVoidElem[Self.TagName, _GlobalAttrs[UG]](g^)
 
-    @inline(.always)
     def __call__[
         A0: HtmlAttr,
         id_o: ImmOrigin = ImmStaticOrigin,
@@ -3175,7 +3109,6 @@ struct VoidTag[TagName: StaticString](
             AttrMerge[_GlobalAttrs[UG], A0](g^, a0^)
         )
 
-    @inline(.always)
     def __call__[
         A0: HtmlAttr,
         A1: HtmlAttr,
@@ -3306,7 +3239,6 @@ struct VoidTag[TagName: StaticString](
             )
         )
 
-    @inline(.always)
     def __call__[
         A0: HtmlAttr,
         A1: HtmlAttr,
@@ -3478,7 +3410,6 @@ struct AnchorTag(Copyable, ImplicitlyCopyable, Movable, OpenableTag):
     def emit_close[origin: MutOrigin](self, mut sink: HtmlSink[origin]):
         sink.write_static["</a>"]()
 
-    @inline(.always)
     def __getitem__[
         C0: Movable & Deinitable
     ](self, var c0: C0) -> BoundElemNode["a", _NoAttrs, _Children1[C0]]:
@@ -3486,7 +3417,6 @@ struct AnchorTag(Copyable, ImplicitlyCopyable, Movable, OpenableTag):
             _NoAttrs(), _Children1[C0](c0^)
         )
 
-    @inline(.always)
     def __getitem__[
         C0: Movable & Deinitable, C1: Movable & Deinitable
     ](self, var c0: C0, var c1: C1) -> BoundElemNode[
@@ -3496,7 +3426,6 @@ struct AnchorTag(Copyable, ImplicitlyCopyable, Movable, OpenableTag):
             _NoAttrs(), _Children2[C0, C1](c0^, c1^)
         )
 
-    @inline(.always)
     def __getitem__[
         C0: Movable & Deinitable,
         C1: Movable & Deinitable,
@@ -3508,7 +3437,6 @@ struct AnchorTag(Copyable, ImplicitlyCopyable, Movable, OpenableTag):
             _NoAttrs(), _Children3[C0, C1, C2](c0^, c1^, c2^)
         )
 
-    @inline(.always)
     def __getitem__[
         C0: Movable & Deinitable,
         C1: Movable & Deinitable,
@@ -3521,7 +3449,6 @@ struct AnchorTag(Copyable, ImplicitlyCopyable, Movable, OpenableTag):
             _NoAttrs(), _Children4[C0, C1, C2, C3](c0^, c1^, c2^, c3^)
         )
 
-    @inline(.always)
     def __getitem__[
         C0: Movable & Deinitable,
         C1: Movable & Deinitable,
@@ -3535,7 +3462,6 @@ struct AnchorTag(Copyable, ImplicitlyCopyable, Movable, OpenableTag):
             _NoAttrs(), _Children5[C0, C1, C2, C3, C4](c0^, c1^, c2^, c3^, c4^)
         )
 
-    @inline(.always)
     def __getitem__[
         C0: Movable & Deinitable,
         C1: Movable & Deinitable,
@@ -3557,7 +3483,6 @@ struct AnchorTag(Copyable, ImplicitlyCopyable, Movable, OpenableTag):
             _Children6[C0, C1, C2, C3, C4, C5](c0^, c1^, c2^, c3^, c4^, c5^),
         )
 
-    @inline(.always)
     def __getitem__[
         C0: Movable & Deinitable,
         C1: Movable & Deinitable,
@@ -3585,7 +3510,6 @@ struct AnchorTag(Copyable, ImplicitlyCopyable, Movable, OpenableTag):
             ),
         )
 
-    @inline(.always)
     def __getitem__[
         C0: Movable & Deinitable,
         C1: Movable & Deinitable,
@@ -3617,7 +3541,6 @@ struct AnchorTag(Copyable, ImplicitlyCopyable, Movable, OpenableTag):
             ),
         )
 
-    @inline(.always)
     def __getitem__[
         C0: Movable & Deinitable,
         C1: Movable & Deinitable,
@@ -3651,7 +3574,6 @@ struct AnchorTag(Copyable, ImplicitlyCopyable, Movable, OpenableTag):
             ),
         )
 
-    @inline(.always)
     def __getitem__[
         C0: Movable & Deinitable,
         C1: Movable & Deinitable,
@@ -3687,7 +3609,6 @@ struct AnchorTag(Copyable, ImplicitlyCopyable, Movable, OpenableTag):
             ),
         )
 
-    @inline(.always)
     def __getitem__[
         C0: Movable & Deinitable,
         C1: Movable & Deinitable,
@@ -3727,7 +3648,6 @@ struct AnchorTag(Copyable, ImplicitlyCopyable, Movable, OpenableTag):
             ),
         )
 
-    @inline(.always)
     def __getitem__[
         C0: Movable & Deinitable,
         C1: Movable & Deinitable,
@@ -3771,7 +3691,6 @@ struct AnchorTag(Copyable, ImplicitlyCopyable, Movable, OpenableTag):
             ),
         )
 
-    @inline(.always)
     def __getitem__[
         *Cs: AnyType
     ](self, var *children: *Cs) -> BoundElem["a", _NoAttrs, *Cs] where (
@@ -3779,7 +3698,6 @@ struct AnchorTag(Copyable, ImplicitlyCopyable, Movable, OpenableTag):
     ):
         return BoundElem["a", _NoAttrs, *Cs](_NoAttrs(), Tuple[*Cs](*children^))
 
-    @inline(.always)
     def __call__[
         href_o: ImmOrigin = ImmStaticOrigin,
         target_o: ImmOrigin = ImmStaticOrigin,
@@ -3922,7 +3840,6 @@ struct AnchorTag(Copyable, ImplicitlyCopyable, Movable, OpenableTag):
             AttrMerge[_GlobalAttrs[UG], _AnchorAttrs[US]](g^, sp^)
         )
 
-    @inline(.always)
     def __call__[
         A0: HtmlAttr,
         href_o: ImmOrigin = ImmStaticOrigin,
@@ -4074,7 +3991,6 @@ struct AnchorTag(Copyable, ImplicitlyCopyable, Movable, OpenableTag):
             )
         )
 
-    @inline(.always)
     def __call__[
         A0: HtmlAttr,
         A1: HtmlAttr,
@@ -4234,7 +4150,6 @@ struct AnchorTag(Copyable, ImplicitlyCopyable, Movable, OpenableTag):
             )
         )
 
-    @inline(.always)
     def __call__[
         A0: HtmlAttr,
         A1: HtmlAttr,
@@ -4434,7 +4349,6 @@ struct FormTag(Copyable, ImplicitlyCopyable, Movable, OpenableTag):
     def emit_close[origin: MutOrigin](self, mut sink: HtmlSink[origin]):
         sink.write_static["</form>"]()
 
-    @inline(.always)
     def __getitem__[
         C0: Movable & Deinitable
     ](self, var c0: C0) -> BoundElemNode["form", _NoAttrs, _Children1[C0]]:
@@ -4442,7 +4356,6 @@ struct FormTag(Copyable, ImplicitlyCopyable, Movable, OpenableTag):
             _NoAttrs(), _Children1[C0](c0^)
         )
 
-    @inline(.always)
     def __getitem__[
         C0: Movable & Deinitable, C1: Movable & Deinitable
     ](self, var c0: C0, var c1: C1) -> BoundElemNode[
@@ -4452,7 +4365,6 @@ struct FormTag(Copyable, ImplicitlyCopyable, Movable, OpenableTag):
             _NoAttrs(), _Children2[C0, C1](c0^, c1^)
         )
 
-    @inline(.always)
     def __getitem__[
         C0: Movable & Deinitable,
         C1: Movable & Deinitable,
@@ -4464,7 +4376,6 @@ struct FormTag(Copyable, ImplicitlyCopyable, Movable, OpenableTag):
             _NoAttrs(), _Children3[C0, C1, C2](c0^, c1^, c2^)
         )
 
-    @inline(.always)
     def __getitem__[
         C0: Movable & Deinitable,
         C1: Movable & Deinitable,
@@ -4477,7 +4388,6 @@ struct FormTag(Copyable, ImplicitlyCopyable, Movable, OpenableTag):
             _NoAttrs(), _Children4[C0, C1, C2, C3](c0^, c1^, c2^, c3^)
         )
 
-    @inline(.always)
     def __getitem__[
         C0: Movable & Deinitable,
         C1: Movable & Deinitable,
@@ -4491,7 +4401,6 @@ struct FormTag(Copyable, ImplicitlyCopyable, Movable, OpenableTag):
             _NoAttrs(), _Children5[C0, C1, C2, C3, C4](c0^, c1^, c2^, c3^, c4^)
         )
 
-    @inline(.always)
     def __getitem__[
         C0: Movable & Deinitable,
         C1: Movable & Deinitable,
@@ -4515,7 +4424,6 @@ struct FormTag(Copyable, ImplicitlyCopyable, Movable, OpenableTag):
             _Children6[C0, C1, C2, C3, C4, C5](c0^, c1^, c2^, c3^, c4^, c5^),
         )
 
-    @inline(.always)
     def __getitem__[
         C0: Movable & Deinitable,
         C1: Movable & Deinitable,
@@ -4545,7 +4453,6 @@ struct FormTag(Copyable, ImplicitlyCopyable, Movable, OpenableTag):
             ),
         )
 
-    @inline(.always)
     def __getitem__[
         C0: Movable & Deinitable,
         C1: Movable & Deinitable,
@@ -4577,7 +4484,6 @@ struct FormTag(Copyable, ImplicitlyCopyable, Movable, OpenableTag):
             ),
         )
 
-    @inline(.always)
     def __getitem__[
         C0: Movable & Deinitable,
         C1: Movable & Deinitable,
@@ -4611,7 +4517,6 @@ struct FormTag(Copyable, ImplicitlyCopyable, Movable, OpenableTag):
             ),
         )
 
-    @inline(.always)
     def __getitem__[
         C0: Movable & Deinitable,
         C1: Movable & Deinitable,
@@ -4649,7 +4554,6 @@ struct FormTag(Copyable, ImplicitlyCopyable, Movable, OpenableTag):
             ),
         )
 
-    @inline(.always)
     def __getitem__[
         C0: Movable & Deinitable,
         C1: Movable & Deinitable,
@@ -4691,7 +4595,6 @@ struct FormTag(Copyable, ImplicitlyCopyable, Movable, OpenableTag):
             ),
         )
 
-    @inline(.always)
     def __getitem__[
         C0: Movable & Deinitable,
         C1: Movable & Deinitable,
@@ -4735,7 +4638,6 @@ struct FormTag(Copyable, ImplicitlyCopyable, Movable, OpenableTag):
             ),
         )
 
-    @inline(.always)
     def __getitem__[
         *Cs: AnyType
     ](self, var *children: *Cs) -> BoundElem["form", _NoAttrs, *Cs] where (
@@ -4745,7 +4647,6 @@ struct FormTag(Copyable, ImplicitlyCopyable, Movable, OpenableTag):
             _NoAttrs(), Tuple[*Cs](*children^)
         )
 
-    @inline(.always)
     def __call__[
         action_o: ImmOrigin = ImmStaticOrigin,
         method_o: ImmOrigin = ImmStaticOrigin,
@@ -4883,7 +4784,6 @@ struct FormTag(Copyable, ImplicitlyCopyable, Movable, OpenableTag):
             AttrMerge[_GlobalAttrs[UG], _FormAttrs[US]](g^, sp^)
         )
 
-    @inline(.always)
     def __call__[
         A0: HtmlAttr,
         action_o: ImmOrigin = ImmStaticOrigin,
@@ -5030,7 +4930,6 @@ struct FormTag(Copyable, ImplicitlyCopyable, Movable, OpenableTag):
             )
         )
 
-    @inline(.always)
     def __call__[
         A0: HtmlAttr,
         A1: HtmlAttr,
@@ -5185,7 +5084,6 @@ struct FormTag(Copyable, ImplicitlyCopyable, Movable, OpenableTag):
             )
         )
 
-    @inline(.always)
     def __call__[
         A0: HtmlAttr,
         A1: HtmlAttr,
@@ -5380,7 +5278,6 @@ struct ButtonTag(Copyable, ImplicitlyCopyable, Movable, OpenableTag):
     def emit_close[origin: MutOrigin](self, mut sink: HtmlSink[origin]):
         sink.write_static["</button>"]()
 
-    @inline(.always)
     def __getitem__[
         C0: Movable & Deinitable
     ](self, var c0: C0) -> BoundElemNode["button", _NoAttrs, _Children1[C0]]:
@@ -5388,7 +5285,6 @@ struct ButtonTag(Copyable, ImplicitlyCopyable, Movable, OpenableTag):
             _NoAttrs(), _Children1[C0](c0^)
         )
 
-    @inline(.always)
     def __getitem__[
         C0: Movable & Deinitable, C1: Movable & Deinitable
     ](self, var c0: C0, var c1: C1) -> BoundElemNode[
@@ -5398,7 +5294,6 @@ struct ButtonTag(Copyable, ImplicitlyCopyable, Movable, OpenableTag):
             _NoAttrs(), _Children2[C0, C1](c0^, c1^)
         )
 
-    @inline(.always)
     def __getitem__[
         C0: Movable & Deinitable,
         C1: Movable & Deinitable,
@@ -5410,7 +5305,6 @@ struct ButtonTag(Copyable, ImplicitlyCopyable, Movable, OpenableTag):
             _NoAttrs(), _Children3[C0, C1, C2](c0^, c1^, c2^)
         )
 
-    @inline(.always)
     def __getitem__[
         C0: Movable & Deinitable,
         C1: Movable & Deinitable,
@@ -5423,7 +5317,6 @@ struct ButtonTag(Copyable, ImplicitlyCopyable, Movable, OpenableTag):
             _NoAttrs(), _Children4[C0, C1, C2, C3](c0^, c1^, c2^, c3^)
         )
 
-    @inline(.always)
     def __getitem__[
         C0: Movable & Deinitable,
         C1: Movable & Deinitable,
@@ -5437,7 +5330,6 @@ struct ButtonTag(Copyable, ImplicitlyCopyable, Movable, OpenableTag):
             "button", _NoAttrs, _Children5[C0, C1, C2, C3, C4]
         ](_NoAttrs(), _Children5[C0, C1, C2, C3, C4](c0^, c1^, c2^, c3^, c4^))
 
-    @inline(.always)
     def __getitem__[
         C0: Movable & Deinitable,
         C1: Movable & Deinitable,
@@ -5461,7 +5353,6 @@ struct ButtonTag(Copyable, ImplicitlyCopyable, Movable, OpenableTag):
             _Children6[C0, C1, C2, C3, C4, C5](c0^, c1^, c2^, c3^, c4^, c5^),
         )
 
-    @inline(.always)
     def __getitem__[
         C0: Movable & Deinitable,
         C1: Movable & Deinitable,
@@ -5491,7 +5382,6 @@ struct ButtonTag(Copyable, ImplicitlyCopyable, Movable, OpenableTag):
             ),
         )
 
-    @inline(.always)
     def __getitem__[
         C0: Movable & Deinitable,
         C1: Movable & Deinitable,
@@ -5523,7 +5413,6 @@ struct ButtonTag(Copyable, ImplicitlyCopyable, Movable, OpenableTag):
             ),
         )
 
-    @inline(.always)
     def __getitem__[
         C0: Movable & Deinitable,
         C1: Movable & Deinitable,
@@ -5557,7 +5446,6 @@ struct ButtonTag(Copyable, ImplicitlyCopyable, Movable, OpenableTag):
             ),
         )
 
-    @inline(.always)
     def __getitem__[
         C0: Movable & Deinitable,
         C1: Movable & Deinitable,
@@ -5595,7 +5483,6 @@ struct ButtonTag(Copyable, ImplicitlyCopyable, Movable, OpenableTag):
             ),
         )
 
-    @inline(.always)
     def __getitem__[
         C0: Movable & Deinitable,
         C1: Movable & Deinitable,
@@ -5637,7 +5524,6 @@ struct ButtonTag(Copyable, ImplicitlyCopyable, Movable, OpenableTag):
             ),
         )
 
-    @inline(.always)
     def __getitem__[
         C0: Movable & Deinitable,
         C1: Movable & Deinitable,
@@ -5681,7 +5567,6 @@ struct ButtonTag(Copyable, ImplicitlyCopyable, Movable, OpenableTag):
             ),
         )
 
-    @inline(.always)
     def __getitem__[
         *Cs: AnyType
     ](self, var *children: *Cs) -> BoundElem["button", _NoAttrs, *Cs] where (
@@ -5691,7 +5576,6 @@ struct ButtonTag(Copyable, ImplicitlyCopyable, Movable, OpenableTag):
             _NoAttrs(), Tuple[*Cs](*children^)
         )
 
-    @inline(.always)
     def __call__[
         type_o: ImmOrigin = ImmStaticOrigin,
         formaction_o: ImmOrigin = ImmStaticOrigin,
@@ -5821,7 +5705,6 @@ struct ButtonTag(Copyable, ImplicitlyCopyable, Movable, OpenableTag):
             AttrMerge[_GlobalAttrs[UG], _ButtonAttrs[US]](g^, sp^)
         )
 
-    @inline(.always)
     def __call__[
         A0: HtmlAttr,
         type_o: ImmOrigin = ImmStaticOrigin,
@@ -5961,7 +5844,6 @@ struct ButtonTag(Copyable, ImplicitlyCopyable, Movable, OpenableTag):
             )
         )
 
-    @inline(.always)
     def __call__[
         A0: HtmlAttr,
         A1: HtmlAttr,
@@ -6108,7 +5990,6 @@ struct ButtonTag(Copyable, ImplicitlyCopyable, Movable, OpenableTag):
             )
         )
 
-    @inline(.always)
     def __call__[
         A0: HtmlAttr,
         A1: HtmlAttr,
@@ -6289,7 +6170,6 @@ struct InputTag(Copyable, ImplicitlyCopyable, Movable):
     def __init__(out self):
         pass
 
-    @inline(.always)
     def __call__[
         type_o: ImmOrigin = ImmStaticOrigin,
         placeholder_o: ImmOrigin = ImmStaticOrigin,
@@ -6455,7 +6335,6 @@ struct InputTag(Copyable, ImplicitlyCopyable, Movable):
             "input", AttrMerge[_GlobalAttrs[UG], _InputAttrs[US]]
         ](AttrMerge[_GlobalAttrs[UG], _InputAttrs[US]](g^, sp^))
 
-    @inline(.always)
     def __call__[
         A0: HtmlAttr,
         type_o: ImmOrigin = ImmStaticOrigin,
@@ -6630,7 +6509,6 @@ struct InputTag(Copyable, ImplicitlyCopyable, Movable):
             )
         )
 
-    @inline(.always)
     def __call__[
         A0: HtmlAttr,
         A1: HtmlAttr,
@@ -6813,7 +6691,6 @@ struct InputTag(Copyable, ImplicitlyCopyable, Movable):
             )
         )
 
-    @inline(.always)
     def __call__[
         A0: HtmlAttr,
         A1: HtmlAttr,
@@ -7028,7 +6905,6 @@ struct TextAreaTag(Copyable, ImplicitlyCopyable, Movable):
     def __init__(out self):
         pass
 
-    @inline(.always)
     def __call__[
         val_o: ImmOrigin = ImmStaticOrigin,
         rows_o: ImmOrigin = ImmStaticOrigin,
@@ -7169,7 +7045,6 @@ struct TextAreaTag(Copyable, ImplicitlyCopyable, Movable):
             AttrMerge[_GlobalAttrs[UG], _TextAreaAttrs[US]], val_o
         ](AttrMerge[_GlobalAttrs[UG], _TextAreaAttrs[US]](g^, sp^), value)
 
-    @inline(.always)
     def __call__[
         A0: HtmlAttr,
         val_o: ImmOrigin = ImmStaticOrigin,
@@ -7321,7 +7196,6 @@ struct TextAreaTag(Copyable, ImplicitlyCopyable, Movable):
             value,
         )
 
-    @inline(.always)
     def __call__[
         A0: HtmlAttr,
         A1: HtmlAttr,
@@ -7482,7 +7356,6 @@ struct TextAreaTag(Copyable, ImplicitlyCopyable, Movable):
             value,
         )
 
-    @inline(.always)
     def __call__[
         A0: HtmlAttr,
         A1: HtmlAttr,
@@ -7680,7 +7553,6 @@ struct LabelTag(Copyable, ImplicitlyCopyable, Movable, OpenableTag):
     def emit_close[origin: MutOrigin](self, mut sink: HtmlSink[origin]):
         sink.write_static["</label>"]()
 
-    @inline(.always)
     def __getitem__[
         C0: Movable & Deinitable
     ](self, var c0: C0) -> BoundElemNode["label", _NoAttrs, _Children1[C0]]:
@@ -7688,7 +7560,6 @@ struct LabelTag(Copyable, ImplicitlyCopyable, Movable, OpenableTag):
             _NoAttrs(), _Children1[C0](c0^)
         )
 
-    @inline(.always)
     def __getitem__[
         C0: Movable & Deinitable, C1: Movable & Deinitable
     ](self, var c0: C0, var c1: C1) -> BoundElemNode[
@@ -7698,7 +7569,6 @@ struct LabelTag(Copyable, ImplicitlyCopyable, Movable, OpenableTag):
             _NoAttrs(), _Children2[C0, C1](c0^, c1^)
         )
 
-    @inline(.always)
     def __getitem__[
         C0: Movable & Deinitable,
         C1: Movable & Deinitable,
@@ -7710,7 +7580,6 @@ struct LabelTag(Copyable, ImplicitlyCopyable, Movable, OpenableTag):
             _NoAttrs(), _Children3[C0, C1, C2](c0^, c1^, c2^)
         )
 
-    @inline(.always)
     def __getitem__[
         C0: Movable & Deinitable,
         C1: Movable & Deinitable,
@@ -7723,7 +7592,6 @@ struct LabelTag(Copyable, ImplicitlyCopyable, Movable, OpenableTag):
             _NoAttrs(), _Children4[C0, C1, C2, C3](c0^, c1^, c2^, c3^)
         )
 
-    @inline(.always)
     def __getitem__[
         C0: Movable & Deinitable,
         C1: Movable & Deinitable,
@@ -7737,7 +7605,6 @@ struct LabelTag(Copyable, ImplicitlyCopyable, Movable, OpenableTag):
             _NoAttrs(), _Children5[C0, C1, C2, C3, C4](c0^, c1^, c2^, c3^, c4^)
         )
 
-    @inline(.always)
     def __getitem__[
         C0: Movable & Deinitable,
         C1: Movable & Deinitable,
@@ -7761,7 +7628,6 @@ struct LabelTag(Copyable, ImplicitlyCopyable, Movable, OpenableTag):
             _Children6[C0, C1, C2, C3, C4, C5](c0^, c1^, c2^, c3^, c4^, c5^),
         )
 
-    @inline(.always)
     def __getitem__[
         C0: Movable & Deinitable,
         C1: Movable & Deinitable,
@@ -7791,7 +7657,6 @@ struct LabelTag(Copyable, ImplicitlyCopyable, Movable, OpenableTag):
             ),
         )
 
-    @inline(.always)
     def __getitem__[
         C0: Movable & Deinitable,
         C1: Movable & Deinitable,
@@ -7823,7 +7688,6 @@ struct LabelTag(Copyable, ImplicitlyCopyable, Movable, OpenableTag):
             ),
         )
 
-    @inline(.always)
     def __getitem__[
         C0: Movable & Deinitable,
         C1: Movable & Deinitable,
@@ -7857,7 +7721,6 @@ struct LabelTag(Copyable, ImplicitlyCopyable, Movable, OpenableTag):
             ),
         )
 
-    @inline(.always)
     def __getitem__[
         C0: Movable & Deinitable,
         C1: Movable & Deinitable,
@@ -7895,7 +7758,6 @@ struct LabelTag(Copyable, ImplicitlyCopyable, Movable, OpenableTag):
             ),
         )
 
-    @inline(.always)
     def __getitem__[
         C0: Movable & Deinitable,
         C1: Movable & Deinitable,
@@ -7937,7 +7799,6 @@ struct LabelTag(Copyable, ImplicitlyCopyable, Movable, OpenableTag):
             ),
         )
 
-    @inline(.always)
     def __getitem__[
         C0: Movable & Deinitable,
         C1: Movable & Deinitable,
@@ -7981,7 +7842,6 @@ struct LabelTag(Copyable, ImplicitlyCopyable, Movable, OpenableTag):
             ),
         )
 
-    @inline(.always)
     def __getitem__[
         *Cs: AnyType
     ](self, var *children: *Cs) -> BoundElem["label", _NoAttrs, *Cs] where (
@@ -7991,7 +7851,6 @@ struct LabelTag(Copyable, ImplicitlyCopyable, Movable, OpenableTag):
             _NoAttrs(), Tuple[*Cs](*children^)
         )
 
-    @inline(.always)
     def __call__[
         for__o: ImmOrigin = ImmStaticOrigin,
         id_o: ImmOrigin = ImmStaticOrigin,
@@ -8116,7 +7975,6 @@ struct LabelTag(Copyable, ImplicitlyCopyable, Movable, OpenableTag):
             AttrMerge[_GlobalAttrs[UG], _LabelAttrs[US]](g^, sp^)
         )
 
-    @inline(.always)
     def __call__[
         A0: HtmlAttr,
         for__o: ImmOrigin = ImmStaticOrigin,
@@ -8250,7 +8108,6 @@ struct LabelTag(Copyable, ImplicitlyCopyable, Movable, OpenableTag):
             )
         )
 
-    @inline(.always)
     def __call__[
         A0: HtmlAttr,
         A1: HtmlAttr,
@@ -8392,7 +8249,6 @@ struct LabelTag(Copyable, ImplicitlyCopyable, Movable, OpenableTag):
             )
         )
 
-    @inline(.always)
     def __call__[
         A0: HtmlAttr,
         A1: HtmlAttr,
@@ -8573,7 +8429,6 @@ struct SelectTag(Copyable, ImplicitlyCopyable, Movable, OpenableTag):
     def emit_close[origin: MutOrigin](self, mut sink: HtmlSink[origin]):
         sink.write_static["</select>"]()
 
-    @inline(.always)
     def __getitem__[
         C0: Movable & Deinitable
     ](self, var c0: C0) -> BoundElemNode["select", _NoAttrs, _Children1[C0]]:
@@ -8581,7 +8436,6 @@ struct SelectTag(Copyable, ImplicitlyCopyable, Movable, OpenableTag):
             _NoAttrs(), _Children1[C0](c0^)
         )
 
-    @inline(.always)
     def __getitem__[
         C0: Movable & Deinitable, C1: Movable & Deinitable
     ](self, var c0: C0, var c1: C1) -> BoundElemNode[
@@ -8591,7 +8445,6 @@ struct SelectTag(Copyable, ImplicitlyCopyable, Movable, OpenableTag):
             _NoAttrs(), _Children2[C0, C1](c0^, c1^)
         )
 
-    @inline(.always)
     def __getitem__[
         C0: Movable & Deinitable,
         C1: Movable & Deinitable,
@@ -8603,7 +8456,6 @@ struct SelectTag(Copyable, ImplicitlyCopyable, Movable, OpenableTag):
             _NoAttrs(), _Children3[C0, C1, C2](c0^, c1^, c2^)
         )
 
-    @inline(.always)
     def __getitem__[
         C0: Movable & Deinitable,
         C1: Movable & Deinitable,
@@ -8616,7 +8468,6 @@ struct SelectTag(Copyable, ImplicitlyCopyable, Movable, OpenableTag):
             _NoAttrs(), _Children4[C0, C1, C2, C3](c0^, c1^, c2^, c3^)
         )
 
-    @inline(.always)
     def __getitem__[
         C0: Movable & Deinitable,
         C1: Movable & Deinitable,
@@ -8630,7 +8481,6 @@ struct SelectTag(Copyable, ImplicitlyCopyable, Movable, OpenableTag):
             "select", _NoAttrs, _Children5[C0, C1, C2, C3, C4]
         ](_NoAttrs(), _Children5[C0, C1, C2, C3, C4](c0^, c1^, c2^, c3^, c4^))
 
-    @inline(.always)
     def __getitem__[
         C0: Movable & Deinitable,
         C1: Movable & Deinitable,
@@ -8654,7 +8504,6 @@ struct SelectTag(Copyable, ImplicitlyCopyable, Movable, OpenableTag):
             _Children6[C0, C1, C2, C3, C4, C5](c0^, c1^, c2^, c3^, c4^, c5^),
         )
 
-    @inline(.always)
     def __getitem__[
         C0: Movable & Deinitable,
         C1: Movable & Deinitable,
@@ -8684,7 +8533,6 @@ struct SelectTag(Copyable, ImplicitlyCopyable, Movable, OpenableTag):
             ),
         )
 
-    @inline(.always)
     def __getitem__[
         C0: Movable & Deinitable,
         C1: Movable & Deinitable,
@@ -8716,7 +8564,6 @@ struct SelectTag(Copyable, ImplicitlyCopyable, Movable, OpenableTag):
             ),
         )
 
-    @inline(.always)
     def __getitem__[
         C0: Movable & Deinitable,
         C1: Movable & Deinitable,
@@ -8750,7 +8597,6 @@ struct SelectTag(Copyable, ImplicitlyCopyable, Movable, OpenableTag):
             ),
         )
 
-    @inline(.always)
     def __getitem__[
         C0: Movable & Deinitable,
         C1: Movable & Deinitable,
@@ -8788,7 +8634,6 @@ struct SelectTag(Copyable, ImplicitlyCopyable, Movable, OpenableTag):
             ),
         )
 
-    @inline(.always)
     def __getitem__[
         C0: Movable & Deinitable,
         C1: Movable & Deinitable,
@@ -8830,7 +8675,6 @@ struct SelectTag(Copyable, ImplicitlyCopyable, Movable, OpenableTag):
             ),
         )
 
-    @inline(.always)
     def __getitem__[
         C0: Movable & Deinitable,
         C1: Movable & Deinitable,
@@ -8874,7 +8718,6 @@ struct SelectTag(Copyable, ImplicitlyCopyable, Movable, OpenableTag):
             ),
         )
 
-    @inline(.always)
     def __getitem__[
         *Cs: AnyType
     ](self, var *children: *Cs) -> BoundElem["select", _NoAttrs, *Cs] where (
@@ -8884,7 +8727,6 @@ struct SelectTag(Copyable, ImplicitlyCopyable, Movable, OpenableTag):
             _NoAttrs(), Tuple[*Cs](*children^)
         )
 
-    @inline(.always)
     def __call__[
         id_o: ImmOrigin = ImmStaticOrigin,
         cls_o: ImmOrigin = ImmStaticOrigin,
@@ -9009,7 +8851,6 @@ struct SelectTag(Copyable, ImplicitlyCopyable, Movable, OpenableTag):
             AttrMerge[_GlobalAttrs[UG], _SelectAttrs](g^, sp^)
         )
 
-    @inline(.always)
     def __call__[
         A0: HtmlAttr,
         id_o: ImmOrigin = ImmStaticOrigin,
@@ -9143,7 +8984,6 @@ struct SelectTag(Copyable, ImplicitlyCopyable, Movable, OpenableTag):
             )
         )
 
-    @inline(.always)
     def __call__[
         A0: HtmlAttr,
         A1: HtmlAttr,
@@ -9285,7 +9125,6 @@ struct SelectTag(Copyable, ImplicitlyCopyable, Movable, OpenableTag):
             )
         )
 
-    @inline(.always)
     def __call__[
         A0: HtmlAttr,
         A1: HtmlAttr,
@@ -9463,7 +9302,6 @@ struct OptionTag(Copyable, ImplicitlyCopyable, Movable, OpenableTag):
     def emit_close[origin: MutOrigin](self, mut sink: HtmlSink[origin]):
         sink.write_static["</option>"]()
 
-    @inline(.always)
     def __getitem__[
         C0: Movable & Deinitable
     ](self, var c0: C0) -> BoundElemNode["option", _NoAttrs, _Children1[C0]]:
@@ -9471,7 +9309,6 @@ struct OptionTag(Copyable, ImplicitlyCopyable, Movable, OpenableTag):
             _NoAttrs(), _Children1[C0](c0^)
         )
 
-    @inline(.always)
     def __getitem__[
         C0: Movable & Deinitable, C1: Movable & Deinitable
     ](self, var c0: C0, var c1: C1) -> BoundElemNode[
@@ -9481,7 +9318,6 @@ struct OptionTag(Copyable, ImplicitlyCopyable, Movable, OpenableTag):
             _NoAttrs(), _Children2[C0, C1](c0^, c1^)
         )
 
-    @inline(.always)
     def __getitem__[
         C0: Movable & Deinitable,
         C1: Movable & Deinitable,
@@ -9493,7 +9329,6 @@ struct OptionTag(Copyable, ImplicitlyCopyable, Movable, OpenableTag):
             _NoAttrs(), _Children3[C0, C1, C2](c0^, c1^, c2^)
         )
 
-    @inline(.always)
     def __getitem__[
         C0: Movable & Deinitable,
         C1: Movable & Deinitable,
@@ -9506,7 +9341,6 @@ struct OptionTag(Copyable, ImplicitlyCopyable, Movable, OpenableTag):
             _NoAttrs(), _Children4[C0, C1, C2, C3](c0^, c1^, c2^, c3^)
         )
 
-    @inline(.always)
     def __getitem__[
         C0: Movable & Deinitable,
         C1: Movable & Deinitable,
@@ -9520,7 +9354,6 @@ struct OptionTag(Copyable, ImplicitlyCopyable, Movable, OpenableTag):
             "option", _NoAttrs, _Children5[C0, C1, C2, C3, C4]
         ](_NoAttrs(), _Children5[C0, C1, C2, C3, C4](c0^, c1^, c2^, c3^, c4^))
 
-    @inline(.always)
     def __getitem__[
         C0: Movable & Deinitable,
         C1: Movable & Deinitable,
@@ -9544,7 +9377,6 @@ struct OptionTag(Copyable, ImplicitlyCopyable, Movable, OpenableTag):
             _Children6[C0, C1, C2, C3, C4, C5](c0^, c1^, c2^, c3^, c4^, c5^),
         )
 
-    @inline(.always)
     def __getitem__[
         C0: Movable & Deinitable,
         C1: Movable & Deinitable,
@@ -9574,7 +9406,6 @@ struct OptionTag(Copyable, ImplicitlyCopyable, Movable, OpenableTag):
             ),
         )
 
-    @inline(.always)
     def __getitem__[
         C0: Movable & Deinitable,
         C1: Movable & Deinitable,
@@ -9606,7 +9437,6 @@ struct OptionTag(Copyable, ImplicitlyCopyable, Movable, OpenableTag):
             ),
         )
 
-    @inline(.always)
     def __getitem__[
         C0: Movable & Deinitable,
         C1: Movable & Deinitable,
@@ -9640,7 +9470,6 @@ struct OptionTag(Copyable, ImplicitlyCopyable, Movable, OpenableTag):
             ),
         )
 
-    @inline(.always)
     def __getitem__[
         C0: Movable & Deinitable,
         C1: Movable & Deinitable,
@@ -9678,7 +9507,6 @@ struct OptionTag(Copyable, ImplicitlyCopyable, Movable, OpenableTag):
             ),
         )
 
-    @inline(.always)
     def __getitem__[
         C0: Movable & Deinitable,
         C1: Movable & Deinitable,
@@ -9720,7 +9548,6 @@ struct OptionTag(Copyable, ImplicitlyCopyable, Movable, OpenableTag):
             ),
         )
 
-    @inline(.always)
     def __getitem__[
         C0: Movable & Deinitable,
         C1: Movable & Deinitable,
@@ -9764,7 +9591,6 @@ struct OptionTag(Copyable, ImplicitlyCopyable, Movable, OpenableTag):
             ),
         )
 
-    @inline(.always)
     def __getitem__[
         *Cs: AnyType
     ](self, var *children: *Cs) -> BoundElem["option", _NoAttrs, *Cs] where (
@@ -9774,7 +9600,6 @@ struct OptionTag(Copyable, ImplicitlyCopyable, Movable, OpenableTag):
             _NoAttrs(), Tuple[*Cs](*children^)
         )
 
-    @inline(.always)
     def __call__[
         id_o: ImmOrigin = ImmStaticOrigin,
         cls_o: ImmOrigin = ImmStaticOrigin,
@@ -9898,7 +9723,6 @@ struct OptionTag(Copyable, ImplicitlyCopyable, Movable, OpenableTag):
             AttrMerge[_GlobalAttrs[UG], _OptionAttrs](g^, sp^)
         )
 
-    @inline(.always)
     def __call__[
         A0: HtmlAttr,
         id_o: ImmOrigin = ImmStaticOrigin,
@@ -10031,7 +9855,6 @@ struct OptionTag(Copyable, ImplicitlyCopyable, Movable, OpenableTag):
             )
         )
 
-    @inline(.always)
     def __call__[
         A0: HtmlAttr,
         A1: HtmlAttr,
@@ -10172,7 +9995,6 @@ struct OptionTag(Copyable, ImplicitlyCopyable, Movable, OpenableTag):
             )
         )
 
-    @inline(.always)
     def __call__[
         A0: HtmlAttr,
         A1: HtmlAttr,
@@ -10341,7 +10163,6 @@ struct LinkTag(Copyable, ImplicitlyCopyable, Movable):
     def __init__(out self):
         pass
 
-    @inline(.always)
     def __call__[
         rel_o: ImmOrigin = ImmStaticOrigin,
         href_o: ImmOrigin = ImmStaticOrigin,
@@ -10488,7 +10309,6 @@ struct LinkTag(Copyable, ImplicitlyCopyable, Movable):
             "link", AttrMerge[_GlobalAttrs[UG], _LinkAttrs[US]]
         ](AttrMerge[_GlobalAttrs[UG], _LinkAttrs[US]](g^, sp^))
 
-    @inline(.always)
     def __call__[
         A0: HtmlAttr,
         rel_o: ImmOrigin = ImmStaticOrigin,
@@ -10644,7 +10464,6 @@ struct LinkTag(Copyable, ImplicitlyCopyable, Movable):
             )
         )
 
-    @inline(.always)
     def __call__[
         A0: HtmlAttr,
         A1: HtmlAttr,
@@ -10808,7 +10627,6 @@ struct LinkTag(Copyable, ImplicitlyCopyable, Movable):
             )
         )
 
-    @inline(.always)
     def __call__[
         A0: HtmlAttr,
         A1: HtmlAttr,
@@ -11004,7 +10822,6 @@ struct MetaTag(Copyable, ImplicitlyCopyable, Movable):
     def __init__(out self):
         pass
 
-    @inline(.always)
     def __call__[
         charset_o: ImmOrigin = ImmStaticOrigin,
         content_o: ImmOrigin = ImmStaticOrigin,
@@ -11143,7 +10960,6 @@ struct MetaTag(Copyable, ImplicitlyCopyable, Movable):
             "meta", AttrMerge[_GlobalAttrs[UG], _MetaAttrs[US]]
         ](AttrMerge[_GlobalAttrs[UG], _MetaAttrs[US]](g^, sp^))
 
-    @inline(.always)
     def __call__[
         A0: HtmlAttr,
         charset_o: ImmOrigin = ImmStaticOrigin,
@@ -11291,7 +11107,6 @@ struct MetaTag(Copyable, ImplicitlyCopyable, Movable):
             )
         )
 
-    @inline(.always)
     def __call__[
         A0: HtmlAttr,
         A1: HtmlAttr,
@@ -11447,7 +11262,6 @@ struct MetaTag(Copyable, ImplicitlyCopyable, Movable):
             )
         )
 
-    @inline(.always)
     def __call__[
         A0: HtmlAttr,
         A1: HtmlAttr,
@@ -11634,7 +11448,6 @@ struct ImgTag(Copyable, ImplicitlyCopyable, Movable):
     def __init__(out self):
         pass
 
-    @inline(.always)
     def __call__[
         src_o: ImmOrigin = ImmStaticOrigin,
         alt_o: ImmOrigin = ImmStaticOrigin,
@@ -11781,7 +11594,6 @@ struct ImgTag(Copyable, ImplicitlyCopyable, Movable):
             AttrMerge[_GlobalAttrs[UG], _ImgAttrs[US]](g^, sp^)
         )
 
-    @inline(.always)
     def __call__[
         A0: HtmlAttr,
         src_o: ImmOrigin = ImmStaticOrigin,
@@ -11937,7 +11749,6 @@ struct ImgTag(Copyable, ImplicitlyCopyable, Movable):
             )
         )
 
-    @inline(.always)
     def __call__[
         A0: HtmlAttr,
         A1: HtmlAttr,
@@ -12101,7 +11912,6 @@ struct ImgTag(Copyable, ImplicitlyCopyable, Movable):
             )
         )
 
-    @inline(.always)
     def __call__[
         A0: HtmlAttr,
         A1: HtmlAttr,
@@ -12304,7 +12114,6 @@ struct TimeTag(Copyable, ImplicitlyCopyable, Movable, OpenableTag):
     def emit_close[origin: MutOrigin](self, mut sink: HtmlSink[origin]):
         sink.write_static["</time>"]()
 
-    @inline(.always)
     def __getitem__[
         C0: Movable & Deinitable
     ](self, var c0: C0) -> BoundElemNode["time", _NoAttrs, _Children1[C0]]:
@@ -12312,7 +12121,6 @@ struct TimeTag(Copyable, ImplicitlyCopyable, Movable, OpenableTag):
             _NoAttrs(), _Children1[C0](c0^)
         )
 
-    @inline(.always)
     def __getitem__[
         C0: Movable & Deinitable, C1: Movable & Deinitable
     ](self, var c0: C0, var c1: C1) -> BoundElemNode[
@@ -12322,7 +12130,6 @@ struct TimeTag(Copyable, ImplicitlyCopyable, Movable, OpenableTag):
             _NoAttrs(), _Children2[C0, C1](c0^, c1^)
         )
 
-    @inline(.always)
     def __getitem__[
         C0: Movable & Deinitable,
         C1: Movable & Deinitable,
@@ -12334,7 +12141,6 @@ struct TimeTag(Copyable, ImplicitlyCopyable, Movable, OpenableTag):
             _NoAttrs(), _Children3[C0, C1, C2](c0^, c1^, c2^)
         )
 
-    @inline(.always)
     def __getitem__[
         C0: Movable & Deinitable,
         C1: Movable & Deinitable,
@@ -12347,7 +12153,6 @@ struct TimeTag(Copyable, ImplicitlyCopyable, Movable, OpenableTag):
             _NoAttrs(), _Children4[C0, C1, C2, C3](c0^, c1^, c2^, c3^)
         )
 
-    @inline(.always)
     def __getitem__[
         C0: Movable & Deinitable,
         C1: Movable & Deinitable,
@@ -12361,7 +12166,6 @@ struct TimeTag(Copyable, ImplicitlyCopyable, Movable, OpenableTag):
             _NoAttrs(), _Children5[C0, C1, C2, C3, C4](c0^, c1^, c2^, c3^, c4^)
         )
 
-    @inline(.always)
     def __getitem__[
         C0: Movable & Deinitable,
         C1: Movable & Deinitable,
@@ -12385,7 +12189,6 @@ struct TimeTag(Copyable, ImplicitlyCopyable, Movable, OpenableTag):
             _Children6[C0, C1, C2, C3, C4, C5](c0^, c1^, c2^, c3^, c4^, c5^),
         )
 
-    @inline(.always)
     def __getitem__[
         C0: Movable & Deinitable,
         C1: Movable & Deinitable,
@@ -12415,7 +12218,6 @@ struct TimeTag(Copyable, ImplicitlyCopyable, Movable, OpenableTag):
             ),
         )
 
-    @inline(.always)
     def __getitem__[
         C0: Movable & Deinitable,
         C1: Movable & Deinitable,
@@ -12447,7 +12249,6 @@ struct TimeTag(Copyable, ImplicitlyCopyable, Movable, OpenableTag):
             ),
         )
 
-    @inline(.always)
     def __getitem__[
         C0: Movable & Deinitable,
         C1: Movable & Deinitable,
@@ -12481,7 +12282,6 @@ struct TimeTag(Copyable, ImplicitlyCopyable, Movable, OpenableTag):
             ),
         )
 
-    @inline(.always)
     def __getitem__[
         C0: Movable & Deinitable,
         C1: Movable & Deinitable,
@@ -12519,7 +12319,6 @@ struct TimeTag(Copyable, ImplicitlyCopyable, Movable, OpenableTag):
             ),
         )
 
-    @inline(.always)
     def __getitem__[
         C0: Movable & Deinitable,
         C1: Movable & Deinitable,
@@ -12561,7 +12360,6 @@ struct TimeTag(Copyable, ImplicitlyCopyable, Movable, OpenableTag):
             ),
         )
 
-    @inline(.always)
     def __getitem__[
         C0: Movable & Deinitable,
         C1: Movable & Deinitable,
@@ -12605,7 +12403,6 @@ struct TimeTag(Copyable, ImplicitlyCopyable, Movable, OpenableTag):
             ),
         )
 
-    @inline(.always)
     def __getitem__[
         *Cs: AnyType
     ](self, var *children: *Cs) -> BoundElem["time", _NoAttrs, *Cs] where (
@@ -12615,7 +12412,6 @@ struct TimeTag(Copyable, ImplicitlyCopyable, Movable, OpenableTag):
             _NoAttrs(), Tuple[*Cs](*children^)
         )
 
-    @inline(.always)
     def __call__[
         datetime_o: ImmOrigin = ImmStaticOrigin,
         id_o: ImmOrigin = ImmStaticOrigin,
@@ -12740,7 +12536,6 @@ struct TimeTag(Copyable, ImplicitlyCopyable, Movable, OpenableTag):
             AttrMerge[_GlobalAttrs[UG], _TimeAttrs[US]](g^, sp^)
         )
 
-    @inline(.always)
     def __call__[
         A0: HtmlAttr,
         datetime_o: ImmOrigin = ImmStaticOrigin,
@@ -12874,7 +12669,6 @@ struct TimeTag(Copyable, ImplicitlyCopyable, Movable, OpenableTag):
             )
         )
 
-    @inline(.always)
     def __call__[
         A0: HtmlAttr,
         A1: HtmlAttr,
@@ -13016,7 +12810,6 @@ struct TimeTag(Copyable, ImplicitlyCopyable, Movable, OpenableTag):
             )
         )
 
-    @inline(.always)
     def __call__[
         A0: HtmlAttr,
         A1: HtmlAttr,
@@ -13197,7 +12990,6 @@ struct SlotTag(Copyable, ImplicitlyCopyable, Movable, OpenableTag):
     def emit_close[origin: MutOrigin](self, mut sink: HtmlSink[origin]):
         sink.write_static["</slot>"]()
 
-    @inline(.always)
     def __getitem__[
         C0: Movable & Deinitable
     ](self, var c0: C0) -> BoundElemNode["slot", _NoAttrs, _Children1[C0]]:
@@ -13205,7 +12997,6 @@ struct SlotTag(Copyable, ImplicitlyCopyable, Movable, OpenableTag):
             _NoAttrs(), _Children1[C0](c0^)
         )
 
-    @inline(.always)
     def __getitem__[
         C0: Movable & Deinitable, C1: Movable & Deinitable
     ](self, var c0: C0, var c1: C1) -> BoundElemNode[
@@ -13215,7 +13006,6 @@ struct SlotTag(Copyable, ImplicitlyCopyable, Movable, OpenableTag):
             _NoAttrs(), _Children2[C0, C1](c0^, c1^)
         )
 
-    @inline(.always)
     def __getitem__[
         C0: Movable & Deinitable,
         C1: Movable & Deinitable,
@@ -13227,7 +13017,6 @@ struct SlotTag(Copyable, ImplicitlyCopyable, Movable, OpenableTag):
             _NoAttrs(), _Children3[C0, C1, C2](c0^, c1^, c2^)
         )
 
-    @inline(.always)
     def __getitem__[
         C0: Movable & Deinitable,
         C1: Movable & Deinitable,
@@ -13240,7 +13029,6 @@ struct SlotTag(Copyable, ImplicitlyCopyable, Movable, OpenableTag):
             _NoAttrs(), _Children4[C0, C1, C2, C3](c0^, c1^, c2^, c3^)
         )
 
-    @inline(.always)
     def __getitem__[
         C0: Movable & Deinitable,
         C1: Movable & Deinitable,
@@ -13254,7 +13042,6 @@ struct SlotTag(Copyable, ImplicitlyCopyable, Movable, OpenableTag):
             _NoAttrs(), _Children5[C0, C1, C2, C3, C4](c0^, c1^, c2^, c3^, c4^)
         )
 
-    @inline(.always)
     def __getitem__[
         C0: Movable & Deinitable,
         C1: Movable & Deinitable,
@@ -13278,7 +13065,6 @@ struct SlotTag(Copyable, ImplicitlyCopyable, Movable, OpenableTag):
             _Children6[C0, C1, C2, C3, C4, C5](c0^, c1^, c2^, c3^, c4^, c5^),
         )
 
-    @inline(.always)
     def __getitem__[
         C0: Movable & Deinitable,
         C1: Movable & Deinitable,
@@ -13308,7 +13094,6 @@ struct SlotTag(Copyable, ImplicitlyCopyable, Movable, OpenableTag):
             ),
         )
 
-    @inline(.always)
     def __getitem__[
         C0: Movable & Deinitable,
         C1: Movable & Deinitable,
@@ -13340,7 +13125,6 @@ struct SlotTag(Copyable, ImplicitlyCopyable, Movable, OpenableTag):
             ),
         )
 
-    @inline(.always)
     def __getitem__[
         C0: Movable & Deinitable,
         C1: Movable & Deinitable,
@@ -13374,7 +13158,6 @@ struct SlotTag(Copyable, ImplicitlyCopyable, Movable, OpenableTag):
             ),
         )
 
-    @inline(.always)
     def __getitem__[
         C0: Movable & Deinitable,
         C1: Movable & Deinitable,
@@ -13412,7 +13195,6 @@ struct SlotTag(Copyable, ImplicitlyCopyable, Movable, OpenableTag):
             ),
         )
 
-    @inline(.always)
     def __getitem__[
         C0: Movable & Deinitable,
         C1: Movable & Deinitable,
@@ -13454,7 +13236,6 @@ struct SlotTag(Copyable, ImplicitlyCopyable, Movable, OpenableTag):
             ),
         )
 
-    @inline(.always)
     def __getitem__[
         C0: Movable & Deinitable,
         C1: Movable & Deinitable,
@@ -13498,7 +13279,6 @@ struct SlotTag(Copyable, ImplicitlyCopyable, Movable, OpenableTag):
             ),
         )
 
-    @inline(.always)
     def __getitem__[
         *Cs: AnyType
     ](self, var *children: *Cs) -> BoundElem["slot", _NoAttrs, *Cs] where (
@@ -13508,7 +13288,6 @@ struct SlotTag(Copyable, ImplicitlyCopyable, Movable, OpenableTag):
             _NoAttrs(), Tuple[*Cs](*children^)
         )
 
-    @inline(.always)
     def __call__[
         name_o: ImmOrigin = ImmStaticOrigin,
         id_o: ImmOrigin = ImmStaticOrigin,
@@ -13624,7 +13403,6 @@ struct SlotTag(Copyable, ImplicitlyCopyable, Movable, OpenableTag):
         )
         return OpenTag["slot", _GlobalAttrs[UG]](g^)
 
-    @inline(.always)
     def __call__[
         A0: HtmlAttr,
         name_o: ImmOrigin = ImmStaticOrigin,
@@ -13747,7 +13525,6 @@ struct SlotTag(Copyable, ImplicitlyCopyable, Movable, OpenableTag):
             AttrMerge[_GlobalAttrs[UG], A0](g^, a0^)
         )
 
-    @inline(.always)
     def __call__[
         A0: HtmlAttr,
         A1: HtmlAttr,
@@ -13874,7 +13651,6 @@ struct SlotTag(Copyable, ImplicitlyCopyable, Movable, OpenableTag):
             )
         )
 
-    @inline(.always)
     def __call__[
         A0: HtmlAttr,
         A1: HtmlAttr,
@@ -14054,7 +13830,6 @@ struct BoundShadowRootNode[
         require_owned_capture[Self.Attrs]()
         require_owned_capture[Self.Children]()
 
-    @inline(.always)
     def __init__(
         out self,
         mode: StringSpan[Self.mode_o],
@@ -14065,7 +13840,6 @@ struct BoundShadowRootNode[
         self.attrs = attrs^
         self.children = children^
 
-    @inline(.always)
     def emit_node[origin: MutOrigin](self, mut sink: HtmlSink[origin]):
         var mb = self.mode.as_bytes()
         if not (
@@ -14110,7 +13884,6 @@ struct BoundShadowRoot[
         require_owned_capture[Self.Attrs]()
         audit_child_tuple[Tuple[*Self.Cs]]()
 
-    @inline(.always)
     def __init__(
         out self,
         mode: StringSpan[Self.mode_o],
@@ -14122,7 +13895,6 @@ struct BoundShadowRoot[
         self.attrs = attrs^
         self.children = children^
 
-    @inline(.always)
     def emit_node[origin: MutOrigin](self, mut sink: HtmlSink[origin]):
         var mb = self.mode.as_bytes()
         if not (
@@ -14169,7 +13941,6 @@ struct OpenShadowRoot[
         self.mode = mode
         self.attrs = attrs^
 
-    @inline(.always)
     def emit_open[origin: MutOrigin](self, mut sink: HtmlSink[origin]):
         var mb = self.mode.as_bytes()
         if not (
@@ -14197,7 +13968,6 @@ struct OpenShadowRoot[
             return
         self.emit_close(sink)
 
-    @inline(.always)
     def __getitem__[
         C0: Movable & Deinitable
     ](deinit self, var c0: C0) -> BoundShadowRootNode[
@@ -14207,7 +13977,6 @@ struct OpenShadowRoot[
             self.mode, self.attrs^, _Children1[C0](c0^)
         )
 
-    @inline(.always)
     def __getitem__[
         C0: Movable & Deinitable, C1: Movable & Deinitable
     ](deinit self, var c0: C0, var c1: C1) -> BoundShadowRootNode[
@@ -14217,7 +13986,6 @@ struct OpenShadowRoot[
             self.mode, self.attrs^, _Children2[C0, C1](c0^, c1^)
         )
 
-    @inline(.always)
     def __getitem__[
         C0: Movable & Deinitable,
         C1: Movable & Deinitable,
@@ -14229,7 +13997,6 @@ struct OpenShadowRoot[
             Self.mode_o, Self.Attrs, _Children3[C0, C1, C2]
         ](self.mode, self.attrs^, _Children3[C0, C1, C2](c0^, c1^, c2^))
 
-    @inline(.always)
     def __getitem__[
         C0: Movable & Deinitable,
         C1: Movable & Deinitable,
@@ -14248,7 +14015,6 @@ struct OpenShadowRoot[
             _Children4[C0, C1, C2, C3](c0^, c1^, c2^, c3^),
         )
 
-    @inline(.always)
     def __getitem__[
         C0: Movable & Deinitable,
         C1: Movable & Deinitable,
@@ -14268,7 +14034,6 @@ struct OpenShadowRoot[
             _Children5[C0, C1, C2, C3, C4](c0^, c1^, c2^, c3^, c4^),
         )
 
-    @inline(.always)
     def __getitem__[
         C0: Movable & Deinitable,
         C1: Movable & Deinitable,
@@ -14295,7 +14060,6 @@ struct OpenShadowRoot[
             _Children6[C0, C1, C2, C3, C4, C5](c0^, c1^, c2^, c3^, c4^, c5^),
         )
 
-    @inline(.always)
     def __getitem__[
         C0: Movable & Deinitable,
         C1: Movable & Deinitable,
@@ -14326,7 +14090,6 @@ struct OpenShadowRoot[
             ),
         )
 
-    @inline(.always)
     def __getitem__[
         C0: Movable & Deinitable,
         C1: Movable & Deinitable,
@@ -14359,7 +14122,6 @@ struct OpenShadowRoot[
             ),
         )
 
-    @inline(.always)
     def __getitem__[
         C0: Movable & Deinitable,
         C1: Movable & Deinitable,
@@ -14396,7 +14158,6 @@ struct OpenShadowRoot[
             ),
         )
 
-    @inline(.always)
     def __getitem__[
         C0: Movable & Deinitable,
         C1: Movable & Deinitable,
@@ -14437,7 +14198,6 @@ struct OpenShadowRoot[
             ),
         )
 
-    @inline(.always)
     def __getitem__[
         C0: Movable & Deinitable,
         C1: Movable & Deinitable,
@@ -14480,7 +14240,6 @@ struct OpenShadowRoot[
             ),
         )
 
-    @inline(.always)
     def __getitem__[
         C0: Movable & Deinitable,
         C1: Movable & Deinitable,
@@ -14525,7 +14284,6 @@ struct OpenShadowRoot[
             ),
         )
 
-    @inline(.always)
     def __getitem__[
         *Cs: AnyType
     ](deinit self, var *children: *Cs) -> BoundShadowRoot[
@@ -14553,7 +14311,6 @@ struct ShadowRootTag(Copyable, ImplicitlyCopyable, Movable, OpenableTag):
     def emit_close[origin: MutOrigin](self, mut sink: HtmlSink[origin]):
         sink.write_static["</template>"]()
 
-    @inline(.always)
     def __getitem__[
         C0: Movable & Deinitable
     ](self, var c0: C0) -> BoundShadowRootNode[
@@ -14563,7 +14320,6 @@ struct ShadowRootTag(Copyable, ImplicitlyCopyable, Movable, OpenableTag):
             SHADOW_ROOT_OPEN, _NoAttrs(), _Children1[C0](c0^)
         )
 
-    @inline(.always)
     def __getitem__[
         C0: Movable & Deinitable, C1: Movable & Deinitable
     ](self, var c0: C0, var c1: C1) -> BoundShadowRootNode[
@@ -14573,7 +14329,6 @@ struct ShadowRootTag(Copyable, ImplicitlyCopyable, Movable, OpenableTag):
             ImmStaticOrigin, _NoAttrs, _Children2[C0, C1]
         ](SHADOW_ROOT_OPEN, _NoAttrs(), _Children2[C0, C1](c0^, c1^))
 
-    @inline(.always)
     def __getitem__[
         C0: Movable & Deinitable,
         C1: Movable & Deinitable,
@@ -14585,7 +14340,6 @@ struct ShadowRootTag(Copyable, ImplicitlyCopyable, Movable, OpenableTag):
             ImmStaticOrigin, _NoAttrs, _Children3[C0, C1, C2]
         ](SHADOW_ROOT_OPEN, _NoAttrs(), _Children3[C0, C1, C2](c0^, c1^, c2^))
 
-    @inline(.always)
     def __getitem__[
         C0: Movable & Deinitable,
         C1: Movable & Deinitable,
@@ -14604,7 +14358,6 @@ struct ShadowRootTag(Copyable, ImplicitlyCopyable, Movable, OpenableTag):
             _Children4[C0, C1, C2, C3](c0^, c1^, c2^, c3^),
         )
 
-    @inline(.always)
     def __getitem__[
         C0: Movable & Deinitable,
         C1: Movable & Deinitable,
@@ -14624,7 +14377,6 @@ struct ShadowRootTag(Copyable, ImplicitlyCopyable, Movable, OpenableTag):
             _Children5[C0, C1, C2, C3, C4](c0^, c1^, c2^, c3^, c4^),
         )
 
-    @inline(.always)
     def __getitem__[
         C0: Movable & Deinitable,
         C1: Movable & Deinitable,
@@ -14651,7 +14403,6 @@ struct ShadowRootTag(Copyable, ImplicitlyCopyable, Movable, OpenableTag):
             _Children6[C0, C1, C2, C3, C4, C5](c0^, c1^, c2^, c3^, c4^, c5^),
         )
 
-    @inline(.always)
     def __getitem__[
         C0: Movable & Deinitable,
         C1: Movable & Deinitable,
@@ -14682,7 +14433,6 @@ struct ShadowRootTag(Copyable, ImplicitlyCopyable, Movable, OpenableTag):
             ),
         )
 
-    @inline(.always)
     def __getitem__[
         C0: Movable & Deinitable,
         C1: Movable & Deinitable,
@@ -14717,7 +14467,6 @@ struct ShadowRootTag(Copyable, ImplicitlyCopyable, Movable, OpenableTag):
             ),
         )
 
-    @inline(.always)
     def __getitem__[
         C0: Movable & Deinitable,
         C1: Movable & Deinitable,
@@ -14756,7 +14505,6 @@ struct ShadowRootTag(Copyable, ImplicitlyCopyable, Movable, OpenableTag):
             ),
         )
 
-    @inline(.always)
     def __getitem__[
         C0: Movable & Deinitable,
         C1: Movable & Deinitable,
@@ -14797,7 +14545,6 @@ struct ShadowRootTag(Copyable, ImplicitlyCopyable, Movable, OpenableTag):
             ),
         )
 
-    @inline(.always)
     def __getitem__[
         C0: Movable & Deinitable,
         C1: Movable & Deinitable,
@@ -14840,7 +14587,6 @@ struct ShadowRootTag(Copyable, ImplicitlyCopyable, Movable, OpenableTag):
             ),
         )
 
-    @inline(.always)
     def __getitem__[
         C0: Movable & Deinitable,
         C1: Movable & Deinitable,
@@ -14885,7 +14631,6 @@ struct ShadowRootTag(Copyable, ImplicitlyCopyable, Movable, OpenableTag):
             ),
         )
 
-    @inline(.always)
     def __getitem__[
         *Cs: AnyType
     ](self, var *children: *Cs) -> BoundShadowRoot[
@@ -14904,7 +14649,6 @@ struct ShadowRootTag(Copyable, ImplicitlyCopyable, Movable, OpenableTag):
     ](self, *, mode: StringSpan[mode_o]) -> OpenShadowRoot[mode_o, _NoAttrs]:
         return OpenShadowRoot[mode_o, _NoAttrs](mode, _NoAttrs())
 
-    @inline(.always)
     def __call__[
         mode_o: ImmOrigin = ImmStaticOrigin,
         //,
@@ -14920,7 +14664,6 @@ struct ShadowRootTag(Copyable, ImplicitlyCopyable, Movable, OpenableTag):
             mode, _ShadowRootFlags(delegates_focus, clonable, serializable)
         )
 
-    @inline(.always)
     def __call__[
         A0: HtmlAttr,
         mode_o: ImmOrigin = ImmStaticOrigin,
@@ -14939,7 +14682,6 @@ struct ShadowRootTag(Copyable, ImplicitlyCopyable, Movable, OpenableTag):
             mode, AttrMerge[_ShadowRootFlags, A0](flags, a0^)
         )
 
-    @inline(.always)
     def __call__[
         A0: HtmlAttr,
         A1: HtmlAttr,
@@ -15003,7 +14745,6 @@ struct BoundDocumentNode[
         self.attrs = attrs^
         self.children = children^
 
-    @inline(.always)
     def emit_node[origin: MutOrigin](self, mut sink: HtmlSink[origin]):
         sink.write_static["<!DOCTYPE html><html"]()
         emit_html_attr(self.attrs, sink)
@@ -15034,7 +14775,6 @@ struct BoundDocument[
         require_owned_capture[Self.Attrs]()
         audit_child_tuple[Tuple[*Self.Cs]]()
 
-    @inline(.always)
     def __init__(
         out self,
         var attrs: Self.Attrs,
@@ -15044,7 +14784,6 @@ struct BoundDocument[
         self.attrs = attrs^
         self.children = children^
 
-    @inline(.always)
     def emit_node[origin: MutOrigin](self, mut sink: HtmlSink[origin]):
         sink.write_static["<!DOCTYPE html><html"]()
         emit_html_attr(self.attrs, sink)
@@ -15073,7 +14812,6 @@ struct OpenDocument[
     def __init__(out self, var attrs: Self.Attrs):
         self.attrs = attrs^
 
-    @inline(.always)
     def emit_open[origin: MutOrigin](self, mut sink: HtmlSink[origin]):
         sink.write_static["<!DOCTYPE html><html"]()
         emit_html_attr(self.attrs, sink)
@@ -15092,7 +14830,6 @@ struct OpenDocument[
             return
         self.emit_close(sink)
 
-    @inline(.always)
     def __getitem__[
         C0: Movable & Deinitable
     ](deinit self, var c0: C0) -> BoundDocumentNode[Self.Attrs, _Children1[C0]]:
@@ -15100,7 +14837,6 @@ struct OpenDocument[
             self.attrs^, _Children1[C0](c0^)
         )
 
-    @inline(.always)
     def __getitem__[
         C0: Movable & Deinitable, C1: Movable & Deinitable
     ](deinit self, var c0: C0, var c1: C1) -> BoundDocumentNode[
@@ -15110,7 +14846,6 @@ struct OpenDocument[
             self.attrs^, _Children2[C0, C1](c0^, c1^)
         )
 
-    @inline(.always)
     def __getitem__[
         C0: Movable & Deinitable,
         C1: Movable & Deinitable,
@@ -15122,7 +14857,6 @@ struct OpenDocument[
             self.attrs^, _Children3[C0, C1, C2](c0^, c1^, c2^)
         )
 
-    @inline(.always)
     def __getitem__[
         C0: Movable & Deinitable,
         C1: Movable & Deinitable,
@@ -15135,7 +14869,6 @@ struct OpenDocument[
             self.attrs^, _Children4[C0, C1, C2, C3](c0^, c1^, c2^, c3^)
         )
 
-    @inline(.always)
     def __getitem__[
         C0: Movable & Deinitable,
         C1: Movable & Deinitable,
@@ -15149,7 +14882,6 @@ struct OpenDocument[
             self.attrs^, _Children5[C0, C1, C2, C3, C4](c0^, c1^, c2^, c3^, c4^)
         )
 
-    @inline(.always)
     def __getitem__[
         C0: Movable & Deinitable,
         C1: Movable & Deinitable,
@@ -15173,7 +14905,6 @@ struct OpenDocument[
             _Children6[C0, C1, C2, C3, C4, C5](c0^, c1^, c2^, c3^, c4^, c5^),
         )
 
-    @inline(.always)
     def __getitem__[
         C0: Movable & Deinitable,
         C1: Movable & Deinitable,
@@ -15201,7 +14932,6 @@ struct OpenDocument[
             ),
         )
 
-    @inline(.always)
     def __getitem__[
         C0: Movable & Deinitable,
         C1: Movable & Deinitable,
@@ -15233,7 +14963,6 @@ struct OpenDocument[
             ),
         )
 
-    @inline(.always)
     def __getitem__[
         C0: Movable & Deinitable,
         C1: Movable & Deinitable,
@@ -15267,7 +14996,6 @@ struct OpenDocument[
             ),
         )
 
-    @inline(.always)
     def __getitem__[
         C0: Movable & Deinitable,
         C1: Movable & Deinitable,
@@ -15303,7 +15031,6 @@ struct OpenDocument[
             ),
         )
 
-    @inline(.always)
     def __getitem__[
         C0: Movable & Deinitable,
         C1: Movable & Deinitable,
@@ -15341,7 +15068,6 @@ struct OpenDocument[
             ),
         )
 
-    @inline(.always)
     def __getitem__[
         C0: Movable & Deinitable,
         C1: Movable & Deinitable,
@@ -15383,7 +15109,6 @@ struct OpenDocument[
             ),
         )
 
-    @inline(.always)
     def __getitem__[
         *Cs: AnyType
     ](deinit self, var *children: *Cs) -> BoundDocument[Self.Attrs, *Cs] where (
@@ -15409,7 +15134,6 @@ struct DocumentTag(Copyable, ImplicitlyCopyable, Movable, OpenableTag):
     def emit_close[origin: MutOrigin](self, mut sink: HtmlSink[origin]):
         sink.write_static["</html>"]()
 
-    @inline(.always)
     def __getitem__[
         C0: Movable & Deinitable
     ](self, var c0: C0) -> BoundDocumentNode[_NoAttrs, _Children1[C0]]:
@@ -15417,7 +15141,6 @@ struct DocumentTag(Copyable, ImplicitlyCopyable, Movable, OpenableTag):
             _NoAttrs(), _Children1[C0](c0^)
         )
 
-    @inline(.always)
     def __getitem__[
         C0: Movable & Deinitable, C1: Movable & Deinitable
     ](self, var c0: C0, var c1: C1) -> BoundDocumentNode[
@@ -15427,7 +15150,6 @@ struct DocumentTag(Copyable, ImplicitlyCopyable, Movable, OpenableTag):
             _NoAttrs(), _Children2[C0, C1](c0^, c1^)
         )
 
-    @inline(.always)
     def __getitem__[
         C0: Movable & Deinitable,
         C1: Movable & Deinitable,
@@ -15439,7 +15161,6 @@ struct DocumentTag(Copyable, ImplicitlyCopyable, Movable, OpenableTag):
             _NoAttrs(), _Children3[C0, C1, C2](c0^, c1^, c2^)
         )
 
-    @inline(.always)
     def __getitem__[
         C0: Movable & Deinitable,
         C1: Movable & Deinitable,
@@ -15452,7 +15173,6 @@ struct DocumentTag(Copyable, ImplicitlyCopyable, Movable, OpenableTag):
             _NoAttrs(), _Children4[C0, C1, C2, C3](c0^, c1^, c2^, c3^)
         )
 
-    @inline(.always)
     def __getitem__[
         C0: Movable & Deinitable,
         C1: Movable & Deinitable,
@@ -15466,7 +15186,6 @@ struct DocumentTag(Copyable, ImplicitlyCopyable, Movable, OpenableTag):
             _NoAttrs(), _Children5[C0, C1, C2, C3, C4](c0^, c1^, c2^, c3^, c4^)
         )
 
-    @inline(.always)
     def __getitem__[
         C0: Movable & Deinitable,
         C1: Movable & Deinitable,
@@ -15488,7 +15207,6 @@ struct DocumentTag(Copyable, ImplicitlyCopyable, Movable, OpenableTag):
             _Children6[C0, C1, C2, C3, C4, C5](c0^, c1^, c2^, c3^, c4^, c5^),
         )
 
-    @inline(.always)
     def __getitem__[
         C0: Movable & Deinitable,
         C1: Movable & Deinitable,
@@ -15516,7 +15234,6 @@ struct DocumentTag(Copyable, ImplicitlyCopyable, Movable, OpenableTag):
             ),
         )
 
-    @inline(.always)
     def __getitem__[
         C0: Movable & Deinitable,
         C1: Movable & Deinitable,
@@ -15548,7 +15265,6 @@ struct DocumentTag(Copyable, ImplicitlyCopyable, Movable, OpenableTag):
             ),
         )
 
-    @inline(.always)
     def __getitem__[
         C0: Movable & Deinitable,
         C1: Movable & Deinitable,
@@ -15582,7 +15298,6 @@ struct DocumentTag(Copyable, ImplicitlyCopyable, Movable, OpenableTag):
             ),
         )
 
-    @inline(.always)
     def __getitem__[
         C0: Movable & Deinitable,
         C1: Movable & Deinitable,
@@ -15618,7 +15333,6 @@ struct DocumentTag(Copyable, ImplicitlyCopyable, Movable, OpenableTag):
             ),
         )
 
-    @inline(.always)
     def __getitem__[
         C0: Movable & Deinitable,
         C1: Movable & Deinitable,
@@ -15656,7 +15370,6 @@ struct DocumentTag(Copyable, ImplicitlyCopyable, Movable, OpenableTag):
             ),
         )
 
-    @inline(.always)
     def __getitem__[
         C0: Movable & Deinitable,
         C1: Movable & Deinitable,
@@ -15697,7 +15410,6 @@ struct DocumentTag(Copyable, ImplicitlyCopyable, Movable, OpenableTag):
             ),
         )
 
-    @inline(.always)
     def __getitem__[
         *Cs: AnyType
     ](self, var *children: *Cs) -> BoundDocument[_NoAttrs, *Cs] where (
@@ -15705,7 +15417,6 @@ struct DocumentTag(Copyable, ImplicitlyCopyable, Movable, OpenableTag):
     ):
         return BoundDocument[_NoAttrs, *Cs](_NoAttrs(), Tuple[*Cs](*children^))
 
-    @inline(.always)
     def __call__[
         id_o: ImmOrigin = ImmStaticOrigin,
         cls_o: ImmOrigin = ImmStaticOrigin,
@@ -15746,7 +15457,6 @@ struct DocumentTag(Copyable, ImplicitlyCopyable, Movable, OpenableTag):
         )
         return OpenDocument[_GlobalAttrs[UG]](g^)
 
-    @inline(.always)
     def __call__[
         A0: HtmlAttr,
         id_o: ImmOrigin = ImmStaticOrigin,
@@ -15794,7 +15504,6 @@ struct DocumentTag(Copyable, ImplicitlyCopyable, Movable, OpenableTag):
             AttrMerge[_GlobalAttrs[UG], A0](g^, a0^)
         )
 
-    @inline(.always)
     def __call__[
         A0: HtmlAttr,
         A1: HtmlAttr,
@@ -15846,7 +15555,6 @@ struct DocumentTag(Copyable, ImplicitlyCopyable, Movable, OpenableTag):
             )
         )
 
-    @inline(.always)
     def __call__[
         A0: HtmlAttr,
         A1: HtmlAttr,
@@ -15927,7 +15635,6 @@ def stream_outlet() -> StreamOutletNode:
     return StreamOutletNode()
 
 
-@inline(.always)
 def script_json[
     json_o: ImmOrigin,
     id_o: ImmOrigin = ImmStaticOrigin,
@@ -15962,7 +15669,6 @@ def script_json[
     )
 
 
-@inline(.always)
 def script_json[
     A0: HtmlAttr,
     json_o: ImmOrigin,
@@ -15994,7 +15700,6 @@ def script_json[
     )
 
 
-@inline(.always)
 def script_json[
     A0: HtmlAttr,
     A1: HtmlAttr,

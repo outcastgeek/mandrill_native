@@ -352,7 +352,7 @@ struct RpcServiceMiddleware[
 ](Movable, UnsafeAuditedCapture):
     var _body: SharedErasedLease
     var _evaluate: def(
-        Pointer[UInt8, MutUntrackedOrigin], SharedScope[Self.E]
+        Pointer[UInt8, MutUnsafeUntrackedOrigin], SharedScope[Self.E]
     ) thin -> Effect[Self.S, Self.E, Self.R]
 
     @staticmethod
@@ -386,7 +386,7 @@ struct RpcServiceMiddleware[
     def _body_call[
         F: def(SharedScope[Self.E]) -> Effect[Self.S, Self.E, Self.R]
     ](
-        owner: Pointer[UInt8, MutUntrackedOrigin], scope: SharedScope[Self.E]
+        owner: Pointer[UInt8, MutUnsafeUntrackedOrigin], scope: SharedScope[Self.E]
     ) -> Effect[Self.S, Self.E, Self.R]:
         return owner.unsafe_bitcast[F]()[](scope)
 

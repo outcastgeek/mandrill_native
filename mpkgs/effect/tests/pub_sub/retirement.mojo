@@ -23,13 +23,13 @@ struct Reentrant(Movable, UnsafeAuditedCapture):
 
 @fieldwise_init
 struct Observation(Movable):
-    var hub: Pointer[PreparedPubSub[Reentrant], MutUntrackedOrigin]
+    var hub: Pointer[PreparedPubSub[Reentrant], MutUnsafeUntrackedOrigin]
     var drops: Int
     var count: Int
 
 
 def observe(address: Int):
-    var state = Pointer[Observation, MutUntrackedOrigin](
+    var state = Pointer[Observation, MutUnsafeUntrackedOrigin](
         unsafe_from_address=address
     )
     state[].count = state[].hub[].subscriber_count()
@@ -48,7 +48,7 @@ def main() raises:
     )
     var observation = metadata.reserve[Observation]().initialize(
         Observation(
-            Pointer[PreparedPubSub[Reentrant], MutUntrackedOrigin](
+            Pointer[PreparedPubSub[Reentrant], MutUnsafeUntrackedOrigin](
                 unsafe_from_address=Int(Pointer(to=hub))
             ),
             0,

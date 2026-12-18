@@ -92,10 +92,13 @@ from effect_otel import (
     OTEL_SPAN_SERVER,
     OTEL_TEMPORALITY_CUMULATIVE,
     BaggageEntry,
+    ComptimeDemand,
+    ExportOutcome,
     HasOtel,
     HasOtelMemory,
     HeaderPair,
     MetricDefinitionSpec,
+    MetricKind as OtelMetricKind,
     Otel,
     OtelAttribute,
     OtelBackend,
@@ -104,6 +107,7 @@ from effect_otel import (
     OtelContext,
     OtelDemand,
     OtelError,
+    OtelErrorKind,
     OtelExportLimits,
     OtelLink,
     OtelLoggingAdapter,
@@ -122,6 +126,7 @@ from effect_otel import (
     StaticOtelCapacity,
     TraceId,
     assert_otel_c_abi_layouts,
+    comptime_query_otel_demand,
     extract_w3c,
     inject_w3c,
     query_otel_demand,
@@ -298,7 +303,7 @@ def _test_capacity() -> OtelCapacity:
         shutdown_panic_bytes=256,
         shutdown_worker_stack_bytes=1024 * 1024,
         parker_slots=4,
-        run_frame_size=2048,
+        run_frame_size=4096,
         blocking_queue_capacity=4,
         blocking_workers=1,
         context_slots=16,
@@ -940,6 +945,7 @@ def _test_full_in_memory_runtime() raises:
     providers.flush()
     var report = providers.close(True)
     assert_true(report.is_clean())
+    assert_equal(report.outcome(), ExportOutcome.succeeded)
     assert_equal(report.flush_order[0], OTEL_SIGNAL_LOGS)
     assert_equal(report.flush_order[1], OTEL_SIGNAL_TRACES)
     assert_equal(report.flush_order[2], OTEL_SIGNAL_METRICS)
@@ -1120,6 +1126,7 @@ def _run_prepared_otel_tracer_scope(
     assert_equal(providers.active_spans(), 0)
     var report = providers.close(True)
     assert_true(report.is_clean())
+    assert_equal(report.outcome(), ExportOutcome.succeeded)
     var im = providers.in_memory_stats()
     assert_equal(Int(im.finished_spans), 1)
     assert_true(providers.in_memory_has_span("prepared.otel.span"))
@@ -1170,9 +1177,88 @@ def _test_prepared_tracer_adapter_zero_leak() raises:
     _ = sealed^
 
 
+def _test_mojo13_enums_and_comptime_demand() raises:
+    # ExportOutcome native enum round-trips wire codes cleanly
+    assert_true(ExportOutcome.succeeded.is_ok())
+    assert_false(ExportOutcome.budget_expired.is_ok())
+    guard case .some(decoded_outcome) = ExportOutcome.from_wire(
+        ExportOutcome.sdk_error.to_wire()
+    ) else:
+        raise Error("expected ExportOutcome.sdk_error")
+    assert_equal(decoded_outcome, ExportOutcome.sdk_error)
+    assert_false(Bool(ExportOutcome.from_wire(UInt8(99))))
+
+    # MetricKind native enum matches rust/src/abi.rs OTEL_INSTRUMENT_* wire layout
+    assert_equal(OtelMetricKind.gauge_i64.to_wire(), UInt8(NATIVE_GAUGE_I64))
+    assert_equal(OtelMetricKind.gauge_u64.to_wire(), UInt8(NATIVE_GAUGE_U64))
+    assert_equal(NATIVE_GAUGE_I64, 4)
+    assert_equal(NATIVE_GAUGE_U64, 5)
+    assert_true(OtelMetricKind.counter_u64.is_counter())
+    assert_true(OtelMetricKind.gauge_f64.is_gauge())
+    assert_true(OtelMetricKind.histogram_u64.is_histogram())
+    var spec_from_enum = MetricDefinitionSpec.from_kind(
+        "http.requests", OtelMetricKind.counter_u64
+    )
+    guard case .some(spec_kind) = spec_from_enum.metric_kind() else:
+        raise Error("expected MetricKind.counter_u64")
+    assert_equal(spec_kind, OtelMetricKind.counter_u64)
+
+    # OtelErrorKind native enum round-trips C-ABI status codes
+    var closed_err = OtelError.from_kind(OtelErrorKind.provider_closed)
+    assert_equal(closed_err.kind(), OtelErrorKind.provider_closed)
+    assert_true(closed_err.is_provider_closed())
+    assert_true(OtelErrorKind.metric_wrong_kind.is_metric_error())
+    assert_true(OtelErrorKind.memory_budget.is_memory())
+
+    # Comptime demand evaluated via `--interpreter-libs` matches runtime `query_otel_demand`
+    comptime CT_CAP = OtelCapacity(
+        spans=16,
+        name_bytes=128,
+        annotations=8,
+        annotation_bytes=512,
+        signal_records=8,
+        signal_record_bytes=8192,
+        event_name_bytes=128,
+        signal_attributes=16,
+        signal_links=4,
+        metric_descriptors=20,
+        metric_series_per_descriptor=8,
+        metric_drafts=4,
+        metric_labels_per_series=8,
+        metric_label_bytes_per_series=512,
+        propagation_carriers=4,
+        propagation_fields=16,
+        propagation_values=32,
+        propagation_bytes=2048,
+        export_batches=4,
+        export_bytes_per_batch=4096,
+        controls_frames=32,
+        diagnostic_entries=16,
+        diagnostic_message_bytes=256,
+        diagnostic_snapshots=2,
+        lifecycle_additional_observers=2,
+        shutdown_workers=1,
+        shutdown_panic_bytes=256,
+        shutdown_worker_stack_bytes=1024 * 1024,
+        parker_slots=4,
+        run_frame_size=4096,
+        blocking_queue_capacity=4,
+        blocking_workers=1,
+        context_slots=16,
+    )
+    comptime CT_DEMAND = comptime_query_otel_demand[CT_CAP]()
+    var ct_demand: ComptimeDemand = CT_DEMAND
+    var rt_demand = query_otel_demand(CT_CAP)
+    assert_equal(ct_demand.min_total_bytes, rt_demand.min_total_bytes)
+    assert_equal(ct_demand.required_alignment, rt_demand.required_alignment)
+    assert_true(ct_demand.min_total_bytes > 0)
+    assert_true(ct_demand.required_alignment > 0)
+
+
 def main() raises:
     assert_otel_c_abi_layouts()
     _test_config_validation()
+    _test_mojo13_enums_and_comptime_demand()
     _test_undersized_refusal_and_sibling_isolation()
     _test_full_in_memory_runtime()
     _test_prepared_export_and_with_prepared_scope()

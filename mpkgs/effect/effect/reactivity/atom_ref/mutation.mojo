@@ -186,8 +186,8 @@ struct _NotifyOperation[AType: Movable & Deinitable, R: HasMemory](
 ):
     comptime E = FailureReason[AtomRefError]
     comptime A = NoneType
-    var _capture: Pointer[_Notification[Self.AType], ImmUntrackedOrigin]
-    var _env: Pointer[Self.R, MutUntrackedOrigin]
+    var _capture: Pointer[_Notification[Self.AType], ImmUnsafeUntrackedOrigin]
+    var _env: Pointer[Self.R, MutUnsafeUntrackedOrigin]
     var _program: Optional[Effect[NoneType, AtomRefError, Self.R]]
     var _graph: _GraphState[NoneType, AtomRefError, Self.R]
     var _context: Optional[RunContext]
@@ -204,8 +204,8 @@ struct _NotifyOperation[AType: Movable & Deinitable, R: HasMemory](
 
     def __init__(
         out self,
-        capture: Pointer[_Notification[Self.AType], ImmUntrackedOrigin],
-        env: Pointer[Self.R, MutUntrackedOrigin],
+        capture: Pointer[_Notification[Self.AType], ImmUnsafeUntrackedOrigin],
+        env: Pointer[Self.R, MutUnsafeUntrackedOrigin],
     ):
         self._capture = capture
         self._env = env
@@ -295,10 +295,10 @@ def _start_notification[
     A: Movable & Deinitable, R: HasMemory
 ](capture: _Notification[A], mut env: R) -> _NotifyOperation[A, R]:
     return _NotifyOperation[A, R](
-        Pointer[_Notification[A], ImmUntrackedOrigin](
+        Pointer[_Notification[A], ImmUnsafeUntrackedOrigin](
             unsafe_from_address=Int(Pointer(to=capture))
         ),
-        Pointer[R, MutUntrackedOrigin](
+        Pointer[R, MutUnsafeUntrackedOrigin](
             unsafe_from_address=Int(Pointer(to=env))
         ),
     )

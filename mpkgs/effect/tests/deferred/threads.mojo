@@ -30,7 +30,7 @@ from std.testing import assert_equal
 @fieldwise_init
 struct Producer(ParallelJob, UnsafeAuditedCapture):
     var deferred: Deferred[Int, Int]
-    var entered: Pointer[Atomic[Int64], MutUntrackedOrigin]
+    var entered: Pointer[Atomic[Int64], MutUnsafeUntrackedOrigin]
     var number: Int
     var rejected: Bool
 
@@ -46,7 +46,7 @@ struct Producer(ParallelJob, UnsafeAuditedCapture):
             fields[0] == Deferred[Int, Int]
         ), "fixture ownership shape changed; review audit"
         comptime assert (
-            fields[1] == Pointer[Atomic[Int64], MutUntrackedOrigin]
+            fields[1] == Pointer[Atomic[Int64], MutUnsafeUntrackedOrigin]
         ), "fixture ownership shape changed; review audit"
         comptime assert (
             fields[2] == Int and fields[3] == Bool
@@ -113,7 +113,7 @@ def main() raises:
     var deferred = Deferred[Int, Int].prepare(memory)
     var entered = Atomic[Int64](0)
     # Fixture atomic remains live until the MAX operation joins both workers.
-    var gate = Pointer[Atomic[Int64], MutUntrackedOrigin](
+    var gate = Pointer[Atomic[Int64], MutUnsafeUntrackedOrigin](
         unsafe_from_address=Int(Pointer(to=entered))
     )
     var jobs: Array[Producer, 2] = [

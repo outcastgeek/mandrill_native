@@ -21,6 +21,8 @@ from .backend import (
 )
 from .capabilities import HasTracingMemory
 from .config import (
+    LogSeverity,
+    SpanStatus,
     StaticTracingCapacity,
     TRACING_MAX_ANNOTATION_PAIRS,
     TRACING_MIN_ANNOTATION_PAIR_BYTES,
@@ -33,9 +35,15 @@ from .config import (
     TracingCapacity,
     TracingSegmentBudget,
 )
-from .demand import TracingDemand, query_tracing_demand
-from .errors import TracingError
+from .demand import (
+    ComptimeDemand,
+    TracingDemand,
+    comptime_query_tracing_demand,
+    query_tracing_demand,
+)
+from .errors import TracingError, TracingErrorKind
 from .ffi import (
+    BRIDGE_ID_TRACING,
     CTracingAllocatorVTable,
     CTracingCapacity,
     CTracingDemand,

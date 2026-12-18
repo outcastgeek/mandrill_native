@@ -118,7 +118,7 @@ def _install[
     var selected_scope = Pointer[ScopeOwner[SharedValue[E]], origin_of(env)](
         unsafe_from_address=Int(Pointer(to=env.scope()))
     )
-    var scope = Pointer[ScopeOwner[SharedValue[E]], MutUntrackedOrigin](
+    var scope = Pointer[ScopeOwner[SharedValue[E]], MutUnsafeUntrackedOrigin](
         unsafe_from_address=Int(selected_scope)
     )
     var rejections = _RejectionJoin[SharedValue[E]].prepare(
@@ -418,7 +418,7 @@ struct _MakeCapture[
 
 @fieldwise_init
 struct _RejectionState[E: Movable & Deinitable](Movable, UnsafeAuditedCapture):
-    var scope: Optional[Pointer[ScopeOwner[Self.E], MutUntrackedOrigin]]
+    var scope: Optional[Pointer[ScopeOwner[Self.E], MutUnsafeUntrackedOrigin]]
     var armed: Bool
     var reason: Optional[FailureReason[Self.E]]
 
@@ -471,7 +471,7 @@ struct _RejectionJoin[E: Movable & Deinitable](Movable, UnsafeAuditedCapture):
     @staticmethod
     def prepare(
         memory: PreparedMemory,
-        scope: Pointer[ScopeOwner[Self.E], MutUntrackedOrigin],
+        scope: Pointer[ScopeOwner[Self.E], MutUnsafeUntrackedOrigin],
         var context: RunContext,
     ) raises MemoryError -> Self:
         var state = (
@@ -518,7 +518,7 @@ struct _Made[
     comptime E = FailureReason[SharedValue[Self.Domain]]
     var result: Optional[Outcome[Self.A, Self.E]]
     var _unsafe_scope: Optional[
-        Pointer[ScopeOwner[SharedValue[Self.Domain]], MutUntrackedOrigin]
+        Pointer[ScopeOwner[SharedValue[Self.Domain]], MutUnsafeUntrackedOrigin]
     ]
     var _rejections: Optional[_RejectionJoin[SharedValue[Self.Domain]]]
 
@@ -532,7 +532,7 @@ struct _Made[
         var result: Optional[Outcome[Self.A, Self.E]],
         *,
         unsafe_scope: Pointer[
-            ScopeOwner[SharedValue[Self.Domain]], MutUntrackedOrigin
+            ScopeOwner[SharedValue[Self.Domain]], MutUnsafeUntrackedOrigin
         ],
         var unsafe_rejections: _RejectionJoin[SharedValue[Self.Domain]],
     ):

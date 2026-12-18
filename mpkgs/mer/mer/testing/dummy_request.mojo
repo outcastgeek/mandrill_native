@@ -1,16 +1,18 @@
-"""Zero-socket dummy request builder, minimal `DummyTestEnv`, and self-contained regional test
-arena (`MerDummyMemory`) for `@mpkgs/mer` (`mer.testing.dummy_request`).
+"""Zero-socket dummy request builder, minimal `DummyTestEnv` (`HasMerRequest`), and
+self-contained regional test arena (`MerDummyMemory`) for `@mpkgs/mer`
+(`mer.testing.dummy_request`).
 
 Enforces strict zero magic numbers, zero silent clamps, and zero out-of-`R` allocations:
 - `MerDummyMemory` computes the exact root `MemoryPlan` byte budget mathematically from
   consumer-supplied `(control_slots, control_slot_bytes, payload_slots, payload_slot_bytes,
   alignment)` via `PreparedMemory.storage_bytes` + `Partition.storage_bytes` and reports exact
   leaked active bytes via `assert_zero_leaks()`.
-- `DummyTestEnv` is the minimal `HasMemory` environment for pure-Mojo `Effect` tests, with
-  optional `effect.AtomicRef[List[String]]` callback tracing inside consumer `PreparedMemory`.
-- `DummyRequest` and `make_dummy_request` wrap `MerRequest.dummy(...)` with fluent helpers
-  (`with_header`, `with_body_text`, `with_matchdict`, `with_locale`, `with_nonce`,
-  `with_principal`, etc.) and zero-FFI pure-Mojo matchdict inspection (`dummy_matchdict`).
+- `DummyTestEnv` implements `HasMerRequest` + `HasMemory` for pure-Mojo zero-socket `Effect`
+  tests (supporting live `MerRequestState`, FIFO response/finished callbacks, `invoke_subrequest`,
+  lossless `EXCVIEW`, and `MerSecurityPolicy`), with optional `effect.AtomicRef[List[String]]`
+  callback tracing inside consumer `PreparedMemory`.
+- `DummyRequest` and `make_dummy_request` wrap unparameterized `MerRequest.dummy(...)` with
+  fluent builders and zero-FFI pure-Mojo matchdict inspection (`dummy_matchdict`).
 """
 
 from std.math import align_up
@@ -25,12 +27,19 @@ from effect import (
     RegionAllocator,
     RegionKey,
     SealedPlan,
+    SlotLease,
 )
 from effect.core.capture import UnsafeAuditedCapture, require_owned_capture
 from effect_otel import OtelRequestContext
 from effect_server_identity import ScopeIdentityGrant
 from effect_server_web import ForwardedInfo
-from ..http import MerRequest
+from ..config import (
+    HasMerRequest,
+    MerRequestState,
+    MerStateFinishedCallback,
+    MerStateResponseCallback,
+)
+from ..http import MerRequest, MerResponse
 
 
 # ---------------------------------------------------------------------------
@@ -80,44 +89,167 @@ def _active_leaked_bytes(mem: PreparedMemory) -> Int:
 
 
 # ---------------------------------------------------------------------------
-# 1. Minimal Pure Test Environment (`DummyTestEnv`)
+# 1. Minimal Pure Test Environment (`DummyTestEnv` implementing `HasMerRequest`)
 # ---------------------------------------------------------------------------
 
 
-struct DummyTestEnv(HasMemory, Movable, UnsafeAuditedCapture):
+struct DummyTestEnv(HasMemory, HasMerRequest, Movable, UnsafeAuditedCapture):
     """Minimal pure-Mojo `R` environment for zero-socket `Effect[MerResponse, MerError[E], R]` tests.
 
-    Carries the consumer's `PreparedMemory` control slab plus an optional `effect.AtomicRef`
-    trace log (0 active slots when omitted) so pure `thin` response and finished callbacks can
-    record ordered observations without ambient globals.
+    Implements `HasMerRequest` + `HasMemory` using regional `SlotLease[MerRequestState[NoneType]]`
+    so live `EXCVIEW`, tweens, `invoke_subrequest`, and `MerSecurityPolicy` execute cleanly
+    without sockets or Tokio, plus optional `effect.AtomicRef` trace logging.
     """
 
+    comptime ServicesType = NoneType
+
     var _mem: PreparedMemory
+    var _payload_alloc: RegionAllocator
+    var _services: NoneType
+    var _request_state: Optional[SlotLease[MerRequestState]]
+    var _parent_requests: List[SlotLease[MerRequestState]]
+    var _max_render_bytes: Int
+    var _max_problem_bytes: Int
     var _trace: Optional[AtomicRef[List[String]]]
 
     @staticmethod
     @inline(.always)
     def audit_capture():
-        # SAFETY: `_mem` retains its prepared slab and optional `_trace` retains
-        # an `AtomicRef` cell of owned `List[String]` entries in that same slab.
         require_owned_capture[PreparedMemory]()
+        require_owned_capture[RegionAllocator]()
 
     def __init__(
         out self,
         var mem: PreparedMemory,
+        var payload_alloc: RegionAllocator,
         var trace: Optional[AtomicRef[List[String]]] = None,
+        max_render_bytes: Int = 0,
+        max_problem_bytes: Int = 0,
     ):
         self._mem = mem^
+        self._payload_alloc = payload_alloc^
+        self._services = NoneType()
+        self._request_state = None
+        self._parent_requests = List[SlotLease[MerRequestState]]()
+        self._max_render_bytes = max_render_bytes
+        self._max_problem_bytes = max_problem_bytes
         self._trace = trace^
+
+    def __deinit__(deinit self):
+        self.finish_active_request()
+        _ = self._parent_requests^
+        _ = self._request_state^
+        _ = self._trace^
+        _ = self._payload_alloc^
+        _ = self._mem^
 
     def memory(ref self) -> ref[self] PreparedMemory:
         return self._mem
+
+    def control_memory(ref self) -> ref[self] PreparedMemory:
+        return self._mem
+
+    def asgi_cleanup_memory(ref self) -> ref[self] PreparedMemory:
+        return self._mem
+
+    def asgi_payload_allocator(ref self) -> ref[self] RegionAllocator:
+        return self._payload_alloc
+
+    def services_ref(ref self) -> ref[self] NoneType:
+        return self._services
+
+    def max_render_bytes(self) -> Int:
+        return self._max_render_bytes
+
+    def max_problem_bytes(self) -> Int:
+        return self._max_problem_bytes
+
+    def has_request_state(self) -> Bool:
+        return Bool(self._request_state)
+
+    def mer_request(ref self) -> ref[self] MerRequest:
+        return Pointer(
+            to=self._request_state.value().value().request
+        ).unsafe_origin_cast[origin_of(self)]()[]
+
+    def mer_request_state(ref self) -> ref[self] MerRequestState:
+        return Pointer(
+            to=self._request_state.value().value()
+        ).unsafe_origin_cast[origin_of(self)]()[]
+
+    def drain_response_callbacks(mut self, mut resp: MerResponse):
+        if self._request_state:
+            self._request_state.value().value().drain_response_callbacks(
+                resp, self._services
+            )
+
+    def attach_request(
+        mut self, var request: MerRequest, subrequest_depth: Int = 0
+    ) raises MemoryError -> Optional[SlotLease[MerRequestState]]:
+        var reservation = self._mem.reserve[MerRequestState]()
+        var lease = reservation^.initialize(
+            MerRequestState(request^, subrequest_depth)
+        )
+        var prev = self._request_state^
+        self._request_state = Optional(lease^)
+        return prev^
+
+    def attach_request_state(
+        mut self,
+        var lease: Optional[SlotLease[MerRequestState]],
+    ) -> Optional[SlotLease[MerRequestState]]:
+        var prev = self._request_state^
+        self._request_state = lease^
+        return prev^
+
+    def detach_request_state(
+        mut self,
+    ) -> Optional[SlotLease[MerRequestState]]:
+        var prev = self._request_state^
+        self._request_state = None
+        return prev^
+
+    def push_subrequest(
+        mut self, var request: MerRequest
+    ) raises MemoryError:
+        var next_depth = 1
+        if case .some(ref active) = self._request_state:
+            next_depth = active.value().subrequest_depth + 1
+        var prev = self.attach_request(request^, subrequest_depth=next_depth)
+        if case .some(var prev_lease) = prev^:
+            self._parent_requests.append(prev_lease^)
+
+    def pop_subrequest(mut self):
+        self.finish_active_request()
+        if len(self._parent_requests) > 0:
+            var parent_lease = self._parent_requests.pop()
+            self._request_state = Optional(parent_lease^)
+
+    def finish_active_request(mut self):
+        if case .some(var lease) = self.detach_request_state():
+            lease.value().clear_db_session()
+            lease.value().drain_finished_callbacks(self._services)
+            _ = lease^
+
+    def add_response_callback(mut self, cb: MerStateResponseCallback):
+        if self._request_state:
+            self._request_state.value().value().add_response_callback(cb)
+
+    def add_finished_callback(mut self, cb: MerStateFinishedCallback):
+        if self._request_state:
+            self._request_state.value().value().add_finished_callback(cb)
 
     def try_clone(self) raises MemoryError -> Self:
         var trace_clone: Optional[AtomicRef[List[String]]] = None
         if case .some(ref slot) = self._trace:
             trace_clone = slot.try_clone()
-        return Self(self._mem.try_clone(), trace_clone^)
+        return Self(
+            self._mem.try_clone(),
+            self._payload_alloc.try_clone(),
+            trace_clone^,
+            max_render_bytes=self._max_render_bytes,
+            max_problem_bytes=self._max_problem_bytes,
+        )
 
     def has_trace(self) -> Bool:
         return Bool(self._trace)
@@ -338,10 +470,18 @@ struct MerDummyMemory(Movable, UnsafeAuditedCapture):
     def make_env(
         self,
         var trace: Optional[AtomicRef[List[String]]] = None,
+        max_render_bytes: Int = 0,
+        max_problem_bytes: Int = 0,
     ) raises MemoryError -> DummyTestEnv:
-        """Create a fresh `DummyTestEnv` retaining this arena's control memory.
+        """Create a fresh `DummyTestEnv` retaining this arena's control and payload regions.
         """
-        return DummyTestEnv(self._control.try_clone(), trace^)
+        return DummyTestEnv(
+            self._control.try_clone(),
+            self._payload_alloc.try_clone(),
+            trace^,
+            max_render_bytes=max_render_bytes,
+            max_problem_bytes=max_problem_bytes,
+        )
 
     def prepare_trace(self) raises MemoryError -> AtomicRef[List[String]]:
         """Prepare an `effect.AtomicRef[List[String]]` callback trace log in control memory.
@@ -387,9 +527,7 @@ struct MerDummyMemory(Movable, UnsafeAuditedCapture):
 # ---------------------------------------------------------------------------
 
 
-def dummy_matchdict[
-    R: HasMemory & Deinitable
-](req: MerRequest[R], key: StaticString) -> Optional[String]:
+def dummy_matchdict(req: MerRequest, key: StaticString) -> Optional[String]:
     """Read an explicit/dispatched `matchdict` entry purely in Mojo (zero Rust FFI symbols).
     """
     for i in range(len(req._matchdict)):
@@ -398,9 +536,7 @@ def dummy_matchdict[
     return None
 
 
-def make_dummy_request[
-    R: HasMemory & Deinitable = DummyTestEnv
-](
+def make_dummy_request(
     method: String,
     path: String,
     construction: PreparedMemory,
@@ -408,10 +544,10 @@ def make_dummy_request[
     query_string: String = String(""),
     scheme: String = String("http"),
     host: String = String("localhost"),
-) raises MemoryError -> MerRequest[R]:
-    """Construct a zero-socket `MerRequest[R]` backed by consumer `construction` & `payload_alloc`.
+) raises MemoryError -> MerRequest:
+    """Construct a zero-socket unparameterized `MerRequest` backed by consumer `construction` & `payload_alloc`.
     """
-    return MerRequest[R].dummy(
+    return MerRequest.dummy(
         method,
         path,
         construction,
@@ -429,10 +565,10 @@ def make_dummy_request_from_memory(
     query_string: String = String(""),
     scheme: String = String("http"),
     host: String = String("localhost"),
-) raises MemoryError -> MerRequest[DummyTestEnv]:
-    """Construct a zero-socket `MerRequest[DummyTestEnv]` directly from `MerDummyMemory`.
+) raises MemoryError -> MerRequest:
+    """Construct a zero-socket `MerRequest` directly from `MerDummyMemory`.
     """
-    return make_dummy_request[DummyTestEnv](
+    return make_dummy_request(
         method,
         path,
         memory.control_memory(),
@@ -444,22 +580,20 @@ def make_dummy_request_from_memory(
 
 
 # ---------------------------------------------------------------------------
-# 4. Fluent Pyramid `DummyRequest[R]` Builder
+# 4. Fluent Pyramid `DummyRequest` Builder (Unparameterized)
 # ---------------------------------------------------------------------------
 
 
-struct DummyRequest[R: HasMemory & Deinitable = DummyTestEnv](
-    Movable, UnsafeAuditedCapture
-):
-    """Ergonomic Pyramid-style fluent builder wrapping a zero-socket `MerRequest[R]`.
+struct DummyRequest(Movable, UnsafeAuditedCapture):
+    """Ergonomic Pyramid-style fluent builder wrapping a zero-socket `MerRequest`.
     """
 
-    var _req: MerRequest[Self.R]
+    var _req: MerRequest
 
     @staticmethod
     @inline(.always)
     def audit_capture():
-        MerRequest[Self.R].audit_capture()
+        MerRequest.audit_capture()
 
     def __init__(
         out self,
@@ -471,7 +605,7 @@ struct DummyRequest[R: HasMemory & Deinitable = DummyTestEnv](
         scheme: String = String("http"),
         host: String = String("localhost"),
     ) raises MemoryError:
-        self._req = make_dummy_request[Self.R](
+        self._req = make_dummy_request(
             method,
             path,
             construction,
@@ -481,7 +615,7 @@ struct DummyRequest[R: HasMemory & Deinitable = DummyTestEnv](
             host=host,
         )
 
-    def __init__(out self, *, var request: MerRequest[Self.R]):
+    def __init__(out self, *, var request: MerRequest):
         self._req = request^
 
     @staticmethod
@@ -604,16 +738,16 @@ struct DummyRequest[R: HasMemory & Deinitable = DummyTestEnv](
     # Materialization & Read Accessors
     # -----------------------------------------------------------------------
 
-    def build(deinit self) -> MerRequest[Self.R]:
-        """Unwrap and transfer the configured `MerRequest[R]`."""
+    def build(deinit self) -> MerRequest:
+        """Unwrap and transfer the configured `MerRequest`."""
         return self._req^
 
-    def into_request(deinit self) -> MerRequest[Self.R]:
-        """Alias for `build()` returning the owned `MerRequest[R]`."""
+    def into_request(deinit self) -> MerRequest:
+        """Alias for `build()` returning the owned `MerRequest`."""
         return self._req^
 
-    def as_request(ref self) -> ref[self] MerRequest[Self.R]:
-        """Borrow the inner `MerRequest[R]` (mutability follows `self`)."""
+    def as_request(ref self) -> ref[self] MerRequest:
+        """Borrow the inner `MerRequest` (mutability follows `self`)."""
         return self._req
 
     def matchdict(self, key: StaticString) -> Optional[String]:

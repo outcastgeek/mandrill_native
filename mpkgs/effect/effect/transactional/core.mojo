@@ -110,8 +110,8 @@ struct TransactionDomainError(Movable, Writable):
 
 @fieldwise_init
 struct _RetryRecord(Movable):
-    var previous: Optional[Pointer[Self, MutUntrackedOrigin]]
-    var next: Optional[Pointer[Self, MutUntrackedOrigin]]
+    var previous: Optional[Pointer[Self, MutUnsafeUntrackedOrigin]]
+    var next: Optional[Pointer[Self, MutUnsafeUntrackedOrigin]]
     var linked: Bool
     var signaled: Bool
     var wake: Optional[_RunWake]
@@ -123,7 +123,7 @@ struct _Domain(Movable):
     var gate: BlockingSpinLock
     var epoch: Atomic[UInt64]
     var next_id: UInt64
-    var waiters: Optional[Pointer[_RetryRecord, MutUntrackedOrigin]]
+    var waiters: Optional[Pointer[_RetryRecord, MutUnsafeUntrackedOrigin]]
     var capacity: PreparedTransactionCapacity
     var prepared: Bool
     var cells: Int
@@ -143,7 +143,7 @@ struct _Domain(Movable):
         self.journals = 0
         self.retry_waiters = 0
 
-    def unlink(mut self, record: Pointer[_RetryRecord, MutUntrackedOrigin]):
+    def unlink(mut self, record: Pointer[_RetryRecord, MutUnsafeUntrackedOrigin]):
         if not record[].linked:
             return
         if case .some(previous) = record[].previous:
@@ -812,19 +812,19 @@ struct _Visit[T: Movable & Deinitable](Movable):
 struct _Entry(Movable):
     var id: UInt64
     var capture: ErasedLease
-    var valid: def(Pointer[UInt8, MutUntrackedOrigin]) thin -> Bool
-    var written: def(Pointer[UInt8, MutUntrackedOrigin]) thin -> Bool
-    var incrementable: def(Pointer[UInt8, MutUntrackedOrigin]) thin -> Bool
-    var commit: def(Pointer[UInt8, MutUntrackedOrigin], UInt64) thin -> NoneType
+    var valid: def(Pointer[UInt8, MutUnsafeUntrackedOrigin]) thin -> Bool
+    var written: def(Pointer[UInt8, MutUnsafeUntrackedOrigin]) thin -> Bool
+    var incrementable: def(Pointer[UInt8, MutUnsafeUntrackedOrigin]) thin -> Bool
+    var commit: def(Pointer[UInt8, MutUnsafeUntrackedOrigin], UInt64) thin -> NoneType
     var copy: def(
-        Pointer[UInt8, MutUntrackedOrigin], PreparedMemory, Bool
+        Pointer[UInt8, MutUnsafeUntrackedOrigin], PreparedMemory, Bool
     ) thin raises MemoryError -> ErasedLease
     var observe: def(
-        Pointer[UInt8, MutUntrackedOrigin], PreparedMemory
+        Pointer[UInt8, MutUnsafeUntrackedOrigin], PreparedMemory
     ) thin raises MemoryError -> ErasedLease
-    var clear: def(Pointer[UInt8, MutUntrackedOrigin]) thin -> NoneType
+    var clear: def(Pointer[UInt8, MutUnsafeUntrackedOrigin]) thin -> NoneType
     var release_snapshot: def(
-        Pointer[UInt8, MutUntrackedOrigin]
+        Pointer[UInt8, MutUnsafeUntrackedOrigin]
     ) thin -> NoneType
     var next: Optional[SlotLease[Self]]
 
@@ -835,7 +835,7 @@ struct Journal(Movable):
     var _unsafe_head: Optional[SlotLease[_Entry]]
     var _unsafe_reads: Int
     var _unsafe_writes: Int
-    var _unsafe_context: Optional[Pointer[RunContext, MutUntrackedOrigin]]
+    var _unsafe_context: Optional[Pointer[RunContext, MutUnsafeUntrackedOrigin]]
     var _unsafe_backing: Optional[PoolLease[_JournalBacking]]
 
     def __init__(out self, domain: TransactionDomain) raises MemoryError:
@@ -902,10 +902,10 @@ struct Journal(Movable):
 
     def _unsafe_find(
         self, id: UInt64
-    ) -> Optional[Pointer[_Entry, MutUntrackedOrigin]]:
+    ) -> Optional[Pointer[_Entry, MutUnsafeUntrackedOrigin]]:
         if not self._unsafe_head:
             return None
-        var pointer = Pointer[_Entry, MutUntrackedOrigin](
+        var pointer = Pointer[_Entry, MutUnsafeUntrackedOrigin](
             unsafe_from_address=Int(
                 Pointer(to=self._unsafe_head.value().value())
             )
@@ -915,7 +915,7 @@ struct Journal(Movable):
                 return pointer
             if not pointer[].next:
                 return None
-            pointer = Pointer[_Entry, MutUntrackedOrigin](
+            pointer = Pointer[_Entry, MutUnsafeUntrackedOrigin](
                 unsafe_from_address=Int(
                     Pointer(to=pointer[].next.value().value())
                 )
@@ -924,27 +924,27 @@ struct Journal(Movable):
     @staticmethod
     def _valid[
         T: Movable & Deinitable
-    ](pointer: Pointer[UInt8, MutUntrackedOrigin]) -> Bool:
+    ](pointer: Pointer[UInt8, MutUnsafeUntrackedOrigin]) -> Bool:
         var visit = pointer.unsafe_bitcast[_Visit[T]]()
         return visit[].cell.value().version == visit[].version
 
     @staticmethod
     def _written[
         T: Movable & Deinitable
-    ](pointer: Pointer[UInt8, MutUntrackedOrigin]) -> Bool:
+    ](pointer: Pointer[UInt8, MutUnsafeUntrackedOrigin]) -> Bool:
         return Bool(pointer.unsafe_bitcast[_Visit[T]]()[].staged)
 
     @staticmethod
     def _incrementable[
         T: Movable & Deinitable
-    ](pointer: Pointer[UInt8, MutUntrackedOrigin]) -> Bool:
+    ](pointer: Pointer[UInt8, MutUnsafeUntrackedOrigin]) -> Bool:
         var visit = pointer.unsafe_bitcast[_Visit[T]]()
         return not visit[].staged or visit[].cell.value().version != UInt64.max
 
     @staticmethod
     def _commit[
         T: Movable & Deinitable
-    ](pointer: Pointer[UInt8, MutUntrackedOrigin], version: UInt64):
+    ](pointer: Pointer[UInt8, MutUnsafeUntrackedOrigin], version: UInt64):
         _ = version
         var visit = pointer.unsafe_bitcast[_Visit[T]]()
         if visit[].staged:
@@ -960,7 +960,7 @@ struct Journal(Movable):
     def _copy[
         T: Movable & Deinitable
     ](
-        pointer: Pointer[UInt8, MutUntrackedOrigin],
+        pointer: Pointer[UInt8, MutUnsafeUntrackedOrigin],
         memory: PreparedMemory,
         writes: Bool,
     ) raises MemoryError -> ErasedLease:
@@ -990,7 +990,7 @@ struct Journal(Movable):
     def _observe[
         T: Movable & Deinitable
     ](
-        pointer: Pointer[UInt8, MutUntrackedOrigin], memory: PreparedMemory
+        pointer: Pointer[UInt8, MutUnsafeUntrackedOrigin], memory: PreparedMemory
     ) raises MemoryError -> ErasedLease:
         comptime assert (
             size_of[_Visit[T]]() == size_of[_Visit[NoneType]]()
@@ -1011,19 +1011,19 @@ struct Journal(Movable):
     @staticmethod
     def _clear[
         T: Movable & Deinitable
-    ](pointer: Pointer[UInt8, MutUntrackedOrigin]):
+    ](pointer: Pointer[UInt8, MutUnsafeUntrackedOrigin]):
         pointer.unsafe_bitcast[_Visit[T]]()[].staged = None
 
     @staticmethod
     def _release_snapshot[
         T: Movable & Deinitable
-    ](pointer: Pointer[UInt8, MutUntrackedOrigin]):
+    ](pointer: Pointer[UInt8, MutUnsafeUntrackedOrigin]):
         pointer.unsafe_bitcast[_Visit[T]]()[].snapshot = None
 
     def _unsafe_visit[
         T: Movable & Deinitable
     ](mut self, reference: TxRef[T]) raises JournalError -> Pointer[
-        _Visit[T], MutUntrackedOrigin
+        _Visit[T], MutUnsafeUntrackedOrigin
     ]:
         comptime assert (
             size_of[_Visit[T]]() == size_of[_Visit[NoneType]]()
@@ -1127,7 +1127,7 @@ struct Journal(Movable):
     def _unsafe_each_valid(self) -> Bool:
         if not self._unsafe_head:
             return True
-        var node = Pointer[_Entry, MutUntrackedOrigin](
+        var node = Pointer[_Entry, MutUnsafeUntrackedOrigin](
             unsafe_from_address=Int(
                 Pointer(to=self._unsafe_head.value().value())
             )
@@ -1137,7 +1137,7 @@ struct Journal(Movable):
                 return False
             if not node[].next:
                 return True
-            node = Pointer[_Entry, MutUntrackedOrigin](
+            node = Pointer[_Entry, MutUnsafeUntrackedOrigin](
                 unsafe_from_address=Int(Pointer(to=node[].next.value().value()))
             )
 
@@ -1152,7 +1152,7 @@ struct Journal(Movable):
             ):
                 raise JournalError(JournalError.Conflict, None)
             if self._unsafe_head:
-                var node = Pointer[_Entry, MutUntrackedOrigin](
+                var node = Pointer[_Entry, MutUnsafeUntrackedOrigin](
                     unsafe_from_address=Int(
                         Pointer(to=self._unsafe_head.value().value())
                     )
@@ -1163,7 +1163,7 @@ struct Journal(Movable):
                         raise JournalError(JournalError.VersionExhausted, None)
                     if not node[].next:
                         break
-                    node = Pointer[_Entry, MutUntrackedOrigin](
+                    node = Pointer[_Entry, MutUnsafeUntrackedOrigin](
                         unsafe_from_address=Int(
                             Pointer(to=node[].next.value().value())
                         )
@@ -1172,7 +1172,7 @@ struct Journal(Movable):
                     if current_epoch == UInt64.max:
                         raise JournalError(JournalError.VersionExhausted, None)
                     var next_epoch = current_epoch + 1
-                    node = Pointer[_Entry, MutUntrackedOrigin](
+                    node = Pointer[_Entry, MutUnsafeUntrackedOrigin](
                         unsafe_from_address=Int(
                             Pointer(to=self._unsafe_head.value().value())
                         )
@@ -1181,7 +1181,7 @@ struct Journal(Movable):
                         node[].commit(node[].capture._unsafe_data(), next_epoch)
                         if not node[].next:
                             break
-                        node = Pointer[_Entry, MutUntrackedOrigin](
+                        node = Pointer[_Entry, MutUnsafeUntrackedOrigin](
                             unsafe_from_address=Int(
                                 Pointer(to=node[].next.value().value())
                             )
@@ -1196,7 +1196,7 @@ struct Journal(Movable):
         self._unsafe_writes = 0
         if not self._unsafe_head:
             return
-        var node = Pointer[_Entry, MutUntrackedOrigin](
+        var node = Pointer[_Entry, MutUnsafeUntrackedOrigin](
             unsafe_from_address=Int(
                 Pointer(to=self._unsafe_head.value().value())
             )
@@ -1205,7 +1205,7 @@ struct Journal(Movable):
             node[].clear(node[].capture._unsafe_data())
             if not node[].next:
                 return
-            node = Pointer[_Entry, MutUntrackedOrigin](
+            node = Pointer[_Entry, MutUnsafeUntrackedOrigin](
                 unsafe_from_address=Int(Pointer(to=node[].next.value().value()))
             )
 
@@ -1228,7 +1228,7 @@ struct Journal(Movable):
         # makes value slots reusable while the attempt waits for a change.
         if not self._unsafe_head:
             return
-        var node = Pointer[_Entry, MutUntrackedOrigin](
+        var node = Pointer[_Entry, MutUnsafeUntrackedOrigin](
             unsafe_from_address=Int(
                 Pointer(to=self._unsafe_head.value().value())
             )
@@ -1237,7 +1237,7 @@ struct Journal(Movable):
             node[].release_snapshot(node[].capture._unsafe_data())
             if not node[].next:
                 return
-            node = Pointer[_Entry, MutUntrackedOrigin](
+            node = Pointer[_Entry, MutUnsafeUntrackedOrigin](
                 unsafe_from_address=Int(Pointer(to=node[].next.value().value()))
             )
 
@@ -1253,7 +1253,7 @@ struct Journal(Movable):
         var result = ObservedJournal(domain^, None, backing^)
         if not self._unsafe_head:
             return result^
-        var node = Pointer[_Entry, MutUntrackedOrigin](
+        var node = Pointer[_Entry, MutUnsafeUntrackedOrigin](
             unsafe_from_address=Int(
                 Pointer(to=self._unsafe_head.value().value())
             )
@@ -1278,7 +1278,7 @@ struct Journal(Movable):
             )
             if not node[].next:
                 return result^
-            node = Pointer[_Entry, MutUntrackedOrigin](
+            node = Pointer[_Entry, MutUnsafeUntrackedOrigin](
                 unsafe_from_address=Int(Pointer(to=node[].next.value().value()))
             )
 
@@ -1294,7 +1294,7 @@ struct Journal(Movable):
     ) raises MemoryError:
         if not observed._unsafe_head:
             return
-        var node = Pointer[_Entry, MutUntrackedOrigin](
+        var node = Pointer[_Entry, MutUnsafeUntrackedOrigin](
             unsafe_from_address=Int(
                 Pointer(to=observed._unsafe_head.value().value())
             )
@@ -1345,7 +1345,7 @@ struct Journal(Movable):
                 )
             if not node[].next:
                 return
-            node = Pointer[_Entry, MutUntrackedOrigin](
+            node = Pointer[_Entry, MutUnsafeUntrackedOrigin](
                 unsafe_from_address=Int(Pointer(to=node[].next.value().value()))
             )
 
@@ -1371,7 +1371,7 @@ struct ObservedJournal(Movable):
         # Caller holds this observation's existing domain gate.
         if not self._unsafe_head:
             return True
-        var node = Pointer[_Entry, MutUntrackedOrigin](
+        var node = Pointer[_Entry, MutUnsafeUntrackedOrigin](
             unsafe_from_address=Int(
                 Pointer(to=self._unsafe_head.value().value())
             )
@@ -1381,7 +1381,7 @@ struct ObservedJournal(Movable):
                 return False
             if not node[].next:
                 return True
-            node = Pointer[_Entry, MutUntrackedOrigin](
+            node = Pointer[_Entry, MutUnsafeUntrackedOrigin](
                 unsafe_from_address=Int(Pointer(to=node[].next.value().value()))
             )
 

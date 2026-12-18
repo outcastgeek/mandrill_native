@@ -59,9 +59,9 @@ def rearm_ownership() raises:
 
 @fieldwise_init
 struct CloseProbe(Movable, UnsafeAuditedCapture):
-    var queue: Pointer[PreparedQueue[Self], MutUntrackedOrigin]
-    var busy: Pointer[Int, MutUntrackedOrigin]
-    var no_work: Pointer[Int, MutUntrackedOrigin]
+    var queue: Pointer[PreparedQueue[Self], MutUnsafeUntrackedOrigin]
+    var busy: Pointer[Int, MutUnsafeUntrackedOrigin]
+    var no_work: Pointer[Int, MutUnsafeUntrackedOrigin]
     var check: Bool
 
     @staticmethod
@@ -94,13 +94,13 @@ def active_cleanup() raises:
     )
     var busy = 0
     var no_work = 0
-    var queue_pointer = Pointer[PreparedQueue[CloseProbe], MutUntrackedOrigin](
+    var queue_pointer = Pointer[PreparedQueue[CloseProbe], MutUnsafeUntrackedOrigin](
         unsafe_from_address=Int(Pointer(to=queue))
     )
-    var busy_pointer = Pointer[Int, MutUntrackedOrigin](
+    var busy_pointer = Pointer[Int, MutUnsafeUntrackedOrigin](
         unsafe_from_address=Int(Pointer(to=busy))
     )
-    var no_work_pointer = Pointer[Int, MutUntrackedOrigin](
+    var no_work_pointer = Pointer[Int, MutUnsafeUntrackedOrigin](
         unsafe_from_address=Int(Pointer(to=no_work))
     )
     var context = RunContext()

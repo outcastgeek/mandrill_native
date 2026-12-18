@@ -263,7 +263,7 @@ struct AssociationClaim[
 ](Movable, UnsafeAuditedCapture):
     var owner: SharedErasedLease
     var generation: Optional[UInt128]
-    var release: def(Pointer[UInt8, MutUntrackedOrigin], UInt128) thin -> None
+    var release: def(Pointer[UInt8, MutUnsafeUntrackedOrigin], UInt128) thin -> None
 
     @staticmethod
     @inline(.always)
@@ -278,7 +278,7 @@ struct AssociationClaim[
         var unsafe_owner: SharedErasedLease,
         generation: Optional[UInt128],
         unsafe_release: def(
-            Pointer[UInt8, MutUntrackedOrigin], UInt128
+            Pointer[UInt8, MutUnsafeUntrackedOrigin], UInt128
         ) thin -> None,
     ):
         self.owner = unsafe_owner^
@@ -288,7 +288,7 @@ struct AssociationClaim[
     @staticmethod
     def from_owner[
         C: Movable & Deinitable,
-        release: def(Pointer[C, MutUntrackedOrigin], UInt128) thin -> None,
+        release: def(Pointer[C, MutUnsafeUntrackedOrigin], UInt128) thin -> None,
     ](generation: Optional[UInt128], var owner: SharedSlot[C]) -> Self:
         require_owned_capture[C]()
         return Self(
@@ -300,8 +300,8 @@ struct AssociationClaim[
     @staticmethod
     def _release[
         C: Movable & Deinitable,
-        callback: def(Pointer[C, MutUntrackedOrigin], UInt128) thin -> None,
-    ](owner: Pointer[UInt8, MutUntrackedOrigin], generation: UInt128):
+        callback: def(Pointer[C, MutUnsafeUntrackedOrigin], UInt128) thin -> None,
+    ](owner: Pointer[UInt8, MutUnsafeUntrackedOrigin], generation: UInt128):
         callback(owner.unsafe_bitcast[C](), generation)
 
     def __deinit__(deinit self):

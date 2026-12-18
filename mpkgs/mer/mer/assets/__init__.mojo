@@ -3,8 +3,8 @@ and RFC 9110 `FileRangeRequest` delivery for `@mpkgs/mer` (`mer.assets`).
 """
 
 from effect_server_web import (
-    EmbeddedViteAsset,
     EmbeddedViteAssets,
+    StaticAssetView,
     ViteAssetPolicy,
 )
 from .cache_buster import (

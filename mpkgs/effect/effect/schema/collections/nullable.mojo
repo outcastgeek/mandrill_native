@@ -91,7 +91,7 @@ struct NullableCodec[
             selected = memory.try_clone()
         except error:
             raise SchemaIssue.backing(error)
-        var ast = SchemaAst.new(SchemaShape.union(children^), memory)
+        var ast = SchemaAst.new(SchemaShape.sum(children^), memory)
         return Self(
             element=element^,
             output=output^,

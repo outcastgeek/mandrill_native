@@ -14,7 +14,7 @@ from ..memory.layout import MemoryLayout
 from ..runtime.poll import RunContext
 from ..runtime.wake import _RunWake, _schedule_resume
 
-comptime _Address = Pointer[UInt8, MutUntrackedOrigin]
+comptime _Address = Pointer[UInt8, MutUnsafeUntrackedOrigin]
 comptime _NoticePoll = def(_Address, mut RunContext) thin -> Bool
 
 
@@ -42,7 +42,7 @@ struct _NoticeState(Movable, UnsafeAuditedCapture):
     var gate: BlockingSpinLock
     var wake: _RunWake
     var head: Optional[SharedSlot[_NoticeRecord]]
-    var tail: Optional[Pointer[_NoticeRecord, MutUntrackedOrigin]]
+    var tail: Optional[Pointer[_NoticeRecord, MutUnsafeUntrackedOrigin]]
     var closing: Bool
     var pending: Int
     var settled: Atomic[Int64]
@@ -156,7 +156,7 @@ struct NoticeTicket(Movable, UnsafeAuditedCapture):
 
 
 struct NoticeDrainer(Movable, UnsafeAuditedCapture):
-    comptime Task = RaisingTask[NoneType, MutUntrackedOrigin._mlir_origin]
+    comptime Task = RaisingTask[NoneType, MutUnsafeUntrackedOrigin._mlir_origin]
     var queue: NoticeQueue
     var task: Optional[Self.Task]
 
@@ -226,7 +226,7 @@ struct NoticeDrainer(Movable, UnsafeAuditedCapture):
 
 
 __async def _drain_notices(
-    state: Pointer[_NoticeState, MutUntrackedOrigin]
+    state: Pointer[_NoticeState, MutUnsafeUntrackedOrigin]
 ) raises -> NoneType:
     while True:
         var record: Optional[SharedSlot[_NoticeRecord]] = None

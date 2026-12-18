@@ -1,3 +1,4 @@
+# expected-error: ServerLimits: app_pct slice is below minimum Mojo MerControlSeg + MerAsgiDriverSeg + MerAsgiCleanupSeg + MerAsgiPayloadSeg layout floor
 """Negative proof #30: Static `memory=32 * KB` violating Mojo driver/control/payload slot layout floor MUST fail to compile."""
 
 from mer import Configurator, GET, KB, ServerLimits

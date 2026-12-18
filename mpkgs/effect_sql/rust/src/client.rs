@@ -2,17 +2,19 @@
 //!
 //! Prepares all 7 disjoint SQL partitions inside the consumer's dedicated `Region[SqlSegment]`,
 //! shares an injected `SharedTokioHandle` (zero duplicate Tokio thread pools), enforces
-//! `SqlClient::validate_native_memory` honesty, stages 0-, 1-, and 2-parameter statements
-//! directly into `PreparedSqlStatement` via `sql! { prepared_statement; ... }` (with zero
-//! `Mutex` and zero heap copies), drives standalone SQL operations and migrations through
-//! `SqlClient` / `SqlMigrator` Effects on regional `RunFrames`, and exposes direct Rust
-//! `&SqlKernel` / `&SqlClient` accessors for sibling Rust bridges (`effect_server_identity`,
-//! `effect_server_web`).
+//! `SqlClient::validate_native_memory` honesty, stages ANY number of typed C-ABI parameters
+//! directly into `PreparedSqlStatement` via `sql! { prepared_statement; ... }` (zero heap
+//! fallback, zero magic arity limits), wires native Turso MVCC / encryption / sync /
+//! experimental features, attaches redacted `effect_sql::observe` telemetry, and exposes direct
+//! Rust `&SqlKernel` / `&SqlClient` accessors for sibling Rust bridges.
 
 use crate::abi::{
-    SQL_PARAM_BLOB, SQL_PARAM_FLOAT64, SQL_PARAM_INT64, SQL_PARAM_NULL, SQL_PARAM_TEXT,
-    SqlCapacities, SqlConnectOptions, SqlErrorMeta, SqlMemoryReport, SqlParam, SqlSegmentBudget,
-    SqlStatus,
+    SQL_EXP_ATTACH, SQL_EXP_CUSTOM_TYPES, SQL_EXP_GENERATED_COLUMNS, SQL_EXP_INDEX_METHOD,
+    SQL_EXP_KNOWN_MASK, SQL_EXP_MATERIALIZED_VIEWS, SQL_EXP_MULTIPROCESS_WAL,
+    SQL_EXP_MVCC_PASSIVE_CHECKPOINT, SQL_EXP_VACUUM, SQL_EXP_WITHOUT_ROWID, SQL_PARAM_BLOB,
+    SQL_PARAM_FLOAT64, SQL_PARAM_INT64, SQL_PARAM_NULL, SQL_PARAM_TEXT, SqlCapacities,
+    SqlCompletionRecord, SqlConnectOptions, SqlErrorMeta, SqlMemoryReport, SqlObserverCallbacks,
+    SqlParam, SqlSegmentBudget, SqlStatus, obs_op_code,
 };
 use crate::demand::{
     RUN_CLEANUP_CANCELLATION_LISTENERS, batch_capacity, batch_results_capacity, compute_sql_demand,
@@ -31,41 +33,165 @@ use effect::memory::{
     RunFrames, SlotLease, SlotPool,
 };
 use effect::{
-    Cancellation, Effect, EffectConstruction, EffectEnvironment, Exit, PreparedCleanupConfig,
-    PreparedCleanupPool, PreparedPanicPool, effect, effect_future, effect_try_future, memory_vec,
+    Cancellation, Defect, Effect, EffectConstruction, EffectEnvironment, Exit,
+    PreparedCleanupConfig, PreparedCleanupPool, PreparedPanicPool, effect, effect_future,
+    effect_try_future, memory_vec,
 };
 use effect_sql::kernel::SqlKernel;
-use effect_sql::sqlx::{TursoConnectOptions, TursoPool, TursoPoolOptions, TursoRow};
+use effect_sql::sqlx::{
+    TursoConnectOptions, TursoEncryptionOptions, TursoExperimentalFeature, TursoPool,
+    TursoPoolOptions, TursoRow,
+};
 use effect_sql::{
-    PreparedNativeRowsError, PreparedSqlBatchItem, PreparedSqlBatchPool, PreparedSqlRowLanes,
-    PreparedSqlRowsPool, PreparedSqlSessionPool, PreparedSqlStatement, PreparedSqlStatementPool,
-    SqlClient, SqlError, SqlStatement, sql,
+    PreparedNativeRowsError, PreparedSqlBatchItem, PreparedSqlBatchPool, PreparedSqlBindingRef,
+    PreparedSqlRowLanes, PreparedSqlRowsPool, PreparedSqlSessionPool, PreparedSqlStatement,
+    PreparedSqlStatementPool, SqlClient, SqlCompletion, SqlError, SqlObservation, SqlOperation,
+    observe, sql,
 };
 use mojo_effect_bridge::abi::MojoAllocatorVTable;
 use mojo_effect_bridge::allocator::{VTableDropGuard, regional_into_raw, regional_owner_in};
-use mojo_effect_bridge::tokio_runtime::SharedTokioHandle;
+use mojo_effect_bridge::tokio_runtime::{SharedTokioHandle, TokioClock, TokioProviders};
 use std::alloc::Layout;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
-/// Maximum parameter count staged directly via `sql! { prepared_statement; ... }` without
-/// wrapping a dynamic `SqlStatement` in `with_statement_slot` (`effect_using!`).
-pub(crate) const MAX_DIRECT_PREPARED_PARAMS: usize = 2;
+/// No-op observer returned only if `select_sql_observer` is evaluated before registration.
+struct NoopSqlObserver;
 
-/// Lightweight Effect environment forwarding host cancellation from `SharedTokioHandle`.
+impl SqlObservation for NoopSqlObserver {
+    fn completed(&self, _completion: SqlCompletion) {}
+    fn diagnostic(&self, _defect: Defect) {}
+}
+
+/// Redacted C-ABI SQL observer backed by consumer-supplied callback pointers.
+pub struct CallbackSqlObserver {
+    callbacks: SqlObserverCallbacks,
+    armed: AtomicBool,
+}
+
+// SAFETY: consumer guarantees `callbacks.ctx`, `on_completed`, and `drop_ctx` are safe to
+// invoke from any Tokio worker thread while the owning `SqlBridgeClient` is alive.
+unsafe impl Send for CallbackSqlObserver {}
+// SAFETY: same thread-safety contract as `Send` above.
+unsafe impl Sync for CallbackSqlObserver {}
+
+impl CallbackSqlObserver {
+    /// Wrap validated consumer callback pointers.
+    #[must_use]
+    pub const fn new(callbacks: SqlObserverCallbacks) -> Self {
+        Self {
+            callbacks,
+            armed: AtomicBool::new(true),
+        }
+    }
+
+    /// Disarm `drop_ctx` when observer registration is rejected so caller retains ownership.
+    pub fn disarm(&self) {
+        self.armed.store(false, Ordering::Release);
+    }
+}
+
+impl SqlObservation for CallbackSqlObserver {
+    fn completed(&self, completion: SqlCompletion) {
+        if let Some(cb) = self.callbacks.on_completed {
+            let duration_nanos = u64::try_from(completion.duration.as_nanos()).unwrap_or(u64::MAX);
+            let (has_count, count) = completion.result_count.map_or((0, 0), |c| (1, c));
+            let record = SqlCompletionRecord {
+                operation: obs_op_code(completion.operation),
+                succeeded: u8::from(completion.business.succeeded),
+                defected: u8::from(completion.business.defected),
+                interrupted: u8::from(completion.business.interrupted),
+                cleanup_failed: u8::from(completion.cleanup_failed),
+                has_result_count: has_count,
+                pad: [0; 2],
+                duration_nanos,
+                result_count: count,
+            };
+            // SAFETY: consumer guarantees `callbacks.ctx` and `cb` are valid while registered.
+            unsafe { cb(self.callbacks.ctx, &raw const record) };
+        }
+    }
+
+    fn diagnostic(&self, _defect: Defect) {}
+}
+
+impl Drop for CallbackSqlObserver {
+    fn drop(&mut self) {
+        if self.armed.load(Ordering::Acquire)
+            && let Some(drop_fn) = self.callbacks.drop_ctx
+        {
+            // SAFETY: consumer transferred `callbacks.ctx` ownership to this observer.
+            unsafe { drop_fn(self.callbacks.ctx) };
+        }
+    }
+}
+
+/// Shared observer selector function pointer used by both `maybe_observe` and upfront demand math.
+pub(crate) fn select_sql_observer(env: &SqlEffectEnv) -> Arc<dyn SqlObservation> {
+    env.observer()
+        .unwrap_or_else(|| Arc::new(NoopSqlObserver))
+}
+
+/// Shared zero-count projector for operations without a scalar row count.
+pub(crate) const fn count_none<A>(_value: &A) -> Option<u64> {
+    None
+}
+
+/// Shared row/affected count projector for `u64` SQL results.
+#[allow(clippy::trivially_copy_pass_by_ref, clippy::unnecessary_wraps)]
+pub(crate) const fn count_u64(value: &u64) -> Option<u64> {
+    Some(*value)
+}
+
+/// Lightweight Effect environment forwarding host cancellation, monotonic `TokioClock`, and
+/// optional redacted SQL observer from `SharedTokioHandle`.
 #[derive(EffectEnvironment)]
-#[effect_environment(cancellation = cancellation)]
+#[effect_environment(
+    cancellation = cancellation,
+    clock(provider = TokioClock, get = &self.providers.clock)
+)]
 pub struct SqlEffectEnv {
     /// Cooperative host cancellation token shared from `SharedTokioHandle`.
     cancellation: Cancellation,
+    /// Shared regional `TokioProviders` supplying monotonic `TokioClock` for `effect_sql::observe`.
+    providers: RegionalOwner<TokioProviders, RegionAllocator<'static>>,
+    /// Lock-free once-initialized redacted SQL observer registered by the consumer.
+    observer: OnceLock<Arc<dyn SqlObservation>>,
 }
 
 impl SqlEffectEnv {
-    /// Wrap the host cooperative `Cancellation` token for SQL `Effect` execution.
+    /// Construct the SQL Effect environment from the host's cooperative `Cancellation` and `TokioProviders`.
     #[must_use]
-    pub const fn new(cancellation: Cancellation) -> Self {
-        Self { cancellation }
+    pub const fn new(
+        cancellation: Cancellation,
+        providers: RegionalOwner<TokioProviders, RegionAllocator<'static>>,
+    ) -> Self {
+        Self {
+            cancellation,
+            providers,
+            observer: OnceLock::new(),
+        }
+    }
+
+    /// Register a redacted SQL observer once (lock-free; rejects duplicate registration).
+    ///
+    /// # Errors
+    /// Returns `SqlStatus::Consumed` if an observer is already registered.
+    pub fn set_observer(&self, observer: Arc<dyn SqlObservation>) -> Result<(), SqlStatus> {
+        self.observer.set(observer).map_err(|_| SqlStatus::Consumed)
+    }
+
+    /// Return `true` if a redacted SQL observer has already been registered.
+    #[must_use]
+    pub fn has_observer(&self) -> bool {
+        self.observer.get().is_some()
+    }
+
+    /// Read the registered SQL observer without locking.
+    #[must_use]
+    pub fn observer(&self) -> Option<Arc<dyn SqlObservation>> {
+        self.observer.get().cloned()
     }
 }
 
@@ -89,49 +215,10 @@ pub fn exit_to_sql_result<A>(exit: Exit<A, SqlError>) -> Result<A, SqlError> {
     }
 }
 
-/// Move-only staged SQL statement backed by `REGION_SQL_STATEMENTS` (ZERO `Mutex`).
-///
-/// - `Prepared`: 0-, 1-, and 2-parameter statements bound directly into
-///   `PreparedSqlStatement` via `sql! { prepared_statement; ... }` (zero heap allocs).
-/// - `Dynamic`: `>= 3` runtime-typed C-ABI parameters where untouched `sql! { prepared_statement; ... }`
-///   cannot loop over dynamic `SqlParam` discriminants under `-F manual-dsl-construction`,
-///   retaining the compiled `SqlStatement` alongside its admitted `REGION_SQL_STATEMENTS` slot.
-pub enum StagedSqlStatement {
-    /// 0-, 1-, or 2-parameter statement stored directly in `REGION_SQL_STATEMENTS`.
-    Prepared(PreparedSqlStatement),
-    /// Dynamic `>= 3`-parameter statement retaining its admitted `REGION_SQL_STATEMENTS` slot.
-    Dynamic {
-        /// Compiled parameterized SQL statement.
-        statement: SqlStatement,
-        /// Admitted statement slot keeping `REGION_SQL_STATEMENTS` capacity enforced.
-        slot: PreparedSqlStatement,
-    },
-}
-
-impl StagedSqlStatement {
-    /// Materialize into an owned `(SqlStatement, Option<PreparedSqlStatement>)` retaining the
-    /// prepared statement slot in `REGION_SQL_STATEMENTS` until dropped.
-    ///
-    /// # Errors
-    /// Propagates `SqlError` if materializing a `PreparedSqlStatement` fails.
-    #[allow(clippy::result_large_err)]
-    pub fn into_materialized(
-        self,
-    ) -> Result<(SqlStatement, Option<PreparedSqlStatement>), SqlError> {
-        match self {
-            Self::Prepared(prepared) => {
-                let stmt = prepared.materialize()?;
-                Ok((stmt, Some(prepared)))
-            }
-            Self::Dynamic { statement, slot } => Ok((statement, Some(slot))),
-        }
-    }
-}
-
-/// Move-only regional vector of `StagedSqlStatement`s in `REGION_SQL_BATCHES` that drains
-/// cleanly on drop before returning its `SlotLease` to the pool (ZERO `Mutex`).
+/// Move-only regional vector of `PreparedSqlStatement`s in `REGION_SQL_BATCHES` used for
+/// in-session batches, draining cleanly on drop before returning its `SlotLease` (ZERO `Mutex`).
 pub struct RegionalBatchVec {
-    vec: SlotLease<'static, Vec<StagedSqlStatement, RegionAllocator<'static>>>,
+    vec: SlotLease<'static, Vec<PreparedSqlStatement, RegionAllocator<'static>>>,
     limit: usize,
     reversed: bool,
 }
@@ -140,7 +227,7 @@ impl RegionalBatchVec {
     /// Wrap a checked-out regional vector lease with its explicit consumer statement cap.
     #[must_use]
     pub const fn new(
-        vec: SlotLease<'static, Vec<StagedSqlStatement, RegionAllocator<'static>>>,
+        vec: SlotLease<'static, Vec<PreparedSqlStatement, RegionAllocator<'static>>>,
         limit: usize,
     ) -> Self {
         Self {
@@ -154,7 +241,7 @@ impl RegionalBatchVec {
     ///
     /// # Errors
     /// Returns `MemoryError::NoSlot` if the regional batch vector has reached its limit.
-    pub fn try_push(&mut self, stmt: StagedSqlStatement) -> Result<(), MemoryError> {
+    pub fn try_push(&mut self, stmt: PreparedSqlStatement) -> Result<(), MemoryError> {
         if self.vec.len() >= self.limit || self.vec.len() >= self.vec.capacity() {
             return Err(MemoryError::NoSlot);
         }
@@ -163,7 +250,7 @@ impl RegionalBatchVec {
     }
 
     /// Pop the next statement in FIFO order in O(1) amortized time.
-    pub fn pop_front(&mut self) -> Option<StagedSqlStatement> {
+    pub fn pop_front(&mut self) -> Option<PreparedSqlStatement> {
         if !self.reversed {
             self.vec.as_mut_slice().reverse();
             self.reversed = true;
@@ -188,17 +275,16 @@ pub struct SqlBridgeInner {
     pub client: SqlClient,
     /// Regional `RunFrames` work, cleanup, and detached cancellation pools.
     pub run_frames: RunFrames,
-    /// Shared Effect environment forwarding host cooperative cancellation.
+    /// Shared Effect environment forwarding host cancellation, monotonic clock, and observer.
     pub effect_env: Arc<SqlEffectEnv>,
     /// Regional pool for prepared SQL statements in `REGION_SQL_STATEMENTS`.
     pub statements: Arc<PreparedSqlStatementPool>,
     /// Regional pool for prepared SQL batches in `REGION_SQL_BATCHES`.
     pub batches: Arc<PreparedSqlBatchPool>,
-    /// Regional pool for atomic batch result outputs in `REGION_SQL_BATCHES`.
-    pub batch_results: Arc<PreparedSqlRowsPool<PreparedSqlBatchItem<()>>>,
-    /// Regional batch vectors for in-session batches (where untouched `PreparedSqlBatch::take_first`
-    /// and `SqlTransaction::from_native` are `pub(crate)`) and dynamic `>= 3`-param / `> 8`-stmt batches.
-    pub fallback_batches: SlotPool<'static, Vec<StagedSqlStatement, RegionAllocator<'static>>>,
+    /// Regional pool for row-returning atomic batch outputs in `REGION_SQL_BATCHES`.
+    pub batch_results: Arc<PreparedSqlRowsPool<PreparedSqlBatchItem<TursoRow>>>,
+    /// Regional batch vectors for in-session batches (where `PreparedSqlBatch::take_first` is `pub(crate)`).
+    pub session_batches: SlotPool<'static, Vec<PreparedSqlStatement, RegionAllocator<'static>>>,
     /// Regional pool for materialized row sets in `REGION_SQL_ROWS`.
     pub rows_pool: Arc<PreparedSqlRowsPool<TursoRow>>,
     /// Regional pool for native Turso row lanes in `REGION_SQL_ROW_LANES`.
@@ -232,6 +318,22 @@ impl SqlBridgeInner {
     /// Propagates `MemoryError` if the underlying recipe pool handle cannot be cloned.
     pub fn construction(&self) -> Result<EffectConstruction<SqlEffectEnv, SqlError>, MemoryError> {
         self.client.construction::<SqlEffectEnv>()
+    }
+
+    /// Wrap `program` in `effect_sql::observe` when the consumer has registered an observer.
+    pub fn maybe_observe<A: Send + 'static>(
+        &self,
+        operation: SqlOperation,
+        program: Effect<A, SqlError, SqlEffectEnv>,
+        count: fn(&A) -> Option<u64>,
+    ) -> Effect<A, SqlError, SqlEffectEnv> {
+        if self.effect_env.observer().is_none() {
+            return program;
+        }
+        let Ok(storage) = self.construction() else {
+            return program;
+        };
+        observe(&storage, program, operation, select_sql_observer, count)
     }
 
     /// Gracefully close the underlying `TursoPool` asynchronously (idempotent).
@@ -274,8 +376,8 @@ impl SqlBridgeInner {
         snapshot_sql_memory(&self.memory)
     }
 
-    /// Stage SQL text with `?` positional placeholders and typed C-ABI params into
-    /// `REGION_SQL_STATEMENTS` via `sql! { prepared_statement; ... }`.
+    /// Stage SQL text with `?` positional placeholders and ANY number of typed C-ABI params
+    /// directly into `PreparedSqlStatement` inside `REGION_SQL_STATEMENTS` (zero heap fallback).
     ///
     /// # Errors
     /// Returns `SqlStatus` on memory refusal, invalid SQL, placeholder mismatch, or invalid UTF-8.
@@ -283,8 +385,8 @@ impl SqlBridgeInner {
         &self,
         sql_text: &str,
         params: &[SqlParam],
-    ) -> Result<StagedSqlStatement, SqlStatus> {
-        prepare_statement_in_pool(&self.statements, &self.capacities, sql_text, params)
+    ) -> Result<PreparedSqlStatement, SqlStatus> {
+        prepare_statement_in_pool(&self.statements, sql_text, params)
     }
 
     /// Run a lazy `Effect<A, SqlError, SqlEffectEnv>` on this client's regional `RunFrames`
@@ -384,10 +486,10 @@ struct PreparedBridgePools {
     statements: Arc<PreparedSqlStatementPool>,
     /// Regional prepared-batch pool in `REGION_SQL_BATCHES`.
     batches: Arc<PreparedSqlBatchPool>,
-    /// Regional atomic batch result-row pool in `REGION_SQL_BATCHES`.
-    batch_results: Arc<PreparedSqlRowsPool<PreparedSqlBatchItem<()>>>,
-    /// Regional batch-vector fallback slot pool in `REGION_SQL_BATCHES`.
-    fallback_batches: SlotPool<'static, Vec<StagedSqlStatement, RegionAllocator<'static>>>,
+    /// Regional atomic row-returning batch output pool in `REGION_SQL_BATCHES`.
+    batch_results: Arc<PreparedSqlRowsPool<PreparedSqlBatchItem<TursoRow>>>,
+    /// Regional batch-vector slot pool for in-session batches in `REGION_SQL_BATCHES`.
+    session_batches: SlotPool<'static, Vec<PreparedSqlStatement, RegionAllocator<'static>>>,
     /// Regional query result-row pool in `REGION_SQL_ROWS`.
     rows_pool: Arc<PreparedSqlRowsPool<TursoRow>>,
     /// Regional native Turso row-lane slabs in `REGION_SQL_ROW_LANES`.
@@ -527,7 +629,7 @@ fn prepare_bridge_pools(
         .map_err(mem_err_meta)?,
     );
     let batch_res_cap = batch_results_capacity(capacities).map_err(mem_err_meta)?;
-    let batch_results: Arc<PreparedSqlRowsPool<PreparedSqlBatchItem<()>>> = Arc::new(
+    let batch_results: Arc<PreparedSqlRowsPool<PreparedSqlBatchItem<TursoRow>>> = Arc::new(
         sql! {
             prepared_rows;
             memory: memory,
@@ -536,7 +638,7 @@ fn prepare_bridge_pools(
         }
         .map_err(mem_err_meta)?,
     );
-    let fallback_batches = memory
+    let session_batches = memory
         .slots(REGION_SQL_BATCHES, batch_cap.batches, |_| {
             memory_vec! {
                 allocator: memory.allocator(REGION_SQL_BATCHES)?,
@@ -561,7 +663,7 @@ fn prepare_bridge_pools(
         statements,
         batches,
         batch_results,
-        fallback_batches,
+        session_batches,
         rows_pool,
         row_lanes,
         session_pool,
@@ -610,11 +712,6 @@ fn prepare_run_frames(
 impl SqlBridgeClient {
     /// Open a regional `SqlBridgeClient` inside the consumer's dedicated `Region[SqlSegment]`.
     ///
-    /// Validates `budget` against exact upfront `compute_sql_demand(&capacities)`, enforces
-    /// `SqlClient::validate_native_memory` honesty, prepares all 7 disjoint SQL partitions and
-    /// regional `RunFrames`, connects Turso on the injected `SharedTokioHandle` using `RunFrames`,
-    /// and constructs `SqlClient` ONCE via `sql! { client; ... }`.
-    ///
     /// # Errors
     /// Returns `SqlErrorMeta` preserving `NativeMemoryUnacknowledged`, memory budget refusals,
     /// invalid configuration, unsupported feature flags, or Turso connection failures.
@@ -641,7 +738,7 @@ impl SqlBridgeClient {
             return Err(SqlStatus::classify_startup_error(&startup_err));
         }
 
-        // 3. Build explicit TursoConnectOptions (zero silent defaults).
+        // 3. Build explicit TursoConnectOptions (native MVCC, encryption, sync, experimental features).
         let (turso_opts, is_sync_replica, is_read_only) = build_turso_connect_options(options)
             .map_err(|status| SqlErrorMeta {
                 status,
@@ -656,7 +753,8 @@ impl SqlBridgeClient {
         let pools = prepare_bridge_pools(&memory, &capacities)?;
         let (run_frames, atomic_frame_layout) = prepare_run_frames(&memory, &capacities)?;
         let host_cancel = tokio.cancellation.try_clone().map_err(mem_err_meta)?;
-        let effect_env = Arc::new(SqlEffectEnv::new(host_cancel));
+        let providers = tokio.providers.try_clone().map_err(mem_err_meta)?;
+        let effect_env = Arc::new(SqlEffectEnv::new(host_cancel, providers));
 
         // 5. Connect Turso pool on regional `RunFrames` and construct `SqlClient` ONCE via `sql!`.
         let max_conns = capacities.max_connections;
@@ -698,7 +796,7 @@ impl SqlBridgeClient {
                 statements: pools.statements,
                 batches: pools.batches,
                 batch_results: pools.batch_results,
-                fallback_batches: pools.fallback_batches,
+                session_batches: pools.session_batches,
                 rows_pool: pools.rows_pool,
                 row_lanes: pools.row_lanes,
                 session_pool: pools.session_pool,
@@ -715,8 +813,7 @@ impl SqlBridgeClient {
         })
     }
 
-    /// Borrow the untouched `effect_sql::kernel::SqlKernel` directly (zero FFI hop for
-    /// `mpkgs/effect_server_identity` and `mpkgs/effect_server_web`).
+    /// Borrow the untouched `effect_sql::kernel::SqlKernel` directly.
     #[must_use]
     pub fn kernel(&self) -> &SqlKernel {
         self.inner.client.kernel()
@@ -767,10 +864,104 @@ impl SqlBridgeClient {
     }
 }
 
-/// Convert C-ABI `SqlConnectOptions` into untouched `TursoConnectOptions`.
+/// Apply Turso experimental feature flags and optional remote sync options.
+fn apply_turso_experimental_and_sync_options(
+    mut turso_opts: TursoConnectOptions,
+    options: &SqlConnectOptions,
+    sync_url: &str,
+    sync_token: &str,
+    sync_client_name: &str,
+) -> Result<(TursoConnectOptions, bool), SqlStatus> {
+    let wants_index_method = options.experimental_fts != 0
+        || (options.experimental_features_mask & SQL_EXP_INDEX_METHOD) != 0;
+    if wants_index_method {
+        #[cfg(feature = "fts")]
+        {
+            turso_opts = turso_opts.experimental_feature(TursoExperimentalFeature::IndexMethod, true);
+        }
+        #[cfg(not(feature = "fts"))]
+        {
+            return Err(SqlStatus::UnsupportedFeature);
+        }
+    }
+
+    let feature_table: [(u32, TursoExperimentalFeature); 8] = [
+        (SQL_EXP_ATTACH, TursoExperimentalFeature::Attach),
+        (SQL_EXP_CUSTOM_TYPES, TursoExperimentalFeature::CustomTypes),
+        (
+            SQL_EXP_GENERATED_COLUMNS,
+            TursoExperimentalFeature::GeneratedColumns,
+        ),
+        (
+            SQL_EXP_MATERIALIZED_VIEWS,
+            TursoExperimentalFeature::MaterializedViews,
+        ),
+        (
+            SQL_EXP_MULTIPROCESS_WAL,
+            TursoExperimentalFeature::MultiprocessWal,
+        ),
+        (
+            SQL_EXP_MVCC_PASSIVE_CHECKPOINT,
+            TursoExperimentalFeature::MvccPassiveCheckpoint,
+        ),
+        (SQL_EXP_VACUUM, TursoExperimentalFeature::Vacuum),
+        (
+            SQL_EXP_WITHOUT_ROWID,
+            TursoExperimentalFeature::WithoutRowid,
+        ),
+    ];
+    for (bit, feature) in feature_table {
+        if (options.experimental_features_mask & bit) != 0 {
+            turso_opts = turso_opts.experimental_feature(feature, true);
+        }
+    }
+
+    let is_sync = !sync_url.is_empty();
+    if is_sync {
+        #[cfg(feature = "sync")]
+        {
+            let mut sync_opts = effect_sql::sqlx::TursoSyncOptions::new(sync_url)
+                .with_bootstrap_if_empty(options.sync_bootstrap_if_empty != 0);
+            if !sync_token.is_empty() {
+                sync_opts = sync_opts.with_auth_token(sync_token);
+            }
+            if !sync_client_name.is_empty() {
+                sync_opts = sync_opts.with_client_name(sync_client_name);
+            }
+            if options.sync_long_poll_timeout_ms > 0 {
+                sync_opts = sync_opts
+                    .with_long_poll_timeout(Duration::from_millis(options.sync_long_poll_timeout_ms));
+            }
+            if options.sync_logical_mvcc_pull == 0 {
+                sync_opts = sync_opts.with_logical_mvcc_pull(false);
+            } else if options.sync_logical_mvcc_pull == 1 {
+                sync_opts = sync_opts.with_logical_mvcc_pull(true);
+            }
+            turso_opts = turso_opts.with_sync_options(sync_opts);
+        }
+        #[cfg(not(feature = "sync"))]
+        {
+            return Err(SqlStatus::UnsupportedFeature);
+        }
+    }
+    #[cfg(not(feature = "sync"))]
+    let _ = (sync_token, sync_client_name);
+
+    Ok((turso_opts, is_sync))
+}
+
+/// Convert C-ABI `SqlConnectOptions` into native `TursoConnectOptions` (MVCC, encryption, sync,
+/// and all `TursoExperimentalFeature` flags).
 fn build_turso_connect_options(
     options: &SqlConnectOptions,
 ) -> Result<(TursoConnectOptions, bool, bool), SqlStatus> {
+    if (options.experimental_features_mask & !SQL_EXP_KNOWN_MASK) != 0 {
+        return Err(SqlStatus::Config);
+    }
+    if !matches!(options.sync_logical_mvcc_pull, -1..=1) {
+        return Err(SqlStatus::Config);
+    }
+
     // SAFETY: caller guarantees `MojoSlice` pointers are valid for `len` bytes during `open`.
     let path_bytes = unsafe { options.url_or_path.as_bytes() }.ok_or(SqlStatus::Invalid)?;
     let path_str = core::str::from_utf8(path_bytes).map_err(|_| SqlStatus::Invalid)?;
@@ -781,6 +972,19 @@ fn build_turso_connect_options(
     let sync_token_bytes =
         unsafe { options.sync_auth_token.as_bytes() }.ok_or(SqlStatus::Invalid)?;
     let sync_token = core::str::from_utf8(sync_token_bytes).map_err(|_| SqlStatus::Invalid)?;
+    // SAFETY: validated non-null or empty slice.
+    let enc_cipher_bytes =
+        unsafe { options.encryption_cipher.as_bytes() }.ok_or(SqlStatus::Invalid)?;
+    let enc_cipher = core::str::from_utf8(enc_cipher_bytes).map_err(|_| SqlStatus::Invalid)?;
+    // SAFETY: validated non-null or empty slice.
+    let enc_hexkey_bytes =
+        unsafe { options.encryption_hexkey.as_bytes() }.ok_or(SqlStatus::Invalid)?;
+    let enc_hexkey = core::str::from_utf8(enc_hexkey_bytes).map_err(|_| SqlStatus::Invalid)?;
+    // SAFETY: validated non-null or empty slice.
+    let sync_client_bytes =
+        unsafe { options.sync_client_name.as_bytes() }.ok_or(SqlStatus::Invalid)?;
+    let sync_client_name =
+        core::str::from_utf8(sync_client_bytes).map_err(|_| SqlStatus::Invalid)?;
 
     let use_in_memory = options.in_memory != 0
         || path_str.is_empty()
@@ -813,79 +1017,54 @@ fn build_turso_connect_options(
         turso_opts = turso_opts.pragma("foreign_keys", Some("OFF".to_owned()));
     }
 
-    if options.experimental_fts != 0 {
-        #[cfg(feature = "fts")]
-        {
-            turso_opts = turso_opts.experimental_feature(
-                effect_sql::sqlx::TursoExperimentalFeature::IndexMethod,
-                true,
-            );
-        }
-        #[cfg(not(feature = "fts"))]
-        {
-            return Err(SqlStatus::UnsupportedFeature);
-        }
+    if options.mvcc != 0 {
+        turso_opts = turso_opts.mvcc(true);
     }
 
-    let is_sync = !sync_url.is_empty();
-    if is_sync {
-        #[cfg(feature = "sync")]
-        {
-            let mut sync_opts = effect_sql::sqlx::TursoSyncOptions::new(sync_url);
-            if !sync_token.is_empty() {
-                sync_opts = sync_opts.with_auth_token(sync_token);
-            }
-            turso_opts = turso_opts.with_sync_options(sync_opts);
-        }
-        #[cfg(not(feature = "sync"))]
-        {
-            return Err(SqlStatus::UnsupportedFeature);
-        }
+    if !enc_cipher.is_empty() || !enc_hexkey.is_empty() {
+        let enc = TursoEncryptionOptions::new(enc_cipher, enc_hexkey)
+            .map_err(|_| SqlStatus::Config)?;
+        turso_opts = turso_opts.encryption_options(enc);
     }
-    #[cfg(not(feature = "sync"))]
-    let _ = sync_token;
+
+    let (turso_opts, is_sync) = apply_turso_experimental_and_sync_options(
+        turso_opts,
+        options,
+        sync_url,
+        sync_token,
+        sync_client_name,
+    )?;
 
     Ok((turso_opts, is_sync, is_read_only))
 }
 
-/// Borrowed validated C-ABI parameter view avoiding any heap copy during statement staging.
-#[derive(Clone, Copy)]
-enum BorrowedParam<'a> {
-    Null,
-    Int64(i64),
-    Float64(f64),
-    Text(&'a str),
-    Blob(&'a [u8]),
-}
-
-/// Decode one C-ABI `SqlParam` into a validated zero-copy `BorrowedParam`.
-fn decode_param(param: &SqlParam) -> Result<BorrowedParam<'_>, SqlStatus> {
+/// Decode one C-ABI `SqlParam` into a validated zero-copy `PreparedSqlBindingRef`.
+fn decode_param(param: &SqlParam) -> Result<PreparedSqlBindingRef<'_>, SqlStatus> {
     match param.kind {
-        SQL_PARAM_NULL => Ok(BorrowedParam::Null),
-        SQL_PARAM_INT64 => Ok(BorrowedParam::Int64(param.i64_val)),
-        SQL_PARAM_FLOAT64 => Ok(BorrowedParam::Float64(param.f64_val)),
+        SQL_PARAM_NULL => Ok(PreparedSqlBindingRef::Null),
+        SQL_PARAM_INT64 => Ok(PreparedSqlBindingRef::Integer(param.i64_val)),
+        SQL_PARAM_FLOAT64 => Ok(PreparedSqlBindingRef::Real(param.f64_val)),
         SQL_PARAM_TEXT => {
             // SAFETY: caller guarantees `param.bytes` is readable during FFI call.
             let raw = unsafe { param.bytes.as_bytes() }.ok_or(SqlStatus::Invalid)?;
             let text = core::str::from_utf8(raw).map_err(|_| SqlStatus::Binding)?;
-            Ok(BorrowedParam::Text(text))
+            Ok(PreparedSqlBindingRef::Text(text))
         }
         SQL_PARAM_BLOB => {
             // SAFETY: caller guarantees `param.bytes` is readable during FFI call.
             let raw = unsafe { param.bytes.as_bytes() }.ok_or(SqlStatus::Invalid)?;
-            Ok(BorrowedParam::Blob(raw))
+            Ok(PreparedSqlBindingRef::Blob(raw))
         }
         _ => Err(SqlStatus::Binding),
     }
 }
 
-/// Scan unquoted `?` placeholder offsets in `sql_text` (respecting quotes and SQL comments).
-fn find_first_two_placeholders(sql_text: &str) -> Result<(usize, [usize; 2]), SqlStatus> {
+/// Count unquoted `?` positional placeholders in `sql_text` (respecting quotes and SQL comments).
+fn count_placeholders(sql_text: &str) -> Result<usize, SqlStatus> {
     let bytes = sql_text.as_bytes();
     let n = bytes.len();
     let mut i = 0usize;
     let mut count = 0usize;
-    let mut offsets = [0usize; 2];
 
     while i < n {
         let b = bytes.get(i).copied().ok_or(SqlStatus::Invalid)?;
@@ -895,7 +1074,7 @@ fn find_first_two_placeholders(sql_text: &str) -> Result<(usize, [usize; 2]), Sq
             while i < n {
                 let c = bytes.get(i).copied().ok_or(SqlStatus::Invalid)?;
                 if c == quote {
-                    if i + 1 < n && bytes.get(i + 1).copied() == Some(quote) {
+                    if bytes.get(i + 1).copied() == Some(quote) {
                         i += 2;
                         continue;
                     }
@@ -906,14 +1085,14 @@ fn find_first_two_placeholders(sql_text: &str) -> Result<(usize, [usize; 2]), Sq
             }
             continue;
         }
-        if b == b'-' && i + 1 < n && bytes.get(i + 1).copied() == Some(b'-') {
+        if b == b'-' && bytes.get(i + 1).copied() == Some(b'-') {
             i += 2;
             while i < n && bytes.get(i).copied() != Some(b'\n') {
                 i += 1;
             }
             continue;
         }
-        if b == b'/' && i + 1 < n && bytes.get(i + 1).copied() == Some(b'*') {
+        if b == b'/' && bytes.get(i + 1).copied() == Some(b'*') {
             i += 2;
             while i + 1 < n {
                 if bytes.get(i).copied() == Some(b'*') && bytes.get(i + 1).copied() == Some(b'/') {
@@ -925,370 +1104,53 @@ fn find_first_two_placeholders(sql_text: &str) -> Result<(usize, [usize; 2]), Sq
             continue;
         }
         if b == b'?' {
-            if let Some(slot) = offsets.get_mut(count) {
-                *slot = i;
-            }
-            count += 1;
-            i += 1;
-            continue;
+            count = count.checked_add(1).ok_or(SqlStatus::Binding)?;
         }
         i += 1;
     }
 
-    Ok((count, offsets))
+    Ok(count)
 }
 
-/// Bind a 1-parameter SQL statement directly into `PreparedSqlStatement` via `sql! { prepared_statement; ... }`.
-#[inline(never)]
-fn prepare_one_param(
-    pool: &PreparedSqlStatementPool,
-    s0: &str,
-    p0: BorrowedParam<'_>,
-    s1: &str,
-) -> Result<PreparedSqlStatement, SqlStatus> {
-    let res = match p0 {
-        BorrowedParam::Null => sql! { prepared_statement; pool: pool, text(s0); null(); text(s1); },
-        BorrowedParam::Int64(v) => {
-            sql! { prepared_statement; pool: pool, text(s0); integer(v); text(s1); }
-        }
-        BorrowedParam::Float64(v) => {
-            sql! { prepared_statement; pool: pool, text(s0); real(v); text(s1); }
-        }
-        BorrowedParam::Text(t) => {
-            sql! { prepared_statement; pool: pool, text(s0); text_param(t); text(s1); }
-        }
-        BorrowedParam::Blob(b) => {
-            sql! { prepared_statement; pool: pool, text(s0); blob(b); text(s1); }
-        }
-    };
-    res.map_err(SqlStatus::from_prepared_stmt_err)
-}
-
-/// Dispatch the second typed parameter of a 2-parameter `sql! { prepared_statement; ... }` call.
-macro_rules! prepare_two_param_second {
-    ($pool:expr, $s0:expr, $p0_op:ident $(($p0_val:expr))?, $s1:expr, $p1:expr, $s2:expr) => {
-        match $p1 {
-            BorrowedParam::Null => {
-                sql! { prepared_statement; pool: $pool, text($s0); $p0_op($($p0_val)?); text($s1); null(); text($s2); }
-            }
-            BorrowedParam::Int64(v1) => {
-                sql! { prepared_statement; pool: $pool, text($s0); $p0_op($($p0_val)?); text($s1); integer(v1); text($s2); }
-            }
-            BorrowedParam::Float64(v1) => {
-                sql! { prepared_statement; pool: $pool, text($s0); $p0_op($($p0_val)?); text($s1); real(v1); text($s2); }
-            }
-            BorrowedParam::Text(t1) => {
-                sql! { prepared_statement; pool: $pool, text($s0); $p0_op($($p0_val)?); text($s1); text_param(t1); text($s2); }
-            }
-            BorrowedParam::Blob(b1) => {
-                sql! { prepared_statement; pool: $pool, text($s0); $p0_op($($p0_val)?); text($s1); blob(b1); text($s2); }
-            }
-        }
-        .map_err(SqlStatus::from_prepared_stmt_err)
-    };
-}
-
-/// Bind a 2-parameter statement whose first parameter is SQL `NULL`.
-#[inline(never)]
-fn prepare_two_params_null(
-    pool: &PreparedSqlStatementPool,
-    s0: &str,
-    s1: &str,
-    p1: BorrowedParam<'_>,
-    s2: &str,
-) -> Result<PreparedSqlStatement, SqlStatus> {
-    prepare_two_param_second!(pool, s0, null, s1, p1, s2)
-}
-
-/// Bind a 2-parameter statement whose first parameter is `i64`.
-#[inline(never)]
-fn prepare_two_params_int64(
-    pool: &PreparedSqlStatementPool,
-    s0: &str,
-    v0: i64,
-    s1: &str,
-    p1: BorrowedParam<'_>,
-    s2: &str,
-) -> Result<PreparedSqlStatement, SqlStatus> {
-    prepare_two_param_second!(pool, s0, integer(v0), s1, p1, s2)
-}
-
-/// Bind a 2-parameter statement whose first parameter is `f64`.
-#[inline(never)]
-fn prepare_two_params_float64(
-    pool: &PreparedSqlStatementPool,
-    s0: &str,
-    v0: f64,
-    s1: &str,
-    p1: BorrowedParam<'_>,
-    s2: &str,
-) -> Result<PreparedSqlStatement, SqlStatus> {
-    prepare_two_param_second!(pool, s0, real(v0), s1, p1, s2)
-}
-
-/// Bind a 2-parameter statement whose first parameter is UTF-8 `TEXT`.
-#[inline(never)]
-fn prepare_two_params_text(
-    pool: &PreparedSqlStatementPool,
-    s0: &str,
-    t0: &str,
-    s1: &str,
-    p1: BorrowedParam<'_>,
-    s2: &str,
-) -> Result<PreparedSqlStatement, SqlStatus> {
-    prepare_two_param_second!(pool, s0, text_param(t0), s1, p1, s2)
-}
-
-/// Bind a 2-parameter statement whose first parameter is `BLOB`.
-#[inline(never)]
-fn prepare_two_params_blob(
-    pool: &PreparedSqlStatementPool,
-    s0: &str,
-    b0: &[u8],
-    s1: &str,
-    p1: BorrowedParam<'_>,
-    s2: &str,
-) -> Result<PreparedSqlStatement, SqlStatus> {
-    prepare_two_param_second!(pool, s0, blob(b0), s1, p1, s2)
-}
-
-/// Bind a 2-parameter SQL statement directly into `PreparedSqlStatement` via `sql! { prepared_statement; ... }`.
-#[inline(never)]
-fn prepare_two_params(
-    pool: &PreparedSqlStatementPool,
-    s0: &str,
-    p0: BorrowedParam<'_>,
-    s1: &str,
-    p1: BorrowedParam<'_>,
-    s2: &str,
-) -> Result<PreparedSqlStatement, SqlStatus> {
-    match p0 {
-        BorrowedParam::Null => prepare_two_params_null(pool, s0, s1, p1, s2),
-        BorrowedParam::Int64(v0) => prepare_two_params_int64(pool, s0, v0, s1, p1, s2),
-        BorrowedParam::Float64(v0) => prepare_two_params_float64(pool, s0, v0, s1, p1, s2),
-        BorrowedParam::Text(t0) => prepare_two_params_text(pool, s0, t0, s1, p1, s2),
-        BorrowedParam::Blob(b0) => prepare_two_params_blob(pool, s0, b0, s1, p1, s2),
-    }
-}
-
-/// Stage SQL text and C-ABI parameters into `REGION_SQL_STATEMENTS` (ZERO `Mutex`).
+/// Stage SQL text and C-ABI parameters into `PreparedSqlStatement` in `REGION_SQL_STATEMENTS`.
 ///
-/// - 0, 1, and 2 parameters bind **directly** into `PreparedSqlStatement` via
-///   `sql! { prepared_statement; ... }` with zero heap copies.
-/// - `>= 3` runtime-typed C-ABI parameters reserve a `PreparedSqlStatement` slot in
-///   `REGION_SQL_STATEMENTS` and compile typed bindings via `sql! { fragment(...); text(...); param(...); }`.
+/// Supports arbitrary arity up to `capacities.statement_bindings` via
+/// `sql! { prepared_statement; ... }` with ZERO heap fallback and ZERO magic arity caps.
 ///
 /// # Errors
 /// Returns `SqlStatus` on memory refusal, invalid SQL, placeholder/param count mismatch, or invalid UTF-8.
 pub fn prepare_statement_in_pool(
     pool: &PreparedSqlStatementPool,
-    capacities: &SqlCapacities,
     sql_text: &str,
     params: &[SqlParam],
-) -> Result<StagedSqlStatement, SqlStatus> {
+) -> Result<PreparedSqlStatement, SqlStatus> {
     if sql_text.trim().is_empty() || sql_text.contains('\0') {
         return Err(SqlStatus::Invalid);
     }
 
-    // Fast path 1: 0 parameters -> pure `PreparedSqlStatement` (zero heap copies).
     if params.is_empty() {
-        let prepared = sql! {
+        return sql! {
             prepared_statement;
             pool: pool,
             text(sql_text);
         }
-        .map_err(SqlStatus::from_prepared_stmt_err)?;
-        return Ok(StagedSqlStatement::Prepared(prepared));
+        .map_err(SqlStatus::from_prepared_stmt_err);
     }
 
-    // Fast path 2 & 3: 1 or 2 parameters -> direct typed `sql! { prepared_statement; ... }`
-    // with zero heap `String`/`Vec<u8>` allocations.
-    if params.len() <= MAX_DIRECT_PREPARED_PARAMS {
-        let (ph_count, offsets) = find_first_two_placeholders(sql_text)?;
-        if ph_count != params.len() {
-            return Err(SqlStatus::Binding);
-        }
-        let [pos0, pos1] = offsets;
-        if let [p0_raw] = params {
-            let p0 = decode_param(p0_raw)?;
-            let s0 = sql_text.get(..pos0).ok_or(SqlStatus::Invalid)?;
-            let s1 = sql_text.get(pos0 + 1..).ok_or(SqlStatus::Invalid)?;
-            return prepare_one_param(pool, s0, p0, s1).map(StagedSqlStatement::Prepared);
-        }
-        if let [p0_raw, p1_raw] = params {
-            let p0 = decode_param(p0_raw)?;
-            let p1 = decode_param(p1_raw)?;
-            let s0 = sql_text.get(..pos0).ok_or(SqlStatus::Invalid)?;
-            let s1 = sql_text.get(pos0 + 1..pos1).ok_or(SqlStatus::Invalid)?;
-            let s2 = sql_text.get(pos1 + 1..).ok_or(SqlStatus::Invalid)?;
-            return prepare_two_params(pool, s0, p0, s1, p1, s2).map(StagedSqlStatement::Prepared);
-        }
+    let ph_count = count_placeholders(sql_text)?;
+    if ph_count != params.len() {
+        return Err(SqlStatus::Binding);
+    }
+    for param in params {
+        let _ = decode_param(param)?;
     }
 
-    prepare_dynamic_statement(pool, capacities, sql_text, params)
-}
-
-/// Stage `>= 3` runtime-typed C-ABI parameters while enforcing exact `statement_bindings` and
-/// `statement_binding_bytes` caps and retaining an admitted `REGION_SQL_STATEMENTS` slot.
-fn prepare_dynamic_statement(
-    pool: &PreparedSqlStatementPool,
-    capacities: &SqlCapacities,
-    sql_text: &str,
-    params: &[SqlParam],
-) -> Result<StagedSqlStatement, SqlStatus> {
-    let max_bindings =
-        usize::try_from(capacities.statement_bindings).map_err(|_| SqlStatus::MemoryTooLarge)?;
-    if params.len() > max_bindings {
-        return Err(SqlStatus::MemoryNoSlot);
-    }
-    let max_binding_bytes = usize::try_from(capacities.statement_binding_bytes)
-        .map_err(|_| SqlStatus::MemoryTooLarge)?;
-    let mut total_binding_bytes = 0usize;
-    for p in params {
-        if matches!(p.kind, SQL_PARAM_TEXT | SQL_PARAM_BLOB) {
-            total_binding_bytes = total_binding_bytes
-                .checked_add(p.bytes.len)
-                .ok_or(SqlStatus::MemoryTooLarge)?;
-            if total_binding_bytes > max_binding_bytes {
-                return Err(SqlStatus::MemoryTooLarge);
-            }
-        }
-    }
-
-    let slot = sql! {
+    let iter = params.iter().filter_map(|p| decode_param(p).ok());
+    sql! {
         prepared_statement;
         pool: pool,
         text(sql_text);
+        bindings(iter);
     }
-    .map_err(SqlStatus::from_prepared_stmt_err)?;
-
-    let bytes = sql_text.as_bytes();
-    let n = bytes.len();
-    let mut i = 0usize;
-    let mut seg_start = 0usize;
-    let mut param_idx = 0usize;
-    let mut acc: Option<SqlStatement> = None;
-
-    while i < n {
-        let b = bytes.get(i).copied().ok_or(SqlStatus::Invalid)?;
-        if b == b'\'' || b == b'"' {
-            i = skip_quoted_literal(bytes, i, b)?;
-            continue;
-        }
-        if b == b'-' && bytes.get(i + 1).copied() == Some(b'-') {
-            i += 2;
-            while i < n && bytes.get(i).copied() != Some(b'\n') {
-                i += 1;
-            }
-            continue;
-        }
-        if b == b'/' && bytes.get(i + 1).copied() == Some(b'*') {
-            i = skip_block_comment(bytes, i);
-            continue;
-        }
-        if b == b'?' {
-            let seg = sql_text.get(seg_start..i).ok_or(SqlStatus::Invalid)?;
-            let param = params.get(param_idx).ok_or(SqlStatus::Binding)?;
-            param_idx += 1;
-            acc = Some(append_seg_and_param(acc, seg, param)?);
-            i += 1;
-            seg_start = i;
-            continue;
-        }
-        i += 1;
-    }
-
-    if param_idx != params.len() {
-        return Err(SqlStatus::Binding);
-    }
-
-    let rem = sql_text.get(seg_start..n).ok_or(SqlStatus::Invalid)?;
-    let statement = match (acc, rem.is_empty()) {
-        (Some(prev), true) => prev,
-        (Some(prev), false) => sql! {
-            fragment(prev);
-            text(rem);
-        }
-        .map_err(|err| SqlStatus::classify_sql_error(&err).status)?,
-        (None, _) => sql! {
-            text(rem);
-        }
-        .map_err(|err| SqlStatus::classify_sql_error(&err).status)?,
-    };
-
-    Ok(StagedSqlStatement::Dynamic { statement, slot })
-}
-
-/// Advance past a SQL single- or double-quoted literal starting at `start`.
-fn skip_quoted_literal(bytes: &[u8], start: usize, quote: u8) -> Result<usize, SqlStatus> {
-    let n = bytes.len();
-    let mut i = start + 1;
-    while i < n {
-        let c = bytes.get(i).copied().ok_or(SqlStatus::Invalid)?;
-        if c == quote {
-            if bytes.get(i + 1).copied() == Some(quote) {
-                i += 2;
-                continue;
-            }
-            return Ok(i + 1);
-        }
-        i += 1;
-    }
-    Ok(i)
-}
-
-/// Advance past a SQL `/* ... */` block comment starting at `start`.
-fn skip_block_comment(bytes: &[u8], start: usize) -> usize {
-    let n = bytes.len();
-    let mut i = start + 2;
-    while i + 1 < n {
-        if bytes.get(i).copied() == Some(b'*') && bytes.get(i + 1).copied() == Some(b'/') {
-            return i + 2;
-        }
-        i += 1;
-    }
-    i
-}
-
-/// Append one literal SQL segment and one typed C-ABI parameter onto a dynamic `SqlStatement`.
-#[allow(clippy::option_if_let_else)]
-fn append_seg_and_param(
-    acc: Option<SqlStatement>,
-    seg: &str,
-    param: &SqlParam,
-) -> Result<SqlStatement, SqlStatus> {
-    let map_err = |err: SqlError| SqlStatus::classify_sql_error(&err).status;
-    match decode_param(param)? {
-        BorrowedParam::Null => match acc {
-            None => sql! { text(seg); param(None::<i64>); },
-            Some(prev) => sql! { fragment(prev); text(seg); param(None::<i64>); },
-        }
-        .map_err(map_err),
-        BorrowedParam::Int64(v) => match acc {
-            None => sql! { text(seg); param(v); },
-            Some(prev) => sql! { fragment(prev); text(seg); param(v); },
-        }
-        .map_err(map_err),
-        BorrowedParam::Float64(v) => match acc {
-            None => sql! { text(seg); param(v); },
-            Some(prev) => sql! { fragment(prev); text(seg); param(v); },
-        }
-        .map_err(map_err),
-        BorrowedParam::Text(t) => {
-            let owned = t.to_owned();
-            match acc {
-                None => sql! { text(seg); param(owned); },
-                Some(prev) => sql! { fragment(prev); text(seg); param(owned); },
-            }
-            .map_err(map_err)
-        }
-        BorrowedParam::Blob(b) => {
-            let owned = b.to_vec();
-            match acc {
-                None => sql! { text(seg); param(owned); },
-                Some(prev) => sql! { fragment(prev); text(seg); param(owned); },
-            }
-            .map_err(map_err)
-        }
-    }
+    .map_err(SqlStatus::from_prepared_stmt_err)
 }

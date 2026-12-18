@@ -44,7 +44,7 @@ def inspect(value: State) -> Int:
 @fieldwise_init
 struct Job(ParallelJob, UnsafeAuditedCapture):
     var reference: AtomicRef[State]
-    var entered: Pointer[Atomic[Int64], MutUntrackedOrigin]
+    var entered: Pointer[Atomic[Int64], MutUnsafeUntrackedOrigin]
 
     @staticmethod
     def audit_capture():
@@ -58,7 +58,7 @@ struct Job(ParallelJob, UnsafeAuditedCapture):
             fields[0] == AtomicRef[State]
         ), "fixture ownership shape changed; review audit"
         comptime assert (
-            fields[1] == Pointer[Atomic[Int64], MutUntrackedOrigin]
+            fields[1] == Pointer[Atomic[Int64], MutUnsafeUntrackedOrigin]
         ), "fixture ownership shape changed; review audit"
         require_owned_capture[State]()
 
@@ -116,7 +116,7 @@ def main() raises:
         raise Error("unexpected refusal")
     var entered = Atomic[Int64](0)
     # The fixture-owned barrier stays live through both joined jobs.
-    var gate = Pointer[Atomic[Int64], MutUntrackedOrigin](
+    var gate = Pointer[Atomic[Int64], MutUnsafeUntrackedOrigin](
         unsafe_from_address=Int(Pointer(to=entered))
     )
     var jobs: Array[Job, 2] = [

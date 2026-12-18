@@ -104,7 +104,7 @@ struct _ContextBody[
     var trace: Optional[TraceContext]
     var loss_context: Optional[RunContext]
     var failure: Optional[FailureReason[Self.E]]
-    var environment: Pointer[Self.R, MutUntrackedOrigin]
+    var environment: Pointer[Self.R, MutUnsafeUntrackedOrigin]
     var root: Int
     var done: Bool
     var construction: Optional[EffectConstruction[Self.E, Self.R]]
@@ -122,7 +122,7 @@ struct _ContextBody[
         require_owned_capture[EffectConstruction[Self.E, Self.R]]()
 
     def __init__(
-        out self, *, unsafe_environment: Pointer[Self.R, MutUntrackedOrigin]
+        out self, *, unsafe_environment: Pointer[Self.R, MutUnsafeUntrackedOrigin]
     ):
         self.body = None
         self.cursor = None
@@ -226,7 +226,7 @@ struct _AnnotationOperation[
     ) -> Self:
         var operation = Self(
             _ContextBody[Self.A, Self.ErrorType, Self.R](
-                unsafe_environment=Pointer[Self.R, MutUntrackedOrigin](
+                unsafe_environment=Pointer[Self.R, MutUnsafeUntrackedOrigin](
                     unsafe_from_address=Int(Pointer(to=environment))
                 )
             )
@@ -376,7 +376,7 @@ struct _SpanOperation[
     ) -> Self:
         var operation = Self(
             _ContextBody[Self.A, Self.ErrorType, Self.R](
-                unsafe_environment=Pointer[Self.R, MutUntrackedOrigin](
+                unsafe_environment=Pointer[Self.R, MutUnsafeUntrackedOrigin](
                     unsafe_from_address=Int(Pointer(to=environment))
                 )
             )

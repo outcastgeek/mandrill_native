@@ -127,13 +127,13 @@ struct _CellGuard[T: Movable & Deinitable, origin: ImmOrigin](Movable):
     """Keep the shared cell owner visible until the standard lock is unlocked.
     """
 
-    var state: Pointer[_ResourceCell[Self.T], MutUntrackedOrigin]
+    var state: Pointer[_ResourceCell[Self.T], MutUnsafeUntrackedOrigin]
     var owner: ImmPointer[SharedSlot[_ResourceCell[Self.T]], Self.origin]
     var token: Int
 
     def __init__(
         out self,
-        state: Pointer[_ResourceCell[Self.T], MutUntrackedOrigin],
+        state: Pointer[_ResourceCell[Self.T], MutUnsafeUntrackedOrigin],
         owner: ImmPointer[SharedSlot[_ResourceCell[Self.T]], Self.origin],
     ):
         self.state = state
@@ -150,7 +150,7 @@ struct _CellGuard[T: Movable & Deinitable, origin: ImmOrigin](Movable):
 struct _CellPin[T: Movable & Deinitable, origin: ImmOrigin](Movable):
     """Pin immutable payload storage; no lock spans application callbacks."""
 
-    var cell: Pointer[_ResourceCell[Self.T], MutUntrackedOrigin]
+    var cell: Pointer[_ResourceCell[Self.T], MutUnsafeUntrackedOrigin]
     var owner: ImmPointer[SharedSlot[_ResourceCell[Self.T]], Self.origin]
     var accepted: Bool
 
@@ -189,7 +189,7 @@ struct _CellPin[T: Movable & Deinitable, origin: ImmOrigin](Movable):
 struct _CellCheckout[T: Movable & Deinitable, origin: ImmOrigin](Movable):
     """Move mutable state out under the gate, restore it after unlocked work."""
 
-    var cell: Pointer[_ResourceCell[Self.T], MutUntrackedOrigin]
+    var cell: Pointer[_ResourceCell[Self.T], MutUnsafeUntrackedOrigin]
     var owner: ImmPointer[SharedSlot[_ResourceCell[Self.T]], Self.origin]
     var value: Optional[Self.T]
     var retired: Bool
@@ -362,7 +362,7 @@ struct EscapingResourceOwner[T: Movable & Deinitable](
             release(resource^)
 
 
-comptime _FinalizerPointer = Pointer[UInt8, MutUntrackedOrigin]
+comptime _FinalizerPointer = Pointer[UInt8, MutUnsafeUntrackedOrigin]
 
 
 struct _Registration[E: Movable & Deinitable](Movable, UnsafeAuditedCapture):
@@ -1157,8 +1157,8 @@ def _outcome_release[
 
 struct _ScopeWaitRecord(Movable):
     var handle: Optional[AnyCoroutine]
-    var next: Optional[Pointer[Self, MutUntrackedOrigin]]
-    var previous: Optional[Pointer[Self, MutUntrackedOrigin]]
+    var next: Optional[Pointer[Self, MutUnsafeUntrackedOrigin]]
+    var previous: Optional[Pointer[Self, MutUnsafeUntrackedOrigin]]
     var wake: Optional[_RunWake]
     var linked: Bool
 
@@ -1188,7 +1188,7 @@ struct _ScopeMetadata[E: Movable & Deinitable](Movable, UnsafeAuditedCapture):
     var registered: Int
     var reserved: Int
     var status: Int
-    var waiters: Optional[Pointer[_ScopeWaitRecord, MutUntrackedOrigin]]
+    var waiters: Optional[Pointer[_ScopeWaitRecord, MutUnsafeUntrackedOrigin]]
 
     def __init__(
         out self,
@@ -1241,7 +1241,7 @@ struct _ScopeMetadata[E: Movable & Deinitable](Movable, UnsafeAuditedCapture):
 
 
 struct _ScopeMetadataGate[E: Movable & Deinitable, origin: ImmOrigin](Movable):
-    var state: Pointer[_ScopeMetadata[Self.E], MutUntrackedOrigin]
+    var state: Pointer[_ScopeMetadata[Self.E], MutUnsafeUntrackedOrigin]
     var owner: ImmPointer[SharedSlot[_ScopeMetadata[Self.E]], Self.origin]
     var token: Int
 

@@ -56,13 +56,13 @@ struct _ReadyOperation[
     comptime A = Self.AType
     comptime E = FailureReason[Self.EType]
     var capture: Optional[Self.C]
-    var _unsafe_environment: Pointer[Self.R, MutUntrackedOrigin]
+    var _unsafe_environment: Pointer[Self.R, MutUnsafeUntrackedOrigin]
 
     def __init__(
         out self,
         var capture: Self.C,
         *,
-        unsafe_environment: Pointer[Self.R, MutUntrackedOrigin],
+        unsafe_environment: Pointer[Self.R, MutUnsafeUntrackedOrigin],
     ):
         self.capture = capture^
         self._unsafe_environment = unsafe_environment
@@ -134,7 +134,7 @@ struct Ready[
     ) -> Self.Operation:
         return Self.Operation(
             self.capture^,
-            unsafe_environment=Pointer[Self.R, MutUntrackedOrigin](
+            unsafe_environment=Pointer[Self.R, MutUnsafeUntrackedOrigin](
                 unsafe_from_address=Int(Pointer(to=environment))
             ),
         )
@@ -152,7 +152,7 @@ struct _ThenOperation[
     var right: Optional[Self.N.Operation]
     var factory_capture: Optional[Self.F]
     var admission: Optional[Self.N.Admission]
-    var _unsafe_environment: Pointer[Self.L.Environment, MutUntrackedOrigin]
+    var _unsafe_environment: Pointer[Self.L.Environment, MutUnsafeUntrackedOrigin]
     var done: Bool
 
     def __init__(
@@ -161,7 +161,7 @@ struct _ThenOperation[
         var factory_capture: Self.F,
         var admission: Self.N.Admission,
         *,
-        unsafe_environment: Pointer[Self.L.Environment, MutUntrackedOrigin],
+        unsafe_environment: Pointer[Self.L.Environment, MutUnsafeUntrackedOrigin],
     ):
         self.left = left^
         self.right = None
@@ -323,7 +323,7 @@ struct Then[
             operation^,
             capture^,
             admitted_right^,
-            unsafe_environment=Pointer[Self.Environment, MutUntrackedOrigin](
+            unsafe_environment=Pointer[Self.Environment, MutUnsafeUntrackedOrigin](
                 unsafe_from_address=Int(Pointer(to=environment))
             ),
         )

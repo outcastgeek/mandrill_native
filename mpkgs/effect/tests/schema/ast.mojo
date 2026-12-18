@@ -49,7 +49,7 @@ def main() raises:
             var children = PreparedValues[SchemaProperty](memory, 2)
             children.append(SchemaProperty.child(leaf^))
             children.append(SchemaProperty.child(recursive^))
-            return SchemaShape.union(children^)
+            return SchemaShape.sum(children^)
         except error:
             raise SchemaIssue.backing(error)
 

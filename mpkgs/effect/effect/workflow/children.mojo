@@ -2,7 +2,7 @@
 from std.utils import Variant
 from ..core.computation import Effect, EffectConstruction, HasMemory, Exit
 from ..core.outcome import Outcome, FailureReason, Defect
-from std.builtin.rebind import rebind, rebind_var
+from std.builtin.rebind import rebind_var
 from ..core.encoded import EncodedValue
 from ..core.identity import _ErasedIdentity
 from ..core.capture import UnsafeAuditedCapture, require_owned_capture

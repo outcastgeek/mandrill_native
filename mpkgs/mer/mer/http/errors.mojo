@@ -22,6 +22,8 @@ from asgi import (
     render_validation_problem_bytes,
     render_validation_problem_string,
 )
+from effect_sql import SqlError
+from effect_server_identity import IdentityError
 from effect_server_web import (
     WEB_ERR_AVAILABILITY,
     WEB_ERR_MEMORY,
@@ -29,7 +31,8 @@ from effect_server_web import (
     WEB_ERR_REJECTED,
     WebError,
 )
-from ..config import MerBudgetError, static_str_eq
+from ..config.actions import static_str_eq
+from ..config.budget import MerBudgetError
 
 # ---------------------------------------------------------------------------
 # Authoritative RFC 9457 / MerError Constants
@@ -51,6 +54,8 @@ comptime MER_ERR_RENDERER: Int = 9
 comptime MER_ERR_TRAVERSAL: Int = 10
 comptime MER_ERR_BUDGET: Int = 11
 comptime MER_ERR_WEB: Int = 12
+comptime MER_ERR_SQL: Int = 13
+comptime MER_ERR_IDENTITY: Int = 14
 
 
 # ---------------------------------------------------------------------------
@@ -675,6 +680,8 @@ struct MerError[E: Movable & Deinitable = NoneType](
         MemoryError,
         MerBudgetError,
         WebError,
+        SqlError,
+        IdentityError,
         _MerMessageArm,
     ]
 
@@ -688,6 +695,8 @@ struct MerError[E: Movable & Deinitable = NoneType](
         AsgiError.audit_capture()
         MerBudgetError.audit_capture()
         WebError.audit_capture()
+        SqlError.audit_capture()
+        IdentityError.audit_capture()
         require_owned_capture[MemoryError]()
         require_owned_capture[Self.E]()
 
@@ -724,6 +733,14 @@ struct MerError[E: Movable & Deinitable = NoneType](
     @staticmethod
     def from_web(error: WebError) -> Self:
         return Self(MER_ERR_WEB, Self._Payload(error.copy()))
+
+    @staticmethod
+    def from_sql(error: SqlError) -> Self:
+        return Self(MER_ERR_SQL, Self._Payload(error.copy()))
+
+    @staticmethod
+    def from_identity(error: IdentityError) -> Self:
+        return Self(MER_ERR_IDENTITY, Self._Payload(error.copy()))
 
     @staticmethod
     def config(detail: String = String("")) -> Self:
@@ -784,6 +801,24 @@ struct MerError[E: Movable & Deinitable = NoneType](
     def is_web(self) -> Bool:
         return self._kind == MER_ERR_WEB
 
+    def is_sql(self) -> Bool:
+        return self._kind == MER_ERR_SQL
+
+    def is_identity(self) -> Bool:
+        return self._kind == MER_ERR_IDENTITY
+
+    def is_sql_retryable_conflict(self) -> Bool:
+        """Return True iff this is a retryable Turso MVCC conflict/busy error (NEVER `CommitOutcomeUnknown`)."""
+        if self._kind == MER_ERR_SQL:
+            return self._payload[SqlError].is_retryable_conflict()
+        return False
+
+    def is_commit_outcome_unknown(self) -> Bool:
+        """Return True iff a SQL commit returned `CommitOutcomeUnknown` (must NEVER be blindly retried)."""
+        if self._kind == MER_ERR_SQL:
+            return self._payload[SqlError].is_commit_outcome_unknown()
+        return False
+
     def is_config(self) -> Bool:
         return self._kind == MER_ERR_CONFIG
 
@@ -835,6 +870,16 @@ struct MerError[E: Movable & Deinitable = NoneType](
             return self._payload[WebError].copy()
         return None
 
+    def sql_error(self) -> Optional[SqlError]:
+        if self._kind == MER_ERR_SQL:
+            return self._payload[SqlError].copy()
+        return None
+
+    def identity_error(self) -> Optional[IdentityError]:
+        if self._kind == MER_ERR_IDENTITY:
+            return self._payload[IdentityError].copy()
+        return None
+
     def detail_message(self) -> String:
         if self._kind == MER_ERR_HTTP:
             return self._payload[HttpError].detail.copy()
@@ -873,6 +918,14 @@ struct MerError[E: Movable & Deinitable = NoneType](
         return Self(MER_ERR_WEB, Self._Payload(error^))
 
     @staticmethod
+    def _from_sql_owned(var error: SqlError) -> Self:
+        return Self(MER_ERR_SQL, Self._Payload(error^))
+
+    @staticmethod
+    def _from_identity_owned(var error: IdentityError) -> Self:
+        return Self(MER_ERR_IDENTITY, Self._Payload(error^))
+
+    @staticmethod
     def _from_message_arm(kind: Int, var arm: _MerMessageArm) -> Self:
         return Self(kind, Self._Payload(arm^))
 
@@ -900,6 +953,52 @@ struct MerError[E: Movable & Deinitable = NoneType](
         if kind == MER_ERR_WEB:
             return MerError[E2]._from_web_owned(
                 self._payload^.unwrap[WebError]()
+            )
+        if kind == MER_ERR_SQL:
+            return MerError[E2]._from_sql_owned(
+                self._payload^.unwrap[SqlError]()
+            )
+        if kind == MER_ERR_IDENTITY:
+            return MerError[E2]._from_identity_owned(
+                self._payload^.unwrap[IdentityError]()
+            )
+        var msg = self._payload^.unwrap[_MerMessageArm]()
+        return MerError[E2]._from_message_arm(kind, msg^)
+
+    def lift_framework_error[
+        E2: Movable & Deinitable
+    ](deinit self) -> MerError[E2]:
+        """Lift all framework error arms into `MerError[E2]` without requiring a `Self.E -> E2`
+        mapper (converting any unexpected domain arm safely via `to_http_error()`).
+        """
+        var kind = self._kind
+        if kind == MER_ERR_HTTP:
+            return MerError[E2].http(self._payload^.unwrap[HttpError]())
+        if kind == MER_ERR_DOMAIN:
+            var http = self.to_http_error()
+            _ = self^
+            return MerError[E2].http(http^)
+        if kind == MER_ERR_ASGI:
+            return MerError[E2].from_asgi(self._payload^.unwrap[AsgiError]())
+        if kind == MER_ERR_MEMORY:
+            return MerError[E2]._from_memory_owned(
+                self._payload^.unwrap[MemoryError]()
+            )
+        if kind == MER_ERR_BUDGET:
+            return MerError[E2]._from_budget_owned(
+                self._payload^.unwrap[MerBudgetError]()
+            )
+        if kind == MER_ERR_WEB:
+            return MerError[E2]._from_web_owned(
+                self._payload^.unwrap[WebError]()
+            )
+        if kind == MER_ERR_SQL:
+            return MerError[E2]._from_sql_owned(
+                self._payload^.unwrap[SqlError]()
+            )
+        if kind == MER_ERR_IDENTITY:
+            return MerError[E2]._from_identity_owned(
+                self._payload^.unwrap[IdentityError]()
             )
         var msg = self._payload^.unwrap[_MerMessageArm]()
         return MerError[E2]._from_message_arm(kind, msg^)
@@ -933,7 +1032,7 @@ struct MerError[E: Movable & Deinitable = NoneType](
             var err = self._payload[AsgiError]
             if err.is_memory() or err.is_cancelled() or err.is_disconnected():
                 return HttpError.service_unavailable()
-            if err.is_protocol() or err.code == AsgiError.Invalid:
+            if err.is_protocol() or err.is_invalid():
                 return HttpError.bad_request()
             return HttpError.internal_server_error()
         if self._kind == MER_ERR_MEMORY or self._kind == MER_ERR_BUDGET:
@@ -946,6 +1045,29 @@ struct MerError[E: Movable & Deinitable = NoneType](
                 return HttpError.forbidden()
             if werr.kind == WEB_ERR_METADATA:
                 return HttpError.bad_request()
+            return HttpError.internal_server_error()
+        if self._kind == MER_ERR_SQL:
+            ref serr = self._payload[SqlError]
+            if serr.is_retryable_conflict():
+                return HttpError.conflict()
+            if serr.is_memory() or serr.code == SqlError.Cancelled:
+                return HttpError.service_unavailable()
+            return HttpError.internal_server_error()
+        if self._kind == MER_ERR_IDENTITY:
+            ref ierr = self._payload[IdentityError]
+            if ierr.is_unauthorized():
+                return HttpError.unauthorized()
+            if ierr.is_forbidden():
+                return HttpError.forbidden()
+            if ierr.code == IdentityError.RecordConflict:
+                return HttpError.conflict()
+            if (
+                ierr.code == IdentityError.Invalid
+                or ierr.code == IdentityError.InputFailed
+            ):
+                return HttpError.bad_request()
+            if ierr.is_memory_error() or ierr.code == IdentityError.Cancelled:
+                return HttpError.service_unavailable()
             return HttpError.internal_server_error()
         return HttpError.internal_server_error()
 
@@ -966,6 +1088,10 @@ struct MerError[E: Movable & Deinitable = NoneType](
             writer.write("MerError.Budget(", self._payload[MerBudgetError], ")")
         elif self._kind == MER_ERR_WEB:
             writer.write("MerError.Web(", self._payload[WebError], ")")
+        elif self._kind == MER_ERR_SQL:
+            writer.write("MerError.Sql(", self._payload[SqlError], ")")
+        elif self._kind == MER_ERR_IDENTITY:
+            writer.write("MerError.Identity(", self._payload[IdentityError], ")")
         elif self._kind == MER_ERR_CONFIG:
             writer.write(
                 "MerError.Config(", self._payload[_MerMessageArm].detail, ")"

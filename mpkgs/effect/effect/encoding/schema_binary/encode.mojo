@@ -284,7 +284,7 @@ def push_shape(
 def _primitive[
     O: JsonOutput
 ](
-    primitive: Int,
+    primitive: PrimitiveShape,
     value: JsonValue,
     mut budget: Budget,
     mut output: O,
@@ -686,12 +686,12 @@ def _step[
         frame.schema = resolved.take()
         frame.charge = False
         stack.push(frame^)
-    elif sk >= ShapeKind.checked:
+    elif sk.is_wrapper():
         _constraint(schema, value)
         frame.schema = schema_child(schema, 0)
         frame.charge = False
         stack.push(frame^)
-    elif sk == ShapeKind.union:
+    elif sk == ShapeKind.sum:
         frame.count = schema.child_count()
         budget.collection(frame.count)
         _union_admit(frame, sources)

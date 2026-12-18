@@ -8,7 +8,7 @@ catalog primitives) from `effect_server_web` so consumers work cleanly through `
 """
 
 from std.collections.string import StringSpan
-from effect import HasMemory, MemoryError
+from effect import MemoryError
 from effect.core.capture import UnsafeAuditedCapture
 from effect_server_web import (
     CatalogLimits,
@@ -165,7 +165,9 @@ struct MerLocalizer(Movable, UnsafeAuditedCapture):
         """Return the resolved canonical BCP 47 locale tag for this request."""
         return self._locale_name.copy()
 
-    def locale_name_span(ref self) -> StringSpan[origin_of(self._locale_name)]:
+    def locale_name_span(
+        ref self,
+    ) -> type_of(StringSpan(self._locale_name)):
         """Borrow the resolved canonical BCP 47 locale tag zero-copy without heap allocation.
         """
         return StringSpan(self._locale_name)
@@ -375,10 +377,8 @@ struct MerLocalizer(Movable, UnsafeAuditedCapture):
 # ---------------------------------------------------------------------------
 
 
-def make_localizer_for_request_checked[
-    R: HasMemory & Deinitable
-](
-    req: MerRequest[R],
+def make_localizer_for_request_checked(
+    req: MerRequest,
     catalog: CatalogRuntime,
     default_locale: StaticString,
     query_key: StaticString = DEFAULT_LOCALE_QUERY_KEY,
@@ -401,10 +401,8 @@ def make_localizer_for_request_checked[
     return MerLocalizer(resolved^)
 
 
-def make_localizer_for_request[
-    R: HasMemory & Deinitable
-](
-    req: MerRequest[R],
+def make_localizer_for_request(
+    req: MerRequest,
     catalog: CatalogRuntime,
     default_locale: StaticString,
     query_key: StaticString = DEFAULT_LOCALE_QUERY_KEY,
@@ -430,9 +428,9 @@ def make_localizer_for_request[
 
 
 def make_localizer_with_negotiator[
-    N: LocaleNegotiator, R: HasMemory & Deinitable
+    N: LocaleNegotiator
 ](
-    req: MerRequest[R],
+    req: MerRequest,
     catalog: CatalogRuntime,
     negotiator: N,
     default_locale: StaticString,
@@ -448,10 +446,8 @@ def make_localizer_with_negotiator[
         return MerLocalizer.fallback(chosen)
 
 
-def make_localizer_from_matchdict_checked[
-    R: HasMemory & Deinitable
-](
-    req: MerRequest[R],
+def make_localizer_from_matchdict_checked(
+    req: MerRequest,
     catalog: CatalogRuntime,
     default_locale: StaticString,
     param_name: StaticString = DEFAULT_LOCALE_PARAM_KEY,
@@ -472,10 +468,8 @@ def make_localizer_from_matchdict_checked[
     return MerLocalizer(resolved^)
 
 
-def make_localizer_from_matchdict[
-    R: HasMemory & Deinitable
-](
-    req: MerRequest[R],
+def make_localizer_from_matchdict(
+    req: MerRequest,
     catalog: CatalogRuntime,
     default_locale: StaticString,
     param_name: StaticString = DEFAULT_LOCALE_PARAM_KEY,
@@ -537,9 +531,9 @@ def is_schema_locale[Schema: I18nSchema](tag: StringSpan) -> Bool:
 
 
 def validate_matchdict_locale[
-    Schema: I18nSchema, R: HasMemory & Deinitable
+    Schema: I18nSchema
 ](
-    req: MerRequest[R],
+    req: MerRequest,
     param_name: StaticString = DEFAULT_LOCALE_PARAM_KEY,
 ) -> Optional[StaticString]:
     """Read `req.matchdict(param_name)` and canonicalize against `Schema` (`None` if absent or unknown).

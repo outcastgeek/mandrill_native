@@ -26,7 +26,7 @@ struct GateState(Movable):
 struct GateOperation(PendingOperation):
     comptime A = Int
     comptime E = Int
-    var gate: Pointer[GateState, MutUntrackedOrigin]
+    var gate: Pointer[GateState, MutUnsafeUntrackedOrigin]
     var state: Int
 
     def poll(mut self, mut context: RunContext) -> Optional[Outcome[Int, Int]]:
@@ -54,7 +54,7 @@ def test_pending_and_once() raises:
     var memory = PreparedMemory(4, 1024)
     var reserved = memory.reserve[GateState]()
     var gate_owner = reserved^.initialize(GateState(0, 0, 0, False))
-    var gate = Pointer[GateState, MutUntrackedOrigin](
+    var gate = Pointer[GateState, MutUnsafeUntrackedOrigin](
         unsafe_from_address=gate_owner.address()
     )
     var (driver, observer) = unsafe_owned_run(memory, GateOperation(gate, 0))
@@ -96,7 +96,7 @@ def test_cancel_before_start() raises:
     var memory = PreparedMemory(7, 1024)
     var reserved = memory.reserve[GateState]()
     var owner = reserved^.initialize(GateState(0, 0, 0, False))
-    var gate = Pointer[GateState, MutUntrackedOrigin](
+    var gate = Pointer[GateState, MutUnsafeUntrackedOrigin](
         unsafe_from_address=owner.address()
     )
     var (driver, observer) = unsafe_owned_run(memory, GateOperation(gate, 0))
@@ -114,7 +114,7 @@ def test_cancel_suspended_cleanup() raises:
     var memory = PreparedMemory(4, 1024)
     var reserved = memory.reserve[GateState]()
     var owner = reserved^.initialize(GateState(0, 0, 0, False))
-    var gate = Pointer[GateState, MutUntrackedOrigin](
+    var gate = Pointer[GateState, MutUnsafeUntrackedOrigin](
         unsafe_from_address=owner.address()
     )
     var (driver, observer) = unsafe_owned_run(memory, GateOperation(gate, 0))
@@ -133,7 +133,7 @@ def test_observer_loss() raises:
     var memory = PreparedMemory(4, 1024)
     var reserved = memory.reserve[GateState]()
     var owner = reserved^.initialize(GateState(0, 0, 0, False))
-    var gate = Pointer[GateState, MutUntrackedOrigin](
+    var gate = Pointer[GateState, MutUnsafeUntrackedOrigin](
         unsafe_from_address=owner.address()
     )
     var (driver, observer) = unsafe_owned_run(memory, GateOperation(gate, 0))
@@ -149,7 +149,7 @@ def test_driver_loss() raises:
     var memory = PreparedMemory(4, 1024)
     var reserved = memory.reserve[GateState]()
     var owner = reserved^.initialize(GateState(0, 0, 0, False))
-    var gate = Pointer[GateState, MutUntrackedOrigin](
+    var gate = Pointer[GateState, MutUnsafeUntrackedOrigin](
         unsafe_from_address=owner.address()
     )
     var observation: Optional[RunObserver[Int, Int]] = None
@@ -164,7 +164,7 @@ def test_driver_loss() raises:
 
 def with_driver_loss(
     memory: PreparedMemory,
-    gate: Pointer[GateState, MutUntrackedOrigin],
+    gate: Pointer[GateState, MutUnsafeUntrackedOrigin],
     mut observation: Optional[RunObserver[Int, Int]],
 ) raises:
     var (driver, observer) = unsafe_owned_run(memory, GateOperation(gate, 0))
@@ -197,7 +197,7 @@ def test_native_await() raises:
     var memory = PreparedMemory(4, 1024)
     var reserved = memory.reserve[GateState]()
     var owner = reserved^.initialize(GateState(0, 0, 0, False))
-    var gate = Pointer[GateState, MutUntrackedOrigin](
+    var gate = Pointer[GateState, MutUnsafeUntrackedOrigin](
         unsafe_from_address=owner.address()
     )
     var (driver, observer) = unsafe_owned_run(memory, GateOperation(gate, 0))
@@ -220,7 +220,7 @@ def test_completion_before_await() raises:
     var memory = PreparedMemory(4, 1024)
     var reserved = memory.reserve[GateState]()
     var owner = reserved^.initialize(GateState(1, 0, 0, False))
-    var gate = Pointer[GateState, MutUntrackedOrigin](
+    var gate = Pointer[GateState, MutUnsafeUntrackedOrigin](
         unsafe_from_address=owner.address()
     )
     var (driver, observer) = unsafe_owned_run(memory, GateOperation(gate, 0))
@@ -284,7 +284,7 @@ def test_admission_refusal() raises:
     var memory = PreparedMemory(2, 1024)
     var reserved = memory.reserve[GateState]()
     var owner = reserved^.initialize(GateState(1, 0, 0, False))
-    var gate = Pointer[GateState, MutUntrackedOrigin](
+    var gate = Pointer[GateState, MutUnsafeUntrackedOrigin](
         unsafe_from_address=owner.address()
     )
     var refused = False
@@ -326,7 +326,7 @@ def test_registration_publication_race() raises:
     var memory = PreparedMemory(4, 1024)
     var reserved = memory.reserve[GateState]()
     var owner = reserved^.initialize(GateState(1, 0, 0, False))
-    var gate = Pointer[GateState, MutUntrackedOrigin](
+    var gate = Pointer[GateState, MutUnsafeUntrackedOrigin](
         unsafe_from_address=owner.address()
     )
     var (driver, observer) = unsafe_owned_run(memory, GateOperation(gate, 0))
@@ -348,7 +348,7 @@ def test_pending_frame_stable_across_driver_move() raises:
     var memory = PreparedMemory(4, 1024)
     var reserved = memory.reserve[GateState]()
     var owner = reserved^.initialize(GateState(0, 0, 0, False))
-    var gate = Pointer[GateState, MutUntrackedOrigin](
+    var gate = Pointer[GateState, MutUnsafeUntrackedOrigin](
         unsafe_from_address=owner.address()
     )
     var (driver, observer) = unsafe_owned_run(memory, GateOperation(gate, 0))
@@ -364,7 +364,7 @@ def test_pending_frame_stable_across_driver_move() raises:
 struct PendingLease(PendingOperation):
     comptime A = SlotLease[Int]
     comptime E = Int
-    var gate: Pointer[GateState, MutUntrackedOrigin]
+    var gate: Pointer[GateState, MutUnsafeUntrackedOrigin]
     var payload: Optional[SlotLease[Int]]
 
     def poll(
@@ -402,7 +402,7 @@ def test_move_only_native_await() raises:
     var memory = PreparedMemory(5, 1024)
     var gate_slot = memory.reserve[GateState]()
     var gate_owner = gate_slot^.initialize(GateState(0, 0, 0, False))
-    var gate = Pointer[GateState, MutUntrackedOrigin](
+    var gate = Pointer[GateState, MutUnsafeUntrackedOrigin](
         unsafe_from_address=gate_owner.address()
     )
     var output_slot = memory.reserve[Int]()
@@ -437,7 +437,7 @@ def test_driver_loss_wakes_native_awaiter() raises:
     var memory = PreparedMemory(4, 1024)
     var gate_slot = memory.reserve[GateState]()
     var gate_owner = gate_slot^.initialize(GateState(0, 0, 0, False))
-    var gate = Pointer[GateState, MutUntrackedOrigin](
+    var gate = Pointer[GateState, MutUnsafeUntrackedOrigin](
         unsafe_from_address=gate_owner.address()
     )
     var (driver, observer) = unsafe_owned_run(memory, GateOperation(gate, 0))

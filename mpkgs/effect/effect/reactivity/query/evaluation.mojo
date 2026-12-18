@@ -15,7 +15,7 @@ struct CaptureEvaluation[
     comptime E = FailureReason[ReactiveQueryError]
     var _program: Effect[Self.AType, Self.Domain, Self.R]
     var _graph: _GraphState[Self.AType, Self.Domain, Self.R]
-    var _unsafe_env: Pointer[Self.R, MutUntrackedOrigin]
+    var _unsafe_env: Pointer[Self.R, MutUnsafeUntrackedOrigin]
     var _loss_context: RunContext
     var _done: Bool
 
@@ -23,7 +23,7 @@ struct CaptureEvaluation[
         out self,
         *,
         var program: Effect[Self.AType, Self.Domain, Self.R],
-        unsafe_env: Pointer[Self.R, MutUntrackedOrigin],
+        unsafe_env: Pointer[Self.R, MutUnsafeUntrackedOrigin],
         var context: RunContext,
     ):
         # Only the enclosing Effect's private pending cursor creates this value.
@@ -117,7 +117,7 @@ def start_evaluation[
     var program = evaluator.call()
     return CaptureEvaluation[A, E, R](
         program=program^,
-        unsafe_env=Pointer[R, MutUntrackedOrigin](
+        unsafe_env=Pointer[R, MutUnsafeUntrackedOrigin](
             unsafe_from_address=Int(Pointer(to=environment))
         ),
         context=loss^,

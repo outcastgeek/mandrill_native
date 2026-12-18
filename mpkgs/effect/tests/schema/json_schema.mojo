@@ -209,7 +209,7 @@ def main() raises:
     var alternatives = PreparedValues[SchemaProperty](memory, 2)
     alternatives.append(SchemaProperty.child(first^))
     alternatives.append(SchemaProperty.child(second^))
-    var conflicting = SchemaAst.new(SchemaShape.union(alternatives^), memory)
+    var conflicting = SchemaAst.new(SchemaShape.sum(alternatives^), memory)
     try:
         _ = json_schema(
             conflicting, limits, scratch, definitions, writers, parser, context

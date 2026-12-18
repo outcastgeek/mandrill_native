@@ -49,9 +49,9 @@ struct _ScopedRun[
     comptime E = FailureReason[Self.ErrorType]
     var _unsafe_recipe: Pointer[
         _ScopedRecipe[Self.C, Self.A, Self.ErrorType, Self.R],
-        ImmUntrackedOrigin,
+        ImmUnsafeUntrackedOrigin,
     ]
-    var _unsafe_env: Pointer[Self.R, MutUntrackedOrigin]
+    var _unsafe_env: Pointer[Self.R, MutUnsafeUntrackedOrigin]
     var _scope: Optional[SharedScope[Self.ErrorType]]
     var _body: Optional[Effect[Self.A, Self.ErrorType, Self.R]]
     var _state: _GraphState[Self.A, Self.ErrorType, Self.R]
@@ -77,9 +77,9 @@ struct _ScopedRun[
         *,
         unsafe_recipe: Pointer[
             _ScopedRecipe[Self.C, Self.A, Self.ErrorType, Self.R],
-            ImmUntrackedOrigin,
+            ImmUnsafeUntrackedOrigin,
         ],
-        unsafe_env: Pointer[Self.R, MutUntrackedOrigin],
+        unsafe_env: Pointer[Self.R, MutUnsafeUntrackedOrigin],
         var on_memory: Optional[def(MemoryError) thin -> Self.ErrorType] = None,
         var execution: Optional[PreparedScopedExecution[Self.ErrorType]] = None,
     ):
@@ -346,10 +346,10 @@ def _unsafe_start_scoped[
     R: HasMemory,
 ](recipe: _ScopedRecipe[C, A, E, R], mut env: R) -> _ScopedRun[C, A, E, R]:
     return _ScopedRun[C, A, E, R](
-        unsafe_recipe=Pointer[_ScopedRecipe[C, A, E, R], ImmUntrackedOrigin](
+        unsafe_recipe=Pointer[_ScopedRecipe[C, A, E, R], ImmUnsafeUntrackedOrigin](
             unsafe_from_address=Int(Pointer(to=recipe))
         ),
-        unsafe_env=Pointer[R, MutUntrackedOrigin](
+        unsafe_env=Pointer[R, MutUnsafeUntrackedOrigin](
             unsafe_from_address=Int(Pointer(to=env))
         ),
     )
@@ -410,10 +410,10 @@ def _unsafe_start_scoped_with_storage[
     if recipe.execution:
         execution = recipe.execution.value().try_clone()
     return _ScopedRun[C, A, E, R](
-        unsafe_recipe=Pointer[_ScopedRecipe[C, A, E, R], ImmUntrackedOrigin](
+        unsafe_recipe=Pointer[_ScopedRecipe[C, A, E, R], ImmUnsafeUntrackedOrigin](
             unsafe_from_address=Int(Pointer(to=recipe.recipe))
         ),
-        unsafe_env=Pointer[R, MutUntrackedOrigin](
+        unsafe_env=Pointer[R, MutUnsafeUntrackedOrigin](
             unsafe_from_address=Int(Pointer(to=env))
         ),
         on_memory=recipe.on_memory,

@@ -1,3 +1,4 @@
+# expected-error: I18nError: translation omits one or more required placeholder arguments
 """Negative proof #46: `tr.t["pickup_heading"]()` omitting required `{user}` placeholder MUST fail compile-time check."""
 
 from mer import I18nSchema, MerLocalizer, make_translator

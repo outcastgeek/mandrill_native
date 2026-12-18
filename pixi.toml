@@ -1,6 +1,6 @@
 [workspace]
 authors = ["outcastgeek <outcastgeek+git@gmail.com>"]
-channels = ["https://conda.modular.com/max-nightly/", "conda-forge"]
+channels = ["https://conda.modular.com/max/", "conda-forge"]
 name = "mandrill_native"
 # `platforms` specifies the HOST machines where Pixi resolves Conda packages
 # (the Modular channel only publishes `mojo` and `max-core` for `osx-arm64`,
@@ -10,8 +10,8 @@ platforms = ["osx-arm64", "linux-aarch64", "linux-64"]
 version = "0.1.0"
 
 [dependencies]
-mojo = "==1.3.0.dev2026120405"
-max-core = "==26.8.0.dev2026120405"
+mojo = "==1.3.0"
+max-core = "==26.8.0"
 zig = ">=0.17.1,<0.18"
 
 [activation.env]
@@ -25,17 +25,25 @@ CARGO_TARGET_DIR = "$PIXI_PROJECT_ROOT/target"
 # Workspace Housekeeping & Formatting
 # ============================================================================
 clean = { cmd = "rm -rf dist .zig-cache zig-out mpkgs/*/.zig-cache mpkgs/*/zig-out examples/*/.zig-cache examples/*/zig-out", description = "Clean Zig/Mojo build outputs and caches (preserves shared Cargo target/)" }
-clean-all = { cmd = "rm -rf dist .zig-cache zig-out target mpkgs/*/.zig-cache mpkgs/*/zig-out mpkgs/*/rust/target examples/*/.zig-cache examples/*/zig-out", description = "Clean all Zig, Mojo, and Cargo build caches including shared target/" }
+clean-all = { cmd = "rm -rf dist .zig-cache zig-out target mpkgs/*/.zig-cache mpkgs/*/zig-out examples/*/.zig-cache examples/*/zig-out", description = "Clean all Zig, Mojo, and Cargo build caches including shared target/" }
 fmt = { cmd = "mojo format mpkgs/effect mpkgs/asgi mpkgs/effect_tracing mpkgs/effect_otel mpkgs/effect_sql mpkgs/effect_server_identity mpkgs/effect_html mpkgs/effect_server_web mpkgs/mer examples/full_stack_cafe examples/mer_hello examples/mer_traversal_cms", description = "Format all Mojo packages and examples" }
 list = { cmd = "zig build list", description = "List registered apps, libraries, targets, and target groups" }
 
 # ============================================================================
-# Mojo Package Precompilation & Native Library Builds (Powered by build.zig)
+# Mojo Package Precompilation, Comptime Plugin & Native Library Builds (build.zig)
 # ============================================================================
+comptime-plugin = { cmd = "zig build -p dist comptime-plugin -Dpackages-only=true -Doptimize={{ optimize }}", args = [
+  { arg = "optimize", default = "Debug" },
+], description = "Build and install host-only libmandrill_comptime_v1.{dylib,so} compiler plugin into dist/lib/" }
+
+mojo-effect-bundle = { cmd = "zig build -p dist mojo-effect-bundle -Dpackages-only=true -Doptimize={{ optimize }}", args = [
+  { arg = "optimize", default = "Debug" },
+], description = "Build and install unified full libmojo_effect_bundle.a static archive into dist/lib/" }
+
 package = { cmd = "zig build -p dist packages -Dlibrary={{ library }} -Dpackages-only=true -Doptimize={{ optimize }}", args = [
   { arg = "library", default = "all" },
   { arg = "optimize", default = "Debug" },
-], description = "Incrementally precompile changed Mojo packages into dist/mojo/ and shared Rust bundle into dist/lib/" }
+], description = "Incrementally precompile changed Mojo packages into dist/mojo/, libmojo_effect_bundle.a, and host mandrill_comptime plugin into dist/lib/" }
 
 build-libraries = { cmd = "zig build -p dist libraries -Dlibrary={{ library }} -Dtarget-name={{ target }} -Doptimize={{ optimize }}", args = [
   { arg = "library", default = "all" },
@@ -58,19 +66,19 @@ qemu-setup-x86_64 = { cmd = "zig build qemu-setup-x86_64", description = "Provis
 
 # ============================================================================
 # Full-Stack Cafe Example (`examples/full_stack_cafe/`)
-# Single unified root Zig DAG: Vite assets + all 9 .mojoc packages + tracked Rust bundle
+# Single unified root Zig DAG: Vite assets + all 9 .mojoc packages + comptime plugin + workspace bundle
 # ============================================================================
 cafe-assets = { cmd = "zig build cafe-assets -Dpackages-only=true", description = "Incrementally build Cafe CSS/JS static assets and manifest.json with Vite into public/static/" }
 
 cafe-check = { cmd = "zig build cafe-check -Dpackages-only=true -Doptimize={{ optimize }}", args = [
   { arg = "optimize", default = "Debug" },
-], depends-on = ["cafe-assets"], description = "Incrementally compile-check examples/full_stack_cafe without linking" }
+], description = "Incrementally compile-check examples/full_stack_cafe without linking" }
 
 cafe-build = { cmd = "zig build cafe -Dpackages-only=true -Doptimize={{ optimize }}", args = [
   { arg = "optimize", default = "Debug" },
-], depends-on = ["cafe-assets"], description = "Incrementally build full_stack_cafe into root zig-out/bin/ via the single shared DAG" }
+], description = "Incrementally build full_stack_cafe into root zig-out/bin/ via the single shared DAG" }
 
-cafe-build-release = { cmd = "zig build cafe -Dpackages-only=true -Doptimize=ReleaseFast", depends-on = ["cafe-assets"], description = "Incrementally build ReleaseFast (-O3) full_stack_cafe into root zig-out/bin/" }
+cafe-build-release = { cmd = "zig build cafe -Dpackages-only=true -Doptimize=ReleaseFast", description = "Incrementally build ReleaseFast (-O3) full_stack_cafe into root zig-out/bin/" }
 
 cafe-run = { cmd = "./zig-out/bin/full_stack_cafe --host {{ host }} --port {{ port }} --metrics-port {{ metrics_port }} --memory-mb {{ memory_mb }} --db-path {{ db_path }}", args = [
   { arg = "port", default = "8080" },
@@ -111,13 +119,13 @@ mer-cms-client-test = { cmd = "bun run --cwd examples/mer_traversal_cms/client t
 
 mer-cms-check = { cmd = "zig build mer-cms-check -Dpackages-only=true -Doptimize={{ optimize }}", args = [
   { arg = "optimize", default = "Debug" },
-], depends-on = ["mer-cms-assets"], description = "Incrementally compile-check examples/mer_traversal_cms without linking" }
+], description = "Incrementally compile-check examples/mer_traversal_cms without linking" }
 
 mer-cms-build = { cmd = "zig build mer-cms -Dpackages-only=true -Doptimize={{ optimize }}", args = [
   { arg = "optimize", default = "Debug" },
-], depends-on = ["mer-cms-assets"], description = "Incrementally build mer_traversal_cms into root zig-out/bin/ via the single shared DAG" }
+], description = "Incrementally build mer_traversal_cms into root zig-out/bin/ via the single shared DAG" }
 
-mer-cms-build-release = { cmd = "zig build mer-cms -Dpackages-only=true -Doptimize=ReleaseFast", depends-on = ["mer-cms-assets"], description = "Incrementally build ReleaseFast (-O3) mer_traversal_cms into root zig-out/bin/" }
+mer-cms-build-release = { cmd = "zig build mer-cms -Dpackages-only=true -Doptimize=ReleaseFast", description = "Incrementally build ReleaseFast (-O3) mer_traversal_cms into root zig-out/bin/" }
 
 mer-cms-run = { cmd = "./zig-out/bin/mer_traversal_cms --host {{ host }} --port {{ port }} --db-path {{ db_path }}", args = [
   { arg = "host", default = "127.0.0.1" },

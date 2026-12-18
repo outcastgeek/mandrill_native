@@ -95,7 +95,7 @@ def _bytes_equal_ptr(
     return a[unsafe_offset=0] == b[unsafe_offset=0]
 
 
-def _release_mojo_owned_bytes(ctx: c_size_t) abi("C"):
+def _release_mojo_owned_bytes(ctx: c_size_t) abi(.c):
     unpin_and_drop[RegionAllocation](ctx)
 
 
@@ -221,7 +221,7 @@ struct AsgiBytes(Movable, Sized, UnsafeAuditedCapture):
     def byte_at(self, index: Int) -> UInt8:
         if index < 0 or index >= self._len or self._data == c_size_t(0):
             return UInt8(0)
-        return Pointer[UInt8, ImmUntrackedOrigin](
+        return Pointer[UInt8, ImmUnsafeUntrackedOrigin](
             unsafe_from_address=Int(self._data)
         )[unsafe_offset=index]
 
@@ -237,7 +237,7 @@ struct AsgiBytes(Movable, Sized, UnsafeAuditedCapture):
                 if raw[i] != UInt8(0):
                     return False
             return True
-        var ptr = Pointer[UInt8, ImmUntrackedOrigin](
+        var ptr = Pointer[UInt8, ImmUnsafeUntrackedOrigin](
             unsafe_from_address=Int(self._data)
         )
         return _bytes_equal_ptr(ptr, raw.unsafe_ptr(), n)
@@ -264,8 +264,8 @@ struct AsgiBytes(Movable, Sized, UnsafeAuditedCapture):
         """Decode UTF-8 payload bytes losslessly into an owned `String`."""
         if self._len <= 0 or self._data == c_size_t(0):
             return String("")
-        var span = Span[UInt8, ImmUntrackedOrigin](
-            unsafe_ptr=Pointer[UInt8, ImmUntrackedOrigin](
+        var span = Span[UInt8, ImmUnsafeUntrackedOrigin](
+            unsafe_ptr=Pointer[UInt8, ImmUnsafeUntrackedOrigin](
                 unsafe_from_address=Int(self._data)
             ),
             length=self._len,
@@ -279,7 +279,7 @@ struct AsgiBytes(Movable, Sized, UnsafeAuditedCapture):
         """
         var alloc = allocator.allocate_bytes(self._len, 1)
         if self._len > 0 and self._data != c_size_t(0):
-            var src = Pointer[UInt8, ImmUntrackedOrigin](
+            var src = Pointer[UInt8, ImmUnsafeUntrackedOrigin](
                 unsafe_from_address=Int(self._data)
             )
             unsafe_memcpy(

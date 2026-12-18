@@ -30,7 +30,7 @@ struct _WakeCell(Movable, UnsafeAuditedCapture):
     var _state: Atomic[Int64]
     var waiter: Optional[AnyCoroutine]
     var external_waker: Optional[ReturnWaker]
-    var forward: Optional[Pointer[_ForwardWake, MutUntrackedOrigin]]
+    var forward: Optional[Pointer[_ForwardWake, MutUnsafeUntrackedOrigin]]
 
     @staticmethod
     @inline(.always)
@@ -123,7 +123,7 @@ struct _RunWake(Movable, UnsafeAuditedCapture):
             _ForwardWake(retained^)
         )
         var cell = self._owner._unsafe_mut_pointer()
-        var pointer = Pointer[_ForwardWake, MutUntrackedOrigin](
+        var pointer = Pointer[_ForwardWake, MutUnsafeUntrackedOrigin](
             unsafe_from_address=record.address()
         )
         var already_ready: Bool
@@ -269,7 +269,7 @@ struct _RunWake(Movable, UnsafeAuditedCapture):
 
 
 def _publish_signal(
-    cell: Pointer[_WakeCell, MutUntrackedOrigin], cancel: Bool
+    cell: Pointer[_WakeCell, MutUnsafeUntrackedOrigin], cancel: Bool
 ) -> Tuple[Bool, Optional[AnyCoroutine], Optional[ReturnWaker]]:
     var waiter: Optional[AnyCoroutine] = None
     var external: Optional[ReturnWaker] = None
@@ -296,7 +296,7 @@ def _publish_signal(
 def _notify_return_cell(cell: _WakeCell):
     # The constructor-paired ReturnWaker retains this exact cell through the
     # callback. Mutation is interior metadata synchronization under its gate.
-    var pointer = Pointer[_WakeCell, MutUntrackedOrigin](
+    var pointer = Pointer[_WakeCell, MutUnsafeUntrackedOrigin](
         unsafe_from_address=Int(Pointer(to=cell))
     )
     var _, waiter, external = _publish_signal(pointer, False)
@@ -308,8 +308,8 @@ def _notify_return_cell(cell: _WakeCell):
 
 
 struct _ForwardWake(Movable):
-    var previous: Optional[Pointer[Self, MutUntrackedOrigin]]
-    var next: Optional[Pointer[Self, MutUntrackedOrigin]]
+    var previous: Optional[Pointer[Self, MutUnsafeUntrackedOrigin]]
+    var next: Optional[Pointer[Self, MutUnsafeUntrackedOrigin]]
     var linked: Bool
     var target: Optional[_RunWake]
 
@@ -321,8 +321,8 @@ struct _ForwardWake(Movable):
 
 
 def _detach_forward(
-    cell: Pointer[_WakeCell, MutUntrackedOrigin],
-    record: Pointer[_ForwardWake, MutUntrackedOrigin],
+    cell: Pointer[_WakeCell, MutUnsafeUntrackedOrigin],
+    record: Pointer[_ForwardWake, MutUnsafeUntrackedOrigin],
 ) -> Optional[_RunWake]:
     # Caller holds the source gate. The registration owns the record until
     # unlink completes; no pointer to it is used after the gate is released.
@@ -356,7 +356,7 @@ struct _WakeForwardRegistration(Movable, UnsafeAuditedCapture):
 
     def __deinit__(deinit self):
         var cell = self.source._owner._unsafe_mut_pointer()
-        var pointer = Pointer[_ForwardWake, MutUntrackedOrigin](
+        var pointer = Pointer[_ForwardWake, MutUnsafeUntrackedOrigin](
             unsafe_from_address=self.record.address()
         )
         var target: Optional[_RunWake]

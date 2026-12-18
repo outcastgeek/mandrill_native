@@ -46,7 +46,7 @@ struct _Counter(Movable, UnsafeAuditedCapture):
 
 
 def _bump_counter(counter: _Counter):
-    var ptr = Pointer[_Counter, MutUntrackedOrigin](
+    var ptr = Pointer[_Counter, MutUnsafeUntrackedOrigin](
         unsafe_from_address=Int(Pointer(to=counter))
     )
     _ = ptr[].hits.fetch_add(1)

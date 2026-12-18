@@ -48,7 +48,7 @@ struct ReflectedField[
         origin: ImmOrigin
     ](self, value: Pointer[Self.T, origin]) -> Pointer[Self.Field, origin]:
         comptime assert (
-            Self.A == reflect[Self.T].field_at[Self.index].T
+            Self.A == reflect[Self.T].FieldAt[Self.index].T
         ), "field getter must borrow the exact declared field type"
         var pointer = Pointer(to=reflect[Self.T].field_ref[Self.index](value[]))
         return rebind_var[Pointer[Self.A, origin]](pointer)
@@ -102,7 +102,7 @@ struct RecordSchemaBuilder[
             Self.count < reflect[Self.T].field_count()
         ), "too many codecs for declared record fields"
         comptime assert (
-            C.A == reflect[Self.T].field_at[Self.count].T
+            C.A == reflect[Self.T].FieldAt[Self.count].T
         ), "field codec must decode the exact declared field type"
         comptime assert (
             C.Encoded == JsonValue

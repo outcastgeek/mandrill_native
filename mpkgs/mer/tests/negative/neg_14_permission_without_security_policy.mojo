@@ -1,18 +1,21 @@
+# expected-error: ConfigurationError: add_view, add_websocket_view, or set_default_permission declares a permission without a configured SecurityPolicy
 """Negative proof #14: `add_view(permission='admin')` with no `SecurityPolicy` configured MUST fail to compile."""
 
-from mer.config import MerConfig
+from mer import Configurator, Request, Response
 
 
-struct AdminView:
-    pass
+def admin_view(req: Request) -> Response:
+    _ = req
+    return Response("admin")
 
 
 def main():
     var cfg = (
-        MerConfig()
+        Configurator()
+        .add_permission["admin"]()
         .add_route["admin", "/admin"]()
         .add_view[
-            AdminView, route="admin", renderer="html", permission="admin"
+            admin_view, route="admin", renderer="html", permission="admin"
         ]()
         .commit()
     )

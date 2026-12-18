@@ -573,7 +573,7 @@ unsafe extern "C" fn http_conf_poll(raw_drv: *mut c_void) -> i32 {
     }
 }
 
-unsafe extern "C" fn http_conf_cancel(_raw_drv: *mut c_void) {}
+const unsafe extern "C" fn http_conf_cancel(_raw_drv: *mut c_void) {}
 
 unsafe extern "C" fn http_conf_destroy(raw_drv: *mut c_void) {
     if !raw_drv.is_null() {
@@ -1140,7 +1140,7 @@ unsafe extern "C" fn ws_conf_poll(raw_drv: *mut c_void) -> i32 {
     }
 }
 
-unsafe extern "C" fn ws_conf_cancel(_raw_drv: *mut c_void) {}
+const unsafe extern "C" fn ws_conf_cancel(_raw_drv: *mut c_void) {}
 
 unsafe extern "C" fn ws_conf_destroy(raw_drv: *mut c_void) {
     if !raw_drv.is_null() {
@@ -1457,7 +1457,7 @@ unsafe extern "C" fn ls_poll(raw_drv: *mut c_void) -> i32 {
     AsgiStatus::Pending.as_i32()
 }
 
-unsafe extern "C" fn ls_cancel(_raw_drv: *mut c_void) {}
+const unsafe extern "C" fn ls_cancel(_raw_drv: *mut c_void) {}
 
 unsafe extern "C" fn ls_destroy(raw_drv: *mut c_void) {
     if !raw_drv.is_null() {

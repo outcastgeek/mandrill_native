@@ -8,7 +8,7 @@ concatenation, zero magic byte limits, and zero out-of-`R` allocations.
 """
 
 from std.collections.string import StringSpan
-from effect import HasMemory, RegionAllocation, RegionAllocator
+from effect import RegionAllocation, RegionAllocator
 from effect.core.capture import UnsafeAuditedCapture
 from asgi import AsgiBytes
 from effect_html import (
@@ -104,10 +104,8 @@ struct HtmlRenderer[Node: HtmlNode](
 # ---------------------------------------------------------------------------
 
 
-def build_web_html_context[
-    R: HasMemory & Deinitable
-](
-    req: MerRequest[R],
+def build_web_html_context(
+    req: MerRequest,
     globals: MerRenderGlobals = MerRenderGlobals(),
     csrf_token: String = String(""),
 ) -> WebHtmlContext:
@@ -163,10 +161,8 @@ def html_builder_from_spans[
     return web_html_builder(nonce, locale)
 
 
-def render_localized_nonced_response[
-    R: HasMemory & Deinitable
-](
-    req: MerRequest[R],
+def render_localized_nonced_response(
+    req: MerRequest,
     title_text: StringSpan,
     heading_text: StringSpan,
     body_text: StringSpan,

@@ -41,14 +41,22 @@ from asgi import (
     PROBLEM_JSON_CONTENT_TYPE,
 )
 from mer.config import (
+    DERIVER_DECORATED,
+    DERIVER_HTTP_CACHED,
+    DERIVER_RENDERED,
+    HasMerRequest,
     MER_EXT_NONE,
-    MerConfig,
+    MerConfigSpec,
     MerSegmentPlan,
     MerSlotLayout,
     NO_PERMISSION_REQUIRED,
     carve_mer_segments,
     check_mer_zero_leaks,
+    env_effect_construction,
+    env_succeed,
 )
+from mer.configurator import Configurator
+from mer.dispatch import dispatch_configured_pipeline
 from mer.http import (
     HttpError,
     MER_CT_TEXT_PLAIN,
@@ -57,6 +65,10 @@ from mer.http import (
     MerResponse,
 )
 from mer.routing import MerUrlDispatcher
+from mer.security import AllowAllSecurityPolicy
+from mer.testing import DummyTestEnv, MerDummyMemory, run_test_effect
+from mer.tweens import wrap_request_lifecycle_ensuring
+from mer.view_spec import RouteGroup, ViewDefaults
 from mer.views import (
     AcceptViewPredicate,
     AlwaysTrueViewPredicate,
@@ -64,14 +76,17 @@ from mer.views import (
     ComposedView2,
     ContainmentViewPredicate,
     ContentTypeViewPredicate,
+    DecoratorBinding,
     DeriverContext,
     HTTP_CACHE_DISABLED,
     HeaderViewPredicate,
     MAX_PREDICATE_ORDER,
+    MerEnvHandler,
     MerExceptionDispatcher,
     MerExceptionViewEntry,
     MerHandler,
     MerMultiView,
+    MerViewDeriver,
     MerViewOptions,
     PRED_BIT_ACCEPT,
     PRED_BIT_HEADER,
@@ -81,8 +96,6 @@ from mer.views import (
     ParamViewPredicate,
     PhysicalPathViewPredicate,
     RequestMethodViewPredicate,
-    RouteGroup,
-    ViewDefaults,
     XhrViewPredicate,
     and_view_predicate,
     apply_view_derivers,
@@ -181,10 +194,6 @@ struct _ViewsFailurePolicy[DomainErr: Movable & Deinitable = NoneType](
         return MerError[Self.DomainErr].config(String("finalization"))
 
 
-struct _DummyPolicy:
-    pass
-
-
 struct _ViewA:
     pass
 
@@ -244,7 +253,7 @@ def _trace_after_w2(cap: NoneType, var resp: MerResponse) -> MerResponse:
 
 
 def _base_trace_view(
-    mut req: MerRequest[_ViewsTestEnv],
+    mut req: MerRequest,
 ) -> Effect[MerResponse, MerError[NoneType], _ViewsTestEnv]:
     var seed = String("inner")
     if case .some(pre) = req.response.header("x-before"):
@@ -252,11 +261,11 @@ def _base_trace_view(
     var resp = MerResponse.text(String("ok")).set_header(
         String("X-Trace"), seed
     )
-    return req.succeed[MerResponse, NoneType](resp^)
+    return req.succeed[MerResponse, NoneType, _ViewsTestEnv](resp^)
 
 
 def _mw_w1(
-    mut req: MerRequest[_ViewsTestEnv],
+    mut req: MerRequest,
     next: MerHandler[NoneType, _ViewsTestEnv],
 ) -> Effect[MerResponse, MerError[NoneType], _ViewsTestEnv]:
     var prev = String("w1:before")
@@ -265,9 +274,9 @@ def _mw_w1(
     req.response.set_header(String("X-Before"), prev)
     var c: EffectConstruction[MerError[NoneType], _ViewsTestEnv]
     try:
-        c = req.effect_construction[NoneType]()
+        c = req.effect_construction[NoneType, _ViewsTestEnv]()
     except mem_err:
-        return req.fail[MerResponse, NoneType](
+        return req.fail[MerResponse, NoneType, _ViewsTestEnv](
             MerError[NoneType].from_memory(mem_err)
         )
     return next(req).map_with_storage[NoneType, MerResponse, _trace_after_w1](
@@ -276,7 +285,7 @@ def _mw_w1(
 
 
 def _mw_w2(
-    mut req: MerRequest[_ViewsTestEnv],
+    mut req: MerRequest,
     next: MerHandler[NoneType, _ViewsTestEnv],
 ) -> Effect[MerResponse, MerError[NoneType], _ViewsTestEnv]:
     var prev = String("w2:before")
@@ -285,9 +294,9 @@ def _mw_w2(
     req.response.set_header(String("X-Before"), prev)
     var c: EffectConstruction[MerError[NoneType], _ViewsTestEnv]
     try:
-        c = req.effect_construction[NoneType]()
+        c = req.effect_construction[NoneType, _ViewsTestEnv]()
     except mem_err:
-        return req.fail[MerResponse, NoneType](
+        return req.fail[MerResponse, NoneType, _ViewsTestEnv](
             MerError[NoneType].from_memory(mem_err)
         )
     return next(req).map_with_storage[NoneType, MerResponse, _trace_after_w2](
@@ -295,7 +304,7 @@ def _mw_w2(
     )
 
 
-def _stage_before_header(mut req: MerRequest[_ViewsTestEnv]):
+def _stage_before_header(mut req: MerRequest):
     req.response.set_header(String("X-Staged"), String("before-hook"))
 
 
@@ -304,22 +313,24 @@ def _add_after_header(var resp: MerResponse) -> MerResponse:
 
 
 def _simple_ok_view(
-    mut req: MerRequest[_ViewsTestEnv],
+    mut req: MerRequest,
 ) -> Effect[MerResponse, MerError[NoneType], _ViewsTestEnv]:
-    return req.succeed[MerResponse, NoneType](MerResponse.text(String("hello")))
+    return req.succeed[MerResponse, NoneType, _ViewsTestEnv](
+        MerResponse.text(String("hello"))
+    )
 
 
 def _pre_cached_view(
-    mut req: MerRequest[_ViewsTestEnv],
+    mut req: MerRequest,
 ) -> Effect[MerResponse, MerError[NoneType], _ViewsTestEnv]:
     var resp = MerResponse.text(String("private")).with_cache_control(
         String("private, max-age=60")
     )
-    return req.succeed[MerResponse, NoneType](resp^)
+    return req.succeed[MerResponse, NoneType, _ViewsTestEnv](resp^)
 
 
 def _check_perm_header(
-    req: MerRequest[_ViewsTestEnv], permission: StaticString
+    req: MerRequest, permission: StaticString
 ) -> Bool:
     if case .some(granted) = req.header("x-perm"):
         return granted == String(permission)
@@ -339,17 +350,83 @@ def _render_stamp_header(
 
 
 def _decorator_stamp(
-    mut req: MerRequest[_ViewsTestEnv],
+    mut req: MerRequest,
     next: MerHandler[NoneType, _ViewsTestEnv],
 ) -> Effect[MerResponse, MerError[NoneType], _ViewsTestEnv]:
     req.response.set_header(String("X-Decorated"), String("yes"))
     return next(req)
 
 
-def _predicate_require_opt_in(req: MerRequest[_ViewsTestEnv]) -> Bool:
+def _predicate_require_opt_in(req: MerRequest) -> Bool:
     if case .some(v) = req.header("x-allow-pred"):
         return v == "1"
     return False
+
+
+def _append_exec_order(mut req: MerRequest, token: StaticString):
+    var next_val: String
+    if case .some(existing) = req.response.header("x-exec-order"):
+        next_val = existing + String(">") + String(token)
+    else:
+        next_val = String(token)
+    req.response.set_header(String("X-Exec-Order"), next_val)
+
+
+struct _OuterCustomDeriver(
+    Copyable, ImplicitlyCopyable, MerViewDeriver, Movable
+):
+    def __init__(out self):
+        pass
+
+    @staticmethod
+    def derive[
+        Cfg: MerConfigSpec,
+        ViewIdx: Int,
+        E: Movable & Deinitable,
+        R: HasMerRequest & Deinitable,
+        inner: MerEnvHandler[E, R],
+    ](mut env: R) -> Effect[MerResponse, MerError[E], R]:
+        if env.has_request_state():
+            _append_exec_order(env.mer_request(), "outer_deriver")
+        return inner(env)
+
+
+struct _InnerCustomDeriver(
+    Copyable, ImplicitlyCopyable, MerViewDeriver, Movable
+):
+    def __init__(out self):
+        pass
+
+    @staticmethod
+    def derive[
+        Cfg: MerConfigSpec,
+        ViewIdx: Int,
+        E: Movable & Deinitable,
+        R: HasMerRequest & Deinitable,
+        inner: MerEnvHandler[E, R],
+    ](mut env: R) -> Effect[MerResponse, MerError[E], R]:
+        if env.has_request_state():
+            _append_exec_order(env.mer_request(), "inner_deriver")
+        return inner(env)
+
+
+def _env_decorator(
+    mut env: DummyTestEnv,
+    next: MerEnvHandler[NoneType, DummyTestEnv],
+) -> Effect[MerResponse, MerError[NoneType], DummyTestEnv]:
+    _append_exec_order(env.mer_request(), "decorator")
+    env.mer_request().response.set_header(String("X-Decorated"), String("env-mw"))
+    return next(env)
+
+
+def _env_greet_view(
+    mut env: DummyTestEnv,
+) -> Effect[MerResponse, MerError[NoneType], DummyTestEnv]:
+    _append_exec_order(env.mer_request(), "view")
+    var who = env.mer_request().matchdict_or("name", String("world"))
+    return env_succeed[MerResponse, NoneType, DummyTestEnv](
+        env, MerResponse.text(String("hello ") + who)
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -380,8 +457,8 @@ def test_view_defaults_and_route_group() raises:
         DefaultRequireCsrf=True,
     ]()
     comptime BASE_CFG = (
-        MerConfig()
-        .set_security_policy[_DummyPolicy]()
+        Configurator()
+        .set_security_policy[AllowAllSecurityPolicy[NoneType, DummyTestEnv]]()
         .add_route["items", "/items", ASGI_METHOD_GET]()
     )
     comptime WITH_DEFAULTS = ITEM_DEFAULTS.add_view[_ViewA](BASE_CFG)
@@ -426,7 +503,9 @@ def test_view_defaults_and_route_group() raises:
     )
     comptime APP_CFG = (
         API_GROUP.mount_into(
-            MerConfig().set_security_policy[_DummyPolicy]()
+            Configurator().set_security_policy[
+                AllowAllSecurityPolicy[NoneType, DummyTestEnv]
+            ]()
         ).commit()
     )
     assert_equal(APP_CFG.route_count(), 2)
@@ -436,7 +515,7 @@ def test_view_defaults_and_route_group() raises:
     var (segs, sealed) = carve_mer_segments[MER_EXT_NONE](plan)
     var alloc = RegionAllocator(segs.asgi_payload_mem)
     var dispatcher = MerUrlDispatcher.from_config[type_of(APP_CFG)]()
-    var req = MerRequest[_ViewsTestEnv].dummy(
+    var req = MerRequest.dummy(
         String("GET"),
         String("/api/v1/items/42"),
         segs.asgi_driver_mem,
@@ -471,7 +550,7 @@ def test_thin_higher_order_view_composition() raises:
     var policy = _ViewsFailurePolicy[NoneType]()
 
     # 1. `view_with_1`
-    var req1 = MerRequest[_ViewsTestEnv].dummy(
+    var req1 = MerRequest.dummy(
         String("GET"),
         String("/one"),
         segs.asgi_driver_mem,
@@ -497,7 +576,7 @@ def test_thin_higher_order_view_composition() raises:
     _ = req1^
 
     # 2. `view_with_2` & `ComposedView1` / `ComposedView2`: W1 outermost -> W2 inner -> base view
-    var req2 = MerRequest[_ViewsTestEnv].dummy(
+    var req2 = MerRequest.dummy(
         String("GET"),
         String("/two"),
         segs.asgi_driver_mem,
@@ -522,7 +601,7 @@ def test_thin_higher_order_view_composition() raises:
     _ = eff2^
     _ = req2^
 
-    var req2b = MerRequest[_ViewsTestEnv].dummy(
+    var req2b = MerRequest.dummy(
         String("GET"),
         String("/two-struct"),
         segs.asgi_driver_mem,
@@ -547,7 +626,7 @@ def test_thin_higher_order_view_composition() raises:
     _ = eff2b^
     _ = req2b^
 
-    var req1b = MerRequest[_ViewsTestEnv].dummy(
+    var req1b = MerRequest.dummy(
         String("GET"),
         String("/one-struct"),
         segs.asgi_driver_mem,
@@ -569,7 +648,7 @@ def test_thin_higher_order_view_composition() raises:
         .before[_stage_before_header]()
         .after[_add_after_header]()
     )
-    var req3 = MerRequest[_ViewsTestEnv].dummy(
+    var req3 = MerRequest.dummy(
         String("GET"),
         String("/pipe"),
         segs.asgi_driver_mem,
@@ -642,7 +721,7 @@ def test_predicate_bitmask_weights_and_predicates() raises:
     var (segs, sealed) = carve_mer_segments[MER_EXT_NONE](plan)
     var alloc = RegionAllocator(segs.asgi_payload_mem)
 
-    var req = MerRequest[_ViewsTestEnv].dummy(
+    var req = MerRequest.dummy(
         String("HEAD"),
         String("/docs/guide"),
         segs.asgi_driver_mem,
@@ -749,7 +828,7 @@ def test_multiview_specificity_405_406_and_accept_negotiation() raises:
         predicate_order=order_specific,
     )
 
-    var req_get = MerRequest[_ViewsTestEnv].dummy(
+    var req_get = MerRequest.dummy(
         String("GET"),
         String("/orders"),
         segs.asgi_driver_mem,
@@ -763,7 +842,7 @@ def test_multiview_specificity_405_406_and_accept_negotiation() raises:
     assert_equal(sel_spec.status_code, UInt16(200))
 
     # 2. `405 Method Not Allowed` with exact aggregated `Allow` header (`GET, HEAD, POST`)
-    var req_del = MerRequest[_ViewsTestEnv].dummy(
+    var req_del = MerRequest.dummy(
         String("DELETE"),
         String("/orders"),
         segs.asgi_driver_mem,
@@ -777,7 +856,7 @@ def test_multiview_specificity_405_406_and_accept_negotiation() raises:
     assert_equal(sel_405.allow_header(), "GET, HEAD, POST")
 
     # 3. `HEAD` falls back to `GET` candidate cleanly
-    var req_head = MerRequest[_ViewsTestEnv].dummy(
+    var req_head = MerRequest.dummy(
         String("HEAD"),
         String("/orders"),
         segs.asgi_driver_mem,
@@ -814,7 +893,7 @@ def test_multiview_specificity_405_406_and_accept_negotiation() raises:
     )
 
     # q-value prefers JSON over HTML
-    var req_json = MerRequest[_ViewsTestEnv].dummy(
+    var req_json = MerRequest.dummy(
         String("GET"),
         String("/doc"),
         segs.asgi_driver_mem,
@@ -831,7 +910,7 @@ def test_multiview_specificity_405_406_and_accept_negotiation() raises:
     assert_equal(sel_json.selected_media_type, "application/json")
 
     # q-value prefers HTML over JSON
-    var req_html = MerRequest[_ViewsTestEnv].dummy(
+    var req_html = MerRequest.dummy(
         String("GET"),
         String("/doc"),
         segs.asgi_driver_mem,
@@ -848,7 +927,7 @@ def test_multiview_specificity_405_406_and_accept_negotiation() raises:
     assert_equal(sel_html.selected_media_type, "text/html")
 
     # Unacceptable media type -> `406 Not Acceptable`
-    var req_xml = MerRequest[_ViewsTestEnv].dummy(
+    var req_xml = MerRequest.dummy(
         String("GET"),
         String("/doc"),
         segs.asgi_driver_mem,
@@ -913,7 +992,7 @@ def test_view_derivers_secured_csrf_http_cache() raises:
     var policy = _ViewsFailurePolicy[NoneType]()
 
     # 1. `secured_view_deriver`: NO_PERMISSION_REQUIRED bypasses even deny-all checker
-    var req_open = MerRequest[_ViewsTestEnv].dummy(
+    var req_open = MerRequest.dummy(
         String("GET"),
         String("/open"),
         segs.asgi_driver_mem,
@@ -923,7 +1002,7 @@ def test_view_derivers_secured_csrf_http_cache() raises:
         NoneType,
         _ViewsTestEnv,
         NO_PERMISSION_REQUIRED,
-        deny_all_permission[_ViewsTestEnv],
+        deny_all_permission,
         _simple_ok_view,
     ](req_open)
     var out_open = eff_open.run(env, policy)
@@ -967,7 +1046,7 @@ def test_view_derivers_secured_csrf_http_cache() raises:
     _ = req_open^
 
     # 2. `csrf_view_deriver`: safe GET passes without token; unsafe POST fails without token
-    var req_get = MerRequest[_ViewsTestEnv].dummy(
+    var req_get = MerRequest.dummy(
         String("GET"),
         String("/submit"),
         segs.asgi_driver_mem,
@@ -978,7 +1057,7 @@ def test_view_derivers_secured_csrf_http_cache() raises:
         _ViewsTestEnv,
         True,
         False,
-        default_csrf_header_check[_ViewsTestEnv],
+        default_csrf_header_check,
         _simple_ok_view,
     ](req_get)
     var out_csrf_get = eff_csrf_get.run(env, policy)
@@ -987,7 +1066,7 @@ def test_view_derivers_secured_csrf_http_cache() raises:
     _ = eff_csrf_get^
     _ = req_get^
 
-    var req_post = MerRequest[_ViewsTestEnv].dummy(
+    var req_post = MerRequest.dummy(
         String("POST"),
         String("/submit"),
         segs.asgi_driver_mem,
@@ -998,7 +1077,7 @@ def test_view_derivers_secured_csrf_http_cache() raises:
         _ViewsTestEnv,
         True,
         False,
-        default_csrf_header_check[_ViewsTestEnv],
+        default_csrf_header_check,
         _simple_ok_view,
     ](req_post)
     var out_csrf_fail = eff_csrf_fail.run(env, policy)
@@ -1019,7 +1098,7 @@ def test_view_derivers_secured_csrf_http_cache() raises:
         _ViewsTestEnv,
         True,
         True,
-        default_csrf_header_check[_ViewsTestEnv],
+        default_csrf_header_check,
         _simple_ok_view,
     ](req_post)
     var out_csrf_exempt = eff_csrf_exempt.run(env, policy)
@@ -1034,7 +1113,7 @@ def test_view_derivers_secured_csrf_http_cache() raises:
         _ViewsTestEnv,
         True,
         False,
-        default_csrf_header_check[_ViewsTestEnv],
+        default_csrf_header_check,
         _simple_ok_view,
     ](req_post)
     var out_csrf_ok = eff_csrf_ok.run(env, policy)
@@ -1044,7 +1123,7 @@ def test_view_derivers_secured_csrf_http_cache() raises:
     _ = req_post^
 
     # 3. `http_cache_view_deriver`: >0 stamps max-age + Expires, ==0 stamps no-cache, preserves existing
-    var req_cache = MerRequest[_ViewsTestEnv].dummy(
+    var req_cache = MerRequest.dummy(
         String("GET"),
         String("/cached"),
         segs.asgi_driver_mem,
@@ -1111,7 +1190,7 @@ def test_view_derivers_secured_csrf_http_cache() raises:
         renderer_name="json",
         wrapper_name="layout",
     )
-    var req_full = MerRequest[_ViewsTestEnv].dummy(
+    var req_full = MerRequest.dummy(
         String("POST"),
         String("/orders"),
         segs.asgi_driver_mem,
@@ -1126,7 +1205,7 @@ def test_view_derivers_secured_csrf_http_cache() raises:
         FULL_CTX,
         _simple_ok_view,
         CheckPermission=_check_perm_header,
-        CheckCsrf=default_csrf_header_check[_ViewsTestEnv],
+        CheckCsrf=default_csrf_header_check,
         PredicateEnabled=True,
         CheckPredicate=_predicate_require_opt_in,
         WrapFn=_owrap_add_header,
@@ -1173,7 +1252,7 @@ def test_view_derivers_secured_csrf_http_cache() raises:
 
 def test_exception_dispatcher_append_slash_and_custom_views() raises:
     comptime ROUTES_CFG = (
-        MerConfig()
+        Configurator()
         .add_route["docs_index", "/docs/", ASGI_METHOD_GET]()
         .add_route["items_list", "/items/", ASGI_METHOD_GET]()
         .commit()
@@ -1197,7 +1276,7 @@ def test_exception_dispatcher_append_slash_and_custom_views() raises:
     )
     exc_disp.add_exception_view(MerExceptionViewEntry.domain(handler_id=700))
 
-    var req_noslash = MerRequest[_ViewsTestEnv].dummy(
+    var req_noslash = MerRequest.dummy(
         String("GET"),
         String("/docs"),
         segs.asgi_driver_mem,
@@ -1224,7 +1303,7 @@ def test_exception_dispatcher_append_slash_and_custom_views() raises:
     _ = req_noslash^
 
     # Path already ending in `/` does NOT redirect; invokes custom 404 handler
-    var req_slash = MerRequest[_ViewsTestEnv].dummy(
+    var req_slash = MerRequest.dummy(
         String("GET"),
         String("/unknown/"),
         segs.asgi_driver_mem,
@@ -1238,7 +1317,7 @@ def test_exception_dispatcher_append_slash_and_custom_views() raises:
     assert_equal(m_404.handler_id, 404)
 
     # Non-matching path without trailing slash also falls through to custom 404 handler
-    var req_missing = MerRequest[_ViewsTestEnv].dummy(
+    var req_missing = MerRequest.dummy(
         String("GET"),
         String("/nowhere"),
         segs.asgi_driver_mem,
@@ -1295,7 +1374,7 @@ def test_exception_dispatcher_append_slash_and_custom_views() raises:
     assert_equal(m_404_exact.handler_id, 4040)
 
     # 3. `default_exception_response`: RFC 9457 `application/problem+json` vs plain-text
-    var req_prob = MerRequest[_ViewsTestEnv].dummy(
+    var req_prob = MerRequest.dummy(
         String("GET"),
         String("/missing"),
         segs.asgi_driver_mem,
@@ -1322,7 +1401,7 @@ def test_exception_dispatcher_append_slash_and_custom_views() raises:
     _ = req_prob^
 
     # Plain-text fallback when client does not prefer JSON/problem+json
-    var req_txt = MerRequest[_ViewsTestEnv].dummy(
+    var req_txt = MerRequest.dummy(
         String("GET"),
         String("/missing"),
         segs.asgi_driver_mem,
@@ -1350,6 +1429,95 @@ def test_exception_dispatcher_append_slash_and_custom_views() raises:
     _ = sealed^
 
 
+# ---------------------------------------------------------------------------
+# 7. Addendum 5: `add_view` (`http_cache`, `DecoratorType`, `MerEnvHandler`)
+#    & Comptime-Ordered Custom `MerViewDeriver` Dispatch
+# ---------------------------------------------------------------------------
+
+
+def test_add_view_http_cache_decorator_derivers_and_env_handler() raises:
+    # Register `inner_custom` before `outer_custom` to verify comptime topological sort.
+    comptime CFG = (
+        Configurator()
+        .add_view_deriver[
+            "inner_custom",
+            _InnerCustomDeriver,
+            under=DERIVER_DECORATED,
+            over=DERIVER_RENDERED,
+        ]()
+        .add_view_deriver[
+            "outer_custom",
+            _OuterCustomDeriver,
+            under=DERIVER_HTTP_CACHED,
+            over=DERIVER_DECORATED,
+        ]()
+        .add_route["greet", "/greet/{name}", ASGI_METHOD_GET]()
+        .add_view[
+            _env_greet_view,
+            route="greet",
+            http_cache=180,
+            DecoratorType=DecoratorBinding[
+                NoneType, DummyTestEnv, _env_decorator
+            ],
+        ]()
+        .commit()
+    )
+    comptime Intro = type_of(CFG).Introspector
+    assert_equal(Intro.deriver_count(), 2)
+    var derivers = Intro.sorted_deriver_names()
+    assert_equal(len(derivers), 2)
+    assert_equal(derivers[0], "outer_custom")
+    assert_equal(derivers[1], "inner_custom")
+
+    var mem = MerDummyMemory(
+        control_slots=64,
+        control_slot_bytes=4096,
+        payload_slots=32,
+        payload_slot_bytes=4096,
+    )
+    var req = MerRequest.dummy(
+        String("GET"),
+        String("/greet/Ada"),
+        mem.control_memory(),
+        mem.payload_allocator(),
+    )
+    var env = mem.make_env(max_render_bytes=4096, max_problem_bytes=4096)
+    var prev = env.attach_request(req^)
+    _ = prev^
+
+    var c = env_effect_construction[NoneType, DummyTestEnv](env)
+    var eff = wrap_request_lifecycle_ensuring[
+        MerResponse, NoneType, DummyTestEnv
+    ](
+        c,
+        dispatch_configured_pipeline[
+            type_of(CFG), NoneType, DummyTestEnv, 4096, 4096
+        ](env),
+    )
+    var out = run_test_effect(eff^, env^)
+    assert_true(out.is_success())
+    var resp_opt: Optional[MerResponse]
+    try:
+        resp_opt = out^.take()
+    except mer_err:
+        raise Error(String(mer_err))
+    var resp = resp_opt.take()
+    assert_equal(resp.status_code, UInt16(200))
+    assert_equal(resp.body_text, "hello Ada")
+    assert_equal(resp.cache_control, "max-age=180")
+    if case .some(dec) = resp.header("x-decorated"):
+        assert_equal(dec, "env-mw")
+    else:
+        assert_true(False)
+    if case .some(order) = resp.header("x-exec-order"):
+        assert_equal(order, "outer_deriver>decorator>inner_deriver>view")
+    else:
+        assert_true(False)
+    _ = resp^
+    assert_equal(mem.assert_zero_leaks(), 0)
+    _ = mem^
+
+
 def main() raises:
     test_view_defaults_and_route_group()
     test_thin_higher_order_view_composition()
@@ -1357,4 +1525,5 @@ def main() raises:
     test_multiview_specificity_405_406_and_accept_negotiation()
     test_view_derivers_secured_csrf_http_cache()
     test_exception_dispatcher_append_slash_and_custom_views()
+    test_add_view_http_cache_decorator_derivers_and_env_handler()
     print("test_mer_views: ALL PASSED")

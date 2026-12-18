@@ -425,6 +425,57 @@ pub struct IdentityMemoryReport {
     pub records: MojoRegionUsage,
 }
 
+/// One server-configured authorization policy rule for an administrative `PERM_OP_*` operation.
+///
+/// Multiple rules with the same `op_kind` combine conjunctively into one
+/// `RoleClaimAuthorizationPolicy`; any non-zero `require_recent` requires `RecentSelfGrant`.
+/// Operations without any configured rule fail closed (`Unauthorized`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct IdentityAdminPolicyRule {
+    /// Operation discriminant (`PERM_OP_*`).
+    pub op_kind: u8,
+    /// Requirement kind discriminant (`AUTH_REQ_*`).
+    pub req_kind: u8,
+    /// Non-zero requires fresh `RecentSelfGrant` proof (rejecting ordinary `SelfGrant`).
+    pub require_recent: u8,
+    pub pad: [u8; 5],
+    /// Primary UTF-8 operand (role name, permission value, claim type, etc.).
+    pub primary: MojoSlice,
+    /// Secondary UTF-8 operand (claim value, optional custom claim type, route path, etc.).
+    pub secondary: MojoSlice,
+}
+
+/// One role-claim entry in a startup-only `IdentityBootstrapPlan`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct IdentityBootstrapRoleClaim {
+    pub role_name: MojoSlice,
+    pub claim_type: MojoSlice,
+    pub claim_value: MojoSlice,
+}
+
+/// One bootstrap account + CSV roles entry in a startup-only `IdentityBootstrapPlan`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct IdentityBootstrapAccount {
+    pub username: MojoSlice,
+    pub password: MojoSlice,
+    pub roles_csv: MojoSlice,
+}
+
+/// Startup-only bootstrap plan executed once via an unspent `IdentityBootstrapHandle`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct IdentityBootstrapPlan {
+    pub roles_ptr: *const MojoSlice,
+    pub roles_len: usize,
+    pub role_claims_ptr: *const IdentityBootstrapRoleClaim,
+    pub role_claims_len: usize,
+    pub accounts_ptr: *const IdentityBootstrapAccount,
+    pub accounts_len: usize,
+}
+
 /// Consumer-selected Identity service configuration passed at creation time.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
@@ -452,6 +503,11 @@ pub struct IdentityConfig {
     pub passkey_origin: MojoSlice,
     pub external_shared_secret: MojoSlice,
     pub key_repo_owner: MojoSlice,
+    /// Comma-separated role names atomically assigned by server-owned registration (empty = none).
+    pub default_registration_roles: MojoSlice,
+    /// Server-configured administrative authorization policy rules (`AdminPolicyMap`).
+    pub admin_policies_ptr: *const IdentityAdminPolicyRule,
+    pub admin_policies_len: usize,
 }
 
 /// Unified asynchronous operation outcome returned by `effect_identity_op_poll`.
@@ -692,7 +748,37 @@ const _: () = {
     assert!(offset_of!(IdentityMemoryReport, security_records) == 152);
     assert!(offset_of!(IdentityMemoryReport, records) == 184);
 
-    assert!(size_of::<IdentityConfig>() == 224);
+    assert!(size_of::<IdentityAdminPolicyRule>() == 40);
+    assert!(align_of::<IdentityAdminPolicyRule>() == 8);
+    assert!(offset_of!(IdentityAdminPolicyRule, op_kind) == 0);
+    assert!(offset_of!(IdentityAdminPolicyRule, req_kind) == 1);
+    assert!(offset_of!(IdentityAdminPolicyRule, require_recent) == 2);
+    assert!(offset_of!(IdentityAdminPolicyRule, pad) == 3);
+    assert!(offset_of!(IdentityAdminPolicyRule, primary) == 8);
+    assert!(offset_of!(IdentityAdminPolicyRule, secondary) == 24);
+
+    assert!(size_of::<IdentityBootstrapRoleClaim>() == 48);
+    assert!(align_of::<IdentityBootstrapRoleClaim>() == 8);
+    assert!(offset_of!(IdentityBootstrapRoleClaim, role_name) == 0);
+    assert!(offset_of!(IdentityBootstrapRoleClaim, claim_type) == 16);
+    assert!(offset_of!(IdentityBootstrapRoleClaim, claim_value) == 32);
+
+    assert!(size_of::<IdentityBootstrapAccount>() == 48);
+    assert!(align_of::<IdentityBootstrapAccount>() == 8);
+    assert!(offset_of!(IdentityBootstrapAccount, username) == 0);
+    assert!(offset_of!(IdentityBootstrapAccount, password) == 16);
+    assert!(offset_of!(IdentityBootstrapAccount, roles_csv) == 32);
+
+    assert!(size_of::<IdentityBootstrapPlan>() == 48);
+    assert!(align_of::<IdentityBootstrapPlan>() == 8);
+    assert!(offset_of!(IdentityBootstrapPlan, roles_ptr) == 0);
+    assert!(offset_of!(IdentityBootstrapPlan, roles_len) == 8);
+    assert!(offset_of!(IdentityBootstrapPlan, role_claims_ptr) == 16);
+    assert!(offset_of!(IdentityBootstrapPlan, role_claims_len) == 24);
+    assert!(offset_of!(IdentityBootstrapPlan, accounts_ptr) == 32);
+    assert!(offset_of!(IdentityBootstrapPlan, accounts_len) == 40);
+
+    assert!(size_of::<IdentityConfig>() == 256);
     assert!(align_of::<IdentityConfig>() == 8);
     assert!(offset_of!(IdentityConfig, self_lifetime_secs) == 0);
     assert!(offset_of!(IdentityConfig, recent_lifetime_secs) == 8);
@@ -717,6 +803,9 @@ const _: () = {
     assert!(offset_of!(IdentityConfig, passkey_origin) == 176);
     assert!(offset_of!(IdentityConfig, external_shared_secret) == 192);
     assert!(offset_of!(IdentityConfig, key_repo_owner) == 208);
+    assert!(offset_of!(IdentityConfig, default_registration_roles) == 224);
+    assert!(offset_of!(IdentityConfig, admin_policies_ptr) == 240);
+    assert!(offset_of!(IdentityConfig, admin_policies_len) == 248);
 
     assert!(size_of::<IdentityOpOutcome>() == 80);
     assert!(align_of::<IdentityOpOutcome>() == 8);

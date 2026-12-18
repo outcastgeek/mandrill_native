@@ -17,6 +17,11 @@ pub const Context = struct {
     android_api: u16,
 };
 
+pub const ArtifactKind = enum {
+    staticlib,
+    cdylib,
+};
+
 pub const LibraryOptions = struct {
     /// Stable build-graph name. It need not match the Cargo package name.
     name: []const u8,
@@ -26,6 +31,8 @@ pub const LibraryOptions = struct {
     project_path: ?std.Build.LazyPath = null,
     /// Rust crate name as emitted on disk (`-` normalized to `_`).
     crate_name: []const u8,
+    /// Output artifact kind: `.staticlib` (`lib<crate>.a`) or `.cdylib` (`lib<crate>.{dylib,so}` / `<crate>.dll`).
+    kind: ArtifactKind = .staticlib,
     manifest_name: []const u8 = "Cargo.toml",
     features: []const []const u8 = &.{},
     no_default_features: bool = false,
@@ -39,9 +46,34 @@ pub const LibraryOptions = struct {
     track_inputs: bool = true,
 };
 
+pub const WorkspacePackageOptions = struct {
+    /// Stable build-graph name. It need not match the Cargo package name.
+    name: []const u8,
+    /// Cargo workspace package name passed to `--package` (e.g. "mojo-effect-bundle", "mandrill-comptime").
+    package: []const u8,
+    /// Rust library crate name as emitted on disk (`-` normalized to `_`), e.g. "mojo_effect_bundle" or "mandrill_comptime_v1".
+    crate_name: []const u8,
+    /// Package directory relative to the Cargo workspace root (e.g. "crates/mojo_effect_bundle", "crates/mandrill_comptime").
+    package_dir: []const u8,
+    /// Output artifact kind: `.staticlib` (`lib<crate>.a`) or `.cdylib` (`lib<crate>.{dylib,so}` / `<crate>.dll`).
+    kind: ArtifactKind = .staticlib,
+    features: []const []const u8 = &.{},
+    no_default_features: bool = false,
+    cargo_args: []const []const u8 = &.{"--offline"},
+    /// Select an already-installed toolchain without rustup's implicit install
+    /// behavior when a rust-toolchain file is encountered by the cargo shim.
+    toolchain: ?[]const u8 = null,
+    /// Track workspace Cargo.toml, Cargo.lock, package Cargo.toml, build.rs, src/**,
+    /// and transitive workspace path dependencies so unchanged packages skip spawning Cargo.
+    track_inputs: bool = true,
+};
+
 pub const Library = struct {
     name: []const u8,
     rust_target: []const u8,
+    /// Basename of the emitted artifact (e.g. `libmojo_effect_bundle.a` or `libmandrill_comptime_v1.dylib`).
+    filename: []const u8,
+    /// Emitted artifact path (`.a` for staticlib, `.dylib`/`.so`/`.dll` for cdylib).
     archive: std.Build.LazyPath,
     build: *std.Build.Step.Run,
     context: Context,
@@ -105,11 +137,28 @@ fn sharedU16Option(b: *std.Build, name: []const u8, description: []const u8) ?u1
     };
 }
 
+pub fn artifactFilename(
+    b: *std.Build,
+    target: std.Target,
+    crate_name: []const u8,
+    kind: ArtifactKind,
+) []const u8 {
+    const ident = normalizeCrateName(b, crate_name);
+    return switch (kind) {
+        .staticlib => b.fmt("lib{s}.a", .{ident}),
+        .cdylib => switch (target.os.tag) {
+            .macos, .ios => b.fmt("lib{s}.dylib", .{ident}),
+            .windows => b.fmt("{s}.dll", .{ident}),
+            else => b.fmt("lib{s}.so", .{ident}),
+        },
+    };
+}
+
 pub fn addLibrary(context: Context, options: LibraryOptions) Library {
     const b = context.b;
     const rust_target = targetTriple(context.target.result);
     const profile = if (context.optimize == .debug) "debug" else "release";
-    const archive_name = b.fmt("lib{s}.a", .{normalizeCrateName(b, options.crate_name)});
+    const artifact_name = artifactFilename(b, context.target.result, options.crate_name, options.kind);
     const build_root_abs = resolveBuildRootAbs(b);
     const shared_target_dir = resolveSharedCargoTargetDir(b, build_root_abs);
     const is_host_build = isHostTarget(b.graph.host, context.target);
@@ -126,8 +175,8 @@ pub fn addLibrary(context: Context, options: LibraryOptions) Library {
     cargo.addArg(context.rustup_exe);
     cargo.addArg(options.toolchain orelse "-");
     cargo.addArg(profile);
-    cargo.addArg(archive_name);
-    const archive = cargo.addOutputFileArg(archive_name);
+    cargo.addArg(artifact_name);
+    const archive = cargo.addOutputFileArg(artifact_name);
     cargo.addArgs(&.{ "--manifest-path", options.manifest_name });
     if (context.optimize != .debug) cargo.addArg("--release");
     if (options.no_default_features) cargo.addArg("--no-default-features");
@@ -164,106 +213,76 @@ pub fn addLibrary(context: Context, options: LibraryOptions) Library {
     return .{
         .name = options.name,
         .rust_target = rust_target,
+        .filename = artifact_name,
         .archive = archive,
         .build = cargo,
         .context = context,
     };
 }
 
-/// One sibling Rust `rlib` crate included in a deduplicated multi-package staticlib bundle.
-pub const BundleCrate = struct {
-    /// Cargo package name (e.g. "asgi-server-core").
-    package: []const u8,
-    /// Rust `extern crate` identifier (e.g. "asgi_server").
-    crate_name: []const u8,
-    /// Path to the crate directory containing Cargo.toml, relative to the current build root.
-    path: []const u8,
-    /// Optional Cargo feature list enabled for this crate in the bundle.
-    features: []const []const u8 = &.{},
-    /// Whether to keep the crate's default Cargo features enabled.
-    default_features: bool = true,
-};
-
-pub const BundleOptions = struct {
-    /// Stable build-graph name and emitted staticlib crate name (`-` normalized to `_`).
-    name: []const u8,
-    /// Path to Cargo.lock (relative to current build root) staged for deterministic `--offline` builds.
-    lockfile: []const u8 = "Cargo.lock",
-    /// Sibling Rust `rlib` crates linked into ONE deduplicated staticlib (zero duplicate `std` symbols,
-    /// exact shared `TypeId` across extensions, single-pass thin LTO).
-    crates: []const BundleCrate,
-    cargo_args: []const []const u8 = &.{"--offline"},
-    toolchain: ?[]const u8 = null,
-    /// Track all bundled crates' Rust inputs and transitive workspace path dependencies
-    /// so unchanged bundles skip spawning Cargo (0ms no-op builds).
-    track_inputs: bool = true,
-};
-
-/// Generate a staged Cargo crate combining `options.crates` into ONE deduplicated staticlib archive.
-pub fn addBundle(context: Context, options: BundleOptions) Library {
+/// Build a member package from the unified root Rust Cargo workspace (`--package <pkg>`).
+/// Works identically from the workspace root `build.zig` and from nested `mpkgs/*` or `examples/*` builds.
+pub fn addWorkspacePackage(context: Context, options: WorkspacePackageOptions) Library {
     const b = context.b;
-    const crate_ident = normalizeCrateName(b, options.name);
+    const rust_target = targetTriple(context.target.result);
+    const profile = if (context.optimize == .debug) "debug" else "release";
+    const artifact_name = artifactFilename(b, context.target.result, options.crate_name, options.kind);
     const build_root_abs = resolveBuildRootAbs(b);
+    const ws_root_abs = resolveWorkspaceRootAbs(b, build_root_abs) orelse build_root_abs;
+    const shared_target_dir = b.pathResolve(&.{ ws_root_abs, "target" });
+    const is_host_build = isHostTarget(b.graph.host, context.target);
+    const ws_dir_lp: std.Build.LazyPath = if (std.mem.eql(u8, ws_root_abs, build_root_abs))
+        b.path(".")
+    else
+        b.graph.cwdRelativePath(ws_root_abs);
 
-    var toml: std.ArrayList(u8) = .empty;
-    toml.appendSlice(b.allocator, b.fmt(
-        "[package]\nname = \"{s}\"\nversion = \"0.1.0\"\nedition = \"2024\"\npublish = false\n\n[lib]\nname = \"{s}\"\ncrate-type = [\"staticlib\"]\n\n[dependencies]\n",
-        .{ options.name, crate_ident },
-    )) catch @panic("out of memory");
+    const cargo = b.addSystemCommand(&.{"sh"});
+    cargo.addFileArg2(context.support_dir.path(b, "cargo-build"), .{});
+    cargo.addArg(context.cargo_exe);
+    cargo.addDirectoryArg2(ws_dir_lp, .{});
+    cargo.addArg(shared_target_dir);
+    cargo.addDirectoryArg2(context.support_dir, .{});
+    cargo.addFileArg2(.zig_exe, .{});
+    cargo.addArg(rust_target);
+    cargo.addArg(if (is_host_build) "" else context.target.query.zigTriple(b.allocator) catch @panic("out of memory"));
+    cargo.addArg(context.rustup_exe);
+    cargo.addArg(options.toolchain orelse "-");
+    cargo.addArg(profile);
+    cargo.addArg(artifact_name);
+    const artifact = cargo.addOutputFileArg(artifact_name);
+    cargo.addArgs(&.{ "--manifest-path", "Cargo.toml", "--package", options.package });
+    if (context.optimize != .debug) cargo.addArg("--release");
+    if (options.no_default_features) cargo.addArg("--no-default-features");
+    if (options.features.len != 0) {
+        cargo.addArg("--features");
+        cargo.addArg(joinComma(b, options.features));
+    }
+    cargo.addArgs(options.cargo_args);
 
-    var lib_rs: std.ArrayList(u8) = .empty;
-    lib_rs.appendSlice(b.allocator, "//! Auto-generated unified Rust staticlib bundle.\n#![allow(unused_extern_crates)]\n") catch @panic("out of memory");
-
-    for (options.crates) |entry| {
-        const abs_path = b.pathResolve(&.{ build_root_abs, entry.path });
-        toml.appendSlice(b.allocator, b.fmt("{s} = {{ path = \"{s}\"", .{ entry.package, abs_path })) catch @panic("out of memory");
-        if (!entry.default_features) {
-            toml.appendSlice(b.allocator, ", default-features = false") catch @panic("out of memory");
-        }
-        if (entry.features.len != 0) {
-            toml.appendSlice(b.allocator, ", features = [") catch @panic("out of memory");
-            for (entry.features, 0..) |feat, i| {
-                if (i > 0) toml.appendSlice(b.allocator, ", ") catch @panic("out of memory");
-                toml.appendSlice(b.allocator, b.fmt("\"{s}\"", .{feat})) catch @panic("out of memory");
-            }
-            toml.appendSlice(b.allocator, "]") catch @panic("out of memory");
-        }
-        toml.appendSlice(b.allocator, " }\n") catch @panic("out of memory");
-        lib_rs.appendSlice(b.allocator, b.fmt("pub extern crate {s};\n", .{entry.crate_name})) catch @panic("out of memory");
+    if (!is_host_build) {
+        cargo.setEnvironmentVariable("ZIG_RUST_TARGET", rust_target);
+        cargo.setEnvironmentVariable("ZIG_RUST_ZIG", b.graph.zig_exe);
+        setTargetEnvironment(context, cargo);
     }
 
-    toml.appendSlice(b.allocator, "\n[profile.dev]\ndebug = 0\n\n[profile.release]\nopt-level = 3\nlto = \"thin\"\ncodegen-units = 16\ndebug = false\n\n[workspace]\n") catch @panic("out of memory");
-    lib_rs.appendSlice(b.allocator, b.fmt(
-        "\n#[unsafe(no_mangle)]\npub extern \"C\" fn {s}_bundle_abi_version() -> u32 {{\n    1\n}}\n",
-        .{crate_ident},
-    )) catch @panic("out of memory");
-
-    const files = b.addWriteFiles();
-    _ = files.add("Cargo.toml", toml.items);
-    _ = files.add("src/lib.rs", lib_rs.items);
-    _ = files.addCopyFile(b.path(options.lockfile), "Cargo.lock");
-
-    const lib = addLibrary(context, .{
-        .name = options.name,
-        .project_dir = ".",
-        .project_path = files.getDirectory(),
-        .crate_name = crate_ident,
-        .cargo_args = options.cargo_args,
-        .toolchain = options.toolchain,
-        .track_inputs = false,
-    });
     if (options.track_inputs) {
-        lib.build.addFileInput(b.path(options.lockfile));
         var visited = std.StringHashMap(void).init(b.allocator);
         defer visited.deinit();
-        for (options.crates) |entry| {
-            const abs_path = b.pathResolve(&.{ build_root_abs, entry.path });
-            trackRustCrateTree(b, lib.build, abs_path, build_root_abs, &visited);
-        }
+        const pkg_dir_abs = b.pathResolve(&.{ ws_root_abs, options.package_dir });
+        trackRustCrateTree(b, cargo, pkg_dir_abs, build_root_abs, &visited);
+        trackWorkspaceRootPathDeps(b, cargo, ws_root_abs, build_root_abs, &visited);
     } else {
-        lib.build.has_side_effects = true;
+        cargo.has_side_effects = true;
     }
-    return lib;
+
+    return .{
+        .name = options.name,
+        .rust_target = rust_target,
+        .filename = artifact_name,
+        .archive = artifact,
+        .build = cargo,
+        .context = context,
+    };
 }
 
 fn isHostTarget(host: std.Build.ResolvedTarget, selected: std.Build.ResolvedTarget) bool {
@@ -446,6 +465,11 @@ fn trackWorkspaceRootPathDeps(
     const ws_lp = b.graph.cwdRelativePath(ws_manifest);
     b.dependOnFileContents(ws_lp);
     cmd.addFileInput(ws_lp);
+
+    const ws_lock = b.pathResolve(&.{ ws_root_abs, "Cargo.lock" });
+    if (std.Io.Dir.accessAbsolute(b.graph.io, ws_lock, .{})) |_| {
+        cmd.addFileInput(b.graph.cwdRelativePath(ws_lock));
+    } else |_| {}
 
     var lines = std.mem.splitScalar(u8, bytes, '\n');
     while (lines.next()) |raw_line| {

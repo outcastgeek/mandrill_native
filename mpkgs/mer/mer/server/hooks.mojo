@@ -4,7 +4,7 @@ Provides:
 - `BoundAddress = AsgiBoundAddress` so consumer `on_ready` callbacks never need to import from `asgi`.
 - `MerAppInitContext[Ext]` carrying consumer-owned regional memories and runtime handles into `InitAppState`.
 - `MerTeardownReport` carrying zero-leak and optional executable-root `ProgramAllocator`/AWS-LC metrics into `OnTeardownReport`.
-- Default no-op hooks: `noop_on_ready`, `noop_lifespan_hook`, `noop_configure_extensions`,
+- Default no-op hooks: `noop_on_ready`, `noop_lifespan_hook`,
   `noop_init_app_state`, `noop_startup_effect`, `noop_shutdown_effect`, `noop_teardown_report`,
   and `noop_fast_sync`.
 - Internal `_use_mer_host` driving `OnStartupEffect` -> `OnReady` -> `asgi_wait_for_shutdown`
@@ -29,16 +29,15 @@ from asgi import (
     ASGI_PENDING,
     ASGI_SCOPE_HTTP,
     AsgiBoundAddress,
-    AsgiExtensions,
     AsgiHost,
     AsgiScope,
     CAsgiQuickReply,
-    HTTP_UNSTARTED,
     HasAsgiHostMemory,
     HasAsgiPayloadMemory,
     HasAsgiRequest,
     HasAsgiRequestBinding,
     HasTokioRuntime,
+    HttpPhase,
     HttpResponseHandle,
     asgi_wait_for_shutdown,
 )
@@ -230,15 +229,6 @@ def noop_on_ready_with_env[
 
 def noop_lifespan_hook[R: HasMemory & Deinitable](mut env: R):
     """Default no-op ASGI lifespan startup or shutdown hook."""
-    _ = env
-
-
-def noop_configure_extensions[
-    R: HasMemory & Deinitable
-](mut exts: AsgiExtensions, mut env: R) raises:
-    """Default no-op hook invoked after built-in extension setup and before server start.
-    """
-    _ = exts
     _ = env
 
 
@@ -537,7 +527,7 @@ def _run_mer_env_commit_uncommitted_error[
             )
     else:
         resp = MerResponse.text(String(http_err.title), http_err.status_code)
-    var handle = HttpResponseHandle[HTTP_UNSTARTED].begin(conn)
+    var handle = HttpResponseHandle[HttpPhase.unstarted].begin(conn)
     return commit_response_to_handle[E, EnvType, MaxHeaders](
         resp^, handle^, ctrl, pay
     )

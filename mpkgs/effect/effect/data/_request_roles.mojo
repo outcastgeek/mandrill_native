@@ -74,8 +74,8 @@ struct RequestResolverError[E: Movable & Deinitable](
     var _source: Optional[SharedErasedLease]
     var _source_reason: Optional[
         def(
-            Pointer[UInt8, MutUntrackedOrigin]
-        ) thin -> Optional[Pointer[UInt8, ImmUntrackedOrigin]]
+            Pointer[UInt8, MutUnsafeUntrackedOrigin]
+        ) thin -> Optional[Pointer[UInt8, ImmUnsafeUntrackedOrigin]]
     ]
 
     @staticmethod
@@ -101,8 +101,8 @@ struct RequestResolverError[E: Movable & Deinitable](
         var unsafe_source: Optional[SharedErasedLease] = None,
         unsafe_source_reason: Optional[
             def(
-                Pointer[UInt8, MutUntrackedOrigin]
-            ) thin -> Optional[Pointer[UInt8, ImmUntrackedOrigin]]
+                Pointer[UInt8, MutUnsafeUntrackedOrigin]
+            ) thin -> Optional[Pointer[UInt8, ImmUnsafeUntrackedOrigin]]
         ] = None,
     ):
         self.kind = kind
@@ -159,8 +159,8 @@ struct RequestResolverError[E: Movable & Deinitable](
     def _memory_with_source(
         var error: MemoryError,
         var source: SharedErasedLease,
-        reason: def(Pointer[UInt8, MutUntrackedOrigin]) thin -> Optional[
-            Pointer[UInt8, ImmUntrackedOrigin]
+        reason: def(Pointer[UInt8, MutUnsafeUntrackedOrigin]) thin -> Optional[
+            Pointer[UInt8, ImmUnsafeUntrackedOrigin]
         ],
     ) -> Self:
         # Internal constructor-paired diagnostic. Source's typed initializer

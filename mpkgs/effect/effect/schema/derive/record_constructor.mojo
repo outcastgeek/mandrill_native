@@ -24,7 +24,7 @@ struct RecordCollectedEmpty(RecordCollected):
 
     @staticmethod
     def field_types() -> _MLIR.KGENParamListType[Movable & Deinitable]:
-        return TypeList.of[Trait=Movable & Deinitable]().values
+        return TypeList.Of[Trait=Movable & Deinitable]().values
 
     @staticmethod
     def flatten(var values: Self.Values) -> Self.Flat:
@@ -32,14 +32,27 @@ struct RecordCollectedEmpty(RecordCollected):
         return Tuple[]()
 
 
+comptime _ConcatRecordMapper[
+    A: _MLIR.KGENParamListType[Movable & Deinitable],
+    B: _MLIR.KGENParamListType[Movable & Deinitable],
+    idx: Int,
+] = (
+    TypeList[A]()[idx]
+    if idx < TypeList[A]().length
+    else TypeList[B]()[idx - TypeList[A]().length]
+)
+
+
 @fieldwise_init
 struct RecordCollectedField[A: Movable & Deinitable, Tail: RecordCollected](
     RecordCollected
 ):
     comptime Values = Tuple[Self.A, Self.Tail.Values]
-    comptime Types = TypeList._concat[
-        Self.Tail.field_types(),
-        TypeList.of[Trait=Movable & Deinitable, Self.A]().values,
+    comptime _HeadTypes = TypeList.Of[Trait=Movable & Deinitable, Self.A]().values
+    comptime Types = TypeList.Tabulate[
+        Trait=Movable & Deinitable,
+        TypeList[Self.Tail.field_types()]().length + 1,
+        _ConcatRecordMapper[Self.Tail.field_types(), Self._HeadTypes, _],
     ]()
     comptime Flat = Tuple[*Self.Types]
 

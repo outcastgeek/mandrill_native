@@ -332,17 +332,17 @@ def _advance_body[
 ) -> Exit[Chunk[P.Item], P.Error]:
     comptime A = P.Item
     comptime E = P.Error
-    var env_ptr = Pointer[P.Environment, MutUntrackedOrigin](
+    var env_ptr = Pointer[P.Environment, MutUnsafeUntrackedOrigin](
         unsafe_from_address=Int(Pointer(to=env))
     )
-    var ctx_ptr = Pointer[RunContext, MutUntrackedOrigin](
+    var ctx_ptr = Pointer[RunContext, MutUnsafeUntrackedOrigin](
         unsafe_from_address=Int(Pointer(to=run_context))
     )
 
     def drive(
         slot: SlotLease[_BodyMachine[P]],
     ) {env_ptr, ctx_ptr} -> Exit[Chunk[A], E]:
-        var m = Pointer[_BodyMachine[P], MutUntrackedOrigin](
+        var m = Pointer[_BodyMachine[P], MutUnsafeUntrackedOrigin](
             unsafe_from_address=slot.address()
         )
         with BlockingScopedLock(m[].gate):

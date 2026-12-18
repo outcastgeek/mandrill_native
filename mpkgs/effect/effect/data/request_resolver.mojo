@@ -1241,7 +1241,7 @@ struct _ResolveMany[
                 var capacity_capture: Optional[SharedErasedLease] = None
                 var capacity_map: Optional[
                     def(
-                        Pointer[UInt8, MutUntrackedOrigin], var MemoryError
+                        Pointer[UInt8, MutUnsafeUntrackedOrigin], var MemoryError
                     ) thin -> Self.Error
                 ] = None
                 if state[].configuration:
@@ -1320,7 +1320,7 @@ struct _ResolveMany[
     ) -> Optional[Outcome[NoneType, Self.E]]:
         var state = self.root._unsafe_mut_pointer()
         var provider = Pointer[
-            MAXCPUProvider[Self.R.task_width], MutUntrackedOrigin
+            MAXCPUProvider[Self.R.task_width], MutUnsafeUntrackedOrigin
         ](
             unsafe_from_address=Int(
                 Pointer(to=self.environment.value().task_provider())

@@ -1,3 +1,4 @@
+# expected-error: ReverseUrlError: route omits one or more required route capture parameters
 """Negative proof #42: `ROUTES.path["order_detail"]()` omitting required `param["id"](...)` MUST fail `assert_valid_route_params` at compile time."""
 
 from mer import Configurator, GET

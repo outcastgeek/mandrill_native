@@ -31,21 +31,21 @@ from ..config import (
     ActionEmpty,
     MER_EXT_WEB_SECURITY,
     MerBudgetError,
-    MerConfig,
     MerSegmentPlan,
     validate_web_demand,
 )
+from ..configurator import Configurator
 
 
 # ---------------------------------------------------------------------------
-# 1. Compile-Time `MerConfig` Include
+# 1. Compile-Time `Configurator` Include
 # ---------------------------------------------------------------------------
 
-comptime MerWebSecurityInclude = MerConfig[ActionEmpty, MER_EXT_WEB_SECURITY]
+comptime MerWebSecurityInclude = Configurator[ActionEmpty, MER_EXT_WEB_SECURITY]
 
 
 def mer_web_security() -> MerWebSecurityInclude:
-    """Return the opt-in `MerConfig` include enabling `MER_EXT_WEB_SECURITY`."""
+    """Return the opt-in `Configurator` include enabling `MER_EXT_WEB_SECURITY`."""
     return MerWebSecurityInclude()
 
 

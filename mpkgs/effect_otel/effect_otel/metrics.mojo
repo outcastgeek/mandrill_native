@@ -15,7 +15,7 @@ from std.sys import size_of
 from effect import (
     BufferLease,
     MemoryError,
-    MetricKind,
+    MetricKind as EffectMetricKind,
     MetricLabels,
     MetricRecorder,
     MetricSample,
@@ -39,16 +39,132 @@ from .ffi import (
     ffi_otel_metric_register,
 )
 
-# All 9 `effect_otel::NativeInstrumentKind` variants
+# All 9 `effect_otel::NativeInstrumentKind` variants (exact match to `rust/src/abi.rs::OTEL_INSTRUMENT_*`)
 comptime NATIVE_COUNTER_U64 = 0
 comptime NATIVE_COUNTER_F64 = 1
 comptime NATIVE_UP_DOWN_COUNTER_I64 = 2
 comptime NATIVE_UP_DOWN_COUNTER_F64 = 3
-comptime NATIVE_GAUGE_U64 = 4
-comptime NATIVE_GAUGE_I64 = 5
+comptime NATIVE_GAUGE_I64 = 4
+comptime NATIVE_GAUGE_U64 = 5
 comptime NATIVE_GAUGE_F64 = 6
 comptime NATIVE_HISTOGRAM_U64 = 7
 comptime NATIVE_HISTOGRAM_F64 = 8
+
+
+enum MetricKind(
+    Equatable,
+    TrivialRegisterPassable,
+    UnsafeAuditedCapture,
+    Writable,
+):
+    """Typed Mojo 1.3 OpenTelemetry 0.32 native instrument kind (maps 1-for-1 to `OTEL_INSTRUMENT_*`)."""
+
+    case counter_u64
+    case counter_f64
+    case up_down_counter_i64
+    case up_down_counter_f64
+    case gauge_i64
+    case gauge_u64
+    case gauge_f64
+    case histogram_u64
+    case histogram_f64
+
+    @staticmethod
+    @inline(.always)
+    def audit_capture():
+        pass
+
+    def to_wire(self) -> UInt8:
+        """Encode to the authoritative C-ABI `OTEL_INSTRUMENT_*` wire code (`0..=8`)."""
+        match self:
+            case .counter_u64:
+                return UInt8(NATIVE_COUNTER_U64)
+            case .counter_f64:
+                return UInt8(NATIVE_COUNTER_F64)
+            case .up_down_counter_i64:
+                return UInt8(NATIVE_UP_DOWN_COUNTER_I64)
+            case .up_down_counter_f64:
+                return UInt8(NATIVE_UP_DOWN_COUNTER_F64)
+            case .gauge_i64:
+                return UInt8(NATIVE_GAUGE_I64)
+            case .gauge_u64:
+                return UInt8(NATIVE_GAUGE_U64)
+            case .gauge_f64:
+                return UInt8(NATIVE_GAUGE_F64)
+            case .histogram_u64:
+                return UInt8(NATIVE_HISTOGRAM_U64)
+            case .histogram_f64:
+                return UInt8(NATIVE_HISTOGRAM_F64)
+
+    @staticmethod
+    def from_wire(code: UInt8) -> Optional[Self]:
+        """Decode a C-ABI `OTEL_INSTRUMENT_*` wire byte (`0..=8`)."""
+        match code:
+            case 0:
+                return Self.counter_u64
+            case 1:
+                return Self.counter_f64
+            case 2:
+                return Self.up_down_counter_i64
+            case 3:
+                return Self.up_down_counter_f64
+            case 4:
+                return Self.gauge_i64
+            case 5:
+                return Self.gauge_u64
+            case 6:
+                return Self.gauge_f64
+            case 7:
+                return Self.histogram_u64
+            case 8:
+                return Self.histogram_f64
+            case _:
+                return None
+
+    def is_counter(self) -> Bool:
+        match self:
+            case .counter_u64 | .counter_f64 | .up_down_counter_i64 | .up_down_counter_f64:
+                return True
+            case .gauge_i64 | .gauge_u64 | .gauge_f64 | .histogram_u64 | .histogram_f64:
+                return False
+
+    def is_gauge(self) -> Bool:
+        match self:
+            case .gauge_i64 | .gauge_u64 | .gauge_f64:
+                return True
+            case .counter_u64 | .counter_f64 | .up_down_counter_i64 | .up_down_counter_f64 | .histogram_u64 | .histogram_f64:
+                return False
+
+    def is_histogram(self) -> Bool:
+        match self:
+            case .histogram_u64 | .histogram_f64:
+                return True
+            case .counter_u64 | .counter_f64 | .up_down_counter_i64 | .up_down_counter_f64 | .gauge_i64 | .gauge_u64 | .gauge_f64:
+                return False
+
+    def __eq__(self, other: Self) -> Bool:
+        return self.to_wire() == other.to_wire()
+
+    def write_to(self, mut writer: Some[Writer]):
+        match self:
+            case .counter_u64:
+                writer.write("MetricKind.counter_u64")
+            case .counter_f64:
+                writer.write("MetricKind.counter_f64")
+            case .up_down_counter_i64:
+                writer.write("MetricKind.up_down_counter_i64")
+            case .up_down_counter_f64:
+                writer.write("MetricKind.up_down_counter_f64")
+            case .gauge_i64:
+                writer.write("MetricKind.gauge_i64")
+            case .gauge_u64:
+                writer.write("MetricKind.gauge_u64")
+            case .gauge_f64:
+                writer.write("MetricKind.gauge_f64")
+            case .histogram_u64:
+                writer.write("MetricKind.histogram_u64")
+            case .histogram_f64:
+                writer.write("MetricKind.histogram_f64")
 
 # `effect_otel::LatencyUnit` codes
 comptime LATENCY_UNIT_NONE = 0
@@ -196,6 +312,18 @@ struct MetricDefinitionSpec(
     def audit_capture():
         pass
 
+    @staticmethod
+    def from_kind(
+        name: StaticString,
+        kind: MetricKind,
+        unit: StaticString = "",
+        latency_unit_code: UInt8 = UInt8(LATENCY_UNIT_NONE),
+    ) -> Self:
+        return Self(name, kind.to_wire(), unit, latency_unit_code)
+
+    def metric_kind(self) -> Optional[MetricKind]:
+        return MetricKind.from_wire(self.instrument_kind)
+
     def validate(self) raises OtelError:
         if not _is_valid_otel_metric_name(self.name):
             raise OtelError.from_status(OtelError.InvalidMetricDef)
@@ -333,9 +461,9 @@ struct OtelMetricRecorder(MetricRecorder, UnsafeAuditedCapture):
         var latency_secs = UInt64(0)
         var latency_subsec_nanos = UInt32(0)
 
-        if sample.value.kind == MetricKind.counter:
+        if sample.value.kind == EffectMetricKind.counter:
             counter_u64 = sample.value.delta
-        elif sample.value.kind == MetricKind.gauge:
+        elif sample.value.kind == EffectMetricKind.gauge:
             gauge_is_float = sample.value.gauge_value.is_float
             if gauge_is_float:
                 gauge_f64 = sample.value.gauge_value.number

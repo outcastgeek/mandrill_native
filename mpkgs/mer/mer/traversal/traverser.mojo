@@ -12,7 +12,7 @@ Implements exact Pyramid `2.2.dev0` traversal rules:
   to `context`.
 - Iterative `Effect` execution via `effect.core.iteration.iterate_with_storage` (O(1) stack and
   O(1) active child frames, supporting async SQL/Cache/Identity lookups inside `traverse_child`,
-  zero `MutUntrackedOrigin` pointer escapes).
+  zero `MutUnsafeUntrackedOrigin` pointer escapes).
 """
 
 from std.collections.string import StringSpan
@@ -100,13 +100,13 @@ def format_virtual_root_path(virtual_root_path: List[String]) -> String:
     return out^
 
 
-def _clone_request_for_traversal[
-    R: HasMemory & Deinitable
-](req: MerRequest[R]) raises MemoryError -> MerRequest[R]:
-    """Create an owned `MerRequest[R]` backed by `req`'s regional `PreparedMemory` and
+def _clone_request_for_traversal(
+    req: MerRequest,
+) raises MemoryError -> MerRequest:
+    """Create an owned `MerRequest` backed by `req`'s regional `PreparedMemory` and
     `RegionAllocator` so effectful traversal runs with zero borrowed stack pointers.
     """
-    var cloned: MerRequest[R]
+    var cloned: MerRequest
     if req.is_live():
         var maybe_scope = req.scope()
         var maybe_conn = req.connection()
@@ -114,7 +114,7 @@ def _clone_request_for_traversal[
             raise MemoryError(MemoryError.InvalidLayout)
         guard case .some(cn) = maybe_conn else:
             raise MemoryError(MemoryError.InvalidLayout)
-        cloned = MerRequest[R].from_asgi(
+        cloned = MerRequest.from_asgi(
             sc,
             cn,
             req.construction_memory(),
@@ -123,7 +123,7 @@ def _clone_request_for_traversal[
             max_problem_bytes=req.max_problem_bytes,
         )
     else:
-        cloned = MerRequest[R].dummy(
+        cloned = MerRequest.dummy(
             req.method(),
             req.path(),
             req.construction_memory(),
@@ -411,7 +411,7 @@ struct _EffectTraverseState[
     """Iterative state threaded through `effect.core.iteration.iterate_with_storage`.
     """
 
-    var req: MerRequest[Self.Res.Env]
+    var req: MerRequest
     var root: Self.Res
     var current: Self.Res
     var virtual_root: Self.Res
@@ -429,14 +429,14 @@ struct _EffectTraverseState[
     @staticmethod
     @inline(.always)
     def audit_capture():
-        MerRequest[Self.Res.Env].audit_capture()
+        MerRequest.audit_capture()
         require_owned_capture[Self.Res]()
         MerAclAce.audit_capture()
 
     def __init__(
         out self,
         *,
-        var req: MerRequest[Self.Res.Env],
+        var req: MerRequest,
         var root: Self.Res,
         var current: Self.Res,
         var virtual_root: Self.Res,
@@ -479,7 +479,7 @@ struct _EffectTraverseState[
 
     def into_result_and_request(
         deinit self,
-    ) -> Tuple[TraversalResult[Self.Res], MerRequest[Self.Res.Env]]:
+    ) -> Tuple[TraversalResult[Self.Res], MerRequest]:
         var res = TraversalResult[Self.Res](
             context=self.current^,
             root=self.root^,
@@ -533,7 +533,7 @@ def _apply_child_step[
 
     var c: EffectConstruction[MerError[Res.Err], Res.Env]
     try:
-        c = state.req.effect_construction[Res.Err]()
+        c = state.req.effect_construction[Res.Err, Res.Env]()
     except mem_err:
         _ = state^
         return Effect[
@@ -559,7 +559,7 @@ def _traverse_step_body[
     _ = env
     var c: EffectConstruction[MerError[Res.Err], Res.Env]
     try:
-        c = state.req.effect_construction[Res.Err]()
+        c = state.req.effect_construction[Res.Err, Res.Env]()
     except mem_err:
         _ = state^
         return Effect[
@@ -599,7 +599,7 @@ def _finish_traverse_result[
 def _finish_traverse_owned[
     Res: EffectTraversable & Locatable & AclProvider & Copyable,
 ](cap: NoneType, var state: _EffectTraverseState[Res]) -> Tuple[
-    TraversalResult[Res], MerRequest[Res.Env]
+    TraversalResult[Res], MerRequest
 ]:
     _ = cap
     return state^.into_result_and_request()
@@ -631,7 +631,7 @@ def _traverse_effect_impl[
 ](
     root: Res,
     path: String,
-    mut req: MerRequest[Res.Env],
+    mut req: MerRequest,
 ) -> Effect[
     TraversalResult[Res], MerError[Res.Err], Res.Env
 ]:
@@ -642,7 +642,7 @@ def _traverse_effect_impl[
     - Applies `virtual_root_path` to `req` immediately (and updates `view_name`, `subpath`,
       `traversed` immediately on 0-step/leading-`@@` paths).
     - Steps through `EffectTraversable.traverse_child` iteratively with `iterate_with_storage`
-      (constant stack depth, full async SQL/Cache/Identity support, zero `MutUntrackedOrigin`
+      (constant stack depth, full async SQL/Cache/Identity support, zero `MutUnsafeUntrackedOrigin`
       pointer escapes). For multi-step results, pair with `apply_traversal_to_request(result, req)`
       or use `traverse_effect_owned` to thread owned `MerRequest` directly through the `Effect`.
     """
@@ -655,7 +655,7 @@ def _traverse_effect_impl[
                     vhm_raw, req.construction_memory()
                 )
             except err:
-                return req.fail[TraversalResult[Res], Res.Err](err^)
+                return req.fail[TraversalResult[Res], Res.Err, Res.Env](err^)
 
     var req_segments: List[String]
     try:
@@ -663,7 +663,7 @@ def _traverse_effect_impl[
             path, req.construction_memory()
         )
     except err:
-        return req.fail[TraversalResult[Res], Res.Err](err^)
+        return req.fail[TraversalResult[Res], Res.Err, Res.Env](err^)
 
     var vpath_segments = _concat_segments(vroot_segments, req_segments)
     var vroot_idx = len(vroot_segments) - 1
@@ -695,12 +695,12 @@ def _traverse_effect_impl[
             virtual_root_path=vroot_segments^,
         )
         req.set_context_acl_lineage(immediate.acl_lineage_child_to_root())
-        return req.succeed[TraversalResult[Res], Res.Err](immediate^)
+        return req.succeed[TraversalResult[Res], Res.Err, Res.Env](immediate^)
 
     var c: EffectConstruction[MerError[Res.Err], Res.Env]
-    var owned_req: MerRequest[Res.Env]
+    var owned_req: MerRequest
     try:
-        c = req.effect_construction[Res.Err]()
+        c = req.effect_construction[Res.Err, Res.Env]()
         owned_req = _clone_request_for_traversal(req)
     except mem_err:
         return Effect[TraversalResult[Res], MerError[Res.Err], Res.Env].refused(
@@ -729,7 +729,7 @@ def traverse_effect[
 ](
     root: Res,
     path: String,
-    mut req: MerRequest[Res.Env],
+    mut req: MerRequest,
 ) -> Effect[
     TraversalResult[Res], MerError[Res.Err], Res.Env
 ]:
@@ -740,7 +740,7 @@ def traverse_effect[
     - Applies `virtual_root_path` to `req` immediately (and updates `view_name`, `subpath`,
       `traversed` immediately on 0-step/leading-`@@` paths).
     - Steps through `EffectTraversable.traverse_child` iteratively with `iterate_with_storage`
-      (constant stack depth, full async SQL/Cache/Identity support, zero `MutUntrackedOrigin`
+      (constant stack depth, full async SQL/Cache/Identity support, zero `MutUnsafeUntrackedOrigin`
       pointer escapes). For multi-step results, pair with `apply_traversal_to_request(result, req)`
       or use `traverse_effect_owned` to thread owned `MerRequest` directly through the `Effect`.
     """
@@ -752,23 +752,23 @@ def _traverse_effect_owned_impl[
 ](
     root: Res,
     path: String,
-    var req: MerRequest[Res.Env],
+    var req: MerRequest,
 ) -> Effect[
-    Tuple[TraversalResult[Res], MerRequest[Res.Env]],
+    Tuple[TraversalResult[Res], MerRequest],
     MerError[Res.Err],
     Res.Env,
 ]:
-    """Zero-clone owned variant of `traverse_effect` threading `MerRequest[Res.Env]` directly
+    """Zero-clone owned variant of `traverse_effect` threading `MerRequest` directly
     through `iterate_with_storage` and writing `view_name`, `subpath`, `traversed`, and
     `virtual_root_path` onto `req` upon completion inside the `Effect`.
     """
     var c: EffectConstruction[MerError[Res.Err], Res.Env]
     try:
-        c = req.effect_construction[Res.Err]()
+        c = req.effect_construction[Res.Err, Res.Env]()
     except mem_err:
         _ = req^
         return Effect[
-            Tuple[TraversalResult[Res], MerRequest[Res.Env]],
+            Tuple[TraversalResult[Res], MerRequest],
             MerError[Res.Err],
             Res.Env,
         ].refused(mem_err^, _mer_on_memory[Res.Err])
@@ -784,13 +784,13 @@ def _traverse_effect_owned_impl[
             except err:
                 _ = req^
                 return Effect[
-                    Tuple[TraversalResult[Res], MerRequest[Res.Env]],
+                    Tuple[TraversalResult[Res], MerRequest],
                     MerError[Res.Err],
                     Res.Env,
                 ].from_result_once_with_storage(
                     c,
                     Outcome[
-                        Tuple[TraversalResult[Res], MerRequest[Res.Env]],
+                        Tuple[TraversalResult[Res], MerRequest],
                         MerError[Res.Err],
                     ].failure(err^),
                 )
@@ -803,13 +803,13 @@ def _traverse_effect_owned_impl[
     except err:
         _ = req^
         return Effect[
-            Tuple[TraversalResult[Res], MerRequest[Res.Env]],
+            Tuple[TraversalResult[Res], MerRequest],
             MerError[Res.Err],
             Res.Env,
         ].from_result_once_with_storage(
             c,
             Outcome[
-                Tuple[TraversalResult[Res], MerRequest[Res.Env]],
+                Tuple[TraversalResult[Res], MerRequest],
                 MerError[Res.Err],
             ].failure(err^),
         )
@@ -834,7 +834,7 @@ def _traverse_effect_owned_impl[
     var looped = _build_traverse_loop[Res](c, state^)
     return looped^.map_with_storage[
         NoneType,
-        Tuple[TraversalResult[Res], MerRequest[Res.Env]],
+        Tuple[TraversalResult[Res], MerRequest],
         _finish_traverse_owned[Res],
     ](c, NoneType())
 
@@ -844,13 +844,13 @@ def traverse_effect_owned[
 ](
     root: Res,
     path: String,
-    var req: MerRequest[Res.Env],
+    var req: MerRequest,
 ) -> Effect[
-    Tuple[TraversalResult[Res], MerRequest[Res.Env]],
+    Tuple[TraversalResult[Res], MerRequest],
     MerError[Res.Err],
     Res.Env,
 ]:
-    """Zero-clone owned variant of `traverse_effect` threading `MerRequest[Res.Env]` directly
+    """Zero-clone owned variant of `traverse_effect` threading `MerRequest` directly
     through `iterate_with_storage` and writing `view_name`, `subpath`, `traversed`, and
     `virtual_root_path` onto `req` upon completion inside the `Effect`.
     """
@@ -903,7 +903,7 @@ struct ResourceTreeTraverser(Copyable, ImplicitlyCopyable, Movable):
     ](
         root: Res,
         path: String,
-        mut req: MerRequest[Res.Env],
+        mut req: MerRequest,
     ) -> Effect[
         TraversalResult[Res], MerError[Res.Err], Res.Env
     ]:
@@ -915,9 +915,9 @@ struct ResourceTreeTraverser(Copyable, ImplicitlyCopyable, Movable):
     ](
         root: Res,
         path: String,
-        var req: MerRequest[Res.Env],
+        var req: MerRequest,
     ) -> Effect[
-        Tuple[TraversalResult[Res], MerRequest[Res.Env]],
+        Tuple[TraversalResult[Res], MerRequest],
         MerError[Res.Err],
         Res.Env,
     ]:

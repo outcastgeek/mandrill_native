@@ -67,7 +67,7 @@ def build_ext_owned_bytes(
         var dst = alloc.mutable_span().unsafe_ptr()
         unsafe_memcpy(dest=dst, src=prefix.unsafe_ptr(), count=len(prefix))
         if tag_len > 0:
-            var src = Pointer[UInt8, ImmUntrackedOrigin](
+            var src = Pointer[UInt8, ImmUnsafeUntrackedOrigin](
                 unsafe_from_address=Int(ext.data.data)
             )
             unsafe_memcpy(

@@ -1,16 +1,40 @@
+# expected-error: ServerLimits: ws=WsLimits(...) is required because Cfg registers WebSocket views
 """Negative proof #27: Registering `add_websocket_view[...]` while omitting `ws=WsLimits(...)` MUST fail to compile."""
 
-from mer import Configurator, GET, MB, ServerLimits
+from effect import Effect, EffectConstruction
+from asgi import WsPhase
+from mer import (
+    Configurator,
+    CoreEnv,
+    GET,
+    MB,
+    MerError,
+    MerRequest,
+    MerWebSocketSession,
+    ServerLimits,
+    mer_on_memory_error,
+)
 
 
-struct _DummyWsView:
-    pass
+def _ws_chat(
+    mut req: MerRequest,
+    var session: MerWebSocketSession[WsPhase.connecting],
+) -> Effect[MerWebSocketSession[WsPhase.closed], MerError[NoneType], CoreEnv]:
+    var c: EffectConstruction[MerError[NoneType], CoreEnv]
+    try:
+        c = req.effect_construction[NoneType, CoreEnv]()
+    except mem_err:
+        session^.abort()
+        return Effect[
+            MerWebSocketSession[WsPhase.closed], MerError[NoneType], CoreEnv
+        ].refused(mem_err^, mer_on_memory_error[NoneType])
+    return session^.deny[NoneType, CoreEnv](c)
 
 
 comptime _CFG = (
     Configurator()
     .add_route["ws_chat", "/ws", GET]()
-    .add_websocket_view[_DummyWsView, route="ws_chat"]()
+    .add_websocket_view[_ws_chat, route="ws_chat"]()
     .commit()
 )
 

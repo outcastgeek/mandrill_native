@@ -62,7 +62,7 @@ struct _Aggregate[
     var definition: EventDefinition[Self.P, Self.A, Self.D]
     var selector: SharedErasedLease
     var select: def(
-        Pointer[UInt8, MutUntrackedOrigin], Self.P
+        Pointer[UInt8, MutUnsafeUntrackedOrigin], Self.P
     ) thin raises MemoryError -> AggregateId
 
     @staticmethod
@@ -113,7 +113,7 @@ struct AggregateEvent[
     def _select[
         F: def(Self.P) raises MemoryError -> AggregateId
     ](
-        function: Pointer[UInt8, MutUntrackedOrigin], payload: Self.P
+        function: Pointer[UInt8, MutUnsafeUntrackedOrigin], payload: Self.P
     ) raises MemoryError -> AggregateId:
         return function.unsafe_bitcast[F]()[](payload)
 
@@ -157,7 +157,7 @@ struct _Handler[
     var commit: EventCommitPolicy
     var handler: SharedErasedLease
     var invoke: def(
-        Pointer[UInt8, MutUntrackedOrigin],
+        Pointer[UInt8, MutUnsafeUntrackedOrigin],
         var EventHandlerContext,
         var SharedSlot[Self.P],
     ) thin -> Effect[Outcome[Self.A, Self.D], Self.H, Self.R]
@@ -287,7 +287,7 @@ struct HandledEvent[
             Outcome[Self.A, Self.D], Self.H, Self.R
         ]
     ](
-        function: Pointer[UInt8, MutUntrackedOrigin],
+        function: Pointer[UInt8, MutUnsafeUntrackedOrigin],
         var context: EventHandlerContext,
         var payload: SharedSlot[Self.P],
     ) -> Effect[Outcome[Self.A, Self.D], Self.H, Self.R]:

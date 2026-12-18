@@ -40,7 +40,7 @@ struct RpcStreamHandler[
     var _operation: RpcStreamOperation[Self.Q, Self.C, Self.T, Self.E]
     var _owner: SharedErasedLease
     var _invoke: def(
-        Pointer[UInt8, MutUntrackedOrigin], var Self.Q, var RpcStreamContext
+        Pointer[UInt8, MutUnsafeUntrackedOrigin], var Self.Q, var RpcStreamContext
     ) thin -> Effect[
         RpcStreamProducer[Self.C, Self.T, Self.E, Self.R], Self.E, Self.R
     ]
@@ -77,7 +77,7 @@ struct RpcStreamHandler[
             RpcStreamProducer[Self.C, Self.T, Self.E, Self.R], Self.E, Self.R
         ]
     ](
-        owner: Pointer[UInt8, MutUntrackedOrigin],
+        owner: Pointer[UInt8, MutUnsafeUntrackedOrigin],
         var request: Self.Q,
         var context: RpcStreamContext,
     ) -> Effect[
@@ -237,7 +237,7 @@ struct _ProvidedOpen[
 ):
     var owner: SharedErasedLease
     var invoke: def(
-        Pointer[UInt8, MutUntrackedOrigin], var Self.Q, var RpcStreamContext
+        Pointer[UInt8, MutUnsafeUntrackedOrigin], var Self.Q, var RpcStreamContext
     ) thin -> Effect[
         RpcStreamProducer[Self.C, Self.T, Self.E, Self.Inner],
         Self.E,

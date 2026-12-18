@@ -18,10 +18,10 @@ from asgi import (
 )
 
 # Convenience `SameSite` policy constants wrapping `asgi.cookies.SameSite`.
-comptime SAMESITE_UNSET = SameSite(SameSite.Unset)
-comptime SAMESITE_LAX = SameSite(SameSite.Lax)
-comptime SAMESITE_STRICT = SameSite(SameSite.Strict)
-comptime SAMESITE_NONE = SameSite(SameSite.NonePolicy)
+comptime SAMESITE_UNSET = Optional[SameSite](None)
+comptime SAMESITE_LAX = SameSite.lax
+comptime SAMESITE_STRICT = SameSite.strict
+comptime SAMESITE_NONE = SameSite.none
 
 
 struct MerCookie(Copyable, Equatable, Movable, UnsafeAuditedCapture, Writable):
@@ -43,7 +43,7 @@ struct MerCookie(Copyable, Equatable, Movable, UnsafeAuditedCapture, Writable):
         domain: String = String(""),
         secure: Bool = True,
         http_only: Bool = True,
-        same_site: SameSite = SameSite(SameSite.Lax),
+        same_site: Optional[SameSite] = SameSite.lax,
     ):
         self._spec = CookieSpec(
             name.copy(),
@@ -61,9 +61,6 @@ struct MerCookie(Copyable, Equatable, Movable, UnsafeAuditedCapture, Writable):
             False,
         )
 
-    def __init__(out self, *, copy: Self):
-        self._spec = copy._spec.copy()
-
     def __init__(out self, *, var spec: CookieSpec):
         self._spec = spec^
 
@@ -79,7 +76,7 @@ struct MerCookie(Copyable, Equatable, Movable, UnsafeAuditedCapture, Writable):
         domain: String = String(""),
         secure: Bool = True,
         http_only: Bool = True,
-        same_site: SameSite = SameSite(SameSite.Lax),
+        same_site: Optional[SameSite] = SameSite.lax,
     ) -> Self:
         return Self(
             name,
@@ -112,7 +109,7 @@ struct MerCookie(Copyable, Equatable, Movable, UnsafeAuditedCapture, Writable):
                 False,
                 False,
                 False,
-                SameSite(SameSite.Unset),
+                Optional[SameSite](None),
                 True,
             )
         )
@@ -150,7 +147,7 @@ struct MerCookie(Copyable, Equatable, Movable, UnsafeAuditedCapture, Writable):
     def with_partitioned(self, partitioned: Bool = True) -> Self:
         return Self(spec=self._spec.with_partitioned(partitioned))
 
-    def with_same_site(self, same_site: SameSite) -> Self:
+    def with_same_site(self, same_site: Optional[SameSite]) -> Self:
         var next = self.copy()
         next._spec.same_site = same_site
         return next^
@@ -186,7 +183,7 @@ struct MerCookie(Copyable, Equatable, Movable, UnsafeAuditedCapture, Writable):
     def is_deletion(self) -> Bool:
         return self._spec.is_deletion
 
-    def same_site(self) -> SameSite:
+    def same_site(self) -> Optional[SameSite]:
         return self._spec.same_site
 
     def max_age_secs(self) -> Optional[Int64]:

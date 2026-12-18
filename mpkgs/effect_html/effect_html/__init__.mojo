@@ -9,6 +9,7 @@ for convenience when linking ASGI).
 from .sink import (
     HtmlAttrEscapedWriter,
     HtmlError,
+    HtmlErrorKind,
     HtmlEscapedWriter,
     HtmlSink,
     TrustedHtml,
@@ -24,6 +25,7 @@ from .sink import (
 from .attrs import (
     AttrBag,
     AttrEntry,
+    AttrEntryKind,
     AttrMerge,
     ClassAttr,
     DatastarEventAttr,
@@ -162,6 +164,7 @@ from .compose import (
     WhenGate,
     WhenMulti,
     WhenSomeNode,
+    WhenSomeOrNode,
     Wrap,
     WrappedHtml,
     WrappedNode,

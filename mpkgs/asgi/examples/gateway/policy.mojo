@@ -1,7 +1,7 @@
 """Expected-error (422) & defect (500) AsgiPolicy configuration for the gateway."""
 
 from effect import Effect, EffectConstruction, Exit, MemoryError
-from asgi import AsgiError, AsgiPolicy, HostPolicy, HttpResponseHandle
+from asgi import AsgiError, AsgiPolicy, HostPolicy, HttpPhase, HttpResponseHandle
 from .env import GatewayEnv
 
 
@@ -14,7 +14,7 @@ def id_err(err: AsgiError) -> AsgiError:
 
 
 def drop_http_done(
-    cap: Int, var done: HttpResponseHandle[3, False, True]
+    cap: Int, var done: HttpResponseHandle[HttpPhase.complete, False, True]
 ) -> NoneType:
     return None
 

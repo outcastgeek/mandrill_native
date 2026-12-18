@@ -463,7 +463,7 @@ __extension PreparedJsonParserPool:
             raise PreparedJsonProjectionError[E].json(issue^)
         var tokens = _Parser(
             input,
-            Pointer[_Document, MutUntrackedOrigin](
+            Pointer[_Document, MutUnsafeUntrackedOrigin](
                 unsafe_from_address=Int(Pointer(to=document._document.value()))
             ),
             document._policy,

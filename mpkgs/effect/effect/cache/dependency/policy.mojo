@@ -13,7 +13,7 @@ from .prepared_values import PreparedDependencyValue
 struct _Equality[T: Movable & Deinitable](Movable):
     var owner: SharedErasedLease
     var invoke: def(
-        Pointer[UInt8, MutUntrackedOrigin], Self.T, Self.T
+        Pointer[UInt8, MutUnsafeUntrackedOrigin], Self.T, Self.T
     ) thin -> Bool
 
 
@@ -53,7 +53,7 @@ struct DependencyEqual[T: Movable & Deinitable](Movable, UnsafeAuditedCapture):
     def _invoke[
         C: Movable & Deinitable, equal: def(C, Self.T, Self.T) thin -> Bool
     ](
-        capture: Pointer[UInt8, MutUntrackedOrigin], left: Self.T, right: Self.T
+        capture: Pointer[UInt8, MutUnsafeUntrackedOrigin], left: Self.T, right: Self.T
     ) -> Bool:
         return equal(capture.unsafe_bitcast[C]()[], left, right)
 
@@ -79,7 +79,7 @@ struct DependencyEqual[T: Movable & Deinitable](Movable, UnsafeAuditedCapture):
 @fieldwise_init
 struct _FailurePolicy[E: Movable & Deinitable](Movable):
     var owner: SharedErasedLease
-    var invoke: def(Pointer[UInt8, MutUntrackedOrigin], Self.E) thin -> Bool
+    var invoke: def(Pointer[UInt8, MutUnsafeUntrackedOrigin], Self.E) thin -> Bool
 
 
 struct DependencyFailurePolicy[E: Movable & Deinitable](
@@ -121,7 +121,7 @@ struct DependencyFailurePolicy[E: Movable & Deinitable](
     @staticmethod
     def _invoke[
         C: Movable & Deinitable, callback: def(C, Self.E) thin -> Bool
-    ](capture: Pointer[UInt8, MutUntrackedOrigin], error: Self.E) -> Bool:
+    ](capture: Pointer[UInt8, MutUnsafeUntrackedOrigin], error: Self.E) -> Bool:
         return callback(capture.unsafe_bitcast[C]()[], error)
 
     def cache_failure(self, error: Self.E) -> Bool:

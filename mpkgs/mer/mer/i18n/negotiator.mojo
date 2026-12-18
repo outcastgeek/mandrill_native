@@ -9,7 +9,7 @@ matching, cookie/query override extraction, and RFC 5646 / BCP 47 tag validation
 """
 
 from std.collections.string import StringSpan
-from effect import HasMemory, MemoryError
+from effect import MemoryError
 from effect.core.capture import UnsafeAuditedCapture
 from effect_server_web import (
     CatalogRuntime,
@@ -153,10 +153,8 @@ def _select_best_bcp47_from_accept_language(
     return None
 
 
-def _extract_request_locale_candidate[
-    R: HasMemory & Deinitable
-](
-    req: MerRequest[R], query_key: StaticString, cookie_key: StaticString
+def _extract_request_locale_candidate(
+    req: MerRequest, query_key: StaticString, cookie_key: StaticString
 ) -> Tuple[String, Bool]:
     """Extract locale candidate in canonical `effect_server_web` order:
     `?query_key=` -> `cookie_key` cookie -> `Accept-Language` header.
@@ -181,10 +179,8 @@ def _extract_request_locale_candidate[
     return (String(""), False)
 
 
-def _has_live_locale_signal[
-    R: HasMemory & Deinitable
-](
-    req: MerRequest[R], query_key: StaticString, cookie_key: StaticString
+def _has_live_locale_signal(
+    req: MerRequest, query_key: StaticString, cookie_key: StaticString
 ) -> Bool:
     var candidate, from_query = _extract_request_locale_candidate(
         req, query_key, cookie_key
@@ -198,10 +194,8 @@ def _has_live_locale_signal[
 # ---------------------------------------------------------------------------
 
 
-def negotiate_request_locale[
-    R: HasMemory & Deinitable
-](
-    req: MerRequest[R],
+def negotiate_request_locale(
+    req: MerRequest,
     catalog: CatalogRuntime,
     query_key: StaticString = DEFAULT_LOCALE_QUERY_KEY,
     cookie_key: StaticString = DEFAULT_LOCALE_COOKIE_KEY,
@@ -269,9 +263,7 @@ trait LocaleNegotiator:
     """Pyramid-style locale negotiator selecting the canonical BCP 47 locale tag for a request.
     """
 
-    def negotiate[
-        R: HasMemory & Deinitable
-    ](self, req: MerRequest[R]) -> String:
+    def negotiate(self, req: MerRequest) -> String:
         ...
 
 
@@ -428,11 +420,9 @@ struct DefaultLocaleNegotiator(LocaleNegotiator, Movable, UnsafeAuditedCapture):
             return pol
         return None
 
-    def resolve_locale[
-        R: HasMemory & Deinitable
-    ](self, req: MerRequest[R], catalog: CatalogRuntime) raises MerError[
-        NoneType
-    ] -> ResolvedLocale:
+    def resolve_locale(
+        self, req: MerRequest, catalog: CatalogRuntime
+    ) raises MerError[NoneType] -> ResolvedLocale:
         """Resolve and pin a `ResolvedLocale` against `catalog` via `effect_server_web.resolve_request_locale`.
         """
         if case .some(sc) = req.scope():
@@ -467,9 +457,7 @@ struct DefaultLocaleNegotiator(LocaleNegotiator, Movable, UnsafeAuditedCapture):
         except web_err:
             raise MerError[NoneType].from_web(web_err)
 
-    def negotiate[
-        R: HasMemory & Deinitable
-    ](self, req: MerRequest[R]) -> String:
+    def negotiate(self, req: MerRequest) -> String:
         """Negotiate the canonical BCP 47 locale tag for `req` with fallback to `self.default_locale`.
         """
         if case .some(ref cat) = self._catalog:
@@ -639,11 +627,9 @@ struct MatchdictLocaleNegotiator(
             catalog=cloned_catalog^,
         )
 
-    def resolve_locale[
-        R: HasMemory & Deinitable
-    ](self, req: MerRequest[R], catalog: CatalogRuntime) raises MerError[
-        NoneType
-    ] -> ResolvedLocale:
+    def resolve_locale(
+        self, req: MerRequest, catalog: CatalogRuntime
+    ) raises MerError[NoneType] -> ResolvedLocale:
         """Pin `catalog` using `matchdict[param_name]` -> `req.locale_name` -> optional query
         -> cookie -> `Accept-Language` -> `default_locale`.
         """
@@ -686,9 +672,7 @@ struct MatchdictLocaleNegotiator(
         except web_err:
             raise MerError[NoneType].from_web(web_err)
 
-    def negotiate[
-        R: HasMemory & Deinitable
-    ](self, req: MerRequest[R]) -> String:
+    def negotiate(self, req: MerRequest) -> String:
         """Negotiate the canonical BCP 47 locale tag for `req` from matchdict -> `req.locale_name`
         -> optional query -> cookie -> `Accept-Language` -> `self.default_locale`.
         """
@@ -845,9 +829,7 @@ struct FixedLocaleNegotiator(
         ), "FixedLocaleNegotiator locale must be a valid RFC 5646 / BCP 47 tag"
         return Self(String(Tag))
 
-    def negotiate[
-        R: HasMemory & Deinitable
-    ](self, req: MerRequest[R]) -> String:
+    def negotiate(self, req: MerRequest) -> String:
         _ = req
         return self.locale.copy()
 

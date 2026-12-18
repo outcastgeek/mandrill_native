@@ -13,6 +13,7 @@ zero-copy `AsgiBytes`).
   in exact completion order (out-of-order), then flushes the auto-balanced suffix.
 """
 
+from std.ffi import c_size_t
 from std.sys import size_of
 from effect import (
     Defect,
@@ -50,16 +51,15 @@ from effect.scope.scoped import scoped_with_storage
 from asgi import (
     AsgiBytes,
     AsgiError,
-    HTTP_DONE,
-    HTTP_STREAMING,
-    HTTP_UNSTARTED,
     HasAsgiPayloadMemory,
     HasAsgiRequest,
+    HttpPhase,
     HttpResponseHandle,
 )
 from .elements import HtmlNode
 from .sink import HtmlError
 from .stream_writer import (
+    _suspend_http_handle,
     finish_html_bytes,
     render_split_html,
     start_html_stream,
@@ -100,15 +100,10 @@ struct SuspenseStreamDemand:
         if boundary_count == 0:
             return 0
         var scope_bytes = size_of[SharedScope[E]]()
-        var handle_slot_bytes = size_of[
-            SharedSlot[
-                Optional[HttpResponseHandle[HTTP_STREAMING, False, True]]
-            ]
-        ]()
         var fiber_slots_bytes = (
             boundary_count * size_of[SharedSlot[Optional[AsgiBytes]]]()
         )
-        return scope_bytes + handle_slot_bytes + fiber_slots_bytes
+        return scope_bytes + fiber_slots_bytes
 
 
 # ---------------------------------------------------------------------------
@@ -622,12 +617,12 @@ struct _AwaitAnyBoundaryOp[
         for i in range(n):
             var slot_ptr: Pointer[
                 Optional[_BoundaryFiber[Self.Domain, Self.R]],
-                MutUntrackedOrigin,
+                MutUnsafeUntrackedOrigin,
             ]
             try:
                 slot_ptr = Pointer[
                     Optional[_BoundaryFiber[Self.Domain, Self.R]],
-                    MutUntrackedOrigin,
+                    MutUnsafeUntrackedOrigin,
                 ](unsafe_from_address=Int(Pointer(to=list_ptr[].get(i))))
             except:
                 continue
@@ -697,7 +692,7 @@ struct _SendFiberChunkCap[
     E: Movable & Deinitable,
     R: HasMemory & HasMAXTaskProvider & Deinitable,
 ](Movable, UnsafeAuditedCapture):
-    var handle: HttpResponseHandle[HTTP_STREAMING, False, True]
+    var invocation: c_size_t
     var fibers: SharedSlot[
         PreparedValues[Optional[_BoundaryFiber[Self.E, Self.R]]]
     ]
@@ -711,24 +706,43 @@ struct _SendFiberChunkCap[
 
     def __init__(
         out self,
-        var handle: HttpResponseHandle[HTTP_STREAMING, False, True],
+        invocation: c_size_t,
         var fibers: SharedSlot[
             PreparedValues[Optional[_BoundaryFiber[Self.E, Self.R]]]
         ],
         remaining_after: Int,
     ):
-        self.handle = handle^
+        self.invocation = invocation
         self.fibers = fibers^
         self.remaining_after = remaining_after
 
     def into_parts(
         deinit self,
     ) -> Tuple[
-        HttpResponseHandle[HTTP_STREAMING, False, True],
+        c_size_t,
         SharedSlot[PreparedValues[Optional[_BoundaryFiber[Self.E, Self.R]]]],
         Int,
     ]:
-        return (self.handle^, self.fibers^, self.remaining_after)
+        return (self.invocation, self.fibers^, self.remaining_after)
+
+
+def _suspend_after_last_chunk[
+    E: Movable & Deinitable,
+    R: HasMemory & Deinitable,
+    on_memory: def(MemoryError) thin -> E,
+](
+    var cap: Int,
+    var handle: HttpResponseHandle[HttpPhase.body_streaming, False, True],
+    mut env: R,
+) -> Effect[NoneType, E, R]:
+    _ = cap
+    _ = _suspend_http_handle(handle^)
+    var mem: PreparedMemory
+    try:
+        mem = env.memory().try_clone()
+    except mem_err:
+        return Effect[NoneType, E, R].refused(mem_err^, on_memory)
+    return Effect[NoneType, E, R].succeed[on_memory](NoneType(), mem)
 
 
 def _send_fiber_chunk_and_continue[
@@ -744,23 +758,29 @@ def _send_fiber_chunk_and_continue[
     var cap: _SendFiberChunkCap[E, R],
     var chunk: AsgiBytes,
     mut env: R,
-) -> Effect[HttpResponseHandle[HTTP_STREAMING, False, True], E, R]:
-    var handle, fibers, remaining_after = cap^.into_parts()
+) -> Effect[NoneType, E, R]:
+    var inv, fibers, remaining_after = cap^.into_parts()
     var c: EffectConstruction[E, R]
     try:
         c = EffectConstruction[E, R](env.memory().try_clone(), on_memory)
     except mem_err:
-        return Effect[
-            HttpResponseHandle[HTTP_STREAMING, False, True], E, R
-        ].refused(mem_err^, on_memory)
-    var sent = handle^.send_chunk[E, R](c, native_error, chunk^)
+        return Effect[NoneType, E, R].refused(mem_err^, on_memory)
+    var handle = HttpResponseHandle[HttpPhase.body_streaming, False, True](inv)
     if remaining_after == 0:
-        return sent^
-    return sent^.flat_map_once_with_storage[
+        return handle^.send_chunk[
+            Int,
+            NoneType,
+            E,
+            R,
+            _suspend_after_last_chunk[E, R, on_memory],
+        ](c, native_error, chunk^, 0)
+    return handle^.send_chunk[
         _DrainFibersCap[E, R],
-        HttpResponseHandle[HTTP_STREAMING, False, True],
+        NoneType,
+        E,
+        R,
         _drain_next_fiber[E, R, native_error, on_memory],
-    ](c, _DrainFibersCap[E, R](fibers^, remaining_after))
+    ](c, native_error, chunk^, _DrainFibersCap[E, R](fibers^, remaining_after))
 
 
 def _drain_next_fiber[
@@ -774,9 +794,10 @@ def _drain_next_fiber[
     on_memory: def(MemoryError) thin -> E,
 ](
     var cap: _DrainFibersCap[E, R],
-    var handle: HttpResponseHandle[HTTP_STREAMING, False, True],
+    var handle: HttpResponseHandle[HttpPhase.body_streaming, False, True],
     mut env: R,
-) -> Effect[HttpResponseHandle[HTTP_STREAMING, False, True], E, R]:
+) -> Effect[NoneType, E, R]:
+    var inv = _suspend_http_handle(handle^)
     var fibers, remaining = cap^.into_parts()
     var c: EffectConstruction[E, R]
     var fibers_for_await: SharedSlot[
@@ -786,13 +807,9 @@ def _drain_next_fiber[
         c = EffectConstruction[E, R](env.memory().try_clone(), on_memory)
         fibers_for_await = fibers.try_clone()
     except mem_err:
-        return Effect[
-            HttpResponseHandle[HTTP_STREAMING, False, True], E, R
-        ].refused(mem_err^, on_memory)
+        return Effect[NoneType, E, R].refused(mem_err^, on_memory)
     if remaining <= 0:
-        return Effect[
-            HttpResponseHandle[HTTP_STREAMING, False, True], E, R
-        ].succeed_once[on_memory](handle^, c.memory())
+        return Effect[NoneType, E, R].succeed[on_memory](NoneType(), c.memory())
     var next_chunk = Effect[AsgiBytes, E, R].pending_reason_with_storage[
         _AwaitBoundaryCap[E, R],
         _AwaitAnyBoundaryOp[E, R],
@@ -800,9 +817,69 @@ def _drain_next_fiber[
     ](c, _AwaitBoundaryCap[E, R](fibers_for_await^))
     return next_chunk^.flat_map_once_with_storage[
         _SendFiberChunkCap[E, R],
-        HttpResponseHandle[HTTP_STREAMING, False, True],
+        NoneType,
         _send_fiber_chunk_and_continue[E, R, native_error, on_memory],
-    ](c, _SendFiberChunkCap[E, R](handle^, fibers^, remaining - 1))
+    ](c, _SendFiberChunkCap[E, R](inv, fibers^, remaining - 1))
+
+
+struct _StartDrainCap[
+    E: Movable & Deinitable,
+    R: HasMemory & HasMAXTaskProvider & Deinitable,
+](Movable, UnsafeAuditedCapture):
+    var invocation: c_size_t
+    var fibers: SharedSlot[
+        PreparedValues[Optional[_BoundaryFiber[Self.E, Self.R]]]
+    ]
+    var remaining: Int
+
+    @staticmethod
+    @inline(.always)
+    def audit_capture():
+        require_owned_capture[Self.E]()
+        require_owned_capture[Self.R]()
+
+    def __init__(
+        out self,
+        invocation: c_size_t,
+        var fibers: SharedSlot[
+            PreparedValues[Optional[_BoundaryFiber[Self.E, Self.R]]]
+        ],
+        remaining: Int,
+    ):
+        self.invocation = invocation
+        self.fibers = fibers^
+        self.remaining = remaining
+
+    def into_parts(
+        deinit self,
+    ) -> Tuple[
+        c_size_t,
+        SharedSlot[PreparedValues[Optional[_BoundaryFiber[Self.E, Self.R]]]],
+        Int,
+    ]:
+        return (self.invocation, self.fibers^, self.remaining)
+
+
+def _start_drain_fibers[
+    E: Movable & Deinitable,
+    R: HasAsgiRequest
+    & HasAsgiPayloadMemory
+    & HasMAXTaskProvider
+    & HasTaskEnvironment
+    & Deinitable,
+    native_error: def(AsgiError) thin -> E,
+    on_memory: def(MemoryError) thin -> E,
+](
+    var cap: _StartDrainCap[E, R],
+    var _unit: NoneType,
+    mut env: R,
+) -> Effect[NoneType, E, R]:
+    var inv, fibers, remaining = cap^.into_parts()
+    return _drain_next_fiber[E, R, native_error, on_memory](
+        _DrainFibersCap[E, R](fibers^, remaining),
+        HttpResponseHandle[HttpPhase.body_streaming, False, True](inv),
+        env,
+    )
 
 
 struct _StoreFiberCap[
@@ -812,9 +889,7 @@ struct _StoreFiberCap[
     var fibers: SharedSlot[
         PreparedValues[Optional[_BoundaryFiber[Self.E, Self.R]]]
     ]
-    var next_eff: Effect[
-        HttpResponseHandle[HTTP_STREAMING, False, True], Self.E, Self.R
-    ]
+    var next_eff: Effect[NoneType, Self.E, Self.R]
 
     @staticmethod
     @inline(.always)
@@ -827,9 +902,7 @@ struct _StoreFiberCap[
         var fibers: SharedSlot[
             PreparedValues[Optional[_BoundaryFiber[Self.E, Self.R]]]
         ],
-        var next_eff: Effect[
-            HttpResponseHandle[HTTP_STREAMING, False, True], Self.E, Self.R
-        ],
+        var next_eff: Effect[NoneType, Self.E, Self.R],
     ):
         self.fibers = fibers^
         self.next_eff = next_eff^
@@ -838,7 +911,7 @@ struct _StoreFiberCap[
         deinit self,
     ) -> Tuple[
         SharedSlot[PreparedValues[Optional[_BoundaryFiber[Self.E, Self.R]]]],
-        Effect[HttpResponseHandle[HTTP_STREAMING, False, True], Self.E, Self.R],
+        Effect[NoneType, Self.E, Self.R],
     ]:
         return (self.fibers^, self.next_eff^)
 
@@ -851,14 +924,12 @@ def _store_fiber_and_run[
     var cap: _StoreFiberCap[E, R],
     var fiber: _BoundaryFiber[E, R],
     mut env: R,
-) -> Effect[HttpResponseHandle[HTTP_STREAMING, False, True], E, R]:
+) -> Effect[NoneType, E, R]:
     var fibers, next_eff = cap^.into_parts()
     try:
         fibers._unsafe_mut_pointer()[].append(Optional(fiber^))
     except mem_err:
-        return Effect[
-            HttpResponseHandle[HTTP_STREAMING, False, True], E, R
-        ].refused(mem_err^, on_memory)
+        return Effect[NoneType, E, R].refused(mem_err^, on_memory)
     return next_eff^
 
 
@@ -870,9 +941,7 @@ struct _ScopedSuspenseCap[
     & HasTaskEnvironment
     & Deinitable,
 ](Movable, UnsafeAuditedCapture):
-    var handle_slot: SharedSlot[
-        Optional[HttpResponseHandle[HTTP_STREAMING, False, True]]
-    ]
+    var invocation: c_size_t
     var boundaries: PreparedValues[SuspenseBoundary[Self.E, Self.R]]
 
     @staticmethod
@@ -883,12 +952,10 @@ struct _ScopedSuspenseCap[
 
     def __init__(
         out self,
-        var handle_slot: SharedSlot[
-            Optional[HttpResponseHandle[HTTP_STREAMING, False, True]]
-        ],
+        invocation: c_size_t,
         var boundaries: PreparedValues[SuspenseBoundary[Self.E, Self.R]],
     ):
-        self.handle_slot = handle_slot^
+        self.invocation = invocation
         self.boundaries = boundaries^
 
 
@@ -905,9 +972,7 @@ def _run_scoped_suspense[
     cap: _ScopedSuspenseCap[E, R],
     scope: SharedScope[E],
     mut env: R,
-) raises FailureReason[E] -> Effect[
-    HttpResponseHandle[HTTP_STREAMING, False, True], E, R
-]:
+) raises FailureReason[E] -> Effect[NoneType, E, R]:
     var c: EffectConstruction[E, R]
     var fibers_slot: SharedSlot[PreparedValues[Optional[_BoundaryFiber[E, R]]]]
     var count = len(cap.boundaries)
@@ -923,40 +988,22 @@ def _run_scoped_suspense[
             .share()
         )
     except mem_err:
-        return Effect[
-            HttpResponseHandle[HTTP_STREAMING, False, True], E, R
-        ].refused(mem_err^, on_memory)
-
-    var handle_ptr = cap.handle_slot._unsafe_mut_pointer()
-    if not handle_ptr[]:
-        return Effect[
-            HttpResponseHandle[HTTP_STREAMING, False, True], E, R
-        ].from_exit_once_with_storage(
-            c,
-            Exit[HttpResponseHandle[HTTP_STREAMING, False, True], E].failure(
-                FailureReason[E].defected(
-                    Defect.library(LibraryDefect.ChildResultMissing)
-                )
-            ),
-        )
-    var handle = handle_ptr[].take()
+        return Effect[NoneType, E, R].refused(mem_err^, on_memory)
 
     var drain_fibers: SharedSlot[PreparedValues[Optional[_BoundaryFiber[E, R]]]]
     try:
         drain_fibers = fibers_slot.try_clone()
     except mem_err:
-        return Effect[
-            HttpResponseHandle[HTTP_STREAMING, False, True], E, R
-        ].refused(mem_err^, on_memory)
+        return Effect[NoneType, E, R].refused(mem_err^, on_memory)
 
     var program = (
-        Effect[HttpResponseHandle[HTTP_STREAMING, False, True], E, R]
-        .succeed_once[on_memory](handle^, c.memory())
+        Effect[NoneType, E, R]
+        .succeed[on_memory](NoneType(), c.memory())
         .flat_map_once_with_storage[
-            _DrainFibersCap[E, R],
-            HttpResponseHandle[HTTP_STREAMING, False, True],
-            _drain_next_fiber[E, R, native_error, on_memory],
-        ](c, _DrainFibersCap[E, R](drain_fibers^, count))
+            _StartDrainCap[E, R],
+            NoneType,
+            _start_drain_fibers[E, R, native_error, on_memory],
+        ](c, _StartDrainCap[E, R](cap.invocation, drain_fibers^, count))
     )
 
     for idx in range(count - 1, -1, -1):
@@ -970,18 +1017,33 @@ def _run_scoped_suspense[
             ).resolve_chunk.try_clone_shared()
             store_fibers = fibers_slot.try_clone()
         except mem_err:
-            return Effect[
-                HttpResponseHandle[HTTP_STREAMING, False, True], E, R
-            ].refused(mem_err^, on_memory)
+            return Effect[NoneType, E, R].refused(mem_err^, on_memory)
         var fork_eff = fork_shared_effect_recipe_with_storage[
             Int, AsgiBytes, E, R, R, _project_child_env[E, R]
         ](c, 0, child_work^, scope)
         program = fork_eff^.flat_map_once_with_storage[
             _StoreFiberCap[E, R],
-            HttpResponseHandle[HTTP_STREAMING, False, True],
+            NoneType,
             _store_fiber_and_run[E, R, on_memory],
         ](c, _StoreFiberCap[E, R](store_fibers^, program^))
     return program^
+
+
+struct _FinishSuffixCap(Movable, UnsafeAuditedCapture):
+    var invocation: c_size_t
+    var suffix_bytes: AsgiBytes
+
+    @staticmethod
+    @inline(.always)
+    def audit_capture():
+        require_owned_capture[AsgiBytes]()
+
+    def __init__(out self, invocation: c_size_t, var suffix_bytes: AsgiBytes):
+        self.invocation = invocation
+        self.suffix_bytes = suffix_bytes^
+
+    def into_parts(deinit self) -> Tuple[c_size_t, AsgiBytes]:
+        return (self.invocation, self.suffix_bytes^)
 
 
 def _suspense_finish_suffix[
@@ -990,17 +1052,20 @@ def _suspense_finish_suffix[
     native_error: def(AsgiError) thin -> E,
     on_memory: def(MemoryError) thin -> E,
 ](
-    var suffix_bytes: AsgiBytes,
-    var handle: HttpResponseHandle[HTTP_STREAMING, False, True],
+    var cap: _FinishSuffixCap,
+    var _unit: NoneType,
     mut env: R,
-) -> Effect[HttpResponseHandle[HTTP_DONE, False, True], E, R]:
+) -> Effect[HttpResponseHandle[HttpPhase.complete, False, True], E, R]:
+    var inv, suffix_bytes = cap^.into_parts()
     var c: EffectConstruction[E, R]
     try:
         c = EffectConstruction[E, R](env.memory().try_clone(), on_memory)
     except mem_err:
-        return Effect[HttpResponseHandle[HTTP_DONE, False, True], E, R].refused(
-            mem_err^, on_memory
-        )
+        _ = suffix_bytes^
+        return Effect[
+            HttpResponseHandle[HttpPhase.complete, False, True], E, R
+        ].refused(mem_err^, on_memory)
+    var handle = HttpResponseHandle[HttpPhase.body_streaming, False, True](inv)
     return finish_html_bytes[E, R](handle^, c, native_error, suffix_bytes^)
 
 
@@ -1046,23 +1111,22 @@ def _after_prefix_flushed[
     on_memory: def(MemoryError) thin -> E,
 ](
     var cap: _AfterPrefixSuspenseCap[E, R],
-    var handle: HttpResponseHandle[HTTP_STREAMING, False, True],
+    var handle: HttpResponseHandle[HttpPhase.body_streaming, False, True],
     mut env: R,
-) -> Effect[HttpResponseHandle[HTTP_DONE, False, True], E, R]:
+) -> Effect[HttpResponseHandle[HttpPhase.complete, False, True], E, R]:
     var boundaries, suffix_bytes = cap^.into_parts()
     var c: EffectConstruction[E, R]
     try:
         c = EffectConstruction[E, R](env.memory().try_clone(), on_memory)
     except mem_err:
-        return Effect[HttpResponseHandle[HTTP_DONE, False, True], E, R].refused(
-            mem_err^, on_memory
-        )
+        handle^.abort()
+        _ = suffix_bytes^
+        return Effect[
+            HttpResponseHandle[HttpPhase.complete, False, True], E, R
+        ].refused(mem_err^, on_memory)
     var count = len(boundaries)
     if count == 0:
         return finish_html_bytes[E, R](handle^, c, native_error, suffix_bytes^)
-    var handle_slot: SharedSlot[
-        Optional[HttpResponseHandle[HTTP_STREAMING, False, True]]
-    ]
     try:
         var promote_mem = c.memory().try_clone()
         for idx in range(count):
@@ -1070,30 +1134,25 @@ def _after_prefix_flushed[
                 idx
             ).resolve_chunk._try_clone_preserving_refusal(promote_mem)
             boundaries.get(idx).resolve_chunk = promoted^
-        handle_slot = (
-            c.memory()
-            .reserve[
-                Optional[HttpResponseHandle[HTTP_STREAMING, False, True]]
-            ]()
-            .initialize(Optional(handle^))
-            .share()
-        )
     except mem_err:
-        return Effect[HttpResponseHandle[HTTP_DONE, False, True], E, R].refused(
-            mem_err^, on_memory
-        )
+        handle^.abort()
+        _ = suffix_bytes^
+        return Effect[
+            HttpResponseHandle[HttpPhase.complete, False, True], E, R
+        ].refused(mem_err^, on_memory)
+    var inv = _suspend_http_handle(handle^)
     var scoped = scoped_with_storage[
         _ScopedSuspenseCap[E, R],
-        HttpResponseHandle[HTTP_STREAMING, False, True],
+        NoneType,
         E,
         R,
         _run_scoped_suspense[E, R, native_error, on_memory],
-    ](c, _ScopedSuspenseCap[E, R](handle_slot^, boundaries^), count)
+    ](c, _ScopedSuspenseCap[E, R](inv, boundaries^), count)
     return scoped^.flat_map_once_with_storage[
-        AsgiBytes,
-        HttpResponseHandle[HTTP_DONE, False, True],
+        _FinishSuffixCap,
+        HttpResponseHandle[HttpPhase.complete, False, True],
         _suspense_finish_suffix[E, R, native_error, on_memory],
-    ](c, suffix_bytes^)
+    ](c, _FinishSuffixCap(inv, suffix_bytes^))
 
 
 struct _AfterStartSuspenseCap[
@@ -1143,25 +1202,31 @@ def _after_start_suspense[
     on_memory: def(MemoryError) thin -> E,
 ](
     var cap: _AfterStartSuspenseCap[E, R],
-    var handle: HttpResponseHandle[HTTP_STREAMING, False, True],
+    var handle: HttpResponseHandle[HttpPhase.started, False, True],
     mut env: R,
-) -> Effect[HttpResponseHandle[HTTP_DONE, False, True], E, R]:
+) -> Effect[HttpResponseHandle[HttpPhase.complete, False, True], E, R]:
     var prefix_bytes, boundaries, suffix_bytes = cap^.into_parts()
     var c: EffectConstruction[E, R]
     try:
         c = EffectConstruction[E, R](env.memory().try_clone(), on_memory)
     except mem_err:
-        return Effect[HttpResponseHandle[HTTP_DONE, False, True], E, R].refused(
-            mem_err^, on_memory
-        )
-    return handle^.send_chunk[E, R](
-        c, native_error, prefix_bytes^
-    ).flat_map_once_with_storage[
+        handle^.abort()
+        _ = prefix_bytes^
+        _ = suffix_bytes^
+        return Effect[
+            HttpResponseHandle[HttpPhase.complete, False, True], E, R
+        ].refused(mem_err^, on_memory)
+    return handle^.send_chunk[
         _AfterPrefixSuspenseCap[E, R],
-        HttpResponseHandle[HTTP_DONE, False, True],
+        HttpResponseHandle[HttpPhase.complete, False, True],
+        E,
+        R,
         _after_prefix_flushed[E, R, native_error, on_memory],
     ](
-        c, _AfterPrefixSuspenseCap[E, R](boundaries^, suffix_bytes^)
+        c,
+        native_error,
+        prefix_bytes^,
+        _AfterPrefixSuspenseCap[E, R](boundaries^, suffix_bytes^),
     )
 
 
@@ -1177,7 +1242,7 @@ def stream_html_suspense[
     on_html_error: def(var HtmlError) thin -> E,
     on_memory: def(MemoryError) thin -> E,
 ](
-    var handle: HttpResponseHandle[HTTP_UNSTARTED, False, True],
+    var handle: HttpResponseHandle[HttpPhase.unstarted, False, True],
     construction: EffectConstruction[E, R],
     alloc: RegionAllocator,
     plan: SuspenseStreamPlan,
@@ -1185,7 +1250,7 @@ def stream_html_suspense[
     var boundaries: PreparedValues[SuspenseBoundary[E, R]],
     content_language: StaticString = StaticString(""),
     vary: StaticString = StaticString(""),
-) -> Effect[HttpResponseHandle[HTTP_DONE, False, True], E, R]:
+) -> Effect[HttpResponseHandle[HttpPhase.complete, False, True], E, R]:
     """Strictly server-side concurrent out-of-order HTML streaming from ONE complete `page` tree.
 
     1. Synchronously splits `page` around `h.stream_outlet()` into exact-fit `(prefix_bytes, suffix_bytes)`
@@ -1195,7 +1260,7 @@ def stream_html_suspense[
     4. Polls active fibers via `_AwaitAnyBoundaryOp` (`ComposedOperation`), retiring MAX launch
        lanes immediately and flushing each chunk in exact out-of-order completion order.
     5. Closes `SharedScope` (interrupting stray fibers on disconnect/error) and finishes with
-       `suffix_bytes` (`HTTP_DONE`) with zero leaked bytes.
+       `suffix_bytes` (`HttpPhase.complete`) with zero leaked bytes.
     """
     var prefix_bytes: AsgiBytes
     var suffix_bytes: AsgiBytes
@@ -1204,25 +1269,26 @@ def stream_html_suspense[
             page, alloc, plan.max_prefix_bytes, plan.max_suffix_bytes
         )
     except html_err:
+        handle^.abort()
         return Effect[
-            HttpResponseHandle[HTTP_DONE, False, True], E, R
+            HttpResponseHandle[HttpPhase.complete, False, True], E, R
         ].from_exit_once_with_storage(
             construction,
-            Exit[HttpResponseHandle[HTTP_DONE, False, True], E].failure(
+            Exit[HttpResponseHandle[HttpPhase.complete, False, True], E].failure(
                 FailureReason[E].expected(on_html_error(html_err^))
             ),
         )
-    return start_html_stream[E, R](
+    return start_html_stream[
+        _AfterStartSuspenseCap[E, R],
+        HttpResponseHandle[HttpPhase.complete, False, True],
+        E,
+        R,
+        _after_start_suspense[E, R, native_error, on_memory],
+    ](
         handle^,
         construction,
         native_error,
+        _AfterStartSuspenseCap[E, R](prefix_bytes^, boundaries^, suffix_bytes^),
         content_language=content_language,
         vary=vary,
-    ).flat_map_once_with_storage[
-        _AfterStartSuspenseCap[E, R],
-        HttpResponseHandle[HTTP_DONE, False, True],
-        _after_start_suspense[E, R, native_error, on_memory],
-    ](
-        construction,
-        _AfterStartSuspenseCap[E, R](prefix_bytes^, boundaries^, suffix_bytes^),
     )

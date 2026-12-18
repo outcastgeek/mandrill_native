@@ -1,22 +1,25 @@
+# expected-error: ConfigurationConflictError: conflicting actions share the same discriminator without a strict outer includepath override
 """Negative proof #2: Duplicate view on identical (route, ContextType, view_name, phash) MUST fail to compile."""
 
-from mer.config import MerConfig
+from mer import Configurator, Request, Response
 
 
-struct ViewA:
-    pass
+def view_a(req: Request) -> Response:
+    _ = req
+    return Response("a")
 
 
-struct ViewB:
-    pass
+def view_b(req: Request) -> Response:
+    _ = req
+    return Response("b")
 
 
 def main():
     var cfg = (
-        MerConfig()
+        Configurator()
         .add_route["home", "/"]()
-        .add_view[ViewA, route="home", renderer="string"]()
-        .add_view[ViewB, route="home", renderer="string"]()
+        .add_view[view_a, route="home", renderer="string"]()
+        .add_view[view_b, route="home", renderer="string"]()
         .commit()
     )
     _ = cfg

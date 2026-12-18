@@ -41,8 +41,8 @@ struct _Ensured[
     comptime A = Self.AType
     comptime E = FailureReason[Self.ErrorType]
     comptime Recipes = _Recipes[Self.A, Self.ErrorType, Self.R]
-    var _recipes: Pointer[Self.Recipes, ImmUntrackedOrigin]
-    var _env: Pointer[Self.R, MutUntrackedOrigin]
+    var _recipes: Pointer[Self.Recipes, ImmUnsafeUntrackedOrigin]
+    var _env: Pointer[Self.R, MutUnsafeUntrackedOrigin]
     var _body: _GraphState[Self.A, Self.ErrorType, Self.R]
     var _cleanup: _GraphState[NoneType, Self.ErrorType, Self.R]
     var _primary: Optional[Exit[Self.A, Self.ErrorType]]
@@ -54,8 +54,8 @@ struct _Ensured[
     def __init__(
         out self,
         *,
-        unsafe_recipes: Pointer[Self.Recipes, ImmUntrackedOrigin],
-        unsafe_env: Pointer[Self.R, MutUntrackedOrigin],
+        unsafe_recipes: Pointer[Self.Recipes, ImmUnsafeUntrackedOrigin],
+        unsafe_env: Pointer[Self.R, MutUnsafeUntrackedOrigin],
     ):
         # The enclosing graph retains both original owners through settlement.
         self._recipes = unsafe_recipes
@@ -223,10 +223,10 @@ def _unsafe_start[
     interrupt_only: Bool,
 ](recipes: _Recipes[A, E, R], mut env: R,) -> _Ensured[A, E, R, interrupt_only]:
     return _Ensured[A, E, R, interrupt_only](
-        unsafe_recipes=Pointer[_Recipes[A, E, R], ImmUntrackedOrigin](
+        unsafe_recipes=Pointer[_Recipes[A, E, R], ImmUnsafeUntrackedOrigin](
             unsafe_from_address=Int(Pointer(to=recipes))
         ),
-        unsafe_env=Pointer[R, MutUntrackedOrigin](
+        unsafe_env=Pointer[R, MutUnsafeUntrackedOrigin](
             unsafe_from_address=Int(Pointer(to=env))
         ),
     )
@@ -323,8 +323,8 @@ struct _EnsuringWith[
     comptime A = Self.Value
     comptime E = FailureReason[Self.ErrorType]
     comptime Recipes = _FactoryRecipes[Self.C, Self.A, Self.ErrorType, Self.R]
-    var _unsafe_recipes: Pointer[Self.Recipes, ImmUntrackedOrigin]
-    var _unsafe_env: Pointer[Self.R, MutUntrackedOrigin]
+    var _unsafe_recipes: Pointer[Self.Recipes, ImmUnsafeUntrackedOrigin]
+    var _unsafe_env: Pointer[Self.R, MutUnsafeUntrackedOrigin]
     var _body: _GraphState[Self.A, Self.ErrorType, Self.R]
     var _report: Optional[ScopeFinalization[Self.ErrorType]]
     var _value: Optional[Self.A]
@@ -337,8 +337,8 @@ struct _EnsuringWith[
     def __init__(
         out self,
         *,
-        unsafe_recipes: Pointer[Self.Recipes, ImmUntrackedOrigin],
-        unsafe_env: Pointer[Self.R, MutUntrackedOrigin],
+        unsafe_recipes: Pointer[Self.Recipes, ImmUnsafeUntrackedOrigin],
+        unsafe_env: Pointer[Self.R, MutUnsafeUntrackedOrigin],
     ):
         # The graph bridge retains these exact recipe/R owners and retires this
         # cursor before either. The returned Op must independently own its data.
@@ -523,10 +523,10 @@ def _unsafe_start_ensuring_with[
     C, A, E, R, Op, make
 ]:
     return _EnsuringWith[C, A, E, R, Op, make](
-        unsafe_recipes=Pointer[_FactoryRecipes[C, A, E, R], ImmUntrackedOrigin](
+        unsafe_recipes=Pointer[_FactoryRecipes[C, A, E, R], ImmUnsafeUntrackedOrigin](
             unsafe_from_address=Int(Pointer(to=recipes))
         ),
-        unsafe_env=Pointer[R, MutUntrackedOrigin](
+        unsafe_env=Pointer[R, MutUnsafeUntrackedOrigin](
             unsafe_from_address=Int(Pointer(to=env))
         ),
     )

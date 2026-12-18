@@ -2,7 +2,7 @@
 
 from std.collections import Array
 from std.collections.string import StringSpan
-from std.testing import assert_equal, assert_false, assert_true
+from std.testing import assert_equal, assert_false, assert_raises, assert_true
 from effect import (
     CACHE_LINE_ALIGNMENT,
     MemoryPlan,
@@ -14,10 +14,14 @@ from effect import (
 )
 from effect.core.capture import require_owned_capture
 from effect_html import (
+    AttrBag,
+    AttrEntryKind,
     HTML_CAP_ALL,
     HTML_CAP_DATASTAR,
     HtmlAttrEscapedWriter,
     HtmlBuilder,
+    HtmlError,
+    HtmlErrorKind,
     HtmlEscapedWriter,
     HtmlNode,
     HtmlPipe,
@@ -388,16 +392,12 @@ def test_all_html5_tags_and_void_tags() raises:
         '<div><template shadowrootmode="closed"><p>Inside</p></template></div>',
     )
 
-    var saw_bad_mode = False
-    try:
+    with assert_raises(error=HtmlError.invalid_attribute_name()):
         _ = render_to_allocation(
             div[shadow_root(mode="bogus")[p["Nope"]]],
             alloc,
             _HTML_SLOT_BYTES,
         )
-    except err:
-        saw_bad_mode = err.is_invalid_attribute_name()
-    assert_true(saw_bad_mode)
     assert_equal(mem.usage().active, 0)
     _ = sealed^
 
@@ -489,12 +489,8 @@ def test_writable_children_and_xss_auto_escaping() raises:
         UInt8(ord("b")),
     ]
     var nul_span = StringSpan(unsafe_from_utf8=Span(nul_bytes))
-    var saw_nul = False
-    try:
+    with assert_raises(error=HtmlError.null_byte()):
         _ = render_to_allocation(p[nul_span], alloc, _HTML_SLOT_BYTES)
-    except err:
-        saw_nul = err.is_null_byte()
-    assert_true(saw_nul)
     assert_equal(mem.usage().active, 0)
     _ = sealed^
 
@@ -1053,30 +1049,22 @@ def test_single_tree_split_rendering() raises:
     assert_equal(mem.usage().active, 0)
 
     # Refusals leave 0 leaked regional bytes
-    var saw_missing = False
-    try:
-        _ = measure_split_html(div["plain"], _HTML_SLOT_BYTES, _HTML_SLOT_BYTES)
-    except err:
-        saw_missing = err.is_invalid_stream_outlet()
-    assert_true(saw_missing)
+    with assert_raises(error=HtmlError.invalid_stream_outlet()):
+        _ = measure_split_html(
+            div["plain"], _HTML_SLOT_BYTES, _HTML_SLOT_BYTES
+        )
 
-    var saw_dup = False
-    try:
+    with assert_raises(error=HtmlError.invalid_stream_outlet()):
         _ = measure_split_html(
             div[stream_outlet(), stream_outlet()],
             _HTML_SLOT_BYTES,
             _HTML_SLOT_BYTES,
         )
-    except err:
-        saw_dup = err.is_invalid_stream_outlet()
-    assert_true(saw_dup)
 
-    var saw_overflow = False
-    try:
+    with assert_raises(
+        check=lambda (e: HtmlError) -> Bool: e.kind() == .memory
+    ):
         _ = render_to_allocation(stream_doc, alloc, 8)
-    except err:
-        saw_overflow = err.is_memory()
-    assert_true(saw_overflow)
     assert_equal(mem.usage().active, 0)
     _ = sealed^
 
@@ -1386,7 +1374,7 @@ def test_ergonomic_loops_and_conditionals() raises:
     var menu_list = ul(data["tag"](tag_val), cls="order-list")[
         for_each(
             drinks,
-            lambda (mut w: HtmlWriter, item: String) {imm is_fr}: w
+            lambda [bo: MutOrigin, so: MutOrigin](mut w, item: String) {imm is_fr}: w
             << li(cls="order-row")[
                 strong[item],
                 either(is_fr, span["FR"], p["EN"]),
@@ -1410,7 +1398,7 @@ def test_ergonomic_loops_and_conditionals() raises:
     ].or_else(
         ul[
             for_each(
-                empty_items, lambda (mut w: HtmlWriter, s: String): w << li[s]
+                empty_items, lambda [bo: MutOrigin, so: MutOrigin](mut w, s: String): w << li[s]
             )
         ]
     )
@@ -1423,7 +1411,7 @@ def test_ergonomic_loops_and_conditionals() raises:
     var indexed_list = ol[
         for_each(
             arr,
-            lambda (mut w: HtmlWriter, item: StaticString, idx: Int): w
+            lambda [bo: MutOrigin, so: MutOrigin](mut w, item: StaticString, idx: Int): w
             << li[idx, "=", item],
         ),
     ]
@@ -1441,11 +1429,11 @@ def test_ergonomic_loops_and_conditionals() raises:
             w << span[tag_val]
 
     var combo = frag[
-        repeat(3, lambda (mut w: HtmlWriter, i: Int): w << span[i]),
+        repeat(3, lambda [bo: MutOrigin, so: MutOrigin](mut w, i: Int): w << span[i]),
         when_some(
-            badge_opt, lambda (mut w: HtmlWriter, v: String): w << strong[v]
+            badge_opt, lambda [bo: MutOrigin, so: MutOrigin](mut w, v: String): w << strong[v]
         ),
-        when_some(none_opt, lambda (mut w: HtmlWriter, v: String): w << em[v]),
+        when_some(none_opt, lambda [bo: MutOrigin, so: MutOrigin](mut w, v: String): w << em[v]),
         block(render_custom^),
     ]
     assert_equal(
@@ -1526,12 +1514,8 @@ def test_escaped_writers_and_writable_attrs() raises:
     assert_true(nul_text_sink.has_error())
     assert_equal(nul_text_sink.written_len(), nul_text_mark)
     assert_equal(String(nul_text_sink.written_str()), "safe:")
-    var saw_ew_nul = False
-    try:
+    with assert_raises(error=HtmlError.null_byte()):
         _ = nul_text_sink.finish()
-    except err:
-        saw_ew_nul = err.is_null_byte()
-    assert_true(saw_ew_nul)
 
     # Budget overflow sticky refusal + rollback on escaped_writer()
     var small_text_buf = alloc.allocate_bytes(8, 1)
@@ -1544,12 +1528,10 @@ def test_escaped_writers_and_writable_attrs() raises:
     assert_true(small_text_sink.has_error())
     assert_equal(small_text_sink.written_len(), small_text_mark)
     assert_equal(String(small_text_sink.written_str()), "ok:")
-    var saw_ew_mem = False
-    try:
+    with assert_raises(
+        check=lambda (e: HtmlError) -> Bool: e.kind() == .memory
+    ):
         _ = small_text_sink.finish()
-    except err:
-        saw_ew_mem = err.is_memory()
-    assert_true(saw_ew_mem)
 
     _ = text_sink^
     _ = text_buf^
@@ -1582,12 +1564,8 @@ def test_escaped_writers_and_writable_attrs() raises:
     assert_true(nul_attr_sink.has_error())
     assert_equal(nul_attr_sink.written_len(), nul_attr_mark)
     assert_equal(String(nul_attr_sink.written_str()), "ok=")
-    var saw_aew_nul = False
-    try:
+    with assert_raises(error=HtmlError.null_byte()):
         _ = nul_attr_sink.finish()
-    except err:
-        saw_aew_nul = err.is_null_byte()
-    assert_true(saw_aew_nul)
 
     var small_attr_buf = alloc.allocate_bytes(8, 1)
     var small_attr_sink = HtmlSink(small_attr_buf.mutable_span())
@@ -1599,12 +1577,10 @@ def test_escaped_writers_and_writable_attrs() raises:
     assert_true(small_attr_sink.has_error())
     assert_equal(small_attr_sink.written_len(), small_attr_mark)
     assert_equal(String(small_attr_sink.written_str()), "ok=")
-    var saw_aew_mem = False
-    try:
+    with assert_raises(
+        check=lambda (e: HtmlError) -> Bool: e.kind() == .memory
+    ):
         _ = small_attr_sink.finish()
-    except err:
-        saw_aew_mem = err.is_memory()
-    assert_true(saw_aew_mem)
 
     _ = attr_sink^
     _ = attr_buf^
@@ -1648,12 +1624,8 @@ def test_escaped_writers_and_writable_attrs() raises:
     assert_true(rb_sink.has_error())
     assert_equal(rb_sink.written_len(), rb_mark)
     assert_equal(String(rb_sink.written_str()), "anchor")
-    var saw_attr_nul = False
-    try:
+    with assert_raises(error=HtmlError.null_byte()):
         _ = rb_sink.finish()
-    except err:
-        saw_attr_nul = err.is_null_byte()
-    assert_true(saw_attr_nul)
     # Subsequent emit_direct respects sticky error without modifying sink
     attr_w["id"](StaticString("after")).emit_direct(rb_sink)
     assert_equal(rb_sink.written_len(), rb_mark)
@@ -1666,12 +1638,8 @@ def test_escaped_writers_and_writable_attrs() raises:
     assert_true(rb_sink.has_error())
     assert_equal(rb_sink.written_len(), rb_mark)
     assert_equal(String(rb_sink.written_str()), "anchor")
-    var saw_aria_nul = False
-    try:
+    with assert_raises(error=HtmlError.null_byte()):
         _ = rb_sink.finish()
-    except err:
-        saw_aria_nul = err.is_null_byte()
-    assert_true(saw_aria_nul)
 
     rb_sink.rollback_and_clear(rb_mark)
     var bad_data = data_w["payload"](
@@ -1681,12 +1649,8 @@ def test_escaped_writers_and_writable_attrs() raises:
     assert_true(rb_sink.has_error())
     assert_equal(rb_sink.written_len(), rb_mark)
     assert_equal(String(rb_sink.written_str()), "anchor")
-    var saw_data_nul = False
-    try:
+    with assert_raises(error=HtmlError.null_byte()):
         _ = rb_sink.finish()
-    except err:
-        saw_data_nul = err.is_null_byte()
-    assert_true(saw_data_nul)
 
     # 5. Budget overflow on attr_w / aria_w / data_w rolls back the ENTIRE attribute (including closing quote!)
     # "anchor" (6) + ' title="ok-xy' (13) = 19 bytes -> 1 byte short of closing '"'
@@ -1703,12 +1667,10 @@ def test_escaped_writers_and_writable_attrs() raises:
     # Sticky refusal: even a tiny attribute after overflow does nothing
     attr_w["a"](StaticString("b")).emit_direct(tight_attr_sink)
     assert_equal(tight_attr_sink.written_len(), tight_attr_mark)
-    var saw_tight_attr_mem = False
-    try:
+    with assert_raises(
+        check=lambda (e: HtmlError) -> Bool: e.kind() == .memory
+    ):
         _ = tight_attr_sink.finish()
-    except err:
-        saw_tight_attr_mem = err.is_memory()
-    assert_true(saw_tight_attr_mem)
 
     # "anchor" (6) + ' aria-x="ok-xy' (14) = 20 bytes -> 1 byte short of closing '"'
     var tight_pref_buf = alloc.allocate_bytes(20, 1)
@@ -1723,12 +1685,10 @@ def test_escaped_writers_and_writable_attrs() raises:
     assert_equal(String(tight_pref_sink.written_str()), "anchor")
     data_w["y"](StaticString("1")).emit_direct(tight_pref_sink)
     assert_equal(tight_pref_sink.written_len(), tight_pref_mark)
-    var saw_tight_pref_mem = False
-    try:
+    with assert_raises(
+        check=lambda (e: HtmlError) -> Bool: e.kind() == .memory
+    ):
         _ = tight_pref_sink.finish()
-    except err:
-        saw_tight_pref_mem = err.is_memory()
-    assert_true(saw_tight_pref_mem)
 
     _ = rb_sink^
     _ = rb_buf^
@@ -1739,8 +1699,7 @@ def test_escaped_writers_and_writable_attrs() raises:
     assert_equal(mem.usage().active, 0)
 
     # 6. End-to-end regional render refusals (NUL + budget overflow) leave 0 leaked regional bytes
-    var saw_e2e_attr_nul = False
-    try:
+    with assert_raises(error=HtmlError.null_byte()):
         _ = render_to_allocation(
             div(
                 attr_w["title"](
@@ -1750,13 +1709,9 @@ def test_escaped_writers_and_writable_attrs() raises:
             alloc,
             _HTML_SLOT_BYTES,
         )
-    except err:
-        saw_e2e_attr_nul = err.is_null_byte()
-    assert_true(saw_e2e_attr_nul)
     assert_equal(mem.usage().active, 0)
 
-    var saw_e2e_aria_nul = False
-    try:
+    with assert_raises(error=HtmlError.null_byte()):
         _ = render_to_allocation(
             div(
                 aria_w["label"](
@@ -1766,13 +1721,9 @@ def test_escaped_writers_and_writable_attrs() raises:
             alloc,
             _HTML_SLOT_BYTES,
         )
-    except err:
-        saw_e2e_aria_nul = err.is_null_byte()
-    assert_true(saw_e2e_aria_nul)
     assert_equal(mem.usage().active, 0)
 
-    var saw_e2e_data_nul = False
-    try:
+    with assert_raises(error=HtmlError.null_byte()):
         _ = render_to_allocation(
             div(
                 data_w["info"](
@@ -1782,13 +1733,11 @@ def test_escaped_writers_and_writable_attrs() raises:
             alloc,
             _HTML_SLOT_BYTES,
         )
-    except err:
-        saw_e2e_data_nul = err.is_null_byte()
-    assert_true(saw_e2e_data_nul)
     assert_equal(mem.usage().active, 0)
 
-    var saw_e2e_overflow = False
-    try:
+    with assert_raises(
+        check=lambda (e: HtmlError) -> Bool: e.kind() == .memory
+    ):
         _ = render_to_allocation(
             div(
                 attr_w["title"](StaticString("longer-than-budget")),
@@ -1798,9 +1747,119 @@ def test_escaped_writers_and_writable_attrs() raises:
             alloc,
             12,
         )
-    except err:
-        saw_e2e_overflow = err.is_memory()
-    assert_true(saw_e2e_overflow)
+    assert_equal(mem.usage().active, 0)
+    _ = sealed^
+
+
+def _classify_html_error_kind(kind: HtmlErrorKind) -> StaticString:
+    match kind:
+        case .memory:
+            return "memory"
+        case .null_byte:
+            return "null_byte"
+        case .raw_text_breakout:
+            return "raw_text_breakout"
+        case .comment_breakout:
+            return "comment_breakout"
+        case .invalid_attribute_name:
+            return "invalid_attribute_name"
+        case .invalid_tag_name:
+            return "invalid_tag_name"
+        case .unsafe_url:
+            return "unsafe_url"
+        case .invalid_stream_outlet:
+            return "invalid_stream_outlet"
+
+
+def test_mojo_1_3_ergonomics_enums_lambdas_and_interior_origins() raises:
+    var sealed, mem, alloc = _make_html_region()
+
+    # 1. Native Mojo 1.3.0 `enum HtmlErrorKind` (.case shorthand, Writable, exhaustive match, guard)
+    var err_nul = HtmlError.null_byte()
+    assert_equal(err_nul.kind(), .null_byte)
+    assert_equal(String(HtmlErrorKind.null_byte), "HtmlErrorKind.null_byte")
+    assert_equal(String(err_nul), "HtmlError.NullByte")
+    assert_equal(_classify_html_error_kind(err_nul.kind()), "null_byte")
+    assert_equal(
+        _classify_html_error_kind(HtmlError.unsafe_url().kind()), "unsafe_url"
+    )
+    assert_equal(
+        _classify_html_error_kind(HtmlError.invalid_stream_outlet().kind()),
+        "invalid_stream_outlet",
+    )
+
+    var nul_buf = alloc.allocate_bytes(32, 1)
+    var nul_sink = HtmlSink(nul_buf.mutable_span())
+    nul_sink.write_strict_url(StringSpan("javascript:alert(1)"))
+    guard case .some(caught) = nul_sink.error() else:
+        raise Error("expected HtmlErrorKind.unsafe_url from write_strict_url")
+    assert_equal(caught.kind(), .unsafe_url)
+    with assert_raises[HtmlError]():
+        _ = nul_sink.finish()
+    with assert_raises(error=HtmlError.unsafe_url()):
+        _ = nul_sink.finish()
+    _ = nul_sink^
+    _ = nul_buf^
+    assert_equal(mem.usage().active, 0)
+
+    # 2. Native Mojo 1.3.0 `enum AttrEntryKind` + AttrBag merging
+    assert_equal(String(AttrEntryKind.event), "AttrEntryKind.event")
+    var bag = AttrBag[ImmStaticOrigin, 4]()
+    assert_true(bag.push_class(StringSpan("btn")))
+    assert_true(bag.push_bool(StringSpan("disabled")))
+    assert_equal(
+        _render_regional(button(bag^)["Save"], alloc, mem),
+        '<button disabled class="btn">Save</button>',
+    )
+
+    # 3. Mojo 1.3.0 inferred-type lambdas + `List[T]._InteriorOrigin[io]` on for_each & each_block
+    var items: List[String] = [String("Latte"), String("Mocha <iced>")]
+    var inferred_list = ul[
+        for_each(items, lambda [bo: MutOrigin, so: MutOrigin](mut w, item): w << li[item]),
+    ]
+    assert_equal(
+        _render_regional(inferred_list, alloc, mem),
+        "<ul><li>Latte</li><li>Mocha &lt;iced&gt;</li></ul>",
+    )
+
+    var indexed_list = ol[
+        for_each(
+            items,
+            lambda [bo: MutOrigin, so: MutOrigin](mut w, item, idx): w << li[idx, ":", item],
+        ),
+    ]
+    assert_equal(
+        _render_regional(indexed_list, alloc, mem),
+        "<ol><li>0:Latte</li><li>1:Mocha &lt;iced&gt;</li></ol>",
+    )
+
+    var each_list = ol[
+        each_block(
+            items,
+            lambda [bo: MutOrigin, so: MutOrigin](mut w, item, idx): w << li[idx, "=", item],
+        ),
+    ]
+    assert_equal(
+        _render_regional(each_list, alloc, mem),
+        "<ol><li>0=Latte</li><li>1=Mocha &lt;iced&gt;</li></ol>",
+    )
+
+    # 4. Inferred-type lambdas with `repeat` and `when_some(...).or_else(...)`
+    var present_opt = Optional[String](String("Gold"))
+    var absent_opt = Optional[String](None)
+    var inferred_combo = frag[
+        repeat(3, lambda [bo: MutOrigin, so: MutOrigin](mut w, i): w << span[i]),
+        when_some(
+            present_opt, lambda [bo: MutOrigin, so: MutOrigin](mut w, v): w << strong[v]
+        ).or_else(em["none"]),
+        when_some(
+            absent_opt, lambda [bo: MutOrigin, so: MutOrigin](mut w, v): w << strong[v]
+        ).or_else(em["guest"]),
+    ]
+    assert_equal(
+        _render_regional(inferred_combo, alloc, mem),
+        "<span>0</span><span>1</span><span>2</span><strong>Gold</strong><em>guest</em>",
+    )
     assert_equal(mem.usage().active, 0)
     _ = sealed^
 
@@ -1818,4 +1877,5 @@ def main() raises:
     test_composable_html_pipe()
     test_ergonomic_loops_and_conditionals()
     test_escaped_writers_and_writable_attrs()
-    print("PASS: test_effect_html_dsl (12/12 DSL suites, 0 leaked bytes)")
+    test_mojo_1_3_ergonomics_enums_lambdas_and_interior_origins()
+    print("PASS: test_effect_html_dsl (13/13 DSL suites, 0 leaked bytes)")

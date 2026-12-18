@@ -17,14 +17,134 @@ pub const SQL_PARAM_FLOAT64: u8 = 2;
 pub const SQL_PARAM_TEXT: u8 = 3;
 pub const SQL_PARAM_BLOB: u8 = 4;
 
+/// Transaction begin mode discriminants matching `effect_sql::SqlTransactionMode`.
+pub const SQL_TX_DEFERRED: u8 = 0;
+pub const SQL_TX_IMMEDIATE: u8 = 1;
+pub const SQL_TX_EXCLUSIVE: u8 = 2;
+/// Native Turso MVCC optimistic concurrent write transaction (`BEGIN CONCURRENT`).
+pub const SQL_TX_CONCURRENT: u8 = 3;
+
+/// Decode a C-ABI `SQL_TX_*` discriminant into `effect_sql::SqlTransactionMode`.
+#[must_use]
+pub const fn parse_tx_mode(code: u8) -> Option<effect_sql::SqlTransactionMode> {
+    match code {
+        SQL_TX_DEFERRED => Some(effect_sql::SqlTransactionMode::Deferred),
+        SQL_TX_IMMEDIATE => Some(effect_sql::SqlTransactionMode::Immediate),
+        SQL_TX_EXCLUSIVE => Some(effect_sql::SqlTransactionMode::Exclusive),
+        SQL_TX_CONCURRENT => Some(effect_sql::SqlTransactionMode::Concurrent),
+        _ => None,
+    }
+}
+
+/// Bitmask flags matching every native `TursoExperimentalFeature` variant.
+pub const SQL_EXP_ATTACH: u32 = 1 << 0;
+pub const SQL_EXP_CUSTOM_TYPES: u32 = 1 << 1;
+pub const SQL_EXP_GENERATED_COLUMNS: u32 = 1 << 2;
+pub const SQL_EXP_INDEX_METHOD: u32 = 1 << 3;
+pub const SQL_EXP_MATERIALIZED_VIEWS: u32 = 1 << 4;
+pub const SQL_EXP_MULTIPROCESS_WAL: u32 = 1 << 5;
+pub const SQL_EXP_MVCC_PASSIVE_CHECKPOINT: u32 = 1 << 6;
+pub const SQL_EXP_VACUUM: u32 = 1 << 7;
+pub const SQL_EXP_WITHOUT_ROWID: u32 = 1 << 8;
+
+/// All recognized `SQL_EXP_*` feature bits.
+pub const SQL_EXP_KNOWN_MASK: u32 = SQL_EXP_ATTACH
+    | SQL_EXP_CUSTOM_TYPES
+    | SQL_EXP_GENERATED_COLUMNS
+    | SQL_EXP_INDEX_METHOD
+    | SQL_EXP_MATERIALIZED_VIEWS
+    | SQL_EXP_MULTIPROCESS_WAL
+    | SQL_EXP_MVCC_PASSIVE_CHECKPOINT
+    | SQL_EXP_VACUUM
+    | SQL_EXP_WITHOUT_ROWID;
+
 /// Migration direction discriminants for `SqlDirtyMigrationInfo.direction`.
 pub const SQL_MIGRATION_DIR_NONE: u8 = 0;
 pub const SQL_MIGRATION_DIR_UP: u8 = 1;
 pub const SQL_MIGRATION_DIR_DOWN: u8 = 2;
 
 /// Recovery decision discriminants for `effect_sql_migrator_recover_*`.
+pub const SQL_RECOVERY_ABORT: u8 = 0;
 pub const SQL_RECOVERY_STEP_APPLIED: u8 = 1;
 pub const SQL_RECOVERY_STEP_NOT_APPLIED: u8 = 2;
+
+/// Redacted SQL operation category discriminants matching `effect_sql::SqlOperation`.
+pub const SQL_OBS_OP_EXECUTE: u8 = 0;
+pub const SQL_OBS_OP_QUERY: u8 = 1;
+pub const SQL_OBS_OP_FIRST: u8 = 2;
+pub const SQL_OBS_OP_SCALAR: u8 = 3;
+pub const SQL_OBS_OP_FOLD: u8 = 4;
+pub const SQL_OBS_OP_BATCH: u8 = 5;
+pub const SQL_OBS_OP_TRANSACTION: u8 = 6;
+pub const SQL_OBS_OP_SAVEPOINT: u8 = 7;
+pub const SQL_OBS_OP_MIGRATION: u8 = 8;
+
+/// Map `effect_sql::SqlOperation` to its C-ABI discriminant.
+#[must_use]
+pub const fn obs_op_code(op: effect_sql::SqlOperation) -> u8 {
+    match op {
+        effect_sql::SqlOperation::Execute => SQL_OBS_OP_EXECUTE,
+        effect_sql::SqlOperation::Query => SQL_OBS_OP_QUERY,
+        effect_sql::SqlOperation::First => SQL_OBS_OP_FIRST,
+        effect_sql::SqlOperation::Scalar => SQL_OBS_OP_SCALAR,
+        effect_sql::SqlOperation::Fold => SQL_OBS_OP_FOLD,
+        effect_sql::SqlOperation::Batch => SQL_OBS_OP_BATCH,
+        effect_sql::SqlOperation::Transaction => SQL_OBS_OP_TRANSACTION,
+        effect_sql::SqlOperation::Savepoint => SQL_OBS_OP_SAVEPOINT,
+        effect_sql::SqlOperation::Migration => SQL_OBS_OP_MIGRATION,
+    }
+}
+
+/// Redacted terminal SQL completion telemetry passed to a registered observer.
+///
+/// Strictly omits raw SQL text, bind parameters, identifiers, and connection secrets.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SqlCompletionRecord {
+    pub operation: u8,
+    pub succeeded: u8,
+    pub defected: u8,
+    pub interrupted: u8,
+    pub cleanup_failed: u8,
+    pub has_result_count: u8,
+    pub pad: [u8; 2],
+    pub duration_nanos: u64,
+    pub result_count: u64,
+}
+
+/// Callback receiving redacted SQL completion records from `effect_sql::observe`.
+pub type SqlObserveCompletedFn = unsafe extern "C" fn(*mut c_void, *const SqlCompletionRecord);
+/// Callback releasing the consumer's opaque observer context when the client drops.
+pub type SqlObserveDropFn = unsafe extern "C" fn(*mut c_void);
+
+/// Consumer-supplied redacted SQL observer callback table.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct SqlObserverCallbacks {
+    pub ctx: *mut c_void,
+    pub on_completed: Option<SqlObserveCompletedFn>,
+    pub drop_ctx: Option<SqlObserveDropFn>,
+}
+
+/// Named SQL query entry for runtime ephemeral `:memory:` Turso `SqlVerifier`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct SqlVerificationQueryEntry {
+    pub name: MojoSlice,
+    pub sql: MojoSlice,
+    /// `< 0` skips parameter-count checking; `>= 0` enforces exact positional parameter count.
+    pub expected_params: i64,
+}
+
+/// Result summary written by runtime `SqlVerifier::verify_catalog_and_queries`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SqlVerificationSummary {
+    pub migrations_applied: usize,
+    pub queries_verified: usize,
+    pub reversibility_verified: u8,
+    pub pad: [u8; 7],
+}
 
 /// Migration phase discriminants matching `effect_sql::MigrationPhase`.
 pub const SQL_PHASE_NONE: u8 = 0;
@@ -471,15 +591,26 @@ pub struct SqlConnectOptions {
     pub url_or_path: MojoSlice,
     pub sync_remote_url: MojoSlice,
     pub sync_auth_token: MojoSlice,
+    pub encryption_cipher: MojoSlice,
+    pub encryption_hexkey: MojoSlice,
+    pub sync_client_name: MojoSlice,
+    pub sync_long_poll_timeout_ms: u64,
     pub statement_cache_capacity: u32,
     pub busy_timeout_ms: u32,
+    pub experimental_features_mask: u32,
     pub foreign_keys: u8,
     pub create_if_missing: u8,
     pub read_only: u8,
     pub experimental_fts: u8,
     pub acknowledge_native_turso_memory: u8,
     pub in_memory: u8,
-    pub pad: [u8; 2],
+    /// Enable native Turso MVCC (`journal_mode = 'mvcc'`).
+    pub mvcc: u8,
+    /// Whether an empty local replica bootstraps from remote (`0` = false, non-zero = true).
+    pub sync_bootstrap_if_empty: u8,
+    /// Explicit logical MVCC pull protocol (`-1` = unset/native default, `0` = page-stream, `1` = logical MVCC).
+    pub sync_logical_mvcc_pull: i8,
+    pub pad: [u8; 3],
 }
 
 /// Typed positional SQL parameter passed across C ABI.
@@ -637,12 +768,14 @@ pub struct SqlOpOutcome {
     pub has_migration_version: u8,
     pub u64_val: u64,
     pub i64_val: i64,
+    pub f64_val: f64,
     pub handle: *mut c_void,
 }
 
-// SAFETY: `handle` in `SqlOpOutcome` represents unique ownership of a heap handle
-// (`SqlRowSet`, `SqlSessionHandle`, `SqlCursorHandle`) transferred once from the
-// Tokio worker task to the polling thread.
+// SAFETY: `handle` in `SqlOpOutcome` represents unique ownership of a regional handle
+// (`SqlRowSet`, `SqlBatchResultSet`, `SqlSessionHandle`, `SqlCursorHandle`, `SqlDownPlanHandle`,
+// `SqlVersionList`, `SqlRecoverySessionHandle`, `SqlVerificationSummary`) transferred once
+// from the Tokio worker task to the polling thread.
 #[allow(clippy::non_send_fields_in_send_ty)]
 unsafe impl Send for SqlOpOutcome {}
 
@@ -656,6 +789,7 @@ impl Default for SqlOpOutcome {
             has_migration_version: 0,
             u64_val: 0,
             i64_val: 0,
+            f64_val: 0.0,
             handle: core::ptr::null_mut(),
         }
     }
@@ -673,6 +807,7 @@ impl SqlOpOutcome {
             has_migration_version: 0,
             u64_val: 0,
             i64_val: 0,
+            f64_val: 0.0,
             handle: core::ptr::null_mut(),
         }
     }
@@ -692,6 +827,7 @@ impl SqlOpOutcome {
             has_migration_version: 0,
             u64_val: 0,
             i64_val: 0,
+            f64_val: 0.0,
             handle: core::ptr::null_mut(),
         }
     }
@@ -711,6 +847,7 @@ impl SqlOpOutcome {
             has_migration_version: has_ver,
             u64_val: 0,
             i64_val: ver,
+            f64_val: 0.0,
             handle: core::ptr::null_mut(),
         }
     }
@@ -734,10 +871,15 @@ const _: () = {
     assert!(align_of::<SqlMemoryReport>() == align_of::<usize>());
     assert!(offset_of!(SqlMemoryReport, meta) == 3 * ptr);
     assert!(offset_of!(SqlMemoryReport, cleanup) == 27 * ptr);
-    assert!(size_of::<SqlConnectOptions>() == 6 * ptr + 16);
-    assert!(align_of::<SqlConnectOptions>() == align_of::<usize>());
-    assert!(offset_of!(SqlConnectOptions, statement_cache_capacity) == 6 * ptr);
-    assert!(offset_of!(SqlConnectOptions, pad) == 6 * ptr + 14);
+    assert!(size_of::<SqlConnectOptions>() == 12 * ptr + 32);
+    assert!(align_of::<SqlConnectOptions>() == 8);
+    assert!(offset_of!(SqlConnectOptions, sync_long_poll_timeout_ms) == 12 * ptr);
+    assert!(offset_of!(SqlConnectOptions, statement_cache_capacity) == 12 * ptr + 8);
+    assert!(offset_of!(SqlConnectOptions, experimental_features_mask) == 12 * ptr + 16);
+    assert!(offset_of!(SqlConnectOptions, foreign_keys) == 12 * ptr + 20);
+    assert!(offset_of!(SqlConnectOptions, mvcc) == 12 * ptr + 26);
+    assert!(offset_of!(SqlConnectOptions, sync_logical_mvcc_pull) == 12 * ptr + 28);
+    assert!(offset_of!(SqlConnectOptions, pad) == 12 * ptr + 29);
     assert!(size_of::<SqlParam>() == 24 + 2 * ptr);
     assert!(align_of::<SqlParam>() == 8);
     assert!(offset_of!(SqlParam, i64_val) == 8);
@@ -763,9 +905,21 @@ const _: () = {
     assert!(offset_of!(SqlSyncStats, network_sent_bytes) == 40);
     assert!(offset_of!(SqlSyncStats, network_received_bytes) == 40 + ptr);
     assert!(offset_of!(SqlSyncStats, has_last_pull) == 40 + 2 * ptr);
-    assert!(size_of::<SqlOpOutcome>() == 24 + ptr);
+    assert!(size_of::<SqlOpOutcome>() == 32 + ptr);
     assert!(align_of::<SqlOpOutcome>() == 8);
     assert!(offset_of!(SqlOpOutcome, u64_val) == 8);
     assert!(offset_of!(SqlOpOutcome, i64_val) == 16);
-    assert!(offset_of!(SqlOpOutcome, handle) == 24);
+    assert!(offset_of!(SqlOpOutcome, f64_val) == 24);
+    assert!(offset_of!(SqlOpOutcome, handle) == 32);
+    assert!(size_of::<SqlCompletionRecord>() == 24);
+    assert!(align_of::<SqlCompletionRecord>() == 8);
+    assert!(offset_of!(SqlCompletionRecord, duration_nanos) == 8);
+    assert!(offset_of!(SqlCompletionRecord, result_count) == 16);
+    assert!(size_of::<SqlObserverCallbacks>() == 3 * ptr);
+    assert!(align_of::<SqlObserverCallbacks>() == align_of::<usize>());
+    assert!(size_of::<SqlVerificationQueryEntry>() == 4 * ptr + 8);
+    assert!(align_of::<SqlVerificationQueryEntry>() == 8);
+    assert!(offset_of!(SqlVerificationQueryEntry, expected_params) == 4 * ptr);
+    assert!(size_of::<SqlVerificationSummary>() == 2 * ptr + 8);
+    assert!(align_of::<SqlVerificationSummary>() == align_of::<usize>());
 };

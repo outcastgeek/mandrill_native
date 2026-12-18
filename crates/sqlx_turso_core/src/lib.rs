@@ -77,7 +77,7 @@ pub use prepared_rows::{
 pub use query_result::TursoQueryResult;
 pub use row::TursoRow;
 pub use statement::TursoStatement;
-pub use transaction::{TursoTransaction, TursoTransactionManager};
+pub use transaction::{TursoTransaction, TursoTransactionManager, TursoTransactionMode};
 pub use type_info::TursoTypeInfo;
 pub use value::{TursoValue, TursoValueRef};
 

@@ -148,6 +148,9 @@ pub mod error;
 pub use error::{CapabilityName, IdentityError};
 /// Private grants and operation-time revalidation of selected authorization policy.
 pub mod authority;
+pub use authority::{
+    build_principal_with_role_claims_and_revision, evaluate_actor_decision, evaluate_actor_policy,
+};
 /// Storage-fenced capability selection without implicit fallback services.
 pub mod capabilities;
 /// Inert Identity definitions and admitted invocation-scoped native compositions.
@@ -166,6 +169,7 @@ pub use demand::{
 };
 /// Typed native service composition and shared password-work admission.
 pub mod components;
+pub use components::BackendRoleClaimsSource;
 /// Scoped HTTP route groups over the selected Identity definition and workflows.
 pub mod endpoints;
 /// Selected application delivery, notification, job and personal-data services.

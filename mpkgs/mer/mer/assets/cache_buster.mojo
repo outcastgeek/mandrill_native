@@ -403,15 +403,16 @@ struct ManifestCacheBuster(
         return subpath.copy()
 
     def bust_with_vite[
-        LookupSymbol: StaticString = "effect_web_vite_asset_lookup"
+        STATIC_DIR: StaticString,
+        URL_PREFIX: StaticString = "/static/",
     ](
         self,
         subpath: String,
-        assets: EmbeddedViteAssets[LookupSymbol],
+        assets: EmbeddedViteAssets[STATIC_DIR, URL_PREFIX],
         etag_param: String = String(""),
     ) -> String:
         """Resolve `subpath` via manifest mappings first, then fall back to `.rodata`
-        `EmbeddedViteAssets[LookupSymbol]` lookup (optionally appending `?etag_param=<etag>`
+        `EmbeddedViteAssets[STATIC_DIR, URL_PREFIX]` lookup (optionally appending `?etag_param=<etag>`
         for non-immutable logical assets).
         """
         var path_part, tail = _split_query_or_fragment(subpath)
@@ -427,7 +428,7 @@ struct ManifestCacheBuster(
             var with_tail = _append_url_tail(candidate, tail)
             if asset.is_immutable or etag_param.byte_length() == 0:
                 return with_tail^
-            var etag_tok = _strip_etag_quotes(asset.etag())
+            var etag_tok = _strip_etag_quotes(asset.etag)
             if etag_tok.byte_length() > 0:
                 return QueryStringCacheBuster(etag_param, etag_tok).bust(
                     with_tail
@@ -437,25 +438,26 @@ struct ManifestCacheBuster(
 
 
 struct EmbeddedViteCacheBuster[
-    LookupSymbol: StaticString = "effect_web_vite_asset_lookup"
+    STATIC_DIR: StaticString,
+    URL_PREFIX: StaticString = "/static/",
 ](CacheBuster, Copyable, Movable, UnsafeAuditedCapture):
-    """`CacheBuster` backed directly by compile-time `.rodata` `EmbeddedViteAssets[LookupSymbol]`
+    """`CacheBuster` backed directly by compile-time `.rodata` `EmbeddedViteAssets[STATIC_DIR, URL_PREFIX]`
     and an optional `ManifestCacheBuster` table.
     """
 
-    var assets: EmbeddedViteAssets[Self.LookupSymbol]
+    var assets: EmbeddedViteAssets[Self.STATIC_DIR, Self.URL_PREFIX]
     var manifest: ManifestCacheBuster
     var etag_param: String
 
     @staticmethod
     @inline(.always)
     def audit_capture():
-        EmbeddedViteAssets[Self.LookupSymbol].audit_capture()
+        EmbeddedViteAssets[Self.STATIC_DIR, Self.URL_PREFIX].audit_capture()
         ManifestCacheBuster.audit_capture()
 
     def __init__(
         out self,
-        assets: EmbeddedViteAssets[Self.LookupSymbol],
+        assets: EmbeddedViteAssets[Self.STATIC_DIR, Self.URL_PREFIX],
         var manifest: ManifestCacheBuster = ManifestCacheBuster(),
         etag_param: String = String(""),
     ):
@@ -469,6 +471,6 @@ struct EmbeddedViteCacheBuster[
         self.etag_param = copy.etag_param.copy()
 
     def bust(self, subpath: String) -> String:
-        return self.manifest.bust_with_vite[Self.LookupSymbol](
+        return self.manifest.bust_with_vite[Self.STATIC_DIR, Self.URL_PREFIX](
             subpath, self.assets, self.etag_param
         )

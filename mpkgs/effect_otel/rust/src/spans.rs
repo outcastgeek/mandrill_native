@@ -58,6 +58,12 @@ fn lock_mutex<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 const RUN_WORK_FRAMES_PER_SPAN: usize = 20;
 /// Transient peak work frames per concurrent span startup, lifecycle op, or signal/log Effect.
 const RUN_WORK_FRAMES_PER_OP: usize = 32;
+/// Exact peak cleanup frames per concurrent uninterruptible lifecycle op (`PreparedOwnedProviders::start`
+/// / `close` inside `cleanup = true` protected context): `prepare_native` (`start` [1] +
+/// `InstrumentationReservation` [`entry`, `restore`, `invoke`, `tag`: 4] = 5 frames) +
+/// `dispatch_stored` (`action` [1] + `FutureReservation` [`pending`, `completion`: 2] +
+/// `Completion` [1] = 4 frames) = 9 frames.
+const RUN_CLEANUP_FRAMES_PER_OP: usize = 9;
 /// Exact `EffectConstruction` recipe frames held per live span (`gate_effect` + `Otel::span_in` +
 /// `with_span_with_storage` + `with_prepared_poll_instrumentation` + live hook + optional trace + `current_context`).
 const RECIPES_PER_SPAN: usize = 8;
@@ -499,10 +505,13 @@ fn span_table_counts(
         .checked_mul(RECIPES_PER_SPAN)
         .and_then(|v| v.checked_add(ops.checked_mul(RECIPES_PER_SIGNAL_OP)?))
         .ok_or(MemoryError::ArithmeticOverflow)?;
+    let cleanup_count = ops
+        .checked_mul(RUN_CLEANUP_FRAMES_PER_OP)
+        .ok_or(MemoryError::ArithmeticOverflow)?;
     Ok(SpanTableCounts {
         run_slots,
         work_count,
-        cleanup_count: ops,
+        cleanup_count,
         recipe_count,
     })
 }
@@ -1239,7 +1248,7 @@ mod tests {
     }
 
     /// Construct a minimal valid `COtelCapacity` with all explicit consumer fields.
-    const fn minimal_capacity() -> COtelCapacity {
+    fn minimal_capacity() -> COtelCapacity {
         COtelCapacity {
             spans: 2,
             name_bytes: 32,
@@ -1270,7 +1279,7 @@ mod tests {
             shutdown_panic_bytes: 64,
             shutdown_worker_stack_bytes: 1024 * 1024,
             parker_slots: 4,
-            run_frame_size: 2048,
+            run_frame_size: crate::demand::min_run_frame_bytes(),
             blocking_queue_capacity: 2,
             blocking_workers: 1,
             context_slots: 4,
@@ -1336,7 +1345,11 @@ mod tests {
             "parker.test",
             "parker-svc",
         );
-        assert!(handle.is_ok());
+        assert!(
+            handle.is_ok(),
+            "create_test_bridge failed with status={:?}",
+            handle.err()
+        );
         handle.ok()
     }
 
@@ -1525,7 +1538,7 @@ mod tests {
         let Ok(parker_slots) = NonZeroUsize::try_from(2usize) else {
             return;
         };
-        let Ok(run_frame_size) = NonZeroUsize::try_from(2048usize) else {
+        let Ok(run_frame_size) = NonZeroUsize::try_from(crate::demand::min_run_frame_bytes()) else {
             return;
         };
         let Ok(ctx_slots) = NonZeroUsize::try_from(2usize) else {
@@ -1569,7 +1582,7 @@ mod tests {
         let Ok(parker_slots) = NonZeroUsize::try_from(2usize) else {
             return;
         };
-        let Ok(run_frame_size) = NonZeroUsize::try_from(2048usize) else {
+        let Ok(run_frame_size) = NonZeroUsize::try_from(crate::demand::min_run_frame_bytes()) else {
             return;
         };
         let Some((memory, parkers, table, contexts)) =

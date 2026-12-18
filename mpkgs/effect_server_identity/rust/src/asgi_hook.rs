@@ -60,14 +60,14 @@ use effect_server_identity::native::identity::normalization::{
 };
 use effect_server_identity::native::identity::principal::UserClaimsPrincipalSource;
 use effect_server_identity::native::identity::store::{
-    BrowserContextStore, QueryableRoleStore, UserClaimStore, UserEmailStore, UserLockoutStore,
-    UserRoleStore,
+    BrowserContextStore, QueryableRoleStore, RoleClaimStore, RoleStore, UserClaimStore,
+    UserEmailStore, UserLockoutStore, UserRoleStore,
 };
 use effect_server_identity::policies::PrincipalSelection;
 use effect_server_identity::services::{
     AccountSnapshots, ConsentStore, DurableRequests, StoredSessions,
 };
-use effect_server_identity::{IdentityError, identity};
+use effect_server_identity::{BackendRoleClaimsSource, IdentityError, identity};
 use std::ffi::c_void;
 use std::num::{NonZeroU16, NonZeroUsize};
 use std::sync::Arc;
@@ -159,7 +159,7 @@ fn slice_to_utf8(m: mojo_effect_bridge::abi::MojoSlice) -> Result<String, Identi
         .map_err(|_| IdentityStatus::Invalid)
 }
 
-fn parse_abi_requirement(
+pub(crate) fn parse_abi_requirement(
     raw: &IdentityAuthRequirement,
 ) -> Result<ParsedAuthRequirement, IdentityStatus> {
     let primary = slice_to_utf8(raw.primary)?;
@@ -832,6 +832,74 @@ fn compile_route_requirements(
     Ok(compiled)
 }
 
+/// Compile one `ParsedAuthRequirement` into a validated `AuthorizationRequirement`.
+pub(crate) fn compile_parsed_requirement(
+    req: &ParsedAuthRequirement,
+) -> Result<AuthorizationRequirement, IdentityStatus> {
+    match req {
+        ParsedAuthRequirement::Authenticated => Ok(AuthorizationRequirement::Authenticated),
+        ParsedAuthRequirement::Role(role) => {
+            Ok(AuthorizationRequirement::Role(normalize_role_name(role)?))
+        }
+        ParsedAuthRequirement::Claim {
+            claim_type,
+            claim_value,
+        } => {
+            if claim_type.trim().is_empty() || claim_value.is_empty() {
+                return Err(IdentityStatus::Configuration);
+            }
+            Ok(AuthorizationRequirement::Claim {
+                claim_type: claim_type.clone(),
+                claim_value: claim_value.clone(),
+            })
+        }
+        ParsedAuthRequirement::ClaimType(claim_type) => {
+            if claim_type.trim().is_empty() {
+                return Err(IdentityStatus::Configuration);
+            }
+            Ok(AuthorizationRequirement::ClaimType(claim_type.clone()))
+        }
+        ParsedAuthRequirement::Permission {
+            claim_type,
+            permission,
+        } => {
+            if permission.trim().is_empty() || claim_type.trim().is_empty() {
+                return Err(IdentityStatus::Configuration);
+            }
+            Ok(AuthorizationRequirement::Permission {
+                claim_type: claim_type.clone(),
+                permission: permission.clone(),
+            })
+        }
+        ParsedAuthRequirement::RoutePermission { method, route } => {
+            if method.trim().is_empty() || route.trim().is_empty() {
+                return Err(IdentityStatus::Configuration);
+            }
+            Ok(AuthorizationRequirement::Permission {
+                claim_type: DEFAULT_PERMISSION_CLAIM_TYPE.to_owned(),
+                permission: route_permission_value(method, route),
+            })
+        }
+    }
+}
+
+/// Compile a non-empty slice of `ParsedAuthRequirement` into one conjunctive `RoleClaimAuthorizationPolicy`.
+pub(crate) fn compile_policy_from_requirements(
+    reqs: &[ParsedAuthRequirement],
+) -> Result<RoleClaimAuthorizationPolicy, IdentityStatus> {
+    if reqs.is_empty() {
+        return Err(IdentityStatus::Configuration);
+    }
+    let mut policy = RoleClaimAuthorizationPolicy::require_authenticated_user();
+    for req in reqs {
+        let compiled = compile_parsed_requirement(req)?;
+        if compiled != AuthorizationRequirement::Authenticated {
+            policy = policy.with_requirement(compiled);
+        }
+    }
+    Ok(policy)
+}
+
 /// Merge all active protective rules' requirements into ONE conjunctive untouched
 /// `RoleClaimAuthorizationPolicy`, executing at most one `authorization_stage` per request.
 fn merge_route_policy(
@@ -909,13 +977,16 @@ where
         + UserLockoutStore
         + UserClaimStore
         + UserRoleStore
+        + RoleStore
+        + RoleClaimStore
         + QueryableRoleStore,
 {
     let user = authority.revalidate(&actor).await?;
     let principal_policy = policies.principal_policy()?;
     let source = BackendPrincipalSource(authority.backend());
+    let role_source = BackendRoleClaimsSource::new(authority.backend());
     let principal = principal_policy
-        .create(&source, &user)
+        .create_with_roles(&source, &role_source, &user)
         .await
         .map_err(IdentityError::Native)?;
     let opts =
@@ -955,6 +1026,8 @@ where
         + UserLockoutStore
         + UserClaimStore
         + UserRoleStore
+        + RoleStore
+        + RoleClaimStore
         + QueryableRoleStore,
     Ac: AccountSnapshots + 'static,
     Se: StoredSessions + 'static,
@@ -1059,6 +1132,8 @@ where
         + UserLockoutStore
         + UserClaimStore
         + UserRoleStore
+        + RoleStore
+        + RoleClaimStore
         + QueryableRoleStore,
     Ac: AccountSnapshots + 'static,
     Se: StoredSessions + 'static,

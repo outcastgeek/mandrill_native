@@ -293,10 +293,10 @@ struct PreparedJsonWriterPool(Movable):
             raise SchemaIssue.backing(error)
         # SAFETY: owner^ and scratch^ remain explicitly retained through traversal.
         var writer = _Writer(
-            Pointer[_Document, MutUntrackedOrigin](
+            Pointer[_Document, MutUnsafeUntrackedOrigin](
                 unsafe_from_address=Int(Pointer(to=owner.value().value()))
             ),
-            Pointer[_WriteFrame, MutUntrackedOrigin](
+            Pointer[_WriteFrame, MutUnsafeUntrackedOrigin](
                 unsafe_from_address=scratch.address()
             ),
             self._depth,
@@ -339,10 +339,10 @@ def write_json[
     except error:
         raise SchemaIssue.backing(error)
     var writer = _Writer(
-        Pointer[_Document, MutUntrackedOrigin](
+        Pointer[_Document, MutUnsafeUntrackedOrigin](
             unsafe_from_address=Int(Pointer(to=owner.value().value()))
         ),
-        Pointer[_WriteFrame, MutUntrackedOrigin](
+        Pointer[_WriteFrame, MutUnsafeUntrackedOrigin](
             unsafe_from_address=align_of[_WriteFrame]()
         ),
         0,
@@ -443,8 +443,8 @@ def write_string[
 
 @fieldwise_init
 struct _Writer(Movable):
-    var _unsafe_document: Pointer[_Document, MutUntrackedOrigin]
-    var _unsafe_frames: Pointer[_WriteFrame, MutUntrackedOrigin]
+    var _unsafe_document: Pointer[_Document, MutUnsafeUntrackedOrigin]
+    var _unsafe_frames: Pointer[_WriteFrame, MutUnsafeUntrackedOrigin]
     var _capacity: Int
     var _start: Int
     var _growing: Optional[PreparedMemory]
@@ -477,7 +477,7 @@ struct _Writer(Movable):
                     )
                 else:
                     raise error^
-            var target = Pointer[_WriteFrame, MutUntrackedOrigin](
+            var target = Pointer[_WriteFrame, MutUnsafeUntrackedOrigin](
                 unsafe_from_address=replacement.address()
             )
             # SAFETY: scalar initialized frames are copied before the previous

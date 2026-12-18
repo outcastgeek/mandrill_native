@@ -14,7 +14,7 @@ struct OwnedValidation[A: Movable & Deinitable, R: HasMemory](
 ):
     var owner: SharedErasedLease
     var invoke: def(
-        Pointer[UInt8, MutUntrackedOrigin],
+        Pointer[UInt8, MutUnsafeUntrackedOrigin],
         var Self.A,
         var Optional[ParseContext],
     ) thin -> Effect[Self.A, SchemaIssue, Self.R]
@@ -43,7 +43,7 @@ struct OwnedValidation[A: Movable & Deinitable, R: HasMemory](
             Self.A, SchemaIssue, Self.R
         ]
     ](
-        pointer: Pointer[UInt8, MutUntrackedOrigin],
+        pointer: Pointer[UInt8, MutUnsafeUntrackedOrigin],
         var value: Self.A,
         var context: Optional[ParseContext],
     ) -> Effect[Self.A, SchemaIssue, Self.R]:
@@ -63,7 +63,7 @@ struct OwnedValidation[A: Movable & Deinitable, R: HasMemory](
     def _simple[
         F: def(var Self.A) -> Effect[Self.A, SchemaIssue, Self.R]
     ](
-        pointer: Pointer[UInt8, MutUntrackedOrigin],
+        pointer: Pointer[UInt8, MutUnsafeUntrackedOrigin],
         var value: Self.A,
         var context: Optional[ParseContext],
     ) -> Effect[Self.A, SchemaIssue, Self.R]:
@@ -84,7 +84,7 @@ struct OwnedWriter[A: Movable & Deinitable, R: HasMemory](
 ):
     var owner: SharedErasedLease
     var invoke: def(
-        Pointer[UInt8, MutUntrackedOrigin], var Self.A, var JsonWriter
+        Pointer[UInt8, MutUnsafeUntrackedOrigin], var Self.A, var JsonWriter
     ) thin -> Effect[JsonWriter, SchemaIssue, Self.R]
 
     @staticmethod
@@ -111,7 +111,7 @@ struct OwnedWriter[A: Movable & Deinitable, R: HasMemory](
             JsonWriter, SchemaIssue, Self.R
         ]
     ](
-        pointer: Pointer[UInt8, MutUntrackedOrigin],
+        pointer: Pointer[UInt8, MutUnsafeUntrackedOrigin],
         var value: Self.A,
         var writer: JsonWriter,
     ) -> Effect[JsonWriter, SchemaIssue, Self.R]:
@@ -130,7 +130,7 @@ struct OwnedWriter[A: Movable & Deinitable, R: HasMemory](
 struct BorrowedDefault[A: Movable & Deinitable](Movable, UnsafeAuditedCapture):
     var owner: SharedErasedLease
     var invoke: def(
-        Pointer[UInt8, MutUntrackedOrigin], Self.A, mut Optional[ParseContext]
+        Pointer[UInt8, MutUnsafeUntrackedOrigin], Self.A, mut Optional[ParseContext]
     ) thin raises SchemaIssue -> None
 
     @staticmethod
@@ -154,7 +154,7 @@ struct BorrowedDefault[A: Movable & Deinitable](Movable, UnsafeAuditedCapture):
     def _invoke[
         C: ContextualCodec
     ](
-        pointer: Pointer[UInt8, MutUntrackedOrigin],
+        pointer: Pointer[UInt8, MutUnsafeUntrackedOrigin],
         value: Self.A,
         mut context: Optional[ParseContext],
     ) raises SchemaIssue where (C.A == Self.A):

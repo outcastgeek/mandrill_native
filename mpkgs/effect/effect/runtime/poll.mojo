@@ -39,10 +39,10 @@ struct _CancellationLink(Movable):
 @inline(.always)
 def _cancellation_link(
     lease: SharedErasedLease,
-) -> Pointer[_CancellationLink, MutUntrackedOrigin]:
+) -> Pointer[_CancellationLink, MutUnsafeUntrackedOrigin]:
     # RunContext only stores links initialized as _CancellationLink. The
     # caller retains the owning chain throughout access.
-    return Pointer[_CancellationLink, MutUntrackedOrigin](
+    return Pointer[_CancellationLink, MutUnsafeUntrackedOrigin](
         unsafe_from_address=Int(lease._unsafe_data())
     )
 
@@ -118,7 +118,7 @@ struct RunContext(Movable):
     var _work_frames: Optional[PreparedMemory]
     var _cleanup_frames: Optional[PreparedMemory]
     var _unsafe_step_frames: Optional[
-        Pointer[_PreparedStepFrames, MutUntrackedOrigin]
+        Pointer[_PreparedStepFrames, MutUnsafeUntrackedOrigin]
     ]
     # Borrowed only during an interpreter poll. Captured/native contexts start
     # with 0 (unset); the graph owning their next poll installs the address of
@@ -160,7 +160,7 @@ struct RunContext(Movable):
         """
         if self._unsafe_continuation_frontier == 0:
             raise MemoryError(MemoryError.UnsupportedRunContract)
-        Pointer[Optional[ErasedLease], MutUntrackedOrigin](
+        Pointer[Optional[ErasedLease], MutUnsafeUntrackedOrigin](
             unsafe_from_address=self._unsafe_continuation_frontier
         )[] = (acknowledgment^)
 
@@ -168,7 +168,7 @@ struct RunContext(Movable):
     def _acknowledge_continuation(mut self):
         self._native_suspension = True
         if self._unsafe_continuation_frontier != 0:
-            Pointer[Optional[ErasedLease], MutUntrackedOrigin](
+            Pointer[Optional[ErasedLease], MutUnsafeUntrackedOrigin](
                 unsafe_from_address=self._unsafe_continuation_frontier
             )[] = None
 
@@ -465,19 +465,19 @@ struct RunContext(Movable):
 struct _ContinuationBorrow(Movable):
     """Reborrow one invocation's frontier during a synchronous child poll."""
 
-    var _context: Pointer[RunContext, MutUntrackedOrigin]
+    var _context: Pointer[RunContext, MutUnsafeUntrackedOrigin]
     var _previous: Int
-    var _parent: Pointer[RunContext, MutUntrackedOrigin]
+    var _parent: Pointer[RunContext, MutUnsafeUntrackedOrigin]
     var _previous_suspension: Bool
 
     def __init__(out self, mut child: RunContext, mut parent: RunContext):
         # Confined to the child poll's lexical call. Never retain this guard
         # in a task, callback, context snapshot or operation state.
-        self._context = Pointer[RunContext, MutUntrackedOrigin](
+        self._context = Pointer[RunContext, MutUnsafeUntrackedOrigin](
             unsafe_from_address=Int(Pointer(to=child))
         )
         self._previous = child._unsafe_continuation_frontier
-        self._parent = Pointer[RunContext, MutUntrackedOrigin](
+        self._parent = Pointer[RunContext, MutUnsafeUntrackedOrigin](
             unsafe_from_address=Int(Pointer(to=parent))
         )
         self._previous_suspension = child._native_suspension

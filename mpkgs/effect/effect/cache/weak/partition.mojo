@@ -45,7 +45,7 @@ struct CachePartition(Equatable, Movable, UnsafeAuditedCapture):
         var owner = memory.reserve[BufferLease]()
         var bytes = memory.allocate_bytes(len(source), alignment=1)
         if len(source) > 0:
-            var dest = Pointer[UInt8, MutUntrackedOrigin](
+            var dest = Pointer[UInt8, MutUnsafeUntrackedOrigin](
                 unsafe_from_address=bytes.address()
             )
             unsafe_memcpy(dest=dest, src=source.unsafe_ptr(), count=len(source))

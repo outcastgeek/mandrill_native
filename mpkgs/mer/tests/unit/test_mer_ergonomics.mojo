@@ -1,9 +1,11 @@
-"""Phase E5 positive unit & runtime tests for `@mpkgs/mer` ergonomics, `comptime` callable
-binding, auto-dispatch pipeline, `ProbedRustFloors`, unified feature-gated `ServerLimits`,
-6-bridge demand-to-budget resolution, and `make_server` strict validation.
+"""Phase E5 + Addendum 5 positive unit & runtime tests for `@mpkgs/mer` ergonomics,
+`comptime` callable binding, auto-dispatch pipeline, live `comptime_query_*_demand` /
+`comptime_assert_exact_asgi_demand`, unified feature-gated `ServerLimits`, 6-bridge
+demand-to-budget resolution, Pyramid permissions / explicit tweens / `mer_retry` + `mer_tm`,
+Turso MVCC `SqlLimits`, Pyramid/Alembic `parse_mer_cli_args`, and `make_server` validation.
 
-Links against the deduplicated 6-crate Rust staticlib bundle and real `.a`-probed
-`mer_rust_floors.ProbedRustFloors`, verifying zero silent clamps and 0 leaked bytes.
+Links against the deduplicated 6-crate Rust staticlib bundle and live `--interpreter-libs`
+`comptime` demand queries, verifying zero silent clamps and 0 leaked bytes.
 """
 
 from std.collections import Array
@@ -24,18 +26,46 @@ from effect.schema.issue import SchemaIssue
 from effect.schema.owned_writer import JsonWriter
 from asgi import (
     ASGI_PENDING,
+    ASGI_PROTOCOL_HTTP1,
+    ASGI_TOKIO_MIN_WORKER_THREADS,
+    AsgiHostCapacities,
     AsgiScope,
+    AsgiTokioConfig,
     AsgiTokioRuntime,
     CAsgiQuickReply,
     TokioSleepingClock,
+    comptime_query_asgi_demand,
     query_rust_demand,
 )
 from effect_html import HtmlNode, HtmlSink, cls, inert_html
-from effect_tracing import TRACING_SPAN_LEVEL_INFO
+from effect_otel import (
+    OTEL_MIN_CONTROL_FRAMES,
+    OtelCapacity,
+    comptime_query_otel_demand,
+)
+from effect_server_identity import (
+    IDENTITY_SCOPE_HEADER_BYTES,
+    IdentityCapacity,
+    comptime_query_identity_demand,
+)
+from effect_server_web import WebCapacities, comptime_query_web_demand
+from effect_sql import (
+    RecoveryDecision,
+    SqlCapacities,
+    SqlTransactionMode,
+    comptime_query_sql_demand,
+)
+from effect_tracing import (
+    TRACING_MIN_CONTROL_FRAMES,
+    TRACING_SPAN_LEVEL_INFO,
+    TracingCapacity,
+    comptime_query_tracing_demand,
+)
 from mer import (
     ACLHelper,
     ANY,
     AclProvider,
+    AllowAllSecurityPolicy,
     BeforeRenderEvent,
     CONNECT,
     CacheLimits,
@@ -46,6 +76,7 @@ from mer import (
     Everyone,
     GET,
     HEAD,
+    HTTP1_MIN_READ_BUFFER_BYTES,
     IdentityLimits,
     KB,
     Locatable,
@@ -53,14 +84,19 @@ from mer import (
     MER_BODY_BYTES,
     MER_BODY_TEXT,
     MER_EXT_NONE,
+    MER_EXT_SQL,
+    MER_RETRY_TWEEN_NAME,
+    MER_TM_TWEEN_NAME,
     MerAclAce,
     MerAppInitContext,
+    MerAuthHeaders,
     MerBudgetError,
+    MerCliCommand,
     MerEffectCallableRootFactory,
     MerEnv,
+    MerEnvHandler,
     MerError,
     MerFormParams,
-    MerHandler,
     MerIdentity,
     MerJsonWritable,
     MerPermissionResult,
@@ -69,17 +105,21 @@ from mer import (
     MerRequest,
     MerResolvedPlan,
     MerResponse,
+    MerRetryPolicy,
     MerSecurityPolicy,
     MerSegments,
     MerServices,
     MerSyncCallableRootFactory,
     MerTeardownReport,
+    MerTmPolicy,
     Method,
+    NO_PERMISSION_REQUIRED,
     OPTIONS,
     OtelLimits,
     PATCH,
     POST,
     PUT,
+    RFC9113_HTTP2_HEADER_TABLE_BYTES,
     RenderedSyncView,
     Request,
     Response,
@@ -96,22 +136,31 @@ from mer import (
     build_configured_subscribers,
     carve_mer_segments,
     check_mer_zero_leaks,
+    comptime_assert_exact_asgi_demand,
+    comptime_assert_exact_identity_demand,
+    comptime_assert_exact_sql_demand,
     dispatch_configured_pipeline,
+    env_effect_construction,
+    env_fail,
+    env_succeed,
     has_configured_subscribers,
     make_server,
     mer_identity,
     mer_on_memory_error,
     mer_otel,
     mer_output_cache,
+    mer_retry,
     mer_sql,
+    mer_tm,
     mer_tracing,
     mer_web_security,
+    parse_mer_cli_args,
     required_root_bytes,
     server_limits,
     traverse_sync,
+    wrap_request_lifecycle_ensuring,
 )
 from mer.config import ext_active_segment_count
-from mer.config._native_floors import _NativeFloors
 from mer.http import (
     MER_CT_APPLICATION_JSON,
     MER_CT_TEXT_HTML,
@@ -149,7 +198,7 @@ def _header_eq(resp: MerResponse, name: StaticString, expected: String) -> Bool:
     return False
 
 
-def _accepts_core_mer_request(req: MerRequest[CoreEnv]) -> String:
+def _accepts_core_mer_request(req: MerRequest) -> String:
     return req.path()
 
 
@@ -173,7 +222,7 @@ def _erg_effect_view(
     var resp = Response(
         String("effect-ok:") + req.matchdict_or("id", String("0"))
     )
-    return req.succeed[Response, NoneType](resp^)
+    return req.succeed[Response, NoneType, CoreEnv](resp^)
 
 
 def _erg_hello_dir_view(req: Request) -> Response:
@@ -184,7 +233,7 @@ def _erg_hello_dir_view(req: Request) -> Response:
 def _erg_forbidden_trigger_view(
     mut req: Request,
 ) -> Effect[Response, MerError[NoneType], CoreEnv]:
-    return req.fail[Response, NoneType](
+    return req.fail[Response, NoneType, CoreEnv](
         MerError[NoneType].forbidden(String("restricted resource"))
     )
 
@@ -204,19 +253,19 @@ def _erg_stamp_auto_tween(
 
 
 def _erg_auto_tween(
-    mut req: Request,
-    next: MerHandler[NoneType, CoreEnv],
+    mut env: CoreEnv,
+    next: MerEnvHandler[NoneType, CoreEnv],
 ) -> Effect[Response, MerError[NoneType], CoreEnv]:
-    var eff = next(req)
+    var eff = next(env)
     try:
-        var c = req.effect_construction[NoneType]()
+        var c = env_effect_construction[NoneType, CoreEnv](env)
         return eff^.map_with_storage[
             NoneType, MerResponse, _erg_stamp_auto_tween
         ](c, NoneType())
     except mem_err:
         _ = eff^
-        return req.fail[MerResponse, NoneType](
-            MerError[NoneType].from_memory(mem_err)
+        return env_fail[MerResponse, NoneType, CoreEnv](
+            env, MerError[NoneType].from_memory(mem_err)
         )
 
 
@@ -300,7 +349,7 @@ comptime _ERG_APP_CFG = (
     .add_view[_erg_hello_dir_view, route="hello_dir"]()
     .add_view[_erg_forbidden_trigger_view, route="secret"]()
     .add_view[
-        RenderedSyncView[CoreEnv, String, _ErgBannerRenderer, _erg_banner_view],
+        RenderedSyncView[String, _ErgBannerRenderer, _erg_banner_view],
         route="banner",
         renderer="erg_banner",
     ]()
@@ -332,7 +381,7 @@ def _dispatch_erg_request(
     path: String,
     query_string: String = String(""),
 ) raises -> MerResponse:
-    var req: Request = DummyRequest[CoreEnv](
+    var req: Request = DummyRequest(
         method,
         path,
         drv_mem,
@@ -343,11 +392,16 @@ def _dispatch_erg_request(
     req.max_problem_bytes = 4096
     var cancel = RunCancellation.prepare(drv_mem)
     var env = CoreEnv(shared_svcs.try_clone(), cancel^, None)
+    var prev = env.attach_request(req^)
+    _ = prev^
     var eff = dispatch_configured_pipeline[
         type_of(_ERG_APP_CFG), NoneType, CoreEnv
-    ](req)
-    var exit = run_test_effect_exit(eff^, env^)
-    _ = req^
+    ](env)
+    var c = env_effect_construction[NoneType, CoreEnv](env)
+    var wrapped = wrap_request_lifecycle_ensuring[
+        MerResponse, NoneType, CoreEnv
+    ](c, eff^)
+    var exit = run_test_effect_exit(wrapped^, env^)
     return expect_exit_ok(exit^)
 
 
@@ -428,7 +482,7 @@ def _run_erg_pipeline_checks(
     assert_true(_header_eq(r_banner, "x-auto-tween", String("ok")))
     _ = r_banner^
 
-    var subs = build_configured_subscribers[type_of(_ERG_APP_CFG), CoreEnv]()
+    var subs = build_configured_subscribers[type_of(_ERG_APP_CFG)]()
     var ev = BeforeRenderEvent(renderer_name=String("string"))
     subs.notify_before_render(ev)
     assert_equal(
@@ -570,8 +624,8 @@ def test_response_and_request_ergonomics() raises:
     assert_equal(dyn_resp.body_text, "Dynamic")
     _ = dyn_resp^
 
-    # Bare `Request` equals `MerRequest[CoreEnv]`.
-    comptime assert Request == MerRequest[CoreEnv]
+    # Bare `Request` equals unparameterized `MerRequest`.
+    comptime assert Request == MerRequest
 
     # `req.matchdict_or("name", String("world"))` absent, empty, and present + 0 leaks.
     var mem = MerDummyMemory(
@@ -580,7 +634,7 @@ def test_response_and_request_ergonomics() raises:
         payload_slots=16,
         payload_slot_bytes=4096,
     )
-    var req: Request = DummyRequest[CoreEnv](
+    var req: Request = DummyRequest(
         String("GET"),
         String("/greet"),
         mem.control_memory(),
@@ -620,28 +674,251 @@ def test_configurator_callable_binding_and_auto_dispatch() raises:
 
 
 # ---------------------------------------------------------------------------
-# 4. `ProbedRustFloors`, Unified `ServerLimits`, 6-Bridge Demand & `make_server`
+# 4. Live `comptime_query_*_demand`, `comptime_assert_exact_asgi_demand`,
+#    Unified `ServerLimits`, 6-Bridge Demand & `make_server`
 # ---------------------------------------------------------------------------
 
 
-def test_probed_rust_floors_invariants() raises:
-    comptime assert _NativeFloors.HAS_PROBED_FLOORS == True
-    assert_true(_NativeFloors.HAS_PROBED_FLOORS)
+def _test_comptime_base_tokio() -> AsgiTokioConfig:
+    return AsgiTokioConfig(
+        worker_threads=ASGI_TOKIO_MIN_WORKER_THREADS,
+        max_blocking_threads=ASGI_TOKIO_MIN_WORKER_THREADS,
+        task_admission_limit=UInt32(4),
+        blocking_admission_limit=ASGI_TOKIO_MIN_WORKER_THREADS,
+        prepared_timers=UInt32(0),
+        install_os_signal_cancel=False,
+        diag_entries=UInt32(0),
+        diag_messages=UInt32(0),
+        diag_bytes_per_message=UInt32(0),
+        diag_snapshots=UInt32(0),
+    )
 
-    assert_true(_NativeFloors.MIN_SERVER_BASE_BYTES > 0)
-    assert_true(_NativeFloors.MIN_SERVER_WS_DELTA_BYTES > 0)
-    assert_true(_NativeFloors.MIN_TRACING_BASE_BYTES > 0)
-    assert_true(_NativeFloors.MIN_OTEL_BASE_BYTES > 0)
-    assert_true(_NativeFloors.MIN_SQL_BASE_BYTES > 0)
-    assert_true(_NativeFloors.MIN_IDENTITY_BASE_BYTES > 0)
-    assert_true(_NativeFloors.MIN_WEB_BASE_BYTES > 0)
 
-    assert_true(_is_pow2_positive(_NativeFloors.REQUIRED_SERVER_ALIGN))
-    assert_true(_is_pow2_positive(_NativeFloors.REQUIRED_TRACING_ALIGN))
-    assert_true(_is_pow2_positive(_NativeFloors.REQUIRED_OTEL_ALIGN))
-    assert_true(_is_pow2_positive(_NativeFloors.REQUIRED_SQL_ALIGN))
-    assert_true(_is_pow2_positive(_NativeFloors.REQUIRED_IDENTITY_ALIGN))
-    assert_true(_is_pow2_positive(_NativeFloors.REQUIRED_WEB_ALIGN))
+def _test_comptime_base_host[has_ws: Bool]() -> AsgiHostCapacities:
+    comptime ws_conns = UInt32(1) if has_ws else UInt32(0)
+    comptime ws_bytes = UInt32(1024) if has_ws else UInt32(0)
+    comptime ws_max_write = UInt32(2048) if has_ws else UInt32(0)
+    return AsgiHostCapacities(
+        max_connections=UInt32(1),
+        max_concurrent_requests=UInt32(1),
+        max_queued_requests=UInt32(0),
+        queue_wait_ms=UInt32(0),
+        body_frames_per_request=UInt32(1),
+        max_body_chunk_bytes=UInt32(HTTP1_MIN_READ_BUFFER_BYTES),
+        native_byte_buffers=UInt32(0),
+        native_bytes_per_buffer=UInt32(0),
+        max_response_header_fields=UInt32(1),
+        max_response_header_bytes=UInt32(RFC9113_HTTP2_HEADER_TABLE_BYTES),
+        max_ws_connections=ws_conns,
+        ws_max_message_bytes=ws_bytes,
+        ws_read_buffer_bytes=ws_bytes,
+        ws_write_buffer_bytes=ws_bytes,
+        ws_max_write_buffer_bytes=ws_max_write,
+        ws_max_frame_bytes=ws_bytes,
+        max_scope_extensions=UInt32(1),
+        drain_timeout_ms=UInt32(1000),
+        http1_header_timeout_ms=UInt32(0),
+        idle_timeout_ms=UInt32(0),
+        protocols=ASGI_PROTOCOL_HTTP1,
+        enable_websockets=has_ws,
+        enable_lifespan=True,
+    )
+
+
+def _test_comptime_base_tracing() -> TracingCapacity:
+    return TracingCapacity(
+        spans=1,
+        name_bytes=1,
+        annotations=0,
+        annotation_bytes=0,
+        controls_frames=TRACING_MIN_CONTROL_FRAMES,
+        diagnostic_entries=1,
+        diagnostic_message_bytes=1,
+        diagnostic_snapshots=1,
+        span_level=TRACING_SPAN_LEVEL_INFO,
+    )
+
+
+def _test_comptime_base_otel() -> OtelCapacity:
+    return OtelCapacity(
+        spans=1,
+        name_bytes=1,
+        annotations=0,
+        annotation_bytes=0,
+        signal_records=1,
+        signal_record_bytes=1,
+        event_name_bytes=1,
+        signal_attributes=1,
+        signal_links=0,
+        metric_descriptors=1,
+        metric_series_per_descriptor=1,
+        metric_drafts=1,
+        metric_labels_per_series=1,
+        metric_label_bytes_per_series=1,
+        propagation_carriers=1,
+        propagation_fields=1,
+        propagation_values=1,
+        propagation_bytes=1,
+        export_batches=1,
+        export_bytes_per_batch=1,
+        controls_frames=OTEL_MIN_CONTROL_FRAMES,
+        diagnostic_entries=1,
+        diagnostic_message_bytes=1,
+        diagnostic_snapshots=1,
+        lifecycle_additional_observers=0,
+        shutdown_workers=1,
+        shutdown_panic_bytes=1,
+        shutdown_worker_stack_bytes=64 * 1024,
+        parker_slots=1,
+        run_frame_size=RFC9113_HTTP2_HEADER_TABLE_BYTES,
+        blocking_queue_capacity=1,
+        blocking_workers=1,
+        context_slots=1,
+    )
+
+
+def _test_comptime_base_sql() -> SqlCapacities:
+    return SqlCapacities(
+        max_connections=UInt32(1),
+        sessions=UInt32(1),
+        frames_per_session=UInt32(1),
+        row_lanes=UInt32(1),
+        rows_per_lane=UInt32(1),
+        max_columns_per_row=UInt32(1),
+        bytes_per_row=UInt32(1),
+        column_name_bytes=UInt32(1),
+        column_type_bytes=UInt32(1),
+        prepared_statements=UInt32(1),
+        statement_sql_bytes=UInt32(1),
+        statement_bindings=UInt32(1),
+        statement_binding_bytes=UInt32(1),
+        prepared_batches=UInt32(1),
+        statements_per_batch=UInt32(1),
+        result_outputs=UInt32(1),
+        rows_per_output=UInt32(1),
+        cleanup_buffers=UInt32(1),
+        cleanup_retained_entries=UInt32(0),
+        panic_slots=UInt32(0),
+        panic_bytes_per_message=UInt32(0),
+        recipe_frames=UInt32(2),
+    )
+
+
+def _test_comptime_base_identity() -> IdentityCapacity:
+    return IdentityCapacity(
+        workflow_admission=UInt32(1),
+        password_workers=UInt32(1),
+        password_managers=UInt32(1),
+        max_blocking_threads=UInt32(1),
+        invocations=UInt32(1),
+        security_records_per_invocation=UInt32(1),
+        security_record_bytes=UInt32(IDENTITY_SCOPE_HEADER_BYTES),
+        record_operations=UInt32(1),
+        record_bytes=UInt32(IDENTITY_SCOPE_HEADER_BYTES),
+        challenge_capacity=UInt32(1),
+        scope_payload_bytes=UInt32(IDENTITY_SCOPE_HEADER_BYTES),
+        result_text_bytes=UInt32(IDENTITY_SCOPE_HEADER_BYTES),
+        grants_per_admitted_lane=UInt32(1),
+    )
+
+
+def _test_comptime_base_web() -> WebCapacities:
+    return WebCapacities(
+        method_override_form_bytes=UInt32(0),
+        method_override_form_fields=UInt32(0),
+        prometheus_max_scrapes=UInt32(0),
+        prometheus_output_bytes=UInt32(0),
+        prometheus_collector_capacity=UInt32(0),
+        prometheus_metric_name_bytes=UInt32(0),
+        prometheus_body_frames=UInt32(0),
+        prometheus_body_chunk_bytes=UInt32(0),
+        prometheus_host_drain_timeout_ms=UInt32(0),
+        prometheus_panic_message_bytes=UInt32(0),
+        max_csp_header_bytes=UInt32(0),
+        max_concurrent_requests=UInt32(1),
+        diagnostics_concurrency=UInt32(0),
+        sql_probe_concurrency=UInt32(0),
+        prometheus_enabled=False,
+        auth_max_in_flight=UInt32(0),
+        auth_queue_limit=UInt32(0),
+    )
+
+
+def test_live_comptime_demand_queries_and_exact_asgi_assert() raises:
+    comptime asgi_base = comptime_query_asgi_demand[
+        _test_comptime_base_tokio(), _test_comptime_base_host[False]()
+    ]()
+    comptime asgi_ws = comptime_query_asgi_demand[
+        _test_comptime_base_tokio(), _test_comptime_base_host[True]()
+    ]()
+    comptime tracing_base = comptime_query_tracing_demand[
+        _test_comptime_base_tracing()
+    ]()
+    comptime otel_base = comptime_query_otel_demand[
+        _test_comptime_base_otel()
+    ]()
+    comptime sql_base = comptime_query_sql_demand[_test_comptime_base_sql()]()
+    comptime identity_base = comptime_query_identity_demand[
+        _test_comptime_base_identity()
+    ]()
+    comptime web_base = comptime_query_web_demand[_test_comptime_base_web()]()
+
+    # Exact comptime assertions over live `--interpreter-libs` Rust demand queries.
+    comptime_assert_exact_asgi_demand[
+        _test_comptime_base_tokio(),
+        _test_comptime_base_host[False](),
+        asgi_base.min_total_bytes,
+    ]()
+    comptime_assert_exact_asgi_demand[
+        _test_comptime_base_tokio(),
+        _test_comptime_base_host[True](),
+        asgi_ws.min_total_bytes,
+    ]()
+    comptime_assert_exact_sql_demand[
+        _test_comptime_base_sql(), sql_base.min_total_bytes
+    ]()
+    comptime_assert_exact_identity_demand[
+        _test_comptime_base_identity(), identity_base.min_total_bytes
+    ]()
+
+    assert_true(asgi_base.min_total_bytes > 0)
+    assert_true(asgi_ws.min_total_bytes > asgi_base.min_total_bytes)
+    assert_true(tracing_base.min_total_bytes > 0)
+    assert_true(otel_base.min_total_bytes > 0)
+    assert_true(sql_base.min_total_bytes > 0)
+    assert_true(identity_base.min_total_bytes > 0)
+    assert_true(web_base.min_total_bytes > 0)
+
+    assert_true(_is_pow2_positive(asgi_base.required_align))
+    assert_true(_is_pow2_positive(tracing_base.required_alignment))
+    assert_true(_is_pow2_positive(otel_base.required_alignment))
+    assert_true(_is_pow2_positive(sql_base.required_align))
+    assert_true(_is_pow2_positive(identity_base.required_align))
+    assert_true(_is_pow2_positive(web_base.required_alignment))
+
+    # Runtime `query_rust_demand` MUST match live `comptime_query_asgi_demand` identically.
+    var rt_demand = query_rust_demand(
+        _test_comptime_base_tokio(), _test_comptime_base_host[False]()
+    )
+    assert_equal(rt_demand.min_total_bytes, asgi_base.min_total_bytes)
+    assert_equal(rt_demand.required_alignment, asgi_base.required_align)
+
+    # Confirm 0 leaked bytes on carve + runtime prepare/teardown using minimal limits.
+    var limits = _MINIMAL_CFG.limits[
+        memory=104 * MB,
+        server_pct=80,
+        app_pct=20,
+    ](
+        max_concurrency=4,
+        max_response_headers=16,
+        drain_timeout_ms=1000,
+    )
+    var plan = limits.resolve_plan()
+    var segs, sealed = carve_mer_segments[MER_EXT_NONE](plan.segment_plan)
+    _prepare_and_teardown_asgi_runtime(segs, plan)
+    assert_equal(check_mer_zero_leaks[MER_EXT_NONE](segs), 0)
+    _ = segs^
+    _ = sealed^
 
 
 def test_server_limits_coarse_app_pct_and_zero_leak_runtime() raises:
@@ -844,9 +1121,14 @@ def test_make_server_strict_validation() raises:
         max_response_headers=16,
         drain_timeout_ms=1000,
     )
-    var ok_srv = make_server("127.0.0.1", 0, ok_app^, ok_limits^)
+    var ok_srv = make_server("127.0.0.1", 0, ok_app^, ok_limits^).with_identity_auth_modes(
+        cookie_auth=True, bearer_auth=False, edge_authz=True
+    )
     assert_equal(ok_srv.bind_address, "127.0.0.1:0")
     assert_equal(ok_srv.plan.max_response_headers, 16)
+    assert_true(ok_srv._identity_enable_cookie_auth)
+    assert_false(ok_srv._identity_enable_bearer_auth)
+    assert_true(ok_srv._identity_edge_authz)
     _ = ok_srv^
 
     # 2. Empty host rejected strictly (zero silent clamps).
@@ -979,7 +1261,7 @@ def _f0_effect_html_view(
     mut req: Request,
 ) -> Effect[_F0GreetingNode, MerError[NoneType], CoreEnv]:
     req.response.set_header(String("X-Html-Mode"), String("effect"))
-    return req.succeed[_F0GreetingNode, NoneType](
+    return req.succeed[_F0GreetingNode, NoneType, CoreEnv](
         _F0GreetingNode(
             String("Async & Safe"),
             req.matchdict_or("slug", String("home")),
@@ -1007,7 +1289,7 @@ def _f0_effect_json_view(
     mut req: Request,
 ) -> Effect[_F0ItemJson, MerError[NoneType], CoreEnv]:
     req.response.set_header(String("X-Json-Mode"), String("effect"))
-    return req.succeed[_F0ItemJson, NoneType](
+    return req.succeed[_F0ItemJson, NoneType, CoreEnv](
         _F0ItemJson(Int64(42), req.matchdict_or("slug", String("item")), True)
     )
 
@@ -1053,7 +1335,7 @@ def _dispatch_f0_direct(
     pay_alloc: RegionAllocator,
     path: String,
 ) raises -> MerResponse:
-    var req: Request = DummyRequest[CoreEnv](
+    var req: Request = DummyRequest(
         String("GET"),
         path,
         drv_mem,
@@ -1063,11 +1345,16 @@ def _dispatch_f0_direct(
     req.max_problem_bytes = 4096
     var cancel = RunCancellation.prepare(drv_mem)
     var env = CoreEnv(shared_svcs.try_clone(), cancel^, None)
+    var prev = env.attach_request(req^)
+    _ = prev^
     var eff = dispatch_configured_pipeline[
         type_of(_F0_DIRECT_VIEW_CFG), NoneType, CoreEnv
-    ](req)
-    var exit = run_test_effect_exit(eff^, env^)
-    _ = req^
+    ](env)
+    var c = env_effect_construction[NoneType, CoreEnv](env)
+    var wrapped = wrap_request_lifecycle_ensuring[
+        MerResponse, NoneType, CoreEnv
+    ](c, eff^)
+    var exit = run_test_effect_exit(wrapped^, env^)
     return expect_exit_ok(exit^)
 
 
@@ -1234,9 +1521,7 @@ def _run_f0_direct_view_checks(
             type_of(_F0_DIRECT_VIEW_CFG), EVENT_BEFORE_RENDER
         ]()
     )
-    var subs = build_configured_subscribers[
-        type_of(_F0_DIRECT_VIEW_CFG), CoreEnv
-    ]()
+    var subs = build_configured_subscribers[type_of(_F0_DIRECT_VIEW_CFG)]()
     var ev_html = BeforeRenderEvent(renderer_name=String("html"))
     subs.notify_before_render(ev_html)
     assert_equal(
@@ -1252,7 +1537,7 @@ def _run_f0_direct_view_checks(
 
     # 8. `req.html(...)`, `req.json(...)`, `req.redirect(...)`, `req.see_other(...)`,
     #    and `MerFormParams.{get_string, require_string, extract_secret}`.
-    var helper_req: Request = DummyRequest[CoreEnv](
+    var helper_req: Request = DummyRequest(
         String("POST"),
         String("/submit"),
         drv_mem,
@@ -1391,15 +1676,13 @@ struct _F0DocNode(AclProvider, Copyable, Locatable, Movable, SyncTraversable):
 
 
 struct _F0SyncRootFactory(MerSyncCallableRootFactory):
-    comptime Env = CoreEnv
-
     @staticmethod
     def traverse_request(
-        mut req: MerRequest[Self.Env],
+        mut req: MerRequest,
     ) raises MerError[NoneType]:
-        var maybe_path = extract_hybrid_traverse_path_from_request[
-            CoreEnv, NoneType
-        ](StaticString(""), req)
+        var maybe_path = extract_hybrid_traverse_path_from_request[NoneType](
+            StaticString(""), req
+        )
         var trav_path = maybe_path.or_else(req.path())
         var root = _F0DocNode(String(""), List[String]())
         var res = traverse_sync[_F0DocNode, NoneType](
@@ -1414,43 +1697,56 @@ struct _F0EffectRootFactory(MerEffectCallableRootFactory):
 
     @staticmethod
     def traverse_request(
-        var req: MerRequest[Self.Env],
-    ) -> Effect[MerRequest[Self.Env], MerError[Self.Err], Self.Env]:
+        var req: MerRequest,
+    ) -> Effect[MerRequest, MerError[Self.Err], Self.Env]:
         var c: EffectConstruction[MerError[Self.Err], Self.Env]
         try:
-            c = req.effect_construction[Self.Err]()
+            c = req.effect_construction[Self.Err, Self.Env]()
         except mem_err:
             _ = req^
-            return Effect[
-                MerRequest[Self.Env], MerError[Self.Err], Self.Env
-            ].refused(mem_err^, mer_on_memory_error[Self.Err])
+            return Effect[MerRequest, MerError[Self.Err], Self.Env].refused(
+                mem_err^, mer_on_memory_error[Self.Err]
+            )
         try:
             _F0SyncRootFactory.traverse_request(req)
         except err:
             _ = req^
             return Effect[
-                MerRequest[Self.Env], MerError[Self.Err], Self.Env
+                MerRequest, MerError[Self.Err], Self.Env
             ].from_result_once_with_storage(
                 c,
-                Outcome[MerRequest[Self.Env], MerError[Self.Err]].failure(err^),
+                Outcome[MerRequest, MerError[Self.Err]].failure(err^),
             )
         return Effect[
-            MerRequest[Self.Env], MerError[Self.Err], Self.Env
+            MerRequest, MerError[Self.Err], Self.Env
         ].from_result_once_with_storage(
             c,
-            Outcome[MerRequest[Self.Env], MerError[Self.Err]].success(req^),
+            Outcome[MerRequest, MerError[Self.Err]].success(req^),
         )
 
 
 struct _F0RoleSecurityPolicy(
-    Copyable, Defaultable, ImplicitlyCopyable, MerSecurityPolicy, Movable
+    Copyable,
+    Defaultable,
+    ImplicitlyCopyable,
+    MerSecurityPolicy,
+    Movable,
+    UnsafeAuditedCapture,
 ):
+    comptime Err = NoneType
     comptime Env = CoreEnv
+    comptime RememberCredential = NoneType
+
+    @staticmethod
+    @inline(.always)
+    def audit_capture():
+        pass
 
     def __init__(out self):
         pass
 
-    def identity(self, req: MerRequest[Self.Env]) -> MerIdentity:
+    @staticmethod
+    def identity(req: MerRequest) -> MerIdentity:
         var role_hdr = req.header("x-test-role")
         if case .some(ref role) = role_hdr:
             if role == "admin":
@@ -1468,31 +1764,44 @@ struct _F0RoleSecurityPolicy(
                 )
         return MerIdentity.anonymous()
 
-    def authenticated_userid(
-        self, req: MerRequest[Self.Env]
-    ) -> Optional[String]:
-        var ident = self.identity(req)
+    @staticmethod
+    def authenticated_userid(req: MerRequest) -> Optional[String]:
+        var ident = Self.identity(req)
         if case .some(ref uid) = ident.userid:
             return uid.copy()
         return None
 
+    @staticmethod
     def permits(
-        self,
-        req: MerRequest[Self.Env],
+        mut env: Self.Env,
         acl_lineage: List[List[MerAclAce]],
         permission: String,
-    ) -> MerPermissionResult:
-        var ident = self.identity(req)
-        return ACLHelper.permits(
+    ) -> Effect[MerPermissionResult, MerError[Self.Err], Self.Env]:
+        var ident = (
+            Self.identity(env.mer_request()) if env.has_request_state() else MerIdentity.anonymous()
+        )
+        var res = ACLHelper.permits(
             acl_lineage, ident.effective_principals(), permission
         )
+        return env_succeed[MerPermissionResult, Self.Err, Self.Env](env, res^)
 
-    def remember(self, mut resp: MerResponse, userid: String):
-        _ = resp.status_code
-        _ = userid
+    @staticmethod
+    def remember(
+        mut env: Self.Env,
+        var credential: Self.RememberCredential,
+    ) -> Effect[MerAuthHeaders, MerError[Self.Err], Self.Env]:
+        _ = credential
+        return env_succeed[MerAuthHeaders, Self.Err, Self.Env](
+            env, MerAuthHeaders()
+        )
 
-    def forget(self, mut resp: MerResponse):
-        _ = resp.status_code
+    @staticmethod
+    def forget(
+        mut env: Self.Env,
+    ) -> Effect[MerAuthHeaders, MerError[Self.Err], Self.Env]:
+        return env_succeed[MerAuthHeaders, Self.Err, Self.Env](
+            env, MerAuthHeaders()
+        )
 
 
 def _f0_join_traversed(items: List[String]) -> String:
@@ -1602,7 +1911,7 @@ def _dispatch_effect_trav_req(
     expected_csrf: String = String(""),
     supplied_csrf: String = String(""),
 ) raises -> MerResponse:
-    var builder = DummyRequest[CoreEnv](method, path, drv_mem, pay_alloc)
+    var builder = DummyRequest(method, path, drv_mem, pay_alloc)
     if role.byte_length() > 0:
         builder = builder^.with_header(String("X-Test-Role"), role)
     if supplied_csrf.byte_length() > 0:
@@ -1614,11 +1923,16 @@ def _dispatch_effect_trav_req(
         req.expected_csrf_token = expected_csrf.copy()
     var cancel = RunCancellation.prepare(drv_mem)
     var env = CoreEnv(shared_svcs.try_clone(), cancel^, None)
+    var prev = env.attach_request(req^)
+    _ = prev^
     var eff = dispatch_configured_pipeline[
         type_of(_F0_EFFECT_TRAV_CFG), NoneType, CoreEnv
-    ](req)
-    var exit = run_test_effect_exit(eff^, env^)
-    _ = req^
+    ](env)
+    var c = env_effect_construction[NoneType, CoreEnv](env)
+    var wrapped = wrap_request_lifecycle_ensuring[
+        MerResponse, NoneType, CoreEnv
+    ](c, eff^)
+    var exit = run_test_effect_exit(wrapped^, env^)
     return expect_exit_ok(exit^)
 
 
@@ -1632,7 +1946,7 @@ def _dispatch_sync_trav_req(
     expected_csrf: String = String(""),
     supplied_csrf: String = String(""),
 ) raises -> MerResponse:
-    var builder = DummyRequest[CoreEnv](method, path, drv_mem, pay_alloc)
+    var builder = DummyRequest(method, path, drv_mem, pay_alloc)
     if role.byte_length() > 0:
         builder = builder^.with_header(String("X-Test-Role"), role)
     if supplied_csrf.byte_length() > 0:
@@ -1644,11 +1958,16 @@ def _dispatch_sync_trav_req(
         req.expected_csrf_token = expected_csrf.copy()
     var cancel = RunCancellation.prepare(drv_mem)
     var env = CoreEnv(shared_svcs.try_clone(), cancel^, None)
+    var prev = env.attach_request(req^)
+    _ = prev^
     var eff = dispatch_configured_pipeline[
         type_of(_F0_SYNC_TRAV_CFG), NoneType, CoreEnv
-    ](req)
-    var exit = run_test_effect_exit(eff^, env^)
-    _ = req^
+    ](env)
+    var c = env_effect_construction[NoneType, CoreEnv](env)
+    var wrapped = wrap_request_lifecycle_ensuring[
+        MerResponse, NoneType, CoreEnv
+    ](c, eff^)
+    var exit = run_test_effect_exit(wrapped^, env^)
     return expect_exit_ok(exit^)
 
 
@@ -1887,18 +2206,20 @@ def _f0_read_state_step(
 
 
 def _f0_state_view(
-    mut req: MerRequest[_F0StateEnv],
+    mut req: MerRequest,
 ) -> Effect[Response, MerError[NoneType], _F0StateEnv]:
     var c: EffectConstruction[MerError[NoneType], _F0StateEnv]
     try:
-        c = req.effect_construction[NoneType]()
+        c = req.effect_construction[NoneType, _F0StateEnv]()
     except mem_err:
         return Effect[Response, MerError[NoneType], _F0StateEnv].refused(
             mem_err^, mer_on_memory_error[NoneType]
         )
-    return req.succeed[NoneType, NoneType](NoneType()).flat_map_with_storage[
-        NoneType, Response, _f0_read_state_step
-    ](c, NoneType())
+    return req.succeed[NoneType, NoneType, _F0StateEnv](
+        NoneType()
+    ).flat_map_with_storage[NoneType, Response, _f0_read_state_step](
+        c, NoneType()
+    )
 
 
 comptime _F0_STATE_CFG = (
@@ -2024,7 +2345,7 @@ def _run_f0_app_state_checks(
     )
     var shared_svcs = _F0StateEnv.share_services(svcs^, ctrl_mem)
 
-    var req = DummyRequest[_F0StateEnv](
+    var req = DummyRequest(
         String("GET"),
         String("/state"),
         drv_mem,
@@ -2038,11 +2359,16 @@ def _run_f0_app_state_checks(
     assert_equal(env.app_state().revision, Int64(7))
     assert_equal(env.app_state().buckets[0], UInt64(1))
 
+    var prev = env.attach_request(req^)
+    _ = prev^
     var eff = dispatch_configured_pipeline[
         type_of(_F0_STATE_CFG), NoneType, _F0StateEnv
-    ](req)
-    var exit = run_test_effect_exit(eff^, env^)
-    _ = req^
+    ](env)
+    var c = env_effect_construction[NoneType, _F0StateEnv](env)
+    var wrapped = wrap_request_lifecycle_ensuring[
+        MerResponse, NoneType, _F0StateEnv
+    ](c, eff^)
+    var exit = run_test_effect_exit(wrapped^, env^)
     var resp = expect_exit_ok(exit^)
     assert_equal(resp.status_code, UInt16(200))
     assert_equal(_response_body_str(resp), "cafe:7")
@@ -2105,6 +2431,286 @@ def test_app_state_and_lifecycle_hooks_server_limits() raises:
     assert_equal(srv.bind_address, "127.0.0.1:0")
     assert_true(srv._fast_sync_addr != c_size_t(0))
     _ = srv^
+
+
+# ---------------------------------------------------------------------------
+# 8. Addendum 5: Permissions, Explicit Tweens, `mer_retry` + `mer_tm`,
+#    Turso Native MVCC `SqlLimits`, and Pyramid/Alembic `parse_mer_cli_args`
+# ---------------------------------------------------------------------------
+
+
+struct _Add5RetryPolicy(MerRetryPolicy):
+    comptime Err = NoneType
+    comptime ATTEMPTS = 3
+
+    @staticmethod
+    def is_retryable(err: MerError[Self.Err]) -> Bool:
+        return err.is_sql_retryable_conflict()
+
+
+struct _Add5TmPolicy(MerTmPolicy):
+    comptime TX_MODE = SqlTransactionMode.concurrent
+
+    @staticmethod
+    def activate_hook(req: MerRequest) -> Bool:
+        return req.path() != "/health"
+
+    @staticmethod
+    def commit_veto(req: MerRequest, resp: MerResponse) -> Bool:
+        _ = req.is_live()
+        return resp.status_code >= UInt16(400)
+
+
+comptime _Add5SqlEnv = MerEnv[MER_EXT_SQL]
+
+comptime _ADD5_IMPLICIT_CFG = (
+    Configurator()
+    .include["sql"](mer_sql())
+    .include["retry"](mer_retry[_Add5RetryPolicy, _Add5SqlEnv]())
+    .include["tm"](mer_tm[_Add5TmPolicy, NoneType, _Add5SqlEnv]())
+    .set_security_policy[AllowAllSecurityPolicy[NoneType, _Add5SqlEnv]]()
+    .add_permission["read"]()
+    .add_permission["write"]()
+    .set_default_permission["read"]()
+    .add_route["pub_health", "/health", GET]()
+    .add_route["doc_read", "/docs", GET]()
+    .add_route["doc_write", "/docs", POST]()
+    .add_view[
+        _erg_sync_read_view,
+        route="pub_health",
+        permission=NO_PERMISSION_REQUIRED,
+    ]()
+    .add_view[_erg_sync_read_view, route="doc_read"]()
+    .add_view[_erg_sync_read_view, route="doc_write", permission="write"]()
+    .commit()
+)
+
+comptime _ADD5_EXPLICIT_CFG = (
+    Configurator()
+    .include["sql"](mer_sql())
+    .include["retry"](mer_retry[_Add5RetryPolicy, _Add5SqlEnv]())
+    .include["tm"](mer_tm[_Add5TmPolicy, NoneType, _Add5SqlEnv]())
+    .set_explicit_tweens["mer.retry, mer.tm, EXCVIEW"]()
+    .set_security_policy[AllowAllSecurityPolicy[NoneType, _Add5SqlEnv]]()
+    .add_permission["read"]()
+    .set_default_permission["read"]()
+    .add_route["doc_read", "/docs", GET]()
+    .add_view[_erg_sync_read_view, route="doc_read"]()
+    .commit()
+)
+
+
+def test_addendum5_permissions_explicit_tweens_retry_tm_and_mvcc_sql_limits() raises:
+    # 1. Implicit topological ordering places `mer.retry` outer of `mer.tm`.
+    comptime ImplIntro = type_of(_ADD5_IMPLICIT_CFG).Introspector
+    assert_equal(ImplIntro.permission_count(), 2)
+    assert_equal(String(ImplIntro.default_permission()), "read")
+    assert_false(ImplIntro.uses_explicit_tweens())
+    assert_equal(ImplIntro.tween_count(), 2)
+    var impl_tweens = ImplIntro.effective_tween_names()
+    assert_equal(len(impl_tweens), 2)
+    assert_equal(impl_tweens[0], String(MER_RETRY_TWEEN_NAME))
+    assert_equal(impl_tweens[1], String(MER_TM_TWEEN_NAME))
+
+    # 2. Explicit Pyramid tween ordering via `set_explicit_tweens[...]`.
+    comptime ExpIntro = type_of(_ADD5_EXPLICIT_CFG).Introspector
+    assert_equal(ExpIntro.permission_count(), 1)
+    assert_equal(String(ExpIntro.default_permission()), "read")
+    assert_true(ExpIntro.uses_explicit_tweens())
+    var exp_tweens = ExpIntro.effective_tween_names()
+    assert_equal(len(exp_tweens), 3)
+    assert_equal(exp_tweens[0], String(MER_RETRY_TWEEN_NAME))
+    assert_equal(exp_tweens[1], String(MER_TM_TWEEN_NAME))
+    assert_equal(exp_tweens[2], String(TWEEN_EXCVIEW))
+
+    # 3. Turso native MVCC `SqlLimits(..., mvcc=True)` propagates through `make_server`
+    #    and carves `MerSqlSeg` cleanly with 0 leaked bytes.
+    var mvcc_app = _ADD5_IMPLICIT_CFG.make_asgi_app()
+    var mvcc_limits = _ADD5_IMPLICIT_CFG.limits[
+        memory=200 * MB,
+        server_pct=50,
+        app_pct=20,
+        sql_pct=30,
+    ](
+        max_concurrency=4,
+        max_response_headers=16,
+        drain_timeout_ms=1000,
+        sql=SqlLimits(
+            db_path=String(":memory:"),
+            max_connections=2,
+            max_sessions=2,
+            max_rows_per_query=16,
+            max_row_bytes=256,
+            max_prepared_statements=4,
+            mvcc=True,
+        ),
+    )
+    var mvcc_srv = make_server("127.0.0.1", 0, mvcc_app^, mvcc_limits^)
+    assert_true(mvcc_srv.sql_mvcc)
+    assert_equal(mvcc_srv.sql_db_path, ":memory:")
+    assert_true(Bool(mvcc_srv.plan.sql_budget))
+    assert_true(
+        required_root_bytes[MER_EXT_SQL](mvcc_srv.plan.segment_plan)
+        <= 200 * MB
+    )
+    var segs, sealed = carve_mer_segments[MER_EXT_SQL](
+        mvcc_srv.plan.segment_plan
+    )
+    assert_equal(check_mer_zero_leaks[MER_EXT_SQL](segs), 0)
+    _ = segs^
+    _ = sealed^
+    _ = mvcc_srv^
+
+    # Non-MVCC `SqlLimits(..., mvcc=False)` keeps `sql_mvcc == False`.
+    var plain_app = _ADD5_IMPLICIT_CFG.make_asgi_app()
+    var plain_limits = _ADD5_IMPLICIT_CFG.limits[
+        memory=200 * MB,
+        server_pct=50,
+        app_pct=20,
+        sql_pct=30,
+    ](
+        max_concurrency=4,
+        max_response_headers=16,
+        drain_timeout_ms=1000,
+        sql=SqlLimits(
+            db_path=String(":memory:"),
+            max_connections=2,
+            max_sessions=2,
+            max_rows_per_query=16,
+            max_row_bytes=256,
+            max_prepared_statements=4,
+            mvcc=False,
+        ),
+    )
+    var plain_srv = make_server("127.0.0.1", 0, plain_app^, plain_limits^)
+    assert_false(plain_srv.sql_mvcc)
+    _ = plain_srv^
+
+
+def test_parse_mer_cli_args_pyramid_alembic_subcommands() raises:
+    # 1. Flag-only invocation defaults to `serve`.
+    var a_default = List[String]()
+    a_default.append(String("app"))
+    a_default.append(String("--host"))
+    a_default.append(String("0.0.0.0"))
+    a_default.append(String("--port"))
+    a_default.append(String("9090"))
+    a_default.append(String("--db-path"))
+    a_default.append(String("./cafe.db"))
+    a_default.append(String("--auto-migrate"))
+    var p_default = parse_mer_cli_args(a_default)
+    assert_equal(p_default.command, MerCliCommand.serve)
+    assert_equal(p_default.host, "0.0.0.0")
+    assert_equal(p_default.port, 9090)
+    assert_equal(p_default.db_path, "./cafe.db")
+    assert_true(p_default.auto_migrate)
+
+    # 2. Explicit `serve`.
+    var a_serve = List[String]()
+    a_serve.append(String("app"))
+    a_serve.append(String("serve"))
+    a_serve.append(String("--port"))
+    a_serve.append(String("8081"))
+    var p_serve = parse_mer_cli_args(a_serve)
+    assert_equal(p_serve.command, MerCliCommand.serve)
+    assert_equal(p_serve.port, 8081)
+    assert_false(p_serve.auto_migrate)
+
+    # 3. `migrate up`.
+    var a_up = List[String]()
+    a_up.append(String("app"))
+    a_up.append(String("migrate"))
+    a_up.append(String("up"))
+    a_up.append(String("--db-path"))
+    a_up.append(String("./prod.db"))
+    var p_up = parse_mer_cli_args(a_up)
+    assert_equal(p_up.command, MerCliCommand.migrate_up)
+    assert_equal(p_up.db_path, "./prod.db")
+
+    # 4. `migrate down --steps 2`.
+    var a_down = List[String]()
+    a_down.append(String("app"))
+    a_down.append(String("migrate"))
+    a_down.append(String("down"))
+    a_down.append(String("--steps"))
+    a_down.append(String("2"))
+    var p_down = parse_mer_cli_args(a_down)
+    assert_equal(p_down.command, MerCliCommand.migrate_down)
+    assert_equal(p_down.steps, 2)
+
+    # 5. `migrate status` & `migrate verify`.
+    var a_status = List[String]()
+    a_status.append(String("app"))
+    a_status.append(String("migrate"))
+    a_status.append(String("status"))
+    assert_equal(
+        parse_mer_cli_args(a_status).command, MerCliCommand.migrate_status
+    )
+
+    var a_verify = List[String]()
+    a_verify.append(String("app"))
+    a_verify.append(String("migrate"))
+    a_verify.append(String("verify"))
+    assert_equal(
+        parse_mer_cli_args(a_verify).command, MerCliCommand.migrate_verify
+    )
+
+    # 6. `migrate recover` with all three operator recovery decisions.
+    var a_rec_applied = List[String]()
+    a_rec_applied.append(String("app"))
+    a_rec_applied.append(String("migrate"))
+    a_rec_applied.append(String("recover"))
+    a_rec_applied.append(String("--mark-applied"))
+    var p_rec_applied = parse_mer_cli_args(a_rec_applied)
+    assert_equal(p_rec_applied.command, MerCliCommand.migrate_recover)
+    assert_equal(p_rec_applied.recovery_decision, RecoveryDecision.step_applied)
+
+    var a_rec_rolled = List[String]()
+    a_rec_rolled.append(String("app"))
+    a_rec_rolled.append(String("migrate"))
+    a_rec_rolled.append(String("recover"))
+    a_rec_rolled.append(String("--mark-rolled-back"))
+    var p_rec_rolled = parse_mer_cli_args(a_rec_rolled)
+    assert_equal(p_rec_rolled.command, MerCliCommand.migrate_recover)
+    assert_equal(
+        p_rec_rolled.recovery_decision, RecoveryDecision.step_not_applied
+    )
+
+    var a_rec_abort = List[String]()
+    a_rec_abort.append(String("app"))
+    a_rec_abort.append(String("migrate"))
+    a_rec_abort.append(String("recover"))
+    a_rec_abort.append(String("--abort"))
+    var p_rec_abort = parse_mer_cli_args(a_rec_abort)
+    assert_equal(p_rec_abort.command, MerCliCommand.migrate_recover)
+    assert_equal(p_rec_abort.recovery_decision, RecoveryDecision.abort)
+
+    # 7. `seed` & `help`.
+    var a_seed = List[String]()
+    a_seed.append(String("app"))
+    a_seed.append(String("seed"))
+    a_seed.append(String("--db-path"))
+    a_seed.append(String("./seed.db"))
+    var p_seed = parse_mer_cli_args(a_seed)
+    assert_equal(p_seed.command, MerCliCommand.seed)
+    assert_equal(p_seed.db_path, "./seed.db")
+
+    var a_help = List[String]()
+    a_help.append(String("app"))
+    a_help.append(String("--help"))
+    assert_equal(parse_mer_cli_args(a_help).command, MerCliCommand.help)
+
+    # 8. Unknown migrate subcommand rejected strictly.
+    var bad_migrate = List[String]()
+    bad_migrate.append(String("app"))
+    bad_migrate.append(String("migrate"))
+    bad_migrate.append(String("bogus"))
+    var saw_bad_sub = False
+    try:
+        _ = parse_mer_cli_args(bad_migrate)
+    except:
+        saw_bad_sub = True
+    assert_true(saw_bad_sub)
 
 
 def main() raises:

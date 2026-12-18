@@ -8,7 +8,8 @@ use crate::abi::{
     CAP_ADMIN, CAP_CONSENT, CAP_CONTACT, CAP_EXTERNAL, CAP_KEYRING, CAP_PASSWORD, CAP_REQUESTS,
     CAP_SESSIONS, CAP_SNAPSHOTS, COOKIE_AUTH_AUTHENTICATED, COOKIE_AUTH_MISSING,
     COOKIE_AUTH_REJECTED, COOKIE_SAMESITE_LAX, COOKIE_SAMESITE_NONE, COOKIE_SAMESITE_STRICT,
-    IdentityCapacities, IdentityConfig, IdentityMemoryReport, IdentityOpOutcome, IdentityStatus,
+    IdentityAdminPolicyRule, IdentityAuthRequirement, IdentityBootstrapPlan, IdentityCapacities,
+    IdentityConfig, IdentityMemoryReport, IdentityOpOutcome, IdentityStatus,
     LOGIN_OUTCOME_COMPLETED, LOGIN_OUTCOME_PENDING, LOGIN_OUTCOME_REJECTED,
     PERM_OP_ACCOUNT_MUTATION, PERM_OP_ACCOUNTS_READ, PERM_OP_APPLICATION, PERM_OP_MEMBERSHIP_ADD,
     PERM_OP_MEMBERSHIP_REMOVE, PERM_OP_ROLE_CLAIM_ADD, PERM_OP_ROLE_CLAIM_REMOVE,
@@ -16,6 +17,7 @@ use crate::abi::{
     PERM_TARGET_ACCOUNT, PERM_TARGET_ACCOUNTS, PERM_TARGET_APPLICATION, PERM_TARGET_ROLE,
     PERM_TARGET_ROLES, POL_BEARER, POL_BROWSER_CSRF, POL_COOKIES, POL_MFA, POL_PASSKEYS,
 };
+use crate::asgi_hook::{compile_parsed_requirement, parse_abi_requirement};
 #[cfg(feature = "sqlx-turso")]
 use crate::backend::RawBytesCodec;
 use crate::backend::{
@@ -73,7 +75,9 @@ use effect_server_identity::definition::{
     IdentityComponents, IdentityDefinition, LoginInput, LoginOutcome, RegistrationInput,
 };
 use effect_server_identity::native::http;
-use effect_server_identity::native::identity::axum::RoleClaimAuthorizationPolicy;
+use effect_server_identity::native::identity::axum::{
+    AuthorizationRequirement, RoleClaimAuthorizationPolicy,
+};
 use effect_server_identity::native::identity::axum::browser::BrowserRequestSecurity;
 use effect_server_identity::native::identity::error::DefaultIdentityErrorDescriber;
 use effect_server_identity::native::identity::external::{
@@ -88,10 +92,13 @@ use effect_server_identity::native::identity::manager::{
 };
 use effect_server_identity::native::identity::models::{
     AuthTokenValue, AuthenticatorKey, ClaimType, ClaimValue, EmailAddress, IdentityClaim,
-    IdentityRole, IdentityUser, LoginProvider, PasskeyCredentialId, PasskeyName, PasskeyTransport,
-    PhoneNumber, ProviderKey, RecoveryCode, RoleId, UserId, UserName,
+    IdentityRole, IdentityUser, LoginProvider, NormalizedUserName, PasskeyCredentialId,
+    PasskeyName, PasskeyTransport, PhoneNumber, ProviderKey, RecoveryCode, RoleId, UserId,
+    UserName,
 };
-use effect_server_identity::native::identity::normalization::UpperInvariantLookupNormalizer;
+use effect_server_identity::native::identity::normalization::{
+    LookupNormalizer, UpperInvariantLookupNormalizer,
+};
 use effect_server_identity::native::identity::passkeys::{
     PasskeyAssertionResponse, PasskeyPolicy, PasskeyRegistrationResponse,
     PublicKeyCredentialCreationOptions, PublicKeyCredentialRequestOptions,
@@ -103,9 +110,10 @@ use effect_server_identity::native::identity::password::{
 use effect_server_identity::native::identity::principal::ClaimsIdentityOptions;
 use effect_server_identity::native::identity::store::{
     BrowserContextStore, PasskeyChallengeStore, QueryableRoleStore, QueryableUserStore,
-    RoleClaimStore, RolePage, UserAuthenticationTokenStore, UserAuthenticatorKeyStore,
+    RoleClaimStore, RolePage, RoleStore, UserAuthenticationTokenStore, UserAuthenticatorKeyStore,
     UserClaimStore, UserEmailStore, UserLockoutStore, UserLoginStore, UserPasskeyStore,
-    UserPhoneNumberStore, UserRoleStore, UserTwoFactorRecoveryCodeStore, UserTwoFactorStore,
+    UserPhoneNumberStore, UserRoleStore, UserTwoFactorRecoveryCodeStore,
+    UserTwoFactorStore,
 };
 use effect_server_identity::native::identity::ticket::{
     AuthenticationProperties, AuthenticationTicket, CookieSameSite, CookieSessionManager,
@@ -139,13 +147,13 @@ use effect_server_identity::store::{
     schema::PreparedSecurityRecords,
 };
 use effect_server_identity::workflows::{
-    AccountView, AccountViewPage, AuthenticatorCompletion, CookieAuthentication, IssuedBearer,
-    PasskeyEnrollment, PasswordChange, PasswordRecovery, RecoveryCodeCompletion, RoleView,
-    RoleViewPage,
+    AccountAction, AccountView, AccountViewPage, AuthenticatorCompletion, CookieAuthentication,
+    IssuedBearer, PasskeyEnrollment, PasswordChange, PasswordRecovery, RecoveryCodeCompletion,
+    RoleView, RoleViewPage,
 };
 use effect_server_identity::{
-    IdentityError, IdentityOperationDemand, IdentityRecipeDemand, PartitionDemand, identity,
-    identity_store,
+    IdentityError, IdentityOperationDemand, IdentityRecipeDemand, PartitionDemand,
+    evaluate_actor_decision, evaluate_actor_policy, identity, identity_store,
 };
 #[cfg(feature = "sqlx-turso")]
 use effect_sql::kernel::SqlKernel;
@@ -161,6 +169,7 @@ use std::ffi::c_void;
 use std::future::Future;
 use std::num::{NonZeroU16, NonZeroU64, NonZeroUsize};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use time::OffsetDateTime;
 use uuid::Uuid;
@@ -589,6 +598,206 @@ fn slice_to_owned_bytes(s: mojo_effect_bridge::abi::MojoSlice) -> Result<Vec<u8>
     Ok(bytes.to_vec())
 }
 
+/// One compiled administrative operation policy inside `AdminPolicyMap`.
+#[derive(Clone)]
+pub struct CompiledAdminPolicy {
+    pub policy: RoleClaimAuthorizationPolicy,
+    pub require_recent: bool,
+}
+
+/// Server-configured fail-closed policy map governing all `PERM_OP_*` operations.
+///
+/// Operations `0..=9` (all administrative RBAC/account operations) have NO default policy:
+/// omitting an operation fails closed (`Unauthorized`). Multiple rules for the same `op_kind`
+/// combine conjunctively into ONE `RoleClaimAuthorizationPolicy`.
+#[derive(Clone, Default)]
+pub struct AdminPolicyMap {
+    by_op: [Option<CompiledAdminPolicy>; 11],
+}
+
+impl AdminPolicyMap {
+    const fn index_for_op(op: &PermissionOperation) -> usize {
+        match op {
+            PermissionOperation::AccountsRead => 0,
+            PermissionOperation::AccountMutation => 1,
+            PermissionOperation::MembershipAdd => 2,
+            PermissionOperation::MembershipRemove => 3,
+            PermissionOperation::RolesRead => 4,
+            PermissionOperation::RoleCreate => 5,
+            PermissionOperation::RoleRename => 6,
+            PermissionOperation::RoleDelete => 7,
+            PermissionOperation::RoleClaimAdd => 8,
+            PermissionOperation::RoleClaimRemove => 9,
+            PermissionOperation::Application(_) => 10,
+        }
+    }
+
+    /// Look up the explicitly configured policy for `op` (`None` => fail closed).
+    #[must_use]
+    pub fn policy_for(&self, op: &PermissionOperation) -> Option<&CompiledAdminPolicy> {
+        self.by_op.get(Self::index_for_op(op)).and_then(Option::as_ref)
+    }
+
+    /// Resolve the live DB authorization policy and recent-auth requirement for `op`.
+    ///
+    /// - Administrative operations (`0..=9`) MUST be explicitly configured in `AdminPolicyMap`;
+    ///   missing entries return `None` (fail closed).
+    /// - `PermissionOperation::Application(_)` uses the explicit `PERM_OP_APPLICATION` rule when
+    ///   configured, or requires the exact DB permission claim `("permission", action)` when
+    ///   `action` is non-empty (still live DB-backed and fail-closed).
+    #[must_use]
+    pub fn resolve_policy(
+        &self,
+        op: &PermissionOperation,
+        action: &str,
+    ) -> Option<(RoleClaimAuthorizationPolicy, bool)> {
+        if let Some(compiled) = self.policy_for(op) {
+            return Some((compiled.policy.clone(), compiled.require_recent));
+        }
+        if matches!(op, PermissionOperation::Application(_)) && !action.trim().is_empty() {
+            return Some((RoleClaimAuthorizationPolicy::require_permission(action), false));
+        }
+        None
+    }
+
+    /// Parse and compile server-configured `IdentityAdminPolicyRule` entries from C-ABI.
+    ///
+    /// # Safety
+    /// When `len > 0`, `ptr` must point to `len` valid, readable `IdentityAdminPolicyRule` entries
+    /// whose embedded `IdentitySlice` pointers remain readable for the duration of this call.
+    ///
+    /// # Errors
+    /// Returns `IdentityStatus::Invalid` or `IdentityStatus::Configuration` on null pointers with
+    /// non-zero count, unknown `op_kind`/`req_kind`, or empty operands.
+    pub unsafe fn from_abi(
+        ptr: *const IdentityAdminPolicyRule,
+        len: usize,
+    ) -> Result<Self, IdentityStatus> {
+        let mut by_op: [Option<CompiledAdminPolicy>; 11] = Default::default();
+        if len == 0 {
+            return Ok(Self { by_op });
+        }
+        if ptr.is_null() {
+            return Err(IdentityStatus::Invalid);
+        }
+        // SAFETY: caller guarantees `ptr` points to `len` readable `IdentityAdminPolicyRule` items.
+        let rules = unsafe { core::slice::from_raw_parts(ptr, len) };
+        for rule in rules {
+            let slot_idx = usize::from(rule.op_kind);
+            let Some(slot) = by_op.get_mut(slot_idx) else {
+                return Err(IdentityStatus::Configuration);
+            };
+            let raw_req = IdentityAuthRequirement {
+                kind: rule.req_kind,
+                pad: [0u8; 7],
+                primary: rule.primary,
+                secondary: rule.secondary,
+            };
+            let parsed = parse_abi_requirement(&raw_req)?;
+            let compiled = compile_parsed_requirement(&parsed)?;
+            let req_recent = rule.require_recent != 0;
+            if let Some(existing) = slot {
+                if compiled != AuthorizationRequirement::Authenticated {
+                    existing.policy = existing.policy.clone().with_requirement(compiled);
+                }
+                existing.require_recent |= req_recent;
+            } else {
+                let mut policy = RoleClaimAuthorizationPolicy::require_authenticated_user();
+                if compiled != AuthorizationRequirement::Authenticated {
+                    policy = policy.with_requirement(compiled);
+                }
+                *slot = Some(CompiledAdminPolicy {
+                    policy,
+                    require_recent: req_recent,
+                });
+            }
+        }
+        Ok(Self { by_op })
+    }
+}
+
+/// Startup-only validated bootstrap plan executed once through an unspent `IdentityBootstrapHandle`.
+pub struct ParsedBootstrapPlan {
+    pub roles: Vec<String>,
+    pub role_claims: Vec<(String, String, String)>,
+    pub accounts: Vec<(String, String, Vec<String>)>,
+}
+
+impl ParsedBootstrapPlan {
+    /// Parse a C-ABI `IdentityBootstrapPlan` without silent clamping or defaults.
+    ///
+    /// # Errors
+    /// Returns `IdentityStatus::Invalid` or `IdentityStatus::Configuration` on malformed pointers
+    /// or invalid UTF-8 / empty required fields.
+    pub fn from_abi(raw: &IdentityBootstrapPlan) -> Result<Self, IdentityStatus> {
+        let mut roles = Vec::with_capacity(raw.roles_len);
+        if raw.roles_len > 0 {
+            if raw.roles_ptr.is_null() {
+                return Err(IdentityStatus::Invalid);
+            }
+            // SAFETY: caller guarantees `roles_ptr` points to `roles_len` readable slices.
+            let slice = unsafe { core::slice::from_raw_parts(raw.roles_ptr, raw.roles_len) };
+            for item in slice {
+                let name = slice_to_owned_string(*item)?.trim().to_owned();
+                if name.is_empty() {
+                    return Err(IdentityStatus::Configuration);
+                }
+                roles.push(name);
+            }
+        }
+
+        let mut role_claims = Vec::with_capacity(raw.role_claims_len);
+        if raw.role_claims_len > 0 {
+            if raw.role_claims_ptr.is_null() {
+                return Err(IdentityStatus::Invalid);
+            }
+            // SAFETY: caller guarantees `role_claims_ptr` points to `role_claims_len` valid entries.
+            let slice =
+                unsafe { core::slice::from_raw_parts(raw.role_claims_ptr, raw.role_claims_len) };
+            for entry in slice {
+                let role_name = slice_to_owned_string(entry.role_name)?.trim().to_owned();
+                let claim_type = slice_to_owned_string(entry.claim_type)?.trim().to_owned();
+                let claim_value = slice_to_owned_string(entry.claim_value)?;
+                if role_name.is_empty() || claim_type.is_empty() || claim_value.is_empty() {
+                    return Err(IdentityStatus::Configuration);
+                }
+                role_claims.push((role_name, claim_type, claim_value));
+            }
+        }
+
+        let mut accounts = Vec::with_capacity(raw.accounts_len);
+        if raw.accounts_len > 0 {
+            if raw.accounts_ptr.is_null() {
+                return Err(IdentityStatus::Invalid);
+            }
+            // SAFETY: caller guarantees `accounts_ptr` points to `accounts_len` valid entries.
+            let slice =
+                unsafe { core::slice::from_raw_parts(raw.accounts_ptr, raw.accounts_len) };
+            for entry in slice {
+                let username = slice_to_owned_string(entry.username)?.trim().to_owned();
+                let password = slice_to_owned_string(entry.password)?;
+                let roles_csv = slice_to_owned_string(entry.roles_csv)?;
+                if username.is_empty() || password.is_empty() {
+                    return Err(IdentityStatus::Configuration);
+                }
+                let acct_roles: Vec<String> = roles_csv
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .collect();
+                accounts.push((username, password, acct_roles));
+            }
+        }
+
+        Ok(Self {
+            roles,
+            role_claims,
+            accounts,
+        })
+    }
+}
+
 /// Parsed owned configuration validated from C-ABI `IdentityConfig`.
 #[derive(Clone)]
 pub struct ParsedIdentityConfig {
@@ -615,6 +824,23 @@ pub struct ParsedIdentityConfig {
     pub passkey_origin: String,
     pub external_shared_secret: Vec<u8>,
     pub key_repo_owner: String,
+    pub default_registration_roles: Vec<String>,
+    pub admin_policies: Arc<AdminPolicyMap>,
+}
+
+fn parse_default_registration_roles(raw_csv: &str) -> Result<Vec<String>, IdentityStatus> {
+    let roles: Vec<String> = raw_csv
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .collect();
+    for role_name in &roles {
+        if UserName::parse(role_name).is_err() {
+            return Err(IdentityStatus::Configuration);
+        }
+    }
+    Ok(roles)
 }
 
 impl ParsedIdentityConfig {
@@ -653,6 +879,13 @@ impl ParsedIdentityConfig {
         let passkey_origin = slice_to_owned_string(raw.passkey_origin)?.trim().to_owned();
         let external_shared_secret = slice_to_owned_bytes(raw.external_shared_secret)?;
         let key_repo_owner = slice_to_owned_string(raw.key_repo_owner)?.trim().to_owned();
+        let default_registration_roles = parse_default_registration_roles(
+            &slice_to_owned_string(raw.default_registration_roles)?,
+        )?;
+        // SAFETY: `IdentityConfig` caller upholds the FFI contract for `admin_policies_ptr`/`len`.
+        let admin_policies = Arc::new(unsafe {
+            AdminPolicyMap::from_abi(raw.admin_policies_ptr, raw.admin_policies_len)?
+        });
 
         if auth_scheme.trim().is_empty()
             || cookie_name.trim().is_empty()
@@ -713,6 +946,8 @@ impl ParsedIdentityConfig {
             passkey_origin,
             external_shared_secret,
             key_repo_owner,
+            default_registration_roles,
+            admin_policies,
         })
     }
 }
@@ -1016,16 +1251,98 @@ enum AuthorizedGrant {
     Role(RoleGrant, RoleId),
 }
 
+/// Actor proof passed into `authorize_permission_effect` (ordinary `SelfGrant` vs fresh `RecentSelfGrant`).
+enum AuthorizeActor {
+    Ordinary(SelfGrant),
+    Recent(RecentSelfGrant),
+}
+
 /// Owned input bundle for `run_authorize_permission`.
 struct AuthorizePermissionInput {
-    actor: SelfGrant,
+    actor: AuthorizeActor,
     action: Arc<str>,
     resource: Arc<str>,
     target: PermissionTarget,
     operation: PermissionOperation,
-    revision: Uuid,
-    expires_at: OffsetDateTime,
+    admin_policies: Arc<AdminPolicyMap>,
+    self_lifetime_secs: i64,
     make_scope: bool,
+}
+
+/// Fail-closed denied `PermissionDecision`.
+const fn denied_decision(
+    expires_at: OffsetDateTime,
+    target: PermissionTarget,
+    operation: PermissionOperation,
+) -> PermissionDecision {
+    PermissionDecision {
+        allowed: false,
+        revision: Uuid::nil(),
+        expires_at,
+        target,
+        operation,
+    }
+}
+
+/// Evaluate a real DB-backed administrative authorization decision driven strictly by
+/// server-configured `AdminPolicyMap`, reloading user + roles + user claims + `role_claims`
+/// and computing the deterministic SHA-256 `revision` digest (ZERO tautological bypasses).
+#[allow(clippy::too_many_arguments)]
+async fn evaluate_bridge_admin_decision<B>(
+    backend: &B,
+    actor_id: UserId,
+    admin_policies: &AdminPolicyMap,
+    expected_action: &Arc<str>,
+    expected_resource: &Arc<str>,
+    actual_action: &Arc<str>,
+    actual_resource: &Arc<str>,
+    target: PermissionTarget,
+    operation: PermissionOperation,
+    expires_at: OffsetDateTime,
+) -> Result<PermissionDecision, IdentityError>
+where
+    B: NativeBackend + UserClaimStore + UserRoleStore + RoleStore + RoleClaimStore + Send + Sync,
+{
+    if actual_action != expected_action || actual_resource != expected_resource {
+        return Ok(denied_decision(expires_at, target, operation));
+    }
+    let Some((policy, _require_recent)) =
+        admin_policies.resolve_policy(&operation, actual_action.as_ref())
+    else {
+        return Ok(denied_decision(expires_at, target, operation));
+    };
+    evaluate_actor_decision(
+        backend,
+        actor_id,
+        &policy,
+        &ClaimsIdentityOptions::default(),
+        target,
+        operation,
+        expires_at,
+    )
+    .await
+}
+
+/// Evaluate real DB-backed per-record visibility policy for `accounts_page` / `roles_page`.
+async fn evaluate_bridge_page_allow<B>(
+    backend: &B,
+    actor_id: UserId,
+    admin_policies: &AdminPolicyMap,
+    operation: PermissionOperation,
+) -> Result<bool, IdentityError>
+where
+    B: NativeBackend + UserClaimStore + UserRoleStore + RoleStore + RoleClaimStore + Send + Sync,
+{
+    let Some(compiled) = admin_policies.policy_for(&operation) else {
+        return Ok(false);
+    };
+    evaluate_actor_policy(
+        backend,
+        actor_id,
+        &compiled.policy,
+        &ClaimsIdentityOptions::default(),
+    )
+    .await
 }
 
 /// Prepared durable request payload for `durable_request_effect`.
@@ -1075,62 +1392,137 @@ async fn run_validate_antiforgery<B: NativeBackend + BrowserContextStore>(
         .map_err(IdentityError::Policy)
 }
 
-async fn run_authorize_permission<B: NativeBackend>(
+async fn evaluate_bound_decision<B>(
+    backend: B,
+    uid: UserId,
+    ok_binding: bool,
+    policy: RoleClaimAuthorizationPolicy,
+    target: PermissionTarget,
+    operation: PermissionOperation,
+    decision_expires: OffsetDateTime,
+) -> Result<PermissionDecision, IdentityError>
+where
+    B: NativeBackend + UserClaimStore + UserRoleStore + RoleStore + RoleClaimStore + Send + Sync,
+{
+    if !ok_binding {
+        return Ok(denied_decision(decision_expires, target, operation));
+    }
+    evaluate_actor_decision(
+        &backend,
+        uid,
+        &policy,
+        &ClaimsIdentityOptions::default(),
+        target,
+        operation,
+        decision_expires,
+    )
+    .await
+}
+
+async fn run_authorize_permission<B>(
     input: AuthorizePermissionInput,
     authority: IdentityAuthority<B>,
     _policies: Arc<BridgePolicies>,
-) -> Result<AuthorizedGrant, IdentityError> {
+) -> Result<(AuthorizedGrant, Uuid, OffsetDateTime), IdentityError>
+where
+    B: NativeBackend + UserClaimStore + UserRoleStore + RoleStore + RoleClaimStore + Send + Sync,
+{
     let AuthorizePermissionInput {
         actor,
         action,
         resource,
         target,
         operation,
-        revision,
-        expires_at,
+        admin_policies,
+        self_lifetime_secs,
         make_scope,
     } = input;
+    let Some((policy, require_recent)) =
+        admin_policies.resolve_policy(&operation, action.as_ref())
+    else {
+        return Err(IdentityError::Unauthorized);
+    };
+    if require_recent && matches!(actor, AuthorizeActor::Ordinary(_)) {
+        return Err(IdentityError::Unauthorized);
+    }
+    let decision_expires = match &actor {
+        AuthorizeActor::Ordinary(g) => g.expires_at(),
+        AuthorizeActor::Recent(_) => authority
+            .clock()
+            .now()
+            .checked_add(time::Duration::seconds(self_lifetime_secs))
+            .ok_or(IdentityError::Configuration("permission expiry overflow"))?,
+    };
     let decide_act = Arc::clone(&action);
     let decide_res = Arc::clone(&resource);
     let decide_tgt = target.clone();
     let decide_op = operation;
-    let permission = authority
-        .permission(
-            &actor,
-            Arc::clone(&action),
-            Arc::clone(&resource),
-            move |_uid, a, r| {
-                let ok = a == decide_act && r == decide_res;
-                let t = decide_tgt.clone();
-                let o = decide_op.clone();
-                async move { Ok(make_decision(ok, revision, expires_at, t, o)) }
-            },
+    let decide_backend = authority.backend().clone();
+    let decide_policy = policy;
+    let make_decision = move |uid: UserId, a: Arc<str>, r: Arc<str>| {
+        evaluate_bound_decision(
+            decide_backend.clone(),
+            uid,
+            a == decide_act && r == decide_res,
+            decide_policy.clone(),
+            decide_tgt.clone(),
+            decide_op.clone(),
+            decision_expires,
         )
-        .await?;
+    };
+    let permission = match &actor {
+        AuthorizeActor::Ordinary(ordinary) => {
+            authority
+                .permission(ordinary, Arc::clone(&action), Arc::clone(&resource), make_decision)
+                .await?
+        }
+        AuthorizeActor::Recent(recent) => {
+            authority
+                .permission_recent(
+                    recent,
+                    Arc::clone(&action),
+                    Arc::clone(&resource),
+                    make_decision,
+                )
+                .await?
+        }
+    };
+    let revision = permission.revision();
+    let expires_at = permission.expires_at();
     if make_scope {
         let scope = authority.scope(permission)?;
-        return Ok(AuthorizedGrant::Scope(scope));
+        return Ok((AuthorizedGrant::Scope(scope), revision, expires_at));
     }
     if let PermissionTarget::Role(role_id) = target {
         let role_grant = authority.role(permission, role_id).await?;
-        return Ok(AuthorizedGrant::Role(role_grant, role_id));
+        return Ok((AuthorizedGrant::Role(role_grant, role_id), revision, expires_at));
     }
-    Ok(AuthorizedGrant::Permission(permission))
+    Ok((AuthorizedGrant::Permission(permission), revision, expires_at))
 }
 
-async fn run_mutate_user_claim<B: NativeBackend + UserClaimStore>(
-    native: CombinedNativeManager<B>,
-    (actor, target_user, claim, add): (SelfGrant, UserId, IdentityClaim, bool),
+async fn run_authorize_policy<B>(
+    (actor, policy): (SelfGrant, RoleClaimAuthorizationPolicy),
     authority: IdentityAuthority<B>,
     _policies: Arc<BridgePolicies>,
+) -> Result<bool, IdentityError>
+where
+    B: NativeBackend + UserClaimStore + UserRoleStore + RoleStore + RoleClaimStore + Send + Sync,
+{
+    let user = authority.revalidate(&actor).await?;
+    evaluate_actor_policy(
+        authority.backend(),
+        user.id(),
+        &policy,
+        &ClaimsIdentityOptions::default(),
+    )
+    .await
+}
+
+async fn run_mutate_user_claim_op<B: NativeBackend + UserClaimStore>(
+    native: CombinedNativeManager<B>,
+    user: IdentityUser,
+    (claim, add): (IdentityClaim, bool),
 ) -> Result<(), IdentityError> {
-    let _ = authority.revalidate(&actor).await?;
-    let user = native
-        .user_manager()
-        .find_by_id(&target_user)
-        .await
-        .map_err(IdentityError::Native)?
-        .ok_or(IdentityError::Unauthorized)?;
     let res = if add {
         native.user_manager().add_claim(&user, claim).await
     } else {
@@ -1141,6 +1533,145 @@ async fn run_mutate_user_claim<B: NativeBackend + UserClaimStore>(
     } else {
         Err(IdentityError::Native(res))
     }
+}
+
+async fn run_register_with_default_roles<B>(
+    native: CombinedNativeManager<B>,
+    (input, default_roles): (RegistrationInput, Vec<String>),
+    _authority: IdentityAuthority<B>,
+    _policies: Arc<BridgePolicies>,
+) -> Result<AccountView, IdentityError>
+where
+    B: NativeBackend + UserRoleStore,
+    CombinedNativeManager<B>: SignInService,
+    <CombinedNativeManager<B> as SignInService>::UserManager:
+        UserPasswordManager + UserRoleManager,
+{
+    let user = native
+        .user_manager()
+        .create_with_password(input.user, &input.password)
+        .await
+        .map_err(IdentityError::Native)?;
+    for role_name in default_roles {
+        let res = native.user_manager().add_to_role(&user, &role_name).await;
+        if !res.succeeded() {
+            return Err(IdentityError::Native(res));
+        }
+    }
+    Ok(AccountView::from_user(&user))
+}
+
+async fn run_bootstrap_plan<B>(
+    native: CombinedNativeManager<B>,
+    plan: ParsedBootstrapPlan,
+    authority: IdentityAuthority<B>,
+    _policies: Arc<BridgePolicies>,
+) -> Result<(), IdentityError>
+where
+    B: NativeBackend + UserRoleStore + RoleStore + RoleClaimStore,
+    CombinedNativeManager<B>: SignInService + RoleLifecycleManager + RoleClaimManager,
+    <CombinedNativeManager<B> as SignInService>::UserManager:
+        UserLifecycleManager + UserPasswordManager + UserRoleManager,
+{
+    let lookup_norm = UpperInvariantLookupNormalizer::new();
+
+    for role_name in plan.roles {
+        let parsed = UserName::parse(&role_name)
+            .map_err(|_| IdentityError::Configuration("invalid bootstrap role name"))?;
+        let raw_norm = lookup_norm
+            .normalize_name(Some(parsed.as_str()))
+            .ok_or(IdentityError::Configuration("invalid bootstrap role normalization"))?;
+        let normalized = NormalizedUserName::parse(raw_norm)
+            .map_err(|_| IdentityError::Configuration("invalid bootstrap normalized role"))?;
+        let existing = authority
+            .backend()
+            .find_role_by_normalized_name(&normalized)
+            .await
+            .map_err(IdentityError::Store)?;
+        if existing.is_none() {
+            let _ = native.create(parsed).await.map_err(IdentityError::Native)?;
+        }
+    }
+
+    for (role_name, claim_type, claim_value) in plan.role_claims {
+        let raw_norm = lookup_norm
+            .normalize_name(Some(role_name.as_str()))
+            .ok_or(IdentityError::Configuration("invalid bootstrap role claim target"))?;
+        let normalized = NormalizedUserName::parse(raw_norm)
+            .map_err(|_| IdentityError::Configuration("invalid bootstrap normalized role"))?;
+        let role = authority
+            .backend()
+            .find_role_by_normalized_name(&normalized)
+            .await
+            .map_err(IdentityError::Store)?
+            .ok_or(IdentityError::Configuration("bootstrap role missing"))?;
+        let ct = ClaimType::parse(&claim_type)
+            .map_err(|_| IdentityError::Configuration("invalid bootstrap claim type"))?;
+        let cv = ClaimValue::parse(&claim_value)
+            .map_err(|_| IdentityError::Configuration("invalid bootstrap claim value"))?;
+        let claim = IdentityClaim::new(ct, cv);
+        let existing = authority
+            .backend()
+            .get_role_claims(&role.id())
+            .await
+            .map_err(IdentityError::Store)?;
+        if !existing
+            .iter()
+            .any(|c| c.claim_type() == claim.claim_type() && c.claim_value() == claim.claim_value())
+        {
+            let res = native.add_claim(&role, claim).await;
+            if !res.succeeded() {
+                return Err(IdentityError::Native(res));
+            }
+        }
+    }
+
+    for (username, password, roles) in plan.accounts {
+        let parsed = UserName::parse(&username)
+            .map_err(|_| IdentityError::Configuration("invalid bootstrap username"))?;
+        let raw_norm = lookup_norm
+            .normalize_name(Some(parsed.as_str()))
+            .ok_or(IdentityError::Configuration("invalid bootstrap username normalization"))?;
+        let norm_user = NormalizedUserName::parse(raw_norm)
+            .map_err(|_| IdentityError::Configuration("invalid bootstrap normalized username"))?;
+        let existing = authority
+            .backend()
+            .find_user_by_normalized_name(&norm_user)
+            .await
+            .map_err(IdentityError::Store)?;
+        let user = if let Some(u) = existing {
+            u
+        } else {
+            native
+                .user_manager()
+                .create_with_password(IdentityUser::with_user_name(parsed), &password)
+                .await
+                .map_err(IdentityError::Native)?
+        };
+        let current_roles = authority
+            .backend()
+            .get_user_roles(&user.id())
+            .await
+            .map_err(IdentityError::Store)?;
+        for role_name in roles {
+            let Some(norm_role) = lookup_norm.normalize_name(Some(role_name.as_str())) else {
+                return Err(IdentityError::Configuration("invalid bootstrap account role"));
+            };
+            let already = current_roles.iter().any(|r| {
+                lookup_norm
+                    .normalize_name(Some(r.as_str()))
+                    .is_some_and(|nr| nr == norm_role)
+            });
+            if !already {
+                let res = native.user_manager().add_to_role(&user, &role_name).await;
+                if !res.succeeded() {
+                    return Err(IdentityError::Native(res));
+                }
+            }
+        }
+    }
+
+    Ok(())
 }
 
 async fn run_update_security_stamp<B: NativeBackend>(
@@ -1352,33 +1883,54 @@ where
         .await
 }
 
-/// Decision closure payload matching `mutate_role_claim_effect` / `mutate_account_role_effect`.
-type BridgeDecisionPayload = (
+/// Decision closure payload matching real DB-backed `evaluate_bridge_admin_decision` closures.
+type BridgeDecisionPayload<B> = (
+    B,
+    Arc<AdminPolicyMap>,
     Arc<str>,
     Arc<str>,
     PermissionOperation,
-    Uuid,
     OffsetDateTime,
     PermissionTarget,
 );
 
 /// Tuple payload matching `IdentityDefinition::administer_role` (`add_role_claim`).
-type AdministerRoleClaimInput = (
+type AdministerRoleClaimInput<B> = (
     RoleGrant,
     PermissionOperation,
     IdentityClaim,
-    BridgeDecisionPayload,
+    BridgeDecisionPayload<B>,
 );
 
 /// Tuple payload matching `IdentityDefinition::administer_account_non_password` (`add_account_to_role`).
-type AdministerAccountRoleInput = (
+type AdministerAccountRoleInput<B> = (
     PermissionGrant,
     PermissionOperation,
     Arc<str>,
     Arc<str>,
     UserId,
     String,
-    BridgeDecisionPayload,
+    BridgeDecisionPayload<B>,
+);
+
+/// Tuple payload matching `IdentityDefinition::administer_account` (`mutate_user_claim_effect`).
+type AdministerAccountClaimInput<B> = (
+    PermissionGrant,
+    PermissionOperation,
+    Arc<str>,
+    Arc<str>,
+    UserId,
+    (IdentityClaim, bool),
+    BridgeDecisionPayload<B>,
+);
+
+/// Tuple payload matching `IdentityDefinition::accounts_page` / `roles_page` with real `decide` + `allow`.
+type AdministerPageInput<B> = (
+    ScopeGrant,
+    Option<UserId>,
+    NonZeroU16,
+    BridgeDecisionPayload<B>,
+    (B, Arc<AdminPolicyMap>),
 );
 
 /// Tuple payload matching `IdentityDefinition::deliver` (`DurableRequests::accept`).
@@ -1393,21 +1945,38 @@ type DeliverWitnessInput<B, Ac, Se, Ke, Co, De, No, Jo> = (
 /// Exact workflow witness for `IdentityDefinition::add_role_claim` (`administer_role`).
 async fn witness_administer_role_claim_workflow<B>(
     native: CombinedNativeManager<B>,
-    (grant, op_kind, claim, dec): AdministerRoleClaimInput,
+    (grant, op_kind, claim, dec): AdministerRoleClaimInput<B>,
     authority: IdentityAuthority<B>,
     _policies: Arc<BridgePolicies>,
 ) -> Result<(), IdentityError>
 where
-    B: NativeBackend + RoleClaimStore,
+    B: NativeBackend + UserClaimStore + UserRoleStore + RoleStore + RoleClaimStore,
     CombinedNativeManager<B>: RoleClaimManager,
 {
-    let (action, resource, op, rev, exp, target) = dec;
+    let (backend, admin_policies, action, resource, op, exp, target) = dec;
     let role = authority
-        .revalidate_role(&grant, &op_kind, move |_actor, a, r| {
-            let ok = a == action && r == resource;
+        .revalidate_role(&grant, &op_kind, move |actor_id, a, r| {
+            let backend = backend.clone();
+            let admin_policies = Arc::clone(&admin_policies);
+            let exp_act = Arc::clone(&action);
+            let exp_res = Arc::clone(&resource);
             let op_c = op.clone();
             let target_c = target.clone();
-            async move { Ok(make_decision(ok, rev, exp, target_c, op_c)) }
+            async move {
+                evaluate_bridge_admin_decision(
+                    &backend,
+                    actor_id,
+                    &admin_policies,
+                    &exp_act,
+                    &exp_res,
+                    &a,
+                    &r,
+                    target_c,
+                    op_c,
+                    exp,
+                )
+                .await
+            }
         })
         .await?;
     let _ = native.add_claim(&role, claim).await;
@@ -1417,23 +1986,40 @@ where
 /// Exact workflow witness for `IdentityDefinition::add_account_to_role` (`administer_account_non_password`).
 async fn witness_administer_account_role_workflow<B>(
     native: CombinedNativeManager<B>,
-    (grant, op_kind, req_action, req_resource, target_user, role_name, dec): AdministerAccountRoleInput,
+    (grant, op_kind, req_action, req_resource, target_user, role_name, dec): AdministerAccountRoleInput<B>,
     authority: IdentityAuthority<B>,
     _policies: Arc<BridgePolicies>,
 ) -> Result<(), IdentityError>
 where
-    B: NativeBackend + UserRoleStore,
+    B: NativeBackend + UserClaimStore + UserRoleStore + RoleStore + RoleClaimStore,
     CombinedNativeManager<B>: SignInService,
     <CombinedNativeManager<B> as SignInService>::UserManager:
         UserLifecycleManager + UserRoleManager,
 {
-    let (action, resource, op, rev, exp, target) = dec;
+    let (backend, admin_policies, action, resource, op, exp, target) = dec;
     let _ = authority
-        .revalidate_permission(&grant, &req_action, &req_resource, move |_actor, a, r| {
-            let ok = a == action && r == resource;
+        .revalidate_permission(&grant, &req_action, &req_resource, move |actor_id, a, r| {
+            let backend = backend.clone();
+            let admin_policies = Arc::clone(&admin_policies);
+            let exp_act = Arc::clone(&action);
+            let exp_res = Arc::clone(&resource);
             let op_c = op.clone();
             let target_c = target.clone();
-            async move { Ok(make_decision(ok, rev, exp, target_c, op_c)) }
+            async move {
+                evaluate_bridge_admin_decision(
+                    &backend,
+                    actor_id,
+                    &admin_policies,
+                    &exp_act,
+                    &exp_res,
+                    &a,
+                    &r,
+                    target_c,
+                    op_c,
+                    exp,
+                )
+                .await
+            }
         })
         .await?;
     if grant.operation() != &op_kind {
@@ -1447,6 +2033,105 @@ where
         .ok_or(IdentityError::Unauthorized)?;
     let _ = native.user_manager().add_to_role(&user, &role_name).await;
     Ok(())
+}
+
+/// Exact workflow witness for `IdentityDefinition::administer_account` (`mutate_user_claim_effect`).
+async fn witness_administer_account_claim_workflow<B>(
+    native: CombinedNativeManager<B>,
+    (grant, op_kind, req_action, req_resource, target_user, (claim, add), dec): AdministerAccountClaimInput<B>,
+    authority: IdentityAuthority<B>,
+    _policies: Arc<BridgePolicies>,
+) -> Result<(), IdentityError>
+where
+    B: NativeBackend + UserClaimStore + UserRoleStore + RoleStore + RoleClaimStore,
+    CombinedNativeManager<B>: SignInService,
+    <CombinedNativeManager<B> as SignInService>::UserManager: UserLifecycleManager,
+{
+    let (backend, admin_policies, action, resource, op, exp, target) = dec;
+    let _ = authority
+        .revalidate_permission(&grant, &req_action, &req_resource, move |actor_id, a, r| {
+            let backend = backend.clone();
+            let admin_policies = Arc::clone(&admin_policies);
+            let exp_act = Arc::clone(&action);
+            let exp_res = Arc::clone(&resource);
+            let op_c = op.clone();
+            let target_c = target.clone();
+            async move {
+                evaluate_bridge_admin_decision(
+                    &backend,
+                    actor_id,
+                    &admin_policies,
+                    &exp_act,
+                    &exp_res,
+                    &a,
+                    &r,
+                    target_c,
+                    op_c,
+                    exp,
+                )
+                .await
+            }
+        })
+        .await?;
+    if grant.operation() != &op_kind {
+        return Err(IdentityError::Unauthorized);
+    }
+    let user = native
+        .user_manager()
+        .find_by_id(&target_user)
+        .await
+        .map_err(IdentityError::Native)?
+        .ok_or(IdentityError::Unauthorized)?;
+    run_mutate_user_claim_op(native, user, (claim, add)).await
+}
+
+/// Exact workflow witness for `IdentityDefinition::accounts_page` / `roles_page` with real `decide` + `allow`.
+async fn witness_administer_page_workflow<B>(
+    _native: CombinedNativeManager<B>,
+    (scope, _after, _limit, dec, (allow_backend, allow_policies)): AdministerPageInput<B>,
+    authority: IdentityAuthority<B>,
+    _policies: Arc<BridgePolicies>,
+) -> Result<AccountViewPage, IdentityError>
+where
+    B: NativeBackend + UserClaimStore + UserRoleStore + RoleStore + RoleClaimStore,
+{
+    let (backend, admin_policies, action, resource, op, exp, target) = dec;
+    let actor = authority
+        .revalidate_scope(&scope, move |actor_id, a, r| {
+            let backend = backend.clone();
+            let admin_policies = Arc::clone(&admin_policies);
+            let exp_act = Arc::clone(&action);
+            let exp_res = Arc::clone(&resource);
+            let op_c = op.clone();
+            let target_c = target.clone();
+            async move {
+                evaluate_bridge_admin_decision(
+                    &backend,
+                    actor_id,
+                    &admin_policies,
+                    &exp_act,
+                    &exp_res,
+                    &a,
+                    &r,
+                    target_c,
+                    op_c,
+                    exp,
+                )
+                .await
+            }
+        })
+        .await?;
+    let _ = evaluate_bridge_page_allow(
+        &allow_backend,
+        actor.id(),
+        &allow_policies,
+        PermissionOperation::AccountsRead,
+    )
+    .await?;
+    Ok(AccountViewPage {
+        accounts: Vec::new(),
+        next: None,
+    })
 }
 
 /// Exact workflow witness for `IdentityDefinition::deliver` (`DurableRequests::accept`).
@@ -1746,6 +2431,8 @@ where
         + UserLockoutStore
         + UserClaimStore
         + UserRoleStore
+        + RoleStore
+        + RoleClaimStore
         + UserTwoFactorStore
         + UserAuthenticatorKeyStore
         + QueryableRoleStore,
@@ -1790,6 +2477,7 @@ where
         + BrowserContextStore
         + UserClaimStore
         + UserRoleStore
+        + RoleStore
         + RoleClaimStore
         + UserTwoFactorStore
         + UserAuthenticatorKeyStore
@@ -1820,66 +2508,24 @@ where
     let d5 = invoke_once_demand_for::<B, Ac, Se, Ke, Co, De, No, Jo, _, _, IdentityEffectEnv, _, _>(
         &witness_two_factor_login_workflow::<B>,
     )?;
-    let d6 = invoke_non_password_once_demand_for::<
-        B,
-        Ac,
-        Se,
-        Ke,
-        Co,
-        De,
-        No,
-        Jo,
-        _,
-        _,
-        IdentityEffectEnv,
-        _,
-        _,
-    >(&witness_store_session_workflow::<B, Ac, Se, Ke, Co, De, No, Jo>)?;
-    let d7 = invoke_non_password_once_demand_for::<
-        B,
-        Ac,
-        Se,
-        Ke,
-        Co,
-        De,
-        No,
-        Jo,
-        _,
-        _,
-        IdentityEffectEnv,
-        _,
-        _,
-    >(&witness_administer_role_claim_workflow::<B>)?;
-    let d8 = invoke_non_password_once_demand_for::<
-        B,
-        Ac,
-        Se,
-        Ke,
-        Co,
-        De,
-        No,
-        Jo,
-        _,
-        _,
-        IdentityEffectEnv,
-        _,
-        _,
-    >(&witness_administer_account_role_workflow::<B>)?;
-    let d9 = invoke_non_password_once_demand_for::<
-        B,
-        Ac,
-        Se,
-        Ke,
-        Co,
-        De,
-        No,
-        Jo,
-        _,
-        _,
-        IdentityEffectEnv,
-        _,
-        _,
-    >(&witness_deliver_workflow::<B, Ac, Se, Ke, Co, De, No, Jo>)?;
+    let d6 = invoke_non_password_once_demand_for::<B, Ac, Se, Ke, Co, De, No, Jo, _, _, IdentityEffectEnv, _, _>(
+        &witness_store_session_workflow::<B, Ac, Se, Ke, Co, De, No, Jo>,
+    )?;
+    let d7 = invoke_non_password_once_demand_for::<B, Ac, Se, Ke, Co, De, No, Jo, _, _, IdentityEffectEnv, _, _>(
+        &witness_administer_role_claim_workflow::<B>,
+    )?;
+    let d8 = invoke_non_password_once_demand_for::<B, Ac, Se, Ke, Co, De, No, Jo, _, _, IdentityEffectEnv, _, _>(
+        &witness_administer_account_role_workflow::<B>,
+    )?;
+    let d9 = invoke_non_password_once_demand_for::<B, Ac, Se, Ke, Co, De, No, Jo, _, _, IdentityEffectEnv, _, _>(
+        &witness_deliver_workflow::<B, Ac, Se, Ke, Co, De, No, Jo>,
+    )?;
+    let d10 = invoke_once_demand_for::<B, Ac, Se, Ke, Co, De, No, Jo, _, _, IdentityEffectEnv, _, _>(
+        &witness_administer_account_claim_workflow::<B>,
+    )?;
+    let d11 = invoke_non_password_once_demand_for::<B, Ac, Se, Ke, Co, De, No, Jo, _, _, IdentityEffectEnv, _, _>(
+        &witness_administer_page_workflow::<B>,
+    )?;
     d1.union(d2)?
         .union(d3)?
         .union(d4)?
@@ -1887,7 +2533,9 @@ where
         .union(d6)?
         .union(d7)?
         .union(d8)?
-        .union(d9)
+        .union(d9)?
+        .union(d10)?
+        .union(d11)
 }
 
 fn stack_custom_operation_demand<B, Ac, Se, Ke, Co, De, No, Jo>()
@@ -1897,6 +2545,7 @@ where
         + BrowserContextStore
         + UserClaimStore
         + UserRoleStore
+        + RoleStore
         + RoleClaimStore
         + UserTwoFactorStore
         + UserAuthenticatorKeyStore
@@ -1924,14 +2573,27 @@ where
         invoke_scoped_demand_for::<B, Ac, Se, Ke, Co, De, No, Jo, _, _, IdentityEffectEnv, _, _>(
             &run_authorize_permission::<B>,
         )?;
-    let d4 = invoke_once_demand_for::<B, Ac, Se, Ke, Co, De, No, Jo, _, _, IdentityEffectEnv, _, _>(
-        &run_mutate_user_claim::<B>,
-    )?;
+    let d4 =
+        invoke_scoped_demand_for::<B, Ac, Se, Ke, Co, De, No, Jo, _, _, IdentityEffectEnv, _, _>(
+            &run_authorize_policy::<B>,
+        )?;
     let d5 = invoke_once_demand_for::<B, Ac, Se, Ke, Co, De, No, Jo, _, _, IdentityEffectEnv, _, _>(
         &run_update_security_stamp::<B>,
     )?;
-    let d6 = stack_custom_workflow_witness_demand::<B, Ac, Se, Ke, Co, De, No, Jo>()?;
-    d1.union(d2)?.union(d3)?.union(d4)?.union(d5)?.union(d6)
+    let d6 = invoke_once_demand_for::<B, Ac, Se, Ke, Co, De, No, Jo, _, _, IdentityEffectEnv, _, _>(
+        &run_register_with_default_roles::<B>,
+    )?;
+    let d7 = invoke_once_demand_for::<B, Ac, Se, Ke, Co, De, No, Jo, _, _, IdentityEffectEnv, _, _>(
+        &run_bootstrap_plan::<B>,
+    )?;
+    let d8 = stack_custom_workflow_witness_demand::<B, Ac, Se, Ke, Co, De, No, Jo>()?;
+    d1.union(d2)?
+        .union(d3)?
+        .union(d4)?
+        .union(d5)?
+        .union(d6)?
+        .union(d7)?
+        .union(d8)
 }
 
 fn memory_keyring_operation_demand() -> Result<IdentityOperationDemand, MemoryError> {
@@ -2050,7 +2712,7 @@ fn identity_cleanup_payload_layout() -> Result<Layout, MemoryError> {
         Effect::<Option<PendingLoginGrant>, IdentityStatusOrError, IdentityEffectEnv>::sync_execution_layout()?,
         Effect::<Option<VersionedDocument<Vec<u8>>>, IdentityStatusOrError, IdentityEffectEnv>::sync_execution_layout()?,
         Effect::<AccountSnapshot<MemoryAccountSnapshots>, IdentityStatusOrError, IdentityEffectEnv>::sync_execution_layout()?,
-        Effect::<AuthorizedGrant, IdentityStatusOrError, IdentityEffectEnv>::sync_execution_layout()?,
+        Effect::<(AuthorizedGrant, Uuid, OffsetDateTime), IdentityStatusOrError, IdentityEffectEnv>::sync_execution_layout()?,
     ];
     let combined = combine_layouts(&base)?;
     #[cfg(feature = "sqlx-turso")]
@@ -2080,7 +2742,10 @@ fn identity_work_payload_layout() -> Result<Layout, MemoryError> {
         Effect::<(RecentSelfGrant, String, String), IdentityStatusOrError, IdentityEffectEnv>::sync_execution_layout()?,
         Effect::<(SelfGrant, http::HeaderMap), IdentityStatusOrError, IdentityEffectEnv>::sync_execution_layout()?,
         Effect::<(PendingLoginGrant, http::HeaderMap), IdentityStatusOrError, IdentityEffectEnv>::sync_execution_layout()?,
-        Effect::<(SelfGrant, Arc<str>, Arc<str>, PermissionTarget, PermissionOperation, Uuid, OffsetDateTime), IdentityStatusOrError, IdentityEffectEnv>::sync_execution_layout()?,
+        Effect::<(AuthorizeActor, Arc<str>, Arc<str>, PermissionTarget, PermissionOperation), IdentityStatusOrError, IdentityEffectEnv>::sync_execution_layout()?,
+        Effect::<(SelfGrant, RoleClaimAuthorizationPolicy), IdentityStatusOrError, IdentityEffectEnv>::sync_execution_layout()?,
+        Effect::<ParsedBootstrapPlan, IdentityStatusOrError, IdentityEffectEnv>::sync_execution_layout()?,
+        Effect::<(PermissionGrant, Arc<str>, Arc<str>, Uuid, OffsetDateTime, IdentityClaim), IdentityStatusOrError, IdentityEffectEnv>::sync_execution_layout()?,
         Effect::<(PermissionGrant, Arc<str>, Arc<str>, Uuid, OffsetDateTime, UserName, String), IdentityStatusOrError, IdentityEffectEnv>::sync_execution_layout()?,
         Effect::<(RoleGrant, RoleId, Arc<str>, Arc<str>, Uuid, OffsetDateTime, UserName, String), IdentityStatusOrError, IdentityEffectEnv>::sync_execution_layout()?,
         Effect::<(RoleGrant, RoleId, Arc<str>, Arc<str>, Uuid, OffsetDateTime, IdentityClaim), IdentityStatusOrError, IdentityEffectEnv>::sync_execution_layout()?,
@@ -2136,12 +2801,18 @@ fn bridge_wrapper_recipe_layout() -> Result<Layout, MemoryError> {
         try_sync_once_recipe_layout::<
             (
                 EffectServices,
-                AuthorizedGrant,
+                (AuthorizedGrant, Uuid, OffsetDateTime),
                 Arc<str>,
                 Arc<str>,
-                Uuid,
-                OffsetDateTime,
             ),
+            IdentityStatusOrError,
+        >(),
+        try_sync_once_recipe_layout::<
+            (EffectServices, u64, ParsedBootstrapPlan),
+            IdentityStatusOrError,
+        >(),
+        try_sync_once_recipe_layout::<
+            (EffectServices, u64, RoleClaimAuthorizationPolicy),
             IdentityStatusOrError,
         >(),
         try_sync_once_recipe_layout::<
@@ -2169,21 +2840,51 @@ fn bridge_wrapper_recipe_layout() -> Result<Layout, MemoryError> {
             ),
             IdentityStatusOrError,
             IdentityEffectEnv,
-            (MemoryBridgeDefinition, EffectServices, bool),
+            (
+                MemoryBridgeDefinition,
+                MemoryNativeBackend,
+                Arc<AdminPolicyMap>,
+                EffectServices,
+                bool,
+            ),
         >(),
         composition_recipe_layout::<
             (
-                SelfGrant,
+                AuthorizeActor,
                 Arc<str>,
                 Arc<str>,
                 PermissionTarget,
                 PermissionOperation,
-                Uuid,
-                OffsetDateTime,
             ),
             IdentityStatusOrError,
             IdentityEffectEnv,
-            (MemoryBridgeDefinition, EffectServices, bool),
+            (
+                MemoryBridgeDefinition,
+                Arc<AdminPolicyMap>,
+                EffectServices,
+                i64,
+                bool,
+            ),
+        >(),
+        composition_recipe_layout::<
+            (
+                PermissionGrant,
+                Arc<str>,
+                Arc<str>,
+                Uuid,
+                OffsetDateTime,
+                IdentityClaim,
+            ),
+            IdentityStatusOrError,
+            IdentityEffectEnv,
+            (
+                MemoryBridgeDefinition,
+                MemoryNativeBackend,
+                Arc<AdminPolicyMap>,
+                IdentityConstruction,
+                UserId,
+                bool,
+            ),
         >(),
         composition_recipe_layout::<
             (
@@ -2201,10 +2902,10 @@ fn bridge_wrapper_recipe_layout() -> Result<Layout, MemoryError> {
             ),
         >(),
         composition_recipe_layout::<
-            AuthorizedGrant,
+            (AuthorizedGrant, Uuid, OffsetDateTime),
             IdentityStatusOrError,
             IdentityEffectEnv,
-            (EffectServices, Arc<str>, Arc<str>, Uuid, OffsetDateTime),
+            (EffectServices, Arc<str>, Arc<str>),
         >(),
         composition_recipe_layout::<
             IssuedBearer,
@@ -2261,21 +2962,51 @@ fn bridge_wrapper_recipe_layout() -> Result<Layout, MemoryError> {
                 ),
                 IdentityStatusOrError,
                 IdentityEffectEnv,
-                (SqlxBridgeDefinition, EffectServices, bool),
+                (
+                    SqlxBridgeDefinition,
+                    SqlxIdentityStore,
+                    Arc<AdminPolicyMap>,
+                    EffectServices,
+                    bool,
+                ),
             >(),
             composition_recipe_layout::<
                 (
-                    SelfGrant,
+                    AuthorizeActor,
                     Arc<str>,
                     Arc<str>,
                     PermissionTarget,
                     PermissionOperation,
-                    Uuid,
-                    OffsetDateTime,
                 ),
                 IdentityStatusOrError,
                 IdentityEffectEnv,
-                (SqlxBridgeDefinition, EffectServices, bool),
+                (
+                    SqlxBridgeDefinition,
+                    Arc<AdminPolicyMap>,
+                    EffectServices,
+                    i64,
+                    bool,
+                ),
+            >(),
+            composition_recipe_layout::<
+                (
+                    PermissionGrant,
+                    Arc<str>,
+                    Arc<str>,
+                    Uuid,
+                    OffsetDateTime,
+                    IdentityClaim,
+                ),
+                IdentityStatusOrError,
+                IdentityEffectEnv,
+                (
+                    SqlxBridgeDefinition,
+                    SqlxIdentityStore,
+                    Arc<AdminPolicyMap>,
+                    IdentityConstruction,
+                    UserId,
+                    bool,
+                ),
             >(),
             composition_recipe_layout::<
                 (
@@ -2467,6 +3198,8 @@ pub struct IdentityBridgeInner {
     pub config: ParsedIdentityConfig,
     pub capacities: IdentityCapacities,
     pub tokio: SharedTokioHandle,
+    /// Single-use startup gate for `IdentityBootstrapHandle`; once claimed or sealed, bootstrap is impossible.
+    pub bootstrap_claimed: AtomicBool,
     // Declared LAST so every regional slot/buffer/frame releases back to `memory` before `memory` drops.
     pub memory: Arc<PreparedMemory<'static>>,
 }
@@ -3060,22 +3793,6 @@ where
     }
 }
 
-const fn make_decision(
-    allowed: bool,
-    revision: Uuid,
-    expires_at: OffsetDateTime,
-    target: PermissionTarget,
-    operation: PermissionOperation,
-) -> PermissionDecision {
-    PermissionDecision {
-        allowed,
-        revision,
-        expires_at,
-        target,
-        operation,
-    }
-}
-
 fn parse_permission_target(
     target_kind: u8,
     target_id: [u8; 16],
@@ -3180,6 +3897,7 @@ where
         + UserPasskeyStore
         + PasskeyChallengeStore
         + QueryableUserStore
+        + RoleStore
         + RoleClaimStore
         + QueryableRoleStore,
     Ac: AccountSnapshots + 'static,
@@ -3194,6 +3912,7 @@ where
         &self,
         svc: EffectServices,
         enabled_caps: u32,
+        default_roles: Vec<String>,
         username: String,
         password: String,
     ) -> IdentityEffect {
@@ -3224,13 +3943,15 @@ where
             storage: &outer_storage,
             program: prep,
             body: move |(parsed, username, password)| {
+                let reg_input = RegistrationInput {
+                    user: IdentityUser::with_user_name(parsed),
+                    password,
+                };
                 let core = identity! {
                     identity: &def,
                     storage: &svc.storage,
-                    register(RegistrationInput {
-                        user: IdentityUser::with_user_name(parsed),
-                        password,
-                    }),
+                    invoke_once((reg_input, default_roles.clone())),
+                    native: run_register_with_default_roles::<B>,
                 };
                 match svc.try_clone() {
                     Ok(svc_out) => effect! {
@@ -4352,6 +5073,8 @@ where
     fn authorize_permission_effect(
         &self,
         svc: EffectServices,
+        admin_policies: Arc<AdminPolicyMap>,
+        self_lifetime_secs: i64,
         actor_grant_id: u64,
         action: String,
         resource: String,
@@ -4359,6 +5082,7 @@ where
         target_id: [u8; 16],
         op_kind: u8,
         make_scope: bool,
+        use_recent: bool,
     ) -> IdentityEffect {
         let def = match self.definition.try_clone() {
             Ok(d) => d,
@@ -4376,21 +5100,21 @@ where
             once;
             storage: &outer_storage,
             body: move || {
-                let actor = svc_prep.grants.clone_self_grant(actor_grant_id)?;
+                let actor = if use_recent {
+                    AuthorizeActor::Recent(svc_prep.grants.take_recent_self(actor_grant_id)?)
+                } else {
+                    AuthorizeActor::Ordinary(svc_prep.grants.clone_self_grant(actor_grant_id)?)
+                };
                 let action_arc: Arc<str> = Arc::from(action);
                 let resource_arc: Arc<str> = Arc::from(resource);
                 let target = parse_permission_target(target_kind, target_id, &resource_arc)?;
                 let operation = parse_permission_operation(op_kind, &action_arc)?;
-                let revision = Uuid::from_u128(1);
-                let expires_at = actor.expires_at();
                 Ok::<_, IdentityStatusOrError>((
                     actor,
                     action_arc,
                     resource_arc,
                     target,
                     operation,
-                    revision,
-                    expires_at,
                 ))
             },
         };
@@ -4398,15 +5122,15 @@ where
             bind;
             storage: &outer_storage,
             program: prep,
-            body: move |(actor, action_arc, resource_arc, target, operation, revision, expires_at)| {
+            body: move |(actor, action_arc, resource_arc, target, operation)| {
                 let input = AuthorizePermissionInput {
                     actor,
                     action: Arc::clone(&action_arc),
                     resource: Arc::clone(&resource_arc),
                     target,
                     operation,
-                    revision,
-                    expires_at,
+                    admin_policies: Arc::clone(&admin_policies),
+                    self_lifetime_secs,
                     make_scope,
                 };
                 let core = identity! {
@@ -4420,7 +5144,7 @@ where
                         bind;
                         storage: &svc.storage,
                         program: core,
-                        body: move |authorized| {
+                        body: move |(authorized, revision, expires_at)| {
                             let action_m = Arc::clone(&action_arc);
                             let resource_m = Arc::clone(&resource_arc);
                             match svc_out.try_clone() {
@@ -4451,10 +5175,103 @@ where
         }
     }
 
+    fn authorize_policy_effect(
+        &self,
+        svc: EffectServices,
+        actor_grant_id: u64,
+        policy: RoleClaimAuthorizationPolicy,
+    ) -> IdentityEffect {
+        let def = match self.definition.try_clone() {
+            Ok(d) => d,
+            Err(mem) => return fail_memory(&svc.storage, mem),
+        };
+        let outer_storage = match svc.storage.try_clone() {
+            Ok(s) => s,
+            Err(mem) => return fail_memory(&svc.storage, mem),
+        };
+        let step_storage = match outer_storage.try_clone() {
+            Ok(s) => s,
+            Err(mem) => return fail_memory(&outer_storage, mem),
+        };
+        let prep = effect_try_sync! {
+            once;
+            storage: &outer_storage,
+            body: move || {
+                let actor = svc.grants.clone_self_grant(actor_grant_id)?;
+                Ok::<_, IdentityStatusOrError>((actor, policy))
+            },
+        };
+        effect! {
+            bind;
+            storage: &outer_storage,
+            program: prep,
+            body: move |(actor, policy)| {
+                let core = identity! {
+                    identity: &def,
+                    storage: &step_storage,
+                    authorize_once((actor, policy)),
+                    authorize: run_authorize_policy::<B>,
+                };
+                effect_map! {
+                    storage: &step_storage,
+                    program: core,
+                    map: |allowed| {
+                        let mut out = IdentityOpOutcome::ok();
+                        out.bool_val = u8::from(allowed);
+                        out
+                    },
+                }
+            },
+        }
+    }
+
+    fn bootstrap_apply_effect(
+        &self,
+        svc: EffectServices,
+        bootstrap_grant_id: u64,
+        plan: ParsedBootstrapPlan,
+    ) -> IdentityEffect {
+        let def = match self.definition.try_clone() {
+            Ok(d) => d,
+            Err(mem) => return fail_memory(&svc.storage, mem),
+        };
+        let outer_storage = match svc.storage.try_clone() {
+            Ok(s) => s,
+            Err(mem) => return fail_memory(&svc.storage, mem),
+        };
+        let step_storage = match outer_storage.try_clone() {
+            Ok(s) => s,
+            Err(mem) => return fail_memory(&outer_storage, mem),
+        };
+        let prep = effect_try_sync! {
+            once;
+            storage: &outer_storage,
+            body: move || {
+                svc.grants.take_bootstrap(bootstrap_grant_id)?;
+                Ok::<_, IdentityStatusOrError>(plan)
+            },
+        };
+        effect! {
+            bind;
+            storage: &outer_storage,
+            program: prep,
+            body: move |plan| then_ok(
+                &step_storage,
+                identity! {
+                    identity: &def,
+                    storage: &step_storage,
+                    invoke_once(plan),
+                    native: run_bootstrap_plan::<B>,
+                },
+            ),
+        }
+    }
+
     fn create_role_effect(
         &self,
         svc: EffectServices,
         enabled_caps: u32,
+        admin_policies: Arc<AdminPolicyMap>,
         perm_grant_id: u64,
         role_name: String,
     ) -> IdentityEffect {
@@ -4462,6 +5279,7 @@ where
             Ok(d) => d,
             Err(mem) => return fail_memory(&svc.storage, mem),
         };
+        let backend = self.backend.clone();
         let outer_storage = match svc.storage.try_clone() {
             Ok(s) => s,
             Err(mem) => return fail_memory(&svc.storage, mem),
@@ -4479,12 +5297,12 @@ where
                     CAP_ADMIN,
                     effect_server_identity::CapabilityName::Roles,
                 )?;
-                let (grant, action, resource, revision, expires_at) =
+                let (grant, action, resource, _revision, expires_at) =
                     svc_prep.grants.take_permission(perm_grant_id)?;
                 let parsed = UserName::parse(&role_name)
                     .map_err(|_| IdentityError::Configuration("invalid role name"))?;
                 Ok::<_, IdentityStatusOrError>((
-                    grant, action, resource, revision, expires_at, parsed, role_name,
+                    grant, action, resource, expires_at, parsed, role_name,
                 ))
             },
         };
@@ -4492,19 +5310,30 @@ where
             bind;
             storage: &outer_storage,
             program: prep,
-            body: move |(grant, action, resource, revision, expires_at, parsed, role_name)| {
+            body: move |(grant, action, resource, expires_at, parsed, role_name)| {
                 let exp_act = Arc::clone(&action);
                 let exp_res = Arc::clone(&resource);
-                let decide = move |_: UserId, a: Arc<str>, r: Arc<str>| {
-                    let ok = a == exp_act && r == exp_res;
+                let dec_backend = backend.clone();
+                let dec_policies = Arc::clone(&admin_policies);
+                let decide = move |actor_id: UserId, a: Arc<str>, r: Arc<str>| {
+                    let dec_backend = dec_backend.clone();
+                    let dec_policies = Arc::clone(&dec_policies);
+                    let exp_act = Arc::clone(&exp_act);
+                    let exp_res = Arc::clone(&exp_res);
                     async move {
-                        Ok(make_decision(
-                            ok,
-                            revision,
-                            expires_at,
+                        evaluate_bridge_admin_decision(
+                            &dec_backend,
+                            actor_id,
+                            &dec_policies,
+                            &exp_act,
+                            &exp_res,
+                            &a,
+                            &r,
                             PermissionTarget::Roles,
                             PermissionOperation::RoleCreate,
-                        ))
+                            expires_at,
+                        )
+                        .await
                     }
                 };
                 let core = identity! {
@@ -4551,6 +5380,7 @@ where
         &self,
         svc: EffectServices,
         enabled_caps: u32,
+        admin_policies: Arc<AdminPolicyMap>,
         role_grant_id: u64,
         new_name: String,
     ) -> IdentityEffect {
@@ -4558,6 +5388,7 @@ where
             Ok(d) => d,
             Err(mem) => return fail_memory(&svc.storage, mem),
         };
+        let backend = self.backend.clone();
         let outer_storage = match svc.storage.try_clone() {
             Ok(s) => s,
             Err(mem) => return fail_memory(&svc.storage, mem),
@@ -4575,12 +5406,12 @@ where
                     CAP_ADMIN,
                     effect_server_identity::CapabilityName::Roles,
                 )?;
-                let (grant, role_id, action, resource, revision, expires_at) =
+                let (grant, role_id, action, resource, _revision, expires_at) =
                     svc_prep.grants.take_role(role_grant_id)?;
                 let parsed = UserName::parse(&new_name)
                     .map_err(|_| IdentityError::Configuration("invalid role name"))?;
                 Ok::<_, IdentityStatusOrError>((
-                    grant, role_id, action, resource, revision, expires_at, parsed, new_name,
+                    grant, role_id, action, resource, expires_at, parsed, new_name,
                 ))
             },
         };
@@ -4588,17 +5419,28 @@ where
             bind;
             storage: &outer_storage,
             program: prep,
-            body: move |(grant, role_id, action, resource, revision, expires_at, parsed, new_name)| {
-                let decide = move |_: UserId, a: Arc<str>, r: Arc<str>| {
-                    let ok = a == action && r == resource;
+            body: move |(grant, role_id, action, resource, expires_at, parsed, new_name)| {
+                let dec_backend = backend.clone();
+                let dec_policies = Arc::clone(&admin_policies);
+                let decide = move |actor_id: UserId, a: Arc<str>, r: Arc<str>| {
+                    let dec_backend = dec_backend.clone();
+                    let dec_policies = Arc::clone(&dec_policies);
+                    let exp_act = Arc::clone(&action);
+                    let exp_res = Arc::clone(&resource);
                     async move {
-                        Ok(make_decision(
-                            ok,
-                            revision,
-                            expires_at,
+                        evaluate_bridge_admin_decision(
+                            &dec_backend,
+                            actor_id,
+                            &dec_policies,
+                            &exp_act,
+                            &exp_res,
+                            &a,
+                            &r,
                             PermissionTarget::Role(role_id),
                             PermissionOperation::RoleRename,
-                        ))
+                            expires_at,
+                        )
+                        .await
                     }
                 };
                 let core = identity! {
@@ -4645,12 +5487,14 @@ where
         &self,
         svc: EffectServices,
         enabled_caps: u32,
+        admin_policies: Arc<AdminPolicyMap>,
         role_grant_id: u64,
     ) -> IdentityEffect {
         let def = match self.definition.try_clone() {
             Ok(d) => d,
             Err(mem) => return fail_memory(&svc.storage, mem),
         };
+        let backend = self.backend.clone();
         let outer_storage = match svc.storage.try_clone() {
             Ok(s) => s,
             Err(mem) => return fail_memory(&svc.storage, mem),
@@ -4668,28 +5512,37 @@ where
                     CAP_ADMIN,
                     effect_server_identity::CapabilityName::Roles,
                 )?;
-                let (grant, role_id, action, resource, revision, expires_at) =
+                let (grant, role_id, action, resource, _revision, expires_at) =
                     svc.grants.take_role(role_grant_id)?;
-                Ok::<_, IdentityStatusOrError>((
-                    grant, role_id, action, resource, revision, expires_at,
-                ))
+                Ok::<_, IdentityStatusOrError>((grant, role_id, action, resource, expires_at))
             },
         };
         effect! {
             bind;
             storage: &outer_storage,
             program: prep,
-            body: move |(grant, role_id, action, resource, revision, expires_at)| {
-                let decide = move |_: UserId, a: Arc<str>, r: Arc<str>| {
-                    let ok = a == action && r == resource;
+            body: move |(grant, role_id, action, resource, expires_at)| {
+                let dec_backend = backend.clone();
+                let dec_policies = Arc::clone(&admin_policies);
+                let decide = move |actor_id: UserId, a: Arc<str>, r: Arc<str>| {
+                    let dec_backend = dec_backend.clone();
+                    let dec_policies = Arc::clone(&dec_policies);
+                    let exp_act = Arc::clone(&action);
+                    let exp_res = Arc::clone(&resource);
                     async move {
-                        Ok(make_decision(
-                            ok,
-                            revision,
-                            expires_at,
+                        evaluate_bridge_admin_decision(
+                            &dec_backend,
+                            actor_id,
+                            &dec_policies,
+                            &exp_act,
+                            &exp_res,
+                            &a,
+                            &r,
                             PermissionTarget::Role(role_id),
                             PermissionOperation::RoleDelete,
-                        ))
+                            expires_at,
+                        )
+                        .await
                     }
                 };
                 then_ok(
@@ -4705,10 +5558,12 @@ where
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn mutate_role_claim_effect(
         &self,
         svc: EffectServices,
         enabled_caps: u32,
+        admin_policies: Arc<AdminPolicyMap>,
         role_grant_id: u64,
         claim_type: String,
         claim_value: String,
@@ -4718,6 +5573,7 @@ where
             Ok(d) => d,
             Err(mem) => return fail_memory(&svc.storage, mem),
         };
+        let backend = self.backend.clone();
         let outer_storage = match svc.storage.try_clone() {
             Ok(s) => s,
             Err(mem) => return fail_memory(&svc.storage, mem),
@@ -4735,7 +5591,7 @@ where
                     CAP_ADMIN,
                     effect_server_identity::CapabilityName::Roles,
                 )?;
-                let (grant, role_id, action, resource, revision, expires_at) =
+                let (grant, role_id, action, resource, _revision, expires_at) =
                     svc.grants.take_role(role_grant_id)?;
                 let ct = ClaimType::parse(&claim_type)
                     .map_err(|_| IdentityError::Configuration("invalid claim type"))?;
@@ -4743,7 +5599,7 @@ where
                     .map_err(|_| IdentityError::Configuration("invalid claim value"))?;
                 let claim = IdentityClaim::new(ct, cv);
                 Ok::<_, IdentityStatusOrError>((
-                    grant, role_id, action, resource, revision, expires_at, claim,
+                    grant, role_id, action, resource, expires_at, claim,
                 ))
             },
         };
@@ -4751,23 +5607,34 @@ where
             bind;
             storage: &outer_storage,
             program: prep,
-            body: move |(grant, role_id, action, resource, revision, expires_at, claim)| {
+            body: move |(grant, role_id, action, resource, expires_at, claim)| {
                 let op = if add {
                     PermissionOperation::RoleClaimAdd
                 } else {
                     PermissionOperation::RoleClaimRemove
                 };
-                let decide = move |_, a: Arc<str>, r: Arc<str>| {
-                    let ok = a == action && r == resource;
+                let dec_backend = backend.clone();
+                let dec_policies = Arc::clone(&admin_policies);
+                let decide = move |actor_id: UserId, a: Arc<str>, r: Arc<str>| {
+                    let dec_backend = dec_backend.clone();
+                    let dec_policies = Arc::clone(&dec_policies);
+                    let exp_act = Arc::clone(&action);
+                    let exp_res = Arc::clone(&resource);
                     let op_c = op.clone();
                     async move {
-                        Ok(make_decision(
-                            ok,
-                            revision,
-                            expires_at,
+                        evaluate_bridge_admin_decision(
+                            &dec_backend,
+                            actor_id,
+                            &dec_policies,
+                            &exp_act,
+                            &exp_res,
+                            &a,
+                            &r,
                             PermissionTarget::Role(role_id),
                             op_c,
-                        ))
+                            expires_at,
+                        )
+                        .await
                     }
                 };
                 let core = if add {
@@ -4790,10 +5657,12 @@ where
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn mutate_account_role_effect(
         &self,
         svc: EffectServices,
         enabled_caps: u32,
+        admin_policies: Arc<AdminPolicyMap>,
         perm_grant_id: u64,
         target_user: UserId,
         role_name: String,
@@ -4803,6 +5672,7 @@ where
             Ok(d) => d,
             Err(mem) => return fail_memory(&svc.storage, mem),
         };
+        let backend = self.backend.clone();
         let outer_storage = match svc.storage.try_clone() {
             Ok(s) => s,
             Err(mem) => return fail_memory(&svc.storage, mem),
@@ -4820,18 +5690,16 @@ where
                     CAP_ADMIN,
                     effect_server_identity::CapabilityName::Roles,
                 )?;
-                let (grant, action, resource, revision, expires_at) =
+                let (grant, action, resource, _revision, expires_at) =
                     svc.grants.take_permission(perm_grant_id)?;
-                Ok::<_, IdentityStatusOrError>((
-                    grant, action, resource, revision, expires_at, role_name,
-                ))
+                Ok::<_, IdentityStatusOrError>((grant, action, resource, expires_at, role_name))
             },
         };
         effect! {
             bind;
             storage: &outer_storage,
             program: prep,
-            body: move |(grant, action, resource, revision, expires_at, role_name)| {
+            body: move |(grant, action, resource, expires_at, role_name)| {
                 let exp_act = Arc::clone(&action);
                 let exp_res = Arc::clone(&resource);
                 let op = if add {
@@ -4839,17 +5707,28 @@ where
                 } else {
                     PermissionOperation::MembershipRemove
                 };
-                let decide = move |_, a: Arc<str>, r: Arc<str>| {
-                    let ok = a == exp_act && r == exp_res;
+                let dec_backend = backend.clone();
+                let dec_policies = Arc::clone(&admin_policies);
+                let decide = move |actor_id: UserId, a: Arc<str>, r: Arc<str>| {
+                    let dec_backend = dec_backend.clone();
+                    let dec_policies = Arc::clone(&dec_policies);
+                    let exp_act = Arc::clone(&exp_act);
+                    let exp_res = Arc::clone(&exp_res);
                     let op_c = op.clone();
                     async move {
-                        Ok(make_decision(
-                            ok,
-                            revision,
-                            expires_at,
+                        evaluate_bridge_admin_decision(
+                            &dec_backend,
+                            actor_id,
+                            &dec_policies,
+                            &exp_act,
+                            &exp_res,
+                            &a,
+                            &r,
                             PermissionTarget::Account(target_user),
                             op_c,
-                        ))
+                            expires_at,
+                        )
+                        .await
                     }
                 };
                 let core = if add {
@@ -4877,7 +5756,8 @@ where
         &self,
         svc: EffectServices,
         enabled_caps: u32,
-        actor_grant_id: u64,
+        admin_policies: Arc<AdminPolicyMap>,
+        perm_grant_id: u64,
         target_user: UserId,
         claim_type: String,
         claim_value: String,
@@ -4887,6 +5767,7 @@ where
             Ok(d) => d,
             Err(mem) => return fail_memory(&svc.storage, mem),
         };
+        let backend = self.backend.clone();
         let outer_storage = match svc.storage.try_clone() {
             Ok(s) => s,
             Err(mem) => return fail_memory(&svc.storage, mem),
@@ -4904,28 +5785,62 @@ where
                     CAP_ADMIN,
                     effect_server_identity::CapabilityName::Roles,
                 )?;
-                let actor = svc.grants.clone_self_grant(actor_grant_id)?;
+                let (grant, action, resource, _revision, expires_at) =
+                    svc.grants.take_permission(perm_grant_id)?;
                 let ct = ClaimType::parse(&claim_type)
                     .map_err(|_| IdentityError::Configuration("invalid claim type"))?;
                 let cv = ClaimValue::parse(&claim_value)
                     .map_err(|_| IdentityError::Configuration("invalid claim value"))?;
                 let claim = IdentityClaim::new(ct, cv);
-                Ok::<_, IdentityStatusOrError>((actor, claim))
+                Ok::<_, IdentityStatusOrError>((grant, action, resource, expires_at, claim))
             },
         };
         effect! {
             bind;
             storage: &outer_storage,
             program: prep,
-            body: move |(actor, claim)| then_ok(
-                &step_storage,
-                identity! {
-                    identity: &def,
-                    storage: &step_storage,
-                    invoke_once((actor, target_user, claim, add)),
-                    native: run_mutate_user_claim::<B>,
-                },
-            ),
+            body: move |(grant, action, resource, expires_at, claim)| {
+                let exp_act = Arc::clone(&action);
+                let exp_res = Arc::clone(&resource);
+                let dec_backend = backend.clone();
+                let dec_policies = Arc::clone(&admin_policies);
+                let decide = move |actor_id: UserId, a: Arc<str>, r: Arc<str>| {
+                    let dec_backend = dec_backend.clone();
+                    let dec_policies = Arc::clone(&dec_policies);
+                    let exp_act = Arc::clone(&exp_act);
+                    let exp_res = Arc::clone(&exp_res);
+                    async move {
+                        evaluate_bridge_admin_decision(
+                            &dec_backend,
+                            actor_id,
+                            &dec_policies,
+                            &exp_act,
+                            &exp_res,
+                            &a,
+                            &r,
+                            PermissionTarget::Account(target_user),
+                            PermissionOperation::AccountMutation,
+                            expires_at,
+                        )
+                        .await
+                    }
+                };
+                let account_action = AccountAction {
+                    operation: PermissionOperation::AccountMutation,
+                    action,
+                    resource,
+                };
+                then_ok(
+                    &step_storage,
+                    identity! {
+                        identity: &def,
+                        storage: &step_storage,
+                        administer_account(grant, account_action, target_user, (claim, add)),
+                        decide: decide,
+                        operation: run_mutate_user_claim_op::<B>,
+                    },
+                )
+            },
         }
     }
 
@@ -4933,6 +5848,7 @@ where
         &self,
         svc: EffectServices,
         enabled_caps: u32,
+        admin_policies: Arc<AdminPolicyMap>,
         scope_grant_id: u64,
         limit: u16,
     ) -> IdentityEffect {
@@ -4940,6 +5856,7 @@ where
             Ok(d) => d,
             Err(mem) => return fail_memory(&svc.storage, mem),
         };
+        let backend = self.backend.clone();
         let outer_storage = match svc.storage.try_clone() {
             Ok(s) => s,
             Err(mem) => return fail_memory(&svc.storage, mem),
@@ -4959,26 +5876,52 @@ where
                 )?;
                 let lim = NonZeroU16::new(limit)
                     .ok_or(IdentityError::Configuration("page limit"))?;
-                let (scope, action, resource, revision, expires_at) =
+                let (scope, action, resource, _revision, expires_at) =
                     svc_prep.grants.take_scope(scope_grant_id)?;
-                Ok::<_, IdentityStatusOrError>((scope, action, resource, revision, expires_at, lim))
+                Ok::<_, IdentityStatusOrError>((scope, action, resource, expires_at, lim))
             },
         };
         effect! {
             bind;
             storage: &outer_storage,
             program: prep,
-            body: move |(scope, action, resource, revision, expires_at, lim)| {
-                let decide = move |_: UserId, a: Arc<str>, r: Arc<str>| {
-                    let ok = a == action && r == resource;
+            body: move |(scope, action, resource, expires_at, lim)| {
+                let dec_backend = backend.clone();
+                let dec_policies = Arc::clone(&admin_policies);
+                let decide = move |actor_id: UserId, a: Arc<str>, r: Arc<str>| {
+                    let dec_backend = dec_backend.clone();
+                    let dec_policies = Arc::clone(&dec_policies);
+                    let exp_act = Arc::clone(&action);
+                    let exp_res = Arc::clone(&resource);
                     async move {
-                        Ok(make_decision(
-                            ok,
-                            revision,
-                            expires_at,
+                        evaluate_bridge_admin_decision(
+                            &dec_backend,
+                            actor_id,
+                            &dec_policies,
+                            &exp_act,
+                            &exp_res,
+                            &a,
+                            &r,
                             PermissionTarget::Accounts,
                             PermissionOperation::AccountsRead,
-                        ))
+                            expires_at,
+                        )
+                        .await
+                    }
+                };
+                let allow_backend = backend.clone();
+                let allow_policies = Arc::clone(&admin_policies);
+                let allow = move |actor_id: UserId, _target: UserId| {
+                    let allow_backend = allow_backend.clone();
+                    let allow_policies = Arc::clone(&allow_policies);
+                    async move {
+                        evaluate_bridge_page_allow(
+                            &allow_backend,
+                            actor_id,
+                            &allow_policies,
+                            PermissionOperation::AccountsRead,
+                        )
+                        .await
                     }
                 };
                 let core = identity! {
@@ -4986,7 +5929,7 @@ where
                     storage: &svc.storage,
                     accounts_page(scope, None, lim),
                     decide: decide,
-                    allow |_actor, _target| { Ok(true) },
+                    allow: allow,
                 };
                 match svc.try_clone() {
                     Ok(s) => then_marshal(core, s, |page, s| {
@@ -5011,6 +5954,7 @@ where
         &self,
         svc: EffectServices,
         enabled_caps: u32,
+        admin_policies: Arc<AdminPolicyMap>,
         scope_grant_id: u64,
         limit: u16,
     ) -> IdentityEffect {
@@ -5018,6 +5962,7 @@ where
             Ok(d) => d,
             Err(mem) => return fail_memory(&svc.storage, mem),
         };
+        let backend = self.backend.clone();
         let outer_storage = match svc.storage.try_clone() {
             Ok(s) => s,
             Err(mem) => return fail_memory(&svc.storage, mem),
@@ -5037,26 +5982,52 @@ where
                 )?;
                 let lim = NonZeroU16::new(limit)
                     .ok_or(IdentityError::Configuration("page limit"))?;
-                let (scope, action, resource, revision, expires_at) =
+                let (scope, action, resource, _revision, expires_at) =
                     svc_prep.grants.take_scope(scope_grant_id)?;
-                Ok::<_, IdentityStatusOrError>((scope, action, resource, revision, expires_at, lim))
+                Ok::<_, IdentityStatusOrError>((scope, action, resource, expires_at, lim))
             },
         };
         effect! {
             bind;
             storage: &outer_storage,
             program: prep,
-            body: move |(scope, action, resource, revision, expires_at, lim)| {
-                let decide = move |_: UserId, a: Arc<str>, r: Arc<str>| {
-                    let ok = a == action && r == resource;
+            body: move |(scope, action, resource, expires_at, lim)| {
+                let dec_backend = backend.clone();
+                let dec_policies = Arc::clone(&admin_policies);
+                let decide = move |actor_id: UserId, a: Arc<str>, r: Arc<str>| {
+                    let dec_backend = dec_backend.clone();
+                    let dec_policies = Arc::clone(&dec_policies);
+                    let exp_act = Arc::clone(&action);
+                    let exp_res = Arc::clone(&resource);
                     async move {
-                        Ok(make_decision(
-                            ok,
-                            revision,
-                            expires_at,
+                        evaluate_bridge_admin_decision(
+                            &dec_backend,
+                            actor_id,
+                            &dec_policies,
+                            &exp_act,
+                            &exp_res,
+                            &a,
+                            &r,
                             PermissionTarget::Roles,
                             PermissionOperation::RolesRead,
-                        ))
+                            expires_at,
+                        )
+                        .await
+                    }
+                };
+                let allow_backend = backend.clone();
+                let allow_policies = Arc::clone(&admin_policies);
+                let allow = move |actor_id: UserId, _role: RoleId| {
+                    let allow_backend = allow_backend.clone();
+                    let allow_policies = Arc::clone(&allow_policies);
+                    async move {
+                        evaluate_bridge_page_allow(
+                            &allow_backend,
+                            actor_id,
+                            &allow_policies,
+                            PermissionOperation::RolesRead,
+                        )
+                        .await
                     }
                 };
                 let core = identity! {
@@ -5064,7 +6035,7 @@ where
                     storage: &svc.storage,
                     roles_page(scope, None, lim),
                     decide: decide,
-                    allow |_actor, _role| { Ok(true) },
+                    allow: allow,
                 };
                 match svc.try_clone() {
                     Ok(s) => then_marshal(core, s, |page, s| {
@@ -6716,7 +7687,8 @@ impl IdentityBridgeInner {
             Err(mem) => return self.refuse_effect(mem),
         };
         let caps = self.config.enabled_capabilities;
-        dispatch_stack!(self, s => s.register_effect(svc, caps, username, password))
+        let default_roles = self.config.default_registration_roles.clone();
+        dispatch_stack!(self, s => s.register_effect(svc, caps, default_roles, username, password))
     }
 
     pub fn effect_login(
@@ -6936,10 +7908,14 @@ impl IdentityBridgeInner {
             Ok(s) => s,
             Err(mem) => return self.refuse_effect(mem),
         };
+        let admin_policies = Arc::clone(&self.config.admin_policies);
+        let self_lifetime_secs = self.config.self_lifetime_secs;
         dispatch_stack!(
             self,
             s => s.authorize_permission_effect(
                 svc,
+                admin_policies,
+                self_lifetime_secs,
                 actor_grant_id,
                 action,
                 resource,
@@ -6947,8 +7923,90 @@ impl IdentityBridgeInner {
                 target_id,
                 op_kind,
                 make_scope,
+                false,
             )
         )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn effect_authorize_once_recent(
+        &self,
+        recent_grant_id: u64,
+        action: String,
+        resource: String,
+        target_kind: u8,
+        target_id: [u8; 16],
+        op_kind: u8,
+        make_scope: bool,
+    ) -> IdentityEffect {
+        let svc = match self.services() {
+            Ok(s) => s,
+            Err(mem) => return self.refuse_effect(mem),
+        };
+        let admin_policies = Arc::clone(&self.config.admin_policies);
+        let self_lifetime_secs = self.config.self_lifetime_secs;
+        dispatch_stack!(
+            self,
+            s => s.authorize_permission_effect(
+                svc,
+                admin_policies,
+                self_lifetime_secs,
+                recent_grant_id,
+                action,
+                resource,
+                target_kind,
+                target_id,
+                op_kind,
+                make_scope,
+                true,
+            )
+        )
+    }
+
+    pub fn effect_authorize_policy(
+        &self,
+        actor_grant_id: u64,
+        policy: RoleClaimAuthorizationPolicy,
+    ) -> IdentityEffect {
+        let svc = match self.services() {
+            Ok(s) => s,
+            Err(mem) => return self.refuse_effect(mem),
+        };
+        dispatch_stack!(self, s => s.authorize_policy_effect(svc, actor_grant_id, policy))
+    }
+
+    /// Acquire the single-use startup `Bootstrap` grant handle.
+    ///
+    /// # Errors
+    /// Returns `IdentityStatus::Unauthorized` if bootstrap was already claimed or sealed.
+    pub fn acquire_bootstrap_grant(&self) -> Result<u64, IdentityStatus> {
+        if self
+            .bootstrap_claimed
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return Err(IdentityStatus::Unauthorized);
+        }
+        self.grants
+            .try_insert(GrantEntry::Bootstrap)
+            .map_err(|e| IdentityStatus::from_identity_error(&e).0)
+    }
+
+    /// Permanently seal the startup bootstrap gate so no bootstrap handle can ever be acquired.
+    pub fn seal_bootstrap(&self) {
+        self.bootstrap_claimed.store(true, Ordering::Release);
+    }
+
+    pub fn effect_bootstrap_apply(
+        &self,
+        bootstrap_grant_id: u64,
+        plan: ParsedBootstrapPlan,
+    ) -> IdentityEffect {
+        let svc = match self.services() {
+            Ok(s) => s,
+            Err(mem) => return self.refuse_effect(mem),
+        };
+        dispatch_stack!(self, s => s.bootstrap_apply_effect(svc, bootstrap_grant_id, plan))
     }
 
     pub fn effect_create_role(&self, perm_grant_id: u64, role_name: String) -> IdentityEffect {
@@ -6957,7 +8015,11 @@ impl IdentityBridgeInner {
             Err(mem) => return self.refuse_effect(mem),
         };
         let caps = self.config.enabled_capabilities;
-        dispatch_stack!(self, s => s.create_role_effect(svc, caps, perm_grant_id, role_name))
+        let admin_policies = Arc::clone(&self.config.admin_policies);
+        dispatch_stack!(
+            self,
+            s => s.create_role_effect(svc, caps, admin_policies, perm_grant_id, role_name)
+        )
     }
 
     pub fn effect_rename_role(&self, role_grant_id: u64, new_name: String) -> IdentityEffect {
@@ -6966,7 +8028,11 @@ impl IdentityBridgeInner {
             Err(mem) => return self.refuse_effect(mem),
         };
         let caps = self.config.enabled_capabilities;
-        dispatch_stack!(self, s => s.rename_role_effect(svc, caps, role_grant_id, new_name))
+        let admin_policies = Arc::clone(&self.config.admin_policies);
+        dispatch_stack!(
+            self,
+            s => s.rename_role_effect(svc, caps, admin_policies, role_grant_id, new_name)
+        )
     }
 
     pub fn effect_delete_role(&self, role_grant_id: u64) -> IdentityEffect {
@@ -6975,7 +8041,8 @@ impl IdentityBridgeInner {
             Err(mem) => return self.refuse_effect(mem),
         };
         let caps = self.config.enabled_capabilities;
-        dispatch_stack!(self, s => s.delete_role_effect(svc, caps, role_grant_id))
+        let admin_policies = Arc::clone(&self.config.admin_policies);
+        dispatch_stack!(self, s => s.delete_role_effect(svc, caps, admin_policies, role_grant_id))
     }
 
     pub fn effect_mutate_role_claim(
@@ -6990,9 +8057,18 @@ impl IdentityBridgeInner {
             Err(mem) => return self.refuse_effect(mem),
         };
         let caps = self.config.enabled_capabilities;
+        let admin_policies = Arc::clone(&self.config.admin_policies);
         dispatch_stack!(
             self,
-            s => s.mutate_role_claim_effect(svc, caps, role_grant_id, claim_type, claim_value, add)
+            s => s.mutate_role_claim_effect(
+                svc,
+                caps,
+                admin_policies,
+                role_grant_id,
+                claim_type,
+                claim_value,
+                add,
+            )
         )
     }
 
@@ -7008,15 +8084,24 @@ impl IdentityBridgeInner {
             Err(mem) => return self.refuse_effect(mem),
         };
         let caps = self.config.enabled_capabilities;
+        let admin_policies = Arc::clone(&self.config.admin_policies);
         dispatch_stack!(
             self,
-            s => s.mutate_account_role_effect(svc, caps, perm_grant_id, target_user, role_name, add)
+            s => s.mutate_account_role_effect(
+                svc,
+                caps,
+                admin_policies,
+                perm_grant_id,
+                target_user,
+                role_name,
+                add,
+            )
         )
     }
 
     pub fn effect_mutate_user_claim(
         &self,
-        actor_grant_id: u64,
+        perm_grant_id: u64,
         target_user: UserId,
         claim_type: String,
         claim_value: String,
@@ -7027,12 +8112,14 @@ impl IdentityBridgeInner {
             Err(mem) => return self.refuse_effect(mem),
         };
         let caps = self.config.enabled_capabilities;
+        let admin_policies = Arc::clone(&self.config.admin_policies);
         dispatch_stack!(
             self,
             s => s.mutate_user_claim_effect(
                 svc,
                 caps,
-                actor_grant_id,
+                admin_policies,
+                perm_grant_id,
                 target_user,
                 claim_type,
                 claim_value,
@@ -7047,7 +8134,11 @@ impl IdentityBridgeInner {
             Err(mem) => return self.refuse_effect(mem),
         };
         let caps = self.config.enabled_capabilities;
-        dispatch_stack!(self, s => s.accounts_page_effect(svc, caps, scope_grant_id, limit))
+        let admin_policies = Arc::clone(&self.config.admin_policies);
+        dispatch_stack!(
+            self,
+            s => s.accounts_page_effect(svc, caps, admin_policies, scope_grant_id, limit)
+        )
     }
 
     pub fn effect_roles_page(&self, scope_grant_id: u64, limit: u16) -> IdentityEffect {
@@ -7056,7 +8147,11 @@ impl IdentityBridgeInner {
             Err(mem) => return self.refuse_effect(mem),
         };
         let caps = self.config.enabled_capabilities;
-        dispatch_stack!(self, s => s.roles_page_effect(svc, caps, scope_grant_id, limit))
+        let admin_policies = Arc::clone(&self.config.admin_policies);
+        dispatch_stack!(
+            self,
+            s => s.roles_page_effect(svc, caps, admin_policies, scope_grant_id, limit)
+        )
     }
 
     pub fn effect_reset_authenticator(&self, recent_grant_id: u64) -> IdentityEffect {
@@ -7887,6 +8982,47 @@ impl IdentityBridgeInner {
         .await
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub async fn op_authorize_once_recent(
+        &self,
+        recent_grant_id: u64,
+        action: String,
+        resource: String,
+        target_kind: u8,
+        target_id: [u8; 16],
+        op_kind: u8,
+        make_scope: bool,
+    ) -> IdentityOpOutcome {
+        self.run_identity_effect(self.effect_authorize_once_recent(
+            recent_grant_id,
+            action,
+            resource,
+            target_kind,
+            target_id,
+            op_kind,
+            make_scope,
+        ))
+        .await
+    }
+
+    pub async fn op_authorize_policy(
+        &self,
+        actor_grant_id: u64,
+        policy: RoleClaimAuthorizationPolicy,
+    ) -> IdentityOpOutcome {
+        self.run_identity_effect(self.effect_authorize_policy(actor_grant_id, policy))
+            .await
+    }
+
+    pub async fn op_bootstrap_apply(
+        &self,
+        bootstrap_grant_id: u64,
+        plan: ParsedBootstrapPlan,
+    ) -> IdentityOpOutcome {
+        self.run_identity_effect(self.effect_bootstrap_apply(bootstrap_grant_id, plan))
+            .await
+    }
+
     pub async fn op_create_role(&self, perm_grant_id: u64, role_name: String) -> IdentityOpOutcome {
         self.run_identity_effect(self.effect_create_role(perm_grant_id, role_name))
             .await
@@ -7936,14 +9072,14 @@ impl IdentityBridgeInner {
 
     pub async fn op_mutate_user_claim(
         &self,
-        actor_grant_id: u64,
+        perm_grant_id: u64,
         target_user: UserId,
         claim_type: String,
         claim_value: String,
         add: bool,
     ) -> IdentityOpOutcome {
         self.run_identity_effect(self.effect_mutate_user_claim(
-            actor_grant_id,
+            perm_grant_id,
             target_user,
             claim_type,
             claim_value,
@@ -8601,6 +9737,7 @@ impl IdentityBridgeHandle {
             config,
             capacities,
             tokio,
+            bootstrap_claimed: AtomicBool::new(false),
             memory,
         });
         Ok(Self { inner })
@@ -8638,17 +9775,10 @@ impl IdentityBridgeHandle {
         let challenge_cap = parse_nonzero_u32(capacities.challenge_capacity)?;
 
         let (recipes, run_frames, grants) = prepare_meta_resources(&memory, &capacities)?;
-        let host_cancel = tokio
-            .cancellation
-            .try_clone()
-            .map_err(IdentityStatus::from_memory)?;
+        let host_cancel = tokio.cancellation.try_clone().map_err(IdentityStatus::from_memory)?;
         let effect_env = Arc::new(IdentityEffectEnv::new(host_cancel));
-
         let admission = PreparedProviderAdmission::prepare(
-            &memory,
-            REGION_ID_ADMISSION,
-            wf_adm,
-            IDENTITY_CANCEL_LISTENERS,
+            &memory, REGION_ID_ADMISSION, wf_adm, IDENTITY_CANCEL_LISTENERS,
         )
         .map_err(IdentityStatus::from_memory)?;
         let crypto = Arc::new(
@@ -8726,6 +9856,7 @@ impl IdentityBridgeHandle {
             config,
             capacities,
             tokio,
+            bootstrap_claimed: AtomicBool::new(false),
             memory,
         });
         Ok(Self { inner })

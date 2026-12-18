@@ -4,6 +4,233 @@ from effect import Defect, LibraryDefect, MemoryError, Refusal
 from effect.core.capture import UnsafeAuditedCapture
 
 
+enum OtelErrorKind(
+    Equatable,
+    TrivialRegisterPassable,
+    UnsafeAuditedCapture,
+    Writable,
+):
+    """Typed Mojo 1.3 error category for `mpkgs/effect_otel`."""
+
+    case invalid
+    case memory_no_slot
+    case memory_too_large
+    case memory_budget
+    case memory_closed
+    case memory_busy
+    case config
+    case provider_closed
+    case no_active_span
+    case parent
+    case invalid_metric_def
+    case conflicting_metric_def
+    case metric_capacity
+    case metric_wrong_kind
+    case metric_precision_loss
+    case export_config_batch
+    case export_config_metrics
+    case lifecycle_acquire
+    case lifecycle_close
+    case lifecycle_observe
+    case shutdown_refusal
+    case buffer_too_small
+    case defect
+
+    @staticmethod
+    @inline(.always)
+    def audit_capture():
+        pass
+
+    def to_status(self) -> Int32:
+        """Map to the authoritative C-ABI status code in `effect_otel_bridge::abi`."""
+        match self:
+            case .invalid:
+                return OtelError.Invalid
+            case .memory_no_slot:
+                return OtelError.MemoryNoSlot
+            case .memory_too_large:
+                return OtelError.MemoryTooLarge
+            case .memory_budget:
+                return OtelError.MemoryBudget
+            case .memory_closed:
+                return OtelError.MemoryClosed
+            case .memory_busy:
+                return OtelError.MemoryBusy
+            case .config:
+                return OtelError.Config
+            case .provider_closed:
+                return OtelError.ProviderClosed
+            case .no_active_span:
+                return OtelError.NoActiveSpan
+            case .parent:
+                return OtelError.Parent
+            case .invalid_metric_def:
+                return OtelError.InvalidMetricDef
+            case .conflicting_metric_def:
+                return OtelError.ConflictingMetricDef
+            case .metric_capacity:
+                return OtelError.MetricCapacity
+            case .metric_wrong_kind:
+                return OtelError.MetricWrongKind
+            case .metric_precision_loss:
+                return OtelError.MetricPrecisionLoss
+            case .export_config_batch:
+                return OtelError.ExportConfigBatch
+            case .export_config_metrics:
+                return OtelError.ExportConfigMetrics
+            case .lifecycle_acquire:
+                return OtelError.LifecycleAcquire
+            case .lifecycle_close:
+                return OtelError.LifecycleClose
+            case .lifecycle_observe:
+                return OtelError.LifecycleObserve
+            case .shutdown_refusal:
+                return OtelError.ShutdownRefusal
+            case .buffer_too_small:
+                return OtelError.BufferTooSmall
+            case .defect:
+                return OtelError.DefectCode
+
+    @staticmethod
+    def from_status(status: Int32) -> Self:
+        """Decode a C-ABI status code into `OtelErrorKind`."""
+        match status:
+            case OtelError.Invalid:
+                return .invalid
+            case OtelError.MemoryNoSlot:
+                return .memory_no_slot
+            case OtelError.MemoryTooLarge:
+                return .memory_too_large
+            case OtelError.MemoryBudget:
+                return .memory_budget
+            case OtelError.MemoryClosed:
+                return .memory_closed
+            case OtelError.MemoryBusy:
+                return .memory_busy
+            case OtelError.Config:
+                return .config
+            case OtelError.ProviderClosed:
+                return .provider_closed
+            case OtelError.NoActiveSpan:
+                return .no_active_span
+            case OtelError.Parent:
+                return .parent
+            case OtelError.InvalidMetricDef:
+                return .invalid_metric_def
+            case OtelError.ConflictingMetricDef:
+                return .conflicting_metric_def
+            case OtelError.MetricCapacity:
+                return .metric_capacity
+            case OtelError.MetricWrongKind:
+                return .metric_wrong_kind
+            case OtelError.MetricPrecisionLoss:
+                return .metric_precision_loss
+            case OtelError.ExportConfigBatch:
+                return .export_config_batch
+            case OtelError.ExportConfigMetrics:
+                return .export_config_metrics
+            case OtelError.LifecycleAcquire:
+                return .lifecycle_acquire
+            case OtelError.LifecycleClose:
+                return .lifecycle_close
+            case OtelError.LifecycleObserve:
+                return .lifecycle_observe
+            case OtelError.ShutdownRefusal:
+                return .shutdown_refusal
+            case OtelError.BufferTooSmall:
+                return .buffer_too_small
+            case _:
+                return .defect
+
+    def is_memory(self) -> Bool:
+        match self:
+            case .memory_no_slot | .memory_too_large | .memory_budget:
+                return True
+            case .memory_closed | .memory_busy:
+                return True
+            case .invalid | .config | .provider_closed | .no_active_span | .parent:
+                return False
+            case .invalid_metric_def | .conflicting_metric_def | .metric_capacity:
+                return False
+            case .metric_wrong_kind | .metric_precision_loss:
+                return False
+            case .export_config_batch | .export_config_metrics:
+                return False
+            case .lifecycle_acquire | .lifecycle_close | .lifecycle_observe:
+                return False
+            case .shutdown_refusal | .buffer_too_small | .defect:
+                return False
+
+    def is_metric_error(self) -> Bool:
+        match self:
+            case .invalid_metric_def | .conflicting_metric_def | .metric_capacity:
+                return True
+            case .metric_wrong_kind | .metric_precision_loss:
+                return True
+            case .invalid | .memory_no_slot | .memory_too_large | .memory_budget:
+                return False
+            case .memory_closed | .memory_busy | .config | .provider_closed:
+                return False
+            case .no_active_span | .parent | .export_config_batch:
+                return False
+            case .export_config_metrics | .lifecycle_acquire | .lifecycle_close:
+                return False
+            case .lifecycle_observe | .shutdown_refusal | .buffer_too_small | .defect:
+                return False
+
+    def __eq__(self, other: Self) -> Bool:
+        return self.to_status() == other.to_status()
+
+    def write_to(self, mut writer: Some[Writer]):
+        match self:
+            case .invalid:
+                writer.write("OtelErrorKind.invalid")
+            case .memory_no_slot:
+                writer.write("OtelErrorKind.memory_no_slot")
+            case .memory_too_large:
+                writer.write("OtelErrorKind.memory_too_large")
+            case .memory_budget:
+                writer.write("OtelErrorKind.memory_budget")
+            case .memory_closed:
+                writer.write("OtelErrorKind.memory_closed")
+            case .memory_busy:
+                writer.write("OtelErrorKind.memory_busy")
+            case .config:
+                writer.write("OtelErrorKind.config")
+            case .provider_closed:
+                writer.write("OtelErrorKind.provider_closed")
+            case .no_active_span:
+                writer.write("OtelErrorKind.no_active_span")
+            case .parent:
+                writer.write("OtelErrorKind.parent")
+            case .invalid_metric_def:
+                writer.write("OtelErrorKind.invalid_metric_def")
+            case .conflicting_metric_def:
+                writer.write("OtelErrorKind.conflicting_metric_def")
+            case .metric_capacity:
+                writer.write("OtelErrorKind.metric_capacity")
+            case .metric_wrong_kind:
+                writer.write("OtelErrorKind.metric_wrong_kind")
+            case .metric_precision_loss:
+                writer.write("OtelErrorKind.metric_precision_loss")
+            case .export_config_batch:
+                writer.write("OtelErrorKind.export_config_batch")
+            case .export_config_metrics:
+                writer.write("OtelErrorKind.export_config_metrics")
+            case .lifecycle_acquire:
+                writer.write("OtelErrorKind.lifecycle_acquire")
+            case .lifecycle_close:
+                writer.write("OtelErrorKind.lifecycle_close")
+            case .lifecycle_observe:
+                writer.write("OtelErrorKind.lifecycle_observe")
+            case .shutdown_refusal:
+                writer.write("OtelErrorKind.shutdown_refusal")
+            case .buffer_too_small:
+                writer.write("OtelErrorKind.buffer_too_small")
+            case .defect:
+                writer.write("OtelErrorKind.defect")
+
+
 @fieldwise_init
 struct OtelError(
     Copyable,
@@ -64,6 +291,13 @@ struct OtelError(
         return Self(status, 0, 0, 0)
 
     @staticmethod
+    def from_kind(kind: OtelErrorKind) -> Self:
+        return Self(kind.to_status(), 0, 0, 0)
+
+    def kind(self) -> OtelErrorKind:
+        return OtelErrorKind.from_status(self.code)
+
+    @staticmethod
     def from_memory(error: MemoryError) -> Self:
         var status = Self.MemoryBudget
         if (
@@ -115,35 +349,54 @@ struct OtelError(
         return Self(Self.DefectCode, 0, 0, 0)
 
     def is_memory(self) -> Bool:
-        return self.code >= Self.MemoryNoSlot and self.code <= Self.MemoryBusy
+        return self.kind().is_memory()
 
     def is_provider_closed(self) -> Bool:
-        return self.code == Self.ProviderClosed
+        return self.kind() == OtelErrorKind.provider_closed
 
     def is_metric_error(self) -> Bool:
-        return (
-            self.code >= Self.InvalidMetricDef
-            and self.code <= Self.MetricPrecisionLoss
-        )
+        return self.kind().is_metric_error()
 
     def to_defect(self) -> Defect:
-        if self.is_memory() or self.code == Self.MetricCapacity:
-            return Defect.library(LibraryDefect.ProviderCapacityFull)
-        if self.code == Self.ProviderClosed:
-            return Defect.library(LibraryDefect.ProviderClosed)
-        if self.code == Self.Invalid:
-            return Defect(
-                Self.DefectInvalid, "effect_otel invalid argument or UTF-8"
-            )
-        if self.code == Self.Config:
-            return Defect(
-                Self.DefectConfig, "effect_otel invalid configuration"
-            )
-        if self.code == Self.NoActiveSpan:
-            return Defect(Self.DefectNoActiveSpan, "effect_otel no active span")
-        return Defect(
-            Self.DefectNativeBridge, "effect_otel native bridge defect"
-        )
+        match self.kind():
+            case .memory_no_slot | .memory_too_large | .memory_budget:
+                return Defect.library(LibraryDefect.ProviderCapacityFull)
+            case .memory_closed | .memory_busy | .metric_capacity:
+                return Defect.library(LibraryDefect.ProviderCapacityFull)
+            case .provider_closed:
+                return Defect.library(LibraryDefect.ProviderClosed)
+            case .invalid:
+                return Defect(
+                    Self.DefectInvalid, "effect_otel invalid argument or UTF-8"
+                )
+            case .config:
+                return Defect(
+                    Self.DefectConfig, "effect_otel invalid configuration"
+                )
+            case .no_active_span:
+                return Defect(
+                    Self.DefectNoActiveSpan, "effect_otel no active span"
+                )
+            case .parent | .invalid_metric_def | .conflicting_metric_def:
+                return Defect(
+                    Self.DefectNativeBridge, "effect_otel native bridge defect"
+                )
+            case .metric_wrong_kind | .metric_precision_loss:
+                return Defect(
+                    Self.DefectNativeBridge, "effect_otel native bridge defect"
+                )
+            case .export_config_batch | .export_config_metrics:
+                return Defect(
+                    Self.DefectNativeBridge, "effect_otel native bridge defect"
+                )
+            case .lifecycle_acquire | .lifecycle_close | .lifecycle_observe:
+                return Defect(
+                    Self.DefectNativeBridge, "effect_otel native bridge defect"
+                )
+            case .shutdown_refusal | .buffer_too_small | .defect:
+                return Defect(
+                    Self.DefectNativeBridge, "effect_otel native bridge defect"
+                )
 
     def __eq__(self, other: Self) -> Bool:
         return (
@@ -154,49 +407,50 @@ struct OtelError(
         )
 
     def write_to(self, mut writer: Some[Writer]):
-        if self.code == Self.Invalid:
-            writer.write("OtelError.Invalid")
-        elif self.code == Self.MemoryNoSlot:
-            writer.write("OtelError.MemoryNoSlot")
-        elif self.code == Self.MemoryTooLarge:
-            writer.write("OtelError.MemoryTooLarge")
-        elif self.code == Self.MemoryBudget:
-            writer.write("OtelError.MemoryBudget")
-        elif self.code == Self.MemoryClosed:
-            writer.write("OtelError.MemoryClosed")
-        elif self.code == Self.MemoryBusy:
-            writer.write("OtelError.MemoryBusy")
-        elif self.code == Self.Config:
-            writer.write("OtelError.Config")
-        elif self.code == Self.ProviderClosed:
-            writer.write("OtelError.ProviderClosed")
-        elif self.code == Self.NoActiveSpan:
-            writer.write("OtelError.NoActiveSpan")
-        elif self.code == Self.Parent:
-            writer.write("OtelError.Parent")
-        elif self.code == Self.InvalidMetricDef:
-            writer.write("OtelError.InvalidMetricDef")
-        elif self.code == Self.ConflictingMetricDef:
-            writer.write("OtelError.ConflictingMetricDef")
-        elif self.code == Self.MetricCapacity:
-            writer.write("OtelError.MetricCapacity")
-        elif self.code == Self.MetricWrongKind:
-            writer.write("OtelError.MetricWrongKind")
-        elif self.code == Self.MetricPrecisionLoss:
-            writer.write("OtelError.MetricPrecisionLoss")
-        elif self.code == Self.ExportConfigBatch:
-            writer.write("OtelError.ExportConfigBatch")
-        elif self.code == Self.ExportConfigMetrics:
-            writer.write("OtelError.ExportConfigMetrics")
-        elif self.code == Self.LifecycleAcquire:
-            writer.write("OtelError.LifecycleAcquire")
-        elif self.code == Self.LifecycleClose:
-            writer.write("OtelError.LifecycleClose")
-        elif self.code == Self.LifecycleObserve:
-            writer.write("OtelError.LifecycleObserve")
-        elif self.code == Self.ShutdownRefusal:
-            writer.write("OtelError.ShutdownRefusal")
-        elif self.code == Self.BufferTooSmall:
-            writer.write("OtelError.BufferTooSmall")
-        else:
-            writer.write("OtelError.Defect")
+        match self.kind():
+            case .invalid:
+                writer.write("OtelError.Invalid")
+            case .memory_no_slot:
+                writer.write("OtelError.MemoryNoSlot")
+            case .memory_too_large:
+                writer.write("OtelError.MemoryTooLarge")
+            case .memory_budget:
+                writer.write("OtelError.MemoryBudget")
+            case .memory_closed:
+                writer.write("OtelError.MemoryClosed")
+            case .memory_busy:
+                writer.write("OtelError.MemoryBusy")
+            case .config:
+                writer.write("OtelError.Config")
+            case .provider_closed:
+                writer.write("OtelError.ProviderClosed")
+            case .no_active_span:
+                writer.write("OtelError.NoActiveSpan")
+            case .parent:
+                writer.write("OtelError.Parent")
+            case .invalid_metric_def:
+                writer.write("OtelError.InvalidMetricDef")
+            case .conflicting_metric_def:
+                writer.write("OtelError.ConflictingMetricDef")
+            case .metric_capacity:
+                writer.write("OtelError.MetricCapacity")
+            case .metric_wrong_kind:
+                writer.write("OtelError.MetricWrongKind")
+            case .metric_precision_loss:
+                writer.write("OtelError.MetricPrecisionLoss")
+            case .export_config_batch:
+                writer.write("OtelError.ExportConfigBatch")
+            case .export_config_metrics:
+                writer.write("OtelError.ExportConfigMetrics")
+            case .lifecycle_acquire:
+                writer.write("OtelError.LifecycleAcquire")
+            case .lifecycle_close:
+                writer.write("OtelError.LifecycleClose")
+            case .lifecycle_observe:
+                writer.write("OtelError.LifecycleObserve")
+            case .shutdown_refusal:
+                writer.write("OtelError.ShutdownRefusal")
+            case .buffer_too_small:
+                writer.write("OtelError.BufferTooSmall")
+            case .defect:
+                writer.write("OtelError.Defect")

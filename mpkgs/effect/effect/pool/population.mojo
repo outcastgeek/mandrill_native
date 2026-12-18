@@ -111,7 +111,7 @@ struct _Target[T: Movable & Deinitable, E: Movable & Deinitable](Movable):
                 if keep:
                     var resource = target[].resource.take()
                     var entry = Pointer[
-                        _Entry[Self.T, Self.E], MutUntrackedOrigin
+                        _Entry[Self.T, Self.E], MutUnsafeUntrackedOrigin
                     ](unsafe_from_address=resource.address())
                     entry[].value = target[].value.take()
                     entry[].idle_since = now
@@ -153,9 +153,9 @@ struct _Target[T: Movable & Deinitable, E: Movable & Deinitable](Movable):
 @fieldwise_init
 struct _Registry[T: Movable & Deinitable, E: Movable & Deinitable](Movable):
     var state: SharedSlot[_PoolState[Self.T, Self.E]]
-    var lifecycle: Pointer[_Lifecycle[Self.T, Self.E], MutUntrackedOrigin]
+    var lifecycle: Pointer[_Lifecycle[Self.T, Self.E], MutUnsafeUntrackedOrigin]
     var head: Optional[SharedSlot[_Job[Self.E]]]
-    var tail: Optional[Pointer[_Job[Self.E], MutUntrackedOrigin]]
+    var tail: Optional[Pointer[_Job[Self.E], MutUnsafeUntrackedOrigin]]
     var count: Int
     var gate: BlockingSpinLock
 
@@ -593,7 +593,7 @@ struct EnsureSizeOperation[
                 MemoryError(MemoryError.NoSlot, requested, available)
             )
         try:
-            var cursor: Optional[Pointer[Self.Job, MutUntrackedOrigin]] = None
+            var cursor: Optional[Pointer[Self.Job, MutUnsafeUntrackedOrigin]] = None
             if case .some(owner) = registry[].head:
                 self.observations.value()._unsafe_append_reserved(
                     owner.try_clone()

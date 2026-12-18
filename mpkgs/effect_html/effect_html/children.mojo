@@ -43,7 +43,6 @@ def _assert_html_child[T: AnyType]():
     ), "Every HTML child must conform to HtmlNode or Writable"
 
 
-@inline(.always)
 def emit_child_item[
     T: AnyType, origin: MutOrigin
 ](item: T, mut sink: HtmlSink[origin]):
@@ -73,7 +72,6 @@ struct _Children1[C0: Movable & Deinitable](HtmlNode, UnsafeAuditedCapture):
         _assert_html_child[Self.C0]()
         self.c0 = c0^
 
-    @inline(.always)
     def emit_node[o: MutOrigin](self, mut sink: HtmlSink[o]):
         emit_child_item(self.c0, sink)
 
@@ -97,7 +95,6 @@ struct _Children2[C0: Movable & Deinitable, C1: Movable & Deinitable](
         self.c0 = c0^
         self.c1 = c1^
 
-    @inline(.always)
     def emit_node[o: MutOrigin](self, mut sink: HtmlSink[o]):
         emit_child_item(self.c0, sink)
         if sink.has_error():
@@ -121,7 +118,6 @@ struct _Children3[
         require_owned_capture[Self.C1]()
         require_owned_capture[Self.C2]()
 
-    @inline(.always)
     def __init__(out self, var c0: Self.C0, var c1: Self.C1, var c2: Self.C2):
         _assert_html_child[Self.C0]()
         _assert_html_child[Self.C1]()
@@ -130,7 +126,6 @@ struct _Children3[
         self.c1 = c1^
         self.c2 = c2^
 
-    @inline(.always)
     def emit_node[o: MutOrigin](self, mut sink: HtmlSink[o]):
         emit_child_item(self.c0, sink)
         if sink.has_error():
@@ -160,7 +155,6 @@ struct _Children4[
         require_owned_capture[Self.C2]()
         require_owned_capture[Self.C3]()
 
-    @inline(.always)
     def __init__(
         out self,
         var c0: Self.C0,
@@ -177,7 +171,6 @@ struct _Children4[
         self.c2 = c2^
         self.c3 = c3^
 
-    @inline(.always)
     def emit_node[o: MutOrigin](self, mut sink: HtmlSink[o]):
         emit_child_item(self.c0, sink)
         if sink.has_error():
@@ -213,7 +206,6 @@ struct _Children5[
         require_owned_capture[Self.C3]()
         require_owned_capture[Self.C4]()
 
-    @inline(.always)
     def __init__(
         out self,
         var c0: Self.C0,
@@ -233,7 +225,6 @@ struct _Children5[
         self.c3 = c3^
         self.c4 = c4^
 
-    @inline(.always)
     def emit_node[o: MutOrigin](self, mut sink: HtmlSink[o]):
         emit_child_item(self.c0, sink)
         if sink.has_error():
@@ -275,7 +266,6 @@ struct _Children6[
         require_owned_capture[Self.C4]()
         require_owned_capture[Self.C5]()
 
-    @inline(.always)
     def __init__(
         out self,
         var c0: Self.C0,
@@ -298,7 +288,6 @@ struct _Children6[
         self.c4 = c4^
         self.c5 = c5^
 
-    @inline(.always)
     def emit_node[o: MutOrigin](self, mut sink: HtmlSink[o]):
         emit_child_item(self.c0, sink)
         if sink.has_error():
@@ -346,7 +335,6 @@ struct _Children7[
         require_owned_capture[Self.C5]()
         require_owned_capture[Self.C6]()
 
-    @inline(.always)
     def __init__(
         out self,
         var c0: Self.C0,
@@ -372,7 +360,6 @@ struct _Children7[
         self.c5 = c5^
         self.c6 = c6^
 
-    @inline(.always)
     def emit_node[o: MutOrigin](self, mut sink: HtmlSink[o]):
         emit_child_item(self.c0, sink)
         if sink.has_error():
@@ -426,7 +413,6 @@ struct _Children8[
         require_owned_capture[Self.C6]()
         require_owned_capture[Self.C7]()
 
-    @inline(.always)
     def __init__(
         out self,
         var c0: Self.C0,
@@ -455,7 +441,6 @@ struct _Children8[
         self.c6 = c6^
         self.c7 = c7^
 
-    @inline(.always)
     def emit_node[o: MutOrigin](self, mut sink: HtmlSink[o]):
         emit_child_item(self.c0, sink)
         if sink.has_error():
@@ -515,7 +500,6 @@ struct _Children9[
         require_owned_capture[Self.C7]()
         require_owned_capture[Self.C8]()
 
-    @inline(.always)
     def __init__(
         out self,
         var c0: Self.C0,
@@ -547,7 +531,6 @@ struct _Children9[
         self.c7 = c7^
         self.c8 = c8^
 
-    @inline(.always)
     def emit_node[o: MutOrigin](self, mut sink: HtmlSink[o]):
         emit_child_item(self.c0, sink)
         if sink.has_error():
@@ -613,7 +596,6 @@ struct _Children10[
         require_owned_capture[Self.C8]()
         require_owned_capture[Self.C9]()
 
-    @inline(.always)
     def __init__(
         out self,
         var c0: Self.C0,
@@ -648,7 +630,6 @@ struct _Children10[
         self.c8 = c8^
         self.c9 = c9^
 
-    @inline(.always)
     def emit_node[o: MutOrigin](self, mut sink: HtmlSink[o]):
         emit_child_item(self.c0, sink)
         if sink.has_error():
@@ -720,7 +701,6 @@ struct _Children11[
         require_owned_capture[Self.C9]()
         require_owned_capture[Self.C10]()
 
-    @inline(.always)
     def __init__(
         out self,
         var c0: Self.C0,
@@ -758,7 +738,6 @@ struct _Children11[
         self.c9 = c9^
         self.c10 = c10^
 
-    @inline(.always)
     def emit_node[o: MutOrigin](self, mut sink: HtmlSink[o]):
         emit_child_item(self.c0, sink)
         if sink.has_error():
@@ -836,7 +815,6 @@ struct _Children12[
         require_owned_capture[Self.C10]()
         require_owned_capture[Self.C11]()
 
-    @inline(.always)
     def __init__(
         out self,
         var c0: Self.C0,
@@ -877,7 +855,6 @@ struct _Children12[
         self.c10 = c10^
         self.c11 = c11^
 
-    @inline(.always)
     def emit_node[o: MutOrigin](self, mut sink: HtmlSink[o]):
         emit_child_item(self.c0, sink)
         if sink.has_error():

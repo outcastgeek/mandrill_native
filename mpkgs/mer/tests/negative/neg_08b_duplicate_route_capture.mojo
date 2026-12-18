@@ -1,10 +1,13 @@
+# expected-error: ConfigurationError: invalid route pattern syntax, non-terminal wildcard, or duplicate capture name
 """Negative proof #8b: Duplicate route capture name (`/{id}/{id}`) MUST fail to compile."""
 
-from mer.config import MerConfig
+from mer import Configurator
 
 
 def main():
     var cfg = (
-        MerConfig().add_route["dup_capture", "/orgs/{id}/items/{id}"]().commit()
+        Configurator()
+        .add_route["dup_capture", "/orgs/{id}/items/{id}"]()
+        .commit()
     )
     _ = cfg

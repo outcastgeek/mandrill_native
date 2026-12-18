@@ -25,12 +25,12 @@ from asgi import (
     AsgiConnection,
     AsgiError,
     AsgiEvent,
-    AsgiExtensions,
     AsgiHost,
     AsgiHostCapacities,
     AsgiPolicy,
     AsgiRustSegmentBudget,
     AsgiServer,
+    AsgiServerMiddlewareRegistry,
     AsgiTokioConfig,
     AsgiTokioRuntime,
     HasAsgiHostMemory,
@@ -40,10 +40,10 @@ from asgi import (
     HasTokioRuntime,
     HeaderBuf,
     HostPolicy,
+    HttpPhase,
     HttpResponseHandle,
-    LIFESPAN_DONE,
-    LIFESPAN_RUNNING,
     LifespanHandle,
+    LifespanPhase,
     RouteEntry,
     StaticRouteTable,
     asgi_echo_http,
@@ -231,19 +231,20 @@ def _on_err(
 
 
 def _drop_http_done(
-    cap: Int, var done: HttpResponseHandle[3, False, True]
+    cap: Int, var done: HttpResponseHandle[HttpPhase.complete, False, True]
 ) -> NoneType:
     return None
 
 
 def _drop_lifespan_done(
-    cap: Int, var done: LifespanHandle[LIFESPAN_DONE]
+    cap: Int, var done: LifespanHandle[LifespanPhase.done]
 ) -> NoneType:
     return None
 
 
 def _lifespan_after_shutdown_ev(
-    var handle: LifespanHandle[LIFESPAN_RUNNING],
+    var cap: Int,
+    var handle: LifespanHandle[LifespanPhase.running],
     var ev: AsgiEvent,
     mut env: _HostEnv,
 ) -> Effect[NoneType, AsgiError, _HostEnv]:
@@ -253,20 +254,22 @@ def _lifespan_after_shutdown_ev(
             env.memory().try_clone(), _on_mem
         )
     except err:
+        handle^.abort()
         return Effect[NoneType, AsgiError, _HostEnv].refused(err^, _on_mem)
     if ev.is_lifespan_shutdown():
         _ = env.state._unsafe_mut_pointer()[].shutdown_count.fetch_add(1)
         return handle^.shutdown_complete[AsgiError, _HostEnv](
             c, _id_err
         ).map_with_storage[Int, NoneType, _drop_lifespan_done](c, 0)
+    handle^.abort()
     return Effect[NoneType, AsgiError, _HostEnv].succeed[_on_mem](
         NoneType(), c.memory()
     )
 
 
 def _lifespan_wait_shutdown(
-    cap: Int,
-    var running: LifespanHandle[LIFESPAN_RUNNING],
+    var cap: Int,
+    var running: LifespanHandle[LifespanPhase.running],
     mut env: _HostEnv,
 ) -> Effect[NoneType, AsgiError, _HostEnv]:
     var c: EffectConstruction[AsgiError, _HostEnv]
@@ -275,34 +278,11 @@ def _lifespan_wait_shutdown(
             env.memory().try_clone(), _on_mem
         )
     except err:
+        running^.abort()
         return Effect[NoneType, AsgiError, _HostEnv].refused(err^, _on_mem)
-    return asgi_receive[AsgiError, _HostEnv](c, _id_err).flat_map_with_storage[
-        Optional[LifespanHandle[LIFESPAN_RUNNING]],
-        NoneType,
-        _lifespan_take_and_finish,
-    ](c, Optional(running^))
-
-
-def _lifespan_take_and_finish(
-    cap: Optional[LifespanHandle[LIFESPAN_RUNNING]],
-    var ev: AsgiEvent,
-    mut env: _HostEnv,
-) -> Effect[NoneType, AsgiError, _HostEnv]:
-    var mut_cap = Pointer[
-        Optional[LifespanHandle[LIFESPAN_RUNNING]], MutUntrackedOrigin
-    ](unsafe_from_address=Int(Pointer(to=cap)))
-    if mut_cap[]:
-        var handle = mut_cap[].take()
-        return _lifespan_after_shutdown_ev(handle^, ev^, env)
-    try:
-        var c = EffectConstruction[AsgiError, _HostEnv](
-            env.memory().try_clone(), _on_mem
-        )
-        return Effect[NoneType, AsgiError, _HostEnv].succeed[_on_mem](
-            NoneType(), c.memory()
-        )
-    except err:
-        return Effect[NoneType, AsgiError, _HostEnv].refused(err^, _on_mem)
+    return running^.receive_shutdown[
+        Int, NoneType, AsgiError, _HostEnv, _lifespan_after_shutdown_ev
+    ](c, _id_err, 0)
 
 
 def _lifespan_after_startup_ev(
@@ -321,11 +301,9 @@ def _lifespan_after_startup_ev(
         )
     if ev.is_lifespan_startup():
         _ = env.state._unsafe_mut_pointer()[].startup_count.fetch_add(1)
-        return (
-            LifespanHandle.begin(conn)
-            .startup_complete[AsgiError, _HostEnv](c, _id_err)
-            .flat_map_with_storage[Int, NoneType, _lifespan_wait_shutdown](c, 0)
-        )
+        return LifespanHandle.begin(conn).startup_complete[
+            Int, NoneType, AsgiError, _HostEnv, _lifespan_wait_shutdown
+        ](c, _id_err, 0)
     return Effect[NoneType, AsgiError, _HostEnv].succeed[_on_mem](
         NoneType(), c.memory()
     )
@@ -445,7 +423,7 @@ def _raw_http_exchange(port: UInt16, raw_req: String) -> String:
     return out^
 
 
-def _client_probe_job(ctx: c_size_t) abi("C") -> Int32:
+def _client_probe_job(ctx: c_size_t) abi(.c) -> Int32:
     var port = UInt16(Int(ctx))
     # 1. GET /health
     var r1 = _raw_http_exchange(
@@ -580,8 +558,8 @@ def main() raises:
     var state = driver_mem.reserve[_AppState]().initialize(_AppState()).share()
     var cancel = RunCancellation.prepare(driver_mem)
 
-    var exts = AsgiExtensions.create(driver_mem)
-    exts.add_demo_header_tag(UInt64(777), "x-demo-ext", "ext-ok")
+    var registry = AsgiServerMiddlewareRegistry.create(driver_mem)
+    registry.add_demo_header_tag(UInt64(777), "x-demo-ext", "ext-ok")
 
     var c = EffectConstruction[AsgiError, _HostEnv](
         driver_mem.try_clone(), _on_mem
@@ -594,9 +572,9 @@ def main() raises:
     var policy = AsgiPolicy[AsgiError, _HostEnv](
         HostPolicy(UInt32(2000), True, True), _id_err, _on_err, None
     )
-    var server = AsgiServer[AsgiError, _HostEnv](
-        "127.0.0.1:0", cap, policy, app^
-    ).with_extensions(exts^)
+    var server = registry^.attach_to(
+        AsgiServer[AsgiError, _HostEnv]("127.0.0.1:0", cap, policy, app^)
+    )
     var prog = server^.with_host[Int32, _use_live_host, _on_mem](c)
     var env = _HostEnv(
         driver_mem.try_clone(),

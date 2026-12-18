@@ -1,8 +1,9 @@
 """Pure-Mojo zero-socket testing harness (`mer.testing`) for `@mpkgs/mer`.
 
-Mirrors `pyramid.testing` (`DummyRequest`, `DummyResource`, `DummySecurityPolicy`, `test_config`)
-strictly inside consumer-owned regional `MerDummyMemory` with zero sockets, zero Rust FFI, and
-deterministic `check_zero_leaks() == 0` verification.
+Mirrors `pyramid.testing` (`DummyRequest`, `DummyResource`, `DummySecurityPolicy`,
+`DummyAclSecurityPolicy`, `test_config`) strictly inside consumer-owned regional
+`MerDummyMemory` with zero sockets, zero Rust FFI, and deterministic
+`check_zero_leaks() == 0` verification.
 """
 
 from .dummy_request import (
@@ -19,6 +20,7 @@ from .dummy_security import (
     DUMMY_FORGET_HEADER,
     DUMMY_FORGET_VALUE,
     DUMMY_REMEMBER_HEADER,
+    DummyAclSecurityPolicy,
     DummySecurityPolicy,
 )
 from .test_config import (

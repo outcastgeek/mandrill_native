@@ -2,6 +2,145 @@
 
 from effect import MemoryError, Refusal
 from effect.core.capture import UnsafeAuditedCapture
+from .ffi import (
+    ASGI_ERR_CANCELLED,
+    ASGI_ERR_CONFIG,
+    ASGI_ERR_DEFECT,
+    ASGI_ERR_DISCONNECTED,
+    ASGI_ERR_INVALID,
+    ASGI_ERR_MEMORY_BUDGET,
+    ASGI_ERR_MEMORY_BUSY,
+    ASGI_ERR_MEMORY_CLOSED,
+    ASGI_ERR_MEMORY_NO_SLOT,
+    ASGI_ERR_MEMORY_TOO_LARGE,
+    ASGI_ERR_OUTPUT_LIMIT,
+    ASGI_ERR_PROTOCOL,
+)
+
+
+enum AsgiErrorKind(
+    Copyable,
+    Equatable,
+    ImplicitlyCopyable,
+    Movable,
+    UnsafeAuditedCapture,
+    Writable,
+):
+    """Classified ASGI transport, protocol, configuration, or bounded-memory failure kind.
+    """
+
+    case invalid
+    case memory_no_slot
+    case memory_too_large
+    case memory_budget
+    case memory_closed
+    case memory_busy
+    case disconnected
+    case protocol
+    case output_limit
+    case cancelled
+    case defect
+    case config
+
+    @staticmethod
+    @inline(.always)
+    def audit_capture():
+        pass
+
+    @staticmethod
+    def from_status(status: Int32) -> Self:
+        match status:
+            case == ASGI_ERR_INVALID:
+                return Self.invalid
+            case == ASGI_ERR_MEMORY_NO_SLOT:
+                return Self.memory_no_slot
+            case == ASGI_ERR_MEMORY_TOO_LARGE:
+                return Self.memory_too_large
+            case == ASGI_ERR_MEMORY_BUDGET:
+                return Self.memory_budget
+            case == ASGI_ERR_MEMORY_CLOSED:
+                return Self.memory_closed
+            case == ASGI_ERR_MEMORY_BUSY:
+                return Self.memory_busy
+            case == ASGI_ERR_DISCONNECTED:
+                return Self.disconnected
+            case == ASGI_ERR_PROTOCOL:
+                return Self.protocol
+            case == ASGI_ERR_OUTPUT_LIMIT:
+                return Self.output_limit
+            case == ASGI_ERR_CANCELLED:
+                return Self.cancelled
+            case == ASGI_ERR_CONFIG:
+                return Self.config
+            case == ASGI_ERR_DEFECT:
+                return Self.defect
+            case _:
+                return Self.defect
+
+    def status_code(self) -> Int32:
+        match self:
+            case .invalid:
+                return ASGI_ERR_INVALID
+            case .memory_no_slot:
+                return ASGI_ERR_MEMORY_NO_SLOT
+            case .memory_too_large:
+                return ASGI_ERR_MEMORY_TOO_LARGE
+            case .memory_budget:
+                return ASGI_ERR_MEMORY_BUDGET
+            case .memory_closed:
+                return ASGI_ERR_MEMORY_CLOSED
+            case .memory_busy:
+                return ASGI_ERR_MEMORY_BUSY
+            case .disconnected:
+                return ASGI_ERR_DISCONNECTED
+            case .protocol:
+                return ASGI_ERR_PROTOCOL
+            case .output_limit:
+                return ASGI_ERR_OUTPUT_LIMIT
+            case .cancelled:
+                return ASGI_ERR_CANCELLED
+            case .defect:
+                return ASGI_ERR_DEFECT
+            case .config:
+                return ASGI_ERR_CONFIG
+
+    def is_memory(self) -> Bool:
+        match self:
+            case .memory_no_slot | .memory_too_large | .memory_budget | .memory_closed | .memory_busy:
+                return True
+            case .invalid | .disconnected | .protocol | .output_limit | .cancelled | .defect | .config:
+                return False
+
+    @inline(.always)
+    def __eq__(self, other: Self) -> Bool:
+        return self.status_code() == other.status_code()
+
+    def write_to(self, mut writer: Some[Writer]):
+        match self:
+            case .invalid:
+                writer.write("AsgiErrorKind.invalid")
+            case .memory_no_slot:
+                writer.write("AsgiErrorKind.memory_no_slot")
+            case .memory_too_large:
+                writer.write("AsgiErrorKind.memory_too_large")
+            case .memory_budget:
+                writer.write("AsgiErrorKind.memory_budget")
+            case .memory_closed:
+                writer.write("AsgiErrorKind.memory_closed")
+            case .memory_busy:
+                writer.write("AsgiErrorKind.memory_busy")
+            case .disconnected:
+                writer.write("AsgiErrorKind.disconnected")
+            case .protocol:
+                writer.write("AsgiErrorKind.protocol")
+            case .output_limit:
+                writer.write("AsgiErrorKind.output_limit")
+            case .cancelled:
+                writer.write("AsgiErrorKind.cancelled")
+            case .defect:
+                writer.write("AsgiErrorKind.defect")
+            case .config:
+                writer.write("AsgiErrorKind.config")
 
 
 @fieldwise_init
@@ -16,20 +155,7 @@ struct AsgiError(
     """Typed ASGI transport, protocol, configuration, or bounded-memory failure.
     """
 
-    comptime Invalid = Int32(2)
-    comptime MemoryNoSlot = Int32(3)
-    comptime MemoryTooLarge = Int32(4)
-    comptime MemoryBudget = Int32(5)
-    comptime MemoryClosed = Int32(6)
-    comptime MemoryBusy = Int32(7)
-    comptime Disconnected = Int32(8)
-    comptime Protocol = Int32(9)
-    comptime OutputLimit = Int32(10)
-    comptime Cancelled = Int32(11)
-    comptime Defect = Int32(12)
-    comptime Config = Int32(13)
-
-    var code: Int32
+    var kind: AsgiErrorKind
     var memory_code: Int
     var requested: Int
     var available: Int
@@ -41,21 +167,21 @@ struct AsgiError(
 
     @staticmethod
     def from_status(status: Int32) -> Self:
-        return Self(status, 0, 0, 0)
+        return Self(AsgiErrorKind.from_status(status), 0, 0, 0)
 
     @staticmethod
     def from_memory(error: MemoryError) -> Self:
-        var status = Self.MemoryBudget
+        var kind = AsgiErrorKind.memory_budget
         if (
             error.code == MemoryError.NoSlot
             or error.code == MemoryError.CapacityExceeded
         ):
-            status = Self.MemoryNoSlot
+            kind = AsgiErrorKind.memory_no_slot
         elif (
             error.code == MemoryError.ValueTooLarge
             or error.code == MemoryError.ArithmeticOverflow
         ):
-            status = Self.MemoryTooLarge
+            kind = AsgiErrorKind.memory_too_large
         elif (
             error.code == MemoryError.Closed
             or error.code == MemoryError.Sealed
@@ -63,12 +189,12 @@ struct AsgiError(
             or error.code == MemoryError.PreparedOnly
             or error.code == MemoryError.OwnerLimit
         ):
-            status = Self.MemoryClosed
+            kind = AsgiErrorKind.memory_closed
         elif error.code == MemoryError.Busy:
-            status = Self.MemoryBusy
+            kind = AsgiErrorKind.memory_busy
         elif error.code == MemoryError.InvalidLayout:
-            status = Self.Invalid
-        return Self(status, error.code, error.requested, error.available)
+            kind = AsgiErrorKind.invalid
+        return Self(kind, error.code, error.requested, error.available)
 
     @staticmethod
     def from_refusal(refusal: Refusal) -> Self:
@@ -76,83 +202,94 @@ struct AsgiError(
 
     @staticmethod
     def invalid() -> Self:
-        return Self(Self.Invalid, 0, 0, 0)
+        return Self(AsgiErrorKind.invalid, 0, 0, 0)
+
+    @staticmethod
+    def memory_budget() -> Self:
+        return Self(AsgiErrorKind.memory_budget, 0, 0, 0)
 
     @staticmethod
     def disconnected() -> Self:
-        return Self(Self.Disconnected, 0, 0, 0)
+        return Self(AsgiErrorKind.disconnected, 0, 0, 0)
 
     @staticmethod
     def protocol() -> Self:
-        return Self(Self.Protocol, 0, 0, 0)
+        return Self(AsgiErrorKind.protocol, 0, 0, 0)
 
     @staticmethod
     def output_limit() -> Self:
-        return Self(Self.OutputLimit, 0, 0, 0)
+        return Self(AsgiErrorKind.output_limit, 0, 0, 0)
 
     @staticmethod
     def cancelled() -> Self:
-        return Self(Self.Cancelled, 0, 0, 0)
+        return Self(AsgiErrorKind.cancelled, 0, 0, 0)
 
     @staticmethod
     def config() -> Self:
-        return Self(Self.Config, 0, 0, 0)
+        return Self(AsgiErrorKind.config, 0, 0, 0)
 
     @staticmethod
     def defect() -> Self:
-        return Self(Self.Defect, 0, 0, 0)
+        return Self(AsgiErrorKind.defect, 0, 0, 0)
+
+    def status_code(self) -> Int32:
+        return self.kind.status_code()
+
+    def is_invalid(self) -> Bool:
+        return self.kind == .invalid
 
     def is_memory(self) -> Bool:
-        return self.code >= Self.MemoryNoSlot and self.code <= Self.MemoryBusy
+        return self.kind.is_memory()
 
     def is_disconnected(self) -> Bool:
-        return self.code == Self.Disconnected
+        return self.kind == .disconnected
 
     def is_protocol(self) -> Bool:
-        return self.code == Self.Protocol
+        return self.kind == .protocol
 
     def is_output_limit(self) -> Bool:
-        return self.code == Self.OutputLimit
+        return self.kind == .output_limit
 
     def is_cancelled(self) -> Bool:
-        return self.code == Self.Cancelled
+        return self.kind == .cancelled
 
     def is_config(self) -> Bool:
-        return self.code == Self.Config
+        return self.kind == .config
 
     def is_defect(self) -> Bool:
-        return self.code == Self.Defect
+        return self.kind == .defect
 
     def __eq__(self, other: Self) -> Bool:
         return (
-            self.code == other.code
+            self.kind == other.kind
             and self.memory_code == other.memory_code
             and self.requested == other.requested
             and self.available == other.available
         )
 
     def write_to(self, mut writer: Some[Writer]):
-        if self.code == Self.Invalid:
-            writer.write("AsgiError.Invalid")
-        elif self.code == Self.MemoryNoSlot:
-            writer.write("AsgiError.MemoryNoSlot")
-        elif self.code == Self.MemoryTooLarge:
-            writer.write("AsgiError.MemoryTooLarge")
-        elif self.code == Self.MemoryBudget:
-            writer.write("AsgiError.MemoryBudget")
-        elif self.code == Self.MemoryClosed:
-            writer.write("AsgiError.MemoryClosed")
-        elif self.code == Self.MemoryBusy:
-            writer.write("AsgiError.MemoryBusy")
-        elif self.code == Self.Disconnected:
-            writer.write("AsgiError.Disconnected")
-        elif self.code == Self.Protocol:
-            writer.write("AsgiError.Protocol")
-        elif self.code == Self.OutputLimit:
-            writer.write("AsgiError.OutputLimit")
-        elif self.code == Self.Cancelled:
-            writer.write("AsgiError.Cancelled")
-        elif self.code == Self.Config:
-            writer.write("AsgiError.Config")
-        else:
-            writer.write("AsgiError.Defect")
+        match self.kind:
+            case .invalid:
+                writer.write("AsgiError.invalid")
+            case .memory_no_slot:
+                writer.write("AsgiError.memory_no_slot")
+            case .memory_too_large:
+                writer.write("AsgiError.memory_too_large")
+            case .memory_budget:
+                writer.write("AsgiError.memory_budget")
+            case .memory_closed:
+                writer.write("AsgiError.memory_closed")
+            case .memory_busy:
+                writer.write("AsgiError.memory_busy")
+            case .disconnected:
+                writer.write("AsgiError.disconnected")
+            case .protocol:
+                writer.write("AsgiError.protocol")
+            case .output_limit:
+                writer.write("AsgiError.output_limit")
+            case .cancelled:
+                writer.write("AsgiError.cancelled")
+            case .config:
+                writer.write("AsgiError.config")
+            case .defect:
+                writer.write("AsgiError.defect")

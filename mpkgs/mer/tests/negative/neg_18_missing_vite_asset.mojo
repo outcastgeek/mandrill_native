@@ -1,3 +1,4 @@
+# expected-error: StaticAssetError: asset path is absent from compile-time Vite manifest
 """Negative proof #18: Referencing a static asset absent from the compile-time Vite manifest MUST fail to compile."""
 
 from std.collections import Array

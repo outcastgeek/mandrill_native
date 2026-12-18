@@ -9,6 +9,8 @@ from std.ffi import c_size_t, external_call
 from std.sys import align_of, size_of
 from effect import LogLevel, SpanOutcome
 from .config import (
+    LogSeverity,
+    SpanStatus,
     TRACING_SPAN_LEVEL_DEBUG,
     TRACING_SPAN_LEVEL_ERROR,
     TRACING_SPAN_LEVEL_INFO,
@@ -17,7 +19,10 @@ from .config import (
     TracingCapacity,
     TracingSegmentBudget,
 )
-from .errors import TracingError
+from .errors import TracingError, TracingErrorKind
+
+# Comptime demand bridge selector matching `crates/mandrill_comptime/src/demand.rs::BRIDGE_TRACING`.
+comptime BRIDGE_ID_TRACING = UInt64(2)
 
 # Status codes matching `BridgeStatus` / `EffectTracingStatus`
 comptime TRACING_OK = Int32(0)
@@ -50,17 +55,17 @@ comptime TRACING_LEVEL_ERROR = UInt8(3)
 
 # C function pointer aliases (thin C ABI)
 comptime CTracingAllocFn = def(
-    c_size_t, c_size_t, c_size_t, Pointer[Int32, MutUntrackedOrigin]
-) abi("C") thin -> c_size_t
-comptime CTracingDeallocFn = def(c_size_t, c_size_t, c_size_t, c_size_t) abi(
-    "C"
-) thin -> None
-comptime CTracingDropCtxFn = def(c_size_t) abi("C") thin -> None
+    c_size_t, c_size_t, c_size_t, Pointer[Int32, MutUnsafeUntrackedOrigin]
+) abi(.c) thin -> c_size_t
+comptime CTracingDeallocFn = def(
+    c_size_t, c_size_t, c_size_t, c_size_t
+) abi(.c) thin -> None
+comptime CTracingDropCtxFn = def(c_size_t) abi(.c) thin -> None
 
 
 @fieldwise_init
 struct CTracingSlice[
-    mut: Bool = False, //, origin: Origin[mut=mut] = ImmUntrackedOrigin
+    mut: Bool = False, //, origin: Origin[mut=mut] = ImmUnsafeUntrackedOrigin
 ](Copyable, ImplicitlyCopyable, Movable):
     var data: Optional[Pointer[UInt8, Self.origin]]
     var len: c_size_t
@@ -219,8 +224,8 @@ def assert_tracing_c_abi_layouts():
     """
     comptime W = size_of[c_size_t]()
     comptime A = align_of[c_size_t]()
-    comptime assert size_of[CTracingSlice[ImmUntrackedOrigin]]() == 2 * W
-    comptime assert align_of[CTracingSlice[ImmUntrackedOrigin]]() == A
+    comptime assert size_of[CTracingSlice[ImmUnsafeUntrackedOrigin]]() == 2 * W
+    comptime assert align_of[CTracingSlice[ImmUnsafeUntrackedOrigin]]() == A
     comptime assert size_of[CTracingAllocatorVTable]() == 4 * W
     comptime assert align_of[CTracingAllocatorVTable]() == A
     comptime assert size_of[CTracingRegionUsage]() == 4 * W
@@ -258,6 +263,25 @@ def assert_tracing_c_abi_layouts():
     comptime assert TRACING_SPAN_LEVEL_INFO == UInt8(3)
     comptime assert TRACING_SPAN_LEVEL_WARN == UInt8(4)
     comptime assert TRACING_SPAN_LEVEL_ERROR == UInt8(5)
+    comptime assert SpanStatus.succeeded.to_wire() == TRACING_OUTCOME_SUCCEEDED
+    comptime assert SpanStatus.failed.to_wire() == TRACING_OUTCOME_FAILED
+    comptime assert SpanStatus.defected.to_wire() == TRACING_OUTCOME_DEFECTED
+    comptime assert (
+        SpanStatus.interrupted.to_wire() == TRACING_OUTCOME_INTERRUPTED
+    )
+    comptime assert SpanStatus.abandoned.to_wire() == TRACING_OUTCOME_ABANDONED
+    comptime assert LogSeverity.trace.to_span_level_wire() == TRACING_SPAN_LEVEL_TRACE
+    comptime assert LogSeverity.debug.to_span_level_wire() == TRACING_SPAN_LEVEL_DEBUG
+    comptime assert LogSeverity.info.to_span_level_wire() == TRACING_SPAN_LEVEL_INFO
+    comptime assert LogSeverity.warn.to_span_level_wire() == TRACING_SPAN_LEVEL_WARN
+    comptime assert LogSeverity.error.to_span_level_wire() == TRACING_SPAN_LEVEL_ERROR
+    comptime assert LogSeverity.debug.to_log_level_wire() == TRACING_LEVEL_DEBUG
+    comptime assert LogSeverity.info.to_log_level_wire() == TRACING_LEVEL_INFO
+    comptime assert LogSeverity.warn.to_log_level_wire() == TRACING_LEVEL_WARN
+    comptime assert LogSeverity.error.to_log_level_wire() == TRACING_LEVEL_ERROR
+    comptime assert TracingErrorKind.invalid.to_status() == TRACING_ERR_INVALID
+    comptime assert TracingErrorKind.config.to_status() == TRACING_ERR_CONFIG
+    comptime assert TracingErrorKind.defect.to_status() == TRACING_ERR_DEFECT
 
 
 def ffi_tracing_query_demand(

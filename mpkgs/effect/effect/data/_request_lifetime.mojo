@@ -43,7 +43,7 @@ struct _ResolverLifetime[E: Movable & Deinitable](
         # Mutate the pinned scope in place under an exclusive busy flag so
         # _PreparedOwnedChild observes a stable ScopeOwner identity without
         # holding the lock across callbacks, provider admission, or waits.
-        var pointer = Pointer[Self, MutUntrackedOrigin](
+        var pointer = Pointer[Self, MutUnsafeUntrackedOrigin](
             unsafe_from_address=Int(Pointer(to=self))
         )
         var acquired = False

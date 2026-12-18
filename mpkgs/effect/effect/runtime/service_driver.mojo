@@ -85,7 +85,7 @@ def _complete_drain[S: Movable & Deinitable](payload: _Chain):
 __async def _drain_services[
     S: Movable & Deinitable,
     poll: def(SharedSlot[S], mut RunContext) thin -> Bool,
-](payload: Pointer[_DrainState[S], MutUntrackedOrigin]) -> NoneType:
+](payload: Pointer[_DrainState[S], MutUnsafeUntrackedOrigin]) -> NoneType:
     # The service owner keeps the lifecycle callback target alive through wait.
     _ = __await payload[].start
     while True:

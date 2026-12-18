@@ -787,7 +787,7 @@ impl<'c> Executor<'c> for &'c mut TursoConnection {
         async move {
             let statement = self.prepare_sql(sql).await?;
             let columns = statement.columns().to_vec();
-            let nullable = vec![None; columns.len()];
+            let nullable = infer_select_nullability(self, statement.sql().as_str(), &columns).await;
 
             Ok(sqlx_core::describe::Describe {
                 columns,
@@ -799,6 +799,266 @@ impl<'c> Executor<'c> for &'c mut TursoConnection {
             })
         }
         .boxed()
+    }
+}
+
+/// Column nullability metadata loaded from Turso `PRAGMA table_info(...)` for one table.
+struct TableColumnNullability {
+    /// Lowercased column name for case-insensitive SQL lookup.
+    name_lower: String,
+    /// `true` when the column can hold `NULL`; `false` for `NOT NULL` or `INTEGER PRIMARY KEY`.
+    nullable: bool,
+}
+
+/// Table reference bound inside a `SELECT ... FROM ... JOIN ...` clause.
+struct FromTableBinding {
+    /// Lowercased alias (or base table name when unaliased).
+    alias_lower: String,
+    /// Actual base table name for `PRAGMA table_info(...)`.
+    table_name: String,
+    /// `true` when an outer join can produce `NULL` for all columns of this table.
+    nullable_by_join: bool,
+}
+
+/// Unwrap single-element parenthesized expressions around a column reference.
+fn unwrap_parens(mut expr: &turso_parser::ast::Expr) -> &turso_parser::ast::Expr {
+    while let turso_parser::ast::Expr::Parenthesized(inner) = expr {
+        if let [single] = inner.as_slice() {
+            expr = single.as_ref();
+        } else {
+            break;
+        }
+    }
+    expr
+}
+
+/// Record a base table binding from a `SelectTable` node if it references a direct table.
+fn push_select_table_binding(
+    table: &turso_parser::ast::SelectTable,
+    nullable_by_join: bool,
+    bindings: &mut Vec<FromTableBinding>,
+) {
+    if let turso_parser::ast::SelectTable::Table(qname, alias, _) = table {
+        let table_name = qname.name.as_str().to_owned();
+        let alias_lower = alias
+            .as_ref()
+            .map(|a| a.name().as_str().to_ascii_lowercase())
+            .or_else(|| qname.alias.as_ref().map(|a| a.as_str().to_ascii_lowercase()))
+            .unwrap_or_else(|| table_name.to_ascii_lowercase());
+        bindings.push(FromTableBinding {
+            alias_lower,
+            table_name,
+            nullable_by_join,
+        });
+    }
+}
+
+/// Query Turso `PRAGMA table_info(...)` to determine per-column `NOT NULL` status.
+async fn load_table_column_nullability(
+    conn: &TursoConnection,
+    table_name: &str,
+) -> Option<Vec<TableColumnNullability>> {
+    let escaped = table_name.replace('\'', "''");
+    let pragma_sql = format!("PRAGMA table_info('{escaped}')");
+    let mut rows = conn.raw().query(&pragma_sql, ()).await.ok()?;
+    let mut cols = Vec::new();
+    while let Ok(Some(row)) = rows.next().await {
+        let col_name = match row.get_value(1).ok()? {
+            turso::Value::Text(name) => name,
+            turso::Value::Null
+            | turso::Value::Integer(_)
+            | turso::Value::Real(_)
+            | turso::Value::Blob(_) => return None,
+        };
+        let decl_type = match row.get_value(2).ok()? {
+            turso::Value::Text(ty) => ty,
+            turso::Value::Null
+            | turso::Value::Integer(_)
+            | turso::Value::Real(_)
+            | turso::Value::Blob(_) => String::new(),
+        };
+        let notnull = match row.get_value(3).ok()? {
+            turso::Value::Integer(flag) => flag != 0,
+            turso::Value::Null
+            | turso::Value::Real(_)
+            | turso::Value::Text(_)
+            | turso::Value::Blob(_) => false,
+        };
+        let is_pk = match row.get_value(5).ok()? {
+            turso::Value::Integer(flag) => flag != 0,
+            turso::Value::Null
+            | turso::Value::Real(_)
+            | turso::Value::Text(_)
+            | turso::Value::Blob(_) => false,
+        };
+        let is_non_null = notnull || (is_pk && decl_type.eq_ignore_ascii_case("INTEGER"));
+        cols.push(TableColumnNullability {
+            name_lower: col_name.to_ascii_lowercase(),
+            nullable: !is_non_null,
+        });
+    }
+    if cols.is_empty() {
+        return None;
+    }
+    Some(cols)
+}
+
+fn resolve_select_expr_nullability(
+    expr: &turso_parser::ast::Expr,
+    bindings: &[FromTableBinding],
+    schemas: &[Option<Vec<TableColumnNullability>>],
+) -> Option<bool> {
+    use turso_parser::ast::Expr;
+
+    let unwrapped = unwrap_parens(expr);
+    if let Expr::Id(col_name) = unwrapped {
+        let target_col = col_name.as_str().to_ascii_lowercase();
+        let mut found: Option<bool> = None;
+        for (idx, binding) in bindings.iter().enumerate() {
+            if let Some(Some(table_cols)) = schemas.get(idx)
+                && let Some(col) = table_cols.iter().find(|c| c.name_lower == target_col)
+            {
+                if found.is_some() {
+                    return None;
+                }
+                found = Some(binding.nullable_by_join || col.nullable);
+            }
+        }
+        return found;
+    }
+    if let Expr::Qualified(tbl, col_name) | Expr::DoublyQualified(_, tbl, col_name) = unwrapped {
+        let target_tbl = tbl.as_str().to_ascii_lowercase();
+        let target_col = col_name.as_str().to_ascii_lowercase();
+        for (idx, binding) in bindings.iter().enumerate() {
+            if (binding.alias_lower == target_tbl
+                || binding.table_name.eq_ignore_ascii_case(&target_tbl))
+                && let Some(Some(table_cols)) = schemas.get(idx)
+                && let Some(col) = table_cols.iter().find(|c| c.name_lower == target_col)
+            {
+                return Some(binding.nullable_by_join || col.nullable);
+            }
+        }
+    }
+    None
+}
+
+fn collect_select_table_bindings(
+    from: &turso_parser::ast::FromClause,
+) -> Vec<FromTableBinding> {
+    use turso_parser::ast::{JoinOperator, JoinType};
+
+    let mut bindings = Vec::new();
+    push_select_table_binding(from.select.as_ref(), false, &mut bindings);
+    for join in &from.joins {
+        let mut right_nullable = false;
+        if let JoinOperator::TypedJoin(Some(jt)) = join.operator {
+            if jt.contains(JoinType::RIGHT) {
+                for existing in &mut bindings {
+                    existing.nullable_by_join = true;
+                }
+            }
+            if jt.contains(JoinType::LEFT)
+                || (jt.contains(JoinType::OUTER) && !jt.contains(JoinType::RIGHT))
+            {
+                right_nullable = true;
+            }
+        }
+        push_select_table_binding(join.table.as_ref(), right_nullable, &mut bindings);
+    }
+    bindings
+}
+
+/// Infer per-column nullability for `SELECT` projections from Turso table schema metadata.
+///
+/// Returns `Some(false)` for `NOT NULL` / `INTEGER PRIMARY KEY` columns from non-outer-joined
+/// tables, `Some(true)` for nullable or outer-joined columns, and `None` for expressions or
+/// compound/subquery projections where nullability cannot be proven statically from table metadata.
+async fn infer_select_nullability(
+    conn: &TursoConnection,
+    sql: &str,
+    columns: &[TursoColumn],
+) -> Vec<Option<bool>> {
+    use turso_parser::ast::{Cmd, OneSelect, ResultColumn, Stmt};
+
+    let fallback = || vec![None; columns.len()];
+    if columns.is_empty() {
+        return Vec::new();
+    }
+
+    let mut parser = Parser::new(sql.as_bytes());
+    let Ok(Some(Cmd::Stmt(Stmt::Select(select)))) = parser.next().transpose() else {
+        return fallback();
+    };
+    if !select.body.compounds.is_empty() {
+        return fallback();
+    }
+    let OneSelect::Select {
+        columns: select_cols,
+        from: Some(from),
+        ..
+    } = select.body.select
+    else {
+        return fallback();
+    };
+
+    let bindings = collect_select_table_bindings(&from);
+    if bindings.is_empty() {
+        return fallback();
+    }
+
+    let mut schemas: Vec<Option<Vec<TableColumnNullability>>> = Vec::with_capacity(bindings.len());
+    for binding in &bindings {
+        schemas.push(load_table_column_nullability(conn, &binding.table_name).await);
+    }
+
+    let mut inferred = Vec::with_capacity(columns.len());
+    for result_col in &select_cols {
+        match result_col {
+            ResultColumn::Star => {
+                for (idx, binding) in bindings.iter().enumerate() {
+                    let Some(Some(table_cols)) = schemas.get(idx) else {
+                        return fallback();
+                    };
+                    for col in table_cols {
+                        inferred.push(Some(binding.nullable_by_join || col.nullable));
+                    }
+                }
+            }
+            ResultColumn::TableStar(tbl) => {
+                let target = tbl.as_str().to_ascii_lowercase();
+                let mut matched = false;
+                for (idx, binding) in bindings.iter().enumerate() {
+                    if binding.alias_lower == target
+                        || binding.table_name.eq_ignore_ascii_case(&target)
+                    {
+                        let Some(Some(table_cols)) = schemas.get(idx) else {
+                            return fallback();
+                        };
+                        for col in table_cols {
+                            inferred.push(Some(binding.nullable_by_join || col.nullable));
+                        }
+                        matched = true;
+                        break;
+                    }
+                }
+                if !matched {
+                    return fallback();
+                }
+            }
+            ResultColumn::Expr(expr, _) => {
+                inferred.push(resolve_select_expr_nullability(
+                    expr.as_ref(),
+                    &bindings,
+                    &schemas,
+                ));
+            }
+        }
+    }
+
+    if inferred.len() == columns.len() {
+        inferred
+    } else {
+        fallback()
     }
 }
 
@@ -1701,6 +1961,33 @@ mod tests {
         connection.clear_cached_statements().await?;
         assert_eq!(connection.cached_statements_size(), 0);
 
+        Ok(())
+    }
+
+    #[tokio::test]
+    /// Verify `Executor::describe` infers `NOT NULL` vs nullable columns from Turso table metadata.
+    async fn describe_infers_column_nullability_from_schema() -> sqlx_core::Result<()> {
+        let mut connection = TursoConnectOptions::new().connect().await?;
+        (&mut connection)
+            .execute(
+                "CREATE TABLE drinks (id INTEGER PRIMARY KEY, slug TEXT NOT NULL, notes TEXT)",
+            )
+            .await?;
+
+        let described = (&mut connection)
+            .describe(SqlStr::from_static(
+                "SELECT id, slug, notes, LENGTH(slug) AS slug_len FROM drinks",
+            ))
+            .await?;
+        assert_eq!(
+            described.nullable,
+            vec![Some(false), Some(false), Some(true), None]
+        );
+
+        let star = (&mut connection)
+            .describe(SqlStr::from_static("SELECT * FROM drinks"))
+            .await?;
+        assert_eq!(star.nullable, vec![Some(false), Some(false), Some(true)]);
         Ok(())
     }
 }

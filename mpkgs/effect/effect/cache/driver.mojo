@@ -55,7 +55,7 @@ from .loader_layout import CacheLoaderDemand
 from .shared import SharedValue
 from .entry import EntryKey, IndexEntry, WeakIndexEntry
 
-comptime _Address = Pointer[UInt8, MutUntrackedOrigin]
+comptime _Address = Pointer[UInt8, MutUnsafeUntrackedOrigin]
 
 
 def _parallel_context(
@@ -362,7 +362,7 @@ struct _LoadOperation[
     var capture: Self.Capture
     var recipe: Effect[Self.Value, Self.Domain, Self.R]
     var cursor: _GraphState[Self.Value, Self.Domain, Self.R]
-    var environment: Pointer[Self.R, MutUntrackedOrigin]
+    var environment: Pointer[Self.R, MutUnsafeUntrackedOrigin]
     var done: Bool
 
     @staticmethod
@@ -377,7 +377,7 @@ struct _LoadOperation[
         self.recipe = capture.load.value()(capture.key)
         self.capture = capture^
         self.cursor = _GraphState[Self.Value, Self.Domain, Self.R]()
-        self.environment = Pointer[Self.R, MutUntrackedOrigin](
+        self.environment = Pointer[Self.R, MutUnsafeUntrackedOrigin](
             unsafe_from_address=Int(Pointer(to=environment))
         )
         self.done = False

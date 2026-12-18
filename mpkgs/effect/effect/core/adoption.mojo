@@ -147,10 +147,10 @@ def _start_adoption[
     # SAFETY: the pending-node capture owns recipe.source; the parent driver
     # retains env through operation settlement. No pointer escapes that node.
     var acquisition = _EffectAcquire[A, E, R](
-        unsafe_program=Pointer[Effect[A, E, R], ImmUntrackedOrigin](
+        unsafe_program=Pointer[Effect[A, E, R], ImmUnsafeUntrackedOrigin](
             unsafe_from_address=Int(Pointer(to=recipe.source))
         ),
-        unsafe_env=Pointer[R, MutUntrackedOrigin](
+        unsafe_env=Pointer[R, MutUnsafeUntrackedOrigin](
             unsafe_from_address=Int(Pointer(to=env))
         ),
     )

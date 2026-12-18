@@ -1,3 +1,4 @@
+# expected-error: ServerLimits: sql=SqlLimits(...) is required because mer_sql is enabled
 """Negative proof #25: `mer_sql()` enabled with `sql_pct=10` but `sql=SqlLimits(...)` omitted MUST fail to compile."""
 
 from mer import Configurator, GET, MB, ServerLimits, mer_sql

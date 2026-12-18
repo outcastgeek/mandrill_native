@@ -1,22 +1,47 @@
-"""Pyramid Tween sentinels (`INGRESS`, `EXCVIEW`, `MAIN`), canonical zero-vtable `thin`
-tween function type (`MerTweenFn`), runtime/introspection descriptor (`TweenSpec`), and
+"""Pyramid Tween sentinels (`INGRESS`, `EXCVIEW`, `MAIN`), env-first lazy `MerTweenFn`,
+`MerTweenFactory`, `invoke_subrequest`, runtime/introspection `TweenSpec`, and
 pass-through `identity_tween` for `@mpkgs/mer` (`mer.tweens.tween`).
 
 Mirrors Pyramid `2.2.dev0` (`pyramid.tweens` & `pyramid.config.tweens`) while compiling
 every tween chain into monomorphized `thin` function calls with zero vtables and zero
-heap closures.
+heap closures:
+- Tweens receive `(mut env: R, next: MerEnvHandler[E, R])` where `next` is an 8-byte
+  `thin` function pointer that can be stored inside `flat_map` captures for true lazy
+  async gating (calling `next(env)` ONLY after async admission/auth/tx begin succeeds!).
+- `invoke_subrequest` swaps `MerRequestState` cleanly inside `ensuring_with_storage`,
+  draining subrequest finished callbacks and restoring the parent request on EVERY exit.
 """
 
-from effect import Effect, HasMemory
+from effect import (
+    Defect,
+    Effect,
+    EffectConstruction,
+    FailureReason,
+    HasMemory,
+    LibraryDefect,
+    Outcome,
+    PendingOperation,
+    PrimaryOutcome,
+    RunContext,
+)
 from effect.core.capture import UnsafeAuditedCapture
+from effect.scope.finalization import ensuring_with_storage
 from ..config import (
+    HasMerRequest,
     TWEEN_EXCVIEW,
     TWEEN_INGRESS,
     TWEEN_MAIN,
     TweenIntrospectable,
+    env_effect_construction,
 )
 from ..http import MerError, MerRequest, MerResponse
-from ..views import MerHandler
+from ..http.response import _mer_on_memory
+from ..views import (
+    MerCallableTween,
+    MerEnvHandler,
+    MerTweenFactory,
+    TweenBinding,
+)
 
 
 # ---------------------------------------------------------------------------
@@ -29,12 +54,12 @@ comptime MAIN: StaticString = TWEEN_MAIN
 
 
 # ---------------------------------------------------------------------------
-# 2. Canonical Zero-Vtable `thin` Tween Function Type
+# 2. Canonical Zero-Vtable Lazy Env-First `thin` Tween Function Type
 # ---------------------------------------------------------------------------
 
-comptime MerTweenFn[E: Movable & Deinitable, R: HasMemory & Deinitable] = def(
-    mut MerRequest[R], MerHandler[E, R]
-) thin -> Effect[MerResponse, MerError[E], R]
+comptime MerTweenFn[
+    E: Movable & Deinitable, R: HasMerRequest & Deinitable
+] = def(mut R, MerEnvHandler[E, R]) thin -> Effect[MerResponse, MerError[E], R]
 
 
 # ---------------------------------------------------------------------------
@@ -130,10 +155,123 @@ struct TweenSpec(Copyable, Equatable, Movable, UnsafeAuditedCapture, Writable):
 
 
 def identity_tween[
-    E: Movable & Deinitable, R: HasMemory & Deinitable
-](mut req: MerRequest[R], next: MerHandler[E, R]) -> Effect[
-    MerResponse, MerError[E], R
-]:
-    """Pass-through Pyramid tween delegating directly to `next(req)` with zero overhead.
+    E: Movable & Deinitable, R: HasMerRequest & Deinitable
+](mut env: R, next: MerEnvHandler[E, R]) -> Effect[MerResponse, MerError[E], R]:
+    """Pass-through Pyramid tween delegating directly to `next(env)` with zero overhead.
     """
-    return next(req)
+    return next(env)
+
+
+# ---------------------------------------------------------------------------
+# 5. Scoped Pyramid Subrequest Execution (`invoke_subrequest`)
+# ---------------------------------------------------------------------------
+
+
+struct _SubrequestPopOp[UserE: Movable & Deinitable](
+    Movable, PendingOperation, UnsafeAuditedCapture
+):
+    """Zero-allocation immediate cleanup op confirming `pop_subrequest` ran cleanly."""
+
+    comptime A = NoneType
+    comptime E = FailureReason[MerError[Self.UserE]]
+
+    @staticmethod
+    @inline(.always)
+    def audit_capture():
+        pass
+
+    def __init__(out self):
+        pass
+
+    def poll(
+        mut self, mut context: RunContext
+    ) -> Optional[Outcome[Self.A, Self.E]]:
+        _ = context
+        return Outcome[Self.A, Self.E].success(NoneType())
+
+    def cancelled(self) -> Self.E:
+        return Self.E.interrupted()
+
+    def driver_lost(self) -> Self.E:
+        return Self.E.defected(Defect.library(LibraryDefect.RunDriverDropped))
+
+
+def _make_subrequest_pop_op[
+    E: Movable & Deinitable, R: HasMerRequest & Deinitable
+](
+    cap: NoneType,
+    primary: PrimaryOutcome[MerError[E]],
+    mut env: R,
+) raises FailureReason[MerError[E]] -> _SubrequestPopOp[E]:
+    _ = cap
+    _ = primary
+    env.pop_subrequest()
+    return _SubrequestPopOp[E]()
+
+
+def _make_finish_request_op[
+    E: Movable & Deinitable, R: HasMerRequest & Deinitable
+](
+    cap: NoneType,
+    primary: PrimaryOutcome[MerError[E]],
+    mut env: R,
+) raises FailureReason[MerError[E]] -> _SubrequestPopOp[E]:
+    _ = cap
+    _ = primary
+    env.finish_active_request()
+    return _SubrequestPopOp[E]()
+
+
+def wrap_request_lifecycle_ensuring[
+    A: Movable & Deinitable,
+    E: Movable & Deinitable,
+    R: HasMerRequest & Deinitable,
+](
+    construction: EffectConstruction[MerError[E], R],
+    var body: Effect[A, MerError[E], R],
+) -> Effect[A, MerError[E], R]:
+    """Guarantee unconditional FIFO `finished_callbacks` drainage and `MerRequestState`
+    slot release on EVERY exit path (success, expected error, interruption, defect, refusal).
+    """
+    return ensuring_with_storage[
+        NoneType,
+        A,
+        MerError[E],
+        R,
+        _SubrequestPopOp[E],
+        _make_finish_request_op[E, R],
+    ](construction, body^, NoneType())
+
+
+def invoke_subrequest[
+    E: Movable & Deinitable,
+    R: HasMerRequest & Deinitable,
+    TargetHandler: MerEnvHandler[E, R],
+](
+    mut env: R,
+    var sub_req: MerRequest,
+) -> Effect[MerResponse, MerError[E], R]:
+    """Execute a Pyramid subrequest against `TargetHandler` inside an isolated `MerRequestState`.
+
+    - Pushes the active parent request lease onto `env._parent_requests` and binds `sub_req`.
+    - Wraps execution in `ensuring_with_storage` so subrequest `finished_callbacks` always
+      drain FIFO, its `SlotLease` is returned to `control_mem` (0 leaked bytes), and the
+      parent request is restored deterministically on success, error, interruption, or defect.
+    """
+    var c: EffectConstruction[MerError[E], R]
+    try:
+        c = env_effect_construction[E, R](env)
+        env.push_subrequest(sub_req^)
+    except mem_err:
+        return Effect[MerResponse, MerError[E], R].refused(
+            mem_err^, _mer_on_memory[E]
+        )
+    var body = TargetHandler(env)
+    return ensuring_with_storage[
+        NoneType,
+        MerResponse,
+        MerError[E],
+        R,
+        _SubrequestPopOp[E],
+        _make_subrequest_pop_op[E, R],
+    ](c, body^, NoneType())

@@ -108,7 +108,7 @@ struct PositiveWeight(ImplicitlyCopyable):
         return self._unsafe_value
 
 
-comptime _WaitPointer = Pointer[_WaitRecord, MutUntrackedOrigin]
+comptime _WaitPointer = Pointer[_WaitRecord, MutUnsafeUntrackedOrigin]
 
 
 @fieldwise_init
@@ -146,7 +146,7 @@ struct _State(Movable):
         self.waiters = waiters^
 
 
-comptime _StatePointer = Pointer[_State, MutUntrackedOrigin]
+comptime _StatePointer = Pointer[_State, MutUnsafeUntrackedOrigin]
 
 
 struct _Guard[origin: ImmOrigin](Movable):
@@ -688,7 +688,7 @@ struct PreparedSemaphoreAcquire(PendingOperation, UnsafeAuditedCapture):
             _schedule_resume(handle)
             return
         var state = self._unsafe_state.value()._unsafe_mut_pointer()
-        var record = Pointer[_WaitRecord, MutUntrackedOrigin](
+        var record = Pointer[_WaitRecord, MutUnsafeUntrackedOrigin](
             unsafe_from_address=self._unsafe_record.value().address()
         )
         var ready: Bool

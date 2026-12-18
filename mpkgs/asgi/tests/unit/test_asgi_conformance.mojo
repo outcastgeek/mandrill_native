@@ -44,11 +44,11 @@ from asgi import (
     HasTokioRuntime,
     HeaderBuf,
     HostPolicy,
+    HttpPhase,
     HttpResponseHandle,
     StaticHeader,
-    WS_CLOSED,
-    WS_OPEN,
-    WsSessionHandle,
+    WebSocketHandle,
+    WsPhase,
     asgi_receive,
     asgi_send_http_complete,
     asgi_tokio_blocking,
@@ -226,12 +226,14 @@ def _id_err(err: AsgiError) -> AsgiError:
 
 
 def _drop_http_done(
-    cap: Int, var done: HttpResponseHandle[3, False, True]
+    cap: Int, var done: HttpResponseHandle[HttpPhase.complete, False, True]
 ) -> NoneType:
     return None
 
 
-def _drop_ws_closed(cap: Int, var done: WsSessionHandle[WS_CLOSED]) -> NoneType:
+def _drop_ws_closed(
+    cap: Int, var done: WebSocketHandle[WsPhase.closed]
+) -> NoneType:
     return None
 
 
@@ -295,65 +297,78 @@ def _conf_fast_sync(
 
 
 def _ws_after_msg2(
-    cap: Int, var ev: AsgiEvent, mut env: _ConfEnv
+    var cap: Int,
+    var open_ws: WebSocketHandle[WsPhase.open],
+    var ev: AsgiEvent,
+    mut env: _ConfEnv,
 ) -> Effect[NoneType, AsgiError, _ConfEnv]:
+    var c: EffectConstruction[AsgiError, _ConfEnv]
     try:
-        var c = EffectConstruction[AsgiError, _ConfEnv](
+        c = EffectConstruction[AsgiError, _ConfEnv](
             env.memory().try_clone(), _on_mem
         )
-        if ev.is_ws_disconnect():
+    except err:
+        open_ws^.abort()
+        return Effect[NoneType, AsgiError, _ConfEnv].refused(err^, _on_mem)
+    if ev.is_ws_disconnect():
+        _ = (
+            env.state_slot()
+            ._unsafe_mut_pointer()[]
+            .ws_close_code.store(Int64(Int(ev.close_code)))
+        )
+        if ev.disconnect_reason() == "bye 🦀":
             _ = (
                 env.state_slot()
                 ._unsafe_mut_pointer()[]
-                .ws_close_code.store(Int64(Int(ev.close_code)))
+                .ws_close_reason_ok.store(1)
             )
-            if ev.disconnect_reason() == "bye 🦀":
-                _ = (
-                    env.state_slot()
-                    ._unsafe_mut_pointer()[]
-                    .ws_close_reason_ok.store(1)
-                )
-        return Effect[NoneType, AsgiError, _ConfEnv].succeed[_on_mem](
-            NoneType(), c.memory()
-        )
-    except err:
-        return Effect[NoneType, AsgiError, _ConfEnv].refused(err^, _on_mem)
+    return open_ws^.close[1000, AsgiError, _ConfEnv](c, _id_err).map_with_storage[
+        Int, NoneType, _drop_ws_closed
+    ](c, 0)
 
 
 def _ws_after_msg1(
-    cap: Int, var ev: AsgiEvent, mut env: _ConfEnv
+    var cap: Int,
+    var open_ws: WebSocketHandle[WsPhase.open],
+    var ev: AsgiEvent,
+    mut env: _ConfEnv,
 ) -> Effect[NoneType, AsgiError, _ConfEnv]:
+    var c: EffectConstruction[AsgiError, _ConfEnv]
     try:
-        var c = EffectConstruction[AsgiError, _ConfEnv](
+        c = EffectConstruction[AsgiError, _ConfEnv](
             env.memory().try_clone(), _on_mem
         )
-        if ev.is_ws_text():
-            if ev.payload.to_utf8_string() == "café 🦀":
-                _ = (
-                    env.state_slot()
-                    ._unsafe_mut_pointer()[]
-                    .ws_utf8_text_ok.store(1)
-                )
-        return asgi_receive[AsgiError, _ConfEnv](
-            c, _id_err
-        ).flat_map_with_storage[Int, NoneType, _ws_after_msg2](c, 0)
     except err:
+        open_ws^.abort()
         return Effect[NoneType, AsgiError, _ConfEnv].refused(err^, _on_mem)
+    if ev.is_ws_text():
+        if ev.payload.to_utf8_string() == "café 🦀":
+            _ = (
+                env.state_slot()
+                ._unsafe_mut_pointer()[]
+                .ws_utf8_text_ok.store(1)
+            )
+    return open_ws^.receive[Int, NoneType, AsgiError, _ConfEnv, _ws_after_msg2](
+        c, _id_err, 0
+    )
 
 
 def _ws_after_accept(
-    cap: Int, var open_ws: WsSessionHandle[WS_OPEN], mut env: _ConfEnv
+    var cap: Int,
+    var open_ws: WebSocketHandle[WsPhase.open],
+    mut env: _ConfEnv,
 ) -> Effect[NoneType, AsgiError, _ConfEnv]:
-    _ = open_ws^
+    var c: EffectConstruction[AsgiError, _ConfEnv]
     try:
-        var c = EffectConstruction[AsgiError, _ConfEnv](
+        c = EffectConstruction[AsgiError, _ConfEnv](
             env.memory().try_clone(), _on_mem
         )
-        return asgi_receive[AsgiError, _ConfEnv](
-            c, _id_err
-        ).flat_map_with_storage[Int, NoneType, _ws_after_msg1](c, 0)
     except err:
+        open_ws^.abort()
         return Effect[NoneType, AsgiError, _ConfEnv].refused(err^, _on_mem)
+    return open_ws^.receive[Int, NoneType, AsgiError, _ConfEnv, _ws_after_msg1](
+        c, _id_err, 0
+    )
 
 
 def _ws_after_connect(
@@ -380,11 +395,9 @@ def _ws_after_connect(
             sub_ok = False
         if sub_ok and scope.scheme_equals("ws"):
             _ = env.state_slot()._unsafe_mut_pointer()[].ws_subproto_ok.store(1)
-        return (
-            WsSessionHandle.begin(conn)
-            .accept[AsgiError, _ConfEnv](c, _id_err, "chat.v2")
-            .flat_map_with_storage[Int, NoneType, _ws_after_accept](c, 0)
-        )
+        return WebSocketHandle.begin(conn).accept[
+            Int, NoneType, AsgiError, _ConfEnv, _ws_after_accept
+        ](c, _id_err, 0, "chat.v2")
     except err:
         return Effect[NoneType, AsgiError, _ConfEnv].refused(err^, _on_mem)
 
@@ -494,18 +507,11 @@ def _raw_http_utf8(port: UInt16, raw_req: StaticString) -> String:
     _ = external_call["close", c_int](fd)
     if len(raw_out) == 0:
         return String("")
-    var span = Span[UInt8, ImmUntrackedOrigin](
-        unsafe_ptr=Pointer[UInt8, ImmUntrackedOrigin](
-            unsafe_from_address=Int(raw_out.unsafe_ptr())
-        ),
-        length=len(raw_out),
-    )
-    var out = String(StringSpan(unsafe_from_utf8=span))
-    _ = raw_out^
+    var out = String(StringSpan(unsafe_from_utf8=Span(raw_out)))
     return out^
 
 
-def _probe_conformance_job(ctx: c_size_t) abi("C") -> Int32:
+def _probe_conformance_job(ctx: c_size_t) abi(.c) -> Int32:
     var port = UInt16(Int(ctx))
     # 1. 1-FFI fast_sync route
     var r1 = _raw_http_utf8(

@@ -1,5 +1,4 @@
 """One heterogeneous routing kernel for ordinary and prepared JSON objects."""
-from std.builtin.rebind import rebind, rebind_var
 from std.collections.string import StringSpan
 from .object_definition import (
     ObjectConstraintDefinition,
@@ -198,37 +197,31 @@ struct ObjectConstraintsCodec[
         self, ref name: Self.Name
     ) raises SchemaIssue -> Span[mut=False, UInt8, origin_of(name)]:
         comptime if Self.prepared:
-            return rebind[PreparedJsonString](name).as_span()
+            return name.as_span()
         else:
-            return rebind[SchemaString](name).as_span()
+            return name.as_span()
 
     def _input_name(
         self, child: JsonValue, active: ParsePolicy
     ) raises SchemaIssue -> Self.Name:
         comptime if Self.prepared:
-            return rebind_var[Self.Name](
-                PreparedJsonString.copy_from(
-                    child.member_name(), self.output.value(), active
-                )
+            return PreparedJsonString.copy_from(
+                child.member_name(), self.output.value(), active
             )
         else:
-            return rebind_var[Self.Name](
-                SchemaString.from_utf8(child.member_name(), self.memory)
-            )
+            return SchemaString.from_utf8(child.member_name(), self.memory)
 
     def _encoded_name(
         self, name: Self.Name, active: ParsePolicy
     ) raises SchemaIssue -> JsonValue:
         comptime if Self.prepared:
             try:
-                return rebind[PreparedJsonString](name)._value.try_clone()
+                return name._value.try_clone()
             except error:
                 raise SchemaIssue.backing(error)
         else:
             var document = self._document(active)
-            var root = document.make(
-                ValueKind.string, 1, rebind[SchemaString](name).as_span()
-            )
+            var root = document.make(ValueKind.string, 1, name.as_span())
             return document^.finish(root)
 
     def _segment(
@@ -353,11 +346,9 @@ struct ObjectConstraintsCodec[
                 )
                 if value.capacity() < count:
                     raise MemoryError(MemoryError.NoSlot)
-                return rebind_var[Self.A](value^)
+                return value^
             else:
-                return rebind_var[Self.A](
-                    OwnedObjectValue[Self.Item].reserve(self.memory, count)
-                )
+                return OwnedObjectValue[Self.Item].reserve(self.memory, count)
         except error:
             raise SchemaIssue.backing(error)
 
@@ -366,53 +357,39 @@ struct ObjectConstraintsCodec[
     ) raises SchemaIssue:
         comptime if Self.prepared:
             try:
-                rebind[PreparedObjectValue[Self.Item]](output).push(
-                    rebind_var[PreparedJsonString](name^), value^
-                )
+                output.push(name^, value^)
             except error:
                 raise SchemaIssue.backing(error)
         else:
-            rebind[OwnedObjectValue[Self.Item]](output).push(
-                rebind_var[SchemaString](name^), value^
-            )
+            output.push(name^, value^)
 
     def _len(self, value: Self.A) -> Int:
         comptime if Self.prepared:
-            return len(rebind[PreparedObjectValue[Self.Item]](value))
+            return len(value)
         else:
-            return len(rebind[OwnedObjectValue[Self.Item]](value))
+            return len(value)
 
     def _name(
         self, ref value: Self.A, index: Int
     ) raises SchemaIssue -> ref[value] Self.Name:
         comptime if Self.prepared:
-            ref name = (
-                rebind[PreparedObjectValue[Self.Item]](value)
-                .entries()[index]
-                ._name
-            )
+            ref name = value.entries()[index]._name
             return Pointer[Self.Name, origin_of(value)](
                 unsafe_from_address=Int(Pointer(to=name))
             )[]
         else:
-            return rebind[Self.Name](
-                rebind[OwnedObjectValue[Self.Item]](value).name(index)
-            )
+            return value.name(index)
 
     def _value(
         self, ref value: Self.A, index: Int
     ) raises SchemaIssue -> ref[value] Self.Item:
         comptime if Self.prepared:
-            ref item = (
-                rebind[PreparedObjectValue[Self.Item]](value)
-                .entries()[index]
-                .value()
-            )
+            ref item = value.entries()[index].value()
             return Pointer[Self.Item, origin_of(value)](
                 unsafe_from_address=Int(Pointer(to=item))
             )[]
         else:
-            return rebind[OwnedObjectValue[Self.Item]](value).value(index)
+            return value.value(index)
 
     def _record(
         self,

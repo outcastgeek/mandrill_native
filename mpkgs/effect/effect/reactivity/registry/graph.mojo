@@ -225,10 +225,10 @@ struct Graph(Movable, UnsafeAuditedCapture):
             raise AtomRegistryError.from_memory(error)
         # All fallible row growth and identity retains precede the first edge
         # mutation. The admitted alias work row is consumed by transfer below.
-        var node = Pointer[Node, MutUntrackedOrigin](
+        var node = Pointer[Node, MutUnsafeUntrackedOrigin](
             unsafe_from_address=Int(Pointer(to=self.nodes.at_index(position)))
         )
-        var dependencies = Pointer[AtomSet, MutUntrackedOrigin](
+        var dependencies = Pointer[AtomSet, MutUnsafeUntrackedOrigin](
             unsafe_from_address=Int(Pointer(to=node[].dependencies))
         )
         var old = dependencies.unsafe_take_pointee()

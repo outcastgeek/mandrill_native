@@ -17,7 +17,7 @@ Zero hand-rolled RFC 9110 `Accept` / q-value parsing and zero hand-rolled URL-fo
 from std.collections import Array
 from std.collections.string import StringSpan
 from std.sys import align_of, size_of
-from effect import HasMemory, MemoryError, RegionAllocation
+from effect import MemoryError, RegionAllocation
 from effect.core.capture import UnsafeAuditedCapture
 from asgi import (
     AsgiError,
@@ -179,10 +179,8 @@ def _format_normalized_path(segments: List[String]) -> String:
     return out^
 
 
-def _request_header_matches[
-    R: HasMemory & Deinitable
-](
-    req: MerRequest[R],
+def _request_header_matches(
+    req: MerRequest,
     name: String,
     expected_value: String,
     check_value: Bool,
@@ -211,10 +209,8 @@ def _request_header_matches[
     return False
 
 
-def negotiate_request_accept[
-    R: HasMemory & Deinitable
-](
-    req: MerRequest[R], offers: Span[CAsgiMediaOffer, _]
+def negotiate_request_accept(
+    req: MerRequest, offers: Span[CAsgiMediaOffer, _]
 ) raises AsgiError -> Optional[Int]:
     """Run authoritative RFC 9110 `Accept` / `Accept-Language` negotiation over `offers`
     delegating 100% directly to Phase 0A `asgi.negotiation.{negotiate_accept, negotiate_accept_headers}`.
@@ -286,7 +282,7 @@ trait ViewPredicate(Copyable, Movable):
     """Pyramid-style view predicate with deterministic `phash_key` and specificity `weight_bit`.
     """
 
-    def matches[R: HasMemory & Deinitable](self, req: MerRequest[R]) -> Bool:
+    def matches(self, req: MerRequest) -> Bool:
         ...
 
     def phash_key(self) -> String:
@@ -315,7 +311,7 @@ struct AlwaysTrueViewPredicate(
     def __init__(out self):
         pass
 
-    def matches[R: HasMemory & Deinitable](self, req: MerRequest[R]) -> Bool:
+    def matches(self, req: MerRequest) -> Bool:
         return True
 
     def phash_key(self) -> String:
@@ -343,7 +339,7 @@ struct RequestMethodViewPredicate(
         self.mask = mask
         self.allow_head_for_get = allow_head_for_get
 
-    def matches[R: HasMemory & Deinitable](self, req: MerRequest[R]) -> Bool:
+    def matches(self, req: MerRequest) -> Bool:
         var req_bit = method_to_bit(req.method())
         if req_bit == UInt32(0):
             return False
@@ -381,7 +377,7 @@ struct AcceptViewPredicate(
         self.media_type = copy.media_type.copy()
         self.language = copy.language.copy()
 
-    def matches[R: HasMemory & Deinitable](self, req: MerRequest[R]) -> Bool:
+    def matches(self, req: MerRequest) -> Bool:
         if self.media_type.byte_length() == 0:
             return False
         var offer = MediaOffer.from_spans(
@@ -432,7 +428,7 @@ struct ContentTypeViewPredicate(
     def __init__(out self, *, copy: Self):
         self.media_type = copy.media_type.copy()
 
-    def matches[R: HasMemory & Deinitable](self, req: MerRequest[R]) -> Bool:
+    def matches(self, req: MerRequest) -> Bool:
         var expected_raw = self.media_type.as_bytes()
         if len(expected_raw) == 0:
             return False
@@ -486,7 +482,7 @@ struct HeaderViewPredicate(
         self.name = copy.name.copy()
         self.expected_value = copy.expected_value.copy()
 
-    def matches[R: HasMemory & Deinitable](self, req: MerRequest[R]) -> Bool:
+    def matches(self, req: MerRequest) -> Bool:
         return _request_header_matches(
             req,
             self.name,
@@ -529,7 +525,7 @@ struct ParamViewPredicate(
         self.key = copy.key.copy()
         self.expected_value = copy.expected_value.copy()
 
-    def matches[R: HasMemory & Deinitable](self, req: MerRequest[R]) -> Bool:
+    def matches(self, req: MerRequest) -> Bool:
         var qs = req.query_string()
         if qs.byte_length() == 0:
             return False
@@ -579,7 +575,7 @@ struct XhrViewPredicate(
     def __init__(out self, expected: Bool = True):
         self.expected = expected
 
-    def matches[R: HasMemory & Deinitable](self, req: MerRequest[R]) -> Bool:
+    def matches(self, req: MerRequest) -> Bool:
         var is_xhr = False
         if case .some(val) = req.header("x-requested-with"):
             is_xhr = val == "XMLHttpRequest"
@@ -649,7 +645,7 @@ struct ContainmentViewPredicate(
         var lbl = _format_normalized_path(ancestor_path)
         return Self(ancestor_path^, True, lbl)
 
-    def matches[R: HasMemory & Deinitable](self, req: MerRequest[R]) -> Bool:
+    def matches(self, req: MerRequest) -> Bool:
         if self.match_prefix_path:
             return inside(self.ancestor_segments, req.traversed)
         if len(self.ancestor_segments) == 0:
@@ -701,7 +697,7 @@ struct PhysicalPathViewPredicate(
         var norm = _format_normalized_path(segments)
         return Self(segments^, norm)
 
-    def matches[R: HasMemory & Deinitable](self, req: MerRequest[R]) -> Bool:
+    def matches(self, req: MerRequest) -> Bool:
         var n = len(self.target_segments)
         if len(req.traversed) != n:
             return False
@@ -736,7 +732,7 @@ struct NotViewPredicate[P: ViewPredicate & Deinitable](
     def __init__(out self, *, copy: Self):
         self.inner = copy.inner.copy()
 
-    def matches[R: HasMemory & Deinitable](self, req: MerRequest[R]) -> Bool:
+    def matches(self, req: MerRequest) -> Bool:
         return not self.inner.matches(req)
 
     def phash_key(self) -> String:
@@ -763,7 +759,7 @@ struct AndViewPredicate[
         self.left = copy.left.copy()
         self.right = copy.right.copy()
 
-    def matches[R: HasMemory & Deinitable](self, req: MerRequest[R]) -> Bool:
+    def matches(self, req: MerRequest) -> Bool:
         return self.left.matches(req) and self.right.matches(req)
 
     def phash_key(self) -> String:

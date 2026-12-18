@@ -46,7 +46,7 @@ struct MapErr(Movable, def(var ProvErr) -> AppErr):
 
 @fieldwise_init
 struct BorrowedService(Movable):
-    var ptr: Optional[Pointer[Int, MutUntrackedOrigin]]
+    var ptr: Optional[Pointer[Int, MutUnsafeUntrackedOrigin]]
 
 
 def body(

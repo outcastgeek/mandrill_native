@@ -30,7 +30,12 @@ from effect import (
 )
 from effect.core.capture import UnsafeAuditedCapture, require_owned_capture
 from effect.core.outcome import OutcomeStatus
-from ..config import MerConfigSpec, MerIntrospector, validate_committed_config
+from ..config import (
+    MerConfigSpec,
+    MerIntrospector,
+    env_effect_construction,
+    validate_committed_config,
+)
 from ..events import (
     ApplicationCreatedEvent,
     MerCallbackQueue,
@@ -49,8 +54,9 @@ from ..tweens import (
     excview_tween_with_dispatcher,
     excview_tween_with_resolver,
     excview_tween_with_sync,
+    wrap_request_lifecycle_ensuring,
 )
-from ..views import MerExceptionDispatcher, MerHandler
+from ..views import MerEnvHandler, MerExceptionDispatcher, MerHandler
 from .dummy_request import (
     DummyRequest,
     DummyTestEnv,
@@ -191,6 +197,13 @@ def expect_exit_ok[
         raise Error(String("unexpected failed Exit: ") + String(status))
 
 
+def _adapt_req_handler_to_env[
+    E: Movable & Deinitable,
+    Handler: MerHandler[E, DummyTestEnv],
+](mut env: DummyTestEnv) -> Effect[MerResponse, MerError[E], DummyTestEnv]:
+    return Handler(env.mer_request())
+
+
 # ---------------------------------------------------------------------------
 # 3. Zero-Socket Pyramid Test Harness (`MerTestHarness[Cfg, E]`)
 # ---------------------------------------------------------------------------
@@ -201,7 +214,7 @@ struct MerTestHarness[
     E: Movable & Deinitable = NoneType,
 ](Movable, UnsafeAuditedCapture):
     """Zero-socket Pyramid test runner (`test_config[Cfg](...)`) owning compiled URL and
-    exception dispatchers, a lifecycle `MerSubscriberRegistry[DummyTestEnv]`, and a regional
+    exception dispatchers, a lifecycle `MerSubscriberRegistry`, and a regional
     `MerDummyMemory` arena.
     """
 
@@ -211,7 +224,7 @@ struct MerTestHarness[
 
     var dispatcher: MerUrlDispatcher
     var exceptions: MerExceptionDispatcher
-    var subscribers: MerSubscriberRegistry[DummyTestEnv]
+    var subscribers: MerSubscriberRegistry
     var memory: MerDummyMemory
 
     @staticmethod
@@ -220,7 +233,7 @@ struct MerTestHarness[
         require_owned_capture[Self.E]()
         MerUrlDispatcher.audit_capture()
         MerExceptionDispatcher.audit_capture()
-        MerSubscriberRegistry[DummyTestEnv].audit_capture()
+        MerSubscriberRegistry.audit_capture()
         MerDummyMemory.audit_capture()
 
     def __init__(
@@ -232,14 +245,12 @@ struct MerTestHarness[
         payload_slot_bytes: Int,
         alignment: Int = CACHE_LINE_ALIGNMENT,
     ) raises MerError[Self.E]:
-        """Validate `Cfg` at compile time, compile routes/exception views, and carve `MerDummyMemory`.
-        """
         validate_committed_config[
             Self.Cfg.ActionsType, Self.Cfg.ExtensionsMask
         ]()
         self.dispatcher = MerUrlDispatcher.from_config[Self.Cfg, Self.E]()
         self.exceptions = MerExceptionDispatcher.from_config[Self.Cfg]()
-        self.subscribers = MerSubscriberRegistry[DummyTestEnv]()
+        self.subscribers = MerSubscriberRegistry()
         try:
             self.memory = MerDummyMemory(
                 control_slots=control_slots,
@@ -255,14 +266,12 @@ struct MerTestHarness[
         out self,
         var memory: MerDummyMemory,
     ) raises MerError[Self.E]:
-        """Validate `Cfg` at compile time and construct a harness over an existing `MerDummyMemory`.
-        """
         validate_committed_config[
             Self.Cfg.ActionsType, Self.Cfg.ExtensionsMask
         ]()
         self.dispatcher = MerUrlDispatcher.from_config[Self.Cfg, Self.E]()
         self.exceptions = MerExceptionDispatcher.from_config[Self.Cfg]()
-        self.subscribers = MerSubscriberRegistry[DummyTestEnv]()
+        self.subscribers = MerSubscriberRegistry()
         self.memory = memory^
 
     @staticmethod
@@ -283,10 +292,8 @@ struct MerTestHarness[
         query_string: String = String(""),
         scheme: String = String("http"),
         host: String = String("localhost"),
-    ) raises MemoryError -> MerRequest[DummyTestEnv]:
-        """Create a zero-socket `MerRequest[DummyTestEnv]` backed by `self.memory`.
-        """
-        return make_dummy_request[DummyTestEnv](
+    ) raises MemoryError -> MerRequest:
+        return make_dummy_request(
             method,
             path,
             self.memory.control_memory(),
@@ -303,10 +310,8 @@ struct MerTestHarness[
         query_string: String = String(""),
         scheme: String = String("http"),
         host: String = String("localhost"),
-    ) raises MemoryError -> DummyRequest[DummyTestEnv]:
-        """Create a fluent `DummyRequest[DummyTestEnv]` builder backed by `self.memory`.
-        """
-        return DummyRequest[DummyTestEnv](
+    ) raises MemoryError -> DummyRequest:
+        return DummyRequest(
             method,
             path,
             self.memory.control_memory(),
@@ -317,34 +322,31 @@ struct MerTestHarness[
         )
 
     def prepare_trace(self) raises MemoryError -> AtomicRef[List[String]]:
-        """Prepare a regional `AtomicRef[List[String]]` trace log for callback assertions.
-        """
         return self.memory.prepare_trace()
 
     @staticmethod
     def read_trace(trace: AtomicRef[List[String]]) -> List[String]:
-        """Snapshot all recorded entries from a regional `AtomicRef[List[String]]` trace log.
-        """
         return read_trace_entries(trace)
 
     def _make_env_for_invoke(
-        self, var trace: Optional[AtomicRef[List[String]]]
+        self,
+        var trace: Optional[AtomicRef[List[String]]],
+        max_render_bytes: Int = 0,
+        max_problem_bytes: Int = 0,
     ) raises -> DummyTestEnv:
         try:
-            return self.memory.make_env(trace^)
+            return self.memory.make_env(
+                trace^,
+                max_render_bytes=max_render_bytes,
+                max_problem_bytes=max_problem_bytes,
+            )
         except mem_err:
             raise Error(String(mem_err))
 
-    def dispatch_route(
-        self, mut req: MerRequest[DummyTestEnv]
-    ) -> MerRouteMatchResult:
-        """Dispatch `req` against `self.dispatcher` and populate `matched_route` / `matchdict`.
-        """
+    def dispatch_route(self, mut req: MerRequest) -> MerRouteMatchResult:
         return self.dispatcher.dispatch_request(req)
 
     def notify_application_created(self):
-        """Emit `ApplicationCreatedEvent.from_config[Cfg]()` to registered subscribers.
-        """
         self.subscribers.notify_application_created(
             ApplicationCreatedEvent.from_config[Self.Cfg]()
         )
@@ -355,7 +357,7 @@ struct MerTestHarness[
 
     def _finalize_exit(
         self,
-        req: MerRequest[DummyTestEnv],
+        req: MerRequest,
         var exit: Exit[MerResponse, MerError[Self.E]],
     ) -> Exit[MerResponse, MerError[Self.E]]:
         try:
@@ -370,19 +372,63 @@ struct MerTestHarness[
         except reason:
             return Exit[MerResponse, MerError[Self.E]].failure(reason^)
 
+    def _finalize_live_env_exit(
+        self,
+        route_name: String,
+        var exit: Exit[MerResponse, MerError[Self.E]],
+    ) -> Exit[MerResponse, MerError[Self.E]]:
+        try:
+            var resp = exit^.take()
+            var new_resp_ev = NewResponseEvent.from_response(resp, route_name)
+            self.subscribers.notify_new_response(new_resp_ev, resp)
+            return Exit[MerResponse, MerError[Self.E]].success(resp^)
+        except reason:
+            return Exit[MerResponse, MerError[Self.E]].failure(reason^)
+
     # -----------------------------------------------------------------------
-    # Pyramid Pipeline Execution (`invoke_handler`, `invoke_with_excview`, etc.)
+    # Pyramid Pipeline Execution (`invoke_env_handler`, `invoke_handler`, `invoke_with_excview`, etc.)
     # -----------------------------------------------------------------------
+
+    def invoke_env_handler[
+        Handler: MerEnvHandler[Self.E, DummyTestEnv]
+    ](
+        mut self,
+        var req: MerRequest,
+        var trace: Optional[AtomicRef[List[String]]] = None,
+        max_render_bytes: Int = 0,
+        max_problem_bytes: Int = 0,
+    ) raises -> Exit[MerResponse, MerError[Self.E]]:
+        """Attach `req` into a live `DummyTestEnv` (`HasMerRequest`), run `Handler(env)` wrapped
+        in `wrap_request_lifecycle_ensuring` (FIFO finished callbacks + 0-leak teardown), and
+        notify `NewResponse`.
+        """
+        _ = self.dispatcher.dispatch_request(req)
+        var new_req_ev = NewRequestEvent.from_request(req)
+        self.subscribers.notify_new_request(new_req_ev, req)
+        var route_name = req.matched_route_name()
+        var env = self._make_env_for_invoke(
+            trace^,
+            max_render_bytes=max_render_bytes,
+            max_problem_bytes=max_problem_bytes,
+        )
+        var eff: Effect[MerResponse, MerError[Self.E], DummyTestEnv]
+        try:
+            _ = env.attach_request(req^)
+            var c = env_effect_construction[Self.E, DummyTestEnv](env)
+            eff = wrap_request_lifecycle_ensuring[
+                MerResponse, Self.E, DummyTestEnv
+            ](c, Handler(env))
+        except mem_err:
+            raise Error(String(mem_err))
+        var exit = run_test_effect_exit(eff^, env^)
+        return self._finalize_live_env_exit(route_name, exit^)
 
     def invoke_effect(
         mut self,
-        mut req: MerRequest[DummyTestEnv],
+        mut req: MerRequest,
         var effect: Effect[MerResponse, MerError[Self.E], DummyTestEnv],
         var trace: Optional[AtomicRef[List[String]]] = None,
     ) raises -> Exit[MerResponse, MerError[Self.E]]:
-        """Execute an already-constructed `Effect[MerResponse, MerError[E], DummyTestEnv]`,
-        merging `req.response` and notifying `NewResponse` on success.
-        """
         var env = self._make_env_for_invoke(trace^)
         var exit = run_test_effect_exit(effect^, env^)
         return self._finalize_exit(req, exit^)
@@ -391,12 +437,9 @@ struct MerTestHarness[
         Handler: MerHandler[Self.E, DummyTestEnv]
     ](
         mut self,
-        mut req: MerRequest[DummyTestEnv],
+        mut req: MerRequest,
         var trace: Optional[AtomicRef[List[String]]] = None,
     ) raises -> Exit[MerResponse, MerError[Self.E]]:
-        """Dispatch route, notify `NewRequest`, execute `Handler(req)` via `start_raw_effect`,
-        merge `req.response` draft, notify `NewResponse`, and return raw `Exit`.
-        """
         _ = self.dispatcher.dispatch_request(req)
         var new_req_ev = NewRequestEvent.from_request(req)
         self.subscribers.notify_new_request(new_req_ev, req)
@@ -409,13 +452,10 @@ struct MerTestHarness[
         Handler: MerHandler[Self.E, DummyTestEnv]
     ](
         mut self,
-        mut req: MerRequest[DummyTestEnv],
+        mut req: MerRequest,
         var callbacks: MerCallbackQueue[DummyTestEnv],
         var trace: Optional[AtomicRef[List[String]]] = None,
     ) raises -> Exit[MerResponse, MerError[Self.E]]:
-        """Invoke `Handler(req)` wrapped in FIFO response callbacks and `effect.ensuring`
-        unconditional finished callbacks, followed by draft merge and `NewResponse` notification.
-        """
         _ = self.dispatcher.dispatch_request(req)
         var new_req_ev = NewRequestEvent.from_request(req)
         self.subscribers.notify_new_request(new_req_ev, req)
@@ -430,100 +470,138 @@ struct MerTestHarness[
         Handler: MerHandler[Self.E, DummyTestEnv]
     ](
         mut self,
-        mut req: MerRequest[DummyTestEnv],
+        var req: MerRequest,
         var trace: Optional[AtomicRef[List[String]]] = None,
     ) raises -> Exit[MerResponse, MerError[Self.E]]:
-        """Execute `Handler(req)` wrapped in Pyramid's built-in `excview_tween` (`EXCVIEW`).
-
-        Recovers expected `FailureReason[MerError[E]]` into a safe client `MerResponse` (redacting
-        HTTP 500 internal details), propagates unclassified runtime reasons untouched, merges
-        `req.response`, and notifies `NewResponse`.
-        """
+        """Execute `Handler` wrapped in lossless live-env Pyramid `excview_tween` (`EXCVIEW`)."""
         _ = self.dispatcher.dispatch_request(req)
         var new_req_ev = NewRequestEvent.from_request(req)
         self.subscribers.notify_new_request(new_req_ev, req)
-        var eff = excview_tween[Self.E, DummyTestEnv](req, Handler)
+        var route_name = req.matched_route_name()
         var env = self._make_env_for_invoke(trace^)
+        var eff: Effect[MerResponse, MerError[Self.E], DummyTestEnv]
+        try:
+            _ = env.attach_request(req^)
+            var c = env_effect_construction[Self.E, DummyTestEnv](env)
+            eff = wrap_request_lifecycle_ensuring[
+                MerResponse, Self.E, DummyTestEnv
+            ](
+                c,
+                excview_tween[Self.E, DummyTestEnv](
+                    env, _adapt_req_handler_to_env[Self.E, Handler]
+                ),
+            )
+        except mem_err:
+            raise Error(String(mem_err))
         var exit = run_test_effect_exit(eff^, env^)
-        return self._finalize_exit(req, exit^)
+        return self._finalize_live_env_exit(route_name, exit^)
 
     def invoke_with_excview_sync[
         Handler: MerHandler[Self.E, DummyTestEnv],
         recover: SyncExceptionRecoveryFn[Self.E],
     ](
         mut self,
-        mut req: MerRequest[DummyTestEnv],
+        var req: MerRequest,
         var trace: Optional[AtomicRef[List[String]]] = None,
     ) raises -> Exit[MerResponse, MerError[Self.E]]:
-        """Execute `Handler(req)` wrapped in `excview_tween_with_sync[E, DummyTestEnv, recover]`.
-        """
         _ = self.dispatcher.dispatch_request(req)
         var new_req_ev = NewRequestEvent.from_request(req)
         self.subscribers.notify_new_request(new_req_ev, req)
-        var eff = excview_tween_with_sync[Self.E, DummyTestEnv, recover](
-            req, Handler
-        )
+        var route_name = req.matched_route_name()
         var env = self._make_env_for_invoke(trace^)
+        var eff: Effect[MerResponse, MerError[Self.E], DummyTestEnv]
+        try:
+            _ = env.attach_request(req^)
+            var c = env_effect_construction[Self.E, DummyTestEnv](env)
+            eff = wrap_request_lifecycle_ensuring[
+                MerResponse, Self.E, DummyTestEnv
+            ](
+                c,
+                excview_tween_with_sync[Self.E, DummyTestEnv, recover](
+                    env, _adapt_req_handler_to_env[Self.E, Handler]
+                ),
+            )
+        except mem_err:
+            raise Error(String(mem_err))
         var exit = run_test_effect_exit(eff^, env^)
-        return self._finalize_exit(req, exit^)
+        return self._finalize_live_env_exit(route_name, exit^)
 
     def invoke_with_excview_resolver[
         Handler: MerHandler[Self.E, DummyTestEnv],
         resolver: ExceptionResolverFn[Self.E, DummyTestEnv],
     ](
         mut self,
-        mut req: MerRequest[DummyTestEnv],
+        var req: MerRequest,
         var trace: Optional[AtomicRef[List[String]]] = None,
     ) raises -> Exit[MerResponse, MerError[Self.E]]:
-        """Execute `Handler(req)` wrapped in `excview_tween_with_resolver[E, DummyTestEnv, resolver]`.
-        """
         _ = self.dispatcher.dispatch_request(req)
         var new_req_ev = NewRequestEvent.from_request(req)
         self.subscribers.notify_new_request(new_req_ev, req)
-        var eff = excview_tween_with_resolver[Self.E, DummyTestEnv, resolver](
-            req, Handler
-        )
+        var route_name = req.matched_route_name()
         var env = self._make_env_for_invoke(trace^)
+        var eff: Effect[MerResponse, MerError[Self.E], DummyTestEnv]
+        try:
+            _ = env.attach_request(req^)
+            var c = env_effect_construction[Self.E, DummyTestEnv](env)
+            eff = wrap_request_lifecycle_ensuring[
+                MerResponse, Self.E, DummyTestEnv
+            ](
+                c,
+                excview_tween_with_resolver[Self.E, DummyTestEnv, resolver](
+                    env, _adapt_req_handler_to_env[Self.E, Handler]
+                ),
+            )
+        except mem_err:
+            raise Error(String(mem_err))
         var exit = run_test_effect_exit(eff^, env^)
-        return self._finalize_exit(req, exit^)
+        return self._finalize_live_env_exit(route_name, exit^)
 
     def invoke_with_excview_dispatcher[
         Handler: MerHandler[Self.E, DummyTestEnv],
         dispatch_view: ExceptionViewDispatchFn[Self.E, DummyTestEnv],
     ](
         mut self,
-        mut req: MerRequest[DummyTestEnv],
+        var req: MerRequest,
         max_problem_bytes: Int,
         var trace: Optional[AtomicRef[List[String]]] = None,
     ) raises -> Exit[MerResponse, MerError[Self.E]]:
-        """Execute `Handler(req)` wrapped in full `excview_tween_with_dispatcher` using
-        `self.exceptions`, `self.dispatcher` (`append_slash=True`), and consumer `max_problem_bytes`.
-        """
         _ = self.dispatcher.dispatch_request(req)
         var new_req_ev = NewRequestEvent.from_request(req)
         self.subscribers.notify_new_request(new_req_ev, req)
-        var eff = excview_tween_with_dispatcher[
-            Self.E, DummyTestEnv, dispatch_view
-        ](
-            req,
-            Handler,
-            self.exceptions,
-            self.dispatcher,
-            max_problem_bytes,
+        var route_name = req.matched_route_name()
+        var env = self._make_env_for_invoke(
+            trace^, max_problem_bytes=max_problem_bytes
         )
-        var env = self._make_env_for_invoke(trace^)
+        var eff: Effect[MerResponse, MerError[Self.E], DummyTestEnv]
+        try:
+            _ = env.attach_request(req^)
+            var c = env_effect_construction[Self.E, DummyTestEnv](env)
+            eff = wrap_request_lifecycle_ensuring[
+                MerResponse, Self.E, DummyTestEnv
+            ](
+                c,
+                excview_tween_with_dispatcher[
+                    Self.E, DummyTestEnv, dispatch_view
+                ](
+                    env,
+                    _adapt_req_handler_to_env[Self.E, Handler],
+                    self.exceptions,
+                    self.dispatcher,
+                    max_problem_bytes,
+                ),
+            )
+        except mem_err:
+            raise Error(String(mem_err))
         var exit = run_test_effect_exit(eff^, env^)
-        return self._finalize_exit(req, exit^)
+        return self._finalize_live_env_exit(route_name, exit^)
 
     def invoke_outcome[
         Handler: MerHandler[Self.E, DummyTestEnv]
     ](
         mut self,
-        mut req: MerRequest[DummyTestEnv],
+        mut req: MerRequest,
         var trace: Optional[AtomicRef[List[String]]] = None,
     ) raises -> Outcome[MerResponse, MerError[Self.E]]:
-        """Execute `Handler(req)` through `start_effect` + `MerTestFailurePolicy[Self.E]`.
-        """
         _ = self.dispatcher.dispatch_request(req)
         var new_req_ev = NewRequestEvent.from_request(req)
         self.subscribers.notify_new_request(new_req_ev, req)
@@ -549,8 +627,6 @@ struct MerTestHarness[
     # -----------------------------------------------------------------------
 
     def check_zero_leaks(self) -> Int:
-        """Return total active leaked bytes across control and payload regions (`0` = zero leaks).
-        """
         return self.memory.assert_zero_leaks()
 
 
@@ -570,8 +646,6 @@ def test_config[
     payload_slot_bytes: Int,
     alignment: Int = CACHE_LINE_ALIGNMENT,
 ) raises MerError[E] -> MerTestHarness[Cfg, E]:
-    """Create a zero-socket `MerTestHarness[Cfg, E]` with explicit consumer regional slot budgets.
-    """
     return MerTestHarness[Cfg, E](
         control_slots=control_slots,
         control_slot_bytes=control_slot_bytes,
@@ -585,8 +659,6 @@ def test_config[
     Cfg: MerConfigSpec,
     E: Movable & Deinitable = NoneType,
 ](var memory: MerDummyMemory) raises MerError[E] -> MerTestHarness[Cfg, E]:
-    """Create a zero-socket `MerTestHarness[Cfg, E]` over an already-prepared `MerDummyMemory`.
-    """
     return MerTestHarness[Cfg, E](memory^)
 
 
@@ -603,8 +675,6 @@ def test_config[
     payload_slot_bytes: Int,
     alignment: Int = CACHE_LINE_ALIGNMENT,
 ) raises MerError[E] -> MerTestHarness[Cfg, E]:
-    """Create a zero-socket `MerTestHarness[Cfg, E]` inferring `Cfg` from a committed config value.
-    """
     _ = cfg
     return MerTestHarness[Cfg, E](
         control_slots=control_slots,

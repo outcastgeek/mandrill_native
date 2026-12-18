@@ -81,7 +81,7 @@ def _append[
 def _fixed_run_less[
     K: EncodedValue, B: EncodedValue, D: Int, N: Int, H: Int
 ](
-    state: Pointer[FixedState[K, B, D, N, H], MutUntrackedOrigin],
+    state: Pointer[FixedState[K, B, D, N, H], MutUnsafeUntrackedOrigin],
     left: Int,
     right: Int,
 ) -> Bool:
@@ -94,7 +94,7 @@ def _fixed_run_less[
 def _fixed_snapshot[
     K: EncodedValue, B: EncodedValue, D: Int, N: Int, H: Int
 ](
-    state: Pointer[FixedState[K, B, D, N, H], MutUntrackedOrigin],
+    state: Pointer[FixedState[K, B, D, N, H], MutUnsafeUntrackedOrigin],
     index: Int,
     memory: PreparedMemory,
 ) raises MemoryError -> WorkflowSnapshot[K, B]:
@@ -104,7 +104,7 @@ def _fixed_snapshot[
 def _fixed_definition_less[
     K: EncodedValue, B: EncodedValue, D: Int, N: Int, H: Int
 ](
-    state: Pointer[FixedState[K, B, D, N, H], MutUntrackedOrigin],
+    state: Pointer[FixedState[K, B, D, N, H], MutUnsafeUntrackedOrigin],
     left: Int,
     right: Int,
 ) -> Bool:
@@ -120,7 +120,7 @@ def _fixed_definition_less[
 def _fixed_definition[
     K: EncodedValue, B: EncodedValue, D: Int, N: Int, H: Int
 ](
-    state: Pointer[FixedState[K, B, D, N, H], MutUntrackedOrigin],
+    state: Pointer[FixedState[K, B, D, N, H], MutUnsafeUntrackedOrigin],
     index: Int,
     memory: PreparedMemory,
 ) raises MemoryError -> WorkflowRegistration[K, B]:
@@ -185,7 +185,7 @@ def definitions_fixed[
 def _ordinary_run_less[
     K: EncodedValue, B: EncodedValue
 ](
-    state: Pointer[OrdinaryState[K, B], MutUntrackedOrigin],
+    state: Pointer[OrdinaryState[K, B], MutUnsafeUntrackedOrigin],
     left: Int,
     right: Int,
 ) -> Bool:
@@ -197,7 +197,7 @@ def _ordinary_run_less[
 def _ordinary_snapshot[
     K: EncodedValue, B: EncodedValue
 ](
-    state: Pointer[OrdinaryState[K, B], MutUntrackedOrigin],
+    state: Pointer[OrdinaryState[K, B], MutUnsafeUntrackedOrigin],
     index: Int,
     memory: PreparedMemory,
 ) raises MemoryError -> WorkflowSnapshot[K, B]:
@@ -207,7 +207,7 @@ def _ordinary_snapshot[
 def _ordinary_definition_less[
     K: EncodedValue, B: EncodedValue
 ](
-    state: Pointer[OrdinaryState[K, B], MutUntrackedOrigin],
+    state: Pointer[OrdinaryState[K, B], MutUnsafeUntrackedOrigin],
     left: Int,
     right: Int,
 ) -> Bool:
@@ -223,7 +223,7 @@ def _ordinary_definition_less[
 def _ordinary_definition[
     K: EncodedValue, B: EncodedValue
 ](
-    state: Pointer[OrdinaryState[K, B], MutUntrackedOrigin],
+    state: Pointer[OrdinaryState[K, B], MutUnsafeUntrackedOrigin],
     index: Int,
     memory: PreparedMemory,
 ) raises MemoryError -> WorkflowRegistration[K, B]:

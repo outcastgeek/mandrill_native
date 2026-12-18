@@ -10,6 +10,9 @@ from std.collections.string import StringSpan
 from std.ffi import c_size_t, external_call
 from std.sys import align_of, size_of
 
+# Comptime demand bridge selector matching `crates/mandrill_comptime/src/demand.rs::BRIDGE_WEB`.
+comptime BRIDGE_ID_WEB = UInt64(6)
+
 # Status codes matching Rust `WebStatus`
 comptime WEB_OK = Int32(0)
 comptime WEB_ERR_STATUS_INVALID = Int32(1)
@@ -71,12 +74,12 @@ comptime CSP_SRC_NATIVE = UInt8(6)
 
 # Thin C-ABI allocator callback aliases
 comptime CWebAllocFn = def(
-    c_size_t, c_size_t, c_size_t, Pointer[Int32, MutUntrackedOrigin]
-) abi("C") thin -> c_size_t
-comptime CWebDeallocFn = def(c_size_t, c_size_t, c_size_t, c_size_t) abi(
-    "C"
-) thin -> None
-comptime CWebDropCtxFn = def(c_size_t) abi("C") thin -> None
+    c_size_t, c_size_t, c_size_t, Pointer[Int32, MutUnsafeUntrackedOrigin]
+) abi(.c) thin -> c_size_t
+comptime CWebDeallocFn = def(
+    c_size_t, c_size_t, c_size_t, c_size_t
+) abi(.c) thin -> None
+comptime CWebDropCtxFn = def(c_size_t) abi(.c) thin -> None
 
 
 @fieldwise_init

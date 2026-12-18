@@ -1,24 +1,24 @@
-"""Pyramid `testing.DummySecurityPolicy` stand-in (`DummySecurityPolicy[R]`) for `@mpkgs/mer`
+"""Pyramid `testing.DummySecurityPolicy` stand-ins for `@mpkgs/mer`
 (`mer.testing.dummy_security`).
 
-Mirrors `pyramid.testing.DummySecurityPolicy` over `MerSecurityPolicy`:
-- Configurable `userid: Optional[String]`, `principals: List[String]`, `roles: List[String]`,
-  `permissive: Bool`, and `use_acl: Bool`.
-- When `use_acl == True`, delegates authorization directly to `ACLHelper.permits` across
-  child-to-root resource ACL lineages using the policy's effective principals.
-- When `use_acl == False`, returns `MerPermissionResult.Allowed(...)` or
-  `MerPermissionResult.Denied(...)` strictly according to `permissive`.
-- `remember(mut resp, userid)` and `forget(mut resp)` stamp observable `X-Dummy-Remember`
-  and `X-Dummy-Forget` headers directly on `MerResponse` for zero-socket test assertions.
+Provides:
+- `DummyAclSecurityPolicy[E, R]`: zero-sized effectful Pyramid 2.0 `MerSecurityPolicy`
+  suitable for `Configurator.set_security_policy[...]`, reading `req.identity()`, evaluating
+  ACL lineages via `ACLHelper.permits`, and returning observable `X-Dummy-Remember` /
+  `X-Dummy-Forget` headers in `MerAuthHeaders`.
+- `DummySecurityPolicy`: stateful configurable Pyramid-style test helper (`permissive_policy`,
+  `restrictive_policy`, `acl_policy`) for direct zero-socket authorization unit tests.
 """
 
-from effect import HasMemory
+from effect import Effect, HasMemory
 from effect.core.capture import UnsafeAuditedCapture, require_owned_capture
-from ..http import MerHeader, MerRequest, MerResponse
+from ..config import HasMerRequest, NO_PERMISSION_REQUIRED, env_succeed
+from ..http import MerError, MerHeader, MerRequest, MerResponse
 from ..security import (
     ACLHelper,
     Everyone,
     MerAclAce,
+    MerAuthHeaders,
     MerIdentity,
     MerPermissionResult,
     MerSecurityPolicy,
@@ -28,7 +28,7 @@ from .dummy_request import DummyTestEnv
 from .dummy_resource import DummyResource
 
 
-# Canonical observable test headers stamped by `DummySecurityPolicy.{remember, forget}`.
+# Canonical observable test headers stamped by dummy security policies.
 comptime DUMMY_REMEMBER_HEADER: StaticString = StaticString("X-Dummy-Remember")
 comptime DUMMY_FORGET_HEADER: StaticString = StaticString("X-Dummy-Forget")
 comptime DUMMY_FORGET_VALUE: StaticString = StaticString("true")
@@ -74,17 +74,93 @@ def _set_response_header_in_place(
 
 
 # ---------------------------------------------------------------------------
-# Pyramid `DummySecurityPolicy[R]`
+# 1. Effectful Pyramid 2.0 `DummyAclSecurityPolicy[E, R]` (`MerSecurityPolicy`)
 # ---------------------------------------------------------------------------
 
 
-struct DummySecurityPolicy[R: HasMemory & Deinitable = DummyTestEnv](
-    Copyable, MerSecurityPolicy, Movable, UnsafeAuditedCapture
+struct DummyAclSecurityPolicy[
+    E: Movable & Deinitable = NoneType,
+    R: HasMerRequest & Deinitable = DummyTestEnv,
+](
+    Copyable,
+    Defaultable,
+    ImplicitlyCopyable,
+    MerSecurityPolicy,
+    Movable,
+    UnsafeAuditedCapture,
 ):
-    """Configurable Pyramid 2.0 `MerSecurityPolicy` stand-in for pure-Mojo unit tests.
+    """Effectful zero-socket `MerSecurityPolicy` conforming to Pyramid 2.0 for
+    `Configurator.set_security_policy[DummyAclSecurityPolicy[...]]()`.
     """
 
+    comptime Err = Self.E
     comptime Env = Self.R
+    comptime RememberCredential = String
+
+    @staticmethod
+    @inline(.always)
+    def audit_capture():
+        require_owned_capture[Self.R]()
+
+    def __init__(out self):
+        pass
+
+    @staticmethod
+    def identity(req: MerRequest) -> MerIdentity:
+        return req.identity()
+
+    @staticmethod
+    def authenticated_userid(req: MerRequest) -> Optional[String]:
+        return req.authenticated_userid()
+
+    @staticmethod
+    def permits(
+        mut env: Self.Env,
+        acl_lineage: List[List[MerAclAce]],
+        permission: String,
+    ) -> Effect[MerPermissionResult, MerError[Self.Err], Self.Env]:
+        if permission == String(NO_PERMISSION_REQUIRED):
+            return env_succeed[MerPermissionResult, Self.Err, Self.Env](
+                env,
+                MerPermissionResult.Allowed(String("NO_PERMISSION_REQUIRED")),
+            )
+        var ident = (
+            env.mer_request().identity() if env.has_request_state() else MerIdentity.anonymous()
+        )
+        var res = ACLHelper.permits(acl_lineage, ident.principals, permission)
+        return env_succeed[MerPermissionResult, Self.Err, Self.Env](env, res^)
+
+    @staticmethod
+    def remember(
+        mut env: Self.Env, var credential: String
+    ) -> Effect[MerAuthHeaders, MerError[Self.Err], Self.Env]:
+        var hdrs = MerAuthHeaders()
+        hdrs.add_set_cookie(
+            String(DUMMY_REMEMBER_HEADER) + String("=") + credential
+        )
+        return env_succeed[MerAuthHeaders, Self.Err, Self.Env](env, hdrs^)
+
+    @staticmethod
+    def forget(
+        mut env: Self.Env,
+    ) -> Effect[MerAuthHeaders, MerError[Self.Err], Self.Env]:
+        var hdrs = MerAuthHeaders()
+        hdrs.add_set_cookie(
+            String(DUMMY_FORGET_HEADER)
+            + String("=")
+            + String(DUMMY_FORGET_VALUE)
+        )
+        return env_succeed[MerAuthHeaders, Self.Err, Self.Env](env, hdrs^)
+
+
+# ---------------------------------------------------------------------------
+# 2. Stateful Pyramid Test Helper (`DummySecurityPolicy`)
+# ---------------------------------------------------------------------------
+
+
+struct DummySecurityPolicy(Copyable, Movable, UnsafeAuditedCapture):
+    """Configurable Pyramid-style security policy helper for pure-Mojo unit tests.
+    """
 
     var userid: Optional[String]
     var principals: List[String]
@@ -95,7 +171,7 @@ struct DummySecurityPolicy[R: HasMemory & Deinitable = DummyTestEnv](
     @staticmethod
     @inline(.always)
     def audit_capture():
-        require_owned_capture[Self.R]()
+        pass
 
     def __init__(
         out self,
@@ -128,8 +204,6 @@ struct DummySecurityPolicy[R: HasMemory & Deinitable = DummyTestEnv](
         var principals: List[String] = List[String](),
         var roles: List[String] = List[String](),
     ) -> Self:
-        """Create a permissive policy (`permissive=True, use_acl=False`) allowing all permissions.
-        """
         return Self(
             userid=userid^,
             principals=principals^,
@@ -144,8 +218,6 @@ struct DummySecurityPolicy[R: HasMemory & Deinitable = DummyTestEnv](
         var principals: List[String] = List[String](),
         var roles: List[String] = List[String](),
     ) -> Self:
-        """Create a restrictive policy (`permissive=False, use_acl=False`) denying all permissions.
-        """
         return Self(
             userid=userid^,
             principals=principals^,
@@ -160,8 +232,6 @@ struct DummySecurityPolicy[R: HasMemory & Deinitable = DummyTestEnv](
         var principals: List[String] = List[String](),
         var roles: List[String] = List[String](),
     ) -> Self:
-        """Create an ACL-enforcing policy (`use_acl=True`) delegating to `ACLHelper.permits`.
-        """
         return Self(
             userid=userid^,
             principals=principals^,
@@ -202,13 +272,10 @@ struct DummySecurityPolicy[R: HasMemory & Deinitable = DummyTestEnv](
         return self^
 
     # -----------------------------------------------------------------------
-    # `MerSecurityPolicy` Trait Implementation
+    # Stateful Evaluation & Response Header Helpers
     # -----------------------------------------------------------------------
 
-    def identity(self, req: MerRequest[Self.Env]) -> MerIdentity:
-        """Return the configured `MerIdentity` (`Everyone`, plus `Authenticated`, `userid`,
-        `role:<r>`, and any extra configured `principals` when authenticated).
-        """
+    def identity(self, req: MerRequest) -> MerIdentity:
         _ = req.is_live()
         if case .some(ref uid) = self.userid:
             if uid.byte_length() > 0:
@@ -228,11 +295,7 @@ struct DummySecurityPolicy[R: HasMemory & Deinitable = DummyTestEnv](
             authenticated=False,
         )
 
-    def authenticated_userid(
-        self, req: MerRequest[Self.Env]
-    ) -> Optional[String]:
-        """Return the configured `userid` if non-empty, or `None` for anonymous users.
-        """
+    def authenticated_userid(self, req: MerRequest) -> Optional[String]:
         _ = req.is_live()
         if case .some(ref uid) = self.userid:
             if uid.byte_length() > 0:
@@ -241,13 +304,10 @@ struct DummySecurityPolicy[R: HasMemory & Deinitable = DummyTestEnv](
 
     def permits(
         self,
-        req: MerRequest[Self.Env],
+        req: MerRequest,
         acl_lineage: List[List[MerAclAce]],
         permission: String,
     ) -> MerPermissionResult:
-        """Evaluate `permission`: delegates to `ACLHelper.permits` when `use_acl=True`,
-        otherwise returns `Allowed`/`Denied` directly according to `permissive`.
-        """
         if self.use_acl:
             var ident = self.identity(req)
             return ACLHelper.permits(acl_lineage, ident.principals, permission)
@@ -264,15 +324,11 @@ struct DummySecurityPolicy[R: HasMemory & Deinitable = DummyTestEnv](
         )
 
     def remember(self, mut resp: MerResponse, userid: String):
-        """Stamp observable `X-Dummy-Remember: <userid>` header onto `resp` for assertions.
-        """
         _set_response_header_in_place(
             resp, String(DUMMY_REMEMBER_HEADER), userid
         )
 
     def forget(self, mut resp: MerResponse):
-        """Stamp observable `X-Dummy-Forget: true` header onto `resp` for assertions.
-        """
         _set_response_header_in_place(
             resp, String(DUMMY_FORGET_HEADER), String(DUMMY_FORGET_VALUE)
         )
@@ -285,24 +341,20 @@ struct DummySecurityPolicy[R: HasMemory & Deinitable = DummyTestEnv](
         Res: Movable & Deinitable
     ](
         self,
-        req: MerRequest[Self.Env],
+        req: MerRequest,
         traversal: TraversalResult[Res],
         permission: String,
     ) -> MerPermissionResult:
-        """Evaluate `self.permits` directly over `traversal.acl_lineage_child_to_root()`.
-        """
         return self.permits(
             req, traversal.acl_lineage_child_to_root(), permission
         )
 
     def permits_resource(
         self,
-        req: MerRequest[Self.Env],
+        req: MerRequest,
         resource: DummyResource,
         permission: String,
     ) -> MerPermissionResult:
-        """Evaluate `self.permits` against a single `DummyResource`'s local ACL.
-        """
         var single = List[List[MerAclAce]]()
         single.append(resource.resource_acl())
         return self.permits(req, single, permission)

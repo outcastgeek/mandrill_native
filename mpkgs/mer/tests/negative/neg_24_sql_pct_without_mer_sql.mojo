@@ -1,3 +1,4 @@
+# expected-error: ServerLimits: sql_pct must be 0 because mer_sql is not enabled
 """Negative proof #24: Passing `sql_pct > 0` when `mer_sql()` is NOT enabled MUST fail to compile."""
 
 from mer import Configurator, GET, MB, ServerLimits

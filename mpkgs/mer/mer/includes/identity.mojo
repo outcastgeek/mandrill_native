@@ -39,29 +39,29 @@ from ..config import (
     MER_EXT_IDENTITY_ENDPOINTS,
     MER_EXT_IDENTITY_SQL,
     MerBudgetError,
-    MerConfig,
     MerSegmentPlan,
     validate_identity_demand,
 )
+from ..configurator import Configurator
 
 
 # ---------------------------------------------------------------------------
-# 1. Compile-Time `MerConfig` Includes
+# 1. Compile-Time `Configurator` Includes
 # ---------------------------------------------------------------------------
 
 comptime MerIdentityInclude[
     Caps: UInt32 = CAP_ALL, Policies: UInt32 = POL_ALL
-] = MerConfig[ActionEmpty, MER_EXT_IDENTITY, Caps, Policies]
+] = Configurator[ActionEmpty, MER_EXT_IDENTITY, Caps, Policies]
 
 comptime MerIdentitySqlInclude[
     Caps: UInt32 = CAP_ALL, Policies: UInt32 = POL_ALL
-] = MerConfig[
+] = Configurator[
     ActionEmpty, MER_EXT_IDENTITY | MER_EXT_IDENTITY_SQL, Caps, Policies
 ]
 
 comptime MerIdentityEndpointsInclude[
     Caps: UInt32 = CAP_ALL, Policies: UInt32 = POL_ALL
-] = MerConfig[
+] = Configurator[
     ActionEmpty, MER_EXT_IDENTITY | MER_EXT_IDENTITY_ENDPOINTS, Caps, Policies
 ]
 
@@ -69,14 +69,14 @@ comptime MerIdentityEndpointsInclude[
 def mer_identity[
     Caps: UInt32 = CAP_ALL, Policies: UInt32 = POL_ALL
 ]() -> MerIdentityInclude[Caps, Policies]:
-    """Return the opt-in `MerConfig` include enabling `MER_EXT_IDENTITY`."""
+    """Return the opt-in `Configurator` include enabling `MER_EXT_IDENTITY`."""
     return MerIdentityInclude[Caps, Policies]()
 
 
 def mer_identity_sql[
     Caps: UInt32 = CAP_ALL, Policies: UInt32 = POL_ALL
 ]() -> MerIdentitySqlInclude[Caps, Policies]:
-    """Return the opt-in `MerConfig` include enabling `MER_EXT_IDENTITY | MER_EXT_IDENTITY_SQL`.
+    """Return the opt-in `Configurator` include enabling `MER_EXT_IDENTITY | MER_EXT_IDENTITY_SQL`.
 
     Requires `mer_sql()` to also be included; otherwise `.commit()` fails at compile time.
     """
@@ -86,7 +86,7 @@ def mer_identity_sql[
 def mer_identity_endpoints[
     Caps: UInt32 = CAP_ALL, Policies: UInt32 = POL_ALL
 ]() -> MerIdentityEndpointsInclude[Caps, Policies]:
-    """Return the opt-in `MerConfig` include enabling `MER_EXT_IDENTITY | MER_EXT_IDENTITY_ENDPOINTS`.
+    """Return the opt-in `Configurator` include enabling `MER_EXT_IDENTITY | MER_EXT_IDENTITY_ENDPOINTS`.
     """
     return MerIdentityEndpointsInclude[Caps, Policies]()
 

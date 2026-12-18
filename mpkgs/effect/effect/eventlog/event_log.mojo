@@ -305,7 +305,6 @@ from .provider import (
 )
 from ..core.computation import Effect, EffectConstruction, HasMemory, Exit
 from ..core.outcome import FailureReason
-from std.builtin.rebind import rebind_var
 
 
 @fieldwise_init

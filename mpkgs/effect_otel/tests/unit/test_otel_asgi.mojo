@@ -56,6 +56,7 @@ from asgi import (
     HasAsgiRequestBinding,
     HasTokioRuntime,
     HostPolicy,
+    HttpPhase,
     HttpResponseHandle,
     RouteEntry,
     StaticRouteTable,
@@ -274,9 +275,9 @@ def _record_otel_scope(
     ):
         _ = ptr[].parent_matched.fetch_add(1)
     try:
-        var bag = req_ctx.baggage_get("cafe", ctrl_mem)
-        if bag and bag.value() == "espresso":
-            _ = ptr[].baggage_matched.fetch_add(1)
+        if case .some(bag_val) = req_ctx.baggage_get("cafe", ctrl_mem):
+            if bag_val == "espresso":
+                _ = ptr[].baggage_matched.fetch_add(1)
     except:
         pass
 
@@ -321,7 +322,7 @@ def _on_err(
 
 
 def _drop_http_done(
-    cap: Int, var done: HttpResponseHandle[3, False, True]
+    cap: Int, var done: HttpResponseHandle[HttpPhase.complete, False, True]
 ) -> NoneType:
     return None
 
@@ -404,7 +405,7 @@ def _raw_http_exchange(port: UInt16, raw_req: String) -> String:
     return out^
 
 
-def _client_probe_job(ctx: c_size_t) abi("C") -> Int32:
+def _client_probe_job(ctx: c_size_t) abi(.c) -> Int32:
     var port = UInt16(Int(ctx))
     var r1 = _raw_http_exchange(
         port,
@@ -469,7 +470,7 @@ def main() raises:
         shutdown_panic_bytes=256,
         shutdown_worker_stack_bytes=1024 * 1024,
         parker_slots=4,
-        run_frame_size=2048,
+        run_frame_size=4096,
         blocking_queue_capacity=4,
         blocking_workers=1,
         context_slots=16,

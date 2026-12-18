@@ -62,8 +62,6 @@ from asgi import (
     AsgiServer,
     AsgiTokioConfig,
     AsgiTokioRuntime,
-    HTTP_DONE,
-    HTTP_STREAMING,
     HasAsgiHostMemory,
     HasAsgiPayloadMemory,
     HasAsgiRequest,
@@ -71,6 +69,7 @@ from asgi import (
     HasTokioRuntime,
     HeaderBuf,
     HostPolicy,
+    HttpPhase,
     HttpResponseHandle,
     RouteEntry,
     StaticRouteTable,
@@ -95,6 +94,10 @@ from effect_sql import (
     run_sql_effect_exit,
 )
 from effect_server_identity import (
+    AdminPolicyMap,
+    AuthOutcome,
+    AuthRequirement,
+    BootstrapPlan,
     CAP_ALL,
     COOKIE_SAMESITE_LAX,
     CookiePolicy,
@@ -105,9 +108,11 @@ from effect_server_identity import (
     IdentityCapacity,
     IdentityDemand,
     IdentityError,
+    IdentityErrorKind,
     IdentityHandle,
     IdentitySegmentBudget,
     IdentityServiceConfig,
+    PERM_OP_ACCOUNT_MUTATION,
     PERM_OP_APPLICATION,
     PERM_OP_MEMBERSHIP_ADD,
     PERM_OP_ROLE_CLAIM_ADD,
@@ -123,6 +128,7 @@ from effect_server_identity import (
     StaticGrantPolicy,
     Uuid16,
     assert_identity_c_abi_layouts,
+    comptime_query_identity_demand,
     identity_migration_step,
     install_identity_hook,
     open_sqlx_identity_from_client,
@@ -618,26 +624,9 @@ def _on_asgi_err(
 
 
 def _drop_http_done(
-    cap: Int, var done: HttpResponseHandle[HTTP_DONE, False, True]
+    cap: Int, var done: HttpResponseHandle[HttpPhase.complete, False, True]
 ) -> NoneType:
     return None
-
-
-def _finish_mutate_body(
-    cap: Int,
-    var started: HttpResponseHandle[HTTP_STREAMING, False, True],
-    mut env: _HostEnv,
-) -> Effect[NoneType, AsgiError, _HostEnv]:
-    var c: EffectConstruction[AsgiError, _HostEnv]
-    try:
-        c = EffectConstruction[AsgiError, _HostEnv](
-            env.memory().try_clone(), _on_asgi_mem
-        )
-    except err:
-        return Effect[NoneType, AsgiError, _HostEnv].refused(err^, _on_asgi_mem)
-    return started^.finish_body[AsgiError, _HostEnv](
-        c, _id_asgi_err, AsgiBytes.from_static("mojo-mutate-ok")
-    ).map_with_storage[Int, NoneType, _drop_http_done](c, 0)
 
 
 def _map_id_err_to_asgi(cap: Int, var err: IdentityError) -> AsgiError:
@@ -721,8 +710,7 @@ def _app_dispatch(
         var sg = grant_opt.take()
         if (
             sg.authenticated
-            and sg.csrf_verified
-            and sg.has_protected_grant
+            and sg.has_protected_request_grant()
             and sg.username == "admin_mojo"
             and sg.has_role("Admin")
             and sg.has_permission("orders.write")
@@ -825,12 +813,12 @@ struct _LiveProbePayload(Movable, UnsafeAuditedCapture):
         self.state_ptr = state_ptr
 
 
-def _client_probe_job(ctx: c_size_t) abi("C") -> Int32:
-    var p_ptr = Pointer[_LiveProbePayload, ImmUntrackedOrigin](
+def _client_probe_job(ctx: c_size_t) abi(.c) -> Int32:
+    var p_ptr = Pointer[_LiveProbePayload, ImmUnsafeUntrackedOrigin](
         unsafe_from_address=Int(ctx)
     )
     var port = p_ptr[].port
-    var st_ptr = Pointer[_AsgiState, ImmUntrackedOrigin](
+    var st_ptr = Pointer[_AsgiState, ImmUnsafeUntrackedOrigin](
         unsafe_from_address=p_ptr[].state_ptr
     )
     var admin_cookie = st_ptr[].probe_admin_cookie.copy()
@@ -1025,6 +1013,8 @@ def _identity_service_config() -> IdentityServiceConfig:
         session_lifetime_secs=UInt64(3600),
         cookie_header_limit_bytes=16384,
     )
+    var admin_policies = AdminPolicyMap()
+    admin_policies.require_role_for_all_admin_ops(String("SuperAdmin"))
     return IdentityServiceConfig(
         grant_policy=gp,
         cookie_policy=cp^,
@@ -1039,6 +1029,8 @@ def _identity_service_config() -> IdentityServiceConfig:
         passkey_origin=String("http://localhost"),
         external_shared_secret=String("mojo-ext-secret"),
         key_repo_owner=String("mojo-test-host"),
+        default_registration_roles=String("Member"),
+        admin_policies=admin_policies^,
     )
 
 
@@ -1169,6 +1161,12 @@ def main() raises:
 
     var id_cap = _identity_capacities(UInt32(2))
     var id_demand = query_identity_demand(id_cap)
+    comptime _CT_ID_CAP = _identity_capacities(UInt32(2))
+    comptime _CT_ID_DEMAND = comptime_query_identity_demand[_CT_ID_CAP]()
+    assert_equal(
+        _CT_ID_DEMAND.min_total_bytes, id_demand.min_total_segment_bytes
+    )
+    assert_equal(_CT_ID_DEMAND.required_align, id_demand.required_alignment)
     assert_true(id_demand.min_total_segment_bytes > 0)
     assert_true(id_demand.min_crypto_bytes > 0)
     assert_true(id_demand.min_security_records_bytes > 0)
@@ -1326,7 +1324,7 @@ def main() raises:
     var sec_len = sec.byte_len()
     assert_true(sec_addr != c_size_t(0))
     assert_equal(sec_len, 30)
-    var slab_ptr = Pointer[UInt8, ImmUntrackedOrigin](
+    var slab_ptr = Pointer[UInt8, ImmUnsafeUntrackedOrigin](
         unsafe_from_address=Int(sec_addr)
     )
     # Present in backing slab while live & zero-copy borrowed span view matches
@@ -1407,7 +1405,7 @@ def main() raises:
     # -----------------------------------------------------------------------
     var pid = external_call["getpid", Int32]()
     var db_path = (
-        String("/tmp/effect-id-mojo-test-") + String(pid) + String(".sqlite")
+        String("/tmp/effect-id-mojo-test-") + String(pid) + String(".db")
     )
     _unlink_file(db_path)
 
@@ -1477,22 +1475,37 @@ def main() raises:
         control_mem.try_clone(), _on_id_mem
     )
 
-    # Register `admin_mojo` and `plain_mojo`
-    var reg_admin = _run_id_ok(
-        identity.register(
-            id_c,
-            String("admin_mojo"),
-            SecretBytes.from_region_static(secret_alloc, "AdminPass-123!"),
-        ),
+    # Bootstrap `SuperAdmin` and `Member` roles BEFORE registering users so `default_registration_roles`
+    # assigns `Member` on `register()` and `admin_mojo` gets `SuperAdmin` via single-use linear bootstrap!
+    var boot_handle = identity.take_bootstrap_handle()
+    # Second bootstrap acquisition MUST be rejected!
+    var rejected_second_boot = False
+    var second_boot_unauthorized = False
+    try:
+        var _dup_boot = identity.take_bootstrap_handle()
+        _dup_boot^.discard()
+    except err:
+        second_boot_unauthorized = err.kind() == IdentityErrorKind.unauthorized
+        rejected_second_boot = True
+
+    var boot_plan = BootstrapPlan()
+    boot_plan.add_role(String("SuperAdmin"))
+    boot_plan.add_role(String("Member"))
+    boot_plan.add_account(
+        String("admin_mojo"), String("AdminPass-123!"), String("SuperAdmin")
+    )
+    _ = _run_id_ok(
+        identity.apply_bootstrap(id_c, boot_handle^, boot_plan),
         control_mem,
         sql_alloc,
         id_alloc,
         shared_tokio,
         identity,
     )
-    assert_equal(reg_admin.username, "admin_mojo")
-    assert_false(reg_admin.user_id.is_nil())
+    assert_true(rejected_second_boot)
+    assert_true(second_boot_unauthorized)
 
+    # Register `plain_mojo` (must automatically receive `Member` via default_registration_roles!)
     var reg_plain = _run_id_ok(
         identity.register(
             id_c,
@@ -1507,7 +1520,59 @@ def main() raises:
     )
     assert_equal(reg_plain.username, "plain_mojo")
 
-    # Login + split -> affine RecentSelfGrant change_password!
+    # Verify `plain_mojo` has `Member` role (via authorize_policy) and CANNOT self-authorize admin ops!
+    var l_plain_check = _run_id_ok(
+        identity.login(
+            id_c,
+            String("plain_mojo"),
+            SecretBytes.from_region_static(secret_alloc, "PlainPass-123!"),
+            persistent=False,
+            lockout_on_failure=False,
+        ),
+        control_mem,
+        sql_alloc,
+        id_alloc,
+        shared_tokio,
+        identity,
+    )
+    assert_equal(l_plain_check.outcome(), AuthOutcome.completed)
+    var sp_plain_check = identity.split_completed_login(
+        l_plain_check.take_completed()
+    )
+    var plain_actor, plain_recent = sp_plain_check^.into_parts()
+    var req_member = List[AuthRequirement]()
+    req_member.append(AuthRequirement.role(String("Member")))
+    assert_true(
+        _run_id_ok(
+            identity.authorize_policy(id_c, plain_actor, req_member^),
+            control_mem,
+            sql_alloc,
+            id_alloc,
+            shared_tokio,
+            identity,
+        )
+    )
+    var denied_err = _run_id_expect_err(
+        identity.authorize_once_permission(
+            id_c,
+            plain_actor,
+            String("roles.create"),
+            String("roles"),
+            PERM_TARGET_ROLES,
+            Uuid16.nil(),
+            PERM_OP_ROLE_CREATE,
+        ),
+        control_mem,
+        sql_alloc,
+        id_alloc,
+        shared_tokio,
+        identity,
+    )
+    assert_equal(denied_err.kind(), IdentityErrorKind.unauthorized)
+    _ = plain_recent^
+    _ = plain_actor^
+
+    # Login + split `admin_mojo` -> affine RecentSelfGrant change_password!
     var login1 = _run_id_ok(
         identity.login(
             id_c,
@@ -1523,6 +1588,8 @@ def main() raises:
         identity,
     )
     assert_true(login1.is_completed())
+    var admin_uid = login1.user_id.copy()
+    assert_false(admin_uid.is_nil())
     var split1 = identity.split_completed_login(login1.take_completed())
     var actor1, recent1 = split1^.into_parts()
     var acct1 = _run_id_ok(
@@ -1547,7 +1614,7 @@ def main() raises:
         shared_tokio,
         identity,
     )
-    assert_equal(chg_uid, reg_admin.user_id)
+    assert_equal(chg_uid, admin_uid)
     _ = actor1^
 
     # Old password fails; new password succeeds
@@ -1668,7 +1735,7 @@ def main() raises:
             String("membership.add"),
             String("accounts"),
             PERM_TARGET_ACCOUNT,
-            reg_admin.user_id,
+            admin_uid,
             PERM_OP_MEMBERSHIP_ADD,
         ),
         control_mem,
@@ -1679,7 +1746,57 @@ def main() raises:
     )
     _ = _run_id_ok(
         identity.admin_assign_role(
-            id_c, p_mem^, reg_admin.user_id, String("Admin")
+            id_c, p_mem^, admin_uid, String("Admin")
+        ),
+        control_mem,
+        sql_alloc,
+        id_alloc,
+        shared_tokio,
+        identity,
+    )
+    # Prove `effect_identity_role_claims` (`orders.write` attached ONLY to role `Admin`,
+    # NOT as a user claim!) satisfies live DB `authorize_policy`!
+    var req_orders = List[AuthRequirement]()
+    req_orders.append(AuthRequirement.permission(String("orders.write")))
+    assert_true(
+        _run_id_ok(
+            identity.authorize_policy(id_c, c_res.actor, req_orders^),
+            control_mem,
+            sql_alloc,
+            id_alloc,
+            shared_tokio,
+            identity,
+        )
+    )
+    # Exercise PermissionGrant-gated `admin_add_user_claim` + `admin_remove_user_claim`
+    # and `authorize_once_permission_recent` consuming affine `RecentSelfGrant`!
+    var l_rec_authz = _run_id_ok(
+        identity.login(
+            id_c,
+            String("admin_mojo"),
+            SecretBytes.from_region_static(secret_alloc, "AdminPass-456!"),
+            persistent=False,
+            lockout_on_failure=False,
+        ),
+        control_mem,
+        sql_alloc,
+        id_alloc,
+        shared_tokio,
+        identity,
+    )
+    var sp_rec_authz = identity.split_completed_login(
+        l_rec_authz.take_completed()
+    )
+    var rec_actor, rec_grant = sp_rec_authz^.into_parts()
+    var p_uc_add = _run_id_ok(
+        identity.authorize_once_permission_recent(
+            id_c,
+            rec_grant^,
+            String("accounts.claim.add"),
+            String("accounts"),
+            PERM_TARGET_ACCOUNT,
+            admin_uid,
+            PERM_OP_ACCOUNT_MUTATION,
         ),
         control_mem,
         sql_alloc,
@@ -1690,10 +1807,10 @@ def main() raises:
     _ = _run_id_ok(
         identity.admin_add_user_claim(
             id_c,
-            c_res.actor,
-            reg_admin.user_id,
-            String("permission"),
-            String("orders.write"),
+            p_uc_add^,
+            admin_uid,
+            String("department"),
+            String("roastery"),
         ),
         control_mem,
         sql_alloc,
@@ -1701,6 +1818,37 @@ def main() raises:
         shared_tokio,
         identity,
     )
+    var p_uc_rm = _run_id_ok(
+        identity.authorize_once_permission(
+            id_c,
+            rec_actor,
+            String("accounts.claim.remove"),
+            String("accounts"),
+            PERM_TARGET_ACCOUNT,
+            admin_uid,
+            PERM_OP_ACCOUNT_MUTATION,
+        ),
+        control_mem,
+        sql_alloc,
+        id_alloc,
+        shared_tokio,
+        identity,
+    )
+    _ = _run_id_ok(
+        identity.admin_remove_user_claim(
+            id_c,
+            p_uc_rm^,
+            admin_uid,
+            String("department"),
+            String("roastery"),
+        ),
+        control_mem,
+        sql_alloc,
+        id_alloc,
+        shared_tokio,
+        identity,
+    )
+    _ = rec_actor^
     _ = c_res^
 
     # Issue CSRF for admin_mojo + validate

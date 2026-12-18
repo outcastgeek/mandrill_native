@@ -11,6 +11,7 @@ Mirrors `crates/effect_server_web/src/dashboard.rs`:
 """
 
 from std.collections.string import StringSpan
+from std.ffi import c_size_t
 from effect import (
     Defect,
     Effect,
@@ -33,11 +34,9 @@ from effect.schema.writer_state import JsonWriterPolicy
 from asgi import (
     AsgiBytes,
     AsgiError,
-    HTTP_DONE,
-    HTTP_STREAMING,
-    HTTP_UNSTARTED,
     HasAsgiPayloadMemory,
     HasAsgiRequest,
+    HttpPhase,
     HttpResponseHandle,
 )
 from effect_html import (
@@ -51,8 +50,6 @@ from effect_html.asgi import (
     datastar_patch_elements,
     datastar_patch_signals,
     finish_datastar_sse,
-    send_datastar_patch_elements,
-    send_datastar_patch_signals,
     start_datastar_sse,
 )
 from .admission import SessionAdmission, SessionPermit
@@ -436,6 +433,16 @@ struct _DashSseFinishCap(Movable, UnsafeAuditedCapture):
         return self.signals_frame^
 
 
+def _detach_http_inv[
+    phase: Int
+](var handle: HttpResponseHandle[phase, False, True]) -> c_size_t where (
+    phase == HttpPhase.started or phase == HttpPhase.body_streaming
+):
+    var inv = handle._invocation
+    handle^.abort()
+    return inv
+
+
 def _dash_sse_finish[
     E: Movable & Deinitable,
     R: HasAsgiRequest & Deinitable,
@@ -443,16 +450,17 @@ def _dash_sse_finish[
     on_memory: def(MemoryError) thin -> E,
 ](
     var cap: _DashSseFinishCap,
-    var handle: HttpResponseHandle[HTTP_STREAMING, False, True],
+    var handle: HttpResponseHandle[HttpPhase.body_streaming, False, True],
     mut env: R,
-) -> Effect[HttpResponseHandle[HTTP_DONE, False, True], E, R]:
+) -> Effect[HttpResponseHandle[HttpPhase.complete, False, True], E, R]:
     var c: EffectConstruction[E, R]
     try:
         c = EffectConstruction[E, R](env.memory().try_clone(), on_memory)
     except mem_err:
-        return Effect[HttpResponseHandle[HTTP_DONE, False, True], E, R].refused(
-            mem_err^, on_memory
-        )
+        handle^.abort()
+        return Effect[
+            HttpResponseHandle[HttpPhase.complete, False, True], E, R
+        ].refused(mem_err^, on_memory)
     return finish_datastar_sse[E, R](
         handle^, c, native_error, cap^.into_frame()
     )
@@ -465,26 +473,25 @@ def _dash_sse_after_start[
     on_memory: def(MemoryError) thin -> E,
 ](
     var cap: _DashSseFrameCap,
-    var handle: HttpResponseHandle[HTTP_STREAMING, False, True],
+    var handle: HttpResponseHandle[HttpPhase.started, False, True],
     mut env: R,
-) -> Effect[HttpResponseHandle[HTTP_DONE, False, True], E, R]:
+) -> Effect[HttpResponseHandle[HttpPhase.complete, False, True], E, R]:
     var c: EffectConstruction[E, R]
     try:
         c = EffectConstruction[E, R](env.memory().try_clone(), on_memory)
     except mem_err:
-        return Effect[HttpResponseHandle[HTTP_DONE, False, True], E, R].refused(
-            mem_err^, on_memory
-        )
+        handle^.abort()
+        return Effect[
+            HttpResponseHandle[HttpPhase.complete, False, True], E, R
+        ].refused(mem_err^, on_memory)
     var elem, sig = cap^.into_parts()
-    return handle^.send_chunk[E, R](
-        c, native_error, elem^
-    ).flat_map_once_with_storage[
+    return handle^.send_chunk[
         _DashSseFinishCap,
-        HttpResponseHandle[HTTP_DONE, False, True],
+        HttpResponseHandle[HttpPhase.complete, False, True],
+        E,
+        R,
         _dash_sse_finish[E, R, native_error, on_memory],
-    ](
-        c, _DashSseFinishCap(sig^)
-    )
+    ](c, native_error, elem^, _DashSseFinishCap(sig^))
 
 
 def stream_dashboard_telemetry_sse[
@@ -495,31 +502,50 @@ def stream_dashboard_telemetry_sse[
 ](
     dashboard: ProtectedDashboard,
     operator_authorized: Bool,
-    var handle: HttpResponseHandle[HTTP_UNSTARTED, False, True],
+    var handle: HttpResponseHandle[HttpPhase.unstarted, False, True],
     construction: EffectConstruction[E, R],
     snapshot: DiagnosticsSnapshot,
     availability: AvailabilityReport,
     payload_allocator: RegionAllocator,
     event_id: StringSpan,
-) raises WebError -> Effect[HttpResponseHandle[HTTP_DONE, False, True], E, R]:
+) raises WebError -> Effect[
+    HttpResponseHandle[HttpPhase.complete, False, True], E, R
+]:
     """Stream one operator-authorized Datastar SSE snapshot (`datastar-patch-elements` + `datastar-patch-signals`) over linear `HttpResponseHandle`.
 
     For continuous live subscriptions backed by `RuntimeSampler.subscribe()` (`effect.WatchReceiver`),
     use `stream_dashboard_live_sse`.
     """
-    var elements_frame = dashboard.render_sse_patch_elements(
-        operator_authorized, snapshot, availability, payload_allocator, event_id
-    )
-    var signals_frame = dashboard.render_sse_patch_signals(
-        operator_authorized, snapshot, availability, payload_allocator, event_id
-    )
-    var started = start_datastar_sse[E, R](handle^, construction, native_error)
-    return started^.flat_map_once_with_storage[
+    var elements_frame: AsgiBytes
+    var signals_frame: AsgiBytes
+    try:
+        elements_frame = dashboard.render_sse_patch_elements(
+            operator_authorized,
+            snapshot,
+            availability,
+            payload_allocator,
+            event_id,
+        )
+        signals_frame = dashboard.render_sse_patch_signals(
+            operator_authorized,
+            snapshot,
+            availability,
+            payload_allocator,
+            event_id,
+        )
+    except web_err:
+        handle^.abort()
+        raise web_err^
+    return start_datastar_sse[
         _DashSseFrameCap,
-        HttpResponseHandle[HTTP_DONE, False, True],
+        HttpResponseHandle[HttpPhase.complete, False, True],
+        E,
+        R,
         _dash_sse_after_start[E, R, native_error, on_memory],
     ](
+        handle^,
         construction,
+        native_error,
         _DashSseFrameCap(elements_frame^, signals_frame^),
     )
 
@@ -595,7 +621,7 @@ struct _LiveDashSseState(Movable, UnsafeAuditedCapture):
     """Owned loop state for `iterate_with_storage`: holds `SessionPermit` and `WatchReceiver` until stream end.
     """
 
-    var handle: HttpResponseHandle[HTTP_STREAMING, False, True]
+    var handle_inv: c_size_t
     var meta: _LiveDashSseMeta
 
     @staticmethod
@@ -605,18 +631,16 @@ struct _LiveDashSseState(Movable, UnsafeAuditedCapture):
 
     def __init__(
         out self,
-        var handle: HttpResponseHandle[HTTP_STREAMING, False, True],
+        handle_inv: c_size_t,
         var meta: _LiveDashSseMeta,
     ):
-        self.handle = handle^
+        self.handle_inv = handle_inv
         self.meta = meta^
 
     def into_parts(
         deinit self,
-    ) -> Tuple[
-        HttpResponseHandle[HTTP_STREAMING, False, True], _LiveDashSseMeta
-    ]:
-        return (self.handle^, self.meta^)
+    ) -> Tuple[c_size_t, _LiveDashSseMeta]:
+        return (self.handle_inv, self.meta^)
 
 
 struct _LiveDashSendSignalsCap(Movable, UnsafeAuditedCapture):
@@ -644,16 +668,17 @@ def _reattach_live_state[
     on_memory: def(MemoryError) thin -> E,
 ](
     var meta: _LiveDashSseMeta,
-    var handle: HttpResponseHandle[HTTP_STREAMING, False, True],
+    var handle: HttpResponseHandle[HttpPhase.body_streaming, False, True],
     mut env: R,
 ) -> Effect[_LiveDashSseState, E, R]:
+    var inv = _detach_http_inv(handle^)
     var mem: PreparedMemory
     try:
         mem = env.memory().try_clone()
     except mem_err:
         return Effect[_LiveDashSseState, E, R].refused(mem_err^, on_memory)
     return Effect[_LiveDashSseState, E, R].succeed_once[on_memory](
-        _LiveDashSseState(handle^, meta^), mem
+        _LiveDashSseState(inv, meta^), mem
     )
 
 
@@ -664,41 +689,45 @@ def _send_live_signals_chunk[
     on_memory: def(MemoryError) thin -> E,
 ](
     var cap: _LiveDashSendSignalsCap,
-    var handle: HttpResponseHandle[HTTP_STREAMING, False, True],
+    var handle: HttpResponseHandle[HttpPhase.body_streaming, False, True],
     mut env: R,
 ) -> Effect[_LiveDashSseState, E, R]:
     var c: EffectConstruction[E, R]
     try:
         c = EffectConstruction[E, R](env.memory().try_clone(), on_memory)
     except mem_err:
+        handle^.abort()
         return Effect[_LiveDashSseState, E, R].refused(mem_err^, on_memory)
     var sig, meta = cap^.into_parts()
-    return handle^.send_chunk[E, R](
-        c, native_error, sig^
-    ).flat_map_once_with_storage[
+    return handle^.send_chunk[
         _LiveDashSseMeta,
         _LiveDashSseState,
+        E,
+        R,
         _reattach_live_state[E, R, on_memory],
-    ](
-        c, meta^
-    )
+    ](c, native_error, sig^, meta^)
 
 
 def _emit_live_snapshot_frames[
+    phase: Int,
+    //,
     E: Movable & Deinitable,
     R: HasAsgiRequest & HasAsgiPayloadMemory & Deinitable,
     native_error: def(AsgiError) thin -> E,
     on_memory: def(MemoryError) thin -> E,
 ](
-    var handle: HttpResponseHandle[HTTP_STREAMING, False, True],
+    var handle: HttpResponseHandle[phase, False, True],
     var meta: _LiveDashSseMeta,
     snap: DiagnosticsSnapshot,
     mut env: R,
-) -> Effect[_LiveDashSseState, E, R]:
+) -> Effect[_LiveDashSseState, E, R] where (
+    phase == HttpPhase.started or phase == HttpPhase.body_streaming
+):
     var c: EffectConstruction[E, R]
     try:
         c = EffectConstruction[E, R](env.memory().try_clone(), on_memory)
     except mem_err:
+        handle^.abort()
         return Effect[_LiveDashSseState, E, R].refused(mem_err^, on_memory)
     var event_id = meta.event_prefix + "-" + String(snap.version)
     var elements_frame: AsgiBytes
@@ -719,6 +748,7 @@ def _emit_live_snapshot_frames[
             StringSpan(event_id),
         )
     except web_err:
+        handle^.abort()
         if web_err.kind == WEB_ERR_MEMORY:
             var mcode = (
                 web_err.memory_code if web_err.memory_code
@@ -736,15 +766,13 @@ def _emit_live_snapshot_frames[
             native_error(AsgiError.invalid()), mem
         )
     meta.emitted += 1
-    return handle^.send_chunk[E, R](
-        c, native_error, elements_frame^
-    ).flat_map_once_with_storage[
+    return handle^.send_chunk[
         _LiveDashSendSignalsCap,
         _LiveDashSseState,
+        E,
+        R,
         _send_live_signals_chunk[E, R, native_error, on_memory],
-    ](
-        c, _LiveDashSendSignalsCap(signals_frame^, meta^)
-    )
+    ](c, native_error, elements_frame^, _LiveDashSendSignalsCap(signals_frame^, meta^))
 
 
 struct _WatchNextResult(Movable, UnsafeAuditedCapture):
@@ -877,7 +905,7 @@ def _make_watch_next_op[
 
 
 struct _LiveAfterWaitCap(Movable, UnsafeAuditedCapture):
-    var handle: HttpResponseHandle[HTTP_STREAMING, False, True]
+    var handle_inv: c_size_t
     var dashboard: ProtectedDashboard
     var permit: SessionPermit
     var availability: AvailabilityReport
@@ -892,7 +920,7 @@ struct _LiveAfterWaitCap(Movable, UnsafeAuditedCapture):
 
     def __init__(
         out self,
-        var handle: HttpResponseHandle[HTTP_STREAMING, False, True],
+        handle_inv: c_size_t,
         var dashboard: ProtectedDashboard,
         var permit: SessionPermit,
         var availability: AvailabilityReport,
@@ -900,7 +928,7 @@ struct _LiveAfterWaitCap(Movable, UnsafeAuditedCapture):
         max_events: Int,
         emitted: Int,
     ):
-        self.handle = handle^
+        self.handle_inv = handle_inv
         self.dashboard = dashboard^
         self.permit = permit^
         self.availability = availability^
@@ -911,7 +939,7 @@ struct _LiveAfterWaitCap(Movable, UnsafeAuditedCapture):
     def into_parts(
         deinit self,
     ) -> Tuple[
-        HttpResponseHandle[HTTP_STREAMING, False, True],
+        c_size_t,
         ProtectedDashboard,
         SessionPermit,
         AvailabilityReport,
@@ -920,7 +948,7 @@ struct _LiveAfterWaitCap(Movable, UnsafeAuditedCapture):
         Int,
     ]:
         return (
-            self.handle^,
+            self.handle_inv,
             self.dashboard^,
             self.permit^,
             self.availability^,
@@ -942,7 +970,7 @@ def _live_sse_after_watch[
 ) -> Effect[
     _LiveDashSseState, E, R
 ]:
-    var handle, dashboard, permit, availability, event_prefix, max_events, emitted = (
+    var handle_inv, dashboard, permit, availability, event_prefix, max_events, emitted = (
         cap^.into_parts()
     )
     var rx, snap_opt = res^.into_parts()
@@ -956,6 +984,9 @@ def _live_sse_after_watch[
             max_events,
             emitted,
             False,
+        )
+        var handle = HttpResponseHandle[HttpPhase.body_streaming, False, True](
+            handle_inv
         )
         return _emit_live_snapshot_frames[E, R, native_error, on_memory](
             handle^, meta^, snap, env
@@ -977,7 +1008,7 @@ def _live_sse_after_watch[
         True,
     )
     return Effect[_LiveDashSseState, E, R].succeed_once[on_memory](
-        _LiveDashSseState(handle^, closed_meta^), mem
+        _LiveDashSseState(handle_inv, closed_meta^), mem
     )
 
 
@@ -1006,7 +1037,7 @@ def _live_sse_step[
         c = EffectConstruction[E, R](env.memory().try_clone(), on_memory)
     except mem_err:
         return Effect[_LiveDashSseState, E, R].refused(mem_err^, on_memory)
-    var handle, meta = state^.into_parts()
+    var handle_inv, meta = state^.into_parts()
     var dashboard, permit, rx, availability, event_prefix, max_events, emitted, closed = (
         meta^.into_parts()
     )
@@ -1027,7 +1058,7 @@ def _live_sse_step[
     ](
         c,
         _LiveAfterWaitCap(
-            handle^,
+            handle_inv,
             dashboard^,
             permit^,
             availability^,
@@ -1045,7 +1076,7 @@ def _live_sse_after_start[
     on_memory: def(MemoryError) thin -> E,
 ](
     var meta: _LiveDashSseMeta,
-    var handle: HttpResponseHandle[HTTP_STREAMING, False, True],
+    var handle: HttpResponseHandle[HttpPhase.started, False, True],
     mut env: R,
 ) -> Effect[_LiveDashSseState, E, R]:
     var initial_snap_opt: Optional[DiagnosticsSnapshot]
@@ -1056,18 +1087,20 @@ def _live_sse_after_start[
         else:
             initial_snap_opt = None
     except mem_err:
+        handle^.abort()
         return Effect[_LiveDashSseState, E, R].refused(mem_err^, on_memory)
     if case .some(snap) = initial_snap_opt:
         return _emit_live_snapshot_frames[E, R, native_error, on_memory](
             handle^, meta^, snap, env
         )
+    var inv = _detach_http_inv(handle^)
     var mem: PreparedMemory
     try:
         mem = env.memory().try_clone()
     except mem_err:
         return Effect[_LiveDashSseState, E, R].refused(mem_err^, on_memory)
     return Effect[_LiveDashSseState, E, R].succeed_once[on_memory](
-        _LiveDashSseState(handle^, meta^), mem
+        _LiveDashSseState(inv, meta^), mem
     )
 
 
@@ -1081,19 +1114,22 @@ def _live_sse_finish[
     var state: _LiveDashSseState,
     mut env: R,
 ) -> Effect[
-    HttpResponseHandle[HTTP_DONE, False, True], E, R
+    HttpResponseHandle[HttpPhase.complete, False, True], E, R
 ]:
     _ = unused
     var c: EffectConstruction[E, R]
     try:
         c = EffectConstruction[E, R](env.memory().try_clone(), on_memory)
     except mem_err:
-        return Effect[HttpResponseHandle[HTTP_DONE, False, True], E, R].refused(
-            mem_err^, on_memory
-        )
-    var handle, meta = state^.into_parts()
+        return Effect[
+            HttpResponseHandle[HttpPhase.complete, False, True], E, R
+        ].refused(mem_err^, on_memory)
+    var handle_inv, meta = state^.into_parts()
     # Explicitly release SessionPermit and WatchReceiver before closing stream.
     _ = meta^
+    var handle = HttpResponseHandle[HttpPhase.body_streaming, False, True](
+        handle_inv
+    )
     return finish_datastar_sse[E, R](
         handle^, c, native_error, AsgiBytes.empty()
     )
@@ -1109,11 +1145,13 @@ def stream_dashboard_live_sse[
     operator_authorized: Bool,
     sampler: RuntimeSampler,
     availability: AvailabilityReport,
-    var handle: HttpResponseHandle[HTTP_UNSTARTED, False, True],
+    var handle: HttpResponseHandle[HttpPhase.unstarted, False, True],
     construction: EffectConstruction[E, R],
     max_events: Int,
     event_prefix: StringSpan,
-) raises WebError -> Effect[HttpResponseHandle[HTTP_DONE, False, True], E, R]:
+) raises WebError -> Effect[
+    HttpResponseHandle[HttpPhase.complete, False, True], E, R
+]:
     """Stream live continuous Datastar SSE updates subscribed to `RuntimeSampler.subscribe()` (`effect.WatchReceiver`).
 
     - Enforces `operator_authorized` AND acquires a bounded `SessionPermit` held for the full stream lifetime.
@@ -1124,16 +1162,23 @@ def stream_dashboard_live_sse[
       or `RunContext` is cancelled — releasing `SessionPermit` and `WatchReceiver` with zero leaks.
     """
     if max_events < 0:
+        handle^.abort()
         raise WebError.configuration(
             String("stream_dashboard_live_sse max_events cannot be negative")
         )
-    var permit = dashboard.acquire_live_session(operator_authorized)
+    var permit: SessionPermit
+    try:
+        permit = dashboard.acquire_live_session(operator_authorized)
+    except web_err:
+        handle^.abort()
+        raise web_err^
     var rx: WatchReceiver[DiagnosticsSnapshot]
     var dash_clone: ProtectedDashboard
     try:
         rx = sampler.subscribe()
         dash_clone = dashboard.try_clone()
     except mem_err:
+        handle^.abort()
         raise WebError.memory(mem_err)
     var initial_meta = _LiveDashSseMeta(
         dash_clone^,
@@ -1145,12 +1190,13 @@ def stream_dashboard_live_sse[
         0,
         False,
     )
-    var started = start_datastar_sse[E, R](handle^, construction, native_error)
-    var initial_state_eff = started^.flat_map_once_with_storage[
+    var initial_state_eff = start_datastar_sse[
         _LiveDashSseMeta,
         _LiveDashSseState,
+        E,
+        R,
         _live_sse_after_start[E, R, native_error, on_memory],
-    ](construction, initial_meta^)
+    ](handle^, construction, native_error, initial_meta^)
     var looped = iterate_with_storage[
         _LiveDashSseState,
         E,
@@ -1160,6 +1206,6 @@ def stream_dashboard_live_sse[
     ](construction, initial_state_eff^)
     return looped^.flat_map_once_with_storage[
         Int,
-        HttpResponseHandle[HTTP_DONE, False, True],
+        HttpResponseHandle[HttpPhase.complete, False, True],
         _live_sse_finish[E, R, native_error, on_memory],
     ](construction, 0)

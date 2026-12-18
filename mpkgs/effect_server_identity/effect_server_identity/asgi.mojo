@@ -11,7 +11,7 @@ from std.ffi import c_size_t
 from asgi import EXT_IDENTITY_GRANT, AsgiExtensions, AsgiScope
 from effect import PreparedValues
 from effect.core.capture import UnsafeAuditedCapture
-from .config import IDENTITY_SCOPE_HEADER_BYTES
+from .config import AuthRequirement, IDENTITY_SCOPE_HEADER_BYTES
 from .errors import IdentityError
 from .ffi import (
     AUTH_REQ_AUTHENTICATED,
@@ -41,73 +41,6 @@ from .ffi import (
 )
 from .grants import ScopeIdentityGrant, Uuid16
 from .handle import IdentityHandle
-
-
-struct AuthRequirement(Copyable, Movable, UnsafeAuditedCapture):
-    """One conjunctive requirement compiled onto untouched `RoleClaimAuthorizationPolicy`.
-    """
-
-    var kind: UInt8
-    var primary: String
-    var secondary: String
-
-    @staticmethod
-    @inline(.always)
-    def audit_capture():
-        pass
-
-    def __init__(
-        out self,
-        kind: UInt8,
-        var primary: String = String(""),
-        var secondary: String = String(""),
-    ):
-        self.kind = kind
-        self.primary = primary^
-        self.secondary = secondary^
-
-    def __init__(out self, *, copy: Self):
-        self.kind = copy.kind
-        self.primary = copy.primary.copy()
-        self.secondary = copy.secondary.copy()
-
-    @staticmethod
-    def authenticated() -> Self:
-        """Require an authenticated principal (`RoleClaimAuthorizationPolicy::require_authenticated_user`).
-        """
-        return Self(AUTH_REQ_AUTHENTICATED)
-
-    @staticmethod
-    def role(var role_name: String) -> Self:
-        """Require an authenticated principal carrying `role_name` (`require_role`).
-        """
-        return Self(AUTH_REQ_ROLE, role_name^)
-
-    @staticmethod
-    def claim(var claim_type: String, var claim_value: String) -> Self:
-        """Require an exact `(claim_type, claim_value)` claim match (`require_claim`).
-        """
-        return Self(AUTH_REQ_CLAIM, claim_type^, claim_value^)
-
-    @staticmethod
-    def claim_type(var claim_type: String) -> Self:
-        """Require presence of `claim_type` with any value (`require_claim_type`).
-        """
-        return Self(AUTH_REQ_CLAIM_TYPE, claim_type^)
-
-    @staticmethod
-    def permission(
-        var permission_value: String, var claim_type: String = String("")
-    ) -> Self:
-        """Require `permission_value` under default `"permission"` or custom `claim_type`.
-        """
-        return Self(AUTH_REQ_PERMISSION, permission_value^, claim_type^)
-
-    @staticmethod
-    def route_permission(var method: String, var route: String) -> Self:
-        """Require exact normalized `"{METHOD} {route}"` permission (`require_route_permission`).
-        """
-        return Self(AUTH_REQ_ROUTE_PERMISSION, method^, route^)
 
 
 struct ProtectedRouteRule(Copyable, Movable, UnsafeAuditedCapture):
@@ -457,14 +390,14 @@ comptime _SCOPE_FLAG_CSRF_VERIFIED = UInt8(1) << UInt8(1)
 comptime _SCOPE_FLAG_HAS_PROTECTED_GRANT = UInt8(1) << UInt8(2)
 
 
-def _read_u16_le(ptr: Pointer[UInt8, ImmUntrackedOrigin], offset: Int) -> Int:
+def _read_u16_le(ptr: Pointer[UInt8, ImmUnsafeUntrackedOrigin], offset: Int) -> Int:
     return Int(ptr[unsafe_offset=offset]) | (
         Int(ptr[unsafe_offset=offset + 1]) << 8
     )
 
 
 def _read_u64_le(
-    ptr: Pointer[UInt8, ImmUntrackedOrigin], offset: Int
+    ptr: Pointer[UInt8, ImmUnsafeUntrackedOrigin], offset: Int
 ) -> UInt64:
     var out = UInt64(0)
     for i in range(8):
@@ -473,11 +406,11 @@ def _read_u64_le(
 
 
 def _read_utf8_slice(
-    ptr: Pointer[UInt8, ImmUntrackedOrigin], offset: Int, length: Int
+    ptr: Pointer[UInt8, ImmUnsafeUntrackedOrigin], offset: Int, length: Int
 ) -> String:
     if length <= 0:
         return String("")
-    var sp = Span[UInt8, ImmUntrackedOrigin](
+    var sp = Span[UInt8, ImmUnsafeUntrackedOrigin](
         unsafe_ptr=ptr.unsafe_offset(offset), length=length
     )
     return String(StringSpan(unsafe_from_utf8=sp))
@@ -496,7 +429,7 @@ def read_scope_identity_grant(
             or raw_len < IDENTITY_SCOPE_HEADER_BYTES
         ):
             return None
-        var ptr = Pointer[UInt8, ImmUntrackedOrigin](
+        var ptr = Pointer[UInt8, ImmUnsafeUntrackedOrigin](
             unsafe_from_address=Int(ext.data.data)
         )
         var uid = Array[UInt8, _SCOPE_UUID_BYTES](fill=UInt8(0))

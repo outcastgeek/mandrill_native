@@ -2,7 +2,7 @@
 
 from std.collections import Array
 from std.collections.string import StringSpan
-from std.testing import assert_equal, assert_false, assert_true
+from std.testing import assert_equal, assert_false, assert_raises, assert_true
 from effect import (
     Defect,
     Effect,
@@ -36,6 +36,7 @@ from effect_html import (
     HeadlessFieldAttrs,
     HtmlBuilder,
     HtmlError,
+    HtmlErrorKind,
     HtmlNode,
     HtmlSink,
     SHADOW_ROOT_CLOSED,
@@ -167,7 +168,9 @@ def test_escaping_security_and_breakouts() raises:
     var mark = sink.checkpoint()
     sink.write_escaped_text(nul_str)
     assert_true(sink.has_error())
-    assert_true(sink.error().value().is_null_byte())
+    guard case .some(nul_err) = sink.error() else:
+        raise Error("expected HtmlErrorKind.null_byte")
+    assert_equal(nul_err.kind(), .null_byte)
     assert_equal(sink.written_len(), mark)
 
     # 3. URL sanitization (control stripping + case-insensitive javascript:/vbscript:)
@@ -207,7 +210,7 @@ def test_escaping_security_and_breakouts() raises:
     var strict_sink = HtmlSink(Span(strict_buf))
     strict_sink.write_strict_url(StringSpan("javascript:alert(1)"))
     assert_true(strict_sink.has_error())
-    assert_true(strict_sink.error().value().is_unsafe_url())
+    assert_equal(strict_sink.error(), HtmlError.unsafe_url())
 
     # 4. Raw-text breakout checks (`</script`, `</style`, `<!--` case-insensitively)
     var s_ok = _render_str(h.script_inline((), StringSpan("const x = 1 + 2;")))
@@ -223,7 +226,7 @@ def test_escaping_security_and_breakouts() raises:
         var b_sink = HtmlSink(Span(b_buf))
         b_sink.write_raw_text_checked(breakouts[i])
         assert_true(b_sink.has_error())
-        assert_true(b_sink.error().value().is_raw_text_breakout())
+        assert_equal(b_sink.error(), HtmlError.raw_text_breakout())
 
     # 5. Comment breakout checks (`-->`, `--!>`, leading `>`/`->`, trailing `<!-`)
     assert_equal(
@@ -242,7 +245,7 @@ def test_escaping_security_and_breakouts() raises:
         var c_sink = HtmlSink(Span(c_buf))
         c_sink.write_comment_checked(bad_comments[i])
         assert_true(c_sink.has_error())
-        assert_true(c_sink.error().value().is_comment_breakout())
+        assert_equal(c_sink.error(), HtmlError.comment_breakout())
 
     # 6. Script-safe JSON escaping (`<` -> \u003c, `>` -> \u003e, `&` -> \u0026)
     var json_el = _render_str(
@@ -618,7 +621,9 @@ def test_region_allocation_overflow_rollback_and_effect() raises:
     var mark = sink.checkpoint()
     sink.write_static["<div>way too long for 16 bytes</div>"]()
     assert_true(sink.has_error())
-    assert_true(sink.error().value().is_memory())
+    guard case .some(ovf_err) = sink.error() else:
+        raise Error("expected HtmlErrorKind.memory")
+    assert_equal(ovf_err.kind(), HtmlErrorKind.memory)
     sink.rollback(mark)
     assert_equal(sink.written_len(), mark)
     assert_equal(String(sink.written_str()), "<p>ok</p>")
@@ -790,20 +795,12 @@ def test_declarative_shadow_dom_and_single_tree_stream_outlet() raises:
 
     # 3. Missing outlet (0) and duplicate outlet (2) fail cleanly with InvalidStreamOutlet.
     var no_outlet = h.div((), (h.text(StringSpan("plain")),))
-    var saw_missing = False
-    try:
+    with assert_raises(error=HtmlError.invalid_stream_outlet()):
         _ = measure_split_html(no_outlet, 256, 256)
-    except err:
-        saw_missing = err.is_invalid_stream_outlet()
-    assert_true(saw_missing)
 
     var two_outlets = h.div((), (h.stream_outlet(), h.stream_outlet()))
-    var saw_dup = False
-    try:
+    with assert_raises(error=HtmlError.invalid_stream_outlet()):
         _ = measure_split_html(two_outlets, 256, 256)
-    except err:
-        saw_dup = err.is_invalid_stream_outlet()
-    assert_true(saw_dup)
 
     # 4. Suffix security error rejects BEFORE allocating prefix (0 active bytes).
     var bad_suffix = h.div(
@@ -814,14 +811,10 @@ def test_declarative_shadow_dom_and_single_tree_stream_outlet() raises:
             h.comment(StringSpan("break --> out")),
         ),
     )
-    var saw_breakout = False
-    try:
+    with assert_raises(error=HtmlError.comment_breakout()):
         var p, s = render_split_allocations(bad_suffix, alloc, 256, 256)
         _ = p^
         _ = s^
-    except err:
-        saw_breakout = err.is_comment_breakout()
-    assert_true(saw_breakout)
     assert_equal(mem.usage().active, 0)
     _ = sealed^
 

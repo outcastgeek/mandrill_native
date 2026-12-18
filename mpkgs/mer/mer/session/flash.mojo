@@ -6,7 +6,7 @@ Supports both the default `""` queue and arbitrary named queues with exact Pyram
 """
 
 from effect.core.capture import UnsafeAuditedCapture
-from ..security.policy import _str_list_contains, _str_list_eq
+from ..identity_types import _str_list_contains, _str_list_eq
 
 
 struct MerFlashBucket(

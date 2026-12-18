@@ -1,18 +1,20 @@
-"""Negative proof #13: `add_view(wrapper='missing_view')` referencing an unregistered wrapper view MUST fail to compile."""
+# expected-error: ConfigurationError: add_view `wrapper=` references an unregistered wrapper view name
+"""Negative proof #13: `add_view(wrapper='missing_layout_view')` referencing an unregistered wrapper view MUST fail to compile."""
 
-from mer.config import MerConfig
+from mer import Configurator, Request, Response
 
 
-struct InnerView:
-    pass
+def inner_view(req: Request) -> Response:
+    _ = req
+    return Response("inner")
 
 
 def main():
     var cfg = (
-        MerConfig()
+        Configurator()
         .add_route["home", "/"]()
         .add_view[
-            InnerView,
+            inner_view,
             route="home",
             renderer="html",
             wrapper="missing_layout_view",

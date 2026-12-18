@@ -61,7 +61,7 @@ from .route_spec import effective_route_method_mask
 
 @inline(.always)
 def _slice_equals_bytes(
-    ptr: Pointer[UInt8, ImmUntrackedOrigin],
+    ptr: Pointer[UInt8, ImmUnsafeUntrackedOrigin],
     offset: Int,
     expected: Span[mut=False, UInt8, _],
     exp_start: Int,
@@ -83,7 +83,7 @@ def _slice_equals_static[expected: StaticString](slice: CAsgiSlice) -> Bool:
     else:
         if slice.data == c_size_t(0):
             return False
-        var ptr = Pointer[UInt8, ImmUntrackedOrigin](
+        var ptr = Pointer[UInt8, ImmUnsafeUntrackedOrigin](
             unsafe_from_address=Int(slice.data)
         )
         var raw = expected.as_bytes()
@@ -183,7 +183,7 @@ def _slice_matches_prefixed_pattern[
         return False
     if slice.data == c_size_t(0):
         return False
-    var ptr = Pointer[UInt8, ImmUntrackedOrigin](
+    var ptr = Pointer[UInt8, ImmUnsafeUntrackedOrigin](
         unsafe_from_address=Int(slice.data)
     )
     var pos = 0
@@ -323,10 +323,11 @@ def _etag_matches_if_none_match_bytes(
 
 
 def try_fast_sync_vite_asset[
-    LookupSymbol: StaticString = "effect_web_vite_asset_lookup",
+    STATIC_DIR: StaticString,
+    URL_PREFIX: StaticString = "/static/",
     protocols: UInt8 = ASGI_PROTOCOL_HTTP1_AND_HTTP2,
 ](
-    assets: EmbeddedViteAssets[LookupSymbol],
+    assets: EmbeddedViteAssets[STATIC_DIR, URL_PREFIX],
     scope: AsgiScope,
     mut out: CAsgiQuickReply,
     serve_404_on_miss: Bool = False,
@@ -365,13 +366,16 @@ def try_fast_sync_vite_asset[
     var cc = (
         assets.policy.immutable_cache_control if asset.is_immutable else assets.policy.logical_cache_control
     )
-    var etag_slice = CAsgiSlice(asset.etag_addr, c_size_t(asset.etag_len))
+    var etag_bytes = asset.etag.as_bytes()
+    var etag_slice = CAsgiSlice(
+        c_size_t(Int(etag_bytes.unsafe_ptr())), c_size_t(len(etag_bytes))
+    )
     var cc_slice = CAsgiSlice.from_static(cc)
 
     if case .some(inm_hdr) = scope.find_header("if-none-match"):
         var inm_bytes = inm_hdr.value_bytes()
         if len(inm_bytes) > 0 and _etag_matches_if_none_match_bytes(
-            inm_bytes, asset.etag().as_bytes()
+            inm_bytes, etag_bytes
         ):
             out.status = UInt16(304)
             out.body_kind = ASGI_QUICK_BODY_NONE
@@ -384,21 +388,26 @@ def try_fast_sync_vite_asset[
             )
             return ASGI_DONE_QUICK_REPLY
 
+    var ct_bytes = asset.content_type.as_bytes()
     out.status = UInt16(200)
     out.header_count = UInt8(3)
     out.headers[0] = CAsgiHeaderPair(
         CAsgiSlice.from_static("content-type"),
-        CAsgiSlice(asset.content_type_addr, c_size_t(asset.content_type_len)),
+        CAsgiSlice(
+            c_size_t(Int(ct_bytes.unsafe_ptr())), c_size_t(len(ct_bytes))
+        ),
     )
     out.headers[1] = CAsgiHeaderPair(CAsgiSlice.from_static("etag"), etag_slice)
     out.headers[2] = CAsgiHeaderPair(
         CAsgiSlice.from_static("cache-control"), cc_slice
     )
-    if is_head or asset.data_len <= 0 or asset.data_addr == c_size_t(0):
+    if is_head or len(asset.bytes) == 0:
         out.body_kind = ASGI_QUICK_BODY_NONE
     else:
         out.body_kind = ASGI_QUICK_BODY_STATIC
-        out.static_body = CAsgiSlice(asset.data_addr, c_size_t(asset.data_len))
+        out.static_body = CAsgiSlice(
+            c_size_t(Int(asset.bytes.unsafe_ptr())), c_size_t(len(asset.bytes))
+        )
     return ASGI_DONE_QUICK_REPLY
 
 
@@ -567,16 +576,17 @@ struct MerFastSyncRouter[
 
     @staticmethod
     def try_serve_vite_asset[
-        LookupSymbol: StaticString = "effect_web_vite_asset_lookup"
+        STATIC_DIR: StaticString,
+        URL_PREFIX: StaticString = "/static/",
     ](
-        assets: EmbeddedViteAssets[LookupSymbol],
+        assets: EmbeddedViteAssets[STATIC_DIR, URL_PREFIX],
         scope: AsgiScope,
         mut out: CAsgiQuickReply,
         serve_404_on_miss: Bool = False,
     ) -> Int32:
         """Serve a matched compile-time `.rodata` Vite asset in 1 FFI crossing (0 allocs).
         """
-        return try_fast_sync_vite_asset[LookupSymbol, Self.protocols](
+        return try_fast_sync_vite_asset[STATIC_DIR, URL_PREFIX, Self.protocols](
             assets, scope, out, serve_404_on_miss=serve_404_on_miss
         )
 

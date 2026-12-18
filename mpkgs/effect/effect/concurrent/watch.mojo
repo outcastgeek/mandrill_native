@@ -98,8 +98,8 @@ struct PreparedWatchClosed(Copyable, Equatable, Movable, Writable):
 struct _Listener(Movable, UnsafeAuditedCapture):
     var address: Int
     var generation: Int
-    var next: Optional[Pointer[Self, MutUntrackedOrigin]]
-    var previous: Optional[Pointer[Self, MutUntrackedOrigin]]
+    var next: Optional[Pointer[Self, MutUnsafeUntrackedOrigin]]
+    var previous: Optional[Pointer[Self, MutUnsafeUntrackedOrigin]]
     var driver_wake: Optional[_RunWake]
     var linked: Bool
 
@@ -131,7 +131,7 @@ struct _State[T: Movable & Deinitable](Movable, UnsafeAuditedCapture):
     var senders: Int
     var versions: PreparedMemory
     var listeners: PreparedMemory
-    var waiters: Optional[Pointer[_Listener, MutUntrackedOrigin]]
+    var waiters: Optional[Pointer[_Listener, MutUnsafeUntrackedOrigin]]
 
     def __init__(
         out self, var versions: PreparedMemory, var listeners: PreparedMemory
@@ -144,7 +144,7 @@ struct _State[T: Movable & Deinitable](Movable, UnsafeAuditedCapture):
         self.waiters = None
 
     def unlink_locked(
-        mut self, listener: Pointer[_Listener, MutUntrackedOrigin]
+        mut self, listener: Pointer[_Listener, MutUnsafeUntrackedOrigin]
     ) -> Optional[_RunWake]:
         """Caller holds gate; unlink this listener and return any armed wake."""
         if listener[].linked:
@@ -162,7 +162,7 @@ struct _State[T: Movable & Deinitable](Movable, UnsafeAuditedCapture):
             wake = listener[].driver_wake.take()
         return wake^
 
-    def link_locked(mut self, listener: Pointer[_Listener, MutUntrackedOrigin]):
+    def link_locked(mut self, listener: Pointer[_Listener, MutUnsafeUntrackedOrigin]):
         """Caller holds gate; link this listener into the waiter list once."""
         if listener[].linked:
             return

@@ -82,10 +82,10 @@ struct _ProgramCounters(Movable):
         self.process = _TrafficCounters()
 
     @inline(.always)
-    def _unsafe_pointer(self) -> Pointer[Self, MutUntrackedOrigin]:
+    def _unsafe_pointer(self) -> Pointer[Self, MutUnsafeUntrackedOrigin]:
         # Only atomic fields are mutated through this invocation-local pointer.
         # Accounting operations never retain the pointer or its owner.
-        return Pointer[Self, MutUntrackedOrigin](
+        return Pointer[Self, MutUnsafeUntrackedOrigin](
             unsafe_from_address=Int(Pointer(to=self))
         )
 

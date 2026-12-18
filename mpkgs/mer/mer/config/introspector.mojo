@@ -9,14 +9,18 @@ Pyramid's `config.introspector` / `proutes` / `ptweens` / `pviews`.
 from std.collections import Array, List
 from std.collections.string.string_span import get_static_string
 from .actions import (
+    ACTION_DEFAULT_PERMISSION,
     ACTION_DERIVER,
     ACTION_EXCEPTION_VIEW,
+    ACTION_EXPLICIT_TWEENS,
     ACTION_FORBIDDEN_VIEW,
     ACTION_LOCALES,
     ACTION_NOTFOUND_VIEW,
     ACTION_OVERRIDE_RENDERER,
+    ACTION_PERMISSION,
     ACTION_PREDICATE,
     ACTION_RENDERER,
+    ACTION_REQUEST_METHOD,
     ACTION_ROOT_FACTORY,
     ACTION_ROUTE,
     ACTION_SECURITY_POLICY,
@@ -26,10 +30,13 @@ from .actions import (
     ACTION_VIEW,
     ACTION_WEBSOCKET_VIEW,
     ACT_FLAG_FAST_SYNC,
+    ACT_FLAG_REQUIRE_CSRF,
     ActionList,
     MerActionSpec,
     NO_PERMISSION_REQUIRED,
+    NoTarget,
     PathList,
+    TWEEN_EXCVIEW,
     format_include_path,
     is_builtin_renderer,
     join_route_prefix_pattern,
@@ -60,7 +67,14 @@ from .extensions import (
     ext_flag_name,
     ext_has,
 )
-from .toposort import count_active_actions_of_kind, sort_derivers, sort_tweens
+from .toposort import (
+    EXPLICIT_TWEEN_EXCVIEW_SENTINEL,
+    count_active_actions_of_kind,
+    has_explicit_tweens,
+    resolve_explicit_tweens,
+    sort_derivers,
+    sort_tweens,
+)
 
 # ---------------------------------------------------------------------------
 # Pure comptime queries over resolved actions (used by commit() & reverse_url)
@@ -163,6 +177,13 @@ def all_active_views_have_valid_routes[Actions: ActionList]() -> Bool:
     """
     comptime flat = TypeList[Trait=MerActionSpec, Actions.flat_types()]()
     comptime resolved = resolve_conflicts[Actions]()
+    var routes = List[StaticString](capacity=len(flat))
+    comptime for i in range(len(flat)):
+        comptime if (
+            flat[i].Kind == ACTION_ROUTE or flat[i].Kind == ACTION_STATIC_VIEW
+        ):
+            comptime if resolved.is_active(i):
+                routes.append(flat[i].RouteName)
     comptime for i in range(len(flat)):
         comptime if (
             flat[i].Kind == ACTION_VIEW
@@ -172,7 +193,12 @@ def all_active_views_have_valid_routes[Actions: ActionList]() -> Bool:
             comptime if resolved.is_active(i):
                 comptime rname = flat[i].RouteName
                 comptime if len(rname.as_bytes()) > 0:
-                    if not has_active_route[Actions, rname]():
+                    var found = False
+                    for j in range(len(routes)):
+                        if static_str_eq(routes[j], rname):
+                            found = True
+                            break
+                    if not found:
                         return False
     return True
 
@@ -182,6 +208,11 @@ def all_active_views_have_valid_renderers[Actions: ActionList]() -> Bool:
     """
     comptime flat = TypeList[Trait=MerActionSpec, Actions.flat_types()]()
     comptime resolved = resolve_conflicts[Actions]()
+    var renderers = List[StaticString](capacity=len(flat))
+    comptime for i in range(len(flat)):
+        comptime if flat[i].Kind == ACTION_RENDERER:
+            comptime if resolved.is_active(i):
+                renderers.append(flat[i].Name)
     comptime for i in range(len(flat)):
         comptime if (
             flat[i].Kind == ACTION_VIEW
@@ -192,8 +223,14 @@ def all_active_views_have_valid_renderers[Actions: ActionList]() -> Bool:
         ):
             comptime if resolved.is_active(i):
                 comptime rend = flat[i].RendererName
-                if not has_active_renderer[Actions, rend]():
-                    return False
+                comptime if not is_builtin_renderer(rend):
+                    var found = False
+                    for j in range(len(renderers)):
+                        if static_str_eq(renderers[j], rend):
+                            found = True
+                            break
+                    if not found:
+                        return False
     return True
 
 
@@ -202,18 +239,128 @@ def all_active_views_have_valid_wrappers[Actions: ActionList]() -> Bool:
     """
     comptime flat = TypeList[Trait=MerActionSpec, Actions.flat_types()]()
     comptime resolved = resolve_conflicts[Actions]()
+    var view_names = List[StaticString](capacity=len(flat))
+    comptime for i in range(len(flat)):
+        comptime if flat[i].Kind == ACTION_VIEW:
+            comptime if resolved.is_active(i):
+                view_names.append(flat[i].ViewName)
     comptime for i in range(len(flat)):
         comptime if flat[i].Kind == ACTION_VIEW:
             comptime if resolved.is_active(i):
                 comptime wrap = flat[i].WrapperName
                 comptime if len(wrap.as_bytes()) > 0:
-                    if not has_active_wrapper_view[Actions, wrap]():
+                    var found = False
+                    for j in range(len(view_names)):
+                        if static_str_eq(view_names[j], wrap):
+                            found = True
+                            break
+                    if not found:
+                        return False
+    return True
+
+
+def has_active_default_permission[Actions: ActionList]() -> Bool:
+    """Return True iff an active `set_default_permission[...]` is registered."""
+    return count_active_actions_of_kind[Actions, ACTION_DEFAULT_PERMISSION]() > 0
+
+
+def active_default_permission[Actions: ActionList]() -> StaticString:
+    """Return the active default permission registered via `set_default_permission`, or `""`."""
+    comptime flat = TypeList[Trait=MerActionSpec, Actions.flat_types()]()
+    comptime resolved = resolve_conflicts[Actions]()
+    comptime for i in range(len(flat)):
+        comptime if flat[i].Kind == ACTION_DEFAULT_PERMISSION:
+            comptime if resolved.is_active(i):
+                return flat[i].Permission
+    return StaticString("")
+
+
+def has_registered_permissions[Actions: ActionList]() -> Bool:
+    """Return True iff at least one permission was declared via `add_permission[...]`."""
+    return count_active_actions_of_kind[Actions, ACTION_PERMISSION]() > 0
+
+
+def is_registered_permission[
+    Actions: ActionList, Permission: StaticString
+]() -> Bool:
+    """Return True iff `Permission` is a built-in sentinel or declared via `add_permission[...]`."""
+    comptime if len(Permission.as_bytes()) == 0:
+        return True
+    comptime if static_str_eq(Permission, NO_PERMISSION_REQUIRED):
+        return True
+    comptime if static_str_eq(
+        Permission, StaticString("system.Everyone")
+    ) or static_str_eq(
+        Permission, StaticString("system.Authenticated")
+    ) or static_str_eq(
+        Permission, StaticString("authenticated")
+    ):
+        return True
+    comptime if not has_registered_permissions[Actions]():
+        return True
+    comptime flat = TypeList[Trait=MerActionSpec, Actions.flat_types()]()
+    comptime resolved = resolve_conflicts[Actions]()
+    comptime for i in range(len(flat)):
+        comptime if flat[i].Kind == ACTION_PERMISSION and static_str_eq(
+            flat[i].Name, Permission
+        ):
+            comptime if resolved.is_active(i):
+                return True
+    return False
+
+
+def assert_permission_registered[
+    Actions: ActionList, Permission: StaticString
+]():
+    """Fail compilation if `Actions` declares registered permissions and `Permission` is unregistered."""
+    comptime assert is_registered_permission[Actions, Permission](), (
+        "ConfigurationError: permission is not registered via"
+        " Configurator.add_permission[...]"
+    )
+
+
+def all_active_permissions_registered[Actions: ActionList]() -> Bool:
+    """Verify every view, websocket view, and default permission is registered via `add_permission`
+    whenever `Actions` declares any registered permissions.
+    """
+    comptime flat = TypeList[Trait=MerActionSpec, Actions.flat_types()]()
+    comptime resolved = resolve_conflicts[Actions]()
+    var perms = List[StaticString](capacity=len(flat))
+    comptime for i in range(len(flat)):
+        comptime if flat[i].Kind == ACTION_PERMISSION:
+            comptime if resolved.is_active(i):
+                perms.append(flat[i].Name)
+    if len(perms) == 0:
+        return True
+    comptime for i in range(len(flat)):
+        comptime if (
+            flat[i].Kind == ACTION_VIEW
+            or flat[i].Kind == ACTION_WEBSOCKET_VIEW
+            or flat[i].Kind == ACTION_DEFAULT_PERMISSION
+        ):
+            comptime if resolved.is_active(i):
+                comptime perm = flat[i].Permission
+                comptime is_builtin = (
+                    len(perm.as_bytes()) == 0
+                    or static_str_eq(perm, NO_PERMISSION_REQUIRED)
+                    or static_str_eq(perm, StaticString("system.Everyone"))
+                    or static_str_eq(perm, StaticString("system.Authenticated"))
+                    or static_str_eq(perm, StaticString("authenticated"))
+                )
+                comptime if not is_builtin:
+                    var found = False
+                    for j in range(len(perms)):
+                        if static_str_eq(perms[j], perm):
+                            found = True
+                            break
+                    if not found:
                         return False
     return True
 
 
 def all_active_permissions_have_policy[Actions: ActionList]() -> Bool:
-    """Verify no view or websocket view declares a permission without a configured `SecurityPolicy`.
+    """Verify no view, websocket view, or `set_default_permission` declares a permission
+    without a configured `SecurityPolicy`.
     """
     comptime has_pol = has_active_security_policy[Actions]()
     comptime if has_pol:
@@ -222,7 +369,9 @@ def all_active_permissions_have_policy[Actions: ActionList]() -> Bool:
     comptime resolved = resolve_conflicts[Actions]()
     comptime for i in range(len(flat)):
         comptime if (
-            flat[i].Kind == ACTION_VIEW or flat[i].Kind == ACTION_WEBSOCKET_VIEW
+            flat[i].Kind == ACTION_VIEW
+            or flat[i].Kind == ACTION_WEBSOCKET_VIEW
+            or flat[i].Kind == ACTION_DEFAULT_PERMISSION
         ):
             comptime if resolved.is_active(i):
                 comptime perm = flat[i].Permission
@@ -230,6 +379,70 @@ def all_active_permissions_have_policy[Actions: ActionList]() -> Bool:
                     perm, NO_PERMISSION_REQUIRED
                 ):
                     return False
+    return True
+
+
+def _route_is_fast_sync[Actions: ActionList, RouteName: StaticString]() -> Bool:
+    """Return True iff active route `RouteName` sets `ACT_FLAG_FAST_SYNC`."""
+    comptime if len(RouteName.as_bytes()) == 0:
+        return False
+    comptime flat = TypeList[Trait=MerActionSpec, Actions.flat_types()]()
+    comptime resolved = resolve_conflicts[Actions]()
+    comptime for i in range(len(flat)):
+        comptime if flat[i].Kind == ACTION_ROUTE and static_str_eq(
+            flat[i].RouteName, RouteName
+        ):
+            comptime if resolved.is_active(i):
+                return (flat[i].Flags & ACT_FLAG_FAST_SYNC) != 0
+    return False
+
+
+def all_active_fast_sync_views_valid[Actions: ActionList]() -> Bool:
+    """Verify no `fast_sync=True` view or view bound to a `fast_sync=True` route combines
+    with `permission`, `require_csrf`, `wrapper`, `decorator`, or `http_cache >= 0`
+    (Negative Proof #56).
+    """
+    comptime flat = TypeList[Trait=MerActionSpec, Actions.flat_types()]()
+    comptime resolved = resolve_conflicts[Actions]()
+    comptime def_perm = active_default_permission[Actions]()
+    comptime has_def_perm = (
+        len(def_perm.as_bytes()) > 0
+        and not static_str_eq(def_perm, NO_PERMISSION_REQUIRED)
+    )
+    var fs_routes = List[StaticString](capacity=len(flat))
+    comptime for i in range(len(flat)):
+        comptime if flat[i].Kind == ACTION_ROUTE and (
+            (flat[i].Flags & ACT_FLAG_FAST_SYNC) != 0
+        ):
+            comptime if resolved.is_active(i):
+                fs_routes.append(flat[i].RouteName)
+    comptime for i in range(len(flat)):
+        comptime if flat[i].Kind == ACTION_VIEW:
+            comptime if resolved.is_active(i):
+                var is_fs = (flat[i].Flags & ACT_FLAG_FAST_SYNC) != 0
+                if not is_fs and len(flat[i].RouteName.as_bytes()) > 0:
+                    for j in range(len(fs_routes)):
+                        if static_str_eq(fs_routes[j], flat[i].RouteName):
+                            is_fs = True
+                            break
+                if is_fs:
+                    comptime perm = flat[i].Permission
+                    comptime has_explicit_perm = (
+                        len(perm.as_bytes()) > 0
+                        and not static_str_eq(perm, NO_PERMISSION_REQUIRED)
+                    )
+                    comptime inherits_def_perm = (
+                        len(perm.as_bytes()) == 0 and has_def_perm
+                    )
+                    comptime if (
+                        has_explicit_perm
+                        or inherits_def_perm
+                        or (flat[i].Flags & ACT_FLAG_REQUIRE_CSRF) != 0
+                        or len(flat[i].WrapperName.as_bytes()) > 0
+                        or flat[i].DecoratorType != NoTarget
+                        or flat[i].HttpCacheSeconds >= 0
+                    ):
+                        return False
     return True
 
 
@@ -458,6 +671,42 @@ struct MerIntrospector[Actions: ActionList, Extensions: UInt32](
     @staticmethod
     def subscriber_count() -> Int:
         return count_active_actions_of_kind[Self.Actions, ACTION_SUBSCRIBER]()
+
+    @staticmethod
+    def permission_count() -> Int:
+        return count_active_actions_of_kind[Self.Actions, ACTION_PERMISSION]()
+
+    @staticmethod
+    def request_method_count() -> Int:
+        return count_active_actions_of_kind[
+            Self.Actions, ACTION_REQUEST_METHOD
+        ]()
+
+    @staticmethod
+    def default_permission() -> StaticString:
+        return active_default_permission[Self.Actions]()
+
+    @staticmethod
+    def uses_explicit_tweens() -> Bool:
+        return has_explicit_tweens[Self.Actions]()
+
+    @staticmethod
+    def effective_tween_names() -> List[String]:
+        """Return effective tween names in execution order (explicit list or implicit topo sort)."""
+        comptime flat = TypeList[
+            Trait=MerActionSpec, Self.Actions.flat_types()
+        ]()
+        comptime if has_explicit_tweens[Self.Actions]():
+            comptime plan = resolve_explicit_tweens[Self.Actions]()
+            var out = List[String]()
+            comptime for k in range(plan.count):
+                comptime act_idx = plan.action_indices[k]
+                comptime if act_idx == EXPLICIT_TWEEN_EXCVIEW_SENTINEL:
+                    out.append(String(TWEEN_EXCVIEW))
+                elif act_idx >= 0 and act_idx < len(flat):
+                    out.append(String(flat[act_idx].Name))
+            return out^
+        return Self.sorted_tween_names()
 
     @staticmethod
     def overridden_action_count() -> Int:

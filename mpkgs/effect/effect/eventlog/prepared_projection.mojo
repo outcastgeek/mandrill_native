@@ -139,10 +139,10 @@ struct PreparedProjection[F: Movable & Deinitable](
     var initial: SharedErasedLease
     var fold: SharedErasedLease
     var _initial: def(
-        Pointer[UInt8, MutUntrackedOrigin], mut PreparedProjectionReservation
+        Pointer[UInt8, MutUnsafeUntrackedOrigin], mut PreparedProjectionReservation
     ) thin -> Outcome[NoneType, Self.F]
     var _fold: def(
-        Pointer[UInt8, MutUntrackedOrigin],
+        Pointer[UInt8, MutUnsafeUntrackedOrigin],
         PreparedProjectionReservation,
         PreparedJournalEntry,
         mut PreparedProjectionReservation,
@@ -205,7 +205,7 @@ struct PreparedProjection[F: Movable & Deinitable](
     def _begin[
         I: def(mut PreparedProjectionReservation) -> Outcome[NoneType, Self.F]
     ](
-        pointer: Pointer[UInt8, MutUntrackedOrigin],
+        pointer: Pointer[UInt8, MutUnsafeUntrackedOrigin],
         mut output: PreparedProjectionReservation,
     ) -> Outcome[NoneType, Self.F]:
         return pointer.unsafe_bitcast[I]()[](output)
@@ -214,7 +214,7 @@ struct PreparedProjection[F: Movable & Deinitable](
     def _step[
         G: PreparedProjectionFold
     ](
-        pointer: Pointer[UInt8, MutUntrackedOrigin],
+        pointer: Pointer[UInt8, MutUnsafeUntrackedOrigin],
         state: PreparedProjectionReservation,
         entry: PreparedJournalEntry,
         mut output: PreparedProjectionReservation,

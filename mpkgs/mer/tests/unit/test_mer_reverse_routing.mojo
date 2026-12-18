@@ -24,7 +24,6 @@ from asgi import AsgiExtensions
 from mer import (
     Configurator,
     GET,
-    MerError,
     MerRequest,
     MerResponse,
     MerUrlDispatcher,
@@ -40,7 +39,7 @@ from mer import (
     resolve_url_origin,
     routes,
 )
-from mer.testing import DummyTestEnv, MerDummyMemory
+from mer.testing import MerDummyMemory
 
 
 # ---------------------------------------------------------------------------
@@ -98,7 +97,7 @@ def _header_eq(resp: MerResponse, name: StaticString, expected: String) -> Bool:
 
 
 def _assert_static_traversal_rejected(
-    req: MerRequest[DummyTestEnv], subpath: StringSpan
+    req: MerRequest, subpath: StringSpan
 ) raises:
     var req_failed = False
     try:
@@ -444,7 +443,7 @@ def test_url_overrides_parity_with_pyramid() raises:
         payload_slots=1,
         payload_slot_bytes=CACHE_LINE_ALIGNMENT,
     )
-    var req = MerRequest[DummyTestEnv].dummy(
+    var req = MerRequest.dummy(
         String("GET"),
         String("/"),
         mem.control_memory(),
@@ -503,7 +502,7 @@ def test_request_all_8_url_methods_and_bound_urls() raises:
         payload_slot_bytes=CACHE_LINE_ALIGNMENT,
     )
     var disp = MerUrlDispatcher.from_config[type_of(_APP_CFG)]()
-    var req = MerRequest[DummyTestEnv].dummy(
+    var req = MerRequest.dummy(
         String("GET"),
         String("/orgs/acme/items/espresso"),
         mem.control_memory(),
@@ -824,7 +823,7 @@ def test_live_mounted_asgi_route_table_and_zero_leaks() raises:
     assert_true(mounted_disp.has_asgi_table())
     assert_equal(ctrl_mem.usage().active, CTRL_SLOTS)
 
-    var req = MerRequest[DummyTestEnv].dummy(
+    var req = MerRequest.dummy(
         String("GET"),
         String("/orgs/acme/items/espresso"),
         ctrl_mem,

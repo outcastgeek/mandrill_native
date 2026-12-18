@@ -19,7 +19,7 @@ struct Token(Movable, UnsafeAuditedCapture):
         # live until every stored token and escaped view has retired.
         pass
 
-    var drops: Pointer[Int, MutUntrackedOrigin]
+    var drops: Pointer[Int, MutUnsafeUntrackedOrigin]
     var value: Int
 
     def __deinit__(deinit self):
@@ -40,7 +40,7 @@ def take_value(
 
 def main() raises:
     var drops = 0
-    var counter = Pointer[Int, MutUntrackedOrigin](
+    var counter = Pointer[Int, MutUnsafeUntrackedOrigin](
         unsafe_from_address=Int(Pointer(to=drops))
     )
     var hub_memory = PreparedMemory(1, 1024)

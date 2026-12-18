@@ -34,6 +34,7 @@ from .predicates import (
 )
 from .url_dispatch import (
     MerUrlDispatcher,
+    build_asgi_route_table,
     mount_asgi_table,
     route_not_allowed_error,
 )

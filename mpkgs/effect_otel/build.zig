@@ -1,6 +1,6 @@
-//! `mpkgs/effect_otel` Zig build: standalone Rust `effect_otel_bridge` archive (zero HTTP/ASGI),
-//! deduplicated ASGI+OTel staticlib bundle via `rust.addBundle`, portable `effect_otel.mojoc`
-//! precompilation, and cached Mojo positive/negative/runtime/ASGI checks.
+//! `mpkgs/effect_otel` Zig build: standalone Rust `effect_otel_bridge` archive (zero HTTP/ASGI)
+//! and ASGI+OTel+Tracing staticlib archive via `crates/mojo_effect_bundle`, portable
+//! `effect_otel.mojoc` precompilation, and cached Mojo positive/negative/runtime/ASGI checks.
 const std = @import("std");
 const native_build = @import("native_build");
 
@@ -13,7 +13,6 @@ pub fn backendLinks(
     optimize: std.lang.Optimize,
     target_filter: []const u8,
 ) []const mojo.GeneratedLink {
-    const src_dir = std.fs.path.dirname(@src().file) orelse @panic("Missing effect_otel source directory");
     const support_dir = b.root.joinString(b.allocator, "native_build") catch @panic("out of memory");
     const host = b.graph.host;
     var links: std.ArrayList(mojo.GeneratedLink) = .empty;
@@ -32,11 +31,13 @@ pub fn backendLinks(
             optimize,
             b.graph.cwdRelativePath(support_dir),
         );
-        const backend = rust.addLibrary(context, .{
+        const backend = rust.addWorkspacePackage(context, .{
             .name = b.fmt("effect-otel-{s}", .{spec.name}),
-            .project_dir = ".",
-            .manifest_name = b.pathJoin(&.{ src_dir, "rust/Cargo.toml" }),
-            .crate_name = "effect_otel_bridge",
+            .package = "mojo-effect-bundle",
+            .crate_name = "mojo_effect_bundle",
+            .package_dir = "crates/mojo_effect_bundle",
+            .no_default_features = true,
+            .features = &.{ "tracing", "otel" },
             .cargo_args = &.{"--offline"},
         });
         links.append(b.allocator, .{ .target = spec.name, .file = backend.archive }) catch @panic("out of memory");
@@ -51,7 +52,6 @@ pub fn addOtelBackend(
     comptime rust: type,
     optimize: std.lang.Optimize,
 ) void {
-    const src_dir = std.fs.path.dirname(@src().file) orelse @panic("Missing effect_otel source directory");
     const support_dir = b.root.joinString(b.allocator, "native_build") catch @panic("out of memory");
     const step = b.step("effect-otel-backend", "Build the standalone Rust effect_otel_bridge static archive");
     const selected = b.option([]const u8, "otel-target", "Target name for effect-otel-backend (default: host)");
@@ -75,11 +75,13 @@ pub fn addOtelBackend(
             optimize,
             b.graph.cwdRelativePath(support_dir),
         );
-        const backend = rust.addLibrary(context, .{
+        const backend = rust.addWorkspacePackage(context, .{
             .name = "effect-otel-backend",
-            .project_dir = ".",
-            .manifest_name = b.pathJoin(&.{ src_dir, "rust/Cargo.toml" }),
-            .crate_name = "effect_otel_bridge",
+            .package = "mojo-effect-bundle",
+            .crate_name = "mojo_effect_bundle",
+            .package_dir = "crates/mojo_effect_bundle",
+            .no_default_features = true,
+            .features = &.{ "tracing", "otel" },
             .cargo_args = &.{"--offline"},
         });
         const install = b.addInstallFile(backend.archive, b.fmt("{s}/libeffect_otel_bridge.a", .{spec.name}));
@@ -98,61 +100,58 @@ pub fn build(b: *std.Build) void {
     const support_dir = b.dependency("native_build", .{}).path(".");
     const rust_ctx = native_build.rust.createWithSupport(b, b.graph.host, optimize, support_dir);
 
-    // 1. Standalone Rust static archive (default features — zero HTTP/ASGI/Tokio).
-    const standalone = native_build.rust.addLibrary(rust_ctx, .{
+    // 1. Standalone Rust static archive (tracing + otel — zero HTTP/ASGI/Tokio).
+    const standalone = native_build.rust.addWorkspacePackage(rust_ctx, .{
         .name = "effect-otel-backend",
-        .project_dir = ".",
-        .manifest_name = "rust/Cargo.toml",
-        .crate_name = "effect_otel_bridge",
+        .package = "mojo-effect-bundle",
+        .crate_name = "mojo_effect_bundle",
+        .package_dir = "crates/mojo_effect_bundle",
+        .no_default_features = true,
+        .features = &.{ "tracing", "otel" },
         .cargo_args = &.{"--offline"},
     });
     const install_rust = b.addInstallFile(standalone.archive, "native/libeffect_otel_bridge.a");
     const rust_step = b.step("effect-otel-backend", "Build the host target's standalone Rust effect_otel_bridge archive");
     rust_step.dependOn(&install_rust.step);
 
-    // 2. Unified deduplicated ASGI + OTel + Tracing staticlib bundle via `rust.addBundle`.
-    const asgi_bundle = native_build.rust.addBundle(rust_ctx, .{
+    // 2. Unified workspace ASGI + OTel + Tracing staticlib via `crates/mojo_effect_bundle`.
+    const asgi_bundle = native_build.rust.addWorkspacePackage(rust_ctx, .{
         .name = "effect-otel-asgi-bundle",
-        .lockfile = "rust/Cargo.lock",
-        .crates = &.{
-            .{
-                .package = "asgi-server-core",
-                .crate_name = "asgi_server",
-                .path = "../asgi/rust",
-                .features = &.{"otel"},
-            },
-            .{
-                .package = "effect-otel-mojo-bridge",
-                .crate_name = "effect_otel_bridge",
-                .path = "rust",
-                .features = &.{"server"},
-            },
-            .{
-                .package = "effect-tracing-mojo-bridge",
-                .crate_name = "effect_tracing_bridge",
-                .path = "../effect_tracing/rust",
-            },
-        },
+        .package = "mojo-effect-bundle",
+        .crate_name = "mojo_effect_bundle",
+        .package_dir = "crates/mojo_effect_bundle",
+        .no_default_features = true,
+        .features = &.{ "asgi", "tracing", "otel", "otel-server" },
         .cargo_args = &.{"--offline"},
     });
     const bundle_step = b.step("effect-otel-asgi-bundle", "Build the deduplicated ASGI+OTel Rust staticlib bundle");
     const install_bundle = b.addInstallFile(asgi_bundle.archive, "native/libeffect_otel_asgi_bundle.a");
     bundle_step.dependOn(&install_bundle.step);
 
-    // 3. Consume workspace `dist/mojo/*.mojoc` packages directly (built incrementally by root `package`).
+    // 3. Consume workspace `dist/mojo/*.mojoc` packages, canonical `libmojo_effect_bundle.a`,
+    // and host-only comptime plugin installed into `../../dist/` by root `build.zig`.
+    const opt_dir = if (optimize == .debug) "debug" else "release";
+    const bundle_archive = b.graph.cwdRelativePath(
+        absolutePath(b, b.fmt("../../dist/lib/{s}/libmojo_effect_bundle.a", .{opt_dir})),
+    );
     const dist_dir = absolutePath(b, "../../dist/mojo");
     const effect_mojoc = b.graph.cwdRelativePath(absolutePath(b, "../../dist/mojo/effect.mojoc"));
     const tracing_mojoc = b.graph.cwdRelativePath(absolutePath(b, "../../dist/mojo/effect_tracing.mojoc"));
     const asgi_mojoc = b.graph.cwdRelativePath(absolutePath(b, "../../dist/mojo/asgi.mojoc"));
     const otel_mojoc = b.graph.cwdRelativePath(absolutePath(b, "../../dist/mojo/effect_otel.mojoc"));
+    const comptime_filename = native_build.rust.artifactFilename(b, b.graph.host.result, "mandrill_comptime_v1", .cdylib);
+    const comptime_plugin = b.graph.cwdRelativePath(
+        absolutePath(b, b.fmt("../../dist/lib/{s}", .{comptime_filename})),
+    );
 
     // 4. Positive compile checks, compile-fail negative tests, and runnable unit/ASGI binaries.
     addConsumerChecks(
         b,
         mojo_exe,
         optimize,
-        standalone.archive,
-        asgi_bundle.archive,
+        bundle_archive,
+        bundle_archive,
+        comptime_plugin,
         dist_dir,
         effect_mojoc,
         tracing_mojoc,
@@ -167,6 +166,7 @@ fn addConsumerChecks(
     optimize: std.lang.Optimize,
     standalone_archive: std.Build.LazyPath,
     asgi_bundle_archive: std.Build.LazyPath,
+    comptime_plugin: std.Build.LazyPath,
     dist_dir: []const u8,
     effect_mojoc: std.Build.LazyPath,
     tracing_mojoc: std.Build.LazyPath,
@@ -176,6 +176,7 @@ fn addConsumerChecks(
     const sources = b.step("check-sources", "Compile positive effect_otel Mojo test sources to cached objects");
     const negatives = b.step("check-negative", "Verify compile-fail negative tests are rejected by Mojo 1.3");
     const unit_bins = b.step("build-unit-tests", "Build runnable Mojo effect_otel standalone and ASGI test binaries");
+    const plugin_libs = [_]std.Build.LazyPath{comptime_plugin};
     const os = b.graph.host.result.os.tag;
     const mojo_opt = if (optimize == .debug) "-O0" else "-O3";
     const mojo_threads = native_build.mojo.resolveMojoThreads(b, native_build.mojo.default_mojo_threads);
@@ -202,6 +203,7 @@ fn addConsumerChecks(
                 &.{},
                 &.{ effect_mojoc, tracing_mojoc, asgi_mojoc, otel_mojoc },
             );
+            native_build.mojo.addInterpreterLibs(neg, &plugin_libs);
             negatives.dependOn(&neg.step);
             continue;
         }
@@ -219,6 +221,8 @@ fn addConsumerChecks(
             "-I",
             dist_dir,
         });
+        native_build.mojo.addOptionalBuildFlags(b, command);
+        native_build.mojo.addInterpreterLibs(command, &plugin_libs);
         command.setCwd(b.path("."));
         command.addFileInput(effect_mojoc);
         command.addFileInput(tracing_mojoc);
@@ -234,9 +238,10 @@ fn addConsumerChecks(
             const bin_name = std.fs.path.stem(path);
             const needs_asgi_bundle = std.mem.indexOf(u8, bin_name, "asgi") != null;
             const cc = b.addSystemCommand(&.{ b.graph.zig_exe, "cc" });
+            native_build.mojo.addOptionalLinkFlags(b, cc);
             cc.addFileArg(obj);
             cc.addFileArg(if (needs_asgi_bundle) asgi_bundle_archive else standalone_archive);
-            native_build.mojo.addMojoRuntimeLinkFlagsEx(b, cc, os, &.{});
+            native_build.mojo.addMojoRuntimeLinkFlagsEx(b, cc, os, &.{ "Security", "CoreFoundation" });
             cc.addArg("-o");
             const bin = cc.addOutputFileArg(bin_name);
             const install = b.addInstallBinFile(bin, bin_name);

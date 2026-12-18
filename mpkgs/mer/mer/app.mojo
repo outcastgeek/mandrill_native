@@ -1,12 +1,15 @@
 """`@mpkgs/mer` ASGI 3.0 application runtime (`MerApp[Cfg]`, `make_asgi_app`, `MerRuntimeOptions`).
 
-Bridges a compile-time-verified `CommittedMerConfig` onto `mpkgs/asgi.AsgiServer` with:
+Bridges a compile-time-verified `CommittedConfigurator` onto `mpkgs/asgi.AsgiServer` with:
 - Exact consumer-supplied `MerSegmentPlan`, `AsgiHostCapacities`, `AsgiTokioConfig`, and
   `AsgiRustSegmentBudget` (zero library-invented byte caps or silent clamps).
 - Authoritative Axum `AsgiRouteTable` mounting via `MerUrlDispatcher`.
-- Linear `HttpResponseHandle` auto-commitment via `commit_response_to_handle`.
-- Lifespan startup/shutdown (`asgi_run_lifespan`), optional Tier-1 `fast_sync`, optional
-  WebSocket dispatch, and 0-leak teardown verification (`check_mer_zero_leaks`).
+- Per-request `SlotLease[MerRequestState]` attachment in `MerEnv` wrapped in
+  `wrap_request_lifecycle_ensuring` so FIFO `finished_callbacks` ALWAYS drain and slots
+  ALWAYS return cleanly on every exit path (0 leaked bytes!).
+- Automatic `ApplicationCreatedEvent` firing at Lifespan startup.
+- Linear `HttpResponseHandle[HttpPhase.unstarted]` auto-commitment via `commit_response_to_handle`
+  and enforced WebSocket `permission=` dispatch via `dispatch_bound_ws`.
 """
 
 from std.ffi import c_size_t
@@ -42,20 +45,21 @@ from asgi import (
     AsgiTokioConfig,
     AsgiTokioRuntime,
     CAsgiQuickReply,
-    HTTP_UNSTARTED,
     HasAsgiHostMemory,
     HasAsgiPayloadMemory,
     HasAsgiRequest,
     HasAsgiRequestBinding,
     HasTokioRuntime,
     HostPolicy,
+    HttpPhase,
     HttpResponseHandle,
     TokioSleepingClock,
-    WS_CONNECTING,
+    WsPhase,
     asgi_run_lifespan,
     run_effect_exit,
 )
 from .config import (
+    HasMerRequest,
     MER_EXT_NONE,
     MerBudgetError,
     MerConfigSpec,
@@ -68,6 +72,10 @@ from .config import (
     check_mer_zero_leaks,
     validate_asgi_rust_demand,
     validate_committed_config,
+)
+from .events import (
+    ApplicationCreatedEvent,
+    notify_configured_application_created,
 )
 from .http import (
     HttpError,
@@ -83,11 +91,11 @@ from .dispatch import (
     try_dispatch_bound_static_or_i18n,
 )
 from .routing import MerUrlDispatcher, mount_asgi_table
+from .tweens import wrap_request_lifecycle_ensuring
 from .views import (
+    MerEnvHandler,
     MerExceptionDispatcher,
-    MerHandler,
     MerWebSocketSession,
-    MerWsHandler,
     mer_deny_websocket,
 )
 
@@ -208,7 +216,7 @@ def _run_commit_uncommitted_error[
     except asgi_err:
         _ = asgi_err
         resp = MerResponse.text(String(http_err.title), http_err.status_code)
-    var handle = HttpResponseHandle[HTTP_UNSTARTED].begin(conn)
+    var handle = HttpResponseHandle[HttpPhase.unstarted].begin(conn)
     return commit_response_to_handle[E, R, MaxHeaders](
         resp^, handle^, ctrl, pay
     )
@@ -279,8 +287,7 @@ def mer_asgi_policy_with_on_error[
         def(var Exit[NoneType, MerError[E]], AsgiScope) thin -> None
     ] = None,
 ) -> AsgiPolicy[MerError[E], R]:
-    """Construct `AsgiPolicy[MerError[E], R]` using a custom uncommitted-error handler
-    (for example, reading runtime `max_problem_bytes` directly from `MerEnv`).
+    """Construct `AsgiPolicy[MerError[E], R]` using a custom uncommitted-error handler.
     """
     return AsgiPolicy[MerError[E], R](
         host=host_policy,
@@ -294,27 +301,51 @@ def mer_asgi_policy_with_on_error[
 # 3. Universal ASGI 3.0 Dispatch Bridge (`HTTP` + `Lifespan` + `WebSocket`)
 # ---------------------------------------------------------------------------
 
+comptime MerWsEnvDispatcher[
+    E: Movable & Deinitable, R: HasMerRequest & HasAsgiRequest & Deinitable
+] = def(mut R) thin -> Effect[NoneType, MerError[E], R]
+
 
 def _noop_lifespan_hook[R: HasMemory & Deinitable](mut env: R):
     _ = env
 
 
-def _default_deny_ws_handler[
+def _startup_with_app_created[
+    Cfg: MerConfigSpec,
+    R: HasMemory & Deinitable,
+    OnStartup: def(mut R) thin -> None,
+](mut env: R):
+    """Fire configured `ApplicationCreated` subscribers alongside user `OnStartup`."""
+    notify_configured_application_created[Cfg](
+        ApplicationCreatedEvent.from_config[Cfg]()
+    )
+    OnStartup(env)
+
+
+def _default_deny_ws_dispatcher[
     E: Movable & Deinitable,
-    R: HasAsgiRequest & Deinitable,
-](
-    mut req: MerRequest[R],
-    var session: MerWebSocketSession[WS_CONNECTING],
-) -> Effect[NoneType, MerError[E], R]:
-    _ = session^
+    R: HasMerRequest & HasAsgiRequest & Deinitable,
+](mut env: R) -> Effect[NoneType, MerError[E], R]:
     var construction: EffectConstruction[MerError[E], R]
     try:
-        construction = req.effect_construction[E]()
+        construction = EffectConstruction[MerError[E], R](
+            env.memory().try_clone(), mer_on_memory_error[E]
+        )
     except mem_err:
         return Effect[NoneType, MerError[E], R].refused(
             mem_err^, mer_on_memory_error[E]
         )
-    return mer_deny_websocket[E, R](construction)
+    var maybe_conn = env.asgi_connection()
+    if not maybe_conn:
+        return Effect[NoneType, MerError[E], R].succeed_once[
+            mer_on_memory_error[E]
+        ](NoneType(), env.memory())
+    var session = MerWebSocketSession[WsPhase.connecting].begin(
+        maybe_conn.value()
+    )
+    return mer_deny_websocket[E, R](
+        session^, construction, code=UInt16(4404), reason=StaticString("Not Found")
+    )
 
 
 struct _DispatchCapture(Movable, UnsafeAuditedCapture):
@@ -343,25 +374,19 @@ struct _DispatchCapture(Movable, UnsafeAuditedCapture):
 
 struct _CommitCap(Movable, UnsafeAuditedCapture):
     var conn: AsgiConnection
-    var draft: MerResponseDraft
 
     @staticmethod
     @inline(.always)
     def audit_capture():
         AsgiConnection.audit_capture()
-        MerResponseDraft.audit_capture()
 
-    def __init__(out self, conn: AsgiConnection, var draft: MerResponseDraft):
+    def __init__(out self, conn: AsgiConnection):
         self.conn = conn
-        self.draft = draft^
-
-    def into_parts(deinit self) -> Tuple[AsgiConnection, MerResponseDraft]:
-        return (self.conn, self.draft^)
 
 
 def _commit_mer_response[
     E: Movable & Deinitable,
-    R: HasAsgiRequest & HasAsgiPayloadMemory & Deinitable,
+    R: HasMerRequest & HasAsgiRequest & HasAsgiPayloadMemory & Deinitable,
     MaxHeaders: Int,
 ](
     var cap: _CommitCap,
@@ -370,9 +395,12 @@ def _commit_mer_response[
 ) -> Effect[
     NoneType, MerError[E], R
 ]:
-    var conn, draft = cap^.into_parts()
-    var merged = resp^.merge_draft(draft)
-    _ = draft^
+    var merged = resp^
+    if run_env.has_request_state():
+        if not run_env.mer_request().response.is_empty():
+            var draft = run_env.mer_request().response.copy()
+            run_env.mer_request().response = MerResponseDraft()
+            merged = merged^.merge_draft(draft)
     var run_ctrl: PreparedMemory
     var run_pay: RegionAllocator
     try:
@@ -383,7 +411,7 @@ def _commit_mer_response[
         return Effect[NoneType, MerError[E], R].refused(
             mem_err^, mer_on_memory_error[E]
         )
-    var handle = HttpResponseHandle[HTTP_UNSTARTED].begin(conn)
+    var handle = HttpResponseHandle[HttpPhase.unstarted].begin(cap.conn)
     return commit_response_to_handle[E, R, MaxHeaders](
         merged^, handle^, run_ctrl, run_pay
     )
@@ -392,10 +420,10 @@ def _commit_mer_response[
 def _on_mer_scope[
     Cfg: MerConfigSpec,
     E: Movable & Deinitable,
-    R: HasAsgiRequest & HasAsgiPayloadMemory & Deinitable,
-    HttpHandler: MerHandler[E, R],
+    R: HasMerRequest & HasAsgiRequest & HasAsgiPayloadMemory & Deinitable,
+    HttpHandler: MerEnvHandler[E, R],
     MaxHeaders: Int,
-    WsHandler: MerWsHandler[E, R],
+    WsDispatcher: MerWsEnvDispatcher[E, R],
     OnStartup: def(mut R) thin -> None,
     OnShutdown: def(mut R) thin -> None,
 ](
@@ -443,14 +471,14 @@ def _on_mer_scope[
             R,
             mer_on_asgi_error[E],
             mer_on_memory_error[E],
-            OnStartup,
+            _startup_with_app_created[Cfg, R, OnStartup],
             OnShutdown,
         ](eff_c)
 
     if kind == ASGI_SCOPE_WEBSOCKET:
-        var ws_req: MerRequest[R]
+        var ws_req: MerRequest
         try:
-            ws_req = MerRequest[R].from_asgi(
+            ws_req = MerRequest.from_asgi(
                 scope,
                 conn,
                 ctrl,
@@ -458,13 +486,15 @@ def _on_mer_scope[
                 max_render_bytes=cap.max_render_bytes,
                 max_problem_bytes=cap.max_problem_bytes,
             )
+            _ = cap.dispatcher.value().dispatch_request(ws_req)
+            var prev = env.attach_request(ws_req^)
+            _ = prev^
         except mem_err:
             return Effect[NoneType, MerError[E], R].refused(
                 mem_err^, mer_on_memory_error[E]
             )
-        _ = cap.dispatcher.value().dispatch_request(ws_req)
-        var session = MerWebSocketSession[WS_CONNECTING].begin(conn)
-        return WsHandler(ws_req, session^)
+        var ws_eff = WsDispatcher(env)
+        return wrap_request_lifecycle_ensuring[NoneType, E, R](eff_c, ws_eff^)
 
     if kind == ASGI_SCOPE_HTTP:
         var maybe_static = try_dispatch_bound_static_or_i18n[Cfg, E, R](
@@ -472,9 +502,9 @@ def _on_mer_scope[
         )
         if maybe_static:
             return maybe_static.take()
-        var req: MerRequest[R]
+        var req: MerRequest
         try:
-            req = MerRequest[R].from_asgi(
+            req = MerRequest.from_asgi(
                 scope,
                 conn,
                 ctrl,
@@ -482,17 +512,20 @@ def _on_mer_scope[
                 max_render_bytes=cap.max_render_bytes,
                 max_problem_bytes=cap.max_problem_bytes,
             )
+            _ = cap.dispatcher.value().dispatch_request(req)
+            var prev = env.attach_request(req^)
+            _ = prev^
         except mem_err:
             return Effect[NoneType, MerError[E], R].refused(
                 mem_err^, mer_on_memory_error[E]
             )
-        _ = cap.dispatcher.value().dispatch_request(req)
-        var handler_eff = HttpHandler(req)
-        var commit_cap = _CommitCap(conn, req.response.copy())
-        _ = req^
-        return handler_eff^.flat_map_once_with_storage[
+        var handler_eff = HttpHandler(env)
+        var committed = handler_eff^.flat_map_once_with_storage[
             _CommitCap, NoneType, _commit_mer_response[E, R, MaxHeaders]
-        ](eff_c, commit_cap^)
+        ](eff_c, _CommitCap(conn))
+        return wrap_request_lifecycle_ensuring[NoneType, E, R](
+            eff_c, committed^
+        )
 
     return Effect[NoneType, MerError[E], R].from_result_once_with_storage(
         eff_c,
@@ -505,10 +538,10 @@ def _on_mer_scope[
 def build_mer_asgi_effect[
     Cfg: MerConfigSpec,
     E: Movable & Deinitable,
-    R: HasAsgiRequest & HasAsgiPayloadMemory & Deinitable,
-    HttpHandler: MerHandler[E, R],
+    R: HasMerRequest & HasAsgiRequest & HasAsgiPayloadMemory & Deinitable,
+    HttpHandler: MerEnvHandler[E, R],
     MaxHeaders: Int,
-    WsHandler: MerWsHandler[E, R] = _default_deny_ws_handler[E, R],
+    WsDispatcher: MerWsEnvDispatcher[E, R] = _default_deny_ws_dispatcher[E, R],
     OnStartup: def(mut R) thin -> None = _noop_lifespan_hook[R],
     OnShutdown: def(mut R) thin -> None = _noop_lifespan_hook[R],
 ](
@@ -517,12 +550,7 @@ def build_mer_asgi_effect[
     max_problem_bytes: Int = 0,
     var mounted_table: Optional[AsgiRouteTable] = None,
 ) -> Effect[NoneType, MerError[E], R]:
-    """Build the single reusable `Effect[NoneType, MerError[E], R]` ASGI 3.0 application.
-
-    Handles `lifespan`, `http` (projecting Axum route matches, running `HttpHandler`,
-    merging `req.response`, and committing through linear `HttpResponseHandle`), and
-    `websocket` scopes with zero ambient globals.
-    """
+    """Build the single reusable `Effect[NoneType, MerError[E], R]` ASGI 3.0 application."""
     validate_committed_config[Cfg.ActionsType, Cfg.ExtensionsMask]()
     comptime assert MaxHeaders > 0, "MaxHeaders must be > 0"
     var url_disp: MerUrlDispatcher
@@ -557,7 +585,7 @@ def build_mer_asgi_effect[
                 R,
                 HttpHandler,
                 MaxHeaders,
-                WsHandler,
+                WsDispatcher,
                 OnStartup,
                 OnShutdown,
             ],
@@ -577,8 +605,7 @@ struct MerApp[
     Cfg: MerConfigSpec,
     E: Movable & Deinitable = NoneType,
 ](Movable, UnsafeAuditedCapture):
-    """Compiled Pyramid application over a compile-time-verified `CommittedMerConfig`.
-    """
+    """Compiled Pyramid application over a compile-time-verified `CommittedConfigurator`."""
 
     comptime Env = MerEnv[
         Self.Cfg.ExtensionsMask,
@@ -614,19 +641,20 @@ struct MerApp[
         return Self.Introspector()
 
     def build_server[
-        R: HasCancellation
+        R: HasMerRequest
+        & HasCancellation
         & HasTokioRuntime
         & HasAsgiHostMemory
         & HasAsgiPayloadMemory
         & HasAsgiRequest
         & HasAsgiRequestBinding
         & Deinitable,
-        HttpHandler: MerHandler[Self.E, R],
+        HttpHandler: MerEnvHandler[Self.E, R],
         MaxHeaders: Int,
         MaxProblemBytes: Int,
-        WsHandler: MerWsHandler[Self.E, R] = _default_deny_ws_handler[
+        WsDispatcher: MerWsEnvDispatcher[
             Self.E, R
-        ],
+        ] = _default_deny_ws_dispatcher[Self.E, R],
         OnStartup: def(mut R) thin -> None = _noop_lifespan_hook[R],
         OnShutdown: def(mut R) thin -> None = _noop_lifespan_hook[R],
     ](
@@ -641,15 +669,14 @@ struct MerApp[
         max_problem_bytes: Int = 0,
         var mounted_table: Optional[AsgiRouteTable] = None,
     ) -> AsgiServer[MerError[Self.E], R]:
-        """Construct the inert `AsgiServer[MerError[E], R]` bound to `HttpHandler`.
-        """
+        """Construct the inert `AsgiServer[MerError[E], R]` bound to `HttpHandler`."""
         var app_eff = build_mer_asgi_effect[
             Self.Cfg,
             Self.E,
             R,
             HttpHandler,
             MaxHeaders,
-            WsHandler,
+            WsDispatcher,
             OnStartup,
             OnShutdown,
         ](
@@ -671,18 +698,19 @@ struct MerApp[
         )
 
     def build_server_with_policy[
-        R: HasCancellation
+        R: HasMerRequest
+        & HasCancellation
         & HasTokioRuntime
         & HasAsgiHostMemory
         & HasAsgiPayloadMemory
         & HasAsgiRequest
         & HasAsgiRequestBinding
         & Deinitable,
-        HttpHandler: MerHandler[Self.E, R],
+        HttpHandler: MerEnvHandler[Self.E, R],
         MaxHeaders: Int,
-        WsHandler: MerWsHandler[Self.E, R] = _default_deny_ws_handler[
+        WsDispatcher: MerWsEnvDispatcher[
             Self.E, R
-        ],
+        ] = _default_deny_ws_dispatcher[Self.E, R],
         OnStartup: def(mut R) thin -> None = _noop_lifespan_hook[R],
         OnShutdown: def(mut R) thin -> None = _noop_lifespan_hook[R],
     ](
@@ -704,7 +732,7 @@ struct MerApp[
             R,
             HttpHandler,
             MaxHeaders,
-            WsHandler,
+            WsDispatcher,
             OnStartup,
             OnShutdown,
         ](
@@ -724,21 +752,22 @@ struct MerApp[
         )
 
     def build_server_with_policy_and_fast_sync[
-        R: HasCancellation
+        R: HasMerRequest
+        & HasCancellation
         & HasTokioRuntime
         & HasAsgiHostMemory
         & HasAsgiPayloadMemory
         & HasAsgiRequest
         & HasAsgiRequestBinding
         & Deinitable,
-        HttpHandler: MerHandler[Self.E, R],
+        HttpHandler: MerEnvHandler[Self.E, R],
         MaxHeaders: Int,
         FastSync: def(
             AsgiScope, R.SharedServices, mut CAsgiQuickReply
         ) thin -> Int32,
-        WsHandler: MerWsHandler[Self.E, R] = _default_deny_ws_handler[
+        WsDispatcher: MerWsEnvDispatcher[
             Self.E, R
-        ],
+        ] = _default_deny_ws_dispatcher[Self.E, R],
         OnStartup: def(mut R) thin -> None = _noop_lifespan_hook[R],
         OnShutdown: def(mut R) thin -> None = _noop_lifespan_hook[R],
     ](
@@ -750,10 +779,9 @@ struct MerApp[
         max_render_bytes: Int = 0,
         max_problem_bytes: Int = 0,
     ) -> AsgiServer[MerError[Self.E], R]:
-        """Construct an inert `AsgiServer` wired to a comptime Tier-1 `FastSync` handler.
-        """
+        """Construct an inert `AsgiServer` wired to a comptime Tier-1 `FastSync` handler."""
         var server = self.build_server_with_policy[
-            R, HttpHandler, MaxHeaders, WsHandler, OnStartup, OnShutdown
+            R, HttpHandler, MaxHeaders, WsDispatcher, OnStartup, OnShutdown
         ](
             options,
             policy,
@@ -765,7 +793,8 @@ struct MerApp[
         return server^.with_fast_sync[FastSync]()
 
     def build_auto_server[
-        R: HasCancellation
+        R: HasMerRequest
+        & HasCancellation
         & HasTokioRuntime
         & HasAsgiHostMemory
         & HasAsgiPayloadMemory
@@ -805,7 +834,8 @@ struct MerApp[
         ](options, construction, extensions^, on_exit)
 
     def build_auto_server_runtime[
-        R: HasCancellation
+        R: HasMerRequest
+        & HasCancellation
         & HasTokioRuntime
         & HasAsgiHostMemory
         & HasAsgiPayloadMemory
@@ -844,7 +874,7 @@ struct MerApp[
         )
 
     def serve_minimal[
-        HttpHandler: MerHandler[Self.E, MerEnv[MER_EXT_NONE]],
+        HttpHandler: MerEnvHandler[Self.E, MerEnv[MER_EXT_NONE]],
         MaxHeaders: Int,
         MaxProblemBytes: Int,
         OnStartup: def(
@@ -861,12 +891,7 @@ struct MerApp[
         Self.Cfg.ExtensionsMask == MER_EXT_NONE
         and Self.Cfg.AppStateType == NoneType
     ):
-        """One-call zero-boilerplate runner for minimal `MER_EXT_NONE` Pyramid applications.
-
-        Validates consumer budgets & Rust FFI demand floors, carves only the 5 core
-        segments from ONE `MemoryPlan`, mounts `AsgiRouteTable`, runs `AsgiServer` at
-        0% idle CPU until OS signal, drains cleanly, and asserts `check_mer_zero_leaks == 0`.
-        """
+        """One-call zero-boilerplate runner for minimal `MER_EXT_NONE` Pyramid applications."""
         var asgi_demand: AsgiRustDemand
         try:
             options.validate[MER_EXT_NONE]()
@@ -1006,7 +1031,7 @@ struct MerApp[
             HttpHandler,
             MaxHeaders,
             MaxProblemBytes,
-            _default_deny_ws_handler[Self.E, MerEnv[MER_EXT_NONE]],
+            _default_deny_ws_dispatcher[Self.E, MerEnv[MER_EXT_NONE]],
             OnStartup,
             OnShutdown,
         ](options, eff_c, Optional(exts^), mounted_table=mounted_table^)
@@ -1057,7 +1082,7 @@ def make_asgi_app[
     //,
     E: Movable & Deinitable = NoneType,
 ](cfg: Cfg) raises MerError[E] -> MerApp[Cfg, E]:
-    """Create a compiled Pyramid `MerApp` from a committed `MerConfig` (`config.make_asgi_app()`).
+    """Create a compiled Pyramid `MerApp` from a committed `Configurator` (`config.make_asgi_app()`).
     """
     _ = cfg
     return MerApp[Cfg, E]()

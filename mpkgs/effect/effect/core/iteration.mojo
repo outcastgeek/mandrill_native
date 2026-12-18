@@ -39,7 +39,7 @@ struct _Iteration[
     var _cursor: Optional[
         _GraphState[Self.State, Self.ErrorType, Self.Environment]
     ]
-    var _environment: Pointer[Self.Environment, MutUntrackedOrigin]
+    var _environment: Pointer[Self.Environment, MutUnsafeUntrackedOrigin]
     var _root: Int
     var _failure: Optional[Self.E]
     var _done: Bool
@@ -57,7 +57,7 @@ struct _Iteration[
     def __init__(
         out self,
         *,
-        unsafe_environment: Pointer[Self.Environment, MutUntrackedOrigin],
+        unsafe_environment: Pointer[Self.Environment, MutUnsafeUntrackedOrigin],
     ):
         """Unsafe: parent R must remain stable through cursor retirement."""
         self._active = None
@@ -78,7 +78,7 @@ struct _Iteration[
         mut environment: Self.Environment,
     ) -> Self:
         var operation = Self(
-            unsafe_environment=Pointer[Self.Environment, MutUntrackedOrigin](
+            unsafe_environment=Pointer[Self.Environment, MutUnsafeUntrackedOrigin](
                 unsafe_from_address=Int(Pointer(to=environment))
             )
         )

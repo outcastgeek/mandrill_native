@@ -15,7 +15,7 @@ Provides the `RoutePredicate` trait plus standard Pyramid route predicates:
 from std.collections import Array
 from std.collections.string import StringSpan
 from std.sys import align_of, size_of
-from effect import HasMemory, RegionAllocation
+from effect import RegionAllocation
 from effect.core.capture import UnsafeAuditedCapture
 from asgi import (
     CAsgiHeaderPair,
@@ -63,10 +63,8 @@ def _bytes_starts_with(
     return True
 
 
-def _request_header_matches[
-    R: HasMemory & Deinitable
-](
-    req: MerRequest[R],
+def _request_header_matches(
+    req: MerRequest,
     name: String,
     expected_value: String,
     check_value: Bool,
@@ -106,9 +104,7 @@ trait RoutePredicate(Copyable, Movable):
     """Pyramid-style route predicate evaluated against `(req, info)` with deterministic `phash_key`.
     """
 
-    def matches[
-        R: HasMemory & Deinitable
-    ](self, req: MerRequest[R], info: MerRouteMatchResult) -> Bool:
+    def matches(self, req: MerRequest, info: MerRouteMatchResult) -> Bool:
         ...
 
     def phash_key(self) -> String:
@@ -133,9 +129,7 @@ struct AlwaysTrueRoutePredicate(
     def __init__(out self):
         pass
 
-    def matches[
-        R: HasMemory & Deinitable
-    ](self, req: MerRequest[R], info: MerRouteMatchResult) -> Bool:
+    def matches(self, req: MerRequest, info: MerRouteMatchResult) -> Bool:
         return True
 
     def phash_key(self) -> String:
@@ -160,9 +154,7 @@ struct RequestMethodRoutePredicate(
         self.mask = mask
         self.allow_head_for_get = allow_head_for_get
 
-    def matches[
-        R: HasMemory & Deinitable
-    ](self, req: MerRequest[R], info: MerRouteMatchResult) -> Bool:
+    def matches(self, req: MerRequest, info: MerRouteMatchResult) -> Bool:
         var req_bit = method_to_bit(req.method())
         if req_bit == UInt32(0):
             return False
@@ -197,9 +189,7 @@ struct HeaderRoutePredicate(
         self.name = copy.name.copy()
         self.expected_value = copy.expected_value.copy()
 
-    def matches[
-        R: HasMemory & Deinitable
-    ](self, req: MerRequest[R], info: MerRouteMatchResult) -> Bool:
+    def matches(self, req: MerRequest, info: MerRouteMatchResult) -> Bool:
         return _request_header_matches(
             req,
             self.name,
@@ -238,9 +228,7 @@ struct AcceptRoutePredicate(
         self.media_type = copy.media_type.copy()
         self.language = copy.language.copy()
 
-    def matches[
-        R: HasMemory & Deinitable
-    ](self, req: MerRequest[R], info: MerRouteMatchResult) -> Bool:
+    def matches(self, req: MerRequest, info: MerRouteMatchResult) -> Bool:
         if self.media_type.byte_length() == 0:
             return False
         var offer = CAsgiMediaOffer(
@@ -352,9 +340,7 @@ struct PathInfoPrefixPredicate(
     def __init__(out self, *, copy: Self):
         self.prefix = copy.prefix.copy()
 
-    def matches[
-        R: HasMemory & Deinitable
-    ](self, req: MerRequest[R], info: MerRouteMatchResult) -> Bool:
+    def matches(self, req: MerRequest, info: MerRouteMatchResult) -> Bool:
         var path = req.path()
         return _bytes_starts_with(path.as_bytes(), self.prefix.as_bytes())
 
@@ -387,9 +373,7 @@ struct QueryParamRoutePredicate(
         self.key = copy.key.copy()
         self.expected_value = copy.expected_value.copy()
 
-    def matches[
-        R: HasMemory & Deinitable
-    ](self, req: MerRequest[R], info: MerRouteMatchResult) -> Bool:
+    def matches(self, req: MerRequest, info: MerRouteMatchResult) -> Bool:
         var qs = req.query_string()
         if qs.byte_length() == 0:
             return False
@@ -437,9 +421,7 @@ struct XhrRoutePredicate(
     def __init__(out self, expected: Bool = True):
         self.expected = expected
 
-    def matches[
-        R: HasMemory & Deinitable
-    ](self, req: MerRequest[R], info: MerRouteMatchResult) -> Bool:
+    def matches(self, req: MerRequest, info: MerRouteMatchResult) -> Bool:
         var is_xhr = False
         if case .some(val) = req.header("x-requested-with"):
             is_xhr = val == "XMLHttpRequest"
@@ -470,9 +452,7 @@ struct CustomHeaderExistsPredicate(
     def __init__(out self, *, copy: Self):
         self.name = copy.name.copy()
 
-    def matches[
-        R: HasMemory & Deinitable
-    ](self, req: MerRequest[R], info: MerRouteMatchResult) -> Bool:
+    def matches(self, req: MerRequest, info: MerRouteMatchResult) -> Bool:
         return _request_header_matches(req, self.name, String(""), False)
 
     def phash_key(self) -> String:
@@ -500,9 +480,7 @@ struct NotRoutePredicate[P: RoutePredicate & Deinitable](
     def __init__(out self, *, copy: Self):
         self.inner = copy.inner.copy()
 
-    def matches[
-        R: HasMemory & Deinitable
-    ](self, req: MerRequest[R], info: MerRouteMatchResult) -> Bool:
+    def matches(self, req: MerRequest, info: MerRouteMatchResult) -> Bool:
         return not self.inner.matches(req, info)
 
     def phash_key(self) -> String:
@@ -526,9 +504,7 @@ struct AndRoutePredicate[
         self.left = copy.left.copy()
         self.right = copy.right.copy()
 
-    def matches[
-        R: HasMemory & Deinitable
-    ](self, req: MerRequest[R], info: MerRouteMatchResult) -> Bool:
+    def matches(self, req: MerRequest, info: MerRouteMatchResult) -> Bool:
         return self.left.matches(req, info) and self.right.matches(req, info)
 
     def phash_key(self) -> String:

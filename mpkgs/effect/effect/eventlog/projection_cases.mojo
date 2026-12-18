@@ -118,7 +118,7 @@ struct _Registered[S: Movable & Deinitable, F: Movable & Deinitable](
     var accepted: ProjectionAccepted
     var owner: SharedErasedLease
     var invoke: def(
-        Pointer[UInt8, MutUntrackedOrigin], Self.S, JournalEntry
+        Pointer[UInt8, MutUnsafeUntrackedOrigin], Self.S, JournalEntry
     ) thin -> Outcome[Self.S, ProjectionCaseError[Self.F]]
 
     @staticmethod
@@ -233,7 +233,7 @@ struct ProjectionCases[S: Movable & Deinitable, F: Movable & Deinitable](
         D: Movable & Deinitable,
         G: def(Self.S, var P, var Outcome[A, D]) -> Outcome[Self.S, Self.F],
     ](
-        pointer: Pointer[UInt8, MutUntrackedOrigin],
+        pointer: Pointer[UInt8, MutUnsafeUntrackedOrigin],
         state: Self.S,
         entry: JournalEntry,
     ) -> Outcome[Self.S, ProjectionCaseError[Self.F]]:

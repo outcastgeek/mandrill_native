@@ -48,7 +48,7 @@ def _invoke[
         K, B
     ],
 ](
-    pointer: Pointer[UInt8, MutUntrackedOrigin],
+    pointer: Pointer[UInt8, MutUnsafeUntrackedOrigin],
     var snapshot: WorkflowSnapshot[K, B],
 ) raises WorkflowError -> WorkflowSnapshot[K, B]:
     # The only constructor installs this thunk together with the exact F owner.
@@ -63,7 +63,7 @@ struct WorkflowMigration[K: WorkflowStoredValue, B: WorkflowStoredValue](
     var target: WorkflowRegistration[Self.K, Self.B]
     var _owner: SharedErasedLease
     var _invoke: def(
-        Pointer[UInt8, MutUntrackedOrigin], var WorkflowSnapshot[Self.K, Self.B]
+        Pointer[UInt8, MutUnsafeUntrackedOrigin], var WorkflowSnapshot[Self.K, Self.B]
     ) thin raises WorkflowError -> WorkflowSnapshot[Self.K, Self.B]
 
     @staticmethod

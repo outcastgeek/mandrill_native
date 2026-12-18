@@ -96,10 +96,6 @@ comptime _RFC9113_HEADER_TABLE_AND_PAGE_BYTES: Int = 4096
 # allocation granularity and safe POSIX `PTHREAD_STACK_MIN` multiple for OTel worker threads).
 comptime _OS_WORKER_STACK_GRANULARITY_BYTES: Int = 64 * 1024
 
-# Exact direct prepared-statement parameter arity handled without dynamic `effect_using!`
-# frame overhead (`mpkgs/effect_sql/rust/src/client.rs::MAX_DIRECT_PREPARED_PARAMS`).
-comptime _SQL_MAX_DIRECT_PREPARED_PARAMS: UInt32 = UInt32(2)
-
 # Exact SI base time unit (1 second = 1000 milliseconds) used as compact loopback
 # Prometheus host drain timeout.
 comptime _SI_ONE_SECOND_MS: UInt32 = UInt32(1_000)
@@ -844,7 +840,7 @@ struct OtelLimits(Copyable, Movable, UnsafeAuditedCapture):
 
 
 struct SqlLimits(Copyable, Movable, UnsafeAuditedCapture):
-    """Domain-level SQL database path and pool limits mapping cleanly to `effect_sql.SqlCapacities`.
+    """Domain-level Turso SQL database path, MVCC mode, and pool limits mapping cleanly to `effect_sql.SqlCapacities`.
     """
 
     var db_path: String
@@ -853,6 +849,9 @@ struct SqlLimits(Copyable, Movable, UnsafeAuditedCapture):
     var max_rows_per_query: Int
     var max_row_bytes: Int
     var max_prepared_statements: Int
+    var max_columns_per_row: Int
+    var max_params_per_statement: Int
+    var mvcc: Bool
     var raw_capacities: Optional[SqlCapacities]
 
     @staticmethod
@@ -868,6 +867,9 @@ struct SqlLimits(Copyable, Movable, UnsafeAuditedCapture):
         max_rows_per_query: Int = 0,
         max_row_bytes: Int = 0,
         max_prepared_statements: Int = 0,
+        max_columns_per_row: Int = 1,
+        max_params_per_statement: Int = 1,
+        mvcc: Bool = False,
         raw_capacities: Optional[SqlCapacities] = None,
     ):
         self.db_path = db_path.copy()
@@ -876,6 +878,9 @@ struct SqlLimits(Copyable, Movable, UnsafeAuditedCapture):
         self.max_rows_per_query = max_rows_per_query
         self.max_row_bytes = max_row_bytes
         self.max_prepared_statements = max_prepared_statements
+        self.max_columns_per_row = max_columns_per_row
+        self.max_params_per_statement = max_params_per_statement
+        self.mvcc = mvcc
         var cap_copy: Optional[SqlCapacities] = None
         if case .some(ref raw) = raw_capacities:
             cap_copy = raw.copy()
@@ -888,13 +893,20 @@ struct SqlLimits(Copyable, Movable, UnsafeAuditedCapture):
         self.max_rows_per_query = copy.max_rows_per_query
         self.max_row_bytes = copy.max_row_bytes
         self.max_prepared_statements = copy.max_prepared_statements
+        self.max_columns_per_row = copy.max_columns_per_row
+        self.max_params_per_statement = copy.max_params_per_statement
+        self.mvcc = copy.mvcc
         var cap_copy: Optional[SqlCapacities] = None
         if case .some(ref raw) = copy.raw_capacities:
             cap_copy = raw.copy()
         self.raw_capacities = cap_copy^
 
     @staticmethod
-    def advanced(db_path: String, capacities: SqlCapacities) -> Self:
+    def advanced(
+        db_path: String,
+        capacities: SqlCapacities,
+        mvcc: Bool = False,
+    ) -> Self:
         """Supply an explicit low-level `effect_sql.SqlCapacities` directly."""
         return Self(
             db_path=db_path,
@@ -903,6 +915,9 @@ struct SqlLimits(Copyable, Movable, UnsafeAuditedCapture):
             max_rows_per_query=Int(capacities.rows_per_lane),
             max_row_bytes=Int(capacities.bytes_per_row),
             max_prepared_statements=Int(capacities.prepared_statements),
+            max_columns_per_row=Int(capacities.max_columns_per_row),
+            max_params_per_statement=Int(capacities.statement_bindings),
+            mvcc=mvcc,
             raw_capacities=Optional(capacities),
         )
 
@@ -956,6 +971,20 @@ struct SqlLimits(Copyable, Movable, UnsafeAuditedCapture):
             ),
             StaticString("MerSqlSeg"),
         )
+        var max_cols = _check_positive_u32(
+            self.max_columns_per_row,
+            StaticString(
+                "SqlLimits max_columns_per_row must be in 1..=UInt32.max"
+            ),
+            StaticString("MerSqlSeg"),
+        )
+        var max_params = _check_positive_u32(
+            self.max_params_per_statement,
+            StaticString(
+                "SqlLimits max_params_per_statement must be in 1..=UInt32.max"
+            ),
+            StaticString("MerSqlSeg"),
+        )
         if self.max_sessions > _MAX_U32_INT - self.max_prepared_statements:
             raise MerBudgetError.invalid_layout(
                 StaticString(
@@ -973,13 +1002,13 @@ struct SqlLimits(Copyable, Movable, UnsafeAuditedCapture):
             frames_per_session=UInt32(1),
             row_lanes=sess,
             rows_per_lane=rows,
-            max_columns_per_row=UInt32(1),
+            max_columns_per_row=max_cols,
             bytes_per_row=row_bytes,
             column_name_bytes=row_bytes,
             column_type_bytes=row_bytes,
             prepared_statements=stmts,
             statement_sql_bytes=row_bytes,
-            statement_bindings=_SQL_MAX_DIRECT_PREPARED_PARAMS,
+            statement_bindings=max_params,
             statement_binding_bytes=row_bytes,
             prepared_batches=conns,
             statements_per_batch=stmts,

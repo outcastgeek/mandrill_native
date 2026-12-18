@@ -1,6 +1,6 @@
 """Address-bound unary RPC client over the existing authoritative cluster store."""
 from std.atomic import Atomic
-from std.builtin.rebind import rebind, rebind_var
+from std.builtin.rebind import rebind
 from .typed import ClusterAddress
 from .identity import ClusterRequestId, ClusterObserverId
 from .types import (

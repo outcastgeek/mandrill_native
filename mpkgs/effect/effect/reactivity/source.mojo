@@ -41,11 +41,11 @@ struct EffectStreamSource[
     comptime Environment = Self.R
     var _read: SharedErasedLease
     var _changes: SharedErasedLease
-    var _read_callback: def(Pointer[UInt8, MutUntrackedOrigin]) thin -> Effect[
+    var _read_callback: def(Pointer[UInt8, MutUnsafeUntrackedOrigin]) thin -> Effect[
         Self.A, Self.ReadE, Self.R
     ]
     var _changes_callback: def(
-        Pointer[UInt8, MutUntrackedOrigin]
+        Pointer[UInt8, MutUnsafeUntrackedOrigin]
     ) thin -> Stream[Self.A, Self.StreamE, Self.R]
 
     @staticmethod
@@ -62,10 +62,10 @@ struct EffectStreamSource[
         var unsafe_read: SharedErasedLease,
         var unsafe_changes: SharedErasedLease,
         unsafe_read_callback: def(
-            Pointer[UInt8, MutUntrackedOrigin]
+            Pointer[UInt8, MutUnsafeUntrackedOrigin]
         ) thin -> Effect[Self.A, Self.ReadE, Self.R],
         unsafe_changes_callback: def(
-            Pointer[UInt8, MutUntrackedOrigin]
+            Pointer[UInt8, MutUnsafeUntrackedOrigin]
         ) thin -> Stream[Self.A, Self.StreamE, Self.R],
     ):
         self._read = unsafe_read^
@@ -97,7 +97,7 @@ struct EffectStreamSource[
     @staticmethod
     def _call_read[
         Read: def() -> Effect[Self.A, Self.ReadE, Self.R]
-    ](pointer: Pointer[UInt8, MutUntrackedOrigin]) -> Effect[
+    ](pointer: Pointer[UInt8, MutUnsafeUntrackedOrigin]) -> Effect[
         Self.A, Self.ReadE, Self.R
     ]:
         return pointer.unsafe_bitcast[Read]()[]()
@@ -105,7 +105,7 @@ struct EffectStreamSource[
     @staticmethod
     def _call_changes[
         Changes: def() -> Stream[Self.A, Self.StreamE, Self.R]
-    ](pointer: Pointer[UInt8, MutUntrackedOrigin]) -> Stream[
+    ](pointer: Pointer[UInt8, MutUnsafeUntrackedOrigin]) -> Stream[
         Self.A, Self.StreamE, Self.R
     ]:
         return pointer.unsafe_bitcast[Changes]()[]()

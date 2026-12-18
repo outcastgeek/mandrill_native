@@ -128,7 +128,7 @@ struct ContextualPreparedBatches[P: PreparedBatchPull](
         Optional[PreparedMemory],
         Optional[PreparedMemory],
         TraceContext,
-        Optional[Pointer[_PreparedStepFrames, MutUntrackedOrigin]],
+        Optional[Pointer[_PreparedStepFrames, MutUnsafeUntrackedOrigin]],
     ]:
         var work = context._work_frames^
         var cleanup = context._cleanup_frames^
@@ -150,7 +150,7 @@ struct ContextualPreparedBatches[P: PreparedBatchPull](
             Optional[PreparedMemory],
             Optional[PreparedMemory],
             TraceContext,
-            Optional[Pointer[_PreparedStepFrames, MutUntrackedOrigin]],
+            Optional[Pointer[_PreparedStepFrames, MutUnsafeUntrackedOrigin]],
         ],
     ):
         var work, cleanup, trace, steps = saved^

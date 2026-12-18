@@ -21,8 +21,9 @@ from ._http_util import (
     url_decode_utf8,
 )
 from .assets import (
-    EmbeddedViteAsset,
     EmbeddedViteAssets,
+    StaticAssetView,
+    ViteAssetMeta,
     ViteAssetPolicy,
 )
 from .i18n import (
@@ -88,8 +89,10 @@ from .errors import (
     WEB_ERR_SQL_FAILED,
     WEB_ERR_UNSUPPORTED_FEATURE,
     WebError,
+    WebErrorKind,
 )
 from .ffi import (
+    BRIDGE_ID_WEB,
     COMPRESS_BR,
     COMPRESS_DEFLATE,
     COMPRESS_GZIP,
@@ -125,16 +128,19 @@ from .ffi import (
     assert_web_c_abi_layouts,
 )
 from .demand import (
+    ComptimeDemand,
     WebAuthAdmissionConfig,
     WebCapacities,
     WebDemand,
     WebMemoryReport,
     WebRegionUsage,
     WebSegmentBudget,
+    comptime_query_web_demand,
     export_web_region_allocator,
     query_web_demand,
 )
 from .security import (
+    CspDirectiveKind,
     ForwardedInfo,
     StaticCorsPolicy,
     StaticCsp,
@@ -235,6 +241,7 @@ from .localization import (
     CultureId,
     CultureParentEdge,
     CultureSet,
+    LocaleFallbackMode,
     LocalePreferences,
     MessageContract,
     PinnedCatalog,

@@ -17,18 +17,19 @@ from effect_server_web import (
     StaticFiniteOutputPolicy,
     WebError,
 )
-from ..config import ActionEmpty, MER_EXT_OUTPUT_CACHE, MerConfig
+from ..config import ActionEmpty, MER_EXT_OUTPUT_CACHE
+from ..configurator import Configurator
 
 
 # ---------------------------------------------------------------------------
-# 1. Compile-Time `MerConfig` Include
+# 1. Compile-Time `Configurator` Include
 # ---------------------------------------------------------------------------
 
-comptime MerOutputCacheInclude = MerConfig[ActionEmpty, MER_EXT_OUTPUT_CACHE]
+comptime MerOutputCacheInclude = Configurator[ActionEmpty, MER_EXT_OUTPUT_CACHE]
 
 
 def mer_output_cache() -> MerOutputCacheInclude:
-    """Return the opt-in `MerConfig` include enabling `MER_EXT_OUTPUT_CACHE`."""
+    """Return the opt-in `Configurator` include enabling `MER_EXT_OUTPUT_CACHE`."""
     return MerOutputCacheInclude()
 
 

@@ -98,7 +98,7 @@ struct _JournalGate[
 ](Movable):
     var state: Pointer[
         _JournalState[Self.streams, Self.entries, Self.tombstones],
-        MutUntrackedOrigin,
+        MutUnsafeUntrackedOrigin,
     ]
     var owner: ImmPointer[
         SharedSlot[_JournalState[Self.streams, Self.entries, Self.tombstones]],

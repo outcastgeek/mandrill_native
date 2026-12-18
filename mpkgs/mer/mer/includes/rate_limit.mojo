@@ -25,7 +25,8 @@ from effect_server_web import (
     WebError,
     enforce_rate,
 )
-from ..config import ActionEmpty, MER_EXT_RATE_LIMIT, MerConfig
+from ..config import ActionEmpty, MER_EXT_RATE_LIMIT
+from ..configurator import Configurator
 from ..http import HttpError
 
 # Authoritative SI unit conversion: 1000 milliseconds per second.
@@ -33,14 +34,14 @@ comptime _MS_PER_SECOND: Int = 1000
 
 
 # ---------------------------------------------------------------------------
-# 1. Compile-Time `MerConfig` Include
+# 1. Compile-Time `Configurator` Include
 # ---------------------------------------------------------------------------
 
-comptime MerRateLimitInclude = MerConfig[ActionEmpty, MER_EXT_RATE_LIMIT]
+comptime MerRateLimitInclude = Configurator[ActionEmpty, MER_EXT_RATE_LIMIT]
 
 
 def mer_rate_limit() -> MerRateLimitInclude:
-    """Return the opt-in `MerConfig` include enabling `MER_EXT_RATE_LIMIT`."""
+    """Return the opt-in `Configurator` include enabling `MER_EXT_RATE_LIMIT`."""
     return MerRateLimitInclude()
 
 

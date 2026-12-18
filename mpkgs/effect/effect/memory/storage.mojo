@@ -84,7 +84,7 @@ comptime CACHE_LINE_ALIGNMENT: Int = 64
 comptime _PROGRAM_ALLOCATION = -3
 # Exclusive resize custody; competing raw operations must refuse.
 comptime _PROGRAM_RESIZING = -4
-comptime _BytePointer = Pointer[UInt8, MutUntrackedOrigin]
+comptime _BytePointer = Pointer[UInt8, MutUnsafeUntrackedOrigin]
 comptime _StaticBackingOrigin = ImmStaticOrigin.unsafe_mut_cast[True]()
 comptime _Drop = def(_BytePointer) thin -> None
 
@@ -217,11 +217,10 @@ struct _Record:
     var drop: _Drop
 
 
-comptime _HeaderPointer = Pointer[_Header, MutUntrackedOrigin]
-comptime _RecordPointer = Pointer[_Record, MutUntrackedOrigin]
+comptime _HeaderPointer = Pointer[_Header, MutUnsafeUntrackedOrigin]
+comptime _RecordPointer = Pointer[_Record, MutUnsafeUntrackedOrigin]
 
 
-@inline(.always)
 def _power_of_two_shift(value: Int) -> UInt8:
     if value <= 0 or (value & (value - 1)) != 0:
         return UInt8(0)
@@ -233,7 +232,6 @@ def _power_of_two_shift(value: Int) -> UInt8:
     return shift
 
 
-@inline(.always)
 def _cells_for_size(header: _HeaderPointer, size: Int) -> Int:
     if size == 0:
         return 1
@@ -243,7 +241,6 @@ def _cells_for_size(header: _HeaderPointer, size: Int) -> Int:
     return ((size - 1) // header[].stride) + 1
 
 
-@inline(.always)
 def _record(header: _HeaderPointer, index: Int) -> _RecordPointer:
     return _RecordPointer(
         unsafe_from_address=Int(header)
@@ -252,7 +249,6 @@ def _record(header: _HeaderPointer, index: Int) -> _RecordPointer:
     )
 
 
-@inline(.always)
 def _data(header: _HeaderPointer, index: Int) -> _BytePointer:
     return _BytePointer(
         unsafe_from_address=Int(header)
@@ -275,7 +271,6 @@ def _retain(header: _HeaderPointer) raises MemoryError:
     header[].owners += 1
 
 
-@inline(.always)
 def _lock(header: _HeaderPointer) -> Int:
     # Standard-library lock stores its state in this charged header. On the
     # pinned host, its SpinWaiter is a caller-owned word with no heap state.
@@ -299,7 +294,6 @@ struct _Gate:
         self.header = header
         self.token = _lock(header)
 
-    @inline(.always)
     def __init__(
         out self, *, unsafe_locked_header: _HeaderPointer, unsafe_token: Int
     ):
@@ -325,7 +319,6 @@ struct _Gate:
         _unlock(self.header, self.token)
 
 
-@inline(.always)
 def _return_cells_locked(header: _HeaderPointer, index: Int) -> Int:
     # Caller holds header lock and has unique custody of this cell span.
     var record = _record(header, index)
@@ -354,7 +347,6 @@ def _return_cells_locked(header: _HeaderPointer, index: Int) -> Int:
     return 0
 
 
-@inline(.always)
 def _rollback_slot_locked(header: _HeaderPointer, index: Int):
     # Internal: undo a single-cell uninitialized reservation under header lock.
     var record = _record(header, index)
@@ -448,7 +440,6 @@ def _retire_header_after_zero(
             return
 
 
-@inline(.always)
 def _release_locked(header: _HeaderPointer, key: Int):
     header[].owners -= 1
     var release = header[].owners == 0
@@ -483,7 +474,6 @@ def _return_cells(header: _HeaderPointer, index: Int):
         _notify_returns_with_count(header, listener_count)
 
 
-@inline(.always)
 def _finish_return_locked(header: _HeaderPointer, key: Int, index: Int):
     var listener_count = _return_cells_locked(header, index)
     if listener_count == 0:
@@ -555,7 +545,7 @@ def _retire_idle_pool_values(header: _HeaderPointer):
 def _destroy[T: Movable & Deinitable](pointer: _BytePointer):
     # Only installed by Reservation[T].initialize after constructing exactly T.
     # Retire in place so pinned records keep their initialized address.
-    Pointer[T, MutUntrackedOrigin](
+    Pointer[T, MutUnsafeUntrackedOrigin](
         unsafe_from_address=Int(pointer)
     ).unsafe_deinit_pointee()
 
@@ -772,7 +762,6 @@ struct PreparedMemory(Movable, UnsafeAuditedCapture):
             raise MemoryError(MemoryError.Busy)
         return self._reserve_index_with_gate(size, alignment, gate.take())
 
-    @inline(.always)
     def reserve[
         T: Movable & Deinitable
     ](self) raises MemoryError -> Reservation[T]:
@@ -781,7 +770,6 @@ struct PreparedMemory(Movable, UnsafeAuditedCapture):
             unsafe_header=self._unsafe_header, unsafe_index=index
         )
 
-    @inline(.always)
     def _try_reserve_nonblocking[
         T: Movable & Deinitable
     ](self) raises MemoryError -> Reservation[T]:
@@ -798,7 +786,6 @@ struct PreparedMemory(Movable, UnsafeAuditedCapture):
     ](self) raises MemoryError -> Int:
         return self._reserve_slot_locked_raw(size_of[T](), align_of[T]())
 
-    @inline(.always)
     def _reserve_with_gate[
         T: Movable & Deinitable
     ](self, var gate: _Gate) raises MemoryError -> Reservation[T]:
@@ -827,7 +814,7 @@ struct PreparedMemory(Movable, UnsafeAuditedCapture):
             _ = value^
             raise error^
         var record = _record(header, index)
-        Pointer[T, MutUntrackedOrigin](
+        Pointer[T, MutUnsafeUntrackedOrigin](
             unsafe_from_address=Int(_data(header, index))
         ).unsafe_write(value^)
         record[].drop = _destroy[T]
@@ -858,7 +845,7 @@ struct PreparedMemory(Movable, UnsafeAuditedCapture):
             _unlock(header, key)
             raise error^
         var record = _record(header, index)
-        Pointer[T, MutUntrackedOrigin](
+        Pointer[T, MutUnsafeUntrackedOrigin](
             unsafe_from_address=Int(_data(header, index))
         ).unsafe_write(make(PreparedMemory(unsafe_header=header)))
         record[].drop = _destroy[T]
@@ -892,7 +879,7 @@ struct PreparedMemory(Movable, UnsafeAuditedCapture):
             _ = value^
             raise error^
         var record = _record(header, index)
-        Pointer[T, MutUntrackedOrigin](
+        Pointer[T, MutUnsafeUntrackedOrigin](
             unsafe_from_address=Int(_data(header, index))
         ).unsafe_write(value^)
         record[].drop = _destroy[T]
@@ -952,7 +939,7 @@ struct PreparedMemory(Movable, UnsafeAuditedCapture):
             _ = shared_b_value^
             raise error^
         var rec_b = _record(header, idx_b)
-        Pointer[B, MutUntrackedOrigin](
+        Pointer[B, MutUnsafeUntrackedOrigin](
             unsafe_from_address=Int(_data(header, idx_b))
         ).unsafe_write(shared_b_value^)
         rec_b[].drop = _destroy[B]
@@ -1025,7 +1012,7 @@ struct PreparedMemory(Movable, UnsafeAuditedCapture):
             _ = shared_b_value^
             raise error^
         var rec_b = _record(header, idx_b)
-        Pointer[B, MutUntrackedOrigin](
+        Pointer[B, MutUnsafeUntrackedOrigin](
             unsafe_from_address=Int(_data(header, idx_b))
         ).unsafe_write(shared_b_value^)
         rec_b[].drop = _destroy[B]
@@ -1481,7 +1468,7 @@ struct Reservation[T: Movable & Deinitable](Movable, UnsafeAuditedCapture):
         _ = self._unsafe_index
         return SlotLease[Self.T](unsafe_header=header, unsafe_index=index)
 
-    def _unsafe_external_pointer(self) -> Pointer[Self.T, MutUntrackedOrigin]:
+    def _unsafe_external_pointer(self) -> Pointer[Self.T, MutUnsafeUntrackedOrigin]:
         """Unsafe: borrow uninitialized storage only for an external T producer.
 
         The caller retains this reservation through completion, permits no read
@@ -1492,7 +1479,6 @@ struct Reservation[T: Movable & Deinitable](Movable, UnsafeAuditedCapture):
             Self.T
         ]()
 
-    @inline(.always)
     def _unsafe_finish_external_write(deinit self) -> SlotLease[Self.T]:
         """Unsafe: commit the exact T already written by the paired producer.
 
@@ -1511,11 +1497,10 @@ struct Reservation[T: Movable & Deinitable](Movable, UnsafeAuditedCapture):
         _ = self._unsafe_index
         return SlotLease[Self.T](unsafe_header=header, unsafe_index=index)
 
-    @inline(.always)
     def initialize(deinit self, var value: Self.T) -> SlotLease[Self.T]:
         var header = self._unsafe_header
         var index = self._unsafe_index
-        Pointer[Self.T, MutUntrackedOrigin](
+        Pointer[Self.T, MutUnsafeUntrackedOrigin](
             unsafe_from_address=Int(_data(header, index))
         ).unsafe_write(value^)
         _record(header, index)[].drop = _destroy[Self.T]
@@ -1539,7 +1524,6 @@ struct SlotLease[T: Movable & Deinitable](Movable, UnsafeAuditedCapture):
         """Recursively validate the retained payload before stored erasure."""
         require_owned_capture[Self.T]()
 
-    @inline(.always)
     def __init__(out self, *, unsafe_header: _HeaderPointer, unsafe_index: Int):
         """Unsafe: transfer exactly one live admitted owner at this valid index.
 
@@ -1556,7 +1540,6 @@ struct SlotLease[T: Movable & Deinitable](Movable, UnsafeAuditedCapture):
         else:
             _return(self._unsafe_header, self._unsafe_index)
 
-    @inline(.always)
     def value(ref self) -> ref[self] Self.T:
         return Pointer[Self.T, origin_of(self)](
             unsafe_from_address=Int(
@@ -1609,7 +1592,6 @@ struct SlotLease[T: Movable & Deinitable](Movable, UnsafeAuditedCapture):
         require_owned_capture[Self.T]()
         return self^._unsafe_erase()
 
-    @inline(.always)
     def _unsafe_erase(deinit self) -> ErasedLease:
         """Unsafe: caller proves payload origins remain valid through retirement.
 
@@ -1650,7 +1632,6 @@ struct SharedSlot[T: Movable & Deinitable](Movable, UnsafeAuditedCapture):
         else:
             _return(self._unsafe_header, self._unsafe_index)
 
-    @inline(.always)
     def value(self) -> ref[self] Self.T:
         return Pointer[Self.T, origin_of(self)](
             unsafe_from_address=Int(
@@ -1742,7 +1723,7 @@ struct SharedSlot[T: Movable & Deinitable](Movable, UnsafeAuditedCapture):
         _ = gate^
         _ = self._unsafe_header
         _ = self._unsafe_index
-        var value = Pointer[Self.T, MutUntrackedOrigin](
+        var value = Pointer[Self.T, MutUnsafeUntrackedOrigin](
             unsafe_from_address=Int(_data(header, index))
         ).unsafe_take_pointee()
         _finish_return(header, index)
@@ -1800,7 +1781,7 @@ struct SharedSlot[T: Movable & Deinitable](Movable, UnsafeAuditedCapture):
         var drop_fn = record[].drop
         _unlock(header, key)
         if extract:
-            var value = Pointer[Self.T, MutUntrackedOrigin](
+            var value = Pointer[Self.T, MutUnsafeUntrackedOrigin](
                 unsafe_from_address=Int(_data(header, index))
             ).unsafe_take_pointee()
             _finish_return(header, index)
@@ -1809,10 +1790,9 @@ struct SharedSlot[T: Movable & Deinitable](Movable, UnsafeAuditedCapture):
         _finish_return(header, index)
         return None
 
-    @inline(.always)
-    def _unsafe_mut_pointer(self) -> Pointer[Self.T, MutUntrackedOrigin]:
+    def _unsafe_mut_pointer(self) -> Pointer[Self.T, MutUnsafeUntrackedOrigin]:
         """Internal: caller must synchronize every access across aliases."""
-        return Pointer[Self.T, MutUntrackedOrigin](
+        return Pointer[Self.T, MutUnsafeUntrackedOrigin](
             unsafe_from_address=Int(
                 _data(self._unsafe_header, self._unsafe_index)
             )
@@ -2119,7 +2099,6 @@ struct ErasedLease(Movable, UnsafeAuditedCapture):
         record[].initialized = True
         _ = publish
 
-    @inline(.always)
     def _unsafe_transform[
         T: Movable & Deinitable,
         U: Movable & Deinitable,
@@ -2142,12 +2121,11 @@ struct ErasedLease(Movable, UnsafeAuditedCapture):
         # Keep this owner live until the untracked publication guard releases.
         _ = self._unsafe_header
 
-    @inline(.always)
     def unsafe_take[T: Movable & Deinitable](deinit self) -> T:
         """Internal: T must equal the initialization type; consumes the value.
         """
         _record(self._unsafe_header, self._unsafe_index)[].initialized = False
-        var value = Pointer[T, MutUntrackedOrigin](
+        var value = Pointer[T, MutUnsafeUntrackedOrigin](
             unsafe_from_address=Int(self._unsafe_data())
         ).unsafe_take_pointee()
         _return(self._unsafe_header, self._unsafe_index)
@@ -2211,7 +2189,7 @@ struct SlotPool[T: Movable & Deinitable](Movable, UnsafeAuditedCapture):
         self._unsafe_memory._unsafe_header[].pool_owners = 1
         for index in range(count):
             var value = factory(index)
-            Pointer[Self.T, MutUntrackedOrigin](
+            Pointer[Self.T, MutUnsafeUntrackedOrigin](
                 unsafe_from_address=Int(
                     _data(self._unsafe_memory._unsafe_header, index)
                 )
@@ -2232,7 +2210,7 @@ struct SlotPool[T: Movable & Deinitable](Movable, UnsafeAuditedCapture):
         self._unsafe_memory = unsafe_memory^
         for index in range(header[].capacity):
             var value = factory(index)
-            Pointer[Self.T, MutUntrackedOrigin](
+            Pointer[Self.T, MutUnsafeUntrackedOrigin](
                 unsafe_from_address=Int(_data(header, index))
             ).unsafe_write(value^)
             var record = _record(header, index)
@@ -2575,7 +2553,6 @@ struct BorrowedMemory[origin: MutOrigin](Movable):
         """
         return self._unsafe_memory^
 
-    @inline(.always)
     def reserve[
         T: Movable & Deinitable
     ](self) raises MemoryError -> BorrowedReservation[T, Self.origin]:
@@ -2598,7 +2575,6 @@ struct BorrowedReservation[T: Movable & Deinitable, origin: MutOrigin](Movable):
     var _unsafe_reservation: Reservation[Self.T]
     var _backing: Pointer[UInt8, Self.origin]
 
-    @inline(.always)
     def initialize(
         deinit self, var value: Self.T
     ) -> BorrowedLease[Self.T, Self.origin]:
@@ -2680,7 +2656,6 @@ struct UninitializedSlot(Movable, UnsafeAuditedCapture):
     def fits[T: Movable & Deinitable](self) -> Bool:
         return self._fits_raw(size_of[T](), align_of[T]())
 
-    @inline(.always)
     def into_reservation[
         T: Movable & Deinitable
     ](deinit self) raises MemoryError -> Reservation[T]:
@@ -2886,7 +2861,7 @@ struct MemoryPlan(Movable):
             raise MemoryError(MemoryError.ValueTooLarge, minimum, total_bytes)
         var backing = _allocate_backing(total_bytes, alignment)
         try:
-            var borrowed = BorrowedMemory[MutUntrackedOrigin](
+            var borrowed = BorrowedMemory[MutUnsafeUntrackedOrigin](
                 backing, total_bytes, 0, 0, alignment, owner_limit=owner_limit
             )
             self._root = borrowed^._unsafe_into_memory()
@@ -2935,7 +2910,7 @@ struct MemoryPlan(Movable):
         if total_bytes < minimum:
             raise MemoryError(MemoryError.ValueTooLarge, minimum, total_bytes)
         var lease = backing.allocate_bytes(total_bytes, alignment)
-        var borrowed = BorrowedMemory[MutUntrackedOrigin](
+        var borrowed = BorrowedMemory[MutUnsafeUntrackedOrigin](
             lease._unsafe_lease._unsafe_data(),
             total_bytes,
             0,
@@ -2990,9 +2965,9 @@ struct MemoryPlan(Movable):
         # Retention is checked before modifying root cursor or child bytes.
         _retain(root)
         var pointer = _BytePointer(unsafe_from_address=Int(root) + start)
-        var borrowed: BorrowedMemory[MutUntrackedOrigin]
+        var borrowed: BorrowedMemory[MutUnsafeUntrackedOrigin]
         try:
-            borrowed = BorrowedMemory[MutUntrackedOrigin](
+            borrowed = BorrowedMemory[MutUnsafeUntrackedOrigin](
                 pointer,
                 charge,
                 shape.capacity,

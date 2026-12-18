@@ -42,11 +42,11 @@ from .ffi import (
 @inline(.always)
 def _slice_to_span(
     slice: CAsgiSlice,
-) -> Span[mut=False, UInt8, ImmUntrackedOrigin]:
+) -> Span[mut=False, UInt8, ImmUnsafeUntrackedOrigin]:
     if slice.data == c_size_t(0) or slice.len == c_size_t(0):
-        return Span[mut=False, UInt8, ImmUntrackedOrigin]()
-    return Span[mut=False, UInt8, ImmUntrackedOrigin](
-        unsafe_ptr=Pointer[UInt8, ImmUntrackedOrigin](
+        return Span[mut=False, UInt8, ImmUnsafeUntrackedOrigin]()
+    return Span[mut=False, UInt8, ImmUnsafeUntrackedOrigin](
+        unsafe_ptr=Pointer[UInt8, ImmUnsafeUntrackedOrigin](
             unsafe_from_address=Int(slice.data)
         ),
         length=Int(slice.len),
@@ -63,7 +63,7 @@ def _slice_equals_static(slice: CAsgiSlice, expected: StaticString) -> Bool:
         return True
     if slice.data == c_size_t(0):
         return False
-    var ptr = Pointer[UInt8, ImmUntrackedOrigin](
+    var ptr = Pointer[UInt8, ImmUnsafeUntrackedOrigin](
         unsafe_from_address=Int(slice.data)
     )
     return _bytes_equal_ptr(ptr, raw.unsafe_ptr(), n)
@@ -79,7 +79,7 @@ def _slice_starts_with_static(slice: CAsgiSlice, prefix: StaticString) -> Bool:
         return True
     if slice.data == c_size_t(0):
         return False
-    var ptr = Pointer[UInt8, ImmUntrackedOrigin](
+    var ptr = Pointer[UInt8, ImmUnsafeUntrackedOrigin](
         unsafe_from_address=Int(slice.data)
     )
     return _bytes_equal_ptr(ptr, raw.unsafe_ptr(), n)
@@ -91,8 +91,8 @@ def _slice_to_string(slice: CAsgiSlice) -> String:
     var n = Int(slice.len)
     if n <= 0 or slice.data == c_size_t(0):
         return String("")
-    var span = Span[UInt8, ImmUntrackedOrigin](
-        unsafe_ptr=Pointer[UInt8, ImmUntrackedOrigin](
+    var span = Span[UInt8, ImmUnsafeUntrackedOrigin](
+        unsafe_ptr=Pointer[UInt8, ImmUnsafeUntrackedOrigin](
             unsafe_from_address=Int(slice.data)
         ),
         length=n,
@@ -114,7 +114,7 @@ def _subprotocol_token_bounds(
     var n = Int(slice.len)
     if n <= 0 or slice.data == c_size_t(0):
         return 0
-    var ptr = Pointer[UInt8, ImmUntrackedOrigin](
+    var ptr = Pointer[UInt8, ImmUnsafeUntrackedOrigin](
         unsafe_from_address=Int(slice.data)
     )
     var count = 0
@@ -156,7 +156,7 @@ def _subprotocol_slice_contains(
     var n = Int(slice.len)
     if n < exp_len or slice.data == c_size_t(0):
         return False
-    var ptr = Pointer[UInt8, ImmUntrackedOrigin](
+    var ptr = Pointer[UInt8, ImmUnsafeUntrackedOrigin](
         unsafe_from_address=Int(slice.data)
     )
     var raw_ptr = raw.unsafe_ptr()
@@ -337,10 +337,10 @@ struct AsgiHeaderView(
     def value_equals(self, expected: StaticString) -> Bool:
         return _slice_equals_static(self.value, expected)
 
-    def name_bytes(self) -> Span[mut=False, UInt8, ImmUntrackedOrigin]:
+    def name_bytes(self) -> Span[mut=False, UInt8, ImmUnsafeUntrackedOrigin]:
         return _slice_to_span(self.name)
 
-    def value_bytes(self) -> Span[mut=False, UInt8, ImmUntrackedOrigin]:
+    def value_bytes(self) -> Span[mut=False, UInt8, ImmUnsafeUntrackedOrigin]:
         return _slice_to_span(self.value)
 
     def name_string(self) -> String:
@@ -366,7 +366,7 @@ struct AsgiExtensionView(
     def data_equals(self, expected: StaticString) -> Bool:
         return _slice_equals_static(self.data, expected)
 
-    def data_bytes(self) -> Span[mut=False, UInt8, ImmUntrackedOrigin]:
+    def data_bytes(self) -> Span[mut=False, UInt8, ImmUnsafeUntrackedOrigin]:
         return _slice_to_span(self.data)
 
     def data_string(self) -> String:
@@ -471,28 +471,28 @@ struct AsgiScope(Copyable, ImplicitlyCopyable, Movable, UnsafeAuditedCapture):
     def query_equals(self, expected: StaticString) -> Bool:
         return _slice_equals_static(self._view.query_string, expected)
 
-    def method_bytes(self) -> Span[mut=False, UInt8, ImmUntrackedOrigin]:
+    def method_bytes(self) -> Span[mut=False, UInt8, ImmUnsafeUntrackedOrigin]:
         return _slice_to_span(self._view.method)
 
-    def scheme_bytes(self) -> Span[mut=False, UInt8, ImmUntrackedOrigin]:
+    def scheme_bytes(self) -> Span[mut=False, UInt8, ImmUnsafeUntrackedOrigin]:
         return _slice_to_span(self._view.scheme)
 
-    def path_bytes(self) -> Span[mut=False, UInt8, ImmUntrackedOrigin]:
+    def path_bytes(self) -> Span[mut=False, UInt8, ImmUnsafeUntrackedOrigin]:
         return _slice_to_span(self._view.path)
 
-    def raw_path_bytes(self) -> Span[mut=False, UInt8, ImmUntrackedOrigin]:
+    def raw_path_bytes(self) -> Span[mut=False, UInt8, ImmUnsafeUntrackedOrigin]:
         return _slice_to_span(self._view.raw_path)
 
-    def root_path_bytes(self) -> Span[mut=False, UInt8, ImmUntrackedOrigin]:
+    def root_path_bytes(self) -> Span[mut=False, UInt8, ImmUnsafeUntrackedOrigin]:
         return _slice_to_span(self._view.root_path)
 
-    def query_bytes(self) -> Span[mut=False, UInt8, ImmUntrackedOrigin]:
+    def query_bytes(self) -> Span[mut=False, UInt8, ImmUnsafeUntrackedOrigin]:
         return _slice_to_span(self._view.query_string)
 
-    def client_host_bytes(self) -> Span[mut=False, UInt8, ImmUntrackedOrigin]:
+    def client_host_bytes(self) -> Span[mut=False, UInt8, ImmUnsafeUntrackedOrigin]:
         return _slice_to_span(self._view.client_host)
 
-    def server_host_bytes(self) -> Span[mut=False, UInt8, ImmUntrackedOrigin]:
+    def server_host_bytes(self) -> Span[mut=False, UInt8, ImmUnsafeUntrackedOrigin]:
         return _slice_to_span(self._view.server_host)
 
     def method_string(self) -> String:
@@ -749,11 +749,7 @@ struct AsgiBoundAddress(Copyable, Movable, UnsafeAuditedCapture):
     def ip_string(self) -> String:
         if self._ip_len <= 0 or self._ip_len > ASGI_BOUND_ADDR_IP_BYTES:
             return String("")
-        var full = Span(self._ip)
-        var span = Span(
-            unsafe_ptr=full.unsafe_ptr(),
-            length=self._ip_len,
-        )
+        var span = Span(self._ip)[: self._ip_len]
         return String(StringSpan(unsafe_from_utf8=span))
 
     def address_string(self) -> String:

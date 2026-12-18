@@ -49,7 +49,7 @@ struct _Payloads:
 def _reset[T: Movable & Deinitable](row: _PublicationRow[T]):
     # The return receipt owns the checked-out pool row until notification
     # completes. No other publication can address this row before its return.
-    var owned = Pointer[_PublicationRow[T], MutUntrackedOrigin](
+    var owned = Pointer[_PublicationRow[T], MutUnsafeUntrackedOrigin](
         unsafe_from_address=Int(Pointer(to=row))
     )
     owned[].clear()

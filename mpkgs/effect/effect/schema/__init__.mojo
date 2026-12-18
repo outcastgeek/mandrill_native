@@ -36,6 +36,7 @@ from .ast import (
     SchemaProperty,
     SchemaReference,
     PrimitiveShape,
+    ShapeKind,
     StringLengthUnit,
     StringPattern,
 )

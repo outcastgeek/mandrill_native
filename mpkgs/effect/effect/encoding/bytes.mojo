@@ -71,7 +71,7 @@ struct ByteBuffer(Movable, Sized):
                 MemoryError.ValueTooLarge, length, self.capacity()
             )
         if count > 0:
-            var dest = Pointer[UInt8, MutUntrackedOrigin](
+            var dest = Pointer[UInt8, MutUnsafeUntrackedOrigin](
                 unsafe_from_address=self._storage.address()
             ).unsafe_offset(start)
             unsafe_memcpy(dest=dest, src=input.unsafe_ptr(), count=count)
@@ -84,7 +84,7 @@ struct ByteBuffer(Movable, Sized):
             raise MemoryError(
                 MemoryError.ValueTooLarge, start + 1, self.capacity()
             )
-        var dest = Pointer[UInt8, MutUntrackedOrigin](
+        var dest = Pointer[UInt8, MutUnsafeUntrackedOrigin](
             unsafe_from_address=self._storage.address()
         )
         dest[unsafe_offset=start] = byte
@@ -94,7 +94,7 @@ struct ByteBuffer(Movable, Sized):
     def get(self, index: Int) raises MemoryError -> UInt8:
         if index < 0 or index >= len(self):
             raise MemoryError(MemoryError.InvalidRange, index, len(self))
-        var src = Pointer[UInt8, ImmUntrackedOrigin](
+        var src = Pointer[UInt8, ImmUnsafeUntrackedOrigin](
             unsafe_from_address=self._storage.address()
         )
         var byte = src[unsafe_offset=index]
@@ -104,7 +104,7 @@ struct ByteBuffer(Movable, Sized):
     def set(mut self, index: Int, byte: UInt8) raises MemoryError:
         if index < 0 or index >= len(self):
             raise MemoryError(MemoryError.InvalidRange, index, len(self))
-        var dest = Pointer[UInt8, MutUntrackedOrigin](
+        var dest = Pointer[UInt8, MutUnsafeUntrackedOrigin](
             unsafe_from_address=self._storage.address()
         )
         dest[unsafe_offset=index] = byte
@@ -129,7 +129,7 @@ struct ByteBuffer(Movable, Sized):
         var tail_len = used - end
         # All indices are now inside actual backing; moving right goes
         # backwards and moving left goes forwards, preserving overlapping tail.
-        var base = Pointer[UInt8, MutUntrackedOrigin](
+        var base = Pointer[UInt8, MutUnsafeUntrackedOrigin](
             unsafe_from_address=self._storage.address()
         )
         if tail_len > 0 and delta != 0:

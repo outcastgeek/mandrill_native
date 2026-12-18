@@ -13,7 +13,7 @@ bridges over `effect_server_web.EmbeddedViteAssets` for `@mpkgs/mer`.
 
 from std.collections import Array
 from std.collections.string import StringSpan
-from effect import Effect, EffectConstruction, HasMemory
+from effect import Effect, EffectConstruction
 from effect.core.capture import UnsafeAuditedCapture
 from asgi import (
     ASGI_DONE_QUICK_REPLY,
@@ -25,8 +25,8 @@ from asgi import (
     HasAsgiRequest,
 )
 from effect_server_web import (
-    EmbeddedViteAsset,
     EmbeddedViteAssets,
+    StaticAssetView,
     ViteAssetPolicy,
 )
 from ..config import static_str_eq
@@ -295,10 +295,7 @@ struct ViteAssetManifest[N: Int, entries: Array[ViteManifestEntry, N]](
         return String(Self.url_for[LogicalPath]())
 
     @staticmethod
-    def static_url[
-        LogicalPath: StaticString,
-        R: HasMemory & Deinitable,
-    ](req: MerRequest[R]) -> String:
+    def static_url[LogicalPath: StaticString](req: MerRequest) -> String:
         """Generate an absolute URL for compile-time verified `LogicalPath` (fails compilation if absent).
         """
         var resolved_path = Self.url_for[LogicalPath]()
@@ -346,11 +343,12 @@ struct ViteAssetManifest[N: Int, entries: Array[ViteManifestEntry, N]](
 
 
 def serve_vite_fast_sync[
-    LookupSymbol: StaticString,
+    STATIC_DIR: StaticString,
+    URL_PREFIX: StaticString = "/static/",
     protocols: UInt8 = ASGI_PROTOCOL_HTTP1_AND_HTTP2,
 ](
     scope: AsgiScope,
-    assets: EmbeddedViteAssets[LookupSymbol],
+    assets: EmbeddedViteAssets[STATIC_DIR, URL_PREFIX],
     policy: ViteAssetPolicy,
     *,
     serve_404_on_miss: Bool = False,
@@ -359,9 +357,9 @@ def serve_vite_fast_sync[
     (200/304/405, or 404 when `serve_404_on_miss=True`) or `None` to fall through to Tier-2.
     """
     _ = assets
-    var effective = EmbeddedViteAssets[LookupSymbol](policy)
+    var effective = EmbeddedViteAssets[STATIC_DIR, URL_PREFIX](policy)
     var reply = CAsgiQuickReply.empty()
-    var status = try_fast_sync_vite_asset[LookupSymbol, protocols](
+    var status = try_fast_sync_vite_asset[STATIC_DIR, URL_PREFIX, protocols](
         effective, scope, reply, serve_404_on_miss=serve_404_on_miss
     )
     if status == ASGI_DONE_QUICK_REPLY:
@@ -370,26 +368,28 @@ def serve_vite_fast_sync[
 
 
 def serve_vite_fast_sync[
-    LookupSymbol: StaticString,
+    STATIC_DIR: StaticString,
+    URL_PREFIX: StaticString = "/static/",
     protocols: UInt8 = ASGI_PROTOCOL_HTTP1_AND_HTTP2,
 ](
     scope: AsgiScope,
-    assets: EmbeddedViteAssets[LookupSymbol],
+    assets: EmbeddedViteAssets[STATIC_DIR, URL_PREFIX],
     *,
     serve_404_on_miss: Bool = False,
 ) -> Optional[CAsgiQuickReply]:
     """Overload of `serve_vite_fast_sync` reusing `assets.policy` directly."""
-    return serve_vite_fast_sync[LookupSymbol, protocols](
+    return serve_vite_fast_sync[STATIC_DIR, URL_PREFIX, protocols](
         scope, assets, assets.policy, serve_404_on_miss=serve_404_on_miss
     )
 
 
 def serve_vite_fast_sync_into[
-    LookupSymbol: StaticString,
+    STATIC_DIR: StaticString,
+    URL_PREFIX: StaticString = "/static/",
     protocols: UInt8 = ASGI_PROTOCOL_HTTP1_AND_HTTP2,
 ](
     scope: AsgiScope,
-    assets: EmbeddedViteAssets[LookupSymbol],
+    assets: EmbeddedViteAssets[STATIC_DIR, URL_PREFIX],
     policy: ViteAssetPolicy,
     mut out: CAsgiQuickReply,
     *,
@@ -398,8 +398,8 @@ def serve_vite_fast_sync_into[
     """In-place Tier-1 zero-spinlock `.rodata` Vite serving directly into caller's `CAsgiQuickReply`.
     """
     _ = assets
-    var effective = EmbeddedViteAssets[LookupSymbol](policy)
-    return try_fast_sync_vite_asset[LookupSymbol, protocols](
+    var effective = EmbeddedViteAssets[STATIC_DIR, URL_PREFIX](policy)
+    return try_fast_sync_vite_asset[STATIC_DIR, URL_PREFIX, protocols](
         effective, scope, out, serve_404_on_miss=serve_404_on_miss
     )
 
@@ -410,11 +410,11 @@ def serve_vite_fast_sync_into[
 
 
 def serve_vite_response[
-    LookupSymbol: StaticString,
-    R: HasMemory & Deinitable,
+    STATIC_DIR: StaticString,
+    URL_PREFIX: StaticString = "/static/",
 ](
-    req: MerRequest[R],
-    assets: EmbeddedViteAssets[LookupSymbol],
+    req: MerRequest,
+    assets: EmbeddedViteAssets[STATIC_DIR, URL_PREFIX],
     policy: ViteAssetPolicy,
     *,
     serve_404_on_miss: Bool = False,
@@ -450,7 +450,7 @@ def serve_vite_response[
             content_type=String(MER_CT_TEXT_PLAIN),
         ).set_header(String("allow"), String("GET, HEAD"))
 
-    var found_opt: Optional[EmbeddedViteAsset]
+    var found_opt: Optional[StaticAssetView]
     if case .some(sc) = req.scope():
         found_opt = assets.lookup_slice(sc.header_view().path)
     else:
@@ -468,7 +468,7 @@ def serve_vite_response[
     var cc = (
         policy.immutable_cache_control if asset.is_immutable else policy.logical_cache_control
     )
-    var etag_span = asset.etag()
+    var etag_span = asset.etag
     var etag_str = String(etag_span)
     var cc_str = String(cc)
 
@@ -484,7 +484,7 @@ def serve_vite_response[
                 .with_cache_control(cc_str)
             )
 
-    var ct_str = String(asset.content_type())
+    var ct_str = String(asset.content_type)
     var body = AsgiBytes.empty() if is_head else asset.as_static_asgi_bytes()
     return (
         MerResponse.bytes(body^, content_type=ct_str, status_code=UInt16(200))
@@ -494,29 +494,30 @@ def serve_vite_response[
 
 
 def serve_vite_response[
-    LookupSymbol: StaticString,
-    R: HasMemory & Deinitable,
+    STATIC_DIR: StaticString,
+    URL_PREFIX: StaticString = "/static/",
 ](
-    req: MerRequest[R],
-    assets: EmbeddedViteAssets[LookupSymbol],
+    req: MerRequest,
+    assets: EmbeddedViteAssets[STATIC_DIR, URL_PREFIX],
     *,
     serve_404_on_miss: Bool = False,
 ) raises MerError[NoneType] -> Optional[MerResponse]:
     """Overload of `serve_vite_response` reusing `assets.policy` directly."""
-    return serve_vite_response(
+    return serve_vite_response[STATIC_DIR, URL_PREFIX](
         req, assets, assets.policy, serve_404_on_miss=serve_404_on_miss
     )
 
 
 def serve_vite_effect[
-    LookupSymbol: StaticString,
+    STATIC_DIR: StaticString,
+    URL_PREFIX: StaticString,
     E: Movable & Deinitable,
     R: HasAsgiRequest & Deinitable,
     map_err: def(AsgiError) thin -> E,
 ](
     c: EffectConstruction[E, R],
     scope: AsgiScope,
-    assets: EmbeddedViteAssets[LookupSymbol],
+    assets: EmbeddedViteAssets[STATIC_DIR, URL_PREFIX],
 ) -> Effect[NoneType, E, R]:
     """Delegate zero-copy `.rodata` Vite serving directly to `EmbeddedViteAssets.serve_effect`.
     """

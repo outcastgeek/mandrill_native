@@ -13,7 +13,7 @@ from std.testing import assert_equal, assert_true
 
 @fieldwise_init
 struct Probe(Movable):
-    var count: Pointer[Int, MutUntrackedOrigin]
+    var count: Pointer[Int, MutUnsafeUntrackedOrigin]
     var value: Int
 
     def __deinit__(deinit self):
@@ -23,7 +23,7 @@ struct Probe(Movable):
 @fieldwise_init
 struct Reenter(Movable):
     var memory: PreparedMemory
-    var refused: Pointer[Int, MutUntrackedOrigin]
+    var refused: Pointer[Int, MutUnsafeUntrackedOrigin]
 
     def __deinit__(deinit self):
         try:
@@ -102,7 +102,7 @@ struct PoolValues:
 
 def verify_closed_pool_retirement() raises:
     var drops = 0
-    var count = Pointer[Int, MutUntrackedOrigin](
+    var count = Pointer[Int, MutUnsafeUntrackedOrigin](
         unsafe_from_address=Int(Pointer(to=drops))
     )
 
@@ -159,7 +159,7 @@ def verify_usage_snapshots() raises:
 def verify_weak_slots() raises:
     var memory = PreparedMemory(1, 512)
     var drops = 0
-    var count = Pointer[Int, MutUntrackedOrigin](
+    var count = Pointer[Int, MutUnsafeUntrackedOrigin](
         unsafe_from_address=Int(Pointer(to=drops))
     )
     var strong = memory.reserve[Probe]().initialize(Probe(count, 42)).share()
@@ -342,7 +342,7 @@ def main() raises:
     try:
         var held = memory.reserve[Probe]().initialize(
             Probe(
-                Pointer[Int, MutUntrackedOrigin](
+                Pointer[Int, MutUnsafeUntrackedOrigin](
                     unsafe_from_address=Int(Pointer(to=drops))
                 ),
                 7,
@@ -417,7 +417,7 @@ def main() raises:
     _ = shared_limit
     assert_equal(limited.usage().active, 0)
     var rollback_count = 0
-    var count_pointer = Pointer[Int, MutUntrackedOrigin](
+    var count_pointer = Pointer[Int, MutUnsafeUntrackedOrigin](
         unsafe_from_address=Int(Pointer(to=rollback_count))
     )
 
@@ -471,7 +471,7 @@ def main() raises:
     assert_equal(fragment.usage().active, 0)
     var extracted_drops = 0
     var extraction = PreparedMemory(1, 512)
-    var extraction_pointer = Pointer[Int, MutUntrackedOrigin](
+    var extraction_pointer = Pointer[Int, MutUnsafeUntrackedOrigin](
         unsafe_from_address=Int(Pointer(to=extracted_drops))
     )
     var last_owner = (
@@ -498,7 +498,7 @@ def main() raises:
     assert_equal(preserved.value(), 10)
     var reentrant_refusals = 0
     var reentrant_memory = PreparedMemory(1, 512)
-    var reentrant_pointer = Pointer[Int, MutUntrackedOrigin](
+    var reentrant_pointer = Pointer[Int, MutUnsafeUntrackedOrigin](
         unsafe_from_address=Int(Pointer(to=reentrant_refusals))
     )
     var reentrant = reentrant_memory.reserve[Reenter]().initialize(

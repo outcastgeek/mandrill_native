@@ -201,7 +201,7 @@ struct SelectedErrorPolicy[
 @fieldwise_init
 struct FieldRef[F: Movable & Deinitable](Movable, UnsafeAuditedCapture):
     var _owner: SharedErasedLease
-    var _unsafe_field: Pointer[Self.F, ImmUntrackedOrigin]
+    var _unsafe_field: Pointer[Self.F, ImmUnsafeUntrackedOrigin]
 
     @staticmethod
     @inline(.always)
@@ -215,7 +215,7 @@ struct FieldRef[F: Movable & Deinitable](Movable, UnsafeAuditedCapture):
         var retained = owner.try_clone().erase()
         return Self(
             retained^,
-            Pointer[Self.F, ImmUntrackedOrigin](
+            Pointer[Self.F, ImmUnsafeUntrackedOrigin](
                 unsafe_from_address=Int(Pointer(to=owner.value()))
             ),
         )
@@ -226,7 +226,7 @@ struct FieldRef[F: Movable & Deinitable](Movable, UnsafeAuditedCapture):
         # Only checked field-node code projects an actual immutable subobject.
         return FieldRef[T](
             self._owner.try_clone(),
-            Pointer[T, ImmUntrackedOrigin](unsafe_from_address=Int(value)),
+            Pointer[T, ImmUnsafeUntrackedOrigin](unsafe_from_address=Int(value)),
         )
 
     def try_clone(self) raises MemoryError -> Self:

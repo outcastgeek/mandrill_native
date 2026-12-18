@@ -304,7 +304,7 @@ struct Transaction[A: Movable & Deinitable, E: Movable & Deinitable](
 
     var _unsafe_owner: SharedErasedLease
     var _unsafe_evaluate: def(
-        Pointer[UInt8, MutUntrackedOrigin], mut Journal
+        Pointer[UInt8, MutUnsafeUntrackedOrigin], mut Journal
     ) thin raises JournalError -> Outcome[Self.A, Self.E]
 
     @staticmethod
@@ -338,7 +338,7 @@ struct Transaction[A: Movable & Deinitable, E: Movable & Deinitable](
             Self.A, Self.E
         ],
     ](
-        pointer: Pointer[UInt8, MutUntrackedOrigin],
+        pointer: Pointer[UInt8, MutUnsafeUntrackedOrigin],
         mut journal: Journal,
     ) raises JournalError -> Outcome[Self.A, Self.E]:
         return body(pointer.unsafe_bitcast[_Body[C]]()[].capture, journal)
@@ -746,7 +746,7 @@ struct _Atomic[Value: Movable & Deinitable, DomainError: Movable & Deinitable](
     def _unlink(mut self):
         if self._domain and self._waiter:
             var state = self._domain.value()._unsafe_state._unsafe_mut_pointer()
-            var record = Pointer[_RetryRecord, MutUntrackedOrigin](
+            var record = Pointer[_RetryRecord, MutUnsafeUntrackedOrigin](
                 unsafe_from_address=Int(
                     Pointer(to=self._waiter.value().value())
                 )
@@ -846,7 +846,7 @@ struct _Atomic[Value: Movable & Deinitable, DomainError: Movable & Deinitable](
             return Exit[Self.A, Self.Error].failure(self.cancelled())
         if self._waiter:
             var state = self._domain.value()._unsafe_state._unsafe_mut_pointer()
-            var waiting = Pointer[_RetryRecord, MutUntrackedOrigin](
+            var waiting = Pointer[_RetryRecord, MutUnsafeUntrackedOrigin](
                 unsafe_from_address=Int(
                     Pointer(to=self._waiter.value().value())
                 )
@@ -883,7 +883,7 @@ struct _Atomic[Value: Movable & Deinitable, DomainError: Movable & Deinitable](
                 return self._failed(Self.Error.refused(error^))
         var outcome: Outcome[Self.A, Self.DomainError]
         self._journal.value()._unsafe_context = Pointer[
-            RunContext, MutUntrackedOrigin
+            RunContext, MutUnsafeUntrackedOrigin
         ](unsafe_from_address=Int(Pointer(to=context)))
         try:
             outcome = self._transaction.value().evaluate(self._journal.value())

@@ -22,7 +22,10 @@ use crate::{
         VerifiedExternalGrant,
     },
     capabilities::{NativeBackend, StoreSelection},
-    components::{BearerIssuance, BrowserComponents, PrincipalComponents, SessionIssuance},
+    components::{
+        BearerIssuance, BrowserComponents, NativeBackendRoleClaimsSource, PrincipalComponents,
+        SessionIssuance,
+    },
     definition::{
         IdentityComponents, IdentityDefinition, LoginInput, LoginOutcome,
         PreparedNonPasswordInvocation, RegistrationInput, complete_login,
@@ -255,7 +258,9 @@ async fn revalidate_recent_manager_user<B: NativeBackend, U: UserLifecycleManage
 
 /// Forces current native stamp validation rather than accepting a periodic skip,
 /// capturing the verified user aggregate so callers avoid a second persistence read.
-struct CurrentTicketValidator<'a, U, P> {
+struct CurrentTicketValidator<'a, B, U, P> {
+    /// Scoped native backend supplying role-attached claims during principal construction.
+    backend: &'a B,
     /// Current persisted user/security-stamp source for this invocation.
     users: &'a U,
     /// Original selected claim mapping and native principal factory.
@@ -265,10 +270,16 @@ struct CurrentTicketValidator<'a, U, P> {
     /// Verified user captured during `validate_ticket` so callers reuse the exact aggregate.
     verified: std::sync::Mutex<Option<IdentityUser>>,
 }
-impl<'a, U, P> CurrentTicketValidator<'a, U, P> {
+impl<'a, B, U, P> CurrentTicketValidator<'a, B, U, P> {
     /// Construct a strict current-stamp ticket validator.
-    const fn new(users: &'a U, policy: &'a P, clock: crate::authority::IdentityClock) -> Self {
+    const fn new(
+        backend: &'a B,
+        users: &'a U,
+        policy: &'a P,
+        clock: crate::authority::IdentityClock,
+    ) -> Self {
         Self {
+            backend,
             users,
             policy,
             clock,
@@ -284,10 +295,11 @@ impl<'a, U, P> CurrentTicketValidator<'a, U, P> {
     }
 }
 impl<
+    B: NativeBackend,
     U: identity_rs::identity::principal::security_stamp::SecurityStampUserAccessor,
     P: PrincipalComponents<U>,
 > identity_rs::identity::ticket::AuthenticationTicketValidator
-    for CurrentTicketValidator<'_, U, P>
+    for CurrentTicketValidator<'_, B, U, P>
 {
     /// Require explicit valid ticket UTC bounds and current native persisted security-stamp verification.
     async fn validate_ticket(
@@ -330,9 +342,10 @@ impl<
         if !valid {
             return Ok(TicketValidationOutcome::Rejected);
         }
+        let role_source = NativeBackendRoleClaimsSource::new(self.backend);
         let principal = self
             .policy
-            .create(self.users, &user)
+            .create_with_roles(self.users, &role_source, &user)
             .await
             .map_err(|_| TicketError::ValidationFailed)?;
         *self
@@ -387,8 +400,12 @@ where
     use identity_rs::identity::principal::security_stamp::SecurityStampUserAccessor;
     use identity_rs::identity::ticket::CookieSessionResult;
     let principal = policies.principal_policy()?;
-    let validator =
-        CurrentTicketValidator::new(native.user_manager(), principal, authority.clock());
+    let validator = CurrentTicketValidator::new(
+        authority.backend(),
+        native.user_manager(),
+        principal,
+        authority.clock(),
+    );
     let epoch_before = authority.current_user_epoch();
     match policies
         .ticket_service()?
@@ -563,7 +580,8 @@ impl serde::Serialize for IssuedBearer {
     }
 }
 /// Construct selected native principal/properties only after current verification.
-async fn session_ticket<U: Send + Sync, P: PrincipalComponents<U>, T: SessionIssuance>(
+async fn session_ticket<B: NativeBackend, U: Send + Sync, P: PrincipalComponents<U>, T: SessionIssuance>(
+    backend: &B,
     users: &U,
     user: &IdentityUser,
     original: &identity_rs::identity::ticket::AuthenticationTicket,
@@ -571,8 +589,9 @@ async fn session_ticket<U: Send + Sync, P: PrincipalComponents<U>, T: SessionIss
     settings: &T,
     clock: crate::authority::IdentityClock,
 ) -> Result<identity_rs::identity::ticket::AuthenticationTicket, IdentityError> {
+    let role_source = NativeBackendRoleClaimsSource::new(backend);
     let claims = principal
-        .create(users, user)
+        .create_with_roles(users, &role_source, user)
         .await
         .map_err(IdentityError::Native)?;
     let issued = clock.now();
@@ -2216,6 +2235,7 @@ where
                 let service = policies.ticket_service()?;
                 let original = session.ticket().ok_or(IdentityError::Unauthorized)?;
                 let ticket = session_ticket(
+                    authority.backend(),
                     native.user_manager(),
                     &user,
                     original,
@@ -2486,6 +2506,7 @@ where
                 let user =
                     revalidate_manager_user(&authority, native.user_manager(), &actor).await?;
                 let ticket = session_ticket(
+                    authority.backend(),
                     native.user_manager(),
                     &user,
                     session.ticket().ok_or(IdentityError::Unauthorized)?,
@@ -2547,6 +2568,7 @@ where
                 };
                 let principal = policies.principal_policy()?;
                 let validator = CurrentTicketValidator::new(
+                    authority.backend(),
                     native.user_manager(),
                     principal,
                     authority.clock(),
@@ -3892,10 +3914,11 @@ where
 {
     let actor = request.with_extensions(|extensions| extensions.get::<SelfGrant>().cloned());
     let principal = if let Some(actor) = &actor {
+        let role_source = NativeBackendRoleClaimsSource::new(authority.backend());
         let claims = if let Some(cached) = authority.cached_request_user(&request, actor, true)? {
             policies
                 .principal_policy()?
-                .create(native.user_manager(), &cached)
+                .create_with_roles(native.user_manager(), &role_source, &cached)
                 .await
                 .map_err(IdentityError::Native)?
         } else {
@@ -3903,7 +3926,7 @@ where
             let loaded = revalidate_manager_user(&authority, native.user_manager(), actor).await?;
             let claims = policies
                 .principal_policy()?
-                .create(native.user_manager(), &loaded)
+                .create_with_roles(native.user_manager(), &role_source, &loaded)
                 .await
                 .map_err(IdentityError::Native)?;
             authority.cache_request_user(&request, loaded, epoch_before, true);

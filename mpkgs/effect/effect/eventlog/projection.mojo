@@ -259,9 +259,9 @@ struct Projection[S: Movable & Deinitable, F: Movable & Deinitable](
     var accepted: SharedSlot[PreparedValues[ProjectionAccepted]]
     var initial: SharedErasedLease
     var fold: SharedErasedLease
-    var _initial: def(Pointer[UInt8, MutUntrackedOrigin]) thin -> Self.S
+    var _initial: def(Pointer[UInt8, MutUnsafeUntrackedOrigin]) thin -> Self.S
     var _fold: def(
-        Pointer[UInt8, MutUntrackedOrigin], Self.S, JournalEntry
+        Pointer[UInt8, MutUnsafeUntrackedOrigin], Self.S, JournalEntry
     ) thin -> Outcome[Self.S, Self.F]
 
     @staticmethod
@@ -326,14 +326,14 @@ struct Projection[S: Movable & Deinitable, F: Movable & Deinitable](
     @staticmethod
     def _call_initial[
         I: def() -> Self.S
-    ](pointer: Pointer[UInt8, MutUntrackedOrigin]) -> Self.S:
+    ](pointer: Pointer[UInt8, MutUnsafeUntrackedOrigin]) -> Self.S:
         return pointer.unsafe_bitcast[I]()[]()
 
     @staticmethod
     def _call_fold[
         G: def(Self.S, JournalEntry) -> Outcome[Self.S, Self.F]
     ](
-        pointer: Pointer[UInt8, MutUntrackedOrigin],
+        pointer: Pointer[UInt8, MutUnsafeUntrackedOrigin],
         state: Self.S,
         entry: JournalEntry,
     ) -> Outcome[Self.S, Self.F]:

@@ -1,3 +1,4 @@
+# expected-error: ReverseUrlError: route references an unregistered route name
 """Negative proof #50: `tr.path["unknown_route"]()` referencing an unregistered route MUST fail compile-time check."""
 
 from mer import Configurator, GET, I18nSchema, MerLocalizer, make_translator

@@ -27,20 +27,20 @@ def _to_ascii_lower(c: UInt8) -> UInt8:
 def _eq_ascii_ci(a: StaticString, b: StaticString) -> Bool:
     var ab = a.as_bytes()
     var bb = b.as_bytes()
-    if len(ab) != len(bb):
+    guard len(ab) == len(bb) else:
         return False
     for i in range(len(ab)):
-        if _to_ascii_lower(ab[i]) != _to_ascii_lower(bb[i]):
+        guard _to_ascii_lower(ab[i]) == _to_ascii_lower(bb[i]) else:
             return False
     return True
 
 
 def _eq_ascii_ci_bytes(a: Span[mut=False, UInt8, _], b: StaticString) -> Bool:
     var bb = b.as_bytes()
-    if len(a) != len(bb):
+    guard len(a) == len(bb) else:
         return False
     for i in range(len(a)):
-        if _to_ascii_lower(a[i]) != _to_ascii_lower(bb[i]):
+        guard _to_ascii_lower(a[i]) == _to_ascii_lower(bb[i]) else:
             return False
     return True
 
@@ -49,13 +49,14 @@ def is_valid_html_tag_bytes(b: Span[mut=False, UInt8, _]) -> Bool:
     """Validate an HTML5 / SVG / Custom-Element tag name (`^[A-Za-z][A-Za-z0-9-]*$`).
     """
     var n = len(b)
-    if n == 0:
+    guard n > 0 else:
         return False
     var c0 = b[0]
-    if not (
+    var first_is_alpha = (
         (c0 >= UInt8(97) and c0 <= UInt8(122))
         or (c0 >= UInt8(65) and c0 <= UInt8(90))
-    ):
+    )
+    guard first_is_alpha else:
         return False
     for i in range(1, n):
         var c = b[i]
@@ -65,7 +66,7 @@ def is_valid_html_tag_bytes(b: Span[mut=False, UInt8, _]) -> Bool:
             or (c >= UInt8(48) and c <= UInt8(57))
             or c == UInt8(ord("-"))
         )
-        if not ok:
+        guard ok else:
             return False
     return True
 
@@ -84,20 +85,21 @@ def is_valid_html_attr_bytes(b: Span[mut=False, UInt8, _]) -> Bool:
     attribute/tag delimiters (`'`, `"`, `<`, `>`, `/`, `=`).
     """
     var n = len(b)
-    if n == 0:
+    guard n > 0 else:
         return False
     for i in range(n):
         var c = b[i]
-        if (
-            c <= UInt8(0x20)
-            or c == UInt8(0x7F)
-            or c == UInt8(ord("'"))
-            or c == UInt8(ord('"'))
-            or c == UInt8(ord("<"))
-            or c == UInt8(ord(">"))
-            or c == UInt8(ord("/"))
-            or c == UInt8(ord("="))
-        ):
+        var valid_byte = (
+            c > UInt8(0x20)
+            and c != UInt8(0x7F)
+            and c != UInt8(ord("'"))
+            and c != UInt8(ord('"'))
+            and c != UInt8(ord("<"))
+            and c != UInt8(ord(">"))
+            and c != UInt8(ord("/"))
+            and c != UInt8(ord("="))
+        )
+        guard valid_byte else:
             return False
     return True
 
@@ -165,7 +167,7 @@ def is_safe_url_bytes(raw: Span[mut=False, UInt8, _]) -> Bool:
         if c == UInt8(0x20):
             saw_space_after_scheme = True
             continue
-        if saw_space_after_scheme:
+        guard not saw_space_after_scheme else:
             # Non-space character after space before ':' means not a valid scheme prefix.
             return True
         var lower = _to_ascii_lower(c)
@@ -177,20 +179,22 @@ def is_safe_url_bytes(raw: Span[mut=False, UInt8, _]) -> Bool:
             or c == UInt8(ord("-"))
             or c == UInt8(ord("."))
         )
-        if slen == 0 and not is_alpha:
+        var valid_start = slen > 0 or is_alpha
+        guard valid_start else:
             return True
-        if not is_scheme_char:
+        guard is_scheme_char else:
             return True
-        if slen >= _MAX_BLOCKED_SCHEME_LEN:
+        guard slen < _MAX_BLOCKED_SCHEME_LEN else:
             return True
         scheme[slen] = lower
         slen += 1
-    if not found_colon:
+    guard found_colon else:
         return True
     var scheme_span = Span(scheme)[0:slen]
-    if _eq_ascii_ci_bytes(scheme_span, "javascript") or _eq_ascii_ci_bytes(
-        scheme_span, "vbscript"
-    ):
+    var is_blocked = _eq_ascii_ci_bytes(
+        scheme_span, "javascript"
+    ) or _eq_ascii_ci_bytes(scheme_span, "vbscript")
+    guard not is_blocked else:
         return False
     return True
 
@@ -202,100 +206,165 @@ def is_safe_url(url: StringSpan) -> Bool:
 
 
 # ---------------------------------------------------------------------------
-# 2. Typed HtmlError (allocation-free, distinct security & memory variants)
+# 2. Typed HtmlErrorKind enum & HtmlError (allocation-free security & memory variants)
 # ---------------------------------------------------------------------------
+
+
+enum HtmlErrorKind(
+    Copyable,
+    Equatable,
+    ImplicitlyCopyable,
+    Movable,
+    UnsafeAuditedCapture,
+    Writable,
+):
+    """Classified HTML rendering, structural, security, or regional-memory error kind.
+    """
+
+    case memory
+    case null_byte
+    case raw_text_breakout
+    case comment_breakout
+    case invalid_attribute_name
+    case invalid_tag_name
+    case unsafe_url
+    case invalid_stream_outlet
+
+    @staticmethod
+    @inline(.always)
+    def audit_capture():
+        pass
+
+    @inline(.always)
+    def _discriminant(self) -> UInt8:
+        match self:
+            case .memory:
+                return UInt8(0)
+            case .null_byte:
+                return UInt8(1)
+            case .raw_text_breakout:
+                return UInt8(2)
+            case .comment_breakout:
+                return UInt8(3)
+            case .invalid_attribute_name:
+                return UInt8(4)
+            case .invalid_tag_name:
+                return UInt8(5)
+            case .unsafe_url:
+                return UInt8(6)
+            case .invalid_stream_outlet:
+                return UInt8(7)
+
+    @inline(.always)
+    def __eq__(self, other: Self) -> Bool:
+        return self._discriminant() == other._discriminant()
+
+    def write_to(self, mut writer: Some[Writer]):
+        match self:
+            case .memory:
+                writer.write("HtmlErrorKind.memory")
+            case .null_byte:
+                writer.write("HtmlErrorKind.null_byte")
+            case .raw_text_breakout:
+                writer.write("HtmlErrorKind.raw_text_breakout")
+            case .comment_breakout:
+                writer.write("HtmlErrorKind.comment_breakout")
+            case .invalid_attribute_name:
+                writer.write("HtmlErrorKind.invalid_attribute_name")
+            case .invalid_tag_name:
+                writer.write("HtmlErrorKind.invalid_tag_name")
+            case .unsafe_url:
+                writer.write("HtmlErrorKind.unsafe_url")
+            case .invalid_stream_outlet:
+                writer.write("HtmlErrorKind.invalid_stream_outlet")
 
 
 struct HtmlError(Copyable, Equatable, Movable, UnsafeAuditedCapture, Writable):
     """Distinct typed HTML rendering and security refusal error."""
 
-    comptime KIND_MEMORY = 1
-    comptime KIND_NULL_BYTE = 2
-    comptime KIND_RAW_TEXT_BREAKOUT = 3
-    comptime KIND_COMMENT_BREAKOUT = 4
-    comptime KIND_INVALID_ATTR_NAME = 5
-    comptime KIND_INVALID_TAG_NAME = 6
-    comptime KIND_UNSAFE_URL = 7
-    comptime KIND_INVALID_STREAM_OUTLET = 8
-
-    var _kind: Int
+    var _kind: HtmlErrorKind
     var _memory: Optional[MemoryError]
 
     @staticmethod
     @inline(.always)
     def audit_capture():
+        require_owned_capture[HtmlErrorKind]()
         require_owned_capture[MemoryError]()
 
-    def __init__(out self, kind: Int, var memory: Optional[MemoryError] = None):
+    def __init__(
+        out self,
+        kind: HtmlErrorKind,
+        var memory: Optional[MemoryError] = None,
+    ):
         self._kind = kind
         self._memory = memory^
 
     @staticmethod
     def memory(err: MemoryError) -> Self:
-        return Self(Self.KIND_MEMORY, Optional(err.copy()))
+        return Self(.memory, Optional(err.copy()))
 
     @staticmethod
     def null_byte() -> Self:
-        return Self(Self.KIND_NULL_BYTE)
+        return Self(.null_byte)
 
     @staticmethod
     def raw_text_breakout() -> Self:
-        return Self(Self.KIND_RAW_TEXT_BREAKOUT)
+        return Self(.raw_text_breakout)
 
     @staticmethod
     def comment_breakout() -> Self:
-        return Self(Self.KIND_COMMENT_BREAKOUT)
+        return Self(.comment_breakout)
 
     @staticmethod
     def invalid_attribute_name() -> Self:
-        return Self(Self.KIND_INVALID_ATTR_NAME)
+        return Self(.invalid_attribute_name)
 
     @staticmethod
     def invalid_tag_name() -> Self:
-        return Self(Self.KIND_INVALID_TAG_NAME)
+        return Self(.invalid_tag_name)
 
     @staticmethod
     def unsafe_url() -> Self:
-        return Self(Self.KIND_UNSAFE_URL)
+        return Self(.unsafe_url)
 
     @staticmethod
     def invalid_stream_outlet() -> Self:
-        return Self(Self.KIND_INVALID_STREAM_OUTLET)
+        return Self(.invalid_stream_outlet)
 
-    def kind(self) -> Int:
+    def kind(self) -> HtmlErrorKind:
         return self._kind
 
     def is_memory(self) -> Bool:
-        return self._kind == Self.KIND_MEMORY
+        return self._kind == .memory
 
     def is_null_byte(self) -> Bool:
-        return self._kind == Self.KIND_NULL_BYTE
+        return self._kind == .null_byte
 
     def is_raw_text_breakout(self) -> Bool:
-        return self._kind == Self.KIND_RAW_TEXT_BREAKOUT
+        return self._kind == .raw_text_breakout
 
     def is_comment_breakout(self) -> Bool:
-        return self._kind == Self.KIND_COMMENT_BREAKOUT
+        return self._kind == .comment_breakout
 
     def is_invalid_attribute_name(self) -> Bool:
-        return self._kind == Self.KIND_INVALID_ATTR_NAME
+        return self._kind == .invalid_attribute_name
 
     def is_invalid_tag_name(self) -> Bool:
-        return self._kind == Self.KIND_INVALID_TAG_NAME
+        return self._kind == .invalid_tag_name
 
     def is_unsafe_url(self) -> Bool:
-        return self._kind == Self.KIND_UNSAFE_URL
+        return self._kind == .unsafe_url
 
     def is_invalid_stream_outlet(self) -> Bool:
-        return self._kind == Self.KIND_INVALID_STREAM_OUTLET
+        return self._kind == .invalid_stream_outlet
 
     def memory_error(self) -> Optional[MemoryError]:
         return self._memory.copy()
 
     def __eq__(self, other: Self) -> Bool:
-        if self._kind != other._kind:
+        guard self._kind == other._kind else:
             return False
-        if self._kind == Self.KIND_MEMORY:
+        if self._kind == .memory:
             if case .some(a) = self._memory:
                 if case .some(b) = other._memory:
                     return a.code == b.code
@@ -303,26 +372,25 @@ struct HtmlError(Copyable, Equatable, Movable, UnsafeAuditedCapture, Writable):
         return True
 
     def write_to(self, mut writer: Some[Writer]):
-        if self._kind == Self.KIND_MEMORY:
-            writer.write("HtmlError.Memory")
-            if case .some(mem) = self._memory:
-                writer.write("(", mem, ")")
-        elif self._kind == Self.KIND_NULL_BYTE:
-            writer.write("HtmlError.NullByte")
-        elif self._kind == Self.KIND_RAW_TEXT_BREAKOUT:
-            writer.write("HtmlError.RawTextBreakout")
-        elif self._kind == Self.KIND_COMMENT_BREAKOUT:
-            writer.write("HtmlError.CommentBreakout")
-        elif self._kind == Self.KIND_INVALID_ATTR_NAME:
-            writer.write("HtmlError.InvalidAttributeName")
-        elif self._kind == Self.KIND_INVALID_TAG_NAME:
-            writer.write("HtmlError.InvalidTagName")
-        elif self._kind == Self.KIND_UNSAFE_URL:
-            writer.write("HtmlError.UnsafeUrl")
-        elif self._kind == Self.KIND_INVALID_STREAM_OUTLET:
-            writer.write("HtmlError.InvalidStreamOutlet")
-        else:
-            writer.write("HtmlError.Unknown(", self._kind, ")")
+        match self._kind:
+            case .memory:
+                writer.write("HtmlError.Memory")
+                if case .some(mem) = self._memory:
+                    writer.write("(", mem, ")")
+            case .null_byte:
+                writer.write("HtmlError.NullByte")
+            case .raw_text_breakout:
+                writer.write("HtmlError.RawTextBreakout")
+            case .comment_breakout:
+                writer.write("HtmlError.CommentBreakout")
+            case .invalid_attribute_name:
+                writer.write("HtmlError.InvalidAttributeName")
+            case .invalid_tag_name:
+                writer.write("HtmlError.InvalidTagName")
+            case .unsafe_url:
+                writer.write("HtmlError.UnsafeUrl")
+            case .invalid_stream_outlet:
+                writer.write("HtmlError.InvalidStreamOutlet")
 
 
 # ---------------------------------------------------------------------------
@@ -374,10 +442,10 @@ def _match_ci_at(
 ) -> Bool:
     var pb = pattern.as_bytes()
     var plen = len(pb)
-    if pos + plen > len(bytes):
+    guard pos + plen <= len(bytes) else:
         return False
     for j in range(plen):
-        if _to_ascii_lower(bytes[pos + j]) != pb[j]:
+        guard _to_ascii_lower(bytes[pos + j]) == pb[j] else:
             return False
     return True
 
@@ -401,7 +469,7 @@ def _contains_comment_breakout(bytes: Span[mut=False, UInt8, _]) -> Bool:
     """Detect HTML5 comment breakout sequences: `-->`, `--!>`, leading `>`/`->`, trailing `<!-`.
     """
     var n = len(bytes)
-    if n == 0:
+    guard n > 0 else:
         return False
     if bytes[0] == UInt8(ord(">")):
         return True
@@ -432,16 +500,48 @@ def _contains_comment_breakout(bytes: Span[mut=False, UInt8, _]) -> Bool:
 # 5. HtmlSink: Zero-copy regional byte sink with sticky errors & atomic rollback
 # ---------------------------------------------------------------------------
 
-comptime _SSE_PREFIX_NONE = UInt8(0)
-comptime _SSE_PREFIX_ELEMENTS = UInt8(1)
-comptime _SSE_PREFIX_SIGNALS = UInt8(2)
 
-comptime _STREAM_PHASE_ALL = UInt8(0)
-comptime _STREAM_PHASE_PREFIX = UInt8(1)
-comptime _STREAM_PHASE_SUFFIX = UInt8(2)
+enum _SsePrefixMode(Copyable, Equatable, ImplicitlyCopyable, Movable):
+    case none
+    case elements
+    case signals
+
+    @inline(.always)
+    def _discriminant(self) -> UInt8:
+        match self:
+            case .none:
+                return UInt8(0)
+            case .elements:
+                return UInt8(1)
+            case .signals:
+                return UInt8(2)
+
+    @inline(.always)
+    def __eq__(self, other: Self) -> Bool:
+        return self._discriminant() == other._discriminant()
 
 
-struct HtmlSink[origin: MutOrigin = MutUntrackedOrigin](Movable, Writer):
+enum _StreamPhase(Copyable, Equatable, ImplicitlyCopyable, Movable):
+    case all
+    case prefix
+    case suffix
+
+    @inline(.always)
+    def _discriminant(self) -> UInt8:
+        match self:
+            case .all:
+                return UInt8(0)
+            case .prefix:
+                return UInt8(1)
+            case .suffix:
+                return UInt8(2)
+
+    @inline(.always)
+    def __eq__(self, other: Self) -> Bool:
+        return self._discriminant() == other._discriminant()
+
+
+struct HtmlSink[origin: MutOrigin = MutUnsafeUntrackedOrigin](Movable, Writer):
     """Zero-allocation, sticky-failure UTF-8 HTML sink over a consumer-owned byte span.
 
     Supports direct writing into a `RegionAllocation` / stack `Array`, zero-write
@@ -454,8 +554,8 @@ struct HtmlSink[origin: MutOrigin = MutUntrackedOrigin](Movable, Writer):
     var _cap: Int
     var _len: Int
     var _counting: Bool
-    var _sse_prefix_mode: UInt8
-    var _stream_phase: UInt8
+    var _sse_prefix_mode: _SsePrefixMode
+    var _stream_phase: _StreamPhase
     var _emitting: Bool
     var _outlet_count: Int
     var _error: Optional[HtmlError]
@@ -463,15 +563,15 @@ struct HtmlSink[origin: MutOrigin = MutUntrackedOrigin](Movable, Writer):
     def __init__(
         out self,
         buf: Span[mut=True, UInt8, Self.origin],
-        stream_phase: UInt8 = _STREAM_PHASE_ALL,
+        stream_phase: _StreamPhase = .all,
     ):
         self._buf = buf
         self._cap = len(buf)
         self._len = 0
         self._counting = False
-        self._sse_prefix_mode = _SSE_PREFIX_NONE
+        self._sse_prefix_mode = .none
         self._stream_phase = stream_phase
-        self._emitting = stream_phase != _STREAM_PHASE_SUFFIX
+        self._emitting = stream_phase != .suffix
         self._outlet_count = 0
         self._error = None
 
@@ -480,24 +580,24 @@ struct HtmlSink[origin: MutOrigin = MutUntrackedOrigin](Movable, Writer):
         *,
         _counting_buf: Span[mut=True, UInt8, Self.origin],
         max_bytes: Int,
-        stream_phase: UInt8 = _STREAM_PHASE_ALL,
+        stream_phase: _StreamPhase = .all,
     ):
         self._buf = _counting_buf
         self._cap = max_bytes
         self._len = 0
         self._counting = True
-        self._sse_prefix_mode = _SSE_PREFIX_NONE
+        self._sse_prefix_mode = .none
         self._stream_phase = stream_phase
-        self._emitting = stream_phase != _STREAM_PHASE_SUFFIX
+        self._emitting = stream_phase != .suffix
         self._outlet_count = 0
         self._error = None
 
     @staticmethod
-    def measuring(max_bytes: Int) -> HtmlSink[MutUntrackedOrigin]:
+    def measuring(max_bytes: Int) -> HtmlSink[MutUnsafeUntrackedOrigin]:
         """Construct a zero-write measurement sink enforcing `max_bytes` and all security checks.
         """
-        var empty = Span[mut=True, UInt8, MutUntrackedOrigin]()
-        var sink = HtmlSink[MutUntrackedOrigin](
+        var empty = Span[mut=True, UInt8, MutUnsafeUntrackedOrigin]()
+        var sink = HtmlSink[MutUnsafeUntrackedOrigin](
             _counting_buf=empty, max_bytes=max_bytes
         )
         if max_bytes < 0:
@@ -507,14 +607,14 @@ struct HtmlSink[origin: MutOrigin = MutUntrackedOrigin](Movable, Writer):
         return sink^
 
     @staticmethod
-    def measuring_prefix(max_bytes: Int) -> HtmlSink[MutUntrackedOrigin]:
+    def measuring_prefix(max_bytes: Int) -> HtmlSink[MutUnsafeUntrackedOrigin]:
         """Measure bytes emitted strictly before the single `StreamOutletNode`.
         """
-        var empty = Span[mut=True, UInt8, MutUntrackedOrigin]()
-        var sink = HtmlSink[MutUntrackedOrigin](
+        var empty = Span[mut=True, UInt8, MutUnsafeUntrackedOrigin]()
+        var sink = HtmlSink[MutUnsafeUntrackedOrigin](
             _counting_buf=empty,
             max_bytes=max_bytes,
-            stream_phase=_STREAM_PHASE_PREFIX,
+            stream_phase=.prefix,
         )
         if max_bytes < 0:
             sink._error = HtmlError.memory(
@@ -523,14 +623,14 @@ struct HtmlSink[origin: MutOrigin = MutUntrackedOrigin](Movable, Writer):
         return sink^
 
     @staticmethod
-    def measuring_suffix(max_bytes: Int) -> HtmlSink[MutUntrackedOrigin]:
+    def measuring_suffix(max_bytes: Int) -> HtmlSink[MutUnsafeUntrackedOrigin]:
         """Measure bytes emitted strictly after the single `StreamOutletNode`.
         """
-        var empty = Span[mut=True, UInt8, MutUntrackedOrigin]()
-        var sink = HtmlSink[MutUntrackedOrigin](
+        var empty = Span[mut=True, UInt8, MutUnsafeUntrackedOrigin]()
+        var sink = HtmlSink[MutUnsafeUntrackedOrigin](
             _counting_buf=empty,
             max_bytes=max_bytes,
-            stream_phase=_STREAM_PHASE_SUFFIX,
+            stream_phase=.suffix,
         )
         if max_bytes < 0:
             sink._error = HtmlError.memory(
@@ -542,13 +642,13 @@ struct HtmlSink[origin: MutOrigin = MutUntrackedOrigin](Movable, Writer):
     def prefix[o: MutOrigin](buf: Span[mut=True, UInt8, o]) -> HtmlSink[o]:
         """Construct a sink emitting only the prefix before `StreamOutletNode`.
         """
-        return HtmlSink[o](buf, _STREAM_PHASE_PREFIX)
+        return HtmlSink[o](buf, .prefix)
 
     @staticmethod
     def suffix[o: MutOrigin](buf: Span[mut=True, UInt8, o]) -> HtmlSink[o]:
         """Construct a sink emitting only the balanced suffix after `StreamOutletNode`.
         """
-        return HtmlSink[o](buf, _STREAM_PHASE_SUFFIX)
+        return HtmlSink[o](buf, .suffix)
 
     @inline(.always)
     def is_emitting(self) -> Bool:
@@ -558,23 +658,25 @@ struct HtmlSink[origin: MutOrigin = MutUntrackedOrigin](Movable, Writer):
     def outlet_count(self) -> Int:
         return self._outlet_count
 
-    @inline(.always)
     def mark_stream_outlet(mut self):
         """Record a `StreamOutletNode` boundary and flip emission for prefix/suffix splits.
         """
-        if self._error:
+        guard not self._error else:
             return
         self._outlet_count += 1
-        if self._stream_phase == _STREAM_PHASE_PREFIX:
-            if self._outlet_count == 1:
-                self._emitting = False
-            else:
-                self._error = HtmlError.invalid_stream_outlet()
-        elif self._stream_phase == _STREAM_PHASE_SUFFIX:
-            if self._outlet_count == 1:
-                self._emitting = True
-            else:
-                self._error = HtmlError.invalid_stream_outlet()
+        match self._stream_phase:
+            case .prefix:
+                if self._outlet_count == 1:
+                    self._emitting = False
+                else:
+                    self._error = HtmlError.invalid_stream_outlet()
+            case .suffix:
+                if self._outlet_count == 1:
+                    self._emitting = True
+                else:
+                    self._error = HtmlError.invalid_stream_outlet()
+            case .all:
+                pass
 
     @inline(.always)
     def checkpoint(self) -> Int:
@@ -658,20 +760,19 @@ struct HtmlSink[origin: MutOrigin = MutUntrackedOrigin](Movable, Writer):
         """
         if case .some(err) = self._error:
             raise err.copy()
-        if self._outlet_count != 1:
+        guard self._outlet_count == 1 else:
             raise HtmlError.invalid_stream_outlet()
         return self._len
 
     @inline(.always)
-    def _set_sse_prefix_mode(mut self, mode: UInt8):
+    def _set_sse_prefix_mode(mut self, mode: _SsePrefixMode):
         self._sse_prefix_mode = mode
 
-    @inline(.always)
     def _write_raw_unchecked(mut self, bytes: Span[mut=False, UInt8, _]):
-        if self._error or not self._emitting:
+        guard self.is_emitting() else:
             return
         var n = len(bytes)
-        if n == 0:
+        guard n > 0 else:
             return
         if n > self._cap - self._len:
             self._error = HtmlError.memory(
@@ -690,12 +791,12 @@ struct HtmlSink[origin: MutOrigin = MutUntrackedOrigin](Movable, Writer):
 
     def write_bytes(mut self, bytes: Span[mut=False, UInt8, _]):
         """Write raw bytes into the sink (with bulk memcpy fast path)."""
-        if self._error or not self._emitting:
+        guard self.is_emitting() else:
             return
         var n = len(bytes)
-        if n == 0:
+        guard n > 0 else:
             return
-        if self._sse_prefix_mode == _SSE_PREFIX_NONE:
+        if self._sse_prefix_mode == .none:
             self._write_raw_unchecked(bytes)
             return
         # SSE multi-line mode: expand `\n` into `\ndata: elements ` or `\ndata: signals `
@@ -704,34 +805,40 @@ struct HtmlSink[origin: MutOrigin = MutUntrackedOrigin](Movable, Writer):
             if bytes[i] == UInt8(0x0A):
                 if i > run_start:
                     self._write_raw_unchecked(bytes[run_start:i])
-                if self._sse_prefix_mode == _SSE_PREFIX_ELEMENTS:
-                    self._write_raw_unchecked(
-                        StaticString("\ndata: elements ").as_bytes()
-                    )
-                else:
-                    self._write_raw_unchecked(
-                        StaticString("\ndata: signals ").as_bytes()
-                    )
+                match self._sse_prefix_mode:
+                    case .elements:
+                        self._write_raw_unchecked(
+                            StaticString("\ndata: elements ").as_bytes()
+                        )
+                    case .signals:
+                        self._write_raw_unchecked(
+                            StaticString("\ndata: signals ").as_bytes()
+                        )
+                    case .none:
+                        pass
                 if self._error:
                     return
                 run_start = i + 1
         if run_start < n:
             self._write_raw_unchecked(bytes[run_start:n])
 
-    @inline(.always)
     def write_byte(mut self, b: UInt8):
-        if self._error or not self._emitting:
+        guard self.is_emitting() else:
             return
-        if self._sse_prefix_mode != _SSE_PREFIX_NONE and b == UInt8(0x0A):
-            if self._sse_prefix_mode == _SSE_PREFIX_ELEMENTS:
-                self._write_raw_unchecked(
-                    StaticString("\ndata: elements ").as_bytes()
-                )
-            else:
-                self._write_raw_unchecked(
-                    StaticString("\ndata: signals ").as_bytes()
-                )
-            return
+        if b == UInt8(0x0A):
+            match self._sse_prefix_mode:
+                case .elements:
+                    self._write_raw_unchecked(
+                        StaticString("\ndata: elements ").as_bytes()
+                    )
+                    return
+                case .signals:
+                    self._write_raw_unchecked(
+                        StaticString("\ndata: signals ").as_bytes()
+                    )
+                    return
+                case .none:
+                    pass
         if self._len >= self._cap:
             self._error = HtmlError.memory(
                 MemoryError(
@@ -873,10 +980,10 @@ struct HtmlSink[origin: MutOrigin = MutUntrackedOrigin](Movable, Writer):
         neutralizes `javascript:` / `vbscript:` schemes (case-insensitively) to empty
         output. Safe URLs are emitted with full attribute escaping (and NUL rejection).
         """
-        if self._error or not self._emitting:
+        guard self.is_emitting() else:
             return
         var raw = url.as_bytes()
-        if not is_safe_url_bytes(raw):
+        guard is_safe_url_bytes(raw) else:
             # Neutralize dangerous scheme to empty string (matches Foldkit semantics).
             return
         self.write_escaped_bytes(raw)
@@ -884,10 +991,10 @@ struct HtmlSink[origin: MutOrigin = MutUntrackedOrigin](Movable, Writer):
     def write_strict_url(mut self, url: StringSpan):
         """Strict URL check: sets sticky `HtmlError.UnsafeUrl` on `javascript:`/`vbscript:`.
         """
-        if self._error or not self._emitting:
+        guard self.is_emitting() else:
             return
         var raw = url.as_bytes()
-        if not is_safe_url_bytes(raw):
+        guard is_safe_url_bytes(raw) else:
             self._error = HtmlError.unsafe_url()
             return
         self.write_escaped_bytes(raw)
@@ -895,7 +1002,7 @@ struct HtmlSink[origin: MutOrigin = MutUntrackedOrigin](Movable, Writer):
     def write_raw_text_checked(mut self, content: StringSpan):
         """Emit raw-text `<script>`/`<style>` content, refusing `\\0`, `</script`, `</style`, `<!--`.
         """
-        if self._error or not self._emitting:
+        guard self.is_emitting() else:
             return
         var mark = self._len
         var raw = content.as_bytes()
@@ -915,7 +1022,7 @@ struct HtmlSink[origin: MutOrigin = MutUntrackedOrigin](Movable, Writer):
     def write_comment_checked(mut self, comment: StringSpan):
         """Emit HTML comment body, refusing `\\0`, `-->`, `--!>`, leading `>`/`->`, trailing `<!-`.
         """
-        if self._error or not self._emitting:
+        guard self.is_emitting() else:
             return
         var mark = self._len
         var raw = comment.as_bytes()
@@ -935,7 +1042,7 @@ struct HtmlSink[origin: MutOrigin = MutUntrackedOrigin](Movable, Writer):
     def write_script_json_escaped(mut self, json: StringSpan):
         """Emit JSON safely inside `<script>` by escaping `<` -> `\\u003c`, `>` -> `\\u003e`, `&` -> `\\u0026`.
         """
-        if self._error or not self._emitting:
+        guard self.is_emitting() else:
             return
         var mark = self._len
         var raw = json.as_bytes()

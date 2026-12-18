@@ -569,18 +569,18 @@ struct _State(Movable, UnsafeAuditedCapture):
 
     def _unsafe_find(
         self, key: InvalidationKey
-    ) -> Optional[Pointer[_Revision, MutUntrackedOrigin]]:
+    ) -> Optional[Pointer[_Revision, MutUnsafeUntrackedOrigin]]:
         if self.fixed:
             for index in range(len(self.fixed.value())):
                 ref entry = self.fixed.value()._unsafe_at(index)
                 if entry.key.equals(key):
-                    return Pointer[_Revision, MutUntrackedOrigin](
+                    return Pointer[_Revision, MutUnsafeUntrackedOrigin](
                         unsafe_from_address=Int(Pointer(to=entry))
                     )
             return None
         if not self.head:
             return None
-        var current = Pointer[_Revision, MutUntrackedOrigin](
+        var current = Pointer[_Revision, MutUnsafeUntrackedOrigin](
             unsafe_from_address=Int(Pointer(to=self.head.value().value()))
         )
         while True:
@@ -588,7 +588,7 @@ struct _State(Movable, UnsafeAuditedCapture):
                 return current
             if not current[].next:
                 return None
-            current = Pointer[_Revision, MutUntrackedOrigin](
+            current = Pointer[_Revision, MutUnsafeUntrackedOrigin](
                 unsafe_from_address=Int(
                     Pointer(to=current[].next.value().value())
                 )
@@ -602,18 +602,18 @@ struct _State(Movable, UnsafeAuditedCapture):
 
 @fieldwise_init
 struct _Update(Movable):
-    var existing: Optional[Pointer[_Revision, MutUntrackedOrigin]]
+    var existing: Optional[Pointer[_Revision, MutUnsafeUntrackedOrigin]]
     var added: Optional[SlotLease[_Revision]]
     var fixed_added: Optional[_Revision]
     var next: Optional[SlotLease[Self]]
 
 
 struct _RevisionGuard(Movable):
-    var state: Pointer[_State, MutUntrackedOrigin]
+    var state: Pointer[_State, MutUnsafeUntrackedOrigin]
     var held: Bool
     var token: Int
 
-    def __init__(out self, state: Pointer[_State, MutUntrackedOrigin]):
+    def __init__(out self, state: Pointer[_State, MutUnsafeUntrackedOrigin]):
         self.state = state
         self.held = True
         var marker = 0
@@ -689,7 +689,7 @@ struct _PendingKeys(Movable):
 struct _Commit[C: Movable & Deinitable, apply: def(C) thin -> NoneType](
     Movable
 ):
-    var state: Pointer[_State, MutUntrackedOrigin]
+    var state: Pointer[_State, MutUnsafeUntrackedOrigin]
     var revision: UInt64
     var updates: Optional[SlotLease[_Update]]
     var capture: Self.C
@@ -699,7 +699,7 @@ struct _Commit[C: Movable & Deinitable, apply: def(C) thin -> NoneType](
 
     def __init__(
         out self,
-        state: Pointer[_State, MutUntrackedOrigin],
+        state: Pointer[_State, MutUnsafeUntrackedOrigin],
         revision: UInt64,
         var updates: Optional[SlotLease[_Update]],
         var capture: Self.C,
@@ -739,7 +739,7 @@ struct _Commit[C: Movable & Deinitable, apply: def(C) thin -> NoneType](
         else:
             self.state[].next_revision = self.revision + 1
         if self.updates:
-            var current = Pointer[_Update, MutUntrackedOrigin](
+            var current = Pointer[_Update, MutUnsafeUntrackedOrigin](
                 unsafe_from_address=Int(
                     Pointer(to=self.updates.value().value())
                 )
@@ -756,7 +756,7 @@ struct _Commit[C: Movable & Deinitable, apply: def(C) thin -> NoneType](
                     self.state[].count += 1
                 if not current[].next:
                     break
-                current = Pointer[_Update, MutUntrackedOrigin](
+                current = Pointer[_Update, MutUnsafeUntrackedOrigin](
                     unsafe_from_address=Int(
                         Pointer(to=current[].next.value().value())
                     )
@@ -775,7 +775,7 @@ struct _Commit[C: Movable & Deinitable, apply: def(C) thin -> NoneType](
 
 def _install[
     C: Movable & Deinitable, apply: def(C) thin -> NoneType
-](commit: Pointer[_Commit[C, apply], MutUntrackedOrigin],):
+](commit: Pointer[_Commit[C, apply], MutUnsafeUntrackedOrigin],):
     commit[].install()
 
 
@@ -1287,11 +1287,11 @@ struct PreparedInvalidationRegistry(Movable, UnsafeAuditedCapture):
             PreparedInvalidationBatch(commit.revision, selected^)
         )
         var context = RunContext()
-        var pointer = Pointer[_Commit[C, apply], MutUntrackedOrigin](
+        var pointer = Pointer[_Commit[C, apply], MutUnsafeUntrackedOrigin](
             unsafe_from_address=Int(Pointer(to=commit))
         )
         var outcome = pending._unsafe_poll_with_commit[
-            Pointer[_Commit[C, apply], MutUntrackedOrigin],
+            Pointer[_Commit[C, apply], MutUnsafeUntrackedOrigin],
             _install[C, apply],
         ](pointer, context)
         _ = commit.installed
@@ -1512,11 +1512,11 @@ struct PendingInvalidation[
                     self.commit.value().revision, self.batch.take()
                 )
             )
-        var pointer = Pointer[_Commit[Self.C, Self.apply], MutUntrackedOrigin](
+        var pointer = Pointer[_Commit[Self.C, Self.apply], MutUnsafeUntrackedOrigin](
             unsafe_from_address=Int(Pointer(to=self.commit.value()))
         )
         var outcome = self.publishing.value()._unsafe_poll_with_commit[
-            Pointer[_Commit[Self.C, Self.apply], MutUntrackedOrigin],
+            Pointer[_Commit[Self.C, Self.apply], MutUnsafeUntrackedOrigin],
             _install[Self.C, Self.apply],
         ](pointer, context)
         if not outcome:

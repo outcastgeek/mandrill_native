@@ -1,6 +1,6 @@
 """100% pure-Mojo `ReadThrough`, `DependentReadThrough`, `ScopedReadThrough`, and `ScopedDependentReadThrough`
 caches backed directly by `mpkgs/effect` cache and concurrency engines (0 FFI hops, 0 raw spinlocks,
-0 `MutUntrackedOrigin` casts).
+0 `MutUnsafeUntrackedOrigin` casts).
 
 Mirrors `crates/effect_server_web/src/cache.rs`:
 - `Retain` maps directly onto `effect.cache.CacheCapacity` (`disabled`, `coalescing` -> `no_retention`,
@@ -1656,7 +1656,7 @@ struct DependentReadThrough(Movable, UnsafeAuditedCapture):
 
     Backed by `effect.concurrent.AtomicRef`, `effect.cache.index.CacheList`,
     `effect.cache.index.CacheRevision`, and `effect.ProviderAdmission` (0 raw spinlocks,
-    0 `MutUntrackedOrigin` casts, 0 global heap backing).
+    0 `MutUnsafeUntrackedOrigin` casts, 0 global heap backing).
     """
 
     var _store: AtomicRef[_ReadThroughStore]

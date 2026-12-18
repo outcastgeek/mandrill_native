@@ -1,14 +1,11 @@
-"""Typed HTTP request model (`MerRequest[R]`) supporting both live ASGI 3.0 invocations
+"""Typed HTTP request model (`MerRequest`) supporting both live ASGI 3.0 invocations
 and zero-socket unit testing (`MerRequest.dummy(...)`) for `@mpkgs/mer`.
 
-Delegates 100% of request-body bounding, URL-encoded & multipart parsing, structured field
-extraction, RFC 9110 conditional validators, SSE `Last-Event-ID` cursor validation, Layer-1
-security/identity/OTel extension projections, and schema JSON parsing/encoding directly to
-`asgi`, `effect_server_web`, `effect_server_identity`, `effect_otel`, and sibling `mer.http.*`
-modules inside consumer-owned `R` regional budgets.
+Unparameterized value type owned inside `MerEnv` via `SlotLease[MerRequestState[Services]]`
+so tweens, views, lossless `EXCVIEW`, callbacks, and subrequests share one live mutable
+request instance without cyclic struct parameters or request cloning.
 """
 
-from std.builtin.rebind import rebind_var
 from std.collections import Array
 from std.collections.string import StringSpan
 from std.memory import unsafe_memcpy
@@ -58,6 +55,7 @@ from effect_server_web import (
     ascii_lower_eq,
     default_web_writer_policy,
     parse_json_with_schema,
+    query_param_value,
     read_scope_web_forwarded,
     read_scope_web_nonce,
 )
@@ -65,15 +63,20 @@ from effect_server_identity import ScopeIdentityGrant, read_scope_identity_grant
 from effect_otel import OtelRequestContext
 from effect_html import HtmlNode, render_to_allocation
 from ..acl import MerAclAce
+from ..identity_types import (
+    MerIdentity,
+    MerPermissionResult,
+    mer_evaluate_identity_permission,
+    project_scope_grant_to_identity,
+)
 from ..config.actions import ACTION_ROUTE, MerActionSpec
 from ..config.configurator import MerConfigSpec
 from ..config.conflicts import resolve_conflicts
-from ..config.env import MerEnv
-from ..config.extensions import MER_EXT_NONE
 from ..config.introspector import (
     active_route_full_pattern,
     active_route_index,
     active_static_view_prefix,
+    assert_permission_registered,
 )
 from .errors import HttpError, MerError
 from .json_writable import (
@@ -269,19 +272,17 @@ struct MerMatchEntry(
 
 
 # ---------------------------------------------------------------------------
-# 2. Typed Request Value (`MerRequest[R]`)
+# 2. Unparameterized Typed Request Value (`MerRequest`)
 # ---------------------------------------------------------------------------
 
 
-struct MerRequest[R: HasMemory & Deinitable = MerEnv[MER_EXT_NONE]](
-    Movable, UnsafeAuditedCapture
-):
+struct MerRequest(Movable, UnsafeAuditedCapture):
     """Per-request Pyramid-style request value carrying ASGI metadata, Layer-1 extension
     projections, Phase 0A input/validator/SSE/body operations, traversal metadata, staged
-    `response: MerResponseDraft`, and Effect construction helpers inside consumer `R` memory.
+    `response: MerResponseDraft`, Pyramid 2.0 security helpers, and Effect construction helpers.
 
     Supports both live ASGI invocations (`MerRequest.from_asgi`) and zero-socket unit tests
-    (`MerRequest.dummy`).
+    (`MerRequest.dummy`). Exclusively owned inside `MerEnv` via `SlotLease[MerRequestState]`.
     """
 
     var _is_live: Bool
@@ -311,7 +312,7 @@ struct MerRequest[R: HasMemory & Deinitable = MerEnv[MER_EXT_NONE]](
     var _matchdict: List[MerMatchEntry]
     var _route_table: Optional[AsgiRouteTable]
 
-    # Public Pyramid traversal / context / renderer / staged response metadata
+    # Public Pyramid traversal / context / renderer / staged response / tx metadata
     var view_name: String
     var subpath: List[String]
     var traversed: List[String]
@@ -325,11 +326,11 @@ struct MerRequest[R: HasMemory & Deinitable = MerEnv[MER_EXT_NONE]](
     var response: MerResponseDraft
     var max_render_bytes: Int
     var max_problem_bytes: Int
+    var _dbsession_doomed: Bool
 
     @staticmethod
     @inline(.always)
     def audit_capture():
-        require_owned_capture[Self.R]()
         require_owned_capture[PreparedMemory]()
         require_owned_capture[RegionAllocator]()
         AsgiScope.audit_capture()
@@ -399,6 +400,7 @@ struct MerRequest[R: HasMemory & Deinitable = MerEnv[MER_EXT_NONE]](
         self.response = MerResponseDraft()
         self.max_render_bytes = max_render_bytes
         self.max_problem_bytes = max_problem_bytes
+        self._dbsession_doomed = False
 
     # -----------------------------------------------------------------------
     # Constructors (`from_asgi` & `dummy`)
@@ -544,6 +546,42 @@ struct MerRequest[R: HasMemory & Deinitable = MerEnv[MER_EXT_NONE]](
             return sc.method_string()
         return self._dummy_method.copy()
 
+    def method_is_unsafe(self) -> Bool:
+        """Return True for RFC 9110 state-mutating methods (`POST`, `PUT`, `PATCH`, `DELETE`)."""
+        var m = self.method()
+        var mb = m.as_bytes()
+        return (
+            ascii_lower_eq(mb, "POST")
+            or ascii_lower_eq(mb, "PUT")
+            or ascii_lower_eq(mb, "PATCH")
+            or ascii_lower_eq(mb, "DELETE")
+        )
+
+    def dbsession_is_doomed(self) -> Bool:
+        """Return True iff the active `mer_tm` transaction was marked `.doom()`."""
+        return self._dbsession_doomed
+
+    def mark_dbsession_doomed(mut self):
+        """Mark the active `mer_tm` transaction doomed (forces rollback on exit)."""
+        self._dbsession_doomed = True
+
+    def clear_dbsession_doomed(mut self):
+        """Reset doomed flag on transaction boundary start/retry."""
+        self._dbsession_doomed = False
+
+    def query_param(self, name: StaticString) -> String:
+        """Convenience query-string lookup returning the decoded first value or `""`."""
+        var qs = self.query_string()
+        if qs.byte_length() == 0:
+            return String("")
+        return query_param_value(StringSpan(qs), name)
+
+    def is_websocket(self) -> Bool:
+        """Return True iff this request wraps a live ASGI WebSocket upgrade scope."""
+        if case .some(sc) = self._scope:
+            return sc.is_websocket()
+        return False
+
     def path(self) -> String:
         if case .some(sc) = self._scope:
             return sc.path_string()
@@ -616,6 +654,10 @@ struct MerRequest[R: HasMemory & Deinitable = MerEnv[MER_EXT_NONE]](
     def set_matched_route(mut self, id: UInt32, name: String):
         self._matched_route_id = id
         self._matched_route_name = name.copy()
+
+    def clear_matched_route(mut self):
+        self._matched_route_id = None
+        self._matched_route_name = String("")
 
     def attach_route_table(mut self, table: AsgiRouteTable) raises MemoryError:
         """Attach a shared handle to the mounted Phase 0A `AsgiRouteTable` (1 atomic refcount bump).
@@ -715,6 +757,75 @@ struct MerRequest[R: HasMemory & Deinitable = MerEnv[MER_EXT_NONE]](
         if case .some(ref g) = self._dummy_identity_grant:
             return g.copy()
         return None
+
+    def antiforgery_verified(self) -> Bool:
+        """Return True iff Layer-1 `identity_rs` `selected_antiforgery_stage` minted a valid
+        method+URI-bound `ProtectedRequestGrant` for this request.
+        """
+        if case .some(ref g) = self.identity_grant():
+            return g.has_protected_request_grant()
+        return False
+
+    def identity(self) -> MerIdentity:
+        """Pyramid 2.0 `request.identity`: project unforgeable `EXT_IDENTITY_GRANT`
+        (including user + role permission claims from `effect_identity_role_claims`) into `MerIdentity`.
+
+        Falls back to `self.principal_id` ONLY on zero-socket dummy requests (never on live ASGI scopes).
+        """
+        if case .some(ref grant) = self.identity_grant():
+            return project_scope_grant_to_identity(grant)
+        if not self._is_live:
+            if case .some(ref uid) = self.principal_id:
+                if uid.byte_length() > 0:
+                    return MerIdentity.authenticated_user(uid)
+        return MerIdentity.anonymous()
+
+    def authenticated_userid(self) -> Optional[String]:
+        """Pyramid 2.0 `request.authenticated_userid`: return authenticated user ID or `None`."""
+        var ident = self.identity()
+        if not ident.authenticated:
+            return None
+        if case .some(ref uid) = ident.userid:
+            return uid.copy()
+        return None
+
+    def is_authenticated(self) -> Bool:
+        """Pyramid 2.0 `request.is_authenticated`: return True iff authenticated."""
+        return self.identity().authenticated
+
+    def has_permission(self, permission: String) -> MerPermissionResult:
+        """Pyramid 2.0 `request.has_permission(permission)` over `self.context_acl_lineage`
+        (if non-empty) or projected RBAC/CBAC claims (always fail-closed).
+        """
+        return mer_evaluate_identity_permission(
+            self.identity(), self.context_acl_lineage, permission
+        )
+
+    def has_permission(
+        self, permission: String, acl_lineage: List[List[MerAclAce]]
+    ) -> MerPermissionResult:
+        """Pyramid 2.0 `request.has_permission(permission, context_acl)` over an explicit resource ACL lineage."""
+        return mer_evaluate_identity_permission(
+            self.identity(), acl_lineage, permission
+        )
+
+    def has_permission[
+        Cfg: MerConfigSpec, permission: StaticString
+    ](self) -> MerPermissionResult:
+        """Compile-time-checked Pyramid `request.has_permission[Cfg, "perm"]()`.
+
+        Verifies `permission` was declared via `Configurator.add_permission[permission]()`
+        whenever `Cfg` declares registered permissions, catching typos at compile time.
+        """
+        assert_permission_registered[Cfg.ActionsType, permission]()
+        return self.has_permission(String(permission))
+
+    def has_permission[
+        Cfg: MerConfigSpec, permission: StaticString
+    ](self, acl_lineage: List[List[MerAclAce]]) -> MerPermissionResult:
+        """Compile-time-checked Pyramid `request.has_permission[Cfg, "perm"](acl_lineage)`."""
+        assert_permission_registered[Cfg.ActionsType, permission]()
+        return self.has_permission(String(permission), acl_lineage)
 
     def otel_context(self) -> Optional[OtelRequestContext]:
         """Read projected `EXT_OTEL_CONTEXT` trace context via `effect_otel`."""
@@ -885,23 +996,26 @@ struct MerRequest[R: HasMemory & Deinitable = MerEnv[MER_EXT_NONE]](
     # -----------------------------------------------------------------------
 
     def _read_dummy_body_bounded[
-        E: Movable & Deinitable
-    ](self, max_bytes: Int) -> Effect[EncodingBytes, MerError[E], Self.R]:
+        E: Movable & Deinitable,
+        R: HasMemory & Deinitable,
+    ](self, max_bytes: Int) -> Effect[EncodingBytes, MerError[E], R]:
         if max_bytes < 0:
-            return self.fail[EncodingBytes, E](
+            return self.fail[EncodingBytes, E, R](
                 MerError[E].from_asgi(AsgiError.invalid())
             )
         var out: EncodingBytes
         try:
             out = EncodingBytes(self._construction)
         except mem_err:
-            return self.fail[EncodingBytes, E](MerError[E].from_memory(mem_err))
+            return self.fail[EncodingBytes, E, R](
+                MerError[E].from_memory(mem_err)
+            )
         if case .some(ref body_alloc) = self._dummy_body:
             var span = body_alloc.as_span()
             var n = len(span)
             if n > max_bytes:
                 _ = out^
-                return self.fail[EncodingBytes, E](
+                return self.fail[EncodingBytes, E, R](
                     MerError[E].from_asgi(AsgiError.output_limit())
                 )
             if n > 0:
@@ -910,18 +1024,19 @@ struct MerRequest[R: HasMemory & Deinitable = MerEnv[MER_EXT_NONE]](
                     out.extend(span)
                 except mem_err:
                     _ = out^
-                    return self.fail[EncodingBytes, E](
+                    return self.fail[EncodingBytes, E, R](
                         MerError[E].from_memory(mem_err)
                     )
-        return self.succeed[EncodingBytes, E](out^)
+        return self.succeed[EncodingBytes, E, R](out^)
 
     def _read_dummy_form[
-        E: Movable & Deinitable
-    ](self, policy: FormPolicy) -> Effect[MerFormParams, MerError[E], Self.R]:
+        E: Movable & Deinitable,
+        R: HasMemory & Deinitable,
+    ](self, policy: FormPolicy) -> Effect[MerFormParams, MerError[E], R]:
         try:
             _ = policy.to_c()
         except err:
-            return self.fail[MerFormParams, E](MerError[E].from_asgi(err))
+            return self.fail[MerFormParams, E, R](MerError[E].from_asgi(err))
         var params: MerFormParams
         try:
             if case .some(ref body_alloc) = self._dummy_body:
@@ -962,48 +1077,36 @@ struct MerRequest[R: HasMemory & Deinitable = MerEnv[MER_EXT_NONE]](
                     if same_key_count > policy.max_values_per_field:
                         raise AsgiError.output_limit()
         except err:
-            return self.fail[MerFormParams, E](MerError[E].from_asgi(err))
-        return self.succeed[MerFormParams, E](params^)
+            return self.fail[MerFormParams, E, R](MerError[E].from_asgi(err))
+        return self.succeed[MerFormParams, E, R](params^)
 
     def read_body_bounded[
-        E: Movable & Deinitable = NoneType,
-        R2: HasAsgiRequest & Deinitable = Self.R,
-    ](self, max_bytes: Int) -> Effect[
-        EncodingBytes, MerError[E], Self.R
-    ] where conforms_to(Self.R, HasAsgiRequest):
-        """Read HTTP request body into `R`-backed `EncodingBytes` enforcing explicit `max_bytes`.
-
-        Delegates to `asgi.asgi_read_http_body_bounded` on live requests and serves a bounded
-        copy of staged dummy body bytes on dummy requests.
-        """
-        comptime assert (
-            R2 == Self.R
-        ), "read_body_bounded R2 must match MerRequest R"
+        E: Movable & Deinitable,
+        R: HasAsgiRequest & Deinitable,
+    ](self, max_bytes: Int) -> Effect[EncodingBytes, MerError[E], R]:
+        """Read HTTP request body into `R`-backed `EncodingBytes` enforcing explicit `max_bytes`."""
         if self._is_live:
-            var c_r2: EffectConstruction[MerError[E], R2]
+            var c: EffectConstruction[MerError[E], R]
             try:
-                c_r2 = EffectConstruction[MerError[E], R2](
+                c = EffectConstruction[MerError[E], R](
                     self._construction.try_clone(), _mer_on_memory[E]
                 )
             except mem_err:
-                return Effect[EncodingBytes, MerError[E], Self.R].refused(
+                return Effect[EncodingBytes, MerError[E], R].refused(
                     mem_err^, _mer_on_memory[E]
                 )
-            var eff = asgi_read_http_body_bounded[
-                MerError[E], R2, _mer_on_asgi[E], _mer_on_memory[E]
-            ](c_r2, max_bytes)
-            return rebind_var[Effect[EncodingBytes, MerError[E], Self.R]](eff^)
-        return self._read_dummy_body_bounded[E](max_bytes)
+            return asgi_read_http_body_bounded[
+                MerError[E], R, _mer_on_asgi[E], _mer_on_memory[E]
+            ](c, max_bytes)
+        return self._read_dummy_body_bounded[E, R](max_bytes)
 
-    def read_body_bounded[
-        E: Movable & Deinitable = NoneType,
-    ](self, max_bytes: Int) -> Effect[
-        EncodingBytes, MerError[E], Self.R
-    ] where not conforms_to(Self.R, HasAsgiRequest):
-        """Read bounded dummy request body when `R` carries `HasMemory` without `HasAsgiRequest`.
-        """
+    def read_dummy_body_bounded[
+        E: Movable & Deinitable,
+        R: HasMemory & Deinitable,
+    ](self, max_bytes: Int) -> Effect[EncodingBytes, MerError[E], R]:
+        """Read bounded dummy request body when `R` carries `HasMemory` without `HasAsgiRequest`."""
         if self._is_live:
-            return self.fail[EncodingBytes, E](
+            return self.fail[EncodingBytes, E, R](
                 MerError[E].config(
                     String(
                         "live read_body_bounded requires R conforming to"
@@ -1011,117 +1114,100 @@ struct MerRequest[R: HasMemory & Deinitable = MerEnv[MER_EXT_NONE]](
                     )
                 )
             )
-        return self._read_dummy_body_bounded[E](max_bytes)
+        return self._read_dummy_body_bounded[E, R](max_bytes)
 
     def read_form[
-        E: Movable & Deinitable = NoneType,
-        R2: HasAsgiRequest & Deinitable = Self.R,
-    ](self, policy: FormPolicy) -> Effect[
-        MerFormParams, MerError[E], Self.R
-    ] where conforms_to(Self.R, HasAsgiRequest):
-        """Read and parse a URL-encoded form body into `self._payload_alloc` via `MerFormParams.read_form`.
-        """
-        comptime assert R2 == Self.R, "read_form R2 must match MerRequest R"
+        E: Movable & Deinitable,
+        R: HasAsgiRequest & Deinitable,
+    ](self, policy: FormPolicy) -> Effect[MerFormParams, MerError[E], R]:
+        """Read and parse a URL-encoded form body into `self._payload_alloc` via `MerFormParams.read_form`."""
         if self._is_live:
-            var c_r2: EffectConstruction[MerError[E], R2]
+            var c: EffectConstruction[MerError[E], R]
             var alloc_clone: RegionAllocator
             try:
-                c_r2 = EffectConstruction[MerError[E], R2](
+                c = EffectConstruction[MerError[E], R](
                     self._construction.try_clone(), _mer_on_memory[E]
                 )
                 alloc_clone = self._payload_alloc.try_clone()
             except mem_err:
-                return Effect[MerFormParams, MerError[E], Self.R].refused(
+                return Effect[MerFormParams, MerError[E], R].refused(
                     mem_err^, _mer_on_memory[E]
                 )
-            var eff = MerFormParams.read_form[MerError[E], R2](
-                c_r2, _mer_on_asgi[E], policy, alloc_clone^
+            return MerFormParams.read_form[MerError[E], R](
+                c, _mer_on_asgi[E], policy, alloc_clone^
             )
-            return rebind_var[Effect[MerFormParams, MerError[E], Self.R]](eff^)
-        return self._read_dummy_form[E](policy)
+        return self._read_dummy_form[E, R](policy)
 
-    def read_form[
-        E: Movable & Deinitable = NoneType,
-    ](self, policy: FormPolicy) -> Effect[
-        MerFormParams, MerError[E], Self.R
-    ] where not conforms_to(Self.R, HasAsgiRequest):
-        """Read and parse a dummy URL-encoded form body when `R` lacks `HasAsgiRequest`.
-        """
+    def read_dummy_form[
+        E: Movable & Deinitable,
+        R: HasMemory & Deinitable,
+    ](self, policy: FormPolicy) -> Effect[MerFormParams, MerError[E], R]:
+        """Read and parse a dummy URL-encoded form body when `R` lacks `HasAsgiRequest`."""
         if self._is_live:
-            return self.fail[MerFormParams, E](
+            return self.fail[MerFormParams, E, R](
                 MerError[E].config(
                     String(
                         "live read_form requires R conforming to HasAsgiRequest"
                     )
                 )
             )
-        return self._read_dummy_form[E](policy)
+        return self._read_dummy_form[E, R](policy)
 
     def read_accounted_multipart[
-        E: Movable & Deinitable = NoneType,
-        R2: HasAsgiRequest & Deinitable = Self.R,
+        E: Movable & Deinitable,
+        R: HasAsgiRequest & Deinitable,
     ](self, policy: AccountedMultipartPolicy) -> Effect[
-        MerFormParams, MerError[E], Self.R
-    ] where conforms_to(Self.R, HasAsgiRequest):
-        """Collect accounted non-file multipart fields into `self._payload_alloc` via `asgi.input`.
-        """
-        comptime assert (
-            R2 == Self.R
-        ), "read_accounted_multipart R2 must match MerRequest R"
+        MerFormParams, MerError[E], R
+    ]:
+        """Collect accounted non-file multipart fields into `self._payload_alloc` via `asgi.input`."""
         if not self._is_live:
-            return self.fail[MerFormParams, E](
+            return self.fail[MerFormParams, E, R](
                 MerError[E].config(
                     String(
                         "read_accounted_multipart requires a live ASGI request"
                     )
                 )
             )
-        var c_r2: EffectConstruction[MerError[E], R2]
+        var c: EffectConstruction[MerError[E], R]
         var alloc_clone: RegionAllocator
         try:
-            c_r2 = EffectConstruction[MerError[E], R2](
+            c = EffectConstruction[MerError[E], R](
                 self._construction.try_clone(), _mer_on_memory[E]
             )
             alloc_clone = self._payload_alloc.try_clone()
         except mem_err:
-            return Effect[MerFormParams, MerError[E], Self.R].refused(
+            return Effect[MerFormParams, MerError[E], R].refused(
                 mem_err^, _mer_on_memory[E]
             )
-        var eff = MerFormParams.read_accounted_multipart[MerError[E], R2](
-            c_r2, _mer_on_asgi[E], policy, alloc_clone^
+        return MerFormParams.read_accounted_multipart[MerError[E], R](
+            c, _mer_on_asgi[E], policy, alloc_clone^
         )
-        return rebind_var[Effect[MerFormParams, MerError[E], Self.R]](eff^)
 
     def open_multipart[
-        E: Movable & Deinitable = NoneType,
-        R2: HasAsgiRequest & Deinitable = Self.R,
+        E: Movable & Deinitable,
+        R: HasAsgiRequest & Deinitable,
     ](self, policy: MultipartPolicy) -> Effect[
-        MerMultipartStream, MerError[E], Self.R
-    ] where conforms_to(Self.R, HasAsgiRequest):
-        """Open a streaming backpressure `MerMultipartStream` via `asgi.input`.
-        """
-        comptime assert (
-            R2 == Self.R
-        ), "open_multipart R2 must match MerRequest R"
+        MerMultipartStream, MerError[E], R
+    ]:
+        """Open a streaming backpressure `MerMultipartStream` via `asgi.input`."""
         if not self._is_live:
-            return self.fail[MerMultipartStream, E](
+            return self.fail[MerMultipartStream, E, R](
                 MerError[E].config(
                     String("open_multipart requires a live ASGI request")
                 )
             )
-        var c_r2: EffectConstruction[MerError[E], R2]
+        var c: EffectConstruction[MerError[E], R]
         try:
-            c_r2 = EffectConstruction[MerError[E], R2](
+            c = EffectConstruction[MerError[E], R](
                 self._construction.try_clone(), _mer_on_memory[E]
             )
         except mem_err:
-            return Effect[MerMultipartStream, MerError[E], Self.R].refused(
+            return Effect[MerMultipartStream, MerError[E], R].refused(
                 mem_err^, _mer_on_memory[E]
             )
-        var eff = MerMultipartStream.open[MerError[E], R2](
-            c_r2, _mer_on_asgi[E], policy
+        return MerMultipartStream.open[MerError[E], R](
+            c, _mer_on_asgi[E], policy
         )
-        return rebind_var[Effect[MerMultipartStream, MerError[E], Self.R]](eff^)
 
     def check_validators[
         E: Movable & Deinitable = NoneType
@@ -1304,22 +1390,22 @@ struct MerRequest[R: HasMemory & Deinitable = MerEnv[MER_EXT_NONE]](
 
     def html_effect[
         Node: HtmlNode,
-        E: Movable & Deinitable = NoneType,
+        E: Movable & Deinitable,
+        R: HasMemory & Deinitable,
     ](
         self,
         node: Node,
         status_code: UInt16 = UInt16(200),
         max_bytes: Int = 0,
-    ) -> Effect[MerResponse, MerError[E], Self.R]:
-        """Render any `effect_html.HtmlNode` into an `Effect[MerResponse, MerError[E], Self.R]`.
-        """
+    ) -> Effect[MerResponse, MerError[E], R]:
+        """Render any `effect_html.HtmlNode` into an `Effect[MerResponse, MerError[E], R]`."""
         try:
             var resp = self.html[Node, E](
                 node, status_code=status_code, max_bytes=max_bytes
             )
-            return self.succeed[MerResponse, E](resp^)
+            return self.succeed[MerResponse, E, R](resp^)
         except err:
-            return self.fail[MerResponse, E](err^)
+            return self.fail[MerResponse, E, R](err^)
 
     def json[
         T: MerJsonWritable,
@@ -1345,22 +1431,22 @@ struct MerRequest[R: HasMemory & Deinitable = MerEnv[MER_EXT_NONE]](
 
     def json_effect[
         T: MerJsonWritable,
-        E: Movable & Deinitable = NoneType,
+        E: Movable & Deinitable,
+        R: HasMemory & Deinitable,
     ](
         self,
         value: T,
         status_code: UInt16 = UInt16(200),
         max_bytes: Int = 0,
-    ) -> Effect[MerResponse, MerError[E], Self.R]:
-        """Encode any `MerJsonWritable` value into an `Effect[MerResponse, MerError[E], Self.R]`.
-        """
+    ) -> Effect[MerResponse, MerError[E], R]:
+        """Encode any `MerJsonWritable` value into an `Effect[MerResponse, MerError[E], R]`."""
         try:
             var resp = self.json[T, E](
                 value, status_code=status_code, max_bytes=max_bytes
             )
-            return self.succeed[MerResponse, E](resp^)
+            return self.succeed[MerResponse, E, R](resp^)
         except err:
-            return self.fail[MerResponse, E](err^)
+            return self.fail[MerResponse, E, R](err^)
 
     def json_schema[
         Codec: JsonWritingCodec,
@@ -1969,61 +2055,61 @@ struct MerRequest[R: HasMemory & Deinitable = MerEnv[MER_EXT_NONE]](
 
     @inline(.always)
     def effect_construction[
-        E: Movable & Deinitable = NoneType
-    ](self) raises MemoryError -> EffectConstruction[MerError[E], Self.R]:
-        """Build a typed `EffectConstruction[MerError[E], Self.R]` from this request's memory.
-        """
-        return EffectConstruction[MerError[E], Self.R](
+        E: Movable & Deinitable,
+        R: HasMemory & Deinitable,
+    ](self) raises MemoryError -> EffectConstruction[MerError[E], R]:
+        """Build a typed `EffectConstruction[MerError[E], R]` from this request's memory."""
+        return EffectConstruction[MerError[E], R](
             self._construction.try_clone(), _mer_on_memory[E]
         )
 
     @inline(.always)
     def succeed[
         A: Movable & Deinitable,
-        E: Movable & Deinitable = NoneType,
-    ](self, var value: A) -> Effect[A, MerError[E], Self.R]:
-        """Construct a one-shot succeeded `Effect[A, MerError[E], Self.R]` in consumer memory.
-        """
-        var c: EffectConstruction[MerError[E], Self.R]
+        E: Movable & Deinitable,
+        R: HasMemory & Deinitable,
+    ](self, var value: A) -> Effect[A, MerError[E], R]:
+        """Construct a one-shot succeeded `Effect[A, MerError[E], R]` in consumer memory."""
+        var c: EffectConstruction[MerError[E], R]
         try:
-            c = EffectConstruction[MerError[E], Self.R](
+            c = EffectConstruction[MerError[E], R](
                 self._construction.try_clone(), _mer_on_memory[E]
             )
         except mem_err:
             _ = value^
-            return Effect[A, MerError[E], Self.R].refused(
+            return Effect[A, MerError[E], R].refused(
                 mem_err^, _mer_on_memory[E]
             )
-        return Effect[A, MerError[E], Self.R].from_result_once_with_storage(
+        return Effect[A, MerError[E], R].from_result_once_with_storage(
             c, Outcome[A, MerError[E]].success(value^)
         )
 
     @inline(.always)
     def fail[
         A: Movable & Deinitable,
-        E: Movable & Deinitable = NoneType,
-    ](self, var err: MerError[E]) -> Effect[A, MerError[E], Self.R]:
-        """Construct a one-shot failed `Effect[A, MerError[E], Self.R]` in consumer memory.
-        """
-        var c: EffectConstruction[MerError[E], Self.R]
+        E: Movable & Deinitable,
+        R: HasMemory & Deinitable,
+    ](self, var err: MerError[E]) -> Effect[A, MerError[E], R]:
+        """Construct a one-shot failed `Effect[A, MerError[E], R]` in consumer memory."""
+        var c: EffectConstruction[MerError[E], R]
         try:
-            c = EffectConstruction[MerError[E], Self.R](
+            c = EffectConstruction[MerError[E], R](
                 self._construction.try_clone(), _mer_on_memory[E]
             )
         except mem_err:
             _ = err^
-            return Effect[A, MerError[E], Self.R].refused(
+            return Effect[A, MerError[E], R].refused(
                 mem_err^, _mer_on_memory[E]
             )
-        return Effect[A, MerError[E], Self.R].from_result_once_with_storage(
+        return Effect[A, MerError[E], R].from_result_once_with_storage(
             c, Outcome[A, MerError[E]].failure(err^)
         )
 
     @inline(.always)
     def http_error[
         A: Movable & Deinitable,
-        E: Movable & Deinitable = NoneType,
-    ](self, var err: HttpError) -> Effect[A, MerError[E], Self.R]:
-        """Construct a failed `Effect[A, MerError[E], Self.R]` carrying a typed `HttpError`.
-        """
-        return self.fail[A, E](MerError[E].http(err^))
+        E: Movable & Deinitable,
+        R: HasMemory & Deinitable,
+    ](self, var err: HttpError) -> Effect[A, MerError[E], R]:
+        """Construct a failed `Effect[A, MerError[E], R]` carrying a typed `HttpError`."""
+        return self.fail[A, E, R](MerError[E].http(err^))

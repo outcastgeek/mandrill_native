@@ -13,7 +13,7 @@ from std.time import perf_counter, sleep
 
 
 def resize_attempt(
-    allocator: ProgramAllocator, pointer: Pointer[UInt8, MutUntrackedOrigin]
+    allocator: ProgramAllocator, pointer: Pointer[UInt8, MutUnsafeUntrackedOrigin]
 ) -> Int:
     try:
         return Int(allocator.unsafe_resize(pointer, 2 * 1024 * 1024, 64))
@@ -23,9 +23,9 @@ def resize_attempt(
 
 __async def competing_resize(
     allocator: ProgramAllocator,
-    pointer: Pointer[UInt8, MutUntrackedOrigin],
-    arrived: Pointer[Atomic[Int64], MutUntrackedOrigin],
-    release: Pointer[Atomic[Int64], MutUntrackedOrigin],
+    pointer: Pointer[UInt8, MutUnsafeUntrackedOrigin],
+    arrived: Pointer[Atomic[Int64], MutUnsafeUntrackedOrigin],
+    release: Pointer[Atomic[Int64], MutUnsafeUntrackedOrigin],
 ) raises -> Int:
     arrived[].store(1)
     while release[].load() == 0:
@@ -46,10 +46,10 @@ def verify_competing_resize() raises:
     original[unsafe_offset=1024 * 1024 - 1] = 73
     var arrived = Atomic[Int64](0)
     var release = Atomic[Int64](0)
-    var arrived_pointer = Pointer[Atomic[Int64], MutUntrackedOrigin](
+    var arrived_pointer = Pointer[Atomic[Int64], MutUnsafeUntrackedOrigin](
         unsafe_from_address=Int(Pointer(to=arrived))
     )
-    var release_pointer = Pointer[Atomic[Int64], MutUntrackedOrigin](
+    var release_pointer = Pointer[Atomic[Int64], MutUnsafeUntrackedOrigin](
         unsafe_from_address=Int(Pointer(to=release))
     )
     var startup = create_raising_task(start_resize_worker())
@@ -80,7 +80,7 @@ def verify_competing_resize() raises:
     assert_true(
         loser == -MemoryError.Busy or loser == -MemoryError.InvalidRange
     )
-    var retained = Pointer[UInt8, MutUntrackedOrigin](
+    var retained = Pointer[UInt8, MutUnsafeUntrackedOrigin](
         unsafe_from_address=winner
     )
     assert_equal(retained[unsafe_offset=0], 19)
@@ -220,7 +220,7 @@ def verify_bootstrap_activation() raises:
 
 
 def retained_allocator() raises MemoryError -> (
-    Tuple[ProgramAllocator, Pointer[UInt8, MutUntrackedOrigin]]
+    Tuple[ProgramAllocator, Pointer[UInt8, MutUnsafeUntrackedOrigin]]
 ):
     # Return only allocator custody; all public plan/region owners retire here.
     var plan = MemoryPlan(8192)
@@ -293,7 +293,7 @@ def verify_program_allocator() raises:
         assert_equal(second[unsafe_offset=index], UInt8(100 + index))
 
     var local = UInt8(73)
-    var unrelated = Pointer[UInt8, MutUntrackedOrigin](
+    var unrelated = Pointer[UInt8, MutUnsafeUntrackedOrigin](
         unsafe_from_address=Int(Pointer(to=local))
     )
     assert_true(not allocator.owns_address(unrelated))

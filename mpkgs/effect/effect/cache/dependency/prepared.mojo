@@ -146,7 +146,7 @@ struct _LoadOperation[
     ]
     var recipe: Effect[Self.Result, Self.Error, Self.R]
     var cursor: _GraphState[Self.Result, Self.Error, Self.R]
-    var environment: Pointer[Self.R, MutUntrackedOrigin]
+    var environment: Pointer[Self.R, MutUnsafeUntrackedOrigin]
     var context: RunContext
     var pool: PreparedDependencyPool[Self.D]
     var expected: Optional[DependencyWriterId]
@@ -171,7 +171,7 @@ struct _LoadOperation[
     ):
         self.recipe = recipe^
         self.cursor = _GraphState[Self.Result, Self.Error, Self.R]()
-        self.environment = Pointer[Self.R, MutUntrackedOrigin](
+        self.environment = Pointer[Self.R, MutUnsafeUntrackedOrigin](
             unsafe_from_address=Int(Pointer(to=env))
         )
         self.context = context^

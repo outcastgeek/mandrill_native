@@ -24,8 +24,8 @@ struct _NotificationListener(Movable, UnsafeAuditedCapture):
     var epoch: UInt64
     var notified: Bool
     var target: Optional[ReturnWaker]
-    var next: Optional[Pointer[_NotificationListener, MutUntrackedOrigin]]
-    var previous: Optional[Pointer[_NotificationListener, MutUntrackedOrigin]]
+    var next: Optional[Pointer[_NotificationListener, MutUnsafeUntrackedOrigin]]
+    var previous: Optional[Pointer[_NotificationListener, MutUnsafeUntrackedOrigin]]
 
     @staticmethod
     @inline(.always)
@@ -47,7 +47,7 @@ struct _NotificationState(Movable, UnsafeAuditedCapture):
     var listeners: Optional[SlotPool[_NotificationListener]]
     var capacity: Int
     var ordinary: Optional[PreparedMemory]
-    var first: Optional[Pointer[_NotificationListener, MutUntrackedOrigin]]
+    var first: Optional[Pointer[_NotificationListener, MutUnsafeUntrackedOrigin]]
 
     @staticmethod
     @inline(.always)
@@ -96,10 +96,10 @@ struct Notification(Movable, UnsafeAuditedCapture):
         var width = Self.listener_storage_bytes(listeners)
         var state = memory.reserve[_NotificationState]()
         var bytes = memory.allocate_bytes(width, CACHE_LINE_ALIGNMENT)
-        var pointer = Pointer[UInt8, MutUntrackedOrigin](
+        var pointer = Pointer[UInt8, MutUnsafeUntrackedOrigin](
             unsafe_from_address=bytes.address()
         )
-        var borrowed = BorrowedMemory[MutUntrackedOrigin](
+        var borrowed = BorrowedMemory[MutUnsafeUntrackedOrigin](
             pointer,
             len(bytes),
             listeners,
@@ -155,7 +155,7 @@ struct Notification(Movable, UnsafeAuditedCapture):
             .reserve[_NotificationListener]()
             .initialize(_NotificationListener())
         )
-        var pointer = Pointer[_NotificationListener, MutUntrackedOrigin](
+        var pointer = Pointer[_NotificationListener, MutUnsafeUntrackedOrigin](
             unsafe_from_address=listener.address()
         )
         with BlockingScopedLock(state[].gate):
@@ -301,12 +301,12 @@ struct NotificationRegistration(Movable, UnsafeAuditedCapture):
         _ = self._ordinary_listener^
         _ = self._owner^
 
-    def _pointer(self) -> Pointer[_NotificationListener, MutUntrackedOrigin]:
+    def _pointer(self) -> Pointer[_NotificationListener, MutUnsafeUntrackedOrigin]:
         if self._listener:
-            return Pointer[_NotificationListener, MutUntrackedOrigin](
+            return Pointer[_NotificationListener, MutUnsafeUntrackedOrigin](
                 unsafe_from_address=self._listener.value().address()
             )
-        return Pointer[_NotificationListener, MutUntrackedOrigin](
+        return Pointer[_NotificationListener, MutUnsafeUntrackedOrigin](
             unsafe_from_address=self._ordinary_listener.value().address()
         )
 

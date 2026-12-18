@@ -2207,6 +2207,20 @@ impl SqlClient {
         A: Send + 'static,
         R: Send + Sync + 'static,
     {
+        self.transaction_with_mode(sqlx::TursoTransactionMode::Immediate, body)
+    }
+
+    /// Run a scoped transaction Effect in an explicitly selected [`crate::SqlTransactionMode`]
+    /// (including Turso's native MVCC `SqlTransactionMode::Concurrent` -> `BEGIN CONCURRENT`).
+    pub fn transaction_with_mode<A, R>(
+        &self,
+        mode: sqlx::TursoTransactionMode,
+        body: impl Fn(SqlTransaction) -> Effect<A, SqlError, R> + Send + Sync + 'static,
+    ) -> Effect<A, SqlError, R>
+    where
+        A: Send + 'static,
+        R: Send + Sync + 'static,
+    {
         let body = match self
             .recipes()
             .and_then(|recipes| CapturedTransactionBody::capture_in_pool(recipes, body))
@@ -2214,7 +2228,8 @@ impl SqlClient {
             Ok(body) => body,
             Err(error) => return self.construction_refused(error),
         };
-        let factory = build_client_transaction_factory::<A, R>(Some((self.kernel.clone(), body)));
+        let factory =
+            build_client_transaction_factory_with_mode::<A, R>(Some((self.kernel.clone(), mode, body)));
         self.contextual_in(factory, None).0
     }
 
@@ -2242,6 +2257,16 @@ impl SqlClient {
         &self,
         body: impl FnOnce(SqlTransaction) -> Effect<A, SqlError, R> + Send + 'static,
     ) -> Effect<A, SqlError, R> {
+        self.transaction_once_with_mode(sqlx::TursoTransactionMode::Immediate, body)
+    }
+
+    /// Transfer one transaction callback in an explicitly selected [`crate::SqlTransactionMode`]
+    /// (including Turso's native MVCC `SqlTransactionMode::Concurrent` -> `BEGIN CONCURRENT`).
+    pub fn transaction_once_with_mode<A: Send + 'static, R: Send + Sync + 'static>(
+        &self,
+        mode: sqlx::TursoTransactionMode,
+        body: impl FnOnce(SqlTransaction) -> Effect<A, SqlError, R> + Send + 'static,
+    ) -> Effect<A, SqlError, R> {
         let body = match self
             .recipes()
             .and_then(|recipes| CapturedTransactionOnceBody::capture_in_pool(recipes, body))
@@ -2249,8 +2274,201 @@ impl SqlClient {
             Ok(body) => body,
             Err(error) => return self.construction_refused(error),
         };
-        let factory =
-            build_client_transaction_once_factory::<A, R>(Some((self.kernel.clone(), body)));
+        let factory = build_client_transaction_once_factory_with_mode::<A, R>(Some((
+            self.kernel.clone(),
+            mode,
+            body,
+        )));
+        self.contextual_in(factory, None).0
+    }
+
+    /// Execute a compile-time-checked `sqlx::query!` / `sqlx::Execute` statement directly on a
+    /// pooled connection lease without escaping `SqlClient`'s lifecycle management.
+    pub fn execute_checked<Q, R>(
+        &self,
+        make_query: impl Fn() -> Q + Send + Sync + 'static,
+    ) -> Effect<sqlx::TursoQueryResult, SqlError, R>
+    where
+        Q: sqlx::Execute<'static, Turso> + Send + 'static,
+        R: Send + Sync + 'static,
+    {
+        let kernel = self.kernel.clone();
+        let make_query = Arc::new(make_query);
+        let factory = move |_env: Arc<R>, context: NativeContext| {
+            let kernel = kernel.clone();
+            let make_query = Arc::clone(&make_query);
+            async move {
+                let cancellation = match context.cancellation() {
+                    Ok(cancellation) => cancellation,
+                    Err(error) => return Exit::Fail(SqlError::Memory(error)),
+                };
+                if cancellation.is_requested() {
+                    return Exit::Interrupted;
+                }
+                match crate::sql! {
+                    kernel_connection;
+                    kernel: &kernel,
+                    body: move |conn| {
+                        Box::pin(async move {
+                            use sqlx::Executor;
+                            conn.execute(make_query()).await.map_err(SqlError::Provider)
+                        })
+                    },
+                }
+                .await
+                {
+                    Ok(result) => Exit::Success(result),
+                    Err(error) => error.into_exit(),
+                }
+            }
+        };
+        self.contextual_in(factory, None).0
+    }
+
+    /// Fetch exactly one row from a compile-time-checked `sqlx::query!` / `sqlx::query_as!` query
+    /// directly through `SqlClient`'s pooled connection lease.
+    pub fn fetch_one_checked<F, A, R>(
+        &self,
+        make_query: impl Fn() -> sqlx::query::Map<'static, Turso, F, sqlx::TursoArguments>
+        + Send
+        + Sync
+        + 'static,
+    ) -> Effect<A, SqlError, R>
+    where
+        F: FnMut(sqlx::TursoRow) -> Result<A, sqlx::Error> + Send + 'static,
+        A: Send + Unpin + 'static,
+        R: Send + Sync + 'static,
+    {
+        let kernel = self.kernel.clone();
+        let make_query = Arc::new(make_query);
+        let factory = move |_env: Arc<R>, context: NativeContext| {
+            let kernel = kernel.clone();
+            let make_query = Arc::clone(&make_query);
+            async move {
+                let cancellation = match context.cancellation() {
+                    Ok(cancellation) => cancellation,
+                    Err(error) => return Exit::Fail(SqlError::Memory(error)),
+                };
+                if cancellation.is_requested() {
+                    return Exit::Interrupted;
+                }
+                match crate::sql! {
+                    kernel_connection;
+                    kernel: &kernel,
+                    body: move |conn| {
+                        Box::pin(async move {
+                            make_query()
+                                .fetch_one(conn)
+                                .await
+                                .map_err(map_checked_fetch_error)
+                        })
+                    },
+                }
+                .await
+                {
+                    Ok(row) => Exit::Success(row),
+                    Err(error) => error.into_exit(),
+                }
+            }
+        };
+        self.contextual_in(factory, None).0
+    }
+
+    /// Fetch an optional row from a compile-time-checked `sqlx::query!` / `sqlx::query_as!` query
+    /// directly through `SqlClient`'s pooled connection lease.
+    pub fn fetch_optional_checked<F, A, R>(
+        &self,
+        make_query: impl Fn() -> sqlx::query::Map<'static, Turso, F, sqlx::TursoArguments>
+        + Send
+        + Sync
+        + 'static,
+    ) -> Effect<Option<A>, SqlError, R>
+    where
+        F: FnMut(sqlx::TursoRow) -> Result<A, sqlx::Error> + Send + 'static,
+        A: Send + Unpin + 'static,
+        R: Send + Sync + 'static,
+    {
+        let kernel = self.kernel.clone();
+        let make_query = Arc::new(make_query);
+        let factory = move |_env: Arc<R>, context: NativeContext| {
+            let kernel = kernel.clone();
+            let make_query = Arc::clone(&make_query);
+            async move {
+                let cancellation = match context.cancellation() {
+                    Ok(cancellation) => cancellation,
+                    Err(error) => return Exit::Fail(SqlError::Memory(error)),
+                };
+                if cancellation.is_requested() {
+                    return Exit::Interrupted;
+                }
+                match crate::sql! {
+                    kernel_connection;
+                    kernel: &kernel,
+                    body: move |conn| {
+                        Box::pin(async move {
+                            make_query()
+                                .fetch_optional(conn)
+                                .await
+                                .map_err(SqlError::Provider)
+                        })
+                    },
+                }
+                .await
+                {
+                    Ok(row) => Exit::Success(row),
+                    Err(error) => error.into_exit(),
+                }
+            }
+        };
+        self.contextual_in(factory, None).0
+    }
+
+    /// Fetch all rows from a compile-time-checked `sqlx::query!` / `sqlx::query_as!` query directly
+    /// through `SqlClient`'s pooled connection lease.
+    pub fn fetch_all_checked<F, A, R>(
+        &self,
+        make_query: impl Fn() -> sqlx::query::Map<'static, Turso, F, sqlx::TursoArguments>
+        + Send
+        + Sync
+        + 'static,
+    ) -> Effect<Vec<A>, SqlError, R>
+    where
+        F: FnMut(sqlx::TursoRow) -> Result<A, sqlx::Error> + Send + 'static,
+        A: Send + Unpin + 'static,
+        R: Send + Sync + 'static,
+    {
+        let kernel = self.kernel.clone();
+        let make_query = Arc::new(make_query);
+        let factory = move |_env: Arc<R>, context: NativeContext| {
+            let kernel = kernel.clone();
+            let make_query = Arc::clone(&make_query);
+            async move {
+                let cancellation = match context.cancellation() {
+                    Ok(cancellation) => cancellation,
+                    Err(error) => return Exit::Fail(SqlError::Memory(error)),
+                };
+                if cancellation.is_requested() {
+                    return Exit::Interrupted;
+                }
+                match crate::sql! {
+                    kernel_connection;
+                    kernel: &kernel,
+                    body: move |conn| {
+                        Box::pin(async move {
+                            make_query()
+                                .fetch_all(conn)
+                                .await
+                                .map_err(SqlError::Provider)
+                        })
+                    },
+                }
+                .await
+                {
+                    Ok(rows) => Exit::Success(rows),
+                    Err(error) => error.into_exit(),
+                }
+            }
+        };
         self.contextual_in(factory, None).0
     }
 
@@ -3044,6 +3262,117 @@ impl SqlTransaction {
     ) -> Effect<A, SqlError, R> {
         session_native(self.session.clone(), storage, body)
     }
+
+    /// Execute a compile-time-checked `sqlx::query!` / `sqlx::Execute` statement directly inside
+    /// this active transaction without bypassing transaction ownership or cleanup guarantees.
+    pub fn execute_checked<Q, R>(
+        &self,
+        storage: &effect::EffectConstruction<R, SqlError>,
+        make_query: impl Fn() -> Q + Send + Sync + 'static,
+    ) -> Effect<sqlx::TursoQueryResult, SqlError, R>
+    where
+        Q: sqlx::Execute<'static, Turso> + Send + 'static,
+        R: Send + Sync + 'static,
+    {
+        let make_query = Arc::new(make_query);
+        session_native(self.session.clone(), storage, move |conn| {
+            let make_query = Arc::clone(&make_query);
+            Box::pin(async move {
+                use sqlx::Executor;
+                conn.execute(make_query()).await.map_err(SqlError::Provider)
+            })
+        })
+    }
+
+    /// Fetch exactly one row from a compile-time-checked `sqlx::query!` / `sqlx::query_as!` query
+    /// directly inside this active transaction.
+    pub fn fetch_one_checked<F, A, R>(
+        &self,
+        storage: &effect::EffectConstruction<R, SqlError>,
+        make_query: impl Fn() -> sqlx::query::Map<'static, Turso, F, sqlx::TursoArguments>
+        + Send
+        + Sync
+        + 'static,
+    ) -> Effect<A, SqlError, R>
+    where
+        F: FnMut(sqlx::TursoRow) -> Result<A, sqlx::Error> + Send + 'static,
+        A: Send + Unpin + 'static,
+        R: Send + Sync + 'static,
+    {
+        let make_query = Arc::new(make_query);
+        session_native(self.session.clone(), storage, move |conn| {
+            let make_query = Arc::clone(&make_query);
+            Box::pin(async move {
+                make_query()
+                    .fetch_one(conn)
+                    .await
+                    .map_err(map_checked_fetch_error)
+            })
+        })
+    }
+
+    /// Fetch an optional row from a compile-time-checked `sqlx::query!` / `sqlx::query_as!` query
+    /// directly inside this active transaction.
+    pub fn fetch_optional_checked<F, A, R>(
+        &self,
+        storage: &effect::EffectConstruction<R, SqlError>,
+        make_query: impl Fn() -> sqlx::query::Map<'static, Turso, F, sqlx::TursoArguments>
+        + Send
+        + Sync
+        + 'static,
+    ) -> Effect<Option<A>, SqlError, R>
+    where
+        F: FnMut(sqlx::TursoRow) -> Result<A, sqlx::Error> + Send + 'static,
+        A: Send + Unpin + 'static,
+        R: Send + Sync + 'static,
+    {
+        let make_query = Arc::new(make_query);
+        session_native(self.session.clone(), storage, move |conn| {
+            let make_query = Arc::clone(&make_query);
+            Box::pin(async move {
+                make_query()
+                    .fetch_optional(conn)
+                    .await
+                    .map_err(SqlError::Provider)
+            })
+        })
+    }
+
+    /// Fetch all rows from a compile-time-checked `sqlx::query!` / `sqlx::query_as!` query directly
+    /// inside this active transaction.
+    pub fn fetch_all_checked<F, A, R>(
+        &self,
+        storage: &effect::EffectConstruction<R, SqlError>,
+        make_query: impl Fn() -> sqlx::query::Map<'static, Turso, F, sqlx::TursoArguments>
+        + Send
+        + Sync
+        + 'static,
+    ) -> Effect<Vec<A>, SqlError, R>
+    where
+        F: FnMut(sqlx::TursoRow) -> Result<A, sqlx::Error> + Send + 'static,
+        A: Send + Unpin + 'static,
+        R: Send + Sync + 'static,
+    {
+        let make_query = Arc::new(make_query);
+        session_native(self.session.clone(), storage, move |conn| {
+            let make_query = Arc::clone(&make_query);
+            Box::pin(async move {
+                make_query()
+                    .fetch_all(conn)
+                    .await
+                    .map_err(SqlError::Provider)
+            })
+        })
+    }
+}
+
+/// Map `sqlx::Error::RowNotFound` to `SqlError::RowAbsent` while preserving all other provider errors.
+fn map_checked_fetch_error(error: sqlx::Error) -> SqlError {
+    if matches!(error, sqlx::Error::RowNotFound) {
+        SqlError::RowAbsent
+    } else {
+        SqlError::Provider(error)
+    }
 }
 
 /// Environment-selected SQL operations used directly inside `sql_with!/effect`! bodies.
@@ -3663,13 +3992,15 @@ async fn acquire_transaction_connection<A, C: SqlCancellationProbe>(
     Ok(connection)
 }
 
-/// Adapt an Effect-producing transaction body without losing defects raised during its construction.
+/// Open the admitted transaction lease in `mode`, execute the body and settle and dispose its session.
 #[expect(
+    clippy::too_many_arguments,
     clippy::result_large_err,
-    reason = "retains owned SQL diagnostics without an extra heap allocation"
+    reason = "internal helper mirrors run_transaction with explicit SqlTransactionMode and retains owned SQL diagnostics"
 )]
-async fn run_transaction<A: Send + 'static, R: Send + Sync + 'static>(
+async fn run_transaction_with_mode<A: Send + 'static, R: Send + Sync + 'static>(
     kernel: SqlKernel,
+    mode: sqlx::TursoTransactionMode,
     reservation: Option<crate::kernel::PreparedSqlCallbackSessionReservation>,
     connection: Option<sqlx::pool::PoolConnection<Turso>>,
     cleanup: Option<effect::CleanupFailures<SqlError>>,
@@ -3677,18 +4008,61 @@ async fn run_transaction<A: Send + 'static, R: Send + Sync + 'static>(
     context: NativeContext,
     body: impl FnOnce(SqlTransaction) -> Result<Effect<A, SqlError, R>, SqlError>,
 ) -> Exit<A, SqlError> {
-    run_transaction_async(kernel, reservation, connection, cleanup, env, context, move |tx, env, context| async move {
-        match catch_unwind(AssertUnwindSafe(|| body(tx))) {
-            Ok(Ok(program)) => effect::effect! { run_in_context; context: context, program: program, environment: env, }.await,
-            Ok(Err(error)) => error.into_exit(),
-            Err(panic) => Exit::Die(Defect::from_panic(panic)),
-        }
-    }).await
+    run_transaction_async_with_mode(
+        kernel,
+        mode,
+        reservation,
+        connection,
+        cleanup,
+        env,
+        context,
+        move |tx, env, context| async move {
+            match catch_unwind(AssertUnwindSafe(|| body(tx))) {
+                Ok(Ok(program)) => effect::effect! { run_in_context; context: context, program: program, environment: env, }.await,
+                Ok(Err(error)) => error.into_exit(),
+                Err(panic) => Exit::Die(Defect::from_panic(panic)),
+            }
+        },
+    )
+    .await
 }
 
-/// Open the admitted transaction lease, execute the body and settle and dispose its session.
+/// Open the admitted transaction lease in `Immediate` mode, execute the body and settle and dispose its session.
 async fn run_transaction_async<A, R, F>(
     kernel: SqlKernel,
+    reservation: Option<crate::kernel::PreparedSqlCallbackSessionReservation>,
+    connection: Option<sqlx::pool::PoolConnection<Turso>>,
+    cleanup: Option<effect::CleanupFailures<SqlError>>,
+    env: Arc<R>,
+    context: NativeContext,
+    body: impl FnOnce(SqlTransaction, Arc<R>, NativeContext) -> F,
+) -> Exit<A, SqlError>
+where
+    A: Send + 'static,
+    R: Send + Sync + 'static,
+    F: Future<Output = Exit<A, SqlError>>,
+{
+    run_transaction_async_with_mode(
+        kernel,
+        sqlx::TursoTransactionMode::Immediate,
+        reservation,
+        connection,
+        cleanup,
+        env,
+        context,
+        body,
+    )
+    .await
+}
+
+/// Open the admitted transaction lease in `mode`, execute the body and settle and dispose its session.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal helper mirrors run_transaction_async with explicit SqlTransactionMode"
+)]
+async fn run_transaction_async_with_mode<A, R, F>(
+    kernel: SqlKernel,
+    mode: sqlx::TursoTransactionMode,
     reservation: Option<crate::kernel::PreparedSqlCallbackSessionReservation>,
     connection: Option<sqlx::pool::PoolConnection<Turso>>,
     cleanup: Option<effect::CleanupFailures<SqlError>>,
@@ -3726,7 +4100,7 @@ where
             return Exit::Fail(SqlError::Memory(effect::memory::MemoryError::InvalidLayout));
         }
     };
-    let tx = match session.begin_direct().await {
+    let tx = match session.begin_direct_with_mode(mode).await {
         Ok(tx) => tx,
         Err(error) => {
             return finish_transaction_cleanup(error.into_exit(), None, cleanup, &session, None)
@@ -5259,6 +5633,108 @@ impl SqlSession {
         + 'static,
     ) -> Effect<A, SqlError, R> {
         session_native(self.session.clone(), storage, body)
+    }
+
+    /// Execute a compile-time-checked `sqlx::query!` / `sqlx::Execute` statement directly inside
+    /// this active session.
+    pub fn execute_checked<Q, R>(
+        &self,
+        storage: &effect::EffectConstruction<R, SqlError>,
+        make_query: impl Fn() -> Q + Send + Sync + 'static,
+    ) -> Effect<sqlx::TursoQueryResult, SqlError, R>
+    where
+        Q: sqlx::Execute<'static, Turso> + Send + 'static,
+        R: Send + Sync + 'static,
+    {
+        let make_query = Arc::new(make_query);
+        session_native(self.session.clone(), storage, move |conn| {
+            let make_query = Arc::clone(&make_query);
+            Box::pin(async move {
+                use sqlx::Executor;
+                conn.execute(make_query()).await.map_err(SqlError::Provider)
+            })
+        })
+    }
+
+    /// Fetch exactly one row from a compile-time-checked `sqlx::query!` / `sqlx::query_as!` query
+    /// directly inside this active session.
+    pub fn fetch_one_checked<F, A, R>(
+        &self,
+        storage: &effect::EffectConstruction<R, SqlError>,
+        make_query: impl Fn() -> sqlx::query::Map<'static, Turso, F, sqlx::TursoArguments>
+        + Send
+        + Sync
+        + 'static,
+    ) -> Effect<A, SqlError, R>
+    where
+        F: FnMut(sqlx::TursoRow) -> Result<A, sqlx::Error> + Send + 'static,
+        A: Send + Unpin + 'static,
+        R: Send + Sync + 'static,
+    {
+        let make_query = Arc::new(make_query);
+        session_native(self.session.clone(), storage, move |conn| {
+            let make_query = Arc::clone(&make_query);
+            Box::pin(async move {
+                make_query()
+                    .fetch_one(conn)
+                    .await
+                    .map_err(map_checked_fetch_error)
+            })
+        })
+    }
+
+    /// Fetch an optional row from a compile-time-checked `sqlx::query!` / `sqlx::query_as!` query
+    /// directly inside this active session.
+    pub fn fetch_optional_checked<F, A, R>(
+        &self,
+        storage: &effect::EffectConstruction<R, SqlError>,
+        make_query: impl Fn() -> sqlx::query::Map<'static, Turso, F, sqlx::TursoArguments>
+        + Send
+        + Sync
+        + 'static,
+    ) -> Effect<Option<A>, SqlError, R>
+    where
+        F: FnMut(sqlx::TursoRow) -> Result<A, sqlx::Error> + Send + 'static,
+        A: Send + Unpin + 'static,
+        R: Send + Sync + 'static,
+    {
+        let make_query = Arc::new(make_query);
+        session_native(self.session.clone(), storage, move |conn| {
+            let make_query = Arc::clone(&make_query);
+            Box::pin(async move {
+                make_query()
+                    .fetch_optional(conn)
+                    .await
+                    .map_err(SqlError::Provider)
+            })
+        })
+    }
+
+    /// Fetch all rows from a compile-time-checked `sqlx::query!` / `sqlx::query_as!` query directly
+    /// inside this active session.
+    pub fn fetch_all_checked<F, A, R>(
+        &self,
+        storage: &effect::EffectConstruction<R, SqlError>,
+        make_query: impl Fn() -> sqlx::query::Map<'static, Turso, F, sqlx::TursoArguments>
+        + Send
+        + Sync
+        + 'static,
+    ) -> Effect<Vec<A>, SqlError, R>
+    where
+        F: FnMut(sqlx::TursoRow) -> Result<A, sqlx::Error> + Send + 'static,
+        A: Send + Unpin + 'static,
+        R: Send + Sync + 'static,
+    {
+        let make_query = Arc::new(make_query);
+        session_native(self.session.clone(), storage, move |conn| {
+            let make_query = Arc::clone(&make_query);
+            Box::pin(async move {
+                make_query()
+                    .fetch_all(conn)
+                    .await
+                    .map_err(SqlError::Provider)
+            })
+        })
     }
 }
 impl SqlClient {
@@ -6832,19 +7308,32 @@ fn build_client_batch_factory<R: Send + Sync + 'static>(
 }
 
 /// Shared factory builder for [`SqlClient::transaction`] and its demand calculator.
+fn build_client_transaction_factory<A: Send + 'static, R: Send + Sync + 'static>(
+    state: Option<(SqlKernel, CapturedTransactionBody<A, R>)>,
+) -> impl demand_math::ContextFutureFactory<A, SqlError, R> {
+    build_client_transaction_factory_with_mode(
+        state.map(|(kernel, body)| (kernel, sqlx::TursoTransactionMode::Immediate, body)),
+    )
+}
+
+/// Shared factory builder for [`SqlClient::transaction_with_mode`].
 #[expect(
     clippy::result_large_err,
     reason = "retains owned SQL diagnostics without an extra heap allocation"
 )]
-fn build_client_transaction_factory<A: Send + 'static, R: Send + Sync + 'static>(
-    state: Option<(SqlKernel, CapturedTransactionBody<A, R>)>,
+fn build_client_transaction_factory_with_mode<A: Send + 'static, R: Send + Sync + 'static>(
+    state: Option<(
+        SqlKernel,
+        sqlx::TursoTransactionMode,
+        CapturedTransactionBody<A, R>,
+    )>,
 ) -> impl demand_math::ContextFutureFactory<A, SqlError, R> {
     move |env, context| {
         let prepared = state
             .as_ref()
-            .map(|(kernel, body)| (kernel.clone(), body.try_clone()));
+            .map(|(kernel, mode, body)| (kernel.clone(), *mode, body.try_clone()));
         async move {
-            let Some((kernel, body)) = prepared else {
+            let Some((kernel, mode, body)) = prepared else {
                 return Exit::Fail(SqlError::Memory(MemoryError::InvalidLayout));
             };
             let body = match body {
@@ -6867,8 +7356,9 @@ fn build_client_transaction_factory<A: Send + 'static, R: Send + Sync + 'static>
                 Ok(value) => value,
                 Err(error) => return Exit::Fail(SqlError::Memory(error)),
             };
-            run_transaction(
+            run_transaction_with_mode(
                 kernel,
+                mode,
                 reservation,
                 connection,
                 cleanup,
@@ -6882,19 +7372,32 @@ fn build_client_transaction_factory<A: Send + 'static, R: Send + Sync + 'static>
 }
 
 /// Shared factory builder for [`SqlClient::transaction_once`] and its demand calculator.
+fn build_client_transaction_once_factory<A: Send + 'static, R: Send + Sync + 'static>(
+    state: Option<(SqlKernel, CapturedTransactionOnceBody<A, R>)>,
+) -> impl demand_math::ContextFutureFactory<A, SqlError, R> {
+    build_client_transaction_once_factory_with_mode(
+        state.map(|(kernel, body)| (kernel, sqlx::TursoTransactionMode::Immediate, body)),
+    )
+}
+
+/// Shared factory builder for [`SqlClient::transaction_once_with_mode`].
 #[expect(
     clippy::result_large_err,
     reason = "retains owned SQL diagnostics without an extra heap allocation"
 )]
-fn build_client_transaction_once_factory<A: Send + 'static, R: Send + Sync + 'static>(
-    state: Option<(SqlKernel, CapturedTransactionOnceBody<A, R>)>,
+fn build_client_transaction_once_factory_with_mode<A: Send + 'static, R: Send + Sync + 'static>(
+    state: Option<(
+        SqlKernel,
+        sqlx::TursoTransactionMode,
+        CapturedTransactionOnceBody<A, R>,
+    )>,
 ) -> impl demand_math::ContextFutureFactory<A, SqlError, R> {
     move |env, context| {
         let prepared = state
             .as_ref()
-            .map(|(kernel, body)| (kernel.clone(), body.try_clone()));
+            .map(|(kernel, mode, body)| (kernel.clone(), *mode, body.try_clone()));
         async move {
-            let Some((kernel, body)) = prepared else {
+            let Some((kernel, mode, body)) = prepared else {
                 return Exit::Fail(SqlError::Memory(MemoryError::InvalidLayout));
             };
             let cancellation = match context.cancellation() {
@@ -6936,8 +7439,9 @@ fn build_client_transaction_once_factory<A: Send + 'static, R: Send + Sync + 'st
                 Ok(false) => return Exit::Fail(SqlError::Consumed),
                 Err(error) => return Exit::Fail(SqlError::Memory(error)),
             }
-            run_transaction(
+            run_transaction_with_mode(
                 kernel,
+                mode,
                 reservation,
                 connection,
                 cleanup,

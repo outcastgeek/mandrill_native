@@ -18,7 +18,7 @@ from ..memory.storage import PreparedMemory, MemoryError, SharedErasedLease
 struct _Key[Q: Movable & Deinitable](Movable):
     var owner: SharedErasedLease
     var invoke: def(
-        Pointer[UInt8, MutUntrackedOrigin], Self.Q
+        Pointer[UInt8, MutUnsafeUntrackedOrigin], Self.Q
     ) thin raises SchemaIssue -> EncodedBytes
 
     def try_clone(self) raises MemoryError -> Self:
@@ -106,7 +106,7 @@ struct RpcOperation[
     def _invoke_key[
         F: def(Self.Q) raises SchemaIssue -> EncodedBytes
     ](
-        owner: Pointer[UInt8, MutUntrackedOrigin], request: Self.Q
+        owner: Pointer[UInt8, MutUnsafeUntrackedOrigin], request: Self.Q
     ) raises SchemaIssue -> EncodedBytes:
         return owner.unsafe_bitcast[F]()[](request)
 

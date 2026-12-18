@@ -51,21 +51,21 @@ from ..config import (
     ActionEmpty,
     MER_EXT_OTEL,
     MerBudgetError,
-    MerConfig,
     MerSegmentPlan,
     validate_otel_demand,
 )
+from ..configurator import Configurator
 
 
 # ---------------------------------------------------------------------------
-# 1. Compile-Time `MerConfig` Include
+# 1. Compile-Time `Configurator` Include
 # ---------------------------------------------------------------------------
 
-comptime MerOtelInclude = MerConfig[ActionEmpty, MER_EXT_OTEL]
+comptime MerOtelInclude = Configurator[ActionEmpty, MER_EXT_OTEL]
 
 
 def mer_otel() -> MerOtelInclude:
-    """Return the opt-in `MerConfig` include enabling `MER_EXT_OTEL`."""
+    """Return the opt-in `Configurator` include enabling `MER_EXT_OTEL`."""
     return MerOtelInclude()
 
 

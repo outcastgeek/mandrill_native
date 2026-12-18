@@ -73,7 +73,7 @@ struct _AuthorityState[streams: Int, consumers: Int](
 
 struct _AuthorityGate[streams: Int, consumers: Int, origin: ImmOrigin](Movable):
     var state: Pointer[
-        _AuthorityState[Self.streams, Self.consumers], MutUntrackedOrigin
+        _AuthorityState[Self.streams, Self.consumers], MutUnsafeUntrackedOrigin
     ]
     var owner: ImmPointer[
         SharedSlot[_AuthorityState[Self.streams, Self.consumers]], Self.origin

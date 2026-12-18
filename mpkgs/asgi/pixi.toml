@@ -50,7 +50,7 @@ test-mojo = { depends-on = ["test-memory-isolation", "test-policy-exits", "test-
 # ---------------------------------------------------------------------------
 # Rust Bridge Clippy, Core & Wire Conformance Tests
 # ---------------------------------------------------------------------------
-test-rust-clippy = { cmd = "cargo clippy --offline --manifest-path mpkgs/asgi/rust/Cargo.toml --all-targets && cargo clippy --offline --manifest-path mpkgs/asgi/rust_program_allocator/Cargo.toml --all-targets", cwd = "../..", description = "Run strict clippy across both Rust ASGI bridge crates" }
+test-rust-clippy = { cmd = "cargo clippy --offline -p asgi-server-core --all-targets -- -D warnings && cargo clippy --offline -p mojo-program-allocator --all-features --all-targets -- -D warnings", cwd = "../..", description = "Run strict clippy across Rust ASGI bridge and unified ProgramAllocator crate" }
 test-rust = { cmd = "cargo test --offline --manifest-path mpkgs/asgi/rust/Cargo.toml", cwd = "../..", description = "Run Rust ASGI core & wire conformance tests (dev profile)" }
 test-rust-release = { cmd = "cargo test --release --offline --manifest-path mpkgs/asgi/rust/Cargo.toml", cwd = "../..", description = "Run Rust ASGI core & wire conformance tests (release profile)" }
 test-rust-core = { cmd = "cargo test --release --offline --manifest-path mpkgs/asgi/rust/Cargo.toml --test asgi_core_tests", cwd = "../..", description = "Run Rust ASGI memory, zero-copy, and bridge core tests" }

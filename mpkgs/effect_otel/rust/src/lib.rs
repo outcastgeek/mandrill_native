@@ -1,4 +1,4 @@
-//! `effect_otel_bridge` (`rlib` + `staticlib`): OpenTelemetry 0.32 Rust FFI bridge over
+//! `effect_otel_bridge` (`rlib`): OpenTelemetry 0.32 Rust FFI bridge over
 //! `crates/effect_otel`, `crates/effect_tracing`, and `crates/effect`.
 //!
 //! ZERO `#[global_allocator]`, ZERO `Box::new` bridge/context/stats handles, and ZERO hardcoded
@@ -1436,7 +1436,11 @@ fn start_prepared_providers(
 
     match start_exit {
         Exit::Success(owned) => Ok(owned),
-        Exit::Fail(_) => Err(OTEL_ERR_LIFECYCLE_ACQUIRE),
+        Exit::Fail(PreparedProviderLifecycleError::Acquire(_)) => Err(OTEL_ERR_LIFECYCLE_ACQUIRE),
+        Exit::Fail(PreparedProviderLifecycleError::Close(_)) => Err(OTEL_ERR_LIFECYCLE_CLOSE),
+        Exit::Fail(PreparedProviderLifecycleError::Observe(err)) => {
+            Err(BridgeStatus::from_memory(err).as_i32())
+        }
         Exit::Die(_) | Exit::Interrupted | Exit::FinalizationFailed(_) => {
             Err(BridgeStatus::Defect.as_i32())
         }

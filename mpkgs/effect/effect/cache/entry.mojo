@@ -35,8 +35,8 @@ struct IndexEntry[T: Movable & Deinitable](Movable, UnsafeAuditedCapture):
     def value(self) -> ref[self] Self.T:
         return self.owner.value()
 
-    def _unsafe_mut_pointer(self) -> Pointer[Self.T, MutUntrackedOrigin]:
-        return Pointer[Self.T, MutUntrackedOrigin](
+    def _unsafe_mut_pointer(self) -> Pointer[Self.T, MutUnsafeUntrackedOrigin]:
+        return Pointer[Self.T, MutUnsafeUntrackedOrigin](
             unsafe_from_address=Int(Pointer(to=self.owner.value()))
         )
 

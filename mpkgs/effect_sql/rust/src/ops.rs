@@ -1,18 +1,16 @@
-//! Non-blocking async SQL operations driven on `SharedTokioHandle` + `MojoWakeSlot`,
-//! zero-copy borrowed `SqlRowSet` & streaming `SqlCursorHandle`, and session/transaction handles.
+//! Non-blocking async SQL operations driven on `SharedTokioHandle` + `MojoWakeSlot`.
 //!
-//! Standalone operations route directly through `sql! { execute; ... }`,
-//! `sql! { first_prepared; ... }`, `SqlClient::query_into_rows_atomic_with_frames`, and
-//! `SqlClient::batch_into_rows_atomic_with_frames` on regional `RunFrames` using
-//! `PreparedSqlStatement` and `PreparedSqlBatch` (zero `Mutex<Option<SqlStatement>>`,
-//! zero global-heap FFI `Box` handles).
+//! Provides zero-copy borrowed `SqlRowSet`, row-returning `SqlBatchResultSet`, streaming
+//! `SqlCursorHandle`, and typed `SqlTransactionMode` (including native Turso MVCC `BEGIN CONCURRENT`).
 
 #[cfg(not(feature = "sync"))]
 use crate::abi::SqlErrorMeta;
 #[cfg(feature = "sync")]
 use crate::abi::SqlSyncStats;
 use crate::abi::{SqlBatchStatement, SqlOpOutcome, SqlParam, SqlStatus};
-use crate::client::{RegionalBatchVec, SqlBridgeInner, SqlEffectEnv, StagedSqlStatement};
+use crate::client::{
+    RegionalBatchVec, SqlBridgeInner, SqlEffectEnv, count_none, count_u64,
+};
 use crate::memory::REGION_SQL_META;
 #[cfg(feature = "sync")]
 use effect::EffectConstruction;
@@ -20,16 +18,16 @@ use effect::EffectConstruction;
 use effect::memory::MemoryError;
 use effect::memory::{RegionAllocator, RegionalOwner};
 use effect::{
-    Effect, PrimaryOutcomeRef, ResourceValue, effect, effect_fail, effect_from_option, effect_map,
-    effect_resource, effect_sync, effect_try_future, effect_using,
+    Effect, PrimaryOutcomeRef, ResourceValue, effect, effect_fail, effect_from_option,
+    effect_from_result, effect_map, effect_resource, effect_try_future,
 };
 use effect_sql::kernel::{NativeCursor, NativeSession};
 #[cfg(feature = "sync")]
 use effect_sql::sqlx::TursoConnection;
-use effect_sql::sqlx::{AssertSqlSafe, Column, Row, TursoRow, ValueRef};
+use effect_sql::sqlx::{Column, Row, TursoRow, ValueRef};
 use effect_sql::{
-    ColumnKey, PreparedSqlBatch, PreparedSqlBatchPool, PreparedSqlRows, PreparedSqlStatement,
-    RowDecoder, RowError, SqlError, row, sql,
+    ColumnKey, PreparedSqlBatch, PreparedSqlBatchItem, PreparedSqlRows, PreparedSqlStatement,
+    RowDecoder, RowError, SqlError, SqlOperation, SqlTransactionMode, row, sql,
 };
 #[cfg(feature = "sync")]
 use effect_sql::{NativeFuture, PreparedSqlOperationDemand, SqlClient, SqlSession};
@@ -49,12 +47,6 @@ fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
         Err(poisoned) => poisoned.into_inner(),
     }
 }
-
-/// Maximum statement count handled directly via static-arity `sql! { prepared_batch; ... }`.
-///
-/// Kept bounded at 8 so static `sql! { prepared_batch; ... }` expansions stay small under `-O3`;
-/// larger batches seamlessly take the regional `StagedBatch::Regional(RegionalBatchVec)` path.
-const MAX_PREPARED_BATCH_ARITY: usize = 8;
 
 /// Borrowed zero-copy result set retaining `PreparedSqlRows<TursoRow>` inside `REGION_SQL_ROWS`
 /// and row cells inside `REGION_SQL_ROW_LANES`.
@@ -92,6 +84,63 @@ impl SqlRowSet {
     #[must_use]
     pub fn row(&self, idx: usize) -> Option<&TursoRow> {
         self.rows.as_slice().get(idx)
+    }
+}
+
+/// Borrowed zero-copy row-returning batch result retaining `PreparedSqlRows<PreparedSqlBatchItem<TursoRow>>`
+/// inside `REGION_SQL_BATCHES` and row cells inside `REGION_SQL_ROW_LANES`.
+pub struct SqlBatchResultSet {
+    items: PreparedSqlRows<PreparedSqlBatchItem<TursoRow>>,
+    _client: Arc<SqlBridgeInner>,
+}
+
+impl SqlBatchResultSet {
+    /// Wrap a regional `PreparedSqlRows<PreparedSqlBatchItem<TursoRow>>` alongside the owning client.
+    #[must_use]
+    pub const fn new(
+        items: PreparedSqlRows<PreparedSqlBatchItem<TursoRow>>,
+        client: Arc<SqlBridgeInner>,
+    ) -> Self {
+        Self {
+            items,
+            _client: client,
+        }
+    }
+
+    /// Number of batch items (statement results and returned rows) retained in this result set.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.items.len()
+    }
+
+    /// Returns `true` when this batch result set contains zero items.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
+
+    /// Borrow item at ordinal `idx` without copying.
+    #[must_use]
+    pub fn item(&self, idx: usize) -> Option<&PreparedSqlBatchItem<TursoRow>> {
+        self.items.as_slice().get(idx)
+    }
+
+    /// Borrow the `TursoRow` for item `idx` when item `idx` is a returned row.
+    #[must_use]
+    pub fn row(&self, idx: usize) -> Option<&TursoRow> {
+        self.item(idx).and_then(|entry| entry.value.as_ref().right())
+    }
+
+    /// Sum `rows_affected()` across every statement result item in this batch.
+    #[must_use]
+    pub fn total_rows_affected(&self) -> u64 {
+        let mut total = 0u64;
+        for item in self.items.as_slice() {
+            if let Some(res) = item.value.as_ref().left() {
+                total = total.saturating_add(res.rows_affected());
+            }
+        }
+        total
     }
 }
 
@@ -136,7 +185,7 @@ pub fn row_get_i64(row: &TursoRow, col_idx: usize) -> Result<i64, SqlStatus> {
         .map_err(|_| SqlStatus::Decode)
 }
 
-/// Read `REAL` (`f64`) cell (accepts INTEGER or REAL per SQLite semantics).
+/// Read `REAL` (`f64`) cell (accepts INTEGER or REAL per Turso/SQL semantics).
 ///
 /// # Errors
 /// Returns `SqlStatus::Decode` if out of bounds, NULL, or wrong storage class.
@@ -180,9 +229,6 @@ pub struct SqlSessionHandle {
 }
 
 /// Streaming incremental cursor holding at most ONE live `TursoRow` cell at a time.
-///
-/// Advancing drops the previous `current_row` cell immediately before fetching the next row,
-/// enabling arbitrarily large `fold_rows` scans over a tiny fixed `rows_per_lane = 2` pool!
 pub struct SqlCursorHandle {
     cursor: tokio::sync::Mutex<Option<NativeCursor>>,
     current_row: Mutex<Option<TursoRow>>,
@@ -418,6 +464,17 @@ pub unsafe fn drop_row_set(ptr: *mut c_void) {
     }
 }
 
+/// Dropper helper for regional `*mut SqlBatchResultSet`.
+///
+/// # Safety
+/// `ptr` must be null or a unique live pointer produced by `regional_into_raw::<SqlBatchResultSet>`.
+pub unsafe fn drop_batch_result_set(ptr: *mut c_void) {
+    if !ptr.is_null() {
+        // SAFETY: `ptr` was allocated via `regional_into_raw::<SqlBatchResultSet>`.
+        drop(unsafe { regional_from_raw::<SqlBatchResultSet>(ptr) });
+    }
+}
+
 /// Dropper helper for regional `*mut SqlSessionHandle`.
 ///
 /// # Safety
@@ -440,56 +497,51 @@ pub unsafe fn drop_cursor_handle(ptr: *mut c_void) {
     }
 }
 
-/// Retain a `REGION_SQL_STATEMENTS` slot across an `Effect` execution via `effect_using!`,
-/// automatically releasing the slot on success, error, defect, or interruption.
-fn with_statement_slot<A: Send + 'static>(
-    slot: PreparedSqlStatement,
-    program: Effect<A, SqlError, SqlEffectEnv>,
-) -> Effect<A, SqlError, SqlEffectEnv> {
-    effect_using! {
-        acquire: effect_sync! {
-            once;
-            body: move || slot,
-        },
-        body: move |_slot| program.clone(),
-    }
+/// Shared row-count projector for `SqlRowSet`.
+#[allow(clippy::unnecessary_wraps)]
+fn count_row_set(rows: &SqlRowSet) -> Option<u64> {
+    Some(rows.len() as u64)
 }
 
-/// Build an `Effect` executing a staged statement via `sql! { execute; ... }` (standalone)
+/// Shared row-count projector for `Option<SqlRowSet>`.
+#[allow(clippy::unnecessary_wraps, clippy::ref_option)]
+fn count_opt_row_set(rows: &Option<SqlRowSet>) -> Option<u64> {
+    Some(rows.as_ref().map_or(0, |set| set.len() as u64))
+}
+
+/// Shared item-count projector for `SqlBatchResultSet`.
+#[allow(clippy::unnecessary_wraps)]
+fn count_batch_results(res: &SqlBatchResultSet) -> Option<u64> {
+    Some(res.len() as u64)
+}
+
+/// Build an `Effect` executing a prepared statement via `sql! { execute; ... }` (standalone)
 /// or `NativeSession::execute` (inside an active session/transaction/savepoint).
 pub fn execute_effect(
     client: &SqlBridgeInner,
     session_opt: Option<NativeSession>,
-    staged: StagedSqlStatement,
+    prepared: PreparedSqlStatement,
 ) -> Effect<u64, SqlError, SqlEffectEnv> {
-    if let Some(session) = session_opt {
-        return effect_try_future! {
+    let raw = if let Some(session) = session_opt {
+        effect_try_future! {
             once;
             body: move |_cancel| async move {
-                let (stmt, _slot) = staged.into_materialized()?;
+                let stmt = prepared.materialize()?;
                 let res = session.execute(stmt).await?;
                 Ok(res.rows_affected())
             },
-        };
-    }
-    match staged {
-        StagedSqlStatement::Prepared(prepared) => sql! {
+        }
+    } else {
+        sql! {
             execute;
             client: client.client,
             statement: prepared,
-        },
-        StagedSqlStatement::Dynamic { statement, slot } => with_statement_slot(
-            slot,
-            sql! {
-                execute;
-                client: client.client,
-                statement: statement,
-            },
-        ),
-    }
+        }
+    };
+    client.maybe_observe(SqlOperation::Execute, raw, count_u64)
 }
 
-/// Execute a staged statement via `sql! { execute; ... }` (standalone) or `NativeSession::execute`.
+/// Execute a prepared statement via `sql! { execute; ... }` (standalone) or `NativeSession::execute`.
 ///
 /// # Errors
 /// Propagates `SqlError` from materialization, session checkout, execution, or cleanup.
@@ -497,27 +549,24 @@ pub fn execute_effect(
 pub async fn run_execute(
     client: Arc<SqlBridgeInner>,
     session_opt: Option<NativeSession>,
-    staged: StagedSqlStatement,
+    prepared: PreparedSqlStatement,
 ) -> Result<u64, SqlError> {
-    let program = execute_effect(&client, session_opt, staged);
+    let program = execute_effect(&client, session_opt, prepared);
     client.run_sql_effect(program).await
 }
 
 /// Build an `Effect` reading a single `i64` scalar from column 0 of the first row.
-///
-/// Uses `sql! { first_prepared; ... }` + `row! { project: ... }` + `effect! { bind; ... }`
-/// + `effect_from_option!` for standalone calls, or `NativeSession::first` inside a session.
 #[allow(clippy::result_large_err)]
 pub fn scalar_i64_effect(
     client: &SqlBridgeInner,
     session_opt: Option<NativeSession>,
-    staged: StagedSqlStatement,
+    prepared: PreparedSqlStatement,
 ) -> Effect<i64, SqlError, SqlEffectEnv> {
-    if let Some(session) = session_opt {
-        return effect_try_future! {
+    let raw = if let Some(session) = session_opt {
+        effect_try_future! {
             once;
             body: move |_cancel| async move {
-                let (stmt, _slot) = staged.into_materialized()?;
+                let stmt = prepared.materialize()?;
                 let row = session.first(stmt).await?.ok_or(SqlError::RowAbsent)?;
                 row.try_get::<i64, _>(0).map_err(|source| {
                     SqlError::Decode(RowError::Native {
@@ -526,48 +575,147 @@ pub fn scalar_i64_effect(
                     })
                 })
             },
+        }
+    } else {
+        let decoder: RowDecoder<i64, SqlEffectEnv> = row! {
+            project: |row: &TursoRow| {
+                row.try_get::<i64, _>(0).map_err(|source| RowError::Native {
+                    column: ColumnKey::Ordinal(0),
+                    source,
+                })
+            },
         };
-    }
-    let decoder: RowDecoder<i64, SqlEffectEnv> = row! {
-        project: |row: &TursoRow| {
-            row.try_get::<i64, _>(0).map_err(|source| RowError::Native {
-                column: ColumnKey::Ordinal(0),
-                source,
-            })
-        },
-    };
-    let first_opt = match staged {
-        StagedSqlStatement::Prepared(prepared) => sql! {
+        let first_opt = sql! {
             first_prepared;
             client: client.client,
             statement: prepared,
             decoder: decoder,
-        },
-        StagedSqlStatement::Dynamic { statement, slot } => with_statement_slot(
-            slot,
-            sql! {
-                first_prepared;
-                client: client.client,
-                statement: statement,
-                decoder: decoder,
+        };
+        effect! {
+            bind;
+            program: first_opt,
+            body: |opt: Option<i64>| effect_from_option! {
+                once;
+                value: opt,
+                missing: || SqlError::RowAbsent,
             },
-        ),
+        }
     };
-    effect! {
-        bind;
-        program: first_opt,
-        body: |opt: Option<i64>| effect_from_option! {
+    client.maybe_observe(SqlOperation::Scalar, raw, count_none::<i64>)
+}
+
+/// Build an `Effect` reading a single `f64` scalar from column 0 of the first row.
+#[allow(clippy::result_large_err)]
+pub fn scalar_f64_effect(
+    client: &SqlBridgeInner,
+    session_opt: Option<NativeSession>,
+    prepared: PreparedSqlStatement,
+) -> Effect<f64, SqlError, SqlEffectEnv> {
+    let raw = if let Some(session) = session_opt {
+        effect_try_future! {
             once;
-            value: opt,
-            missing: || SqlError::RowAbsent,
-        },
+            body: move |_cancel| async move {
+                let stmt = prepared.materialize()?;
+                let row = session.first(stmt).await?.ok_or(SqlError::RowAbsent)?;
+                row.try_get::<f64, _>(0).map_err(|source| {
+                    SqlError::Decode(RowError::Native {
+                        column: ColumnKey::Ordinal(0),
+                        source,
+                    })
+                })
+            },
+        }
+    } else {
+        let decoder: RowDecoder<f64, SqlEffectEnv> = row! {
+            project: |row: &TursoRow| {
+                row.try_get::<f64, _>(0).map_err(|source| RowError::Native {
+                    column: ColumnKey::Ordinal(0),
+                    source,
+                })
+            },
+        };
+        let first_opt = sql! {
+            first_prepared;
+            client: client.client,
+            statement: prepared,
+            decoder: decoder,
+        };
+        effect! {
+            bind;
+            program: first_opt,
+            body: |opt: Option<f64>| effect_from_option! {
+                once;
+                value: opt,
+                missing: || SqlError::RowAbsent,
+            },
+        }
+    };
+    client.maybe_observe(SqlOperation::Scalar, raw, count_none::<f64>)
+}
+
+/// Wrap one optional `TursoRow` into a 1-row `SqlRowSet` inside `REGION_SQL_ROWS`.
+#[allow(clippy::result_large_err)]
+fn wrap_optional_row(
+    client: Arc<SqlBridgeInner>,
+    row_opt: Option<TursoRow>,
+) -> Result<Option<SqlRowSet>, SqlError> {
+    let Some(row) = row_opt else {
+        return Ok(None);
+    };
+    let mut builder = client.rows_pool.reserve().map_err(SqlError::Memory)?;
+    if builder.try_push(row).is_err() {
+        return Err(SqlError::RowLimit {
+            limit: builder.capacity(),
+        });
     }
+    Ok(Some(SqlRowSet::new(builder.finish(), client)))
+}
+
+/// Build an `Effect` fetching at most the first matching row into `Option<SqlRowSet>`
+/// without failing with `RowLimit` when additional rows exist.
+#[allow(clippy::result_large_err)]
+pub fn first_row_effect(
+    client: &Arc<SqlBridgeInner>,
+    session_opt: Option<NativeSession>,
+    prepared: PreparedSqlStatement,
+) -> Effect<Option<SqlRowSet>, SqlError, SqlEffectEnv> {
+    let raw = if let Some(session) = session_opt {
+        let body_client = Arc::clone(client);
+        effect_try_future! {
+            once;
+            body: move |_cancel| async move {
+                let stmt = prepared.materialize()?;
+                let row_opt = session.first(stmt).await?;
+                wrap_optional_row(body_client, row_opt)
+            },
+        }
+    } else {
+        let decoder: RowDecoder<TursoRow, SqlEffectEnv> = row! {
+            project: |row: &TursoRow| Ok::<TursoRow, RowError>(row.clone()),
+        };
+        let first_opt = sql! {
+            first_prepared;
+            client: client.client,
+            statement: prepared,
+            decoder: decoder,
+        };
+        let body_client = Arc::clone(client);
+        effect! {
+            bind;
+            program: first_opt,
+            body: move |opt: Option<TursoRow>| {
+                let res = wrap_optional_row(Arc::clone(&body_client), opt);
+                effect_from_result! {
+                    once;
+                    result: res,
+                }
+            },
+        }
+    };
+    client.maybe_observe(SqlOperation::First, raw, count_opt_row_set)
 }
 
 /// Execute a query and return a single `i64` scalar from column 0 of the first row.
-///
-/// Uses `sql! { first_prepared; ... }` for standalone calls (backed by `PreparedSqlRowLanes`
-/// and `PreparedCleanupConfig`) or `NativeSession::first` when running inside a session.
 ///
 /// # Errors
 /// Returns `SqlError::RowAbsent` if no rows match, `SqlError::Decode` on type mismatch, or provider errors.
@@ -575,9 +723,9 @@ pub fn scalar_i64_effect(
 pub async fn run_scalar_i64(
     client: Arc<SqlBridgeInner>,
     session_opt: Option<NativeSession>,
-    staged: StagedSqlStatement,
+    prepared: PreparedSqlStatement,
 ) -> Result<i64, SqlError> {
-    let program = scalar_i64_effect(&client, session_opt, staged);
+    let program = scalar_i64_effect(&client, session_opt, prepared);
     client.run_sql_effect(program).await
 }
 
@@ -586,10 +734,10 @@ pub async fn run_scalar_i64(
 async fn query_rows_on_session(
     client: &SqlBridgeInner,
     session: &NativeSession,
-    staged: StagedSqlStatement,
+    prepared: PreparedSqlStatement,
 ) -> Result<PreparedSqlRows<TursoRow>, SqlError> {
     let mut builder = client.rows_pool.reserve().map_err(SqlError::Memory)?;
-    let (stmt, _slot) = staged.into_materialized()?;
+    let stmt = prepared.materialize()?;
     let mut cursor = session.incremental_cursor(stmt).await?;
     while let Some(row) = cursor.next_row().await? {
         if builder.try_push(row).is_err() {
@@ -611,106 +759,88 @@ async fn query_rows_on_session(
 }
 
 /// Build an `Effect` executing a query into `SqlRowSet`.
-///
-/// Uses `SqlClient::query_into_rows_atomic_with_frames` for standalone authoritative clients,
-/// `effect_resource!` acquiring/releasing a `NativeSession` for standalone read-only/replica
-/// queries, or `NativeSession::incremental_cursor` for in-session queries.
 #[allow(clippy::result_large_err)]
 pub fn query_rows_effect(
     client: Arc<SqlBridgeInner>,
     session_opt: Option<NativeSession>,
-    staged: StagedSqlStatement,
+    prepared: PreparedSqlStatement,
 ) -> Effect<SqlRowSet, SqlError, SqlEffectEnv> {
-    if let Some(session) = session_opt {
-        return effect_try_future! {
+    let obs_client = Arc::clone(&client);
+    let raw = if let Some(session) = session_opt {
+        effect_try_future! {
             once;
             body: move |_cancel| async move {
-                let rows = query_rows_on_session(&client, &session, staged).await?;
+                let rows = query_rows_on_session(&client, &session, prepared).await?;
                 Ok(SqlRowSet::new(rows, client))
             },
-        };
-    }
-    if !client.is_sync_replica && !client.is_read_only {
+        }
+    } else if !client.is_sync_replica && !client.is_read_only {
         let decoder: RowDecoder<TursoRow, SqlEffectEnv> = row! {
             project: |row: &TursoRow| Ok::<TursoRow, RowError>(row.clone()),
         };
-        let rows_program = match staged {
-            StagedSqlStatement::Prepared(prepared) => {
-                let (program, _demand) = client.client.query_into_rows_atomic_with_frames(
-                    prepared,
-                    decoder,
-                    Arc::clone(&client.rows_pool),
-                );
-                program
-            }
-            StagedSqlStatement::Dynamic { statement, slot } => {
-                let (program, _demand) = client.client.query_into_rows_atomic_with_frames(
-                    statement,
-                    decoder,
-                    Arc::clone(&client.rows_pool),
-                );
-                with_statement_slot(slot, program)
-            }
-        };
+        let (rows_program, _demand) = client.client.query_into_rows_atomic_with_frames(
+            prepared,
+            decoder,
+            Arc::clone(&client.rows_pool),
+        );
         let row_client = Arc::clone(&client);
-        return effect_map! {
+        effect_map! {
             program: rows_program,
             map: move |rows| SqlRowSet::new(rows, Arc::clone(&row_client)),
+        }
+    } else {
+        let storage = match client.construction() {
+            Ok(storage) => storage,
+            Err(err) => {
+                return effect_fail! {
+                    error: SqlError::Memory(err),
+                };
+            }
         };
-    }
-    let storage = match client.construction() {
-        Ok(storage) => storage,
-        Err(err) => {
-            return effect_fail! {
-                error: SqlError::Memory(err),
-            };
+        let staged_cell = match storage.capture(Mutex::new(Some(prepared))) {
+            Ok(cell) => cell,
+            Err(err) => return Effect::construction_refused(&storage, err),
+        };
+        let acquire_client = Arc::clone(&client);
+        effect_resource! {
+            acquire: effect_try_future! {
+                body: move |_cancel| {
+                    let kernel = Arc::clone(&acquire_client).client.kernel().clone();
+                    async move { kernel.session().await }
+                },
+            },
+            body: move |session_handle: ResourceValue<NativeSession>| {
+                let body_client = Arc::clone(&client);
+                let body_staged = match staged_cell.try_clone() {
+                    Ok(cell) => cell,
+                    Err(err) => return Effect::construction_refused(&storage, err),
+                };
+                effect_try_future! {
+                    once;
+                    body: move |_cancel| async move {
+                        let session = session_handle
+                            .with(Clone::clone)
+                            .map_err(|_| SqlError::InactiveSession)?;
+                        let prepared = lock_unpoisoned(body_staged.value())
+                            .take()
+                            .ok_or(SqlError::Consumed)?;
+                        let rows = query_rows_on_session(&body_client, &session, prepared).await?;
+                        Ok(SqlRowSet::new(rows, body_client))
+                    },
+                }
+            },
+            release: move |session: NativeSession, _primary: PrimaryOutcomeRef<'_, SqlError>| {
+                effect_resource! {
+                    release_try_future;
+                    body: move |_cancel| async move { session.close().await },
+                }
+            },
         }
     };
-    let staged_cell = match storage.capture(Mutex::new(Some(staged))) {
-        Ok(cell) => cell,
-        Err(err) => return Effect::construction_refused(&storage, err),
-    };
-    let acquire_client = Arc::clone(&client);
-    effect_resource! {
-        acquire: effect_try_future! {
-            body: move |_cancel| {
-                let kernel = Arc::clone(&acquire_client).client.kernel().clone();
-                async move { kernel.session().await }
-            },
-        },
-        body: move |session_handle: ResourceValue<NativeSession>| {
-            let body_client = Arc::clone(&client);
-            let body_staged = match staged_cell.try_clone() {
-                Ok(cell) => cell,
-                Err(err) => return Effect::construction_refused(&storage, err),
-            };
-            effect_try_future! {
-                once;
-                body: move |_cancel| async move {
-                    let session = session_handle
-                        .with(Clone::clone)
-                        .map_err(|_| SqlError::InactiveSession)?;
-                    let staged = lock_unpoisoned(body_staged.value())
-                        .take()
-                        .ok_or(SqlError::Consumed)?;
-                    let rows = query_rows_on_session(&body_client, &session, staged).await?;
-                    Ok(SqlRowSet::new(rows, body_client))
-                },
-            }
-        },
-        release: move |session: NativeSession, _primary: PrimaryOutcomeRef<'_, SqlError>| {
-            effect_resource! {
-                release_try_future;
-                body: move |_cancel| async move { session.close().await },
-            }
-        },
-    }
+    obs_client.maybe_observe(SqlOperation::Query, raw, count_row_set)
 }
 
 /// Execute a query into `PreparedSqlRows<TursoRow>`.
-///
-/// Uses `SqlClient::query_into_rows_atomic_with_frames` for standalone authoritative clients,
-/// or `NativeSession::incremental_cursor` for in-session and read-only/replica queries.
 ///
 /// # Errors
 /// Returns `SqlError::RowLimit` if rows exceed `rows_per_output`, `SqlError::Memory` on slot refusal, or provider errors.
@@ -718,81 +848,42 @@ pub fn query_rows_effect(
 pub async fn run_query_rows(
     client: Arc<SqlBridgeInner>,
     session_opt: Option<NativeSession>,
-    staged: StagedSqlStatement,
+    prepared: PreparedSqlStatement,
 ) -> Result<SqlRowSet, SqlError> {
-    let program = query_rows_effect(Arc::clone(&client), session_opt, staged);
+    let program = query_rows_effect(Arc::clone(&client), session_opt, prepared);
     client.run_sql_effect(program).await
 }
 
 /// Staged SQL batch stored strictly in `REGION_SQL_BATCHES` + `REGION_SQL_STATEMENTS`.
 pub enum StagedBatch {
     /// Standalone atomic batch using `sql! { prepared_batch; ... }` -> `PreparedSqlBatch` ->
-    /// `SqlClient::batch_into_rows_atomic_with_frames`.
+    /// `SqlClient::batch_into_rows_atomic_with_frames` (arbitrary count up to `statements_per_batch`).
     Prepared(PreparedSqlBatch),
-    /// Regional batch vector in `REGION_SQL_BATCHES` for in-session batches or dynamic `>= 3`-param / `> 8`-stmt batches.
+    /// Regional batch vector in `REGION_SQL_BATCHES` for in-session/tx/savepoint batches.
     Regional(RegionalBatchVec),
 }
 
-/// Generate one `#[inline(never)]` static-arity `sql! { prepared_batch; ... }` helper per arity `0..=8`
-/// so LLVM optimizes tiny independent CFGs under `-O3` rather than one merged mega-CFG.
-macro_rules! define_prepared_batch_arity_fn {
-    ($fn_name:ident $(, $idx:literal)*) => {
-        #[inline(never)]
-        fn $fn_name(
-            pool: &PreparedSqlBatchPool,
-            items: &mut [Option<PreparedSqlStatement>; MAX_PREPARED_BATCH_ARITY],
-        ) -> Result<PreparedSqlBatch, SqlStatus> {
-            let _ = items;
-            sql! {
-                prepared_batch;
-                pool: pool,
-                $(statement(
-                    items
-                        .get_mut($idx)
-                        .and_then(Option::take)
-                        .ok_or(effect_sql::PreparedSqlStatementError::InvalidSql)?
-                );)*
-            }
-            .map_err(SqlStatus::from_prepared_stmt_err)
-        }
+/// Decode and stage one `SqlBatchStatement` entry into `REGION_SQL_STATEMENTS`.
+fn stage_single_batch_entry(
+    client: &SqlBridgeInner,
+    entry: &SqlBatchStatement,
+) -> Result<PreparedSqlStatement, SqlStatus> {
+    // SAFETY: caller guarantees `entry.sql` is valid during FFI call.
+    let sql_bytes = unsafe { entry.sql.as_bytes() }.ok_or(SqlStatus::Invalid)?;
+    let sql_str = core::str::from_utf8(sql_bytes).map_err(|_| SqlStatus::Invalid)?;
+    let params: &[SqlParam] = if entry.param_count == 0 {
+        &[]
+    } else if entry.params.is_null() {
+        return Err(SqlStatus::Invalid);
+    } else {
+        // SAFETY: caller guarantees `entry.params` holds `entry.param_count` valid items.
+        unsafe { core::slice::from_raw_parts(entry.params, entry.param_count) }
     };
+    client.prepare_statement(sql_str, params)
 }
 
-define_prepared_batch_arity_fn!(build_prepared_batch_0);
-define_prepared_batch_arity_fn!(build_prepared_batch_1, 0);
-define_prepared_batch_arity_fn!(build_prepared_batch_2, 0, 1);
-define_prepared_batch_arity_fn!(build_prepared_batch_3, 0, 1, 2);
-define_prepared_batch_arity_fn!(build_prepared_batch_4, 0, 1, 2, 3);
-define_prepared_batch_arity_fn!(build_prepared_batch_5, 0, 1, 2, 3, 4);
-define_prepared_batch_arity_fn!(build_prepared_batch_6, 0, 1, 2, 3, 4, 5);
-define_prepared_batch_arity_fn!(build_prepared_batch_7, 0, 1, 2, 3, 4, 5, 6);
-define_prepared_batch_arity_fn!(build_prepared_batch_8, 0, 1, 2, 3, 4, 5, 6, 7);
-
-/// Dispatch static-arity `0..=8` `PreparedSqlBatch` assembly without merging LLVM CFGs.
-#[inline(never)]
-fn build_prepared_batch(
-    pool: &PreparedSqlBatchPool,
-    len: usize,
-    items: &mut [Option<PreparedSqlStatement>; MAX_PREPARED_BATCH_ARITY],
-) -> Result<PreparedSqlBatch, SqlStatus> {
-    match len {
-        0 => build_prepared_batch_0(pool, items),
-        1 => build_prepared_batch_1(pool, items),
-        2 => build_prepared_batch_2(pool, items),
-        3 => build_prepared_batch_3(pool, items),
-        4 => build_prepared_batch_4(pool, items),
-        5 => build_prepared_batch_5(pool, items),
-        6 => build_prepared_batch_6(pool, items),
-        7 => build_prepared_batch_7(pool, items),
-        8 => build_prepared_batch_8(pool, items),
-        _ => Err(SqlStatus::RowLimit),
-    }
-}
-
-/// Stage a slice of C-ABI `SqlBatchStatement`s into `REGION_SQL_BATCHES` and `REGION_SQL_STATEMENTS`.
-///
-/// Builds a `PreparedSqlBatch` directly via `sql! { prepared_batch; ... }` for standalone `0..=8`
-/// prepared statements, or a `RegionalBatchVec` for in-session, `> 8`-statement, or dynamic `>= 3`-parameter batches.
+/// Stage a slice of C-ABI `SqlBatchStatement`s into `REGION_SQL_BATCHES` and `REGION_SQL_STATEMENTS`
+/// with ZERO heap `Vec` and ZERO magic batch-arity cap.
 ///
 /// # Errors
 /// Returns `SqlStatus` on memory refusal in `REGION_SQL_BATCHES` or `REGION_SQL_STATEMENTS`,
@@ -808,109 +899,116 @@ pub fn stage_batch_statements(
         return Err(SqlStatus::RowLimit);
     }
 
-    if !has_session && entries.len() <= MAX_PREPARED_BATCH_ARITY {
-        let mut prepared_arr: [Option<PreparedSqlStatement>; MAX_PREPARED_BATCH_ARITY] =
-            core::array::from_fn(|_| None);
-        let mut prepared_len = 0usize;
-        let mut fallback: Option<RegionalBatchVec> = None;
-
-        for entry in entries {
-            let staged = stage_single_batch_entry(client, entry)?;
-            if let Some(ref mut vec) = fallback {
-                if vec.try_push(staged).is_err() {
-                    return Err(SqlStatus::RowLimit);
-                }
-                continue;
-            }
-            match staged {
-                StagedSqlStatement::Prepared(prep) => {
-                    if let Some(slot) = prepared_arr.get_mut(prepared_len) {
-                        *slot = Some(prep);
-                        prepared_len += 1;
-                    } else {
-                        return Err(SqlStatus::RowLimit);
-                    }
-                }
-                dynamic @ StagedSqlStatement::Dynamic { .. } => {
-                    let mut vec = RegionalBatchVec::new(
-                        client
-                            .fallback_batches
-                            .checkout()
-                            .map_err(SqlStatus::from_memory)?,
-                        max_per_batch,
-                    );
-                    for prev in prepared_arr.iter_mut().take(prepared_len) {
-                        if let Some(p) = prev.take()
-                            && vec.try_push(StagedSqlStatement::Prepared(p)).is_err()
-                        {
-                            return Err(SqlStatus::RowLimit);
-                        }
-                    }
-                    if vec.try_push(dynamic).is_err() {
-                        return Err(SqlStatus::RowLimit);
-                    }
-                    fallback = Some(vec);
-                }
-            }
-        }
-
-        if let Some(vec) = fallback {
-            return Ok(StagedBatch::Regional(vec));
-        }
-        return build_prepared_batch(&client.batches, prepared_len, &mut prepared_arr)
-            .map(StagedBatch::Prepared);
-    }
-
     let mut vec = RegionalBatchVec::new(
         client
-            .fallback_batches
+            .session_batches
             .checkout()
             .map_err(SqlStatus::from_memory)?,
         max_per_batch,
     );
     for entry in entries {
-        let staged = stage_single_batch_entry(client, entry)?;
-        if vec.try_push(staged).is_err() {
+        let prepared = stage_single_batch_entry(client, entry)?;
+        if vec.try_push(prepared).is_err() {
             return Err(SqlStatus::RowLimit);
         }
     }
-    Ok(StagedBatch::Regional(vec))
+
+    if has_session {
+        return Ok(StagedBatch::Regional(vec));
+    }
+
+    let batch = sql! {
+        prepared_batch;
+        pool: &client.batches,
+        statements(core::iter::from_fn(|| vec.pop_front()));
+    }
+    .map_err(SqlStatus::from_prepared_stmt_err)?;
+    drop(vec);
+    Ok(StagedBatch::Prepared(batch))
 }
 
-/// Decode and stage one `SqlBatchStatement` entry into `REGION_SQL_STATEMENTS`.
-fn stage_single_batch_entry(
-    client: &SqlBridgeInner,
-    entry: &SqlBatchStatement,
-) -> Result<StagedSqlStatement, SqlStatus> {
-    // SAFETY: caller guarantees `entry.sql` is valid during FFI call.
-    let sql_bytes = unsafe { entry.sql.as_bytes() }.ok_or(SqlStatus::Invalid)?;
-    let sql_str = core::str::from_utf8(sql_bytes).map_err(|_| SqlStatus::Invalid)?;
-    let params: &[SqlParam] = if entry.param_count == 0 {
-        &[]
-    } else if entry.params.is_null() {
-        return Err(SqlStatus::Invalid);
-    } else {
-        // SAFETY: caller guarantees `entry.params` holds `entry.param_count` valid items.
-        unsafe { core::slice::from_raw_parts(entry.params, entry.param_count) }
-    };
-    client.prepare_statement(sql_str, params)
-}
-
-/// Build an `Effect` executing a staged SQL batch.
-///
-/// Runs atomically via `SqlClient::batch_into_rows_atomic_with_frames` (standalone prepared batch),
-/// `effect_try_future!` wrapping `sql! { kernel_transaction; ... }` (standalone regional batch),
-/// or sequentially inside an active session/transaction/savepoint.
+/// Execute an in-session batch preserving every statement result and returned `TursoRow`.
 #[allow(clippy::result_large_err)]
-pub fn batch_effect(
+async fn batch_with_results_on_session(
+    client: Arc<SqlBridgeInner>,
+    session: NativeSession,
+    mut batch: RegionalBatchVec,
+) -> Result<SqlBatchResultSet, SqlError> {
+    let mut builder = client.batch_results.reserve().map_err(SqlError::Memory)?;
+    let mut stmt_idx = 0usize;
+    while let Some(prepared) = batch.pop_front() {
+        let stmt = prepared.materialize()?;
+        let mut cursor = session.incremental_cursor(stmt).await?;
+        loop {
+            let Some(item) = cursor.next_item().await? else {
+                break;
+            };
+            let entry = PreparedSqlBatchItem {
+                statement_index: stmt_idx,
+                value: item,
+            };
+            if builder.try_push(entry).is_err() {
+                return Err(SqlError::RowLimit {
+                    limit: builder.capacity(),
+                });
+            }
+        }
+        drop(cursor);
+        stmt_idx = stmt_idx.saturating_add(1);
+    }
+    Ok(SqlBatchResultSet::new(builder.finish(), client))
+}
+
+/// Build an `Effect` executing a staged SQL batch and returning ALL statement results and
+/// returned `TursoRow`s zero-copy in `SqlBatchResultSet`.
+#[allow(clippy::result_large_err)]
+pub fn batch_with_results_effect(
     client: Arc<SqlBridgeInner>,
     session_opt: Option<NativeSession>,
     staged: StagedBatch,
-) -> Effect<u64, SqlError, SqlEffectEnv> {
-    match (session_opt, staged) {
+) -> Effect<SqlBatchResultSet, SqlError, SqlEffectEnv> {
+    let obs_client = Arc::clone(&client);
+    let raw = match (session_opt, staged) {
         (None, StagedBatch::Prepared(batch)) => {
-            let decoder: RowDecoder<(), SqlEffectEnv> = row! {
-                project: |_row: &TursoRow| Ok::<(), RowError>(()),
+            let decoder: RowDecoder<TursoRow, SqlEffectEnv> = row! {
+                project: |row: &TursoRow| Ok::<TursoRow, RowError>(row.clone()),
+            };
+            let (program, _demand) = client.client.batch_into_rows_atomic_with_frames(
+                batch,
+                decoder,
+                Arc::clone(&client.batch_results),
+            );
+            let res_client = Arc::clone(&client);
+            effect_map! {
+                program: program,
+                map: move |items| SqlBatchResultSet::new(items, Arc::clone(&res_client)),
+            }
+        }
+        (Some(session), StagedBatch::Regional(batch)) => effect_try_future! {
+            once;
+            body: move |_cancel| async move {
+                batch_with_results_on_session(client, session, batch).await
+            },
+        },
+        (None, StagedBatch::Regional(_)) | (Some(_), StagedBatch::Prepared(_)) => effect_fail! {
+            error: SqlError::Configuration("mismatched batch staging mode".into()),
+        },
+    };
+    obs_client.maybe_observe(SqlOperation::Batch, raw, count_batch_results)
+}
+
+/// Build an `Effect` executing a staged SQL batch and summing total rows affected.
+#[allow(clippy::result_large_err)]
+pub fn batch_effect(
+    client: &Arc<SqlBridgeInner>,
+    session_opt: Option<NativeSession>,
+    staged: StagedBatch,
+) -> Effect<u64, SqlError, SqlEffectEnv> {
+    let obs_client = Arc::clone(client);
+    let raw = match (session_opt, staged) {
+        (None, StagedBatch::Prepared(batch)) => {
+            let decoder: RowDecoder<TursoRow, SqlEffectEnv> = row! {
+                project: |row: &TursoRow| Ok::<TursoRow, RowError>(row.clone()),
             };
             let (program, _demand) = client.client.batch_into_rows_atomic_with_frames(
                 batch,
@@ -930,54 +1028,26 @@ pub fn batch_effect(
                 },
             }
         }
-        (None, StagedBatch::Regional(mut batch)) => effect_try_future! {
-            once;
-            body: move |_cancel| async move {
-                sql! {
-                    kernel_transaction;
-                    kernel: client.client.kernel(),
-                    body: move |conn| {
-                        Box::pin(async move {
-                            let mut total_affected = 0u64;
-                            while let Some(item) = batch.pop_front() {
-                                let (stmt, _slot) = item.into_materialized()?;
-                                let (sql_text, args) = stmt.into_parts();
-                                let res = effect_sql::sqlx::query_with(AssertSqlSafe(sql_text), args)
-                                    .execute(&mut *conn)
-                                    .await
-                                    .map_err(SqlError::Provider)?;
-                                total_affected = total_affected.saturating_add(res.rows_affected());
-                            }
-                            Ok(total_affected)
-                        })
-                    },
-                }
-                .await
-            },
-        },
         (Some(session), StagedBatch::Regional(mut batch)) => effect_try_future! {
             once;
             body: move |_cancel| async move {
                 let mut total_affected = 0u64;
-                while let Some(item) = batch.pop_front() {
-                    let (stmt, _slot) = item.into_materialized()?;
+                while let Some(prepared) = batch.pop_front() {
+                    let stmt = prepared.materialize()?;
                     let res = session.execute(stmt).await?;
                     total_affected = total_affected.saturating_add(res.rows_affected());
                 }
                 Ok(total_affected)
             },
         },
-        (Some(_), StagedBatch::Prepared(_)) => effect_fail! {
+        (None, StagedBatch::Regional(_)) | (Some(_), StagedBatch::Prepared(_)) => effect_fail! {
             error: SqlError::Configuration("mismatched batch staging mode".into()),
         },
-    }
+    };
+    obs_client.maybe_observe(SqlOperation::Batch, raw, count_u64)
 }
 
 /// Execute a staged batch of SQL statements.
-///
-/// Runs atomically via `SqlClient::batch_into_rows_atomic_with_frames` (standalone prepared batch),
-/// `sql! { kernel_transaction; ... }` (standalone dynamic batch), or sequentially inside an
-/// active session/transaction/savepoint.
 ///
 /// # Errors
 /// Propagates `SqlError` from statement execution, transaction settlement, or cleanup.
@@ -987,7 +1057,7 @@ pub async fn run_batch(
     session_opt: Option<NativeSession>,
     staged: StagedBatch,
 ) -> Result<u64, SqlError> {
-    let program = batch_effect(Arc::clone(&client), session_opt, staged);
+    let program = batch_effect(&client, session_opt, staged);
     client.run_sql_effect(program).await
 }
 
@@ -1023,19 +1093,17 @@ fn close_cursor_and_session_effect(
 }
 
 /// Build an `Effect` opening an incremental streaming cursor holding 1 row cell at a time.
-///
-/// Standalone cursors use primary-aware `effect_resource!` so any failure, defect, or
-/// interruption while opening the cursor closes the acquired `NativeSession` cleanly.
 pub fn cursor_open_effect(
     client: Arc<SqlBridgeInner>,
     session_opt: Option<NativeSession>,
-    staged: StagedSqlStatement,
+    prepared: PreparedSqlStatement,
 ) -> Effect<SqlCursorHandle, SqlError, SqlEffectEnv> {
-    if let Some(session) = session_opt {
-        return effect_try_future! {
+    let obs_client = Arc::clone(&client);
+    let raw = if let Some(session) = session_opt {
+        effect_try_future! {
             once;
             body: move |_cancel| async move {
-                let (stmt, _slot) = staged.into_materialized()?;
+                let stmt = prepared.materialize()?;
                 let cursor = session.incremental_cursor(stmt).await?;
                 Ok(SqlCursorHandle {
                     cursor: tokio::sync::Mutex::new(Some(cursor)),
@@ -1044,67 +1112,69 @@ pub fn cursor_open_effect(
                     client,
                 })
             },
+        }
+    } else {
+        let storage = match client.construction() {
+            Ok(storage) => storage,
+            Err(err) => {
+                return effect_fail! {
+                    error: SqlError::Memory(err),
+                };
+            }
         };
-    }
-    let storage = match client.construction() {
-        Ok(storage) => storage,
-        Err(err) => {
-            return effect_fail! {
-                error: SqlError::Memory(err),
-            };
+        let staged_cell = match storage.capture(Mutex::new(Some(prepared))) {
+            Ok(cell) => cell,
+            Err(err) => return Effect::construction_refused(&storage, err),
+        };
+        let acquire_client = Arc::clone(&client);
+        effect_resource! {
+            acquire: effect_try_future! {
+                body: move |_cancel| {
+                    let kernel = Arc::clone(&acquire_client).client.kernel().clone();
+                    async move { kernel.session().await }
+                },
+            },
+            body: move |session_handle: ResourceValue<NativeSession>| {
+                let body_client = Arc::clone(&client);
+                let body_staged = match staged_cell.try_clone() {
+                    Ok(cell) => cell,
+                    Err(err) => return Effect::construction_refused(&storage, err),
+                };
+                effect_try_future! {
+                    once;
+                    body: move |_cancel| async move {
+                        let prepared = lock_unpoisoned(body_staged.value())
+                            .take()
+                            .ok_or(SqlError::Consumed)?;
+                        let stmt = prepared.materialize()?;
+                        let session = session_handle
+                            .with(Clone::clone)
+                            .map_err(|_| SqlError::InactiveSession)?;
+                        let cursor = session.incremental_cursor(stmt).await?;
+                        Ok(SqlCursorHandle {
+                            cursor: tokio::sync::Mutex::new(Some(cursor)),
+                            current_row: Mutex::new(None),
+                            owned_session: Some(session),
+                            client: body_client,
+                        })
+                    },
+                }
+            },
+            release: move |session: NativeSession, primary: PrimaryOutcomeRef<'_, SqlError>| match primary {
+                PrimaryOutcomeRef::Succeeded => effect_resource! {
+                    release_sync;
+                    body: move || drop(session),
+                },
+                PrimaryOutcomeRef::Failed(_)
+                | PrimaryOutcomeRef::Defected(_)
+                | PrimaryOutcomeRef::WasInterrupted => effect_resource! {
+                    release_try_future;
+                    body: move |_cancel| async move { session.close().await },
+                },
+            },
         }
     };
-    let staged_cell = match storage.capture(Mutex::new(Some(staged))) {
-        Ok(cell) => cell,
-        Err(err) => return Effect::construction_refused(&storage, err),
-    };
-    let acquire_client = Arc::clone(&client);
-    effect_resource! {
-        acquire: effect_try_future! {
-            body: move |_cancel| {
-                let kernel = Arc::clone(&acquire_client).client.kernel().clone();
-                async move { kernel.session().await }
-            },
-        },
-        body: move |session_handle: ResourceValue<NativeSession>| {
-            let body_client = Arc::clone(&client);
-            let body_staged = match staged_cell.try_clone() {
-                Ok(cell) => cell,
-                Err(err) => return Effect::construction_refused(&storage, err),
-            };
-            effect_try_future! {
-                once;
-                body: move |_cancel| async move {
-                    let staged = lock_unpoisoned(body_staged.value())
-                        .take()
-                        .ok_or(SqlError::Consumed)?;
-                    let (stmt, _slot) = staged.into_materialized()?;
-                    let session = session_handle
-                        .with(Clone::clone)
-                        .map_err(|_| SqlError::InactiveSession)?;
-                    let cursor = session.incremental_cursor(stmt).await?;
-                    Ok(SqlCursorHandle {
-                        cursor: tokio::sync::Mutex::new(Some(cursor)),
-                        current_row: Mutex::new(None),
-                        owned_session: Some(session),
-                        client: body_client,
-                    })
-                },
-            }
-        },
-        release: move |session: NativeSession, primary: PrimaryOutcomeRef<'_, SqlError>| match primary {
-            PrimaryOutcomeRef::Succeeded => effect_resource! {
-                release_sync;
-                body: move || drop(session),
-            },
-            PrimaryOutcomeRef::Failed(_)
-            | PrimaryOutcomeRef::Defected(_)
-            | PrimaryOutcomeRef::WasInterrupted => effect_resource! {
-                release_try_future;
-                body: move |_cancel| async move { session.close().await },
-            },
-        },
-    }
+    obs_client.maybe_observe(SqlOperation::Fold, raw, count_none::<SqlCursorHandle>)
 }
 
 /// Open an incremental streaming cursor holding 1 row cell at a time via `PreparedSqlRowLanes`.
@@ -1115,9 +1185,9 @@ pub fn cursor_open_effect(
 pub async fn run_cursor_open(
     client: Arc<SqlBridgeInner>,
     session_opt: Option<NativeSession>,
-    staged: StagedSqlStatement,
+    prepared: PreparedSqlStatement,
 ) -> Result<SqlCursorHandle, SqlError> {
-    let program = cursor_open_effect(Arc::clone(&client), session_opt, staged);
+    let program = cursor_open_effect(Arc::clone(&client), session_opt, prepared);
     client.run_sql_effect(program).await
 }
 
@@ -1219,23 +1289,27 @@ pub fn session_close_effect(session: NativeSession) -> Effect<(), SqlError, SqlE
     }
 }
 
-/// Build an `Effect` beginning an authoritative `BEGIN IMMEDIATE` transaction on `session`.
-pub fn tx_begin_effect(
+/// Build an `Effect` beginning a transaction in the explicitly selected `SqlTransactionMode`
+/// (including native Turso MVCC `BEGIN CONCURRENT`).
+pub fn tx_begin_with_mode_effect(
     session: NativeSession,
+    mode: SqlTransactionMode,
     client: Arc<SqlBridgeInner>,
 ) -> Effect<SqlSessionHandle, SqlError, SqlEffectEnv> {
+    let obs_client = Arc::clone(&client);
     let begin_tx: Effect<NativeSession, SqlError, SqlEffectEnv> = effect_try_future! {
         once;
-        body: move |_cancel| async move { session.begin().await },
+        body: move |_cancel| async move { session.begin_with_mode(mode).await },
     };
-    effect_map! {
+    let mapped = effect_map! {
         program: begin_tx,
         map: move |tx_session| SqlSessionHandle {
             session: tx_session,
             depth: 1,
             client: Arc::clone(&client),
         },
-    }
+    };
+    obs_client.maybe_observe(SqlOperation::Transaction, mapped, count_none::<SqlSessionHandle>)
 }
 
 /// Build an `Effect` committing a transaction (or releasing a savepoint).
@@ -1260,18 +1334,20 @@ pub fn savepoint_begin_effect(
     parent_depth: u32,
     client: Arc<SqlBridgeInner>,
 ) -> Effect<SqlSessionHandle, SqlError, SqlEffectEnv> {
+    let obs_client = Arc::clone(&client);
     let begin_sp: Effect<NativeSession, SqlError, SqlEffectEnv> = effect_try_future! {
         once;
         body: move |_cancel| async move { session.begin_savepoint().await },
     };
-    effect_map! {
+    let mapped = effect_map! {
         program: begin_sp,
         map: move |sp_session| SqlSessionHandle {
             session: sp_session,
             depth: parent_depth.saturating_add(1),
             client: Arc::clone(&client),
         },
-    }
+    };
+    obs_client.maybe_observe(SqlOperation::Savepoint, mapped, count_none::<SqlSessionHandle>)
 }
 
 /// Native Turso `sync_push` callback invoked inside `sql! { native; ... }`.
@@ -1362,8 +1438,7 @@ where
     Ok(combined)
 }
 
-/// Exact upfront work-frame and recipe-frame demand across all Turso `sync` bridge operations
-/// (ZERO probing, ZERO heap allocations).
+/// Exact upfront work-frame and recipe-frame demand across all Turso `sync` bridge operations.
 ///
 /// # Errors
 /// Propagates `MemoryError` if any combined layout overflows.

@@ -40,7 +40,7 @@ def pin_in_memory[
         _PinnedBox[T](value^)
     )
     var addr = c_size_t(lease.address())
-    var box_ptr = Pointer[_PinnedBox[T], MutUntrackedOrigin](
+    var box_ptr = Pointer[_PinnedBox[T], MutUnsafeUntrackedOrigin](
         unsafe_from_address=Int(addr)
     )
     box_ptr[].self_lease = lease^
@@ -49,10 +49,10 @@ def pin_in_memory[
 
 def pinned_ptr[
     T: Movable & Deinitable
-](raw: c_size_t) -> Pointer[T, MutUntrackedOrigin]:
+](raw: c_size_t) -> Pointer[T, MutUnsafeUntrackedOrigin]:
     """Borrow the pinned `T` payload from a live handle created by `pin_in_memory[T]`.
     """
-    var box_ptr = Pointer[_PinnedBox[T], MutUntrackedOrigin](
+    var box_ptr = Pointer[_PinnedBox[T], MutUnsafeUntrackedOrigin](
         unsafe_from_address=Int(raw)
     )
     return Pointer(to=box_ptr[].payload)
@@ -63,7 +63,7 @@ def unpin_and_drop[T: Movable & Deinitable](raw: c_size_t):
     """
     if raw == c_size_t(0):
         return
-    var box_ptr = Pointer[_PinnedBox[T], MutUntrackedOrigin](
+    var box_ptr = Pointer[_PinnedBox[T], MutUnsafeUntrackedOrigin](
         unsafe_from_address=Int(raw)
     )
     if box_ptr[].self_lease:
@@ -76,13 +76,13 @@ def unpin_and_drop[T: Movable & Deinitable](raw: c_size_t):
 # ---------------------------------------------------------------------------
 
 comptime FfiAllocateFn = def(
-    c_size_t, c_size_t, c_size_t, Pointer[Int32, MutUntrackedOrigin]
-) thin abi("C") -> c_size_t
+    c_size_t, c_size_t, c_size_t, Pointer[Int32, MutUnsafeUntrackedOrigin]
+) thin abi(.c) -> c_size_t
 comptime FfiDeallocateFn = def(c_size_t, c_size_t, c_size_t, c_size_t) thin abi(
     "C"
 )
-comptime FfiDropCtxFn = def(c_size_t) thin abi("C")
-comptime FfiWakeFn = def(c_size_t) thin abi("C")
+comptime FfiDropCtxFn = def(c_size_t) thin abi(.c)
+comptime FfiWakeFn = def(c_size_t) thin abi(.c)
 
 comptime FFI_STATUS_OK = Int32(0)
 comptime FFI_STATUS_MEMORY_BUDGET = Int32(1)
@@ -172,8 +172,8 @@ def _ffi_bridge_allocate[
     ctx: c_size_t,
     size: c_size_t,
     alignment: c_size_t,
-    out_err: Pointer[Int32, MutUntrackedOrigin],
-) abi("C") -> c_size_t:
+    out_err: Pointer[Int32, MutUnsafeUntrackedOrigin],
+) abi(.c) -> c_size_t:
     if ctx == c_size_t(0):
         if Int(out_err) != 0:
             out_err[] = closed
@@ -196,7 +196,7 @@ def _ffi_bridge_allocate[
 
 def _ffi_bridge_deallocate[
     MaxSlabs: Int
-](ctx: c_size_t, ptr: c_size_t, size: c_size_t, alignment: c_size_t) abi("C"):
+](ctx: c_size_t, ptr: c_size_t, size: c_size_t, alignment: c_size_t) abi(.c):
     if ctx == c_size_t(0) or ptr == c_size_t(0):
         return
     var state = pinned_ptr[_FfiSegmentBridgeCtx[MaxSlabs]](ctx)
@@ -204,7 +204,7 @@ def _ffi_bridge_deallocate[
         state[].deallocate_slab(ptr)
 
 
-def _ffi_bridge_drop_ctx[MaxSlabs: Int](ctx: c_size_t) abi("C"):
+def _ffi_bridge_drop_ctx[MaxSlabs: Int](ctx: c_size_t) abi(.c):
     unpin_and_drop[_FfiSegmentBridgeCtx[MaxSlabs]](ctx)
 
 
@@ -266,7 +266,7 @@ struct RustWakeSlot(Movable, UnsafeAuditedCapture):
         self.wake_fn = wake_fn
 
     def set_target(self, wake_ctx: c_size_t, wake_fn: FfiWakeFn):
-        var ptr = Pointer[Self, MutUntrackedOrigin](
+        var ptr = Pointer[Self, MutUnsafeUntrackedOrigin](
             unsafe_from_address=Int(Pointer(to=self))
         )
         with BlockingScopedLock(ptr[].gate):
@@ -274,7 +274,7 @@ struct RustWakeSlot(Movable, UnsafeAuditedCapture):
             ptr[].wake_fn = wake_fn
 
     def clear_target(self):
-        var ptr = Pointer[Self, MutUntrackedOrigin](
+        var ptr = Pointer[Self, MutUnsafeUntrackedOrigin](
             unsafe_from_address=Int(Pointer(to=self))
         )
         with BlockingScopedLock(ptr[].gate):
@@ -282,7 +282,7 @@ struct RustWakeSlot(Movable, UnsafeAuditedCapture):
             ptr[].wake_fn = None
 
     def fire(self):
-        var ptr = Pointer[Self, MutUntrackedOrigin](
+        var ptr = Pointer[Self, MutUnsafeUntrackedOrigin](
             unsafe_from_address=Int(Pointer(to=self))
         )
         var ctx: c_size_t
@@ -335,7 +335,7 @@ struct MojoWakeBox(Movable):
         _ = target^
 
 
-def wake_mojo_from_rust(ctx: c_size_t) abi("C"):
+def wake_mojo_from_rust(ctx: c_size_t) abi(.c):
     """C-ABI wake callback waking a pinned `MojoWakeBox`."""
     if ctx == c_size_t(0):
         return

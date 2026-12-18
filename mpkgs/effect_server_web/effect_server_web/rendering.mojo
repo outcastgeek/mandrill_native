@@ -106,10 +106,9 @@ struct WebHtmlContext(Copyable, Movable, UnsafeAuditedCapture):
         locale: StringSpan,
         csrf_token: StringSpan = StringSpan(""),
     ) -> Self:
-        var nonce_opt = read_scope_web_nonce(scope)
         var nonce = String("")
-        if nonce_opt:
-            nonce = nonce_opt.take()
+        if case .some(var found_nonce) = read_scope_web_nonce(scope):
+            nonce = found_nonce^
         return Self(nonce^, String(locale), String(csrf_token))
 
     @staticmethod

@@ -389,7 +389,7 @@ struct _Hub[T: Movable & Deinitable](Movable, UnsafeAuditedCapture):
     var discard: Bool
     var count: Int
     var head: Optional[ErasedLease]
-    var tail: Optional[Pointer[_Registry[Self.T], MutUntrackedOrigin]]
+    var tail: Optional[Pointer[_Registry[Self.T], MutUnsafeUntrackedOrigin]]
     var overflow: PubSubOverflow
     var current: Optional[PubSubValue[Self.T]]
     var history: Optional[PreparedValues[Optional[PubSubValue[Self.T]]]]
@@ -443,13 +443,13 @@ struct _Hub[T: Movable & Deinitable](Movable, UnsafeAuditedCapture):
 
 struct _HubGuard[T: Movable & Deinitable, origin: ImmOrigin](Movable):
     var acquired: Bool
-    var state: Pointer[_Hub[Self.T], MutUntrackedOrigin]
+    var state: Pointer[_Hub[Self.T], MutUnsafeUntrackedOrigin]
     var owner: ImmPointer[SharedSlot[_Hub[Self.T]], Self.origin]
     var token: Int
 
     def __init__(
         out self,
-        state: Pointer[_Hub[Self.T], MutUntrackedOrigin],
+        state: Pointer[_Hub[Self.T], MutUnsafeUntrackedOrigin],
         owner: ImmPointer[SharedSlot[_Hub[Self.T]], Self.origin],
         *,
         try_only: Bool = False,
@@ -484,8 +484,8 @@ struct _HubGuard[T: Movable & Deinitable, origin: ImmOrigin](Movable):
 
 def _first[
     T: Movable & Deinitable
-](hub: Pointer[_Hub[T], MutUntrackedOrigin]) -> Optional[
-    Pointer[_Registry[T], MutUntrackedOrigin]
+](hub: Pointer[_Hub[T], MutUnsafeUntrackedOrigin]) -> Optional[
+    Pointer[_Registry[T], MutUnsafeUntrackedOrigin]
 ]:
     if hub[].head:
         return hub[].head.value()._unsafe_data().unsafe_bitcast[_Registry[T]]()
@@ -494,8 +494,8 @@ def _first[
 
 def _next[
     T: Movable & Deinitable
-](entry: Pointer[_Registry[T], MutUntrackedOrigin]) -> Optional[
-    Pointer[_Registry[T], MutUntrackedOrigin]
+](entry: Pointer[_Registry[T], MutUnsafeUntrackedOrigin]) -> Optional[
+    Pointer[_Registry[T], MutUnsafeUntrackedOrigin]
 ]:
     if entry[].next:
         return (
@@ -506,10 +506,10 @@ def _next[
 
 def _remove[
     T: Movable & Deinitable
-](hub: Pointer[_Hub[T], MutUntrackedOrigin], id: Int) -> Optional[ErasedLease]:
+](hub: Pointer[_Hub[T], MutUnsafeUntrackedOrigin], id: Int) -> Optional[ErasedLease]:
     # The hub gate serializes registry ownership. The removed entry stays owned
     # by the caller until after unlock; following entries remain with the hub.
-    var previous: Optional[Pointer[_Registry[T], MutUntrackedOrigin]] = None
+    var previous: Optional[Pointer[_Registry[T], MutUnsafeUntrackedOrigin]] = None
     var current = _first(hub)
     while current:
         var pointer = current.value()
@@ -563,7 +563,7 @@ def _claim_count[
 
 
 def _release_count(counter: Atomic[Int]):
-    var pointer = Pointer[Atomic[Int], MutUntrackedOrigin](
+    var pointer = Pointer[Atomic[Int], MutUnsafeUntrackedOrigin](
         unsafe_from_address=Int(Pointer(to=counter))
     )
     ref target = pointer[]
@@ -571,7 +571,7 @@ def _release_count(counter: Atomic[Int]):
 
 
 def _release_publisher[T: Movable & Deinitable](hub: _Hub[T]):
-    var pointer = Pointer[Atomic[Int], MutUntrackedOrigin](
+    var pointer = Pointer[Atomic[Int], MutUnsafeUntrackedOrigin](
         unsafe_from_address=Int(Pointer(to=hub.active_publishers))
     )
     ref target = pointer[]
@@ -1033,7 +1033,7 @@ struct PreparedPubSub[T: Movable & Deinitable](Movable, UnsafeAuditedCapture):
 
     def _unsafe_subscribe_locked(
         self,
-        hub: Pointer[_Hub[Self.T], MutUntrackedOrigin],
+        hub: Pointer[_Hub[Self.T], MutUnsafeUntrackedOrigin],
         replay: Bool = True,
     ) raises PubSubError -> PreparedSubscription[Self.T]:
         if hub[].closed:
@@ -1743,7 +1743,7 @@ struct PreparedPublication[T: Movable & Deinitable](
     var _unsafe_payload: PreparedPayloadReservation[Self.T]
     var _unsafe_control: SlotLease[_Control]
     var _unsafe_operations: PreparedMemory
-    var _unsafe_row: Pointer[_PublicationRow[Self.T], MutUntrackedOrigin]
+    var _unsafe_row: Pointer[_PublicationRow[Self.T], MutUnsafeUntrackedOrigin]
     var _unsafe_registration: Optional[NotificationRegistration]
 
     @staticmethod
@@ -1758,7 +1758,7 @@ struct PreparedPublication[T: Movable & Deinitable](
         var unsafe_payload: PreparedPayloadReservation[Self.T],
         var unsafe_control: SlotLease[_Control],
         var unsafe_operations: PreparedMemory,
-        unsafe_row: Pointer[_PublicationRow[Self.T], MutUntrackedOrigin],
+        unsafe_row: Pointer[_PublicationRow[Self.T], MutUnsafeUntrackedOrigin],
         var unsafe_registration: Optional[NotificationRegistration],
     ):
         self._unsafe_hub = unsafe_hub^
@@ -2066,7 +2066,7 @@ struct _PublicationRow[T: Movable & Deinitable](Movable, UnsafeAuditedCapture):
 
 
 def _return_publication_row[T: Movable & Deinitable](row: _PublicationRow[T]):
-    var pointer = Pointer[_PublicationRow[T], MutUntrackedOrigin](
+    var pointer = Pointer[_PublicationRow[T], MutUnsafeUntrackedOrigin](
         unsafe_from_address=Int(Pointer(to=row))
     )
     pointer[].clear()
@@ -2314,7 +2314,7 @@ struct PreparedPublish[T: Movable & Deinitable](
     var _unsafe_candidate: Optional[PubSubValue[Self.T]]
     var _unsafe_control: Optional[SlotLease[_Control]]
     var _unsafe_operations: PreparedMemory
-    var _unsafe_row: Pointer[_PublicationRow[Self.T], MutUntrackedOrigin]
+    var _unsafe_row: Pointer[_PublicationRow[Self.T], MutUnsafeUntrackedOrigin]
     var _unsafe_interrupted: Bool
     var _registration: Optional[NotificationRegistration]
     var _wake: Optional[_RunWake]
@@ -2333,7 +2333,7 @@ struct PreparedPublish[T: Movable & Deinitable](
         var unsafe_candidate: Optional[PubSubValue[Self.T]],
         var unsafe_control: SlotLease[_Control],
         var unsafe_operations: PreparedMemory,
-        unsafe_row: Pointer[_PublicationRow[Self.T], MutUntrackedOrigin],
+        unsafe_row: Pointer[_PublicationRow[Self.T], MutUnsafeUntrackedOrigin],
         var unsafe_registration: Optional[NotificationRegistration],
         var unsafe_start_error: Optional[PubSubError] = None,
         var unsafe_rejected: Optional[Self.T] = None,

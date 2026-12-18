@@ -1,7 +1,7 @@
 """User-facing `MerServer` and `make_server` for `@mpkgs/mer` (`mer.server.server`).
 
 Provides:
-- `MerServer[Cfg, E, MaxHeaders, OnReady, OnStartup, OnShutdown, ConfigureExtensions]`
+- `MerServer[Cfg, E, MaxHeaders, OnReady, OnStartup, OnShutdown, ...]`
   carrying the resolved `MerResolvedPlan`, compiled `MerApp`, bind address, root path, and
   optional runtime extension configurations with zero magic numbers or silent clamps.
 - `MerServer.serve_forever(var self)` serving the full `comptime`-monomorphized Pyramid
@@ -19,11 +19,10 @@ from std.ffi import c_size_t
 from effect import Effect
 from effect.core.capture import UnsafeAuditedCapture, require_owned_capture
 from effect.persistence import RateLimitPolicy
-from asgi import AsgiExtensions, AsgiScope, CAsgiQuickReply
+from asgi import AsgiScope, CAsgiQuickReply
 from asgi.driver import make_fast_sync_addr
 from effect_sql import SqlConnectOptions
 from effect_server_identity import (
-    IdentityAsgiHook,
     IdentityEndpointBudget,
     IdentityEndpointConfig,
     IdentityServiceConfig,
@@ -50,13 +49,12 @@ from ..config import (
 from ..dispatch import dispatch_configured_pipeline
 from ..http import MerError
 from ..limits import MerResolvedPlan, ServerLimits
-from ..views import MerHandler
+from ..views import MerEnvHandler
 from .hooks import (
     BoundAddress,
     MerAppInitContext,
     MerTeardownReport,
     _touch_init_app_state,
-    noop_configure_extensions,
     noop_init_app_state,
     noop_lifespan_hook,
     noop_on_ready,
@@ -133,24 +131,6 @@ struct MerServer[
             Cfg.AppStateType,
         ]
     ) thin -> None = noop_lifespan_hook[
-        MerEnv[
-            Cfg.ExtensionsMask,
-            Cfg.IdentityCapsMask,
-            Cfg.IdentityPoliciesMask,
-            Cfg.TaskWidthValue,
-            Cfg.AppStateType,
-        ]
-    ],
-    ConfigureExtensions: def(
-        mut AsgiExtensions,
-        mut MerEnv[
-            Cfg.ExtensionsMask,
-            Cfg.IdentityCapsMask,
-            Cfg.IdentityPoliciesMask,
-            Cfg.TaskWidthValue,
-            Cfg.AppStateType,
-        ],
-    ) thin raises -> None = noop_configure_extensions[
         MerEnv[
             Cfg.ExtensionsMask,
             Cfg.IdentityCapsMask,
@@ -266,6 +246,7 @@ struct MerServer[
     var otel_service_name: String
     var otel_scope_name: String
     var sql_db_path: String
+    var sql_mvcc: Bool
     var web_metrics_bind: String
     var web_metrics_path: String
     var enable_asgi_fallback: Bool
@@ -278,7 +259,9 @@ struct MerServer[
     var _sql_acknowledge_native_turso_memory: Bool
     var _sql_connect_options: Optional[SqlConnectOptions]
     var _identity_config: Optional[IdentityServiceConfig]
-    var _identity_hook: Optional[IdentityAsgiHook]
+    var _identity_enable_cookie_auth: Bool
+    var _identity_enable_bearer_auth: Bool
+    var _identity_edge_authz: Bool
     var _identity_endpoints_config: Optional[IdentityEndpointConfig]
     var _identity_endpoints_budget: Optional[IdentityEndpointBudget]
     var _web_security_config: Optional[WebSecurityConfig]
@@ -310,6 +293,7 @@ struct MerServer[
         var otel_service_name: String = String(""),
         var otel_scope_name: String = String(""),
         var sql_db_path: String = String(""),
+        sql_mvcc: Bool = False,
         var web_metrics_bind: String = String(""),
         var web_metrics_path: String = String(""),
         enable_asgi_fallback: Bool = True,
@@ -326,6 +310,7 @@ struct MerServer[
         self.otel_service_name = otel_service_name^
         self.otel_scope_name = otel_scope_name^
         self.sql_db_path = sql_db_path^
+        self.sql_mvcc = sql_mvcc
         self.web_metrics_bind = web_metrics_bind^
         self.web_metrics_path = web_metrics_path^
         self.enable_asgi_fallback = enable_asgi_fallback
@@ -336,7 +321,9 @@ struct MerServer[
         self._sql_acknowledge_native_turso_memory = False
         self._sql_connect_options = None
         self._identity_config = None
-        self._identity_hook = None
+        self._identity_enable_cookie_auth = True
+        self._identity_enable_bearer_auth = True
+        self._identity_edge_authz = False
         self._identity_endpoints_config = None
         self._identity_endpoints_budget = None
         self._web_security_config = None
@@ -397,10 +384,19 @@ struct MerServer[
         self._identity_config = config^
         return self^
 
-    def with_identity_hook(var self, var hook: IdentityAsgiHook) -> Self:
-        """Attach Layer-1 `IdentityAsgiHook` (`EXT_IDENTITY_GRANT`) onto `AsgiExtensions`.
+    def with_identity_auth_modes(
+        var self,
+        cookie_auth: Bool = True,
+        bearer_auth: Bool = True,
+        edge_authz: Bool = False,
+    ) -> Self:
+        """Select transport auth extractors for the auto-derived Tier-1 `IdentityAsgiHook`.
+
+        Route protection rules are ALWAYS derived strictly from `Cfg` (single source of truth).
         """
-        self._identity_hook = hook^
+        self._identity_enable_cookie_auth = cookie_auth
+        self._identity_enable_bearer_auth = bearer_auth
+        self._identity_edge_authz = edge_authz
         return self^
 
     def with_identity_endpoints(
@@ -518,7 +514,7 @@ struct MerServer[
         )
 
     def serve_forever_with_handler[
-        HttpHandler: MerHandler[Self.E, Self.Env]
+        HttpHandler: MerEnvHandler[Self.E, Self.Env]
     ](deinit self) raises MerError[Self.E]:
         """Serve a custom root `HttpHandler` using this server's resolved plan, extensions, and 0-leak teardown.
         """
@@ -528,6 +524,7 @@ struct MerServer[
             otel_service_name=self.otel_service_name^,
             otel_scope_name=self.otel_scope_name^,
             sql_db_path=self.sql_db_path^,
+            sql_mvcc=self.sql_mvcc,
             web_metrics_bind=self.web_metrics_bind^,
             web_metrics_path=self.web_metrics_path^,
         )
@@ -540,7 +537,9 @@ struct MerServer[
         )
         ext_opts.sql_connect_options = self._sql_connect_options^
         ext_opts.identity_config = self._identity_config^
-        ext_opts.identity_hook = self._identity_hook^
+        ext_opts.identity_enable_cookie_auth = self._identity_enable_cookie_auth
+        ext_opts.identity_enable_bearer_auth = self._identity_enable_bearer_auth
+        ext_opts.identity_edge_authz = self._identity_edge_authz
         ext_opts.identity_endpoints_config = self._identity_endpoints_config^
         ext_opts.identity_endpoints_budget = self._identity_endpoints_budget^
         ext_opts.web_security_config = self._web_security_config^
@@ -571,7 +570,6 @@ struct MerServer[
             Self.OnReady,
             Self.OnStartup,
             Self.OnShutdown,
-            Self.ConfigureExtensions,
             Self.EnableProgramAllocator,
             Self.InitAppState,
             Self.OnStartupEffect,
@@ -641,24 +639,6 @@ def make_server[
             Cfg.AppStateType,
         ]
     ) thin -> None = noop_lifespan_hook[
-        MerEnv[
-            Cfg.ExtensionsMask,
-            Cfg.IdentityCapsMask,
-            Cfg.IdentityPoliciesMask,
-            Cfg.TaskWidthValue,
-            Cfg.AppStateType,
-        ]
-    ],
-    ConfigureExtensions: def(
-        mut AsgiExtensions,
-        mut MerEnv[
-            Cfg.ExtensionsMask,
-            Cfg.IdentityCapsMask,
-            Cfg.IdentityPoliciesMask,
-            Cfg.TaskWidthValue,
-            Cfg.AppStateType,
-        ],
-    ) thin raises -> None = noop_configure_extensions[
         MerEnv[
             Cfg.ExtensionsMask,
             Cfg.IdentityCapsMask,
@@ -781,7 +761,6 @@ def make_server[
     OnReady,
     OnStartup,
     OnShutdown,
-    ConfigureExtensions,
     process_alloc_pct > 0,
     InitAppState,
     OnStartupEffect,
@@ -838,8 +817,10 @@ def make_server[
         otel_scope_name = limits.otel_limits().scope_name.copy()
 
     var sql_db_path = String("")
+    var sql_mvcc = False
     comptime if (Cfg.ExtensionsMask & MER_EXT_SQL) != 0:
         sql_db_path = limits.sql_limits().db_path.copy()
+        sql_mvcc = limits.sql_limits().mvcc
 
     var web_metrics_bind = String("")
     var web_metrics_path = String("")
@@ -856,7 +837,6 @@ def make_server[
         OnReady,
         OnStartup,
         OnShutdown,
-        ConfigureExtensions,
         process_alloc_pct > 0,
         InitAppState,
         OnStartupEffect,
@@ -872,6 +852,7 @@ def make_server[
         otel_service_name=otel_service_name^,
         otel_scope_name=otel_scope_name^,
         sql_db_path=sql_db_path^,
+        sql_mvcc=sql_mvcc,
         web_metrics_bind=web_metrics_bind^,
         web_metrics_path=web_metrics_path^,
         enable_asgi_fallback=enable_asgi_fallback,

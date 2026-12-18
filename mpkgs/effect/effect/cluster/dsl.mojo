@@ -54,7 +54,7 @@ struct _Entry[S: Movable & Deinitable, R: HasMemory & Deinitable](
 ):
     var owner: SharedErasedLease
     var register: def(
-        Pointer[UInt8, MutUntrackedOrigin],
+        Pointer[UInt8, MutUnsafeUntrackedOrigin],
         mut EntityDispatcher[Self.R],
         SharedSlot[Self.S],
         ClusterEntityType,
@@ -88,7 +88,7 @@ struct _Handler[
 
     @staticmethod
     def register(
-        pointer: Pointer[UInt8, MutUntrackedOrigin],
+        pointer: Pointer[UInt8, MutUnsafeUntrackedOrigin],
         mut dispatcher: EntityDispatcher[Self.R],
         state: SharedSlot[Self.S],
         kind: ClusterEntityType,
@@ -127,7 +127,7 @@ struct _Addressed[
 
     @staticmethod
     def register(
-        pointer: Pointer[UInt8, MutUntrackedOrigin],
+        pointer: Pointer[UInt8, MutUnsafeUntrackedOrigin],
         mut dispatcher: EntityDispatcher[Self.R],
         state: SharedSlot[Self.S],
         kind: ClusterEntityType,

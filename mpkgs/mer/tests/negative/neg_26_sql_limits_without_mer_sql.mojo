@@ -1,3 +1,4 @@
+# expected-error: ServerLimits: sql= must not be passed because mer_sql is not enabled
 """Negative proof #26: Passing `sql=SqlLimits(...)` when `mer_sql()` is NOT enabled MUST fail to compile."""
 
 from mer import Configurator, GET, MB, ServerLimits, SqlLimits

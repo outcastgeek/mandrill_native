@@ -60,58 +60,12 @@ from .extensions import (
 
 
 # ---------------------------------------------------------------------------
-# 0. Authoritative Binary Byte-Unit Constants (IEC 80000-13) & Rust Floors
+# 0. Authoritative Binary Byte-Unit Constants (IEC 80000-13)
 # ---------------------------------------------------------------------------
 
 comptime KB: Int = 1024
 comptime MB: Int = 1024 * 1024
 comptime GB: Int = 1024 * 1024 * 1024
-
-
-trait MerRustFloors:
-    """Compile-time Rust `.a` baseline memory floors probed at Zig build time.
-
-    Implemented by generated `ProbedRustFloors` (`native_build/probe_rust_floors.c`) on host
-    targets and `UnprobedRustFloors` for portable `.mojoc` builds and cross-compilation.
-    """
-
-    comptime HAS_PROBED_FLOORS: Bool
-    comptime MIN_SERVER_BASE_BYTES: Int
-    comptime MIN_SERVER_WS_DELTA_BYTES: Int
-    comptime REQUIRED_SERVER_ALIGN: Int
-    comptime MIN_TRACING_BASE_BYTES: Int
-    comptime REQUIRED_TRACING_ALIGN: Int
-    comptime MIN_OTEL_BASE_BYTES: Int
-    comptime REQUIRED_OTEL_ALIGN: Int
-    comptime MIN_SQL_BASE_BYTES: Int
-    comptime REQUIRED_SQL_ALIGN: Int
-    comptime MIN_IDENTITY_BASE_BYTES: Int
-    comptime REQUIRED_IDENTITY_ALIGN: Int
-    comptime MIN_WEB_BASE_BYTES: Int
-    comptime REQUIRED_WEB_ALIGN: Int
-
-
-struct UnprobedRustFloors(Copyable, ImplicitlyCopyable, MerRustFloors, Movable):
-    """Fallback `MerRustFloors` for portable `mer.mojoc` packages and cross-compilation.
-
-    With `HAS_PROBED_FLOORS == False`, compile-time Rust floor checks defer cleanly to exact
-    startup `query_*_demand` enforcement across all active bridges (zero silent clamps).
-    """
-
-    comptime HAS_PROBED_FLOORS: Bool = False
-    comptime MIN_SERVER_BASE_BYTES: Int = 0
-    comptime MIN_SERVER_WS_DELTA_BYTES: Int = 0
-    comptime REQUIRED_SERVER_ALIGN: Int = CACHE_LINE_ALIGNMENT
-    comptime MIN_TRACING_BASE_BYTES: Int = 0
-    comptime REQUIRED_TRACING_ALIGN: Int = CACHE_LINE_ALIGNMENT
-    comptime MIN_OTEL_BASE_BYTES: Int = 0
-    comptime REQUIRED_OTEL_ALIGN: Int = CACHE_LINE_ALIGNMENT
-    comptime MIN_SQL_BASE_BYTES: Int = 0
-    comptime REQUIRED_SQL_ALIGN: Int = CACHE_LINE_ALIGNMENT
-    comptime MIN_IDENTITY_BASE_BYTES: Int = 0
-    comptime REQUIRED_IDENTITY_ALIGN: Int = CACHE_LINE_ALIGNMENT
-    comptime MIN_WEB_BASE_BYTES: Int = 0
-    comptime REQUIRED_WEB_ALIGN: Int = CACHE_LINE_ALIGNMENT
 
 
 # ---------------------------------------------------------------------------

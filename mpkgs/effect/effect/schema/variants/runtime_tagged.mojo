@@ -183,7 +183,7 @@ struct _Variant[T: Movable & Deinitable](Movable, UnsafeAuditedCapture):
     var tag: SchemaText
     var codec: BoxedPureCodec[Self.T, JsonValue]
     var matcher: SharedErasedLease
-    var matches: def(Pointer[UInt8, MutUntrackedOrigin], Self.T) thin -> Bool
+    var matches: def(Pointer[UInt8, MutUnsafeUntrackedOrigin], Self.T) thin -> Bool
 
     @staticmethod
     @inline(.always)
@@ -203,7 +203,7 @@ struct _Variant[T: Movable & Deinitable](Movable, UnsafeAuditedCapture):
 
 def _matches[
     T: Movable & Deinitable, P: VariantProjection
-](pointer: Pointer[UInt8, MutUntrackedOrigin], value: T) -> Bool:
+](pointer: Pointer[UInt8, MutUnsafeUntrackedOrigin], value: T) -> Bool:
     comptime assert P.Container == T, "matcher must borrow exact container"
     return Bool(
         pointer.unsafe_bitcast[P]()[].get(

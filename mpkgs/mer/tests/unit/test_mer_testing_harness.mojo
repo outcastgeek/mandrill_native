@@ -29,7 +29,14 @@ from std.testing import assert_equal, assert_false, assert_true
 from effect import CACHE_LINE_ALIGNMENT, Effect, MemoryError, RegionAllocator
 from effect.core.capture import UnsafeAuditedCapture
 from asgi import ASGI_METHOD_GET
-from mer.config import MerConfig
+from mer.config import (
+    HasMerRequest,
+    NO_PERMISSION_REQUIRED,
+    env_effect_construction,
+    env_fail,
+    env_succeed,
+)
+from mer.configurator import Configurator
 from mer.events import (
     ApplicationCreatedEvent,
     BeforeRenderEvent,
@@ -60,7 +67,6 @@ from mer.renderers import (
     render_to_response_for_config,
 )
 from mer.security import (
-    ALL_PERMISSIONS,
     Authenticated,
     DENY_ALL,
     Everyone,
@@ -71,6 +77,7 @@ from mer.testing import (
     DUMMY_FORGET_HEADER,
     DUMMY_FORGET_VALUE,
     DUMMY_REMEMBER_HEADER,
+    DummyAclSecurityPolicy,
     DummyRequest,
     DummyResource,
     DummySecurityPolicy,
@@ -104,7 +111,7 @@ from mer.tweens import (
     assert_tween_pipeline_matches_config,
     excview_tween,
 )
-from mer.views import MerHandler
+from mer.views import MerEnvHandler
 
 
 # ---------------------------------------------------------------------------
@@ -140,36 +147,12 @@ def _opt_str_eq(opt: Optional[String], expected: String) -> Bool:
     return False
 
 
-# Compile-time configuration markers.
-struct _OuterTweenMarker:
-    pass
-
-
-struct _InnerTweenMarker:
-    pass
-
-
+# Compile-time view markers for route/view introspection registration.
 struct _HomeViewMarker:
     pass
 
 
 struct _ArticleViewMarker:
-    pass
-
-
-struct _AppCreatedSubMarker:
-    pass
-
-
-struct _NewReqSubMarker:
-    pass
-
-
-struct _BeforeRenderSubMarker:
-    pass
-
-
-struct _NewRespSubMarker:
     pass
 
 
@@ -222,7 +205,7 @@ def _on_app_created(ev: ApplicationCreatedEvent):
     _ = ev.route_count
 
 
-def _on_new_request(mut ev: NewRequestEvent, mut req: MerRequest[DummyTestEnv]):
+def _on_new_request(mut ev: NewRequestEvent, mut req: MerRequest):
     _ = ev.method
     req.response.set_header(String("X-NewReq-Subscriber"), String("seen"))
     if req.locale_name.byte_length() > 0:
@@ -265,7 +248,29 @@ def _fin_cb_2(mut env: DummyTestEnv):
     env.record_trace_static("fin_cb_2")
 
 
-# Tweens (`outer` over EXCVIEW, `inner` under EXCVIEW).
+# Live `MerRequestState` callbacks exercising `HasMerRequest` FIFO queues.
+def _state_resp_cb_1(mut req: MerRequest, mut resp: MerResponse):
+    _set_header_in_place(
+        resp, String("X-State-Resp-Order"), req.path() + String(":cb1")
+    )
+
+
+def _state_resp_cb_2(mut req: MerRequest, mut resp: MerResponse):
+    _ = req.is_live()
+    var prev = String("")
+    var maybe = resp.header("x-state-resp-order")
+    if case .some(ref p) = maybe:
+        prev = p.copy()
+    _set_header_in_place(
+        resp, String("X-State-Resp-Order"), prev + String(",cb2")
+    )
+
+
+def _state_fin_cb_noop(mut req: MerRequest):
+    req.response.set_header(String("X-State-Finished"), String("ran"))
+
+
+# Env-first lazy tweens (`outer` over EXCVIEW, `inner` under EXCVIEW).
 def _stamp_outer_status_map(
     _unused: NoneType, var resp: MerResponse
 ) -> MerResponse:
@@ -274,41 +279,45 @@ def _stamp_outer_status_map(
 
 
 def _outer_header_tween(
-    mut req: MerRequest[DummyTestEnv],
-    next: MerHandler[NoneType, DummyTestEnv],
+    mut env: DummyTestEnv,
+    next: MerEnvHandler[NoneType, DummyTestEnv],
 ) -> Effect[MerResponse, MerError[NoneType], DummyTestEnv]:
-    var eff = next(req)
+    env.record_trace_static("outer_tween")
+    var eff = next(env)
     try:
-        var c = req.effect_construction[NoneType]()
+        var c = env_effect_construction[NoneType, DummyTestEnv](env)
         return eff^.map_with_storage[
             NoneType, MerResponse, _stamp_outer_status_map
         ](c, NoneType())
     except mem_err:
         _ = eff^
-        return req.fail[MerResponse, NoneType](
-            MerError[NoneType].from_memory(mem_err)
+        return env_fail[MerResponse, NoneType, DummyTestEnv](
+            env, MerError[NoneType].from_memory(mem_err)
         )
 
 
 def _inner_trace_tween(
-    mut req: MerRequest[DummyTestEnv],
-    next: MerHandler[NoneType, DummyTestEnv],
+    mut env: DummyTestEnv,
+    next: MerEnvHandler[NoneType, DummyTestEnv],
 ) -> Effect[MerResponse, MerError[NoneType], DummyTestEnv]:
-    req.response.set_header(String("X-Inner-Tween"), String("applied"))
-    return next(req)
+    env.record_trace_static("inner_tween")
+    env.mer_request().response.set_header(
+        String("X-Inner-Tween"), String("applied")
+    )
+    return next(env)
 
 
 # Pure handlers for multi-route & exception recovery testing.
 def _home_handler(
-    mut req: MerRequest[DummyTestEnv],
+    mut req: MerRequest,
 ) -> Effect[MerResponse, MerError[NoneType], DummyTestEnv]:
-    return req.succeed[MerResponse, NoneType](
+    return req.succeed[MerResponse, NoneType, DummyTestEnv](
         MerResponse.text(String("welcome-home"))
     )
 
 
 def _article_view_handler(
-    mut req: MerRequest[DummyTestEnv],
+    mut req: MerRequest,
 ) -> Effect[MerResponse, MerError[NoneType], DummyTestEnv]:
     var slug = String("unknown")
     var opt_slug = dummy_matchdict(req, "slug")
@@ -323,7 +332,7 @@ def _article_view_handler(
     req.response.set_header(String("X-Article-Slug"), slug.copy())
     req.response.set_cookie(MerCookie.create(String("viewed"), art_id.copy()))
 
-    var local_subs = MerSubscriberRegistry[DummyTestEnv]()
+    var local_subs = MerSubscriberRegistry()
     local_subs.add_before_render(_inject_banner_globals)
 
     var payload = (
@@ -345,18 +354,43 @@ def _article_view_handler(
     )
 
 
-def _missing_404_handler(
-    mut req: MerRequest[DummyTestEnv],
+def _article_env_handler(
+    mut env: DummyTestEnv,
 ) -> Effect[MerResponse, MerError[NoneType], DummyTestEnv]:
-    return req.fail[MerResponse, NoneType](
+    return _article_view_handler(env.mer_request())
+
+
+def _direct_env_handler(
+    mut env: DummyTestEnv,
+) -> Effect[MerResponse, MerError[NoneType], DummyTestEnv]:
+    var path = env.mer_request().path()
+    env.record_trace(String("env_handler:") + path)
+    return env_succeed[MerResponse, NoneType, DummyTestEnv](
+        env,
+        MerResponse.text(String("env-ok:") + path).set_header(
+            String("X-Env-Handler"), String("live")
+        ),
+    )
+
+
+def _missing_404_handler(
+    mut req: MerRequest,
+) -> Effect[MerResponse, MerError[NoneType], DummyTestEnv]:
+    return req.fail[MerResponse, NoneType, DummyTestEnv](
         MerError[NoneType].http(HttpError.not_found(String("article missing")))
     )
 
 
-def _secret_500_handler(
-    mut req: MerRequest[DummyTestEnv],
+def _missing_404_env_handler(
+    mut env: DummyTestEnv,
 ) -> Effect[MerResponse, MerError[NoneType], DummyTestEnv]:
-    return req.fail[MerResponse, NoneType](
+    return _missing_404_handler(env.mer_request())
+
+
+def _secret_500_handler(
+    mut req: MerRequest,
+) -> Effect[MerResponse, MerError[NoneType], DummyTestEnv]:
+    return req.fail[MerResponse, NoneType, DummyTestEnv](
         MerError[NoneType].http(
             HttpError.internal_server_error(String("db-password-secret"))
         )
@@ -364,9 +398,9 @@ def _secret_500_handler(
 
 
 def _forbidden_403_handler(
-    mut req: MerRequest[DummyTestEnv],
+    mut req: MerRequest,
 ) -> Effect[MerResponse, MerError[NoneType], DummyTestEnv]:
-    return req.fail[MerResponse, NoneType](
+    return req.fail[MerResponse, NoneType, DummyTestEnv](
         MerError[NoneType].forbidden(String("admin role required"))
     )
 
@@ -381,28 +415,29 @@ def _sync_403_recovery(var err: MerError[NoneType]) -> MerResponse:
 
 
 def _effect_404_resolver(
-    mut req: MerRequest[DummyTestEnv],
-    var err: MerError[NoneType],
     mut env: DummyTestEnv,
+    var err: MerError[NoneType],
 ) -> Effect[MerResponse, MerError[NoneType], DummyTestEnv]:
-    var entry = String("resolver:") + req.path() + String(":") + req.locale_name
+    var path = env.mer_request().path()
+    var loc = env.mer_request().locale_name.copy()
+    var entry = String("resolver:") + path + String(":") + loc
     env.record_trace(entry)
     var detail = err.detail_message()
     _ = err^
     var resp = MerResponse.text(
-        String("resolved-404:") + req.path() + String(":") + detail,
+        String("resolved-404:") + path + String(":") + detail,
         status_code=UInt16(404),
     ).set_header(String("X-Recovered-By"), String("effect-resolver"))
-    return req.succeed[MerResponse, NoneType](resp^)
+    return env_succeed[MerResponse, NoneType, DummyTestEnv](env, resp^)
 
 
-# Shared committed Pyramid config for Tests 4 & 5.
+# Shared committed Pyramid config for Tests 4, 5, and 6.
 comptime _AppCfg = (
-    MerConfig()
-    .set_security_policy[DummySecurityPolicy[DummyTestEnv]]()
+    Configurator()
+    .set_security_policy[DummyAclSecurityPolicy[NoneType, DummyTestEnv]]()
     .add_renderer["banner", _BannerRenderer]()
-    .add_tween["outer", _OuterTweenMarker, over=EXCVIEW, under=INGRESS]()
-    .add_tween["inner", _InnerTweenMarker, over=MAIN, under=EXCVIEW]()
+    .add_tween["outer", _outer_header_tween, over=EXCVIEW, under=INGRESS]()
+    .add_tween["inner", _inner_trace_tween, over=MAIN, under=EXCVIEW]()
     .add_route["home", "/", ASGI_METHOD_GET]()
     .add_route[
         "article", "/articles/{slug:[a-z0-9-]+}/{id:\\d+}", ASGI_METHOD_GET
@@ -411,10 +446,10 @@ comptime _AppCfg = (
     .add_route["fail_boom", "/boom", ASGI_METHOD_GET]()
     .add_view[_HomeViewMarker, route="home", renderer="string"]()
     .add_view[_ArticleViewMarker, route="article", renderer="banner"]()
-    .add_subscriber[EVENT_APPLICATION_CREATED, _AppCreatedSubMarker]()
-    .add_subscriber[EVENT_NEW_REQUEST, _NewReqSubMarker]()
-    .add_subscriber[EVENT_BEFORE_RENDER, _BeforeRenderSubMarker]()
-    .add_subscriber[EVENT_NEW_RESPONSE, _NewRespSubMarker]()
+    .add_subscriber[EVENT_APPLICATION_CREATED, _on_app_created]()
+    .add_subscriber[EVENT_NEW_REQUEST, _on_new_request]()
+    .add_subscriber[EVENT_BEFORE_RENDER, _inject_banner_globals]()
+    .add_subscriber[EVENT_NEW_RESPONSE, _on_new_response]()
     .commit()
 )
 
@@ -424,7 +459,7 @@ comptime _ArticlePipeline = TweenPipelineWithExcview[
     _outer_header_tween,
     excview_tween[NoneType, DummyTestEnv],
     _inner_trace_tween,
-    _article_view_handler,
+    _article_env_handler,
 ]
 
 comptime _Missing404Pipeline = TweenPipelineWithExcview[
@@ -433,7 +468,7 @@ comptime _Missing404Pipeline = TweenPipelineWithExcview[
     _outer_header_tween,
     excview_tween[NoneType, DummyTestEnv],
     _inner_trace_tween,
-    _missing_404_handler,
+    _missing_404_env_handler,
 ]
 
 
@@ -485,7 +520,7 @@ def test_dummy_memory_and_dummy_request_builders() raises:
     assert_equal(mem.assert_zero_leaks(), 0)
 
     # 2. `make_dummy_request` & `make_dummy_request_from_memory`.
-    var plain_req = make_dummy_request[DummyTestEnv](
+    var plain_req = make_dummy_request(
         String("GET"),
         String("/health"),
         mem.control_memory(),
@@ -511,8 +546,7 @@ def test_dummy_memory_and_dummy_request_builders() raises:
 
     # 3. Fluent `DummyRequest` builder covering every modifier.
     var req = (
-        DummyRequest[DummyTestEnv]
-        .from_memory(
+        DummyRequest.from_memory(
             mem,
             String("POST"),
             String("/items/42"),
@@ -549,7 +583,7 @@ def test_dummy_memory_and_dummy_request_builders() raises:
 
     # 4. Bounded dummy body read through `run_test_effect_exit` (success + overflow).
     var read_ok_exit = run_test_effect_exit(
-        req.read_body_bounded[NoneType](128), mem.make_env()
+        req.read_dummy_body_bounded[NoneType, DummyTestEnv](128), mem.make_env()
     )
     assert_true(read_ok_exit.is_success())
     var body_ok = expect_exit_ok(read_ok_exit^)
@@ -558,15 +592,14 @@ def test_dummy_memory_and_dummy_request_builders() raises:
     _ = body_ok^
 
     var read_overflow_exit = run_test_effect_exit(
-        req.read_body_bounded[NoneType](4), mem.make_env()
+        req.read_dummy_body_bounded[NoneType, DummyTestEnv](4), mem.make_env()
     )
     assert_true(read_overflow_exit.is_failure())
     _ = read_overflow_exit^
 
     # Clear principal helper check.
     var anon_req = (
-        DummyRequest[DummyTestEnv]
-        .from_memory(mem, String("GET"), String("/anon"))
+        DummyRequest.from_memory(mem, String("GET"), String("/anon"))
         .with_principal(String("temp"))
         .without_principal()
         .build()
@@ -733,7 +766,7 @@ def test_dummy_resource_tree_and_traverse_sync() raises:
 
 def test_dummy_security_policy_modes_and_headers() raises:
     comptime assert conforms_to(
-        DummySecurityPolicy[DummyTestEnv], MerSecurityPolicy
+        DummyAclSecurityPolicy[NoneType, DummyTestEnv], MerSecurityPolicy
     )
 
     var mem = MerDummyMemory(
@@ -751,8 +784,7 @@ def test_dummy_security_policy_modes_and_headers() raises:
 
     # 1. Permissive mode (`permissive=True, use_acl=False`): permits even on denying `/admin`.
     var perm_policy = (
-        DummySecurityPolicy[DummyTestEnv]
-        .permissive_policy(userid=Optional(String("guest")))
+        DummySecurityPolicy.permissive_policy(userid=Optional(String("guest")))
         .with_principal(String("group:preview"))
     )
     assert_true(
@@ -771,7 +803,7 @@ def test_dummy_security_policy_modes_and_headers() raises:
     )
 
     # 2. Restrictive mode (`permissive=False, use_acl=False`): denies even allowed `"view"`.
-    var rest_policy = DummySecurityPolicy[DummyTestEnv].restrictive_policy()
+    var rest_policy = DummySecurityPolicy.restrictive_policy()
     assert_false(Bool(rest_policy.authenticated_userid(req)))
     assert_false(rest_policy.identity(req).is_authenticated())
     assert_true(
@@ -781,7 +813,7 @@ def test_dummy_security_policy_modes_and_headers() raises:
     # 3. `ACLHelper` lineage mode (`use_acl=True`): full child-to-root evaluation!
     # 3a. Anonymous user: allowed `"view"` on `/docs/guides/intro` (inherited from `root`),
     #     denied `"edit"` on `/docs/guides/intro`, denied `"view"` on `/admin` (`DENY_ALL`).
-    var anon_acl = DummySecurityPolicy[DummyTestEnv].acl_policy()
+    var anon_acl = DummySecurityPolicy.acl_policy()
     assert_true(
         anon_acl.permits_traversal(req, tr_intro, String("view")).is_allowed()
     )
@@ -795,8 +827,7 @@ def test_dummy_security_policy_modes_and_headers() raises:
     # 3b. Authenticated editor: allowed `"view"` and `"edit"` on `/docs/guides/intro`
     #     (inherited from `docs`), still denied `"view"` on `/admin` (`DENY_ALL`).
     var editor_acl = (
-        DummySecurityPolicy[DummyTestEnv]
-        .acl_policy(userid=Optional(String("alice")))
+        DummySecurityPolicy.acl_policy(userid=Optional(String("alice")))
         .with_role(String("editor"))
     )
     assert_true(
@@ -816,8 +847,7 @@ def test_dummy_security_policy_modes_and_headers() raises:
 
     # 3c. Authenticated admin: allowed `ALL_PERMISSIONS` on `/admin` via `role:admin`.
     var admin_acl = (
-        DummySecurityPolicy[DummyTestEnv]
-        .acl_policy(userid=Optional(String("super")))
+        DummySecurityPolicy.acl_policy(userid=Optional(String("super")))
         .with_role(String("admin"))
     )
     assert_true(
@@ -918,10 +948,10 @@ def test_harness_multi_route_tween_renderer_before_render_and_callbacks() raises
     assert_equal(m_405.allow_header(), "GET, HEAD")
     _ = probe_405^
 
-    # 2. Full end-to-end pipeline: route dispatch -> NewRequest -> outer tween -> EXCVIEW ->
-    #    inner tween -> article view -> custom `_BannerRenderer` + `BeforeRender` globals ->
-    #    FIFO response callbacks -> unconditional `ensuring` finished callbacks ->
-    #    `req.response` draft merge -> NewResponse subscriber!
+    # 2. Full end-to-end env-first pipeline via `invoke_env_handler`: route dispatch ->
+    #    NewRequest -> outer tween -> EXCVIEW -> inner tween -> article env handler ->
+    #    custom `_BannerRenderer` + `BeforeRender` globals -> `req.response` draft merge ->
+    #    outer tween status header -> NewResponse subscriber!
     var req = (
         harness.dummy_request(
             String("GET"), String("/articles/mojo-pyramid/42")
@@ -930,16 +960,10 @@ def test_harness_multi_route_tween_renderer_before_render_and_callbacks() raises
         .with_nonce(String("nonce-77"))
         .build()
     )
-    var cbs = MerCallbackQueue[DummyTestEnv]()
-    cbs.add_response_callback(_resp_cb_1)
-    cbs.add_response_callback(_resp_cb_2)
-    cbs.add_finished_callback(_fin_cb_1)
-    cbs.add_finished_callback(_fin_cb_2)
-
-    var trace = harness.prepare_trace()
-    var exit_ok = harness.invoke_handler_with_callbacks[
-        _ArticlePipeline.Handler
-    ](req, cbs^, Optional(trace.try_clone()))
+    var pipe_trace = harness.prepare_trace()
+    var exit_ok = harness.invoke_env_handler[_ArticlePipeline.Handler](
+        req^, Optional(pipe_trace.try_clone())
+    )
     assert_true(exit_ok.is_success())
 
     var resp = expect_exit_ok(exit_ok^)
@@ -956,11 +980,43 @@ def test_harness_multi_route_tween_renderer_before_render_and_callbacks() raises
     assert_true(_header_eq(resp, "x-outer-observed-status", String("201")))
     assert_true(_header_eq(resp, "x-newreq-subscriber", String("seen")))
     assert_true(_header_eq(resp, "x-newreq-locale", String("fr-FR")))
-    assert_true(_header_eq(resp, "x-resp-cb-order", String("cb1,cb2")))
     assert_true(_header_eq(resp, "x-newresp-subscriber", String("article:201")))
     assert_equal(len(resp.cookies), 1)
     assert_equal(resp.cookies[0].name(), "viewed")
     assert_equal(resp.cookies[0].value(), "42")
+
+    var pipe_entries = harness.read_trace(pipe_trace)
+    assert_equal(len(pipe_entries), 2)
+    assert_equal(pipe_entries[0], "outer_tween")
+    assert_equal(pipe_entries[1], "inner_tween")
+    _ = resp^
+    _ = pipe_trace^
+
+    # 2b. `MerCallbackQueue` success path: FIFO response callbacks + unconditional `ensuring`
+    #     finished callbacks!
+    var cb_req = (
+        harness.dummy_request(
+            String("GET"), String("/articles/mojo-pyramid/42")
+        )
+        .with_locale(String("fr-FR"))
+        .build()
+    )
+    var cbs = MerCallbackQueue[DummyTestEnv]()
+    cbs.add_response_callback(_resp_cb_1)
+    cbs.add_response_callback(_resp_cb_2)
+    cbs.add_finished_callback(_fin_cb_1)
+    cbs.add_finished_callback(_fin_cb_2)
+
+    var trace = harness.prepare_trace()
+    var cb_exit_ok = harness.invoke_handler_with_callbacks[
+        _article_view_handler
+    ](cb_req, cbs^, Optional(trace.try_clone()))
+    assert_true(cb_exit_ok.is_success())
+    var cb_resp = expect_exit_ok(cb_exit_ok^)
+    assert_true(_header_eq(cb_resp, "x-resp-cb-order", String("cb1,cb2")))
+    assert_true(
+        _header_eq(cb_resp, "x-newresp-subscriber", String("article:201"))
+    )
 
     var ok_trace = harness.read_trace(trace)
     assert_equal(len(ok_trace), 4)
@@ -969,8 +1025,8 @@ def test_harness_multi_route_tween_renderer_before_render_and_callbacks() raises
     assert_equal(ok_trace[2], "fin_cb_1")
     assert_equal(ok_trace[3], "fin_cb_2")
 
-    _ = resp^
-    _ = req^
+    _ = cb_resp^
+    _ = cb_req^
     _ = trace^
 
     # 3. Failing handler with callbacks: response callbacks SKIPPED; `ensuring` finished
@@ -1079,23 +1135,22 @@ def test_harness_excview_recovery_and_failure_policy() raises:
     assert_true(saw_expected_404)
     _ = req_raw^
 
-    # 2. `invoke_with_excview` recovers 404, merges `req.response`, notifies `NewResponse`.
+    # 2. `invoke_with_excview` recovers 404, isolates stale pre-exception draft, notifies `NewResponse`.
     var req_404 = harness.make_request(String("GET"), String("/missing"))
-    var exit_404 = harness.invoke_with_excview[_missing_404_handler](req_404)
+    var exit_404 = harness.invoke_with_excview[_missing_404_handler](req_404^)
     assert_true(exit_404.is_success())
     var resp_404 = expect_exit_ok(exit_404^)
     assert_equal(resp_404.status_code, UInt16(404))
     assert_equal(_response_body_str(resp_404), "article missing")
-    assert_true(_header_eq(resp_404, "x-newreq-subscriber", String("seen")))
+    assert_false(resp_404.has_header("x-newreq-subscriber"))
     assert_true(
         _header_eq(resp_404, "x-newresp-subscriber", String("fail_missing:404"))
     )
     _ = resp_404^
-    _ = req_404^
 
     # 3. `invoke_with_excview` redacts secret internal details on HTTP 500!
     var req_500 = harness.make_request(String("GET"), String("/boom"))
-    var exit_500 = harness.invoke_with_excview[_secret_500_handler](req_500)
+    var exit_500 = harness.invoke_with_excview[_secret_500_handler](req_500^)
     assert_true(exit_500.is_success())
     var resp_500 = expect_exit_ok(exit_500^)
     assert_equal(resp_500.status_code, UInt16(500))
@@ -1104,13 +1159,12 @@ def test_harness_excview_recovery_and_failure_policy() raises:
         _header_eq(resp_500, "x-newresp-subscriber", String("fail_boom:500"))
     )
     _ = resp_500^
-    _ = req_500^
 
     # 4. `invoke_with_excview_sync` applies custom sync exception recovery.
     var req_403 = harness.make_request(String("GET"), String("/missing"))
     var exit_403 = harness.invoke_with_excview_sync[
         _forbidden_403_handler, _sync_403_recovery
-    ](req_403)
+    ](req_403^)
     assert_true(exit_403.is_success())
     var resp_403 = expect_exit_ok(exit_403^)
     assert_equal(resp_403.status_code, UInt16(403))
@@ -1119,10 +1173,9 @@ def test_harness_excview_recovery_and_failure_policy() raises:
     )
     assert_true(_header_eq(resp_403, "x-recovered-by", String("sync-excview")))
     _ = resp_403^
-    _ = req_403^
 
-    # 5. `invoke_with_excview_resolver` runs effectful `ExceptionResolverFn` with request
-    #    snapshot + `DummyTestEnv` trace.
+    # 5. `invoke_with_excview_resolver` runs lossless live-env `ExceptionResolverFn`
+    #    preserving request attributes + `DummyTestEnv` trace.
     var req_res = (
         harness.dummy_request(String("GET"), String("/missing"))
         .with_locale(String("de-DE"))
@@ -1131,7 +1184,7 @@ def test_harness_excview_recovery_and_failure_policy() raises:
     var res_trace = harness.prepare_trace()
     var exit_res = harness.invoke_with_excview_resolver[
         _missing_404_handler, _effect_404_resolver
-    ](req_res, Optional(res_trace.try_clone()))
+    ](req_res^, Optional(res_trace.try_clone()))
     assert_true(exit_res.is_success())
     var resp_res = expect_exit_ok(exit_res^)
     assert_equal(resp_res.status_code, UInt16(404))
@@ -1145,21 +1198,27 @@ def test_harness_excview_recovery_and_failure_policy() raises:
     assert_equal(len(res_entries), 1)
     assert_equal(res_entries[0], "resolver:/missing:de-DE")
     _ = resp_res^
-    _ = req_res^
     _ = res_trace^
 
-    # 6. `TweenPipelineWithExcview`: outer tween observes excview-recovered 404 response!
+    # 6. `TweenPipelineWithExcview` via `invoke_env_handler`: outer tween observes excview-recovered 404!
     var req_pipe = harness.make_request(String("GET"), String("/missing"))
-    var exit_pipe = harness.invoke_handler[_Missing404Pipeline.Handler](
-        req_pipe
+    var pipe_trace = harness.prepare_trace()
+    var exit_pipe = harness.invoke_env_handler[_Missing404Pipeline.Handler](
+        req_pipe^, Optional(pipe_trace.try_clone())
     )
     assert_true(exit_pipe.is_success())
     var resp_pipe = expect_exit_ok(exit_pipe^)
     assert_equal(resp_pipe.status_code, UInt16(404))
-    assert_true(_header_eq(resp_pipe, "x-inner-tween", String("applied")))
     assert_true(_header_eq(resp_pipe, "x-outer-observed-status", String("404")))
+    assert_true(
+        _header_eq(resp_pipe, "x-newresp-subscriber", String("fail_missing:404"))
+    )
+    var pipe_trace_entries = harness.read_trace(pipe_trace)
+    assert_equal(len(pipe_trace_entries), 2)
+    assert_equal(pipe_trace_entries[0], "outer_tween")
+    assert_equal(pipe_trace_entries[1], "inner_tween")
     _ = resp_pipe^
-    _ = req_pipe^
+    _ = pipe_trace^
 
     # 7. `invoke_outcome` & `MerTestFailurePolicy` (both success and failure paths).
     var req_home = harness.make_request(String("GET"), String("/"))
@@ -1206,6 +1265,176 @@ def test_harness_excview_recovery_and_failure_policy() raises:
 
 
 # ---------------------------------------------------------------------------
+# Test 6: `DummyTestEnv` (`HasMerRequest`), Subrequests, Live Callbacks & Effectful ACL Policy
+# ---------------------------------------------------------------------------
+
+
+def test_dummy_test_env_has_mer_request_subrequest_callbacks_and_acl_policy() raises:
+    comptime assert conforms_to(DummyTestEnv, HasMerRequest)
+    comptime assert conforms_to(
+        DummyAclSecurityPolicy[NoneType, DummyTestEnv], MerSecurityPolicy
+    )
+
+    var mem = MerDummyMemory(
+        control_slots=128,
+        control_slot_bytes=4096,
+        payload_slots=16,
+        payload_slot_bytes=4096,
+    )
+
+    # 1. `DummyTestEnv.attach_request`, `push_subrequest`/`pop_subrequest`, and live
+    #    `add_response_callback` / `add_finished_callback` FIFO queues.
+    var env = mem.make_env()
+    assert_false(env.has_request_state())
+
+    var parent_req = make_dummy_request_from_memory(
+        mem, String("GET"), String("/parent")
+    )
+    var prev_parent = env.attach_request(parent_req^)
+    assert_false(Bool(prev_parent))
+    _ = prev_parent^
+    assert_true(env.has_request_state())
+    assert_equal(env.mer_request().path(), "/parent")
+    assert_equal(env.mer_request_state().subrequest_depth, 0)
+
+    env.add_response_callback(_state_resp_cb_1)
+    env.add_response_callback(_state_resp_cb_2)
+    env.add_finished_callback(_state_fin_cb_noop)
+    assert_equal(env.mer_request_state().response_callback_count(), 2)
+    assert_equal(env.mer_request_state().finished_callback_count(), 1)
+
+    # Push a nested subrequest (depth 1), register its own finished callback, then pop it.
+    var sub_req = make_dummy_request_from_memory(
+        mem, String("GET"), String("/sub")
+    )
+    env.push_subrequest(sub_req^)
+    assert_equal(env.mer_request().path(), "/sub")
+    assert_equal(env.mer_request_state().subrequest_depth, 1)
+    env.add_finished_callback(_state_fin_cb_noop)
+    assert_equal(env.mer_request_state().finished_callback_count(), 1)
+
+    env.pop_subrequest()
+    assert_true(env.has_request_state())
+    assert_equal(env.mer_request().path(), "/parent")
+    assert_equal(env.mer_request_state().subrequest_depth, 0)
+    assert_equal(env.mer_request_state().response_callback_count(), 2)
+
+    # Drain parent response callbacks in FIFO order.
+    var drained_resp = MerResponse.text(String("ok"))
+    var none_svc = NoneType()
+    env.mer_request_state().drain_response_callbacks(drained_resp, none_svc)
+    assert_true(
+        _header_eq(
+            drained_resp, "x-state-resp-order", String("/parent:cb1,cb2")
+        )
+    )
+    assert_equal(env.mer_request_state().response_callback_count(), 0)
+    _ = drained_resp^
+
+    # Unconditionally drain parent finished callbacks and release the slot lease.
+    env.finish_active_request()
+    assert_false(env.has_request_state())
+    _ = env^
+
+    # 2. Direct `harness.invoke_env_handler` on an env-first `MerEnvHandler`.
+    var harness = test_config(
+        _AppCfg,
+        control_slots=128,
+        control_slot_bytes=4096,
+        payload_slots=16,
+        payload_slot_bytes=4096,
+    )
+    var env_req = harness.make_request(String("GET"), String("/"))
+    var env_trace = harness.prepare_trace()
+    var env_exit = harness.invoke_env_handler[_direct_env_handler](
+        env_req^, Optional(env_trace.try_clone())
+    )
+    var env_resp = expect_exit_ok(env_exit^)
+    assert_equal(_response_body_str(env_resp), "env-ok:/")
+    assert_true(_header_eq(env_resp, "x-env-handler", String("live")))
+    var env_entries = harness.read_trace(env_trace)
+    assert_equal(len(env_entries), 1)
+    assert_equal(env_entries[0], "env_handler:/")
+    _ = env_resp^
+    _ = env_trace^
+    assert_equal(harness.check_zero_leaks(), 0)
+    _ = harness^
+
+    # 3. Effectful `DummyAclSecurityPolicy[NoneType, DummyTestEnv]` (`permits`, `remember`, `forget`).
+    var root = _build_sample_resource_tree()
+    var tr_intro = traverse_sync(root, String("/docs/guides/intro"))
+    var acl_lineage = tr_intro.acl_lineage_child_to_root()
+
+    var sec_req = (
+        DummyRequest.from_memory(mem, String("GET"), String("/docs/guides/intro"))
+        .with_principal(String("user:alice"))
+        .build()
+    )
+    assert_true(
+        _opt_str_eq(
+            DummyAclSecurityPolicy[NoneType, DummyTestEnv].authenticated_userid(
+                sec_req
+            ),
+            String("user:alice"),
+        )
+    )
+    assert_true(
+        DummyAclSecurityPolicy[NoneType, DummyTestEnv]
+        .identity(sec_req)
+        .is_authenticated()
+    )
+
+    var env_perm_view = mem.make_env()
+    var p1 = env_perm_view.attach_request(sec_req^)
+    _ = p1^
+    var view_eff = DummyAclSecurityPolicy[NoneType, DummyTestEnv].permits(
+        env_perm_view, acl_lineage, String("view")
+    )
+    var view_res = expect_exit_ok(
+        run_test_effect_exit(view_eff^, env_perm_view^)
+    )
+    assert_true(view_res.is_allowed())
+
+    var sec_req2 = make_dummy_request_from_memory(
+        mem, String("GET"), String("/docs/guides/intro")
+    )
+    var env_perm_edit = mem.make_env()
+    var p2 = env_perm_edit.attach_request(sec_req2^)
+    _ = p2^
+    var edit_eff = DummyAclSecurityPolicy[NoneType, DummyTestEnv].permits(
+        env_perm_edit, acl_lineage, String("edit")
+    )
+    var edit_res = expect_exit_ok(
+        run_test_effect_exit(edit_eff^, env_perm_edit^)
+    )
+    assert_true(edit_res.is_denied())
+
+    var env_no_perm = mem.make_env()
+    var no_perm_eff = DummyAclSecurityPolicy[NoneType, DummyTestEnv].permits(
+        env_no_perm, acl_lineage, String(NO_PERMISSION_REQUIRED)
+    )
+    var no_perm_res = expect_exit_ok(
+        run_test_effect_exit(no_perm_eff^, env_no_perm^)
+    )
+    assert_true(no_perm_res.is_allowed())
+
+    var env_rem = mem.make_env()
+    var rem_eff = DummyAclSecurityPolicy[NoneType, DummyTestEnv].remember(
+        env_rem, String("alice")
+    )
+    var rem_hdrs = expect_exit_ok(run_test_effect_exit(rem_eff^, env_rem^))
+    assert_equal(rem_hdrs.header_count(), 1)
+
+    var env_fgt = mem.make_env()
+    var fgt_eff = DummyAclSecurityPolicy[NoneType, DummyTestEnv].forget(env_fgt)
+    var fgt_hdrs = expect_exit_ok(run_test_effect_exit(fgt_eff^, env_fgt^))
+    assert_equal(fgt_hdrs.header_count(), 1)
+
+    assert_equal(mem.assert_zero_leaks(), 0)
+    _ = mem^
+
+
+# ---------------------------------------------------------------------------
 # Test Runner Entrypoint
 # ---------------------------------------------------------------------------
 
@@ -1216,4 +1445,5 @@ def main() raises:
     test_dummy_security_policy_modes_and_headers()
     test_harness_multi_route_tween_renderer_before_render_and_callbacks()
     test_harness_excview_recovery_and_failure_policy()
-    print("PASS: test_mer_testing_harness (5/5 suites, 0 leaked bytes)")
+    test_dummy_test_env_has_mer_request_subrequest_callbacks_and_acl_policy()
+    print("PASS: test_mer_testing_harness (6/6 suites, 0 leaked bytes)")

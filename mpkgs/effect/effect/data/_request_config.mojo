@@ -11,7 +11,7 @@ struct _PreparedConfiguration[
     var index: PreparedResolverIndex[Self.Q, Self.A, Self.E]
     var capture: SharedErasedLease
     var map_error: def(
-        Pointer[UInt8, MutUntrackedOrigin], var MemoryError
+        Pointer[UInt8, MutUnsafeUntrackedOrigin], var MemoryError
     ) thin -> RequestResolverError[Self.E]
 
     @staticmethod
@@ -24,7 +24,7 @@ struct _PreparedConfiguration[
         var index: PreparedResolverIndex[Self.Q, Self.A, Self.E],
         var capture: SharedErasedLease,
         map_error: def(
-            Pointer[UInt8, MutUntrackedOrigin], var MemoryError
+            Pointer[UInt8, MutUnsafeUntrackedOrigin], var MemoryError
         ) thin -> RequestResolverError[Self.E],
     ):
         self.index = index^
@@ -49,7 +49,7 @@ struct _PreparedConfiguration[
         C: Movable & Deinitable,
         mapper: def(C, var MemoryError) thin -> RequestResolverError[Self.E],
     ](
-        capture: Pointer[UInt8, MutUntrackedOrigin], var error: MemoryError
+        capture: Pointer[UInt8, MutUnsafeUntrackedOrigin], var error: MemoryError
     ) -> RequestResolverError[Self.E]:
         return mapper(capture.unsafe_bitcast[C]()[], error^)
 

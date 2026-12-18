@@ -1,3 +1,4 @@
+# expected-error: constraint failed: Self.AppState != NoneType on MerEnv.app_state()
 """Negative proof #32: Accessing `env.app_state()` on `MerEnv[MER_EXT_NONE]` (default `AppState = NoneType`) MUST fail to compile."""
 
 from mer import MER_EXT_NONE, MerEnv

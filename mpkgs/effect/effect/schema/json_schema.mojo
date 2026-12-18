@@ -368,60 +368,67 @@ def _write_shape(
                 raise SchemaIssue(-RepresentationError.InvalidRange)
             frame.start = len(output)
             _raw(output, "{")
-            if kind == ShapeKind.opaque:
-                precision = RepresentationPrecision.Approximate
-            elif kind == ShapeKind.primitive:
-                if node.primitive == PrimitiveShape.null:
-                    _raw(output, '"type":"null"')
-                elif node.primitive == PrimitiveShape.boolean:
-                    _raw(output, '"type":"boolean"')
-                elif node.primitive == PrimitiveShape.string:
-                    _raw(output, '"type":"string"')
-                elif node.primitive == PrimitiveShape.integer:
-                    _raw(output, '"type":"integer"')
-                    # JSON Schema includes 1.0, while serde integer accessors
-                    # used by the codec reject fractional-token spelling.
+            match kind:
+                case .opaque:
                     precision = RepresentationPrecision.Approximate
-                elif node.primitive == PrimitiveShape.number:
-                    _raw(output, '"type":"number"')
-                elif node.primitive == PrimitiveShape.binary:
+                case .primitive:
+                    match node.primitive:
+                        case .any:
+                            pass
+                        case .null:
+                            _raw(output, '"type":"null"')
+                        case .boolean:
+                            _raw(output, '"type":"boolean"')
+                        case .string:
+                            _raw(output, '"type":"string"')
+                        case .integer:
+                            _raw(output, '"type":"integer"')
+                            # JSON Schema includes 1.0, while serde integer accessors
+                            # used by the codec reject fractional-token spelling.
+                            precision = RepresentationPrecision.Approximate
+                        case .number:
+                            _raw(output, '"type":"number"')
+                        case .binary:
+                            precision = RepresentationPrecision.Approximate
+                case .literal:
+                    _raw(output, '"const":')
+                    var current: ParseContext
+                    try:
+                        current = context.fresh()
+                    except error:
+                        raise SchemaIssue.backing(error)
+                    writers.write_into(node.literal.value(), output, current)
+                case .reference:
+                    _reference(
+                        frame.schema,
+                        definitions,
+                        limits,
+                        len(stack) + root_depth,
+                        output,
+                        failure_name,
+                        visited,
+                        precision,
+                        scratch,
+                        writers,
+                        parser,
+                        context,
+                    )
+                case .sequence:
+                    _raw(output, '"type":"array","items":')
+                case .tuple:
+                    _raw(output, '"type":"array","prefixItems":[')
+                case .object:
+                    _raw(output, '"type":"object","properties":{')
+                case .sum:
+                    if frame.schema.child_count() == 0:
+                        raise SchemaIssue(SchemaIssueKind.invalid_definition)
+                    _raw(output, '"anyOf":[')
+                case .checked | .encoded_view:
                     precision = RepresentationPrecision.Approximate
-            elif kind == ShapeKind.literal:
-                _raw(output, '"const":')
-                var current: ParseContext
-                try:
-                    current = context.fresh()
-                except error:
-                    raise SchemaIssue.backing(error)
-                writers.write_into(node.literal.value(), output, current)
-            elif kind == ShapeKind.reference:
-                _reference(
-                    frame.schema,
-                    definitions,
-                    limits,
-                    len(stack) + root_depth,
-                    output,
-                    failure_name,
-                    visited,
-                    precision,
-                    scratch,
-                    writers,
-                    parser,
-                    context,
-                )
-            elif kind == ShapeKind.sequence:
-                _raw(output, '"type":"array","items":')
-            elif kind == ShapeKind.tuple:
-                _raw(output, '"type":"array","prefixItems":[')
-            elif kind == ShapeKind.object:
-                _raw(output, '"type":"object","properties":{')
-            elif kind == ShapeKind.union:
-                if frame.schema.child_count() == 0:
-                    raise SchemaIssue(SchemaIssueKind.invalid_definition)
-                _raw(output, '"anyOf":[')
-            else:
-                if kind == ShapeKind.checked or kind == ShapeKind.encoded_view:
-                    precision = RepresentationPrecision.Approximate
+                case .integer_range | .unsigned_range:
+                    pass
+                case .string_length | .string_pattern:
+                    pass
             frame.entered = True
         var count = frame.schema.child_count()
         if frame.next < count:
@@ -434,7 +441,7 @@ def _write_shape(
                 )
             if frame.next and (
                 kind == ShapeKind.tuple
-                or kind == ShapeKind.union
+                or kind == ShapeKind.sum
                 or kind == ShapeKind.object
             ):
                 _raw(output, ",")
@@ -455,7 +462,7 @@ def _write_shape(
             except error:
                 raise SchemaIssue.backing(error)
             continue
-        if kind >= ShapeKind.checked:
+        if kind.is_wrapper():
             _merge_child(
                 frame.schema,
                 Bool(frame.pure_default),
@@ -465,7 +472,7 @@ def _write_shape(
                 writers,
                 context,
             )
-        if kind == ShapeKind.tuple or kind == ShapeKind.union:
+        if kind == ShapeKind.tuple or kind == ShapeKind.sum:
             _raw(output, "]")
         if kind == ShapeKind.sequence and node.maximum:
             _raw(output, ',"maxItems":')
@@ -665,7 +672,7 @@ def _sort_export_objects(value: JsonValue) raises SchemaIssue:
         raise SchemaIssue(SchemaIssueKind.invalid_definition)
     # SAFETY: this is a freshly parsed, unpublished, uniquely owned document.
     # Only scalar node links change; UTF-8 and exact typed backing stay retained.
-    var document = Pointer[_Document, MutUntrackedOrigin](
+    var document = Pointer[_Document, MutUnsafeUntrackedOrigin](
         unsafe_from_address=Int(Pointer(to=value._unsafe_owner.value().value()))
     )
     for index in range(document[].used):

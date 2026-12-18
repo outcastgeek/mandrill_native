@@ -1,6 +1,7 @@
 [workspace]
 members = [
     "native_build/rust_async",
+    "native_build/mojo_effect_bridge",
     "crates/native_interop",
     "crates/sqlx",
     "crates/sqlx_turso",
@@ -22,6 +23,15 @@ members = [
     "crates/effect_cms",
     "crates/web_components",
     "crates/web_components_macros",
+    "crates/mojo_program_allocator",
+    "crates/mojo_effect_bundle",
+    "crates/mandrill_comptime",
+    "mpkgs/asgi/rust",
+    "mpkgs/effect_tracing/rust",
+    "mpkgs/effect_otel/rust",
+    "mpkgs/effect_sql/rust",
+    "mpkgs/effect_server_identity/rust",
+    "mpkgs/effect_server_web/rust",
 ]
 resolver = "3"
 
@@ -65,6 +75,7 @@ rustls = { version = "0.23.46", default-features = false, features = ["ring"] }
 serde = "1.0.229"
 serde_json = { version = "1.0.154", features = ["unbounded_depth"] }
 serde_stacker = "0.1.14"
+sha2 = "0.11.0"
 sqlx = { path = "crates/sqlx", package = "sqlx-turso-sqlx", default-features = false, features = ["derive", "runtime-tokio"] }
 sqlx-upstream = { package = "sqlx", version = "=0.9.0", default-features = false }
 sqlx-core = { version = "=0.9.0", default-features = false, features = ["offline"] }
@@ -79,6 +90,8 @@ turso = { version = "=0.9.0-pre.5", default-features = false }
 turso_parser = { version = "=0.9.0-pre.5" }
 url = "2.5.8"
 uuid = "1.29.2"
+prometheus = { version = "0.14.0", default-features = false }
+zstd = { version = "=0.14.3", default-features = false, features = ["with-rust-allocator"] }
 
 [workspace.lints.cargo]
 unused_dependencies = "warn"

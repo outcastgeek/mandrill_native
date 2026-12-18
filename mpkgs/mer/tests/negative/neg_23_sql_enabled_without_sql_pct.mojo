@@ -1,3 +1,4 @@
+# expected-error: ServerLimits: sql_pct must be > 0 because mer_sql is enabled
 """Negative proof #23: `mer_sql()` enabled on `Configurator` with `sql_pct` omitted (`0`) MUST fail to compile."""
 
 from mer import Configurator, GET, MB, ServerLimits, SqlLimits, mer_sql

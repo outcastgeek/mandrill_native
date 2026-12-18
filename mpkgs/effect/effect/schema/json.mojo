@@ -254,7 +254,7 @@ struct _Document(Movable):
                 )
             else:
                 raise error^
-        var target = Pointer[_Node, MutUntrackedOrigin](
+        var target = Pointer[_Node, MutUnsafeUntrackedOrigin](
             unsafe_from_address=replacement.address()
         )
         # SAFETY: only the initialized scalar-node prefix is copied. Both
@@ -313,10 +313,10 @@ struct _Document(Movable):
             else:
                 raise error^
         if initialized > 0 and self.stack:
-            var previous = Pointer[_Frame, MutUntrackedOrigin](
+            var previous = Pointer[_Frame, MutUnsafeUntrackedOrigin](
                 unsafe_from_address=self.stack.value().address()
             )
-            var target = Pointer[_Frame, MutUntrackedOrigin](
+            var target = Pointer[_Frame, MutUnsafeUntrackedOrigin](
                 unsafe_from_address=replacement.address()
             )
             unsafe_memcpy(dest=target, src=previous, count=initialized)
@@ -324,10 +324,10 @@ struct _Document(Movable):
             _ = replacement.address()
         self.stack = replacement^
 
-    def _unsafe_node(self, index: Int) -> Pointer[_Node, MutUntrackedOrigin]:
+    def _unsafe_node(self, index: Int) -> Pointer[_Node, MutUnsafeUntrackedOrigin]:
         # SAFETY obligation on this private primitive: index names one admitted
         # node. Public readers check it; parser checks before initialization.
-        return Pointer[_Node, MutUntrackedOrigin](
+        return Pointer[_Node, MutUnsafeUntrackedOrigin](
             unsafe_from_address=self.nodes.value().address()
         ).unsafe_offset(index)
 
@@ -543,7 +543,7 @@ struct PreparedJsonParserPool(Movable):
         # below. The parser is lexical and stores no owner-erased input capture.
         var parser = _Parser[origin](
             input,
-            Pointer[_Document, MutUntrackedOrigin](
+            Pointer[_Document, MutUnsafeUntrackedOrigin](
                 unsafe_from_address=Int(Pointer(to=document.value())),
             ),
             context.policy,
@@ -613,7 +613,7 @@ struct PreparedJsonParserPool(Movable):
         document.value().clear_text()
         var parser = _Parser(
             input,
-            Pointer[_Document, MutUntrackedOrigin](
+            Pointer[_Document, MutUnsafeUntrackedOrigin](
                 unsafe_from_address=Int(Pointer(to=document.value()))
             ),
             policy,
@@ -1138,14 +1138,14 @@ def _equal(
 
 struct _Parser[origin: ImmOrigin](Movable):
     var _input: Span[mut=False, UInt8, Self.origin]
-    var _unsafe_document: Pointer[_Document, MutUntrackedOrigin]
+    var _unsafe_document: Pointer[_Document, MutUnsafeUntrackedOrigin]
     var _policy: ParsePolicy
     var _position: Int
     var _stack_used: Int
     var _error_node: Int
     var _discard: Bool
     var _matching: Bool
-    var _match_bytes: Span[mut=False, UInt8, MutUntrackedOrigin]
+    var _match_bytes: Span[mut=False, UInt8, MutUnsafeUntrackedOrigin]
     var _match_position: Int
     var _matched: Bool
     var _retain_members: Bool
@@ -1153,7 +1153,7 @@ struct _Parser[origin: ImmOrigin](Movable):
     def __init__(
         out self,
         input: Span[mut=False, UInt8, Self.origin],
-        document: Pointer[_Document, MutUntrackedOrigin],
+        document: Pointer[_Document, MutUnsafeUntrackedOrigin],
         policy: ParsePolicy,
     ):
         self._input = input
@@ -1164,14 +1164,14 @@ struct _Parser[origin: ImmOrigin](Movable):
         self._error_node = -1
         self._discard = False
         self._matching = False
-        self._match_bytes = Span[mut=False, UInt8, MutUntrackedOrigin]()
+        self._match_bytes = Span[mut=False, UInt8, MutUnsafeUntrackedOrigin]()
         self._match_position = 0
         self._matched = True
         self._retain_members = False
 
-    def _frame(self, index: Int) -> Pointer[_Frame, MutUntrackedOrigin]:
+    def _frame(self, index: Int) -> Pointer[_Frame, MutUnsafeUntrackedOrigin]:
         # SAFETY: every caller checks stack bounds before initializing/reading.
-        return Pointer[_Frame, MutUntrackedOrigin](
+        return Pointer[_Frame, MutUnsafeUntrackedOrigin](
             unsafe_from_address=self._unsafe_document[].stack.value().address(),
         ).unsafe_offset(index)
 
@@ -1494,7 +1494,7 @@ struct _Parser[origin: ImmOrigin](Movable):
         return index
 
     def _attach(
-        mut self, frame: Pointer[_Frame, MutUntrackedOrigin], value: Int
+        mut self, frame: Pointer[_Frame, MutUnsafeUntrackedOrigin], value: Int
     ) raises SchemaIssue:
         from .ast import _compare
 
@@ -1634,7 +1634,7 @@ struct _Parser[origin: ImmOrigin](Movable):
         self._matched = True
         self._match_position = 0
         self._match_bytes = Span(
-            unsafe_ptr=Pointer[UInt8, MutUntrackedOrigin](
+            unsafe_ptr=Pointer[UInt8, MutUnsafeUntrackedOrigin](
                 unsafe_from_address=Int(expected.unsafe_ptr())
             ),
             length=len(expected),
@@ -1643,10 +1643,10 @@ struct _Parser[origin: ImmOrigin](Movable):
             _ = self._string()
         except issue:
             self._matching = False
-            self._match_bytes = Span[mut=False, UInt8, MutUntrackedOrigin]()
+            self._match_bytes = Span[mut=False, UInt8, MutUnsafeUntrackedOrigin]()
             raise issue^
         self._matching = False
-        self._match_bytes = Span[mut=False, UInt8, MutUntrackedOrigin]()
+        self._match_bytes = Span[mut=False, UInt8, MutUnsafeUntrackedOrigin]()
         _ = expected
         return self._matched and self._match_position == len(expected)
 
@@ -1855,7 +1855,7 @@ struct JsonParser(Movable):
             writer.value()._serde = True
         var parser = _Parser(
             input,
-            Pointer[_Document, MutUntrackedOrigin](
+            Pointer[_Document, MutUnsafeUntrackedOrigin](
                 unsafe_from_address=Int(Pointer(to=document.value()))
             ),
             policy,

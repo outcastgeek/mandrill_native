@@ -4,7 +4,6 @@ static file response helpers delegating to Phase 0A `Reply::file_path` for `@mpk
 """
 
 from std.collections.string import StringSpan
-from effect import HasMemory
 from effect.core.capture import UnsafeAuditedCapture
 from asgi import FileRangeRequest, ResourceValidators
 from ..http import HttpError, MerError, MerRequest, MerResponse
@@ -341,16 +340,14 @@ struct MerStaticViewSpec(
     ](self, subpath: String, buster: B) raises MerError[NoneType] -> String:
         return static_path_busted(self.url_prefix, subpath, buster)
 
-    def url[
-        R: HasMemory & Deinitable
-    ](self, req: MerRequest[R], subpath: String) raises MerError[
+    def url(self, req: MerRequest, subpath: String) raises MerError[
         NoneType
     ] -> String:
         return static_url(req, self.url_prefix, subpath)
 
     def url_busted[
-        B: CacheBuster, R: HasMemory & Deinitable
-    ](self, req: MerRequest[R], subpath: String, buster: B) raises MerError[
+        B: CacheBuster
+    ](self, req: MerRequest, subpath: String, buster: B) raises MerError[
         NoneType
     ] -> String:
         return static_url_busted(req, self.url_prefix, subpath, buster)
@@ -440,11 +437,9 @@ def static_path_busted[
     return _join_normalized_prefix_and_subpath(norm_prefix, busted)
 
 
-def static_url[
-    R: HasMemory & Deinitable
-](req: MerRequest[R], url_prefix: String, subpath: String) raises MerError[
-    NoneType
-] -> String:
+def static_url(
+    req: MerRequest, url_prefix: String, subpath: String
+) raises MerError[NoneType] -> String:
     """Build a fully qualified `scheme://host` static asset URL, rejecting `..` path traversal.
     """
     var rel_or_ext = static_path(url_prefix, subpath)
@@ -454,10 +449,10 @@ def static_url[
 
 
 def static_url_busted[
-    B: CacheBuster, R: HasMemory & Deinitable
-](
-    req: MerRequest[R], url_prefix: String, subpath: String, buster: B
-) raises MerError[NoneType] -> String:
+    B: CacheBuster
+](req: MerRequest, url_prefix: String, subpath: String, buster: B) raises MerError[
+    NoneType
+] -> String:
     """Build a fully qualified cache-busted static asset URL, rejecting `..` path traversal.
     """
     var rel_or_ext = static_path_busted(url_prefix, subpath, buster)

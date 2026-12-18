@@ -36,6 +36,148 @@ comptime WEB_ERR_UNSUPPORTED_FEATURE: Int = 11
 comptime WEB_ERR_DEFECT: Int = 12
 
 
+enum WebErrorKind(
+    Equatable,
+    TrivialRegisterPassable,
+    UnsafeAuditedCapture,
+    Writable,
+):
+    """Typed Mojo 1.3 error category for `mpkgs/effect_server_web`."""
+
+    case configuration
+    case memory
+    case metadata
+    case localization
+    case rejected
+    case availability
+    case response_limit
+    case native_io
+    case sql_failed
+    case prometheus_failed
+    case unsupported_feature
+    case defect
+
+    @staticmethod
+    @inline(.always)
+    def audit_capture():
+        pass
+
+    def to_code(self) -> Int:
+        match self:
+            case .configuration:
+                return WEB_ERR_CONFIGURATION
+            case .memory:
+                return WEB_ERR_MEMORY
+            case .metadata:
+                return WEB_ERR_METADATA
+            case .localization:
+                return WEB_ERR_LOCALIZATION
+            case .rejected:
+                return WEB_ERR_REJECTED
+            case .availability:
+                return WEB_ERR_AVAILABILITY
+            case .response_limit:
+                return WEB_ERR_RESPONSE_LIMIT
+            case .native_io:
+                return WEB_ERR_NATIVE_IO
+            case .sql_failed:
+                return WEB_ERR_SQL_FAILED
+            case .prometheus_failed:
+                return WEB_ERR_PROMETHEUS_FAILED
+            case .unsupported_feature:
+                return WEB_ERR_UNSUPPORTED_FEATURE
+            case .defect:
+                return WEB_ERR_DEFECT
+
+    @staticmethod
+    def from_code(code: Int) -> Self:
+        match code:
+            case == WEB_ERR_CONFIGURATION:
+                return .configuration
+            case == WEB_ERR_MEMORY:
+                return .memory
+            case == WEB_ERR_METADATA:
+                return .metadata
+            case == WEB_ERR_LOCALIZATION:
+                return .localization
+            case == WEB_ERR_REJECTED:
+                return .rejected
+            case == WEB_ERR_AVAILABILITY:
+                return .availability
+            case == WEB_ERR_RESPONSE_LIMIT:
+                return .response_limit
+            case == WEB_ERR_NATIVE_IO:
+                return .native_io
+            case == WEB_ERR_SQL_FAILED:
+                return .sql_failed
+            case == WEB_ERR_PROMETHEUS_FAILED:
+                return .prometheus_failed
+            case == WEB_ERR_UNSUPPORTED_FEATURE:
+                return .unsupported_feature
+            case _:
+                return .defect
+
+    @staticmethod
+    def from_status(status: Int32) -> Self:
+        match status:
+            case == WEB_ERR_STATUS_INVALID | == WEB_ERR_STATUS_CONFIGURATION:
+                return .configuration
+            case == WEB_ERR_STATUS_METADATA:
+                return .metadata
+            case == WEB_ERR_STATUS_REJECTED:
+                return .rejected
+            case == WEB_ERR_STATUS_MEMORY_NO_SLOT | == WEB_ERR_STATUS_MEMORY_TOO_LARGE | == WEB_ERR_STATUS_MEMORY_BUDGET:
+                return .memory
+            case == WEB_ERR_STATUS_MEMORY_CLOSED | == WEB_ERR_STATUS_MEMORY_BUSY:
+                return .memory
+            case == WEB_ERR_STATUS_LOCALIZATION:
+                return .localization
+            case == WEB_ERR_STATUS_AVAILABILITY:
+                return .availability
+            case == WEB_ERR_STATUS_RESPONSE_LIMIT:
+                return .response_limit
+            case == WEB_ERR_STATUS_NATIVE_IO:
+                return .native_io
+            case == WEB_ERR_STATUS_SQL_FAILED:
+                return .sql_failed
+            case == WEB_ERR_STATUS_PROMETHEUS_FAILED:
+                return .prometheus_failed
+            case == WEB_ERR_STATUS_UNSUPPORTED_FEATURE:
+                return .unsupported_feature
+            case _:
+                return .defect
+
+    def __eq__(self, other: Self) -> Bool:
+        return self.to_code() == other.to_code()
+
+    def write_to(self, mut writer: Some[Writer]):
+        match self:
+            case .configuration:
+                writer.write("WebErrorKind.configuration")
+            case .memory:
+                writer.write("WebErrorKind.memory")
+            case .metadata:
+                writer.write("WebErrorKind.metadata")
+            case .localization:
+                writer.write("WebErrorKind.localization")
+            case .rejected:
+                writer.write("WebErrorKind.rejected")
+            case .availability:
+                writer.write("WebErrorKind.availability")
+            case .response_limit:
+                writer.write("WebErrorKind.response_limit")
+            case .native_io:
+                writer.write("WebErrorKind.native_io")
+            case .sql_failed:
+                writer.write("WebErrorKind.sql_failed")
+            case .prometheus_failed:
+                writer.write("WebErrorKind.prometheus_failed")
+            case .unsupported_feature:
+                writer.write("WebErrorKind.unsupported_feature")
+            case .defect:
+                writer.write("WebErrorKind.defect")
+
+
 struct WebError(Copyable, Equatable, Movable, UnsafeAuditedCapture, Writable):
     """Safe typed Web policy, memory, metadata, localization, availability, or limit error.
 
@@ -73,6 +215,15 @@ struct WebError(Copyable, Equatable, Movable, UnsafeAuditedCapture, Writable):
         self.observed_bytes = copy.observed_bytes
         self.maximum_bytes = copy.maximum_bytes
         self.memory_code = copy.memory_code
+
+    @staticmethod
+    def from_kind(
+        kind: WebErrorKind, var message: String = String("")
+    ) -> Self:
+        return Self(kind.to_code(), message^)
+
+    def error_kind(self) -> WebErrorKind:
+        return WebErrorKind.from_code(self.kind)
 
     @staticmethod
     def configuration(var msg: String) -> Self:
@@ -140,58 +291,70 @@ struct WebError(Copyable, Equatable, Movable, UnsafeAuditedCapture, Writable):
 
     @staticmethod
     def from_status(status: Int32) -> Self:
-        if status == WEB_ERR_STATUS_INVALID:
-            return Self.configuration(String("invalid argument"))
-        if status == WEB_ERR_STATUS_CONFIGURATION:
-            return Self.configuration(
-                String("invalid web policy configuration")
-            )
-        if status == WEB_ERR_STATUS_METADATA:
-            return Self.metadata(String("invalid web metadata"))
-        if status == WEB_ERR_STATUS_REJECTED:
-            return Self.rejected(String("web policy rejected"))
-        if status == WEB_ERR_STATUS_MEMORY_NO_SLOT:
-            return Self.memory_code_error(
-                MemoryError.NoSlot, String("web memory no slot")
-            )
-        if status == WEB_ERR_STATUS_MEMORY_TOO_LARGE:
-            return Self.memory_code_error(
-                MemoryError.ValueTooLarge, String("web memory value too large")
-            )
-        if status == WEB_ERR_STATUS_MEMORY_BUDGET:
-            return Self.memory_code_error(
-                MemoryError.BudgetExceeded,
-                String("web segment budget exceeded"),
-            )
-        if status == WEB_ERR_STATUS_MEMORY_CLOSED:
-            return Self.memory_code_error(
-                MemoryError.Closed, String("web memory closed")
-            )
-        if status == WEB_ERR_STATUS_MEMORY_BUSY:
-            return Self.memory_code_error(
-                MemoryError.Busy, String("web memory busy")
-            )
-        if status == WEB_ERR_STATUS_LOCALIZATION:
-            return Self.localization(String("localization failure"))
-        if status == WEB_ERR_STATUS_AVAILABILITY:
-            return Self.availability(String("availability probe failure"))
-        if status == WEB_ERR_STATUS_RESPONSE_LIMIT:
-            return Self.response_limit(0, 0)
-        if status == WEB_ERR_STATUS_NATIVE_IO:
-            return Self.native_io(String("native POSIX diagnostics failure"))
-        if status == WEB_ERR_STATUS_SQL_FAILED:
-            return Self.sql_failed(String("SQL readiness or sync probe failed"))
-        if status == WEB_ERR_STATUS_PROMETHEUS_FAILED:
-            return Self.prometheus_failed(
-                String(
-                    "Prometheus management host or metric registration failed"
+        match status:
+            case == WEB_ERR_STATUS_INVALID:
+                return Self.configuration(String("invalid argument"))
+            case == WEB_ERR_STATUS_CONFIGURATION:
+                return Self.configuration(
+                    String("invalid web policy configuration")
                 )
-            )
-        if status == WEB_ERR_STATUS_UNSUPPORTED_FEATURE:
-            return Self.unsupported_feature(
-                String("optional Rust bridge feature not enabled in bundle")
-            )
-        return Self.defect(String("unexpected native web bridge defect"))
+            case == WEB_ERR_STATUS_METADATA:
+                return Self.metadata(String("invalid web metadata"))
+            case == WEB_ERR_STATUS_REJECTED:
+                return Self.rejected(String("web policy rejected"))
+            case == WEB_ERR_STATUS_MEMORY_NO_SLOT:
+                return Self.memory_code_error(
+                    MemoryError.NoSlot, String("web memory no slot")
+                )
+            case == WEB_ERR_STATUS_MEMORY_TOO_LARGE:
+                return Self.memory_code_error(
+                    MemoryError.ValueTooLarge,
+                    String("web memory value too large"),
+                )
+            case == WEB_ERR_STATUS_MEMORY_BUDGET:
+                return Self.memory_code_error(
+                    MemoryError.BudgetExceeded,
+                    String("web segment budget exceeded"),
+                )
+            case == WEB_ERR_STATUS_MEMORY_CLOSED:
+                return Self.memory_code_error(
+                    MemoryError.Closed, String("web memory closed")
+                )
+            case == WEB_ERR_STATUS_MEMORY_BUSY:
+                return Self.memory_code_error(
+                    MemoryError.Busy, String("web memory busy")
+                )
+            case == WEB_ERR_STATUS_LOCALIZATION:
+                return Self.localization(String("localization failure"))
+            case == WEB_ERR_STATUS_AVAILABILITY:
+                return Self.availability(String("availability probe failure"))
+            case == WEB_ERR_STATUS_RESPONSE_LIMIT:
+                return Self.response_limit(0, 0)
+            case == WEB_ERR_STATUS_NATIVE_IO:
+                return Self.native_io(
+                    String("native POSIX diagnostics failure")
+                )
+            case == WEB_ERR_STATUS_SQL_FAILED:
+                return Self.sql_failed(
+                    String("SQL readiness or sync probe failed")
+                )
+            case == WEB_ERR_STATUS_PROMETHEUS_FAILED:
+                return Self.prometheus_failed(
+                    String(
+                        "Prometheus management host or metric registration"
+                        " failed"
+                    )
+                )
+            case == WEB_ERR_STATUS_UNSUPPORTED_FEATURE:
+                return Self.unsupported_feature(
+                    String(
+                        "optional Rust bridge feature not enabled in bundle"
+                    )
+                )
+            case _:
+                return Self.defect(
+                    String("unexpected native web bridge defect")
+                )
 
     def __eq__(self, other: Self) -> Bool:
         return (

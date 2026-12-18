@@ -462,7 +462,7 @@ struct _Set[
         self.refusal = refusal^
 
     @staticmethod
-    def _accept(pointer: Pointer[Self, MutUntrackedOrigin]) -> Bool:
+    def _accept(pointer: Pointer[Self, MutUnsafeUntrackedOrigin]) -> Bool:
         # This pointer is borrowed only for the synchronous trusted gate hook.
         comptime if Self.C == NoneType:
             return Self.predicate(
@@ -483,11 +483,11 @@ struct _Set[
             )
         if not self.publication:
             return None
-        var pointer = Pointer[Self, MutUntrackedOrigin](
+        var pointer = Pointer[Self, MutUnsafeUntrackedOrigin](
             unsafe_from_address=Int(Pointer(to=self))
         )
         var ready = self.publication.value()._unsafe_poll_with_guard[
-            Pointer[Self, MutUntrackedOrigin], Self._accept
+            Pointer[Self, MutUnsafeUntrackedOrigin], Self._accept
         ](pointer, context)
         if ready:
             # The admitted publication has already settled under its gate.

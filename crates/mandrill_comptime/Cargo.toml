@@ -1,0 +1,27 @@
+[package]
+name = "mandrill-comptime"
+version = "0.1.0"
+edition = "2024"
+rust-version.workspace = true
+publish = false
+
+[lib]
+name = "mandrill_comptime_v1"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+asgi-server-core = { path = "../../mpkgs/asgi/rust", features = ["otel"] }
+effect-tracing-mojo-bridge = { path = "../../mpkgs/effect_tracing/rust" }
+effect-otel-mojo-bridge = { path = "../../mpkgs/effect_otel/rust", features = ["server"] }
+effect-sql-mojo-bridge = { path = "../../mpkgs/effect_sql/rust" }
+effect-server-identity-mojo-bridge = { path = "../../mpkgs/effect_server_identity/rust" }
+effect-server-web-mojo-bridge = { path = "../../mpkgs/effect_server_web/rust", features = ["identity", "otel", "sqlx-turso", "prometheus"] }
+effect-sql = { path = "../effect_sql", features = ["turso"] }
+sqlx-turso = { path = "../sqlx_turso", package = "sqlx_turso" }
+sqlx = { workspace = true, features = ["migrate"] }
+native-interop = { path = "../native_interop" }
+serde_json = { workspace = true }
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "time"] }
+
+[lints]
+workspace = true

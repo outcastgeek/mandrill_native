@@ -363,7 +363,7 @@ struct _ProjectionGate[
     S: Movable & Deinitable, capacity: Int, origin: ImmOrigin
 ](Movable):
     var state: Pointer[
-        _ProjectionState[Self.S, Self.capacity], MutUntrackedOrigin
+        _ProjectionState[Self.S, Self.capacity], MutUnsafeUntrackedOrigin
     ]
     var owner: ImmPointer[
         SharedSlot[_ProjectionState[Self.S, Self.capacity]], Self.origin

@@ -34,9 +34,8 @@ from asgi import (
     FormData,
     FormPairView,
     FormPolicy,
-    HTTP_DONE,
-    HTTP_UNSTARTED,
     HasAsgiRequest,
+    HttpPhase,
     HttpResponseHandle,
     MultipartPartInfo,
     MultipartPolicy,
@@ -599,11 +598,11 @@ def mer_complete_file_range[
     R: HasAsgiRequest & Deinitable,
     MaxHeaders: Int,
 ](
-    var handle: HttpResponseHandle[HTTP_UNSTARTED, False, True],
+    var handle: HttpResponseHandle[HttpPhase.unstarted, False, True],
     construction: EffectConstruction[Err, R],
     native_error: def(AsgiError) thin -> Err,
     req: FileRangeRequest[MaxHeaders],
-) -> Effect[HttpResponseHandle[HTTP_DONE, False, True], Err, R]:
+) -> Effect[HttpResponseHandle[HttpPhase.complete, False, True], Err, R]:
     """Commit an RFC 9110 file-range response (`200`/`206`/`416`/`304`/`412`/`HEAD`)
     through a linear `HttpResponseHandle`.
     """

@@ -8,7 +8,7 @@ share the exact canonical ACL types without circular dependencies.
 """
 
 from effect.core.capture import UnsafeAuditedCapture
-from .config import static_str_eq
+from .config.actions import static_str_eq
 
 
 # ---------------------------------------------------------------------------

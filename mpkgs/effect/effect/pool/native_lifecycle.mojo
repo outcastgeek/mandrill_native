@@ -245,7 +245,7 @@ struct _Command[
     var population_result: Optional[Exit[NoneType, Self.E]]
     var population_control: Optional[FailureReason[Self.E]]
     var value: Optional[Self.T]
-    var validation: Optional[Pointer[Self.T, ImmUntrackedOrigin]]
+    var validation: Optional[Pointer[Self.T, ImmUnsafeUntrackedOrigin]]
     var created: Optional[Exit[Self.T, Self.E]]
     var validated: Optional[Exit[Bool, Self.E]]
     var disposed: Optional[Exit[NoneType, Self.E]]
@@ -865,7 +865,7 @@ struct _NativeBound[
 
     @staticmethod
     def fail(
-        cell: Pointer[Self.Record, MutUntrackedOrigin],
+        cell: Pointer[Self.Record, MutUnsafeUntrackedOrigin],
         var reason: FailureReason[Self.E],
     ):
         var payload = Optional(reason^)
@@ -1217,7 +1217,7 @@ struct _NativeBound[
         address: _Address, identity: Int, var reason: FailureReason[Self.E]
     ):
         var bound = address.unsafe_bitcast[Self]()
-        var selected: Optional[Pointer[Self.Record, MutUntrackedOrigin]] = None
+        var selected: Optional[Pointer[Self.Record, MutUnsafeUntrackedOrigin]] = None
         with BlockingScopedLock(bound[].gate):
             for index in range(len(bound[].records)):
                 var cell = (
@@ -1244,7 +1244,7 @@ struct _NativeBound[
     @staticmethod
     def _abort_population(address: _Address, identity: Int):
         var bound = address.unsafe_bitcast[Self]()
-        var found: Optional[Pointer[Self.Record, MutUntrackedOrigin]] = None
+        var found: Optional[Pointer[Self.Record, MutUnsafeUntrackedOrigin]] = None
         with BlockingScopedLock(bound[].gate):
             for index in range(len(bound[].records)):
                 var cell = (
@@ -1301,7 +1301,7 @@ struct _NativeBound[
     def _validate(
         address: _Address,
         identity: Int,
-        value: Pointer[Self.T, ImmUntrackedOrigin],
+        value: Pointer[Self.T, ImmUnsafeUntrackedOrigin],
         mut context: RunContext,
     ) -> Optional[Exit[Bool, Self.E]]:
         var bound = address.unsafe_bitcast[Self]()

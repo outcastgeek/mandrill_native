@@ -24,10 +24,9 @@ from asgi import (
     ASGI_METHOD_GET,
     ASGI_METHOD_HEAD,
     AsgiError,
-    HTTP_DONE,
-    HTTP_UNSTARTED,
     HasAsgiPayloadMemory,
     HasAsgiRequest,
+    HttpPhase,
     HttpResponseHandle,
 )
 from effect_server_web import (
@@ -49,22 +48,22 @@ from ..config import (
     ActionAppend,
     ActionEmpty,
     MER_EXT_DASHBOARD,
-    MerConfig,
     NoTarget,
     RouteAction,
 )
+from ..configurator import Configurator
 from ..http import MerResponse
 
 
 # ---------------------------------------------------------------------------
-# 1. Compile-Time `MerConfig` Includes
+# 1. Compile-Time `Configurator` Includes
 # ---------------------------------------------------------------------------
 
 comptime MER_DASHBOARD_PAGE_METHOD_MASK: UInt32 = (
     ASGI_METHOD_GET | ASGI_METHOD_HEAD
 )
 
-comptime MerDashboardInclude = MerConfig[ActionEmpty, MER_EXT_DASHBOARD]
+comptime MerDashboardInclude = Configurator[ActionEmpty, MER_EXT_DASHBOARD]
 
 comptime MerDashboardRoutesActions[
     page_path: StaticString, live_path: StaticString
@@ -94,24 +93,24 @@ comptime MerDashboardRoutesActions[
 
 comptime MerDashboardRoutesInclude[
     page_path: StaticString, live_path: StaticString
-] = MerConfig[
+] = Configurator[
     MerDashboardRoutesActions[page_path, live_path], MER_EXT_DASHBOARD
 ]
 
 
 def mer_dashboard() -> MerDashboardInclude:
-    """Return the opt-in `MerConfig` include enabling `MER_EXT_DASHBOARD`."""
+    """Return the opt-in `Configurator` include enabling `MER_EXT_DASHBOARD`."""
     return MerDashboardInclude()
 
 
 def mer_dashboard_routes[
     page_path: StaticString, live_path: StaticString
 ]() -> MerDashboardRoutesInclude[page_path, live_path]:
-    """Return the opt-in `MerConfig` include enabling `MER_EXT_DASHBOARD` and declaring
+    """Return the opt-in `Configurator` include enabling `MER_EXT_DASHBOARD` and declaring
     consumer-supplied `page_path` (`GET | HEAD`) and `live_path` (`GET`) routes.
     """
     return (
-        MerConfig[ActionEmpty, MER_EXT_DASHBOARD]()
+        Configurator[ActionEmpty, MER_EXT_DASHBOARD]()
         .add_route[
             StaticString("mer_dashboard_page"),
             page_path,
@@ -206,12 +205,12 @@ struct MerDashboardRuntime(Movable, UnsafeAuditedCapture):
         self,
         operator_authorized: Bool,
         availability: AvailabilityReport,
-        var handle: HttpResponseHandle[HTTP_UNSTARTED, False, True],
+        var handle: HttpResponseHandle[HttpPhase.unstarted, False, True],
         construction: EffectConstruction[E, R],
         max_events: Int,
         event_prefix: StringSpan,
     ) raises WebError -> Effect[
-        HttpResponseHandle[HTTP_DONE, False, True], E, R
+        HttpResponseHandle[HttpPhase.complete, False, True], E, R
     ]:
         """Stream live Datastar SSE updates subscribed to `RuntimeSampler.subscribe()`.
         """
@@ -257,11 +256,13 @@ def stream_mer_dashboard_live_sse[
     runtime: MerDashboardRuntime,
     operator_authorized: Bool,
     availability: AvailabilityReport,
-    var handle: HttpResponseHandle[HTTP_UNSTARTED, False, True],
+    var handle: HttpResponseHandle[HttpPhase.unstarted, False, True],
     construction: EffectConstruction[E, R],
     max_events: Int,
     event_prefix: StringSpan,
-) raises WebError -> Effect[HttpResponseHandle[HTTP_DONE, False, True], E, R]:
+) raises WebError -> Effect[
+    HttpResponseHandle[HttpPhase.complete, False, True], E, R
+]:
     """Stream continuous Datastar SSE updates over linear `HttpResponseHandle` via `stream_dashboard_live_sse`.
     """
     return runtime.stream_live_sse[E, R, native_error, on_memory](
@@ -282,13 +283,15 @@ def stream_mer_dashboard_telemetry_sse[
 ](
     dashboard: ProtectedDashboard,
     operator_authorized: Bool,
-    var handle: HttpResponseHandle[HTTP_UNSTARTED, False, True],
+    var handle: HttpResponseHandle[HttpPhase.unstarted, False, True],
     construction: EffectConstruction[E, R],
     snapshot: DiagnosticsSnapshot,
     availability: AvailabilityReport,
     payload_allocator: RegionAllocator,
     event_id: StringSpan,
-) raises WebError -> Effect[HttpResponseHandle[HTTP_DONE, False, True], E, R]:
+) raises WebError -> Effect[
+    HttpResponseHandle[HttpPhase.complete, False, True], E, R
+]:
     """Stream a single operator-authorized Datastar SSE snapshot via `stream_dashboard_telemetry_sse`.
     """
     return stream_dashboard_telemetry_sse[E, R, native_error, on_memory](

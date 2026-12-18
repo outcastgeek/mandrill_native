@@ -1,4 +1,4 @@
-//! `effect_tracing_bridge` (`rlib` + `staticlib`): Zero-HTTP Rust FFI bridge over
+//! `effect_tracing_bridge` (`rlib`): Zero-HTTP Rust FFI bridge over
 //! `crates/effect_tracing` and `crates/effect`.
 //!
 //! ZERO `#[global_allocator]`, ZERO `Box::new` FFI handles, and ZERO hardcoded default
@@ -105,6 +105,41 @@ impl BridgeMemory {
             Self::Closed => Err(MemoryError::Closed),
         }
     }
+}
+
+/// Zero-allocation disabled subscriber for `TRACING_DISPATCH_NONE`.
+///
+/// Unlike `tracing::Dispatch::none()` (`NoSubscriber`), returns `Interest::sometimes()` from
+/// `register_callsite` so scoped dispatches never poison `tracing-core`'s process-wide callsite
+/// cache with `Interest::never()` (and never receive `0xDEAD` span IDs when a sibling dispatch
+/// cached `Interest::always()`).
+struct DisabledSubscriber;
+
+impl tracing::Subscriber for DisabledSubscriber {
+    fn register_callsite(
+        &self,
+        _metadata: &'static tracing::Metadata<'static>,
+    ) -> tracing::subscriber::Interest {
+        tracing::subscriber::Interest::sometimes()
+    }
+
+    fn enabled(&self, _metadata: &tracing::Metadata<'_>) -> bool {
+        false
+    }
+
+    fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+
+    fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+
+    fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+
+    fn event(&self, _event: &tracing::Event<'_>) {}
+
+    fn enter(&self, _span: &tracing::span::Id) {}
+
+    fn exit(&self, _span: &tracing::span::Id) {}
 }
 
 /// Pass-through redactor copying prepared annotations into the checked output snapshot.
@@ -540,7 +575,7 @@ pub unsafe extern "C" fn effect_tracing_backend_create(
         // SAFETY: validated non-null pointers.
         let (seg_budget, cap) = unsafe { (*budget, *capacity) };
         let (dispatch, recording) = match dispatch_kind {
-            TRACING_DISPATCH_NONE => (tracing::Dispatch::none(), None),
+            TRACING_DISPATCH_NONE => (tracing::Dispatch::new(DisabledSubscriber), None),
             TRACING_DISPATCH_RECORDING_TEST => {
                 let (dispatch, counters) = RecordingSubscriber::new_dispatch();
                 (dispatch, Some(counters))
@@ -945,6 +980,13 @@ mod tests {
     }
 
     impl tracing::Subscriber for LevelCaptureSubscriber {
+        fn register_callsite(
+            &self,
+            _metadata: &'static tracing::Metadata<'static>,
+        ) -> tracing::subscriber::Interest {
+            tracing::subscriber::Interest::sometimes()
+        }
+
         fn enabled(&self, _metadata: &tracing::Metadata<'_>) -> bool {
             true
         }
@@ -1436,8 +1478,24 @@ mod tests {
         use effect::memory::{MemoryPlan, RunFrames};
         use effect::{Effect, Exit};
 
+        let frame_layout = Layout::from_size_align(2048, 8);
+        assert!(frame_layout.is_ok());
+        let Ok(frame_layout) = frame_layout else {
+            return;
+        };
         let test_region = RegionId::named("test.run");
-        let test_bytes = Bytes::new(64 * 1024);
+        let work_bytes = FramePool::storage_bytes(8, frame_layout);
+        let cleanup_bytes = FramePool::storage_bytes(4, frame_layout);
+        let cancel_bytes = RunFrames::cancellation_partition_bytes(2, 2);
+        assert!(work_bytes.is_ok() && cleanup_bytes.is_ok() && cancel_bytes.is_ok());
+        let test_bytes = Bytes::new(
+            work_bytes
+                .ok()
+                .map_or(0, Bytes::get)
+                .saturating_add(cleanup_bytes.ok().map_or(0, Bytes::get))
+                .saturating_add(cancel_bytes.ok().map_or(0, Bytes::get))
+                .saturating_add(64 * 1024),
+        );
         let test_parts = [Partition {
             id: test_region,
             capacity: test_bytes,
@@ -1445,22 +1503,18 @@ mod tests {
         let test_mem = MemoryPlan::new(test_bytes, &test_parts)
             .and_then(|plan| plan.metadata(test_region))
             .and_then(MemoryPlan::prepare);
-        assert!(test_mem.is_ok());
+        assert!(test_mem.is_ok(), "test_mem failed: {:?}", test_mem.err());
         let Ok(test_mem) = test_mem else { return };
-        let Ok(frame_layout) = Layout::from_size_align(2048, 64) else {
-            return;
-        };
-        let Ok(work) = test_mem.frames(test_region, 8, frame_layout) else {
-            return;
-        };
-        let Ok(cleanup) = test_mem.frames(test_region, 4, frame_layout) else {
-            return;
-        };
-        let Ok(frames) = RunFrames::new(work, cleanup)
-            .and_then(|f| f.with_cancellation(&test_mem, test_region, 2, 2))
-        else {
-            return;
-        };
+        let work = test_mem.frames(test_region, 8, frame_layout);
+        assert!(work.is_ok(), "work failed: {:?}", work.err());
+        let Ok(work) = work else { return };
+        let cleanup = test_mem.frames(test_region, 4, frame_layout);
+        assert!(cleanup.is_ok(), "cleanup failed: {:?}", cleanup.err());
+        let Ok(cleanup) = cleanup else { return };
+        let frames = RunFrames::new(work, cleanup)
+            .and_then(|f| f.with_cancellation(&test_mem, test_region, 2, 2));
+        assert!(frames.is_ok(), "frames failed: {:?}", frames.err());
+        let Ok(frames) = frames else { return };
         let program: Effect<(), (), TracingBridgeHandle> = effect::effect! {
             log;
             level: LogLevel::Warn,

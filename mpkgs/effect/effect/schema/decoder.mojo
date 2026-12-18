@@ -20,7 +20,7 @@ struct Schema[A: Movable & Deinitable, E: Movable & Deinitable](
 ):
     var _owner: SharedErasedLease
     var _invoke: def(
-        Pointer[UInt8, MutUntrackedOrigin], JsonValue
+        Pointer[UInt8, MutUnsafeUntrackedOrigin], JsonValue
     ) thin -> Outcome[Self.A, Self.E]
 
     @staticmethod
@@ -35,7 +35,7 @@ struct Schema[A: Movable & Deinitable, E: Movable & Deinitable](
         *,
         var unsafe_owner: SharedErasedLease,
         invoke: def(
-            Pointer[UInt8, MutUntrackedOrigin], JsonValue
+            Pointer[UInt8, MutUnsafeUntrackedOrigin], JsonValue
         ) thin -> Outcome[Self.A, Self.E],
     ):
         self._owner = unsafe_owner^
@@ -58,7 +58,7 @@ struct Schema[A: Movable & Deinitable, E: Movable & Deinitable](
     @staticmethod
     def _call[
         F: def(JsonValue) -> Outcome[Self.A, Self.E]
-    ](pointer: Pointer[UInt8, MutUntrackedOrigin], value: JsonValue) -> Outcome[
+    ](pointer: Pointer[UInt8, MutUnsafeUntrackedOrigin], value: JsonValue) -> Outcome[
         Self.A, Self.E
     ]:
         return pointer.unsafe_bitcast[F]()[](value)
@@ -87,7 +87,7 @@ struct Schema[A: Movable & Deinitable, E: Movable & Deinitable](
     @staticmethod
     def _option[
         F: def(JsonValue) -> Optional[Self.A], G: def(JsonValue) -> Self.E
-    ](pointer: Pointer[UInt8, MutUntrackedOrigin], value: JsonValue) -> Outcome[
+    ](pointer: Pointer[UInt8, MutUnsafeUntrackedOrigin], value: JsonValue) -> Outcome[
         Self.A, Self.E
     ]:
         var pair = pointer.unsafe_bitcast[

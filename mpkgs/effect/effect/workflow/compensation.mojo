@@ -361,7 +361,7 @@ def _finish[
     R: HasMemory & HasWorkflowEngine,
     on_memory: def(MemoryError) thin -> CompensationRunError[R.Engine.Error, B],
 ](
-    capture: Pointer[UInt8, MutUntrackedOrigin],
+    capture: Pointer[UInt8, MutUnsafeUntrackedOrigin],
     var input: Optional[ErasedLease],
     var admission: Optional[ErasedLease],
     mut env: R,
@@ -634,7 +634,7 @@ struct _OriginalBody[
     comptime E = FailureReason[Self.BodyError]
     var program: Effect[Self.A, Self.BodyError, Self.R]
     var graph: _GraphState[Self.A, Self.BodyError, Self.R]
-    var environment: Pointer[Self.R, MutUntrackedOrigin]
+    var environment: Pointer[Self.R, MutUnsafeUntrackedOrigin]
     var loss: RunContext
     var done: Bool
 
@@ -648,7 +648,7 @@ struct _OriginalBody[
     def __init__(
         out self,
         var program: Effect[Self.A, Self.BodyError, Self.R],
-        environment: Pointer[Self.R, MutUntrackedOrigin],
+        environment: Pointer[Self.R, MutUnsafeUntrackedOrigin],
         var loss: RunContext,
     ):
         self.program = program^
@@ -731,7 +731,7 @@ def _start_body[
     var program = recipe.factory.value()(identity^)
     return _OriginalBody[A, E, B, R](
         program^,
-        Pointer[R, MutUntrackedOrigin](
+        Pointer[R, MutUnsafeUntrackedOrigin](
             unsafe_from_address=Int(Pointer(to=env))
         ),
         loss^,

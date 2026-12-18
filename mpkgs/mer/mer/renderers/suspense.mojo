@@ -8,7 +8,7 @@ Built **100% directly** on `effect_html` (`StreamOutletNode`, `ShadowRootNode`, 
   containing ONE `StreamOutletNode` splits cleanly into exact-fit regional `(prefix, suffix)`.
 - ZERO client-side JS runtime: uses standard HTML5 `<template shadowrootmode="open|closed">`
   and `<div slot="...">` projection via `effect_html.ShadowRootNode` + `slot_attr`.
-- Drives linear `HttpResponseHandle[HTTP_UNSTARTED]` to `HTTP_DONE` and returns
+- Drives linear `HttpResponseHandle[HttpPhase.unstarted]` to `HttpPhase.complete` and returns
   `MerResponse.already_committed()`.
 """
 
@@ -27,10 +27,9 @@ from effect import (
 from effect.core.capture import UnsafeAuditedCapture, require_owned_capture
 from asgi import (
     AsgiBytes,
-    HTTP_DONE,
-    HTTP_UNSTARTED,
     HasAsgiPayloadMemory,
     HasAsgiRequest,
+    HttpPhase,
     HttpResponseHandle,
 )
 from effect_html import (
@@ -84,7 +83,7 @@ struct _BorrowedHtmlNode[Node: HtmlNode, origin: ImmOrigin](
 
 
 def _retire_done_to_committed(
-    unused: Int, var done: HttpResponseHandle[HTTP_DONE, False, True]
+    unused: Int, var done: HttpResponseHandle[HttpPhase.complete, False, True]
 ) -> MerResponse:
     _ = unused
     _ = done^
@@ -415,7 +414,7 @@ def stream_suspense_response[
         SlotCtx, var SlotVal, ref R, RegionAllocator, Int
     ) thin raises HtmlError -> AsgiBytes,
 ](
-    var handle: HttpResponseHandle[HTTP_UNSTARTED, False, True],
+    var handle: HttpResponseHandle[HttpPhase.unstarted, False, True],
     construction: EffectConstruction[MerError[E], R],
     alloc: RegionAllocator,
     max_prefix_bytes: Int,
@@ -425,12 +424,12 @@ def stream_suspense_response[
     var slot_effect: Effect[SlotVal, MerError[E], R],
     var slot_ctx: SlotCtx,
 ) -> Effect[MerResponse, MerError[E], R]:
-    """Stream a single-tree progressive HTML response over linear `HttpResponseHandle[HTTP_UNSTARTED]`,
+    """Stream a single-tree progressive HTML response over linear `HttpResponseHandle[HttpPhase.unstarted]`,
     delegating 100% directly to `effect_html.asgi.stream_html_split_with_slot` and returning
     `MerResponse.already_committed()`.
     """
     if max_prefix_bytes <= 0 or max_slot_bytes <= 0 or max_suffix_bytes <= 0:
-        _ = handle^
+        handle^.abort()
         _ = slot_effect^
         _ = slot_ctx^
         return Effect[
@@ -512,7 +511,7 @@ def stream_suspense_dsd_slot_response[
     SlotNode: HtmlNode,
     WrapperTag: StaticString = StaticString("div"),
 ](
-    var handle: HttpResponseHandle[HTTP_UNSTARTED, False, True],
+    var handle: HttpResponseHandle[HttpPhase.unstarted, False, True],
     construction: EffectConstruction[MerError[E], R],
     alloc: RegionAllocator,
     max_prefix_bytes: Int,
@@ -527,7 +526,7 @@ def stream_suspense_dsd_slot_response[
     `MerResponse.already_committed()`.
     """
     if len(slot_name.as_bytes()) == 0:
-        _ = handle^
+        handle^.abort()
         _ = slot_effect^
         return Effect[
             MerResponse, MerError[E], R
@@ -571,7 +570,7 @@ def stream_concurrent_suspense_response[
     & Deinitable,
     Node: HtmlNode,
 ](
-    var handle: HttpResponseHandle[HTTP_UNSTARTED, False, True],
+    var handle: HttpResponseHandle[HttpPhase.unstarted, False, True],
     construction: EffectConstruction[MerError[E], R],
     alloc: RegionAllocator,
     plan: SuspenseStreamPlan,
@@ -585,7 +584,7 @@ def stream_concurrent_suspense_response[
     `MerResponse.already_committed()`.
     """
     if plan.max_prefix_bytes <= 0 or plan.max_suffix_bytes <= 0:
-        _ = handle^
+        handle^.abort()
         _ = boundaries^
         return Effect[
             MerResponse, MerError[E], R

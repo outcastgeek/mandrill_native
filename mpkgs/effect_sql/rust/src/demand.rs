@@ -1,25 +1,31 @@
 //! Exact checked lower-bound SQL memory demand calculator (ZERO probing, ZERO global-heap allocs).
 //!
 //! Delegates directly to untouched Stage 3C `crates/effect_sql` and `crates/effect` upfront
-//! calculators (`SqlClient::*_demand`, `SqlMigrator::*_effect_demand`, `SqlSession::native_demand`,
-//! `PreparedSql*::partition_demand`, `PreparedSqlRecipeDemand::partition_bytes`,
-//! `RunFrames::cancellation_partition_bytes`, `Effect::sync_execution_layout()`,
-//! `RegionalOwner::layout()`, and `mojo_effect_bridge::allocator::*`).
+//! calculators (`SqlClient::*_demand`, `SqlTransaction::*_demand`, `SqlMigrator::*_effect_demand`,
+//! `SqlSession::native_demand`, `observe_demand`, `PreparedSql*::partition_demand`,
+//! `PreparedSqlRecipeDemand::partition_bytes`, `RunFrames::cancellation_partition_bytes`,
+//! `Effect::sync_execution_layout()`, `RegionalOwner::layout()`, and
+//! `mojo_effect_bridge::allocator::*`).
 //!
 //! ZERO `OnceLock` layout probes, ZERO `std::alloc::System`, ZERO magic cushions, ZERO silent
 //! floor clamps, and NEVER chooses a consumer's memory budget or invents default capacities.
 
-use crate::abi::{SqlCapacities, SqlDemand, SqlDirtyMigrationInfo, SqlOpOutcome, SqlSegmentBudget};
-use crate::client::{
-    MAX_DIRECT_PREPARED_PARAMS, SqlBridgeClient, SqlEffectEnv, StagedSqlStatement,
+use crate::abi::{
+    SqlCapacities, SqlDemand, SqlDirtyMigrationInfo, SqlOpOutcome, SqlSegmentBudget,
+    SqlVerificationSummary,
 };
+use crate::client::{SqlBridgeClient, SqlEffectEnv};
 use crate::memory::{
     REGION_SQL_BATCHES, REGION_SQL_CLEANUP, REGION_SQL_META, REGION_SQL_ROW_LANES, REGION_SQL_ROWS,
     REGION_SQL_SESSIONS, REGION_SQL_STATEMENTS, build_sql_partitions,
 };
-use crate::migrator::{SqlMigratorHandle, migrator_operations_demand};
+use crate::migrator::{
+    SqlDirtyMigrationHandle, SqlDownPlanHandle, SqlMigratorHandle, SqlRecoverySessionHandle,
+    SqlVersionList, migrator_operations_demand,
+};
 use crate::ops::{
-    SqlAsyncOp, SqlCursorHandle, SqlRowSet, SqlSessionHandle, async_op_state_owner_layout,
+    SqlAsyncOp, SqlBatchResultSet, SqlCursorHandle, SqlRowSet, SqlSessionHandle,
+    async_op_state_owner_layout,
 };
 use effect::memory::{
     Bytes, MemoryError, MemoryPolicy, Partition, RegionAllocator, RunFrames, SlotPool,
@@ -34,7 +40,7 @@ use effect_sql::{
     PreparedSqlBatchItem, PreparedSqlFrameDemand, PreparedSqlOperationDemand,
     PreparedSqlRecipeDemand, PreparedSqlRowLanes, PreparedSqlRowsCapacity,
     PreparedSqlSessionCapacity, PreparedSqlStatement, PreparedSqlStatementCapacity,
-    RecoveryDecision, SqlClient, SqlError, SqlStatement,
+    RecoveryDecision, SqlClient, SqlError, SqlObservation, SqlTransaction, observe_demand,
 };
 pub use effect_sql::{
     QUERY_CLEANUP_BUFFERS_PER_RUN, QUERY_PANIC_SLOTS_PER_RUN, ROOT_TRANSACTION_PANIC_SLOTS,
@@ -45,7 +51,7 @@ use mojo_effect_bridge::allocator::{
     plan_layout_in_mojo, regional_node_layout, word_allocation_overhead,
 };
 use std::alloc::Layout;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 /// Minimum cache-line alignment for consumer's `Region[SqlSegment]`.
 pub const SQL_REQUIRED_ALIGN: usize = 64;
@@ -55,17 +61,17 @@ pub const SQL_REQUIRED_ALIGN: usize = 64;
 /// `Cancellation::is_requested()` and never register async cancellation waiters.
 pub const RUN_CLEANUP_CANCELLATION_LISTENERS: usize = 0;
 /// Exact `RunFrames.cleanup` frames consumed by one protected acquire/release step
-/// (`effect_resource!` / `effect_using!` in `ops.rs`).
+/// (`effect_resource!` in `ops.rs`).
 pub const CLEANUP_FRAMES_PER_PROTECTED_OP: usize = 5;
 /// Outer frames inside `PreparedSqlFrameDemand::work_frames()` (`outer_pending` + `outer_completion`)
 /// that are held before acquiring a DB connection; the remaining frames are nested cursor frames.
 const ATOMIC_OUTER_FRAME_SLOTS: usize = 2;
-/// Exact peak outer work frames per concurrent operation when `statement_bindings <= 2`
-/// (`evaluate_frames` + bridge `effect_map!` / `effect_resource!` combinator stack).
-const OUTER_WORK_FRAMES_PREPARED: usize = 22;
-/// Exact peak outer work frames per concurrent operation when `statement_bindings > 2`
-/// (adds `with_statement_slot` `effect_using!` bracket frames around dynamic queries).
-const OUTER_WORK_FRAMES_DYNAMIC: usize = 28;
+/// Exact peak outer work frames per concurrent SQL operation
+/// (`evaluate_frames` + optional `observe` wrapper + bridge `effect_map!` / `effect_resource!` / `bind`).
+const OUTER_WORK_FRAMES_PER_OP: usize = 26;
+
+/// Concrete function-pointer type used by `effect_sql::observe` demand calculation.
+type ObserveSelectFn = fn(&SqlEffectEnv) -> Arc<dyn SqlObservation>;
 
 /// Convert a C-ABI `u32` capacity into `usize` with overflow reporting.
 fn to_usize(v: u32) -> Result<usize, MemoryError> {
@@ -119,9 +125,6 @@ const fn map_native_rows_err(err: PreparedNativeRowsError) -> MemoryError {
 
 /// Exact upfront panic-slot floor for concurrent SQL transactions, savepoints, and queries.
 ///
-/// Derived directly from Stage 3C `ROOT_TRANSACTION_PANIC_SLOTS`, `SAVEPOINT_PANIC_SLOTS`,
-/// and `QUERY_PANIC_SLOTS_PER_RUN`.
-///
 /// # Errors
 /// Returns `MemoryError::ArithmeticOverflow` if the combined slot count overflows `usize`.
 pub const fn minimum_panic_slots(
@@ -154,20 +157,22 @@ pub const fn minimum_panic_slots(
 /// Returns `MemoryError::InvalidLayout` if any combined layout overflows.
 pub fn sql_frame_demand() -> Result<PreparedSqlFrameDemand, MemoryError> {
     let query_demand = SqlClient::query_into_rows_atomic_frame_demand::<TursoRow, SqlEffectEnv>();
-    let batch_demand = SqlClient::batch_into_rows_atomic_frame_demand::<(), SqlEffectEnv>();
-    query_demand.union(batch_demand)
+    let tx_query_demand =
+        SqlTransaction::query_into_rows_atomic_frame_demand::<TursoRow, SqlEffectEnv>();
+    let batch_demand = SqlClient::batch_into_rows_atomic_frame_demand::<TursoRow, SqlEffectEnv>();
+    query_demand.union(tx_query_demand)?.union(batch_demand)
 }
 
-/// Exact upfront `PreparedSqlOperationDemand` across all bridge `SqlClient`, `SqlMigrator`,
-/// and `SqlSession` operations (ZERO probing, ZERO allocations).
+/// Exact upfront `PreparedSqlOperationDemand` across all bridge `SqlClient`, `SqlTransaction`,
+/// `SqlMigrator`, `observe`, and `SqlSession` operations (ZERO probing, ZERO allocations).
 ///
 /// # Errors
 /// Returns `MemoryError` if any combined layout overflows.
 pub fn sql_operation_demand() -> Result<PreparedSqlOperationDemand, MemoryError> {
     let demand = SqlClient::execute_demand::<OwnedStatement, PreparedSqlStatement, SqlEffectEnv>()?
-        .union(SqlClient::execute_demand::<
+        .union(SqlTransaction::execute_demand::<
             OwnedStatement,
-            SqlStatement,
+            PreparedSqlStatement,
             SqlEffectEnv,
         >()?)?
         .union(SqlClient::first_prepared_read_demand::<
@@ -178,9 +183,50 @@ pub fn sql_operation_demand() -> Result<PreparedSqlOperationDemand, MemoryError>
         >()?)?
         .union(SqlClient::first_prepared_read_demand::<
             OwnedStatement,
-            SqlStatement,
-            i64,
+            PreparedSqlStatement,
+            f64,
             SqlEffectEnv,
+        >()?)?
+        .union(SqlClient::first_prepared_read_demand::<
+            OwnedStatement,
+            PreparedSqlStatement,
+            TursoRow,
+            SqlEffectEnv,
+        >()?)?
+        .union(observe_demand::<
+            SqlOpOutcome,
+            SqlError,
+            SqlEffectEnv,
+            ObserveSelectFn,
+            fn(&SqlOpOutcome) -> Option<u64>,
+        >()?)?
+        .union(observe_demand::<
+            u64,
+            SqlError,
+            SqlEffectEnv,
+            ObserveSelectFn,
+            fn(&u64) -> Option<u64>,
+        >()?)?
+        .union(observe_demand::<
+            SqlRowSet,
+            SqlError,
+            SqlEffectEnv,
+            ObserveSelectFn,
+            fn(&SqlRowSet) -> Option<u64>,
+        >()?)?
+        .union(observe_demand::<
+            Option<SqlRowSet>,
+            SqlError,
+            SqlEffectEnv,
+            ObserveSelectFn,
+            fn(&Option<SqlRowSet>) -> Option<u64>,
+        >()?)?
+        .union(observe_demand::<
+            SqlBatchResultSet,
+            SqlError,
+            SqlEffectEnv,
+            ObserveSelectFn,
+            fn(&SqlBatchResultSet) -> Option<u64>,
         >()?)?
         .union(migrator_operations_demand()?)?;
 
@@ -190,8 +236,8 @@ pub fn sql_operation_demand() -> Result<PreparedSqlOperationDemand, MemoryError>
     Ok(demand)
 }
 
-/// Exact upfront `PreparedSqlRecipeDemand` across all SQL client, migrator, sync, and bridge
-/// recipe captures (ZERO probing, ZERO allocations).
+/// Exact upfront `PreparedSqlRecipeDemand` across all SQL client, transaction, migrator, sync,
+/// observer, and bridge recipe captures (ZERO probing, ZERO allocations).
 ///
 /// # Errors
 /// Returns `MemoryError` if any combined layout overflows.
@@ -202,23 +248,23 @@ pub fn sql_recipe_demand() -> Result<PreparedSqlRecipeDemand, MemoryError> {
         TursoRow,
         SqlEffectEnv,
     >()?;
-    let query_dyn = SqlClient::query_into_rows_atomic_recipe_demand::<
+    let tx_query_prep = SqlTransaction::query_into_rows_atomic_recipe_demand::<
         OwnedStatement,
-        SqlStatement,
+        PreparedSqlStatement,
         TursoRow,
         SqlEffectEnv,
     >()?;
-    let batch = SqlClient::batch_into_rows_atomic_recipe_demand::<(), SqlEffectEnv>()?;
+    let batch = SqlClient::batch_into_rows_atomic_recipe_demand::<TursoRow, SqlEffectEnv>()?;
     let ops = sql_operation_demand()?.recipe;
-    let staged_capture =
-        PreparedSqlRecipeDemand::new(1, Layout::new::<Mutex<Option<StagedSqlStatement>>>());
+    let stmt_capture =
+        PreparedSqlRecipeDemand::new(1, Layout::new::<Mutex<Option<PreparedSqlStatement>>>());
     let sql_error = PreparedSqlRecipeDemand::new(1, Layout::new::<SqlError>());
 
     query_prep
-        .union(query_dyn)?
+        .union(tx_query_prep)?
         .union(batch)?
         .union(ops)?
-        .union(staged_capture)?
+        .union(stmt_capture)?
         .union(sql_error)
 }
 
@@ -240,12 +286,21 @@ pub fn run_frame_layout() -> Result<Layout, MemoryError> {
         Effect::<RecoveryDecision, SqlError, SqlEffectEnv>::sync_execution_layout()?,
         Effect::<SqlCursorHandle, SqlError, SqlEffectEnv>::sync_execution_layout()?,
         Effect::<SqlRowSet, SqlError, SqlEffectEnv>::sync_execution_layout()?,
+        Effect::<Option<SqlRowSet>, SqlError, SqlEffectEnv>::sync_execution_layout()?,
+        Effect::<SqlBatchResultSet, SqlError, SqlEffectEnv>::sync_execution_layout()?,
         Effect::<SqlSessionHandle, SqlError, SqlEffectEnv>::sync_execution_layout()?,
+        Effect::<SqlVersionList, SqlError, SqlEffectEnv>::sync_execution_layout()?,
+        Effect::<SqlDownPlanHandle, SqlError, SqlEffectEnv>::sync_execution_layout()?,
+        Effect::<SqlDirtyMigrationHandle, SqlError, SqlEffectEnv>::sync_execution_layout()?,
+        Effect::<SqlRecoverySessionHandle, SqlError, SqlEffectEnv>::sync_execution_layout()?,
+        Effect::<SqlVerificationSummary, SqlError, SqlEffectEnv>::sync_execution_layout()?,
         Effect::<DownPlan, SqlError, SqlEffectEnv>::sync_execution_layout()?,
+        Effect::<Vec<i64>, SqlError, SqlEffectEnv>::sync_execution_layout()?,
         Effect::<(Option<NativeCursor>, Option<NativeSession>), SqlError, SqlEffectEnv>::sync_execution_layout()?,
         Effect::<NativeSession, SqlError, SqlEffectEnv>::sync_execution_layout()?,
         Effect::<PreparedSqlStatement, SqlError, SqlEffectEnv>::sync_execution_layout()?,
         Effect::<usize, SqlError, SqlEffectEnv>::sync_execution_layout()?,
+        Effect::<f64, SqlError, SqlEffectEnv>::sync_execution_layout()?,
         Effect::<(), SqlError, SqlEffectEnv>::sync_execution_layout()?,
     ])?;
 
@@ -271,6 +326,7 @@ pub fn run_cleanup_frame_layout() -> Result<Layout, MemoryError> {
         Effect::<NativeSession, SqlError, SqlEffectEnv>::sync_execution_layout()?,
         Effect::<PreparedSqlStatement, SqlError, SqlEffectEnv>::sync_execution_layout()?,
         Effect::<SqlRowSet, SqlError, SqlEffectEnv>::sync_execution_layout()?,
+        Effect::<SqlBatchResultSet, SqlError, SqlEffectEnv>::sync_execution_layout()?,
         Effect::<SqlCursorHandle, SqlError, SqlEffectEnv>::sync_execution_layout()?,
         Effect::<(), SqlError, SqlEffectEnv>::sync_execution_layout()?,
         frame_demand.outer_completion,
@@ -289,13 +345,6 @@ pub fn recipe_frame_layout() -> Result<Layout, MemoryError> {
 
 /// Number of regional work frames provisioned in `REGION_SQL_META` for `RunFrames`.
 ///
-/// Derived directly from the structural combinator depth:
-/// - Each active DB connection (`max_connections`) may hold the nested cursor frames inside
-///   `PreparedSqlFrameDemand::work_frames() - 2` (`9` frames).
-/// - Each concurrent in-flight operation (`max(max_connections, sessions)`) holds its outer
-///   `evaluate_frames` + bridge combinator frames (`22` when `statement_bindings <= 2`, or
-///   `28` when `statement_bindings > 2` enables `with_statement_slot`).
-///
 /// # Errors
 /// Propagates `MemoryError::ArithmeticOverflow` on overflow.
 pub fn run_work_frame_count(cap: &SqlCapacities) -> Result<usize, MemoryError> {
@@ -305,17 +354,12 @@ pub fn run_work_frame_count(cap: &SqlCapacities) -> Result<usize, MemoryError> {
     let nested_per_conn = demand
         .work_frames()
         .saturating_sub(ATOMIC_OUTER_FRAME_SLOTS);
-    let outer_per_op = if to_usize(cap.statement_bindings)? > MAX_DIRECT_PREPARED_PARAMS {
-        OUTER_WORK_FRAMES_DYNAMIC
-    } else {
-        OUTER_WORK_FRAMES_PREPARED
-    };
     let concurrent_ops = max_conns.max(sessions);
     let active_nested = max_conns
         .checked_mul(nested_per_conn)
         .ok_or(MemoryError::ArithmeticOverflow)?;
     let outer_total = concurrent_ops
-        .checked_mul(outer_per_op)
+        .checked_mul(OUTER_WORK_FRAMES_PER_OP)
         .ok_or(MemoryError::ArithmeticOverflow)?;
     active_nested
         .checked_add(outer_total)
@@ -332,9 +376,6 @@ pub fn run_cleanup_cancellation_count(cap: &SqlCapacities) -> Result<usize, Memo
 }
 
 /// Number of independent cleanup frames provisioned in `REGION_SQL_CLEANUP` for `RunFrames`.
-///
-/// Scales linearly with `cleanup_buffers` at the exact structural count
-/// `CLEANUP_FRAMES_PER_PROTECTED_OP` (`5`) per concurrent protected operation (zero `.max(...)` clamp).
 ///
 /// # Errors
 /// Propagates `MemoryError::ArithmeticOverflow` on overflow.
@@ -355,7 +396,7 @@ pub fn async_op_handle_capacity(cap: &SqlCapacities) -> Result<usize, MemoryErro
         .ok_or(MemoryError::ArithmeticOverflow)
 }
 
-/// Exact concurrent regional `SqlMigratorHandle` slots budgeted in `REGION_SQL_META`.
+/// Exact concurrent regional migrator/plan/recovery slots budgeted in `REGION_SQL_META`.
 ///
 /// # Errors
 /// Propagates `MemoryError::ArithmeticOverflow` on overflow.
@@ -459,10 +500,7 @@ pub fn batch_capacity(cap: &SqlCapacities) -> Result<PreparedSqlBatchCapacity, M
     })
 }
 
-/// Output capacity for `SqlClient::batch_into_rows_atomic_with_frames` result items.
-///
-/// Covers every statement's `TursoQueryResult` metadata item plus up to `rows_per_output`
-/// returned rows across the batch.
+/// Output capacity for row-returning `batch_with_results` items (`TursoQueryResult` + `TursoRow`).
 ///
 /// # Errors
 /// Returns `InvalidLayout` or `ArithmeticOverflow` on invalid batch/row capacities.
@@ -525,25 +563,28 @@ fn min_batches_partition_bytes(
     slack: Bytes,
 ) -> Result<usize, MemoryError> {
     let batch_demand = batch_cap.partition_demand()?;
-    let batch_results_demand = batch_res_cap.partition_demand::<PreparedSqlBatchItem<()>>()?;
-    let fallback_elem_layout = Layout::array::<StagedSqlStatement>(batch_cap.statements_per_batch)
+    let batch_results_demand = batch_res_cap.partition_demand::<PreparedSqlBatchItem<TursoRow>>()?;
+    let session_elem_layout = Layout::array::<PreparedSqlStatement>(batch_cap.statements_per_batch)
         .map_err(|_| MemoryError::InvalidLayout)?;
-    let slot_bytes = SlotPool::<Vec<StagedSqlStatement, RegionAllocator<'static>>>::storage_bytes(
+    let slot_bytes = SlotPool::<Vec<PreparedSqlStatement, RegionAllocator<'static>>>::storage_bytes(
         batch_cap.batches,
     )?
     .get();
-    let slot_align = core::mem::align_of::<Vec<StagedSqlStatement, RegionAllocator<'static>>>()
+    let slot_align = core::mem::align_of::<Vec<PreparedSqlStatement, RegionAllocator<'static>>>()
         .max(core::mem::align_of::<usize>());
     let slot_layout =
         Layout::from_size_align(slot_bytes, slot_align).map_err(|_| MemoryError::InvalidLayout)?;
-    let fallback_batch_bytes = allocation_charge(slot_layout)?.checked_add(charged_count_bytes(
-        fallback_elem_layout,
+    let session_batch_bytes = allocation_charge(slot_layout)?.checked_add(charged_count_bytes(
+        session_elem_layout,
         batch_cap.batches,
     )?)?;
+    let batch_result_nodes =
+        charged_count_bytes(regional_node_layout::<SqlBatchResultSet>(), batch_res_cap.outputs)?;
     align_partition(
         batch_demand
             .checked_add(batch_results_demand)?
-            .checked_add(fallback_batch_bytes)?,
+            .checked_add(session_batch_bytes)?
+            .checked_add(batch_result_nodes)?,
         slack,
     )
 }
@@ -654,10 +695,19 @@ fn min_meta_partition_bytes(
     let op_cap = async_op_handle_capacity(cap)?;
     let async_op_nodes = charged_count_bytes(regional_node_layout::<SqlAsyncOp>(), op_cap)?;
     let async_op_states = charged_count_bytes(async_op_state_owner_layout(), op_cap)?;
-    let migrator_nodes = charged_count_bytes(
-        regional_node_layout::<SqlMigratorHandle>(),
-        migrator_handle_capacity(cap)?,
-    )?;
+    let mig_cap = migrator_handle_capacity(cap)?;
+    let migrator_nodes = charged_count_bytes(regional_node_layout::<SqlMigratorHandle>(), mig_cap)?;
+    let version_list_nodes =
+        charged_count_bytes(regional_node_layout::<SqlVersionList>(), mig_cap)?;
+    let down_plan_nodes =
+        charged_count_bytes(regional_node_layout::<SqlDownPlanHandle>(), mig_cap)?;
+    let dirty_nodes =
+        charged_count_bytes(regional_node_layout::<SqlDirtyMigrationHandle>(), mig_cap)?;
+    let recovery_nodes =
+        charged_count_bytes(regional_node_layout::<SqlRecoverySessionHandle>(), mig_cap)?;
+    let verify_nodes =
+        charged_count_bytes(regional_node_layout::<SqlVerificationSummary>(), mig_cap)?;
+
     align_up(
         root_control_bytes
             .checked_add(recipe_bytes)?
@@ -666,6 +716,11 @@ fn min_meta_partition_bytes(
             .checked_add(async_op_nodes)?
             .checked_add(async_op_states)?
             .checked_add(migrator_nodes)?
+            .checked_add(version_list_nodes)?
+            .checked_add(down_plan_nodes)?
+            .checked_add(dirty_nodes)?
+            .checked_add(recovery_nodes)?
+            .checked_add(verify_nodes)?
             .get(),
         SQL_REQUIRED_ALIGN,
     )
@@ -673,11 +728,6 @@ fn min_meta_partition_bytes(
 }
 
 /// Compute exact checked minimum physical bytes for all 7 disjoint SQL partitions.
-///
-/// Delegates purely to Stage 3C upfront `partition_demand`, `PreparedSqlRecipeDemand::partition_bytes`,
-/// `RunFrames::cancellation_partition_bytes`, `sql_frame_demand`, `sql_operation_demand`,
-/// `Effect::sync_execution_layout()`, `RegionalOwner::layout()`, and
-/// `mojo_effect_bridge::allocator::*` with ZERO probing and ZERO allocations.
 ///
 /// # Errors
 /// Returns `InvalidLayout` if any required capacity is zero/invalid, or `ArithmeticOverflow`

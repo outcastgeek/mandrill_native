@@ -1,0 +1,23 @@
+[package]
+name = "mojo-program-allocator"
+version = "0.1.0"
+edition = "2024"
+rust-version.workspace = true
+publish = false
+
+[lib]
+name = "mojo_program_allocator"
+crate-type = ["rlib"]
+
+[features]
+default = []
+# Enable AWS-LC native allocator callbacks sharing this crate's single `#[global_allocator]`.
+aws-lc-allocator = ["dep:effect-sql"]
+
+[dependencies]
+effect = { path = "../effect" }
+effect-sql = { path = "../effect_sql", default-features = false, features = ["turso", "aws-lc-allocator"], optional = true }
+native-interop = { path = "../native_interop" }
+
+[lints]
+workspace = true

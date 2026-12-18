@@ -22,7 +22,7 @@ from ..writer import PreparedJsonWriterPool, write_string, emit
 from ...encoding.bytes import SharedPreparedBytes, PreparedBytes
 from ...memory.buffer import PreparedValues
 from ...memory.storage import PreparedMemory, SharedSlot, MemoryError
-from std.builtin.rebind import rebind, rebind_var
+from std.builtin.rebind import rebind_var
 
 
 trait VariantProjection(Deinitable, Movable):
@@ -988,7 +988,7 @@ struct TypedTaggedEnumBuilder[Branches: EnumBranches](Movable):
         self.branches.ast_children(
             children, self.tag_field, self.content_field, policy, self.memory
         )
-        var ast = SchemaAst.new(SchemaShape.union(children^), self.memory)
+        var ast = SchemaAst.new(SchemaShape.sum(children^), self.memory)
         ast = ast.annotate_named(
             "discriminant", _text(self.tag_field), self.memory
         )

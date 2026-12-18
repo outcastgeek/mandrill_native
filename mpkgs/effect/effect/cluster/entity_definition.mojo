@@ -237,7 +237,7 @@ struct _Register[
 ](Movable, UnsafeAuditedCapture):
     var owner: SharedErasedLease
     var invoke: def(
-        Pointer[UInt8, MutUntrackedOrigin],
+        Pointer[UInt8, MutUnsafeUntrackedOrigin],
         var SharedSlot[Self.S],
         RpcEnvelopePolicy,
     ) thin raises MemoryError -> Outcome[
@@ -274,7 +274,7 @@ struct _Register[
             EntityDispatcher[Self.R], EntityRegistrationError
         ]
     ](
-        owner: Pointer[UInt8, MutUntrackedOrigin],
+        owner: Pointer[UInt8, MutUnsafeUntrackedOrigin],
         var state: SharedSlot[Self.S],
         policy: RpcEnvelopePolicy,
     ) raises MemoryError -> Outcome[
@@ -461,7 +461,7 @@ struct _Activation[E: Movable & Deinitable, R: HasMemory & Deinitable](
     var identity: ClusterEntityType
     var owner: SharedErasedLease
     var invoke: def(
-        Pointer[UInt8, MutUntrackedOrigin],
+        Pointer[UInt8, MutUnsafeUntrackedOrigin],
         SharedScope[Self.E],
         var ClusterOwner,
         RpcEnvelopePolicy,
@@ -477,7 +477,7 @@ struct _Activation[E: Movable & Deinitable, R: HasMemory & Deinitable](
     def definition[
         S: Movable & Deinitable
     ](
-        pointer: Pointer[UInt8, MutUntrackedOrigin],
+        pointer: Pointer[UInt8, MutUnsafeUntrackedOrigin],
         scope: SharedScope[Self.E],
         var owner: ClusterOwner,
         policy: RpcEnvelopePolicy,
@@ -489,7 +489,7 @@ struct _Activation[E: Movable & Deinitable, R: HasMemory & Deinitable](
 
     @staticmethod
     def dispatcher(
-        pointer: Pointer[UInt8, MutUntrackedOrigin],
+        pointer: Pointer[UInt8, MutUnsafeUntrackedOrigin],
         scope: SharedScope[Self.E],
         var owner: ClusterOwner,
         policy: RpcEnvelopePolicy,

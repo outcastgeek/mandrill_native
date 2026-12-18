@@ -174,7 +174,7 @@ struct _NativeOperation[
     var mapper: Optional[ErasedLease]
     var graph: Optional[SharedSlot[GraphFutureContext[Self.ErrorType, Self.R]]]
     var graph_invocation: Optional[SharedErasedLease]
-    var _graph_env: Optional[Pointer[Self.R, MutUntrackedOrigin]]
+    var _graph_env: Optional[Pointer[Self.R, MutUnsafeUntrackedOrigin]]
     var _graph_loss: Optional[RunContext]
 
     def __init__(
@@ -360,13 +360,13 @@ struct _NativeOperation[
     ) raises MemoryError -> Self:
         if recipe.value().require_frames and not context._work_frames:
             raise MemoryError(MemoryError.MissingRuntimeStorage)
-        var graph_env: Optional[Pointer[Self.R, MutUntrackedOrigin]] = None
+        var graph_env: Optional[Pointer[Self.R, MutUnsafeUntrackedOrigin]] = None
         var graph_loss: Optional[RunContext] = None
         comptime if conforms_to(Self.C, GraphFutureFactory):
             comptime assert (
                 Self.C.GraphError == Self.ErrorType
             ), "graph future error must match its enclosing Effect"
-            graph_env = Pointer[Self.R, MutUntrackedOrigin](
+            graph_env = Pointer[Self.R, MutUnsafeUntrackedOrigin](
                 unsafe_from_address=Int(Pointer(to=env))
             )
             graph_loss = context._cleanup_context()

@@ -28,7 +28,7 @@ struct _Runner[
     var context: SharedErasedLease
     var prepared: Optional[
         def(
-            Pointer[UInt8, MutUntrackedOrigin],
+            Pointer[UInt8, MutUnsafeUntrackedOrigin],
             RequestGroup,
             var Self.Writer,
             mut Self.R,
@@ -36,7 +36,7 @@ struct _Runner[
     ]
     var ordinary: Optional[
         def(
-            Pointer[UInt8, MutUntrackedOrigin],
+            Pointer[UInt8, MutUnsafeUntrackedOrigin],
             RequestGroup,
             var Self.Inputs,
             mut Self.R,
@@ -57,7 +57,7 @@ struct _Runner[
         var unsafe_context: SharedErasedLease,
         unsafe_prepared: Optional[
             def(
-                Pointer[UInt8, MutUntrackedOrigin],
+                Pointer[UInt8, MutUnsafeUntrackedOrigin],
                 RequestGroup,
                 var Self.Writer,
                 mut Self.R,
@@ -65,7 +65,7 @@ struct _Runner[
         ],
         unsafe_ordinary: Optional[
             def(
-                Pointer[UInt8, MutUntrackedOrigin],
+                Pointer[UInt8, MutUnsafeUntrackedOrigin],
                 RequestGroup,
                 var Self.Inputs,
                 mut Self.R,
@@ -115,7 +115,7 @@ struct _Runner[
             Self.Writer, Self.E, Self.R
         ],
     ](
-        context: Pointer[UInt8, MutUntrackedOrigin],
+        context: Pointer[UInt8, MutUnsafeUntrackedOrigin],
         group: RequestGroup,
         var input: Self.Writer,
         mut env: Self.R,
@@ -129,7 +129,7 @@ struct _Runner[
             Self.Outputs, Self.E, Self.R
         ],
     ](
-        context: Pointer[UInt8, MutUntrackedOrigin],
+        context: Pointer[UInt8, MutUnsafeUntrackedOrigin],
         group: RequestGroup,
         var input: Self.Inputs,
         mut env: Self.R,
@@ -173,7 +173,7 @@ struct _RequestLoader[
     var _capacity_capture: Optional[SharedErasedLease]
     var _capacity_map: Optional[
         def(
-            Pointer[UInt8, MutUntrackedOrigin], var MemoryError
+            Pointer[UInt8, MutUnsafeUntrackedOrigin], var MemoryError
         ) thin -> Self.Error
     ]
     var _started: Bool
@@ -198,7 +198,7 @@ struct _RequestLoader[
         var capacity_capture: Optional[SharedErasedLease] = None,
         capacity_map: Optional[
             def(
-                Pointer[UInt8, MutUntrackedOrigin], var MemoryError
+                Pointer[UInt8, MutUnsafeUntrackedOrigin], var MemoryError
             ) thin -> Self.Error
         ] = None,
     ) raises MemoryError:

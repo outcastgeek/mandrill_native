@@ -1,25 +1,23 @@
-"""Linear typestate WebSocket view abstraction (`MerWebSocketSession`, `MerWsHandler`,
-`mer_deny_websocket`) wrapping `asgi.WsSessionHandle` for `@mpkgs/mer`.
+"""Conditional-linear ASGI WebSocket session typestate (`MerWebSocketSession[phase]`) for
+`@mpkgs/mer` (`mer.views.websocket`).
 
-Enforces ASGI 3.0 / RFC 6455 WebSocket lifecycle discipline at compile time:
-- `accept`, `accept_subprotocol`, `deny`, and `receive_connect` are ONLY valid in
-  `WS_CONNECTING` and consume `self` linearly (`deinit self`).
-- `receive`, `send_text`, `send_text_static`, `send_text_string`, `send_bytes`, and
-  `close[code]` (enforcing RFC 6455 `1000..=4999` at compile time) are ONLY valid in
-  `WS_OPEN`.
-- `mer_deny_websocket` and `mer_echo_websocket` delegate directly to `asgi.asgi_deny_ws`
-  and `asgi.asgi_echo_ws` inside consumer-owned `R` memory budgets.
+Wraps `asgi.WebSocketHandle[phase: WsPhase]` with Mojo 1.3.0 conditional linearity
+(`Deinitable where phase == .closed else "..."`), preventing protocol misuse at compile time:
+- `accept`, `accept_subprotocol`, and `deny` are ONLY callable in `WsPhase.connecting` and
+  consume `self` linearly (`deinit self`).
+- `receive`, `send_text`, `send_bytes`, `send_json`, `close`, and `close_runtime` are ONLY
+  callable in `WsPhase.open`.
+- `accept` / `accept_subprotocol` / `receive` / `send_text` / `send_bytes` / `send_json`
+  use continuation-passing so the next-phase non-`Deinitable` `MerWebSocketSession[WsPhase.open]`
+  is handed straight to the continuation without escaping into `Effect[A, E, R]`.
+- `deny` / `close` / `close_runtime` return `Effect[MerWebSocketSession[WsPhase.closed], ...]`
+  whose terminal `.closed` phase IS `Deinitable`.
+- `abort()` explicitly releases an incomplete handle on unrecoverable refusal paths.
 """
 
-from effect import (
-    Effect,
-    EffectConstruction,
-    HasMemory,
-    MemoryError,
-    Outcome,
-    RegionAllocator,
-)
-from effect.core.capture import UnsafeAuditedCapture
+from std.collections.string import StringSpan
+from effect import Effect, EffectConstruction, HasMemory, Outcome
+from effect.core.capture import UnsafeAuditedCapture, require_owned_capture
 from asgi import (
     AsgiBytes,
     AsgiConnection,
@@ -28,184 +26,248 @@ from asgi import (
     AsgiScope,
     HasAsgiRequest,
     HeaderBuf,
-    WS_CLOSED,
-    WS_CONNECTING,
-    WS_OPEN,
-    WsSessionHandle,
-    asgi_deny_ws,
-    asgi_echo_ws,
-    asgi_receive,
+    WebSocketHandle,
+    WsPhase,
 )
-from ..http import MerError, MerRequest
+from ..http import (
+    MerError,
+    MerJsonWritable,
+    MerRequest,
+    encode_writable_json_bytes,
+)
+from ..http.response import _mer_on_memory
 
 
 # ---------------------------------------------------------------------------
-# Internal Thin Error & Handle Adapters
+# Internal Thin Error & Continuation Adapters
 # ---------------------------------------------------------------------------
 
 
-def _ws_on_memory[E: Movable & Deinitable](err: MemoryError) -> MerError[E]:
-    return MerError[E].from_memory(err)
-
-
-def _ws_on_asgi[E: Movable & Deinitable](err: AsgiError) -> MerError[E]:
+def _mer_ws_native_error[E: Movable & Deinitable](err: AsgiError) -> MerError[E]:
     return MerError[E].from_asgi(err)
 
 
-def _wrap_ws_session[
-    phase: Int
-](scope: AsgiScope, var handle: WsSessionHandle[phase]) -> MerWebSocketSession[
-    phase
-]:
-    return MerWebSocketSession[phase](handle^, scope)
+struct _MerWsContCap[C: Movable & Deinitable](Movable, UnsafeAuditedCapture):
+    var user_cap: Self.C
+    var scope: AsgiScope
+
+    @staticmethod
+    @inline(.always)
+    def audit_capture():
+        require_owned_capture[Self.C]()
+        AsgiScope.audit_capture()
+
+    def __init__(out self, var user_cap: Self.C, scope: AsgiScope):
+        self.user_cap = user_cap^
+        self.scope = scope
+
+    def into_parts(deinit self) -> Tuple[Self.C, AsgiScope]:
+        return (self.user_cap^, self.scope)
 
 
-def _retire_closed_ws(
-    cap: NoneType, var closed: MerWebSocketSession[WS_CLOSED]
+def _run_ws_open_cont[
+    C: Movable & Deinitable,
+    B: Movable & Deinitable,
+    E: Movable & Deinitable,
+    R: HasAsgiRequest & Deinitable,
+    cont: def(var C, var MerWebSocketSession[WsPhase.open], mut R) thin -> Effect[
+        B, MerError[E], R
+    ],
+](
+    var cap: _MerWsContCap[C],
+    var ws: WebSocketHandle[WsPhase.open],
+    mut env: R,
+) -> Effect[B, MerError[E], R]:
+    var user_cap, scope = cap^.into_parts()
+    var session = MerWebSocketSession[WsPhase.open](ws^, scope)
+    return cont(user_cap^, session^, env)
+
+
+def _run_ws_recv_cont[
+    C: Movable & Deinitable,
+    B: Movable & Deinitable,
+    E: Movable & Deinitable,
+    R: HasAsgiRequest & Deinitable,
+    cont: def(
+        var C, var MerWebSocketSession[WsPhase.open], var AsgiEvent, mut R
+    ) thin -> Effect[B, MerError[E], R],
+](
+    var cap: _MerWsContCap[C],
+    var ws: WebSocketHandle[WsPhase.open],
+    var ev: AsgiEvent,
+    mut env: R,
+) -> Effect[B, MerError[E], R]:
+    var user_cap, scope = cap^.into_parts()
+    var session = MerWebSocketSession[WsPhase.open](ws^, scope)
+    return cont(user_cap^, session^, ev^, env)
+
+
+def _wrap_closed_ws_session(
+    scope: AsgiScope, var handle: WebSocketHandle[WsPhase.closed]
+) -> MerWebSocketSession[WsPhase.closed]:
+    return MerWebSocketSession[WsPhase.closed](handle^, scope)
+
+
+def _retire_closed_ws_session(
+    cap: NoneType, var closed: MerWebSocketSession[WsPhase.closed]
 ) -> NoneType:
+    _ = cap
     _ = closed^
-    return None
+    return NoneType()
 
 
 # ---------------------------------------------------------------------------
-# 1. Linear Typestate WebSocket Session (`MerWebSocketSession[phase]`)
+# 1. Conditional Linear `MerWebSocketSession[phase: WsPhase]`
 # ---------------------------------------------------------------------------
 
 
-struct MerWebSocketSession[phase: Int = WS_CONNECTING](
-    Movable, UnsafeAuditedCapture
+struct MerWebSocketSession[phase: Int = WsPhase.connecting](
+    Movable,
+    UnsafeAuditedCapture,
+    Deinitable where phase == WsPhase.closed else (
+        "MerWebSocketSession must be closed with close(), close_runtime(), "
+        "deny(), or abort() before leaving scope"
+    ),
 ):
-    """Linear compile-time typestate WebSocket session wrapping `asgi.WsSessionHandle[phase]`.
-    """
+    """Conditional linear WebSocket session typestate over `asgi.WebSocketHandle[phase]`."""
 
-    var _handle: WsSessionHandle[Self.phase]
+    var _handle: WebSocketHandle[Self.phase]
     var _scope: AsgiScope
 
     @staticmethod
     @inline(.always)
     def audit_capture():
-        WsSessionHandle[Self.phase].audit_capture()
         AsgiScope.audit_capture()
 
     def __init__(
-        out self, var handle: WsSessionHandle[Self.phase], scope: AsgiScope
+        out self, var handle: WebSocketHandle[Self.phase], scope: AsgiScope
     ):
         self._handle = handle^
         self._scope = scope
 
     @staticmethod
-    def begin(conn: AsgiConnection) -> MerWebSocketSession[WS_CONNECTING]:
-        """Begin a linear WebSocket session from a bound `AsgiConnection`."""
-        return MerWebSocketSession[WS_CONNECTING](
-            WsSessionHandle[WS_CONNECTING].begin(conn), conn.scope()
+    def begin(conn: AsgiConnection) -> MerWebSocketSession[WsPhase.connecting]:
+        """Begin a linear WebSocket session in `WsPhase.connecting` from a live `AsgiConnection`."""
+        return MerWebSocketSession[WsPhase.connecting](
+            WebSocketHandle[WsPhase.connecting].begin(conn), conn.scope()
         )
 
-    @staticmethod
-    def from_handle(
-        var handle: WsSessionHandle[Self.phase], scope: AsgiScope
-    ) -> Self:
-        """Wrap an existing linear `WsSessionHandle[phase]` alongside its `AsgiScope`.
-        """
-        return Self(handle^, scope)
-
-    @staticmethod
-    def from_request[
-        R: HasMemory & Deinitable
-    ](req: MerRequest[R]) -> Optional[MerWebSocketSession[WS_CONNECTING]]:
-        """Construct a connecting session from a live WebSocket `MerRequest[R]` (`None` otherwise).
-        """
-        if case .some(conn) = req.connection():
-            if conn.scope().is_websocket():
-                return MerWebSocketSession[WS_CONNECTING].begin(conn)
-        return None
+    def abort(deinit self):
+        """Explicitly discard an unclosed WebSocket session on an unrecoverable refusal path."""
+        self._handle^.abort()
 
     # -----------------------------------------------------------------------
-    # Zero-Copy Scope Inspection (Valid in Every Phase)
+    # Metadata Inspection (Valid in Every Phase)
     # -----------------------------------------------------------------------
 
     def scope(self) -> AsgiScope:
         return self._scope
 
-    def subprotocol_count(self) -> Int:
-        """Count RFC 6455 `Sec-WebSocket-Protocol` tokens advertised by the peer.
-        """
-        return self._scope.subprotocol_count()
+    def path(self) -> String:
+        return self._scope.path_string()
 
-    def subprotocol_at(self, idx: Int) -> Optional[String]:
-        """Return the `idx`-th requested WebSocket subprotocol token, if present.
-        """
-        return self._scope.subprotocol_at(idx)
+    def query_string(self) -> String:
+        return self._scope.query_string()
 
-    def has_subprotocol(self, expected: StaticString) -> Bool:
-        """Return True iff the peer advertised `expected` in `Sec-WebSocket-Protocol`.
-        """
-        return self._scope.has_subprotocol(expected)
-
-    def into_handle(deinit self) -> WsSessionHandle[Self.phase]:
-        """Unwrap the underlying linear `WsSessionHandle[phase]`."""
-        return self._handle^
+    def subprotocol_header(self) -> Optional[String]:
+        var count = self._scope.header_count()
+        for i in range(count):
+            if case .some(hdr) = self._scope.header_at(i):
+                if hdr.name_equals("sec-websocket-protocol"):
+                    return hdr.value_string()
+        return None
 
     # -----------------------------------------------------------------------
-    # Phase `WS_CONNECTING` Operations (`accept`, `accept_subprotocol`, `deny`)
+    # Phase `WsPhase.connecting` Operations (`accept`, `accept_subprotocol`, `deny`)
     # -----------------------------------------------------------------------
-
-    def receive_connect[
-        E: Movable & Deinitable,
-        R: HasAsgiRequest & Deinitable,
-    ](self, construction: EffectConstruction[MerError[E], R]) -> Effect[
-        AsgiEvent, MerError[E], R
-    ] where (Self.phase == WS_CONNECTING):
-        """Pull the initial ASGI `websocket.connect` event before accepting or denying.
-        """
-        return asgi_receive[MerError[E], R](construction, _ws_on_asgi[E])
 
     def accept[
+        C: Movable & Deinitable,
+        B: Movable & Deinitable,
         E: Movable & Deinitable,
         R: HasAsgiRequest & Deinitable,
-        MaxHeaders: Int = 1,
+        cont: def(
+            var C, var MerWebSocketSession[WsPhase.open], mut R
+        ) thin -> Effect[B, MerError[E], R],
     ](
         deinit self,
         construction: EffectConstruction[MerError[E], R],
-        headers: HeaderBuf[MaxHeaders] = HeaderBuf[MaxHeaders](),
-    ) -> Effect[MerWebSocketSession[WS_OPEN], MerError[E], R] where (
-        Self.phase == WS_CONNECTING
-    ):
-        """Accept the WebSocket handshake without a subprotocol (`WS_CONNECTING` -> `WS_OPEN`).
-        """
+        var capture: C,
+    ) -> Effect[B, MerError[E], R] where Self.phase == WsPhase.connecting:
+        """Accept the WebSocket handshake without a subprotocol (`connecting` -> `open`)."""
         var scope = self._scope
-        return self._handle^.accept[MerError[E], R, MaxHeaders](
-            construction, _ws_on_asgi[E], StaticString(""), headers
-        ).map_with_storage[
-            AsgiScope,
-            MerWebSocketSession[WS_OPEN],
-            _wrap_ws_session[WS_OPEN],
+        return self._handle^.accept[
+            _MerWsContCap[C],
+            B,
+            MerError[E],
+            R,
+            _run_ws_open_cont[C, B, E, R, cont],
         ](
-            construction, scope
+            construction,
+            _mer_ws_native_error[E],
+            _MerWsContCap[C](capture^, scope),
         )
 
     def accept_subprotocol[
+        C: Movable & Deinitable,
+        B: Movable & Deinitable,
         E: Movable & Deinitable,
         R: HasAsgiRequest & Deinitable,
-        MaxHeaders: Int = 1,
+        cont: def(
+            var C, var MerWebSocketSession[WsPhase.open], mut R
+        ) thin -> Effect[B, MerError[E], R],
     ](
         deinit self,
         construction: EffectConstruction[MerError[E], R],
         subprotocol: StaticString,
-        headers: HeaderBuf[MaxHeaders] = HeaderBuf[MaxHeaders](),
-    ) -> Effect[MerWebSocketSession[WS_OPEN], MerError[E], R] where (
-        Self.phase == WS_CONNECTING
-    ):
-        """Accept the WebSocket handshake negotiating `subprotocol` (`WS_CONNECTING` -> `WS_OPEN`).
-        """
+        var capture: C,
+    ) -> Effect[B, MerError[E], R] where Self.phase == WsPhase.connecting:
+        """Accept the WebSocket handshake negotiating `subprotocol` (`connecting` -> `open`)."""
         var scope = self._scope
-        return self._handle^.accept[MerError[E], R, MaxHeaders](
-            construction, _ws_on_asgi[E], subprotocol, headers
-        ).map_with_storage[
-            AsgiScope,
-            MerWebSocketSession[WS_OPEN],
-            _wrap_ws_session[WS_OPEN],
+        return self._handle^.accept[
+            _MerWsContCap[C],
+            B,
+            MerError[E],
+            R,
+            _run_ws_open_cont[C, B, E, R, cont],
         ](
-            construction, scope
+            construction,
+            _mer_ws_native_error[E],
+            _MerWsContCap[C](capture^, scope),
+            subprotocol=subprotocol,
+        )
+
+    def accept_with_headers[
+        C: Movable & Deinitable,
+        B: Movable & Deinitable,
+        E: Movable & Deinitable,
+        R: HasAsgiRequest & Deinitable,
+        cont: def(
+            var C, var MerWebSocketSession[WsPhase.open], mut R
+        ) thin -> Effect[B, MerError[E], R],
+        MaxHeaders: Int,
+    ](
+        deinit self,
+        construction: EffectConstruction[MerError[E], R],
+        var capture: C,
+        headers: HeaderBuf[MaxHeaders],
+        subprotocol: StaticString = StaticString(""),
+    ) -> Effect[B, MerError[E], R] where Self.phase == WsPhase.connecting:
+        """Accept the WebSocket handshake with custom headers & optional subprotocol."""
+        var scope = self._scope
+        return self._handle^.accept[
+            _MerWsContCap[C],
+            B,
+            MerError[E],
+            R,
+            _run_ws_open_cont[C, B, E, R, cont],
+            MaxHeaders,
+        ](
+            construction,
+            _mer_ws_native_error[E],
+            _MerWsContCap[C](capture^, scope),
+            subprotocol=subprotocol,
+            headers=headers,
         )
 
     def deny[
@@ -214,127 +276,165 @@ struct MerWebSocketSession[phase: Int = WS_CONNECTING](
     ](
         deinit self,
         construction: EffectConstruction[MerError[E], R],
-        code: UInt16 = UInt16(1008),
-        reason: StaticString = "",
-    ) -> Effect[MerWebSocketSession[WS_CLOSED], MerError[E], R] where (
-        Self.phase == WS_CONNECTING
+        code: UInt16 = UInt16(1000),
+        reason: StaticString = StaticString(""),
+    ) -> Effect[MerWebSocketSession[WsPhase.closed], MerError[E], R] where (
+        Self.phase == WsPhase.connecting
     ):
-        """Deny the WebSocket upgrade prior to accept (`WS_CONNECTING` -> `WS_CLOSED`).
-        """
+        """Deny the WebSocket upgrade prior to accept (`connecting` -> `closed`)."""
         var scope = self._scope
-        return self._handle^.deny[MerError[E], R](
-            construction, _ws_on_asgi[E], code, reason
-        ).map_with_storage[
-            AsgiScope,
-            MerWebSocketSession[WS_CLOSED],
-            _wrap_ws_session[WS_CLOSED],
-        ](
-            construction, scope
+        var closed_eff = self._handle^.deny[MerError[E], R](
+            construction, _mer_ws_native_error[E], code=code, reason=reason
         )
+        return closed_eff^.map_with_storage[
+            AsgiScope,
+            MerWebSocketSession[WsPhase.closed],
+            _wrap_closed_ws_session,
+        ](construction, scope)
 
     # -----------------------------------------------------------------------
-    # Phase `WS_OPEN` Operations (`receive`, `send_text`, `send_bytes`, `close`)
+    # Phase `WsPhase.open` Operations (`receive`, `send_text`, `send_bytes`, `send_json`, `close`)
     # -----------------------------------------------------------------------
 
     def receive[
+        C: Movable & Deinitable,
+        B: Movable & Deinitable,
         E: Movable & Deinitable,
         R: HasAsgiRequest & Deinitable,
-    ](self, construction: EffectConstruction[MerError[E], R]) -> Effect[
-        AsgiEvent, MerError[E], R
-    ] where (Self.phase == WS_OPEN):
-        """Receive the next inbound WebSocket frame (`websocket.receive` or `websocket.disconnect`).
-        """
-        return asgi_receive[MerError[E], R](construction, _ws_on_asgi[E])
-
-    def send_text[
-        E: Movable & Deinitable,
-        R: HasAsgiRequest & Deinitable,
+        cont: def(
+            var C, var MerWebSocketSession[WsPhase.open], var AsgiEvent, mut R
+        ) thin -> Effect[B, MerError[E], R],
     ](
         deinit self,
         construction: EffectConstruction[MerError[E], R],
-        var body: AsgiBytes,
-    ) -> Effect[MerWebSocketSession[WS_OPEN], MerError[E], R] where (
-        Self.phase == WS_OPEN
-    ):
-        """Send a zero-copy UTF-8 text WebSocket frame (`AsgiBytes`) with full backpressure.
-        """
+        var capture: C,
+    ) -> Effect[B, MerError[E], R] where Self.phase == WsPhase.open:
+        """Receive the next WebSocket client event (`open` -> `open` via continuation)."""
         var scope = self._scope
-        return self._handle^.send_text[MerError[E], R](
-            construction, _ws_on_asgi[E], body^
-        ).map_with_storage[
-            AsgiScope,
-            MerWebSocketSession[WS_OPEN],
-            _wrap_ws_session[WS_OPEN],
+        return self._handle^.receive[
+            _MerWsContCap[C],
+            B,
+            MerError[E],
+            R,
+            _run_ws_recv_cont[C, B, E, R, cont],
         ](
-            construction, scope
+            construction,
+            _mer_ws_native_error[E],
+            _MerWsContCap[C](capture^, scope),
+        )
+
+    def send_text[
+        C: Movable & Deinitable,
+        B: Movable & Deinitable,
+        E: Movable & Deinitable,
+        R: HasAsgiRequest & Deinitable,
+        cont: def(
+            var C, var MerWebSocketSession[WsPhase.open], mut R
+        ) thin -> Effect[B, MerError[E], R],
+    ](
+        deinit self,
+        construction: EffectConstruction[MerError[E], R],
+        var text: AsgiBytes,
+        var capture: C,
+    ) -> Effect[B, MerError[E], R] where Self.phase == WsPhase.open:
+        """Send a UTF-8 WebSocket text frame (`open` -> `open` via continuation)."""
+        var scope = self._scope
+        return self._handle^.send_text[
+            _MerWsContCap[C],
+            B,
+            MerError[E],
+            R,
+            _run_ws_open_cont[C, B, E, R, cont],
+        ](
+            construction,
+            _mer_ws_native_error[E],
+            text^,
+            _MerWsContCap[C](capture^, scope),
         )
 
     def send_text_static[
+        C: Movable & Deinitable,
+        B: Movable & Deinitable,
         E: Movable & Deinitable,
         R: HasAsgiRequest & Deinitable,
+        cont: def(
+            var C, var MerWebSocketSession[WsPhase.open], mut R
+        ) thin -> Effect[B, MerError[E], R],
     ](
         deinit self,
         construction: EffectConstruction[MerError[E], R],
         text: StaticString,
-    ) -> Effect[MerWebSocketSession[WS_OPEN], MerError[E], R] where (
-        Self.phase == WS_OPEN
-    ):
-        """Send a zero-copy static UTF-8 text WebSocket frame (`ASGI_BYTES_STATIC`).
-        """
-        return self^.send_text[E, R](construction, AsgiBytes.from_static(text))
+        var capture: C,
+    ) -> Effect[B, MerError[E], R] where Self.phase == WsPhase.open:
+        """Send a zero-copy static UTF-8 WebSocket text frame."""
+        return self^.send_text[C, B, E, R, cont](
+            construction, AsgiBytes.from_static(text), capture^
+        )
 
-    def send_text_string[
+    def send_json[
+        T: MerJsonWritable,
+        C: Movable & Deinitable,
+        B: Movable & Deinitable,
         E: Movable & Deinitable,
         R: HasAsgiRequest & Deinitable,
+        cont: def(
+            var C, var MerWebSocketSession[WsPhase.open], mut R
+        ) thin -> Effect[B, MerError[E], R],
     ](
         deinit self,
         construction: EffectConstruction[MerError[E], R],
-        text: String,
-        payload_alloc: RegionAllocator,
-    ) -> Effect[MerWebSocketSession[WS_OPEN], MerError[E], R] where (
-        Self.phase == WS_OPEN
-    ):
-        """Copy UTF-8 `text` into consumer `payload_alloc` and send as a text WebSocket frame.
+        req: MerRequest,
+        value: T,
+        var capture: C,
+    ) -> Effect[B, MerError[E], R] where Self.phase == WsPhase.open:
+        """Serialize `value` strictly via `effect.schema` (`MerJsonWritable`) into `req.payload_allocator()`
+        and transmit as a WebSocket UTF-8 text frame (zero hand-built JSON strings).
         """
-        var body: AsgiBytes
-        if text.byte_length() == 0:
-            body = AsgiBytes.empty()
-        else:
-            try:
-                body = AsgiBytes.copy_from_bytes(payload_alloc, text.as_bytes())
-            except mem_err:
-                _ = self^
-                return Effect[
-                    MerWebSocketSession[WS_OPEN], MerError[E], R
-                ].from_result_once_with_storage(
-                    construction,
-                    Outcome[MerWebSocketSession[WS_OPEN], MerError[E]].failure(
-                        MerError[E].from_memory(mem_err)
-                    ),
-                )
-        return self^.send_text[E, R](construction, body^)
+        var encoded: AsgiBytes
+        try:
+            encoded = encode_writable_json_bytes[T, E](
+                value,
+                req.construction_memory(),
+                req.payload_allocator(),
+                req.max_render_bytes,
+            )
+        except err:
+            self^.abort()
+            _ = capture^
+            return Effect[B, MerError[E], R].from_result_once_with_storage(
+                construction, Outcome[B, MerError[E]].failure(err^)
+            )
+        return self^.send_text[C, B, E, R, cont](
+            construction, encoded^, capture^
+        )
 
     def send_bytes[
+        C: Movable & Deinitable,
+        B: Movable & Deinitable,
         E: Movable & Deinitable,
         R: HasAsgiRequest & Deinitable,
+        cont: def(
+            var C, var MerWebSocketSession[WsPhase.open], mut R
+        ) thin -> Effect[B, MerError[E], R],
     ](
         deinit self,
         construction: EffectConstruction[MerError[E], R],
-        var body: AsgiBytes,
-    ) -> Effect[MerWebSocketSession[WS_OPEN], MerError[E], R] where (
-        Self.phase == WS_OPEN
-    ):
-        """Send a zero-copy binary WebSocket frame (`AsgiBytes`) with full backpressure.
-        """
+        var data: AsgiBytes,
+        var capture: C,
+    ) -> Effect[B, MerError[E], R] where Self.phase == WsPhase.open:
+        """Send a binary WebSocket frame (`open` -> `open` via continuation)."""
         var scope = self._scope
-        return self._handle^.send_bytes[MerError[E], R](
-            construction, _ws_on_asgi[E], body^
-        ).map_with_storage[
-            AsgiScope,
-            MerWebSocketSession[WS_OPEN],
-            _wrap_ws_session[WS_OPEN],
+        return self._handle^.send_bytes[
+            _MerWsContCap[C],
+            B,
+            MerError[E],
+            R,
+            _run_ws_open_cont[C, B, E, R, cont],
         ](
-            construction, scope
+            construction,
+            _mer_ws_native_error[E],
+            data^,
+            _MerWsContCap[C](capture^, scope),
         )
 
     def close[
@@ -344,104 +444,103 @@ struct MerWebSocketSession[phase: Int = WS_CONNECTING](
     ](
         deinit self,
         construction: EffectConstruction[MerError[E], R],
-        reason: StaticString = "",
-    ) -> Effect[MerWebSocketSession[WS_CLOSED], MerError[E], R] where (
-        Self.phase == WS_OPEN
+        reason: StaticString = StaticString(""),
+    ) -> Effect[MerWebSocketSession[WsPhase.closed], MerError[E], R] where (
+        Self.phase == WsPhase.open
     ):
-        """Close the WebSocket with compile-time-validated RFC 6455 `code` (`1000..=4999`).
-        """
-        comptime assert (
-            code >= 1000 and code <= 4999
-        ), "WebSocket close code must be in RFC 6455 range 1000..=4999"
+        """Close the WebSocket with compile-time-verified RFC 6455 close code (`open` -> `closed`)."""
         var scope = self._scope
-        return self._handle^.close[code, MerError[E], R](
-            construction, _ws_on_asgi[E], reason
-        ).map_with_storage[
-            AsgiScope,
-            MerWebSocketSession[WS_CLOSED],
-            _wrap_ws_session[WS_CLOSED],
-        ](
-            construction, scope
+        var closed_eff = self._handle^.close[code, MerError[E], R](
+            construction, _mer_ws_native_error[E], reason=reason
         )
+        return closed_eff^.map_with_storage[
+            AsgiScope,
+            MerWebSocketSession[WsPhase.closed],
+            _wrap_closed_ws_session,
+        ](construction, scope)
 
-    def close_normal[
+    def close_runtime[
         E: Movable & Deinitable,
         R: HasAsgiRequest & Deinitable,
     ](
         deinit self,
         construction: EffectConstruction[MerError[E], R],
-        reason: StaticString = "",
-    ) -> Effect[MerWebSocketSession[WS_CLOSED], MerError[E], R] where (
-        Self.phase == WS_OPEN
+        code: UInt16 = UInt16(1000),
+        reason: StaticString = StaticString(""),
+    ) -> Effect[MerWebSocketSession[WsPhase.closed], MerError[E], R] where (
+        Self.phase == WsPhase.open
     ):
-        """Close the WebSocket cleanly with RFC 6455 normal closure code `1000`.
-        """
-        return self^.close[1000, E, R](construction, reason)
+        """Close the WebSocket with runtime-validated RFC 6455 close code (`open` -> `closed`)."""
+        var scope = self._scope
+        var closed_eff = self._handle^.close_runtime[MerError[E], R](
+            construction, _mer_ws_native_error[E], code=code, reason=reason
+        )
+        return closed_eff^.map_with_storage[
+            AsgiScope,
+            MerWebSocketSession[WsPhase.closed],
+            _wrap_closed_ws_session,
+        ](construction, scope)
 
 
 # ---------------------------------------------------------------------------
-# 2. Canonical Thin WebSocket Handler Signatures & Delegated Helpers
+# 2. WebSocket Handler Signatures & Linear Completion Retirement
 # ---------------------------------------------------------------------------
 
 comptime MerWsHandler[
-    E: Movable & Deinitable,
-    R: HasAsgiRequest & Deinitable,
+    E: Movable & Deinitable, R: HasAsgiRequest & Deinitable
 ] = def(
-    mut MerRequest[R], var MerWebSocketSession[WS_CONNECTING]
-) thin -> Effect[
-    NoneType, MerError[E], R
-]
+    mut MerRequest, var MerWebSocketSession[WsPhase.connecting]
+) thin -> Effect[MerWebSocketSession[WsPhase.closed], MerError[E], R]
 
-comptime MerLinearWsHandler[
-    E: Movable & Deinitable,
-    R: HasAsgiRequest & Deinitable,
+comptime MerEnvWsHandler[
+    E: Movable & Deinitable, R: HasAsgiRequest & Deinitable
 ] = def(
-    mut MerRequest[R], var MerWebSocketSession[WS_CONNECTING]
-) thin -> Effect[
-    MerWebSocketSession[WS_CLOSED], MerError[E], R
-]
+    mut R, var MerWebSocketSession[WsPhase.connecting]
+) thin -> Effect[MerWebSocketSession[WsPhase.closed], MerError[E], R]
+
+
+def begin_websocket_session(
+    req: MerRequest,
+) raises MerError[NoneType] -> MerWebSocketSession[WsPhase.connecting]:
+    """Construct a linear `MerWebSocketSession[WsPhase.connecting]` from a live WebSocket `MerRequest`."""
+    guard req.is_websocket() else:
+        raise MerError[NoneType].config(
+            String("begin_websocket_session called on non-WebSocket request")
+        )
+    guard case .some(conn) = req.connection() else:
+        raise MerError[NoneType].config(
+            String("begin_websocket_session called on dummy/disconnected request")
+        )
+    return MerWebSocketSession[WsPhase.connecting].begin(conn)
+
+
+def is_websocket_upgrade(req: MerRequest) -> Bool:
+    """Return True iff `req` is an ASGI WebSocket upgrade request."""
+    return req.is_websocket()
+
+
+def retire_ws_session[
+    E: Movable & Deinitable,
+    R: HasMemory & Deinitable,
+](
+    var eff: Effect[MerWebSocketSession[WsPhase.closed], MerError[E], R],
+    construction: EffectConstruction[MerError[E], R],
+) -> Effect[NoneType, MerError[E], R]:
+    """Retire a terminal `Effect[MerWebSocketSession[WsPhase.closed], ...]` into `Effect[NoneType, ...]`."""
+    return eff^.map_with_storage[
+        NoneType, NoneType, _retire_closed_ws_session
+    ](construction, NoneType())
 
 
 def mer_deny_websocket[
     E: Movable & Deinitable,
     R: HasAsgiRequest & Deinitable,
 ](
+    var session: MerWebSocketSession[WsPhase.connecting],
     construction: EffectConstruction[MerError[E], R],
-    code: UInt16 = UInt16(1008),
-    reason: StaticString = "",
+    code: UInt16 = UInt16(1000),
+    reason: StaticString = StaticString(""),
 ) -> Effect[NoneType, MerError[E], R]:
-    """Deny an incoming WebSocket upgrade delegating directly to `asgi.asgi_deny_ws`.
-    """
-    return asgi_deny_ws[MerError[E], R, _ws_on_memory[E]](
-        construction, _ws_on_asgi[E], code, reason
-    )
-
-
-def mer_echo_websocket[
-    E: Movable & Deinitable,
-    R: HasAsgiRequest & Deinitable,
-    MaxHeaders: Int = 1,
-](
-    construction: EffectConstruction[MerError[E], R],
-    subprotocol: StaticString = "",
-    headers: HeaderBuf[MaxHeaders] = HeaderBuf[MaxHeaders](),
-) -> Effect[NoneType, MerError[E], R]:
-    """Zero-copy WebSocket echo loop delegating directly to fused `asgi.asgi_echo_ws`.
-    """
-    return asgi_echo_ws[MerError[E], R, _ws_on_memory[E], MaxHeaders](
-        construction, _ws_on_asgi[E], subprotocol, headers
-    )
-
-
-def mer_retire_websocket_closed[
-    E: Movable & Deinitable,
-    R: HasAsgiRequest & Deinitable,
-](
-    var eff: Effect[MerWebSocketSession[WS_CLOSED], MerError[E], R],
-    construction: EffectConstruction[MerError[E], R],
-) -> Effect[NoneType, MerError[E], R]:
-    """Retire a terminal `Effect[MerWebSocketSession[WS_CLOSED], ...]` into `Effect[NoneType, ...]`.
-    """
-    return eff^.map_with_storage[NoneType, NoneType, _retire_closed_ws](
-        construction, NoneType()
-    )
+    """Linearly deny a connecting WebSocket session and retire the closed handle."""
+    var closed_eff = session^.deny[E, R](construction, code=code, reason=reason)
+    return retire_ws_session[E, R](closed_eff^, construction)

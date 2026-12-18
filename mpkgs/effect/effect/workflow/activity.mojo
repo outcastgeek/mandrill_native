@@ -81,7 +81,7 @@ def _record[
     R: HasMemory & HasWorkflowEngine,
     on_memory: def(MemoryError) thin -> R.Engine.Error,
 ](
-    capture: Pointer[UInt8, MutUntrackedOrigin],
+    capture: Pointer[UInt8, MutUnsafeUntrackedOrigin],
     var input: Optional[ErasedLease],
     var admission: Optional[ErasedLease],
     mut env: R,

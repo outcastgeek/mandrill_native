@@ -9,7 +9,8 @@ tokens into logs).
 """
 
 from effect.core.capture import UnsafeAuditedCapture
-from ..security.policy import _opt_str_copy, _opt_str_eq
+from ..http import MerRequest, MerResponse
+from ..identity_types import _opt_str_copy, _opt_str_eq
 from .flash import MerFlashQueue
 
 
@@ -330,3 +331,17 @@ struct MerSession(Copyable, Equatable, Movable, UnsafeAuditedCapture, Writable):
 
     def write_repr_to(self, mut writer: Some[Writer]):
         self.write_to(writer)
+
+
+trait MerSessionFactory:
+    """Zero-vtable Pyramid `ISessionFactory` contract registered via `set_session_factory`."""
+
+    @staticmethod
+    def load_session(req: MerRequest) -> MerSession:
+        ...
+
+    @staticmethod
+    def save_session(
+        req: MerRequest, session: MerSession, mut resp: MerResponse
+    ):
+        ...

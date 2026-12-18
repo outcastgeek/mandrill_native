@@ -2,16 +2,20 @@
 
 Mirrors `pyramid.authorization.ACLHelper` 1-for-1:
 - `permits(acl_lineage_child_to_root, principals, permission)` walks ACLs strictly from
-  child (`index 0`) up to root (`index len - 1`); the first matching ACE
-  (`ace.principal in principals` AND `ace.matches_permission(permission)`) immediately
-  decides `Allowed` (`ACL_ALLOW`) or `Denied` (`ACL_DENY`). Exhausting the lineage without
-  a match fails closed (`Denied("ACLDenied: no matching ACE")`).
+  child (`index 0`) up to root (`index len - 1`); the first matching ACE immediately decides
+  `Allowed` or `Denied`. Exhausting the lineage fails closed.
 - `principals_allowed_by_permission(acl_lineage_child_to_root, permission)` walks from
   root down to child, accumulating allowed principals, revoking denied principals, and
   clearing inherited allows whenever `(Deny, Everyone, ...)` matches `permission`.
 """
 
 from effect.core.capture import UnsafeAuditedCapture
+from ..identity_types import (
+    MerPermissionResult,
+    _str_list_append_unique,
+    _str_list_contains,
+    mer_acl_permits,
+)
 from ..traversal import (
     ACL_ALLOW,
     ACL_DENY,
@@ -25,11 +29,6 @@ from ..traversal import (
     MerAclAce,
     MerResourceRecord,
     MerStaticAclAce,
-)
-from .policy import (
-    MerPermissionResult,
-    _str_list_append_unique,
-    _str_list_contains,
 )
 
 
@@ -58,51 +57,9 @@ struct ACLHelper(Copyable, ImplicitlyCopyable, Movable, UnsafeAuditedCapture):
         principals: List[String],
         permission: String,
     ) -> MerPermissionResult:
-        """Evaluate Pyramid child-to-root ACL lineage authorization for `principals` and `permission`.
-
-        Returns `MerPermissionResult.Allowed(...)` immediately on the first matching `ACL_ALLOW`
-        ACE, `MerPermissionResult.Denied(...)` immediately on the first matching `ACL_DENY` ACE,
-        and default-deny `MerPermissionResult.Denied("ACLDenied: no matching ACE")` if no ACE
-        matches across the entire lineage.
-        """
-        var flat_ace_index = 0
-        var lineage_len = len(acl_lineage_child_to_root)
-
-        for level in range(lineage_len):
-            ref acl = acl_lineage_child_to_root[level]
-            var ace_count = len(acl)
-            for j in range(ace_count):
-                ref ace = acl[j]
-                if _str_list_contains(
-                    principals, ace.principal
-                ) and ace.matches_permission(permission):
-                    if ace.action == ACL_ALLOW:
-                        return MerPermissionResult.Allowed(
-                            String("ACLAllowed: permission '")
-                            + permission
-                            + String("' matched principal '")
-                            + ace.principal
-                            + String("' at level ")
-                            + String(level)
-                            + String(", ace ")
-                            + String(j),
-                            matched_ace_index=flat_ace_index,
-                        )
-                    return MerPermissionResult.Denied(
-                        String("ACLDenied: permission '")
-                        + permission
-                        + String("' denied for principal '")
-                        + ace.principal
-                        + String("' at level ")
-                        + String(level)
-                        + String(", ace ")
-                        + String(j),
-                        matched_ace_index=flat_ace_index,
-                    )
-                flat_ace_index += 1
-
-        return MerPermissionResult.Denied(
-            String("ACLDenied: no matching ACE"), matched_ace_index=-1
+        """Evaluate Pyramid child-to-root ACL lineage authorization for `principals` and `permission`."""
+        return mer_acl_permits(
+            acl_lineage_child_to_root, principals, permission
         )
 
     @staticmethod
@@ -163,8 +120,17 @@ struct ACLHelper(Copyable, ImplicitlyCopyable, Movable, UnsafeAuditedCapture):
         record: MerResourceRecord,
         permission: String,
     ) -> List[String]:
-        """Compute principals allowed `permission` directly from a `MerResourceRecord`.
-        """
+        """Compute principals allowed `permission` directly from a `MerResourceRecord`."""
         return Self.principals_allowed_by_permission(
             record.acl_lineage_child_to_root(), permission
         )
+
+
+def principals_allowed_by_permission(
+    acl_lineage_child_to_root: List[List[MerAclAce]],
+    permission: String,
+) -> List[String]:
+    """Top-level Pyramid `principals_allowed_by_permission` helper."""
+    return ACLHelper.principals_allowed_by_permission(
+        acl_lineage_child_to_root, permission
+    )

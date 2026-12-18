@@ -1,24 +1,25 @@
-"""Pyramid-compatible CSRF token and HTTPS `Origin`/`Referer` verification for `@mpkgs/mer`
-(`mer.security.csrf`).
+"""Pyramid-compatible CSRF token, `ProtectedRequestGrant` antiforgery integration, and
+HTTPS `Origin`/`Referer` verification for `@mpkgs/mer` (`mer.security.csrf`).
 
 Implements:
 - `DefaultCsrfOptions`: explicit header name, form parameter name, origin-check policy,
   trusted origins, and enforcement toggle (zero hidden bypasses).
 - `CsrfCheckOutcome`: truthy/falsy check outcome carrying a structured reason.
 - `constant_time_eq` / `constant_time_str_eq`: non-short-circuiting constant-time comparison.
-- `verify_csrf_token`: header-first (`opts.header_name`) then form-field (`form_token`)
-  constant-time CSRF token validation (never accepts URL query parameters).
+- `verify_csrf_token`: honors unforgeable `identity_rs` `ProtectedRequestGrant`
+  (`req.antiforgery_verified()`) first, then falls back to header-first (`opts.header_name`)
+  then form-field (`form_token`) constant-time validation (never accepts URL query params).
 - `check_csrf_origin`: strict Pyramid 2.2 HTTPS `Origin` / `Referer` validation rejecting
   insecure downgrades, untrusted `null` origins, malformed URLs, and foreign domains.
-- `verify_csrf_or_raise`: enforces origin + token checks and raises `MerError[E].csrf_rejected(...)`.
+- `verify_csrf_or_raise`: enforces origin + token / `ProtectedRequestGrant` checks and raises
+  `MerError[E].csrf_rejected(...)`.
 """
 
 from std.collections.string import StringSpan
-from effect import HasMemory
 from effect.core.capture import UnsafeAuditedCapture
 from effect_server_web import ascii_lower_eq, ascii_lower_eq_spans
 from ..http import MerError, MerRequest
-from .policy import _str_list_eq
+from ..identity_types import _str_list_eq
 
 
 # Authoritative Pyramid CSRF header & form field identifiers (`pyramid/csrf.py`).
@@ -204,9 +205,7 @@ struct CsrfCheckOutcome(
 # ---------------------------------------------------------------------------
 
 
-def _request_header_runtime[
-    R: HasMemory & Deinitable
-](req: MerRequest[R], name: String) -> Optional[String]:
+def _request_header_runtime(req: MerRequest, name: String) -> Optional[String]:
     """Case-insensitive ASCII header lookup for a runtime `String` header name on live or dummy requests.
     """
     if name.byte_length() == 0:
@@ -288,7 +287,6 @@ def _strip_default_port(
     for i in range(plen):
         if netloc[colon_idx + 1 + i] != p[i]:
             return (0, n)
-    # Reject bare IPv6 literal without brackets that happens to end in `:443`.
     var has_other_colon = False
     var has_close_bracket = False
     for i in range(colon_idx):
@@ -348,11 +346,7 @@ def _normalize_https_netloc(netloc: String) -> String:
 def _is_same_trusted_domain(
     origin_netloc: String, trusted_entry: String
 ) -> Bool:
-    """Match an HTTPS `origin_netloc` against a trusted host or `https://host[:port]` entry.
-
-    Supports Pyramid's `is_same_domain` leading-dot subdomain wildcard (`.example.com`)
-    and normalizes default HTTPS port `:443`, while rejecting insecure `http://` entries.
-    """
+    """Match an HTTPS `origin_netloc` against a trusted host or `https://host[:port]` entry."""
     var raw = trusted_entry.as_bytes()
     var s, e = _trim_ascii_ws(raw)
     if s >= e:
@@ -378,7 +372,6 @@ def _is_same_trusted_domain(
     if ascii_lower_eq_spans(ob, tb):
         return True
 
-    # Pyramid `is_same_domain`: leading `.example.com` matches `sub.example.com` and `example.com`.
     if tb[0] == UInt8(ord(".")) and len(tb) > 1:
         if ascii_lower_eq_spans(ob, tb[1 : len(tb)]):
             return True
@@ -395,16 +388,10 @@ def _is_same_trusted_domain(
 # ---------------------------------------------------------------------------
 
 
-def check_csrf_origin[
-    R: HasMemory & Deinitable
-](req: MerRequest[R], opts: DefaultCsrfOptions) -> CsrfCheckOutcome:
-    """Verify request `Origin` (falling back to `Referer`) on HTTPS requests per Pyramid 2.2.
-
-    - Passes immediately when `opts.check_origin` is `False` or `req.scheme()` is not `https`.
-    - Rejects missing `Origin`/`Referer` unless `opts.allow_no_origin` is `True`.
-    - Rejects `Origin: null` unless `"null"` is explicitly listed in `opts.trusted_origins`.
-    - Rejects insecure (non-`https`) origins/referrers and untrusted hosts.
-    """
+def check_csrf_origin(
+    req: MerRequest, opts: DefaultCsrfOptions
+) -> CsrfCheckOutcome:
+    """Verify request `Origin` (falling back to `Referer`) on HTTPS requests per Pyramid 2.2."""
     if not opts.check_origin:
         return CsrfCheckOutcome.passed(String("origin check disabled"))
 
@@ -487,22 +474,22 @@ def check_csrf_origin[
     )
 
 
-def verify_csrf_token[
-    R: HasMemory & Deinitable
-](
-    req: MerRequest[R],
+def verify_csrf_token(
+    req: MerRequest,
     expected_token: String,
     opts: DefaultCsrfOptions,
     form_token: Optional[String] = None,
 ) -> CsrfCheckOutcome:
-    """Verify the supplied CSRF token against `expected_token` in constant time.
-
-    Checks `opts.header_name` first (matching Pyramid's header-before-body order), then
-    falls back to `form_token` when the header is absent or empty. Never reads URL query
-    parameters.
+    """Verify CSRF protection: honors unforgeable `identity_rs` `ProtectedRequestGrant`
+    (`req.antiforgery_verified()`) first, then constant-time header/form validation.
     """
     if not opts.require_csrf:
         return CsrfCheckOutcome.passed(String("CSRF token check disabled"))
+
+    if req.antiforgery_verified():
+        return CsrfCheckOutcome.passed(
+            String("ProtectedRequestGrant verified by identity_rs")
+        )
 
     if expected_token.byte_length() == 0:
         return CsrfCheckOutcome.failed(
@@ -534,15 +521,14 @@ def verify_csrf_token[
 
 def verify_csrf_or_raise[
     E: Movable & Deinitable,
-    R: HasMemory & Deinitable,
 ](
-    req: MerRequest[R],
+    req: MerRequest,
     expected_token: String,
     opts: DefaultCsrfOptions,
     form_token: Optional[String] = None,
 ) raises MerError[E]:
-    """Enforce both `check_csrf_origin` and `verify_csrf_token`, raising
-    `MerError[E].csrf_rejected(...)` on untrusted origin or token mismatch.
+    """Enforce both `check_csrf_origin` and `verify_csrf_token` (including
+    `ProtectedRequestGrant`), raising `MerError[E].csrf_rejected(...)` on failure.
     """
     if opts.check_origin:
         var origin_res = check_csrf_origin(req, opts)

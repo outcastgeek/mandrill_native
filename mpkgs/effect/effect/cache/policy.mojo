@@ -66,10 +66,10 @@ struct _PolicyCapture[K: Movable & Deinitable, E: Movable & Deinitable](
 ):
     var owner: SharedErasedLease
     var equal: def(
-        Pointer[UInt8, MutUntrackedOrigin], Self.K, Self.K
+        Pointer[UInt8, MutUnsafeUntrackedOrigin], Self.K, Self.K
     ) thin -> Bool
     var cache_failure: def(
-        Pointer[UInt8, MutUntrackedOrigin], Self.E
+        Pointer[UInt8, MutUnsafeUntrackedOrigin], Self.E
     ) thin -> Bool
 
 
@@ -137,14 +137,14 @@ struct CachePolicy[K: Movable & Deinitable, E: Movable & Deinitable](
     def _equal[
         C: Movable & Deinitable, callback: def(C, Self.K, Self.K) thin -> Bool
     ](
-        capture: Pointer[UInt8, MutUntrackedOrigin], left: Self.K, right: Self.K
+        capture: Pointer[UInt8, MutUnsafeUntrackedOrigin], left: Self.K, right: Self.K
     ) -> Bool:
         return callback(capture.unsafe_bitcast[C]()[], left, right)
 
     @staticmethod
     def _cache_failure[
         C: Movable & Deinitable, callback: def(C, Self.E) thin -> Bool
-    ](capture: Pointer[UInt8, MutUntrackedOrigin], error: Self.E) -> Bool:
+    ](capture: Pointer[UInt8, MutUnsafeUntrackedOrigin], error: Self.E) -> Bool:
         return callback(capture.unsafe_bitcast[C]()[], error)
 
     def equal(self, left: Self.K, right: Self.K) -> Bool:
@@ -187,7 +187,7 @@ struct CachePolicy[K: Movable & Deinitable, E: Movable & Deinitable](
 struct _OutcomeTtl[A: Movable & Deinitable, E: Movable & Deinitable](Movable):
     var owner: SharedErasedLease
     var invoke: def(
-        Pointer[UInt8, MutUntrackedOrigin],
+        Pointer[UInt8, MutUnsafeUntrackedOrigin],
         Outcome[Self.A, FailureReason[Self.E]],
     ) thin -> Outcome[Optional[Duration], Defect]
 
@@ -280,7 +280,7 @@ struct CacheTtl[A: Movable & Deinitable, E: Movable & Deinitable](
             C, Outcome[Self.A, FailureReason[Self.E]]
         ) thin -> Outcome[Optional[Duration], Defect],
     ](
-        capture: Pointer[UInt8, MutUntrackedOrigin],
+        capture: Pointer[UInt8, MutUnsafeUntrackedOrigin],
         result: Outcome[Self.A, FailureReason[Self.E]],
     ) -> Outcome[Optional[Duration], Defect]:
         return callback(capture.unsafe_bitcast[C]()[], result)
@@ -338,7 +338,7 @@ struct CacheTtl[A: Movable & Deinitable, E: Movable & Deinitable](
 @fieldwise_init
 struct _AdmissionFactory[E: Movable & Deinitable](Movable):
     var owner: SharedErasedLease
-    var invoke: def(Pointer[UInt8, MutUntrackedOrigin]) thin -> Self.E
+    var invoke: def(Pointer[UInt8, MutUnsafeUntrackedOrigin]) thin -> Self.E
 
 
 @fieldwise_init
@@ -413,7 +413,7 @@ struct CacheAdmission[E: Movable & Deinitable](Movable, UnsafeAuditedCapture):
     @staticmethod
     def _invoke[
         C: Movable & Deinitable, callback: def(C) thin -> Self.E
-    ](capture: Pointer[UInt8, MutUntrackedOrigin]) -> Self.E:
+    ](capture: Pointer[UInt8, MutUnsafeUntrackedOrigin]) -> Self.E:
         return callback(capture.unsafe_bitcast[C]()[])
 
     def maximum(self) -> Optional[UInt]:

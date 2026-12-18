@@ -13,22 +13,22 @@ from .errors import WebError
 
 def rodata_str_span(
     addr: c_size_t, length: Int
-) -> StringSpan[ImmUntrackedOrigin]:
+) -> StringSpan[ImmUnsafeUntrackedOrigin]:
     """Construct a safe zero-copy `StringSpan` over compiled `.rodata` UTF-8 bytes.
     """
     if addr == c_size_t(0) or length <= 0:
         var empty_addr = Int(StaticString(" ").as_bytes().unsafe_ptr())
         return StringSpan(
-            unsafe_from_utf8=Span[UInt8, ImmUntrackedOrigin](
-                unsafe_ptr=Pointer[UInt8, ImmUntrackedOrigin](
+            unsafe_from_utf8=Span[UInt8, ImmUnsafeUntrackedOrigin](
+                unsafe_ptr=Pointer[UInt8, ImmUnsafeUntrackedOrigin](
                     unsafe_from_address=empty_addr
                 ),
                 length=0,
             )
         )
     return StringSpan(
-        unsafe_from_utf8=Span[UInt8, ImmUntrackedOrigin](
-            unsafe_ptr=Pointer[UInt8, ImmUntrackedOrigin](
+        unsafe_from_utf8=Span[UInt8, ImmUnsafeUntrackedOrigin](
+            unsafe_ptr=Pointer[UInt8, ImmUnsafeUntrackedOrigin](
                 unsafe_from_address=Int(addr)
             ),
             length=length,

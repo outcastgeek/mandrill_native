@@ -46,7 +46,7 @@ def _scalars(text: Span[mut=False, UInt8, _], maximum: Int) raises SchemaIssue:
 
 
 def _scan(
-    document: Pointer[_Document, MutUntrackedOrigin],
+    document: Pointer[_Document, MutUnsafeUntrackedOrigin],
     root: Int,
     policy: ParsePolicy,
     configured: Optional[SchemaPolicy],
@@ -66,7 +66,7 @@ def _scan(
 
 
 def _scan_located(
-    document: Pointer[_Document, MutUntrackedOrigin],
+    document: Pointer[_Document, MutUnsafeUntrackedOrigin],
     root: Int,
     policy: ParsePolicy,
     configured: Optional[SchemaPolicy],
@@ -223,7 +223,7 @@ def check_json_policy(
     from .document import locate_json_issue
 
     ref document = value._unsafe_owner.value().value()
-    var pointer = Pointer[_Document, MutUntrackedOrigin](
+    var pointer = Pointer[_Document, MutUnsafeUntrackedOrigin](
         unsafe_from_address=Int(Pointer(to=document))
     )
     var failure_index = value._index
@@ -250,7 +250,7 @@ def check_json_limits(value: JsonValue, policy: ParsePolicy) raises SchemaIssue:
     ref document = value._unsafe_owner.value().value()
     # The borrowed JsonValue keeps this immutable document alive for the
     # complete synchronous scan; no pointer is retained by the traversal.
-    var pointer = Pointer[_Document, MutUntrackedOrigin](
+    var pointer = Pointer[_Document, MutUnsafeUntrackedOrigin](
         unsafe_from_address=Int(Pointer(to=document)),
     )
     _scan(pointer, value._index, policy, None)

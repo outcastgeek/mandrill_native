@@ -1,3 +1,4 @@
+# expected-error: ServerLimits: ws= must not be passed because Cfg registers no WebSocket views
 """Negative proof #28: Passing `ws=WsLimits(...)` when no WebSocket views are registered MUST fail to compile."""
 
 from mer import Configurator, GET, MB, ServerLimits, WsLimits

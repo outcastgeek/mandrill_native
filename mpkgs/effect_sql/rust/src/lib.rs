@@ -19,31 +19,40 @@ pub mod ops;
 pub mod runner;
 
 use crate::abi::{
-    SqlBatchStatement, SqlCapacities, SqlConnectOptions, SqlDemand, SqlDirtyMigrationInfo,
-    SqlDriverCancelFn, SqlDriverDestroyFn, SqlDriverInstallWakerFn, SqlDriverPollFn,
-    SqlMemoryReport, SqlMigrationEntry, SqlOpOutcome, SqlParam, SqlSegmentBudget, SqlStatus,
-    SqlSyncStats,
+    SQL_TX_IMMEDIATE, SqlBatchStatement, SqlCapacities, SqlConnectOptions, SqlDemand,
+    SqlDirtyMigrationInfo, SqlDriverCancelFn, SqlDriverDestroyFn, SqlDriverInstallWakerFn,
+    SqlDriverPollFn, SqlMemoryReport, SqlMigrationEntry, SqlObserverCallbacks, SqlOpOutcome,
+    SqlParam, SqlSegmentBudget, SqlStatus, SqlSyncStats, SqlVerificationQueryEntry,
+    SqlVerificationSummary, parse_tx_mode,
 };
-use crate::client::{SqlBridgeClient, SqlBridgeInner, SqlEffectEnv};
+use crate::client::{
+    CallbackSqlObserver, SqlBridgeClient, SqlBridgeInner, SqlEffectEnv, count_none, count_u64,
+};
 use crate::demand::compute_sql_demand;
-use crate::memory::{REGION_SQL_META, REGION_SQL_ROW_LANES, REGION_SQL_ROWS, REGION_SQL_SESSIONS};
+use crate::memory::{
+    REGION_SQL_BATCHES, REGION_SQL_META, REGION_SQL_ROW_LANES, REGION_SQL_ROWS, REGION_SQL_SESSIONS,
+};
 use crate::migrator::{
-    SqlMigratorHandle, migrator_down_effect, migrator_inspect_dirty_effect,
-    migrator_recover_effect, migrator_up_effect,
+    SqlDirtyMigrationHandle, SqlDownPlanHandle, SqlMigratorHandle, SqlRecoverySessionHandle,
+    SqlVersionList, begin_recovery_session, build_migration_catalog, migrator_down_effect,
+    migrator_down_with_plan_effect, migrator_initialize_effect, migrator_inspect_dirty_effect,
+    migrator_plan_down_effect, migrator_plan_up_effect, migrator_recover_effect,
+    migrator_up_effect, parse_verification_queries, verifier_catalog_effect,
 };
 use crate::ops::{
-    SqlAsyncOp, SqlCursorHandle, SqlRowSet, SqlSessionHandle, batch_effect,
-    cursor_close_from_raw_effect, cursor_next_from_raw_effect, cursor_open_effect,
-    drop_cursor_handle, drop_row_set, drop_session_handle, execute_effect, query_rows_effect,
-    row_column_count, row_column_index, row_column_name, row_get_blob, row_get_f64, row_get_i64,
-    row_get_text, row_is_null, savepoint_begin_effect, scalar_i64_effect, session_close_effect,
-    session_open_effect, stage_batch_statements, tx_begin_effect, tx_commit_effect,
-    tx_rollback_effect,
+    SqlAsyncOp, SqlBatchResultSet, SqlCursorHandle, SqlRowSet, SqlSessionHandle, batch_effect,
+    batch_with_results_effect, cursor_close_from_raw_effect, cursor_next_from_raw_effect,
+    cursor_open_effect, drop_batch_result_set, drop_cursor_handle, drop_row_set,
+    drop_session_handle, execute_effect, first_row_effect, query_rows_effect, row_column_count,
+    row_column_index, row_column_name, row_get_blob, row_get_f64, row_get_i64, row_get_text,
+    row_is_null, savepoint_begin_effect, scalar_f64_effect, scalar_i64_effect,
+    session_close_effect, session_open_effect, stage_batch_statements, tx_begin_with_mode_effect,
+    tx_commit_effect, tx_rollback_effect,
 };
 use crate::runner::run_mojo_effect_blocking;
 use core::ffi::c_void;
-use effect::{Effect, effect_map};
-use effect_sql::SqlError;
+use effect::{Effect, effect_map, effect_try_future};
+use effect_sql::{SqlError, SqlOperation};
 use effect_sql::kernel::NativeSession;
 use mojo_effect_bridge::abi::{MojoAllocatorVTable, MojoSlice, MojoWakeFn};
 use mojo_effect_bridge::allocator::{
@@ -55,25 +64,8 @@ use std::sync::Arc;
 
 pub use mojo_effect_bridge;
 
-/// Marker wrapper retaining `mojo_effect_bridge` C-ABI symbols inside standalone staticlibs.
-struct BridgeSymbolKeep(
-    #[expect(
-        dead_code,
-        reason = "retains mojo_effect_bridge C symbols in staticlib"
-    )]
-    *const (),
-);
-// SAFETY: Function pointers are immutable process-lifetime code addresses.
-unsafe impl Sync for BridgeSymbolKeep {}
-
-/// Retain `mojo_effect_bridge` C-ABI symbols when built as a standalone `staticlib`.
-#[used]
-static KEEP_SHARED_BRIDGE_SYMBOLS: [BridgeSymbolKeep; 4] = [
-    BridgeSymbolKeep(mojo_effect_bridge::mojo_bridge_tokio_create as *const ()),
-    BridgeSymbolKeep(mojo_effect_bridge::mojo_bridge_tokio_shared_handle as *const ()),
-    BridgeSymbolKeep(mojo_effect_bridge::mojo_bridge_shared_tokio_destroy as *const ()),
-    BridgeSymbolKeep(mojo_effect_bridge::mojo_bridge_tokio_destroy as *const ()),
-];
+#[cfg(feature = "sync")]
+use zstd as _;
 
 /// Write `status` into an optional C-ABI `out_status` out-parameter when non-null.
 const fn write_status_out(out_status: *mut i32, status: SqlStatus) {
@@ -143,6 +135,51 @@ fn spawn_regional_effect(
             core::ptr::null_mut()
         }
     }
+}
+
+/// Regional dropper for `SqlVersionList` stored inside `REGION_SQL_META`.
+///
+/// # Safety
+/// `ptr` must be null or a unique regional pointer returned by `into_regional::<SqlVersionList>`.
+unsafe fn drop_version_list(ptr: *mut c_void) {
+    // SAFETY: caller transfers sole ownership of the regional `SqlVersionList`.
+    drop(unsafe { regional_from_raw::<SqlVersionList>(ptr) });
+}
+
+/// Regional dropper for `SqlDownPlanHandle` stored inside `REGION_SQL_META`.
+///
+/// # Safety
+/// `ptr` must be null or a unique regional pointer returned by `into_regional::<SqlDownPlanHandle>`.
+unsafe fn drop_down_plan(ptr: *mut c_void) {
+    // SAFETY: caller transfers sole ownership of the regional `SqlDownPlanHandle`.
+    drop(unsafe { regional_from_raw::<SqlDownPlanHandle>(ptr) });
+}
+
+/// Regional dropper for `SqlDirtyMigrationHandle` stored inside `REGION_SQL_META`.
+///
+/// # Safety
+/// `ptr` must be null or a unique regional pointer returned by `into_regional::<SqlDirtyMigrationHandle>`.
+unsafe fn drop_dirty_handle(ptr: *mut c_void) {
+    // SAFETY: caller transfers sole ownership of the regional `SqlDirtyMigrationHandle`.
+    drop(unsafe { regional_from_raw::<SqlDirtyMigrationHandle>(ptr) });
+}
+
+/// Regional dropper for `SqlRecoverySessionHandle` stored inside `REGION_SQL_META`.
+///
+/// # Safety
+/// `ptr` must be null or a unique regional pointer returned by `into_regional::<SqlRecoverySessionHandle>`.
+unsafe fn drop_recovery_session(ptr: *mut c_void) {
+    // SAFETY: caller transfers sole ownership of the regional `SqlRecoverySessionHandle`.
+    drop(unsafe { regional_from_raw::<SqlRecoverySessionHandle>(ptr) });
+}
+
+/// Regional dropper for `SqlVerificationSummary` stored inside `REGION_SQL_META`.
+///
+/// # Safety
+/// `ptr` must be null or a unique regional pointer returned by `into_regional::<SqlVerificationSummary>`.
+unsafe fn drop_verify_summary(ptr: *mut c_void) {
+    // SAFETY: caller transfers sole ownership of the regional `SqlVerificationSummary`.
+    let _ = unsafe { regional_from_raw::<SqlVerificationSummary>(ptr) };
 }
 
 // ---------------------------------------------------------------------------
@@ -358,6 +395,47 @@ pub unsafe extern "C" fn effect_sql_client_is_sync_replica(client: *const SqlBri
     .unwrap_or(0)
 }
 
+/// Register a redacted SQL telemetry observer once on `client` (receives only `SqlOperation`,
+/// duration, status flags, and optional row/affected counts — NEVER SQL text or parameters).
+///
+/// # Safety
+/// `client` and `callbacks` must be valid non-null pointers; `callbacks` function pointers and
+/// `ctx` must remain thread-safe until `drop_ctx` is invoked on client teardown.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn effect_sql_set_observer(
+    client: *const SqlBridgeClient,
+    callbacks: *const SqlObserverCallbacks,
+) -> i32 {
+    catch_ffi(|| {
+        if callbacks.is_null() {
+            return Ok(SqlStatus::Invalid.as_i32());
+        }
+        // SAFETY: caller guarantees `client` is null or a live regional `SqlBridgeClient`.
+        let Some(client_ref) = (unsafe { regional_as_ref::<SqlBridgeClient>(client.cast()) })
+        else {
+            return Ok(SqlStatus::Invalid.as_i32());
+        };
+        // SAFETY: validated non-null `callbacks`.
+        let cbs = unsafe { *callbacks };
+        if cbs.on_completed.is_none() {
+            return Ok(SqlStatus::Invalid.as_i32());
+        }
+        if client_ref.inner().effect_env.has_observer() {
+            return Ok(SqlStatus::Consumed.as_i32());
+        }
+        let observer = Arc::new(CallbackSqlObserver::new(cbs));
+        let observer_dyn: Arc<dyn effect_sql::SqlObservation> = observer.clone();
+        match client_ref.inner().effect_env.set_observer(observer_dyn) {
+            Ok(()) => Ok(SqlStatus::Ok.as_i32()),
+            Err(st) => {
+                observer.disarm();
+                Ok(st.as_i32())
+            }
+        }
+    })
+    .unwrap_or_else(|| SqlStatus::Defect.as_i32())
+}
+
 // ---------------------------------------------------------------------------
 // 3. Outer 0%-CPU Mojo Effect Runner over `SharedTokioHandle`
 // ---------------------------------------------------------------------------
@@ -504,7 +582,11 @@ pub unsafe extern "C" fn effect_sql_execute_start(
         // SAFETY: optional live regional session handle.
         let sess = unsafe { optional_session(session_opt) };
         let program = effect_map! {
-            program: execute_effect(&inner, sess, prepared),
+            program: inner.maybe_observe(
+                SqlOperation::Execute,
+                execute_effect(&inner, sess, prepared),
+                count_u64,
+            ),
             map: |affected| {
                 let mut out = SqlOpOutcome::ok();
                 out.u64_val = affected;
@@ -568,7 +650,11 @@ pub unsafe extern "C" fn effect_sql_scalar_i64_start(
         // SAFETY: optional live regional session handle.
         let sess = unsafe { optional_session(session_opt) };
         let program = effect_map! {
-            program: scalar_i64_effect(&inner, sess, prepared),
+            program: inner.maybe_observe(
+                SqlOperation::Scalar,
+                scalar_i64_effect(&inner, sess, prepared),
+                count_none,
+            ),
             map: |val| {
                 let mut out = SqlOpOutcome::ok();
                 out.i64_val = val;
@@ -580,6 +666,153 @@ pub unsafe extern "C" fn effect_sql_scalar_i64_start(
             mojo_wake_ctx,
             mojo_wake_fn,
             None,
+            out_status,
+            program,
+        ))
+    })
+    .unwrap_or_else(|| {
+        write_status_out(out_status, SqlStatus::Defect);
+        core::ptr::null_mut()
+    })
+}
+
+/// Start non-blocking `scalar_f64` on `client` (or active `session_opt`).
+///
+/// # Safety
+/// `client` and `sql` must be valid non-null pointers; `params` valid for `param_count` entries.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn effect_sql_scalar_f64_start(
+    client: *const SqlBridgeClient,
+    session_opt: *const SqlSessionHandle,
+    sql: *const MojoSlice,
+    params: *const SqlParam,
+    param_count: usize,
+    mojo_wake_ctx: *mut c_void,
+    mojo_wake_fn: MojoWakeFn,
+    out_status: *mut i32,
+) -> *mut SqlAsyncOp {
+    catch_ffi(|| {
+        // SAFETY: caller guarantees `client` is null or a live regional `SqlBridgeClient`.
+        let Some(client_ref) = (unsafe { regional_as_ref::<SqlBridgeClient>(client.cast()) })
+        else {
+            write_status_out(out_status, SqlStatus::Invalid);
+            return Ok(core::ptr::null_mut());
+        };
+        let inner = Arc::clone(client_ref.inner());
+        // SAFETY: validated caller pointers.
+        let (sql_str, param_slice) = match unsafe { parse_sql_and_params(sql, params, param_count) }
+        {
+            Ok(pair) => pair,
+            Err(st) => {
+                write_status_out(out_status, st);
+                return Ok(core::ptr::null_mut());
+            }
+        };
+        let prepared = match inner.prepare_statement(sql_str, param_slice) {
+            Ok(p) => p,
+            Err(st) => {
+                write_status_out(out_status, st);
+                return Ok(core::ptr::null_mut());
+            }
+        };
+        // SAFETY: optional live regional session handle.
+        let sess = unsafe { optional_session(session_opt) };
+        let program = effect_map! {
+            program: inner.maybe_observe(
+                SqlOperation::Scalar,
+                scalar_f64_effect(&inner, sess, prepared),
+                count_none,
+            ),
+            map: |val| {
+                let mut out = SqlOpOutcome::ok();
+                out.f64_val = val;
+                out
+            },
+        };
+        Ok(spawn_regional_effect(
+            &inner,
+            mojo_wake_ctx,
+            mojo_wake_fn,
+            None,
+            out_status,
+            program,
+        ))
+    })
+    .unwrap_or_else(|| {
+        write_status_out(out_status, SqlStatus::Defect);
+        core::ptr::null_mut()
+    })
+}
+
+/// Start non-blocking `first_row` returning `outcome.bool_val == 1` + 1-row `SqlRowSet` handle
+/// when present, or `outcome.bool_val == 0` + null handle when absent.
+///
+/// # Safety
+/// `client` and `sql` must be valid non-null pointers; `params` valid for `param_count` entries.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn effect_sql_first_row_start(
+    client: *const SqlBridgeClient,
+    session_opt: *const SqlSessionHandle,
+    sql: *const MojoSlice,
+    params: *const SqlParam,
+    param_count: usize,
+    mojo_wake_ctx: *mut c_void,
+    mojo_wake_fn: MojoWakeFn,
+    out_status: *mut i32,
+) -> *mut SqlAsyncOp {
+    catch_ffi(|| {
+        // SAFETY: caller guarantees `client` is null or a live regional `SqlBridgeClient`.
+        let Some(client_ref) = (unsafe { regional_as_ref::<SqlBridgeClient>(client.cast()) })
+        else {
+            write_status_out(out_status, SqlStatus::Invalid);
+            return Ok(core::ptr::null_mut());
+        };
+        let inner = Arc::clone(client_ref.inner());
+        // SAFETY: validated caller pointers.
+        let (sql_str, param_slice) = match unsafe { parse_sql_and_params(sql, params, param_count) }
+        {
+            Ok(pair) => pair,
+            Err(st) => {
+                write_status_out(out_status, st);
+                return Ok(core::ptr::null_mut());
+            }
+        };
+        let prepared = match inner.prepare_statement(sql_str, param_slice) {
+            Ok(p) => p,
+            Err(st) => {
+                write_status_out(out_status, st);
+                return Ok(core::ptr::null_mut());
+            }
+        };
+        // SAFETY: optional live regional session handle.
+        let sess = unsafe { optional_session(session_opt) };
+        let place_inner = Arc::clone(&inner);
+        let program = effect_map! {
+            program: inner.maybe_observe(
+                SqlOperation::First,
+                first_row_effect(&inner, sess, prepared),
+                |opt: &Option<SqlRowSet>| Some(u64::from(opt.is_some())),
+            ),
+            map: move |row_opt| {
+                row_opt.map_or_else(SqlOpOutcome::ok, |row_set| {
+                    match place_inner.into_regional(row_set, REGION_SQL_ROWS) {
+                        Ok(raw) => {
+                            let mut out = SqlOpOutcome::ok();
+                            out.bool_val = 1;
+                            out.u64_val = 1;
+                            out.handle = raw.cast::<c_void>();
+                            out
+                        }
+                        Err(st) => SqlOpOutcome::from_status(st),
+                    }
+                })
+            },
+        };
+        Ok(spawn_regional_effect(
+            &inner,
+            mojo_wake_ctx,
+            mojo_wake_fn,
+            Some(drop_row_set),
             out_status,
             program,
         ))
@@ -633,7 +866,11 @@ pub unsafe extern "C" fn effect_sql_query_rows_start(
         let sess = unsafe { optional_session(session_opt) };
         let place_inner = Arc::clone(&inner);
         let program = effect_map! {
-            program: query_rows_effect(Arc::clone(&inner), sess, prepared),
+            program: inner.maybe_observe(
+                SqlOperation::Query,
+                query_rows_effect(Arc::clone(&inner), sess, prepared),
+                |rows: &SqlRowSet| Some(rows.len() as u64),
+            ),
             map: move |row_set| {
                 let len = row_set.len() as u64;
                 match place_inner.into_regional(row_set, REGION_SQL_ROWS) {
@@ -704,7 +941,11 @@ pub unsafe extern "C" fn effect_sql_batch_start(
             }
         };
         let program = effect_map! {
-            program: batch_effect(Arc::clone(&inner), sess, batch),
+            program: inner.maybe_observe(
+                SqlOperation::Batch,
+                batch_effect(&inner, sess, batch),
+                count_u64,
+            ),
             map: |total| {
                 let mut out = SqlOpOutcome::ok();
                 out.u64_val = total;
@@ -716,6 +957,83 @@ pub unsafe extern "C" fn effect_sql_batch_start(
             mojo_wake_ctx,
             mojo_wake_fn,
             None,
+            out_status,
+            program,
+        ))
+    })
+    .unwrap_or_else(|| {
+        write_status_out(out_status, SqlStatus::Defect);
+        core::ptr::null_mut()
+    })
+}
+
+/// Start non-blocking row-returning `batch_with_results` preserving EVERY statement's affected-row
+/// metadata AND every returned `TursoRow` zero-copy in `REGION_SQL_BATCHES` + `REGION_SQL_ROW_LANES`.
+///
+/// # Safety
+/// `client` must be valid; `stmts` must be readable for `stmt_count` entries when `stmt_count > 0`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn effect_sql_batch_results_start(
+    client: *const SqlBridgeClient,
+    session_opt: *const SqlSessionHandle,
+    stmts: *const SqlBatchStatement,
+    stmt_count: usize,
+    mojo_wake_ctx: *mut c_void,
+    mojo_wake_fn: MojoWakeFn,
+    out_status: *mut i32,
+) -> *mut SqlAsyncOp {
+    catch_ffi(|| {
+        if stmt_count > 0 && stmts.is_null() {
+            write_status_out(out_status, SqlStatus::Invalid);
+            return Ok(core::ptr::null_mut());
+        }
+        // SAFETY: caller guarantees `client` is null or a live regional `SqlBridgeClient`.
+        let Some(client_ref) = (unsafe { regional_as_ref::<SqlBridgeClient>(client.cast()) })
+        else {
+            write_status_out(out_status, SqlStatus::Invalid);
+            return Ok(core::ptr::null_mut());
+        };
+        let inner = Arc::clone(client_ref.inner());
+        let entries = if stmt_count == 0 {
+            &[]
+        } else {
+            // SAFETY: validated non-null `stmts` with `stmt_count` items.
+            unsafe { core::slice::from_raw_parts(stmts, stmt_count) }
+        };
+        // SAFETY: optional live regional session handle.
+        let sess = unsafe { optional_session(session_opt) };
+        let batch = match stage_batch_statements(&inner, sess.is_some(), entries) {
+            Ok(b) => b,
+            Err(st) => {
+                write_status_out(out_status, st);
+                return Ok(core::ptr::null_mut());
+            }
+        };
+        let place_inner = Arc::clone(&inner);
+        let program = effect_map! {
+            program: inner.maybe_observe(
+                SqlOperation::Batch,
+                batch_with_results_effect(Arc::clone(&inner), sess, batch),
+                |res: &SqlBatchResultSet| Some(res.len() as u64),
+            ),
+            map: move |result_set| {
+                let len = result_set.len() as u64;
+                match place_inner.into_regional(result_set, REGION_SQL_BATCHES) {
+                    Ok(raw) => {
+                        let mut out = SqlOpOutcome::ok();
+                        out.u64_val = len;
+                        out.handle = raw.cast::<c_void>();
+                        out
+                    }
+                    Err(st) => SqlOpOutcome::from_status(st),
+                }
+            },
+        };
+        Ok(spawn_regional_effect(
+            &inner,
+            mojo_wake_ctx,
+            mojo_wake_fn,
+            Some(drop_batch_result_set),
             out_status,
             program,
         ))
@@ -997,19 +1315,25 @@ pub unsafe extern "C" fn effect_sql_session_destroy(session: *mut SqlSessionHand
     });
 }
 
-/// Begin an authoritative `BEGIN IMMEDIATE` transaction on `session`.
+/// Begin a typed Turso transaction (`Deferred`, `Immediate`, `Exclusive`, or native MVCC
+/// `Concurrent` / `BEGIN CONCURRENT`) on `session`.
 /// Rejects synchronized replicas with `SqlStatus::ReplicaNotAuthoritative`.
 ///
 /// # Safety
 /// `session` must be a valid non-null pointer.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn effect_sql_tx_begin_start(
+pub unsafe extern "C" fn effect_sql_tx_begin_with_mode_start(
     session: *const SqlSessionHandle,
+    mode_code: u8,
     mojo_wake_ctx: *mut c_void,
     mojo_wake_fn: MojoWakeFn,
     out_status: *mut i32,
 ) -> *mut SqlAsyncOp {
     catch_ffi(|| {
+        let Some(mode) = parse_tx_mode(mode_code) else {
+            write_status_out(out_status, SqlStatus::Invalid);
+            return Ok(core::ptr::null_mut());
+        };
         // SAFETY: caller guarantees `session` is null or a live regional `SqlSessionHandle`.
         let Some(s) = (unsafe { regional_as_ref::<SqlSessionHandle>(session.cast()) }) else {
             write_status_out(out_status, SqlStatus::Invalid);
@@ -1018,7 +1342,11 @@ pub unsafe extern "C" fn effect_sql_tx_begin_start(
         let (sess_clone, inner) = (s.session.clone(), Arc::clone(&s.client));
         let place_inner = Arc::clone(&inner);
         let program = effect_map! {
-            program: tx_begin_effect(sess_clone, Arc::clone(&inner)),
+            program: inner.maybe_observe(
+                SqlOperation::Transaction,
+                tx_begin_with_mode_effect(sess_clone, mode, Arc::clone(&inner)),
+                count_none,
+            ),
             map: move |handle| match place_inner.into_regional(handle, REGION_SQL_SESSIONS) {
                 Ok(raw) => {
                     let mut out = SqlOpOutcome::ok();
@@ -1041,6 +1369,30 @@ pub unsafe extern "C" fn effect_sql_tx_begin_start(
         write_status_out(out_status, SqlStatus::Defect);
         core::ptr::null_mut()
     })
+}
+
+/// Begin a `BEGIN IMMEDIATE` transaction on `session` (convenience wrapper over
+/// `effect_sql_tx_begin_with_mode_start(..., SQL_TX_IMMEDIATE, ...)`).
+///
+/// # Safety
+/// `session` must be a valid non-null pointer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn effect_sql_tx_begin_start(
+    session: *const SqlSessionHandle,
+    mojo_wake_ctx: *mut c_void,
+    mojo_wake_fn: MojoWakeFn,
+    out_status: *mut i32,
+) -> *mut SqlAsyncOp {
+    // SAFETY: delegates directly to `effect_sql_tx_begin_with_mode_start`.
+    unsafe {
+        effect_sql_tx_begin_with_mode_start(
+            session,
+            SQL_TX_IMMEDIATE,
+            mojo_wake_ctx,
+            mojo_wake_fn,
+            out_status,
+        )
+    }
 }
 
 /// Commit a transaction (or release a savepoint). Preserves `CommitOutcomeUnknown` distinctly!
@@ -1488,6 +1840,364 @@ pub unsafe extern "C" fn effect_sql_rows_destroy(rows: *mut SqlRowSet) {
     });
 }
 
+// --- Zero-copy borrowed accessors on `SqlBatchResultSet` (`batch_with_results`) ---
+
+/// Number of items (`QueryResult` or `TursoRow`) retained in `results`.
+///
+/// # Safety
+/// `results` must be null or a valid live pointer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn effect_sql_batch_results_len(results: *const SqlBatchResultSet) -> usize {
+    catch_ffi(|| {
+        // SAFETY: caller guarantees `results` is null or a live regional `SqlBatchResultSet`.
+        Ok(
+            unsafe { regional_as_ref::<SqlBatchResultSet>(results.cast()) }
+                .map_or(0, SqlBatchResultSet::len),
+        )
+    })
+    .unwrap_or(0)
+}
+
+/// Inspect item `item_idx` metadata: statement index, whether it is a row (`1`) or a
+/// `QueryResult` (`0`), and its `rows_affected` + `last_insert_rowid` when `is_row == 0`.
+///
+/// # Safety
+/// `results` and all non-null out pointers must be valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn effect_sql_batch_results_item_info(
+    results: *const SqlBatchResultSet,
+    item_idx: usize,
+    out_statement_idx: *mut usize,
+    out_is_row: *mut u8,
+    out_rows_affected: *mut u64,
+    out_last_insert_rowid: *mut i64,
+) -> i32 {
+    catch_ffi(|| {
+        // SAFETY: caller guarantees `results` is null or a live regional `SqlBatchResultSet`.
+        let Some(set) = (unsafe { regional_as_ref::<SqlBatchResultSet>(results.cast()) }) else {
+            return Ok(SqlStatus::Invalid.as_i32());
+        };
+        let Some(entry) = set.item(item_idx) else {
+            return Ok(SqlStatus::RowAbsent.as_i32());
+        };
+        if !out_statement_idx.is_null() {
+            // SAFETY: caller supplied writable `out_statement_idx`.
+            unsafe { out_statement_idx.write(entry.statement_index) };
+        }
+        match &entry.value {
+            effect_sql::sqlx::Either::Left(qr) => {
+                if !out_is_row.is_null() {
+                    // SAFETY: caller supplied writable `out_is_row`.
+                    unsafe { out_is_row.write(0) };
+                }
+                if !out_rows_affected.is_null() {
+                    // SAFETY: caller supplied writable `out_rows_affected`.
+                    unsafe { out_rows_affected.write(qr.rows_affected()) };
+                }
+                if !out_last_insert_rowid.is_null() {
+                    // SAFETY: caller supplied writable `out_last_insert_rowid`.
+                    unsafe { out_last_insert_rowid.write(qr.last_insert_rowid()) };
+                }
+            }
+            effect_sql::sqlx::Either::Right(_row) => {
+                if !out_is_row.is_null() {
+                    // SAFETY: caller supplied writable `out_is_row`.
+                    unsafe { out_is_row.write(1) };
+                }
+                if !out_rows_affected.is_null() {
+                    // SAFETY: caller supplied writable `out_rows_affected`.
+                    unsafe { out_rows_affected.write(0) };
+                }
+                if !out_last_insert_rowid.is_null() {
+                    // SAFETY: caller supplied writable `out_last_insert_rowid`.
+                    unsafe { out_last_insert_rowid.write(0) };
+                }
+            }
+        }
+        Ok(SqlStatus::Ok.as_i32())
+    })
+    .unwrap_or_else(|| SqlStatus::Defect.as_i32())
+}
+
+/// Number of columns on row item `item_idx` in `SqlBatchResultSet` (`0` if absent or non-row).
+///
+/// # Safety
+/// `results` must be null or a valid live pointer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn effect_sql_batch_results_row_column_count(
+    results: *const SqlBatchResultSet,
+    item_idx: usize,
+) -> usize {
+    catch_ffi(|| {
+        // SAFETY: caller guarantees `results` is null or a live regional `SqlBatchResultSet`.
+        let Some(set) = (unsafe { regional_as_ref::<SqlBatchResultSet>(results.cast()) }) else {
+            return Ok(0);
+        };
+        Ok(set.row(item_idx).map_or(0, row_column_count))
+    })
+    .unwrap_or(0)
+}
+
+/// Borrow zero-copy UTF-8 column name from row item `item_idx` in `SqlBatchResultSet`.
+///
+/// # Safety
+/// `results` and `out_slice` must be valid non-null pointers.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn effect_sql_batch_results_row_column_name(
+    results: *const SqlBatchResultSet,
+    item_idx: usize,
+    col_idx: usize,
+    out_slice: *mut MojoSlice,
+) -> i32 {
+    catch_ffi(|| {
+        if out_slice.is_null() {
+            return Ok(SqlStatus::Invalid.as_i32());
+        }
+        // SAFETY: caller guarantees `results` is null or a live regional `SqlBatchResultSet`.
+        let Some(set) = (unsafe { regional_as_ref::<SqlBatchResultSet>(results.cast()) }) else {
+            return Ok(SqlStatus::Invalid.as_i32());
+        };
+        let Some(row) = set.row(item_idx) else {
+            return Ok(SqlStatus::RowAbsent.as_i32());
+        };
+        match row_column_name(row, col_idx) {
+            Ok(slice) => {
+                // SAFETY: caller supplied writable `out_slice`.
+                unsafe { out_slice.write(slice) };
+                Ok(SqlStatus::Ok.as_i32())
+            }
+            Err(st) => Ok(st.as_i32()),
+        }
+    })
+    .unwrap_or_else(|| SqlStatus::Defect.as_i32())
+}
+
+/// Look up column ordinal by UTF-8 name on row item `item_idx` in `SqlBatchResultSet`.
+///
+/// # Safety
+/// `results`, `name`, and `out_col_idx` must be valid non-null pointers.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn effect_sql_batch_results_row_column_index(
+    results: *const SqlBatchResultSet,
+    item_idx: usize,
+    name: *const MojoSlice,
+    out_col_idx: *mut usize,
+) -> i32 {
+    catch_ffi(|| {
+        if name.is_null() || out_col_idx.is_null() {
+            return Ok(SqlStatus::Invalid.as_i32());
+        }
+        // SAFETY: caller guarantees `results` is null or a live regional `SqlBatchResultSet`.
+        let Some(set) = (unsafe { regional_as_ref::<SqlBatchResultSet>(results.cast()) }) else {
+            return Ok(SqlStatus::Invalid.as_i32());
+        };
+        // SAFETY: validated non-null `name`.
+        let name_slice = unsafe { *name };
+        let Some(row) = set.row(item_idx) else {
+            return Ok(SqlStatus::RowAbsent.as_i32());
+        };
+        // SAFETY: caller guarantees `name_slice` bytes are readable.
+        let Some(bytes) = (unsafe { name_slice.as_bytes() }) else {
+            return Ok(SqlStatus::Invalid.as_i32());
+        };
+        let Ok(name_str) = core::str::from_utf8(bytes) else {
+            return Ok(SqlStatus::Invalid.as_i32());
+        };
+        match row_column_index(row, name_str) {
+            Ok(idx) => {
+                // SAFETY: caller supplied writable `out_col_idx`.
+                unsafe { out_col_idx.write(idx) };
+                Ok(SqlStatus::Ok.as_i32())
+            }
+            Err(st) => Ok(st.as_i32()),
+        }
+    })
+    .unwrap_or_else(|| SqlStatus::Defect.as_i32())
+}
+
+/// Check whether cell `(item_idx, col_idx)` is SQL `NULL` on a `SqlBatchResultSet` row item.
+///
+/// # Safety
+/// `results` and `out_is_null` must be valid non-null pointers.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn effect_sql_batch_results_row_is_null(
+    results: *const SqlBatchResultSet,
+    item_idx: usize,
+    col_idx: usize,
+    out_is_null: *mut u8,
+) -> i32 {
+    catch_ffi(|| {
+        if out_is_null.is_null() {
+            return Ok(SqlStatus::Invalid.as_i32());
+        }
+        // SAFETY: caller guarantees `results` is null or a live regional `SqlBatchResultSet`.
+        let Some(set) = (unsafe { regional_as_ref::<SqlBatchResultSet>(results.cast()) }) else {
+            return Ok(SqlStatus::Invalid.as_i32());
+        };
+        let Some(row) = set.row(item_idx) else {
+            return Ok(SqlStatus::RowAbsent.as_i32());
+        };
+        match row_is_null(row, col_idx) {
+            Ok(v) => {
+                // SAFETY: caller supplied writable `out_is_null`.
+                unsafe { out_is_null.write(u8::from(v)) };
+                Ok(SqlStatus::Ok.as_i32())
+            }
+            Err(st) => Ok(st.as_i32()),
+        }
+    })
+    .unwrap_or_else(|| SqlStatus::Defect.as_i32())
+}
+
+/// Read `i64` cell `(item_idx, col_idx)` from a `SqlBatchResultSet` row item.
+///
+/// # Safety
+/// `results` and `out_val` must be valid non-null pointers.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn effect_sql_batch_results_row_get_i64(
+    results: *const SqlBatchResultSet,
+    item_idx: usize,
+    col_idx: usize,
+    out_val: *mut i64,
+) -> i32 {
+    catch_ffi(|| {
+        if out_val.is_null() {
+            return Ok(SqlStatus::Invalid.as_i32());
+        }
+        // SAFETY: caller guarantees `results` is null or a live regional `SqlBatchResultSet`.
+        let Some(set) = (unsafe { regional_as_ref::<SqlBatchResultSet>(results.cast()) }) else {
+            return Ok(SqlStatus::Invalid.as_i32());
+        };
+        let Some(row) = set.row(item_idx) else {
+            return Ok(SqlStatus::RowAbsent.as_i32());
+        };
+        match row_get_i64(row, col_idx) {
+            Ok(v) => {
+                // SAFETY: caller supplied writable `out_val`.
+                unsafe { out_val.write(v) };
+                Ok(SqlStatus::Ok.as_i32())
+            }
+            Err(st) => Ok(st.as_i32()),
+        }
+    })
+    .unwrap_or_else(|| SqlStatus::Defect.as_i32())
+}
+
+/// Read `f64` cell `(item_idx, col_idx)` from a `SqlBatchResultSet` row item.
+///
+/// # Safety
+/// `results` and `out_val` must be valid non-null pointers.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn effect_sql_batch_results_row_get_f64(
+    results: *const SqlBatchResultSet,
+    item_idx: usize,
+    col_idx: usize,
+    out_val: *mut f64,
+) -> i32 {
+    catch_ffi(|| {
+        if out_val.is_null() {
+            return Ok(SqlStatus::Invalid.as_i32());
+        }
+        // SAFETY: caller guarantees `results` is null or a live regional `SqlBatchResultSet`.
+        let Some(set) = (unsafe { regional_as_ref::<SqlBatchResultSet>(results.cast()) }) else {
+            return Ok(SqlStatus::Invalid.as_i32());
+        };
+        let Some(row) = set.row(item_idx) else {
+            return Ok(SqlStatus::RowAbsent.as_i32());
+        };
+        match row_get_f64(row, col_idx) {
+            Ok(v) => {
+                // SAFETY: caller supplied writable `out_val`.
+                unsafe { out_val.write(v) };
+                Ok(SqlStatus::Ok.as_i32())
+            }
+            Err(st) => Ok(st.as_i32()),
+        }
+    })
+    .unwrap_or_else(|| SqlStatus::Defect.as_i32())
+}
+
+/// Borrow zero-copy UTF-8 `TEXT` slice from `(item_idx, col_idx)` in `SqlBatchResultSet`.
+///
+/// # Safety
+/// `results` and `out_slice` must be valid non-null pointers.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn effect_sql_batch_results_row_get_text(
+    results: *const SqlBatchResultSet,
+    item_idx: usize,
+    col_idx: usize,
+    out_slice: *mut MojoSlice,
+) -> i32 {
+    catch_ffi(|| {
+        if out_slice.is_null() {
+            return Ok(SqlStatus::Invalid.as_i32());
+        }
+        // SAFETY: caller guarantees `results` is null or a live regional `SqlBatchResultSet`.
+        let Some(set) = (unsafe { regional_as_ref::<SqlBatchResultSet>(results.cast()) }) else {
+            return Ok(SqlStatus::Invalid.as_i32());
+        };
+        let Some(row) = set.row(item_idx) else {
+            return Ok(SqlStatus::RowAbsent.as_i32());
+        };
+        match row_get_text(row, col_idx) {
+            Ok(slice) => {
+                // SAFETY: caller supplied writable `out_slice`.
+                unsafe { out_slice.write(slice) };
+                Ok(SqlStatus::Ok.as_i32())
+            }
+            Err(st) => Ok(st.as_i32()),
+        }
+    })
+    .unwrap_or_else(|| SqlStatus::Defect.as_i32())
+}
+
+/// Borrow zero-copy `BLOB` slice from `(item_idx, col_idx)` in `SqlBatchResultSet`.
+///
+/// # Safety
+/// `results` and `out_slice` must be valid non-null pointers.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn effect_sql_batch_results_row_get_blob(
+    results: *const SqlBatchResultSet,
+    item_idx: usize,
+    col_idx: usize,
+    out_slice: *mut MojoSlice,
+) -> i32 {
+    catch_ffi(|| {
+        if out_slice.is_null() {
+            return Ok(SqlStatus::Invalid.as_i32());
+        }
+        // SAFETY: caller guarantees `results` is null or a live regional `SqlBatchResultSet`.
+        let Some(set) = (unsafe { regional_as_ref::<SqlBatchResultSet>(results.cast()) }) else {
+            return Ok(SqlStatus::Invalid.as_i32());
+        };
+        let Some(row) = set.row(item_idx) else {
+            return Ok(SqlStatus::RowAbsent.as_i32());
+        };
+        match row_get_blob(row, col_idx) {
+            Ok(slice) => {
+                // SAFETY: caller supplied writable `out_slice`.
+                unsafe { out_slice.write(slice) };
+                Ok(SqlStatus::Ok.as_i32())
+            }
+            Err(st) => Ok(st.as_i32()),
+        }
+    })
+    .unwrap_or_else(|| SqlStatus::Defect.as_i32())
+}
+
+/// Destroy a `SqlBatchResultSet`, returning its regional slot and all row cells immediately.
+///
+/// # Safety
+/// `results` must be null or a unique pointer returned from `batch_results_start`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn effect_sql_batch_results_destroy(results: *mut SqlBatchResultSet) {
+    let _ = catch_ffi(|| {
+        // SAFETY: caller transfers sole ownership of the regional `SqlBatchResultSet`.
+        drop(unsafe { regional_from_raw::<SqlBatchResultSet>(results.cast()) });
+        Ok(())
+    });
+}
+
 // --- Zero-copy borrowed accessors on `SqlCursorHandle`'s single active row ---
 
 /// Number of columns in the cursor's currently loaded row.
@@ -1534,6 +2244,46 @@ pub unsafe extern "C" fn effect_sql_cursor_row_column_name(
             Ok(slice) => {
                 // SAFETY: caller supplied writable `out_slice`.
                 unsafe { out_slice.write(slice) };
+                Ok(SqlStatus::Ok.as_i32())
+            }
+            Err(st) => Ok(st.as_i32()),
+        }
+    })
+    .unwrap_or_else(|| SqlStatus::Defect.as_i32())
+}
+
+/// Look up column ordinal by UTF-8 name on the cursor's currently loaded row.
+///
+/// # Safety
+/// `cursor`, `name`, and `out_col_idx` must be valid non-null pointers.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn effect_sql_cursor_row_column_index(
+    cursor: *const SqlCursorHandle,
+    name: *const MojoSlice,
+    out_col_idx: *mut usize,
+) -> i32 {
+    catch_ffi(|| {
+        if name.is_null() || out_col_idx.is_null() {
+            return Ok(SqlStatus::Invalid.as_i32());
+        }
+        // SAFETY: caller guarantees `cursor` is null or a live regional `SqlCursorHandle`.
+        let Some(cursor_ref) = (unsafe { regional_as_ref::<SqlCursorHandle>(cursor.cast()) })
+        else {
+            return Ok(SqlStatus::Invalid.as_i32());
+        };
+        // SAFETY: validated non-null `name`.
+        let name_slice = unsafe { *name };
+        // SAFETY: caller guarantees `name_slice` bytes are readable.
+        let Some(bytes) = (unsafe { name_slice.as_bytes() }) else {
+            return Ok(SqlStatus::Invalid.as_i32());
+        };
+        let Ok(name_str) = core::str::from_utf8(bytes) else {
+            return Ok(SqlStatus::Invalid.as_i32());
+        };
+        match cursor_ref.with_current_row(|r| row_column_index(r, name_str)) {
+            Ok(idx) => {
+                // SAFETY: caller supplied writable `out_col_idx`.
+                unsafe { out_col_idx.write(idx) };
                 Ok(SqlStatus::Ok.as_i32())
             }
             Err(st) => Ok(st.as_i32()),
@@ -1698,21 +2448,24 @@ pub unsafe extern "C" fn effect_sql_cursor_row_get_blob(
 }
 
 // ---------------------------------------------------------------------------
-// 9. `SqlMigrator` (`_sqlx_migrations`, checksums, up/down, dirty recovery)
+// 9. `SqlMigrator` (`_sqlx_migrations`, checksums, up/down, interactive dirty recovery & verifier)
 // ---------------------------------------------------------------------------
 
 /// Create a validated `SqlMigratorHandle` over untouched `MigrationCatalog` + `SqlMigrator`.
+///
+/// Optionally enables in-process exclusive `MaintenanceProvider` for `no_tx` migrations.
 /// Rejects synchronized replicas with `SqlStatus::ReplicaNotAuthoritative`.
 ///
 /// # Safety
 /// `client` must be valid; `journal_name` may be null/empty (uses `_sqlx_migrations`);
 /// `entries` must be valid for `entry_count` items when `entry_count > 0`.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn effect_sql_migrator_create(
+pub unsafe extern "C" fn effect_sql_migrator_create_with_options(
     client: *const SqlBridgeClient,
     journal_name: *const MojoSlice,
     entries: *const SqlMigrationEntry,
     entry_count: usize,
+    allow_local_maintenance: u8,
     out_status: *mut i32,
 ) -> *mut SqlMigratorHandle {
     catch_ffi(|| {
@@ -1748,7 +2501,12 @@ pub unsafe extern "C" fn effect_sql_migrator_create(
             // SAFETY: caller guarantees `entries` holds `entry_count` valid items.
             unsafe { core::slice::from_raw_parts(entries, entry_count) }
         };
-        match SqlMigratorHandle::create(Arc::clone(&inner), journal, entry_slice) {
+        match SqlMigratorHandle::create(
+            Arc::clone(&inner),
+            journal,
+            entry_slice,
+            allow_local_maintenance != 0,
+        ) {
             Ok(mig) => match inner.into_regional(mig, REGION_SQL_META) {
                 Ok(raw) => {
                     write_status_out(out_status, SqlStatus::Ok);
@@ -1769,6 +2527,194 @@ pub unsafe extern "C" fn effect_sql_migrator_create(
         write_status_out(out_status, SqlStatus::Defect);
         core::ptr::null_mut()
     })
+}
+
+/// Create a validated `SqlMigratorHandle` with `allow_local_maintenance = false`.
+///
+/// # Safety
+/// `client` must be valid; `journal_name` may be null/empty; `entries` valid for `entry_count`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn effect_sql_migrator_create(
+    client: *const SqlBridgeClient,
+    journal_name: *const MojoSlice,
+    entries: *const SqlMigrationEntry,
+    entry_count: usize,
+    out_status: *mut i32,
+) -> *mut SqlMigratorHandle {
+    // SAFETY: delegates directly to `effect_sql_migrator_create_with_options`.
+    unsafe {
+        effect_sql_migrator_create_with_options(
+            client,
+            journal_name,
+            entries,
+            entry_count,
+            0,
+            out_status,
+        )
+    }
+}
+
+/// Start non-blocking `SqlMigrator::initialize_effect()` (idempotently creates migration journal).
+///
+/// # Safety
+/// `migrator` must be a valid non-null pointer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn effect_sql_migrator_initialize_start(
+    migrator: *const SqlMigratorHandle,
+    mojo_wake_ctx: *mut c_void,
+    mojo_wake_fn: MojoWakeFn,
+    out_status: *mut i32,
+) -> *mut SqlAsyncOp {
+    catch_ffi(|| {
+        // SAFETY: caller guarantees `migrator` is null or a live regional `SqlMigratorHandle`.
+        let Some(m) = (unsafe { regional_as_ref::<SqlMigratorHandle>(migrator.cast()) }) else {
+            write_status_out(out_status, SqlStatus::Invalid);
+            return Ok(core::ptr::null_mut());
+        };
+        let inner = Arc::clone(&m.client);
+        let storage = match inner.construction() {
+            Ok(storage) => storage,
+            Err(mem) => {
+                write_status_out(out_status, SqlStatus::from_memory(mem));
+                return Ok(core::ptr::null_mut());
+            }
+        };
+        let program = effect_map! {
+            program: inner.maybe_observe(
+                SqlOperation::Migration,
+                migrator_initialize_effect(&m.migrator, &storage),
+                count_none,
+            ),
+            map: |()| SqlOpOutcome::ok(),
+        };
+        Ok(spawn_regional_effect(
+            &inner,
+            mojo_wake_ctx,
+            mojo_wake_fn,
+            None,
+            out_status,
+            program,
+        ))
+    })
+    .unwrap_or_else(|| {
+        write_status_out(out_status, SqlStatus::Defect);
+        core::ptr::null_mut()
+    })
+}
+
+/// Start non-blocking `SqlMigrator::plan_up_effect()`; returns regional `SqlVersionList` handle.
+///
+/// # Safety
+/// `migrator` must be a valid non-null pointer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn effect_sql_migrator_plan_up_start(
+    migrator: *const SqlMigratorHandle,
+    mojo_wake_ctx: *mut c_void,
+    mojo_wake_fn: MojoWakeFn,
+    out_status: *mut i32,
+) -> *mut SqlAsyncOp {
+    catch_ffi(|| {
+        // SAFETY: caller guarantees `migrator` is null or a live regional `SqlMigratorHandle`.
+        let Some(m) = (unsafe { regional_as_ref::<SqlMigratorHandle>(migrator.cast()) }) else {
+            write_status_out(out_status, SqlStatus::Invalid);
+            return Ok(core::ptr::null_mut());
+        };
+        let inner = Arc::clone(&m.client);
+        let storage = match inner.construction() {
+            Ok(storage) => storage,
+            Err(mem) => {
+                write_status_out(out_status, SqlStatus::from_memory(mem));
+                return Ok(core::ptr::null_mut());
+            }
+        };
+        let place_inner = Arc::clone(&inner);
+        let program = effect_map! {
+            program: inner.maybe_observe(
+                SqlOperation::Migration,
+                migrator_plan_up_effect(&m.migrator, &storage),
+                |versions: &Vec<i64>| Some(versions.len() as u64),
+            ),
+            map: move |versions| {
+                let len = versions.len() as u64;
+                let list = SqlVersionList::new(versions, Arc::clone(&place_inner));
+                match place_inner.into_regional(list, REGION_SQL_META) {
+                    Ok(raw) => {
+                        let mut out = SqlOpOutcome::ok();
+                        out.u64_val = len;
+                        out.handle = raw.cast::<c_void>();
+                        out
+                    }
+                    Err(st) => SqlOpOutcome::from_status(st),
+                }
+            },
+        };
+        Ok(spawn_regional_effect(
+            &inner,
+            mojo_wake_ctx,
+            mojo_wake_fn,
+            Some(drop_version_list),
+            out_status,
+            program,
+        ))
+    })
+    .unwrap_or_else(|| {
+        write_status_out(out_status, SqlStatus::Defect);
+        core::ptr::null_mut()
+    })
+}
+
+/// Number of versions in `SqlVersionList`.
+///
+/// # Safety
+/// `list` must be null or a live pointer from `effect_sql_migrator_plan_up_start`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn effect_sql_version_list_len(list: *const SqlVersionList) -> usize {
+    catch_ffi(|| {
+        // SAFETY: caller guarantees `list` is null or a live regional `SqlVersionList`.
+        Ok(unsafe { regional_as_ref::<SqlVersionList>(list.cast()) }.map_or(0, SqlVersionList::len))
+    })
+    .unwrap_or(0)
+}
+
+/// Read version at ordinal `idx` in `SqlVersionList`.
+///
+/// # Safety
+/// `list` and `out_version` must be valid non-null pointers.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn effect_sql_version_list_get(
+    list: *const SqlVersionList,
+    idx: usize,
+    out_version: *mut i64,
+) -> i32 {
+    catch_ffi(|| {
+        if out_version.is_null() {
+            return Ok(SqlStatus::Invalid.as_i32());
+        }
+        // SAFETY: caller guarantees `list` is null or a live regional `SqlVersionList`.
+        let Some(l) = (unsafe { regional_as_ref::<SqlVersionList>(list.cast()) }) else {
+            return Ok(SqlStatus::Invalid.as_i32());
+        };
+        let Some(v) = l.version_at(idx) else {
+            return Ok(SqlStatus::RowAbsent.as_i32());
+        };
+        // SAFETY: caller supplied writable `out_version`.
+        unsafe { out_version.write(v) };
+        Ok(SqlStatus::Ok.as_i32())
+    })
+    .unwrap_or_else(|| SqlStatus::Defect.as_i32())
+}
+
+/// Destroy a `SqlVersionList`.
+///
+/// # Safety
+/// `list` must be null or a unique pointer returned by `effect_sql_migrator_plan_up_start`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn effect_sql_version_list_destroy(list: *mut SqlVersionList) {
+    let _ = catch_ffi(|| {
+        // SAFETY: caller transfers sole ownership of the regional `SqlVersionList`.
+        drop(unsafe { regional_from_raw::<SqlVersionList>(list.cast()) });
+        Ok(())
+    });
 }
 
 /// Start non-blocking `SqlMigrator::up_effect()` on regional `RunFrames`; returns applied count in `outcome.u64_val`.
@@ -1797,10 +2743,195 @@ pub unsafe extern "C" fn effect_sql_migrator_up_start(
             }
         };
         let program = effect_map! {
-            program: migrator_up_effect(&m.migrator, &storage),
+            program: inner.maybe_observe(
+                SqlOperation::Migration,
+                migrator_up_effect(&m.migrator, &storage),
+                |count: &usize| Some(*count as u64),
+            ),
             map: |count| {
                 let mut out = SqlOpOutcome::ok();
                 out.u64_val = count as u64;
+                out
+            },
+        };
+        Ok(spawn_regional_effect(
+            &inner,
+            mojo_wake_ctx,
+            mojo_wake_fn,
+            None,
+            out_status,
+            program,
+        ))
+    })
+    .unwrap_or_else(|| {
+        write_status_out(out_status, SqlStatus::Defect);
+        core::ptr::null_mut()
+    })
+}
+
+/// Start non-blocking `SqlMigrator::plan_down_effect(count)` returning a linear `SqlDownPlanHandle`
+/// that callers can inspect before linearly passing it to `effect_sql_migrator_down_plan_start`.
+///
+/// # Safety
+/// `migrator` must be a valid non-null pointer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn effect_sql_migrator_plan_down_start(
+    migrator: *const SqlMigratorHandle,
+    count: usize,
+    mojo_wake_ctx: *mut c_void,
+    mojo_wake_fn: MojoWakeFn,
+    out_status: *mut i32,
+) -> *mut SqlAsyncOp {
+    catch_ffi(|| {
+        // SAFETY: caller guarantees `migrator` is null or a live regional `SqlMigratorHandle`.
+        let Some(m) = (unsafe { regional_as_ref::<SqlMigratorHandle>(migrator.cast()) }) else {
+            write_status_out(out_status, SqlStatus::Invalid);
+            return Ok(core::ptr::null_mut());
+        };
+        let inner = Arc::clone(&m.client);
+        let storage = match inner.construction() {
+            Ok(storage) => storage,
+            Err(mem) => {
+                write_status_out(out_status, SqlStatus::from_memory(mem));
+                return Ok(core::ptr::null_mut());
+            }
+        };
+        let place_inner = Arc::clone(&inner);
+        let program = effect_map! {
+            program: inner.maybe_observe(
+                SqlOperation::Migration,
+                migrator_plan_down_effect(&m.migrator, &storage, count),
+                |plan: &effect_sql::DownPlan| Some(plan.count() as u64),
+            ),
+            map: move |plan| {
+                let len = plan.count() as u64;
+                let handle = SqlDownPlanHandle::new(plan, Arc::clone(&place_inner));
+                match place_inner.into_regional(handle, REGION_SQL_META) {
+                    Ok(raw) => {
+                        let mut out = SqlOpOutcome::ok();
+                        out.u64_val = len;
+                        out.handle = raw.cast::<c_void>();
+                        out
+                    }
+                    Err(st) => SqlOpOutcome::from_status(st),
+                }
+            },
+        };
+        Ok(spawn_regional_effect(
+            &inner,
+            mojo_wake_ctx,
+            mojo_wake_fn,
+            Some(drop_down_plan),
+            out_status,
+            program,
+        ))
+    })
+    .unwrap_or_else(|| {
+        write_status_out(out_status, SqlStatus::Defect);
+        core::ptr::null_mut()
+    })
+}
+
+/// Number of rollback steps scheduled inside `SqlDownPlanHandle`.
+///
+/// # Safety
+/// `plan` must be null or a live pointer from `effect_sql_migrator_plan_down_start`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn effect_sql_down_plan_len(plan: *const SqlDownPlanHandle) -> usize {
+    catch_ffi(|| {
+        // SAFETY: caller guarantees `plan` is null or a live regional `SqlDownPlanHandle`.
+        Ok(
+            unsafe { regional_as_ref::<SqlDownPlanHandle>(plan.cast()) }
+                .map_or(0, SqlDownPlanHandle::len),
+        )
+    })
+    .unwrap_or(0)
+}
+
+/// Read version at rollback ordinal `idx` in `SqlDownPlanHandle`.
+///
+/// # Safety
+/// `plan` and `out_version` must be valid non-null pointers.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn effect_sql_down_plan_version_at(
+    plan: *const SqlDownPlanHandle,
+    idx: usize,
+    out_version: *mut i64,
+) -> i32 {
+    catch_ffi(|| {
+        if out_version.is_null() {
+            return Ok(SqlStatus::Invalid.as_i32());
+        }
+        // SAFETY: caller guarantees `plan` is null or a live regional `SqlDownPlanHandle`.
+        let Some(p) = (unsafe { regional_as_ref::<SqlDownPlanHandle>(plan.cast()) }) else {
+            return Ok(SqlStatus::Invalid.as_i32());
+        };
+        let Some(v) = p.version_at(idx) else {
+            return Ok(SqlStatus::RowAbsent.as_i32());
+        };
+        // SAFETY: caller supplied writable `out_version`.
+        unsafe { out_version.write(v) };
+        Ok(SqlStatus::Ok.as_i32())
+    })
+    .unwrap_or_else(|| SqlStatus::Defect.as_i32())
+}
+
+/// Destroy an unexecuted `SqlDownPlanHandle` (reclaiming its regional allocation).
+///
+/// # Safety
+/// `plan` must be null or a unique unconsumed pointer from `effect_sql_migrator_plan_down_start`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn effect_sql_down_plan_destroy(plan: *mut SqlDownPlanHandle) {
+    let _ = catch_ffi(|| {
+        // SAFETY: caller transfers sole ownership of the regional `SqlDownPlanHandle`.
+        drop(unsafe { regional_from_raw::<SqlDownPlanHandle>(plan.cast()) });
+        Ok(())
+    });
+}
+
+/// Execute a preflighted `SqlDownPlanHandle` linearly (consumes `plan` unconditionally —
+/// caller MUST NOT call `effect_sql_down_plan_destroy` after passing `plan` here).
+///
+/// # Safety
+/// `migrator` must be valid; `plan` must be a unique live pointer from `plan_down_start`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn effect_sql_migrator_down_plan_start(
+    migrator: *const SqlMigratorHandle,
+    plan: *mut SqlDownPlanHandle,
+    mojo_wake_ctx: *mut c_void,
+    mojo_wake_fn: MojoWakeFn,
+    out_status: *mut i32,
+) -> *mut SqlAsyncOp {
+    catch_ffi(|| {
+        // SAFETY: caller transfers sole ownership of `plan` to this consuming call.
+        let owned_plan = unsafe { regional_from_raw::<SqlDownPlanHandle>(plan.cast()) };
+        let Some(plan_box) = owned_plan else {
+            write_status_out(out_status, SqlStatus::Invalid);
+            return Ok(core::ptr::null_mut());
+        };
+        // SAFETY: caller guarantees `migrator` is null or a live regional `SqlMigratorHandle`.
+        let Some(m) = (unsafe { regional_as_ref::<SqlMigratorHandle>(migrator.cast()) }) else {
+            write_status_out(out_status, SqlStatus::Invalid);
+            return Ok(core::ptr::null_mut());
+        };
+        let inner = Arc::clone(&m.client);
+        let storage = match inner.construction() {
+            Ok(storage) => storage,
+            Err(mem) => {
+                write_status_out(out_status, SqlStatus::from_memory(mem));
+                return Ok(core::ptr::null_mut());
+            }
+        };
+        let raw_plan = plan_box.into_plan();
+        let program = effect_map! {
+            program: inner.maybe_observe(
+                SqlOperation::Migration,
+                migrator_down_with_plan_effect(&m.migrator, &storage, raw_plan),
+                |reverted: &usize| Some(*reverted as u64),
+            ),
+            map: |reverted| {
+                let mut out = SqlOpOutcome::ok();
+                out.u64_val = reverted as u64;
                 out
             },
         };
@@ -1846,7 +2977,11 @@ pub unsafe extern "C" fn effect_sql_migrator_down_start(
             }
         };
         let program = effect_map! {
-            program: migrator_down_effect(&m.migrator, &storage, count),
+            program: inner.maybe_observe(
+                SqlOperation::Migration,
+                migrator_down_effect(&m.migrator, &storage, count),
+                |reverted: &usize| Some(*reverted as u64),
+            ),
             map: |reverted| {
                 let mut out = SqlOpOutcome::ok();
                 out.u64_val = reverted as u64;
@@ -1866,6 +3001,104 @@ pub unsafe extern "C" fn effect_sql_migrator_down_start(
         write_status_out(out_status, SqlStatus::Defect);
         core::ptr::null_mut()
     })
+}
+
+/// Start non-blocking `SqlMigrator::inspect_dirty_effect()` returning a regional `SqlDirtyMigrationHandle`.
+///
+/// # Safety
+/// `migrator` must be a valid non-null pointer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn effect_sql_migrator_inspect_dirty_start(
+    migrator: *const SqlMigratorHandle,
+    mojo_wake_ctx: *mut c_void,
+    mojo_wake_fn: MojoWakeFn,
+    out_status: *mut i32,
+) -> *mut SqlAsyncOp {
+    catch_ffi(|| {
+        // SAFETY: caller guarantees `migrator` is null or a live regional `SqlMigratorHandle`.
+        let Some(m) = (unsafe { regional_as_ref::<SqlMigratorHandle>(migrator.cast()) }) else {
+            write_status_out(out_status, SqlStatus::Invalid);
+            return Ok(core::ptr::null_mut());
+        };
+        let inner = Arc::clone(&m.client);
+        let storage = match inner.construction() {
+            Ok(storage) => storage,
+            Err(mem) => {
+                write_status_out(out_status, SqlStatus::from_memory(mem));
+                return Ok(core::ptr::null_mut());
+            }
+        };
+        let place_inner = Arc::clone(&inner);
+        let program = effect_map! {
+            program: inner.maybe_observe(
+                SqlOperation::Migration,
+                migrator_inspect_dirty_effect(&m.migrator, &storage),
+                count_none,
+            ),
+            map: move |info| {
+                let present = info.present;
+                let handle = SqlDirtyMigrationHandle::new(info, Arc::clone(&place_inner));
+                match place_inner.into_regional(handle, REGION_SQL_META) {
+                    Ok(raw) => {
+                        let mut out = SqlOpOutcome::ok();
+                        out.bool_val = present;
+                        out.handle = raw.cast::<c_void>();
+                        out
+                    }
+                    Err(st) => SqlOpOutcome::from_status(st),
+                }
+            },
+        };
+        Ok(spawn_regional_effect(
+            &inner,
+            mojo_wake_ctx,
+            mojo_wake_fn,
+            Some(drop_dirty_handle),
+            out_status,
+            program,
+        ))
+    })
+    .unwrap_or_else(|| {
+        write_status_out(out_status, SqlStatus::Defect);
+        core::ptr::null_mut()
+    })
+}
+
+/// Copy `SqlDirtyMigrationInfo` out of a live `SqlDirtyMigrationHandle`.
+///
+/// # Safety
+/// `handle` and `out_info` must be valid non-null pointers.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn effect_sql_dirty_handle_read(
+    handle: *const SqlDirtyMigrationHandle,
+    out_info: *mut SqlDirtyMigrationInfo,
+) -> i32 {
+    catch_ffi(|| {
+        if out_info.is_null() {
+            return Ok(SqlStatus::Invalid.as_i32());
+        }
+        // SAFETY: caller guarantees `handle` is null or a live regional `SqlDirtyMigrationHandle`.
+        let Some(h) = (unsafe { regional_as_ref::<SqlDirtyMigrationHandle>(handle.cast()) }) else {
+            return Ok(SqlStatus::Invalid.as_i32());
+        };
+        // SAFETY: caller supplied writable `out_info`.
+        unsafe { out_info.write(h.info) };
+        Ok(SqlStatus::Ok.as_i32())
+    })
+    .unwrap_or_else(|| SqlStatus::Defect.as_i32())
+}
+
+/// Destroy a `SqlDirtyMigrationHandle`.
+///
+/// # Safety
+/// `handle` must be null or a unique pointer returned by `effect_sql_migrator_inspect_dirty_start`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn effect_sql_dirty_handle_destroy(handle: *mut SqlDirtyMigrationHandle) {
+    let _ = catch_ffi(|| {
+        // SAFETY: caller transfers sole ownership of the regional `SqlDirtyMigrationHandle`.
+        drop(unsafe { regional_from_raw::<SqlDirtyMigrationHandle>(handle.cast()) });
+        Ok(())
+    });
 }
 
 /// Inspect dirty migration state synchronously via `SqlMigrator::inspect_dirty_effect()` on `SharedTokioHandle`.
@@ -1932,7 +3165,11 @@ pub unsafe extern "C" fn effect_sql_migrator_recover_start(
             }
         };
         let program = effect_map! {
-            program: migrator_recover_effect(&m.migrator, &storage, decision_code),
+            program: inner.maybe_observe(
+                SqlOperation::Migration,
+                migrator_recover_effect(&m.migrator, &storage, decision_code),
+                count_none,
+            ),
             map: |()| SqlOpOutcome::ok(),
         };
         Ok(spawn_regional_effect(
@@ -1948,6 +3185,494 @@ pub unsafe extern "C" fn effect_sql_migrator_recover_start(
         write_status_out(out_status, SqlStatus::Defect);
         core::ptr::null_mut()
     })
+}
+
+/// Begin an interactive locked-transaction migration recovery session.
+///
+/// Allows Mojo to inspect `DirtyMigration` and run async SQL queries on the live exclusive
+/// recovery `SqlTransaction` before settling with `effect_sql_recovery_settle_start`.
+///
+/// # Safety
+/// `migrator` must be a valid non-null pointer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn effect_sql_migrator_recover_begin_start(
+    migrator: *const SqlMigratorHandle,
+    mojo_wake_ctx: *mut c_void,
+    mojo_wake_fn: MojoWakeFn,
+    out_status: *mut i32,
+) -> *mut SqlAsyncOp {
+    catch_ffi(|| {
+        // SAFETY: caller guarantees `migrator` is null or a live regional `SqlMigratorHandle`.
+        let Some(m) = (unsafe { regional_as_ref::<SqlMigratorHandle>(migrator.cast()) }) else {
+            write_status_out(out_status, SqlStatus::Invalid);
+            return Ok(core::ptr::null_mut());
+        };
+        let inner = Arc::clone(&m.client);
+        let mig_clone = m.migrator.clone();
+        let begin_inner = Arc::clone(&inner);
+        let place_inner = Arc::clone(&inner);
+        let begin_eff: Effect<SqlRecoverySessionHandle, SqlError, SqlEffectEnv> =
+            effect_try_future! {
+                once;
+                body: move |_cancel| async move {
+                    begin_recovery_session(mig_clone, begin_inner).await
+                },
+            };
+        let program = effect_map! {
+            program: begin_eff,
+            map: move |session| match place_inner.into_regional(session, REGION_SQL_META) {
+                Ok(raw) => {
+                    let mut out = SqlOpOutcome::ok();
+                    out.bool_val = 1;
+                    out.handle = raw.cast::<c_void>();
+                    out
+                }
+                Err(st) => SqlOpOutcome::from_status(st),
+            },
+        };
+        Ok(spawn_regional_effect(
+            &inner,
+            mojo_wake_ctx,
+            mojo_wake_fn,
+            Some(drop_recovery_session),
+            out_status,
+            program,
+        ))
+    })
+    .unwrap_or_else(|| {
+        write_status_out(out_status, SqlStatus::Defect);
+        core::ptr::null_mut()
+    })
+}
+
+/// Read the locked `SqlDirtyMigrationInfo` from an active `SqlRecoverySessionHandle`.
+///
+/// # Safety
+/// `session` and `out_info` must be valid non-null pointers.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn effect_sql_recovery_dirty_info(
+    session: *const SqlRecoverySessionHandle,
+    out_info: *mut SqlDirtyMigrationInfo,
+) -> i32 {
+    catch_ffi(|| {
+        if out_info.is_null() {
+            return Ok(SqlStatus::Invalid.as_i32());
+        }
+        // SAFETY: caller guarantees `session` is null or a live regional `SqlRecoverySessionHandle`.
+        let Some(s) = (unsafe { regional_as_ref::<SqlRecoverySessionHandle>(session.cast()) })
+        else {
+            return Ok(SqlStatus::Invalid.as_i32());
+        };
+        // SAFETY: caller supplied writable `out_info`.
+        unsafe { out_info.write(s.dirty) };
+        Ok(SqlStatus::Ok.as_i32())
+    })
+    .unwrap_or_else(|| SqlStatus::Defect.as_i32())
+}
+
+/// Execute a parameterized query against the locked exclusive migration recovery transaction.
+///
+/// # Safety
+/// `session` and `sql` must be valid non-null pointers; `params` valid for `param_count`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn effect_sql_recovery_query_rows_start(
+    session: *const SqlRecoverySessionHandle,
+    sql: *const MojoSlice,
+    params: *const SqlParam,
+    param_count: usize,
+    mojo_wake_ctx: *mut c_void,
+    mojo_wake_fn: MojoWakeFn,
+    out_status: *mut i32,
+) -> *mut SqlAsyncOp {
+    catch_ffi(|| {
+        // SAFETY: caller guarantees `session` is null or a live regional `SqlRecoverySessionHandle`.
+        let Some(s) = (unsafe { regional_as_ref::<SqlRecoverySessionHandle>(session.cast()) })
+        else {
+            write_status_out(out_status, SqlStatus::Invalid);
+            return Ok(core::ptr::null_mut());
+        };
+        let inner = Arc::clone(&s.client);
+        // SAFETY: validated caller pointers.
+        let (sql_str, param_slice) = match unsafe { parse_sql_and_params(sql, params, param_count) }
+        {
+            Ok(pair) => pair,
+            Err(st) => {
+                write_status_out(out_status, st);
+                return Ok(core::ptr::null_mut());
+            }
+        };
+        let prepared = match inner.prepare_statement(sql_str, param_slice) {
+            Ok(p) => p,
+            Err(st) => {
+                write_status_out(out_status, st);
+                return Ok(core::ptr::null_mut());
+            }
+        };
+        let place_inner = Arc::clone(&inner);
+        let program = effect_map! {
+            program: s.query_rows_effect(prepared),
+            map: move |row_set| {
+                let len = row_set.len() as u64;
+                match place_inner.into_regional(row_set, REGION_SQL_ROWS) {
+                    Ok(raw) => {
+                        let mut out = SqlOpOutcome::ok();
+                        out.u64_val = len;
+                        out.handle = raw.cast::<c_void>();
+                        out
+                    }
+                    Err(st) => SqlOpOutcome::from_status(st),
+                }
+            },
+        };
+        Ok(spawn_regional_effect(
+            &inner,
+            mojo_wake_ctx,
+            mojo_wake_fn,
+            Some(drop_row_set),
+            out_status,
+            program,
+        ))
+    })
+    .unwrap_or_else(|| {
+        write_status_out(out_status, SqlStatus::Defect);
+        core::ptr::null_mut()
+    })
+}
+
+/// Execute a parameterized `scalar_i64` query against the locked exclusive migration recovery transaction.
+///
+/// # Safety
+/// `session` and `sql` must be valid non-null pointers; `params` valid for `param_count`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn effect_sql_recovery_scalar_i64_start(
+    session: *const SqlRecoverySessionHandle,
+    sql: *const MojoSlice,
+    params: *const SqlParam,
+    param_count: usize,
+    mojo_wake_ctx: *mut c_void,
+    mojo_wake_fn: MojoWakeFn,
+    out_status: *mut i32,
+) -> *mut SqlAsyncOp {
+    catch_ffi(|| {
+        // SAFETY: caller guarantees `session` is null or a live regional `SqlRecoverySessionHandle`.
+        let Some(s) = (unsafe { regional_as_ref::<SqlRecoverySessionHandle>(session.cast()) })
+        else {
+            write_status_out(out_status, SqlStatus::Invalid);
+            return Ok(core::ptr::null_mut());
+        };
+        let inner = Arc::clone(&s.client);
+        // SAFETY: validated caller pointers.
+        let (sql_str, param_slice) = match unsafe { parse_sql_and_params(sql, params, param_count) }
+        {
+            Ok(pair) => pair,
+            Err(st) => {
+                write_status_out(out_status, st);
+                return Ok(core::ptr::null_mut());
+            }
+        };
+        let prepared = match inner.prepare_statement(sql_str, param_slice) {
+            Ok(p) => p,
+            Err(st) => {
+                write_status_out(out_status, st);
+                return Ok(core::ptr::null_mut());
+            }
+        };
+        let program = effect_map! {
+            program: s.scalar_i64_effect(prepared),
+            map: |val| {
+                let mut out = SqlOpOutcome::ok();
+                out.i64_val = val;
+                out
+            },
+        };
+        Ok(spawn_regional_effect(
+            &inner,
+            mojo_wake_ctx,
+            mojo_wake_fn,
+            None,
+            out_status,
+            program,
+        ))
+    })
+    .unwrap_or_else(|| {
+        write_status_out(out_status, SqlStatus::Defect);
+        core::ptr::null_mut()
+    })
+}
+
+/// Execute a parameterized DML/DDL statement against the locked exclusive migration recovery transaction.
+///
+/// # Safety
+/// `session` and `sql` must be valid non-null pointers; `params` valid for `param_count`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn effect_sql_recovery_execute_start(
+    session: *const SqlRecoverySessionHandle,
+    sql: *const MojoSlice,
+    params: *const SqlParam,
+    param_count: usize,
+    mojo_wake_ctx: *mut c_void,
+    mojo_wake_fn: MojoWakeFn,
+    out_status: *mut i32,
+) -> *mut SqlAsyncOp {
+    catch_ffi(|| {
+        // SAFETY: caller guarantees `session` is null or a live regional `SqlRecoverySessionHandle`.
+        let Some(s) = (unsafe { regional_as_ref::<SqlRecoverySessionHandle>(session.cast()) })
+        else {
+            write_status_out(out_status, SqlStatus::Invalid);
+            return Ok(core::ptr::null_mut());
+        };
+        let inner = Arc::clone(&s.client);
+        // SAFETY: validated caller pointers.
+        let (sql_str, param_slice) = match unsafe { parse_sql_and_params(sql, params, param_count) }
+        {
+            Ok(pair) => pair,
+            Err(st) => {
+                write_status_out(out_status, st);
+                return Ok(core::ptr::null_mut());
+            }
+        };
+        let prepared = match inner.prepare_statement(sql_str, param_slice) {
+            Ok(p) => p,
+            Err(st) => {
+                write_status_out(out_status, st);
+                return Ok(core::ptr::null_mut());
+            }
+        };
+        let program = effect_map! {
+            program: s.execute_effect(prepared),
+            map: |affected| {
+                let mut out = SqlOpOutcome::ok();
+                out.u64_val = affected;
+                out
+            },
+        };
+        Ok(spawn_regional_effect(
+            &inner,
+            mojo_wake_ctx,
+            mojo_wake_fn,
+            None,
+            out_status,
+            program,
+        ))
+    })
+    .unwrap_or_else(|| {
+        write_status_out(out_status, SqlStatus::Defect);
+        core::ptr::null_mut()
+    })
+}
+
+/// Settle and linearly consume a `SqlRecoverySessionHandle`.
+///
+/// Accepts `SQL_RECOVERY_STEP_APPLIED`, `SQL_RECOVERY_STEP_NOT_APPLIED`, or `SQL_RECOVERY_ABORT`.
+/// Caller MUST NOT call `effect_sql_recovery_destroy` after passing `session` here.
+///
+/// # Safety
+/// `session` must be a unique live pointer from `effect_sql_migrator_recover_begin_start`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn effect_sql_recovery_settle_start(
+    session: *mut SqlRecoverySessionHandle,
+    decision_code: u8,
+    mojo_wake_ctx: *mut c_void,
+    mojo_wake_fn: MojoWakeFn,
+    out_status: *mut i32,
+) -> *mut SqlAsyncOp {
+    catch_ffi(|| {
+        // SAFETY: caller transfers sole ownership of `session` to this consuming settle call.
+        let owned = unsafe { regional_from_raw::<SqlRecoverySessionHandle>(session.cast()) };
+        let Some(handle) = owned else {
+            write_status_out(out_status, SqlStatus::Invalid);
+            return Ok(core::ptr::null_mut());
+        };
+        let inner = Arc::clone(&handle.client);
+        let program = effect_map! {
+            program: inner.maybe_observe(
+                SqlOperation::Migration,
+                handle.settle_effect(decision_code),
+                count_none,
+            ),
+            map: |()| SqlOpOutcome::ok(),
+        };
+        Ok(spawn_regional_effect(
+            &inner,
+            mojo_wake_ctx,
+            mojo_wake_fn,
+            None,
+            out_status,
+            program,
+        ))
+    })
+    .unwrap_or_else(|| {
+        write_status_out(out_status, SqlStatus::Defect);
+        core::ptr::null_mut()
+    })
+}
+
+/// Destroy an unsettled `SqlRecoverySessionHandle` (implicitly rolling back its locked transaction).
+///
+/// # Safety
+/// `session` must be null or a unique unconsumed pointer from `effect_sql_migrator_recover_begin_start`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn effect_sql_recovery_destroy(session: *mut SqlRecoverySessionHandle) {
+    let _ = catch_ffi(|| {
+        // SAFETY: caller transfers sole ownership of the regional `SqlRecoverySessionHandle`.
+        drop(unsafe { regional_from_raw::<SqlRecoverySessionHandle>(session.cast()) });
+        Ok(())
+    });
+}
+
+/// Start non-blocking runtime `SqlVerifier` against an ephemeral `:memory:` Turso database.
+///
+/// Verifies migrations (`up` + optional `down` reversibility) and `describe()`-checks every
+/// query in `queries`. Returns a regional `SqlVerificationSummary` handle on success.
+///
+/// # Safety
+/// `client` must be valid; `entries` valid for `entry_count`; `queries` valid for `query_count`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn effect_sql_verify_catalog_start(
+    client: *const SqlBridgeClient,
+    journal_name: *const MojoSlice,
+    entries: *const SqlMigrationEntry,
+    entry_count: usize,
+    queries: *const SqlVerificationQueryEntry,
+    query_count: usize,
+    verify_reversibility: u8,
+    mojo_wake_ctx: *mut c_void,
+    mojo_wake_fn: MojoWakeFn,
+    out_status: *mut i32,
+) -> *mut SqlAsyncOp {
+    catch_ffi(|| {
+        if (entry_count > 0 && entries.is_null()) || (query_count > 0 && queries.is_null()) {
+            write_status_out(out_status, SqlStatus::Invalid);
+            return Ok(core::ptr::null_mut());
+        }
+        // SAFETY: caller guarantees `client` is null or a live regional `SqlBridgeClient`.
+        let Some(client_ref) = (unsafe { regional_as_ref::<SqlBridgeClient>(client.cast()) })
+        else {
+            write_status_out(out_status, SqlStatus::Invalid);
+            return Ok(core::ptr::null_mut());
+        };
+        let inner = Arc::clone(client_ref.inner());
+        let journal = if journal_name.is_null() {
+            ""
+        } else {
+            // SAFETY: caller guarantees `journal_name` is readable.
+            let slice = unsafe { *journal_name };
+            let Some(bytes) = (unsafe { slice.as_bytes() }) else {
+                write_status_out(out_status, SqlStatus::Invalid);
+                return Ok(core::ptr::null_mut());
+            };
+            let Ok(s) = core::str::from_utf8(bytes) else {
+                write_status_out(out_status, SqlStatus::Invalid);
+                return Ok(core::ptr::null_mut());
+            };
+            s
+        };
+        let entry_slice = if entry_count == 0 {
+            &[]
+        } else {
+            // SAFETY: validated non-null `entries` with `entry_count` items.
+            unsafe { core::slice::from_raw_parts(entries, entry_count) }
+        };
+        let query_slice = if query_count == 0 {
+            &[]
+        } else {
+            // SAFETY: validated non-null `queries` with `query_count` items.
+            unsafe { core::slice::from_raw_parts(queries, query_count) }
+        };
+        // SAFETY: entry slices remain valid for `build_migration_catalog`.
+        let catalog = match unsafe { build_migration_catalog(journal, entry_slice) } {
+            Ok(c) => c,
+            Err(meta) => {
+                write_status_out(out_status, meta.status);
+                return Ok(core::ptr::null_mut());
+            }
+        };
+        // SAFETY: query slices remain valid for `parse_verification_queries`.
+        let parsed_queries = match unsafe { parse_verification_queries(query_slice) } {
+            Ok(q) => q,
+            Err(meta) => {
+                write_status_out(out_status, meta.status);
+                return Ok(core::ptr::null_mut());
+            }
+        };
+        let storage = match inner.construction() {
+            Ok(storage) => storage,
+            Err(mem) => {
+                write_status_out(out_status, SqlStatus::from_memory(mem));
+                return Ok(core::ptr::null_mut());
+            }
+        };
+        let place_inner = Arc::clone(&inner);
+        let program = effect_map! {
+            program: verifier_catalog_effect(
+                &storage,
+                catalog,
+                parsed_queries,
+                verify_reversibility != 0,
+            ),
+            map: move |summary| {
+                let verified_count = summary.queries_verified as u64;
+                match place_inner.into_regional(summary, REGION_SQL_META) {
+                    Ok(raw) => {
+                        let mut out = SqlOpOutcome::ok();
+                        out.u64_val = verified_count;
+                        out.handle = raw.cast::<c_void>();
+                        out
+                    }
+                    Err(st) => SqlOpOutcome::from_status(st),
+                }
+            },
+        };
+        Ok(spawn_regional_effect(
+            &inner,
+            mojo_wake_ctx,
+            mojo_wake_fn,
+            Some(drop_verify_summary),
+            out_status,
+            program,
+        ))
+    })
+    .unwrap_or_else(|| {
+        write_status_out(out_status, SqlStatus::Defect);
+        core::ptr::null_mut()
+    })
+}
+
+/// Read `SqlVerificationSummary` from a regional handle returned by `effect_sql_verify_catalog_start`.
+///
+/// # Safety
+/// `summary` and `out_summary` must be valid non-null pointers.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn effect_sql_verify_summary_read(
+    summary: *const SqlVerificationSummary,
+    out_summary: *mut SqlVerificationSummary,
+) -> i32 {
+    catch_ffi(|| {
+        if out_summary.is_null() {
+            return Ok(SqlStatus::Invalid.as_i32());
+        }
+        // SAFETY: caller guarantees `summary` is null or a live regional `SqlVerificationSummary`.
+        let Some(s) = (unsafe { regional_as_ref::<SqlVerificationSummary>(summary.cast()) }) else {
+            return Ok(SqlStatus::Invalid.as_i32());
+        };
+        // SAFETY: caller supplied writable `out_summary`.
+        unsafe { out_summary.write(*s) };
+        Ok(SqlStatus::Ok.as_i32())
+    })
+    .unwrap_or_else(|| SqlStatus::Defect.as_i32())
+}
+
+/// Destroy a regional `SqlVerificationSummary` handle.
+///
+/// # Safety
+/// `summary` must be null or a unique pointer returned by `effect_sql_verify_catalog_start`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn effect_sql_verify_summary_destroy(summary: *mut SqlVerificationSummary) {
+    let _ = catch_ffi(|| {
+        // SAFETY: caller transfers sole ownership of the regional `SqlVerificationSummary`.
+        let _ = unsafe { regional_from_raw::<SqlVerificationSummary>(summary.cast()) };
+        Ok(())
+    });
 }
 
 /// Destroy a `SqlMigratorHandle`.

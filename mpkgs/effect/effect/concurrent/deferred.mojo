@@ -40,8 +40,8 @@ struct DeferredError(Copyable, Movable, Writable):
 
 
 struct _WaitRecord(Movable):
-    var next: Optional[Pointer[Self, MutUntrackedOrigin]]
-    var previous: Optional[Pointer[Self, MutUntrackedOrigin]]
+    var next: Optional[Pointer[Self, MutUnsafeUntrackedOrigin]]
+    var previous: Optional[Pointer[Self, MutUnsafeUntrackedOrigin]]
     var handle: Optional[AnyCoroutine]
     var driver_wake: Optional[_RunWake]
     var linked: Bool
@@ -64,7 +64,7 @@ struct _State[A: Movable & Deinitable, E: Movable & Deinitable](Movable):
     var published: Atomic[Int64]
     var consumed: Bool
     var observers: Int
-    var head: Optional[Pointer[_WaitRecord, MutUntrackedOrigin]]
+    var head: Optional[Pointer[_WaitRecord, MutUnsafeUntrackedOrigin]]
 
     def __init__(out self):
         self.lock = BlockingSpinLock()
@@ -99,7 +99,7 @@ struct _State[A: Movable & Deinitable, E: Movable & Deinitable](Movable):
         self.lock_owner = 0
         _ = self.lock.unlock(key)
 
-    def unlink(mut self, record: Pointer[_WaitRecord, MutUntrackedOrigin]):
+    def unlink(mut self, record: Pointer[_WaitRecord, MutUnsafeUntrackedOrigin]):
         # Caller holds lock. The registration owner keeps record initialized
         # until unlink finishes; linked pointers never outlive that owner.
         if not record[].linked:
@@ -116,7 +116,7 @@ struct _State[A: Movable & Deinitable, E: Movable & Deinitable](Movable):
 
     def take_notification(
         mut self,
-        record: Pointer[_WaitRecord, MutUntrackedOrigin],
+        record: Pointer[_WaitRecord, MutUnsafeUntrackedOrigin],
     ) -> Tuple[Optional[AnyCoroutine], Optional[_RunWake]]:
         self.unlink(record)
         var handle = record[].handle
@@ -126,7 +126,7 @@ struct _State[A: Movable & Deinitable, E: Movable & Deinitable](Movable):
             driver = record[].driver_wake.take()
         return handle, driver^
 
-    def cancel(mut self, record: Pointer[_WaitRecord, MutUntrackedOrigin]):
+    def cancel(mut self, record: Pointer[_WaitRecord, MutUnsafeUntrackedOrigin]):
         self.acquire()
         record[].cancelled.store[ordering=Ordering.release](1)
         var handle, driver = self.take_notification(record)
@@ -225,11 +225,11 @@ struct PreparedExitBorrow[
     """Scoped immutable borrow of the retained outcome cell while its guard is held.
     """
 
-    var _state: Pointer[_State[Self.A, Self.E], MutUntrackedOrigin]
+    var _state: Pointer[_State[Self.A, Self.E], MutUnsafeUntrackedOrigin]
     var _held: Bool
 
     def __init__(
-        out self, state: Pointer[_State[Self.A, Self.E], MutUntrackedOrigin]
+        out self, state: Pointer[_State[Self.A, Self.E], MutUnsafeUntrackedOrigin]
     ):
         self._state = state
         self._held = True
@@ -243,7 +243,11 @@ struct PreparedExitBorrow[
             self._state[].inspection.unlock()
 
     def get(ref self) -> ref[self] Exit[Self.A, Self.E]:
-        return self._state[].outcome.value()
+        var pointer = Pointer(to=self._state[].outcome.value())
+        # SAFETY: this guard holds inspection.lock() pinning the immutable outcome.
+        return Pointer[Exit[Self.A, Self.E], origin_of(self)](
+            unsafe_from_address=Int(pointer)
+        )[]
 
 
 struct PreparedDeferredError(Copyable, Movable, Writable):

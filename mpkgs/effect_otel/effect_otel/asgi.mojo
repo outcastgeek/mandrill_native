@@ -127,15 +127,13 @@ struct OtelRequestContext(Copyable, Movable, UnsafeAuditedCapture, Writable):
     def from_scope(scope: AsgiScope) -> Optional[Self]:
         """Extract `OtelRequestContext` from `scope.find_extension(EXT_OTEL_CONTEXT)`.
         """
-        var maybe = scope.find_extension(EXT_OTEL_CONTEXT)
-        if not maybe:
+        guard case .some(ext) = scope.find_extension(EXT_OTEL_CONTEXT) else:
             return None
-        var ext = maybe.value()
         if Int(
             ext.data.len
         ) < PROJECTED_OTEL_HEADER_BYTES or ext.data.data == c_size_t(0):
             return None
-        var base = Pointer[UInt8, ImmUntrackedOrigin](
+        var base = Pointer[UInt8, ImmUnsafeUntrackedOrigin](
             unsafe_from_address=Int(ext.data.data)
         )
         var version = base[unsafe_offset=0]

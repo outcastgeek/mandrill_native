@@ -1984,7 +1984,7 @@ unsafe extern "C" fn phase0a_poll(mojo_driver: *mut c_void) -> i32 {
     }
 }
 
-unsafe extern "C" fn phase0a_cancel(_mojo_driver: *mut c_void) {}
+const unsafe extern "C" fn phase0a_cancel(_mojo_driver: *mut c_void) {}
 
 unsafe extern "C" fn phase0a_destroy(mojo_driver: *mut c_void) {
     if !mojo_driver.is_null() {

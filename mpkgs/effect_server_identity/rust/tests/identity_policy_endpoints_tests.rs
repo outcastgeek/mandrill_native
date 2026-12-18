@@ -188,7 +188,7 @@ unsafe extern "C" fn tracked_drop_ctx(ctx: *mut c_void) {
     state.dropped.fetch_add(1, Ordering::SeqCst);
 }
 
-fn default_capacities() -> IdentityCapacities {
+const fn default_capacities() -> IdentityCapacities {
     IdentityCapacities {
         workflow_admission: 8,
         password_workers: 2,
@@ -206,7 +206,7 @@ fn default_capacities() -> IdentityCapacities {
     }
 }
 
-fn demand_to_budget(demand: &IdentityDemand, extra: usize) -> IdentitySegmentBudget {
+const fn demand_to_budget(demand: &IdentityDemand, extra: usize) -> IdentitySegmentBudget {
     IdentitySegmentBudget {
         total_segment_bytes: demand.min_total_segment_bytes + extra,
         alignment: demand.required_alignment,
@@ -219,7 +219,12 @@ fn demand_to_budget(demand: &IdentityDemand, extra: usize) -> IdentitySegmentBud
     }
 }
 
-fn make_identity_config(xml: &str, policies: u32, capabilities: u32) -> IdentityConfig {
+const fn make_identity_config(
+    xml: &str,
+    policies: u32,
+    capabilities: u32,
+    admin_rules: &[effect_server_identity_bridge::abi::IdentityAdminPolicyRule],
+) -> IdentityConfig {
     IdentityConfig {
         self_lifetime_secs: 600,
         recent_lifetime_secs: 180,
@@ -244,10 +249,17 @@ fn make_identity_config(xml: &str, policies: u32, capabilities: u32) -> Identity
         passkey_origin: MojoSlice::from_bytes(b"http://localhost"),
         external_shared_secret: MojoSlice::from_bytes(b"policy-test-ext-secret"),
         key_repo_owner: MojoSlice::from_bytes(b"policy-test-host"),
+        default_registration_roles: MojoSlice::empty(),
+        admin_policies_ptr: if admin_rules.is_empty() {
+            core::ptr::null()
+        } else {
+            admin_rules.as_ptr()
+        },
+        admin_policies_len: admin_rules.len(),
     }
 }
 
-fn default_asgi_tokio_cfg() -> AsgiTokioConfig {
+const fn default_asgi_tokio_cfg() -> AsgiTokioConfig {
     AsgiTokioConfig {
         worker_threads: 2,
         max_blocking_threads: 4,
@@ -263,7 +275,7 @@ fn default_asgi_tokio_cfg() -> AsgiTokioConfig {
     }
 }
 
-fn default_asgi_capacities() -> AsgiHostCapacities {
+const fn default_asgi_capacities() -> AsgiHostCapacities {
     AsgiHostCapacities {
         max_connections: 8,
         max_concurrent_requests: 8,
@@ -328,7 +340,7 @@ fn extract_cookie_pair(set_cookie_header: &str) -> String {
         .map_or_else(String::new, |part| part.trim().to_owned())
 }
 
-fn make_req(kind: u8, primary: &[u8], secondary: &[u8]) -> IdentityAuthRequirement {
+const fn make_req(kind: u8, primary: &[u8], secondary: &[u8]) -> IdentityAuthRequirement {
     IdentityAuthRequirement {
         kind,
         pad: [0; 7],
@@ -408,12 +420,12 @@ unsafe extern "C" fn simple_ok_start(
     AsgiStatus::DoneQuickReply.as_i32()
 }
 
-unsafe extern "C" fn noop_poll(_: *mut c_void) -> i32 {
+const unsafe extern "C" fn noop_poll(_: *mut c_void) -> i32 {
     AsgiStatus::Ok.as_i32()
 }
-unsafe extern "C" fn noop_cancel(_: *mut c_void) {}
-unsafe extern "C" fn noop_destroy(_: *mut c_void) {}
-unsafe extern "C" fn noop_wake(_: *mut c_void) {}
+const unsafe extern "C" fn noop_cancel(_: *mut c_void) {}
+const unsafe extern "C" fn noop_destroy(_: *mut c_void) {}
+const unsafe extern "C" fn noop_wake(_: *mut c_void) {}
 
 async fn send_http1_with_body(
     port: u16,
@@ -744,7 +756,33 @@ fn live_asgi_method_exact_route_id_allow_anonymous_and_multi_requirements() -> T
     let id_alloc = TrackedAllocState::new(id_budget.total_segment_bytes);
     let id_vt = TrackedAllocState::vtable(&id_alloc);
     let xml = keyring_xml_v1();
-    let id_cfg = make_identity_config(&xml, POL_ALL, CAP_ALL);
+    let admin_rules = [
+        effect_server_identity_bridge::abi::IdentityAdminPolicyRule {
+            op_kind: effect_server_identity_bridge::abi::PERM_OP_ROLE_CREATE,
+            req_kind: effect_server_identity_bridge::abi::AUTH_REQ_ROLE,
+            require_recent: 0,
+            pad: [0; 5],
+            primary: MojoSlice::from_bytes(b"SuperAdmin"),
+            secondary: MojoSlice::empty(),
+        },
+        effect_server_identity_bridge::abi::IdentityAdminPolicyRule {
+            op_kind: effect_server_identity_bridge::abi::PERM_OP_MEMBERSHIP_ADD,
+            req_kind: effect_server_identity_bridge::abi::AUTH_REQ_ROLE,
+            require_recent: 0,
+            pad: [0; 5],
+            primary: MojoSlice::from_bytes(b"SuperAdmin"),
+            secondary: MojoSlice::empty(),
+        },
+        effect_server_identity_bridge::abi::IdentityAdminPolicyRule {
+            op_kind: effect_server_identity_bridge::abi::PERM_OP_ACCOUNT_MUTATION,
+            req_kind: effect_server_identity_bridge::abi::AUTH_REQ_ROLE,
+            require_recent: 0,
+            pad: [0; 5],
+            primary: MojoSlice::from_bytes(b"SuperAdmin"),
+            secondary: MojoSlice::empty(),
+        },
+    ];
+    let id_cfg = make_identity_config(&xml, POL_ALL, CAP_ALL, &admin_rules);
     let mut id_st = -1;
     let id_handle_ptr = unsafe {
         effect_identity_create_memory(
@@ -796,6 +834,26 @@ fn live_asgi_method_exact_route_id_allow_anonymous_and_multi_requirements() -> T
             let split = inner.split_completed_login(l_r.primary_grant_id);
             let self_g = split.primary_grant_id;
             unsafe { effect_identity_grant_release(id_handle_ptr, split.secondary_grant_id) };
+
+            // Bootstrap SuperAdmin onto rich_user via the single-use startup bootstrap gate.
+            let boot_gid = inner
+                .acquire_bootstrap_grant()
+                .map_err(|e| format!("acquire bootstrap: {e:?}"))?;
+            let boot = inner
+                .op_bootstrap_apply(
+                    boot_gid,
+                    effect_server_identity_bridge::service::ParsedBootstrapPlan {
+                        roles: vec!["SuperAdmin".to_owned()],
+                        role_claims: Vec::new(),
+                        accounts: vec![(
+                            "rich_user".to_owned(),
+                            "RichPass-123!".to_owned(),
+                            vec!["SuperAdmin".to_owned()],
+                        )],
+                    },
+                )
+                .await;
+            assert_eq!(boot.status, IdentityStatus::Ok.as_i32());
 
             // Create Admin role and assign to rich_user
             let auth_role = inner
@@ -860,9 +918,21 @@ fn live_asgi_method_exact_route_id_allow_anonymous_and_multi_requirements() -> T
                 ("custom_perm", "ledger.approve"),
                 ("permission", "POST /reports"),
             ] {
+                let auth_uc = inner
+                    .run_identity_effect(inner.effect_authorize_once(
+                        self_g,
+                        "accounts.claim.add".to_owned(),
+                        "account".to_owned(),
+                        effect_server_identity_bridge::abi::PERM_TARGET_ACCOUNT,
+                        rich_uid,
+                        effect_server_identity_bridge::abi::PERM_OP_ACCOUNT_MUTATION,
+                        false,
+                    ))
+                    .await;
+                assert_eq!(auth_uc.status, IdentityStatus::Ok.as_i32());
                 let mut_c = inner
                     .run_identity_effect(inner.effect_mutate_user_claim(
-                        self_g,
+                        auth_uc.primary_grant_id,
                         uid_obj,
                         ct.to_owned(),
                         cv.to_owned(),
@@ -1263,7 +1333,7 @@ fn live_d19_identity_endpoints_mount_under_auth_prefix_and_zero_leak() -> TestRe
     let id_alloc = TrackedAllocState::new(id_budget.total_segment_bytes);
     let id_vt = TrackedAllocState::vtable(&id_alloc);
     let xml = keyring_xml_v1();
-    let id_cfg = make_identity_config(&xml, POL_ALL, CAP_ALL);
+    let id_cfg = make_identity_config(&xml, POL_ALL, CAP_ALL, &[]);
     let mut id_st = -1;
     let id_handle_ptr = unsafe {
         effect_identity_create_memory(

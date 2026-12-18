@@ -76,8 +76,8 @@ def _memory(error: MemoryError) -> ClockWaitError:
 
 struct _Timer(Movable):
     var deadline: Duration
-    var previous: Optional[Pointer[Self, MutUntrackedOrigin]]
-    var next: Optional[Pointer[Self, MutUntrackedOrigin]]
+    var previous: Optional[Pointer[Self, MutUnsafeUntrackedOrigin]]
+    var next: Optional[Pointer[Self, MutUnsafeUntrackedOrigin]]
     var linked: Bool
     var elapsed: Bool
     var settlement: Optional[SharedSlot[_Advance]]
@@ -96,8 +96,8 @@ struct _Timer(Movable):
 
 
 struct _Advance(Movable):
-    var previous: Optional[Pointer[Self, MutUntrackedOrigin]]
-    var next: Optional[Pointer[Self, MutUntrackedOrigin]]
+    var previous: Optional[Pointer[Self, MutUnsafeUntrackedOrigin]]
+    var next: Optional[Pointer[Self, MutUnsafeUntrackedOrigin]]
     var linked: Bool
     var acknowledged: Bool
 
@@ -111,9 +111,9 @@ struct _Advance(Movable):
 struct _State(Movable):
     var gate: BlockingSpinLock
     var now: Duration
-    var timers: Optional[Pointer[_Timer, MutUntrackedOrigin]]
-    var advances: Optional[Pointer[_Advance, MutUntrackedOrigin]]
-    var last_advance: Optional[Pointer[_Advance, MutUntrackedOrigin]]
+    var timers: Optional[Pointer[_Timer, MutUnsafeUntrackedOrigin]]
+    var advances: Optional[Pointer[_Advance, MutUnsafeUntrackedOrigin]]
+    var last_advance: Optional[Pointer[_Advance, MutUnsafeUntrackedOrigin]]
     var pending: Int
 
     def __init__(out self, initial: Duration):
@@ -125,11 +125,11 @@ struct _State(Movable):
         self.pending = 0
 
 
-comptime _StatePointer = Pointer[_State, MutUntrackedOrigin]
+comptime _StatePointer = Pointer[_State, MutUnsafeUntrackedOrigin]
 
 
 def _unlink_timer(
-    state: _StatePointer, timer: Pointer[_Timer, MutUntrackedOrigin]
+    state: _StatePointer, timer: Pointer[_Timer, MutUnsafeUntrackedOrigin]
 ):
     # SAFETY: caller owns the clock gate. ClockWait retains the timer's stable
     # admitted lease until unlink completes; the list holds no dangling owner.
@@ -148,7 +148,7 @@ def _unlink_timer(
 
 
 def _unlink_advance(
-    state: _StatePointer, advance: Pointer[_Advance, MutUntrackedOrigin]
+    state: _StatePointer, advance: Pointer[_Advance, MutUnsafeUntrackedOrigin]
 ):
     # SAFETY: caller owns gate; advancement owner retains the stable record.
     if not advance[].linked:
@@ -254,7 +254,7 @@ struct ClockWait(PendingOperation, UnsafeAuditedCapture):
             var pointer = state._unsafe_mut_pointer()
             with BlockingScopedLock(pointer[].gate):
                 if case .some(ref timer) = self._timer:
-                    var pointer_to_timer = Pointer[_Timer, MutUntrackedOrigin](
+                    var pointer_to_timer = Pointer[_Timer, MutUnsafeUntrackedOrigin](
                         unsafe_from_address=timer.address()
                     )
                     _unlink_timer(pointer, pointer_to_timer)
@@ -526,12 +526,12 @@ struct PreparedClock(Clock, UnsafeAuditedCapture):
                 deadline = pointer[].now.checked_add(duration)
             except error:
                 raise ClockWaitError(ClockWaitError.Overflow)
-            var record = Pointer[_Timer, MutUntrackedOrigin](
+            var record = Pointer[_Timer, MutUnsafeUntrackedOrigin](
                 unsafe_from_address=timer.address()
             )
             record[].deadline = deadline
             var cursor = pointer[].timers
-            var previous: Optional[Pointer[_Timer, MutUntrackedOrigin]] = None
+            var previous: Optional[Pointer[_Timer, MutUnsafeUntrackedOrigin]] = None
             while case .some(current) = cursor:
                 if deadline < current[].deadline:
                     break

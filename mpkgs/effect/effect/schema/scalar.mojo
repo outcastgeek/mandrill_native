@@ -739,7 +739,7 @@ def _ast[
 def _scalar_ast[
     S: _ScalarShape
 ](memory: PreparedMemory) raises SchemaIssue -> SchemaAst:
-    var kind: Int
+    var kind: PrimitiveShape
     comptime if S == _Null:
         kind = PrimitiveShape.null
     elif S == _Bool:

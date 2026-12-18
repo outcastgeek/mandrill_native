@@ -5,7 +5,7 @@ through exact primitive identity or an explicit unsafe ownership audit hook.
 """
 from std.reflection import reflect
 from std.atomic import Atomic
-from std.builtin.enum_like import EnumLike
+from std.builtin._enum import EnumLike
 from std.builtin.tuple import __TupleLike
 from std.builtin.variadics import _MLIR
 from std.utils import Variant
@@ -134,6 +134,10 @@ def require_owned_capture[T: AnyType]():
         comptime fields = reflect[T].field_types()
         comptime for index in range(reflect[T].field_count()):
             require_owned_capture[fields[index]]()
+    elif conforms_to(T, EnumLike):
+        comptime cases = TypeList[Trait=AnyType, T._enum_case_types]()
+        comptime for index in range(len(cases)):
+            require_owned_capture[cases[index]]()
     else:
         comptime assert False, (
             "stored capture contains a borrowed reference or opaque field "

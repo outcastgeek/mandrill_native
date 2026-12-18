@@ -9,7 +9,7 @@ from effect_otel import (
 
 
 @export("effect_otel_native_demand_smoke")
-def native_otel_demand_smoke(spans: Int32) abi("C") -> Int32:
+def native_otel_demand_smoke(spans: Int32) abi(.c) -> Int32:
     """Return 1 when C-ABI layout locks and Rust OTel demand query succeed, 0 on error.
     """
     assert_otel_c_abi_layouts()

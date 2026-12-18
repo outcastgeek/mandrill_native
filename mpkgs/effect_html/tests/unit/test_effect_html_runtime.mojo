@@ -68,14 +68,13 @@ from asgi import (
     AsgiTokioConfig,
     AsgiTokioRuntime,
     CAsgiQuickReply,
-    HTTP_DONE,
-    HTTP_STREAMING,
     HasAsgiHostMemory,
     HasAsgiPayloadMemory,
     HasAsgiRequest,
     HasAsgiRequestBinding,
     HasTokioRuntime,
     HostPolicy,
+    HttpPhase,
     HttpResponseHandle,
     HttpStatus,
     RouteEntry,
@@ -212,7 +211,7 @@ def test_security_and_escaping() raises:
     var mark = sink.checkpoint()
     sink.write_escaped_text(nul_s)
     assert_true(sink.has_error())
-    assert_true(sink.error().value().is_null_byte())
+    assert_equal(sink.error(), HtmlError.null_byte())
     assert_equal(sink.written_len(), mark)
 
     # URL sanitization (javascript: / vbscript: case-insensitive + control chars)
@@ -237,7 +236,7 @@ def test_security_and_escaping() raises:
     var ssink = HtmlSink(Span(sbuf))
     ssink.write_strict_url(StringSpan("JavaScript:evil()"))
     assert_true(ssink.has_error())
-    assert_true(ssink.error().value().is_unsafe_url())
+    assert_equal(ssink.error(), HtmlError.unsafe_url())
 
     # Raw-text breakouts (</script, </style, <!-- case-insensitive)
     var rbuf1 = Array[UInt8, 128](fill=UInt8(0))
@@ -246,35 +245,35 @@ def test_security_and_escaping() raises:
         rs1
     )
     assert_true(rs1.has_error())
-    assert_true(rs1.error().value().is_raw_text_breakout())
+    assert_equal(rs1.error(), HtmlError.raw_text_breakout())
     assert_equal(rs1.written_len(), 0)
 
     var rbuf2 = Array[UInt8, 128](fill=UInt8(0))
     var rs2 = HtmlSink(Span(rbuf2))
     h.style_inline((), StringSpan("a{color:red}</STYLE>")).emit_node(rs2)
     assert_true(rs2.has_error())
-    assert_true(rs2.error().value().is_raw_text_breakout())
+    assert_equal(rs2.error(), HtmlError.raw_text_breakout())
     assert_equal(rs2.written_len(), 0)
 
     var rbuf3 = Array[UInt8, 128](fill=UInt8(0))
     var rs3 = HtmlSink(Span(rbuf3))
     h.script_inline((), StringSpan("var s = '<!--';")).emit_node(rs3)
     assert_true(rs3.has_error())
-    assert_true(rs3.error().value().is_raw_text_breakout())
+    assert_equal(rs3.error(), HtmlError.raw_text_breakout())
 
     # Comment breakouts (--> and --!>)
     var cbuf1 = Array[UInt8, 64](fill=UInt8(0))
     var cs1 = HtmlSink(Span(cbuf1))
     h.comment(StringSpan("hello --> world")).emit_node(cs1)
     assert_true(cs1.has_error())
-    assert_true(cs1.error().value().is_comment_breakout())
+    assert_equal(cs1.error(), HtmlError.comment_breakout())
     assert_equal(cs1.written_len(), 0)
 
     var cbuf2 = Array[UInt8, 64](fill=UInt8(0))
     var cs2 = HtmlSink(Span(cbuf2))
     h.comment(StringSpan("hello --!> world")).emit_node(cs2)
     assert_true(cs2.has_error())
-    assert_true(cs2.error().value().is_comment_breakout())
+    assert_equal(cs2.error(), HtmlError.comment_breakout())
 
     # Script-safe JSON escaping
     var sj = _render_str(h.script_json((), StringSpan('{"v":"</script>&>"}')))
@@ -293,7 +292,7 @@ def test_security_and_escaping() raises:
         dsink
     )
     assert_true(dsink.has_error())
-    assert_true(dsink.error().value().is_invalid_attribute_name())
+    assert_equal(dsink.error(), HtmlError.invalid_attribute_name())
 
 
 # ---------------------------------------------------------------------------
@@ -808,7 +807,7 @@ def _html_to_asgi_err(var err: HtmlError) -> AsgiError:
 
 
 def _noop_done(
-    cap: Int, var done: HttpResponseHandle[HTTP_DONE, False, True]
+    cap: Int, var done: HttpResponseHandle[HttpPhase.complete, False, True]
 ) -> NoneType:
     return None
 
@@ -849,7 +848,7 @@ def _fast_sync_html(
     return ASGI_PENDING
 
 
-def _compute_slot_job(ctx: c_size_t) abi("C") -> Int32:
+def _compute_slot_job(ctx: c_size_t) abi(.c) -> Int32:
     return Int32(42)
 
 
@@ -877,16 +876,18 @@ def _render_stream_slot(
 
 
 def _sse_step_finish(
-    cap: Int,
-    var handle: HttpResponseHandle[HTTP_STREAMING, False, True],
+    var cap: Int,
+    var handle: HttpResponseHandle[HttpPhase.body_streaming, False, True],
     mut env: _LiveEnv,
 ) -> Effect[NoneType, AsgiError, _LiveEnv]:
+    _ = cap
     var c: EffectConstruction[AsgiError, _LiveEnv]
     try:
         c = EffectConstruction[AsgiError, _LiveEnv](
             env.memory().try_clone(), _asgi_on_mem
         )
     except mem_err:
+        handle^.abort()
         return Effect[NoneType, AsgiError, _LiveEnv].refused(
             mem_err^, _asgi_on_mem
         )
@@ -896,28 +897,33 @@ def _sse_step_finish(
 
 
 def _sse_step_signals(
-    cap: Int,
-    var handle: HttpResponseHandle[HTTP_STREAMING, False, True],
+    var cap: Int,
+    var handle: HttpResponseHandle[HttpPhase.body_streaming, False, True],
     mut env: _LiveEnv,
 ) -> Effect[NoneType, AsgiError, _LiveEnv]:
+    _ = cap
     var c: EffectConstruction[AsgiError, _LiveEnv]
     try:
         c = EffectConstruction[AsgiError, _LiveEnv](
             env.memory().try_clone(), _asgi_on_mem
         )
     except mem_err:
+        handle^.abort()
         return Effect[NoneType, AsgiError, _LiveEnv].refused(
             mem_err^, _asgi_on_mem
         )
     try:
-        return send_datastar_patch_signals[AsgiError, _LiveEnv](
+        return send_datastar_patch_signals[
+            Int, NoneType, AsgiError, _LiveEnv, _sse_step_finish
+        ](
             handle^,
             c,
             _asgi_id_err,
             StringSpan('{"ready":true}'),
             env.asgi_payload_allocator(),
             512,
-        ).flat_map_with_storage[Int, NoneType, _sse_step_finish](c, 0)
+            0,
+        )
     except html_err:
         return Effect[NoneType, AsgiError, _LiveEnv].fail_once[_asgi_on_mem](
             _html_to_asgi_err(html_err^), c.memory()
@@ -925,16 +931,18 @@ def _sse_step_signals(
 
 
 def _sse_step_elements(
-    cap: Int,
-    var handle: HttpResponseHandle[HTTP_STREAMING, False, True],
+    var cap: Int,
+    var handle: HttpResponseHandle[HttpPhase.started, False, True],
     mut env: _LiveEnv,
 ) -> Effect[NoneType, AsgiError, _LiveEnv]:
+    _ = cap
     var c: EffectConstruction[AsgiError, _LiveEnv]
     try:
         c = EffectConstruction[AsgiError, _LiveEnv](
             env.memory().try_clone(), _asgi_on_mem
         )
     except mem_err:
+        handle^.abort()
         return Effect[NoneType, AsgiError, _LiveEnv].refused(
             mem_err^, _asgi_on_mem
         )
@@ -944,7 +952,7 @@ def _sse_step_elements(
     )
     try:
         return send_datastar_patch_elements[
-            type_of(patch), AsgiError, _LiveEnv
+            type_of(patch), Int, NoneType, AsgiError, _LiveEnv, _sse_step_signals
         ](
             handle^,
             c,
@@ -953,10 +961,7 @@ def _sse_step_elements(
             StringSpan("#feed"),
             env.asgi_payload_allocator(),
             512,
-        ).flat_map_with_storage[
-            Int, NoneType, _sse_step_signals
-        ](
-            c, 0
+            0,
         )
     except html_err:
         return Effect[NoneType, AsgiError, _LiveEnv].fail_once[_asgi_on_mem](
@@ -1280,9 +1285,9 @@ def _live_dispatch(
 
     if route == 3:
         _ = env.stats_slot()._unsafe_mut_pointer()[].sse_hits.fetch_add(1)
-        return start_datastar_sse[AsgiError, _LiveEnv](
-            HttpResponseHandle.begin(conn), c, _asgi_id_err
-        ).flat_map_with_storage[Int, NoneType, _sse_step_elements](c, 0)
+        return start_datastar_sse[
+            Int, NoneType, AsgiError, _LiveEnv, _sse_step_elements
+        ](HttpResponseHandle.begin(conn), c, _asgi_id_err, 0)
 
     return (
         HttpResponseHandle.begin(conn)
@@ -1331,7 +1336,7 @@ def _raw_http_exchange(port: UInt16, raw_req: String) -> String:
     return out^
 
 
-def _probe_live_html_server(ctx: c_size_t) abi("C") -> Int32:
+def _probe_live_html_server(ctx: c_size_t) abi(.c) -> Int32:
     var port = UInt16(Int(ctx))
     # 1. GET /quick (Tier-1 1-FFI fast_sync)
     var r1 = _raw_http_exchange(
@@ -1390,17 +1395,23 @@ def _probe_live_html_server(ctx: c_size_t) abi("C") -> Int32:
             " close\r\n\r\n"
         ),
     )
-    var fast_pos = r5.find('<section slot="fast">resolved:fast</section>')
-    var timed_pos = r5.find('<section slot="timed">timeout:timed</section>')
-    var slow_pos = r5.find('<section slot="slow">resolved:slow</section>')
+    guard case .some(fast_pos) = r5.find(
+        '<section slot="fast">resolved:fast</section>'
+    ) else:
+        return Int32(5)
+    guard case .some(_) = r5.find(
+        '<section slot="timed">timeout:timed</section>'
+    ) else:
+        return Int32(5)
+    guard case .some(slow_pos) = r5.find(
+        '<section slot="slow">resolved:slow</section>'
+    ) else:
+        return Int32(5)
     if (
         "200 OK" not in r5
         or '<template shadowrootmode="open">' not in r5
         or "</main><footer>All Settled</footer></body></html>" not in r5
-        or not fast_pos
-        or not timed_pos
-        or not slow_pos
-        or not (fast_pos.value() < slow_pos.value())
+        or not (fast_pos < slow_pos)
     ):
         return Int32(5)
     return Int32(0)

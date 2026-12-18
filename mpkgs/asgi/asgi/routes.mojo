@@ -21,7 +21,7 @@ def _slice_equals_comptime[expected: StaticString](slice: CAsgiSlice) -> Bool:
     else:
         if slice.data == c_size_t(0):
             return False
-        var ptr = Pointer[UInt8, ImmUntrackedOrigin](
+        var ptr = Pointer[UInt8, ImmUnsafeUntrackedOrigin](
             unsafe_from_address=Int(slice.data)
         )
         var raw = expected.as_bytes()

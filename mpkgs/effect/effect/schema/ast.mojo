@@ -18,37 +18,84 @@ trait HasSchemaAst(Deinitable, Movable):
         ...
 
 
-struct PrimitiveShape:
-    comptime any = 0
-    comptime null = 1
-    comptime boolean = 2
-    comptime string = 3
-    comptime integer = 4
-    comptime number = 5
-    comptime binary = 6
+enum PrimitiveShape(
+    Copyable,
+    Equatable,
+    ImplicitlyCopyable,
+    Movable,
+    UnsafeAuditedCapture,
+    Writable,
+):
+    case any
+    case null
+    case boolean
+    case string
+    case integer
+    case number
+    case binary
+
+    @staticmethod
+    @inline(.always)
+    def audit_capture():
+        pass
 
 
-struct ShapeKind:
-    comptime opaque = 0
-    comptime primitive = 1
-    comptime literal = 2
-    comptime sequence = 3
-    comptime tuple = 4
-    comptime object = 5
-    comptime union = 6
-    comptime reference = 7
-    comptime checked = 8
-    comptime integer_range = 9
-    comptime unsigned_range = 10
-    comptime string_length = 11
-    comptime string_pattern = 12
-    comptime encoded_view = 13
+enum ShapeKind(
+    Copyable,
+    Equatable,
+    ImplicitlyCopyable,
+    Movable,
+    UnsafeAuditedCapture,
+    Writable,
+):
+    case opaque
+    case primitive
+    case literal
+    case sequence
+    case tuple
+    case object
+    case sum
+    case reference
+    case checked
+    case integer_range
+    case unsigned_range
+    case string_length
+    case string_pattern
+    case encoded_view
+
+    @staticmethod
+    @inline(.always)
+    def audit_capture():
+        pass
+
+    def is_wrapper(self) -> Bool:
+        match self:
+            case .checked | .integer_range | .unsigned_range:
+                return True
+            case .string_length | .string_pattern | .encoded_view:
+                return True
+            case .opaque | .primitive | .literal | .sequence:
+                return False
+            case .tuple | .object | .sum | .reference:
+                return False
 
 
-struct StringLengthUnit:
-    comptime unicode_scalars = 0
-    comptime utf8_bytes = 1
-    comptime graphemes = 2
+enum StringLengthUnit(
+    Copyable,
+    Equatable,
+    ImplicitlyCopyable,
+    Movable,
+    UnsafeAuditedCapture,
+    Writable,
+):
+    case unicode_scalars
+    case utf8_bytes
+    case graphemes
+
+    @staticmethod
+    @inline(.always)
+    def audit_capture():
+        pass
 
 
 @fieldwise_init
@@ -179,8 +226,8 @@ struct _AstPreparation(Movable):
 
 
 struct _AstNode(Movable, UnsafeAuditedCapture):
-    var kind: Int
-    var primitive: Int
+    var kind: ShapeKind
+    var primitive: PrimitiveShape
     var children: Optional[PreparedValues[SchemaProperty]]
     var literal: Optional[JsonValue]
     var name: Optional[SchemaText]
@@ -193,7 +240,7 @@ struct _AstNode(Movable, UnsafeAuditedCapture):
     var maximum_u64: UInt64
     var minimum_length: Int
     var maximum_length: Int
-    var length_unit: Int
+    var length_unit: StringLengthUnit
     var pattern_kind: Int
 
     @staticmethod
@@ -205,9 +252,9 @@ struct _AstNode(Movable, UnsafeAuditedCapture):
         require_owned_capture[JsonValue]()
         require_owned_capture[SchemaText]()
 
-    def __init__(out self, kind: Int):
+    def __init__(out self, kind: ShapeKind):
         self.kind = kind
-        self.primitive = 0
+        self.primitive = PrimitiveShape.any
         self.children = None
         self.literal = None
         self.name = None
@@ -220,7 +267,7 @@ struct _AstNode(Movable, UnsafeAuditedCapture):
         self.maximum_u64 = 0
         self.minimum_length = 0
         self.maximum_length = 0
-        self.length_unit = 0
+        self.length_unit = StringLengthUnit.unicode_scalars
         self.pattern_kind = 0
 
 
@@ -236,9 +283,7 @@ struct SchemaShape(Movable):
         return Self(_AstNode(ShapeKind.opaque))
 
     @staticmethod
-    def primitive(kind: Int) raises SchemaIssue -> Self:
-        if kind < PrimitiveShape.any or kind > PrimitiveShape.binary:
-            raise SchemaIssue(SchemaIssueKind.invalid_definition)
+    def primitive(kind: PrimitiveShape) -> Self:
         var node = _AstNode(ShapeKind.primitive)
         node.primitive = kind
         return Self(node^)
@@ -275,8 +320,8 @@ struct SchemaShape(Movable):
         return Self(node^)
 
     @staticmethod
-    def union(var children: PreparedValues[SchemaProperty]) -> Self:
-        var node = _AstNode(ShapeKind.union)
+    def sum(var children: PreparedValues[SchemaProperty]) -> Self:
+        var node = _AstNode(ShapeKind.sum)
         node.children = children^
         return Self(node^)
 
@@ -304,9 +349,9 @@ struct SchemaShape(Movable):
 
     @staticmethod
     def _wrapper(
-        kind: Int, var source: SchemaAst, memory: PreparedMemory
+        kind: ShapeKind, var source: SchemaAst, memory: PreparedMemory
     ) raises SchemaIssue -> Self:
-        if kind < ShapeKind.checked or kind > ShapeKind.encoded_view:
+        if not kind.is_wrapper():
             raise SchemaIssue(SchemaIssueKind.invalid_definition)
         var node = _AstNode(kind)
         try:
@@ -368,15 +413,10 @@ struct SchemaShape(Movable):
         var source: SchemaAst,
         minimum: Int,
         maximum: Int,
-        unit: Int,
+        unit: StringLengthUnit,
         memory: PreparedMemory,
     ) raises SchemaIssue -> Self:
-        if (
-            minimum < 0
-            or maximum < 0
-            or unit < 0
-            or unit > StringLengthUnit.graphemes
-        ):
+        if minimum < 0 or maximum < 0:
             raise SchemaIssue(SchemaIssueKind.invalid_definition)
         var shape = Self._wrapper(ShapeKind.string_length, source^, memory)
         shape._unsafe_definition.minimum_length = minimum
@@ -436,7 +476,9 @@ struct SchemaAst(Movable, UnsafeAuditedCapture):
             raise SchemaIssue.backing(error)
 
     @staticmethod
-    def primitive(kind: Int, memory: PreparedMemory) raises SchemaIssue -> Self:
+    def primitive(
+        kind: PrimitiveShape, memory: PreparedMemory
+    ) raises SchemaIssue -> Self:
         return Self.new(SchemaShape.primitive(kind), memory)
 
     @staticmethod
@@ -600,10 +642,10 @@ struct SchemaAst(Movable, UnsafeAuditedCapture):
         # SAFETY: this checked owner retains the shape's stable live address.
         return Int(self._unsafe_shape._unsafe_mut_pointer())
 
-    def kind(self) -> Int:
+    def kind(self) -> ShapeKind:
         return self._unsafe_shape.value().kind
 
-    def primitive_kind(self) -> Int:
+    def primitive_kind(self) -> PrimitiveShape:
         return self._unsafe_shape.value().primitive
 
     def child_count(self) -> Int:

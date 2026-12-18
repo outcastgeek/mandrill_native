@@ -99,6 +99,74 @@ impl From<MemoryError> for PreparedSqlStatementError {
     }
 }
 
+/// Borrowed typed SQL binding value staged into a [`PreparedSqlStatementBuilder`] without heap copies.
+#[derive(Clone, Copy, Debug)]
+pub enum PreparedSqlBindingRef<'a> {
+    /// Bind SQL `NULL`.
+    Null,
+    /// Bind a signed 64-bit integer.
+    Integer(
+        /// Signed integer parameter value.
+        i64,
+    ),
+    /// Bind a 64-bit IEEE-754 floating-point value.
+    Real(
+        /// Floating-point parameter value.
+        f64,
+    ),
+    /// Copy and bind UTF-8 text into the prepared statement's byte buffer.
+    Text(
+        /// UTF-8 text parameter slice.
+        &'a str,
+    ),
+    /// Copy and bind binary bytes into the prepared statement's byte buffer.
+    Blob(
+        /// Binary parameter slice.
+        &'a [u8],
+    ),
+}
+
+/// Check descriptor and byte capacity, copy any payload, and record one positional binding
+/// without modifying `storage.sql`.
+fn push_binding_ref(
+    storage: &mut StatementStorage,
+    value: PreparedSqlBindingRef<'_>,
+) -> Result<(), PreparedSqlStatementError> {
+    if storage.bindings.len() == storage.bindings.capacity() {
+        return Err(MemoryError::NoSlot.into());
+    }
+    let bytes: &[u8] = match value {
+        PreparedSqlBindingRef::Null
+        | PreparedSqlBindingRef::Integer(_)
+        | PreparedSqlBindingRef::Real(_) => &[],
+        PreparedSqlBindingRef::Text(text) => text.as_bytes(),
+        PreparedSqlBindingRef::Blob(blob) => blob,
+    };
+    let start = storage.bytes.len();
+    let end = start
+        .checked_add(bytes.len())
+        .ok_or(MemoryError::ArithmeticOverflow)?;
+    if end > storage.bytes.capacity().get() {
+        return Err(MemoryError::ValueTooLarge {
+            requested: Bytes::new(end),
+            capacity: storage.bytes.capacity(),
+        }
+        .into());
+    }
+    storage.bytes.extend_from_slice(bytes)?;
+    let stored = match value {
+        PreparedSqlBindingRef::Null => Binding::Null,
+        PreparedSqlBindingRef::Integer(v) => Binding::Integer(v),
+        PreparedSqlBindingRef::Real(v) => Binding::Real(v),
+        PreparedSqlBindingRef::Text(_) => Binding::Text(start..end),
+        PreparedSqlBindingRef::Blob(_) => Binding::Blob(start..end),
+    };
+    if storage.bindings.push(stored).is_err() {
+        return Err(MemoryError::NoSlot.into());
+    }
+    Ok(())
+}
+
 /// Inline scalar or range into the statement's fixed byte buffer; no binding borrows caller payloads.
 enum Binding {
     /// Bind a SQL null without retaining payload bytes.
@@ -373,6 +441,20 @@ impl PreparedSqlStatementBuilder {
     #[must_use]
     pub fn blob(self, value: &[u8]) -> Self {
         self.bind(Binding::Blob(0..0), value)
+    }
+    /// Append positional bindings matching `?` placeholders already present in `sql`, without
+    /// appending extra `?` syntax or performing global-heap allocations.
+    #[must_use]
+    pub fn bindings<'a>(
+        self,
+        values: impl IntoIterator<Item = PreparedSqlBindingRef<'a>>,
+    ) -> Self {
+        self.apply(|storage| {
+            for value in values {
+                push_binding_ref(storage, value)?;
+            }
+            Ok(())
+        })
     }
     /// Return the first error or the same immutable statement lease.
     ///

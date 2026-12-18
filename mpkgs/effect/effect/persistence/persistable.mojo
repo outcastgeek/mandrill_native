@@ -144,7 +144,7 @@ struct Persistable[
     var version: RecordVersion
     var key_segments: SharedErasedLease
     var _key: def(
-        Pointer[UInt8, MutUntrackedOrigin], Self.I
+        Pointer[UInt8, MutUnsafeUntrackedOrigin], Self.I
     ) thin raises PreparedKeyError -> PreparedKeySegments
     var outcome: StoredOutcomeCodec[
         BoxedPureCodec[Self.A, JsonValue], BoxedPureCodec[Self.E, JsonValue]
@@ -215,7 +215,7 @@ struct Persistable[
     def _call_key[
         F: def(Self.I) raises PreparedKeyError -> PreparedKeySegments
     ](
-        pointer: Pointer[UInt8, MutUntrackedOrigin], input: Self.I
+        pointer: Pointer[UInt8, MutUnsafeUntrackedOrigin], input: Self.I
     ) raises PreparedKeyError -> PreparedKeySegments:
         return pointer.unsafe_bitcast[F]()[](input)
 

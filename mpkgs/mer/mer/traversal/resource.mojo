@@ -113,7 +113,7 @@ trait EffectTraversable(Deinitable, Movable):
     comptime Err: Movable & Deinitable
 
     def traverse_child(
-        self, segment: String, mut req: MerRequest[Self.Env]
+        self, segment: String, mut req: MerRequest
     ) -> Effect[Optional[Self], MerError[Self.Err], Self.Env]:
         ...
 
@@ -127,31 +127,29 @@ trait RootFactory(Deinitable, Movable):
     comptime Err: Movable & Deinitable
 
     def make_root(
-        self, mut req: MerRequest[Self.Env]
+        self, mut req: MerRequest
     ) -> Effect[Self.Resource, MerError[Self.Err], Self.Env]:
         ...
 
 
 trait MerSyncCallableRootFactory:
     """Zero-vtable `comptime` trait for synchronous auto-traversal root factories invoked
-    by `dispatch_compiled_main` / `dispatch_configured_main`.
+    by `dispatch_configured_main`.
     """
-
-    comptime Env: HasMemory & Deinitable
 
     @staticmethod
     def traverse_request(
-        mut req: MerRequest[Self.Env],
+        mut req: MerRequest,
     ) raises MerError[NoneType]:
         ...
 
 
 trait MerEffectCallableRootFactory:
     """Zero-vtable `comptime` trait for effectful async auto-traversal root factories
-    (e.g., SQL/Cache traversal) invoked by `dispatch_compiled_main` / `dispatch_configured_main`.
+    (e.g., SQL/Cache traversal) invoked by `dispatch_configured_main`.
 
-    Takes ownership of `var req` and returns the traversed `MerRequest[Self.Env]` so async
-    traversal executes with zero borrowed stack pointers or `MutUntrackedOrigin` escapes.
+    Takes ownership of `var req` and returns the traversed `MerRequest` so async
+    traversal executes with zero borrowed stack pointers or `MutUnsafeUntrackedOrigin` escapes.
     """
 
     comptime Err: Movable & Deinitable
@@ -159,8 +157,8 @@ trait MerEffectCallableRootFactory:
 
     @staticmethod
     def traverse_request(
-        var req: MerRequest[Self.Env],
-    ) -> Effect[MerRequest[Self.Env], MerError[Self.Err], Self.Env]:
+        var req: MerRequest,
+    ) -> Effect[MerRequest, MerError[Self.Err], Self.Env]:
         ...
 
 
@@ -511,10 +509,12 @@ struct DefaultEffectRootResource[
         return None
 
     def traverse_child(
-        self, segment: String, mut req: MerRequest[Self.Env]
+        self, segment: String, mut req: MerRequest
     ) -> Effect[Optional[Self], MerError[Self.Err], Self.Env]:
         _ = segment
-        return req.succeed[Optional[Self], Self.Err](Optional[Self](None))
+        return req.succeed[Optional[Self], Self.Err, Self.Env](
+            Optional[Self](None)
+        )
 
     def __eq__(self, other: Self) -> Bool:
         _ = other
@@ -550,6 +550,6 @@ struct DefaultRootFactory[
         pass
 
     def make_root(
-        self, mut req: MerRequest[Self.Env]
+        self, mut req: MerRequest
     ) -> Effect[Self.Resource, MerError[Self.Err], Self.Env]:
-        return req.succeed[Self.Resource, Self.Err](Self.Resource())
+        return req.succeed[Self.Resource, Self.Err, Self.Env](Self.Resource())

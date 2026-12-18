@@ -1,3 +1,4 @@
+# expected-error: I18nError: singular pluralization key must declare {count}
 """Negative proof #49: `tr.plural["home_title", "menu_title"](3)` whose keys omit `{count}` MUST fail compile-time check."""
 
 from mer import I18nSchema, MerLocalizer, make_translator

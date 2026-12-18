@@ -9,7 +9,16 @@ from std.collections import Array
 from std.ffi import c_size_t, external_call
 from std.sys import align_of, size_of
 from effect.core.capture import UnsafeAuditedCapture
-from .config import IdentityCapacity, IdentitySegmentBudget
+from .config import (
+    AUTH_REQ_AUTHENTICATED,
+    AUTH_REQ_CLAIM,
+    AUTH_REQ_CLAIM_TYPE,
+    AUTH_REQ_PERMISSION,
+    AUTH_REQ_ROLE,
+    AUTH_REQ_ROUTE_PERMISSION,
+    IdentityCapacity,
+    IdentitySegmentBudget,
+)
 
 # Status codes matching `IdentityStatus` in `rust/src/abi.rs`
 comptime IDENTITY_OK = Int32(0)
@@ -77,13 +86,7 @@ comptime MATCH_PREFIX = UInt8(0)
 comptime MATCH_EXACT = UInt8(1)
 comptime MATCH_ROUTE_ID = UInt8(2)
 
-# `RoleClaimAuthorizationPolicy` requirement discriminants for `CIdentityAuthRequirement.kind`
-comptime AUTH_REQ_AUTHENTICATED = UInt8(0)
-comptime AUTH_REQ_ROLE = UInt8(1)
-comptime AUTH_REQ_CLAIM = UInt8(2)
-comptime AUTH_REQ_CLAIM_TYPE = UInt8(3)
-comptime AUTH_REQ_PERMISSION = UInt8(4)
-comptime AUTH_REQ_ROUTE_PERMISSION = UInt8(5)
+# `RoleClaimAuthorizationPolicy` requirement discriminants re-exported from `.config`.
 
 # D19 `EndpointGroup` bitmask flags matching `crates/effect_server_identity::endpoints::EndpointGroup`
 comptime ENDPOINT_GROUP_REGISTRATION = UInt32(1) << UInt32(0)
@@ -111,19 +114,26 @@ comptime ENDPOINT_GROUP_ALL = (
 
 # C function pointer aliases (thin C ABI)
 comptime CIdentityAllocFn = def(
-    c_size_t, c_size_t, c_size_t, Pointer[Int32, MutUntrackedOrigin]
-) abi("C") thin -> c_size_t
-comptime CIdentityDeallocFn = def(c_size_t, c_size_t, c_size_t, c_size_t) abi(
-    "C"
-) thin -> None
-comptime CIdentityDropCtxFn = def(c_size_t) abi("C") thin -> None
-comptime CIdentityWakeFn = def(c_size_t) abi("C") thin -> None
+    c_size_t, c_size_t, c_size_t, Pointer[Int32, MutUnsafeUntrackedOrigin]
+) abi(.c) thin -> c_size_t
+comptime CIdentityDeallocFn = def(
+    c_size_t, c_size_t, c_size_t, c_size_t
+) abi(.c) thin -> None
+comptime CIdentityDropCtxFn = def(c_size_t) abi(.c) thin -> None
+comptime CIdentityWakeFn = def(c_size_t) abi(.c) thin -> None
 
 
 @fieldwise_init
-struct CIdentitySlice(Copyable, ImplicitlyCopyable, Movable):
+struct CIdentitySlice(
+    Copyable, ImplicitlyCopyable, Movable, UnsafeAuditedCapture
+):
     var data: c_size_t
     var len: c_size_t
+
+    @staticmethod
+    @inline(.always)
+    def audit_capture():
+        pass
 
     @staticmethod
     def empty() -> Self:
@@ -145,10 +155,10 @@ struct CIdentitySlice(Copyable, ImplicitlyCopyable, Movable):
     def to_string(self) -> String:
         if self.data == c_size_t(0) or self.len == c_size_t(0):
             return String("")
-        var ptr = Pointer[UInt8, ImmUntrackedOrigin](
+        var ptr = Pointer[UInt8, ImmUnsafeUntrackedOrigin](
             unsafe_from_address=Int(self.data)
         )
-        var sp = Span[UInt8, ImmUntrackedOrigin](
+        var sp = Span[UInt8, ImmUnsafeUntrackedOrigin](
             unsafe_ptr=ptr, length=Int(self.len)
         )
         return String(StringSpan(unsafe_from_utf8=sp))
@@ -158,7 +168,7 @@ struct CIdentitySlice(Copyable, ImplicitlyCopyable, Movable):
         var out = List[UInt8](capacity=n)
         if self.data == c_size_t(0) or n == 0:
             return out^
-        var ptr = Pointer[UInt8, ImmUntrackedOrigin](
+        var ptr = Pointer[UInt8, ImmUnsafeUntrackedOrigin](
             unsafe_from_address=Int(self.data)
         )
         for i in range(n):
@@ -299,6 +309,72 @@ struct CIdentityMemoryReport(Copyable, ImplicitlyCopyable, Movable):
 
 
 @fieldwise_init
+struct CIdentityAdminPolicyRule(
+    Copyable, ImplicitlyCopyable, Movable, UnsafeAuditedCapture
+):
+    var op_kind: UInt8
+    var req_kind: UInt8
+    var require_recent: UInt8
+    var pad0: UInt8
+    var pad1: UInt8
+    var pad2: UInt8
+    var pad3: UInt8
+    var pad4: UInt8
+    var primary: CIdentitySlice
+    var secondary: CIdentitySlice
+
+    @staticmethod
+    @inline(.always)
+    def audit_capture():
+        pass
+
+
+@fieldwise_init
+struct CIdentityBootstrapRoleClaim(
+    Copyable, ImplicitlyCopyable, Movable, UnsafeAuditedCapture
+):
+    var role_name: CIdentitySlice
+    var claim_type: CIdentitySlice
+    var claim_value: CIdentitySlice
+
+    @staticmethod
+    @inline(.always)
+    def audit_capture():
+        pass
+
+
+@fieldwise_init
+struct CIdentityBootstrapAccount(
+    Copyable, ImplicitlyCopyable, Movable, UnsafeAuditedCapture
+):
+    var username: CIdentitySlice
+    var password: CIdentitySlice
+    var roles_csv: CIdentitySlice
+
+    @staticmethod
+    @inline(.always)
+    def audit_capture():
+        pass
+
+
+@fieldwise_init
+struct CIdentityBootstrapPlan(
+    Copyable, ImplicitlyCopyable, Movable, UnsafeAuditedCapture
+):
+    var roles_ptr: c_size_t
+    var roles_len: c_size_t
+    var role_claims_ptr: c_size_t
+    var role_claims_len: c_size_t
+    var accounts_ptr: c_size_t
+    var accounts_len: c_size_t
+
+    @staticmethod
+    @inline(.always)
+    def audit_capture():
+        pass
+
+
+@fieldwise_init
 struct CIdentityConfig(Copyable, ImplicitlyCopyable, Movable):
     var self_lifetime_secs: Int64
     var recent_lifetime_secs: Int64
@@ -323,6 +399,9 @@ struct CIdentityConfig(Copyable, ImplicitlyCopyable, Movable):
     var passkey_origin: CIdentitySlice
     var external_shared_secret: CIdentitySlice
     var key_repo_owner: CIdentitySlice
+    var default_registration_roles: CIdentitySlice
+    var admin_policies_ptr: c_size_t
+    var admin_policies_len: c_size_t
 
 
 @fieldwise_init
@@ -498,7 +577,15 @@ def assert_identity_c_abi_layouts():
     comptime assert align_of[CIdentityDemand]() == 8
     comptime assert size_of[CIdentityMemoryReport]() == 216
     comptime assert align_of[CIdentityMemoryReport]() == 8
-    comptime assert size_of[CIdentityConfig]() == 224
+    comptime assert size_of[CIdentityAdminPolicyRule]() == 40
+    comptime assert align_of[CIdentityAdminPolicyRule]() == 8
+    comptime assert size_of[CIdentityBootstrapRoleClaim]() == 48
+    comptime assert align_of[CIdentityBootstrapRoleClaim]() == 8
+    comptime assert size_of[CIdentityBootstrapAccount]() == 48
+    comptime assert align_of[CIdentityBootstrapAccount]() == 8
+    comptime assert size_of[CIdentityBootstrapPlan]() == 48
+    comptime assert align_of[CIdentityBootstrapPlan]() == 8
+    comptime assert size_of[CIdentityConfig]() == 256
     comptime assert align_of[CIdentityConfig]() == 8
     comptime assert size_of[CIdentityOpOutcome]() == 80
     comptime assert align_of[CIdentityOpOutcome]() == 8
@@ -633,6 +720,18 @@ def ffi_identity_split_completed_login(
     return external_call["effect_identity_split_completed_login", Int32](
         handle, completed_grant_id, Pointer(to=out_outcome)
     )
+
+
+def ffi_identity_bootstrap_acquire(
+    handle: c_size_t, mut out_grant_id: UInt64
+) -> Int32:
+    return external_call["effect_identity_bootstrap_acquire", Int32](
+        handle, Pointer(to=out_grant_id)
+    )
+
+
+def ffi_identity_bootstrap_seal(handle: c_size_t):
+    external_call["effect_identity_bootstrap_seal", NoneType](handle)
 
 
 def ffi_identity_keyring_revision(
@@ -1039,6 +1138,78 @@ def ffi_identity_authorize_once_start(
     )
 
 
+def ffi_identity_authorize_once_recent_start(
+    handle: c_size_t,
+    recent_grant_id: UInt64,
+    action: CIdentitySlice,
+    resource: CIdentitySlice,
+    target_kind: UInt8,
+    target_id: Array[UInt8, 16],
+    op_kind: UInt8,
+    make_scope: UInt8,
+    wake_ctx: c_size_t,
+    wake_fn: CIdentityWakeFn,
+    mut out_status: Int32,
+) -> c_size_t:
+    var act = action
+    var res = resource
+    var tid = target_id.copy()
+    return external_call[
+        "effect_identity_authorize_once_recent_start", c_size_t
+    ](
+        handle,
+        recent_grant_id,
+        Pointer(to=act),
+        Pointer(to=res),
+        target_kind,
+        tid.unsafe_ptr(),
+        op_kind,
+        make_scope,
+        wake_ctx,
+        wake_fn,
+        Pointer(to=out_status),
+    )
+
+
+def ffi_identity_authorize_policy_start(
+    handle: c_size_t,
+    actor_grant_id: UInt64,
+    requirements_ptr: c_size_t,
+    requirement_count: c_size_t,
+    wake_ctx: c_size_t,
+    wake_fn: CIdentityWakeFn,
+    mut out_status: Int32,
+) -> c_size_t:
+    return external_call["effect_identity_authorize_policy_start", c_size_t](
+        handle,
+        actor_grant_id,
+        requirements_ptr,
+        requirement_count,
+        wake_ctx,
+        wake_fn,
+        Pointer(to=out_status),
+    )
+
+
+def ffi_identity_bootstrap_apply_start(
+    handle: c_size_t,
+    bootstrap_grant_id: UInt64,
+    plan: CIdentityBootstrapPlan,
+    wake_ctx: c_size_t,
+    wake_fn: CIdentityWakeFn,
+    mut out_status: Int32,
+) -> c_size_t:
+    var p = plan
+    return external_call["effect_identity_bootstrap_apply_start", c_size_t](
+        handle,
+        bootstrap_grant_id,
+        Pointer(to=p),
+        wake_ctx,
+        wake_fn,
+        Pointer(to=out_status),
+    )
+
+
 def ffi_identity_create_role_start(
     handle: c_size_t,
     perm_grant_id: UInt64,
@@ -1139,7 +1310,7 @@ def ffi_identity_mutate_account_role_start(
 
 def ffi_identity_mutate_user_claim_start(
     handle: c_size_t,
-    actor_grant_id: UInt64,
+    perm_grant_id: UInt64,
     target_user: Array[UInt8, 16],
     claim_type: CIdentitySlice,
     claim_value: CIdentitySlice,
@@ -1153,7 +1324,7 @@ def ffi_identity_mutate_user_claim_start(
     var cv = claim_value
     return external_call["effect_identity_mutate_user_claim_start", c_size_t](
         handle,
-        actor_grant_id,
+        perm_grant_id,
         tu.unsafe_ptr(),
         Pointer(to=ct),
         Pointer(to=cv),

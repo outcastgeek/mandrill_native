@@ -194,7 +194,7 @@ def main() raises:
     except:
         raise Error("unexpected write after reclamation failure")
     assert_equal(recorder.calls, 3)
-    assert_equal(recorder.channel.code, ConsoleChannel.error.code)
+    assert_equal(recorder.channel, ConsoleChannel.error)
     try:
         prepared.write_fmt(recorder, .output, t"item {13}")
     except:
@@ -262,7 +262,7 @@ def main() raises:
     except:
         raise Error("unexpected shared prepared Effect failure")
     assert_equal(env.selected.calls, 5)
-    assert_equal(env.selected.channel.code, ConsoleChannel.error.code)
+    assert_equal(env.selected.channel, ConsoleChannel.error)
     assert_equal(env.selected.checksum, 631)
     _ = prepared_program^
     var invalid_message = prepared.messages.checkout()

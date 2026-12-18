@@ -93,8 +93,8 @@ struct TxSubscriptionError(Equatable, ImplicitlyCopyable, Movable, Writable):
 @fieldwise_init
 struct _SubscriptionWaiter(Movable):
     var retry: _RetryRecord
-    var previous: Optional[Pointer[Self, MutUntrackedOrigin]]
-    var next: Optional[Pointer[Self, MutUntrackedOrigin]]
+    var previous: Optional[Pointer[Self, MutUnsafeUntrackedOrigin]]
+    var next: Optional[Pointer[Self, MutUnsafeUntrackedOrigin]]
     var linked: Bool
     var close_notified: Bool
 
@@ -104,7 +104,7 @@ struct _Cursor[T: Movable & Deinitable](Movable):
     var cell: TxRef[Self.T]
     var version: UInt64
     var disposed: Bool
-    var waiters: Optional[Pointer[_SubscriptionWaiter, MutUntrackedOrigin]]
+    var waiters: Optional[Pointer[_SubscriptionWaiter, MutUnsafeUntrackedOrigin]]
 
     def __init__(out self, var cell: TxRef[Self.T], version: UInt64):
         self.gate = BlockingSpinLock()
@@ -114,7 +114,7 @@ struct _Cursor[T: Movable & Deinitable](Movable):
         self.waiters = None
 
     def unlink(
-        mut self, waiter: Pointer[_SubscriptionWaiter, MutUntrackedOrigin]
+        mut self, waiter: Pointer[_SubscriptionWaiter, MutUnsafeUntrackedOrigin]
     ):
         if not waiter[].linked:
             return
@@ -174,7 +174,7 @@ struct TxSubscription[T: Movable & Deinitable](Movable, UnsafeAuditedCapture):
                                 break
                             waiter[].close_notified = True
                             domain[].unlink(
-                                Pointer[_RetryRecord, MutUntrackedOrigin](
+                                Pointer[_RetryRecord, MutUnsafeUntrackedOrigin](
                                     unsafe_from_address=Int(
                                         Pointer(to=waiter[].retry)
                                     )
@@ -302,13 +302,13 @@ struct _Next[T: Movable & Deinitable](PendingOperation, UnsafeAuditedCapture):
             var domain = (
                 cursor[].cell._unsafe_cell.value().domain._unsafe_mut_pointer()
             )
-            var waiter = Pointer[_SubscriptionWaiter, MutUntrackedOrigin](
+            var waiter = Pointer[_SubscriptionWaiter, MutUnsafeUntrackedOrigin](
                 unsafe_from_address=self._waiter.value().address()
             )
             with BlockingScopedLock(cursor[].gate):
                 with BlockingScopedLock(domain[].gate):
                     domain[].unlink(
-                        Pointer[_RetryRecord, MutUntrackedOrigin](
+                        Pointer[_RetryRecord, MutUnsafeUntrackedOrigin](
                             unsafe_from_address=Int(Pointer(to=waiter[].retry))
                         )
                     )
@@ -356,7 +356,7 @@ struct _Next[T: Movable & Deinitable](PendingOperation, UnsafeAuditedCapture):
         var domain = (
             cursor[].cell._unsafe_cell.value().domain._unsafe_mut_pointer()
         )
-        var waiter = Pointer[_SubscriptionWaiter, MutUntrackedOrigin](
+        var waiter = Pointer[_SubscriptionWaiter, MutUnsafeUntrackedOrigin](
             unsafe_from_address=self._waiter.value().address()
         )
         var result: Optional[Exit[Self.A, TxSubscriptionError]] = None
@@ -419,7 +419,7 @@ struct _Next[T: Movable & Deinitable](PendingOperation, UnsafeAuditedCapture):
                             waiter[].linked = True
                         if not waiter[].retry.linked:
                             var record = Pointer[
-                                _RetryRecord, MutUntrackedOrigin
+                                _RetryRecord, MutUnsafeUntrackedOrigin
                             ](
                                 unsafe_from_address=Int(
                                     Pointer(to=waiter[].retry)

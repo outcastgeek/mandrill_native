@@ -11,7 +11,6 @@ Matches Pyramid `2.2.dev0` `pyramid.traversal.ResourceURL` and `pyramid.url.URLM
 """
 
 from std.collections.string import StringSpan
-from effect import HasMemory
 from ..http import MerRequest
 from .lineage import inside
 
@@ -218,10 +217,8 @@ def resource_path(
     return out^
 
 
-def resource_url_with_vroot[
-    R: HasMemory & Deinitable
-](
-    req: MerRequest[R],
+def resource_url_with_vroot(
+    req: MerRequest,
     traversed: List[String],
     virtual_root_path: List[String],
     elements: List[String] = List[String](),
@@ -254,10 +251,8 @@ def resource_url_with_vroot[
     return out^
 
 
-def resource_url[
-    R: HasMemory & Deinitable
-](
-    req: MerRequest[R],
+def resource_url(
+    req: MerRequest,
     traversed: List[String],
     elements: List[String] = List[String](),
     query: List[Tuple[String, String]] = List[Tuple[String, String]](),

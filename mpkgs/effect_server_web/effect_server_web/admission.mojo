@@ -2,7 +2,7 @@
 
 Mirrors `crates/effect_server_web/src/admission.rs`:
 - `Maintenance`: shared `effect.concurrent.AtomicRef[UInt8]` (`MAINT_OPEN | MAINT_READ_ONLY | MAINT_DRAINING`)
-  with explicit `RetryAfter` (zero raw `MutUntrackedOrigin` pointer casts).
+  with explicit `RetryAfter` (zero raw `MutUnsafeUntrackedOrigin` pointer casts).
 - `SessionAdmission` & linear `SessionPermit`: delegates directly to `effect.ProviderAdmission` +
   `effect.PreparedAdmissionPermit` (uses `stop_now()`, `stop()`, and `PreparedAdmissionError.visit(...)`).
 - `finite`: positive-deadline `Effect` timeout wrapper delegating directly to `effect.timeout`.

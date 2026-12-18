@@ -9,9 +9,11 @@ from .flash import (
 from .session import (
     MerSession,
     MerSessionEntry,
+    MerSessionFactory,
 )
 from .identity_session import (
     IdentitySessionBridge,
+    IdentitySessionFactory,
 )
 from .signed_cookie import (
     HMAC_IPAD_BYTE,

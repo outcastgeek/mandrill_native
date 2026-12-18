@@ -48,22 +48,24 @@ from ..config import (
     ActionAppend,
     ActionEmpty,
     MER_EXT_AVAILABILITY,
-    MerConfig,
     NoTarget,
     RouteAction,
 )
+from ..configurator import Configurator
 from ..http import MerRequest, MerResponse
 
 
 # ---------------------------------------------------------------------------
-# 1. Compile-Time `MerConfig` Includes
+# 1. Compile-Time `Configurator` Includes
 # ---------------------------------------------------------------------------
 
 comptime MER_AVAILABILITY_METHOD_MASK: UInt32 = (
     ASGI_METHOD_GET | ASGI_METHOD_HEAD
 )
 
-comptime MerAvailabilityInclude = MerConfig[ActionEmpty, MER_EXT_AVAILABILITY]
+comptime MerAvailabilityInclude = Configurator[
+    ActionEmpty, MER_EXT_AVAILABILITY
+]
 
 comptime MerAvailabilityRoutesActions = ActionAppend[
     ActionAppend[
@@ -133,22 +135,22 @@ comptime MerAvailabilityRoutesActions = ActionAppend[
     ],
 ]
 
-comptime MerAvailabilityRoutesInclude = MerConfig[
+comptime MerAvailabilityRoutesInclude = Configurator[
     MerAvailabilityRoutesActions, MER_EXT_AVAILABILITY
 ]
 
 
 def mer_availability() -> MerAvailabilityInclude:
-    """Return the opt-in `MerConfig` include enabling `MER_EXT_AVAILABILITY`."""
+    """Return the opt-in `Configurator` include enabling `MER_EXT_AVAILABILITY`."""
     return MerAvailabilityInclude()
 
 
 def mer_availability_routes() -> MerAvailabilityRoutesInclude:
-    """Return the opt-in `MerConfig` include enabling `MER_EXT_AVAILABILITY` and declaring
+    """Return the opt-in `Configurator` include enabling `MER_EXT_AVAILABILITY` and declaring
     all 6 canonical operational routes (`/health`, `/healthz`, `/ready`, `/readyz`, `/live`, `/livez`).
     """
     return (
-        MerConfig[ActionEmpty, MER_EXT_AVAILABILITY]()
+        Configurator[ActionEmpty, MER_EXT_AVAILABILITY]()
         .add_route[
             StaticString("mer_health"),
             StaticString("/health"),
@@ -244,14 +246,12 @@ def mer_sql_readiness_live_probe[
     )
 
 
-def handle_mer_availability_request[
-    R: HasMemory & Deinitable
-](
+def handle_mer_availability_request(
     avail: PreparedAvailability,
-    req: MerRequest[R],
+    req: MerRequest,
     traffic_ready: Bool = True,
 ) raises WebError -> Optional[MerResponse]:
-    """Handle `/health`, `/healthz`, `/ready`, `/readyz`, `/live`, `/livez` for a `MerRequest[R]`.
+    """Handle `/health`, `/healthz`, `/ready`, `/readyz`, `/live`, `/livez` for a `MerRequest`.
 
     Delegates path matching to `effect_server_web.match_operational_path`, evaluation to
     `PreparedAvailability.evaluate`, and redacted JSON rendering into `req.payload_allocator()`
@@ -272,12 +272,10 @@ def handle_mer_availability_request[
     return Optional(resp^)
 
 
-def handle_mer_availability_with_maintenance[
-    R: HasMemory & Deinitable
-](
+def handle_mer_availability_with_maintenance(
     avail: PreparedAvailability,
     maint: Maintenance,
-    req: MerRequest[R],
+    req: MerRequest,
 ) raises WebError -> Optional[MerResponse]:
     """Handle operational availability requests reflecting live `Maintenance.traffic_ready()`.
     """

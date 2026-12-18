@@ -124,7 +124,7 @@ struct NativeStorage:
 
 
 @export("effect_outcome_succeeded")
-def outcome_succeeded(value: Int32) abi("C") -> Int32:
+def outcome_succeeded(value: Int32) abi(.c) -> Int32:
     """Return one for a successful input status and zero for failure."""
     try:
         var layout = native_layout()
@@ -143,5 +143,5 @@ def outcome_succeeded(value: Int32) abi("C") -> Int32:
         var environment = NativeEnvironment(selected^, value)
         var status = evaluate_native(environment)
         return 1 if status.is_success() else 0
-    except error:
+    except:
         return 0

@@ -8,7 +8,7 @@ from effect_server_web import (
 
 
 @export("effect_server_web_native_demand_smoke")
-def native_web_demand_smoke(max_concurrent_requests: UInt32) abi("C") -> Int32:
+def native_web_demand_smoke(max_concurrent_requests: UInt32) abi(.c) -> Int32:
     """Return 1 when C-ABI layout locks and Rust Web demand query succeed, 0 on error.
     """
     assert_web_c_abi_layouts()

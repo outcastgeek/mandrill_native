@@ -107,7 +107,7 @@ struct _IndexState[A: Movable & Deinitable, E: Movable & Deinitable](Movable):
 struct _IndexGuard[
     A: Movable & Deinitable, E: Movable & Deinitable, origin: ImmOrigin
 ](Movable):
-    var state: Pointer[_IndexState[Self.A, Self.E], MutUntrackedOrigin]
+    var state: Pointer[_IndexState[Self.A, Self.E], MutUnsafeUntrackedOrigin]
     var owner: ImmPointer[SharedSlot[_IndexState[Self.A, Self.E]], Self.origin]
     var token: Int
 

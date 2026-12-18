@@ -1,7 +1,7 @@
 //! Rust C-ABI bridge for `mpkgs/effect_server_web` wrapping untouched
 //! `crates/effect_server_web`.
 //!
-//! - ZERO `#[global_allocator]` (`crate-type = ["rlib", "staticlib"]`).
+//! - ZERO `#[global_allocator]` (`crate-type = ["rlib"]`).
 //! - ZERO library-chosen default memory budgets, magic numbers, or silent clamps: every byte
 //!   comes from consumer's dedicated `Region[WebSegment]` validated against `effect_web_query_demand`.
 //! - Routes `tower_http` zstd compression through pinned `zstd = "=0.14.3"` (`with-rust-allocator`).
@@ -16,6 +16,8 @@ use zstd as _;
 use effect_otel_bridge as _;
 #[cfg(feature = "identity")]
 use effect_server_identity_bridge as _;
+#[cfg(feature = "sqlx-turso")]
+use effect_sql_bridge as _;
 
 /// C-ABI structs, status codes, flags, and FNV-1a extension identifiers.
 pub mod abi;
@@ -57,25 +59,6 @@ use std::sync::Arc;
 use crate::database::SqlProbeStorage;
 #[cfg(feature = "prometheus")]
 use crate::prometheus_host::{PromHostConfig, WebPrometheusHost};
-
-struct BridgeSymbolKeep(
-    #[expect(
-        dead_code,
-        reason = "retains mojo_effect_bridge C symbols in standalone staticlib"
-    )]
-    *const (),
-);
-// SAFETY: Function pointers are immutable process-lifetime code addresses.
-unsafe impl Sync for BridgeSymbolKeep {}
-
-/// Retain `mojo_effect_bridge` C-ABI symbols when built as a standalone `staticlib`.
-#[used]
-static KEEP_SHARED_BRIDGE_SYMBOLS: [BridgeSymbolKeep; 4] = [
-    BridgeSymbolKeep(mojo_effect_bridge::mojo_bridge_tokio_create as *const ()),
-    BridgeSymbolKeep(mojo_effect_bridge::mojo_bridge_tokio_shared_handle as *const ()),
-    BridgeSymbolKeep(mojo_effect_bridge::mojo_bridge_shared_tokio_destroy as *const ()),
-    BridgeSymbolKeep(mojo_effect_bridge::mojo_bridge_tokio_destroy as *const ()),
-];
 
 /// Regional Web runtime handle owning the consumer's dedicated 2-partition `Region[WebSegment]`
 /// along with consumer-budgeted regional `RunFrames` for process diagnostics and SQL probes.
@@ -1939,15 +1922,23 @@ mod tests {
             url_or_path: MojoSlice::from_bytes(b":memory:"),
             sync_remote_url: MojoSlice::empty(),
             sync_auth_token: MojoSlice::empty(),
+            encryption_cipher: MojoSlice::empty(),
+            encryption_hexkey: MojoSlice::empty(),
+            sync_client_name: MojoSlice::empty(),
+            sync_long_poll_timeout_ms: 0,
             statement_cache_capacity: 16,
             busy_timeout_ms: 5000,
+            experimental_features_mask: 0,
             foreign_keys: 1,
             create_if_missing: 1,
             read_only: 0,
             experimental_fts: 0,
             acknowledge_native_turso_memory: 1,
             in_memory: 1,
-            pad: [0; 2],
+            mvcc: 0,
+            sync_bootstrap_if_empty: 1,
+            sync_logical_mvcc_pull: -1,
+            pad: [0; 3],
         };
         (cap, opts)
     }

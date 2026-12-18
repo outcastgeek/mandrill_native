@@ -175,7 +175,7 @@ def main() raises:
     var value = (
         memory.reserve[DisposeCell]().initialize(DisposeCell(resource^)).share()
     )
-    var pointer = Pointer[Resource, ImmUntrackedOrigin](
+    var pointer = Pointer[Resource, ImmUnsafeUntrackedOrigin](
         unsafe_from_address=Int(
             Pointer(to=value._unsafe_mut_pointer()[].value.value())
         )

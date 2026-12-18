@@ -167,18 +167,31 @@ struct EmptyLocaleDecls(Copyable, ImplicitlyCopyable, LocaleDeclList, Movable):
 
     @staticmethod
     def locale_types() -> _MLIR.KGENParamListType[LocaleDeclSpec]:
-        return TypeList.of[Trait=LocaleDeclSpec]().values
+        return TypeList.Of[Trait=LocaleDeclSpec]().values
+
+
+comptime _ConcatLocaleDeclMapper[
+    A: _MLIR.KGENParamListType[LocaleDeclSpec],
+    B: _MLIR.KGENParamListType[LocaleDeclSpec],
+    idx: Int,
+] = (
+    TypeList[A]()[idx]
+    if idx < TypeList[A]().length
+    else TypeList[B]()[idx - TypeList[A]().length]
+)
 
 
 struct PushLocaleDecl[
     Base: LocaleDeclList, Tag: StaticString, Parent: StaticString
 ](Copyable, ImplicitlyCopyable, LocaleDeclList, Movable):
     comptime Count: Int = Self.Base.Count + 1
-    comptime Items = TypeList._concat[
-        Self.Base.locale_types(),
-        TypeList.of[
-            Trait=LocaleDeclSpec, LocaleDecl[Self.Tag, Self.Parent]
-        ]().values,
+    comptime _Head = TypeList.Of[
+        Trait=LocaleDeclSpec, LocaleDecl[Self.Tag, Self.Parent]
+    ]().values
+    comptime Items = TypeList.Tabulate[
+        Trait=LocaleDeclSpec,
+        TypeList[Self.Base.locale_types()]().length + 1,
+        _ConcatLocaleDeclMapper[Self.Base.locale_types(), Self._Head, _],
     ]()
 
     @staticmethod
@@ -190,9 +203,11 @@ struct ConcatLocaleDecls[A: LocaleDeclList, B: LocaleDeclList](
     Copyable, ImplicitlyCopyable, LocaleDeclList, Movable
 ):
     comptime Count: Int = Self.A.Count + Self.B.Count
-    comptime Items = TypeList._concat[
-        Self.A.locale_types(),
-        Self.B.locale_types(),
+    comptime Items = TypeList.Tabulate[
+        Trait=LocaleDeclSpec,
+        TypeList[Self.A.locale_types()]().length
+        + TypeList[Self.B.locale_types()]().length,
+        _ConcatLocaleDeclMapper[Self.A.locale_types(), Self.B.locale_types(), _],
     ]()
 
     @staticmethod
@@ -455,7 +470,18 @@ struct EmptyMsgDecls(Copyable, ImplicitlyCopyable, Movable, MsgDeclList):
 
     @staticmethod
     def msg_types() -> _MLIR.KGENParamListType[MsgDeclSpec]:
-        return TypeList.of[Trait=MsgDeclSpec]().values
+        return TypeList.Of[Trait=MsgDeclSpec]().values
+
+
+comptime _ConcatMsgDeclMapper[
+    A: _MLIR.KGENParamListType[MsgDeclSpec],
+    B: _MLIR.KGENParamListType[MsgDeclSpec],
+    idx: Int,
+] = (
+    TypeList[A]()[idx]
+    if idx < TypeList[A]().length
+    else TypeList[B]()[idx - TypeList[A]().length]
+)
 
 
 struct PushMsgDecl[
@@ -467,12 +493,14 @@ struct PushMsgDecl[
     A3: StaticString = StaticString(""),
 ](Copyable, ImplicitlyCopyable, Movable, MsgDeclList):
     comptime Count: Int = Self.Base.Count + 1
-    comptime Items = TypeList._concat[
-        Self.Base.msg_types(),
-        TypeList.of[
-            Trait=MsgDeclSpec,
-            MsgDecl[Self.Key, Self.A0, Self.A1, Self.A2, Self.A3],
-        ]().values,
+    comptime _Head = TypeList.Of[
+        Trait=MsgDeclSpec,
+        MsgDecl[Self.Key, Self.A0, Self.A1, Self.A2, Self.A3],
+    ]().values
+    comptime Items = TypeList.Tabulate[
+        Trait=MsgDeclSpec,
+        TypeList[Self.Base.msg_types()]().length + 1,
+        _ConcatMsgDeclMapper[Self.Base.msg_types(), Self._Head, _],
     ]()
 
     @staticmethod
@@ -484,9 +512,11 @@ struct ConcatMsgDecls[A: MsgDeclList, B: MsgDeclList](
     Copyable, ImplicitlyCopyable, Movable, MsgDeclList
 ):
     comptime Count: Int = Self.A.Count + Self.B.Count
-    comptime Items = TypeList._concat[
-        Self.A.msg_types(),
-        Self.B.msg_types(),
+    comptime Items = TypeList.Tabulate[
+        Trait=MsgDeclSpec,
+        TypeList[Self.A.msg_types()]().length
+        + TypeList[Self.B.msg_types()]().length,
+        _ConcatMsgDeclMapper[Self.A.msg_types(), Self.B.msg_types(), _],
     ]()
 
     @staticmethod
@@ -799,7 +829,18 @@ struct EmptyLocaleEntries(
 
     @staticmethod
     def entry_types() -> _MLIR.KGENParamListType[LocaleEntrySpec]:
-        return TypeList.of[Trait=LocaleEntrySpec]().values
+        return TypeList.Of[Trait=LocaleEntrySpec]().values
+
+
+comptime _ConcatLocaleEntryMapper[
+    A: _MLIR.KGENParamListType[LocaleEntrySpec],
+    B: _MLIR.KGENParamListType[LocaleEntrySpec],
+    idx: Int,
+] = (
+    TypeList[A]()[idx]
+    if idx < TypeList[A]().length
+    else TypeList[B]()[idx - TypeList[A]().length]
+)
 
 
 struct PushLocaleEntry[
@@ -809,12 +850,14 @@ struct PushLocaleEntry[
     Template: StaticString,
 ](Copyable, ImplicitlyCopyable, LocaleEntryList, Movable):
     comptime Count: Int = Self.Base.Count + 1
-    comptime Items = TypeList._concat[
-        Self.Base.entry_types(),
-        TypeList.of[
-            Trait=LocaleEntrySpec,
-            LocaleEntry[Self.Locale, Self.Key, Self.Template],
-        ]().values,
+    comptime _Head = TypeList.Of[
+        Trait=LocaleEntrySpec,
+        LocaleEntry[Self.Locale, Self.Key, Self.Template],
+    ]().values
+    comptime Items = TypeList.Tabulate[
+        Trait=LocaleEntrySpec,
+        TypeList[Self.Base.entry_types()]().length + 1,
+        _ConcatLocaleEntryMapper[Self.Base.entry_types(), Self._Head, _],
     ]()
 
     @staticmethod
@@ -826,9 +869,11 @@ struct ConcatLocaleEntries[A: LocaleEntryList, B: LocaleEntryList](
     Copyable, ImplicitlyCopyable, LocaleEntryList, Movable
 ):
     comptime Count: Int = Self.A.Count + Self.B.Count
-    comptime Items = TypeList._concat[
-        Self.A.entry_types(),
-        Self.B.entry_types(),
+    comptime Items = TypeList.Tabulate[
+        Trait=LocaleEntrySpec,
+        TypeList[Self.A.entry_types()]().length
+        + TypeList[Self.B.entry_types()]().length,
+        _ConcatLocaleEntryMapper[Self.A.entry_types(), Self.B.entry_types(), _],
     ]()
 
     @staticmethod
@@ -867,7 +912,6 @@ struct _EncodeLocaleJsonCap(Movable, UnsafeAuditedCapture):
     def audit_capture():
         pass
 
-    @inline(.always)
     def __init__(
         out self,
         rows: Span[mut=False, _StaticLocaleRow, ImmStaticOrigin],
@@ -891,7 +935,6 @@ struct _ServeStaticJsonCap(Movable, UnsafeAuditedCapture):
     def audit_capture():
         pass
 
-    @inline(.always)
     def __init__(
         out self,
         rows: Span[mut=False, _StaticLocaleRow, ImmStaticOrigin],
@@ -1235,7 +1278,6 @@ struct StaticLocaleBundle[
         return _has_locale_in_rows(Self._entry_rows(), lang)
 
     @staticmethod
-    @inline(.always)
     def encode_locale_json(
         lang: StringSpan,
         control_memory: PreparedMemory,
@@ -1247,7 +1289,6 @@ struct StaticLocaleBundle[
             Self._entry_rows(), lang, control_memory, max_bytes
         )
 
-    @inline(.always)
     def load_catalog_effect[
         E: Movable & Deinitable,
         R: HasMemory & Deinitable,
@@ -1279,7 +1320,6 @@ struct StaticLocaleBundle[
             ),
         )
 
-    @inline(.always)
     def encode_locale_json_effect[
         E: Movable & Deinitable,
         R: HasMemory & Deinitable,
@@ -1306,7 +1346,6 @@ struct StaticLocaleBundle[
             return False
         return scope.path_starts_with(policy.url_prefix)
 
-    @inline(.always)
     def serve_json_effect[
         E: Movable & Deinitable,
         R: HasAsgiRequest & HasAsgiPayloadMemory & Deinitable,
@@ -1373,7 +1412,6 @@ def _resolve_request_locale_step[
         )
 
 
-@inline(.always)
 def resolve_request_locale_effect[
     E: Movable & Deinitable,
     R: HasAsgiRequest & HasLocaleCatalog & Deinitable,
@@ -1424,7 +1462,7 @@ struct EmbeddedLocaleJson(
     def audit_capture():
         pass
 
-    def etag(self) -> StringSpan[ImmUntrackedOrigin]:
+    def etag(self) -> StringSpan[ImmUnsafeUntrackedOrigin]:
         return rodata_str_span(self.etag_addr, self.etag_len)
 
     def as_static_asgi_bytes(self) -> AsgiBytes:
@@ -1494,7 +1532,6 @@ struct ResolvedLocale(Movable, UnsafeAuditedCapture):
         args.append(TemplateArg(String(arg_name), arg_val.copy()))
         return self.translate_with(key, args)
 
-    @inline(.always)
     def format_static_into[
         W: Writer
     ](self, key: StringSpan, mut out: W) raises WebError:
@@ -1511,7 +1548,6 @@ struct ResolvedLocale(Movable, UnsafeAuditedCapture):
                 return
             raise err^
 
-    @inline(.always)
     def format_into[
         W: Writer
     ](
@@ -1530,7 +1566,6 @@ struct ResolvedLocale(Movable, UnsafeAuditedCapture):
                 return
             raise err^
 
-    @inline(.always)
     def format_into_lookup[
         W: Writer, L: TemplateArgLookup
     ](self, key: StringSpan, lookup: L, mut out: W) raises WebError:

@@ -304,7 +304,7 @@ unsafe extern "C" fn driver_poll(driver: *mut c_void) -> i32 {
     AsgiStatus::Ok.as_i32()
 }
 
-unsafe extern "C" fn driver_cancel(_: *mut c_void) {}
+const unsafe extern "C" fn driver_cancel(_: *mut c_void) {}
 unsafe extern "C" fn driver_destroy(driver: *mut c_void) {
     if !driver.is_null() {
         drop(unsafe { Box::from_raw(driver.cast::<AsyncDriver>()) });
@@ -344,7 +344,7 @@ fn asgi_request_hooks_propagate_w3c_and_drain_to_zero_bytes() -> Result<(), Stri
         shutdown_panic_bytes: 256,
         shutdown_worker_stack_bytes: 1024 * 1024,
         parker_slots: 8,
-        run_frame_size: 2048,
+        run_frame_size: effect_otel_bridge::demand::min_run_frame_bytes(),
         blocking_queue_capacity: 4,
         blocking_workers: 1,
         context_slots: 16,

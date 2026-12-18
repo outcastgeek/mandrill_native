@@ -9,6 +9,11 @@ from std.collections import Array
 from std.ffi import c_size_t, external_call
 from std.sys import align_of, size_of
 from .config import (
+    ExportOutcome,
+    OTEL_CAUSE_BUDGET_EXPIRED,
+    OTEL_CAUSE_NATIVE,
+    OTEL_CAUSE_REFUSAL,
+    OTEL_CAUSE_SDK,
     OTEL_ORDER_SLOTS,
     OTEL_SPAN_ID_BYTES,
     OTEL_SPAN_LEVEL_DEBUG,
@@ -21,6 +26,9 @@ from .config import (
     OtelExportLimits,
     OtelSegmentBudget,
 )
+
+# Comptime demand bridge selector matching `crates/mandrill_comptime/src/demand.rs::BRIDGE_OTEL`.
+comptime BRIDGE_ID_OTEL = UInt64(3)
 
 # Status codes matching `BridgeStatus` + `effect_otel_bridge::abi`
 comptime OTEL_OK = Int32(0)
@@ -38,17 +46,17 @@ comptime OTEL_ERR_BUFFER_TOO_SMALL = Int32(114)
 
 # C function pointer aliases (thin C ABI)
 comptime COtelAllocFn = def(
-    c_size_t, c_size_t, c_size_t, Pointer[Int32, MutUntrackedOrigin]
-) abi("C") thin -> c_size_t
-comptime COtelDeallocFn = def(c_size_t, c_size_t, c_size_t, c_size_t) abi(
-    "C"
-) thin -> None
-comptime COtelDropCtxFn = def(c_size_t) abi("C") thin -> None
+    c_size_t, c_size_t, c_size_t, Pointer[Int32, MutUnsafeUntrackedOrigin]
+) abi(.c) thin -> c_size_t
+comptime COtelDeallocFn = def(
+    c_size_t, c_size_t, c_size_t, c_size_t
+) abi(.c) thin -> None
+comptime COtelDropCtxFn = def(c_size_t) abi(.c) thin -> None
 
 
 @fieldwise_init
 struct COtelSlice[
-    mut: Bool = False, //, origin: Origin[mut=mut] = ImmUntrackedOrigin
+    mut: Bool = False, //, origin: Origin[mut=mut] = ImmUnsafeUntrackedOrigin
 ](Copyable, ImplicitlyCopyable, Movable):
     """Origin-tracked C byte slice so `-O3` DSE preserves pointed-to writes."""
 
@@ -477,8 +485,8 @@ def assert_otel_c_abi_layouts():
     """
     comptime W = size_of[c_size_t]()
     comptime A = align_of[c_size_t]()
-    comptime assert size_of[COtelSlice[ImmUntrackedOrigin]]() == 2 * W
-    comptime assert align_of[COtelSlice[ImmUntrackedOrigin]]() == A
+    comptime assert size_of[COtelSlice[ImmUnsafeUntrackedOrigin]]() == 2 * W
+    comptime assert align_of[COtelSlice[ImmUnsafeUntrackedOrigin]]() == A
     comptime assert size_of[COtelAllocatorVTable]() == 4 * W
     comptime assert align_of[COtelAllocatorVTable]() == A
     comptime assert size_of[COtelRegionUsage]() == 4 * W
@@ -510,6 +518,13 @@ def assert_otel_c_abi_layouts():
     comptime assert OTEL_SPAN_LEVEL_INFO == UInt8(3)
     comptime assert OTEL_SPAN_LEVEL_WARN == UInt8(4)
     comptime assert OTEL_SPAN_LEVEL_ERROR == UInt8(5)
+    comptime assert ExportOutcome.succeeded.to_wire() == UInt8(0)
+    comptime assert ExportOutcome.sdk_error.to_wire() == OTEL_CAUSE_SDK
+    comptime assert ExportOutcome.native_defect.to_wire() == OTEL_CAUSE_NATIVE
+    comptime assert (
+        ExportOutcome.budget_expired.to_wire() == OTEL_CAUSE_BUDGET_EXPIRED
+    )
+    comptime assert ExportOutcome.refused.to_wire() == OTEL_CAUSE_REFUSAL
 
 
 # ---------------------------------------------------------------------------

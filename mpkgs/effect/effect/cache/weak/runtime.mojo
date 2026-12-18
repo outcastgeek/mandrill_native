@@ -65,7 +65,7 @@ def memory_reason[
 
 def release_claim[
     K: Movable & Deinitable, A: Movable & Deinitable, E: Movable & Deinitable
-](inner: Pointer[_WeakInner[K, A, E], MutUntrackedOrigin], generation: UInt128):
+](inner: Pointer[_WeakInner[K, A, E], MutUnsafeUntrackedOrigin], generation: UInt128):
     with BlockingScopedLock(inner[].gate):
         _ = inner[].entries.release_claim(generation)
 

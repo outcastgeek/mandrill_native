@@ -157,12 +157,12 @@ struct _EventNameSet[MaxEvents: Int](Movable):
         self.overflowed = False
         self.invalid_name = False
 
-    def span_at(self, index: Int) -> Span[mut=False, UInt8, ImmUntrackedOrigin]:
+    def span_at(self, index: Int) -> Span[mut=False, UInt8, ImmUnsafeUntrackedOrigin]:
         var n = self.lens[index]
         if n <= 0 or self.ptrs[index] == c_size_t(0):
-            return Span[mut=False, UInt8, ImmUntrackedOrigin]()
-        return Span[mut=False, UInt8, ImmUntrackedOrigin](
-            unsafe_ptr=Pointer[UInt8, ImmUntrackedOrigin](
+            return Span[mut=False, UInt8, ImmUnsafeUntrackedOrigin]()
+        return Span[mut=False, UInt8, ImmUnsafeUntrackedOrigin](
+            unsafe_ptr=Pointer[UInt8, ImmUnsafeUntrackedOrigin](
                 unsafe_from_address=Int(self.ptrs[index])
             ),
             length=n,
@@ -1009,12 +1009,62 @@ struct DynamicAttr[origin: ImmOrigin](
 # 3. Foldkit-style consumer-bounded AttrBag & AttrMerge
 # ---------------------------------------------------------------------------
 
-comptime _ATTR_ENTRY_NORMAL = UInt8(0)
-comptime _ATTR_ENTRY_BOOL = UInt8(1)
-comptime _ATTR_ENTRY_URL = UInt8(2)
-comptime _ATTR_ENTRY_CLASS = UInt8(3)
-comptime _ATTR_ENTRY_STYLE = UInt8(4)
-comptime _ATTR_ENTRY_EVENT = UInt8(5)
+
+enum AttrEntryKind(
+    Copyable,
+    Equatable,
+    ImplicitlyCopyable,
+    Movable,
+    UnsafeAuditedCapture,
+    Writable,
+):
+    """Typed Mojo 1.3 attribute entry category stored inside `AttrBag`."""
+
+    case normal
+    case bool_
+    case url
+    case cls
+    case style
+    case event
+
+    @staticmethod
+    @inline(.always)
+    def audit_capture():
+        pass
+
+    def _discriminant(self) -> UInt8:
+        match self:
+            case .normal:
+                return UInt8(0)
+            case .bool_:
+                return UInt8(1)
+            case .url:
+                return UInt8(2)
+            case .cls:
+                return UInt8(3)
+            case .style:
+                return UInt8(4)
+            case .event:
+                return UInt8(5)
+
+    @inline(.always)
+    def __eq__(self, other: Self) -> Bool:
+        return self._discriminant() == other._discriminant()
+
+    def write_to(self, mut writer: Some[Writer]):
+        match self:
+            case .normal:
+                writer.write("AttrEntryKind.normal")
+            case .bool_:
+                writer.write("AttrEntryKind.bool_")
+            case .url:
+                writer.write("AttrEntryKind.url")
+            case .cls:
+                writer.write("AttrEntryKind.cls")
+            case .style:
+                writer.write("AttrEntryKind.style")
+            case .event:
+                writer.write("AttrEntryKind.event")
 
 
 @fieldwise_init
@@ -1023,7 +1073,7 @@ struct AttrEntry[origin: ImmOrigin](
 ):
     """Single bounded entry stored inside `AttrBag`."""
 
-    var kind: UInt8
+    var kind: AttrEntryKind
     var name: StringSpan[Self.origin]
     var value: StringSpan[Self.origin]
     var enabled: Bool
@@ -1038,7 +1088,7 @@ struct AttrEntry[origin: ImmOrigin](
     @staticmethod
     def empty() -> Self:
         return Self(
-            _ATTR_ENTRY_NORMAL,
+            .normal,
             StringSpan[Self.origin](),
             StringSpan[Self.origin](),
             False,
@@ -1111,10 +1161,10 @@ struct AttrBag[origin: ImmOrigin, Cap: Int](
             return self.push_style(value)
         if _starts_with_data_on_bytes(nb):
             return self._push_entry(
-                AttrEntry[Self.origin](_ATTR_ENTRY_EVENT, name, value, True)
+                AttrEntry[Self.origin](.event, name, value, True)
             )
         return self._push_entry(
-            AttrEntry[Self.origin](_ATTR_ENTRY_NORMAL, name, value, True)
+            AttrEntry[Self.origin](.normal, name, value, True)
         )
 
     def push_bool(
@@ -1124,7 +1174,7 @@ struct AttrBag[origin: ImmOrigin, Cap: Int](
             return True
         return self._push_entry(
             AttrEntry[Self.origin](
-                _ATTR_ENTRY_BOOL, name, StringSpan[Self.origin](), True
+                .bool_, name, StringSpan[Self.origin](), True
             )
         )
 
@@ -1134,20 +1184,20 @@ struct AttrBag[origin: ImmOrigin, Cap: Int](
         url: StringSpan[Self.origin],
     ) -> Bool:
         return self._push_entry(
-            AttrEntry[Self.origin](_ATTR_ENTRY_URL, name, url, True)
+            AttrEntry[Self.origin](.url, name, url, True)
         )
 
     def push_class(mut self, cls_str: StringSpan[Self.origin]) -> Bool:
         return self._push_entry(
             AttrEntry[Self.origin](
-                _ATTR_ENTRY_CLASS, StringSpan[Self.origin](), cls_str, True
+                .cls, StringSpan[Self.origin](), cls_str, True
             )
         )
 
     def push_style(mut self, style_str: StringSpan[Self.origin]) -> Bool:
         return self._push_entry(
             AttrEntry[Self.origin](
-                _ATTR_ENTRY_STYLE, StringSpan[Self.origin](), style_str, True
+                .style, StringSpan[Self.origin](), style_str, True
             )
         )
 
@@ -1159,9 +1209,7 @@ struct AttrBag[origin: ImmOrigin, Cap: Int](
         """Append a Datastar `data-on:*` handler (e.g. `data-on:click`, `data-on:keydown__window`).
         """
         return self._push_entry(
-            AttrEntry[Self.origin](
-                _ATTR_ENTRY_EVENT, event_attr_name, expr, True
-            )
+            AttrEntry[Self.origin](.event, event_attr_name, expr, True)
         )
 
     def extend_from[
@@ -1189,40 +1237,45 @@ struct AttrBag[origin: ImmOrigin, Cap: Int](
             return
         for i in range(self._count):
             var e = self._entries[i]
-            if not e.enabled:
+            guard e.enabled else:
                 continue
-            if (
-                e.kind == _ATTR_ENTRY_CLASS
-                or e.kind == _ATTR_ENTRY_STYLE
-                or e.kind == _ATTR_ENTRY_EVENT
-            ):
-                continue
-            var nb = e.name.as_bytes()
-            if not is_valid_html_attr_bytes(nb):
-                sink.set_error(HtmlError.invalid_attribute_name())
-                return
-            if e.kind == _ATTR_ENTRY_BOOL:
-                sink.write_byte(UInt8(0x20))
-                sink.write_bytes(nb)
-            elif e.kind == _ATTR_ENTRY_URL:
-                sink.write_byte(UInt8(0x20))
-                sink.write_bytes(nb)
-                sink.write_static['="']()
-                sink.write_sanitized_url(e.value)
-                sink.write_byte(UInt8(ord('"')))
-            else:
-                sink.write_byte(UInt8(0x20))
-                sink.write_bytes(nb)
-                sink.write_static['="']()
-                sink.write_escaped_attr(e.value)
-                sink.write_byte(UInt8(ord('"')))
+            match e.kind:
+                case .cls | .style | .event:
+                    continue
+                case .bool_:
+                    var nb = e.name.as_bytes()
+                    guard is_valid_html_attr_bytes(nb) else:
+                        sink.set_error(HtmlError.invalid_attribute_name())
+                        return
+                    sink.write_byte(UInt8(0x20))
+                    sink.write_bytes(nb)
+                case .url:
+                    var nb = e.name.as_bytes()
+                    guard is_valid_html_attr_bytes(nb) else:
+                        sink.set_error(HtmlError.invalid_attribute_name())
+                        return
+                    sink.write_byte(UInt8(0x20))
+                    sink.write_bytes(nb)
+                    sink.write_static['="']()
+                    sink.write_sanitized_url(e.value)
+                    sink.write_byte(UInt8(ord('"')))
+                case .normal:
+                    var nb = e.name.as_bytes()
+                    guard is_valid_html_attr_bytes(nb) else:
+                        sink.set_error(HtmlError.invalid_attribute_name())
+                        return
+                    sink.write_byte(UInt8(0x20))
+                    sink.write_bytes(nb)
+                    sink.write_static['="']()
+                    sink.write_escaped_attr(e.value)
+                    sink.write_byte(UInt8(ord('"')))
 
     def emit_class_parts[
         o: MutOrigin
     ](self, mut sink: HtmlSink[o], mut has_any: Bool):
         for i in range(self._count):
             var e = self._entries[i]
-            if e.enabled and e.kind == _ATTR_ENTRY_CLASS:
+            if e.enabled and e.kind == .cls:
                 _emit_class_fragment(e.value.as_bytes(), sink, has_any)
 
     def emit_style_parts[
@@ -1235,7 +1288,7 @@ struct AttrBag[origin: ImmOrigin, Cap: Int](
     ):
         for i in range(self._count):
             var e = self._entries[i]
-            if e.enabled and e.kind == _ATTR_ENTRY_STYLE:
+            if e.enabled and e.kind == .style:
                 _emit_style_fragment(
                     e.value.as_bytes(), sink, has_any, last_semicolon
                 )
@@ -1245,7 +1298,7 @@ struct AttrBag[origin: ImmOrigin, Cap: Int](
     ](self, mut names: _EventNameSet[MaxEvents]):
         for i in range(self._count):
             var e = self._entries[i]
-            if e.enabled and e.kind == _ATTR_ENTRY_EVENT:
+            if e.enabled and e.kind == .event:
                 var nb = e.name.as_bytes()
                 if _starts_with_data_on_bytes(nb):
                     names.add_suffix(nb[_DATA_ON_PREFIX_LEN : len(nb)])
@@ -1263,7 +1316,7 @@ struct AttrBag[origin: ImmOrigin, Cap: Int](
     ):
         for i in range(self._count):
             var e = self._entries[i]
-            if e.enabled and e.kind == _ATTR_ENTRY_EVENT:
+            if e.enabled and e.kind == .event:
                 var nb = e.name.as_bytes()
                 var matched: Bool
                 if _starts_with_data_on_bytes(nb):
@@ -1307,7 +1360,6 @@ struct _NoAttrs(Copyable, HtmlAttr, ImplicitlyCopyable, UnsafeAuditedCapture):
     ](self, mut sink: HtmlSink[o], mut has_any: Bool):
         pass
 
-    @inline(.always)
     def emit_style_parts[
         o: MutOrigin
     ](
@@ -1324,7 +1376,6 @@ struct _NoAttrs(Copyable, HtmlAttr, ImplicitlyCopyable, UnsafeAuditedCapture):
     ](self, mut names: _EventNameSet[MaxEvents]):
         pass
 
-    @inline(.always)
     def emit_event_parts[
         o: MutOrigin
     ](
@@ -1373,7 +1424,6 @@ struct AttrMerge[First: HtmlAttr, Second: HtmlAttr](
         self.first.emit_class_parts(sink, has_any)
         self.second.emit_class_parts(sink, has_any)
 
-    @inline(.always)
     def emit_style_parts[
         o: MutOrigin
     ](
@@ -1392,7 +1442,6 @@ struct AttrMerge[First: HtmlAttr, Second: HtmlAttr](
         self.first.collect_event_suffixes(names)
         self.second.collect_event_suffixes(names)
 
-    @inline(.always)
     def emit_event_parts[
         o: MutOrigin
     ](
@@ -1408,7 +1457,6 @@ struct AttrMerge[First: HtmlAttr, Second: HtmlAttr](
         )
 
 
-@inline(.always)
 def merge_attrs[
     First: HtmlAttr, Second: HtmlAttr
 ](var first: First, var second: Second) -> AttrMerge[First, Second]:
@@ -1471,7 +1519,6 @@ def _emit_html_attr_body[
                 sink.write_byte(UInt8(ord('"')))
 
 
-@inline(.always)
 def emit_html_attr[
     A: HtmlAttr, origin: MutOrigin
 ](attrs: A, mut sink: HtmlSink[origin]):
@@ -1500,7 +1547,7 @@ def validate_attr_tuple[Attrs: __TupleLike & Movable & Deinitable]():
         ), "Every attribute tuple element must conform to HtmlAttr"
 
 
-def _tuple_max_event_slots[Attrs: __TupleLike & Movable & Deinitable]() -> Int:
+def _tuple_max_event_slots[Attrs: __TupleLike]() -> Int:
     """Compute exact compile-time upper bound of distinct `data-on:*` event slots in `Attrs`.
     """
     comptime attr_types = TypeList[Trait=AnyType, Attrs.__element_types]()
@@ -1511,7 +1558,128 @@ def _tuple_max_event_slots[Attrs: __TupleLike & Movable & Deinitable]() -> Int:
     return total
 
 
-@inline(.always)
+def _emit_attr_direct_item[
+    T: AnyType, origin: MutOrigin
+](item: T, mut sink: HtmlSink[origin]):
+    comptime if conforms_to(T, HtmlAttr):
+        item.emit_direct(sink)
+
+
+def _emit_attr_class_item[
+    T: AnyType, origin: MutOrigin
+](item: T, mut sink: HtmlSink[origin], mut has_any: Bool):
+    comptime if conforms_to(T, HtmlAttr):
+        item.emit_class_parts(sink, has_any)
+
+
+def _emit_attr_style_item[
+    T: AnyType, origin: MutOrigin
+](
+    item: T,
+    mut sink: HtmlSink[origin],
+    mut has_any: Bool,
+    mut last_semicolon: Bool,
+):
+    comptime if conforms_to(T, HtmlAttr):
+        item.emit_style_parts(sink, has_any, last_semicolon)
+
+
+def _collect_attr_events_item[
+    T: AnyType, MaxEvents: Int
+](item: T, mut names: _EventNameSet[MaxEvents]):
+    comptime if conforms_to(T, HtmlAttr):
+        item.collect_event_suffixes(names)
+
+
+def _emit_attr_event_item[
+    T: AnyType, origin: MutOrigin
+](
+    item: T,
+    event_suffix: Span[mut=False, UInt8, _],
+    mut sink: HtmlSink[origin],
+    mut has_any: Bool,
+    mut last_semicolon: Bool,
+):
+    comptime if conforms_to(T, HtmlAttr):
+        item.emit_event_parts(event_suffix, sink, has_any, last_semicolon)
+
+
+trait _EmitAttrsTuple:
+    def _emit_attrs_tuple_impl[
+        origin: MutOrigin
+    ](self, mut sink: HtmlSink[origin]):
+        ...
+
+
+__extension Tuple(_EmitAttrsTuple):
+    def _emit_attrs_tuple_impl[
+        origin: MutOrigin
+    ](self, mut sink: HtmlSink[origin]):
+        comptime n = len(Self.Ts)
+        comptime if n == 0:
+            return
+        guard sink.is_emitting() else:
+            return
+
+        # 1. Direct non-mergeable attributes
+        comptime for i in range(n):
+            _emit_attr_direct_item(self[i], sink)
+            if sink.has_error():
+                return
+
+        # 2. Merged `class="..."`
+        var has_class = False
+        comptime for i in range(n):
+            _emit_attr_class_item(self[i], sink, has_class)
+            if sink.has_error():
+                return
+        if has_class:
+            sink.write_byte(UInt8(ord('"')))
+
+        # 3. Merged `style="..."`
+        var has_style = False
+        var style_semi = False
+        comptime for i in range(n):
+            _emit_attr_style_item(self[i], sink, has_style, style_semi)
+            if sink.has_error():
+                return
+        if has_style:
+            sink.write_byte(UInt8(ord('"')))
+
+        # 4. Merged Datastar `data-on:*="..."` handlers (exact comptime upper bound; skipped when 0)
+        comptime max_events = _tuple_max_event_slots[Self]()
+        comptime if max_events > 0:
+            var event_names = _EventNameSet[max_events]()
+            comptime for i in range(n):
+                _collect_attr_events_item(self[i], event_names)
+            if event_names.invalid_name:
+                sink.set_error(HtmlError.invalid_attribute_name())
+                return
+            if event_names.overflowed:
+                sink.set_error(
+                    HtmlError.memory(
+                        MemoryError(
+                            MemoryError.CapacityExceeded,
+                            max_events + 1,
+                            max_events,
+                        )
+                    )
+                )
+                return
+            for e_idx in range(event_names.count):
+                var suffix = event_names.span_at(e_idx)
+                var has_ev = False
+                var ev_semi = False
+                comptime for i in range(n):
+                    _emit_attr_event_item(
+                        self[i], suffix, sink, has_ev, ev_semi
+                    )
+                    if sink.has_error():
+                        return
+                if has_ev:
+                    sink.write_byte(UInt8(ord('"')))
+
+
 def emit_attrs_tuple[
     Attrs: __TupleLike & Movable & Deinitable, origin: MutOrigin
 ](attrs: Attrs, mut sink: HtmlSink[origin]):
@@ -1519,73 +1687,12 @@ def emit_attrs_tuple[
     """
     comptime attr_types = TypeList[Trait=AnyType, Attrs.__element_types]()
     comptime assert Attrs == Tuple[*attr_types]
-    comptime n = len(attr_types)
-    comptime if n == 0:
-        return
-    if not sink.is_emitting():
-        return
-    ref tup = rebind[Tuple[*attr_types]](attrs)
-
-    # 1. Direct non-mergeable attributes
-    comptime for i in range(n):
-        comptime if conforms_to(attr_types[i], HtmlAttr):
-            tup[i].emit_direct(sink)
-            if sink.has_error():
-                return
-
-    # 2. Merged `class="..."`
-    var has_class = False
-    comptime for i in range(n):
-        comptime if conforms_to(attr_types[i], HtmlAttr):
-            tup[i].emit_class_parts(sink, has_class)
-            if sink.has_error():
-                return
-    if has_class:
-        sink.write_byte(UInt8(ord('"')))
-
-    # 3. Merged `style="..."`
-    var has_style = False
-    var style_semi = False
-    comptime for i in range(n):
-        comptime if conforms_to(attr_types[i], HtmlAttr):
-            tup[i].emit_style_parts(sink, has_style, style_semi)
-            if sink.has_error():
-                return
-    if has_style:
-        sink.write_byte(UInt8(ord('"')))
-
-    # 4. Merged Datastar `data-on:*="..."` handlers (exact comptime upper bound; skipped when 0)
-    comptime max_events = _tuple_max_event_slots[Attrs]()
-    comptime if max_events > 0:
-        var event_names = _EventNameSet[max_events]()
-        comptime for i in range(n):
-            comptime if conforms_to(attr_types[i], HtmlAttr):
-                tup[i].collect_event_suffixes(event_names)
-        if event_names.invalid_name:
-            sink.set_error(HtmlError.invalid_attribute_name())
-            return
-        if event_names.overflowed:
-            sink.set_error(
-                HtmlError.memory(
-                    MemoryError(
-                        MemoryError.CapacityExceeded,
-                        max_events + 1,
-                        max_events,
-                    )
-                )
-            )
-            return
-        for e_idx in range(event_names.count):
-            var suffix = event_names.span_at(e_idx)
-            var has_ev = False
-            var ev_semi = False
-            comptime for i in range(n):
-                comptime if conforms_to(attr_types[i], HtmlAttr):
-                    tup[i].emit_event_parts(suffix, sink, has_ev, ev_semi)
-                    if sink.has_error():
-                        return
-            if has_ev:
-                sink.write_byte(UInt8(ord('"')))
+    comptime if conforms_to(Attrs, _EmitAttrsTuple):
+        attrs._emit_attrs_tuple_impl(sink)
+    else:
+        comptime assert (
+            False
+        ), "Element attributes must be a Tuple of HtmlAttr values"
 
 
 # ---------------------------------------------------------------------------

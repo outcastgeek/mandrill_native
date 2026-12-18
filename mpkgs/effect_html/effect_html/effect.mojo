@@ -28,18 +28,16 @@ trait HasHtmlMemory(HasMemory):
         ...
 
 
-@inline(.always)
 def measure_html[
     Node: HtmlNode
 ](node: Node, max_bytes: Int) raises HtmlError -> Int:
     """Run all HTML security checks and return exact rendered UTF-8 byte length (<= `max_bytes`).
     """
-    var sink = HtmlSink[MutUntrackedOrigin].measuring(max_bytes)
+    var sink = HtmlSink[MutUnsafeUntrackedOrigin].measuring(max_bytes)
     node.emit_node(sink)
     return sink.finish()
 
 
-@inline(.always)
 def render_to_span[
     Node: HtmlNode, origin: MutOrigin
 ](node: Node, buf: Span[mut=True, UInt8, origin]) raises HtmlError -> Int:
@@ -50,7 +48,6 @@ def render_to_span[
     return sink.finish()
 
 
-@inline(.always)
 def render_to_allocation[
     Node: HtmlNode
 ](
@@ -74,7 +71,6 @@ def render_to_allocation[
     return region_alloc^
 
 
-@inline(.always)
 def measure_split_html[
     Node: HtmlNode
 ](
@@ -85,13 +81,13 @@ def measure_split_html[
     Rejects missing (`0`) or duplicate (`> 1`) outlets, security breakouts, and byte-cap
     overflows across BOTH halves before allocating any regional memory.
     """
-    var prefix_sink = HtmlSink[MutUntrackedOrigin].measuring_prefix(
+    var prefix_sink = HtmlSink[MutUnsafeUntrackedOrigin].measuring_prefix(
         max_prefix_bytes
     )
     node.emit_node(prefix_sink)
     var prefix_len = prefix_sink.finish_split()
 
-    var suffix_sink = HtmlSink[MutUntrackedOrigin].measuring_suffix(
+    var suffix_sink = HtmlSink[MutUnsafeUntrackedOrigin].measuring_suffix(
         max_suffix_bytes
     )
     node.emit_node(suffix_sink)
@@ -99,7 +95,6 @@ def measure_split_html[
     return (prefix_len, suffix_len)
 
 
-@inline(.always)
 def render_split_allocations[
     Node: HtmlNode
 ](

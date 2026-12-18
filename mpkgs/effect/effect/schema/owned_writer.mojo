@@ -69,7 +69,7 @@ def _sink_write[
     owner: SharedErasedLease, bytes: Span[mut=False, UInt8, _]
 ) raises SchemaIssue:
     # SAFETY: unique writer custody retains this exact typed S, with no exposed aliases.
-    Pointer[S, MutUntrackedOrigin](
+    Pointer[S, MutUnsafeUntrackedOrigin](
         unsafe_from_address=Int(owner._unsafe_data())
     )[].write(bytes)
 
@@ -77,7 +77,7 @@ def _sink_write[
 def _sink_finish[
     S: JsonWriterSink
 ](owner: SharedErasedLease) raises SchemaIssue:
-    Pointer[S, MutUntrackedOrigin](
+    Pointer[S, MutUnsafeUntrackedOrigin](
         unsafe_from_address=Int(owner._unsafe_data())
     )[].finish()
 
@@ -113,11 +113,11 @@ struct PreparedJsonOutput(Movable, Sized):
         return len(self._legacy.value())
 
     def as_bytes(self) -> Span[mut=False, UInt8, origin_of(self)]:
-        var bytes: Span[mut=False, UInt8, MutUntrackedOrigin]
+        var bytes: Span[mut=False, UInt8, MutUnsafeUntrackedOrigin]
         if self._storage:
             var source = self._storage.value().slot.value().output.as_span()
             bytes = Span(
-                unsafe_ptr=Pointer[UInt8, MutUntrackedOrigin](
+                unsafe_ptr=Pointer[UInt8, MutUnsafeUntrackedOrigin](
                     unsafe_from_address=Int(source.unsafe_ptr())
                 ),
                 length=len(source),
@@ -125,7 +125,7 @@ struct PreparedJsonOutput(Movable, Sized):
         else:
             var source = self._legacy.value().as_span()
             bytes = Span(
-                unsafe_ptr=Pointer[UInt8, MutUntrackedOrigin](
+                unsafe_ptr=Pointer[UInt8, MutUnsafeUntrackedOrigin](
                     unsafe_from_address=Int(source.unsafe_ptr())
                 ),
                 length=len(source),

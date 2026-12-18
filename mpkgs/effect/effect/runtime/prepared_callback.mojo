@@ -22,14 +22,14 @@ struct _CallbackOperation[
     comptime A = Self.B
     comptime E = FailureReason[Self.Error]
     var callback: Optional[SlotLease[Self.G]]
-    var _unsafe_environment: Pointer[Self.R, MutUntrackedOrigin]
+    var _unsafe_environment: Pointer[Self.R, MutUnsafeUntrackedOrigin]
     var interrupted: Bool
 
     def __init__(
         out self,
         var callback: SlotLease[Self.G],
         *,
-        unsafe_environment: Pointer[Self.R, MutUntrackedOrigin],
+        unsafe_environment: Pointer[Self.R, MutUnsafeUntrackedOrigin],
     ):
         self.callback = callback^
         self._unsafe_environment = unsafe_environment
@@ -122,7 +122,7 @@ struct PreparedCallback[
     ) -> Self.Operation:
         return Self.Operation(
             admission^.initialize(self.callback^),
-            unsafe_environment=Pointer[Self.R, MutUntrackedOrigin](
+            unsafe_environment=Pointer[Self.R, MutUnsafeUntrackedOrigin](
                 unsafe_from_address=Int(Pointer(to=environment))
             ),
         )

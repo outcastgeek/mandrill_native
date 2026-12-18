@@ -111,10 +111,10 @@ struct _PopulationRegistry[E: Movable & Deinitable](
 
     var owner: SharedErasedLease
     var poll_fn: def(
-        Pointer[UInt8, MutUntrackedOrigin], mut RunContext
+        Pointer[UInt8, MutUnsafeUntrackedOrigin], mut RunContext
     ) thin -> Bool
     var interrupt_fn: Optional[
-        def(Pointer[UInt8, MutUntrackedOrigin]) thin -> None
+        def(Pointer[UInt8, MutUnsafeUntrackedOrigin]) thin -> None
     ]
 
     @staticmethod
@@ -143,7 +143,7 @@ struct _PoolState[T: Movable & Deinitable, E: Movable & Deinitable](
     var lazy_resources: Optional[SlotPool[_Entry[Self.T, Self.E]]]
     var dynamic_resources: Optional[PreparedMemory]
     var lifecycle: Optional[
-        Pointer[_Lifecycle[Self.T, Self.E], MutUntrackedOrigin]
+        Pointer[_Lifecycle[Self.T, Self.E], MutUnsafeUntrackedOrigin]
     ]
     var controls: Optional[PreparedMemory]
     var lease_controls_memory: Optional[PreparedMemory]
@@ -170,7 +170,7 @@ struct _PoolState[T: Movable & Deinitable, E: Movable & Deinitable](
     var creating: Int
     var wait_head: Optional[SharedSlot[_LeaseState[Self.T, Self.E]]]
     var wait_tail: Optional[
-        Pointer[_LeaseState[Self.T, Self.E], MutUntrackedOrigin]
+        Pointer[_LeaseState[Self.T, Self.E], MutUnsafeUntrackedOrigin]
     ]
     var wait_count: Int
     var idle_head: Int
@@ -184,7 +184,7 @@ struct _PoolState[T: Movable & Deinitable, E: Movable & Deinitable](
     var population: Optional[_PopulationRegistry[Self.E]]
     var population_polling: Bool
     var registry_tail: Optional[
-        Pointer[_LeaseState[Self.T, Self.E], MutUntrackedOrigin]
+        Pointer[_LeaseState[Self.T, Self.E], MutUnsafeUntrackedOrigin]
     ]
     var lock: OwnedSpinLock
     var closing: Bool
@@ -272,7 +272,7 @@ struct _PoolState[T: Movable & Deinitable, E: Movable & Deinitable](
         out self,
         *,
         var lazy_resources: Optional[SlotPool[_Entry[Self.T, Self.E]]],
-        lifecycle: Pointer[_Lifecycle[Self.T, Self.E], MutUntrackedOrigin],
+        lifecycle: Pointer[_Lifecycle[Self.T, Self.E], MutUnsafeUntrackedOrigin],
         var controls: PreparedMemory,
         var finish_cleanup: PreparedCleanupReservation[Self.E],
         var idle_owners: PreparedValues[
@@ -454,7 +454,7 @@ struct _PoolState[T: Movable & Deinitable, E: Movable & Deinitable](
                 ^.initialize(_Entry[Self.T, Self.E](cleanup^, recovery^))
             )
         var result = self.lazy_resources.value()._unsafe_checkout_index(index)
-        var entry = Pointer[_Entry[Self.T, Self.E], MutUntrackedOrigin](
+        var entry = Pointer[_Entry[Self.T, Self.E], MutUnsafeUntrackedOrigin](
             unsafe_from_address=result.address()
         )
         if not self.cleanup_config and (
@@ -482,10 +482,10 @@ struct _PoolState[T: Movable & Deinitable, E: Movable & Deinitable](
     ) -> Optional[SharedSlot[_LeaseState[Self.T, Self.E]]]:
         # Caller holds the pool gate; the owning chain keeps raw links alive.
         var previous: Optional[
-            Pointer[_LeaseState[Self.T, Self.E], MutUntrackedOrigin]
+            Pointer[_LeaseState[Self.T, Self.E], MutUnsafeUntrackedOrigin]
         ] = None
         var cursor: Optional[
-            Pointer[_LeaseState[Self.T, Self.E], MutUntrackedOrigin]
+            Pointer[_LeaseState[Self.T, Self.E], MutUnsafeUntrackedOrigin]
         ] = None
         if case .some(head) = self.wait_head:
             cursor = head._unsafe_mut_pointer()
@@ -510,7 +510,7 @@ struct _PoolState[T: Movable & Deinitable, E: Movable & Deinitable](
                 self.wait_count -= 1
                 return removed^
             var next_cursor: Optional[
-                Pointer[_LeaseState[Self.T, Self.E], MutUntrackedOrigin]
+                Pointer[_LeaseState[Self.T, Self.E], MutUnsafeUntrackedOrigin]
             ] = None
             if case .some(next_owner) = pointer[].next_waiter:
                 next_cursor = next_owner._unsafe_mut_pointer()
@@ -575,10 +575,10 @@ struct _PoolState[T: Movable & Deinitable, E: Movable & Deinitable](
         mut self, identity: Int
     ) -> Optional[SharedSlot[_LeaseState[Self.T, Self.E]]]:
         var previous: Optional[
-            Pointer[_LeaseState[Self.T, Self.E], MutUntrackedOrigin]
+            Pointer[_LeaseState[Self.T, Self.E], MutUnsafeUntrackedOrigin]
         ] = None
         var cursor: Optional[
-            Pointer[_LeaseState[Self.T, Self.E], MutUntrackedOrigin]
+            Pointer[_LeaseState[Self.T, Self.E], MutUnsafeUntrackedOrigin]
         ] = None
         if case .some(head) = self.registry:
             cursor = head._unsafe_mut_pointer()
@@ -602,7 +602,7 @@ struct _PoolState[T: Movable & Deinitable, E: Movable & Deinitable](
                 self.registry_count -= 1
                 return removed^
             var next_cursor: Optional[
-                Pointer[_LeaseState[Self.T, Self.E], MutUntrackedOrigin]
+                Pointer[_LeaseState[Self.T, Self.E], MutUnsafeUntrackedOrigin]
             ] = None
             if case .some(next_owner) = pointer[].next_registered:
                 next_cursor = next_owner._unsafe_mut_pointer()
@@ -620,7 +620,7 @@ struct _PoolState[T: Movable & Deinitable, E: Movable & Deinitable](
             ] = None
             self.lock.lock()
             var cursor: Optional[
-                Pointer[_LeaseState[Self.T, Self.E], MutUntrackedOrigin]
+                Pointer[_LeaseState[Self.T, Self.E], MutUnsafeUntrackedOrigin]
             ] = None
             if case .some(head) = self.registry:
                 cursor = head._unsafe_mut_pointer()
@@ -632,7 +632,7 @@ struct _PoolState[T: Movable & Deinitable, E: Movable & Deinitable](
                     selected = self.remove_control(Int(pointer))
                     break
                 var next_cursor: Optional[
-                    Pointer[_LeaseState[Self.T, Self.E], MutUntrackedOrigin]
+                    Pointer[_LeaseState[Self.T, Self.E], MutUnsafeUntrackedOrigin]
                 ] = None
                 if case .some(next_owner) = pointer[].next_registered:
                     next_cursor = next_owner._unsafe_mut_pointer()
@@ -642,7 +642,7 @@ struct _PoolState[T: Movable & Deinitable, E: Movable & Deinitable](
                 return
             var held = selected^
             var pointer: Pointer[
-                _LeaseState[Self.T, Self.E], MutUntrackedOrigin
+                _LeaseState[Self.T, Self.E], MutUnsafeUntrackedOrigin
             ]
             if case .some(owner) = held:
                 pointer = owner._unsafe_mut_pointer()
@@ -709,7 +709,7 @@ struct _PoolState[T: Movable & Deinitable, E: Movable & Deinitable](
 
     def admit_waiter(
         mut self,
-        control: Pointer[_LeaseState[Self.T, Self.E], MutUntrackedOrigin],
+        control: Pointer[_LeaseState[Self.T, Self.E], MutUnsafeUntrackedOrigin],
         owner: SharedSlot[_LeaseState[Self.T, Self.E]],
     ) raises MemoryError:
         if case .some(selected) = self.waiters_memory:
@@ -726,7 +726,7 @@ struct _PoolState[T: Movable & Deinitable, E: Movable & Deinitable](
 
     def try_assign(
         mut self,
-        control: Pointer[_LeaseState[Self.T, Self.E], MutUntrackedOrigin],
+        control: Pointer[_LeaseState[Self.T, Self.E], MutUnsafeUntrackedOrigin],
     ) raises MemoryError -> Bool:
         self.lock.lock()
         if self.closing:
@@ -1278,7 +1278,7 @@ struct _LeaseState[T: Movable & Deinitable, E: Movable & Deinitable](
             root[].lock.unlock()
         if lazy:
             if case .some(resource) = self.lazy_resource:
-                var entry = Pointer[_Entry[Self.T, Self.E], MutUntrackedOrigin](
+                var entry = Pointer[_Entry[Self.T, Self.E], MutUnsafeUntrackedOrigin](
                     unsafe_from_address=resource.address()
                 )
                 if not self.recovery_cleanup and entry[].recovery_cleanup:
@@ -1294,9 +1294,9 @@ struct _LeaseState[T: Movable & Deinitable, E: Movable & Deinitable](
                 self.creating = False
             root[].lock.unlock()
             if closing or self.disposing:
-                var entry: Pointer[_Entry[Self.T, Self.E], MutUntrackedOrigin]
+                var entry: Pointer[_Entry[Self.T, Self.E], MutUnsafeUntrackedOrigin]
                 if case .some(resource) = self.lazy_resource:
-                    entry = Pointer[_Entry[Self.T, Self.E], MutUntrackedOrigin](
+                    entry = Pointer[_Entry[Self.T, Self.E], MutUnsafeUntrackedOrigin](
                         unsafe_from_address=resource.address()
                     )
                 else:
@@ -1332,9 +1332,9 @@ struct _LeaseState[T: Movable & Deinitable, E: Movable & Deinitable](
                     self.creating = False
                     self.acquire_phase = 0
                 if self.acquire_phase == 2:
-                    var value: Pointer[Self.T, ImmUntrackedOrigin]
+                    var value: Pointer[Self.T, ImmUnsafeUntrackedOrigin]
                     if case .some(resource) = entry[].value:
-                        value = Pointer[Self.T, ImmUntrackedOrigin](
+                        value = Pointer[Self.T, ImmUnsafeUntrackedOrigin](
                             unsafe_from_address=Int(Pointer(to=resource))
                         )
                     else:
@@ -1425,7 +1425,7 @@ struct _LeaseState[T: Movable & Deinitable, E: Movable & Deinitable](
                     root[].populated -= 1
                     root[].lock.unlock()
             if case .some(resource) = self.lazy_resource:
-                var entry = Pointer[_Entry[Self.T, Self.E], MutUntrackedOrigin](
+                var entry = Pointer[_Entry[Self.T, Self.E], MutUnsafeUntrackedOrigin](
                     unsafe_from_address=resource.address()
                 )
                 if not entry[].value:
@@ -1451,7 +1451,7 @@ struct _LeaseState[T: Movable & Deinitable, E: Movable & Deinitable](
                 if case .some(resource) = self.lazy_resource:
                     if resource.value().value:
                         var entry = Pointer[
-                            _Entry[Self.T, Self.E], MutUntrackedOrigin
+                            _Entry[Self.T, Self.E], MutUnsafeUntrackedOrigin
                         ](unsafe_from_address=resource.address())
                         entry[].idle_since = returned_at
                         if self.recovery_cleanup and not root[].cleanup_config:
@@ -1677,14 +1677,14 @@ struct PoolLease[T: Movable & Deinitable, E: Movable & Deinitable](
             _ = self._unsafe_state
             _ = self._unsafe_services
             return None
-        var pointer: Pointer[Self.T, ImmUntrackedOrigin]
+        var pointer: Pointer[Self.T, ImmUnsafeUntrackedOrigin]
         if case .some(resource) = state[].resource:
-            pointer = Pointer[Self.T, ImmUntrackedOrigin](
+            pointer = Pointer[Self.T, ImmUnsafeUntrackedOrigin](
                 unsafe_from_address=resource.address()
             )
         elif case .some(resource) = state[].lazy_resource:
             if case .some(value) = resource.value().value:
-                pointer = Pointer[Self.T, ImmUntrackedOrigin](
+                pointer = Pointer[Self.T, ImmUnsafeUntrackedOrigin](
                     unsafe_from_address=Int(Pointer(to=value))
                 )
             else:
@@ -1712,15 +1712,15 @@ struct PoolLease[T: Movable & Deinitable, E: Movable & Deinitable](
         """
         var state = self._unsafe_state._unsafe_mut_pointer()
         state[].lock.lock()
-        var pointer: Optional[Pointer[Self.T, ImmUntrackedOrigin]] = None
+        var pointer: Optional[Pointer[Self.T, ImmUnsafeUntrackedOrigin]] = None
         if not state[].ending:
             if case .some(resource) = state[].resource:
-                pointer = Pointer[Self.T, ImmUntrackedOrigin](
+                pointer = Pointer[Self.T, ImmUnsafeUntrackedOrigin](
                     unsafe_from_address=resource.address()
                 )
             elif case .some(resource) = state[].lazy_resource:
                 if case .some(value) = resource.value().value:
-                    pointer = Pointer[Self.T, ImmUntrackedOrigin](
+                    pointer = Pointer[Self.T, ImmUnsafeUntrackedOrigin](
                         unsafe_from_address=Int(Pointer(to=value))
                     )
         if not pointer:
@@ -2362,7 +2362,7 @@ struct _Acquisition[T: Movable & Deinitable, DomainError: Movable & Deinitable](
             self.completed = True
             return Outcome[Self.A, Self.E].failure(self.failure.take())
         var control: Pointer[
-            _LeaseState[Self.T, Self.DomainError], MutUntrackedOrigin
+            _LeaseState[Self.T, Self.DomainError], MutUnsafeUntrackedOrigin
         ]
         if case .some(lease) = self.lease:
             control = lease._unsafe_state._unsafe_mut_pointer()
@@ -2393,10 +2393,10 @@ struct _Acquisition[T: Movable & Deinitable, DomainError: Movable & Deinitable](
                         return None
                 self.completed = True
                 return Outcome[Self.A, Self.E].failure(self.failure.take())
-        var entry: Pointer[_Entry[Self.T, Self.DomainError], MutUntrackedOrigin]
+        var entry: Pointer[_Entry[Self.T, Self.DomainError], MutUnsafeUntrackedOrigin]
         if case .some(resource) = control[].lazy_resource:
             entry = Pointer[
-                _Entry[Self.T, Self.DomainError], MutUntrackedOrigin
+                _Entry[Self.T, Self.DomainError], MutUnsafeUntrackedOrigin
             ](unsafe_from_address=resource.address())
         else:
             return None
@@ -2490,9 +2490,9 @@ struct _Acquisition[T: Movable & Deinitable, DomainError: Movable & Deinitable](
                     self.failure = failure^
                     self.phase = 4
             if self.phase == 2:
-                var pointer: Pointer[Self.T, ImmUntrackedOrigin]
+                var pointer: Pointer[Self.T, ImmUnsafeUntrackedOrigin]
                 if case .some(value) = entry[].value:
-                    pointer = Pointer[Self.T, ImmUntrackedOrigin](
+                    pointer = Pointer[Self.T, ImmUnsafeUntrackedOrigin](
                         unsafe_from_address=Int(Pointer(to=value))
                     )
                 else:
@@ -2649,7 +2649,7 @@ struct _Acquisition[T: Movable & Deinitable, DomainError: Movable & Deinitable](
                     state[].dispose_value = self.dispose_value.take()
                 if case .some(resource) = state[].lazy_resource:
                     var entry = Pointer[
-                        _Entry[Self.T, Self.DomainError], MutUntrackedOrigin
+                        _Entry[Self.T, Self.DomainError], MutUnsafeUntrackedOrigin
                     ](unsafe_from_address=resource.address())
                     if entry[].cleanup:
                         state[].cleanup = entry[].cleanup.take()

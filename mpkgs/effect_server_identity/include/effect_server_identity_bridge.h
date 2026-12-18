@@ -211,6 +211,36 @@ typedef struct IdentityMemoryReport {
     MojoRegionUsage records;
 } IdentityMemoryReport;
 
+typedef struct IdentityAdminPolicyRule {
+    uint8_t op_kind;
+    uint8_t req_kind;
+    uint8_t require_recent;
+    uint8_t pad[5];
+    MojoSlice primary;
+    MojoSlice secondary;
+} IdentityAdminPolicyRule;
+
+typedef struct IdentityBootstrapRoleClaim {
+    MojoSlice role_name;
+    MojoSlice claim_type;
+    MojoSlice claim_value;
+} IdentityBootstrapRoleClaim;
+
+typedef struct IdentityBootstrapAccount {
+    MojoSlice username;
+    MojoSlice password;
+    MojoSlice roles_csv;
+} IdentityBootstrapAccount;
+
+typedef struct IdentityBootstrapPlan {
+    const MojoSlice* roles_ptr;
+    size_t roles_len;
+    const IdentityBootstrapRoleClaim* role_claims_ptr;
+    size_t role_claims_len;
+    const IdentityBootstrapAccount* accounts_ptr;
+    size_t accounts_len;
+} IdentityBootstrapPlan;
+
 typedef struct IdentityConfig {
     int64_t self_lifetime_secs;
     int64_t recent_lifetime_secs;
@@ -235,6 +265,9 @@ typedef struct IdentityConfig {
     MojoSlice passkey_origin;
     MojoSlice external_shared_secret;
     MojoSlice key_repo_owner;
+    MojoSlice default_registration_roles;
+    const IdentityAdminPolicyRule* admin_policies_ptr;
+    size_t admin_policies_len;
 } IdentityConfig;
 
 typedef struct IdentityOpOutcome {
@@ -359,6 +392,11 @@ int32_t effect_identity_split_completed_login(
     uint64_t completed_grant_id,
     IdentityOpOutcome* out_outcome
 );
+int32_t effect_identity_bootstrap_acquire(
+    const IdentityBridgeHandle* handle,
+    uint64_t* out_grant_id
+);
+void effect_identity_bootstrap_seal(const IdentityBridgeHandle* handle);
 int32_t effect_identity_keyring_revision(
     const IdentityBridgeHandle* handle,
     uint8_t* out_revision_16
@@ -542,6 +580,36 @@ IdentityOpHandle* effect_identity_authorize_once_start(
     MojoWakeFn wake_fn,
     int32_t* out_status
 );
+IdentityOpHandle* effect_identity_authorize_once_recent_start(
+    const IdentityBridgeHandle* handle,
+    uint64_t recent_grant_id,
+    const MojoSlice* action,
+    const MojoSlice* resource,
+    uint8_t target_kind,
+    const uint8_t* target_id_16,
+    uint8_t op_kind,
+    uint8_t make_scope,
+    void* wake_ctx,
+    MojoWakeFn wake_fn,
+    int32_t* out_status
+);
+IdentityOpHandle* effect_identity_authorize_policy_start(
+    const IdentityBridgeHandle* handle,
+    uint64_t actor_grant_id,
+    const IdentityAuthRequirement* requirements,
+    size_t requirement_count,
+    void* wake_ctx,
+    MojoWakeFn wake_fn,
+    int32_t* out_status
+);
+IdentityOpHandle* effect_identity_bootstrap_apply_start(
+    const IdentityBridgeHandle* handle,
+    uint64_t bootstrap_grant_id,
+    const IdentityBootstrapPlan* plan,
+    void* wake_ctx,
+    MojoWakeFn wake_fn,
+    int32_t* out_status
+);
 IdentityOpHandle* effect_identity_create_role_start(
     const IdentityBridgeHandle* handle,
     uint64_t perm_grant_id,
@@ -587,7 +655,7 @@ IdentityOpHandle* effect_identity_mutate_account_role_start(
 );
 IdentityOpHandle* effect_identity_mutate_user_claim_start(
     const IdentityBridgeHandle* handle,
-    uint64_t actor_grant_id,
+    uint64_t perm_grant_id,
     const uint8_t* target_user_16,
     const MojoSlice* claim_type,
     const MojoSlice* claim_value,

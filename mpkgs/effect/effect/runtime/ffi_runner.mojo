@@ -30,9 +30,9 @@ from .async_run import (
     start_raw_effect,
 )
 
-comptime FfiDriverPollFn = def(c_size_t) thin abi("C") -> Int32
-comptime FfiDriverCancelFn = def(c_size_t) thin abi("C")
-comptime FfiDriverDestroyFn = def(c_size_t) thin abi("C")
+comptime FfiDriverPollFn = def(c_size_t) thin abi(.c) -> Int32
+comptime FfiDriverCancelFn = def(c_size_t) thin abi(.c)
+comptime FfiDriverDestroyFn = def(c_size_t) thin abi(.c)
 comptime FfiDriverInstallWakerFn = def(c_size_t, c_size_t, FfiWakeFn) thin abi(
     "C"
 )
@@ -72,7 +72,7 @@ def _outer_install_waker[
     A: Movable & Deinitable,
     E: Movable & Deinitable,
     R: HasMemory & Deinitable,
-](raw_drv: c_size_t, wake_ctx: c_size_t, wake_fn: FfiWakeFn) abi("C"):
+](raw_drv: c_size_t, wake_ctx: c_size_t, wake_fn: FfiWakeFn) abi(.c):
     if raw_drv == c_size_t(0):
         return
     var state = pinned_ptr[_OuterDriverState[A, E, R]](raw_drv)
@@ -96,7 +96,7 @@ def _outer_poll[
     ok_status: Int32 = Int32(0),
     pending_status: Int32 = Int32(1),
     max_polls_per_turn: Int = FFI_POLL_TURN_BUDGET,
-](raw_drv: c_size_t) abi("C") -> Int32:
+](raw_drv: c_size_t) abi(.c) -> Int32:
     comptime assert (
         max_polls_per_turn > 0
     ), "max_polls_per_turn must be positive"
@@ -125,7 +125,7 @@ def _outer_cancel[
     A: Movable & Deinitable,
     E: Movable & Deinitable,
     R: HasMemory & Deinitable,
-](raw_drv: c_size_t) abi("C"):
+](raw_drv: c_size_t) abi(.c):
     if raw_drv == c_size_t(0):
         return
     var state = pinned_ptr[_OuterDriverState[A, E, R]](raw_drv)
@@ -136,7 +136,7 @@ def _outer_destroy[
     A: Movable & Deinitable,
     E: Movable & Deinitable,
     R: HasMemory & Deinitable,
-](raw_drv: c_size_t) abi("C"):
+](raw_drv: c_size_t) abi(.c):
     unpin_and_drop[_OuterDriverState[A, E, R]](raw_drv)
 
 

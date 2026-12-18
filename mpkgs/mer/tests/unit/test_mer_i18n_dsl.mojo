@@ -64,7 +64,7 @@ from mer import (
     route_has_capture,
     validate_matchdict_locale,
 )
-from mer.testing import DummyTestEnv, MerDummyMemory
+from mer.testing import MerDummyMemory
 
 
 # ---------------------------------------------------------------------------
@@ -366,7 +366,7 @@ def test_matchdict_negotiator_precedence_and_schema_validation() raises:
     var neg = MatchdictLocaleNegotiator.from_static["en-US"]()
 
     # Tier 1: `matchdict["lang"]` overrides `req.locale_name`, cookie, `Accept-Language`, and default.
-    var req_match = MerRequest[DummyTestEnv].dummy(
+    var req_match = MerRequest.dummy(
         String("GET"),
         String("/fr-CA/menu"),
         mem.control_memory(),
@@ -381,7 +381,7 @@ def test_matchdict_negotiator_precedence_and_schema_validation() raises:
     assert_equal(neg.negotiate(req_match), "fr-CA")
 
     # Tier 2: `req.locale_name` overrides cookie, `Accept-Language`, and default.
-    var req_loc = MerRequest[DummyTestEnv].dummy(
+    var req_loc = MerRequest.dummy(
         String("GET"),
         String("/menu"),
         mem.control_memory(),
@@ -393,7 +393,7 @@ def test_matchdict_negotiator_precedence_and_schema_validation() raises:
     assert_equal(neg.negotiate(req_loc), "fr")
 
     # Tier 3: `Cookie: lang=...` overrides `Accept-Language` and default.
-    var req_cookie = MerRequest[DummyTestEnv].dummy(
+    var req_cookie = MerRequest.dummy(
         String("GET"),
         String("/menu"),
         mem.control_memory(),
@@ -404,7 +404,7 @@ def test_matchdict_negotiator_precedence_and_schema_validation() raises:
     assert_equal(neg.negotiate(req_cookie), "fr-CA")
 
     # Tier 4: `Accept-Language` overrides default.
-    var req_al = MerRequest[DummyTestEnv].dummy(
+    var req_al = MerRequest.dummy(
         String("GET"),
         String("/menu"),
         mem.control_memory(),
@@ -416,7 +416,7 @@ def test_matchdict_negotiator_precedence_and_schema_validation() raises:
     assert_equal(neg.negotiate(req_al), "fr")
 
     # Tier 5: explicit default when no locale signal is present.
-    var req_default = MerRequest[DummyTestEnv].dummy(
+    var req_default = MerRequest.dummy(
         String("GET"),
         String("/menu"),
         mem.control_memory(),
@@ -495,7 +495,7 @@ def test_matchdict_negotiator_precedence_and_schema_validation() raises:
     assert_false(is_schema_locale[TestI18nSchema](""))
 
     # Valid `matchdict["lang"]` validates and returns canonical casing.
-    var req_valid_lang = MerRequest[DummyTestEnv].dummy(
+    var req_valid_lang = MerRequest.dummy(
         String("GET"),
         String("/fr-ca/menu"),
         mem.control_memory(),
@@ -511,7 +511,7 @@ def test_matchdict_negotiator_precedence_and_schema_validation() raises:
     _ = req_valid_lang^
 
     # Unknown `matchdict["lang"]` ("bogus") returns `None` cleanly (allowing handler to return 404).
-    var req_bogus = MerRequest[DummyTestEnv].dummy(
+    var req_bogus = MerRequest.dummy(
         String("GET"),
         String("/bogus/menu"),
         mem.control_memory(),
@@ -785,7 +785,7 @@ def test_route_prefix_context_pregenerated_reverse_routing() raises:
     )
 
     # `MerRoutes[type_of(TEST_CFG)]().bind(req).see_other_route["menu"]()` auto-preserves `req.locale_name`.
-    var req = MerRequest[DummyTestEnv].dummy(
+    var req = MerRequest.dummy(
         String("POST"),
         String("/fr-CA/orders"),
         mem.control_memory(),
@@ -913,7 +913,7 @@ def test_prepared_memory_zero_leak_teardown() raises:
     var catalog = _build_test_catalog(mem.control_memory())
     assert_equal(mem.control_memory().usage().active, _CATALOG_CTRL_SLOTS)
 
-    var req = MerRequest[DummyTestEnv].dummy(
+    var req = MerRequest.dummy(
         String("GET"),
         String("/fr-CA/menu"),
         mem.control_memory(),

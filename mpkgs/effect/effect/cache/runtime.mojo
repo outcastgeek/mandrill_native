@@ -133,7 +133,7 @@ struct Entry[
 
     def invalidate_association(self):
         # SAFETY: self retains this stable entry throughout the gated mutation.
-        var cell = Pointer[Self, MutUntrackedOrigin](
+        var cell = Pointer[Self, MutUnsafeUntrackedOrigin](
             unsafe_from_address=Int(Pointer(to=self))
         )
         with BlockingScopedLock(cell[].gate):
@@ -142,7 +142,7 @@ struct Entry[
 
     def is_invalidated(self) -> Bool:
         # SAFETY: self retains the entry; its gate serializes metadata access.
-        var cell = Pointer[Self, MutUntrackedOrigin](
+        var cell = Pointer[Self, MutUnsafeUntrackedOrigin](
             unsafe_from_address=Int(Pointer(to=self))
         )
         var invalidated: Bool

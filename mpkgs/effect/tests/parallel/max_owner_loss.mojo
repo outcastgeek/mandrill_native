@@ -201,7 +201,7 @@ def exercise(memory: PreparedMemory) raises:
     comptime Driver = type_of(driver)
     var drop_record = memory.reserve[Optional[Driver]]()
     var held_driver = drop_record^.initialize(Optional[Driver](driver^))
-    var pointer = Pointer[Optional[Driver], MutUntrackedOrigin](
+    var pointer = Pointer[Optional[Driver], MutUnsafeUntrackedOrigin](
         unsafe_from_address=held_driver.address()
     )
     var controller = DeviceContext.CPU(api="cpu")

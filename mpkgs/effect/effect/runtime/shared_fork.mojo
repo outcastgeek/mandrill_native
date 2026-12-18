@@ -84,9 +84,9 @@ struct _Fork[
                 )
             )
         var provider = Pointer[
-            MAXCPUProvider[Self.ParentR.task_width], MutUntrackedOrigin
+            MAXCPUProvider[Self.ParentR.task_width], MutUnsafeUntrackedOrigin
         ](unsafe_from_address=Int(Pointer(to=env.task_provider())))
-        var parent = Pointer[Self.ParentR, ImmUntrackedOrigin](
+        var parent = Pointer[Self.ParentR, ImmUnsafeUntrackedOrigin](
             unsafe_from_address=Int(Pointer(to=env))
         )
 

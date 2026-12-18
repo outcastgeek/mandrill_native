@@ -53,7 +53,7 @@ trait MerJsonWritable(Deinitable, Movable):
         ...
 
 
-def render_writable_json[
+def encode_writable_json_bytes[
     T: MerJsonWritable,
     E: Movable & Deinitable = NoneType,
 ](
@@ -62,27 +62,21 @@ def render_writable_json[
     alloc: RegionAllocator,
     max_bytes: Int,
     max_depth: Optional[Int] = None,
-    status_code: UInt16 = UInt16(200),
-) raises MerError[E] -> MerResponse:
-    """Serialize any `MerJsonWritable` value via `effect.schema.JsonWriter` into a zero-copy
-    `MerResponse` (`application/json; charset=utf-8`) backed by `alloc`.
-
-    - Rejects `max_bytes <= 0` (and `d <= 0` if `max_depth` is `.some(d)`) with
-      `MerError[E].config(...)` (zero silent clamps).
-    - Derives exact RFC 8259 nesting depth `(max_bytes // 2) + 1` when `max_depth` is `None`.
-    - Transfers validated `EncodingBytes` directly into `alloc` (`RegionAllocation` ->
-      `AsgiBytes.from_allocation`) with zero global-heap escapes.
+) raises MerError[E] -> AsgiBytes:
+    """Serialize any `MerJsonWritable` value via `effect.schema.JsonWriter` into zero-copy
+    `AsgiBytes` backed by `alloc` (zero hand-built JSON strings).
     """
     if max_bytes <= 0:
         raise MerError[E].config(
-            String("render_writable_json max_bytes must be strictly positive")
+            String("encode_writable_json_bytes max_bytes must be strictly positive")
         )
     var depth: Int
     if case .some(d) = max_depth:
         if d <= 0:
             raise MerError[E].config(
                 String(
-                    "render_writable_json max_depth must be strictly positive"
+                    "encode_writable_json_bytes max_depth must be strictly"
+                    " positive"
                 )
             )
         depth = d
@@ -105,4 +99,30 @@ def render_writable_json[
         _ = output^
         raise MerError[E].from_memory(mem_err)
     _ = output^
+    return body^
+
+
+def render_writable_json[
+    T: MerJsonWritable,
+    E: Movable & Deinitable = NoneType,
+](
+    value: T,
+    control_memory: PreparedMemory,
+    alloc: RegionAllocator,
+    max_bytes: Int,
+    max_depth: Optional[Int] = None,
+    status_code: UInt16 = UInt16(200),
+) raises MerError[E] -> MerResponse:
+    """Serialize any `MerJsonWritable` value via `effect.schema.JsonWriter` into a zero-copy
+    `MerResponse` (`application/json; charset=utf-8`) backed by `alloc`.
+
+    - Rejects `max_bytes <= 0` (and `d <= 0` if `max_depth` is `.some(d)`) with
+      `MerError[E].config(...)` (zero silent clamps).
+    - Derives exact RFC 8259 nesting depth `(max_bytes // 2) + 1` when `max_depth` is `None`.
+    - Transfers validated `EncodingBytes` directly into `alloc` (`RegionAllocation` ->
+      `AsgiBytes.from_allocation`) with zero global-heap escapes.
+    """
+    var body = encode_writable_json_bytes[T, E](
+        value, control_memory, alloc, max_bytes, max_depth=max_depth
+    )
     return MerResponse.json_bytes(body^, status_code=status_code)

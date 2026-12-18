@@ -1,7 +1,7 @@
 //! Rust C-ABI bridge for `mpkgs/effect_server_identity` wrapping untouched
 //! `crates/effect_server_identity`.
 //!
-//! - ZERO `#[global_allocator]` (`crate-type = ["rlib", "staticlib"]`).
+//! - ZERO `#[global_allocator]` (`crate-type = ["rlib"]`).
 //! - ZERO library-chosen default memory budgets: every byte comes from consumer's dedicated
 //!   `Region[IdentitySegment]` validated against `effect_identity_query_demand`.
 //! - Supports both store-agnostic (`--no-default-features`, in-memory) and `sqlx-turso`
@@ -23,17 +23,23 @@ pub mod ops;
 pub mod service;
 
 use crate::abi::{
-    IdentityAsgiHookConfig, IdentityCapacities, IdentityConfig, IdentityDemand,
-    IdentityEndpointBudget, IdentityEndpointConfig, IdentityEndpointDemand, IdentityHeaderPair,
-    IdentityMemoryReport, IdentityOpOutcome, IdentitySegmentBudget, IdentityStatus,
+    IdentityAsgiHookConfig, IdentityAuthRequirement, IdentityBootstrapPlan, IdentityCapacities,
+    IdentityConfig, IdentityDemand, IdentityEndpointBudget, IdentityEndpointConfig,
+    IdentityEndpointDemand, IdentityHeaderPair, IdentityMemoryReport, IdentityOpOutcome,
+    IdentitySegmentBudget, IdentityStatus,
 };
-use crate::asgi_hook::{IdentityAsgiHook, ParsedAsgiHookConfig};
+use crate::asgi_hook::{
+    IdentityAsgiHook, ParsedAsgiHookConfig, compile_policy_from_requirements,
+    parse_abi_requirement,
+};
 use crate::demand::{compute_identity_demand, compute_identity_endpoint_demand};
 use crate::endpoints_bridge::IdentityEndpointsHandle;
 use crate::keyring::BridgeExternalEvidence;
 use crate::memory::{REGION_ID_META, volatile_zero_bytes};
 use crate::ops::{IdentityOpHandle, IdentityResultBuf};
-use crate::service::{IdentityBridgeHandle, IdentityEffect, ParsedIdentityConfig};
+use crate::service::{
+    IdentityBridgeHandle, IdentityEffect, ParsedBootstrapPlan, ParsedIdentityConfig,
+};
 use asgi_server::extension_hooks::AsgiExtensionList;
 use effect_server_identity::native::http;
 use effect_server_identity::native::identity::models::UserId;
@@ -45,24 +51,9 @@ use std::ffi::c_void;
 use std::sync::Arc;
 use uuid::Uuid;
 
-struct BridgeSymbolKeep(
-    #[expect(
-        dead_code,
-        reason = "retains mojo_effect_bridge C symbols in standalone staticlib"
-    )]
-    *const (),
-);
-// SAFETY: Function pointers are immutable process-lifetime code addresses.
-unsafe impl Sync for BridgeSymbolKeep {}
-
-/// Retain `mojo_effect_bridge` C-ABI symbols when built as a standalone `staticlib`.
-#[used]
-static KEEP_SHARED_BRIDGE_SYMBOLS: [BridgeSymbolKeep; 4] = [
-    BridgeSymbolKeep(mojo_effect_bridge::mojo_bridge_tokio_create as *const ()),
-    BridgeSymbolKeep(mojo_effect_bridge::mojo_bridge_tokio_shared_handle as *const ()),
-    BridgeSymbolKeep(mojo_effect_bridge::mojo_bridge_shared_tokio_destroy as *const ()),
-    BridgeSymbolKeep(mojo_effect_bridge::mojo_bridge_tokio_destroy as *const ()),
-];
+// Retain `identity_rs` feature unification (`memory` store feature); all identity types
+// are imported exclusively via `effect_server_identity::native::identity::*`.
+use identity_rs as _;
 
 // ---------------------------------------------------------------------------
 // Public Rust Helpers for Sibling Bundles (Phase 6 / Phase 7)
@@ -605,6 +596,52 @@ pub unsafe extern "C" fn effect_identity_split_completed_login(
         unsafe { out_outcome.write(outcome) };
         Ok(status)
     })
+}
+
+/// Acquire the single-use startup bootstrap grant handle (`IdentityBootstrapHandle`).
+///
+/// Succeeds at most once per `IdentityBridgeHandle` before `effect_identity_bootstrap_seal`.
+///
+/// # Safety
+/// `handle` and `out_grant_id` must be valid non-null pointers.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn effect_identity_bootstrap_acquire(
+    handle: *const IdentityBridgeHandle,
+    out_grant_id: *mut u64,
+) -> i32 {
+    catch_ffi_status(|| {
+        if out_grant_id.is_null() {
+            return Ok(IdentityStatus::Invalid.as_i32());
+        }
+        // SAFETY: caller guarantees `handle` is null or a live regional `IdentityBridgeHandle`.
+        let Some(bridge) = (unsafe { regional_as_ref::<IdentityBridgeHandle>(handle.cast()) })
+        else {
+            return Ok(IdentityStatus::Invalid.as_i32());
+        };
+        match bridge.inner().acquire_bootstrap_grant() {
+            Ok(id) => {
+                // SAFETY: caller supplied writable `out_grant_id`.
+                unsafe { out_grant_id.write(id) };
+                Ok(IdentityStatus::Ok.as_i32())
+            }
+            Err(st) => Ok(st.as_i32()),
+        }
+    })
+}
+
+/// Permanently seal the startup bootstrap gate so no future bootstrap handle can be acquired.
+///
+/// # Safety
+/// `handle` must be null or a live regional `IdentityBridgeHandle`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn effect_identity_bootstrap_seal(handle: *const IdentityBridgeHandle) {
+    let _ = catch_ffi(|| {
+        // SAFETY: caller guarantees `handle` is null or a live regional `IdentityBridgeHandle`.
+        if let Some(bridge) = unsafe { regional_as_ref::<IdentityBridgeHandle>(handle.cast()) } {
+            bridge.inner().seal_bootstrap();
+        }
+        Ok(())
+    });
 }
 
 /// Read the current published keyring revision UUID (16 bytes).
@@ -1175,6 +1212,127 @@ pub unsafe extern "C" fn effect_identity_authorize_once_start(
 /// # Safety
 /// Pointer arguments must be valid for the duration of the call.
 #[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn effect_identity_authorize_once_recent_start(
+    handle: *const IdentityBridgeHandle,
+    recent_grant_id: u64,
+    action: *const MojoSlice,
+    resource: *const MojoSlice,
+    target_kind: u8,
+    target_id_16: *const u8,
+    op_kind: u8,
+    make_scope: u8,
+    wake_ctx: *mut c_void,
+    wake_fn: Option<MojoWakeFn>,
+    out_status: *mut i32,
+) -> *mut IdentityOpHandle {
+    let Ok(act) = (unsafe { slice_to_string(action) }) else {
+        unsafe { write_status(out_status, IdentityStatus::Invalid) };
+        return core::ptr::null_mut();
+    };
+    let Ok(res) = (unsafe { slice_to_string(resource) }) else {
+        unsafe { write_status(out_status, IdentityStatus::Invalid) };
+        return core::ptr::null_mut();
+    };
+    let target_bytes = if target_id_16.is_null() {
+        [0u8; 16]
+    } else {
+        // SAFETY: caller supplied 16 readable bytes when non-null.
+        unsafe { core::ptr::read(target_id_16.cast::<[u8; 16]>()) }
+    };
+    spawn_effect_op(handle, wake_ctx, wake_fn, out_status, move |inner| {
+        inner.effect_authorize_once_recent(
+            recent_grant_id,
+            act,
+            res,
+            target_kind,
+            target_bytes,
+            op_kind,
+            make_scope != 0,
+        )
+    })
+}
+
+/// Evaluate a live DB `RoleClaimAuthorizationPolicy` (including `effect_identity_role_claims`)
+/// for `actor_grant_id` without trusting stale session/cookie snapshots.
+///
+/// # Safety
+/// Pointer arguments must be valid for the duration of the call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn effect_identity_authorize_policy_start(
+    handle: *const IdentityBridgeHandle,
+    actor_grant_id: u64,
+    requirements: *const IdentityAuthRequirement,
+    requirement_count: usize,
+    wake_ctx: *mut c_void,
+    wake_fn: Option<MojoWakeFn>,
+    out_status: *mut i32,
+) -> *mut IdentityOpHandle {
+    if requirement_count == 0 {
+        unsafe { write_status(out_status, IdentityStatus::Configuration) };
+        return core::ptr::null_mut();
+    }
+    if requirements.is_null() {
+        unsafe { write_status(out_status, IdentityStatus::Invalid) };
+        return core::ptr::null_mut();
+    }
+    // SAFETY: caller guarantees `requirements` holds `requirement_count` valid entries.
+    let raw_slice = unsafe { core::slice::from_raw_parts(requirements, requirement_count) };
+    let mut parsed = Vec::with_capacity(requirement_count);
+    for item in raw_slice {
+        match parse_abi_requirement(item) {
+            Ok(req) => parsed.push(req),
+            Err(st) => {
+                unsafe { write_status(out_status, st) };
+                return core::ptr::null_mut();
+            }
+        }
+    }
+    let policy = match compile_policy_from_requirements(&parsed) {
+        Ok(p) => p,
+        Err(st) => {
+            unsafe { write_status(out_status, st) };
+            return core::ptr::null_mut();
+        }
+    };
+    spawn_effect_op(handle, wake_ctx, wake_fn, out_status, move |inner| {
+        inner.effect_authorize_policy(actor_grant_id, policy)
+    })
+}
+
+/// Execute an idempotent startup bootstrap plan consuming a single-use `Bootstrap` grant.
+///
+/// # Safety
+/// Pointer arguments must be valid for the duration of the call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn effect_identity_bootstrap_apply_start(
+    handle: *const IdentityBridgeHandle,
+    bootstrap_grant_id: u64,
+    plan: *const IdentityBootstrapPlan,
+    wake_ctx: *mut c_void,
+    wake_fn: Option<MojoWakeFn>,
+    out_status: *mut i32,
+) -> *mut IdentityOpHandle {
+    if plan.is_null() {
+        unsafe { write_status(out_status, IdentityStatus::Invalid) };
+        return core::ptr::null_mut();
+    }
+    // SAFETY: validated non-null `plan`.
+    let parsed = match ParsedBootstrapPlan::from_abi(unsafe { &*plan }) {
+        Ok(p) => p,
+        Err(st) => {
+            unsafe { write_status(out_status, st) };
+            return core::ptr::null_mut();
+        }
+    };
+    spawn_effect_op(handle, wake_ctx, wake_fn, out_status, move |inner| {
+        inner.effect_bootstrap_apply(bootstrap_grant_id, parsed)
+    })
+}
+
+/// # Safety
+/// Pointer arguments must be valid for the duration of the call.
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn effect_identity_create_role_start(
     handle: *const IdentityBridgeHandle,
     perm_grant_id: u64,
@@ -1284,7 +1442,7 @@ pub unsafe extern "C" fn effect_identity_mutate_account_role_start(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn effect_identity_mutate_user_claim_start(
     handle: *const IdentityBridgeHandle,
-    actor_grant_id: u64,
+    perm_grant_id: u64,
     target_user_16: *const u8,
     claim_type: *const MojoSlice,
     claim_value: *const MojoSlice,
@@ -1306,7 +1464,7 @@ pub unsafe extern "C" fn effect_identity_mutate_user_claim_start(
         return core::ptr::null_mut();
     };
     spawn_effect_op(handle, wake_ctx, wake_fn, out_status, move |inner| {
-        inner.effect_mutate_user_claim(actor_grant_id, uid, ct, cv, add != 0)
+        inner.effect_mutate_user_claim(perm_grant_id, uid, ct, cv, add != 0)
     })
 }
 

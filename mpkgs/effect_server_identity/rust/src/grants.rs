@@ -73,6 +73,7 @@ pub enum GrantEntry {
         expires_at: OffsetDateTime,
     },
     CompletedLogin(LoginOutcome),
+    Bootstrap,
     ScopeBundle {
         actor: SelfGrant,
         protected: Option<ProtectedRequestGrant>,
@@ -185,7 +186,8 @@ impl GrantHandle {
                 | GrantEntry::Permission { .. }
                 | GrantEntry::Scope { .. }
                 | GrantEntry::Role { .. }
-                | GrantEntry::CompletedLogin(_),
+                | GrantEntry::CompletedLogin(_)
+                | GrantEntry::Bootstrap,
             )
             | None => Err(IdentityError::Unauthorized),
         })
@@ -215,7 +217,8 @@ impl GrantHandle {
                 | GrantEntry::Permission { .. }
                 | GrantEntry::Scope { .. }
                 | GrantEntry::Role { .. }
-                | GrantEntry::CompletedLogin(_),
+                | GrantEntry::CompletedLogin(_)
+                | GrantEntry::Bootstrap,
             )
             | None => Err(IdentityError::Unauthorized),
         })
@@ -282,6 +285,21 @@ impl GrantHandle {
     pub fn take_verified_external(&self, id: u64) -> Result<VerifiedExternalGrant, IdentityError> {
         self.entries.with(|state| match state.index.remove(&id) {
             Some((_, GrantEntry::VerifiedExternal(g))) => Ok(g),
+            Some((k, other)) => {
+                let _ = state.index.insert(k, other);
+                Err(IdentityError::Unauthorized)
+            }
+            None => Err(IdentityError::StaleGrant),
+        })
+    }
+
+    /// Atomically consume a startup-only `Bootstrap` handle (single-use; replay fails `StaleGrant`).
+    ///
+    /// # Errors
+    /// Returns `IdentityError::StaleGrant` if already consumed or `Unauthorized` if wrong kind.
+    pub fn take_bootstrap(&self, id: u64) -> Result<(), IdentityError> {
+        self.entries.with(|state| match state.index.remove(&id) {
+            Some((_, GrantEntry::Bootstrap)) => Ok(()),
             Some((k, other)) => {
                 let _ = state.index.insert(k, other);
                 Err(IdentityError::Unauthorized)
@@ -683,6 +701,21 @@ impl GrantTable {
             .take_verified_external(id)
     }
 
+    /// Atomically consume a startup-only `Bootstrap` handle (single-use; replay fails `StaleGrant`).
+    ///
+    /// # Errors
+    /// Returns `IdentityError::StaleGrant` if already consumed or `Unauthorized` if wrong kind.
+    pub fn take_bootstrap(&self, id: u64) -> Result<(), IdentityError> {
+        self.entries.with(|state| match state.index.remove(&id) {
+            Some((_, GrantEntry::Bootstrap)) => Ok(()),
+            Some((k, other)) => {
+                let _ = state.index.insert(k, other);
+                Err(IdentityError::Unauthorized)
+            }
+            None => Err(IdentityError::StaleGrant),
+        })
+    }
+
     /// Atomically consume an affine `CompletedLogin` outcome.
     ///
     /// # Errors
@@ -754,7 +787,8 @@ impl GrantTable {
                 | GrantEntry::VerifiedExternal(_)
                 | GrantEntry::Permission { .. }
                 | GrantEntry::Scope { .. }
-                | GrantEntry::Role { .. },
+                | GrantEntry::Role { .. }
+                | GrantEntry::Bootstrap,
             )
             | None => None,
         })

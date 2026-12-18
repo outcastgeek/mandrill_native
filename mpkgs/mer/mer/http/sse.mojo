@@ -1,5 +1,5 @@
 """Ergonomic `@mpkgs/mer` Server-Sent Events (`Last-Event-ID` cursor, typed event builder,
-and linear streaming handle) delegating 100% of framing and backpressure to `asgi.sse`.
+and conditional linear streaming handle) delegating 100% of framing and backpressure to `asgi.sse`.
 
 Zero hand-rolled SSE framing, zero magic limits: every `SsePolicy` frame/cursor capacity is
 explicitly supplied by the consumer and all encoded buffers live inside consumer-owned `R`
@@ -12,18 +12,15 @@ from effect import (
     RegionAllocation,
     RegionAllocator,
 )
-from effect.core.capture import UnsafeAuditedCapture
+from effect.core.capture import UnsafeAuditedCapture, require_owned_capture
 from asgi import (
     AsgiBytes,
     AsgiConnection,
     AsgiError,
     AsgiScope,
-    HTTP_AWAIT_TRAILERS,
-    HTTP_DONE,
-    HTTP_STREAMING,
-    HTTP_UNSTARTED,
     HasAsgiRequest,
     HeaderBuf,
+    HttpPhase,
     HttpResponseHandle,
     SSE_CONTENT_TYPE,
     SsePolicy,
@@ -218,52 +215,70 @@ def mer_send_sse_event[
 
 
 # ---------------------------------------------------------------------------
-# 3. Linear `MerSseStream` Typestate Wrapper
+# 3. Conditional Linear `MerSseStream` Typestate Wrapper
 # ---------------------------------------------------------------------------
 
 
-from std.builtin.rebind import rebind_var
-from asgi.typestate import _is_bodyless_status
+struct _SseContCap[C: Movable & Deinitable](Movable, UnsafeAuditedCapture):
+    var policy: SsePolicy
+    var inner: Self.C
+
+    @staticmethod
+    @inline(.always)
+    def audit_capture():
+        require_owned_capture[Self.C]()
+
+    def __init__(out self, policy: SsePolicy, var inner: Self.C):
+        self.policy = policy
+        self.inner = inner^
+
+    def into_parts(deinit self) -> Tuple[SsePolicy, Self.C]:
+        return (self.policy, self.inner^)
 
 
-def _wrap_sse_stream_started[
-    has_trailers: Bool
+def _adapt_sse_cont[
+    NextPhase: Int,
+    has_trailers: Bool,
+    C: Movable & Deinitable,
+    B: Movable & Deinitable,
+    Err: Movable & Deinitable,
+    R: HasAsgiRequest & Deinitable,
+    cont: def(
+        var C, var MerSseStream[NextPhase, has_trailers], mut R
+    ) thin -> Effect[B, Err, R],
 ](
-    policy: SsePolicy,
-    var handle: HttpResponseHandle[
-        HTTP_STREAMING, has_trailers, not _is_bodyless_status(200)
-    ],
-) -> MerSseStream[has_trailers]:
-    return MerSseStream[has_trailers](
-        rebind_var[HttpResponseHandle[HTTP_STREAMING, has_trailers, True]](
-            handle^
-        ),
-        policy,
-    )
+    var cap: _SseContCap[C],
+    var handle: HttpResponseHandle[NextPhase, has_trailers, True],
+    mut env: R,
+) -> Effect[B, Err, R]:
+    var policy, inner = cap^.into_parts()
+    var stream = MerSseStream[NextPhase, has_trailers](handle^, policy)
+    return cont(inner^, stream^, env)
 
 
-def _wrap_sse_stream[
-    has_trailers: Bool
+struct MerSseStream[
+    phase: Int = HttpPhase.started,
+    has_trailers: Bool = False,
 ](
-    policy: SsePolicy,
-    var handle: HttpResponseHandle[HTTP_STREAMING, has_trailers, True],
-) -> MerSseStream[has_trailers]:
-    return MerSseStream[has_trailers](handle^, policy)
+    Movable,
+    UnsafeAuditedCapture,
+    Deinitable where phase == HttpPhase.complete else (
+        "MerSseStream is linear and must be finished via finish(),"
+        " finish_with_event(), finish_with_record(), or abort() before leaving"
+        " scope"
+    ),
+):
+    """Conditional linear Server-Sent Events stream wrapping linear `HttpResponseHandle`.
 
-
-struct MerSseStream[has_trailers: Bool = False](Movable, UnsafeAuditedCapture):
-    """Linear Server-Sent Events stream wrapping `HttpResponseHandle[HTTP_STREAMING]` + `SsePolicy`.
-
-    Enforces valid SSE lifecycle transitions at compile time:
-    - `start` / `start_with_headers` / `begin` transitions `HTTP_UNSTARTED` -> `MerSseStream`.
-    - `send_event` / `send_record` consumes `self` and yields the next linear `MerSseStream`.
-    - `finish` / `finish_with_event` / `finish_with_record` closes the HTTP body and returns
-      the linear terminal `HttpResponseHandle` (`HTTP_AWAIT_TRAILERS` or `HTTP_DONE`).
-    - `read_cursor` / `last_event_id` delegates `Last-Event-ID` parsing directly to
-      `asgi.read_sse_cursor` under the consumer's explicit `SsePolicy`.
+    Enforces valid SSE lifecycle transitions at compile time via continuation-passing:
+    - `start` / `start_with_headers` / `begin` transitions `.unstarted` -> `.started`.
+    - `send_event` / `send_record` consumes `self` and delivers `.body_streaming` to `cont`.
+    - `finish` / `finish_with_event` / `finish_with_record` completes the HTTP body and
+      returns terminal `HttpResponseHandle[HttpPhase.complete, False, True]` (or delivers
+      `.trailers_pending` when `has_trailers=True`).
     """
 
-    var _handle: HttpResponseHandle[HTTP_STREAMING, Self.has_trailers, True]
+    var _handle: HttpResponseHandle[Self.phase, Self.has_trailers, True]
     var _policy: SsePolicy
 
     @staticmethod
@@ -273,7 +288,7 @@ struct MerSseStream[has_trailers: Bool = False](Movable, UnsafeAuditedCapture):
 
     def __init__(
         out self,
-        var handle: HttpResponseHandle[HTTP_STREAMING, Self.has_trailers, True],
+        var handle: HttpResponseHandle[Self.phase, Self.has_trailers, True],
         policy: SsePolicy,
     ):
         self._handle = handle^
@@ -281,88 +296,117 @@ struct MerSseStream[has_trailers: Bool = False](Movable, UnsafeAuditedCapture):
 
     @staticmethod
     def from_handle(
-        var handle: HttpResponseHandle[HTTP_STREAMING, Self.has_trailers, True],
+        var handle: HttpResponseHandle[Self.phase, Self.has_trailers, True],
         policy: SsePolicy,
     ) -> Self:
-        """Adopt an already-started `HttpResponseHandle[HTTP_STREAMING]` with consumer `policy`.
-        """
+        """Adopt an already-started linear `HttpResponseHandle` with consumer `policy`."""
         return Self(handle^, policy)
+
+    def abort(deinit self):
+        """Explicitly discard an unfinished linear SSE stream on an unrecoverable refusal path."""
+        self._handle^.abort()
 
     @staticmethod
     def start[
+        C: Movable & Deinitable,
+        B: Movable & Deinitable,
         Err: Movable & Deinitable,
         R: HasAsgiRequest & Deinitable,
+        cont: def(
+            var C, var MerSseStream[HttpPhase.started, Self.has_trailers], mut R
+        ) thin -> Effect[B, Err, R],
     ](
-        var handle: HttpResponseHandle[HTTP_UNSTARTED, False, True],
+        var handle: HttpResponseHandle[HttpPhase.unstarted, False, True],
         construction: EffectConstruction[Err, R],
         native_error: def(AsgiError) thin -> Err,
         policy: SsePolicy,
-    ) -> Effect[MerSseStream[Self.has_trailers], Err, R]:
-        """Start an HTTP 200 SSE stream (`content-type: text/event-stream; charset=utf-8`,
-        `cache-control: no-cache`) from an unstarted linear handle.
-        """
+        var capture: C,
+    ) -> Effect[B, Err, R]:
+        """Start an HTTP 200 SSE stream (`text/event-stream; charset=utf-8`, `cache-control: no-cache`)."""
         var headers = HeaderBuf[2]()
         _ = headers.push_static["content-type", SSE_CONTENT_TYPE]()
         _ = headers.push_static["cache-control", "no-cache"]()
-        return handle^.start[200, Self.has_trailers, Err, R, 2](
-            construction, native_error, headers
-        ).map_with_storage[
-            SsePolicy,
-            MerSseStream[Self.has_trailers],
-            _wrap_sse_stream_started[Self.has_trailers],
+        return handle^.start[
+            200,
+            Self.has_trailers,
+            _SseContCap[C],
+            B,
+            Err,
+            R,
+            _adapt_sse_cont[HttpPhase.started, Self.has_trailers, C, B, Err, R, cont],
+            2,
         ](
-            construction, policy
+            construction,
+            native_error,
+            _SseContCap[C](policy, capture^),
+            headers,
         )
 
     @staticmethod
     def start_with_headers[
+        C: Movable & Deinitable,
+        B: Movable & Deinitable,
         Err: Movable & Deinitable,
         R: HasAsgiRequest & Deinitable,
         MaxHeaders: Int,
+        cont: def(
+            var C, var MerSseStream[HttpPhase.started, Self.has_trailers], mut R
+        ) thin -> Effect[B, Err, R],
     ](
-        var handle: HttpResponseHandle[HTTP_UNSTARTED, False, True],
+        var handle: HttpResponseHandle[HttpPhase.unstarted, False, True],
         construction: EffectConstruction[Err, R],
         native_error: def(AsgiError) thin -> Err,
         policy: SsePolicy,
         headers: HeaderBuf[MaxHeaders],
-    ) -> Effect[MerSseStream[Self.has_trailers], Err, R]:
-        """Start an HTTP 200 SSE stream with caller-constructed `HeaderBuf[MaxHeaders]`.
-        """
-        return handle^.start[200, Self.has_trailers, Err, R, MaxHeaders](
-            construction, native_error, headers
-        ).map_with_storage[
-            SsePolicy,
-            MerSseStream[Self.has_trailers],
-            _wrap_sse_stream_started[Self.has_trailers],
+        var capture: C,
+    ) -> Effect[B, Err, R]:
+        """Start an HTTP 200 SSE stream with caller-constructed `HeaderBuf[MaxHeaders]`."""
+        return handle^.start[
+            200,
+            Self.has_trailers,
+            _SseContCap[C],
+            B,
+            Err,
+            R,
+            _adapt_sse_cont[HttpPhase.started, Self.has_trailers, C, B, Err, R, cont],
+            MaxHeaders,
         ](
-            construction, policy
+            construction,
+            native_error,
+            _SseContCap[C](policy, capture^),
+            headers,
         )
 
     @staticmethod
     def begin[
+        C: Movable & Deinitable,
+        B: Movable & Deinitable,
         Err: Movable & Deinitable,
         R: HasAsgiRequest & Deinitable,
+        cont: def(
+            var C, var MerSseStream[HttpPhase.started, Self.has_trailers], mut R
+        ) thin -> Effect[B, Err, R],
     ](
         conn: AsgiConnection,
         construction: EffectConstruction[Err, R],
         native_error: def(AsgiError) thin -> Err,
         policy: SsePolicy,
-    ) -> Effect[MerSseStream[Self.has_trailers], Err, R]:
-        """Begin an HTTP 200 SSE stream directly from a bound `AsgiConnection`.
-        """
-        return Self.start[Err, R](
-            HttpResponseHandle[HTTP_UNSTARTED, False, True].begin(conn),
+        var capture: C,
+    ) -> Effect[B, Err, R]:
+        """Begin an HTTP 200 SSE stream directly from a bound `AsgiConnection`."""
+        return Self.start[C, B, Err, R, cont](
+            HttpResponseHandle[HttpPhase.unstarted, False, True].begin(conn),
             construction,
             native_error,
             policy,
+            capture^,
         )
 
     @staticmethod
     def last_event_id(
         scope: AsgiScope, policy: SsePolicy, allocator: RegionAllocator
     ) raises AsgiError -> Optional[RegionAllocation]:
-        """Read and validate `Last-Event-ID` on `scope` via `asgi.read_sse_cursor`.
-        """
+        """Read and validate `Last-Event-ID` on `scope` via `asgi.read_sse_cursor`."""
         return read_sse_cursor(scope, policy, allocator)
 
     @staticmethod
@@ -378,65 +422,91 @@ struct MerSseStream[has_trailers: Bool = False](Movable, UnsafeAuditedCapture):
     def read_cursor(
         self, scope: AsgiScope, allocator: RegionAllocator
     ) raises AsgiError -> Optional[RegionAllocation]:
-        """Read and validate `Last-Event-ID` on `scope` using this stream's `SsePolicy`.
-        """
         return read_sse_cursor(scope, self._policy, allocator)
 
     def read_cursor_string(
         self, scope: AsgiScope, allocator: RegionAllocator
     ) raises AsgiError -> Optional[String]:
-        """Read and validate `Last-Event-ID` on `scope` as a `String` using this stream's `SsePolicy`.
-        """
         return read_sse_cursor_string(scope, self._policy, allocator)
 
     def into_handle(
         deinit self,
-    ) -> HttpResponseHandle[HTTP_STREAMING, Self.has_trailers, True]:
-        """Unwrap the underlying linear `HttpResponseHandle[HTTP_STREAMING]`."""
+    ) -> HttpResponseHandle[Self.phase, Self.has_trailers, True]:
+        """Unwrap the underlying linear `HttpResponseHandle`."""
         return self._handle^
 
     def send_event[
+        C: Movable & Deinitable,
+        B: Movable & Deinitable,
         Err: Movable & Deinitable,
         R: HasAsgiRequest & Deinitable,
+        cont: def(
+            var C,
+            var MerSseStream[HttpPhase.body_streaming, Self.has_trailers],
+            mut R,
+        ) thin -> Effect[B, Err, R],
     ](
         deinit self,
         construction: EffectConstruction[Err, R],
         native_error: def(AsgiError) thin -> Err,
         event: MerSseEvent,
-    ) -> Effect[MerSseStream[Self.has_trailers], Err, R]:
-        """Encode and stream an intermediate `MerSseEvent` (`more_body=True`) with full backpressure.
-        """
+        var capture: C,
+    ) -> Effect[B, Err, R] where (
+        Self.phase == HttpPhase.started or Self.phase == HttpPhase.body_streaming
+    ):
+        """Encode and stream an intermediate `MerSseEvent` (`more_body=True`) with full backpressure."""
         var policy = self._policy
-        return self._handle^.send_sse[Err, R](
-            construction, native_error, event.to_asgi_record(), policy
-        ).map_with_storage[
-            SsePolicy,
-            MerSseStream[Self.has_trailers],
-            _wrap_sse_stream[Self.has_trailers],
+        return self._handle^.send_sse[
+            _SseContCap[C],
+            B,
+            Err,
+            R,
+            _adapt_sse_cont[
+                HttpPhase.body_streaming, Self.has_trailers, C, B, Err, R, cont
+            ],
         ](
-            construction, policy
+            construction,
+            native_error,
+            event.to_asgi_record(),
+            policy,
+            _SseContCap[C](policy, capture^),
         )
 
     def send_record[
+        C: Movable & Deinitable,
+        B: Movable & Deinitable,
         Err: Movable & Deinitable,
         R: HasAsgiRequest & Deinitable,
+        cont: def(
+            var C,
+            var MerSseStream[HttpPhase.body_streaming, Self.has_trailers],
+            mut R,
+        ) thin -> Effect[B, Err, R],
     ](
         deinit self,
         construction: EffectConstruction[Err, R],
         native_error: def(AsgiError) thin -> Err,
         record: SseRecord,
-    ) -> Effect[MerSseStream[Self.has_trailers], Err, R]:
-        """Encode and stream an intermediate `SseRecord` (`more_body=True`) with full backpressure.
-        """
+        var capture: C,
+    ) -> Effect[B, Err, R] where (
+        Self.phase == HttpPhase.started or Self.phase == HttpPhase.body_streaming
+    ):
+        """Encode and stream an intermediate `SseRecord` (`more_body=True`) with full backpressure."""
         var policy = self._policy
-        return self._handle^.send_sse[Err, R](
-            construction, native_error, record, policy
-        ).map_with_storage[
-            SsePolicy,
-            MerSseStream[Self.has_trailers],
-            _wrap_sse_stream[Self.has_trailers],
+        return self._handle^.send_sse[
+            _SseContCap[C],
+            B,
+            Err,
+            R,
+            _adapt_sse_cont[
+                HttpPhase.body_streaming, Self.has_trailers, C, B, Err, R, cont
+            ],
         ](
-            construction, policy
+            construction,
+            native_error,
+            record,
+            policy,
+            _SseContCap[C](policy, capture^),
         )
 
     def finish[
@@ -447,16 +517,37 @@ struct MerSseStream[has_trailers: Bool = False](Movable, UnsafeAuditedCapture):
         construction: EffectConstruction[Err, R],
         native_error: def(AsgiError) thin -> Err,
     ) -> Effect[
-        HttpResponseHandle[
-            HTTP_AWAIT_TRAILERS if Self.has_trailers else HTTP_DONE,
-            Self.has_trailers,
-            True,
-        ],
-        Err,
-        R,
-    ]:
-        """Close the SSE stream (`more_body=False` with empty final chunk)."""
+        HttpResponseHandle[HttpPhase.complete, False, True], Err, R
+    ] where (
+        (Self.phase == HttpPhase.started or Self.phase == HttpPhase.body_streaming)
+        and not Self.has_trailers
+    ):
+        """Close the SSE stream (`more_body=False` with empty final chunk), returning `.complete`."""
         return self._handle^.finish_body[Err, R](construction, native_error)
+
+    def finish_for_trailers[
+        C: Movable & Deinitable,
+        B: Movable & Deinitable,
+        Err: Movable & Deinitable,
+        R: HasAsgiRequest & Deinitable,
+        cont: def(
+            var C,
+            var HttpResponseHandle[HttpPhase.trailers_pending, True, True],
+            mut R,
+        ) thin -> Effect[B, Err, R],
+    ](
+        deinit self,
+        construction: EffectConstruction[Err, R],
+        native_error: def(AsgiError) thin -> Err,
+        var capture: C,
+    ) -> Effect[B, Err, R] where (
+        (Self.phase == HttpPhase.started or Self.phase == HttpPhase.body_streaming)
+        and Self.has_trailers
+    ):
+        """Close the SSE body (`more_body=False`) when `has_trailers=True`, delivering `.trailers_pending`."""
+        return self._handle^.finish_body_for_trailers[C, B, Err, R, cont](
+            construction, native_error, capture^
+        )
 
     def finish_with_event[
         Err: Movable & Deinitable,
@@ -467,16 +558,12 @@ struct MerSseStream[has_trailers: Bool = False](Movable, UnsafeAuditedCapture):
         native_error: def(AsgiError) thin -> Err,
         event: MerSseEvent,
     ) -> Effect[
-        HttpResponseHandle[
-            HTTP_AWAIT_TRAILERS if Self.has_trailers else HTTP_DONE,
-            Self.has_trailers,
-            True,
-        ],
-        Err,
-        R,
-    ]:
-        """Encode and stream a final `MerSseEvent` (`more_body=False`), closing the HTTP body.
-        """
+        HttpResponseHandle[HttpPhase.complete, False, True], Err, R
+    ] where (
+        (Self.phase == HttpPhase.started or Self.phase == HttpPhase.body_streaming)
+        and not Self.has_trailers
+    ):
+        """Encode and stream a final `MerSseEvent` (`more_body=False`), returning `.complete`."""
         var policy = self._policy
         return self._handle^.finish_sse[Err, R](
             construction, native_error, event.to_asgi_record(), policy
@@ -491,16 +578,12 @@ struct MerSseStream[has_trailers: Bool = False](Movable, UnsafeAuditedCapture):
         native_error: def(AsgiError) thin -> Err,
         record: SseRecord,
     ) -> Effect[
-        HttpResponseHandle[
-            HTTP_AWAIT_TRAILERS if Self.has_trailers else HTTP_DONE,
-            Self.has_trailers,
-            True,
-        ],
-        Err,
-        R,
-    ]:
-        """Encode and stream a final `SseRecord` (`more_body=False`), closing the HTTP body.
-        """
+        HttpResponseHandle[HttpPhase.complete, False, True], Err, R
+    ] where (
+        (Self.phase == HttpPhase.started or Self.phase == HttpPhase.body_streaming)
+        and not Self.has_trailers
+    ):
+        """Encode and stream a final `SseRecord` (`more_body=False`), returning `.complete`."""
         var policy = self._policy
         return self._handle^.finish_sse[Err, R](
             construction, native_error, record, policy

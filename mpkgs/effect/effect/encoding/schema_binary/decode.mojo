@@ -476,57 +476,55 @@ def _step[
         raise BinaryError(BinaryError.unsupported_opaque)
     if sk == ShapeKind.primitive:
         var primitive = shape.primitive
-        if primitive == PrimitiveShape.any:
-            frame.mode = 21
-            frame.charge = False
-            stack.push(frame^)
-        elif primitive == PrimitiveShape.null:
-            current = _make(document, ValueKind.null, frame.depth, empty)
-        elif primitive == PrimitiveShape.boolean:
-            var tag = cursor.byte()
-            if tag > UInt8(1):
-                raise BinaryError(BinaryError.invalid_tag, actual=UInt64(tag))
-            current = _make(
-                document, ValueKind.boolean, frame.depth, empty, tag == UInt8(1)
-            )
-        elif primitive == PrimitiveShape.string:
-            current = _make(
-                document, ValueKind.string, frame.depth, cursor.text()
-            )
-        elif (
-            primitive == PrimitiveShape.integer
-            or primitive == PrimitiveShape.number
-        ):
-            current = _numeric(
-                cursor.byte(),
-                primitive == PrimitiveShape.number,
-                frame.depth,
-                cursor,
-                document,
-            )
-        elif primitive == PrimitiveShape.binary:
-            var size = cursor.length()
-            budget.collection(size)
-            var bytes = cursor.raw(size)
-            var array = _make(document, ValueKind.array, frame.depth, empty)
-            for byte in bytes:
-                var formatted = NumberText()
-                byte.write_to(formatted)
-                var node = _make(
+        match primitive:
+            case .any:
+                frame.mode = 21
+                frame.charge = False
+                stack.push(frame^)
+            case .null:
+                current = _make(document, ValueKind.null, frame.depth, empty)
+            case .boolean:
+                var tag = cursor.byte()
+                if tag > UInt8(1):
+                    raise BinaryError(BinaryError.invalid_tag, actual=UInt64(tag))
+                current = _make(
                     document,
-                    ValueKind.number,
-                    frame.depth + 1,
-                    formatted.as_slice(),
+                    ValueKind.boolean,
+                    frame.depth,
+                    empty,
+                    tag == UInt8(1),
                 )
-                try:
-                    document.append(array, node, empty)
-                except issue:
-                    raise BinaryError.backing_issue(issue^)
-            current = array
-        else:
-            raise BinaryError.schema(
-                SchemaIssue(SchemaIssueKind.invalid_definition)
-            )
+            case .string:
+                current = _make(
+                    document, ValueKind.string, frame.depth, cursor.text()
+                )
+            case .integer | .number:
+                current = _numeric(
+                    cursor.byte(),
+                    primitive == PrimitiveShape.number,
+                    frame.depth,
+                    cursor,
+                    document,
+                )
+            case .binary:
+                var size = cursor.length()
+                budget.collection(size)
+                var bytes = cursor.raw(size)
+                var array = _make(document, ValueKind.array, frame.depth, empty)
+                for byte in bytes:
+                    var formatted = NumberText()
+                    byte.write_to(formatted)
+                    var node = _make(
+                        document,
+                        ValueKind.number,
+                        frame.depth + 1,
+                        formatted.as_slice(),
+                    )
+                    try:
+                        document.append(array, node, empty)
+                    except issue:
+                        raise BinaryError.backing_issue(issue^)
+                current = array
     elif sk == ShapeKind.literal:
         var check = _Control(29, frame.depth, False)
         check.schema = shape_retained(schema)
@@ -545,7 +543,7 @@ def _step[
         frame.schema = resolved.take()
         frame.charge = False
         stack.push(frame^)
-    elif sk == ShapeKind.union:
+    elif sk == ShapeKind.sum:
         budget.collection(schema.child_count())
         var index = cursor.u64()
         if index >= UInt64(schema.child_count()):
@@ -553,7 +551,7 @@ def _step[
         frame.schema = schema_child(schema, Int(index))
         frame.charge = False
         stack.push(frame^)
-    elif sk >= ShapeKind.checked:
+    elif sk.is_wrapper():
         var needs_check = (
             sk != ShapeKind.checked and sk != ShapeKind.encoded_view
         )

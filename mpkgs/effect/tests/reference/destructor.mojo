@@ -31,8 +31,8 @@ from std.testing import assert_equal
 @fieldwise_init
 struct State(Movable, UnsafeAuditedCapture):
     var marker: Int
-    var entered: Pointer[Atomic[Int64], MutUntrackedOrigin]
-    var released: Pointer[Atomic[Int64], MutUntrackedOrigin]
+    var entered: Pointer[Atomic[Int64], MutUnsafeUntrackedOrigin]
+    var released: Pointer[Atomic[Int64], MutUnsafeUntrackedOrigin]
     var hold: Bool
 
     @staticmethod
@@ -47,10 +47,10 @@ struct State(Movable, UnsafeAuditedCapture):
             fields[0] == Int
         ), "fixture ownership shape changed; review audit"
         comptime assert (
-            fields[1] == Pointer[Atomic[Int64], MutUntrackedOrigin]
+            fields[1] == Pointer[Atomic[Int64], MutUnsafeUntrackedOrigin]
         ), "fixture ownership shape changed; review audit"
         comptime assert (
-            fields[2] == Pointer[Atomic[Int64], MutUntrackedOrigin]
+            fields[2] == Pointer[Atomic[Int64], MutUnsafeUntrackedOrigin]
         ), "fixture ownership shape changed; review audit"
         comptime assert (
             fields[3] == Bool
@@ -73,8 +73,8 @@ def inspect(value: State) -> Int:
 @fieldwise_init
 struct Job(ParallelJob, UnsafeAuditedCapture):
     var reference: AtomicRef[State]
-    var entered: Pointer[Atomic[Int64], MutUntrackedOrigin]
-    var released: Pointer[Atomic[Int64], MutUntrackedOrigin]
+    var entered: Pointer[Atomic[Int64], MutUnsafeUntrackedOrigin]
+    var released: Pointer[Atomic[Int64], MutUnsafeUntrackedOrigin]
     var role: Int
     var observed: Int
 
@@ -90,10 +90,10 @@ struct Job(ParallelJob, UnsafeAuditedCapture):
             fields[0] == AtomicRef[State]
         ), "fixture ownership shape changed; review audit"
         comptime assert (
-            fields[1] == Pointer[Atomic[Int64], MutUntrackedOrigin]
+            fields[1] == Pointer[Atomic[Int64], MutUnsafeUntrackedOrigin]
         ), "fixture ownership shape changed; review audit"
         comptime assert (
-            fields[2] == Pointer[Atomic[Int64], MutUntrackedOrigin]
+            fields[2] == Pointer[Atomic[Int64], MutUnsafeUntrackedOrigin]
         ), "fixture ownership shape changed; review audit"
         comptime assert (
             fields[3] == Int and fields[4] == Int
@@ -157,10 +157,10 @@ def main() raises:
     var entered = Atomic[Int64](0)
     var released = Atomic[Int64](0)
     # Fixture atomics stay live through both joined native jobs.
-    var ep = Pointer[Atomic[Int64], MutUntrackedOrigin](
+    var ep = Pointer[Atomic[Int64], MutUnsafeUntrackedOrigin](
         unsafe_from_address=Int(Pointer(to=entered))
     )
-    var rp = Pointer[Atomic[Int64], MutUntrackedOrigin](
+    var rp = Pointer[Atomic[Int64], MutUnsafeUntrackedOrigin](
         unsafe_from_address=Int(Pointer(to=released))
     )
     var memory = PreparedMemory(1, 512)

@@ -43,7 +43,7 @@ struct TypedSchedule[
             Duration,
             Optional[UnitInterval],
             PreparedMemory,
-            Pointer[UInt8, MutUntrackedOrigin],
+            Pointer[UInt8, MutUnsafeUntrackedOrigin],
         ) thin raises MemoryError -> NoneType
     ]
     var _refusal: Optional[MemoryError]
@@ -113,7 +113,7 @@ struct TypedSchedule[
         elapsed: Duration,
         sample: Optional[UnitInterval],
         memory: PreparedMemory,
-        result: Pointer[UInt8, MutUntrackedOrigin],
+        result: Pointer[UInt8, MutUnsafeUntrackedOrigin],
     ) raises MemoryError -> NoneType:
         # This constructor-paired shim is the sole writer of the caller's
         # initialized Optional[Decision]. The private pointer exists only for
@@ -226,7 +226,7 @@ struct TypedSchedule[
             ] = None
             # The paired shim writes this exact live stack slot before return;
             # exceptions leave None and unwind it normally. Nothing escapes.
-            var output = Pointer[UInt8, MutUntrackedOrigin](
+            var output = Pointer[UInt8, MutUnsafeUntrackedOrigin](
                 unsafe_from_address=Int(Pointer(to=result))
             )
             _ = self._step.value()(

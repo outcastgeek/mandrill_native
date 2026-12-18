@@ -56,11 +56,14 @@ from effect import (
 )
 from effect.core.capture import UnsafeAuditedCapture
 from effect_tracing import (
+    ComptimeDemand,
     HasTracingMemory,
+    LogSeverity,
     PreparedRustTracingAdapter,
     RustLoggingAdapter,
     RustTracingAdapter,
     RustTracingBackend,
+    SpanStatus,
     StaticTracingCapacity,
     TRACING_MAX_ANNOTATION_PAIRS,
     TRACING_SPAN_LEVEL_DEBUG,
@@ -69,8 +72,10 @@ from effect_tracing import (
     TRACING_SPAN_LEVEL_TRACE,
     TracingCapacity,
     TracingError,
+    TracingErrorKind,
     TracingSegmentBudget,
     assert_tracing_c_abi_layouts,
+    comptime_query_tracing_demand,
     pack_shared_annotations,
     query_tracing_demand,
     with_tracing_span,
@@ -210,9 +215,9 @@ def _inspect_inner(
     var ptr = env.observed._unsafe_mut_pointer()
     ptr[].inner_active_spans = env.backend.active_spans()
     ptr[].inner_has_span = Bool(context.trace.span)
-    var svc = context.trace.annotations.get("service")
-    if svc and svc.value() == "orders":
-        ptr[].inner_service_matched = True
+    if case .some(svc_val) = context.trace.annotations.get("service"):
+        if svc_val == "orders":
+            ptr[].inner_service_matched = True
     _ = env.observed
     return Exit[Int, Int].success(42)
 
@@ -486,9 +491,9 @@ def test_demand_and_region_isolation_refusal() raises:
         spans_bytes=demand.min_spans_bytes,
         controls_bytes=demand.min_controls_bytes,
     )
-    var check_err = demand.validate_budget(too_small)
-    assert_true(Bool(check_err))
-    assert_equal(check_err.value().code, TracingError.MemoryBudget)
+    guard case .some(check_err) = demand.validate_budget(too_small) else:
+        raise Error("expected undersized budget validation error")
+    assert_equal(check_err.code, TracingError.MemoryBudget)
 
     # Disjoint segments under ONE root MemoryPlan: undersized TracingSeg must refuse cleanly
     # without touching SiblingSeg and leaving 0 active slots in both TracingSeg and ControlSeg.
@@ -624,18 +629,18 @@ def _run_large_annotation_scope(
     var shared_big = SharedAnnotations(big_ann^, ctrl_mem)
 
     var tracing_adapter = backend.tracing_adapter()
-    var span_id = tracing_adapter.start(
+    guard case .some(var started_span) = tracing_adapter.start(
         SpanStart(
             TelemetryText("large.span"),
             None,
             shared_big.try_clone(),
             Duration.from_nanoseconds(100),
         )
-    )
-    assert_true(Bool(span_id))
+    ) else:
+        raise Error("expected started span id")
 
     var logging_adapter = backend.logging_adapter()
-    var log_span: Optional[SpanId] = span_id.value().try_clone()
+    var log_span: Optional[SpanId] = started_span.try_clone()
     logging_adapter.write(
         LogEvent(
             LogLevel.info,
@@ -646,7 +651,7 @@ def _run_large_annotation_scope(
 
     tracing_adapter.finish(
         SpanFinish(
-            span_id.value().try_clone(),
+            started_span^,
             SpanOutcome.succeeded,
             False,
             Duration.from_nanoseconds(200),
@@ -794,8 +799,60 @@ def test_prepared_tracer_adapter_zero_leak() raises:
     _ = sealed^
 
 
+def test_mojo13_enums_and_comptime_demand() raises:
+    # SpanStatus native enum round-trips cleanly with wire bytes and SpanOutcome
+    assert_equal(SpanStatus.succeeded.to_wire(), UInt8(0))
+    assert_equal(SpanStatus.failed.to_wire(), UInt8(1))
+    assert_equal(SpanStatus.defected.to_wire(), UInt8(2))
+    assert_equal(SpanStatus.interrupted.to_wire(), UInt8(3))
+    assert_equal(SpanStatus.abandoned.to_wire(), UInt8(4))
+    guard case .some(decoded_status) = SpanStatus.from_wire(UInt8(2)) else:
+        raise Error("expected SpanStatus.defected")
+    assert_equal(decoded_status, SpanStatus.defected)
+    assert_false(Bool(SpanStatus.from_wire(UInt8(99))))
+    assert_equal(
+        SpanStatus.from_span_outcome(SpanOutcome.interrupted),
+        SpanStatus.interrupted,
+    )
+    assert_equal(SpanStatus.failed.to_span_outcome(), SpanOutcome.failed)
+
+    # LogSeverity native enum round-trips span levels (1..=5) and log levels (0..=3)
+    assert_equal(LogSeverity.trace.to_span_level_wire(), TRACING_SPAN_LEVEL_TRACE)
+    assert_equal(LogSeverity.info.to_span_level_wire(), TRACING_SPAN_LEVEL_INFO)
+    guard case .some(decoded_sev) = LogSeverity.from_span_level_wire(
+        TRACING_SPAN_LEVEL_ERROR
+    ) else:
+        raise Error("expected LogSeverity.error")
+    assert_equal(decoded_sev, LogSeverity.error)
+    assert_false(Bool(LogSeverity.from_span_level_wire(UInt8(0))))
+    assert_equal(LogSeverity.warn.to_effect_log_level(), LogLevel.warn)
+    assert_equal(
+        LogSeverity.from_effect_log_level(LogLevel.debug), LogSeverity.debug
+    )
+
+    # TracingErrorKind native enum round-trips C-ABI status codes
+    var cfg_err = TracingError.from_kind(TracingErrorKind.config)
+    assert_equal(cfg_err.kind(), TracingErrorKind.config)
+    assert_true(cfg_err.is_config())
+    assert_true(TracingErrorKind.memory_budget.is_memory())
+    assert_false(TracingErrorKind.invalid.is_memory())
+
+    # Comptime demand evaluated via `--interpreter-libs` matches runtime `query_tracing_demand`
+    comptime CT_CAP = TracingCapacity(
+        16, 64, 4, 256, 4, 16, 256, 1, TRACING_SPAN_LEVEL_INFO
+    )
+    comptime CT_DEMAND = comptime_query_tracing_demand[CT_CAP]()
+    var ct_demand: ComptimeDemand = CT_DEMAND
+    var rt_demand = query_tracing_demand(CT_CAP)
+    assert_equal(ct_demand.min_total_bytes, rt_demand.min_total_bytes)
+    assert_equal(ct_demand.required_alignment, rt_demand.required_alignment)
+    assert_true(ct_demand.min_total_bytes > 0)
+    assert_true(ct_demand.required_alignment > 0)
+
+
 def main() raises:
     test_comptime_validators_and_abi_locks()
+    test_mojo13_enums_and_comptime_demand()
     test_demand_and_region_isolation_refusal()
     test_effect_tracer_logger_nested_spans_and_zero_leak_teardown()
     test_annotation_packing_no_silent_clamp_and_large_budget()

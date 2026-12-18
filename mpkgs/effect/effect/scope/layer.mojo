@@ -32,7 +32,7 @@ from ..core.computation import (
 from ..runtime.poll import RunContext, PendingOperation, ComposedOperation
 from ..core.capture import require_owned_capture, UnsafeAuditedCapture
 
-comptime _LayerPointer = Pointer[UInt8, MutUntrackedOrigin]
+comptime _LayerPointer = Pointer[UInt8, MutUnsafeUntrackedOrigin]
 
 
 def _merge_layer_rejection[
@@ -620,17 +620,17 @@ struct _EffectLayerBuild[
     A: Movable & Deinitable, E: Movable & Deinitable, R: HasMemory & Deinitable
 ](Movable):
     var _unsafe_capture: Pointer[
-        _EffectLayer[Self.A, Self.E, Self.R], ImmUntrackedOrigin
+        _EffectLayer[Self.A, Self.E, Self.R], ImmUnsafeUntrackedOrigin
     ]
-    var _env: Pointer[Self.R, MutUntrackedOrigin]
+    var _env: Pointer[Self.R, MutUnsafeUntrackedOrigin]
     var _state: _GraphState[Self.A, Self.E, Self.R]
 
     def __init__(
         out self,
         capture: Pointer[
-            _EffectLayer[Self.A, Self.E, Self.R], ImmUntrackedOrigin
+            _EffectLayer[Self.A, Self.E, Self.R], ImmUnsafeUntrackedOrigin
         ],
-        env: Pointer[Self.R, MutUntrackedOrigin],
+        env: Pointer[Self.R, MutUnsafeUntrackedOrigin],
     ):
         self._unsafe_capture = capture
         self._env = env
@@ -685,10 +685,10 @@ def _unsafe_start_effect_layer[
         var slot = work.reserve[_EffectLayerBuild[A, E, R]]()
         var state = slot^.initialize(
             _EffectLayerBuild[A, E, R](
-                Pointer[_EffectLayer[A, E, R], ImmUntrackedOrigin](
+                Pointer[_EffectLayer[A, E, R], ImmUnsafeUntrackedOrigin](
                     unsafe_from_address=Int(address)
                 ),
-                Pointer[R, MutUntrackedOrigin](
+                Pointer[R, MutUnsafeUntrackedOrigin](
                     unsafe_from_address=Int(Pointer(to=env))
                 ),
             )
@@ -724,7 +724,7 @@ struct _ProjectionOperation[
     comptime A = Self.Value
     comptime E = FailureReason[Self.ErrorType]
     var _program: Pointer[
-        Effect[Self.A, Self.ErrorType, Self.Inner], ImmUntrackedOrigin
+        Effect[Self.A, Self.ErrorType, Self.Inner], ImmUnsafeUntrackedOrigin
     ]
     var _inner: Optional[Self.Inner]
     var _failure: Optional[Self.E]
@@ -734,7 +734,7 @@ struct _ProjectionOperation[
         out self,
         *,
         unsafe_program: Pointer[
-            Effect[Self.A, Self.ErrorType, Self.Inner], ImmUntrackedOrigin
+            Effect[Self.A, Self.ErrorType, Self.Inner], ImmUnsafeUntrackedOrigin
         ],
         var inner: Optional[Self.Inner],
         var failure: Optional[Self.E],
@@ -795,7 +795,7 @@ def _unsafe_make_projection[
     # The pending node retains its enclosing recipe capture. GraphState retires
     # the pending operation before its recipe; owned drivers retain root recipes
     # until their cursors retire. This pointer is never exposed to consumers.
-    var program = Pointer[Effect[A, E, Inner], ImmUntrackedOrigin](
+    var program = Pointer[Effect[A, E, Inner], ImmUnsafeUntrackedOrigin](
         unsafe_from_address=Int(Pointer(to=capture.program))
     )
     var root = outer.memory()._allocation_identity()
@@ -911,9 +911,9 @@ struct _ProvidedOperation[
     comptime E = FailureReason[Self.ErrorType]
     var _unsafe_capture: Pointer[
         _ProvidedLayer[Self.A, Self.ErrorType, Self.I, Self.O],
-        ImmUntrackedOrigin,
+        ImmUnsafeUntrackedOrigin,
     ]
-    var _outer: Pointer[Self.I, MutUntrackedOrigin]
+    var _outer: Pointer[Self.I, MutUnsafeUntrackedOrigin]
     var _scope: ScopeOwner[Self.ErrorType]
     var _inner: Optional[Self.O]
     var _state: _GraphState[Self.A, Self.ErrorType, Self.O]
@@ -929,9 +929,9 @@ struct _ProvidedOperation[
         *,
         unsafe_capture: Pointer[
             _ProvidedLayer[Self.A, Self.ErrorType, Self.I, Self.O],
-            ImmUntrackedOrigin,
+            ImmUnsafeUntrackedOrigin,
         ],
-        unsafe_outer: Pointer[Self.I, MutUntrackedOrigin],
+        unsafe_outer: Pointer[Self.I, MutUnsafeUntrackedOrigin],
     ):
         # The enclosing graph retains this exact recipe capture and R through
         # pending settlement/loss, and retires this cursor before either owner.
@@ -1164,10 +1164,10 @@ def _unsafe_make_provided[
     # GraphState retires this pending operation before the stable recipe and R
     # it borrows. Owned drivers retain both until cursor retirement.
     return _ProvidedOperation[A, E, I, O, wrong_memory](
-        unsafe_capture=Pointer[_ProvidedLayer[A, E, I, O], ImmUntrackedOrigin](
+        unsafe_capture=Pointer[_ProvidedLayer[A, E, I, O], ImmUnsafeUntrackedOrigin](
             unsafe_from_address=Int(Pointer(to=capture))
         ),
-        unsafe_outer=Pointer[I, MutUntrackedOrigin](
+        unsafe_outer=Pointer[I, MutUnsafeUntrackedOrigin](
             unsafe_from_address=Int(Pointer(to=env))
         ),
     )
@@ -1283,10 +1283,10 @@ struct _MergeBuild[
 ](Movable):
     var capture: Pointer[
         _Merge[Self.I, Self.E, Self.O, Self.P, Self.Q, Self.combine],
-        ImmUntrackedOrigin,
+        ImmUnsafeUntrackedOrigin,
     ]
-    var scope: Pointer[ScopeOwner[Self.E], MutUntrackedOrigin]
-    var env: Pointer[Self.I, MutUntrackedOrigin]
+    var scope: Pointer[ScopeOwner[Self.E], MutUnsafeUntrackedOrigin]
+    var env: Pointer[Self.I, MutUnsafeUntrackedOrigin]
     var memory: PreparedMemory
     var left: Optional[Self.O]
     var left_child: Optional[_LayerBuild[Self.E, Self.O]]
@@ -1424,13 +1424,13 @@ def _unsafe_start_merge[
         var slot = work.reserve[_MergeBuild[I, E, O, P, Q, combine]]()
         var state = slot^.initialize(
             _MergeBuild[I, E, O, P, Q, combine](
-                Pointer[_Merge[I, E, O, P, Q, combine], ImmUntrackedOrigin](
+                Pointer[_Merge[I, E, O, P, Q, combine], ImmUnsafeUntrackedOrigin](
                     unsafe_from_address=Int(pointer)
                 ),
-                Pointer[ScopeOwner[E], MutUntrackedOrigin](
+                Pointer[ScopeOwner[E], MutUnsafeUntrackedOrigin](
                     unsafe_from_address=Int(Pointer(to=scope))
                 ),
-                Pointer[I, MutUntrackedOrigin](
+                Pointer[I, MutUnsafeUntrackedOrigin](
                     unsafe_from_address=Int(Pointer(to=env))
                 ),
                 memory.try_clone(),
@@ -1460,10 +1460,10 @@ struct _ProvideBuild[
     P: Movable & Deinitable,
 ](Movable):
     var capture: Pointer[
-        _Provide[Self.I, Self.E, Self.O, Self.P], ImmUntrackedOrigin
+        _Provide[Self.I, Self.E, Self.O, Self.P], ImmUnsafeUntrackedOrigin
     ]
-    var scope: Pointer[ScopeOwner[Self.E], MutUntrackedOrigin]
-    var env: Pointer[Self.I, MutUntrackedOrigin]
+    var scope: Pointer[ScopeOwner[Self.E], MutUnsafeUntrackedOrigin]
+    var env: Pointer[Self.I, MutUnsafeUntrackedOrigin]
     var memory: PreparedMemory
     var inner: Optional[Self.O]
     var first_child: Optional[_LayerBuild[Self.E, Self.O]]
@@ -1575,13 +1575,13 @@ def _unsafe_start_provide[
         var slot = work.reserve[_ProvideBuild[I, E, O, P]]()
         var state = slot^.initialize(
             _ProvideBuild[I, E, O, P](
-                Pointer[_Provide[I, E, O, P], ImmUntrackedOrigin](
+                Pointer[_Provide[I, E, O, P], ImmUnsafeUntrackedOrigin](
                     unsafe_from_address=Int(pointer)
                 ),
-                Pointer[ScopeOwner[E], MutUntrackedOrigin](
+                Pointer[ScopeOwner[E], MutUnsafeUntrackedOrigin](
                     unsafe_from_address=Int(Pointer(to=scope))
                 ),
-                Pointer[I, MutUntrackedOrigin](
+                Pointer[I, MutUnsafeUntrackedOrigin](
                     unsafe_from_address=Int(Pointer(to=env))
                 ),
                 memory.try_clone(),
@@ -1613,9 +1613,9 @@ struct _FactoryLayerBuild[
         O, E, I
     ],
 ](Movable):
-    var unsafe_capture: Pointer[Self.C, ImmUntrackedOrigin]
+    var unsafe_capture: Pointer[Self.C, ImmUnsafeUntrackedOrigin]
     var scope: SharedScope[Self.E]
-    var unsafe_env: Pointer[Self.I, MutUntrackedOrigin]
+    var unsafe_env: Pointer[Self.I, MutUnsafeUntrackedOrigin]
     var program: Optional[Effect[Self.O, Self.E, Self.I]]
     var state: _GraphState[Self.O, Self.E, Self.I]
     var done: Bool
@@ -1715,11 +1715,11 @@ def _unsafe_start_factory_layer[
         var selected = scope.try_clone()
         var state = reservation^.initialize(
             _FactoryLayerBuild[C, I, E, O, build](
-                Pointer[C, ImmUntrackedOrigin](
+                Pointer[C, ImmUnsafeUntrackedOrigin](
                     unsafe_from_address=Int(capture)
                 ),
                 selected^,
-                Pointer[I, MutUntrackedOrigin](
+                Pointer[I, MutUnsafeUntrackedOrigin](
                     unsafe_from_address=Int(Pointer(to=env))
                 ),
                 None,
@@ -1791,9 +1791,9 @@ struct _BuildLayerEffect[
     comptime A = Self.O
     comptime E = FailureReason[Self.EType]
     var unsafe_recipe: Pointer[
-        _BuildLayerRecipe[Self.I, Self.EType, Self.O], ImmUntrackedOrigin
+        _BuildLayerRecipe[Self.I, Self.EType, Self.O], ImmUnsafeUntrackedOrigin
     ]
-    var unsafe_env: Pointer[Self.I, MutUntrackedOrigin]
+    var unsafe_env: Pointer[Self.I, MutUnsafeUntrackedOrigin]
     var facade: ScopeOwner[Self.EType]
     var child: Optional[_LayerBuild[Self.EType, Self.O]]
     var result: Optional[Exit[Self.O, Self.EType]]
@@ -1804,9 +1804,9 @@ struct _BuildLayerEffect[
         out self,
         *,
         unsafe_recipe: Pointer[
-            _BuildLayerRecipe[Self.I, Self.EType, Self.O], ImmUntrackedOrigin
+            _BuildLayerRecipe[Self.I, Self.EType, Self.O], ImmUnsafeUntrackedOrigin
         ],
-        unsafe_env: Pointer[Self.I, MutUntrackedOrigin],
+        unsafe_env: Pointer[Self.I, MutUnsafeUntrackedOrigin],
     ):
         self.unsafe_recipe = unsafe_recipe
         self.unsafe_env = unsafe_env
@@ -1908,10 +1908,10 @@ def _unsafe_start_build_layer[
     I: HasMemory & Deinitable, E: Movable & Deinitable, O: Movable & Deinitable
 ](recipe: _BuildLayerRecipe[I, E, O], mut env: I) -> _BuildLayerEffect[I, E, O]:
     return _BuildLayerEffect[I, E, O](
-        unsafe_recipe=Pointer[_BuildLayerRecipe[I, E, O], ImmUntrackedOrigin](
+        unsafe_recipe=Pointer[_BuildLayerRecipe[I, E, O], ImmUnsafeUntrackedOrigin](
             unsafe_from_address=Int(Pointer(to=recipe))
         ),
-        unsafe_env=Pointer[I, MutUntrackedOrigin](
+        unsafe_env=Pointer[I, MutUnsafeUntrackedOrigin](
             unsafe_from_address=Int(Pointer(to=env))
         ),
     )

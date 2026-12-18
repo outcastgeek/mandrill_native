@@ -9,7 +9,7 @@ from effect_sql import (
 
 
 @export("effect_sql_native_demand_smoke")
-def native_sql_demand_smoke(max_connections: UInt32) abi("C") -> Int32:
+def native_sql_demand_smoke(max_connections: UInt32) abi(.c) -> Int32:
     """Return 1 when C-ABI layout locks and Rust SQL demand query succeed, 0 on error.
     """
     assert_sql_c_abi_layouts()

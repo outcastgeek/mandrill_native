@@ -20,8 +20,7 @@ from .ffi import (
 from .types import AsgiScope
 
 
-@fieldwise_init
-struct ConditionalOutcome(
+enum ConditionalOutcome(
     Copyable,
     Equatable,
     ImplicitlyCopyable,
@@ -32,36 +31,57 @@ struct ConditionalOutcome(
     """RFC 9110 precondition decision mirroring `effect_server::ConditionalOutcome`.
     """
 
-    comptime Proceed = UInt8(ASGI_COND_PROCEED)
-    comptime NotModified = UInt8(ASGI_COND_NOT_MODIFIED)
-    comptime PreconditionFailed = UInt8(ASGI_COND_PRECONDITION_FAILED)
-
-    var code: UInt8
+    case proceed
+    case not_modified
+    case precondition_failed
 
     @staticmethod
     @inline(.always)
     def audit_capture():
         pass
 
+    @staticmethod
+    def from_c(code: UInt8) raises AsgiError -> Self:
+        match code:
+            case == ASGI_COND_PROCEED:
+                return Self.proceed
+            case == ASGI_COND_NOT_MODIFIED:
+                return Self.not_modified
+            case == ASGI_COND_PRECONDITION_FAILED:
+                return Self.precondition_failed
+            case _:
+                raise AsgiError.protocol()
+
+    def to_c(self) -> UInt8:
+        match self:
+            case .proceed:
+                return ASGI_COND_PROCEED
+            case .not_modified:
+                return ASGI_COND_NOT_MODIFIED
+            case .precondition_failed:
+                return ASGI_COND_PRECONDITION_FAILED
+
     def is_proceed(self) -> Bool:
-        return self.code == Self.Proceed
+        return self == .proceed
 
     def is_not_modified(self) -> Bool:
-        return self.code == Self.NotModified
+        return self == .not_modified
 
     def is_precondition_failed(self) -> Bool:
-        return self.code == Self.PreconditionFailed
+        return self == .precondition_failed
 
+    @inline(.always)
     def __eq__(self, other: Self) -> Bool:
-        return self.code == other.code
+        return self.to_c() == other.to_c()
 
     def write_to(self, mut writer: Some[Writer]):
-        if self.code == Self.Proceed:
-            writer.write("ConditionalOutcome.Proceed")
-        elif self.code == Self.NotModified:
-            writer.write("ConditionalOutcome.NotModified")
-        else:
-            writer.write("ConditionalOutcome.PreconditionFailed")
+        match self:
+            case .proceed:
+                writer.write("ConditionalOutcome.proceed")
+            case .not_modified:
+                writer.write("ConditionalOutcome.not_modified")
+            case .precondition_failed:
+                writer.write("ConditionalOutcome.precondition_failed")
 
 
 @fieldwise_init
@@ -219,7 +239,7 @@ def evaluate_validators(
         if st != ASGI_OK:
             raise AsgiError.from_status(st)
     return ValidatorEvaluation(
-        ConditionalOutcome(outcome), etag_alloc^, lm_alloc^
+        ConditionalOutcome.from_c(outcome), etag_alloc^, lm_alloc^
     )
 
 
@@ -292,5 +312,5 @@ def evaluate_validators_raw(
         if st != ASGI_OK:
             raise AsgiError.from_status(st)
     return ValidatorEvaluation(
-        ConditionalOutcome(outcome), etag_alloc^, lm_alloc^
+        ConditionalOutcome.from_c(outcome), etag_alloc^, lm_alloc^
     )

@@ -10,6 +10,7 @@ and zero heap closures.
 """
 
 from effect import Effect, EffectConstruction, HasMemory
+from ..config import HasMerRequest
 from ..http import MerError, MerRequest, MerResponse, MerResponseDraft
 from ..http.response import _mer_on_memory
 
@@ -19,31 +20,37 @@ from ..http.response import _mer_on_memory
 # ---------------------------------------------------------------------------
 
 comptime MerHandler[E: Movable & Deinitable, R: HasMemory & Deinitable] = def(
-    mut MerRequest[R]
+    mut MerRequest
 ) thin -> Effect[MerResponse, MerError[E], R]
+
+comptime MerEnvHandler[
+    E: Movable & Deinitable, R: HasMerRequest & Deinitable
+] = def(mut R) thin -> Effect[MerResponse, MerError[E], R]
+
+comptime MerEnvMiddleware[
+    E: Movable & Deinitable, R: HasMerRequest & Deinitable
+] = def(mut R, MerEnvHandler[E, R]) thin -> Effect[MerResponse, MerError[E], R]
 
 comptime MerTypedHandler[
     A: Movable & Deinitable,
     E: Movable & Deinitable,
     R: HasMemory & Deinitable,
-] = def(mut MerRequest[R]) thin -> Effect[A, MerError[E], R]
+] = def(mut MerRequest) thin -> Effect[A, MerError[E], R]
 
 comptime MerViewMiddleware[
     E: Movable & Deinitable, R: HasMemory & Deinitable
-] = def(mut MerRequest[R], MerHandler[E, R]) thin -> Effect[
+] = def(mut MerRequest, MerHandler[E, R]) thin -> Effect[
     MerResponse, MerError[E], R
 ]
 
-comptime MerBeforeHook[R: HasMemory & Deinitable] = def(
-    mut MerRequest[R]
-) thin -> None
+comptime MerBeforeHook = def(mut MerRequest) thin -> None
 
 comptime MerResponseTransform = def(var MerResponse) thin -> MerResponse
 
 
 def identity_view_middleware[
     E: Movable & Deinitable, R: HasMemory & Deinitable
-](mut req: MerRequest[R], next: MerHandler[E, R]) -> Effect[
+](mut req: MerRequest, next: MerHandler[E, R]) -> Effect[
     MerResponse, MerError[E], R
 ]:
     """Pass-through identity middleware invoking `next(req)` directly."""
@@ -78,7 +85,7 @@ def view_with[
     R: HasMemory & Deinitable,
     W1: MerViewMiddleware[E, R],
     Inner: MerHandler[E, R],
-](mut req: MerRequest[R]) -> Effect[MerResponse, MerError[E], R]:
+](mut req: MerRequest) -> Effect[MerResponse, MerError[E], R]:
     """Compose one `thin` view middleware `W1` around `Inner` (`W1(req, Inner)`).
     """
     return W1(req, Inner)
@@ -89,7 +96,7 @@ def view_with_1[
     R: HasMemory & Deinitable,
     W1: MerViewMiddleware[E, R],
     Inner: MerHandler[E, R],
-](mut req: MerRequest[R]) -> Effect[MerResponse, MerError[E], R]:
+](mut req: MerRequest) -> Effect[MerResponse, MerError[E], R]:
     """Stack 1 `thin` view middleware around `Inner`: `W1(Inner)`."""
     return W1(req, Inner)
 
@@ -100,7 +107,7 @@ def view_with_2[
     W1: MerViewMiddleware[E, R],
     W2: MerViewMiddleware[E, R],
     Inner: MerHandler[E, R],
-](mut req: MerRequest[R]) -> Effect[MerResponse, MerError[E], R]:
+](mut req: MerRequest) -> Effect[MerResponse, MerError[E], R]:
     """Stack 2 `thin` view middlewares around `Inner` (outermost-first): `W1(W2(Inner))`.
     """
     return W1(req, view_with_1[E, R, W2, Inner])
@@ -113,7 +120,7 @@ def view_with_3[
     W2: MerViewMiddleware[E, R],
     W3: MerViewMiddleware[E, R],
     Inner: MerHandler[E, R],
-](mut req: MerRequest[R]) -> Effect[MerResponse, MerError[E], R]:
+](mut req: MerRequest) -> Effect[MerResponse, MerError[E], R]:
     """Stack 3 `thin` view middlewares around `Inner` (outermost-first): `W1(W2(W3(Inner)))`.
     """
     return W1(req, view_with_2[E, R, W2, W3, Inner])
@@ -127,7 +134,7 @@ def view_with_4[
     W3: MerViewMiddleware[E, R],
     W4: MerViewMiddleware[E, R],
     Inner: MerHandler[E, R],
-](mut req: MerRequest[R]) -> Effect[MerResponse, MerError[E], R]:
+](mut req: MerRequest) -> Effect[MerResponse, MerError[E], R]:
     """Stack 4 `thin` view middlewares around `Inner` (outermost-first): `W1(W2(W3(W4(Inner))))`.
     """
     return W1(req, view_with_3[E, R, W2, W3, W4, Inner])
@@ -141,9 +148,9 @@ def view_with_4[
 def wrap_before_response[
     E: Movable & Deinitable,
     R: HasMemory & Deinitable,
-    Before: MerBeforeHook[R],
+    Before: MerBeforeHook,
     Inner: MerHandler[E, R],
-](mut req: MerRequest[R]) -> Effect[MerResponse, MerError[E], R]:
+](mut req: MerRequest) -> Effect[MerResponse, MerError[E], R]:
     """Run `Before(req)` (e.g. staging `req.response` headers/cookies) before `Inner(req)`.
     """
     Before(req)
@@ -155,12 +162,12 @@ def wrap_after_response[
     R: HasMemory & Deinitable,
     Transform: MerResponseTransform,
     Inner: MerHandler[E, R],
-](mut req: MerRequest[R]) -> Effect[MerResponse, MerError[E], R]:
+](mut req: MerRequest) -> Effect[MerResponse, MerError[E], R]:
     """Run `Inner(req)` and transform its `MerResponse` via `Effect.map_with_storage`.
     """
     var c: EffectConstruction[MerError[E], R]
     try:
-        c = req.effect_construction[E]()
+        c = req.effect_construction[E, R]()
     except mem_err:
         return Effect[MerResponse, MerError[E], R].refused(
             mem_err^, _mer_on_memory[E]
@@ -177,14 +184,14 @@ def wrap_after_response_captured[
     R: HasMemory & Deinitable,
     Transform: def(C, var MerResponse) thin -> MerResponse,
     Inner: MerHandler[E, R],
-](mut req: MerRequest[R], var capture: C) -> Effect[
+](mut req: MerRequest, var capture: C) -> Effect[
     MerResponse, MerError[E], R
 ]:
     """Run `Inner(req)` and transform its `MerResponse` with an owned regional `capture`.
     """
     var c: EffectConstruction[MerError[E], R]
     try:
-        c = req.effect_construction[E]()
+        c = req.effect_construction[E, R]()
     except mem_err:
         _ = capture^
         return Effect[MerResponse, MerError[E], R].refused(
@@ -198,7 +205,7 @@ def wrap_merge_response_draft[
     E: Movable & Deinitable,
     R: HasMemory & Deinitable,
     Inner: MerHandler[E, R],
-](mut req: MerRequest[R]) -> Effect[MerResponse, MerError[E], R]:
+](mut req: MerRequest) -> Effect[MerResponse, MerError[E], R]:
     """Run `Inner(req)` and merge any non-empty `req.response` draft onto its `MerResponse`.
     """
     var eff = Inner(req)
@@ -206,7 +213,7 @@ def wrap_merge_response_draft[
         return eff^
     var c: EffectConstruction[MerError[E], R]
     try:
-        c = req.effect_construction[E]()
+        c = req.effect_construction[E, R]()
     except mem_err:
         _ = eff^
         return Effect[MerResponse, MerError[E], R].refused(
@@ -241,7 +248,7 @@ struct ComposedView1[
 
     @staticmethod
     def call(
-        mut req: MerRequest[Self.R],
+        mut req: MerRequest,
     ) -> Effect[MerResponse, MerError[Self.E], Self.R]:
         return Self.W1(req, Self.Inner)
 
@@ -265,7 +272,7 @@ struct ComposedView2[
 
     @staticmethod
     def call(
-        mut req: MerRequest[Self.R],
+        mut req: MerRequest,
     ) -> Effect[MerResponse, MerError[Self.E], Self.R]:
         return Self.W1(req, view_with_1[Self.E, Self.R, Self.W2, Self.Inner])
 
@@ -290,7 +297,7 @@ struct ComposedView3[
 
     @staticmethod
     def call(
-        mut req: MerRequest[Self.R],
+        mut req: MerRequest,
     ) -> Effect[MerResponse, MerError[Self.E], Self.R]:
         return Self.W1(
             req, view_with_2[Self.E, Self.R, Self.W2, Self.W3, Self.Inner]
@@ -318,7 +325,7 @@ struct ComposedView4[
 
     @staticmethod
     def call(
-        mut req: MerRequest[Self.R],
+        mut req: MerRequest,
     ) -> Effect[MerResponse, MerError[Self.E], Self.R]:
         return Self.W1(
             req,
@@ -344,7 +351,7 @@ struct MerComposedView[
 
     @staticmethod
     def call(
-        mut req: MerRequest[Self.R],
+        mut req: MerRequest,
     ) -> Effect[MerResponse, MerError[Self.E], Self.R]:
         return Self.HandlerFn(req)
 
@@ -363,7 +370,7 @@ struct MerComposedView[
         ]()
 
     def before[
-        Hook: MerBeforeHook[Self.R]
+        Hook: MerBeforeHook
     ](self) -> MerComposedView[
         Self.E,
         Self.R,

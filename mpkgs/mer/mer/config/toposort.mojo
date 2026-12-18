@@ -12,6 +12,7 @@ Implements Kahn's algorithm with exact Pyramid tie-breaking (`roots.insert(0, ch
 from std.collections import Array
 from .actions import (
     ACTION_DERIVER,
+    ACTION_EXPLICIT_TWEENS,
     ACTION_TWEEN,
     ActionList,
     DERIVER_CSRF,
@@ -36,6 +37,9 @@ comptime TOPO_OK: Int = 0
 comptime TOPO_ERR_CYCLE: Int = 1
 comptime TOPO_ERR_MISSING_OVER: Int = 2
 comptime TOPO_ERR_MISSING_UNDER: Int = 3
+comptime TOPO_ERR_UNDER_MAPPED: Int = 4
+comptime TOPO_ERR_EXPLICIT_UNKNOWN: Int = 5
+comptime TOPO_ERR_EXPLICIT_DUPLICATE: Int = 6
 
 
 @fieldwise_init
@@ -320,10 +324,40 @@ def assert_valid_tweens[Actions: ActionList]():
     ), "CyclicDependencyError: tween ordering constraints contain a cycle"
 
 
+def _spec_contains_anchor(spec: StaticString, anchor: StaticString) -> Bool:
+    """Return True iff comma-separated `spec` explicitly names `anchor`."""
+    var raw = spec.as_bytes()
+    var n = len(raw)
+    if n == 0:
+        return False
+    var pos = 0
+    while pos <= n:
+        var comma = pos
+        while comma < n and raw[comma] != UInt8(ord(",")):
+            comma += 1
+        var s = pos
+        var e = comma
+        while s < e and (
+            raw[s] == UInt8(ord(" ")) or raw[s] == UInt8(ord("\t"))
+        ):
+            s += 1
+        while e > s and (
+            raw[e - 1] == UInt8(ord(" ")) or raw[e - 1] == UInt8(ord("\t"))
+        ):
+            e -= 1
+        if s < e and _slice_matches_static(spec, s, e, anchor):
+            return True
+        pos = comma + 1
+    return False
+
+
 def sort_derivers[
     Actions: ActionList
 ]() -> TopoSortResult[count_active_actions_of_kind[Actions, ACTION_DERIVER]()]:
     """Topologically sort all active view derivers relative to Pyramid's built-in deriver stack.
+
+    Enforces Pyramid's invariant that custom view derivers cannot sit `under=DERIVER_MAPPED`
+    or `under=DERIVER_VIEW` (returned as `TOPO_ERR_UNDER_MAPPED`).
     """
     comptime n = count_active_actions_of_kind[Actions, ACTION_DERIVER]()
     comptime SlotCount = n if n > 0 else 1
@@ -343,6 +377,15 @@ def sort_derivers[
             DERIVER_VIEW,
         ]
         var items = _collect_topo_items[Actions, ACTION_DERIVER, n]()
+        for i in range(n):
+            if _spec_contains_anchor(
+                items[i].under, DERIVER_MAPPED
+            ) or _spec_contains_anchor(items[i].under, DERIVER_VIEW):
+                return TopoSortResult[n](
+                    TOPO_ERR_UNDER_MAPPED,
+                    0,
+                    Array[Int, SlotCount](fill=-1),
+                )
         return topological_sort[10, n](anchors, items)
 
 
@@ -354,9 +397,13 @@ def derivers_valid[Actions: ActionList]() -> Bool:
 
 
 def assert_valid_derivers[Actions: ActionList]():
-    """Fail compilation if view derivers contain a cycle or reference an unknown anchor.
+    """Fail compilation if view derivers contain a cycle, unknown anchor, or `under=DERIVER_MAPPED`.
     """
     comptime res = sort_derivers[Actions]()
+    comptime assert res.status != TOPO_ERR_UNDER_MAPPED, (
+        "ConfigurationError: custom view deriver cannot be placed"
+        " under=DERIVER_MAPPED or under=DERIVER_VIEW"
+    )
     comptime assert res.status != TOPO_ERR_MISSING_OVER, (
         "ConfigurationError: view deriver `over=` references an unknown deriver"
         " or anchor"
@@ -368,4 +415,193 @@ def assert_valid_derivers[Actions: ActionList]():
     comptime assert res.status != TOPO_ERR_CYCLE, (
         "CyclicDependencyError: view deriver ordering constraints contain a"
         " cycle"
+    )
+
+
+# ---------------------------------------------------------------------------
+# Explicit Pyramid Tween List Validation (`set_explicit_tweens[...]`)
+# ---------------------------------------------------------------------------
+
+
+def has_explicit_tweens[Actions: ActionList]() -> Bool:
+    """Return True iff an active `ACTION_EXPLICIT_TWEENS` overrides implicit tween sorting."""
+    comptime flat = TypeList[Trait=MerActionSpec, Actions.flat_types()]()
+    comptime resolved = resolve_conflicts[Actions]()
+    comptime for i in range(len(flat)):
+        comptime if flat[i].Kind == ACTION_EXPLICIT_TWEENS:
+            comptime if resolved.is_active(i):
+                return True
+    return False
+
+
+def explicit_tweens_spec[Actions: ActionList]() -> StaticString:
+    """Return the active comma-separated explicit tween specification (empty if implicit)."""
+    comptime flat = TypeList[Trait=MerActionSpec, Actions.flat_types()]()
+    comptime resolved = resolve_conflicts[Actions]()
+    comptime for i in range(len(flat)):
+        comptime if flat[i].Kind == ACTION_EXPLICIT_TWEENS:
+            comptime if resolved.is_active(i):
+                return flat[i].Name
+    return StaticString("")
+
+
+def _count_csv_tokens(spec: StaticString) -> Int:
+    var raw = spec.as_bytes()
+    var n = len(raw)
+    if n == 0:
+        return 0
+    var count = 0
+    var pos = 0
+    while pos <= n:
+        var comma = pos
+        while comma < n and raw[comma] != UInt8(ord(",")):
+            comma += 1
+        var s = pos
+        var e = comma
+        while s < e and (
+            raw[s] == UInt8(ord(" ")) or raw[s] == UInt8(ord("\t"))
+        ):
+            s += 1
+        while e > s and (
+            raw[e - 1] == UInt8(ord(" ")) or raw[e - 1] == UInt8(ord("\t"))
+        ):
+            e -= 1
+        if s < e:
+            count += 1
+        pos = comma + 1
+    return count
+
+
+def explicit_tween_count[Actions: ActionList]() -> Int:
+    """Count explicit tween names declared via `set_explicit_tweens[...]`."""
+    return _count_csv_tokens(explicit_tweens_spec[Actions]())
+
+
+# Sentinel action index inside `ExplicitTweenPlan` for built-in `TWEEN_EXCVIEW`.
+comptime EXPLICIT_TWEEN_EXCVIEW_SENTINEL: Int = -2
+
+
+struct ExplicitTweenPlan[N: Int](Copyable, Movable):
+    """Exact compile-time validated explicit tween execution order (`-2` = `EXCVIEW`, `>= 0` = action index)."""
+
+    comptime SlotCount: Int = Self.N if Self.N > 0 else 1
+
+    var status: Int
+    var count: Int
+    var action_indices: Array[Int, Self.SlotCount]
+
+    def __init__(
+        out self,
+        status: Int,
+        count: Int,
+        var action_indices: Array[Int, Self.SlotCount],
+    ):
+        self.status = status
+        self.count = count
+        self.action_indices = action_indices^
+
+    def __init__(out self, *, copy: Self):
+        self.status = copy.status
+        self.count = copy.count
+        self.action_indices = copy.action_indices.copy()
+
+
+def resolve_explicit_tweens[
+    Actions: ActionList
+]() -> ExplicitTweenPlan[explicit_tween_count[Actions]()]:
+    """Validate and resolve `ACTION_EXPLICIT_TWEENS` into exact action indices (`-2` for `EXCVIEW`).
+
+    Rejects unknown tween names (`TOPO_ERR_EXPLICIT_UNKNOWN`) and duplicate entries
+    (`TOPO_ERR_EXPLICIT_DUPLICATE`).
+    """
+    comptime n = explicit_tween_count[Actions]()
+    comptime SlotCount = n if n > 0 else 1
+    var indices = Array[Int, SlotCount](fill=-1)
+    comptime if not has_explicit_tweens[Actions]() or n == 0:
+        return ExplicitTweenPlan[n](TOPO_OK, 0, indices^)
+
+    comptime spec = explicit_tweens_spec[Actions]()
+    comptime flat = TypeList[Trait=MerActionSpec, Actions.flat_types()]()
+    comptime resolved = resolve_conflicts[Actions]()
+
+    var raw = spec.as_bytes()
+    var slen = len(raw)
+    var pos = 0
+    var emitted = 0
+    var seen_ingress = False
+    var seen_main = False
+
+    while pos <= slen:
+        var comma = pos
+        while comma < slen and raw[comma] != UInt8(ord(",")):
+            comma += 1
+        var s = pos
+        var e = comma
+        while s < e and (
+            raw[s] == UInt8(ord(" ")) or raw[s] == UInt8(ord("\t"))
+        ):
+            s += 1
+        while e > s and (
+            raw[e - 1] == UInt8(ord(" ")) or raw[e - 1] == UInt8(ord("\t"))
+        ):
+            e -= 1
+        if s < e:
+            if _slice_matches_static(spec, s, e, TWEEN_INGRESS):
+                if seen_ingress:
+                    return ExplicitTweenPlan[n](
+                        TOPO_ERR_EXPLICIT_DUPLICATE, 0, indices^
+                    )
+                if emitted > 0 or seen_main:
+                    return ExplicitTweenPlan[n](
+                        TOPO_ERR_EXPLICIT_UNKNOWN, 0, indices^
+                    )
+                seen_ingress = True
+            elif _slice_matches_static(spec, s, e, TWEEN_MAIN):
+                if seen_main:
+                    return ExplicitTweenPlan[n](
+                        TOPO_ERR_EXPLICIT_DUPLICATE, 0, indices^
+                    )
+                seen_main = True
+            else:
+                if seen_main:
+                    return ExplicitTweenPlan[n](
+                        TOPO_ERR_EXPLICIT_UNKNOWN, 0, indices^
+                    )
+                var found_idx = -1
+                if _slice_matches_static(spec, s, e, TWEEN_EXCVIEW):
+                    found_idx = EXPLICIT_TWEEN_EXCVIEW_SENTINEL
+                else:
+                    comptime for k in range(len(flat)):
+                        comptime if flat[k].Kind == ACTION_TWEEN:
+                            comptime if resolved.is_active(k):
+                                if _slice_matches_static(
+                                    spec, s, e, flat[k].Name
+                                ):
+                                    found_idx = k
+                if found_idx == -1:
+                    return ExplicitTweenPlan[n](
+                        TOPO_ERR_EXPLICIT_UNKNOWN, 0, indices^
+                    )
+                for prev in range(emitted):
+                    if indices[prev] == found_idx:
+                        return ExplicitTweenPlan[n](
+                            TOPO_ERR_EXPLICIT_DUPLICATE, 0, indices^
+                        )
+                indices[emitted] = found_idx
+                emitted += 1
+        pos = comma + 1
+
+    return ExplicitTweenPlan[n](TOPO_OK, emitted, indices^)
+
+
+def assert_valid_explicit_tweens[Actions: ActionList]():
+    """Fail compilation if `set_explicit_tweens[...]` names an unregistered tween or duplicate."""
+    comptime plan = resolve_explicit_tweens[Actions]()
+    comptime assert plan.status != TOPO_ERR_EXPLICIT_UNKNOWN, (
+        "ConfigurationError: set_explicit_tweens references an unregistered"
+        " tween name"
+    )
+    comptime assert plan.status != TOPO_ERR_EXPLICIT_DUPLICATE, (
+        "ConfigurationError: set_explicit_tweens contains a duplicate tween"
+        " name"
     )

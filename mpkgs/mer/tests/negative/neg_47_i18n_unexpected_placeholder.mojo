@@ -1,3 +1,4 @@
+# expected-error: I18nError: translation supplied an undeclared placeholder argument name
 """Negative proof #47: `tr.t["home_title"](arg["user"]("alice"))` supplying an unexpected placeholder MUST fail compile-time check."""
 
 from mer import I18nSchema, MerLocalizer, arg, make_translator

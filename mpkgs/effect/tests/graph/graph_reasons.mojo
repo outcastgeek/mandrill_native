@@ -29,7 +29,7 @@ struct Env(HasMemory):
 @fieldwise_init
 struct Policy(FailurePolicy):
     comptime E = Int
-    var calls: Pointer[Int, MutUntrackedOrigin]
+    var calls: Pointer[Int, MutUnsafeUntrackedOrigin]
 
     def refusal(self, var reason: Refusal) -> Int:
         self.calls[] += 1
@@ -261,7 +261,7 @@ def main() raises:
     var env = Env(PreparedMemory(8, 1024), PreparedMemory(0, 1024), 0)
     var calls = 0
     var policy = Policy(
-        Pointer[Int, MutUntrackedOrigin](
+        Pointer[Int, MutUnsafeUntrackedOrigin](
             unsafe_from_address=Int(Pointer(to=calls))
         )
     )

@@ -1,5 +1,5 @@
 """Native activation plans bind through the existing invocation's graph lane."""
-from std.builtin.rebind import rebind, rebind_var
+from std.builtin.rebind import rebind_var
 from .typed import ClusterOwner
 from .entity_resource import EntityResourcePlan
 from ..core.computation import Effect, EffectConstruction, HasMemory

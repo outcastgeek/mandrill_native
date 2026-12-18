@@ -364,7 +364,7 @@ struct PreparedPoolSnapshots[T: Movable & Deinitable, E: Movable & Deinitable](
     ) raises MemoryError -> Bool:
         var owner = self._slots.try_checkout()
         var snapshot = Pointer[
-            PreparedPoolSnapshot[Self.T, Self.E], MutUntrackedOrigin
+            PreparedPoolSnapshot[Self.T, Self.E], MutUnsafeUntrackedOrigin
         ](unsafe_from_address=owner.address())
         var result = snapshot[].inspect(pool, predicate)
         _ = owner^

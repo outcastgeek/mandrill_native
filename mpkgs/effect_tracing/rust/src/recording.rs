@@ -73,6 +73,13 @@ impl RecordingSubscriber {
 }
 
 impl tracing::Subscriber for RecordingSubscriber {
+    fn register_callsite(
+        &self,
+        _metadata: &'static tracing::Metadata<'static>,
+    ) -> tracing::subscriber::Interest {
+        tracing::subscriber::Interest::sometimes()
+    }
+
     fn enabled(&self, _metadata: &tracing::Metadata<'_>) -> bool {
         true
     }

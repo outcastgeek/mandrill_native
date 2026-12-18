@@ -99,8 +99,9 @@ def discover_fixtures(
         if Path(directory + "/" + name).is_dir():
             discover_fixtures(directory, name, positives, negatives)
         elif name.endswith(".mojo"):
-            var source = open(directory + "/" + name, "r")
-            var marked, positive = source_expectations(source.read())
+            var marked, positive = source_expectations(
+                Path(directory + "/" + name).read_text()
+            )
             var candidate = (
                 "/fail/" in name
                 or "/negative/" in name
@@ -172,8 +173,7 @@ def compile_fixture(
                 _ = run("rm -f " + quote(directory + "/consumer"))
     else:
         _ = run("rm -f " + quote(directory + "/consumer"))
-        var source = open(fixture, "r")
-        var text = source.read()
+        var text = Path(fixture).read_text()
         var lines = text.split("\n")
         var marked = False
         var expectations = List[String]()

@@ -127,7 +127,7 @@ struct _Callback[
 ](Movable, UnsafeAuditedCapture):
     var owner: SharedErasedLease
     var invoke: def(
-        Pointer[UInt8, MutUntrackedOrigin], var Self.I
+        Pointer[UInt8, MutUnsafeUntrackedOrigin], var Self.I
     ) thin -> Effect[Self.O, Self.E, Self.R]
 
     @staticmethod
@@ -152,7 +152,7 @@ struct _Callback[
     @staticmethod
     def _call[
         F: def(var Self.I) -> Effect[Self.O, Self.E, Self.R]
-    ](owner: Pointer[UInt8, MutUntrackedOrigin], var input: Self.I) -> Effect[
+    ](owner: Pointer[UInt8, MutUnsafeUntrackedOrigin], var input: Self.I) -> Effect[
         Self.O, Self.E, Self.R
     ]:
         return owner.unsafe_bitcast[F]()[](input^)
@@ -314,7 +314,7 @@ struct _Run[
         _AfterMap[Self.Domain, Self.Backend, Self.M],
     ]
     var recipe: SharedSlot[Self.Recipe]
-    var unsafe_env: Pointer[Self.R, MutUntrackedOrigin]
+    var unsafe_env: Pointer[Self.R, MutUnsafeUntrackedOrigin]
     var input: Optional[Tuple[Self.Q, RpcCallId, RpcMetadata]]
     var call: Optional[RpcCallId]
     var metadata: Optional[RpcMetadata]
@@ -342,7 +342,7 @@ struct _Run[
         context: RunContext,
     ) raises MemoryError:
         self.recipe = recipe.try_clone()
-        self.unsafe_env = Pointer[Self.R, MutUntrackedOrigin](
+        self.unsafe_env = Pointer[Self.R, MutUnsafeUntrackedOrigin](
             unsafe_from_address=Int(Pointer(to=env))
         )
         ref memory = recipe.value().memory

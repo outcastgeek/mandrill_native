@@ -520,7 +520,9 @@ from .services.metric import (
 )
 from .core.outcome import (
     DefectKind,
+    DefectKindTag,
     LibraryDefect,
+    LibraryDefectCode,
     Utf8Diagnostic,
     PanicMessageOverflow,
     PreparedPanicConfig,
@@ -1308,6 +1310,7 @@ from .schema import (
     SchemaProperty,
     SchemaReference,
     PrimitiveShape,
+    ShapeKind,
     StringLengthUnit,
     StringPattern,
     JsonValue,

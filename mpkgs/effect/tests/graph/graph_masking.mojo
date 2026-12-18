@@ -30,8 +30,8 @@ struct Value(Movable):
 
 @fieldwise_init
 struct Capture(Movable):
-    var calls: Pointer[Int, MutUntrackedOrigin]
-    var depth: Pointer[Int, MutUntrackedOrigin]
+    var calls: Pointer[Int, MutUnsafeUntrackedOrigin]
+    var depth: Pointer[Int, MutUnsafeUntrackedOrigin]
     var maps: SharedSlot[Int]
     var fail: Bool
 
@@ -40,7 +40,7 @@ struct Capture(Movable):
 struct Protected(PendingOperation):
     comptime A = Value
     comptime E = FailureReason[Int]
-    var depth: Pointer[Int, MutUntrackedOrigin]
+    var depth: Pointer[Int, MutUnsafeUntrackedOrigin]
     var maps: Optional[SharedSlot[Int]]
     var step: Int
     var fail: Bool
@@ -106,8 +106,8 @@ def refusal(error: MemoryError) -> Int:
     return -error.code
 
 
-def pointer(mut value: Int) -> Pointer[Int, MutUntrackedOrigin]:
-    return Pointer[Int, MutUntrackedOrigin](
+def pointer(mut value: Int) -> Pointer[Int, MutUnsafeUntrackedOrigin]:
+    return Pointer[Int, MutUnsafeUntrackedOrigin](
         unsafe_from_address=Int(Pointer(to=value))
     )
 

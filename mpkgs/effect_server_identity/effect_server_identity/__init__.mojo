@@ -32,7 +32,19 @@ from .asgi import (
     read_scope_identity_grant,
 )
 from .capabilities import HasIdentity, HasIdentityMemory
+from .comptime_demand import (
+    BRIDGE_IDENTITY,
+    IdentityComptimeDemand,
+    comptime_assert_identity_budget,
+    comptime_query_identity_demand,
+)
 from .config import (
+    AdminPolicyMap,
+    AdminPolicyRule,
+    AuthOutcome,
+    BootstrapAccount,
+    BootstrapPlan,
+    BootstrapRoleClaim,
     CAP_ADMIN,
     CAP_ALL,
     CAP_CONSENT,
@@ -46,10 +58,17 @@ from .config import (
     COOKIE_SAMESITE_LAX,
     COOKIE_SAMESITE_NONE,
     COOKIE_SAMESITE_STRICT,
+    CookiePolicy,
+    CookieSameSiteKind,
     DURABLE_REQUEST_DELIVERY,
     DURABLE_REQUEST_NOTIFICATION,
     DURABLE_REQUEST_PERSONAL_DATA_JOB,
+    GrantKind,
+    GrantPolicy,
     IDENTITY_SCOPE_HEADER_BYTES,
+    IdentityCapacity,
+    IdentitySegmentBudget,
+    IdentityServiceConfig,
     PERM_OP_ACCOUNTS_READ,
     PERM_OP_ACCOUNT_MUTATION,
     PERM_OP_APPLICATION,
@@ -72,11 +91,6 @@ from .config import (
     POL_COOKIES,
     POL_MFA,
     POL_PASSKEYS,
-    CookiePolicy,
-    GrantPolicy,
-    IdentityCapacity,
-    IdentitySegmentBudget,
-    IdentityServiceConfig,
     PasswordCryptoConfig,
     StaticGrantPolicy,
 )
@@ -103,7 +117,7 @@ from .endpoints import (
     IdentityEndpointsMount,
     install_identity_endpoints,
 )
-from .errors import IdentityError
+from .errors import IdentityError, IdentityErrorKind
 from .ffi import assert_identity_c_abi_layouts
 from .grants import (
     AccountSummary,
@@ -113,6 +127,7 @@ from .grants import (
     CookieAuthResult,
     CookieSignInResult,
     EnrollmentGrant,
+    IdentityBootstrapHandle,
     LoginResult,
     PageListing,
     PendingLoginGrant,
@@ -125,6 +140,7 @@ from .grants import (
     RoleView,
     ScopeGrant,
     ScopeIdentityGrant,
+    SecurityDecision,
     SelfGrant,
     SplitGrants,
     StoredSessionResult,

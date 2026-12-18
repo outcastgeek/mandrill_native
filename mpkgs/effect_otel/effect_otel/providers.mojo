@@ -20,6 +20,11 @@ from effect import (
 from effect.core.capture import UnsafeAuditedCapture
 from effect.memory.ffi_bridge import export_ffi_region_allocator
 from .config import (
+    ExportOutcome,
+    OTEL_CAUSE_BUDGET_EXPIRED,
+    OTEL_CAUSE_NATIVE,
+    OTEL_CAUSE_REFUSAL,
+    OTEL_CAUSE_SDK,
     OTEL_ORDER_SLOTS,
     OTEL_PROVIDER_IN_MEMORY,
     OTEL_PROVIDER_NOOP,
@@ -277,6 +282,25 @@ struct PreparedLifecycleReport(
             and self.failure_count == 0
             and self.worker_panics == 0
         )
+
+    def outcome(self) -> ExportOutcome:
+        """Classify this lifecycle teardown report into a typed `ExportOutcome`."""
+        if self.is_clean():
+            return .succeeded
+        if self.outcome_code == OtelError.ProviderClosed:
+            return .provider_closed
+        if self.first_cause == OTEL_CAUSE_SDK:
+            return .sdk_error
+        if self.first_cause == OTEL_CAUSE_NATIVE or self.worker_panics > 0:
+            return .native_defect
+        if self.first_cause == OTEL_CAUSE_BUDGET_EXPIRED:
+            return .budget_expired
+        if (
+            self.first_cause == OTEL_CAUSE_REFUSAL
+            or self.outcome_code == OtelError.ShutdownRefusal
+        ):
+            return .refused
+        return .failed
 
     def __eq__(self, other: Self) -> Bool:
         for i in range(OTEL_ORDER_SLOTS):

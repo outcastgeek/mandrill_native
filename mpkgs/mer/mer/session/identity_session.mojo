@@ -5,7 +5,6 @@ CSRF tokens directly from `effect_server_identity`'s `ScopeIdentityGrant`, `Stor
 and `AntiforgeryBundle` onto `MerSession` and `MerResponse`.
 """
 
-from effect import HasMemory
 from effect.core.capture import UnsafeAuditedCapture
 from effect_server_identity import (
     AntiforgeryBundle,
@@ -20,7 +19,7 @@ from ..security import (
     format_uuid16_rfc4122,
     verify_csrf_token,
 )
-from .session import MerSession
+from .session import MerSession, MerSessionFactory, MerSessionFactory
 
 
 def _grant_principal_id(grant: ScopeIdentityGrant) -> Optional[String]:
@@ -49,9 +48,9 @@ struct IdentitySessionBridge(
         pass
 
     @staticmethod
-    def from_request[
-        R: HasMemory & Deinitable
-    ](req: MerRequest[R], created_at_secs: Int64 = Int64(0)) -> MerSession:
+    def from_request(
+        req: MerRequest, created_at_secs: Int64 = Int64(0)
+    ) -> MerSession:
         """Build a `MerSession` hydrated from `req.identity_grant()` if authenticated.
         """
         var session = MerSession(created_at_secs=created_at_secs, is_new=True)
@@ -129,11 +128,9 @@ struct IdentitySessionBridge(
         return not Bool(actual)
 
     @staticmethod
-    def verify_session_csrf[
-        R: HasMemory & Deinitable
-    ](
+    def verify_session_csrf(
         session: MerSession,
-        req: MerRequest[R],
+        req: MerRequest,
         opts: DefaultCsrfOptions,
         form_token: Optional[String] = None,
     ) -> CsrfCheckOutcome:
@@ -151,3 +148,27 @@ struct IdentitySessionBridge(
                         )
                     )
         return verify_csrf_token(req, session.csrf_token(), opts, form_token)
+
+
+struct IdentitySessionFactory(
+    Copyable, Defaultable, ImplicitlyCopyable, MerSessionFactory, Movable
+):
+    """Pyramid `ISessionFactory` backed by `effect_server_identity` `ScopeIdentityGrant`.
+
+    Register via `Configurator.set_session_factory[IdentitySessionFactory]()`.
+    """
+
+    def __init__(out self):
+        pass
+
+    @staticmethod
+    def load_session(req: MerRequest) -> MerSession:
+        return IdentitySessionBridge.from_request(req)
+
+    @staticmethod
+    def save_session(
+        req: MerRequest, session: MerSession, mut resp: MerResponse
+    ):
+        _ = req.is_live()
+        _ = session.is_new()
+        _ = resp.status_code

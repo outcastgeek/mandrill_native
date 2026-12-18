@@ -1,7 +1,5 @@
-//! effect_server_identity-local Zig build: cross-target Rust Identity bridge archive,
-//! unified multi-crate Rust staticlib bundle (`asgi-server-core` + `effect-sql-mojo-bridge` +
-//! `effect-server-identity-mojo-bridge`), local `effect_server_identity.mojoc` precompilation,
-//! compile-fail negative verification, and runnable Mojo runtime + ASGI tests.
+//! effect_server_identity-local Zig build: cross-target Rust Identity+ASGI+SQL staticlib archive
+//! via `crates/mojo_effect_bundle`, compile-fail negative verification, and runnable Mojo runtime + ASGI tests.
 const std = @import("std");
 const native_build = @import("native_build");
 
@@ -14,7 +12,6 @@ pub fn backendLinks(
     optimize: std.lang.Optimize,
     target_filter: []const u8,
 ) []const mojo.GeneratedLink {
-    const src_dir = std.fs.path.dirname(@src().file) orelse @panic("Missing effect_server_identity source directory");
     const support_dir = b.root.joinString(b.allocator, "native_build") catch @panic("out of memory");
     const host = b.graph.host;
     var links: std.ArrayList(mojo.GeneratedLink) = .empty;
@@ -33,11 +30,13 @@ pub fn backendLinks(
             optimize,
             b.graph.cwdRelativePath(support_dir),
         );
-        const backend = rust.addLibrary(context, .{
+        const backend = rust.addWorkspacePackage(context, .{
             .name = b.fmt("effect-server-identity-bridge-{s}", .{spec.name}),
-            .project_dir = ".",
-            .manifest_name = b.pathJoin(&.{ src_dir, "rust/Cargo.toml" }),
-            .crate_name = "effect_server_identity_bridge",
+            .package = "mojo-effect-bundle",
+            .crate_name = "mojo_effect_bundle",
+            .package_dir = "crates/mojo_effect_bundle",
+            .no_default_features = true,
+            .features = &.{ "asgi", "sql", "identity" },
             .cargo_args = &.{"--offline"},
         });
         links.append(b.allocator, .{ .target = spec.name, .file = backend.archive }) catch @panic("out of memory");
@@ -52,7 +51,6 @@ pub fn addIdentityBackend(
     comptime rust: type,
     optimize: std.lang.Optimize,
 ) void {
-    const src_dir = std.fs.path.dirname(@src().file) orelse @panic("Missing effect_server_identity source directory");
     const support_dir = b.root.joinString(b.allocator, "native_build") catch @panic("out of memory");
     const step = b.step("effect-identity-backend", "Build the Rust effect_server_identity_bridge static archive");
     const selected = b.option([]const u8, "identity-target", "Target name for effect-identity-backend (default: host)");
@@ -76,11 +74,13 @@ pub fn addIdentityBackend(
             optimize,
             b.graph.cwdRelativePath(support_dir),
         );
-        const backend = rust.addLibrary(context, .{
+        const backend = rust.addWorkspacePackage(context, .{
             .name = "effect-identity-backend",
-            .project_dir = ".",
-            .manifest_name = b.pathJoin(&.{ src_dir, "rust/Cargo.toml" }),
-            .crate_name = "effect_server_identity_bridge",
+            .package = "mojo-effect-bundle",
+            .crate_name = "mojo_effect_bundle",
+            .package_dir = "crates/mojo_effect_bundle",
+            .no_default_features = true,
+            .features = &.{ "asgi", "sql", "identity" },
             .cargo_args = &.{"--offline"},
         });
         const install = b.addInstallFile(
@@ -97,58 +97,44 @@ pub fn addIdentityBackend(
 
 pub fn build(b: *std.Build) void {
     const optimize = b.standardOptimizeOption(.{});
-    const no_default_features = b.option(bool, "no-default-features", "Build effect_server_identity_bridge without default features (store-agnostic mode)") orelse false;
-    const cargo_features = b.option([]const u8, "features", "Optional Cargo features for effect_server_identity_bridge");
-
     const rust = native_build.rust;
     const support_dir = b.dependency("native_build", .{}).path(".");
     const rust_ctx = rust.createWithSupport(b, b.graph.host, optimize, support_dir);
 
-    const backend = rust.addLibrary(rust_ctx, .{
+    // Unified workspace staticlib linking asgi + sql + identity with zero duplicate Rust `std` symbols
+    // and exact shared `TypeId` across extensions & `SqlKernel`.
+    const bundle = rust.addWorkspacePackage(rust_ctx, .{
         .name = "effect-identity-backend",
-        .project_dir = ".",
-        .manifest_name = "rust/Cargo.toml",
-        .crate_name = "effect_server_identity_bridge",
-        .no_default_features = no_default_features,
-        .features = if (cargo_features) |feats| &.{feats} else &.{},
+        .package = "mojo-effect-bundle",
+        .crate_name = "mojo_effect_bundle",
+        .package_dir = "crates/mojo_effect_bundle",
+        .no_default_features = true,
+        .features = &.{ "asgi", "sql", "identity" },
         .cargo_args = &.{"--offline"},
     });
-    const install = b.addInstallFile(backend.archive, "native/libeffect_server_identity_bridge.a");
-    const step = b.step("effect-identity-backend", "Build the host target's Rust effect_server_identity_bridge archive");
+    const install = b.addInstallFile(bundle.archive, "native/libeffect_server_identity_bridge.a");
+    const step = b.step("effect-identity-backend", "Build the host target's Rust Identity+ASGI+SQL static archive");
     step.dependOn(&install.step);
 
-    // Unified single-pass staticlib bundle linking asgi + effect_sql + effect_server_identity
-    // with zero duplicate Rust `std` symbols and exact shared TypeId across extensions & SqlKernel!
-    const bundle = rust.addBundle(rust_ctx, .{
-        .name = "effect-identity-test-bundle",
-        .lockfile = "rust/Cargo.lock",
-        .crates = &.{
-            .{
-                .package = "asgi-server-core",
-                .crate_name = "asgi_server",
-                .path = "../asgi/rust",
-            },
-            .{
-                .package = "effect-sql-mojo-bridge",
-                .crate_name = "effect_sql_bridge",
-                .path = "../effect_sql/rust",
-            },
-            .{
-                .package = "effect-server-identity-mojo-bridge",
-                .crate_name = "effect_server_identity_bridge",
-                .path = "rust",
-            },
-        },
-        .cargo_args = &.{"--offline"},
-    });
+    // Reuse the single canonical workspace staticlib bundle installed into `../../dist/lib/{debug,release}/`
+    // and host-only comptime plugin installed into `../../dist/lib/` by root `build.zig`.
+    const opt_dir = if (optimize == .debug) "debug" else "release";
+    const dist_bundle_archive = b.graph.cwdRelativePath(
+        absolutePath(b, b.fmt("../../dist/lib/{s}/libmojo_effect_bundle.a", .{opt_dir})),
+    );
+    const comptime_filename = rust.artifactFilename(b, b.graph.host.result, "mandrill_comptime_v1", .cdylib);
+    const comptime_plugin = b.graph.cwdRelativePath(
+        absolutePath(b, b.fmt("../../dist/lib/{s}", .{comptime_filename})),
+    );
 
-    addConsumerChecks(b, optimize, bundle.archive) catch |err| @panic(@errorName(err));
+    addConsumerChecks(b, optimize, dist_bundle_archive, comptime_plugin) catch |err| @panic(@errorName(err));
 }
 
 fn addConsumerChecks(
     b: *std.Build,
     optimize: std.lang.Optimize,
     bundle_archive: std.Build.LazyPath,
+    comptime_plugin: std.Build.LazyPath,
 ) !void {
     const sources = b.step("check-sources", "Compile positive effect_server_identity Mojo test sources to cached objects");
     const negatives = b.step("check-negative", "Verify compile-fail negative tests are rejected by Mojo 1.3");
@@ -161,6 +147,7 @@ fn addConsumerChecks(
     const asgi_mojoc = b.graph.cwdRelativePath(absolutePath(b, "../../dist/mojo/asgi.mojoc"));
     const sql_mojoc = b.graph.cwdRelativePath(absolutePath(b, "../../dist/mojo/effect_sql.mojoc"));
     const id_mojoc = b.graph.cwdRelativePath(absolutePath(b, "../../dist/mojo/effect_server_identity.mojoc"));
+    const plugin_libs = [_]std.Build.LazyPath{comptime_plugin};
     const os = b.graph.host.result.os.tag;
     const mojo_opt = if (optimize == .debug) "-O0" else "-O3";
 
@@ -179,6 +166,8 @@ fn addConsumerChecks(
             "-I",
             dist_mojo_dir,
         });
+        native_build.mojo.addOptionalBuildFlags(b, native_cmd);
+        native_build.mojo.addInterpreterLibs(native_cmd, &plugin_libs);
         native_cmd.setCwd(b.path("."));
         native_cmd.addFileInput(effect_mojoc);
         native_cmd.addFileInput(asgi_mojoc);
@@ -213,6 +202,7 @@ fn addConsumerChecks(
                 &.{},
                 &.{ id_mojoc, effect_mojoc, asgi_mojoc, sql_mojoc },
             );
+            native_build.mojo.addInterpreterLibs(neg, &plugin_libs);
             negatives.dependOn(&neg.step);
             continue;
         }
@@ -230,6 +220,8 @@ fn addConsumerChecks(
             "-I",
             dist_mojo_dir,
         });
+        native_build.mojo.addOptionalBuildFlags(b, command);
+        native_build.mojo.addInterpreterLibs(command, &plugin_libs);
         command.setCwd(b.path("."));
         command.addFileInput(effect_mojoc);
         command.addFileInput(asgi_mojoc);
@@ -244,6 +236,7 @@ fn addConsumerChecks(
         if (std.mem.startsWith(u8, path, "tests/unit/test_")) {
             const bin_name = std.fs.path.stem(path);
             const cc = b.addSystemCommand(&.{ b.graph.zig_exe, "cc" });
+            native_build.mojo.addOptionalLinkFlags(b, cc);
             cc.addFileArg(obj);
             cc.addFileArg(bundle_archive);
             native_build.mojo.addMojoRuntimeLinkFlagsEx(b, cc, os, &.{ "Security", "CoreFoundation" });

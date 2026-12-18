@@ -1,3 +1,4 @@
+# expected-error: ServerLimits: cannot pass runtime memory_bytes= when compile-time memory= is set
 """Negative proof #29: Supplying BOTH static `memory=` and runtime `memory_bytes=` MUST fail to compile."""
 
 from mer import Configurator, GET, MB, ServerLimits

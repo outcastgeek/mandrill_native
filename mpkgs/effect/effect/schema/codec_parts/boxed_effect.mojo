@@ -24,56 +24,56 @@ struct _Methods[
     R: HasMemory,
 ](Movable):
     var decode: def(
-        Pointer[UInt8, MutUntrackedOrigin],
+        Pointer[UInt8, MutUnsafeUntrackedOrigin],
         var Self.Input,
         var Optional[ParseContext],
         mut PreparedMemory,
     ) thin -> Effect[Self.A, SchemaIssue, Self.D]
     var decode_raw: def(
-        Pointer[UInt8, MutUntrackedOrigin],
+        Pointer[UInt8, MutUnsafeUntrackedOrigin],
         var Self.Input,
         var Optional[ParseContext],
         mut PreparedMemory,
     ) thin -> Effect[Self.A, SchemaIssue, Self.D]
     var encode: def(
-        Pointer[UInt8, MutUntrackedOrigin],
+        Pointer[UInt8, MutUnsafeUntrackedOrigin],
         var Self.A,
         var Optional[ParseContext],
         mut PreparedMemory,
     ) thin -> Effect[Self.Input, SchemaIssue, Self.R]
     var encode_raw: def(
-        Pointer[UInt8, MutUntrackedOrigin],
+        Pointer[UInt8, MutUnsafeUntrackedOrigin],
         var Self.A,
         var Optional[ParseContext],
         mut PreparedMemory,
     ) thin -> Effect[Self.Input, SchemaIssue, Self.R]
     var validate: def(
-        Pointer[UInt8, MutUntrackedOrigin],
+        Pointer[UInt8, MutUnsafeUntrackedOrigin],
         var Self.A,
         var Optional[ParseContext],
         mut PreparedMemory,
     ) thin -> Effect[Self.A, SchemaIssue, Self.R]
     var validate_raw: def(
-        Pointer[UInt8, MutUntrackedOrigin],
+        Pointer[UInt8, MutUnsafeUntrackedOrigin],
         var Self.A,
         var Optional[ParseContext],
         mut PreparedMemory,
     ) thin -> Effect[Self.A, SchemaIssue, Self.R]
     var write: def(
-        Pointer[UInt8, MutUntrackedOrigin],
+        Pointer[UInt8, MutUnsafeUntrackedOrigin],
         var Self.A,
         var JsonWriter,
         mut PreparedMemory,
     ) thin -> Effect[JsonWriter, SchemaIssue, Self.R]
     var write_raw: def(
-        Pointer[UInt8, MutUntrackedOrigin],
+        Pointer[UInt8, MutUnsafeUntrackedOrigin],
         var Self.A,
         var JsonWriter,
         mut PreparedMemory,
     ) thin -> Effect[JsonWriter, SchemaIssue, Self.R]
-    var query: def(Pointer[UInt8, MutUntrackedOrigin], Int) thin -> Bool
+    var query: def(Pointer[UInt8, MutUnsafeUntrackedOrigin], Int) thin -> Bool
     var default: def(
-        Pointer[UInt8, MutUntrackedOrigin], Self.A, mut Optional[ParseContext]
+        Pointer[UInt8, MutUnsafeUntrackedOrigin], Self.A, mut Optional[ParseContext]
     ) thin -> Outcome[NoneType, SchemaIssue]
 
     def copy_methods(self) -> Self:
@@ -164,7 +164,7 @@ struct BoxedCodec[
     def _decode[
         C: RawCodec, raw: Bool
     ](
-        pointer: Pointer[UInt8, MutUntrackedOrigin],
+        pointer: Pointer[UInt8, MutUnsafeUntrackedOrigin],
         var value: Self.Encoded,
         var context: Optional[ParseContext],
         mut construction: PreparedMemory,
@@ -185,7 +185,7 @@ struct BoxedCodec[
     def _encode[
         C: RawCodec, raw: Bool
     ](
-        pointer: Pointer[UInt8, MutUntrackedOrigin],
+        pointer: Pointer[UInt8, MutUnsafeUntrackedOrigin],
         var value: Self.A,
         var context: Optional[ParseContext],
         mut construction: PreparedMemory,
@@ -210,7 +210,7 @@ struct BoxedCodec[
     def _validate[
         C: RawCodec, raw: Bool
     ](
-        pointer: Pointer[UInt8, MutUntrackedOrigin],
+        pointer: Pointer[UInt8, MutUnsafeUntrackedOrigin],
         var value: Self.A,
         var context: Optional[ParseContext],
         mut construction: PreparedMemory,
@@ -231,7 +231,7 @@ struct BoxedCodec[
     def _write[
         C: RawCodec, raw: Bool
     ](
-        pointer: Pointer[UInt8, MutUntrackedOrigin],
+        pointer: Pointer[UInt8, MutUnsafeUntrackedOrigin],
         var value: Self.A,
         var writer: JsonWriter,
         mut construction: PreparedMemory,
@@ -251,7 +251,7 @@ struct BoxedCodec[
     @staticmethod
     def _query[
         C: RawCodec
-    ](pointer: Pointer[UInt8, MutUntrackedOrigin], role: Int) -> Bool:
+    ](pointer: Pointer[UInt8, MutUnsafeUntrackedOrigin], role: Int) -> Bool:
         if role == 0:
             return pointer.unsafe_bitcast[C]()[].has_validator()
         if role == 1:
@@ -262,7 +262,7 @@ struct BoxedCodec[
     def _default[
         C: RawCodec
     ](
-        pointer: Pointer[UInt8, MutUntrackedOrigin],
+        pointer: Pointer[UInt8, MutUnsafeUntrackedOrigin],
         value: Self.A,
         mut context: Optional[ParseContext],
     ) -> Outcome[NoneType, SchemaIssue]:

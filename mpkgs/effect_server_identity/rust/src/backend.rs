@@ -355,6 +355,26 @@ impl NativeBackend for MemoryNativeBackend {
     fn utc_clock(&self) -> Option<fn() -> OffsetDateTime> {
         Some(self.utc_now)
     }
+
+    fn role_claims_for_name(
+        &self,
+        role_name: &str,
+    ) -> impl std::future::Future<
+        Output = Result<
+            Vec<IdentityClaim>,
+            effect_server_identity::native::identity::IdentityResult,
+        >,
+    > + Send {
+        use effect_server_identity::BackendRoleClaimsSource;
+        use effect_server_identity::native::identity::principal::RoleClaimsPrincipalSource;
+
+        let backend = self.clone();
+        let role_name = role_name.to_owned();
+        async move {
+            let source = BackendRoleClaimsSource::new(&backend);
+            source.get_claims_for_role_name(&role_name).await
+        }
+    }
 }
 
 impl StorageBound for MemoryNativeBackend {

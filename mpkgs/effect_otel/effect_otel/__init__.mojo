@@ -31,11 +31,17 @@ from .backend import (
 )
 from .capabilities import HasOtelMemory
 from .config import (
+    ExportOutcome,
     OTEL_ASGI_MIN_CONTROL_FRAMES,
     OTEL_ATTR_BOOL,
     OTEL_ATTR_F64,
     OTEL_ATTR_I64,
     OTEL_ATTR_STRING,
+    OTEL_CAUSE_BUDGET_EXPIRED,
+    OTEL_CAUSE_NATIVE,
+    OTEL_CAUSE_NONE,
+    OTEL_CAUSE_REFUSAL,
+    OTEL_CAUSE_SDK,
     OTEL_LOG_ROUTING_EFFECT_ONLY,
     OTEL_LOG_ROUTING_NATIVE_EVENTS,
     OTEL_MIN_ANNOTATION_PAIR_BYTES,
@@ -86,9 +92,14 @@ from .context import (
     OtelSpanId,
     TraceId,
 )
-from .demand import OtelDemand, query_otel_demand
-from .errors import OtelError
-from .ffi import assert_otel_c_abi_layouts
+from .demand import (
+    ComptimeDemand,
+    OtelDemand,
+    comptime_query_otel_demand,
+    query_otel_demand,
+)
+from .errors import OtelError, OtelErrorKind
+from .ffi import BRIDGE_ID_OTEL, assert_otel_c_abi_layouts
 from .metrics import (
     LATENCY_UNIT_MICROSECONDS,
     LATENCY_UNIT_MILLISECONDS,
@@ -105,6 +116,7 @@ from .metrics import (
     NATIVE_UP_DOWN_COUNTER_F64,
     NATIVE_UP_DOWN_COUNTER_I64,
     MetricDefinitionSpec,
+    MetricKind,
     OtelMetricRecorder,
     StaticMetricSpec,
 )

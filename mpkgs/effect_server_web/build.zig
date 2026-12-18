@@ -1,8 +1,6 @@
-//! effect_server_web-local Zig build: cross-target Rust Web bridge archive,
-//! unified multi-crate Rust staticlib bundle (`asgi-server-core` + `effect-tracing-mojo-bridge` +
-//! `effect-otel-mojo-bridge` + `effect-sql-mojo-bridge` + `effect-server-identity-mojo-bridge` +
-//! `effect-server-web-mojo-bridge`), local `effect_server_web.mojoc` precompilation,
-//! compile-fail negative verification, and runnable Mojo runtime + live ASGI wire tests.
+//! effect_server_web-local Zig build: cross-target Rust Web staticlib archive via
+//! `crates/mojo_effect_bundle`, compile-fail negative verification (with `--interpreter-libs`),
+//! and runnable Mojo runtime + live ASGI wire tests.
 const std = @import("std");
 const native_build = @import("native_build");
 
@@ -15,7 +13,6 @@ pub fn backendLinks(
     optimize: std.lang.Optimize,
     target_filter: []const u8,
 ) []const mojo.GeneratedLink {
-    const src_dir = std.fs.path.dirname(@src().file) orelse @panic("Missing effect_server_web source directory");
     const support_dir = b.root.joinString(b.allocator, "native_build") catch @panic("out of memory");
     const host = b.graph.host;
     var links: std.ArrayList(mojo.GeneratedLink) = .empty;
@@ -34,12 +31,13 @@ pub fn backendLinks(
             optimize,
             b.graph.cwdRelativePath(support_dir),
         );
-        const backend = rust.addLibrary(context, .{
+        const backend = rust.addWorkspacePackage(context, .{
             .name = b.fmt("effect-server-web-bridge-{s}", .{spec.name}),
-            .project_dir = ".",
-            .manifest_name = b.pathJoin(&.{ src_dir, "rust/Cargo.toml" }),
-            .crate_name = "effect_server_web_bridge",
-            .features = &.{ "identity", "otel", "sqlx-turso", "prometheus" },
+            .package = "mojo-effect-bundle",
+            .crate_name = "mojo_effect_bundle",
+            .package_dir = "crates/mojo_effect_bundle",
+            .no_default_features = true,
+            .features = &.{"full"},
             .cargo_args = &.{"--offline"},
         });
         links.append(b.allocator, .{ .target = spec.name, .file = backend.archive }) catch @panic("out of memory");
@@ -54,7 +52,6 @@ pub fn addWebBackend(
     comptime rust: type,
     optimize: std.lang.Optimize,
 ) void {
-    const src_dir = std.fs.path.dirname(@src().file) orelse @panic("Missing effect_server_web source directory");
     const support_dir = b.root.joinString(b.allocator, "native_build") catch @panic("out of memory");
     const step = b.step("effect-web-backend", "Build the Rust effect_server_web_bridge static archive");
     const selected = b.option([]const u8, "web-target", "Target name for effect-web-backend (default: host)");
@@ -78,12 +75,13 @@ pub fn addWebBackend(
             optimize,
             b.graph.cwdRelativePath(support_dir),
         );
-        const backend = rust.addLibrary(context, .{
+        const backend = rust.addWorkspacePackage(context, .{
             .name = "effect-web-backend",
-            .project_dir = ".",
-            .manifest_name = b.pathJoin(&.{ src_dir, "rust/Cargo.toml" }),
-            .crate_name = "effect_server_web_bridge",
-            .features = &.{ "identity", "otel", "sqlx-turso", "prometheus" },
+            .package = "mojo-effect-bundle",
+            .crate_name = "mojo_effect_bundle",
+            .package_dir = "crates/mojo_effect_bundle",
+            .no_default_features = true,
+            .features = &.{"full"},
             .cargo_args = &.{"--offline"},
         });
         const install = b.addInstallFile(
@@ -100,40 +98,42 @@ pub fn addWebBackend(
 
 pub fn build(b: *std.Build) void {
     const optimize = b.standardOptimizeOption(.{});
-    const no_default_features = b.option(bool, "no-default-features", "Build effect_server_web_bridge without default features") orelse false;
-    const cargo_features = b.option([]const u8, "features", "Optional Cargo features for effect_server_web_bridge");
-
     const rust = native_build.rust;
     const support_dir = b.dependency("native_build", .{}).path(".");
     const rust_ctx = rust.createWithSupport(b, b.graph.host, optimize, support_dir);
 
-    const backend = rust.addLibrary(rust_ctx, .{
+    const backend = rust.addWorkspacePackage(rust_ctx, .{
         .name = "effect-web-backend",
-        .project_dir = ".",
-        .manifest_name = "rust/Cargo.toml",
-        .crate_name = "effect_server_web_bridge",
-        .no_default_features = no_default_features,
-        .features = if (cargo_features) |feats| &.{feats} else &.{},
+        .package = "mojo-effect-bundle",
+        .crate_name = "mojo_effect_bundle",
+        .package_dir = "crates/mojo_effect_bundle",
+        .no_default_features = true,
+        .features = &.{"full"},
         .cargo_args = &.{"--offline"},
     });
     const install = b.addInstallFile(backend.archive, "native/libeffect_server_web_bridge.a");
     const step = b.step("effect-web-backend", "Build the host target's Rust effect_server_web_bridge archive");
     step.dependOn(&install.step);
 
-    // Reuse the single canonical 6-crate Rust staticlib bundle installed into `../../dist/lib/{debug,release}/`
-    // by root `build.zig` (incrementally rebuilt only when Rust sources change).
+    // Reuse the single canonical workspace staticlib bundle installed into `../../dist/lib/{debug,release}/`
+    // and host-only comptime plugin installed into `../../dist/lib/` by root `build.zig`.
     const opt_dir = if (optimize == .debug) "debug" else "release";
     const bundle_archive = b.graph.cwdRelativePath(
-        absolutePath(b, b.fmt("../../dist/lib/{s}/libmer_runtime_test_bundle.a", .{opt_dir})),
+        absolutePath(b, b.fmt("../../dist/lib/{s}/libmojo_effect_bundle.a", .{opt_dir})),
+    );
+    const comptime_filename = rust.artifactFilename(b, b.graph.host.result, "mandrill_comptime_v1", .cdylib);
+    const comptime_plugin = b.graph.cwdRelativePath(
+        absolutePath(b, b.fmt("../../dist/lib/{s}", .{comptime_filename})),
     );
 
-    addConsumerChecks(b, optimize, bundle_archive) catch |err| @panic(@errorName(err));
+    addConsumerChecks(b, optimize, bundle_archive, comptime_plugin) catch |err| @panic(@errorName(err));
 }
 
 fn addConsumerChecks(
     b: *std.Build,
     optimize: std.lang.Optimize,
     bundle_archive: std.Build.LazyPath,
+    comptime_plugin: std.Build.LazyPath,
 ) !void {
     const sources = b.step("check-sources", "Compile positive effect_server_web Mojo test sources to cached objects");
     const negatives = b.step("check-negative", "Verify compile-fail negative tests are rejected by Mojo 1.3");
@@ -152,6 +152,7 @@ fn addConsumerChecks(
         b.graph.cwdRelativePath(absolutePath(b, "../../dist/mojo/effect_html.mojoc")),
         b.graph.cwdRelativePath(absolutePath(b, "../../dist/mojo/effect_server_web.mojoc")),
     };
+    const plugin_libs = [_]std.Build.LazyPath{comptime_plugin};
     const os = b.graph.host.result.os.tag;
     const mojo_opt = if (optimize == .debug) "-O0" else "-O3";
 
@@ -168,6 +169,8 @@ fn addConsumerChecks(
             "--emit",
             "object",
         });
+        native_build.mojo.addOptionalBuildFlags(b, native_cmd);
+        native_build.mojo.addInterpreterLibs(native_cmd, &plugin_libs);
         native_cmd.addArgs(&.{ "-I", dist_mojo_dir });
         native_cmd.setCwd(b.path("."));
         for (all_mojocs) |dep| {
@@ -202,6 +205,7 @@ fn addConsumerChecks(
                 &.{},
                 &all_mojocs,
             );
+            native_build.mojo.addInterpreterLibs(neg, &plugin_libs);
             negatives.dependOn(&neg.step);
             continue;
         }
@@ -217,6 +221,8 @@ fn addConsumerChecks(
             "--emit",
             "object",
         });
+        native_build.mojo.addOptionalBuildFlags(b, command);
+        native_build.mojo.addInterpreterLibs(command, &plugin_libs);
         command.addArgs(&.{ "-I", dist_mojo_dir });
         command.setCwd(b.path("."));
         for (all_mojocs) |dep| {
@@ -231,6 +237,7 @@ fn addConsumerChecks(
         if (std.mem.startsWith(u8, path, "tests/unit/test_")) {
             const bin_name = std.fs.path.stem(path);
             const cc = b.addSystemCommand(&.{ b.graph.zig_exe, "cc" });
+            native_build.mojo.addOptionalLinkFlags(b, cc);
             cc.addFileArg(obj);
             cc.addFileArg(bundle_archive);
             native_build.mojo.addMojoRuntimeLinkFlagsEx(b, cc, os, &.{ "Security", "CoreFoundation" });

@@ -1,7 +1,7 @@
 """Derive named records and tagged enums with explicit codecs and caller policy."""
 from std.utils import Variant
 from effect.schema.derive.record import EffectJsonSchema, RecordSchemaBuilder
-from effect.schema.derive.enum import (
+from effect.schema.derive.tagged_enum import (
     EffectJsonSchemaEnum,
     EffectJsonSchemaUnit,
     EnumSchemaBuilder,

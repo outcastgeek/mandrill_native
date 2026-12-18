@@ -1,19 +1,26 @@
-"""Bridge between `@mpkgs/mer` security/config and `mpkgs/effect_server_identity` (`IdentitySecurityPolicy`,
-`project_scope_grant_to_identity`, and `build_protected_route_rules`).
+"""Hardened bridge between `@mpkgs/mer` Pyramid security and `mpkgs/effect_server_identity`
+(`IdentitySecurityPolicy`, `LiveIdentitySecurityPolicy`, `remember`, `forget`,
+`has_permission_effect`, `project_scope_grant_to_identity`, and `build_protected_route_rules`).
 
-Zero wheel reinvention and zero magic cookie names or silent clamps:
-- `IdentitySecurityPolicy[R]` projects `req.identity_grant()` (`ScopeIdentityGrant`) directly into
-  `MerIdentity` (`Everyone`, plus `Authenticated`, `userid`, and `role:<r>` principals when
-  authenticated) and evaluates `permits(...)` through `ACLHelper.permits`.
-- `remember` / `forget` emit RFC 6265 cookies via `MerCookie` strictly using the consumer-supplied
-  cookie name and policy attributes.
-- `build_protected_route_rules[Cfg]` compiles active `ACTION_ROUTE` and `ACTION_VIEW` actions into
-  Phase 0B `ProtectedRouteRule` entries (`METHOD_*`, `MATCH_EXACT` / `MATCH_ROUTE_ID`,
-  `allow_anonymous`, and `AuthRequirement`) ready for `install_identity_hook`.
+ZERO security shortcuts:
+- `IdentitySecurityPolicy[E, R]` & `LiveIdentitySecurityPolicy[E, R]` NEVER emit unsigned
+  plaintext cookies! `remember(env, completed_login^)` consumes a linear `CompletedLogin`
+  and delegates directly to `env.identity().sign_in_cookie(...)` (+ `issue_antiforgery(...)`
+  when `POL_BROWSER_CSRF` is enabled) backed by `identity_rs`'s Data Protection keyring.
+- `forget(env)` delegates directly to `env.identity().logout_cookie(...)` revoking the session.
+- `IdentitySecurityPolicy.permits` evaluates two-mode fail-closed authorization (Pyramid
+  child-to-root `__acl__` lineage when `len(acl_lineage) > 0`, else RBAC/CBAC claims from
+  `user_claims` + `effect_identity_role_claims`).
+- `LiveIdentitySecurityPolicy.permits` and `has_permission_effect` re-evaluate against LIVE
+  Turso DB state via `env.identity().authorize_policy(...)` (detecting concurrent revocations!).
+- `build_protected_route_rules[Cfg]` compiles active `ACTION_ROUTE`, `ACTION_VIEW`,
+  `ACTION_WEBSOCKET_VIEW`, `ACTION_DEFAULT_PERMISSION`, and `ACTION_DEFAULT_CSRF` into
+  `effect_server_identity` `ProtectedRouteRule` entries — single source of truth!
 """
 
+from std.builtin.rebind import rebind, rebind_var
 from std.collections.string import StringSpan
-from effect import HasMemory
+from effect import Effect, EffectConstruction, HasMemory
 from effect.core.capture import UnsafeAuditedCapture, require_owned_capture
 from asgi import (
     ASGI_METHOD_ALL_STANDARD_MASK,
@@ -24,10 +31,16 @@ from asgi import (
     ASGI_METHOD_PATCH,
     ASGI_METHOD_POST,
     ASGI_METHOD_PUT,
-    SameSite,
 )
 from effect_server_identity import (
+    AntiforgeryBundle,
     AuthRequirement,
+    CompletedLogin,
+    CookieSignInResult,
+    HasIdentity,
+    HttpHeader,
+    IdentityAsgiHook,
+    IdentityError,
     MATCH_EXACT,
     MATCH_ROUTE_ID,
     METHOD_ANY,
@@ -38,116 +51,56 @@ from effect_server_identity import (
     METHOD_PATCH,
     METHOD_POST,
     METHOD_PUT,
+    POL_BROWSER_CSRF,
+    POL_COOKIES,
     ProtectedRouteRule,
     ScopeIdentityGrant,
     Uuid16,
 )
+from ..acl import Authenticated, Everyone, MerAclAce
 from ..config import (
     ACTION_DEFAULT_CSRF,
+    ACTION_DEFAULT_PERMISSION,
     ACTION_ROUTE,
+    ACTION_SECURITY_POLICY,
     ACTION_VIEW,
     ACTION_WEBSOCKET_VIEW,
     ACT_FLAG_EXEMPT_CSRF,
     ACT_FLAG_REQUIRE_CSRF,
+    HasMerRequest,
     MerActionSpec,
     MerConfigSpec,
     NO_PERMISSION_REQUIRED,
+    env_effect_construction,
+    env_fail,
+    env_succeed,
     join_route_prefix_pattern,
     resolve_conflicts,
     route_capture_count,
     static_str_eq,
 )
-from ..http import MerCookie, MerRequest, MerResponse, SAMESITE_LAX
-from ..traversal import Authenticated, MerAclAce
-from .acl import ACLHelper
-from .policy import (
+from ..http import MerError, MerRequest
+from ..http.response import _mer_on_memory
+from ..identity_types import (
     MerIdentity,
     MerPermissionResult,
-    MerSecurityPolicy,
     ROLE_PRINCIPAL_PREFIX,
+    format_uuid16_rfc4122,
+    mer_acl_permits,
+    mer_evaluate_identity_permission,
+    project_scope_grant_to_identity,
 )
-
-
-comptime _ASCII_COMMA = UInt8(44)
-comptime _HEX_DIGITS: StaticString = StaticString("0123456789abcdef")
+from .policy import MerAuthHeaders, MerSecurityPolicy
 
 
 # ---------------------------------------------------------------------------
-# 1. Pure Helpers: RFC 4122 UUID Formatting, CSV Role Splitting, Method Mask Translation
+# 1. Method Mask Translation & Internal Identity Effect Helpers
 # ---------------------------------------------------------------------------
-
-
-def _utf8_from_bytes(raw: List[UInt8]) -> String:
-    return String(StringSpan(unsafe_from_utf8=Span(raw)))
-
-
-def format_uuid16_rfc4122(uid: Uuid16) -> String:
-    """Format a 16-byte `Uuid16` as canonical lowercase RFC 4122 `8-4-4-4-12` text.
-    """
-    var hex_bytes = _HEX_DIGITS.as_bytes()
-    var out = List[UInt8](capacity=36)
-    for i in range(16):
-        if i == 4 or i == 6 or i == 8 or i == 10:
-            out.append(UInt8(ord("-")))
-        var b = uid.bytes[i]
-        out.append(hex_bytes[Int((b >> UInt8(4)) & UInt8(0x0F))])
-        out.append(hex_bytes[Int(b & UInt8(0x0F))])
-    return _utf8_from_bytes(out)
-
-
-def _split_csv_tokens(csv: String) -> List[String]:
-    """Split a comma-separated claim string into trimmed non-empty UTF-8 tokens.
-    """
-    var out = List[String]()
-    var raw = csv.as_bytes()
-    var n = len(raw)
-    if n == 0:
-        return out^
-    var start = 0
-    for i in range(n + 1):
-        var at_end = i == n
-        var is_sep = False
-        if not at_end:
-            is_sep = raw[i] == _ASCII_COMMA
-        if at_end or is_sep:
-            var s = start
-            var e = i
-            while s < e and (raw[s] == UInt8(32) or raw[s] == UInt8(9)):
-                s += 1
-            while e > s and (raw[e - 1] == UInt8(32) or raw[e - 1] == UInt8(9)):
-                e -= 1
-            if e > s:
-                out.append(String(StringSpan(unsafe_from_utf8=raw[s:e])))
-            start = i + 1
-    return out^
-
-
-def _upsert_response_cookie(mut resp: MerResponse, cookie: MerCookie):
-    """Upsert `cookie` onto `resp.cookies` matching `(name, path, domain)`."""
-    for i in range(len(resp.cookies)):
-        if (
-            resp.cookies[i].name() == cookie.name()
-            and resp.cookies[i].path() == cookie.path()
-            and resp.cookies[i].domain() == cookie.domain()
-        ):
-            resp.cookies[i] = cookie.copy()
-            return
-    resp.cookies.append(cookie.copy())
-
-
-def _opt_i64_copy(src: Optional[Int64]) -> Optional[Int64]:
-    var out: Optional[Int64] = None
-    if case .some(val) = src:
-        out = val
-    return out^
 
 
 def asgi_method_mask_to_identity_mask(asgi_mask: UInt32) -> UInt16:
-    """Translate a Phase 0A `ASGI_METHOD_*` (`UInt32`) bitmask into a Phase 0B
+    """Translate a Phase 0A `ASGI_METHOD_*` (`UInt32`) bitmask into an
     `effect_server_identity` `METHOD_*` (`UInt16`) bitmask.
-
-    Translates every bit explicitly (`ASGI_METHOD_DELETE` vs `METHOD_DELETE` and
-    `ASGI_METHOD_PATCH` vs `METHOD_PATCH` occupy distinct bit positions in the two ABIs).
     """
     if asgi_mask == UInt32(0) or (
         (asgi_mask & ASGI_METHOD_ALL_STANDARD_MASK)
@@ -172,158 +125,210 @@ def asgi_method_mask_to_identity_mask(asgi_mask: UInt32) -> UInt16:
     return out
 
 
-def project_scope_grant_to_identity(grant: ScopeIdentityGrant) -> MerIdentity:
-    """Project an unforgeable `effect_server_identity.ScopeIdentityGrant` into `MerIdentity`.
-
-    Returns `MerIdentity.anonymous()` when `grant.authenticated` is `False`; otherwise
-    builds an authenticated identity containing `Everyone`, `Authenticated`, `userid`
-    (`grant.username` or RFC 4122 `grant.user_id`), and `role:<r>` for every role in
-    `grant.roles_csv`.
-    """
-    if not grant.authenticated:
-        return MerIdentity.anonymous()
-
-    var userid = grant.username.copy()
-    if userid.byte_length() == 0 and not grant.user_id.is_nil():
-        userid = format_uuid16_rfc4122(grant.user_id)
-
-    var roles = _split_csv_tokens(grant.roles_csv)
-    return MerIdentity.authenticated_user(userid, roles=roles^)
+def _map_identity_error[
+    E: Movable & Deinitable
+](cap: NoneType, var err: IdentityError) -> MerError[E]:
+    _ = cap
+    return MerError[E].from_identity(err)
 
 
-# ---------------------------------------------------------------------------
-# 2. `IdentitySecurityPolicy[R]` (Over `mpkgs/effect_server_identity`)
-# ---------------------------------------------------------------------------
+def _identity_construction[
+    R: HasMemory & Deinitable
+](env: R) raises -> EffectConstruction[IdentityError, R]:
+    return EffectConstruction[IdentityError, R](
+        env.memory().try_clone(), IdentityError.from_memory
+    )
 
 
-struct IdentitySecurityPolicy[R: HasMemory & Deinitable](
-    Copyable, Defaultable, MerSecurityPolicy, Movable, UnsafeAuditedCapture
-):
-    """Pyramid 2.0 `MerSecurityPolicy` backed by `mpkgs/effect_server_identity` grants
-    and `ACLHelper` lineage authorization.
-
-    `cookie_name` is consumer-supplied (default empty = no cookie emitted by `remember`/`forget`;
-    never fabricates a hidden magic cookie name).
-    """
-
-    comptime Env = Self.R
-
-    var cookie_name: String
-    var cookie_path: String
-    var cookie_domain: String
-    var cookie_secure: Bool
-    var cookie_http_only: Bool
-    var cookie_same_site: SameSite
-    var cookie_max_age_secs: Optional[Int64]
-
-    @staticmethod
-    @inline(.always)
-    def audit_capture():
-        require_owned_capture[Self.R]()
-        SameSite.audit_capture()
-
-    def __init__(out self):
-        self.cookie_name = String("")
-        self.cookie_path = String("/")
-        self.cookie_domain = String("")
-        self.cookie_secure = True
-        self.cookie_http_only = True
-        self.cookie_same_site = SAMESITE_LAX
-        self.cookie_max_age_secs = None
-
-    def __init__(
-        out self,
-        cookie_name: String,
-        cookie_path: String = String("/"),
-        cookie_domain: String = String(""),
-        cookie_secure: Bool = True,
-        cookie_http_only: Bool = True,
-        cookie_same_site: SameSite = SAMESITE_LAX,
-        cookie_max_age_secs: Optional[Int64] = None,
+def _extract_cookie_nv_pair(set_cookie_hdr: String) -> String:
+    """Extract the leading `name=value` pair before `;` from a `Set-Cookie` header."""
+    var raw = set_cookie_hdr.as_bytes()
+    var end = len(raw)
+    for i in range(len(raw)):
+        if raw[i] == UInt8(ord(";")):
+            end = i
+            break
+    var start = 0
+    while start < end and (raw[start] == UInt8(32) or raw[start] == UInt8(9)):
+        start += 1
+    while end > start and (
+        raw[end - 1] == UInt8(32) or raw[end - 1] == UInt8(9)
     ):
-        self.cookie_name = cookie_name.copy()
-        self.cookie_path = cookie_path.copy()
-        self.cookie_domain = cookie_domain.copy()
-        self.cookie_secure = cookie_secure
-        self.cookie_http_only = cookie_http_only
-        self.cookie_same_site = cookie_same_site
-        self.cookie_max_age_secs = _opt_i64_copy(cookie_max_age_secs)
+        end -= 1
+    return String(StringSpan(unsafe_from_utf8=raw[start:end]))
 
-    def __init__(out self, *, copy: Self):
-        self.cookie_name = copy.cookie_name.copy()
-        self.cookie_path = copy.cookie_path.copy()
-        self.cookie_domain = copy.cookie_domain.copy()
-        self.cookie_secure = copy.cookie_secure
-        self.cookie_http_only = copy.cookie_http_only
-        self.cookie_same_site = copy.cookie_same_site
-        self.cookie_max_age_secs = _opt_i64_copy(copy.cookie_max_age_secs)
 
-    def identity(self, req: MerRequest[Self.Env]) -> MerIdentity:
-        """Project `req.identity_grant()` into `MerIdentity` (`Everyone`, plus `Authenticated`,
-        `userid`, and `role:<r>` when authenticated).
-        """
-        var grant_opt = req.identity_grant()
-        if case .some(ref grant) = grant_opt:
-            return project_scope_grant_to_identity(grant)
-        return MerIdentity.anonymous()
+def _request_cookie_headers(req: MerRequest) -> List[HttpHeader]:
+    var headers = List[HttpHeader]()
+    if case .some(ref cookie_val) = req.header("cookie"):
+        if cookie_val.byte_length() > 0:
+            headers.append(HttpHeader(String("cookie"), cookie_val.copy()))
+    return headers^
 
-    def authenticated_userid(
-        self, req: MerRequest[Self.Env]
-    ) -> Optional[String]:
-        """Return the authenticated user ID projected from `req.identity_grant()`, or `None`.
-        """
-        var ident = self.identity(req)
-        if not ident.authenticated:
-            return None
-        if case .some(ref uid) = ident.userid:
-            return uid.copy()
-        return None
 
-    def permits(
-        self,
-        req: MerRequest[Self.Env],
-        acl_lineage: List[List[MerAclAce]],
-        permission: String,
-    ) -> MerPermissionResult:
-        """Evaluate `ACLHelper.permits` over effective principals projected from `req.identity_grant()`.
-        """
-        var ident = self.identity(req)
-        return ACLHelper.permits(acl_lineage, ident.principals, permission)
+def _sign_in_result_to_headers(
+    cap: NoneType, var res: CookieSignInResult
+) -> MerAuthHeaders:
+    _ = cap
+    var headers = MerAuthHeaders()
+    headers.add_set_cookie(res.set_cookie_header.copy_to_string())
+    _ = res^
+    return headers^
 
-    def remember(self, mut resp: MerResponse, userid: String):
-        """Attach a `Set-Cookie` directive via `MerCookie` when `cookie_name` is configured.
-        """
-        if self.cookie_name.byte_length() == 0:
-            return
-        var cookie = MerCookie(
-            self.cookie_name,
-            userid,
-            path=self.cookie_path,
-            domain=self.cookie_domain,
-            secure=self.cookie_secure,
-            http_only=self.cookie_http_only,
-            same_site=self.cookie_same_site,
+
+def _combine_auth_and_csrf_headers(
+    auth_set_cookie: String, var bundle: AntiforgeryBundle
+) -> MerAuthHeaders:
+    var headers = MerAuthHeaders()
+    headers.add_set_cookie(auth_set_cookie)
+    headers.add_set_cookie(bundle.set_cookie_header.copy_to_string())
+    var tok = bundle.token.copy_to_string()
+    if tok.byte_length() > 0:
+        headers.csrf_token = tok^
+    _ = bundle^
+    return headers^
+
+
+def _after_cookie_sign_in_issue_csrf[
+    R: HasMerRequest & HasIdentity & Deinitable
+](
+    var cap: NoneType, var res: CookieSignInResult, mut env: R
+) -> Effect[MerAuthHeaders, IdentityError, R]:
+    _ = cap
+    var auth_set_cookie = res.set_cookie_header.copy_to_string()
+    _ = res^
+    comptime if (R.IdentityPolicies & POL_BROWSER_CSRF) != UInt32(0):
+        var id_c: EffectConstruction[IdentityError, R]
+        try:
+            id_c = EffectConstruction[IdentityError, R](
+                env.memory().try_clone(), IdentityError.from_memory
+            )
+        except mem_err:
+            return Effect[MerAuthHeaders, IdentityError, R].refused(
+                mem_err^, IdentityError.from_memory
+            )
+        var req_headers = List[HttpHeader]()
+        var cookie_pair = _extract_cookie_nv_pair(auth_set_cookie)
+        if env.has_request_state():
+            if case .some(ref existing) = env.mer_request().header("cookie"):
+                if existing.byte_length() > 0:
+                    var combined = existing + String("; ") + cookie_pair
+                    cookie_pair = combined^
+        if cookie_pair.byte_length() > 0:
+            req_headers.append(HttpHeader(String("cookie"), cookie_pair^))
+        var csrf_eff = env.identity().issue_antiforgery(id_c, req_headers^)
+        return csrf_eff^.map_with_storage[
+            String, MerAuthHeaders, _combine_auth_and_csrf_headers
+        ](id_c, auth_set_cookie^)
+    else:
+        var out = MerAuthHeaders()
+        out.add_set_cookie(auth_set_cookie)
+        return Effect[MerAuthHeaders, IdentityError, R].succeed_once[
+            IdentityError.from_memory
+        ](out^, env.memory())
+
+
+def _logout_cookie_to_headers(
+    cap: NoneType, var set_cookie: String
+) -> MerAuthHeaders:
+    _ = cap
+    var headers = MerAuthHeaders()
+    headers.add_set_cookie(set_cookie)
+    return headers^
+
+
+def _identity_remember_effect[
+    E: Movable & Deinitable,
+    R: HasMerRequest & HasIdentity & Deinitable,
+](
+    mut env: R, var credential: CompletedLogin
+) -> Effect[MerAuthHeaders, MerError[E], R]:
+    comptime if (R.IdentityPolicies & POL_COOKIES) == UInt32(0):
+        credential^.discard()
+        return env_fail[MerAuthHeaders, E, R](
+            env,
+            MerError[E].config(
+                String(
+                    "IdentitySecurityPolicy.remember requires POL_COOKIES on"
+                    " IdentityHandle"
+                )
+            ),
         )
-        if case .some(max_age) = self.cookie_max_age_secs:
-            cookie = cookie.with_max_age(max_age)
-        _upsert_response_cookie(resp, cookie)
+    else:
+        var mer_c: EffectConstruction[MerError[E], R]
+        var id_c: EffectConstruction[IdentityError, R]
+        try:
+            mer_c = env_effect_construction[E, R](env)
+            id_c = EffectConstruction[IdentityError, R](
+                env.memory().try_clone(), IdentityError.from_memory
+            )
+        except mem_err:
+            credential^.discard()
+            return Effect[MerAuthHeaders, MerError[E], R].refused(
+                mem_err^, _mer_on_memory[E]
+            )
+        var sign_eff = env.identity().sign_in_cookie(id_c, credential^)
+        comptime if (R.IdentityPolicies & POL_BROWSER_CSRF) != UInt32(0):
+            var with_csrf = sign_eff^.flat_map_once_with_storage[
+                NoneType, MerAuthHeaders, _after_cookie_sign_in_issue_csrf[R]
+            ](id_c, NoneType())
+            return with_csrf^.map_error_with_storage[
+                NoneType, MerError[E], _map_identity_error[E]
+            ](mer_c, NoneType())
+        else:
+            var hdr_eff = sign_eff^.map_with_storage[
+                NoneType, MerAuthHeaders, _sign_in_result_to_headers
+            ](id_c, NoneType())
+            return hdr_eff^.map_error_with_storage[
+                NoneType, MerError[E], _map_identity_error[E]
+            ](mer_c, NoneType())
 
-    def forget(self, mut resp: MerResponse):
-        """Attach an RFC-compliant cookie deletion directive via `MerCookie.deletion`.
-        """
-        if self.cookie_name.byte_length() == 0:
-            return
-        var del_cookie = MerCookie.deletion(
-            self.cookie_name,
-            path=self.cookie_path,
-            domain=self.cookie_domain,
+
+def _identity_forget_effect[
+    E: Movable & Deinitable,
+    R: HasMerRequest & HasIdentity & Deinitable,
+](mut env: R) -> Effect[MerAuthHeaders, MerError[E], R]:
+    comptime if (R.IdentityPolicies & POL_COOKIES) == UInt32(0):
+        return env_fail[MerAuthHeaders, E, R](
+            env,
+            MerError[E].config(
+                String(
+                    "IdentitySecurityPolicy.forget requires POL_COOKIES on"
+                    " IdentityHandle"
+                )
+            ),
         )
-        _upsert_response_cookie(resp, del_cookie)
-
-
-# ---------------------------------------------------------------------------
-# 3. Compile-Time `MerConfigSpec` -> Phase 0B `ProtectedRouteRule` Builder
-# ---------------------------------------------------------------------------
+    else:
+        if not env.has_request_state():
+            return env_succeed[MerAuthHeaders, E, R](env, MerAuthHeaders())
+        var grant_opt = env.mer_request().identity_grant()
+        if not grant_opt:
+            return env_succeed[MerAuthHeaders, E, R](env, MerAuthHeaders())
+        var grant = grant_opt.take()
+        if not grant.authenticated:
+            return env_succeed[MerAuthHeaders, E, R](env, MerAuthHeaders())
+        var mer_c: EffectConstruction[MerError[E], R]
+        var id_c: EffectConstruction[IdentityError, R]
+        try:
+            mer_c = env_effect_construction[E, R](env)
+            id_c = EffectConstruction[IdentityError, R](
+                env.memory().try_clone(), IdentityError.from_memory
+            )
+        except mem_err:
+            return Effect[MerAuthHeaders, MerError[E], R].refused(
+                mem_err^, _mer_on_memory[E]
+            )
+        var actor = grant.borrow_self_grant(env.identity().raw_handle())
+        var req_headers = _request_cookie_headers(env.mer_request())
+        var logout_eff = env.identity().logout_cookie(
+            id_c, actor, req_headers^
+        )
+        var hdr_eff = logout_eff^.map_with_storage[
+            NoneType, MerAuthHeaders, _logout_cookie_to_headers
+        ](id_c, NoneType())
+        return hdr_eff^.map_error_with_storage[
+            NoneType, MerError[E], _map_identity_error[E]
+        ](mer_c, NoneType())
 
 
 def _starts_with_static(value: String, prefix: StaticString) -> Bool:
@@ -338,30 +343,347 @@ def _starts_with_static(value: String, prefix: StaticString) -> Bool:
     return True
 
 
-def _permission_requirements(permission: StaticString) -> List[AuthRequirement]:
-    """Translate a non-empty Pyramid view `permission` into conjunctive Phase 0B `AuthRequirement`s.
-    """
+def _permission_str_requirements(permission: String) -> List[AuthRequirement]:
     var reqs = List[AuthRequirement]()
     reqs.append(AuthRequirement.authenticated())
-
-    if static_str_eq(permission, Authenticated) or static_str_eq(
-        permission, StaticString("authenticated")
+    if permission == String(Authenticated) or permission == String(
+        "authenticated"
     ):
         return reqs^
-
-    var perm_str = String(permission)
     var prefix_len = len(ROLE_PRINCIPAL_PREFIX.as_bytes())
-    if _starts_with_static(perm_str, ROLE_PRINCIPAL_PREFIX):
-        var pb = perm_str.as_bytes()
+    if _starts_with_static(permission, ROLE_PRINCIPAL_PREFIX):
+        var pb = permission.as_bytes()
         if len(pb) > prefix_len:
             var role_name = String(
                 StringSpan(unsafe_from_utf8=pb[prefix_len : len(pb)])
             )
             reqs.append(AuthRequirement.role(role_name^))
             return reqs^
-
-    reqs.append(AuthRequirement.permission(perm_str^))
+    reqs.append(AuthRequirement.permission(permission.copy()))
     return reqs^
+
+
+def _bool_to_permission_result(
+    permission: String, var allowed: Bool
+) -> MerPermissionResult:
+    if allowed:
+        return MerPermissionResult.Allowed(
+            String("LiveIdentityPolicy: permitted '") + permission + String("'")
+        )
+    return MerPermissionResult.Denied(
+        String("LiveIdentityPolicy: denied '") + permission + String("'")
+    )
+
+
+def has_permission_effect[
+    E: Movable & Deinitable,
+    R: HasMerRequest & HasIdentity & Deinitable,
+](
+    mut env: R, permission: String
+) -> Effect[MerPermissionResult, MerError[E], R]:
+    """High-assurance live-DB Pyramid permission check via `env.identity().authorize_policy(...)`.
+
+    Comptime-gated on `R: HasIdentity`: fails compilation on any `MerEnv` without `mer_identity()`
+    / `mer_identity_sql()` (Negative Proof #62). Re-loads user, `user_roles`, `user_claims`,
+    and `effect_identity_role_claims` from Turso to catch concurrent revocations immediately.
+    """
+    if permission == String(NO_PERMISSION_REQUIRED):
+        return env_succeed[MerPermissionResult, E, R](
+            env, MerPermissionResult.Allowed(String("NO_PERMISSION_REQUIRED"))
+        )
+    if permission == String(Everyone):
+        return env_succeed[MerPermissionResult, E, R](
+            env, MerPermissionResult.Allowed(String("Principal system.Everyone"))
+        )
+    if not env.has_request_state():
+        return env_succeed[MerPermissionResult, E, R](
+            env,
+            MerPermissionResult.Denied(
+                String("Denied: no active request for permission '")
+                + permission
+                + String("'")
+            ),
+        )
+    var grant_opt = env.mer_request().identity_grant()
+    if not grant_opt:
+        return env_succeed[MerPermissionResult, E, R](
+            env,
+            MerPermissionResult.Denied(
+                String("Denied: unauthenticated request for permission '")
+                + permission
+                + String("'")
+            ),
+        )
+    var grant = grant_opt.take()
+    if not grant.authenticated:
+        return env_succeed[MerPermissionResult, E, R](
+            env,
+            MerPermissionResult.Denied(
+                String("Denied: unauthenticated request for permission '")
+                + permission
+                + String("'")
+            ),
+        )
+    var mer_c: EffectConstruction[MerError[E], R]
+    var id_c: EffectConstruction[IdentityError, R]
+    try:
+        mer_c = env_effect_construction[E, R](env)
+        id_c = EffectConstruction[IdentityError, R](
+            env.memory().try_clone(), IdentityError.from_memory
+        )
+    except mem_err:
+        return Effect[MerPermissionResult, MerError[E], R].refused(
+            mem_err^, _mer_on_memory[E]
+        )
+    var actor = grant.borrow_self_grant(env.identity().raw_handle())
+    var reqs = _permission_str_requirements(permission)
+    var auth_eff = env.identity().authorize_policy(id_c, actor, reqs^)
+    var perm_eff = auth_eff^.map_with_storage[
+        String, MerPermissionResult, _bool_to_permission_result
+    ](id_c, permission.copy())
+    return perm_eff^.map_error_with_storage[
+        NoneType, MerError[E], _map_identity_error[E]
+    ](mer_c, NoneType())
+
+
+# ---------------------------------------------------------------------------
+# 2. Hardened `IdentitySecurityPolicy[E, R]` & `LiveIdentitySecurityPolicy[E, R]`
+# ---------------------------------------------------------------------------
+
+
+struct IdentitySecurityPolicy[
+    E: Movable & Deinitable,
+    R: HasMerRequest & HasIdentity & Deinitable,
+](
+    Copyable,
+    Defaultable,
+    ImplicitlyCopyable,
+    MerSecurityPolicy,
+    Movable,
+    UnsafeAuditedCapture,
+):
+    """Canonical effectful Pyramid 2.0 `MerSecurityPolicy` standing directly on
+    `mpkgs/effect_server_identity` + `identity_rs`:
+    - `identity` / `authenticated_userid`: projects `EXT_IDENTITY_GRANT` (user + role claims).
+    - `permits`: two-mode fail-closed (Pyramid ACL lineage if `len(acl_lineage) > 0`, else
+      RBAC/CBAC role + permission claims projected from `effect_identity_role_claims`).
+    - `remember`: consumes linear `CompletedLogin`, calls `sign_in_cookie` (+ `issue_antiforgery`).
+    - `forget`: calls `logout_cookie` revoking the session cookie cleanly.
+    """
+
+    comptime Err = Self.E
+    comptime Env = Self.R
+    comptime RememberCredential = CompletedLogin
+
+    @staticmethod
+    @inline(.always)
+    def audit_capture():
+        require_owned_capture[Self.R]()
+
+    def __init__(out self):
+        pass
+
+    @staticmethod
+    def identity(req: MerRequest) -> MerIdentity:
+        return req.identity()
+
+    @staticmethod
+    def authenticated_userid(req: MerRequest) -> Optional[String]:
+        return req.authenticated_userid()
+
+    @staticmethod
+    def permits(
+        mut env: Self.Env,
+        acl_lineage: List[List[MerAclAce]],
+        permission: String,
+    ) -> Effect[MerPermissionResult, MerError[Self.Err], Self.Env]:
+        var ident = env.mer_request().identity() if env.has_request_state() else MerIdentity.anonymous()
+        return env_succeed[MerPermissionResult, Self.Err, Self.Env](
+            env, mer_evaluate_identity_permission(ident, acl_lineage, permission)
+        )
+
+    @staticmethod
+    def remember(
+        mut env: Self.Env,
+        var credential: CompletedLogin,
+    ) -> Effect[MerAuthHeaders, MerError[Self.Err], Self.Env]:
+        return _identity_remember_effect[Self.Err, Self.Env](env, credential^)
+
+    @staticmethod
+    def forget(
+        mut env: Self.Env,
+    ) -> Effect[MerAuthHeaders, MerError[Self.Err], Self.Env]:
+        return _identity_forget_effect[Self.Err, Self.Env](env)
+
+
+struct LiveIdentitySecurityPolicy[
+    E: Movable & Deinitable,
+    R: HasMerRequest & HasIdentity & Deinitable,
+](
+    Copyable,
+    Defaultable,
+    ImplicitlyCopyable,
+    MerSecurityPolicy,
+    Movable,
+    UnsafeAuditedCapture,
+):
+    """High-assurance Pyramid 2.0 `MerSecurityPolicy` whose `permits(...)` re-evaluates
+    non-ACL permissions against live Turso DB state via `env.identity().authorize_policy(...)`
+    (catching concurrent role/claim revocations and TOCTOU changes on every request).
+    """
+
+    comptime Err = Self.E
+    comptime Env = Self.R
+    comptime RememberCredential = CompletedLogin
+
+    @staticmethod
+    @inline(.always)
+    def audit_capture():
+        require_owned_capture[Self.R]()
+
+    def __init__(out self):
+        pass
+
+    @staticmethod
+    def identity(req: MerRequest) -> MerIdentity:
+        return req.identity()
+
+    @staticmethod
+    def authenticated_userid(req: MerRequest) -> Optional[String]:
+        return req.authenticated_userid()
+
+    @staticmethod
+    def permits(
+        mut env: Self.Env,
+        acl_lineage: List[List[MerAclAce]],
+        permission: String,
+    ) -> Effect[MerPermissionResult, MerError[Self.Err], Self.Env]:
+        if permission == String(NO_PERMISSION_REQUIRED):
+            return env_succeed[MerPermissionResult, Self.Err, Self.Env](
+                env, MerPermissionResult.Allowed(String("NO_PERMISSION_REQUIRED"))
+            )
+        if len(acl_lineage) > 0:
+            var ident = env.mer_request().identity() if env.has_request_state() else MerIdentity.anonymous()
+            return env_succeed[MerPermissionResult, Self.Err, Self.Env](
+                env, mer_acl_permits(acl_lineage, ident.principals, permission)
+            )
+        return has_permission_effect[Self.Err, Self.Env](env, permission)
+
+    @staticmethod
+    def remember(
+        mut env: Self.Env,
+        var credential: CompletedLogin,
+    ) -> Effect[MerAuthHeaders, MerError[Self.Err], Self.Env]:
+        return _identity_remember_effect[Self.Err, Self.Env](env, credential^)
+
+    @staticmethod
+    def forget(
+        mut env: Self.Env,
+    ) -> Effect[MerAuthHeaders, MerError[Self.Err], Self.Env]:
+        return _identity_forget_effect[Self.Err, Self.Env](env)
+
+
+# ---------------------------------------------------------------------------
+# 3. Top-Level Pyramid `remember` & `forget` Policy Dispatchers
+# ---------------------------------------------------------------------------
+
+
+def _active_security_policy_index[Cfg: MerConfigSpec]() -> Int:
+    comptime flat = TypeList[
+        Trait=MerActionSpec, Cfg.ActionsType.flat_types()
+    ]()
+    comptime resolved = resolve_conflicts[Cfg.ActionsType]()
+    comptime for i in range(len(flat)):
+        comptime if flat[i].Kind == ACTION_SECURITY_POLICY:
+            comptime if resolved.is_active(i):
+                return i
+    return -1
+
+
+def remember[
+    Cfg: MerConfigSpec,
+    E: Movable & Deinitable,
+    R: HasMerRequest & Deinitable,
+    Cred: Movable,
+](
+    mut env: R, var credential: Cred
+) -> Effect[MerAuthHeaders, MerError[E], R]:
+    """Pyramid top-level `remember(request, credential)` dispatching to `Cfg`'s configured
+    `MerSecurityPolicy.remember` with compile-time credential type checking (Negative Proof #72).
+    """
+    comptime pol_idx = _active_security_policy_index[Cfg]()
+    comptime assert pol_idx >= 0, (
+        "SecurityPolicyError: remember() requires set_security_policy[...] on"
+        " Configurator"
+    )
+    comptime flat = TypeList[
+        Trait=MerActionSpec, Cfg.ActionsType.flat_types()
+    ]()
+    comptime PolTarget = flat[pol_idx].TargetType
+    comptime assert conforms_to(PolTarget, MerSecurityPolicy), (
+        "SecurityPolicyError: configured security policy must conform to"
+        " MerSecurityPolicy"
+    )
+    comptime assert PolTarget.Env == R, (
+        "SecurityPolicyError: remember() Env does not match configured"
+        " MerSecurityPolicy.Env"
+    )
+    comptime assert PolTarget.Err == E, (
+        "SecurityPolicyError: remember() Err does not match configured"
+        " MerSecurityPolicy.Err"
+    )
+    comptime assert PolTarget.RememberCredential == Cred, (
+        "SecurityPolicyError: remember() credential type must match"
+        " MerSecurityPolicy.RememberCredential (e.g. linear CompletedLogin,"
+        " never raw String)"
+    )
+    var eff = PolTarget.remember(
+        rebind[PolTarget.Env](env),
+        rebind_var[PolTarget.RememberCredential](credential^),
+    )
+    return rebind_var[Effect[MerAuthHeaders, MerError[E], R]](eff^)
+
+
+def forget[
+    Cfg: MerConfigSpec,
+    E: Movable & Deinitable,
+    R: HasMerRequest & Deinitable,
+](mut env: R) -> Effect[MerAuthHeaders, MerError[E], R]:
+    """Pyramid top-level `forget(request)` dispatching to `Cfg`'s configured
+    `MerSecurityPolicy.forget`.
+    """
+    comptime pol_idx = _active_security_policy_index[Cfg]()
+    comptime assert pol_idx >= 0, (
+        "SecurityPolicyError: forget() requires set_security_policy[...] on"
+        " Configurator"
+    )
+    comptime flat = TypeList[
+        Trait=MerActionSpec, Cfg.ActionsType.flat_types()
+    ]()
+    comptime PolTarget = flat[pol_idx].TargetType
+    comptime assert conforms_to(PolTarget, MerSecurityPolicy), (
+        "SecurityPolicyError: configured security policy must conform to"
+        " MerSecurityPolicy"
+    )
+    comptime assert PolTarget.Env == R, (
+        "SecurityPolicyError: forget() Env does not match configured"
+        " MerSecurityPolicy.Env"
+    )
+    comptime assert PolTarget.Err == E, (
+        "SecurityPolicyError: forget() Err does not match configured"
+        " MerSecurityPolicy.Err"
+    )
+    var eff = PolTarget.forget(rebind[PolTarget.Env](env))
+    return rebind_var[Effect[MerAuthHeaders, MerError[E], R]](eff^)
+
+
+# ---------------------------------------------------------------------------
+# 4. Compile-Time `MerConfigSpec` -> `ProtectedRouteRule` Builder
+# ---------------------------------------------------------------------------
+
+
+def _permission_requirements(permission: StaticString) -> List[AuthRequirement]:
+    return _permission_str_requirements(String(permission))
 
 
 def _make_rule(
@@ -408,16 +730,9 @@ def _make_rule(
 def build_protected_route_rules[
     Cfg: MerConfigSpec
 ](default_allow_anonymous: Bool = True) -> List[ProtectedRouteRule]:
-    """Inspect active `ACTION_ROUTE` and `ACTION_VIEW`/`ACTION_WEBSOCKET_VIEW` actions in `Cfg`
-    to synthesize Phase 0B `ProtectedRouteRule` entries ready for `install_identity_hook`.
-
-    - Static literal routes (zero captures, leading `/`) emit `MATCH_EXACT` rules.
-    - Parameterized / wildcard routes emit `MATCH_ROUTE_ID` rules matching `MerUrlDispatcher`'s
-      sequential `0..N-1` active route IDs.
-    - Method masks translate explicitly from `ASGI_METHOD_*` to `effect_server_identity`'s `METHOD_*`.
-    - Views declaring `NO_PERMISSION_REQUIRED` emit explicit `allow_anonymous=True` rules.
-    - Views declaring a permission emit `allow_anonymous=False` rules with conjunctive
-      `AuthRequirement`s (`authenticated`, `role` for `role:<name>`, or `permission`).
+    """Compile active `ACTION_ROUTE`, `ACTION_VIEW`, `ACTION_WEBSOCKET_VIEW`,
+    `ACTION_DEFAULT_PERMISSION`, and `ACTION_DEFAULT_CSRF` actions in `Cfg` into
+    `effect_server_identity` `ProtectedRouteRule` entries (single source of truth!).
     """
     comptime flat = TypeList[
         Trait=MerActionSpec, Cfg.ActionsType.flat_types()
@@ -425,12 +740,21 @@ def build_protected_route_rules[
     comptime resolved = resolve_conflicts[Cfg.ActionsType]()
 
     var default_csrf = False
+    var default_perm_str = String("")
     comptime for k in range(len(flat)):
         comptime if flat[k].Kind == ACTION_DEFAULT_CSRF:
             comptime if resolved.is_active(k):
                 default_csrf = (
                     flat[k].Flags & ACT_FLAG_REQUIRE_CSRF
                 ) != UInt32(0)
+        elif flat[k].Kind == ACTION_DEFAULT_PERMISSION:
+            comptime if resolved.is_active(k):
+                default_perm_str = String(flat[k].Permission)
+
+    var has_default_perm = (
+        default_perm_str.byte_length() > 0
+        and default_perm_str != String(NO_PERMISSION_REQUIRED)
+    )
 
     var rules = List[ProtectedRouteRule]()
     var next_route_id = 0
@@ -523,7 +847,22 @@ def build_protected_route_rules[
                                     )
                                 )
                             else:
-                                if default_allow_anonymous:
+                                if has_default_perm:
+                                    var reqs = _permission_str_requirements(
+                                        default_perm_str
+                                    )
+                                    rules.append(
+                                        _make_rule(
+                                            use_exact,
+                                            full_pattern,
+                                            rid,
+                                            id_method_mask,
+                                            False,
+                                            req_csrf,
+                                            reqs^,
+                                        )
+                                    )
+                                elif default_allow_anonymous:
                                     rules.append(
                                         _make_rule(
                                             use_exact,
@@ -554,7 +893,22 @@ def build_protected_route_rules[
                     var id_method_mask = asgi_method_mask_to_identity_mask(
                         route_asgi_mask
                     )
-                    if default_allow_anonymous:
+                    if has_default_perm:
+                        var reqs = _permission_str_requirements(
+                            default_perm_str
+                        )
+                        rules.append(
+                            _make_rule(
+                                use_exact,
+                                full_pattern,
+                                rid,
+                                id_method_mask,
+                                False,
+                                default_csrf,
+                                reqs^,
+                            )
+                        )
+                    elif default_allow_anonymous:
                         rules.append(
                             _make_rule(
                                 use_exact,
@@ -582,3 +936,58 @@ def build_protected_route_rules[
                         )
 
     return rules^
+
+
+def build_identity_asgi_hook[
+    Cfg: MerConfigSpec
+](
+    enable_cookie_auth: Bool = True,
+    enable_bearer_auth: Bool = True,
+    edge_authz: Bool = False,
+    default_allow_anonymous: Bool = True,
+) -> IdentityAsgiHook:
+    """Auto-compile Layer-1 `IdentityAsgiHook` directly from `Cfg` (single source of truth).
+
+    - When `edge_authz == False` (Pyramid-faithful default): installs cookie/bearer projection
+      and `ProtectedRequestGrant` antiforgery verification for every route requiring CSRF, while
+      allowing anonymous requests through to Pyramid's `SECURED` deriver + `forbidden_view` so
+      custom 403 views render with live CSP nonces and identity state.
+    - When `edge_authz == True`: compiles every route's `permission=` and `set_default_permission`
+      strictly into Layer-1 Rust `RoleClaimAuthorizationPolicy` enforcement as well; views with
+      neither a route/view permission nor `set_default_permission` follow `default_allow_anonymous`.
+    """
+    var rules = build_protected_route_rules[Cfg](
+        default_allow_anonymous=default_allow_anonymous
+    )
+    if not edge_authz:
+        var proj_rules = List[ProtectedRouteRule]()
+        for i in range(len(rules)):
+            ref r = rules[i]
+            if r.match_mode == MATCH_ROUTE_ID:
+                proj_rules.append(
+                    ProtectedRouteRule.anonymous_route_id(
+                        r.route_id,
+                        method_mask=r.method_mask,
+                        require_csrf=r.require_csrf,
+                    )
+                )
+            else:
+                proj_rules.append(
+                    ProtectedRouteRule.anonymous_exact(
+                        r.path_prefix.copy(),
+                        method_mask=r.method_mask,
+                        require_csrf=r.require_csrf,
+                    )
+                )
+        return IdentityAsgiHook(
+            enable_cookie_auth=enable_cookie_auth,
+            enable_bearer_auth=enable_bearer_auth,
+            enforce_global_csrf_on_unsafe=False,
+            routes=proj_rules^,
+        )
+    return IdentityAsgiHook(
+        enable_cookie_auth=enable_cookie_auth,
+        enable_bearer_auth=enable_bearer_auth,
+        enforce_global_csrf_on_unsafe=False,
+        routes=rules^,
+    )

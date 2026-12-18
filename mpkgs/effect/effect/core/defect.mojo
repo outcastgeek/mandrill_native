@@ -24,111 +24,373 @@ from ..encoding.text import RegionalText
 from .capture import UnsafeAuditedCapture
 
 
+enum LibraryDefectCode(
+    Copyable,
+    Equatable,
+    ImplicitlyCopyable,
+    Movable,
+    UnsafeAuditedCapture,
+    Writable,
+):
+    case MissingEffectRecipe
+    case PreparedEnvironmentUnpublished
+    case PreparedEnvironmentAliasMismatch
+    case PreparedProviderHandoffRefused
+    case PreparedConstructionUnbound
+    case MissingInterpreterOutcome
+    case WorkflowConsumed
+    case BindingConsumed
+    case ResourceScopeEnded
+    case ResourceReleasedTwice
+    case ResourceBodyConsumed
+    case ScopeFinalizerConsumed
+    case ScopeRegistrationClosed
+    case ScopeOutcomeConsumed
+    case ScopeOwnerDropped
+    case ScopeCloseDriverDropped
+    case RunDriverDropped
+    case RunOutcomeConsumed
+    case ScheduledTaskDropped
+    case TaskSubmissionRejected
+    case FiberOutcomeConsumed
+    case FiberOutcomeShared
+    case FiberObservationOwnership
+    case ParallelResultMissing
+    case DeferredOutcomeConsumed
+    case DeferredOutcomeShared
+    case QueueOfferConsumed
+    case ScheduledJobDropped
+    case JobCallbackConsumed
+    case JobSubmissionRejected
+    case CleanupOverflow
+    case ClockDeadlineOverflow
+    case ScheduleCountOverflow
+    case InvalidSchedulePolicy
+    case StreamCollectionLimitExceeded
+    case StreamProducerSlotMissing
+    case StreamBufferValueMissing
+    case RequestResolverUnexpectedSuccess
+    case MissingScheduleRecipe
+    case ProviderClosed
+    case ProviderCapacityFull
+    case RuntimeStorageRefused
+    case ProviderCountOverflow
+    case ProviderWorkersInsufficient
+    case NativeCompletionPanicked
+    case PoolClosed
+    case PoolCountOverflow
+    case PoolLeaseEnded
+    case PoolResourceDropped
+    case PoolReleaseDriverDropped
+    case PoolShutdownDriverDropped
+    case CacheClosed
+    case CacheShutdownDriverDropped
+    case WeakCacheLoadConsumed
+    case WeakCacheKeyDropped
+    case StreamReaderStillOwned
+    case InvalidRandomSample
+    case SyncCallbackConsumed
+    case TraceCountOverflow
+    case FutureFactoryConsumed
+    case ExternalIoFailure
+    case InvalidUtf8
+    case OrdinaryLoggingRoleUnavailable
+    case PreparedLoggingRoleUnavailable
+    case TracingRedactorUnavailable
+    case TelemetryContextOwnerLost
+    case InvalidConsoleChannel
+    case HttpReadInterrupted
+    case HttpReadsClosed
+    case HttpConstructionCancelled
+    case NativeChildFailed
+    case ChildResultMissing
+    case CleanupAllocationRootChanged
+    case ScopeChildCompletionUnavailable
+
+    @staticmethod
+    @inline(.always)
+    def audit_capture():
+        pass
+
+
 struct LibraryDefect(Equatable, ImplicitlyCopyable, Movable, Writable):
-    var _unsafe_code: Int
+    var _code: LibraryDefectCode
     var omitted: UInt
     var saturated: Bool
 
     def __init__(
         out self,
         *,
-        unsafe_code: Int,
+        code: LibraryDefectCode,
         omitted: UInt = 0,
         saturated: Bool = False,
     ):
-        self._unsafe_code = unsafe_code
+        self._code = code
         self.omitted = omitted
         self.saturated = saturated
 
-    comptime MissingEffectRecipe = Self(unsafe_code=0)
-    comptime PreparedEnvironmentUnpublished = Self(unsafe_code=1)
-    comptime PreparedEnvironmentAliasMismatch = Self(unsafe_code=2)
-    comptime PreparedProviderHandoffRefused = Self(unsafe_code=3)
-    comptime PreparedConstructionUnbound = Self(unsafe_code=4)
-    comptime MissingInterpreterOutcome = Self(unsafe_code=5)
-    comptime WorkflowConsumed = Self(unsafe_code=6)
-    comptime BindingConsumed = Self(unsafe_code=7)
-    comptime ResourceScopeEnded = Self(unsafe_code=8)
-    comptime ResourceReleasedTwice = Self(unsafe_code=9)
-    comptime ResourceBodyConsumed = Self(unsafe_code=10)
-    comptime ScopeFinalizerConsumed = Self(unsafe_code=11)
-    comptime ScopeRegistrationClosed = Self(unsafe_code=12)
-    comptime ScopeOutcomeConsumed = Self(unsafe_code=13)
-    comptime ScopeOwnerDropped = Self(unsafe_code=14)
-    comptime ScopeCloseDriverDropped = Self(unsafe_code=15)
-    comptime RunDriverDropped = Self(unsafe_code=16)
-    comptime RunOutcomeConsumed = Self(unsafe_code=17)
-    comptime ScheduledTaskDropped = Self(unsafe_code=18)
-    comptime TaskSubmissionRejected = Self(unsafe_code=19)
-    comptime FiberOutcomeConsumed = Self(unsafe_code=20)
-    comptime FiberOutcomeShared = Self(unsafe_code=21)
-    comptime FiberObservationOwnership = Self(unsafe_code=22)
-    comptime ParallelResultMissing = Self(unsafe_code=23)
-    comptime DeferredOutcomeConsumed = Self(unsafe_code=24)
-    comptime DeferredOutcomeShared = Self(unsafe_code=25)
-    comptime QueueOfferConsumed = Self(unsafe_code=26)
-    comptime ScheduledJobDropped = Self(unsafe_code=27)
-    comptime JobCallbackConsumed = Self(unsafe_code=28)
-    comptime JobSubmissionRejected = Self(unsafe_code=29)
-    comptime CleanupOverflow = Self(unsafe_code=30)
-    comptime ClockDeadlineOverflow = Self(unsafe_code=31)
-    comptime ScheduleCountOverflow = Self(unsafe_code=32)
-    comptime InvalidSchedulePolicy = Self(unsafe_code=33)
-    comptime StreamCollectionLimitExceeded = Self(unsafe_code=34)
-    comptime StreamProducerSlotMissing = Self(unsafe_code=35)
-    comptime StreamBufferValueMissing = Self(unsafe_code=36)
-    comptime RequestResolverUnexpectedSuccess = Self(unsafe_code=37)
-    comptime MissingScheduleRecipe = Self(unsafe_code=38)
-    comptime ProviderClosed = Self(unsafe_code=39)
-    comptime ProviderCapacityFull = Self(unsafe_code=40)
-    comptime RuntimeStorageRefused = Self(unsafe_code=41)
-    comptime ProviderCountOverflow = Self(unsafe_code=42)
-    comptime ProviderWorkersInsufficient = Self(unsafe_code=43)
-    comptime NativeCompletionPanicked = Self(unsafe_code=44)
-    comptime PoolClosed = Self(unsafe_code=45)
-    comptime PoolCountOverflow = Self(unsafe_code=46)
-    comptime PoolLeaseEnded = Self(unsafe_code=47)
-    comptime PoolResourceDropped = Self(unsafe_code=48)
-    comptime PoolReleaseDriverDropped = Self(unsafe_code=49)
-    comptime PoolShutdownDriverDropped = Self(unsafe_code=50)
-    comptime CacheClosed = Self(unsafe_code=51)
-    comptime CacheShutdownDriverDropped = Self(unsafe_code=52)
-    comptime WeakCacheLoadConsumed = Self(unsafe_code=53)
-    comptime WeakCacheKeyDropped = Self(unsafe_code=54)
-    comptime StreamReaderStillOwned = Self(unsafe_code=55)
-    comptime InvalidRandomSample = Self(unsafe_code=56)
-    comptime SyncCallbackConsumed = Self(unsafe_code=57)
-    comptime TraceCountOverflow = Self(unsafe_code=58)
-    comptime FutureFactoryConsumed = Self(unsafe_code=59)
-    comptime ExternalIoFailure = Self(unsafe_code=60)
-    comptime InvalidUtf8 = Self(unsafe_code=61)
-    comptime OrdinaryLoggingRoleUnavailable = Self(unsafe_code=62)
-    comptime PreparedLoggingRoleUnavailable = Self(unsafe_code=63)
-    comptime TracingRedactorUnavailable = Self(unsafe_code=64)
-    comptime TelemetryContextOwnerLost = Self(unsafe_code=65)
-    comptime InvalidConsoleChannel = Self(unsafe_code=66)
-    comptime HttpReadInterrupted = Self(unsafe_code=67)
-    comptime HttpReadsClosed = Self(unsafe_code=68)
-    comptime HttpConstructionCancelled = Self(unsafe_code=69)
-    comptime NativeChildFailed = Self(unsafe_code=70)
-    comptime ChildResultMissing = Self(unsafe_code=71)
-    comptime CleanupAllocationRootChanged = Self(unsafe_code=72)
-    comptime ScopeChildCompletionUnavailable = Self(unsafe_code=73)
+    comptime MissingEffectRecipe = Self(code=.MissingEffectRecipe)
+    comptime PreparedEnvironmentUnpublished = Self(
+        code=.PreparedEnvironmentUnpublished
+    )
+    comptime PreparedEnvironmentAliasMismatch = Self(
+        code=.PreparedEnvironmentAliasMismatch
+    )
+    comptime PreparedProviderHandoffRefused = Self(
+        code=.PreparedProviderHandoffRefused
+    )
+    comptime PreparedConstructionUnbound = Self(
+        code=.PreparedConstructionUnbound
+    )
+    comptime MissingInterpreterOutcome = Self(code=.MissingInterpreterOutcome)
+    comptime WorkflowConsumed = Self(code=.WorkflowConsumed)
+    comptime BindingConsumed = Self(code=.BindingConsumed)
+    comptime ResourceScopeEnded = Self(code=.ResourceScopeEnded)
+    comptime ResourceReleasedTwice = Self(code=.ResourceReleasedTwice)
+    comptime ResourceBodyConsumed = Self(code=.ResourceBodyConsumed)
+    comptime ScopeFinalizerConsumed = Self(code=.ScopeFinalizerConsumed)
+    comptime ScopeRegistrationClosed = Self(code=.ScopeRegistrationClosed)
+    comptime ScopeOutcomeConsumed = Self(code=.ScopeOutcomeConsumed)
+    comptime ScopeOwnerDropped = Self(code=.ScopeOwnerDropped)
+    comptime ScopeCloseDriverDropped = Self(code=.ScopeCloseDriverDropped)
+    comptime RunDriverDropped = Self(code=.RunDriverDropped)
+    comptime RunOutcomeConsumed = Self(code=.RunOutcomeConsumed)
+    comptime ScheduledTaskDropped = Self(code=.ScheduledTaskDropped)
+    comptime TaskSubmissionRejected = Self(code=.TaskSubmissionRejected)
+    comptime FiberOutcomeConsumed = Self(code=.FiberOutcomeConsumed)
+    comptime FiberOutcomeShared = Self(code=.FiberOutcomeShared)
+    comptime FiberObservationOwnership = Self(code=.FiberObservationOwnership)
+    comptime ParallelResultMissing = Self(code=.ParallelResultMissing)
+    comptime DeferredOutcomeConsumed = Self(code=.DeferredOutcomeConsumed)
+    comptime DeferredOutcomeShared = Self(code=.DeferredOutcomeShared)
+    comptime QueueOfferConsumed = Self(code=.QueueOfferConsumed)
+    comptime ScheduledJobDropped = Self(code=.ScheduledJobDropped)
+    comptime JobCallbackConsumed = Self(code=.JobCallbackConsumed)
+    comptime JobSubmissionRejected = Self(code=.JobSubmissionRejected)
+    comptime CleanupOverflow = Self(code=.CleanupOverflow)
+    comptime ClockDeadlineOverflow = Self(code=.ClockDeadlineOverflow)
+    comptime ScheduleCountOverflow = Self(code=.ScheduleCountOverflow)
+    comptime InvalidSchedulePolicy = Self(code=.InvalidSchedulePolicy)
+    comptime StreamCollectionLimitExceeded = Self(
+        code=.StreamCollectionLimitExceeded
+    )
+    comptime StreamProducerSlotMissing = Self(code=.StreamProducerSlotMissing)
+    comptime StreamBufferValueMissing = Self(code=.StreamBufferValueMissing)
+    comptime RequestResolverUnexpectedSuccess = Self(
+        code=.RequestResolverUnexpectedSuccess
+    )
+    comptime MissingScheduleRecipe = Self(code=.MissingScheduleRecipe)
+    comptime ProviderClosed = Self(code=.ProviderClosed)
+    comptime ProviderCapacityFull = Self(code=.ProviderCapacityFull)
+    comptime RuntimeStorageRefused = Self(code=.RuntimeStorageRefused)
+    comptime ProviderCountOverflow = Self(code=.ProviderCountOverflow)
+    comptime ProviderWorkersInsufficient = Self(
+        code=.ProviderWorkersInsufficient
+    )
+    comptime NativeCompletionPanicked = Self(code=.NativeCompletionPanicked)
+    comptime PoolClosed = Self(code=.PoolClosed)
+    comptime PoolCountOverflow = Self(code=.PoolCountOverflow)
+    comptime PoolLeaseEnded = Self(code=.PoolLeaseEnded)
+    comptime PoolResourceDropped = Self(code=.PoolResourceDropped)
+    comptime PoolReleaseDriverDropped = Self(code=.PoolReleaseDriverDropped)
+    comptime PoolShutdownDriverDropped = Self(code=.PoolShutdownDriverDropped)
+    comptime CacheClosed = Self(code=.CacheClosed)
+    comptime CacheShutdownDriverDropped = Self(code=.CacheShutdownDriverDropped)
+    comptime WeakCacheLoadConsumed = Self(code=.WeakCacheLoadConsumed)
+    comptime WeakCacheKeyDropped = Self(code=.WeakCacheKeyDropped)
+    comptime StreamReaderStillOwned = Self(code=.StreamReaderStillOwned)
+    comptime InvalidRandomSample = Self(code=.InvalidRandomSample)
+    comptime SyncCallbackConsumed = Self(code=.SyncCallbackConsumed)
+    comptime TraceCountOverflow = Self(code=.TraceCountOverflow)
+    comptime FutureFactoryConsumed = Self(code=.FutureFactoryConsumed)
+    comptime ExternalIoFailure = Self(code=.ExternalIoFailure)
+    comptime InvalidUtf8 = Self(code=.InvalidUtf8)
+    comptime OrdinaryLoggingRoleUnavailable = Self(
+        code=.OrdinaryLoggingRoleUnavailable
+    )
+    comptime PreparedLoggingRoleUnavailable = Self(
+        code=.PreparedLoggingRoleUnavailable
+    )
+    comptime TracingRedactorUnavailable = Self(code=.TracingRedactorUnavailable)
+    comptime TelemetryContextOwnerLost = Self(code=.TelemetryContextOwnerLost)
+    comptime InvalidConsoleChannel = Self(code=.InvalidConsoleChannel)
+    comptime HttpReadInterrupted = Self(code=.HttpReadInterrupted)
+    comptime HttpReadsClosed = Self(code=.HttpReadsClosed)
+    comptime HttpConstructionCancelled = Self(code=.HttpConstructionCancelled)
+    comptime NativeChildFailed = Self(code=.NativeChildFailed)
+    comptime ChildResultMissing = Self(code=.ChildResultMissing)
+    comptime CleanupAllocationRootChanged = Self(
+        code=.CleanupAllocationRootChanged
+    )
+    comptime ScopeChildCompletionUnavailable = Self(
+        code=.ScopeChildCompletionUnavailable
+    )
+
+    def variant(self) -> LibraryDefectCode:
+        return self._code
 
     def code(self) -> Int:
-        return self._unsafe_code
+        match self._code:
+            case .MissingEffectRecipe:
+                return 0
+            case .PreparedEnvironmentUnpublished:
+                return 1
+            case .PreparedEnvironmentAliasMismatch:
+                return 2
+            case .PreparedProviderHandoffRefused:
+                return 3
+            case .PreparedConstructionUnbound:
+                return 4
+            case .MissingInterpreterOutcome:
+                return 5
+            case .WorkflowConsumed:
+                return 6
+            case .BindingConsumed:
+                return 7
+            case .ResourceScopeEnded:
+                return 8
+            case .ResourceReleasedTwice:
+                return 9
+            case .ResourceBodyConsumed:
+                return 10
+            case .ScopeFinalizerConsumed:
+                return 11
+            case .ScopeRegistrationClosed:
+                return 12
+            case .ScopeOutcomeConsumed:
+                return 13
+            case .ScopeOwnerDropped:
+                return 14
+            case .ScopeCloseDriverDropped:
+                return 15
+            case .RunDriverDropped:
+                return 16
+            case .RunOutcomeConsumed:
+                return 17
+            case .ScheduledTaskDropped:
+                return 18
+            case .TaskSubmissionRejected:
+                return 19
+            case .FiberOutcomeConsumed:
+                return 20
+            case .FiberOutcomeShared:
+                return 21
+            case .FiberObservationOwnership:
+                return 22
+            case .ParallelResultMissing:
+                return 23
+            case .DeferredOutcomeConsumed:
+                return 24
+            case .DeferredOutcomeShared:
+                return 25
+            case .QueueOfferConsumed:
+                return 26
+            case .ScheduledJobDropped:
+                return 27
+            case .JobCallbackConsumed:
+                return 28
+            case .JobSubmissionRejected:
+                return 29
+            case .CleanupOverflow:
+                return 30
+            case .ClockDeadlineOverflow:
+                return 31
+            case .ScheduleCountOverflow:
+                return 32
+            case .InvalidSchedulePolicy:
+                return 33
+            case .StreamCollectionLimitExceeded:
+                return 34
+            case .StreamProducerSlotMissing:
+                return 35
+            case .StreamBufferValueMissing:
+                return 36
+            case .RequestResolverUnexpectedSuccess:
+                return 37
+            case .MissingScheduleRecipe:
+                return 38
+            case .ProviderClosed:
+                return 39
+            case .ProviderCapacityFull:
+                return 40
+            case .RuntimeStorageRefused:
+                return 41
+            case .ProviderCountOverflow:
+                return 42
+            case .ProviderWorkersInsufficient:
+                return 43
+            case .NativeCompletionPanicked:
+                return 44
+            case .PoolClosed:
+                return 45
+            case .PoolCountOverflow:
+                return 46
+            case .PoolLeaseEnded:
+                return 47
+            case .PoolResourceDropped:
+                return 48
+            case .PoolReleaseDriverDropped:
+                return 49
+            case .PoolShutdownDriverDropped:
+                return 50
+            case .CacheClosed:
+                return 51
+            case .CacheShutdownDriverDropped:
+                return 52
+            case .WeakCacheLoadConsumed:
+                return 53
+            case .WeakCacheKeyDropped:
+                return 54
+            case .StreamReaderStillOwned:
+                return 55
+            case .InvalidRandomSample:
+                return 56
+            case .SyncCallbackConsumed:
+                return 57
+            case .TraceCountOverflow:
+                return 58
+            case .FutureFactoryConsumed:
+                return 59
+            case .ExternalIoFailure:
+                return 60
+            case .InvalidUtf8:
+                return 61
+            case .OrdinaryLoggingRoleUnavailable:
+                return 62
+            case .PreparedLoggingRoleUnavailable:
+                return 63
+            case .TracingRedactorUnavailable:
+                return 64
+            case .TelemetryContextOwnerLost:
+                return 65
+            case .InvalidConsoleChannel:
+                return 66
+            case .HttpReadInterrupted:
+                return 67
+            case .HttpReadsClosed:
+                return 68
+            case .HttpConstructionCancelled:
+                return 69
+            case .NativeChildFailed:
+                return 70
+            case .ChildResultMissing:
+                return 71
+            case .CleanupAllocationRootChanged:
+                return 72
+            case .ScopeChildCompletionUnavailable:
+                return 73
 
     @staticmethod
     def cleanup_overflow(omitted: UInt, saturated: Bool) -> Self:
         return Self(
-            unsafe_code=Self.CleanupOverflow._unsafe_code,
+            code=.CleanupOverflow,
             omitted=omitted,
             saturated=saturated,
         )
 
     def __eq__(self, other: Self) -> Bool:
         return (
-            self._unsafe_code == other._unsafe_code
+            self._code == other._code
             and self.omitted == other.omitted
             and self.saturated == other.saturated
         )
@@ -137,310 +399,306 @@ struct LibraryDefect(Equatable, ImplicitlyCopyable, Movable, Writable):
         return not self == other
 
     def message(self) -> StaticString:
-        match self._unsafe_code:
-            case 0:
+        match self._code:
+            case .MissingEffectRecipe:
                 return "Missing Effect recipe"
-            case 1:
+            case .PreparedEnvironmentUnpublished:
                 return "Prepared environment has not been published"
-            case 2:
+            case .PreparedEnvironmentAliasMismatch:
                 return "Prepared environment alias type mismatch"
-            case 3:
+            case .PreparedProviderHandoffRefused:
                 return "Prepared provider handoff invariant violated"
-            case 4:
+            case .PreparedConstructionUnbound:
                 return "Prepared construction invariant violated"
-            case 5:
+            case .MissingInterpreterOutcome:
                 return "Interpreter completed without an outcome"
-            case 6:
+            case .WorkflowConsumed:
                 return "Workflow was consumed"
-            case 7:
+            case .BindingConsumed:
                 return "Binding was consumed"
-            case 8:
+            case .ResourceScopeEnded:
                 return "Resource scope has ended"
-            case 9:
+            case .ResourceReleasedTwice:
                 return "Resource released twice"
-            case 10:
+            case .ResourceBodyConsumed:
                 return "Resource body was consumed"
-            case 11:
+            case .ScopeFinalizerConsumed:
                 return "Scope finalizer consumed"
-            case 12:
+            case .ScopeRegistrationClosed:
                 return "Cannot register in a closing or closed scope"
-            case 13:
+            case .ScopeOutcomeConsumed:
                 return "Scope cleanup outcome already consumed"
-            case 14:
+            case .ScopeOwnerDropped:
                 return "Scope owner dropped before closing"
-            case 15:
+            case .ScopeCloseDriverDropped:
                 return "Scope close driver dropped before settlement"
-            case 16:
+            case .RunDriverDropped:
                 return "Owned run driver dropped before settlement"
-            case 17:
+            case .RunOutcomeConsumed:
                 return "Owned run outcome already consumed"
-            case 18:
+            case .ScheduledTaskDropped:
                 return "Scheduled task dropped before settlement"
-            case 19:
+            case .TaskSubmissionRejected:
                 return "Task submission rejected by its provider"
-            case 20:
+            case .FiberOutcomeConsumed:
                 return "Fiber outcome already consumed by an observer or scope"
-            case 21:
+            case .FiberOutcomeShared:
                 return "Fiber outcome still has shared owners"
-            case 22:
+            case .FiberObservationOwnership:
                 return "Fiber observation ownership transition was invalid"
-            case 23:
+            case .ParallelResultMissing:
                 return "Parallel result slot was missing or already filled"
-            case 24:
+            case .DeferredOutcomeConsumed:
                 return "Deferred outcome already consumed by an observer"
-            case 25:
+            case .DeferredOutcomeShared:
                 return "Deferred outcome still has shared owners"
-            case 26:
+            case .QueueOfferConsumed:
                 return "Owned queue offer candidate already consumed"
-            case 27:
+            case .ScheduledJobDropped:
                 return "Scheduled worker job dropped before settlement"
-            case 28:
+            case .JobCallbackConsumed:
                 return "Owned worker callback already consumed"
-            case 29:
+            case .JobSubmissionRejected:
                 return "Worker job submission rejected by its provider"
-            case 30:
+            case .CleanupOverflow:
                 return "Cleanup failures exceeded reserved capacity"
-            case 31:
+            case .ClockDeadlineOverflow:
                 return "Clock deadline exceeds its representable time range"
-            case 32:
+            case .ScheduleCountOverflow:
                 return "Schedule recurrence count overflowed"
-            case 33:
+            case .InvalidSchedulePolicy:
                 return "Schedule policy is invalid"
-            case 34:
+            case .StreamCollectionLimitExceeded:
                 return "Stream exceeded the caller's collection limit"
-            case 35:
+            case .StreamProducerSlotMissing:
                 return "Stream producer slot was missing during observation"
-            case 36:
+            case .StreamBufferValueMissing:
                 return "Stream buffer value was missing during admission"
-            case 37:
+            case .RequestResolverUnexpectedSuccess:
                 return "Failure-only request conversion received success"
-            case 38:
+            case .MissingScheduleRecipe:
                 return "Schedule recipe was missing"
-            case 39:
+            case .ProviderClosed:
                 return "Provider admission is closed"
-            case 40:
+            case .ProviderCapacityFull:
                 return "Provider admission capacity is full"
-            case 41:
+            case .RuntimeStorageRefused:
                 return "The selected run storage refused interpreter admission"
-            case 42:
+            case .ProviderCountOverflow:
                 return "Provider operation count overflowed"
-            case 43:
+            case .ProviderWorkersInsufficient:
                 return "Provider has insufficient independent workers"
-            case 44:
+            case .NativeCompletionPanicked:
                 return "Native completion callback panicked"
-            case 45:
+            case .PoolClosed:
                 return "Pool is closed"
-            case 46:
+            case .PoolCountOverflow:
                 return "Pool resource count overflowed"
-            case 47:
+            case .PoolLeaseEnded:
                 return "Pool lease has ended"
-            case 48:
+            case .PoolResourceDropped:
                 return "Pool resource dropped without awaited disposal"
-            case 49:
+            case .PoolReleaseDriverDropped:
                 return "Pool release driver dropped before settlement"
-            case 50:
+            case .PoolShutdownDriverDropped:
                 return "Pool shutdown driver dropped before settlement"
-            case 51:
+            case .CacheClosed:
                 return "Cache is closed"
-            case 52:
+            case .CacheShutdownDriverDropped:
                 return "Cache shutdown driver dropped before settlement"
-            case 53:
+            case .WeakCacheLoadConsumed:
                 return "Weak cache miss loader already consumed"
-            case 54:
+            case .WeakCacheKeyDropped:
                 return "Weak cache key no longer has an owner"
-            case 55:
+            case .StreamReaderStillOwned:
                 return "Async stream reader is still owned during release"
-            case 56:
+            case .InvalidRandomSample:
                 return "Random sample is outside the unit interval"
-            case 57:
+            case .SyncCallbackConsumed:
                 return "Owned synchronous callback already consumed"
-            case 58:
+            case .TraceCountOverflow:
                 return "Tracer span count overflowed"
-            case 59:
+            case .FutureFactoryConsumed:
                 return "Owned future factory already consumed"
-            case 60:
+            case .ExternalIoFailure:
                 return "An external I/O operation failed"
-            case 61:
+            case .InvalidUtf8:
                 return "Input is not valid UTF-8"
-            case 62:
+            case .OrdinaryLoggingRoleUnavailable:
                 return "Ordinary logging role unavailable"
-            case 63:
+            case .PreparedLoggingRoleUnavailable:
                 return "Prepared logging role unavailable"
-            case 64:
+            case .TracingRedactorUnavailable:
                 return "Tracing redactor unavailable"
-            case 65:
+            case .TelemetryContextOwnerLost:
                 return "Telemetry context owner lost"
-            case 66:
+            case .InvalidConsoleChannel:
                 return "Invalid console channel"
-            case 67:
+            case .HttpReadInterrupted:
                 return "HTTP read interrupted"
-            case 68:
+            case .HttpReadsClosed:
                 return "HTTP reads closed"
-            case 69:
+            case .HttpConstructionCancelled:
                 return "HTTP construction cancelled"
-            case 70:
+            case .NativeChildFailed:
                 return "Native Effect child failed"
-            case 71:
+            case .ChildResultMissing:
                 return "Effect child result missing"
-            case 72:
+            case .CleanupAllocationRootChanged:
                 return "Cleanup allocation root changed"
-            case 73:
+            case .ScopeChildCompletionUnavailable:
                 return "Scope child completion unavailable"
-            case _:
-                return "Unknown library defect"
 
     def name(self) -> StaticString:
-        match self._unsafe_code:
-            case 0:
+        match self._code:
+            case .MissingEffectRecipe:
                 return "MissingEffectRecipe"
-            case 1:
+            case .PreparedEnvironmentUnpublished:
                 return "PreparedEnvironmentUnpublished"
-            case 2:
+            case .PreparedEnvironmentAliasMismatch:
                 return "PreparedEnvironmentAliasMismatch"
-            case 3:
+            case .PreparedProviderHandoffRefused:
                 return "PreparedProviderHandoffRefused"
-            case 4:
+            case .PreparedConstructionUnbound:
                 return "PreparedConstructionUnbound"
-            case 5:
+            case .MissingInterpreterOutcome:
                 return "MissingInterpreterOutcome"
-            case 6:
+            case .WorkflowConsumed:
                 return "WorkflowConsumed"
-            case 7:
+            case .BindingConsumed:
                 return "BindingConsumed"
-            case 8:
+            case .ResourceScopeEnded:
                 return "ResourceScopeEnded"
-            case 9:
+            case .ResourceReleasedTwice:
                 return "ResourceReleasedTwice"
-            case 10:
+            case .ResourceBodyConsumed:
                 return "ResourceBodyConsumed"
-            case 11:
+            case .ScopeFinalizerConsumed:
                 return "ScopeFinalizerConsumed"
-            case 12:
+            case .ScopeRegistrationClosed:
                 return "ScopeRegistrationClosed"
-            case 13:
+            case .ScopeOutcomeConsumed:
                 return "ScopeOutcomeConsumed"
-            case 14:
+            case .ScopeOwnerDropped:
                 return "ScopeOwnerDropped"
-            case 15:
+            case .ScopeCloseDriverDropped:
                 return "ScopeCloseDriverDropped"
-            case 16:
+            case .RunDriverDropped:
                 return "RunDriverDropped"
-            case 17:
+            case .RunOutcomeConsumed:
                 return "RunOutcomeConsumed"
-            case 18:
+            case .ScheduledTaskDropped:
                 return "ScheduledTaskDropped"
-            case 19:
+            case .TaskSubmissionRejected:
                 return "TaskSubmissionRejected"
-            case 20:
+            case .FiberOutcomeConsumed:
                 return "FiberOutcomeConsumed"
-            case 21:
+            case .FiberOutcomeShared:
                 return "FiberOutcomeShared"
-            case 22:
+            case .FiberObservationOwnership:
                 return "FiberObservationOwnership"
-            case 23:
+            case .ParallelResultMissing:
                 return "ParallelResultMissing"
-            case 24:
+            case .DeferredOutcomeConsumed:
                 return "DeferredOutcomeConsumed"
-            case 25:
+            case .DeferredOutcomeShared:
                 return "DeferredOutcomeShared"
-            case 26:
+            case .QueueOfferConsumed:
                 return "QueueOfferConsumed"
-            case 27:
+            case .ScheduledJobDropped:
                 return "ScheduledJobDropped"
-            case 28:
+            case .JobCallbackConsumed:
                 return "JobCallbackConsumed"
-            case 29:
+            case .JobSubmissionRejected:
                 return "JobSubmissionRejected"
-            case 30:
+            case .CleanupOverflow:
                 return "CleanupOverflow"
-            case 31:
+            case .ClockDeadlineOverflow:
                 return "ClockDeadlineOverflow"
-            case 32:
+            case .ScheduleCountOverflow:
                 return "ScheduleCountOverflow"
-            case 33:
+            case .InvalidSchedulePolicy:
                 return "InvalidSchedulePolicy"
-            case 34:
+            case .StreamCollectionLimitExceeded:
                 return "StreamCollectionLimitExceeded"
-            case 35:
+            case .StreamProducerSlotMissing:
                 return "StreamProducerSlotMissing"
-            case 36:
+            case .StreamBufferValueMissing:
                 return "StreamBufferValueMissing"
-            case 37:
+            case .RequestResolverUnexpectedSuccess:
                 return "RequestResolverUnexpectedSuccess"
-            case 38:
+            case .MissingScheduleRecipe:
                 return "MissingScheduleRecipe"
-            case 39:
+            case .ProviderClosed:
                 return "ProviderClosed"
-            case 40:
+            case .ProviderCapacityFull:
                 return "ProviderCapacityFull"
-            case 41:
+            case .RuntimeStorageRefused:
                 return "RuntimeStorageRefused"
-            case 42:
+            case .ProviderCountOverflow:
                 return "ProviderCountOverflow"
-            case 43:
+            case .ProviderWorkersInsufficient:
                 return "ProviderWorkersInsufficient"
-            case 44:
+            case .NativeCompletionPanicked:
                 return "NativeCompletionPanicked"
-            case 45:
+            case .PoolClosed:
                 return "PoolClosed"
-            case 46:
+            case .PoolCountOverflow:
                 return "PoolCountOverflow"
-            case 47:
+            case .PoolLeaseEnded:
                 return "PoolLeaseEnded"
-            case 48:
+            case .PoolResourceDropped:
                 return "PoolResourceDropped"
-            case 49:
+            case .PoolReleaseDriverDropped:
                 return "PoolReleaseDriverDropped"
-            case 50:
+            case .PoolShutdownDriverDropped:
                 return "PoolShutdownDriverDropped"
-            case 51:
+            case .CacheClosed:
                 return "CacheClosed"
-            case 52:
+            case .CacheShutdownDriverDropped:
                 return "CacheShutdownDriverDropped"
-            case 53:
+            case .WeakCacheLoadConsumed:
                 return "WeakCacheLoadConsumed"
-            case 54:
+            case .WeakCacheKeyDropped:
                 return "WeakCacheKeyDropped"
-            case 55:
+            case .StreamReaderStillOwned:
                 return "StreamReaderStillOwned"
-            case 56:
+            case .InvalidRandomSample:
                 return "InvalidRandomSample"
-            case 57:
+            case .SyncCallbackConsumed:
                 return "SyncCallbackConsumed"
-            case 58:
+            case .TraceCountOverflow:
                 return "TraceCountOverflow"
-            case 59:
+            case .FutureFactoryConsumed:
                 return "FutureFactoryConsumed"
-            case 60:
+            case .ExternalIoFailure:
                 return "ExternalIoFailure"
-            case 61:
+            case .InvalidUtf8:
                 return "InvalidUtf8"
-            case 62:
+            case .OrdinaryLoggingRoleUnavailable:
                 return "OrdinaryLoggingRoleUnavailable"
-            case 63:
+            case .PreparedLoggingRoleUnavailable:
                 return "PreparedLoggingRoleUnavailable"
-            case 64:
+            case .TracingRedactorUnavailable:
                 return "TracingRedactorUnavailable"
-            case 65:
+            case .TelemetryContextOwnerLost:
                 return "TelemetryContextOwnerLost"
-            case 66:
+            case .InvalidConsoleChannel:
                 return "InvalidConsoleChannel"
-            case 67:
+            case .HttpReadInterrupted:
                 return "HttpReadInterrupted"
-            case 68:
+            case .HttpReadsClosed:
                 return "HttpReadsClosed"
-            case 69:
+            case .HttpConstructionCancelled:
                 return "HttpConstructionCancelled"
-            case 70:
+            case .NativeChildFailed:
                 return "NativeChildFailed"
-            case 71:
+            case .ChildResultMissing:
                 return "ChildResultMissing"
-            case 72:
+            case .CleanupAllocationRootChanged:
                 return "CleanupAllocationRootChanged"
-            case 73:
+            case .ScopeChildCompletionUnavailable:
                 return "ScopeChildCompletionUnavailable"
-            case _:
-                return "Unknown"
 
     @staticmethod
     def from_name(
@@ -449,173 +707,191 @@ struct LibraryDefect(Equatable, ImplicitlyCopyable, Movable, Writable):
         if name != "CleanupOverflow" and (omitted != 0 or saturated):
             return None
         if name == "MissingEffectRecipe":
-            return Self(unsafe_code=0, omitted=0, saturated=False)
+            return Self.MissingEffectRecipe
         if name == "PreparedEnvironmentUnpublished":
-            return Self(unsafe_code=1, omitted=0, saturated=False)
+            return Self.PreparedEnvironmentUnpublished
         if name == "PreparedEnvironmentAliasMismatch":
-            return Self(unsafe_code=2, omitted=0, saturated=False)
+            return Self.PreparedEnvironmentAliasMismatch
         if name == "PreparedProviderHandoffRefused":
-            return Self(unsafe_code=3, omitted=0, saturated=False)
+            return Self.PreparedProviderHandoffRefused
         if name == "PreparedConstructionUnbound":
-            return Self(unsafe_code=4, omitted=0, saturated=False)
+            return Self.PreparedConstructionUnbound
         if name == "MissingInterpreterOutcome":
-            return Self(unsafe_code=5, omitted=0, saturated=False)
+            return Self.MissingInterpreterOutcome
         if name == "WorkflowConsumed":
-            return Self(unsafe_code=6, omitted=0, saturated=False)
+            return Self.WorkflowConsumed
         if name == "BindingConsumed":
-            return Self(unsafe_code=7, omitted=0, saturated=False)
+            return Self.BindingConsumed
         if name == "ResourceScopeEnded":
-            return Self(unsafe_code=8, omitted=0, saturated=False)
+            return Self.ResourceScopeEnded
         if name == "ResourceReleasedTwice":
-            return Self(unsafe_code=9, omitted=0, saturated=False)
+            return Self.ResourceReleasedTwice
         if name == "ResourceBodyConsumed":
-            return Self(unsafe_code=10, omitted=0, saturated=False)
+            return Self.ResourceBodyConsumed
         if name == "ScopeFinalizerConsumed":
-            return Self(unsafe_code=11, omitted=0, saturated=False)
+            return Self.ScopeFinalizerConsumed
         if name == "ScopeRegistrationClosed":
-            return Self(unsafe_code=12, omitted=0, saturated=False)
+            return Self.ScopeRegistrationClosed
         if name == "ScopeOutcomeConsumed":
-            return Self(unsafe_code=13, omitted=0, saturated=False)
+            return Self.ScopeOutcomeConsumed
         if name == "ScopeOwnerDropped":
-            return Self(unsafe_code=14, omitted=0, saturated=False)
+            return Self.ScopeOwnerDropped
         if name == "ScopeCloseDriverDropped":
-            return Self(unsafe_code=15, omitted=0, saturated=False)
+            return Self.ScopeCloseDriverDropped
         if name == "RunDriverDropped":
-            return Self(unsafe_code=16, omitted=0, saturated=False)
+            return Self.RunDriverDropped
         if name == "RunOutcomeConsumed":
-            return Self(unsafe_code=17, omitted=0, saturated=False)
+            return Self.RunOutcomeConsumed
         if name == "ScheduledTaskDropped":
-            return Self(unsafe_code=18, omitted=0, saturated=False)
+            return Self.ScheduledTaskDropped
         if name == "TaskSubmissionRejected":
-            return Self(unsafe_code=19, omitted=0, saturated=False)
+            return Self.TaskSubmissionRejected
         if name == "FiberOutcomeConsumed":
-            return Self(unsafe_code=20, omitted=0, saturated=False)
+            return Self.FiberOutcomeConsumed
         if name == "FiberOutcomeShared":
-            return Self(unsafe_code=21, omitted=0, saturated=False)
+            return Self.FiberOutcomeShared
         if name == "FiberObservationOwnership":
-            return Self(unsafe_code=22, omitted=0, saturated=False)
+            return Self.FiberObservationOwnership
         if name == "ParallelResultMissing":
-            return Self(unsafe_code=23, omitted=0, saturated=False)
+            return Self.ParallelResultMissing
         if name == "DeferredOutcomeConsumed":
-            return Self(unsafe_code=24, omitted=0, saturated=False)
+            return Self.DeferredOutcomeConsumed
         if name == "DeferredOutcomeShared":
-            return Self(unsafe_code=25, omitted=0, saturated=False)
+            return Self.DeferredOutcomeShared
         if name == "QueueOfferConsumed":
-            return Self(unsafe_code=26, omitted=0, saturated=False)
+            return Self.QueueOfferConsumed
         if name == "ScheduledJobDropped":
-            return Self(unsafe_code=27, omitted=0, saturated=False)
+            return Self.ScheduledJobDropped
         if name == "JobCallbackConsumed":
-            return Self(unsafe_code=28, omitted=0, saturated=False)
+            return Self.JobCallbackConsumed
         if name == "JobSubmissionRejected":
-            return Self(unsafe_code=29, omitted=0, saturated=False)
+            return Self.JobSubmissionRejected
         if name == "CleanupOverflow":
-            return Self(unsafe_code=30, omitted=omitted, saturated=saturated)
+            return Self.cleanup_overflow(omitted, saturated)
         if name == "ClockDeadlineOverflow":
-            return Self(unsafe_code=31, omitted=0, saturated=False)
+            return Self.ClockDeadlineOverflow
         if name == "ScheduleCountOverflow":
-            return Self(unsafe_code=32, omitted=0, saturated=False)
+            return Self.ScheduleCountOverflow
         if name == "InvalidSchedulePolicy":
-            return Self(unsafe_code=33, omitted=0, saturated=False)
+            return Self.InvalidSchedulePolicy
         if name == "StreamCollectionLimitExceeded":
-            return Self(unsafe_code=34, omitted=0, saturated=False)
+            return Self.StreamCollectionLimitExceeded
         if name == "StreamProducerSlotMissing":
-            return Self(unsafe_code=35, omitted=0, saturated=False)
+            return Self.StreamProducerSlotMissing
         if name == "StreamBufferValueMissing":
-            return Self(unsafe_code=36, omitted=0, saturated=False)
+            return Self.StreamBufferValueMissing
         if name == "RequestResolverUnexpectedSuccess":
-            return Self(unsafe_code=37, omitted=0, saturated=False)
+            return Self.RequestResolverUnexpectedSuccess
         if name == "MissingScheduleRecipe":
-            return Self(unsafe_code=38, omitted=0, saturated=False)
+            return Self.MissingScheduleRecipe
         if name == "ProviderClosed":
-            return Self(unsafe_code=39, omitted=0, saturated=False)
+            return Self.ProviderClosed
         if name == "ProviderCapacityFull":
-            return Self(unsafe_code=40, omitted=0, saturated=False)
+            return Self.ProviderCapacityFull
         if name == "RuntimeStorageRefused":
-            return Self(unsafe_code=41, omitted=0, saturated=False)
+            return Self.RuntimeStorageRefused
         if name == "ProviderCountOverflow":
-            return Self(unsafe_code=42, omitted=0, saturated=False)
+            return Self.ProviderCountOverflow
         if name == "ProviderWorkersInsufficient":
-            return Self(unsafe_code=43, omitted=0, saturated=False)
+            return Self.ProviderWorkersInsufficient
         if name == "NativeCompletionPanicked":
-            return Self(unsafe_code=44, omitted=0, saturated=False)
+            return Self.NativeCompletionPanicked
         if name == "PoolClosed":
-            return Self(unsafe_code=45, omitted=0, saturated=False)
+            return Self.PoolClosed
         if name == "PoolCountOverflow":
-            return Self(unsafe_code=46, omitted=0, saturated=False)
+            return Self.PoolCountOverflow
         if name == "PoolLeaseEnded":
-            return Self(unsafe_code=47, omitted=0, saturated=False)
+            return Self.PoolLeaseEnded
         if name == "PoolResourceDropped":
-            return Self(unsafe_code=48, omitted=0, saturated=False)
+            return Self.PoolResourceDropped
         if name == "PoolReleaseDriverDropped":
-            return Self(unsafe_code=49, omitted=0, saturated=False)
+            return Self.PoolReleaseDriverDropped
         if name == "PoolShutdownDriverDropped":
-            return Self(unsafe_code=50, omitted=0, saturated=False)
+            return Self.PoolShutdownDriverDropped
         if name == "CacheClosed":
-            return Self(unsafe_code=51, omitted=0, saturated=False)
+            return Self.CacheClosed
         if name == "CacheShutdownDriverDropped":
-            return Self(unsafe_code=52, omitted=0, saturated=False)
+            return Self.CacheShutdownDriverDropped
         if name == "WeakCacheLoadConsumed":
-            return Self(unsafe_code=53, omitted=0, saturated=False)
+            return Self.WeakCacheLoadConsumed
         if name == "WeakCacheKeyDropped":
-            return Self(unsafe_code=54, omitted=0, saturated=False)
+            return Self.WeakCacheKeyDropped
         if name == "StreamReaderStillOwned":
-            return Self(unsafe_code=55, omitted=0, saturated=False)
+            return Self.StreamReaderStillOwned
         if name == "InvalidRandomSample":
-            return Self(unsafe_code=56, omitted=0, saturated=False)
+            return Self.InvalidRandomSample
         if name == "SyncCallbackConsumed":
-            return Self(unsafe_code=57, omitted=0, saturated=False)
+            return Self.SyncCallbackConsumed
         if name == "TraceCountOverflow":
-            return Self(unsafe_code=58, omitted=0, saturated=False)
+            return Self.TraceCountOverflow
         if name == "FutureFactoryConsumed":
-            return Self(unsafe_code=59, omitted=0, saturated=False)
+            return Self.FutureFactoryConsumed
         if name == "ExternalIoFailure":
-            return Self(unsafe_code=60, omitted=0, saturated=False)
+            return Self.ExternalIoFailure
         if name == "InvalidUtf8":
-            return Self(unsafe_code=61, omitted=0, saturated=False)
+            return Self.InvalidUtf8
         if name == "OrdinaryLoggingRoleUnavailable":
-            return Self(unsafe_code=62, omitted=0, saturated=False)
+            return Self.OrdinaryLoggingRoleUnavailable
         if name == "PreparedLoggingRoleUnavailable":
-            return Self(unsafe_code=63, omitted=0, saturated=False)
+            return Self.PreparedLoggingRoleUnavailable
         if name == "TracingRedactorUnavailable":
-            return Self(unsafe_code=64, omitted=0, saturated=False)
+            return Self.TracingRedactorUnavailable
         if name == "TelemetryContextOwnerLost":
-            return Self(unsafe_code=65, omitted=0, saturated=False)
+            return Self.TelemetryContextOwnerLost
         if name == "InvalidConsoleChannel":
-            return Self(unsafe_code=66, omitted=0, saturated=False)
+            return Self.InvalidConsoleChannel
         if name == "HttpReadInterrupted":
-            return Self(unsafe_code=67, omitted=0, saturated=False)
+            return Self.HttpReadInterrupted
         if name == "HttpReadsClosed":
-            return Self(unsafe_code=68, omitted=0, saturated=False)
+            return Self.HttpReadsClosed
         if name == "HttpConstructionCancelled":
-            return Self(unsafe_code=69, omitted=0, saturated=False)
+            return Self.HttpConstructionCancelled
         if name == "NativeChildFailed":
-            return Self(unsafe_code=70, omitted=0, saturated=False)
+            return Self.NativeChildFailed
         if name == "ChildResultMissing":
-            return Self(unsafe_code=71, omitted=0, saturated=False)
+            return Self.ChildResultMissing
         if name == "CleanupAllocationRootChanged":
-            return Self(unsafe_code=72, omitted=0, saturated=False)
+            return Self.CleanupAllocationRootChanged
         if name == "ScopeChildCompletionUnavailable":
-            return Self(unsafe_code=73, omitted=0, saturated=False)
+            return Self.ScopeChildCompletionUnavailable
         return None
 
     def write_to(self, mut writer: Some[Writer]):
         writer.write(self.name())
-        if self._unsafe_code == Self.CleanupOverflow._unsafe_code:
+        if self._code == .CleanupOverflow:
             writer.write(
                 "(omitted=", self.omitted, ", saturated=", self.saturated, ")"
             )
 
 
+enum DefectKindTag(
+    Copyable,
+    Equatable,
+    ImplicitlyCopyable,
+    Movable,
+    UnsafeAuditedCapture,
+    Writable,
+):
+    case Custom
+    case CallbackPanic
+    case Library
+
+    @staticmethod
+    @inline(.always)
+    def audit_capture():
+        pass
+
+
 @fieldwise_init
 struct DefectKind(Equatable, ImplicitlyCopyable, Movable, Writable):
-    var tag: Int
+    var tag: DefectKindTag
     var reason: Optional[LibraryDefect]
-    comptime Custom = Self(0, None)
-    comptime CallbackPanic = Self(1, None)
+    comptime Custom = Self(DefectKindTag.Custom, None)
+    comptime CallbackPanic = Self(DefectKindTag.CallbackPanic, None)
 
     @staticmethod
     def Library(reason: LibraryDefect) -> Self:
-        return Self(2, reason)
+        return Self(DefectKindTag.Library, reason)
 
     def __eq__(self, other: Self) -> Bool:
         return self.tag == other.tag and self.reason == other.reason
@@ -625,11 +901,11 @@ struct DefectKind(Equatable, ImplicitlyCopyable, Movable, Writable):
 
     def write_to(self, mut writer: Some[Writer]):
         match self.tag:
-            case 0:
+            case .Custom:
                 writer.write("Custom")
-            case 1:
+            case .CallbackPanic:
                 writer.write("CallbackPanic")
-            case _:
+            case .Library:
                 if case .some(reason) = self.reason:
                     writer.write("Library(", reason, ")")
 
@@ -743,7 +1019,7 @@ struct _DiagnosticData(Movable, UnsafeAuditedCapture, Writer):
     def _unsafe_replace(mut self, text: Span[mut=False, UInt8, _]):
         """The exclusive reservation proved len(text) <= actual capacity."""
         if len(text) > 0:
-            var output = Pointer[UInt8, MutUntrackedOrigin](
+            var output = Pointer[UInt8, MutUnsafeUntrackedOrigin](
                 unsafe_from_address=self.storage.value().address()
             )
             for index in range(len(text)):
@@ -757,7 +1033,7 @@ struct _DiagnosticData(Movable, UnsafeAuditedCapture, Writer):
             self.write_failed = True
             return
         if len(bytes) > 0:
-            var pointer = Pointer[UInt8, MutUntrackedOrigin](
+            var pointer = Pointer[UInt8, MutUnsafeUntrackedOrigin](
                 unsafe_from_address=self.storage.value().address()
             )
             for index in range(len(bytes)):
@@ -1319,11 +1595,21 @@ struct Defect(Equatable, Movable, UnsafeAuditedCapture, Writable):
         writer.write(")")
 
 
-@fieldwise_init
-struct PanicMessageOverflow(ImplicitlyCopyable, Movable):
-    var code: Int
-    comptime Summary = Self(0)
-    comptime Utf8Prefix = Self(1)
+enum PanicMessageOverflow(
+    Copyable,
+    Equatable,
+    ImplicitlyCopyable,
+    Movable,
+    UnsafeAuditedCapture,
+    Writable,
+):
+    case Summary
+    case Utf8Prefix
+
+    @staticmethod
+    @inline(.always)
+    def audit_capture():
+        pass
 
 
 @fieldwise_init
@@ -1408,12 +1694,7 @@ struct PreparedPanicPool(Movable, UnsafeAuditedCapture):
     def demand(
         config: PreparedPanicConfig,
     ) raises MemoryError -> PreparedPanicDemand:
-        if (
-            config.slots < 0
-            or config.bytes_per_message < 0
-            or config.overflow.code < 0
-            or config.overflow.code > 1
-        ):
+        if config.slots < 0 or config.bytes_per_message < 0:
             raise MemoryError(MemoryError.InvalidLayout)
         var total = Partition[_DiagnosticRegistryRegion](
             1, size_of[_DiagnosticRegistry]()
@@ -1601,10 +1882,7 @@ struct PreparedPanicReservation(Movable, UnsafeAuditedCapture):
         var capacity = self._unsafe_cell.value().capacity()
         var length = text.byte_length()
         var truncated = length > capacity
-        var summary = (
-            truncated
-            and self._overflow.code == PanicMessageOverflow.Summary.code
-        )
+        var summary = truncated and self._overflow == PanicMessageOverflow.Summary
         var end = min(length, capacity)
         while not text.is_codepoint_boundary(end):
             end -= 1

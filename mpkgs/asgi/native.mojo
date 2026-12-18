@@ -11,7 +11,7 @@ from asgi import (
 
 
 @export("asgi_native_demand_smoke")
-def native_demand_smoke(max_connections: UInt32) abi("C") -> Int32:
+def native_demand_smoke(max_connections: UInt32) abi(.c) -> Int32:
     """Return 1 when C-ABI layout locks and Rust demand query succeed, 0 on error.
     """
     assert_c_abi_layouts()

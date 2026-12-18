@@ -561,20 +561,20 @@ def main() raises:
             SchemaAst.primitive(PrimitiveShape.boolean, ast_memory)
         )
     )
-    var union = SchemaBinary.new(
-        SchemaAst.new(SchemaShape.union(alternatives^), ast_memory),
+    var sum_schema = SchemaBinary.new(
+        SchemaAst.new(SchemaShape.sum(alternatives^), ast_memory),
         identity.try_clone(),
         limits,
     )
     var fresh = context.fresh()
     var boolean_text = String("true")
     var boolean = parser.parse(boolean_text.as_bytes(), fresh)
-    var union_bytes = union.encode_json(boolean, work)
+    var union_bytes = sum_schema.encode_json(boolean, work)
     assert_equal(len(union_bytes), 33)
     assert_equal(union_bytes.as_slice()[31], UInt8(1))
     assert_equal(union_bytes.as_slice()[32], UInt8(1))
     _ = boolean^
-    var restored = union.decode_json(
+    var restored = sum_schema.decode_json(
         union_bytes.as_slice(), work, parser, context.policy
     )
     assert_equal(restored.as_bool(), True)
@@ -583,7 +583,7 @@ def main() raises:
     var number_context = context.fresh()
     var number = parser.parse(number_text.as_bytes(), number_context)
     try:
-        _ = union.encode_json(number, work)
+        _ = sum_schema.encode_json(number, work)
     except failure:
         code = failure.code
         assert_equal(len(failure.failures.value()), 2)
@@ -659,7 +659,7 @@ def main() raises:
     var next_bank = banks.admit(error_arrays)
     var union_output = pool.checkout()
     try:
-        union._encode_banked(number, union_output, next_bank, work)
+        sum_schema._encode_banked(number, union_output, next_bank, work)
     except failure:
         code = failure.code
         assert_equal(len(failure.prepared_failures.value()), 2)
@@ -672,7 +672,9 @@ def main() raises:
     _ = next_bank^
     assert_equal(error_frames.usage().active, 0)
     try:
-        union.encode_prepared_into(number, union_output, error_arrays, work)
+        sum_schema.encode_prepared_into(
+            number, union_output, error_arrays, work
+        )
     except failure:
         code = failure.code
         assert_equal(len(failure.prepared_failures.value()), 2)

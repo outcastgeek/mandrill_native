@@ -4,7 +4,7 @@
 Mirrors `crates/effect_server_web/src/diagnostics.rs`:
 - `OperationTracker` & `OperationGuard`: active in-flight operation counting delegates directly to
   `effect.ProviderAdmission(AdmissionCapacity.unbounded())` + `PreparedAdmissionPermit`, while
-  completion/latency counters live inside `effect.concurrent.AtomicRef` (zero raw `MutUntrackedOrigin` casts).
+  completion/latency counters live inside `effect.concurrent.AtomicRef` (zero raw `MutUnsafeUntrackedOrigin` casts).
 - `RuntimeSampler`: latest-value snapshot publication & live subscriber notifications delegate directly to
   `effect.concurrent.watch.prepared_watch` (`WatchSender[DiagnosticsSnapshot]` + `AtomicRef[WatchReceiver[DiagnosticsSnapshot]]`),
   borrowing without cloning `WatchReceiver` on every `latest()` call and enabling reactive SSE subscriptions via `subscribe()`.

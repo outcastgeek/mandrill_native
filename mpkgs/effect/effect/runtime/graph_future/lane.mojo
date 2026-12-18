@@ -31,7 +31,7 @@ struct _Node[R: HasMemory](Movable, UnsafeAuditedCapture):
 struct _State[R: HasMemory](Movable, UnsafeAuditedCapture):
     var gate: BlockingSpinLock
     var head: Optional[SlotLease[_Node[Self.R]]]
-    var tail: Optional[Pointer[_Node[Self.R], MutUntrackedOrigin]]
+    var tail: Optional[Pointer[_Node[Self.R], MutUnsafeUntrackedOrigin]]
     var closed: Bool
     var wake: Optional[_RunWake]
 
@@ -112,7 +112,7 @@ struct GraphLane[R: HasMemory](Movable, UnsafeAuditedCapture):
     def _unsafe_submit_prepared(
         self, var node: SlotLease[_Node[Self.R]]
     ) raises MemoryError:
-        var tail = Pointer[_Node[Self.R], MutUntrackedOrigin](
+        var tail = Pointer[_Node[Self.R], MutUnsafeUntrackedOrigin](
             unsafe_from_address=Int(Pointer(to=node.value()))
         )
         var state = self._state._unsafe_mut_pointer()
@@ -135,7 +135,7 @@ struct GraphLane[R: HasMemory](Movable, UnsafeAuditedCapture):
                 entries = state[].head.take()
             state[].tail = None
         var pending: Optional[SlotLease[_Node[Self.R]]] = None
-        var tail: Optional[Pointer[_Node[Self.R], MutUntrackedOrigin]] = None
+        var tail: Optional[Pointer[_Node[Self.R], MutUnsafeUntrackedOrigin]] = None
         while entries:
             var node = entries.take()
             if node.value().next:
@@ -143,7 +143,7 @@ struct GraphLane[R: HasMemory](Movable, UnsafeAuditedCapture):
             if node.value().poll(node.value().owner, environment, context):
                 _ = node^
             else:
-                var pointer = Pointer[_Node[Self.R], MutUntrackedOrigin](
+                var pointer = Pointer[_Node[Self.R], MutUnsafeUntrackedOrigin](
                     unsafe_from_address=Int(Pointer(to=node.value()))
                 )
                 if tail:

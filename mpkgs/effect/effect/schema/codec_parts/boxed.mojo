@@ -19,7 +19,7 @@ from ...memory.storage import SharedErasedLease, PreparedMemory, MemoryError
 struct _Validation[A: Movable & Deinitable](Movable):
     var owner: SharedErasedLease
     var invoke: def(
-        Pointer[UInt8, MutUntrackedOrigin], Self.A, mut Optional[ParseContext]
+        Pointer[UInt8, MutUnsafeUntrackedOrigin], Self.A, mut Optional[ParseContext]
     ) thin -> Outcome[NoneType, SchemaIssue]
 
     def try_clone(self) raises MemoryError -> Self:
@@ -30,7 +30,7 @@ struct _Validation[A: Movable & Deinitable](Movable):
 struct _Writing[A: Movable & Deinitable](Movable):
     var owner: SharedErasedLease
     var invoke: def(
-        Pointer[UInt8, MutUntrackedOrigin], Self.A, mut JsonWriter
+        Pointer[UInt8, MutUnsafeUntrackedOrigin], Self.A, mut JsonWriter
     ) thin -> Outcome[NoneType, SchemaIssue]
 
     def try_clone(self) raises MemoryError -> Self:
@@ -41,7 +41,7 @@ struct _Writing[A: Movable & Deinitable](Movable):
 struct _Equality[A: Movable & Deinitable](Movable):
     var owner: SharedErasedLease
     var invoke: def(
-        Pointer[UInt8, MutUntrackedOrigin], Self.A, Self.A
+        Pointer[UInt8, MutUnsafeUntrackedOrigin], Self.A, Self.A
     ) thin -> Bool
 
     def try_clone(self) raises MemoryError -> Self:
@@ -63,12 +63,12 @@ struct BoxedPureCodec[
     var metadata: SchemaAst
     var owner: SharedErasedLease
     var decoding: def(
-        Pointer[UInt8, MutUntrackedOrigin],
+        Pointer[UInt8, MutUnsafeUntrackedOrigin],
         Self.Encoded,
         mut Optional[ParseContext],
     ) thin -> Outcome[Self.A, SchemaIssue]
     var encoding: def(
-        Pointer[UInt8, MutUntrackedOrigin], Self.A, mut Optional[ParseContext]
+        Pointer[UInt8, MutUnsafeUntrackedOrigin], Self.A, mut Optional[ParseContext]
     ) thin -> Outcome[Self.Encoded, SchemaIssue]
     var validation: Optional[_Validation[Self.A]]
     var writing: Optional[_Writing[Self.A]]
@@ -198,7 +198,7 @@ struct BoxedPureCodec[
             Self.Encoded, SchemaIssue
         ],
     ](
-        pointer: Pointer[UInt8, MutUntrackedOrigin],
+        pointer: Pointer[UInt8, MutUnsafeUntrackedOrigin],
         value: Self.Encoded,
         mut context: Optional[ParseContext],
     ) -> Outcome[Self.A, SchemaIssue]:
@@ -215,7 +215,7 @@ struct BoxedPureCodec[
             Self.Encoded, SchemaIssue
         ],
     ](
-        pointer: Pointer[UInt8, MutUntrackedOrigin],
+        pointer: Pointer[UInt8, MutUnsafeUntrackedOrigin],
         value: Self.A,
         mut context: Optional[ParseContext],
     ) -> Outcome[Self.Encoded, SchemaIssue]:
@@ -228,7 +228,7 @@ struct BoxedPureCodec[
         D: def(Self.Encoded) -> Outcome[Self.A, SchemaIssue],
         E: def(Self.A) -> Outcome[Self.Encoded, SchemaIssue],
     ](
-        pointer: Pointer[UInt8, MutUntrackedOrigin],
+        pointer: Pointer[UInt8, MutUnsafeUntrackedOrigin],
         value: Self.Encoded,
         mut context: Optional[ParseContext],
     ) -> Outcome[Self.A, SchemaIssue]:
@@ -239,7 +239,7 @@ struct BoxedPureCodec[
         D: def(Self.Encoded) -> Outcome[Self.A, SchemaIssue],
         E: def(Self.A) -> Outcome[Self.Encoded, SchemaIssue],
     ](
-        pointer: Pointer[UInt8, MutUntrackedOrigin],
+        pointer: Pointer[UInt8, MutUnsafeUntrackedOrigin],
         value: Self.A,
         mut context: Optional[ParseContext],
     ) -> Outcome[Self.Encoded, SchemaIssue]:
@@ -277,7 +277,7 @@ struct BoxedPureCodec[
             NoneType, SchemaIssue
         ]
     ](
-        pointer: Pointer[UInt8, MutUntrackedOrigin],
+        pointer: Pointer[UInt8, MutUnsafeUntrackedOrigin],
         value: Self.A,
         mut context: Optional[ParseContext],
     ) -> Outcome[NoneType, SchemaIssue]:
@@ -287,7 +287,7 @@ struct BoxedPureCodec[
     def _plain_validation[
         F: def(Self.A) -> Outcome[NoneType, SchemaIssue]
     ](
-        pointer: Pointer[UInt8, MutUntrackedOrigin],
+        pointer: Pointer[UInt8, MutUnsafeUntrackedOrigin],
         value: Self.A,
         mut context: Optional[ParseContext],
     ) -> Outcome[NoneType, SchemaIssue]:
@@ -309,7 +309,7 @@ struct BoxedPureCodec[
     def _callback_write[
         F: def(Self.A, mut JsonWriter) -> Outcome[NoneType, SchemaIssue]
     ](
-        pointer: Pointer[UInt8, MutUntrackedOrigin],
+        pointer: Pointer[UInt8, MutUnsafeUntrackedOrigin],
         value: Self.A,
         mut writer: JsonWriter,
     ) -> Outcome[NoneType, SchemaIssue]:
@@ -331,7 +331,7 @@ struct BoxedPureCodec[
     def _callback_equal[
         F: def(Self.A, Self.A) -> Bool
     ](
-        pointer: Pointer[UInt8, MutUntrackedOrigin], left: Self.A, right: Self.A
+        pointer: Pointer[UInt8, MutUnsafeUntrackedOrigin], left: Self.A, right: Self.A
     ) -> Bool:
         return pointer.unsafe_bitcast[F]()[](left, right)
 
@@ -339,7 +339,7 @@ struct BoxedPureCodec[
     def _decode[
         C: RawPureCodec
     ](
-        pointer: Pointer[UInt8, MutUntrackedOrigin],
+        pointer: Pointer[UInt8, MutUnsafeUntrackedOrigin],
         value: Self.Encoded,
         mut context: Optional[ParseContext],
     ) -> Outcome[Self.A, SchemaIssue] where (
@@ -357,7 +357,7 @@ struct BoxedPureCodec[
     def _encode[
         C: RawPureCodec
     ](
-        pointer: Pointer[UInt8, MutUntrackedOrigin],
+        pointer: Pointer[UInt8, MutUnsafeUntrackedOrigin],
         value: Self.A,
         mut context: Optional[ParseContext],
     ) -> Outcome[Self.Encoded, SchemaIssue] where (
@@ -375,7 +375,7 @@ struct BoxedPureCodec[
     def _validate[
         C: RawPureCodec
     ](
-        pointer: Pointer[UInt8, MutUntrackedOrigin],
+        pointer: Pointer[UInt8, MutUnsafeUntrackedOrigin],
         value: Self.A,
         mut context: Optional[ParseContext],
     ) -> Outcome[NoneType, SchemaIssue] where (C.A == Self.A):
@@ -391,7 +391,7 @@ struct BoxedPureCodec[
     def _write[
         C: ReusablePureCodec
     ](
-        pointer: Pointer[UInt8, MutUntrackedOrigin],
+        pointer: Pointer[UInt8, MutUnsafeUntrackedOrigin],
         value: Self.A,
         mut writer: JsonWriter,
     ) -> Outcome[NoneType, SchemaIssue] where (C.A == Self.A):
@@ -407,7 +407,7 @@ struct BoxedPureCodec[
     def _equal[
         C: EquivalenceCodec
     ](
-        pointer: Pointer[UInt8, MutUntrackedOrigin], left: Self.A, right: Self.A
+        pointer: Pointer[UInt8, MutUnsafeUntrackedOrigin], left: Self.A, right: Self.A
     ) -> Bool where (C.A == Self.A):
         return pointer.unsafe_bitcast[C]()[].equivalent(
             rebind[C.A](left), rebind[C.A](right)

@@ -151,7 +151,7 @@ struct _Entry[E: Movable & Deinitable, R: HasMemory](
     var spec: RpcOperationSpec
     var owner: SharedErasedLease
     var invoke: def(
-        Pointer[UInt8, MutUntrackedOrigin],
+        Pointer[UInt8, MutUnsafeUntrackedOrigin],
         EffectConstruction[RpcProtocolError[Self.E], Self.R],
         var RpcEnvelope,
     ) thin -> Effect[EncodedBytes, RpcProtocolError[Self.E], Self.R]
@@ -174,7 +174,7 @@ def _invoke[
     E: Movable & Deinitable,
     R: HasMemory,
 ](
-    pointer: Pointer[UInt8, MutUntrackedOrigin],
+    pointer: Pointer[UInt8, MutUnsafeUntrackedOrigin],
     construction: EffectConstruction[RpcProtocolError[E], R],
     var envelope: RpcEnvelope,
 ) -> Effect[EncodedBytes, RpcProtocolError[E], R]:

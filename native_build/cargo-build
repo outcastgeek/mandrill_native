@@ -1,6 +1,6 @@
 #!/bin/sh
 set -eu
-# All paths are supplied as build graph arguments, including generated sources.
+# All paths are supplied as build graph arguments.
 cargo_exe=$1
 project_dir=$2
 default_target_dir=$3
@@ -12,9 +12,13 @@ rustup_exe=$8
 toolchain=$9
 shift 9
 profile=$1
-archive_name=$2
-archive_out=$3
+artifact_name=$2
+artifact_out=$3
 shift 3
+
+if [ -z "$project_dir" ]; then
+    project_dir="."
+fi
 if [ -n "${CARGO_TARGET_DIR:-}" ]; then
     target_dir="$CARGO_TARGET_DIR"
 else
@@ -28,16 +32,18 @@ case "$support_dir" in
     /*) ;;
     *) support_dir="$PWD/$support_dir" ;;
 esac
-case "$archive_out" in
+case "$artifact_out" in
     /*) ;;
-    *) archive_out="$PWD/$archive_out" ;;
+    *) artifact_out="$PWD/$artifact_out" ;;
 esac
+
 export ZIG_RUST_TARGET="$rust_target" ZIG_RUST_ZIG="$zig_exe"
 # Match workspace root Cargo.toml `[profile.dev] debug = 0` so standalone bridge crates and
-# generated staticlib bundles share compiled `.rlib` hashes and avoid multi-GB debug archives.
+# workspace bundles share compiled `.rlib` hashes and avoid multi-GB debug archives.
 if [ "$profile" = "debug" ] && [ -z "${CARGO_PROFILE_DEV_DEBUG:-}" ]; then
     export CARGO_PROFILE_DEV_DEBUG=0
 fi
+
 if [ -n "$zig_target" ]; then
     export ZIG_RUST_ZIG_TARGET="$zig_target"
     target_var=$(printf '%s' "$rust_target" | tr '[:lower:]-' '[:upper:]_')
@@ -46,58 +52,20 @@ if [ -n "$zig_target" ]; then
     export "CC_${cc_target_var}=$support_dir/zcc"
     export "CXX_${cc_target_var}=$support_dir/zcxx"
     export "AR_${cc_target_var}=$support_dir/zar"
-    src_archive="$target_dir/$rust_target/$profile/$archive_name"
+    src_artifact="$target_dir/$rust_target/$profile/$artifact_name"
 else
     # Native host build: omit `--target` so Zig builds share 100% of compiled `.rlib`s
     # in `<target_dir>/{debug,release}` with CLI `cargo check` / `clippy` / `test`.
-    src_archive="$target_dir/$profile/$archive_name"
+    src_artifact="$target_dir/$profile/$artifact_name"
 fi
 mkdir -p "$target_dir"
-
-# Content-address generated staticlib bundle manifests under `$target_dir/.zig-bundles/`
-# so identical bundles across root, package, and example Zig builds share one Cargo
-# manifest path and hit Cargo's build cache instead of re-archiving a multi-GB `.a`.
-build_dir="$project_dir"
-if [ -f "$project_dir/Cargo.toml" ] && [ -f "$project_dir/src/lib.rs" ] && [ -f "$project_dir/Cargo.lock" ] \
-    && head -n 1 "$project_dir/src/lib.rs" | grep -q "Auto-generated unified Rust staticlib bundle"; then
-    bundle_hash=$(
-        if command -v shasum >/dev/null 2>&1; then
-            cat "$project_dir/Cargo.toml" "$project_dir/src/lib.rs" "$project_dir/Cargo.lock" | shasum -a 256 | awk '{print substr($1,1,16)}'
-        elif command -v sha256sum >/dev/null 2>&1; then
-            cat "$project_dir/Cargo.toml" "$project_dir/src/lib.rs" "$project_dir/Cargo.lock" | sha256sum | awk '{print substr($1,1,16)}'
-        else
-            printf ''
-        fi
-    )
-    if [ -n "$bundle_hash" ]; then
-        bundle_stem=${archive_name%.a}
-        canon_root="$target_dir/.zig-bundles"
-        canon_dir="$canon_root/${bundle_stem}-${bundle_hash}"
-        mkdir -p "$canon_root"
-        if [ ! -f "$canon_dir/.ready" ]; then
-            tmp_dir="$canon_dir.tmp.$$"
-            mkdir -p "$tmp_dir/src"
-            cp "$project_dir/Cargo.toml" "$tmp_dir/Cargo.toml"
-            cp "$project_dir/src/lib.rs" "$tmp_dir/src/lib.rs"
-            cp "$project_dir/Cargo.lock" "$tmp_dir/Cargo.lock"
-            printf 'ok\n' > "$tmp_dir/.ready"
-            if ! mv "$tmp_dir" "$canon_dir" 2>/dev/null; then
-                rm -rf "$tmp_dir"
-            fi
-        fi
-        if [ -f "$canon_dir/.ready" ]; then
-            build_dir="$canon_dir"
-        fi
-    fi
-fi
 
 # Zig 0.17 treats ANY non-empty stderr on a cached `Step.Run` as a diagnostic failure
 # and prints a red `failed command:` line even on exit code 0. Cargo writes normal
 # progress (`Compiling ...`, `Finished ...`) to stderr by default. Use Cargo's native
-# structured JSON diagnostics (NEVER `--quiet`) so:
-# - Real Rust compiler warnings/errors and Cargo warnings/errors ALWAYS go to stderr.
-# - Normal Cargo progress lines go to stdout on clean 0-warning/0-error builds.
-# - On any non-zero exit code, ALL compiler diagnostics and full Cargo stderr are emitted.
+# structured JSON diagnostics (NEVER `--quiet`) and hold a kernel flock around
+# `cargo build` + artifact copy so concurrent builds with distinct feature sets on
+# the same workspace crate (`mojo-effect-bundle`) never race on `$src_artifact`.
 has_msg_fmt=0
 for arg in "$@"; do
     case "$arg" in
@@ -105,52 +73,44 @@ for arg in "$@"; do
     esac
 done
 
-json_log=$(mktemp "${TMPDIR:-/tmp}/zig-cargo-json.XXXXXX")
-status_log=$(mktemp "${TMPDIR:-/tmp}/zig-cargo-status.XXXXXX")
-trap 'rm -f "$json_log" "$status_log"' EXIT
-
-cd "$build_dir"
-set +e
-if [ "$has_msg_fmt" -eq 0 ]; then
-    if [ "$toolchain" != - ]; then
-        if [ -n "$zig_target" ]; then
-            "$rustup_exe" run "$toolchain" "$cargo_exe" build --message-format=json-diagnostic-rendered-ansi --target "$rust_target" --target-dir "$target_dir" "$@" > "$json_log" 2> "$status_log"
-        else
-            "$rustup_exe" run "$toolchain" "$cargo_exe" build --message-format=json-diagnostic-rendered-ansi --target-dir "$target_dir" "$@" > "$json_log" 2> "$status_log"
-        fi
-    else
-        if [ -n "$zig_target" ]; then
-            "$cargo_exe" build --message-format=json-diagnostic-rendered-ansi --target "$rust_target" --target-dir "$target_dir" "$@" > "$json_log" 2> "$status_log"
-        else
-            "$cargo_exe" build --message-format=json-diagnostic-rendered-ansi --target-dir "$target_dir" "$@" > "$json_log" 2> "$status_log"
-        fi
-    fi
-else
-    if [ "$toolchain" != - ]; then
-        if [ -n "$zig_target" ]; then
-            "$rustup_exe" run "$toolchain" "$cargo_exe" build --target "$rust_target" --target-dir "$target_dir" "$@" > "$json_log" 2> "$status_log"
-        else
-            "$rustup_exe" run "$toolchain" "$cargo_exe" build --target-dir "$target_dir" "$@" > "$json_log" 2> "$status_log"
-        fi
-    else
-        if [ -n "$zig_target" ]; then
-            "$cargo_exe" build --target "$rust_target" --target-dir "$target_dir" "$@" > "$json_log" 2> "$status_log"
-        else
-            "$cargo_exe" build --target-dir "$target_dir" "$@" > "$json_log" 2> "$status_log"
-        fi
-    fi
-fi
-rc=$?
-set -e
-
 if command -v python3 >/dev/null 2>&1; then
-    python3 - "$json_log" "$status_log" "$rc" "$has_msg_fmt" <<'PY'
+    exec python3 - \
+        "$cargo_exe" \
+        "$project_dir" \
+        "$target_dir" \
+        "$rust_target" \
+        "$zig_target" \
+        "$rustup_exe" \
+        "$toolchain" \
+        "$src_artifact" \
+        "$artifact_out" \
+        "$has_msg_fmt" \
+        "$@" <<'PY'
 import json
+import os
 import re
+import shutil
+import subprocess
 import sys
 
-json_path, status_path, rc_str, has_msg_fmt_str = sys.argv[1:5]
-rc = int(rc_str)
+try:
+    import fcntl
+except ImportError:
+    fcntl = None
+
+(
+    cargo_exe,
+    project_dir,
+    target_dir,
+    rust_target,
+    zig_target,
+    rustup_exe,
+    toolchain,
+    src_artifact,
+    artifact_out,
+    has_msg_fmt_str,
+) = sys.argv[1:11]
+extra_args = sys.argv[11:]
 has_msg_fmt = int(has_msg_fmt_str)
 
 # Standard Cargo progress verbs written to stderr during normal non-error builds.
@@ -160,10 +120,37 @@ CARGO_STATUS_RE = re.compile(
     r"Blocking waiting for file lock)\b"
 )
 
-compiler_msgs = []
+cmd = (
+    [rustup_exe, "run", toolchain, cargo_exe, "build"]
+    if toolchain != "-"
+    else [cargo_exe, "build"]
+)
 if has_msg_fmt == 0:
-    with open(json_path, "r", encoding="utf-8", errors="replace") as f:
-        for raw in f:
+    cmd.append("--message-format=json-diagnostic-rendered-ansi")
+if zig_target:
+    cmd.extend(["--target", rust_target])
+cmd.extend(["--target-dir", target_dir])
+cmd.extend(extra_args)
+
+lock_path = os.path.join(target_dir, ".zig-cargo-artifact.lock")
+lock_file = open(lock_path, "a+")
+try:
+    if fcntl is not None:
+        fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+
+    proc = subprocess.run(
+        cmd,
+        cwd=project_dir,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        encoding="utf-8",
+        errors="replace",
+    )
+    rc = proc.returncode
+
+    compiler_msgs = []
+    if has_msg_fmt == 0:
+        for raw in proc.stdout.splitlines():
             s = raw.strip()
             if not s.startswith("{"):
                 continue
@@ -176,15 +163,15 @@ if has_msg_fmt == 0:
                 if rendered:
                     compiler_msgs.append(rendered)
 
-with open(status_path, "r", encoding="utf-8", errors="replace") as f:
-    status_lines = f.readlines()
+    status_lines = proc.stderr.splitlines(keepends=True)
 
-if rc != 0:
-    for msg in compiler_msgs:
-        sys.stderr.write(msg)
-    for line in status_lines:
-        sys.stderr.write(line)
-else:
+    if rc != 0:
+        for msg in compiler_msgs:
+            sys.stderr.write(msg)
+        for line in status_lines:
+            sys.stderr.write(line)
+        sys.exit(rc)
+
     for msg in compiler_msgs:
         sys.stderr.write(msg)
     for line in status_lines:
@@ -194,19 +181,64 @@ else:
         else:
             # Non-progress Cargo messages (e.g. Cargo.toml warnings) always surface on stderr.
             sys.stderr.write(line)
+
+    if not os.path.exists(src_artifact):
+        sys.stderr.write(
+            f"error: cargo build succeeded but expected artifact not found: {src_artifact}\n"
+        )
+        sys.exit(1)
+
+    out_dir = os.path.dirname(artifact_out)
+    if out_dir:
+        os.makedirs(out_dir, exist_ok=True)
+    if not (os.path.exists(artifact_out) and os.path.samefile(src_artifact, artifact_out)):
+        if os.path.lexists(artifact_out):
+            os.unlink(artifact_out)
+        copied = False
+        if sys.platform == "darwin":
+            copied = (
+                subprocess.run(
+                    ["cp", "-c", src_artifact, artifact_out],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                ).returncode
+                == 0
+            )
+        elif sys.platform.startswith("linux"):
+            copied = (
+                subprocess.run(
+                    ["cp", "--reflink=auto", "-f", src_artifact, artifact_out],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                ).returncode
+                == 0
+            )
+        if not copied:
+            shutil.copy2(src_artifact, artifact_out)
+finally:
+    if fcntl is not None:
+        fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+    lock_file.close()
 PY
+fi
+
+cd "$project_dir"
+if [ "$toolchain" != - ]; then
+    if [ -n "$zig_target" ]; then
+        "$rustup_exe" run "$toolchain" "$cargo_exe" build --target "$rust_target" --target-dir "$target_dir" "$@"
+    else
+        "$rustup_exe" run "$toolchain" "$cargo_exe" build --target-dir "$target_dir" "$@"
+    fi
 else
-    if [ "$rc" -ne 0 ]; then
-        cat "$status_log" >&2
+    if [ -n "$zig_target" ]; then
+        "$cargo_exe" build --target "$rust_target" --target-dir "$target_dir" "$@"
+    else
+        "$cargo_exe" build --target-dir "$target_dir" "$@"
     fi
 fi
 
-if [ "$rc" -ne 0 ]; then
-    exit "$rc"
-fi
-
-mkdir -p "$(dirname "$archive_out")"
-if [ ! -e "$archive_out" ] || ! [ "$src_archive" -ef "$archive_out" ]; then
-    rm -f "$archive_out"
-    cp -c "$src_archive" "$archive_out" 2>/dev/null || ln "$src_archive" "$archive_out" 2>/dev/null || cp -f "$src_archive" "$archive_out"
+mkdir -p "$(dirname "$artifact_out")"
+if [ ! -e "$artifact_out" ] || ! [ "$src_artifact" -ef "$artifact_out" ]; then
+    rm -f "$artifact_out"
+    cp -c "$src_artifact" "$artifact_out" 2>/dev/null || cp --reflink=auto -f "$src_artifact" "$artifact_out" 2>/dev/null || cp -f "$src_artifact" "$artifact_out"
 fi

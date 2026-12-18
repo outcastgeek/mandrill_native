@@ -1615,23 +1615,88 @@ def _parse_q_millis(val: StringSpan) -> Int:
     return -1
 
 
+enum LocaleFallbackMode(
+    Equatable,
+    TrivialRegisterPassable,
+    UnsafeAuditedCapture,
+    Writable,
+):
+    """Typed Mojo 1.3 fallback policy for RFC 9110 `Accept-Language` negotiation."""
+
+    case exact_only
+    case primary_language_prefix
+    case default_fallback
+
+    @staticmethod
+    @inline(.always)
+    def audit_capture():
+        pass
+
+    def to_wire(self) -> UInt8:
+        match self:
+            case .exact_only:
+                return UInt8(0)
+            case .primary_language_prefix:
+                return UInt8(1)
+            case .default_fallback:
+                return UInt8(2)
+
+    @staticmethod
+    def from_wire(code: UInt8) -> Optional[Self]:
+        match code:
+            case 0:
+                return Self.exact_only
+            case 1:
+                return Self.primary_language_prefix
+            case 2:
+                return Self.default_fallback
+            case _:
+                return None
+
+    def __eq__(self, other: Self) -> Bool:
+        return self.to_wire() == other.to_wire()
+
+    def write_to(self, mut writer: Some[Writer]):
+        match self:
+            case .exact_only:
+                writer.write("LocaleFallbackMode.exact_only")
+            case .primary_language_prefix:
+                writer.write("LocaleFallbackMode.primary_language_prefix")
+            case .default_fallback:
+                writer.write("LocaleFallbackMode.default_fallback")
+
+
 struct LocalePreferences(Copyable, ImplicitlyCopyable, Movable):
     """RFC 9110 `Accept-Language` quality-factor negotiator against a validated `CultureSet`.
     """
 
     @staticmethod
-    def negotiate(
-        accept_language: StringSpan, cultures: CultureSet
-    ) -> CultureId:
-        """Select the highest quality-factor supported culture (exact match -> prefix match -> fallback).
-        """
+    def negotiate_with_mode(
+        accept_language: StringSpan,
+        cultures: CultureSet,
+        mode: LocaleFallbackMode,
+    ) -> Optional[CultureId]:
+        """Negotiate the highest quality-factor supported culture under `mode`."""
+        var allow_prefix = False
+        var allow_default = False
+        match mode:
+            case .exact_only:
+                pass
+            case .primary_language_prefix:
+                allow_prefix = True
+            case .default_fallback:
+                allow_prefix = True
+                allow_default = True
+
         var b = accept_language.as_bytes()
         var n = len(b)
         if n == 0:
-            return cultures.fallback()
+            if allow_default:
+                return cultures.fallback()
+            return None
 
         var best_q = 0
-        var best_culture = cultures.fallback()
+        var best_culture: Optional[CultureId] = None
         var found_any = False
 
         var pos = 0
@@ -1689,7 +1754,7 @@ struct LocalePreferences(Copyable, ImplicitlyCopyable, Movable):
             )
             var raw_tag = _normalize_lower(StringSpan(unsafe_from_utf8=tag_sp))
             if raw_tag == "*":
-                if not found_any and q_millis > best_q:
+                if allow_default and not found_any and q_millis > best_q:
                     best_q = q_millis
                     best_culture = cultures.fallback()
                     found_any = True
@@ -1704,7 +1769,7 @@ struct LocalePreferences(Copyable, ImplicitlyCopyable, Movable):
                     break
 
             # 2. Primary-language prefix fallback (e.g. `fr-CA` -> `fr`)
-            if not matched_opt:
+            if allow_prefix and not matched_opt:
                 var tb = raw_tag.as_bytes()
                 var dash = -1
                 for k in range(len(tb)):
@@ -1722,10 +1787,26 @@ struct LocalePreferences(Copyable, ImplicitlyCopyable, Movable):
                             matched_opt = candidate^
                             break
 
-            if matched_opt:
+            if case .some(var matched) = matched_opt^:
                 if q_millis > best_q:
                     best_q = q_millis
-                    best_culture = matched_opt.take()
+                    best_culture = matched^
                     found_any = True
 
-        return best_culture^
+        if case .some(var picked) = best_culture^:
+            return picked^
+        if allow_default:
+            return cultures.fallback()
+        return None
+
+    @staticmethod
+    def negotiate(
+        accept_language: StringSpan, cultures: CultureSet
+    ) -> CultureId:
+        """Select the highest quality-factor supported culture (exact match -> prefix match -> fallback).
+        """
+        guard case .some(var picked) = Self.negotiate_with_mode(
+            accept_language, cultures, LocaleFallbackMode.default_fallback
+        ) else:
+            return cultures.fallback()
+        return picked^

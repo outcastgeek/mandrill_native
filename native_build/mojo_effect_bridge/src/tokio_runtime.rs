@@ -20,7 +20,8 @@ use effect::{
     DiagnosticOverflow, Diagnostics, Effect, Exit, HasCancellation, PreparedCancellationBank,
     PreparedCancellationPool, PreparedDiagnosticCapacity, PreparedDiagnostics, ProviderAdmission,
 };
-use effect_tokio::{RuntimeOwner, TokioProviders};
+pub use effect_tokio::{TokioClock, TokioProviders};
+use effect_tokio::RuntimeOwner;
 use std::alloc::Layout;
 use std::num::NonZeroUsize;
 use std::sync::Arc;

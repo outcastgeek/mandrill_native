@@ -31,15 +31,26 @@ from effect import (
 )
 from effect.core.capture import UnsafeAuditedCapture
 from effect_sql import (
+    BorrowedCursorRow,
+    BorrowedSqlRow,
+    CellCodec,
+    Cols,
     HasSqlClient,
     HasSqlMemory,
     HasSqlTokioRuntime,
     MigrationStep,
     OneShotStatement,
+    RecoveryDecision,
+    RowDecoder,
+    SQL_BOOL,
+    SQL_INT64,
+    SQL_REAL,
+    SQL_TEXT,
     SharedTokioRuntime,
     SqlBatch,
     SqlCapacities,
     SqlClient,
+    SqlCol,
     SqlConnectOptions,
     SqlCursor,
     SqlDemand,
@@ -47,21 +58,35 @@ from effect_sql import (
     SqlMigrator,
     SqlParamValue,
     SqlPredicate,
+    SqlRowFoldStep,
     SqlRowSet,
     SqlSavepoint,
+    SqlSchema,
     SqlSegmentBudget,
     SqlSession,
     SqlTokioConfig,
     SqlTokioRuntime,
     SqlTransaction,
+    SqlTransactionMode,
+    SqlVerificationQuery,
     StatementBuilder,
+    StaticChoices,
     StaticCol,
     StaticIdentifier,
     StaticInsert,
+    StaticMigrationCatalog,
+    StaticMigrationStep,
     StaticUpdate,
     assert_sql_c_abi_layouts,
+    checked_raw_sql,
+    comptime_assert_sql_budget,
+    comptime_query_sql_demand,
     query_sql_demand,
     run_sql_effect_exit,
+    verify_catalog_and_queries_effect,
+    verify_migrations_comptime,
+    verify_schema_query_comptime,
+    with_transaction_effect,
 )
 
 
@@ -210,6 +235,26 @@ def _run_ok[
     except reason:
         _ = reason^
         raise Error("failed taking SQL effect success value")
+
+
+def _run_settle[
+    A: Movable & Deinitable, //
+](
+    var effect: Effect[A, SqlError, _SqlEnv],
+    control_mem: PreparedMemory,
+    sql_alloc: RegionAllocator,
+    tokio_rt: SharedTokioRuntime,
+):
+    try:
+        var env = _SqlEnv(
+            control_mem.try_clone(),
+            sql_alloc.try_clone(),
+            tokio_rt.try_clone(),
+        )
+        var exit = run_sql_effect_exit(effect^, env^)
+        _ = exit^
+    except:
+        pass
 
 
 def _run_expect_err[
@@ -460,7 +505,8 @@ def test_full_sql_runtime_lifecycle() raises:
     var dirty = migrator.inspect_dirty()
     assert_false(dirty.present)
     assert_equal(len(dirty.name().as_bytes()), 0)
-    assert_equal(len(dirty.checksum().as_bytes()), 0)
+    assert_equal(len(dirty.checksum_bytes()), 0)
+    assert_equal(len(dirty.checksum_hex().as_bytes()), 0)
 
     var reverted = _run_ok(
         migrator.migrate_down(c, 1), control_mem, sql_alloc, shared_rt
@@ -622,75 +668,103 @@ def test_full_sql_runtime_lifecycle() raises:
     # 8. Linear SqlTransaction (`BEGIN IMMEDIATE`) + nested SqlSavepoint (release & rollback_to) + rollback!
     var session = _run_ok(
         client.open_session(c), control_mem, sql_alloc, shared_rt
-    )
-    var tx = _run_ok(
-        session.begin_transaction(c), control_mem, sql_alloc, shared_rt
-    )
-    _ = _run_ok(
-        tx.execute(
-            c,
-            OneShotStatement.static_sql(
-                "INSERT INTO accounts (id, name, balance_cents, rating) VALUES"
-                " (2, 'Bob', 1000, 5.0)"
-            ),
-        ),
-        control_mem,
-        sql_alloc,
-        shared_rt,
-    )
+    ).take()
+    try:
+        var tx = _run_ok(
+            session.begin_transaction(c), control_mem, sql_alloc, shared_rt
+        ).take()
+        try:
+            _ = _run_ok(
+                tx.execute(
+                    c,
+                    OneShotStatement.static_sql(
+                        "INSERT INTO accounts (id, name, balance_cents, rating)"
+                        " VALUES (2, 'Bob', 1000, 5.0)"
+                    ),
+                ),
+                control_mem,
+                sql_alloc,
+                shared_rt,
+            )
 
-    # Savepoint 1 -> insert id=3 -> rollback_to (undoes id=3)
-    var sp1 = _run_ok(tx.savepoint(c), control_mem, sql_alloc, shared_rt)
-    _ = _run_ok(
-        sp1.execute(
-            c,
-            OneShotStatement.static_sql(
-                "INSERT INTO accounts (id, name, balance_cents, rating) VALUES"
-                " (3, 'Temp', 1, 1.0)"
-            ),
-        ),
-        control_mem,
-        sql_alloc,
-        shared_rt,
-    )
-    _ = _run_ok(sp1^.rollback_to(c), control_mem, sql_alloc, shared_rt)
+            # Savepoint 1 -> insert id=3 -> rollback_to (undoes id=3)
+            var sp1 = _run_ok(
+                tx.savepoint(c), control_mem, sql_alloc, shared_rt
+            ).take()
+            try:
+                _ = _run_ok(
+                    sp1.execute(
+                        c,
+                        OneShotStatement.static_sql(
+                            "INSERT INTO accounts (id, name, balance_cents,"
+                            " rating) VALUES (3, 'Temp', 1, 1.0)"
+                        ),
+                    ),
+                    control_mem,
+                    sql_alloc,
+                    shared_rt,
+                )
+            except err:
+                _run_settle(
+                    sp1^.rollback_to(c), control_mem, sql_alloc, shared_rt
+                )
+                raise err^
+            _ = _run_ok(sp1^.rollback_to(c), control_mem, sql_alloc, shared_rt)
 
-    # Savepoint 2 -> insert id=4 -> release (keeps id=4)
-    var sp2 = _run_ok(tx.savepoint(c), control_mem, sql_alloc, shared_rt)
-    _ = _run_ok(
-        sp2.execute(
-            c,
-            OneShotStatement.static_sql(
-                "INSERT INTO accounts (id, name, balance_cents, rating) VALUES"
-                " (4, 'Carol', 3000, 4.9)"
-            ),
-        ),
-        control_mem,
-        sql_alloc,
-        shared_rt,
-    )
-    _ = _run_ok(sp2^.release(c), control_mem, sql_alloc, shared_rt)
+            # Savepoint 2 -> insert id=4 -> release (keeps id=4)
+            var sp2 = _run_ok(
+                tx.savepoint(c), control_mem, sql_alloc, shared_rt
+            ).take()
+            try:
+                _ = _run_ok(
+                    sp2.execute(
+                        c,
+                        OneShotStatement.static_sql(
+                            "INSERT INTO accounts (id, name, balance_cents,"
+                            " rating) VALUES (4, 'Carol', 3000, 4.9)"
+                        ),
+                    ),
+                    control_mem,
+                    sql_alloc,
+                    shared_rt,
+                )
+            except err:
+                _run_settle(
+                    sp2^.rollback_to(c), control_mem, sql_alloc, shared_rt
+                )
+                raise err^
+            _ = _run_ok(sp2^.release(c), control_mem, sql_alloc, shared_rt)
+        except err:
+            _run_settle(tx^.rollback(c), control_mem, sql_alloc, shared_rt)
+            raise err^
 
-    # Linear commit consumes `tx`!
-    _ = _run_ok(tx^.commit(c), control_mem, sql_alloc, shared_rt)
+        # Linear commit consumes `tx`!
+        _ = _run_ok(tx^.commit(c), control_mem, sql_alloc, shared_rt)
 
-    # Second transaction -> insert id=5 -> linear rollback consumes `tx2`!
-    var tx2 = _run_ok(
-        session.begin_transaction(c), control_mem, sql_alloc, shared_rt
-    )
-    _ = _run_ok(
-        tx2.execute(
-            c,
-            OneShotStatement.static_sql(
-                "INSERT INTO accounts (id, name, balance_cents, rating) VALUES"
-                " (5, 'Aborted', 999, 0.0)"
-            ),
-        ),
-        control_mem,
-        sql_alloc,
-        shared_rt,
-    )
-    _ = _run_ok(tx2^.rollback(c), control_mem, sql_alloc, shared_rt)
+        # Second transaction -> insert id=5 -> linear rollback consumes `tx2`!
+        var tx2 = _run_ok(
+            session.begin_transaction(c), control_mem, sql_alloc, shared_rt
+        ).take()
+        try:
+            _ = _run_ok(
+                tx2.execute(
+                    c,
+                    OneShotStatement.static_sql(
+                        "INSERT INTO accounts (id, name, balance_cents, rating)"
+                        " VALUES (5, 'Aborted', 999, 0.0)"
+                    ),
+                ),
+                control_mem,
+                sql_alloc,
+                shared_rt,
+            )
+        except err:
+            _run_settle(tx2^.rollback(c), control_mem, sql_alloc, shared_rt)
+            raise err^
+        _ = _run_ok(tx2^.rollback(c), control_mem, sql_alloc, shared_rt)
+    except err:
+        _run_settle(session^.close(c), control_mem, sql_alloc, shared_rt)
+        raise err^
     _ = _run_ok(session^.close(c), control_mem, sql_alloc, shared_rt)
 
     # Verify exact rows persisted: id 1, 2, 4 (3 total; id 3 & id 5 rolled back!)
@@ -728,15 +802,20 @@ def test_full_sql_runtime_lifecycle() raises:
         control_mem,
         sql_alloc,
         shared_rt,
-    )
+    ).take()
     var seen = 0
-    while _run_ok(cursor.next(c), control_mem, sql_alloc, shared_rt):
-        var cur_row = cursor.current_row()
-        assert_true(cur_row.get_i64(0) > 0)
-        assert_true(len(cur_row.get_text(1).as_bytes()) > 0)
-        seen += 1
-    assert_equal(seen, 5)
+    try:
+        while _run_ok(cursor.next(c), control_mem, sql_alloc, shared_rt):
+            var cur_row = cursor.current_row()
+            assert_equal(cur_row.column_index("name"), 1)
+            assert_true(cur_row.get_i64(0) > 0)
+            assert_true(len(cur_row.get_text(1).as_bytes()) > 0)
+            seen += 1
+    except err:
+        _run_settle(cursor^.close(c), control_mem, sql_alloc, shared_rt)
+        raise err^
     _ = _run_ok(cursor^.close(c), control_mem, sql_alloc, shared_rt)
+    assert_equal(seen, 5)
 
     # 10. 7-partition memory report & 0 active bytes on teardown!
     var report = client.memory_report()
@@ -767,7 +846,445 @@ def test_full_sql_runtime_lifecycle() raises:
     _ = sealed^
 
 
+comptime _ADD5_SCHEMA = (
+    SqlSchema()
+    .table[
+        "products",
+        SqlCol["id", SQL_INT64, pk=True],
+        SqlCol["slug", SQL_TEXT],
+        SqlCol["price_cents", SQL_INT64],
+        SqlCol["rating", SQL_REAL],
+        SqlCol["active", SQL_BOOL],
+        SqlCol["notes", SQL_TEXT, nullable=True],
+    ]()
+    .table[
+        "orders",
+        SqlCol["id", SQL_INT64, pk=True],
+        SqlCol["product_slug", SQL_TEXT, fk_table="products", fk_col="slug"],
+        SqlCol["status", SQL_TEXT],
+        SqlCol["qty", SQL_INT64],
+    ]()
+)
+
+comptime _ADD5_MIGS = StaticMigrationCatalog[
+    StaticMigrationStep[
+        1,
+        "create_products",
+        "CREATE TABLE products (id INTEGER PRIMARY KEY, slug TEXT NOT NULL UNIQUE, price_cents INTEGER NOT NULL, rating REAL NOT NULL, active INTEGER NOT NULL, notes TEXT)",
+        "DROP TABLE products",
+    ],
+    StaticMigrationStep[
+        2,
+        "create_orders",
+        "CREATE TABLE orders (id INTEGER PRIMARY KEY, product_slug TEXT NOT NULL REFERENCES products(slug), status TEXT NOT NULL, qty INTEGER NOT NULL)",
+        "DROP TABLE orders",
+    ],
+    StaticMigrationStep[
+        3,
+        "add_order_tag",
+        "ALTER TABLE orders ADD COLUMN tag TEXT",
+        "ALTER TABLE orders DROP COLUMN tag",
+    ],
+]
+
+comptime _ADD5_MIGS_PROOF = verify_migrations_comptime[
+    _ADD5_MIGS, verify_reversibility=True
+]()
+
+comptime _Q_INS_PRODUCT = _ADD5_SCHEMA.insert[
+    "products", Cols["id", "slug", "price_cents", "rating", "active", "notes"]
+]()
+comptime _Q_FIND_PRODUCT = (
+    _ADD5_SCHEMA.select[
+        "products", Cols["id", "slug", "price_cents", "rating", "active", "notes"]
+    ]()
+    .where_eq["id"]()
+)
+comptime _Q_UPD_PRODUCT = (
+    _ADD5_SCHEMA.update["products", Cols["price_cents"]]()
+    .where_eq["id"]()
+)
+comptime _Q_CTE_SUMMARY = checked_raw_sql[
+    _ADD5_MIGS,
+    "WITH active_p AS (SELECT id, price_cents FROM products WHERE active = ?)"
+    " SELECT COUNT(*) AS cnt, COALESCE(SUM(price_cents), 0) AS total_cents FROM active_p",
+    expected_params=1,
+]()
+comptime _Q_FIND_VERIFIED = verify_schema_query_comptime[
+    _ADD5_MIGS, type_of(_Q_FIND_PRODUCT)
+]()
+
+comptime _ADD5_CAP = SqlCapacities(
+    max_connections=UInt32(4),
+    sessions=UInt32(6),
+    frames_per_session=UInt32(8),
+    row_lanes=UInt32(2),
+    rows_per_lane=UInt32(8),
+    max_columns_per_row=UInt32(8),
+    bytes_per_row=UInt32(1024),
+    column_name_bytes=UInt32(256),
+    column_type_bytes=UInt32(256),
+    prepared_statements=UInt32(16),
+    statement_sql_bytes=UInt32(1024),
+    statement_bindings=UInt32(16),
+    statement_binding_bytes=UInt32(1024),
+    prepared_batches=UInt32(2),
+    statements_per_batch=UInt32(8),
+    result_outputs=UInt32(2),
+    rows_per_output=UInt32(12),
+    cleanup_buffers=UInt32(8),
+    cleanup_retained_entries=UInt32(4),
+    panic_slots=UInt32(8),
+    panic_bytes_per_message=UInt32(256),
+    recipe_frames=UInt32(16),
+)
+
+
+@fieldwise_init
+struct _ProductRow(Copyable, Movable, UnsafeAuditedCapture):
+    var id: Int64
+    var slug: String
+    var price_cents: Int64
+    var rating: Float64
+    var active: Bool
+    var notes: Optional[String]
+
+    @staticmethod
+    @inline(.always)
+    def audit_capture():
+        pass
+
+
+struct _ProductDecoder(RowDecoder):
+    comptime Output = _ProductRow
+
+    @staticmethod
+    def decode[o: ImmOrigin](row: BorrowedSqlRow[o]) raises SqlError -> _ProductRow:
+        return _ProductRow(
+            CellCodec.i64_positive(row, "id"),
+            CellCodec.choice_text(
+                row, "slug", StaticChoices["espresso", "latte", "cortado"]()
+            ),
+            CellCodec.i64_positive(row, "price_cents"),
+            CellCodec.finite_real(row, "rating"),
+            CellCodec.bool_strict(row, "active"),
+            CellCodec.optional_text(row, "notes"),
+        )
+
+
+struct _SumPricesStep(SqlRowFoldStep):
+    comptime Acc = Int64
+    comptime Ctx = NoneType
+
+    @staticmethod
+    def step[
+        o: ImmOrigin
+    ](mut acc: Int64, row: BorrowedCursorRow[o], _ctx: NoneType) raises SqlError -> Bool:
+        acc += CellCodec.i64(row, "price_cents")
+        return True
+
+
+def _scoped_tx_body(
+    var cap: NoneType,
+    ref tx: SqlTransaction,
+    c: EffectConstruction[SqlError, _SqlEnv],
+) -> Effect[UInt64, SqlError, _SqlEnv]:
+    _ = cap
+    return tx.execute(
+        c,
+        _Q_INS_PRODUCT.bind(
+            Int64(2),
+            String("latte"),
+            Int64(550),
+            Float64(4.8),
+            True,
+            Optional[String](None),
+        ),
+    )
+
+
+def test_addendum5_schema_comptime_verify_and_full_sql_api() raises:
+    # 1. Exact comptime Rust demand check & comptime Turso verification witnesses!
+    comptime ct_demand = comptime_query_sql_demand[_ADD5_CAP]()
+    assert_true(ct_demand.min_total_bytes > 0)
+    assert_true(_ADD5_MIGS_PROOF.reversibility_verified)
+    assert_equal(_ADD5_MIGS_PROOF.step_count, 3)
+    assert_true(_Q_FIND_VERIFIED >= 6)
+    comptime_assert_sql_budget[_ADD5_CAP, ct_demand.min_total_bytes + 524288, 64]()
+
+    var demand = query_sql_demand(_ADD5_CAP)
+    var budget = SqlSegmentBudget(
+        total_segment_bytes=demand.min_total_bytes + 524288,
+        alignment=64,
+        meta_bytes=demand.min_meta_bytes + 65536,
+        sessions_bytes=demand.min_sessions_bytes + 32768,
+        row_lanes_bytes=demand.min_row_lanes_bytes + 65536,
+        statements_bytes=demand.min_statements_bytes + 32768,
+        batches_bytes=demand.min_batches_bytes + 32768,
+        rows_bytes=demand.min_rows_bytes + 32768,
+        cleanup_bytes=demand.min_cleanup_bytes + 32768,
+    )
+    var align = budget.alignment
+    var tokio_seg_bytes = 1024 * 1024
+    var tokio_part = Partition[_TokioSeg](1, tokio_seg_bytes, alignment=align)
+    var sql_part = Partition[_SqlSeg](
+        1, budget.total_segment_bytes, alignment=align
+    )
+    var control_part = Partition[_ControlSeg](512, 4096, alignment=64)
+    var copy_part = Partition[_CopySeg](16, 1024, alignment=64)
+    var root_bytes = (
+        PreparedMemory.storage_bytes(0, 0, align)
+        + tokio_part.storage_bytes()
+        + sql_part.storage_bytes()
+        + control_part.storage_bytes()
+        + copy_part.storage_bytes()
+        + 4 * align
+    )
+    var plan = MemoryPlan(root_bytes, alignment=align)
+    var tokio_reg = plan.partition(tokio_part)
+    var sql_reg = plan.partition(sql_part)
+    var control_reg = plan.partition(control_part)
+    var copy_reg = plan.partition(copy_part)
+    var sealed = plan^.seal()
+
+    var tokio_mem = tokio_reg.select(RegionKey[_TokioSeg]()).try_clone()
+    var sql_mem = sql_reg.select(RegionKey[_SqlSeg]()).try_clone()
+    var control_mem = control_reg.select(RegionKey[_ControlSeg]()).try_clone()
+    var copy_mem = copy_reg.select(RegionKey[_CopySeg]()).try_clone()
+    var tokio_alloc = RegionAllocator(tokio_mem)
+    var sql_alloc = RegionAllocator(sql_mem)
+
+    var standalone_rt = SqlTokioRuntime.prepare(
+        tokio_alloc,
+        control_mem,
+        tokio_seg_bytes,
+        align,
+        _test_tokio_config(),
+    )
+    var shared_rt = standalone_rt.shared_runtime(control_mem)
+    var opts = _in_memory_options(ack_native=True)
+    var client = SqlClient.open(
+        sql_alloc, control_mem, shared_rt, _ADD5_CAP, budget, opts
+    )
+    var c = EffectConstruction[SqlError, _SqlEnv](
+        control_mem.try_clone(), _on_mem
+    )
+
+    # 2. Migrator: initialize -> plan_up -> up -> two-phase plan_down/down -> re-up!
+    var steps = _ADD5_MIGS.to_migration_steps()
+    var migrator = SqlMigrator.create(
+        client, "", steps, allow_local_maintenance=True
+    )
+    _ = _run_ok(migrator.initialize(c), control_mem, sql_alloc, shared_rt)
+    var pending = _run_ok(migrator.plan_up(c), control_mem, sql_alloc, shared_rt)
+    assert_equal(len(pending), 3)
+    assert_equal(pending[0], Int64(1))
+    assert_equal(pending[2], Int64(3))
+    _ = pending^
+
+    var up_n = _run_ok(migrator.migrate_up(c), control_mem, sql_alloc, shared_rt)
+    assert_equal(up_n, UInt64(3))
+
+    var dplan = _run_ok(
+        migrator.plan_down(c, 1), control_mem, sql_alloc, shared_rt
+    ).take()
+    var dplan_len = dplan.len()
+    var dplan_ver0: Int64
+    try:
+        dplan_ver0 = dplan.version_at(0)
+    except err:
+        dplan^.discard()
+        raise err
+    var rev_n = _run_ok(
+        migrator.down(c, dplan^), control_mem, sql_alloc, shared_rt
+    )
+    assert_equal(dplan_len, 1)
+    assert_equal(dplan_ver0, Int64(3))
+    assert_equal(rev_n, UInt64(1))
+    _ = _run_ok(migrator.migrate_up(c), control_mem, sql_alloc, shared_rt)
+
+    # 3. Async inspect_dirty_effect + binary SHA-384 checksum + interactive locked-tx recovery!
+    var clean_dirty = _run_ok(
+        migrator.inspect_dirty_effect(c), control_mem, sql_alloc, shared_rt
+    )
+    assert_false(clean_dirty.present)
+    _ = _run_ok(
+        client.execute(
+            c,
+            OneShotStatement.static_sql(
+                "UPDATE _sqlx_migrations SET success = 0 WHERE version = 3"
+            ),
+        ),
+        control_mem,
+        sql_alloc,
+        shared_rt,
+    )
+    var dirty_now = _run_ok(
+        migrator.inspect_dirty_effect(c), control_mem, sql_alloc, shared_rt
+    )
+    assert_true(dirty_now.present)
+    assert_equal(dirty_now.version, Int64(3))
+    assert_true(len(dirty_now.checksum_bytes()) > 0)
+    assert_equal(len(dirty_now.checksum_hex().as_bytes()), len(dirty_now.checksum_bytes()) * 2)
+
+    var rec_sess = _run_ok(
+        migrator.begin_recovery(c), control_mem, sql_alloc, shared_rt
+    ).take()
+    var rec_info_present: Bool
+    var rec_cnt: Int64
+    try:
+        var rec_info = rec_sess.dirty_info()
+        rec_info_present = rec_info.present
+        rec_cnt = _run_ok(
+            rec_sess.scalar_i64(
+                c, OneShotStatement.static_sql("SELECT COUNT(*) FROM products")
+            ),
+            control_mem,
+            sql_alloc,
+            shared_rt,
+        )
+    except err:
+        rec_sess^.discard()
+        raise err^
+    _ = _run_ok(
+        rec_sess^.settle(c, RecoveryDecision.step_applied),
+        control_mem,
+        sql_alloc,
+        shared_rt,
+    )
+    assert_true(rec_info_present)
+    assert_equal(rec_cnt, Int64(0))
+    _ = migrator^
+
+    # 4. Schema-typed insert + first_decoded + RowDecoder/CellCodec + scalar_f64 + checked_raw_sql CTE + fold_rows!
+    _ = _run_ok(
+        client.execute(
+            c,
+            _Q_INS_PRODUCT.bind(
+                Int64(1),
+                String("espresso"),
+                Int64(450),
+                Float64(4.9),
+                True,
+                Optional[String](String("single origin")),
+            ),
+        ),
+        control_mem,
+        sql_alloc,
+        shared_rt,
+    )
+    # Scoped `with_transaction_effect` inserts row 2 and commits + closes session automatically!
+    var tx_aff = _run_ok(
+        with_transaction_effect[NoneType, UInt64, _SqlEnv, _scoped_tx_body](
+            c,
+            client,
+            SqlTransactionMode.immediate,
+            None,
+        ),
+        control_mem,
+        sql_alloc,
+        shared_rt,
+    )
+    assert_equal(tx_aff, UInt64(1))
+
+    var decoded_opt = _run_ok(
+        client.first_decoded[_ProductDecoder](c, _Q_FIND_PRODUCT.bind(Int64(1))),
+        control_mem,
+        sql_alloc,
+        shared_rt,
+    )
+    assert_true(Bool(decoded_opt))
+    if case .some(ref p) = decoded_opt:
+        assert_equal(p.slug, "espresso")
+        assert_equal(p.price_cents, Int64(450))
+        assert_true(p.active)
+
+    var r_f64 = _run_ok(
+        client.scalar_f64(
+            c,
+            OneShotStatement.static_sql(
+                "SELECT rating FROM products WHERE id = 1"
+            ),
+        ),
+        control_mem,
+        sql_alloc,
+        shared_rt,
+    )
+    assert_true(r_f64 > Float64(4.8))
+
+    var cte_rows = _run_ok(
+        client.query_rows(c, _Q_CTE_SUMMARY.bind(Int64(1))),
+        control_mem,
+        sql_alloc,
+        shared_rt,
+    )
+    assert_equal(cte_rows.row(0).get_i64(0), Int64(2))
+    assert_equal(cte_rows.row(0).get_i64(1), Int64(1000))
+    _ = cte_rows^
+
+    var folded_total = _run_ok(
+        client.fold_rows[_SumPricesStep](
+            c,
+            OneShotStatement.static_sql("SELECT price_cents FROM products"),
+            Int64(0),
+            None,
+        ),
+        control_mem,
+        sql_alloc,
+        shared_rt,
+    )
+    assert_equal(folded_total, Int64(1000))
+
+    # 5. Row-returning `batch_with_results` + runtime `verify_catalog_and_queries_effect`!
+    var rb = SqlBatch()
+    rb.push(_Q_UPD_PRODUCT.bind(Int64(475), Int64(1)))
+    rb.push(_Q_FIND_PRODUCT.bind(Int64(1)))
+    var br = _run_ok(
+        client.batch_with_results(c, rb^), control_mem, sql_alloc, shared_rt
+    )
+    assert_true(br.len() >= 2)
+    assert_equal(br.total_rows_affected(), UInt64(1))
+    _ = br^
+
+    var vqueries = List[SqlVerificationQuery]()
+    vqueries.append(
+        SqlVerificationQuery(
+            String("find_product"),
+            _Q_FIND_PRODUCT.sql_string(),
+            Int64(1),
+        )
+    )
+    var vrep = _run_ok(
+        verify_catalog_and_queries_effect(
+            client,
+            c,
+            String(""),
+            _ADD5_MIGS.to_migration_steps(),
+            vqueries^,
+            True,
+        ),
+        control_mem,
+        sql_alloc,
+        shared_rt,
+    )
+    assert_equal(vrep.migrations_applied, 3)
+    assert_equal(vrep.queries_verified, 1)
+    assert_true(vrep.reversibility_verified)
+
+    client.close()
+    _ = client^
+    assert_equal(sql_mem.usage().active, 0)
+    _ = c^
+    _ = shared_rt^
+    _ = standalone_rt^
+    assert_equal(tokio_mem.usage().active, 0)
+    assert_equal(control_mem.usage().active, 0)
+    assert_equal(copy_mem.usage().active, 0)
+    _ = sealed^
+
+
 def main() raises:
     test_comptime_validators_and_demand()
     test_full_sql_runtime_lifecycle()
+    test_addendum5_schema_comptime_verify_and_full_sql_api()
     print("PASS: test_sql_runtime")

@@ -44,8 +44,8 @@ pub use sqlx_turso_core::{
     TursoDatabaseError, TursoDatabaseTarget, TursoDescribeExt, TursoEncryptionOptions,
     TursoExecutor, TursoExperimentalFeature, TursoExperimentalFeatures, TursoIo, TursoMemoryId,
     TursoNativeTransaction, TursoPool, TursoPoolOptions, TursoQueryResult, TursoRow,
-    TursoStatement, TursoSyncOptions, TursoTransaction, TursoTransactionManager, TursoTypeChecking,
-    TursoTypeInfo, TursoValue, TursoValueRef,
+    TursoStatement, TursoSyncOptions, TursoTransaction, TursoTransactionManager,
+    TursoTransactionMode, TursoTypeChecking, TursoTypeInfo, TursoValue, TursoValueRef,
 };
 
 /// The exact native Turso crate used by this adapter.

@@ -11,7 +11,7 @@
 """
 
 from std.collections.string import StringSpan
-from effect import HasMemory, RegionAllocation, RegionAllocator
+from effect import RegionAllocation, RegionAllocator
 from effect.core.capture import UnsafeAuditedCapture
 from asgi import (
     ASGI_ROUTE_SEG_CAPTURE,
@@ -514,7 +514,7 @@ def route_path_ffi[
 # ---------------------------------------------------------------------------
 
 
-def application_url[R: HasMemory & Deinitable](req: MerRequest[R]) -> String:
+def application_url(req: MerRequest) -> String:
     """Return `scheme://host[root_path]` (normalized without trailing slash) for `req`.
     """
     var scheme = req.scheme()
@@ -589,10 +589,9 @@ def route_url[
     Cfg: MerConfigSpec,
     RouteName: StaticString,
     ProvidedCaptures: PathList,
-    R: HasMemory & Deinitable,
     E: Movable & Deinitable = NoneType,
 ](
-    req: MerRequest[R],
+    req: MerRequest,
     dispatcher: MerUrlDispatcher,
     params: List[MerUrlParam] = List[MerUrlParam](),
     query: List[MerUrlParam] = List[MerUrlParam](),
@@ -613,8 +612,8 @@ def route_url[
 
 
 def _resolve_current_route[
-    R: HasMemory & Deinitable, E: Movable & Deinitable
-](req: MerRequest[R], dispatcher: MerUrlDispatcher) raises MerError[
+    E: Movable & Deinitable
+](req: MerRequest, dispatcher: MerUrlDispatcher) raises MerError[
     E
 ] -> MerCompiledRoute:
     var rname = req.matched_route_name()
@@ -641,9 +640,9 @@ def _upsert_url_param(
     merged.append(MerUrlParam(name, value))
 
 
-def _merge_current_matchdict[
-    R: HasMemory & Deinitable
-](req: MerRequest[R], overrides: List[MerUrlParam]) -> List[MerUrlParam]:
+def _merge_current_matchdict(
+    req: MerRequest, overrides: List[MerUrlParam]
+) -> List[MerUrlParam]:
     var merged = List[MerUrlParam](
         capacity=len(req._matchdict) + len(overrides)
     )
@@ -667,9 +666,9 @@ def _merge_current_matchdict[
 
 
 def current_route_path[
-    R: HasMemory & Deinitable, E: Movable & Deinitable = NoneType
+    E: Movable & Deinitable = NoneType
 ](
-    req: MerRequest[R],
+    req: MerRequest,
     dispatcher: MerUrlDispatcher,
     overrides: List[MerUrlParam] = List[MerUrlParam](),
     query: List[MerUrlParam] = List[MerUrlParam](),
@@ -677,7 +676,7 @@ def current_route_path[
 ) raises MerError[E] -> String:
     """Generate a reverse path for `req`'s matched route, merging `req` matchdict with `overrides`.
     """
-    var route = _resolve_current_route[R, E](req, dispatcher)
+    var route = _resolve_current_route[E](req, dispatcher)
     var merged = _merge_current_matchdict(req, overrides)
     return _build_path_for_route_preferring_table[E](
         dispatcher, route, merged, query, anchor, req.payload_allocator()
@@ -685,9 +684,9 @@ def current_route_path[
 
 
 def current_route_url[
-    R: HasMemory & Deinitable, E: Movable & Deinitable = NoneType
+    E: Movable & Deinitable = NoneType
 ](
-    req: MerRequest[R],
+    req: MerRequest,
     dispatcher: MerUrlDispatcher,
     overrides: List[MerUrlParam] = List[MerUrlParam](),
     query: List[MerUrlParam] = List[MerUrlParam](),
@@ -695,9 +694,7 @@ def current_route_url[
 ) raises MerError[E] -> String:
     """Generate an absolute reverse URL for `req`'s matched route with optional capture overrides.
     """
-    var path = current_route_path[R, E](
-        req, dispatcher, overrides, query, anchor
-    )
+    var path = current_route_path[E](req, dispatcher, overrides, query, anchor)
     return application_url(req) + path
 
 
@@ -707,7 +704,7 @@ def current_route_url[
 
 
 struct MerBoundUrls[
-    Cfg: MerConfigSpec, R: HasMemory & Deinitable, o: ImmOrigin
+    Cfg: MerConfigSpec, o: ImmOrigin
 ](Copyable, ImplicitlyCopyable, Movable):
     """Zero-copy request-bound Pyramid `URLMethodsMixin` facade created via `ROUTES.bind(req)`.
 
@@ -715,9 +712,9 @@ struct MerBoundUrls[
     with zero repeated config type parameters.
     """
 
-    var _req: Pointer[MerRequest[Self.R], Self.o]
+    var _req: Pointer[MerRequest, Self.o]
 
-    def __init__(out self, req: Pointer[MerRequest[Self.R], Self.o]):
+    def __init__(out self, req: Pointer[MerRequest, Self.o]):
         self._req = req
 
     def _pregenerated_locale_value(self) -> String:
@@ -1066,22 +1063,18 @@ struct MerRoutes[Cfg: MerConfigSpec](Copyable, ImplicitlyCopyable, Movable):
         ]()
         return url_join_static_path_comptime[prefix, Subpath]()
 
-    def bind[
-        R: HasMemory & Deinitable
-    ](self, req: MerRequest[R]) -> MerBoundUrls[Self.Cfg, R, origin_of(req)]:
+    def bind(self, req: MerRequest) -> MerBoundUrls[Self.Cfg, origin_of(req)]:
         """Zero-copy bind `req` to this route configuration for full Pyramid `URLMethodsMixin` ergonomics.
         """
-        return MerBoundUrls[Self.Cfg, R, origin_of(req)](Pointer(to=req))
+        return MerBoundUrls[Self.Cfg, origin_of(req)](Pointer(to=req))
 
     def route_path[
-        R: HasMemory & Deinitable,
-        //,
         RouteName: StaticString,
         *Ps: RouteParamSpec,
         E: Movable & Deinitable = NoneType,
     ](
         self,
-        req: MerRequest[R],
+        req: MerRequest,
         *params: *Ps,
         elements: List[String] = List[String](),
         query: List[QueryParam] = List[QueryParam](),
@@ -1100,14 +1093,12 @@ struct MerRoutes[Cfg: MerConfigSpec](Copyable, ImplicitlyCopyable, Movable):
         )
 
     def route_url[
-        R: HasMemory & Deinitable,
-        //,
         RouteName: StaticString,
         *Ps: RouteParamSpec,
         E: Movable & Deinitable = NoneType,
     ](
         self,
-        req: MerRequest[R],
+        req: MerRequest,
         *params: *Ps,
         elements: List[String] = List[String](),
         query: List[QueryParam] = List[QueryParam](),
@@ -1131,13 +1122,11 @@ struct MerRoutes[Cfg: MerConfigSpec](Copyable, ImplicitlyCopyable, Movable):
         return req._origin_with_overrides(scheme, host, port, app_url) + rel
 
     def static_url[
-        R: HasMemory & Deinitable,
-        //,
         Name: StaticString,
         E: Movable & Deinitable = NoneType,
     ](
         self,
-        req: MerRequest[R],
+        req: MerRequest,
         subpath: StringSpan,
         query: List[QueryParam] = List[QueryParam](),
         anchor: StringSpan = StaticString(""),
@@ -1153,14 +1142,12 @@ struct MerRoutes[Cfg: MerConfigSpec](Copyable, ImplicitlyCopyable, Movable):
         )
 
     def redirect[
-        R: HasMemory & Deinitable,
-        //,
         RouteName: StaticString,
         *Ps: RouteParamSpec,
         E: Movable & Deinitable = NoneType,
     ](
         self,
-        req: MerRequest[R],
+        req: MerRequest,
         *params: *Ps,
         status_code: UInt16 = UInt16(302),
         elements: List[String] = List[String](),
@@ -1181,14 +1168,12 @@ struct MerRoutes[Cfg: MerConfigSpec](Copyable, ImplicitlyCopyable, Movable):
         return req.redirect(loc, status_code=status_code)
 
     def see_other[
-        R: HasMemory & Deinitable,
-        //,
         RouteName: StaticString,
         *Ps: RouteParamSpec,
         E: Movable & Deinitable = NoneType,
     ](
         self,
-        req: MerRequest[R],
+        req: MerRequest,
         *params: *Ps,
         elements: List[String] = List[String](),
         query: List[QueryParam] = List[QueryParam](),

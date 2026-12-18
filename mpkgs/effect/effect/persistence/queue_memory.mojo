@@ -120,7 +120,7 @@ def _replace(
 
 
 struct _QueueGate[capacity: Int, origin: ImmOrigin](Movable):
-    var state: Pointer[_QueueState[Self.capacity], MutUntrackedOrigin]
+    var state: Pointer[_QueueState[Self.capacity], MutUnsafeUntrackedOrigin]
     var owner: ImmPointer[SharedSlot[_QueueState[Self.capacity]], Self.origin]
     var token: Int
 

@@ -1,3 +1,4 @@
+# expected-error: ServerLimits: every region percentage must be in 0..=100
 """Negative proof #21: Negative or > 100 ServerLimits region percentage MUST fail to compile."""
 
 from mer import Configurator, GET, MB, ServerLimits

@@ -1,11 +1,13 @@
-"""Pyramid 2.0 security policies, ACL lineage authorization, `effect_server_identity`
-integration, and CSRF protection for `@mpkgs/mer` (`mer.security`).
+"""Effectful Pyramid 2.0 security policies, ACL lineage authorization,
+`effect_server_identity` integration (`IdentitySecurityPolicy`,
+`LiveIdentitySecurityPolicy`, `remember`, `forget`, `has_permission_effect`), and
+`ProtectedRequestGrant`-backed CSRF protection for `@mpkgs/mer` (`mer.security`).
 """
 
 from .policy import (
     AllowAllSecurityPolicy,
     DenyAllSecurityPolicy,
-    MerCallableSecurityPolicy,
+    MerAuthHeaders,
     MerIdentity,
     MerPermissionResult,
     MerSecurityPolicy,
@@ -25,13 +27,19 @@ from .acl import (
     Everyone,
     MerAclAce,
     MerStaticAclAce,
+    principals_allowed_by_permission,
 )
 from .identity_adapter import (
     IdentitySecurityPolicy,
+    LiveIdentitySecurityPolicy,
     asgi_method_mask_to_identity_mask,
+    build_identity_asgi_hook,
     build_protected_route_rules,
+    forget,
     format_uuid16_rfc4122,
+    has_permission_effect,
     project_scope_grant_to_identity,
+    remember,
 )
 from .csrf import (
     DEFAULT_CSRF_HEADER,

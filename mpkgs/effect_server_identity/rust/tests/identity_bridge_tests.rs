@@ -29,15 +29,16 @@ use effect::memory::{MemoryError, MetadataLock};
 use effect_server::native::http;
 use effect_server_identity::native::identity::models::UserId;
 use effect_server_identity_bridge::abi::{
-    CAP_ADMIN, CAP_CONSENT, CAP_CONTACT, CAP_EXTERNAL, CAP_KEYRING, CAP_PASSWORD, CAP_REQUESTS,
-    CAP_SESSIONS, CAP_SNAPSHOTS, COOKIE_AUTH_AUTHENTICATED, COOKIE_AUTH_REJECTED,
-    COOKIE_SAMESITE_LAX, EXT_IDENTITY_GRANT, IdentityAsgiHookConfig, IdentityCapacities,
-    IdentityConfig, IdentityDemand, IdentityMemoryReport, IdentityProtectedRoute,
-    IdentitySegmentBudget, IdentityStatus, LOGIN_OUTCOME_COMPLETED, LOGIN_OUTCOME_PENDING,
-    PERM_OP_ACCOUNTS_READ, PERM_OP_MEMBERSHIP_ADD, PERM_OP_ROLE_CLAIM_ADD, PERM_OP_ROLE_CREATE,
-    PERM_OP_ROLE_DELETE, PERM_OP_ROLE_RENAME, PERM_OP_ROLES_READ, PERM_TARGET_ACCOUNT,
-    PERM_TARGET_ACCOUNTS, PERM_TARGET_ROLE, PERM_TARGET_ROLES, POL_BEARER, POL_BROWSER_CSRF,
-    POL_COOKIES, POL_MFA, POL_PASSKEYS,
+    AUTH_REQ_ROLE, CAP_ADMIN, CAP_CONSENT, CAP_CONTACT, CAP_EXTERNAL, CAP_KEYRING, CAP_PASSWORD,
+    CAP_REQUESTS, CAP_SESSIONS, CAP_SNAPSHOTS, COOKIE_AUTH_AUTHENTICATED, COOKIE_AUTH_REJECTED,
+    COOKIE_SAMESITE_LAX, EXT_IDENTITY_GRANT, IdentityAdminPolicyRule, IdentityAsgiHookConfig,
+    IdentityCapacities, IdentityConfig, IdentityDemand, IdentityMemoryReport,
+    IdentityProtectedRoute, IdentitySegmentBudget, IdentityStatus, LOGIN_OUTCOME_COMPLETED,
+    LOGIN_OUTCOME_PENDING, PERM_OP_ACCOUNT_MUTATION, PERM_OP_ACCOUNTS_READ, PERM_OP_MEMBERSHIP_ADD,
+    PERM_OP_MEMBERSHIP_REMOVE, PERM_OP_ROLE_CLAIM_ADD, PERM_OP_ROLE_CLAIM_REMOVE,
+    PERM_OP_ROLE_CREATE, PERM_OP_ROLE_DELETE, PERM_OP_ROLE_RENAME, PERM_OP_ROLES_READ,
+    PERM_TARGET_ACCOUNT, PERM_TARGET_ACCOUNTS, PERM_TARGET_ROLE, PERM_TARGET_ROLES, POL_BEARER,
+    POL_BROWSER_CSRF, POL_COOKIES, POL_MFA, POL_PASSKEYS,
 };
 use effect_server_identity_bridge::backend::RegionalRecordTable;
 use effect_server_identity_bridge::demand::{
@@ -50,7 +51,9 @@ use effect_server_identity_bridge::memory::{
     REGION_ID_META, REGION_ID_RECORDS, prepare_identity_segment, volatile_zero_bytes,
 };
 use effect_server_identity_bridge::ops::IdentityResultBuf;
-use effect_server_identity_bridge::service::{IdentityBridgeHandle, ParsedIdentityConfig};
+use effect_server_identity_bridge::service::{
+    IdentityBridgeHandle, ParsedBootstrapPlan, ParsedIdentityConfig,
+};
 use effect_server_identity_bridge::{
     effect_identity_create_memory, effect_identity_destroy, effect_identity_grant_active_count,
     effect_identity_grant_release, effect_identity_install_asgi_hook,
@@ -222,7 +225,7 @@ unsafe extern "C" fn tracked_drop_ctx(ctx: *mut c_void) {
     state.dropped.fetch_add(1, Ordering::SeqCst);
 }
 
-fn default_capacities(pw_workers: u32) -> IdentityCapacities {
+const fn default_capacities(pw_workers: u32) -> IdentityCapacities {
     IdentityCapacities {
         workflow_admission: 8,
         password_workers: pw_workers,
@@ -240,7 +243,7 @@ fn default_capacities(pw_workers: u32) -> IdentityCapacities {
     }
 }
 
-fn demand_to_budget(demand: &IdentityDemand, extra: usize) -> IdentitySegmentBudget {
+const fn demand_to_budget(demand: &IdentityDemand, extra: usize) -> IdentitySegmentBudget {
     IdentitySegmentBudget {
         total_segment_bytes: demand.min_total_segment_bytes + extra,
         alignment: demand.required_alignment,
@@ -253,6 +256,29 @@ fn demand_to_budget(demand: &IdentityDemand, extra: usize) -> IdentitySegmentBud
     }
 }
 
+fn admin_policy_rules_for_role(role: &[u8]) -> [IdentityAdminPolicyRule; 10] {
+    let make = |op_kind: u8| IdentityAdminPolicyRule {
+        op_kind,
+        req_kind: AUTH_REQ_ROLE,
+        require_recent: 0,
+        pad: [0; 5],
+        primary: MojoSlice::from_bytes(role),
+        secondary: MojoSlice::empty(),
+    };
+    [
+        make(PERM_OP_ACCOUNTS_READ),
+        make(PERM_OP_ACCOUNT_MUTATION),
+        make(PERM_OP_MEMBERSHIP_ADD),
+        make(PERM_OP_MEMBERSHIP_REMOVE),
+        make(PERM_OP_ROLES_READ),
+        make(PERM_OP_ROLE_CREATE),
+        make(PERM_OP_ROLE_RENAME),
+        make(PERM_OP_ROLE_DELETE),
+        make(PERM_OP_ROLE_CLAIM_ADD),
+        make(PERM_OP_ROLE_CLAIM_REMOVE),
+    ]
+}
+
 fn default_parsed_config(iterations: u32) -> TestResult<ParsedIdentityConfig> {
     let xml = keyring_xml_v1();
     let scheme = "Identity.Test";
@@ -262,6 +288,7 @@ fn default_parsed_config(iterations: u32) -> TestResult<ParsedIdentityConfig> {
     let rp_name = "Identity Test";
     let ext_secret = "super-secret-external-hmac-key";
     let owner = "identity-test-host";
+    let admin_rules = admin_policy_rules_for_role(b"SuperAdmin");
     let raw = IdentityConfig {
         self_lifetime_secs: 600,
         recent_lifetime_secs: 180,
@@ -286,6 +313,9 @@ fn default_parsed_config(iterations: u32) -> TestResult<ParsedIdentityConfig> {
         passkey_origin: MojoSlice::from_bytes(origin.as_bytes()),
         external_shared_secret: MojoSlice::from_bytes(ext_secret.as_bytes()),
         key_repo_owner: MojoSlice::from_bytes(owner.as_bytes()),
+        default_registration_roles: MojoSlice::empty(),
+        admin_policies_ptr: admin_rules.as_ptr(),
+        admin_policies_len: admin_rules.len(),
     };
     ParsedIdentityConfig::from_abi(&raw).map_err(|e| format!("valid ParsedIdentityConfig: {e:?}"))
 }
@@ -587,7 +617,45 @@ async fn run_complete_identity_workflow_suite(
     assert_eq!(after_revoke.status, IdentityStatus::Ok.as_i32());
     assert_eq!(after_revoke.bool_val, 0);
 
-    // 7. Admin roles, claims, memberships, and scoped pagination
+    // 7. Admin roles, claims, memberships, and scoped pagination:
+    // First prove an unprivileged account CANNOT self-authorize admin ops!
+    let denied_create = inner
+        .op_authorize_once(
+            cookie_actor_gid,
+            "roles.create".to_owned(),
+            "roles".to_owned(),
+            PERM_TARGET_ROLES,
+            [0; 16],
+            PERM_OP_ROLE_CREATE,
+            false,
+        )
+        .await;
+    assert_eq!(denied_create.status, IdentityStatus::Unauthorized.as_i32());
+
+    // Now bootstrap the SuperAdmin role onto alice via the single-use startup bootstrap gate.
+    let boot_gid = inner
+        .acquire_bootstrap_grant()
+        .map_err(|e| format!("acquire bootstrap grant: {e:?}"))?;
+    assert_eq!(
+        inner.acquire_bootstrap_grant().err(),
+        Some(IdentityStatus::Unauthorized)
+    );
+    let boot_res = inner
+        .op_bootstrap_apply(
+            boot_gid,
+            ParsedBootstrapPlan {
+                roles: vec!["SuperAdmin".to_owned()],
+                role_claims: Vec::new(),
+                accounts: vec![(
+                    "alice".to_owned(),
+                    "NewerPass-456!".to_owned(),
+                    vec!["SuperAdmin".to_owned()],
+                )],
+            },
+        )
+        .await;
+    assert_eq!(boot_res.status, IdentityStatus::Ok.as_i32());
+
     let p_create = inner
         .op_authorize_once(
             cookie_actor_gid,
@@ -1271,6 +1339,9 @@ fn demand_and_budget_refusal_isolation() -> TestResult {
         passkey_origin: MojoSlice::from_bytes(b"http://localhost"),
         external_shared_secret: MojoSlice::from_bytes(b"secret"),
         key_repo_owner: MojoSlice::from_bytes(b"owner"),
+        default_registration_roles: MojoSlice::empty(),
+        admin_policies_ptr: core::ptr::null(),
+        admin_policies_len: 0,
     };
     let vt_bad = TrackedAllocState::vtable(&id_alloc);
     let mut out_status = -1;
@@ -1426,7 +1497,7 @@ unsafe extern "C" fn slab_dealloc(ctx: *mut c_void, _ptr: *mut u8, _size: usize,
     state.in_use.store(false, Ordering::SeqCst);
 }
 
-unsafe extern "C" fn slab_drop(_ctx: *mut c_void) {}
+const unsafe extern "C" fn slab_drop(_ctx: *mut c_void) {}
 
 #[test]
 fn security_and_record_buffers_zeroed_on_drop() -> TestResult {
@@ -1762,12 +1833,12 @@ unsafe extern "C" fn test_asgi_on_start(
     AsgiStatus::DoneQuickReply.as_i32()
 }
 
-unsafe extern "C" fn noop_poll(_: *mut c_void) -> i32 {
+const unsafe extern "C" fn noop_poll(_: *mut c_void) -> i32 {
     AsgiStatus::Ok.as_i32()
 }
-unsafe extern "C" fn noop_cancel(_: *mut c_void) {}
-unsafe extern "C" fn noop_destroy(_: *mut c_void) {}
-unsafe extern "C" fn noop_wake(_: *mut c_void) {}
+const unsafe extern "C" fn noop_cancel(_: *mut c_void) {}
+const unsafe extern "C" fn noop_destroy(_: *mut c_void) {}
+const unsafe extern "C" fn noop_wake(_: *mut c_void) {}
 
 async fn send_http1_request(
     port: u16,
@@ -1907,6 +1978,7 @@ fn identity_asgi_hook_end_to_end_live_http() -> TestResult {
     let id_budget = demand_to_budget(&id_demand, 0);
     let id_alloc = TrackedAllocState::new(id_budget.total_segment_bytes + 64 * 1024);
     let xml = keyring_xml_v1();
+    let id_admin_rules = admin_policy_rules_for_role(b"SuperAdmin");
     let raw_id_cfg = IdentityConfig {
         self_lifetime_secs: 600,
         recent_lifetime_secs: 180,
@@ -1931,6 +2003,9 @@ fn identity_asgi_hook_end_to_end_live_http() -> TestResult {
         passkey_origin: MojoSlice::from_bytes(b"http://localhost"),
         external_shared_secret: MojoSlice::from_bytes(b"super-secret-external-hmac-key"),
         key_repo_owner: MojoSlice::from_bytes(b"identity-test-host"),
+        default_registration_roles: MojoSlice::empty(),
+        admin_policies_ptr: id_admin_rules.as_ptr(),
+        admin_policies_len: id_admin_rules.len(),
     };
     let id_vt = TrackedAllocState::vtable(&id_alloc);
     let mut id_status = -1;
@@ -1978,7 +2053,28 @@ fn identity_asgi_hook_end_to_end_live_http() -> TestResult {
             let a_gid = sp_a.primary_grant_id;
             unsafe { effect_identity_grant_release(id_handle_ptr, sp_a.secondary_grant_id) };
 
-            // Create Admin role, attach permission claim, assign to admin_user BEFORE minting cookie!
+            // Bootstrap SuperAdmin onto admin_user via single-use startup bootstrap gate.
+            let boot_gid = inner
+                .acquire_bootstrap_grant()
+                .map_err(|e| format!("acquire bootstrap: {e:?}"))?;
+            let boot_res = inner
+                .op_bootstrap_apply(
+                    boot_gid,
+                    ParsedBootstrapPlan {
+                        roles: vec!["SuperAdmin".to_owned()],
+                        role_claims: Vec::new(),
+                        accounts: vec![(
+                            "admin_user".to_owned(),
+                            "AdminPass-123!".to_owned(),
+                            vec!["SuperAdmin".to_owned()],
+                        )],
+                    },
+                )
+                .await;
+            assert_eq!(boot_res.status, IdentityStatus::Ok.as_i32());
+
+            // Create Admin role, attach permission claim `orders.write` ONLY as a role claim,
+            // and assign Admin to admin_user BEFORE minting cookie (proves role-claim projection!).
             let p_cr = inner
                 .op_authorize_once(
                     a_gid,
@@ -2035,12 +2131,35 @@ fn identity_asgi_hook_end_to_end_live_http() -> TestResult {
                     true,
                 )
                 .await;
-            let uc_res = inner
+            // Prove bare SelfGrant is REJECTED by op_mutate_user_claim, while PermissionGrant succeeds!
+            let uc_bad = inner
                 .op_mutate_user_claim(
                     a_gid,
                     uid(admin_uid)?,
-                    "permission".to_owned(),
-                    "orders.write".to_owned(),
+                    "department".to_owned(),
+                    "ops".to_owned(),
+                    true,
+                )
+                .await;
+            assert_eq!(uc_bad.status, IdentityStatus::Unauthorized.as_i32());
+            let p_uc = inner
+                .op_authorize_once(
+                    a_gid,
+                    "accounts.claim.add".to_owned(),
+                    "accounts".to_owned(),
+                    PERM_TARGET_ACCOUNT,
+                    *admin_uid.as_bytes(),
+                    PERM_OP_ACCOUNT_MUTATION,
+                    false,
+                )
+                .await;
+            assert_eq!(p_uc.status, IdentityStatus::Ok.as_i32());
+            let uc_res = inner
+                .op_mutate_user_claim(
+                    p_uc.primary_grant_id,
+                    uid(admin_uid)?,
+                    "department".to_owned(),
+                    "ops".to_owned(),
                     true,
                 )
                 .await;
@@ -2430,21 +2549,29 @@ fn sqlx_shared_kernel_and_combined_migrations() -> TestResult {
         cleanup_bytes: sql_demand.min_cleanup_bytes,
     };
     let sql_alloc = TrackedAllocState::new(sql_budget.total_segment_bytes + 128 * 1024);
-    let db_path = std::env::temp_dir().join(format!("effect-id-bridge-{}.sqlite", Uuid::new_v4()));
+    let db_path = std::env::temp_dir().join(format!("effect-id-bridge-{}.db", Uuid::new_v4()));
     let db_path_str = db_path.to_string_lossy().into_owned();
     let sql_opts = SqlConnectOptions {
         url_or_path: MojoSlice::from_bytes(db_path_str.as_bytes()),
         sync_remote_url: MojoSlice::empty(),
         sync_auth_token: MojoSlice::empty(),
+        encryption_cipher: MojoSlice::empty(),
+        encryption_hexkey: MojoSlice::empty(),
+        sync_client_name: MojoSlice::empty(),
+        sync_long_poll_timeout_ms: 0,
         statement_cache_capacity: 64,
         busy_timeout_ms: 5000,
+        experimental_features_mask: 0,
         foreign_keys: 1,
         create_if_missing: 1,
         read_only: 0,
         experimental_fts: 0,
         acknowledge_native_turso_memory: 1,
         in_memory: 0,
-        pad: [0; 2],
+        mvcc: 0,
+        sync_bootstrap_if_empty: 1,
+        sync_logical_mvcc_pull: -1,
+        pad: [0; 3],
     };
     let sql_client = SqlBridgeClient::open(
         TrackedAllocState::vtable(&sql_alloc),
@@ -2665,6 +2792,7 @@ fn scope_payload_refuses_oversized_claims_without_truncation() -> TestResult {
 #[test]
 fn config_validation_rejects_zero_limits_and_missing_feature_fields() -> TestResult {
     let xml = keyring_xml_v1();
+    let cfg_admin_rules = admin_policy_rules_for_role(b"SuperAdmin");
     let make_raw = || IdentityConfig {
         self_lifetime_secs: 600,
         recent_lifetime_secs: 180,
@@ -2689,6 +2817,9 @@ fn config_validation_rejects_zero_limits_and_missing_feature_fields() -> TestRes
         passkey_origin: MojoSlice::from_bytes(b"http://localhost"),
         external_shared_secret: MojoSlice::from_bytes(b"secret"),
         key_repo_owner: MojoSlice::from_bytes(b"owner"),
+        default_registration_roles: MojoSlice::empty(),
+        admin_policies_ptr: cfg_admin_rules.as_ptr(),
+        admin_policies_len: cfg_admin_rules.len(),
     };
 
     // Zero cookie/bearer header limits MUST fail with Configuration (no silent .max(128) clamp)
@@ -2806,6 +2937,24 @@ fn config_validation_rejects_zero_limits_and_missing_feature_fields() -> TestRes
             .await;
         assert_eq!(reg.status, IdentityStatus::Ok.as_i32());
         unsafe { effect_identity_result_destroy(reg.result_handle) };
+
+        let boot_gid = inner.acquire_bootstrap_grant().unwrap_or(0);
+        assert_ne!(boot_gid, 0);
+        let boot = inner
+            .op_bootstrap_apply(
+                boot_gid,
+                ParsedBootstrapPlan {
+                    roles: vec!["SuperAdmin".to_owned()],
+                    role_claims: Vec::new(),
+                    accounts: vec![(
+                        "cfg_user".to_owned(),
+                        "StrongPass-123!".to_owned(),
+                        vec!["SuperAdmin".to_owned()],
+                    )],
+                },
+            )
+            .await;
+        assert_eq!(boot.status, IdentityStatus::Ok.as_i32());
 
         let login = inner
             .op_login(

@@ -32,21 +32,21 @@ from ..config import (
     ActionEmpty,
     MER_EXT_TRACING,
     MerBudgetError,
-    MerConfig,
     MerSegmentPlan,
     validate_tracing_demand,
 )
+from ..configurator import Configurator
 
 
 # ---------------------------------------------------------------------------
-# 1. Compile-Time `MerConfig` Include
+# 1. Compile-Time `Configurator` Include
 # ---------------------------------------------------------------------------
 
-comptime MerTracingInclude = MerConfig[ActionEmpty, MER_EXT_TRACING]
+comptime MerTracingInclude = Configurator[ActionEmpty, MER_EXT_TRACING]
 
 
 def mer_tracing() -> MerTracingInclude:
-    """Return the opt-in `MerConfig` include enabling `MER_EXT_TRACING`."""
+    """Return the opt-in `Configurator` include enabling `MER_EXT_TRACING`."""
     return MerTracingInclude()
 
 

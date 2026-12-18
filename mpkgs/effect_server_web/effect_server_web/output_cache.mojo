@@ -1,5 +1,5 @@
 """100% pure-Mojo `OutputCache` backed by `effect.concurrent.SynchronizedRef`, `effect.concurrent.AtomicRef`,
-and `effect.data.primary_key.StableKey` (0 FFI hops, 0 raw spinlocks, 0 `MutUntrackedOrigin` casts).
+and `effect.data.primary_key.StableKey` (0 FFI hops, 0 raw spinlocks, 0 `MutUnsafeUntrackedOrigin` casts).
 
 Enforces EVERY security invariant from `crates/effect_server_web/src/output_cache.rs`:
 1. `StaticFiniteOutputPolicy[MaxEntryBytes, MaxEntries, TtlSeconds]` rejects zero/negative bounds at compile time.
@@ -897,7 +897,7 @@ struct OutputCacheHit(Movable, UnsafeAuditedCapture):
 
 struct OutputCache(Movable, UnsafeAuditedCapture):
     """Pure-Mojo finite HTTP output cache backed by `effect.SynchronizedRef`, `effect.AtomicRef`,
-    and `effect.data.primary_key.StableKey` (0 raw spinlocks, 0 `MutUntrackedOrigin` casts, 0 UAF).
+    and `effect.data.primary_key.StableKey` (0 raw spinlocks, 0 `MutUnsafeUntrackedOrigin` casts, 0 UAF).
     """
 
     var _cfg: SharedSlot[_OutputCacheConfig]

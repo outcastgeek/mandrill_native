@@ -20,8 +20,7 @@ from std.collections.string import StringSpan
 from effect_html import HtmlNode, HtmlSink, attr, href, link
 from effect_server_web import I18nSchema, TemplateArgLookup, ascii_lower_byte
 from ..config import (
-    ActionEmpty,
-    CommittedMerConfig,
+    EmptyMerConfigSpec,
     MerConfigSpec,
     active_route_full_pattern,
     static_str_eq,
@@ -494,7 +493,7 @@ def seo_locale_links[
 # 6. `EmptyI18nRouteConfig`, `MerTranslator`, and `make_translator`
 # ---------------------------------------------------------------------------
 
-comptime EmptyI18nRouteConfig = CommittedMerConfig[ActionEmpty]
+comptime EmptyI18nRouteConfig = EmptyMerConfigSpec
 
 
 struct MerTranslator[

@@ -105,7 +105,7 @@ trait ParallelJob(Deinitable, Movable):
 struct _Batch[J: ParallelJob](Movable):
     # Internal boundary: owners retain jobs/control through callback retirement.
     # next uniquely assigns each job; workers never overlap mutable job access.
-    var jobs: MutPointer[Self.J, MutUntrackedOrigin]
+    var jobs: MutPointer[Self.J, MutUnsafeUntrackedOrigin]
     var count: Int
     var next: Atomic[Int64]
     var cancellation: _JobCancellation

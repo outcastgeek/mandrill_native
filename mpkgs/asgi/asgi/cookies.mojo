@@ -17,8 +17,7 @@ from .ffi import (
 )
 
 
-@fieldwise_init
-struct SameSite(
+enum SameSite(
     Copyable,
     Equatable,
     ImplicitlyCopyable,
@@ -26,32 +25,52 @@ struct SameSite(
     UnsafeAuditedCapture,
     Writable,
 ):
-    """Cookie `SameSite` attribute discriminator."""
+    """RFC 6265bis cookie `SameSite` attribute policy."""
 
-    comptime Unset = UInt8(ASGI_SAMESITE_UNSET)
-    comptime Lax = UInt8(ASGI_SAMESITE_LAX)
-    comptime Strict = UInt8(ASGI_SAMESITE_STRICT)
-    comptime NonePolicy = UInt8(ASGI_SAMESITE_NONE)
-
-    var code: UInt8
+    case strict
+    case lax
+    case none
 
     @staticmethod
     @inline(.always)
     def audit_capture():
         pass
 
+    @staticmethod
+    def from_c(code: UInt8) raises AsgiError -> Optional[Self]:
+        match code:
+            case == ASGI_SAMESITE_UNSET:
+                return None
+            case == ASGI_SAMESITE_STRICT:
+                return Self.strict
+            case == ASGI_SAMESITE_LAX:
+                return Self.lax
+            case == ASGI_SAMESITE_NONE:
+                return Self.none
+            case _:
+                raise AsgiError.protocol()
+
+    def to_c(self) -> UInt8:
+        match self:
+            case .strict:
+                return ASGI_SAMESITE_STRICT
+            case .lax:
+                return ASGI_SAMESITE_LAX
+            case .none:
+                return ASGI_SAMESITE_NONE
+
+    @inline(.always)
     def __eq__(self, other: Self) -> Bool:
-        return self.code == other.code
+        return self.to_c() == other.to_c()
 
     def write_to(self, mut writer: Some[Writer]):
-        if self.code == Self.Lax:
-            writer.write("SameSite.Lax")
-        elif self.code == Self.Strict:
-            writer.write("SameSite.Strict")
-        elif self.code == Self.NonePolicy:
-            writer.write("SameSite.None")
-        else:
-            writer.write("SameSite.Unset")
+        match self:
+            case .strict:
+                writer.write("SameSite.strict")
+            case .lax:
+                writer.write("SameSite.lax")
+            case .none:
+                writer.write("SameSite.none")
 
 
 @fieldwise_init
@@ -70,7 +89,7 @@ struct CookieSpec(Copyable, Movable, UnsafeAuditedCapture):
     var secure: Bool
     var http_only: Bool
     var partitioned: Bool
-    var same_site: SameSite
+    var same_site: Optional[SameSite]
     var is_deletion: Bool
 
     @staticmethod
@@ -86,7 +105,7 @@ struct CookieSpec(Copyable, Movable, UnsafeAuditedCapture):
         domain: StaticString = "",
         secure: Bool = True,
         http_only: Bool = True,
-        same_site: SameSite = SameSite(SameSite.Lax),
+        same_site: Optional[SameSite] = SameSite.lax,
     ) -> Self:
         return Self(
             String(name),
@@ -122,7 +141,7 @@ struct CookieSpec(Copyable, Movable, UnsafeAuditedCapture):
             False,
             False,
             False,
-            SameSite(SameSite.Unset),
+            None,
             True,
         )
 
@@ -144,6 +163,9 @@ struct CookieSpec(Copyable, Movable, UnsafeAuditedCapture):
         return next^
 
     def to_c(self) -> CAsgiCookieSpec:
+        var same_site_code = ASGI_SAMESITE_UNSET
+        if case .some(policy) = self.same_site:
+            same_site_code = policy.to_c()
         return CAsgiCookieSpec(
             CAsgiSlice.from_span(self.name.as_bytes()),
             CAsgiSlice.from_span(self.value.as_bytes()),
@@ -156,7 +178,7 @@ struct CookieSpec(Copyable, Movable, UnsafeAuditedCapture):
             UInt8(1) if self.secure else UInt8(0),
             UInt8(1) if self.http_only else UInt8(0),
             UInt8(1) if self.partitioned else UInt8(0),
-            self.same_site.code,
+            same_site_code,
             UInt8(1) if self.is_deletion else UInt8(0),
             UInt8(0),
         )

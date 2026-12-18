@@ -17,12 +17,12 @@ from .issue_memory import PreparedIssueMemory
 
 struct _ContextGate[T: Movable & Deinitable, origin: ImmOrigin]:
     var owner: Pointer[SharedSlot[Self.T], Self.origin]
-    var lock: BlockingScopedLock[origin=MutUntrackedOrigin]
+    var lock: BlockingScopedLock[origin=MutUnsafeUntrackedOrigin]
 
     def __init__(
         out self,
         owner: Pointer[SharedSlot[Self.T], Self.origin],
-        gate: Pointer[BlockingSpinLock, MutUntrackedOrigin],
+        gate: Pointer[BlockingSpinLock, MutUnsafeUntrackedOrigin],
     ):
         self.owner = owner
         self.lock = BlockingScopedLock(gate)

@@ -174,7 +174,7 @@ def _trampoline_start_with_view[
     view: CAsgiScopeHeaderView,
     rust_wake_ctx: c_size_t,
     rust_wake_fn: CAsgiWakeFn,
-    out_driver: Pointer[c_size_t, MutUntrackedOrigin],
+    out_driver: Pointer[c_size_t, MutUnsafeUntrackedOrigin],
 ) -> Int32:
     try:
         var cancel = RunCancellation.prepare(ctx.driver_memory)
@@ -285,12 +285,12 @@ def _trampoline_start[
     app_ctx: c_size_t,
     rust_invocation: c_size_t,
     scope_kind: UInt8,
-    scope_view_ptr: Pointer[CAsgiScopeHeaderView, ImmUntrackedOrigin],
+    scope_view_ptr: Pointer[CAsgiScopeHeaderView, ImmUnsafeUntrackedOrigin],
     rust_wake_ctx: c_size_t,
     rust_wake_fn: CAsgiWakeFn,
-    _out_quick_reply: Pointer[CAsgiQuickReply, MutUntrackedOrigin],
-    out_driver: Pointer[c_size_t, MutUntrackedOrigin],
-) abi("C") -> Int32:
+    _out_quick_reply: Pointer[CAsgiQuickReply, MutUnsafeUntrackedOrigin],
+    out_driver: Pointer[c_size_t, MutUnsafeUntrackedOrigin],
+) abi(.c) -> Int32:
     if app_ctx == c_size_t(0) or Int(out_driver) == 0:
         return ASGI_ERR_DEFECT
     ref ctx = pinned_ptr[_MojoAppContext[E, R]](app_ctx)[]
@@ -675,7 +675,7 @@ def _handle_app_settlement[
 def _trampoline_poll[
     E: Movable & Deinitable,
     R: HasAsgiRequestBinding & Deinitable,
-](raw_drv: c_size_t) abi("C") -> Int32:
+](raw_drv: c_size_t) abi(.c) -> Int32:
     if raw_drv == c_size_t(0):
         return ASGI_OK
     ref drv = pinned_ptr[_MojoInvocationDriver[E, R]](raw_drv)[]
@@ -716,7 +716,7 @@ def _trampoline_poll[
 def _trampoline_cancel[
     E: Movable & Deinitable,
     R: HasAsgiRequestBinding & Deinitable,
-](raw_drv: c_size_t) abi("C"):
+](raw_drv: c_size_t) abi(.c):
     if raw_drv == c_size_t(0):
         return
     ref drv = pinned_ptr[_MojoInvocationDriver[E, R]](raw_drv)[]
@@ -728,7 +728,7 @@ def _trampoline_cancel[
 def _trampoline_destroy[
     E: Movable & Deinitable,
     R: HasAsgiRequestBinding & Deinitable,
-](raw_drv: c_size_t) abi("C"):
+](raw_drv: c_size_t) abi(.c):
     unpin_and_drop[_MojoInvocationDriver[E, R]](raw_drv)
 
 
@@ -741,9 +741,9 @@ def _trampoline_fast_sync[
 ](
     app_ctx: c_size_t,
     rust_invocation: c_size_t,
-    scope_view_ptr: Pointer[CAsgiScopeHeaderView, ImmUntrackedOrigin],
-    out_quick_reply: Pointer[CAsgiQuickReply, MutUntrackedOrigin],
-) abi("C") -> Int32:
+    scope_view_ptr: Pointer[CAsgiScopeHeaderView, ImmUnsafeUntrackedOrigin],
+    out_quick_reply: Pointer[CAsgiQuickReply, MutUnsafeUntrackedOrigin],
+) abi(.c) -> Int32:
     if (
         app_ctx == c_size_t(0)
         or Int(scope_view_ptr) == 0

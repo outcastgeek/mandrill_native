@@ -475,7 +475,7 @@ const OWNERS: &[(&str, &[&str])] = &[
     ("PreparedSqlSessionPool", &["prepare"]),
     ("PreparedSqlBatchPool", &["prepare", "reserve"]),
     ("PreparedSqlBatchBuilder", &["try_push", "finish"]),
-    ("PreparedSqlStatementBuilder", &["text", "identifier", "null", "integer", "real", "text_param", "blob", "finish"]),
+    ("PreparedSqlStatementBuilder", &["text", "identifier", "null", "integer", "real", "text_param", "blob", "bindings", "finish"]),
     ("Sql", &["execute", "query", "first", "scalar"]),
     ("SqlClient", &[
         "execute", "query", "first", "first_prepared_read", "scalar", "with_session", "open",

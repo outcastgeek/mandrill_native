@@ -14,7 +14,7 @@ from ..env import GatewayEnv
 from ..policy import drop_http_done, id_err, on_mem
 
 
-def cpu_compute_work(ctx: c_size_t) abi("C") -> Int32:
+def cpu_compute_work(ctx: c_size_t) abi(.c) -> Int32:
     """Deterministic CPU compute workload executed off the event loop."""
     var acc: UInt64 = 1469598103934665603
     for i in range(250_000):

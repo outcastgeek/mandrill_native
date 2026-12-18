@@ -102,6 +102,20 @@ pub trait NativeBackend:
     fn utc_clock(&self) -> Option<fn() -> time::OffsetDateTime> {
         None
     }
+    /// Load claims attached to a role name for principal construction when role claims are supported.
+    fn role_claims_for_name<'a>(
+        &'a self,
+        role_name: &'a str,
+    ) -> impl std::future::Future<
+        Output = Result<
+            Vec<identity_rs::identity::models::IdentityClaim>,
+            identity_rs::identity::IdentityResult,
+        >,
+    > + Send
+    + 'a {
+        let _ = role_name;
+        async { Ok(Vec::new()) }
+    }
 }
 #[cfg(feature = "sqlx-turso")]
 impl NativeBackend for crate::SqlxIdentityStore {
@@ -143,6 +157,19 @@ impl NativeBackend for crate::SqlxIdentityStore {
     /// Native passkey storage uses this explicitly installed UTC callable.
     fn utc_clock(&self) -> Option<fn() -> time::OffsetDateTime> {
         Some(self.policy.utc_now)
+    }
+    /// Load persisted `effect_identity_role_claims` for `role_name` through `BackendRoleClaimsSource`.
+    async fn role_claims_for_name(
+        &self,
+        role_name: &str,
+    ) -> Result<
+        Vec<identity_rs::identity::models::IdentityClaim>,
+        identity_rs::identity::IdentityResult,
+    > {
+        use identity_rs::identity::principal::RoleClaimsPrincipalSource;
+        crate::components::BackendRoleClaimsSource::new(self)
+            .get_claims_for_role_name(role_name)
+            .await
     }
 }
 

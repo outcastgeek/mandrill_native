@@ -11,6 +11,7 @@ from std.collections import Array
 from std.ffi import c_size_t
 from effect import PreparedMemory, RegionAllocator
 from effect.core.capture import UnsafeAuditedCapture
+from .config import AuthOutcome
 from .errors import IdentityError
 from .ffi import (
     CIdentitySlice,
@@ -30,7 +31,9 @@ from .secret import SecretBytes
 comptime _ASCII_COMMA = UInt8(44)
 
 
-struct Uuid16(Copyable, Equatable, Movable, UnsafeAuditedCapture, Writable):
+struct Uuid16(
+    Copyable, Equatable, ImplicitlyCopyable, Movable, UnsafeAuditedCapture, Writable
+):
     """Fixed 16-byte UUID value (no heap allocation)."""
 
     var bytes: Array[UInt8, 16]
@@ -380,8 +383,89 @@ struct RoleGrant(Movable, UnsafeAuditedCapture):
         return gid
 
 
-struct CompletedLogin(Movable, UnsafeAuditedCapture):
-    """Affine completed authentication proof consumable by `sign_in_cookie`, `sign_in_bearer`, `store_session`, or `split`.
+union SecurityDecision(
+    Copyable, Equatable, Movable, UnsafeAuditedCapture
+):
+    """Typed Mojo 1.3.0 security authorization decision."""
+
+    case allow()
+    case deny(IdentityError)
+    case require_recent()
+
+    @staticmethod
+    @inline(.always)
+    def audit_capture():
+        pass
+
+    @inline(.always)
+    def is_allowed(self) -> Bool:
+        if case Self.allow() = self:
+            return True
+        return False
+
+    @inline(.always)
+    def __eq__(self, other: Self) -> Bool:
+        match self:
+            case Self.allow():
+                if case Self.allow() = other:
+                    return True
+                return False
+            case Self.deny(e1):
+                if case Self.deny(e2) = other:
+                    return e1 == e2
+                return False
+            case Self.require_recent():
+                if case Self.require_recent() = other:
+                    return True
+                return False
+
+
+struct IdentityBootstrapHandle(
+    Movable,
+    UnsafeAuditedCapture,
+    not Deinitable else (
+        "IdentityBootstrapHandle must be consumed via apply_bootstrap() or"
+        " discard()"
+    ),
+):
+    """Linear single-use startup bootstrap handle acquired at most once before sealing.
+
+    Cannot be copied or silently dropped; must be consumed by `apply_bootstrap(...)`
+    or explicitly discarded via `discard()`.
+    """
+
+    var _bridge: c_size_t
+    var _grant_id: UInt64
+
+    @staticmethod
+    @inline(.always)
+    def audit_capture():
+        pass
+
+    def __init__(out self, bridge: c_size_t, grant_id: UInt64):
+        self._bridge = bridge
+        self._grant_id = grant_id
+
+    def discard(deinit self):
+        """Explicitly release an unused bootstrap handle without seeding."""
+        if self._bridge != c_size_t(0) and self._grant_id != UInt64(0):
+            ffi_identity_grant_release(self._bridge, self._grant_id)
+
+    def _consume_id(deinit self) -> UInt64:
+        return self._grant_id
+
+
+struct CompletedLogin(
+    Movable,
+    UnsafeAuditedCapture,
+    not Deinitable else (
+        "CompletedLogin must be consumed via sign_in_cookie(), issue_bearer(),"
+        " store_session(), split_completed_login(), remember(), or discard()"
+    ),
+):
+    """Linear completed authentication proof consumable exactly once.
+
+    Cannot be forged from raw user IDs and cannot be abandoned unconsumed.
     """
 
     var _bridge: c_size_t
@@ -398,17 +482,17 @@ struct CompletedLogin(Movable, UnsafeAuditedCapture):
         self._grant_id = grant_id
         self._user_id = user_id.copy()
 
-    def __deinit__(deinit self):
-        if self._bridge != c_size_t(0) and self._grant_id != UInt64(0):
-            ffi_identity_grant_release(self._bridge, self._grant_id)
-
     def user_id(self) -> Uuid16:
         return self._user_id.copy()
 
-    def _consume_id(mut self) -> UInt64:
-        var gid = self._grant_id
-        self._grant_id = UInt64(0)
-        return gid
+    def discard(deinit self):
+        """Explicitly discard an unused `CompletedLogin`, releasing its Rust grant slot.
+        """
+        if self._bridge != c_size_t(0) and self._grant_id != UInt64(0):
+            ffi_identity_grant_release(self._bridge, self._grant_id)
+
+    def _consume_id(deinit self) -> UInt64:
+        return self._grant_id
 
 
 # ---------------------------------------------------------------------------
@@ -435,11 +519,12 @@ struct RegisteredAccount(Copyable, Movable, UnsafeAuditedCapture):
 
 
 struct LoginResult(Movable, UnsafeAuditedCapture):
-    """Typed login outcome holding either `CompletedLogin` (+ optional split grants), `PendingLoginGrant`, or rejection.
+    """Typed login outcome holding either a takeable linear `CompletedLogin`, `PendingLoginGrant`, or rejection.
     """
 
     var kind: UInt8
-    var completed: Optional[CompletedLogin]
+    var _bridge: c_size_t
+    var _completed_grant_id: UInt64
     var pending: Optional[PendingLoginGrant]
     var user_id: Uuid16
 
@@ -451,17 +536,35 @@ struct LoginResult(Movable, UnsafeAuditedCapture):
     def __init__(
         out self,
         kind: UInt8,
-        var completed: Optional[CompletedLogin],
+        bridge: c_size_t,
+        completed_grant_id: UInt64,
         var pending: Optional[PendingLoginGrant],
         user_id: Uuid16,
     ):
         self.kind = kind
-        self.completed = completed^
+        self._bridge = bridge
+        self._completed_grant_id = completed_grant_id
         self.pending = pending^
         self.user_id = user_id.copy()
 
+    def __deinit__(deinit self):
+        if self._bridge != c_size_t(0) and self._completed_grant_id != UInt64(0):
+            ffi_identity_grant_release(self._bridge, self._completed_grant_id)
+
+    def outcome(self) -> AuthOutcome:
+        if self.is_completed():
+            return AuthOutcome.completed
+        if self.is_pending():
+            return AuthOutcome.pending
+        if self.is_rejected():
+            return AuthOutcome.rejected
+        return AuthOutcome.missing
+
     def is_completed(self) -> Bool:
-        return self.kind == LOGIN_OUTCOME_COMPLETED and Bool(self.completed)
+        return (
+            self.kind == LOGIN_OUTCOME_COMPLETED
+            and self._completed_grant_id != UInt64(0)
+        )
 
     def is_pending(self) -> Bool:
         return self.kind == LOGIN_OUTCOME_PENDING and Bool(self.pending)
@@ -470,7 +573,11 @@ struct LoginResult(Movable, UnsafeAuditedCapture):
         return self.kind == LOGIN_OUTCOME_REJECTED
 
     def take_completed(mut self) -> CompletedLogin:
-        return self.completed.take()
+        """Extract the linear `CompletedLogin` handle (caller MUST consume or discard it).
+        """
+        var gid = self._completed_grant_id
+        self._completed_grant_id = UInt64(0)
+        return CompletedLogin(self._bridge, gid, self.user_id)
 
     def take_pending(mut self) -> PendingLoginGrant:
         return self.pending.take()
@@ -531,6 +638,13 @@ struct CookieAuthResult(Movable, UnsafeAuditedCapture):
         self.kind = kind
         self.actor = actor^
         self.renewal_or_removal_cookie = renewal_or_removal_cookie^
+
+    def outcome(self) -> AuthOutcome:
+        if self.is_authenticated():
+            return AuthOutcome.completed
+        if self.is_rejected():
+            return AuthOutcome.rejected
+        return AuthOutcome.missing
 
     def is_authenticated(self) -> Bool:
         return self.kind == COOKIE_AUTH_AUTHENTICATED and Bool(self.actor)
@@ -770,6 +884,11 @@ struct ScopeIdentityGrant(Copyable, Movable, UnsafeAuditedCapture):
     def has_permission(self, expected: StaticString) -> Bool:
         return _csv_contains(self.permissions_csv, String(expected))
 
+    def has_protected_request_grant(self) -> Bool:
+        """Return True iff Rust `selected_antiforgery_stage` minted a verified `ProtectedRequestGrant`.
+        """
+        return self.has_protected_grant and self.csrf_verified
+
 
 def _csv_contains(csv: String, expected: String) -> Bool:
     var hay = csv.as_bytes()
@@ -815,10 +934,10 @@ def _read_result_field_secret(
         raise IdentityError.from_status(st)
     if sl.data == c_size_t(0) or sl.len == c_size_t(0):
         return SecretBytes()
-    var ptr = Pointer[UInt8, ImmUntrackedOrigin](
+    var ptr = Pointer[UInt8, ImmUnsafeUntrackedOrigin](
         unsafe_from_address=Int(sl.data)
     )
-    var sp = Span[UInt8, ImmUntrackedOrigin](unsafe_ptr=ptr, length=Int(sl.len))
+    var sp = Span[UInt8, ImmUnsafeUntrackedOrigin](unsafe_ptr=ptr, length=Int(sl.len))
     try:
         var alloc = RegionAllocator(control_mem)
         return SecretBytes.from_region(alloc, sp)

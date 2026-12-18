@@ -10,7 +10,7 @@ from effect_tracing import (
 
 
 @export("effect_tracing_native_demand_smoke")
-def native_tracing_demand_smoke(spans: Int32) abi("C") -> Int32:
+def native_tracing_demand_smoke(spans: Int32) abi(.c) -> Int32:
     """Return 1 when C-ABI layout locks and Rust Tracing demand query succeed, 0 on error.
     """
     assert_tracing_c_abi_layouts()

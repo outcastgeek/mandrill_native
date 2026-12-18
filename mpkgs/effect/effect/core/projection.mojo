@@ -41,7 +41,7 @@ def _project[
     # SAFETY: the outer pending node retains this exact source recipe and its
     # capture until the child cursor retires. The operation owns projected R.
     return _ProvidedOperation[A, E, Inner](
-        unsafe_program=Pointer[Effect[A, E, Inner], ImmUntrackedOrigin](
+        unsafe_program=Pointer[Effect[A, E, Inner], ImmUnsafeUntrackedOrigin](
             unsafe_from_address=Int(Pointer(to=recipe.source))
         ),
         environment=projected^,

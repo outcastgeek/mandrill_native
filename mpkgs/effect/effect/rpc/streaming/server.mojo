@@ -1,6 +1,5 @@
 """Acknowledged streaming sessions over canonical scoped Effect iteration."""
 from std.atomic import Atomic
-from std.builtin.rebind import rebind_var
 from std.utils import Variant
 from .types import RpcStreamSession, RpcStreamEnvironment, RpcStreamOperation
 from .handler import RpcStreamHandler, RpcStreamContext

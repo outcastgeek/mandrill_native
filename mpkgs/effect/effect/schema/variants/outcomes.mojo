@@ -29,7 +29,6 @@ from ...core.defect import DefectKind, LibraryDefect
 from ...memory.storage import PreparedMemory, MemoryError
 from ...memory.buffer import PreparedValues
 from ...encoding.owned import EncodingBytes
-from std.builtin.rebind import rebind_var
 
 
 def _at(
@@ -177,11 +176,14 @@ def _kind_write(
     depth: Int,
     memory: PreparedMemory,
 ) raises SchemaIssue -> Int:
-    if kind == DefectKind.Custom:
-        return _text(document, "Custom", depth)
-    if kind == DefectKind.CallbackPanic:
-        return _text(document, "CallbackPanic", depth)
-    if kind.tag != 2 or not kind.reason:
+    match kind.tag:
+        case .Custom:
+            return _text(document, "Custom", depth)
+        case .CallbackPanic:
+            return _text(document, "CallbackPanic", depth)
+        case .Library:
+            pass
+    if not kind.reason:
         raise SchemaIssue(SchemaIssueKind.invalid_definition)
     var root = document.make(ValueKind.object, depth, _empty())
     var reason = kind.reason.value()

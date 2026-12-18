@@ -161,7 +161,7 @@ const fn sample_host_cap() -> AsgiHostCapacities {
     }
 }
 
-fn budget_from_floor(floor: &AsgiRustDemand, extra_total: usize) -> AsgiRustSegmentBudget {
+const fn budget_from_floor(floor: &AsgiRustDemand, extra_total: usize) -> AsgiRustSegmentBudget {
     let host_meta = floor.min_host_meta_bytes + 512 * 1024;
     let tokio = floor.min_tokio_bytes + 128 * 1024;
     let requests = floor.min_requests_bytes + 256 * 1024;
@@ -792,7 +792,7 @@ unsafe extern "C" fn app_poll(mojo_driver: *mut c_void) -> i32 {
     }
 }
 
-unsafe extern "C" fn app_cancel(_mojo_driver: *mut c_void) {}
+const unsafe extern "C" fn app_cancel(_mojo_driver: *mut c_void) {}
 
 unsafe extern "C" fn app_destroy(mojo_driver: *mut c_void) {
     if !mojo_driver.is_null() {

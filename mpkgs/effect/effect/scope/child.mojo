@@ -415,7 +415,7 @@ struct AdmittedProgram[
         # this child graph settles, just as the canonical scope cursors do.
         return Self.Operation(
             program^,
-            Pointer[Self.R, MutUntrackedOrigin](
+            Pointer[Self.R, MutUnsafeUntrackedOrigin](
                 unsafe_from_address=Int(Pointer(to=environment))
             ),
             prepared^,
@@ -436,7 +436,7 @@ struct _Mapped[
     comptime E = FailureReason[Self.Target]
     var source: Effect[Self.AType, Self.Source, Self.R]
     var graph: _GraphState[Self.AType, Self.Source, Self.R]
-    var environment: Pointer[Self.R, MutUntrackedOrigin]
+    var environment: Pointer[Self.R, MutUnsafeUntrackedOrigin]
     var mapper: Optional[PreparedExitMapper[Self.Target]]
     var map: SharedSlot[Self.M]
     var terminal: SlotLease[Optional[Exit[Self.AType, Self.Source]]]
@@ -446,7 +446,7 @@ struct _Mapped[
     def __init__(
         out self,
         var source: Effect[Self.AType, Self.Source, Self.R],
-        environment: Pointer[Self.R, MutUntrackedOrigin],
+        environment: Pointer[Self.R, MutUnsafeUntrackedOrigin],
         var mapper: PreparedExitMapper[Self.Target],
         var map: SharedSlot[Self.M],
         var terminal: SlotLease[Optional[Exit[Self.AType, Self.Source]]],

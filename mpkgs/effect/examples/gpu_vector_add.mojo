@@ -53,9 +53,9 @@ struct Results:
 
 
 def vector_add(
-    left: ImmTileTensor[.float32, type_of(shape), ImmUntrackedOrigin],
-    right: ImmTileTensor[.float32, type_of(shape), ImmUntrackedOrigin],
-    result: MutTileTensor[.float32, type_of(shape), MutUntrackedOrigin],
+    left: ImmTileTensor[.float32, type_of(shape), ImmUnsafeUntrackedOrigin],
+    right: ImmTileTensor[.float32, type_of(shape), ImmUnsafeUntrackedOrigin],
+    result: MutTileTensor[.float32, type_of(shape), MutUnsafeUntrackedOrigin],
     count: Int32,
 ):
     comptime assert (

@@ -50,9 +50,10 @@ use effect::{
 };
 use effect_otel::{
     MetricDefinition, MetricPolicy, OtelBackend, OtelMetricError, PreparedExportCapacity,
-    PreparedOtelMetricCapacity, PreparedOtelSignalCapacity, PreparedPropagationCapacity,
-    PreparedPropagationCarriers, PreparedProviderLifecycle, PreparedProviderLifecycleError,
-    PreparedShutdownWorkers, Propagation, ShutdownPolicy, TracingStorage,
+    PreparedOtelMetricCapacity, PreparedOtelSignalCapacity, PreparedOwnedProviders,
+    PreparedPropagationCapacity, PreparedPropagationCarriers, PreparedProviderLifecycle,
+    PreparedProviderLifecycleError, PreparedShutdownWorkers, Propagation, ShutdownPolicy,
+    TracingStorage,
 };
 use effect_tracing::PreparedTracingCapacity;
 use mojo_effect_bridge::allocator::{
@@ -426,8 +427,9 @@ const fn lifecycle_start_recipe_layout() -> Layout {
 
 /// Exact minimum byte size required for one `RunFrames` frame.
 ///
-/// Hosts `PreparedOwnedProviders::start`'s framed blocking job handoff (`effect_try_blocking!`
-/// `dispatch_stored` action payload) and `OtelBackend::control_frame_layout()`.
+/// Hosts `PreparedOwnedProviders::start`'s framed blocking job handoff,
+/// `PreparedOwnedProviders::close`'s compiler-exact pinned exit future layout,
+/// and `OtelBackend::control_frame_layout()`.
 #[must_use]
 pub fn min_run_frame_bytes() -> usize {
     let handoff = Layout::new::<(
@@ -441,8 +443,11 @@ pub fn min_run_frame_bytes() -> usize {
         Option<SharedFrameValue<()>>,
     )>()
     .size();
-    let aligned = align_up(handoff, REQUIRED_ALIGN).unwrap_or(handoff);
-    aligned.max(OtelBackend::control_frame_layout().size())
+    let close_bytes = PreparedOwnedProviders::<OtelWorkingSet>::close_work_frame_layout().size();
+    let raw_min = handoff
+        .max(close_bytes)
+        .max(OtelBackend::control_frame_layout().size());
+    align_up(raw_min, REQUIRED_ALIGN).unwrap_or(raw_min)
 }
 
 /// Exact control frame layout provisioned inside `REGION_LIFECYCLE`, derived strictly from:

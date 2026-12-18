@@ -400,7 +400,7 @@ def _release_iterator[
 def _next_locked_iter[
     It: OwnedStreamIterator, E: Movable & Deinitable
 ](cell: _LockedIterator[It],) -> Chunk[It.Item]:
-    var pointer = Pointer[_LockedIterator[It], MutUntrackedOrigin](
+    var pointer = Pointer[_LockedIterator[It], MutUnsafeUntrackedOrigin](
         unsafe_from_address=Int(Pointer(to=cell))
     )
     with BlockingScopedLock(pointer[].gate):

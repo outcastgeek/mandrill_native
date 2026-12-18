@@ -287,7 +287,7 @@ def json_literal_enum(
                 children.append(child^)
             except error:
                 raise SchemaIssue.backing(error)
-        shape = SchemaShape.union(children^)
+        shape = SchemaShape.sum(children^)
     var ast = SchemaAst.new(shape^, memory)
     try:
         var owner = (

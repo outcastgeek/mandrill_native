@@ -5,7 +5,10 @@ Zero library-chosen default memory budgets: callers compute checked lower bounds
 `RegionAllocator` carved from the whole-program `MemoryPlan`.
 """
 
-from std.ffi import c_size_t
+from std.collections import Array
+from std.collections.string import StringSpan
+from std.ffi import c_size_t, external_call
+from std.sys import size_of
 from effect import (
     CACHE_LINE_ALIGNMENT,
     MemoryError,
@@ -16,6 +19,7 @@ from effect.core.capture import UnsafeAuditedCapture
 from effect.memory.ffi_bridge import export_ffi_region_allocator
 from .errors import WebError
 from .ffi import (
+    BRIDGE_ID_WEB,
     CWebAllocatorVTable,
     CWebAuthAdmissionConfig,
     CWebCapacities,
@@ -31,6 +35,11 @@ from .ffi import (
     assert_web_c_abi_layouts,
     ffi_web_query_demand,
 )
+
+# Compiler-plugin diagnostic text scratch buffer (compile-time only, zero runtime footprint).
+comptime _COMPTIME_DIAGNOSTIC_BYTES = 512
+# Exact `CWebCapacities` C-ABI byte size (`72` bytes, align `4`).
+comptime _CWEB_CAPACITIES_ABI_BYTES = 72
 
 
 @fieldwise_init
@@ -386,6 +395,104 @@ def query_web_demand(capacities: WebCapacities) raises WebError -> WebDemand:
         Int(out.csp_response_header_pool_bytes),
         Int(out.auth_admission_bytes),
     )
+
+
+@fieldwise_init
+struct ComptimeDemand(
+    Copyable,
+    Equatable,
+    ImplicitlyCopyable,
+    Movable,
+    UnsafeAuditedCapture,
+    Writable,
+):
+    """Exact minimum segment byte floor and required alignment evaluated at `mojo build` `comptime`."""
+
+    var min_total_bytes: Int
+    var required_alignment: Int
+
+    @staticmethod
+    @inline(.always)
+    def audit_capture():
+        pass
+
+    def __eq__(self, other: Self) -> Bool:
+        return (
+            self.min_total_bytes == other.min_total_bytes
+            and self.required_alignment == other.required_alignment
+        )
+
+    def write_to(self, mut writer: Some[Writer]):
+        writer.write(
+            "ComptimeDemand(min_total_bytes=",
+            self.min_total_bytes,
+            ", required_alignment=",
+            self.required_alignment,
+            ")",
+        )
+
+
+@fieldwise_init
+struct _ComptimeDemandEval(Copyable, Movable):
+    var ok: Bool
+    var min_total_bytes: Int
+    var required_alignment: Int
+    var err_len: Int
+    var err_buf: Array[UInt8, _COMPTIME_DIAGNOSTIC_BYTES]
+
+
+def _format_comptime_demand_error(
+    err_buf: Array[UInt8, _COMPTIME_DIAGNOSTIC_BYTES], err_len: Int
+) -> String:
+    if err_len <= 0:
+        return String("mandrill_comptime_query_demand_v1 rejected WebCapacities")
+    var bounded = (
+        err_len if err_len <= _COMPTIME_DIAGNOSTIC_BYTES else _COMPTIME_DIAGNOSTIC_BYTES
+    )
+    var span = Span[mut=False, UInt8, origin_of(err_buf)](
+        unsafe_ptr=err_buf.unsafe_ptr(), length=bounded
+    )
+    return String(StringSpan(unsafe_from_utf8=span))
+
+
+def _eval_comptime_web_demand[cap: WebCapacities]() -> _ComptimeDemandEval:
+    assert_web_c_abi_layouts()
+    comptime assert (
+        size_of[CWebCapacities]() == _CWEB_CAPACITIES_ABI_BYTES
+    ), "CWebCapacities must be exactly 72 bytes for mandrill_comptime_query_demand_v1"
+    var raw_cap = cap.to_c()
+    var out_pair = Array[UInt64, 2](fill=UInt64(0))
+    var err_buf = Array[UInt8, _COMPTIME_DIAGNOSTIC_BYTES](fill=UInt8(0))
+    var rc = external_call["mandrill_comptime_query_demand_v1", Int64](
+        BRIDGE_ID_WEB,
+        Pointer(to=raw_cap).unsafe_bitcast[UInt8](),
+        UInt64(size_of[CWebCapacities]()),
+        out_pair.unsafe_ptr(),
+        err_buf.unsafe_ptr(),
+        UInt64(_COMPTIME_DIAGNOSTIC_BYTES),
+    )
+    if rc == Int64(0):
+        return _ComptimeDemandEval(
+            True, Int(out_pair[0]), Int(out_pair[1]), 0, err_buf^
+        )
+    var err_len = Int(rc) if rc > Int64(0) else 0
+    return _ComptimeDemandEval(False, 0, 0, err_len, err_buf^)
+
+
+def comptime_query_web_demand[cap: WebCapacities]() -> ComptimeDemand:
+    """Evaluate exact `crates/effect_server_web` memory demand at `mojo build` `comptime`.
+
+    Invokes `mandrill_comptime_query_demand_v1` (`bridge_id = 6`) via `--interpreter-libs`
+    with the exact 72-byte `CWebCapacities` layout and fails `mojo build` via
+    `comptime assert` if `cap` is invalid. Emits zero runtime plugin calls.
+    """
+    comptime RESULT = _eval_comptime_web_demand[cap]()
+    comptime if not RESULT.ok:
+        comptime ERR_MSG = _format_comptime_demand_error(
+            RESULT.err_buf, RESULT.err_len
+        )
+        comptime assert False, t"{ERR_MSG}"
+    return ComptimeDemand(RESULT.min_total_bytes, RESULT.required_alignment)
 
 
 # ---------------------------------------------------------------------------

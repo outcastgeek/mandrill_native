@@ -251,8 +251,8 @@ struct OtelSpanOptions(Movable, UnsafeAuditedCapture):
 
     def clone(self) raises OtelError -> Self:
         var out = OtelSpanOptions(self.kind)
-        if self.parent:
-            out.parent = self.parent.value().clone()
+        if case .some(ref parent_ctx) = self.parent:
+            out.parent = parent_ctx.clone()
         for i in range(len(self.attributes)):
             out.attributes.append(self.attributes[i].copy())
         for i in range(len(self.links)):
@@ -306,11 +306,10 @@ def _encoded_shared_annotations_bytes(
     var count = annotations.count()
     var total = 0
     for idx in range(count):
-        var maybe_pair = annotations.entry(idx)
-        if not maybe_pair:
+        guard case .some((key_span, val_span)) = annotations.entry(idx) else:
             continue
-        var key_bytes = maybe_pair.value()[0].as_bytes()
-        var val_bytes = maybe_pair.value()[1].as_bytes()
+        var key_bytes = key_span.as_bytes()
+        var val_bytes = val_span.as_bytes()
         var needed = 2 * WORD + len(key_bytes) + len(val_bytes)
         if needed > max_bytes - total:
             raise Defect.library(LibraryDefect.ProviderCapacityFull)
@@ -333,11 +332,10 @@ def _pack_shared_annotations_into(
     var count = annotations.count()
     var written = 0
     for idx in range(count):
-        var maybe_pair = annotations.entry(idx)
-        if not maybe_pair:
+        guard case .some((key_span, val_span)) = annotations.entry(idx) else:
             continue
-        var key_bytes = maybe_pair.value()[0].as_bytes()
-        var val_bytes = maybe_pair.value()[1].as_bytes()
+        var key_bytes = key_span.as_bytes()
+        var val_bytes = val_span.as_bytes()
         var needed = 2 * WORD + len(key_bytes) + len(val_bytes)
         if needed > max_bytes - written:
             raise Defect.library(LibraryDefect.ProviderCapacityFull)
@@ -367,11 +365,10 @@ def _encoded_prepared_annotations_bytes(
     var count = context.count()
     var total = 0
     for idx in range(count):
-        var maybe_pair = context.entry(idx)
-        if not maybe_pair:
+        guard case .some((key_span, val_span)) = context.entry(idx) else:
             continue
-        var key_bytes = maybe_pair.value()[0].as_bytes()
-        var val_bytes = maybe_pair.value()[1].as_bytes()
+        var key_bytes = key_span.as_bytes()
+        var val_bytes = val_span.as_bytes()
         var needed = 2 * WORD + len(key_bytes) + len(val_bytes)
         if needed > max_bytes - total:
             raise Defect.library(LibraryDefect.ProviderCapacityFull)
@@ -393,11 +390,10 @@ def _pack_prepared_annotations_into(
     var count = context.count()
     var offset = 0
     for idx in range(count):
-        var maybe_pair = context.entry(idx)
-        if not maybe_pair:
+        guard case .some((key_span, val_span)) = context.entry(idx) else:
             continue
-        var key_bytes = maybe_pair.value()[0].as_bytes()
-        var val_bytes = maybe_pair.value()[1].as_bytes()
+        var key_bytes = key_span.as_bytes()
+        var val_bytes = val_span.as_bytes()
         var needed = 2 * WORD + len(key_bytes) + len(val_bytes)
         if needed > max_bytes - offset:
             raise Defect.library(LibraryDefect.ProviderCapacityFull)
@@ -551,10 +547,9 @@ struct OtelTracingAdapter(Tracing, UnsafeAuditedCapture):
         self, source: PreparedTraceContext, mut output: PreparedTraceAnnotations
     ) raises Defect:
         for idx in range(source.count()):
-            var pair = source.entry(idx)
-            if pair:
+            if case .some((key_span, val_span)) = source.entry(idx):
                 try:
-                    output.push(pair.value()[0], pair.value()[1])
+                    output.push(key_span, val_span)
                 except:
                     raise Defect.library(LibraryDefect.ProviderCapacityFull)
 
@@ -723,10 +718,9 @@ struct PreparedOtelTracingAdapter(Tracing, UnsafeAuditedCapture):
         self, source: PreparedTraceContext, mut output: PreparedTraceAnnotations
     ) raises Defect:
         for idx in range(source.count()):
-            var pair = source.entry(idx)
-            if pair:
+            if case .some((key_span, val_span)) = source.entry(idx):
                 try:
-                    output.push(pair.value()[0], pair.value()[1])
+                    output.push(key_span, val_span)
                 except:
                     raise Defect.library(LibraryDefect.ProviderCapacityFull)
 
@@ -832,9 +826,8 @@ struct OtelLoggingAdapter(Logging, UnsafeAuditedCapture):
     def redact(self, source: SharedAnnotations) raises Defect -> Annotations:
         var out = Annotations()
         for idx in range(source.count()):
-            var pair = source.entry(idx)
-            if pair:
-                out.values[String(pair.value()[0])] = String(pair.value()[1])
+            if case .some((key_span, val_span)) = source.entry(idx):
+                out.values[String(key_span)] = String(val_span)
         return out^
 
     def _write_with_ann_slice[
@@ -905,10 +898,9 @@ struct PreparedOtelLoggingAdapter(Logging, UnsafeAuditedCapture):
         self, source: PreparedTraceContext, mut output: PreparedTraceAnnotations
     ) raises Defect:
         for idx in range(source.count()):
-            var pair = source.entry(idx)
-            if pair:
+            if case .some((key_span, val_span)) = source.entry(idx):
                 try:
-                    output.push(pair.value()[0], pair.value()[1])
+                    output.push(key_span, val_span)
                 except:
                     raise Defect.library(LibraryDefect.ProviderCapacityFull)
 
@@ -1869,7 +1861,7 @@ struct _OtelSpanOperation[
     var trace: Optional[TraceContext]
     var loss_context: Optional[RunContext]
     var failure: Optional[FailureReason[Self.ErrorType]]
-    var environment: Pointer[Self.R, MutUntrackedOrigin]
+    var environment: Pointer[Self.R, MutUnsafeUntrackedOrigin]
     var root: Int
     var done: Bool
     var began: Bool
@@ -1886,7 +1878,7 @@ struct _OtelSpanOperation[
     def __init__(
         out self,
         *,
-        unsafe_environment: Pointer[Self.R, MutUntrackedOrigin],
+        unsafe_environment: Pointer[Self.R, MutUnsafeUntrackedOrigin],
         var name: String,
         var options: OtelSpanOptions,
     ):
@@ -1932,7 +1924,7 @@ struct _OtelSpanOperation[
         except err:
             clone_defect = err.to_defect()
         var op = Self(
-            unsafe_environment=Pointer[Self.R, MutUntrackedOrigin](
+            unsafe_environment=Pointer[Self.R, MutUnsafeUntrackedOrigin](
                 unsafe_from_address=Int(Pointer(to=environment))
             ),
             name=capture.name,
@@ -2113,7 +2105,7 @@ struct _OtelEnvelopeOperation[
     var trace: Optional[TraceContext]
     var loss_context: Optional[RunContext]
     var failure: Optional[FailureReason[Self.ErrorType]]
-    var environment: Pointer[Self.R, MutUntrackedOrigin]
+    var environment: Pointer[Self.R, MutUnsafeUntrackedOrigin]
     var root: Int
     var done: Bool
     var envelope: Optional[OtelContext]
@@ -2127,7 +2119,7 @@ struct _OtelEnvelopeOperation[
     def __init__(
         out self,
         *,
-        unsafe_environment: Pointer[Self.R, MutUntrackedOrigin],
+        unsafe_environment: Pointer[Self.R, MutUnsafeUntrackedOrigin],
         var envelope: Optional[OtelContext],
     ):
         self.body = None
@@ -2158,7 +2150,7 @@ struct _OtelEnvelopeOperation[
         except err:
             clone_defect = err.to_defect()
         var op = Self(
-            unsafe_environment=Pointer[Self.R, MutUntrackedOrigin](
+            unsafe_environment=Pointer[Self.R, MutUnsafeUntrackedOrigin](
                 unsafe_from_address=Int(Pointer(to=environment))
             ),
             envelope=cloned^,
@@ -2304,7 +2296,7 @@ struct _OtelBaggageOperation[
     var trace: Optional[TraceContext]
     var loss_context: Optional[RunContext]
     var failure: Optional[FailureReason[Self.ErrorType]]
-    var environment: Pointer[Self.R, MutUntrackedOrigin]
+    var environment: Pointer[Self.R, MutUnsafeUntrackedOrigin]
     var root: Int
     var done: Bool
     var began: Bool
@@ -2320,7 +2312,7 @@ struct _OtelBaggageOperation[
     def __init__(
         out self,
         *,
-        unsafe_environment: Pointer[Self.R, MutUntrackedOrigin],
+        unsafe_environment: Pointer[Self.R, MutUnsafeUntrackedOrigin],
         var entries: List[BaggageEntry],
     ):
         self.body = None
@@ -2350,7 +2342,7 @@ struct _OtelBaggageOperation[
         for i in range(len(capture.entries)):
             cloned_entries.append(capture.entries[i].copy())
         var op = Self(
-            unsafe_environment=Pointer[Self.R, MutUntrackedOrigin](
+            unsafe_environment=Pointer[Self.R, MutUnsafeUntrackedOrigin](
                 unsafe_from_address=Int(Pointer(to=environment))
             ),
             entries=cloned_entries^,

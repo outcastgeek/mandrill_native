@@ -30,12 +30,17 @@ from effect import (
     PreparedMemory,
     ProviderFailure,
     Refusal,
+    RegionAllocation,
     RegionAllocator,
 )
 from effect.core.capture import UnsafeAuditedCapture, require_owned_capture
 from effect.encoding.owned import EncodingBytes
+from effect.schema.issue import SchemaIssue
+from effect.schema.owned_writer import JsonWriter
 from asgi import (
+    AsgiBytes,
     AsgiError,
+    AsgiErrorKind,
     CAsgiHeaderPair,
     CAsgiSlice,
     FieldBounds,
@@ -47,6 +52,7 @@ from asgi import (
     ValidatorEvaluation,
     evaluate_validators_raw,
 )
+from effect_html import inert_html, render_to_allocation
 from mer.config import (
     MER_EXT_NONE,
     MerSegmentPlan,
@@ -67,6 +73,7 @@ from mer.http import (
     MerCookie,
     MerError,
     MerFormParams,
+    MerJsonWritable,
     MerPinnedResponseHeaders,
     MerRequest,
     MerResponse,
@@ -77,6 +84,7 @@ from mer.http import (
     SAMESITE_STRICT,
     allocation_to_string,
     check_preconditions_raw,
+    render_writable_json,
     validators_from_etag,
 )
 
@@ -141,8 +149,8 @@ def _contains(haystack: String, needle: StaticString) -> Bool:
 def _c_slice_str(sl: CAsgiSlice) -> String:
     if sl.data == c_size_t(0) or sl.len == c_size_t(0):
         return String("")
-    var sp = Span[UInt8, ImmUntrackedOrigin](
-        unsafe_ptr=Pointer[UInt8, ImmUntrackedOrigin](
+    var sp = Span[UInt8, ImmUnsafeUntrackedOrigin](
+        unsafe_ptr=Pointer[UInt8, ImmUnsafeUntrackedOrigin](
             unsafe_from_address=Int(sl.data)
         ),
         length=Int(sl.len),
@@ -197,6 +205,19 @@ struct _MerTestFailurePolicy[DomainErr: Movable & Deinitable = NoneType](
 
 def _double_domain(var code: Int) -> Int:
     return code * 2
+
+
+struct _OkJsonPayload(Copyable, MerJsonWritable, Movable):
+    var ok: Bool
+
+    def __init__(out self, ok: Bool = True):
+        self.ok = ok
+
+    def write_json(self, mut w: JsonWriter) raises SchemaIssue:
+        w.begin_object()
+        w.property(StringSpan("ok"))
+        w.boolean(self.ok)
+        w.end_object()
 
 
 # ---------------------------------------------------------------------------
@@ -553,10 +574,26 @@ def test_mer_response_draft_pinning_and_max_headers_overflow() raises:
     _ = prob_resp^
     _assert_alloc_zero_leaks(alloc)
 
-    # Other constructors
-    var r_html = MerResponse.html_text(String("<p>hi</p>"))
+    # Other constructors (HTML strictly via `effect_html`, JSON strictly via `MerJsonWritable`)
+    var h = inert_html()
+    var html_node = h.p((), (h.text(StringSpan("hi")),))
+    var html_alloc_opt: Optional[RegionAllocation]
+    try:
+        html_alloc_opt = render_to_allocation(html_node, alloc, 128)
+    except html_err:
+        raise Error(String(html_err))
+    var html_alloc = html_alloc_opt.take()
+    var r_html = MerResponse.html(AsgiBytes.from_allocation(alloc, html_alloc^))
     assert_equal(r_html.content_type, String(MER_CT_TEXT_HTML))
-    var r_json = MerResponse.json_text(String('{"ok":true}'))
+
+    var r_json_opt: Optional[MerResponse]
+    try:
+        r_json_opt = render_writable_json[_OkJsonPayload, NoneType](
+            _OkJsonPayload(True), segs.asgi_driver_mem, alloc, 128
+        )
+    except mer_err:
+        raise Error(String(mer_err))
+    var r_json = r_json_opt.take()
     assert_equal(r_json.content_type, String(MER_CT_APPLICATION_JSON))
     var r_redir = MerResponse.redirect(
         String("/login"), status_code=UInt16(303)
@@ -621,7 +658,7 @@ def test_mer_sse_event_encoding_and_zero_leak() raises:
         var too_big = ev.encode_bytes(tiny_policy, alloc)
         _ = too_big^
     except err:
-        assert_true(err.is_output_limit() or err.code == AsgiError.Invalid)
+        assert_true(err.is_output_limit() or err.kind == AsgiErrorKind.invalid)
         overflowed = True
     assert_true(overflowed)
     _assert_alloc_zero_leaks(alloc)
@@ -663,7 +700,7 @@ def test_form_params_and_validators_raw() raises:
     try:
         _ = form.get_one("tag")
     except err:
-        assert_equal(err.code, AsgiError.Invalid)
+        assert_equal(err.kind, AsgiErrorKind.invalid)
         dup_get_one = True
     assert_true(dup_get_one)
 
@@ -671,7 +708,7 @@ def test_form_params_and_validators_raw() raises:
     try:
         _ = form.get_optional_unique("tag")
     except err:
-        assert_equal(err.code, AsgiError.Invalid)
+        assert_equal(err.kind, AsgiErrorKind.invalid)
         dup_opt = True
     assert_true(dup_opt)
 
@@ -679,7 +716,7 @@ def test_form_params_and_validators_raw() raises:
     try:
         _ = form.flag("tag")
     except err:
-        assert_equal(err.code, AsgiError.Invalid)
+        assert_equal(err.kind, AsgiErrorKind.invalid)
         dup_flag = True
     assert_true(dup_flag)
 
@@ -687,7 +724,7 @@ def test_form_params_and_validators_raw() raises:
     try:
         _ = form.get_one("nope")
     except err:
-        assert_equal(err.code, AsgiError.Invalid)
+        assert_equal(err.kind, AsgiErrorKind.invalid)
         missing_one = True
     assert_true(missing_one)
 
@@ -771,7 +808,7 @@ def test_mer_request_dummy_and_effects() raises:
     var (segs, sealed) = carve_mer_segments[MER_EXT_NONE](_make_test_plan())
     var alloc = RegionAllocator(segs.asgi_payload_mem)
 
-    var req = MerRequest[_DummyMemEnv].dummy(
+    var req = MerRequest.dummy(
         String("GET"),
         String("/items/42"),
         segs.asgi_driver_mem,
@@ -893,11 +930,11 @@ def test_mer_request_dummy_and_effects() raises:
     assert_equal(eval_proceed.etag_string(), '"v2"')
     _ = eval_proceed^
 
-    # Effect execution via `req.succeed`, `req.fail`, `req.http_error`, `req.read_body_bounded`
+    # Effect execution via `req.succeed`, `req.fail`, `req.http_error`, `req.read_dummy_body_bounded`
     var env = _DummyMemEnv(segs.asgi_driver_mem.try_clone())
     var policy = _MerTestFailurePolicy[NoneType]()
 
-    var eff_ok = req.succeed[Int, NoneType](42)
+    var eff_ok = req.succeed[Int, NoneType, _DummyMemEnv](42)
     var out_ok = eff_ok.run(env, policy)
     assert_true(out_ok.is_success())
     var got_ok: Int
@@ -908,7 +945,7 @@ def test_mer_request_dummy_and_effects() raises:
     assert_equal(got_ok, 42)
     _ = eff_ok^
 
-    var eff_fail = req.fail[Int, NoneType](
+    var eff_fail = req.fail[Int, NoneType, _DummyMemEnv](
         MerError[NoneType].forbidden(String("denied"))
     )
     var out_fail = eff_fail.run(env, policy)
@@ -923,7 +960,7 @@ def test_mer_request_dummy_and_effects() raises:
     assert_true(failed_forbidden)
     _ = eff_fail^
 
-    var eff_http = req.http_error[Int, NoneType](
+    var eff_http = req.http_error[Int, NoneType, _DummyMemEnv](
         HttpError.not_found(String("no item"))
     )
     var out_http = eff_http.run(env, policy)
@@ -944,7 +981,7 @@ def test_mer_request_dummy_and_effects() raises:
 
     # Bounded dummy body read (within cap & strict overflow failure)
     req.set_dummy_body_text(String("hello body"))
-    var eff_body = req.read_body_bounded[NoneType](32)
+    var eff_body = req.read_dummy_body_bounded[NoneType, _DummyMemEnv](32)
     var out_body = eff_body.run(env, policy)
     assert_true(out_body.is_success())
     var body_opt: Optional[EncodingBytes]
@@ -961,7 +998,7 @@ def test_mer_request_dummy_and_effects() raises:
     _ = body_bytes^
     _ = eff_body^
 
-    var eff_over = req.read_body_bounded[NoneType](4)
+    var eff_over = req.read_dummy_body_bounded[NoneType, _DummyMemEnv](4)
     var out_over = eff_over.run(env, policy)
     assert_true(out_over.is_failure())
     var body_limit_hit = False
@@ -978,9 +1015,11 @@ def test_mer_request_dummy_and_effects() raises:
     assert_true(body_limit_hit)
     _ = eff_over^
 
-    # Dummy form read via `req.read_form`
+    # Dummy form read via `req.read_dummy_form`
     req.set_dummy_body_text(String("user=alice&role=admin"))
-    var eff_form = req.read_form[NoneType](FormPolicy.bytes(256, 8, 2, 64))
+    var eff_form = req.read_dummy_form[NoneType, _DummyMemEnv](
+        FormPolicy.bytes(256, 8, 2, 64)
+    )
     var out_form = eff_form.run(env, policy)
     assert_true(out_form.is_success())
     var form_opt: Optional[MerFormParams]

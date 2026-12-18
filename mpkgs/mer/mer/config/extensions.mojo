@@ -130,7 +130,7 @@ def validate_extension_dependencies[Extensions: UInt32]():
     """
     comptime assert (
         Extensions & ~MER_EXT_ALL_KNOWN
-    ) == 0, "MerConfig contains unknown extension bit flags"
+    ) == 0, "Configurator contains unknown extension bit flags"
     comptime assert (Extensions & MER_EXT_IDENTITY_SQL) == 0 or (
         Extensions & MER_EXT_IDENTITY
     ) != 0, "MER_EXT_IDENTITY_SQL requires MER_EXT_IDENTITY to be included"

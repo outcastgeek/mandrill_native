@@ -948,7 +948,7 @@ struct MAXParallelOperation[
             admitted^.unpack()
         )
         # SAFETY: typed job and batch owners remain admitted through the callback barrier.
-        var pointer = Pointer[Self.J, MutUntrackedOrigin](
+        var pointer = Pointer[Self.J, MutUnsafeUntrackedOrigin](
             unsafe_from_address=jobs.address()
         )
         var batch_owner = reserved^.initialize(
@@ -965,7 +965,7 @@ struct MAXParallelOperation[
                 completion^,
             )
         )
-        var batch = Pointer[_Batch[Self.J], MutUntrackedOrigin](
+        var batch = Pointer[_Batch[Self.J], MutUnsafeUntrackedOrigin](
             unsafe_from_address=batch_owner.address()
         )
         self._admission = _MAXAdmission(
@@ -1562,7 +1562,7 @@ struct _EffectExecutionContext(Movable, UnsafeAuditedCapture):
 struct _EffectForkResult[
     A: Movable & Deinitable, E: Movable & Deinitable, R: HasMemory & Deinitable
 ](Movable, UnsafeAuditedCapture):
-    comptime Task = RaisingTask[NoneType, MutUntrackedOrigin._mlir_origin]
+    comptime Task = RaisingTask[NoneType, MutUnsafeUntrackedOrigin._mlir_origin]
     var recipe: Effect[Self.A, Self.E, Self.R]
     var environment: Self.R
     var state: Optional[_GraphState[Self.A, Self.E, Self.R]]
@@ -1610,7 +1610,7 @@ struct _EffectForkResult[
     def launch_task(mut self):
         # The wrapper and MAX job retain this same admitted record until the
         # linear task is joined; the pointer never addresses a stack local.
-        var pointer = Pointer[Self, MutUntrackedOrigin](
+        var pointer = Pointer[Self, MutUnsafeUntrackedOrigin](
             unsafe_from_address=Int(Pointer(to=self))
         )
         self.task^.deinit_assert_empty()
@@ -1650,7 +1650,7 @@ struct _EffectForkJob[
 __async def _drive_effect_child[
     A: Movable & Deinitable, E: Movable & Deinitable, R: HasMemory & Deinitable
 ](
-    pointer: Pointer[_EffectForkResult[A, E, R], MutUntrackedOrigin],
+    pointer: Pointer[_EffectForkResult[A, E, R], MutUnsafeUntrackedOrigin],
 ) raises -> NoneType:
     var context = pointer[].execution.take().into_context()
     while True:
@@ -2227,9 +2227,9 @@ struct _ColdFork[
         # These role pointers are used only by ScopeOwner's synchronous start
         # callback. No parent R/provider pointer is stored in the owned handle.
         var provider = Pointer[
-            MAXCPUProvider[Self.ParentR.task_width], MutUntrackedOrigin
+            MAXCPUProvider[Self.ParentR.task_width], MutUnsafeUntrackedOrigin
         ](unsafe_from_address=Int(Pointer(to=env.task_provider())))
-        var parent = Pointer[Self.ParentR, ImmUntrackedOrigin](
+        var parent = Pointer[Self.ParentR, ImmUnsafeUntrackedOrigin](
             unsafe_from_address=Int(Pointer(to=env))
         )
 

@@ -48,16 +48,16 @@ struct Policy(FailurePolicy):
 
 @fieldwise_init
 struct Capture(Movable):
-    var settled: Pointer[Int, MutUntrackedOrigin]
-    var dropped: Pointer[Int, MutUntrackedOrigin]
+    var settled: Pointer[Int, MutUnsafeUntrackedOrigin]
+    var dropped: Pointer[Int, MutUnsafeUntrackedOrigin]
 
 
 @fieldwise_init
 struct Ordinary(PendingOperation):
     comptime A = Int
     comptime E = Int
-    var settled: Pointer[Int, MutUntrackedOrigin]
-    var dropped: Pointer[Int, MutUntrackedOrigin]
+    var settled: Pointer[Int, MutUnsafeUntrackedOrigin]
+    var dropped: Pointer[Int, MutUnsafeUntrackedOrigin]
 
     def poll(mut self, mut context: RunContext) -> Optional[Outcome[Int, Int]]:
         return None
@@ -83,8 +83,8 @@ struct Structured(PendingOperation):
     var first: Optional[Reservation[CleanupRecord[Int]]]
     var second: Optional[Reservation[CleanupRecord[Int]]]
     var refusal: Optional[MemoryError]
-    var settled: Pointer[Int, MutUntrackedOrigin]
-    var dropped: Pointer[Int, MutUntrackedOrigin]
+    var settled: Pointer[Int, MutUnsafeUntrackedOrigin]
+    var dropped: Pointer[Int, MutUnsafeUntrackedOrigin]
 
     def poll(mut self, mut context: RunContext) -> Optional[Exit[Int, Int]]:
         if self.refusal:
@@ -147,8 +147,8 @@ def refusal(error: MemoryError) -> Int:
     return -error.code
 
 
-def pointer(mut value: Int) -> Pointer[Int, MutUntrackedOrigin]:
-    return Pointer[Int, MutUntrackedOrigin](
+def pointer(mut value: Int) -> Pointer[Int, MutUnsafeUntrackedOrigin]:
+    return Pointer[Int, MutUnsafeUntrackedOrigin](
         unsafe_from_address=Int(Pointer(to=value))
     )
 

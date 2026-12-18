@@ -1,7 +1,7 @@
-//! Pure-Mojo `mer` local Zig build: portable `mer.mojoc` precompilation (with `.a`-probed
-//! `_native_floors.mojo` baked transparently inside the package), positive compile checks,
-//! cached compile-fail negative verification (`.neg.ok`), 0-Rust core unit test binaries, and
-//! full multi-crate ASGI/SQL/Identity/OTel/Web integration test binaries.
+//! Pure-Mojo `mer` local Zig build: positive compile checks (with `--interpreter-libs`
+//! `mandrill_comptime` exact demand/SQL/Vite plugin), cached compile-fail negative
+//! verification (`.neg.ok`), 0-Rust core unit test binaries, and full multi-crate
+//! ASGI/SQL/Identity/OTel/Web integration test binaries linked against `libmojo_effect_bundle.a`.
 const std = @import("std");
 const native_build = @import("native_build");
 
@@ -25,11 +25,15 @@ pub fn build(b: *std.Build) void {
         b.graph.cwdRelativePath(absolutePath(b, "../../dist/mojo/mer.mojoc")),
     };
 
-    // Consume the single canonical 6-crate Rust staticlib bundle installed into `../../dist/lib/{debug,release}/`
-    // by root `build.zig` (incrementally rebuilt only when Rust sources change).
+    // Consume the single canonical workspace staticlib (`libmojo_effect_bundle.a`) and host-only
+    // comptime plugin (`libmandrill_comptime_v1.{dylib,so}`) installed into `../../dist/lib/` by root `build.zig`.
     const opt_dir = if (optimize == .debug) "debug" else "release";
     const runtime_bundle_archive = b.graph.cwdRelativePath(
-        absolutePath(b, b.fmt("../../dist/lib/{s}/libmer_runtime_test_bundle.a", .{opt_dir})),
+        absolutePath(b, b.fmt("../../dist/lib/{s}/libmojo_effect_bundle.a", .{opt_dir})),
+    );
+    const comptime_filename = native_build.rust.artifactFilename(b, b.graph.host.result, "mandrill_comptime_v1", .cdylib);
+    const comptime_plugin = b.graph.cwdRelativePath(
+        absolutePath(b, b.fmt("../../dist/lib/{s}", .{comptime_filename})),
     );
 
     addChecks(
@@ -41,6 +45,7 @@ pub fn build(b: *std.Build) void {
         dist_mojo_dir,
         &all_mojocs,
         runtime_bundle_archive,
+        comptime_plugin,
     ) catch |err| @panic(@errorName(err));
 }
 
@@ -63,11 +68,13 @@ fn addChecks(
     dist_mojo_dir: []const u8,
     all_mojocs: []const std.Build.LazyPath,
     runtime_bundle_archive: std.Build.LazyPath,
+    comptime_plugin: std.Build.LazyPath,
 ) !void {
     const sources = b.step("check-sources", "Compile native.mojo and all positive mer Mojo test sources");
     const negatives = b.step("check-negative", "Verify all compile-fail negative tests are rejected by Mojo 1.3");
     const core_bins = b.step("build-core-tests", "Build 100% pure-Mojo core mer unit test binaries (0 Rust archives)");
     const unit_bins = b.step("build-unit-tests", "Build all mer unit & live ASGI integration test binaries");
+    const plugin_libs = [_]std.Build.LazyPath{comptime_plugin};
 
     // Compile `native.mojo` as part of `check-sources`.
     {
@@ -82,6 +89,8 @@ fn addChecks(
             "--emit",
             "object",
         });
+        native_build.mojo.addOptionalBuildFlags(b, native_cmd);
+        native_build.mojo.addInterpreterLibs(native_cmd, &plugin_libs);
         native_cmd.addArgs(&.{ "-I", dist_mojo_dir });
         native_cmd.setCwd(b.path("."));
         for (all_mojocs) |dep| {
@@ -116,6 +125,7 @@ fn addChecks(
                 &.{},
                 all_mojocs,
             );
+            native_build.mojo.addInterpreterLibs(neg, &plugin_libs);
             negatives.dependOn(&neg.step);
             continue;
         }
@@ -134,6 +144,8 @@ fn addChecks(
             "--emit",
             "object",
         });
+        native_build.mojo.addOptionalBuildFlags(b, command);
+        native_build.mojo.addInterpreterLibs(command, &plugin_libs);
         command.addArgs(&.{ "-I", dist_mojo_dir });
         command.setCwd(b.path("."));
         for (all_mojocs) |dep| {
@@ -146,6 +158,7 @@ fn addChecks(
 
         if (is_unit_test) {
             const cc = b.addSystemCommand(&.{ b.graph.zig_exe, "cc" });
+            native_build.mojo.addOptionalLinkFlags(b, cc);
             cc.setCwd(b.path("."));
             cc.addFileArg(obj);
             if (!is_pure) {

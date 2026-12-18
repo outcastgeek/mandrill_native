@@ -131,11 +131,11 @@ struct RegionAllocation(Movable, Sized, UnsafeAuditedCapture):
     ](ref[origin] self) -> Pointer[UInt8, Self._InteriorOrigin[origin]]:
         # SAFETY: nonempty storage is retained by the exclusive BufferLease.
         # Empty storage uses a nonnull aligned sentinel, never dereferenced.
-        var raw = Pointer[UInt8, MutUntrackedOrigin](
+        var raw = Pointer[UInt8, MutUnsafeUntrackedOrigin](
             unsafe_from_address=self._alignment
         )
         if case .some(bytes) = self._bytes:
-            raw = Pointer[UInt8, MutUntrackedOrigin](
+            raw = Pointer[UInt8, MutUnsafeUntrackedOrigin](
                 unsafe_from_address=bytes.address()
             )
         # SAFETY: follow PreparedValues' owned-interior origin pattern: views

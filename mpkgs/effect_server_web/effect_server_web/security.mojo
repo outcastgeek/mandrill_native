@@ -76,8 +76,210 @@ from .ffi import (
 
 
 # ---------------------------------------------------------------------------
-# 1. Compile-Time Policy Proofs (`comptime assert`)
+# 1. Native Mojo 1.3 CSP Directive Enum & Compile-Time Policy Proofs
 # ---------------------------------------------------------------------------
+
+
+enum CspDirectiveKind(
+    Equatable,
+    TrivialRegisterPassable,
+    UnsafeAuditedCapture,
+    Writable,
+):
+    """Typed Mojo 1.3 CSP Level 3 directive selector matching `CSP_DIR_*` wire codes."""
+
+    case default_src
+    case script_src
+    case style_src
+    case img_src
+    case font_src
+    case connect_src
+    case media_src
+    case object_src
+    case frame_src
+    case worker_src
+    case frame_ancestors
+    case base_uri
+    case form_action
+    case upgrade_insecure_requests
+    case block_all_mixed_content
+    case sandbox
+    case report_uri
+    case report_to
+
+    @staticmethod
+    @inline(.always)
+    def audit_capture():
+        pass
+
+    def to_wire(self) -> UInt8:
+        """Encode to the C-ABI `CSP_DIR_*` wire byte (`0..=17`)."""
+        match self:
+            case .default_src:
+                return CSP_DIR_DEFAULT_SRC
+            case .script_src:
+                return CSP_DIR_SCRIPT_SRC
+            case .style_src:
+                return CSP_DIR_STYLE_SRC
+            case .img_src:
+                return CSP_DIR_IMG_SRC
+            case .font_src:
+                return CSP_DIR_FONT_SRC
+            case .connect_src:
+                return CSP_DIR_CONNECT_SRC
+            case .media_src:
+                return CSP_DIR_MEDIA_SRC
+            case .object_src:
+                return CSP_DIR_OBJECT_SRC
+            case .frame_src:
+                return CSP_DIR_FRAME_SRC
+            case .worker_src:
+                return CSP_DIR_WORKER_SRC
+            case .frame_ancestors:
+                return CSP_DIR_FRAME_ANCESTORS
+            case .base_uri:
+                return CSP_DIR_BASE_URI
+            case .form_action:
+                return CSP_DIR_FORM_ACTION
+            case .upgrade_insecure_requests:
+                return CSP_DIR_UPGRADE_INSECURE_REQUESTS
+            case .block_all_mixed_content:
+                return CSP_DIR_BLOCK_ALL_MIXED_CONTENT
+            case .sandbox:
+                return CSP_DIR_SANDBOX
+            case .report_uri:
+                return CSP_DIR_REPORT_URI
+            case .report_to:
+                return CSP_DIR_REPORT_TO
+
+    @staticmethod
+    def from_wire(code: UInt8) -> Optional[Self]:
+        """Decode a C-ABI `CSP_DIR_*` wire byte (`0..=17`)."""
+        match code:
+            case == CSP_DIR_DEFAULT_SRC:
+                return Self.default_src
+            case == CSP_DIR_SCRIPT_SRC:
+                return Self.script_src
+            case == CSP_DIR_STYLE_SRC:
+                return Self.style_src
+            case == CSP_DIR_IMG_SRC:
+                return Self.img_src
+            case == CSP_DIR_FONT_SRC:
+                return Self.font_src
+            case == CSP_DIR_CONNECT_SRC:
+                return Self.connect_src
+            case == CSP_DIR_MEDIA_SRC:
+                return Self.media_src
+            case == CSP_DIR_OBJECT_SRC:
+                return Self.object_src
+            case == CSP_DIR_FRAME_SRC:
+                return Self.frame_src
+            case == CSP_DIR_WORKER_SRC:
+                return Self.worker_src
+            case == CSP_DIR_FRAME_ANCESTORS:
+                return Self.frame_ancestors
+            case == CSP_DIR_BASE_URI:
+                return Self.base_uri
+            case == CSP_DIR_FORM_ACTION:
+                return Self.form_action
+            case == CSP_DIR_UPGRADE_INSECURE_REQUESTS:
+                return Self.upgrade_insecure_requests
+            case == CSP_DIR_BLOCK_ALL_MIXED_CONTENT:
+                return Self.block_all_mixed_content
+            case == CSP_DIR_SANDBOX:
+                return Self.sandbox
+            case == CSP_DIR_REPORT_URI:
+                return Self.report_uri
+            case == CSP_DIR_REPORT_TO:
+                return Self.report_to
+            case _:
+                return None
+
+    def directive_name(self) -> StaticString:
+        """Return the standard lowercase CSP Level 3 directive name."""
+        match self:
+            case .default_src:
+                return "default-src"
+            case .script_src:
+                return "script-src"
+            case .style_src:
+                return "style-src"
+            case .img_src:
+                return "img-src"
+            case .font_src:
+                return "font-src"
+            case .connect_src:
+                return "connect-src"
+            case .media_src:
+                return "media-src"
+            case .object_src:
+                return "object-src"
+            case .frame_src:
+                return "frame-src"
+            case .worker_src:
+                return "worker-src"
+            case .frame_ancestors:
+                return "frame-ancestors"
+            case .base_uri:
+                return "base-uri"
+            case .form_action:
+                return "form-action"
+            case .upgrade_insecure_requests:
+                return "upgrade-insecure-requests"
+            case .block_all_mixed_content:
+                return "block-all-mixed-content"
+            case .sandbox:
+                return "sandbox"
+            case .report_uri:
+                return "report-uri"
+            case .report_to:
+                return "report-to"
+
+    @staticmethod
+    def from_name(name: StaticString) -> Optional[Self]:
+        if name == "default-src":
+            return Self.default_src
+        if name == "script-src":
+            return Self.script_src
+        if name == "style-src":
+            return Self.style_src
+        if name == "img-src":
+            return Self.img_src
+        if name == "font-src":
+            return Self.font_src
+        if name == "connect-src":
+            return Self.connect_src
+        if name == "media-src":
+            return Self.media_src
+        if name == "object-src":
+            return Self.object_src
+        if name == "frame-src":
+            return Self.frame_src
+        if name == "worker-src":
+            return Self.worker_src
+        if name == "frame-ancestors":
+            return Self.frame_ancestors
+        if name == "base-uri":
+            return Self.base_uri
+        if name == "form-action":
+            return Self.form_action
+        if name == "upgrade-insecure-requests":
+            return Self.upgrade_insecure_requests
+        if name == "block-all-mixed-content":
+            return Self.block_all_mixed_content
+        if name == "sandbox":
+            return Self.sandbox
+        if name == "report-uri":
+            return Self.report_uri
+        if name == "report-to":
+            return Self.report_to
+        return None
+
+    def __eq__(self, other: Self) -> Bool:
+        return self.to_wire() == other.to_wire()
+
+    def write_to(self, mut writer: Some[Writer]):
+        writer.write("CspDirectiveKind.", self.directive_name())
 
 
 def _is_valid_http_token_name(name: StaticString) -> Bool:
@@ -759,6 +961,15 @@ struct WebSecurityConfig(Copyable, Movable, UnsafeAuditedCapture):
             WebCspDirectiveConfig(directive_id, sources^)
         )
 
+    def add_csp_directive_kind(
+        mut self,
+        directive: CspDirectiveKind,
+        var sources: List[WebCspSourceConfig],
+        report_only: Bool = False,
+    ):
+        """Register a CSP directive using the typed `CspDirectiveKind` enum."""
+        self.add_csp_directive(directive.to_wire(), sources^, report_only)
+
     def add_custom_header(mut self, var name: String, var value: String):
         self.custom_headers.append(WebHeaderEntry(name^, value^))
 
@@ -1202,18 +1413,18 @@ struct ForwardedInfo(Copyable, Movable, UnsafeAuditedCapture):
         self.has_authority = copy.has_authority
 
 
-def _read_u16_le(ptr: Pointer[UInt8, ImmUntrackedOrigin], offset: Int) -> Int:
+def _read_u16_le(ptr: Pointer[UInt8, ImmUnsafeUntrackedOrigin], offset: Int) -> Int:
     return Int(ptr[unsafe_offset=offset]) | (
         Int(ptr[unsafe_offset=offset + 1]) << 8
     )
 
 
 def _read_utf8(
-    ptr: Pointer[UInt8, ImmUntrackedOrigin], offset: Int, length: Int
+    ptr: Pointer[UInt8, ImmUnsafeUntrackedOrigin], offset: Int, length: Int
 ) -> String:
     if length <= 0:
         return String("")
-    var sp = Span[UInt8, ImmUntrackedOrigin](
+    var sp = Span[UInt8, ImmUnsafeUntrackedOrigin](
         unsafe_ptr=ptr.unsafe_offset(offset), length=length
     )
     return String(StringSpan(unsafe_from_utf8=sp))
@@ -1236,7 +1447,7 @@ def read_scope_web_forwarded(scope: AsgiScope) -> Optional[ForwardedInfo]:
     var raw_len = Int(ext.data.len)
     if ext.data.data == c_size_t(0) or raw_len < _FORWARDED_WIRE_HEADER_BYTES:
         return None
-    var ptr = Pointer[UInt8, ImmUntrackedOrigin](
+    var ptr = Pointer[UInt8, ImmUnsafeUntrackedOrigin](
         unsafe_from_address=Int(ext.data.data)
     )
     var version = ptr[unsafe_offset=0]
@@ -1272,7 +1483,7 @@ def read_scope_web_nonce(scope: AsgiScope) -> Optional[String]:
     var raw_len = Int(ext.data.len)
     if ext.data.data == c_size_t(0) or raw_len <= 0:
         return None
-    var ptr = Pointer[UInt8, ImmUntrackedOrigin](
+    var ptr = Pointer[UInt8, ImmUnsafeUntrackedOrigin](
         unsafe_from_address=Int(ext.data.data)
     )
     return _read_utf8(ptr, 0, raw_len)

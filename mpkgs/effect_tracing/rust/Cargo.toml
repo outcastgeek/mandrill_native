@@ -2,51 +2,19 @@
 name = "effect-tracing-mojo-bridge"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.100.0"
+rust-version.workspace = true
 publish = false
 
 [lib]
 name = "effect_tracing_bridge"
-crate-type = ["rlib", "staticlib"]
+crate-type = ["rlib"]
 
 [dependencies]
 mojo-effect-bridge = { path = "../../../native_build/mojo_effect_bridge" }
 effect = { path = "../../../crates/effect" }
 effect-tracing = { path = "../../../crates/effect_tracing" }
 native-interop = { path = "../../../crates/native_interop" }
-tracing = "0.1.44"
+tracing = { workspace = true }
 
-[profile.release]
-opt-level = 3
-lto = "thin"
-codegen-units = 16
-debug = false
-
-[lints.rust]
-warnings = { level = "deny", priority = -1 }
-dead_code = "deny"
-unused_imports = "deny"
-unused_must_use = "deny"
-unused_variables = "deny"
-
-[lints.clippy]
-all = { level = "deny", priority = -1 }
-pedantic = { level = "deny", priority = -1 }
-nursery = { level = "deny", priority = -1 }
-indexing_slicing = "deny"
-fallible_impl_from = "deny"
-wildcard_enum_match_arm = "deny"
-unneeded_field_pattern = "deny"
-unwrap_used = "deny"
-expect_used = "deny"
-panic = "deny"
-print_stdout = "deny"
-print_stderr = "deny"
-dbg_macro = "deny"
-todo = "deny"
-unimplemented = "deny"
-unreachable = "deny"
-disallowed_methods = "deny"
-
-# Standalone package outside the root Cargo workspace so crates/* stay 100% untouched.
-[workspace]
+[lints]
+workspace = true

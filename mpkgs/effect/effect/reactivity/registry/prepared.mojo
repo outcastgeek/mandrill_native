@@ -97,8 +97,8 @@ struct PreparedAtomDependencies(Movable, Sized):
 
 struct _Guard[origin: ImmOrigin](Movable):
     var _owner: Pointer[SharedSlot[PreparedGraph], Self.origin]
-    var pointer: Pointer[PreparedGraph, MutUntrackedOrigin]
-    var _lock: BlockingScopedLock[origin=MutUntrackedOrigin]
+    var pointer: Pointer[PreparedGraph, MutUnsafeUntrackedOrigin]
+    var _lock: BlockingScopedLock[origin=MutUnsafeUntrackedOrigin]
     var held: Bool
 
     def __init__(
@@ -130,9 +130,9 @@ struct _Guard[origin: ImmOrigin](Movable):
 struct _Mutation[origin: ImmOrigin](Movable):
     # Trusted synchronous callback, used only on the publisher's current stack.
     # The gate anchors the graph owner and each pointer's initialized custody.
-    var gate: Pointer[_Guard[Self.origin], MutUntrackedOrigin]
-    var work: Pointer[Work, MutUntrackedOrigin]
-    var id: Pointer[AtomId, ImmUntrackedOrigin]
+    var gate: Pointer[_Guard[Self.origin], MutUnsafeUntrackedOrigin]
+    var work: Pointer[Work, MutUnsafeUntrackedOrigin]
+    var id: Pointer[AtomId, ImmUnsafeUntrackedOrigin]
     var kind: Int
     var stamp: UInt64
     var position: Int
@@ -457,13 +457,13 @@ struct PreparedAtomRegistry(Movable, UnsafeAuditedCapture):
         install: Bool,
     ) raises PreparedAtomRegistryError:
         var capture = _Mutation[origin](
-            Pointer[_Guard[origin], MutUntrackedOrigin](
+            Pointer[_Guard[origin], MutUnsafeUntrackedOrigin](
                 unsafe_from_address=Int(Pointer(to=gate))
             ),
-            Pointer[Work, MutUntrackedOrigin](
+            Pointer[Work, MutUnsafeUntrackedOrigin](
                 unsafe_from_address=Int(Pointer(to=work))
             ),
-            Pointer[AtomId, ImmUntrackedOrigin](
+            Pointer[AtomId, ImmUnsafeUntrackedOrigin](
                 unsafe_from_address=Int(Pointer(to=id))
             ),
             kind,

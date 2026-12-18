@@ -1,6 +1,6 @@
 """Ordered any/one/all probes with owned results and one invocation budget."""
 from std.utils import Variant
-from std.builtin.rebind import rebind, rebind_var
+from std.builtin.rebind import rebind_var
 from ..codec import (
     RawPureCodec,
     ReusablePureCodec,
@@ -1426,16 +1426,16 @@ def _make[
         except error:
             raise SchemaIssue.backing(error)
         cases.ast_children(children)
-        var union = SchemaShape.union(children^)
+        var sum_shape = SchemaShape.sum(children^)
         comptime if mode == 1:
-            var ast = SchemaAst.new(union^, resources.memory)
+            var ast = SchemaAst.new(sum_shape^, resources.memory)
             shape = SchemaShape.checked(
                 ast^,
                 _definition_name("oneOf", resources.memory),
                 resources.memory,
             )
         else:
-            shape = union^
+            shape = sum_shape^
     var ast = SchemaAst.new(shape^, resources.memory)
     try:
         var selector = (

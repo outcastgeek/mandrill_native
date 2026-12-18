@@ -12,7 +12,7 @@
 """
 
 from std.collections import Array
-from std.testing import assert_equal, assert_true
+from std.testing import assert_equal, assert_false, assert_true
 from effect import (
     CACHE_LINE_ALIGNMENT,
     MemoryPlan,
@@ -29,16 +29,23 @@ from asgi import (
     EXT_ASGI_ROUTE_MATCH,
     PROBLEM_JSON_CONTENT_TYPE,
     SSE_CONTENT_TYPE,
+    AsgiError,
+    AsgiErrorKind,
     AsgiExtensions,
+    AsgiMethod,
+    AsgiMiddlewareLayer,
     AsgiRouteParam,
     AsgiRouteSegment,
     AsgiRouteTable,
+    AsgiServerMiddlewareRegistry,
+    AsgiServerStage,
     CAsgiHeaderPair,
     CAsgiMediaOffer,
     CAsgiParamPair,
     CAsgiRouteSegment,
     CAsgiSlice,
     CAsgiValidationErrorEntry,
+    ConditionalOutcome,
     CookieSpec,
     FileRangeRequest,
     FormPolicy,
@@ -66,10 +73,9 @@ struct _ExtrasSeg:
     pass
 
 
-def _span_of[
-    T: Copyable & Movable, N: Int
-](arr: Array[T, N]) -> Span[T, origin_of(arr)]:
-    return Span(unsafe_ptr=Pointer(to=arr[0]), length=N)
+def _noop_middleware_installer(exts: AsgiExtensions) raises AsgiError -> Int:
+    _ = exts
+    return 1
 
 
 def _test_routing_and_reverse_urls(
@@ -91,21 +97,22 @@ def _test_routing_and_reverse_urls(
     table.add_route(
         UInt32(10),
         ASGI_METHOD_GET,
-        _span_of(segs10),
+        Span(segs10),
         name="item.tag",
         allow_anonymous=True,
     )
 
-    # Duplicate route_id must fail with AsgiError.Config
+    # Duplicate route_id must fail with AsgiErrorKind.config
     var dup_failed = False
     try:
         table.add_route(
             UInt32(10),
             ASGI_METHOD_GET,
-            _span_of(segs10),
+            Span(segs10),
         )
     except err:
         assert_true(err.is_config())
+        assert_equal(err.kind, AsgiErrorKind.config)
         dup_failed = True
     assert_true(dup_failed)
 
@@ -114,35 +121,35 @@ def _test_routing_and_reverse_urls(
         AsgiRouteSegment.literal("/escape"),
         AsgiRouteSegment.capture("val", ASGI_ROUTE_SCALAR_STRING),
     ]
-    table.add_route(UInt32(11), ASGI_METHOD_GET, _span_of(segs11))
+    table.add_method_route(UInt32(11), AsgiMethod.get, Span(segs11))
 
     # Route 12: /archive/{year:u64?}
     var segs12: Array[CAsgiRouteSegment, 2] = [
         AsgiRouteSegment.literal("/archive"),
         AsgiRouteSegment.optional_capture("year", ASGI_ROUTE_SCALAR_U64),
     ]
-    table.add_route(UInt32(12), ASGI_METHOD_GET, _span_of(segs12))
+    table.add_route(UInt32(12), ASGI_METHOD_GET, Span(segs12))
 
     # Route 13: /page/{num:u64=1}
     var segs13: Array[CAsgiRouteSegment, 2] = [
         AsgiRouteSegment.literal("/page"),
         AsgiRouteSegment.default_capture("num", "1", ASGI_ROUTE_SCALAR_U64),
     ]
-    table.add_route(UInt32(13), ASGI_METHOD_GET, _span_of(segs13))
+    table.add_route(UInt32(13), ASGI_METHOD_GET, Span(segs13))
 
     # Route 14: /files/{*rest}
     var segs14: Array[CAsgiRouteSegment, 2] = [
         AsgiRouteSegment.literal("/files"),
         AsgiRouteSegment.catch_all("rest"),
     ]
-    table.add_route(UInt32(14), ASGI_METHOD_GET, _span_of(segs14))
+    table.add_route(UInt32(14), ASGI_METHOD_GET, Span(segs14))
 
     # Route 15: /uuid/{id:uuid}
     var segs15: Array[CAsgiRouteSegment, 2] = [
         AsgiRouteSegment.literal("/uuid"),
         AsgiRouteSegment.capture("id", ASGI_ROUTE_SCALAR_UUID),
     ]
-    table.add_route(UInt32(15), ASGI_METHOD_GET, _span_of(segs15))
+    table.add_route(UInt32(15), ASGI_METHOD_GET, Span(segs15))
 
     assert_equal(table.count(), 6)
 
@@ -152,7 +159,7 @@ def _test_routing_and_reverse_urls(
         AsgiRouteParam.from_static("slug", "rust-mojo"),
     ]
     assert_equal(
-        table.build_path_string(UInt32(10), _span_of(p10), alloc),
+        table.build_path_string(UInt32(10), Span(p10), alloc),
         "/items/42/tag/rust-mojo",
     )
 
@@ -162,7 +169,7 @@ def _test_routing_and_reverse_urls(
     ]
     var regex_rejected = False
     try:
-        _ = table.build_path_string(UInt32(10), _span_of(p10_bad), alloc)
+        _ = table.build_path_string(UInt32(10), Span(p10_bad), alloc)
     except:
         regex_rejected = True
     assert_true(regex_rejected)
@@ -171,11 +178,11 @@ def _test_routing_and_reverse_urls(
         AsgiRouteParam.from_static("val", "hello world/a?b#c"),
     ]
     assert_equal(
-        table.build_path_string(UInt32(11), _span_of(p11), alloc),
+        table.build_path_string(UInt32(11), Span(p11), alloc),
         "/escape/hello%20world%2Fa%3Fb%23c",
     )
 
-    var empty_params = Span[mut=False, CAsgiParamPair, ImmUntrackedOrigin]()
+    var empty_params = Span[mut=False, CAsgiParamPair, ImmUnsafeUntrackedOrigin]()
     assert_equal(
         table.build_path_string(UInt32(12), empty_params, alloc), "/archive"
     )
@@ -183,7 +190,7 @@ def _test_routing_and_reverse_urls(
         AsgiRouteParam.from_static("year", "2026"),
     ]
     assert_equal(
-        table.build_path_string(UInt32(12), _span_of(p12), alloc),
+        table.build_path_string(UInt32(12), Span(p12), alloc),
         "/archive/2026",
     )
 
@@ -194,7 +201,7 @@ def _test_routing_and_reverse_urls(
         AsgiRouteParam.from_static("num", "5"),
     ]
     assert_equal(
-        table.build_path_string(UInt32(13), _span_of(p13), alloc),
+        table.build_path_string(UInt32(13), Span(p13), alloc),
         "/page/5",
     )
 
@@ -202,7 +209,7 @@ def _test_routing_and_reverse_urls(
         AsgiRouteParam.from_static("rest", "docs/v1/my file.txt"),
     ]
     assert_equal(
-        table.build_path_string(UInt32(14), _span_of(p14), alloc),
+        table.build_path_string(UInt32(14), Span(p14), alloc),
         "/files/docs/v1/my%20file.txt",
     )
 
@@ -212,7 +219,7 @@ def _test_routing_and_reverse_urls(
         ),
     ]
     assert_equal(
-        table.build_path_string(UInt32(15), _span_of(p15), alloc),
+        table.build_path_string(UInt32(15), Span(p15), alloc),
         "/uuid/550e8400-e29b-41d4-a716-446655440000",
     )
 
@@ -265,9 +272,10 @@ def _test_forms_and_url_encoded(alloc: RegionAllocator) raises:
 
 def _test_validators_and_negotiation(alloc: RegionAllocator) raises:
     var vals = ResourceValidators.with_both('"v1"', Int64(1700000000))
-    var empty_hdrs = Span[mut=False, CAsgiHeaderPair, ImmUntrackedOrigin]()
+    var empty_hdrs = Span[mut=False, CAsgiHeaderPair, ImmUnsafeUntrackedOrigin]()
     var ev = evaluate_validators_raw("GET", empty_hdrs, vals, alloc)
     assert_true(ev.outcome.is_proceed())
+    assert_equal(ev.outcome, ConditionalOutcome.proceed)
     assert_true(ev.has_etag())
     assert_true(ev.has_last_modified())
     assert_equal(ev.etag_string(), '"v1"')
@@ -281,8 +289,9 @@ def _test_validators_and_negotiation(alloc: RegionAllocator) raises:
             CAsgiSlice.from_static('W/"v1"'),
         ),
     ]
-    var ev_inm = evaluate_validators_raw("GET", _span_of(inm), vals, alloc)
+    var ev_inm = evaluate_validators_raw("GET", Span(inm), vals, alloc)
     assert_true(ev_inm.outcome.is_not_modified())
+    assert_equal(ev_inm.outcome, ConditionalOutcome.not_modified)
     _ = ev_inm^
 
     var im: Array[CAsgiHeaderPair, 1] = [
@@ -291,8 +300,9 @@ def _test_validators_and_negotiation(alloc: RegionAllocator) raises:
             CAsgiSlice.from_static('"v2"'),
         ),
     ]
-    var ev_im = evaluate_validators_raw("PUT", _span_of(im), vals, alloc)
+    var ev_im = evaluate_validators_raw("PUT", Span(im), vals, alloc)
     assert_true(ev_im.outcome.is_precondition_failed())
+    assert_equal(ev_im.outcome, ConditionalOutcome.precondition_failed)
     _ = ev_im^
 
     var bad_etag_failed = False
@@ -326,7 +336,7 @@ def _test_validators_and_negotiation(alloc: RegionAllocator) raises:
         MediaOffer.from_static("application/json"),
         MediaOffer.from_static("text/html", "fr-CA"),
     ]
-    var offers_span = _span_of(offers)
+    var offers_span = Span(offers)
 
     var h_json: Array[CAsgiHeaderPair, 1] = [
         CAsgiHeaderPair(
@@ -334,7 +344,7 @@ def _test_validators_and_negotiation(alloc: RegionAllocator) raises:
             CAsgiSlice.from_static("text/html;q=0.4, application/json;q=0.9"),
         ),
     ]
-    var sel_json = negotiate_accept_headers(_span_of(h_json), offers_span)
+    var sel_json = negotiate_accept_headers(Span(h_json), offers_span)
     if case .some(idx) = sel_json:
         assert_equal(idx, 1)
     else:
@@ -350,7 +360,7 @@ def _test_validators_and_negotiation(alloc: RegionAllocator) raises:
             CAsgiSlice.from_static("fr, en;q=0.2"),
         ),
     ]
-    var sel_fr = negotiate_accept_headers(_span_of(h_fr), offers_span)
+    var sel_fr = negotiate_accept_headers(Span(h_fr), offers_span)
     if case .some(idx) = sel_fr:
         assert_equal(idx, 2)
     else:
@@ -362,7 +372,7 @@ def _test_validators_and_negotiation(alloc: RegionAllocator) raises:
             CAsgiSlice.from_static("image/png, */*;q=0"),
         ),
     ]
-    var sel_406 = negotiate_accept_headers(_span_of(h_406), offers_span)
+    var sel_406 = negotiate_accept_headers(Span(h_406), offers_span)
     assert_true(not sel_406)
 
 
@@ -375,7 +385,7 @@ def _test_cookies_problems_sse_and_file_req(alloc: RegionAllocator) raises:
             domain="example.com",
             secure=True,
             http_only=True,
-            same_site=SameSite(SameSite.Lax),
+            same_site=SameSite.lax,
         )
         .with_max_age(Int64(3600))
         .with_partitioned(True)
@@ -425,7 +435,7 @@ def _test_cookies_problems_sse_and_file_req(alloc: RegionAllocator) raises:
     var vjson = render_validation_problem_string(
         UInt16(400),
         "Validation Failed",
-        _span_of(entries),
+        Span(entries),
         alloc,
     )
     assert_true('"status":400' in vjson)
@@ -469,6 +479,88 @@ def _test_cookies_problems_sse_and_file_req(alloc: RegionAllocator) raises:
     assert_true(f_req.has_validators)
 
 
+def _test_middleware_registry_and_enums(
+    mem: PreparedMemory, alloc: RegionAllocator
+) raises:
+    # Verify native AsgiMethod enum round-trip
+    if case .some(m) = AsgiMethod.from_bytes(StaticString("POST").as_bytes()):
+        assert_equal(m, AsgiMethod.post)
+        assert_equal(String(m), "POST")
+    else:
+        raise Error("expected AsgiMethod.post")
+
+    # Deterministic stage ordering: web_security -> otel -> identity -> identity_endpoints
+    var reg = AsgiServerMiddlewareRegistry.create(mem, enable_asgi_fallback=False)
+    assert_false(reg.has_web_security())
+    assert_false(reg.has_otel())
+    assert_false(reg.has_identity())
+    assert_false(reg.has_identity_endpoints())
+
+    assert_equal(reg.add_web_security[Int](_noop_middleware_installer), 1)
+    assert_true(reg.has_layer(AsgiMiddlewareLayer.web_security))
+    assert_true(reg.has_stage(AsgiServerStage.before_routing_checked))
+    assert_true(reg.has_stage(AsgiServerStage.after_response))
+
+    # Duplicate web_security registration must fail with AsgiErrorKind.config
+    var dup_web = False
+    try:
+        _ = reg.add_web_security[Int](_noop_middleware_installer)
+    except err:
+        assert_equal(err.kind, AsgiErrorKind.config)
+        dup_web = True
+    assert_true(dup_web)
+
+    assert_equal(reg.add_otel[Int](_noop_middleware_installer), 1)
+    assert_true(reg.has_otel())
+    assert_true(reg.has_stage(AsgiServerStage.around_selection))
+    assert_true(reg.has_stage(AsgiServerStage.on_exit))
+
+    assert_equal(reg.add_identity[Int](_noop_middleware_installer), 1)
+    assert_true(reg.has_identity())
+    assert_true(reg.has_stage(AsgiServerStage.before_environment))
+
+    # Out-of-order otel after identity must fail with AsgiErrorKind.config
+    var reg_bad = AsgiServerMiddlewareRegistry.create(mem)
+    assert_equal(reg_bad.add_identity[Int](_noop_middleware_installer), 1)
+    var out_of_order = False
+    try:
+        _ = reg_bad.add_otel[Int](_noop_middleware_installer)
+    except err:
+        assert_equal(err.kind, AsgiErrorKind.config)
+        out_of_order = True
+    assert_true(out_of_order)
+    _ = reg_bad^
+
+    assert_equal(
+        reg.add_identity_endpoints[Int](_noop_middleware_installer), 1
+    )
+    assert_true(reg.has_identity_endpoints())
+
+    # Route registration + cloning route table for runtime reverse URL generation
+    var segs: Array[CAsgiRouteSegment, 2] = [
+        AsgiRouteSegment.literal("/users"),
+        AsgiRouteSegment.capture("id", ASGI_ROUTE_SCALAR_U64),
+    ]
+    reg.add_method_route(
+        UInt32(100), AsgiMethod.get, Span(segs), name="users.show"
+    )
+    assert_equal(reg.route_count(), 1)
+    var maybe_rt = reg.route_table()
+    if case .some(var rt) = maybe_rt^:
+        var params: Array[CAsgiParamPair, 1] = [
+            AsgiRouteParam.from_static("id", "7"),
+        ]
+        assert_equal(
+            rt.build_path_string(UInt32(100), Span(params), alloc), "/users/7"
+        )
+        _ = rt^
+    else:
+        raise Error("expected cloned route table")
+
+    var exts = reg^.into_extensions()
+    _ = exts^
+
+
 def main() raises:
     assert_c_abi_layouts()
 
@@ -484,6 +576,7 @@ def main() raises:
     _test_forms_and_url_encoded(alloc)
     _test_validators_and_negotiation(alloc)
     _test_cookies_problems_sse_and_file_req(alloc)
+    _test_middleware_registry_and_enums(mem, alloc)
 
     _ = alloc^
     assert_equal(mem.usage().active, 0)

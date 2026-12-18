@@ -61,7 +61,7 @@ struct GraphLeaseOwner(Movable, UnsafeAuditedCapture):
 
     def __deinit__(deinit self):
         if self._lease.isa[PoolLease[Graph]]():
-            var graph = Pointer[Graph, MutUntrackedOrigin](
+            var graph = Pointer[Graph, MutUnsafeUntrackedOrigin](
                 unsafe_from_address=Int(
                     Pointer(to=self._lease[PoolLease[Graph]].value())
                 )
@@ -72,13 +72,13 @@ struct GraphLeaseOwner(Movable, UnsafeAuditedCapture):
 
 struct GraphGate[origin: ImmOrigin](Movable):
     var _owner: Pointer[GraphOwner, Self.origin]
-    var _pointer: Pointer[Graph, MutUntrackedOrigin]
-    var _lock: BlockingScopedLock[origin=MutUntrackedOrigin]
+    var _pointer: Pointer[Graph, MutUnsafeUntrackedOrigin]
+    var _lock: BlockingScopedLock[origin=MutUnsafeUntrackedOrigin]
     var _held: Bool
 
     def __init__(out self, owner: Pointer[GraphOwner, Self.origin]):
         self._owner = owner
-        self._pointer = Pointer[Graph, MutUntrackedOrigin](
+        self._pointer = Pointer[Graph, MutUnsafeUntrackedOrigin](
             unsafe_from_address=Int(Pointer(to=owner[]._owner.value().value()))
         )
         self._lock = BlockingScopedLock(Pointer(to=self._pointer[].gate))

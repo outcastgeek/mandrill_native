@@ -272,8 +272,8 @@ struct _Waiting[T: Movable & Deinitable](Movable, UnsafeAuditedCapture):
         # application payloads before those owned records cross erasure.
         require_owned_capture[Self.T]()
 
-    var previous: Optional[Pointer[Self, MutUntrackedOrigin]]
-    var next: Optional[Pointer[Self, MutUntrackedOrigin]]
+    var previous: Optional[Pointer[Self, MutUnsafeUntrackedOrigin]]
+    var next: Optional[Pointer[Self, MutUnsafeUntrackedOrigin]]
     var item: Optional[ErasedLease]
     var queued: Bool
     var completed: Bool
@@ -340,11 +340,11 @@ struct _State[T: Movable & Deinitable](Movable, UnsafeAuditedCapture):
     var count: Int
     var closed: Bool
     var head: Optional[ErasedLease]
-    var tail: Optional[Pointer[_Cell[Self.T], MutUntrackedOrigin]]
-    var offers: Optional[Pointer[_Waiting[Self.T], MutUntrackedOrigin]]
-    var last_offer: Optional[Pointer[_Waiting[Self.T], MutUntrackedOrigin]]
-    var takers: Optional[Pointer[_Waiting[Self.T], MutUntrackedOrigin]]
-    var last_taker: Optional[Pointer[_Waiting[Self.T], MutUntrackedOrigin]]
+    var tail: Optional[Pointer[_Cell[Self.T], MutUnsafeUntrackedOrigin]]
+    var offers: Optional[Pointer[_Waiting[Self.T], MutUnsafeUntrackedOrigin]]
+    var last_offer: Optional[Pointer[_Waiting[Self.T], MutUnsafeUntrackedOrigin]]
+    var takers: Optional[Pointer[_Waiting[Self.T], MutUnsafeUntrackedOrigin]]
+    var last_taker: Optional[Pointer[_Waiting[Self.T], MutUnsafeUntrackedOrigin]]
     var notices: Optional[SharedSlot[_Notice]]
     var discarded: Optional[ErasedLease]
     var shutdown_active: Bool
@@ -371,13 +371,13 @@ struct _State[T: Movable & Deinitable](Movable, UnsafeAuditedCapture):
 
 
 struct _Guard[T: Movable & Deinitable, origin: ImmOrigin]:
-    var state: Pointer[_State[Self.T], MutUntrackedOrigin]
+    var state: Pointer[_State[Self.T], MutUnsafeUntrackedOrigin]
     var owner: ImmPointer[SharedSlot[_State[Self.T]], Self.origin]
     var token: Int
 
     def __init__(
         out self,
-        state: Pointer[_State[Self.T], MutUntrackedOrigin],
+        state: Pointer[_State[Self.T], MutUnsafeUntrackedOrigin],
         owner: ImmPointer[SharedSlot[_State[Self.T]], Self.origin],
     ):
         self.state = state
@@ -408,7 +408,7 @@ def _waiting_requested[
 def _notify_waiter[
     T: Movable & Deinitable, origin: MutOrigin
 ](
-    state: Pointer[_State[T], MutUntrackedOrigin],
+    state: Pointer[_State[T], MutUnsafeUntrackedOrigin],
     waiter: Pointer[_Waiting[T], origin],
 ):
     if waiter[].notice:
@@ -422,7 +422,7 @@ def _notify_waiter[
 def _unlink[
     T: Movable & Deinitable, origin: MutOrigin
 ](
-    state: Pointer[_State[T], MutUntrackedOrigin],
+    state: Pointer[_State[T], MutUnsafeUntrackedOrigin],
     waiter: Pointer[_Waiting[T], origin],
     offer: Bool,
 ):
@@ -447,11 +447,11 @@ def _unlink[
 def _enqueue[
     T: Movable & Deinitable, origin: MutOrigin
 ](
-    state: Pointer[_State[T], MutUntrackedOrigin],
+    state: Pointer[_State[T], MutUnsafeUntrackedOrigin],
     waiter: Pointer[_Waiting[T], origin],
     offer: Bool,
 ):
-    var raw = Pointer[_Waiting[T], MutUntrackedOrigin](
+    var raw = Pointer[_Waiting[T], MutUnsafeUntrackedOrigin](
         unsafe_from_address=Int(waiter)
     )
     var tail = state[].last_offer if offer else state[].last_taker
@@ -472,7 +472,7 @@ def _enqueue[
 def _discard_waiting_item[
     T: Movable & Deinitable, origin: MutOrigin
 ](
-    state: Pointer[_State[T], MutUntrackedOrigin],
+    state: Pointer[_State[T], MutUnsafeUntrackedOrigin],
     waiter: Pointer[_Waiting[T], origin],
 ):
     if waiter[].item:
@@ -485,7 +485,7 @@ def _discard_waiting_item[
 
 def _prune_waiters[
     T: Movable & Deinitable
-](state: Pointer[_State[T], MutUntrackedOrigin], offer: Bool):
+](state: Pointer[_State[T], MutUnsafeUntrackedOrigin], offer: Bool):
     while True:
         var first = state[].offers if offer else state[].takers
         if not first:
@@ -502,7 +502,7 @@ def _prune_waiters[
 
 def _buffer[
     T: Movable & Deinitable
-](state: Pointer[_State[T], MutUntrackedOrigin], var item: ErasedLease,):
+](state: Pointer[_State[T], MutUnsafeUntrackedOrigin], var item: ErasedLease,):
     var pointer = item._unsafe_data().unsafe_bitcast[_Cell[T]]()
     if case .some(tail) = state[].tail:
         tail[].next = item^
@@ -514,7 +514,7 @@ def _buffer[
 
 def _remove[
     T: Movable & Deinitable
-](state: Pointer[_State[T], MutUntrackedOrigin],) -> ErasedLease:
+](state: Pointer[_State[T], MutUnsafeUntrackedOrigin],) -> ErasedLease:
     var item = state[].head.take()
     var pointer = item._unsafe_data().unsafe_bitcast[_Cell[T]]()
     if pointer[].next:
@@ -527,7 +527,7 @@ def _remove[
 
 def _promote[
     T: Movable & Deinitable
-](state: Pointer[_State[T], MutUntrackedOrigin]):
+](state: Pointer[_State[T], MutUnsafeUntrackedOrigin]):
     if state[].closed or not _permits_buffer(state):
         return
     _prune_waiters(state, True)
@@ -541,7 +541,7 @@ def _promote[
 
 def _permits_buffer[
     T: Movable & Deinitable
-](state: Pointer[_State[T], MutUntrackedOrigin]) -> Bool:
+](state: Pointer[_State[T], MutUnsafeUntrackedOrigin]) -> Bool:
     return state[].capacity < 0 or state[].count < state[].capacity
 
 

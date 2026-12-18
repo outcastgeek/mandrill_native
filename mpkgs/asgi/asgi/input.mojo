@@ -281,10 +281,10 @@ struct FormPairView(
     def audit_capture():
         pass
 
-    def key_bytes(self) -> Span[mut=False, UInt8, ImmUntrackedOrigin]:
+    def key_bytes(self) -> Span[mut=False, UInt8, ImmUnsafeUntrackedOrigin]:
         return _slice_to_span(self.key)
 
-    def value_bytes(self) -> Span[mut=False, UInt8, ImmUntrackedOrigin]:
+    def value_bytes(self) -> Span[mut=False, UInt8, ImmUnsafeUntrackedOrigin]:
         return _slice_to_span(self.value)
 
     def key_string(self) -> String:
@@ -303,7 +303,7 @@ struct FormPairView(
         if self.key.data == c_size_t(0):
             return False
         return _bytes_equal_ptr(
-            Pointer[UInt8, ImmUntrackedOrigin](
+            Pointer[UInt8, ImmUnsafeUntrackedOrigin](
                 unsafe_from_address=Int(self.key.data)
             ),
             raw.unsafe_ptr(),
@@ -412,7 +412,7 @@ struct FieldValueList(Movable, UnsafeAuditedCapture):
 
     def value_at(
         self, idx: Int
-    ) -> Optional[Span[mut=False, UInt8, ImmUntrackedOrigin]]:
+    ) -> Optional[Span[mut=False, UInt8, ImmUnsafeUntrackedOrigin]]:
         var span = self._storage.as_span()
         var total = len(span)
         if total < 4:
@@ -1057,10 +1057,10 @@ struct MultipartPartInfo(
             raw.file_name,
         )
 
-    def name_bytes(self) -> Span[mut=False, UInt8, ImmUntrackedOrigin]:
+    def name_bytes(self) -> Span[mut=False, UInt8, ImmUnsafeUntrackedOrigin]:
         return _slice_to_span(self.name)
 
-    def file_name_bytes(self) -> Span[mut=False, UInt8, ImmUntrackedOrigin]:
+    def file_name_bytes(self) -> Span[mut=False, UInt8, ImmUnsafeUntrackedOrigin]:
         return _slice_to_span(self.file_name)
 
     def name_string(self) -> String:

@@ -252,10 +252,10 @@ struct PreparedCleanupPool[E: Movable & Deinitable](
 
     def reserve(self) raises MemoryError -> PreparedMemory:
         var lease = self._unsafe_buffers.try_checkout()
-        var pointer = Pointer[UInt8, MutUntrackedOrigin](
+        var pointer = Pointer[UInt8, MutUnsafeUntrackedOrigin](
             unsafe_from_address=lease.value().address()
         )
-        var borrowed = BorrowedMemory[MutUntrackedOrigin](
+        var borrowed = BorrowedMemory[MutUnsafeUntrackedOrigin](
             pointer,
             len(lease.value()),
             self._unsafe_records,
@@ -278,10 +278,10 @@ struct PreparedCleanupPool[E: Movable & Deinitable](
             raise MemoryError(MemoryError.InvalidLayout)
         var frame = frames.reserve[PoolLease[BufferLease]]()
         var lease = self._unsafe_buffers.try_checkout()
-        var pointer = Pointer[UInt8, MutUntrackedOrigin](
+        var pointer = Pointer[UInt8, MutUnsafeUntrackedOrigin](
             unsafe_from_address=lease.value().address()
         )
-        var borrowed = BorrowedMemory[MutUntrackedOrigin](
+        var borrowed = BorrowedMemory[MutUnsafeUntrackedOrigin](
             pointer,
             len(lease.value()),
             self._unsafe_records,

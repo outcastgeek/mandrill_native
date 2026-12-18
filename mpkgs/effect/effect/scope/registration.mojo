@@ -42,8 +42,8 @@ struct _RegisterRelease[
     comptime A = NoneType
     comptime E = FailureReason[Self.R.E]
     comptime Stored = _StandaloneRelease[SharedSlot[Self.C], Self.Op]
-    var _unsafe_capture: Pointer[SharedSlot[Self.C], ImmUntrackedOrigin]
-    var _unsafe_env: Pointer[Self.R, MutUntrackedOrigin]
+    var _unsafe_capture: Pointer[SharedSlot[Self.C], ImmUnsafeUntrackedOrigin]
+    var _unsafe_env: Pointer[Self.R, MutUnsafeUntrackedOrigin]
     var _entry: Optional[ErasedLease]
     var _report: ScopeFinalization[Self.R.E]
     var _done: Bool
@@ -52,8 +52,8 @@ struct _RegisterRelease[
     def __init__(
         out self,
         *,
-        unsafe_capture: Pointer[SharedSlot[Self.C], ImmUntrackedOrigin],
-        unsafe_env: Pointer[Self.R, MutUntrackedOrigin],
+        unsafe_capture: Pointer[SharedSlot[Self.C], ImmUnsafeUntrackedOrigin],
+        unsafe_env: Pointer[Self.R, MutUnsafeUntrackedOrigin],
     ):
         # The pending graph bridge retains both original owners until this
         # cursor retires. Accepted scope entries retain their own capture owner.
@@ -194,10 +194,10 @@ def _unsafe_start_registration[
     make: def(C, PrimaryOutcome[R.E]) thin -> Op,
 ](capture: SharedSlot[C], mut env: R,) -> _RegisterRelease[C, Op, R, make]:
     return _RegisterRelease[C, Op, R, make](
-        unsafe_capture=Pointer[SharedSlot[C], ImmUntrackedOrigin](
+        unsafe_capture=Pointer[SharedSlot[C], ImmUnsafeUntrackedOrigin](
             unsafe_from_address=Int(Pointer(to=capture))
         ),
-        unsafe_env=Pointer[R, MutUntrackedOrigin](
+        unsafe_env=Pointer[R, MutUnsafeUntrackedOrigin](
             unsafe_from_address=Int(Pointer(to=env))
         ),
     )

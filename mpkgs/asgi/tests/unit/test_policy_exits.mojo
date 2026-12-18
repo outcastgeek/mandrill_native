@@ -42,6 +42,7 @@ from asgi import (
     HasTokioRuntime,
     HeaderBuf,
     HostPolicy,
+    HttpPhase,
     HttpResponseHandle,
     asgi_send_http_complete,
     asgi_send_http_start,
@@ -301,7 +302,7 @@ def _dispatch_policy_app(
 
 
 def _drop_http_done(
-    cap: Int, var done: HttpResponseHandle[3, False, True]
+    cap: Int, var done: HttpResponseHandle[HttpPhase.complete, False, True]
 ) -> NoneType:
     return None
 
@@ -365,8 +366,8 @@ struct _ProbeArgs(Copyable, ImplicitlyCopyable, Movable):
     var s_committed: Int32
 
 
-def _run_policy_probes(ctx: c_size_t) abi("C") -> Int32:
-    var args = Pointer[_ProbeArgs, MutUntrackedOrigin](
+def _run_policy_probes(ctx: c_size_t) abi(.c) -> Int32:
+    var args = Pointer[_ProbeArgs, MutUnsafeUntrackedOrigin](
         unsafe_from_address=Int(ctx)
     )
     args[].s_ok = _http_get_status(args[].port, "/ok")

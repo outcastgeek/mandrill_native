@@ -29,7 +29,7 @@ struct _ProgramView[
     comptime A = Self.Value
     comptime E = FailureReason[Self.ErrorType]
     var selection: _Selection[Self.Value, Self.ErrorType, Self.Environment]
-    var environment: Pointer[Self.Environment, MutUntrackedOrigin]
+    var environment: Pointer[Self.Environment, MutUnsafeUntrackedOrigin]
     var loss: RunContext
     var state: _GraphState[Self.Value, Self.ErrorType, Self.Environment]
     var done: Bool
@@ -38,7 +38,7 @@ struct _ProgramView[
         out self,
         var selection: _Selection[Self.Value, Self.ErrorType, Self.Environment],
         *,
-        unsafe_environment: Pointer[Self.Environment, MutUntrackedOrigin],
+        unsafe_environment: Pointer[Self.Environment, MutUnsafeUntrackedOrigin],
         var loss: RunContext,
     ):
         self.selection = selection^
@@ -118,7 +118,7 @@ def _start[
 ) raises MemoryError -> _ProgramView[A, E, R]:
     return _ProgramView[A, E, R](
         _Selection[A, E, R](selection.programs.try_clone(), selection.index),
-        unsafe_environment=Pointer[R, MutUntrackedOrigin](
+        unsafe_environment=Pointer[R, MutUnsafeUntrackedOrigin](
             unsafe_from_address=Int(Pointer(to=environment))
         ),
         loss=context._cleanup_context(),

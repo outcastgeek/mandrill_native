@@ -49,8 +49,8 @@ struct _ChildGroup(Movable, UnsafeAuditedCapture):
 
 
 struct _Observer(Movable, UnsafeAuditedCapture):
-    var previous: Optional[Pointer[Self, MutUntrackedOrigin]]
-    var next: Optional[Pointer[Self, MutUntrackedOrigin]]
+    var previous: Optional[Pointer[Self, MutUnsafeUntrackedOrigin]]
+    var next: Optional[Pointer[Self, MutUnsafeUntrackedOrigin]]
     var linked: Bool
     var handle: Optional[AnyCoroutine]
     var driver: Optional[_RunWake]
@@ -69,8 +69,8 @@ struct _Observer(Movable, UnsafeAuditedCapture):
 
 
 struct _Forward(Movable):
-    var previous: Optional[Pointer[Self, MutUntrackedOrigin]]
-    var next: Optional[Pointer[Self, MutUntrackedOrigin]]
+    var previous: Optional[Pointer[Self, MutUnsafeUntrackedOrigin]]
+    var next: Optional[Pointer[Self, MutUnsafeUntrackedOrigin]]
     var linked: Bool
     var target: Optional[_RunWake]
 
@@ -97,8 +97,8 @@ struct _State(Movable, UnsafeAuditedCapture):
     var prepared_observers: Bool
     var ordinary_memory: Optional[PreparedMemory]
     var linkable: Bool
-    var head: Optional[Pointer[_Observer, MutUntrackedOrigin]]
-    var forward: Optional[Pointer[_Forward, MutUntrackedOrigin]]
+    var head: Optional[Pointer[_Observer, MutUnsafeUntrackedOrigin]]
+    var forward: Optional[Pointer[_Forward, MutUnsafeUntrackedOrigin]]
 
     @staticmethod
     @inline(.always)
@@ -161,7 +161,7 @@ struct _State(Movable, UnsafeAuditedCapture):
         self._flags.store[ordering=Ordering.relaxed](flags & _STATE_CLOSED)
 
     def unlink_observer(
-        mut self, observer: Pointer[_Observer, MutUntrackedOrigin]
+        mut self, observer: Pointer[_Observer, MutUnsafeUntrackedOrigin]
     ):
         if not observer[].linked:
             return
@@ -175,7 +175,7 @@ struct _State(Movable, UnsafeAuditedCapture):
         observer[].previous = None
         observer[].next = None
 
-    def unlink_forward(mut self, record: Pointer[_Forward, MutUntrackedOrigin]):
+    def unlink_forward(mut self, record: Pointer[_Forward, MutUnsafeUntrackedOrigin]):
         if not record[].linked:
             return
         if case .some(previous) = record[].previous:
@@ -203,7 +203,7 @@ def _remove_link(
 
 
 def _detach_parent_at(
-    state: Pointer[_State, MutUntrackedOrigin]
+    state: Pointer[_State, MutUnsafeUntrackedOrigin]
 ) -> Optional[Cancellation]:
     var parent: Optional[Cancellation] = None
     with BlockingScopedLock(state[].gate):
@@ -443,7 +443,7 @@ struct Cancellation(Movable, UnsafeAuditedCapture):
             var cell = lease.take()
             # Keep the last generation exclusive throughout reset. A weak
             # observer cannot revive it while its parent link is detached.
-            var pointer = Pointer[_State, MutUntrackedOrigin](
+            var pointer = Pointer[_State, MutUnsafeUntrackedOrigin](
                 unsafe_from_address=cell.address()
             )
             var parent = _detach_parent_at(pointer)
@@ -721,7 +721,7 @@ struct CancellationForwardRegistration(Movable, UnsafeAuditedCapture):
             return
         var owner = last.take()
         var state = self._source._unsafe_state._unsafe_mut_pointer()
-        var record = Pointer[_Forward, MutUntrackedOrigin](
+        var record = Pointer[_Forward, MutUnsafeUntrackedOrigin](
             unsafe_from_address=owner.address()
         )
         var target: Optional[_RunWake] = None
@@ -816,7 +816,6 @@ struct OwnedCancellationWait(Movable, UnsafeAuditedCapture):
         if ready:
             _schedule_resume(handle)
 
-    @inline(.always)
     def __await__(mut self):
         if self.is_ready():
             return
@@ -831,7 +830,6 @@ struct OwnedCancellationWait(Movable, UnsafeAuditedCapture):
     def wait_ref(mut self):
         self.__await__()
 
-    @inline(.always)
     def wait(deinit self):
         self.__await__()
         self._detach()
@@ -1156,9 +1154,8 @@ struct CancellationWait[token_origin: Origin](Movable):
         self._state = unsafe_state
         self._record = unsafe_record^
 
-    @inline(.always)
     def is_ready(self) -> Bool:
-        var state = Pointer[_State, MutUntrackedOrigin](
+        var state = Pointer[_State, MutUnsafeUntrackedOrigin](
             unsafe_from_address=Int(self._state)
         )
         var ready = state[].is_requested_acquire()
@@ -1168,7 +1165,7 @@ struct CancellationWait[token_origin: Origin](Movable):
     def _detach(mut self):
         if not self._record:
             return
-        var state = Pointer[_State, MutUntrackedOrigin](
+        var state = Pointer[_State, MutUnsafeUntrackedOrigin](
             unsafe_from_address=Int(self._state)
         )
         var observer = self._record.value()._unsafe_mut_pointer()
@@ -1187,7 +1184,7 @@ struct CancellationWait[token_origin: Origin](Movable):
         _ = self._record^
 
     def _register(mut self, handle: AnyCoroutine):
-        var state = Pointer[_State, MutUntrackedOrigin](
+        var state = Pointer[_State, MutUnsafeUntrackedOrigin](
             unsafe_from_address=Int(self._state)
         )
         var ready: Bool
@@ -1200,7 +1197,6 @@ struct CancellationWait[token_origin: Origin](Movable):
         if ready:
             _schedule_resume(handle)
 
-    @inline(.always)
     def __await__(mut self):
         if self.is_ready():
             return
@@ -1326,7 +1322,6 @@ struct PreparedCancellationSignalWait(Movable, UnsafeAuditedCapture):
             return self._wait.value().arm_driver(driver)
         return True
 
-    @inline(.always)
     def __await__(mut self):
         if self._ready:
             return

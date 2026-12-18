@@ -2,12 +2,12 @@
 name = "effect-server-identity-mojo-bridge"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.100.0"
+rust-version.workspace = true
 publish = false
 
 [lib]
 name = "effect_server_identity_bridge"
-crate-type = ["rlib", "staticlib"]
+crate-type = ["rlib"]
 
 [features]
 default = ["sqlx-turso"]
@@ -28,54 +28,22 @@ effect-sql = { path = "../../../crates/effect_sql", default-features = false, fe
 native-interop = { path = "../../../crates/native_interop" }
 # Feature-unification only (`memory` store feature for untouched `crates/effect_server_identity`);
 # `src/` exclusively imports identity types via `effect_server_identity::native::identity::*`.
-identity_rs = { git = "https://github.com/OUTCASTGEEK-TECH/identity.rs.git", rev = "7ba00864e5fcf1b45a007d7ef689f3500fb7c922", default-features = false, features = ["memory"] }
-cookie = "0.18.2"
-http-body-util = "0.1.5"
-serde = { version = "1.0.229", features = ["derive"] }
-serde_json = "1.0.154"
-time = { version = "0.3.55", features = ["serde", "formatting", "parsing"] }
-tokio = { version = "1.54.1", features = ["rt"] }
-uuid = { version = "1.29.2", features = ["serde", "v4", "v7"] }
+identity_rs = { workspace = true, features = ["memory"] }
+cookie = { workspace = true }
+http-body-util = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+time = { workspace = true, features = ["serde", "formatting", "parsing"] }
+tokio = { workspace = true, features = ["rt"] }
+uuid = { workspace = true, features = ["serde", "v4", "v7"] }
 zeroize = { version = "1.9.1", features = ["derive"] }
 
 [dev-dependencies]
 hmac = "0.13.0"
 sha1 = "0.11.0"
-hyper = { version = "1.12.0", default-features = false, features = ["client", "http1"] }
-hyper-util = { version = "0.1.21", default-features = false, features = ["tokio"] }
-tokio = { version = "1.54.1", features = ["macros", "rt-multi-thread", "sync", "time", "net", "io-util"] }
+hyper = { workspace = true, features = ["client", "http1"] }
+hyper-util = { workspace = true, features = ["tokio"] }
+tokio = { workspace = true, features = ["sync", "time", "net", "io-util"] }
 
-[profile.release]
-opt-level = 3
-lto = "thin"
-codegen-units = 16
-debug = false
-
-[lints.rust]
-warnings = { level = "deny", priority = -1 }
-dead_code = "deny"
-unused_imports = "deny"
-unused_must_use = "deny"
-unused_variables = "deny"
-
-[lints.clippy]
-all = { level = "deny", priority = -1 }
-pedantic = { level = "deny", priority = -1 }
-nursery = { level = "deny", priority = -1 }
-indexing_slicing = "deny"
-fallible_impl_from = "deny"
-wildcard_enum_match_arm = "deny"
-unneeded_field_pattern = "deny"
-unwrap_used = "deny"
-expect_used = "deny"
-panic = "deny"
-print_stdout = "deny"
-print_stderr = "deny"
-dbg_macro = "deny"
-todo = "deny"
-unimplemented = "deny"
-unreachable = "deny"
-disallowed_methods = "deny"
-
-# Standalone package outside root Cargo workspace so crates/* stay 100% untouched.
-[workspace]
+[lints]
+workspace = true

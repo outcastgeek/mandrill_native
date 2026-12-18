@@ -53,7 +53,7 @@ from .operations import (
     _SendHttpTrailersOp,
 )
 from .typestate import (
-    HTTP_DONE,
+    HttpPhase,
     HttpResponseHandle,
     _HandleOpCapture,
     _HandlePendingOp,
@@ -130,9 +130,9 @@ struct AsgiRustDemand(
             or budget.websocket_bytes < self.min_websocket_bytes
             or budget.bridge_bytes < self.min_bridge_bytes
         ):
-            return AsgiError.from_status(AsgiError.MemoryBudget)
+            return AsgiError.memory_budget()
         if budget.sub_partition_sum() > budget.total_segment_bytes:
-            return AsgiError.from_status(AsgiError.MemoryBudget)
+            return AsgiError.memory_budget()
         return None
 
     def to_budget_for_segment(
@@ -178,7 +178,7 @@ struct AsgiRustDemand(
             or total_segment_bytes - optional_process_bytes
             < self.min_total_bytes
         ):
-            raise AsgiError.from_status(AsgiError.MemoryBudget)
+            raise AsgiError.memory_budget()
 
         var surplus = (
             total_segment_bytes - self.min_total_bytes - optional_process_bytes
@@ -367,8 +367,10 @@ struct AsgiMojoDemand(
         """Pure `comptime`-evaluable minimum `driver_memory` slot layout for `HeaderBuf[MaxHeaders]` HTTP response frames.
         """
         comptime assert MaxHeaders >= 1, "MaxHeaders must be >= 1"
-        comptime DoneHandle = HttpResponseHandle[HTTP_DONE, False, True]
-        comptime MintDone = _mint_http_handle[HTTP_DONE, False, True]
+        comptime DoneHandle = HttpResponseHandle[
+            HttpPhase.complete, False, True
+        ]
+        comptime MintDone = _mint_http_handle[HttpPhase.complete, False, True]
         comptime CompleteCap = _HttpCompleteCapture[E, MaxHeaders]
         comptime CompleteOp = _SendHttpCompleteOp[E, MaxHeaders]
         comptime StartCap = _HttpStartCapture[E, MaxHeaders]

@@ -8,7 +8,7 @@ from effect.memory.storage import PreparedMemory
 from effect.core.outcome import Outcome
 from std.testing import assert_equal, assert_false, assert_true
 
-comptime Events = Pointer[Int, MutUntrackedOrigin]
+comptime Events = Pointer[Int, MutUnsafeUntrackedOrigin]
 
 
 @fieldwise_init

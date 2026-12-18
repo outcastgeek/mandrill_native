@@ -1,3 +1,4 @@
+# expected-error: I18nError: translation supplied an undeclared placeholder argument name
 """Negative proof #48: `tr.t["pickup_heading"](arg["usr"]("alice"))` supplying an unknown placeholder name MUST fail compile-time check."""
 
 from mer import I18nSchema, MerLocalizer, arg, make_translator

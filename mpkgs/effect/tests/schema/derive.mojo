@@ -2,7 +2,7 @@
 from std.utils import Variant
 from std.sys import size_of
 from std.testing import assert_equal, assert_true
-from effect.schema.derive.enum import (
+from effect.schema.derive.tagged_enum import (
     EffectJsonSchemaEnum,
     EffectJsonSchemaUnit,
     EffectJsonSchemaTuple,

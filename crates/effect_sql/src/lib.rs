@@ -356,6 +356,9 @@ mod statement;
 #[cfg(feature = "turso")]
 /// SQL operation metadata that excludes statement and binding payloads.
 mod telemetry;
+#[cfg(feature = "turso")]
+/// Ephemeral `:memory:` Turso migration and query verification Effect.
+mod verifier;
 
 #[cfg(feature = "turso")]
 pub use client::{
@@ -389,8 +392,8 @@ pub use prepared_rows::{
 };
 #[cfg(feature = "turso")]
 pub use prepared_statement::{
-    PreparedSqlStatement, PreparedSqlStatementBuilder, PreparedSqlStatementCapacity,
-    PreparedSqlStatementError, PreparedSqlStatementPool,
+    PreparedSqlBindingRef, PreparedSqlStatement, PreparedSqlStatementBuilder,
+    PreparedSqlStatementCapacity, PreparedSqlStatementError, PreparedSqlStatementPool,
 };
 #[cfg(feature = "turso")]
 pub use row::{
@@ -402,10 +405,14 @@ pub use statement::{
     Identifier, MutationBuilder, SqlPredicate, SqlStatement, StatementBuilder, TrustedSql,
 };
 #[cfg(feature = "turso")]
+pub use sqlx::TursoTransactionMode as SqlTransactionMode;
+#[cfg(feature = "turso")]
 pub use telemetry::{
     SqlBusinessCompletion, SqlCompletion, SqlObservation, SqlOperation, observe, observe_demand,
     observe_frame_demand, observe_recipe_demand,
 };
+#[cfg(feature = "turso")]
+pub use verifier::{SqlVerificationQuery, SqlVerificationReport, SqlVerifier};
 
 /// Native `SQLx` facade retaining checked macros, Type/Decode and direct executor interoperation.
 #[cfg(feature = "turso")]

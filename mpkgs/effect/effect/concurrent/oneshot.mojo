@@ -50,7 +50,7 @@ struct _ReceiverListener(Movable):
         self.native = None
 
 
-comptime _ListenerPointer = Pointer[_ReceiverListener, MutUntrackedOrigin]
+comptime _ListenerPointer = Pointer[_ReceiverListener, MutUnsafeUntrackedOrigin]
 
 
 struct _State[T: Movable & Deinitable](Movable, UnsafeAuditedCapture):
@@ -525,7 +525,7 @@ struct PreparedReceiver[T: Movable & Deinitable](Movable, UnsafeAuditedCapture):
 
     @staticmethod
     def _poll_locked(
-        state: Pointer[_State[Self.T], MutUntrackedOrigin]
+        state: Pointer[_State[Self.T], MutUnsafeUntrackedOrigin]
     ) -> Optional[Outcome[Self.T, PreparedOneshotClosed]]:
         if state[].payload:
             return Outcome[Self.T, PreparedOneshotClosed].success(

@@ -177,18 +177,18 @@ def qparam(key: StringSpan, value: UInt64) -> QueryParam:
 # ---------------------------------------------------------------------------
 
 
+comptime _ParamKeyMapper[idx: Int, *Ps: RouteParamSpec] = PathSegment[Ps[idx].Key]
+
+
 def _param_keys_from_pack[
     idx: Int, *Ps: RouteParamSpec
 ]() -> _MLIR.KGENParamListType[PathSegmentSpec]:
-    comptime if idx >= len(Ps):
-        return TypeList.of[Trait=PathSegmentSpec]().values
-    else:
-        return TypeList._concat[
-            TypeList.of[
-                Trait=PathSegmentSpec, PathSegment[Ps[idx].Key]
-            ]().values,
-            _param_keys_from_pack[idx + 1, *Ps](),
-        ]().values
+    _ = idx
+    return TypeList.Tabulate[
+        Trait=PathSegmentSpec,
+        len(Ps),
+        _ParamKeyMapper[_, *Ps],
+    ]().values
 
 
 struct ParamKeyList[*Ps: RouteParamSpec](

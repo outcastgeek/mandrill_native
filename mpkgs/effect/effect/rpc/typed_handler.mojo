@@ -25,7 +25,7 @@ struct RpcHandler[
     var _operation: RpcOperation[Self.Q, Self.A, Self.E]
     var _owner: SharedErasedLease
     var _invoke: def(
-        Pointer[UInt8, MutUntrackedOrigin], var Self.Q
+        Pointer[UInt8, MutUnsafeUntrackedOrigin], var Self.Q
     ) thin -> Effect[Self.A, Self.E, Self.R]
 
     @staticmethod
@@ -52,7 +52,7 @@ struct RpcHandler[
     @staticmethod
     def _call[
         F: def(var Self.Q) -> Effect[Self.A, Self.E, Self.R]
-    ](owner: Pointer[UInt8, MutUntrackedOrigin], var request: Self.Q) -> Effect[
+    ](owner: Pointer[UInt8, MutUnsafeUntrackedOrigin], var request: Self.Q) -> Effect[
         Self.A, Self.E, Self.R
     ]:
         return owner.unsafe_bitcast[F]()[](request^)

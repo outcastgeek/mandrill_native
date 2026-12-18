@@ -72,6 +72,133 @@ def _read_u32_le(ptr: ImmPointer[UInt8, _], offset: Int) -> UInt32:
     return b0 | b1 | b2 | b3
 
 
+enum AsgiMethod(
+    Copyable,
+    Equatable,
+    ImplicitlyCopyable,
+    Movable,
+    UnsafeAuditedCapture,
+    Writable,
+):
+    """Standard RFC 9110 HTTP methods mapping 1-for-1 onto `ASGI_METHOD_*` C-ABI bitmasks.
+    """
+
+    case get
+    case head
+    case post
+    case put
+    case delete
+    case patch
+    case options
+    case trace
+    case connect
+
+    @staticmethod
+    @inline(.always)
+    def audit_capture():
+        pass
+
+    def bit_mask(self) -> UInt32:
+        match self:
+            case .get:
+                return ASGI_METHOD_GET
+            case .head:
+                return ASGI_METHOD_HEAD
+            case .post:
+                return ASGI_METHOD_POST
+            case .put:
+                return ASGI_METHOD_PUT
+            case .delete:
+                return ASGI_METHOD_DELETE
+            case .patch:
+                return ASGI_METHOD_PATCH
+            case .options:
+                return ASGI_METHOD_OPTIONS
+            case .trace:
+                return ASGI_METHOD_TRACE
+            case .connect:
+                return ASGI_METHOD_CONNECT
+
+    def as_static_string(self) -> StaticString:
+        match self:
+            case .get:
+                return "GET"
+            case .head:
+                return "HEAD"
+            case .post:
+                return "POST"
+            case .put:
+                return "PUT"
+            case .delete:
+                return "DELETE"
+            case .patch:
+                return "PATCH"
+            case .options:
+                return "OPTIONS"
+            case .trace:
+                return "TRACE"
+            case .connect:
+                return "CONNECT"
+
+    @staticmethod
+    def from_bytes(bytes: Span[UInt8, _]) -> Optional[Self]:
+        var n = len(bytes)
+        if n == 3:
+            if _bytes_equal_ptr(
+                bytes.unsafe_ptr(), StaticString("GET").as_bytes().unsafe_ptr(), 3
+            ):
+                return Self.get
+            if _bytes_equal_ptr(
+                bytes.unsafe_ptr(), StaticString("PUT").as_bytes().unsafe_ptr(), 3
+            ):
+                return Self.put
+            return None
+        if n == 4:
+            if _bytes_equal_ptr(
+                bytes.unsafe_ptr(), StaticString("POST").as_bytes().unsafe_ptr(), 4
+            ):
+                return Self.post
+            if _bytes_equal_ptr(
+                bytes.unsafe_ptr(), StaticString("HEAD").as_bytes().unsafe_ptr(), 4
+            ):
+                return Self.head
+            return None
+        if n == 5:
+            if _bytes_equal_ptr(
+                bytes.unsafe_ptr(), StaticString("PATCH").as_bytes().unsafe_ptr(), 5
+            ):
+                return Self.patch
+            if _bytes_equal_ptr(
+                bytes.unsafe_ptr(), StaticString("TRACE").as_bytes().unsafe_ptr(), 5
+            ):
+                return Self.trace
+            return None
+        if n == 6:
+            if _bytes_equal_ptr(
+                bytes.unsafe_ptr(), StaticString("DELETE").as_bytes().unsafe_ptr(), 6
+            ):
+                return Self.delete
+            return None
+        if n == 7:
+            if _bytes_equal_ptr(
+                bytes.unsafe_ptr(), StaticString("OPTIONS").as_bytes().unsafe_ptr(), 7
+            ):
+                return Self.options
+            if _bytes_equal_ptr(
+                bytes.unsafe_ptr(), StaticString("CONNECT").as_bytes().unsafe_ptr(), 7
+            ):
+                return Self.connect
+            return None
+        return None
+
+    @inline(.always)
+    def __eq__(self, other: Self) -> Bool:
+        return self.bit_mask() == other.bit_mask()
+
+    def write_to(self, mut writer: Some[Writer]):
+        writer.write(self.as_static_string())
+
+
 struct AsgiRouteSegment:
     """Ergonomic constructors producing C-ABI `CAsgiRouteSegment` descriptors.
     """
@@ -298,6 +425,25 @@ struct AsgiRouteTable(Movable, UnsafeAuditedCapture):
         )
         self.add_spec(spec)
 
+    def add_method_route(
+        self,
+        route_id: UInt32,
+        method: AsgiMethod,
+        segments: Span[CAsgiRouteSegment, _],
+        name: StaticString = "",
+        authorization: StaticString = "",
+        allow_anonymous: Bool = False,
+    ) raises AsgiError:
+        """Compile and register a typed route for a single `AsgiMethod`."""
+        self.add_route(
+            route_id,
+            method.bit_mask(),
+            segments,
+            name=name,
+            authorization=authorization,
+            allow_anonymous=allow_anonymous,
+        )
+
     def add_route_with_custom_methods(
         self,
         route_id: UInt32,
@@ -422,10 +568,10 @@ struct AsgiRouteCaptureView(
     def audit_capture():
         pass
 
-    def name_bytes(self) -> Span[mut=False, UInt8, ImmUntrackedOrigin]:
+    def name_bytes(self) -> Span[mut=False, UInt8, ImmUnsafeUntrackedOrigin]:
         return _slice_to_span(self.name)
 
-    def value_bytes(self) -> Span[mut=False, UInt8, ImmUntrackedOrigin]:
+    def value_bytes(self) -> Span[mut=False, UInt8, ImmUnsafeUntrackedOrigin]:
         return _slice_to_span(self.value)
 
     def name_string(self) -> String:
@@ -456,7 +602,7 @@ struct AsgiRouteMatch(
         var total = Int(self._payload.len)
         if total < 8 or self._payload.data == c_size_t(0):
             return None
-        var base = Pointer[UInt8, ImmUntrackedOrigin](
+        var base = Pointer[UInt8, ImmUnsafeUntrackedOrigin](
             unsafe_from_address=Int(self._payload.data)
         )
         var pos = 8
@@ -488,7 +634,7 @@ struct AsgiRouteMatch(
 
     def find_capture(
         self, name: StaticString
-    ) -> Optional[Span[mut=False, UInt8, ImmUntrackedOrigin]]:
+    ) -> Optional[Span[mut=False, UInt8, ImmUnsafeUntrackedOrigin]]:
         var target = name.as_bytes()
         var target_len = len(target)
         for i in range(self.capture_count):
@@ -498,7 +644,7 @@ struct AsgiRouteMatch(
                     if target_len == 0:
                         return cap.value_bytes()
                     if cap.name.data != c_size_t(0) and _bytes_equal_ptr(
-                        Pointer[UInt8, ImmUntrackedOrigin](
+                        Pointer[UInt8, ImmUnsafeUntrackedOrigin](
                             unsafe_from_address=Int(cap.name.data)
                         ),
                         target.unsafe_ptr(),
@@ -522,7 +668,7 @@ def read_scope_route_match(scope: AsgiScope) -> Optional[AsgiRouteMatch]:
         var data = ext.data
         if Int(data.len) < 8 or data.data == c_size_t(0):
             return None
-        var base = Pointer[UInt8, ImmUntrackedOrigin](
+        var base = Pointer[UInt8, ImmUnsafeUntrackedOrigin](
             unsafe_from_address=Int(data.data)
         )
         var route_id = _read_u32_le(base, 0)

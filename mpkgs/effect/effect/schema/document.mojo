@@ -123,7 +123,7 @@ struct PreparedJsonDocument(Movable):
                 raise SchemaIssue.backing(error)
             var parser = _Parser(
                 text,
-                Pointer[_Document, MutUntrackedOrigin](
+                Pointer[_Document, MutUnsafeUntrackedOrigin](
                     unsafe_from_address=Int(Pointer(to=document))
                 ),
                 self._policy,
@@ -285,7 +285,7 @@ struct PreparedJsonDocument(Movable):
         self._document.value().clear_text()
         var parser = _Parser(
             input,
-            Pointer[_Document, MutUntrackedOrigin](
+            Pointer[_Document, MutUnsafeUntrackedOrigin](
                 unsafe_from_address=Int(Pointer(to=self._document.value()))
             ),
             self._policy,

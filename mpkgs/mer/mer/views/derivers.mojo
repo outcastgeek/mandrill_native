@@ -3,9 +3,13 @@
 
 Implements Pyramid `2.2.dev0`'s canonical View Deriver chain as zero-vtable `thin` higher-order
 wrappers evaluated from outermost (`INGRESS`) to innermost (`VIEW`):
-  `predicated -> secured -> csrf -> owrapped -> http_cached -> decorated -> rendered -> mapped -> view`
+  `predicated -> secured -> csrf -> owrapped -> http_cached -> decorated -> [custom] -> rendered -> mapped -> view`
 
-Every stage gates its work behind `comptime if` so disabled stages emit ZERO runtime code.
+Includes `trait MerViewDeriver` for custom Pyramid view derivers registered via
+`Configurator.add_view_deriver[name, Deriver, over=..., under=...]()`, plus all built-in
+deriver combinators (`predicated_view_deriver`, `secured_view_deriver`, `csrf_view_deriver`,
+`owrapped_view_deriver`, `http_cache_view_deriver`, `decorated_view_deriver`,
+`rendered_view_deriver`, `mapped_view_deriver`, `apply_view_derivers`, `DerivedView`).
 """
 
 from effect import (
@@ -17,10 +21,16 @@ from effect import (
 )
 from effect.core.capture import UnsafeAuditedCapture
 from effect_server_web import ascii_lower_eq
-from ..config import NO_PERMISSION_REQUIRED, static_str_eq
+from ..config import (
+    HasMerRequest,
+    MerConfigSpec,
+    NO_PERMISSION_REQUIRED,
+    static_str_eq,
+)
 from ..http import MerError, MerRequest, MerResponse
 from ..http.response import _mer_on_memory
 from .compose import (
+    MerEnvHandler,
     MerHandler,
     MerTypedHandler,
     MerViewMiddleware,
@@ -28,6 +38,29 @@ from .compose import (
     wrap_merge_response_draft,
 )
 from .view_spec import HTTP_CACHE_DISABLED
+
+
+# ---------------------------------------------------------------------------
+# 0. Pyramid Custom View Deriver Trait (`MerViewDeriver`)
+# ---------------------------------------------------------------------------
+
+
+trait MerViewDeriver:
+    """Zero-vtable Pyramid view deriver composed in comptime topological `INGRESS..VIEW` order.
+
+    Registered via `Configurator.add_view_deriver[name, Deriver, over=..., under=...]()`
+    and executed natively inside MER's unified `MAIN` dispatch pipeline.
+    """
+
+    @staticmethod
+    def derive[
+        Cfg: MerConfigSpec,
+        ViewIdx: Int,
+        E: Movable & Deinitable,
+        R: HasMerRequest & Deinitable,
+        inner: MerEnvHandler[E, R],
+    ](mut env: R) -> Effect[MerResponse, MerError[E], R]:
+        ...
 
 
 # ---------------------------------------------------------------------------
@@ -105,17 +138,11 @@ struct DeriverContext(
 # 2. Canonical Zero-Vtable `thin` Deriver Callback Types & Defaults
 # ---------------------------------------------------------------------------
 
-comptime PermissionCheckFn[R: HasMemory & Deinitable] = def(
-    MerRequest[R], StaticString
-) thin -> Bool
+comptime PermissionCheckFn = def(MerRequest, StaticString) thin -> Bool
 
-comptime CsrfCheckFn[R: HasMemory & Deinitable] = def(
-    MerRequest[R]
-) thin -> Bool
+comptime CsrfCheckFn = def(MerRequest) thin -> Bool
 
-comptime ViewPredicateFn[R: HasMemory & Deinitable] = def(
-    MerRequest[R]
-) thin -> Bool
+comptime ViewPredicateFn = def(MerRequest) thin -> Bool
 
 comptime WrapperResponseFn = def(
     StaticString, var MerResponse
@@ -126,35 +153,33 @@ comptime ResponseRenderFn = def(
 ) thin -> MerResponse
 
 
-def allow_all_permission[
-    R: HasMemory & Deinitable
-](req: MerRequest[R], permission: StaticString) -> Bool:
+def allow_all_permission(req: MerRequest, permission: StaticString) -> Bool:
     """Default permissive permission callback (allows all permissions)."""
+    _ = req.is_live()
     _ = permission
     return True
 
 
-def deny_all_permission[
-    R: HasMemory & Deinitable
-](req: MerRequest[R], permission: StaticString) -> Bool:
+def deny_all_permission(req: MerRequest, permission: StaticString) -> Bool:
     """Strict deny-all permission callback useful for fail-closed policies and tests.
     """
+    _ = req.is_live()
     _ = permission
     return False
 
 
-def always_true_view_predicate[
-    R: HasMemory & Deinitable
-](req: MerRequest[R]) -> Bool:
+def always_true_view_predicate(req: MerRequest) -> Bool:
     """Default view predicate callback returning True unconditionally."""
+    _ = req.is_live()
     return True
 
 
-def default_csrf_header_check[
-    R: HasMemory & Deinitable
-](req: MerRequest[R]) -> Bool:
-    """Default Pyramid-compatible CSRF header presence check (`X-CSRF-Token` non-empty).
+def default_csrf_header_check(req: MerRequest) -> Bool:
+    """Default Pyramid-compatible CSRF check: honors verified `ProtectedRequestGrant`
+    from `identity_rs` first, falling back to non-empty `X-CSRF-Token` header.
     """
+    if req.antiforgery_verified():
+        return True
     if case .some(token) = req.header("x-csrf-token"):
         return token.byte_length() > 0
     return False
@@ -320,9 +345,7 @@ def apply_http_cache_headers(
 
     - `http_cache_secs < 0`: disabled (returns `resp` untouched).
     - `http_cache_secs == 0`: stamps `Cache-Control: no-cache, no-store, must-revalidate`.
-    - `http_cache_secs > 0`: stamps `Cache-Control: max-age=<N>` and RFC 9110 `Expires`
-      (using `now_unix_secs + http_cache_secs` when supplied, or epoch-relative offset
-      `Int64(http_cache_secs)` when no wall-clock reading is provided).
+    - `http_cache_secs > 0`: stamps `Cache-Control: max-age=<N>` and RFC 9110 `Expires`.
     """
     if http_cache_secs < 0:
         return resp^
@@ -422,14 +445,14 @@ def predicated_view_deriver[
     E: Movable & Deinitable,
     R: HasMemory & Deinitable,
     Enabled: Bool,
-    CheckPredicate: ViewPredicateFn[R],
+    CheckPredicate: ViewPredicateFn,
     Inner: MerHandler[E, R],
-](mut req: MerRequest[R]) -> Effect[MerResponse, MerError[E], R]:
+](mut req: MerRequest) -> Effect[MerResponse, MerError[E], R]:
     """Pyramid `predicated_view` deriver: fails with `MerError.not_found()` if predicate mismatches.
     """
     comptime if Enabled:
         if not CheckPredicate(req):
-            return req.fail[MerResponse, E](
+            return req.fail[MerResponse, E, R](
                 MerError[E].not_found(String("view predicate mismatch"))
             )
     return Inner(req)
@@ -439,9 +462,9 @@ def secured_view_deriver[
     E: Movable & Deinitable,
     R: HasMemory & Deinitable,
     Permission: StaticString,
-    CheckPermission: PermissionCheckFn[R],
+    CheckPermission: PermissionCheckFn,
     Inner: MerHandler[E, R],
-](mut req: MerRequest[R]) -> Effect[MerResponse, MerError[E], R]:
+](mut req: MerRequest) -> Effect[MerResponse, MerError[E], R]:
     """Pyramid `secured_view` deriver: enforces `Permission` via `CheckPermission`.
 
     Emits zero runtime code when `Permission == ""` or `Permission == NO_PERMISSION_REQUIRED`.
@@ -451,7 +474,7 @@ def secured_view_deriver[
         Permission, NO_PERMISSION_REQUIRED
     ):
         if not CheckPermission(req, Permission):
-            return req.fail[MerResponse, E](
+            return req.fail[MerResponse, E, R](
                 MerError[E].forbidden(
                     String("unauthorized: failed permission check: ")
                     + String(Permission)
@@ -465,9 +488,9 @@ def csrf_view_deriver[
     R: HasMemory & Deinitable,
     RequireCsrf: Bool,
     ExemptCsrf: Bool,
-    CheckCsrf: CsrfCheckFn[R],
+    CheckCsrf: CsrfCheckFn,
     Inner: MerHandler[E, R],
-](mut req: MerRequest[R]) -> Effect[MerResponse, MerError[E], R]:
+](mut req: MerRequest) -> Effect[MerResponse, MerError[E], R]:
     """Pyramid `csrf_view` deriver: checks CSRF on unsafe methods (`POST`/`PUT`/`PATCH`/`DELETE`).
 
     Emits zero runtime code when `not RequireCsrf` or `ExemptCsrf == True`.
@@ -476,7 +499,7 @@ def csrf_view_deriver[
     comptime if RequireCsrf and not ExemptCsrf:
         if is_csrf_unsafe_method(req.method()):
             if not CheckCsrf(req):
-                return req.fail[MerResponse, E](
+                return req.fail[MerResponse, E, R](
                     MerError[E].csrf_rejected(
                         String("CSRF verification failed for method: ")
                         + req.method()
@@ -491,7 +514,7 @@ def owrapped_view_deriver[
     WrapperName: StaticString,
     WrapFn: WrapperResponseFn,
     Inner: MerHandler[E, R],
-](mut req: MerRequest[R]) -> Effect[MerResponse, MerError[E], R]:
+](mut req: MerRequest) -> Effect[MerResponse, MerError[E], R]:
     """Pyramid `owrapped_view` deriver: transforms inner response through named wrapper view.
     """
     comptime if len(WrapperName.as_bytes()) == 0:
@@ -499,7 +522,7 @@ def owrapped_view_deriver[
     else:
         var c: EffectConstruction[MerError[E], R]
         try:
-            c = req.effect_construction[E]()
+            c = req.effect_construction[E, R]()
         except mem_err:
             return Effect[MerResponse, MerError[E], R].refused(
                 mem_err^, _mer_on_memory[E]
@@ -517,7 +540,7 @@ def http_cache_view_deriver[
     R: HasMemory & Deinitable,
     HttpCacheSecs: Int,
     Inner: MerHandler[E, R],
-](mut req: MerRequest[R]) -> Effect[MerResponse, MerError[E], R]:
+](mut req: MerRequest) -> Effect[MerResponse, MerError[E], R]:
     """Pyramid `http_cached_view` deriver stamping `Cache-Control` (and `Expires` when `> 0`)
     if not already set on `MerResponse`. Emits zero runtime code when `HttpCacheSecs < 0`.
     """
@@ -526,7 +549,7 @@ def http_cache_view_deriver[
     else:
         var c: EffectConstruction[MerError[E], R]
         try:
-            c = req.effect_construction[E]()
+            c = req.effect_construction[E, R]()
         except mem_err:
             return Effect[MerResponse, MerError[E], R].refused(
                 mem_err^, _mer_on_memory[E]
@@ -545,7 +568,7 @@ def http_cache_view_deriver_at[
     HttpCacheSecs: Int,
     NowUnixSecs: Int64,
     Inner: MerHandler[E, R],
-](mut req: MerRequest[R]) -> Effect[MerResponse, MerError[E], R]:
+](mut req: MerRequest) -> Effect[MerResponse, MerError[E], R]:
     """Variant of `http_cache_view_deriver` anchored to an explicit Unix timestamp `NowUnixSecs`.
     """
     comptime if HttpCacheSecs < 0:
@@ -553,7 +576,7 @@ def http_cache_view_deriver_at[
     else:
         var c: EffectConstruction[MerError[E], R]
         try:
-            c = req.effect_construction[E]()
+            c = req.effect_construction[E, R]()
         except mem_err:
             return Effect[MerResponse, MerError[E], R].refused(
                 mem_err^, _mer_on_memory[E]
@@ -571,7 +594,7 @@ def http_cache_view_deriver_with_clock[
     R: HasWallClock & Deinitable,
     HttpCacheSecs: Int,
     Inner: MerHandler[E, R],
-](mut req: MerRequest[R]) -> Effect[MerResponse, MerError[E], R]:
+](mut req: MerRequest) -> Effect[MerResponse, MerError[E], R]:
     """Wall-clock-backed `http_cached_view` deriver computing `Expires` from `R`'s `WallClock`.
     """
     comptime if HttpCacheSecs < 0:
@@ -579,7 +602,7 @@ def http_cache_view_deriver_with_clock[
     else:
         var c: EffectConstruction[MerError[E], R]
         try:
-            c = req.effect_construction[E]()
+            c = req.effect_construction[E, R]()
         except mem_err:
             return Effect[MerResponse, MerError[E], R].refused(
                 mem_err^, _mer_on_memory[E]
@@ -598,7 +621,7 @@ def decorated_view_deriver[
     HasDecorator: Bool,
     Decorator: MerViewMiddleware[E, R],
     Inner: MerHandler[E, R],
-](mut req: MerRequest[R]) -> Effect[MerResponse, MerError[E], R]:
+](mut req: MerRequest) -> Effect[MerResponse, MerError[E], R]:
     """Pyramid `decorated_view` deriver: applies optional `thin` view decorator middleware.
     """
     comptime if HasDecorator:
@@ -612,7 +635,7 @@ def rendered_view_deriver[
     RendererName: StaticString,
     RenderFn: ResponseRenderFn,
     Inner: MerHandler[E, R],
-](mut req: MerRequest[R]) -> Effect[MerResponse, MerError[E], R]:
+](mut req: MerRequest) -> Effect[MerResponse, MerError[E], R]:
     """Pyramid `rendered_view` deriver over `MerHandler[E, R]` (zero code when `RendererName == ""`).
     """
     comptime if len(RendererName.as_bytes()) == 0:
@@ -620,7 +643,7 @@ def rendered_view_deriver[
     else:
         var c: EffectConstruction[MerError[E], R]
         try:
-            c = req.effect_construction[E]()
+            c = req.effect_construction[E, R]()
         except mem_err:
             return Effect[MerResponse, MerError[E], R].refused(
                 mem_err^, _mer_on_memory[E]
@@ -640,12 +663,12 @@ def rendered_typed_view_deriver[
     RendererName: StaticString,
     RenderValue: def(StaticString, var A) thin -> MerResponse,
     Inner: MerTypedHandler[A, E, R],
-](mut req: MerRequest[R]) -> Effect[MerResponse, MerError[E], R]:
+](mut req: MerRequest) -> Effect[MerResponse, MerError[E], R]:
     """Pyramid `rendered_view` deriver adapting a typed `MerTypedHandler[A, E, R]` into `MerResponse`.
     """
     var c: EffectConstruction[MerError[E], R]
     try:
-        c = req.effect_construction[E]()
+        c = req.effect_construction[E, R]()
     except mem_err:
         return Effect[MerResponse, MerError[E], R].refused(
             mem_err^, _mer_on_memory[E]
@@ -662,7 +685,7 @@ def mapped_view_deriver[
     E: Movable & Deinitable,
     R: HasMemory & Deinitable,
     Inner: MerHandler[E, R],
-](mut req: MerRequest[R]) -> Effect[MerResponse, MerError[E], R]:
+](mut req: MerRequest) -> Effect[MerResponse, MerError[E], R]:
     """Pyramid `mapped_view` deriver invoking `Inner` and merging any staged `req.response` draft.
     """
     return wrap_merge_response_draft[E, R, Inner](req)
@@ -678,15 +701,15 @@ def apply_view_derivers[
     R: HasMemory & Deinitable,
     Ctx: DeriverContext,
     Inner: MerHandler[E, R],
-    CheckPermission: PermissionCheckFn[R] = allow_all_permission[R],
-    CheckCsrf: CsrfCheckFn[R] = default_csrf_header_check[R],
+    CheckPermission: PermissionCheckFn = allow_all_permission,
+    CheckCsrf: CsrfCheckFn = default_csrf_header_check,
     PredicateEnabled: Bool = False,
-    CheckPredicate: ViewPredicateFn[R] = always_true_view_predicate[R],
+    CheckPredicate: ViewPredicateFn = always_true_view_predicate,
     WrapFn: WrapperResponseFn = noop_wrapper_response,
     HasDecorator: Bool = False,
     Decorator: MerViewMiddleware[E, R] = identity_view_middleware[E, R],
     RenderFn: ResponseRenderFn = identity_response_render,
-](mut req: MerRequest[R]) -> Effect[MerResponse, MerError[E], R]:
+](mut req: MerRequest) -> Effect[MerResponse, MerError[E], R]:
     """Compose Pyramid's complete built-in View Deriver pipeline at compile time:
       `predicated -> secured -> csrf -> owrapped -> http_cached -> decorated -> rendered -> mapped -> view`
 
@@ -721,16 +744,16 @@ struct DerivedView[
     R: HasMemory & Deinitable,
     Ctx: DeriverContext,
     Inner: MerHandler[E, R],
-    CheckPermission: PermissionCheckFn[R] = allow_all_permission[R],
-    CheckCsrf: CsrfCheckFn[R] = default_csrf_header_check[R],
+    CheckPermission: PermissionCheckFn = allow_all_permission,
+    CheckCsrf: CsrfCheckFn = default_csrf_header_check,
     PredicateEnabled: Bool = False,
-    CheckPredicate: ViewPredicateFn[R] = always_true_view_predicate[R],
+    CheckPredicate: ViewPredicateFn = always_true_view_predicate,
     WrapFn: WrapperResponseFn = noop_wrapper_response,
     HasDecorator: Bool = False,
     Decorator: MerViewMiddleware[E, R] = identity_view_middleware[E, R],
     RenderFn: ResponseRenderFn = identity_response_render,
 ](Copyable, ImplicitlyCopyable, Movable):
-    """Zero-sized type-level wrapper around `apply_view_derivers` for `MerConfig.add_view`.
+    """Zero-sized type-level wrapper around `apply_view_derivers` for `Configurator.add_view`.
     """
 
     comptime Handler: MerHandler[Self.E, Self.R] = apply_view_derivers[
@@ -753,7 +776,7 @@ struct DerivedView[
 
     @staticmethod
     def call(
-        mut req: MerRequest[Self.R],
+        mut req: MerRequest,
     ) -> Effect[MerResponse, MerError[Self.E], Self.R]:
         return apply_view_derivers[
             Self.E,

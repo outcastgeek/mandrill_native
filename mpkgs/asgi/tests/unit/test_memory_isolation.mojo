@@ -18,7 +18,9 @@ from asgi import (
     ASGI_PROTOCOL_HTTP1_AND_HTTP2,
     ASGI_TOKIO_MIN_WORKER_THREADS,
     AsgiBytes,
+    AsgiComptimeDemand,
     AsgiError,
+    AsgiErrorKind,
     AsgiHostCapacities,
     AsgiProgramAllocatorUsage,
     AsgiRustSegmentBudget,
@@ -37,6 +39,8 @@ from asgi import (
     asgi_tokio_blocking,
     asgi_tokio_sleep,
     assert_c_abi_layouts,
+    comptime_assert_asgi_budget,
+    comptime_query_asgi_demand,
     query_rust_demand,
     run_effect_exit,
 )
@@ -93,7 +97,7 @@ def _id_err(err: AsgiError) -> AsgiError:
     return err
 
 
-def _blocking_job_77(ctx: c_size_t) abi("C") -> Int32:
+def _blocking_job_77(ctx: c_size_t) abi(.c) -> Int32:
     return Int32(77)
 
 
@@ -489,8 +493,65 @@ def test_tokio_config_rejection_and_program_allocator_types() raises:
     assert_equal(usage.process_reserved_bytes, 1048576)
 
 
+def test_comptime_rust_demand_matches_runtime() raises:
+    comptime TOKIO_CFG = AsgiTokioConfig(
+        worker_threads=ASGI_TOKIO_MIN_WORKER_THREADS,
+        max_blocking_threads=UInt32(2),
+        task_admission_limit=UInt32(16),
+        blocking_admission_limit=UInt32(4),
+        prepared_timers=UInt32(16),
+        install_os_signal_cancel=False,
+        diag_entries=UInt32(64),
+        diag_messages=UInt32(64),
+        diag_bytes_per_message=UInt32(256),
+        diag_snapshots=UInt32(2),
+    )
+    comptime HOST_CAPS = AsgiHostCapacities(
+        max_connections=UInt32(8),
+        max_concurrent_requests=UInt32(8),
+        max_queued_requests=UInt32(4),
+        queue_wait_ms=UInt32(500),
+        body_frames_per_request=UInt32(4),
+        max_body_chunk_bytes=UInt32(16384),
+        native_byte_buffers=UInt32(8),
+        native_bytes_per_buffer=UInt32(8192),
+        max_response_header_fields=UInt32(16),
+        max_response_header_bytes=UInt32(2048),
+        max_ws_connections=UInt32(2),
+        ws_max_message_bytes=UInt32(16384),
+        ws_read_buffer_bytes=UInt32(8192),
+        ws_write_buffer_bytes=UInt32(8192),
+        ws_max_write_buffer_bytes=UInt32(16384),
+        ws_max_frame_bytes=UInt32(8192),
+        max_scope_extensions=UInt32(4),
+        drain_timeout_ms=UInt32(1000),
+        http1_header_timeout_ms=UInt32(5000),
+        idle_timeout_ms=UInt32(10000),
+        protocols=ASGI_PROTOCOL_HTTP1_AND_HTTP2,
+        enable_websockets=True,
+        enable_lifespan=True,
+    )
+    comptime ct_floor: AsgiComptimeDemand = comptime_query_asgi_demand[
+        TOKIO_CFG, HOST_CAPS
+    ]()
+    comptime assert ct_floor.min_total_bytes > 0
+    comptime assert ct_floor.required_align > 0
+    comptime_assert_asgi_budget[
+        TOKIO_CFG,
+        HOST_CAPS,
+        ct_floor.min_total_bytes,
+        max(CACHE_LINE_ALIGNMENT, ct_floor.required_align),
+    ]()
+
+    var rt_floor = query_rust_demand(TOKIO_CFG, HOST_CAPS)
+    assert_equal(ct_floor.min_total_bytes, rt_floor.min_total_bytes)
+    assert_equal(ct_floor.required_align, rt_floor.required_alignment)
+    assert_equal(AsgiError.memory_budget().kind, AsgiErrorKind.memory_budget)
+
+
 def main() raises:
     test_comptime_validators_and_abi_lock()
+    test_comptime_rust_demand_matches_runtime()
     test_mojo_segment_isolation_and_bytes_reclamation()
     test_rust_segment_lifecycle_and_outer_tokio_runner()
     test_tokio_config_rejection_and_program_allocator_types()

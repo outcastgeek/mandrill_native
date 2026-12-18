@@ -74,8 +74,6 @@ from asgi import (
     AsgiTokioConfig,
     AsgiTokioRuntime,
     CAsgiQuickReply,
-    HTTP_DONE,
-    HTTP_UNSTARTED,
     HasAsgiHostMemory,
     HasAsgiPayloadMemory,
     HasAsgiRequest,
@@ -83,6 +81,7 @@ from asgi import (
     HasTokioRuntime,
     HeaderBuf,
     HostPolicy,
+    HttpPhase,
     HttpResponseHandle,
     RouteEntry,
     StaticRouteTable,
@@ -108,25 +107,28 @@ from effect_server_web import (
     COMPRESS_GZIP,
     COMPRESS_ZSTD,
     CSP_DIR_DEFAULT_SRC,
-    CSP_DIR_OBJECT_SRC,
     CSP_DIR_SCRIPT_SRC,
     CSP_SRC_NONCE,
     CSP_SRC_NONE,
     CSP_SRC_SELF,
     CatalogLimits,
     CatalogRuntime,
+    ComptimeDemand,
     CountingWriter,
+    CspDirectiveKind,
     CultureId,
     CultureParentEdge,
     CultureSet,
     DashboardPolicy,
     DependentReadThrough,
+    EmbeddedViteAssets,
     FiniteOutputPolicy,
     I18nJsonPolicy,
     I18nCatalog,
     I18nSchema,
     static_locale_bundle,
     LiveProbe,
+    LocaleFallbackMode,
     LocalePreferences,
     MAINT_DRAINING,
     MAINT_OPEN,
@@ -158,6 +160,7 @@ from effect_server_web import (
     SIGNAL_TIMED_OUT,
     SIGNAL_UNAVAILABLE,
     SessionAdmission,
+    StaticAssetView,
     StaticCorsPolicy,
     StaticCsp,
     StaticCspDirective,
@@ -182,12 +185,14 @@ from effect_server_web import (
     WebCapacities,
     WebCspSourceConfig,
     WebError,
+    WebErrorKind,
     WebHtmlContext,
     WebRuntimeHandle,
     WebSecurityConfig,
     WebSegmentBudget,
     ascii_lower_utf8,
     assert_web_c_abi_layouts,
+    comptime_query_web_demand,
     encode_output_cache_key,
     encode_output_cache_stable_key,
     enforce_rate,
@@ -584,7 +589,7 @@ def _on_asgi_err(
 
 
 def _drop_http_done(
-    cap: Int, var done: HttpResponseHandle[HTTP_DONE, False, True]
+    cap: Int, var done: HttpResponseHandle[HttpPhase.complete, False, True]
 ) -> NoneType:
     return None
 
@@ -1089,8 +1094,8 @@ def _raw_http_sse_two_events(
     return out^
 
 
-def _live_web_client_job(ctx: c_size_t) abi("C") -> Int32:
-    var p = Pointer[_LiveWebProbe, ImmUntrackedOrigin](
+def _live_web_client_job(ctx: c_size_t) abi(.c) -> Int32:
+    var p = Pointer[_LiveWebProbe, ImmUnsafeUntrackedOrigin](
         unsafe_from_address=Int(ctx)
     )
     var web_port = p[].web_port
@@ -1465,6 +1470,90 @@ def main() raises:
         immutable_cache_control="public, max-age=31536000, immutable",
     )
     assert_equal(explicit_vite.url_prefix, StaticString("/assets/"))
+
+    # Pure-Mojo `comptime` EmbeddedViteAssets (ZERO Zig codegen, ZERO C shims)
+    comptime TestViteAssets = EmbeddedViteAssets["tests/fixtures/vite_static"]
+    TestViteAssets.verify_assets_comptime()
+    assert_equal(TestViteAssets.asset_count(), 5)
+    assert_equal(
+        TestViteAssets.asset_url["assets/app.css"](),
+        StaticString("/static/css/app.1a2b3c4d.css"),
+    )
+    assert_equal(
+        TestViteAssets.asset_url["assets/app.js"](),
+        StaticString("/static/js/app.9f8e7d6c.js"),
+    )
+    assert_equal(
+        TestViteAssets.asset_url["app.css"](),
+        StaticString("/static/css/app.1a2b3c4d.css"),
+    )
+    assert_equal(
+        EmbeddedViteAssets[
+            "tests/fixtures/vite_static", "/assets"
+        ].asset_url["assets/app.css"](),
+        StaticString("/assets/css/app.1a2b3c4d.css"),
+    )
+    guard case .some(css_prefixed) = TestViteAssets.lookup(
+        StringSpan("/static/css/app.1a2b3c4d.css")
+    ) else:
+        raise Error("expected prefixed Vite CSS asset hit")
+    var css_view: StaticAssetView = css_prefixed
+    assert_true(css_view.is_immutable)
+    assert_equal(
+        css_view.content_type, StaticString("text/css; charset=utf-8")
+    )
+    assert_equal(
+        String(StringSpan(unsafe_from_utf8=css_view.bytes)),
+        String("body{margin:0}\n"),
+    )
+    assert_equal(len(css_view.etag.as_bytes()), 18)
+    assert_equal(len(css_view.as_static_asgi_bytes()), 15)
+    guard case .some(css_rel) = TestViteAssets.lookup(
+        StringSpan("css/app.1a2b3c4d.css")
+    ) else:
+        raise Error("expected relative Vite CSS asset hit")
+    assert_true(css_rel.is_immutable)
+    assert_equal(css_rel.etag, css_prefixed.etag)
+    guard case .some(css_alias) = TestViteAssets.lookup(
+        StringSpan("/static/assets/app.css")
+    ) else:
+        raise Error("expected logical manifest alias asset hit")
+    assert_false(css_alias.is_immutable)
+    assert_equal(css_alias.etag, css_prefixed.etag)
+    guard case .some(robots_view) = TestViteAssets.lookup(
+        StringSpan("/static/robots.txt")
+    ) else:
+        raise Error("expected unhashed robots.txt asset hit")
+    assert_false(robots_view.is_immutable)
+    assert_equal(
+        robots_view.content_type, StaticString("text/plain; charset=utf-8")
+    )
+    assert_false(
+        Bool(TestViteAssets.lookup(StringSpan("/static/../manifest.json")))
+    )
+    assert_false(Bool(TestViteAssets.lookup(StringSpan("/static/manifest.json"))))
+    assert_false(Bool(TestViteAssets.lookup(StringSpan("/static/missing.css"))))
+
+    # Native Mojo 1.3 enums: WebErrorKind, CspDirectiveKind, LocaleFallbackMode
+    var web_cfg_err = WebError.from_kind(
+        WebErrorKind.configuration, String("enum check")
+    )
+    assert_equal(web_cfg_err.error_kind(), WebErrorKind.configuration)
+    assert_equal(web_cfg_err.kind, WEB_ERR_CONFIGURATION)
+    guard case .some(csp_dir) = CspDirectiveKind.from_wire(
+        CSP_DIR_SCRIPT_SRC
+    ) else:
+        raise Error("expected CspDirectiveKind.script_src")
+    assert_equal(csp_dir, CspDirectiveKind.script_src)
+    assert_equal(csp_dir.directive_name(), StaticString("script-src"))
+    guard case .some(csp_by_name) = CspDirectiveKind.from_name("object-src") else:
+        raise Error("expected CspDirectiveKind.object_src")
+    assert_equal(csp_by_name, CspDirectiveKind.object_src)
+    guard case .some(fb_mode) = LocaleFallbackMode.from_wire(
+        LocaleFallbackMode.primary_language_prefix.to_wire()
+    ) else:
+        raise Error("expected LocaleFallbackMode.primary_language_prefix")
+    assert_equal(fb_mode, LocaleFallbackMode.primary_language_prefix)
     var explicit_i18n = I18nJsonPolicy(
         url_prefix="/i18n/",
         cache_control="public, max-age=300",
@@ -1497,6 +1586,31 @@ def main() raises:
         prometheus_enabled=True,
     )
     var base_web_demand = query_web_demand(base_web_cap)
+    comptime CT_WEB_CAP = WebCapacities(
+        method_override_form_bytes=UInt32(4096),
+        method_override_form_fields=UInt32(16),
+        prometheus_max_scrapes=UInt32(4),
+        prometheus_output_bytes=UInt32(65536),
+        prometheus_collector_capacity=UInt32(16),
+        prometheus_metric_name_bytes=UInt32(128),
+        prometheus_body_frames=UInt32(4),
+        prometheus_body_chunk_bytes=UInt32(4096),
+        prometheus_host_drain_timeout_ms=UInt32(2000),
+        prometheus_panic_message_bytes=UInt32(256),
+        max_csp_header_bytes=UInt32(2048),
+        max_concurrent_requests=UInt32(32),
+        diagnostics_concurrency=UInt32(2),
+        sql_probe_concurrency=UInt32(2),
+        prometheus_enabled=True,
+    )
+    comptime CT_WEB_DEMAND = comptime_query_web_demand[CT_WEB_CAP]()
+    var ct_web_demand: ComptimeDemand = CT_WEB_DEMAND
+    assert_equal(
+        ct_web_demand.min_total_bytes, base_web_demand.min_total_segment_bytes
+    )
+    assert_equal(
+        ct_web_demand.required_alignment, base_web_demand.required_alignment
+    )
     assert_true(base_web_demand.min_total_segment_bytes > 0)
     assert_true(base_web_demand.hook_startup_recipe_frames > 0)
     assert_true(base_web_demand.hook_per_request_recipe_frames > 0)
@@ -1818,10 +1932,10 @@ def main() raises:
     assert_equal(maint.mode(), MAINT_READ_ONLY)
     assert_false(Bool(maint.decision(ADMISSION_READ)))
     assert_false(Bool(maint.decision(ADMISSION_OPERATIONAL)))
-    var mut_rej = maint.decision(ADMISSION_MUTATION)
-    assert_true(Bool(mut_rej))
-    assert_true(mut_rej.value().is_write_hold())
-    assert_equal(mut_rej.value().retry_after.seconds, retry30.seconds)
+    guard case .some(mut_rej_val) = maint.decision(ADMISSION_MUTATION) else:
+        raise Error("expected mutation rejection in MAINT_READ_ONLY")
+    assert_true(mut_rej_val.is_write_hold())
+    assert_equal(mut_rej_val.retry_after.seconds, retry30.seconds)
 
     # Verify maintenance_admit_effect rejects mutation in ReadOnly
     var inner_mut = Effect[Int, WebError, _PureWebEnv].succeed[_on_web_mem](
@@ -2202,28 +2316,24 @@ def main() raises:
     # -----------------------------------------------------------------------
     # 5. Pure-Mojo Availability (All 6 Paths + Deadlines + Redacted JSON)
     # -----------------------------------------------------------------------
-    assert_equal(
-        match_operational_path(StringSpan("/health")).value(), PROBE_ROLE_HEALTH
-    )
-    assert_equal(
-        match_operational_path(StringSpan("/healthz")).value(),
-        PROBE_ROLE_HEALTH,
-    )
-    assert_equal(
-        match_operational_path(StringSpan("/ready")).value(),
-        PROBE_ROLE_READINESS,
-    )
-    assert_equal(
-        match_operational_path(StringSpan("/readyz")).value(),
-        PROBE_ROLE_READINESS,
-    )
-    assert_equal(
-        match_operational_path(StringSpan("/live")).value(), PROBE_ROLE_LIVENESS
-    )
-    assert_equal(
-        match_operational_path(StringSpan("/livez")).value(),
-        PROBE_ROLE_LIVENESS,
-    )
+    guard case .some(op_health) = match_operational_path(StringSpan("/health")) else:
+        raise Error("expected /health operational path")
+    assert_equal(op_health, PROBE_ROLE_HEALTH)
+    guard case .some(op_healthz) = match_operational_path(StringSpan("/healthz")) else:
+        raise Error("expected /healthz operational path")
+    assert_equal(op_healthz, PROBE_ROLE_HEALTH)
+    guard case .some(op_ready) = match_operational_path(StringSpan("/ready")) else:
+        raise Error("expected /ready operational path")
+    assert_equal(op_ready, PROBE_ROLE_READINESS)
+    guard case .some(op_readyz) = match_operational_path(StringSpan("/readyz")) else:
+        raise Error("expected /readyz operational path")
+    assert_equal(op_readyz, PROBE_ROLE_READINESS)
+    guard case .some(op_live) = match_operational_path(StringSpan("/live")) else:
+        raise Error("expected /live operational path")
+    assert_equal(op_live, PROBE_ROLE_LIVENESS)
+    guard case .some(op_livez) = match_operational_path(StringSpan("/livez")) else:
+        raise Error("expected /livez operational path")
+    assert_equal(op_livez, PROBE_ROLE_LIVENESS)
     assert_false(Bool(match_operational_path(StringSpan("/unknown"))))
 
     var avail = PreparedAvailability(
@@ -2305,6 +2415,27 @@ def main() raises:
         StringSpan("de;q=0.5, fr-CA;q=0.9, en-US;q=0.8"), cset
     )
     assert_equal(neg_pick, id_fr_ca)
+    assert_false(
+        Bool(
+            LocalePreferences.negotiate_with_mode(
+                StringSpan("fr-BE"), cset, LocaleFallbackMode.exact_only
+            )
+        )
+    )
+    guard case .some(prefix_pick) = LocalePreferences.negotiate_with_mode(
+        StringSpan("fr-BE"), cset, LocaleFallbackMode.primary_language_prefix
+    ) else:
+        raise Error("expected primary_language_prefix match for fr-BE")
+    assert_equal(prefix_pick, id_fr)
+    assert_false(
+        Bool(
+            LocalePreferences.negotiate_with_mode(
+                StringSpan("ja-JP"),
+                cset,
+                LocaleFallbackMode.primary_language_prefix,
+            )
+        )
+    )
 
     # CultureSet case-insensitive validation and canonicalization
     assert_true(cset.contains_tag_ci(StringSpan("FR-ca")))
@@ -2942,7 +3073,7 @@ def main() raises:
     sec_cfg.add_csp_directive(CSP_DIR_SCRIPT_SRC, script_srcs^)
     var obj_srcs = List[WebCspSourceConfig]()
     obj_srcs.append(WebCspSourceConfig(CSP_SRC_NONE))
-    sec_cfg.add_csp_directive(CSP_DIR_OBJECT_SRC, obj_srcs^)
+    sec_cfg.add_csp_directive_kind(CspDirectiveKind.object_src, obj_srcs^)
     sec_cfg.with_hsts(hsts_pol)
     sec_cfg.add_custom_header(String("X-Web-Tag"), String("alpha"))
     sec_cfg.add_custom_header(String("X-Web-Tag"), String("beta"))

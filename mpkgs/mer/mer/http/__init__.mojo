@@ -12,9 +12,11 @@ from .errors import (
     MER_ERR_DOMAIN,
     MER_ERR_FORBIDDEN,
     MER_ERR_HTTP,
+    MER_ERR_IDENTITY,
     MER_ERR_MEMORY,
     MER_ERR_NOT_FOUND,
     MER_ERR_RENDERER,
+    MER_ERR_SQL,
     MER_ERR_TRAVERSAL,
     MER_ERR_WEB,
     MerError,
@@ -96,6 +98,7 @@ from .response import (
 )
 from .json_writable import (
     MerJsonWritable,
+    encode_writable_json_bytes,
     render_writable_json,
     rfc8259_max_depth_for_bytes,
 )
@@ -127,11 +130,10 @@ from .url_helpers import (
     url_percent_encode_path_segment,
     url_percent_encode_query_component,
 )
-from ..config import CoreEnv
 from .request import (
     MerMatchEntry,
     MerRequest,
 )
 
-comptime Request = MerRequest[CoreEnv]
+comptime Request = MerRequest
 comptime Response = MerResponse

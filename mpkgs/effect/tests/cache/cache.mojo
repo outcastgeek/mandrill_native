@@ -382,7 +382,7 @@ def integrated_prepared() raises:
     assert_equal(environment.stats.value().factories.load(), 0)
     var cache = success(run(installing, environment))
     var pressure = List[Cache[Int, Int, Int]]()
-    var owner_refused = False
+    var owner_refused: Bool
     while True:
         try:
             pressure.append(cache.try_clone())
@@ -1018,7 +1018,7 @@ def registration_rejection() raises:
     var context = RunContext()
     var loss = context._cleanup_context()
     # Admit the join before acquisition can install a rejected release.
-    var selected = Pointer[ScopeOwner[SharedValue[Int]], MutUntrackedOrigin](
+    var selected = Pointer[ScopeOwner[SharedValue[Int]], MutUnsafeUntrackedOrigin](
         unsafe_from_address=Int(Pointer(to=environment.owner))
     )
     var rejections = _RejectionJoin[SharedValue[Int]].prepare(

@@ -11,7 +11,6 @@ Supports both Pyramid hybrid dispatch modes:
 """
 
 from std.collections.string import StringSpan
-from effect import HasMemory
 from ..http import MerError, MerRequest
 from .traverser import TraversalResult
 
@@ -208,11 +207,10 @@ def extract_hybrid_traverse_path[
 
 
 def extract_hybrid_traverse_path_from_request[
-    R: HasMemory & Deinitable,
     E: Movable & Deinitable = NoneType,
 ](
     traverse_template: StaticString,
-    req: MerRequest[R],
+    req: MerRequest,
     wildcard_subpath: Optional[String] = None,
 ) raises MerError[E] -> Optional[String]:
     """Extract the hybrid traversal path directly from `req`'s matchdict and optional wildcard.
@@ -245,8 +243,7 @@ def extract_hybrid_traverse_path_from_request[
 
 def apply_traversal_to_request[
     Res: Movable & Deinitable,
-    R: HasMemory & Deinitable,
-](result: TraversalResult[Res], mut req: MerRequest[R]):
+](result: TraversalResult[Res], mut req: MerRequest):
     """Copy Pyramid traversal outputs (`view_name`, `subpath`, `traversed`, `virtual_root_path`)
     from `result` onto `req`.
     """

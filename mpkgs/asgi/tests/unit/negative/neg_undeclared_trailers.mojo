@@ -4,9 +4,9 @@ from effect import EffectConstruction, PreparedMemory
 from asgi import (
     AsgiConnection,
     AsgiError,
-    HTTP_AWAIT_TRAILERS,
     HasAsgiRequest,
     HeaderBuf,
+    HttpPhase,
     HttpResponseHandle,
 )
 
@@ -27,8 +27,8 @@ def _id_err(err: AsgiError) -> AsgiError:
 
 
 def should_not_compile(
-    var h: HttpResponseHandle[HTTP_AWAIT_TRAILERS, False, True],
+    var h: HttpResponseHandle[HttpPhase.trailers_pending, False, True],
     c: EffectConstruction[AsgiError, _Env],
 ):
     # Invalid: has_trailers is False.
-    _ = h^.send_trailers[AsgiError, _Env, 1](c, _id_err, HeaderBuf[1]())
+    _ = h^.finish_trailers[AsgiError, _Env, 1](c, _id_err, HeaderBuf[1]())

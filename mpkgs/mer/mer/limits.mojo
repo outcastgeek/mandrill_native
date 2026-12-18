@@ -9,8 +9,8 @@ Enforces all compile-time budget & feature-gating invariants (negative proofs #1
   parameters and `*Limits` arguments (`NoneType` = 0 bytes when disabled).
 - Exact mutual exclusion between compile-time `memory=` and runtime `memory_bytes=`.
 - When `memory > 0`: compile-time root `MemoryPlan` containment, exact Mojo slot-layout
-  floors (`PreparedMemory.storage_bytes` + `MemoryLayout.of`), and probed Rust `.a`
-  baseline floors (`MerRustFloors` / `ProbedRustFloors`).
+  floors (`PreparedMemory.storage_bytes` + `MemoryLayout.of`), and live Rust
+  `comptime_query_*_demand` baseline floors evaluated directly via `mandrill_comptime`.
 - At runtime (`resolve_plan()`): strict zero-clamp validation, exact `AsgiMojoDemand.for_app`
   verification, exact `query_*_demand` queries across all active Rust bridges, and automatic
   proportional sub-partition budgeting via `to_budget_for_segment(...)`.
@@ -28,6 +28,7 @@ from effect import (
 from effect.core.capture import UnsafeAuditedCapture
 from effect.memory.ffi_bridge import _FfiSegmentBridgeCtx, _PinnedBox
 from asgi import (
+    ASGI_PROTOCOL_HTTP1,
     ASGI_PROTOCOL_HTTP1_AND_HTTP2,
     ASGI_PROTOCOL_HTTP2,
     ASGI_TOKIO_MIN_WORKER_THREADS,
@@ -39,25 +40,43 @@ from asgi import (
     AsgiRustSegmentBudget,
     AsgiTokioConfig,
     HostPolicy,
+    comptime_query_asgi_demand,
 )
 from effect_tracing import (
+    TRACING_MIN_CONTROL_FRAMES,
+    TRACING_SPAN_LEVEL_INFO,
     TracingCapacity,
     TracingDemand,
     TracingSegmentBudget,
+    comptime_query_tracing_demand,
 )
 from effect_otel import (
+    OTEL_MIN_CONTROL_FRAMES,
     OtelCapacity,
     OtelDemand,
     OtelExportLimits,
     OtelSegmentBudget,
+    comptime_query_otel_demand,
 )
-from effect_sql import SqlCapacities, SqlDemand, SqlSegmentBudget
+from effect_sql import (
+    SqlCapacities,
+    SqlDemand,
+    SqlSegmentBudget,
+    comptime_query_sql_demand,
+)
 from effect_server_identity import (
+    IDENTITY_SCOPE_HEADER_BYTES,
     IdentityCapacity,
     IdentityDemand,
     IdentitySegmentBudget,
+    comptime_query_identity_demand,
 )
-from effect_server_web import WebCapacities, WebDemand, WebSegmentBudget
+from effect_server_web import (
+    WebCapacities,
+    WebDemand,
+    WebSegmentBudget,
+    comptime_query_web_demand,
+)
 from .http.errors import MerError
 from .http.response import MerResponse
 from .config.actions import (
@@ -68,7 +87,6 @@ from .config.actions import (
     MerActionSpec,
     static_str_eq,
 )
-from .config._native_floors import _NativeFloors
 from .config.budget import (
     MerBudgetError,
     MerSegmentPlan,
@@ -84,6 +102,7 @@ from .config.budget import (
 from .config.configurator import MerConfigSpec
 from .config.conflicts import resolve_conflicts
 from .config.env import MerEnv, MerServices
+from .config.request_state import MerRequestState
 from .config.ext_limits import (
     CacheLimits,
     IdentityLimits,
@@ -165,6 +184,180 @@ comptime _MER_CORE_CONTROL_SLOTS: Int = 4
 comptime _PROCESS_ALLOC_CTRL_SLOT_BYTES: Int = MemoryLayout.of[
     _PinnedBox[_FfiSegmentBridgeCtx[1]]
 ]().size()
+
+
+# ---------------------------------------------------------------------------
+# 1b. Exact Minimal Valid Baseline Capacities for Comptime Rust Demand Queries
+# ---------------------------------------------------------------------------
+# These minimal unit capacities (1 connection / 1 worker floor / 1 span / 1 row /
+# 1 record) evaluate the true lower bound of every active Rust bridge directly via
+# `mandrill_comptime_query_demand_v1` at `mojo build` `comptime` — zero Zig codegen
+# and zero synthetic floors.
+
+
+def _comptime_base_tokio() -> AsgiTokioConfig:
+    return AsgiTokioConfig(
+        worker_threads=ASGI_TOKIO_MIN_WORKER_THREADS,
+        max_blocking_threads=ASGI_TOKIO_MIN_WORKER_THREADS,
+        task_admission_limit=UInt32(4),
+        blocking_admission_limit=ASGI_TOKIO_MIN_WORKER_THREADS,
+        prepared_timers=UInt32(0),
+        install_os_signal_cancel=False,
+        diag_entries=UInt32(0),
+        diag_messages=UInt32(0),
+        diag_bytes_per_message=UInt32(0),
+        diag_snapshots=UInt32(0),
+    )
+
+
+def _comptime_base_host_caps[has_ws: Bool]() -> AsgiHostCapacities:
+    comptime ws_conns = UInt32(1) if has_ws else UInt32(0)
+    comptime ws_bytes = UInt32(1024) if has_ws else UInt32(0)
+    comptime ws_max_write = UInt32(2048) if has_ws else UInt32(0)
+    return AsgiHostCapacities(
+        max_connections=UInt32(1),
+        max_concurrent_requests=UInt32(1),
+        max_queued_requests=UInt32(0),
+        queue_wait_ms=UInt32(0),
+        body_frames_per_request=UInt32(1),
+        max_body_chunk_bytes=UInt32(HTTP1_MIN_READ_BUFFER_BYTES),
+        native_byte_buffers=UInt32(0),
+        native_bytes_per_buffer=UInt32(0),
+        max_response_header_fields=UInt32(1),
+        max_response_header_bytes=UInt32(RFC9113_HTTP2_HEADER_TABLE_BYTES),
+        max_ws_connections=ws_conns,
+        ws_max_message_bytes=ws_bytes,
+        ws_read_buffer_bytes=ws_bytes,
+        ws_write_buffer_bytes=ws_bytes,
+        ws_max_write_buffer_bytes=ws_max_write,
+        ws_max_frame_bytes=ws_bytes,
+        max_scope_extensions=UInt32(1),
+        drain_timeout_ms=UInt32(1000),
+        http1_header_timeout_ms=UInt32(0),
+        idle_timeout_ms=UInt32(0),
+        protocols=ASGI_PROTOCOL_HTTP1,
+        enable_websockets=has_ws,
+        enable_lifespan=True,
+    )
+
+
+def _comptime_base_tracing_cap() -> TracingCapacity:
+    return TracingCapacity(
+        spans=1,
+        name_bytes=1,
+        annotations=0,
+        annotation_bytes=0,
+        controls_frames=TRACING_MIN_CONTROL_FRAMES,
+        diagnostic_entries=1,
+        diagnostic_message_bytes=1,
+        diagnostic_snapshots=1,
+        span_level=TRACING_SPAN_LEVEL_INFO,
+    )
+
+
+def _comptime_base_otel_cap() -> OtelCapacity:
+    return OtelCapacity(
+        spans=1,
+        name_bytes=1,
+        annotations=0,
+        annotation_bytes=0,
+        signal_records=1,
+        signal_record_bytes=1,
+        event_name_bytes=1,
+        signal_attributes=1,
+        signal_links=0,
+        metric_descriptors=1,
+        metric_series_per_descriptor=1,
+        metric_drafts=1,
+        metric_labels_per_series=1,
+        metric_label_bytes_per_series=1,
+        propagation_carriers=1,
+        propagation_fields=1,
+        propagation_values=1,
+        propagation_bytes=1,
+        export_batches=1,
+        export_bytes_per_batch=1,
+        controls_frames=OTEL_MIN_CONTROL_FRAMES,
+        diagnostic_entries=1,
+        diagnostic_message_bytes=1,
+        diagnostic_snapshots=1,
+        lifecycle_additional_observers=0,
+        shutdown_workers=1,
+        shutdown_panic_bytes=1,
+        shutdown_worker_stack_bytes=64 * 1024,
+        parker_slots=1,
+        run_frame_size=RFC9113_HTTP2_HEADER_TABLE_BYTES,
+        blocking_queue_capacity=1,
+        blocking_workers=1,
+        context_slots=1,
+    )
+
+
+def _comptime_base_sql_cap() -> SqlCapacities:
+    return SqlCapacities(
+        max_connections=UInt32(1),
+        sessions=UInt32(1),
+        frames_per_session=UInt32(1),
+        row_lanes=UInt32(1),
+        rows_per_lane=UInt32(1),
+        max_columns_per_row=UInt32(1),
+        bytes_per_row=UInt32(1),
+        column_name_bytes=UInt32(1),
+        column_type_bytes=UInt32(1),
+        prepared_statements=UInt32(1),
+        statement_sql_bytes=UInt32(1),
+        statement_bindings=UInt32(1),
+        statement_binding_bytes=UInt32(1),
+        prepared_batches=UInt32(1),
+        statements_per_batch=UInt32(1),
+        result_outputs=UInt32(1),
+        rows_per_output=UInt32(1),
+        cleanup_buffers=UInt32(1),
+        cleanup_retained_entries=UInt32(0),
+        panic_slots=UInt32(0),
+        panic_bytes_per_message=UInt32(0),
+        recipe_frames=UInt32(2),
+    )
+
+
+def _comptime_base_identity_cap() -> IdentityCapacity:
+    return IdentityCapacity(
+        workflow_admission=UInt32(1),
+        password_workers=UInt32(1),
+        password_managers=UInt32(1),
+        max_blocking_threads=UInt32(1),
+        invocations=UInt32(1),
+        security_records_per_invocation=UInt32(1),
+        security_record_bytes=UInt32(IDENTITY_SCOPE_HEADER_BYTES),
+        record_operations=UInt32(1),
+        record_bytes=UInt32(IDENTITY_SCOPE_HEADER_BYTES),
+        challenge_capacity=UInt32(1),
+        scope_payload_bytes=UInt32(IDENTITY_SCOPE_HEADER_BYTES),
+        result_text_bytes=UInt32(IDENTITY_SCOPE_HEADER_BYTES),
+        grants_per_admitted_lane=UInt32(1),
+    )
+
+
+def _comptime_base_web_cap() -> WebCapacities:
+    return WebCapacities(
+        method_override_form_bytes=UInt32(0),
+        method_override_form_fields=UInt32(0),
+        prometheus_max_scrapes=UInt32(0),
+        prometheus_output_bytes=UInt32(0),
+        prometheus_collector_capacity=UInt32(0),
+        prometheus_metric_name_bytes=UInt32(0),
+        prometheus_body_frames=UInt32(0),
+        prometheus_body_chunk_bytes=UInt32(0),
+        prometheus_host_drain_timeout_ms=UInt32(0),
+        prometheus_panic_message_bytes=UInt32(0),
+        max_csp_header_bytes=UInt32(0),
+        max_concurrent_requests=UInt32(1),
+        diagnostics_concurrency=UInt32(0),
+        sql_probe_concurrency=UInt32(0),
+        prometheus_enabled=False,
+        auth_max_in_flight=UInt32(0),
+        auth_queue_limit=UInt32(0),
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -450,8 +643,10 @@ def _cfg_control_slot_layout[Cfg: MerConfigSpec]() -> MemoryLayout:
         Cfg.AppStateType,
     ]
     comptime Bridge = _PinnedBox[_FfiSegmentBridgeCtx[1]]
+    comptime ReqState = MerRequestState
     return (
         MemoryLayout.of[Svc]()
+        .maximum(MemoryLayout.of[ReqState]())
         .maximum(MemoryLayout.of[Bridge]())
         .maximum(MemoryLayout.of[AsgiRouteTable]())
         .maximum(MemoryLayout.of[AsgiExtensions]())
@@ -999,46 +1194,49 @@ struct ServerLimits[
             )
             self._total_bytes = rebind_var[Int](memory_bytes^)
 
-        # 9. Native alignment gates (checked automatically from `_NativeFloors` baked into `mer.mojoc`).
-        comptime if _NativeFloors.HAS_PROBED_FLOORS:
+        # 9. Native alignment gates evaluated live at `mojo build` `comptime` via `mandrill_comptime`.
+        comptime asgi_base_demand = comptime_query_asgi_demand[
+            _comptime_base_tokio(),
+            _comptime_base_host_caps[cfg_has_websockets[Self.Cfg]()](),
+        ]()
+        comptime assert (
+            Self.root_alignment >= asgi_base_demand.required_align
+        ), "ServerLimits: root_alignment is below required ASGI server alignment"
+        comptime if ext_needs_tracing_seg(Self.Cfg.ExtensionsMask):
+            comptime tr_base_align = comptime_query_tracing_demand[
+                _comptime_base_tracing_cap()
+            ]().required_alignment
             comptime assert (
-                Self.root_alignment >= _NativeFloors.REQUIRED_SERVER_ALIGN
-            ), "ServerLimits: root_alignment is below required server alignment"
-            comptime if ext_needs_tracing_seg(Self.Cfg.ExtensionsMask):
-                comptime assert (
-                    Self.root_alignment >= _NativeFloors.REQUIRED_TRACING_ALIGN
-                ), (
-                    "ServerLimits: root_alignment is below required tracing"
-                    " alignment"
-                )
-            comptime if ext_needs_otel_seg(Self.Cfg.ExtensionsMask):
-                comptime assert (
-                    Self.root_alignment >= _NativeFloors.REQUIRED_OTEL_ALIGN
-                ), (
-                    "ServerLimits: root_alignment is below required OTel"
-                    " alignment"
-                )
-            comptime if ext_needs_sql_seg(Self.Cfg.ExtensionsMask):
-                comptime assert (
-                    Self.root_alignment >= _NativeFloors.REQUIRED_SQL_ALIGN
-                ), (
-                    "ServerLimits: root_alignment is below required SQL"
-                    " alignment"
-                )
-            comptime if ext_needs_identity_seg(Self.Cfg.ExtensionsMask):
-                comptime assert (
-                    Self.root_alignment >= _NativeFloors.REQUIRED_IDENTITY_ALIGN
-                ), (
-                    "ServerLimits: root_alignment is below required Identity"
-                    " alignment"
-                )
-            comptime if ext_needs_web_seg(Self.Cfg.ExtensionsMask):
-                comptime assert (
-                    Self.root_alignment >= _NativeFloors.REQUIRED_WEB_ALIGN
-                ), (
-                    "ServerLimits: root_alignment is below required Web"
-                    " alignment"
-                )
+                Self.root_alignment >= tr_base_align
+            ), "ServerLimits: root_alignment is below required tracing alignment"
+        comptime if ext_needs_otel_seg(Self.Cfg.ExtensionsMask):
+            comptime ot_base_align = comptime_query_otel_demand[
+                _comptime_base_otel_cap()
+            ]().required_alignment
+            comptime assert (
+                Self.root_alignment >= ot_base_align
+            ), "ServerLimits: root_alignment is below required OTel alignment"
+        comptime if ext_needs_sql_seg(Self.Cfg.ExtensionsMask):
+            comptime sq_base_align = comptime_query_sql_demand[
+                _comptime_base_sql_cap()
+            ]().required_align
+            comptime assert (
+                Self.root_alignment >= sq_base_align
+            ), "ServerLimits: root_alignment is below required SQL alignment"
+        comptime if ext_needs_identity_seg(Self.Cfg.ExtensionsMask):
+            comptime id_base_align = comptime_query_identity_demand[
+                _comptime_base_identity_cap()
+            ]().required_align
+            comptime assert (
+                Self.root_alignment >= id_base_align
+            ), "ServerLimits: root_alignment is below required Identity alignment"
+        comptime if ext_needs_web_seg(Self.Cfg.ExtensionsMask):
+            comptime wb_base_align = comptime_query_web_demand[
+                _comptime_base_web_cap()
+            ]().required_alignment
+            comptime assert (
+                Self.root_alignment >= wb_base_align
+            ), "ServerLimits: root_alignment is below required Web alignment"
 
         # 10. Static `memory > 0` compile-time Mojo & probed Rust floor proofs (#30–#31).
         comptime if Self.memory > 0:
@@ -1103,7 +1301,8 @@ struct ServerLimits[
             comptime ctrl_slot_bytes = _align_up(
                 ctrl_layout.size(), Self.root_alignment
             )
-            comptime ctrl_slots = cfg_structural_control_slots[Self.Cfg]()
+            # Host structural slots + minimum 1 concurrent `MerRequestState` slot.
+            comptime ctrl_slots = cfg_structural_control_slots[Self.Cfg]() + 1
             comptime min_ws = 1 if cfg_has_websockets[Self.Cfg]() else 0
             comptime min_slots_pair = AsgiMojoDemand.min_slots_comptime(
                 1,
@@ -1290,75 +1489,81 @@ struct ServerLimits[
                     " MerProcessAllocSeg + MerProcessAllocCtrlSeg"
                 )
 
-            # Native baseline floors baked into `mer.mojoc` (#31)
-            comptime if _NativeFloors.HAS_PROBED_FLOORS:
-                comptime min_srv_floor = (
-                    _NativeFloors.MIN_SERVER_BASE_BYTES
-                    + (
-                        _NativeFloors.MIN_SERVER_WS_DELTA_BYTES if cfg_has_websockets[
-                            Self.Cfg
-                        ]() else 0
+            # Live Rust baseline floors evaluated at `mojo build` `comptime` (#31).
+            comptime assert srv_bytes >= asgi_base_demand.min_total_bytes, (
+                "ServerLimits: server_pct slice is below minimum ASGI Rust"
+                " baseline demand floor"
+            )
+            comptime if ext_needs_tracing_seg(Self.Cfg.ExtensionsMask):
+                comptime tr_base_bytes = comptime_query_tracing_demand[
+                    _comptime_base_tracing_cap()
+                ]().min_total_bytes
+                comptime assert (
+                    _pct_slice_bytes(
+                        usable, Self.tracing_pct, Self.root_alignment
                     )
+                    - single_hdr
+                    >= tr_base_bytes
+                ), (
+                    "ServerLimits: tracing_pct slice is below minimum"
+                    " tracing baseline demand floor"
                 )
-                comptime assert srv_bytes >= min_srv_floor, (
-                    "ServerLimits: server_pct slice is below minimum server"
-                    " baseline floor"
+            comptime if ext_needs_otel_seg(Self.Cfg.ExtensionsMask):
+                comptime ot_base_bytes = comptime_query_otel_demand[
+                    _comptime_base_otel_cap()
+                ]().min_total_bytes
+                comptime assert (
+                    _pct_slice_bytes(
+                        usable, Self.otel_pct, Self.root_alignment
+                    )
+                    - single_hdr
+                    >= ot_base_bytes
+                ), (
+                    "ServerLimits: otel_pct slice is below minimum OTel"
+                    " baseline demand floor"
                 )
-                comptime if ext_needs_tracing_seg(Self.Cfg.ExtensionsMask):
-                    comptime assert (
-                        _pct_slice_bytes(
-                            usable, Self.tracing_pct, Self.root_alignment
-                        )
-                        - single_hdr
-                        >= _NativeFloors.MIN_TRACING_BASE_BYTES
-                    ), (
-                        "ServerLimits: tracing_pct slice is below minimum"
-                        " tracing baseline floor"
+            comptime if ext_needs_sql_seg(Self.Cfg.ExtensionsMask):
+                comptime sq_base_bytes = comptime_query_sql_demand[
+                    _comptime_base_sql_cap()
+                ]().min_total_bytes
+                comptime assert (
+                    _pct_slice_bytes(
+                        usable, Self.sql_pct, Self.root_alignment
                     )
-                comptime if ext_needs_otel_seg(Self.Cfg.ExtensionsMask):
-                    comptime assert (
-                        _pct_slice_bytes(
-                            usable, Self.otel_pct, Self.root_alignment
-                        )
-                        - single_hdr
-                        >= _NativeFloors.MIN_OTEL_BASE_BYTES
-                    ), (
-                        "ServerLimits: otel_pct slice is below minimum OTel"
-                        " baseline floor"
+                    - single_hdr
+                    >= sq_base_bytes
+                ), (
+                    "ServerLimits: sql_pct slice is below minimum SQL"
+                    " baseline demand floor"
+                )
+            comptime if ext_needs_identity_seg(Self.Cfg.ExtensionsMask):
+                comptime id_base_bytes = comptime_query_identity_demand[
+                    _comptime_base_identity_cap()
+                ]().min_total_bytes
+                comptime assert (
+                    _pct_slice_bytes(
+                        usable, Self.identity_pct, Self.root_alignment
                     )
-                comptime if ext_needs_sql_seg(Self.Cfg.ExtensionsMask):
-                    comptime assert (
-                        _pct_slice_bytes(
-                            usable, Self.sql_pct, Self.root_alignment
-                        )
-                        - single_hdr
-                        >= _NativeFloors.MIN_SQL_BASE_BYTES
-                    ), (
-                        "ServerLimits: sql_pct slice is below minimum SQL"
-                        " baseline floor"
+                    - single_hdr
+                    >= id_base_bytes
+                ), (
+                    "ServerLimits: identity_pct slice is below minimum"
+                    " Identity baseline demand floor"
+                )
+            comptime if ext_needs_web_seg(Self.Cfg.ExtensionsMask):
+                comptime wb_base_bytes = comptime_query_web_demand[
+                    _comptime_base_web_cap()
+                ]().min_total_bytes
+                comptime assert (
+                    _pct_slice_bytes(
+                        usable, Self.web_pct, Self.root_alignment
                     )
-                comptime if ext_needs_identity_seg(Self.Cfg.ExtensionsMask):
-                    comptime assert (
-                        _pct_slice_bytes(
-                            usable, Self.identity_pct, Self.root_alignment
-                        )
-                        - single_hdr
-                        >= _NativeFloors.MIN_IDENTITY_BASE_BYTES
-                    ), (
-                        "ServerLimits: identity_pct slice is below minimum"
-                        " Identity baseline floor"
-                    )
-                comptime if ext_needs_web_seg(Self.Cfg.ExtensionsMask):
-                    comptime assert (
-                        _pct_slice_bytes(
-                            usable, Self.web_pct, Self.root_alignment
-                        )
-                        - single_hdr
-                        >= _NativeFloors.MIN_WEB_BASE_BYTES
-                    ), (
-                        "ServerLimits: web_pct slice is below minimum Web"
-                        " baseline floor"
-                    )
+                    - single_hdr
+                    >= wb_base_bytes
+                ), (
+                    "ServerLimits: web_pct slice is below minimum Web"
+                    " baseline demand floor"
+                )
 
         # Store runtime scalar fields.
         self.max_concurrency = max_concurrency
@@ -1436,6 +1641,104 @@ struct ServerLimits[
         ref self,
     ) -> ref[self] WsLimits where cfg_has_websockets[Self.Cfg]():
         return _rebind_limits_ref[WsLimits, origin_of(self)](self.ws)
+
+    @staticmethod
+    def assert_comptime_asgi_demand[
+        tokio_cfg: AsgiTokioConfig,
+        host_caps: AsgiHostCapacities,
+    ]():
+        """Prove at `mojo build` `comptime` that `Self.memory * Self.server_pct / 100`
+        meets the exact Rust ASGI demand for `(tokio_cfg, host_caps)` (Negative Proof #75).
+        """
+        comptime assert (
+            Self.memory > 0
+        ), "assert_comptime_asgi_demand requires compile-time memory > 0"
+        comptime root_hdr = _comptime_prepared_storage_bytes(
+            0, 0, Self.root_alignment
+        )
+        comptime single_hdr = (
+            _comptime_prepared_storage_bytes(
+                1, Self.root_alignment, Self.root_alignment
+            )
+            - Self.root_alignment
+        )
+        comptime usable = Self.memory - root_hdr
+        comptime srv_bytes = (
+            _pct_slice_bytes(usable, Self.server_pct, Self.root_alignment)
+            - single_hdr
+        )
+        comptime demand = comptime_query_asgi_demand[tokio_cfg, host_caps]()
+        comptime assert (
+            Self.root_alignment >= demand.required_align
+        ), "ServerLimits: root_alignment below exact ASGI required alignment"
+        comptime assert srv_bytes >= demand.min_total_bytes, (
+            "ServerLimits: server_pct slice is below exact ASGI Rust demand"
+            " for consumer capacities"
+        )
+
+    @staticmethod
+    def assert_comptime_sql_demand[cap: SqlCapacities]():
+        """Prove at `mojo build` `comptime` that `Self.sql_pct` meets exact SQL demand."""
+        comptime assert (
+            Self.memory > 0
+        ), "assert_comptime_sql_demand requires compile-time memory > 0"
+        comptime assert ext_needs_sql_seg(
+            Self.Cfg.ExtensionsMask
+        ), "assert_comptime_sql_demand requires MER_EXT_SQL"
+        comptime root_hdr = _comptime_prepared_storage_bytes(
+            0, 0, Self.root_alignment
+        )
+        comptime single_hdr = (
+            _comptime_prepared_storage_bytes(
+                1, Self.root_alignment, Self.root_alignment
+            )
+            - Self.root_alignment
+        )
+        comptime usable = Self.memory - root_hdr
+        comptime sq_bytes = (
+            _pct_slice_bytes(usable, Self.sql_pct, Self.root_alignment)
+            - single_hdr
+        )
+        comptime demand = comptime_query_sql_demand[cap]()
+        comptime assert (
+            Self.root_alignment >= demand.required_align
+        ), "ServerLimits: root_alignment below exact SQL required alignment"
+        comptime assert sq_bytes >= demand.min_total_bytes, (
+            "ServerLimits: sql_pct slice is below exact SQL Rust demand for"
+            " consumer capacities"
+        )
+
+    @staticmethod
+    def assert_comptime_identity_demand[cap: IdentityCapacity]():
+        """Prove at `mojo build` `comptime` that `Self.identity_pct` meets exact Identity demand."""
+        comptime assert (
+            Self.memory > 0
+        ), "assert_comptime_identity_demand requires compile-time memory > 0"
+        comptime assert ext_needs_identity_seg(
+            Self.Cfg.ExtensionsMask
+        ), "assert_comptime_identity_demand requires MER_EXT_IDENTITY"
+        comptime root_hdr = _comptime_prepared_storage_bytes(
+            0, 0, Self.root_alignment
+        )
+        comptime single_hdr = (
+            _comptime_prepared_storage_bytes(
+                1, Self.root_alignment, Self.root_alignment
+            )
+            - Self.root_alignment
+        )
+        comptime usable = Self.memory - root_hdr
+        comptime id_bytes = (
+            _pct_slice_bytes(usable, Self.identity_pct, Self.root_alignment)
+            - single_hdr
+        )
+        comptime demand = comptime_query_identity_demand[cap]()
+        comptime assert (
+            Self.root_alignment >= demand.required_align
+        ), "ServerLimits: root_alignment below exact Identity required alignment"
+        comptime assert id_bytes >= demand.min_total_bytes, (
+            "ServerLimits: identity_pct slice is below exact Identity Rust"
+            " demand for consumer capacities"
+        )
 
     # -----------------------------------------------------------------------
     # Strict Zero-Clamp Runtime Plan Resolution (`resolve_plan`)
@@ -1814,7 +2117,10 @@ struct ServerLimits[
             _max_int(base_cleanup_layout.size(), driver_slot_bytes),
             Self.root_alignment,
         )
-        var control_slots_min = cfg_structural_control_slots[Self.Cfg]()
+        # Structural host slots + 1 `MerRequestState` slot per concurrent request.
+        var control_slots_min = (
+            cfg_structural_control_slots[Self.Cfg]() + self.max_concurrency
+        )
         var control_slot_bytes = _align_up(
             ctrl_layout.size(), Self.root_alignment
         )
@@ -2609,3 +2915,96 @@ def server_limits[
         cache=cache^,
         ws=ws^,
     )
+
+
+def comptime_assert_exact_asgi_demand[
+    tokio_cfg: AsgiTokioConfig,
+    host_caps: AsgiHostCapacities,
+    segment_bytes: Int,
+    root_alignment: Int = CACHE_LINE_ALIGNMENT,
+]():
+    """Verify at `mojo build` `comptime` that `segment_bytes` & `root_alignment` satisfy exact
+    Rust ASGI demand for `(tokio_cfg, host_caps)` (Negative Proof #75).
+    """
+    comptime demand = comptime_query_asgi_demand[tokio_cfg, host_caps]()
+    comptime assert (
+        root_alignment >= demand.required_align
+    ), "ServerLimits: root_alignment is below exact Rust ASGI required alignment"
+    comptime assert (
+        segment_bytes >= demand.min_total_bytes
+    ), "ServerLimits: server_pct slice is below exact Rust ASGI demand for consumer capacities"
+
+
+def comptime_assert_exact_sql_demand[
+    cap: SqlCapacities,
+    segment_bytes: Int,
+    root_alignment: Int = CACHE_LINE_ALIGNMENT,
+]():
+    """Verify at `mojo build` `comptime` that `segment_bytes` satisfies exact Rust SQL demand."""
+    comptime demand = comptime_query_sql_demand[cap]()
+    comptime assert (
+        root_alignment >= demand.required_align
+    ), "ServerLimits: root_alignment is below exact Rust SQL required alignment"
+    comptime assert (
+        segment_bytes >= demand.min_total_bytes
+    ), "ServerLimits: sql_pct slice is below exact Rust SQL demand for consumer capacities"
+
+
+def comptime_assert_exact_identity_demand[
+    cap: IdentityCapacity,
+    segment_bytes: Int,
+    root_alignment: Int = CACHE_LINE_ALIGNMENT,
+]():
+    """Verify at `mojo build` `comptime` that `segment_bytes` satisfies exact Rust Identity demand."""
+    comptime demand = comptime_query_identity_demand[cap]()
+    comptime assert (
+        root_alignment >= demand.required_align
+    ), "ServerLimits: root_alignment is below exact Rust Identity required alignment"
+    comptime assert (
+        segment_bytes >= demand.min_total_bytes
+    ), "ServerLimits: identity_pct slice is below exact Rust Identity demand for consumer capacities"
+
+
+def comptime_assert_exact_tracing_demand[
+    cap: TracingCapacity,
+    segment_bytes: Int,
+    root_alignment: Int = CACHE_LINE_ALIGNMENT,
+]():
+    """Verify at `mojo build` `comptime` that `segment_bytes` satisfies exact Rust Tracing demand."""
+    comptime demand = comptime_query_tracing_demand[cap]()
+    comptime assert (
+        root_alignment >= demand.required_alignment
+    ), "ServerLimits: root_alignment is below exact Rust Tracing required alignment"
+    comptime assert (
+        segment_bytes >= demand.min_total_bytes
+    ), "ServerLimits: tracing_pct slice is below exact Rust Tracing demand for consumer capacities"
+
+
+def comptime_assert_exact_otel_demand[
+    cap: OtelCapacity,
+    segment_bytes: Int,
+    root_alignment: Int = CACHE_LINE_ALIGNMENT,
+]():
+    """Verify at `mojo build` `comptime` that `segment_bytes` satisfies exact Rust OTel demand."""
+    comptime demand = comptime_query_otel_demand[cap]()
+    comptime assert (
+        root_alignment >= demand.required_alignment
+    ), "ServerLimits: root_alignment is below exact Rust OTel required alignment"
+    comptime assert (
+        segment_bytes >= demand.min_total_bytes
+    ), "ServerLimits: otel_pct slice is below exact Rust OTel demand for consumer capacities"
+
+
+def comptime_assert_exact_web_demand[
+    cap: WebCapacities,
+    segment_bytes: Int,
+    root_alignment: Int = CACHE_LINE_ALIGNMENT,
+]():
+    """Verify at `mojo build` `comptime` that `segment_bytes` satisfies exact Rust Web demand."""
+    comptime demand = comptime_query_web_demand[cap]()
+    comptime assert (
+        root_alignment >= demand.required_alignment
+    ), "ServerLimits: root_alignment is below exact Rust Web required alignment"
+    comptime assert (
+        segment_bytes >= demand.min_total_bytes
+    ), "ServerLimits: web_pct slice is below exact Rust Web demand for consumer capacities"

@@ -342,7 +342,7 @@ struct _Entry[
     var spec: RpcOperationSpec
     var owner: SharedErasedLease
     var invoke: def(
-        Pointer[UInt8, MutUntrackedOrigin],
+        Pointer[UInt8, MutUnsafeUntrackedOrigin],
         EffectConstruction[RpcStreamProtocolError[Self.E, Self.B], Self.R],
         var SharedSlot[Self.S],
         var EncodingBytes,
@@ -369,7 +369,7 @@ def _invoke[
     R: HasMemory & Deinitable,
     S: RpcStreamSession,
 ](
-    pointer: Pointer[UInt8, MutUntrackedOrigin],
+    pointer: Pointer[UInt8, MutUnsafeUntrackedOrigin],
     construction: EffectConstruction[RpcStreamProtocolError[E, B], R],
     var session: SharedSlot[S],
     var first: EncodingBytes,

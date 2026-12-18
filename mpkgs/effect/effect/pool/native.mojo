@@ -504,7 +504,7 @@ struct _QueuedState[
     comptime Raw = RawEffectFiberOperation[
         Self.A, Self.E, Self.R, Self.S.task_width
     ]
-    comptime Task = RaisingTask[NoneType, MutUntrackedOrigin._mlir_origin]
+    comptime Task = RaisingTask[NoneType, MutUnsafeUntrackedOrigin._mlir_origin]
     var services: SharedSlot[Self.S]
     var recipe: Optional[Effect[Self.A, Self.E, Self.R]]
     var worker: Optional[Self.Raw.Worker]
@@ -563,7 +563,7 @@ struct _QueuedState[
         self.completion = None
 
     def prepare_driver(mut self):
-        var pointer = Pointer[Self, MutUntrackedOrigin](
+        var pointer = Pointer[Self, MutUnsafeUntrackedOrigin](
             unsafe_from_address=Int(Pointer(to=self))
         )
         self.task^.deinit_assert_empty()
@@ -719,7 +719,7 @@ __async def _drive_queued_child[
     R: HasMemory & Deinitable,
     make: def(S) thin raises MemoryError -> R,
 ](
-    pointer: Pointer[_QueuedState[A, E, S, R, make], MutUntrackedOrigin]
+    pointer: Pointer[_QueuedState[A, E, S, R, make], MutUnsafeUntrackedOrigin]
 ) raises -> NoneType:
     while not pointer[].step():
         _suspend_async(_schedule_resume)

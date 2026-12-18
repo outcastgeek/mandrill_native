@@ -18,7 +18,9 @@ from .outcome import (
 from .iteration import iterate
 from .outcome import (
     DefectKind,
+    DefectKindTag,
     LibraryDefect,
+    LibraryDefectCode,
     Utf8Diagnostic,
     PanicMessageOverflow,
     PreparedPanicConfig,

@@ -294,6 +294,23 @@ impl<D: ProviderWorkingSet> PreparedOwnedProviders<D> {
         self.0.value().providers.try_clone()
     }
 
+    /// Exact work/cleanup frame layout required by [`Self::close`]'s pinned exit future.
+    #[must_use]
+    pub fn close_work_frame_layout() -> Layout {
+        let probe = |_: Arc<()>, _: effect::NativeContext| {
+            let lifecycle: Result<SharedFrameValue<Lifecycle<D>>, MemoryError> =
+                Err(MemoryError::Closed);
+            drive_close_lifecycle(lifecycle)
+        };
+        let (pending, completion) =
+            Effect::<(), PreparedProviderLifecycleError, ()>::stored_exit_future_with_context_layouts(
+                &probe,
+            );
+        let align = pending.align().max(completion.align());
+        let size = pending.size().max(completion.size());
+        Layout::from_size_align(size, align).unwrap_or(pending)
+    }
+
     /// Close once, finish already admitted work, and join the same outcome,
     /// framing the close Effect in `storage`.
     /// SDK flush/shutdown work uses the independent preadmitted worker.
@@ -319,17 +336,20 @@ impl<D: ProviderWorkingSet> PreparedOwnedProviders<D> {
             program: effect_future! {
                 exit_with_context;
                 storage: storage,
-                body: move |_: Arc<R>, _| {
-                    let lifecycle = lifecycle.try_clone();
-                    async move {
-                        match lifecycle {
-                            Ok(lifecycle) => lifecycle.value().close().await,
-                            Err(error) => Exit::Fail(PreparedProviderLifecycleError::Observe(error)),
-                        }
-                    }
-                },
+                body: move |_: Arc<R>, _| drive_close_lifecycle(lifecycle.try_clone()),
             },
         }
+    }
+}
+
+/// Shared pinned close future used by both [`PreparedOwnedProviders::close`] and
+/// [`PreparedOwnedProviders::close_work_frame_layout`] so frame demand is compiler-exact.
+async fn drive_close_lifecycle<D: ProviderWorkingSet>(
+    lifecycle: Result<SharedFrameValue<Lifecycle<D>>, MemoryError>,
+) -> Exit<(), PreparedProviderLifecycleError> {
+    match lifecycle {
+        Ok(lifecycle) => lifecycle.value().close().await,
+        Err(error) => Exit::Fail(PreparedProviderLifecycleError::Observe(error)),
     }
 }
 

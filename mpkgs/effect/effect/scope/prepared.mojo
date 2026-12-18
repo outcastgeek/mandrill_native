@@ -181,10 +181,10 @@ struct PreparedScopePool[E: Movable & Deinitable](
             Self.E
         ]:
             var batch = batch_pool.try_checkout()
-            var pointer = Pointer[UInt8, MutUntrackedOrigin](
+            var pointer = Pointer[UInt8, MutUnsafeUntrackedOrigin](
                 unsafe_from_address=batch.value().address()
             )
-            var borrowed = BorrowedMemory[MutUntrackedOrigin](
+            var borrowed = BorrowedMemory[MutUnsafeUntrackedOrigin](
                 pointer,
                 len(batch.value()),
                 limits.finalizers,

@@ -4,6 +4,99 @@ from effect import Defect, LibraryDefect, MemoryError, Refusal
 from effect.core.capture import UnsafeAuditedCapture
 
 
+enum TracingErrorKind(
+    Equatable,
+    TrivialRegisterPassable,
+    UnsafeAuditedCapture,
+    Writable,
+):
+    """Typed Mojo 1.3 error category for `mpkgs/effect_tracing`."""
+
+    case invalid
+    case memory_no_slot
+    case memory_too_large
+    case memory_budget
+    case memory_closed
+    case memory_busy
+    case config
+    case defect
+
+    @staticmethod
+    @inline(.always)
+    def audit_capture():
+        pass
+
+    def to_status(self) -> Int32:
+        """Map to the authoritative C-ABI `EffectTracingStatus` / `BridgeStatus` wire code."""
+        match self:
+            case .invalid:
+                return TracingError.Invalid
+            case .memory_no_slot:
+                return TracingError.MemoryNoSlot
+            case .memory_too_large:
+                return TracingError.MemoryTooLarge
+            case .memory_budget:
+                return TracingError.MemoryBudget
+            case .memory_closed:
+                return TracingError.MemoryClosed
+            case .memory_busy:
+                return TracingError.MemoryBusy
+            case .config:
+                return TracingError.Config
+            case .defect:
+                return TracingError.DefectCode
+
+    @staticmethod
+    def from_status(status: Int32) -> Self:
+        """Decode a C-ABI `EffectTracingStatus` wire code into `TracingErrorKind`."""
+        match status:
+            case TracingError.Invalid:
+                return .invalid
+            case TracingError.MemoryNoSlot:
+                return .memory_no_slot
+            case TracingError.MemoryTooLarge:
+                return .memory_too_large
+            case TracingError.MemoryBudget:
+                return .memory_budget
+            case TracingError.MemoryClosed:
+                return .memory_closed
+            case TracingError.MemoryBusy:
+                return .memory_busy
+            case TracingError.Config:
+                return .config
+            case _:
+                return .defect
+
+    def is_memory(self) -> Bool:
+        match self:
+            case .memory_no_slot | .memory_too_large | .memory_budget | .memory_closed | .memory_busy:
+                return True
+            case .invalid | .config | .defect:
+                return False
+
+    def __eq__(self, other: Self) -> Bool:
+        return self.to_status() == other.to_status()
+
+    def write_to(self, mut writer: Some[Writer]):
+        match self:
+            case .invalid:
+                writer.write("TracingErrorKind.invalid")
+            case .memory_no_slot:
+                writer.write("TracingErrorKind.memory_no_slot")
+            case .memory_too_large:
+                writer.write("TracingErrorKind.memory_too_large")
+            case .memory_budget:
+                writer.write("TracingErrorKind.memory_budget")
+            case .memory_closed:
+                writer.write("TracingErrorKind.memory_closed")
+            case .memory_busy:
+                writer.write("TracingErrorKind.memory_busy")
+            case .config:
+                writer.write("TracingErrorKind.config")
+            case .defect:
+                writer.write("TracingErrorKind.defect")
+
+
 @fieldwise_init
 struct TracingError(
     Copyable,
@@ -41,6 +134,13 @@ struct TracingError(
     @staticmethod
     def from_status(status: Int32) -> Self:
         return Self(status, 0, 0, 0)
+
+    @staticmethod
+    def from_kind(kind: TracingErrorKind) -> Self:
+        return Self(kind.to_status(), 0, 0, 0)
+
+    def kind(self) -> TracingErrorKind:
+        return TracingErrorKind.from_status(self.code)
 
     @staticmethod
     def from_memory(error: MemoryError) -> Self:
@@ -86,28 +186,30 @@ struct TracingError(
         return Self(Self.DefectCode, 0, 0, 0)
 
     def is_memory(self) -> Bool:
-        return self.code >= Self.MemoryNoSlot and self.code <= Self.MemoryBusy
+        return self.kind().is_memory()
 
     def is_invalid(self) -> Bool:
-        return self.code == Self.Invalid
+        return self.kind() == TracingErrorKind.invalid
 
     def is_config(self) -> Bool:
-        return self.code == Self.Config
+        return self.kind() == TracingErrorKind.config
 
     def to_defect(self) -> Defect:
-        if self.is_memory():
-            return Defect.library(LibraryDefect.ProviderCapacityFull)
-        if self.code == Self.Invalid:
-            return Defect(
-                Self._DEFECT_INVALID, "effect_tracing invalid argument or UTF-8"
-            )
-        if self.code == Self.Config:
-            return Defect(
-                Self._DEFECT_CONFIG, "effect_tracing invalid configuration"
-            )
-        return Defect(
-            Self._DEFECT_NATIVE, "effect_tracing native bridge defect"
-        )
+        match self.kind():
+            case .memory_no_slot | .memory_too_large | .memory_budget | .memory_closed | .memory_busy:
+                return Defect.library(LibraryDefect.ProviderCapacityFull)
+            case .invalid:
+                return Defect(
+                    Self._DEFECT_INVALID, "effect_tracing invalid argument or UTF-8"
+                )
+            case .config:
+                return Defect(
+                    Self._DEFECT_CONFIG, "effect_tracing invalid configuration"
+                )
+            case .defect:
+                return Defect(
+                    Self._DEFECT_NATIVE, "effect_tracing native bridge defect"
+                )
 
     def __eq__(self, other: Self) -> Bool:
         return (
@@ -118,19 +220,20 @@ struct TracingError(
         )
 
     def write_to(self, mut writer: Some[Writer]):
-        if self.code == Self.Invalid:
-            writer.write("TracingError.Invalid")
-        elif self.code == Self.MemoryNoSlot:
-            writer.write("TracingError.MemoryNoSlot")
-        elif self.code == Self.MemoryTooLarge:
-            writer.write("TracingError.MemoryTooLarge")
-        elif self.code == Self.MemoryBudget:
-            writer.write("TracingError.MemoryBudget")
-        elif self.code == Self.MemoryClosed:
-            writer.write("TracingError.MemoryClosed")
-        elif self.code == Self.MemoryBusy:
-            writer.write("TracingError.MemoryBusy")
-        elif self.code == Self.Config:
-            writer.write("TracingError.Config")
-        else:
-            writer.write("TracingError.Defect")
+        match self.kind():
+            case .invalid:
+                writer.write("TracingError.Invalid")
+            case .memory_no_slot:
+                writer.write("TracingError.MemoryNoSlot")
+            case .memory_too_large:
+                writer.write("TracingError.MemoryTooLarge")
+            case .memory_budget:
+                writer.write("TracingError.MemoryBudget")
+            case .memory_closed:
+                writer.write("TracingError.MemoryClosed")
+            case .memory_busy:
+                writer.write("TracingError.MemoryBusy")
+            case .config:
+                writer.write("TracingError.Config")
+            case .defect:
+                writer.write("TracingError.Defect")

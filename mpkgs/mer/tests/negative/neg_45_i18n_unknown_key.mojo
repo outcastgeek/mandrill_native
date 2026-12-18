@@ -1,3 +1,4 @@
+# expected-error: I18nError: translation references an unregistered message key
 """Negative proof #45: `tr.t["home_tltle"]()` referencing an unknown schema key MUST fail compile-time check."""
 
 from mer import I18nSchema, MerLocalizer, make_translator

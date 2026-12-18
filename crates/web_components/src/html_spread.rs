@@ -124,7 +124,7 @@ where
     /// Appends this non-empty attribute spread directly to Maud's output buffer.
     fn render_to(&self, output: &mut String) {
         render_non_empty_attributes(self.state.take(), output, |value: V, buf| {
-            value.as_ref().render_to(buf)
+            value.as_ref().render_to(buf);
         });
     }
 }

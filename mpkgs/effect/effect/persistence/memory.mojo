@@ -59,7 +59,7 @@ struct _State[capacity: Int](Movable, UnsafeAuditedCapture):
 
 
 struct _Gate[capacity: Int, origin: ImmOrigin](Movable):
-    var state: Pointer[_State[Self.capacity], MutUntrackedOrigin]
+    var state: Pointer[_State[Self.capacity], MutUnsafeUntrackedOrigin]
     var owner: ImmPointer[SharedSlot[_State[Self.capacity]], Self.origin]
     var token: Int
 

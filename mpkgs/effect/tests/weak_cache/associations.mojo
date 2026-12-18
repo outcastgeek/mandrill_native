@@ -94,7 +94,7 @@ struct ClaimOwner(Movable):
 
 
 def release(
-    owner: Pointer[ClaimOwner, MutUntrackedOrigin], generation: UInt128
+    owner: Pointer[ClaimOwner, MutUnsafeUntrackedOrigin], generation: UInt128
 ):
     with BlockingScopedLock(owner[].gate):
         owner[].entries.release_claim(generation)

@@ -309,6 +309,16 @@ impl PermissionGrant {
     pub const fn operation(&self) -> &PermissionOperation {
         &self.operation
     }
+    /// Inspect the exact policy-decision revision bound when this grant was minted.
+    #[must_use]
+    pub const fn revision(&self) -> uuid::Uuid {
+        self.revision
+    }
+    /// Inspect the exact UTC expiry bound of this permission grant.
+    #[must_use]
+    pub const fn expires_at(&self) -> OffsetDateTime {
+        self.expires
+    }
 }
 /// Query scope retaining its approved permission, revalidated for each emitted view.
 pub struct ScopeGrant {
@@ -929,6 +939,44 @@ impl<B: NativeBackend> IdentityAuthority<B> {
             operation: decision.operation,
         })
     }
+    /// Invoke the selected application decision after revalidating a fresh `RecentSelfGrant`
+    /// before privately minting exact permission authority bounded by recent-grant expiry.
+    ///
+    /// # Errors
+    ///
+    /// Rejects expired/stale recent proof and denied or expired decisions; propagates backend errors.
+    pub async fn permission_recent<F, Fut>(
+        &self,
+        recent: &RecentSelfGrant,
+        action: Arc<str>,
+        resource: Arc<str>,
+        decide: F,
+    ) -> Result<PermissionGrant, IdentityError>
+    where
+        F: FnOnce(UserId, Arc<str>, Arc<str>) -> Fut,
+        Fut: Future<Output = Result<PermissionDecision, IdentityError>>,
+    {
+        self.revalidate_recent(recent).await?;
+        let actor = recent.actor();
+        let decision = decide(actor.user_id(), action.clone(), resource.clone()).await?;
+        let now = self.clock.now();
+        if !decision.allowed || decision.expires_at <= now {
+            return Err(IdentityError::Unauthorized);
+        }
+        let expires = decision
+            .expires_at
+            .min(recent.expires)
+            .min(actor.0.expires);
+        Ok(PermissionGrant {
+            actor: actor.clone(),
+            action,
+            resource,
+            revision: decision.revision,
+            expires,
+            target: decision.target,
+            operation: decision.operation,
+        })
+    }
     /// Revalidate actor/action/resource/current decision revision at the actual protected action.
     ///
     /// # Errors
@@ -1166,4 +1214,290 @@ impl EnrollmentGrant {
     pub(crate) const fn recent(&self) -> &RecentSelfGrant {
         &self.recent
     }
+}
+
+/// Update a SHA-256 digest with a length-prefixed UTF-8 string so adjacent fields cannot collide.
+fn hash_len_prefixed_str(hasher: &mut sha2::Sha256, value: &str) {
+    use sha2::Digest;
+    let len = u64::try_from(value.len()).unwrap_or(u64::MAX);
+    hasher.update(len.to_le_bytes());
+    hasher.update(value.as_bytes());
+}
+
+/// Hash user identity stamps, lockout state, sorted roles, and sorted claims into a revision UUID.
+fn compute_authority_revision(
+    user: &IdentityUser,
+    role_names: &[String],
+    sorted_user_claims: &[(String, String)],
+    sorted_role_claims: &[(String, String, String)],
+) -> uuid::Uuid {
+    use sha2::{Digest, Sha256};
+
+    let mut hasher = Sha256::new();
+    hasher.update(b"effect_server_identity::authority_revision::v1");
+    hasher.update(user.id().as_uuid().as_bytes());
+    hash_len_prefixed_str(&mut hasher, user.security_stamp().as_str());
+    hash_len_prefixed_str(&mut hasher, user.concurrency_stamp().as_str());
+    hasher.update([u8::from(user.lockout_enabled())]);
+    match user.lockout_end() {
+        Some(end) => {
+            hasher.update([1_u8]);
+            hasher.update(end.unix_timestamp_nanos().to_le_bytes());
+        }
+        None => hasher.update([0_u8]),
+    }
+    hasher.update(
+        u64::try_from(role_names.len())
+            .unwrap_or(u64::MAX)
+            .to_le_bytes(),
+    );
+    for role_name in role_names {
+        hash_len_prefixed_str(&mut hasher, role_name);
+    }
+    hasher.update(
+        u64::try_from(sorted_user_claims.len())
+            .unwrap_or(u64::MAX)
+            .to_le_bytes(),
+    );
+    for (claim_type, claim_value) in sorted_user_claims {
+        hash_len_prefixed_str(&mut hasher, claim_type);
+        hash_len_prefixed_str(&mut hasher, claim_value);
+    }
+    hasher.update(
+        u64::try_from(sorted_role_claims.len())
+            .unwrap_or(u64::MAX)
+            .to_le_bytes(),
+    );
+    for (role_name, claim_type, claim_value) in sorted_role_claims {
+        hash_len_prefixed_str(&mut hasher, role_name);
+        hash_len_prefixed_str(&mut hasher, claim_type);
+        hash_len_prefixed_str(&mut hasher, claim_value);
+    }
+    let digest = hasher.finalize();
+    let mut revision_bytes = [0_u8; 16];
+    if let Some(prefix) = digest.as_slice().get(..16) {
+        revision_bytes.copy_from_slice(prefix);
+    }
+    uuid::Uuid::from_bytes(revision_bytes)
+}
+
+/// Build a full `ClaimsPrincipal` (including persisted `effect_identity_role_claims`) and compute
+/// a deterministic SHA-256 authority `revision: Uuid` for `user`.
+///
+/// The revision digest hashes the user's stable ID, `security_stamp`, `concurrency_stamp`, lockout
+/// state, sorted normalized role memberships, sorted direct user claims, and sorted role-attached
+/// claims. Any concurrent revocation or mutation of roles, role claims, user claims, or security
+/// stamps deterministically changes `revision`, enabling TOCTOU detection in
+/// `IdentityAuthority::revalidate_permission`.
+///
+/// # Errors
+///
+/// Propagates storage or principal-construction failures from `backend` without masking outages as
+/// empty claims.
+pub async fn build_principal_with_role_claims_and_revision<B>(
+    backend: &B,
+    user: &IdentityUser,
+    claims_options: &identity_rs::identity::principal::ClaimsIdentityOptions,
+) -> Result<(identity_rs::identity::principal::ClaimsPrincipal, uuid::Uuid), IdentityError>
+where
+    B: NativeBackend
+        + identity_rs::identity::store::UserClaimStore
+        + identity_rs::identity::store::UserRoleStore
+        + identity_rs::identity::store::RoleStore
+        + identity_rs::identity::store::RoleClaimStore
+        + Send
+        + Sync,
+{
+    use identity_rs::identity::{
+        error::DefaultIdentityErrorDescriber,
+        models::{ClaimType, ClaimValue, IdentityClaim},
+        principal::{
+            APPLICATION_AUTHENTICATION_TYPE, ClaimsIdentity, ClaimsPrincipal,
+            RoleClaimsPrincipalSource,
+        },
+    };
+
+    let make_claim = |claim_type: &str, value: String| -> Result<IdentityClaim, IdentityError> {
+        let default_err = || {
+            IdentityError::Native(identity_rs::identity::IdentityResult::failed(vec![
+                DefaultIdentityErrorDescriber::default_error(),
+            ]))
+        };
+        Ok(IdentityClaim::new(
+            ClaimType::parse(claim_type).map_err(|_| default_err())?,
+            ClaimValue::parse(value).map_err(|_| default_err())?,
+        ))
+    };
+
+    let user_claims = backend
+        .get_user_claims(&user.id())
+        .await
+        .map_err(IdentityError::Store)?;
+    let user_roles = backend
+        .get_user_roles(&user.id())
+        .await
+        .map_err(IdentityError::Store)?;
+
+    let mut role_names: Vec<String> = user_roles.into_iter().map(|r| r.to_string()).collect();
+    role_names.sort();
+
+    let role_source = crate::components::BackendRoleClaimsSource::new(backend);
+    let mut identity = ClaimsIdentity::new(
+        APPLICATION_AUTHENTICATION_TYPE,
+        claims_options.user_name_claim_type.clone(),
+        claims_options.role_claim_type.clone(),
+    );
+    identity.add_claim(make_claim(
+        &claims_options.user_id_claim_type,
+        user.id().to_string(),
+    )?);
+    if let Some(name) = user.user_name() {
+        identity.add_claim(make_claim(
+            &claims_options.user_name_claim_type,
+            name.to_string(),
+        )?);
+    }
+    if let Some(email) = user.email() {
+        identity.add_claim(make_claim(
+            &claims_options.email_claim_type,
+            email.to_string(),
+        )?);
+    }
+    identity.add_claim(make_claim(
+        &claims_options.security_stamp_claim_type,
+        user.security_stamp().as_str().to_owned(),
+    )?);
+
+    let mut sorted_user_claims: Vec<(String, String)> = user_claims
+        .iter()
+        .map(|claim| {
+            (
+                claim.claim_type().as_str().to_owned(),
+                claim.claim_value().as_str().to_owned(),
+            )
+        })
+        .collect();
+    sorted_user_claims.sort();
+    identity.add_claims(user_claims);
+
+    let mut sorted_role_claims: Vec<(String, String, String)> = Vec::new();
+    for role_name in &role_names {
+        identity.add_claim(make_claim(&claims_options.role_claim_type, role_name.clone())?);
+        let role_claims = role_source
+            .get_claims_for_role_name(role_name)
+            .await
+            .map_err(IdentityError::Native)?;
+        for claim in &role_claims {
+            sorted_role_claims.push((
+                role_name.clone(),
+                claim.claim_type().as_str().to_owned(),
+                claim.claim_value().as_str().to_owned(),
+            ));
+        }
+        identity.add_claims(role_claims);
+    }
+    sorted_role_claims.sort();
+
+    let revision =
+        compute_authority_revision(user, &role_names, &sorted_user_claims, &sorted_role_claims);
+
+    Ok((ClaimsPrincipal::new(identity), revision))
+}
+
+/// Evaluate a live DB-backed `RoleClaimAuthorizationPolicy` for `actor_id`.
+///
+/// Loads user claims, role memberships, and all `effect_identity_role_claims` and returns a
+/// `PermissionDecision` carrying the deterministic SHA-256 authority `revision`.
+///
+/// Missing accounts fail closed (`allowed = false`, `revision = Uuid::nil()`).
+///
+/// # Errors
+///
+/// Propagates storage or principal-construction failures from `backend`.
+pub async fn evaluate_actor_decision<B>(
+    backend: &B,
+    actor_id: UserId,
+    policy: &identity_rs::identity::axum::RoleClaimAuthorizationPolicy,
+    claims_options: &identity_rs::identity::principal::ClaimsIdentityOptions,
+    target: PermissionTarget,
+    operation: PermissionOperation,
+    expires_at: OffsetDateTime,
+) -> Result<PermissionDecision, IdentityError>
+where
+    B: NativeBackend
+        + identity_rs::identity::store::UserClaimStore
+        + identity_rs::identity::store::UserRoleStore
+        + identity_rs::identity::store::RoleStore
+        + identity_rs::identity::store::RoleClaimStore
+        + Send
+        + Sync,
+{
+    use identity_rs::identity::axum::{AuthorizationDecision, AuthorizationPolicy};
+
+    let Some(user) = backend
+        .find_user_by_id(&actor_id)
+        .await
+        .map_err(IdentityError::Store)?
+    else {
+        return Ok(PermissionDecision {
+            allowed: false,
+            revision: uuid::Uuid::nil(),
+            expires_at,
+            target,
+            operation,
+        });
+    };
+    let (principal, revision) =
+        build_principal_with_role_claims_and_revision(backend, &user, claims_options).await?;
+    let allowed = matches!(
+        policy.authorize(Some(&principal)).await,
+        AuthorizationDecision::Allowed
+    );
+    Ok(PermissionDecision {
+        allowed,
+        revision,
+        expires_at,
+        target,
+        operation,
+    })
+}
+
+/// Evaluate a live DB-backed `RoleClaimAuthorizationPolicy` for `actor_id` (loading user claims,
+/// role memberships, and all `effect_identity_role_claims`), returning `true` only when allowed.
+///
+/// Missing accounts fail closed (`Ok(false)`).
+///
+/// # Errors
+///
+/// Propagates storage or principal-construction failures from `backend`.
+pub async fn evaluate_actor_policy<B>(
+    backend: &B,
+    actor_id: UserId,
+    policy: &identity_rs::identity::axum::RoleClaimAuthorizationPolicy,
+    claims_options: &identity_rs::identity::principal::ClaimsIdentityOptions,
+) -> Result<bool, IdentityError>
+where
+    B: NativeBackend
+        + identity_rs::identity::store::UserClaimStore
+        + identity_rs::identity::store::UserRoleStore
+        + identity_rs::identity::store::RoleStore
+        + identity_rs::identity::store::RoleClaimStore
+        + Send
+        + Sync,
+{
+    use identity_rs::identity::axum::{AuthorizationDecision, AuthorizationPolicy};
+
+    let Some(user) = backend
+        .find_user_by_id(&actor_id)
+        .await
+        .map_err(IdentityError::Store)?
+    else {
+        return Ok(false);
+    };
+    let (principal, _revision) =
+        build_principal_with_role_claims_and_revision(backend, &user, claims_options).await?;
+    Ok(matches!(
+        policy.authorize(Some(&principal)).await,
+        AuthorizationDecision::Allowed
+    ))
 }

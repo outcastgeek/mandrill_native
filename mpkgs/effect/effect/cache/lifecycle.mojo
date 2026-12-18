@@ -68,12 +68,12 @@ struct InvalidationCallbacks[
 
     var owner: SharedErasedLease
     var select: def(
-        Pointer[UInt8, MutUntrackedOrigin],
+        Pointer[UInt8, MutUnsafeUntrackedOrigin],
         Self.K,
         var Optional[SharedValue[Self.A]],
         Bool,
     ) thin -> Bool
-    var commit: def(Pointer[UInt8, MutUntrackedOrigin]) thin -> None
+    var commit: def(Pointer[UInt8, MutUnsafeUntrackedOrigin]) thin -> None
 
     @staticmethod
     @inline(.always)
@@ -116,7 +116,7 @@ struct InvalidationCallbacks[
             C, Self.K, var Optional[SharedValue[Self.A]], Bool
         ) thin -> Bool,
     ](
-        pointer: Pointer[UInt8, MutUntrackedOrigin],
+        pointer: Pointer[UInt8, MutUnsafeUntrackedOrigin],
         key: Self.K,
         var value: Optional[SharedValue[Self.A]],
         pending: Bool,
@@ -126,7 +126,7 @@ struct InvalidationCallbacks[
     @staticmethod
     def _commit[
         C: Movable & Deinitable, committed: def(C) thin -> None
-    ](pointer: Pointer[UInt8, MutUntrackedOrigin]):
+    ](pointer: Pointer[UInt8, MutUnsafeUntrackedOrigin]):
         committed(pointer.unsafe_bitcast[C]()[])
 
     def try_clone(self) raises MemoryError -> Self:

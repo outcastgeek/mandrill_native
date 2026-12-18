@@ -168,10 +168,11 @@ fn prepared_statement(input: TokenStream, path: &TokenStream) -> syn::Result<Tok
                     "blob" => quote!(blob(&(#value))),
                     "integer" => quote!(integer(#value)),
                     "real" => quote!(real(#value)),
+                    "bindings" => quote!(bindings(#value)),
                     _ => {
                         return Err(syn::Error::new(
                             name.span(),
-                            "expected text, identifier, null, integer, real, text_param or blob",
+                            "expected text, identifier, null, integer, real, text_param, blob or bindings",
                         ));
                     }
                 };
@@ -402,19 +403,36 @@ fn prepared_batch(input: TokenStream, path: &TokenStream) -> syn::Result<TokenSt
                         "pool must precede batch statements",
                     ));
                 }
-                if name != "statement" {
-                    return Err(syn::Error::new(name.span(), "expected statement(...)"));
+                if name == "statement" {
+                    arity(&name, &values, 1)?;
+                    let [value] = values.as_slice() else {
+                        return Err(syn::Error::new(name.span(), "expected one statement"));
+                    };
+                    body.push(quote!(
+                        if #builder.len() == #builder.capacity() {
+                            return Err(#path::PreparedSqlStatementError::Memory(#path::__private::effect::memory::MemoryError::NoSlot));
+                        }
+                        #builder.try_push(#value).map_err(|_| #path::PreparedSqlStatementError::Memory(#path::__private::effect::memory::MemoryError::NoSlot))?;
+                    ));
+                } else if name == "statements" {
+                    arity(&name, &values, 1)?;
+                    let [value] = values.as_slice() else {
+                        return Err(syn::Error::new(name.span(), "expected one statement iterator"));
+                    };
+                    body.push(quote!(
+                        for __prepared_batch_stmt in #value {
+                            if #builder.len() == #builder.capacity() {
+                                return Err(#path::PreparedSqlStatementError::Memory(#path::__private::effect::memory::MemoryError::NoSlot));
+                            }
+                            #builder.try_push(__prepared_batch_stmt).map_err(|_| #path::PreparedSqlStatementError::Memory(#path::__private::effect::memory::MemoryError::NoSlot))?;
+                        }
+                    ));
+                } else {
+                    return Err(syn::Error::new(
+                        name.span(),
+                        "expected statement(...) or statements(...)",
+                    ));
                 }
-                arity(&name, &values, 1)?;
-                let [value] = values.as_slice() else {
-                    return Err(syn::Error::new(name.span(), "expected one statement"));
-                };
-                body.push(quote!(
-                    if #builder.len() == #builder.capacity() {
-                        return Err(#path::PreparedSqlStatementError::Memory(#path::__private::effect::memory::MemoryError::NoSlot));
-                    }
-                    #builder.try_push(#value).map_err(|_| #path::PreparedSqlStatementError::Memory(#path::__private::effect::memory::MemoryError::NoSlot))?;
-                ));
             }
         }
     }

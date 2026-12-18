@@ -45,7 +45,7 @@ struct Env(HasMemory):
 @fieldwise_init
 struct Capture(Movable):
     var value: Int
-    var drops: Pointer[Int, MutUntrackedOrigin]
+    var drops: Pointer[Int, MutUnsafeUntrackedOrigin]
 
     def __deinit__(deinit self):
         self.drops[] += 1
@@ -105,7 +105,7 @@ def main() raises:
     var storage = PreparedMemory(32, 512)
     var env = Env(PreparedMemory(32, 512), 0, 0)
     var drops = 0
-    var raw = Pointer[Int, MutUntrackedOrigin](
+    var raw = Pointer[Int, MutUnsafeUntrackedOrigin](
         unsafe_from_address=Int(Pointer(to=drops))
     )
     var captured_recipe = Effect[Int, Int, Env].unsafe_leaf[

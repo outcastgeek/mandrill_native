@@ -18,18 +18,19 @@ from effect_server_web import (
     WebError,
     WebRuntimeHandle,
 )
-from ..config import ActionEmpty, MER_EXT_PROMETHEUS, MerConfig
+from ..config import ActionEmpty, MER_EXT_PROMETHEUS
+from ..configurator import Configurator
 
 
 # ---------------------------------------------------------------------------
-# 1. Compile-Time `MerConfig` Include
+# 1. Compile-Time `Configurator` Include
 # ---------------------------------------------------------------------------
 
-comptime MerPrometheusInclude = MerConfig[ActionEmpty, MER_EXT_PROMETHEUS]
+comptime MerPrometheusInclude = Configurator[ActionEmpty, MER_EXT_PROMETHEUS]
 
 
 def mer_prometheus() -> MerPrometheusInclude:
-    """Return the opt-in `MerConfig` include enabling `MER_EXT_PROMETHEUS`."""
+    """Return the opt-in `Configurator` include enabling `MER_EXT_PROMETHEUS`."""
     return MerPrometheusInclude()
 
 
