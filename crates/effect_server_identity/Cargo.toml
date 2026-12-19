@@ -7,16 +7,15 @@ rust-version.workspace = true
 [features]
 default = []
 sqlx-turso = ["dep:effect-sql", "dep:sqlx"]
-maud = ["identity_rs/maud", "dep:maud"]
 
 [dependencies]
 effect = { path = "../effect" }
+effect-html = { path = "../effect_html", features = ["server"] }
 effect-macros = { path = "../effect_macros" }
 effect-server = { path = "../effect_server" }
 effect-sql = { path = "../effect_sql", optional = true }
 sqlx = { workspace = true, optional = true, features = ["migrate", "json", "uuid", "time"] }
 identity_rs = { workspace = true }
-maud = { workspace = true, optional = true }
 axum = { workspace = true }
 http = { workspace = true }
 tokio = { workspace = true, features = ["sync", "time"] }
@@ -28,6 +27,7 @@ time = { workspace = true, features = ["serde", "formatting", "parsing"] }
 
 [dev-dependencies]
 effect-tokio = { path = "../effect_tokio" }
+tower = { workspace = true, features = ["util"] }
 
 [[example]]
 name = "customer_account"

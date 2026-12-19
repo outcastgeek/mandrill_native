@@ -21,9 +21,9 @@
 //! name for callback types, so the consumer-supplied callbacks are
 //! declared as type aliases ([`ContentLinkShortcodeResolveFn`],
 //! [`ContentLinkLookupFn`], [`LocalizedContentLinkRowsFn`] and the row accessors).
-//! Every HTML-producing function returns [`maud::Markup`] rather than a `String`,
-//! because authored markup must cross the port's rendering boundary as trusted
-//! markup.
+//! Every HTML-producing function returns [`effect_html::SharedHtml`] rather than a
+//! `String`, because authored markup must cross the rendering boundary as typed
+//! `effect_html` nodes rather than raw strings.
 //!
 //! # Consumers, data and optionality
 //!
@@ -50,20 +50,20 @@
 //!
 //! # HTML
 //!
-//! Every authored HTML path is Maud: the callout, call-to-action and link markup,
-//! including their class lists, attributes and omission rules, are Maud templates
-//! whose interpolated values are escaped by Maud. Author-supplied HTML is not
-//! CMS-authored markup: after the sanitation policy has filtered its tokens, the
-//! surviving stream is written by `html5ever`'s HTML serializer, so even that
-//! processed-content string comes from the serializer rather than from tag, attribute
-//! or text assembly in this owner.
+//! Every authored HTML path uses `effect_html` (`html!` and `@ui-sdk/web` components):
+//! the callout, call-to-action and link markup are unstyled semantic elements with
+//! `data-cms-part` hooks whose interpolated values are escaped by `effect_html`.
+//! Author-supplied HTML is not CMS-authored markup: after the sanitation policy has
+//! filtered its tokens, the surviving stream is written by `html5ever`'s HTML serializer,
+//! so even that processed-content string comes from the serializer rather than from tag,
+//! attribute or text assembly in this owner.
 //!
 //! # Dependencies
 //!
-//! `effect` supplies the `Effect` kernel and the `effect` macro, `maud` the required
-//! HTML templating, `serde`/`serde_json` the JSON syntax the helpers consume and
-//! produce, `regex` the policy's value patterns, and `html5ever` the WHATWG tokenizer
-//! and processed-content serializer the sanitizer uses. The localization owner supplies the
+//! `effect` supplies the `Effect` kernel and the `effect` macro, `effect-html` the
+//! typed HTML DSL and `@ui-sdk/web` components, `serde`/`serde_json` the JSON syntax the
+//! helpers consume and produce, and `html5ever` the WHATWG tokenizer and
+//! processed-content serializer the sanitizer uses. The localization owner supplies the
 //! localized draft and row types it publishes. No database, SQL, schema, migration,
 //! pool, backend or credential handling exists anywhere in this owner.
 //!

@@ -15,7 +15,7 @@ use crate::{
     commands::InputBytes,
 };
 use effect::{AtomicRef, Effect, effect, effect_for_each, effect_map, effect_try_sync};
-use maud::html;
+use effect_html::{SharedHtml, html};
 use std::{collections::BTreeMap, sync::Arc};
 use uuid::Uuid;
 
@@ -273,15 +273,17 @@ impl DemoMediaLibrary {
         if missing.is_empty() {
             return content.trim().into();
         }
-        html! {
-            (maud::PreEscaped(content.trim()))
-            @if !content.trim().is_empty() { "\n" }
-            @for (index,shortcode) in missing.iter().enumerate() {
+        let trimmed = content.trim();
+        let existing = SharedHtml::from_trusted_owned(trimmed.to_owned());
+        let node = html! {
+            (existing)
+            @if !trimmed.is_empty() { "\n" }
+            @for (index, shortcode) in missing.iter().enumerate() {
                 @if index > 0 { "\n" }
                 p { (shortcode) }
             }
-        }
-        .into_string()
+        };
+        crate::html_render::render_html_to_string(&node).unwrap_or_else(|_| trimmed.to_owned())
     }
     /// Build requested inline shortcodes and retain those absent from the trimmed content.
     fn missing_shortcodes(&self, content: &str, keys: &[String]) -> Vec<String> {

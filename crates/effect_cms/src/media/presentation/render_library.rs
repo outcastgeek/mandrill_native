@@ -1,25 +1,43 @@
-use super::render::{MediaRenderContext, first, media_button_with_attributes};
+//! `effect_html` + `@ui-sdk/web` library item cards and pagination controls.
+
+use super::render::{MediaRenderContext, non_empty};
 use super::{
     MediaLibraryCardProps, MediaLibraryPaginationProps, media_preview_frame, media_type_badge,
 };
-use maud::{Markup, html};
-use web_components::components::shared;
-use web_components::components::unstyled::icons;
+use effect_html::ui_sdk::UiPagination;
+use effect_html::{SharedHtml, html};
 
 #[must_use]
 /// Renders a library asset's preview, kind badge, selection marker and metadata.
-pub fn media_library_card(c: MediaRenderContext<'_>, p: &MediaLibraryCardProps) -> Markup {
-    let badge = match p.kind.trim().to_ascii_lowercase().as_str() {
-        "video" => "bg-info-muted text-info-foreground border-info/30",
-        "document" => "bg-warning-muted text-warning-foreground border-warning/30",
-        _ => "bg-success-muted text-success-foreground border-success/30",
-    };
-    html! {div class="relative aspect-[4/3] overflow-hidden bg-muted pointer-events-none" {
-        (media_preview_frame(c.request,c.translate,p.preview_url.trim(),p.alt.trim(),p.kind.trim(),"h-full w-full rounded-none border-0 object-cover",&c.t("media.preview.alt_fallback")))
-        div class="absolute right-2 top-2" {(media_type_badge(c.request,c.translate,p.kind.trim(),badge))}
-        div class="media-ui-picker-selected absolute left-2 top-2 flex h-[1.15rem] w-[1.15rem] items-center justify-center rounded-full border-2 border-card bg-primary text-primary-foreground shadow-sm" {(icons::Check(&icons::IconProps {class:"w-2 h-2".into(),..Default::default()}))}
-    } div class="min-w-0 flex-1 space-y-1 px-2.5 py-2 pointer-events-none" {p class="truncate text-[0.72rem] font-medium leading-[1.05rem] text-foreground" {(p.title.trim())} p class="truncate text-[0.64rem] text-muted-foreground" {(p.meta.trim())}}}
+pub fn media_library_card(c: MediaRenderContext<'_>, p: &MediaLibraryCardProps) -> SharedHtml {
+    let preview = media_preview_frame(
+        c.request,
+        c.translate,
+        p.preview_url.trim(),
+        p.alt.trim(),
+        p.kind.trim(),
+        "",
+        &c.t("media.preview.alt_fallback"),
+    );
+    let badge = media_type_badge(c.request, c.translate, p.kind.trim(), "");
+    let title = p.title.trim().to_owned();
+    let meta = p.meta.trim().to_owned();
+    let state = if p.selected { "selected" } else { "idle" };
+    SharedHtml::from_node(html! {
+        div data-cms-part="media-library-item" data-state=(state) {
+            div data-cms-part="media-library-preview" {
+                (preview)
+                div data-cms-part="media-library-badge" { (badge) }
+                span data-cms-part="media-library-selected-indicator" aria-hidden="true" {}
+            }
+            div data-cms-part="media-library-meta" {
+                p data-cms-part="media-library-title" { (title) }
+                p data-cms-part="media-library-subtitle" { (meta) }
+            }
+        }
+    })
 }
+
 /// Renders page controls and result counts for a media library form.
 ///
 /// # Errors
@@ -28,22 +46,85 @@ pub fn media_library_card(c: MediaRenderContext<'_>, p: &MediaLibraryCardProps) 
 pub fn media_library_pagination(
     c: MediaRenderContext<'_>,
     p: &MediaLibraryPaginationProps,
-) -> Result<Markup, crate::media::MediaError> {
+) -> Result<SharedHtml, crate::media::MediaError> {
     media_library_pagination_with_form(c, p, &p.form_id.trim(), p.form_id.trim().is_empty())
 }
+
+struct PaginationBounds {
+    start: i128,
+    end: i128,
+    low: i64,
+    high: i64,
+    prev_page: i64,
+    next_page: i64,
+}
+
+struct PaginationFormTarget<'a> {
+    form_id: &'a dyn std::fmt::Display,
+    form_id_str: &'a str,
+    empty: bool,
+}
+
+struct PaginationEdge<'a> {
+    custom_label: &'a str,
+    fallback_key: &'static str,
+    part: &'static str,
+    target_page: i64,
+    total_pages: i64,
+    disabled: bool,
+}
+
 pub(super) fn media_library_pagination_with_form(
     c: MediaRenderContext<'_>,
     p: &MediaLibraryPaginationProps,
     form_id: &dyn std::fmt::Display,
     empty: bool,
-) -> Result<Markup, crate::media::MediaError> {
+) -> Result<SharedHtml, crate::media::MediaError> {
+    let Some(bounds) = compute_pagination_bounds(p)? else {
+        return Ok(SharedHtml::empty());
+    };
+    let showing_range = c.t_args(
+        "common.pagination.showing_range",
+        &[
+            bounds.start.to_string(),
+            bounds.end.to_string(),
+            p.total.to_string(),
+        ],
+    );
+    let page_label = c.t_args(
+        "common.pagination.page_label",
+        &[p.page.to_string(), p.pages.to_string()],
+    );
+    let form_id_str = form_id.to_string();
+    let target = PaginationFormTarget {
+        form_id,
+        form_id_str: &form_id_str,
+        empty,
+    };
+    let nav = pagination_nav(c, p, &bounds, &target);
+    let extra_class = p.class.trim().to_owned();
+    Ok(SharedHtml::from_node(html! {
+        @let class_opt = non_empty(&extra_class);
+        div data-cms-part="media-pagination" class=[class_opt] {
+            div data-cms-part="media-pagination-summary" {
+                p data-cms-part="media-pagination-range" { (showing_range) }
+                p data-cms-part="media-pagination-page" { (page_label) }
+            }
+            (nav)
+        }
+    }))
+}
+
+fn compute_pagination_bounds(
+    p: &MediaLibraryPaginationProps,
+) -> Result<Option<PaginationBounds>, crate::media::MediaError> {
     if p.total < 0 {
         return Err(crate::media::MediaError::InvalidPagination(
             "total count cannot be negative",
         ));
     }
     if p.total == 0 {
-        return Ok(Markup::default());
+        return Ok(None);
     }
     if p.page < 1 {
         return Err(crate::media::MediaError::InvalidPagination(
@@ -96,25 +177,174 @@ pub(super) fn media_library_pagination_with_form(
     } else {
         p.pages
     };
-    Ok(
-        html! {div class=(first(&[&p.class,"flex flex-wrap items-center justify-between gap-4"])) {
-            div class="space-y-0.5" {
-                p class="text-sm text-muted-foreground" {(c.t_args("common.pagination.showing_range",&[start.to_string(),end.to_string(),p.total.to_string()]))}
-                p class="text-xs text-muted-foreground" {(c.t_args("common.pagination.page_label",&[p.page.to_string(),p.pages.to_string()]))}
-            }
-            div class="flex flex-wrap items-center gap-2" {
-                (nav(p,form_id,empty,prev_page,true,p.previous_label.trim(),p.page<=1))
-                @for page in low..=high {(page_button(p,form_id,empty,page,&page,false,page==p.page))}
-                (nav(p,form_id,empty,next_page,false,p.next_label.trim(),p.page>=p.pages))
-            }
-        }},
-    )
+    Ok(Some(PaginationBounds {
+        start,
+        end,
+        low,
+        high,
+        prev_page,
+        next_page,
+    }))
 }
+
+fn pagination_nav(
+    c: MediaRenderContext<'_>,
+    p: &MediaLibraryPaginationProps,
+    bounds: &PaginationBounds,
+    target: &PaginationFormTarget<'_>,
+) -> SharedHtml {
+    let pagination_aria = {
+        let resolved = c.t("common.pagination.label");
+        if resolved == "common.pagination.label" || resolved.trim().is_empty() {
+            "Pagination".to_owned()
+        } else {
+            resolved
+        }
+    };
+    let prev_button = pagination_edge_button(
+        c,
+        target,
+        &PaginationEdge {
+            custom_label: &p.previous_label,
+            fallback_key: "common.pagination.previous",
+            part: "media-pagination-prev",
+            target_page: bounds.prev_page,
+            total_pages: p.pages,
+            disabled: p.page <= 1,
+        },
+    );
+    let page_items = pagination_page_items(bounds, p.page, p.pages, target);
+    let next_button = pagination_edge_button(
+        c,
+        target,
+        &PaginationEdge {
+            custom_label: &p.next_label,
+            fallback_key: "common.pagination.next",
+            part: "media-pagination-next",
+            target_page: bounds.next_page,
+            total_pages: p.pages,
+            disabled: p.page >= p.pages,
+        },
+    );
+    let total_pages = p.pages;
+    let current_page = p.page;
+    SharedHtml::from_node(html! {
+        UiPagination
+            label=(pagination_aria.as_str())
+            count=(total_pages)
+            page=(current_page)
+            data-cms-part="media-pagination-nav"
+        {
+            ui-pagination-item {
+                ui-pagination-previous { (prev_button) }
+            }
+            (page_items)
+            ui-pagination-item {
+                ui-pagination-next { (next_button) }
+            }
+        }
+    })
+}
+
+fn pagination_edge_button(
+    c: MediaRenderContext<'_>,
+    target: &PaginationFormTarget<'_>,
+    edge: &PaginationEdge<'_>,
+) -> SharedHtml {
+    let label = if edge.custom_label.trim().is_empty() {
+        c.t(edge.fallback_key)
+    } else {
+        edge.custom_label.trim().to_owned()
+    };
+    let disabled = edge.disabled;
+    let enabled = !disabled && edge.target_page >= 1 && edge.target_page <= edge.total_pages;
+    let page = edge.target_page;
+    let part = edge.part;
+    let empty = target.empty;
+    let form_id_str = target.form_id_str.to_owned();
+    let action = PaginationAction {
+        form_id: target.form_id,
+        page,
+        empty,
+    }
+    .to_string();
+    SharedHtml::from_node(html! {
+        @let form_attr = (enabled && !empty).then_some(form_id_str.as_str());
+        @let name_attr = enabled.then_some("page");
+        @let val_attr = enabled.then_some(page);
+        @let click_attr = (enabled && !action.is_empty()).then_some(action.as_str());
+        button
+            type="submit"
+            disabled[disabled]
+            aria-label=(label)
+            form=[form_attr]
+            name=[name_attr]
+            value=[val_attr]
+            data-on:click=[click_attr]
+            data-cms-part=(part)
+            data-variant="outline"
+        {
+            (label)
+        }
+    })
+}
+
+fn pagination_page_items(
+    bounds: &PaginationBounds,
+    current_page: i64,
+    total_pages: i64,
+    target: &PaginationFormTarget<'_>,
+) -> SharedHtml {
+    let empty = target.empty;
+    let form_id_str = target.form_id_str.to_owned();
+    let pages_range: Vec<(i64, bool, bool, String)> = (bounds.low..=bounds.high)
+        .map(|page_num| {
+            let is_current = page_num == current_page;
+            let enabled = !is_current && page_num >= 1 && page_num <= total_pages;
+            let action = PaginationAction {
+                form_id: target.form_id,
+                page: page_num,
+                empty,
+            }
+            .to_string();
+            (page_num, is_current, enabled, action)
+        })
+        .collect();
+    SharedHtml::from_node(html! {
+        @for (page_num, is_current, enabled, action) in &pages_range {
+            @let btn_form = (*enabled && !empty).then_some(form_id_str.as_str());
+            @let btn_name = (*enabled).then_some("page");
+            @let btn_val = (*enabled).then_some(*page_num);
+            @let btn_click = (*enabled && !action.is_empty()).then_some(action.as_str());
+            @let aria_cur = (*is_current).then_some("page");
+            ui-pagination-item {
+                ui-pagination-link page=(*page_num) {
+                    button
+                        type="submit"
+                        aria-current=[aria_cur]
+                        data-current[*is_current]
+                        data-state=(if *is_current { "active" } else { "idle" })
+                        data-variant=(if *is_current { "primary" } else { "outline" })
+                        form=[btn_form]
+                        name=[btn_name]
+                        value=[btn_val]
+                        data-on:click=[btn_click]
+                        data-cms-part="media-pagination-page-button"
+                    {
+                        @display(*page_num)
+                    }
+                }
+            }
+        }
+    })
+}
+
 struct PaginationAction<'a> {
     form_id: &'a dyn std::fmt::Display,
     page: i64,
     empty: bool,
 }
+
 impl std::fmt::Display for PaginationAction<'_> {
     fn fmt(&self, output: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         if self.empty {
@@ -128,10 +358,12 @@ impl std::fmt::Display for PaginationAction<'_> {
         )
     }
 }
+
 struct TrimmedPaginationAction<'a> {
     form_id: &'a str,
     page: i64,
 }
+
 impl std::fmt::Display for TrimmedPaginationAction<'_> {
     fn fmt(&self, output: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         std::fmt::Display::fmt(
@@ -144,6 +376,7 @@ impl std::fmt::Display for TrimmedPaginationAction<'_> {
         )
     }
 }
+
 #[must_use]
 /// Formats the action that submits the library filter form for the requested page.
 pub fn media_library_pagination_action(
@@ -154,108 +387,4 @@ pub fn media_library_pagination_action(
         form_id: p.form_id.trim(),
         page,
     }
-}
-fn pagination_button(
-    p: &MediaLibraryPaginationProps,
-    action: PaginationAction<'_>,
-    current: bool,
-    disabled: bool,
-    label: Markup,
-    class: &str,
-    aria_label: Option<&str>,
-) -> Markup {
-    let form = maud::display(action.form_id);
-    let page_value = action.page;
-    let action = maud::display(action);
-    let name = "page";
-    let enabled = !(disabled || current || page_value < 1 || page_value > p.pages);
-    let values: [(&str, &dyn maud::Render); 4] = [
-        ("form", &form),
-        ("name", &name),
-        ("value", &page_value),
-        ("data-on:click", &action),
-    ];
-    // One borrowed iterator cannot outlive this render; no form/action value is copied.
-    if let Some(aria) = aria_label {
-        let label_values: [(&str, &dyn maud::Render); 1] = [("aria-label", &aria)];
-        let all: [(&str, &dyn maud::Render); 5] = [
-            ("form", &form),
-            ("name", &name),
-            ("value", &page_value),
-            ("data-on:click", &action),
-            ("aria-label", &aria),
-        ];
-        media_button_with_attributes(
-            label,
-            "submit",
-            shared::VARIANT_OUTLINE,
-            class,
-            if enabled { &all } else { &label_values },
-            disabled,
-        )
-    } else {
-        media_button_with_attributes(
-            label,
-            "submit",
-            shared::VARIANT_OUTLINE,
-            class,
-            if enabled { &values } else { &[] },
-            disabled,
-        )
-    }
-}
-fn page_button(
-    p: &MediaLibraryPaginationProps,
-    form_id: &dyn std::fmt::Display,
-    empty: bool,
-    page: i64,
-    label: &dyn std::fmt::Display,
-    disabled: bool,
-    current: bool,
-) -> Markup {
-    let class = if current {
-        "border-primary bg-primary text-primary-foreground disabled:opacity-100"
-    } else {
-        "border-border bg-background text-muted-foreground hover:border-primary/35 hover:bg-primary/5 hover:text-primary disabled:cursor-not-allowed disabled:border-border disabled:bg-muted/40 disabled:text-muted-foreground"
-    };
-    pagination_button(
-        p,
-        PaginationAction {
-            form_id,
-            page,
-            empty,
-        },
-        current,
-        disabled,
-        html! {(maud::display(label))},
-        class,
-        None,
-    )
-}
-fn nav(
-    p: &MediaLibraryPaginationProps,
-    form_id: &dyn std::fmt::Display,
-    empty: bool,
-    page: i64,
-    previous: bool,
-    label: &str,
-    disabled: bool,
-) -> Markup {
-    let icon = icons::IconProps {
-        class: "w-[14px] h-[14px]".into(),
-        ..Default::default()
-    };
-    pagination_button(
-        p,
-        PaginationAction {
-            form_id,
-            page,
-            empty,
-        },
-        false,
-        disabled,
-        html! {@if previous {(icons::ChevronLeft(&icon))} @else {(icons::ChevronRight(&icon))} span class="sr-only" {(label)}},
-        "h-8 w-8 rounded-md border-border bg-background p-0 text-muted-foreground hover:border-primary/35 hover:bg-primary/5 hover:text-primary disabled:cursor-not-allowed disabled:border-border disabled:bg-muted/40 disabled:text-muted-foreground",
-        Some(label),
-    )
 }

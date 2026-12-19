@@ -34,7 +34,7 @@
 //! response renderer are effectful supplied callbacks under the caller's error family
 //! and environment. A denial produces a response description and never mutates
 //! anything. HTML authoring stays with the consumer's renderer and presentation
-//! owner; built-in fallbacks are plain status text and the Maud redirect anchor.
+//! owner; built-in fallbacks are plain status text and the `effect_html` redirect anchor.
 //!
 //! # Private implementation
 //!

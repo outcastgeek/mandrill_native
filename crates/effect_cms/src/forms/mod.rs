@@ -13,9 +13,9 @@
 //! - the form field/section/page view models and the canonical state key;
 //! - the localized tabs child owner: the tab/draft projection, the label and format
 //!   policies, the authoring signals/attributes and the media-tools mount, together
-//!   with the Maud rendering of the widget and its alerts;
+//!   with the `effect_html` + `@ui-sdk/web` rendering of the widget and its alerts;
 //! - the relation form child owner: the preparation/admission rules, the private
-//!   validated state and rows, the selection encoding and the Maud relation control;
+//!   validated state and rows, the selection encoding and the `effect_html` + `@ui-sdk/web` relation control;
 //! - the consumer-facing draft render state and the slug update-target resolution.
 //!
 //! # Capabilities and data
@@ -43,10 +43,9 @@
 //!
 //! # HTML
 //!
-//! Every HTML-producing function in this owner is authored with Maud; the governed
-//! controls reuse the workspace component library's published class/property
-//! contracts and icon markup instead of a second style contract. No HTML is manually
-//! concatenated.
+//! Every HTML-producing function in this owner is authored with `effect_html` and
+//! unstyled `@ui-sdk/web` custom-element markup (`data-cms-part` semantic hooks, zero
+//! hardcoded utility classes). No HTML is manually concatenated.
 //!
 //! # Private implementation
 //!

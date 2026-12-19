@@ -1,30 +1,27 @@
-//! Maud rendering for the localized tabs widget, its alerts and helper panels.
+//! `effect_html` and `@ui-sdk/web` rendering for the localized tabs widget, its alerts and helper panels.
 //!
-//! Every element, class and data attribute follows the widget's declared contract:
-//! the tabs root and tab list carry the declared class and Datastar defaults; each
-//! tab trigger carries the tab value, click action, selected/state/tabindex
-//! attributes and the tab/panel relationship when a field id exists; each panel
-//! carries the panel relationship and the helper stack (authoring panel, media
-//! insert helper, after-helpers, error message).
+//! Every element and data attribute follows the widget's declared contract:
+//! the tabs root (`<ui-tabs>`) and tab list (`<ui-tabs-list>`) carry the declared
+//! Datastar defaults and optional caller classes; each tab trigger (`<ui-tabs-tab>`)
+//! carries the tab value, click sync action, indicator state attributes, and the
+//! tab/panel relationship when a field id exists; each panel (`<ui-tabs-panel>`)
+//! stays mounted with pre-upgrade `hidden` state on inactive tabs and renders the
+//! panel content, error message, helper stack (authoring panel and media insert
+//! helper), and after-helpers.
 //!
-//! The authoring and media state is read from the props; the four localized alert
-//! titles and the required/translate-now labels come from the caller's translation
-//! port, with the key itself as the absent-port fallback.
+//! Zero utility classes or inline styles are emitted; consumers style components
+//! independently via `@ui-sdk/core/web.css`, `--ui-*` tokens, `[data-slot]`, and
+//! semantic `data-cms-part` / `data-state` / `data-tone` attributes.
 
-use effect_server::Request;
-use maud::{Markup, html};
+use std::collections::BTreeMap;
 
-use web_components::components::shared;
-use web_components::components::unstyled::alert::AlertProps;
-use web_components::components::unstyled::button::ButtonProps;
-use web_components::components::unstyled::checkbox::CheckboxProps;
-use web_components::components::unstyled::icons::{AlertTriangle, IconProps};
-use web_components::components::unstyled::input::{INPUT_TYPE_TEXT, InputProps, label_classes};
-use web_components::components::unstyled::select::SelectProps;
-use web_components::components::unstyled::tabs::{
-    TAB_LIST_VARIANT_UNDERLINE, TabListProps, TabsProps, buildTabClickExpr, buildTabSelectedExpr,
-    buildTabStateExpr, buildTabTabIndexExpr,
+use effect_html::attrs::bool_attr;
+use effect_html::ui_sdk::{
+    UiButton, UiCheckbox, UiField, UiSelect, UiSelectItem, UiTabs, UiTabsList, UiTabsPanel,
+    UiTabsTab, UiTextarea,
 };
+use effect_html::{SharedHtml, html};
+use effect_server::Request;
 
 use crate::localization::TranslateKeyFunc;
 use crate::routing::translate;
@@ -32,11 +29,13 @@ use crate::validation::VALIDATION_SUMMARY_TITLE_KEY;
 
 use super::authoring::{
     localized_authoring_prepare_run_action_for, localized_authoring_run_action_for,
-    localized_authoring_toggle_action_for, localized_tab_field_label,
-    localized_tab_indicator_class_expr, localized_tab_indicator_state_expr,
-    localized_tab_indicator_title_expr, localized_tab_panel_attributes,
-    localized_tab_required_value, localized_tab_trigger_attributes, localized_tabs_default_value,
-    localized_tabs_has_authoring, localized_tabs_root_attributes,
+    localized_authoring_signals_for_widget, localized_authoring_toggle_action_for,
+    localized_field_attributes, localized_field_signal_name, localized_form_error_alert_class,
+    localized_format_attributes, localized_format_signal_name, localized_tab_field_label,
+    localized_tab_indicator_state_expr, localized_tab_indicator_title_expr,
+    localized_tab_panel_attributes, localized_tab_required_value,
+    localized_tab_trigger_attributes, localized_tabs_default_value, localized_tabs_has_authoring,
+    localized_tabs_initial_status, localized_tabs_language, localized_tabs_root_attributes,
     localized_translation_field_format_field_name, localized_translation_field_name_field_name,
     localized_translation_field_value_field_name, localized_translation_scope_field_name,
     localized_translation_source_language_field_name,
@@ -44,13 +43,60 @@ use super::authoring::{
     localized_transport_inactive_expr_for, quoted_js,
 };
 use super::{
-    LocalizedFormatSelectProps, LocalizedMediaToolsProps, LocalizedTab, LocalizedTabsProps,
-    LocalizedTextAreaPanelVM, localized_editor_text_area_class, localized_tabs_has_media_tools,
-    media_insert_action,
+    LOCALIZED_TRANSLATION_WIDGET_KEY_FIELD_NAME, LocalizedFormatOption, LocalizedFormatSelectProps,
+    LocalizedMediaToolsProps, LocalizedTab, LocalizedTabsProps, LocalizedTextAreaPanelVM,
+    localized_tabs_has_media_tools, media_insert_action,
 };
 
 fn presentation_text(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).into_owned()
+}
+
+fn non_empty_owned(value: &str) -> Option<String> {
+    let trimmed = value.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+
+struct LocalizedTabView {
+    value: String,
+    upper_code: String,
+    required: bool,
+    is_initially_hidden: bool,
+    trigger_id: Option<String>,
+    trigger_controls: Option<String>,
+    trigger_click_expr: String,
+    panel_id: Option<String>,
+    panel_labelled_by: Option<String>,
+    indicator_attrs: BTreeMap<String, String>,
+    panel: Option<SharedHtml>,
+    error_node: SharedHtml,
+    helpers: Option<SharedHtml>,
+    after_helpers: Option<SharedHtml>,
+}
+
+struct TransportTabView {
+    lang: String,
+    field_key: String,
+    target_disabled: String,
+    source_disabled: String,
+    field_signal: String,
+    format_signal: String,
+}
+
+struct LocalizedTabsView {
+    root_attributes: BTreeMap<String, String>,
+    default_value: String,
+    default_value_opt: Option<String>,
+    tabs_signals: String,
+    aria_label: String,
+    caption: String,
+    tabs_class: Option<String>,
+    list_class: Option<String>,
+    panel_card_class: Option<String>,
+    panel_content_class: Option<String>,
+    tabs: Vec<LocalizedTabView>,
+    required_title: Option<String>,
+    transport_form: Option<SharedHtml>,
 }
 
 /// Render the localized tabs widget.
@@ -59,195 +105,198 @@ pub fn localized_tabs(
     request: &Request,
     translate_key: Option<&TranslateKeyFunc<Request>>,
     props: &LocalizedTabsProps,
-) -> Markup {
-    let root_attributes = localized_tabs_root_attributes(props);
-    let tabs_props = TabsProps::default()
-        .with_default_value(localized_tabs_default_value(props))
-        .with_class(shared::build_classes(&[
-            "w-full overflow-hidden rounded-[1rem] border border-border bg-card shadow-sm focus-within:border-primary focus-within:ring-1 focus-within:ring-primary transition-shadow",
-            props.class.as_str(),
-        ]));
-    let tabs_attributes = tabs_props.build_attributes();
-    let list_props = TabListProps::default()
-        .with_variant(TAB_LIST_VARIANT_UNDERLINE)
-        .with_aria_label(props.aria_label.as_str())
-        .with_class(shared::build_classes(&[
-            "flex items-center gap-1 border-b border-border bg-muted/15 px-2 py-1.5 overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden",
-            props.list_class.as_str(),
-        ]));
-    let aria_label = if props.aria_label.is_empty() {
-        translate(translate_key, request, "component.tabs.aria_label")
-    } else {
-        props.aria_label.clone()
-    };
-    let panel_content_class = shared::build_classes(&[
-        "px-4 pb-0 pt-4 sm:px-6 sm:pt-5",
-        props.panel_content_class.as_str(),
-    ]);
-    let has_authoring = localized_tabs_has_authoring(props);
-    let has_helper_panels = has_authoring || localized_tabs_has_media_tools(props);
-    html! {
-        div
-            data-localized-widget=[root_attributes.get("data-localized-widget").map(String::as_str)]
-            data-localized-widget-key=[root_attributes.get("data-localized-widget-key").map(String::as_str)]
-            data-translation-url=[root_attributes.get("data-translation-url").map(String::as_str)]
-            data-translation-scope=[root_attributes.get("data-translation-scope").map(String::as_str)]
-            data-status-idle=[root_attributes.get("data-status-idle").map(String::as_str)]
-            data-status-off=[root_attributes.get("data-status-off").map(String::as_str)]
-            data-status-working=[root_attributes.get("data-status-working").map(String::as_str)]
-            data-status-done=[root_attributes.get("data-status-done").map(String::as_str)]
-            data-status-error=[root_attributes.get("data-status-error").map(String::as_str)]
-            data-status-unavailable=[root_attributes.get("data-status-unavailable").map(String::as_str)]
-            data-translation-available=[root_attributes.get("data-translation-available").map(String::as_str)]
-            data-tab-status-missing=[root_attributes.get("data-tab-status-missing").map(String::as_str)]
-            data-tab-status-complete=[root_attributes.get("data-tab-status-complete").map(String::as_str)]
-            data-tab-status-empty=[root_attributes.get("data-tab-status-empty").map(String::as_str)]
-            data-attr:data-localized-auto-translate=[root_attributes.get("data-attr:data-localized-auto-translate").map(String::as_str)]
-            data-attr:data-localized-source-language=[root_attributes.get("data-attr:data-localized-source-language").map(String::as_str)]
-            data-attr:data-localized-translating=[root_attributes.get("data-attr:data-localized-translating").map(String::as_str)]
-            data-attr:data-localized-translation-available=[root_attributes.get("data-attr:data-localized-translation-available").map(String::as_str)]
-            data-attr:aria-busy=[root_attributes.get("data-attr:aria-busy").map(String::as_str)]
-        {
-            div
-            class=(tabs_props.build_classes())
-            data-component="tabs"
-            data-default-value=(tabs_attributes.get("data-default-value").map_or("", String::as_str))
-            data-signals=(tabs_attributes.get("data-signals").map_or("", String::as_str))
-            data-orientation=(tabs_attributes.get("data-orientation").map_or("horizontal", String::as_str))
+) -> SharedHtml {
+    let view = build_localized_tabs_view(request, translate_key, props);
+
+    SharedHtml::from_node(html! {
+        div data-cms-part="localized-widget" ..view.root_attributes {
+            UiTabs
+                default-value=[view.default_value_opt]
+                orientation="horizontal"
+                data-cms-part="localized-tabs"
+                class=[view.tabs_class]
+                data-default-value=(view.default_value)
+                data-signals=(view.tabs_signals)
+                data-on:valuechange="$activeTab = evt.detail?.value ?? $activeTab"
             {
-            div role="tablist" class=(list_props.build_classes()) aria-label=(aria_label) {
-                (LocalizedTabTriggers { request, translate_key, props })
-                div class="ml-auto px-2 flex items-center text-xs text-muted-foreground/50 font-medium tracking-wide uppercase pointer-events-none select-none hidden sm:block" {
-                    (props.aria_label)
+                UiTabsList
+                    label=(view.aria_label.as_str())
+                    data-cms-part="localized-tabs-list"
+                    class=[view.list_class]
+                {
+                    @for tab in &view.tabs {
+                        UiTabsTab
+                            value=(tab.value.as_str())
+                            id=[tab.trigger_id]
+                            controls=[tab.trigger_controls]
+                            data-cms-part="localized-tab-trigger"
+                            data-value=(tab.value)
+                            data-on:click=(tab.trigger_click_expr)
+                        {
+                            span data-cms-part="tab-trigger-label" {
+                                span data-cms-part="tab-indicator" ..tab.indicator_attrs {}
+                                span data-cms-part="tab-code" { (tab.upper_code) }
+                                @if tab.required {
+                                    span data-cms-part="tab-required" title=[view.required_title] { "*" }
+                                }
+                            }
+                        }
+                    }
+                    @if !view.caption.is_empty() {
+                        span data-cms-part="tabs-caption" aria-hidden="true" { (view.caption) }
+                    }
                 }
-            }
-            div class="relative bg-background" {
-                @for tab in &props.tabs {
-                    @let panel_attributes = localized_tab_panel_attributes(tab);
-                    div
-                        role="tabpanel"
-                        class="mt-0 focus-visible:outline-none"
-                        tabindex="0"
-                        data-value=(tab.value)
-                        data-show=(buildTabSelectedExpr(tab.value.as_str()))
-                        data-attr:data-state=(buildTabStateExpr(tab.value.as_str()))
-                        style="display: none;"
-                        id=[panel_attributes.get("id").map(String::as_str)]
-                        aria-labelledby=[panel_attributes.get("aria-labelledby").map(String::as_str)]
-                    {
-                        div class=(panel_content_class) {
-                            @if let Some(panel) = tab.panel.as_ref() {
-                                (panel)
-                            }
-                            (localized_tab_error_message(tab))
-                            @if has_helper_panels {
-                                (localized_editor_helper_panels(request, translate_key, props, tab))
-                            }
-                            @if let Some(after_helpers) = tab.after_helpers.as_ref() {
-                                (after_helpers)
+                div data-cms-part="localized-tabs-panels" class=[view.panel_card_class] {
+                    @for tab in &view.tabs {
+                        @let panel_bool_attrs = (
+                            bool_attr("keep-mounted", true),
+                            bool_attr("hidden", tab.is_initially_hidden),
+                        );
+                        UiTabsPanel
+                            value=(tab.value.as_str())
+                            id=[tab.panel_id]
+                            labelled-by=[tab.panel_labelled_by]
+                            data-cms-part="localized-tab-panel"
+                            data-value=(tab.value)
+                            ..panel_bool_attrs
+                        {
+                            div data-cms-part="tab-panel-content" class=[view.panel_content_class] {
+                                @if let Some(panel) = tab.panel.as_ref() {
+                                    (panel)
+                                }
+                                (tab.error_node)
+                                @if let Some(helpers) = tab.helpers.as_ref() {
+                                    (helpers)
+                                }
+                                @if let Some(after_helpers) = tab.after_helpers.as_ref() {
+                                    (after_helpers)
+                                }
                             }
                         }
                     }
                 }
             }
+            @if let Some(transport) = view.transport_form.as_ref() {
+                (transport)
+            }
         }
-        @if has_authoring {
-            (localized_translation_transport_form(props))
-        }
-        }
+    })
+}
+
+fn build_localized_tabs_view(
+    request: &Request,
+    translate_key: Option<&TranslateKeyFunc<Request>>,
+    props: &LocalizedTabsProps,
+) -> LocalizedTabsView {
+    let default_value = localized_tabs_default_value(props);
+    let aria_label = if props.aria_label.is_empty() {
+        translate(translate_key, request, "component.tabs.aria_label")
+    } else {
+        props.aria_label.clone()
+    };
+    let has_authoring = localized_tabs_has_authoring(props);
+    let has_helper_panels = has_authoring || localized_tabs_has_media_tools(props);
+    let (tabs, required_title) = build_localized_tab_views(
+        request,
+        translate_key,
+        props,
+        default_value.as_str(),
+        has_helper_panels,
+    );
+
+    LocalizedTabsView {
+        root_attributes: localized_tabs_root_attributes(props),
+        default_value_opt: non_empty_owned(default_value.as_str()),
+        tabs_signals: format!("{{\"activeTab\":{}}}", quoted_js(default_value.as_str())),
+        default_value,
+        aria_label,
+        caption: props.aria_label.clone(),
+        tabs_class: non_empty_owned(props.class.as_str()),
+        list_class: non_empty_owned(props.list_class.as_str()),
+        panel_card_class: non_empty_owned(props.panel_card_class.as_str()),
+        panel_content_class: non_empty_owned(props.panel_content_class.as_str()),
+        tabs,
+        required_title,
+        transport_form: has_authoring.then(|| localized_translation_transport_form(props)),
     }
 }
 
-struct LocalizedTabTriggers<'a> {
-    request: &'a Request,
-    translate_key: Option<&'a TranslateKeyFunc<Request>>,
-    props: &'a LocalizedTabsProps,
-}
+fn build_localized_tab_views(
+    request: &Request,
+    translate_key: Option<&TranslateKeyFunc<Request>>,
+    props: &LocalizedTabsProps,
+    default_value: &str,
+    has_helper_panels: bool,
+) -> (Vec<LocalizedTabView>, Option<String>) {
+    let mut required_title: Option<String> = None;
+    let mut fallback_error_title: Option<String> = None;
+    let mut views = Vec::with_capacity(props.tabs.len());
 
-impl maud::Render for LocalizedTabTriggers<'_> {
-    fn render_to(&self, output: &mut String) {
-        let Self {
+    for (index, tab) in props.tabs.iter().enumerate() {
+        if tab.required && required_title.is_none() {
+            required_title = Some(translate(
+                translate_key,
+                request,
+                "localized_tabs.tab_required",
+            ));
+        }
+        let mut trigger_attrs = localized_tab_trigger_attributes(tab);
+        let mut panel_attrs = localized_tab_panel_attributes(tab);
+        let indicator_attrs = build_tab_indicator_attributes(
             request,
             translate_key,
             props,
-        } = *self;
-        let trigger_base_class = "group relative inline-flex items-center justify-center whitespace-nowrap rounded-md px-3 py-1.5 text-xs font-semibold uppercase tracking-wider text-muted-foreground ring-offset-background transition-all hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 disabled:pointer-events-none disabled:opacity-50 data-[state=active]:bg-background data-[state=active]:text-foreground data-[state=active]:shadow-sm data-[state=active]:ring-1 data-[state=active]:ring-border/50";
-        let trigger_class = shared::build_classes(&[trigger_base_class]);
-        let mut required_title: Option<String> = None;
-        let mut fallback_error_title: Option<String> = None;
-        for tab in &props.tabs {
-            let trigger_attributes = localized_tab_trigger_attributes(tab);
-            output.push_str("<button type=\"button\" role=\"tab\"");
-            localized_tab_attribute(output, "class", &trigger_class);
-            localized_tab_attribute(output, "data-value", &tab.value);
-            localized_tab_attribute(
-                output,
-                "data-on:click",
-                &buildTabClickExpr(tab.value.as_str()),
-            );
-            localized_tab_attribute(
-                output,
-                "data-attr:data-state",
-                &buildTabStateExpr(tab.value.as_str()),
-            );
-            localized_tab_attribute(
-                output,
-                "data-attr:aria-selected",
-                &buildTabSelectedExpr(tab.value.as_str()),
-            );
-            localized_tab_attribute(
-                output,
-                "data-attr:tabindex",
-                &buildTabTabIndexExpr(tab.value.as_str()),
-            );
-            if let Some(value) = trigger_attributes.get("id") {
-                localized_tab_attribute(output, "id", value);
-            }
-            if let Some(value) = trigger_attributes.get("aria-controls") {
-                localized_tab_attribute(output, "aria-controls", value);
-            }
-            output.push_str("><span class=\"flex items-center gap-1.5\">");
-            render_localized_tab_indicator(
-                output,
-                request,
-                translate_key,
-                props,
-                tab,
-                &mut fallback_error_title,
-            );
-            output.push_str("<span>");
-            maud::Render::render_to(&tab.value.to_uppercase(), output);
-            output.push_str("</span>");
-            if tab.required {
-                let title = required_title.get_or_insert_with(|| {
-                    translate(translate_key, request, "localized_tabs.tab_required")
-                });
-                output.push_str("<span class=\"text-[10px] text-destructive/80 font-bold ml-0.5\"");
-                localized_tab_attribute(output, "title", title);
-                output.push_str(">*</span>");
-            }
-            output.push_str("</span></button>");
-        }
+            tab,
+            &mut fallback_error_title,
+        );
+        let is_initially_hidden = if default_value.is_empty() {
+            index > 0
+        } else {
+            tab.value != default_value
+        };
+        let helpers = has_helper_panels
+            .then(|| localized_editor_helper_panels(request, translate_key, props, tab));
+
+        views.push(LocalizedTabView {
+            value: tab.value.clone(),
+            upper_code: tab.value.to_uppercase(),
+            required: tab.required,
+            is_initially_hidden,
+            trigger_id: trigger_attrs.remove("id"),
+            trigger_controls: trigger_attrs.remove("aria-controls"),
+            trigger_click_expr: format!("$activeTab = {}", quoted_js(tab.value.as_str())),
+            panel_id: panel_attrs.remove("id"),
+            panel_labelled_by: panel_attrs.remove("aria-labelledby"),
+            indicator_attrs,
+            panel: tab.panel.clone(),
+            error_node: localized_tab_error_message(tab),
+            helpers,
+            after_helpers: tab.after_helpers.clone(),
+        });
     }
+
+    (views, required_title)
 }
 
-fn render_localized_tab_indicator(
-    output: &mut String,
+fn build_tab_indicator_attributes(
     request: &Request,
     translate_key: Option<&TranslateKeyFunc<Request>>,
     props: &LocalizedTabsProps,
     tab: &LocalizedTab,
     fallback_error_title: &mut Option<String>,
-) {
+) -> BTreeMap<String, String> {
+    let mut attrs = BTreeMap::new();
+    attrs.insert("data-localized-tab-indicator".to_owned(), "true".to_owned());
+    attrs.insert("data-localized-lang".to_owned(), tab.value.clone());
+    attrs.insert(
+        "data-localized-tab-required".to_owned(),
+        localized_tab_required_value(tab.required).to_owned(),
+    );
+
     if tab.error {
-        output.push_str("<span class=\"h-1.5 w-1.5 rounded-full flex-shrink-0 bg-destructive shadow-sm\" data-localized-tab-indicator=\"true\"");
-        localized_tab_attribute(output, "data-localized-lang", &tab.value);
-        localized_tab_attribute(
-            output,
-            "data-localized-tab-required",
-            &localized_tab_required_value(tab.required),
-        );
-        output.push_str(" data-localized-tab-state=\"error\"");
+        attrs.insert("data-localized-tab-state".to_owned(), "error".to_owned());
+        attrs.insert("data-state".to_owned(), "error".to_owned());
+        attrs.insert("data-tone".to_owned(), "danger".to_owned());
         let trimmed_error = tab.error_message.trim();
         let title = if trimmed_error.is_empty() {
             fallback_error_title
@@ -256,40 +305,29 @@ fn render_localized_tab_indicator(
                         .trim()
                         .to_owned()
                 })
-                .as_str()
+                .clone()
         } else {
-            trimmed_error
+            trimmed_error.to_owned()
         };
-        localized_tab_attribute(output, "title", &title);
+        attrs.insert("title".to_owned(), title);
     } else {
-        let indicator_class = localized_tab_indicator_class_expr(props, tab);
-        let indicator_title = localized_tab_indicator_title_expr(props, tab);
+        let initial_state = initial_tab_state(tab);
         let indicator_state = localized_tab_indicator_state_expr(props, tab);
-        output.push_str("<span class=\"h-1.5 w-1.5 rounded-full flex-shrink-0\" data-localized-tab-indicator=\"true\"");
-        localized_tab_attribute(output, "data-localized-lang", &tab.value);
-        localized_tab_attribute(
-            output,
-            "data-localized-tab-required",
-            &localized_tab_required_value(tab.required),
+        let indicator_title = localized_tab_indicator_title_expr(props, tab);
+        attrs.insert(
+            "data-localized-tab-state".to_owned(),
+            initial_state.to_owned(),
         );
-        localized_tab_attribute(output, "data-localized-tab-state", &initial_tab_state(tab));
-        localized_tab_attribute(output, "data-attr:class", &indicator_class);
-        localized_tab_attribute(output, "data-attr:title", &indicator_title);
-        localized_tab_attribute(
-            output,
-            "data-attr:data-localized-tab-state",
-            &indicator_state,
+        attrs.insert("data-state".to_owned(), initial_state.to_owned());
+        attrs.insert(
+            "data-attr:data-localized-tab-state".to_owned(),
+            indicator_state.clone(),
         );
+        attrs.insert("data-attr:data-state".to_owned(), indicator_state);
+        attrs.insert("data-attr:title".to_owned(), indicator_title);
     }
-    output.push_str("></span>");
-}
 
-fn localized_tab_attribute(output: &mut String, name: &str, value: &impl maud::Render) {
-    output.push(' ');
-    output.push_str(name);
-    output.push_str("=\"");
-    maud::Render::render_to(value, output);
-    output.push('"');
+    attrs
 }
 
 const fn initial_tab_state(tab: &LocalizedTab) -> &'static str {
@@ -309,19 +347,31 @@ fn localized_editor_helper_panels(
     translate_key: Option<&TranslateKeyFunc<Request>>,
     props: &LocalizedTabsProps,
     tab: &LocalizedTab,
-) -> Markup {
-    html! {
-        div class="localized-helper-stack mt-4 border-t border-border" {
-            @if localized_tabs_has_authoring(props) {
-                (localized_auto_translate_helper(request, translate_key, props, tab))
+) -> SharedHtml {
+    let auto_translate = localized_tabs_has_authoring(props)
+        .then(|| localized_auto_translate_helper(request, translate_key, props, tab));
+    let media_insert = if localized_tabs_has_media_tools(props) {
+        props.media_tools.as_deref().map(|media_tools| {
+            localized_media_insert_helper(
+                media_tools,
+                tab,
+                localized_tab_field_label(tab).as_str(),
+            )
+        })
+    } else {
+        None
+    };
+
+    SharedHtml::from_node(html! {
+        div data-cms-part="localized-helper-stack" {
+            @if let Some(panel) = auto_translate.as_ref() {
+                (panel)
             }
-            @if localized_tabs_has_media_tools(props) {
-                @if let Some(media_tools) = props.media_tools.as_deref() {
-                    (localized_media_insert_helper(media_tools, tab, localized_tab_field_label(tab).as_str()))
-                }
+            @if let Some(media) = media_insert.as_ref() {
+                (media)
             }
         }
-    }
+    })
 }
 
 fn localized_auto_translate_helper(
@@ -329,92 +379,98 @@ fn localized_auto_translate_helper(
     translate_key: Option<&TranslateKeyFunc<Request>>,
     props: &LocalizedTabsProps,
     tab: &LocalizedTab,
-) -> Markup {
+) -> SharedHtml {
     let Some(authoring) = props.authoring.as_deref() else {
-        return Markup::default();
+        return SharedHtml::empty();
     };
-    let signals =
-        super::authoring::localized_authoring_signals_for_widget(authoring.widget_key.as_str());
-    let checkbox_props = CheckboxProps {
-        name: authoring.checkbox_name.clone(),
-        id: format!("{}-{}", authoring.checkbox_id, tab.value),
-        value: "true".to_owned(),
-        selection: web_components::components::unstyled::checkbox::CheckboxSelection {
-            checked: authoring.checkbox_checked,
-            ..Default::default()
-        },
-        class: "mt-0.5 h-4 w-4 rounded border-border text-primary focus:ring-2 focus:ring-primary/25 focus:ring-offset-0".to_owned(),
-        ..CheckboxProps::default()
-    };
-    let button_props = ButtonProps {
-        variant: shared::VARIANT_OUTLINE,
-        size: shared::SIZE_SM,
-        button_type: "button",
-        disabled: !authoring.translation_available,
-        class: "border-border bg-background text-foreground hover:border-primary/35 hover:bg-primary/5 hover:text-primary disabled:cursor-not-allowed disabled:opacity-45".to_owned(),
-        ..ButtonProps::default()
-    };
-    html! {
-        div class="localized-helper-panel localized-helper-panel--translate" {
-            div class="localized-helper-row" {
-                div class="localized-helper-copy" {
-                    div class="flex items-start space-x-2" {
-                        div class="flex items-center h-5" {
-                            input
-                                type="checkbox"
-                                name=(checkbox_props.name)
-                                id=(checkbox_props.id)
-                                value=(checkbox_props.value)
-                                class=(checkbox_props.build_classes())
-                                checked[checkbox_props.selection.checked]
-                                disabled[checkbox_props.disabled]
-                                data-auto-translate-toggle="true"
-                                data-bind=(signals.auto_translate)
-                                data-on:change=(localized_authoring_toggle_action_for(authoring.widget_key.as_str()))
-                            {}
-                        }
-                        div class="space-y-1 leading-none" {
-                            label class="text-sm font-medium leading-none" for=(checkbox_props.id) { (authoring.auto_translate_label) }
-                            @if !authoring.auto_translate_help.is_empty() {
-                                p class="text-sm text-muted-foreground" { (authoring.auto_translate_help) }
-                            }
-                        }
+    let signals = localized_authoring_signals_for_widget(authoring.widget_key.as_str());
+    let checkbox_id = format!("{}-{}", authoring.checkbox_id, tab.value);
+    let checkbox_name = authoring.checkbox_name.clone();
+    let checkbox_checked = authoring.checkbox_checked;
+    let translation_available = authoring.translation_available;
+    let auto_translate_label = authoring.auto_translate_label.clone();
+    let auto_translate_help = non_empty_owned(authoring.auto_translate_help.as_str());
+    let auto_translate_signal = signals.auto_translate;
+    let toggle_action = localized_authoring_toggle_action_for(authoring.widget_key.as_str());
+    let status_text_expr = format!("${}", signals.status_text);
+    let initial_status = localized_tabs_initial_status(props);
+    let run_disabled_expr = format!(
+        "${} || !${} ? 'true' : null",
+        signals.translating, signals.translation_available
+    );
+    let prepare_run_action = localized_authoring_prepare_run_action_for(props);
+    let run_action = localized_authoring_run_action_for(props);
+    let translate_now_label = translate(translate_key, request, "localized_tabs.translate_now");
+
+    SharedHtml::from_node(html! {
+        div data-cms-part="localized-helper-panel" data-variant="translate" {
+            div data-cms-part="localized-helper-row" {
+                div data-cms-part="localized-helper-copy" {
+                    UiField
+                        name=(checkbox_name.as_str())
+                        label=(auto_translate_label.as_str())
+                        description=[auto_translate_help]
+                        data-cms-part="localized-auto-translate-field"
+                    {
+                        UiCheckbox
+                            id=(checkbox_id.as_str())
+                            name=(checkbox_name.as_str())
+                            value="true"
+                            checked=(checkbox_checked)
+                            data-cms-part="localized-auto-translate-checkbox"
+                            data-auto-translate-toggle="true"
+                            data-bind=(auto_translate_signal)
+                            data-on:checkedchange=(toggle_action)
+                            data-on:change=(toggle_action);
                     }
                 }
-                div class="localized-helper-actions" {
+                div data-cms-part="localized-helper-actions" {
                     span
-                        class="localized-helper-status"
+                        data-cms-part="localized-helper-status"
                         data-auto-translate-status="true"
-                        data-text={ "$" (signals.status_text) }
-                    { (super::authoring::localized_tabs_initial_status(props)) }
-                    button
-                        type="button"
-                        class=(button_props.build_classes())
-                        disabled[button_props.disabled]
-                        data-auto-translate-run="true"
-                        data-attr:disabled={ "$" (signals.translating) " || !$" (signals.translation_available) " ? 'true' : null" }
-                        data-on:click=(localized_authoring_prepare_run_action_for(props))
-                        r#"data-on:click__delay.1ms"#=(localized_authoring_run_action_for(props))
+                        data-text=(status_text_expr)
+                        role="status"
+                        aria-live="polite"
                     {
-                        (translate(translate_key, request, "localized_tabs.translate_now"))
+                        (initial_status)
+                    }
+                    UiButton
+                        button-type="button"
+                        disabled=(!translation_available)
+                        data-cms-part="localized-translate-action"
+                        data-variant="outline"
+                        data-size="sm"
+                        data-auto-translate-run="true"
+                        data-attr:disabled=(run_disabled_expr)
+                        data-on:click=(prepare_run_action)
+                        data-on:click__delay.1ms=(run_action)
+                    {
+                        (translate_now_label)
                     }
                 }
             }
         }
-    }
+    })
 }
 
 /// Render the localized tab error message.
 #[must_use]
-pub fn localized_tab_error_message(tab: &LocalizedTab) -> Markup {
+pub fn localized_tab_error_message(tab: &LocalizedTab) -> SharedHtml {
     if !tab.error || tab.error_message.trim().is_empty() {
-        return Markup::default();
+        return SharedHtml::empty();
     }
-    html! {
-        p id={ (tab.field_id) "-error" } class="mt-2 text-xs leading-relaxed text-destructive" role="alert" {
-            (tab.error_message)
+    let error_id = format!("{}-error", tab.field_id);
+    let message = tab.error_message.clone();
+    SharedHtml::from_node(html! {
+        p
+            id=(error_id)
+            role="alert"
+            data-cms-part="localized-tab-error"
+            data-tone="danger"
+        {
+            (message)
         }
-    }
+    })
 }
 
 /// Render the live submit error alert.
@@ -423,41 +479,29 @@ pub fn localized_live_submit_error_alert(
     request: &Request,
     translate_key: Option<&TranslateKeyFunc<Request>>,
     class: &str,
-) -> Markup {
-    let props = AlertProps {
-        variant: shared::VARIANT_DESTRUCTIVE,
-        class: shared::build_classes(&[
-            "shadow-xl border-2 border-destructive bg-destructive-muted text-foreground ring-2 ring-destructive/35",
-            class,
-        ]),
-        role: "alert",
-        aria_live: "assertive",
-        ..AlertProps::default()
-    };
-    html! {
+) -> SharedHtml {
+    let extra_class = non_empty_owned(class);
+    let title = translate(translate_key, request, "localized_tabs.form_error_title");
+    SharedHtml::from_node(html! {
         div
-            class=(props.build_classes())
             role="alert"
             aria-live="assertive"
+            data-cms-part="alert"
+            data-tone="danger"
             data-localized-submit-error="true"
+            class=[extra_class]
+            hidden
             data-show="$locSubmitErrorOpen"
-            style="display:none"
+            data-attr:hidden="!$locSubmitErrorOpen ? 'true' : null"
         {
-            div class="flex items-start gap-3" {
-                div class="mt-0.5 flex h-9 w-9 shrink-0 items-center justify-center rounded-full border border-destructive bg-destructive text-destructive-foreground shadow-sm" {
-                    (AlertTriangle(&IconProps::default().with_class("h-4 w-4")))
-                }
-                div class="min-w-0 flex-1" {
-                    h3 class="text-sm font-semibold text-destructive" {
-                        (translate(translate_key, request, "localized_tabs.form_error_title"))
-                    }
-                    p class="mt-1 text-sm leading-6 text-foreground" {
-                        span data-localized-submit-error-text="true" data-text="$locSubmitErrorText" {}
-                    }
+            div data-cms-part="alert-body" {
+                h3 data-cms-part="alert-title" { (title) }
+                p data-cms-part="alert-message" {
+                    span data-localized-submit-error-text="true" data-text="$locSubmitErrorText" {}
                 }
             }
         }
-    }
+    })
 }
 
 /// Render the live submit blocked alert.
@@ -466,42 +510,30 @@ pub fn localized_live_submit_blocked_alert(
     request: &Request,
     translate_key: Option<&TranslateKeyFunc<Request>>,
     class: &str,
-) -> Markup {
-    let props = AlertProps {
-        variant: shared::VARIANT_WARNING,
-        class: shared::build_classes(&[
-            "shadow-lg border-2 border-warning bg-warning-muted text-foreground ring-1 ring-warning/35",
-            class,
-        ]),
-        role: "status",
-        aria_live: "polite",
-        ..AlertProps::default()
-    };
+) -> SharedHtml {
+    let extra_class = non_empty_owned(class);
+    let title = translate(translate_key, request, "localized_tabs.form_blocked_title");
     let blocked_text_expr = "(() => { const root = el.closest('[data-localized-authoring=\"true\"]'); const form = el.closest('form'); if (!(root instanceof HTMLElement) || !(form instanceof HTMLFormElement)) return ''; const widgets = Array.from(form.querySelectorAll('[data-localized-widget=\"true\"]')); const translating = widgets.some((widget) => widget instanceof HTMLElement && String(widget.dataset.localizedTranslating || '') === 'true'); return translating ? String(root.dataset.submitTranslatingText || '') : String(root.dataset.submitBlockedText || ''); })()";
-    html! {
+    SharedHtml::from_node(html! {
         div
-            class=(props.build_classes())
             role="status"
             aria-live="polite"
+            data-cms-part="alert"
+            data-tone="warning"
             data-localized-submit-blocked-alert="true"
+            class=[extra_class]
+            hidden
             data-show="$locSubmitBlocked && !$locSubmitErrorOpen"
-            style="display:none"
+            data-attr:hidden="!($locSubmitBlocked && !$locSubmitErrorOpen) ? 'true' : null"
         {
-            div class="flex items-start gap-3" {
-                div class="mt-0.5 flex h-9 w-9 shrink-0 items-center justify-center rounded-full border border-warning bg-warning text-warning-foreground shadow-sm" {
-                    (AlertTriangle(&IconProps::default().with_class("h-4 w-4")))
-                }
-                div class="min-w-0 flex-1" {
-                    h3 class="text-sm font-semibold text-warning-foreground" {
-                        (translate(translate_key, request, "localized_tabs.form_blocked_title"))
-                    }
-                    p class="mt-1 text-sm leading-6 text-foreground" {
-                        span data-localized-submit-blocked-text="true" data-text=(blocked_text_expr) {}
-                    }
+            div data-cms-part="alert-body" {
+                h3 data-cms-part="alert-title" { (title) }
+                p data-cms-part="alert-message" {
+                    span data-localized-submit-blocked-text="true" data-text=(blocked_text_expr) {}
                 }
             }
         }
-    }
+    })
 }
 
 /// Render both live submit alerts.
@@ -510,11 +542,13 @@ pub fn localized_live_submit_alerts(
     request: &Request,
     translate_key: Option<&TranslateKeyFunc<Request>>,
     class: &str,
-) -> Markup {
-    html! {
-        (localized_live_submit_blocked_alert(request, translate_key, class))
-        (localized_live_submit_error_alert(request, translate_key, class))
-    }
+) -> SharedHtml {
+    let blocked = localized_live_submit_blocked_alert(request, translate_key, class);
+    let error = localized_live_submit_error_alert(request, translate_key, class);
+    SharedHtml::from_node(html! {
+        (blocked)
+        (error)
+    })
 }
 
 /// Render the localized form error alert.
@@ -523,159 +557,155 @@ pub fn localized_form_error_alert(
     request: &Request,
     translate_key: Option<&TranslateKeyFunc<Request>>,
     message: &str,
-) -> Markup {
-    let props = AlertProps {
-        variant: shared::VARIANT_DESTRUCTIVE,
-        class: super::authoring::localized_form_error_alert_class(),
-        role: "alert",
-        aria_live: "assertive",
-        ..AlertProps::default()
-    };
-    html! {
-        div class=(props.build_classes()) role="alert" aria-live="assertive" {
-            div class="flex items-start gap-3" {
-                div class="mt-0.5 flex h-10 w-10 shrink-0 items-center justify-center rounded-full border border-destructive bg-destructive text-destructive-foreground shadow-sm" {
-                    (AlertTriangle(&IconProps::default().with_class("h-4 w-4")))
-                }
-                div class="min-w-0 flex-1" {
-                    h2 class="text-base font-semibold text-destructive" {
-                        (translate(translate_key, request, "localized_tabs.form_error_title"))
-                    }
-                    p class="mt-1 text-sm leading-6 text-foreground" { (message) }
-                }
+) -> SharedHtml {
+    let alert_class = non_empty_owned(localized_form_error_alert_class().as_str());
+    let title = translate(translate_key, request, "localized_tabs.form_error_title");
+    let message = message.to_owned();
+    SharedHtml::from_node(html! {
+        div
+            role="alert"
+            aria-live="assertive"
+            data-cms-part="alert"
+            data-tone="danger"
+            data-localized-form-error="true"
+            class=[alert_class]
+        {
+            div data-cms-part="alert-body" {
+                h2 data-cms-part="alert-title" { (title) }
+                p data-cms-part="alert-message" { (message) }
             }
         }
-    }
+    })
 }
 
 /// Render one localized text-area panel.
 #[must_use]
-pub fn localized_text_area_panel(input: &LocalizedTextAreaPanelVM) -> Markup {
-    let props = InputProps {
-        input_type: INPUT_TYPE_TEXT,
-        name: input.name.clone(),
-        id: input.id.clone(),
-        placeholder: input.placeholder.clone(),
-        value: presentation_text(input.value.as_bytes()),
-        size: shared::SIZE_MD,
-        interaction: web_components::components::unstyled::input::InputInteraction {
-            required: input.required,
-            ..Default::default()
-        },
-        class: localized_editor_text_area_class(),
-        ..InputProps::default()
-    };
-    let field_attributes = super::authoring::localized_field_attributes(
+pub fn localized_text_area_panel(input: &LocalizedTextAreaPanelVM) -> SharedHtml {
+    let name = input.name.clone();
+    let id_opt = non_empty_owned(input.id.as_str());
+    let name_opt = non_empty_owned(input.name.as_str());
+    let label = input.label.clone();
+    let placeholder_opt = non_empty_owned(input.placeholder.as_str());
+    let value = presentation_text(input.value.as_bytes());
+    let required = input.required;
+    let rows = u32::try_from(input.rows).ok().filter(|&count| count > 0);
+    let field_attributes = localized_field_attributes(
         input.widget_key.as_str(),
         input.lang.as_str(),
         input.field_key.as_str(),
         None,
     );
-    let rows = if input.rows > 0 { input.rows } else { 0 };
-    html! {
-        div class="space-y-4" {
-            div class="space-y-1.5" {
-                @if !input.label.is_empty() {
-                    label for=(input.id) class=(label_classes(&props)) {
-                        (input.label)
-                        @if input.required {
-                            span class="text-destructive ml-1" aria-label="required" { "*" }
-                        }
-                    }
-                }
-                div class=(props.build_wrapper_classes()) {
-                    textarea
-                        name=(input.name)
-                        id=(input.id)
-                        placeholder=(input.placeholder)
-                        class=(props.build_textarea_classes())
-                        disabled[props.interaction.disabled]
-                        required[input.required]
-                        rows=(rows.to_string())
+
+    SharedHtml::from_node(html! {
+        div data-cms-part="localized-textarea-panel" {
+            @if !label.is_empty() {
+                UiField
+                    name=(name.as_str())
+                    label=(label.as_str())
+                    required=(required)
+                    data-cms-part="localized-editor-field"
+                {
+                    UiTextarea
+                        id=[id_opt]
+                        name=[name_opt]
+                        value=(value.as_str())
+                        placeholder=[placeholder_opt]
+                        rows=(rows)
+                        required=(required)
+                        data-cms-part="localized-editor-textarea"
                         data-content-editor="true"
                         data-content-editor-format="markdown"
-                        data-localized-field=[field_attributes.get("data-localized-field").map(String::as_str)]
-                        data-localized-widget-key=[field_attributes.get("data-localized-widget-key").map(String::as_str)]
-                        data-localized-lang=[field_attributes.get("data-localized-lang").map(String::as_str)]
-                        data-localized-field-key=[field_attributes.get("data-localized-field-key").map(String::as_str)]
-                        data-bind=[field_attributes.get("data-bind").map(String::as_str)]
-                        data-on:focusin=[field_attributes.get("data-on:focusin").map(String::as_str)]
-                        data-on:input=[field_attributes.get("data-on:input").map(String::as_str)]
-                        r#"data-on:input__debounce.500ms"#=[field_attributes.get("data-on:input__debounce.500ms").map(String::as_str)]
-                    { (props.value) }
+                        ..field_attributes;
                 }
+            } @else {
+                UiTextarea
+                    id=[id_opt]
+                    name=[name_opt]
+                    value=(value.as_str())
+                    placeholder=[placeholder_opt]
+                    rows=(rows)
+                    required=(required)
+                    aria-label=[name_opt]
+                    data-cms-part="localized-editor-textarea"
+                    data-content-editor="true"
+                    data-content-editor-format="markdown"
+                    ..field_attributes;
             }
         }
-    }
+    })
 }
 
 /// Render the content-format select.
 #[must_use]
-pub fn localized_format_select(props: &LocalizedFormatSelectProps) -> Markup {
-    let select_props = SelectProps {
-        name: props.input.name.clone(),
-        id: props.input.id.clone(),
-        value: presentation_text(props.input.value.as_bytes()),
-        input: web_components::components::unstyled::select::SelectInputState {
-            required: props.input.required,
-            ..Default::default()
-        },
-        size: shared::SIZE_MD,
-        options: props
-            .options
-            .iter()
-            .map(
-                |option| web_components::components::unstyled::select::SelectOption {
-                    label: option.label.clone(),
-                    value: option.value.clone(),
-                    disabled: option.disabled,
-                    selected: false,
-                    attributes: std::collections::BTreeMap::new(),
-                },
-            )
-            .collect(),
-        ..SelectProps::default()
-    };
-    let format_attributes = super::authoring::localized_format_attributes(
+pub fn localized_format_select(props: &LocalizedFormatSelectProps) -> SharedHtml {
+    let name = props.input.name.clone();
+    let id_opt = non_empty_owned(props.input.id.as_str());
+    let name_opt = non_empty_owned(props.input.name.as_str());
+    let selected_value = non_empty_owned(presentation_text(props.input.value.as_bytes()).as_str());
+    let required = props.input.required;
+    let label = props.label.clone();
+    let help_text = non_empty_owned(props.help_text.as_str());
+    let options: Vec<LocalizedFormatOption> = props.options.clone();
+    let format_attributes = localized_format_attributes(
         props.input.widget_key.as_str(),
         props.input.lang.as_str(),
         props.input.field_key.as_str(),
         None,
     );
-    html! {
-        div class="space-y-2" {
-            @if !props.label.is_empty() {
-                label for=(select_props.id) class="text-sm font-medium leading-none peer-disabled:cursor-not-allowed peer-disabled:opacity-70" {
-                    (props.label)
-                    @if select_props.input.required {
-                        span class="text-destructive ml-1" aria-label="required" { "*" }
-                    }
-                }
-            }
-            div class=(select_props.build_wrapper_classes()) {
-                select
-                    class=(select_props.build_classes())
-                    id=(select_props.id)
-                    name=(select_props.name)
-                    required[select_props.input.required]
-                    data-localized-format=[format_attributes.get("data-localized-format").map(String::as_str)]
-                    data-localized-widget-key=[format_attributes.get("data-localized-widget-key").map(String::as_str)]
-                    data-localized-lang=[format_attributes.get("data-localized-lang").map(String::as_str)]
-                    data-localized-field-key=[format_attributes.get("data-localized-field-key").map(String::as_str)]
-                    data-bind=[format_attributes.get("data-bind").map(String::as_str)]
-                    data-on:focusin=[format_attributes.get("data-on:focusin").map(String::as_str)]
-                    data-on:change=[format_attributes.get("data-on:change").map(String::as_str)]
+
+    SharedHtml::from_node(html! {
+        div data-cms-part="localized-format-panel" {
+            @if !label.is_empty() {
+                UiField
+                    name=(name.as_str())
+                    label=(label.as_str())
+                    description=[help_text]
+                    required=(required)
+                    data-cms-part="localized-format-field"
                 {
-                    @for option in &props.options {
-                        option value=(option.value) selected[props.input.value.as_bytes() == option.value.as_bytes()] disabled[option.disabled] { (option.label) }
+                    UiSelect
+                        id=[id_opt]
+                        name=[name_opt]
+                        default-value=[selected_value]
+                        required=(required)
+                        data-cms-part="localized-format-select"
+                        ..format_attributes
+                    {
+                        @for option in &options {
+                            UiSelectItem
+                                value=(option.value.as_str())
+                                disabled=(option.disabled)
+                            {
+                                (option.label)
+                            }
+                        }
                     }
                 }
-            }
-            @if !props.help_text.is_empty() {
-                p class="text-sm text-muted-foreground" { (props.help_text) }
+            } @else {
+                UiSelect
+                    id=[id_opt]
+                    name=[name_opt]
+                    default-value=[selected_value]
+                    label=[name_opt]
+                    required=(required)
+                    data-cms-part="localized-format-select"
+                    ..format_attributes
+                {
+                    @for option in &options {
+                        UiSelectItem
+                            value=(option.value.as_str())
+                            disabled=(option.disabled)
+                        {
+                            (option.label)
+                        }
+                    }
+                }
+                @if let Some(help) = help_text.as_ref() {
+                    p data-cms-part="localized-format-help" { (help) }
+                }
             }
         }
-    }
+    })
 }
 
 /// Render the media insert helper for a tab.
@@ -684,96 +714,122 @@ pub fn localized_media_insert_helper(
     media: &LocalizedMediaToolsProps,
     _tab: &LocalizedTab,
     label: &str,
-) -> Markup {
+) -> SharedHtml {
     if media.open_url.is_empty() {
-        return Markup::default();
+        return SharedHtml::empty();
     }
-    html! {
-        button
-            type="button"
-            class="inline-flex items-center gap-1 rounded-md border border-border px-2 py-1 text-xs text-muted-foreground"
-            data-on:click=(media_insert_action(media))
+    let click_action = media_insert_action(media);
+    let label = label.to_owned();
+    SharedHtml::from_node(html! {
+        UiButton
+            button-type="button"
+            data-cms-part="localized-media-insert"
+            data-variant="outline"
+            data-size="sm"
+            data-on:click=(click_action)
         {
             (label)
         }
-    }
+    })
 }
 
-fn localized_translation_transport_form(props: &LocalizedTabsProps) -> Markup {
+fn localized_translation_transport_form(props: &LocalizedTabsProps) -> SharedHtml {
     let Some(authoring) = props.authoring.as_deref() else {
-        return Markup::default();
+        return SharedHtml::empty();
     };
-    let signals =
-        super::authoring::localized_authoring_signals_for_widget(authoring.widget_key.as_str());
+    let signals = localized_authoring_signals_for_widget(authoring.widget_key.as_str());
     let disabled_expr = localized_transport_disabled_expr_for(authoring.widget_key.as_str());
     let inactive_expr = localized_transport_inactive_expr_for(authoring.widget_key.as_str());
-    html! {
-        div class="hidden" aria-hidden="true" data-localized-translation-transport="true" {
+    let scope = authoring.scope.clone();
+    let widget_key = signals.widget_key;
+    let source_language_signal = signals.source_language;
+    let tabs = build_transport_tab_views(
+        props,
+        inactive_expr.as_str(),
+        source_language_signal.as_str(),
+    );
+
+    SharedHtml::from_node(html! {
+        div
+            hidden
+            aria-hidden="true"
+            data-cms-part="localized-translation-transport"
+            data-localized-translation-transport="true"
+        {
             input
                 type="hidden"
                 name=(localized_translation_scope_field_name())
-                value=(authoring.scope)
-                data-attr:disabled=(disabled_expr)
-            {}
+                value=(scope)
+                data-attr:disabled=(disabled_expr);
             input
                 type="hidden"
-                name=(crate::forms::localized_tabs::LOCALIZED_TRANSLATION_WIDGET_KEY_FIELD_NAME)
-                value=(signals.widget_key)
-                data-attr:disabled=(disabled_expr)
-            {}
+                name=(LOCALIZED_TRANSLATION_WIDGET_KEY_FIELD_NAME)
+                value=(widget_key)
+                data-attr:disabled=(disabled_expr);
             input
                 type="hidden"
                 name=(localized_translation_source_language_field_name())
-                data-bind=(signals.source_language)
-                data-attr:disabled=(disabled_expr)
-            {}
-            @for tab in &props.tabs {
-                @let field_key = tab.field_key.trim();
-                @if !field_key.is_empty() {
-                    @let lang = super::authoring::localized_tabs_language(props, tab.value.as_str());
-                    @let quoted_lang = quoted_js(lang.as_str());
-                    @let target_disabled = format!(
-                        "{inactive_expr} || ${} === {quoted_lang} ? 'true' : null",
-                        signals.source_language
-                    );
-                    @let source_disabled = format!(
-                        "{inactive_expr} || ${} !== {quoted_lang} ? 'true' : null",
-                        signals.source_language
-                    );
-                    input
-                        type="hidden"
-                        name=(localized_translation_target_language_field_name())
-                        value=(lang)
-                        data-attr:disabled=(target_disabled)
-                    {}
-                    input
-                        type="hidden"
-                        name=(localized_translation_field_name_field_name())
-                        value=(field_key)
-                        data-attr:disabled=(source_disabled)
-                    {}
-                    input
-                        type="hidden"
-                        name=(localized_translation_field_value_field_name())
-                        data-bind=(super::authoring::localized_field_signal_name(
-                            tab.value.as_str(),
-                            tab.field_key.as_str(),
-                            props.normalize_language.as_deref()
-                        ))
-                        data-attr:disabled=(source_disabled)
-                    {}
-                    input
-                        type="hidden"
-                        name=(localized_translation_field_format_field_name())
-                        data-bind=(super::authoring::localized_format_signal_name(
-                            tab.value.as_str(),
-                            tab.field_key.as_str(),
-                            props.normalize_language.as_deref()
-                        ))
-                        data-attr:disabled=(source_disabled)
-                    {}
-                }
+                data-bind=(source_language_signal)
+                data-attr:disabled=(disabled_expr);
+            @for tab in &tabs {
+                input
+                    type="hidden"
+                    name=(localized_translation_target_language_field_name())
+                    value=(tab.lang)
+                    data-attr:disabled=(tab.target_disabled);
+                input
+                    type="hidden"
+                    name=(localized_translation_field_name_field_name())
+                    value=(tab.field_key)
+                    data-attr:disabled=(tab.source_disabled);
+                input
+                    type="hidden"
+                    name=(localized_translation_field_value_field_name())
+                    data-bind=(tab.field_signal)
+                    data-attr:disabled=(tab.source_disabled);
+                input
+                    type="hidden"
+                    name=(localized_translation_field_format_field_name())
+                    data-bind=(tab.format_signal)
+                    data-attr:disabled=(tab.source_disabled);
             }
         }
+    })
+}
+
+fn build_transport_tab_views(
+    props: &LocalizedTabsProps,
+    inactive_expr: &str,
+    source_language_signal: &str,
+) -> Vec<TransportTabView> {
+    let mut tabs = Vec::with_capacity(props.tabs.len());
+    for tab in &props.tabs {
+        let field_key = tab.field_key.trim();
+        if field_key.is_empty() {
+            continue;
+        }
+        let lang = localized_tabs_language(props, tab.value.as_str());
+        let quoted_lang = quoted_js(lang.as_str());
+        tabs.push(TransportTabView {
+            target_disabled: format!(
+                "{inactive_expr} || ${source_language_signal} === {quoted_lang} ? 'true' : null"
+            ),
+            source_disabled: format!(
+                "{inactive_expr} || ${source_language_signal} !== {quoted_lang} ? 'true' : null"
+            ),
+            field_signal: localized_field_signal_name(
+                tab.value.as_str(),
+                tab.field_key.as_str(),
+                props.normalize_language.as_deref(),
+            ),
+            format_signal: localized_format_signal_name(
+                tab.value.as_str(),
+                tab.field_key.as_str(),
+                props.normalize_language.as_deref(),
+            ),
+            lang,
+            field_key: field_key.to_owned(),
+        });
     }
+    tabs
 }

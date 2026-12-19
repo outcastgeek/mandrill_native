@@ -1,19 +1,34 @@
 //! Resource-specific renderer callbacks; all page and field DTOs remain canonical.
+
 use crate::{
     attachments::{MediaAttachmentManagerProps, MediaSurfaceMounts},
     definitions::{ResourceKind, ResourceSectionKey},
     forms::{LocalizedTabsProps, ResourceFormPageVM},
 };
+use effect_html::SharedHtml;
 use effect_server::Request;
-use maud::Markup;
 use std::{collections::BTreeMap, num::NonZeroU32, sync::Arc};
+
+/// Default semantic action variant emitted on `data-variant`.
+pub const ACTION_VARIANT_DEFAULT: &str = "default";
+/// Primary semantic action variant emitted on `data-variant`.
+pub const ACTION_VARIANT_PRIMARY: &str = "primary";
+/// Outline semantic action variant emitted on `data-variant`.
+pub const ACTION_VARIANT_OUTLINE: &str = "outline";
+/// Ghost semantic action variant emitted on `data-variant`.
+pub const ACTION_VARIANT_GHOST: &str = "ghost";
+/// Destructive semantic action variant emitted on `data-variant`.
+pub const ACTION_VARIANT_DESTRUCTIVE: &str = "destructive";
+
 /// Request and translation context shared with canonical media presenters.
 pub type ResourceRenderContext<'a> = crate::media::presentation::MediaRenderContext<'a>;
 /// Render localized form tabs within the callback lifetime.
-pub type LocalizedTabsRenderer<'a> = Arc<dyn Fn(&LocalizedTabsProps) -> Markup + Send + Sync + 'a>;
+pub type LocalizedTabsRenderer<'a> =
+    Arc<dyn Fn(&LocalizedTabsProps) -> SharedHtml + Send + Sync + 'a>;
 /// Render attachment-manager props within the callback lifetime.
 pub type MediaAttachmentManagerRenderer<'a> =
-    Arc<dyn Fn(&MediaAttachmentManagerProps) -> Markup + Send + Sync + 'a>;
+    Arc<dyn Fn(&MediaAttachmentManagerProps) -> SharedHtml + Send + Sync + 'a>;
+
 #[derive(Clone, Default)]
 /// Optional specialized widget renderers and explicit form defaults used while composing resource fields.
 pub struct ResourceFormRenderOptions<'a> {
@@ -24,6 +39,7 @@ pub struct ResourceFormRenderOptions<'a> {
     /// Explicit fallback row count for textarea/collection fields when `field.rows <= 0`.
     pub default_textarea_rows: Option<NonZeroU32>,
 }
+
 #[derive(Clone, Default)]
 /// Request context and labels supplied to a resource breadcrumb component.
 pub struct ResourcePageBreadcrumbProps<'a> {
@@ -35,25 +51,27 @@ pub struct ResourcePageBreadcrumbProps<'a> {
     pub dashboard_label: String,
     /// Current-page breadcrumb label.
     pub current: String,
-    /// CSS classes supplied to breadcrumb rendering.
+    /// Optional consumer class string supplied to breadcrumb rendering.
     pub class: String,
 }
+
 /// Render the resource breadcrumb from its prepared navigation props.
 pub type ResourceBreadcrumbRenderer =
-    Arc<dyn Fn(&ResourcePageBreadcrumbProps) -> Markup + Send + Sync>;
-/// Render a supplied message or class string into Maud markup.
-pub type ResourceTextRenderer<'a> = Arc<dyn Fn(&str) -> Markup + Send + Sync + 'a>;
-/// Render submit actions with the supplied layout class string.
+    Arc<dyn Fn(&ResourcePageBreadcrumbProps) -> SharedHtml + Send + Sync>;
+/// Render a supplied message or class string into `effect_html` [`SharedHtml`].
+pub type ResourceTextRenderer<'a> = Arc<dyn Fn(&str) -> SharedHtml + Send + Sync + 'a>;
+/// Render submit actions with the supplied optional consumer class string.
 pub type ResourceFormActionsRenderer =
-    Arc<dyn Fn(&[ManagementFormActionProps], &str) -> Markup + Send + Sync>;
+    Arc<dyn Fn(&[ManagementFormActionProps], &str) -> SharedHtml + Send + Sync>;
 /// Render the modal roots declared by the media mounts.
-pub type ResourceMediaRootsRenderer = Arc<dyn Fn(&MediaSurfaceMounts) -> Markup + Send + Sync>;
+pub type ResourceMediaRootsRenderer = Arc<dyn Fn(&MediaSurfaceMounts) -> SharedHtml + Send + Sync>;
 /// Build form attributes from the complete resource form page projection.
 pub type ResourceFormAttributesBuilder =
     Arc<dyn Fn(&ResourceFormPageVM) -> BTreeMap<String, String> + Send + Sync>;
 /// Resolve a section element ID from resource kind and section key.
 pub type ResourceSectionContainerID =
     Arc<dyn Fn(&ResourceKind, &ResourceSectionKey) -> String + Send + Sync>;
+
 #[derive(Clone, Default)]
 /// Request-bound form security values and optional shell rendering hooks.
 pub struct ResourcePageShellOptions<'a> {
@@ -80,8 +98,9 @@ pub struct ResourcePageShellOptions<'a> {
     /// Optional resolver for section element IDs.
     pub section_container_id: Option<ResourceSectionContainerID>,
 }
+
 #[derive(Clone, Debug)]
-/// Submit-button name, value, label, icon, and visual variant.
+/// Submit-button name, value, label, icon, and semantic variant.
 pub struct ManagementFormActionProps {
     /// Submitted field name identifying the selected action.
     pub name: String,
@@ -91,21 +110,23 @@ pub struct ManagementFormActionProps {
     pub label: String,
     /// Icon selector for the submit control.
     pub icon: String,
-    /// Shared component styling variant.
+    /// Semantic action variant emitted on `data-variant`.
     pub variant: &'static str,
 }
+
 impl Default for ManagementFormActionProps {
-    /// Create blank submit-button values with the shared default visual variant.
+    /// Create blank submit-button values with [`ACTION_VARIANT_DEFAULT`].
     fn default() -> Self {
         Self {
             name: String::new(),
             value: String::new(),
             label: String::new(),
             icon: String::new(),
-            variant: web_components::components::shared::VARIANT_DEFAULT,
+            variant: ACTION_VARIANT_DEFAULT,
         }
     }
 }
+
 #[derive(Clone, Debug, Default)]
 /// Target input synchronized from a select value or selected option data attribute.
 pub struct SelectOptionDataSyncField {
@@ -116,6 +137,7 @@ pub struct SelectOptionDataSyncField {
     /// Use the select value directly instead of a selected option data attribute.
     pub use_selected_value: bool,
 }
+
 #[derive(Clone, Debug, Default)]
 /// Consumer option value, label, and attributes before field-option projection.
 pub struct ResourceFieldOptionRecord {

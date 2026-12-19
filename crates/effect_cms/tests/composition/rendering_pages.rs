@@ -1,7 +1,7 @@
 use super::support::*;
 use effect::{Exit, effect_future, effect_sync, effect_try_sync};
 use effect_cms::{dashboards, definitions::*, rendering::*, resourcepages::*};
-use maud::html;
+use effect_html::{HtmlError, SharedHtml, html};
 use std::{collections::BTreeMap, sync::Arc};
 #[path = "../support/native_http.rs"]
 pub mod native_http;
@@ -233,12 +233,15 @@ fn resource_form_renderer_preserves_domain_attributes_and_editor_requirement() -
         ..Default::default()
     };
     assert!(resource_form_field_view(c, &field, &ResourceFormRenderOptions::default()).is_err());
-    field.prepared_editor = Some(html! {textarea name="body" {"prepared"}});
-    let markup = resource_form_field_view(c, &field, &ResourceFormRenderOptions::default())
-        .map_err(|e| e.to_string())?
-        .into_string();
+    field.prepared_editor = Some(SharedHtml::from_node(
+        html! { textarea name="body" { "prepared" } },
+    ));
+    let field_node = resource_form_field_view(c, &field, &ResourceFormRenderOptions::default())
+        .map_err(|e| e.to_string())?;
+    let markup = effect_cms::render_html_to_string(&field_node).map_err(|e| e.to_string())?;
+    assert!(markup.contains("<ui-field"));
     assert!(markup.contains("data-client:custom=\"&lt;value&gt;&amp;&quot;\""));
-    assert!(markup.contains("<textarea"));
+    assert!(markup.contains("<textarea name=\"body\">prepared</textarea>"));
     let textarea = ResourceFieldVM {
         kind: ResourceFieldKind::new(RESOURCE_FIELD_KIND_TEXT_AREA),
         name: "summary".into(),
@@ -253,11 +256,14 @@ fn resource_form_renderer_preserves_domain_attributes_and_editor_requirement() -
         default_textarea_rows: Some(std::num::NonZeroU32::MIN.saturating_add(3)),
         ..Default::default()
     };
-    let textarea_markup = resource_form_field_view(c, &textarea, &textarea_options)
-        .map_err(|e| e.to_string())?
-        .into_string();
+    let textarea_node =
+        resource_form_field_view(c, &textarea, &textarea_options).map_err(|e| e.to_string())?;
+    let textarea_markup =
+        effect_cms::render_html_to_string(&textarea_node).map_err(|e| e.to_string())?;
+    assert!(textarea_markup.contains("<ui-field"));
+    assert!(textarea_markup.contains("<ui-textarea>"));
     assert!(textarea_markup.contains("rows=\"4\""));
-    let actions = management_form_submit_actions(
+    let actions_node = management_form_submit_actions(
         &[ManagementFormActionProps {
             name: FORM_SUBMIT_ACTION_FIELD_NAME.into(),
             value: "publish".into(),
@@ -265,19 +271,29 @@ fn resource_form_renderer_preserves_domain_attributes_and_editor_requirement() -
             ..Default::default()
         }],
         "",
-    )
-    .into_string();
+    );
+    let actions = effect_cms::render_html_to_string(&actions_node).map_err(|e| e.to_string())?;
+    assert!(actions.contains("<ui-button>"));
     assert!(actions.contains("data-localized-submit-control"));
     assert!(
         actions.contains("name=\"submit_action\"")
             || actions.contains(&format!("name=\"{FORM_SUBMIT_ACTION_FIELD_NAME}\""))
     );
     assert!(actions.contains("value=\"publish\""));
+    for rendered in [&markup, &textarea_markup, &actions] {
+        assert!(!rendered.contains("class="), "unexpected class attr: {rendered}");
+        for tailwind in ["border-border", "bg-primary", "bg-success", "rounded-md"] {
+            assert!(
+                !rendered.contains(tailwind),
+                "unexpected Tailwind class {tailwind} in {rendered}"
+            );
+        }
+    }
     Ok(())
 }
 
 #[test]
-fn approved_maud_attribute_spread_escapes_values_and_rejects_invalid_names() {
+fn effect_html_attribute_spread_escapes_values_and_rejects_invalid_names() -> Result<(), String> {
     let attrs = BTreeMap::from([
         (
             "data-on:click".to_owned(),
@@ -285,14 +301,32 @@ fn approved_maud_attribute_spread_escapes_values_and_rejects_invalid_names() {
         ),
         ("data-plugin".into(), "custom".into()),
     ]);
-    let html = web_components::html! {button class="fixed" ..(&attrs) {"Run"}}.into_string();
+    let html = effect_cms::render_html_to_string(&html! {
+        button class="fixed" ..attrs { "Run" }
+    })
+    .map_err(|error| error.to_string())?;
     assert!(html.contains("data-on:click=\"a &lt; b &amp;&amp; c == &quot;yes&quot;\""));
+    assert!(html.contains("data-plugin=\"custom\""));
     assert!(html.contains("class=\"fixed\""));
     for name in ["", "two names", "bad=key", "bad>key", "bad/key", "bad\"key"] {
         let bad = BTreeMap::from([(name, "value")]);
-        let caught = std::panic::catch_unwind(|| web_components::html! {div ..(&bad) {}});
-        assert!(caught.is_err(), "accepted invalid attribute name {name:?}");
+        let rendered = effect_cms::render_html_to_string(&html! { div ..bad {} });
+        assert_eq!(
+            rendered,
+            Err(HtmlError::InvalidAttributeName),
+            "accepted invalid attribute name {name:?}"
+        );
     }
+    assert_eq!(
+        effect_cms::render_html_to_string(&html! { a href="javascript:alert(1)" { "Bad" } }),
+        Err(HtmlError::UnsafeUrl)
+    );
+    let unsafe_attrs = BTreeMap::from([("href", "javascript:alert(1)")]);
+    assert_eq!(
+        effect_cms::render_html_to_string(&html! { a ..unsafe_attrs { "Bad" } }),
+        Err(HtmlError::UnsafeUrl)
+    );
+    Ok(())
 }
 
 #[test]
@@ -357,7 +391,7 @@ fn search_and_pagination_deliver_ordered_native_sse_events() -> Result<(), Strin
     );
     assert_eq!(resource_search_sse_url("/%ZZ"), "/%ZZ");
     let handler: native_http::Handler<String> = Arc::new(|_| {
-        effect_try_sync! {body: || write_resource_search_replacement("#items", html!{div {"one\ntwo"}}, "next", "/items?page=2&patch=replace", "loading", "hasMore", true).map_err(|error| error.to_string())}
+        effect_try_sync! {body: || write_resource_search_replacement("#items", SharedHtml::from_node(html! { div { "one\ntwo" } }), "next", "/items?page=2&patch=replace", "loading", "hasMore", true).map_err(|error| error.to_string())}
     });
     let response = native_http::deliver(handler, Arc::new(|e| e.to_string()), |e| e.to_string())?;
     assert_eq!(response.status, http::StatusCode::OK);
@@ -384,7 +418,7 @@ fn search_and_pagination_deliver_ordered_native_sse_events() -> Result<(), Strin
     assert!(!response.body.contains("patch=replace"));
     for has_more in [true, false] {
         let handler: native_http::Handler<String> = Arc::new(move |_| {
-            effect_try_sync! {body: move || write_paginated_component_stream("#items", &[html!{p {"first"}}, html!{p {"second"}}], "/items?page=3", "next", "loading", "hasMore", has_more).map_err(|error| error.to_string())}
+            effect_try_sync! {body: move || write_paginated_component_stream("#items", &[SharedHtml::from_node(html! { p { "first" } }), SharedHtml::from_node(html! { p { "second" } })], "/items?page=3", "next", "loading", "hasMore", has_more).map_err(|error| error.to_string())}
         });
         let response =
             native_http::deliver(handler, Arc::new(|e| e.to_string()), |e| e.to_string())?;
@@ -524,7 +558,7 @@ fn prepare_form_reply_memory(
 }
 
 #[test]
-fn prepared_form_and_maud_reply_cross_the_native_http_boundary() -> Result<(), String> {
+fn prepared_form_and_effect_html_reply_cross_the_native_http_boundary() -> Result<(), String> {
     use effect::memory::{BufferView, Bytes, MemoryError};
     use effect::{effect, effect_from_result};
     use effect_cms::forms::InitializeForm;
@@ -532,6 +566,7 @@ fn prepared_form_and_maud_reply_cross_the_native_http_boundary() -> Result<(), S
 
     let total = Bytes::new(128 * 1024);
     let (forms, output, memory) = prepare_form_reply_memory(total)?;
+    let rollback_output = output.clone();
     let form_policy = prepared_form_policy();
 
     let response = native_http::deliver_at(
@@ -571,7 +606,8 @@ fn prepared_form_and_maud_reply_cross_the_native_http_boundary() -> Result<(), S
                         let mut output = output.try_checkout().map_err(ServerError::Memory)?;
                         output.clear();
                         let markup = html! { h1 { "<news>" } };
-                        write_maud_markup(&mut output, markup, Bytes::new(4096)).map_err(ServerError::Memory)?;
+                        write_html_node(&mut output, &markup)
+                            .map_err(|error| ServerError::Invalid(error.to_string()))?;
                         let held = BufferView::new(output.share());
                         Ok(effect_server::reply! { lease(held, http::HeaderValue::from_static("text/html")); })
                     },
@@ -596,6 +632,22 @@ fn prepared_form_and_maud_reply_cross_the_native_http_boundary() -> Result<(), S
         response.body
     );
     assert_eq!(response.body, "<h1>&lt;news&gt;</h1>");
+    let mut rollback_buf = rollback_output
+        .try_checkout()
+        .map_err(|error| error.to_string())?;
+    rollback_buf.clear();
+    rollback_buf
+        .extend_from_slice(b"prefix:")
+        .map_err(|error| error.to_string())?;
+    let oversized = "x".repeat(1024);
+    let overflow = write_html_node(&mut rollback_buf, &html! { p { (oversized) } });
+    assert!(matches!(
+        overflow,
+        Err(HtmlError::BudgetExceeded { requested, limit })
+            if requested.get() > limit.get() && limit == Bytes::new(1024)
+    ));
+    assert_eq!(rollback_buf.as_slice(), b"prefix:");
+    drop(rollback_buf);
     assert_eq!(memory.report().reserved, total);
     Ok(())
 }

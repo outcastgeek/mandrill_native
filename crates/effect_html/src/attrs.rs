@@ -2095,6 +2095,18 @@ impl AttrValue for std::borrow::Cow<'_, str> {
     }
 }
 
+impl AttrValue for std::sync::Arc<str> {
+    #[inline]
+    fn as_attr_str(&self) -> Option<&str> {
+        Some(self.as_ref())
+    }
+
+    #[inline]
+    fn write_escaped_attr_into(&self, sink: &mut HtmlSink<'_>) {
+        sink.write_escaped_attr(self.as_ref());
+    }
+}
+
 macro_rules! impl_display_attr_values {
     ($($ty:ty),* $(,)?) => {
         $(
@@ -2475,5 +2487,200 @@ impl<A: HtmlAttr> HtmlAttr for RemapDatastarEventAttr<'_, A> {
         if eq_ascii_ci(event, self.to_event) {
             self.inner.emit_event_parts(self.from_event, sink, first);
         }
+    }
+}
+
+/// Emit/merge helpers shared by ordered attribute-pair collections (`BTreeMap`, slices, `Vec`).
+fn emit_pair_non_merged(name: &str, value: &str, sink: &mut HtmlSink<'_>) {
+    DynamicAttr { name, value }.emit_non_merged(sink);
+}
+
+impl<K: AsRef<str>, V: AsRef<str>> HtmlAttr for std::collections::BTreeMap<K, V> {
+    fn emit_non_merged(&self, sink: &mut HtmlSink<'_>) {
+        for (name, value) in self {
+            emit_pair_non_merged(name.as_ref(), value.as_ref(), sink);
+        }
+    }
+
+    fn has_class(&self) -> bool {
+        self.iter().any(|(k, v)| {
+            DynamicAttr {
+                name: k.as_ref(),
+                value: v.as_ref(),
+            }
+            .has_class()
+        })
+    }
+
+    fn emit_class_parts(&self, sink: &mut HtmlSink<'_>, first: &mut bool) {
+        for (k, v) in self {
+            DynamicAttr {
+                name: k.as_ref(),
+                value: v.as_ref(),
+            }
+            .emit_class_parts(sink, first);
+        }
+    }
+
+    fn has_style(&self) -> bool {
+        self.iter().any(|(k, v)| {
+            DynamicAttr {
+                name: k.as_ref(),
+                value: v.as_ref(),
+            }
+            .has_style()
+        })
+    }
+
+    fn emit_style_parts(&self, sink: &mut HtmlSink<'_>, first: &mut bool) {
+        for (k, v) in self {
+            DynamicAttr {
+                name: k.as_ref(),
+                value: v.as_ref(),
+            }
+            .emit_style_parts(sink, first);
+        }
+    }
+
+    fn has_datastar_events(&self) -> bool {
+        self.iter().any(|(k, v)| {
+            DynamicAttr {
+                name: k.as_ref(),
+                value: v.as_ref(),
+            }
+            .has_datastar_events()
+        })
+    }
+
+    fn visit_event_names(&self, visitor: &mut dyn FnMut(&str)) {
+        for (k, v) in self {
+            DynamicAttr {
+                name: k.as_ref(),
+                value: v.as_ref(),
+            }
+            .visit_event_names(visitor);
+        }
+    }
+
+    fn emit_event_parts(&self, event: &str, sink: &mut HtmlSink<'_>, first: &mut bool) {
+        for (k, v) in self {
+            DynamicAttr {
+                name: k.as_ref(),
+                value: v.as_ref(),
+            }
+            .emit_event_parts(event, sink, first);
+        }
+    }
+}
+
+impl<K: AsRef<str>, V: AsRef<str>> HtmlAttr for [(K, V)] {
+    fn emit_non_merged(&self, sink: &mut HtmlSink<'_>) {
+        for (name, value) in self {
+            emit_pair_non_merged(name.as_ref(), value.as_ref(), sink);
+        }
+    }
+
+    fn has_class(&self) -> bool {
+        self.iter().any(|(k, v)| {
+            DynamicAttr {
+                name: k.as_ref(),
+                value: v.as_ref(),
+            }
+            .has_class()
+        })
+    }
+
+    fn emit_class_parts(&self, sink: &mut HtmlSink<'_>, first: &mut bool) {
+        for (k, v) in self {
+            DynamicAttr {
+                name: k.as_ref(),
+                value: v.as_ref(),
+            }
+            .emit_class_parts(sink, first);
+        }
+    }
+
+    fn has_style(&self) -> bool {
+        self.iter().any(|(k, v)| {
+            DynamicAttr {
+                name: k.as_ref(),
+                value: v.as_ref(),
+            }
+            .has_style()
+        })
+    }
+
+    fn emit_style_parts(&self, sink: &mut HtmlSink<'_>, first: &mut bool) {
+        for (k, v) in self {
+            DynamicAttr {
+                name: k.as_ref(),
+                value: v.as_ref(),
+            }
+            .emit_style_parts(sink, first);
+        }
+    }
+
+    fn has_datastar_events(&self) -> bool {
+        self.iter().any(|(k, v)| {
+            DynamicAttr {
+                name: k.as_ref(),
+                value: v.as_ref(),
+            }
+            .has_datastar_events()
+        })
+    }
+
+    fn visit_event_names(&self, visitor: &mut dyn FnMut(&str)) {
+        for (k, v) in self {
+            DynamicAttr {
+                name: k.as_ref(),
+                value: v.as_ref(),
+            }
+            .visit_event_names(visitor);
+        }
+    }
+
+    fn emit_event_parts(&self, event: &str, sink: &mut HtmlSink<'_>, first: &mut bool) {
+        for (k, v) in self {
+            DynamicAttr {
+                name: k.as_ref(),
+                value: v.as_ref(),
+            }
+            .emit_event_parts(event, sink, first);
+        }
+    }
+}
+
+impl<K: AsRef<str>, V: AsRef<str>> HtmlAttr for Vec<(K, V)> {
+    fn emit_non_merged(&self, sink: &mut HtmlSink<'_>) {
+        self.as_slice().emit_non_merged(sink);
+    }
+
+    fn has_class(&self) -> bool {
+        self.as_slice().has_class()
+    }
+
+    fn emit_class_parts(&self, sink: &mut HtmlSink<'_>, first: &mut bool) {
+        self.as_slice().emit_class_parts(sink, first);
+    }
+
+    fn has_style(&self) -> bool {
+        self.as_slice().has_style()
+    }
+
+    fn emit_style_parts(&self, sink: &mut HtmlSink<'_>, first: &mut bool) {
+        self.as_slice().emit_style_parts(sink, first);
+    }
+
+    fn has_datastar_events(&self) -> bool {
+        self.as_slice().has_datastar_events()
+    }
+
+    fn visit_event_names(&self, visitor: &mut dyn FnMut(&str)) {
+        self.as_slice().visit_event_names(visitor);
+    }
+
+    fn emit_event_parts(&self, event: &str, sink: &mut HtmlSink<'_>, first: &mut bool) {
+        self.as_slice().emit_event_parts(event, sink, first);
     }
 }

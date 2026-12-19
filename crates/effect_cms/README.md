@@ -18,7 +18,8 @@ API designs or product behavior.
 - **Architecture.** The non-actor owner/capability rules in
   `scratch/docs/architecture/rust-non-actor` are mandatory. Go `internal`
   privacy/facade layers are not reproduced as Rust owners.
-- **HTML.** Every HTML-producing path uses Maud; manual HTML construction is
+- **HTML.** Every HTML-producing path uses `effect_html` (`html!` and unstyled
+  `@ui-sdk/web` custom-element components); manual HTML construction is
   forbidden, including Datastar/SSE fragments.
 - **Sequencing.** No test writing or execution until 100% of implementation code
   is in place. The current implementation phase also defers routine builds, checks and lints.
@@ -46,17 +47,17 @@ over declarations. These constructors preserve the application's validation,
 access, persistence and provider callbacks.
 
 Configure prepared body and reply buffers on Server endpoints that need them.
-`ResourcePageRenderer::reply_prepared` selects the existing Maud page renderer.
+`ResourcePageRenderer::reply_prepared` selects the existing `effect_html` page renderer.
 `definition_reply_prepared` claims the output before its selected list, detail or
 dashboard query and page producer. `reply_prepared_with` accepts the application's
 own effectful page-model source and applies the same output lifetime.
-`render_prepared_maud_reply` invokes a consumer renderer after taking the
+`render_prepared_html_reply` invokes a consumer renderer after taking the
 response's output buffer. For direct encoding into a caller-owned buffer,
-`write_maud_markup` appends native markup and preserves the output prefix on
-refusal. These adapters account for the native Maud string and the full output
-slot while both are live. Renderers own any intermediate work before returning
-markup. `prepared_cms_search_stream` writes existing Maud components and
-prepared signal text into leased Datastar frames from the CMS capability.
+`write_html_node` streams `effect_html` nodes directly into the regional buffer
+with zero intermediate `String` allocation and preserves the output prefix on
+refusal. Renderers own any intermediate work before returning `HtmlNode` /
+`SharedHtml` values. `prepared_cms_search_stream` writes `effect_html` components
+and prepared signal text into leased Datastar frames from the CMS capability.
 
 `LocalizedAuthoringService::with_prepared_memory` selects the shared decoded form
 owner for the existing authoring handler. Where a Gemini provider is selected,
@@ -145,7 +146,7 @@ implemented and is not inventory evidence.
 | `internal/authoring` | `authoring` | crate root | WP16 | implementation complete; bounded source review, runtime verification deferred |
 | `internal/rendering` | `rendering` | crate root | WP17 | existing list/detail producers reused; full dashboard composition and publication implemented |
 | `internal/dashboards` | `dashboards` | crate root | WP17 | canonical data/builders reused; card/page/query-aware service implemented |
-| `internal/resourcepages` | `resourcepages` | crate root | WP17 | Maud templates, native renderer/layout and ordered SSE publication implemented |
+| `internal/resourcepages` | `resourcepages` | crate root | WP17 | `effect_html` + `@ui-sdk/web` templates, native renderer/layout and ordered SSE publication implemented |
 | `internal/seo` | `seo` | crate root | WP18 | head/structured/sitemap publication reused; native origin, formatting and effect projection complete |
 
 Relations (W19–W22) have no standalone source owner: they live in
@@ -487,7 +488,7 @@ the historical notes below.
 - Description JSON accepts byte input, adapts string tokens and unmatched
   surrogates, and retains iterative skipping, structural-depth and trailing-content
   validation. Token processing is linear; no recursive value tree is constructed.
-- JSON conversion occurs at serialization. Standard Maud projects values to UTF8
+- JSON conversion occurs at serialization. Standard `effect_html` projects values to UTF8
   only for presentation and retains HTML escaping; stored values and callback
   inputs are not normalized by rendering. No renderer fork is used.
 
@@ -1102,7 +1103,7 @@ with localization through a neutral private helper; no second parser is introduc
 Sanitizer URLs now validate authority, IPv6/zone and port syntax, lowercase schemes,
 and serialize path/fragment components while retaining valid original escapes.
 Raw queries and opaque URLs retain their source handling. Existing supported empty-host,
-relative and userinfo cases are retained. HTML remains produced by Maud for authored
+relative and userinfo cases are retained. HTML remains produced by `effect_html` for authored
 components and html5ever for sanitized content. Native serializer spelling and malformed
 HTML token recovery may differ from Go's token renderer; no manual HTML construction,
 dependency fork or replacement tokenizer is introduced.
@@ -1215,7 +1216,7 @@ that label contract only.
 
 Localized controls now publish the source rich-editor enhancement attributes, retain
 the separate authoring wrapper around tabs and transport controls, and use the
-localized tab-list fallback key. Maud owns all markup. The localized widget's maps
+localized tab-list fallback key. `effect_html` owns all markup. The localized widget's maps
 have fixed internal key sets, forwarded explicitly; arbitrary generic field maps
 remain part of WP17 resource-page rendering, not a missing localized-tabs API.
 No renderer fork or manual HTML assembly was introduced.
@@ -1303,7 +1304,7 @@ request-aware translation port and source scope/hero precedence. Picker publicat
 retains its image kind, hero role, request-bound resolver and page-count callback for
 the concrete presentation producer.
 
-The management list factory now invokes its optional Maud renderer after assembling
+The management list factory now invokes its optional `effect_html` renderer after assembling
 the canonical list page. Construction remains lazy. Its direct item projection skips
 blank IDs, trims links, uses the source URL summary and preview, and includes translated
 kind/status metadata plus edit/delete actions and delete confirmation. This projection
@@ -1318,12 +1319,12 @@ freshly compiler-verified.
 The preserved presentation checkpoint is now integrated with the current byte-form,
 asset, content and rendering contracts. The complete picker, library, attachment
 manager, inline-create/preview, shortcode, fragment-action and content-media template
-set uses Maud and imports the canonical `web_components` controls directly. Missing
-standard HTML, ARIA and Datastar attributes are implemented in the existing shared
-renderers (button, input, select, form, collapsible, dialog, drawer, checkbox, stepper
-and chevron icon). The generic CMS adapter layer has been removed. Only named
+set uses `effect_html` and imports the canonical `@ui-sdk/web` controls (`effect_html::ui_sdk`) directly. Standard
+HTML, ARIA and Datastar attributes flow through `effect_html`'s attribute engine
+onto `@ui-sdk/web` custom elements (button, input, select, field, dialog, checkbox,
+token input, date/time pickers, and tabs). The generic CMS adapter layer has been removed. Only named
 picker-create, shortcode-action and media-mode compositions retain media-specific
-markers and theme state, using shared button class builders. Native
+`data-cms-part` markers and semantic state attributes. Native
 UTF-8 text projection occurs at presentation/JSON boundaries; original store values,
 attachment selections and consumer URL callbacks retain their bytes.
 
@@ -1347,7 +1348,7 @@ its remaining service/page work stays in WP17. Existing URL serialization and th
 single-string formatter are reused at the dashboard boundary.
 
 Demo plans now provide deterministic namespace IDs, mutable consumer-store upserts,
-hero-first asset/attachment seeding, shortcode insertion through Maud, featured-video
+hero-first asset/attachment seeding, shortcode insertion through `effect_html`, featured-video
 and collection JSON, and shared-spec lookup. They create no CMS persistence backend.
 Production dependencies reuse resolved SHA-1 and UUID-v5 support for deterministic IDs.
 
@@ -1412,7 +1413,7 @@ full frame/page options project into existing list/detail builders without repla
 their query, SEO or stage logic.
 
 Resource pages now render the complete supplied form/list/detail/dashboard template
-set with Maud and direct shared controls. Field rendering consumes the canonical
+set with `effect_html` and unstyled `@ui-sdk/web` controls. Field rendering consumes the canonical
 `ResourceFieldVM.attrs`, relation controls, localized tabs, media managers, prepared
 editors and declared options. A missing required typed editor returns its named
 native render error at the field-render step. Form publication carries that failure
@@ -1421,16 +1422,15 @@ Optional page overrides, shell callbacks, CSRF values, section-container IDs and
 layout fallback behavior remain explicit. List/detail layout props retain the shared
 `SEOView` produced by the existing SEO integration.
 
-Ordinary templates import `maud::html` from stock Maud. Templates that use
-`..(&attributes)` import `web_components::html` or call `web_components::html!`
-directly. Shared controls use the same macro through `crate::html!`. Both use
-the stock Maud runtime. Attribute spreads use Maud escaping for names and
-values and reject invalid attribute names. Shared input, textarea,
-select/options, form, button, fieldset and resource layout controls now retain complete
-attribute maps, including caller-defined option synchronization data. Generic resource
-layouts, command-search input, icon-button compositions and date/time locale preference
-resolution live in `web_components`; CMS owns resource-specific composition. There is
-no duplicated control adapter layer or manually assembled fragment HTML.
+Templates import `effect_html::html` and unstyled `@ui-sdk/web` components from
+`effect_html::ui_sdk`. Attribute spreads (`..attrs`) are natively supported by
+`effect_html::html!`, merge `class`, `style`, and `data-on:*` handlers without heap
+allocation, escape attribute values, sanitize URL attributes, and return typed
+`effect_html::HtmlError` refusals on invalid attribute names or unsafe URLs. Shared
+input, textarea, select/options, button, checkbox, field, tabs, and dialog controls
+retain complete attribute maps, including caller-defined option synchronization data,
+via `effect_html::ui_sdk`; CMS owns resource-specific semantic composition (`data-cms-part`).
+There is no duplicated control adapter layer or manually assembled fragment HTML.
 
 Search replacement and incremental pagination reuse shared Datastar framing. Native
 body programs write and flush events in source order; terminal delivery, cancellation,
@@ -1452,7 +1452,7 @@ runtime verified. Historical private checks cover only their original snapshots.
 The existing SEO head, structured JSON-LD/video metadata, sitemap document/index,
 lastmod normalization and private validated publication stages remain canonical.
 Page/document/index validators mutate the value that is published and preserve the
-original validation cause. Head fragments continue through Maud, and structured data
+original validation cause. Head fragments continue through `effect_html` (using `@ld_json` for script-breakout-safe JSON-LD), and structured data
 uses the existing HTML-safe JSON serializer.
 
 Three actual remaining gaps were corrected. Hreflang origin selection now uses the
@@ -1511,7 +1511,7 @@ claims retain their one-shot consumption. Form preparation consumes the optional
 lookup result and preserves its missing/rejected/unavailable/failed branches, scoped
 selection availability, canonical transport collision checks, rejected transport,
 row identity/actions and supplied row renderer. The relation control now delegates
-input/select/button rendering to `web_components`, retaining complete admitted client
+input/select/button rendering to `effect_html::ui_sdk` (`@ui-sdk/web`), retaining complete admitted client
 attribute maps. Source-generated search/previous/next IDs and localized submit attrs
 remain on the actual controls, including the pagination focus targets.
 
@@ -1610,7 +1610,7 @@ This supersedes the earlier deferred-compiler statements for the current library
 source, without turning historical source-only evidence into runtime evidence.
 
 Compiler corrections moved the SHA-1 dependency into the dependency table, repaired
-one Maud delimiter and duplicate declarations, supplied native Effect Send/environment
+one template delimiter and duplicate declarations, supplied native Effect Send/environment
 bounds, matched existing shared component signatures, and retained owned callback/form
 values across effect boundaries. The demo seed still processes hero first and the
 first occurrence of each remaining key in order, now through native sequential

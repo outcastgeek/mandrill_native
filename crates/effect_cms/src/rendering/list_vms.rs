@@ -6,7 +6,7 @@
 //! chip and breadcrumb contracts are re-exported from their owning modules rather
 //! than redefined.
 
-use maud::Markup;
+use effect_html::SharedHtml;
 
 use crate::definitions::{
     ResourceFieldKey, ResourceFilterKey, ResourceKind, ResourceRouteSet, ResourceSectionKey,
@@ -116,7 +116,7 @@ impl Eq for ListPaginationVM {}
 #[derive(Clone, Debug, Default)]
 pub struct ResourceMetaVM {
     /// A prepared metadata component, when the consumer supplied one.
-    pub component: Option<Markup>,
+    pub component: Option<SharedHtml>,
     /// Localized meta label.
     pub label: String,
     /// Meta value.

@@ -18,7 +18,7 @@ pub const SOURCES: &[(&str, u64)] = &[
     ("extension_sql.rs", 0x7591da0baff11a40),
     ("extension_support.rs", 0x61254fbf5daf9450),
     ("extension_web.rs", 0x6b8746b2dc62b20d),
-    ("html_expand.rs", 0xd2796cdfa0fc6d45),
+    ("html_expand.rs", 0x9d041620c31cceff),
     ("lib.rs", 0x9ad15088f77f42e3),
     ("memory_expand.rs", 0x29c3907cdde95de1),
     ("ownership_expand.rs", 0x9a5ca8f01125f9ab),

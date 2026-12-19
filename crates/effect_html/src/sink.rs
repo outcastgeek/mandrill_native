@@ -56,7 +56,7 @@ pub struct SplitMetrics {
 }
 
 /// Opaque rollback cursor captured via [`HtmlSink::checkpoint`].
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SinkCheckpoint {
     prefix_len: usize,
     suffix_len: usize,

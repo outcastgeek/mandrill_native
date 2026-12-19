@@ -43,7 +43,7 @@
 //! # HTML
 //!
 //! This owner produces no HTML: a form item and the manager props are data for the
-//! rendering owners, and [`media_shortcode`] is shortcode text, not markup, so Maud
+//! rendering owners, and [`media_shortcode`] is shortcode text, not markup, so `effect_html`
 //! is not involved and nothing is assembled, escaped or formatted as HTML here.
 //!
 //! # Dependencies

@@ -1,7 +1,7 @@
 //! Protected media management endpoints and mutation recovery.
 use effect::{Defect, Effect, effect, effect_die, effect_map_error, effect_sync};
 use effect_server::{Reply, Request};
-use maud::Markup;
+use effect_html::SharedHtml;
 use std::sync::Arc;
 
 /// Resolve an optionally configured service when a request flow needs it.
@@ -35,7 +35,7 @@ pub type MediaAccessGuard<E, R> =
     Arc<dyn Fn(&Request, bool) -> Effect<Option<Reply<E, R>>, E, R> + Send + Sync>;
 /// Publish an optional rendered media page as a native reply.
 pub type MediaHTMLWriter<E, R> =
-    Arc<dyn Fn(&Request, Option<Markup>) -> Effect<Reply<E, R>, E, R> + Send + Sync>;
+    Arc<dyn Fn(&Request, Option<SharedHtml>) -> Effect<Reply<E, R>, E, R> + Send + Sync>;
 /// Check whether an asset identity exists through a consumer effect.
 pub type MediaItemExists<E, R> = Arc<dyn Fn(InputBytes) -> Effect<bool, E, R> + Send + Sync>;
 

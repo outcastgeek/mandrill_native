@@ -387,9 +387,19 @@ fn build_management_options(
         })),
         csrf_token: None,
         csrf_field_name: None,
-        render_html: Some(Arc::new(
-            |_, markup| effect_sync! {once;body:move||effect_server::reply!{html(effect_server::HtmlContent::trusted(markup.unwrap_or_default().into_string()))}},
-        )),
+        render_html: Some(Arc::new(|_, markup| {
+            let rendered = markup.as_ref().map_or_else(
+                || Ok(String::new()),
+                effect_cms::render_html_to_string,
+            );
+            effect_sync! {
+                once;
+                body: move || match rendered {
+                    Ok(html) => effect_server::reply! { html(effect_server::HtmlContent::trusted(html)) },
+                    Err(error) => effect_server::reply! { text(format!("render error: {error}")) },
+                }
+            }
+        })),
         render_picker: None,
         list_page: None,
         form_page: None,
@@ -441,7 +451,10 @@ fn fixture() -> Result<Fixture, String> {
                     effect_cms::resourcepages::ResourcePageRendererOptions::default(),
                 )
                 .form_page(request, page)
-                .unwrap_or_else(|error| maud::html! { (error.to_string()) })
+                .unwrap_or_else(|error| {
+                    let message = error.to_string();
+                    effect_html::SharedHtml::from_node(effect_html::html! { (message) })
+                })
             })),
             resolve_url: None,
             state: None,

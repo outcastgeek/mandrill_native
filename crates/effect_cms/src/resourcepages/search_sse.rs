@@ -9,14 +9,14 @@ use crate::{
     routing::RoutePathBuilder,
 };
 use effect::{JsonWriter, JsonWriterPolicy, SchemaIssue, SchemaIssueKind, memory::MemoryError};
+use effect_html::{HtmlError, SharedHtml};
 use effect_server::{Reply, Request};
-use maud::Markup;
 use std::collections::BTreeMap;
 use std::fmt;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 
-/// Typed failure validating pagination parameters or encoding Datastar search SSE signal JSON.
+/// Typed failure validating pagination parameters, encoding Datastar SSE HTML, or serializing signal JSON.
 #[derive(Debug)]
 pub enum SearchSseError {
     /// Pagination inputs were invalid or out of range.
@@ -29,6 +29,11 @@ pub enum SearchSseError {
         /// Underlying schema/memory error from JSON serialization.
         SchemaIssue,
     ),
+    /// Rendering an `effect_html` component or SSE frame failed.
+    Html(
+        /// Underlying `effect_html` validation or memory refusal.
+        HtmlError,
+    ),
 }
 
 impl fmt::Display for SearchSseError {
@@ -36,6 +41,7 @@ impl fmt::Display for SearchSseError {
         match self {
             Self::Pagination(error) => fmt::Display::fmt(error, formatter),
             Self::SignalEncoding(error) => fmt::Display::fmt(error, formatter),
+            Self::Html(error) => fmt::Display::fmt(error, formatter),
         }
     }
 }
@@ -45,6 +51,7 @@ impl std::error::Error for SearchSseError {
         match self {
             Self::Pagination(error) => Some(error),
             Self::SignalEncoding(error) => Some(error),
+            Self::Html(error) => Some(error),
         }
     }
 }
@@ -58,6 +65,12 @@ impl From<PaginationError> for SearchSseError {
 impl From<SchemaIssue> for SearchSseError {
     fn from(error: SchemaIssue) -> Self {
         Self::SignalEncoding(error)
+    }
+}
+
+impl From<HtmlError> for SearchSseError {
+    fn from(error: HtmlError) -> Self {
+        Self::Html(error)
     }
 }
 /// Query parameter selecting search replacement behavior.
@@ -124,16 +137,16 @@ pub fn is_resource_search_replace_request(request: Option<&Request>) -> bool {
 ///
 /// # Errors
 ///
-/// Returns [`SchemaIssue`] if the signal JSON exceeds representable [`JsonWriter`] bounds.
+/// Returns [`SearchSseError`] if HTML/SSE rendering or signal JSON encoding fails.
 pub fn write_resource_search_replacement<E: Send + 'static, R: Send + Sync + 'static>(
     selector: &str,
-    component: Markup,
+    component: SharedHtml,
     url_signal: &str,
     next_url: &str,
     loading_signal: &str,
     has_more_signal: &str,
     has_more: bool,
-) -> Result<Reply<E, R>, SchemaIssue> {
+) -> Result<Reply<E, R>, SearchSseError> {
     write_resource_search_replacement_with_mode(
         selector,
         component,
@@ -237,13 +250,13 @@ fn encode_signal_entries(
 ///
 /// # Errors
 ///
-/// Returns [`SchemaIssue`] if the signal JSON exceeds representable [`JsonWriter`] bounds.
+/// Returns [`SearchSseError`] if HTML/SSE rendering or signal JSON encoding fails.
 pub fn write_resource_search_replacement_with_mode<E: Send + 'static, R: Send + Sync + 'static>(
     selector: &str,
-    component: impl std::borrow::Borrow<Markup>,
+    component: impl std::borrow::Borrow<SharedHtml>,
     signals: &ResourceSearchReplacementSignals<'_>,
     mode: &str,
-) -> Result<Reply<E, R>, SchemaIssue> {
+) -> Result<Reply<E, R>, SearchSseError> {
     let ResourceSearchReplacementSignals {
         url_signal,
         next_url,
@@ -251,7 +264,7 @@ pub fn write_resource_search_replacement_with_mode<E: Send + 'static, R: Send + 
         has_more_signal,
         has_more,
     } = *signals;
-    let component: &Markup = std::borrow::Borrow::borrow(&component);
+    let component: &SharedHtml = std::borrow::Borrow::borrow(&component);
     let append_url = resource_append_sse_url(next_url);
     let mut ordered = BTreeMap::new();
     ordered.insert(url_signal, ReplacementSignalValue::Text(&append_url));
@@ -260,8 +273,8 @@ pub fn write_resource_search_replacement_with_mode<E: Send + 'static, R: Send + 
     let entries: Vec<_> = ordered.into_iter().collect();
     let payload = encode_signal_entries(&entries)?;
     Ok(event_stream_reply(vec![
-        component_patch_event(selector, mode, component),
-        signal_patch_event(&payload),
+        component_patch_event(selector, mode, component)?,
+        signal_patch_event(&payload)?,
     ]))
 }
 
@@ -269,19 +282,19 @@ pub fn write_resource_search_replacement_with_mode<E: Send + 'static, R: Send + 
 ///
 /// # Errors
 ///
-/// Returns [`SchemaIssue`] if the signal JSON exceeds representable [`JsonWriter`] bounds.
+/// Returns [`SearchSseError`] if HTML/SSE rendering or signal JSON encoding fails.
 pub fn write_paginated_component_stream<E: Send + 'static, R: Send + Sync + 'static>(
     selector: &str,
-    components: &[Markup],
+    components: &[SharedHtml],
     next_url: &str,
     url_signal: &str,
     loading_signal: &str,
     has_more_signal: &str,
     has_more: bool,
-) -> Result<Reply<E, R>, SchemaIssue> {
+) -> Result<Reply<E, R>, SearchSseError> {
     let mut events = Vec::with_capacity(components.len().saturating_add(1));
     for component in components {
-        events.push(component_patch_event(selector, "append", component));
+        events.push(component_patch_event(selector, "append", component)?);
     }
     let payload = if has_more {
         encode_signal_entries(&[
@@ -294,7 +307,7 @@ pub fn write_paginated_component_stream<E: Send + 'static, R: Send + Sync + 'sta
             (loading_signal, ReplacementSignalValue::Bool(false)),
         ])?
     };
-    events.push(signal_patch_event(&payload));
+    events.push(signal_patch_event(&payload)?);
     Ok(event_stream_reply(events))
 }
 /// Rendered page fragments, route inputs, and client signal names for append-stream publication.
@@ -315,8 +328,8 @@ pub struct ResourcePaginatedComponentStreamOptions {
     pub total: i64,
     /// Component selector targeted by each append patch.
     pub selector: String,
-    /// Already rendered Maud components emitted in supplied order.
-    pub components: Vec<Markup>,
+    /// Already constructed `effect_html` components emitted in supplied order.
+    pub components: Vec<SharedHtml>,
     /// Client signal receiving the next append URL when more pages remain.
     pub url_signal: String,
     /// Client loading signal cleared after component publication.
@@ -364,7 +377,7 @@ pub fn write_resource_paginated_component_stream<E: Send + 'static, R: Send + Sy
     } else {
         String::new()
     };
-    Ok(write_paginated_component_stream(
+    write_paginated_component_stream(
         &options.selector,
         &options.components,
         &next,
@@ -372,7 +385,7 @@ pub fn write_resource_paginated_component_stream<E: Send + 'static, R: Send + Sy
         &options.loading_signal,
         &options.has_more_signal,
         has_more,
-    )?)
+    )
 }
 
 /// Publish a resource list page through the canonical paginated append-stream writer.
@@ -386,10 +399,10 @@ pub fn write_resource_list_component_stream<E: Send + 'static, R: Send + Sync + 
     write_resource_paginated_component_stream(options)
 }
 
-/// Stream a bounded sequence of existing Maud components and signal data through
+/// Stream a bounded sequence of `effect_html` components and signal data through
 /// prepared native DATA backing. Each frame retains its lease through delivery.
 pub fn prepared_resource_search_stream<E: Send + 'static, R: Send + Sync + 'static>(
-    patches: (Arc<str>, Arc<str>, Arc<[Markup]>, Arc<str>),
+    patches: (Arc<str>, Arc<str>, Arc<[SharedHtml]>, Arc<str>),
     frames: Arc<effect::memory::SlotPool<'static, effect::memory::Buffer<'static>>>,
     maximum_components: std::num::NonZeroUsize,
     on_error: impl Fn(effect::memory::MemoryError) -> E + Send + Sync + 'static,
@@ -399,7 +412,7 @@ pub fn prepared_resource_search_stream<E: Send + 'static, R: Send + Sync + 'stat
 
 /// Render an ordered search event stream using the current prepared CMS environment.
 pub fn prepared_cms_search_stream<E, R>(
-    patches: (Arc<str>, Arc<str>, Arc<[Markup]>, Arc<str>),
+    patches: (Arc<str>, Arc<str>, Arc<[SharedHtml]>, Arc<str>),
     maximum_components: std::num::NonZeroUsize,
     on_error: impl Fn(effect::memory::MemoryError) -> E + Send + Sync + 'static,
 ) -> effect::Effect<Reply<E, R>, E, R>

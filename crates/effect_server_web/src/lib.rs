@@ -53,6 +53,8 @@ pub mod dashboard;
 pub mod database;
 /// Finite runtime status snapshots and scoped publication of diagnostic observations.
 pub mod diagnostics;
+/// Request-scoped `effect_html` integration.
+pub mod html;
 #[cfg(feature = "identity")]
 /// Explicit integration with selected Identity authentication and authorization services.
 pub mod identity;

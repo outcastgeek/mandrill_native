@@ -1,44 +1,61 @@
-//! Small media HTML primitives authored with Maud.
+//! Small media HTML primitives authored with `effect_html`.
 //!
-//! These preserve the source element identities, classes and hidden payload field
-//! names for the mount root, attachment payload inputs, preview frame, type badge
-//! and provider chip. The complete picker/library/manager templates compose these
-//! primitives and the existing shared component props.
+//! These preserve the source element identities, semantic `data-cms-part` hooks, and hidden
+//! payload field names for the mount root, attachment payload inputs, preview frame, type badge
+//! and provider chip without any hardcoded utility classes or inline styles.
 
+use super::render::non_empty;
 use super::view_text;
 
+use effect_html::{SharedHtml, html};
 use effect_server::Request;
-use maud::{Markup, html};
 
-use crate::attachments::MediaAttachmentFormItem;
-use crate::attachments::normalize_media_attachment_role;
+use crate::attachments::{MediaAttachmentFormItem, normalize_media_attachment_role};
 use crate::localization::TranslateKeyFunc;
 use crate::media::assets::{MEDIA_KIND_DOCUMENT, MEDIA_KIND_IMAGE, MEDIA_KIND_VIDEO};
 use crate::media::presentation::labels::media_kind_label;
 
 /// Render one empty mount root.
 #[must_use]
-pub fn media_mount_root(id: &str) -> Markup {
+pub fn media_mount_root(id: &str) -> SharedHtml {
     let id = id.trim();
     if id.is_empty() {
-        return Markup::default();
+        return SharedHtml::empty();
     }
-    html! { div id=(id) {} }
+    let id = id.to_owned();
+    SharedHtml::from_node(html! { div id=(id) data-cms-part="media-mount-root" {} })
 }
 
 /// Render the hidden attachment payload fields.
 #[must_use]
-pub fn media_attachment_payload_inputs(items: &[MediaAttachmentFormItem]) -> Markup {
-    html! {
-        @for (index, item) in items.iter().enumerate() {
-            input type="hidden" name="attachment_ids[]" value=(view_text(item.asset_id.trim()));
-            input type="hidden" name="attachment_positions[]" value=(index.to_string());
-            input type="hidden" name="attachment_roles[]" value=(media_payload_role(&item.role));
-            input type="hidden" name="attachment_titles[]" value=(view_text(item.title_override.trim()));
-            input type="hidden" name="attachment_captions[]" value=(view_text(item.caption.trim()));
-            input type="hidden" name="attachment_alts[]" value=(view_text(item.alt_override.trim()));
-        }
+pub fn media_attachment_payload_inputs(items: &[MediaAttachmentFormItem]) -> SharedHtml {
+    if items.is_empty() {
+        return SharedHtml::empty();
     }
+    let rows: Vec<(String, usize, String, String, String, String)> = items
+        .iter()
+        .enumerate()
+        .map(|(index, item)| {
+            (
+                view_text(item.asset_id.trim()),
+                index,
+                media_payload_role(&item.role),
+                view_text(item.title_override.trim()),
+                view_text(item.caption.trim()),
+                view_text(item.alt_override.trim()),
+            )
+        })
+        .collect();
+    SharedHtml::from_node(html! {
+        @for (asset_id, index, role, title, caption, alt) in &rows {
+            input type="hidden" name="attachment_ids[]" value=(asset_id);
+            input type="hidden" name="attachment_positions[]" value=(*index);
+            input type="hidden" name="attachment_roles[]" value=(role);
+            input type="hidden" name="attachment_titles[]" value=(title);
+            input type="hidden" name="attachment_captions[]" value=(caption);
+            input type="hidden" name="attachment_alts[]" value=(alt);
+        }
+    })
 }
 
 /// Render the media preview frame or its kind fallback.
@@ -51,29 +68,44 @@ pub fn media_preview_frame(
     kind: &str,
     class: &str,
     alt_fallback: &str,
-) -> Markup {
-    let preview_url = preview_url.trim();
+) -> SharedHtml {
+    let preview_url = preview_url.trim().to_owned();
+    let extra_class = class.trim().to_owned();
+    let kind_norm = match kind.trim().to_ascii_lowercase().as_str() {
+        MEDIA_KIND_VIDEO => MEDIA_KIND_VIDEO,
+        MEDIA_KIND_DOCUMENT => MEDIA_KIND_DOCUMENT,
+        _ => MEDIA_KIND_IMAGE,
+    };
     if !preview_url.is_empty() {
         let alt = if alt.trim().is_empty() {
             alt_fallback.trim().to_owned()
         } else {
             alt.trim().to_owned()
         };
-        let class = format!(
-            "aspect-video w-full rounded-2xl border border-border bg-muted object-cover {}",
-            class.trim()
-        );
-        return html! { img src=(preview_url) alt=(alt) class=(class.trim()); };
+        return SharedHtml::from_node(html! {
+            @let class_opt = non_empty(&extra_class);
+            img
+                src=(preview_url)
+                alt=(alt)
+                data-cms-part="media-preview-image"
+                data-media-kind=(kind_norm)
+                class=[class_opt];
+        });
     }
     let label = request.map_or_else(
         || normalized_kind_label(translate, kind),
         |request| media_kind_label(translate, request, kind),
     );
-    let class = format!(
-        "flex aspect-video w-full items-center justify-center rounded-2xl border border-dashed border-border bg-muted/20 px-4 text-center text-xs font-semibold uppercase tracking-[0.22em] text-muted-foreground {}",
-        class.trim()
-    );
-    html! { div class=(class.trim()) { (label) } }
+    SharedHtml::from_node(html! {
+        @let class_opt = non_empty(&extra_class);
+        div
+            data-cms-part="media-preview-fallback"
+            data-media-kind=(kind_norm)
+            class=[class_opt]
+        {
+            (label)
+        }
+    })
 }
 
 /// Render the media kind badge.
@@ -83,50 +115,51 @@ pub fn media_type_badge(
     translate: Option<&TranslateKeyFunc<Request>>,
     kind: &str,
     class: &str,
-) -> Markup {
+) -> SharedHtml {
     let label = request.map_or_else(
         || normalized_kind_label(translate, kind),
         |request| media_kind_label(translate, request, kind),
     );
-    let base = match kind.trim().to_ascii_lowercase().as_str() {
-        MEDIA_KIND_VIDEO => "border-border bg-info-muted text-info-foreground",
-        MEDIA_KIND_DOCUMENT => "border-border bg-warning-muted text-warning-foreground",
-        _ => "border-border bg-success-muted text-success-foreground",
+    let (kind_norm, tone) = match kind.trim().to_ascii_lowercase().as_str() {
+        MEDIA_KIND_VIDEO => (MEDIA_KIND_VIDEO, "info"),
+        MEDIA_KIND_DOCUMENT => (MEDIA_KIND_DOCUMENT, "warning"),
+        _ => (MEDIA_KIND_IMAGE, "success"),
     };
-    let class = format!("{base} {}", class.trim());
-    web_components::components::unstyled::badge::Badge(
-        &web_components::components::unstyled::badge::BadgeProps {
-            variant: web_components::components::shared::VARIANT_OUTLINE,
-            size: web_components::components::shared::SIZE_SM,
-            pill: true,
-            class: class.trim().into(),
-            ..Default::default()
-        },
-        html! {(label)},
-    )
+    let extra_class = class.trim().to_owned();
+    SharedHtml::from_node(html! {
+        @let class_opt = non_empty(&extra_class);
+        span
+            data-cms-part="media-type-badge"
+            data-variant="outline"
+            data-tone=(tone)
+            data-media-kind=(kind_norm)
+            class=[class_opt]
+        {
+            (label)
+        }
+    })
 }
 
 /// Render one provider chip.
 #[must_use]
-pub fn provider_chip(provider: &str, class: &str) -> Markup {
+pub fn provider_chip(provider: &str, class: &str) -> SharedHtml {
     let provider = provider.trim();
     if provider.is_empty() {
-        return Markup::default();
+        return SharedHtml::empty();
     }
-    let class = format!(
-        "border-primary/30 bg-primary/10 text-primary {}",
-        class.trim()
-    );
-    web_components::components::unstyled::badge::Badge(
-        &web_components::components::unstyled::badge::BadgeProps {
-            variant: web_components::components::shared::VARIANT_OUTLINE,
-            size: web_components::components::shared::SIZE_SM,
-            pill: true,
-            class: class.trim().into(),
-            ..Default::default()
-        },
-        html! {(provider)},
-    )
+    let provider = provider.to_owned();
+    let extra_class = class.trim().to_owned();
+    SharedHtml::from_node(html! {
+        @let class_opt = non_empty(&extra_class);
+        span
+            data-cms-part="media-provider-chip"
+            data-variant="outline"
+            data-tone="primary"
+            class=[class_opt]
+        {
+            (provider)
+        }
+    })
 }
 
 /// Render the kind label through the source key.
@@ -158,6 +191,3 @@ fn media_payload_role(role: impl AsRef<[u8]>) -> String {
         role
     }
 }
-
-/// Keep the source media-kind import referenced in the primitive label rule.
-const _: &str = MEDIA_KIND_IMAGE;

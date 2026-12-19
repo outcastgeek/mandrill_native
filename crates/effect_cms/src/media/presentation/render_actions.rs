@@ -1,6 +1,9 @@
 //! Source media fragment actions; strings here are JavaScript, never HTML.
+use super::render::non_empty;
 use super::{MediaFragmentButtonProps, media_mount_clear_only_action, media_scroll_lock_action};
 use crate::attachments::MediaAttachmentManagerProps;
+use effect_html::ui_sdk::UiButton;
+use effect_html::{SharedHtml, html};
 
 #[must_use]
 /// Build a GET or POST action, temporarily bypassing validation when submitting a selected owner form.
@@ -125,7 +128,7 @@ fn media_query_escape(value: &[u8]) -> String {
 
 #[must_use]
 /// Render a fragment-opening button, preserving a supplied click action before the canonical open action.
-pub fn media_fragment_button(p: &MediaFragmentButtonProps) -> maud::Markup {
+pub fn media_fragment_button(p: &MediaFragmentButtonProps) -> SharedHtml {
     let mut attributes: std::collections::BTreeMap<String, String> =
         p.button_attributes.iter().cloned().collect();
     let action = open_media_fragment_action(p.url.trim(), p.owner_form_id.trim());
@@ -136,6 +139,9 @@ pub fn media_fragment_button(p: &MediaFragmentButtonProps) -> maud::Markup {
         format!("{extra}; {action}")
     };
     attributes.insert("data-on:click".into(), action);
+    let form = attributes.remove("form");
+    let name = attributes.remove("name");
+    let value = attributes.remove("value");
     let variant = match p.variant.trim() {
         "primary" => "primary",
         "outline" => "outline",
@@ -155,15 +161,22 @@ pub fn media_fragment_button(p: &MediaFragmentButtonProps) -> maud::Markup {
         "xl" => "xl",
         _ => "sm",
     };
-    web_components::components::unstyled::button::Button(
-        &web_components::components::unstyled::button::ButtonProps {
-            button_type: "button",
-            variant,
-            size,
-            class: p.button_class.trim().into(),
-            attributes,
-            ..Default::default()
-        },
-        maud::html! {(p.label.trim())},
-    )
+    let button_class = p.button_class.trim().to_owned();
+    let label = p.label.trim().to_owned();
+    SharedHtml::from_node(html! {
+        @let class_opt = non_empty(&button_class);
+        UiButton
+            button-type="button"
+            name=[name]
+            value=[value]
+            form=[form]
+            data-cms-part="media-fragment-button"
+            data-variant=(variant)
+            data-size=(size)
+            class=[class_opt]
+            ..attributes
+        {
+            (label)
+        }
+    })
 }

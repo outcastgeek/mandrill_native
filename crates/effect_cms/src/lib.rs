@@ -34,8 +34,8 @@
 //!   migration, pool or connection.
 //! - Effectful behavior uses the workspace `Effect<A, E, R>` model and the
 //!   required effectful macros.
-//! - Every HTML-producing path uses Maud; manual HTML construction is not
-//!   permitted once rendering owners exist.
+//! - Every HTML-producing path uses `effect_html` (`html!` and unstyled `@ui-sdk/web`
+//!   components); manual HTML construction is not permitted once rendering owners exist.
 //!
 //! Prepared applications reserve their CMS workspaces at startup with
 //! [`PreparedCmsMemory`] and project the capability through [`HasCmsMemory`].
@@ -57,6 +57,8 @@ mod byte_text;
 mod composition;
 /// Shared media-type recognition and native merged-form initialization.
 mod form_media;
+/// Exact-sized regional HTML and Datastar rendering helpers.
+mod html_render;
 /// Shared JSON string-token compatibility at decoding boundaries.
 mod json_text;
 /// Startup backing carried by the caller's CMS effect environment.
@@ -69,6 +71,7 @@ pub use effect::__private::cms;
 
 pub use composition::*;
 pub use content::{PreparedCmsContent, PreparedCmsContentCapacity};
+pub use html_render::render_html_to_string;
 pub use memory::{
     CmsEventFrames, CmsMemoryCapacity, HasCmsMemory, PreparedCmsMemory, read_prepared_cms_form,
 };
@@ -105,7 +108,7 @@ pub mod mutations;
 pub mod queries;
 /// Rendering: W3 list page and W4 detail page production.
 pub mod rendering;
-/// Resource pages: canonical values, Maud composition, publication and SSE.
+/// Resource pages: canonical values, `effect_html` composition, publication and SSE.
 pub mod resourcepages;
 /// Routing: route sets, route paths, managed registration/protection, permission
 /// metadata synchronization and redirects (workflow W14).

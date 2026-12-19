@@ -135,7 +135,7 @@ body and an optional typed route; its earlier GET/SSE wrapper remains in use.
   plus result validation after each successful store operation.
 - `media_experience_rejects_missing_url_before_generic_executor_or_store_write`
   verifies the canonical media validation error reaches actual form rehydration and
-  the production Maud form renderer. It retains the typed ValidationError behind the
+  the production `effect_html` + `@ui-sdk/web` form renderer. It retains the typed ValidationError behind the
   consumer error's source chain. No store operation or command-result validator runs
   and no success redirect is emitted.
 - `media_experience_consumer_create_failure_never_publishes_success_or_mutation_result`

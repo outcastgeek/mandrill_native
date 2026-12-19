@@ -1,8 +1,10 @@
-//! Application-owned finite HTML rendering and optional native Maud integration.
+//! Application-owned finite HTML rendering and regional `effect_html` integration.
 //!
 //! Web supplies ownership/security boundaries, not labels or a dashboard product.
-//! Untrusted text uses the selected renderer's escaping operations. Native trusted
-//! markup crosses an explicit finite Server `HtmlContent` boundary.
+//! Untrusted text uses the selected renderer's escaping operations. Typed `effect_html::HtmlNode`
+//! trees render directly into preadmitted regional buffers via [`PreparedHtmlWriter::render_node`]
+//! and [`prepared_html_node`], while native trusted markup crosses an explicit finite Server
+//! `HtmlContent` boundary.
 
 use crate::effect_map;
 use effect::Effect;
@@ -46,14 +48,6 @@ impl<A: Send + 'static, E: Send + 'static, R: Send + Sync + 'static> Renderer<A,
                 map: |html| reply! { html(html) },
             }),
         }
-    }
-    /// Native Maud owns escaping and markup construction. Conversion transfers its
-    /// encoded finite String into Server's trusted markup, without a JSON intermediary.
-    #[cfg(feature = "maud")]
-    pub fn maud(render: impl Fn(A) -> Effect<maud::Markup, E, R> + Send + Sync + 'static) -> Self {
-        Self::new(move |model| {
-            effect_map! { program: render(model), map: |markup| HtmlContent::trusted(markup.into_string()), }
-        })
     }
 }
 
@@ -213,6 +207,20 @@ impl PreparedHtmlWriter<'_> {
         let _ = std::mem::DropGuard::dismiss(guard);
         Ok(())
     }
+
+    /// Render any typed `effect_html::HtmlNode` directly into this writer's preadmitted
+    /// regional output buffer with zero intermediate allocation and atomic rollback on error.
+    ///
+    /// # Errors
+    /// Returns [`effect_html::HtmlError`] on HTML security or budget refusal, or maps any
+    /// prior write failure on this writer into [`effect_html::HtmlError::Memory`] or
+    /// [`effect_html::HtmlError::Format`].
+    pub fn render_node<N: effect_html::HtmlNode>(
+        &mut self,
+        node: &N,
+    ) -> Result<(), effect_html::HtmlError> {
+        crate::html::write_into_prepared_writer(self, node)
+    }
 }
 
 /// Formatting adapter routing every text fragment through HTML escaping.
@@ -260,4 +268,34 @@ pub fn prepared_html_into<A, E: Send + 'static, R: Send + Sync + 'static>(
     }
     let view = BufferView::new(output.share());
     Ok(reply! { lease(view, HeaderValue::from_static("text/html; charset=utf-8")); })
+}
+
+/// Build a typed `effect_html::HtmlNode` from `model`, render it directly into `request`'s
+/// preadmitted regional output buffer, and transfer it zero-copy to HTTP.
+///
+/// # Errors
+/// Returns request output-buffer selection failure through `on_server`, model construction
+/// failure from `render`, or HTML security/budget refusal through `on_html`.
+pub fn prepared_html_node<A, N, E, R>(
+    request: &Request,
+    model: A,
+    render: impl FnOnce(A) -> Result<N, E>,
+    on_html: impl Fn(effect_html::HtmlError) -> E,
+    on_server: impl Fn(ServerError) -> E,
+) -> Result<Reply<E, R>, E>
+where
+    N: effect_html::HtmlNode,
+    E: Send + 'static,
+    R: Send + Sync + 'static,
+{
+    let output = request.take_prepared_output_buffer().map_err(&on_server)?;
+    prepared_html_into(
+        output,
+        model,
+        |model, writer| {
+            let node = render(model)?;
+            writer.render_node(&node).map_err(on_html)
+        },
+        on_server,
+    )
 }

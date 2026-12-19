@@ -3,6 +3,8 @@
 //! Strictly built for Rust `Effect<A, E, R>` applications:
 //! - Compact Maud-style `Tag/Component + Attrs + Children` macro (`html!`), zero-heap once-compiled
 //!   components (`#[html_component]`), and standalone attribute bundles (`html_attrs!`).
+//! - Unstyled `@ui-sdk/web` custom-element component primitives ([`ui_sdk`]) so consuming apps style
+//!   independently via `@ui-sdk/core/web.css`, `--ui-*` tokens, plain CSS, or Tailwind CSS.
 //! - Finite HTTP HTML replies (`effect_html::reply`) piggybacking directly on
 //!   `effect_server::Request::take_prepared_output_buffer()` & `PreparedEndpointBytePools`.
 //! - Top-down progressive streaming (`effect_html::stream`) and concurrent out-of-order HTML5 DSD
@@ -32,10 +34,12 @@ pub mod demand;
 pub mod effect_render;
 pub mod elements;
 pub mod error;
-pub mod headless;
+pub mod localize;
 pub mod security;
+pub mod shared;
 pub mod sink;
 pub mod tags;
+pub mod ui_sdk;
 
 #[cfg(feature = "server")]
 pub mod datastar;
@@ -47,8 +51,6 @@ pub mod server;
 pub mod stream;
 #[cfg(feature = "server")]
 pub mod suspense;
-#[cfg(feature = "web")]
-pub mod web;
 
 /// Minimal consumer ergonomic macro suite (`html!`, `#[html_component]`, `html_attrs!`).
 pub use effect_macros::{html, html_attrs, html_component};
@@ -59,7 +61,8 @@ pub use compose::HtmlRef;
 pub use effect_render::{measure, render_into, render_to_buffer};
 pub use elements::HtmlNode;
 pub use error::HtmlError;
-pub use headless::{Dialog, Disclosure, Tab, TabPanel, Tabs, TextField};
+pub use localize::{LocalizedCatalog, LocalizedText, localized_text};
+pub use shared::SharedHtml;
 
 #[cfg(feature = "server")]
 pub use datastar::{DatastarPatchMode, DatastarSse};
@@ -78,8 +81,6 @@ pub mod __private {
     pub use effect;
     #[cfg(feature = "server")]
     pub use effect_server;
-    #[cfg(feature = "web")]
-    pub use effect_server_web;
     #[cfg(feature = "server")]
     pub use http;
 }

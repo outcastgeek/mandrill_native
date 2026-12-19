@@ -9,8 +9,8 @@
 use std::collections::BTreeMap;
 use std::num::NonZeroUsize;
 
+use effect_html::SharedHtml;
 use effect_server::Request;
-use maud::Markup;
 
 use crate::definitions::{
     RESOURCE_LIST_LAYOUT_FEATURED, RESOURCE_SECTION_KEY_FEATURED, RESOURCE_SECTION_KEY_GRID,
@@ -27,7 +27,7 @@ use super::list_vms::{
 #[derive(Clone, Debug, Default)]
 pub struct ResourceListItemMetaState {
     /// A prepared metadata component.
-    pub component: Option<Markup>,
+    pub component: Option<SharedHtml>,
     /// Meta value.
     pub value: String,
     /// Meta target.

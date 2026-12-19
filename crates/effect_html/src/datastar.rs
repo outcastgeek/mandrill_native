@@ -55,6 +55,23 @@ impl DatastarPatchMode {
             Self::Remove => "remove",
         }
     }
+
+    /// Parse a Datastar v1 patch mode token (`"outer"`, `"inner"`, `"replace"`, `"prepend"`,
+    /// `"append"`, `"before"`, `"after"`, `"remove"`).
+    #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim() {
+            "outer" => Some(Self::Outer),
+            "inner" => Some(Self::Inner),
+            "replace" => Some(Self::Replace),
+            "prepend" => Some(Self::Prepend),
+            "append" => Some(Self::Append),
+            "before" => Some(Self::Before),
+            "after" => Some(Self::After),
+            "remove" => Some(Self::Remove),
+            _ => None,
+        }
+    }
 }
 
 /// Zero-allocation optional SSE field argument accepting `&'static str`, `Option<&'static str>`,
@@ -177,6 +194,118 @@ pub fn emit_datastar_patch_elements<N: HtmlNode>(
     node.render_into(sink);
     sink.set_sse_prefix_mode(SsePrefixMode::None);
     sink.write_static("\n\n");
+}
+
+/// Emit a `datastar-patch-elements` SSE frame with an explicit `mode` token and optional
+/// `data: ifmissing <policy>` directive directly into `sink`.
+pub fn emit_datastar_patch_elements_with_missing<N: HtmlNode>(
+    sink: &mut HtmlSink<'_>,
+    selector: Option<&str>,
+    mode: Option<&str>,
+    if_missing: Option<&str>,
+    event_id: Option<&str>,
+    node: &N,
+) {
+    if validate_opt_sse_line(selector).is_err()
+        || validate_opt_sse_line(mode).is_err()
+        || validate_opt_sse_line(if_missing).is_err()
+        || validate_opt_sse_line(event_id).is_err()
+    {
+        sink.record_error(HtmlError::InvalidSseField);
+        return;
+    }
+    sink.write_static("event: datastar-patch-elements\n");
+    if let Some(id) = event_id.filter(|v| !v.is_empty()) {
+        sink.write_static("id: ");
+        sink.write_raw_bytes(id.as_bytes());
+        sink.write_raw_byte(b'\n');
+    }
+    if let Some(sel) = selector.filter(|v| !v.is_empty()) {
+        sink.write_static("data: selector ");
+        sink.write_raw_bytes(sel.as_bytes());
+        sink.write_raw_byte(b'\n');
+    }
+    if let Some(m) = mode.filter(|v| !v.is_empty()) {
+        sink.write_static("data: mode ");
+        sink.write_raw_bytes(m.as_bytes());
+        sink.write_raw_byte(b'\n');
+    }
+    let before_elements = sink.checkpoint();
+    sink.write_static("data: elements ");
+    let after_prefix = sink.checkpoint();
+    sink.set_sse_prefix_mode(SsePrefixMode::Elements);
+    node.render_into(sink);
+    sink.set_sse_prefix_mode(SsePrefixMode::None);
+    if sink.checkpoint() == after_prefix {
+        sink.rollback(before_elements);
+    } else {
+        sink.write_raw_byte(b'\n');
+    }
+    if let Some(policy) = if_missing.filter(|v| !v.is_empty()) {
+        sink.write_static("data: ifmissing ");
+        sink.write_raw_bytes(policy.as_bytes());
+        sink.write_raw_byte(b'\n');
+    }
+    sink.write_raw_byte(b'\n');
+}
+
+/// Emit a `datastar-patch-signals` SSE frame from an already JSON-encoded signals string directly into `sink`.
+pub fn emit_datastar_patch_raw_signals(
+    sink: &mut HtmlSink<'_>,
+    encoded_signals_json: &str,
+    only_if_missing: bool,
+    event_id: Option<&str>,
+) {
+    if validate_opt_sse_line(event_id).is_err() {
+        sink.record_error(HtmlError::InvalidSseField);
+        return;
+    }
+    sink.write_static("event: datastar-patch-signals\n");
+    if let Some(id) = event_id.filter(|v| !v.is_empty()) {
+        sink.write_static("id: ");
+        sink.write_raw_bytes(id.as_bytes());
+        sink.write_raw_byte(b'\n');
+    }
+    if only_if_missing {
+        sink.write_static("data: onlyIfMissing true\n");
+    }
+    if !encoded_signals_json.is_empty() {
+        sink.write_static("data: signals ");
+        sink.set_sse_prefix_mode(SsePrefixMode::Signals);
+        sink.write_raw_bytes(encoded_signals_json.as_bytes());
+        sink.set_sse_prefix_mode(SsePrefixMode::None);
+        sink.write_raw_byte(b'\n');
+    }
+    sink.write_raw_byte(b'\n');
+}
+
+/// Write a `datastar-patch-elements` SSE frame directly into a caller-supplied regional [`Buffer`].
+///
+/// # Errors
+/// Returns [`HtmlError`] on invalid SSE fields, HTML security refusal, or regional buffer exhaustion.
+pub fn write_patch_elements_into_buffer<N: HtmlNode>(
+    buffer: &mut Buffer<'static>,
+    selector: Option<&str>,
+    mode: Option<&str>,
+    if_missing: Option<&str>,
+    node: &N,
+) -> Result<(), HtmlError> {
+    let mut sink = HtmlSink::writing(buffer);
+    emit_datastar_patch_elements_with_missing(&mut sink, selector, mode, if_missing, None, node);
+    sink.finish().map(|_| ())
+}
+
+/// Write a `datastar-patch-signals` SSE frame from pre-encoded signal JSON into a regional [`Buffer`].
+///
+/// # Errors
+/// Returns [`HtmlError`] on regional buffer exhaustion or invalid SSE fields.
+pub fn write_patch_raw_signals_into_buffer(
+    buffer: &mut Buffer<'static>,
+    encoded_signals_json: &str,
+) -> Result<(), HtmlError> {
+    let mut sink = HtmlSink::writing(buffer);
+    emit_datastar_patch_raw_signals(&mut sink, encoded_signals_json, false, None);
+    sink.finish().map(|_| ())
 }
 
 /// Emit a complete `datastar-patch-signals` SSE frame from any `serde::Serialize` value directly into `sink`.

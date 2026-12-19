@@ -1,4 +1,4 @@
-//! Resource pages: canonical values, Maud composition, publication and SSE.
+//! Resource pages: canonical values, `effect_html` composition, publication and SSE.
 /// Prepared region-backed HTML reply helpers for definition pages.
 mod prepared_reply;
 /// Resource-specific renderer callbacks; all page and field DTOs remain canonical.

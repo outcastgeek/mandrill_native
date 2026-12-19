@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use effect::{Effect, effect, effect_sync};
 use effect_server::Request;
-use maud::Markup;
+use effect_html::SharedHtml;
 
 pub(super) type MediaAssetListStateResolver =
     Arc<dyn Fn(&Request) -> ResourceListPageState + Send + Sync>;
@@ -35,9 +35,9 @@ use crate::rendering::{
 pub type MediaAssetDetailHref =
     Arc<dyn Fn(&Request, &MediaAssetRecord) -> String + Send + Sync + 'static>;
 
-/// Renders the assembled media list page with the caller's Maud renderer.
+/// Renders the assembled media list page with the caller's `effect_html` renderer.
 pub type MediaAssetListRenderPage =
-    Arc<dyn Fn(&Request, &ResourceListPageVM) -> Markup + Send + Sync + 'static>;
+    Arc<dyn Fn(&Request, &ResourceListPageVM) -> SharedHtml + Send + Sync + 'static>;
 
 /// The supplied result and state for one list page.
 pub struct MediaAssetListPageOptions<E, R>
@@ -196,7 +196,7 @@ where
 
 /// Builds one media list page for a request and query.
 pub type MediaAssetListPageBuilder<E, R> =
-    Arc<dyn Fn(&Request, MediaQuery) -> Effect<Option<Markup>, E, R> + Send + Sync + 'static>;
+    Arc<dyn Fn(&Request, MediaQuery) -> Effect<Option<SharedHtml>, E, R> + Send + Sync + 'static>;
 
 impl<E, R> BuildMediaAssetListPageOptions<E, R>
 where

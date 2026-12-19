@@ -81,7 +81,7 @@ impl<R: Send + Sync + 'static, E: Send + 'static> TransportStorage<R, E> {
                 segments: 4,
             },
             448,
-            Bytes::new(6 * 1024 * 1024),
+            Bytes::new(12 * 1024 * 1024),
         )
     }
 
@@ -97,7 +97,7 @@ impl<R: Send + Sync + 'static, E: Send + 'static> TransportStorage<R, E> {
                 segments: 0,
             },
             384,
-            Bytes::new(6 * 1024 * 1024),
+            Bytes::new(12 * 1024 * 1024),
         )
     }
 
@@ -118,7 +118,7 @@ impl<R: Send + Sync + 'static, E: Send + 'static> TransportStorage<R, E> {
         .metadata(region)?
         .alignment(64)?
         .prepare()?;
-        let layout = std::alloc::Layout::from_size_align(8192, 64)
+        let layout = std::alloc::Layout::from_size_align(16384, 64)
             .map_err(|_| MemoryError::InvalidLayout)?;
         let recipes = memory.frames(region, 64, layout)?;
         let frames = RunFrames::new(

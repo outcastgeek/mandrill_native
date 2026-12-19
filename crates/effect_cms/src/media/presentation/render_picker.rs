@@ -1,13 +1,17 @@
-use super::render::{MediaRenderContext, attrs, get_form, hidden, media_button, post_form};
+//! Modal media picker rendered with `effect_html` and unstyled `@ui-sdk/web` components.
+
+use super::render::{MediaRenderContext, get_form, hidden, non_empty, post_form};
 use super::{
     MediaPickerItemVM, MediaPickerPageVM, MediaPickerPaginationProps, MediaPickerRenderOptions,
-    js_string, media_picker_dismiss_action, media_picker_mount_clear_action,
-    media_picker_sort_value, media_scroll_lock_action, media_scroll_unlock_when_idle_action,
+    js_string, media_picker_dismiss_action, media_picker_sort_value, media_scroll_lock_action,
+    media_scroll_unlock_when_idle_action,
 };
-use maud::{Markup, html};
-use web_components::components::shared;
-use web_components::components::unstyled::{badge, emptystate, heading};
-use web_components::components::unstyled::{dialog, icons, input, select};
+use effect_html::ui_sdk::{
+    UiButton, UiDialog, UiField, UiInput, UiInputClear, UiInputGroup, UiSelect, UiSelectItem,
+    UiSeparator, UiToolbar,
+};
+use effect_html::{SharedHtml, html};
+use std::collections::BTreeMap;
 
 /// Renders the modal picker with filters, selection controls and attachment submission.
 ///
@@ -18,12 +22,66 @@ pub fn media_picker(
     c: MediaRenderContext<'_>,
     p: &MediaPickerPageVM,
     o: &MediaPickerRenderOptions,
-) -> Result<Markup, crate::media::MediaError> {
-    let id = format!("{}-dialog", p.root_id);
+) -> Result<SharedHtml, crate::media::MediaError> {
+    let dialog_id = format!("{}-dialog", p.root_id);
+    let pagination_markup = media_picker_pagination(c, p, o)?;
+    let dismiss = format!(
+        "{}; {}",
+        media_picker_dismiss_action("mediaPickerOpen", &p.root_id),
+        media_picker_focus_fallback_action(&p.target_id, &p.role_default)
+    );
+    let on_open_change = format!("if (evt.detail && evt.detail.value === false) {{ {dismiss} }}");
+    let signals = p.signals.clone();
+    let scroll_lock = media_scroll_lock_action();
+    let title = c.t("media.picker.title");
+    let close_label = c.t("component.dialog.close_aria_label");
+    let context_label = p.context_label.trim().to_owned();
+    let actions_label = c.t("media.picker.new_resource");
+    let create_form = media_picker_create_form(c, p, o);
+    let filter_form = media_picker_filter_form(c, p, o);
+    let attach_form = media_picker_attach_form(c, p, o, pagination_markup, &dismiss);
+
+    Ok(SharedHtml::from_node(html! {
+        UiDialog
+            id=(dialog_id.as_str())
+            title=(title.as_str())
+            open[true]
+            close-label=(close_label.as_str())
+            class="media-ui-overlay media-ui-picker-dialog"
+            data-cms-part="media-picker-dialog"
+            data-signals=(signals)
+            data-on:load=(scroll_lock)
+            data-on:openchange=(on_open_change)
+        {
+            header data-cms-part="media-picker-header" {
+                @if !context_label.is_empty() {
+                    span data-cms-part="media-picker-context-badge" data-variant="outline" {
+                        (context_label)
+                    }
+                }
+                UiToolbar
+                    label=(actions_label.as_str())
+                    data-cms-part="media-picker-header-actions"
+                {
+                    (create_form)
+                }
+            }
+            UiSeparator;
+            (filter_form)
+            UiSeparator;
+            (attach_form)
+        }
+    }))
+}
+
+fn media_picker_pagination(
+    c: MediaRenderContext<'_>,
+    p: &MediaPickerPageVM,
+    o: &MediaPickerRenderOptions,
+) -> Result<Option<SharedHtml>, crate::media::MediaError> {
     let item_count = i64::try_from(p.items.len())
         .map_err(|_| crate::media::MediaError::Overflow("picker item count"))?;
-    let pagination_markup = o
-        .pagination
+    o.pagination
         .as_ref()
         .map(|pagination| {
             pagination(MediaPickerPaginationProps {
@@ -35,85 +93,359 @@ pub fn media_picker(
                 item_count,
                 previous_label: c.t("common.pagination.previous"),
                 next_label: c.t("common.pagination.next"),
-                class: "flex-1 flex flex-wrap items-center justify-between gap-4 min-w-0".into(),
+                class: String::new(),
             })
         })
-        .transpose()?;
-    let dismiss = format!(
-        "{}; {}",
-        media_picker_dismiss_action("mediaPickerOpen", &p.root_id),
-        media_picker_focus_fallback_action(&p.target_id, &p.role_default)
-    );
-    let payload = || {
-        o.attachment_payload_inputs
-            .as_ref()
-            .map_or_default(|f| f(&p.current_attachments))
-    };
-    let content = html! {
-        div class="flex shrink-0 items-start justify-between gap-3 border-b border-border px-5 py-4" {
-            div class="flex min-w-0 items-start gap-3" {
-                span class="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-md bg-primary/10 text-primary" {(icons::GridFourFilled(&icons::IconProps{class:"w-4 h-4".into(),..Default::default()}))}
-                div class="min-w-0 space-y-1" {(heading::H2("base",false,"text-[1.05rem] font-semibold leading-tight tracking-[-0.02em] text-foreground",html!{(c.t("media.picker.title"))}))
-                    @if !p.context_label.trim().is_empty(){(badge::Badge(&badge::BadgeProps{variant:shared::VARIANT_OUTLINE,size:shared::SIZE_SM,pill:true,class:"border-border bg-muted/20 text-muted-foreground".into(),..Default::default()},html!{(&p.context_label)}))}
-                }
-            }
-            div class="flex shrink-0 items-center gap-2" {
-                (get_form(&p.create_url,"contents","",html!{(media_picker_hidden_fields(p))(media_picker_state_hidden_fields(p))(payload())(media_picker_create_button(c))}))
-                (dialog::DialogClose(&dialog::DialogCloseProps {dialog_id:id.clone(),signal:"mediaPickerOpen".into(),after_close_action:format!("{}; {}",media_picker_mount_clear_action(&p.root_id),media_picker_focus_fallback_action(&p.target_id,&p.role_default)),show_icon:true,attributes:attrs(&[("style","position:static")]),class:"rounded-full border border-border text-muted-foreground hover:bg-muted hover:text-foreground".into(),..Default::default()},Markup::default()))
-            }
-        }
-        (get_form(&p.filter_action,"shrink-0 border-b border-border px-5 py-4",&p.filter_form_id,html!{
-            (media_picker_hidden_fields(p))(hidden("status",&p.status))(payload())(hidden("page","1"))
-            div class="space-y-3" {
-                @if !p.error_msg.trim().is_empty(){div role="alert" class="rounded-md border border-destructive/30 bg-destructive-muted px-3 py-2 text-sm text-destructive-foreground" {(&p.error_msg)}}
-                div class="grid gap-3 sm:grid-cols-[minmax(0,1fr)_12rem]" {
-                    (input::Input(&input::InputProps {input_type:input::INPUT_TYPE_SEARCH,name:"search".into(),value:p.search.clone(),placeholder:c.t("media.picker.search_placeholder"),size:shared::SIZE_MD,full_width:true,class:"h-10 rounded-md px-4 text-sm".into(),aria_label:c.t("media.picker.search_placeholder"),..Default::default()}))
-                    (select::Select(&select::SelectProps {name:"sort".into(),value:media_picker_sort_value(&p.sort),size:shared::SIZE_MD,class:"h-10 rounded-md".into(),options:[("newest","media.picker.sort_newest"),("oldest","media.picker.sort_oldest"),("alpha","media.picker.sort_alpha")].into_iter().map(|(v,k)|select::SelectOption::new(c.t(k),v)).collect(),attributes:attrs(&[("data-on:change",&p.filter_submit_action)]),aria_label:c.t("media.picker.sort_label"),..Default::default()}))
-                }
-                @if !p.filter_pills.is_empty(){div class="flex flex-wrap items-center gap-2" {@for pill in &p.filter_pills {(media_button(html!{(&pill.label)},"submit",shared::VARIANT_GHOST,&pill.class,attrs(&[("name","kind"),("value",&pill.value),("form",&p.filter_form_id)]),false))}}}
-            }
-        }))
-        (post_form(&p.attach_url,"flex min-h-0 flex-1 flex-col overflow-hidden",&p.attach_form_id,&o.csrf_token,&o.csrf_field_name,html!{
-            (media_picker_hidden_fields(p))(media_picker_state_hidden_fields(p))(hidden("page",&p.page.to_string()))(payload())
-            div class="flex min-h-0 flex-1 flex-col px-5 py-4" {
-                @if p.items.is_empty(){div class="flex h-full items-center justify-center" {(emptystate::EmptyState(&emptystate::EmptyStateProps {title:c.t("media.picker.empty_title"),description:c.t("media.picker.empty_description"),..Default::default()},Markup::default()))}}
-                @else {div class="media-ui-picker-grid" {@for item in &p.items {(media_picker_grid_card(p,item,o))}}}
-            }
-            div class="shrink-0 border-t border-border bg-card px-5 py-4" {div class="flex flex-wrap items-center justify-between gap-4" {
-                @if let Some(pagination)=pagination_markup {(pagination)}
-                div class="flex flex-wrap items-center gap-2" {
-                    (media_button(html!{(c.t("common.cancel"))},"button",shared::VARIANT_GHOST,"text-muted-foreground hover:bg-muted hover:text-foreground",attrs(&[("data-on:click",&dismiss)]),false))
-                    (media_button(html!{(c.t("media.picker.attach_selected"))},"submit",shared::VARIANT_PRIMARY,"shadow-none",attrs(&[("form",&p.attach_form_id)]),false))
-                }
-            }}
-        }))
-    };
-    Ok(
-        html! {div data-signals=(&p.signals) data-on:load=(media_scroll_lock_action()) {
-            (dialog::Dialog(&dialog::DialogProps{id:id.clone(),open:true,signal:"mediaPickerOpen".into(),class:"media-ui-overlay z-[1000001]".into(),role:"dialog".into(),aria_label:c.t("media.picker.title"),..Default::default()},html!{
-                (dialog::DialogOverlay(&dialog::DialogOverlayProps{dialog_id:id.clone(),class:"z-[1000002] bg-background/70 backdrop-blur-sm".into(),attributes:attrs(&[("style","z-index:1000002;"),("data-on:click",&dismiss)])}))
-                (dialog::DialogContent(&dialog::DialogContentProps{dialog_id:id,size:shared::SIZE_LG,disable_full_width:true,class:"media-ui-picker-dialog z-[1000003] flex flex-col overflow-hidden rounded-[0.95rem] border border-border bg-card p-0 shadow-xl".into(),attributes:attrs(&[("style","z-index:1000003;")]),..Default::default()},content))
-            }))
-        }},
+        .transpose()
+}
+
+fn media_picker_payload_inputs(
+    p: &MediaPickerPageVM,
+    o: &MediaPickerRenderOptions,
+) -> SharedHtml {
+    o.attachment_payload_inputs
+        .as_ref()
+        .map_or_else(SharedHtml::empty, |f| f(&p.current_attachments))
+}
+
+fn media_picker_create_form(
+    c: MediaRenderContext<'_>,
+    p: &MediaPickerPageVM,
+    o: &MediaPickerRenderOptions,
+) -> SharedHtml {
+    let create_hidden = media_picker_hidden_fields(p);
+    let create_state = media_picker_state_hidden_fields(p);
+    let create_payload = media_picker_payload_inputs(p, o);
+    let create_button = media_picker_create_button(c);
+    get_form(
+        &p.create_url,
+        "media-picker-create-form",
+        "",
+        SharedHtml::from_node(html! {
+            (create_hidden)
+            (create_state)
+            (create_payload)
+            (create_button)
+        }),
     )
 }
+
+fn media_picker_filter_form(
+    c: MediaRenderContext<'_>,
+    p: &MediaPickerPageVM,
+    o: &MediaPickerRenderOptions,
+) -> SharedHtml {
+    let filter_hidden = media_picker_hidden_fields(p);
+    let filter_status = hidden("status", &p.status);
+    let filter_payload = media_picker_payload_inputs(p, o);
+    let filter_page = hidden("page", "1");
+    let error_msg = p.error_msg.trim().to_owned();
+    let filter_row = media_picker_filter_controls(c, p);
+    let filter_pills = media_picker_filter_pills(c, p);
+    get_form(
+        &p.filter_action,
+        "media-picker-filter-form",
+        &p.filter_form_id,
+        SharedHtml::from_node(html! {
+            (filter_hidden)
+            (filter_status)
+            (filter_payload)
+            (filter_page)
+            div data-cms-part="media-picker-filters" {
+                @if !error_msg.is_empty() {
+                    div role="alert" data-cms-part="media-alert" data-tone="danger" {
+                        (error_msg)
+                    }
+                }
+                (filter_row)
+                (filter_pills)
+            }
+        }),
+    )
+}
+
+fn media_picker_filter_controls(
+    c: MediaRenderContext<'_>,
+    p: &MediaPickerPageVM,
+) -> SharedHtml {
+    let search_val = p.search.clone();
+    let search_placeholder = c.t("media.picker.search_placeholder");
+    let clear_label = c.t("common.clear");
+    let sort_label = c.t("media.picker.sort_label");
+    let sort_val = media_picker_sort_value(&p.sort);
+    let sort_options: Vec<(&'static str, String)> = [
+        ("newest", "media.picker.sort_newest"),
+        ("oldest", "media.picker.sort_oldest"),
+        ("alpha", "media.picker.sort_alpha"),
+    ]
+    .into_iter()
+    .map(|(v, k)| (v, c.t(k)))
+    .collect();
+    let filter_submit_action = p.filter_submit_action.clone();
+    SharedHtml::from_node(html! {
+        @let submit_opt = non_empty(&filter_submit_action);
+        div data-cms-part="media-picker-filter-row" {
+            UiField
+                name="search"
+                label=(search_placeholder.as_str())
+                data-cms-part="media-picker-search-field"
+            {
+                UiInputGroup data-cms-part="media-search-group" {
+                    UiInput
+                        input-type="search"
+                        name="search"
+                        value=(search_val.as_str())
+                        placeholder=(search_placeholder.as_str())
+                        aria-label=(search_placeholder.as_str());
+                    UiInputClear label=(clear_label.as_str());
+                }
+            }
+            UiField
+                name="sort"
+                label=(sort_label.as_str())
+                data-cms-part="media-picker-sort-field"
+            {
+                UiSelect
+                    name="sort"
+                    default-value=(sort_val.as_str())
+                    label=(sort_label.as_str())
+                    data-on:change=[submit_opt]
+                    data-on:valuechange=[submit_opt]
+                {
+                    @for (opt_val, opt_label) in &sort_options {
+                        UiSelectItem value=(*opt_val) { (opt_label) }
+                    }
+                }
+            }
+        }
+    })
+}
+
+fn media_picker_filter_pills(c: MediaRenderContext<'_>, p: &MediaPickerPageVM) -> SharedHtml {
+    if p.filter_pills.is_empty() {
+        return SharedHtml::empty();
+    }
+    let filter_form_id = p.filter_form_id.trim().to_owned();
+    let filter_toolbar_label = c.t("media.filter.all");
+    let filter_pills: Vec<(String, String, bool)> = p
+        .filter_pills
+        .iter()
+        .map(|pill| {
+            let active = p.kind.trim().eq_ignore_ascii_case(pill.value.trim());
+            (pill.value.clone(), pill.label.clone(), active)
+        })
+        .collect();
+    SharedHtml::from_node(html! {
+        @let form_opt = non_empty(&filter_form_id);
+        UiToolbar
+            label=(filter_toolbar_label.as_str())
+            data-cms-part="media-picker-filter-pills"
+        {
+            @for (pill_val, pill_label, active) in &filter_pills {
+                UiButton
+                    button-type="submit"
+                    name="kind"
+                    value=(pill_val.as_str())
+                    form=[form_opt]
+                    data-cms-part="media-filter-pill"
+                    data-variant=(if *active { "primary" } else { "ghost" })
+                    data-state=(if *active { "active" } else { "idle" })
+                    aria-pressed=(if *active { "true" } else { "false" })
+                {
+                    (pill_label)
+                }
+            }
+        }
+    })
+}
+
+fn media_picker_body(
+    c: MediaRenderContext<'_>,
+    p: &MediaPickerPageVM,
+    o: &MediaPickerRenderOptions,
+) -> SharedHtml {
+    let empty_title = c.t("media.picker.empty_title");
+    let empty_description = c.t("media.picker.empty_description");
+    let grid_cards: Vec<SharedHtml> = p
+        .items
+        .iter()
+        .map(|item| media_picker_grid_card(p, item, o))
+        .collect();
+    SharedHtml::from_node(html! {
+        div data-cms-part="media-picker-body" {
+            @if grid_cards.is_empty() {
+                section data-cms-part="media-empty-state" {
+                    h3 data-cms-part="media-empty-title" { (empty_title) }
+                    p data-cms-part="media-empty-description" { (empty_description) }
+                }
+            } @else {
+                div class="media-ui-picker-grid" data-cms-part="media-picker-grid" {
+                    @for card in &grid_cards {
+                        (card)
+                    }
+                }
+            }
+        }
+    })
+}
+
+fn media_picker_attach_form(
+    c: MediaRenderContext<'_>,
+    p: &MediaPickerPageVM,
+    o: &MediaPickerRenderOptions,
+    pagination_markup: Option<SharedHtml>,
+    dismiss: &str,
+) -> SharedHtml {
+    let attach_hidden = media_picker_hidden_fields(p);
+    let attach_state = media_picker_state_hidden_fields(p);
+    let attach_page = hidden("page", &p.page.to_string());
+    let attach_payload = media_picker_payload_inputs(p, o);
+    let body = media_picker_body(c, p, o);
+    let cancel_label = c.t("common.cancel");
+    let attach_label = c.t("media.picker.attach_selected");
+    let attach_form_id = p.attach_form_id.trim().to_owned();
+    let footer_dismiss = dismiss.to_owned();
+    post_form(
+        &p.attach_url,
+        "media-picker-attach-form",
+        &p.attach_form_id,
+        &o.csrf_token,
+        &o.csrf_field_name,
+        BTreeMap::new(),
+        SharedHtml::from_node(html! {
+            @let attach_form_opt = non_empty(&attach_form_id);
+            (attach_hidden)
+            (attach_state)
+            (attach_page)
+            (attach_payload)
+            (body)
+            UiSeparator;
+            footer data-cms-part="media-picker-footer" {
+                @if let Some(pagination) = &pagination_markup {
+                    (pagination)
+                }
+                UiToolbar
+                    label=(attach_label.as_str())
+                    data-cms-part="media-picker-footer-actions"
+                {
+                    ui-dialog-close {
+                        button
+                            type="button"
+                            data-cms-part="media-button"
+                            data-variant="ghost"
+                            data-on:click=(footer_dismiss)
+                        {
+                            (cancel_label)
+                        }
+                    }
+                    UiButton
+                        button-type="submit"
+                        form=[attach_form_opt]
+                        data-cms-part="media-button"
+                        data-variant="primary"
+                    {
+                        (attach_label)
+                    }
+                }
+            }
+        }),
+    )
+}
+
 #[must_use]
 /// Carries the picker mount, target, owner and role through a form submission.
-pub fn media_picker_hidden_fields(p: &MediaPickerPageVM) -> Markup {
-    html! {@for (k,v) in [("root_id",&p.root_id),("create_root_id",&p.create_root_id),("scope",&p.scope),("target",&p.target_id),("owner_form_id",&p.owner_form_id),("owner_content_id",&p.owner_content_id),("role",&p.role_default)] {(hidden(k,v))}}
+pub fn media_picker_hidden_fields(p: &MediaPickerPageVM) -> SharedHtml {
+    let fields: Vec<SharedHtml> = [
+        ("root_id", &p.root_id),
+        ("create_root_id", &p.create_root_id),
+        ("scope", &p.scope),
+        ("target", &p.target_id),
+        ("owner_form_id", &p.owner_form_id),
+        ("owner_content_id", &p.owner_content_id),
+        ("role", &p.role_default),
+    ]
+    .into_iter()
+    .map(|(k, v)| hidden(k, v))
+    .collect();
+    SharedHtml::from_node(html! {
+        @for field in &fields {
+            (field)
+        }
+    })
 }
+
 #[must_use]
 /// Carries the current search, kind, status and sort selections through a form submission.
-pub fn media_picker_state_hidden_fields(p: &MediaPickerPageVM) -> Markup {
-    html! {(hidden("search",&p.search))(hidden("kind",&p.kind))(hidden("status",&p.status))(hidden("sort",&media_picker_sort_value(&p.sort)))}
+pub fn media_picker_state_hidden_fields(p: &MediaPickerPageVM) -> SharedHtml {
+    let sort = media_picker_sort_value(&p.sort);
+    let fields = [
+        hidden("search", &p.search),
+        hidden("kind", &p.kind),
+        hidden("status", &p.status),
+        hidden("sort", &sort),
+    ];
+    SharedHtml::from_node(html! {
+        @for field in &fields {
+            (field)
+        }
+    })
 }
+
 fn media_picker_grid_card(
     p: &MediaPickerPageVM,
     item: &MediaPickerItemVM,
     o: &MediaPickerRenderOptions,
-) -> Markup {
-    html! {label id=(format!("{}-choice-{}",p.root_id,item.id)) class=(&item.card_class) data-media-selected=(&item.selected_attr) data-media-card="true" {input class="sr-only peer" type=(&item.selection_type) name=(&item.selection_name) value=(&item.id) form=(&p.attach_form_id) checked[item.checked] disabled[item.disabled]; @if let Some(card)=&o.item_card {(card(item.clone()))} @else {div class="min-w-0 flex-1 space-y-1 px-2.5 py-2 pointer-events-none" {p class="truncate text-[0.72rem] font-medium leading-[1.05rem] text-foreground" {(item.title.trim())} p class="truncate text-[0.64rem] text-muted-foreground" {(item.meta.trim())}}}}}
+) -> SharedHtml {
+    let choice_id = format!("{}-choice-{}", p.root_id, item.id);
+    let card_class = item.card_class.trim().to_owned();
+    let selected_attr = item.selected_attr.clone();
+    let selection_type = item.selection_type.clone();
+    let selection_name = item.selection_name.clone();
+    let item_id = item.id.clone();
+    let attach_form_id = p.attach_form_id.trim().to_owned();
+    let checked = item.checked;
+    let disabled = item.disabled;
+    let state = if checked {
+        "selected"
+    } else if disabled {
+        "disabled"
+    } else {
+        "idle"
+    };
+    let custom_card = o.item_card.as_ref().map(|card| card(item.clone()));
+    let title = item.title.trim().to_owned();
+    let meta = item.meta.trim().to_owned();
+    SharedHtml::from_node(html! {
+        @let class_opt = non_empty(&card_class);
+        @let form_opt = non_empty(&attach_form_id);
+        label
+            id=(choice_id)
+            class=[class_opt]
+            data-cms-part="media-picker-card"
+            data-state=(state)
+            data-media-selected=(selected_attr)
+            data-media-card="true"
+        {
+            input
+                data-cms-part="media-picker-choice-input"
+                type=(selection_type)
+                name=(selection_name)
+                value=(item_id)
+                form=[form_opt]
+                checked[checked]
+                disabled[disabled];
+            @if let Some(card) = &custom_card {
+                (card)
+            } @else {
+                div data-cms-part="media-picker-card-copy" {
+                    p data-cms-part="media-picker-card-title" { (title) }
+                    p data-cms-part="media-picker-card-meta" { (meta) }
+                }
+            }
+        }
+    })
 }
+
 #[must_use]
 /// Queues focus on the matching attachment section when closing the picker leaves focus on the document body.
 pub fn media_picker_focus_fallback_action(section_id: &str, role: &str) -> String {
@@ -127,9 +459,10 @@ pub fn media_picker_focus_fallback_action(section_id: &str, role: &str) -> Strin
         }
     )
 }
+
 #[must_use]
 /// Renders a one-shot hook that restores focus to the picker or its originating attachment section.
-pub fn media_picker_return_focus(section_id: &str, role: &str) -> Markup {
+pub fn media_picker_return_focus(section_id: &str, role: &str) -> SharedHtml {
     let action = format!(
         "queueMicrotask(() => {{ const target = document.querySelector('.media-ui-picker-dialog [data-media-picker-create]') || document.getElementById('{}')?.querySelector('[aria-controls=\"{}-body\"]'); target?.focus(); el.remove(); }}); {}",
         js_string(section_id),
@@ -140,17 +473,20 @@ pub fn media_picker_return_focus(section_id: &str, role: &str) -> Markup {
         },
         media_scroll_unlock_when_idle_action()
     );
-    html! {span hidden data-effect=(action) {}}
+    SharedHtml::from_node(html! { span hidden data-effect=(action) {} })
 }
 
-/// Picker-specific focus target; generic button styling remains owned by `web_components`.
-fn media_picker_create_button(c: MediaRenderContext<'_>) -> Markup {
-    let props = web_components::components::unstyled::button::ButtonProps {
-        button_type: "submit", variant: shared::VARIANT_OUTLINE, size: shared::SIZE_SM,
-        class: "border-border bg-background text-foreground hover:border-primary/35 hover:bg-primary/5 hover:text-primary".into(),
-        ..Default::default()
-    };
-    html! { button type="submit" class=(props.build_classes()) data-media-picker-create="true" {
-        (c.t("media.picker.new_resource"))
-    } }
+/// Picker-specific focus target backed by `@ui-sdk/web` `<ui-button>`.
+fn media_picker_create_button(c: MediaRenderContext<'_>) -> SharedHtml {
+    let label = c.t("media.picker.new_resource");
+    SharedHtml::from_node(html! {
+        UiButton
+            button-type="submit"
+            data-cms-part="media-button"
+            data-variant="outline"
+            data-media-picker-create="true"
+        {
+            (label)
+        }
+    })
 }

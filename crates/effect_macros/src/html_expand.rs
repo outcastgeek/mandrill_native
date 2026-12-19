@@ -647,6 +647,7 @@ enum HtmlAst {
         id: Option<Box<Expr>>,
         value: Box<Expr>,
     },
+    LdJson(Box<Expr>),
     NonceMeta(Box<Expr>),
     ScriptSrc(Box<ScriptSrcAst>),
     InlineScript {
@@ -1351,6 +1352,11 @@ fn parse_directive(input: ParseStream<'_>) -> syn::Result<HtmlAst> {
             Ok(HtmlAst::Display(Box::new(content.parse()?)))
         }
         "json" => parse_json_directive(input),
+        "ld_json" => {
+            let content;
+            parenthesized!(content in input);
+            Ok(HtmlAst::LdJson(Box::new(content.parse()?)))
+        }
         "nonce_meta" => {
             let content;
             parenthesized!(content in input);
@@ -1451,6 +1457,7 @@ fn scan_node_mode(node: &HtmlAst) -> (Option<Span>, Option<Span>) {
         | HtmlAst::Comment(_)
         | HtmlAst::Display(_)
         | HtmlAst::Json { .. }
+        | HtmlAst::LdJson(_)
         | HtmlAst::NonceMeta(_)
         | HtmlAst::ScriptSrc(_)
         | HtmlAst::InlineScript { .. }
@@ -1473,6 +1480,54 @@ fn lower_nodes(nodes: &[HtmlAst], writer: &Ident, html: &TokenStream) -> syn::Re
     Ok(quote!(#(#stmts)*))
 }
 
+/// Hoist borrowed attribute expressions into block-scoped `let` bindings so Rust extends
+/// temporary lifetimes (e.g. `target=[cond.then_some("_blank")]`, `aria-label=(format!(...))`)
+/// across the entire component render block without moving non-`Copy` captures out of `Fn`.
+fn lower_component_pass_attr(
+    attr: &MaudAttr,
+    html: &TokenStream,
+    temp_bindings: &mut Vec<TokenStream>,
+) -> TokenStream {
+    let mut hoist = |expr: &Expr| -> Ident {
+        let ident = quote::format_ident!(
+            "__html_comp_tmp_{}",
+            temp_bindings.len(),
+            span = Span::mixed_site()
+        );
+        temp_bindings.push(quote!(let #ident = &(#expr);));
+        ident
+    };
+    match attr {
+        MaudAttr::ClassExpr { expr, cond } => {
+            let tmp = hoist(expr);
+            let base = quote!(#html::attrs::attr_value("class", #tmp));
+            cond.as_ref().map_or(base, |c| {
+                quote!(#html::attrs::when_attr(#c, #html::attrs::attr_value("class", #tmp)))
+            })
+        }
+        MaudAttr::IdExpr { expr } => {
+            let tmp = hoist(expr);
+            quote!(#html::attrs::attr_value("id", #tmp))
+        }
+        MaudAttr::Spread(expr) => {
+            let tmp = hoist(expr);
+            quote!(#tmp)
+        }
+        MaudAttr::Expr { name, value, .. } => {
+            let tmp = hoist(value);
+            quote!(#html::attrs::attr_value(#name, #tmp))
+        }
+        MaudAttr::Opt { name, value, .. } => {
+            let tmp = hoist(value);
+            quote!(#html::attrs::opt_attr_value(#name, #tmp))
+        }
+        MaudAttr::ClassLit { .. }
+        | MaudAttr::IdLit { .. }
+        | MaudAttr::Lit { .. }
+        | MaudAttr::Bool { .. } => lower_maud_attr(attr, html, true),
+    }
+}
+
 /// Lower one inline component invocation (`AppShell.dark title="Orders" { ... }`).
 fn lower_component(
     path: &Path,
@@ -1482,6 +1537,7 @@ fn lower_component(
     html: &TokenStream,
 ) -> syn::Result<TokenStream> {
     let mut pass_attrs = Vec::new();
+    let mut temp_bindings = Vec::new();
     let mut prop_calls = Vec::new();
 
     for attr in attrs {
@@ -1506,7 +1562,13 @@ fn lower_component(
             }
             MaudAttr::Opt { name, value, span } => {
                 let method = prop_method_ident(name, *span)?;
-                prop_calls.push(quote!(.#method(&(#value))));
+                let tmp = quote::format_ident!(
+                    "__html_comp_tmp_{}",
+                    temp_bindings.len(),
+                    span = Span::mixed_site()
+                );
+                temp_bindings.push(quote!(let #tmp = &(#value);));
+                prop_calls.push(quote!(.#method(#tmp)));
             }
             MaudAttr::Bool {
                 name,
@@ -1525,7 +1587,7 @@ fn lower_component(
     } else {
         let mut acc = quote!(#html::attrs::NoAttrs);
         for a in pass_attrs {
-            let next = lower_maud_attr(a, html, true);
+            let next = lower_component_pass_attr(a, html, &mut temp_bindings);
             acc = quote!(#html::attrs::AttrPair(#acc, #next));
         }
         let attrs_ident = Ident::new("__html_comp_attrs", Span::mixed_site());
@@ -1541,6 +1603,7 @@ fn lower_component(
         let child_ident = Ident::new("__html_comp_children", Span::mixed_site());
         Ok(quote! {
             {
+                #(#temp_bindings)*
                 #attrs_binding
                 let #child_ident = #html::compose::block(
                     |#child_w: &mut #html::compose::HtmlWriter<'_, '_>| {
@@ -1559,6 +1622,7 @@ fn lower_component(
     } else {
         Ok(quote! {
             {
+                #(#temp_bindings)*
                 #attrs_binding
                 #path::builder()
                     #attrs_call
@@ -1609,6 +1673,7 @@ fn lower_element(
                 | HtmlAst::Trusted(_)
                 | HtmlAst::Comment(_)
                 | HtmlAst::Json { .. }
+        | HtmlAst::LdJson(_)
                 | HtmlAst::NonceMeta(_)
                 | HtmlAst::ScriptSrc(_)
                 | HtmlAst::InlineScript { .. }
@@ -1747,6 +1812,9 @@ fn lower_node(node: &HtmlAst, writer: &Ident, html: &TokenStream) -> syn::Result
             );
             Ok(quote!(#writer.emit(&#html::tags::script_json(#id_ts, ::core::option::Option::None, #value));))
         }
+        HtmlAst::LdJson(value) => {
+            Ok(quote!(#writer.emit(&#html::tags::script_ld_json(#value));))
+        }
         HtmlAst::NonceMeta(builder) => Ok(quote!(#writer.emit(&(#builder).csp_nonce_meta());)),
         HtmlAst::ScriptSrc(s) => {
             let ScriptSrcAst { builder, src, is_module, defer } = s.as_ref();
@@ -1755,7 +1823,7 @@ fn lower_node(node: &HtmlAst, writer: &Ident, html: &TokenStream) -> syn::Result
         HtmlAst::InlineScript { builder, code } => Ok(quote!(#writer.emit(&(#builder).inline_script(#code));)),
         HtmlAst::InlineStyle { builder, css } => Ok(quote!(#writer.emit(&(#builder).inline_style(#css));)),
         HtmlAst::Csrf(builder) => Ok(quote!(#writer.emit(&(#builder).csrf_hidden_input());)),
-        HtmlAst::Localized { catalog, message } => Ok(quote!(#writer.emit(&#html::web::localized_text(#catalog, #message));)),
+        HtmlAst::Localized { catalog, message } => Ok(quote!(#writer.emit(&#html::localize::localized_text(#catalog, #message));)),
         HtmlAst::Shadow { mode, delegates_focus, clonable, serializable, children } => {
             lower_shadow_node(mode, (*delegates_focus, *clonable, *serializable), children, writer, html)
         }
@@ -1886,6 +1954,7 @@ impl ProgBuilder {
                 | HtmlAst::Comment(_)
                 | HtmlAst::Display(_)
                 | HtmlAst::Json { .. }
+        | HtmlAst::LdJson(_)
                 | HtmlAst::NonceMeta(_)
                 | HtmlAst::ScriptSrc(_)
                 | HtmlAst::InlineScript { .. }
@@ -2223,6 +2292,7 @@ impl SuspenseCollector {
                 | HtmlAst::Comment(_)
                 | HtmlAst::Display(_)
                 | HtmlAst::Json { .. }
+        | HtmlAst::LdJson(_)
                 | HtmlAst::NonceMeta(_)
                 | HtmlAst::ScriptSrc(_)
                 | HtmlAst::InlineScript { .. }

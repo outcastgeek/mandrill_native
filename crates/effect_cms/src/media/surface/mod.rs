@@ -83,6 +83,9 @@ pub struct MediaSurfaceOptions {
 /// Resolves the surface mounts for one scope.
 pub type MountsResolver = Arc<dyn Fn(&[u8]) -> MediaSurfaceMounts + Send + Sync + 'static>;
 
-/// Native Datastar replies carrying Maud-authored fragments.
+/// Native Datastar replies carrying `effect_html` fragments.
 mod patch;
-pub use patch::{MediaPatch, media_datastar_request, write_media_patch, write_media_patches};
+pub use patch::{
+    MediaPatch, media_datastar_request, try_write_media_patch, try_write_media_patches,
+    write_media_patch, write_media_patches,
+};

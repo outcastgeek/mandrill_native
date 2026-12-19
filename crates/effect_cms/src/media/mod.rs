@@ -23,8 +23,8 @@
 //! # Scope
 //!
 //! The children implement the media foundation, management and fragment workflows,
-//! source presentation and consumer-backed demo seeding. Presentation owns Maud
-//! markup; the composition module itself produces no HTML and opens no store.
+//! source presentation and consumer-backed demo seeding. Presentation owns `effect_html`
+//! + `@ui-sdk/web` markup; the composition module itself produces no HTML and opens no store.
 
 /// Media assets: asset/form/list values, consumer store contracts, preparation
 /// options, normalization and the default media resource declaration.

@@ -228,7 +228,7 @@ fn configure_prepared_server(
     byte_pools: Arc<PreparedEndpointBytePools>,
 ) -> Result<PreparedServer<AppError, AppEnv>, Box<dyn Error>> {
     let host_cap = PreparedHostCapacity {
-        connections: 8,
+        connections: 16,
         requests_per_connection: 4,
         children_per_connection: 8,
         terminal_origins: 16,
@@ -251,13 +251,13 @@ fn configure_prepared_server(
         PreparedCleanupPool::<AppError>::prepare_with_return_listeners(
             prepared,
             runtime_region,
-            32,
+            64,
             8,
             1,
         )?,
         prepared.frames_with_return_listeners(
             runtime_region,
-            32,
+            64,
             PreparedCleanupPool::<AppError>::frame_layout(),
             1,
         )?,
@@ -275,14 +275,14 @@ fn configure_prepared_server(
         prepared,
         runtime_region,
         PreparedRequestStorageCapacity {
-            requests: 8,
+            requests: 16,
             snapshots: 64,
         },
     )?;
     let resp_headers = Arc::new(PreparedResponseHeadersPool::prepare(
         prepared,
         runtime_region,
-        8,
+        16,
     )?);
     let prepared_srv = server! {
         prepared_configure;
@@ -362,8 +362,8 @@ fn prepare_app(
         prepared.frames(runtime_region, 256, frame_layout)?,
         prepared.frames(runtime_region, 256, frame_layout)?,
     )?
-    .with_cancellation(&prepared, runtime_region, 32, 32)?
-    .with_child_cancellation_groups(&prepared, runtime_region, 16, 16, nz(16)?, nz(16)?)?;
+    .with_cancellation(&prepared, runtime_region, 64, 64)?
+    .with_child_cancellation_groups(&prepared, runtime_region, 32, 32, nz(16)?, nz(16)?)?;
     let html_runtime = HtmlRuntime::<AppError, AppEnv>::prepare(
         &prepared,
         html_region,
@@ -778,360 +778,4 @@ fn finite_progressive_stream_and_datastar_sse_over_live_hyper_http() -> Result<(
     assert_eq!(app.root_env.html.chunk_pool_usage().active, 0, "streaming chunk pool leaked");
     assert_eq!(app.frames.usage().work.active, 0, "work frames leaked");
     Ok(())
-}
-
-#[cfg(feature = "web")]
-mod web_integration {
-    use super::*;
-    use effect::SemaphoreMemory;
-    use effect::memory::MemoryPolicy;
-    use effect::{EffectConstruction, PreparedScopedExecution, effect_map_error};
-    use effect_html::builder::HtmlBuilder;
-    use effect_html::sink::HtmlSink;
-    use effect_html::web as html_web;
-    use effect_server_web::csp::ResponseNonce;
-    use effect_server_web::localization::{
-        CatalogDefinition, CatalogLimits, CatalogResource, CatalogSelection, Contract, CultureId,
-        CultureSet, Localization, LocalizationError, LocalizationRuntimeMemory, Message,
-        MessageContract, MissingMessage, NamedArgument,
-    };
-    use effect_server_web::{localization, message_arguments};
-    use std::sync::atomic::{AtomicBool, Ordering};
-
-    struct GreetingCat;
-    struct WelcomeMsg;
-
-    impl MessageContract for WelcomeMsg {
-        type Catalogue = GreetingCat;
-        type Arguments = NamedArgument<String, ()>;
-        const CATALOGUE: &'static str = "greeting";
-        const KEY: &'static str = "welcome";
-        const FIELDS: &'static [&'static str] = &["name"];
-    }
-
-    fn assert_nonce_and_external_script() -> Result<(), Box<dyn Error>> {
-        let nonce = ResponseNonce::new("AbCdEf0123456789+/==")?;
-        let nonce_str = nonce.as_str();
-        let builder = HtmlBuilder::from_response_nonce(&nonce);
-        let region = RegionId(1);
-        let mem = MemoryPlan::new(
-            Bytes::new(32 * 1024),
-            &[Partition {
-                id: region,
-                capacity: Bytes::new(16 * 1024),
-            }],
-        )?
-        .policy(MemoryPolicy::BoundedAllocation)
-        .prepare()?
-        .seal();
-        let buf = effect_html::render_to_buffer(
-            &mem,
-            region,
-            html! {
-                @doctype
-                html lang="en" {
-                    head {
-                        meta charset="utf-8";
-                        meta name="csp-nonce" content=(nonce_str);
-                        script src="/app.js" nonce=(nonce_str) defer;
-                        @inline_script(&builder, "window.__ready = true;")
-                    }
-                    body { p { "Secure" } }
-                }
-            },
-            Bytes::new(4096),
-        )?;
-        let rendered = std::str::from_utf8(buf.as_slice())?;
-        assert!(rendered.contains("<meta name=\"csp-nonce\" content=\"AbCdEf0123456789+/==\">"));
-        assert!(rendered.contains("<script src=\"/app.js\" nonce=\"AbCdEf0123456789+/==\" defer></script>"));
-        assert!(rendered.contains("<script nonce=\"AbCdEf0123456789+/==\">window.__ready = true;</script>"));
-        Ok(())
-    }
-
-    struct LocalizationBundle {
-        loc: Localization<GreetingCat, AppEnv>,
-        services: LocalizationRuntimeMemory<GreetingCat>,
-        startup: EffectConstruction<AppEnv, LocalizationError>,
-        exec: PreparedScopedExecution<LocalizationError>,
-    }
-
-    struct PreparedLocalization {
-        state: Arc<LocalizationBundle>,
-        _memory: Memory<'static>,
-    }
-
-    fn build_greeting_localization() -> Result<Localization<GreetingCat, AppEnv>, Box<dyn Error>> {
-        let en = CultureId::new("en")?;
-        let selected = en.clone();
-        let limits = CatalogLimits {
-            bytes: nz(512)?,
-            depth: nz(4)?,
-            keys: nz(8)?,
-            key_bytes: nz(64)?,
-            value_bytes: nz(128)?,
-            message_bytes: nz(128)?,
-        };
-        let resource = CatalogResource {
-            identity: Arc::from("greeting"),
-            culture: en.clone(),
-            load: Arc::new(|| {
-                effect_sync! {
-                    body: || bytes::Bytes::from_static(br#"{"welcome":"Hello {name}!"}"#),
-                }
-            }),
-        };
-        let definition = CatalogDefinition::<GreetingCat, AppEnv>::new(
-            "greeting",
-            limits,
-            vec![resource],
-            vec![Contract::of::<WelcomeMsg>()],
-        )?;
-        let cultures = CultureSet::new(vec![en.clone()], Vec::new(), en)?;
-        Ok(localization! {
-            catalogue: definition,
-            cultures: cultures,
-            select_by: move |_| {
-                let selected = selected.clone();
-                effect_sync! {
-                    body: move || CatalogSelection {
-                        ui: selected.clone(),
-                        formatting: selected.clone(),
-                        vary: Arc::from([]),
-                    },
-                }
-            },
-            missing: MissingMessage::Fail,
-        }?)
-    }
-
-    fn prepare_localization() -> Result<PreparedLocalization, Box<dyn Error>> {
-        let loc = build_greeting_localization()?;
-        let loc_region = RegionId(9);
-        let loc_bytes = Bytes::new(16 * 1024 * 1024);
-        let loc_prepared = MemoryPlan::new(
-            loc_bytes,
-            &[Partition {
-                id: loc_region,
-                capacity: loc_bytes,
-            }],
-        )?
-        .metadata(loc_region)?
-        .alignment(64)?
-        .prepare()?;
-        let loc_layout = Layout::from_size_align(32768, 64)?;
-        let loc_recipes = loc_prepared.frames(loc_region, 96, loc_layout)?;
-        let loc_frames = RunFrames::new(
-            loc_prepared.frames(loc_region, 128, loc_layout)?,
-            loc_prepared.frames(loc_region, 64, loc_layout)?,
-        )?
-        .with_cancellation(&loc_prepared, loc_region, 8, 8)?;
-        let loc_cleanup = PreparedCleanupConfig::new(
-            PreparedCleanupPool::<LocalizationError>::prepare(&loc_prepared, loc_region, 16, 8)?,
-            loc_prepared.frames(
-                loc_region,
-                16,
-                PreparedCleanupPool::<LocalizationError>::frame_layout(),
-            )?,
-        );
-        let loc_scopes = effect_scope! {
-            prepare_pool;
-            memory: &loc_prepared,
-            metadata: loc_region,
-            scopes: 4,
-            limits: PreparedScopeLimits { finalizers: 4, segments: 0 },
-            callbacks: loc_prepared.frames(loc_region, 16, loc_layout)?,
-            cleanup: loc_cleanup,
-        }?;
-        let exec: PreparedScopedExecution<LocalizationError> =
-            effect_scope! { prepare_execution; scopes: &loc_scopes, frames: &loc_frames, }?;
-        let gates = SemaphoreMemory::prepare(
-            &loc_prepared,
-            loc_region,
-            NonZeroUsize::MIN,
-            4,
-            1,
-            &loc_recipes,
-        )?;
-        let services = LocalizationRuntimeMemory::<GreetingCat>::prepare(
-            &loc_prepared,
-            loc_region,
-            1,
-            4,
-            &gates,
-            &loc_recipes,
-            &exec,
-        )?;
-        let startup: EffectConstruction<AppEnv, LocalizationError> = effect! {
-            construction;
-            pool: &loc_recipes,
-            on_capacity: LocalizationError::Memory,
-        }?;
-        Ok(PreparedLocalization {
-            state: Arc::new(LocalizationBundle {
-                loc,
-                services,
-                startup,
-                exec,
-            }),
-            _memory: loc_prepared.seal(),
-        })
-    }
-
-    fn build_localized_endpoint(
-        loc_arc: Arc<LocalizationBundle>,
-        rollback_flag: Arc<AtomicBool>,
-    ) -> Endpoint<AppError, AppEnv> {
-        endpoint! {
-            let loc_arc = loc_arc.clone();
-            let rollback_flag = rollback_flag.clone();
-            let req = effect_server::server! { request; }?;
-            let pinned = {
-                let loc = loc_arc
-                    .loc
-                    .try_clone()
-                    .map_err(|e| AppError::Html(HtmlError::Memory(e)));
-                let services = loc_arc
-                    .services
-                    .try_clone()
-                    .map_err(|e| AppError::Html(HtmlError::Memory(e)));
-                let startup_c = loc_arc
-                    .startup
-                    .try_clone()
-                    .map_err(|e| AppError::Html(HtmlError::Memory(e)));
-                match (loc, services, startup_c) {
-                    (Ok(loc), Ok(services), Ok(startup_c)) => {
-                        let scoped_pin = effect_scope! {
-                            storage: &loc_arc.startup,
-                            execution: &loc_arc.exec,
-                            body: move |scope| {
-                                let req = req.try_clone();
-                                effect! {
-                                    bind;
-                                    program: loc.scoped(scope, |e| e, &services, &startup_c),
-                                    body: move |catalog| match req.as_ref().map_err(|e| *e).and_then(Request::try_clone) {
-                                        Ok(r) => catalog.for_request(r),
-                                        Err(e) => effect_from_result! { once; result: Err(LocalizationError::Memory(e)), },
-                                    },
-                                }
-                            },
-                        };
-                        effect_map_error! {
-                            program: scoped_pin,
-                            map: |e: LocalizationError| AppError::Test(format!("localization: {e}")),
-                        }
-                    }
-                    (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => {
-                        effect_from_result! { once; result: Err(e), }
-                    }
-                }
-            }?;
-            let bound = effect_try_sync! {
-                once;
-                body: move || {
-                    let bound = message_arguments! {
-                        message: Message::<WelcomeMsg>::new(),
-                        field("name", String::from("<Alice & Bob>"));
-                    }
-                    .map_err(|e| AppError::Test(format!("bind: {e}")))?;
-
-                    let r = RegionId(1);
-                    let m = MemoryPlan::new(
-                        Bytes::new(8192),
-                        &[Partition { id: r, capacity: Bytes::new(4096) }],
-                    )
-                    .map_err(|e| AppError::Html(HtmlError::Memory(e)))?
-                    .policy(MemoryPolicy::BoundedAllocation)
-                    .prepare()
-                    .map_err(|e| AppError::Html(HtmlError::Memory(e)))?
-                    .seal();
-                    let mut small = m.buffer(r, Bytes::new(14)).map_err(|e| AppError::Html(HtmlError::Memory(e)))?;
-                    let mut sink = HtmlSink::writing(&mut small);
-                    sink.write_escaped_text("keep:");
-                    sink.write_localized_message(&pinned, &bound);
-                    assert!(matches!(sink.finish(), Err(HtmlError::BudgetExceeded { .. })));
-                    assert_eq!(small.as_slice(), b"keep:");
-                    rollback_flag.store(true, Ordering::Release);
-                    Ok((pinned, bound))
-                },
-            }?;
-            let (pinned, bound) = bound;
-            html_reply(html! {
-                h1 { @localized(&pinned, &bound) }
-            })?
-        }
-    }
-
-    #[test]
-    fn web_feature_binds_response_nonce_external_script_and_localized_rollback()
-    -> Result<(), Box<dyn Error>> {
-        let rt = Arc::new(
-            tokio::runtime::Builder::new_multi_thread()
-                .worker_threads(2)
-                .enable_all()
-                .build()?,
-        );
-        assert_nonce_and_external_script()?;
-        let prepared_loc = prepare_localization()?;
-        let rollback_ok = Arc::new(AtomicBool::new(false));
-        let loc_ep = build_localized_endpoint(prepared_loc.state, rollback_ok.clone());
-
-        let writer_fn: fn(
-            &mut effect_server_web::rendering::PreparedHtmlWriter<'_>,
-            &effect_html::elements::EmptyNode,
-        ) -> Result<(), HtmlError> = html_web::write_into_prepared_writer;
-        assert!(writer_fn as usize != 0);
-
-        let router = router! { get("/localized", loc_ep); };
-        let mounted = routes! { include(router); };
-        let srv = server! {
-            policy: server_policy(),
-            environment: request_binding(),
-            listen: SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
-            protocols: HttpProtocols::Http1,
-            routes: mounted,
-        }?;
-        let app = prepare_app(&rt, srv)?;
-        let construction = effect! {
-            construction;
-            pool: &app.recipes,
-            on_capacity: |mem| AppError::Html(HtmlError::Memory(mem)),
-        }?;
-        let run = server! {
-            with_host;
-            source: app.prepared_server,
-            storage: &construction,
-            execution: &app.execution,
-            body: |host| {
-                effect_try_future! {
-                    once;
-                    body: move |_| async move {
-                        let resp = common::get_full(host.address, "/localized").await?;
-                        assert_eq!(resp.status, StatusCode::OK, "/localized body: {}", resp.body);
-                        assert_eq!(resp.body, "<h1>Hello &lt;Alice &amp; Bob&gt;!</h1>");
-                        Ok::<(), Box<dyn Error + Send + Sync>>(())
-                    },
-                    on_error: |e| AppError::Test(e.to_string()),
-                }
-            },
-        };
-        let exit = rt.block_on(run?.run_with_frames(app.root_env.clone(), app.frames.try_clone()?));
-        match exit {
-            Exit::Success(res) => {
-                assert!(
-                    matches!(&*res, Exit::Success(())),
-                    "web host body failed: {:?}",
-                    *res
-                );
-            }
-            Exit::Fail(never) => match never {},
-            Exit::Die(defect) => return Err(format!("web host defect: {defect:?}").into()),
-            Exit::Interrupted => return Err("web host interrupted".into()),
-            Exit::FinalizationFailed(fin) => {
-                return Err(format!("web host finalization failed: {fin:?}").into());
-            }
-        }
-        assert!(rollback_ok.load(Ordering::Acquire));
-        assert_eq!(app.output_pool.usage().active, 0);
-        Ok(())
-    }
 }

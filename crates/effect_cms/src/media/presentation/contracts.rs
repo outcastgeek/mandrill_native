@@ -1,12 +1,12 @@
 //! Media presentation contracts shared by the media views and their renderers.
 //!
 //! The values keep the source's field meaning and defaults. Rendering callbacks are
-//! lazy [`Markup`] factories because this workspace has no `templ.Component` type;
-//! callers supply the actual components through the canonical component library.
+//! lazy [`SharedHtml`] factories that stream directly into regional `effect_html` sinks
+//! without intermediate `String` buffers.
 
 use std::sync::Arc;
 
-use maud::Markup;
+use effect_html::SharedHtml;
 
 use crate::attachments::MediaAttachmentFormItem;
 use crate::media::assets::MediaAssetRecord;
@@ -16,20 +16,31 @@ use crate::media::contentmedia::{ContentMediaItem, ContentVideo};
 use crate::media::surface::{MediaQuery, MediaSurfaceRequest};
 use effect_server::Request;
 
-/// One lazy markup component in the media presentation surface.
-pub type MediaComponent = Arc<dyn Fn() -> Markup + Send + Sync + 'static>;
+/// One lazy `effect_html` component in the media presentation surface.
+pub type MediaComponent = Arc<dyn Fn() -> SharedHtml + Send + Sync + 'static>;
 /// Builds one picker item card.
-pub type MediaItemCardRenderer<'a> = Arc<dyn Fn(MediaPickerItemVM) -> Markup + Send + Sync + 'a>;
+pub type MediaItemCardRenderer<'a> = Arc<dyn Fn(MediaPickerItemVM) -> SharedHtml + Send + Sync + 'a>;
 /// Builds one picker pagination component.
 pub type MediaPaginationRenderer<'a> = Arc<
-    dyn Fn(MediaPickerPaginationProps) -> Result<Markup, crate::media::MediaError>
+    dyn Fn(MediaPickerPaginationProps) -> Result<SharedHtml, crate::media::MediaError>
         + Send
         + Sync
         + 'a,
 >;
 /// Builds the attachment payload input fields.
 pub type MediaAttachmentPayloadInputs =
-    Arc<dyn Fn(&[MediaAttachmentFormItem]) -> Markup + Send + Sync + 'static>;
+    Arc<dyn Fn(&[MediaAttachmentFormItem]) -> SharedHtml + Send + Sync + 'static>;
+
+/// One selectable sort option in the media picker.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct MediaPickerSortOption {
+    /// Submitted sort query value (`"newest"`, `"oldest"`, `"alpha"`).
+    pub value: String,
+    /// Localized display label.
+    pub label: String,
+    /// Whether the option is disabled.
+    pub disabled: bool,
+}
 
 /// One rendered picker item.
 #[derive(Clone, Debug, Default)]

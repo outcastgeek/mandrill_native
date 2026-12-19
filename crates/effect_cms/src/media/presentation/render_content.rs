@@ -1,45 +1,90 @@
-//! Maud components for hero, embedded, video, and slide-based content media.
+//! `effect_html` + `@ui-sdk/web` components for hero, embedded, video, and carousel content media.
 
-use super::render::{MediaRenderContext, first};
+use super::render::{MediaRenderContext, first, non_empty};
 use super::{
     ContentMediaDetailSectionProps, ContentVideoDetailSectionProps, EmbeddedMediaProps,
     HeroMediaProps, MediaSlideDeckProps, MediaSlideItem, MediaSlideSectionProps, VideoPlayerProps,
     media_preview_frame, media_type_badge, provider_chip,
 };
-use maud::{Markup, PreEscaped, html};
-use web_components::components::shared;
-use web_components::components::unstyled::button;
-use web_components::components::unstyled::{heading, slidepager};
+use effect_html::ui_sdk::{UiCarousel, UiCarouselItem, UiLinkButton};
+use effect_html::{SharedHtml, html};
 
 #[must_use]
 /// Render the video-player custom element only for a nonblank URL.
-pub fn video_player_block(p: &VideoPlayerProps) -> Markup {
-    html! { @if !p.url.trim().is_empty() { section class=(first(&[&p.class,"mb-8"])) {
-        video-player url=(&p.url) title=(&p.title) provider=(&p.provider) thumbnail=(&p.thumbnail) description=(&p.description) {}
-    } } }
+pub fn video_player_block(p: &VideoPlayerProps) -> SharedHtml {
+    let url = p.url.trim();
+    if url.is_empty() {
+        return SharedHtml::empty();
+    }
+    let url = url.to_owned();
+    let title = p.title.clone();
+    let provider = p.provider.clone();
+    let thumbnail = p.thumbnail.clone();
+    let description = p.description.clone();
+    let extra_class = p.class.trim().to_owned();
+    SharedHtml::from_node(html! {
+        @let class_opt = non_empty(&extra_class);
+        section data-cms-part="media-video-player" class=[class_opt] {
+            video-player
+                url=(url)
+                title=(title)
+                provider=(provider)
+                thumbnail=(thumbnail)
+                description=(description)
+            {}
+        }
+    })
 }
+
 #[must_use]
 /// Load the supplied media player client asset as a JavaScript module.
-pub fn media_player_client_script(asset_url: &str) -> Markup {
-    html! { script type="module" src=(asset_url) {} }
+pub fn media_player_client_script(asset_url: &str) -> SharedHtml {
+    let asset_url = asset_url.trim();
+    if asset_url.is_empty() {
+        return SharedHtml::empty();
+    }
+    let asset_url = asset_url.to_owned();
+    SharedHtml::from_node(html! {
+        script type="module" src=(asset_url);
+    })
 }
+
 #[must_use]
 /// Render the optional prepared video player when present.
-pub fn content_video_detail_section(p: &ContentVideoDetailSectionProps) -> Markup {
-    html! { @if let Some(v)=&p.video { (video_player_block(v)) } }
+pub fn content_video_detail_section(p: &ContentVideoDetailSectionProps) -> SharedHtml {
+    p.video
+        .as_ref()
+        .map_or_else(SharedHtml::empty, video_player_block)
 }
+
 #[must_use]
 /// Render the optional hero followed by the prepared media slide section.
 pub fn content_media_detail_section(
     c: MediaRenderContext<'_>,
     p: &ContentMediaDetailSectionProps,
-) -> Markup {
-    html! { @if let Some(h)=&p.hero { (hero_media_block(h)) }
-    (media_slide_section(c,&MediaSlideSectionProps {title:p.slide_title.clone(),eyebrow:p.slide_eyebrow.clone(),subtitle:p.slide_subtitle.clone(),state_var:p.slide_state_var.clone(),items:p.slides.clone()})) }
+) -> SharedHtml {
+    let hero = p.hero.as_ref().map(hero_media_block);
+    let slides = media_slide_section(
+        c,
+        &MediaSlideSectionProps {
+            title: p.slide_title.clone(),
+            eyebrow: p.slide_eyebrow.clone(),
+            subtitle: p.slide_subtitle.clone(),
+            state_var: p.slide_state_var.clone(),
+            items: p.slides.clone(),
+        },
+    );
+    SharedHtml::from_node(html! {
+        @if let Some(hero_node) = &hero {
+            (hero_node)
+        }
+        (slides)
+    })
 }
+
 #[must_use]
 /// Render image or video hero media, omitting unsupported kinds.
-pub fn hero_media_block(p: &HeroMediaProps) -> Markup {
+pub fn hero_media_block(p: &HeroMediaProps) -> SharedHtml {
     match p.kind.trim().to_ascii_lowercase().as_str() {
         "video" => video_player_block(&VideoPlayerProps {
             url: p.url.clone(),
@@ -50,68 +95,166 @@ pub fn hero_media_block(p: &HeroMediaProps) -> Markup {
             ..Default::default()
         }),
         "image" => {
-            html! { @if !p.url.trim().is_empty() { section class="mb-8" { img src=(&p.url) alt=(first(&[&p.alt,&p.title])) class="w-full aspect-[21/9] object-cover bg-muted rounded-2xl overflow-hidden border border-border" loading="eager"; } } }
+            let url = p.url.trim();
+            if url.is_empty() {
+                return SharedHtml::empty();
+            }
+            let url = url.to_owned();
+            let alt = first(&[&p.alt, &p.title]).to_owned();
+            SharedHtml::from_node(html! {
+                figure data-cms-part="media-figure" data-variant="hero" data-media-kind="image" {
+                    img src=(url) alt=(alt) loading="eager" data-cms-part="media-hero-image";
+                }
+            })
         }
-        _ => Markup::default(),
+        _ => SharedHtml::empty(),
     }
 }
+
 #[must_use]
 /// Render image or video embedded media with optional caption, omitting unsupported kinds.
-pub fn embedded_media_block(p: &EmbeddedMediaProps) -> Markup {
+pub fn embedded_media_block(p: &EmbeddedMediaProps) -> SharedHtml {
     match p.kind.trim().to_ascii_lowercase().as_str() {
         "video" => {
-            html! { div class="my-8" { (video_player_block(&VideoPlayerProps {url:p.url.clone(),title:p.title.clone(),provider:p.provider.clone(),thumbnail:p.thumbnail.clone(),description:p.description.clone(),..Default::default()})) @if !p.caption.trim().is_empty() { p class="mt-2 text-sm text-muted-foreground" { (&p.caption) } } } }
+            let player = video_player_block(&VideoPlayerProps {
+                url: p.url.clone(),
+                title: p.title.clone(),
+                provider: p.provider.clone(),
+                thumbnail: p.thumbnail.clone(),
+                description: p.description.clone(),
+                ..Default::default()
+            });
+            let caption = p.caption.trim().to_owned();
+            SharedHtml::from_node(html! {
+                figure data-cms-part="media-figure" data-media-kind="video" {
+                    (player)
+                    @if !caption.is_empty() {
+                        figcaption data-cms-part="media-caption" { (caption) }
+                    }
+                }
+            })
         }
         "image" => {
-            html! { figure class="my-8 space-y-3" { img src=(&p.url) alt=(first(&[&p.alt,&p.title])) class="w-full rounded-2xl border border-border bg-muted object-cover" loading="lazy"; @if !p.caption.trim().is_empty() { figcaption class="text-sm text-muted-foreground" { (&p.caption) } } } }
+            let url = p.url.trim().to_owned();
+            let alt = first(&[&p.alt, &p.title]).to_owned();
+            let caption = p.caption.trim().to_owned();
+            SharedHtml::from_node(html! {
+                figure data-cms-part="media-figure" data-media-kind="image" {
+                    img src=(url) alt=(alt) loading="lazy" data-cms-part="media-image";
+                    @if !caption.is_empty() {
+                        figcaption data-cms-part="media-caption" { (caption) }
+                    }
+                }
+            })
         }
-        _ => Markup::default(),
+        _ => SharedHtml::empty(),
     }
 }
+
 #[must_use]
-/// Render one item as a card or multiple items through the slide pager; empty or unrepresentable counts yield no markup.
-pub fn media_slide_deck(c: MediaRenderContext<'_>, p: &MediaSlideDeckProps) -> Markup {
+/// Render one item as a semantic card or multiple items through `@ui-sdk/web` `<ui-carousel>`.
+pub fn media_slide_deck(c: MediaRenderContext<'_>, p: &MediaSlideDeckProps) -> SharedHtml {
     if p.items.is_empty() {
-        return Markup::default();
+        return SharedHtml::empty();
     }
     if let [item] = p.items.as_slice() {
         return media_single_item_card(c, item);
     }
-    let Ok(slide_count) = i32::try_from(p.items.len()) else {
-        return Markup::default();
-    };
-    let state = first(&[&p.state_var, "mediaSlide"]);
-    let mut pager = slidepager::FullSlidePagerProps(slide_count);
-    pager.state_var = state.into();
-    pager.indicators.show_dots = true;
-    pager.indicators.show_thumbnails = false;
-    pager.class = "gap-4".into();
-    pager.content_class="media-slide-viewport rounded-[1.35rem] border border-border/40 slide-surface slide-shadow overflow-hidden".into();
-    slidepager::SlidePager(
-        &pager,
-        html! { @for (index,item) in (0..slide_count).zip(&p.items) { (slidepager::SlidePanel(index,state,media_slide_panel(c,item))) } },
-    )
+    let state = first(&[&p.state_var, "mediaSlide"]).to_owned();
+    let carousel_label = translated_or(c, "media.slides.carousel_label", "Media slides");
+    let prev_label = translated_or(c, "common.pagination.previous", "Previous slide");
+    let next_label = translated_or(c, "common.pagination.next", "Next slide");
+    let slides: Vec<SharedHtml> = p
+        .items
+        .iter()
+        .map(|item| media_slide_panel(c, item))
+        .collect();
+    SharedHtml::from_node(html! {
+        UiCarousel
+            label=(carousel_label.as_str())
+            prev-label=(prev_label.as_str())
+            next-label=(next_label.as_str())
+            data-cms-part="media-slide-deck"
+            data-slide-state=(state)
+        {
+            @for slide in &slides {
+                UiCarouselItem data-cms-part="media-slide-item" {
+                    (slide)
+                }
+            }
+        }
+    })
 }
+
 #[must_use]
 /// Render slide headings and the deck only when at least one slide exists.
-pub fn media_slide_section(c: MediaRenderContext<'_>, p: &MediaSlideSectionProps) -> Markup {
-    html! { @if !p.items.is_empty() { section class="mb-10 space-y-4" { div class="flex items-center gap-3" {
-        (heading::H2("xl",false,"font-heading font-semibold",html!{(p.title.trim())}))
-        @if !p.eyebrow.trim().is_empty() { span class="font-mono text-xs text-foreground/50" {(p.eyebrow.trim())} }
-    } @if !p.subtitle.trim().is_empty() { p class="text-sm leading-6 text-muted-foreground" {(p.subtitle.trim())} }
-    (media_slide_deck(c,&MediaSlideDeckProps {state_var:p.state_var.clone(),items:p.items.clone()})) } } }
+pub fn media_slide_section(c: MediaRenderContext<'_>, p: &MediaSlideSectionProps) -> SharedHtml {
+    if p.items.is_empty() {
+        return SharedHtml::empty();
+    }
+    let title = p.title.trim().to_owned();
+    let eyebrow = p.eyebrow.trim().to_owned();
+    let subtitle = p.subtitle.trim().to_owned();
+    let deck = media_slide_deck(
+        c,
+        &MediaSlideDeckProps {
+            state_var: p.state_var.clone(),
+            items: p.items.clone(),
+        },
+    );
+    SharedHtml::from_node(html! {
+        section data-cms-part="media-slide-section" {
+            header data-cms-part="media-slide-section-header" {
+                h2 data-cms-part="section-heading" { (title) }
+                @if !eyebrow.is_empty() {
+                    span data-cms-part="section-eyebrow" { (eyebrow) }
+                }
+            }
+            @if !subtitle.is_empty() {
+                p data-cms-part="section-subtitle" { (subtitle) }
+            }
+            (deck)
+        }
+    })
 }
+
+fn translated_or(c: MediaRenderContext<'_>, key: &str, fallback: &str) -> String {
+    let resolved = c.t(key);
+    if resolved == key || resolved.trim().is_empty() {
+        fallback.to_owned()
+    } else {
+        resolved
+    }
+}
+
 /// Require video kind and a nonblank playable URL.
 fn uses_video(p: &MediaSlideItem) -> bool {
     p.kind.trim().eq_ignore_ascii_case("video") && !p.url.trim().is_empty()
 }
+
 /// Render playable video, trusted prepared HTML, or a preview frame with an optional source link.
-fn primary(c: MediaRenderContext<'_>, p: &MediaSlideItem, class: &str) -> Markup {
+fn primary(c: MediaRenderContext<'_>, p: &MediaSlideItem) -> SharedHtml {
     if uses_video(p) {
-        return html! { div class="bg-background/80" { (video_player_block(&VideoPlayerProps {url:p.url.clone(),title:first(&[&p.title,&p.id,&p.url]).into(),provider:p.provider.clone(),thumbnail:p.thumbnail.clone(),class:"mb-0".into(),..Default::default()})) } };
+        let player = video_player_block(&VideoPlayerProps {
+            url: p.url.clone(),
+            title: first(&[&p.title, &p.id, &p.url]).into(),
+            provider: p.provider.clone(),
+            thumbnail: p.thumbnail.clone(),
+            ..Default::default()
+        });
+        return SharedHtml::from_node(html! {
+            div data-cms-part="media-slide-video" {
+                (player)
+            }
+        });
     }
     if !p.rendered_html.trim().is_empty() {
-        return html! {div class="prose-content slide-prose h-full min-h-[15rem] overflow-auto px-4 py-4 sm:px-5 sm:py-5" {(PreEscaped(&p.rendered_html))}};
+        let trusted = SharedHtml::from_trusted_owned(p.rendered_html.clone());
+        return SharedHtml::from_node(html! {
+            div data-cms-part="media-slide-prose" {
+                (trusted)
+            }
+        });
     }
     let preview = if p.kind.trim().eq_ignore_ascii_case("document") {
         p.thumbnail.trim()
@@ -124,35 +267,85 @@ fn primary(c: MediaRenderContext<'_>, p: &MediaSlideItem, class: &str) -> Markup
         preview,
         first(&[&p.alt, &p.title]),
         &p.kind,
-        class,
+        "",
         &c.t("media.preview.alt_fallback"),
     );
-    html! { @if !p.url.trim().is_empty() { a href=(p.url.trim()) target="_blank" rel="noopener noreferrer" class="block h-full" aria-label=(first(&[&p.alt,&p.title,&p.id,&p.url])) {(frame)} } @else {(frame)} }
+    let url = p.url.trim().to_owned();
+    let aria_label = first(&[&p.alt, &p.title, &p.id, &p.url]).to_owned();
+    SharedHtml::from_node(html! {
+        @if !url.is_empty() {
+            a
+                href=(url)
+                target="_blank"
+                rel="noopener noreferrer"
+                aria-label=(aria_label)
+                data-cms-part="media-slide-link"
+            {
+                (frame)
+            }
+        } @else {
+            (frame)
+        }
+    })
 }
+
 /// Render media/provider badges, descriptive text, and an optional source action.
-fn details(
-    c: MediaRenderContext<'_>,
-    p: &MediaSlideItem,
-    variant: &'static str,
-    class: &str,
-) -> Markup {
-    let label = c.t("media.open");
-    let label = if label == "media.open" {
-        "Open media"
-    } else {
-        &label
-    };
-    html! { div class="flex flex-wrap items-center gap-2" {(media_type_badge(c.request,c.translate,&p.kind,""))(provider_chip(&p.provider,""))}
-    div class="space-y-2" { h3 class="break-words text-lg font-semibold leading-tight text-foreground sm:text-xl" {(first(&[&p.title,&p.id,&p.url]))} @if !p.description.trim().is_empty() {p class="text-sm leading-6 text-muted-foreground" {(p.description.trim())}} }
-    @if !p.url.trim().is_empty() { (button::Button(&button::ButtonProps {as_element:shared::ELEMENT_A,href:p.url.trim().into(),variant,size:shared::SIZE_SM,class:class.into(),attributes:super::render::attrs(&[("target","_blank"),("rel","noopener noreferrer")]),..Default::default()},html!{(label)})) } }
+fn details(c: MediaRenderContext<'_>, p: &MediaSlideItem, variant: &'static str) -> SharedHtml {
+    let label = translated_or(c, "media.open", "Open media");
+    let type_badge = media_type_badge(c.request, c.translate, &p.kind, "");
+    let chip = provider_chip(&p.provider, "");
+    let heading = first(&[&p.title, &p.id, &p.url]).to_owned();
+    let description = p.description.trim().to_owned();
+    let url = p.url.trim().to_owned();
+    SharedHtml::from_node(html! {
+        div data-cms-part="media-slide-details" {
+            div data-cms-part="media-slide-badges" {
+                (type_badge)
+                (chip)
+            }
+            div data-cms-part="media-slide-copy" {
+                h3 data-cms-part="media-slide-title" { (heading) }
+                @if !description.is_empty() {
+                    p data-cms-part="media-slide-description" { (description) }
+                }
+            }
+            @if !url.is_empty() {
+                UiLinkButton
+                    href=(url.as_str())
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    data-cms-part="media-open-link"
+                    data-variant=(variant)
+                {
+                    (label)
+                }
+            }
+        }
+    })
 }
+
 /// Compose responsive slide media and detail areas, using a stacked video layout.
-fn media_slide_panel(c: MediaRenderContext<'_>, p: &MediaSlideItem) -> Markup {
-    html! { article class="slide-panel-inner p-6 sm:p-8" { @if uses_video(p) {
-        div class="flex h-full min-h-0 flex-col overflow-hidden rounded-[1rem] border border-border/40 bg-background/80" { (primary(c,p,"aspect-video w-full rounded-none border-0 object-cover")) div class="flex min-w-0 flex-1 flex-col justify-center gap-4 border-t border-border/40 px-5 py-5 sm:px-6" {(details(c,p,shared::VARIANT_PRIMARY,"w-fit"))} }
-    } @else { div class="grid h-full min-h-0 gap-5 lg:grid-cols-[minmax(0,1.35fr)_minmax(16rem,0.65fr)] lg:items-center" {div class="min-h-0 overflow-hidden rounded-[1rem] border border-border/40 bg-background/65" {(primary(c,p,"h-full min-h-[15rem] rounded-none border-0 object-cover"))} div class="flex min-w-0 flex-col justify-center gap-4" {(details(c,p,shared::VARIANT_OUTLINE,"w-fit border-border bg-background text-foreground hover:border-primary/35 hover:bg-primary/5 hover:text-primary"))} } } } }
+fn media_slide_panel(c: MediaRenderContext<'_>, p: &MediaSlideItem) -> SharedHtml {
+    let is_video = uses_video(p);
+    let media = primary(c, p);
+    let info = details(c, p, if is_video { "primary" } else { "outline" });
+    let layout = if is_video { "video" } else { "split" };
+    SharedHtml::from_node(html! {
+        article data-cms-part="media-slide-panel" data-layout=(layout) {
+            div data-cms-part="media-slide-media" { (media) }
+            (info)
+        }
+    })
 }
-/// Compose a single media preview/player and its descriptive actions in a card.
-fn media_single_item_card(c: MediaRenderContext<'_>, p: &MediaSlideItem) -> Markup {
-    html! { article class="overflow-hidden rounded-[1.35rem] border border-border/40 bg-card/80 slide-shadow" {(primary(c,p,"aspect-video w-full rounded-none border-0 object-cover")) div class="flex min-w-0 flex-col gap-4 border-t border-border/40 px-5 py-5 sm:px-6" {(details(c,p,shared::VARIANT_PRIMARY,"w-fit"))} } }
+
+/// Compose a single media preview/player and its descriptive actions in a semantic figure card.
+fn media_single_item_card(c: MediaRenderContext<'_>, p: &MediaSlideItem) -> SharedHtml {
+    let media = primary(c, p);
+    let info = details(c, p, "primary");
+    SharedHtml::from_node(html! {
+        figure data-cms-part="media-figure" data-variant="card" {
+            div data-cms-part="media-card-media" { (media) }
+            figcaption data-cms-part="media-card-caption" { (info) }
+        }
+    })
 }

@@ -20,8 +20,8 @@
 //!
 //! # Rendering
 //!
-//! The complete media component set is authored in Maud and shares the existing
-//! component props and class builders. Native text projection happens only at
+//! The complete media component set is authored with `effect_html` and unstyled
+//! `@ui-sdk/web` custom elements (`SharedHtml`). Native text projection happens only at
 //! presentation/JSON boundaries; store records and callback arguments retain bytes.
 //! The dashboard and shortcode producers invoke consumer stores through effects.
 //!
@@ -32,7 +32,7 @@
 
 /// Media Datastar action strings.
 mod actions;
-/// Small media HTML primitives authored with Maud.
+/// Small media HTML primitives authored with `effect_html`.
 mod components;
 /// Media contract payload projections.
 mod contract;
@@ -101,7 +101,7 @@ pub(crate) fn view_text(value: impl AsRef<[u8]>) -> String {
     crate::byte_text::encoding_text(value.as_ref())
 }
 
-/// Source media templates rendered through Maud and the shared component library.
+/// Source media templates rendered through `effect_html` and `@ui-sdk/web`.
 mod render;
 pub use render::MediaRenderContext;
 

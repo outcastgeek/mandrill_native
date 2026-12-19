@@ -174,6 +174,9 @@ pub use components::BackendRoleClaimsSource;
 pub mod endpoints;
 /// Selected application delivery, notification, job and personal-data services.
 pub mod services;
+/// Unstyled `@ui-sdk/web` HTML renderer for `identity_rs` account flows over `effect_html`.
+pub mod ui;
+pub use ui::{EffectHtmlIdentityUiConfig, EffectHtmlIdentityUiRenderer};
 /// Effect workflows retaining native validation, store and acknowledgment boundaries.
 pub mod workflows;
 

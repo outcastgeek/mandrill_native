@@ -695,7 +695,7 @@ pub fn build_media_dashboard_page<E: Send + 'static, R: Send + Sync + 'static>(
                 rows:recent.as_ref().filter(|result|!result.items.is_empty()).map(|result|SharedList::new(media_dashboard_rows(request.request.as_ref(),&result.items,options.translate_text.as_ref(),options.translate_key.as_ref(),options.format_date.as_ref(),options.edit_href.as_ref(),options.delete_href.as_ref()))),..Default::default()};
             let summary_title = t("contentmgmt.media_dashboard.media_types");
             let summary = build_media_dashboard_summary(options.clone(), t.clone())?;
-            MediaDashboardPageVM{search,filters,stats_grid_class:"grid grid-cols-2 gap-4 lg:grid-cols-4".into(),stats,recent:recent_section,
+            MediaDashboardPageVM{search,filters,stats_grid_class:String::new(),stats,recent:recent_section,
                 summary:DashboardSummarySectionVM{title:summary_title,rows:Some(SharedList::new(summary))},tools:DashboardToolSectionVM{title:t("contentmgmt.media_dashboard.library_tools"),..Default::default()}}
         },
     )

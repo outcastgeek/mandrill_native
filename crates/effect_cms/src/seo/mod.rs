@@ -67,9 +67,8 @@
 //!
 //! # HTML
 //!
-//! [`seo_head`] authors the head elements with Maud. Its JSON-LD block contents are
-//! serialized JSON, not authored HTML, and are emitted as such inside the script
-//! element.
+//! [`seo_head`] authors the head elements with `effect_html`. Its JSON-LD block contents
+//! are serialized JSON emitted via `@ld_json(...)` with script-breakout neutralization.
 //!
 //! # No store
 //!

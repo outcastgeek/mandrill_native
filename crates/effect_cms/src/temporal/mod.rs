@@ -27,7 +27,7 @@
 //! # Text only
 //!
 //! Every output here is text (a stored instant, a status word, formatted date/time
-//! text, a duration summary). No HTML is produced, so Maud is not involved: the owners
+//! text, a duration summary). No HTML is produced, so `effect_html` is not involved: the owners
 //! that render these values build the markup.
 //!
 //! # No store

@@ -17,7 +17,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use effect_server::Request;
-use maud::Markup;
+use effect_html::SharedHtml;
 use serde::ser::{SerializeSeq, SerializeStruct};
 use serde::{Serialize, Serializer};
 
@@ -46,7 +46,7 @@ pub struct ResourceFormFieldState {
     /// Help text that overrides the declared help-text key when non-empty.
     pub help_text: String,
     /// A prepared editor component.
-    pub prepared_editor: Option<Markup>,
+    pub prepared_editor: Option<SharedHtml>,
     /// The relation editor state.
     pub relation: RelationFormState,
     /// The submitted value.
@@ -91,7 +91,7 @@ pub struct ResourceFieldOptionVM {
 #[derive(Clone, Debug, Default)]
 pub struct ResourceFieldVM {
     /// A prepared editor component.
-    pub prepared_editor: Option<Markup>,
+    pub prepared_editor: Option<SharedHtml>,
     /// The relation editor state.
     pub relation: RelationFormState,
     /// The declared field key.

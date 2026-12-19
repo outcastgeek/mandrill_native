@@ -5,7 +5,7 @@
 //!
 //! A redirect target is resolved and rendered by the access owner's redirect response:
 //! a relative target is resolved against the request path, the location value is escaped
-//! and the read-method body is Maud-authored. This owner decides only *which* target a
+//! and the read-method body is authored with `effect_html`. This owner decides only *which* target a
 //! redirect uses.
 //!
 //! # Query-preserving redirects

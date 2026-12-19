@@ -8,6 +8,7 @@ use effect_cms::{
     },
 };
 use effect_server::ByteFormData;
+use effect_html::{SharedHtml, html};
 use std::{
     collections::BTreeMap,
     sync::{
@@ -72,7 +73,7 @@ fn inline_create_retains_shared_input_identity_through_validation_creation_and_e
             current_inputs: Some(Arc::new(|_, _, _| effect_sync! {body:Vec::new})),
             preview_items: Some(Arc::new(|_, _| effect_sync! {body:Vec::new})),
             build_manager: Some(Arc::new(|_, _, _, _| None)),
-            render_manager: Some(Arc::new(|_| maud::Markup::default())),
+            render_manager: Some(Arc::new(|_| SharedHtml::empty())),
             default_role: None,
             parse_input: Some(Arc::new(move |_, _| parsed.clone())),
             validate_input: Some(Arc::new(move |_, value: &Arc<Mutex<&str>>| {
@@ -99,7 +100,7 @@ fn inline_create_retains_shared_input_identity_through_validation_creation_and_e
                     .push((state, error));
                 MediaInlineCreateRender {
                     root_id: "create".into(),
-                    component: maud::Markup::default(),
+                    component: SharedHtml::empty(),
                 }
             })),
         };
@@ -147,13 +148,14 @@ fn picker_second_page_preserves_query_and_resolved_path_in_datastar_patch() -> R
     let mut policy = io();
     let patch = observed.clone();
     policy.write_patch = Some(Arc::new(move |_, root, mode, html| {
+        let rendered = effect_cms::render_html_to_string(&html)
+            .unwrap_or_else(|error| format!("render error: {error}"));
         patch
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .push(format!(
-                "{}|{mode}|{}",
+                "{}|{mode}|{rendered}",
                 String::from_utf8_lossy(root.as_bytes()),
-                html.into_string()
             ));
         effect_sync! {body:||effect_server::reply!{text("done".to_owned())}}
     }));
@@ -176,8 +178,8 @@ fn picker_second_page_preserves_query_and_resolved_path_in_datastar_patch() -> R
             let src = p
                 .items
                 .first()
-                .map_or("", |item| item.resolved_preview.as_str());
-            Ok(maud::html! {img src=(src);})
+                .map_or_default(|item| item.resolved_preview.clone());
+            Ok(SharedHtml::from_node(html! {img src=(src);}))
         })),
     };
     let native = http::Request::builder()

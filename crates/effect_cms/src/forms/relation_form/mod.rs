@@ -22,7 +22,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use maud::Markup;
+use effect_html::SharedHtml;
 
 use crate::definitions::{
     ResourceFieldKey, ResourceRelationDefinition, ResourceRelationDescriptor,
@@ -34,7 +34,7 @@ use crate::queries::{
 
 /// Relation-form preparation and its owner-defined refusals.
 mod prepare;
-/// Maud rendering for the relation control.
+/// `effect_html` and `@ui-sdk/web` rendering for the relation control.
 mod render;
 /// The relation request action.
 mod request;
@@ -125,7 +125,8 @@ pub struct RelationRowDraft {
 }
 
 /// Renders one related row.
-pub type RelationRowRenderFunc = Arc<dyn Fn(&RelationFormRow) -> Markup + Send + Sync + 'static>;
+pub type RelationRowRenderFunc =
+    Arc<dyn Fn(&RelationFormRow) -> SharedHtml + Send + Sync + 'static>;
 
 /// Encodes one canonical selection as its existing field transport.
 pub type RelationSelectionValueFunc<E> =

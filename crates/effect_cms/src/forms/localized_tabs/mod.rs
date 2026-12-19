@@ -25,14 +25,14 @@
 use std::sync::Arc;
 
 use effect_server::Request;
-use maud::Markup;
+use effect_html::SharedHtml;
 
 type LocalizedFieldIdentity = Arc<dyn Fn(&str) -> String + Send + Sync + 'static>;
 type LocalizedPlaceholder = Arc<dyn Fn(&Request) -> String + Send + Sync + 'static>;
 type LocalizedPanelRenderer =
-    Arc<dyn Fn(&LocalizedTextAreaPanelVM) -> Markup + Send + Sync + 'static>;
+    Arc<dyn Fn(&LocalizedTextAreaPanelVM) -> SharedHtml + Send + Sync + 'static>;
 type LocalizedFormatRenderer =
-    Arc<dyn Fn(&LocalizedFormatSelectVM) -> Markup + Send + Sync + 'static>;
+    Arc<dyn Fn(&LocalizedFormatSelectVM) -> SharedHtml + Send + Sync + 'static>;
 use url::form_urlencoded;
 
 use crate::attachments::{MediaAttachmentFormItem, MediaAttachmentManagerProps};
@@ -48,7 +48,7 @@ use crate::validation::{ValidationIssueVM, trim_unicode_whitespace};
 mod authoring;
 /// The localized label's single-string formatting boundary.
 mod label_format;
-/// Maud rendering for the localized tabs widget, its alerts and helper panels.
+/// `effect_html` and `@ui-sdk/web` rendering for the localized tabs widget, its alerts and helper panels.
 mod render;
 use label_format::format_with_language_name;
 
@@ -924,7 +924,7 @@ fn localized_text_panel(
     field_id: &str,
     field_label: &str,
     options: &LocalizedTextTabsOptions,
-) -> Option<Markup> {
+) -> Option<SharedHtml> {
     let panel = options.panel.as_ref()?;
     let name = options
         .field_name
@@ -953,7 +953,7 @@ fn localized_format_helper(
     value: &[u8],
     required: bool,
     options: &LocalizedContentTabsOptions,
-) -> Option<Markup> {
+) -> Option<SharedHtml> {
     let after_helpers = options.after_helpers.as_ref()?;
     let name = options
         .format_field_name
@@ -1167,10 +1167,10 @@ pub fn localized_tabs_has_media_tools(props: &LocalizedTabsProps) -> bool {
     })
 }
 
-/// The localized editor text-area class.
+/// The localized editor text-area class (empty; styling is driven by semantic `data-cms-part` hooks).
 #[must_use]
-pub fn localized_editor_text_area_class() -> String {
-    "localized-editor-textarea antialiased".to_owned()
+pub const fn localized_editor_text_area_class() -> String {
+    String::new()
 }
 
 fn append_query_string(base: &str, query: &str) -> String {
@@ -1213,9 +1213,9 @@ pub struct LocalizedTab {
     /// The field label.
     pub field_label: String,
     /// The panel component.
-    pub panel: Option<Markup>,
+    pub panel: Option<SharedHtml>,
     /// The after-helpers component.
-    pub after_helpers: Option<Markup>,
+    pub after_helpers: Option<SharedHtml>,
 }
 
 /// Configures the localized tabs widget.

@@ -1,100 +1,57 @@
-//! Shared Datastar framing; all element payloads are serialized Maud components.
+//! Shared Datastar framing backed directly by `effect_html::datastar`.
+//!
+//! All element payloads are [`effect_html::SharedHtml`] nodes rendered directly into
+//! regional frame buffers without intermediate `String` allocation on prepared paths.
+
 use effect::memory::{Buffer, BufferLease, BufferView, MemoryError, MetadataLock, SlotPool};
 use effect::{Effect, Exit, NativeContext};
+use effect_html::datastar::{
+    write_patch_elements_into_buffer, write_patch_raw_signals_into_buffer,
+};
+use effect_html::{HtmlError, SharedHtml};
 use effect_server::{BodyWriter, Reply, reply};
 use http::{HeaderName, HeaderValue, header};
-use maud::Markup;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
-/// Stream one Datastar SSE `data: <name> <line>\n` field line by line into `append`.
-fn visit_field<E>(
-    name: &str,
-    mut remaining: &str,
-    mut append: impl FnMut(&str) -> Result<(), E>,
-) -> Result<(), E> {
-    loop {
-        let (line, separator) = remaining
-            .find(['\r', '\n'])
-            .map_or((remaining, ""), |end| remaining.split_at(end));
-        for part in ["data: ", name, " ", line, "\n"] {
-            append(part)?;
-        }
-        if separator.is_empty() {
-            return Ok(());
-        }
-        let Some(rest) = separator
-            .strip_prefix("\r\n")
-            .or_else(|| separator.strip_prefix(['\r', '\n']))
-        else {
-            return Ok(());
-        };
-        remaining = rest;
-    }
+
+/// Convert empty string slices into `None` so omitted Datastar fields stay omitted.
+const fn non_empty(value: &str) -> Option<&str> {
+    if value.is_empty() { None } else { Some(value) }
 }
 
-/// Compute the exact encoded byte length of one Datastar SSE field.
-fn field_len(name: &str, value: &str) -> usize {
-    let mut len = 0_usize;
-    let Ok(()) = visit_field(name, value, |part| {
-        len = len.saturating_add(part.len());
-        Ok::<_, std::convert::Infallible>(())
-    });
-    len
-}
-
-/// Append one Datastar SSE field directly into an event string.
-fn field(event: &mut String, name: &str, value: &str) {
-    let Ok(()) = visit_field(name, value, |part| {
-        event.push_str(part);
-        Ok::<_, std::convert::Infallible>(())
-    });
-}
-
-/// Writes a Datastar element patch into the supplied buffer and publishes its initialized view.
+/// Writes a Datastar element patch into the supplied regional buffer and publishes its initialized view.
 ///
 /// # Errors
-/// Returns a memory error if the event exceeds the lease capacity.
+/// Returns a memory error if the event exceeds the lease capacity or fails HTML/SSE validation.
 pub fn component_patch_lease(
     mut output: BufferLease<'static>,
     selector: &str,
     mode: &str,
-    markup: &Markup,
+    component: &SharedHtml,
 ) -> Result<BufferView<'static>, MemoryError> {
     output.clear();
-    output.extend_from_slice(b"event: datastar-patch-elements\n")?;
-    {
-        let mut append = |value: &str| output.extend_from_slice(value.as_bytes());
-        for (name, value) in [
-            ("selector", selector),
-            ("mode", mode),
-            ("elements", markup.0.as_str()),
-        ] {
-            if !value.is_empty() {
-                visit_field(name, value, &mut append)?;
-            }
-        }
-        visit_field("ifmissing", "ignore", append)?;
-    }
-    output.extend_from_slice(b"\n")?;
+    write_patch_elements_into_buffer(
+        &mut output,
+        non_empty(selector),
+        non_empty(mode),
+        Some("ignore"),
+        component,
+    )
+    .map_err(crate::html_render::html_error_to_memory)?;
     Ok(BufferView::new(output.share()))
 }
 
-/// Writes a Datastar signal patch into the supplied buffer and publishes its initialized view.
+/// Writes a Datastar signal patch into the supplied regional buffer and publishes its initialized view.
 ///
 /// # Errors
-/// Returns a memory error if the event exceeds the lease capacity.
+/// Returns a memory error if the event exceeds the lease capacity or contains invalid SSE fields.
 pub fn signal_patch_lease(
     mut output: BufferLease<'static>,
     signals: &str,
 ) -> Result<BufferView<'static>, MemoryError> {
     output.clear();
-    output.extend_from_slice(b"event: datastar-patch-signals\n")?;
-    if !signals.is_empty() {
-        visit_field("signals", signals, |value| {
-            output.extend_from_slice(value.as_bytes())
-        })?;
-    }
-    output.extend_from_slice(b"\n")?;
+    write_patch_raw_signals_into_buffer(&mut output, signals)
+        .map_err(crate::html_render::html_error_to_memory)?;
     Ok(BufferView::new(output.share()))
 }
 
@@ -105,8 +62,8 @@ struct PreparedPatches {
     selector: Arc<str>,
     /// Datastar patch mode (`inner`, `append`, etc.).
     mode: Arc<str>,
-    /// Maud-rendered element payloads emitted before the final signal patch.
-    components: Arc<[Markup]>,
+    /// `effect_html` element payloads emitted before the final signal patch.
+    components: Arc<[SharedHtml]>,
     /// Encoded JSON signals emitted as the final SSE event.
     signals: Arc<str>,
     /// Pool of prepared frame buffers used to serialize each SSE event.
@@ -192,9 +149,9 @@ fn prepared_patch_body<E: Send + 'static, R: Send + Sync + 'static>(
     }
 }
 
-/// Scope one finite sequence of Maud element patches followed by its signal patch.
+/// Scope one finite sequence of `effect_html` element patches followed by its signal patch.
 pub fn prepared_event_stream<E: Send + 'static, R: Send + Sync + 'static>(
-    (selector, mode, components, signals): (Arc<str>, Arc<str>, Arc<[Markup]>, Arc<str>),
+    (selector, mode, components, signals): (Arc<str>, Arc<str>, Arc<[SharedHtml]>, Arc<str>),
     frames: Arc<SlotPool<'static, Buffer<'static>>>,
     maximum_components: NonZeroUsize,
     on_error: impl Fn(MemoryError) -> E + Send + Sync + 'static,
@@ -241,50 +198,32 @@ pub fn prepared_event_stream<E: Send + 'static, R: Send + Sync + 'static>(
         },
     }
 }
-/// Encodes a Datastar element patch with missing-target handling set to ignore.
-pub fn component_patch_event(selector: &str, mode: &str, component: &Markup) -> String {
-    const HEADER: &str = "event: datastar-patch-elements\n";
-    let mut capacity = HEADER.len().saturating_add(1);
-    if !selector.is_empty() {
-        capacity = capacity.saturating_add(field_len("selector", selector));
-    }
-    if !mode.is_empty() {
-        capacity = capacity.saturating_add(field_len("mode", mode));
-    }
-    if !component.0.is_empty() {
-        capacity = capacity.saturating_add(field_len("elements", component.0.as_str()));
-    }
-    capacity = capacity.saturating_add(field_len("ifmissing", "ignore"));
-    let mut event = String::with_capacity(capacity);
-    event.push_str(HEADER);
-    if !selector.is_empty() {
-        field(&mut event, "selector", selector);
-    }
-    if !mode.is_empty() {
-        field(&mut event, "mode", mode);
-    }
-    if !component.0.is_empty() {
-        field(&mut event, "elements", component.0.as_str());
-    }
-    field(&mut event, "ifmissing", "ignore");
-    event.push('\n');
-    event
+
+/// Encodes a Datastar element patch with missing-target handling set to ignore via `effect_html::datastar`.
+///
+/// # Errors
+/// Returns [`HtmlError`] if SSE fields or HTML security invariants fail.
+pub fn component_patch_event(
+    selector: &str,
+    mode: &str,
+    component: &SharedHtml,
+) -> Result<String, HtmlError> {
+    crate::html_render::render_datastar_patch_elements_to_string(
+        non_empty(selector),
+        non_empty(mode),
+        Some("ignore"),
+        component,
+    )
 }
-/// Encodes a Datastar signal patch event from the supplied signal text.
-pub fn signal_patch_event(signals: &str) -> String {
-    const HEADER: &str = "event: datastar-patch-signals\n";
-    let mut capacity = HEADER.len().saturating_add(1);
-    if !signals.is_empty() {
-        capacity = capacity.saturating_add(field_len("signals", signals));
-    }
-    let mut event = String::with_capacity(capacity);
-    event.push_str(HEADER);
-    if !signals.is_empty() {
-        field(&mut event, "signals", signals);
-    }
-    event.push('\n');
-    event
+
+/// Encodes a Datastar signal patch event from the supplied signal JSON text via `effect_html::datastar`.
+///
+/// # Errors
+/// Returns [`HtmlError`] if SSE field invariants fail.
+pub fn signal_patch_event(signals: &str) -> Result<String, HtmlError> {
+    crate::html_render::render_datastar_patch_signals_to_string(signals)
 }
+
 /// Wraps one encoded event in an SSE reply with caching and proxy buffering disabled.
 pub fn event_reply<E: Send + 'static, R: Send + Sync + 'static>(event: String) -> Reply<E, R> {
     reply! {header(header::CONTENT_TYPE,HeaderValue::from_static("text/event-stream"));
@@ -292,6 +231,7 @@ pub fn event_reply<E: Send + 'static, R: Send + Sync + 'static>(event: String) -
     header(header::CONNECTION,HeaderValue::from_static("keep-alive"));
     header(HeaderName::from_static("x-accel-buffering"),HeaderValue::from_static("no"));text(event);}
 }
+
 /// Native body ownership preserves event write/flush ordering and terminal failures.
 pub fn event_stream_reply<E: Send + 'static, R: Send + Sync + 'static>(
     events: Vec<String>,

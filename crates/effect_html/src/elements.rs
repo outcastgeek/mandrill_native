@@ -801,6 +801,38 @@ impl<T: Serialize> HtmlNode for ScriptJsonNode<'_, T> {
     }
 }
 
+/// Script-safe `<script type="application/ld+json">` node streaming pre-serialized JSON-LD
+/// through [`ScriptJsonWriter`] so `<`, `>`, `&`, U+2028, and U+2029 cannot break out of `<script>`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ScriptLdJsonNode<'a> {
+    json: &'a str,
+}
+
+impl<'a> ScriptLdJsonNode<'a> {
+    /// Construct a `<script type="application/ld+json">` node from a pre-serialized JSON-LD string.
+    #[must_use]
+    #[inline]
+    pub const fn new(json: &'a str) -> Self {
+        Self { json }
+    }
+}
+
+impl HtmlNode for ScriptLdJsonNode<'_> {
+    fn render_into(&self, sink: &mut HtmlSink<'_>) {
+        sink.write_static("<script type=\"application/ld+json\">");
+        let mut writer = ScriptJsonWriter::new(sink);
+        let res = io::Write::write_all(&mut writer, self.json.as_bytes());
+        writer.finish();
+        if res.is_err() && !sink.has_error() {
+            sink.record_error(HtmlError::ScriptJson {
+                message: "json-ld script write failed",
+            });
+            return;
+        }
+        sink.write_static("</script>");
+    }
+}
+
 /// CSP-nonced inline `<script nonce="...">...</script>` checked against `</script` breakout.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct NoncedScriptNode<'a> {
@@ -1224,6 +1256,20 @@ macro_rules! impl_display_html_nodes {
 impl_display_html_nodes!(bool, char, u8, u16, u32, u64, u128, usize, i8, i16, i32, i64, i128, isize);
 
 impl<N: HtmlNode + ?Sized> HtmlNode for &N {
+    #[inline]
+    fn render_into(&self, sink: &mut HtmlSink<'_>) {
+        (**self).render_into(sink);
+    }
+}
+
+impl<N: HtmlNode + ?Sized> HtmlNode for std::sync::Arc<N> {
+    #[inline]
+    fn render_into(&self, sink: &mut HtmlSink<'_>) {
+        (**self).render_into(sink);
+    }
+}
+
+impl<N: HtmlNode + ?Sized> HtmlNode for Box<N> {
     #[inline]
     fn render_into(&self, sink: &mut HtmlSink<'_>) {
         (**self).render_into(sink);

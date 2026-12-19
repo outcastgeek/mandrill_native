@@ -146,7 +146,7 @@ fn sitemap_dates_and_definition_order_match_public_contract() -> Result<(), Stri
 }
 
 #[test]
-fn head_renders_canonical_alternates_and_safe_metadata() {
+fn head_renders_canonical_alternates_and_safe_metadata() -> Result<(), String> {
     let props = SEOProps {
         title: "Title".into(),
         description: "<unsafe>&\"".into(),
@@ -157,16 +157,28 @@ fn head_renders_canonical_alternates_and_safe_metadata() {
             lang: "fr".into(),
             url: "https://example.test/fr".into(),
         }],
-        jsonld_blocks: vec![collection_page_json_ld("<script>", "", "/", 1)],
+        jsonld_blocks: vec![
+            collection_page_json_ld("<script>", "", "/", 1),
+            r#"{"@type":"Thing","name":"</script><script>alert(1)</script>"}"#.into(),
+        ],
         ..Default::default()
     };
-    let html = seo_head(&props).into_string();
+    let html =
+        effect_cms::render_html_to_string(&seo_head(&props)).map_err(|error| error.to_string())?;
     assert!(html.contains("rel=\"canonical\"") && html.contains("hreflang=\"fr\""));
     assert!(html.contains("&lt;unsafe&gt;&amp;&quot;"));
-    assert!(html.contains("application/ld+json"));
+    assert!(html.contains("<script type=\"application/ld+json\">"));
     assert!(!html.contains("<script>"));
     assert!(html.contains("\\u003cscript\\u003e"));
+    assert!(html.contains("\\u003c/script\\u003e"));
+    assert!(!html.contains("</script><script>"));
+    assert_eq!(
+        html.matches("<script type=\"application/ld+json\">").count(),
+        2
+    );
+    assert_eq!(html.matches("</script>").count(), 2);
     assert!(!html.contains("twitter:card"));
+    Ok(())
 }
 
 #[test]

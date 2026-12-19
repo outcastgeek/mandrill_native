@@ -13,7 +13,7 @@ use crate::{
 };
 use effect::{Effect, effect, effect_sync};
 use effect_server::{ByteFormData, Reply, Request, ServerError};
-use maud::Markup;
+use effect_html::SharedHtml;
 use std::sync::Arc;
 
 /// Source media flow factories, sharing consumer capabilities and request-local policy.
@@ -28,7 +28,7 @@ pub type MediaFlowErrorRenderer<E, R> =
     Arc<dyn Fn(&Request, u16, &str) -> Effect<Reply<E, R>, E, R> + Send + Sync>;
 /// Publish one rendered fragment with its byte-preserving root identity and patch mode.
 pub type MediaFlowPatchWriter<E, R> =
-    Arc<dyn Fn(&Request, InputBytes, String, Markup) -> Effect<Reply<E, R>, E, R> + Send + Sync>;
+    Arc<dyn Fn(&Request, InputBytes, String, SharedHtml) -> Effect<Reply<E, R>, E, R> + Send + Sync>;
 /// Publish an ordered collection of media fragment patches.
 pub type MediaFlowPatchesWriter<E, R> = Arc<
     dyn Fn(&Request, Vec<crate::media::surface::MediaPatch>) -> Effect<Reply<E, R>, E, R>
@@ -37,10 +37,10 @@ pub type MediaFlowPatchesWriter<E, R> = Arc<
 >;
 /// Publish rendered media markup as a native HTML reply.
 pub type MediaFlowHTMLWriter<E, R> =
-    Arc<dyn Fn(&Request, Markup) -> Effect<Reply<E, R>, E, R> + Send + Sync>;
+    Arc<dyn Fn(&Request, SharedHtml) -> Effect<Reply<E, R>, E, R> + Send + Sync>;
 /// Publish rendered media markup with an explicit HTTP status.
 pub type MediaFlowHTMLStatusWriter<E, R> =
-    Arc<dyn Fn(&Request, u16, Markup) -> Effect<Reply<E, R>, E, R> + Send + Sync>;
+    Arc<dyn Fn(&Request, u16, SharedHtml) -> Effect<Reply<E, R>, E, R> + Send + Sync>;
 /// Resolve the target media surface from the request and decoded form.
 pub type MediaSurfaceResolver =
     Arc<dyn Fn(&Request, &ByteFormData) -> MediaSurfaceRequest + Send + Sync>;
@@ -53,9 +53,9 @@ pub type MediaPickerPageBuilder<E, R> = Arc<
         + Send
         + Sync,
 >;
-/// Render a complete picker page projection into Maud markup.
+/// Render a complete picker page projection into `effect_html` markup.
 pub type MediaPickerPageRenderer =
-    Arc<dyn Fn(MediaPickerPageVM) -> Result<Markup, crate::media::MediaError> + Send + Sync>;
+    Arc<dyn Fn(MediaPickerPageVM) -> Result<SharedHtml, crate::media::MediaError> + Send + Sync>;
 /// Load current attachment inputs for the resolved surface and decoded form.
 pub type MediaAttachmentInputsLoader<E, R> = Arc<
     dyn Fn(
@@ -83,16 +83,16 @@ pub type MediaAttachmentManagerBuilder = Arc<
         + Send
         + Sync,
 >;
-/// Render attachment manager props into Maud markup.
+/// Render attachment manager props into `effect_html` markup.
 pub type MediaAttachmentManagerRenderer =
-    Arc<dyn Fn(MediaAttachmentManagerProps) -> Markup + Send + Sync>;
+    Arc<dyn Fn(MediaAttachmentManagerProps) -> SharedHtml + Send + Sync>;
 /// Load a shortcode-picker page of attachment items together with its total count.
 pub type MediaShortcodeItemsLoader<E, R> = Arc<
     dyn Fn(&Request, MediaQuery) -> Effect<(Vec<MediaAttachmentFormItem>, i64), E, R> + Send + Sync,
 >;
 /// Render the shortcode tools modal from its presentation props.
 pub type MediaShortcodeModalRenderer =
-    Arc<dyn Fn(ShortcodeToolsProps) -> Result<Markup, crate::media::MediaError> + Send + Sync>;
+    Arc<dyn Fn(ShortcodeToolsProps) -> Result<SharedHtml, crate::media::MediaError> + Send + Sync>;
 /// Decode consumer input from an already parsed request form.
 pub type MediaInputParser<I> = Arc<dyn Fn(&Request, &ByteFormData) -> I + Send + Sync>;
 /// Return the consumer validation message for parsed input.
@@ -121,8 +121,8 @@ pub type MediaPreviewRenderer<I> =
 pub struct MediaInlineCreateRender {
     /// Byte-preserving identity of the fragment root to replace.
     pub root_id: InputBytes,
-    /// Maud component returned by the inline renderer.
-    pub component: Markup,
+    /// `effect_html` component returned by the inline renderer.
+    pub component: SharedHtml,
 }
 /// Shared transport capabilities; parsing retains the caller's explicit native bounds.
 pub struct MediaFlowIO<E: Send + 'static, R: Send + Sync + 'static> {
@@ -173,7 +173,7 @@ pub struct MediaPickerSearchFlowOptions<E: Send + 'static, R: Send + Sync + 'sta
     pub redirect_path: String,
     /// Optional effectful picker-page builder.
     pub build_page: Option<MediaPickerPageBuilder<E, R>>,
-    /// Optional picker-page Maud renderer.
+    /// Optional picker-page `effect_html` renderer.
     pub render_picker: Option<MediaPickerPageRenderer>,
 }
 impl<E: Send + 'static, R: Send + Sync + 'static> Clone for MediaPickerSearchFlowOptions<E, R> {
@@ -221,7 +221,7 @@ pub struct MediaPickerAttachFlowOptions<E: Send + 'static, R: Send + Sync + 'sta
     pub default_role: Option<MediaDefaultRoleResolver>,
     /// Optional effectful picker-page builder.
     pub build_page: Option<MediaPickerPageBuilder<E, R>>,
-    /// Optional picker-page Maud renderer.
+    /// Optional picker-page `effect_html` renderer.
     pub render_picker: Option<MediaPickerPageRenderer>,
 }
 impl<E: Send + 'static, R: Send + Sync + 'static> Clone for MediaPickerAttachFlowOptions<E, R> {

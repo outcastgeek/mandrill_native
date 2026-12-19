@@ -9,23 +9,21 @@
 //!   empty block);
 //! - a call-to-action with no title, body and href renders nothing; a call-to-action
 //!   with content and a blank label renders with the label `Learn more`;
-//! - the tone is trimmed and lowercased, and only `success`, `warning`,
-//!   `danger`/`destructive` and `info` change the class list; every other tone keeps
-//!   the default classes;
+//! - the tone is trimmed and lowercased, and `success`, `warning`,
+//!   `danger`/`destructive` (normalized to `danger`), and `info` set `data-tone`; every
+//!   other tone sets `data-tone="default"`;
 //! - a rendered callout or call-to-action fragment is block level with no cache key;
 //! - the blank-title, blank-body and blank-href paragraphs and links are omitted
 //!   exactly where they are omitted, and a link label falls back to the href
 //!   when it is blank;
-//! - every element name, class list, `href` attribute and text position is the
-//!   behavior.
+//! - every element emits unstyled semantic markup (`data-cms-part`, `data-tone`, and
+//!   `<ui-button>` for CTA actions) with zero hardcoded utility classes.
 //!
 //! # Rendering boundary
 //!
-//! Every markup string is authored with Maud and returned as [`Markup`].
-//! Interpolated values use Maud's escaping, which is the mandated rendering boundary
-//! for authored HTML. Title, body, label and href values
-//! are ordinary interpolations, so no value reaches the markup unescaped and no
-//! markup is assembled by concatenation.
+//! Every fragment is authored with `effect_html` (`html!` / `ui_sdk`) and returned as
+//! [`SharedHtml`]. Interpolated values use `effect_html`'s escaping and URL sanitization,
+//! so no value reaches the markup unescaped and no markup is assembled by concatenation.
 //!
 //! The owner injects its two resolve closures into
 //! `NewPresentationShortcodeCatalog` so the catalog can call owner-private
@@ -35,7 +33,8 @@
 use std::sync::Arc;
 
 use effect::{Effect, effect_sync};
-use maud::{Markup, html};
+use effect_html::ui_sdk::UiLinkButton;
+use effect_html::{SharedHtml, html};
 
 use super::shortcode::{
     ContentRenderOptions, RenderedContentFragment, ShortcodeCatalog, ShortcodeResolver,
@@ -144,41 +143,43 @@ fn resolve_cta(token: &ShortcodeToken) -> RenderedContentFragment {
 ///
 /// A blank label falls back to the href.
 #[must_use]
-pub fn render_shortcode_link_html(label: &str, href: &str) -> Markup {
+pub fn render_shortcode_link_html(label: &str, href: &str) -> SharedHtml {
     let trimmed = label.trim();
-    let resolved_label = if trimmed.is_empty() { href } else { trimmed };
-    html! {
-        a class="inline-flex items-center gap-2 rounded-lg border border-border bg-muted/20 px-3 py-2 text-sm font-medium text-foreground no-underline transition-colors hover:bg-muted" href=(href) {
+    let resolved_label = if trimmed.is_empty() {
+        href.to_owned()
+    } else {
+        trimmed.to_owned()
+    };
+    let href = href.to_owned();
+    SharedHtml::from_node(html! {
+        a data-cms-part="shortcode-link" href=(href) {
             (resolved_label)
         }
-    }
+    })
 }
 
 /// Render one callout.
 #[must_use]
-pub fn render_callout_shortcode_html(tone: &str, title: &str, body: &str) -> Markup {
-    let resolved_tone = tone.trim().to_lowercase();
-    let classes = match resolved_tone.as_str() {
-        "success" => "border-border bg-success-muted text-success-foreground",
-        "warning" => "border-border bg-warning-muted text-warning-foreground",
-        "danger" | "destructive" => {
-            "border-border bg-destructive-muted text-destructive-foreground"
-        }
-        "info" => "border-border bg-info-muted text-info-foreground",
-        _ => "border-border bg-muted/30 text-foreground",
+pub fn render_callout_shortcode_html(tone: &str, title: &str, body: &str) -> SharedHtml {
+    let resolved_tone = match tone.trim().to_ascii_lowercase().as_str() {
+        "success" => "success",
+        "warning" => "warning",
+        "danger" | "destructive" => "danger",
+        "info" => "info",
+        _ => "default",
     };
-    let title = title.trim();
-    let body = body.trim();
-    html! {
-        div class={ "my-5 rounded-xl border px-4 py-3 " (classes) } {
+    let title = title.trim().to_owned();
+    let body = body.trim().to_owned();
+    SharedHtml::from_node(html! {
+        aside data-cms-part="callout" data-tone=(resolved_tone) {
             @if !title.is_empty() {
-                p class="text-sm font-semibold" { (title) }
+                p data-cms-part="callout-title" { (title) }
             }
             @if !body.is_empty() {
-                p class="mt-2 text-sm leading-relaxed" { (body) }
+                p data-cms-part="callout-body" { (body) }
             }
         }
-    }
+    })
 }
 
 /// Render one call to action.
@@ -186,26 +187,26 @@ pub fn render_callout_shortcode_html(tone: &str, title: &str, body: &str) -> Mar
 /// The call-to-action link is emitted only when the href is not blank; the label and
 /// href are trimmed before rendering.
 #[must_use]
-pub fn render_cta_shortcode_html(title: &str, body: &str, href: &str, label: &str) -> Markup {
-    let title = title.trim();
-    let body = body.trim();
-    let href = href.trim();
-    let label = label.trim();
-    html! {
-        div class="my-6 rounded-2xl border border-border bg-card p-5 shadow-sm" {
+pub fn render_cta_shortcode_html(title: &str, body: &str, href: &str, label: &str) -> SharedHtml {
+    let title = title.trim().to_owned();
+    let body = body.trim().to_owned();
+    let href = href.trim().to_owned();
+    let label = label.trim().to_owned();
+    SharedHtml::from_node(html! {
+        section data-cms-part="cta" {
             @if !title.is_empty() {
-                p class="text-lg font-semibold text-foreground" { (title) }
+                p data-cms-part="cta-title" { (title) }
             }
             @if !body.is_empty() {
-                p class="mt-2 text-sm leading-relaxed text-muted-foreground" { (body) }
+                p data-cms-part="cta-body" { (body) }
             }
             @if !href.is_empty() {
-                div class="mt-4" {
-                    a class="inline-flex items-center rounded-lg bg-primary px-4 py-2 text-sm font-medium text-primary-foreground no-underline transition-opacity hover:opacity-90" href=(href) {
+                div data-cms-part="cta-actions" {
+                    UiLinkButton href=(href.as_str()) data-cms-part="cta-link" {
                         (label)
                     }
                 }
             }
         }
-    }
+    })
 }

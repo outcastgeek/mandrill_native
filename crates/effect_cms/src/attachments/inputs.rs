@@ -513,7 +513,7 @@ pub fn media_selected_asset_ids(form: Option<&ByteFormData>) -> Vec<InputBytes> 
 /// Both inputs are trimmed, a blank identity yields no shortcode, and a blank role
 /// becomes `inline`. The result is the exact `[media id="<asset>" role=<role>]`
 /// string: the role is unquoted and nothing is escaped or whitelisted. This is
-/// shortcode text, not HTML, so Maud is not involved and no markup is constructed
+/// shortcode text, not HTML, so `effect_html` is not involved and no markup is constructed
 /// here.
 #[must_use]
 pub fn media_shortcode(asset_id: impl AsRef<[u8]>, role: impl AsRef<[u8]>) -> InputBytes {

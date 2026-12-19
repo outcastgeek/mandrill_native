@@ -1,12 +1,38 @@
 use super::*;
+use effect::{effect_sync, effect_try_sync};
 use effect_cms::{
     attachments::*,
     commands::{CommandInput, SubmitActionVM},
     definitions::*,
     forms::*,
+    queries as q,
     validation::ValidationIssueVM,
 };
 use std::{collections::BTreeMap, sync::PoisonError};
+fn render_html(node: &impl effect_html::HtmlNode) -> Result<String, String> {
+    effect_cms::render_html_to_string(node).map_err(|error| error.to_string())
+}
+fn assert_unstyled_markup(html: &str) {
+    assert!(!html.contains("class=\""), "unexpected class attr: {html}");
+    assert!(!html.contains("style=\""), "unexpected inline style: {html}");
+    assert!(
+        !html.contains("display:none") && !html.contains("display: none"),
+        "unexpected inline display:none: {html}"
+    );
+    for utility in [
+        "rounded-",
+        "px-",
+        "bg-",
+        "text-sm",
+        "space-y-",
+        "cursor-not-allowed",
+    ] {
+        assert!(
+            !html.contains(utility),
+            "unexpected Tailwind utility {utility:?}: {html}"
+        );
+    }
+}
 #[test]
 fn disabled_field_state_preserves_rejected_draft_issues_and_help() -> Result<(), String> {
     let definition = ResourceFormDefinition {
@@ -197,9 +223,10 @@ fn localized_submit_guard_and_delayed_translation_retain_client_protocol() -> Re
             .get("data-on:click")
             .is_some_and(|value| value.contains("form.reportValidity"))
     );
+    assert!(!attrs.contains_key("data-class:cursor-not-allowed"));
     assert!(
         attrs
-            .get("data-class:cursor-not-allowed")
+            .get("data-attr:data-state")
             .is_some_and(|value| value.contains("$locSubmitBlocked"))
     );
     assert!(
@@ -207,21 +234,48 @@ fn localized_submit_guard_and_delayed_translation_retain_client_protocol() -> Re
             .get("data-attr:disabled")
             .is_some_and(|value| value.contains("$locSubmitBlocked"))
     );
-    let html = localized_tabs(
+    let html = render_html(&localized_tabs(
         &request("/")?,
         None,
         &tabs("document_summary", "description")?,
-    )
-    .into_string();
+    ))?;
     for marker in [
         "data-on:click__delay.1ms=",
         "locActiveTranslationWidget",
         "document_summary",
         "auto_translate_document_summary-en",
         "auto_translate_document_summary-fr",
+        "<ui-tabs ",
+        "<ui-tabs-list ",
+        "<ui-tabs-tab ",
+        "<ui-tabs-panel ",
+        "<ui-field ",
+        "<ui-checkbox ",
+        "<ui-button>",
+        "keep-mounted",
+        "data-cms-part=\"localized-widget\"",
+        "data-cms-part=\"localized-tabs\"",
+        "data-cms-part=\"localized-tabs-list\"",
+        "data-cms-part=\"localized-tab-trigger\"",
+        "data-cms-part=\"localized-tab-panel\"",
+        "data-cms-part=\"localized-auto-translate-field\"",
+        "data-cms-part=\"localized-auto-translate-checkbox\"",
+        "data-cms-part=\"localized-translate-action\"",
+        "data-cms-part=\"localized-translation-transport\"",
     ] {
         assert!(html.contains(marker), "missing {marker}: {html}");
     }
+    assert_unstyled_markup(&html);
+    let alerts = render_html(&localized_live_submit_alerts(&request("/")?, None, ""))?;
+    for marker in [
+        "data-cms-part=\"alert\"",
+        "data-localized-submit-blocked-alert=\"true\"",
+        "data-localized-submit-error=\"true\"",
+        "hidden",
+    ] {
+        assert!(alerts.contains(marker), "missing {marker}: {alerts}");
+    }
+    assert_unstyled_markup(&alerts);
     Ok(())
 }
 #[test]
@@ -515,7 +569,194 @@ fn localized_content_tabs_keep_normalized_names_labels_and_format_helper() -> Re
     assert_eq!(first.field_id, "content-fr");
     assert_eq!(first.format_value, "org");
     assert!(first.required && first.has_content);
-    assert!(first.panel.is_some());
-    assert!(first.after_helpers.is_some());
+    let panel_html = render_html(first.panel.as_ref().ok_or("missing localized panel")?)?;
+    for marker in [
+        "<ui-field ",
+        "<ui-textarea>",
+        "data-cms-part=\"localized-textarea-panel\"",
+        "data-cms-part=\"localized-editor-field\"",
+        "data-cms-part=\"localized-editor-textarea\"",
+        "id=\"content-fr\"",
+        "rows=\"12\"",
+        "Bonjour",
+    ] {
+        assert!(panel_html.contains(marker), "missing {marker}: {panel_html}");
+    }
+    assert_unstyled_markup(&panel_html);
+    let format_html = render_html(
+        first
+            .after_helpers
+            .as_ref()
+            .ok_or("missing localized format helper")?,
+    )?;
+    for marker in [
+        "<ui-field ",
+        "<ui-select ",
+        "<ui-select-item ",
+        "data-cms-part=\"localized-format-panel\"",
+        "data-cms-part=\"localized-format-field\"",
+        "data-cms-part=\"localized-format-select\"",
+        "default-value=\"org\"",
+        "value=\"markdown\"",
+        "value=\"org\"",
+    ] {
+        assert!(
+            format_html.contains(marker),
+            "missing {marker}: {format_html}"
+        );
+    }
+    assert_unstyled_markup(&format_html);
+    Ok(())
+}
+fn target_relation_lookup()
+-> Result<(ResourceRelationDescriptor, q::RelationLookupOutcome<std::fmt::Error>), String> {
+    let relation = ResourceRelationDefinition {
+        name: "target".into(),
+        target: ResourceKind::new("target"),
+        cardinality: "many_to_one".into(),
+        keys: vec![ResourceRelationKeyDefinition {
+            source: ResourceFieldKey::new("target_id"),
+            target: ResourceFieldKey::new("id"),
+            r#type: "string".into(),
+        }],
+        operations: vec!["select".into(), "delete_related".into()],
+        ..Default::default()
+    };
+    let descriptor = new_resource_relation_descriptor(ResourceKind::new("source"), relation.clone())
+        .map_err(|error| error.to_string())?;
+    let key = q::new_relation_string_key(ResourceFieldKey::new("id"), "target-1")
+        .map_err(|error| error.to_string())?;
+    let selection = q::new_relation_selection(&descriptor, "", vec![key])
+        .map_err(|error| error.to_string())?;
+    let record = q::new_relation_lookup_record(
+        selection.clone(),
+        "Primary target".into(),
+        "/targets/1".into(),
+    )
+    .map_err(|error| error.to_string())?;
+    let binding = q::new_relation_lookup_binding::<std::fmt::Error, ()>(
+        ResourceKind::new("source"),
+        "target",
+        Arc::new(|_| effect_sync! { body: || () }),
+        Arc::new(move |query| {
+            let query = query.clone();
+            let record = record.clone();
+            effect_try_sync! {
+                body: move || {
+                    q::observe_relation_lookup(
+                        &query,
+                        vec![record.clone()],
+                        vec![record.clone()],
+                        vec![],
+                        1,
+                        query.revision(),
+                    )
+                    .map_err(|_| std::fmt::Error)
+                },
+            }
+        }),
+    )
+    .map_err(|error| error.to_string())?;
+    let registry: Arc<dyn Registry + Send + Sync> =
+        Arc::new(new_definition_registry([ResourceDefinition {
+            kind: ResourceKind::new("source"),
+            relations: vec![relation],
+            ..Default::default()
+        }]));
+    let service = q::new_relation_lookup_service(
+        registry,
+        binding,
+        q::RelationLookupOptions {
+            default_page_size: 10,
+            ..Default::default()
+        },
+    )
+    .map_err(|error| error.to_string())?;
+    let outcome = success(
+        service.lookup(q::RelationLookupInput {
+            request: Some(request("/source")?),
+            source: ResourceKind::new("source"),
+            relation: "target".into(),
+            mode: q::RelationLookupMode::new(q::RELATION_LOOKUP_CHOICES),
+            selected: vec![selection],
+            ..Default::default()
+        }),
+        Arc::new(()),
+    )?
+    .ok_or("missing relation lookup outcome")?;
+    Ok((descriptor, outcome))
+}
+fn prepare_target_relation_state() -> Result<RelationFormState, String> {
+    let (descriptor, outcome) = target_relation_lookup()?;
+    prepare_relation_form(RelationFormInput {
+        rejected_selections: Vec::new(),
+        encode_selection: None,
+        descriptor,
+        lookup: Some(outcome),
+        id: "target_relation".into(),
+        name: "target_id".into(),
+        labels: RelationFormLabels {
+            label: "Target".into(),
+            help: "Choose a target".into(),
+            empty: "No targets".into(),
+            unavailable: "Unavailable".into(),
+            required: "Required".into(),
+            choose: "Select target".into(),
+            status: "1 available".into(),
+            ..Default::default()
+        },
+        rows: Vec::new(),
+        issues: Vec::new(),
+        actions: vec![
+            RelationFormActionInput {
+                operation: "select".into(),
+                name: "relation_action".into(),
+                value: "select".into(),
+                label: "Apply".into(),
+            },
+            RelationFormActionInput {
+                operation: "delete_related".into(),
+                name: "relation_action".into(),
+                value: "delete".into(),
+                label: "Delete target".into(),
+            },
+        ],
+        search_attributes: BTreeMap::new(),
+        search_action_attributes: BTreeMap::new(),
+        previous_attributes: BTreeMap::new(),
+        next_attributes: BTreeMap::new(),
+        searchable: false,
+        previous_href: String::new(),
+        next_href: String::new(),
+        previous_label: String::new(),
+        next_label: String::new(),
+        render_row: None,
+    })
+    .map_err(|error| error.to_string())
+}
+#[test]
+fn relation_control_renders_ui_sdk_select_and_agent_confirmed_delete_dialog() -> Result<(), String> {
+    let state = prepare_target_relation_state()?;
+    let html = render_html(&relation_control(&state))?;
+    for marker in [
+        "<ui-field-set ",
+        "<ui-select ",
+        "<ui-select-item ",
+        "<ui-button>",
+        "<ui-alert-dialog ",
+        "<ui-alert-dialog-trigger>",
+        "<ui-alert-dialog-content hidden>",
+        "<ui-alert-dialog-close value=\"confirm\">",
+        "data-agent-confirm=\"Delete target — Target\"",
+        "data-cms-part=\"relation-fieldset\"",
+        "data-cms-part=\"relation-control\"",
+        "data-cms-part=\"relation-select\"",
+        "data-cms-part=\"relation-operation\"",
+        "data-cms-part=\"relation-delete-confirm\"",
+        "data-cms-part=\"relation-operation-confirm\"",
+    ] {
+        assert!(html.contains(marker), "missing {marker}: {html}");
+    }
+    assert_unstyled_markup(&html);
     Ok(())
 }

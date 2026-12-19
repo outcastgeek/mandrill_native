@@ -8,8 +8,7 @@ publish = false
 [features]
 default = []
 server = ["dep:bytes", "dep:effect-server", "dep:futures-util", "dep:http"]
-web = ["server", "dep:effect-server-web"]
-full = ["server", "web"]
+full = ["server"]
 
 [dependencies]
 bytes = { workspace = true, optional = true }
@@ -20,7 +19,6 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 effect-server = { path = "../effect_server", optional = true }
 http = { workspace = true, optional = true }
-effect-server-web = { path = "../effect_server_web", optional = true }
 
 [dev-dependencies]
 effect-tokio = { path = "../effect_tokio" }

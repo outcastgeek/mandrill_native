@@ -59,7 +59,7 @@
 
 /// Rendering composition: the aggregate service and its callback binding.
 mod composition;
-/// Shared Datastar framing; all element payloads are serialized Maud components.
+/// Shared Datastar framing; all element payloads are `effect_html` [`effect_html::SharedHtml`] nodes.
 pub(crate) mod datastar;
 /// List, detail and dashboard capabilities retained through full composition.
 mod full_service;

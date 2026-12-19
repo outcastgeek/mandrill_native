@@ -12,7 +12,7 @@ type MediaFormInputSelection = (MediaAssetFormInput, ResourceViewMode, Vec<(Stri
 
 use effect::{Effect, effect, effect_sync};
 use effect_server::Request;
-use maud::Markup;
+use effect_html::SharedHtml;
 
 use super::media_form::media_asset_resource_form_state;
 use crate::definitions::{
@@ -33,9 +33,9 @@ use crate::media::runtime::MediaAssetStoreRuntime;
 
 use super::bindings::MediaInvalidRequest;
 
-/// Renders a completed form page to markup.
+/// Renders a completed form page to `effect_html` markup.
 pub type MediaFormRenderPage =
-    Arc<dyn Fn(&Request, &ResourceFormPageVM) -> Markup + Send + Sync + 'static>;
+    Arc<dyn Fn(&Request, &ResourceFormPageVM) -> SharedHtml + Send + Sync + 'static>;
 
 /// The media asset form page inputs.
 pub struct MediaAssetFormPageOptions<C, E, R>
@@ -141,8 +141,9 @@ where
 }
 
 /// Builds one media asset form page for a request and validation result.
-pub type MediaFormPageBuilder<E, R> =
-    Arc<dyn Fn(&Request, ValidationResult) -> Effect<Option<Markup>, E, R> + Send + Sync + 'static>;
+pub type MediaFormPageBuilder<E, R> = Arc<
+    dyn Fn(&Request, ValidationResult) -> Effect<Option<SharedHtml>, E, R> + Send + Sync + 'static,
+>;
 
 /// Construct the store-backed form page builder.
 #[must_use]

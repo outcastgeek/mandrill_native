@@ -1,12 +1,13 @@
-//! Prepared publication of native Maud resource pages.
+//! Prepared publication of `effect_html` resource pages directly into regional output buffers.
 
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 
-use effect::memory::{Buffer, BufferLease, BufferView, Bytes, MemoryError};
-use effect::{Effect, effect_map_error};
+use effect::memory::{Buffer, BufferLease, BufferView, MemoryError};
+use effect::{Effect, effect_drop_guard, effect_map_error};
+use effect_html::sink::HtmlSink;
+use effect_html::{HtmlError, HtmlNode};
 use effect_server::{HasRequest, Reply, Request, ServerError, server};
-use maud::Markup;
 
 use crate::definitions::ResourceKind;
 use crate::definitions::SharedList;
@@ -221,10 +222,15 @@ pub enum PreparedResourceReplyError {
         /// Cause of the missing or invalid resource editor.
         ResourceRenderError,
     ),
-    /// Rendered markup exceeded prepared output or combined native/response capacity.
+    /// Rendered markup exceeded prepared output capacity.
     Output(
         /// Memory error from publishing the prepared response.
         MemoryError,
+    ),
+    /// HTML validation, escaping, or security invariants rejected the rendered tree.
+    Html(
+        /// Underlying `effect_html` failure.
+        HtmlError,
     ),
     /// The current resource page cannot be inspected within its admitted limits.
     Model(
@@ -233,23 +239,25 @@ pub enum PreparedResourceReplyError {
     ),
 }
 
-/// Resource page cardinality, depth and simultaneous native/response byte bounds.
+/// Resource page cardinality and nested detail depth bounds.
+///
+/// Output bytes are bounded directly by the request's prepared regional `BufferLease`
+/// (zero intermediate `String` overlap).
 #[derive(Clone, Copy)]
 pub struct ResourcePageRenderLimits {
     /// Combined section, row, action, field, option and widget records.
     pub model_records: NonZeroUsize,
     /// Maximum nested detail-item depth, with zero allowing only top-level items.
     pub detail_depth: u8,
-    /// The full response slot plus the returned native Maud string capacity.
-    pub native_and_response_bytes: Bytes,
 }
 
 impl std::fmt::Display for PreparedResourceReplyError {
-    /// Display the underlying request, render, output, or model-admission failure.
+    /// Display the underlying request, render, output, HTML, or model-admission failure.
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Request(error) => write!(formatter, "{error}"),
             Self::Render(error) => write!(formatter, "{error}"),
+            Self::Html(error) => write!(formatter, "{error}"),
             Self::Output(error) | Self::Model(error) => write!(formatter, "{error}"),
         }
     }
@@ -261,68 +269,64 @@ impl std::error::Error for PreparedResourceReplyError {
         match self {
             Self::Request(error) => Some(error),
             Self::Render(error) => Some(error),
+            Self::Html(error) => Some(error),
             Self::Output(error) | Self::Model(error) => Some(error),
         }
     }
 }
 
-/// Append native Maud markup to a fixed buffer under a combined capacity bound.
+/// Append an [`HtmlNode`] directly into a fixed regional [`Buffer`] with atomic rollback on error.
 ///
-/// Before copying, count the returned Maud string's capacity together with the
-/// full physical destination. A refusal preserves existing destination bytes.
+/// Zero intermediate `String` allocation occurs; a refusal restores the buffer to its prior length.
 ///
 /// # Errors
-/// Returns a memory error if markup/destination overlap exceeds the bound, arithmetic overflows, or the destination cannot fit the markup.
-pub fn write_maud_markup(
-    output: &mut Buffer<'_>,
-    markup: Markup,
-    maximum_overlap: Bytes,
-) -> Result<(), MemoryError> {
-    let markup = markup.into_string();
-    let overlap = output
-        .capacity()
-        .checked_add(Bytes::new(markup.capacity()))?;
-    check_markup_overlap(overlap, maximum_overlap)?;
-    output.extend_from_slice(markup.as_bytes())
-}
-
-/// Reject combined native/response capacity exceeding the caller's selected bound.
-fn check_markup_overlap(requested: Bytes, capacity: Bytes) -> Result<(), MemoryError> {
-    if requested > capacity {
-        return Err(MemoryError::ValueTooLarge {
-            requested,
-            capacity,
-        });
-    }
+/// Returns [`HtmlError`] if HTML validation, URL sanitization, or destination capacity fails.
+pub fn write_html_node<N: HtmlNode>(
+    output: &mut Buffer<'static>,
+    node: &N,
+) -> Result<(), HtmlError> {
+    let start = output.len();
+    let mut rollback = effect_drop_guard! {
+        value: output,
+        cleanup: |buf: &mut Buffer<'static>| buf.truncate(start),
+    };
+    let mut sink = HtmlSink::writing(&mut rollback);
+    node.render_into(&mut sink);
+    sink.finish()?;
+    let _ = std::mem::DropGuard::dismiss(rollback);
     Ok(())
 }
 
-/// Invoke a consumer's Maud renderer only after claiming the HTTP reply slot.
-/// The renderer keeps its own error type and the reply keeps the actual backing.
-pub fn render_prepared_maud_reply<E, R>(
-    maximum_overlap: Bytes,
-    render: impl Fn(&Request) -> Result<Markup, E> + Send + Sync + 'static,
-    on_error: impl Fn(ServerError) -> E + Send + Sync + 'static,
+/// Invoke a consumer's `effect_html` renderer only after claiming the request's regional HTTP reply slot.
+///
+/// Renders directly into the prepared output buffer with zero intermediate `String` allocation.
+pub fn render_prepared_html_reply<N, E, R>(
+    render: impl Fn(&Request) -> Result<N, E> + Send + Sync + 'static,
+    on_html: impl Fn(HtmlError) -> E + Send + Sync + 'static,
+    on_server: impl Fn(ServerError) -> E + Send + Sync + 'static,
 ) -> Effect<Reply<E, R>, E, R>
 where
+    N: HtmlNode,
     E: Send + 'static,
     R: HasRequest + Send + Sync + 'static,
 {
     let render = Arc::new(render);
-    let on_error = Arc::new(on_error);
+    let on_html = Arc::new(on_html);
+    let on_server = Arc::new(on_server);
     effect::effect! {
         let render = render.clone();
-        let on_error = on_error.clone();
+        let on_html = on_html.clone();
+        let on_server = on_server.clone();
         let request = server! { request; }?;
         effect::effect_try_sync! {
             once;
             body: move || {
-                let mut output = request.take_prepared_output_buffer().map_err(|error| on_error(error))?;
-                check_markup_overlap(output.capacity(), maximum_overlap)
-                    .map_err(|error| on_error(ServerError::Memory(error)))?;
-                let markup = render(&request)?;
-                write_maud_markup(&mut output, markup, maximum_overlap)
-                    .map_err(|error| on_error(ServerError::Memory(error)))?;
+                let mut output = request
+                    .take_prepared_output_buffer()
+                    .map_err(|error| on_server(error))?;
+                output.clear();
+                let node = render(&request)?;
+                write_html_node(&mut output, &node).map_err(|error| on_html(error))?;
                 Ok(prepared_html_reply(BufferView::new(output.share())))
             },
         }?
@@ -369,11 +373,8 @@ impl ResourcePageRenderer {
 
     /// Take the request's prepared output before invoking shell or component callbacks.
     ///
-    /// The reply retains this output through transport. The caller's model and
-    /// native Maud component work keep their native ownership. The measured
-    /// overlap includes the returned string's allocation capacity and the full
-    /// response slot. The native renderer remains responsible for earlier work
-    /// inside its invocation.
+    /// The reply retains this regional output buffer through transport and streams
+    /// `effect_html` nodes straight into it with zero intermediate `String` allocation.
     pub fn reply_prepared<E: Send + 'static, R: Send + Sync + 'static>(
         &self,
         request: &Request,
@@ -388,7 +389,7 @@ impl ResourcePageRenderer {
         };
         effect::effect_try_sync! {
             body: move || {
-                let output = take_page_output(&request, limits)?;
+                let output = take_page_output(&request)?;
                 renderer.render_in_output(&request, page.view(), limits, output)
             },
             on_error: on_error
@@ -396,7 +397,7 @@ impl ResourcePageRenderer {
     }
 
     /// Admit the current request's HTML output before an effectful page-model source.
-    /// The output stays reserved during the source and Maud rendering and moves into
+    /// The output stays reserved during the source and `effect_html` rendering and moves into
     /// the published reply. All expected exits from the source keep their error family.
     pub fn reply_prepared_with<E, R>(
         &self,
@@ -411,7 +412,7 @@ impl ResourcePageRenderer {
         self.reply_from_model(model, limits, ResourcePageModel::view, on_error)
     }
 
-    /// Compose the selected definition query with its existing page producer and Maud shell.
+    /// Compose the selected definition query with its existing page producer and `effect_html` shell.
     /// Server output is reserved before admission and page production.
     pub fn definition_reply_prepared<E, R>(
         &self,
@@ -512,7 +513,7 @@ impl ResourcePageRenderer {
             let on_reserve_error = on_error.clone();
             let output = effect::effect_try_sync! {
                 once;
-                body: move || take_page_output(&request_for_output, limits),
+                body: move || take_page_output(&request_for_output),
                 on_error: move |error| on_reserve_error(error),
             }?;
             let page = model?;
@@ -524,7 +525,7 @@ impl ResourcePageRenderer {
         }
     }
 
-    /// Inspect model limits, render the typed page, and copy markup into the already reserved reply buffer.
+    /// Inspect model limits, render the typed page, and stream HTML directly into the reserved reply buffer.
     fn render_in_output<E: Send + 'static, R: Send + Sync + 'static>(
         &self,
         request: &Request,
@@ -542,21 +543,39 @@ impl ResourcePageRenderer {
             ResourcePageRef::Detail(page) => self.detail_page(request, page),
             ResourcePageRef::Dashboard(page) => self.dashboard_page(request, page),
         };
-        write_maud_markup(&mut output, markup, limits.native_and_response_bytes)
-            .map_err(PreparedResourceReplyError::Output)?;
+        output.clear();
+        if let Err(error) = write_html_node(&mut output, &markup) {
+            return Err(match error {
+                HtmlError::Memory(memory) => PreparedResourceReplyError::Output(memory),
+                HtmlError::BudgetExceeded { requested, limit } => {
+                    PreparedResourceReplyError::Output(MemoryError::ValueTooLarge {
+                        requested,
+                        capacity: limit,
+                    })
+                }
+                other @ (HtmlError::InvalidTagName
+                | HtmlError::InvalidAttributeName
+                | HtmlError::UnsafeUrl
+                | HtmlError::RawTextBreakout
+                | HtmlError::ScriptJson { .. }
+                | HtmlError::CommentBreakout
+                | HtmlError::NullByte
+                | HtmlError::StreamOutletCount { .. }
+                | HtmlError::InvalidSseField
+                | HtmlError::Format
+                | HtmlError::Localization
+                | HtmlError::BoundaryFinalizationFailed) => {
+                    PreparedResourceReplyError::Html(other)
+                }
+            });
+        }
         Ok(prepared_html_reply(BufferView::new(output.share())))
     }
 }
 
-/// Claim the native request output slot and validate its capacity against the combined bound.
-fn take_page_output(
-    request: &Request,
-    limits: ResourcePageRenderLimits,
-) -> Result<BufferLease<'static>, PreparedResourceReplyError> {
-    let output = request
+/// Claim the native request output slot.
+fn take_page_output(request: &Request) -> Result<BufferLease<'static>, PreparedResourceReplyError> {
+    request
         .take_prepared_output_buffer()
-        .map_err(PreparedResourceReplyError::Request)?;
-    check_markup_overlap(output.capacity(), limits.native_and_response_bytes)
-        .map_err(PreparedResourceReplyError::Output)?;
-    Ok(output)
+        .map_err(PreparedResourceReplyError::Request)
 }

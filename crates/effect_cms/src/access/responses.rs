@@ -14,8 +14,8 @@
 //!   relative for this rule, while the parser's decodable components keep their
 //!   percent-validation: malformed escapes in the authority, path or fragment leave the
 //!   target verbatim, and a raw query is carried through without decoding.
-//! - The `GET` response carries the short HTML anchor body, authored here with Maud and
-//!   marked as rendered HTML, and `GET`/`HEAD` carry the HTML content type; every other
+//! - The `GET` response carries the short HTML anchor body, authored here with `effect_html`
+//!   and marked as rendered HTML, and `GET`/`HEAD` carry the HTML content type; every other
 //!   method sends the status and location without a body.
 //! - The translated-status response resolves the message key (trimmed; a blank key
 //!   yields the empty message), applies the caller's translation port, and renders
@@ -36,17 +36,18 @@
 //!
 //! # Rendering boundary
 //!
-//! The redirect's anchor is Maud-authored markup serialized into the reply; no HTML is
-//! assembled by string concatenation. The caller's own renderers remain the only
+//! The redirect's anchor is authored with `effect_html` and serialized into the reply; no
+//! HTML is assembled by string concatenation. The caller's own renderers remain the only
 //! source of page markup, and an absent renderer keeps the plain status-text fallback.
 
 use std::sync::Arc;
 
+use effect::memory::BufferView;
 use effect::{Effect, effect, effect_sync};
+use effect_html::html;
 use effect_server::native::bytes::Bytes;
 use effect_server::{BodyStatus, HtmlContent, Reply, Request, reply};
 use http::{HeaderName, HeaderValue, Method, StatusCode};
-use maud::html;
 
 use crate::localization::TranslateKeyFunc;
 
@@ -394,16 +395,35 @@ where
             };
             // A short HTML body is sent for `GET` (and the HTML content type is set
             // for `GET`/`HEAD`) because older user agents do not follow a bare
-            // `Location`. The anchor is authored with Maud; the surrounding whitespace
-            // is the status-text terminator, not markup.
+            // `Location`. The anchor is authored with `effect_html`; the trailing
+            // punctuation is the status-text terminator, not raw markup.
             match *request.method() {
                 Method::GET => {
                     let status_text = status.native().canonical_reason().unwrap_or_default();
-                    let anchor = html! { a href=(target) { (status_text) } }.into_string();
+                    let body_node = html! {
+                        a href=(target) { (status_text) }
+                        ".\n\n"
+                    };
+                    if let Ok(mut output) = request.take_prepared_output_buffer() {
+                        if effect_html::render_into(&body_node, &mut output).is_ok() {
+                            return reply! {
+                                status(status);
+                                location(location);
+                                lease(
+                                    BufferView::new(output.share()),
+                                    HeaderValue::from_static("text/html; charset=utf-8"),
+                                );
+                            };
+                        }
+                        return fallback_status_reply(status);
+                    }
+                    let Ok(rendered) = crate::html_render::render_html_to_string(&body_node) else {
+                        return fallback_status_reply(status);
+                    };
                     reply! {
                         status(status);
                         location(location);
-                        html(HtmlContent::trusted(format!("{anchor}.\n\n")));
+                        html(HtmlContent::trusted(rendered));
                     }
                 }
                 Method::HEAD => reply! {

@@ -72,7 +72,7 @@ pub struct MediaFlowFactory<I, E: Send + 'static, R: Send + Sync + 'static> {
     pub role_options: MediaAttachmentRoleOptions,
     /// Optional effectful picker page projection builder.
     pub build_picker_page: Option<MediaPickerPageBuilder<E, R>>,
-    /// Optional Maud renderer for picker page projections.
+    /// Optional `effect_html` renderer for picker page projections.
     pub render_picker: Option<MediaPickerPageRenderer>,
     /// Optional effectful loader of the surface's current attachments.
     pub current_inputs: Option<MediaAttachmentInputsLoader<E, R>>,

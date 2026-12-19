@@ -7,7 +7,8 @@
 use crate::attrs::NoAttrs;
 use crate::elements::{
     CustomElement, DoctypeNode, Element, EmptyNode, ExternalScriptElement, HtmlNode,
-    ScriptJsonNode, ShadowRootMode, ShadowRootNode, TextAreaElement, VoidElement, doctype,
+    ScriptJsonNode, ScriptLdJsonNode, ShadowRootMode, ShadowRootNode, TextAreaElement,
+    VoidElement, doctype,
 };
 use serde::Serialize;
 
@@ -331,6 +332,16 @@ pub const fn script_json<'a, T: Serialize>(
     value: &'a T,
 ) -> ScriptJsonNode<'a, T> {
     ScriptJsonNode::new(id, nonce, value)
+}
+
+/// Safe streaming `<script type="application/ld+json">` block from pre-serialized JSON-LD.
+///
+/// Neutralizes `<`, `>`, `&`, U+2028, and U+2029 so embedded JSON-LD can never break out
+/// of `<script>` tags.
+#[must_use]
+#[inline]
+pub fn script_ld_json<S: AsRef<str> + ?Sized>(json: &S) -> ScriptLdJsonNode<'_> {
+    ScriptLdJsonNode::new(json.as_ref())
 }
 
 /// Childless external `<script src="..." ...></script>` element (forbids inline script bodies at compile time).

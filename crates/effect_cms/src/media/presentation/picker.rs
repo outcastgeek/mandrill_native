@@ -16,7 +16,7 @@ use crate::media::presentation::actions::js_string;
 use crate::media::presentation::contracts::{
     MediaAssetListItemOptions, MediaPickerAssetRecord, MediaPickerFilterPillVM, MediaPickerItemVM,
     MediaPickerPageOptions, MediaPickerPageStateOptions, MediaPickerPageVM,
-    MediaPickerPaginationProps,
+    MediaPickerPaginationProps, MediaPickerSortOption,
 };
 use crate::media::presentation::labels::media_status_label;
 use crate::media::surface::{MediaFragmentTarget, media_create_fragment_path};
@@ -225,22 +225,22 @@ pub fn media_picker_filter_submit_action(action: &str, form_id: &str) -> String 
 pub fn media_picker_sort_options(
     translate: Option<&TranslateKeyFunc<Request>>,
     request: &Request,
-) -> Vec<web_components::components::unstyled::select::SelectOption> {
+) -> Vec<MediaPickerSortOption> {
     vec![
-        web_components::components::unstyled::select::SelectOption {
+        MediaPickerSortOption {
             value: MEDIA_PICKER_SORT_NEWEST.to_owned(),
             label: media_kind_sort_label(translate, request, "media.picker.sort_newest"),
-            ..Default::default()
+            disabled: false,
         },
-        web_components::components::unstyled::select::SelectOption {
+        MediaPickerSortOption {
             value: MEDIA_PICKER_SORT_OLDEST.to_owned(),
             label: media_kind_sort_label(translate, request, "media.picker.sort_oldest"),
-            ..Default::default()
+            disabled: false,
         },
-        web_components::components::unstyled::select::SelectOption {
+        MediaPickerSortOption {
             value: MEDIA_PICKER_SORT_ALPHA.to_owned(),
             label: media_kind_sort_label(translate, request, "media.picker.sort_alpha"),
-            ..Default::default()
+            disabled: false,
         },
     ]
 }
@@ -276,11 +276,12 @@ pub fn media_picker_filter_pills(
     })
 }
 
-/// Build all/image/video/document pills, styling the trimmed selected kind as active.
+/// Build all/image/video/document pills without hardcoded utility classes; active state is rendered via `data-state`.
 fn picker_filter_pills(
     selected_kind: &str,
     translate: impl Fn(&str) -> String,
 ) -> Vec<MediaPickerFilterPillVM> {
+    let _ = selected_kind;
     let mut pills = Vec::with_capacity(4);
     for value in ["", "image", "video", "document"] {
         let key = match value {
@@ -290,16 +291,10 @@ fn picker_filter_pills(
             _ => "media.filter.kinds_all",
         };
         let label = translate(key);
-        let selected = selected_kind.trim() == value.trim();
-        let class = if selected {
-            "rounded-full border-primary bg-primary text-primary-foreground"
-        } else {
-            "rounded-full border-border bg-background text-muted-foreground hover:border-primary/35 hover:bg-primary/5 hover:text-primary"
-        };
         pills.push(MediaPickerFilterPillVM {
             value: value.to_owned(),
             label,
-            class: class.to_owned(),
+            class: String::new(),
         });
     }
     pills
@@ -427,18 +422,15 @@ pub fn media_picker_short_id(id: impl AsRef<[u8]>, max_length: i64) -> crate::co
     id.into()
 }
 
-/// Resolve the picker card class.
+/// Resolve the semantic picker card class (state is also carried via `data-state` and `data-media-selected`).
 #[must_use]
 pub fn media_picker_item_card_class(checked: bool, disabled: bool) -> String {
-    let base = "media-ui-picker-card flex h-full flex-col overflow-hidden rounded-[0.4rem] border bg-card transition focus-within:ring-2 focus-within:ring-primary/20";
     if disabled {
-        format!("{base} cursor-not-allowed border-border/60 opacity-60")
+        "media-ui-picker-card media-ui-picker-card--disabled".to_owned()
     } else if checked {
-        format!(
-            "{base} cursor-pointer border-primary shadow-[0_0_0_2px_color-mix(in_srgb,var(--primary)_18%,transparent)]"
-        )
+        "media-ui-picker-card media-ui-picker-card--selected".to_owned()
     } else {
-        format!("{base} cursor-pointer border-border hover:border-primary/35 hover:bg-primary/5")
+        "media-ui-picker-card".to_owned()
     }
 }
 
@@ -662,7 +654,7 @@ pub fn default_media_picker(
     page: &MediaPickerPageVM,
     token: &str,
     field: &str,
-) -> Result<maud::Markup, crate::media::MediaError> {
+) -> Result<effect_html::SharedHtml, crate::media::MediaError> {
     super::media_picker(
         context,
         page,

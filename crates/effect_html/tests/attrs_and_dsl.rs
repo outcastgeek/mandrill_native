@@ -1,6 +1,7 @@
 //! Compact Maud-style `html!` (`Tag/Component + Attrs + Children`), zero-heap `#[html_component]`
-//! inline composition, inline accessible UI components (`TextField`, `Dialog`, `Disclosure`,
-//! `Tabs`/`Tab`/`TabPanel`), deterministic `class`/`style`/`data-on:*` merging, and
+//! inline composition, unstyled `@ui-sdk/web` components (`UiField`, `UiInput`, `UiDialog`,
+//! `UiAlertDialog`, `UiCollapsible`, `UiTabs`), `SharedHtml`, dynamic `BTreeMap` attribute spreads,
+//! `@ld_json` breakout escaping, deterministic `class`/`style`/`data-on:*` merging, and
 //! capability-gated `HtmlBuilder<CAPS>`.
 
 use effect::memory::{Bytes, MemoryPlan, MemoryPolicy, Partition, RegionId};
@@ -10,11 +11,15 @@ use effect_html::builder::{
 };
 use effect_html::error::HtmlError;
 use effect_html::sink::TrustedHtml;
+use effect_html::ui_sdk::{
+    UiAlertDialog, UiButton, UiCollapsible, UiDialog, UiField, UiInput, UiTabs, UiTabsList,
+    UiTabsPanel, UiTabsTab,
+};
 use effect_html::{
-    Dialog, Disclosure, HtmlAttrs, HtmlNode, HtmlRef, Tab, TabPanel, Tabs, TextField, html,
-    html_attrs, html_component, render_to_buffer,
+    HtmlAttrs, HtmlNode, HtmlRef, SharedHtml, html, html_attrs, html_component, render_to_buffer,
 };
 use serde::Serialize;
+use std::collections::BTreeMap;
 use std::error::Error;
 
 fn render_str(node: impl HtmlNode) -> Result<String, HtmlError> {
@@ -227,55 +232,85 @@ fn inline_html_components_compose_without_separate_variables() -> Result<(), Box
 }
 
 #[test]
-fn inline_accessible_components_render_and_merge_events_zero_heap() -> Result<(), Box<dyn Error>> {
-    let rendered = render_str(html! {
-        form.signup action="/signup" method="post" {
-            TextField.inp #email name="email" type="email" label="Email"
-                value="ops@example.com" placeholder="you@example.com"
-                autocomplete="email" description="Required"
-                required invalid style="width:100%";
+fn ui_sdk_components_shared_html_dynamic_attr_spread_and_ld_json() -> Result<(), Box<dyn Error>> {
+    let mut dynamic_attrs = BTreeMap::new();
+    dynamic_attrs.insert("data-source".to_owned(), "cms\"quote".to_owned());
+    dynamic_attrs.insert("class".to_owned(), "consumer-hook".to_owned());
+    dynamic_attrs.insert("data-on:click".to_owned(), "log('spread')".to_owned());
 
-            Dialog #confirm-dlg title="Confirm" description="Proceed?"
-                close-label="Close" modal open data-on:close="$open = false" {
-                p { "Delete this order permanently?" }
-                button.btn-danger data-on:click="log('closed')" { "Confirm" }
+    let shared_slot = SharedHtml::from_fn(|w| {
+        w.emit(&html! { span data-shared="yes" { "Reusable <fragment>" } });
+    });
+    let ld_json = r#"{"@type":"WebPage","name":"</script><script>alert(1)</script>"}"#;
+
+    let rendered = render_str(html! {
+        form action="/signup" method="post" {
+            @ld_json(ld_json)
+            UiField name="email" label="Email" description="Required" required invalid {
+                UiInput #email name="email" input-type="email"
+                    value="ops@example.com" placeholder="you@example.com"
+                    autocomplete="email" required ..dynamic_attrs;
             }
 
-            Disclosure summary="Advanced options" open {
+            UiDialog #confirm-dlg title="Confirm" description="Proceed?" close-label="Close" open {
+                p { "Delete this order permanently?" }
+                (shared_slot.clone())
+                UiButton button-type="submit" data-on:click="log('closed')" { "Confirm" }
+            }
+
+            UiAlertDialog
+                trigger-label="Delete"
+                title="Delete item?"
+                description="This cannot be undone."
+                confirm-label="Yes, delete"
+                confirm-prompt="Delete this item permanently?"
+                confirm-on-click="@delete('/items/1')";
+
+            UiCollapsible trigger-label="Advanced options" open {
                 p { "Verbose logging enabled" }
             }
 
-            Tabs #settings-tabs label="Settings" {
-                Tab #tab-general controls="panel-general" selected { "General" }
-                Tab #tab-security controls="panel-security" { "Security" }
-            }
-            TabPanel #panel-general labelled-by="tab-general" {
-                p { "General settings" }
-            }
-            TabPanel #panel-security labelled-by="tab-security" hidden {
-                p { "Security settings" }
+            UiTabs #settings-tabs default-value="general" {
+                UiTabsList label="Settings" {
+                    UiTabsTab #tab-general value="general" controls="panel-general" { "General" }
+                    UiTabsTab #tab-security value="security" controls="panel-security" { "Security" }
+                }
+                UiTabsPanel #panel-general value="general" labelled-by="tab-general" {
+                    p { "General settings" }
+                }
+                UiTabsPanel #panel-security value="security" labelled-by="tab-security" {
+                    p { "Security settings" }
+                }
             }
         }
     })?;
 
-    assert!(rendered.contains("<label for=\"email\">Email</label>"));
     assert!(rendered.contains(
-        "<input id=\"email\" name=\"email\" type=\"email\" value=\"ops@example.com\" placeholder=\"you@example.com\" autocomplete=\"email\" aria-invalid=\"true\" required aria-describedby=\"email-desc\" class=\"inp\" style=\"width:100%\">"
+        "<script type=\"application/ld+json\">{\"@type\":\"WebPage\",\"name\":\"\\u003c/script\\u003e\\u003cscript\\u003ealert(1)\\u003c/script\\u003e\"}</script>"
     ));
-    assert!(rendered.contains("<p id=\"email-desc\">Required</p>"));
+    assert!(!rendered.contains("</script><script>"));
+    assert!(rendered.contains("<ui-field name=\"email\" invalid required><ui-field-label>Email</ui-field-label>"));
+    assert!(rendered.contains("<ui-input><input type=\"email\" id=\"email\" name=\"email\" value=\"ops@example.com\" placeholder=\"you@example.com\" autocomplete=\"email\" required data-source=\"cms&quot;quote\" class=\"consumer-hook\" data-on:click=\"log(&#39;spread&#39;)\"></ui-input>"));
+    assert!(rendered.contains("<ui-field-description>Required</ui-field-description><ui-field-error></ui-field-error></ui-field>"));
+    assert!(rendered.contains("<ui-dialog default-open id=\"confirm-dlg\"><ui-dialog-backdrop></ui-dialog-backdrop><ui-dialog-content><ui-dialog-title>Confirm</ui-dialog-title><ui-dialog-description>Proceed?</ui-dialog-description>"));
+    assert!(rendered.contains("<span data-shared=\"yes\">Reusable &lt;fragment&gt;</span>"));
+    assert!(rendered.contains("<ui-alert-dialog-close value=\"confirm\"><button type=\"submit\" data-agent-confirm=\"Delete this item permanently?\" data-on:click=\"@delete(&#39;/items/1&#39;)\">Yes, delete</button></ui-alert-dialog-close>"));
+    assert!(rendered.contains("<ui-collapsible default-open><ui-collapsible-trigger><button type=\"button\">Advanced options</button></ui-collapsible-trigger><ui-collapsible-panel><p>Verbose logging enabled</p></ui-collapsible-panel></ui-collapsible>"));
+    assert!(rendered.contains("<ui-tabs default-value=\"general\" orientation=\"horizontal\" id=\"settings-tabs\"><ui-tabs-list aria-label=\"Settings\"><ui-tabs-tab value=\"general\"><button type=\"button\" id=\"tab-general\" aria-controls=\"panel-general\">General</button></ui-tabs-tab>"));
 
-    assert!(rendered.contains(
-        "<dialog id=\"confirm-dlg\" role=\"dialog\" aria-modal=\"true\" open aria-labelledby=\"confirm-dlg-title\" aria-describedby=\"confirm-dlg-desc\">"
-    ));
-    assert!(rendered.contains("<h2 id=\"confirm-dlg-title\">Confirm</h2><p id=\"confirm-dlg-desc\">Proceed?</p>"));
-    assert!(rendered.contains("<p>Delete this order permanently?</p>"));
-    assert!(rendered.contains(
-        "<button type=\"button\" aria-label=\"Close\" data-on:click=\"$open = false\">×</button>"
-    ));
-    assert!(rendered.contains("<details open><summary>Advanced options</summary><p>Verbose logging enabled</p></details>"));
-    assert!(rendered.contains("role=\"tablist\" aria-label=\"Settings\""));
-    assert!(rendered.contains("role=\"tab\" id=\"tab-general\" aria-controls=\"panel-general\" aria-selected=\"true\" tabindex=\"0\""));
-    assert!(rendered.contains("role=\"tabpanel\" id=\"panel-security\" aria-labelledby=\"tab-security\" hidden"));
+    // Dynamic BTreeMap spread rejects invalid attribute names and unsafe URLs with typed errors.
+    let mut bad_name = BTreeMap::new();
+    bad_name.insert("bad name".to_owned(), "1".to_owned());
+    assert_eq!(
+        render_str(html! { div ..bad_name {} }),
+        Err(HtmlError::InvalidAttributeName)
+    );
+    let mut bad_url = BTreeMap::new();
+    bad_url.insert("href".to_owned(), "javascript:alert(1)".to_owned());
+    assert_eq!(
+        render_str(html! { a ..bad_url { "click" } }),
+        Err(HtmlError::UnsafeUrl)
+    );
     Ok(())
 }
 

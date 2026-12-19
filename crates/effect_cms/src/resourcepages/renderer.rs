@@ -1,12 +1,15 @@
 //! Concrete page publication over canonical page values and optional consumer shells.
+
+use effect::memory::BufferView;
+use effect_html::SharedHtml;
 use effect_server::Request;
-use maud::Markup;
 use std::{collections::BTreeMap, sync::Arc};
 
 /// Resolve the CSRF token from the request used to render a form.
 type ResourceCSRFTokenResolver = Arc<dyn Fn(&Request) -> String + Send + Sync>;
 /// Translate a key with ordered string substitutions.
 type ResourceTranslationArgs = Arc<dyn Fn(&str, &[String]) -> String + Send + Sync>;
+
 use super::{
     ResourceBreadcrumbRenderer, ResourceFormActionsRenderer, ResourceFormAttributesBuilder,
     ResourceFormRenderOptions, ResourceMediaRootsRenderer, ResourcePageShellOptions,
@@ -36,17 +39,19 @@ pub struct ResourcePageLayoutProps<'a> {
     /// SEO projection supplied by the page being rendered.
     pub seo: SEOView,
 }
+
 /// Optionally wrap rendered page content; returning `None` retains the original body.
 pub type ResourcePageLayoutRenderer =
-    Arc<dyn Fn(&ResourcePageLayoutProps, Markup) -> Option<Markup> + Send + Sync>;
+    Arc<dyn Fn(&ResourcePageLayoutProps, SharedHtml) -> Option<SharedHtml> + Send + Sync>;
 /// Consumer component alias for the optional page-layout callback.
 pub type ResourcePageLayoutComponent = ResourcePageLayoutRenderer;
 /// Override a typed page using its request context and shell options, or decline with `None`.
 pub type ResourcePageOverride<P> = Arc<
-    dyn for<'a> Fn(ResourceRenderContext<'a>, &P, &ResourcePageShellOptions) -> Option<Markup>
+    dyn for<'a> Fn(ResourceRenderContext<'a>, &P, &ResourcePageShellOptions) -> Option<SharedHtml>
         + Send
         + Sync,
 >;
+
 #[derive(Clone, Default)]
 /// Consumer overrides and shared shell dependencies used for all resource page kinds.
 pub struct ResourcePageRendererOptions {
@@ -85,12 +90,14 @@ pub struct ResourcePageRendererOptions {
     /// Optional translation lookup with string arguments.
     pub translate_args: Option<ResourceTranslationArgs>,
 }
+
 #[derive(Clone)]
 /// Configured publisher applying page overrides before the canonical page renderers.
 pub struct ResourcePageRenderer {
     /// Retained consumer overrides, shell callbacks, and translation hooks.
     options: ResourcePageRendererOptions,
 }
+
 #[derive(Debug)]
 /// Typed failure preventing a resource page from producing its required form markup.
 pub enum ResourceRenderError {
@@ -105,6 +112,7 @@ pub enum ResourceRenderError {
         String,
     ),
 }
+
 impl std::fmt::Display for ResourceRenderError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -117,23 +125,27 @@ impl std::fmt::Display for ResourceRenderError {
         }
     }
 }
+
 impl std::error::Error for ResourceRenderError {}
-/// Extract the prepared editor markup required for a typed-value form field.
+
+/// Extract the prepared editor [`SharedHtml`] required for a typed-value form field.
 ///
 /// # Errors
-/// Returns `MissingTypedEditor` with the field name when no prepared editor is supplied.
-pub fn prepared_field_editor(field: &ResourceFieldVM) -> Result<Markup, ResourceRenderError> {
+/// Returns [`ResourceRenderError::MissingTypedEditor`] with the field name when no prepared editor is supplied.
+pub fn prepared_field_editor(field: &ResourceFieldVM) -> Result<SharedHtml, ResourceRenderError> {
     field
         .prepared_editor
         .clone()
         .ok_or_else(|| ResourceRenderError::MissingTypedEditor(resource_field_name(field)))
 }
+
 impl ResourcePageRenderer {
     #[must_use]
     /// Retain the supplied rendering dependencies without rendering a page.
     pub const fn new(options: ResourcePageRendererOptions) -> Self {
         Self { options }
     }
+
     /// Borrow the request and configured translation callbacks into a rendering context.
     fn context<'a>(&'a self, request: &'a Request) -> ResourceRenderContext<'a> {
         ResourceRenderContext {
@@ -142,6 +154,7 @@ impl ResourcePageRenderer {
             translate_args: self.options.translate_args.as_deref(),
         }
     }
+
     #[must_use]
     /// Build request-bound shell options, supplying canonical alerts, actions, media roots, and form attributes when absent.
     pub fn shell_options<'a>(&self, request: &'a Request) -> ResourcePageShellOptions<'a> {
@@ -152,16 +165,15 @@ impl ResourcePageRenderer {
         let status = status.or_else(|| {
             Some(Arc::new(move |message: &str| {
                 localized_form_error_alert(req, key.as_ref(), message)
-            }) as ResourceTextRenderer)
+            }) as ResourceTextRenderer<'a>)
         });
         let req = request;
         let key = o.translate_key.clone();
         let live: Option<ResourceTextRenderer<'a>> = o.live_submit_alerts.clone();
         let live = live.or_else(|| {
-            Some(
-                Arc::new(move |class: &str| localized_live_submit_alerts(req, key.as_ref(), class))
-                    as ResourceTextRenderer,
-            )
+            Some(Arc::new(move |class: &str| {
+                localized_live_submit_alerts(req, key.as_ref(), class)
+            }) as ResourceTextRenderer<'a>)
         });
         ResourcePageShellOptions {
             inline_media_actions: false,
@@ -190,6 +202,7 @@ impl ResourcePageRenderer {
             section_container_id: o.section_container_id.clone(),
         }
     }
+
     /// Render the form override when accepted, otherwise render canonical form content through the configured layout.
     ///
     /// # Errors
@@ -198,7 +211,7 @@ impl ResourcePageRenderer {
         &self,
         request: &Request,
         page: &ResourceFormPageVM,
-    ) -> Result<Markup, ResourceRenderError> {
+    ) -> Result<SharedHtml, ResourceRenderError> {
         let options = self.shell_options(request);
         let c = self.context(request);
         if let Some(render) = &self.options.form_page
@@ -208,9 +221,10 @@ impl ResourcePageRenderer {
         }
         managed_resource_form_page(c, page, &options, self.options.layout.as_ref())
     }
+
     #[must_use]
     /// Render the list override when accepted, otherwise render canonical list content through the configured layout.
-    pub fn list_page(&self, request: &Request, page: &ResourceListPageVM) -> Markup {
+    pub fn list_page(&self, request: &Request, page: &ResourceListPageVM) -> SharedHtml {
         let o = self.shell_options(request);
         let c = self.context(request);
         if let Some(render) = &self.options.list_page
@@ -220,9 +234,10 @@ impl ResourcePageRenderer {
         }
         managed_resource_list_page(c, page, &o, self.options.layout.as_ref())
     }
+
     #[must_use]
     /// Render the detail override when accepted, otherwise render canonical detail content through the configured layout.
-    pub fn detail_page(&self, request: &Request, page: &ResourceDetailPageVM) -> Markup {
+    pub fn detail_page(&self, request: &Request, page: &ResourceDetailPageVM) -> SharedHtml {
         let o = self.shell_options(request);
         let c = self.context(request);
         if let Some(render) = &self.options.detail_page
@@ -232,9 +247,10 @@ impl ResourcePageRenderer {
         }
         managed_resource_detail_page(c, page, &o, self.options.layout.as_ref())
     }
+
     #[must_use]
     /// Render the dashboard override when accepted, otherwise render canonical dashboard content through the configured layout.
-    pub fn dashboard_page(&self, request: &Request, page: &ResourceDashboardPageVM) -> Markup {
+    pub fn dashboard_page(&self, request: &Request, page: &ResourceDashboardPageVM) -> SharedHtml {
         let o = self.shell_options(request);
         let c = self.context(request);
         if let Some(render) = &self.options.dashboard_page
@@ -245,6 +261,7 @@ impl ResourcePageRenderer {
         managed_resource_dashboard_page(c, page, &o, self.options.layout.as_ref())
     }
 }
+
 /// Fill absent localized-tab and attachment-manager callbacks with request-bound canonical renderers.
 fn default_form_render_options<'a>(
     request: &'a Request,
@@ -273,6 +290,7 @@ fn default_form_render_options<'a>(
     }
     options
 }
+
 #[must_use]
 /// Build the trimmed form ID and localized-authoring attributes for the page widgets.
 pub fn default_resource_form_page_attributes(
@@ -287,9 +305,11 @@ pub fn default_resource_form_page_attributes(
     }
     localized_authoring_form_attributes_for_widgets(&resource_form_localized_tabs(page), attrs)
 }
+
 /// Container IDs indexed first by resource kind and then by section key.
 pub type ResourceSectionContainerIDMap =
     BTreeMap<ResourceKind, BTreeMap<ResourceSectionKey, String>>;
+
 #[must_use]
 /// Resolve a trimmed configured section ID, returning empty text when either lookup is absent.
 pub fn new_resource_section_container_id_resolver(
@@ -302,8 +322,9 @@ pub fn new_resource_section_container_id_resolver(
             .map_or_default(|s| s.trim().to_owned())
     })
 }
+
 #[must_use]
-/// Adapt an optional layout component into a callback that always returns markup, retaining the body when declined.
+/// Adapt an optional layout component into a callback that always returns [`SharedHtml`], retaining the body when declined.
 pub fn new_resource_page_layout_renderer(
     render: Option<ResourcePageLayoutComponent>,
 ) -> ResourcePageLayoutRenderer {
@@ -312,15 +333,17 @@ pub fn new_resource_page_layout_renderer(
         Some(wrapped.unwrap_or(body))
     })
 }
+
 /// Apply an optional layout, retaining the original body when the layout declines.
 fn layout(
-    props: &ResourcePageLayoutProps,
-    body: Markup,
+    props: &ResourcePageLayoutProps<'_>,
+    body: SharedHtml,
     render: Option<&ResourcePageLayoutRenderer>,
-) -> Markup {
+) -> SharedHtml {
     let wrapped = render.and_then(|r| r(props, body.clone()));
     wrapped.unwrap_or(body)
 }
+
 /// Render canonical form content and apply a layout with the breadcrumb-derived title.
 ///
 /// # Errors
@@ -328,9 +351,9 @@ fn layout(
 pub fn managed_resource_form_page(
     c: ResourceRenderContext<'_>,
     p: &ResourceFormPageVM,
-    o: &ResourcePageShellOptions,
+    o: &ResourcePageShellOptions<'_>,
     l: Option<&ResourcePageLayoutRenderer>,
-) -> Result<Markup, ResourceRenderError> {
+) -> Result<SharedHtml, ResourceRenderError> {
     Ok(layout(
         &ResourcePageLayoutProps {
             request: c.request,
@@ -341,14 +364,15 @@ pub fn managed_resource_form_page(
         l,
     ))
 }
+
 #[must_use]
 /// Render canonical list content and apply a layout with the page SEO and breadcrumb-derived title.
 pub fn managed_resource_list_page(
     c: ResourceRenderContext<'_>,
     p: &ResourceListPageVM,
-    o: &ResourcePageShellOptions,
+    o: &ResourcePageShellOptions<'_>,
     l: Option<&ResourcePageLayoutRenderer>,
-) -> Markup {
+) -> SharedHtml {
     layout(
         &ResourcePageLayoutProps {
             request: c.request,
@@ -359,14 +383,15 @@ pub fn managed_resource_list_page(
         l,
     )
 }
+
 #[must_use]
 /// Render canonical detail content and apply a layout with the page SEO and breadcrumb-derived title.
 pub fn managed_resource_detail_page(
     c: ResourceRenderContext<'_>,
     p: &ResourceDetailPageVM,
-    o: &ResourcePageShellOptions,
+    o: &ResourcePageShellOptions<'_>,
     l: Option<&ResourcePageLayoutRenderer>,
-) -> Markup {
+) -> SharedHtml {
     layout(
         &ResourcePageLayoutProps {
             request: c.request,
@@ -377,14 +402,15 @@ pub fn managed_resource_detail_page(
         l,
     )
 }
+
 #[must_use]
 /// Render canonical dashboard content and apply a layout with its title and an empty SEO view.
 pub fn managed_resource_dashboard_page(
     c: ResourceRenderContext<'_>,
     p: &ResourceDashboardPageVM,
-    o: &ResourcePageShellOptions,
+    o: &ResourcePageShellOptions<'_>,
     l: Option<&ResourcePageLayoutRenderer>,
-) -> Markup {
+) -> SharedHtml {
     layout(
         &ResourcePageLayoutProps {
             request: c.request,
@@ -409,8 +435,16 @@ impl ResourcePageRenderer {
             Ok(request) => request,
             Err(error) => return effect::effect_die! { defect: effect::Defect::from(error), },
         };
-        effect::effect_try_sync! {body:move ||renderer.form_page(&request,&page).map(resource_html_reply),on_error:on_error}
+        effect::effect_try_sync! {
+            body: move || {
+                renderer
+                    .form_page(&request, &page)
+                    .map(|markup| resource_request_html_reply(&request, &markup))
+            },
+            on_error: on_error
+        }
     }
+
     /// Create a lazy HTML reply from list rendering; request-clone failure becomes an effect defect.
     pub fn list_reply<E: Send + 'static, R: Send + Sync + 'static>(
         &self,
@@ -422,8 +456,14 @@ impl ResourcePageRenderer {
             Ok(request) => request,
             Err(error) => return effect::effect_die! { defect: effect::Defect::from(error), },
         };
-        effect::effect_sync! {body:move ||resource_html_reply(renderer.list_page(&request,&page))}
+        effect::effect_sync! {
+            body: move || {
+                let markup = renderer.list_page(&request, &page);
+                resource_request_html_reply(&request, &markup)
+            }
+        }
     }
+
     /// Create a lazy HTML reply from detail rendering; request-clone failure becomes an effect defect.
     pub fn detail_reply<E: Send + 'static, R: Send + Sync + 'static>(
         &self,
@@ -435,8 +475,14 @@ impl ResourcePageRenderer {
             Ok(request) => request,
             Err(error) => return effect::effect_die! { defect: effect::Defect::from(error), },
         };
-        effect::effect_sync! {body:move ||resource_html_reply(renderer.detail_page(&request,&page))}
+        effect::effect_sync! {
+            body: move || {
+                let markup = renderer.detail_page(&request, &page);
+                resource_request_html_reply(&request, &markup)
+            }
+        }
     }
+
     /// Create a lazy HTML reply from dashboard rendering; request-clone failure becomes an effect defect.
     pub fn dashboard_reply<E: Send + 'static, R: Send + Sync + 'static>(
         &self,
@@ -448,14 +494,46 @@ impl ResourcePageRenderer {
             Ok(request) => request,
             Err(error) => return effect::effect_die! { defect: effect::Defect::from(error), },
         };
-        effect::effect_sync! {body:move ||resource_html_reply(renderer.dashboard_page(&request,&page))}
+        effect::effect_sync! {
+            body: move || {
+                let markup = renderer.dashboard_page(&request, &page);
+                resource_request_html_reply(&request, &markup)
+            }
+        }
     }
 }
-/// Publish Maud output as trusted HTML in the native reply representation.
-fn resource_html_reply<E: Send + 'static, R: Send + Sync + 'static>(
-    markup: Markup,
+
+/// Publish [`SharedHtml`] directly into the request's prepared regional output buffer when
+/// available, falling back cleanly to exact-fit regional rendering when no prepared output pool is
+/// attached to the request.
+fn resource_request_html_reply<E: Send + 'static, R: Send + Sync + 'static>(
+    request: &Request,
+    markup: &SharedHtml,
 ) -> effect_server::Reply<E, R> {
-    effect_server::reply! {html(effect_server::HtmlContent::trusted(markup.into_string()));}
+    if let Ok(mut output) = request.take_prepared_output_buffer() {
+        output.clear();
+        return match super::write_html_node(&mut output, markup) {
+            Ok(()) => {
+                let body = BufferView::new(output.share());
+                let media = http::HeaderValue::from_static("text/html; charset=utf-8");
+                effect_server::reply! { lease(body, media); }
+            }
+            Err(_) => {
+                crate::html_render::internal_render_error_reply("Resource page render failed")
+            }
+        };
+    }
+    resource_html_reply(markup)
+}
+
+/// Publish [`SharedHtml`] as trusted HTML via exact-fit regional rendering, failing closed on error.
+fn resource_html_reply<E: Send + 'static, R: Send + Sync + 'static>(
+    markup: &SharedHtml,
+) -> effect_server::Reply<E, R> {
+    crate::html_render::render_html_to_string(markup).map_or_else(
+        |_| crate::html_render::internal_render_error_reply("Resource page render failed"),
+        |rendered| effect_server::reply! { html(effect_server::HtmlContent::trusted(rendered)); },
+    )
 }
 
 #[must_use]

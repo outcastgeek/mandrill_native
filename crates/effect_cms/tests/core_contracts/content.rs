@@ -246,14 +246,119 @@ fn link_shortcode_catalog_delegates_inputs_and_uses_generic_cache_key() -> Resul
     );
     assert_eq!(calls.load(Ordering::SeqCst), 0);
     let fragment = super::run_ok(program)?;
-    let html = fragment.html.into_string();
-    assert!(html.contains("href=\"/fr/documents/platform-refactor\"") && html.contains("Read it"));
+    let html =
+        effect_cms::render_html_to_string(&fragment.html).map_err(|error| error.to_string())?;
+    assert!(html.contains(
+        "<a data-cms-part=\"shortcode-link\" href=\"/fr/documents/platform-refactor\">Read it</a>"
+    ));
+    assert!(!html.contains("class="));
     assert_eq!(fragment.cache_key, "document-link|platform-refactor|fr");
     let empty = super::run_ok(
         first_resolver.resolve(ShortcodeToken::default(), ContentRenderOptions::default()),
     )?;
-    assert_eq!(empty.html.into_string(), "");
+    assert_eq!(
+        effect_cms::render_html_to_string(&empty.html).map_err(|error| error.to_string())?,
+        ""
+    );
     assert_eq!(calls.load(Ordering::SeqCst), 1);
+    Ok(())
+}
+
+#[test]
+fn presentation_shortcodes_emit_unstyled_semantic_markup_without_tailwind_classes()
+-> Result<(), String> {
+    use std::collections::BTreeMap;
+
+    let callout_html = effect_cms::render_html_to_string(&render_callout_shortcode_html(
+        "success",
+        "Heads up",
+        "Saved",
+    ))
+    .map_err(|error| error.to_string())?;
+    assert!(callout_html.contains("<aside data-cms-part=\"callout\" data-tone=\"success\">"));
+    assert!(callout_html.contains("<p data-cms-part=\"callout-title\">Heads up</p>"));
+    assert!(callout_html.contains("<p data-cms-part=\"callout-body\">Saved</p>"));
+
+    let danger_callout = effect_cms::render_html_to_string(&render_callout_shortcode_html(
+        "destructive",
+        "",
+        "Careful",
+    ))
+    .map_err(|error| error.to_string())?;
+    assert!(danger_callout.contains("<aside data-cms-part=\"callout\" data-tone=\"danger\">"));
+    assert!(!danger_callout.contains("callout-title"));
+    assert!(danger_callout.contains("<p data-cms-part=\"callout-body\">Careful</p>"));
+
+    let default_callout = effect_cms::render_html_to_string(&render_callout_shortcode_html(
+        "custom", "Notice", "",
+    ))
+    .map_err(|error| error.to_string())?;
+    assert!(default_callout.contains("<aside data-cms-part=\"callout\" data-tone=\"default\">"));
+    assert!(default_callout.contains("<p data-cms-part=\"callout-title\">Notice</p>"));
+    assert!(!default_callout.contains("callout-body"));
+
+    let cta_html = effect_cms::render_html_to_string(&render_cta_shortcode_html(
+        "Launch",
+        "Start building",
+        "/docs",
+        "Get started",
+    ))
+    .map_err(|error| error.to_string())?;
+    assert!(cta_html.contains("<section data-cms-part=\"cta\">"));
+    assert!(cta_html.contains("<p data-cms-part=\"cta-title\">Launch</p>"));
+    assert!(cta_html.contains("<p data-cms-part=\"cta-body\">Start building</p>"));
+    assert!(cta_html.contains(
+        "<ui-button><a href=\"/docs\" data-cms-part=\"cta-link\">Get started</a></ui-button>"
+    ));
+
+    let catalog = new_presentation_shortcode_catalog();
+    let resolvers = ShortcodeCatalog::<std::fmt::Error, ()>::resolvers(&catalog);
+    let cta_resolver = resolvers.get(1).ok_or("missing cta resolver")?;
+    let cta_fragment = super::run_ok(cta_resolver.resolve(
+        ShortcodeToken {
+            name: "cta".into(),
+            args: BTreeMap::from([("href".into(), "/guide".into())]),
+            ..Default::default()
+        },
+        ContentRenderOptions::default(),
+    ))?;
+    assert!(cta_fragment.block);
+    let resolved_cta_html =
+        effect_cms::render_html_to_string(&cta_fragment.html).map_err(|error| error.to_string())?;
+    assert!(resolved_cta_html.contains(
+        "<ui-button><a href=\"/guide\" data-cms-part=\"cta-link\">Learn more</a></ui-button>"
+    ));
+
+    let link_html = effect_cms::render_html_to_string(&render_shortcode_link_html("", "/ref"))
+        .map_err(|error| error.to_string())?;
+    assert_eq!(
+        link_html,
+        "<a data-cms-part=\"shortcode-link\" href=\"/ref\">/ref</a>"
+    );
+
+    for rendered in [
+        &callout_html,
+        &danger_callout,
+        &default_callout,
+        &cta_html,
+        &resolved_cta_html,
+        &link_html,
+    ] {
+        assert!(!rendered.contains("class="), "unexpected class attr: {rendered}");
+        for tailwind in [
+            "border-border",
+            "bg-success",
+            "bg-primary",
+            "bg-warning",
+            "bg-destructive",
+            "text-primary-foreground",
+        ] {
+            assert!(
+                !rendered.contains(tailwind),
+                "unexpected Tailwind class {tailwind} in {rendered}"
+            );
+        }
+    }
     Ok(())
 }
 

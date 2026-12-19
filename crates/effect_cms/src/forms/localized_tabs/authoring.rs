@@ -187,13 +187,10 @@ pub fn new_localized_tabs_authoring_props(
     }
 }
 
-/// The localized form error alert class.
+/// The localized form error alert class (empty; styling is driven by semantic `data-cms-part` and `data-tone` hooks).
 #[must_use]
-pub fn localized_form_error_alert_class() -> String {
-    web_components::components::shared::build_classes(&[
-        "mb-6 rounded-2xl border-2 border-destructive bg-destructive-muted text-foreground shadow-xl ring-2 ring-destructive/35",
-        "font-medium [&_a]:text-destructive [&_a]:underline [&_a]:underline-offset-2",
-    ])
+pub const fn localized_form_error_alert_class() -> String {
+    String::new()
 }
 
 /// Merge the localized submit-control attributes into the caller's attributes.
@@ -215,16 +212,8 @@ pub fn localized_submit_control_attributes(
         format!("${LOCALIZED_SIGNAL_SUBMIT_BLOCKED} ? 'true' : null"),
     );
     attributes.insert(
-        "data-class:opacity-55".to_owned(),
-        format!("${LOCALIZED_SIGNAL_SUBMIT_BLOCKED}"),
-    );
-    attributes.insert(
-        "data-class:saturate-50".to_owned(),
-        format!("${LOCALIZED_SIGNAL_SUBMIT_BLOCKED}"),
-    );
-    attributes.insert(
-        "data-class:cursor-not-allowed".to_owned(),
-        format!("${LOCALIZED_SIGNAL_SUBMIT_BLOCKED}"),
+        "data-attr:data-state".to_owned(),
+        format!("${LOCALIZED_SIGNAL_SUBMIT_BLOCKED} ? 'blocked' : 'ready'"),
     );
     attributes.insert(
         "data-on:click".to_owned(),
@@ -595,12 +584,13 @@ fn localized_authoring_toggle_action(widget_key: &str) -> String {
         "const statusOff = root instanceof HTMLElement ? String(root.dataset.statusOff || 'Automatic translation is off') : 'Automatic translation is off';".to_owned(),
         "const statusUnavailable = root instanceof HTMLElement ? String(root.dataset.statusUnavailable || 'Translation is unavailable right now') : 'Translation is unavailable right now';".to_owned(),
         localized_authoring_sync_submit_action(),
-        "if (!(evt.target instanceof HTMLInputElement)) return;".to_owned(),
+        "const checked = evt.detail && typeof evt.detail.value === 'boolean' ? evt.detail.value : (evt.target instanceof HTMLInputElement ? !!evt.target.checked : (evt.target instanceof HTMLElement && 'checked' in evt.target ? !!evt.target.checked : null));".to_owned(),
+        "if (checked === null) return;".to_owned(),
         format!(
             "${LOCALIZED_SIGNAL_ACTIVE_WIDGET} = {};",
             quoted_js(signals.widget_key.as_str())
         ),
-        format!("${} = !!evt.target.checked;", signals.auto_translate),
+        format!("${} = checked;", signals.auto_translate),
         format!(
             "${} = ${} ? (${} ? statusIdle : statusUnavailable) : statusOff;",
             signals.status_text, signals.auto_translate, signals.translation_available
@@ -618,7 +608,8 @@ fn localized_authoring_format_change_action(widget_key: &str) -> String {
         "const workingText = root instanceof HTMLElement ? String(root.dataset.statusWorking || 'Translating...') : 'Translating...';".to_owned(),
         localized_authoring_sync_submit_action(),
         "if (translationURL === '') return;".to_owned(),
-        "if (!(evt.target instanceof HTMLSelectElement)) return;".to_owned(),
+        "const isSelectTarget = (evt.detail && 'value' in evt.detail) || evt.target instanceof HTMLSelectElement || (evt.target instanceof HTMLElement && evt.target.tagName.toLowerCase() === 'ui-select');".to_owned(),
+        "if (!isSelectTarget) return;".to_owned(),
         format!(
             "if (!${} || !${}) return;",
             signals.auto_translate, signals.translation_available
@@ -817,6 +808,9 @@ pub fn localized_format_attributes(
 ) -> BTreeMap<String, String> {
     let normalized_lang = localized_normalize_language(lang, normalize);
     let signals = localized_authoring_signals_for_widget(widget_key);
+    let format_signal =
+        localized_format_signal_name(normalized_lang.as_str(), field_key, normalize);
+    let change_action = localized_authoring_format_change_action(signals.widget_key.as_str());
     let mut attributes = BTreeMap::new();
     attributes.insert("data-localized-format".to_owned(), "true".to_owned());
     attributes.insert(
@@ -825,10 +819,7 @@ pub fn localized_format_attributes(
     );
     attributes.insert("data-localized-lang".to_owned(), normalized_lang.clone());
     attributes.insert("data-localized-field-key".to_owned(), field_key.to_owned());
-    attributes.insert(
-        "data-bind".to_owned(),
-        localized_format_signal_name(normalized_lang.as_str(), field_key, normalize),
-    );
+    attributes.insert("data-bind".to_owned(), format_signal.clone());
     attributes.insert(
         "data-on:focusin".to_owned(),
         format!(
@@ -838,9 +829,12 @@ pub fn localized_format_attributes(
             quoted_js(normalized_lang.as_str())
         ),
     );
+    attributes.insert("data-on:change".to_owned(), change_action.clone());
     attributes.insert(
-        "data-on:change".to_owned(),
-        localized_authoring_format_change_action(signals.widget_key.as_str()),
+        "data-on:valuechange".to_owned(),
+        format!(
+            "if (evt.detail && typeof evt.detail.value === 'string') {{ ${format_signal} = evt.detail.value; }} {change_action}"
+        ),
     );
     attributes
 }
@@ -1089,30 +1083,6 @@ pub fn localized_tab_field_label(tab: &LocalizedTab) -> String {
         return label.to_owned();
     }
     tab.value.trim().to_uppercase()
-}
-
-/// Build a reactive indicator class expression distinguishing complete, missing-required, and empty-optional content.
-pub fn localized_tab_indicator_class_expr(
-    props: &LocalizedTabsProps,
-    tab: &LocalizedTab,
-) -> String {
-    let has_content_signal = format!(
-        "${}",
-        localized_has_content_signal_name(
-            localized_tabs_widget_key(props).as_str(),
-            tab.value.as_str(),
-            props.normalize_language.as_deref()
-        )
-    );
-    if tab.required {
-        format!(
-            "{has_content_signal} ? 'h-1.5 w-1.5 rounded-full flex-shrink-0 bg-success shadow-[0_0_4px_rgba(34,197,94,0.5)]' : 'h-1.5 w-1.5 rounded-full flex-shrink-0 bg-warning shadow-[0_0_4px_rgba(234,179,8,0.5)]'"
-        )
-    } else {
-        format!(
-            "{has_content_signal} ? 'h-1.5 w-1.5 rounded-full flex-shrink-0 bg-success shadow-[0_0_4px_rgba(34,197,94,0.5)]' : 'h-1.5 w-1.5 rounded-full flex-shrink-0 bg-muted-foreground/30'"
-        )
-    }
 }
 
 /// Build the reactive complete/missing/empty state expression from the tab's content signal.

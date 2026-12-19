@@ -9,12 +9,10 @@
 //!
 //! # Differences that are forced by the port's contracts
 //!
-//! - `RenderedContentFragment.HTML` is a `String`, produced by the
-//!   textprocessing renderer and embedded as trusted markup. It is a [`Markup`] here:
-//!   the port's rendering boundary must distinguish trusted rendered markup from a
-//!   text value a caller might escape again, and every HTML-producing owner in this
-//!   port emits [`Markup`]. A sanitized rich-content string is wrapped with
-//!   `maud::PreEscaped` at that boundary, never concatenated.
+//! - `RenderedContentFragment.html` is a [`SharedHtml`] node, produced by `effect_html`
+//!   and embedded directly into regional sinks without intermediate `String` buffers.
+//!   A sanitized rich-content string is wrapped via [`SharedHtml::from_trusted_owned`] at
+//!   that boundary, never concatenated.
 //! - `ContentRenderOptions.Surface` is an open string value, so
 //!   its zero value is the empty string and any value is representable. It stays a
 //!   [`String`] with the three constants; no closed Rust enum narrows the open value.
@@ -33,7 +31,7 @@ use std::sync::Arc;
 
 use effect::memory::{Buffer, BufferView, Bytes, MemoryError, PreparedMemory, RegionId, SlotPool};
 use effect::{Effect, Exit, effect_future, effect_sync};
-use maud::Markup;
+use effect_html::SharedHtml;
 
 /// The render surface for chat views.
 pub const CONTENT_SURFACE_CHAT_HTML: &str = "chat_html";
@@ -76,8 +74,8 @@ pub struct ContentRenderOptions {
 /// The resolved output of one shortcode token.
 #[derive(Clone, Debug, Default)]
 pub struct RenderedContentFragment {
-    /// The rendered markup, already trusted.
-    pub html: Markup,
+    /// The rendered HTML node, streamed directly into regional sinks.
+    pub html: SharedHtml,
     /// Whether the fragment is block level.
     pub block: bool,
     /// The resolution cache key, empty when the fragment must not be cached by key.
@@ -86,7 +84,7 @@ pub struct RenderedContentFragment {
     pub no_cache: bool,
 }
 
-/// Selected shortcode input and native Maud output envelopes.
+/// Selected shortcode input and regional HTML output envelopes.
 #[derive(Clone, Copy)]
 #[must_use]
 pub struct ShortcodeRenderLimits {
@@ -100,7 +98,7 @@ pub struct ShortcodeRenderLimits {
     pub cache_key_bytes: NonZeroUsize,
 }
 
-/// A selected shortcode result retaining its actual encoded Maud bytes.
+/// A selected shortcode result retaining its actual encoded regional HTML bytes.
 #[must_use]
 pub struct PreparedContentFragment {
     /// Trusted UTF-8 HTML from the existing resolver.
@@ -134,7 +132,7 @@ impl PreparedShortcodeRenderer {
         )
     }
 
-    /// Size the regional output storage. The resolver's native Markup is a separate owner.
+    /// Size the regional output storage for direct `effect_html` rendering.
     ///
     /// # Errors
     /// Returns a memory error if output slot or combined byte demand overflows.
@@ -216,14 +214,17 @@ impl PreparedShortcodeRenderer {
                             if let Err(error) = check_limit(cache_key.len(), storage.limits.cache_key_bytes) {
                                 return Exit::Fail(memory_error(error));
                             }
-                            let html = html.into_string();
                             output.clear();
-                            if let Err(error) = output.extend_from_slice(html.as_bytes()) {
-                                return Exit::Fail(memory_error(error));
+                            if let Err(error) = effect_html::render_into(&html, &mut output) {
+                                return Exit::Fail(memory_error(
+                                    crate::html_render::html_error_to_memory(error),
+                                ));
                             }
-                            drop(html);
                             Exit::Success(PreparedContentFragment {
-                                html: BufferView::new(output.share()), block, cache_key, no_cache,
+                                html: BufferView::new(output.share()),
+                                block,
+                                cache_key,
+                                no_cache,
                             })
                         }
                         Exit::Fail(error) => Exit::Fail(error),
