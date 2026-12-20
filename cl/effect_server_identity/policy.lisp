@@ -431,6 +431,19 @@
     (eff:eff-fold (identity-check-permission-or-fail cookie permission expected-min-revision)
                   Err Ok))
 
+  (declare identity-authorize-live-permission
+           ((eff:HasIdentity :r) => IdentityUserId * String * U64 -> (eff:Effect :r :e (Result IdentityError U64))))
+  (define (identity-authorize-live-permission user-id permission expected-revision)
+    "Non-blocking live DB TOCTOU `policy_revision` + `effect_identity_role_claims` check for an
+     already-authenticated `IdentityUserId` without re-authenticating the session cookie."
+    (eff:eff-fold
+     (do
+       (eff:require-non-empty permission (IdentityInvalidArg "identity-authorize-live-permission: permission must not be empty"))
+       (%authorize-live-async (identity-user-id-raw user-id)
+                              expected-revision
+                              permission "" False "GET" "/" "" ""))
+     Err Ok))
+
   (declare identity-require-permission ((eff:HasIdentity :r) => String * String * U64 -> (eff:Effect :r IdentityError PermissionGrant)))
   (define (identity-require-permission cookie permission expected-min-revision)
     (do

@@ -407,7 +407,7 @@
         (True
          (match (%request-auth-credential req)
            ((None) (eff:eff-succeed (%eval-anonymous-acl acl-lineage permission)))
-           ((Some cred)
+           ((Some _cred)
             (do
               (auth-opt <- (%authenticate-request-optional req))
               (match auth-opt
@@ -415,8 +415,8 @@
                 ((Some ctx)
                  (do
                    ;; Live DB `effect_identity_role_claims` + TOCTOU `policy_revision` check
-                   (db-res <- (id:identity-check-permission
-                               cred permission (id:auth-ctx-policy-revision ctx)))
+                   (db-res <- (id:identity-authorize-live-permission
+                               (id:auth-ctx-user-id ctx) permission (id:auth-ctx-policy-revision ctx)))
                    (let base-principals = (%auth-ctx-principals ctx))
                    (match db-res
                      ((Ok _live-rev)

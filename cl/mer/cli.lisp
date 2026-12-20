@@ -272,6 +272,7 @@
            (progn
              (mer-internal:%register-app-routes-and-pipeline! rt-raw spec route-id->name)
              (mer-internal:bootstrap-app-web-runtime! rt-raw spec)
+             (mer-internal:bootstrap-app-cms-runtime! rt-handle cancel-tok spec)
              (effect-internal:scheduler-start sched)
              (setf started t)
              ;; Open Turso MVCC pool when app budgets `:sql` and `--db-url` was supplied

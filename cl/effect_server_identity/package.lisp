@@ -160,6 +160,7 @@
    #:identity-revoke-role-claim
    #:identity-check-permission
    #:identity-check-permission-or-fail
+   #:identity-authorize-live-permission
    #:identity-require-permission
    #:identity-mint-csrf
    #:identity-verify-csrf

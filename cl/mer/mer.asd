@@ -38,6 +38,7 @@
    (:file "views")
    (:file "settings")
    (:file "static")
+   (:file "cms-mount")
    (:file "route-patterns")
    (:file "topo-sort")
    (:file "configurator")

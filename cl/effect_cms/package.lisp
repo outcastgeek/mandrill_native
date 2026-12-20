@@ -58,6 +58,30 @@
    #:cms-flag-public-seo
    #:cms-flags-or
    #:cms-combine-flags
+   #:CmsFieldOption
+   #:cms-field-option-value
+   #:cms-field-option-label
+   #:CmsFormFieldSpec
+   #:cms-form-field-key
+   #:cms-form-field-widget
+   #:cms-form-field-name
+   #:cms-form-field-input-id
+   #:cms-form-field-label
+   #:cms-form-field-placeholder
+   #:cms-form-field-help-text
+   #:cms-form-field-description
+   #:cms-form-field-secondary-name
+   #:cms-form-field-secondary-id
+   #:cms-form-field-default-value
+   #:cms-form-field-secondary-value
+   #:cms-form-field-options
+   #:cms-form-field-rows
+   #:cms-form-field-required?
+   #:CmsFormSectionSpec
+   #:cms-form-section-key
+   #:cms-form-section-title
+   #:cms-form-section-description
+   #:cms-form-section-fields
    #:CmsResourceSpec
    #:cms-resource
    #:cms-resource-kind
@@ -66,8 +90,16 @@
    #:cms-resource-permission-prefix
    #:cms-resource-default-page-size
    #:cms-resource-flags
+   #:ToJsonValue
+   #:to-json-value
+   #:data
+   #:cms-resource-form-sections
+   #:cms-resource-model-config
    #:cms-resource-synced-permissions
    #:cms-register-resource
+   #:cms-set-resource-form-schema
+   #:cms-configure-resource-model
+   #:cms-set-translations
    #:cms-sanitize-html
    #:cms-validate-timezone
 
@@ -205,6 +237,7 @@
    #:form-vm-csrf-token
    #:form-vm-breadcrumbs
    #:form-vm-fields
+   #:cms-build-form-page-vm
    #:CmsDashboardCardVM
    #:dashboard-card-kind
    #:dashboard-card-label
@@ -225,7 +258,15 @@
    #:cms-cap-call-payload-string
    #:cms-decode-capability-event-rt
    #:cms-render-canonical-page
+   #:cms-render-list-page
+   #:cms-render-detail-page
+   #:cms-render-form-page
+   #:cms-render-dashboard-page
+   #:cms-render-search-sse
    #:cms-request-list-page
+   #:cms-request-detail-page
+   #:cms-request-execute-command
+   #:cms-request-media-resolve
    #:cms-set-page-override
    #:cms-clear-page-override
    #:cms-set-document-layout
@@ -237,6 +278,8 @@
    #:cms-render-seo-head
    #:cms-build-sitemap-xml
    #:set-html-override
+   #:cms-set-field-typed-editor
+   #:set-field-editor
    #:cms-complete-capability-call
    #:cms-complete-capability-ok
    #:cms-complete-capability-error
@@ -245,7 +288,38 @@
    #:cms-drain-capability-queue
    #:cms-budget-queue-capacity
    #:cms-dispatch-store-capability
+   #:cms-dispatch-media-capability
+   #:cms-dispatch-cms-capability
    #:with-capability-worker
+
+   ;; Domain engines (`content-seo.lisp`)
+   #:cms-storage-columns-for-format
+   #:cms-source-from-stored-fields
+   #:cms-render-shortcodes
+   #:cms-resolve-asset-url
+   #:cms-slugify
+   #:cms-normalize-attachments
+   #:cms-media-shortcode
+   #:cms-content-media-from-attachments
+   #:cms-collect-localized-drafts
+   #:cms-serialize-localized-descriptions
+   #:cms-parse-localized-descriptions
+   #:cms-parse-authoring-fields-json
+   #:cms-build-authoring-sse-patch
+   #:cms-tokenize-search
+   #:cms-filter-toggle-url
+   #:cms-parse-relation-selection
+   #:cms-validate-relation-rows
+   #:cms-validate-builtin-contract
+   #:cms-resolve-actions
+   #:cms-format-localized-date-short
+   #:cms-normalize-duration
+   #:cms-temporal-status
+   #:cms-render-seo-head-full
+   #:cms-build-json-ld
+   #:cms-filtered-list-seo
+   #:cms-build-sitemap-entries-xml
+   #:cms-build-sitemap-index-xml
 
    ;; Declarative `cl/mer` extension (`mer-extension.lisp`)
    #:CmsManagedRoute
@@ -268,4 +342,11 @@
    #:mer-extension
    #:cms-validate-budget-enabled
    #:cms-mount-extension
-   #:with-store-worker))
+   #:with-store-worker
+   #:with-cms-worker
+   #:CmsStoreHandlers
+   #:store-handlers
+   #:capability-store-handlers
+   #:cms-store-handlers-list
+   #:cms-store-handlers-detail
+   #:cms-store-handlers-command))

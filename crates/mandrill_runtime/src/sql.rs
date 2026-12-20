@@ -459,8 +459,9 @@ impl SqlSubsystemState {
             ));
         }
 
-        let options = build_turso_connect_options(trimmed, enable_mvcc)?;
+        let options = build_turso_connect_options_async(trimmed, enable_mvcc).await?;
         let pool = TursoPoolOptions::new()
+            .min_connections(1)
             .max_connections(max_connections)
             .connect_with(options)
             .await
@@ -1439,25 +1440,62 @@ enum SavepointOp {
 }
 
 /// Build validated `TursoConnectOptions` with mandatory `foreign_keys = ON` and optional native MVCC.
-fn build_turso_connect_options(
+///
+/// For local file-backed databases, retains a single shared `turso::Database` handle inside
+/// `TursoConnectOptions::from_native_database` and enables `PRAGMA journal_mode = 'mvcc'` once
+/// at pool-open time so connection checkouts reuse the live MVCC database handle without
+/// repeatedly reopening the file or replaying the MVCC log on every query.
+async fn build_turso_connect_options_async(
     url: &str,
     enable_mvcc: bool,
 ) -> Result<TursoConnectOptions, (MandrillStatus, String)> {
-    let mut opts = if url == ":memory:" || url == "turso::memory:" || url == "turso://:memory:" {
-        TursoConnectOptions::new().in_memory(true)
-    } else if url.starts_with("turso:") {
-        TursoConnectOptions::from_str(url)
-            .map_err(|err| (MandrillStatus::InvalidConfig, format!("invalid Turso URL: {err}")))?
-    } else {
-        TursoConnectOptions::new()
-            .filename(url)
-            .create_if_missing(true)
-    };
-    opts = opts.pragma("foreign_keys", Some("ON".to_owned()));
-    if enable_mvcc {
-        opts = opts.mvcc(true);
+    if url == ":memory:" || url == "turso::memory:" || url == "turso://:memory:" {
+        let mut opts = TursoConnectOptions::new()
+            .in_memory(true)
+            .pragma("foreign_keys", Some("ON".to_owned()));
+        if enable_mvcc {
+            opts = opts.mvcc(true);
+        }
+        return Ok(opts);
     }
-    Ok(opts)
+    if url.starts_with("turso:") {
+        let mut opts = TursoConnectOptions::from_str(url)
+            .map_err(|err| (MandrillStatus::InvalidConfig, format!("invalid Turso URL: {err}")))?
+            .pragma("foreign_keys", Some("ON".to_owned()));
+        if enable_mvcc {
+            opts = opts.mvcc(true);
+        }
+        return Ok(opts);
+    }
+    let db = sqlx_turso::turso::Builder::new_local(url)
+        .build()
+        .await
+        .map_err(|err| {
+            (
+                MandrillStatus::IoError,
+                format!("failed to open local Turso database '{url}': {err}"),
+            )
+        })?;
+    if enable_mvcc {
+        let setup_conn = db.connect().map_err(|err| {
+            (
+                MandrillStatus::IoError,
+                format!("failed to open setup connection for '{url}': {err}"),
+            )
+        })?;
+        setup_conn
+            .pragma_update("journal_mode", "'mvcc'")
+            .await
+            .map_err(|err| {
+                (
+                    MandrillStatus::ProtocolError,
+                    format!("failed to enable Turso MVCC on '{url}': {err}"),
+                )
+            })?;
+        drop(setup_conn);
+    }
+    Ok(TursoConnectOptions::from_native_database(db)
+        .pragma("foreign_keys", Some("ON".to_owned())))
 }
 
 /// Validate a SQL identifier strictly against `[A-Za-z_][A-Za-z0-9_]*`.

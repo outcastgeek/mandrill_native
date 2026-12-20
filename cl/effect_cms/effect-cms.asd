@@ -25,4 +25,5 @@
    (:file "definitions")
    (:file "capabilities")
    (:file "surfaces")
+   (:file "content-seo")
    (:file "mer-extension")))

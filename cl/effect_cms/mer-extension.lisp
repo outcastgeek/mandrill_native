@@ -200,7 +200,7 @@
                                           pat))))))))
 
   (declare with-store-worker
-           ((eff:HasRuntime :r) (eff:HasCms :r) (CmsStoreCapability :r)
+           ((eff:HasCms :r) (CmsStoreCapability :r)
             => eff:FiberScheduler * eff:RawVal * CmsExtensionSpec * (eff:Effect :r CmsError :a)
             -> (eff:Effect :r CmsError :a)))
   (define (with-store-worker sched budget ext body)
@@ -214,4 +214,52 @@
           (fn (kind)
             (map cms-resource-default-page-size (cms-extension-resource ext kind)))
           cap-ev))
-       body))))
+       body)))
+
+  (declare with-cms-worker
+           ((eff:HasCms :r) (CmsStoreCapability :r) (CmsMediaCapability :r)
+            => eff:FiberScheduler * eff:RawVal * CmsExtensionSpec * (eff:Effect :r CmsError :a)
+            -> (eff:Effect :r CmsError :a)))
+  (define (with-cms-worker sched budget ext body)
+    "Bracket `with-capability-worker` servicing BOTH `CmsStoreCapability` AND `CmsMediaCapability`."
+    (do
+      (qcap <- (eff:eff-from-result (cms-budget-queue-capacity budget)))
+      (with-capability-worker
+       sched qcap
+       (fn (cap-ev)
+         (cms-dispatch-cms-capability
+          (fn (kind)
+            (map cms-resource-default-page-size (cms-extension-resource ext kind)))
+          cap-ev))
+       body)))
+
+  ;; First-class store callback bundle for live MER CMS HTTP routes ------------
+
+  (define-struct (CmsStoreHandlers :r)
+    "Live store operations bound by `(:includes (:module cms:mer-extension ... :store ...))`."
+    (list-fn    (CmsListQuery    -> (eff:Effect :r CmsError CmsListResult)))
+    (detail-fn  (CmsDetailQuery  -> (eff:Effect :r CmsError CmsDetailResult)))
+    (command-fn (CmsCommandInput -> (eff:Effect :r CmsError CmsCommandResult))))
+
+  (declare cms-store-handlers-list ((CmsStoreHandlers :r) -> (CmsListQuery -> (eff:Effect :r CmsError CmsListResult))))
+  (define (cms-store-handlers-list h) (.list-fn h))
+
+  (declare cms-store-handlers-detail ((CmsStoreHandlers :r) -> (CmsDetailQuery -> (eff:Effect :r CmsError CmsDetailResult))))
+  (define (cms-store-handlers-detail h) (.detail-fn h))
+
+  (declare cms-store-handlers-command ((CmsStoreHandlers :r) -> (CmsCommandInput -> (eff:Effect :r CmsError CmsCommandResult))))
+  (define (cms-store-handlers-command h) (.command-fn h))
+
+  (declare capability-store-handlers ((CmsStoreCapability :r) => Void -> (CmsStoreHandlers :r)))
+  (define (capability-store-handlers)
+    "Lift a `(CmsStoreCapability :r)` instance into `CmsStoreHandlers :r` for live MER route mounting."
+    (CmsStoreHandlers cms-query-list cms-query-detail cms-execute-command)))
+
+(rt:defmacro! store-handlers (cl:&key ((:list list-fn) cl:nil)
+                                      ((:detail detail-fn) cl:nil)
+                                      ((:command command-fn) cl:nil))
+  "Clojure/Malli builder for `CmsStoreHandlers`:
+     (cms:store-handlers :list my-list-fn :detail my-detail-fn :command my-command-fn)"
+  (cl:unless (cl:and list-fn detail-fn command-fn)
+    (cl:error "cms:store-handlers requires :list, :detail, and :command"))
+  `(CmsStoreHandlers ,list-fn ,detail-fn ,command-fn))

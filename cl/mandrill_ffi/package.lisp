@@ -634,22 +634,61 @@
 
    ;; `crates/effect_cms` (`cms.lisp`)
    #:cms-register-resource
+   #:cms-set-resource-form-schema
+   #:cms-set-field-typed-editor
+   #:cms-configure-resource-model
+   #:cms-set-translations
+   #:cms-list-synced-permissions
+   #:cms-set-page-override
+   #:cms-clear-page-override
+   #:cms-set-document-layout
+   #:cms-render-canonical-page
+   #:cms-render-list-page-with-data
+   #:cms-render-detail-page-with-data
+   #:cms-render-form-page-with-state
+   #:cms-render-dashboard-page-with-data
+   #:cms-render-search-sse
    #:cms-request-list-page
+   #:cms-request-detail-page
+   #:cms-request-execute-command
+   #:cms-request-media-resolve
    #:cms-complete-capability-call
    #:cms-pending-capability-details
-   #:cms-list-synced-permissions
-   #:cms-build-canonical-url
+   #:cms-sanitize-html
+   #:cms-storage-columns-for-format
+   #:cms-source-from-stored-fields
+   #:cms-render-shortcodes
+   #:cms-resolve-asset-url
+   #:cms-slugify
+   #:cms-normalize-attachments
+   #:cms-media-shortcode
+   #:cms-content-media-from-attachments
+   #:cms-collect-localized-drafts
+   #:cms-serialize-localized-descriptions
+   #:cms-parse-localized-descriptions
+   #:cms-parse-authoring-fields-json
+   #:cms-build-authoring-sse-patch
+   #:cms-tokenize-search
+   #:cms-filter-toggle-url
+   #:cms-parse-relation-selection
+   #:cms-validate-relation-rows
+   #:cms-validate-builtin-contract
+   #:cms-resolve-actions
+   #:cms-validate-timezone
    #:cms-normalize-datetime
    #:cms-format-unix-timestamp
    #:cms-format-localized-datetime
+   #:cms-format-localized-date-short
+   #:cms-normalize-duration
+   #:cms-temporal-status
+   #:cms-build-canonical-url
    #:cms-render-seo-head
+   #:cms-render-seo-head-full
+   #:cms-build-json-ld
+   #:cms-filtered-list-seo
    #:cms-build-sitemap-xml
-   #:cms-set-document-layout
-   #:cms-set-page-override
-   #:cms-clear-page-override
-   #:cms-sanitize-html
-   #:cms-validate-timezone
-   #:cms-render-canonical-page
+   #:cms-build-sitemap-entries-xml
+   #:cms-build-sitemap-index-xml
 
    ;; `crates/effect_otel` + `crates/effect_tracing` (`otel.lisp`)
    #:otel-span-start

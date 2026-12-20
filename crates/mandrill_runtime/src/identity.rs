@@ -54,9 +54,7 @@ use identity_rs::identity::password::{
     RandomBytes,
 };
 use identity_rs::identity::principal::ClaimsIdentityOptions;
-use identity_rs::identity::store::{
-    RoleClaimStore, RoleStore, UserClaimStore, UserEmailStore, UserRoleStore, UserStore,
-};
+use identity_rs::identity::store::{RoleStore, UserEmailStore, UserRoleStore, UserStore};
 use identity_rs::identity::tokens::AuthenticatorTokenProvider;
 use identity_rs::identity::validation::{DefaultRoleValidator, DefaultUserValidator};
 use identity_rs::identity::{IdentityOptions, IdentityResult, StoreError};
@@ -1891,49 +1889,23 @@ async fn build_live_auth_outcome(
     set_cookie: Option<String>,
 ) -> Result<IdentityAuthOutcome, MandrillStatus> {
     let claims_options = ClaimsIdentityOptions::default();
-    let (_principal, rev_uuid) =
+    let (principal, rev_uuid) =
         build_principal_with_role_claims_and_revision(&cfg.store, user, &claims_options)
             .await
             .map_err(|_| MandrillStatus::InternalDefect)?;
 
-    let user_roles = cfg
-        .store
-        .get_user_roles(&user.id())
-        .await
-        .map_err(|err| map_store_error(&err))?;
-    let mut roles: Vec<String> = user_roles.iter().map(|r| r.as_str().to_owned()).collect();
-    roles.sort();
-
+    let mut roles: Vec<String> = Vec::new();
     let mut permissions: Vec<String> = Vec::new();
-    let user_claims = cfg
-        .store
-        .get_user_claims(&user.id())
-        .await
-        .map_err(|err| map_store_error(&err))?;
-    for claim in user_claims {
-        if claim.claim_type().as_str() == DEFAULT_PERMISSION_CLAIM_TYPE {
+    for claim in principal.claims() {
+        let ct = claim.claim_type().as_str();
+        if ct == claims_options.role_claim_type {
+            roles.push(claim.claim_value().as_str().to_owned());
+        } else if ct == DEFAULT_PERMISSION_CLAIM_TYPE {
             permissions.push(claim.claim_value().as_str().to_owned());
         }
     }
-    for norm_role in &user_roles {
-        if let Some(role) = cfg
-            .store
-            .find_role_by_normalized_name(norm_role)
-            .await
-            .map_err(|err| map_store_error(&err))?
-        {
-            let claims = cfg
-                .store
-                .get_role_claims(&role.id())
-                .await
-                .map_err(|err| map_store_error(&err))?;
-            for claim in claims {
-                if claim.claim_type().as_str() == DEFAULT_PERMISSION_CLAIM_TYPE {
-                    permissions.push(claim.claim_value().as_str().to_owned());
-                }
-            }
-        }
-    }
+    roles.sort();
+    roles.dedup();
     permissions.sort();
     permissions.dedup();
 

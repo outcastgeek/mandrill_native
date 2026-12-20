@@ -680,7 +680,9 @@
   (%run-bool-workflow
    budget-plist
    (do
-     ;; Declarative resource + `mer-extension` + statically checked `cms-mount-extension`
+     ;; Full `contentmgmt2` resource definition: list layout, detail sections, dashboard, filters,
+     ;; actions, localized widgets, validated relations, SEO, sitemap, AND per-field form widgets
+     ;; (including `:localized`, `:media`, `:typed-value`, and relation-backed fields!)
      (art-spec <- (eff:eff-from-result
                    (cms:cms-resource
                     :kind              :articles
@@ -688,9 +690,52 @@
                     :plural            "Articles"
                     :permission-prefix :cms/articles
                     :page-size         20
-                    :flags             (:localized :public-seo))))
+                    :flags             (:localized :attachments :public-seo)
+                    :route-mode        :split
+                    :list              (:layout :featured
+                                        :sections (:featured :results)
+                                        :item-meta ((:label "Author" :label-key "meta.author")))
+                    :detail            (:sections
+                                        ((:key :overview :title "Overview"
+                                          :fields ((:key :author :label "Author")
+                                                   (:key :reading_time :label "Reading Time")))))
+                    :filters           ((:key :status :param "status" :mode :single :label "Status"
+                                         :allowed ("draft" "published")
+                                         :options ((:value "draft" :label "Draft")
+                                                   (:value "published" :label "Published"))))
+                    :actions           ("create" "update" "delete")
+                    :widgets           ((:widget-key "body" :scope "article"))
+                    :relations         ((:name :tags :cardinality :many-to-many :target :tags
+                                         :keys ((:source :id :target :id :type :string))
+                                         :editor (:control :multi-select :save-mode :patch
+                                                  :label-field :name :minimum 0 :maximum 5)))
+                    :seo               (:page-type :article
+                                        :indexable-list True
+                                        :indexable-filtered-list False
+                                        :indexable-detail True)
+                    :sitemap           (:enabled True :route-name "/sitemap-articles.xml"
+                                        :change-frequency :weekly :priority 0.8)
+                    :form
+                    ((:section :identity :title "Identity"
+                       (:field :title  :widget :text   :label "Title"  :required True :placeholder "Article title")
+                       (:field :status :widget :select :label "Status" :required True :default "draft"
+                               :options (("draft" "Draft") ("published" "Published")))
+                       (:field :tags   :widget :tags   :label "Tags"))
+                     (:section :content :title "Editorial Content"
+                       (:field :summary   :widget :textarea    :label "Summary" :rows 4)
+                       (:field :body      :widget :localized   :label "Localized Body" :rows 6)
+                       (:field :gallery   :widget :media       :label "Media Gallery")
+                       (:field :rich-body :widget :typed-value :label "Rich Body"))
+                     (:section :publishing :title "Publishing"
+                       (:field :publish-at :widget :datetime :label "Publish At"
+                               :secondary-name "time_zone" :secondary-value "America/New_York")
+                       (:field :read-mins  :widget :duration :label "Reading Time" :default "5")
+                       (:field :featured   :widget :checkbox :label "Featured")
+                       (:field :origin-tag :widget :hidden   :default "cms"))))))
      (ext           <- (eff:eff-from-result (cms:mer-extension "/admin/cms" (singleton art-spec))))
      (mounted-perms <- (cms:cms-mount-extension ext budget-plist))
+     (cms:cms-set-translations "en-US" (make-list (Tuple "common.create" "Create Article")
+                                                  (Tuple "common.update" "Save Changes")))
      (let ext-ok =
        (and (== (cms:cms-extension-route-prefix ext) "/admin/cms")
             (cms:cms-extension-requires-cms-budget? ext)
@@ -699,44 +744,205 @@
                 (make-list "cms:articles:view" "cms:articles:create"
                            "cms:articles:edit" "cms:articles:delete"))))
 
-     ;; `html5ever` sanitizer strips executable <script> tags while keeping safe markup
-     (clean-html <- (cms:cms-sanitize-html "<p>Hello</p><script>alert(1)</script><b>World</b>"))
-     (let san-ok = (and (eff:str-contains? clean-html "Hello")
-                        (eff:str-contains? clean-html "World")
-                        (not (eff:str-contains? clean-html "<script>"))))
+     ;; `html5ever` sanitizer + content formats (`markdown`/`org`/`edn`) + shortcodes + slugify
+     (clean-html  <- (cms:cms-sanitize-html "<p>Hello</p><script>alert(1)</script><b>World</b>"))
+     (cols-edn    <- (cms:cms-storage-columns-for-format "edn" "{:blocks [:hero]}"))
+     (src-stored  <- (cms:cms-source-from-stored-fields (Some "edn:{:blocks [:hero]}") None))
+     (sc-html     <- (cms:cms-render-shortcodes
+                      "Intro [[callout tone=\"info\" title=\"Note\" body=\"Read carefully\"]] [[cta label=\"Shop\" href=\"/shop\"]] [[link kind=\"articles\" id=\"a1\" label=\"Guide\"]]"
+                      (cms:data "articles/a1" (:href "/articles/a1" :title "Guide"))))
+     (asset-url   <- (cms:cms-resolve-asset-url "https://cdn.roastlog.test" "images/hero.webp"))
+     (slug-str    <- (cms:cms-slugify "Hello, Espresso World! 2026" 32))
+     (let content-ok =
+       (and (eff:str-contains? clean-html "Hello")
+            (not (eff:str-contains? clean-html "<script>"))
+            (eff:str-contains? cols-edn "\"suppress_rendered_html\":true")
+            (eff:str-contains? src-stored "\"format\":\"edn\"")
+            (eff:str-contains? sc-html "Read carefully")
+            (eff:str-contains? sc-html "/shop")
+            (eff:str-contains? sc-html "/articles/a1")
+            (eff:str-contains? asset-url "hero.webp")
+            (== slug-str "hello-espresso-world-2026")))
 
-     ;; IANA `chrono-tz` timezone validation
+     ;; Attachments algebra, `[[media ...]]`, & `media::contentmedia` derivation
+     (att-norm    <- (cms:cms-normalize-attachments
+                      (cms:data ((:asset-id "m1" :role "gallery") (:asset-id "m2" :role "gallery")))
+                      "promote" "m2" "hero"))
+     (media-sc    <- (cms:cms-media-shortcode "m2" "hero"))
+     (cmedia-json <- (cms:cms-content-media-from-attachments
+                      (cms:data ((:asset-id "v1" :role "hero" :content-type "video/mp4"
+                                  :url "https://cdn.roastlog.test/v1.mp4"
+                                  :thumbnail-url "https://cdn.roastlog.test/v1.jpg"
+                                  :title "Roast Demo")))))
+     (let media-ok =
+       (and (eff:str-contains? att-norm "\"asset_id\":\"m2\"")
+            (eff:str-contains? media-sc "m2")
+            (eff:str-contains? cmedia-json "\"items\":")
+            (eff:str-contains? cmedia-json "\"video\":")))
+
+     ;; Localized drafts, description JSON, & W13 authoring fence repair + SSE patch
+     (loc-drafts  <- (cms:cms-collect-localized-drafts
+                      (cms:data :description_en "English summary" :description_fr "Resume francais")
+                      (make-list "en" "fr") "description" False))
+     (desc-json   <- (cms:cms-serialize-localized-descriptions
+                      (cms:data ((:language "en" :value "Hello") (:language "fr" :value "Bonjour")))))
+     (desc-parsed <- (cms:cms-parse-localized-descriptions (make-list "en" "fr") desc-json))
+     (repaired    <- (cms:cms-parse-authoring-fields-json "```json\n{\"title\":\"Bonjour\"}\n```"))
+     (auth-sse    <- (cms:cms-build-authoring-sse-patch
+                      (cms:data :mode "translated" :status-text "Done"
+                                :translated-signals (:title_fr "Bonjour"))))
+     (let loc-ok =
+       (and (eff:str-contains? loc-drafts "English summary")
+            (eff:str-contains? desc-json "Bonjour")
+            (eff:str-contains? desc-parsed "Bonjour")
+            (eff:str-contains? repaired "Bonjour")
+            (eff:str-contains? auth-sse "datastar-patch-signals")))
+
+     ;; Queries, filters, composite relations, builtin validation contracts, & actions
+     (toks-json   <- (cms:cms-tokenize-search "single origin ethiopia" 4))
+     (toggle-url  <- (cms:cms-filter-toggle-url "/admin/cms/articles?page=3" "status" "status" "single" "published" True))
+     (rel-sel     <- (cms:cms-parse-relation-selection "articles" "tags" "tag-1"))
+     (rel-val     <- (cms:cms-validate-relation-rows "articles" "tags"
+                      (cms:data :rows ((:selection "tag-1") (:selection "tag-2")))))
+     (contract-ok <- (cms:cms-validate-builtin-contract "#MutationResultVM"
+                      (cms:data "Kind" "articles" "Action" "create" "RedirectRoute" "/admin/cms/articles")))
+     (actions-new <- (cms:cms-resolve-actions "articles" "new" "en-US"))
+     (let query-rel-ok =
+       (and (eff:str-contains? toks-json "ethiopia")
+            (eff:str-contains? toggle-url "status=published")
+            (not (eff:str-contains? toggle-url "page=3"))
+            (eff:str-contains? rel-sel "tag-1")
+            (eff:str-contains? rel-val "\"valid\":true")
+            (eff:str-contains? contract-ok "\"valid\":true")
+            (eff:str-contains? actions-new "translate")))
+
+     ;; Temporal: IANA tz, short date, duration breakdown, & temporal status
      (tz-valid        <- (cms:cms-validate-timezone "America/New_York"))
      (tz-invalid-exit <- (eff:eff-exit (cms:cms-validate-timezone "Mars/Olympus_Mons")))
-     (let tz-ok = (and (== tz-valid "America/New_York") (eff:exit-failed? tz-invalid-exit)))
+     (short-date      <- (cms:cms-format-localized-date-short "2026-06-15T14:00:00Z" "America/New_York"))
+     (dur-json        <- (cms:cms-normalize-duration "1h 30m"))
+     (t-status        <- (cms:cms-temporal-status "2026-06-15T14:00:00Z" "2h" 1781535600))
+     (let tz-ok =
+       (and (== tz-valid "America/New_York")
+            (eff:exit-failed? tz-invalid-exit)
+            (eff:non-empty? short-date)
+            (eff:str-contains? dur-json "\"minutes\":90")
+            (== t-status "ongoing")))
 
-     ;; Tier 1: Zero-override canonical `@ui-sdk/web` page render (`maud`-free!)
-     (tier1-list <- (cms:cms-render-canonical-page "articles" cms:CmsPageList "Articles" "csrf-1"))
-     (tier1-form <- (cms:cms-render-canonical-page "articles" cms:CmsPageForm "New Article" "csrf-2"))
-     (let tier1-ok = (and (eff:non-empty? tier1-list) (eff:non-empty? tier1-form)))
+     ;; Full SEO head, Schema.org JSON-LD (object + video), filtered SEO, rich sitemap & `<sitemapindex>`
+     (seo-full    <- (cms:cms-render-seo-head-full
+                      (cms:data :title "RoastLog Journal" :description "Guides"
+                                :url "https://roastlog.test/articles" :robots "index,follow"
+                                :og-image "https://roastlog.test/og.png")))
+     (jsonld-obj  <- (cms:cms-build-json-ld "object"
+                      (cms:data :schema-type "Article" :name "Pour-Over Guide"
+                                :url "https://roastlog.test/articles/pour-over")))
+     (jsonld-vid  <- (cms:cms-build-json-ld "video"
+                      (cms:data :name "Dial-In" :content-url "https://roastlog.test/v.mp4"
+                                :thumbnail-url "https://roastlog.test/v.jpg"
+                                :upload-date "2026-06-01")))
+     (filt-seo    <- (cms:cms-filtered-list-seo "articles"
+                      (cms:data :origin "https://roastlog.test" :base-path "/articles"
+                                :has-filters True)))
+     (sm-rich     <- (cms:cms-build-sitemap-entries-xml
+                      (cms:data ((:loc "https://roastlog.test/articles/a1"
+                                  :lastmod "2026-06-15" :changefreq "weekly" :priority 0.8
+                                  :alternates ((:hreflang "fr" :href "https://roastlog.test/fr/articles/a1")))))))
+     (sm-index    <- (cms:cms-build-sitemap-index-xml "https://roastlog.test" 10))
+     (let seo-ok =
+       (and (eff:str-contains? seo-full "roastlog.test/og.png")
+            (eff:str-contains? jsonld-obj "\"@type\":\"Article\"")
+            (eff:str-contains? jsonld-vid "VideoObject")
+            (eff:str-contains? filt-seo "\"robots\":\"noindex,follow\"")
+            (eff:str-contains? sm-rich "<changefreq>weekly</changefreq>")
+            (eff:str-contains? sm-rich "xhtml:link")
+            (eff:str-contains? sm-index "<sitemapindex")))
 
-     ;; Tier 3: Pure View-Model projection via `CmsStoreCapability`
+     ;; Bind custom `:typed-value` editor and render POPULATED Tier-1 list, detail, form, dashboard, & SSE
+     (cms:set-field-editor :articles :rich-body
+       (html:html-frag
+         (:div :data-custom-editor "prosemirror" (:textarea :name "rich_body"))))
+     (pop-list <- (cms:cms-render-list-page "articles"
+                   (cms:data :locale "en-US" :base-path "/admin/cms" :csrf-token "csrf-list-99"
+                             :manage-view True :active-filters (:status "published")
+                             :items ((:id "a1" :title "Ethiopian Washed" :slug "ethiopian-washed" :status "published")
+                                     (:id "a2" :title "Kenya AA Notes" :slug "kenya-aa" :status "published")))))
+     (pop-detail <- (cms:cms-render-detail-page "articles"
+                     (cms:data :id "a1" :title "Ethiopian Washed" :slug "ethiopian-washed"
+                               :status "published" :locale "en-US" :base-path "/admin/cms"
+                               :csrf-token "csrf-det-99" :manage-view True
+                               :body-html "<p>Bright citrus</p><script>bad()</script>"
+                               :fields ((:key "author" :label "Author" :value "Ada")))))
+     (pop-form <- (cms:cms-render-form-page "articles"
+                   (cms:data :mode "edit" :record-id "a1" :locale "en-US" :base-path "/admin/cms"
+                             :csrf-token "csrf-form-99"
+                             :locales ("en-US" "fr-FR")
+                             :authoring-stream-url "/admin/cms/articles/translate"
+                             :values (:title "Ethiopian Washed" :status "published")
+                             :localized-values (:body (:obj "en-US" (:value "Hello" :format "markdown")
+                                                            "fr-FR" (:value "Bonjour" :format "org")))
+                             :relations (:tags (:options ((:selection "t1" :label "Single Origin"))
+                                                :selected ((:selection "t1" :label "Single Origin"))))
+                             :issues ((:code "required" :field "summary" :message "Summary is required")))))
+     (pop-dash <- (cms:cms-render-dashboard-page "dashboard"
+                   (cms:data :title "RoastLog CMS" :base-path "/admin/cms"
+                             :sections ((:key "articles" :title "Articles"
+                                         :metrics ((:key "total" :label "Total" :value "42")))))))
+     (search-sse <- (cms:cms-render-search-sse "#cms-list-articles" "<div>Row</div>" "listUrl" "/admin/cms/articles?q=washed" True))
+     (let tier1-ok =
+       (and (eff:str-contains? pop-list "Ethiopian Washed")
+            (eff:str-contains? pop-list "csrf-list-99")
+            (eff:str-contains? pop-detail "Ethiopian Washed")
+            (eff:str-contains? pop-detail "Bright citrus")
+            (not (eff:str-contains? pop-detail "<script>"))
+            (eff:str-contains? pop-form "<ui-input")
+            (eff:str-contains? pop-form "Ethiopian Washed")
+            (eff:str-contains? pop-form "Summary is required")
+            (eff:str-contains? pop-form "<ui-tabs")
+            (eff:str-contains? pop-form "data-custom-editor=\"prosemirror\"")
+            (eff:str-contains? pop-form "Save Changes")
+            (eff:str-contains? pop-dash "RoastLog CMS")
+            (eff:str-contains? pop-dash "42")
+            (eff:str-contains? search-sse "datastar-patch-elements")
+            (eff:str-contains? search-sse "datastar-patch-signals")))
+
+     ;; Tier 3: Pure View-Model projection via `CmsStoreCapability` & `cms-build-form-page-vm`
      (q        <- (eff:eff-from-result (cms:list-query :kind :articles :locale :en-US :page 1 :page-size 20)))
      (list-res <- (cms:cms-query-list q))
      (let list-vm = (cms:cms-build-list-page-vm art-spec list-res "en-US" "/admin/cms" True))
+     (let form-vm = (cms:cms-build-form-page-vm art-spec "new" "New Article" "en-US"
+                                                "/admin/cms/articles" "/admin/cms/articles" "csrf-3"
+                                                (eff:params-empty) (eff:params-empty)))
      (let tier3-ok =
        (and (== (cms:list-vm-kind list-vm) "articles")
             (== (cms:list-vm-create-href list-vm) (Some "/admin/cms/articles/new"))
-            (== (cms:cms-pagination-total-pages (cms:list-vm-pagination list-vm)) 1)))
+            (== (cms:cms-pagination-total-pages (cms:list-vm-pagination list-vm)) 1)
+            (== (eff:list-count (cms:form-vm-fields form-vm)) 11)))
 
-     ;; Tier 2: Targeted `SharedHtml` override freezing Rust `HtmlSink` (0-cap R-derived!)
-     (cms:set-html-override :articles
-       (html:html-frag
-         (:main :data-tier "2"
-           (:h1 "Custom Tier 2 Articles Override"))))
-     (tier2-rendered <- (cms:cms-render-canonical-page "articles" cms:CmsPageList "Ignored" ""))
-     (let tier2-ok = (eff:str-contains? tier2-rendered "Custom Tier 2 Articles Override"))
+     ;; Tier 2: Targeted `SharedHtml` overrides on ALL 4 page kinds (`:list`, `:detail`, `:form`, `:dashboard`)
+     (cms:set-html-override :articles :list
+       (html:html-frag (:main :data-tier "2-list" (:h1 "Override List"))))
+     (cms:set-html-override :articles :detail
+       (html:html-frag (:main :data-tier "2-detail" (:h1 "Override Detail"))))
+     (cms:set-html-override :articles :form
+       (html:html-frag (:main :data-tier "2-form" (:h1 "Override Form"))))
+     (cms:set-html-override :articles :dashboard
+       (html:html-frag (:main :data-tier "2-dash" (:h1 "Override Dashboard"))))
+     (t2-list <- (cms:cms-render-canonical-page "articles" cms:CmsPageList "" ""))
+     (t2-det  <- (cms:cms-render-canonical-page "articles" cms:CmsPageDetail "" ""))
+     (t2-form <- (cms:cms-render-canonical-page "articles" cms:CmsPageForm "" ""))
+     (t2-dash <- (cms:cms-render-canonical-page "articles" cms:CmsPageDashboard "" ""))
+     (let tier2-ok =
+       (and (eff:str-contains? t2-list "Override List")
+            (eff:str-contains? t2-det  "Override Detail")
+            (eff:str-contains? t2-form "Override Form")
+            (eff:str-contains? t2-dash "Override Dashboard")))
 
-     (eff:eff-succeed (and ext-ok san-ok tz-ok tier1-ok tier3-ok tier2-ok)))))
+     (eff:eff-succeed (and ext-ok content-ok media-ok loc-ok query-rel-ok tz-ok seo-ok tier1-ok tier3-ok tier2-ok)))))
 
 ;; ---------------------------------------------------------------------------
 ;; Group 10: `effect-cms` Reverse `CmsCapabilityCall` Async `EventRing` Flow
-;; (ZERO Tokio -> SBCL Callbacks!)
+;; (ZERO Tokio -> SBCL Callbacks — Populated List, Detail, & Media Resolve!)
 ;; ---------------------------------------------------------------------------
 
 (eff:def-fn test-cms-async-capability-roundtrip ((budget-plist :raw) -> :bool)
@@ -756,20 +962,26 @@
                 (sched <- (eff:scheduler-create rt-h cfg))
                 (if (eff:scheduler-start sched)
                     (let* ((prog
-                             (cms:with-capability-worker
-                              sched 8
-                              (fn (cap-ev)
-                                (if (== (cms:cms-cap-call-resource-kind cap-ev) "articles")
-                                    (eff:eff-succeed (eff:octets-from-string "reverse-capability-payload-ok"))
-                                    (eff:eff-fail (cms:CmsNotFound "unknown resource kind"))))
-                              (do
-                                (spec <- (eff:eff-from-result
-                                          (cms:cms-resource
-                                           :kind :articles :singular "Article" :plural "Articles"
-                                           :permission-prefix :cms/articles :page-size 20 :flags (:none))))
-                                (cms:cms-register-resource spec)
-                                (html-out <- (cms:cms-request-list-page "articles" "en-US"))
-                                (eff:eff-succeed (eff:non-empty? html-out)))))
+                             (do
+                               (spec <- (eff:eff-from-result
+                                         (cms:cms-resource
+                                          :kind :articles :singular "Article" :plural "Articles"
+                                          :permission-prefix :cms/articles :page-size 20 :flags (:none))))
+                               (ext  <- (eff:eff-from-result (cms:mer-extension "/admin/cms" (singleton spec))))
+                               (cms:cms-register-resource spec)
+                               (cms:with-cms-worker
+                                sched budget-plist ext
+                                (do
+                                  ;; Defect #1 verification: consumer rows + real CSRF appear in rendered HTML!
+                                  (list-html   <- (cms:cms-request-list-page "articles" "en-US" "/admin/cms" "real-csrf-tok-77" True))
+                                  (detail-html <- (cms:cms-request-detail-page "articles" "art-1" "en-US" "/admin/cms" "real-csrf-det-88" True))
+                                  (media-json  <- (cms:cms-request-media-resolve "articles" (eff:octets-from-string "asset-1")))
+                                  (eff:eff-succeed
+                                   (and (eff:str-contains? list-html "Hello CMS")
+                                        (eff:str-contains? list-html "real-csrf-tok-77")
+                                        (not (eff:str-contains? list-html "\"csrf_token\""))
+                                        (eff:str-contains? detail-html "Hello CMS")
+                                        (eff:str-contains? media-json "/assets/media/hero.webp")))))))
                            (ex (eff:scheduler-run-effect sched prog env))
                            (stopped? (eff:scheduler-stop sched False)))
                       (Ok (match ex

@@ -1,6 +1,6 @@
-#+TITLE: Mandrill Common Lisp + Coalton Workspace (`cl/`)
-#+SUBTITLE: Statically Typed Effect[R, E, A] & Pyramid-Fidelity MER Web Framework over libmandrill_runtime
-#+OPTIONS: toc:3 num:nil
+#+title: Mandrill Common Lisp + Coalton Workspace (~cl/~)
+#+subtitle: Statically Typed Effect[R, E, A] & Pyramid-Fidelity MER Web Framework over libmandrill_runtime
+#+options: toc:3 num:nil
 
 * Overview
 
@@ -9,16 +9,16 @@
 It enforces a clean division of labor:
 
 - *Common Lisp + Coalton is the brain*: domain modeling, typed effect composition (~Effect :r :e :a~), compile-time macro validation, declarative Pyramid application configuration (~def-app~), typed HTML (~def-html~), Malli-style schemas (~def-schema~), and cooperative fiber scheduling.
-- *Rust (=libmandrill_runtime= + =libmandrill_comptime_v1=) handles all runtime & external I/O*: physically disjoint regional memory partitions carried in ~R~, HTTP/1.1 & WebSocket serving (~crates/effect_server~), Turso native MVCC SQL (~crates/effect_sql~ + ~crates/sqlx_turso~), hardened authentication/RBAC/CSRF (~crates/effect_server_identity~ + ~identity_rs~), CSP/CORS/Vite/FileRange/Prometheus/i18n (~crates/effect_server_web~), streaming HTML escaping & DSD Suspense (~crates/effect_html~), OpenTelemetry (~crates/effect_otel~), Rayon CPU & Tokio blocking pools, and the 3-tier CMS engine (~crates/effect_cms~).
-- *Zero Tokio/Rayon -> SBCL callbacks*: =cl/mandrill_ffi/= defines zero ~cffi:defcallback~ entrypoints. Async operations cross FFI via non-blocking submissions and batched =EventRing= polling driven by SBCL's cooperative =FiberScheduler=.
-- *Zero redundant CL runtime libraries*: locked strictly to Quicklisp core packages (~cffi~, ~babel~, ~alexandria~, ~coalton~, ~named-readtables~).
-- *Zero-leak teardown verification*: every runtime teardown audits =MandrillShutdownReport= (=leaked_bytes = 0=, =unsettled_handles = 0=).
+- *Rust (~libmandrill_runtime~ + ~libmandrill_comptime_v1~)* :: Handles all runtime & external I/O: physically disjoint regional memory partitions carried in ~R~, HTTP/1.1 & WebSocket serving (~crates/effect_server~), Turso native MVCC SQL (~crates/effect_sql~ + ~crates/sqlx_turso~), hardened authentication/RBAC/CSRF (~crates/effect_server_identity~ + ~identity_rs~), CSP/CORS/Vite/FileRange/Prometheus/i18n (~crates/effect_server_web~), streaming HTML escaping & DSD Suspense (~crates/effect_html~), OpenTelemetry (~crates/effect_otel~), Rayon CPU & Tokio blocking pools, and the 3-tier CMS engine (~crates/effect_cms~).
+- *Zero Tokio/Rayon -> SBCL callbacks* :: ~cl/mandrill_ffi/~ defines zero ~cffi:defcallback~ entrypoints. Async operations cross FFI via non-blocking submissions and batched ~EventRing~ polling driven by SBCL's cooperative ~FiberScheduler~.
+- *Zero redundant CL runtime libraries* :: Locked strictly to Quicklisp core packages (~cffi~, ~babel~, ~alexandria~, ~coalton~, ~named-readtables~).
+- *Zero-leak teardown verification* :: Every runtime teardown audits ~MandrillShutdownReport~ (~leaked_bytes = 0~, ~unsettled_handles = 0~).
 
 All code in =cl/=, =examples_cl/=, and any future Common Lisp + Coalton project follows [[file:../CL_COALTON_TRIVIUM.md][CL_COALTON_TRIVIUM.md]] (The Trivium + /Let Over Lambda/ + Clojure Immutable Data-Driven & Functional style), enforced automatically by [[file:tests/trivium-gate.lisp][cl/tests/trivium-gate.lisp]].
 
 * Architecture
 
-#+BEGIN_EXAMPLE
+#+begin_example
 +-------------------------------------------------------------------------+
 | Consumer Application (examples_cl/* or new project directory)           |
 |   Single univocal First-Imposition DSL (`#:mer/dsl`):                   |
@@ -51,7 +51,7 @@ All code in =cl/=, =examples_cl/=, and any future Common Lisp + Coalton project 
 | cl/mandrill_ffi  --->  libmandrill_runtime + libmandrill_comptime_v1    |
 |   Rust crates/effect* + Turso MVCC + identity_rs + @ui-sdk/web          |
 +-------------------------------------------------------------------------+
-#+END_EXAMPLE
+#+end_example
 
 * Prerequisites & Building Native Libraries
 
@@ -67,28 +67,28 @@ All code in =cl/=, =examples_cl/=, and any future Common Lisp + Coalton project 
 
 From the repository root, build and install both native libraries using Zig (build orchestrator only):
 
-#+BEGIN_SRC sh
+#+begin_src sh
 zig build runtime-prebuilt
-#+END_SRC
+#+end_src
 
 Or build directly with Cargo (zero Zig dependency):
 
-#+BEGIN_SRC sh
-cargo build --release -p mandrill_runtime -p mandrill_comptime
+#+begin_src sh
+cargo build --release -p mandrill-runtime -p mandrill-comptime
 mkdir -p dist/lib
 # macOS:
 cp target/release/libmandrill_runtime.dylib target/release/libmandrill_comptime_v1.dylib dist/lib/
 # Linux:
 # cp target/release/libmandrill_runtime.so target/release/libmandrill_comptime_v1.so dist/lib/
-#+END_SRC
+#+end_src
 
 ** Foreign Library Search Order & Overrides
 
 [[file:mandrill_ffi/library.lisp][cl/mandrill_ffi/library.lisp]] resolves shared libraries in the following order:
 
 1. Explicit environment variable overrides (must point to an existing file):
-   - =MANDRILL_RUNTIME_LIB=/abs/path/to/libmandrill_runtime.dylib=
-   - =MANDRILL_COMPTIME_LIB=/abs/path/to/libmandrill_comptime_v1.dylib=
+   - ~MANDRILL_RUNTIME_LIB=/abs/path/to/libmandrill_runtime.dylib~
+   - ~MANDRILL_COMPTIME_LIB=/abs/path/to/libmandrill_comptime_v1.dylib~
 2. =../lib/= relative to the running standalone executable (e.g., =dist/bin/<app>= automatically finds =dist/lib/=).
 3. =dist/lib/= in the workspace root or ancestor directories.
 4. =zig-out/lib/= in the workspace root or ancestor directories.
@@ -97,52 +97,52 @@ cp target/release/libmandrill_runtime.dylib target/release/libmandrill_comptime_
 
 The umbrella ASDF system lives in [[file:mandrill-workspace.asd][cl/mandrill-workspace.asd]] (=mandrill-workspace= and =mandrill-workspace/tests=). Workspace bootstrap lives in [[file:bootstrap.lisp][cl/bootstrap.lisp]] (=mer-bootstrap:init-workspace= and =mer-bootstrap:load-app=).
 
-| Directory | ASDF System | Primary Responsibilities |
-|---|---|---|
-| [[file:mandrill_ffi/][cl/mandrill_ffi/]] | =mandrill-ffi= | Foreign library loader, C-ABI struct layout verification (=abi-check.lisp=), =save-lisp-and-die= close/reopen hooks, zero-JSON binary CFFI bindings. |
-| [[file:effect/][cl/effect/]] | =effect= | Core =Effect :r :e :a=, =Exit= / =FailureReason=, =Scope=, =Fiber=, cooperative =FiberScheduler=, =Schedule= (=schedule-spec=), =Cache=, =HttpClient=, typed capability typeclasses (=HasRuntime=, =HasSql=, =HasIdentity=, =HasHtml=, =HasWeb=, =HasCms=, =HasI18n=, =HasOtel=, =HasClock=), =BudgetConfig= (=verified-budget=), Malli-style =def-schema=, =def-record=, =def-enum=, =def-fn=, =def-error=, and hygienic macro foundry (=defmacro/g!=, =defmacro!=). |
-| [[file:effect_tokio/][cl/effect_tokio/]] | =effect-tokio= | Tokio clock, async sleep/timeout, and blocking threadpool file/I/O ops over =EventRing=. |
-| [[file:effect_rayon/][cl/effect_rayon/]] | =effect-rayon= | Rayon CPU-bound SHA-256, Zstd compression, batch execution, plus SBCL native =LispCpuPool=. |
-| [[file:effect_otel/][cl/effect_otel/]] | =effect-otel= | Structured tracing spans, W3C =traceparent= propagation, and async OpenTelemetry flushing. |
-| [[file:effect_html/][cl/effect_html/]] | =effect-html= | Typed HTML5 & =@ui-sdk/web= DSL (=def-html=, =def-layout=, =html-suspense=, =each=, =when-html=, =script-json=, =ui-sdk-csp-meta=), compile-time ARIA/URL/XSS guards, streaming =HtmlSink=, HTML5 DSD Suspense, and Datastar SSE patching. |
-| [[file:effect_sql/][cl/effect_sql/]] | =effect-sql= | Turso native MVCC SQL pool, scoped async transactions/savepoints (=TxConcurrent= / =BEGIN CONCURRENT= preserving =CommitOutcomeUnknown=), compile-time verified queries (=def-turso-query=), and reversible migrations (=def-migrations= with native =ALTER TABLE ... DROP COLUMN= and locked-tx recovery). |
-| [[file:effect_server/][cl/effect_server/]] | =effect-server= | Rust HTTP/1.1 & WebSocket server bindings, comptime route pattern compiler, RFC 9110 =Accept= negotiation, 9-stage HTTP pipeline, linear response handles, synthetic zero-port dispatch. |
-| [[file:effect_server_identity/][cl/effect_server_identity/]] | =effect-server-identity= | Hardened =identity_rs= bridge: sealed nominal grants (=SelfGrant=, =RecentSelfGrant=, =ProtectedRequestGrant=, =PermissionGrant=, =RoleGrant=, =ScopeGrant=, =ConcurrencyStamp=), live DB =effect_identity_role_claims= + TOCTOU =policy_revision= revalidation, unprivileged signup, RBAC role/user/claim admin APIs, D19 auth routes, Encrypt-then-MAC cookie sessions. |
-| [[file:effect_server_web/][cl/effect_server_web/]] | =effect-server-web= | CSP/CORS/HSTS headers, compile-time validated Vite manifests (=def-vite-manifest=), Rust =FileRange= static serving with ETag/304 & traversal guards, Prometheus =/metrics=, compile-time checked =PinnedCatalog= i18n (=def-i18n-catalog=). |
-| [[file:effect_cms/][cl/effect_cms/]] | =effect-cms= | 3-tier =@ui-sdk/web= CMS bridge (=html5ever=, =chrono-tz=, Tier-2 =SharedHtml=, Tier-3 ViewModels), reverse =CmsCapabilityCall= async =EventRing= dispatch, and =cms:mer-extension= includable module. |
-| [[file:mer/][cl/mer/]] | =mer= | Complete Pyramid-fidelity framework: 4-phase =Configurator= (=def-app=), =Introspector=, =include-module=, =add-directive=, Layer-1 pipeline + Layer-2 tweens (=INGRESS=/=EXCVIEW=/=MAIN=, =invoke-subrequest=), 8 built-in + custom view derivers, MultiViews, Exception Views, 6 lifecycle events, FIFO response & LIFO finished callbacks, pluggable renderers, resource-tree traversal (=def-resource-tree=, =@@viewname=, =X-Vhm-Root=), reverse URLs, Pyramid 2.0 =ISecurityPolicy= & =ACLHelper=, =mer-db= MVCC =tm-tween=/=retry-tween=, =mer-i18n=, =mer-cli=, =mer-testing=, and =mer/dsl=. |
-| [[file:tests/][cl/tests/]] | =mandrill-workspace/tests= | Core effect, subsystem, and MER runtime test suites, 24 automated negative compile-fail proofs ([[file:tests/negative/][cl/tests/negative/]]), and the workspace-wide Trivium automated gate ([[file:tests/trivium-gate.lisp][cl/tests/trivium-gate.lisp]]). |
+| Directory                  | ASDF System                | Primary Responsibilities                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
+|----------------------------+----------------------------+-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| [[file:mandrill_ffi/][cl/mandrill_ffi/]]           | =mandrill-ffi=             | Foreign library loader, C-ABI struct layout verification (=abi-check.lisp=), =save-lisp-and-die= close/reopen hooks, zero-JSON binary CFFI bindings.                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
+| [[file:effect/][cl/effect/]]                 | =effect=                   | Core =Effect :r :e :a=, =Exit= / =FailureReason=, =Scope=, =Fiber=, cooperative =FiberScheduler=, =Schedule= (=schedule-spec=), =Cache=, =HttpClient=, typed capability typeclasses (=HasRuntime=, =HasSql=, =HasIdentity=, =HasHtml=, =HasWeb=, =HasCms=, =HasI18n=, =HasOtel=, =HasClock=), =BudgetConfig= (=verified-budget=), Malli-style =def-schema=, =def-record=, =def-enum=, =def-fn=, =def-error=, and hygienic macro foundry (=defmacro/g!=, =defmacro!=).                                                                                                                                     |
+| [[file:effect_tokio/][cl/effect_tokio/]]           | =effect-tokio=             | Tokio clock, async sleep/timeout, and blocking threadpool file/I/O ops over =EventRing=.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
+| [[file:effect_rayon/][cl/effect_rayon/]]           | =effect-rayon=             | Rayon CPU-bound SHA-256, Zstd compression, batch execution, plus SBCL native =LispCpuPool=.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
+| [[file:effect_otel/][cl/effect_otel/]]            | =effect-otel=              | Structured tracing spans, W3C =traceparent= propagation, and async OpenTelemetry flushing.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
+| [[file:effect_html/][cl/effect_html/]]            | =effect-html=              | Typed HTML5 & =@ui-sdk/web= DSL (=def-html=, =def-layout=, =html-suspense=, =each=, =when-html=, =script-json=, =ui-sdk-csp-meta=), compile-time ARIA/URL/XSS guards, streaming =HtmlSink=, HTML5 DSD Suspense, and Datastar SSE patching.                                                                                                                                                                                                                                                                                                                                                                |
+| [[file:effect_sql/][cl/effect_sql/]]             | =effect-sql=               | Turso native MVCC SQL pool, scoped async transactions/savepoints (=TxConcurrent= / =BEGIN CONCURRENT= preserving =CommitOutcomeUnknown=), compile-time verified queries (=def-turso-query=), and reversible migrations (=def-migrations= with native =ALTER TABLE ... DROP COLUMN= and locked-tx recovery).                                                                                                                                                                                                                                                                                               |
+| [[file:effect_server/][cl/effect_server/]]          | =effect-server=            | Rust HTTP/1.1 & WebSocket server bindings, comptime route pattern compiler, RFC 9110 =Accept= negotiation, 9-stage HTTP pipeline, linear response handles, synthetic zero-port dispatch.                                                                                                                                                                                                                                                                                                                                                                                                                  |
+| [[file:effect_server_identity/][cl/effect_server_identity/]] | =effect-server-identity=   | Hardened =identity_rs= bridge: sealed nominal grants (=SelfGrant=, =RecentSelfGrant=, =ProtectedRequestGrant=, =PermissionGrant=, =RoleGrant=, =ScopeGrant=, =ConcurrencyStamp=), live DB =effect_identity_role_claims= + TOCTOU =policy_revision= revalidation, unprivileged signup, RBAC role/user/claim admin APIs, D19 auth routes, Encrypt-then-MAC cookie sessions.                                                                                                                                                                                                                                 |
+| [[file:effect_server_web/][cl/effect_server_web/]]      | =effect-server-web=        | CSP/CORS/HSTS headers, compile-time validated Vite manifests (=def-vite-manifest=), Rust =FileRange= static serving with ETag/304 & traversal guards, Prometheus =/metrics=, compile-time checked =PinnedCatalog= i18n (=def-i18n-catalog=).                                                                                                                                                                                                                                                                                                                                                              |
+| [[file:effect_cms/][cl/effect_cms/]]             | ~effect-cms~               | 3-tier ~@ui-sdk/web~ CMS bridge (~contentmgmt2~ per-field ~:form~ / ~:widget~ schemas, custom ~:typed-value~ field editors, ~html5ever~, ~chrono-tz~, Tier-2 ~SharedHtml~, Tier-3 ViewModels), reverse ~CmsCapabilityCall~ async ~EventRing~ dispatch, and ~cms:mer-extension~ includable module.                                                                                                                                                                                                                                                                                                         |
+| [[file:mer/][cl/mer/]]                    | ~mer~                      | Complete Pyramid-fidelity framework: 4-phase ~Configurator~ (~def-app~), ~Introspector~, ~include-module~, ~add-directive~, Layer-1 pipeline + Layer-2 tweens (~INGRESS~, ~EXCVIEW~, ~MAIN~, ~invoke-subrequest~), 8 built-in + custom view derivers, MultiViews, Exception Views, 6 lifecycle events, FIFO response & LIFO finished callbacks, pluggable renderers, resource-tree traversal (~def-resource-tree~, ~@@viewname~, ~X-Vhm-Root~), reverse URLs, Pyramid 2.0 ~ISecurityPolicy~ & ~ACLHelper~, ~mer-db~ MVCC ~tm-tween~ & ~retry-tween~, ~mer-i18n~, ~mer-cli~, ~mer-testing~, and ~mer/dsl~. |
+| [[file:tests/][cl/tests/]]                  | =mandrill-workspace/tests= | Core effect, subsystem, and MER runtime test suites, 24 automated negative compile-fail proofs ([[file:tests/negative/][cl/tests/negative/]]), and the workspace-wide Trivium automated gate ([[file:tests/trivium-gate.lisp][cl/tests/trivium-gate.lisp]]).                                                                                                                                                                                                                                                                                                                                                                                                          |
 
-* Quick Reference: `def-app` Configurator Clauses
+* Quick Reference: ~def-app~ Configurator Clauses
 
-=def-app= runs a 4-phase Pyramid Configurator commit at macroexpansion time (action registration -> conflict resolution & route/renderer validation -> topological tween & view-deriver sorting -> immutable =MerAppSpec= + =Introspector= emission).
+~def-app~ runs a 4-phase Pyramid Configurator commit at macroexpansion time (action registration -> conflict resolution & route/renderer validation -> topological tween & view-deriver sorting -> immutable ~MerAppSpec~ + ~Introspector~ emission).
 
-| Clause | Purpose & Canonical Form |
-|---|---|
-| =:budget= | Required. Verified regional memory plan, e.g. =(:budget :memory (bytes 64 mb) :process-bytes (bytes 16 mb) :workers 2 :max-concurrency 64 :panic-message-bytes (bytes 256 b) :server-pct 40 :html-pct 20 :sql-pct 20 :identity-pct 20)=. |
-| =:settings= | Key-value application settings plist, e.g. =(:settings :sql-tx-mode :concurrent :app-name "my_app")=. |
-| =:db= | Turso MVCC transaction config + auto-wired =mer-db:tm-tween= & =mer-db:retry-tween=: =(:db :tx :concurrent :retries 3 :read-only-safe True)=. |
-| =:vite= | Attach a =def-vite-manifest= symbol for hashed static URLs & CacheBuster: =(:vite *app-vite*)=. |
-| =:web= | Web security & compression flags, CSP plist, CORS, body limit, default locale: =(:web :flags (:csp-nonce :cors :etag :compression) :max-body (bytes 1 mb) :default-locale :en-US :csp (:default-src (:self) :script-src (:self :nonce)))=. |
-| =:i18n= | Pinned locale catalog, route param validation/pregenerator, and negotiator sources: =(:i18n :catalog *app-i18n* :route-param :lang :negotiator (:locales (:en-US :fr) :sources ((:match-param :lang) (:header :accept-language))))=. |
-| =:static= | One or more Rust =FileRange= static mounts (default Vite static mount or explicit =:prefix= / =:dir= / =:system= / =:max-age= / =:immutable= / =:serve=). |
-| =:probes= | Built-in JSON availability probes (=/live=, =/livez=, =/ready=, =/readyz=, =/health=, =/healthz=): =(:probes :service "my-svc" :signal "db" :readiness-check db-ready?)=. |
-| =:metrics= | Built-in Prometheus scrape endpoint: =(:metrics :path "/metrics")=. |
-| =:security= | Wires =ISecurityPolicy=, Encrypt-then-MAC sessions, and CSRF options: =(:security :policy :from-budget :session :from-budget :csrf (:require True :check-origin True))=. |
-| =:pipeline= | Layer-1 Rust HTTP stages: =(:pipeline (:before :security-headers :pinned-localization) (:preconditions :etag-preconditions) (:after :compression) (:on-exit :metrics))=. |
-| =:tweens= | Layer-2 Pyramid tweens with =:over= / =:under= relative ordering around =:ingress=, =:excview=, =:main=, or named tweens. |
-| =:view-derivers= | Custom view derivers sorted topologically against the 8 built-in Pyramid derivers (=predicated=, =secured=, =csrf=, =wrapper=, =http-cache=, =rendered=, =decorated=, =user-view=). |
-| =:renderers= | Custom =def-renderer= bindings, e.g. =(:renderers (:markdown markdown-renderer))=. |
-| =:subscribers= | Pyramid lifecycle hooks (=:application-created=, =:new-request=, =:before-traversal=, =:context-found=, =:before-render=, =:new-response=) with optional =:predicates=. |
-| =:request-methods= | Reified Pyramid request methods (=def-request-method= symbols or =(:name fn :reify True)=). |
-| =:traverser= / =:root-context= | Custom =ITraverser= function and root context factory for traversal routes (=/wiki/*traverse=). |
-| =:exceptions= | MultiView =EXCVIEW= table keyed by =:not-found=, =:forbidden=, =:unauthorized=, =:bad-request=, =:conflict=, =:general= (single kind or list of kinds), supporting =:paths= (trailing =/= prefix, =*= glob, or exact), =:accept=, =:renderer=, and =:predicates=. |
-| =:permissions= | Declared permission catalog (e.g. =(:permissions :orders.read :orders.place)=). |
-| =:includes= | Includable config modules with optional =:prefix=, e.g. =(:includes (:module cms:mer-extension :prefix "/admin/cms"))=. |
-| =:websocket= | WebSocket route with upgrade headers & callbacks: =(:websocket :ws-orders "/ws/orders" :headers (:x-ws "orders") :on-message ws-handler)=. |
-| =:route= | Single-view or MultiView route declaration. Supports =:get=/=:post=/..., =:flags (:traversal)=, =:public True=, =:permission :perm=, =:csrf True/False=, =:renderer :html/:json/:markdown=, =:accept=, =:context=, =:name= (for =@@viewname=), and =:http-cache=. |
+| Clause                         | Purpose & Canonical Form                                                                                                                                                                                                                                                 |
+|--------------------------------+--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| =:budget=                      | Required. Verified regional memory plan, e.g. =(:budget :memory (bytes 64 mb) :process-bytes (bytes 16 mb) :workers 2 :max-concurrency 64 :panic-message-bytes (bytes 256 b) :server-pct 40 :html-pct 20 :sql-pct 20 :identity-pct 20)=.                                 |
+| =:settings=                    | Key-value application settings plist, e.g. =(:settings :sql-tx-mode :concurrent :app-name "my_app")=.                                                                                                                                                                    |
+| =:db=                          | Turso MVCC transaction config + auto-wired =mer-db:tm-tween= & =mer-db:retry-tween=: =(:db :tx :concurrent :retries 3 :read-only-safe True)=.                                                                                                                            |
+| =:vite=                        | Attach a =def-vite-manifest= symbol for hashed static URLs & CacheBuster: =(:vite *app-vite*)=.                                                                                                                                                                          |
+| =:web=                         | Web security & compression flags, CSP plist, CORS, body limit, default locale: =(:web :flags (:csp-nonce :cors :etag :compression) :max-body (bytes 1 mb) :default-locale :en-US :csp (:default-src (:self) :script-src (:self :nonce)))=.                               |
+| =:i18n=                        | Pinned locale catalog, route param validation/pregenerator, and negotiator sources: =(:i18n :catalog *app-i18n* :route-param :lang :negotiator (:locales (:en-US :fr) :sources ((:match-param :lang) (:header :accept-language))))=.                                     |
+| =:static=                      | One or more Rust =FileRange= static mounts (default Vite static mount or explicit =:prefix= / =:dir= / =:system= / =:max-age= / =:immutable= / =:serve=).                                                                                                                |
+| =:probes=                      | Built-in JSON availability probes (=/live=, =/livez=, =/ready=, =/readyz=, =/health=, =/healthz=): =(:probes :service "my-svc" :signal "db" :readiness-check db-ready?)=.                                                                                                |
+| =:metrics=                     | Built-in Prometheus scrape endpoint: =(:metrics :path "/metrics")=.                                                                                                                                                                                                      |
+| =:security=                    | Wires =ISecurityPolicy=, Encrypt-then-MAC sessions, and CSRF options: =(:security :policy :from-budget :session :from-budget :csrf (:require True :check-origin True))=.                                                                                                 |
+| =:pipeline=                    | Layer-1 Rust HTTP stages: =(:pipeline (:before :security-headers :pinned-localization) (:preconditions :etag-preconditions) (:after :compression) (:on-exit :metrics))=.                                                                                                 |
+| =:tweens=                      | Layer-2 Pyramid tweens with =:over= / =:under= relative ordering around =:ingress=, =:excview=, =:main=, or named tweens.                                                                                                                                                |
+| =:view-derivers=               | Custom view derivers sorted topologically against the 8 built-in Pyramid derivers (=predicated=, =secured=, =csrf=, =wrapper=, =http-cache=, =rendered=, =decorated=, =user-view=).                                                                                      |
+| =:renderers=                   | Custom =def-renderer= bindings, e.g. =(:renderers (:markdown markdown-renderer))=.                                                                                                                                                                                       |
+| =:subscribers=                 | Pyramid lifecycle hooks (=:application-created=, =:new-request=, =:before-traversal=, =:context-found=, =:before-render=, =:new-response=) with optional =:predicates=.                                                                                                  |
+| =:request-methods=             | Reified Pyramid request methods (=def-request-method= symbols or =(:name fn :reify True)=).                                                                                                                                                                              |
+| =:traverser= / =:root-context= | Custom =ITraverser= function and root context factory for traversal routes (=/wiki/*traverse=).                                                                                                                                                                          |
+| =:exceptions=                  | MultiView =EXCVIEW= table keyed by =:not-found=, =:forbidden=, =:unauthorized=, =:bad-request=, =:conflict=, =:general= (single kind or list of kinds), supporting =:paths= (trailing =/= prefix, =*= glob, or exact), =:accept=, =:renderer=, and =:predicates=.        |
+| =:permissions=                 | Declared permission catalog (e.g. =(:permissions :orders.read :orders.place)=).                                                                                                                                                                                          |
+| =:includes=                    | Includable config modules with optional =:prefix=, e.g. =(:includes (:module cms:mer-extension :prefix "/admin/cms"))=.                                                                                                                                                  |
+| =:websocket=                   | WebSocket route with upgrade headers & callbacks: =(:websocket :ws-orders "/ws/orders" :headers (:x-ws "orders") :on-message ws-handler)=.                                                                                                                               |
+| ~:route~                       | Single-view or MultiView route declaration. Supports ~:get~, ~:post~, etc., ~:flags (:traversal)~, ~:public True~, ~:permission :perm~, ~:csrf True/False~, ~:renderer :html / :json / :markdown~, ~:accept~, ~:context~, ~:name~ (for ~@@viewname~), and ~:http-cache~. |
 
-* Quick Reference: `#:mer/dsl` Business Vocabulary
+* Quick Reference: ~#:mer/dsl~ Business Vocabulary
 
 Packages declared with =(mer:def-app-package #:my-app)= inherit the univocal =#:mer/dsl= vocabulary (strictly <= 35 macros, 0 equivocations):
 
@@ -154,11 +154,11 @@ Packages declared with =(mer:def-app-package #:my-app)= inherit the univocal =#:
 - *Reverse URLs & i18n*: =url-path=, =url-for=, =asset-url=, =t!=, =effective-locale=, =locale-links=, =locale-href=.
 - *Errors & Units*: =mer-lift=, =into-mer-error=, =require=, =bytes=, =seconds=, =cat=, =str-trim=, =str-empty?=, =non-empty?=, =opt-or=, =opt-some?=, =opt-none?=, =find-by=, =count=, =count-i64=.
 
-* Step-by-Step: Creating a New `cl/mer` Application
+* Step-by-Step: Creating a New ~cl/mer~ Application
 
-** 1. Create an ASDF System (`my-app.asd`)
+** 1. Create an ASDF System (~my-app.asd~)
 
-#+BEGIN_SRC lisp
+#+begin_src lisp
 (asdf:defsystem "my-app"
   :depends-on ("mer")
   :serial t
@@ -168,11 +168,11 @@ Packages declared with =(mer:def-app-package #:my-app)= inherit the univocal =#:
                (:file "views")
                (:file "handlers")
                (:file "routes")))
-#+END_SRC
+#+end_src
 
 ** 2. Declare the Package & Migrations
 
-#+BEGIN_SRC lisp
+#+begin_src lisp
 ;; package.lisp
 (mer:def-app-package #:my-app)
 
@@ -183,11 +183,11 @@ Packages declared with =(mer:def-app-package #:my-app)= inherit the univocal =#:
   (:v 1 :desc "create_notes"
    :up   "CREATE TABLE notes (id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT NOT NULL, body TEXT NOT NULL)"
    :down "DROP TABLE notes"))
-#+END_SRC
+#+end_src
 
 ** 3. Define Verified Turso Queries, Malli Input Schemas, & JSON Records
 
-#+BEGIN_SRC lisp
+#+begin_src lisp
 ;; domain.lisp
 (cl:in-package #:my-app)
 
@@ -209,11 +209,11 @@ Packages declared with =(mer:def-app-package #:my-app)= inherit the univocal =#:
   (def-turso-query insert-note
     :sql "INSERT INTO notes (title, body) VALUES (:title, :body)"
     :params ((:title :string) (:body :string))))
-#+END_SRC
+#+end_src
 
 ** 4. Define Typed HTML Views, Handlers, Routes, & Explicit CLI
 
-#+BEGIN_SRC lisp
+#+begin_src lisp
 ;; views.lisp
 (cl:in-package #:my-app)
 
@@ -264,11 +264,11 @@ Packages declared with =(mer:def-app-package #:my-app)= inherit the univocal =#:
   :app            *my-app*
   :migrations     *my-migrations*
   :default-db-url "notes.db")
-#+END_SRC
+#+end_src
 
 ** 5. Add Zero-Port Smoke Test & Standalone Binary Builder
 
-#+BEGIN_SRC lisp
+#+begin_src lisp
 ;; smoke-test.lisp
 (defpackage #:my-app-smoke (:use #:cl #:mer-testing) (:export #:run-smoke))
 (in-package #:my-app-smoke)
@@ -289,13 +289,13 @@ Packages declared with =(mer:def-app-package #:my-app)= inherit the univocal =#:
   :smoke-file (merge-pathnames #P"smoke-test.lisp" *dir*)
   :smoke-fn '(:my-app-smoke :run-smoke)
   :default-db "notes.db" :compress t)
-#+END_SRC
+#+end_src
 
 * Interactive REPL / SLIME / SLY Development
 
 From an interactive SBCL session rooted at the repository:
 
-#+BEGIN_SRC lisp
+#+begin_src lisp
 (load "cl/bootstrap.lisp")
 
 ;; Load MER + all core effect systems (development mode: fast compilation, rich type info)
@@ -308,9 +308,9 @@ From an interactive SBCL session rooted at the repository:
 (mer-testing:with-test-app (app mer-hello:*hello-app*)
   (let ((r (mer-testing:test-get! app "/hello/REPL")))
     (values (mer-testing:resp-status r) (mer-testing:resp-body r))))
-#+END_SRC
+#+end_src
 
-To compile with Coalton release optimizations (inlining & specialization) without polluting development FASLs, either pass =:release t= to =mer-bootstrap:load-app= or export =COALTON_ENV=release=. Release FASLs are isolated under =/tmp/mandrill-coalton-release-fasls=.
+To compile with Coalton release optimizations (inlining & specialization) without polluting development FASLs, either pass ~:release t~ to ~mer-bootstrap:load-app~ or export ~COALTON_ENV=release~. Release FASLs are isolated under ~/tmp/mandrill-coalton-release-fasls~.
 
 * Testing, Negative Proofs, & Quality Gate
 
@@ -318,7 +318,7 @@ Run all commands from the repository root.
 
 ** Core Runtime Test Suites (41 Test Groups)
 
-#+BEGIN_SRC sh
+#+begin_src sh
 sbcl --non-interactive \
   --load cl/bootstrap.lisp \
   --eval '(mer-bootstrap:load-app :mer)' \
@@ -328,30 +328,30 @@ sbcl --non-interactive \
   --eval '(subsystems-cl-tests:run-all-subsystems-tests)' \
   --load cl/tests/mer-tests.lisp \
   --eval '(mer-tests:run-all-mer-tests)'
-#+END_SRC
+#+end_src
 
-| Suite | File | Groups | Coverage |
-|---|---|---|---|
-| Core Effect | [[file:tests/effect-tests.lisp][cl/tests/effect-tests.lisp]] | 10 | =Effect= monad, fibers, cancellation, scopes, schedules, Malli schemas, verified budgets, Coalton capability enforcement. |
-| Subsystems | [[file:tests/subsystems-cl-tests.lisp][cl/tests/subsystems-cl-tests.lisp]] | 15 | =effect-tokio=, =effect-rayon=, =effect-otel=, =effect-server=, =effect-html=, =effect-sql= (Turso MVCC), =effect-server-identity=, =effect-server-web=, =effect-cms=, reverse =CmsCapabilityCall=, inline negative proofs. |
-| MER Framework | [[file:tests/mer-tests.lisp][cl/tests/mer-tests.lisp]] | 16 | 4-phase Configurator, pipeline/tweens, reverse URLs, traversal, 8 view derivers, MultiViews, Exception Views, 6 lifecycle events, renderers, security/ACL/CSRF/sessions, =mer-db= MVCC retry, =mer-i18n=, =mer-cli=, =mer/dsl=, live Pyramid hooks. |
+| Suite         | File                              | Groups | Coverage                                                                                                                                                                                                                                            |
+|---------------+-----------------------------------+--------+-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| Core Effect   | [[file:tests/effect-tests.lisp][cl/tests/effect-tests.lisp]]        |     10 | =Effect= monad, fibers, cancellation, scopes, schedules, Malli schemas, verified budgets, Coalton capability enforcement.                                                                                                                           |
+| Subsystems    | [[file:tests/subsystems-cl-tests.lisp][cl/tests/subsystems-cl-tests.lisp]] |     15 | =effect-tokio=, =effect-rayon=, =effect-otel=, =effect-server=, =effect-html=, =effect-sql= (Turso MVCC), =effect-server-identity=, =effect-server-web=, =effect-cms=, reverse =CmsCapabilityCall=, inline negative proofs.                         |
+| MER Framework | [[file:tests/mer-tests.lisp][cl/tests/mer-tests.lisp]]           |     16 | 4-phase Configurator, pipeline/tweens, reverse URLs, traversal, 8 view derivers, MultiViews, Exception Views, 6 lifecycle events, renderers, security/ACL/CSRF/sessions, =mer-db= MVCC retry, =mer-i18n=, =mer-cli=, =mer/dsl=, live Pyramid hooks. |
 
 ** Negative Compile-Fail Proof Suite (24 Subprocess Proofs)
 
 Each proof runs in a clean isolated =sbcl --non-interactive --no-userinit= subprocess and passes only when compilation fails with the exact expected compile-time diagnostic:
 
-#+BEGIN_SRC sh
+#+begin_src sh
 # Run all 24 negative compile-fail proofs
 sbcl --non-interactive --load cl/tests/negative/run-all.lisp
-#+END_SRC
+#+end_src
 
 To run a single proof interactively in the REPL:
 
-#+BEGIN_SRC lisp
+#+begin_src lisp
 (load "cl/tests/negative/run-all.lisp")
 (mandrill-negative-proofs:run-single-negative-proof
  (first mandrill-negative-proofs:*negative-proof-specs*))
-#+END_SRC
+#+end_src
 
 ** Strict Trivium + Clojure Data/FP + LOL Automated Gate
 
@@ -361,19 +361,19 @@ To run a single proof interactively in the REPL:
 - First-imposition boundaries: zero raw =(lisp ...)=, =mandrill-ffi:*=, =coalton:coalton-toplevel=, hardcoded HTML tags, or hand-concatenated JSON in consumer application code.
 - Zero magic numbers/silent clamps and zero raw URL construction.
 
-#+BEGIN_SRC sh
+#+begin_src sh
 # Check cl/ and examples_cl/ (must exit 0 with 0 violations)
 sbcl --non-interactive --load cl/tests/trivium-gate.lisp -- --all
 
 # Check an additional project directory too
 sbcl --non-interactive --load cl/tests/trivium-gate.lisp -- --all /path/to/my_project
-#+END_SRC
+#+end_src
 
 * Standalone Binary Compilation & CLI Operations
 
 =mer-cli:build-app-binary= dumps a standalone SBCL image (=save-lisp-and-die=) with automatic foreign library teardown before dumping and reopen on startup.
 
-#+BEGIN_SRC sh
+#+begin_src sh
 ./dist/bin/<app> --help
 ./dist/bin/<app> --smoke
 ./dist/bin/<app> migrate         --db-url /var/lib/app/app.db
@@ -381,7 +381,7 @@ sbcl --non-interactive --load cl/tests/trivium-gate.lisp -- --all /path/to/my_pr
 ./dist/bin/<app> migrate-recover --db-url /var/lib/app/app.db --step-applied true
 ./dist/bin/<app> seed            --db-url /var/lib/app/app.db --identity-signing-key "<32+ byte secret>"
 ./dist/bin/<app> serve           --bind 127.0.0.1:8080 --db-url /var/lib/app/app.db --identity-signing-key "<32+ byte secret>"
-#+END_SRC
+#+end_src
 
 Key operational guarantees:
 - =serve= *never* runs implicit migrations or seeds.
@@ -390,17 +390,18 @@ Key operational guarantees:
 
 * Troubleshooting
 
-| Symptom | Root Cause & Fix |
-|---|---|
-| =Unable to load foreign library LIBMANDRILL-RUNTIME= | Run =zig build runtime-prebuilt= (or Cargo release build into =dist/lib/=), or set =MANDRILL_RUNTIME_LIB= and =MANDRILL_COMPTIME_LIB=. |
-| =mer-cli:serve requires --identity-signing-key= (or =seed=) | App budgets =:identity=. Pass =--identity-signing-key "<32+ byte secret>"= or export =MER_IDENTITY_SIGNING_KEY=. |
-| =403 Forbidden= on =POST= / =PUT= / =DELETE= with valid CSRF token | App enables =:csrf (:require True :check-origin True)=. Ensure matching =Host= and =Origin= headers (e.g. =Host: 127.0.0.1:8083= and =Origin: http://127.0.0.1:8083=), and mint the CSRF token for the exact HTTP method + request path. |
-| Compile error in =def-turso-query= ("no such column/table") | =def-turso-query= validates SQL against the active =(with-migrations ...)= schema via Turso's Rust =describe()= at macroexpansion time. Verify column/table names in =migrations.lisp=. |
-| =Component "coalton" not found= | SBCL was invoked with =--no-userinit= without loading Quicklisp. Load =cl/bootstrap.lisp= first or omit =--no-userinit=. |
-| Strange macro behavior after editing =cl/effect/macro-foundry.lisp= | Clear stale cached FASLs (=rm -rf ~/.cache/common-lisp/sbcl-*/...=) or load with =(mer-bootstrap:load-app :mer :force t)=. |
-| =MandrillShutdownReport= leak failure on exit | A runtime handle (pool, response, span, or statement) was not closed inside its =Scope= / =unwind-protect=. Check the reported =leaked_bytes= and =unsettled_handles= counts. |
+| Symptom                                                             | Root Cause & Fix                                                                                                                                                                                                                         |
+|---------------------------------------------------------------------+------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| =Unable to load foreign library LIBMANDRILL-RUNTIME=                | Run =zig build runtime-prebuilt= (or Cargo release build into =dist/lib/=), or set =MANDRILL_RUNTIME_LIB= and =MANDRILL_COMPTIME_LIB=.                                                                                                   |
+| =mer-cli:serve requires --identity-signing-key= (or =seed=)         | App budgets =:identity=. Pass =--identity-signing-key "<32+ byte secret>"= or export =MER_IDENTITY_SIGNING_KEY=.                                                                                                                         |
+| =403 Forbidden= on =POST= / =PUT= / =DELETE= with valid CSRF token  | App enables =:csrf (:require True :check-origin True)=. Ensure matching =Host= and =Origin= headers (e.g. =Host: 127.0.0.1:8083= and =Origin: http://127.0.0.1:8083=), and mint the CSRF token for the exact HTTP method + request path. |
+| Compile error in =def-turso-query= ("no such column/table")         | =def-turso-query= validates SQL against the active =(with-migrations ...)= schema via Turso's Rust =describe()= at macroexpansion time. Verify column/table names in =migrations.lisp=.                                                  |
+| =Component "coalton" not found=                                     | SBCL was invoked with =--no-userinit= without loading Quicklisp. Load =cl/bootstrap.lisp= first or omit =--no-userinit=.                                                                                                                 |
+| Strange macro behavior after editing =cl/effect/macro-foundry.lisp= | Clear stale cached FASLs (=rm -rf ~/.cache/common-lisp/sbcl-*/...=) or load with =(mer-bootstrap:load-app :mer :force t)=.                                                                                                               |
+| =MandrillShutdownReport= leak failure on exit                       | A runtime handle (pool, response, span, or statement) was not closed inside its =Scope= / =unwind-protect=. Check the reported =leaked_bytes= and =unsettled_handles= counts.                                                            |
 
 * See Also
 
+- [[file:../examples_cl/TUTORIAL.org][examples_cl/TUTORIAL.org]] — Complete 14-chapter progressive hands-on tutorial covering every subsystem under =cl/= from Hello World to production.
 - [[file:../CL_COALTON_TRIVIUM.md][CL_COALTON_TRIVIUM.md]] — Governing Trivium + /Let Over Lambda/ + Clojure Data/FP engineering discipline.
 - [[file:../examples_cl/README.org][examples_cl/README.org]] — Complete walkthrough, live runbooks, and =curl= playbooks for all three reference MER applications.

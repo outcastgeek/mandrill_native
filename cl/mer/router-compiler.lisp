@@ -46,6 +46,21 @@
           (if chk (%opt-some (%resolve-coalton-view-fn chk)) (%opt-none)))))
       ((and (consp sym) (eq (first sym) :metrics-scrape))
        (coalton:call-coalton-function mer:make-metrics-scrape-handler))
+      ((and (consp sym) (eq (first sym) :cms-view))
+       (destructuring-bind (_tag vkind ext-desig store-desig) sym
+         (declare (ignore _tag))
+         (let* ((ext   (%resolve-cms-extension-value ext-desig))
+                (store (%resolve-cms-store-value store-desig)))
+           (ecase vkind
+             (:dashboard (coalton:call-coalton-function mer::make-cms-dashboard-handler ext store))
+             (:sitemap   (coalton:call-coalton-function mer::make-cms-sitemap-handler ext))
+             (:list      (coalton:call-coalton-function mer::make-cms-list-handler ext store))
+             (:new       (coalton:call-coalton-function mer::make-cms-new-form-handler ext))
+             (:create    (coalton:call-coalton-function mer::make-cms-create-handler ext store))
+             (:detail    (coalton:call-coalton-function mer::make-cms-detail-handler ext store))
+             (:edit      (coalton:call-coalton-function mer::make-cms-edit-form-handler ext store))
+             (:update    (coalton:call-coalton-function mer::make-cms-update-handler ext store))
+             (:delete    (coalton:call-coalton-function mer::make-cms-delete-handler ext store))))))
       ((and (symbolp sym) (boundp sym))  (symbol-value sym))
       ((and (symbolp sym) (fboundp sym)) (symbol-function sym))
       ((functionp sym)                   sym)
@@ -659,6 +674,48 @@
                 (unless (= pst effect-internal:+mandrill-status-ok+)
                   (error "bootstrap-app-web-runtime! (~S): web-i18n-publish failed (status=~D)"
                          (mer-app-spec-name app-spec) pst)))))))))
+
+(defun %resolve-cms-extension-value (designator)
+  "Resolve a `CmsExtensionSpec` from a Coalton variable, 0-arg thunk, or `(Result CmsError CmsExtensionSpec)`."
+  (let ((raw (%resolve-optional-coalton-value designator)))
+    (unless raw
+      (error "mer CMS mount: cannot resolve :extension ~S" designator))
+    (if (typep raw 'effect-cms:CmsExtensionSpec)
+        raw
+        (%unwrap-coalton-result raw (format nil "mer CMS mount: :extension ~S" designator)))))
+
+(defun %resolve-cms-store-value (designator)
+  "Resolve a `CmsStoreHandlers` from a Coalton variable or 0-arg thunk."
+  (let ((raw (%resolve-optional-coalton-value designator)))
+    (unless raw
+      (error "mer CMS mount: cannot resolve :store ~S" designator))
+    raw))
+
+(defun bootstrap-app-cms-runtime! (rt-handle cancel-tok app-spec)
+  "Automatically register all declared `(:includes (:module cms:mer-extension ... :extension ...))`
+   resources (base specs, `:form` widgets, full `contentmgmt2` models/relations, and optional
+   `:translations`) into Rust `CmsSubsystemState` during app startup."
+  (let ((exts (mer-app-spec-cms-extensions app-spec)))
+    (when exts
+      (let ((boot-env (coalton:call-coalton-function
+                       mer::%make-mer-env rt-handle (%opt-none) cancel-tok "en-US")))
+        (dolist (entry exts)
+          (let ((ext-desig (getf entry :extension))
+                (trans-desig (getf entry :translations)))
+            (when ext-desig
+              (let* ((ext (%resolve-cms-extension-value ext-desig))
+                     (eff (coalton:call-coalton-function mer::%bootstrap-cms-ext-sync rt-handle ext))
+                     (ex  (coalton:call-coalton-function effect:run-effect-sync eff boot-env)))
+                (multiple-value-bind (tag payload) (effect-internal:inspect-exit ex)
+                  (unless (eq tag :succeeded)
+                    (error "bootstrap-app-cms-runtime! (~S): CMS resource registration failed (~A): ~S"
+                           (mer-app-spec-name app-spec) tag payload)))))
+            (when trans-desig
+              (let ((rt-raw (coalton:call-coalton-function effect:runtime-handle-raw rt-handle))
+                    (tmap (%resolve-optional-coalton-value trans-desig)))
+                (when (listp tmap)
+                  (dolist (loc-entry tmap)
+                    (mandrill-ffi:cms-set-translations rt-raw (car loc-entry) (cdr loc-entry))))))))))))
 
 (defun %resolve-app-default-context (app-spec)
   "Resolve `def-app`'s optional `(:root-context ...)` thunk/value, defaulting to Coalton `Unit`."

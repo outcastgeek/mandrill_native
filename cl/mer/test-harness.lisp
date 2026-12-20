@@ -80,6 +80,7 @@
          (progn
            (%register-app-routes-and-pipeline! rt-raw app-spec route-id->name)
            (bootstrap-app-web-runtime! rt-raw app-spec)
+           (bootstrap-app-cms-runtime! rt-handle cancel-tok app-spec)
            (setf sched (effect-internal:make-scheduler rt-raw workers batch-size poll-timeout-ms))
            (effect-internal:scheduler-start sched)
            (let* ((live-router (or router

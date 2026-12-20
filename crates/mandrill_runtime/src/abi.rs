@@ -757,6 +757,56 @@ pub struct MandrillCmsResourceSpec {
     pub flags: u32,
 }
 
+/// Declarative per-field form widget specification for a CMS resource (`effect_cms::definitions`).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct MandrillCmsFormFieldSpec {
+    /// Section key (e.g., `"identity"`, `"content"`, `"metadata"`).
+    pub section_key: BorrowedSlice<u8>,
+    /// Section display title (optional).
+    pub section_title: BorrowedSlice<u8>,
+    /// Section description (optional).
+    pub section_description: BorrowedSlice<u8>,
+    /// Stable field key (`ResourceFieldKey`, e.g., `"title"`, `"body"`, `"status"`).
+    pub key: BorrowedSlice<u8>,
+    /// Chosen form widget kind (`ResourceFieldKind`: `"text"`, `"textarea"`, `"select"`,
+    /// `"tags"`, `"datetime"`, `"date"`, `"time"`, `"password"`, `"checkbox"`, `"number"`,
+    /// `"duration"`, `"url"`, `"hidden"`, `"collection"`, `"localized"`, `"media"`, `"typed_value"`).
+    pub field_kind: BorrowedSlice<u8>,
+    /// Submitted form field name (defaults to `key` when blank, per `resource_form_field_state_key`).
+    pub name: BorrowedSlice<u8>,
+    /// HTML element `id` (defaults to `field-<name>` when blank).
+    pub input_id: BorrowedSlice<u8>,
+    /// Human-readable field label.
+    pub label: BorrowedSlice<u8>,
+    /// Input placeholder text.
+    pub placeholder: BorrowedSlice<u8>,
+    /// Help text shown below the control.
+    pub help_text: BorrowedSlice<u8>,
+    /// Field description text.
+    pub description: BorrowedSlice<u8>,
+    /// Secondary submitted field name (e.g., `"time_zone"` for `"datetime"`).
+    pub secondary_name: BorrowedSlice<u8>,
+    /// Secondary HTML element `id`.
+    pub secondary_id: BorrowedSlice<u8>,
+    /// Default / initial field value.
+    pub default_value: BorrowedSlice<u8>,
+    /// Default / initial secondary value (e.g., IANA timezone for `"datetime"`).
+    pub secondary_value: BorrowedSlice<u8>,
+    /// Optional `(value, label)` pairs for `"select"` fields.
+    pub options_ptr: *const MandrillHeaderPair,
+    /// Number of entries at `options_ptr`.
+    pub options_len: usize,
+    /// Explicit row count for `"textarea"` / `"collection"` fields (must be > 0 for those kinds).
+    pub rows: i64,
+    /// Non-zero when the field is required.
+    pub required: u32,
+    /// Explicit alignment padding (must be 0).
+    pub reserved: u32,
+    /// Optional `HtmlSink` ID frozen as a `SharedHtml` editor for `"typed_value"` fields (`0` if unused).
+    pub editor_sink_id: u64,
+}
+
 /// Zero-JSON OpenTelemetry / tracing span specification.
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -808,5 +858,7 @@ const _: () = {
     assert!(size_of::<MandrillIdentityAuthCtx>() == 64);
     assert!(size_of::<MandrillWebSecurityConfig>() == 80);
     assert!(size_of::<MandrillCmsResourceSpec>() == 72);
+    assert!(size_of::<MandrillCmsFormFieldSpec>() == 280);
+    assert!(align_of::<MandrillCmsFormFieldSpec>() == 8);
     assert!(size_of::<MandrillOtelSpanSpec>() == 40);
 };

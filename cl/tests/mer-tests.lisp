@@ -46,6 +46,7 @@
    (#:sql   #:effect-sql)
    (#:id    #:effect-server-identity)
    (#:web   #:effect-server-web)
+   (#:cms   #:effect-cms)
    (#:mer   #:mer)
    (#:dsl   #:mer/dsl)
    (#:mdb   #:mer-db)
@@ -99,7 +100,10 @@
    #:pyr-api-404
    #:pyr-html-404
    #:pyr-api-403
-   #:pyr-html-403))
+   #:pyr-html-403
+   #:live-cms-ext
+   #:live-cms-store
+   #:grant-cms-perms-to-user))
 
 (in-package #:mer-tests-ct)
 
@@ -1235,6 +1239,58 @@
     (and (mtest:proof-passed? outcome)
          (not (== (mtest:proof-exit-code outcome) 0)))))
 
+;; Live MER CMS Extension Fixtures (Group 17 — Defect #3 end-to-end proof) ----
+
+(eff:def-fn live-cms-ext (-> (Result cms:CmsError cms:CmsExtensionSpec))
+  (do
+    (art <- (cms:cms-resource
+             :kind :articles :singular "Article" :plural "Articles"
+             :permission-prefix :cms/articles :page-size 10
+             :flags (:localized :public-seo)
+             :sitemap (:enabled True :route-name "/sitemap-articles.xml")
+             :form ((:section :main :title "Article"
+                      (:field :title  :widget :text   :label "Title" :required True)
+                      (:field :status :widget :select :label "Status" :default "draft"
+                              :options (("draft" "Draft") ("published" "Published")))))))
+    (cms:mer-extension "/admin/cms" (singleton art))))
+
+(eff:def-fn live-cms-store (-> (cms:CmsStoreHandlers mer:MerEnv))
+  (cms:store-handlers
+   :list
+   (fn (q)
+     (eff:eff-succeed
+      (cms:list-result
+       :items (singleton (cms:list-row :id "art-1" :title "Live Mounted Article"
+                                       :slug "live-mounted-article" :status :published))
+       :query q)))
+   :detail
+   (fn (q)
+     (eff:eff-succeed
+      (cms:detail-result
+       :id (cms:cms-detail-query-record-id q)
+       :title "Live Mounted Article"
+       :slug "live-mounted-article"
+       :status :published
+       :fields (cms:detail-fields (:summary "Summary" "Live mounted detail body")))))
+   :command
+   (fn (cmd)
+     (let ((body (cms:command-payload-or cmd "")))
+       (if (eff:str-contains? body "invalid=1")
+           (eff:eff-fail (cms:CmsInvalidArg "Title is required"))
+           (eff:eff-succeed
+            (cms:command-result :record-id (eff:opt-or "art-2" (cms:cms-command-record-id cmd))
+                                :redirect-path "/admin/cms/articles")))))))
+
+(eff:def-fn grant-cms-perms-to-user ((uid :string) -> (eff:Effect mer:MerEnv id:IdentityError Unit))
+  (let ((user-id (id:IdentityUserId uid)))
+    (do
+      (_ <- (id:identity-grant-role-claim user-id "cms-editor" "cms:dashboard:view"))
+      (_ <- (id:identity-grant-role-claim user-id "cms-editor" "cms:articles:view"))
+      (_ <- (id:identity-grant-role-claim user-id "cms-editor" "cms:articles:create"))
+      (_ <- (id:identity-grant-role-claim user-id "cms-editor" "cms:articles:edit"))
+      (_ <- (id:identity-grant-role-claim user-id "cms-editor" "cms:articles:delete"))
+      (eff:eff-unit))))
+
 ;;; ---------------------------------------------------------------------------
 ;;; Common Lisp Test Runner, Configurator 4-Phase Commit Tests, CLI Tests, &
 ;;; Compile-Time Negative Proof Suite (#10-#16, #19, #22, #23)
@@ -1714,6 +1770,103 @@ subprocess compile check and verifies non-zero exit + expected diagnostic substr
                                :status 200 :body "/fr-CA/shop")))
   t)
 
+(defun test-live-cms-mer-extension (verified-budget db-url)
+  "End-to-end HTTP CRUD, RBAC, CSRF, Datastar SSE, 422 rehydration, and Sitemap XML proof
+   for `(:includes (:module cms:mer-extension :prefix \"/admin/cms\" :extension ... :store ...))`."
+  (eval `(mer:def-app *mer-live-cms-app*
+           (:budget ',verified-budget)
+           (:security :policy :identity-policy)
+           (:includes
+             (:module effect-cms:mer-extension
+              :prefix "/admin/cms"
+              :extension mer-tests-ct:live-cms-ext
+              :store mer-tests-ct:live-cms-store))))
+  (let ((app (mer:lookup-app '*mer-live-cms-app*)))
+    (mer-testing:with-test-db (client _pool app
+                                      :db-path db-url
+                                      :migrations mer-tests-ct:*mer-test-migrations*
+                                      :identity-signing-key "abcdef0123456789abcdef0123456789")
+      ;; 1. Public sitemap works without authentication
+      (let ((sm (mer-testing:test-get! client "/admin/cms/sitemap.xml"
+                                       :headers '(:host "roastlog.test"))))
+        (mer-testing:expect-http sm :status 200)
+        (assert (search "<sitemapindex" (mer-testing:resp-body sm)))
+        (assert (search "roastlog.test/sitemap-articles.xml" (mer-testing:resp-body sm))))
+      ;; 2. Unauthenticated access to CMS admin routes fails closed (401/403)
+      (assert (member (mer-testing:resp-status (mer-testing:test-get! client "/admin/cms")) '(401 403)))
+      (assert (= (mer-testing:resp-status (mer-testing:test-get! client "/admin/cms/articles")) 401))
+      ;; 3. Authenticated user WITHOUT CMS permissions is denied (403)
+      (let* ((cookie (mer-testing:test-login! client "cms-editor@mer.test" "Str0ng!Pass#2026" :signup t))
+             (auth-ctx (mer-testing:test-call client #'effect-server-identity:identity-authenticate-cookie cookie))
+             (uid (coalton:call-coalton-function effect-server-identity:auth-ctx-user-id auth-ctx)))
+        (assert (= (mer-testing:resp-status
+                    (mer-testing:test-get! client "/admin/cms/articles" :headers (list :cookie cookie)))
+                   403))
+        ;; 4. Grant synced CMS permissions -> live DB TOCTOU immediately allows full CRUD
+        (mer-testing:test-call client #'mer-tests-ct:grant-cms-perms-to-user uid)
+        ;; Dashboard
+        (let ((dash (mer-testing:test-get! client "/admin/cms" :headers (list :cookie cookie))))
+          (mer-testing:expect-http dash :status 200)
+          (assert (search "CMS Dashboard" (mer-testing:resp-body dash)))
+          (assert (search "Articles" (mer-testing:resp-body dash))))
+        ;; Populated List + Datastar SSE search mode
+        (let ((lst (mer-testing:test-get! client "/admin/cms/articles" :headers (list :cookie cookie)))
+              (sse (mer-testing:test-get! client "/admin/cms/articles" :query "patch=replace"
+                                          :headers (list :cookie cookie))))
+          (mer-testing:expect-http lst :status 200)
+          (assert (search "Live Mounted Article" (mer-testing:resp-body lst)))
+          (mer-testing:expect-http sse :status 200)
+          (assert (search "datastar-patch-elements" (mer-testing:resp-body sse))))
+        ;; New Form renders schema widgets + live CSRF
+        (let ((nf (mer-testing:test-get! client "/admin/cms/articles/new" :headers (list :cookie cookie))))
+          (mer-testing:expect-http nf :status 200)
+          (assert (search "<ui-input" (mer-testing:resp-body nf)))
+          (assert (search "<ui-select" (mer-testing:resp-body nf))))
+        ;; POST create without CSRF fails 403; with valid method+URI CSRF returns 422 on invalid and 303 on valid!
+        (assert (= (mer-testing:resp-status
+                    (mer-testing:test-post! client "/admin/cms/articles"
+                                            :headers (list :cookie cookie :host "localhost" :origin "http://localhost")
+                                            :body "title=Bad"))
+                   403))
+        (let* ((csrf-create (mer-testing:test-csrf! client cookie "POST" "/admin/cms/articles"))
+               (r-422 (mer-testing:test-post!
+                       client "/admin/cms/articles"
+                       :headers (list :cookie cookie :host "localhost" :origin "http://localhost"
+                                      :x-csrf-token csrf-create
+                                      :content-type "application/x-www-form-urlencoded")
+                       :body "invalid=1&title=Draft"))
+               (r-303 (mer-testing:test-post!
+                       client "/admin/cms/articles"
+                       :headers (list :cookie cookie :host "localhost" :origin "http://localhost"
+                                      :x-csrf-token csrf-create
+                                      :content-type "application/x-www-form-urlencoded")
+                       :body "title=Published")))
+          (mer-testing:expect-http r-422 :status 422)
+          (assert (search "Title is required" (mer-testing:resp-body r-422)))
+          (mer-testing:expect-http r-303 :status 303))
+        ;; Detail, Edit Form, Update, & Delete
+        (let* ((det (mer-testing:test-get! client "/admin/cms/articles/art-1" :headers (list :cookie cookie)))
+               (edt (mer-testing:test-get! client "/admin/cms/articles/art-1/edit" :headers (list :cookie cookie)))
+               (csrf-upd (mer-testing:test-csrf! client cookie "POST" "/admin/cms/articles/art-1"))
+               (upd (mer-testing:test-post!
+                     client "/admin/cms/articles/art-1"
+                     :headers (list :cookie cookie :host "localhost" :origin "http://localhost"
+                                    :x-csrf-token csrf-upd
+                                    :content-type "application/x-www-form-urlencoded")
+                     :body "title=Updated"))
+               (csrf-del (mer-testing:test-csrf! client cookie "POST" "/admin/cms/articles/art-1/delete"))
+               (del (mer-testing:test-post!
+                     client "/admin/cms/articles/art-1/delete"
+                     :headers (list :cookie cookie :host "localhost" :origin "http://localhost"
+                                    :x-csrf-token csrf-del))))
+          (mer-testing:expect-http det :status 200)
+          (assert (search "Live Mounted Article" (mer-testing:resp-body det)))
+          (mer-testing:expect-http edt :status 200)
+          (assert (search "Live Mounted Article" (mer-testing:resp-body edt)))
+          (mer-testing:expect-http upd :status 303)
+          (mer-testing:expect-http del :status 303)))))
+  t)
+
 (defun run-all-mer-tests ()
   "Execute the complete Phase 5 `cl/mer` unit, live integration, CLI, DSL, and compile-time
 negative-proof test suite."
@@ -1725,7 +1878,8 @@ negative-proof test suite."
       (mer-testing:with-temp-db-path (tm-db-file :prefix "mer-tm")
         (mer-testing:with-temp-db-path (cli-db-file :prefix "mer-cli")
           (mer-testing:with-temp-db-path (dsl-db-file :prefix "mer-dsl")
-            (multiple-value-bind (manifest-path asset-path) (%setup-vite-fixture verified-budget vite-dir)
+            (mer-testing:with-temp-db-path (cms-db-file :prefix "mer-cms")
+              (multiple-value-bind (manifest-path asset-path) (%setup-vite-fixture verified-budget vite-dir)
               (unwind-protect
                    (progn
                      (%assert-test "1. Configurator 4-phase commit, Introspector, add-directive, include-module + :prefix, checked-route-url"
@@ -1765,8 +1919,10 @@ negative-proof test suite."
                      (%assert-test "15. Automated SBCL subprocess negative compile-fail proof runner (mer-testing:run-negative-proof)"
                                    (test-subprocess-negative-proof-runner))
                      (%assert-test "16. Live Pyramid hooks (per-route :factory, :pregenerator, :route-predicates, subscriber :predicates, :request-methods :reify True, MultiView :exceptions)"
-                                   (test-live-pyramid-hooks verified-budget)))
+                                   (test-live-pyramid-hooks verified-budget))
+                     (%assert-test "17. Live cms:mer-extension HTTP CRUD, RBAC, CSRF, Datastar SSE, 422 rehydration, & Sitemap XML + 0-leak teardown"
+                                   (test-live-cms-mer-extension verified-budget cms-db-file)))
                 (%delete-file-if-exists manifest-path)
-                (%delete-file-if-exists asset-path))))))))
-  (format t "=== Phase 5 `cl/mer` Test Suite: ALL 16 GROUPS PASSED ===~%")
+                (%delete-file-if-exists asset-path)))))))))
+  (format t "=== Phase 5 `cl/mer` Test Suite: ALL 17 GROUPS PASSED ===~%")
   t)

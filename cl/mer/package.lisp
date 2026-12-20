@@ -76,6 +76,7 @@
    #:mer-app-spec-websockets
    #:mer-app-spec-introspector
    #:bootstrap-app-web-runtime!
+   #:bootstrap-app-cms-runtime!
    #:%register-app-routes-and-pipeline!
    #:%snapshot->mer-request
    #:%resolve-app-default-context

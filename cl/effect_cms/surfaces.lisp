@@ -156,7 +156,35 @@
                        locale manage-view edit-href list-href breadcrumbs
                        (cms-detail-result-fields detail) seo)))
 
-  ;; Tier 1 & Tier 2: canonical `@ui-sdk/web` render, async list, & overrides --
+  (define (%project-form-field f values errors)
+    (let* ((key    (cms-form-field-key f))
+           (fname  (if (eff:str-blank? (cms-form-field-name f)) key (cms-form-field-name f)))
+           (flabel (if (eff:str-blank? (cms-form-field-label f)) fname (cms-form-field-label f)))
+           (val    (eff:opt-or (cms-form-field-default-value f)
+                               (eff:params-get fname values)))
+           (err    (eff:params-get fname errors)))
+      (CmsFormFieldVM fname flabel (cms-form-field-widget f) val (cms-form-field-required? f) err)))
+
+  (define (%flatten-section-fields sections values errors)
+    (match sections
+      ((Nil) Nil)
+      ((Cons sec rest)
+       (append (map (fn (f) (%project-form-field f values errors))
+                    (cms-form-section-fields sec))
+               (%flatten-section-fields rest values errors)))))
+
+  (declare cms-build-form-page-vm
+           (CmsResourceSpec * String * String * String * String * String * String * eff:Params * eff:Params
+            -> CmsFormPageVM))
+  (define (cms-build-form-page-vm spec mode title locale action-href cancel-href csrf-token values errors)
+    "Project a `CmsResourceSpec`'s declared per-field form schema (`:form`) into a Tier-3 `CmsFormPageVM`."
+    (let* ((kind        (cms-resource-kind spec))
+           (breadcrumbs (make-list (CmsBreadcrumbVM (cms-resource-plural-label spec) cancel-href)
+                                   (CmsBreadcrumbVM title action-href)))
+           (fields      (%flatten-section-fields (cms-resource-form-sections spec) values errors)))
+      (CmsFormPageVM kind mode title locale action-href cancel-href "_csrf" csrf-token breadcrumbs fields)))
+
+  ;; Tier 1 & Tier 2: canonical + populated `@ui-sdk/web` render, async calls, & overrides
 
   (declare cms-render-canonical-page ((eff:HasCms :r) => String * CmsPageKind * String * String -> (eff:Effect :r CmsError String)))
   (define (cms-render-canonical-page kind page-kind title csrf-token)
@@ -167,18 +195,63 @@
         (fn (rt-raw) (lisp (-> (Result I32 String)) (rt-raw kind pk-u32 title csrf-token)
                        (rt:ffi-result (ffi:cms-render-canonical-page rt-raw kind pk-u32 title csrf-token :capacity 0)))))))
 
-  (declare cms-request-list-page ((eff:HasCms :r) => String * String -> (eff:Effect :r CmsError String)))
-  (define (cms-request-list-page kind locale)
+  (declare cms-render-list-page ((eff:HasCms :r) => String * eff:JsonValue -> (eff:Effect :r CmsError String)))
+  (define (cms-render-list-page kind payload)
+    "Render a populated Tier-1/Tier-2 list page (real items, pagination, filters, search, featured split, CSRF)."
     (do
-      (eff:require (not (eff:str-blank? kind)) (CmsInvalidArg "cms-request-list-page: kind must not be empty"))
+      (eff:require (not (eff:str-blank? kind)) (CmsInvalidArg "cms-render-list-page: kind must not be empty"))
+      (json-str <- (%cms-encode-json payload))
+      (%cms-ffi "cms-render-list-page"
+        (fn (rt-raw) (lisp (-> (Result I32 String)) (rt-raw kind json-str)
+                       (rt:ffi-result (ffi:cms-render-list-page-with-data rt-raw kind json-str :capacity 0)))))))
+
+  (declare cms-render-detail-page ((eff:HasCms :r) => String * eff:JsonValue -> (eff:Effect :r CmsError String)))
+  (define (cms-render-detail-page kind payload)
+    "Render a populated Tier-1/Tier-2 detail page (record sections, sanitized body HTML, actions, CSRF)."
+    (do
+      (eff:require (not (eff:str-blank? kind)) (CmsInvalidArg "cms-render-detail-page: kind must not be empty"))
+      (json-str <- (%cms-encode-json payload))
+      (%cms-ffi "cms-render-detail-page"
+        (fn (rt-raw) (lisp (-> (Result I32 String)) (rt-raw kind json-str)
+                       (rt:ffi-result (ffi:cms-render-detail-page-with-data rt-raw kind json-str :capacity 0)))))))
+
+  (declare cms-render-form-page ((eff:HasCms :r) => String * eff:JsonValue -> (eff:Effect :r CmsError String)))
+  (define (cms-render-form-page kind payload)
+    "Render a populated Tier-1/Tier-2 create/edit form page (values, validation issues, actions, localized tabs, media, relations)."
+    (do
+      (eff:require (not (eff:str-blank? kind)) (CmsInvalidArg "cms-render-form-page: kind must not be empty"))
+      (json-str <- (%cms-encode-json payload))
+      (%cms-ffi "cms-render-form-page"
+        (fn (rt-raw) (lisp (-> (Result I32 String)) (rt-raw kind json-str)
+                       (rt:ffi-result (ffi:cms-render-form-page-with-state rt-raw kind json-str :capacity 0)))))))
+
+  (declare cms-render-dashboard-page ((eff:HasCms :r) => String * eff:JsonValue -> (eff:Effect :r CmsError String)))
+  (define (cms-render-dashboard-page kind payload)
+    "Render a populated Tier-1/Tier-2 dashboard page (metrics, sections, quick actions, search)."
+    (do
+      (json-str <- (%cms-encode-json payload))
+      (%cms-ffi "cms-render-dashboard-page"
+        (fn (rt-raw) (lisp (-> (Result I32 String)) (rt-raw kind json-str)
+                       (rt:ffi-result (ffi:cms-render-dashboard-page-with-data rt-raw kind json-str :capacity 0)))))))
+
+  (declare cms-render-search-sse ((eff:HasCms :r) => String * String * String * String * Boolean -> (eff:Effect :r CmsError String)))
+  (define (cms-render-search-sse selector fragment-html url-signal next-url replace-mode?)
+    "Render a Datastar v1 SSE live search/pagination patch (`datastar-patch-elements` + optional signal)."
+    (do
+      (eff:require (not (eff:str-blank? selector)) (CmsInvalidArg "cms-render-search-sse: selector must not be empty"))
+      (%cms-ffi "cms-render-search-sse"
+        (fn (rt-raw) (lisp (-> (Result I32 String)) (rt-raw selector fragment-html url-signal next-url replace-mode?)
+                       (rt:ffi-result
+                        (ffi:cms-render-search-sse rt-raw selector fragment-html url-signal next-url
+                                                   :replace-mode replace-mode? :capacity 0)))))))
+
+  (define (%cms-await-reply ctx submit-fn)
+    (do
       (rt-raw <- (eff:asks-rt eff:cms-handle))
       (eff:eff-bracket
        (eff:eff-interruptible
         (eff:await-runtime-op
-         (fn (e op-id)
-           (let ((h-raw (eff:runtime-handle-raw (eff:cms-handle e))))
-             (lisp (-> I32) (h-raw op-id kind locale)
-               (ffi:cms-request-list-page h-raw op-id kind locale))))))
+         (fn (e op-id) (submit-fn (eff:runtime-handle-raw (eff:cms-handle e)) op-id))))
        (fn (ev _exit)
          (let ((rid (eff:async-event-resource-id ev)))
            (if (== rid 0)
@@ -188,20 +261,66 @@
          (do
            (let st = (eff:async-event-status ev))
            (eff:require (== st (lisp (-> I32) () ffi:+mandrill-status-ok+))
-                        (cms-error-from-status st (eff:runtime-last-error-detail rt-raw st "cms-request-list-page")))
+                        (cms-error-from-status st (eff:runtime-last-error-detail rt-raw st ctx)))
            (eff:require (== (eff:async-event-kind ev)
                             (lisp (-> U32) () ffi:+mandrill-event-cms-reply-complete+))
-                        (CmsProtocolError "cms-request-list-page: unexpected EventRing event kind"))
+                        (CmsProtocolError (eff:cat ctx ": unexpected EventRing event kind")))
            (eff:eff-succeed (eff:async-event-read-utf8 ev)))))))
 
-  (declare cms-set-page-override ((eff:HasCms :r) => String * U64 -> (eff:Effect :r CmsError Unit)))
-  (define (cms-set-page-override kind sink-id)
+  (declare cms-request-list-page
+           ((eff:HasCms :r) => String * String * String * String * Boolean -> (eff:Effect :r CmsError String)))
+  (define (cms-request-list-page kind locale base-path csrf-token manage-view?)
+    "Request a populated CMS list page asynchronously via reverse `QueryList` on `EventRing`."
+    (do
+      (eff:require (not (eff:str-blank? kind)) (CmsInvalidArg "cms-request-list-page: kind must not be empty"))
+      (%cms-await-reply "cms-request-list-page"
+        (fn (h-raw op-id)
+          (lisp (-> I32) (h-raw op-id kind locale base-path csrf-token manage-view?)
+            (ffi:cms-request-list-page h-raw op-id kind locale
+                                       :base-path base-path :csrf-token csrf-token :manage-view manage-view?))))))
+
+  (declare cms-request-detail-page
+           ((eff:HasCms :r) => String * String * String * String * String * Boolean -> (eff:Effect :r CmsError String)))
+  (define (cms-request-detail-page kind record-id locale base-path csrf-token manage-view?)
+    "Request a populated CMS detail page asynchronously via reverse `QueryDetail` on `EventRing`."
+    (do
+      (eff:require (not (eff:str-blank? kind)) (CmsInvalidArg "cms-request-detail-page: kind must not be empty"))
+      (eff:require (not (eff:str-blank? record-id)) (CmsInvalidArg "cms-request-detail-page: record-id must not be empty"))
+      (%cms-await-reply "cms-request-detail-page"
+        (fn (h-raw op-id)
+          (lisp (-> I32) (h-raw op-id kind record-id locale base-path csrf-token manage-view?)
+            (ffi:cms-request-detail-page h-raw op-id kind record-id locale
+                                         :base-path base-path :csrf-token csrf-token :manage-view manage-view?))))))
+
+  (declare cms-request-execute-command ((eff:HasCms :r) => String * eff:Octets -> (eff:Effect :r CmsError String)))
+  (define (cms-request-execute-command kind payload)
+    "Dispatch a reverse `ExecuteCommand` capability call on `EventRing` and return the settlement payload."
+    (do
+      (eff:require (not (eff:str-blank? kind)) (CmsInvalidArg "cms-request-execute-command: kind must not be empty"))
+      (%cms-await-reply "cms-request-execute-command"
+        (fn (h-raw op-id)
+          (lisp (-> I32) (h-raw op-id kind payload)
+            (ffi:cms-request-execute-command h-raw op-id kind payload))))))
+
+  (declare cms-request-media-resolve ((eff:HasCms :r) => String * eff:Octets -> (eff:Effect :r CmsError String)))
+  (define (cms-request-media-resolve kind payload)
+    "Dispatch a reverse `MediaStore` capability call on `EventRing` and return the resolved media JSON."
+    (do
+      (eff:require (not (eff:str-blank? kind)) (CmsInvalidArg "cms-request-media-resolve: kind must not be empty"))
+      (%cms-await-reply "cms-request-media-resolve"
+        (fn (h-raw op-id)
+          (lisp (-> I32) (h-raw op-id kind payload)
+            (ffi:cms-request-media-resolve h-raw op-id kind payload))))))
+
+  (declare cms-set-page-override ((eff:HasCms :r) => String * CmsPageKind * U64 -> (eff:Effect :r CmsError Unit)))
+  (define (cms-set-page-override kind page-kind sink-id)
     (do
       (eff:require (not (eff:str-blank? kind)) (CmsInvalidArg "cms-set-page-override: kind must not be empty"))
       (eff:require (> sink-id 0) (CmsInvalidArg "cms-set-page-override: sink-id must be >= 1"))
+      (let pk-u32 = (cms-page-kind->u32 page-kind))
       (%cms-ffi "cms-set-page-override"
-        (fn (rt-raw) (lisp (-> (Result I32 Unit)) (rt-raw kind sink-id)
-                       (rt:ffi-status (ffi:cms-set-page-override rt-raw kind sink-id)))))))
+        (fn (rt-raw) (lisp (-> (Result I32 Unit)) (rt-raw kind pk-u32 sink-id)
+                       (rt:ffi-status (ffi:cms-set-page-override rt-raw kind pk-u32 sink-id)))))))
 
   ;; 9 Rust `effect_cms` permissions, SEO, temporal, sitemap, & layout ops -----
 
@@ -485,11 +604,11 @@
           (Err (CmsInvalidConfig "cms-budget-queue-capacity: budget missing positive :event-ring-capacity")))))
 
   (declare cms-dispatch-store-capability
-           ((eff:HasRuntime :r) (CmsStoreCapability :r)
+           ((eff:HasCms :r) (CmsStoreCapability :r)
             => (String -> (Optional U32)) * CmsCapabilityCallEvent
             -> (eff:Effect :r CmsError eff:Octets)))
   (define (cms-dispatch-store-capability page-size-for-kind cap-ev)
-    "Standard `CmsStoreCapability` dispatcher encoding results via `eff:json-encode` (sized from verified `R`)."
+    "Standard `CmsStoreCapability` dispatcher encoding full `CmsListResult`/`CmsDetailResult` via Rust `JsonWriter`."
     (let ((kind        (cms-cap-call-resource-kind cap-ev))
           (raw-payload (cms-cap-call-payload cap-ev)))
       (match (cms-cap-call-kind cap-ev)
@@ -502,14 +621,14 @@
            (let locale = (eff:octets->non-empty-string-or raw-payload ""))
            (q <- (eff:eff-from-result (%make-cms-list-query kind locale 1 ps "")))
            (res <- (cms-query-list q))
-           (json-str <- (eff:eff-map-error %cms-map-json-error (eff:json-encode (cms-list-result-items res))))
+           (json-str <- (%cms-encode-json (to-json-value res)))
            (eff:eff-succeed (eff:octets-from-string json-str))))
         ((CmsCapQueryDetail)
          (do
            (let record-id = (eff:octets->non-empty-string-or raw-payload ""))
            (q <- (eff:eff-from-result (make-cms-detail-query kind record-id "")))
            (detail <- (cms-query-detail q))
-           (json-str <- (eff:eff-map-error %cms-map-json-error (eff:json-encode detail)))
+           (json-str <- (%cms-encode-json (to-json-value detail)))
            (eff:eff-succeed (eff:octets-from-string json-str))))
         ((CmsCapExecuteCommand)
          (do
@@ -519,12 +638,34 @@
         (_
          (eff:eff-fail (CmsInvalidArg "cms-dispatch-store-capability: unsupported capability kind"))))))
 
+  (declare cms-dispatch-media-capability
+           ((eff:HasCms :r) (CmsMediaCapability :r)
+            => CmsCapabilityCallEvent -> (eff:Effect :r CmsError eff:Octets)))
+  (define (cms-dispatch-media-capability cap-ev)
+    "Dispatch a `MediaStore` reverse capability call through `CmsMediaCapability`."
+    (let ((asset-id (eff:octets->non-empty-string-or (cms-cap-call-payload cap-ev) "")))
+      (do
+        (q <- (eff:eff-from-result (make-cms-media-query asset-id "")))
+        (asset <- (cms-media-resolve q))
+        (json-str <- (%cms-encode-json (to-json-value asset)))
+        (eff:eff-succeed (eff:octets-from-string json-str)))))
+
+  (declare cms-dispatch-cms-capability
+           ((eff:HasCms :r) (CmsStoreCapability :r) (CmsMediaCapability :r)
+            => (String -> (Optional U32)) * CmsCapabilityCallEvent
+            -> (eff:Effect :r CmsError eff:Octets)))
+  (define (cms-dispatch-cms-capability page-size-for-kind cap-ev)
+    "Unified dispatcher servicing BOTH `CmsStoreCapability` AND `CmsMediaCapability`."
+    (match (cms-cap-call-kind cap-ev)
+      ((CmsCapMediaStore) (cms-dispatch-media-capability cap-ev))
+      (_                  (cms-dispatch-store-capability page-size-for-kind cap-ev))))
+
   (declare %cms-set-html-override
            ((eff:HasHtml :r) (eff:HasCms :r)
-            => String * (html:HtmlSink -> (eff:Effect :r html:HtmlError Unit))
+            => String * CmsPageKind * (html:HtmlSink -> (eff:Effect :r html:HtmlError Unit))
             -> (eff:Effect :r CmsError Unit)))
-  (define (%cms-set-html-override kind component)
-    "Render `component` into a regional `HtmlSink` (sized from verified `R`) and freeze it as a Tier-2 override."
+  (define (%cms-set-html-override kind page-kind component)
+    "Render `component` into a regional `HtmlSink` (sized from verified `R`) and freeze it as a Tier-2 override for `(kind, page-kind)`."
     (eff:eff-map-error
      (fn (he) (CmsProtocolError (html:html-error-message he)))
      (html:with-html-sink
@@ -533,10 +674,43 @@
            (component sink)
            (eff:eff-map-error
             (fn (ce) (html:HtmlProtocolError (cms-error-message ce)))
-            (cms-set-page-override kind (html:html-sink-id sink)))))))))
+            (cms-set-page-override kind page-kind (html:html-sink-id sink))))))))
 
-(rt:defmacro! set-html-override (kind html-component-expr)
+  (declare cms-set-field-typed-editor ((eff:HasCms :r) => String * String * U64 -> (eff:Effect :r CmsError Unit)))
+  (define (cms-set-field-typed-editor kind field-key sink-id)
+    (do
+      (eff:require (not (eff:str-blank? kind)) (CmsInvalidArg "cms-set-field-typed-editor: kind must not be empty"))
+      (eff:require (not (eff:str-blank? field-key)) (CmsInvalidArg "cms-set-field-typed-editor: field-key must not be empty"))
+      (eff:require (> sink-id 0) (CmsInvalidArg "cms-set-field-typed-editor: sink-id must be >= 1"))
+      (%cms-ffi "cms-set-field-typed-editor"
+        (fn (rt-raw) (lisp (-> (Result I32 Unit)) (rt-raw kind field-key sink-id)
+                       (rt:ffi-status (ffi:cms-set-field-typed-editor rt-raw kind field-key sink-id)))))))
+
+  (declare %cms-set-field-editor
+           ((eff:HasHtml :r) (eff:HasCms :r)
+            => String * String * (html:HtmlSink -> (eff:Effect :r html:HtmlError Unit))
+            -> (eff:Effect :r CmsError Unit)))
+  (define (%cms-set-field-editor kind field-key component)
+    "Render a custom `:typed-value` editor `component` into a regional `HtmlSink` and bind it to `(kind, field-key)`."
+    (eff:eff-map-error
+     (fn (he) (CmsProtocolError (html:html-error-message he)))
+     (html:with-html-sink
+       (fn (sink)
+         (do
+           (component sink)
+           (eff:eff-map-error
+            (fn (ce) (html:HtmlProtocolError (cms-error-message ce)))
+            (cms-set-field-typed-editor kind field-key (html:html-sink-id sink)))))))))
+
+(rt:defmacro! set-html-override (kind page-kind html-component-expr)
   "Render a typed `def-html` / `html-frag` component into a regional `HtmlSink` (sized from verified `R`)
-   and freeze it as a Tier-2 `SharedHtml` CMS page override in one expression:
-     (cms:set-html-override :articles (tier2-articles-override-page ...))"
-  `(%cms-set-html-override ,(%cms-kw-str kind) ,html-component-expr))
+   and freeze it as a Tier-2 `SharedHtml` CMS override for `(kind, page-kind)` (`:list`, `:detail`, `:form`, `:dashboard`):
+     (cms:set-html-override :articles :list (tier2-articles-override-page ...))
+     (cms:set-html-override :articles :detail (tier2-article-detail-page ...))"
+  `(%cms-set-html-override ,(%cms-kw-str kind) ,(%cms-page-kind-expr page-kind) ,html-component-expr))
+
+(rt:defmacro! set-field-editor (kind field-key html-component-expr)
+  "Render a custom typed `def-html` / `html-frag` editor into a regional `HtmlSink` and bind it
+   onto a `:typed-value` form field declared in `cms:cms-resource`:
+     (cms:set-field-editor :articles :rich-body (my-rich-editor ...))"
+  `(%cms-set-field-editor ,(%cms-kw-str kind) ,(%cms-field-key-str field-key) ,html-component-expr))

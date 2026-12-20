@@ -239,4 +239,53 @@
     (cms-execute-command (CmsCommandInput -> (eff:Effect :r CmsError CmsCommandResult))))
 
   (define-class (CmsMediaCapability :r)
-    (cms-media-resolve (CmsMediaQuery -> (eff:Effect :r CmsError CmsMediaAsset)))))
+    (cms-media-resolve (CmsMediaQuery -> (eff:Effect :r CmsError CmsMediaAsset))))
+
+  ;; `ToJsonValue` instances for consumer DTOs ---------------------------------
+
+  (define-instance (ToJsonValue CmsListRow)
+    (define (to-json-value row)
+      (eff:JsonObject
+       (make-list
+        (Tuple "id"         (eff:JsonString (cms-list-row-id row)))
+        (Tuple "title"      (eff:JsonString (cms-list-row-title row)))
+        (Tuple "slug"       (eff:JsonString (cms-list-row-slug row)))
+        (Tuple "status"     (eff:JsonString (cms-list-row-status row)))
+        (Tuple "updated_at" (eff:JsonString (cms-list-row-updated-at row)))))))
+
+  (define-instance (ToJsonValue CmsListResult)
+    (define (to-json-value res)
+      (eff:JsonObject
+       (make-list
+        (Tuple "items"       (to-json-value (cms-list-result-items res)))
+        (Tuple "total_count" (to-json-value (cms-list-result-total-count res)))
+        (Tuple "page"        (to-json-value (cms-list-result-page res)))
+        (Tuple "page_size"   (to-json-value (cms-list-result-page-size res)))))))
+
+  (define-instance (ToJsonValue CmsDetailField)
+    (define (to-json-value f)
+      (eff:JsonObject
+       (make-list
+        (Tuple "key"   (eff:JsonString (cms-detail-field-key f)))
+        (Tuple "label" (eff:JsonString (cms-detail-field-label f)))
+        (Tuple "value" (eff:JsonString (cms-detail-field-value f)))))))
+
+  (define-instance (ToJsonValue CmsDetailResult)
+    (define (to-json-value d)
+      (eff:JsonObject
+       (make-list
+        (Tuple "id"     (eff:JsonString (cms-detail-result-id d)))
+        (Tuple "title"  (eff:JsonString (cms-detail-result-title d)))
+        (Tuple "slug"   (eff:JsonString (cms-detail-result-slug d)))
+        (Tuple "status" (eff:JsonString (cms-detail-result-status d)))
+        (Tuple "fields" (to-json-value (cms-detail-result-fields d)))))))
+
+  (define-instance (ToJsonValue CmsMediaAsset)
+    (define (to-json-value a)
+      (eff:JsonObject
+       (make-list
+        (Tuple "id"           (eff:JsonString (cms-media-asset-id a)))
+        (Tuple "url"          (eff:JsonString (cms-media-asset-url a)))
+        (Tuple "content_type" (eff:JsonString (cms-media-asset-content-type a)))
+        (Tuple "alt_text"     (eff:JsonString (cms-media-asset-alt-text a)))
+        (Tuple "byte_size"    (to-json-value (cms-media-asset-byte-size a))))))))

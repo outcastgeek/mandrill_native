@@ -78,6 +78,7 @@
                   ("MandrillPipelineStageSpec"   mandrill-pipeline-stage-spec  56 8)
                   ("MandrillSqlMigrationSpec"    mandrill-sql-migration-spec   64 8)
                   ("MandrillCmsResourceSpec"     mandrill-cms-resource-spec    72 8)
+                  ("MandrillCmsFormFieldSpec"    mandrill-cms-form-field-spec 280 8)
                   ("ComptimeTokioConfig"         comptime-tokio-config         40 4)
                   ("ComptimeAsgiHostCapacities"  comptime-asgi-host-capacities 84 4)
                   ("ComptimeAsgiDemandInput"     comptime-asgi-demand-input   124 4)

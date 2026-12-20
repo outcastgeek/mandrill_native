@@ -10,6 +10,7 @@
 //! - Deterministic reverse-order shutdown auditing 0 leaked bytes / 0 unsettled handles
 
 pub mod abi;
+mod c_api_cms;
 mod c_api_core;
 mod c_api_data;
 mod c_api_web_html;
@@ -29,14 +30,44 @@ mod web;
 
 pub use abi::{
     MANDRILL_ABI_VERSION, MandrillAbiInfo, MandrillBorrowedSlice, MandrillBudgetConfig,
-    MandrillCmsCapabilityKind, MandrillCmsResourceSpec, MandrillDatastarMode, MandrillDemandReport,
-    MandrillErrorDetail, MandrillEvent, MandrillEventKind, MandrillHeaderPair,
-    MandrillHttpClientRequest, MandrillHttpRequestHead, MandrillHttpResponseHead,
-    MandrillIdentityAuthCtx, MandrillIdentityGrantKind, MandrillMemoryStats, MandrillOtelSpanSpec,
-    MandrillPipelinePhase, MandrillPipelineStageSpec, MandrillRayonJobKind, MandrillRouteSpec,
-    MandrillRuntime, MandrillShutdownReport, MandrillSqlCell, MandrillSqlMigrationSpec,
-    MandrillSqlParam, MandrillSqlParamKind, MandrillSqlTxMode, MandrillStatus, MandrillSubsystem,
-    MandrillWebSecurityConfig,
+    MandrillCmsCapabilityKind, MandrillCmsFormFieldSpec, MandrillCmsResourceSpec,
+    MandrillDatastarMode, MandrillDemandReport, MandrillErrorDetail, MandrillEvent,
+    MandrillEventKind, MandrillHeaderPair, MandrillHttpClientRequest, MandrillHttpRequestHead,
+    MandrillHttpResponseHead, MandrillIdentityAuthCtx, MandrillIdentityGrantKind,
+    MandrillMemoryStats, MandrillOtelSpanSpec, MandrillPipelinePhase, MandrillPipelineStageSpec,
+    MandrillRayonJobKind, MandrillRouteSpec, MandrillRuntime, MandrillShutdownReport,
+    MandrillSqlCell, MandrillSqlMigrationSpec, MandrillSqlParam, MandrillSqlParamKind,
+    MandrillSqlTxMode, MandrillStatus, MandrillSubsystem, MandrillWebSecurityConfig,
+};
+pub use c_api_cms::{
+    mandrill_cms_build_authoring_sse_patch, mandrill_cms_build_canonical_url,
+    mandrill_cms_build_json_ld, mandrill_cms_build_sitemap_entries_xml,
+    mandrill_cms_build_sitemap_index_xml, mandrill_cms_build_sitemap_xml,
+    mandrill_cms_clear_page_override, mandrill_cms_collect_localized_drafts,
+    mandrill_cms_complete_capability_call, mandrill_cms_configure_resource_model,
+    mandrill_cms_content_media_from_attachments, mandrill_cms_filter_toggle_url,
+    mandrill_cms_filtered_list_seo, mandrill_cms_format_localized_date_short,
+    mandrill_cms_format_localized_datetime, mandrill_cms_format_unix_timestamp,
+    mandrill_cms_list_synced_permissions, mandrill_cms_media_shortcode,
+    mandrill_cms_normalize_attachments, mandrill_cms_normalize_datetime,
+    mandrill_cms_normalize_duration, mandrill_cms_parse_authoring_fields_json,
+    mandrill_cms_parse_localized_descriptions, mandrill_cms_parse_relation_selection,
+    mandrill_cms_pending_capability_details, mandrill_cms_register_resource,
+    mandrill_cms_render_canonical_page, mandrill_cms_render_dashboard_page_with_data,
+    mandrill_cms_render_detail_page_with_data, mandrill_cms_render_form_page_with_state,
+    mandrill_cms_render_list_page_with_data, mandrill_cms_render_search_sse,
+    mandrill_cms_render_seo_head, mandrill_cms_render_seo_head_full,
+    mandrill_cms_render_shortcodes, mandrill_cms_request_detail_page,
+    mandrill_cms_request_execute_command, mandrill_cms_request_list_page,
+    mandrill_cms_request_media_resolve, mandrill_cms_resolve_actions,
+    mandrill_cms_resolve_asset_url, mandrill_cms_sanitize_html,
+    mandrill_cms_serialize_localized_descriptions, mandrill_cms_set_document_layout,
+    mandrill_cms_set_field_typed_editor, mandrill_cms_set_page_override,
+    mandrill_cms_set_resource_form_schema, mandrill_cms_set_translations, mandrill_cms_slugify,
+    mandrill_cms_source_from_stored_fields, mandrill_cms_storage_columns_for_format,
+    mandrill_cms_temporal_status, mandrill_cms_tokenize_search,
+    mandrill_cms_validate_builtin_contract, mandrill_cms_validate_relation_rows,
+    mandrill_cms_validate_timezone,
 };
 pub use c_api_core::{
     mandrill_effect_cache_clear, mandrill_effect_cache_configure, mandrill_effect_cache_get,
@@ -61,14 +92,6 @@ pub use c_api_core::{
     mandrill_tokio_submit_timer,
 };
 pub use c_api_data::{
-    mandrill_cms_build_canonical_url, mandrill_cms_build_sitemap_xml,
-    mandrill_cms_clear_page_override, mandrill_cms_complete_capability_call,
-    mandrill_cms_format_localized_datetime, mandrill_cms_format_unix_timestamp,
-    mandrill_cms_list_synced_permissions, mandrill_cms_normalize_datetime,
-    mandrill_cms_pending_capability_details, mandrill_cms_register_resource,
-    mandrill_cms_render_canonical_page, mandrill_cms_render_seo_head,
-    mandrill_cms_request_list_page, mandrill_cms_sanitize_html, mandrill_cms_set_document_layout,
-    mandrill_cms_set_page_override, mandrill_cms_validate_timezone,
     mandrill_identity_add_role_claim, mandrill_identity_add_user_claim,
     mandrill_identity_assign_user_role, mandrill_identity_auth_outcome_ctx,
     mandrill_identity_auth_outcome_details, mandrill_identity_auth_outcome_release,
