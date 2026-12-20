@@ -1,0 +1,25 @@
+{
+  "assets/js/cms.ts": {
+    "file": "js/cms.CAPTavdS.js",
+    "name": "cms",
+    "src": "assets/js/cms.ts",
+    "isEntry": true,
+    "dynamicImports": [
+      "node_modules/@ui-sdk/core/dist/foundation/popups/sheet-presentation.js"
+    ]
+  },
+  "assets/styles/cms.css": {
+    "file": "css/styles.mMe1laXW.css",
+    "src": "assets/styles/cms.css",
+    "isEntry": true
+  },
+  "node_modules/@ui-sdk/core/dist/foundation/popups/sheet-presentation.js": {
+    "file": "js/sheet-presentation.CJdoI52K.js",
+    "name": "sheet-presentation",
+    "src": "node_modules/@ui-sdk/core/dist/foundation/popups/sheet-presentation.js",
+    "isDynamicEntry": true,
+    "imports": [
+      "assets/js/cms.ts"
+    ]
+  }
+}

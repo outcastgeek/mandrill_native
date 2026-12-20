@@ -1,0 +1,382 @@
+;;;; examples_cl/mer_traversal_cms/smoke-test.lisp
+;;;;
+;;;; Comprehensive zero-port in-process smoke suite for `examples_cl/mer_traversal_cms/`
+;;;; (`mer-traversal-cms-smoke:run-cms-smoke`):
+;;;;   - Reversible Turso MVCC migrations (`up` / `down` / `up`) + idempotent starter seed
+;;;;   - `GET /` styled Vite workspace + recursive nav tree + zero `/wiki/admin` guest leak
+;;;;   - `GET /static/*` Vite CSS & JS + ETag / `304 Not Modified`
+;;;;   - `GET /wiki` -> `301 /wiki/` (preserving query string) & `GET /wiki/`
+;;;;   - MultiView on `/wiki/docs/getting-started` (HTML, custom Markdown, JSON, `parent_id:null`, `X-VHM-Root`)
+;;;;   - Guest ACL enforcement (`/wiki/admin/settings` -> `403`, `@@edit` -> `403`)
+;;;;   - Auth (`401` invalid / `303` valid `editor`), full editor workflow (`@@new` -> `@@edit` -> `@@history` -> `@@restore` -> denied `@@delete` `403`), duplicate sibling `409`, tampered CSRF rejection
+;;;;   - Live SQL `/search` (HTML + JSON + zero `admin_only` guest leak)
+;;;;   - `admin` login -> `/wiki/admin/settings` `200` -> `@@delete` subtree `303` -> `404` -> `POST /logout`
+;;;;   - `GET /stream` live SQL HTML5 DSD Suspense (`shadowrootmode`, `<slot name="cms-feed">`, `<div slot="cms-feed">`, `"Getting Started"`)
+;;;;   - Custom `404` on `/missing` and `/wiki/does-not-exist`
+;;;;   - Guaranteed 0-leak teardown (`MandrillShutdownReport`)
+
+(in-package #:cl-user)
+
+(unless (find-package '#:mer-bootstrap)
+  (load (merge-pathnames #P"../../cl/bootstrap.lisp" (or *load-truename* *compile-file-truename*))))
+(unless (find-package '#:mer-traversal-cms)
+  (mer-bootstrap:load-app
+   :mer-traversal-cms
+   :app-dir (make-pathname :name nil :type nil :defaults (or *load-truename* *compile-file-truename*))))
+
+;;; Coalton Seed & DB Verification Helper (`#:mer-traversal-cms-smoke-ct`) ----
+
+(mer:def-app-package #:mer-traversal-cms-smoke-ct
+  (:local-nicknames (#:app #:mer-traversal-cms)))
+
+(cl:in-package #:mer-traversal-cms-smoke-ct)
+
+(def-effect-check verify-cms-seed ((pool sql:SqlPool))
+  ;; Run starter seed twice to prove idempotency
+  (app:seed-cms-data! pool)
+  (app:seed-cms-data! pool)
+  (node-cnt <- (sql:pool-query-one pool app:count-nodes))
+  (assert-eq node-cnt 7 "Expected 7 seeded wiki nodes after idempotent seed-cms-data!")
+  (nodes <- (sql:pool-query pool app:all-nodes))
+  (assert-eq (count nodes) 7 "Expected all-nodes to return 7 rows")
+  (revs <- (sql:pool-query pool app:recent-revs :limit 20))
+  (assert-eq (count revs) 7 "Expected 7 initial seeded revisions in cms_revisions")
+  (users <- (id:identity-list-users))
+  (assert-eq (count users) 3 "Expected 3 seeded demo users (viewer, editor, admin)"))
+
+;;; CL Smoke Test Runner (`#:mer-traversal-cms-smoke`) ------------------------
+
+(defpackage #:mer-traversal-cms-smoke
+  (:use #:cl)
+  (:local-nicknames
+   (#:cms  #:mer-traversal-cms)
+   (#:ct   #:mer-traversal-cms-smoke-ct)
+   (#:web  #:effect-server-web))
+  (:import-from #:mer-testing
+   #:def-smoke-suite #:def-smoke-check #:with-test-db
+   #:test-get! #:test-post! #:test-call #:test-csrf!
+   #:resp-status #:resp-header #:resp-header-alist #:resp-body
+   #:assert-disabled-partitions #:assert-reversible-migrations! #:expect-http)
+  (:export #:run-cms-smoke))
+
+(in-package #:mer-traversal-cms-smoke)
+
+(defun %extract-cookie-header (resp)
+  "Extract all `name=value` cookie pairs from `Set-Cookie` response headers joined with `; `."
+  (let ((pairs nil))
+    (dolist (pair (resp-header-alist resp))
+      (when (string-equal (car pair) "set-cookie")
+        (let* ((raw (cdr pair))
+               (semi (position #\; raw))
+               (nv (string-trim '(#\Space #\Tab) (if semi (subseq raw 0 semi) raw))))
+          (when (plusp (length nv))
+            (push nv pairs)))))
+    (format nil "~{~A~^; ~}" (nreverse pairs))))
+
+(defun %form-body (&rest kv-pairs)
+  "Encode key/value pairs as `application/x-www-form-urlencoded` (ASCII/URL-safe values)."
+  (labels ((pct-encode (s)
+             (with-output-to-string (out)
+               (loop for ch across s
+                     for code = (char-code ch) do
+                       (cond
+                         ((or (<= #.(char-code #\A) code #.(char-code #\Z))
+                              (<= #.(char-code #\a) code #.(char-code #\z))
+                              (<= #.(char-code #\0) code #.(char-code #\9))
+                              (member ch '(#\- #\_ #\. #\~) :test #'char=))
+                          (write-char ch out))
+                         ((char= ch #\Space) (write-char #\+ out))
+                         (t (format out "%~2,'0X" code)))))))
+    (with-output-to-string (out)
+      (loop for (k v) on kv-pairs by #'cddr
+            for idx from 0 do
+              (when (plusp idx) (write-char #\& out))
+              (write-string (pct-encode k) out)
+              (write-char #\= out)
+              (write-string (pct-encode v) out)))))
+
+(def-smoke-suite run-cms-smoke (&key db-path)
+  (assert-disabled-partitions cms:*cms-app* :otel :tracing :rayon)
+  (let ((vite-css-url (web:asset-url "assets/styles/cms.css" cms:*cms-vite*))
+        (vite-js-url  (web:asset-url "assets/js/cms.ts" cms:*cms-vite*)))
+    (with-test-db (app pool cms:*cms-app*
+                   :db-path db-path
+                   :migrations cms:*cms-migrations*
+                   :identity-signing-key "mer-traversal-cms-smoke-signing-key-32b")
+      ;; 1. Reversible Turso MVCC migrations (up -> down -> up) + idempotent starter seed
+      (def-smoke-check "Turso MVCC reversible migrations (up/down/up) & idempotent starter seed"
+        (assert-reversible-migrations! app pool cms:*cms-migrations*)
+        (test-call app #'ct:verify-cms-seed pool))
+
+      ;; 2. GET / (Home workspace, Vite CSS/JS, recursive nav tree, zero /wiki/admin guest leak)
+      (def-smoke-check "GET / styled Vite workspace & zero guest admin leak"
+        (expect-http (test-get! app :home)
+                     :status 200
+                     :headers '(:x-mer-cms-tween "active"
+                                :x-mer-renderer  "html")
+                     :body (list "Mer Traversal CMS"
+                                 "cms-nav-tree"
+                                 vite-css-url
+                                 vite-js-url
+                                 "Getting Started")
+                     :not-body '("/wiki/admin" "System Settings")))
+
+      ;; 3. GET /static/* (Vite CSS & JS + ETag / 304 Not Modified)
+      (def-smoke-check "GET /static/* Vite CSS & JS + ETag / 304 Not Modified"
+        (let* ((css (expect-http (test-get! app vite-css-url)
+                                 :status 200
+                                 :headers '(:content-type "text/css"
+                                            :etag         "\"")))
+               (etag (resp-header css :etag)))
+          (assert (and etag (plusp (length etag))) () "Expected non-empty ETag on Vite CSS")
+          (expect-http (test-get! app vite-css-url :headers (list :if-none-match etag))
+                       :status 304))
+        (expect-http (test-get! app vite-js-url)
+                     :status 200
+                     :headers '(:content-type "javascript")))
+
+      ;; 4. GET /wiki -> 301 /wiki/ (preserving query string) & GET /wiki/
+      (def-smoke-check "GET /wiki -> 301 /wiki/ redirect & GET /wiki/ index"
+        (expect-http (test-get! app "/wiki")
+                     :status 301
+                     :headers '(:location "/wiki/"))
+        (expect-http (test-get! app "/wiki" :query "flash=hello")
+                     :status 301
+                     :headers '(:location "/wiki/?flash=hello"))
+        (expect-http (test-get! app "/wiki/")
+                     :status 200
+                     :body '("Mer CMS Wiki" "Documentation" "Guides")
+                     :not-body '("/wiki/admin" "Administration")))
+
+      ;; 5. MultiView on /wiki/docs/getting-started (HTML, Markdown, JSON, parent_id:null, X-VHM-Root)
+      (def-smoke-check "MultiView negotiation (HTML, custom Markdown, JSON, parent_id:null, X-VHM-Root)"
+        (expect-http (test-get! app '(:wiki-traverse :traverse "docs/getting-started")
+                                :headers '(:accept "text/html"))
+                     :status 200
+                     :headers '(:x-mer-renderer "html")
+                     :body '("Getting Started" "cms-prose" "cms-breadcrumbs"))
+        (expect-http (test-get! app '(:wiki-traverse :traverse "docs/getting-started")
+                                :headers '(:accept "text/markdown"))
+                     :status 200
+                     :headers '(:content-type        "text/markdown"
+                                :x-mer-renderer      "markdown"
+                                :content-disposition "getting-started.md")
+                     :body '("# Getting Started"
+                             "- Site: Mer Traversal CMS"
+                             "- Path: `/wiki/docs/getting-started`"))
+        (expect-http (test-get! app '(:wiki-traverse :traverse "docs/getting-started")
+                                :headers '(:accept "application/json"))
+                     :status 200
+                     :headers '(:content-type   "application/json"
+                                :x-mer-renderer "json")
+                     :body '("\"slug\":\"getting-started\""
+                             "\"path\":\"/wiki/docs/getting-started\""
+                             "\"site_name\":\"Mer Traversal CMS\""))
+        (expect-http (test-get! app '(:wiki-traverse :traverse "docs")
+                                :headers '(:accept "application/json"))
+                     :status 200
+                     :body '("\"slug\":\"docs\"" "\"parent_id\":null"))
+        (expect-http (test-get! app '(:wiki-traverse :traverse "docs/getting-started")
+                                :headers '(:accept "application/json" :x-vhm-root "/wiki"))
+                     :status 200
+                     :body '("\"virtual_root\":\"/wiki\""
+                             "\"path\":\"/docs/getting-started\"")))
+
+      ;; 6. Guest ACL enforcement
+      (def-smoke-check "Guest ACL enforcement (403 on admin_only & @@edit)"
+        (expect-http (test-get! app '(:wiki-traverse :traverse "admin/settings"))
+                     :status 403
+                     :headers '(:x-mer-exception-view "forbidden")
+                     :body '("403 Access Forbidden" "Sign in"))
+        (expect-http (test-get! app '(:wiki-traverse :traverse "docs/getting-started/@@edit"))
+                     :status 403
+                     :headers '(:x-mer-exception-view "forbidden")))
+
+      ;; 7. Auth (401 invalid / 303 editor) + Editor workflow + tampered CSRF rejection
+      (def-smoke-check "Editor login, CSRF protection, @@new, duplicate 409, @@edit, @@history, @@restore, denied @@delete"
+        (expect-http (test-post! app :login
+                                 :headers '(:content-type "application/x-www-form-urlencoded")
+                                 :body (%form-body "username" "editor" "password" "Wrong-Pass-1!"))
+                     :status 401
+                     :body "Invalid username or password.")
+        (let* ((login-resp (expect-http
+                            (test-post! app :login
+                                        :headers '(:content-type "application/x-www-form-urlencoded")
+                                        :body (%form-body "username" "editor" "password" "Editor-Demo-1!"))
+                            :status 303
+                            :headers '(:location    "/wiki/"
+                                       :x-mer-flash "Signed in as editor")))
+               (editor-cookie (%extract-cookie-header login-resp)))
+          (assert (plusp (length editor-cookie)) () "Expected Set-Cookie auth header on valid editor login")
+          ;; Tampered CSRF token MUST be rejected
+          (let ((tampered-resp
+                  (test-post! app '(:wiki-traverse :traverse "docs/@@new")
+                              :headers (list :cookie editor-cookie
+                                             :host "cms.test"
+                                             :origin "http://cms.test"
+                                             :content-type "application/x-www-form-urlencoded")
+                              :body (%form-body "slug" "bad-csrf" "title" "Bad CSRF"
+                                                "kind" "page" "acl_preset" "public"
+                                                "csrf_token" "tampered-token-value"))))
+            (assert (member (resp-status tampered-resp) '(400 403)) ()
+                    "Expected tampered CSRF to be rejected with 400/403, got ~D" (resp-status tampered-resp)))
+          ;; Valid @@new child creation
+          (let ((tok-new (test-csrf! app editor-cookie :post "/wiki/docs/@@new")))
+            (expect-http
+             (test-post! app '(:wiki-traverse :traverse "docs/@@new")
+                         :headers (list :cookie editor-cookie
+                                        :host "cms.test"
+                                        :origin "http://cms.test"
+                                        :content-type "application/x-www-form-urlencoded")
+                         :body (%form-body "slug" "smoke-guide"
+                                           "title" "Smoke Guide"
+                                           "kind" "page"
+                                           "acl_preset" "public"
+                                           "csrf_token" tok-new))
+             :status 303
+             :headers '(:location    "/wiki/docs/smoke-guide"
+                        :x-mer-flash "Created Smoke Guide"))
+            ;; Duplicate sibling slug -> 409 Conflict
+            (expect-http
+             (test-post! app '(:wiki-traverse :traverse "docs/@@new")
+                         :headers (list :cookie editor-cookie
+                                        :host "cms.test"
+                                        :origin "http://cms.test"
+                                        :content-type "application/x-www-form-urlencoded")
+                         :body (%form-body "slug" "smoke-guide"
+                                           "title" "Duplicate Smoke Guide"
+                                           "kind" "page"
+                                           "acl_preset" "public"
+                                           "csrf_token" tok-new))
+             :status 409))
+          ;; GET @@edit & POST @@edit -> rev #2
+          (expect-http (test-get! app '(:wiki-traverse :traverse "docs/smoke-guide/@@edit")
+                                  :headers (list :cookie editor-cookie))
+                       :status 200
+                       :headers '(:x-mer-view "edit")
+                       :body '("cms-edit-form" "cms-published-switch" "cms-editor-tabs"))
+          (let ((tok-edit (test-csrf! app editor-cookie :post "/wiki/docs/smoke-guide/@@edit")))
+            (expect-http
+             (test-post! app '(:wiki-traverse :traverse "docs/smoke-guide/@@edit")
+                         :headers (list :cookie editor-cookie
+                                        :host "cms.test"
+                                        :origin "http://cms.test"
+                                        :content-type "application/x-www-form-urlencoded")
+                         :body (%form-body "title" "Smoke Guide Updated"
+                                           "summary" "Updated summary"
+                                           "body_md" "# Updated Body"
+                                           "acl_preset" "public"
+                                           "published" "1"
+                                           "note" "Second revision"
+                                           "csrf_token" tok-edit))
+             :status 303
+             :headers '(:location    "/wiki/docs/smoke-guide"
+                        :x-mer-flash "Saved rev #2")))
+          ;; GET @@history & POST @@restore rev #1 -> rev #3
+          (expect-http (test-get! app '(:wiki-traverse :traverse "docs/smoke-guide/@@history")
+                                  :headers (list :cookie editor-cookie))
+                       :status 200
+                       :body '("cms-history-timeline" "Revision #2" "Revision #1" "Restore rev #1"))
+          (let ((tok-restore (test-csrf! app editor-cookie :post "/wiki/docs/smoke-guide/@@restore")))
+            (expect-http
+             (test-post! app '(:wiki-traverse :traverse "docs/smoke-guide/@@restore")
+                         :headers (list :cookie editor-cookie
+                                        :host "cms.test"
+                                        :origin "http://cms.test"
+                                        :content-type "application/x-www-form-urlencoded")
+                         :body (%form-body "rev_num" "1" "csrf_token" tok-restore))
+             :status 303
+             :headers '(:location    "/wiki/docs/smoke-guide"
+                        :x-mer-flash "Restored rev #1")))
+          (expect-http (test-get! app '(:wiki-traverse :traverse "docs/smoke-guide")
+                                  :headers (list :cookie editor-cookie))
+                       :status 200
+                       :body '("Smoke Guide" "rev #3"))
+          ;; Editor denied @@delete (403 Forbidden)
+          (let ((tok-del (test-csrf! app editor-cookie :post "/wiki/docs/smoke-guide/@@delete")))
+            (expect-http
+             (test-post! app '(:wiki-traverse :traverse "docs/smoke-guide/@@delete")
+                         :headers (list :cookie editor-cookie
+                                        :host "cms.test"
+                                        :origin "http://cms.test"
+                                        :content-type "application/x-www-form-urlencoded")
+                         :body (%form-body "csrf_token" tok-del))
+             :status 403
+             :headers '(:x-mer-exception-view "forbidden")))))
+
+      ;; 8. Live SQL /search (HTML + JSON + zero admin_only guest leak)
+      (def-smoke-check "Live SQL /search (HTML + JSON + zero admin_only guest leak)"
+        (expect-http (test-get! app :search :query "q=Settings" :headers '(:accept "text/html"))
+                     :status 200
+                     :not-body '("System Settings" "/wiki/admin/settings"))
+        (expect-http (test-get! app :search :query "q=Settings" :headers '(:accept "application/json"))
+                     :status 200
+                     :body "\"total\":0"
+                     :not-body "System Settings")
+        (expect-http (test-get! app :search :query "q=Getting" :headers '(:accept "application/json"))
+                     :status 200
+                     :headers '(:content-type "application/json" :x-mer-renderer "json")
+                     :body '("\"query\":\"Getting\"" "\"slug\":\"getting-started\"")))
+
+      ;; 9. Admin login -> /wiki/admin/settings 200 -> @@delete subtree -> 404 -> logout
+      (def-smoke-check "Admin login, /wiki/admin/settings 200, @@delete subtree -> 404, & logout"
+        (let* ((admin-login (expect-http
+                             (test-post! app :login
+                                         :headers '(:content-type "application/x-www-form-urlencoded")
+                                         :body (%form-body "username" "admin" "password" "Admin-Demo-1!"))
+                             :status 303
+                             :headers '(:location "/wiki/")))
+               (admin-cookie (%extract-cookie-header admin-login)))
+          (assert (plusp (length admin-cookie)) () "Expected Set-Cookie auth header on valid admin login")
+          (expect-http (test-get! app '(:wiki-traverse :traverse "admin/settings")
+                                  :headers (list :cookie admin-cookie))
+                       :status 200
+                       :body '("System Settings" "cms-delete-dialog"))
+          (let ((tok-del (test-csrf! app admin-cookie :post "/wiki/docs/smoke-guide/@@delete")))
+            (expect-http
+             (test-post! app '(:wiki-traverse :traverse "docs/smoke-guide/@@delete")
+                         :headers (list :cookie admin-cookie
+                                        :host "cms.test"
+                                        :origin "http://cms.test"
+                                        :content-type "application/x-www-form-urlencoded")
+                         :body (%form-body "csrf_token" tok-del))
+             :status 303
+             :headers '(:location "/wiki/docs" :x-mer-flash "Deleted")))
+          (expect-http (test-get! app '(:wiki-traverse :traverse "docs/smoke-guide")
+                                  :headers (list :cookie admin-cookie))
+                       :status 404
+                       :headers '(:x-mer-exception-view "notfound"))
+          (let ((tok-out (test-csrf! app admin-cookie :post :logout)))
+            (expect-http
+             (test-post! app :logout
+                         :headers (list :cookie admin-cookie
+                                        :host "cms.test"
+                                        :origin "http://cms.test"
+                                        :content-type "application/x-www-form-urlencoded")
+                         :body (%form-body "csrf_token" tok-out))
+             :status 303
+             :headers '(:location "/login")))))
+
+      ;; 10. GET /stream live SQL HTML5 DSD Suspense
+      (def-smoke-check "GET /stream live SQL HTML5 DSD Suspense"
+        (expect-http (test-get! app :stream)
+                     :status 200
+                     :body '("<template shadowrootmode=\"open\">"
+                             "<slot name=\"cms-feed\">"
+                             "<div slot=\"cms-feed\">"
+                             "Resolved Wiki Revision Feed"
+                             "Getting Started")))
+
+      ;; 11. Custom 404 on /missing and /wiki/does-not-exist
+      (def-smoke-check "Custom 404 on /missing & /wiki/does-not-exist"
+        (expect-http (test-get! app "/missing")
+                     :status 404
+                     :headers '(:x-mer-exception-view "notfound")
+                     :body "404 Page Not Found")
+        (expect-http (test-get! app '(:wiki-traverse :traverse "does-not-exist"))
+                     :status 404
+                     :headers '(:x-mer-exception-view "notfound")
+                     :body "404 Page Not Found"))))
+  (format t "[PASS] examples_cl/mer_traversal_cms full 1:1 parity smoke suite succeeded (0 leaks)~%")
+  (finish-output)
+  t)

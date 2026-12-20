@@ -11,12 +11,20 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 asgi-server-core = { path = "../../mpkgs/asgi/rust", features = ["otel"] }
+effect = { path = "../effect" }
+effect-cms = { path = "../effect_cms", package = "effect_cms" }
+effect-html = { path = "../effect_html", features = ["server"] }
+effect-server = { path = "../effect_server" }
+effect-server-web = { path = "../effect_server_web", features = ["identity", "otel", "sqlx-turso", "prometheus"] }
+effect-tokio = { path = "../effect_tokio" }
 effect-tracing-mojo-bridge = { path = "../../mpkgs/effect_tracing/rust" }
 effect-otel-mojo-bridge = { path = "../../mpkgs/effect_otel/rust", features = ["server"] }
 effect-sql-mojo-bridge = { path = "../../mpkgs/effect_sql/rust" }
 effect-server-identity-mojo-bridge = { path = "../../mpkgs/effect_server_identity/rust" }
 effect-server-web-mojo-bridge = { path = "../../mpkgs/effect_server_web/rust", features = ["identity", "otel", "sqlx-turso", "prometheus"] }
 effect-sql = { path = "../effect_sql", features = ["turso"] }
+http = { workspace = true }
+rayon = { workspace = true }
 sqlx-turso = { path = "../sqlx_turso", package = "sqlx_turso" }
 sqlx = { workspace = true, features = ["migrate"] }
 native-interop = { path = "../native_interop" }

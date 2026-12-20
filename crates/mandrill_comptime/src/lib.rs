@@ -1,38 +1,72 @@
-//! Host-only Mojo 1.3.0 `--interpreter-libs` compiler plugin (`libmandrill_comptime_v1.{dylib,so}`).
+//! Host-only compiler plugin (`libmandrill_comptime_v1.{dylib,so}`) for compile-time
+//! verification across Mojo `--interpreter-libs` and Common Lisp / Coalton macroexpansion.
 //!
-//! NEVER linked into any final shipping native binary. Every exported C-ABI function strictly
-//! obeys the Mojo 1.3.0 `--interpreter-libs` calling contract (at most 6 pointer / `u64` / `i64`
-//! arguments, returning `i64`, with all panics contained via `native_interop::catch_ffi`):
+//! NEVER linked into any final shipping native binary. All panics are contained via
+//! `native_interop::catch_ffi`.
 //!
-//! 1. `mandrill_comptime_query_demand_v1` — dispatches to the real `demand::compute_*_demand`
-//!    calculators across all 6 workspace Rust bridges (`ASGI`, `TRACING`, `OTEL`, `SQL`,
-//!    `IDENTITY`, `WEB`).
+//! Mojo 1.3.0 `--interpreter-libs` entrypoints (`<= 6` args, returning `i64`):
+//! 1. `mandrill_comptime_query_demand_v1` — dispatches to the real demand calculators across all
+//!    10 workspace Rust bridges and subsystems (`ASGI`, `TRACING`, `OTEL`, `SQL`, `IDENTITY`,
+//!    `WEB`, `TOKIO`, `RAYON`, `HTML`, `CMS`).
 //! 2. `mandrill_comptime_turso_verify_v1` — boots and caches an ephemeral `:memory:` Turso
 //!    database, runs `effect_sql::SqlMigrator` (`initialize` -> `up` -> optional round-trip
 //!    `plan_down` -> `down` -> `up`), and verifies queries via real `sqlx::Executor::describe`.
 //! 3. `mandrill_comptime_vite_resolve_url_v1` — resolves logical asset keys against Vite's
-//!    `manifest.json` at Mojo `comptime`.
+//!    `manifest.json` at `comptime`.
 //! 4. `mandrill_comptime_vite_read_asset_v1` — enumerates and reads static assets and logical
-//!    manifest aliases deterministically for pure-Mojo `global_constant()` `.rodata` packing.
+//!    manifest aliases deterministically for `.rodata` packing.
+//!
+//! Authoritative compile-time validator & resolver C-ABI entrypoints (returning `COMPTIME_*` `i32`):
+//! 5. `mandrill_comptime_vite_resolve_full_url_v1` — verifies `manifest.json`, resolves key, and
+//!    joins `url_prefix` + relative path with canonical slash normalization & RFC 3986 validation.
+//! 6. `mandrill_comptime_parse_route_pattern_v1` — joins `prefix` + `pattern`, validates against
+//!    `compile_route_pattern` rules, emits canonical conflict signature, newline-separated params,
+//!    and wildcard/traverse flags.
+//! 7. `mandrill_comptime_validate_pipeline_stage_v1` — validates Layer-1 pipeline stage phase,
+//!    canonical `snake_case`/`kebab-case` stage name, and HTTP header / `body_limit` parameters.
+//! 8. `mandrill_comptime_canonicalize_bcp47_v1` — validates via `effect_server_web::CultureId` and
+//!    canonicalizes RFC 5646 / `BCP-47` language tags.
+//! 9. `mandrill_comptime_validate_html_ident_v1` — validates HTML5/SVG/Datastar tag and attribute
+//!    identifiers via `effect_html::security` (including void-tag detection & `on*` rejection).
 
 mod demand;
 mod ffi_util;
+mod html_ident;
+mod json_tlv;
+mod locale;
+mod pipeline;
+mod route;
 mod turso_verify;
 mod vite;
 
 pub use demand::{
-    AsgiComptimeDemandInput, BRIDGE_ASGI, BRIDGE_IDENTITY, BRIDGE_OTEL, BRIDGE_SQL, BRIDGE_TRACING,
-    BRIDGE_WEB,
+    AsgiComptimeDemandInput, BRIDGE_ASGI, BRIDGE_CMS, BRIDGE_HTML, BRIDGE_IDENTITY, BRIDGE_OTEL,
+    BRIDGE_RAYON, BRIDGE_SQL, BRIDGE_TOKIO, BRIDGE_TRACING, BRIDGE_WEB, CmsComptimeDemandInput,
+    HtmlComptimeDemandInput, RayonComptimeDemandInput, TokioComptimeDemandInput,
 };
+pub use ffi_util::{
+    COMPTIME_ERR_BAD_MANIFEST, COMPTIME_ERR_BUFFER_TOO_SMALL, COMPTIME_ERR_CONFLICT,
+    COMPTIME_ERR_INTERNAL_PANIC, COMPTIME_ERR_INVALID_ARG, COMPTIME_ERR_MISSING_KEY,
+    COMPTIME_ERR_NOT_FOUND, COMPTIME_OK,
+};
+pub use html_ident::{COMPTIME_HTML_IDENT_ATTR, COMPTIME_HTML_IDENT_TAG};
+pub use pipeline::{
+    COMPTIME_PIPELINE_PHASE_AFTER, COMPTIME_PIPELINE_PHASE_BEFORE,
+    COMPTIME_PIPELINE_PHASE_ON_EXIT, COMPTIME_PIPELINE_PHASE_PRECONDITIONS,
+};
+pub use route::COMPTIME_ROUTE_FLAG_WILDCARD;
 pub use turso_verify::{TURSO_FLAG_CHECK_EXPECTED_PARAMS, TURSO_FLAG_VERIFY_REVERSIBILITY};
 pub use vite::{
     VITE_ERR_BAD_JSON, VITE_ERR_BUFFER_TOO_SMALL, VITE_ERR_INVALID_ARGS, VITE_ERR_MISSING_FILE,
-    VITE_ERR_MISSING_KEY, VITE_KIND_CONTENT_TYPE, VITE_KIND_COUNT, VITE_KIND_IS_IMMUTABLE,
-    VITE_KIND_RAW_BYTES, VITE_KIND_TOTAL_MIME_BYTES, VITE_KIND_TOTAL_RAW_BYTES,
-    VITE_KIND_TOTAL_URL_BYTES, VITE_KIND_URL_PATH,
+    VITE_ERR_MISSING_KEY, VITE_KIND_CONTENT_TYPE, VITE_KIND_COUNT, VITE_KIND_ETAG,
+    VITE_KIND_IS_IMMUTABLE, VITE_KIND_RAW_BYTES, VITE_KIND_TOTAL_MIME_BYTES,
+    VITE_KIND_TOTAL_RAW_BYTES, VITE_KIND_TOTAL_URL_BYTES, VITE_KIND_URL_PATH,
 };
 
-use ffi_util::{read_raw_bytes, read_utf8_arg, write_bytes_or_len, write_error_diagnostic};
+use ffi_util::{
+    ErrBuf, OutBuf, clear_err_len, fail_with_error, read_raw_bytes, read_utf8_arg,
+    read_utf8_usize, write_bytes_or_len, write_error_diagnostic, write_out_bytes_usize,
+};
 use native_interop::catch_ffi;
 
 /// Evaluate the real workspace Rust bridge demand calculator for `bridge_id` at Mojo `comptime`.
@@ -238,4 +272,601 @@ pub unsafe extern "C" fn mandrill_comptime_vite_read_asset_v1(
         Ok(unsafe { vite::read_vite_asset(static_dir, index, kind, out_ptr, out_cap) })
     })
     .unwrap_or(VITE_ERR_INVALID_ARGS)
+}
+
+/// Verify `<static_dir>/manifest.json`, resolve `logical_key`, and join `url_prefix` + resolved
+/// relative asset path with canonical slash normalization and RFC 3986 path-segment validation.
+///
+/// Writes the resulting UTF-8 URL into `(out_ptr, out_cap, out_len)` and returns
+/// [`COMPTIME_OK`] (`0`). If `out_cap` is smaller than the required length (including `0` for
+/// size probing), writes the exact required byte length to `*out_len` and returns
+/// [`COMPTIME_ERR_BUFFER_TOO_SMALL`] (`2`). On any failure, writes a UTF-8 diagnostic into
+/// `(err_ptr, err_cap, err_len)` and returns a non-zero `COMPTIME_ERR_*` status.
+///
+/// # Safety
+/// - `static_dir_ptr`, `prefix_ptr`, and `key_ptr` must be readable for their respective lengths
+///   when those lengths are non-zero.
+/// - `out_len` must be writable when non-null.
+/// - `out_ptr` must be writable for `out_cap` bytes when non-null and `out_cap > 0`.
+/// - `err_ptr` / `err_len` must be writable for their declared capacities when non-null.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn mandrill_comptime_vite_resolve_full_url_v1(
+    static_dir_ptr: *const u8,
+    static_dir_len: usize,
+    prefix_ptr: *const u8,
+    prefix_len: usize,
+    key_ptr: *const u8,
+    key_len: usize,
+    out_ptr: *mut u8,
+    out_cap: usize,
+    out_len: *mut usize,
+    err_ptr: *mut u8,
+    err_cap: usize,
+    err_len: *mut usize,
+) -> i32 {
+    let err = ErrBuf {
+        ptr: err_ptr,
+        cap: err_cap,
+        len: err_len,
+    };
+    let out = OutBuf {
+        ptr: out_ptr,
+        cap: out_cap,
+        len: out_len,
+    };
+    catch_ffi(|| {
+        // SAFETY: caller guarantees input slices are readable for their declared lengths.
+        let static_dir = match unsafe { read_utf8_usize(static_dir_ptr, static_dir_len) } {
+            Ok(s) => s,
+            Err(reason) => {
+                // SAFETY: caller upholds `err` writability contract.
+                return Ok(unsafe {
+                    fail_with_error(
+                        err,
+                        COMPTIME_ERR_INVALID_ARG,
+                        &format!("invalid static_dir: {reason}"),
+                    )
+                });
+            }
+        };
+        // SAFETY: caller guarantees input slices are readable for their declared lengths.
+        let prefix = match unsafe { read_utf8_usize(prefix_ptr, prefix_len) } {
+            Ok(s) => s,
+            Err(reason) => {
+                // SAFETY: caller upholds `err` writability contract.
+                return Ok(unsafe {
+                    fail_with_error(
+                        err,
+                        COMPTIME_ERR_INVALID_ARG,
+                        &format!("invalid url_prefix: {reason}"),
+                    )
+                });
+            }
+        };
+        // SAFETY: caller guarantees input slices are readable for their declared lengths.
+        let key = match unsafe { read_utf8_usize(key_ptr, key_len) } {
+            Ok(s) => s,
+            Err(reason) => {
+                // SAFETY: caller upholds `err` writability contract.
+                return Ok(unsafe {
+                    fail_with_error(
+                        err,
+                        COMPTIME_ERR_INVALID_ARG,
+                        &format!("invalid logical_key: {reason}"),
+                    )
+                });
+            }
+        };
+
+        match vite::resolve_vite_full_url(static_dir, prefix, key) {
+            // SAFETY: `out` and `err` pointers are validated inside `write_out_bytes_usize`.
+            Ok(full_url) => Ok(unsafe { write_out_bytes_usize(full_url.as_bytes(), out, err) }),
+            // SAFETY: caller upholds `err` writability contract.
+            Err((status, msg)) => Ok(unsafe { fail_with_error(err, status, &msg) }),
+        }
+    })
+    .unwrap_or_else(|| {
+        // SAFETY: caller upholds `err` writability contract.
+        unsafe {
+            fail_with_error(
+                err,
+                COMPTIME_ERR_INTERNAL_PANIC,
+                "internal panic in mandrill_comptime_vite_resolve_full_url_v1",
+            )
+        }
+    })
+}
+
+/// Write `ParsedRoutePattern` outputs into `(out_sig, out_params, out_flags)` atomically.
+///
+/// Always populates both `*out_sig.len` and `*out_params.len` (plus `*out_flags` when non-null)
+/// on [`COMPTIME_ERR_BUFFER_TOO_SMALL`] so a single probe call learns both exact sizes.
+///
+/// # Safety
+/// Output pointers must satisfy the C-ABI writability contract when non-null.
+unsafe fn write_parsed_route_outputs(
+    parsed: &route::ParsedRoutePattern,
+    out_sig: OutBuf,
+    out_params: OutBuf,
+    out_flags: *mut u32,
+    err: ErrBuf,
+) -> i32 {
+    if out_sig.len.is_null() || out_params.len.is_null() {
+        // SAFETY: caller upholds `err` writability contract.
+        return unsafe {
+            fail_with_error(
+                err,
+                COMPTIME_ERR_INVALID_ARG,
+                "out_sig_len and out_params_len must not be null",
+            )
+        };
+    }
+
+    let sig_bytes = parsed.signature.as_bytes();
+    let param_bytes = parsed.params_newline_separated.as_bytes();
+
+    if !out_flags.is_null() {
+        // SAFETY: caller guarantees `out_flags` is writable for one `u32` when non-null.
+        unsafe {
+            core::ptr::write_unaligned(out_flags, parsed.flags);
+        }
+    }
+
+    if sig_bytes.len() > out_sig.cap || param_bytes.len() > out_params.cap {
+        // SAFETY: both length pointers validated non-null above.
+        unsafe {
+            core::ptr::write_unaligned(out_sig.len, sig_bytes.len());
+            core::ptr::write_unaligned(out_params.len, param_bytes.len());
+        }
+        let msg = format!(
+            "output buffer too small: sig needs {} bytes (cap {}), params needs {} bytes (cap {})",
+            sig_bytes.len(),
+            out_sig.cap,
+            param_bytes.len(),
+            out_params.cap
+        );
+        // SAFETY: caller upholds `err` writability contract.
+        return unsafe { fail_with_error(err, COMPTIME_ERR_BUFFER_TOO_SMALL, &msg) };
+    }
+
+    if (!sig_bytes.is_empty() && out_sig.ptr.is_null())
+        || (!param_bytes.is_empty() && out_params.ptr.is_null())
+    {
+        // SAFETY: both length pointers validated non-null above.
+        unsafe {
+            core::ptr::write_unaligned(out_sig.len, 0);
+            core::ptr::write_unaligned(out_params.len, 0);
+        }
+        // SAFETY: caller upholds `err` writability contract.
+        return unsafe {
+            fail_with_error(
+                err,
+                COMPTIME_ERR_INVALID_ARG,
+                "output buffer pointer is null for non-empty route output",
+            )
+        };
+    }
+
+    if !sig_bytes.is_empty() {
+        // SAFETY: `out_sig.ptr` non-null and `out_sig.cap >= sig_bytes.len()`.
+        unsafe {
+            core::ptr::copy_nonoverlapping(sig_bytes.as_ptr(), out_sig.ptr, sig_bytes.len());
+        }
+    }
+    if !param_bytes.is_empty() {
+        // SAFETY: `out_params.ptr` non-null and `out_params.cap >= param_bytes.len()`.
+        unsafe {
+            core::ptr::copy_nonoverlapping(param_bytes.as_ptr(), out_params.ptr, param_bytes.len());
+        }
+    }
+
+    // SAFETY: both length pointers validated non-null above.
+    unsafe {
+        core::ptr::write_unaligned(out_sig.len, sig_bytes.len());
+        core::ptr::write_unaligned(out_params.len, param_bytes.len());
+        clear_err_len(err);
+    }
+    COMPTIME_OK
+}
+
+/// Join `prefix` + `pattern`, validate strictly against `compile_route_pattern` rules, and write:
+/// - `out_sig`: canonical conflict-detection signature (`{param}` -> `{}`, `*rest`/`{*rest}` -> `{*}`)
+/// - `out_params`: newline-separated (`'\n'`, `0x0A`) ordered capture parameter names (empty when 0 captures)
+/// - `*out_flags`: bit `0` (`COMPTIME_ROUTE_FLAG_WILDCARD = 1`) set when a wildcard/traverse segment is present
+///
+/// # Safety
+/// - `prefix_ptr` and `pattern_ptr` must be readable for their respective lengths when non-zero.
+/// - `out_sig_len` and `out_params_len` must be writable when non-null.
+/// - `out_sig_ptr`, `out_params_ptr`, `out_flags`, `err_ptr`, and `err_len` must be writable for
+///   their respective capacities when non-null.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn mandrill_comptime_parse_route_pattern_v1(
+    prefix_ptr: *const u8,
+    prefix_len: usize,
+    pattern_ptr: *const u8,
+    pattern_len: usize,
+    out_sig_ptr: *mut u8,
+    out_sig_cap: usize,
+    out_sig_len: *mut usize,
+    out_params_ptr: *mut u8,
+    out_params_cap: usize,
+    out_params_len: *mut usize,
+    out_flags: *mut u32,
+    err_ptr: *mut u8,
+    err_cap: usize,
+    err_len: *mut usize,
+) -> i32 {
+    let err = ErrBuf {
+        ptr: err_ptr,
+        cap: err_cap,
+        len: err_len,
+    };
+    let out_sig = OutBuf {
+        ptr: out_sig_ptr,
+        cap: out_sig_cap,
+        len: out_sig_len,
+    };
+    let out_params = OutBuf {
+        ptr: out_params_ptr,
+        cap: out_params_cap,
+        len: out_params_len,
+    };
+    catch_ffi(|| {
+        // SAFETY: caller guarantees input slices are readable for their declared lengths.
+        let prefix = match unsafe { read_utf8_usize(prefix_ptr, prefix_len) } {
+            Ok(s) => s,
+            Err(reason) => {
+                // SAFETY: caller upholds `err` writability contract.
+                return Ok(unsafe {
+                    fail_with_error(
+                        err,
+                        COMPTIME_ERR_INVALID_ARG,
+                        &format!("invalid route prefix: {reason}"),
+                    )
+                });
+            }
+        };
+        // SAFETY: caller guarantees input slices are readable for their declared lengths.
+        let pattern = match unsafe { read_utf8_usize(pattern_ptr, pattern_len) } {
+            Ok(s) => s,
+            Err(reason) => {
+                // SAFETY: caller upholds `err` writability contract.
+                return Ok(unsafe {
+                    fail_with_error(
+                        err,
+                        COMPTIME_ERR_INVALID_ARG,
+                        &format!("invalid route pattern: {reason}"),
+                    )
+                });
+            }
+        };
+
+        match route::parse_route_pattern(prefix, pattern) {
+            Ok(parsed) => {
+                // SAFETY: output buffers validated inside `write_parsed_route_outputs`.
+                Ok(unsafe {
+                    write_parsed_route_outputs(&parsed, out_sig, out_params, out_flags, err)
+                })
+            }
+            // SAFETY: caller upholds `err` writability contract.
+            Err(msg) => Ok(unsafe { fail_with_error(err, COMPTIME_ERR_INVALID_ARG, &msg) }),
+        }
+    })
+    .unwrap_or_else(|| {
+        // SAFETY: caller upholds `err` writability contract.
+        unsafe {
+            fail_with_error(
+                err,
+                COMPTIME_ERR_INTERNAL_PANIC,
+                "internal panic in mandrill_comptime_parse_route_pattern_v1",
+            )
+        }
+    })
+}
+
+/// Validate a Layer-1 `Pipeline` stage's phase (`0=before`, `1=preconditions`, `2=after`,
+/// `3=on_exit`), stage name (`snake_case` and `kebab-case` aliases matching `http.rs`), and
+/// key/value parameter constraints.
+///
+/// Returns [`COMPTIME_OK`] (`0`) on success, [`COMPTIME_ERR_CONFLICT`] (`5`) on incompatible
+/// phase placement, or [`COMPTIME_ERR_INVALID_ARG`] (`1`) on invalid phase/name/parameters.
+///
+/// # Safety
+/// - `name_ptr`, `key_ptr`, and `val_ptr` must be readable for their respective lengths when non-zero.
+/// - `err_ptr` and `err_len` must be writable for their declared capacities when non-null.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn mandrill_comptime_validate_pipeline_stage_v1(
+    phase_code: u32,
+    name_ptr: *const u8,
+    name_len: usize,
+    key_ptr: *const u8,
+    key_len: usize,
+    val_ptr: *const u8,
+    val_len: usize,
+    err_ptr: *mut u8,
+    err_cap: usize,
+    err_len: *mut usize,
+) -> i32 {
+    let err = ErrBuf {
+        ptr: err_ptr,
+        cap: err_cap,
+        len: err_len,
+    };
+    catch_ffi(|| {
+        // SAFETY: caller guarantees input slices are readable for their declared lengths.
+        let name = match unsafe { read_utf8_usize(name_ptr, name_len) } {
+            Ok(s) => s,
+            Err(reason) => {
+                // SAFETY: caller upholds `err` writability contract.
+                return Ok(unsafe {
+                    fail_with_error(
+                        err,
+                        COMPTIME_ERR_INVALID_ARG,
+                        &format!("Invalid pipeline stage name: {reason}"),
+                    )
+                });
+            }
+        };
+        // SAFETY: caller guarantees input slices are readable for their declared lengths.
+        let key = match unsafe { read_utf8_usize(key_ptr, key_len) } {
+            Ok(s) => s,
+            Err(reason) => {
+                // SAFETY: caller upholds `err` writability contract.
+                return Ok(unsafe {
+                    fail_with_error(
+                        err,
+                        COMPTIME_ERR_INVALID_ARG,
+                        &format!("Invalid pipeline stage key: {reason}"),
+                    )
+                });
+            }
+        };
+        // SAFETY: caller guarantees input slices are readable for their declared lengths.
+        let val = match unsafe { read_utf8_usize(val_ptr, val_len) } {
+            Ok(s) => s,
+            Err(reason) => {
+                // SAFETY: caller upholds `err` writability contract.
+                return Ok(unsafe {
+                    fail_with_error(
+                        err,
+                        COMPTIME_ERR_INVALID_ARG,
+                        &format!("Invalid pipeline stage value: {reason}"),
+                    )
+                });
+            }
+        };
+
+        match pipeline::validate_pipeline_stage(phase_code, name, key, val) {
+            Ok(()) => {
+                // SAFETY: caller upholds `err` writability contract.
+                unsafe {
+                    clear_err_len(err);
+                }
+                Ok(COMPTIME_OK)
+            }
+            // SAFETY: caller upholds `err` writability contract.
+            Err((status, msg)) => Ok(unsafe { fail_with_error(err, status, &msg) }),
+        }
+    })
+    .unwrap_or_else(|| {
+        // SAFETY: caller upholds `err` writability contract.
+        unsafe {
+            fail_with_error(
+                err,
+                COMPTIME_ERR_INTERNAL_PANIC,
+                "internal panic in mandrill_comptime_validate_pipeline_stage_v1",
+            )
+        }
+    })
+}
+
+/// Validate and canonicalize an RFC 5646 / `BCP-47` language tag.
+///
+/// Validates via `effect_server_web::localization::CultureId` and applies RFC 5646 §2.1.1 casing
+/// (accepting `'-'` or `'_'`, producing canonical tags such as `en-US`, `fr-FR`, `zh-Hant-TW`,
+/// and `es-419`).
+///
+/// # Safety
+/// - `raw_ptr` must be readable for `raw_len` bytes when non-zero.
+/// - `out_len` must be writable when non-null; `out_ptr` must be writable for `out_cap` bytes when
+///   non-null and `out_cap > 0`.
+/// - `err_ptr` and `err_len` must be writable for their declared capacities when non-null.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn mandrill_comptime_canonicalize_bcp47_v1(
+    raw_ptr: *const u8,
+    raw_len: usize,
+    out_ptr: *mut u8,
+    out_cap: usize,
+    out_len: *mut usize,
+    err_ptr: *mut u8,
+    err_cap: usize,
+    err_len: *mut usize,
+) -> i32 {
+    let err = ErrBuf {
+        ptr: err_ptr,
+        cap: err_cap,
+        len: err_len,
+    };
+    let out = OutBuf {
+        ptr: out_ptr,
+        cap: out_cap,
+        len: out_len,
+    };
+    catch_ffi(|| {
+        // SAFETY: caller guarantees `raw_ptr` is readable for `raw_len` bytes when non-zero.
+        let raw = match unsafe { read_utf8_usize(raw_ptr, raw_len) } {
+            Ok(s) => s,
+            Err(reason) => {
+                // SAFETY: caller upholds `err` writability contract.
+                return Ok(unsafe {
+                    fail_with_error(
+                        err,
+                        COMPTIME_ERR_INVALID_ARG,
+                        &format!("invalid BCP-47 tag: {reason}"),
+                    )
+                });
+            }
+        };
+
+        match locale::canonicalize_bcp47(raw) {
+            // SAFETY: `out` and `err` pointers are validated inside `write_out_bytes_usize`.
+            Ok(canonical) => Ok(unsafe { write_out_bytes_usize(canonical.as_bytes(), out, err) }),
+            // SAFETY: caller upholds `err` writability contract.
+            Err(msg) => Ok(unsafe { fail_with_error(err, COMPTIME_ERR_INVALID_ARG, &msg) }),
+        }
+    })
+    .unwrap_or_else(|| {
+        // SAFETY: caller upholds `err` writability contract.
+        unsafe {
+            fail_with_error(
+                err,
+                COMPTIME_ERR_INTERNAL_PANIC,
+                "internal panic in mandrill_comptime_canonicalize_bcp47_v1",
+            )
+        }
+    })
+}
+
+/// Validate an HTML5/SVG/Datastar tag (`kind == 0`) or attribute (`kind == 1`) identifier using
+/// `effect_html::security` rules.
+///
+/// - When `kind == 0`: validates tag syntax (`^[A-Za-z][A-Za-z0-9-]*$`) and writes `1` into
+///   `*out_is_void` (if non-null) for `HTML5` void elements (`area`, `base`, `br`, `col`, `embed`,
+///   `hr`, `img`, `input`, `link`, `meta`, `param`, `source`, `track`, `wbr`), else `0`.
+/// - When `kind == 1`: validates attribute syntax, rejects inline `on*` event handlers, and
+///   writes `0` into `*out_is_void` (if non-null).
+///
+/// # Safety
+/// - `ident_ptr` must be readable for `ident_len` bytes when non-zero.
+/// - `out_is_void`, `err_ptr`, and `err_len` must be writable when non-null.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn mandrill_comptime_validate_html_ident_v1(
+    kind: u32,
+    ident_ptr: *const u8,
+    ident_len: usize,
+    out_is_void: *mut u8,
+    err_ptr: *mut u8,
+    err_cap: usize,
+    err_len: *mut usize,
+) -> i32 {
+    let err = ErrBuf {
+        ptr: err_ptr,
+        cap: err_cap,
+        len: err_len,
+    };
+    catch_ffi(|| {
+        // SAFETY: caller guarantees `ident_ptr` is readable for `ident_len` bytes when non-zero.
+        let ident = match unsafe { read_utf8_usize(ident_ptr, ident_len) } {
+            Ok(s) => s,
+            Err(reason) => {
+                // SAFETY: caller upholds `err` writability contract.
+                return Ok(unsafe {
+                    fail_with_error(
+                        err,
+                        COMPTIME_ERR_INVALID_ARG,
+                        &format!("invalid HTML identifier: {reason}"),
+                    )
+                });
+            }
+        };
+
+        match html_ident::validate_html_ident(kind, ident) {
+            Ok(is_void) => {
+                if !out_is_void.is_null() {
+                    // SAFETY: caller guarantees `out_is_void` is writable for one `u8` when non-null.
+                    unsafe {
+                        core::ptr::write_unaligned(out_is_void, u8::from(is_void));
+                    }
+                }
+                // SAFETY: caller upholds `err` writability contract.
+                unsafe {
+                    clear_err_len(err);
+                }
+                Ok(COMPTIME_OK)
+            }
+            // SAFETY: caller upholds `err` writability contract.
+            Err(msg) => Ok(unsafe { fail_with_error(err, COMPTIME_ERR_INVALID_ARG, &msg) }),
+        }
+    })
+    .unwrap_or_else(|| {
+        // SAFETY: caller upholds `err` writability contract.
+        unsafe {
+            fail_with_error(
+                err,
+                COMPTIME_ERR_INTERNAL_PANIC,
+                "internal panic in mandrill_comptime_validate_html_ident_v1",
+            )
+        }
+    })
+}
+
+/// Strictly parse RFC 8259 UTF-8 JSON bytes at compile time into the compact binary TLV AST
+/// format (two-phase sizing via `out_ptr`/`out_cap`/`out_len`).
+///
+/// # Safety
+/// - `json_ptr` must be readable for `json_len` bytes when `json_len > 0`.
+/// - `out_len` must be writable when non-null; `out_ptr` must be writable for `out_cap` bytes
+///   when non-null and `out_cap > 0`.
+/// - `err_ptr` and `err_len` must be writable for their declared capacities when non-null.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn mandrill_comptime_parse_json_tlv_v1(
+    json_ptr: *const u8,
+    json_len: usize,
+    max_depth: u32,
+    out_ptr: *mut u8,
+    out_cap: usize,
+    out_len: *mut usize,
+    err_ptr: *mut u8,
+    err_cap: usize,
+    err_len: *mut usize,
+) -> i32 {
+    let err = ErrBuf {
+        ptr: err_ptr,
+        cap: err_cap,
+        len: err_len,
+    };
+    let out = OutBuf {
+        ptr: out_ptr,
+        cap: out_cap,
+        len: out_len,
+    };
+    catch_ffi(|| {
+        // SAFETY: caller guarantees `json_ptr` is readable for `json_len` bytes when non-zero.
+        let json_bytes = match unsafe { read_raw_bytes(json_ptr, json_len as u64) } {
+            Ok(b) => b,
+            Err(reason) => {
+                // SAFETY: caller upholds `err` writability contract.
+                return Ok(unsafe {
+                    fail_with_error(
+                        err,
+                        COMPTIME_ERR_INVALID_ARG,
+                        &format!("invalid JSON input slice: {reason}"),
+                    )
+                });
+            }
+        };
+
+        match json_tlv::parse_json_to_tlv(json_bytes, max_depth) {
+            // SAFETY: `out` and `err` pointers are validated inside `write_out_bytes_usize`.
+            Ok(encoded) => Ok(unsafe { write_out_bytes_usize(&encoded, out, err) }),
+            // SAFETY: caller upholds `err` writability contract.
+            Err(msg) => Ok(unsafe { fail_with_error(err, COMPTIME_ERR_INVALID_ARG, &msg) }),
+        }
+    })
+    .unwrap_or_else(|| {
+        // SAFETY: caller upholds `err` writability contract.
+        unsafe {
+            fail_with_error(
+                err,
+                COMPTIME_ERR_INTERNAL_PANIC,
+                "internal panic in mandrill_comptime_parse_json_tlv_v1",
+            )
+        }
+    })
 }

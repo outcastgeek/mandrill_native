@@ -1,0 +1,46 @@
+[package]
+name = "mandrill-runtime"
+version = "0.1.0"
+edition = "2024"
+rust-version.workspace = true
+publish = false
+
+[lib]
+name = "mandrill_runtime"
+crate-type = ["cdylib", "staticlib", "rlib"]
+
+[dependencies]
+bytes = { workspace = true }
+chrono = { workspace = true }
+cookie = { workspace = true }
+effect = { path = "../effect" }
+effect-cms = { path = "../effect_cms", package = "effect_cms" }
+effect-html = { path = "../effect_html", features = ["server"] }
+effect-otel = { path = "../effect_otel", features = ["server"] }
+effect-rayon = { path = "../effect_rayon" }
+effect-server = { path = "../effect_server" }
+effect-server-identity = { path = "../effect_server_identity", features = ["sqlx-turso"] }
+effect-server-web = { path = "../effect_server_web", features = ["identity", "otel", "sqlx-turso", "prometheus"] }
+effect-sql = { path = "../effect_sql", features = ["turso", "sync", "aws-lc-allocator"] }
+effect-tokio = { path = "../effect_tokio" }
+effect-tracing = { path = "../effect_tracing" }
+futures-util = { workspace = true }
+http = { workspace = true }
+identity_rs = { workspace = true }
+native-interop = { path = "../native_interop" }
+opentelemetry = { workspace = true, features = ["trace", "metrics", "logs"] }
+percent-encoding = { workspace = true }
+prometheus = { workspace = true }
+rayon = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+sqlx = { workspace = true, features = ["migrate", "json", "uuid", "time"] }
+sqlx-turso = { path = "../sqlx_turso", package = "sqlx_turso" }
+time = { workspace = true }
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "time", "net", "sync", "fs", "io-util"] }
+tracing = { workspace = true }
+uuid = { workspace = true, features = ["v4", "v7"] }
+zstd = { workspace = true }
+
+[lints]
+workspace = true

@@ -1,7 +1,11 @@
 //! Compile-time Vite `manifest.json` URL resolution and deterministic static asset
 //! enumeration for pure-Mojo `global_constant()` `.rodata` embedding.
 
-use crate::ffi_util::write_bytes_or_len;
+use crate::ffi_util::{
+    COMPTIME_ERR_BAD_MANIFEST, COMPTIME_ERR_INVALID_ARG, COMPTIME_ERR_MISSING_KEY,
+    COMPTIME_ERR_NOT_FOUND, write_bytes_or_len,
+};
+use http::Uri;
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::OsStr;
@@ -267,6 +271,229 @@ pub fn resolve_vite_url(static_dir: &str, logical_key: &str) -> Result<String, i
     let parsed = Arc::new(parse_manifest_lookup(&manifest_path, fingerprint)?);
     let stored = store_cached_manifest(manifest_path, parsed);
     lookup_manifest_key(&stored, logical_key)
+}
+
+/// Return whether `byte` is an unencoded RFC 3986 §3.3 `pchar` byte
+/// (`unreserved / sub-delims / ":" / "@"`).
+#[must_use]
+const fn is_rfc3986_pchar_unencoded(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric()
+        || matches!(
+            byte,
+            b'-' | b'.'
+                | b'_'
+                | b'~'
+                | b'!'
+                | b'$'
+                | b'&'
+                | b'\''
+                | b'('
+                | b')'
+                | b'*'
+                | b'+'
+                | b','
+                | b';'
+                | b'='
+                | b':'
+                | b'@'
+        )
+}
+
+/// Validate a single non-empty RFC 3986 §3.3 path segment (`segment-nz` or `segment-nz-nc`).
+fn validate_rfc3986_segment(segment: &str, allow_colon: bool, label: &str) -> Result<(), String> {
+    if segment.is_empty() || segment == "." || segment == ".." {
+        return Err(format!("invalid {label} path segment '{segment}'"));
+    }
+    let bytes = segment.as_bytes();
+    let mut i = 0_usize;
+    while let Some(&byte) = bytes.get(i) {
+        if byte == b'%' {
+            let valid_hex = bytes.get(i + 1).is_some_and(u8::is_ascii_hexdigit)
+                && bytes.get(i + 2).is_some_and(u8::is_ascii_hexdigit);
+            if !valid_hex {
+                return Err(format!(
+                    "malformed percent-encoding in {label} path segment '{segment}'"
+                ));
+            }
+            i += 3;
+        } else if is_rfc3986_pchar_unencoded(byte) && (allow_colon || byte != b':') {
+            i += 1;
+        } else {
+            return Err(format!(
+                "invalid RFC 3986 character in {label} path segment '{segment}'"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Validate an absolute `http://` or `https://` CDN URL prefix and join `rel_path`.
+fn join_origin_prefix(prefix: &str, rel_path: &str) -> Result<String, (i32, String)> {
+    let uri = prefix.parse::<Uri>().map_err(|_| {
+        (
+            COMPTIME_ERR_INVALID_ARG,
+            format!("invalid Vite URL prefix URI '{prefix}'"),
+        )
+    })?;
+    let Some(scheme) = uri.scheme_str() else {
+        return Err((
+            COMPTIME_ERR_INVALID_ARG,
+            format!("Vite URL prefix '{prefix}' missing URI scheme"),
+        ));
+    };
+    if !(scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https")) {
+        return Err((
+            COMPTIME_ERR_INVALID_ARG,
+            format!("unsupported Vite URL prefix scheme '{scheme}' (expected http or https)"),
+        ));
+    }
+    let Some(authority) = uri.authority() else {
+        return Err((
+            COMPTIME_ERR_INVALID_ARG,
+            format!("Vite URL prefix '{prefix}' missing authority host"),
+        ));
+    };
+    if authority.as_str().contains('@') {
+        return Err((
+            COMPTIME_ERR_INVALID_ARG,
+            format!("Vite URL prefix '{prefix}' must not contain userinfo '@'"),
+        ));
+    }
+    if uri.query().is_some() {
+        return Err((
+            COMPTIME_ERR_INVALID_ARG,
+            format!("Vite URL prefix '{prefix}' must not contain a query string"),
+        ));
+    }
+
+    let scheme_lower = scheme.to_ascii_lowercase();
+    let raw_path = uri.path();
+    if raw_path.is_empty() || raw_path == "/" {
+        return Ok(format!("{scheme_lower}://{authority}/{rel_path}"));
+    }
+
+    let trimmed = raw_path.strip_suffix('/').unwrap_or(raw_path);
+    let Some(without_root) = trimmed.strip_prefix('/') else {
+        return Err((
+            COMPTIME_ERR_INVALID_ARG,
+            format!("invalid path in Vite URL prefix '{prefix}'"),
+        ));
+    };
+    for seg in without_root.split('/') {
+        validate_rfc3986_segment(seg, true, "Vite URL prefix")
+            .map_err(|msg| (COMPTIME_ERR_INVALID_ARG, msg))?;
+    }
+    Ok(format!("{scheme_lower}://{authority}{trimmed}/{rel_path}"))
+}
+
+/// Join a validated `url_prefix` and resolved manifest relative path with canonical slash
+/// normalization and RFC 3986 §3.3 path-segment validation.
+fn normalize_and_join_vite_url(prefix: &str, rel_path: &str) -> Result<String, (i32, String)> {
+    for seg in rel_path.split('/') {
+        validate_rfc3986_segment(seg, true, "Vite manifest asset")
+            .map_err(|msg| (COMPTIME_ERR_BAD_MANIFEST, msg))?;
+    }
+
+    if prefix.is_empty() {
+        return Ok(rel_path.to_owned());
+    }
+    if prefix
+        .bytes()
+        .any(|b| b <= 0x20 || b == 0x7F || matches!(b, b'\\' | b'?' | b'#'))
+    {
+        return Err((
+            COMPTIME_ERR_INVALID_ARG,
+            format!(
+                "invalid Vite URL prefix '{prefix}': whitespace, controls, '\\', '?', and '#' are prohibited"
+            ),
+        ));
+    }
+
+    let is_http_origin = prefix
+        .get(..7)
+        .is_some_and(|head| head.eq_ignore_ascii_case("http://"))
+        || prefix
+            .get(..8)
+            .is_some_and(|head| head.eq_ignore_ascii_case("https://"));
+    if is_http_origin {
+        return join_origin_prefix(prefix, rel_path);
+    }
+
+    if prefix.starts_with("//") {
+        return Err((
+            COMPTIME_ERR_INVALID_ARG,
+            format!("protocol-relative Vite URL prefix '{prefix}' is prohibited"),
+        ));
+    }
+
+    if let Some(after_slash) = prefix.strip_prefix('/') {
+        if after_slash.is_empty() {
+            return Ok(format!("/{rel_path}"));
+        }
+        let trimmed = prefix.strip_suffix('/').unwrap_or(prefix);
+        let Some(without_root) = trimmed.strip_prefix('/') else {
+            return Err((
+                COMPTIME_ERR_INVALID_ARG,
+                format!("invalid Vite URL prefix '{prefix}'"),
+            ));
+        };
+        for seg in without_root.split('/') {
+            validate_rfc3986_segment(seg, true, "Vite URL prefix")
+                .map_err(|msg| (COMPTIME_ERR_INVALID_ARG, msg))?;
+        }
+        return Ok(format!("{trimmed}/{rel_path}"));
+    }
+
+    let trimmed = prefix.strip_suffix('/').unwrap_or(prefix);
+    for (idx, seg) in trimmed.split('/').enumerate() {
+        validate_rfc3986_segment(seg, idx > 0, "Vite URL prefix")
+            .map_err(|msg| (COMPTIME_ERR_INVALID_ARG, msg))?;
+    }
+    Ok(format!("{trimmed}/{rel_path}"))
+}
+
+/// Verify `<static_dir>/manifest.json`, resolve `logical_key`, and join `url_prefix` + resolved
+/// relative asset path with canonical slash normalization and RFC 3986 path-segment validation.
+///
+/// # Errors
+/// Returns `(COMPTIME_ERR_*, diagnostic)` when inputs are invalid, `manifest.json` is missing
+/// or malformed, `logical_key` is absent, or `url_prefix`/asset segments fail RFC 3986 validation.
+pub fn resolve_vite_full_url(
+    static_dir: &str,
+    url_prefix: &str,
+    logical_key: &str,
+) -> Result<String, (i32, String)> {
+    if static_dir.is_empty() {
+        return Err((
+            COMPTIME_ERR_INVALID_ARG,
+            String::from("Vite static_dir must not be empty"),
+        ));
+    }
+    if logical_key.is_empty() {
+        return Err((
+            COMPTIME_ERR_INVALID_ARG,
+            String::from("Vite logical_key must not be empty"),
+        ));
+    }
+    let rel_path = resolve_vite_url(static_dir, logical_key).map_err(|code| match code {
+        VITE_ERR_MISSING_FILE => (
+            COMPTIME_ERR_NOT_FOUND,
+            format!("Vite manifest.json or static directory not found in '{static_dir}'"),
+        ),
+        VITE_ERR_BAD_JSON => (
+            COMPTIME_ERR_BAD_MANIFEST,
+            format!("malformed Vite manifest.json, symlink violation, or unsafe asset path in '{static_dir}'"),
+        ),
+        VITE_ERR_MISSING_KEY => (
+            COMPTIME_ERR_MISSING_KEY,
+            format!("Vite manifest key '{logical_key}' not found in '{static_dir}/manifest.json'"),
+        ),
+        _ => (
+            COMPTIME_ERR_INVALID_ARG,
+            format!("invalid Vite resolve arguments for '{static_dir}' / '{logical_key}'"),
+        ),
+    })?;
+    normalize_and_join_vite_url(url_prefix, &rel_path)
 }
 
 /// Extracted manifest metadata used while assembling an [`AssetBundle`].

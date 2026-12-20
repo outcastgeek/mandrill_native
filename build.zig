@@ -59,10 +59,69 @@ pub fn build(b: *std.Build) void {
     );
     const comptime_plugin_step = b.step(
         "comptime-plugin",
-        "Build and install host-only mandrill_comptime Mojo 1.3.0 compiler plugin",
+        "Build and install host-only mandrill_comptime compiler plugin",
     );
     comptime_plugin_step.dependOn(&install_comptime_plugin.step);
     const comptime_plugin_libs = [_]std.Build.LazyPath{comptime_plugin.archive};
+
+    // Language-neutral prebuilt Rust Effect<A, E, R> server runtime (`crates/mandrill_runtime`)
+    // packaged for SBCL + Coalton (`cffi`) and other native hosts with 0s Rust compile in App DEV/CI.
+    const mandrill_runtime_cdylib = rust.addWorkspacePackage(host_rust_ctx, .{
+        .name = "mandrill-runtime-cdylib",
+        .package = "mandrill-runtime",
+        .crate_name = "mandrill_runtime",
+        .package_dir = "crates/mandrill_runtime",
+        .kind = .cdylib,
+        .cargo_args = &.{"--offline"},
+    });
+    const mandrill_runtime_staticlib = rust.addWorkspacePackage(host_rust_ctx, .{
+        .name = "mandrill-runtime-staticlib",
+        .package = "mandrill-runtime",
+        .crate_name = "mandrill_runtime",
+        .package_dir = "crates/mandrill_runtime",
+        .kind = .staticlib,
+        .cargo_args = &.{"--offline"},
+    });
+    const install_runtime_cdylib = b.addInstallFile(
+        mandrill_runtime_cdylib.archive,
+        b.fmt("lib/{s}", .{mandrill_runtime_cdylib.filename}),
+    );
+    const install_runtime_staticlib = b.addInstallFile(
+        mandrill_runtime_staticlib.archive,
+        b.fmt("lib/{s}", .{mandrill_runtime_staticlib.filename}),
+    );
+    const install_runtime_header = b.addInstallFile(
+        b.path("crates/mandrill_runtime/include/mandrill_runtime.h"),
+        "include/mandrill_runtime.h",
+    );
+    const runtime_prebuilt_step = b.step(
+        "runtime-prebuilt",
+        "Build and install prebuilt libmandrill_runtime.{dylib,so,a}, mandrill_runtime.h, and libmandrill_comptime_v1",
+    );
+    runtime_prebuilt_step.dependOn(&install_runtime_cdylib.step);
+    runtime_prebuilt_step.dependOn(&install_runtime_staticlib.step);
+    runtime_prebuilt_step.dependOn(&install_runtime_header.step);
+    runtime_prebuilt_step.dependOn(&install_comptime_plugin.step);
+
+    // Pure build orchestrator step for standalone SBCL + Coalton `save-lisp-and-die` apps
+    // (invokes `sbcl` directly on `examples_cl/<app>/build.lisp`; zero Zig codegen!).
+    const cl_app_name = b.option(
+        []const u8,
+        "app",
+        "Common Lisp example app name under examples_cl/ for `zig build cl-app -Dapp=<name>` (default: mer_hello)",
+    ) orelse "mer_hello";
+    const cl_app_cmd = b.addSystemCommand(&.{
+        "sbcl",
+        "--non-interactive",
+        "--load",
+        b.fmt("examples_cl/{s}/build.lisp", .{cl_app_name}),
+    });
+    cl_app_cmd.step.dependOn(runtime_prebuilt_step);
+    const cl_app_step = b.step(
+        "cl-app",
+        "Build standalone SBCL + Coalton binary via examples_cl/<app>/build.lisp (requires -Dapp=<name>)",
+    );
+    cl_app_step.dependOn(&cl_app_cmd.step);
 
     // Unified workspace staticlib (`crates/mojo_effect_bundle`, `--features full`) shared across
     // `effect_server_web` tests, `mer` tests, `mer-hello`, and `mer-cms`.

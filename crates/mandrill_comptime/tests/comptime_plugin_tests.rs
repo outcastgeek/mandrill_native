@@ -15,13 +15,20 @@ use effect_sql_bridge::abi::SqlCapacities;
 use effect_tracing_bridge::abi::{CTracingCapacity, TRACING_SPAN_LEVEL_INFO};
 use mandrill_comptime_v1::{
     AsgiComptimeDemandInput, BRIDGE_ASGI, BRIDGE_IDENTITY, BRIDGE_OTEL, BRIDGE_SQL, BRIDGE_TRACING,
-    BRIDGE_WEB, TURSO_FLAG_CHECK_EXPECTED_PARAMS, TURSO_FLAG_VERIFY_REVERSIBILITY,
-    VITE_ERR_BAD_JSON, VITE_ERR_BUFFER_TOO_SMALL, VITE_ERR_INVALID_ARGS, VITE_ERR_MISSING_FILE,
-    VITE_ERR_MISSING_KEY, VITE_KIND_CONTENT_TYPE, VITE_KIND_COUNT, VITE_KIND_IS_IMMUTABLE,
-    VITE_KIND_RAW_BYTES, VITE_KIND_TOTAL_MIME_BYTES, VITE_KIND_TOTAL_RAW_BYTES,
-    VITE_KIND_TOTAL_URL_BYTES, VITE_KIND_URL_PATH, mandrill_comptime_query_demand_v1,
-    mandrill_comptime_turso_verify_v1, mandrill_comptime_vite_read_asset_v1,
-    mandrill_comptime_vite_resolve_url_v1,
+    BRIDGE_WEB, COMPTIME_ERR_BAD_MANIFEST, COMPTIME_ERR_BUFFER_TOO_SMALL, COMPTIME_ERR_CONFLICT,
+    COMPTIME_ERR_INVALID_ARG, COMPTIME_ERR_MISSING_KEY, COMPTIME_ERR_NOT_FOUND,
+    COMPTIME_HTML_IDENT_ATTR, COMPTIME_HTML_IDENT_TAG, COMPTIME_OK, COMPTIME_PIPELINE_PHASE_AFTER,
+    COMPTIME_PIPELINE_PHASE_BEFORE, COMPTIME_PIPELINE_PHASE_ON_EXIT,
+    COMPTIME_PIPELINE_PHASE_PRECONDITIONS, COMPTIME_ROUTE_FLAG_WILDCARD,
+    TURSO_FLAG_CHECK_EXPECTED_PARAMS, TURSO_FLAG_VERIFY_REVERSIBILITY, VITE_ERR_BAD_JSON,
+    VITE_ERR_BUFFER_TOO_SMALL, VITE_ERR_INVALID_ARGS, VITE_ERR_MISSING_FILE, VITE_ERR_MISSING_KEY,
+    VITE_KIND_CONTENT_TYPE, VITE_KIND_COUNT, VITE_KIND_IS_IMMUTABLE, VITE_KIND_RAW_BYTES,
+    VITE_KIND_TOTAL_MIME_BYTES, VITE_KIND_TOTAL_RAW_BYTES, VITE_KIND_TOTAL_URL_BYTES,
+    VITE_KIND_URL_PATH, mandrill_comptime_canonicalize_bcp47_v1,
+    mandrill_comptime_parse_route_pattern_v1, mandrill_comptime_query_demand_v1,
+    mandrill_comptime_turso_verify_v1, mandrill_comptime_validate_html_ident_v1,
+    mandrill_comptime_validate_pipeline_stage_v1, mandrill_comptime_vite_read_asset_v1,
+    mandrill_comptime_vite_resolve_full_url_v1, mandrill_comptime_vite_resolve_url_v1,
 };
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -914,6 +921,740 @@ fn vite_rejects_bad_json_unsafe_paths_and_symlinks() -> Result<(), String> {
             VITE_ERR_BAD_JSON
         );
     }
+
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Feature 1B: Authoritative Compile-Time Validators & Resolvers
+// ---------------------------------------------------------------------------
+
+fn decode_utf8_slice(buf: &[u8], len: usize) -> Result<String, String> {
+    let slice = buf
+        .get(..len)
+        .ok_or_else(|| format!("length {len} exceeds buffer capacity {}", buf.len()))?;
+    core::str::from_utf8(slice)
+        .map(str::to_owned)
+        .map_err(|err| format!("invalid UTF-8 output: {err}"))
+}
+
+fn call_vite_full_url(
+    static_dir: &str,
+    prefix: &str,
+    key: &str,
+) -> Result<Result<String, (i32, String)>, String> {
+    let mut out_buf = [0_u8; 512];
+    let mut out_len = 0_usize;
+    let mut err_buf = [0_u8; 512];
+    let mut err_len = 0_usize;
+    // SAFETY: stack buffers match declared lengths and capacities.
+    let rc = unsafe {
+        mandrill_comptime_vite_resolve_full_url_v1(
+            static_dir.as_ptr(),
+            static_dir.len(),
+            prefix.as_ptr(),
+            prefix.len(),
+            key.as_ptr(),
+            key.len(),
+            out_buf.as_mut_ptr(),
+            out_buf.len(),
+            &raw mut out_len,
+            err_buf.as_mut_ptr(),
+            err_buf.len(),
+            &raw mut err_len,
+        )
+    };
+    if rc == COMPTIME_OK {
+        assert_eq!(err_len, 0);
+        Ok(Ok(decode_utf8_slice(&out_buf, out_len)?))
+    } else {
+        Ok(Err((rc, decode_utf8_slice(&err_buf, err_len)?)))
+    }
+}
+
+type RouteParseOutcome = Result<(String, String, u32), (i32, String)>;
+
+fn call_parse_route(prefix: &str, pattern: &str) -> Result<RouteParseOutcome, String> {
+    let mut sig_buf = [0_u8; 512];
+    let mut sig_len = 0_usize;
+    let mut params_buf = [0_u8; 512];
+    let mut params_len = 0_usize;
+    let mut flags = u32::MAX;
+    let mut err_buf = [0_u8; 512];
+    let mut err_len = 0_usize;
+    // SAFETY: stack buffers match declared lengths and capacities.
+    let rc = unsafe {
+        mandrill_comptime_parse_route_pattern_v1(
+            prefix.as_ptr(),
+            prefix.len(),
+            pattern.as_ptr(),
+            pattern.len(),
+            sig_buf.as_mut_ptr(),
+            sig_buf.len(),
+            &raw mut sig_len,
+            params_buf.as_mut_ptr(),
+            params_buf.len(),
+            &raw mut params_len,
+            &raw mut flags,
+            err_buf.as_mut_ptr(),
+            err_buf.len(),
+            &raw mut err_len,
+        )
+    };
+    if rc == COMPTIME_OK {
+        assert_eq!(err_len, 0);
+        let sig = decode_utf8_slice(&sig_buf, sig_len)?;
+        let params = decode_utf8_slice(&params_buf, params_len)?;
+        Ok(Ok((sig, params, flags)))
+    } else {
+        Ok(Err((rc, decode_utf8_slice(&err_buf, err_len)?)))
+    }
+}
+
+fn call_validate_pipeline(
+    phase: u32,
+    name: &str,
+    key: &str,
+    val: &str,
+) -> Result<Result<(), (i32, String)>, String> {
+    let mut err_buf = [0_u8; 512];
+    let mut err_len = 0_usize;
+    // SAFETY: stack buffers match declared lengths and capacities.
+    let rc = unsafe {
+        mandrill_comptime_validate_pipeline_stage_v1(
+            phase,
+            name.as_ptr(),
+            name.len(),
+            key.as_ptr(),
+            key.len(),
+            val.as_ptr(),
+            val.len(),
+            err_buf.as_mut_ptr(),
+            err_buf.len(),
+            &raw mut err_len,
+        )
+    };
+    if rc == COMPTIME_OK {
+        assert_eq!(err_len, 0);
+        Ok(Ok(()))
+    } else {
+        Ok(Err((rc, decode_utf8_slice(&err_buf, err_len)?)))
+    }
+}
+
+fn call_canonicalize_bcp47(raw: &str) -> Result<Result<String, (i32, String)>, String> {
+    let mut out_buf = [0_u8; 256];
+    let mut out_len = 0_usize;
+    let mut err_buf = [0_u8; 512];
+    let mut err_len = 0_usize;
+    // SAFETY: stack buffers match declared lengths and capacities.
+    let rc = unsafe {
+        mandrill_comptime_canonicalize_bcp47_v1(
+            raw.as_ptr(),
+            raw.len(),
+            out_buf.as_mut_ptr(),
+            out_buf.len(),
+            &raw mut out_len,
+            err_buf.as_mut_ptr(),
+            err_buf.len(),
+            &raw mut err_len,
+        )
+    };
+    if rc == COMPTIME_OK {
+        assert_eq!(err_len, 0);
+        Ok(Ok(decode_utf8_slice(&out_buf, out_len)?))
+    } else {
+        Ok(Err((rc, decode_utf8_slice(&err_buf, err_len)?)))
+    }
+}
+
+fn call_validate_html_ident(
+    kind: u32,
+    ident: &str,
+) -> Result<Result<u8, (i32, String)>, String> {
+    let mut is_void = 0xFF_u8;
+    let mut err_buf = [0_u8; 512];
+    let mut err_len = 0_usize;
+    // SAFETY: stack buffers match declared lengths and capacities.
+    let rc = unsafe {
+        mandrill_comptime_validate_html_ident_v1(
+            kind,
+            ident.as_ptr(),
+            ident.len(),
+            &raw mut is_void,
+            err_buf.as_mut_ptr(),
+            err_buf.len(),
+            &raw mut err_len,
+        )
+    };
+    if rc == COMPTIME_OK {
+        assert_eq!(err_len, 0);
+        Ok(Ok(is_void))
+    } else {
+        Ok(Err((rc, decode_utf8_slice(&err_buf, err_len)?)))
+    }
+}
+
+#[test]
+fn vite_resolve_full_url_joins_prefixes_validates_rfc3986_and_probes_size() -> Result<(), String> {
+    let tmp = TempTestDir::create("vite-full-url")?;
+    let manifest = r#"{
+        "src/main.ts": { "file": "assets/app-deadbeef.js", "name": "app" },
+        "src/bad.ts": { "file": "assets/bad space.js" }
+    }"#;
+    fs::write(tmp.path().join("manifest.json"), manifest)
+        .map_err(|err| format!("write manifest failed: {err}"))?;
+    let dir = tmp.path_str()?;
+
+    assert_eq!(
+        call_vite_full_url(dir, "", "src/main.ts")?,
+        Ok(String::from("assets/app-deadbeef.js"))
+    );
+    assert_eq!(
+        call_vite_full_url(dir, "/", "src/main.ts")?,
+        Ok(String::from("/assets/app-deadbeef.js"))
+    );
+    assert_eq!(
+        call_vite_full_url(dir, "/static", "src/main.ts")?,
+        Ok(String::from("/static/assets/app-deadbeef.js"))
+    );
+    assert_eq!(
+        call_vite_full_url(dir, "/static/", "src/main.ts")?,
+        Ok(String::from("/static/assets/app-deadbeef.js"))
+    );
+    assert_eq!(
+        call_vite_full_url(dir, "static/", "app")?,
+        Ok(String::from("static/assets/app-deadbeef.js"))
+    );
+    assert_eq!(
+        call_vite_full_url(dir, "https://cdn.example.com", "src/main.ts")?,
+        Ok(String::from("https://cdn.example.com/assets/app-deadbeef.js"))
+    );
+    assert_eq!(
+        call_vite_full_url(dir, "https://cdn.example.com/v1/", "src/main.ts")?,
+        Ok(String::from("https://cdn.example.com/v1/assets/app-deadbeef.js"))
+    );
+
+    // Two-pass size probe (`out_cap == 0`, null `out_ptr`).
+    let mut probed_len = 0_usize;
+    let mut err_buf = [0_u8; 256];
+    let mut err_len = 0_usize;
+    let expected = "/static/assets/app-deadbeef.js";
+    // SAFETY: null `out_ptr` with `out_cap == 0` is explicitly supported for size probing.
+    let probe_rc = unsafe {
+        mandrill_comptime_vite_resolve_full_url_v1(
+            dir.as_ptr(),
+            dir.len(),
+            "/static".as_ptr(),
+            "/static".len(),
+            "src/main.ts".as_ptr(),
+            "src/main.ts".len(),
+            core::ptr::null_mut(),
+            0,
+            &raw mut probed_len,
+            err_buf.as_mut_ptr(),
+            err_buf.len(),
+            &raw mut err_len,
+        )
+    };
+    assert_eq!(probe_rc, COMPTIME_ERR_BUFFER_TOO_SMALL);
+    assert_eq!(probed_len, expected.len());
+    assert!(err_len > 0);
+
+    // Reject missing key, missing directory, unsafe/malformed prefixes, and bad RFC 3986 manifest file.
+    let missing_key = call_vite_full_url(dir, "/static", "src/missing.ts")?;
+    assert!(matches!(missing_key, Err((COMPTIME_ERR_MISSING_KEY, _))));
+
+    let missing_dir = call_vite_full_url("/nonexistent/vite/dir", "/static", "src/main.ts")?;
+    assert!(matches!(missing_dir, Err((COMPTIME_ERR_NOT_FOUND, _))));
+
+    let bad_manifest_seg = call_vite_full_url(dir, "/static", "src/bad.ts")?;
+    assert!(matches!(bad_manifest_seg, Err((COMPTIME_ERR_BAD_MANIFEST, _))));
+
+    for bad_prefix in [
+        "//evil.com/static",
+        "/static//v1",
+        "/static//",
+        "/static/../secret",
+        "/static/./assets",
+        "/static?v=1",
+        "/static#frag",
+        "javascript:alert(1)",
+        "/static/bad space",
+        "/static/%ZZ",
+        "https://user:pass@cdn.example.com/static",
+    ] {
+        let res = call_vite_full_url(dir, bad_prefix, "src/main.ts")?;
+        assert!(
+            matches!(res, Err((COMPTIME_ERR_INVALID_ARG, ref msg)) if !msg.is_empty()),
+            "expected prefix '{bad_prefix}' to be rejected, got {res:?}"
+        );
+    }
+
+    Ok(())
+}
+
+#[test]
+fn parse_route_pattern_validates_normalizes_and_rejects_malformed_patterns() -> Result<(), String> {
+    assert_eq!(
+        call_parse_route("", "/")?,
+        Ok((String::from("/"), String::new(), 0))
+    );
+    assert_eq!(
+        call_parse_route("/api/", "/")?,
+        Ok((String::from("/api"), String::new(), 0))
+    );
+    assert_eq!(
+        call_parse_route("/", "/users/{id}")?,
+        Ok((String::from("/users/{}"), String::from("id"), 0))
+    );
+    assert_eq!(
+        call_parse_route("/{lang}", "/menu/{slug}")?,
+        Ok((String::from("/{}/menu/{}"), String::from("lang\nslug"), 0))
+    );
+    assert_eq!(
+        call_parse_route("/api/", "/orders/{order_id}")?,
+        Ok((String::from("/api/orders/{}"), String::from("order_id"), 0))
+    );
+    assert_eq!(
+        call_parse_route("", "/editorial/*traverse")?,
+        Ok((
+            String::from("/editorial/{*}"),
+            String::from("traverse"),
+            COMPTIME_ROUTE_FLAG_WILDCARD
+        ))
+    );
+    assert_eq!(
+        call_parse_route("/cms", "/files/{*subpath}")?,
+        Ok((
+            String::from("/cms/files/{*}"),
+            String::from("subpath"),
+            COMPTIME_ROUTE_FLAG_WILDCARD
+        ))
+    );
+
+    // Two-pass size probe populates BOTH `out_sig_len` and `out_params_len` + `out_flags`.
+    let mut sig_len = 0_usize;
+    let mut params_len = 0_usize;
+    let mut flags = 0_u32;
+    let mut err_buf = [0_u8; 256];
+    let mut err_len = 0_usize;
+    // SAFETY: null output pointers with zero capacities are valid for probing exact lengths.
+    let probe_rc = unsafe {
+        mandrill_comptime_parse_route_pattern_v1(
+            "/{lang}".as_ptr(),
+            "/{lang}".len(),
+            "/docs/*traverse".as_ptr(),
+            "/docs/*traverse".len(),
+            core::ptr::null_mut(),
+            0,
+            &raw mut sig_len,
+            core::ptr::null_mut(),
+            0,
+            &raw mut params_len,
+            &raw mut flags,
+            err_buf.as_mut_ptr(),
+            err_buf.len(),
+            &raw mut err_len,
+        )
+    };
+    assert_eq!(probe_rc, COMPTIME_ERR_BUFFER_TOO_SMALL);
+    assert_eq!(sig_len, "/{}/docs/{*}".len());
+    assert_eq!(params_len, "lang\ntraverse".len());
+    assert_eq!(flags, COMPTIME_ROUTE_FLAG_WILDCARD);
+
+    // Reject empty pattern, missing leading '/', unclosed '{', stray '}', empty '{}',
+    // duplicate captures, invalid capture chars, non-terminal wildcards, '?', '#', empty segments.
+    for (prefix, pattern) in [
+        ("", ""),
+        ("", "users"),
+        ("api", "/users"),
+        ("", "/users/{id"),
+        ("", "/users/id}"),
+        ("", "/users/{}"),
+        ("", "/users/{*}"),
+        ("", "/users/*"),
+        ("", "/users/{bad-name}"),
+        ("", "/users/{a}{b}"),
+        ("", "/users/{id}/posts/{id}"),
+        ("/{id}", "/posts/{id}"),
+        ("", "/files/*rest/more"),
+        ("", "/files/{*rest}/more"),
+        ("/files/*rest", "/more"),
+        ("", "/items?x=1"),
+        ("", "/items#top"),
+        ("", "/items/bad seg"),
+        ("", "/items//sub"),
+        ("", "/items/"),
+        ("/api//", "/users"),
+    ] {
+        let res = call_parse_route(prefix, pattern)?;
+        assert!(
+            matches!(res, Err((COMPTIME_ERR_INVALID_ARG, ref msg)) if !msg.is_empty()),
+            "expected ({prefix:?}, {pattern:?}) to fail, got {res:?}"
+        );
+    }
+
+    Ok(())
+}
+
+#[test]
+fn validate_pipeline_stage_accepts_valid_phases_and_aliases() -> Result<(), String> {
+    // Valid stages across all 4 phases (both snake_case and kebab-case aliases).
+    for (phase, name, key, val) in [
+        (COMPTIME_PIPELINE_PHASE_BEFORE, "security_headers", "", ""),
+        (COMPTIME_PIPELINE_PHASE_BEFORE, "security-headers", "", ""),
+        (COMPTIME_PIPELINE_PHASE_AFTER, "security_headers", "", ""),
+        (COMPTIME_PIPELINE_PHASE_AFTER, "security-headers", "", ""),
+        (
+            COMPTIME_PIPELINE_PHASE_BEFORE,
+            "pinned_localization",
+            "catalog",
+            "cafe",
+        ),
+        (
+            COMPTIME_PIPELINE_PHASE_BEFORE,
+            "pinned-localization",
+            "catalog",
+            "cafe",
+        ),
+        (COMPTIME_PIPELINE_PHASE_BEFORE, "csp_nonce", "", ""),
+        (COMPTIME_PIPELINE_PHASE_BEFORE, "csp-nonce", "", ""),
+        (COMPTIME_PIPELINE_PHASE_BEFORE, "locale_extract", "", ""),
+        (COMPTIME_PIPELINE_PHASE_BEFORE, "body_limit", "", "1048576"),
+        (COMPTIME_PIPELINE_PHASE_BEFORE, "body-limit", "", "65536"),
+        (
+            COMPTIME_PIPELINE_PHASE_PRECONDITIONS,
+            "etag_preconditions",
+            "",
+            "",
+        ),
+        (
+            COMPTIME_PIPELINE_PHASE_PRECONDITIONS,
+            "etag-preconditions",
+            "",
+            "",
+        ),
+        (COMPTIME_PIPELINE_PHASE_AFTER, "etag", "", ""),
+        (
+            COMPTIME_PIPELINE_PHASE_AFTER,
+            "compression",
+            "encoding",
+            "zstd",
+        ),
+        (
+            COMPTIME_PIPELINE_PHASE_AFTER,
+            "output_cache",
+            "policy",
+            "menu",
+        ),
+        (
+            COMPTIME_PIPELINE_PHASE_AFTER,
+            "output-cache",
+            "policy",
+            "menu",
+        ),
+        (
+            COMPTIME_PIPELINE_PHASE_AFTER,
+            "cache_control",
+            "",
+            "public, max-age=60",
+        ),
+        (
+            COMPTIME_PIPELINE_PHASE_AFTER,
+            "cache-control",
+            "",
+            "no-store",
+        ),
+        (
+            COMPTIME_PIPELINE_PHASE_AFTER,
+            "set_header",
+            "x-frame-options",
+            "DENY",
+        ),
+        (
+            COMPTIME_PIPELINE_PHASE_AFTER,
+            "set-header",
+            "x-app",
+            "mandrill",
+        ),
+        (
+            COMPTIME_PIPELINE_PHASE_ON_EXIT,
+            "metrics",
+            "namespace",
+            "cafe",
+        ),
+        (COMPTIME_PIPELINE_PHASE_ON_EXIT, "audit", "", ""),
+        (COMPTIME_PIPELINE_PHASE_ON_EXIT, "access_log", "", ""),
+        (COMPTIME_PIPELINE_PHASE_ON_EXIT, "access-log", "", ""),
+        (
+            COMPTIME_PIPELINE_PHASE_AFTER,
+            "custom-stage",
+            "x-custom",
+            "ok",
+        ),
+    ] {
+        let res = call_validate_pipeline(phase, name, key, val)?;
+        assert_eq!(res, Ok(()), "expected ({phase}, {name}) to succeed");
+    }
+
+    Ok(())
+}
+
+#[test]
+fn validate_pipeline_stage_rejects_conflicts_and_invalid_parameters() -> Result<(), String> {
+    // Incompatible phase placements return `COMPTIME_ERR_CONFLICT` with "Invalid pipeline stage".
+    for (phase, name) in [
+        (COMPTIME_PIPELINE_PHASE_BEFORE, "compression"),
+        (COMPTIME_PIPELINE_PHASE_BEFORE, "output-cache"),
+        (COMPTIME_PIPELINE_PHASE_BEFORE, "set_header"),
+        (COMPTIME_PIPELINE_PHASE_BEFORE, "etag"),
+        (COMPTIME_PIPELINE_PHASE_BEFORE, "metrics"),
+        (COMPTIME_PIPELINE_PHASE_PRECONDITIONS, "security_headers"),
+        (COMPTIME_PIPELINE_PHASE_ON_EXIT, "security-headers"),
+        (COMPTIME_PIPELINE_PHASE_AFTER, "pinned_localization"),
+        (COMPTIME_PIPELINE_PHASE_AFTER, "body_limit"),
+        (COMPTIME_PIPELINE_PHASE_AFTER, "etag_preconditions"),
+        (COMPTIME_PIPELINE_PHASE_AFTER, "access-log"),
+    ] {
+        let res = call_validate_pipeline(phase, name, "", "")?;
+        assert!(
+            matches!(res, Err((COMPTIME_ERR_CONFLICT, ref msg)) if msg.contains("Invalid pipeline stage")),
+            "expected phase conflict for ({phase}, {name}), got {res:?}"
+        );
+    }
+
+    // Invalid phase codes, names, CTL/CR/LF headers, empty set_header/cache_control, bad body_limit.
+    for (phase, name, key, val) in [
+        (4, "compression", "", ""),
+        (COMPTIME_PIPELINE_PHASE_BEFORE, "", "", ""),
+        (COMPTIME_PIPELINE_PHASE_BEFORE, "bad stage", "", ""),
+        (COMPTIME_PIPELINE_PHASE_AFTER, "set_header", "", "val"),
+        (
+            COMPTIME_PIPELINE_PHASE_AFTER,
+            "set_header",
+            "bad header",
+            "val",
+        ),
+        (
+            COMPTIME_PIPELINE_PHASE_AFTER,
+            "set_header",
+            "x-ok",
+            "bad\r\nvalue",
+        ),
+        (
+            COMPTIME_PIPELINE_PHASE_AFTER,
+            "set_header",
+            "x-bad\n",
+            "val",
+        ),
+        (COMPTIME_PIPELINE_PHASE_AFTER, "cache_control", "", ""),
+        (COMPTIME_PIPELINE_PHASE_BEFORE, "body_limit", "", ""),
+        (COMPTIME_PIPELINE_PHASE_BEFORE, "body_limit", "", "0"),
+        (COMPTIME_PIPELINE_PHASE_BEFORE, "body_limit", "", "-10"),
+        (COMPTIME_PIPELINE_PHASE_BEFORE, "body_limit", "", "abc"),
+        (
+            COMPTIME_PIPELINE_PHASE_ON_EXIT,
+            "metrics",
+            "namespace",
+            "bad\nval",
+        ),
+    ] {
+        let res = call_validate_pipeline(phase, name, key, val)?;
+        assert!(
+            matches!(res, Err((COMPTIME_ERR_INVALID_ARG, ref msg)) if !msg.is_empty()),
+            "expected invalid arg for ({phase}, {name}, {key:?}, {val:?}), got {res:?}"
+        );
+    }
+
+    Ok(())
+}
+
+#[test]
+fn canonicalize_bcp47_normalizes_subtags_and_rejects_invalid_tags() -> Result<(), String> {
+    for (raw, expected) in [
+        ("en", "en"),
+        ("en-us", "en-US"),
+        ("EN_US", "en-US"),
+        ("fr-fr", "fr-FR"),
+        ("FR_fr", "fr-FR"),
+        ("zh-hant-tw", "zh-Hant-TW"),
+        ("ZH_HANT_TW", "zh-Hant-TW"),
+        ("es-419", "es-419"),
+        ("ES_419", "es-419"),
+        ("sr-cyrl-rs", "sr-Cyrl-RS"),
+        ("de-de-u-co-phonebk", "de-DE-u-co-phonebk"),
+        ("en-ca-x-ca", "en-CA-x-ca"),
+        ("az-latn-x-latn", "az-Latn-x-latn"),
+        ("zh-yue-hant-hk", "zh-yue-Hant-HK"),
+        ("en-gb-oed", "en-GB-oed"),
+    ] {
+        assert_eq!(
+            call_canonicalize_bcp47(raw)?,
+            Ok(String::from(expected)),
+            "failed canonicalizing '{raw}'"
+        );
+    }
+
+    // Two-pass size probe.
+    let mut probed_len = 0_usize;
+    let mut err_buf = [0_u8; 256];
+    let mut err_len = 0_usize;
+    // SAFETY: null `out_ptr` with `out_cap == 0` probes exact output length.
+    let probe_rc = unsafe {
+        mandrill_comptime_canonicalize_bcp47_v1(
+            "zh_hant_tw".as_ptr(),
+            "zh_hant_tw".len(),
+            core::ptr::null_mut(),
+            0,
+            &raw mut probed_len,
+            err_buf.as_mut_ptr(),
+            err_buf.len(),
+            &raw mut err_len,
+        )
+    };
+    assert_eq!(probe_rc, COMPTIME_ERR_BUFFER_TOO_SMALL);
+    assert_eq!(probed_len, "zh-Hant-TW".len());
+
+    for invalid in [
+        "",
+        " en-US",
+        "-en",
+        "en-",
+        "_en",
+        "en_",
+        "en--US",
+        "en__US",
+        "en-_US",
+        "e",
+        "123-US",
+        "abcdefghi",
+        "en-US-a",
+        "en-US-u-ca-u-co",
+        "en-US-1994-1994",
+        "en/US",
+        "en.US",
+    ] {
+        let res = call_canonicalize_bcp47(invalid)?;
+        assert!(
+            matches!(res, Err((COMPTIME_ERR_INVALID_ARG, ref msg)) if !msg.is_empty()),
+            "expected BCP-47 tag '{invalid}' to be rejected, got {res:?}"
+        );
+    }
+
+    Ok(())
+}
+
+#[test]
+fn validate_html_ident_checks_tags_void_elements_and_rejects_inline_handlers() -> Result<(), String>
+{
+    // All 14 HTML5 void elements must report `out_is_void == 1` (case-insensitive).
+    for void_tag in [
+        "area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param",
+        "source", "track", "wbr", "BR", "IMG", "Input",
+    ] {
+        assert_eq!(
+            call_validate_html_ident(COMPTIME_HTML_IDENT_TAG, void_tag)?,
+            Ok(1),
+            "expected void tag '{void_tag}' to set is_void=1"
+        );
+    }
+
+    // Standard, SVG, and custom elements report `out_is_void == 0`.
+    for non_void_tag in ["div", "span", "section", "h1", "svg", "ui-dialog", "my-card"] {
+        assert_eq!(
+            call_validate_html_ident(COMPTIME_HTML_IDENT_TAG, non_void_tag)?,
+            Ok(0),
+            "expected non-void tag '{non_void_tag}' to set is_void=0"
+        );
+    }
+
+    // Invalid tags rejected.
+    for bad_tag in [
+        "",
+        "1div",
+        "-div",
+        "div onclick=1",
+        "div>script",
+        "div_bad",
+        "div:ns",
+        "div/x",
+        "<div",
+    ] {
+        let res = call_validate_html_ident(COMPTIME_HTML_IDENT_TAG, bad_tag)?;
+        assert!(
+            matches!(res, Err((COMPTIME_ERR_INVALID_ARG, ref msg)) if !msg.is_empty()),
+            "expected tag '{bad_tag}' to be rejected, got {res:?}"
+        );
+    }
+
+    // Valid HTML5, ARIA, SVG, and Datastar attributes succeed with `out_is_void == 0`.
+    for good_attr in [
+        "id",
+        "class",
+        "href",
+        "aria-label",
+        "data-on:click",
+        "data-on:keydown__window",
+        "data-attr:aria-expanded",
+        "xlink:href",
+        "shadowrootmode",
+    ] {
+        assert_eq!(
+            call_validate_html_ident(COMPTIME_HTML_IDENT_ATTR, good_attr)?,
+            Ok(0),
+            "expected attribute '{good_attr}' to be accepted"
+        );
+    }
+
+    // Inline `on*` handlers and malformed attributes rejected.
+    for bad_attr in [
+        "",
+        "on",
+        "onclick",
+        "ONCLICK",
+        "onLoad",
+        "onerror",
+        "onmouseover",
+        "bad attr",
+        "a=b",
+        "a>b",
+        "a<b",
+        "a/b",
+        "a\"b",
+        "a'b",
+        "a\nb",
+        "a\tb",
+        "a\x7fb",
+    ] {
+        let res = call_validate_html_ident(COMPTIME_HTML_IDENT_ATTR, bad_attr)?;
+        assert!(
+            matches!(res, Err((COMPTIME_ERR_INVALID_ARG, ref msg)) if !msg.is_empty()),
+            "expected attribute '{bad_attr}' to be rejected, got {res:?}"
+        );
+    }
+
+    // Unknown kind rejected.
+    let bad_kind = call_validate_html_ident(2, "div")?;
+    assert!(matches!(bad_kind, Err((COMPTIME_ERR_INVALID_ARG, _))));
+
+    // Nullable `out_is_void` works cleanly for attribute validation.
+    let mut err_buf = [0_u8; 128];
+    let mut err_len = 0_usize;
+    // SAFETY: `out_is_void` is explicitly nullable; `err_buf` matches `err_buf.len()`.
+    let rc_null_void = unsafe {
+        mandrill_comptime_validate_html_ident_v1(
+            COMPTIME_HTML_IDENT_ATTR,
+            "data-on:click".as_ptr(),
+            "data-on:click".len(),
+            core::ptr::null_mut(),
+            err_buf.as_mut_ptr(),
+            err_buf.len(),
+            &raw mut err_len,
+        )
+    };
+    assert_eq!(rc_null_void, COMPTIME_OK);
+    assert_eq!(err_len, 0);
 
     Ok(())
 }

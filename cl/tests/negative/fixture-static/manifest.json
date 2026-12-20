@@ -1,0 +1,7 @@
+{
+  "src/app.css": {
+    "file": "assets/app-deadbeef.css",
+    "isEntry": true,
+    "name": "app"
+  }
+}

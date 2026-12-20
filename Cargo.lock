@@ -3184,17 +3184,62 @@ name = "mandrill-comptime"
 version = "0.1.0"
 dependencies = [
  "asgi-server-core",
+ "effect",
+ "effect-html",
  "effect-otel-mojo-bridge",
+ "effect-server",
  "effect-server-identity-mojo-bridge",
+ "effect-server-web",
  "effect-server-web-mojo-bridge",
  "effect-sql",
  "effect-sql-mojo-bridge",
+ "effect-tokio",
  "effect-tracing-mojo-bridge",
+ "effect_cms",
+ "http",
  "native-interop",
+ "rayon",
  "serde_json",
  "sqlx-turso-sqlx",
  "sqlx_turso",
  "tokio",
+]
+
+[[package]]
+name = "mandrill-runtime"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "chrono",
+ "cookie",
+ "effect",
+ "effect-html",
+ "effect-otel",
+ "effect-rayon",
+ "effect-server",
+ "effect-server-identity",
+ "effect-server-web",
+ "effect-sql",
+ "effect-tokio",
+ "effect-tracing",
+ "effect_cms",
+ "futures-util",
+ "http",
+ "identity_rs",
+ "native-interop",
+ "opentelemetry",
+ "percent-encoding",
+ "prometheus",
+ "rayon",
+ "serde_json",
+ "sha2 0.11.1",
+ "sqlx-turso-sqlx",
+ "sqlx_turso",
+ "time",
+ "tokio",
+ "tracing",
+ "uuid",
+ "zstd 0.14.3",
 ]
 
 [[package]]

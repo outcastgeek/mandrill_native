@@ -1,0 +1,36 @@
+;;;; cl/effect/effect.asd
+;;;;
+;;;; Core Coalton 0.2 Effect :r :e :a library mirroring `crates/effect`.
+;;;; Brain, typing, composition, and cooperative fiber scheduling live in SBCL/Coalton;
+;;;; all external/runtime I/O, clocks, cron, regional caching, CSPRNG, JSON writers,
+;;;; metrics, and outbound HTTP route strictly through `mandrill-ffi` -> `libmandrill_runtime`.
+
+(asdf:defsystem "effect"
+  :description "Statically typed Effect :r :e :a, 5-channel Exit, Scope, Fibers, Concurrency, Schema, Schedule, Regional Cache, Services, Outbound HTTP Client, and Compile-Time Budget Verification in SBCL 2.6 + Coalton 0.2"
+  :version "0.1.0"
+  :depends-on ("coalton"
+               "mandrill-ffi"
+               "babel"
+               "alexandria"
+               "bordeaux-threads")
+  :serial t
+  :components
+  ((:file "package")
+   (:file "macro-foundry")
+   (:file "macros")
+   (:file "runtime-ffi")
+   (:file "trampoline")
+   (:file "sync-primitives")
+   (:file "json-codec")
+   (:file "exit")
+   (:file "effect")
+   (:file "scope")
+   (:file "capabilities")
+   (:file "fiber")
+   (:file "concurrency")
+   (:file "schema")
+   (:file "schedule")
+   (:file "cache")
+   (:file "services")
+   (:file "http-client")
+   (:file "budget")))

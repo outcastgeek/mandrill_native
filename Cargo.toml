@@ -27,6 +27,7 @@ members = [
     "crates/mojo_program_allocator",
     "crates/mojo_effect_bundle",
     "crates/mandrill_comptime",
+    "crates/mandrill_runtime",
     "mpkgs/asgi/rust",
     "mpkgs/effect_tracing/rust",
     "mpkgs/effect_otel/rust",
