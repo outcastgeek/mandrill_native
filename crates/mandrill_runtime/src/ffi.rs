@@ -180,45 +180,48 @@ pub const unsafe fn write_out_str(
     unsafe { write_out_bytes(src.as_bytes(), out_ptr, out_cap, out_len) }
 }
 
+/// Caller-owned two-phase output buffer descriptor for `write_two_out_bytes`.
+pub struct OutBuf<'a> {
+    pub src: &'a [u8],
+    pub ptr: *mut u8,
+    pub cap: usize,
+    pub len: *mut usize,
+}
+
 /// Write two output buffers atomically, reporting both exact lengths on underbudget in one round-trip.
 ///
 /// # Safety
-/// Both `out_len` pointers must be non-null and writable; non-empty capacities must have valid writable pointers.
-#[allow(clippy::too_many_arguments)]
+/// Both `len` pointers must be non-null and writable; non-empty capacities must have valid writable pointers.
 pub const unsafe fn write_two_out_bytes(
-    src1: &[u8],
-    out_ptr1: *mut u8,
-    out_cap1: usize,
-    out_len1: *mut usize,
-    src2: &[u8],
-    out_ptr2: *mut u8,
-    out_cap2: usize,
-    out_len2: *mut usize,
+    first: &OutBuf<'_>,
+    second: &OutBuf<'_>,
 ) -> Result<(), MandrillStatus> {
-    if out_len1.is_null() || out_len2.is_null() {
+    if first.len.is_null() || second.len.is_null() {
         return Err(MandrillStatus::InvalidArg);
     }
     // SAFETY: both length pointers checked non-null and guaranteed writable.
     unsafe {
-        out_len1.write(src1.len());
-        out_len2.write(src2.len());
+        first.len.write(first.src.len());
+        second.len.write(second.src.len());
     }
-    if out_cap1 < src1.len() || out_cap2 < src2.len() {
+    if first.cap < first.src.len() || second.cap < second.src.len() {
         return Err(MandrillStatus::MemoryUnderbudget);
     }
-    if !src1.is_empty() {
-        if out_ptr1.is_null() {
+    if !first.src.is_empty() {
+        if first.ptr.is_null() {
             return Err(MandrillStatus::InvalidArg);
         }
-        // SAFETY: `out_ptr1` has at least `src1.len()` writable bytes.
-        unsafe { core::ptr::copy_nonoverlapping(src1.as_ptr(), out_ptr1, src1.len()) };
+        // SAFETY: `first.ptr` has at least `first.src.len()` writable bytes.
+        unsafe { core::ptr::copy_nonoverlapping(first.src.as_ptr(), first.ptr, first.src.len()) };
     }
-    if !src2.is_empty() {
-        if out_ptr2.is_null() {
+    if !second.src.is_empty() {
+        if second.ptr.is_null() {
             return Err(MandrillStatus::InvalidArg);
         }
-        // SAFETY: `out_ptr2` has at least `src2.len()` writable bytes.
-        unsafe { core::ptr::copy_nonoverlapping(src2.as_ptr(), out_ptr2, src2.len()) };
+        // SAFETY: `second.ptr` has at least `second.src.len()` writable bytes.
+        unsafe {
+            core::ptr::copy_nonoverlapping(second.src.as_ptr(), second.ptr, second.src.len());
+        }
     }
     Ok(())
 }
@@ -341,7 +344,8 @@ pub unsafe fn run_ffi_rt(
             Ok(rt) => Ok(match body(rt) {
                 Ok(()) => MandrillStatus::Ok.as_i32(),
                 Err((status, msg)) => {
-                    rt.record_error(subsystem, status, 0, 0, 0, msg);
+                    let (trace_id_hi, trace_id_lo, span_id) = rt.env.current_trace_ids();
+                    rt.record_error(subsystem, status, trace_id_hi, trace_id_lo, span_id, msg);
                     status.as_i32()
                 }
             }),

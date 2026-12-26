@@ -105,14 +105,23 @@
                                (identity-signing-key nil)
                                (cookie-secure nil cookie-secure-supplied)
                                (locale-default nil)
+                               (log-filter nil log-filter-supplied)
+                               (trace-event-ring nil trace-event-ring-supplied)
+                               (console-logs nil console-logs-supplied)
+                               (log-format nil log-format-supplied)
+                               (otel-exporter nil otel-exporter-supplied)
+                               (otlp-endpoint nil otlp-endpoint-supplied)
+                               (otel-service-name nil otel-service-name-supplied)
+                               (otel-log-routing nil otel-log-routing-supplied)
+                               (otel-shutdown-budget-ms nil otel-shutdown-budget-ms-supplied)
                                (context nil context-supplied) (context-fn nil)
                                (workers 2) (batch-size 16) (poll-timeout-ms 25)
                                (reopen-runtime nil) (on-ready nil)
                                (request-handler nil) (shutdown-after-ready nil))
   "Start the live MER HTTP/1.1 + Streaming + SSE + WebSocket server for APP-OR-NAME,
    delegating the unified `EventRing` + `FiberScheduler` transport directly to
-   `effect-ring:serve` with optional Turso MVCC `SqlPool` + `identity_rs` initialization
-   and deterministic 0-leak teardown (never runs implicit migrations or seeds)."
+   `effect-ring:serve` with optional Turso MVCC `SqlPool` + `identity_rs` + OTel/Tracing
+   initialization and deterministic 0-leak teardown (never runs implicit migrations or seeds)."
   (let* ((spec (if (mer-internal:mer-app-spec-p app-or-name) app-or-name (mer:lookup-app app-or-name)))
          (budget (or budget-override (and spec (mer-internal:mer-app-spec-budget-plist spec)))))
     (unless spec   (error "mer-cli:serve: unknown MER app ~S" app-or-name))
@@ -121,6 +130,20 @@
            (eff-max-conns (%derive-app-max-connections spec max-connections max-connections-supplied))
            (sql-enabled-p (and (listp budget) (plusp (or (getf budget :sql-bytes) 0))))
            (id-enabled-p  (and (listp budget) (plusp (or (getf budget :identity-bytes) 0))))
+           (telemetry-enabled-p (and (listp budget)
+                                     (or (plusp (or (getf budget :otel-bytes) 0))
+                                         (plusp (or (getf budget :tracing-bytes) 0)))))
+           (telemetry-args
+             (append
+              (when log-filter-supplied             (list :log-filter log-filter))
+              (when trace-event-ring-supplied       (list :trace-event-ring trace-event-ring))
+              (when console-logs-supplied           (list :console-logs console-logs))
+              (when log-format-supplied             (list :log-format log-format))
+              (when otel-exporter-supplied          (list :exporter otel-exporter))
+              (when otlp-endpoint-supplied          (list :otlp-endpoint otlp-endpoint))
+              (when otel-service-name-supplied      (list :service-name otel-service-name))
+              (when otel-log-routing-supplied       (list :log-routing otel-log-routing))
+              (when otel-shutdown-budget-ms-supplied (list :shutdown-budget-ms otel-shutdown-budget-ms))))
            (banner-name   (string-downcase (string-trim '(#\*) (symbol-name (mer-internal:mer-app-spec-name spec)))))
            (ctx-fn        (cond
                             (context-fn context-fn)
@@ -133,6 +156,7 @@
            (bootstrap-fn
              (lambda (rt-handle rt-raw cancel-tok route-id->name)
                (setf rt-raw-ref rt-raw)
+               (apply #'mer-internal:bootstrap-app-telemetry-runtime! rt-raw spec telemetry-args)
                (mer-internal:%register-app-routes-and-pipeline! rt-raw spec route-id->name)
                (mer-internal:bootstrap-app-web-runtime! rt-raw spec)
                (mer-internal:bootstrap-app-cms-runtime! rt-handle cancel-tok spec)))
@@ -179,7 +203,9 @@
            (on-stop-fn
              (lambda ()
                (when (and rt-raw-ref pool-id)
-                 (ignore-errors (effect-sql-internal:sql-pool-close rt-raw-ref pool-id))))))
+                 (ignore-errors (effect-sql-internal:sql-pool-close rt-raw-ref pool-id)))
+               (when (and rt-raw-ref telemetry-enabled-p)
+                 (ignore-errors (effect-otel-internal:otel-shutdown-providers rt-raw-ref))))))
       (if shutdown-after-ready
           (effect-ring:with-server (srv nil
                                         :budget               budget
@@ -416,7 +442,41 @@
                           (sb-ext:posix-getenv "MER_IDENTITY_SIGNING_KEY")))
               (max-conns-raw (%find-flag-value rest-args "--max-connections"))
               (has-sec-flag (not (null (member "--cookie-secure" rest-args :test #'string=))))
-              (has-nosec-flag (not (null (member "--no-cookie-secure" rest-args :test #'string=)))))
+              (has-nosec-flag (not (null (member "--no-cookie-secure" rest-args :test #'string=))))
+              (resolved-spec (cond
+                               ((mer-internal:mer-app-spec-p app) app)
+                               ((symbolp app) (mer:lookup-app app))
+                               (t nil)))
+              (eff-budget (or budget (and resolved-spec (mer-internal:mer-app-spec-budget-plist resolved-spec))))
+              (telemetry-budgeted-p (and (listp eff-budget)
+                                         (or (plusp (or (getf eff-budget :otel-bytes) 0))
+                                             (plusp (or (getf eff-budget :tracing-bytes) 0)))))
+              (flag-log-filter (%find-flag-value rest-args "--log-filter"))
+              (env-mer-filter (sb-ext:posix-getenv "MER_LOG_FILTER"))
+              (env-rust-log (sb-ext:posix-getenv "RUST_LOG"))
+              (eff-log-filter (cond
+                                (flag-log-filter flag-log-filter)
+                                ((and env-mer-filter (plusp (length env-mer-filter))) env-mer-filter)
+                                ((and telemetry-budgeted-p env-rust-log (plusp (length env-rust-log))) env-rust-log)
+                                (t nil)))
+              (has-trace-ring (not (null (member "--trace-event-ring" rest-args :test #'string=))))
+              (has-console-logs (not (null (member "--console-logs" rest-args :test #'string=))))
+              (log-format-raw (%find-flag-value rest-args "--log-format"))
+              (exporter-raw (%find-flag-value rest-args "--otel-exporter"))
+              (flag-endpoint (%find-flag-value rest-args "--otel-endpoint"))
+              (env-endpoint (sb-ext:posix-getenv "OTEL_EXPORTER_OTLP_ENDPOINT"))
+              (eff-endpoint (cond
+                              (flag-endpoint flag-endpoint)
+                              ((and telemetry-budgeted-p env-endpoint (plusp (length env-endpoint))) env-endpoint)
+                              (t nil)))
+              (flag-svc (%find-flag-value rest-args "--otel-service-name"))
+              (env-svc (sb-ext:posix-getenv "OTEL_SERVICE_NAME"))
+              (eff-svc (cond
+                         (flag-svc flag-svc)
+                         ((and telemetry-budgeted-p env-svc (plusp (length env-svc))) env-svc)
+                         (t nil)))
+              (log-routing-raw (%find-flag-value rest-args "--otel-log-routing"))
+              (shutdown-budget-raw (%find-flag-value rest-args "--otel-shutdown-budget-ms")))
          (multiple-value-bind (env-csec env-csec-set)
              (%parse-env-bool (sb-ext:posix-getenv "MER_COOKIE_SECURE"))
            (apply #'serve-app app
@@ -428,6 +488,15 @@
                   :shutdown-after-ready shutdown-after-ready
                   (append
                    (when max-conns-raw (list :max-connections (parse-integer max-conns-raw)))
+                   (when eff-log-filter (list :log-filter eff-log-filter))
+                   (when has-trace-ring (list :trace-event-ring t))
+                   (when has-console-logs (list :console-logs t))
+                   (when log-format-raw (list :log-format log-format-raw))
+                   (when exporter-raw (list :otel-exporter exporter-raw))
+                   (when eff-endpoint (list :otlp-endpoint eff-endpoint))
+                   (when eff-svc (list :otel-service-name eff-svc))
+                   (when log-routing-raw (list :otel-log-routing log-routing-raw))
+                   (when shutdown-budget-raw (list :otel-shutdown-budget-ms (parse-integer shutdown-budget-raw)))
                    (cond
                      (has-sec-flag   (list :cookie-secure t))
                      (has-nosec-flag (list :cookie-secure nil))
@@ -587,7 +656,7 @@
       (format out "  migrate-recover --db-url <path> --step-applied <t|f> Recover dirty migration~%"))
     (when has-seed
       (format out "  seed            --db-url <path> [--identity-signing-key <key>] Idempotently seed application data~%"))
-    (format out "  serve           --bind <host:port> [--db-url <path>] [--max-connections <n>] [--identity-signing-key <key>] [--cookie-secure|--no-cookie-secure] [--shutdown-after-ready]~%")))
+    (format out "  serve           --bind <host:port> [--db-url <path>] [--max-connections <n>] [--identity-signing-key <key>] [--cookie-secure|--no-cookie-secure] [--log-filter <expr>] [--trace-event-ring] [--console-logs] [--log-format <text|json>] [--otel-exporter <ring-only|console|json|otlp>] [--otel-service-name <name>] [--otel-log-routing <native-events-as-logs|effect-logs-only>] [--otel-shutdown-budget-ms <ms>] [--shutdown-after-ready]~%")))
 
 (defun build-app-binary (&key output name system app migrations cli-main
                               smoke-file smoke-fn (default-smoke nil)

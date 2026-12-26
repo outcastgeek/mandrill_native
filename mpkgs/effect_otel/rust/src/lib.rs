@@ -108,31 +108,8 @@ use opentelemetry_sdk::logs::SdkLoggerProvider;
 use opentelemetry_sdk::metrics::{SdkMeterProvider, Temporality};
 use opentelemetry_sdk::propagation::{BaggagePropagator, TraceContextPropagator};
 use opentelemetry_sdk::trace::{Sampler, SdkTracerProvider, SpanLimits};
-use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
-
-/// Lock a mutex while recovering cleanly if a prior holder panicked.
-fn lock_mutex<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    match mutex.lock() {
-        Ok(guard) => guard,
-        Err(poison) => poison.into_inner(),
-    }
-}
-
-/// Acquire a shared read guard on an `RwLock`, recovering cleanly from poison.
-fn read_rwlock<T>(lock: &RwLock<T>) -> RwLockReadGuard<'_, T> {
-    match lock.read() {
-        Ok(guard) => guard,
-        Err(poison) => poison.into_inner(),
-    }
-}
-
-/// Acquire an exclusive write guard on an `RwLock`, recovering cleanly from poison.
-fn write_rwlock<T>(lock: &RwLock<T>) -> RwLockWriteGuard<'_, T> {
-    match lock.write() {
-        Ok(guard) => guard,
-        Err(poison) => poison.into_inner(),
-    }
-}
+use effect::memory::MetadataLock;
+use std::sync::Arc;
 
 /// Maximum `OTel` 0.32 metric instrument name length in bytes.
 const MAX_METRIC_NAME_BYTES: usize = 255;
@@ -147,7 +124,7 @@ type ProviderSetup = (
 
 /// Regional owner retaining the bounded `FixedIndex` of validated `MetricDefinition` entries.
 type MetricDefsOwner = RegionalOwner<
-    RwLock<FixedIndex<'static, MetricNameKey, MetricDefinition>>,
+    MetadataLock<FixedIndex<'static, MetricNameKey, MetricDefinition>>,
     RegionAllocator<'static>,
 >;
 
@@ -314,12 +291,12 @@ pub struct OtelBridgeState {
     ffi_spans: OtelSpanTable,
     contexts: OtelContextPool,
     #[cfg(feature = "server")]
-    asgi_stats: Mutex<FixedIndex<'static, usize, SharedFrameValue<OtelAsgiObserverState>>>,
-    lifecycle: Mutex<LifecycleState>,
-    resources: Mutex<Option<ActiveOtelResources>>,
+    asgi_stats: MetadataLock<FixedIndex<'static, usize, SharedFrameValue<OtelAsgiObserverState>>>,
+    lifecycle: MetadataLock<LifecycleState>,
+    resources: MetadataLock<Option<ActiveOtelResources>>,
     metric_defs: MetricDefsOwner,
-    shutdown_workers: Mutex<Option<PreparedShutdownWorkers<OtelWorkingSet>>>,
-    blocking_provider: Mutex<Option<PreparedBlockingProvider>>,
+    shutdown_workers: MetadataLock<Option<PreparedShutdownWorkers<OtelWorkingSet>>>,
+    blocking_provider: MetadataLock<Option<PreparedBlockingProvider>>,
     blocking_executor: PreparedBlockingExecutor,
     shutdown_diagnostics: ShutdownDiagnostics,
     _blocking_diagnostics: ShutdownDiagnostics,
@@ -337,9 +314,10 @@ impl OtelBridgeState {
     /// # Errors
     /// Returns `BridgeStatus::MemoryClosed` if resources were already torn down.
     pub fn try_backend_and_tracer(&self) -> Result<(Arc<OtelBackend>, Arc<Tracer>), BridgeStatus> {
-        let pair = lock_mutex(&self.resources)
-            .as_ref()
-            .map(|res| (Arc::clone(&res.otel_backend), Arc::clone(&res.otel_tracer)));
+        let pair = self.resources.with(|slot| {
+            slot.as_ref()
+                .map(|res| (Arc::clone(&res.otel_backend), Arc::clone(&res.otel_tracer)))
+        });
         pair.ok_or(BridgeStatus::MemoryClosed)
     }
 
@@ -377,11 +355,12 @@ impl OtelBridgeState {
     /// # Errors
     /// Returns `MemoryError` if propagation ownership cannot be retained.
     pub fn propagation(&self) -> Result<Propagation, MemoryError> {
-        lock_mutex(&self.resources)
-            .as_ref()
-            .ok_or(MemoryError::Closed)?
-            .propagation
-            .try_clone()
+        self.resources.with(|slot| {
+            slot.as_ref()
+                .ok_or(MemoryError::Closed)?
+                .propagation
+                .try_clone()
+        })
     }
 
     /// Clone `BorrowedProviders` without transferring shutdown ownership.
@@ -389,11 +368,12 @@ impl OtelBridgeState {
     /// # Errors
     /// Returns `MemoryError` if provider admission cannot be retained.
     pub fn borrowed_providers(&self) -> Result<BorrowedProviders, MemoryError> {
-        lock_mutex(&self.resources)
-            .as_ref()
-            .ok_or(MemoryError::Closed)?
-            .borrowed_providers
-            .try_clone()
+        self.resources.with(|slot| {
+            slot.as_ref()
+                .ok_or(MemoryError::Closed)?
+                .borrowed_providers
+                .try_clone()
+        })
     }
 
     /// Execute framed `PreparedOwnedProviders::close()` on the dedicated `PreparedShutdownWorkers`
@@ -408,13 +388,11 @@ impl OtelBridgeState {
         }
 
         // Fast path if already closed.
+        if let Some(report) = self
+            .lifecycle
+            .with(|lc| if lc.closed { lc.report } else { None })
         {
-            let lc = lock_mutex(&self.lifecycle);
-            if lc.closed
-                && let Some(report) = lc.report
-            {
-                return Ok(report);
-            }
+            return Ok(report);
         }
 
         let (owned_clone, in_mem_order, export_counters) = self.clone_close_handles()?;
@@ -479,11 +457,10 @@ impl OtelBridgeState {
             }
         }
 
-        {
-            let mut lc = lock_mutex(&self.lifecycle);
+        self.lifecycle.with(|lc| {
             lc.closed = true;
             lc.report = Some(report);
-        }
+        });
 
         Ok(report)
     }
@@ -502,19 +479,21 @@ impl OtelBridgeState {
         ),
         i32,
     > {
-        let extracted = lock_mutex(&self.resources).as_ref().map(|res| {
-            let owned = res.owned_providers.try_clone()?;
-            let in_mem = res
-                .in_memory
-                .as_ref()
-                .map(|im| im.order.try_clone())
-                .transpose()?;
-            let exp = res
-                .prepared_export
-                .as_ref()
-                .map(|pe| pe.counters.try_clone())
-                .transpose()?;
-            Ok::<_, MemoryError>((owned, in_mem, exp))
+        let extracted = self.resources.with(|slot| {
+            slot.as_ref().map(|res| {
+                let owned = res.owned_providers.try_clone()?;
+                let in_mem = res
+                    .in_memory
+                    .as_ref()
+                    .map(|im| im.order.try_clone())
+                    .transpose()?;
+                let exp = res
+                    .prepared_export
+                    .as_ref()
+                    .map(|pe| pe.counters.try_clone())
+                    .transpose()?;
+                Ok::<_, MemoryError>((owned, in_mem, exp))
+            })
         });
         match extracted {
             Some(Ok(triple)) => Ok(triple),
@@ -527,9 +506,9 @@ impl OtelBridgeState {
     /// `PreparedBlockingProvider` worker pool inside regional `RunFrames`.
     pub fn flush_providers(&self) -> i32 {
         let borrowed = {
-            let cloned = lock_mutex(&self.resources)
-                .as_ref()
-                .map(|res| res.borrowed_providers.try_clone());
+            let cloned = self
+                .resources
+                .with(|slot| slot.as_ref().map(|res| res.borrowed_providers.try_clone()));
             match cloned {
                 Some(Ok(b)) => b,
                 Some(Err(err)) => return BridgeStatus::from_memory(err).as_i32(),
@@ -571,16 +550,16 @@ impl OtelBridgeState {
     /// definition validator and record it in the regional `FixedIndex`.
     fn register_metric_definition(&self, name_str: &str, def: MetricDefinition) -> i32 {
         let validator = {
-            let guard = lock_mutex(&self.resources);
-            let cloned = guard.as_ref().map_or(Err(OTEL_ERR_PROVIDER_CLOSED), |res| {
-                res.borrowed_providers
-                    .ensure_open()
-                    .map_err(|err| status_from_native_error(&err))?;
-                res.def_validator
-                    .try_clone()
-                    .map_err(|err| BridgeStatus::from_memory(err).as_i32())
+            let cloned = self.resources.with(|guard| {
+                guard.as_ref().map_or(Err(OTEL_ERR_PROVIDER_CLOSED), |res| {
+                    res.borrowed_providers
+                        .ensure_open()
+                        .map_err(|err| status_from_native_error(&err))?;
+                    res.def_validator
+                        .try_clone()
+                        .map_err(|err| BridgeStatus::from_memory(err).as_i32())
+                })
             });
-            drop(guard);
             match cloned {
                 Ok(v) => v,
                 Err(code) => return code,
@@ -596,18 +575,18 @@ impl OtelBridgeState {
         let Some(key) = MetricNameKey::try_from_str(name_str) else {
             return OTEL_ERR_INVALID_METRIC_DEF;
         };
-        let mut defs = write_rwlock(&self.metric_defs);
-        if let Some(existing) = defs.get(&key) {
-            if existing != &def {
-                return crate::abi::OTEL_ERR_CONFLICTING_METRIC_DEF;
+        self.metric_defs.with(|defs| {
+            if let Some(existing) = defs.get(&key) {
+                if existing != &def {
+                    return crate::abi::OTEL_ERR_CONFLICTING_METRIC_DEF;
+                }
+                return BridgeStatus::Ok.as_i32();
             }
-            return BridgeStatus::Ok.as_i32();
-        }
-        if defs.insert(key, def).is_err() {
-            return crate::abi::OTEL_ERR_METRIC_CAPACITY;
-        }
-        drop(defs);
-        BridgeStatus::Ok.as_i32()
+            if defs.insert(key, def).is_err() {
+                return crate::abi::OTEL_ERR_METRIC_CAPACITY;
+            }
+            BridgeStatus::Ok.as_i32()
+        })
     }
 
     /// Ensure an unregistered portable float gauge has a stable `GaugeF64` entry in the
@@ -616,7 +595,7 @@ impl OtelBridgeState {
         let Some(key) = MetricNameKey::try_from_str(name_str) else {
             return Err(OTEL_ERR_INVALID_METRIC_DEF);
         };
-        if read_rwlock(&self.metric_defs).get(&key).is_some() {
+        if self.metric_defs.with(|defs| defs.get(&key).is_some()) {
             return Ok(());
         }
         let def = MetricDefinition {
@@ -669,19 +648,19 @@ impl Drop for OtelBridgeState {
         // 3. Release any remaining live regional `OtelContext` handles and ASGI stats frames.
         self.contexts.clear_all();
         #[cfg(feature = "server")]
-        lock_mutex(&self.asgi_stats).clear();
+        self.asgi_stats.with(FixedIndex::clear);
         // 4. Drop `OtelBackend`, `Tracer`, `OwnedProviders`, `Propagation`, `PreparedExport`
         //    BEFORE joining fixed worker pools and freeing `BridgeMemory`.
-        let taken = lock_mutex(&self.resources).take();
+        let taken = self.resources.with(Option::take);
         drop(taken);
         // 5. Join and drop dedicated `PreparedShutdownWorkers` OS threads.
-        let workers = lock_mutex(&self.shutdown_workers).take();
+        let workers = self.shutdown_workers.with(Option::take);
         if let Some(mut workers) = workers {
             workers.join();
             drop(workers);
         }
         // 6. Join and drop fixed `PreparedBlockingProvider` OS worker thread.
-        let blocking = lock_mutex(&self.blocking_provider).take();
+        let blocking = self.blocking_provider.with(Option::take);
         if let Some(mut provider) = blocking {
             provider.join();
             drop(provider);
@@ -815,7 +794,7 @@ impl OtelBridgeHandle {
             .cast::<OtelAsgiHookStatsHandle>()
             .cast_mut();
         let key = ptr as usize;
-        let inserted = lock_mutex(&self.state.asgi_stats).insert(key, observer);
+        let inserted = self.state.asgi_stats.with(|idx| idx.insert(key, observer));
         match inserted {
             Ok(previous) => {
                 drop(previous);
@@ -835,7 +814,7 @@ impl OtelBridgeHandle {
             return;
         }
         let key = stats_handle as usize;
-        let removed = lock_mutex(&self.state.asgi_stats).remove(&key);
+        let removed = self.state.asgi_stats.with(|idx| idx.remove(&key));
         drop(removed);
     }
 
@@ -903,9 +882,9 @@ impl OtelBridgeHandle {
             ffi_spans: infra.ffi_spans,
             contexts: infra.contexts,
             #[cfg(feature = "server")]
-            asgi_stats: Mutex::new(infra.asgi_stats),
-            lifecycle: Mutex::new(LifecycleState::default()),
-            resources: Mutex::new(Some(ActiveOtelResources {
+            asgi_stats: MetadataLock::new(infra.asgi_stats),
+            lifecycle: MetadataLock::new(LifecycleState::default()),
+            resources: MetadataLock::new(Some(ActiveOtelResources {
                 bridge_env,
                 otel_tracer,
                 otel_backend,
@@ -917,8 +896,8 @@ impl OtelBridgeHandle {
                 in_memory,
             })),
             metric_defs,
-            shutdown_workers: Mutex::new(shutdown_workers),
-            blocking_provider: Mutex::new(blocking_provider),
+            shutdown_workers: MetadataLock::new(shutdown_workers),
+            blocking_provider: MetadataLock::new(blocking_provider),
             blocking_executor: infra.blocking_executor,
             shutdown_diagnostics: infra.shutdown_diagnostics,
             _blocking_diagnostics: infra.blocking_diagnostics,
@@ -938,23 +917,25 @@ impl OtelBridgeHandle {
     /// Snapshot in-memory exporter counters (returns `None` if not in `OTEL_PROVIDER_IN_MEMORY` mode).
     #[must_use]
     pub fn in_memory_stats(&self) -> Option<COtelInMemoryStats> {
-        let guard = lock_mutex(&self.state.resources);
-        guard
-            .as_ref()?
-            .in_memory
-            .as_ref()
-            .map(InMemoryCapture::stats)
+        self.state.resources.with(|guard| {
+            guard
+                .as_ref()?
+                .in_memory
+                .as_ref()
+                .map(InMemoryCapture::stats)
+        })
     }
 
     /// Snapshot bounded `PreparedExport` counters (returns `None` if not in `OTEL_PROVIDER_PREPARED_EXPORT*` mode).
     #[must_use]
     pub fn export_stats(&self) -> Option<COtelExportStats> {
-        let guard = lock_mutex(&self.state.resources);
-        guard
-            .as_ref()?
-            .prepared_export
-            .as_ref()
-            .map(PreparedExportCapture::stats)
+        self.state.resources.with(|guard| {
+            guard
+                .as_ref()?
+                .prepared_export
+                .as_ref()
+                .map(PreparedExportCapture::stats)
+        })
     }
 
     /// Close providers and return `COtelLifecycleReport`.
@@ -1462,7 +1443,7 @@ fn prepare_metric_recorders(
     )
     .map_err(map_mem)?;
     let metric_defs = regional_owner_in(
-        RwLock::new(defs_index),
+        MetadataLock::new(defs_index),
         memory.allocator(REGION_METRICS).map_err(map_mem)?,
     )
     .map_err(map_mem)?;
@@ -1473,7 +1454,7 @@ fn prepare_metric_recorders(
         move |descriptor: &MetricDescriptor| {
             let name = descriptor.name().as_str();
             if let Some(key) = MetricNameKey::try_from_str(name)
-                && let Some(def) = read_rwlock(&defs_for_policy).get(&key).cloned()
+                && let Some(def) = defs_for_policy.with(|defs| defs.get(&key).cloned())
             {
                 return Ok(def);
             }
@@ -1738,11 +1719,13 @@ fn insert_regional_context(
 
 /// Clone `OtelBridgeEnv` and check whether provider admission is currently open.
 fn clone_bridge_env_and_open(handle: &OtelBridgeHandle) -> Result<(Arc<OtelBridgeEnv>, bool), i32> {
-    let pair = lock_mutex(&handle.state.resources).as_ref().map(|res| {
-        (
-            Arc::clone(&res.bridge_env),
-            res.borrowed_providers.ensure_open().is_ok(),
-        )
+    let pair = handle.state.resources.with(|slot| {
+        slot.as_ref().map(|res| {
+            (
+                Arc::clone(&res.bridge_env),
+                res.borrowed_providers.ensure_open().is_ok(),
+            )
+        })
     });
     pair.ok_or(OTEL_ERR_PROVIDER_CLOSED)
 }
@@ -2941,10 +2924,11 @@ pub unsafe extern "C" fn effect_otel_in_memory_has_span(
         let Ok(expected) = slice_to_str(name) else {
             return 0;
         };
-        let found = lock_mutex(&handle.state.resources)
-            .as_ref()
-            .and_then(|res| res.in_memory.as_ref())
-            .is_some_and(|im| im.has_span_named(expected));
+        let found = handle.state.resources.with(|slot| {
+            slot.as_ref()
+                .and_then(|res| res.in_memory.as_ref())
+                .is_some_and(|im| im.has_span_named(expected))
+        });
         u8::from(found)
     })
 }
@@ -2969,10 +2953,11 @@ pub unsafe extern "C" fn effect_otel_in_memory_has_metric(
         let Ok(expected) = slice_to_str(name) else {
             return 0;
         };
-        let found = lock_mutex(&handle.state.resources)
-            .as_ref()
-            .and_then(|res| res.in_memory.as_ref())
-            .is_some_and(|im| im.has_metric_named(expected));
+        let found = handle.state.resources.with(|slot| {
+            slot.as_ref()
+                .and_then(|res| res.in_memory.as_ref())
+                .is_some_and(|im| im.has_metric_named(expected))
+        });
         u8::from(found)
     })
 }

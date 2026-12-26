@@ -487,13 +487,7 @@ impl IdentityState {
             .try_clone()
             .map_err(|e| (map_memory_status(e), "identity RunFrames clone refused"))?;
         drop(engine);
-        let env = Arc::clone(&self.env);
-        let exit = self.env.tasks.runtime().block_on(effect! {
-            run_with_frames;
-            program: program,
-            environment: env,
-            frames: frames,
-        });
+        let exit = self.env.block_on_with_frames(program, frames);
         match exit {
             Exit::Success(val) => Ok(val),
             Exit::Fail(st) => Err((st, context)),
@@ -553,13 +547,7 @@ impl IdentityState {
             .run_frames
             .try_clone()
             .map_err(|e| (map_memory_status(e), "identity init RunFrames clone refused"))?;
-        let env = Arc::clone(&self.env);
-        let backend = match self.env.tasks.runtime().block_on(effect! {
-            run_with_frames;
-            program: &eff,
-            environment: env,
-            frames: init_frames,
-        }) {
+        let backend = match self.env.block_on_with_frames(&eff, init_frames) {
             Exit::Success(b) => b,
             Exit::Fail(st) => return Err((st, "identity store initialization failed")),
             Exit::Interrupted => {
@@ -584,7 +572,7 @@ impl IdentityState {
         .map_err(|e| (map_identity_error_ref(&e), "identity components setup failed"))?;
 
         let claims_options = ClaimsIdentityOptions::default();
-        let error_mapper: fn(IdentityError) -> MandrillStatus = map_identity_error;
+        let error_mapper: fn(IdentityError) -> MandrillStatus = |e| map_identity_error_ref(&e);
         let definition = identity! {
             storage: stores,
             configure_native: components,
@@ -1608,32 +1596,45 @@ impl IdentityState {
             .try_clone()
             .map_err(|e| (map_memory_status(e), "identity RunFrames clone refused"))?;
         drop(engine);
-        self.env.spawn_tracked_task(async move {
-            let exit = effect! {
-                run_with_frames;
-                program: program,
-                environment: Arc::clone(&env),
-                frames: frames,
-            }
-            .await;
-            let (status, resource_id) = match exit {
-                Exit::Success(val) => on_success(&state, val),
-                Exit::Fail(st) => (st, 0),
-                Exit::Interrupted => (MandrillStatus::Cancelled, 0),
-                Exit::Die(_) | Exit::FinalizationFailed(_) => (MandrillStatus::InternalDefect, 0),
-            };
-            let _ = env
-                .event_ring
-                .push_async(MandrillEvent {
-                    kind: MandrillEventKind::IdentityOpComplete as u32,
-                    status: status.as_i32(),
-                    op_id,
-                    resource_id,
-                    ..MandrillEvent::empty()
-                })
+        let (trace_hi, trace_lo, span_id) = self.env.current_trace_ids();
+        self.env.spawn_tracked_async_op_with_trace(
+            crate::event_ring::InFlightMeta {
+                op_id,
+                subsystem: "identity",
+                label: "async_op",
+                resource_id: 0,
+                trace_id_hi: trace_hi,
+                trace_id_lo: trace_lo,
+                span_id,
+            },
+            async move {
+                let exit = effect! {
+                    run_with_frames;
+                    program: program,
+                    environment: Arc::clone(&env),
+                    frames: frames,
+                }
                 .await;
-        });
-        Ok(())
+                let (status, resource_id) = match exit {
+                    Exit::Success(val) => on_success(&state, val),
+                    Exit::Fail(st) => (st, 0),
+                    Exit::Interrupted => (MandrillStatus::Cancelled, 0),
+                    Exit::Die(_) | Exit::FinalizationFailed(_) => (MandrillStatus::InternalDefect, 0),
+                };
+                let _ = env
+                    .event_ring
+                    .push_async(MandrillEvent {
+                        kind: MandrillEventKind::IdentityOpComplete as u32,
+                        status: status.as_i32(),
+                        op_id,
+                        resource_id,
+                        trace_id_hi: trace_hi,
+                        trace_id_lo: trace_lo,
+                        ..MandrillEvent::empty()
+                    })
+                    .await;
+            },
+        )
     }
 }
 
@@ -1894,11 +1895,6 @@ fn conflict_identity_err() -> IdentityError {
     IdentityError::Native(IdentityResult::failed(vec![
         DefaultIdentityErrorDescriber::concurrency_failure(),
     ]))
-}
-
-#[allow(clippy::needless_pass_by_value)]
-fn map_identity_error(err: IdentityError) -> MandrillStatus {
-    map_identity_error_ref(&err)
 }
 
 fn map_identity_error_ref(err: &IdentityError) -> MandrillStatus {

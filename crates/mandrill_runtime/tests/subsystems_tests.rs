@@ -58,12 +58,17 @@ use mandrill_runtime::{
     mandrill_identity_revoke_role_claim, mandrill_identity_session_flash_peek,
     mandrill_identity_session_flash_pop, mandrill_identity_session_flash_push,
     mandrill_identity_signup, mandrill_identity_verify_csrf, mandrill_identity_verify_password,
-    mandrill_otel_span_end, mandrill_otel_span_set_attr, mandrill_otel_span_start,
-    mandrill_otel_span_traceparent, mandrill_otel_submit_flush, mandrill_otel_validate_traceparent,
-    mandrill_rayon_submit_hash_batch, mandrill_rayon_submit_job, mandrill_runtime_abi_info,
-    mandrill_runtime_compute_demand, mandrill_runtime_create, mandrill_runtime_destroy,
-    mandrill_runtime_memory_report, mandrill_runtime_process_stats,
-    mandrill_runtime_request_shutdown, mandrill_runtime_wait_batch, mandrill_server_accept_matches,
+    mandrill_otel_configure_runtime, mandrill_otel_configure_tracing,
+    mandrill_otel_export_snapshot, mandrill_otel_log_emit, mandrill_otel_read_recent_logs,
+    mandrill_otel_record_metric_labeled, mandrill_otel_shutdown_providers,
+    mandrill_otel_span_add_event, mandrill_otel_span_add_link, mandrill_otel_span_end,
+    mandrill_otel_span_set_attr, mandrill_otel_span_set_attr_typed, mandrill_otel_span_set_status,
+    mandrill_otel_span_start, mandrill_otel_span_traceparent, mandrill_otel_submit_flush,
+    mandrill_otel_validate_traceparent, mandrill_rayon_submit_hash_batch,
+    mandrill_rayon_submit_job, mandrill_runtime_abi_info, mandrill_runtime_compute_demand,
+    mandrill_runtime_create, mandrill_runtime_destroy, mandrill_runtime_inflight_ops,
+    mandrill_runtime_last_error, mandrill_runtime_memory_report, mandrill_runtime_process_stats,
+    mandrill_runtime_request_shutdown, mandrill_runtime_submit_ping, mandrill_runtime_wait_batch, mandrill_server_accept_matches,
     mandrill_server_check_same_origin, mandrill_server_cookie_get, mandrill_server_encode_url_part,
     mandrill_server_form_param, mandrill_server_format_url,
     mandrill_server_inject_synthetic_request, mandrill_server_join_encoded_path,
@@ -5394,6 +5399,53 @@ fn verify_bad_identity_configs(rt: *mut MandrillRuntime, pool_id: u64, secret: &
     }
 }
 
+fn verify_prod_override_flash_and_logout(
+    rt: *mut MandrillRuntime,
+    login_cookie: &str,
+) -> Result<(), String> {
+    let flash_msg = "saved";
+    let (mut fbuf, mut flen) = ([0_u8; 512], 0_usize);
+    // SAFETY: flash push emits overridden `__Host-flash` cookie.
+    check_ok(
+        unsafe {
+            mandrill_identity_session_flash_push(
+                rt,
+                core::ptr::null(),
+                0,
+                flash_msg.as_ptr(),
+                flash_msg.len(),
+                fbuf.as_mut_ptr(),
+                fbuf.len(),
+                &raw mut flen,
+            )
+        },
+        "flash push prod override",
+    )?;
+    let flash_cookie = slice_utf8(&fbuf, flen)?;
+    assert!(flash_cookie.starts_with("__Host-flash="), "got: {flash_cookie}");
+    assert!(flash_cookie.contains("SameSite=Strict; Secure"), "got: {flash_cookie}");
+
+    let (mut cbuf, mut clen) = ([0_u8; 256], 0_usize);
+    // SAFETY: logout emits clearing Set-Cookie.
+    check_ok(
+        unsafe {
+            mandrill_identity_logout(
+                rt,
+                login_cookie.as_ptr(),
+                login_cookie.len(),
+                cbuf.as_mut_ptr(),
+                cbuf.len(),
+                &raw mut clen,
+            )
+        },
+        "logout prod override",
+    )?;
+    let clear_cookie = slice_utf8(&cbuf, clen)?;
+    assert!(clear_cookie.starts_with("__Host-myapp=;"), "got: {clear_cookie}");
+    assert!(clear_cookie.contains("SameSite=Strict; Secure"), "got: {clear_cookie}");
+    Ok(())
+}
+
 #[test]
 fn identity_config_overrides_rfc6265bis_validation_and_web_limits() -> Result<(), String> {
     let mut cfg = full_budget_config()?;
@@ -5460,53 +5512,55 @@ fn identity_config_overrides_rfc6265bis_validation_and_web_limits() -> Result<()
     let login_cookie = slice_utf8(&cookie_buf, cookie_len)?;
     assert!(login_cookie.starts_with("__Host-myapp="), "got: {login_cookie}");
     assert!(login_cookie.contains("SameSite=Strict; Secure"), "got: {login_cookie}");
-
-    // Flash cookie honors overridden flash_cookie_name + Strict + Secure.
-    let flash_msg = "saved";
-    let (mut fbuf, mut flen) = ([0_u8; 512], 0_usize);
-    // SAFETY: flash push emits overridden `__Host-flash` cookie.
-    check_ok(
-        unsafe {
-            mandrill_identity_session_flash_push(
-                rt,
-                core::ptr::null(),
-                0,
-                flash_msg.as_ptr(),
-                flash_msg.len(),
-                fbuf.as_mut_ptr(),
-                fbuf.len(),
-                &raw mut flen,
-            )
-        },
-        "flash push prod override",
-    )?;
-    let flash_cookie = slice_utf8(&fbuf, flen)?;
-    assert!(flash_cookie.starts_with("__Host-flash="), "got: {flash_cookie}");
-    assert!(flash_cookie.contains("SameSite=Strict; Secure"), "got: {flash_cookie}");
-
-    // Logout clears overridden `__Host-myapp` cookie with Strict + Secure.
-    let (mut cbuf, mut clen) = ([0_u8; 256], 0_usize);
-    // SAFETY: logout emits clearing Set-Cookie.
-    check_ok(
-        unsafe {
-            mandrill_identity_logout(
-                rt,
-                login_cookie.as_ptr(),
-                login_cookie.len(),
-                cbuf.as_mut_ptr(),
-                cbuf.len(),
-                &raw mut clen,
-            )
-        },
-        "logout prod override",
-    )?;
-    let clear_cookie = slice_utf8(&cbuf, clen)?;
-    assert!(clear_cookie.starts_with("__Host-myapp=;"), "got: {clear_cookie}");
-    assert!(clear_cookie.contains("SameSite=Strict; Secure"), "got: {clear_cookie}");
+    verify_prod_override_flash_and_logout(rt, &login_cookie)?;
 
     // SAFETY: close SQL pool before shutdown.
     check_ok(unsafe { mandrill_sql_pool_close(rt, pool_id) }, "close cfg test pool")?;
     destroy_expect_zero_leaks(rt, ALL_ENABLED_PARTITIONS)
+}
+
+fn spawn_echo_responder_thread(
+    rt: *mut MandrillRuntime,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+) -> std::thread::JoinHandle<()> {
+    let rt_addr = rt as usize;
+    std::thread::spawn(move || {
+        let rt_ptr = rt_addr as *mut MandrillRuntime;
+        let mut batch = [MandrillEvent::empty(); 8];
+        while !stop.load(Ordering::Acquire) {
+            let mut count = 0_usize;
+            // SAFETY: poll EventRing.
+            let rc = unsafe {
+                mandrill_runtime_wait_batch(rt_ptr, batch.as_mut_ptr(), batch.len(), 20, &raw mut count)
+            };
+            if rc != MandrillStatus::Ok.as_i32() && rc != MandrillStatus::Timeout.as_i32() {
+                break;
+            }
+            for ev in batch.iter().take(count) {
+                if ev.kind == MandrillEventKind::HttpRequest as u32 {
+                    let body = b"ok";
+                    let ct = "text/plain";
+                    let resp_head = MandrillHttpResponseHead {
+                        status_code: 200,
+                        flags: 0,
+                        header_count: 0,
+                        headers_ptr: core::ptr::null(),
+                        content_type: BorrowedSlice::from_slice(ct.as_bytes()),
+                    };
+                    // SAFETY: settle active request.
+                    let _ = unsafe {
+                        mandrill_http_respond_bytes(
+                            rt_ptr,
+                            ev.resource_id,
+                            &raw const resp_head,
+                            body.as_ptr(),
+                            body.len(),
+                        )
+                    };
+                }
+            }
+        }
+    })
 }
 
 #[test]
@@ -5560,46 +5614,8 @@ fn live_tcp_max_body_bytes_and_after_header_override() -> Result<(), String> {
         "start body cap listener",
     )?;
 
-    let rt_addr = rt as usize;
     let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let stop_worker = std::sync::Arc::clone(&stop);
-    let worker = std::thread::spawn(move || {
-        let rt_ptr = rt_addr as *mut MandrillRuntime;
-        let mut batch = [MandrillEvent::empty(); 8];
-        while !stop_worker.load(Ordering::Acquire) {
-            let mut count = 0_usize;
-            // SAFETY: poll EventRing.
-            let rc = unsafe {
-                mandrill_runtime_wait_batch(rt_ptr, batch.as_mut_ptr(), batch.len(), 20, &raw mut count)
-            };
-            if rc != MandrillStatus::Ok.as_i32() && rc != MandrillStatus::Timeout.as_i32() {
-                break;
-            }
-            for ev in batch.iter().take(count) {
-                if ev.kind == MandrillEventKind::HttpRequest as u32 {
-                    let body = b"ok";
-                    let ct = "text/plain";
-                    let resp_head = MandrillHttpResponseHead {
-                        status_code: 200,
-                        flags: 0,
-                        header_count: 0,
-                        headers_ptr: core::ptr::null(),
-                        content_type: BorrowedSlice::from_slice(ct.as_bytes()),
-                    };
-                    // SAFETY: settle active request.
-                    let _ = unsafe {
-                        mandrill_http_respond_bytes(
-                            rt_ptr,
-                            ev.resource_id,
-                            &raw const resp_head,
-                            body.as_ptr(),
-                            body.len(),
-                        )
-                    };
-                }
-            }
-        }
-    });
+    let worker = spawn_echo_responder_thread(rt, std::sync::Arc::clone(&stop));
 
     // 1. Small GET succeeds with app-overridden `x-frame-options: SAMEORIGIN` (NOT hardcoded DENY!).
     let ok_resp = send_http1_get(port, "/echo")?;
@@ -5622,29 +5638,7 @@ fn live_tcp_max_body_bytes_and_after_header_override() -> Result<(), String> {
     destroy_expect_zero_leaks(rt, ALL_ENABLED_PARTITIONS)
 }
 
-#[test]
-fn formal_domains_7_to_12_cross_ffi_contracts() -> Result<(), String> {
-    let rt = create_full_runtime()?;
-    let db_path = std::env::temp_dir().join(format!(
-        "mandrill_formal_d7_d12_{}.db",
-        std::process::id()
-    ));
-    let _ = fs::remove_file(&db_path);
-    let db_str = db_path.to_string_lossy();
-    let mut pool_id: u64 = 0;
-    // SAFETY: open live MVCC pool.
-    check_ok(
-        unsafe { mandrill_sql_pool_open(rt, db_str.as_ptr(), db_str.len(), 4, 1, &raw mut pool_id) },
-        "sql_pool_open",
-    )?;
-    let key = b"0123456789abcdef0123456789abcdef";
-    // SAFETY: init identity on pool.
-    check_ok(
-        unsafe { mandrill_identity_init(rt, pool_id, key.as_ptr(), key.len()) },
-        "identity_init",
-    )?;
-
-    // Domain 9: mutating identity endpoints reject cap == 0 / null BEFORE mutating DB!
+fn verify_domain9_zero_cap_signup_precheck(rt: *mut MandrillRuntime) -> Result<(), String> {
     let email = "precheck@mandrill.test";
     let pass = "Str0ng!Pass#2026";
     let (mut uid_buf, mut uid_len) = ([0_u8; 64], 0_usize);
@@ -5678,7 +5672,33 @@ fn formal_domains_7_to_12_cross_ffi_contracts() -> Result<(), String> {
             )
         },
         "signup after zero-cap rejection",
+    )
+}
+
+#[test]
+fn formal_domains_7_to_12_cross_ffi_contracts() -> Result<(), String> {
+    let rt = create_full_runtime()?;
+    let db_path = std::env::temp_dir().join(format!(
+        "mandrill_formal_d7_d12_{}.db",
+        std::process::id()
+    ));
+    let _ = fs::remove_file(&db_path);
+    let db_str = db_path.to_string_lossy();
+    let mut pool_id: u64 = 0;
+    // SAFETY: open live MVCC pool.
+    check_ok(
+        unsafe { mandrill_sql_pool_open(rt, db_str.as_ptr(), db_str.len(), 4, 1, &raw mut pool_id) },
+        "sql_pool_open",
     )?;
+    let key = b"0123456789abcdef0123456789abcdef";
+    // SAFETY: init identity on pool.
+    check_ok(
+        unsafe { mandrill_identity_init(rt, pool_id, key.as_ptr(), key.len()) },
+        "identity_init",
+    )?;
+
+    // Domain 9: mutating identity endpoints reject cap == 0 / null BEFORE mutating DB!
+    verify_domain9_zero_cap_signup_precheck(rt)?;
 
     // Domain 7: async SQL completions carry exact `MANDRILL_EVENT_FLAG_SQL_*` tags.
     // SAFETY: submit async tx_begin.
@@ -5739,5 +5759,469 @@ fn formal_domains_7_to_12_cross_ffi_contracts() -> Result<(), String> {
     check_ok(unsafe { mandrill_sql_pool_close(rt, pool_id) }, "pool_close with open tx")?;
 
     let _ = fs::remove_file(&db_path);
+    destroy_expect_zero_leaks(rt, ALL_ENABLED_PARTITIONS)
+}
+
+fn read_recent_logs_str(rt: *mut MandrillRuntime) -> Result<String, String> {
+    let mut buf = vec![0_u8; 65_536];
+    let mut len: usize = 0;
+    // SAFETY: live runtime and valid output buffer.
+    check_ok(
+        unsafe { mandrill_otel_read_recent_logs(rt, buf.as_mut_ptr(), buf.len(), &raw mut len) },
+        "mandrill_otel_read_recent_logs",
+    )?;
+    slice_utf8(&buf, len)
+}
+
+fn read_export_snapshot_json(rt: *mut MandrillRuntime) -> Result<effect::JsonValue, String> {
+    let mut buf = vec![0_u8; 65_536];
+    let mut len: usize = 0;
+    // SAFETY: live runtime and valid output buffer.
+    check_ok(
+        unsafe { mandrill_otel_export_snapshot(rt, buf.as_mut_ptr(), buf.len(), &raw mut len) },
+        "mandrill_otel_export_snapshot",
+    )?;
+    let raw = slice_utf8(&buf, len)?;
+    let policy = effect::ParsePolicy {
+        limits: effect::ParseLimits {
+            bytes: std::num::NonZeroUsize::MIN.saturating_add(raw.len().max(1) - 1),
+            depth: std::num::NonZeroUsize::MIN.saturating_add(15),
+            nodes: std::num::NonZeroUsize::MIN.saturating_add(raw.len().saturating_add(32)),
+            collection: std::num::NonZeroUsize::MIN.saturating_add(128),
+            issues: std::num::NonZeroUsize::MIN,
+        },
+        errors: effect::SchemaErrorMode::First,
+        unknown_fields: effect::UnknownFields::Ignore,
+        duplicate_fields: effect::DuplicateFields::Reject,
+    };
+    let codec = effect::codec! {
+        pure;
+        decode: |v: &effect::JsonValue| Ok(v.clone()),
+        encode: |v: &effect::JsonValue| Ok(v.clone()),
+    };
+    codec
+        .parse_str(&raw, policy)
+        .map_err(|err| format!("invalid export snapshot JSON ({raw}): {err}"))
+}
+
+fn encode_metric_labels_bin(pairs: &[(&str, &str)]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let count = u32::try_from(pairs.len()).unwrap_or(0);
+    out.extend_from_slice(&count.to_le_bytes());
+    for (k, v) in pairs {
+        let klen = u32::try_from(k.len()).unwrap_or(0);
+        let vlen = u32::try_from(v.len()).unwrap_or(0);
+        out.extend_from_slice(&klen.to_le_bytes());
+        out.extend_from_slice(k.as_bytes());
+        out.extend_from_slice(&vlen.to_le_bytes());
+        out.extend_from_slice(v.as_bytes());
+    }
+    out
+}
+
+fn verify_domain_13_filter_and_atomic_reload(rt: *mut MandrillRuntime) -> Result<(), String> {
+    let dir = "a=info,a::b=debug";
+    // SAFETY: live runtime and valid UTF-8 filter string.
+    check_ok(
+        unsafe { mandrill_otel_configure_tracing(rt, dir.as_ptr(), dir.len(), 0) },
+        "configure_tracing a=info,a::b=debug",
+    )?;
+    for bad in ["=info", "a:b=debug", "a::=debug", "a=notalevel"] {
+        // SAFETY: malformed filter must return InvalidArg without mutating active rules.
+        let rc = unsafe { mandrill_otel_configure_tracing(rt, bad.as_ptr(), bad.len(), 0) };
+        assert_eq!(rc, MandrillStatus::InvalidArg.as_i32(), "expected InvalidArg for {bad}");
+    }
+
+    let cases: &[(u32, &str, &str)] = &[
+        (1, "a::b::c", "allow_longest_prefix"),
+        (1, "a::bc", "reject_non_boundary"),
+        (2, "a::bc", "allow_parent_info"),
+        (2, "a:b", "reject_single_colon"),
+    ];
+    for &(lvl, target, msg) in cases {
+        // SAFETY: live runtime and valid slices.
+        check_ok(
+            unsafe {
+                mandrill_otel_log_emit(rt, lvl, target.as_ptr(), target.len(), msg.as_ptr(), msg.len(), 0, 0)
+            },
+            "mandrill_otel_log_emit",
+        )?;
+    }
+    let logs = read_recent_logs_str(rt)?;
+    assert_eq!(logs.matches("allow_longest_prefix").count(), 1, "expected exactly 1 line:\n{logs}");
+    assert_eq!(logs.matches("reject_non_boundary").count(), 0, "a::bc must NOT match a::b:\n{logs}");
+    assert_eq!(logs.matches("allow_parent_info").count(), 1, "expected exactly 1 line:\n{logs}");
+    assert_eq!(logs.matches("reject_single_colon").count(), 0, "a:b must NOT match a:\n{logs}");
+
+    // Switch to JSON output (flags bit 2 = 4) and verify single structured JSON line.
+    let json_dir = "json_target=info";
+    // SAFETY: live runtime and valid filter string.
+    check_ok(
+        unsafe { mandrill_otel_configure_tracing(rt, json_dir.as_ptr(), json_dir.len(), 4) },
+        "configure_tracing json_format",
+    )?;
+    let (jt, jm) = ("json_target", "structured_json_line");
+    // SAFETY: live runtime and valid slices.
+    check_ok(
+        unsafe {
+            mandrill_otel_log_emit(rt, 2, jt.as_ptr(), jt.len(), jm.as_ptr(), jm.len(), 0, 0)
+        },
+        "log_emit json",
+    )?;
+    let json_logs = read_recent_logs_str(rt)?;
+    assert_eq!(json_logs.matches("structured_json_line").count(), 1);
+    assert!(json_logs.contains("\"target\":\"json_target\""), "expected JSON log:\n{json_logs}");
+    Ok(())
+}
+
+fn verify_domain_14_configure_and_start_span(
+    rt: *mut MandrillRuntime,
+) -> Result<(u64, u64, u64, u64), String> {
+    let svc = "mandrill-d14-test";
+    let filter = "mandrill_runtime::event_ring=debug,info";
+    // SAFETY: zero shutdown budget rejected with InvalidConfig.
+    let bad_rc = unsafe {
+        mandrill_otel_configure_runtime(
+            rt, svc.as_ptr(), svc.len(), filter.as_ptr(), filter.len(),
+            core::ptr::null(), 0, 0, 0, 0, 128, 32, 1 | 8,
+        )
+    };
+    assert_eq!(bad_rc, MandrillStatus::InvalidConfig.as_i32());
+
+    // SAFETY: batch_size > batch_queue rejected with InvalidConfig.
+    let bad_batch_rc = unsafe {
+        mandrill_otel_configure_runtime(
+            rt, svc.as_ptr(), svc.len(), filter.as_ptr(), filter.len(),
+            core::ptr::null(), 0, 0, 0, 3_000, 16, 64, 1 | 8,
+        )
+    };
+    assert_eq!(bad_batch_rc, MandrillStatus::InvalidConfig.as_i32());
+
+    // SAFETY: valid runtime reconfiguration enabling EventRing tracing + flush_before_shutdown.
+    check_ok(
+        unsafe {
+            mandrill_otel_configure_runtime(
+                rt, svc.as_ptr(), svc.len(), filter.as_ptr(), filter.len(),
+                core::ptr::null(), 0, 0, 0, 3_000, 128, 32, 1 | 8,
+            )
+        },
+        "mandrill_otel_configure_runtime",
+    )?;
+
+    let parent_tp = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
+    let spec = MandrillOtelSpanSpec {
+        name: bs_str("d14.checkout"),
+        traceparent: bs_str(parent_tp),
+        span_kind: 1,
+        log_level: 2,
+    };
+    let (mut sh, mut thi, mut tlo, mut sid) = (0_u64, 0_u64, 0_u64, 0_u64);
+    // SAFETY: live runtime and valid pointers.
+    check_ok(
+        unsafe {
+            mandrill_otel_span_start(
+                rt, &raw const spec, &raw mut sh, &raw mut thi, &raw mut tlo, &raw mut sid,
+            )
+        },
+        "d14 span_start",
+    )?;
+    assert_eq!(thi, 0x4bf9_2f35_77b3_4da6);
+    assert_eq!(tlo, 0xa3ce_929d_0e0e_4736);
+    assert_ne!(sid, 0);
+    Ok((sh, thi, tlo, sid))
+}
+
+fn verify_domain_14_span_ops_and_error_trace(
+    rt: *mut MandrillRuntime,
+    sh: u64,
+    thi: u64,
+    tlo: u64,
+    sid: u64,
+) -> Result<(), String> {
+    let (k_str, v_str) = ("http.method", "POST");
+    let (k_bool, k_status, k_total) = ("cache.hit", "http.status_code", "cart.total");
+    // SAFETY: live span handle and valid slices.
+    check_ok(
+        unsafe {
+            mandrill_otel_span_set_attr_typed(
+                rt, sh, k_str.as_ptr(), k_str.len(), 0, 0, 0.0, v_str.as_ptr(), v_str.len(),
+            )
+        },
+        "attr string",
+    )?;
+    // SAFETY: live span handle and valid keys.
+    check_ok(
+        unsafe {
+            mandrill_otel_span_set_attr_typed(
+                rt, sh, k_bool.as_ptr(), k_bool.len(), 1, 1, 0.0, core::ptr::null(), 0,
+            )
+        },
+        "attr bool",
+    )?;
+    // SAFETY: live span handle and valid keys.
+    check_ok(
+        unsafe {
+            mandrill_otel_span_set_attr_typed(
+                rt, sh, k_status.as_ptr(), k_status.len(), 2, 201, 0.0, core::ptr::null(), 0,
+            )
+        },
+        "attr i64",
+    )?;
+    // SAFETY: live span handle and valid keys.
+    check_ok(
+        unsafe {
+            mandrill_otel_span_set_attr_typed(
+                rt, sh, k_total.as_ptr(), k_total.len(), 3, 0, 42.5, core::ptr::null(), 0,
+            )
+        },
+        "attr f64",
+    )?;
+    let (ev_name, status_msg) = ("payment.authorized", "transient_retry");
+    let link_tp = "00-11111111111111112222222222222222-3333333333333333-01";
+    // SAFETY: live span handle and valid slices.
+    check_ok(
+        unsafe { mandrill_otel_span_add_event(rt, sh, ev_name.as_ptr(), ev_name.len()) },
+        "span_add_event",
+    )?;
+    // SAFETY: live span handle and valid message slice.
+    check_ok(
+        unsafe { mandrill_otel_span_set_status(rt, sh, 1, status_msg.as_ptr(), status_msg.len()) },
+        "span_set_status",
+    )?;
+    // SAFETY: live span handle and valid W3C link traceparent.
+    check_ok(
+        unsafe { mandrill_otel_span_add_link(rt, sh, link_tp.as_ptr(), link_tp.len()) },
+        "span_add_link",
+    )?;
+
+    // SAFETY: intentionally query unknown span handle while `sh` is active.
+    assert_eq!(unsafe { mandrill_otel_span_end(rt, 999_999, 0) }, MandrillStatus::NotFound.as_i32());
+    let mut err_detail = MandrillErrorDetail {
+        subsystem: 0,
+        status: 0,
+        trace_id_hi: 0,
+        trace_id_lo: 0,
+        span_id: 0,
+        message: bs(&[]),
+    };
+    // SAFETY: live runtime and valid detail out-pointer.
+    check_ok(unsafe { mandrill_runtime_last_error(rt, &raw mut err_detail) }, "last_error")?;
+    assert_eq!(err_detail.trace_id_hi, thi);
+    assert_eq!(err_detail.trace_id_lo, tlo);
+    assert_eq!(err_detail.span_id, sid);
+    Ok(())
+}
+
+fn verify_domain_14_metrics_and_flush(rt: *mut MandrillRuntime, sh: u64) -> Result<(), String> {
+    let labels = encode_metric_labels_bin(&[("route", "/checkout"), ("authorization", "secret")]);
+    let (m_cnt, m_ud, m_lat) = ("orders.count", "orders.inflight", "orders.latency");
+    // SAFETY: live runtime and valid slices.
+    check_ok(
+        unsafe {
+            mandrill_otel_record_metric_labeled(
+                rt, m_cnt.as_ptr(), m_cnt.len(), 0, 0, 3, 0.0, labels.as_ptr(), labels.len(),
+            )
+        },
+        "metric CounterU64",
+    )?;
+    // SAFETY: conflicting kind on existing CounterU64 name must return Conflict.
+    let conflict_rc = unsafe {
+        mandrill_otel_record_metric_labeled(
+            rt, m_cnt.as_ptr(), m_cnt.len(), 2, 0, 1, 0.0, labels.as_ptr(), labels.len(),
+        )
+    };
+    assert_eq!(conflict_rc, MandrillStatus::Conflict.as_i32());
+    // SAFETY: UpDownI64 with signed delta.
+    check_ok(
+        unsafe {
+            mandrill_otel_record_metric_labeled(
+                rt, m_ud.as_ptr(), m_ud.len(), 1, 0, -2, 0.0, labels.as_ptr(), labels.len(),
+            )
+        },
+        "metric UpDownI64",
+    )?;
+    // SAFETY: exact 12.0ms with LatencyUnit::Milliseconds (2) succeeds.
+    check_ok(
+        unsafe {
+            mandrill_otel_record_metric_labeled(
+                rt, m_lat.as_ptr(), m_lat.len(), 5, 2, 0, 12.0, labels.as_ptr(), labels.len(),
+            )
+        },
+        "metric LatencyMs exact",
+    )?;
+    // SAFETY: fractional 12.5ms with LatencyUnit::Milliseconds (2) fails with PrecisionLoss.
+    let loss_rc = unsafe {
+        mandrill_otel_record_metric_labeled(
+            rt, m_lat.as_ptr(), m_lat.len(), 5, 2, 0, 12.5, labels.as_ptr(), labels.len(),
+        )
+    };
+    assert_eq!(loss_rc, MandrillStatus::InvalidArg.as_i32());
+
+    // SAFETY: end span and trigger real OTel flush.
+    check_ok(unsafe { mandrill_otel_span_end(rt, sh, 0) }, "d14 span_end")?;
+    // SAFETY: live runtime.
+    check_ok(unsafe { mandrill_otel_submit_flush(rt, 1401) }, "d14 submit_flush")?;
+    let flush_ev = wait_one_event(rt)?;
+    assert_eq!(flush_ev.kind, MandrillEventKind::OtelFlushComplete as u32);
+    assert_eq!(flush_ev.status, MandrillStatus::Ok.as_i32());
+    assert_eq!(flush_ev.op_id, 1401);
+
+    let snap = read_export_snapshot_json(rt)?;
+    assert_eq!(snap.get("provider_status").and_then(effect::JsonValue::as_str), Some("active"));
+    assert_eq!(
+        snap.get("service_name").and_then(effect::JsonValue::as_str),
+        Some("mandrill-d14-test")
+    );
+    assert!(
+        snap.get("exported_spans").and_then(effect::JsonValue::as_i64).unwrap_or(0) >= 1,
+        "expected >= 1 real exported span: {snap:?}"
+    );
+    assert_eq!(snap.get("discarded_trace_batches").and_then(effect::JsonValue::as_i64), Some(0));
+    Ok(())
+}
+
+fn verify_domain_14_real_otel_lifecycle(rt: *mut MandrillRuntime) -> Result<(), String> {
+    let (sh, thi, tlo, sid) = verify_domain_14_configure_and_start_span(rt)?;
+    verify_domain_14_span_ops_and_error_trace(rt, sh, thi, tlo, sid)?;
+    verify_domain_14_metrics_and_flush(rt, sh)
+}
+
+fn drain_domain_15_events(
+    rt: *mut MandrillRuntime,
+    thi: u64,
+    tlo: u64,
+    synth_req_id: u64,
+) -> Result<(), String> {
+    let (mut saw_ping, mut saw_timer, mut saw_http) = (false, false, false);
+    for _ in 0..8 {
+        if saw_ping && saw_timer && saw_http {
+            break;
+        }
+        let ev = wait_one_event(rt)?;
+        if ev.kind == MandrillEventKind::PingComplete as u32 && ev.op_id == 1502 {
+            assert_eq!(ev.trace_id_hi, thi);
+            assert_eq!(ev.trace_id_lo, tlo);
+            saw_ping = true;
+        } else if ev.kind == MandrillEventKind::TimerFired as u32 && ev.op_id == 1501 {
+            saw_timer = true;
+        } else if ev.kind == MandrillEventKind::HttpRequest as u32 && ev.resource_id == synth_req_id
+        {
+            assert_eq!(ev.trace_id_hi, 0xbbbb_bbbb_bbbb_bbbb);
+            assert_eq!(ev.trace_id_lo, 0x3333_3333_3333_3333);
+            let resp_head = MandrillHttpResponseHead {
+                status_code: 200,
+                flags: 0,
+                header_count: 0,
+                headers_ptr: core::ptr::null(),
+                content_type: bs_str("text/plain"),
+            };
+            let body = b"ok";
+            // SAFETY: settle synthetic request cleanly.
+            check_ok(
+                unsafe {
+                    mandrill_http_respond_bytes(
+                        rt, synth_req_id, &raw const resp_head, body.as_ptr(), body.len(),
+                    )
+                },
+                "d15 respond_bytes",
+            )?;
+            saw_http = true;
+        }
+    }
+    assert!(saw_ping && saw_timer && saw_http);
+    Ok(())
+}
+
+fn verify_domain_15_event_ring_and_shutdown(rt: *mut MandrillRuntime) -> Result<(), String> {
+    let span_tp = "00-aaaaaaaaaaaaaaaa1111111111111111-2222222222222222-01";
+    let spec = MandrillOtelSpanSpec {
+        name: bs_str("d15.inflight.parent"),
+        traceparent: bs_str(span_tp),
+        span_kind: 0,
+        log_level: 2,
+    };
+    let (mut sh, mut thi, mut tlo, mut sid) = (0_u64, 0_u64, 0_u64, 0_u64);
+    // SAFETY: live runtime and valid pointers.
+    check_ok(
+        unsafe {
+            mandrill_otel_span_start(
+                rt, &raw const spec, &raw mut sh, &raw mut thi, &raw mut tlo, &raw mut sid,
+            )
+        },
+        "d15 span_start",
+    )?;
+    let expected_trace_hex = format!("{thi:016x}{tlo:016x}\t{sid:016x}");
+
+    // SAFETY: live runtime.
+    check_ok(unsafe { mandrill_tokio_submit_timer(rt, 1501, 80) }, "d15 submit_timer")?;
+    // SAFETY: live runtime.
+    check_ok(unsafe { mandrill_runtime_submit_ping(rt, 1502, 77) }, "d15 submit_ping")?;
+
+    let http_tp = "00-bbbbbbbbbbbbbbbb3333333333333333-4444444444444444-01";
+    let hdrs = [header_pair("traceparent", http_tp)];
+    let (m, p) = ("GET", "/d15-probe");
+    let mut synth_req_id: u64 = 0;
+    // SAFETY: live runtime and valid header pair slice.
+    check_ok(
+        unsafe {
+            mandrill_server_inject_synthetic_request(
+                rt, m.as_ptr(), m.len(), p.as_ptr(), p.len(), core::ptr::null(), 0,
+                hdrs.as_ptr(), hdrs.len(), core::ptr::null(), 0, &raw mut synth_req_id,
+            )
+        },
+        "d15 inject_synthetic_request",
+    )?;
+
+    let mut tsv_buf = vec![0_u8; 16_384];
+    let mut tsv_len: usize = 0;
+    // SAFETY: live runtime and valid output buffer.
+    check_ok(
+        unsafe {
+            mandrill_runtime_inflight_ops(rt, tsv_buf.as_mut_ptr(), tsv_buf.len(), &raw mut tsv_len)
+        },
+        "d15 inflight_ops",
+    )?;
+    let tsv = slice_utf8(&tsv_buf, tsv_len)?;
+    assert!(tsv.contains("ring_depth="), "missing ring_depth header:\n{tsv}");
+    assert!(
+        tsv.contains("1501\ttokio\ttimer\t0\t") && tsv.contains(&expected_trace_hex),
+        "expected timer op 1501 with correlated W3C trace+span IDs in TSV:\n{tsv}"
+    );
+    assert!(
+        tsv.contains("http\tsynthetic_request")
+            && tsv.contains("bbbbbbbbbbbbbbbb3333333333333333\t4444444444444444"),
+        "expected synthetic HTTP op with its own traceparent in TSV:\n{tsv}"
+    );
+
+    drain_domain_15_events(rt, thi, tlo, synth_req_id)?;
+    let ring_logs = read_recent_logs_str(rt)?;
+    assert!(
+        ring_logs.contains("mandrill_runtime::event_ring"),
+        "expected live EventRing tracing events:\n{ring_logs}"
+    );
+
+    // SAFETY: end span and perform idempotent ordered provider shutdown.
+    check_ok(unsafe { mandrill_otel_span_end(rt, sh, 0) }, "d15 span_end")?;
+    // SAFETY: live runtime.
+    check_ok(unsafe { mandrill_otel_shutdown_providers(rt) }, "shutdown_providers first")?;
+    // SAFETY: idempotent second shutdown call succeeds cleanly.
+    check_ok(unsafe { mandrill_otel_shutdown_providers(rt) }, "shutdown_providers second")?;
+
+    let post_snap = read_export_snapshot_json(rt)?;
+    assert_eq!(
+        post_snap.get("provider_status").and_then(effect::JsonValue::as_str),
+        Some("shutdown")
+    );
+    // SAFETY: live runtime; flush after provider shutdown must return Closed.
+    assert_eq!(unsafe { mandrill_otel_submit_flush(rt, 1599) }, MandrillStatus::Closed.as_i32());
+    Ok(())
+}
+
+#[test]
+fn formal_domains_13_to_15_otel_tracing_event_ring() -> Result<(), String> {
+    let rt = create_full_runtime()?;
+    verify_domain_13_filter_and_atomic_reload(rt)?;
+    verify_domain_14_real_otel_lifecycle(rt)?;
+    verify_domain_15_event_ring_and_shutdown(rt)?;
     destroy_expect_zero_leaks(rt, ALL_ENABLED_PARTITIONS)
 }

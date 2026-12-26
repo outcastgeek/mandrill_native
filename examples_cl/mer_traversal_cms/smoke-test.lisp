@@ -94,7 +94,7 @@
               (write-string (pct-encode v) out)))))
 
 (def-smoke-suite run-cms-smoke (&key db-path)
-  (assert-disabled-partitions cms:*cms-app* :otel :tracing :rayon)
+  (assert-disabled-partitions cms:*cms-app* :rayon)
   (let ((vite-css-url (web:asset-url "assets/styles/cms.css" cms:*cms-vite*))
         (vite-js-url  (web:asset-url "assets/js/cms.ts" cms:*cms-vite*)))
     (with-test-db (app pool cms:*cms-app*

@@ -12,11 +12,16 @@
     :workers 2 :max-concurrency 16 :panic-message-bytes (bytes 256 b)
     :event-ring (:producers 16 :takers 4 :bytes (bytes 4 mb))
     :tokio (:blocking-admission 16)
-    :server-pct 38 :html-pct 14 :sql-pct 16
-    :identity-pct 12 :web-pct 10 :cms-pct 10)
+    :server-pct 32 :html-pct 12 :sql-pct 16
+    :identity-pct 12 :web-pct 10 :cms-pct 10 :otel-pct 4 :tracing-pct 4)
   (:settings
     :sql-tx-mode :concurrent
     :app-name    "mer_traversal_cms")
+  (:telemetry
+    :service-name     "mer-traversal-cms"
+    :log-filter       "warn,effect_server=info,effect_sql=info,effect_cms=info"
+    :trace-event-ring False
+    :exporter         :ring-only)
   (:db
     :tx             :concurrent
     :retries        3

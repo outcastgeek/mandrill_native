@@ -26,7 +26,6 @@ effect-sql = { path = "../effect_sql", features = ["turso"] }
 http = { workspace = true }
 rayon = { workspace = true }
 sqlx-turso = { path = "../sqlx_turso", package = "sqlx_turso" }
-sqlx = { workspace = true, features = ["migrate"] }
 native-interop = { path = "../native_interop" }
 serde_json = { workspace = true }
 tokio = { workspace = true, features = ["rt", "rt-multi-thread", "time"] }

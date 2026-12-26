@@ -259,29 +259,29 @@
         (%identity-init-with-config runtime sql-pool-id k-ptr k-len cfg)))))
 
 (defun identity-signup (runtime email password &optional (capacity 0))
-  "Register a new unprivileged user via `identity_rs` with auto-resizing output buffer.
+  "Register a new unprivileged user via `identity_rs` with ACL2 Domain 9 pre-checked output buffer.
 Returns `(values status user-id-or-nil)`."
   (let ((init-cap (if (and capacity (plusp capacity)) capacity +rfc4122-uuid-bytes+)))
     (with-foreign-slices ((e-ptr e-len email) (p-ptr p-len password))
-      (call-with-resizable-out-string init-cap
+      (call-with-prechecked-mutating-out init-cap #'read-foreign-utf8-string
         (lambda (out-ptr out-cap out-len)
           (%identity-signup runtime e-ptr e-len p-ptr p-len out-ptr out-cap out-len))))))
 
 (defun identity-login (runtime email password &optional (capacity 0))
-  "Authenticate credentials via `identity_rs` and issue signed `Set-Cookie` with auto-resizing output buffer.
+  "Authenticate credentials via `identity_rs` and issue signed `Set-Cookie` with ACL2 Domain 9 pre-checked output buffer.
 Returns `(values status set-cookie-or-nil)`."
   (let ((init-cap (if (and capacity (plusp capacity)) capacity +rfc6265-max-cookie-bytes+)))
     (with-foreign-slices ((e-ptr e-len email) (p-ptr p-len password))
-      (call-with-resizable-out-string init-cap
+      (call-with-prechecked-mutating-out init-cap #'read-foreign-utf8-string
         (lambda (out-ptr out-cap out-len)
           (%identity-login runtime e-ptr e-len p-ptr p-len out-ptr out-cap out-len))))))
 
 (defun identity-logout (runtime cookie &optional (capacity 0))
-  "Revoke an active `identity_rs` session and emit a clearing `Set-Cookie` with auto-resizing output buffer.
+  "Revoke an active `identity_rs` session and emit a clearing `Set-Cookie` with ACL2 Domain 9 pre-checked output buffer.
 Returns `(values status clear-cookie-or-nil)`."
   (let ((init-cap (if (and capacity (plusp capacity)) capacity +rfc6265-max-cookie-bytes+)))
     (with-utf8-foreign-slice (c-ptr c-len cookie)
-      (call-with-resizable-out-string init-cap
+      (call-with-prechecked-mutating-out init-cap #'read-foreign-utf8-string
         (lambda (out-ptr out-cap out-len)
           (%identity-logout runtime c-ptr c-len out-ptr out-cap out-len))))))
 

@@ -50,8 +50,9 @@ use mojo_effect_bridge::allocator::{
     align_up, allocation_charge, allocation_overhead, plan_control_layout_in_mojo,
     plan_layout_in_mojo, regional_node_layout, word_allocation_overhead,
 };
+use effect::memory::MetadataLock;
 use std::alloc::Layout;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 /// Minimum cache-line alignment for consumer's `Region[SqlSegment]`.
 pub const SQL_REQUIRED_ALIGN: usize = 64;
@@ -256,8 +257,10 @@ pub fn sql_recipe_demand() -> Result<PreparedSqlRecipeDemand, MemoryError> {
     >()?;
     let batch = SqlClient::batch_into_rows_atomic_recipe_demand::<TursoRow, SqlEffectEnv>()?;
     let ops = sql_operation_demand()?.recipe;
-    let stmt_capture =
-        PreparedSqlRecipeDemand::new(1, Layout::new::<Mutex<Option<PreparedSqlStatement>>>());
+    let stmt_capture = PreparedSqlRecipeDemand::new(
+        1,
+        Layout::new::<MetadataLock<Option<PreparedSqlStatement>>>(),
+    );
     let sql_error = PreparedSqlRecipeDemand::new(1, Layout::new::<SqlError>());
 
     query_prep

@@ -114,6 +114,7 @@ fn dispatch_rayon_effect(
     rayon_env: Arc<RayonJobEnv>,
     cpu_eff: effect::Effect<Vec<u8>, MandrillStatus, RayonJobEnv>,
 ) -> BridgeResult<()> {
+    let (trace_id_hi, trace_id_lo, _) = rt.env.current_trace_ids();
     rt.spawn_tracked_driver(op_id, "rayon", label, 0, move |env| async move {
         let frames = env.run_frames.try_clone();
         let outcome = match frames {
@@ -126,7 +127,7 @@ fn dispatch_rayon_effect(
             .await),
             Err(mem) => Err(mem),
         };
-        let event = match outcome {
+        let mut event = match outcome {
             Ok(Exit::Success(bytes)) => match env.payloads.pin(&bytes) {
                 Ok((resource_id, payload_ptr, payload_len)) => MandrillEvent {
                     kind: MandrillEventKind::RayonCpuComplete as u32,
@@ -169,6 +170,8 @@ fn dispatch_rayon_effect(
                 ..MandrillEvent::empty()
             },
         };
+        event.trace_id_hi = trace_id_hi;
+        event.trace_id_lo = trace_id_lo;
         let pinned_id = if event.status == MandrillStatus::Ok.as_i32() {
             event.resource_id
         } else {

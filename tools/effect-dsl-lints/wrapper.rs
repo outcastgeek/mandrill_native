@@ -189,7 +189,7 @@ fn driver(root: &Path, compiler: &OsStr, version: &str, sysroot: &Path) -> io::R
     let mut hash = DefaultHasher::new();
     version.hash(&mut hash);
     sysroot.hash(&mut hash);
-    for name in ["main.rs", "registry.rs", "kernel.rs"] {
+    for name in ["main.rs", "bridge.rs", "registry.rs", "kernel.rs"] {
         fs::read(tool.join(name))?.hash(&mut hash);
     }
     let cache = root

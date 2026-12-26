@@ -651,6 +651,97 @@
                (error "register-app-pipeline (~S): failed to register pipeline stage ~S (status=~D)"
                       (mer-app-spec-name app-spec) wire-name pst)))))
 
+(defun bootstrap-app-telemetry-runtime! (rt-raw app-spec
+                                         &key (log-filter nil log-filter-supplied)
+                                              (trace-event-ring nil trace-event-ring-supplied)
+                                              (console-logs nil console-logs-supplied)
+                                              (log-format nil log-format-supplied)
+                                              (exporter nil exporter-supplied)
+                                              (otlp-endpoint nil otlp-endpoint-supplied)
+                                              (service-name nil service-name-supplied)
+                                              (log-routing nil log-routing-supplied)
+                                              (shutdown-budget-ms nil shutdown-budget-ms-supplied))
+  "Merge APP-SPEC's `(:telemetry ...)` config with CLI/env overrides, re-validate
+   strictly via ACL2 Domain 14 `validate-telemetry-config`, and configure Rust
+   `effect_otel` + `effect_tracing` via `effect-otel-internal:otel-configure-runtime`."
+  (let* ((tcfg (and app-spec (mer-app-spec-telemetry-config app-spec)))
+         (any-override (or log-filter-supplied trace-event-ring-supplied console-logs-supplied
+                           log-format-supplied exporter-supplied otlp-endpoint-supplied
+                           service-name-supplied log-routing-supplied shutdown-budget-ms-supplied)))
+    (when (and (null tcfg) (not any-override))
+      (return-from bootstrap-app-telemetry-runtime! effect-internal:+mandrill-status-ok+))
+    (let* ((default-svc (if app-spec
+                            (string-downcase (string-trim '(#\*) (symbol-name (mer-app-spec-name app-spec))))
+                            "mandrill"))
+           (eff-service (if (and service-name-supplied service-name (plusp (length service-name)))
+                            service-name
+                            (or (getf tcfg :service-name) default-svc)))
+           (eff-filter  (if (and log-filter-supplied log-filter)
+                            log-filter
+                            (or (getf tcfg :log-filter) "")))
+           (eff-trace   (if trace-event-ring-supplied
+                            (not (null trace-event-ring))
+                            (not (null (getf tcfg :trace-event-ring)))))
+           (eff-console (if console-logs-supplied
+                            (not (null console-logs))
+                            (not (null (getf tcfg :console-output)))))
+           (eff-format  (if (and log-format-supplied log-format)
+                            (%normalize-telemetry-log-format log-format "bootstrap-app-telemetry-runtime!")
+                            (or (getf tcfg :log-format) :text)))
+           (eff-export  (if (and exporter-supplied exporter)
+                            (%normalize-telemetry-exporter exporter "bootstrap-app-telemetry-runtime!")
+                            (or (getf tcfg :exporter) :ring-only)))
+           (eff-ep      (if (and otlp-endpoint-supplied otlp-endpoint)
+                            otlp-endpoint
+                            (or (getf tcfg :otlp-endpoint) "")))
+           (eff-routing (if (and log-routing-supplied log-routing)
+                            (%normalize-telemetry-log-routing log-routing "bootstrap-app-telemetry-runtime!")
+                            (or (getf tcfg :log-routing) :native-events-as-logs)))
+           (eff-budget  (if (and shutdown-budget-ms-supplied shutdown-budget-ms)
+                            (if (stringp shutdown-budget-ms)
+                                (parse-integer shutdown-budget-ms)
+                                shutdown-budget-ms)
+                            (or (getf tcfg :shutdown-budget-ms)
+                                effect-otel-internal:+default-otel-shutdown-budget-ms+)))
+           (eff-queue   (or (getf tcfg :batch-queue)
+                            effect-otel-internal:+default-otel-batch-queue+))
+           (eff-bsize   (or (getf tcfg :batch-size)
+                            effect-otel-internal:+default-otel-batch-size+))
+           (check       (mandrill-formal-kernels:validate-telemetry-config
+                         eff-service eff-filter eff-routing eff-export
+                         eff-budget eff-queue eff-bsize
+                         effect-otel-internal:+default-otel-record-bytes+
+                         effect-otel-internal:+default-otel-max-concurrent-exports+
+                         effect-otel-internal:+default-otel-metric-interval-ms+
+                         effect-otel-internal:+default-otel-metric-series+)))
+      (unless (eq (first check) :ok)
+        (error "bootstrap-app-telemetry-runtime! (~S): effective telemetry config rejected (~S)"
+               (and app-spec (mer-app-spec-name app-spec)) (second check)))
+      (let ((trimmed-ep (string-trim '(#\Space #\Tab #\Return #\Newline) eff-ep)))
+        (when (and (eq eff-export :otlp)
+                   (not (or (and (>= (length trimmed-ep) 7) (string= trimmed-ep "http://" :end1 7))
+                            (and (>= (length trimmed-ep) 8) (string= trimmed-ep "https://" :end1 8)))))
+          (error "bootstrap-app-telemetry-runtime! (~S): :otlp exporter requires an http:// or https:// endpoint, got ~S"
+                 (and app-spec (mer-app-spec-name app-spec)) eff-ep))
+        (let ((st (effect-otel-internal:otel-configure-runtime
+                   rt-raw
+                   :service-name eff-service
+                   :filter-directives eff-filter
+                   :otlp-endpoint trimmed-ep
+                   :log-routing eff-routing
+                   :exporter-kind eff-export
+                   :shutdown-budget-ms eff-budget
+                   :batch-queue eff-queue
+                   :batch-size eff-bsize
+                   :trace-event-ring eff-trace
+                   :console-output eff-console
+                   :json-format (eq eff-format :json)
+                   :flush-before-shutdown t)))
+          (unless (= st effect-internal:+mandrill-status-ok+)
+            (error "bootstrap-app-telemetry-runtime! (~S): otel-configure-runtime failed (status=~D)"
+                   (and app-spec (mer-app-spec-name app-spec)) st))
+          st)))))
+
 (defun bootstrap-app-web-runtime! (rt-raw app-spec)
   "Automatically bootstrap declared `def-app` `:web` security config, `:vite` manifest,
    and `:i18n` catalog (via single `load_dir` or atomic `stage`+`publish`) into Rust."
@@ -778,10 +869,12 @@ Any app-provided `:translations` entries override these defaults per locale and 
       "en-US"))
 
 (defun init-app-identity-runtime! (rt-raw pool-id key-octets app-spec
-                                   &key (cookie-secure-override nil cookie-secure-supplied))
+                                   &key (cookie-secure-override nil cookie-secure-supplied)
+                                        (env-cookie-secure nil env-cookie-secure-supplied))
   "Initialize Rust `effect_server_identity` using APP-SPEC's `:security` overrides
-   and optional deployment-time `:cookie-secure-override`, pre-validated by the
-   ACL2 Domain 8 guard-verified kernel before crossing FFI."
+   and optional deployment-time CLI/env `:cookie-secure-override`, atomically applied
+   and pre-validated by the ACL2 Domain 8 guard-verified kernel
+   `apply-deployment-identity-overrides` before crossing FFI."
   (let* ((id-cfg (and app-spec (mer-app-spec-identity-config app-spec)))
          (auth-c (or (getf id-cfg :auth-cookie) ""))
          (flash-c (or (getf id-cfg :flash-cookie) ""))
@@ -790,28 +883,29 @@ Any app-provided `:translations` entries override these defaults per locale and 
          (rwin (or (getf id-cfg :recent-auth-window-secs) 0))
          (pbkdf2 (or (getf id-cfg :pbkdf2-iterations) 0))
          (ss (or (getf id-cfg :same-site) :lax))
-         (csec (mandrill-formal-kernels:resolve-cookie-secure-override
-                (getf id-cfg :cookie-secure)
-                cookie-secure-supplied cookie-secure-override
-                nil nil))
          (lockout (if (member :lockout-on-failure id-cfg :test #'eq)
                       (not (null (getf id-cfg :lockout-on-failure)))
                       t))
-         (check (mandrill-formal-kernels:validate-identity-policy-config
-                 auth-c flash-c cpath csec ss sttl rwin pbkdf2)))
+         (check (mandrill-formal-kernels:apply-deployment-identity-overrides
+                 auth-c flash-c cpath
+                 (not (null (getf id-cfg :cookie-secure)))
+                 (not (null cookie-secure-supplied)) (not (null cookie-secure-override))
+                 (not (null env-cookie-secure-supplied)) (not (null env-cookie-secure))
+                 ss sttl rwin pbkdf2)))
     (unless (eq (first check) :ok)
       (error "init-app-identity-runtime!: effective identity policy rejected (~S)" (second check)))
-    (effect-server-identity-internal:identity-init-with-config
-     rt-raw pool-id key-octets
-     :auth-cookie auth-c
-     :flash-cookie flash-c
-     :cookie-path cpath
-     :session-ttl-secs sttl
-     :recent-auth-window-secs rwin
-     :pbkdf2-iterations pbkdf2
-     :same-site ss
-     :cookie-secure csec
-     :lockout-on-failure lockout)))
+    (let ((csec (mandrill-formal-kernels:idp-cookie-secure (second check))))
+      (effect-server-identity-internal:identity-init-with-config
+       rt-raw pool-id key-octets
+       :auth-cookie auth-c
+       :flash-cookie flash-c
+       :cookie-path cpath
+       :session-ttl-secs sttl
+       :recent-auth-window-secs rwin
+       :pbkdf2-iterations pbkdf2
+       :same-site ss
+       :cookie-secure csec
+       :lockout-on-failure lockout))))
 
 (defun bootstrap-app-cms-runtime! (rt-handle cancel-tok app-spec)
   "Automatically register all declared `(:includes (:module cms:mer-extension ... :extension ...))`

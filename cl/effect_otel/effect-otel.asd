@@ -10,9 +10,14 @@
   :description "Statically typed OpenTelemetry W3C TraceContext spans, propagation, correlated logs, metrics, and async EventRing flush over libmandrill_runtime."
   :version "0.1.0"
   :depends-on ("coalton"
+               "mandrill-formal-kernels"
                "effect"
                "mandrill-ffi")
   :serial t
+  :around-compile (lambda (next)
+                    (let ((asdf:*compile-file-warnings-behaviour* :error)
+                          (asdf:*compile-file-failure-behaviour* :error))
+                      (funcall next)))
   :components
   ((:file "package")
    (:file "otel")))

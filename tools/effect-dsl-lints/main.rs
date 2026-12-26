@@ -19,6 +19,8 @@ use rustc_lint::{LateContext, LateLintPass, LintContext};
 use rustc_middle::ty::{self, TyCtxt};
 use rustc_lint_defs::{Level, declare_lint, declare_lint_pass};
 use rustc_span::{Span, sym};
+/// Compiler-enforced bridge/runtime boundary lints (`Level::Forbid`).
+mod bridge;
 /// Reviewed compiler ownership boundaries and native kernel transition permissions.
 mod kernel;
 /// Resolved construction identities and diagnostics identifying the required DSL forms.
@@ -849,19 +851,42 @@ impl rustc_driver::Callbacks for Callbacks {
             .is_some_and(|level| level != Level::Forbid)
             || config.opts.lint_opts.iter().any(|(name, level)| {
                 *level == Level::ForceWarn
-                    && matches!(name.as_str(), "manual_dsl_construction" | "warnings")
+                    && matches!(
+                        name.as_str(),
+                        "manual_dsl_construction"
+                            | "bridge_bypass_crate"
+                            | "bridge_reinvention_impl"
+                            | "bridge_bypass_api"
+                            | "bridge_unframed_effect_run"
+                            | "warnings"
+                    )
             })
         {
             rustc_session::EarlyDiagCtxt::new(config.opts.error_format)
-                .early_fatal("compiler flags cannot weaken manual_dsl_construction");
+                .early_fatal("compiler flags cannot weaken effect-dsl-lints Forbid rules");
         }
-        config
-            .opts
-            .lint_opts
-            .push(("manual_dsl_construction".into(), Level::Forbid));
+        for lint_name in [
+            "manual_dsl_construction",
+            "bridge_bypass_crate",
+            "bridge_reinvention_impl",
+            "bridge_bypass_api",
+            "bridge_unframed_effect_run",
+        ] {
+            config
+                .opts
+                .lint_opts
+                .push((lint_name.into(), Level::Forbid));
+        }
         config.register_lints = Some(Box::new(|_, store| {
-            store.register_lints(&[MANUAL_DSL_CONSTRUCTION]);
+            store.register_lints(&[
+                MANUAL_DSL_CONSTRUCTION,
+                bridge::BRIDGE_BYPASS_CRATE,
+                bridge::BRIDGE_REINVENTION_IMPL,
+                bridge::BRIDGE_BYPASS_API,
+                bridge::BRIDGE_UNFRAMED_EFFECT_RUN,
+            ]);
             store.register_late_lint_pass(Box::new(|_| Box::new(Dsl)));
+            store.register_late_lint_pass(Box::new(|_| Box::new(bridge::BridgeBoundary)));
         }));
     }
     /// Stop the lint driver after semantic analysis completes.

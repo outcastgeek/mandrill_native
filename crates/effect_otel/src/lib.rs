@@ -56,7 +56,7 @@ mod signals;
 
 pub use context::{
     OtelContext, PreparedPropagationCapacity, PreparedPropagationCarriers, PropagatingTransport,
-    Propagation,
+    Propagation, parse_w3c_traceparent_ids, validate_w3c_traceparent,
 };
 pub use demand::PartitionDemand;
 /// Describe a lazy span on the same lifetime path as `effect::span!`.
@@ -91,11 +91,23 @@ pub use providers::{
     PreparedShutdownRefusal, PreparedShutdownWorkers, ProviderFactories, ShutdownPolicy, Signal,
 };
 pub use signals::{
-    HasOtel, LogRouting, NativeError, Otel, OtelBackend, OtelBackendStorage,
+    FilterSinkLayer, HasOtel, LogRouting, NativeError, Otel, OtelBackend, OtelBackendStorage,
     PreparedAttributeWriter, PreparedOtelRedaction, PreparedOtelSignalCapacity, Redaction,
     SpanOptions,
 };
 pub use tracing::Level;
+
+/// Minimal native OpenTelemetry SDK configuration types re-exported for explicit
+/// host provider-factory construction without requiring direct upstream dependencies.
+pub mod native {
+    pub use opentelemetry::InstrumentationScope;
+    pub use opentelemetry::propagation::TextMapCompositePropagator;
+    pub use opentelemetry_sdk::Resource;
+    pub use opentelemetry_sdk::error::{OTelSdkError, OTelSdkResult};
+    pub use opentelemetry_sdk::metrics::{self, Temporality};
+    pub use opentelemetry_sdk::propagation::{BaggagePropagator, TraceContextPropagator};
+    pub use opentelemetry_sdk::trace::{Sampler, SpanLimits};
+}
 
 /// Hygienic macro lowering support; not an alternate application interpreter.
 #[doc(hidden)]

@@ -168,6 +168,16 @@ pub struct HtmlState {
     next_id: AtomicU64,
 }
 
+/// Submission parameters for an asynchronous HTML5 DSD Suspense slot.
+pub struct SuspenseSlotSubmit<'a> {
+    pub stream_id: u64,
+    pub op_id: u64,
+    pub slot_index: u32,
+    pub slot_name: &'a str,
+    pub delay_ms: u64,
+    pub body_text: &'a str,
+}
+
 impl HtmlState {
     #[must_use]
     pub const fn new(env: Arc<MandrillRuntimeEnv>) -> Self {
@@ -196,9 +206,15 @@ impl HtmlState {
             if region_cap == 0 {
                 return Err((MandrillStatus::SubsystemDisabled, "REGION_HTML not configured"));
             }
-            usize::try_from(region_cap / 8)
-                .unwrap_or(256 * 1024)
-                .clamp(4096, 256 * 1024)
+            if region_cap < 4096 {
+                return Err((MandrillStatus::MemoryUnderbudget, "REGION_HTML underbudget"));
+            }
+            let eighth = usize::try_from(region_cap / 8).unwrap_or(256 * 1024);
+            match eighth {
+                ..4096 => 4096,
+                262_145.. => 256 * 1024,
+                n => n,
+            }
         };
         let bytes_cap = MemBytes::new(cap);
         let buffer = rt
@@ -421,16 +437,18 @@ impl HtmlState {
         Ok(id)
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub fn suspense_submit_slot(
         self: &Arc<Self>,
-        stream_id: u64,
-        op_id: u64,
-        slot_index: u32,
-        slot_name: &str,
-        delay_ms: u64,
-        body_text: &str,
+        req: &SuspenseSlotSubmit<'_>,
     ) -> BridgeResult<()> {
+        let SuspenseSlotSubmit {
+            stream_id,
+            op_id,
+            slot_index,
+            slot_name,
+            delay_ms,
+            body_text,
+        } = *req;
         if slot_name.is_empty() {
             return Err((MandrillStatus::InvalidArg, "empty Suspense slot_name"));
         }
@@ -457,6 +475,7 @@ impl HtmlState {
             .run_frames
             .try_clone()
             .map_err(|e| (map_memory_status(e), "RunFrames clone refused"))?;
+        let (trace_hi, trace_lo, span_id) = self.env.current_trace_ids();
         let prog = effect_try_future! {
             once;
             body: move |_cancel| async move {
@@ -477,6 +496,8 @@ impl HtmlState {
                         op_id,
                         resource_id: stream_id,
                         aux_id: u64::from(slot_index),
+                        trace_id_hi: trace_hi,
+                        trace_id_lo: trace_lo,
                         ..MandrillEvent::empty()
                     })
                     .await;
@@ -484,16 +505,26 @@ impl HtmlState {
             },
             on_error: core::convert::identity,
         };
-        self.env.spawn_tracked_task(async move {
-            let _ = effect! {
-                run_with_frames;
-                program: prog,
-                environment: env,
-                frames: frames,
-            }
-            .await;
-        });
-        Ok(())
+        self.env.spawn_tracked_async_op_with_trace(
+            crate::event_ring::InFlightMeta {
+                op_id,
+                subsystem: "html",
+                label: "suspense_slot",
+                resource_id: stream_id,
+                trace_id_hi: trace_hi,
+                trace_id_lo: trace_lo,
+                span_id,
+            },
+            async move {
+                let _ = effect! {
+                    run_with_frames;
+                    program: prog,
+                    environment: env,
+                    frames: frames,
+                }
+                .await;
+            },
+        )
     }
 
     /// Render settled DSD Suspense slots via `effect_html::html!` + `ShadowRootNode` (two-phase).

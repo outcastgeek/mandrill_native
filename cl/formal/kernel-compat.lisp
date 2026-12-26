@@ -56,6 +56,7 @@
    ;; Domain 8: Cross-FFI RFC 6265bis identity policy, overrides & CSRF binding kernel
    #:valid-rfc6265-cookie-name-p
    #:valid-cookie-path-p
+   #:idp-cookie-secure
    #:validate-identity-policy-config
    #:resolve-cookie-secure-override
    #:apply-deployment-identity-overrides
@@ -67,7 +68,50 @@
    #:html-sink-checkpoint-step
    #:html-sink-rollback-step
    #:html-sink-finish-step
-   #:html-sink-release-step))
+   #:html-sink-release-step
+   ;; Domain 13: Per-crate tracing filter directives & atomic reload kernel
+   #:parse-tracing-level-token
+   #:valid-tracing-target-p
+   #:normalize-filter-rules
+   #:parse-tracing-directives
+   #:tracing-target-matches-prefix-p
+   #:filter-allows-p
+   #:reload-filter-atomic
+   ;; Domain 14: OTel policy, LogRouting, traceparent, redaction & metric kernel
+   #:validate-batch-limits
+   #:validate-shutdown-policy
+   #:validate-telemetry-config
+   #:trace-layer-accepts-p
+   #:log-bridge-accepts-p
+   #:route-tracing-metadata
+   #:validate-traceparent-bytes
+   #:format-traceparent-bytes
+   #:redact-record-atomic
+   #:metric-latency-exact
+   #:metric-admit-descriptor-series
+   ;; Domain 15: Universal EventRing in-flight tracking & trace correlation kernel
+   #:ert-subsystem-p
+   #:ert-trace-ctx-p
+   #:make-ert-trace-ctx
+   #:ert-trace-hi
+   #:ert-trace-lo
+   #:ert-span-id
+   #:ert-event-trace-ctx
+   #:ert-state-p
+   #:ert-initial-state
+   #:ert-submit-op
+   #:ert-enqueue-event
+   #:ert-dequeue-event
+   #:ert-cancel-op
+   #:ert-shutdown
+   #:ert-ring-depth-valid-p
+   #:ert-inflight-count
+   #:ert-ring-depth
+   #:ert-phase
+   #:ert-inflight
+   #:ert-ring-queue
+   #:ert-live-resources
+   #:ert-audit-log))
 
 #-acl2
 (cl:in-package #:mandrill-formal-kernels)

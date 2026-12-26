@@ -7,14 +7,15 @@ use crate::abi::{
 };
 use crate::cms::CmsState;
 use crate::effect_ops::{EffectOpsState, EnvConfigSource};
-use crate::event_ring::EventRing;
+use crate::event_ring::{EventRing, InFlightGuard};
 use crate::ffi::{BridgeResult, RegionalByteStore, map_memory_status};
 use crate::html::HtmlState;
 use crate::http::ServerState;
 use crate::identity::IdentityState;
-use crate::otel::OtelState;
+use crate::otel::{OtelState, prepare_tracing_foundation};
 use crate::sql::SqlState;
 use crate::web::WebState;
+use effect_tracing::{SharedDispatch, clear_worker_dispatch, install_worker_dispatch};
 use crate::memory::{
     EventRingShape, PROVIDER_DRAIN_OBSERVERS, REGION_EVENT_RING, REGION_RAYON, REGION_TOKIO,
     RUN_FRAMES_CANCELLATION_LISTENERS, aws_lc_allocation_calls, compute_foundation_demand,
@@ -26,7 +27,8 @@ use effect::memory::{
 };
 use effect::{
     AdmissionCapacity, Cancellation, DiagnosticCapacity, DiagnosticOverflow, Diagnostics, Effect,
-    EffectEnvironment, Exit, MemoryMetricRecorder, MetricCapacity, ProviderAdmission, effect,
+    EffectEnvironment, Exit, Logger, MemoryMetricRecorder, MetricCapacity, ProviderAdmission,
+    Tracer, effect,
 };
 use effect_rayon::RayonCpu;
 use effect_tokio::{PreparedTokioClock, RuntimeOwner, TokioBlocking, TokioClock, TokioTasks};
@@ -106,6 +108,8 @@ impl ErrorDetailStore {
     task_spawner(provider = TokioTasks, get = tasks),
     blocking_executor(provider = TokioBlocking, get = blocking),
     clock(provider = TokioClock, get = clock),
+    logger = logger,
+    tracer = tracer,
     metric_recorder(provider = MemoryMetricRecorder, get = metrics),
     config_source(provider = EnvConfigSource, get = config_source),
 )]
@@ -116,16 +120,40 @@ pub struct MandrillRuntimeEnv {
     pub(crate) clock: TokioClock,
     pub(crate) prepared_clock: PreparedTokioClock,
     pub(crate) rayon_cpu: Option<RayonCpu>,
+    pub(crate) logger: Logger,
+    pub(crate) tracer: Tracer,
+    pub(crate) dispatch: tracing::Dispatch,
     pub(crate) metrics: MemoryMetricRecorder,
     pub(crate) config_source: EnvConfigSource,
     pub(crate) diagnostics: Diagnostics,
     pub(crate) event_ring: EventRing,
     pub(crate) payloads: RegionalByteStore,
     pub(crate) run_frames: RunFrames,
+    pub(crate) shutdown_requested: AtomicBool,
+    pub(crate) active_trace: MetadataLock<(u64, u64, u64)>,
     pub(crate) tracked_tasks: MetadataLock<Vec<tokio::task::JoinHandle<()>>>,
 }
 
 impl MandrillRuntimeEnv {
+    /// Return whether cooperative runtime shutdown has been requested.
+    #[must_use]
+    pub(crate) fn is_shutdown_requested(&self) -> bool {
+        self.shutdown_requested.load(Ordering::Acquire)
+    }
+
+    /// Read the active W3C trace context `(trace_id_hi, trace_id_lo, span_id)` for this runtime.
+    #[must_use]
+    pub(crate) fn current_trace_ids(&self) -> (u64, u64, u64) {
+        self.active_trace.with(|ids| *ids)
+    }
+
+    /// Update the active W3C trace context `(trace_id_hi, trace_id_lo, span_id)` for this runtime.
+    pub(crate) fn set_active_trace_ids(&self, trace_id_hi: u64, trace_id_lo: u64, span_id: u64) {
+        self.active_trace.with(|ids| {
+            *ids = (trace_id_hi, trace_id_lo, span_id);
+        });
+    }
+
     /// Spawn a Tokio task and register its `JoinHandle` so `MandrillRuntimeInner::destroy`
     /// deterministically joins every background task before sealing `PreparedMemory`.
     pub(crate) fn spawn_tracked_task<F>(&self, future: F)
@@ -137,6 +165,55 @@ impl MandrillRuntimeEnv {
             tasks.retain(|h| !h.is_finished());
             tasks.push(join);
         });
+    }
+
+    /// Spawn an async operation tracked in `EventRing::inflight` with the active W3C trace context,
+    /// rejecting submissions once shutdown is requested and guaranteeing `end_inflight` on drop.
+    pub(crate) fn spawn_tracked_async_op<F>(
+        self: &Arc<Self>,
+        op_id: u64,
+        subsystem: &'static str,
+        label: &'static str,
+        resource_id: u64,
+        future: F,
+    ) -> BridgeResult<()>
+    where
+        F: core::future::Future<Output = ()> + Send + 'static,
+    {
+        let (trace_hi, trace_lo, span_id) = self.current_trace_ids();
+        self.spawn_tracked_async_op_with_trace(
+            crate::event_ring::InFlightMeta {
+                op_id,
+                subsystem,
+                label,
+                resource_id,
+                trace_id_hi: trace_hi,
+                trace_id_lo: trace_lo,
+                span_id,
+            },
+            future,
+        )
+    }
+
+    /// Spawn an async operation tracked in `EventRing::inflight` with explicit W3C trace IDs,
+    /// rejecting submissions once shutdown is requested and guaranteeing `end_inflight` on drop.
+    pub(crate) fn spawn_tracked_async_op_with_trace<F>(
+        self: &Arc<Self>,
+        meta: crate::event_ring::InFlightMeta,
+        future: F,
+    ) -> BridgeResult<()>
+    where
+        F: core::future::Future<Output = ()> + Send + 'static,
+    {
+        if self.is_shutdown_requested() {
+            return Err((MandrillStatus::Closed, "runtime shutdown requested"));
+        }
+        let guard = InFlightGuard::begin(Arc::clone(self), meta);
+        self.spawn_tracked_task(async move {
+            let _guard = guard;
+            future.await;
+        });
+        Ok(())
     }
 
     /// Take all currently tracked task handles for deterministic teardown drain.
@@ -173,15 +250,41 @@ impl MandrillRuntimeEnv {
         E: Send + 'static,
     {
         let frames = self.run_frames.try_clone()?;
+        Ok(self.block_on_with_frames(program, frames))
+    }
+
+    /// Run a typed `Effect` synchronously on the runtime's Tokio executor using caller-owned `RunFrames`.
+    pub(crate) fn block_on_with_frames<A, E>(
+        self: &Arc<Self>,
+        program: &Effect<A, E, Self>,
+        frames: RunFrames,
+    ) -> Exit<A, E>
+    where
+        A: Send + 'static,
+        E: Send + 'static,
+    {
         let env = Arc::clone(self);
-        Ok(self.tasks.runtime().block_on(effect! {
-            run_with_frames;
-            program: program,
-            environment: env,
-            frames: frames,
-        }))
+        let dispatch = self.dispatch.clone();
+        tracing::dispatcher::with_default(&dispatch, || {
+            self.tasks.runtime().block_on(effect! {
+                run_with_frames;
+                program: program,
+                environment: env,
+                frames: frames,
+            })
+        })
     }
 }
+
+type PreparedTokioProviders = (
+    TokioTasks,
+    TokioBlocking,
+    TokioClock,
+    PreparedTokioClock,
+    Diagnostics,
+    RunFrames,
+    Cancellation,
+);
 
 /// Live native runtime owned across the C-ABI boundary until `mandrill_runtime_destroy`.
 pub struct MandrillRuntimeInner {
@@ -220,9 +323,20 @@ impl MandrillRuntimeInner {
         )
         .map_err(map_mem)?;
 
+        let dispatch_slot = SharedDispatch::new();
+        let worker_dispatch = dispatch_slot.as_dispatch();
+
         let (tasks, blocking, clock, prepared_clock, diagnostics, run_frames, cancellation) =
-            Self::prepare_tokio_providers(cfg, &memory)?;
-        let rayon_cpu = Self::prepare_rayon_cpu(cfg, &memory, &diagnostics)?;
+            Self::prepare_tokio_providers(cfg, &memory, &worker_dispatch)?;
+        let rayon_cpu = Self::prepare_rayon_cpu(cfg, &memory, &diagnostics, &worker_dispatch)?;
+        let (logger, tracer, tracing_foundation) = prepare_tracing_foundation(
+            &memory,
+            cfg.otel_bytes,
+            cfg.tracing_bytes,
+            cfg.tokio_task_admission,
+            &diagnostics,
+            &dispatch_slot,
+        )?;
 
         let metric_cap = usize::try_from(cfg.diagnostic_capacity)
             .ok()
@@ -235,12 +349,17 @@ impl MandrillRuntimeInner {
             clock,
             prepared_clock,
             rayon_cpu,
+            logger,
+            tracer,
+            dispatch: worker_dispatch,
             metrics: MemoryMetricRecorder::new(metric_cap),
             config_source: EnvConfigSource,
             diagnostics,
             event_ring,
             payloads,
             run_frames,
+            shutdown_requested: AtomicBool::new(false),
+            active_trace: MetadataLock::new((0, 0, 0)),
             tracked_tasks: MetadataLock::new(Vec::new()),
         });
 
@@ -250,11 +369,15 @@ impl MandrillRuntimeInner {
         let sql = Arc::new(SqlState::new(Arc::clone(&env)));
         let identity = Arc::new(IdentityState::new(Arc::clone(&env)));
         let otel = Arc::new(OtelState::prepare(
-            Arc::clone(&env),
             &memory,
-            cfg.otel_bytes,
-            cfg.tracing_bytes,
-            &env.diagnostics,
+            crate::otel::OtelPrepareArgs {
+                env: Arc::clone(&env),
+                otel_bytes: cfg.otel_bytes,
+                tracing_bytes: cfg.tracing_bytes,
+                diagnostic_capacity: cfg.diagnostic_capacity,
+                foundation: tracing_foundation,
+                dispatch_slot,
+            },
         )?);
         let cms = Arc::new(CmsState::new(Arc::clone(&env), Arc::clone(&html), cfg.cms_bytes));
         let web_hooks: Arc<dyn crate::http::WebRequestHooks> = web.clone();
@@ -279,19 +402,11 @@ impl MandrillRuntimeInner {
         }))
     }
 
-    #[allow(clippy::type_complexity)]
     fn prepare_tokio_providers(
         cfg: &MandrillBudgetConfig,
         memory: &PreparedMemory<'static>,
-    ) -> BridgeResult<(
-        TokioTasks,
-        TokioBlocking,
-        TokioClock,
-        PreparedTokioClock,
-        Diagnostics,
-        RunFrames,
-        Cancellation,
-    )> {
+        worker_dispatch: &tracing::Dispatch,
+    ) -> BridgeResult<PreparedTokioProviders> {
         let map_mem = |e: MemoryError| (map_memory_status(e), "Tokio regional preparation failed");
         let tokio_workers = usize::try_from(cfg.tokio_workers)
             .map_err(|_| (MandrillStatus::InvalidConfig, "tokio_workers overflow"))?;
@@ -312,10 +427,13 @@ impl MandrillRuntimeInner {
             .and_then(NonZeroUsize::new)
             .ok_or((MandrillStatus::InvalidConfig, "diagnostic_capacity must be > 0"))?;
 
+        let start_dispatch = worker_dispatch.clone();
         let tokio_rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(tokio_workers)
             .enable_io()
             .enable_time()
+            .on_thread_start(move || install_worker_dispatch(&start_dispatch))
+            .on_thread_stop(clear_worker_dispatch)
             .build()
             .map_err(|_| (MandrillStatus::InternalDefect, "failed to build Tokio runtime"))?;
         let rt_frame = memory
@@ -412,6 +530,7 @@ impl MandrillRuntimeInner {
         cfg: &MandrillBudgetConfig,
         memory: &PreparedMemory<'static>,
         diagnostics: &Diagnostics,
+        worker_dispatch: &tracing::Dispatch,
     ) -> BridgeResult<Option<RayonCpu>> {
         if cfg.rayon_workers == 0 {
             return Ok(None);
@@ -423,8 +542,11 @@ impl MandrillRuntimeInner {
             .ok()
             .and_then(NonZeroUsize::new)
             .ok_or((MandrillStatus::InvalidConfig, "rayon_admission must be > 0"))?;
+        let start_dispatch = worker_dispatch.clone();
         let pool = rayon::ThreadPoolBuilder::new()
             .num_threads(workers)
+            .start_handler(move |_| install_worker_dispatch(&start_dispatch))
+            .exit_handler(|_| clear_worker_dispatch())
             .build()
             .map_err(|_| (MandrillStatus::InternalDefect, "failed to build Rayon pool"))?;
         let pool_frame = memory
@@ -447,7 +569,7 @@ impl MandrillRuntimeInner {
         )))
     }
 
-    /// Record the latest diagnostic detail in `REGION_EVENT_RING`.
+    /// Record the latest diagnostic detail in `REGION_EVENT_RING`, inheriting active W3C trace IDs.
     pub(crate) fn record_error(
         &self,
         subsystem: MandrillSubsystem,
@@ -457,8 +579,13 @@ impl MandrillRuntimeInner {
         span_id: u64,
         msg: &str,
     ) {
+        let (hi, lo, sid) = if trace_id_hi == 0 && trace_id_lo == 0 && span_id == 0 {
+            self.env.current_trace_ids()
+        } else {
+            (trace_id_hi, trace_id_lo, span_id)
+        };
         self.last_error.with(|store| {
-            store.record(subsystem, status, trace_id_hi, trace_id_lo, span_id, msg);
+            store.record(subsystem, status, hi, lo, sid, msg);
         });
     }
 
@@ -469,7 +596,7 @@ impl MandrillRuntimeInner {
     }
 
     /// Spawn a tracked async driver on `TokioTasks`'s runtime, registering it in `EventRing`
-    /// and retaining its `JoinHandle` for deterministic teardown.
+    /// with active trace correlation and retaining its `JoinHandle` for deterministic teardown.
     pub(crate) fn spawn_tracked_driver<F>(
         &self,
         op_id: u64,
@@ -485,13 +612,10 @@ impl MandrillRuntimeInner {
             return Err((MandrillStatus::Closed, "runtime shutdown requested"));
         }
         let env = Arc::clone(&self.env);
-        env.event_ring
-            .begin_inflight(op_id, subsystem, label, resource_id);
-        self.env.spawn_tracked_task(async move {
-            driver(Arc::clone(&env)).await;
-            env.event_ring.end_inflight(op_id);
-        });
-        Ok(())
+        self.env
+            .spawn_tracked_async_op(op_id, subsystem, label, resource_id, async move {
+                driver(env).await;
+            })
     }
 
     /// Submit a framed `Effect` to run asynchronously on `TokioTasks` and track it in `EventRing`.
@@ -511,21 +635,19 @@ impl MandrillRuntimeInner {
         })
     }
 
-    /// Enqueue a `PingComplete` event via `Effect` on `MandrillRuntimeEnv`.
+    /// Enqueue a `PingComplete` event via unified `EventRing::push_effect` on `MandrillRuntimeEnv`.
     pub(crate) fn submit_ping(&self, op_id: u64, aux_id: u64) -> BridgeResult<()> {
-        let queue = self
-            .env
-            .event_ring
-            .try_clone_queue()
-            .map_err(|e| (map_memory_status(e), "event ring queue clone refused"))?;
+        let (trace_id_hi, trace_id_lo, _) = self.env.current_trace_ids();
         let event = MandrillEvent {
             kind: MandrillEventKind::PingComplete as u32,
             status: MandrillStatus::Ok.as_i32(),
             op_id,
             aux_id,
+            trace_id_hi,
+            trace_id_lo,
             ..MandrillEvent::empty()
         };
-        let eff = EventRing::push_effect::<MandrillRuntimeEnv>(queue, event);
+        let eff = EventRing::push_effect(event);
         self.spawn_tracked_effect(op_id, "runtime", "ping", 0, eff)
     }
 
@@ -535,27 +657,37 @@ impl MandrillRuntimeInner {
         out: &mut [MandrillEvent],
         timeout_ms: u32,
     ) -> BridgeResult<usize> {
-        self.env
-            .tasks
-            .runtime()
-            .block_on(self.env.event_ring.wait_batch(out, timeout_ms))
+        let dispatch = self.env.dispatch.clone();
+        tracing::dispatcher::with_default(&dispatch, || {
+            self.env
+                .tasks
+                .runtime()
+                .block_on(self.env.event_ring.wait_batch(out, timeout_ms))
+        })
     }
 
     /// Request cooperative runtime shutdown and enqueue `LifespanShutdown` on `EventRing`.
     pub(crate) fn request_shutdown(&self) -> BridgeResult<()> {
         let first = !self.shutdown_requested.swap(true, Ordering::AcqRel);
+        self.env.shutdown_requested.store(true, Ordering::Release);
         let _ = self.env.cancellation.request();
         if first {
+            let (trace_id_hi, trace_id_lo, _) = self.env.current_trace_ids();
             let event = MandrillEvent {
                 kind: MandrillEventKind::LifespanShutdown as u32,
                 status: MandrillStatus::Ok.as_i32(),
+                trace_id_hi,
+                trace_id_lo,
                 ..MandrillEvent::empty()
             };
-            self.env
-                .tasks
-                .runtime()
-                .block_on(self.env.event_ring.push_async(event))
-                .map_err(|st| (st, "failed to enqueue LifespanShutdown event"))?;
+            let dispatch = self.env.dispatch.clone();
+            tracing::dispatcher::with_default(&dispatch, || {
+                self.env
+                    .tasks
+                    .runtime()
+                    .block_on(self.env.event_ring.push_async(event))
+            })
+            .map_err(|st| (st, "failed to enqueue LifespanShutdown event"))?;
         }
         Ok(())
     }
@@ -612,9 +744,40 @@ impl MandrillRuntimeInner {
         }
     }
 
+    fn audit_sealed_regions(
+        sealed: &effect::memory::Memory<'static>,
+        regions: &[RegionId],
+        unsettled_payloads: u64,
+    ) -> MandrillShutdownReport {
+        let mut leaked_bytes: u64 = 0;
+        let mut unsettled_allocs: u64 = unsettled_payloads;
+        let mut audited: u32 = 0;
+        for &region in regions {
+            if let Ok(u) = sealed.usage(region) {
+                audited = audited.saturating_add(1);
+                leaked_bytes = leaked_bytes
+                    .saturating_add(u64::try_from(u.active_backing.get()).unwrap_or(u64::MAX));
+                unsettled_allocs = unsettled_allocs
+                    .saturating_add(u64::try_from(u.active_allocations).unwrap_or(u64::MAX));
+            }
+        }
+        let status = if leaked_bytes == 0 && unsettled_allocs == 0 {
+            MandrillStatus::Ok
+        } else {
+            MandrillStatus::InternalDefect
+        };
+        MandrillShutdownReport {
+            leaked_bytes,
+            unsettled_handles: unsettled_allocs,
+            audited_partitions: audited,
+            status: status.as_i32(),
+        }
+    }
+
     /// Deterministically drain providers, release regional handles, and audit all partitions for 0 leaks.
     pub(crate) fn destroy(self: Box<Self>) -> MandrillShutdownReport {
         self.shutdown_requested.store(true, Ordering::Release);
+        self.env.shutdown_requested.store(true, Ordering::Release);
         let _ = self.env.cancellation.request();
         self.server.shutdown();
         self.cms.shutdown();
@@ -699,29 +862,6 @@ impl MandrillRuntimeInner {
 
         let sealed = memory.seal();
         sealed.close();
-
-        let mut leaked_bytes: u64 = 0;
-        let mut unsettled_allocs: u64 = unsettled_payloads;
-        let mut audited: u32 = 0;
-        for &region in &regions {
-            if let Ok(u) = sealed.usage(region) {
-                audited = audited.saturating_add(1);
-                leaked_bytes = leaked_bytes
-                    .saturating_add(u64::try_from(u.active_backing.get()).unwrap_or(u64::MAX));
-                unsettled_allocs = unsettled_allocs
-                    .saturating_add(u64::try_from(u.active_allocations).unwrap_or(u64::MAX));
-            }
-        }
-        let status = if leaked_bytes == 0 && unsettled_allocs == 0 {
-            MandrillStatus::Ok
-        } else {
-            MandrillStatus::InternalDefect
-        };
-        MandrillShutdownReport {
-            leaked_bytes,
-            unsettled_handles: unsettled_allocs,
-            audited_partitions: audited,
-            status: status.as_i32(),
-        }
+        Self::audit_sealed_regions(&sealed, &regions, unsettled_payloads)
     }
 }

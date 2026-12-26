@@ -67,6 +67,8 @@ struct CachedEntry {
 
 const REGION_CACHE_SCOPE: RegionId = RegionId::named("mandrill.cache.scope");
 
+static CACHE_ACTOR_SEQ: AtomicU64 = AtomicU64::new(1);
+
 type RuntimeCache = Cache<Vec<u8>, CachedEntry, CacheMiss>;
 
 struct LiveCache {
@@ -84,6 +86,11 @@ type CacheScopeFunding = (
     effect::PreparedScopedExecution<SharedValue<CacheMiss>>,
     RunFrames,
 );
+
+type CacheOpenResult =
+    Result<Cache<Vec<u8>, CachedEntry, CacheMiss>, (MandrillStatus, &'static str)>;
+type CacheReadySlot = Arc<MetadataLock<Option<oneshot::Sender<CacheOpenResult>>>>;
+type CacheCloseSlot = Arc<MetadataLock<Option<oneshot::Receiver<()>>>>;
 
 impl LiveCache {
     fn prepare_scope_funding() -> BridgeResult<CacheScopeFunding> {
@@ -203,27 +210,22 @@ impl LiveCache {
         }
     }
 
-    fn open(
-        env: &Arc<MandrillRuntimeEnv>,
+    fn build_lifecycle_program(
+        storage: &effect::EffectConstruction<MandrillRuntimeEnv, SharedValue<CacheMiss>>,
+        execution: &effect::PreparedScopedExecution<SharedValue<CacheMiss>>,
         max_entries: NonZeroUsize,
-        max_total_bytes: usize,
-    ) -> BridgeResult<Self> {
-        let (sealed_scope_mem, storage, execution, cache_frames) = Self::prepare_scope_funding()?;
-        let (ready_tx, ready_rx) =
-            oneshot::channel::<Result<Cache<Vec<u8>, CachedEntry, CacheMiss>, (MandrillStatus, &'static str)>>();
-        let (close_tx, close_rx) = oneshot::channel::<()>();
-        let ready_slot = Arc::new(MetadataLock::new(Some(ready_tx)));
-        let ready_slot_err = Arc::clone(&ready_slot);
-        let close_slot = Arc::new(MetadataLock::new(Some(close_rx)));
+        ready_slot: CacheReadySlot,
+        close_slot: CacheCloseSlot,
+    ) -> Effect<(), SharedValue<CacheMiss>, MandrillRuntimeEnv> {
         let cfg = CacheConfig::<Vec<u8>, CacheMiss> {
             equal: Arc::new(|a, b| a == b),
             ttl: None,
             capacity: CacheCapacity::Bounded(max_entries),
             cache_failure: Arc::new(|_| false),
         };
-        let lifecycle: Effect<(), SharedValue<CacheMiss>, MandrillRuntimeEnv> = effect_scope! {
-            storage: &storage,
-            execution: &execution,
+        effect_scope! {
+            storage: storage,
+            execution: execution,
             body: move |scope| {
                 let ready_slot = Arc::clone(&ready_slot);
                 let close_slot = Arc::clone(&close_slot);
@@ -264,13 +266,52 @@ impl LiveCache {
                     },
                 }
             },
-        };
+        }
+    }
+
+    fn open(
+        env: &Arc<MandrillRuntimeEnv>,
+        max_entries: NonZeroUsize,
+        max_total_bytes: usize,
+    ) -> BridgeResult<Self> {
+        let (sealed_scope_mem, storage, execution, cache_frames) = Self::prepare_scope_funding()?;
+        let (ready_tx, ready_rx) =
+            oneshot::channel::<Result<Cache<Vec<u8>, CachedEntry, CacheMiss>, (MandrillStatus, &'static str)>>();
+        let (close_tx, close_rx) = oneshot::channel::<()>();
+        let ready_slot = Arc::new(MetadataLock::new(Some(ready_tx)));
+        let ready_slot_err = Arc::clone(&ready_slot);
+        let close_slot = Arc::new(MetadataLock::new(Some(close_rx)));
+        let lifecycle = Self::build_lifecycle_program(
+            &storage,
+            &execution,
+            max_entries,
+            ready_slot,
+            close_slot,
+        );
+        if env.is_shutdown_requested() {
+            return Err((MandrillStatus::Closed, "runtime shutdown requested"));
+        }
         let op_frames = cache_frames
             .try_clone()
             .map_err(|e| (map_memory_status(e), "effect::Cache op_frames clone refused"))?;
         let env_clone = Arc::clone(env);
+        let cache_actor_id = CACHE_ACTOR_SEQ.fetch_add(1, Ordering::Relaxed);
+        let (trace_hi, trace_lo, span_id) = env.current_trace_ids();
+        let inflight_guard = crate::event_ring::InFlightGuard::begin(
+            Arc::clone(env),
+            crate::event_ring::InFlightMeta {
+                op_id: crate::event_ring::CACHE_ACTOR_OP_BASE | cache_actor_id,
+                subsystem: "cache",
+                label: "scope_actor",
+                resource_id: cache_actor_id,
+                trace_id_hi: trace_hi,
+                trace_id_lo: trace_lo,
+                span_id,
+            },
+        );
         let handle = env.tasks.runtime().handle().clone();
         let join_handle = handle.spawn(async move {
+            let _inflight = inflight_guard;
             let keep_mem = sealed_scope_mem;
             let exit = effect! {
                 run_with_frames;
@@ -471,13 +512,7 @@ impl EffectOpsState {
             expires_at,
         };
         let eff = cache_clone.set::<MandrillRuntimeEnv>(key.to_vec(), entry);
-        let env = Arc::clone(&rt.env);
-        let exit = rt.env.tasks.runtime().block_on(effect! {
-            run_with_frames;
-            program: &eff,
-            environment: env,
-            frames: frames,
-        });
+        let exit = rt.env.block_on_with_frames(&eff, frames);
         match exit {
             Exit::Success(()) => Ok(()),
             Exit::Fail(_) => Err((MandrillStatus::InternalDefect, "cache set failed")),
@@ -497,13 +532,7 @@ impl EffectOpsState {
         };
         let (cache, frames) = cache_clone.map_err(|st| (st, "cache clone refused"))?;
         let eff = cache.get::<MandrillRuntimeEnv>(key.to_vec());
-        let env = Arc::clone(&rt.env);
-        let exit = rt.env.tasks.runtime().block_on(effect! {
-            run_with_frames;
-            program: &eff,
-            environment: env,
-            frames: frames,
-        });
+        let exit = rt.env.block_on_with_frames(&eff, frames);
         let shared = match exit {
             Exit::Success(val) => val,
             Exit::Fail(_) => return Err((MandrillStatus::NotFound, "cache miss")),
@@ -537,13 +566,7 @@ impl EffectOpsState {
         };
         let (cache, frames) = cache_clone.map_err(|st| (st, "cache clone refused"))?;
         let eff = cache.invalidate::<MandrillRuntimeEnv>(key.to_vec());
-        let env = Arc::clone(&rt.env);
-        let exit = rt.env.tasks.runtime().block_on(effect! {
-            run_with_frames;
-            program: &eff,
-            environment: env,
-            frames: frames,
-        });
+        let exit = rt.env.block_on_with_frames(&eff, frames);
         match exit {
             Exit::Success(()) if was_present => Ok(()),
             Exit::Success(()) => Err((MandrillStatus::NotFound, "cache key not found")),
@@ -566,13 +589,7 @@ impl EffectOpsState {
         };
         let (cache, frames) = cache_clone.map_err(|st| (st, "cache clone refused"))?;
         let eff = cache.clear::<MandrillRuntimeEnv>();
-        let env = Arc::clone(&rt.env);
-        let exit = rt.env.tasks.runtime().block_on(effect! {
-            run_with_frames;
-            program: &eff,
-            environment: env,
-            frames: frames,
-        });
+        let exit = rt.env.block_on_with_frames(&eff, frames);
         match exit {
             Exit::Success(()) => Ok(()),
             Exit::Fail(_) | Exit::Die(_) | Exit::FinalizationFailed(_) => {

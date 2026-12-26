@@ -9,7 +9,8 @@ use crate::abi::{
     AsgiForeignBytes, AsgiReceiveEvent, AsgiSlice, AsgiStatus,
 };
 use crate::wake_bridge::WakeBridge;
-use std::sync::{Arc, Mutex};
+use effect::memory::MetadataLock;
+use std::sync::Arc;
 use std::task::Context;
 use tokio::sync::oneshot;
 
@@ -42,7 +43,7 @@ struct LifespanState {
 /// Live ASGI 3.0 Lifespan invocation state.
 pub struct LifespanInvocation {
     wake_bridge: Arc<WakeBridge>,
-    state: Mutex<LifespanState>,
+    state: MetadataLock<LifespanState>,
 }
 
 impl LifespanInvocation {
@@ -58,7 +59,7 @@ impl LifespanInvocation {
         let (shutdown_tx, shutdown_rx) = oneshot::channel();
         let inv = Self {
             wake_bridge,
-            state: Mutex::new(LifespanState {
+            state: MetadataLock::new(LifespanState {
                 startup_delivered: false,
                 startup_done: false,
                 shutdown_requested: false,
@@ -73,33 +74,32 @@ impl LifespanInvocation {
 
     #[must_use]
     pub fn is_committed(&self) -> bool {
-        self.state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .startup_done
+        self.state.with(|guard| guard.startup_done)
     }
 
     /// Signal `lifespan.shutdown` strictly after HTTP/WS host drain finishes.
     pub fn trigger_shutdown(&self) {
-        let mut guard = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.shutdown_requested = true;
-        drop(guard);
+        self.state.with(|guard| {
+            guard.shutdown_requested = true;
+        });
         self.wake_bridge.wake();
     }
 
     pub fn try_receive(&self, out_event: &mut AsgiReceiveEvent) -> AsgiStatus {
-        let mut guard = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if !guard.startup_delivered {
-            guard.startup_delivered = true;
-            drop(guard);
+        let delivered = self.state.with(|guard| {
+            if !guard.startup_delivered {
+                guard.startup_delivered = true;
+                Some(ASGI_EVENT_LIFESPAN_STARTUP)
+            } else if guard.shutdown_requested && !guard.shutdown_delivered {
+                guard.shutdown_delivered = true;
+                Some(ASGI_EVENT_LIFESPAN_SHUTDOWN)
+            } else {
+                None
+            }
+        });
+        if let Some(kind) = delivered {
             *out_event = AsgiReceiveEvent {
-                kind: ASGI_EVENT_LIFESPAN_STARTUP,
+                kind,
                 more_body: 0,
                 close_code: 0,
                 pad: 0,
@@ -107,19 +107,6 @@ impl LifespanInvocation {
             };
             return AsgiStatus::Ok;
         }
-        if guard.shutdown_requested && !guard.shutdown_delivered {
-            guard.shutdown_delivered = true;
-            drop(guard);
-            *out_event = AsgiReceiveEvent {
-                kind: ASGI_EVENT_LIFESPAN_SHUTDOWN,
-                more_body: 0,
-                close_code: 0,
-                pad: 0,
-                payload: AsgiForeignBytes::empty(),
-            };
-            return AsgiStatus::Ok;
-        }
-        drop(guard);
         *out_event = AsgiReceiveEvent::default();
         AsgiStatus::Pending
     }
@@ -131,11 +118,7 @@ impl LifespanInvocation {
         };
         let msg = String::from_utf8_lossy(msg_bytes).into_owned();
 
-        let mut guard = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let res = match event_kind {
+        self.state.with(|guard| match event_kind {
             ASGI_LIFESPAN_STARTUP_COMPLETE => {
                 if !guard.startup_delivered || guard.startup_done {
                     AsgiStatus::Protocol
@@ -181,9 +164,7 @@ impl LifespanInvocation {
                 }
             }
             _ => AsgiStatus::Protocol,
-        };
-        drop(guard);
-        res
+        })
     }
 
     #[must_use]
@@ -192,27 +173,25 @@ impl LifespanInvocation {
     }
 
     pub fn on_mojo_finished(&self, status: AsgiStatus) {
-        let mut guard = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(tx) = guard.startup_tx.take() {
-            if status == AsgiStatus::Ok {
-                let _ = tx.send(LifespanStartupResult::Unsupported);
-            } else {
-                let _ = tx.send(LifespanStartupResult::Failed(format!(
-                    "lifespan exited before startup.complete ({status:?})"
-                )));
+        self.state.with(|guard| {
+            if let Some(tx) = guard.startup_tx.take() {
+                if status == AsgiStatus::Ok {
+                    let _ = tx.send(LifespanStartupResult::Unsupported);
+                } else {
+                    let _ = tx.send(LifespanStartupResult::Failed(format!(
+                        "lifespan exited before startup.complete ({status:?})"
+                    )));
+                }
             }
-        }
-        if let Some(tx) = guard.shutdown_tx.take() {
-            if status == AsgiStatus::Ok {
-                let _ = tx.send(LifespanShutdownResult::Complete);
-            } else {
-                let _ = tx.send(LifespanShutdownResult::Failed(format!(
-                    "lifespan exited before shutdown.complete ({status:?})"
-                )));
+            if let Some(tx) = guard.shutdown_tx.take() {
+                if status == AsgiStatus::Ok {
+                    let _ = tx.send(LifespanShutdownResult::Complete);
+                } else {
+                    let _ = tx.send(LifespanShutdownResult::Failed(format!(
+                        "lifespan exited before shutdown.complete ({status:?})"
+                    )));
+                }
             }
-        }
+        });
     }
 }

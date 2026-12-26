@@ -15,6 +15,10 @@
                "mandrill-ffi"
                "effect")
   :serial t
+  :around-compile (lambda (next)
+                    (let ((asdf:*compile-file-warnings-behaviour* :error)
+                          (asdf:*compile-file-failure-behaviour* :error))
+                      (funcall next)))
   :components
   ((:file "package")
    (:file "types")

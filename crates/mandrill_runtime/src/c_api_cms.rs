@@ -7,7 +7,7 @@ use crate::abi::{
 };
 use crate::cms::{domain, render};
 use crate::ffi::{
-    read_bytes, read_utf8, run_ffi_rt, write_out_scalar, write_out_str, write_two_out_bytes,
+    OutBuf, read_bytes, read_utf8, run_ffi_rt, write_out_scalar, write_out_str, write_two_out_bytes,
 };
 
 unsafe fn read_pairs(
@@ -240,7 +240,6 @@ pub unsafe extern "C" fn mandrill_cms_set_document_layout(
 ///
 /// # Safety
 /// All pointers and lengths must be valid.
-#[allow(clippy::too_many_arguments)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mandrill_cms_render_canonical_page(
     runtime: *mut MandrillRuntime,
@@ -272,7 +271,6 @@ pub unsafe extern "C" fn mandrill_cms_render_canonical_page(
 ///
 /// # Safety
 /// All pointers and lengths must be valid.
-#[allow(clippy::too_many_arguments)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mandrill_cms_render_list_page_with_data(
     runtime: *mut MandrillRuntime,
@@ -300,7 +298,6 @@ pub unsafe extern "C" fn mandrill_cms_render_list_page_with_data(
 ///
 /// # Safety
 /// All pointers and lengths must be valid.
-#[allow(clippy::too_many_arguments)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mandrill_cms_render_detail_page_with_data(
     runtime: *mut MandrillRuntime,
@@ -328,7 +325,6 @@ pub unsafe extern "C" fn mandrill_cms_render_detail_page_with_data(
 ///
 /// # Safety
 /// All pointers and lengths must be valid.
-#[allow(clippy::too_many_arguments)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mandrill_cms_render_form_page_with_state(
     runtime: *mut MandrillRuntime,
@@ -356,7 +352,6 @@ pub unsafe extern "C" fn mandrill_cms_render_form_page_with_state(
 ///
 /// # Safety
 /// All pointers and lengths must be valid.
-#[allow(clippy::too_many_arguments)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mandrill_cms_render_dashboard_page_with_data(
     runtime: *mut MandrillRuntime,
@@ -384,7 +379,6 @@ pub unsafe extern "C" fn mandrill_cms_render_dashboard_page_with_data(
 ///
 /// # Safety
 /// All pointers and lengths must be valid.
-#[allow(clippy::too_many_arguments)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mandrill_cms_render_search_sse(
     runtime: *mut MandrillRuntime,
@@ -429,7 +423,6 @@ pub unsafe extern "C" fn mandrill_cms_render_search_sse(
 ///
 /// # Safety
 /// All pointers and lengths must be valid.
-#[allow(clippy::too_many_arguments)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mandrill_cms_request_list_page(
     runtime: *mut MandrillRuntime,
@@ -462,7 +455,6 @@ pub unsafe extern "C" fn mandrill_cms_request_list_page(
 ///
 /// # Safety
 /// All pointers and lengths must be valid.
-#[allow(clippy::too_many_arguments)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mandrill_cms_request_detail_page(
     runtime: *mut MandrillRuntime,
@@ -490,7 +482,15 @@ pub unsafe extern "C" fn mandrill_cms_request_detail_page(
                 read_utf8(base_path_ptr, base_path_len).map_err(|st| (st, "invalid base_path"))?;
             let csrf = read_utf8(csrf_ptr, csrf_len).map_err(|st| (st, "invalid csrf"))?;
             rt.cms
-                .request_detail_page(op_id, kind, rid, locale, base, csrf, manage_view != 0)
+                .request_detail_page(&crate::cms::DetailPageRequest {
+                    op_id,
+                    kind,
+                    record_id: rid,
+                    locale,
+                    base_path: base,
+                    csrf_token: csrf,
+                    manage_view: manage_view != 0,
+                })
         })
     }
 }
@@ -579,7 +579,6 @@ pub unsafe extern "C" fn mandrill_cms_complete_capability_call(
 ///
 /// # Safety
 /// All pointers and capacities must be valid.
-#[allow(clippy::too_many_arguments)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mandrill_cms_pending_capability_details(
     runtime: *mut MandrillRuntime,
@@ -601,14 +600,18 @@ pub unsafe extern "C" fn mandrill_cms_pending_capability_details(
                     .map_err(|st| (st, "out_call_kind write failed"))?;
             }
             write_two_out_bytes(
-                kind.as_bytes(),
-                out_kind_ptr,
-                out_kind_cap,
-                out_kind_len,
-                &payload,
-                out_payload_ptr,
-                out_payload_cap,
-                out_payload_len,
+                &OutBuf {
+                    src: kind.as_bytes(),
+                    ptr: out_kind_ptr,
+                    cap: out_kind_cap,
+                    len: out_kind_len,
+                },
+                &OutBuf {
+                    src: &payload,
+                    ptr: out_payload_ptr,
+                    cap: out_payload_cap,
+                    len: out_payload_len,
+                },
             )
             .map_err(|st| (st, "capability details output underbudget"))
         })
@@ -647,7 +650,6 @@ pub unsafe extern "C" fn mandrill_cms_sanitize_html(
 ///
 /// # Safety
 /// All pointers and lengths must be valid.
-#[allow(clippy::too_many_arguments)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mandrill_cms_storage_columns_for_format(
     runtime: *mut MandrillRuntime,
@@ -675,7 +677,6 @@ pub unsafe extern "C" fn mandrill_cms_storage_columns_for_format(
 ///
 /// # Safety
 /// All pointers and lengths must be valid.
-#[allow(clippy::too_many_arguments)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mandrill_cms_source_from_stored_fields(
     runtime: *mut MandrillRuntime,
@@ -703,7 +704,6 @@ pub unsafe extern "C" fn mandrill_cms_source_from_stored_fields(
 ///
 /// # Safety
 /// All pointers and lengths must be valid.
-#[allow(clippy::too_many_arguments)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mandrill_cms_render_shortcodes(
     runtime: *mut MandrillRuntime,
@@ -732,7 +732,6 @@ pub unsafe extern "C" fn mandrill_cms_render_shortcodes(
 ///
 /// # Safety
 /// All pointers and lengths must be valid.
-#[allow(clippy::too_many_arguments)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mandrill_cms_resolve_asset_url(
     runtime: *mut MandrillRuntime,
@@ -785,7 +784,6 @@ pub unsafe extern "C" fn mandrill_cms_slugify(
 ///
 /// # Safety
 /// All pointers and lengths must be valid.
-#[allow(clippy::too_many_arguments)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mandrill_cms_normalize_attachments(
     runtime: *mut MandrillRuntime,
@@ -820,7 +818,6 @@ pub unsafe extern "C" fn mandrill_cms_normalize_attachments(
 ///
 /// # Safety
 /// All pointers and lengths must be valid.
-#[allow(clippy::too_many_arguments)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mandrill_cms_media_shortcode(
     runtime: *mut MandrillRuntime,
@@ -873,7 +870,6 @@ pub unsafe extern "C" fn mandrill_cms_content_media_from_attachments(
 ///
 /// # Safety
 /// All pointers and lengths must be valid.
-#[allow(clippy::too_many_arguments)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mandrill_cms_collect_localized_drafts(
     runtime: *mut MandrillRuntime,
@@ -930,7 +926,6 @@ pub unsafe extern "C" fn mandrill_cms_serialize_localized_descriptions(
 ///
 /// # Safety
 /// All pointers and lengths must be valid.
-#[allow(clippy::too_many_arguments)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mandrill_cms_parse_localized_descriptions(
     runtime: *mut MandrillRuntime,
@@ -1036,7 +1031,6 @@ pub unsafe extern "C" fn mandrill_cms_tokenize_search(
 ///
 /// # Safety
 /// All pointers and lengths must be valid.
-#[allow(clippy::too_many_arguments)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mandrill_cms_filter_toggle_url(
     runtime: *mut MandrillRuntime,
@@ -1065,12 +1059,14 @@ pub unsafe extern "C" fn mandrill_cms_filter_toggle_url(
             let val = read_utf8(val_ptr, val_len).map_err(|st| (st, "invalid value"))?;
             let out = domain::cms_filter_toggle_url(
                 &rt.cms,
-                url,
-                key,
-                param,
-                mode,
-                val,
-                reset_page != 0,
+                &domain::FilterToggleArgs {
+                    current_url: url,
+                    filter_key: key,
+                    filter_param: param,
+                    filter_mode: mode,
+                    value: val,
+                    reset_page: reset_page != 0,
+                },
             )?;
             write_out_str(&out, out_ptr, out_cap, out_len)
                 .map_err(|st| (st, "filter_toggle_url output underbudget"))
@@ -1082,7 +1078,6 @@ pub unsafe extern "C" fn mandrill_cms_filter_toggle_url(
 ///
 /// # Safety
 /// All pointers and lengths must be valid.
-#[allow(clippy::too_many_arguments)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mandrill_cms_parse_relation_selection(
     runtime: *mut MandrillRuntime,
@@ -1113,7 +1108,6 @@ pub unsafe extern "C" fn mandrill_cms_parse_relation_selection(
 ///
 /// # Safety
 /// All pointers and lengths must be valid.
-#[allow(clippy::too_many_arguments)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mandrill_cms_validate_relation_rows(
     runtime: *mut MandrillRuntime,
@@ -1145,7 +1139,6 @@ pub unsafe extern "C" fn mandrill_cms_validate_relation_rows(
 ///
 /// # Safety
 /// All pointers and lengths must be valid.
-#[allow(clippy::too_many_arguments)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mandrill_cms_validate_builtin_contract(
     runtime: *mut MandrillRuntime,
@@ -1175,7 +1168,6 @@ pub unsafe extern "C" fn mandrill_cms_validate_builtin_contract(
 ///
 /// # Safety
 /// All pointers and lengths must be valid.
-#[allow(clippy::too_many_arguments)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mandrill_cms_resolve_actions(
     runtime: *mut MandrillRuntime,
@@ -1234,7 +1226,6 @@ pub unsafe extern "C" fn mandrill_cms_validate_timezone(
 ///
 /// # Safety
 /// All pointers and lengths must be valid.
-#[allow(clippy::too_many_arguments)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mandrill_cms_normalize_datetime(
     runtime: *mut MandrillRuntime,
@@ -1256,14 +1247,18 @@ pub unsafe extern "C" fn mandrill_cms_normalize_datetime(
             let tz = read_utf8(tz_ptr, tz_len).map_err(|st| (st, "invalid timezone"))?;
             let (utc, canon) = domain::cms_normalize_datetime(&rt.cms, dt, tz)?;
             write_two_out_bytes(
-                utc.as_bytes(),
-                out_utc_ptr,
-                out_utc_cap,
-                out_utc_len,
-                canon.as_bytes(),
-                out_tz_ptr,
-                out_tz_cap,
-                out_tz_len,
+                &OutBuf {
+                    src: utc.as_bytes(),
+                    ptr: out_utc_ptr,
+                    cap: out_utc_cap,
+                    len: out_utc_len,
+                },
+                &OutBuf {
+                    src: canon.as_bytes(),
+                    ptr: out_tz_ptr,
+                    cap: out_tz_cap,
+                    len: out_tz_len,
+                },
             )
             .map_err(|st| (st, "normalize_datetime output underbudget"))
         })
@@ -1274,7 +1269,6 @@ pub unsafe extern "C" fn mandrill_cms_normalize_datetime(
 ///
 /// # Safety
 /// All pointers and lengths must be valid.
-#[allow(clippy::too_many_arguments)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mandrill_cms_format_unix_timestamp(
     runtime: *mut MandrillRuntime,
@@ -1308,7 +1302,6 @@ pub unsafe extern "C" fn mandrill_cms_format_unix_timestamp(
 ///
 /// # Safety
 /// All pointers and lengths must be valid.
-#[allow(clippy::too_many_arguments)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mandrill_cms_format_localized_datetime(
     runtime: *mut MandrillRuntime,
@@ -1336,7 +1329,6 @@ pub unsafe extern "C" fn mandrill_cms_format_localized_datetime(
 ///
 /// # Safety
 /// All pointers and lengths must be valid.
-#[allow(clippy::too_many_arguments)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mandrill_cms_format_localized_date_short(
     runtime: *mut MandrillRuntime,
@@ -1388,7 +1380,6 @@ pub unsafe extern "C" fn mandrill_cms_normalize_duration(
 ///
 /// # Safety
 /// All pointers and lengths must be valid.
-#[allow(clippy::too_many_arguments)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mandrill_cms_temporal_status(
     runtime: *mut MandrillRuntime,
@@ -1417,7 +1408,6 @@ pub unsafe extern "C" fn mandrill_cms_temporal_status(
 ///
 /// # Safety
 /// All pointers and lengths must be valid.
-#[allow(clippy::too_many_arguments)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mandrill_cms_build_canonical_url(
     runtime: *mut MandrillRuntime,
@@ -1448,7 +1438,6 @@ pub unsafe extern "C" fn mandrill_cms_build_canonical_url(
 ///
 /// # Safety
 /// All pointers and lengths must be valid.
-#[allow(clippy::too_many_arguments)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mandrill_cms_render_seo_head(
     runtime: *mut MandrillRuntime,
@@ -1517,7 +1506,6 @@ pub unsafe extern "C" fn mandrill_cms_render_seo_head_full(
 ///
 /// # Safety
 /// All pointers and lengths must be valid.
-#[allow(clippy::too_many_arguments)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mandrill_cms_build_json_ld(
     runtime: *mut MandrillRuntime,
@@ -1546,7 +1534,6 @@ pub unsafe extern "C" fn mandrill_cms_build_json_ld(
 ///
 /// # Safety
 /// All pointers and lengths must be valid.
-#[allow(clippy::too_many_arguments)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mandrill_cms_filtered_list_seo(
     runtime: *mut MandrillRuntime,
@@ -1575,7 +1562,6 @@ pub unsafe extern "C" fn mandrill_cms_filtered_list_seo(
 ///
 /// # Safety
 /// All pointers and lengths must be valid.
-#[allow(clippy::too_many_arguments)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mandrill_cms_build_sitemap_xml(
     runtime: *mut MandrillRuntime,

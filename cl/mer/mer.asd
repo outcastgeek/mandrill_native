@@ -8,7 +8,6 @@
   :version "0.1.0"
   :depends-on ("coalton"
                "mandrill-formal-kernels"
-               "mandrill-ffi"
                "effect"
                "effect-tokio"
                "effect-rayon"
@@ -23,6 +22,10 @@
                "alexandria"
                "bordeaux-threads")
   :serial t
+  :around-compile (lambda (next)
+                    (let ((asdf:*compile-file-warnings-behaviour* :error)
+                          (asdf:*compile-file-failure-behaviour* :error))
+                      (funcall next)))
   :components
   ((:file "package")
    (:file "request")

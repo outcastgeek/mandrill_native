@@ -84,7 +84,8 @@ pub enum LatencyUnit {
 }
 impl LatencyUnit {
     /// UCUM spellings are protocol identities, not operational policy defaults.
-    const fn unit(self) -> &'static str {
+    #[must_use]
+    pub const fn unit(self) -> &'static str {
         match self {
             Self::Nanoseconds => "ns",
             Self::Microseconds => "us",
@@ -93,7 +94,11 @@ impl LatencyUnit {
         }
     }
     /// Convert without rounding; native `u64` bounds remain checked.
-    fn exact(self, duration: std::time::Duration) -> Result<u64, OtelMetricError> {
+    ///
+    /// # Errors
+    /// Returns [`OtelMetricError::PrecisionLoss`] if `duration` cannot be represented
+    /// exactly in this unit or overflows `u64`.
+    pub fn exact(self, duration: std::time::Duration) -> Result<u64, OtelMetricError> {
         let nanos = duration.as_nanos();
         let scale = match self {
             Self::Nanoseconds => 1,

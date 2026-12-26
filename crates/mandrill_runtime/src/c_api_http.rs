@@ -9,7 +9,7 @@ use crate::abi::{
 };
 use crate::ffi::{
     read_bytes, read_slice_utf8, read_utf8, run_ffi, run_ffi_rt, write_out_bytes,
-    write_out_scalar, write_out_str, write_two_out_bytes,
+    OutBuf, write_out_scalar, write_out_str, write_two_out_bytes,
 };
 use crate::http_helpers;
 
@@ -116,7 +116,6 @@ pub unsafe extern "C" fn mandrill_server_reverse_route(
 ///
 /// # Safety
 /// All pointers and slice lengths must be valid.
-#[allow(clippy::too_many_arguments)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mandrill_server_reverse_route_full(
     runtime: *mut MandrillRuntime,
@@ -150,7 +149,15 @@ pub unsafe extern "C" fn mandrill_server_reverse_route_full(
             let host = read_utf8(host_ptr, host_len).map_err(|st| (st, "invalid host"))?;
             let url = rt
                 .server
-                .reverse_route_full(name, &params, &query, anchor, scheme, host, port)?;
+                .reverse_route_full(&crate::http::ReverseUrlTarget {
+                    name,
+                    params: &params,
+                    query: &query,
+                    anchor,
+                    scheme,
+                    host,
+                    port,
+                })?;
             write_out_str(&url, out_ptr, out_cap, out_len)
                 .map_err(|st| (st, "reverse_route_full output buffer underbudget"))
         })
@@ -189,7 +196,6 @@ pub unsafe extern "C" fn mandrill_server_register_pipeline_stage(
 ///
 /// # Safety
 /// All pointers and slice lengths must be valid.
-#[allow(clippy::too_many_arguments)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mandrill_server_join_encoded_path(
     prefix_ptr: *const u8,
@@ -229,7 +235,6 @@ pub unsafe extern "C" fn mandrill_server_join_encoded_path(
 ///
 /// # Safety
 /// All pointers and slice lengths must be valid.
-#[allow(clippy::too_many_arguments)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mandrill_server_resolve_authority(
     x_forwarded_host_ptr: *const u8,
@@ -265,7 +270,6 @@ pub unsafe extern "C" fn mandrill_server_resolve_authority(
 ///
 /// # Safety
 /// All pointers and slice lengths must be valid.
-#[allow(clippy::too_many_arguments)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mandrill_server_form_param(
     content_type_ptr: *const u8,
@@ -362,7 +366,6 @@ pub unsafe extern "C" fn mandrill_server_encode_url_part(
 ///
 /// # Safety
 /// All pointers and slice lengths must be valid.
-#[allow(clippy::too_many_arguments)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mandrill_server_format_url(
     base_ptr: *const u8,
@@ -542,7 +545,6 @@ pub unsafe extern "C" fn mandrill_server_start_listener(
 ///
 /// # Safety
 /// All pointers and slice lengths must be valid.
-#[allow(clippy::too_many_arguments)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mandrill_server_inject_synthetic_request(
     runtime: *mut MandrillRuntime,
@@ -567,9 +569,16 @@ pub unsafe extern "C" fn mandrill_server_inject_synthetic_request(
             let headers =
                 read_header_pairs(headers_ptr, header_count).map_err(|st| (st, "invalid headers"))?;
             let body = read_bytes(body_ptr, body_len).map_err(|st| (st, "invalid body"))?;
-            let req_id = rt
-                .server
-                .inject_synthetic_request(rt, method, path, query, &headers, body)?;
+            let req_id = rt.server.inject_synthetic_request(
+                rt,
+                &crate::http::SyntheticHttpRequest {
+                    method,
+                    path,
+                    query,
+                    headers: &headers,
+                    body,
+                },
+            )?;
             write_out_scalar(out_request_id, req_id)
                 .map_err(|st| (st, "null out_request_id pointer"))
         })
@@ -580,7 +589,6 @@ pub unsafe extern "C" fn mandrill_server_inject_synthetic_request(
 ///
 /// # Safety
 /// All pointers and buffer capacities must be valid.
-#[allow(clippy::too_many_arguments)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mandrill_server_read_synthetic_response(
     runtime: *mut MandrillRuntime,
@@ -601,14 +609,18 @@ pub unsafe extern "C" fn mandrill_server_read_synthetic_response(
                     .read_synthetic_response(request_id, false, out_headers_cap, out_body_cap)?;
             write_out_scalar(out_status, status).map_err(|st| (st, "null out_status"))?;
             write_two_out_bytes(
-                &hdrs,
-                out_headers_ptr,
-                out_headers_cap,
-                out_headers_len,
-                &body,
-                out_body_ptr,
-                out_body_cap,
-                out_body_len,
+                &OutBuf {
+                    src: &hdrs,
+                    ptr: out_headers_ptr,
+                    cap: out_headers_cap,
+                    len: out_headers_len,
+                },
+                &OutBuf {
+                    src: &body,
+                    ptr: out_body_ptr,
+                    cap: out_body_cap,
+                    len: out_body_len,
+                },
             )
             .map_err(|st| (st, "synthetic response buffer underbudget"))
         })
@@ -619,7 +631,6 @@ pub unsafe extern "C" fn mandrill_server_read_synthetic_response(
 ///
 /// # Safety
 /// All pointers and buffer capacities must be valid.
-#[allow(clippy::too_many_arguments)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mandrill_server_read_synthetic_response_packed(
     runtime: *mut MandrillRuntime,
@@ -640,14 +651,18 @@ pub unsafe extern "C" fn mandrill_server_read_synthetic_response_packed(
                     .read_synthetic_response(request_id, true, out_headers_cap, out_body_cap)?;
             write_out_scalar(out_status, status).map_err(|st| (st, "null out_status"))?;
             write_two_out_bytes(
-                &hdrs,
-                out_headers_ptr,
-                out_headers_cap,
-                out_headers_len,
-                &body,
-                out_body_ptr,
-                out_body_cap,
-                out_body_len,
+                &OutBuf {
+                    src: &hdrs,
+                    ptr: out_headers_ptr,
+                    cap: out_headers_cap,
+                    len: out_headers_len,
+                },
+                &OutBuf {
+                    src: &body,
+                    ptr: out_body_ptr,
+                    cap: out_body_cap,
+                    len: out_body_len,
+                },
             )
             .map_err(|st| (st, "packed synthetic response buffer underbudget"))
         })

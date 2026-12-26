@@ -637,16 +637,25 @@ pub fn cms_tokenize_search(
     write_json_value_to_string(&JsonValue::Array(arr))
 }
 
-#[allow(clippy::too_many_arguments)]
-pub fn cms_filter_toggle_url(
-    cms: &CmsState,
-    current_url: &str,
-    filter_key: &str,
-    filter_param: &str,
-    filter_mode: &str,
-    value: &str,
-    reset_page: bool,
-) -> BridgeResult<String> {
+/// Parameters for `cms_filter_toggle_url`.
+pub struct FilterToggleArgs<'a> {
+    pub current_url: &'a str,
+    pub filter_key: &'a str,
+    pub filter_param: &'a str,
+    pub filter_mode: &'a str,
+    pub value: &'a str,
+    pub reset_page: bool,
+}
+
+pub fn cms_filter_toggle_url(cms: &CmsState, args: &FilterToggleArgs<'_>) -> BridgeResult<String> {
+    let FilterToggleArgs {
+        current_url,
+        filter_key,
+        filter_param,
+        filter_mode,
+        value,
+        reset_page,
+    } = *args;
     cms.require_enabled()?;
     let req = synthetic_request(current_url)?;
     let opts = FilterToggleURLOptions {

@@ -552,15 +552,40 @@
       ((None) None)
       ((Some ct) (srv:server-form-param ct (req-body req) (.param-name opts)))))
 
-  (declare %extract-csrf-token (CsrfOptions * (MerRequest :ctx) -> (Optional String)))
-  (define (%extract-csrf-token opts req)
-    "Extract CSRF token checking (1) header, (2) query parameter, and (3) form-urlencoded body."
+  (declare %extract-csrf-token-with-source (CsrfOptions * (MerRequest :ctx) -> (Tuple String (Tuple String (Optional String)))))
+  (define (%extract-csrf-token-with-source opts req)
+    "Extract CSRF token and report exact delivery channel `(header-name, (param-name, token-opt))`
+for the ACL2 Domain 8 `csrf-verify-decision` kernel."
     (match (%non-empty-opt (req-header req (.header-name opts)))
-      ((Some tok) (Some tok))
+      ((Some tok) (Tuple (.header-name opts) (Tuple "" (Some tok))))
       ((None)
        (match (%non-empty-opt (request-query-param req (.param-name opts)))
-         ((Some tok) (Some tok))
-         ((None)     (%non-empty-opt (%extract-form-csrf-token opts req)))))))
+         ((Some tok) (Tuple "" (Tuple (.param-name opts) (Some tok))))
+         ((None)
+          (match (%non-empty-opt (%extract-form-csrf-token opts req))
+            ((Some tok) (Tuple "" (Tuple (.param-name opts) (Some tok))))
+            ((None)     (Tuple "" (Tuple "" None)))))))))
+
+  (declare %csrf-precheck-via-acl2-kernel (CsrfOptions * String * Boolean * String * String * Boolean -> String))
+  (define (%csrf-precheck-via-acl2-kernel opts method-str origin-ok? supplied-hdr supplied-param has-tok?)
+    "Evaluate ACL2 guard-verified `mandrill-formal-kernels:csrf-verify-decision` for
+method/require/same-origin/header-or-param delivery before invoking Rust cryptographic HMAC check."
+    (let ((req? (.require opts))
+          (chk? (.check-origin opts))
+          (hname (.header-name opts))
+          (pname (.param-name opts)))
+      (lisp (-> String) (req? chk? hname pname method-str origin-ok? supplied-hdr supplied-param has-tok?)
+        (cl:let* ((m-kw (cl:intern (cl:string-upcase method-str) :keyword))
+                  (tok-triple (cl:if has-tok? (cl:list "sess" m-kw "/uri") cl:nil))
+                  (decision (mandrill-formal-kernels:csrf-verify-decision
+                             (cl:list req? chk? hname pname)
+                             m-kw origin-ok? supplied-hdr supplied-param
+                             tok-triple "sess" "/uri")))
+          (cl:case decision
+            (:allowed                 "allowed")
+            (:forbidden-origin        "forbidden-origin")
+            (:forbidden-missing-token "forbidden-missing-token")
+            (cl:otherwise             "forbidden-invalid-token"))))))
 
   (declare check-csrf-token (eff:HasIdentity :r => CsrfOptions * (MerRequest :ctx) -> (eff:Effect :r MerError id:ProtectedRequestGrant)))
   (define (check-csrf-token opts req)
@@ -568,13 +593,24 @@
       (cred <- (eff:eff-from-optional
                 (fn () (HttpUnauthorized "CSRF verification requires an authenticated session cookie"))
                 (%request-auth-credential req)))
+      (let (Tuple supplied-hdr (Tuple supplied-param tok-opt)) = (%extract-csrf-token-with-source opts req))
+      (let method-str = (srv:server-method->string (request-method req)))
+      (let has-tok? = (match tok-opt ((Some _) True) ((None) False)))
+      (let precheck = (%csrf-precheck-via-acl2-kernel
+                       opts method-str True supplied-hdr supplied-param has-tok?))
+      (_ <- (cond
+              ((== precheck "forbidden-missing-token")
+               (eff:eff-fail (HttpForbidden "CSRF verification failed: missing CSRF token")))
+              ((== precheck "forbidden-invalid-token")
+               (eff:eff-fail (HttpForbidden "CSRF verification failed: invalid CSRF token")))
+              (True (eff:eff-unit))))
       (tok <- (eff:eff-from-optional
                (fn () (HttpForbidden "CSRF verification failed: missing CSRF token"))
-               (%extract-csrf-token opts req)))
+               tok-opt))
       (_ <- (eff:require-non-empty tok (HttpForbidden "CSRF verification failed: empty CSRF token")))
       (eff:eff-map-error
        %identity-error->mer-error
-       (id:identity-verify-csrf cred (srv:server-method->string (request-method req)) (request-path req) tok))))
+       (id:identity-verify-csrf cred method-str (request-path req) tok))))
 
   (declare new-csrf-token (eff:HasIdentity :r => (MerRequest :ctx) * String * String -> (eff:Effect :r MerError String)))
   (define (new-csrf-token req target-method target-uri)

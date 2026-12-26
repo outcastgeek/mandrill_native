@@ -8,7 +8,7 @@ use crate::abi::{
 };
 use crate::ffi::{
     read_bytes, read_slice_utf8, read_utf8, run_ffi, run_ffi_rt, write_out_bytes,
-    write_out_scalar, write_out_str, write_two_out_bytes,
+    OutBuf, write_out_scalar, write_out_str, write_two_out_bytes,
 };
 use crate::http_helpers::{format_headers_text, pack_headers_binary};
 use crate::web;
@@ -75,14 +75,18 @@ pub unsafe extern "C" fn mandrill_web_generate_csp_header(
         run_ffi_rt(runtime, MandrillSubsystem::Web, |rt| {
             let (nonce, hdr) = rt.web.generate_csp_header()?;
             write_two_out_bytes(
-                nonce.as_bytes(),
-                out_nonce_ptr,
-                out_nonce_cap,
-                out_nonce_len,
-                hdr.as_bytes(),
-                out_header_ptr,
-                out_header_cap,
-                out_header_len,
+                &OutBuf {
+                    src: nonce.as_bytes(),
+                    ptr: out_nonce_ptr,
+                    cap: out_nonce_cap,
+                    len: out_nonce_len,
+                },
+                &OutBuf {
+                    src: hdr.as_bytes(),
+                    ptr: out_header_ptr,
+                    cap: out_header_cap,
+                    len: out_header_len,
+                },
             )
             .map_err(|st| (st, "CSP header output buffer underbudget"))
         })
@@ -205,7 +209,6 @@ pub unsafe extern "C" fn mandrill_web_i18n_load_dir(
 ///
 /// # Safety
 /// All pointers and slice lengths must be valid.
-#[allow(clippy::too_many_arguments)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mandrill_web_i18n_pin_request(
     runtime: *mut MandrillRuntime,
@@ -238,7 +241,6 @@ pub unsafe extern "C" fn mandrill_web_i18n_pin_request(
 ///
 /// # Safety
 /// All pointers and slice lengths must be valid.
-#[allow(clippy::too_many_arguments)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mandrill_web_i18n_translate(
     runtime: *mut MandrillRuntime,
@@ -278,7 +280,6 @@ pub unsafe extern "C" fn mandrill_web_i18n_translate(
 ///
 /// # Safety
 /// All pointers and slice lengths must be valid.
-#[allow(clippy::too_many_arguments)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mandrill_web_i18n_translate_args(
     runtime: *mut MandrillRuntime,
@@ -305,14 +306,18 @@ pub unsafe extern "C" fn mandrill_web_i18n_translate_args(
             let args = read_pairs(args_ptr, args_len).map_err(|st| (st, "invalid i18n args"))?;
             let (winner, text) = rt.web.i18n_translate_args(generation_id, loc, key, &args)?;
             write_two_out_bytes(
-                winner.as_bytes(),
-                out_locale_ptr,
-                out_locale_cap,
-                out_locale_len,
-                text.as_bytes(),
-                out_text_ptr,
-                out_text_cap,
-                out_text_len,
+                &OutBuf {
+                    src: winner.as_bytes(),
+                    ptr: out_locale_ptr,
+                    cap: out_locale_cap,
+                    len: out_locale_len,
+                },
+                &OutBuf {
+                    src: text.as_bytes(),
+                    ptr: out_text_ptr,
+                    cap: out_text_cap,
+                    len: out_text_len,
+                },
             )
             .map_err(|st| (st, "i18n translate output buffer underbudget"))
         })
@@ -352,7 +357,6 @@ pub unsafe extern "C" fn mandrill_web_i18n_write_html_sink(
 ///
 /// # Safety
 /// All pointers and slice lengths must be valid.
-#[allow(clippy::too_many_arguments)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mandrill_web_i18n_write_html_sink_args(
     runtime: *mut MandrillRuntime,
@@ -427,7 +431,6 @@ pub unsafe extern "C" fn mandrill_web_resolve_vite_asset(
 ///
 /// # Safety
 /// All pointers and slice lengths must be valid.
-#[allow(clippy::too_many_arguments)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mandrill_web_read_static_file(
     runtime: *mut MandrillRuntime,
@@ -448,9 +451,15 @@ pub unsafe extern "C" fn mandrill_web_read_static_file(
             let rel = read_utf8(rel_ptr, rel_len).map_err(|st| (st, "invalid rel_path"))?;
             let range = read_utf8(range_ptr, range_len).map_err(|st| (st, "invalid range"))?;
             let inm = read_utf8(inm_ptr, inm_len).map_err(|st| (st, "invalid If-None-Match"))?;
-            let res = rt
-                .web
-                .read_static_file_full("", "", rel, range, inm, 0, false)?;
+            let res = rt.web.read_static_file_full(&crate::web::StaticFileRequest {
+                prefix: "",
+                root_dir: "",
+                req_path: rel,
+                range_hdr: range,
+                inm_hdr: inm,
+                max_age_secs: 0,
+                immutable: false,
+            })?;
             write_out_scalar(out_status, res.status).map_err(|st| (st, "null out_status"))?;
             write_out_bytes(&res.body, out_ptr, out_cap, out_len)
                 .map_err(|st| (st, "static file output buffer underbudget"))
@@ -462,7 +471,6 @@ pub unsafe extern "C" fn mandrill_web_read_static_file(
 ///
 /// # Safety
 /// All pointers and slice lengths must be valid.
-#[allow(clippy::too_many_arguments)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mandrill_web_read_static_file_meta(
     runtime: *mut MandrillRuntime,
@@ -487,22 +495,32 @@ pub unsafe extern "C" fn mandrill_web_read_static_file_meta(
             let rel = read_utf8(rel_ptr, rel_len).map_err(|st| (st, "invalid rel_path"))?;
             let range = read_utf8(range_ptr, range_len).map_err(|st| (st, "invalid range"))?;
             let inm = read_utf8(inm_ptr, inm_len).map_err(|st| (st, "invalid If-None-Match"))?;
-            let res = rt
-                .web
-                .read_static_file_full("", "", rel, range, inm, 0, false)?;
+            let res = rt.web.read_static_file_full(&crate::web::StaticFileRequest {
+                prefix: "",
+                root_dir: "",
+                req_path: rel,
+                range_hdr: range,
+                inm_hdr: inm,
+                max_age_secs: 0,
+                immutable: false,
+            })?;
             write_out_scalar(out_status, res.status).map_err(|st| (st, "null out_status"))?;
             write_out_scalar(out_total_size, res.total_size)
                 .map_err(|st| (st, "null out_total_size"))?;
             let hdr_text = format_headers_text(&res.headers);
             write_two_out_bytes(
-                hdr_text.as_bytes(),
-                out_headers_ptr,
-                out_headers_cap,
-                out_headers_len,
-                &res.body,
-                out_body_ptr,
-                out_body_cap,
-                out_body_len,
+                &OutBuf {
+                    src: hdr_text.as_bytes(),
+                    ptr: out_headers_ptr,
+                    cap: out_headers_cap,
+                    len: out_headers_len,
+                },
+                &OutBuf {
+                    src: &res.body,
+                    ptr: out_body_ptr,
+                    cap: out_body_cap,
+                    len: out_body_len,
+                },
             )
             .map_err(|st| (st, "static file meta output underbudget"))
         })
@@ -513,7 +531,6 @@ pub unsafe extern "C" fn mandrill_web_read_static_file_meta(
 ///
 /// # Safety
 /// All pointers and slice lengths must be valid.
-#[allow(clippy::too_many_arguments)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mandrill_web_read_static_file_full(
     runtime: *mut MandrillRuntime,
@@ -545,27 +562,31 @@ pub unsafe extern "C" fn mandrill_web_read_static_file_full(
             let req = read_utf8(req_path_ptr, req_path_len).map_err(|st| (st, "invalid path"))?;
             let range = read_utf8(range_ptr, range_len).map_err(|st| (st, "invalid range"))?;
             let inm = read_utf8(inm_ptr, inm_len).map_err(|st| (st, "invalid If-None-Match"))?;
-            let res = rt.web.read_static_file_full(
+            let res = rt.web.read_static_file_full(&crate::web::StaticFileRequest {
                 prefix,
-                root,
-                req,
-                range,
-                inm,
+                root_dir: root,
+                req_path: req,
+                range_hdr: range,
+                inm_hdr: inm,
                 max_age_secs,
-                immutable != 0,
-            )?;
+                immutable: immutable != 0,
+            })?;
             write_out_scalar(out_status, res.status).map_err(|st| (st, "null out_status"))?;
             let packed = pack_headers_binary(&res.headers)
                 .map_err(|st| (st, "static header packing failed"))?;
             write_two_out_bytes(
-                &packed,
-                out_headers_ptr,
-                out_headers_cap,
-                out_headers_len,
-                &res.body,
-                out_body_ptr,
-                out_body_cap,
-                out_body_len,
+                &OutBuf {
+                    src: &packed,
+                    ptr: out_headers_ptr,
+                    cap: out_headers_cap,
+                    len: out_headers_len,
+                },
+                &OutBuf {
+                    src: &res.body,
+                    ptr: out_body_ptr,
+                    cap: out_body_cap,
+                    len: out_body_len,
+                },
             )
             .map_err(|st| (st, "static file full output underbudget"))
         })
@@ -664,7 +685,6 @@ pub unsafe extern "C" fn mandrill_web_culture_primary_subtag(
 ///
 /// # Safety
 /// All pointers and slice lengths must be valid.
-#[allow(clippy::too_many_arguments)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mandrill_web_negotiate_locale(
     accept_ptr: *const u8,

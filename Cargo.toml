@@ -104,28 +104,31 @@ all = { level = "deny", priority = -1 }
 # Optional: Add stricter lint groups
 pedantic = { level = "deny", priority = -1 }
 nursery = { level = "deny", priority = -1 }
-indexing_slicing = "deny"
-fallible_impl_from = "deny"
-wildcard_enum_match_arm = "deny"
-unneeded_field_pattern = "deny"
-fn_params_excessive_bools = "deny"
-must_use_candidate = "deny"
-unwrap_used = "deny"
-expect_used = "deny"
-panic = "deny"
+indexing_slicing = "forbid"
+fallible_impl_from = "forbid"
+wildcard_enum_match_arm = "forbid"
+unneeded_field_pattern = "forbid"
+fn_params_excessive_bools = "forbid"
+must_use_candidate = "forbid"
+unwrap_used = "forbid"
+expect_used = "forbid"
+panic = "forbid"
 print_stdout = "deny"
-print_stderr = "deny"
-dbg_macro = "deny"
-todo = "deny"
-unimplemented = "deny"
+print_stderr = "forbid"
+dbg_macro = "forbid"
+todo = "forbid"
+unimplemented = "forbid"
 unreachable = "deny"
-disallowed_methods = "deny"
+cognitive_complexity = "forbid"
+disallowed_methods = "forbid"
+disallowed_types = "forbid"
+disallowed_macros = "forbid"
 
 [workspace.lints.rust]
 warnings = { level = "deny", priority = -1 }
 dead_code = "deny"
 unused_imports = "deny"
-unused_must_use = "deny"
+unused_must_use = "forbid"
 unused_variables = "deny"
 
 [workspace.lints.rustdoc]

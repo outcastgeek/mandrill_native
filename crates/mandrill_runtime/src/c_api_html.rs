@@ -286,7 +286,6 @@ pub unsafe extern "C" fn mandrill_html_suspense_begin(
 ///
 /// # Safety
 /// `runtime`, `slot_name_ptr`, and `body_text_ptr` must be valid.
-#[allow(clippy::too_many_arguments)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mandrill_html_suspense_submit_slot(
     runtime: *mut MandrillRuntime,
@@ -307,7 +306,14 @@ pub unsafe extern "C" fn mandrill_html_suspense_submit_slot(
             let body = read_utf8(body_text_ptr, body_text_len)
                 .map_err(|st| (st, "invalid slot body_text"))?;
             rt.html
-                .suspense_submit_slot(stream_id, op_id, slot_index, name, delay_ms, body)
+                .suspense_submit_slot(&crate::html::SuspenseSlotSubmit {
+                    stream_id,
+                    op_id,
+                    slot_index,
+                    slot_name: name,
+                    delay_ms,
+                    body_text: body,
+                })
         })
     }
 }
@@ -412,7 +418,6 @@ pub unsafe extern "C" fn mandrill_html_http_suspense_abort(
 ///
 /// # Safety
 /// `runtime`, `selector_ptr`, and output buffer must be valid.
-#[allow(clippy::too_many_arguments)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mandrill_html_datastar_patch_elements(
     runtime: *mut MandrillRuntime,

@@ -1,261 +1,424 @@
-//! Thin C-ABI export of `crates/effect_otel` + `crates/effect_tracing` + `effect::MetricRecorder`:
-//! - Regional `TracingStorage` + `TracingBackend` + `effect::Logger` in `REGION_TRACING`/`REGION_OTEL`
-//! - W3C Trace Context Level 1 §3.2 `traceparent` parsing, validation, and CSPRNG span correlation
-//! - `effect_otel::{SpanKind, KeyValue, Level, Status}` span metadata & events
-//! - `effect::MemoryMetricRecorder` counters & latency histograms
-//! - Dynamic target=level tracing filter reload (`mandrill_otel_configure_tracing`) without
-//!   `tracing-subscriber` or `opentelemetry_sdk` bypass crates
-//! - Framed `effect! { run_with_frames; ... }` async `OTel` flush onto `EventRing`.
+//! Thin C-ABI bridge over `crates/effect_otel` + `crates/effect_tracing` + `Effect<A, E, R>`:
+//! - Delegates hot-swappable dispatch, `::`-boundary filtering, and console/JSON log sink directly
+//!   to `effect_tracing::{SharedDispatch, TargetFilter, FilterLogSink}` + `effect_otel::FilterSinkLayer`
+//! - Delegates spans, attributes, events, status, links, correlated logs, and W3C `traceparent`
+//!   propagation directly to `effect_otel::{OtelBackend, Propagation, OtelMetricRecorder}`
+//! - Owns only regional handle mapping (`FixedIndex<u64, (SpanId, OtelContext)>`), C-ABI config
+//!   validation, `PreparedExport` batch encoding, and framed `otel! { start; ... }` / `otel! { close; ... }`.
 
 use crate::abi::{MandrillEvent, MandrillEventKind, MandrillStatus};
 use crate::ffi::{BridgeResult, map_memory_status};
 use crate::memory::{REGION_OTEL, REGION_TRACING};
 use crate::runtime::MandrillRuntimeEnv;
-use effect::memory::{MetadataLock, PreparedMemory, RegionId};
+use effect::memory::{Bytes, FixedIndex, FramePool, MemoryError, MetadataLock, PreparedMemory, RegionId};
 use effect::{
-    Diagnostics, Exit, LogEvent, LogLevel, Logger, MetricDescriptor, MetricDomain, MetricKind,
-    MetricLabels, MetricName, MetricRecorder, MetricSample, MetricValue, TraceContext, effect,
-    effect_sync,
+    Console, ConsoleChannel, Diagnostics, Exit, JsonWriter, JsonWriterPolicy, LogLevel, Logger,
+    MetricDescriptor, MetricDomain, MetricKind, MetricLabels, MetricName, MetricRecorder,
+    MetricSample, MetricValue, SpanId, SpanOutcome, StandardConsole, Tracer,
 };
-use effect_otel::{KeyValue, Level, SpanKind, Status};
-use effect_server_identity::presets::{NativeOsRandomBytes, NativeRandomBytes};
-use effect_tracing::{TracingBackend, TracingStorage};
-use std::alloc::Layout;
-use std::collections::{BTreeMap, VecDeque};
-use std::fmt::Write as _;
+use effect_otel::native::{
+    BaggagePropagator, InstrumentationScope, OTelSdkError, OTelSdkResult, Resource, Sampler,
+    SpanLimits, Temporality, TextMapCompositePropagator, TraceContextPropagator,
+    metrics::data::ScopeMetrics,
+};
+use effect_otel::{
+    BorrowedProviders, ExportBuffer, FilterSinkLayer, KeyValue, LatencyUnit, Level, Link,
+    LogRouting, MetricDefinition, MetricPolicy, NativeError, NativeInstrument,
+    NativeInstrumentKind, OtelBackend, OtelBackendStorage, OtelContext, OtelMetricError,
+    OtelMetricRecorder, OwnedProviders, PreparedBatchLimits, PreparedExport, PreparedExportBatch,
+    PreparedExportCapacity, PreparedProviderLimits, Propagation, ProviderFactories, Redaction,
+    ShutdownPolicy, Signal, SpanKind, Status, TracingStorage, Value, otel,
+    parse_w3c_traceparent_ids, validate_w3c_traceparent,
+};
+use effect_server::partition_demand::layout_envelope;
+use effect_tracing::{FilterLogSink, SharedDispatch, TargetFilter, TracingBackend};
+use std::collections::BTreeMap;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
-use tracing::field::{Field, Visit};
-use tracing::span::{Attributes, Id, Record};
-use tracing::{Dispatch, Event, Metadata, Subscriber};
+use tracing::Dispatch;
 
-const MAX_RECENT_LOGS: usize = 512;
-const DEFAULT_SPAN_SLOTS: usize = 64;
-const CONTROL_FRAME_BYTES: usize = 1024;
-const CONTROL_FRAME_COUNT: usize = 8;
+/// Exact control-frame count per `TracingFoundation`: `TracingStorage` + `TracingBackend::{logger, tracer}`
+/// + `OtelBackend` + `Propagation` (with room for atomic reconfiguration overlap).
+const FOUNDATION_CONTROL_FRAMES: usize = 8;
 
-/// Dynamic target-prefix -> level filter + bounded recent-log ring shared with `MandrillSubscriber`.
-struct FilterAndLogRing {
-    default_level: Option<Level>,
-    rules: Vec<(String, Option<Level>)>,
-    recent_logs: VecDeque<String>,
+/// Standard OpenTelemetry defaults when `OtelRuntimeConfig::default()` is initialized on boot.
+const DEFAULT_SERVICE_NAME: &str = "mandrill-runtime";
+const DEFAULT_SHUTDOWN_BUDGET_MS: u64 = 5_000;
+const DEFAULT_BATCH_QUEUE: u32 = 256;
+const DEFAULT_BATCH_SIZE: u32 = 64;
+
+const SECRET_TELEMETRY_KEYS: &[&str] = &[
+    "authorization",
+    "cookie",
+    "set-cookie",
+    "password",
+    "passwd",
+    "secret",
+    "api_key",
+    "apikey",
+    "token",
+    "access_token",
+    "refresh_token",
+    "x-api-key",
+    "credential",
+    "private_key",
+];
+
+fn is_forbidden_telemetry_key(key: &str) -> bool {
+    SECRET_TELEMETRY_KEYS
+        .iter()
+        .any(|forbidden| key.eq_ignore_ascii_case(forbidden))
 }
 
-impl FilterAndLogRing {
-    const fn new() -> Self {
+/// Exporter transport mode configured via `mandrill_otel_configure_runtime`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExporterKind {
+    RingOnly = 0,
+    Console = 1,
+    Json = 2,
+    Otlp = 3,
+}
+
+impl ExporterKind {
+    const fn parse(raw: u32) -> Result<Self, MandrillStatus> {
+        match raw {
+            0 => Ok(Self::RingOnly),
+            1 => Ok(Self::Console),
+            2 => Ok(Self::Json),
+            3 => Ok(Self::Otlp),
+            _ => Err(MandrillStatus::InvalidConfig),
+        }
+    }
+
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::RingOnly => "ring_only",
+            Self::Console => "console",
+            Self::Json => "json",
+            Self::Otlp => "otlp",
+        }
+    }
+}
+
+const fn parse_log_routing(raw: u32) -> Result<LogRouting, MandrillStatus> {
+    match raw {
+        0 => Ok(LogRouting::NativeEventsAsLogs),
+        1 => Ok(LogRouting::EffectLogsOnly),
+        _ => Err(MandrillStatus::InvalidConfig),
+    }
+}
+
+const fn log_routing_str(routing: LogRouting) -> &'static str {
+    match routing {
+        LogRouting::NativeEventsAsLogs => "native_events_as_logs",
+        LogRouting::EffectLogsOnly => "effect_logs_only",
+    }
+}
+
+/// Runtime telemetry configuration supplied by `mandrill_otel_configure_runtime`.
+#[derive(Clone)]
+pub struct OtelRuntimeConfig {
+    pub service_name: String,
+    pub filter_directives: String,
+    pub otlp_endpoint: String,
+    pub log_routing: u32,
+    pub exporter_kind: u32,
+    pub shutdown_budget_ms: u64,
+    pub batch_queue: u32,
+    pub batch_size: u32,
+    pub flags: u32,
+}
+
+impl Default for OtelRuntimeConfig {
+    fn default() -> Self {
         Self {
-            default_level: None,
-            rules: Vec::new(),
-            recent_logs: VecDeque::new(),
+            service_name: String::from(DEFAULT_SERVICE_NAME),
+            filter_directives: String::from("info"),
+            otlp_endpoint: String::new(),
+            log_routing: 0,
+            exporter_kind: 0,
+            shutdown_budget_ms: DEFAULT_SHUTDOWN_BUDGET_MS,
+            batch_queue: DEFAULT_BATCH_QUEUE,
+            batch_size: DEFAULT_BATCH_SIZE,
+            flags: 0x08, // flush_before_shutdown = true
+        }
+    }
+}
+
+struct ValidatedRuntimeConfig {
+    service_name: String,
+    log_routing: LogRouting,
+    exporter_kind: ExporterKind,
+    shutdown_policy: ShutdownPolicy,
+    batch_queue: NonZeroUsize,
+    batch_size: NonZeroUsize,
+    trace_event_ring: bool,
+    console_output: bool,
+    json_format: bool,
+    parsed_filter: TargetFilter,
+}
+
+impl ValidatedRuntimeConfig {
+    fn validate(cfg: &OtelRuntimeConfig) -> BridgeResult<Self> {
+        let service_name = cfg.service_name.trim();
+        if service_name.is_empty() {
+            return Err((MandrillStatus::InvalidConfig, "otel service_name must not be empty"));
+        }
+        let log_routing = parse_log_routing(cfg.log_routing)
+            .map_err(|st| (st, "invalid otel log_routing (expected 0 or 1)"))?;
+        let exporter_kind = ExporterKind::parse(cfg.exporter_kind)
+            .map_err(|st| (st, "invalid otel exporter_kind (expected 0..=3)"))?;
+        if exporter_kind == ExporterKind::Otlp {
+            let ep = cfg.otlp_endpoint.trim();
+            if !(ep.starts_with("http://") || ep.starts_with("https://")) {
+                return Err((MandrillStatus::InvalidConfig, "OTLP requires http:// or https://"));
+            }
+            return Err((
+                MandrillStatus::SubsystemDisabled,
+                "OTLP exporter requires effect::HttpTransport (not yet bridged)",
+            ));
+        }
+        if cfg.shutdown_budget_ms == 0 {
+            return Err((MandrillStatus::InvalidConfig, "otel shutdown_budget_ms must be > 0"));
+        }
+        let shutdown_policy = ShutdownPolicy::new(
+            Duration::from_millis(cfg.shutdown_budget_ms),
+            (cfg.flags & 8) != 0,
+        )
+        .map_err(|_| (MandrillStatus::InvalidConfig, "invalid otel ShutdownPolicy"))?;
+        let batch_queue = usize::try_from(cfg.batch_queue)
+            .ok()
+            .and_then(NonZeroUsize::new)
+            .ok_or((MandrillStatus::InvalidConfig, "otel batch_queue must be > 0"))?;
+        let batch_size = usize::try_from(cfg.batch_size)
+            .ok()
+            .and_then(NonZeroUsize::new)
+            .ok_or((MandrillStatus::InvalidConfig, "otel batch_size must be > 0"))?;
+        if batch_size > batch_queue {
+            return Err((MandrillStatus::InvalidConfig, "otel batch_size exceeds batch_queue"));
+        }
+        let parsed_filter = TargetFilter::parse(&cfg.filter_directives)
+            .map_err(|_| (MandrillStatus::InvalidArg, "invalid otel tracing filter directives"))?;
+        Ok(Self {
+            service_name: service_name.to_owned(),
+            log_routing,
+            exporter_kind,
+            shutdown_policy,
+            batch_queue,
+            batch_size,
+            trace_event_ring: (cfg.flags & 1) != 0,
+            console_output: (cfg.flags & 2) != 0 || exporter_kind == ExporterKind::Console,
+            json_format: (cfg.flags & 4) != 0 || exporter_kind == ExporterKind::Json,
+            parsed_filter,
+        })
+    }
+}
+
+/// Lock-free atomic export counters paired with `PreparedExport::discarded_{batches,records}`.
+#[derive(Default)]
+struct ExportCounters {
+    batches: [AtomicU64; 3],
+    records: [AtomicU64; 3],
+    final_disc_batches: [AtomicUsize; 3],
+    final_disc_records: [AtomicUsize; 3],
+    shutdown_completed: AtomicBool,
+}
+
+impl ExportCounters {
+    const fn idx(signal: Signal) -> usize {
+        match signal {
+            Signal::Traces => 0,
+            Signal::Logs => 1,
+            Signal::Metrics => 2,
         }
     }
 
-    fn allows(&self, target: &str, level: Level) -> bool {
-        let mut matched: Option<(usize, Option<Level>)> = None;
-        for (prefix, max_lvl) in &self.rules {
-            if target == prefix
-                || (target.starts_with(prefix.as_str())
-                    && target.as_bytes().get(prefix.len()) == Some(&b':'))
-            {
-                let len = prefix.len();
-                if matched.is_none_or(|(best, _)| len > best) {
-                    matched = Some((len, *max_lvl));
-                }
+    fn note_encoded(&self, signal: Signal, count: usize) {
+        if let Some(slot) = self.records.get(Self::idx(signal)) {
+            slot.fetch_add(u64::try_from(count).unwrap_or(u64::MAX), Ordering::Relaxed);
+        }
+    }
+
+    fn note_sent(&self, signal: Signal) {
+        if let Some(slot) = self.batches.get(Self::idx(signal)) {
+            slot.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    fn record_final_discards(&self, export: &PreparedExport) {
+        for sig in [Signal::Traces, Signal::Logs, Signal::Metrics] {
+            let i = Self::idx(sig);
+            if let Some(b) = self.final_disc_batches.get(i) {
+                b.store(export.discarded_batches(sig), Ordering::Release);
+            }
+            if let Some(r) = self.final_disc_records.get(i) {
+                r.store(export.discarded_records(sig), Ordering::Release);
             }
         }
-        let limit = matched.map_or(self.default_level, |(_, lvl)| lvl);
-        limit.is_some_and(|max_lvl| level <= max_lvl)
-    }
-
-    fn push_log(&mut self, line: String) {
-        if self.recent_logs.len() >= MAX_RECENT_LOGS {
-            let _ = self.recent_logs.pop_front();
-        }
-        self.recent_logs.push_back(line);
-    }
-
-    fn set_directives(&mut self, raw: &str) -> Result<(), MandrillStatus> {
-        let trimmed = raw.trim();
-        let mut default_level = None;
-        let mut rules: Vec<(String, Option<Level>)> = Vec::new();
-        if !trimmed.is_empty() {
-            for part in trimmed.split(',') {
-                let item = part.trim();
-                if item.is_empty() {
-                    continue;
-                }
-                if let Some((target, lvl_str)) = item.split_once('=') {
-                    let t = target.trim();
-                    if t.is_empty() {
-                        return Err(MandrillStatus::InvalidArg);
-                    }
-                    let parsed = parse_level_opt(lvl_str.trim())?;
-                    rules.push((t.to_owned(), parsed));
-                } else {
-                    default_level = parse_level_opt(item)?;
-                }
-            }
-        }
-        self.default_level = default_level;
-        self.rules = rules;
-        Ok(())
+        self.shutdown_completed.store(true, Ordering::Release);
     }
 }
 
-const fn parse_level_opt(raw: &str) -> Result<Option<Level>, MandrillStatus> {
-    if raw.eq_ignore_ascii_case("off") || raw.eq_ignore_ascii_case("none") {
-        Ok(None)
-    } else if raw.eq_ignore_ascii_case("error") {
-        Ok(Some(Level::ERROR))
-    } else if raw.eq_ignore_ascii_case("warn") || raw.eq_ignore_ascii_case("warning") {
-        Ok(Some(Level::WARN))
-    } else if raw.eq_ignore_ascii_case("info") {
-        Ok(Some(Level::INFO))
-    } else if raw.eq_ignore_ascii_case("debug") {
-        Ok(Some(Level::DEBUG))
-    } else if raw.eq_ignore_ascii_case("trace") {
-        Ok(Some(Level::TRACE))
-    } else {
-        Err(MandrillStatus::InvalidArg)
+/// Regional foundation prepared before `Arc<MandrillRuntimeEnv>` for `HasLogger` and `HasTracer`.
+pub struct TracingFoundation {
+    controls: FramePool<'static>,
+    storage: TracingStorage,
+    _tracing_backend: TracingBackend,
+    otel_region: RegionId,
+    span_cap: NonZeroUsize,
+}
+
+/// Prepare `TracingStorage`, `TracingBackend`, `Logger`, and `Tracer` in `REGION_TRACING`/`REGION_OTEL`.
+pub fn prepare_tracing_foundation(
+    memory: &PreparedMemory<'static>,
+    otel_bytes: u64,
+    tracing_bytes: u64,
+    task_admission: u32,
+    diagnostics: &Diagnostics,
+    dispatch_slot: &SharedDispatch,
+) -> BridgeResult<(Logger, Tracer, Option<TracingFoundation>)> {
+    if otel_bytes == 0 && tracing_bytes == 0 {
+        return Ok((
+            Logger::new(LogLevel::Error, diagnostics.clone(), |a| Ok(a.clone()), |_| Ok(())),
+            Tracer::new(diagnostics.clone(), |a| Ok(a.clone()), |_| Ok(None), |_| Ok(())),
+            None,
+        ));
     }
+    let map_mem = |e: MemoryError| (map_memory_status(e), "otel/tracing regional preparation failed");
+    let tracing_region = if tracing_bytes > 0 { REGION_TRACING } else { REGION_OTEL };
+    let otel_region = if otel_bytes > 0 { REGION_OTEL } else { REGION_TRACING };
+    let span_cap = usize::try_from(task_admission)
+        .ok()
+        .and_then(NonZeroUsize::new)
+        .unwrap_or(NonZeroUsize::MIN);
+    let ctrl_layout = layout_envelope(&[
+        TracingStorage::control_frame_layout(),
+        OtelBackend::control_frame_layout(),
+        Propagation::control_frame_layout::<TextMapCompositePropagator>(),
+    ])
+    .map_err(map_mem)?;
+    let controls = memory
+        .frames(tracing_region, FOUNDATION_CONTROL_FRAMES, ctrl_layout)
+        .map_err(map_mem)?;
+    let storage = TracingStorage::prepare(&controls, memory, tracing_region, span_cap).map_err(map_mem)?;
+    let tracing_backend = TracingBackend::new(
+        dispatch_slot.as_dispatch(),
+        &storage,
+        diagnostics.clone(),
+        Level::INFO,
+    )
+    .map_err(map_mem)?;
+    let logger = tracing_backend
+        .logger(LogLevel::Debug, |a| Ok(redact_annotations(a)))
+        .map_err(map_mem)?;
+    let tracer = tracing_backend
+        .tracer(|a| Ok(redact_annotations(a)))
+        .map_err(map_mem)?;
+    Ok((
+        logger,
+        tracer,
+        Some(TracingFoundation {
+            controls,
+            storage,
+            _tracing_backend: tracing_backend,
+            otel_region,
+            span_cap,
+        }),
+    ))
 }
 
-/// Minimal zero-dep `tracing::Subscriber` powering `effect_tracing::TracingBackend` without `tracing-subscriber`.
-struct MandrillSubscriber {
-    shared: Arc<MetadataLock<FilterAndLogRing>>,
-    next_span_id: AtomicU64,
+struct ActiveOtelRuntime {
+    owned: OwnedProviders,
+    borrowed: BorrowedProviders,
+    export: Arc<PreparedExport>,
+    backend: OtelBackend,
+    metrics: OtelMetricRecorder,
+    propagation: Propagation,
+    service_name: String,
+    exporter_kind: ExporterKind,
+    log_routing: LogRouting,
 }
 
-struct MessageVisitor {
-    out: String,
-}
-
-impl Visit for MessageVisitor {
-    fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
-        if !self.out.is_empty() {
-            self.out.push(' ');
-        }
-        if field.name() == "message" {
-            let _ = write!(self.out, "{value:?}");
-        } else {
-            let _ = write!(self.out, "{}={value:?}", field.name());
-        }
-    }
-
-    fn record_str(&mut self, field: &Field, value: &str) {
-        if !self.out.is_empty() {
-            self.out.push(' ');
-        }
-        if field.name() == "message" {
-            self.out.push_str(value);
-        } else {
-            let _ = write!(self.out, "{}={value}", field.name());
-        }
-    }
-}
-
-impl Subscriber for MandrillSubscriber {
-    fn enabled(&self, metadata: &Metadata<'_>) -> bool {
-        self.shared
-            .with(|s| s.allows(metadata.target(), *metadata.level()))
-    }
-
-    fn new_span(&self, _span: &Attributes<'_>) -> Id {
-        let raw = self.next_span_id.fetch_add(1, Ordering::Relaxed);
-        Id::from_u64(if raw == 0 { 1 } else { raw })
-    }
-
-    fn record(&self, _span: &Id, _values: &Record<'_>) {}
-
-    fn record_follows_from(&self, _span: &Id, _follows: &Id) {}
-
-    fn event(&self, event: &Event<'_>) {
-        let meta = event.metadata();
-        if !self.enabled(meta) {
-            return;
-        }
-        let mut visitor = MessageVisitor { out: String::new() };
-        event.record(&mut visitor);
-        let line = format!("{}\t{}\t{}", meta.level(), meta.target(), visitor.out);
-        self.shared.with(|s| s.push_log(line));
-    }
-
-    fn enter(&self, _span: &Id) {}
-
-    fn exit(&self, _span: &Id) {}
-}
-
-struct TracingRuntime {
-    dispatch: Dispatch,
-    _backend: TracingBackend,
-    logger: Logger,
-}
-
-struct LiveOtelSpan {
-    trace_id_hi: u64,
-    trace_id_lo: u64,
-    span_id: u64,
-    trace_flags: u8,
-    _kind: SpanKind,
-    _level: Level,
-    attrs: Vec<KeyValue>,
-    events: Vec<String>,
-    _native_span: Option<tracing::Span>,
-}
-
-/// Complete `effect_otel` + `effect_tracing` state owned by `MandrillRuntimeInner`.
+/// Thin C-ABI state bridging `effect_otel` + `effect_tracing` for `MandrillRuntimeInner`.
 pub struct OtelState {
     env: Arc<MandrillRuntimeEnv>,
     enabled: bool,
-    filter_and_logs: Arc<MetadataLock<FilterAndLogRing>>,
-    tracing_rt: MetadataLock<Option<TracingRuntime>>,
-    spans: MetadataLock<BTreeMap<u64, LiveOtelSpan>>,
+    metric_cap: NonZeroUsize,
+    sink: Arc<FilterLogSink>,
+    dispatch_slot: SharedDispatch,
+    foundation: MetadataLock<Option<TracingFoundation>>,
+    live: MetadataLock<Option<ActiveOtelRuntime>>,
+    counters: Arc<ExportCounters>,
+    spans: MetadataLock<Option<FixedIndex<'static, u64, (SpanId, OtelContext)>>>,
+    last_config_meta: MetadataLock<(String, ExporterKind, LogRouting)>,
     next_handle: AtomicU64,
     spans_ended: AtomicU64,
     logs_emitted: AtomicU64,
 }
 
+/// Parameters for preparing `OtelState`.
+pub struct OtelPrepareArgs {
+    pub env: Arc<MandrillRuntimeEnv>,
+    pub otel_bytes: u64,
+    pub tracing_bytes: u64,
+    pub diagnostic_capacity: u32,
+    pub foundation: Option<TracingFoundation>,
+    pub dispatch_slot: SharedDispatch,
+}
+
 impl OtelState {
-    /// Provision `effect_tracing::TracingStorage` + `TracingBackend` + `effect::Logger` in
-    /// `REGION_TRACING` / `REGION_OTEL` when either budget is enabled.
+    /// Prepare `OtelState` and regional span handle slab, then boot default `OwnedProviders`.
     pub fn prepare(
-        env: Arc<MandrillRuntimeEnv>,
         memory: &PreparedMemory<'static>,
-        otel_bytes: u64,
-        tracing_bytes: u64,
-        diagnostics: &Diagnostics,
+        args: OtelPrepareArgs,
     ) -> BridgeResult<Self> {
+        let OtelPrepareArgs {
+            env,
+            otel_bytes,
+            tracing_bytes,
+            diagnostic_capacity,
+            foundation,
+            dispatch_slot,
+        } = args;
         let enabled = otel_bytes > 0 || tracing_bytes > 0;
-        let filter_and_logs = Arc::new(MetadataLock::new(FilterAndLogRing::new()));
-        let tracing_rt = if enabled {
-            let region = if tracing_bytes > 0 {
-                REGION_TRACING
-            } else {
-                REGION_OTEL
-            };
-            prepare_tracing_runtime(memory, region, Arc::clone(&filter_and_logs), diagnostics)?
+        let max_logs = usize::try_from(diagnostic_capacity).unwrap_or(1).max(1);
+        let metric_cap = NonZeroUsize::new(max_logs).unwrap_or(NonZeroUsize::MIN);
+        let spans = if let Some(ref f) = foundation {
+            let alloc = memory
+                .allocator(f.otel_region)
+                .map_err(|e| (map_memory_status(e), "otel span index allocator failed"))?;
+            Some(
+                FixedIndex::prepare(alloc, f.span_cap.get())
+                    .map_err(|e| (map_memory_status(e), "otel regional span FixedIndex refused"))?,
+            )
         } else {
             None
         };
-        Ok(Self {
+        let state = Self {
             env,
             enabled,
-            filter_and_logs,
-            tracing_rt: MetadataLock::new(tracing_rt),
-            spans: MetadataLock::new(BTreeMap::new()),
+            metric_cap,
+            sink: Arc::new(FilterLogSink::new(max_logs, is_forbidden_telemetry_key)),
+            dispatch_slot,
+            foundation: MetadataLock::new(foundation),
+            live: MetadataLock::new(None),
+            counters: Arc::new(ExportCounters::default()),
+            spans: MetadataLock::new(spans),
+            last_config_meta: MetadataLock::new((
+                String::from(DEFAULT_SERVICE_NAME),
+                ExporterKind::RingOnly,
+                LogRouting::NativeEventsAsLogs,
+            )),
             next_handle: AtomicU64::new(1),
             spans_ended: AtomicU64::new(0),
             logs_emitted: AtomicU64::new(0),
-        })
-    }
-
-    /// Release all live spans, log ring entries, and regional `TracingStorage`/`FramePool` handles.
-    pub fn shutdown(&self) {
-        self.spans.with(BTreeMap::clear);
-        self.tracing_rt.with(|slot| *slot = None);
-        self.filter_and_logs.with(|s| s.recent_logs.clear());
+        };
+        if enabled {
+            state.configure_runtime(memory, &OtelRuntimeConfig::default())?;
+        }
+        Ok(state)
     }
 
     const fn require_enabled(&self) -> BridgeResult<()> {
@@ -266,7 +429,255 @@ impl OtelState {
         }
     }
 
-    /// Start a correlated W3C `TraceContext` span backed by `effect_tracing` + `effect_otel`.
+    fn refresh_active_trace_ids(&self) {
+        let latest = self.spans.with(|opt| {
+            opt.as_ref()
+                .and_then(|idx| idx.entries().last())
+                .and_then(|(_, (_, ctx))| ctx.trace_ids())
+                .map_or((0, 0, 0), |(hi, lo, sid, _)| (hi, lo, sid))
+        });
+        self.env.set_active_trace_ids(latest.0, latest.1, latest.2);
+    }
+
+    fn with_active<R>(&self, f: impl FnOnce(&ActiveOtelRuntime) -> BridgeResult<R>) -> BridgeResult<R> {
+        self.require_enabled()?;
+        self.live.with(|slot| {
+            let active = slot
+                .as_ref()
+                .ok_or((MandrillStatus::Closed, "otel providers shut down"))?;
+            f(active)
+        })
+    }
+
+    /// Reconfigure live `OwnedProviders`, `PreparedExport`, `OtelBackend`, and `FilterLogSink`.
+    pub fn configure_runtime(
+        &self,
+        memory: &PreparedMemory<'static>,
+        cfg: &OtelRuntimeConfig,
+    ) -> BridgeResult<()> {
+        self.require_enabled()?;
+        let valid = ValidatedRuntimeConfig::validate(cfg)?;
+        if self.live.with(|slot| slot.is_some()) {
+            self.shutdown_providers()?;
+        }
+        let (controls, storage, otel_region, span_cap) = self.foundation.with(|slot| {
+            let f = slot
+                .as_ref()
+                .ok_or((MandrillStatus::Closed, "otel foundation shut down"))?;
+            Ok((
+                f.controls
+                    .try_clone()
+                    .map_err(|e| (map_memory_status(e), "otel control frame clone refused"))?,
+                f.storage
+                    .try_clone()
+                    .map_err(|e| (map_memory_status(e), "TracingStorage clone refused"))?,
+                f.otel_region,
+                f.span_cap,
+            ))
+        })?;
+        let (export, bytes_per_batch) = self.build_prepared_export(memory, otel_region, &valid)?;
+        let factories = build_provider_factories(
+            &valid,
+            span_cap,
+            self.metric_cap,
+            Bytes::new(bytes_per_batch),
+            Arc::clone(&export),
+        )?;
+        let start_prog = otel! { start; factories: factories, shutdown: valid.shutdown_policy, };
+        let owned = match self
+            .env
+            .block_on_framed(&start_prog)
+            .map_err(|e| (map_memory_status(e), "OwnedProviders::start frame refused"))?
+        {
+            Exit::Success(o) => o,
+            Exit::Interrupted => return Err((MandrillStatus::Cancelled, "OTel startup interrupted")),
+            Exit::Fail(_) | Exit::Die(_) | Exit::FinalizationFailed(_) => {
+                return Err((MandrillStatus::InternalDefect, "OTel startup failed"));
+            }
+        };
+        let (active, dispatch) =
+            self.assemble_active_runtime(owned, export, &controls, &storage, &valid)?;
+        self.sink
+            .apply_filter(valid.parsed_filter, valid.console_output, valid.json_format);
+        self.env.event_ring.set_trace_enabled(valid.trace_event_ring);
+        self.counters.shutdown_completed.store(false, Ordering::Release);
+        self.last_config_meta
+            .with(|m| *m = (valid.service_name, valid.exporter_kind, valid.log_routing));
+        self.live.with(|slot| *slot = Some(active));
+        self.dispatch_slot.swap(dispatch);
+        Ok(())
+    }
+
+    fn build_prepared_export(
+        &self,
+        memory: &PreparedMemory<'static>,
+        otel_region: RegionId,
+        valid: &ValidatedRuntimeConfig,
+    ) -> BridgeResult<(Arc<PreparedExport>, usize)> {
+        let usage = memory
+            .usage(otel_region)
+            .map_err(|e| (map_memory_status(e), "otel region usage query failed"))?;
+        let avail = usage.committed.get().saturating_sub(usage.active_backing.get());
+        let batch_slots = NonZeroUsize::MIN.saturating_add(2);
+        let bytes_per_batch = avail / (batch_slots.get() * 2);
+        if bytes_per_batch == 0 {
+            return Err((MandrillStatus::MemoryUnderbudget, "otel region underbudget for export"));
+        }
+        let (c_enc, c_send) = (Arc::clone(&self.counters), Arc::clone(&self.counters));
+        let (svc, kind) = (valid.service_name.clone(), valid.exporter_kind);
+        PreparedExport::prepare(
+            memory,
+            otel_region,
+            PreparedExportCapacity {
+                batches: batch_slots,
+                bytes_per_batch: Bytes::new(bytes_per_batch),
+            },
+            move |batch, writer| encode_prepared_batch(batch, writer, &svc, bytes_per_batch, &c_enc),
+            move |signal, payload| {
+                c_send.note_sent(signal);
+                if matches!(kind, ExporterKind::Console | ExporterKind::Json)
+                    && let Ok(text) = core::str::from_utf8(payload)
+                {
+                    let _ = StandardConsole.write(ConsoleChannel::Error, text);
+                }
+                Ok(())
+            },
+        )
+        .map(|exp| (Arc::new(exp), bytes_per_batch))
+        .map_err(|e| (map_memory_status(e), "otel region underbudget for PreparedExport"))
+    }
+
+    fn assemble_active_runtime(
+        &self,
+        owned: OwnedProviders,
+        export: Arc<PreparedExport>,
+        controls: &FramePool<'static>,
+        storage: &TracingStorage,
+        valid: &ValidatedRuntimeConfig,
+    ) -> BridgeResult<(ActiveOtelRuntime, Dispatch)> {
+        let map_mem = |e: MemoryError| (map_memory_status(e), "otel regional retention refused");
+        let borrowed = owned.borrowed().map_err(map_mem)?;
+        let scope = InstrumentationScope::builder(valid.service_name.clone()).build();
+        let dispatch = OtelBackend::dispatch_with_layer(
+            &borrowed,
+            scope.clone(),
+            valid.log_routing,
+            FilterSinkLayer::new(Arc::clone(&self.sink)),
+        )
+        .map_err(|e| map_native_error(&e))?;
+        let metric_policy = MetricPolicy::new(
+            self.metric_cap,
+            self.metric_cap,
+            |d| Ok(default_metric_definition(d)),
+            redact_metric_labels,
+        );
+        let metrics_for_backend =
+            OtelMetricRecorder::new(borrowed.try_clone().map_err(map_mem)?, scope, metric_policy)
+                .map_err(|e| map_metric_error(&e))?;
+        let metrics = metrics_for_backend.try_clone().map_err(map_mem)?;
+        let propagation = Propagation::new(
+            controls,
+            TextMapCompositePropagator::new(vec![
+                Box::new(TraceContextPropagator::new()),
+                Box::new(BaggagePropagator::new()),
+            ]),
+        )
+        .map_err(map_mem)?;
+        let redaction = Redaction::new(
+            |a| Ok(redact_annotations(a)),
+            |attrs| Ok(redact_key_values(attrs)),
+            |msg| Ok(Arc::from(msg)),
+        );
+        let backend = OtelBackend::new(
+            dispatch.clone(),
+            &OtelBackendStorage {
+                tracing: storage,
+                controls,
+            },
+            self.env.diagnostics.clone(),
+            borrowed.try_clone().map_err(map_mem)?,
+            OtelContext::default(),
+            redaction,
+            metrics_for_backend,
+            Level::INFO,
+        )
+        .map_err(map_mem)?;
+        Ok((
+            ActiveOtelRuntime {
+                owned,
+                borrowed,
+                export,
+                backend,
+                metrics,
+                propagation,
+                service_name: valid.service_name.clone(),
+                exporter_kind: valid.exporter_kind,
+                log_routing: valid.log_routing,
+            },
+            dispatch,
+        ))
+    }
+
+    /// Ordered `Logs -> Traces -> Metrics` teardown of active `OwnedProviders`.
+    pub fn shutdown_providers(&self) -> BridgeResult<()> {
+        self.require_enabled()?;
+        let mut dangling = Vec::new();
+        self.spans.with(|opt| {
+            if let Some(idx) = opt.as_mut() {
+                let keys: Vec<u64> = idx.entries().iter().map(|(k, _)| *k).collect();
+                for k in keys {
+                    if let Some((_, (id, _))) = idx.remove(&k) {
+                        dangling.push(id);
+                    }
+                }
+            }
+        });
+        self.env.set_active_trace_ids(0, 0, 0);
+        self.dispatch_slot.clear();
+        let Some(active) = self.live.with(Option::take) else {
+            return Ok(());
+        };
+        for id in dangling {
+            let _ = active.backend.end_span(id, SpanOutcome::Failed);
+        }
+        let ActiveOtelRuntime {
+            owned,
+            borrowed,
+            export,
+            backend,
+            metrics,
+            propagation,
+            ..
+        } = active;
+        drop((propagation, metrics, backend, borrowed));
+        let close_prog = otel! { close; source: owned, };
+        let close_res = self.env.block_on_framed(&close_prog);
+        self.counters.record_final_discards(&export);
+        drop((owned, export));
+        match close_res {
+            Ok(Exit::Success(())) => Ok(()),
+            Ok(Exit::Fail(_)) => Err((MandrillStatus::IoError, "OTel provider shutdown failed")),
+            Ok(Exit::Interrupted) => Err((MandrillStatus::Cancelled, "OTel shutdown interrupted")),
+            Ok(Exit::Die(_) | Exit::FinalizationFailed(_)) => {
+                Err((MandrillStatus::InternalDefect, "OTel shutdown defect"))
+            }
+            Err(e) => Err((map_memory_status(e), "OTel shutdown frame refused")),
+        }
+    }
+
+    /// Full teardown invoked by `MandrillRuntimeInner::destroy` prior to `PreparedMemory::seal()`.
+    pub fn shutdown(&self) {
+        if self.enabled {
+            let _ = self.shutdown_providers();
+        } else {
+            self.dispatch_slot.clear();
+        }
+        self.spans.with(|opt| *opt = None);
+        self.foundation.with(|slot| *slot = None);
+        self.sink.clear_logs();
+    }
+
+    /// Start a real SDK span tracked in `OtelBackend`'s regional `TracingStorage`.
     pub fn span_start(
         &self,
         name: &str,
@@ -274,125 +685,142 @@ impl OtelState {
         span_kind: u32,
         log_level: u32,
     ) -> BridgeResult<(u64, u64, u64, u64)> {
-        self.require_enabled()?;
         if name.trim().is_empty() {
             return Err((MandrillStatus::InvalidArg, "span name must not be empty"));
         }
-        let (trace_id_hi, trace_id_lo, parent_span_id, trace_flags) =
-            if parent_traceparent.trim().is_empty() {
-                let (hi, lo) = random_nonzero_trace_id()?;
-                (hi, lo, 0_u64, 0x01_u8)
+        let (local_id, ctx) = self.with_active(|active| {
+            let parent = if parent_traceparent.trim().is_empty() {
+                None
             } else {
-                parse_traceparent(parent_traceparent)
-                    .map_err(|st| (st, "invalid W3C traceparent header"))?
+                Some(
+                    active
+                        .propagation
+                        .extract_traceparent(parent_traceparent)
+                        .map_err(|e| map_native_error(&e))?,
+                )
             };
-        let mut span_id = random_nonzero_u64()?;
-        if span_id == parent_span_id {
-            span_id = random_nonzero_u64()?;
-        }
-        let kind = map_span_kind(span_kind);
-        let level = map_otel_level(log_level);
-
-        let native_span = self.tracing_rt.with(|slot| {
-            slot.as_ref().map(|rt| {
-                tracing::dispatcher::with_default(&rt.dispatch, || {
-                    tracing::info_span!(
-                        "mandrill.otel.span",
-                        otel.name = name,
-                        trace_id_hi = trace_id_hi,
-                        trace_id_lo = trace_id_lo,
-                        span_id = span_id
-                    )
-                })
-            })
-        });
-
+            active
+                .backend
+                .start_span(name, &map_span_kind(span_kind), parent.as_ref(), map_otel_level(log_level))
+                .map_err(|e| map_native_error(&e))
+        })?;
+        let (hi, lo, sid, _) = ctx
+            .trace_ids()
+            .ok_or((MandrillStatus::InternalDefect, "SDK produced invalid SpanContext"))?;
         let handle = self.next_handle.fetch_add(1, Ordering::Relaxed);
-        self.spans.with(|m| {
-            let _ = m.insert(
-                handle,
-                LiveOtelSpan {
-                    trace_id_hi,
-                    trace_id_lo,
-                    span_id,
-                    trace_flags,
-                    _kind: kind,
-                    _level: level,
-                    attrs: Vec::new(),
-                    events: Vec::new(),
-                    _native_span: native_span,
-                },
-            );
+        let inserted = self.spans.with(|opt| {
+            let Some(idx) = opt.as_mut() else {
+                return Err((MandrillStatus::Closed, "otel span index closed", local_id));
+            };
+            idx.insert(handle, (local_id, ctx)).map_or_else(
+                |(_, (id, _))| Err((MandrillStatus::NoSlot, "otel span slab capacity reached", id)),
+                |_| Ok(()),
+            )
         });
-        Ok((handle, trace_id_hi, trace_id_lo, span_id))
+        if let Err((st, msg, leaked_id)) = inserted {
+            let _ = self.with_active(|a| {
+                a.backend
+                    .end_span(leaked_id, SpanOutcome::Failed)
+                    .map_err(|e| map_native_error(&e))
+            });
+            return Err((st, msg));
+        }
+        self.env.set_active_trace_ids(hi, lo, sid);
+        Ok((handle, hi, lo, sid))
     }
 
-    /// Attach a typed `effect_otel::KeyValue` attribute to a live span.
+    fn lookup_span_id(&self, handle: u64) -> BridgeResult<SpanId> {
+        self.spans.with(|opt| {
+            opt.as_ref()
+                .and_then(|idx| idx.get(&handle))
+                .map(|(id, _)| id.clone())
+                .ok_or((MandrillStatus::NotFound, "unknown otel span handle"))
+        })
+    }
+
     pub fn span_set_attr(&self, handle: u64, key: &str, value: &str) -> BridgeResult<()> {
-        self.require_enabled()?;
+        self.span_set_attr_typed(handle, key, 0, 0, 0.0, value)
+    }
+
+    pub fn span_set_attr_typed(
+        &self,
+        handle: u64,
+        key: &str,
+        kind: u32,
+        i64_val: i64,
+        f64_val: f64,
+        str_val: &str,
+    ) -> BridgeResult<()> {
         if key.trim().is_empty() {
             return Err((MandrillStatus::InvalidArg, "span attribute key must not be empty"));
         }
-        self.spans.with(|m| {
-            let span = m
-                .get_mut(&handle)
-                .ok_or((MandrillStatus::NotFound, "unknown otel span handle"))?;
-            span.attrs
-                .push(KeyValue::new(key.to_owned(), value.to_owned()));
-            Ok(())
+        let value = match kind {
+            0 => Value::String(str_val.to_owned().into()),
+            1 => Value::Bool(i64_val != 0),
+            2 => Value::I64(i64_val),
+            3 if f64_val.is_finite() => Value::F64(f64_val),
+            3 => return Err((MandrillStatus::InvalidArg, "f64 span attribute must be finite")),
+            _ => return Err((MandrillStatus::InvalidArg, "invalid span attribute kind")),
+        };
+        let id = self.lookup_span_id(handle)?;
+        self.with_active(|a| {
+            a.backend
+                .set_span_attribute(&id, &KeyValue::new(key.to_owned(), value))
+                .map_err(|e| map_native_error(&e))
         })
     }
 
-    /// Record a span event on a live span.
+    pub fn span_set_status(&self, handle: u64, is_error: u32, msg: &str) -> BridgeResult<()> {
+        let status = if is_error == 0 { Status::Ok } else { Status::error(msg.to_owned()) };
+        let id = self.lookup_span_id(handle)?;
+        self.with_active(|a| a.backend.set_span_status(&id, &status).map_err(|e| map_native_error(&e)))
+    }
+
     pub fn span_add_event(&self, handle: u64, name: &str) -> BridgeResult<()> {
-        self.require_enabled()?;
         if name.trim().is_empty() {
             return Err((MandrillStatus::InvalidArg, "span event name must not be empty"));
         }
-        self.spans.with(|m| {
-            let span = m
-                .get_mut(&handle)
-                .ok_or((MandrillStatus::NotFound, "unknown otel span handle"))?;
-            span.events.push(name.to_owned());
-            Ok(())
+        let id = self.lookup_span_id(handle)?;
+        self.with_active(|a| a.backend.add_span_event(&id, name, &[]).map_err(|e| map_native_error(&e)))
+    }
+
+    pub fn span_add_link(&self, handle: u64, linked_tp: &str) -> BridgeResult<()> {
+        let id = self.lookup_span_id(handle)?;
+        self.with_active(|a| {
+            let linked = a.propagation.extract_traceparent(linked_tp).map_err(|e| map_native_error(&e))?;
+            a.backend
+                .add_span_link(&id, &Link::new(linked.span_context(), Vec::new(), 0))
+                .map_err(|e| map_native_error(&e))
         })
     }
 
-    /// Format the canonical 55-byte W3C `traceparent` for a live span.
     pub fn span_traceparent(&self, handle: u64) -> BridgeResult<String> {
-        self.require_enabled()?;
-        self.spans.with(|m| {
-            let span = m
-                .get(&handle)
-                .ok_or((MandrillStatus::NotFound, "unknown otel span handle"))?;
-            Ok(format_traceparent(
-                span.trace_id_hi,
-                span.trace_id_lo,
-                span.span_id,
-                span.trace_flags,
-            ))
-        })
+        let ctx = self.spans.with(|opt| {
+            opt.as_ref()
+                .and_then(|idx| idx.get(&handle))
+                .map(|(_, ctx)| ctx.clone())
+                .ok_or((MandrillStatus::NotFound, "unknown otel span handle"))
+        })?;
+        self.with_active(|a| a.propagation.inject_traceparent(&ctx).map_err(|e| map_native_error(&e)))
     }
 
-    /// Close a live span with status code (`Status::Ok` / `Status::error`).
     pub fn span_end(&self, handle: u64, status_code: i32) -> BridgeResult<()> {
         self.require_enabled()?;
-        let removed = self.spans.with(|m| m.remove(&handle));
-        let Some(span) = removed else {
-            return Err((MandrillStatus::NotFound, "unknown otel span handle"));
-        };
-        let _status = if status_code == MandrillStatus::Ok.as_i32() {
-            Status::Ok
+        let (_, (local_id, _)) = self
+            .spans
+            .with(|opt| opt.as_mut().and_then(|idx| idx.remove(&handle)))
+            .ok_or((MandrillStatus::NotFound, "unknown otel span handle"))?;
+        let outcome = if status_code == MandrillStatus::Ok.as_i32() {
+            SpanOutcome::Succeeded
         } else {
-            Status::error("mandrill span error")
+            SpanOutcome::Failed
         };
-        drop(span);
+        let res = self.with_active(|a| a.backend.end_span(local_id, outcome).map_err(|e| map_native_error(&e)));
         self.spans_ended.fetch_add(1, Ordering::Relaxed);
-        Ok(())
+        self.refresh_active_trace_ids();
+        res
     }
 
-    /// Emit a trace-correlated structured log through `effect_tracing::TracingBackend::logger`
-    /// and retain it in the bounded recent-log ring.
     pub fn log_emit(
         &self,
         level_code: u32,
@@ -401,225 +829,551 @@ impl OtelState {
         trace_id_hi: u64,
         trace_id_lo: u64,
     ) -> BridgeResult<()> {
-        self.require_enabled()?;
-        let log_level = map_log_level(level_code);
-        let level_label = match level_code {
-            0 => "TRACE",
-            1 => "DEBUG",
-            3 => "WARN",
-            4 => "ERROR",
-            _ => "INFO",
-        };
-        let formatted = if trace_id_hi == 0 && trace_id_lo == 0 {
-            format!("{level_label}\t{target}\t{message}")
-        } else {
-            format!("{level_label}\t{target}\t{trace_id_hi:016x}{trace_id_lo:016x}\t{message}")
-        };
-        self.tracing_rt.with(|slot| {
-            if let Some(rt) = slot.as_ref() {
-                rt.logger.emit(LogEvent {
-                    level: log_level,
-                    message: Arc::from(formatted.as_str()),
-                    context: TraceContext::default(),
-                });
-            }
+        let ctx = (trace_id_hi != 0 || trace_id_lo != 0).then(|| {
+            let sid = self.spans.with(|opt| {
+                opt.as_ref()
+                    .and_then(|idx| {
+                        idx.entries()
+                            .iter()
+                            .filter_map(|(_, (_, c))| c.trace_ids())
+                            .find(|&(hi, lo, _, _)| hi == trace_id_hi && lo == trace_id_lo)
+                            .map(|(_, _, sid, _)| sid)
+                    })
+                    .unwrap_or(1)
+            });
+            OtelContext::from_trace_ids(trace_id_hi, trace_id_lo, sid, 0x01)
         });
-        self.filter_and_logs.with(|s| s.push_log(formatted));
+        self.with_active(|a| {
+            a.backend
+                .emit_correlated_log(map_otel_level(level_code), target, message, ctx.as_ref())
+                .map_err(|e| map_native_error(&e))
+        })?;
         self.logs_emitted.fetch_add(1, Ordering::Relaxed);
         Ok(())
     }
 
-    /// Record a monotonic counter increment into `MandrillRuntimeEnv.metrics` (`effect::MetricRecorder`).
     pub fn record_counter(&self, name: &str, delta: u64) -> BridgeResult<()> {
-        self.require_enabled()?;
-        let metric_name = MetricName::new(name)
-            .map_err(|_| (MandrillStatus::InvalidArg, "metric name must not be empty"))?;
-        let desc = MetricDescriptor::new(metric_name, MetricKind::Counter, MetricDomain::General);
-        let sample = MetricSample::new(desc, MetricLabels::default(), MetricValue::Counter(delta))
-            .map_err(|_| (MandrillStatus::InvalidArg, "invalid counter sample"))?;
-        self.env
-            .metrics
-            .record(&sample)
-            .map_err(|_| (MandrillStatus::NoSlot, "metric recorder capacity reached"))
+        let v = i64::try_from(delta)
+            .map_err(|_| (MandrillStatus::InvalidArg, "counter delta exceeds i64::MAX"))?;
+        self.record_metric_labeled(name, 0, 0, v, 0.0, &[])
     }
 
-    /// Record a latency histogram sample (ms) into `MandrillRuntimeEnv.metrics` (`effect::MetricRecorder`).
     pub fn record_latency_ms(&self, name: &str, duration_ms: f64) -> BridgeResult<()> {
-        self.require_enabled()?;
-        if !duration_ms.is_finite() || duration_ms < 0.0 {
-            return Err((
-                MandrillStatus::InvalidArg,
-                "latency duration_ms must be finite and non-negative",
-            ));
-        }
-        let metric_name = MetricName::new(name)
-            .map_err(|_| (MandrillStatus::InvalidArg, "metric name must not be empty"))?;
-        let desc = MetricDescriptor::new(metric_name, MetricKind::Latency, MetricDomain::General);
-        let dur = Duration::from_secs_f64(duration_ms / 1000.0);
-        let sample = MetricSample::new(desc, MetricLabels::default(), MetricValue::Latency(dur))
-            .map_err(|_| (MandrillStatus::InvalidArg, "invalid latency sample"))?;
-        self.env
-            .metrics
-            .record(&sample)
-            .map_err(|_| (MandrillStatus::NoSlot, "metric recorder capacity reached"))
+        self.record_metric_labeled(name, 5, 0, 0, duration_ms, &[])
     }
 
-    /// Read all recent correlated logs retained in the bounded ring, joined by `\n`.
+    fn record_latency_metric(
+        &self,
+        recorder: &OtelMetricRecorder,
+        name: &str,
+        latency_unit: u32,
+        f64_val: f64,
+        labels: &MetricLabels,
+    ) -> BridgeResult<()> {
+        let unit = map_latency_unit(latency_unit)?;
+        let dur = millis_to_duration(f64_val)?;
+        let scaled = unit.exact(dur).map_err(|e| map_metric_error(&e))?;
+        let def = MetricDefinition {
+            kind: NativeInstrumentKind::HistogramU64,
+            unit: Arc::from(unit.unit()),
+            latency_unit: Some(unit),
+        };
+        let kvs = redacted_kvs(labels)?;
+        recorder
+            .use_native(name, def, |inst| match inst {
+                NativeInstrument::HistogramU64(h) => {
+                    h.record(scaled, &kvs);
+                    Ok(())
+                }
+                NativeInstrument::CounterU64(_)
+                | NativeInstrument::CounterF64(_)
+                | NativeInstrument::UpDownI64(_)
+                | NativeInstrument::UpDownF64(_)
+                | NativeInstrument::GaugeI64(_)
+                | NativeInstrument::GaugeU64(_)
+                | NativeInstrument::GaugeF64(_)
+                | NativeInstrument::HistogramF64(_) => Err(OtelMetricError::WrongKind),
+            })
+            .map_err(|e| map_metric_error(&e))?;
+        if let Ok(s) = make_sample(name, MetricKind::Latency, MetricLabels::default(), MetricValue::Latency(dur)) {
+            let _ = self.env.metrics.record(&s);
+        }
+        Ok(())
+    }
+
+    /// Record typed, labeled metrics strictly through `effect_otel::OtelMetricRecorder`.
+    pub fn record_metric_labeled(
+        &self,
+        name: &str,
+        kind: u32,
+        latency_unit: u32,
+        i64_val: i64,
+        f64_val: f64,
+        labels_raw: &[u8],
+    ) -> BridgeResult<()> {
+        let labels = MetricLabels::new(decode_metric_labels(labels_raw)?)
+            .map_err(|_| (MandrillStatus::InvalidArg, "invalid metric labels"))?;
+        let recorder = self.with_active(|a| {
+            a.metrics
+                .try_clone()
+                .map_err(|e| (map_memory_status(e), "OtelMetricRecorder clone refused"))
+        })?;
+        match kind {
+            0 => {
+                let v = u64::try_from(i64_val)
+                    .map_err(|_| (MandrillStatus::InvalidArg, "CounterU64 value must be >= 0"))?;
+                let sample = make_sample(name, MetricKind::Counter, labels, MetricValue::Counter(v))?;
+                recorder.record(&sample).map_err(|e| map_metric_error(&e))?;
+                let _ = self.env.metrics.record(&sample);
+                Ok(())
+            }
+            2 => {
+                let sample = make_sample(
+                    name,
+                    MetricKind::Gauge,
+                    labels,
+                    MetricValue::Gauge(effect::GaugeValue::Integer(i128::from(i64_val))),
+                )?;
+                recorder.record(&sample).map_err(|e| map_metric_error(&e))
+            }
+            5 => self.record_latency_metric(&recorder, name, latency_unit, f64_val, &labels),
+            1 => record_native_metric(&recorder, name, NativeInstrumentKind::UpDownI64, &labels, |inst, kvs| match inst {
+                NativeInstrument::UpDownI64(c) => { c.add(i64_val, kvs); Ok(()) }
+                NativeInstrument::CounterU64(_)
+                | NativeInstrument::CounterF64(_)
+                | NativeInstrument::UpDownF64(_)
+                | NativeInstrument::GaugeI64(_)
+                | NativeInstrument::GaugeU64(_)
+                | NativeInstrument::GaugeF64(_)
+                | NativeInstrument::HistogramU64(_)
+                | NativeInstrument::HistogramF64(_) => Err(OtelMetricError::WrongKind),
+            }),
+            3 if f64_val.is_finite() => record_native_metric(&recorder, name, NativeInstrumentKind::GaugeF64, &labels, |inst, kvs| match inst {
+                NativeInstrument::GaugeF64(g) => { g.record(f64_val, kvs); Ok(()) }
+                NativeInstrument::CounterU64(_)
+                | NativeInstrument::CounterF64(_)
+                | NativeInstrument::UpDownI64(_)
+                | NativeInstrument::UpDownF64(_)
+                | NativeInstrument::GaugeI64(_)
+                | NativeInstrument::GaugeU64(_)
+                | NativeInstrument::HistogramU64(_)
+                | NativeInstrument::HistogramF64(_) => Err(OtelMetricError::WrongKind),
+            }),
+            4 if f64_val.is_finite() && f64_val >= 0.0 => record_native_metric(&recorder, name, NativeInstrumentKind::HistogramF64, &labels, |inst, kvs| match inst {
+                NativeInstrument::HistogramF64(h) => { h.record(f64_val, kvs); Ok(()) }
+                NativeInstrument::CounterU64(_)
+                | NativeInstrument::CounterF64(_)
+                | NativeInstrument::UpDownI64(_)
+                | NativeInstrument::UpDownF64(_)
+                | NativeInstrument::GaugeI64(_)
+                | NativeInstrument::GaugeU64(_)
+                | NativeInstrument::GaugeF64(_)
+                | NativeInstrument::HistogramU64(_) => Err(OtelMetricError::WrongKind),
+            }),
+            _ => Err((MandrillStatus::InvalidArg, "invalid metric kind or non-finite/negative value")),
+        }
+    }
+
     #[must_use]
     pub fn read_recent_logs(&self) -> String {
-        self.filter_and_logs.with(|s| {
-            let mut out = String::new();
-            for (idx, line) in s.recent_logs.iter().enumerate() {
-                if idx > 0 {
-                    out.push('\n');
-                }
-                out.push_str(line);
-            }
-            out
-        })
+        self.sink.read_recent_logs()
     }
 
-    /// Dynamically reload target=level tracing directives and `EventRing` trace flag (`flags & 1`).
     pub fn configure_tracing(&self, directives: &str, flags: u32) -> BridgeResult<()> {
-        self.filter_and_logs
-            .with(|s| s.set_directives(directives))
-            .map_err(|st| (st, "invalid tracing filter directives"))?;
+        self.sink
+            .set_directives_atomic(directives, (flags & 2) != 0, (flags & 4) != 0)
+            .map_err(|_| (MandrillStatus::InvalidArg, "invalid tracing filter directives"))?;
         self.env.event_ring.set_trace_enabled((flags & 1) != 0);
+        tracing::callsite::rebuild_interest_cache();
         Ok(())
     }
 
-    /// Submit a framed `Effect` flush onto `EventRing` delivering `(spans_ended, logs_emitted)`.
-    pub fn submit_flush(self: &Arc<Self>, op_id: u64) -> BridgeResult<()> {
+    /// Snapshot live export counters, discards, and provider status via `effect::JsonWriter`.
+    pub fn export_snapshot(&self) -> BridgeResult<String> {
         self.require_enabled()?;
-        let env = Arc::clone(&self.env);
-        let state = Arc::clone(self);
-        let frames = self
-            .env
-            .run_frames
-            .try_clone()
-            .map_err(|e| (map_memory_status(e), "RunFrames clone refused"))?;
-        self.env.spawn_tracked_task(async move {
-            let st_for_eff = Arc::clone(&state);
-            let prog: effect::Effect<(u64, u64), MandrillStatus, MandrillRuntimeEnv> =
-                effect_sync! {
-                    body: move || {
-                        (
-                            st_for_eff.spans_ended.load(Ordering::Acquire),
-                            st_for_eff.logs_emitted.load(Ordering::Acquire),
-                        )
-                    },
-                };
-            let exit = effect! {
-                run_with_frames;
-                program: prog,
-                environment: Arc::clone(&env),
-                frames: frames,
-            }
-            .await;
-            let (status, spans_ended, logs_emitted) = match exit {
-                Exit::Success((s, l)) => (MandrillStatus::Ok, s, l),
-                Exit::Fail(st) => (st, 0, 0),
-                Exit::Interrupted => (MandrillStatus::Cancelled, 0, 0),
-                Exit::Die(_) | Exit::FinalizationFailed(_) => (MandrillStatus::InternalDefect, 0, 0),
-            };
-            let _ = env
-                .event_ring
-                .push_async(MandrillEvent {
-                    kind: MandrillEventKind::OtelFlushComplete as u32,
-                    status: status.as_i32(),
-                    op_id,
-                    resource_id: spans_ended,
-                    aux_id: logs_emitted,
-                    ..MandrillEvent::empty()
-                })
-                .await;
+        let active_spans = u64::try_from(self.spans.with(|o| o.as_ref().map_or(0, FixedIndex::len)))
+            .unwrap_or(u64::MAX);
+        let (status, svc, exp, route, disc_b, disc_r) = self.live.with(|slot| {
+            slot.as_ref().map_or_else(
+                || {
+                    let (svc, exp, route) = self.last_config_meta.with(|m| m.clone());
+                    (
+                        "shutdown",
+                        svc,
+                        exp,
+                        route,
+                        self.counters
+                            .final_disc_batches
+                            .each_ref()
+                            .map(|a| a.load(Ordering::Acquire)),
+                        self.counters
+                            .final_disc_records
+                            .each_ref()
+                            .map(|a| a.load(Ordering::Acquire)),
+                    )
+                },
+                |a| {
+                    (
+                        "active",
+                        a.service_name.clone(),
+                        a.exporter_kind,
+                        a.log_routing,
+                        [
+                            a.export.discarded_batches(Signal::Traces),
+                            a.export.discarded_batches(Signal::Logs),
+                            a.export.discarded_batches(Signal::Metrics),
+                        ],
+                        [
+                            a.export.discarded_records(Signal::Traces),
+                            a.export.discarded_records(Signal::Logs),
+                            a.export.discarded_records(Signal::Metrics),
+                        ],
+                    )
+                },
+            )
         });
-        Ok(())
+        let mut w = JsonWriter::new(JsonWriterPolicy {
+            bytes: NonZeroUsize::MIN.saturating_add(4095),
+            depth: NonZeroUsize::MIN.saturating_add(7),
+        });
+        let map_j = |_| (MandrillStatus::InternalDefect, "export snapshot JSON write failed");
+        w.begin_object().map_err(map_j)?;
+        for (k, v) in [
+            ("provider_status", status),
+            ("service_name", svc.as_str()),
+            ("exporter_kind", exp.as_str()),
+            ("log_routing", log_routing_str(route)),
+        ] {
+            w.property(k).and_then(|()| w.string(v)).map_err(map_j)?;
+        }
+        let [tb, lb, mb] = self.counters.batches.each_ref().map(|a| a.load(Ordering::Relaxed));
+        let [tr, lr, mr] = self.counters.records.each_ref().map(|a| a.load(Ordering::Relaxed));
+        let [dtb, dlb, dmb] = disc_b.map(|v| u64::try_from(v).unwrap_or(u64::MAX));
+        let [dtr, dlr, dmr] = disc_r.map(|v| u64::try_from(v).unwrap_or(u64::MAX));
+        for (k, v) in [
+            ("active_spans", active_spans),
+            ("spans_ended", self.spans_ended.load(Ordering::Acquire)),
+            ("logs_emitted", self.logs_emitted.load(Ordering::Acquire)),
+            ("exported_trace_batches", tb),
+            ("exported_log_batches", lb),
+            ("exported_metric_batches", mb),
+            ("exported_spans", tr),
+            ("exported_logs", lr),
+            ("exported_metrics", mr),
+            ("discarded_trace_batches", dtb),
+            ("discarded_log_batches", dlb),
+            ("discarded_metric_batches", dmb),
+            ("discarded_trace_records", dtr),
+            ("discarded_log_records", dlr),
+            ("discarded_metric_records", dmr),
+        ] {
+            w.property(k)
+                .and_then(|()| w.u64(v))
+                .map_err(map_j)?;
+        }
+        w.property("shutdown_completed")
+            .and_then(|()| w.boolean(self.counters.shutdown_completed.load(Ordering::Acquire)))
+            .map_err(map_j)?;
+        w.end_object().map_err(map_j)?;
+        String::from_utf8(w.finish().map_err(map_j)?)
+            .map_err(|_| (MandrillStatus::InternalDefect, "export snapshot UTF-8 error"))
+    }
+
+    /// Submit a real framed `BorrowedProviders::flush` on shared `MandrillRuntimeEnv.run_frames`.
+    pub fn submit_flush(self: &Arc<Self>, op_id: u64) -> BridgeResult<()> {
+        let borrowed = self.with_active(|a| {
+            a.borrowed
+                .try_clone()
+                .map_err(|e| (map_memory_status(e), "BorrowedProviders clone refused"))
+        })?;
+        let (trace_hi, trace_lo, span_id) = self.env.current_trace_ids();
+        let (env, state) = (Arc::clone(&self.env), Arc::clone(self));
+        self.env.spawn_tracked_async_op_with_trace(
+            crate::event_ring::InFlightMeta {
+                op_id,
+                subsystem: "otel",
+                label: "flush",
+                resource_id: 0,
+                trace_id_hi: trace_hi,
+                trace_id_lo: trace_lo,
+                span_id,
+            },
+            async move {
+                let status = match env.run_framed(borrowed.flush::<MandrillRuntimeEnv>()).await {
+                    Ok(Exit::Success(())) => MandrillStatus::Ok,
+                    Ok(Exit::Fail(err))
+                        if err.failures().iter().any(|f| {
+                            matches!(
+                                f.cause,
+                                effect_otel::LifecycleCause::Native(NativeError::ProviderClosed)
+                            )
+                        }) =>
+                    {
+                        MandrillStatus::Closed
+                    }
+                    Ok(Exit::Fail(_)) => MandrillStatus::IoError,
+                    Ok(Exit::Interrupted) => MandrillStatus::Cancelled,
+                    Ok(Exit::Die(_) | Exit::FinalizationFailed(_)) => MandrillStatus::InternalDefect,
+                    Err(e) => map_memory_status(e),
+                };
+                let _ = env
+                    .event_ring
+                    .push_async(MandrillEvent {
+                        kind: MandrillEventKind::OtelFlushComplete as u32,
+                        status: status.as_i32(),
+                        op_id,
+                        resource_id: state.spans_ended.load(Ordering::Acquire),
+                        aux_id: state.logs_emitted.load(Ordering::Acquire),
+                        trace_id_hi: trace_hi,
+                        trace_id_lo: trace_lo,
+                        ..MandrillEvent::empty()
+                    })
+                    .await;
+            },
+        )
     }
 }
 
-/// Validate a W3C Trace Context Level 1 §3.2 `traceparent` header and return canonical 55-byte form.
+/// Validate a W3C Trace Context Level 1 §3.2 `traceparent` via `effect_otel`.
 pub fn validate_traceparent(raw: &str) -> Result<String, MandrillStatus> {
-    let (hi, lo, parent_id, flags) = parse_traceparent(raw)?;
-    Ok(format_traceparent(hi, lo, parent_id, flags))
+    validate_w3c_traceparent(raw).map_err(|_| MandrillStatus::InvalidArg)
 }
 
-fn parse_traceparent(raw: &str) -> Result<(u64, u64, u64, u8), MandrillStatus> {
-    let s = raw.trim_matches(|c| c == ' ' || c == '\t');
-    let bytes = s.as_bytes();
-    if bytes.len() != 55
-        || bytes.get(2) != Some(&b'-')
-        || bytes.get(35) != Some(&b'-')
-        || bytes.get(52) != Some(&b'-')
-    {
-        return Err(MandrillStatus::InvalidArg);
-    }
-    let version = parse_lower_hex_u8(s.get(0..2).ok_or(MandrillStatus::InvalidArg)?)?;
-    if version != 0x00 {
-        return Err(MandrillStatus::InvalidArg);
-    }
-    let trace_hi = parse_lower_hex_u64(s.get(3..19).ok_or(MandrillStatus::InvalidArg)?)?;
-    let trace_lo = parse_lower_hex_u64(s.get(19..35).ok_or(MandrillStatus::InvalidArg)?)?;
-    if trace_hi == 0 && trace_lo == 0 {
-        return Err(MandrillStatus::InvalidArg);
-    }
-    let parent_id = parse_lower_hex_u64(s.get(36..52).ok_or(MandrillStatus::InvalidArg)?)?;
-    if parent_id == 0 {
-        return Err(MandrillStatus::InvalidArg);
-    }
-    let flags = parse_lower_hex_u8(s.get(53..55).ok_or(MandrillStatus::InvalidArg)?)?;
-    Ok((trace_hi, trace_lo, parent_id, flags))
+/// Strict W3C Trace Context Level 1 §3.2 `traceparent` parser via `effect_otel`.
+#[must_use]
+pub fn parse_traceparent_ids(raw: &str) -> Option<(u64, u64, u64, u8)> {
+    parse_w3c_traceparent_ids(raw)
 }
 
-fn format_traceparent(trace_hi: u64, trace_lo: u64, span_id: u64, flags: u8) -> String {
-    format!("00-{trace_hi:016x}{trace_lo:016x}-{span_id:016x}-{flags:02x}")
+fn build_provider_factories(
+    valid: &ValidatedRuntimeConfig,
+    span_cap: NonZeroUsize,
+    metric_cap: NonZeroUsize,
+    record_bytes: Bytes,
+    export: Arc<PreparedExport>,
+) -> BridgeResult<ProviderFactories> {
+    let batch = PreparedBatchLimits {
+        queue: valid.batch_queue,
+        batch: valid.batch_size,
+        record_bytes,
+        interval: Duration::from_secs(5),
+        max_export_timeout: Duration::from_secs(5),
+        max_concurrent_exports: NonZeroUsize::MIN,
+    };
+    let limits = PreparedProviderLimits {
+        native_access: span_cap,
+        spans: SpanLimits::default(),
+        traces: batch,
+        logs: batch,
+        log_nesting: 8,
+        metric_series: metric_cap,
+        metrics_per_export: metric_cap,
+        metric_interval: Duration::from_secs(60),
+        temporality: Temporality::Cumulative,
+    };
+    let resource = Resource::builder()
+        .with_service_name(valid.service_name.clone())
+        .build();
+    ProviderFactories::prepared_export(limits, resource, Sampler::AlwaysOn, export)
+        .map_err(|_| (MandrillStatus::InvalidConfig, "invalid OTel provider batch/metric limits"))
 }
 
-fn parse_lower_hex_u8(s: &str) -> Result<u8, MandrillStatus> {
-    if s.len() != 2 || !s.bytes().all(is_lower_hex) {
-        return Err(MandrillStatus::InvalidArg);
+fn encode_prepared_batch(
+    batch: PreparedExportBatch<'_>,
+    writer: &mut ExportBuffer<'_>,
+    service_name: &str,
+    max_bytes: usize,
+    counters: &ExportCounters,
+) -> OTelSdkResult {
+    let (signal, label, count) = match batch {
+        PreparedExportBatch::Traces { records, .. } => (Signal::Traces, "traces", records.len()),
+        PreparedExportBatch::Logs { records, .. } => (Signal::Logs, "logs", records.iter().count()),
+        PreparedExportBatch::Metrics(m) => (
+            Signal::Metrics,
+            "metrics",
+            m.scope_metrics().flat_map(ScopeMetrics::metrics).count(),
+        ),
+    };
+    counters.note_encoded(signal, count);
+    let mut jw = JsonWriter::new(JsonWriterPolicy {
+        bytes: NonZeroUsize::new(max_bytes).unwrap_or(NonZeroUsize::MIN),
+        depth: NonZeroUsize::MIN.saturating_add(7),
+    });
+    let map_err = |e: effect::SchemaIssue| OTelSdkError::InternalFailure(e.to_string());
+    jw.begin_object().map_err(map_err)?;
+    jw.property("service_name").and_then(|()| jw.string(service_name)).map_err(map_err)?;
+    jw.property("signal").and_then(|()| jw.string(label)).map_err(map_err)?;
+    jw.property("count")
+        .and_then(|()| jw.u64(u64::try_from(count).unwrap_or(u64::MAX)))
+        .map_err(map_err)?;
+    jw.end_object().map_err(map_err)?;
+    writer
+        .extend(&jw.finish().map_err(map_err)?)
+        .map_err(|e| OTelSdkError::InternalFailure(e.to_string()))
+}
+
+fn redact_annotations(annotations: &effect::Annotations) -> effect::Annotations {
+    annotations
+        .iter()
+        .filter(|(k, _)| !is_forbidden_telemetry_key(k))
+        .map(|(k, v)| (Arc::clone(k), Arc::clone(v)))
+        .collect()
+}
+
+fn redact_key_values(attrs: &[KeyValue]) -> Vec<KeyValue> {
+    attrs
+        .iter()
+        .filter(|kv| !is_forbidden_telemetry_key(kv.key.as_str()))
+        .cloned()
+        .collect()
+}
+
+fn redact_metric_labels(labels: &MetricLabels) -> Result<MetricLabels, OtelMetricError> {
+    let filtered: BTreeMap<Arc<str>, Arc<str>> = labels
+        .as_map()
+        .iter()
+        .filter(|(k, _)| !is_forbidden_telemetry_key(k))
+        .map(|(k, v)| (Arc::clone(k), Arc::clone(v)))
+        .collect();
+    MetricLabels::new(filtered).map_err(|_| OtelMetricError::InvalidDefinition)
+}
+
+fn redacted_kvs(labels: &MetricLabels) -> BridgeResult<Vec<KeyValue>> {
+    Ok(redact_metric_labels(labels)
+        .map_err(|e| map_metric_error(&e))?
+        .as_map()
+        .iter()
+        .map(|(k, v)| KeyValue::new(k.as_ref().to_owned(), v.as_ref().to_owned()))
+        .collect())
+}
+
+fn make_sample(
+    name: &str,
+    kind: MetricKind,
+    labels: MetricLabels,
+    value: MetricValue,
+) -> BridgeResult<MetricSample> {
+    let mname = MetricName::new(name).map_err(|_| (MandrillStatus::InvalidArg, "invalid metric name"))?;
+    MetricSample::new(MetricDescriptor::new(mname, kind, MetricDomain::General), labels, value)
+        .map_err(|_| (MandrillStatus::InvalidArg, "invalid metric sample"))
+}
+
+fn record_native_metric(
+    recorder: &OtelMetricRecorder,
+    name: &str,
+    kind: NativeInstrumentKind,
+    labels: &MetricLabels,
+    observe: impl FnOnce(&NativeInstrument, &[KeyValue]) -> Result<(), OtelMetricError>,
+) -> BridgeResult<()> {
+    let kvs = redacted_kvs(labels)?;
+    let def = MetricDefinition {
+        kind,
+        unit: Arc::from(""),
+        latency_unit: None,
+    };
+    recorder
+        .use_native(name, def, |inst| observe(inst, &kvs))
+        .map_err(|e| map_metric_error(&e))
+}
+
+fn millis_to_duration(ms: f64) -> BridgeResult<Duration> {
+    if !ms.is_finite() || ms < 0.0 || ms > 18_446_744_073_709.0 {
+        return Err((MandrillStatus::InvalidArg, "LatencyMs value out of range"));
     }
-    u8::from_str_radix(s, 16).map_err(|_| MandrillStatus::InvalidArg)
+    Duration::try_from_secs_f64(ms / 1_000.0)
+        .map_err(|_| (MandrillStatus::InvalidArg, "LatencyMs conversion overflow"))
 }
 
-fn parse_lower_hex_u64(s: &str) -> Result<u64, MandrillStatus> {
-    if s.len() != 16 || !s.bytes().all(is_lower_hex) {
-        return Err(MandrillStatus::InvalidArg);
+const fn map_latency_unit(raw: u32) -> BridgeResult<LatencyUnit> {
+    match raw {
+        0 => Ok(LatencyUnit::Nanoseconds),
+        1 => Ok(LatencyUnit::Microseconds),
+        2 => Ok(LatencyUnit::Milliseconds),
+        3 => Ok(LatencyUnit::Seconds),
+        _ => Err((MandrillStatus::InvalidArg, "invalid latency_unit (0..=3)")),
     }
-    u64::from_str_radix(s, 16).map_err(|_| MandrillStatus::InvalidArg)
 }
 
-const fn is_lower_hex(b: u8) -> bool {
-    b.is_ascii_digit() || (b >= b'a' && b <= b'f')
+fn default_metric_definition(desc: &MetricDescriptor) -> MetricDefinition {
+    let (kind, unit, latency_unit) = match desc.kind() {
+        MetricKind::Counter => (NativeInstrumentKind::CounterU64, "", None),
+        MetricKind::Gauge => (NativeInstrumentKind::GaugeI64, "", None),
+        MetricKind::Latency => (
+            NativeInstrumentKind::HistogramU64,
+            LatencyUnit::Nanoseconds.unit(),
+            Some(LatencyUnit::Nanoseconds),
+        ),
+    };
+    MetricDefinition {
+        kind,
+        unit: Arc::from(unit),
+        latency_unit,
+    }
 }
 
-fn random_nonzero_trace_id() -> BridgeResult<(u64, u64)> {
-    let mut raw = [0_u8; 16];
-    for _ in 0..4 {
-        NativeOsRandomBytes
-            .fill_bytes(&mut raw)
-            .map_err(|_| (MandrillStatus::InternalDefect, "OS CSPRNG failure"))?;
-        let hi = u64::from_be_bytes(*raw.first_chunk::<8>().unwrap_or(&[0; 8]));
-        let lo = u64::from_be_bytes(*raw.last_chunk::<8>().unwrap_or(&[0; 8]));
-        if hi != 0 || lo != 0 {
-            return Ok((hi, lo));
+fn decode_metric_labels(bytes: &[u8]) -> BridgeResult<BTreeMap<Arc<str>, Arc<str>>> {
+    if bytes.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let mut pos = 0_usize;
+    let take_u32 = |p: &mut usize| -> BridgeResult<usize> {
+        let end = p.checked_add(4).ok_or((MandrillStatus::InvalidArg, "label offset overflow"))?;
+        let raw = u32::from_le_bytes(
+            *bytes
+                .get(*p..end)
+                .and_then(|s| s.first_chunk::<4>())
+                .ok_or((MandrillStatus::InvalidArg, "truncated metric labels"))?,
+        );
+        *p = end;
+        usize::try_from(raw).map_err(|_| (MandrillStatus::InvalidArg, "label len overflow"))
+    };
+    let take_str = |p: &mut usize, non_empty: bool| -> BridgeResult<&str> {
+        let len = take_u32(p)?;
+        let end = p.checked_add(len).ok_or((MandrillStatus::InvalidArg, "label slice overflow"))?;
+        let s = bytes
+            .get(*p..end)
+            .and_then(|b| core::str::from_utf8(b).ok())
+            .ok_or((MandrillStatus::InvalidArg, "invalid UTF-8 metric label"))?;
+        if non_empty && s.is_empty() {
+            return Err((MandrillStatus::InvalidArg, "metric label key must not be empty"));
         }
+        *p = end;
+        Ok(s)
+    };
+    let count = take_u32(&mut pos)?;
+    let mut out = BTreeMap::new();
+    for _ in 0..count {
+        let k = take_str(&mut pos, true)?;
+        let v = take_str(&mut pos, false)?;
+        let _ = out.insert(Arc::from(k), Arc::from(v));
     }
-    Err((MandrillStatus::InternalDefect, "OS CSPRNG yielded zero trace_id"))
+    if pos != bytes.len() {
+        return Err((MandrillStatus::InvalidArg, "trailing bytes in metric labels"));
+    }
+    Ok(out)
 }
 
-fn random_nonzero_u64() -> BridgeResult<u64> {
-    let mut raw = [0_u8; 8];
-    for _ in 0..4 {
-        NativeOsRandomBytes
-            .fill_bytes(&mut raw)
-            .map_err(|_| (MandrillStatus::InternalDefect, "OS CSPRNG failure"))?;
-        let val = u64::from_be_bytes(raw);
-        if val != 0 {
-            return Ok(val);
-        }
+const fn map_native_error(err: &NativeError) -> (MandrillStatus, &'static str) {
+    match err {
+        NativeError::Memory(m) => (map_memory_status(*m), "otel regional memory refusal"),
+        NativeError::NoActiveSpan => (MandrillStatus::NotFound, "no active otel span"),
+        NativeError::Parent(_) => (MandrillStatus::InvalidArg, "invalid otel parent context"),
+        NativeError::ProviderClosed => (MandrillStatus::Closed, "otel providers shut down"),
+        NativeError::Native(_) => (MandrillStatus::InternalDefect, "native otel error"),
     }
-    Err((MandrillStatus::InternalDefect, "OS CSPRNG yielded zero span_id"))
+}
+
+const fn map_metric_error(err: &OtelMetricError) -> (MandrillStatus, &'static str) {
+    match err {
+        OtelMetricError::ProviderClosed => (MandrillStatus::Closed, "otel providers shut down"),
+        OtelMetricError::InvalidDefinition | OtelMetricError::WrongKind | OtelMetricError::PrecisionLoss => {
+            (MandrillStatus::InvalidArg, "invalid metric definition, kind, or precision")
+        }
+        OtelMetricError::ConflictingDefinition => (MandrillStatus::Conflict, "conflicting metric kind/unit"),
+        OtelMetricError::CapacityReached => (MandrillStatus::NoSlot, "metric cardinality reached"),
+        OtelMetricError::Memory(m) => (map_memory_status(*m), "metric regional memory refusal"),
+        OtelMetricError::Native(_) => (MandrillStatus::InternalDefect, "native otel metric error"),
+    }
 }
 
 const fn map_span_kind(code: u32) -> SpanKind {
@@ -640,59 +1394,4 @@ const fn map_otel_level(code: u32) -> Level {
         4 => Level::ERROR,
         _ => Level::INFO,
     }
-}
-
-const fn map_log_level(code: u32) -> LogLevel {
-    match code {
-        0 | 1 => LogLevel::Debug,
-        3 => LogLevel::Warn,
-        4 => LogLevel::Error,
-        _ => LogLevel::Info,
-    }
-}
-
-fn prepare_tracing_runtime(
-    memory: &PreparedMemory<'static>,
-    region: RegionId,
-    shared: Arc<MetadataLock<FilterAndLogRing>>,
-    diagnostics: &Diagnostics,
-) -> BridgeResult<Option<TracingRuntime>> {
-    let Ok(usage) = memory.usage(region) else {
-        return Ok(None);
-    };
-    let avail = usage.committed.get().saturating_sub(usage.active_backing.get());
-    let ctrl_layout = Layout::from_size_align(CONTROL_FRAME_BYTES, 64)
-        .map_err(|_| (MandrillStatus::InternalDefect, "invalid tracing control layout"))?;
-    let span_cap = NonZeroUsize::MIN.saturating_add(DEFAULT_SPAN_SLOTS - 1);
-    let needed = TracingStorage::partition_bytes(span_cap)
-        .map_err(|e| (map_memory_status(e), "TracingStorage demand overflow"))?
-        .get()
-        .saturating_add(CONTROL_FRAME_BYTES * CONTROL_FRAME_COUNT + 4096);
-    if avail < needed {
-        return Ok(None);
-    }
-    let controls = memory
-        .frames(region, CONTROL_FRAME_COUNT, ctrl_layout)
-        .map_err(|e| (map_memory_status(e), "tracing control FramePool allocation failed"))?;
-    let storage = TracingStorage::prepare(&controls, memory, region, span_cap)
-        .map_err(|e| (map_memory_status(e), "TracingStorage preparation failed"))?;
-    let dispatch = Dispatch::new(MandrillSubscriber {
-        shared,
-        next_span_id: AtomicU64::new(1),
-    });
-    let backend = TracingBackend::new(
-        dispatch.clone(),
-        &storage,
-        diagnostics.clone(),
-        Level::INFO,
-    )
-    .map_err(|e| (map_memory_status(e), "TracingBackend construction failed"))?;
-    let logger = backend
-        .logger(LogLevel::Debug, |annotations| Ok(annotations.clone()))
-        .map_err(|e| (map_memory_status(e), "TracingBackend::logger construction failed"))?;
-    Ok(Some(TracingRuntime {
-        dispatch,
-        _backend: backend,
-        logger,
-    }))
 }

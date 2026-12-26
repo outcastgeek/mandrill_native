@@ -2,6 +2,7 @@
 
 use std::env;
 use std::fs;
+use std::io::{self, Write as _};
 use std::path::PathBuf;
 
 /// Minimal startup bootstrap capacity when `EFFECT_PROGRAM_ALLOCATOR_BOOTSTRAP_BYTES` is unset:
@@ -9,9 +10,11 @@ use std::path::PathBuf;
 /// header + 2 pages usable pre-activation bootstrap storage).
 const DEFAULT_BOOTSTRAP_BYTES: usize = 4 * 16_384;
 
-#[allow(clippy::print_stdout)]
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    println!("cargo::rerun-if-env-changed=EFFECT_PROGRAM_ALLOCATOR_BOOTSTRAP_BYTES");
+    writeln!(
+        io::stdout(),
+        "cargo::rerun-if-env-changed=EFFECT_PROGRAM_ALLOCATOR_BOOTSTRAP_BYTES"
+    )?;
     let bootstrap_bytes = match env::var("EFFECT_PROGRAM_ALLOCATOR_BOOTSTRAP_BYTES") {
         Ok(raw) => raw.trim().parse::<usize>().map_err(|err| {
             format!("invalid EFFECT_PROGRAM_ALLOCATOR_BOOTSTRAP_BYTES={raw:?}: {err}")

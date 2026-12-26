@@ -38,7 +38,8 @@ use std::ffi::c_void;
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use effect::memory::MetadataLock;
+use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll};
 use tokio::sync::{mpsc, oneshot};
 
@@ -784,9 +785,9 @@ pub struct HttpInvocation {
     committed: AtomicBool,
     peer_disconnected: AtomicBool,
     stream_flags: OnceLock<Arc<ResponseStreamFlags>>,
-    state: Mutex<HttpState>,
-    form_read: Mutex<Option<FormReadSlot>>,
-    accounted_multipart: Mutex<Option<AccountedMultipartSlot>>,
+    state: MetadataLock<HttpState>,
+    form_read: MetadataLock<Option<FormReadSlot>>,
+    accounted_multipart: MetadataLock<Option<AccountedMultipartSlot>>,
 }
 
 impl HttpInvocation {
@@ -820,7 +821,7 @@ impl HttpInvocation {
             committed: AtomicBool::new(false),
             peer_disconnected: AtomicBool::new(false),
             stream_flags: OnceLock::new(),
-            state: Mutex::new(HttpState {
+            state: MetadataLock::new(HttpState {
                 inbound_body: None,
                 inbound_claimed: false,
                 inbound_queue: VecDeque::new(),
@@ -835,8 +836,8 @@ impl HttpInvocation {
                 trailers_finished: false,
                 response_status_bodyless: false,
             }),
-            form_read: Mutex::new(None),
-            accounted_multipart: Mutex::new(None),
+            form_read: MetadataLock::new(None),
+            accounted_multipart: MetadataLock::new(None),
         }
     }
 
@@ -896,13 +897,15 @@ impl HttpInvocation {
 
     /// Borrow the non-blocking form-read slot scoped to this invocation.
     #[must_use]
-    pub(crate) const fn form_read_slot(&self) -> &Mutex<Option<FormReadSlot>> {
+    pub(crate) const fn form_read_slot(&self) -> &MetadataLock<Option<FormReadSlot>> {
         &self.form_read
     }
 
     /// Borrow the non-blocking accounted-multipart slot scoped to this invocation.
     #[must_use]
-    pub(crate) const fn accounted_multipart_slot(&self) -> &Mutex<Option<AccountedMultipartSlot>> {
+    pub(crate) const fn accounted_multipart_slot(
+        &self,
+    ) -> &MetadataLock<Option<AccountedMultipartSlot>> {
         &self.accounted_multipart
     }
 
@@ -917,20 +920,19 @@ impl HttpInvocation {
     /// Commit an untouched `effect_server::Reply` (such as `Reply::file_path`) directly to
     /// `effect_server` once per HTTP invocation.
     pub(crate) fn commit_reply(&self, reply: Reply<AsgiBridgeError, AsgiBridgeEnv>) -> AsgiStatus {
-        let mut guard = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if self.committed.load(Ordering::Acquire) {
-            return AsgiStatus::Protocol;
-        }
-        let Some(head_tx) = guard.head_tx.take() else {
+        let head_tx = self.state.with(|guard| {
+            if self.committed.load(Ordering::Acquire) {
+                return None;
+            }
+            let head_tx = guard.head_tx.take()?;
+            self.committed.store(true, Ordering::Release);
+            guard.body_finished = true;
+            guard.trailers_finished = true;
+            Some(head_tx)
+        });
+        let Some(head_tx) = head_tx else {
             return AsgiStatus::Protocol;
         };
-        self.committed.store(true, Ordering::Release);
-        guard.body_finished = true;
-        guard.trailers_finished = true;
-        drop(guard);
         let _ = head_tx.send(CommittedResponse::Reply(Box::new(reply)));
         AsgiStatus::Ok
     }
@@ -993,34 +995,59 @@ impl HttpInvocation {
 
     /// Non-blocking pull of the next ASGI HTTP event (`http.request` or `http.disconnect`).
     pub fn try_receive(&self, out_event: &mut AsgiReceiveEvent) -> AsgiStatus {
-        let mut guard = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-
-        let next_chunk = guard.inbound_queue.pop_front();
-        if let Some((chunk, more_body)) = next_chunk {
-            if !more_body {
-                guard.inbound_eof_delivered = true;
-            }
-            drop(guard);
-            let foreign = match self.bridge_allocator.lease(&self.memory, chunk) {
-                Ok(f) => f,
-                Err(status) => return status,
-            };
-            *out_event = AsgiReceiveEvent {
-                kind: ASGI_EVENT_HTTP_REQUEST,
-                more_body: u8::from(more_body),
-                close_code: 0,
-                pad: 0,
-                payload: foreign,
-            };
-            return AsgiStatus::Ok;
+        enum HttpReceiveStep {
+            Chunk(Bytes, bool),
+            Disconnect,
+            Status(AsgiStatus),
         }
-
-        if self.is_peer_disconnected() {
-            if !guard.disconnect_delivered {
-                guard.disconnect_delivered = true;
+        let step = self.state.with(|guard| {
+            if let Some((chunk, more_body)) = guard.inbound_queue.pop_front() {
+                if !more_body {
+                    guard.inbound_eof_delivered = true;
+                }
+                return HttpReceiveStep::Chunk(chunk, more_body);
+            }
+            if self.is_peer_disconnected() {
+                if !guard.disconnect_delivered {
+                    guard.disconnect_delivered = true;
+                    return HttpReceiveStep::Disconnect;
+                }
+                return HttpReceiveStep::Status(AsgiStatus::Disconnected);
+            }
+            if !guard.inbound_claimed {
+                match claim_request_body(&self.request) {
+                    Ok(body) => {
+                        guard.inbound_body = Some(body);
+                        guard.inbound_claimed = true;
+                    }
+                    Err(err) => {
+                        return HttpReceiveStep::Status(if matches!(err, ServerError::BodyClaimed) {
+                            AsgiStatus::Protocol
+                        } else {
+                            AsgiStatus::Defect
+                        });
+                    }
+                }
+            }
+            guard.mojo_wants_receive = true;
+            HttpReceiveStep::Status(AsgiStatus::Pending)
+        });
+        match step {
+            HttpReceiveStep::Chunk(chunk, more_body) => {
+                let foreign = match self.bridge_allocator.lease(&self.memory, chunk) {
+                    Ok(f) => f,
+                    Err(status) => return status,
+                };
+                *out_event = AsgiReceiveEvent {
+                    kind: ASGI_EVENT_HTTP_REQUEST,
+                    more_body: u8::from(more_body),
+                    close_code: 0,
+                    pad: 0,
+                    payload: foreign,
+                };
+                AsgiStatus::Ok
+            }
+            HttpReceiveStep::Disconnect => {
                 *out_event = AsgiReceiveEvent {
                     kind: ASGI_EVENT_HTTP_DISCONNECT,
                     more_body: 0,
@@ -1028,29 +1055,10 @@ impl HttpInvocation {
                     pad: 0,
                     payload: AsgiForeignBytes::empty(),
                 };
-                return AsgiStatus::Ok;
+                AsgiStatus::Ok
             }
-            return AsgiStatus::Disconnected;
+            HttpReceiveStep::Status(status) => status,
         }
-
-        if !guard.inbound_claimed {
-            match claim_request_body(&self.request) {
-                Ok(body) => {
-                    guard.inbound_body = Some(body);
-                    guard.inbound_claimed = true;
-                }
-                Err(err) => {
-                    if matches!(err, ServerError::BodyClaimed) {
-                        return AsgiStatus::Protocol;
-                    }
-                    return AsgiStatus::Defect;
-                }
-            }
-        }
-
-        guard.mojo_wants_receive = true;
-        drop(guard);
-        AsgiStatus::Pending
     }
 
     /// Send `http.response.start`, immediately handing the response head to `effect_server`.
@@ -1095,51 +1103,50 @@ impl HttpInvocation {
             Err(status) => return status,
         };
 
-        let mut guard = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if self.committed.load(Ordering::Acquire) {
-            return AsgiStatus::Protocol;
-        }
-        let Some(head_tx) = guard.head_tx.take() else {
-            return AsgiStatus::Protocol;
-        };
+        let committed = self.state.with(|guard| {
+            if self.committed.load(Ordering::Acquire) {
+                return None;
+            }
+            let head_tx = guard.head_tx.take()?;
 
-        let response_body = if self.is_head_request || bodyless {
-            guard.body_tx = None;
-            Body::empty()
-        } else {
-            let (tx, rx) = mpsc::channel(frames_cap);
-            let flags = Arc::clone(self.stream_flags.get_or_init(|| {
-                Arc::new(ResponseStreamFlags {
-                    peer_disconnected: AtomicBool::new(
-                        self.peer_disconnected.load(Ordering::Acquire),
-                    ),
-                    backpressured: AtomicBool::new(false),
+            let response_body = if self.is_head_request || bodyless {
+                guard.body_tx = None;
+                Body::empty()
+            } else {
+                let (tx, rx) = mpsc::channel(frames_cap);
+                let flags = Arc::clone(self.stream_flags.get_or_init(|| {
+                    Arc::new(ResponseStreamFlags {
+                        peer_disconnected: AtomicBool::new(
+                            self.peer_disconnected.load(Ordering::Acquire),
+                        ),
+                        backpressured: AtomicBool::new(false),
+                    })
+                }));
+                guard.body_tx = Some(tx);
+                Body::new(AsgiResponseBody {
+                    rx,
+                    wake_bridge: Arc::clone(&self.wake_bridge),
+                    flags,
+                    finished: false,
                 })
-            }));
-            guard.body_tx = Some(tx);
-            Body::new(AsgiResponseBody {
-                rx,
-                wake_bridge: Arc::clone(&self.wake_bridge),
-                flags,
-                finished: false,
-            })
+            };
+
+            let mut response = http::Response::new(response_body);
+            *response.status_mut() = status;
+            *response.headers_mut() = headers;
+
+            self.committed.store(true, Ordering::Release);
+            guard.trailers_declared = has_trailers;
+            guard.response_status_bodyless = bodyless;
+            if bodyless {
+                guard.body_finished = true;
+                guard.trailers_finished = true;
+            }
+            Some((head_tx, response))
+        });
+        let Some((head_tx, response)) = committed else {
+            return AsgiStatus::Protocol;
         };
-
-        let mut response = http::Response::new(response_body);
-        *response.status_mut() = status;
-        *response.headers_mut() = headers;
-
-        self.committed.store(true, Ordering::Release);
-        guard.trailers_declared = has_trailers;
-        guard.response_status_bodyless = bodyless;
-        if bodyless {
-            guard.body_finished = true;
-            guard.trailers_finished = true;
-        }
-        drop(guard);
 
         let _ = head_tx.send(CommittedResponse::Native(response));
         AsgiStatus::Ok
@@ -1151,82 +1158,80 @@ impl HttpInvocation {
     where
         F: FnOnce() -> Result<Bytes, AsgiStatus>,
     {
-        let mut guard = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if !self.committed.load(Ordering::Acquire) || guard.body_finished {
-            return AsgiStatus::Protocol;
-        }
-        if self.is_peer_disconnected() {
-            guard.body_tx = None;
-            return AsgiStatus::Disconnected;
-        }
-
-        // For HEAD requests or bodyless status codes, consume/release caller bytes cleanly without sending.
-        if self.is_head_request || guard.response_status_bodyless {
-            let bytes = match make_bytes() {
-                Ok(b) => b,
-                Err(status) => return status,
-            };
-            if guard.response_status_bodyless && !bytes.is_empty() {
+        self.state.with(|guard| {
+            if !self.committed.load(Ordering::Acquire) || guard.body_finished {
                 return AsgiStatus::Protocol;
             }
-            drop(bytes);
+            if self.is_peer_disconnected() {
+                guard.body_tx = None;
+                return AsgiStatus::Disconnected;
+            }
+
+            // For HEAD requests or bodyless status codes, consume/release caller bytes cleanly without sending.
+            if self.is_head_request || guard.response_status_bodyless {
+                let bytes = match make_bytes() {
+                    Ok(b) => b,
+                    Err(status) => return status,
+                };
+                if guard.response_status_bodyless && !bytes.is_empty() {
+                    return AsgiStatus::Protocol;
+                }
+                drop(bytes);
+                if !more_body {
+                    guard.body_finished = true;
+                    if !guard.trailers_declared {
+                        guard.trailers_finished = true;
+                    }
+                }
+                return AsgiStatus::Ok;
+            }
+
+            // Check bounded channel permit BEFORE consuming caller's bytes, borrowing `body_tx`
+            // without per-chunk `Sender::clone()`.
+            let send_step = {
+                let Some(tx) = guard.body_tx.as_ref() else {
+                    return AsgiStatus::Disconnected;
+                };
+                match self.try_reserve_permit(tx) {
+                    ReserveOutcome::Permit(permit) => match make_bytes() {
+                        Ok(bytes) => {
+                            if bytes.is_empty() {
+                                drop(permit);
+                            } else {
+                                permit.send(Ok(Frame::data(bytes)));
+                            }
+                            SendStep::Sent
+                        }
+                        Err(status) => {
+                            drop(permit);
+                            SendStep::Failed(status)
+                        }
+                    },
+                    ReserveOutcome::Pending => SendStep::Pending,
+                    ReserveOutcome::Closed => SendStep::Closed,
+                }
+            };
+            match send_step {
+                SendStep::Sent => {}
+                SendStep::Pending => return AsgiStatus::Pending,
+                SendStep::Closed => {
+                    self.set_peer_disconnected();
+                    guard.body_tx = None;
+                    return AsgiStatus::Disconnected;
+                }
+                SendStep::Failed(status) => return status,
+            }
+
             if !more_body {
                 guard.body_finished = true;
                 if !guard.trailers_declared {
                     guard.trailers_finished = true;
+                    // Closing body_tx signals clean EOF to Hyper!
+                    guard.body_tx = None;
                 }
             }
-            return AsgiStatus::Ok;
-        }
-
-        // Check bounded channel permit BEFORE consuming caller's bytes, borrowing `body_tx`
-        // without per-chunk `Sender::clone()`.
-        let send_step = {
-            let Some(tx) = guard.body_tx.as_ref() else {
-                return AsgiStatus::Disconnected;
-            };
-            match self.try_reserve_permit(tx) {
-                ReserveOutcome::Permit(permit) => match make_bytes() {
-                    Ok(bytes) => {
-                        if bytes.is_empty() {
-                            drop(permit);
-                        } else {
-                            permit.send(Ok(Frame::data(bytes)));
-                        }
-                        SendStep::Sent
-                    }
-                    Err(status) => {
-                        drop(permit);
-                        SendStep::Failed(status)
-                    }
-                },
-                ReserveOutcome::Pending => SendStep::Pending,
-                ReserveOutcome::Closed => SendStep::Closed,
-            }
-        };
-        match send_step {
-            SendStep::Sent => {}
-            SendStep::Pending => return AsgiStatus::Pending,
-            SendStep::Closed => {
-                self.set_peer_disconnected();
-                guard.body_tx = None;
-                return AsgiStatus::Disconnected;
-            }
-            SendStep::Failed(status) => return status,
-        }
-
-        if !more_body {
-            guard.body_finished = true;
-            if !guard.trailers_declared {
-                guard.trailers_finished = true;
-                // Closing body_tx signals clean EOF to Hyper!
-                guard.body_tx = None;
-            }
-        }
-        AsgiStatus::Ok
+            AsgiStatus::Ok
+        })
     }
 
     pub fn send_http_body_owned(&self, raw: AsgiMojoOwnedBytes, more_body: bool) -> AsgiStatus {
@@ -1281,55 +1286,53 @@ impl HttpInvocation {
             Err(status) => return status,
         };
 
-        let mut guard = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if !self.committed.load(Ordering::Acquire)
-            || !guard.trailers_declared
-            || !guard.body_finished
-            || guard.trailers_finished
-        {
-            return AsgiStatus::Protocol;
-        }
-        if self.is_head_request {
+        self.state.with(|guard| {
+            if !self.committed.load(Ordering::Acquire)
+                || !guard.trailers_declared
+                || !guard.body_finished
+                || guard.trailers_finished
+            {
+                return AsgiStatus::Protocol;
+            }
+            if self.is_head_request {
+                if !more_trailers {
+                    guard.trailers_finished = true;
+                }
+                return AsgiStatus::Ok;
+            }
+            let send_step = {
+                let Some(tx) = guard.body_tx.as_ref() else {
+                    return AsgiStatus::Disconnected;
+                };
+                match self.try_reserve_permit(tx) {
+                    ReserveOutcome::Permit(permit) => {
+                        if trailers.is_empty() {
+                            drop(permit);
+                        } else {
+                            permit.send(Ok(Frame::trailers(trailers)));
+                        }
+                        SendStep::Sent
+                    }
+                    ReserveOutcome::Pending => SendStep::Pending,
+                    ReserveOutcome::Closed => SendStep::Closed,
+                }
+            };
+            match send_step {
+                SendStep::Sent => {}
+                SendStep::Pending => return AsgiStatus::Pending,
+                SendStep::Closed => {
+                    self.set_peer_disconnected();
+                    guard.body_tx = None;
+                    return AsgiStatus::Disconnected;
+                }
+                SendStep::Failed(status) => return status,
+            }
             if !more_trailers {
                 guard.trailers_finished = true;
-            }
-            return AsgiStatus::Ok;
-        }
-        let send_step = {
-            let Some(tx) = guard.body_tx.as_ref() else {
-                return AsgiStatus::Disconnected;
-            };
-            match self.try_reserve_permit(tx) {
-                ReserveOutcome::Permit(permit) => {
-                    if trailers.is_empty() {
-                        drop(permit);
-                    } else {
-                        permit.send(Ok(Frame::trailers(trailers)));
-                    }
-                    SendStep::Sent
-                }
-                ReserveOutcome::Pending => SendStep::Pending,
-                ReserveOutcome::Closed => SendStep::Closed,
-            }
-        };
-        match send_step {
-            SendStep::Sent => {}
-            SendStep::Pending => return AsgiStatus::Pending,
-            SendStep::Closed => {
-                self.set_peer_disconnected();
                 guard.body_tx = None;
-                return AsgiStatus::Disconnected;
             }
-            SendStep::Failed(status) => return status,
-        }
-        if !more_trailers {
-            guard.trailers_finished = true;
-            guard.body_tx = None;
-        }
-        AsgiStatus::Ok
+            AsgiStatus::Ok
+        })
     }
 
     /// Atomic single-shot fast-path: commits status, validated headers, and complete zero-copy
@@ -1374,31 +1377,30 @@ impl HttpInvocation {
             Err(st) => return st,
         };
 
-        let mut guard = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if self.committed.load(Ordering::Acquire) {
-            return AsgiStatus::Protocol;
-        }
-        let Some(head_tx) = guard.head_tx.take() else {
+        let committed = self.state.with(|guard| {
+            if self.committed.load(Ordering::Acquire) {
+                return None;
+            }
+            let head_tx = guard.head_tx.take()?;
+
+            let body = if self.is_head_request || bodyless || bytes.is_empty() {
+                Body::empty()
+            } else {
+                Body::from(bytes)
+            };
+            let mut response = http::Response::new(body);
+            *response.status_mut() = status;
+            *response.headers_mut() = headers;
+
+            self.committed.store(true, Ordering::Release);
+            guard.body_finished = true;
+            guard.trailers_finished = true;
+            guard.response_status_bodyless = bodyless;
+            Some((head_tx, response))
+        });
+        let Some((head_tx, response)) = committed else {
             return AsgiStatus::Protocol;
         };
-
-        let body = if self.is_head_request || bodyless || bytes.is_empty() {
-            Body::empty()
-        } else {
-            Body::from(bytes)
-        };
-        let mut response = http::Response::new(body);
-        *response.status_mut() = status;
-        *response.headers_mut() = headers;
-
-        self.committed.store(true, Ordering::Release);
-        guard.body_finished = true;
-        guard.trailers_finished = true;
-        guard.response_status_bodyless = bodyless;
-        drop(guard);
 
         let _ = head_tx.send(CommittedResponse::Native(response));
         AsgiStatus::Ok
@@ -1446,124 +1448,110 @@ impl HttpInvocation {
             Err(status) => return status,
         };
         let bodyless = is_bodyless_status(response.status());
-        let mut guard = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if self.committed.load(Ordering::Acquire) {
-            return AsgiStatus::Protocol;
-        }
-        let Some(head_tx) = guard.head_tx.take() else {
+        let head_tx = self.state.with(|guard| {
+            if self.committed.load(Ordering::Acquire) {
+                return None;
+            }
+            let head_tx = guard.head_tx.take()?;
+            self.committed.store(true, Ordering::Release);
+            guard.body_finished = true;
+            guard.trailers_finished = true;
+            guard.response_status_bodyless = bodyless;
+            Some(head_tx)
+        });
+        let Some(head_tx) = head_tx else {
             return AsgiStatus::Protocol;
         };
-        self.committed.store(true, Ordering::Release);
-        guard.body_finished = true;
-        guard.trailers_finished = true;
-        guard.response_status_bodyless = bodyless;
-        drop(guard);
         let _ = head_tx.send(CommittedResponse::Native(response));
         AsgiStatus::Ok
     }
 
     pub fn poll_transport(&self, cx: &mut Context<'_>) -> bool {
-        let mut guard = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if self.is_peer_disconnected() {
-            let wake = guard.mojo_wants_receive && !guard.disconnect_delivered;
-            if wake {
-                guard.mojo_wants_receive = false;
+        let (wake, set_disconnected) = self.state.with(|guard| {
+            if self.is_peer_disconnected() {
+                let wake = guard.mojo_wants_receive && !guard.disconnect_delivered;
+                if wake {
+                    guard.mojo_wants_receive = false;
+                }
+                return (wake, false);
             }
-            drop(guard);
-            return wake;
-        }
 
-        if !guard.mojo_wants_receive || !guard.inbound_queue.is_empty() || guard.inbound_eof {
-            return false;
-        }
+            if !guard.mojo_wants_receive || !guard.inbound_queue.is_empty() || guard.inbound_eof {
+                return (false, false);
+            }
 
-        let Ok(max_chunk) = usize::try_from(self.capacities.max_body_chunk_bytes) else {
-            return false;
-        };
-        if max_chunk == 0 {
-            return false;
-        }
-
-        loop {
-            let Some(body) = guard.inbound_body.as_mut() else {
-                guard.inbound_eof = true;
-                guard.inbound_queue.push_back((Bytes::new(), false));
-                guard.mojo_wants_receive = false;
-                return true;
+            let Ok(max_chunk) = usize::try_from(self.capacities.max_body_chunk_bytes) else {
+                return (false, false);
             };
-            match Pin::new(body).poll_frame(cx) {
-                Poll::Pending => return false,
-                Poll::Ready(None) => {
-                    guard.inbound_body = None;
+            if max_chunk == 0 {
+                return (false, false);
+            }
+
+            loop {
+                let Some(body) = guard.inbound_body.as_mut() else {
                     guard.inbound_eof = true;
                     guard.inbound_queue.push_back((Bytes::new(), false));
                     guard.mojo_wants_receive = false;
-                    return true;
-                }
-                Poll::Ready(Some(Ok(frame))) => {
-                    if let Ok(mut data) = frame.into_data() {
-                        if data.is_empty() {
-                            continue;
-                        }
-                        // Slice large network reads into bounded `max_body_chunk_bytes` pieces
-                        // with zero copies (`Bytes::split_to` increments refcount only).
-                        while data.len() > max_chunk {
-                            let piece = data.split_to(max_chunk);
-                            guard.inbound_queue.push_back((piece, true));
-                        }
-                        if !data.is_empty() {
-                            guard.inbound_queue.push_back((data, true));
-                        }
+                    return (true, false);
+                };
+                match Pin::new(body).poll_frame(cx) {
+                    Poll::Pending => return (false, false),
+                    Poll::Ready(None) => {
+                        guard.inbound_body = None;
+                        guard.inbound_eof = true;
+                        guard.inbound_queue.push_back((Bytes::new(), false));
                         guard.mojo_wants_receive = false;
-                        return true;
+                        return (true, false);
                     }
-                    // Skip inbound trailers frame and poll next.
-                }
-                Poll::Ready(Some(Err(_))) => {
-                    guard.inbound_body = None;
-                    guard.inbound_eof = true;
-                    guard.mojo_wants_receive = false;
-                    drop(guard);
-                    self.set_peer_disconnected();
-                    return true;
+                    Poll::Ready(Some(Ok(frame))) => {
+                        if let Ok(mut data) = frame.into_data() {
+                            if data.is_empty() {
+                                continue;
+                            }
+                            // Slice large network reads into bounded `max_body_chunk_bytes` pieces
+                            // with zero copies (`Bytes::split_to` increments refcount only).
+                            while data.len() > max_chunk {
+                                let piece = data.split_to(max_chunk);
+                                guard.inbound_queue.push_back((piece, true));
+                            }
+                            if !data.is_empty() {
+                                guard.inbound_queue.push_back((data, true));
+                            }
+                            guard.mojo_wants_receive = false;
+                            return (true, false);
+                        }
+                        // Skip inbound trailers frame and poll next.
+                    }
+                    Poll::Ready(Some(Err(_))) => {
+                        guard.inbound_body = None;
+                        guard.inbound_eof = true;
+                        guard.mojo_wants_receive = false;
+                        return (true, true);
+                    }
                 }
             }
+        });
+        if set_disconnected {
+            self.set_peer_disconnected();
         }
+        wake
     }
 
     pub fn on_mojo_finished(&self, status: AsgiStatus) {
-        let mut guard = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.inbound_body = None;
-        let head_tx = guard.head_tx.take();
-        let body_tx = if head_tx.is_none() && !guard.body_finished && status != AsgiStatus::Ok {
-            guard.body_tx.take()
-        } else {
-            None
-        };
-        drop(guard);
-        let form_slot = self
-            .form_read
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take();
-        if let Some(slot) = form_slot {
+        let (head_tx, body_tx) = self.state.with(|guard| {
+            guard.inbound_body = None;
+            let head_tx = guard.head_tx.take();
+            let body_tx = if head_tx.is_none() && !guard.body_finished && status != AsgiStatus::Ok {
+                guard.body_tx.take()
+            } else {
+                None
+            };
+            (head_tx, body_tx)
+        });
+        if let Some(slot) = self.form_read.with(Option::take) {
             slot.abort();
         }
-        let multipart_slot = self
-            .accounted_multipart
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take();
-        if let Some(slot) = multipart_slot {
+        if let Some(slot) = self.accounted_multipart.with(Option::take) {
             slot.abort();
         }
         if let Some(head_tx) = head_tx {

@@ -217,18 +217,11 @@ pub(crate) fn validate_capacities(cfg: &MandrillBudgetConfig) -> BridgeResult<()
     Ok(())
 }
 
-/// Compute exact minimum foundation byte budgets using `effect_server::partition_demand`.
-pub(crate) fn compute_foundation_demand(
-    cfg: &MandrillBudgetConfig,
-) -> BridgeResult<MandrillDemandReport> {
-    validate_capacities(cfg)?;
+fn compute_event_ring_demand(ring: &EventRingShape) -> BridgeResult<PartitionDemand> {
     let map_mem = |e: MemoryError| (map_memory_status(e), "demand calculation overflow");
-    let ring = EventRingShape::from_config(cfg)?;
-
-    // 1. `REGION_EVENT_RING` exact demand.
     let err_layout = Layout::from_size_align(ring.error_detail_bytes, 1)
         .map_err(|_| (MandrillStatus::InvalidConfig, "invalid error_detail_bytes"))?;
-    let event_ring_demand = prepared_queue_demand::<MandrillEvent>(ring.logical, ring.capacity)
+    prepared_queue_demand::<MandrillEvent>(ring.logical, ring.capacity)
         .map_err(map_mem)?
         .checked_add(prepared_panic_pool_demand(ring.panic_config).map_err(map_mem)?)
         .map_err(map_mem)?
@@ -252,15 +245,17 @@ pub(crate) fn compute_foundation_demand(
             PartitionDemand::for_repeated_layout(err_layout, ring.payload_slots)
                 .map_err(map_mem)?,
         )
-        .map_err(map_mem)?;
+        .map_err(map_mem)
+}
 
-    // 2. `REGION_TOKIO` exact demand.
+fn compute_tokio_demand(cfg: &MandrillBudgetConfig) -> BridgeResult<PartitionDemand> {
+    let map_mem = |e: MemoryError| (map_memory_status(e), "demand calculation overflow");
     let timers = usize::try_from(cfg.tokio_timers)
         .map_err(|_| (MandrillStatus::InvalidConfig, "tokio_timers overflow"))?;
     let task_adm = usize::try_from(cfg.tokio_task_admission)
         .map_err(|_| (MandrillStatus::InvalidConfig, "tokio_task_admission overflow"))?;
     let work_layout = run_frames_work_layout().map_err(map_mem)?;
-    let tokio_demand = frame_pool_demand(1, Layout::new::<tokio::runtime::Runtime>())
+    frame_pool_demand(1, Layout::new::<tokio::runtime::Runtime>())
         .map_err(map_mem)?
         .checked_add(provider_admission_demand(PROVIDER_DRAIN_OBSERVERS).map_err(map_mem)?)
         .map_err(map_mem)?
@@ -283,7 +278,18 @@ pub(crate) fn compute_foundation_demand(
             )
             .map_err(map_mem)?,
         )
-        .map_err(map_mem)?;
+        .map_err(map_mem)
+}
+
+/// Compute exact minimum foundation byte budgets using `effect_server::partition_demand`.
+pub(crate) fn compute_foundation_demand(
+    cfg: &MandrillBudgetConfig,
+) -> BridgeResult<MandrillDemandReport> {
+    validate_capacities(cfg)?;
+    let map_mem = |e: MemoryError| (map_memory_status(e), "demand calculation overflow");
+    let ring = EventRingShape::from_config(cfg)?;
+    let event_ring_demand = compute_event_ring_demand(&ring)?;
+    let tokio_demand = compute_tokio_demand(cfg)?;
 
     // 3. `REGION_RAYON` exact demand (0 when Rayon is disabled).
     let rayon_demand = if cfg.rayon_workers > 0 {

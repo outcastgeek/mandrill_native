@@ -17,7 +17,7 @@ use crate::effect_ops::parse_json_value;
 use crate::ffi::{BridgeResult, map_memory_status, read_utf8};
 use crate::html::HtmlState;
 use crate::runtime::MandrillRuntimeEnv;
-use effect::memory::MetadataLock;
+use effect::memory::{MetadataLock, RunFrames};
 use effect::{Exit, JsonValue, JsonWriter, JsonWriterPolicy, effect, effect_try_future};
 use effect_cms::definitions::{
     LocalizedWidgetVM, ResourceAction, ResourceDetailFieldDefinition,
@@ -76,6 +76,28 @@ pub struct CmsState {
     layout: MetadataLock<Option<(String, String)>>,
     pending_calls: MetadataLock<BTreeMap<u64, PendingCapabilityCall>>,
     next_call_id: AtomicU64,
+}
+
+/// Request metadata for `CmsState::request_detail_page`.
+pub struct DetailPageRequest<'a> {
+    pub op_id: u64,
+    pub kind: &'a str,
+    pub record_id: &'a str,
+    pub locale: &'a str,
+    pub base_path: &'a str,
+    pub csrf_token: &'a str,
+    pub manage_view: bool,
+}
+
+struct CapabilityTaskArgs {
+    env: Arc<MandrillRuntimeEnv>,
+    frames: RunFrames,
+    op_id: u64,
+    call_id: u64,
+    call_kind: MandrillCmsCapabilityKind,
+    trace_hi: u64,
+    trace_lo: u64,
+    rx: oneshot::Receiver<(MandrillStatus, Vec<u8>)>,
 }
 
 impl CmsState {
@@ -473,17 +495,19 @@ impl CmsState {
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub fn request_detail_page(
         self: &Arc<Self>,
-        op_id: u64,
-        kind: &str,
-        record_id: &str,
-        locale: &str,
-        base_path: &str,
-        csrf_token: &str,
-        manage_view: bool,
+        req: &DetailPageRequest<'_>,
     ) -> BridgeResult<()> {
+        let DetailPageRequest {
+            op_id,
+            kind,
+            record_id,
+            locale,
+            base_path,
+            csrf_token,
+            manage_view,
+        } = *req;
         let rec = self.lookup_resource(kind)?;
         let kind_owned = kind.to_owned();
         let locale_owned = locale.to_owned();
@@ -536,6 +560,73 @@ impl CmsState {
         )
     }
 
+    async fn run_capability_workflow_task(
+        self: Arc<Self>,
+        args: CapabilityTaskArgs,
+        on_settled: impl FnOnce(&Self, Vec<u8>) -> BridgeResult<String> + Send + 'static,
+    ) {
+        let CapabilityTaskArgs {
+            env,
+            frames,
+            op_id,
+            call_id,
+            call_kind,
+            trace_hi,
+            trace_lo,
+            rx,
+        } = args;
+        let env_for_eff = Arc::clone(&env);
+        let cms_for_eff = Arc::clone(&self);
+        let prog = effect_try_future! {
+            once;
+            body: move |cancel| async move {
+                env_for_eff
+                    .event_ring
+                    .push_async(MandrillEvent {
+                        kind: MandrillEventKind::CmsCapabilityCall as u32,
+                        status: MandrillStatus::Ok.as_i32(),
+                        op_id,
+                        resource_id: call_id,
+                        aux_id: u64::from(call_kind as u32),
+                        trace_id_hi: trace_hi,
+                        trace_id_lo: trace_lo,
+                        ..MandrillEvent::empty()
+                    })
+                    .await?;
+                let (st, settled) = tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => return Err(MandrillStatus::Cancelled),
+                    res = rx => res.map_err(|_| MandrillStatus::Cancelled)?,
+                };
+                if st != MandrillStatus::Ok {
+                    return Err(st);
+                }
+                on_settled(&cms_for_eff, settled).map_err(|(s, _)| s)
+            },
+            on_error: core::convert::identity,
+        };
+        let exit = effect! {
+            run_with_frames;
+            program: prog,
+            environment: Arc::clone(&env),
+            frames: frames,
+        }
+        .await;
+        // ACL2 Domain 10: guarantee 0 orphaned `pending_calls` on push failure or cancellation.
+        self.pending_calls.with(|m| {
+            let _ = m.remove(&call_id);
+        });
+        let ev = cms_reply_event_from_exit(&env, op_id, trace_hi, trace_lo, exit);
+        let pinned_id = if ev.status == MandrillStatus::Ok.as_i32() {
+            ev.resource_id
+        } else {
+            0
+        };
+        if env.event_ring.push_async(ev).await.is_err() && pinned_id > 0 {
+            let _ = env.payloads.release(pinned_id);
+        }
+    }
+
     fn spawn_capability_workflow(
         self: &Arc<Self>,
         op_id: u64,
@@ -544,6 +635,9 @@ impl CmsState {
         cap_payload: Vec<u8>,
         on_settled: impl FnOnce(&Self, Vec<u8>) -> BridgeResult<String> + Send + 'static,
     ) -> BridgeResult<()> {
+        if self.env.is_shutdown_requested() {
+            return Err((MandrillStatus::Closed, "runtime shutdown requested"));
+        }
         let env = Arc::clone(&self.env);
         let cms = Arc::clone(self);
         let frames = self
@@ -565,57 +659,37 @@ impl CmsState {
             );
         });
 
-        self.env.spawn_tracked_task(async move {
-            let env_for_eff = Arc::clone(&env);
-            let cms_for_eff = Arc::clone(&cms);
-            let prog = effect_try_future! {
-                once;
-                body: move |cancel| async move {
-                    env_for_eff
-                        .event_ring
-                        .push_async(MandrillEvent {
-                            kind: MandrillEventKind::CmsCapabilityCall as u32,
-                            status: MandrillStatus::Ok.as_i32(),
-                            op_id,
-                            resource_id: call_id,
-                            aux_id: u64::from(call_kind as u32),
-                            ..MandrillEvent::empty()
-                        })
-                        .await?;
-                    let (st, settled) = tokio::select! {
-                        biased;
-                        _ = cancel.cancelled() => return Err(MandrillStatus::Cancelled),
-                        res = rx => res.map_err(|_| MandrillStatus::Cancelled)?,
-                    };
-                    if st != MandrillStatus::Ok {
-                        return Err(st);
-                    }
-                    on_settled(&cms_for_eff, settled).map_err(|(s, _)| s)
+        let (trace_hi, trace_lo, span_id) = self.env.current_trace_ids();
+        let spawned = self.env.spawn_tracked_async_op_with_trace(
+            crate::event_ring::InFlightMeta {
+                op_id,
+                subsystem: "cms",
+                label: "capability_workflow",
+                resource_id: call_id,
+                trace_id_hi: trace_hi,
+                trace_id_lo: trace_lo,
+                span_id,
+            },
+            cms.run_capability_workflow_task(
+                CapabilityTaskArgs {
+                    env,
+                    frames,
+                    op_id,
+                    call_id,
+                    call_kind,
+                    trace_hi,
+                    trace_lo,
+                    rx,
                 },
-                on_error: core::convert::identity,
-            };
-            let exit = effect! {
-                run_with_frames;
-                program: prog,
-                environment: Arc::clone(&env),
-                frames: frames,
-            }
-            .await;
-            // ACL2 Domain 10: guarantee 0 orphaned `pending_calls` on push failure or cancellation.
-            cms.pending_calls.with(|m| {
+                on_settled,
+            ),
+        );
+        if let Err(err) = spawned {
+            self.pending_calls.with(|m| {
                 let _ = m.remove(&call_id);
             });
-
-            let ev = cms_reply_event_from_exit(&env, op_id, exit);
-            let pinned_id = if ev.status == MandrillStatus::Ok.as_i32() {
-                ev.resource_id
-            } else {
-                0
-            };
-            if env.event_ring.push_async(ev).await.is_err() && pinned_id > 0 {
-                let _ = env.payloads.release(pinned_id);
-            }
-        });
+            return Err(err);
+        }
         Ok(())
     }
 
@@ -657,12 +731,16 @@ impl CmsState {
 fn cms_reply_event_from_exit(
     env: &MandrillRuntimeEnv,
     op_id: u64,
+    trace_id_hi: u64,
+    trace_id_lo: u64,
     exit: Exit<String, MandrillStatus>,
 ) -> MandrillEvent {
     let err_ev = |st: MandrillStatus| MandrillEvent {
         kind: MandrillEventKind::CmsReplyComplete as u32,
         status: st.as_i32(),
         op_id,
+        trace_id_hi,
+        trace_id_lo,
         ..MandrillEvent::empty()
     };
     match exit {
@@ -674,6 +752,8 @@ fn cms_reply_event_from_exit(
                 resource_id: pid,
                 payload_ptr: ptr,
                 payload_len: len,
+                trace_id_hi,
+                trace_id_lo,
                 ..MandrillEvent::empty()
             },
             Err(st) => err_ev(st),

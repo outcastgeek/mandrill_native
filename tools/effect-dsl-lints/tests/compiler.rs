@@ -1697,3 +1697,104 @@ fn main() {}
     );
     Ok(())
 }
+
+/// Verify `BridgeBoundary` `Level::Forbid` lints reject non-Effect locks, sidecar deques,
+/// raw sockets, manual `impl Drop`, silent clamps, unframed `effect! { run; ... }`, and
+/// `#[allow(...)]` attempts inside bridge crates (`mandrill_runtime`) while permitting
+/// clean Effect-native patterns (`MetadataLock`, `effect_drop_guard!`, `run_with_frames`).
+#[test]
+fn bridge_boundary_forbid_lints_reject_reinventions_and_unframed_runs() -> io::Result<()> {
+    let valid = compile_crate(
+        r#"
+use fx::memory::{Bytes, MemoryPlan, MetadataLock, Partition, RegionId, RunFrames};
+use fx::{Effect, effect, effect_drop_guard, effect_sync};
+use std::alloc::Layout;
+use std::sync::Arc;
+
+fn clean_bridge_code(frames: RunFrames) -> impl core::future::Future<Output = fx::Exit<u8, ()>> {
+    let lock = MetadataLock::new(1u8);
+    let val = lock.with(|v| *v);
+    let guard = effect_drop_guard! {
+        value: val,
+        cleanup: |n: u8| { let _ = n; },
+    };
+    let _ = core::mem::DropGuard::dismiss(guard);
+    let prog: Effect<u8, (), ()> = effect_sync! { body { 7u8 }, };
+    effect! {
+        run_with_frames;
+        program: prog,
+        environment: Arc::new(()),
+        frames: frames,
+    }
+}
+
+fn main() {
+    let _ = (Bytes::new(0), Layout::new::<u8>(), RegionId::named("r"), MemoryPlan::new, Partition { id: RegionId::named("r"), capacity: Bytes::new(0) });
+}
+"#,
+        "mandrill_runtime",
+    )?;
+    assert!(
+        valid.status.success(),
+        "valid bridge code unexpectedly rejected:\n{}",
+        String::from_utf8_lossy(&valid.stderr)
+    );
+
+    for (label, body, expected_diag) in [
+        (
+            "std::sync::Mutex in mandrill_runtime",
+            "fn main() { let _m = std::sync::Mutex::new(1u8); }",
+            "bridge crate `mandrill_runtime` must not use",
+        ),
+        (
+            "std::sync::Mutex with #[allow] cannot bypass Forbid",
+            "#[allow(bridge_bypass_api)] fn main() { let _m = std::sync::Mutex::new(1u8); }",
+            "bridge_bypass_api",
+        ),
+        (
+            "VecDeque sidecar in mandrill_runtime",
+            "fn main() { let _q: std::collections::VecDeque<u8> = std::collections::VecDeque::new(); }",
+            "bridge crate `mandrill_runtime` must not use",
+        ),
+        (
+            "raw std::net::TcpListener in mandrill_runtime",
+            "fn f(_l: std::net::TcpListener) {} fn main() {}",
+            "bridge crate `mandrill_runtime` must not use",
+        ),
+        (
+            "manual impl Drop in mandrill_runtime",
+            "struct RawGuard; impl Drop for RawGuard { fn drop(&mut self) {} } fn main() { let _ = RawGuard; }",
+            "must not implement `core::ops::drop::Drop`",
+        ),
+        (
+            "silent numeric clamp in mandrill_runtime",
+            "fn main() { let _ = 5usize.clamp(1, 10); }",
+            "used silent clamp",
+        ),
+        (
+            "unframed effect! { run; ... } in mandrill_runtime",
+            r#"
+use fx::{Effect, effect, effect_sync};
+use std::sync::Arc;
+fn bad() -> impl core::future::Future<Output = fx::Exit<u8, ()>> {
+    let prog: Effect<u8, (), ()> = effect_sync! { body { 1u8 }, };
+    effect! { run; program: prog, environment: Arc::new(()), }
+}
+fn main() { let _ = bad; }
+"#,
+            "called unframed",
+        ),
+    ] {
+        let result = compile_crate(body, "mandrill_runtime")?;
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert!(
+            !result.status.success(),
+            "forbidden bridge pattern ({label}) unexpectedly compiled:\n{stderr}"
+        );
+        assert!(
+            stderr.contains(expected_diag),
+            "forbidden bridge pattern ({label}) failed with unexpected diagnostic (expected {expected_diag:?}):\n{stderr}"
+        );
+    }
+    Ok(())
+}

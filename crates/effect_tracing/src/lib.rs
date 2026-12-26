@@ -20,11 +20,17 @@ use effect::{
     PreparedDiagnostics, PreparedLogEvent, PreparedPollHook, PreparedTraceAnnotations,
     PreparedTraceContext, PreparedTracePool, SpanFinish, SpanId, SpanStart, Tracer,
 };
+/// Hot-swappable per-runtime dispatch, exact `::`-boundary target filter, and bounded log sink.
+mod filter;
 /// Prepared native span records and checked metadata redaction backing.
 mod prepared;
 #[cfg(test)]
 /// Allocation and poll-scope restoration tests for tracing storage adapters.
 mod storage_tests;
+pub use filter::{
+    FilterLogSink, SharedDispatch, TargetFilter, TargetFilterError, clear_worker_dispatch,
+    install_worker_dispatch,
+};
 pub use prepared::{
     PreparedSpanAnnotations, PreparedSpanStart, PreparedTracingCapacity, PreparedTracingDemand,
 };
@@ -769,6 +775,34 @@ impl TracingBackend {
             ),
         )?;
         Ok(Some(id))
+    }
+
+    /// Start and retain one ordinary native span in regional [`TracingStorage`] with explicit
+    /// admission and decoration hooks (used by [`effect_otel`] handle adapters).
+    ///
+    /// # Errors
+    /// Returns a typed [`Defect`] preserving any underlying [`MemoryError`] if span capacity
+    /// is exhausted, admission fails, or decoration returns a defect.
+    pub fn start_retained_span(
+        &self,
+        info: &SpanStart,
+        admit: impl Fn() -> Result<Option<SpanAdmission>, Defect>,
+        decorate: impl Fn(&tracing::Span, &SpanStart) -> Result<(), Defect>,
+    ) -> Result<Option<SpanId>, Defect> {
+        self.start(info, &admit, &decorate)
+    }
+
+    /// Finish and retire a tracked native span while invoking a native finish decorator under
+    /// this backend's selected dispatch.
+    ///
+    /// # Errors
+    /// Returns a typed [`Defect`] preserving any underlying [`MemoryError`] or decorator failure.
+    pub fn finish_retained_span(
+        &self,
+        info: &SpanFinish,
+        decorate: impl Fn(&tracing::Span, &SpanFinish) -> Result<(), Defect>,
+    ) -> Result<(), Defect> {
+        self.finish(info, &decorate)
     }
 
     /// Finish and retire a tracked native span without invoking a native finish hook.

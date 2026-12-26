@@ -17,7 +17,7 @@
 
 (def-smoke-suite run-hello-smoke ()
   (assert-disabled-partitions
-   mer-hello:*hello-app* :sql :identity :cms :otel :tracing :web :rayon)
+   mer-hello:*hello-app* :sql :identity :cms :web :rayon)
   (with-test-app (app mer-hello:*hello-app*)
     (expect-http (test-get! app :home)
                  :status 200

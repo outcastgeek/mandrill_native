@@ -7,7 +7,7 @@ use crate::abi::{
 };
 use crate::ffi::{
     read_bytes, read_utf8, require_writable_out_buf, run_ffi_rt, write_out_bytes, write_out_scalar,
-    write_out_str, write_two_out_bytes,
+    OutBuf, write_out_str, write_two_out_bytes,
 };
 use crate::identity::{IdentityPolicyConfig, LiveAuthzRequest};
 
@@ -266,7 +266,6 @@ pub unsafe extern "C" fn mandrill_identity_check_permission(
 ///
 /// # Safety
 /// All pointers and slice lengths must be valid.
-#[allow(clippy::too_many_arguments)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mandrill_identity_mint_csrf(
     runtime: *mut MandrillRuntime,
@@ -297,7 +296,6 @@ pub unsafe extern "C" fn mandrill_identity_mint_csrf(
 ///
 /// # Safety
 /// All pointers and slice lengths must be valid.
-#[allow(clippy::too_many_arguments)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mandrill_identity_verify_csrf(
     runtime: *mut MandrillRuntime,
@@ -355,7 +353,6 @@ pub unsafe extern "C" fn mandrill_identity_session_flash_push(
 ///
 /// # Safety
 /// All pointers and slice lengths must be valid.
-#[allow(clippy::too_many_arguments)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mandrill_identity_session_flash_pop(
     runtime: *mut MandrillRuntime,
@@ -378,14 +375,18 @@ pub unsafe extern "C" fn mandrill_identity_session_flash_pop(
             let cookie = read_utf8(cookie_ptr, cookie_len).map_err(|st| (st, "invalid cookie"))?;
             let (msg, updated) = rt.identity.session_flash_pop(cookie)?;
             write_two_out_bytes(
-                msg.as_bytes(),
-                out_msg_ptr,
-                out_msg_cap,
-                out_msg_len,
-                updated.as_bytes(),
-                out_cookie_ptr,
-                out_cookie_cap,
-                out_cookie_len,
+                &OutBuf {
+                    src: msg.as_bytes(),
+                    ptr: out_msg_ptr,
+                    cap: out_msg_cap,
+                    len: out_msg_len,
+                },
+                &OutBuf {
+                    src: updated.as_bytes(),
+                    ptr: out_cookie_ptr,
+                    cap: out_cookie_cap,
+                    len: out_cookie_len,
+                },
             )
             .map_err(|st| (st, "flash pop output underbudget"))
         })
@@ -420,7 +421,6 @@ pub unsafe extern "C" fn mandrill_identity_session_flash_peek(
 ///
 /// # Safety
 /// All pointers and slice lengths must be valid.
-#[allow(clippy::too_many_arguments)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mandrill_identity_create_role(
     runtime: *mut MandrillRuntime,
@@ -443,14 +443,18 @@ pub unsafe extern "C" fn mandrill_identity_create_role(
             let role = read_utf8(role_ptr, role_len).map_err(|st| (st, "invalid role name"))?;
             let (rid, stamp) = rt.identity.create_role(role)?;
             write_two_out_bytes(
-                rid.as_bytes(),
-                out_role_id_ptr,
-                out_role_id_cap,
-                out_role_id_len,
-                stamp.as_bytes(),
-                out_stamp_ptr,
-                out_stamp_cap,
-                out_stamp_len,
+                &OutBuf {
+                    src: rid.as_bytes(),
+                    ptr: out_role_id_ptr,
+                    cap: out_role_id_cap,
+                    len: out_role_id_len,
+                },
+                &OutBuf {
+                    src: stamp.as_bytes(),
+                    ptr: out_stamp_ptr,
+                    cap: out_stamp_cap,
+                    len: out_stamp_len,
+                },
             )
             .map_err(|st| (st, "create_role output underbudget"))
         })
@@ -461,7 +465,6 @@ pub unsafe extern "C" fn mandrill_identity_create_role(
 ///
 /// # Safety
 /// All pointers and slice lengths must be valid.
-#[allow(clippy::too_many_arguments)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mandrill_identity_add_role_claim(
     runtime: *mut MandrillRuntime,
@@ -554,7 +557,6 @@ pub unsafe extern "C" fn mandrill_identity_login_async(
 ///
 /// # Safety
 /// All pointers and slice lengths must be valid.
-#[allow(clippy::too_many_arguments)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mandrill_identity_authenticate_async(
     runtime: *mut MandrillRuntime,
@@ -584,7 +586,6 @@ pub unsafe extern "C" fn mandrill_identity_authenticate_async(
 ///
 /// # Safety
 /// All pointers and slice lengths must be valid.
-#[allow(clippy::too_many_arguments)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mandrill_identity_authorize_live_async(
     runtime: *mut MandrillRuntime,
@@ -664,7 +665,6 @@ pub unsafe extern "C" fn mandrill_identity_auth_outcome_ctx(
 ///
 /// # Safety
 /// All output pointers and capacities must be valid.
-#[allow(clippy::too_many_arguments)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mandrill_identity_auth_outcome_details(
     runtime: *mut MandrillRuntime,
@@ -768,7 +768,6 @@ pub unsafe extern "C" fn mandrill_identity_list_users(
 ///
 /// # Safety
 /// All pointers and slice lengths must be valid.
-#[allow(clippy::too_many_arguments)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mandrill_identity_rename_role(
     runtime: *mut MandrillRuntime,
@@ -824,7 +823,6 @@ pub unsafe extern "C" fn mandrill_identity_delete_role(
 ///
 /// # Safety
 /// All pointers and slice lengths must be valid.
-#[allow(clippy::too_many_arguments)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mandrill_identity_remove_role_claim(
     runtime: *mut MandrillRuntime,

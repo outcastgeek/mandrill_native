@@ -6,19 +6,20 @@
 //! `plan_down` -> `down` -> `up`), and verifies queries with real
 //! `sqlx::Executor::describe` against Turso.
 
+use effect::memory::MetadataLock;
 use effect_sql::{
     MaintenanceGuard, MaintenanceProvider, MigrationCatalog, MigrationStep, NativeFuture, Rollback,
     SQLX_JOURNAL, SqlError, SqlKernel,
 };
-use sqlx::migrate::{Migration, MigrationType};
-use sqlx::{AssertSqlSafe, Either, Executor, SqlSafeStr};
+use effect_sql::sqlx::migrate::{Migration, MigrationType};
+use effect_sql::sqlx::{AssertSqlSafe, Either, Executor, SqlSafeStr};
 use sqlx_turso::{TursoConnectOptions, TursoPool, TursoPoolOptions};
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::error::Error as _;
 use std::future::Future;
-use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::sync::{Arc, OnceLock};
 
 /// Flag bit 0: prove every trailing reversible migration round-trips (`plan_down` -> `down` -> `up`).
 pub const TURSO_FLAG_VERIFY_REVERSIBILITY: u32 = 1 << 0;
@@ -193,11 +194,11 @@ where
 
 /// Host-process cache of migrated `:memory:` `TursoPool` instances keyed by
 /// `[verify_reversibility_u8] || exact_migration_section_bytes`.
-type PoolCache = Mutex<HashMap<Vec<u8>, Arc<TursoPool>>>;
+type PoolCache = MetadataLock<HashMap<Vec<u8>, Arc<TursoPool>>>;
 
 fn pool_cache() -> &'static PoolCache {
     static CACHE: OnceLock<PoolCache> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+    CACHE.get_or_init(|| MetadataLock::new(HashMap::new()))
 }
 
 fn build_cache_key(verify_reversibility: bool, migration_section_bytes: &[u8]) -> Vec<u8> {
@@ -213,24 +214,22 @@ fn lookup_cached_pool(
 ) -> Option<Arc<TursoPool>> {
     let rev_key = build_cache_key(true, migration_section_bytes);
     let plain_key = (!verify_reversibility).then(|| build_cache_key(false, migration_section_bytes));
-    let guard = pool_cache().lock().unwrap_or_else(PoisonError::into_inner);
-    guard
-        .get(&rev_key)
-        .or_else(|| plain_key.as_deref().and_then(|key| guard.get(key)))
-        .map(Arc::clone)
+    pool_cache().with(|guard| {
+        guard
+            .get(&rev_key)
+            .or_else(|| plain_key.as_deref().and_then(|key| guard.get(key)))
+            .map(Arc::clone)
+    })
 }
 
 fn store_cached_pool(key: Vec<u8>, pool: Arc<TursoPool>) -> Arc<TursoPool> {
-    let existing = {
-        let mut guard = pool_cache().lock().unwrap_or_else(PoisonError::into_inner);
-        match guard.entry(key) {
-            Entry::Occupied(entry) => Some(Arc::clone(entry.get())),
-            Entry::Vacant(entry) => {
-                entry.insert(Arc::clone(&pool));
-                None
-            }
+    let existing = pool_cache().with(|guard| match guard.entry(key) {
+        Entry::Occupied(entry) => Some(Arc::clone(entry.get())),
+        Entry::Vacant(entry) => {
+            entry.insert(Arc::clone(&pool));
+            None
         }
-    };
+    });
     existing.unwrap_or(pool)
 }
 

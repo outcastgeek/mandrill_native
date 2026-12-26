@@ -33,7 +33,8 @@ use effect_sql::{
 };
 use std::alloc::Layout;
 use std::borrow::Cow;
-use std::sync::{Arc, Mutex};
+use effect::memory::MetadataLock;
+use std::sync::Arc;
 
 /// Explicit single-node local exclusive maintenance guard for `no_tx = true` migration steps.
 ///
@@ -523,7 +524,7 @@ fn build_recover_assess(
 /// Interactive channel-driven recovery assessment state shared with `SqlMigrator::recover_effect`.
 type InteractiveRecoverState = (
     Arc<SqlBridgeInner>,
-    Mutex<Option<tokio::sync::oneshot::Sender<Result<(SqlDirtyMigrationInfo, tokio::sync::mpsc::Sender<RecoveryCommand>), SqlError>>>>,
+    MetadataLock<Option<tokio::sync::oneshot::Sender<Result<(SqlDirtyMigrationInfo, tokio::sync::mpsc::Sender<RecoveryCommand>), SqlError>>>>,
 );
 
 /// Execute one recovery command against the live locked `SqlTransaction` inside `recover_effect`.
@@ -628,10 +629,7 @@ fn build_interactive_recover_assess(
             };
         };
         let client = Arc::clone(client);
-        let ready_tx = match ready_lock.lock() {
-            Ok(mut guard) => guard.take(),
-            Err(poisoned) => poisoned.into_inner().take(),
-        };
+        let ready_tx = ready_lock.with(Option::take);
         effect_try_future! {
             once;
             body: move |_cancel| async move {
@@ -675,7 +673,7 @@ pub async fn begin_recovery_session(
             Ok(storage) => {
                 let assess = build_interactive_recover_assess(Some((
                     Arc::clone(&bg_client),
-                    Mutex::new(Some(ready_tx)),
+                    MetadataLock::new(Some(ready_tx)),
                 )));
                 let prog = migrator.recover_effect(&storage, assess);
                 bg_client.run_sql_effect(prog).await

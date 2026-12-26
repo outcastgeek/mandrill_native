@@ -45,6 +45,7 @@ pub fn submit_timer(rt: &MandrillRuntimeInner, op_id: u64, delay_ms: u64) -> Bri
                 (MandrillStatus::InvalidArg, "timer deadline overflow")
             }
         })?;
+    let (trace_id_hi, trace_id_lo, _) = rt.env.current_trace_ids();
     let sleep_slot = Arc::new(effect::memory::MetadataLock::new(Some(sleep)));
     let program = effect_future! {
         exit_with_context;
@@ -77,6 +78,8 @@ pub fn submit_timer(rt: &MandrillRuntimeInner, op_id: u64, delay_ms: u64) -> Bri
                     kind: MandrillEventKind::TimerFired as u32,
                     status: status.as_i32(),
                     op_id,
+                    trace_id_hi,
+                    trace_id_lo,
                     ..MandrillEvent::empty()
                 };
                 let _ = env.event_ring.push_async(event).await;
@@ -130,6 +133,7 @@ pub fn submit_blocking_file_read(
             "file path and max_bytes must be non-empty",
         ));
     }
+    let (trace_id_hi, trace_id_lo, _) = rt.env.current_trace_ids();
     let path_owned = path.to_owned();
     let read_eff = effect_try_blocking! {
         body: move |_cancel| read_bounded_file(&path_owned, max_bytes),
@@ -137,7 +141,7 @@ pub fn submit_blocking_file_read(
     };
     rt.spawn_tracked_driver(op_id, "tokio", "blocking_file_read", 0, move |env| async move {
         let outcome = env.run_framed(read_eff).await;
-        let event = match outcome {
+        let mut event = match outcome {
             Ok(Exit::Success(bytes)) => match env.payloads.pin(&bytes) {
                 Ok((resource_id, payload_ptr, payload_len)) => MandrillEvent {
                     kind: MandrillEventKind::BlockingOpComplete as u32,
@@ -180,6 +184,8 @@ pub fn submit_blocking_file_read(
                 ..MandrillEvent::empty()
             },
         };
+        event.trace_id_hi = trace_id_hi;
+        event.trace_id_lo = trace_id_lo;
         let pinned_id = if event.status == MandrillStatus::Ok.as_i32() {
             event.resource_id
         } else {

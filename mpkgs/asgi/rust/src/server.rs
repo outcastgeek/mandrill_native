@@ -55,7 +55,8 @@ use mojo_effect_bridge::allocator::StackIpBuf;
 use std::alloc::Layout;
 use std::net::SocketAddr;
 use std::num::NonZeroUsize;
-use std::sync::{Arc, Mutex, OnceLock};
+use effect::memory::MetadataLock;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use tokio::sync::oneshot;
 
@@ -1195,14 +1196,11 @@ async fn drive_forked_asgi_driver_witness(
 /// Named `async fn` running the post-response settlement `Effect` for a forked streaming driver
 /// (measured directly by `stored_future_layouts`).
 async fn run_finish_work(
-    guard_slot: Arc<Mutex<Option<FinishDriverGuard>>>,
+    guard_slot: Arc<MetadataLock<Option<FinishDriverGuard>>>,
     env: Arc<AsgiBridgeEnv>,
     ctx: NativeContext,
 ) -> Exit<(), AsgiBridgeError> {
-    let maybe_guard = guard_slot
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .take();
+    let maybe_guard = guard_slot.with(Option::take);
     if let Some(guard) = maybe_guard {
         let (close_eff, _cancel) = core::mem::DropGuard::dismiss(guard);
         let _ = effect! {
@@ -1326,7 +1324,7 @@ async fn fork_streaming_driver(
         value: (close_eff, join_cancel),
         cleanup: cancel_unstarted_driver as fn(FinishDriverPayload),
     };
-    let guard_slot = Arc::new(Mutex::new(Some(driver_guard)));
+    let guard_slot = Arc::new(MetadataLock::new(Some(driver_guard)));
     let finish_work: Effect<(), AsgiBridgeError, AsgiBridgeEnv> = effect_future! {
         exit_with_context;
         body: move |env: Arc<AsgiBridgeEnv>, ctx| run_finish_work(Arc::clone(&guard_slot), env, ctx),
@@ -1555,31 +1553,30 @@ fn make_bridge_error_response(status: StatusCode) -> http::Response<Body> {
 
 /// Record a 500 diagnostic message into the bounded diagnostic sink.
 fn record_internal_error_diag(
-    diag_sink: &Arc<Mutex<Option<String>>>,
+    diag_sink: &Arc<MetadataLock<Option<String>>>,
     diag_bytes_limit: usize,
     err: &AsgiBridgeError,
 ) {
     if diag_bytes_limit == 0 {
         return;
     }
-    let mut slot = diag_sink
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let msg = format!("on_error({err:?})");
-    if let Some(prev) = slot.as_mut() {
-        if prev.len() < diag_bytes_limit {
-            prev.push_str(" | ");
-            prev.push_str(&msg);
+    diag_sink.with(|slot| {
+        let msg = format!("on_error({err:?})");
+        if let Some(prev) = slot.as_mut() {
+            if prev.len() < diag_bytes_limit {
+                prev.push_str(" | ");
+                prev.push_str(&msg);
+            }
+        } else {
+            *slot = Some(msg);
         }
-    } else {
-        *slot = Some(msg);
-    }
+    });
 }
 
 /// Build `effect_server::ServerPolicy` using consumer-configured body/drain limits and diagnostic cap.
 fn build_server_policy(
     capacities: &AsgiHostCapacities,
-    diag_sink: &Arc<Mutex<Option<String>>>,
+    diag_sink: &Arc<MetadataLock<Option<String>>>,
     diag_bytes_limit: usize,
 ) -> Result<effect_server::ServerPolicy<AsgiBridgeError, AsgiBridgeEnv>, AsgiStatus> {
     let frames = NonZeroUsize::new(
@@ -1679,7 +1676,7 @@ fn build_request_binding() -> effect_server::RequestBinding<AsgiBridgeError, Asg
                 })();
                 return effect_from_result! { once; result: res, };
             }
-            let req_slot = Mutex::new(Some(req));
+            let req_slot = MetadataLock::new(Some(req));
             let root_cache = Arc::clone(&binding_root);
             service! {
                 select: move |env: &AsgiBridgeEnv| {
@@ -1700,10 +1697,7 @@ fn build_request_binding() -> effect_server::RequestBinding<AsgiBridgeError, Asg
                             tracer: Arc::clone(&env.tracer),
                         });
                     }
-                    let request = req_slot
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .take();
+                    let request = req_slot.with(Option::take);
                     request.map_or_else(
                         || Err(AsgiBridgeError::Bridge("request binding already consumed")),
                         |request| {
@@ -1993,7 +1987,7 @@ fn build_inert_server(
     extensions: &AsgiExtensionList,
     bound_addr: Arc<OnceLock<SocketAddr>>,
     ws_counter: WsConnectionCounter,
-    diag_sink: &Arc<Mutex<Option<String>>>,
+    diag_sink: &Arc<MetadataLock<Option<String>>>,
 ) -> Result<effect_server::Server<AsgiBridgeError, AsgiBridgeEnv>, AsgiStatus> {
     let protocols = match capacities.protocols {
         ASGI_PROTO_HTTP1 => HttpProtocols::Http1,
@@ -2076,7 +2070,7 @@ pub fn build_prepared_server(
     extensions: &AsgiExtensionList,
     bound_addr: Arc<OnceLock<SocketAddr>>,
     ws_counter: WsConnectionCounter,
-    diag_sink: &Arc<Mutex<Option<String>>>,
+    diag_sink: &Arc<MetadataLock<Option<String>>>,
 ) -> Result<PreparedServer<AsgiBridgeError, AsgiBridgeEnv>, AsgiStatus> {
     validate_host_capacities(&capacities).map_err(map_config_or_memory)?;
     let srv = build_inert_server(

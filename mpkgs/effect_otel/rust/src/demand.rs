@@ -61,8 +61,8 @@ use mojo_effect_bridge::allocator::{
     plan_layout_in_mojo, regional_node_layout, regional_owner_in, word_allocation_overhead,
 };
 use opentelemetry::propagation::TextMapCompositePropagator;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, RwLock};
 
 /// Disjoint partition hosting prepared tracing + `OTel` signal records & active span slots.
 pub const REGION_SIGNALS: RegionId = RegionId::named("otel.signals");
@@ -648,7 +648,7 @@ fn metrics_partition_floor(
     let defs_index_layout = Layout::array::<(MetricNameKey, MetricDefinition)>(descriptors)
         .map_err(|_| MemoryError::InvalidLayout)?;
     let defs_owner_layout = RegionalOwner::<
-        RwLock<FixedIndex<'static, MetricNameKey, MetricDefinition>>,
+        MetadataLock<FixedIndex<'static, MetricNameKey, MetricDefinition>>,
         RegionAllocator<'static>,
     >::layout();
     let defs_bytes =

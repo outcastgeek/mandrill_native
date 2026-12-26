@@ -74,12 +74,14 @@
    #:mer-app-spec-i18n-locales
    #:mer-app-spec-probes
    #:mer-app-spec-metrics
+   #:mer-app-spec-telemetry-config
    #:mer-app-spec-traverser
    #:mer-app-spec-root-context
    #:mer-app-spec-exception-views
    #:mer-app-spec-request-methods
    #:mer-app-spec-websockets
    #:mer-app-spec-introspector
+   #:bootstrap-app-telemetry-runtime!
    #:bootstrap-app-web-runtime!
    #:bootstrap-app-cms-runtime!
    #:derive-app-default-locale

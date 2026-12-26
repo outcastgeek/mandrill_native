@@ -961,6 +961,213 @@ impl OtelBackend {
             Err(panic) => self.record_failure(Defect::from_panic(panic)),
         }
     }
+
+    /// Start one handle-addressed OpenTelemetry span tracked in regional `TracingStorage`
+    /// with retained `SpanAdmission`, returning its local [`SpanId`] and distributed [`OtelContext`].
+    ///
+    /// # Errors
+    /// Returns provider closure, regional slot refusal, invalid parent attachment, or native defects.
+    pub fn start_span(
+        &self,
+        name: &str,
+        kind: &opentelemetry::trace::SpanKind,
+        parent: Option<&OtelContext>,
+        level: tracing::Level,
+    ) -> Result<(SpanId, OtelContext), NativeError> {
+        let scoped_tracing = self
+            .tracing
+            .try_clone()
+            .map_err(NativeError::Memory)?
+            .with_span_level(level);
+        let info = SpanStart {
+            name: Arc::from(name),
+            parent: None,
+            annotations: effect::SharedAnnotations::default(),
+            time: std::time::Duration::ZERO,
+        };
+        let captured = std::cell::RefCell::new(None);
+        let span_id = scoped_tracing
+            .start_retained_span(
+                &info,
+                || {
+                    self.providers
+                        .admit()
+                        .map(Some)
+                        .map_err(NativeError::into_defect)
+                },
+                |span, start_info| {
+                    self.attach_span_fields(span, &start_info.name, kind, parent, None)?;
+                    *captured.borrow_mut() = Some(OtelContext::from_native(&span.context()));
+                    Ok(())
+                },
+            )
+            .map_err(defect_to_native_error)?
+            .ok_or(NativeError::NoActiveSpan)?;
+        let ctx = captured.into_inner().ok_or(NativeError::NoActiveSpan)?;
+        if !ctx.span_context().is_valid() {
+            let _ = self.end_span(span_id, SpanOutcome::Failed);
+            return Err(NativeError::NoActiveSpan);
+        }
+        Ok((span_id, ctx))
+    }
+
+    /// Attach one redacted typed attribute to a live span tracked by this backend.
+    ///
+    /// # Errors
+    /// Returns provider closure, missing span, redaction failure, or memory refusal.
+    pub fn set_span_attribute(&self, id: &SpanId, value: &KeyValue) -> Result<(), NativeError> {
+        let trace = TraceContext {
+            span: Some(id.clone()),
+            annotations: effect::SharedAnnotations::default(),
+        };
+        emit_attribute(self, &trace, value)
+    }
+
+    /// Record one named event with redacted attributes on a live span tracked by this backend.
+    ///
+    /// # Errors
+    /// Returns provider closure, missing span, redaction failure, or memory refusal.
+    pub fn add_span_event(
+        &self,
+        id: &SpanId,
+        name: &str,
+        attributes: &[KeyValue],
+    ) -> Result<(), NativeError> {
+        let trace = TraceContext {
+            span: Some(id.clone()),
+            annotations: effect::SharedAnnotations::default(),
+        };
+        emit_event(self, &trace, name, attributes)
+    }
+
+    /// Set an explicit redacted OpenTelemetry status on a live span tracked by this backend.
+    ///
+    /// # Errors
+    /// Returns provider closure, missing span, redaction failure, or memory refusal.
+    pub fn set_span_status(
+        &self,
+        id: &SpanId,
+        status: &opentelemetry::trace::Status,
+    ) -> Result<(), NativeError> {
+        let trace = TraceContext {
+            span: Some(id.clone()),
+            annotations: effect::SharedAnnotations::default(),
+        };
+        emit_status(self, &trace, status)
+    }
+
+    /// Attach a distributed [`opentelemetry::trace::Link`] to a live span tracked by this backend.
+    ///
+    /// # Errors
+    /// Returns provider closure, missing span, redaction failure, or memory refusal.
+    pub fn add_span_link(
+        &self,
+        id: &SpanId,
+        link: &opentelemetry::trace::Link,
+    ) -> Result<(), NativeError> {
+        let trace = TraceContext {
+            span: Some(id.clone()),
+            annotations: effect::SharedAnnotations::default(),
+        };
+        emit_link(self, &trace, link)
+    }
+
+    /// Finish and retire a live handle-addressed span tracked by this backend, exporting its
+    /// completed `SpanData` while its retained `SpanAdmission` permit remains live.
+    ///
+    /// # Errors
+    /// Returns any underlying memory or native finish error.
+    pub fn end_span(&self, id: SpanId, outcome: SpanOutcome) -> Result<(), NativeError> {
+        let info = SpanFinish {
+            id,
+            outcome,
+            cleanup_failed: false,
+            time: std::time::Duration::ZERO,
+        };
+        self.tracing
+            .finish_retained_span(&info, finish_otel_span)
+            .map_err(defect_to_native_error)
+    }
+
+    /// Emit one redacted, optionally trace-correlated structured log record through this
+    /// backend's `"effect::log"` dispatch with explicit `effect.target` and `effect.trace_id`.
+    ///
+    /// # Errors
+    /// Returns provider closure or message redaction failure.
+    pub fn emit_correlated_log(
+        &self,
+        level: tracing::Level,
+        target: &str,
+        message: &str,
+        context: Option<&OtelContext>,
+    ) -> Result<(), NativeError> {
+        let _permit = self.providers.admit()?;
+        let redacted = (self.redaction.message)(message).map_err(NativeError::Native)?;
+        let trace_hex = context
+            .and_then(OtelContext::trace_ids)
+            .map_or_else(String::new, |(hi, lo, _, _)| format!("{hi:016x}{lo:016x}"));
+        let _ctx_guard = context.map(|ctx| ctx.native().clone().attach());
+        tracing::dispatcher::with_default(self.tracing.dispatch(), || match level {
+            tracing::Level::TRACE => {
+                event!(target: "effect::log", tracing::Level::TRACE, effect.target = target, effect.trace_id = trace_hex.as_str(), message = %redacted);
+            }
+            tracing::Level::DEBUG => {
+                event!(target: "effect::log", tracing::Level::DEBUG, effect.target = target, effect.trace_id = trace_hex.as_str(), message = %redacted);
+            }
+            tracing::Level::INFO => {
+                event!(target: "effect::log", tracing::Level::INFO, effect.target = target, effect.trace_id = trace_hex.as_str(), message = %redacted);
+            }
+            tracing::Level::WARN => {
+                event!(target: "effect::log", tracing::Level::WARN, effect.target = target, effect.trace_id = trace_hex.as_str(), message = %redacted);
+            }
+            tracing::Level::ERROR => {
+                event!(target: "effect::log", tracing::Level::ERROR, effect.target = target, effect.trace_id = trace_hex.as_str(), message = %redacted);
+            }
+        });
+        Ok(())
+    }
+}
+
+/// Map a [`Defect`] preserving any embedded [`MemoryError`] back to [`NativeError`].
+fn defect_to_native_error(defect: Defect) -> NativeError {
+    defect
+        .memory_error()
+        .map_or(NativeError::Native(defect), NativeError::Memory)
+}
+
+/// Composable `tracing_subscriber::Layer` forwarding target filtering and structured log-ring
+/// capture to a shared [`effect_tracing::FilterLogSink`].
+pub struct FilterSinkLayer {
+    sink: Arc<effect_tracing::FilterLogSink>,
+}
+
+impl FilterSinkLayer {
+    /// Wrap a shared [`effect_tracing::FilterLogSink`] as a `tracing_subscriber::Layer`.
+    #[must_use]
+    pub const fn new(sink: Arc<effect_tracing::FilterLogSink>) -> Self {
+        Self { sink }
+    }
+}
+
+impl tracing_subscriber::Layer<tracing_subscriber::Registry> for FilterSinkLayer {
+    fn enabled(
+        &self,
+        metadata: &tracing::Metadata<'_>,
+        _ctx: tracing_subscriber::layer::Context<'_, tracing_subscriber::Registry>,
+    ) -> bool {
+        if metadata.is_span() || metadata.target() == "effect::log" {
+            return true;
+        }
+        self.sink.allows(metadata.target(), *metadata.level())
+    }
+
+    fn on_event(
+        &self,
+        event: &tracing::Event<'_>,
+        _ctx: tracing_subscriber::layer::Context<'_, tracing_subscriber::Registry>,
+    ) {
+        self.sink.record_event(event);
+    }
 }
 
 /// Exact `Layout` of a pair `(A, B)` matching `Logger::new_with_storage`.

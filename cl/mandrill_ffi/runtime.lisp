@@ -94,7 +94,8 @@
        nil))))
 
 (defun call-with-resizable-out (initial-capacity decoder fn)
-  "Invoke `(FN out-ptr out-cap out-len-ptr)`; retry once with exact `*out_len` on underbudget."
+  "Invoke `(FN out-ptr out-cap out-len-ptr)`; retry once with exact `*out_len` on underbudget.
+Validates the two-phase retry contract with ACL2 Domain 9 `mandrill-formal-kernels:write-out-bytes-step`."
   (declare (type function decoder fn))
   (cffi:with-foreign-object (out-len-ptr 'mandrill-usize)
     (let ((cap (or initial-capacity 0))
@@ -112,11 +113,25 @@
              (return (values status value)))
             ((and (plusp retries-left)
                   (= status +mandrill-status-memory-underbudget+)
-                  (> needed cap))
+                  (eq (first (mandrill-formal-kernels:write-out-bytes-step
+                              needed (plusp cap) cap t))
+                      :memory-underbudget))
              (decf retries-left)
              (setf cap needed))
             (t
              (return (values status nil)))))))))
+
+(defun call-with-prechecked-mutating-out (capacity decoder fn)
+  "Invoke a side-effecting mutating FFI endpoint guarded by ACL2 Domain 9
+`mandrill-formal-kernels:prechecked-mutating-ffi-call`: rejects `capacity = 0`
+BEFORE invoking Rust so zero partial/duplicate mutations can ever occur."
+  (declare (type function decoder fn))
+  (let* ((cap (if (and (integerp capacity) (>= capacity 0)) capacity 0))
+         (check (mandrill-formal-kernels:prechecked-mutating-ffi-call
+                 1 (plusp cap) cap t)))
+    (if (eq (first check) :invalid-arg)
+        (values +mandrill-status-invalid-arg+ nil)
+        (call-with-resizable-out cap decoder fn))))
 
 (defun call-with-resizable-out-bytes (initial-capacity fn)
   (call-with-resizable-out initial-capacity #'read-foreign-octets fn))

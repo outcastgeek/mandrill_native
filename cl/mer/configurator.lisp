@@ -94,7 +94,7 @@
                         tweens-ordered derivers-ordered routes views renderers subscribers
                         static-views cms-extensions settings
                         web-config vite-manifest i18n-catalog i18n-locales probes metrics
-                        traverser root-context
+                        telemetry-config traverser root-context
                         exception-views request-methods websockets introspector)))
     (name nil :type symbol)
     (budget-plist nil)
@@ -121,6 +121,7 @@
     (i18n-locales nil :type list)
     (probes nil :type list)
     (metrics nil :type list)
+    (telemetry-config nil :type list)
     (traverser nil)
     (root-context nil)
     (exception-views nil :type list)
@@ -276,6 +277,43 @@
         ((and (listp budget-raw) (keywordp (first budget-raw))) (check-plist budget-raw))
         (t nil))))
 
+  (defun %budget-enables-telemetry-p (budget-raw budget-eval)
+    "Return T iff the app's budget allocates non-zero `:otel-bytes` or `:tracing-bytes`."
+    (labels ((section-enabled-p (sec)
+               (cond
+                 ((null sec) nil)
+                 ((integerp sec) (> sec 0))
+                 ((and (listp sec) (member :enabled sec)) (effect-internal:opt-true-p (getf sec :enabled)))
+                 ((and (listp sec) (member :bytes sec))   (let ((b (getf sec :bytes))) (and (integerp b) (> b 0))))
+                 ((and (listp sec) (member :pct sec))     (let ((p (getf sec :pct))) (and (integerp p) (> p 0))))
+                 (t t)))
+             (check-plist (pl)
+               (when (and (listp pl) (evenp (length pl)))
+                 (let ((ob (getf pl :otel-bytes :%missing%))
+                       (tb (getf pl :tracing-bytes :%missing%))
+                       (op (getf pl :otel-pct :%missing%))
+                       (tp (getf pl :tracing-pct :%missing%))
+                       (os (getf pl :otel :%missing%))
+                       (ts (getf pl :tracing :%missing%)))
+                   (or (and (not (eq ob :%missing%)) (integerp ob) (> ob 0))
+                       (and (not (eq tb :%missing%)) (integerp tb) (> tb 0))
+                       (and (not (eq op :%missing%)) (integerp op) (> op 0))
+                       (and (not (eq tp :%missing%)) (integerp tp) (> tp 0))
+                       (and (not (eq os :%missing%)) (section-enabled-p os))
+                       (and (not (eq ts :%missing%)) (section-enabled-p ts)))))))
+      (cond
+        ((effect-budget:budget-config-p budget-eval)
+         (or (> (effect-otel-internal:budget-config-otel-bytes budget-eval) 0)
+             (> (effect-otel-internal:budget-config-tracing-bytes budget-eval) 0)))
+        ((and (listp budget-eval) (check-plist budget-eval)) t)
+        ((and (consp budget-raw) (eq (first budget-raw) 'quote) (listp (second budget-raw)))
+         (check-plist (second budget-raw)))
+        ((and (consp budget-raw) (symbolp (first budget-raw))
+              (string-equal (symbol-name (first budget-raw)) "VERIFIED-BUDGET"))
+         (check-plist (rest budget-raw)))
+        ((and (listp budget-raw) (keywordp (first budget-raw))) (check-plist budget-raw))
+        (t nil))))
+
   (defun %permission-is-anonymous-p (perm)
     (let ((v (%unwrap-quote perm)))
       (or (null v)
@@ -314,6 +352,7 @@
     (web-config nil :type list) (vite-manifest nil) (i18n-catalog nil)
     (i18n-route-param nil) (i18n-locales nil :type list)
     (probes nil :type list) (metrics nil :type list)
+    (telemetry-config nil :type list)
     (traverser nil) (root-context nil)
     (exception-views nil :type list) (request-methods nil :type list) (websockets nil :type list)
     (directives-used nil :type list))
@@ -407,6 +446,118 @@
       (unless has-ro (%config-error ":db requires explicit :read-only-safe (True/False)"))
       (append (list :tx tx :retries retries :read-only-safe read-only-safe)
               (when max-conns (list :max-connections max-conns)))))
+
+  (defun %normalize-telemetry-log-format (val context)
+    (let ((kw (cond
+                ((keywordp val) val)
+                ((stringp val) (intern (string-upcase val) "KEYWORD"))
+                (t val))))
+      (unless (member kw '(:text :json) :test #'eq)
+        (%config-error "~A: :log-format must be :text or :json, got ~S" context val))
+      kw))
+
+  (defun %normalize-telemetry-exporter (val context)
+    (let ((kw (cond
+                ((keywordp val) val)
+                ((stringp val) (intern (string-upcase val) "KEYWORD"))
+                (t val))))
+      (unless (member kw '(:ring-only :console :json :otlp) :test #'eq)
+        (%config-error "~A: :exporter must be :ring-only, :console, :json, or :otlp, got ~S" context val))
+      kw))
+
+  (defun %normalize-telemetry-log-routing (val context)
+    (let ((kw (cond
+                ((keywordp val) val)
+                ((stringp val) (intern (string-upcase val) "KEYWORD"))
+                (t val))))
+      (unless (member kw '(:native-events-as-logs :effect-logs-only) :test #'eq)
+        (%config-error "~A: :log-routing must be :native-events-as-logs or :effect-logs-only, got ~S" context val))
+      kw))
+
+  (defun %parse-telemetry-config-clause (opts app-name)
+    "Parse and eagerly validate `(:telemetry ...)` via ACL2 Domain 14 `validate-telemetry-config`."
+    (unless (evenp (length opts))
+      (%config-error ":telemetry expects a keyword plist, got ~S" opts))
+    (let ((service-name (string-downcase (string-trim '(#\*) (symbol-name app-name))))
+          (log-filter "")
+          (trace-event-ring nil)
+          (console-output nil)
+          (log-format :text)
+          (exporter :ring-only)
+          (otlp-endpoint "")
+          (log-routing :native-events-as-logs)
+          (shutdown-budget-ms effect-otel-internal:+default-otel-shutdown-budget-ms+)
+          (batch-queue effect-otel-internal:+default-otel-batch-queue+)
+          (batch-size effect-otel-internal:+default-otel-batch-size+))
+      (loop for (k v) on opts by #'cddr do
+        (case k
+          (:service-name
+           (let ((s (%eval-comptime-data-expr v)))
+             (unless (and (stringp s) (plusp (length s)))
+               (%config-error ":telemetry :service-name must be a non-empty string, got ~S" v))
+             (setf service-name s)))
+          (:log-filter
+           (let ((s (%eval-comptime-data-expr v)))
+             (unless (stringp s)
+               (%config-error ":telemetry :log-filter must be a string, got ~S" v))
+             (setf log-filter s)))
+          (:trace-event-ring
+           (setf trace-event-ring (effect-internal:opt-true-p v)))
+          (:console-output
+           (setf console-output (effect-internal:opt-true-p v)))
+          (:log-format
+           (setf log-format (%normalize-telemetry-log-format v ":telemetry")))
+          (:exporter
+           (setf exporter (%normalize-telemetry-exporter v ":telemetry")))
+          (:otlp-endpoint
+           (let* ((s (%eval-comptime-data-expr v))
+                  (trimmed (and (stringp s) (string-trim '(#\Space #\Tab #\Return #\Newline) s))))
+             (unless (stringp s)
+               (%config-error ":telemetry :otlp-endpoint must be a string, got ~S" v))
+             (when (and (plusp (length trimmed))
+                        (not (or (and (>= (length trimmed) 7) (string= trimmed "http://" :end1 7))
+                                 (and (>= (length trimmed) 8) (string= trimmed "https://" :end1 8)))))
+               (%config-error ":telemetry :otlp-endpoint must start with http:// or https://, got ~S" s))
+             (setf otlp-endpoint trimmed)))
+          (:log-routing
+           (setf log-routing (%normalize-telemetry-log-routing v ":telemetry")))
+          (:shutdown-budget-ms
+           (let ((n (%eval-comptime-data-expr v)))
+             (unless (and (integerp n) (> n 0))
+               (%config-error ":telemetry :shutdown-budget-ms must be an integer > 0, got ~S" v))
+             (setf shutdown-budget-ms n)))
+          (:batch-queue
+           (let ((n (%eval-comptime-data-expr v)))
+             (unless (and (integerp n) (>= n 1))
+               (%config-error ":telemetry :batch-queue must be an integer >= 1, got ~S" v))
+             (setf batch-queue n)))
+          (:batch-size
+           (let ((n (%eval-comptime-data-expr v)))
+             (unless (and (integerp n) (>= n 1))
+               (%config-error ":telemetry :batch-size must be an integer >= 1, got ~S" v))
+             (setf batch-size n)))
+          (otherwise
+           (%config-error "Unknown :telemetry option ~S (allowed: :service-name :log-filter :trace-event-ring :console-output :log-format :exporter :otlp-endpoint :log-routing :shutdown-budget-ms :batch-queue :batch-size)" k))))
+      (let ((check (mandrill-formal-kernels:validate-telemetry-config
+                    service-name log-filter log-routing exporter
+                    shutdown-budget-ms batch-queue batch-size
+                    effect-otel-internal:+default-otel-record-bytes+
+                    effect-otel-internal:+default-otel-max-concurrent-exports+
+                    effect-otel-internal:+default-otel-metric-interval-ms+
+                    effect-otel-internal:+default-otel-metric-series+)))
+        (unless (eq (first check) :ok)
+          (%config-error ":telemetry config rejected by ACL2 validator (~S)" (second check))))
+      (list :service-name service-name
+            :log-filter log-filter
+            :trace-event-ring trace-event-ring
+            :console-output console-output
+            :log-format log-format
+            :exporter exporter
+            :otlp-endpoint otlp-endpoint
+            :log-routing log-routing
+            :shutdown-budget-ms shutdown-budget-ms
+            :batch-queue batch-queue
+            :batch-size batch-size)))
 
   (defun %head-name-eq (form expected)
     (and (consp form) (symbolp (first form)) (string-equal (symbol-name (first form)) expected)))
@@ -1191,6 +1342,9 @@
            (unless (member k '(:path) :test #'eq)
              (%config-error "Unknown :metrics option ~S (allowed: :path)" k)))
          (setf (%cfg-state-metrics state) (list :path (or (getf opts :path) "/metrics")))))
+      (:telemetry
+       (setf (%cfg-state-telemetry-config state)
+             (%parse-telemetry-config-clause (rest clause) (%cfg-state-app-name state))))
       (:traverser
        (unless (= (length clause) 2)
          (%config-error ":traverser expects (:traverser fn-sym), got ~S" clause))
@@ -1506,6 +1660,15 @@
             (%config-error
              "Missing :cms budget: app ~S includes effect-cms:mer-extension without an enabled :cms budget (:cms-bytes > 0 or :cms (:enabled t))"
              app-name)))
+        (let ((tcfg (%cfg-state-telemetry-config state)))
+          (when (and tcfg
+                     (or (not (eq (getf tcfg :exporter :ring-only) :ring-only))
+                         (getf tcfg :console-output)
+                         (plusp (length (or (getf tcfg :otlp-endpoint) "")))))
+            (unless (%budget-enables-telemetry-p (%cfg-state-budget-raw state) (%cfg-state-budget-eval state))
+              (%config-error
+               "Missing :otel / :tracing budget: app ~S enables :telemetry exporter ~S without :otel-bytes > 0 or :tracing-bytes > 0"
+               app-name (getf tcfg :exporter)))))
         (dolist (v views)
           (let ((rname (getf v :route-name))
                 (renderer (getf v :renderer))
@@ -1564,6 +1727,7 @@
                   :i18n-locales (%cfg-state-i18n-locales state)
                   :probes (%cfg-state-probes state)
                   :metrics (%cfg-state-metrics state)
+                  :telemetry-config (%cfg-state-telemetry-config state)
                   :traverser (%cfg-state-traverser state)
                   :root-context (%cfg-state-root-context state)
                   :exception-views exception-views
@@ -1723,6 +1887,7 @@
                          :i18n-locales ',(mer-app-spec-i18n-locales spec)
                          :probes ',(mer-app-spec-probes spec)
                          :metrics ',(mer-app-spec-metrics spec)
+                         :telemetry-config ',(mer-app-spec-telemetry-config spec)
                          :traverser ',(mer-app-spec-traverser spec)
                          :root-context ',(mer-app-spec-root-context spec)
                          :exception-views ',(mer-app-spec-exception-views spec)

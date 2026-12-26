@@ -1,0 +1,37 @@
+# Package-scoped Clippy bans for `crates/mandrill_runtime`.
+# Complements `tools/effect-dsl-lints` (`Level::Forbid`) with compile-time Clippy enforcement
+# of non-Effect concurrency, raw networking, raw tracing spans, silent clamps, and function size.
+
+too-many-lines-threshold = 90
+cognitive-complexity-threshold = 25
+
+disallowed-methods = [
+    { path = "std::process::exit", reason = "Exiting the process is not allowed in this codebase." },
+    { path = "std::process::abort", reason = "Aborting the process is not allowed in this codebase." },
+    { path = "core::cmp::Ord::clamp", reason = "Validate bounds explicitly and fail closed instead of silently clamping." },
+    { path = "f32::clamp", reason = "Validate bounds explicitly and fail closed instead of silently clamping." },
+    { path = "f64::clamp", reason = "Validate bounds explicitly and fail closed instead of silently clamping." },
+]
+
+disallowed-types = [
+    { path = "std::sync::Mutex", reason = "Use effect::memory::MetadataLock or Effect concurrency primitives." },
+    { path = "std::sync::RwLock", reason = "Use effect::memory::MetadataLock or Effect concurrency primitives." },
+    { path = "tokio::sync::Mutex", reason = "Use Effect concurrency primitives (`SynchronizedRef`, `PreparedQueue`, `SharedScope`)." },
+    { path = "tokio::sync::RwLock", reason = "Use Effect concurrency primitives (`SynchronizedRef`, `PreparedQueue`, `SharedScope`)." },
+    { path = "std::collections::VecDeque", reason = "Use regional `PreparedQueue` or `FixedIndex` instead of unbounded heap deques." },
+    { path = "tokio::net::TcpListener", reason = "Use `crates/effect_server` instead of raw Tokio TCP listeners." },
+    { path = "tokio::net::TcpStream", reason = "Use `crates/effect` / `crates/effect_server` instead of raw Tokio TCP streams." },
+    { path = "std::net::TcpListener", reason = "Use `crates/effect_server` instead of raw TCP listeners." },
+    # Note: `std::net::TcpStream` is enforced as `Level::Forbid` on all non-test bridge code
+    # by `tools/effect-dsl-lints/bridge.rs` (`BRIDGE_BYPASS_API`) while allowing raw-wire loopback
+    # client tests in `tests/subsystems_tests.rs`.
+]
+
+disallowed-macros = [
+    { path = "tracing::trace_span", reason = "Use `effect_otel::OtelBackend` / `otel!` instead of raw tracing spans." },
+    { path = "tracing::debug_span", reason = "Use `effect_otel::OtelBackend` / `otel!` instead of raw tracing spans." },
+    { path = "tracing::info_span", reason = "Use `effect_otel::OtelBackend` / `otel!` instead of raw tracing spans." },
+    { path = "tracing::warn_span", reason = "Use `effect_otel::OtelBackend` / `otel!` instead of raw tracing spans." },
+    { path = "tracing::error_span", reason = "Use `effect_otel::OtelBackend` / `otel!` instead of raw tracing spans." },
+    { path = "tracing::span", reason = "Use `effect_otel::OtelBackend` / `otel!` instead of raw tracing spans." },
+]

@@ -5,6 +5,7 @@ use crate::ffi_util::{
     COMPTIME_ERR_BAD_MANIFEST, COMPTIME_ERR_INVALID_ARG, COMPTIME_ERR_MISSING_KEY,
     COMPTIME_ERR_NOT_FOUND, write_bytes_or_len,
 };
+use effect::memory::MetadataLock;
 use http::Uri;
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -12,7 +13,7 @@ use std::ffi::OsStr;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::sync::{Arc, OnceLock};
 use std::time::SystemTime;
 
 /// Vite helper error: target directory, `manifest.json`, or referenced asset file is missing.
@@ -212,36 +213,30 @@ fn parse_manifest_lookup(
     })
 }
 
-type ManifestCache = Mutex<HashMap<PathBuf, Arc<ManifestLookup>>>;
+type ManifestCache = MetadataLock<HashMap<PathBuf, Arc<ManifestLookup>>>;
 
 fn manifest_cache() -> &'static ManifestCache {
     static CACHE: OnceLock<ManifestCache> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+    CACHE.get_or_init(|| MetadataLock::new(HashMap::new()))
 }
 
 fn lookup_cached_manifest(
     manifest_path: &Path,
     fingerprint: FileFingerprint,
 ) -> Option<Arc<ManifestLookup>> {
-    let guard = manifest_cache()
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner);
-    guard
-        .get(manifest_path)
-        .filter(|entry| entry.fingerprint == fingerprint)
-        .map(Arc::clone)
+    manifest_cache().with(|guard| {
+        guard
+            .get(manifest_path)
+            .filter(|entry| entry.fingerprint == fingerprint)
+            .map(Arc::clone)
+    })
 }
 
 fn store_cached_manifest(
     manifest_path: PathBuf,
     lookup: Arc<ManifestLookup>,
 ) -> Arc<ManifestLookup> {
-    let prev = {
-        let mut guard = manifest_cache()
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        guard.insert(manifest_path, Arc::clone(&lookup))
-    };
+    let prev = manifest_cache().with(|guard| guard.insert(manifest_path, Arc::clone(&lookup)));
     drop(prev);
     lookup
 }
@@ -699,33 +694,27 @@ fn build_asset_bundle(
     })
 }
 
-type AssetBundleCache = Mutex<HashMap<PathBuf, Arc<AssetBundle>>>;
+type AssetBundleCache = MetadataLock<HashMap<PathBuf, Arc<AssetBundle>>>;
 
 fn asset_bundle_cache() -> &'static AssetBundleCache {
     static CACHE: OnceLock<AssetBundleCache> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+    CACHE.get_or_init(|| MetadataLock::new(HashMap::new()))
 }
 
 fn lookup_cached_bundle(
     static_dir: &Path,
     manifest_fp: Option<FileFingerprint>,
 ) -> Option<Arc<AssetBundle>> {
-    let guard = asset_bundle_cache()
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner);
-    guard
-        .get(static_dir)
-        .filter(|bundle| bundle.manifest_fp == manifest_fp)
-        .map(Arc::clone)
+    asset_bundle_cache().with(|guard| {
+        guard
+            .get(static_dir)
+            .filter(|bundle| bundle.manifest_fp == manifest_fp)
+            .map(Arc::clone)
+    })
 }
 
 fn store_cached_bundle(static_dir: PathBuf, bundle: Arc<AssetBundle>) -> Arc<AssetBundle> {
-    let prev = {
-        let mut guard = asset_bundle_cache()
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        guard.insert(static_dir, Arc::clone(&bundle))
-    };
+    let prev = asset_bundle_cache().with(|guard| guard.insert(static_dir, Arc::clone(&bundle)));
     drop(prev);
     bundle
 }

@@ -3204,7 +3204,6 @@ dependencies = [
  "native-interop",
  "rayon",
  "serde_json",
- "sqlx-turso-sqlx",
  "sqlx_turso",
  "tokio",
 ]

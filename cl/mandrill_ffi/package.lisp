@@ -712,8 +712,42 @@
    #:cms-build-sitemap-index-xml
 
    ;; `crates/effect_otel` + `crates/effect_tracing` (`otel.lisp`)
+   #:+mandrill-otel-log-routing-native-events+
+   #:+mandrill-otel-log-routing-effect-logs-only+
+   #:+mandrill-otel-exporter-ring-only+
+   #:+mandrill-otel-exporter-console+
+   #:+mandrill-otel-exporter-json+
+   #:+mandrill-otel-exporter-otlp+
+   #:+mandrill-otel-attr-string+
+   #:+mandrill-otel-attr-bool+
+   #:+mandrill-otel-attr-i64+
+   #:+mandrill-otel-attr-f64+
+   #:+mandrill-otel-metric-counter-u64+
+   #:+mandrill-otel-metric-up-down-i64+
+   #:+mandrill-otel-metric-gauge-i64+
+   #:+mandrill-otel-metric-gauge-f64+
+   #:+mandrill-otel-metric-histogram-f64+
+   #:+mandrill-otel-metric-latency-ms+
+   #:+mandrill-otel-latency-ns+
+   #:+mandrill-otel-latency-us+
+   #:+mandrill-otel-latency-ms+
+   #:+mandrill-otel-latency-secs+
+   #:+mandrill-otel-flag-trace-event-ring+
+   #:+mandrill-otel-flag-console-output+
+   #:+mandrill-otel-flag-json-format+
+   #:+mandrill-otel-flag-flush-before-shutdown+
+   #:+default-otel-shutdown-budget-ms+
+   #:+default-otel-batch-queue+
+   #:+default-otel-batch-size+
+   #:+default-otel-record-bytes+
+   #:+default-otel-max-concurrent-exports+
+   #:+default-otel-metric-interval-ms+
+   #:+default-otel-metric-series+
    #:otel-span-start
    #:otel-span-set-attr
+   #:otel-span-set-attr-typed
+   #:otel-span-set-status
+   #:otel-span-add-link
    #:otel-span-add-event
    #:otel-span-traceparent
    #:otel-span-end
@@ -722,6 +756,10 @@
    #:otel-validate-traceparent
    #:otel-record-counter
    #:otel-record-latency-ms
+   #:otel-record-metric-labeled
    #:otel-read-recent-logs
    #:otel-configure-tracing
+   #:otel-configure-runtime
+   #:otel-export-snapshot
+   #:otel-shutdown-providers
    #:runtime-inflight-ops))

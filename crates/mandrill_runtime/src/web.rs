@@ -150,6 +150,17 @@ pub struct WebState {
     html_writer: MetadataLock<Option<Arc<dyn HtmlTextWriter>>>,
 }
 
+/// Parameters for `WebState::read_static_file_full`.
+pub struct StaticFileRequest<'a> {
+    pub prefix: &'a str,
+    pub root_dir: &'a str,
+    pub req_path: &'a str,
+    pub range_hdr: &'a str,
+    pub inm_hdr: &'a str,
+    pub max_age_secs: u32,
+    pub immutable: bool,
+}
+
 impl WebState {
     #[must_use]
     pub fn new() -> Self {
@@ -491,18 +502,12 @@ impl WebState {
         })
     }
 
-    /// Path-safe RFC 9110 static file reader with `ETag`, `If-None-Match`, and `Range` support.
-    #[allow(clippy::too_many_arguments)]
-    pub fn read_static_file_full(
+    fn resolve_static_file_path(
         &self,
         prefix: &str,
         root_dir: &str,
         req_path: &str,
-        range_hdr: &str,
-        inm_hdr: &str,
-        max_age_secs: u32,
-        immutable: bool,
-    ) -> BridgeResult<StaticFileResult> {
+    ) -> BridgeResult<PathBuf> {
         let base_root = if root_dir.trim().is_empty() {
             self.sec
                 .with(|st| st.static_dir.clone())
@@ -514,12 +519,26 @@ impl WebState {
         let safe_rel = validate_safe_rel_path(rel)?;
         let canon_root = fs::canonicalize(&base_root)
             .map_err(|_| (MandrillStatus::NotFound, "static root dir missing"))?;
-        let joined = canon_root.join(&safe_rel);
-        let canon_file = fs::canonicalize(&joined)
+        let canon_file = fs::canonicalize(canon_root.join(&safe_rel))
             .map_err(|_| (MandrillStatus::NotFound, "static file not found"))?;
         if !canon_file.starts_with(&canon_root) || !canon_file.is_file() {
             return Err((MandrillStatus::Forbidden, "static file escapes root"));
         }
+        Ok(canon_file)
+    }
+
+    /// Path-safe RFC 9110 static file reader with `ETag`, `If-None-Match`, and `Range` support.
+    pub fn read_static_file_full(&self, req: &StaticFileRequest<'_>) -> BridgeResult<StaticFileResult> {
+        let StaticFileRequest {
+            prefix,
+            root_dir,
+            req_path,
+            range_hdr,
+            inm_hdr,
+            max_age_secs,
+            immutable,
+        } = *req;
+        let canon_file = self.resolve_static_file_path(prefix, root_dir, req_path)?;
 
         let bytes =
             fs::read(&canon_file).map_err(|_| (MandrillStatus::IoError, "static file read error"))?;

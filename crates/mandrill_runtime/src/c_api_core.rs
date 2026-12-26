@@ -708,7 +708,6 @@ pub unsafe extern "C" fn mandrill_effect_http_client_submit(
 ///
 /// # Safety
 /// `runtime` must be live.
-#[allow(clippy::too_many_arguments)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mandrill_effect_http_client_take_response(
     runtime: *mut MandrillRuntime,

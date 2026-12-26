@@ -498,15 +498,30 @@ impl SqlState {
                     },
                     on_error: core::convert::identity,
                 };
-                state.env.spawn_tracked_task(async move {
-                    let _ = effect! {
-                        run_with_frames;
-                        program: actor,
-                        environment: env,
-                        frames: frames,
-                    }
-                    .await;
-                });
+                let (trace_hi, trace_lo, span_id) = state.env.current_trace_ids();
+                state
+                    .env
+                    .spawn_tracked_async_op_with_trace(
+                        crate::event_ring::InFlightMeta {
+                            op_id: crate::event_ring::SQL_TX_OP_BASE | tx_id,
+                            subsystem: "sql",
+                            label: "tx_actor",
+                            resource_id: tx_id,
+                            trace_id_hi: trace_hi,
+                            trace_id_lo: trace_lo,
+                            span_id,
+                        },
+                        async move {
+                            let _ = effect! {
+                                run_with_frames;
+                                program: actor,
+                                environment: env,
+                                frames: frames,
+                            }
+                            .await;
+                        },
+                    )
+                    .map_err(|(st, _)| st)?;
 
                 ready_rx.await.map_err(|_| MandrillStatus::Closed)??;
                 state.txs.with(|m| {
@@ -641,40 +656,60 @@ impl SqlState {
             .run_frames
             .try_clone()
             .map_err(|e| (map_memory_status(e), "RunFrames clone refused"))?;
-        self.env.spawn_tracked_task(async move {
-            let exit = effect! {
-                run_with_frames;
-                program: program,
-                environment: Arc::clone(&env),
-                frames: frames,
-            }
-            .await;
-            let (status, resource_id, aux_id) = match exit {
-                effect::Exit::Success(val) => {
-                    let (res, aux) = on_success(&state, val);
-                    (MandrillStatus::Ok, res, aux)
+        let (trace_hi, trace_lo, span_id) = self.env.current_trace_ids();
+        let label = match event_flags {
+            crate::abi::MANDRILL_EVENT_FLAG_SQL_ROWSET => "query",
+            crate::abi::MANDRILL_EVENT_FLAG_SQL_TX => "tx_begin",
+            crate::abi::MANDRILL_EVENT_FLAG_SQL_EXEC_SUMMARY => "exec",
+            crate::abi::MANDRILL_EVENT_FLAG_SQL_MIGRATION_PLAN => "migrate",
+            _ => "op",
+        };
+        self.env.spawn_tracked_async_op_with_trace(
+            crate::event_ring::InFlightMeta {
+                op_id,
+                subsystem: "sql",
+                label,
+                resource_id: 0,
+                trace_id_hi: trace_hi,
+                trace_id_lo: trace_lo,
+                span_id,
+            },
+            async move {
+                let exit = effect! {
+                    run_with_frames;
+                    program: program,
+                    environment: Arc::clone(&env),
+                    frames: frames,
                 }
-                effect::Exit::Fail(st) => (st, 0, 0),
-                effect::Exit::Interrupted => (MandrillStatus::Cancelled, 0, 0),
-                effect::Exit::Die(_) | effect::Exit::FinalizationFailed(_) => {
-                    (MandrillStatus::InternalDefect, 0, 0)
-                }
-            };
-            let flags = if status == MandrillStatus::Ok { event_flags } else { 0 };
-            let _ = env
-                .event_ring
-                .push_async(MandrillEvent {
-                    kind: MandrillEventKind::SqlOpComplete as u32,
-                    status: status.as_i32(),
-                    op_id,
-                    resource_id,
-                    aux_id,
-                    flags,
-                    ..MandrillEvent::empty()
-                })
                 .await;
-        });
-        Ok(())
+                let (status, resource_id, aux_id) = match exit {
+                    effect::Exit::Success(val) => {
+                        let (res, aux) = on_success(&state, val);
+                        (MandrillStatus::Ok, res, aux)
+                    }
+                    effect::Exit::Fail(st) => (st, 0, 0),
+                    effect::Exit::Interrupted => (MandrillStatus::Cancelled, 0, 0),
+                    effect::Exit::Die(_) | effect::Exit::FinalizationFailed(_) => {
+                        (MandrillStatus::InternalDefect, 0, 0)
+                    }
+                };
+                let flags = if status == MandrillStatus::Ok { event_flags } else { 0 };
+                let _ = env
+                    .event_ring
+                    .push_async(MandrillEvent {
+                        kind: MandrillEventKind::SqlOpComplete as u32,
+                        status: status.as_i32(),
+                        op_id,
+                        resource_id,
+                        aux_id,
+                        flags,
+                        trace_id_hi: trace_hi,
+                        trace_id_lo: trace_lo,
+                        ..MandrillEvent::empty()
+                    })
+                    .await;
+            },
+        )
     }
 
     pub fn store_exec_summary(&self, op_id: u64, summary: SqlExecSummary) {

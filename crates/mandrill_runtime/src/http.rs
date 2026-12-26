@@ -15,9 +15,9 @@ use crate::ffi::{BridgeResult, map_memory_status};
 use crate::http_helpers::{encode_url_part, format_url, string_scalar};
 use crate::memory::REGION_SERVER;
 use crate::runtime::{MandrillRuntimeEnv, MandrillRuntimeInner};
-use effect::memory::{Bytes as MemBytes, MemoryError, MetadataLock, RunFrames};
+use effect::memory::{Bytes as MemBytes, MemoryError, MetadataLock, PreparedMemory, RunFrames};
 use effect::{
-    Cancellation, EffectEnvironment, Exit, PanicMessageOverflow, PreparedCleanupConfig,
+    Cancellation, Effect, EffectEnvironment, Exit, PanicMessageOverflow, PreparedCleanupConfig,
     PreparedCleanupPool, PreparedPanicConfig, PreparedPanicPool, effect, effect_future,
     effect_scope, effect_sync, effect_try_future, effect_try_sync,
 };
@@ -97,13 +97,14 @@ impl WsUpgradeSlot {
     }
 }
 
-/// Extension carrying request-scoped `(csp_nonce, locale_tag, trace_hi, trace_lo)`.
+/// Extension carrying request-scoped `(csp_nonce, locale_tag, trace_hi, trace_lo, trace_span_id)`.
 #[derive(Clone, Default)]
 struct RequestMetaExt {
     csp_nonce: String,
     locale_tag: String,
     trace_hi: u64,
     trace_lo: u64,
+    trace_span_id: u64,
     server_port: u16,
     remote_addr: String,
 }
@@ -479,7 +480,7 @@ impl SharedServerCore {
         })
     }
 
-    fn apply_before_stages(&self, headers: &mut HeaderMap) -> (String, String, u64, u64) {
+    fn apply_before_stages(&self, headers: &mut HeaderMap) -> (String, String, u64, u64, u64) {
         for stage in self.snapshot_stages(MandrillPipelinePhase::Before) {
             if let (Ok(name), Ok(val)) = (
                 HeaderName::from_bytes(stage.key.as_bytes()),
@@ -488,13 +489,17 @@ impl SharedServerCore {
                 headers.insert(name, val);
             }
         }
-        let (trace_hi, trace_lo) = parse_traceparent_header(headers);
+        let (trace_hi, trace_lo, trace_span_id) = headers
+            .get("traceparent")
+            .and_then(|v| v.to_str().ok())
+            .and_then(crate::otel::parse_traceparent_ids)
+            .map_or((0, 0, 0), |(hi, lo, sid, _)| (hi, lo, sid));
         let hook = self.web_hooks.with(|slot| slot.clone());
         let (nonce, locale) = hook.map_or_else(
             || (String::new(), String::new()),
             |h| h.prepare_request(headers),
         );
-        (nonce, locale, trace_hi, trace_lo)
+        (nonce, locale, trace_hi, trace_lo, trace_span_id)
     }
 
     fn apply_after_stages(&self, nonce: &str, response: &mut http::Response<Body>) {
@@ -602,6 +607,21 @@ impl SharedServerCore {
         Ok(r)
     }
 
+    async fn read_cl_request_body(&self, req: &Request, is_websocket: bool) -> Result<Vec<u8>, StatusCode> {
+        if is_websocket {
+            return Ok(Vec::new());
+        }
+        let max_bytes = self.effective_max_body_bytes();
+        let limit = effect_server::BodyLimit::new(
+            NonZeroUsize::new(max_bytes).unwrap_or(NonZeroUsize::MIN),
+        );
+        match req.read_bytes(limit).await {
+            Ok(b) => Ok(b.to_vec()),
+            Err(ServerError::Limit(_)) => Err(StatusCode::PAYLOAD_TOO_LARGE),
+            Err(_) => Ok(Vec::new()),
+        }
+    }
+
     /// Hand an incoming `effect_server::Request` to CL via `EventRing` and await its linear response.
     async fn dispatch_cl_request(
         self: &Arc<Self>,
@@ -619,34 +639,25 @@ impl SharedServerCore {
         let meta = req
             .with_extensions(|ext| ext.get::<RequestMetaExt>().cloned())
             .unwrap_or_default();
+        let _inflight = crate::event_ring::InFlightGuard::begin(
+            Arc::clone(&self.env),
+            crate::event_ring::InFlightMeta {
+                op_id: crate::event_ring::HTTP_LIVE_OP_BASE | req_id,
+                subsystem: "http",
+                label: if is_websocket { "ws_request" } else { "live_request" },
+                resource_id: req_id,
+                trace_id_hi: meta.trace_hi,
+                trace_id_lo: meta.trace_lo,
+                span_id: meta.trace_span_id,
+            },
+        );
 
         let method = req.method().as_str().to_owned();
         let path = req.uri().path().to_owned();
         let query = req.uri().query().unwrap_or("").to_owned();
-        let headers: Vec<(String, String)> = req
-            .headers()
-            .iter()
-            .filter_map(|(k, v)| {
-                v.to_str()
-                    .ok()
-                    .map(|val| (k.as_str().to_owned(), val.to_owned()))
-            })
-            .collect();
-        let body = if is_websocket {
-            Vec::new()
-        } else {
-            let max_bytes = self.effective_max_body_bytes();
-            let limit = effect_server::BodyLimit::new(
-                NonZeroUsize::new(max_bytes).unwrap_or(NonZeroUsize::MIN),
-            );
-            match req.read_bytes(limit).await {
-                Ok(b) => b.to_vec(),
-                Err(ServerError::Limit(_)) => {
-                    return Err(StatusCode::PAYLOAD_TOO_LARGE);
-                }
-                Err(_) => Vec::new(),
-            }
-        };
+        let headers = collect_http_headers(req.headers());
+        let protocol = format!("{:?}", req.version());
+        let body = self.read_cl_request_body(&req, is_websocket).await?;
 
         let (tx, rx) = oneshot::channel::<ClResponse>();
         let active = ActiveHttpRequest {
@@ -670,7 +681,7 @@ impl SharedServerCore {
             } else {
                 meta.remote_addr
             },
-            protocol: format!("{:?}", req.version()),
+            protocol,
             responder: Some(tx),
         };
         self.active_requests.with(|m| {
@@ -1026,34 +1037,6 @@ async fn emit_ws_payload(
     }
 }
 
-fn parse_traceparent_header(headers: &HeaderMap) -> (u64, u64) {
-    let Some(raw) = headers.get("traceparent").and_then(|v| v.to_str().ok()) else {
-        return (0, 0);
-    };
-    let mut parts = raw.split('-');
-    let (Some(ver), Some(trace_hex), Some(_span), Some(_flags), None) = (
-        parts.next(),
-        parts.next(),
-        parts.next(),
-        parts.next(),
-        parts.next(),
-    ) else {
-        return (0, 0);
-    };
-    if ver != "00" || trace_hex.len() != 32 {
-        return (0, 0);
-    }
-    let hi = trace_hex
-        .get(..16)
-        .and_then(|s| u64::from_str_radix(s, 16).ok())
-        .unwrap_or(0);
-    let lo = trace_hex
-        .get(16..32)
-        .and_then(|s| u64::from_str_radix(s, 16).ok())
-        .unwrap_or(0);
-    (hi, lo)
-}
-
 /// HTTP/H2C/WS server state owned by `MandrillRuntimeInner`.
 pub struct ServerState {
     core: Arc<SharedServerCore>,
@@ -1113,20 +1096,18 @@ impl ServerState {
         found.reverse_path(params)
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub fn reverse_route_full(
-        &self,
-        name: &str,
-        params: &[(&str, &str)],
-        query: &[(&str, &str)],
-        anchor: &str,
-        scheme: &str,
-        host: &str,
-        port: u16,
-    ) -> BridgeResult<String> {
-        let base = self.reverse_route(name, params)?;
-        format_url(&base, query, anchor, scheme, host, port, port > 0)
-            .map_err(|st| (st, "reverse_route_full URL formatting failed"))
+    pub fn reverse_route_full(&self, target: &ReverseUrlTarget<'_>) -> BridgeResult<String> {
+        let base = self.reverse_route(target.name, target.params)?;
+        format_url(
+            &base,
+            target.query,
+            target.anchor,
+            target.scheme,
+            target.host,
+            target.port,
+            target.port > 0,
+        )
+        .map_err(|st| (st, "reverse_route_full URL formatting failed"))
     }
 
     pub fn register_pipeline_stage(
@@ -1170,31 +1151,7 @@ impl ServerState {
             .map_err(|e| (map_memory_status(e), "TokioTasks clone refused"))?;
         let tokio_handle = rt.env.tasks.runtime().handle().clone();
 
-        let policy = server! {
-            policy;
-            body_policy: BodyPolicy {
-                frames: NonZeroUsize::MIN.saturating_add(63),
-                chunk_bytes: NonZeroUsize::MIN.saturating_add(65_535),
-            },
-            host_policy: HostPolicy {
-                drain: Duration::from_secs(2),
-            },
-            native_error: core::convert::identity,
-            on_error: |err| {
-                let msg = format!("{err:?}");
-                effect_sync! {
-                    once;
-                    body: move || reply! {
-                        native(build_native_bytes_response(
-                            StatusCode::INTERNAL_SERVER_ERROR,
-                            &[],
-                            "text/plain",
-                            Bytes::from(msg),
-                        ))
-                    },
-                }
-            },
-        };
+        let policy = build_server_policy();
         let binding = server! {
             request_binding;
             body: move |req: Request| {
@@ -1222,39 +1179,18 @@ impl ServerState {
             listen: listen,
             protocols: HttpProtocols::Http1And2,
             routes: eff_router,
-            before_routing: move |mut routing: RoutingRequest, _scope| {
+            before_routing: move |routing: RoutingRequest, _scope| {
                 let core = Arc::clone(&core_before);
                 effect_sync! {
                     once;
-                    body: move || {
-                        let (csp_nonce, locale_tag, trace_hi, trace_lo) =
-                            core.apply_before_stages(&mut routing.parts_mut().headers);
-                        let port = u16::try_from(core.bound_port.load(Ordering::Relaxed)).unwrap_or(0);
-                        if let Ok(req) = routing.try_request() {
-                            req.insert_extension(RequestMetaExt {
-                                csp_nonce,
-                                locale_tag,
-                                trace_hi,
-                                trace_lo,
-                                server_port: port,
-                                remote_addr: String::from("127.0.0.1"),
-                            });
-                        }
-                        routing
-                    },
+                    body: move || apply_before_routing(&core, routing),
                 }
             },
-            after_response: move |req: Request, mut resp: http::Response<Body>| {
+            after_response: move |req: Request, resp: http::Response<Body>| {
                 let core = Arc::clone(&core_after);
                 effect_sync! {
                     once;
-                    body: move || {
-                        let nonce = req
-                            .with_extensions(|e| e.get::<RequestMetaExt>().map(|m| m.csp_nonce.clone()))
-                            .unwrap_or_default();
-                        core.apply_after_stages(&nonce, &mut resp);
-                        resp
-                    },
+                    body: move || apply_after_response(&core, &req, resp),
                 }
             },
             configure_app: |app: effect_server::native::axum::Router| Ok(app.layer(WsUpgradeLayer)),
@@ -1291,41 +1227,9 @@ impl ServerState {
         });
         let (storage, execution, server_frames) = prepare_server_scope_memory(rt)?;
         let port_slot_err = Arc::clone(&port_slot);
-
-        let host_eff = server! {
-            with_host;
-            source: eff_server,
-            storage: &storage,
-            execution: &execution,
-            body: move |host: ServerHost| {
-                let port_slot = Arc::clone(&port_slot);
-                let stop_slot = Arc::clone(&stop_slot);
-                let core_port = Arc::clone(&core_port);
-                let wait_host = host.try_clone();
-                effect_try_future! {
-                    once;
-                    body: move |cancel| async move {
-                        core_port.bound_port.store(u64::from(host.address.port()), Ordering::Relaxed);
-                        if let Some(tx) = port_slot.with(Option::take) {
-                            let _ = tx.send(Ok(host));
-                        }
-                        if let Some(stop_rx) = stop_slot.with(Option::take) {
-                            tokio::select! {
-                                _ = cancel.cancelled() => {}
-                                _ = stop_rx => {}
-                            }
-                        } else {
-                            let _ = cancel.cancelled().await;
-                        }
-                        if let Ok(h) = wait_host {
-                            h.stop();
-                        }
-                        Ok::<(), ServerError>(())
-                    },
-                    on_error: core::convert::identity,
-                }
-            },
-        };
+        let host_eff = build_server_host_effect(
+            eff_server, &storage, &execution, port_slot, stop_slot, core_port,
+        );
         let handle = rt.env.tasks.runtime().handle().clone();
         let join_handle = handle.spawn(async move {
             let exit = effect! {
@@ -1336,16 +1240,7 @@ impl ServerState {
             }
             .await;
             if let Some(tx) = port_slot_err.with(Option::take) {
-                let st = match exit {
-                    Exit::Fail(ServerError::Memory(mem)) => map_memory_status(mem),
-                    Exit::Fail(ServerError::Io(_)) => MandrillStatus::IoError,
-                    Exit::Fail(_) => MandrillStatus::ProtocolError,
-                    Exit::Interrupted => MandrillStatus::Cancelled,
-                    Exit::Die(_) | Exit::FinalizationFailed(_) | Exit::Success(()) => {
-                        MandrillStatus::InternalDefect
-                    }
-                };
-                let _ = tx.send(Err(st));
+                let _ = tx.send(Err(map_server_host_exit_status(&exit)));
             }
         });
 
@@ -1369,77 +1264,37 @@ impl ServerState {
     }
 
     /// Inject a zero-port synthetic HTTP request executed through the SAME `effect_server` routes & hooks.
-    #[allow(clippy::too_many_arguments)]
     pub fn inject_synthetic_request(
         &self,
         rt: &MandrillRuntimeInner,
-        method: &str,
-        path: &str,
-        query: &str,
-        headers: &[(&str, &str)],
-        body: &[u8],
+        req: &SyntheticHttpRequest<'_>,
     ) -> BridgeResult<u64> {
-        let http_method = Method::from_str(&method.to_ascii_uppercase())
-            .map_err(|_| (MandrillStatus::InvalidArg, "invalid synthetic HTTP method"))?;
-        let uri_str = if query.is_empty() {
-            path.to_owned()
-        } else {
-            format!("{path}?{query}")
-        };
-        let uri = http::Uri::from_str(&uri_str)
-            .map_err(|_| (MandrillStatus::InvalidArg, "invalid synthetic URI"))?;
-
-        let mut req_builder = http::Request::builder().method(http_method).uri(uri);
-        for &(k, v) in headers {
-            let hn = HeaderName::from_bytes(k.as_bytes())
-                .map_err(|_| (MandrillStatus::InvalidArg, "invalid synthetic header name"))?;
-            let hv = HeaderValue::from_str(v)
-                .map_err(|_| (MandrillStatus::InvalidArg, "invalid synthetic header value"))?;
-            req_builder = req_builder.header(hn, hv);
-        }
-        let mut http_req = req_builder
-            .body(Body::from(Bytes::copy_from_slice(body)))
-            .map_err(|_| (MandrillStatus::InvalidArg, "failed to build synthetic request"))?;
-
-        let (csp_nonce, locale_tag, trace_hi, trace_lo) =
+        let mut http_req =
+            build_synthetic_http_request(req.method, req.path, req.query, req.headers, req.body)?;
+        let (csp_nonce, locale_tag, trace_hi, trace_lo, trace_span_id) =
             self.core.apply_before_stages(http_req.headers_mut());
-        let (matched_id, _matched_flags, captures) = self.match_route_for_synthetic(
-            http_req.method(),
-            http_req.uri().path(),
-        );
+        let (matched_id, _matched_flags, captures) =
+            self.match_route_for_synthetic(http_req.method(), http_req.uri().path());
         let req_id = self.core.next_req_id.fetch_add(1, Ordering::Relaxed);
-        let req_headers: Vec<(String, String)> = http_req
-            .headers()
-            .iter()
-            .filter_map(|(k, v)| {
-                v.to_str()
-                    .ok()
-                    .map(|val| (k.as_str().to_owned(), val.to_owned()))
-            })
-            .collect();
-        let req_method = http_req.method().as_str().to_owned();
-        let req_path = http_req.uri().path().to_owned();
-        let req_query = http_req.uri().query().unwrap_or("").to_owned();
-        let req_proto = format!("{:?}", http_req.version());
         let (tx, rx) = oneshot::channel::<ClResponse>();
         let active = ActiveHttpRequest {
             request_id: req_id,
             route_id: matched_id,
-            method: req_method,
-            path: req_path,
-            query: req_query,
+            method: http_req.method().as_str().to_owned(),
+            path: http_req.uri().path().to_owned(),
+            query: http_req.uri().query().unwrap_or("").to_owned(),
             csp_nonce: csp_nonce.clone(),
             locale_tag,
             trace_hi,
             trace_lo,
-            headers: req_headers,
+            headers: collect_http_headers(http_req.headers()),
             captures,
-            body: body.to_vec(),
+            body: req.body.to_vec(),
             server_port: 0,
             is_websocket: false,
             secure_transport: false,
             remote_addr: String::from("127.0.0.1"),
-            protocol: req_proto,
+            protocol: format!("{:?}", http_req.version()),
             responder: Some(tx),
         };
         // Register synchronously before returning `req_id` so immediate `http_request_snapshot`
@@ -1452,18 +1307,38 @@ impl ServerState {
             let _ = m.insert(req_id, done_rx);
         });
         let core = Arc::clone(&self.core);
-        rt.env.spawn_tracked_task(settle_synthetic_request(
-            core,
-            SyntheticMeta {
-                req_id,
-                matched_id,
-                trace_hi,
-                trace_lo,
-                csp_nonce,
+        let spawned = rt.env.spawn_tracked_async_op_with_trace(
+            crate::event_ring::InFlightMeta {
+                op_id: crate::event_ring::HTTP_SYNTH_OP_BASE | req_id,
+                subsystem: "http",
+                label: "synthetic_request",
+                resource_id: req_id,
+                trace_id_hi: trace_hi,
+                trace_id_lo: trace_lo,
+                span_id: trace_span_id,
             },
-            rx,
-            done_tx,
-        ));
+            settle_synthetic_request(
+                core,
+                SyntheticMeta {
+                    req_id,
+                    matched_id,
+                    trace_hi,
+                    trace_lo,
+                    csp_nonce,
+                },
+                rx,
+                done_tx,
+            ),
+        );
+        if let Err(err) = spawned {
+            self.core.active_requests.with(|m| {
+                let _ = m.remove(&req_id);
+            });
+            self.core.synthetic_pending.with(|m| {
+                let _ = m.remove(&req_id);
+            });
+            return Err(err);
+        }
         Ok(req_id)
     }
 
@@ -1805,6 +1680,220 @@ const HOST_CAPACITY_TIERS: &[(usize, usize)] = &[
     (1, 1),
 ];
 
+fn collect_http_headers(headers: &http::HeaderMap) -> Vec<(String, String)> {
+    headers
+        .iter()
+        .filter_map(|(k, v)| {
+            v.to_str()
+                .ok()
+                .map(|val| (k.as_str().to_owned(), val.to_owned()))
+        })
+        .collect()
+}
+
+fn build_server_policy() -> effect_server::ServerPolicy<ServerError, ServerEnv> {
+    server! {
+        policy;
+        body_policy: BodyPolicy {
+            frames: NonZeroUsize::MIN.saturating_add(63),
+            chunk_bytes: NonZeroUsize::MIN.saturating_add(65_535),
+        },
+        host_policy: HostPolicy {
+            drain: Duration::from_secs(2),
+        },
+        native_error: core::convert::identity,
+        on_error: |err| {
+            let msg = format!("{err:?}");
+            effect_sync! {
+                once;
+                body: move || reply! {
+                    native(build_native_bytes_response(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        &[],
+                        "text/plain",
+                        Bytes::from(msg),
+                    ))
+                },
+            }
+        },
+    }
+}
+
+/// Parameters for `ServerState::reverse_route_full`.
+pub struct ReverseUrlTarget<'a> {
+    pub name: &'a str,
+    pub params: &'a [(&'a str, &'a str)],
+    pub query: &'a [(&'a str, &'a str)],
+    pub anchor: &'a str,
+    pub scheme: &'a str,
+    pub host: &'a str,
+    pub port: u16,
+}
+
+/// Parameters for `ServerState::inject_synthetic_request`.
+pub struct SyntheticHttpRequest<'a> {
+    pub method: &'a str,
+    pub path: &'a str,
+    pub query: &'a str,
+    pub headers: &'a [(&'a str, &'a str)],
+    pub body: &'a [u8],
+}
+
+fn apply_before_routing(core: &SharedServerCore, mut routing: RoutingRequest) -> RoutingRequest {
+    let (csp_nonce, locale_tag, trace_hi, trace_lo, trace_span_id) =
+        core.apply_before_stages(&mut routing.parts_mut().headers);
+    let port = u16::try_from(core.bound_port.load(Ordering::Relaxed)).unwrap_or(0);
+    if let Ok(req) = routing.try_request() {
+        req.insert_extension(RequestMetaExt {
+            csp_nonce,
+            locale_tag,
+            trace_hi,
+            trace_lo,
+            trace_span_id,
+            server_port: port,
+            remote_addr: String::from("127.0.0.1"),
+        });
+    }
+    routing
+}
+
+fn apply_after_response(
+    core: &SharedServerCore,
+    req: &Request,
+    mut resp: http::Response<Body>,
+) -> http::Response<Body> {
+    let nonce = req
+        .with_extensions(|e| e.get::<RequestMetaExt>().map(|m| m.csp_nonce.clone()))
+        .unwrap_or_default();
+    core.apply_after_stages(&nonce, &mut resp);
+    resp
+}
+
+type ServerPortSlot = Arc<MetadataLock<Option<oneshot::Sender<Result<ServerHost, MandrillStatus>>>>>;
+type ServerStopSlot = Arc<MetadataLock<Option<oneshot::Receiver<()>>>>;
+
+fn build_server_host_effect(
+    eff_server: effect_server::Server<ServerError, ServerEnv>,
+    storage: &effect::EffectConstruction<ServerEnv, ServerError>,
+    execution: &effect::PreparedScopedExecution<ServerError>,
+    port_slot: ServerPortSlot,
+    stop_slot: ServerStopSlot,
+    core_port: Arc<SharedServerCore>,
+) -> Effect<(), ServerError, ServerEnv> {
+    server! {
+        with_host;
+        source: eff_server,
+        storage: storage,
+        execution: execution,
+        body: move |host: ServerHost| {
+            let port_slot = Arc::clone(&port_slot);
+            let stop_slot = Arc::clone(&stop_slot);
+            let core_port = Arc::clone(&core_port);
+            let wait_host = host.try_clone();
+            effect_try_future! {
+                once;
+                body: move |cancel| async move {
+                    core_port.bound_port.store(u64::from(host.address.port()), Ordering::Relaxed);
+                    if let Some(tx) = port_slot.with(Option::take) {
+                        let _ = tx.send(Ok(host));
+                    }
+                    if let Some(stop_rx) = stop_slot.with(Option::take) {
+                        tokio::select! {
+                            _ = cancel.cancelled() => {}
+                            _ = stop_rx => {}
+                        }
+                    } else {
+                        let _ = cancel.cancelled().await;
+                    }
+                    if let Ok(h) = wait_host {
+                        h.stop();
+                    }
+                    Ok::<(), ServerError>(())
+                },
+                on_error: core::convert::identity,
+            }
+        },
+    }
+}
+
+const fn map_server_host_exit_status(exit: &Exit<(), ServerError>) -> MandrillStatus {
+    match exit {
+        Exit::Fail(ServerError::Memory(mem)) => map_memory_status(*mem),
+        Exit::Fail(ServerError::Io(_)) => MandrillStatus::IoError,
+        Exit::Fail(_) => MandrillStatus::ProtocolError,
+        Exit::Interrupted => MandrillStatus::Cancelled,
+        Exit::Die(_) | Exit::FinalizationFailed(_) | Exit::Success(()) => {
+            MandrillStatus::InternalDefect
+        }
+    }
+}
+
+fn build_synthetic_http_request(
+    method: &str,
+    path: &str,
+    query: &str,
+    headers: &[(&str, &str)],
+    body: &[u8],
+) -> BridgeResult<http::Request<Body>> {
+    let http_method = Method::from_str(&method.to_ascii_uppercase())
+        .map_err(|_| (MandrillStatus::InvalidArg, "invalid synthetic HTTP method"))?;
+    let uri_str = if query.is_empty() {
+        path.to_owned()
+    } else {
+        format!("{path}?{query}")
+    };
+    let uri = http::Uri::from_str(&uri_str)
+        .map_err(|_| (MandrillStatus::InvalidArg, "invalid synthetic URI"))?;
+    let mut req_builder = http::Request::builder().method(http_method).uri(uri);
+    for &(k, v) in headers {
+        let hn = HeaderName::from_bytes(k.as_bytes())
+            .map_err(|_| (MandrillStatus::InvalidArg, "invalid synthetic header name"))?;
+        let hv = HeaderValue::from_str(v)
+            .map_err(|_| (MandrillStatus::InvalidArg, "invalid synthetic header value"))?;
+        req_builder = req_builder.header(hn, hv);
+    }
+    req_builder
+        .body(Body::from(Bytes::copy_from_slice(body)))
+        .map_err(|_| (MandrillStatus::InvalidArg, "failed to build synthetic request"))
+}
+
+fn estimate_server_tier_bytes(
+    exec: &effect_server::PreparedHostExecutionDemand,
+    work_layout: Layout,
+    cleanup_layout: Layout,
+    panic_cfg: PreparedPanicConfig,
+) -> Result<usize, MemoryError> {
+    let scope_demand = exec.scope_limits.pool_demand::<ServerError>(exec.scopes)?;
+    let d = frame_pool_demand(exec.recipe_frames, exec.recipe_frame_layout)?
+        .checked_add(frame_pool_demand(
+            exec.scope_callback_frames,
+            exec.scope_callback_frame_layout,
+        )?)?
+        .checked_add(frame_pool_demand(
+            exec.cleanup_buffers,
+            exec.cleanup_frame_layout,
+        )?)?
+        .checked_add(run_frames_demand(
+            exec.work_frames,
+            work_layout,
+            exec.cleanup_run_frames,
+            cleanup_layout,
+            exec.detached_cancellation_slots,
+            exec.cancellation_listeners_per_slot,
+            exec.child_cancellation_nodes,
+            exec.child_cancellation_groups,
+        )?)?
+        .checked_add(prepared_cleanup_pool_demand::<ServerError>(
+            exec.cleanup_buffers,
+            exec.cleanup_entries_per_buffer,
+        )?)?
+        .checked_add(prepared_panic_pool_demand(panic_cfg)?)?;
+    Ok(d.bytes
+        .get()
+        .saturating_add(scope_demand.storage_payload.get())
+        .saturating_add(64 * 1024))
+}
+
 fn select_server_host_demand(server_budget: usize) -> BridgeResult<SelectedServerDemand> {
     let controls = PreparedRequestControlCapacity {
         inner_responses: 1,
@@ -1858,32 +1947,9 @@ fn select_server_host_demand(server_budget: usize) -> BridgeResult<SelectedServe
             bytes_per_message: MemBytes::new(256),
             overflow: PanicMessageOverflow::Utf8Prefix,
         };
-        let est = (|| -> Result<usize, MemoryError> {
-            let scope_demand = exec.scope_limits.pool_demand::<ServerError>(exec.scopes)?;
-            let d = frame_pool_demand(exec.recipe_frames, recipe_layout)?
-                .checked_add(frame_pool_demand(exec.scope_callback_frames, cb_layout)?)?
-                .checked_add(frame_pool_demand(exec.cleanup_buffers, exec.cleanup_frame_layout)?)?
-                .checked_add(run_frames_demand(
-                    exec.work_frames,
-                    work_layout,
-                    exec.cleanup_run_frames,
-                    cleanup_layout,
-                    exec.detached_cancellation_slots,
-                    exec.cancellation_listeners_per_slot,
-                    exec.child_cancellation_nodes,
-                    exec.child_cancellation_groups,
-                )?)?
-                .checked_add(prepared_cleanup_pool_demand::<ServerError>(
-                    exec.cleanup_buffers,
-                    exec.cleanup_entries_per_buffer,
-                )?)?
-                .checked_add(prepared_panic_pool_demand(panic_cfg)?)?;
-            Ok(d.bytes
-                .get()
-                .saturating_add(scope_demand.storage_payload.get())
-                .saturating_add(64 * 1024))
-        })();
-        if est.is_ok_and(|need| need <= server_budget) {
+        if estimate_server_tier_bytes(&exec, work_layout, cleanup_layout, panic_cfg)
+            .is_ok_and(|need| need <= server_budget)
+        {
             return Ok(SelectedServerDemand {
                 exec,
                 work_layout,
@@ -1900,41 +1966,18 @@ fn select_server_host_demand(server_budget: usize) -> BridgeResult<SelectedServe
     ))
 }
 
-fn prepare_server_scope_memory(rt: &MandrillRuntimeInner) -> BridgeResult<ServerScopeFunding> {
-    if rt.config.server_bytes == 0 {
-        return Err((
-            MandrillStatus::SubsystemDisabled,
-            "server subsystem disabled (server_bytes == 0)",
-        ));
-    }
-    let map_mem = |e: MemoryError| (map_memory_status(e), "server scope memory refused");
-    let usage = rt
-        .memory
-        .usage(REGION_SERVER)
-        .map_err(map_mem)?;
-    let server_budget = usage.committed.get().saturating_sub(usage.active_backing.get());
-    let SelectedServerDemand {
-        exec,
-        work_layout,
-        cleanup_layout,
-        recipe_layout,
-        cb_layout,
-        panic_cfg,
-    } = select_server_host_demand(server_budget)?;
-
-    let mem = &rt.memory;
-    let recipes = mem
-        .frames(REGION_SERVER, exec.recipe_frames, recipe_layout)
-        .map_err(map_mem)?;
-    let groups =
-        NonZeroUsize::new(exec.child_cancellation_groups).unwrap_or(NonZeroUsize::MIN);
+fn prepare_server_run_frames(
+    mem: &PreparedMemory<'static>,
+    exec: &effect_server::PreparedHostExecutionDemand,
+    work_layout: Layout,
+    cleanup_layout: Layout,
+) -> Result<RunFrames, MemoryError> {
+    let groups = NonZeroUsize::new(exec.child_cancellation_groups).unwrap_or(NonZeroUsize::MIN);
     let links =
         NonZeroUsize::new(exec.child_cancellation_links_per_group).unwrap_or(NonZeroUsize::MIN);
-    let server_frames = RunFrames::new(
-        mem.frames(REGION_SERVER, exec.work_frames, work_layout)
-            .map_err(map_mem)?,
-        mem.frames(REGION_SERVER, exec.cleanup_run_frames, cleanup_layout)
-            .map_err(map_mem)?,
+    RunFrames::new(
+        mem.frames(REGION_SERVER, exec.work_frames, work_layout)?,
+        mem.frames(REGION_SERVER, exec.cleanup_run_frames, cleanup_layout)?,
     )
     .and_then(|rf| {
         rf.with_cancellation(
@@ -1954,7 +1997,33 @@ fn prepare_server_scope_memory(rt: &MandrillRuntimeInner) -> BridgeResult<Server
             links,
         )
     })
-    .map_err(map_mem)?;
+}
+
+fn prepare_server_scope_memory(rt: &MandrillRuntimeInner) -> BridgeResult<ServerScopeFunding> {
+    if rt.config.server_bytes == 0 {
+        return Err((
+            MandrillStatus::SubsystemDisabled,
+            "server subsystem disabled (server_bytes == 0)",
+        ));
+    }
+    let map_mem = |e: MemoryError| (map_memory_status(e), "server scope memory refused");
+    let usage = rt.memory.usage(REGION_SERVER).map_err(map_mem)?;
+    let server_budget = usage.committed.get().saturating_sub(usage.active_backing.get());
+    let SelectedServerDemand {
+        exec,
+        work_layout,
+        cleanup_layout,
+        recipe_layout,
+        cb_layout,
+        panic_cfg,
+    } = select_server_host_demand(server_budget)?;
+
+    let mem = &rt.memory;
+    let recipes = mem
+        .frames(REGION_SERVER, exec.recipe_frames, recipe_layout)
+        .map_err(map_mem)?;
+    let server_frames =
+        prepare_server_run_frames(mem, &exec, work_layout, cleanup_layout).map_err(map_mem)?;
 
     let cleanup = PreparedCleanupConfig::new(
         PreparedCleanupPool::<ServerError>::prepare(

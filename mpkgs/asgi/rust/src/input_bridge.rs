@@ -505,23 +505,17 @@ pub unsafe fn poll_read_form(
         reject_raw_semicolons,
     };
 
-    let mut slot_guard = http
-        .form_read_slot()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let status = unsafe {
+    http.form_read_slot().with(|slot_guard| unsafe {
         poll_form_slot_locked(
             http,
-            &mut slot_guard,
+            slot_guard,
             key,
             out_ptr,
             out_cap,
             out_len,
             out_detail,
         )
-    };
-    drop(slot_guard);
-    status
+    })
 }
 
 unsafe fn poll_form_slot_locked(
@@ -912,23 +906,17 @@ pub unsafe fn poll_read_accounted_multipart_fields(
             return st;
         }
     };
-    let mut slot_guard = http
-        .accounted_multipart_slot()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let status = unsafe {
+    http.accounted_multipart_slot().with(|slot_guard| unsafe {
         poll_accounted_multipart_locked(
             http,
-            &mut slot_guard,
+            slot_guard,
             key,
             out_ptr,
             out_cap,
             out_len,
             out_detail,
         )
-    };
-    drop(slot_guard);
-    status
+    })
 }
 
 // ---------------------------------------------------------------------------

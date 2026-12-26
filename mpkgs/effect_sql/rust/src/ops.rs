@@ -32,21 +32,14 @@ use effect_sql::{
 #[cfg(feature = "sync")]
 use effect_sql::{NativeFuture, PreparedSqlOperationDemand, SqlClient, SqlSession};
 use mojo_effect_bridge::abi::{MojoSlice, MojoWakeFn};
+use effect::memory::MetadataLock;
 use mojo_effect_bridge::allocator::{regional_as_ref, regional_from_raw};
 use mojo_effect_bridge::wake::{MojoWakeSlot, MojoWaker};
 use std::alloc::Layout;
 use std::ffi::c_void;
 use std::future::Future;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
-
-/// Lock a mutex while preserving inner state if a prior thread panicked while holding it.
-fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    match mutex.lock() {
-        Ok(guard) => guard,
-        Err(poisoned) => poisoned.into_inner(),
-    }
-}
 
 /// Borrowed zero-copy result set retaining `PreparedSqlRows<TursoRow>` inside `REGION_SQL_ROWS`
 /// and row cells inside `REGION_SQL_ROW_LANES`.
@@ -231,7 +224,7 @@ pub struct SqlSessionHandle {
 /// Streaming incremental cursor holding at most ONE live `TursoRow` cell at a time.
 pub struct SqlCursorHandle {
     cursor: tokio::sync::Mutex<Option<NativeCursor>>,
-    current_row: Mutex<Option<TursoRow>>,
+    current_row: MetadataLock<Option<TursoRow>>,
     owned_session: Option<NativeSession>,
     /// Shared SQL bridge inner state retaining regional pools until this cursor drops.
     pub client: Arc<SqlBridgeInner>,
@@ -242,26 +235,24 @@ impl SqlCursorHandle {
     ///
     /// # Errors
     /// Returns `SqlStatus::RowAbsent` if no row is currently loaded.
-    #[allow(clippy::significant_drop_tightening)]
     pub fn with_current_row<R>(
         &self,
         f: impl FnOnce(&TursoRow) -> Result<R, SqlStatus>,
     ) -> Result<R, SqlStatus> {
-        let guard = lock_unpoisoned(&self.current_row);
-        let row = guard.as_ref().ok_or(SqlStatus::RowAbsent)?;
-        f(row)
+        self.current_row.with(|guard| {
+            let row = guard.as_ref().ok_or(SqlStatus::RowAbsent)?;
+            f(row)
+        })
     }
 
     /// Clear current row cell immediately (returns cell to `PreparedTursoRowsPool`).
     pub fn clear_current_row(&self) {
-        let mut guard = lock_unpoisoned(&self.current_row);
-        *guard = None;
+        self.current_row.with(|guard| *guard = None);
     }
 
     /// Store newly fetched row.
     fn set_current_row(&self, row: Option<TursoRow>) {
-        let mut guard = lock_unpoisoned(&self.current_row);
-        *guard = row;
+        self.current_row.with(|guard| *guard = row);
     }
 
     /// Close cursor and any cursor-owned session asynchronously via `Effect` cleanup semantics.
@@ -284,7 +275,7 @@ impl SqlCursorHandle {
 struct AsyncOpState {
     done: AtomicBool,
     cancelled: AtomicBool,
-    outcome: Mutex<Option<SqlOpOutcome>>,
+    outcome: MetadataLock<Option<SqlOpOutcome>>,
     wake: MojoWakeSlot,
 }
 
@@ -363,7 +354,7 @@ impl SqlAsyncOp {
             AsyncOpState {
                 done: AtomicBool::new(false),
                 cancelled: AtomicBool::new(false),
-                outcome: Mutex::new(None),
+                outcome: MetadataLock::new(None),
                 wake: MojoWakeSlot::new(),
             },
             REGION_SQL_META,
@@ -384,10 +375,7 @@ impl SqlAsyncOp {
                 }
                 return;
             }
-            {
-                let mut guard = lock_unpoisoned(&task_guard.state.outcome);
-                *guard = Some(result);
-            }
+            task_guard.state.outcome.with(|guard| *guard = Some(result));
             task_guard.state.done.store(true, Ordering::Release);
             task_guard.state.wake.notify();
         });
@@ -412,8 +400,7 @@ impl SqlAsyncOp {
         if self.taken.swap(true, Ordering::AcqRel) {
             return Some(SqlOpOutcome::from_status(SqlStatus::Consumed));
         }
-        let mut guard = lock_unpoisoned(&self.state.outcome);
-        guard.take()
+        self.state.outcome.with(Option::take)
     }
 
     /// Cancel the in-flight operation and disarm its Mojo wake callback.
@@ -431,8 +418,7 @@ impl SqlAsyncOp {
         if self.taken.swap(true, Ordering::AcqRel) {
             return;
         }
-        let mut guard = lock_unpoisoned(&self.state.outcome);
-        if let Some(outcome) = guard.take()
+        if let Some(outcome) = self.state.outcome.with(Option::take)
             && !outcome.handle.is_null()
             && let Some(dropper) = self.handle_dropper
         {
@@ -797,7 +783,7 @@ pub fn query_rows_effect(
                 };
             }
         };
-        let staged_cell = match storage.capture(Mutex::new(Some(prepared))) {
+        let staged_cell = match storage.capture(MetadataLock::new(Some(prepared))) {
             Ok(cell) => cell,
             Err(err) => return Effect::construction_refused(&storage, err),
         };
@@ -821,8 +807,7 @@ pub fn query_rows_effect(
                         let session = session_handle
                             .with(Clone::clone)
                             .map_err(|_| SqlError::InactiveSession)?;
-                        let prepared = lock_unpoisoned(body_staged.value())
-                            .take()
+                        let prepared = body_staged.value().with(Option::take)
                             .ok_or(SqlError::Consumed)?;
                         let rows = query_rows_on_session(&body_client, &session, prepared).await?;
                         Ok(SqlRowSet::new(rows, body_client))
@@ -1107,7 +1092,7 @@ pub fn cursor_open_effect(
                 let cursor = session.incremental_cursor(stmt).await?;
                 Ok(SqlCursorHandle {
                     cursor: tokio::sync::Mutex::new(Some(cursor)),
-                    current_row: Mutex::new(None),
+                    current_row: MetadataLock::new(None),
                     owned_session: None,
                     client,
                 })
@@ -1122,7 +1107,7 @@ pub fn cursor_open_effect(
                 };
             }
         };
-        let staged_cell = match storage.capture(Mutex::new(Some(prepared))) {
+        let staged_cell = match storage.capture(MetadataLock::new(Some(prepared))) {
             Ok(cell) => cell,
             Err(err) => return Effect::construction_refused(&storage, err),
         };
@@ -1143,8 +1128,7 @@ pub fn cursor_open_effect(
                 effect_try_future! {
                     once;
                     body: move |_cancel| async move {
-                        let prepared = lock_unpoisoned(body_staged.value())
-                            .take()
+                        let prepared = body_staged.value().with(Option::take)
                             .ok_or(SqlError::Consumed)?;
                         let stmt = prepared.materialize()?;
                         let session = session_handle
@@ -1153,7 +1137,7 @@ pub fn cursor_open_effect(
                         let cursor = session.incremental_cursor(stmt).await?;
                         Ok(SqlCursorHandle {
                             cursor: tokio::sync::Mutex::new(Some(cursor)),
-                            current_row: Mutex::new(None),
+                            current_row: MetadataLock::new(None),
                             owned_session: Some(session),
                             client: body_client,
                         })

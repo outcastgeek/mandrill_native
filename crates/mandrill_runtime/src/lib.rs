@@ -1,5 +1,15 @@
 //! Thin C-ABI root for `libmandrill_runtime` standing strictly on `crates/effect*`.
 
+#![forbid(
+    clippy::disallowed_types,
+    clippy::disallowed_methods,
+    clippy::disallowed_macros,
+    clippy::too_many_lines,
+    clippy::cognitive_complexity,
+    clippy::allow_attributes,
+    clippy::allow_attributes_without_reason,
+)]
+
 pub mod abi;
 mod c_api_cms;
 mod c_api_core;

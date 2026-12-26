@@ -70,6 +70,36 @@ impl OtelContext {
         self.native.span().span_context().clone()
     }
 
+    /// Construct a detached remote [`OtelContext`] directly from W3C 128-bit trace ID halves,
+    /// 64-bit span ID, and 8-bit trace flags.
+    #[must_use]
+    pub fn from_trace_ids(
+        trace_id_hi: u64,
+        trace_id_lo: u64,
+        span_id: u64,
+        trace_flags: u8,
+    ) -> Self {
+        let trace_bytes = ((u128::from(trace_id_hi) << 64) | u128::from(trace_id_lo)).to_be_bytes();
+        let sc = opentelemetry::trace::SpanContext::new(
+            opentelemetry::trace::TraceId::from_bytes(trace_bytes),
+            opentelemetry::trace::SpanId::from_bytes(span_id.to_be_bytes()),
+            opentelemetry::trace::TraceFlags::new(trace_flags),
+            true,
+            opentelemetry::trace::TraceState::default(),
+        );
+        Self {
+            native: opentelemetry::Context::new().with_remote_span_context(sc),
+        }
+    }
+
+    /// Extract `(trace_id_hi, trace_id_lo, span_id, trace_flags)` when this context holds a valid
+    /// OpenTelemetry `SpanContext`.
+    #[must_use]
+    pub fn trace_ids(&self) -> Option<(u64, u64, u64, u8)> {
+        let sc = self.span_context();
+        sc.is_valid().then(|| split_span_context(&sc))
+    }
+
     /// Scope an immutable baggage update, including optional native metadata.
     /// The caller owns selection/redaction of entries before propagation.
     #[must_use]
@@ -233,6 +263,35 @@ impl Propagation {
         .map_err(|panic| NativeError::Native(Defect::from_panic(panic)))?
     }
 
+    /// Extract a canonical W3C Trace Context Level 1 §3.2 `traceparent` header via this propagator.
+    ///
+    /// # Errors
+    /// Returns [`NativeError::Parent`] if `raw` violates W3C version-`00` 55-byte lowercase wire
+    /// syntax or yields an invalid `SpanContext`, or forwards any propagator failure.
+    pub fn extract_traceparent(&self, raw: &str) -> Result<OtelContext, NativeError> {
+        let trimmed = check_w3c_v00_traceparent(raw)?;
+        let ctx = self.extract(&OtelContext::default(), &SingleTraceparent(Some(trimmed)))?;
+        if !ctx.span_context().is_valid() {
+            return Err(NativeError::Parent(Arc::from(
+                "invalid W3C traceparent context",
+            )));
+        }
+        Ok(ctx)
+    }
+
+    /// Inject `context` into a single canonical W3C `traceparent` header string via this propagator.
+    ///
+    /// # Errors
+    /// Returns [`NativeError::Parent`] if the propagator produces no `traceparent` header,
+    /// or forwards any propagator failure.
+    pub fn inject_traceparent(&self, context: &OtelContext) -> Result<String, NativeError> {
+        let mut out = TraceparentOut(None);
+        self.inject(context, &mut out)?;
+        out.0.ok_or_else(|| {
+            NativeError::Parent(Arc::from("propagator did not emit traceparent"))
+        })
+    }
+
     #[cfg(feature = "server")]
     /// Extract native propagation context from HTTP headers through the selected carrier policy.
     pub(crate) fn extract_headers(
@@ -248,6 +307,99 @@ impl Propagation {
             self.extract(base, &crate::server::HeaderExtractor::new(headers))
         }
     }
+}
+
+/// Single-header W3C `traceparent` carrier for [`Propagation::extract_traceparent`].
+struct SingleTraceparent<'a>(Option<&'a str>);
+
+impl Extractor for SingleTraceparent<'_> {
+    fn get(&self, key: &str) -> Option<&str> {
+        key.eq_ignore_ascii_case("traceparent")
+            .then_some(self.0)
+            .flatten()
+    }
+    fn keys(&self) -> Vec<&str> {
+        if self.0.is_some() {
+            vec!["traceparent"]
+        } else {
+            Vec::new()
+        }
+    }
+}
+
+/// Single-header W3C `traceparent` injector for [`Propagation::inject_traceparent`].
+struct TraceparentOut(Option<String>);
+
+impl Injector for TraceparentOut {
+    fn set(&mut self, key: &str, value: String) {
+        if key.eq_ignore_ascii_case("traceparent") {
+            self.0 = Some(value);
+        }
+    }
+}
+
+fn check_w3c_v00_traceparent(raw: &str) -> Result<&str, NativeError> {
+    let s = raw.trim_matches(|c| c == ' ' || c == '\t');
+    let bytes = s.as_bytes();
+    if bytes.len() != 55
+        || !s.starts_with("00-")
+        || bytes.get(35) != Some(&b'-')
+        || bytes.get(52) != Some(&b'-')
+    {
+        return Err(NativeError::Parent(Arc::from(
+            "invalid W3C traceparent syntax",
+        )));
+    }
+    let hex_ok = bytes.iter().enumerate().all(|(i, &b)| {
+        matches!(i, 2 | 35 | 52) || b.is_ascii_digit() || (b'a'..=b'f').contains(&b)
+    });
+    if !hex_ok {
+        return Err(NativeError::Parent(Arc::from(
+            "invalid W3C traceparent hex",
+        )));
+    }
+    Ok(s)
+}
+
+fn split_span_context(sc: &opentelemetry::trace::SpanContext) -> (u64, u64, u64, u8) {
+    let tb = sc.trace_id().to_bytes();
+    let hi = u64::from_be_bytes(*tb.first_chunk::<8>().unwrap_or(&[0; 8]));
+    let lo = u64::from_be_bytes(*tb.last_chunk::<8>().unwrap_or(&[0; 8]));
+    let sid = u64::from_be_bytes(sc.span_id().to_bytes());
+    (hi, lo, sid, sc.trace_flags().to_u8())
+}
+
+/// Validate and canonicalize a W3C Trace Context Level 1 §3.2 `traceparent` header
+/// via `opentelemetry_sdk::propagation::TraceContextPropagator`.
+///
+/// # Errors
+/// Returns [`NativeError::Parent`] if `raw` fails W3C version-`00` validation.
+pub fn validate_w3c_traceparent(raw: &str) -> Result<String, NativeError> {
+    let trimmed = check_w3c_v00_traceparent(raw)?;
+    let prop = opentelemetry_sdk::propagation::TraceContextPropagator::new();
+    let ctx = prop.extract(&SingleTraceparent(Some(trimmed)));
+    if !ctx.span().span_context().is_valid() {
+        return Err(NativeError::Parent(Arc::from(
+            "invalid W3C traceparent context",
+        )));
+    }
+    let mut out = TraceparentOut(None);
+    prop.inject_context(&ctx, &mut out);
+    out.0.ok_or_else(|| {
+        NativeError::Parent(Arc::from("propagator did not emit traceparent"))
+    })
+}
+
+/// Parse a strict W3C Trace Context Level 1 §3.2 `traceparent` header into
+/// `(trace_id_hi, trace_id_lo, span_id, trace_flags)`.
+#[must_use]
+pub fn parse_w3c_traceparent_ids(raw: &str) -> Option<(u64, u64, u64, u8)> {
+    let trimmed = check_w3c_v00_traceparent(raw).ok()?;
+    let ctx = opentelemetry_sdk::propagation::TraceContextPropagator::new()
+        .extract(&SingleTraceparent(Some(trimmed)));
+    let span_ref = ctx.span();
+    let sc = span_ref.span_context();
+    sc.is_valid().then(|| split_span_context(sc))
 }
 
 /// Core HTTP carrier; writes only propagated metadata, never request payloads.

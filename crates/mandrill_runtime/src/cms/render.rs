@@ -169,6 +169,38 @@ pub fn render_canonical_page(
     }
 }
 
+fn build_list_pagination(
+    page: i64,
+    page_size: i64,
+    total_items: i64,
+    res_base: &str,
+) -> ListPaginationVM {
+    let total_pages = if total_items <= 0 {
+        1
+    } else {
+        (total_items + page_size - 1) / page_size
+    };
+    ListPaginationVM {
+        page,
+        page_size,
+        total_items,
+        total_pages,
+        has_prev: page > 1,
+        has_next: page < total_pages,
+        prev_href: if page > 1 {
+            format!("{res_base}?page={}", page - 1)
+        } else {
+            String::new()
+        },
+        next_href: if page < total_pages {
+            format!("{res_base}?page={}", page + 1)
+        } else {
+            String::new()
+        },
+        links: None,
+    }
+}
+
 /// Render a populated Tier-1/Tier-2 list page via `effect_cms::resourcepages::resource_list_page_content`.
 pub fn render_list_page_with_data(
     cms: &CmsState,
@@ -208,12 +240,8 @@ pub fn render_list_page_with_data(
     let page_size = j_i64(m, "page_size")
         .unwrap_or_else(|| i64::from(rec.default_page_size))
         .max(1);
-    let total_pages = if total_items <= 0 {
-        1
-    } else {
-        (total_items + page_size - 1) / page_size
-    };
     let filter_opts = build_list_filters(&rec, active_filters, &res_base, cms, &locale);
+    let pagination = build_list_pagination(page, page_size, total_items, &res_base);
 
     let vm = ResourceListPageVM {
         kind: rec.definition.kind,
@@ -240,25 +268,7 @@ pub fn render_list_page_with_data(
         filter_state: ListFiltersVM {
             options: filter_opts,
         },
-        pagination: ListPaginationVM {
-            page,
-            page_size,
-            total_items,
-            total_pages,
-            has_prev: page > 1,
-            has_next: page < total_pages,
-            prev_href: if page > 1 {
-                format!("{res_base}?page={}", page - 1)
-            } else {
-                String::new()
-            },
-            next_href: if page < total_pages {
-                format!("{res_base}?page={}", page + 1)
-            } else {
-                String::new()
-            },
-            links: None,
-        },
+        pagination,
         sections: vec![ResourceListSectionVM {
             key: ResourceSectionKey::new("results"),
             title: String::new(),

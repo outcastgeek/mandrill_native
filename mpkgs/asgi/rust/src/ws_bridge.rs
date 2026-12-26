@@ -32,6 +32,7 @@ use effect_server::native::axum::extract::ws::{
 use effect_server::native::axum::response::IntoResponse;
 use effect_server::native::bytes::Bytes;
 use effect_server::native::http::{self, StatusCode};
+use effect::memory::MetadataLock;
 use effect_server::native::tower::{Layer, Service};
 use effect_server::{OutputLimit, WebSocketOptions};
 use futures_core::Stream;
@@ -42,7 +43,7 @@ use std::future::Future;
 use std::num::NonZeroUsize;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
 use tokio::sync::oneshot;
@@ -117,15 +118,12 @@ pub fn prepare_websocket_options(
 
 /// Request extension holding a lazily extracted `axum::extract::ws::WebSocketUpgrade`.
 #[derive(Clone)]
-pub struct AsgiUpgradeSlot(Arc<Mutex<Option<WebSocketUpgrade>>>);
+pub struct AsgiUpgradeSlot(Arc<MetadataLock<Option<WebSocketUpgrade>>>);
 
 impl AsgiUpgradeSlot {
     #[must_use]
     pub fn take(&self) -> Option<WebSocketUpgrade> {
-        self.0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take()
+        self.0.with(Option::take)
     }
 }
 
@@ -212,7 +210,7 @@ where
             if let Ok(upgrade) = WebSocketUpgrade::from_request_parts(&mut parts, &()).await {
                 parts
                     .extensions
-                    .insert(AsgiUpgradeSlot(Arc::new(Mutex::new(Some(upgrade)))));
+                    .insert(AsgiUpgradeSlot(Arc::new(MetadataLock::new(Some(upgrade)))));
             }
             let req = http::Request::from_parts(parts, body);
             ready_inner.call(req).await
@@ -416,7 +414,7 @@ pub struct WsInvocation {
     wake_bridge: Arc<WakeBridge>,
     committed: AtomicBool,
     peer_disconnected: AtomicBool,
-    state: Mutex<WsState>,
+    state: MetadataLock<WsState>,
     /// Held after `state` so the pinned `WebSocket` frame drops before returning the semaphore permit.
     _permit: PreparedSemaphorePermit,
 }
@@ -440,7 +438,7 @@ impl WsInvocation {
             wake_bridge,
             committed: AtomicBool::new(false),
             peer_disconnected: AtomicBool::new(false),
-            state: Mutex::new(WsState {
+            state: MetadataLock::new(WsState {
                 upgrade: Some(upgrade),
                 ws_options,
                 head_tx: Some(head_tx),
@@ -468,100 +466,105 @@ impl WsInvocation {
     }
 
     pub fn try_receive(&self, out_event: &mut AsgiReceiveEvent) -> AsgiStatus {
-        let mut guard = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-
-        if !guard.connect_delivered {
-            guard.connect_delivered = true;
-            drop(guard);
-            *out_event = AsgiReceiveEvent {
-                kind: ASGI_EVENT_WS_CONNECT,
-                more_body: 0,
-                close_code: 0,
-                pad: 0,
-                payload: AsgiForeignBytes::empty(),
-            };
-            return AsgiStatus::Ok;
+        enum ReceiveDecision {
+            Connect,
+            Inbound(WsInbound),
+            Disconnected,
+            AbnormalDisconnect,
+            Pending,
         }
-
-        let next_inbound = guard.pending_inbound.take();
-        if let Some(msg) = next_inbound {
-            match msg {
-                WsInbound::Bytes(bytes) => {
-                    drop(guard);
-                    let foreign = match self.bridge_allocator.lease(&self.memory, bytes) {
-                        Ok(f) => f,
-                        Err(status) => return status,
-                    };
-                    *out_event = AsgiReceiveEvent {
-                        kind: ASGI_EVENT_WS_RECEIVE_BYTES,
-                        more_body: 0,
-                        close_code: 0,
-                        pad: 0,
-                        payload: foreign,
-                    };
-                    return AsgiStatus::Ok;
-                }
-                WsInbound::Text(bytes) => {
-                    drop(guard);
-                    let foreign = match self.bridge_allocator.lease(&self.memory, bytes) {
-                        Ok(f) => f,
-                        Err(status) => return status,
-                    };
-                    *out_event = AsgiReceiveEvent {
-                        kind: ASGI_EVENT_WS_RECEIVE_TEXT,
-                        more_body: 0,
-                        close_code: 0,
-                        pad: 0,
-                        payload: foreign,
-                    };
-                    return AsgiStatus::Ok;
-                }
-                WsInbound::Disconnect(code, reason) => {
-                    guard.disconnect_delivered = true;
-                    drop(guard);
-                    let payload = if reason.is_empty() {
-                        AsgiForeignBytes::empty()
-                    } else {
-                        match self.bridge_allocator.lease(&self.memory, reason) {
-                            Ok(f) => f,
-                            Err(status) => return status,
-                        }
-                    };
-                    *out_event = AsgiReceiveEvent {
-                        kind: ASGI_EVENT_WS_DISCONNECT,
-                        more_body: 0,
-                        close_code: code,
-                        pad: 0,
-                        payload,
-                    };
-                    return AsgiStatus::Ok;
-                }
+        let decision = self.state.with(|guard| {
+            if !guard.connect_delivered {
+                guard.connect_delivered = true;
+                return ReceiveDecision::Connect;
             }
-        }
+            if let Some(msg) = guard.pending_inbound.take() {
+                if matches!(msg, WsInbound::Disconnect(_, _)) {
+                    guard.disconnect_delivered = true;
+                }
+                return ReceiveDecision::Inbound(msg);
+            }
+            if guard.disconnect_delivered || guard.closed {
+                return ReceiveDecision::Disconnected;
+            }
+            if self.peer_disconnected.load(Ordering::Acquire) {
+                guard.disconnect_delivered = true;
+                return ReceiveDecision::AbnormalDisconnect;
+            }
+            guard.mojo_wants_receive = true;
+            ReceiveDecision::Pending
+        });
 
-        if guard.disconnect_delivered || guard.closed {
-            drop(guard);
-            return AsgiStatus::Disconnected;
+        match decision {
+            ReceiveDecision::Connect => {
+                *out_event = AsgiReceiveEvent {
+                    kind: ASGI_EVENT_WS_CONNECT,
+                    more_body: 0,
+                    close_code: 0,
+                    pad: 0,
+                    payload: AsgiForeignBytes::empty(),
+                };
+                AsgiStatus::Ok
+            }
+            ReceiveDecision::Inbound(WsInbound::Bytes(bytes)) => {
+                let foreign = match self.bridge_allocator.lease(&self.memory, bytes) {
+                    Ok(f) => f,
+                    Err(status) => return status,
+                };
+                *out_event = AsgiReceiveEvent {
+                    kind: ASGI_EVENT_WS_RECEIVE_BYTES,
+                    more_body: 0,
+                    close_code: 0,
+                    pad: 0,
+                    payload: foreign,
+                };
+                AsgiStatus::Ok
+            }
+            ReceiveDecision::Inbound(WsInbound::Text(bytes)) => {
+                let foreign = match self.bridge_allocator.lease(&self.memory, bytes) {
+                    Ok(f) => f,
+                    Err(status) => return status,
+                };
+                *out_event = AsgiReceiveEvent {
+                    kind: ASGI_EVENT_WS_RECEIVE_TEXT,
+                    more_body: 0,
+                    close_code: 0,
+                    pad: 0,
+                    payload: foreign,
+                };
+                AsgiStatus::Ok
+            }
+            ReceiveDecision::Inbound(WsInbound::Disconnect(code, reason)) => {
+                let payload = if reason.is_empty() {
+                    AsgiForeignBytes::empty()
+                } else {
+                    match self.bridge_allocator.lease(&self.memory, reason) {
+                        Ok(f) => f,
+                        Err(status) => return status,
+                    }
+                };
+                *out_event = AsgiReceiveEvent {
+                    kind: ASGI_EVENT_WS_DISCONNECT,
+                    more_body: 0,
+                    close_code: code,
+                    pad: 0,
+                    payload,
+                };
+                AsgiStatus::Ok
+            }
+            ReceiveDecision::Disconnected => AsgiStatus::Disconnected,
+            ReceiveDecision::AbnormalDisconnect => {
+                *out_event = AsgiReceiveEvent {
+                    kind: ASGI_EVENT_WS_DISCONNECT,
+                    more_body: 0,
+                    close_code: close_code::ABNORMAL,
+                    pad: 0,
+                    payload: AsgiForeignBytes::empty(),
+                };
+                AsgiStatus::Ok
+            }
+            ReceiveDecision::Pending => AsgiStatus::Pending,
         }
-        if self.peer_disconnected.load(Ordering::Acquire) {
-            guard.disconnect_delivered = true;
-            drop(guard);
-            *out_event = AsgiReceiveEvent {
-                kind: ASGI_EVENT_WS_DISCONNECT,
-                more_body: 0,
-                close_code: close_code::ABNORMAL,
-                pad: 0,
-                payload: AsgiForeignBytes::empty(),
-            };
-            return AsgiStatus::Ok;
-        }
-
-        guard.mojo_wants_receive = true;
-        drop(guard);
-        AsgiStatus::Pending
     }
 
     /// Accept the WebSocket upgrade (`websocket.accept`), negotiating optional subprotocol
@@ -611,112 +614,113 @@ impl WsInvocation {
             Err(status) => return status,
         };
 
-        let mut guard = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if guard.accepted || guard.closed {
-            return AsgiStatus::Protocol;
-        }
-        // Validate fallback WebSocket limits BEFORE consuming `upgrade` / `head_tx`.
-        let standalone_ws_limits = if guard.ws_options.is_none() {
-            match validated_standalone_ws_limits(&self.capacities) {
-                Ok(limits) => Some(limits),
-                Err(status) => return status,
+        let committed = self.state.with(|guard| {
+            if guard.accepted || guard.closed {
+                return Err(AsgiStatus::Protocol);
             }
-        } else {
-            None
-        };
-        let Some(mut upgrade) = guard.upgrade.take() else {
-            return AsgiStatus::Protocol;
-        };
-        let Some(head_tx) = guard.head_tx.take() else {
-            return AsgiStatus::Protocol;
-        };
+            // Validate fallback WebSocket limits BEFORE consuming `upgrade` / `head_tx`.
+            let standalone_ws_limits = if guard.ws_options.is_none() {
+                Some(validated_standalone_ws_limits(&self.capacities)?)
+            } else {
+                None
+            };
+            let Some(mut upgrade) = guard.upgrade.take() else {
+                return Err(AsgiStatus::Protocol);
+            };
+            let Some(head_tx) = guard.head_tx.take() else {
+                return Err(AsgiStatus::Protocol);
+            };
 
-        // Prefer regional `WebSocketOptions` stored in `REGION_WEBSOCKET`,
-        // using exact validated `AsgiHostCapacities` when invoked standalone.
-        let opts_owner = guard.ws_options.take();
-        if let Some(opts) = opts_owner.as_deref() {
-            upgrade = upgrade
-                .max_message_size(opts.limits.max_message_bytes.get())
-                .max_frame_size(opts.max_frame_bytes.get())
-                .read_buffer_size(opts.read_buffer_bytes.get())
-                .write_buffer_size(opts.write_buffer_bytes.get())
-                .max_write_buffer_size(opts.max_write_buffer_bytes.get())
-                .accept_unmasked_frames(opts.accept_unmasked_frames);
-        } else if let Some(limits) = standalone_ws_limits {
-            upgrade = upgrade
-                .max_message_size(limits.max_message)
-                .max_frame_size(limits.max_frame)
-                .read_buffer_size(limits.read_buf)
-                .write_buffer_size(limits.write_buf)
-                .max_write_buffer_size(limits.max_write_buf);
-        }
-        if let Some(proto) = subproto_str {
-            upgrade = upgrade.protocols([proto]);
-        }
-
-        let (socket_tx, socket_rx) = oneshot::channel::<WebSocket>();
-        let wake = Arc::clone(&self.wake_bridge);
-        let mut response = upgrade
-            .on_upgrade(move |socket| async move {
-                let _ = socket_tx.send(socket);
-                wake.wake();
-            })
-            .into_response();
-
-        for (name, value) in extra_headers {
-            if let Some(name) = name {
-                response.headers_mut().append(name, value);
+            // Prefer regional `WebSocketOptions` stored in `REGION_WEBSOCKET`,
+            // using exact validated `AsgiHostCapacities` when invoked standalone.
+            let opts_owner = guard.ws_options.take();
+            if let Some(opts) = opts_owner.as_deref() {
+                upgrade = upgrade
+                    .max_message_size(opts.limits.max_message_bytes.get())
+                    .max_frame_size(opts.max_frame_bytes.get())
+                    .read_buffer_size(opts.read_buffer_bytes.get())
+                    .write_buffer_size(opts.write_buffer_bytes.get())
+                    .max_write_buffer_size(opts.max_write_buffer_bytes.get())
+                    .accept_unmasked_frames(opts.accept_unmasked_frames);
+            } else if let Some(limits) = standalone_ws_limits {
+                upgrade = upgrade
+                    .max_message_size(limits.max_message)
+                    .max_frame_size(limits.max_frame)
+                    .read_buffer_size(limits.read_buf)
+                    .write_buffer_size(limits.write_buf)
+                    .max_write_buffer_size(limits.max_write_buf);
             }
+            if let Some(proto) = subproto_str {
+                upgrade = upgrade.protocols([proto]);
+            }
+
+            let (socket_tx, socket_rx) = oneshot::channel::<WebSocket>();
+            let wake = Arc::clone(&self.wake_bridge);
+            let mut response = upgrade
+                .on_upgrade(move |socket| async move {
+                    let _ = socket_tx.send(socket);
+                    wake.wake();
+                })
+                .into_response();
+
+            for (name, value) in extra_headers {
+                if let Some(name) = name {
+                    response.headers_mut().append(name, value);
+                }
+            }
+
+            guard.socket_rx = Some(socket_rx);
+            guard.accepted = true;
+            self.committed.store(true, Ordering::Release);
+            Ok((head_tx, response))
+        });
+
+        match committed {
+            Ok((head_tx, response)) => {
+                let _ = head_tx.send(CommittedResponse::Native(response));
+                AsgiStatus::Ok
+            }
+            Err(status) => status,
         }
-
-        guard.socket_rx = Some(socket_rx);
-        guard.accepted = true;
-        self.committed.store(true, Ordering::Release);
-        drop(guard);
-
-        let _ = head_tx.send(CommittedResponse::Native(response));
-        AsgiStatus::Ok
     }
 
     fn send_frame_impl<F>(&self, is_text: bool, make_bytes: F) -> AsgiStatus
     where
         F: FnOnce() -> Result<Bytes, AsgiStatus>,
     {
-        let mut guard = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if !guard.accepted || guard.closed {
-            return AsgiStatus::Protocol;
-        }
-        if self.peer_disconnected.load(Ordering::Acquire) {
-            return AsgiStatus::Disconnected;
-        }
-        // Apply backpressure BEFORE consuming Mojo's bytes while waiting for upgrade or previous flush!
-        if guard.socket.is_none() || guard.pending_outbound.is_some() || guard.outbound_flushing {
-            guard.mojo_wants_send = true;
-            return AsgiStatus::Pending;
-        }
+        let status = self.state.with(|guard| {
+            if !guard.accepted || guard.closed {
+                return AsgiStatus::Protocol;
+            }
+            if self.peer_disconnected.load(Ordering::Acquire) {
+                return AsgiStatus::Disconnected;
+            }
+            // Apply backpressure BEFORE consuming Mojo's bytes while waiting for upgrade or previous flush!
+            if guard.socket.is_none() || guard.pending_outbound.is_some() || guard.outbound_flushing
+            {
+                guard.mojo_wants_send = true;
+                return AsgiStatus::Pending;
+            }
 
-        let bytes = match make_bytes() {
-            Ok(b) => b,
-            Err(status) => return status,
-        };
-        let message = if is_text {
-            let Ok(utf8) = Utf8Bytes::try_from(bytes) else {
-                return AsgiStatus::Invalid;
+            let bytes = match make_bytes() {
+                Ok(b) => b,
+                Err(status) => return status,
             };
-            Message::Text(utf8)
-        } else {
-            Message::Binary(bytes)
-        };
-        guard.pending_outbound = Some(message);
-        drop(guard);
-        self.wake_bridge.wake_external();
-        AsgiStatus::Ok
+            let message = if is_text {
+                let Ok(utf8) = Utf8Bytes::try_from(bytes) else {
+                    return AsgiStatus::Invalid;
+                };
+                Message::Text(utf8)
+            } else {
+                Message::Binary(bytes)
+            };
+            guard.pending_outbound = Some(message);
+            AsgiStatus::Ok
+        });
+        if status == AsgiStatus::Ok {
+            self.wake_bridge.wake_external();
+        }
+        status
     }
 
     pub fn send_ws_frame_owned(&self, is_text: bool, raw: AsgiMojoOwnedBytes) -> AsgiStatus {
@@ -753,258 +757,249 @@ impl WsInvocation {
             return AsgiStatus::Invalid;
         };
 
-        let mut guard = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if guard.closed {
-            return AsgiStatus::Protocol;
-        }
-        // Denial before `websocket.accept`: send HTTP 403 Forbidden per ASGI 3.0.
-        if !guard.accepted {
+        let (status, should_wake) = self.state.with(|guard| {
+            if guard.closed {
+                return (AsgiStatus::Protocol, false);
+            }
+            // Denial before `websocket.accept`: send HTTP 403 Forbidden per ASGI 3.0.
+            if !guard.accepted {
+                guard.closed = true;
+                self.committed.store(true, Ordering::Release);
+                guard.upgrade = None;
+                guard.ws_options = None;
+                guard.socket_frame = None;
+                if let Some(head_tx) = guard.head_tx.take() {
+                    let mut resp = http::Response::new(Body::empty());
+                    *resp.status_mut() = StatusCode::FORBIDDEN;
+                    resp.headers_mut().insert(
+                        http::header::CONNECTION,
+                        http::HeaderValue::from_static("close"),
+                    );
+                    let _ = head_tx.send(CommittedResponse::Native(resp));
+                }
+                return (AsgiStatus::Ok, false);
+            }
+
+            if guard.pending_outbound.is_some() || guard.outbound_flushing {
+                guard.mojo_wants_send = true;
+                return (AsgiStatus::Pending, false);
+            }
+
+            let close_code = if code == 0 { close_code::NORMAL } else { code };
+            guard.pending_outbound = Some(Message::Close(Some(CloseFrame {
+                code: close_code,
+                reason: Utf8Bytes::from(reason_str.to_owned()),
+            })));
+            guard.close_after_flush = true;
             guard.closed = true;
             self.committed.store(true, Ordering::Release);
-            guard.upgrade = None;
-            guard.ws_options = None;
-            guard.socket_frame = None;
-            if let Some(head_tx) = guard.head_tx.take() {
-                let mut resp = http::Response::new(Body::empty());
-                *resp.status_mut() = StatusCode::FORBIDDEN;
-                resp.headers_mut().insert(
-                    http::header::CONNECTION,
-                    http::HeaderValue::from_static("close"),
-                );
-                let _ = head_tx.send(CommittedResponse::Native(resp));
-            }
-            return AsgiStatus::Ok;
+            (AsgiStatus::Ok, true)
+        });
+        if should_wake {
+            self.wake_bridge.wake_external();
         }
-
-        if guard.pending_outbound.is_some() || guard.outbound_flushing {
-            guard.mojo_wants_send = true;
-            return AsgiStatus::Pending;
-        }
-
-        let close_code = if code == 0 { close_code::NORMAL } else { code };
-        guard.pending_outbound = Some(Message::Close(Some(CloseFrame {
-            code: close_code,
-            reason: Utf8Bytes::from(reason_str.to_owned()),
-        })));
-        guard.close_after_flush = true;
-        guard.closed = true;
-        self.committed.store(true, Ordering::Release);
-        drop(guard);
-        self.wake_bridge.wake_external();
-        AsgiStatus::Ok
+        status
     }
 
     #[allow(clippy::too_many_lines)]
     pub fn poll_transport(&self, cx: &mut Context<'_>) -> bool {
-        let mut guard = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut changed = false;
+        self.state.with(|guard| {
+            let mut changed = false;
 
-        // 1. Poll upgrade completion if accepted and place the live `WebSocket` into its
-        //    pre-reserved `REGION_WEBSOCKET` pinned frame (zero global-heap `Box::pin`).
-        if guard.socket.is_none()
-            && let Some(rx) = guard.socket_rx.as_mut()
-        {
-            match Pin::new(rx).poll(cx) {
-                Poll::Ready(Ok(sock)) => {
-                    guard.socket_rx = None;
-                    if let Some(frame) = guard.socket_frame.take() {
-                        guard.socket = Some(frame.initialize(sock));
-                        guard.mojo_wants_send = false;
-                        changed = true;
-                    } else {
+            // 1. Poll upgrade completion if accepted and place the live `WebSocket` into its
+            //    pre-reserved `REGION_WEBSOCKET` pinned frame (zero global-heap `Box::pin`).
+            if guard.socket.is_none()
+                && let Some(rx) = guard.socket_rx.as_mut()
+            {
+                match Pin::new(rx).poll(cx) {
+                    Poll::Ready(Ok(sock)) => {
+                        guard.socket_rx = None;
+                        if let Some(frame) = guard.socket_frame.take() {
+                            guard.socket = Some(frame.initialize(sock));
+                            guard.mojo_wants_send = false;
+                            changed = true;
+                        } else {
+                            self.peer_disconnected.store(true, Ordering::Release);
+                            if guard.mojo_wants_receive && !guard.disconnect_delivered {
+                                guard.pending_inbound =
+                                    Some(WsInbound::Disconnect(close_code::ABNORMAL, Bytes::new()));
+                                guard.mojo_wants_receive = false;
+                            }
+                            return true;
+                        }
+                    }
+                    Poll::Ready(Err(_)) => {
+                        guard.socket_rx = None;
+                        guard.socket_frame = None;
                         self.peer_disconnected.store(true, Ordering::Release);
                         if guard.mojo_wants_receive && !guard.disconnect_delivered {
                             guard.pending_inbound =
                                 Some(WsInbound::Disconnect(close_code::ABNORMAL, Bytes::new()));
                             guard.mojo_wants_receive = false;
                         }
-                        drop(guard);
                         return true;
                     }
-                }
-                Poll::Ready(Err(_)) => {
-                    guard.socket_rx = None;
-                    guard.socket_frame = None;
-                    self.peer_disconnected.store(true, Ordering::Release);
-                    if guard.mojo_wants_receive && !guard.disconnect_delivered {
-                        guard.pending_inbound =
-                            Some(WsInbound::Disconnect(close_code::ABNORMAL, Bytes::new()));
-                        guard.mojo_wants_receive = false;
+                    Poll::Pending => {
+                        return false;
                     }
-                    drop(guard);
-                    return true;
-                }
-                Poll::Pending => {
-                    drop(guard);
-                    return false;
                 }
             }
-        }
 
-        // 2. Drive outbound Sink (start_send + poll_flush) via split struct borrows.
-        let state = &mut *guard;
-        if state.pending_outbound.is_some() || state.outbound_flushing {
-            let pending_msg = state.pending_outbound.take();
-            let close_after = state.close_after_flush;
-            let mut drop_socket = false;
-            if let Some(sock) = state.socket.as_mut() {
-                if let Some(msg) = pending_msg {
-                    match sock.as_pin_mut().poll_ready(cx) {
-                        Poll::Ready(Ok(())) => {
-                            if sock.as_pin_mut().start_send(msg).is_err() {
+            // 2. Drive outbound Sink (start_send + poll_flush) via split struct borrows.
+            let state = &mut *guard;
+            if state.pending_outbound.is_some() || state.outbound_flushing {
+                let pending_msg = state.pending_outbound.take();
+                let close_after = state.close_after_flush;
+                let mut drop_socket = false;
+                if let Some(sock) = state.socket.as_mut() {
+                    if let Some(msg) = pending_msg {
+                        match sock.as_pin_mut().poll_ready(cx) {
+                            Poll::Ready(Ok(())) => {
+                                if sock.as_pin_mut().start_send(msg).is_err() {
+                                    self.peer_disconnected.store(true, Ordering::Release);
+                                    drop_socket = true;
+                                } else {
+                                    state.outbound_flushing = true;
+                                }
+                            }
+                            Poll::Ready(Err(_)) => {
                                 self.peer_disconnected.store(true, Ordering::Release);
                                 drop_socket = true;
-                            } else {
-                                state.outbound_flushing = true;
                             }
-                        }
-                        Poll::Ready(Err(_)) => {
-                            self.peer_disconnected.store(true, Ordering::Release);
-                            drop_socket = true;
-                        }
-                        Poll::Pending => {
-                            state.pending_outbound = Some(msg);
+                            Poll::Pending => {
+                                state.pending_outbound = Some(msg);
+                            }
                         }
                     }
-                }
-                if !drop_socket && state.outbound_flushing {
-                    match sock.as_pin_mut().poll_flush(cx) {
-                        Poll::Ready(Ok(())) => {
-                            state.outbound_flushing = false;
-                            if state.mojo_wants_send {
-                                state.mojo_wants_send = false;
-                                changed = true;
+                    if !drop_socket && state.outbound_flushing {
+                        match sock.as_pin_mut().poll_flush(cx) {
+                            Poll::Ready(Ok(())) => {
+                                state.outbound_flushing = false;
+                                if state.mojo_wants_send {
+                                    state.mojo_wants_send = false;
+                                    changed = true;
+                                }
+                                if close_after {
+                                    drop_socket = true;
+                                }
                             }
-                            if close_after {
+                            Poll::Ready(Err(_)) => {
+                                state.outbound_flushing = false;
+                                self.peer_disconnected.store(true, Ordering::Release);
                                 drop_socket = true;
                             }
+                            Poll::Pending => {}
                         }
-                        Poll::Ready(Err(_)) => {
-                            state.outbound_flushing = false;
+                    }
+                }
+                if drop_socket {
+                    state.socket = None;
+                    return true;
+                }
+            }
+
+            // 3. Drive inbound Stream ONLY when Mojo wants a message (pull backpressure!).
+            if guard.mojo_wants_receive && guard.pending_inbound.is_none() {
+                while let Some(sock) = guard.socket.as_mut() {
+                    match sock.as_pin_mut().poll_next(cx) {
+                        Poll::Pending => break,
+                        Poll::Ready(None | Some(Err(_))) => {
+                            guard.socket = None;
                             self.peer_disconnected.store(true, Ordering::Release);
-                            drop_socket = true;
+                            guard.pending_inbound =
+                                Some(WsInbound::Disconnect(close_code::ABNORMAL, Bytes::new()));
+                            guard.mojo_wants_receive = false;
+                            changed = true;
+                            break;
                         }
-                        Poll::Pending => {}
+                        Poll::Ready(Some(Ok(Message::Binary(bytes)))) => {
+                            guard.pending_inbound = Some(WsInbound::Bytes(bytes));
+                            guard.mojo_wants_receive = false;
+                            changed = true;
+                            break;
+                        }
+                        Poll::Ready(Some(Ok(Message::Text(utf8)))) => {
+                            guard.pending_inbound = Some(WsInbound::Text(Bytes::from(utf8)));
+                            guard.mojo_wants_receive = false;
+                            changed = true;
+                            break;
+                        }
+                        Poll::Ready(Some(Ok(Message::Close(frame)))) => {
+                            let (code, reason) =
+                                frame.map_or((close_code::STATUS, Bytes::new()), |f| {
+                                    let reason_bytes = if f.reason.is_empty() {
+                                        Bytes::new()
+                                    } else {
+                                        Bytes::from(f.reason)
+                                    };
+                                    (f.code, reason_bytes)
+                                });
+                            self.peer_disconnected.store(true, Ordering::Release);
+                            guard.pending_inbound = Some(WsInbound::Disconnect(code, reason));
+                            guard.mojo_wants_receive = false;
+                            changed = true;
+                            break;
+                        }
+                        Poll::Ready(Some(Ok(Message::Ping(_) | Message::Pong(_)))) => {
+                            // Ping/Pong handled internally by tungstenite; continue pulling app frames.
+                        }
                     }
                 }
             }
-            if drop_socket {
-                state.socket = None;
-                drop(guard);
-                return true;
-            }
-        }
 
-        // 3. Drive inbound Stream ONLY when Mojo wants a message (pull backpressure!).
-        if guard.mojo_wants_receive && guard.pending_inbound.is_none() {
-            while let Some(sock) = guard.socket.as_mut() {
-                match sock.as_pin_mut().poll_next(cx) {
-                    Poll::Pending => break,
-                    Poll::Ready(None | Some(Err(_))) => {
-                        guard.socket = None;
-                        self.peer_disconnected.store(true, Ordering::Release);
-                        guard.pending_inbound =
-                            Some(WsInbound::Disconnect(close_code::ABNORMAL, Bytes::new()));
-                        guard.mojo_wants_receive = false;
-                        changed = true;
-                        break;
-                    }
-                    Poll::Ready(Some(Ok(Message::Binary(bytes)))) => {
-                        guard.pending_inbound = Some(WsInbound::Bytes(bytes));
-                        guard.mojo_wants_receive = false;
-                        changed = true;
-                        break;
-                    }
-                    Poll::Ready(Some(Ok(Message::Text(utf8)))) => {
-                        guard.pending_inbound = Some(WsInbound::Text(Bytes::from(utf8)));
-                        guard.mojo_wants_receive = false;
-                        changed = true;
-                        break;
-                    }
-                    Poll::Ready(Some(Ok(Message::Close(frame)))) => {
-                        let (code, reason) =
-                            frame.map_or((close_code::STATUS, Bytes::new()), |f| {
-                                let reason_bytes = if f.reason.is_empty() {
-                                    Bytes::new()
-                                } else {
-                                    Bytes::from(f.reason)
-                                };
-                                (f.code, reason_bytes)
-                            });
-                        self.peer_disconnected.store(true, Ordering::Release);
-                        guard.pending_inbound = Some(WsInbound::Disconnect(code, reason));
-                        guard.mojo_wants_receive = false;
-                        changed = true;
-                        break;
-                    }
-                    Poll::Ready(Some(Ok(Message::Ping(_) | Message::Pong(_)))) => {
-                        // Ping/Pong handled internally by tungstenite; continue pulling app frames.
-                    }
-                }
-            }
-        }
-
-        drop(guard);
-        changed
+            changed
+        })
     }
 
     /// Initiate graceful RFC 6455 `1001 Going Away` shutdown when the ASGI host stops,
     /// delivering `websocket.disconnect` (1001) to Mojo so `host.drained()` never stalls
     /// on open browser WebSocket connections.
     pub fn request_server_shutdown(&self) {
-        let mut guard = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if guard.closed {
-            return;
-        }
-        self.peer_disconnected.store(true, Ordering::Release);
-        if guard.accepted {
-            if guard.socket.is_some() {
-                if guard.pending_outbound.is_none() && !guard.outbound_flushing {
-                    guard.pending_outbound = Some(Message::Close(Some(CloseFrame {
-                        code: close_code::AWAY,
-                        reason: Utf8Bytes::from_static("server shutting down"),
-                    })));
-                }
-                guard.close_after_flush = true;
-            } else {
-                guard.socket_rx = None;
-                guard.socket_frame = None;
+        let should_wake = self.state.with(|guard| {
+            if guard.closed {
+                return false;
             }
+            self.peer_disconnected.store(true, Ordering::Release);
+            if guard.accepted {
+                if guard.socket.is_some() {
+                    if guard.pending_outbound.is_none() && !guard.outbound_flushing {
+                        guard.pending_outbound = Some(Message::Close(Some(CloseFrame {
+                            code: close_code::AWAY,
+                            reason: Utf8Bytes::from_static("server shutting down"),
+                        })));
+                    }
+                    guard.close_after_flush = true;
+                } else {
+                    guard.socket_rx = None;
+                    guard.socket_frame = None;
+                }
+            }
+            if !guard.disconnect_delivered && guard.pending_inbound.is_none() {
+                guard.pending_inbound = Some(WsInbound::Disconnect(
+                    close_code::AWAY,
+                    Bytes::from_static(b"server shutting down"),
+                ));
+                guard.mojo_wants_receive = false;
+            }
+            true
+        });
+        if should_wake {
+            self.wake_bridge.wake();
         }
-        if !guard.disconnect_delivered && guard.pending_inbound.is_none() {
-            guard.pending_inbound = Some(WsInbound::Disconnect(
-                close_code::AWAY,
-                Bytes::from_static(b"server shutting down"),
-            ));
-            guard.mojo_wants_receive = false;
-        }
-        drop(guard);
-        self.wake_bridge.wake();
     }
 
     pub fn on_mojo_finished(&self, _status: AsgiStatus) {
-        let mut guard = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.upgrade = None;
-        guard.ws_options = None;
-        guard.socket_rx = None;
-        guard.socket = None;
-        guard.socket_frame = None;
-        if let Some(head_tx) = guard.head_tx.take() {
-            let mut resp = http::Response::new(Body::empty());
-            *resp.status_mut() = StatusCode::FORBIDDEN;
-            let _ = head_tx.send(CommittedResponse::Native(resp));
-        }
+        self.state.with(|guard| {
+            guard.upgrade = None;
+            guard.ws_options = None;
+            guard.socket_rx = None;
+            guard.socket = None;
+            guard.socket_frame = None;
+            if let Some(head_tx) = guard.head_tx.take() {
+                let mut resp = http::Response::new(Body::empty());
+                *resp.status_mut() = StatusCode::FORBIDDEN;
+                let _ = head_tx.send(CommittedResponse::Native(resp));
+            }
+        });
     }
 }

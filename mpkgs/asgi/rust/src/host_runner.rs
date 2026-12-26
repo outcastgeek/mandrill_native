@@ -32,13 +32,14 @@ use effect_server::native::http;
 use effect_server::{PreparedHostResult, Request, ServerError, ServerHost};
 use mojo_effect_bridge::allocator::{MAX_IP_ADDR_TEXT_BYTES, StackIpBuf};
 use mojo_effect_bridge::tokio_runtime::SharedTokioHandle;
+use effect::memory::MetadataLock;
 use std::alloc::Layout;
 use std::ffi::c_void;
 use std::future::Future;
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll};
 use std::time::Duration;
 use tokio::sync::{Notify, oneshot};
@@ -61,9 +62,9 @@ enum HostLifecycleState {
 /// Shared synchronized host lifecycle state bridged between Rust tasks and Mojo FFI polling.
 struct SharedHostState {
     /// Current lifecycle phase.
-    lifecycle: Mutex<HostLifecycleState>,
+    lifecycle: MetadataLock<HostLifecycleState>,
     /// Accumulated diagnostic error string for test/caller inspection.
-    last_error: Mutex<Option<String>>,
+    last_error: MetadataLock<Option<String>>,
     /// Optional regional prepared diagnostics ring buffer.
     diagnostics: Option<PreparedDiagnostics>,
     /// Whether `ASGI_LOG_ERRORS` console logging was enabled at host startup.
@@ -85,8 +86,8 @@ impl SharedHostState {
         // `crates/effect` exposes no environment-variable provider, so read once at host startup.
         let log_errors = std::env::var_os("ASGI_LOG_ERRORS").is_some();
         Self {
-            lifecycle: Mutex::new(HostLifecycleState::Starting),
-            last_error: Mutex::new(None),
+            lifecycle: MetadataLock::new(HostLifecycleState::Starting),
+            last_error: MetadataLock::new(None),
             diagnostics,
             log_errors,
             ready_wake,
@@ -105,49 +106,35 @@ impl SharedHostState {
             let _ =
                 StandardConsole.write_fmt(ConsoleChannel::Error, format_args!("[asgi_host] {msg}"));
         }
-        let mut slot = self
-            .last_error
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(prev) = slot.as_mut() {
-            prev.push_str(" | ");
-            prev.push_str(&msg);
-        } else {
-            *slot = Some(msg);
-        }
+        self.last_error.with(|slot| {
+            if let Some(prev) = slot.as_mut() {
+                prev.push_str(" | ");
+                prev.push_str(&msg);
+            } else {
+                *slot = Some(msg);
+            }
+        });
     }
 
     /// Transition lifecycle to `Ready(addr)` and wake the Mojo readiness waiter.
     fn set_ready(&self, addr: SocketAddr) {
-        let mut guard = self
-            .lifecycle
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        *guard = HostLifecycleState::Ready(addr);
-        drop(guard);
+        self.lifecycle
+            .with(|guard| *guard = HostLifecycleState::Ready(addr));
         self.ready_wake.notify();
     }
 
     /// Transition lifecycle to `Failed(status)` and wake both readiness and shutdown waiters.
     fn set_failed(&self, status: AsgiStatus) {
-        let mut guard = self
-            .lifecycle
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        *guard = HostLifecycleState::Failed(status);
-        drop(guard);
+        self.lifecycle
+            .with(|guard| *guard = HostLifecycleState::Failed(status));
         self.ready_wake.notify();
         self.shutdown_wake.notify();
     }
 
     /// Transition lifecycle to `ShutdownDone(status)` and wake both readiness and shutdown waiters.
     fn set_shutdown_done(&self, status: AsgiStatus) {
-        let mut guard = self
-            .lifecycle
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        *guard = HostLifecycleState::ShutdownDone(status);
-        drop(guard);
+        self.lifecycle
+            .with(|guard| *guard = HostLifecycleState::ShutdownDone(status));
         self.ready_wake.notify();
         self.shutdown_wake.notify();
     }
@@ -158,7 +145,7 @@ struct ActiveLifespan {
     /// Lifespan invocation handle delivering `lifespan.shutdown`.
     invocation: Arc<AsgiInvocation>,
     /// Oneshot receiver awaiting `lifespan.shutdown.complete` / `failed`.
-    shutdown_rx: Mutex<Option<oneshot::Receiver<LifespanShutdownResult>>>,
+    shutdown_rx: MetadataLock<Option<oneshot::Receiver<LifespanShutdownResult>>>,
     /// Forked Mojo lifespan fiber interrupted once shutdown settles.
     fiber: Fiber<AsgiStatus, AsgiBridgeError>,
 }
@@ -473,16 +460,13 @@ fn build_lifespan_acquire_effect(
         scope: scope,
         program: ls_effect,
     };
-    let startup_slot = Arc::new(Mutex::new(Some(startup_rx)));
-    let shutdown_slot = Arc::new(Mutex::new(Some(shutdown_rx)));
+    let startup_slot = Arc::new(MetadataLock::new(Some(startup_rx)));
+    let shutdown_slot = Arc::new(MetadataLock::new(Some(shutdown_rx)));
     effect! {
         bind;
         program: fork_lifespan,
         body: move |ls_fiber| {
-            let rx = startup_slot
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .take();
+            let rx = startup_slot.with(Option::take);
             let start_args = LifespanStartupArgs { rx, ls_fiber };
             let await_startup: Effect<
                 (
@@ -504,12 +488,7 @@ fn build_lifespan_acquire_effect(
                     Some(LifespanStartupResult::Complete) => {
                         let active = ActiveLifespan {
                             invocation: Arc::clone(&inv_ok),
-                            shutdown_rx: Mutex::new(
-                                shutdown_slot_ok
-                                    .lock()
-                                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                    .take(),
-                            ),
+                            shutdown_rx: MetadataLock::new(shutdown_slot_ok.with(Option::take)),
                             fiber,
                         };
                         effect_from_result! { once; result: Ok(Some(active)), }
@@ -547,11 +526,7 @@ fn build_lifespan_shutdown_effect(
     drain_timeout: Duration,
     shutdown_failed: Arc<AtomicBool>,
 ) -> Effect<(), AsgiBridgeError, AsgiBridgeEnv> {
-    let rx = active
-        .shutdown_rx
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .take();
+    let rx = active.shutdown_rx.with(Option::take);
     let args = LifespanShutdownArgs {
         invocation: active.invocation,
         rx,
@@ -605,9 +580,9 @@ fn build_host_lifecycle_effect(
         execution: &storage.execution,
         body: move |scope| {
             let acquire_lifespan = build_lifespan_acquire_effect(&scope, scope_inputs.app);
-            // `Scope` is `Send + !Sync`; wrap in `Mutex` so `bind`'s `Fn + Sync` closure can
+            // `Scope` is `Send + !Sync`; wrap in `MetadataLock` so `bind`'s `Fn + Sync` closure can
             // register `effect_finalizer!` cleanly without holding the lock across execution.
-            let scope_slot = Mutex::new(scope);
+            let scope_slot = MetadataLock::new(scope);
             let inputs_after = Arc::clone(&scope_inputs);
             effect! {
                 bind;
@@ -622,15 +597,12 @@ fn build_host_lifecycle_effect(
                         inputs_after.drain_timeout,
                         Arc::clone(&inputs_after.shutdown_failed),
                     );
-                    let register_shutdown = {
-                        let scope_guard = scope_slot
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let register_shutdown = scope_slot.with(|scope_guard| {
                         effect_finalizer! {
                             scope: *scope_guard,
                             body: shutdown_eff,
                         }
-                    };
+                    });
                     effect! {
                         bind;
                         program: register_shutdown,
@@ -846,7 +818,7 @@ pub struct AsgiRustHost {
     /// Shared lifecycle state and wake slots.
     shared: Arc<SharedHostState>,
     /// Per-request `on_error` diagnostic summary sink.
-    diag_sink: Arc<Mutex<Option<String>>>,
+    diag_sink: Arc<MetadataLock<Option<String>>>,
     /// Cloned `RunFrames` handle retained for frame-usage inspection.
     frames_diag: effect::memory::RunFrames,
     /// Host cancellation handle linked to `rt.host_cancellation`.
@@ -921,7 +893,7 @@ impl AsgiRustHost {
             MojoWaker::new(mojo_wake_ctx, mojo_wake_fn),
             host_diagnostics,
         ));
-        let diag_sink = Arc::new(Mutex::new(None));
+        let diag_sink = Arc::new(MetadataLock::new(None));
         let prepared = build_prepared_server(
             &rt.memory,
             &storage,
@@ -1000,17 +972,8 @@ impl AsgiRustHost {
     /// Return the combined host and request-level diagnostic error message, if any.
     #[must_use]
     pub fn last_error(&self) -> Option<String> {
-        let host_err = self
-            .shared
-            .last_error
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
-        let req_err = self
-            .diag_sink
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
+        let host_err = self.shared.last_error.with(|slot| slot.clone());
+        let req_err = self.diag_sink.with(|slot| slot.clone());
         match (host_err, req_err) {
             (Some(h), Some(r)) => Some(format!("{h} | {r}")),
             (Some(h), None) => Some(h),
@@ -1021,12 +984,7 @@ impl AsgiRustHost {
 
     /// Poll whether the host TCP listener is bound (`Ok`) or still starting (`Pending`).
     pub fn poll_ready(&self, out_addr: &mut AsgiBoundAddr) -> AsgiStatus {
-        let guard = self
-            .shared
-            .lifecycle
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        match *guard {
+        self.shared.lifecycle.with(|guard| match *guard {
             HostLifecycleState::Starting => AsgiStatus::Pending,
             HostLifecycleState::Ready(addr) => {
                 *out_addr = encode_bound_addr(addr);
@@ -1040,7 +998,7 @@ impl AsgiRustHost {
                     status
                 }
             }
-        }
+        })
     }
 
     /// Request graceful host shutdown, waking the wait loop to stop and drain connections.
@@ -1054,33 +1012,25 @@ impl AsgiRustHost {
         mojo_wake_ctx: *mut c_void,
         mojo_wake_fn: AsgiWakeFn,
     ) -> AsgiStatus {
-        let guard = self
-            .shared
-            .lifecycle
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        match *guard {
-            HostLifecycleState::ShutdownDone(status) | HostLifecycleState::Failed(status) => status,
+        let first = self.shared.lifecycle.with(|guard| match *guard {
+            HostLifecycleState::ShutdownDone(status) | HostLifecycleState::Failed(status) => {
+                Some(status)
+            }
             HostLifecycleState::Starting | HostLifecycleState::Ready(_) => {
                 self.shared
                     .shutdown_wake
                     .set(MojoWaker::new(mojo_wake_ctx, mojo_wake_fn));
-                drop(guard);
-                // Re-check after arming wake slot to eliminate race window.
-                let guard2 = self
-                    .shared
-                    .lifecycle
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                match *guard2 {
-                    HostLifecycleState::ShutdownDone(status)
-                    | HostLifecycleState::Failed(status) => status,
-                    HostLifecycleState::Starting | HostLifecycleState::Ready(_) => {
-                        AsgiStatus::Pending
-                    }
-                }
+                None
             }
+        });
+        if let Some(status) = first {
+            return status;
         }
+        // Re-check after arming wake slot to eliminate race window.
+        self.shared.lifecycle.with(|guard| match *guard {
+            HostLifecycleState::ShutdownDone(status) | HostLifecycleState::Failed(status) => status,
+            HostLifecycleState::Starting | HostLifecycleState::Ready(_) => AsgiStatus::Pending,
+        })
     }
 
     /// Stop the host task and join teardown so every regional handle releases before return.

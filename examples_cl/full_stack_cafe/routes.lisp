@@ -20,6 +20,12 @@
   (:settings
     :sql-tx-mode :concurrent
     :app-name    "full_stack_cafe")
+  (:telemetry
+    :service-name     "full-stack-cafe"
+    :log-filter       "warn,effect_server=info,effect_sql=info,effect_server_identity=info"
+    :trace-event-ring False
+    :log-routing      :native-events-as-logs
+    :exporter         :ring-only)
   (:db
     :tx             :concurrent
     :retries        3

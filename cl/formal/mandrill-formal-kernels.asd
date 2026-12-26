@@ -9,6 +9,20 @@
   :version "0.1.0"
   :depends-on ()
   :serial t
+  :around-compile (lambda (next)
+                    (let ((asdf:*compile-file-warnings-behaviour* :error)
+                          (asdf:*compile-file-failure-behaviour* :error))
+                      (funcall next)))
+  :perform (asdf:load-op :after (op c)
+             (declare (ignore op c))
+             (when (or (find-package "ACL2") (find-package "ACL2-USER"))
+               (error "Forbidden ACL2 runtime package detected in SBCL production image!"))
+             (let ((pkg (find-package "MANDRILL-FORMAL-KERNELS")))
+               (unless pkg
+                 (error "MANDRILL-FORMAL-KERNELS package missing after load"))
+               (do-external-symbols (sym pkg)
+                 (unless (or (fboundp sym) (boundp sym) (macro-function sym))
+                   (error "Unbound exported formal kernel symbol: ~S" sym)))))
   :components
   ((:file "kernel-compat")
    (:file "kernels/lifecycle-kernel")
@@ -17,4 +31,7 @@
    (:file "kernels/budget-kernel")
    (:file "kernels/ffi-runtime-kernel")
    (:file "kernels/identity-policy-kernel")
-   (:file "kernels/ffi-buffer-handle-kernel")))
+   (:file "kernels/ffi-buffer-handle-kernel")
+   (:file "kernels/tracing-filter-kernel")
+   (:file "kernels/telemetry-policy-kernel")
+   (:file "kernels/event-ring-telemetry-kernel")))
