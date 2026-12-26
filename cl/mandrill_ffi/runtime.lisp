@@ -31,6 +31,25 @@
   (error-detail-bytes 0 :type (unsigned-byte 32))
   (diagnostic-capacity 0 :type (unsigned-byte 32)))
 
+(defstruct runtime-policy-config
+  (memory-policy +mandrill-memory-policy-bounded-allocation+ :type (unsigned-byte 32))
+  (custom-alignment 0 :type (unsigned-byte 64))
+  (provider-drain-observers +default-provider-drain-observers+ :type (unsigned-byte 32))
+  (event-ring-cleanup-entries +default-event-ring-cleanup-entries+ :type (unsigned-byte 32))
+  (run-frames-cancellation-listeners +default-run-frames-cancellation-listeners+ :type (unsigned-byte 32))
+  (run-frames-child-groups 0 :type (unsigned-byte 32))
+  (panic-message-overflow +mandrill-panic-overflow-utf8-prefix+ :type (unsigned-byte 32))
+  (inflight-capacity 0 :type (unsigned-byte 32))
+  (teardown-task-abort-ms +default-teardown-task-abort-ms+ :type (unsigned-byte 32))
+  (teardown-drain-timeout-ms +default-teardown-drain-timeout-ms+ :type (unsigned-byte 32))
+  (diagnostic-overflow +mandrill-diag-overflow-discard-oldest+ :type (unsigned-byte 32))
+  (tokio-max-blocking-threads 0 :type (unsigned-byte 32))
+  (tokio-worker-stack-bytes 0 :type (unsigned-byte 64))
+  (tokio-thread-keep-alive-ms 0 :type (unsigned-byte 32))
+  (install-os-signal-cancel 0 :type (unsigned-byte 32))
+  (rayon-stack-bytes 0 :type (unsigned-byte 64))
+  (rayon-thread-name-prefix "" :type string))
+
 (defstruct demand-report
   (min-process-bytes 0 :type (unsigned-byte 64))
   (min-event-ring-bytes 0 :type (unsigned-byte 64))
@@ -243,8 +262,17 @@ sequential two-buffer Rust writers), and returns `(values status out1 out2)`."
 (def-rt-cfun "mandrill_runtime_compute_demand" %runtime-compute-demand
   ((config :pointer) (out-demand :pointer)))
 
+(def-rt-cfun "mandrill_runtime_compute_demand_with_policy" %runtime-compute-demand-with-policy
+  ((config :pointer) (policy :pointer) (out-demand :pointer)))
+
 (def-rt-cfun "mandrill_runtime_create" %runtime-create
   ((config :pointer) (out-runtime :pointer)))
+
+(def-rt-cfun "mandrill_runtime_create_with_policy" %runtime-create-with-policy
+  ((config :pointer) (policy :pointer) (out-runtime :pointer)))
+
+(def-rt-cfun "mandrill_op_cancel" %op-cancel
+  ((runtime :pointer) (op-id :uint64)))
 
 (def-rt-cfun "mandrill_runtime_wait_batch" %runtime-wait-batch
   ((runtime :pointer) (out-events :pointer) (max-events mandrill-usize)
@@ -300,27 +328,81 @@ sequential two-buffer Rust writers), and returns `(values status out1 out2)`."
     (error-detail-bytes (budget-config-error-detail-bytes cfg))
     (diagnostic-capacity (budget-config-diagnostic-capacity cfg))))
 
+(defun call-with-foreign-policy-config (policy fn)
+  "Marshal optional POLICY (`runtime-policy-config` or NIL) into a foreign `MandrillRuntimePolicyConfig`."
+  (declare (type function fn))
+  (if (null policy)
+      (funcall fn (cffi:null-pointer))
+      (cffi:with-foreign-object (pol-ptr '(:struct mandrill-runtime-policy-config))
+        (with-utf8-foreign-slice (pref-ptr pref-len (runtime-policy-config-rayon-thread-name-prefix policy))
+          (set-foreign-slots! pol-ptr mandrill-runtime-policy-config
+            (memory-policy (runtime-policy-config-memory-policy policy))
+            (custom-alignment (runtime-policy-config-custom-alignment policy))
+            (provider-drain-observers (runtime-policy-config-provider-drain-observers policy))
+            (event-ring-cleanup-entries (runtime-policy-config-event-ring-cleanup-entries policy))
+            (run-frames-cancellation-listeners (runtime-policy-config-run-frames-cancellation-listeners policy))
+            (run-frames-child-groups (runtime-policy-config-run-frames-child-groups policy))
+            (panic-message-overflow (runtime-policy-config-panic-message-overflow policy))
+            (inflight-capacity (runtime-policy-config-inflight-capacity policy))
+            (teardown-task-abort-ms (runtime-policy-config-teardown-task-abort-ms policy))
+            (teardown-drain-timeout-ms (runtime-policy-config-teardown-drain-timeout-ms policy))
+            (diagnostic-overflow (runtime-policy-config-diagnostic-overflow policy))
+            (tokio-max-blocking-threads (runtime-policy-config-tokio-max-blocking-threads policy))
+            (tokio-worker-stack-bytes (runtime-policy-config-tokio-worker-stack-bytes policy))
+            (tokio-thread-keep-alive-ms (runtime-policy-config-tokio-thread-keep-alive-ms policy))
+            (install-os-signal-cancel (runtime-policy-config-install-os-signal-cancel policy))
+            (rayon-stack-bytes (runtime-policy-config-rayon-stack-bytes policy))
+            (:slice rayon-thread-name-prefix pref-ptr pref-len))
+          (funcall fn pol-ptr)))))
+
+(defun read-foreign-demand-report (dem-ptr)
+  (cffi:with-foreign-slots ((min-process-bytes min-event-ring-bytes min-tokio-bytes
+                             min-rayon-bytes min-total-root-bytes required-alignment)
+                            dem-ptr (:struct mandrill-demand-report))
+    (make-demand-report
+     :min-process-bytes min-process-bytes :min-event-ring-bytes min-event-ring-bytes
+     :min-tokio-bytes min-tokio-bytes :min-rayon-bytes min-rayon-bytes
+     :min-total-root-bytes min-total-root-bytes :required-alignment required-alignment)))
+
 (defun compute-demand (config)
   (cffi:with-foreign-objects ((cfg-ptr '(:struct mandrill-budget-config))
                               (dem-ptr '(:struct mandrill-demand-report)))
     (fill-foreign-budget-config! cfg-ptr config)
     (let ((status (%runtime-compute-demand cfg-ptr dem-ptr)))
       (if (= status +mandrill-status-ok+)
-          (cffi:with-foreign-slots ((min-process-bytes min-event-ring-bytes min-tokio-bytes
-                                     min-rayon-bytes min-total-root-bytes required-alignment)
-                                    dem-ptr (:struct mandrill-demand-report))
-            (values status
-                    (make-demand-report
-                     :min-process-bytes min-process-bytes :min-event-ring-bytes min-event-ring-bytes
-                     :min-tokio-bytes min-tokio-bytes :min-rayon-bytes min-rayon-bytes
-                     :min-total-root-bytes min-total-root-bytes :required-alignment required-alignment)))
+          (values status (read-foreign-demand-report dem-ptr))
           (values status nil)))))
+
+(defun compute-demand-with-policy (config &optional policy)
+  "Compute exact minimum foundation byte budgets honoring optional `runtime-policy-config` POLICY."
+  (cffi:with-foreign-objects ((cfg-ptr '(:struct mandrill-budget-config))
+                              (dem-ptr '(:struct mandrill-demand-report)))
+    (fill-foreign-budget-config! cfg-ptr config)
+    (call-with-foreign-policy-config policy
+      (lambda (pol-ptr)
+        (let ((status (%runtime-compute-demand-with-policy cfg-ptr pol-ptr dem-ptr)))
+          (if (= status +mandrill-status-ok+)
+              (values status (read-foreign-demand-report dem-ptr))
+              (values status nil)))))))
 
 (defun runtime-create (config)
   (cffi:with-foreign-object (cfg-ptr '(:struct mandrill-budget-config))
     (fill-foreign-budget-config! cfg-ptr config)
     (with-out-scalar (out-rt :pointer :initial (cffi:null-pointer))
       (%runtime-create cfg-ptr out-rt))))
+
+(defun runtime-create-with-policy (config &optional policy)
+  "Create a budgeted `MandrillRuntime` honoring optional `runtime-policy-config` POLICY."
+  (cffi:with-foreign-object (cfg-ptr '(:struct mandrill-budget-config))
+    (fill-foreign-budget-config! cfg-ptr config)
+    (call-with-foreign-policy-config policy
+      (lambda (pol-ptr)
+        (with-out-scalar (out-rt :pointer :initial (cffi:null-pointer))
+          (%runtime-create-with-policy cfg-ptr pol-ptr out-rt))))))
+
+(defun op-cancel (runtime op-id)
+  "Cooperatively cancel an active asynchronous Rust operation identified by OP-ID."
+  (%op-cancel runtime op-id))
 
 (defun runtime-destroy (runtime)
   (cffi:with-foreign-object (rep-ptr '(:struct mandrill-shutdown-report))

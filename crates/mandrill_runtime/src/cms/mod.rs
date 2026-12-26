@@ -6,9 +6,14 @@
 //! - Complete `effect_cms` pure domain engines (`domain.rs`: content, attachments, media,
 //!   localization, authoring, queries, relations, validation, temporal, SEO, sitemaps).
 
+pub mod access_routing;
 pub mod domain;
+pub mod media_authoring;
+pub mod platform;
 pub mod render;
+pub mod workflows;
 
+use self::platform::{CmsPlatformConfig, PreparedCmsBundle, prepare_cms_bundle};
 use crate::abi::{
     MandrillCmsCapabilityKind, MandrillCmsFormFieldSpec, MandrillCmsResourceSpec, MandrillEvent,
     MandrillEventKind, MandrillStatus,
@@ -17,24 +22,25 @@ use crate::effect_ops::parse_json_value;
 use crate::ffi::{BridgeResult, map_memory_status, read_utf8};
 use crate::html::HtmlState;
 use crate::runtime::MandrillRuntimeEnv;
-use effect::memory::{MetadataLock, RunFrames};
-use effect::{Exit, JsonValue, JsonWriter, JsonWriterPolicy, effect, effect_try_future};
+use effect::memory::{MetadataLock, PreparedMemory, RunFrames};
+use effect::{Deferred, Exit, JsonValue, JsonWriter, JsonWriterPolicy, effect, effect_try_future};
 use effect_cms::definitions::{
-    LocalizedWidgetVM, ResourceAction, ResourceDetailFieldDefinition,
-    ResourceDetailSectionDefinition, ResourceFieldKey, ResourceFieldKind, ResourceFilterDefinition,
-    ResourceFilterKey, ResourceFilterMode, ResourceFilterOptionDefinition, ResourceFilterValue,
-    ResourceFormFieldDefinition, ResourceFormSectionDefinition, ResourceKind, ResourceListLayout,
+    DashboardActionLocation, LocalizedWidgetVM, ResourceAction,
+    ResourceDashboardActionDefinition, ResourceDashboardSectionDefinition,
+    ResourceDetailFieldDefinition, ResourceDetailSectionDefinition, ResourceFieldKey,
+    ResourceFieldKind, ResourceFilterDefinition, ResourceFilterKey, ResourceFilterMode,
+    ResourceFilterOptionDefinition, ResourceFilterValue, ResourceFormFieldDefinition,
+    ResourceFormSectionDefinition, ResourceKind, ResourceListLayout,
     ResourceListSectionDefinition, ResourceManagementRouteMode, ResourceRelationDefinition,
     ResourceRelationEditorDefinition, ResourceRelationKeyDefinition,
-    ResourceRelationTargetDefinition, ResourceSectionKey, SEOPageType, SharedList,
-    SitemapChangeFrequency,
+    ResourceRelationTargetDefinition, ResourceRouteSet, ResourceRouteSlot, ResourceSectionKey,
+    SEOPageType, SharedList, SitemapChangeFrequency,
 };
 use effect_html::SharedHtml;
 use std::collections::BTreeMap;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use tokio::sync::oneshot;
 
 const JSON_DEPTH: u32 = 32;
 
@@ -63,14 +69,17 @@ struct PendingCapabilityCall {
     call_kind: MandrillCmsCapabilityKind,
     resource_kind: String,
     payload: Vec<u8>,
-    reply_tx: Option<oneshot::Sender<(MandrillStatus, Vec<u8>)>>,
+    reply: Deferred<Vec<u8>, MandrillStatus>,
 }
 
 /// Complete `effect_cms` state owned by `MandrillRuntimeInner`.
 pub struct CmsState {
     env: Arc<MandrillRuntimeEnv>,
     html: Arc<HtmlState>,
+    cms_bytes: u64,
     enabled: bool,
+    platform_config: MetadataLock<CmsPlatformConfig>,
+    prepared: MetadataLock<Option<PreparedCmsBundle>>,
     resources: MetadataLock<BTreeMap<String, RegisteredResource>>,
     translations: MetadataLock<BTreeMap<String, BTreeMap<String, String>>>,
     layout: MetadataLock<Option<(String, String)>>,
@@ -97,16 +106,19 @@ struct CapabilityTaskArgs {
     call_kind: MandrillCmsCapabilityKind,
     trace_hi: u64,
     trace_lo: u64,
-    rx: oneshot::Receiver<(MandrillStatus, Vec<u8>)>,
+    reply: Deferred<Vec<u8>, MandrillStatus>,
 }
 
 impl CmsState {
     #[must_use]
-    pub const fn new(env: Arc<MandrillRuntimeEnv>, html: Arc<HtmlState>, cms_bytes: u64) -> Self {
+    pub fn new(env: Arc<MandrillRuntimeEnv>, html: Arc<HtmlState>, cms_bytes: u64) -> Self {
         Self {
             env,
             html,
+            cms_bytes,
             enabled: cms_bytes > 0,
+            platform_config: MetadataLock::new(CmsPlatformConfig::default()),
+            prepared: MetadataLock::new(None),
             resources: MetadataLock::new(BTreeMap::new()),
             translations: MetadataLock::new(BTreeMap::new()),
             layout: MetadataLock::new(None),
@@ -117,15 +129,108 @@ impl CmsState {
 
     pub fn shutdown(&self) {
         self.pending_calls.with(|m| {
-            for (_, mut call) in core::mem::take(m) {
-                if let Some(tx) = call.reply_tx.take() {
-                    let _ = tx.send((MandrillStatus::Closed, Vec::new()));
-                }
+            for (_, call) in core::mem::take(m) {
+                let _ = self
+                    .env
+                    .complete_deferred_now(&call.reply, Exit::Fail(MandrillStatus::Closed));
             }
         });
         self.resources.with(BTreeMap::clear);
         self.translations.with(BTreeMap::clear);
         self.layout.with(|slot| *slot = None);
+        self.prepared.with(|slot| *slot = None);
+    }
+
+    pub fn with_prepared_bundle<T>(
+        &self,
+        memory: &PreparedMemory<'static>,
+        f: impl FnOnce(&PreparedCmsBundle) -> BridgeResult<T>,
+    ) -> BridgeResult<T> {
+        self.require_enabled()?;
+        let need_init = self.prepared.with(|slot| slot.is_none());
+        if need_init {
+            let bundle = prepare_cms_bundle(memory, self.cms_bytes)?;
+            self.prepared.with(|slot| {
+                if slot.is_none() {
+                    *slot = Some(bundle);
+                }
+            });
+        }
+        self.prepared.with(|slot| {
+            let bundle = slot
+                .as_ref()
+                .ok_or((MandrillStatus::SubsystemDisabled, "REGION_CMS not prepared"))?;
+            f(bundle)
+        })
+    }
+
+    pub fn ensure_prepared_metrics(
+        &self,
+        memory: &PreparedMemory<'static>,
+    ) -> BridgeResult<(u64, u64, bool)> {
+        self.with_prepared_bundle(memory, |b| {
+            Ok((b.cms_demand_bytes, b.shortcode_demand_bytes, true))
+        })
+    }
+
+    #[must_use]
+    pub fn platform_config(&self) -> CmsPlatformConfig {
+        self.platform_config.with(|cfg| cfg.clone())
+    }
+
+    pub fn set_platform_config(&self, cfg: CmsPlatformConfig) {
+        self.platform_config.with(|slot| *slot = cfg);
+    }
+
+    #[must_use]
+    pub fn effective_csrf_field_name(&self, explicit: Option<&str>) -> String {
+        if let Some(s) = explicit
+            && !s.trim().is_empty()
+        {
+            return s.trim().to_owned();
+        }
+        let configured = self.platform_config.with(|c| c.csrf_field_name.clone());
+        if configured.trim().is_empty() {
+            "_csrf".to_owned()
+        } else {
+            configured
+        }
+    }
+
+    #[must_use]
+    pub fn effective_base_path(&self, explicit: Option<&str>) -> String {
+        if let Some(s) = explicit
+            && !s.trim().is_empty()
+        {
+            return s.trim().to_owned();
+        }
+        self.platform_config.with(|c| c.default_base_path.clone())
+    }
+
+    #[must_use]
+    pub fn effective_dashboard_title(&self, explicit: Option<&str>) -> String {
+        if let Some(s) = explicit
+            && !s.trim().is_empty()
+        {
+            return s.trim().to_owned();
+        }
+        self.platform_config
+            .with(|c| c.default_dashboard_title.clone())
+    }
+
+    #[must_use]
+    pub fn resource_count(&self) -> usize {
+        self.resources.with(|m| m.len())
+    }
+
+    #[must_use]
+    pub fn pending_call_count(&self) -> usize {
+        self.pending_calls.with(|m| m.len())
+    }
+
+    #[must_use]
+    pub fn all_registered_resources(&self) -> Vec<RegisteredResource> {
+        self.resources.with(|m| m.values().cloned().collect())
     }
 
     pub const fn require_enabled(&self) -> BridgeResult<()> {
@@ -204,14 +309,28 @@ impl CmsState {
                 .map_err(|st| (st, "invalid permission prefix"))?
                 .trim()
                 .to_owned();
+        let existing_display = self
+            .resources
+            .with(|m| m.get(&kind).map(|r| r.definition.display.clone()));
         let mut def = effect_cms::definitions::ResourceDefinition {
             kind: ResourceKind::new(kind.clone()),
             ..Default::default()
         };
-        def.display.list_title_key.clone_from(&plural);
-        def.display.detail_title_key.clone_from(&singular);
-        def.display.new_title_key = format!("New {singular}");
-        def.display.edit_title_key = format!("Edit {singular}");
+        if let Some(prev) = existing_display {
+            def.display = prev;
+        }
+        if def.display.list_title_key.is_empty() {
+            def.display.list_title_key.clone_from(&plural);
+        }
+        if def.display.detail_title_key.is_empty() {
+            def.display.detail_title_key.clone_from(&singular);
+        }
+        if def.display.new_title_key.is_empty() {
+            def.display.new_title_key = format!("New {singular}");
+        }
+        if def.display.edit_title_key.is_empty() {
+            def.display.edit_title_key = format!("Edit {singular}");
+        }
         def.actions = SharedList::new(vec![
             ResourceAction::new("create"),
             ResourceAction::new("update"),
@@ -446,14 +565,18 @@ impl CmsState {
     ) -> BridgeResult<()> {
         self.require_enabled()?;
         let st = status_from_i32(status);
-        let tx = self.pending_calls.with(|m| {
+        let reply = self.pending_calls.with(|m| {
             let call = m
                 .remove(&call_id)
                 .ok_or((MandrillStatus::NotFound, "unknown CMS capability call_id"))?;
-            Ok::<_, (MandrillStatus, &'static str)>(call.reply_tx)
+            Ok::<_, (MandrillStatus, &'static str)>(call.reply)
         })?;
-        if let Some(sender) = tx {
-            let _ = sender.send((st, payload.to_vec()));
+        if st == MandrillStatus::Ok {
+            let _ = self
+                .env
+                .complete_deferred_now(&reply, Exit::Success(payload.to_vec()));
+        } else {
+            let _ = self.env.complete_deferred_now(&reply, Exit::Fail(st));
         }
         Ok(())
     }
@@ -536,6 +659,32 @@ impl CmsState {
         )
     }
 
+    pub fn request_translate_key_capability(
+        self: &Arc<Self>,
+        op_id: u64,
+        kind: &str,
+        payload: &[u8],
+    ) -> BridgeResult<()> {
+        self.require_enabled()?;
+        if !kind.trim().is_empty() {
+            let _ = self.lookup_resource(kind)?;
+        }
+        self.spawn_capability_workflow(
+            op_id,
+            MandrillCmsCapabilityKind::TranslateKey,
+            kind.trim().to_owned(),
+            payload.to_vec(),
+            move |_cms, settled| {
+                String::from_utf8(settled).map_err(|_| {
+                    (
+                        MandrillStatus::ProtocolError,
+                        "CMS TranslateKey settlement payload is not valid UTF-8",
+                    )
+                })
+            },
+        )
+    }
+
     pub fn request_passthrough_capability(
         self: &Arc<Self>,
         op_id: u64,
@@ -573,7 +722,7 @@ impl CmsState {
             call_kind,
             trace_hi,
             trace_lo,
-            rx,
+            reply,
         } = args;
         let env_for_eff = Arc::clone(&env);
         let cms_for_eff = Arc::clone(&self);
@@ -593,14 +742,14 @@ impl CmsState {
                         ..MandrillEvent::empty()
                     })
                     .await?;
-                let (st, settled) = tokio::select! {
-                    biased;
-                    _ = cancel.cancelled() => return Err(MandrillStatus::Cancelled),
-                    res = rx => res.map_err(|_| MandrillStatus::Cancelled)?,
+                let settled = match env_for_eff.await_deferred(&reply, cancel).await {
+                    Exit::Success(bytes) => bytes,
+                    Exit::Fail(st) => return Err(st),
+                    Exit::Interrupted => return Err(MandrillStatus::Cancelled),
+                    Exit::Die(_) | Exit::FinalizationFailed(_) => {
+                        return Err(MandrillStatus::InternalDefect);
+                    }
                 };
-                if st != MandrillStatus::Ok {
-                    return Err(st);
-                }
                 on_settled(&cms_for_eff, settled).map_err(|(s, _)| s)
             },
             on_error: core::convert::identity,
@@ -646,7 +795,7 @@ impl CmsState {
             .try_clone()
             .map_err(|e| (map_memory_status(e), "RunFrames clone refused"))?;
         let call_id = self.next_call_id.fetch_add(1, Ordering::Relaxed);
-        let (tx, rx) = oneshot::channel::<(MandrillStatus, Vec<u8>)>();
+        let reply = Deferred::<Vec<u8>, MandrillStatus>::new();
         self.pending_calls.with(|m| {
             let _ = m.insert(
                 call_id,
@@ -654,7 +803,7 @@ impl CmsState {
                     call_kind,
                     resource_kind,
                     payload: cap_payload,
-                    reply_tx: Some(tx),
+                    reply: reply.clone(),
                 },
             );
         });
@@ -679,7 +828,7 @@ impl CmsState {
                     call_kind,
                     trace_hi,
                     trace_lo,
-                    rx,
+                    reply,
                 },
                 on_settled,
             ),
@@ -890,71 +1039,71 @@ struct ParsedFormField {
     extras: FormFieldExtras,
 }
 
+unsafe fn parse_field_options(
+    ptr: *const crate::abi::MandrillHeaderPair,
+    len: usize,
+) -> BridgeResult<Vec<(String, String)>> {
+    let mut opts = Vec::new();
+    if len == 0 || ptr.is_null() {
+        return Ok(opts);
+    }
+    // SAFETY: caller guarantees `ptr..len` is valid.
+    let slice = unsafe { core::slice::from_raw_parts(ptr, len) };
+    for pair in slice {
+        // SAFETY: valid slices in header pair.
+        let ov = unsafe { read_utf8(pair.name.data, pair.name.length) }
+            .map_err(|st| (st, "invalid option value"))?;
+        // SAFETY: valid slices in header pair.
+        let ol = unsafe { read_utf8(pair.value.data, pair.value.length) }
+            .map_err(|st| (st, "invalid option label"))?;
+        opts.push((ov.to_owned(), ol.to_owned()));
+    }
+    Ok(opts)
+}
+
 unsafe fn parse_form_field_spec(
     kind: &str,
     f: &MandrillCmsFormFieldSpec,
 ) -> BridgeResult<ParsedFormField> {
     // SAFETY: caller guarantees valid slices in `MandrillCmsFormFieldSpec`.
-    let sec_key = unsafe { read_utf8(f.section_key.data, f.section_key.length) }
-        .map_err(|st| (st, "invalid section_key"))?;
-    // SAFETY: valid slice.
-    let sec_title = unsafe { read_utf8(f.section_title.data, f.section_title.length) }
-        .map_err(|st| (st, "invalid section_title"))?;
-    // SAFETY: valid slice.
-    let sec_desc = unsafe { read_utf8(f.section_description.data, f.section_description.length) }
-        .map_err(|st| (st, "invalid section_description"))?;
-    // SAFETY: valid slice.
-    let key = unsafe { read_utf8(f.key.data, f.key.length) }
-        .map_err(|st| (st, "invalid field key"))?;
-    // SAFETY: valid slice.
-    let fkind = unsafe { read_utf8(f.field_kind.data, f.field_kind.length) }
-        .map_err(|st| (st, "invalid field_kind"))?;
-    // SAFETY: valid slice.
-    let name = unsafe { read_utf8(f.name.data, f.name.length) }
-        .map_err(|st| (st, "invalid field name"))?;
-    // SAFETY: valid slice.
-    let input_id = unsafe { read_utf8(f.input_id.data, f.input_id.length) }
-        .map_err(|st| (st, "invalid input_id"))?;
-    // SAFETY: valid slice.
-    let label = unsafe { read_utf8(f.label.data, f.label.length) }
-        .map_err(|st| (st, "invalid label"))?;
-    // SAFETY: valid slice.
-    let placeholder = unsafe { read_utf8(f.placeholder.data, f.placeholder.length) }
-        .map_err(|st| (st, "invalid placeholder"))?;
-    // SAFETY: valid slice.
-    let help_text = unsafe { read_utf8(f.help_text.data, f.help_text.length) }
-        .map_err(|st| (st, "invalid help_text"))?;
-    // SAFETY: valid slice.
-    let description = unsafe { read_utf8(f.description.data, f.description.length) }
-        .map_err(|st| (st, "invalid description"))?;
-    // SAFETY: valid slice.
-    let sec_name = unsafe { read_utf8(f.secondary_name.data, f.secondary_name.length) }
-        .map_err(|st| (st, "invalid secondary_name"))?;
-    // SAFETY: valid slice.
-    let sec_id = unsafe { read_utf8(f.secondary_id.data, f.secondary_id.length) }
-        .map_err(|st| (st, "invalid secondary_id"))?;
-    // SAFETY: valid slice.
-    let def_val = unsafe { read_utf8(f.default_value.data, f.default_value.length) }
-        .map_err(|st| (st, "invalid default_value"))?;
-    // SAFETY: valid slice.
-    let sec_val = unsafe { read_utf8(f.secondary_value.data, f.secondary_value.length) }
-        .map_err(|st| (st, "invalid secondary_value"))?;
-
-    let mut opts: Vec<(String, String)> = Vec::new();
-    if f.options_len > 0 && !f.options_ptr.is_null() {
-        // SAFETY: caller guarantees `options_ptr..options_len` is valid.
-        let slice = unsafe { core::slice::from_raw_parts(f.options_ptr, f.options_len) };
-        for pair in slice {
-            // SAFETY: valid slices in header pair.
-            let ov = unsafe { read_utf8(pair.name.data, pair.name.length) }
-                .map_err(|st| (st, "invalid option value"))?;
-            // SAFETY: valid slices in header pair.
-            let ol = unsafe { read_utf8(pair.value.data, pair.value.length) }
-                .map_err(|st| (st, "invalid option label"))?;
-            opts.push((ov.to_owned(), ol.to_owned()));
-        }
-    }
-
+    let (sec_key, sec_title, sec_desc, key, fkind, name, input_id) = unsafe {
+        (
+            read_utf8(f.section_key.data, f.section_key.length)
+                .map_err(|st| (st, "invalid section_key"))?,
+            read_utf8(f.section_title.data, f.section_title.length)
+                .map_err(|st| (st, "invalid section_title"))?,
+            read_utf8(f.section_description.data, f.section_description.length)
+                .map_err(|st| (st, "invalid section_description"))?,
+            read_utf8(f.key.data, f.key.length).map_err(|st| (st, "invalid field key"))?,
+            read_utf8(f.field_kind.data, f.field_kind.length)
+                .map_err(|st| (st, "invalid field_kind"))?,
+            read_utf8(f.name.data, f.name.length).map_err(|st| (st, "invalid field name"))?,
+            read_utf8(f.input_id.data, f.input_id.length)
+                .map_err(|st| (st, "invalid input_id"))?,
+        )
+    };
+    // SAFETY: caller guarantees valid slices in `MandrillCmsFormFieldSpec`.
+    let (label, placeholder, help_text, description, sec_name, sec_id, def_val, sec_val) = unsafe {
+        (
+            read_utf8(f.label.data, f.label.length).map_err(|st| (st, "invalid label"))?,
+            read_utf8(f.placeholder.data, f.placeholder.length)
+                .map_err(|st| (st, "invalid placeholder"))?,
+            read_utf8(f.help_text.data, f.help_text.length)
+                .map_err(|st| (st, "invalid help_text"))?,
+            read_utf8(f.description.data, f.description.length)
+                .map_err(|st| (st, "invalid description"))?,
+            read_utf8(f.secondary_name.data, f.secondary_name.length)
+                .map_err(|st| (st, "invalid secondary_name"))?,
+            read_utf8(f.secondary_id.data, f.secondary_id.length)
+                .map_err(|st| (st, "invalid secondary_id"))?,
+            read_utf8(f.default_value.data, f.default_value.length)
+                .map_err(|st| (st, "invalid default_value"))?,
+            read_utf8(f.secondary_value.data, f.secondary_value.length)
+                .map_err(|st| (st, "invalid secondary_value"))?,
+        )
+    };
+    // SAFETY: caller guarantees `options_ptr..options_len` is valid.
+    let opts = unsafe { parse_field_options(f.options_ptr, f.options_len)? };
     let section_key = if sec_key.trim().is_empty() {
         "default".to_owned()
     } else {
@@ -1005,9 +1154,105 @@ fn apply_model_config(
     if let Some(rm) = j_str(obj, "management_route_mode") {
         def.management_route_mode = ResourceManagementRouteMode::new(rm);
     }
+    apply_display_dashboard_routes(def, obj);
     apply_list_and_detail_config(def, obj);
     apply_filters_actions_widgets(def, obj);
     apply_relations_seo_sitemap(def, obj);
+}
+
+fn apply_route_set_json(set: &mut ResourceRouteSet, obj: &JsonValue) {
+    if let Some(s) = j_str(obj, "dashboard") {
+        s.clone_into(&mut set.dashboard);
+    }
+    if let Some(s) = j_str(obj, "list") {
+        s.clone_into(&mut set.list);
+    }
+    if let Some(s) = j_str(obj, "detail") {
+        s.clone_into(&mut set.detail);
+    }
+    if let Some(s) = j_str(obj, "new") {
+        s.clone_into(&mut set.new);
+    }
+    if let Some(s) = j_str(obj, "new_post") {
+        s.clone_into(&mut set.new_post);
+    }
+    if let Some(s) = j_str(obj, "edit") {
+        s.clone_into(&mut set.edit);
+    }
+    if let Some(s) = j_str(obj, "edit_post") {
+        s.clone_into(&mut set.edit_post);
+    }
+    if let Some(s) = j_str(obj, "delete") {
+        s.clone_into(&mut set.delete);
+    }
+}
+
+fn apply_display_dashboard_routes(
+    def: &mut effect_cms::definitions::ResourceDefinition,
+    obj: &JsonValue,
+) {
+    if let Some(disp) = obj.get("display").and_then(j_as_obj) {
+        if let Some(s) = j_str(disp, "dashboard_title_key") {
+            s.clone_into(&mut def.display.dashboard_title_key);
+        }
+        if let Some(s) = j_str(disp, "dashboard_subtitle_key") {
+            s.clone_into(&mut def.display.dashboard_subtitle_key);
+        }
+        if let Some(s) = j_str(disp, "list_title_key") {
+            s.clone_into(&mut def.display.list_title_key);
+        }
+        if let Some(s) = j_str(disp, "list_subtitle_key") {
+            s.clone_into(&mut def.display.list_subtitle_key);
+        }
+        if let Some(s) = j_str(disp, "new_title_key") {
+            s.clone_into(&mut def.display.new_title_key);
+        }
+        if let Some(s) = j_str(disp, "edit_title_key") {
+            s.clone_into(&mut def.display.edit_title_key);
+        }
+        if let Some(s) = j_str(disp, "detail_title_key") {
+            s.clone_into(&mut def.display.detail_title_key);
+        }
+    }
+    if let Some(dash) = obj.get("dashboard").and_then(j_as_obj) {
+        if let Some(secs) = dash.get("sections").and_then(j_as_arr) {
+            let built: Vec<ResourceDashboardSectionDefinition> = secs
+                .iter()
+                .filter_map(j_as_obj)
+                .map(|m| ResourceDashboardSectionDefinition {
+                    key: ResourceSectionKey::new(j_str_or(m, "key", "metrics")),
+                    title_key: j_str_or(m, "title_key", &j_str_or(m, "title", "")),
+                    description_key: j_str_or(
+                        m,
+                        "description_key",
+                        &j_str_or(m, "description", ""),
+                    ),
+                })
+                .collect();
+            def.dashboard.sections = SharedList::new(built);
+        }
+        if let Some(acts) = dash.get("actions").and_then(j_as_arr) {
+            let built: Vec<ResourceDashboardActionDefinition> = acts
+                .iter()
+                .filter_map(j_as_obj)
+                .map(|m| ResourceDashboardActionDefinition {
+                    location: DashboardActionLocation::new(j_str_or(m, "location", "header")),
+                    label_key: j_str_or(m, "label_key", &j_str_or(m, "label", "")),
+                    icon: j_str_or(m, "icon", ""),
+                    route_slot: ResourceRouteSlot::new(j_str_or(m, "route_slot", "")),
+                    route_name: j_str_or(m, "route_name", ""),
+                    filters: SharedList::default(),
+                })
+                .collect();
+            def.dashboard_actions = SharedList::new(built);
+        }
+    }
+    if let Some(mr) = obj.get("management_routes").and_then(j_as_obj) {
+        apply_route_set_json(&mut def.management_routes, mr);
+    }
+    if let Some(pr) = obj.get("public_routes").and_then(j_as_obj) {
+        apply_route_set_json(&mut def.public_routes, pr);
+    }
 }
 
 fn apply_list_and_detail_config(
@@ -1208,11 +1453,29 @@ fn parse_relation_def(m: &JsonValue) -> ResourceRelationDefinition {
             control: j_str_or(e, "control", ""),
             save_mode: j_str_or(e, "save_mode", "patch"),
             label_field: ResourceFieldKey::new(j_str_or(e, "label_field", "")),
+            order_field: ResourceFieldKey::new(j_str_or(e, "order_field", "")),
             minimum: j_i64(e, "minimum"),
             maximum: j_i64(e, "maximum"),
             ..Default::default()
         }
     });
+    let explicit_ops: Vec<String> = m.get("operations").and_then(j_as_arr).map_or_default(|arr| {
+        arr.iter()
+            .filter_map(|v| v.as_str().map(ToOwned::to_owned))
+            .collect()
+    });
+    let operations = if explicit_ops.is_empty() {
+        vec![
+            "select".to_owned(),
+            "link".to_owned(),
+            "replace".to_owned(),
+            "unlink".to_owned(),
+            "reorder".to_owned(),
+            "create_related".to_owned(),
+        ]
+    } else {
+        explicit_ops
+    };
     ResourceRelationDefinition {
         name: j_str_or(m, "name", ""),
         cardinality: j_str_or(m, "cardinality", "many_to_many"),
@@ -1220,6 +1483,7 @@ fn parse_relation_def(m: &JsonValue) -> ResourceRelationDefinition {
         discriminator: ResourceFieldKey::new(j_str_or(m, "discriminator", "")),
         targets,
         keys,
+        operations,
         editor,
         ..Default::default()
     }

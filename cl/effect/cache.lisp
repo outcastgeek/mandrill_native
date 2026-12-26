@@ -1,11 +1,30 @@
 ;;;; cl/effect/cache.lisp
 ;;;;
-;;;; Rust regional TTL `RegionalCache` (keeping cached payloads off SBCL's GC heap),
-;;;; scoped bounded `ResourcePool`, and batched deduplicating `RequestResolver`.
+;;;; Rust regional TTL `RegionalCache` (validated fail-closed through ACL2 Domain 17
+;;;; `cache-config-valid-p`, with observation/stats/refresh/single-flight coalescing),
+;;;; regional `WeakCache`, regional `DependencyCache`, scoped bounded `ResourcePool`,
+;;;; and batched deduplicating `RequestResolver`.
 
 (in-package #:effect)
 
-;; Rust Regional TTL Cache (`REGION_EVENT_RING`) ------------------------------
+;; Rust Regional TTL Cache (`effect::Cache`) ----------------------------------
+
+(def-enum CacheObservation (:prefix cache-observation :code-type :u32
+                            :json cl:nil :sql cl:nil :html cl:nil)
+  (CacheRetained :retained :code 0)
+  (CacheShared   :shared   :code 1)
+  (CacheLoaded   :loaded   :code 2))
+
+(def-record CacheStats (:eq cl:t :prefix cache-stats)
+  (:entries     :ufix)
+  (:total-bytes :ufix))
+
+(coalton-toplevel
+  (derive Eq)
+  (define-type CacheComputeBegin
+    "Outcome of `cache-get-or-compute-begin` single-flight admission."
+    (CacheComputeHit Octets CacheObservation)
+    (CacheComputeLeader U64)))
 
 (def-record RegionalCache (:accessors cl:nil)
   (:cache-rt              RuntimeHandle)
@@ -30,20 +49,48 @@
   :status cl:t
   :lisp (rt:ffi-cache-clear rt-raw))
 
+(def-ffi-effect cache-contains? ((cache RegionalCache) (key Octets) -> :bool)
+  :from-handle (cache .cache-rt)
+  :err RuntimeError :err-fn runtime-error-from-status :ctx "cache-contains"
+  :lisp (ffi:effect-cache-contains rt-raw key))
+
 (coalton-toplevel
+
+  (declare %validate-cache-bounds (UFix * UFix -> (Effect :r RuntimeError Unit)))
+  (define (%validate-cache-bounds max-entries max-total-bytes)
+    "Fail-closed validation through ACL2 Domain 17 guard-verified `cache-config-valid-p`."
+    (require (lisp (-> Boolean) (max-entries max-total-bytes)
+               (cl:not (cl:null (mandrill-formal-kernels:cache-config-valid-p
+                                 max-entries max-total-bytes))))
+             (RtInvalidConfig
+              "cache-configure rejected by ACL2 cache-config-valid-p: max-entries and max-total-bytes must be >= 1")))
 
   (declare cache-configure (HasRuntime :r => UFix * UFix * UFix -> (Effect :r RuntimeError RegionalCache)))
   (define (cache-configure max-entries max-total-bytes max-value-bytes)
     "Configure explicit entry count and total byte budget (`max-value-bytes` may be `0` for Rust two-phase sizing)."
     (do
-      (require (> max-entries 0)     (RtInvalidConfig "cache-configure: max-entries must be >= 1"))
-      (require (> max-total-bytes 0) (RtInvalidConfig "cache-configure: max-total-bytes must be >= 1"))
+      (%validate-cache-bounds max-entries max-total-bytes)
       (rt-h <- (eff-asks runtime-handle))
       (let rt-raw = (runtime-handle-raw rt-h))
       (from-ffi-rt runtime-error-from-status rt-raw "cache-configure"
         (fn () (lisp (-> (Result I32 Unit)) (rt-raw max-entries max-total-bytes)
                  (rt:ffi-status (rt:ffi-cache-configure rt-raw max-entries max-total-bytes)))))
       (eff-succeed (RegionalCache rt-h max-value-bytes))))
+
+  (declare cache-configure-ex (HasRuntime :r => UFix * UFix * Duration * UFix * UFix -> (Effect :r RuntimeError RegionalCache)))
+  (define (cache-configure-ex max-entries max-total-bytes default-ttl max-active max-value-bytes)
+    "Configure regional `effect::Cache` with explicit entries, bytes, default TTL, and active-loader bounds."
+    (let ((default-ttl-ms (duration-as-millis default-ttl)))
+      (do
+        (%validate-cache-bounds max-entries max-total-bytes)
+        (require (> max-active 0) (RtInvalidConfig "cache-configure-ex: max-active must be >= 1"))
+        (rt-h <- (eff-asks runtime-handle))
+        (let rt-raw = (runtime-handle-raw rt-h))
+        (from-ffi-rt runtime-error-from-status rt-raw "cache-configure-ex"
+          (fn () (lisp (-> (Result I32 Unit)) (rt-raw max-entries max-total-bytes default-ttl-ms max-active)
+                   (rt:ffi-status (rt:ffi-cache-configure-ex
+                                   rt-raw max-entries max-total-bytes default-ttl-ms max-active)))))
+        (eff-succeed (RegionalCache rt-h max-value-bytes)))))
 
   (declare cache-put (RegionalCache * Octets * Octets * Duration -> (Effect :r RuntimeError Unit)))
   (define (cache-put cache key val ttl)
@@ -54,6 +101,102 @@
         (from-ffi-rt runtime-error-from-status rt-raw "cache-put"
           (fn () (lisp (-> (Result I32 Unit)) (rt-raw key val ttl-ms)
                    (rt:ffi-status (rt:ffi-cache-put rt-raw key val ttl-ms))))))))
+
+  (declare cache-refresh (RegionalCache * Octets * Octets * Duration -> (Effect :r RuntimeError Unit)))
+  (define (cache-refresh cache key val ttl)
+    "Atomically refresh/replace a cache entry with updated bytes and TTL."
+    (let ((ttl-ms (duration-as-millis ttl))
+          (rt-raw (runtime-handle-raw (.cache-rt cache))))
+      (do
+        (require (> ttl-ms 0) (RtInvalidArg "cache-refresh: ttl must be >= 1 millisecond"))
+        (from-ffi-rt runtime-error-from-status rt-raw "cache-refresh"
+          (fn () (lisp (-> (Result I32 Unit)) (rt-raw key val ttl-ms)
+                   (rt:ffi-status (ffi:effect-cache-refresh rt-raw key val ttl-ms))))))))
+
+  (declare %decode-cache-observation (U32 -> CacheObservation))
+  (define (%decode-cache-observation code)
+    (match (cache-observation-from-code code)
+      ((Some obs) obs)
+      ((None)     CacheLoaded)))
+
+  (declare cache-get-observed (RegionalCache * Octets -> (Effect :r RuntimeError (Optional (Tuple Octets CacheObservation)))))
+  (define (cache-get-observed cache key)
+    "Read a cached entry alongside its `CacheObservation` (`CacheRetained`, `CacheShared`, or `CacheLoaded`), returning `None` on miss."
+    (let ((rt-raw (runtime-handle-raw (.cache-rt cache))))
+      (do
+        (opt-raw <- (from-ffi-rt-opt runtime-error-from-status rt-raw "cache-get-observed"
+                      (fn () (lisp (-> (Result I32 RawVal)) (rt-raw key)
+                               (cl:multiple-value-bind (st bytes obs)
+                                   (ffi:effect-cache-get-observed rt-raw key :capacity 0 :as-string cl:nil)
+                                 (cl:if (rt:ffi-status-ok-p st)
+                                        (rt:make-result-ok (cl:cons bytes obs))
+                                        (rt:make-result-err st)))))))
+        (eff-succeed
+         (map (fn (pair)
+                (Tuple (lisp (-> Octets) (pair) (cl:car pair))
+                       (%decode-cache-observation (lisp (-> U32) (pair) (cl:cdr pair)))))
+              opt-raw)))))
+
+  (declare cache-try-get (RegionalCache * Octets -> (Effect :r RuntimeError (Optional Octets))))
+  (define (cache-try-get cache key)
+    "Non-loading lookup via Rust `effect::Cache::try_get`, returning `(Some bytes)` on hit or `None` on miss."
+    (let ((rt-raw (runtime-handle-raw (.cache-rt cache))))
+      (do
+        (raw <- (from-ffi-rt runtime-error-from-status rt-raw "cache-try-get"
+                  (fn () (lisp (-> (Result I32 RawVal)) (rt-raw key)
+                           (cl:multiple-value-bind (st found-p bytes)
+                               (ffi:effect-cache-try-get rt-raw key :capacity 0 :as-string cl:nil)
+                             (cl:if (rt:ffi-status-ok-p st)
+                                    (rt:make-result-ok (cl:cons found-p bytes))
+                                    (rt:make-result-err st)))))))
+        (if (lisp (-> Boolean) (raw) (cl:not (cl:null (cl:car raw))))
+            (eff-succeed (Some (lisp (-> Octets) (raw) (cl:cdr raw))))
+            (eff-succeed None)))))
+
+  (declare cache-stats (RegionalCache -> (Effect :r RuntimeError CacheStats)))
+  (define (cache-stats cache)
+    "Report exact live entry count and total byte accounting after purging expired entries."
+    (let ((rt-raw (runtime-handle-raw (.cache-rt cache))))
+      (do
+        (raw <- (from-ffi-rt runtime-error-from-status rt-raw "cache-stats"
+                  (fn () (lisp (-> (Result I32 RawVal)) (rt-raw)
+                           (cl:multiple-value-bind (st entries total-bytes)
+                               (ffi:effect-cache-stats rt-raw)
+                             (cl:if (rt:ffi-status-ok-p st)
+                                    (rt:make-result-ok (cl:cons entries total-bytes))
+                                    (rt:make-result-err st)))))))
+        (eff-succeed (CacheStats (lisp (-> UFix) (raw) (cl:car raw))
+                                 (lisp (-> UFix) (raw) (cl:cdr raw)))))))
+
+  (declare cache-get-or-compute-begin (RegionalCache * Octets -> (Effect :r RuntimeError CacheComputeBegin)))
+  (define (cache-get-or-compute-begin cache key)
+    "Begin single-flight coalesced lookup/compute (`CacheComputeHit` on retained/shared hit, `CacheComputeLeader token` on miss)."
+    (let ((rt-raw (runtime-handle-raw (.cache-rt cache))))
+      (do
+        (raw <- (from-ffi-rt runtime-error-from-status rt-raw "cache-get-or-compute-begin"
+                  (fn () (lisp (-> (Result I32 RawVal)) (rt-raw key)
+                           (cl:multiple-value-bind (st bytes obs tok)
+                               (ffi:effect-cache-get-or-compute-begin
+                                rt-raw key :capacity 0 :as-string cl:nil)
+                             (cl:if (rt:ffi-status-ok-p st)
+                                    (rt:make-result-ok (cl:list bytes obs tok))
+                                    (rt:make-result-err st)))))))
+        (let tok = (lisp (-> U64) (raw) (cl:third raw)))
+        (if (> tok 0)
+            (eff-succeed (CacheComputeLeader tok))
+            (eff-succeed (CacheComputeHit
+                          (lisp (-> Octets) (raw) (cl:first raw))
+                          (%decode-cache-observation (lisp (-> U32) (raw) (cl:second raw)))))))))
+
+  (declare cache-get-or-compute-complete (RegionalCache * U64 * Octets * Duration * Boolean -> (Effect :r RuntimeError Unit)))
+  (define (cache-get-or-compute-complete cache token val ttl failed?)
+    "Complete or abort a single-flight compute token, waking all coalesced waiters."
+    (let ((rt-raw (runtime-handle-raw (.cache-rt cache)))
+          (ttl-ms (duration-as-millis ttl)))
+      (from-ffi-rt runtime-error-from-status rt-raw "cache-get-or-compute-complete"
+        (fn () (lisp (-> (Result I32 Unit)) (rt-raw token val ttl-ms failed?)
+                 (rt:ffi-status (ffi:effect-cache-get-or-compute-complete
+                                 rt-raw token val ttl-ms :failed failed?)))))))
 
   (declare cache-invalidate (RegionalCache * Octets -> (Effect :r RuntimeError Boolean)))
   (define (cache-invalidate cache key)
@@ -66,15 +209,154 @@
 
   (declare cache-get-or-compute (RegionalCache * Octets * Duration * (Effect :r RuntimeError Octets) -> (Effect :r RuntimeError Octets)))
   (define (cache-get-or-compute cache key ttl compute)
+    "Single-flight coalesced read-through backed by Rust `effect::Cache` + `Deferred`."
+    (let ((ttl-ms (duration-as-millis ttl)))
+      (do
+        (require (> ttl-ms 0) (RtInvalidArg "cache-get-or-compute: ttl must be >= 1 millisecond"))
+        (begin-res <- (cache-get-or-compute-begin cache key))
+        (match begin-res
+          ((CacheComputeHit bytes _) (eff-succeed bytes))
+          ((CacheComputeLeader token)
+           (eff-on-exit
+            compute
+            (fn (ex)
+              (match ex
+                ((Succeeded computed)
+                 (eff-ignore (cache-get-or-compute-complete cache token computed ttl False)))
+                (_
+                 (eff-ignore (cache-get-or-compute-complete cache token (octets-empty) ttl True))))))))))))
+
+;; Regional `WeakCache` & `DependencyCache` -----------------------------------
+
+(def-id WeakCache       :u64 :sealed cl:t :raw weak-cache-id :str cl:nil :sql cl:nil :html cl:nil :json cl:nil)
+(def-id DependencyCache :u64 :sealed cl:t :raw dep-cache-id  :str cl:nil :sql cl:nil :html cl:nil :json cl:nil)
+
+(coalton-toplevel
+
+  (declare weak-cache-create (HasRuntime :r => UFix * UFix -> (Effect :r RuntimeError WeakCache)))
+  (define (weak-cache-create associations active)
+    "Create a regional `effect::WeakCache` backed by `PreparedWeakCacheStorage`."
     (do
-      (hit <- (cache-get cache key))
-      (match hit
-        ((Some bytes) (eff-succeed bytes))
-        ((None)
-         (do
-           (computed <- compute)
-           (cache-put cache key computed ttl)
-           (eff-succeed computed)))))))
+      (require (> associations 0) (RtInvalidConfig "weak-cache-create: associations must be >= 1"))
+      (require (> active 0)       (RtInvalidConfig "weak-cache-create: active must be >= 1"))
+      (rt-raw <- (asks-rt runtime-handle))
+      (id <- (from-ffi-rt runtime-error-from-status rt-raw "weak-cache-create"
+               (fn () (lisp (-> (Result I32 U64)) (rt-raw associations active)
+                        (rt:ffi-result (ffi:effect-weak-cache-create rt-raw associations active))))))
+      (eff-succeed (%WeakCache id))))
+
+  (declare weak-cache-put-or-get (HasRuntime :r => WeakCache * String * Octets * Octets -> (Effect :r RuntimeError Octets)))
+  (define (weak-cache-put-or-get wc partition key val)
+    "Return existing weak-cached value in `partition` for `key`, or insert and return `val`."
+    (let ((wid (weak-cache-id wc)))
+      (do
+        (rt-raw <- (asks-rt runtime-handle))
+        (from-ffi-rt runtime-error-from-status rt-raw "weak-cache-put-or-get"
+          (fn () (lisp (-> (Result I32 Octets)) (rt-raw wid partition key val)
+                   (rt:ffi-result (ffi:effect-weak-cache-put-or-get
+                                   rt-raw wid partition key val :capacity 0 :as-string cl:nil))))))))
+
+  (declare weak-cache-invalidate (HasRuntime :r => WeakCache * Octets -> (Effect :r RuntimeError Unit)))
+  (define (weak-cache-invalidate wc key)
+    (let ((wid (weak-cache-id wc)))
+      (do
+        (rt-raw <- (asks-rt runtime-handle))
+        (from-ffi-rt runtime-error-from-status rt-raw "weak-cache-invalidate"
+          (fn () (lisp (-> (Result I32 Unit)) (rt-raw wid key)
+                   (rt:ffi-status (ffi:effect-weak-cache-invalidate rt-raw wid key))))))))
+
+  (declare weak-cache-destroy (HasRuntime :r => WeakCache -> (Effect :r RuntimeError Unit)))
+  (define (weak-cache-destroy wc)
+    (let ((wid (weak-cache-id wc)))
+      (do
+        (rt-raw <- (asks-rt runtime-handle))
+        (from-ffi-rt runtime-error-from-status rt-raw "weak-cache-destroy"
+          (fn () (lisp (-> (Result I32 Unit)) (rt-raw wid)
+                   (rt:ffi-status (ffi:effect-weak-cache-destroy rt-raw wid))))))))
+
+  (declare with-weak-cache (HasRuntime :r => UFix * UFix * (WeakCache -> (Effect :r RuntimeError :a)) -> (Effect :r RuntimeError :a)))
+  (define (with-weak-cache associations active use-fn)
+    "Bracket creating a regional `WeakCache` and destroying it uninterruptibly on every `Exit`."
+    (eff-bracket
+     (weak-cache-create associations active)
+     (fn (wc _) (eff-ignore (weak-cache-destroy wc)))
+     use-fn))
+
+  (declare dep-cache-create (HasRuntime :r => UFix * UFix * UFix -> (Effect :r RuntimeError DependencyCache)))
+  (define (dep-cache-create max-entries max-active max-deps)
+    "Create a regional `PreparedDependencyCache` backed by `PreparedDependencyStorage`."
+    (do
+      (require (> max-entries 0) (RtInvalidConfig "dep-cache-create: max-entries must be >= 1"))
+      (require (> max-active 0)  (RtInvalidConfig "dep-cache-create: max-active must be >= 1"))
+      (require (> max-deps 0)    (RtInvalidConfig "dep-cache-create: max-deps must be >= 1"))
+      (rt-raw <- (asks-rt runtime-handle))
+      (id <- (from-ffi-rt runtime-error-from-status rt-raw "dep-cache-create"
+               (fn () (lisp (-> (Result I32 U64)) (rt-raw max-entries max-active max-deps)
+                        (rt:ffi-result (ffi:effect-dep-cache-create rt-raw max-entries max-active max-deps))))))
+      (eff-succeed (%DependencyCache id))))
+
+  (declare dep-cache-set (HasRuntime :r => DependencyCache * Octets * Octets * (List Octets) -> (Effect :r RuntimeError Unit)))
+  (define (dep-cache-set dc key val deps)
+    "Store `key -> val` associated with explicit dependency identities `deps`."
+    (let ((did (dep-cache-id dc)))
+      (do
+        (rt-raw <- (asks-rt runtime-handle))
+        (from-ffi-rt runtime-error-from-status rt-raw "dep-cache-set"
+          (fn () (lisp (-> (Result I32 Unit)) (rt-raw did key val deps)
+                   (rt:ffi-status (ffi:effect-dep-cache-set rt-raw did key val deps))))))))
+
+  (declare dep-cache-get (HasRuntime :r => DependencyCache * Octets -> (Effect :r RuntimeError (Optional Octets))))
+  (define (dep-cache-get dc key)
+    (let ((did (dep-cache-id dc)))
+      (do
+        (rt-raw <- (asks-rt runtime-handle))
+        (from-ffi-rt-opt runtime-error-from-status rt-raw "dep-cache-get"
+          (fn () (lisp (-> (Result I32 Octets)) (rt-raw did key)
+                   (rt:ffi-result (ffi:effect-dep-cache-get rt-raw did key :capacity 0 :as-string cl:nil))))))))
+
+  (declare dep-cache-invalidate-key (HasRuntime :r => DependencyCache * Octets -> (Effect :r RuntimeError Unit)))
+  (define (dep-cache-invalidate-key dc key)
+    (let ((did (dep-cache-id dc)))
+      (do
+        (rt-raw <- (asks-rt runtime-handle))
+        (from-ffi-rt runtime-error-from-status rt-raw "dep-cache-invalidate-key"
+          (fn () (lisp (-> (Result I32 Unit)) (rt-raw did key)
+                   (rt:ffi-status (ffi:effect-dep-cache-invalidate-key rt-raw did key))))))))
+
+  (declare dep-cache-invalidate-dep (HasRuntime :r => DependencyCache * Octets -> (Effect :r RuntimeError Unit)))
+  (define (dep-cache-invalidate-dep dc dep)
+    (let ((did (dep-cache-id dc)))
+      (do
+        (rt-raw <- (asks-rt runtime-handle))
+        (from-ffi-rt runtime-error-from-status rt-raw "dep-cache-invalidate-dep"
+          (fn () (lisp (-> (Result I32 Unit)) (rt-raw did dep)
+                   (rt:ffi-status (ffi:effect-dep-cache-invalidate-dep rt-raw did dep))))))))
+
+  (declare dep-cache-clear (HasRuntime :r => DependencyCache -> (Effect :r RuntimeError Unit)))
+  (define (dep-cache-clear dc)
+    (let ((did (dep-cache-id dc)))
+      (do
+        (rt-raw <- (asks-rt runtime-handle))
+        (from-ffi-rt runtime-error-from-status rt-raw "dep-cache-clear"
+          (fn () (lisp (-> (Result I32 Unit)) (rt-raw did)
+                   (rt:ffi-status (ffi:effect-dep-cache-clear rt-raw did))))))))
+
+  (declare dep-cache-destroy (HasRuntime :r => DependencyCache -> (Effect :r RuntimeError Unit)))
+  (define (dep-cache-destroy dc)
+    (let ((did (dep-cache-id dc)))
+      (do
+        (rt-raw <- (asks-rt runtime-handle))
+        (from-ffi-rt runtime-error-from-status rt-raw "dep-cache-destroy"
+          (fn () (lisp (-> (Result I32 Unit)) (rt-raw did)
+                   (rt:ffi-status (ffi:effect-dep-cache-destroy rt-raw did))))))))
+
+  (declare with-dep-cache (HasRuntime :r => UFix * UFix * UFix * (DependencyCache -> (Effect :r RuntimeError :a)) -> (Effect :r RuntimeError :a)))
+  (define (with-dep-cache max-entries max-active max-deps use-fn)
+    "Bracket creating a regional `DependencyCache` and destroying it uninterruptibly on every `Exit`."
+    (eff-bracket
+     (dep-cache-create max-entries max-active max-deps)
+     (fn (dc _) (eff-ignore (dep-cache-destroy dc)))
+     use-fn)))
 
 ;; Bounded Scoped `ResourcePool :r :e :a` -------------------------------------
 

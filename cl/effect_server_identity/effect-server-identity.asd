@@ -13,6 +13,7 @@
   :version "0.1.0"
   :depends-on ("coalton"
                "mandrill-ffi"
+               "mandrill-formal-kernels"
                "effect"
                "effect-sql")
   :serial t
@@ -24,4 +25,5 @@
   ((:file "package")
    (:file "grants")
    (:file "policy")
-   (:file "endpoints")))
+   (:file "endpoints")
+   (:file "workflows")))

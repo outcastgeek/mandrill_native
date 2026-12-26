@@ -298,6 +298,97 @@
          (lisp (-> RawVal) (k v rest-alist) (cl:cons (cl:cons k v) rest-alist))))))
 
   ;; ---------------------------------------------------------------------------
+  ;; Lossless Structured Defect & Multi-Finalizer Metadata
+  ;; ---------------------------------------------------------------------------
+
+  (derive Eq)
+  (define-type DefectKind
+    "Distinguishes user-triggered defects from structured library defect codes."
+    UserDefect
+    (LibraryDefectCode String))
+
+  (derive Eq)
+  (define-struct DefectInfo
+    "Lossless structured defect metadata attached to `Defected` exits."
+    (defect-kind DefectKind)
+    (defect-message String))
+
+  (declare make-defect-info (DefectKind * String -> DefectInfo))
+  (define (make-defect-info kind msg) (DefectInfo kind msg))
+  (declare defect-info-kind (DefectInfo -> DefectKind))
+  (define (defect-info-kind info) (.defect-kind info))
+  (declare defect-info-message (DefectInfo -> String))
+  (define (defect-info-message info) (.defect-message info))
+
+  (derive Eq)
+  (define-type PrimaryOutcome
+    "Structured summary of the primary computation's outcome prior to cleanup failure."
+    PrimarySucceeded
+    (PrimaryFailed String)
+    (PrimaryDefected DefectInfo)
+    PrimaryInterrupted)
+
+  (derive Eq)
+  (define-type CleanupFailure
+    "Structured failure record for a single cleanup/finalizer execution."
+    (CleanupFailed String)
+    (CleanupDefected DefectInfo)
+    CleanupInterrupted)
+
+  (derive Eq)
+  (define-struct FinalizationInfo
+    "Lossless multi-finalizer failure metadata preserving primary outcome and ALL cleanup failures."
+    (finalization-primary PrimaryOutcome)
+    (finalization-failures (List CleanupFailure)))
+
+  (declare make-finalization-info (PrimaryOutcome * (List CleanupFailure) -> FinalizationInfo))
+  (define (make-finalization-info primary failures) (FinalizationInfo primary failures))
+  (declare finalization-info-primary (FinalizationInfo -> PrimaryOutcome))
+  (define (finalization-info-primary info) (.finalization-primary info))
+  (declare finalization-info-failures (FinalizationInfo -> (List CleanupFailure)))
+  (define (finalization-info-failures info) (.finalization-failures info))
+
+  (declare finalization-combine (FinalizationInfo * FinalizationInfo -> FinalizationInfo))
+  (define (finalization-combine a b)
+    "Combine two `FinalizationInfo` records preserving `a`'s primary outcome and ALL cleanup failures in order."
+    (FinalizationInfo (.finalization-primary a)
+                      (append (.finalization-failures a) (.finalization-failures b))))
+
+  (declare finalization-append-failure (FinalizationInfo * CleanupFailure -> FinalizationInfo))
+  (define (finalization-append-failure info failure)
+    "Append one `CleanupFailure` to `info` without losing earlier cleanup failures."
+    (FinalizationInfo (.finalization-primary info)
+                      (append (.finalization-failures info) (singleton failure))))
+
+  (declare %format-defect-info (DefectInfo -> String))
+  (define (%format-defect-info info)
+    (match (.defect-kind info)
+      ((UserDefect) (.defect-message info))
+      ((LibraryDefectCode code) (cat "[" code "] " (.defect-message info)))))
+
+  (declare %format-cleanup-failure (CleanupFailure -> String))
+  (define (%format-cleanup-failure cf)
+    (match cf
+      ((CleanupFailed msg)    (cat "failed: " msg))
+      ((CleanupDefected info) (cat "defected: " (%format-defect-info info)))
+      ((CleanupInterrupted)   "interrupted")))
+
+  (declare %join-cleanup-failures ((List CleanupFailure) -> String))
+  (define (%join-cleanup-failures cfs)
+    (match cfs
+      ((Nil) "")
+      ((Cons head (Nil)) (%format-cleanup-failure head))
+      ((Cons head rest)  (cat (%format-cleanup-failure head) "; " (%join-cleanup-failures rest)))))
+
+  (declare finalization-format (FinalizationInfo -> String))
+  (define (finalization-format info)
+    "Format a deterministic human-readable summary of all cleanup failures in `info`."
+    (let ((joined (%join-cleanup-failures (.finalization-failures info))))
+      (if (str-empty? joined)
+          "finalization failed"
+          (cat "finalization failed (" joined ")"))))
+
+  ;; ---------------------------------------------------------------------------
   ;; 5-Channel `Exit :e :a`
   ;; ---------------------------------------------------------------------------
 
@@ -309,6 +400,86 @@
     (Defected String)
     Interrupted
     (FinalizationFailed String))
+
+  (declare %preserve-exit-meta ((Exit :e1 :a1) * (Exit :e2 :a2) -> (Exit :e2 :a2)))
+  (define (%preserve-exit-meta src dst)
+    (lisp (-> (Exit :e2 :a2)) (src dst)
+      (rt:copy-exit-meta src dst)))
+
+  (declare exit-defected-with (DefectInfo -> (Exit :e :a)))
+  (define (exit-defected-with info)
+    "Construct a `Defected` exit carrying lossless `DefectInfo`."
+    (let ((ex (Defected (.defect-message info))))
+      (lisp (-> (Exit :e :a)) (ex info)
+        (rt:attach-exit-meta ex info))))
+
+  (declare exit-finalization-failed-with (FinalizationInfo -> (Exit :e :a)))
+  (define (exit-finalization-failed-with info)
+    "Construct a `FinalizationFailed` exit carrying lossless multi-finalizer `FinalizationInfo`."
+    (let ((ex (FinalizationFailed (finalization-format info))))
+      (lisp (-> (Exit :e :a)) (ex info)
+        (rt:attach-exit-meta ex info))))
+
+  (declare exit-defect-info ((Exit :e :a) -> (Optional DefectInfo)))
+  (define (exit-defect-info ex)
+    "Extract lossless `DefectInfo` from a `Defected` exit (defaults to `UserDefect` for plain `(Defected msg)`)."
+    (match ex
+      ((Defected msg)
+       (let ((meta (lisp (-> RawVal) (ex) (rt:lookup-exit-meta ex))))
+         (if (lisp (-> Boolean) (meta) (cl:not (cl:null meta)))
+             (Some (lisp (-> DefectInfo) (meta) meta))
+             (Some (DefectInfo UserDefect msg)))))
+      (_ None)))
+
+  (declare exit-finalization-info ((Exit :e :a) -> (Optional FinalizationInfo)))
+  (define (exit-finalization-info ex)
+    "Extract lossless multi-finalizer `FinalizationInfo` from a `FinalizationFailed` exit."
+    (match ex
+      ((FinalizationFailed msg)
+       (let ((meta (lisp (-> RawVal) (ex) (rt:lookup-exit-meta ex))))
+         (if (lisp (-> Boolean) (meta) (cl:not (cl:null meta)))
+             (Some (lisp (-> FinalizationInfo) (meta) meta))
+             (Some (FinalizationInfo PrimarySucceeded (singleton (CleanupFailed msg)))))))
+      (_ None)))
+
+  (declare %primary-outcome-from-exit ((Exit RawVal RawVal) -> PrimaryOutcome))
+  (define (%primary-outcome-from-exit ex)
+    (match ex
+      ((Succeeded _) PrimarySucceeded)
+      ((Failed e)    (PrimaryFailed (lisp (-> String) (e) (cl:format cl:nil "~A" e))))
+      ((Defected msg)
+       (PrimaryDefected (opt-or (DefectInfo UserDefect msg) (exit-defect-info ex))))
+      ((Interrupted) PrimaryInterrupted)
+      ((FinalizationFailed msg)
+       (match (exit-finalization-info ex)
+         ((Some info) (.finalization-primary info))
+         ((None)      (PrimaryFailed msg))))))
+
+  (declare %cleanup-failures-from-exit ((Exit RawVal RawVal) -> (List CleanupFailure)))
+  (define (%cleanup-failures-from-exit ex)
+    (match ex
+      ((Succeeded _) Nil)
+      ((Failed e)    (singleton (CleanupFailed (lisp (-> String) (e) (cl:format cl:nil "~A" e)))))
+      ((Defected msg)
+       (singleton (CleanupDefected (opt-or (DefectInfo UserDefect msg) (exit-defect-info ex)))))
+      ((Interrupted) (singleton CleanupInterrupted))
+      ((FinalizationFailed msg)
+       (match (exit-finalization-info ex)
+         ((Some info) (.finalization-failures info))
+         ((None)      (singleton (CleanupFailed msg)))))))
+
+  (declare %combine-ensuring-exits ((Exit RawVal RawVal) * (Exit RawVal RawVal) -> FinalizationInfo))
+  (define (%combine-ensuring-exits primary-ex fin-ex)
+    (let ((fin-failures (%cleanup-failures-from-exit fin-ex)))
+      (match primary-ex
+        ((FinalizationFailed _)
+         (match (exit-finalization-info primary-ex)
+           ((Some pinfo)
+            (finalization-combine pinfo (FinalizationInfo (.finalization-primary pinfo) fin-failures)))
+           ((None)
+            (FinalizationInfo (%primary-outcome-from-exit primary-ex) fin-failures))))
+        (_
+         (FinalizationInfo (%primary-outcome-from-exit primary-ex) fin-failures)))))
 
   (declare exit-succeeded? ((Exit :e :a) -> Boolean))
   (define (exit-succeeded? ex)
@@ -345,18 +516,18 @@
     (match ex
       ((Succeeded a) (Succeeded (f a)))
       ((Failed e) (Failed e))
-      ((Defected msg) (Defected msg))
+      ((Defected msg) (%preserve-exit-meta ex (Defected msg)))
       ((Interrupted) Interrupted)
-      ((FinalizationFailed msg) (FinalizationFailed msg))))
+      ((FinalizationFailed msg) (%preserve-exit-meta ex (FinalizationFailed msg)))))
 
   (declare exit-map-error ((:e -> :e2) * (Exit :e :a) -> (Exit :e2 :a)))
   (define (exit-map-error f ex)
     (match ex
       ((Succeeded a) (Succeeded a))
       ((Failed e) (Failed (f e)))
-      ((Defected msg) (Defected msg))
+      ((Defected msg) (%preserve-exit-meta ex (Defected msg)))
       ((Interrupted) Interrupted)
-      ((FinalizationFailed msg) (FinalizationFailed msg))))
+      ((FinalizationFailed msg) (%preserve-exit-meta ex (FinalizationFailed msg)))))
 
   (define-instance (Functor (Exit :e))
     (define (map f ex)
@@ -367,9 +538,9 @@
       (match ex
         ((Succeeded a) (Succeeded (fa a)))
         ((Failed e) (Failed (fe e)))
-        ((Defected msg) (Defected msg))
+        ((Defected msg) (%preserve-exit-meta ex (Defected msg)))
         ((Interrupted) Interrupted)
-        ((FinalizationFailed msg) (FinalizationFailed msg)))))
+        ((FinalizationFailed msg) (%preserve-exit-meta ex (FinalizationFailed msg))))))
 
   (declare exit-fold ((:a -> :out) * (:e -> :out) * (String -> :out) * (Void -> :out) * (String -> :out) * (Exit :e :a) -> :out))
   (define (exit-fold on-ok on-fail on-defect on-interrupt on-fin-fail ex)
@@ -418,10 +589,17 @@
           (ff (the (String -> (Exit RawVal RawVal)) FinalizationFailed))
           (insp (the ((Exit RawVal RawVal) -> RawVal) %inspect-exit))
           (ok-fn (the (RawVal -> (Result I32 RawVal)) Ok))
-          (err-fn (the (I32 -> (Result I32 RawVal)) Err)))
+          (err-fn (the (I32 -> (Result I32 RawVal)) Err))
+          (lib-def-fn (the (String * String -> DefectInfo)
+                           (fn (code msg) (DefectInfo (LibraryDefectCode code) msg))))
+          (comb-ens-fn (the ((Exit RawVal RawVal) * (Exit RawVal RawVal) -> FinalizationInfo)
+                            %combine-ensuring-exits))
+          (fmt-fin-fn (the (FinalizationInfo -> String) finalization-format)))
       (progn
         (lisp (-> RawVal) (s f d i ff insp)
           (rt:register-exit-kit s f d i ff insp))
+        (lisp (-> RawVal) (lib-def-fn comb-ens-fn fmt-fin-fn)
+          (rt:register-exit-meta-kit lib-def-fn comb-ens-fn fmt-fin-fn))
         (lisp (-> RawVal) (ok-fn err-fn)
           (rt:register-result-kit ok-fn err-fn))
         Unit))))

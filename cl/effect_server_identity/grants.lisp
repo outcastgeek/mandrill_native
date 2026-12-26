@@ -21,7 +21,10 @@
   (ffi:+mandrill-status-io-error+           IdentityIoError)
   (ffi:+mandrill-status-protocol-error+     IdentityProtocolError)
   (ffi:+mandrill-status-internal-defect+    IdentityInternalDefect)
-  (ffi:+mandrill-status-subsystem-disabled+ IdentitySubsystemDisabled))
+  (ffi:+mandrill-status-subsystem-disabled+ IdentitySubsystemDisabled)
+  (ffi:+mandrill-status-requires-two-factor+ IdentityRequiresTwoFactor)
+  (ffi:+mandrill-status-missing-capability+ IdentityMissingCapability)
+  (ffi:+mandrill-status-stale-grant+        IdentityStaleGrant))
 
 (coalton-toplevel
 
@@ -36,6 +39,18 @@
   (declare identity-error-conflict? (IdentityError -> Boolean))
   (define (identity-error-conflict? err)
     (match err ((IdentityConflict _) True) (_ False)))
+
+  (declare identity-error-requires-two-factor? (IdentityError -> Boolean))
+  (define (identity-error-requires-two-factor? err)
+    (match err ((IdentityRequiresTwoFactor _) True) (_ False)))
+
+  (declare identity-error-missing-capability? (IdentityError -> Boolean))
+  (define (identity-error-missing-capability? err)
+    (match err ((IdentityMissingCapability _) True) (_ False)))
+
+  (declare identity-error-stale-grant? (IdentityError -> Boolean))
+  (define (identity-error-stale-grant? err)
+    (match err ((IdentityStaleGrant _) True) (_ False)))
 
   ;; Wire grant bit indices (`MandrillIdentityGrantKind`) ----------------------
 

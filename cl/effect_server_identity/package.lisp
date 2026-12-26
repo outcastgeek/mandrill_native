@@ -18,7 +18,14 @@
    ;; never calls `mandrill-ffi:*` directly.
    #:identity-init
    #:identity-init-with-config
+   #:identity-init-with-config-v2
+   #:identity-config-v2
+   #:make-identity-config-v2
+   #:identity-keyring-status
    #:+mandrill-status-ok+
+   #:+mandrill-status-requires-two-factor+
+   #:+mandrill-status-missing-capability+
+   #:+mandrill-status-stale-grant+
    #:+mandrill-cookie-same-site-lax+
    #:+mandrill-cookie-same-site-strict+
    #:+mandrill-cookie-same-site-none+
@@ -27,11 +34,32 @@
    #:+mandrill-grant-protected-request+
    #:+mandrill-grant-permission+
    #:+mandrill-grant-role+
-   #:+mandrill-grant-scope+)
+   #:+mandrill-grant-scope+
+   #:+mandrill-identity-ui-register+
+   #:+mandrill-identity-ui-login+
+   #:+mandrill-identity-ui-logout+
+   #:+mandrill-identity-ui-forgot-password+
+   #:+mandrill-identity-ui-reset-password+
+   #:+mandrill-identity-ui-resend-confirmation-email+
+   #:+mandrill-identity-ui-confirm-email+
+   #:+mandrill-identity-ui-manage-info+
+   #:+mandrill-identity-ui-manage-two-factor+
+   #:+mandrill-identity-ui-manage-passkeys+
+   #:+mandrill-identity-ui-manage-external-logins+
+   #:+mandrill-identity-ui-manage-personal-data+
+   #:+mandrill-identity-ui-lockout+
+   #:+mandrill-identity-ui-access-denied+)
   (:export
    #:identity-init
    #:identity-init-with-config
+   #:identity-init-with-config-v2
+   #:identity-config-v2
+   #:make-identity-config-v2
+   #:identity-keyring-status
    #:+mandrill-status-ok+
+   #:+mandrill-status-requires-two-factor+
+   #:+mandrill-status-missing-capability+
+   #:+mandrill-status-stale-grant+
    #:+mandrill-cookie-same-site-lax+
    #:+mandrill-cookie-same-site-strict+
    #:+mandrill-cookie-same-site-none+
@@ -40,7 +68,21 @@
    #:+mandrill-grant-protected-request+
    #:+mandrill-grant-permission+
    #:+mandrill-grant-role+
-   #:+mandrill-grant-scope+))
+   #:+mandrill-grant-scope+
+   #:+mandrill-identity-ui-register+
+   #:+mandrill-identity-ui-login+
+   #:+mandrill-identity-ui-logout+
+   #:+mandrill-identity-ui-forgot-password+
+   #:+mandrill-identity-ui-reset-password+
+   #:+mandrill-identity-ui-resend-confirmation-email+
+   #:+mandrill-identity-ui-confirm-email+
+   #:+mandrill-identity-ui-manage-info+
+   #:+mandrill-identity-ui-manage-two-factor+
+   #:+mandrill-identity-ui-manage-passkeys+
+   #:+mandrill-identity-ui-manage-external-logins+
+   #:+mandrill-identity-ui-manage-personal-data+
+   #:+mandrill-identity-ui-lockout+
+   #:+mandrill-identity-ui-access-denied+))
 
 (defpackage #:effect-server-identity
   (:nicknames #:effect-identity)
@@ -50,6 +92,7 @@
    (#:rt #:effect-internal)
    (#:sql #:effect-sql)
    (#:ffi #:mandrill-ffi)
+   (#:fk #:mandrill-formal-kernels)
    (#:str #:coalton/string))
   (:export
    ;; Nominal actor, optimistic-locking, & policy-revision types (`grants.lisp`)
@@ -89,6 +132,9 @@
    #:IdentityProtocolError
    #:IdentitySubsystemDisabled
    #:IdentityInternalDefect
+   #:IdentityRequiresTwoFactor
+   #:IdentityMissingCapability
+   #:IdentityStaleGrant
    #:IdentityUnexpectedStatus
    #:identity-error-from-status
    #:identity-error-message
@@ -96,6 +142,9 @@
    #:identity-error-unauthorized?
    #:identity-error-forbidden?
    #:identity-error-conflict?
+   #:identity-error-requires-two-factor?
+   #:identity-error-missing-capability?
+   #:identity-error-stale-grant?
 
    ;; Distinct nominal `identity_rs` grant types (ALL constructors sealed!) (`grants.lisp`)
    #:SelfGrant
@@ -241,4 +290,158 @@
    #:FlashPeeked
    #:flash-result-message
    #:flash-result-set-cookie
-   #:identity-session-flash))
+   #:identity-session-flash
+
+   ;; Phase R14 + Domain 21 ACL2-certified workflows (`workflows.lisp`)
+   #:IdentitySameSite
+   #:SameSiteLax
+   #:SameSiteStrict
+   #:SameSiteNone
+   #:IdentityConfig
+   #:default-identity-config
+   #:identity-config-auth-cookie
+   #:identity-config-flash-cookie
+   #:identity-config-cookie-path
+   #:identity-config-session-ttl-secs
+   #:identity-config-recent-auth-window-secs
+   #:identity-config-pbkdf2-iterations
+   #:identity-config-same-site
+   #:identity-config-cookie-secure?
+   #:identity-config-lockout-on-failure?
+   #:IdentityConfigV2
+   #:default-identity-config-v2
+   #:identity-config-v2-base
+   #:identity-config-v2-password-min-length
+   #:identity-config-v2-password-require-digit?
+   #:identity-config-v2-password-require-lower?
+   #:identity-config-v2-password-require-upper?
+   #:identity-config-v2-password-require-non-alnum?
+   #:identity-config-v2-password-required-unique-chars
+   #:identity-config-v2-lockout-max-failed-attempts
+   #:identity-config-v2-lockout-allowed-for-new-users?
+   #:identity-config-v2-lockout-default-secs
+   #:identity-config-v2-require-confirmed-email?
+   #:identity-config-v2-require-confirmed-phone?
+   #:identity-config-v2-require-unique-email?
+   #:identity-config-v2-challenge-capacity
+   #:identity-config-v2-admission-limit
+   #:identity-config-v2-crypto-workers
+   #:identity-config-v2-cookie-http-only?
+   #:identity-config-v2-enable-durable-sessions?
+   #:identity-config-v2-role-claim-type
+   #:identity-config-v2-name-claim-type
+   #:identity-config-v2-user-id-claim-type
+   #:identity-config-v2-permission-claim-type
+   #:validate-identity-config
+   #:validate-identity-config-v2
+   #:identity-init-with-config
+   #:identity-init-with-config-v2
+
+   #:IdentityKeyState
+   #:KeyPending
+   #:KeyActive
+   #:KeyDecryptOnly
+   #:KeyRevoked
+   #:identity-key-state-valid?
+   #:identity-key-can-encrypt?
+   #:identity-key-can-decrypt?
+   #:identity-key-transition-valid?
+
+   #:IdentityLoginOutcome
+   #:LoginRejected
+   #:LoginPendingTwoFactor
+   #:LoginCompleted
+   #:LoginLockedOut
+   #:identity-login-step
+   #:identity-login-mints-session?
+   #:identity-mfa-complete-step
+   #:identity-recovery-code-usable?
+   #:identity-session-valid?
+
+   #:IdentityAuthorityDecision
+   #:AuthAllow
+   #:AuthMissingCapability
+   #:AuthMissingGrant
+   #:AuthStalePolicy
+   #:AuthStaleConcurrency
+   #:AuthMissingProtectedRequest
+   #:AuthStaleGrant
+   #:identity-authority-decide
+   #:identity-page-limit-valid?
+   #:identity-scoped-record-emitted?
+
+   ;; Sealed R14 outcome/enrollment/bearer records (raw constructors NOT exported!)
+   #:IdentityKeyringStatus
+   #:keyring-status-active-key-id
+   #:keyring-status-active-count
+   #:keyring-status-decrypt-only-count
+   #:keyring-status-revoked-count
+   #:keyring-status-total-rotations
+   #:IdentityPending2fa
+   #:pending-2fa-token
+   #:MfaEnrollment
+   #:mfa-enrollment-shared-key
+   #:mfa-enrollment-recovery-codes
+   #:BearerTokens
+   #:bearer-access-token
+   #:bearer-refresh-token
+
+   #:ScopedAccountItem
+   #:scoped-account-id
+   #:scoped-account-username
+   #:scoped-account-email
+   #:scoped-account-email-confirmed?
+   #:scoped-account-two-factor-enabled?
+   #:ScopedAccountsPage
+   #:scoped-accounts-items
+   #:scoped-accounts-has-next?
+   #:scoped-accounts-next-cursor
+   #:ScopedRoleItem
+   #:scoped-role-id
+   #:scoped-role-name
+   #:ScopedRolesPage
+   #:scoped-roles-items
+   #:scoped-roles-has-next?
+   #:scoped-roles-next-cursor
+
+   #:IdentityUiPage
+   #:UiRegister
+   #:UiLogin
+   #:UiLogout
+   #:UiForgotPassword
+   #:UiResetPassword
+   #:UiResendConfirmationEmail
+   #:UiConfirmEmail
+   #:UiManageInfo
+   #:UiManageTwoFactor
+   #:UiManagePasskeys
+   #:UiManageExternalLogins
+   #:UiManagePersonalData
+   #:UiLockout
+   #:UiAccessDenied
+   #:identity-ui-page-code
+
+   ;; R14 workflow `Effect` operations
+   #:identity-auth-outcome-cookie
+   #:identity-auth-outcome-pending-2fa
+   #:identity-keyring-rotate
+   #:identity-keyring-revoke
+   #:identity-keyring-status
+   #:identity-keyring-protect
+   #:identity-keyring-unprotect
+   #:identity-change-password
+   #:identity-generate-email-token
+   #:identity-confirm-email
+   #:identity-mfa-enable-totp
+   #:identity-mfa-verify-totp
+   #:identity-mfa-consume-recovery-code
+   #:identity-passkey-login-options
+   #:identity-passkey-login
+   #:identity-external-login
+   #:identity-bearer-issue
+   #:identity-bearer-refresh
+   #:identity-bearer-logout
+   #:identity-personal-data-job
+   #:identity-accounts-page-scoped
+   #:identity-roles-page-scoped
+   #:identity-render-ui-page))

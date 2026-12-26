@@ -64,6 +64,7 @@
    (#:eff #:effect)
    (#:rt #:effect-internal)
    (#:ffi #:mandrill-ffi)
+   (#:fk #:mandrill-formal-kernels)
    (#:int #:effect-sql-internal)
    (#:str #:coalton/string))
   (:export
@@ -96,11 +97,18 @@
    #:SqlMigrationError
    #:SqlSubsystemDisabled
    #:SqlInternalDefect
+   #:SqlRowLimit
+   #:SqlMaintenanceRequired
+   #:SqlReplicaNotAuthoritative
    #:SqlUnexpectedStatus
    #:sql-error-from-status
    #:sql-commit-error-from-status
    #:sql-error-mvcc-conflict?
    #:sql-error-commit-outcome-unknown?
+   #:sql-error-row-limit?
+   #:sql-error-maintenance-required?
+   #:sql-error-replica-not-authoritative?
+   #:sql-error-distinct-code
    #:sql-error-retryable?
    #:sql-error-message
    #:sql-error->status
@@ -110,6 +118,37 @@
    #:sql-pool-id
    #:sql-pool-url
    #:sql-pool-mvcc-enabled?
+   #:sql-pool-read-only?
+   #:SqlPragma
+   #:make-sql-pragma
+   #:sql-pragma-key
+   #:sql-pragma-value
+   #:SqlPoolOpenConfig
+   #:make-sql-pool-open-config
+   #:default-sql-pool-open-config
+   #:sql-pool-open-config-url
+   #:sql-pool-open-config-vfs
+   #:sql-pool-open-config-encryption-cipher
+   #:sql-pool-open-config-encryption-hexkey
+   #:sql-pool-open-config-sync-remote-url
+   #:sql-pool-open-config-sync-auth-token
+   #:sql-pool-open-config-sync-client-name
+   #:sql-pool-open-config-pragmas
+   #:sql-pool-open-config-busy-timeout-ms
+   #:sql-pool-open-config-acquire-timeout-ms
+   #:sql-pool-open-config-idle-timeout-ms
+   #:sql-pool-open-config-max-lifetime-ms
+   #:sql-pool-open-config-sync-long-poll-timeout-ms
+   #:sql-pool-open-config-max-connections
+   #:sql-pool-open-config-min-connections
+   #:sql-pool-open-config-flags
+   #:sql-pool-open-config-experimental-features-mask
+   #:sql-pool-open-config-statement-cache-capacity
+   #:sql-pool-open-config-sync-flags
+   #:sql-pool-open-config-prepared-sessions
+   #:sql-pool-open-config-prepared-row-lanes
+   #:sql-pool-open-config-prepared-rows-per-lane
+   #:sql-pool-open-config-max-rows-limit
    #:SqlTx
    #:sql-tx-id
    #:sql-tx-mode
@@ -117,16 +156,73 @@
    #:sql-rowset-id
    #:sql-rowset-row-count
    #:sql-rowset-col-count
+   #:SqlCursor
+   #:sql-cursor-id
+   #:sql-cursor-max-rows
+   #:sql-cursor-rows-yielded
    #:SqlExecResult
    #:make-sql-exec-result
    #:sql-exec-rows-affected
    #:sql-exec-last-insert-rowid
+   #:SqlMigrationDirection
+   #:SqlMigUp
+   #:SqlMigDown
+   #:sql-migration-direction-code
+   #:sql-migration-direction-from-code
+   #:MigrationSpecV2
+   #:make-migration-spec-v2
+   #:migration-spec-v2-version
+   #:migration-spec-v2-description
+   #:migration-spec-v2-up-sql
+   #:migration-spec-v2-down-sql
+   #:migration-spec-v2-reversible?
+   #:migration-spec-v2-no-tx?
+   #:migration-spec-v2-from-entry
+   #:migration-catalog->v2
+   #:DirtyMigrationInfo
+   #:make-dirty-migration-info
+   #:dirty-migration-has-dirty?
+   #:dirty-migration-direction
+   #:dirty-migration-version
+   #:dirty-migration-name
+   #:dirty-migration-checksum
    #:SqlMigrationPlan
    #:make-sql-migration-plan
    #:sql-migration-plan-id
    #:sql-migration-plan-pending-count
    #:sql-migration-plan-has-dirty?
    #:sql-migration-plan-dirty-version
+   #:MigrationPlanDetail
+   #:make-migration-plan-detail
+   #:migration-plan-detail-id
+   #:migration-plan-detail-pending-count
+   #:migration-plan-detail-dirty
+   #:migration-plan-detail-down-versions
+   #:SqlObservationSnapshot
+   #:make-sql-observation-snapshot
+   #:sql-obs-completed
+   #:sql-obs-succeeded
+   #:sql-obs-failed
+   #:sql-obs-defected
+   #:sql-obs-interrupted
+   #:sql-obs-cleanup-failed
+   #:sql-obs-diagnostics-recorded
+   #:sql-obs-last-duration-ns
+   #:sql-obs-last-result-count
+   #:sql-obs-has-last-result-count?
+   #:sql-obs-last-operation
+   #:sql-obs-op-counts
+   #:SqlVerificationQuery
+   #:make-sql-verification-query
+   #:sql-verification-query-name
+   #:sql-verification-query-sql
+   #:sql-verification-query-check-expected-params?
+   #:sql-verification-query-expected-params
+   #:SqlVerificationReport
+   #:make-sql-verification-report
+   #:sql-verification-report-migrations-applied
+   #:sql-verification-report-queries-verified
+   #:sql-verification-report-reversibility-verified?
 
    ;; Typed reversible migration catalog (`types.lisp`)
    #:SqlMigrationEntry
@@ -182,10 +278,18 @@
    #:verified-query-col-non-null?
 
    ;; Pool lifecycle (`ops.lisp`)
+   #:validate-pool-open-config
+   #:validate-journal-name
+   #:validate-migration-step-gate
+   #:cursor-row-step-allowed?
+   #:cursor-can-settle-tx?
+   #:cursor-can-close-pool?
    #:pool-open
    #:pool-open-mvcc
+   #:pool-open-with-config
    #:pool-close
    #:with-pool
+   #:with-pool-config
    #:with-pool-spec
    #:pool-acquire-scoped
 
@@ -195,6 +299,14 @@
    #:migrate-down-steps
    #:migrate-plan
    #:migrate-recover
+   #:migrate-up-v2
+   #:migrate-down-v2
+   #:migrate-plan-v2
+   #:migrate-recover-v2
+
+   ;; Redacted telemetry & isolated catalog verification (`ops.lisp`)
+   #:sql-telemetry-snapshot
+   #:sql-verify-catalog
 
    ;; Scoped async Turso MVCC transactions & savepoints (`ops.lisp`)
    #:tx-begin
@@ -222,7 +334,16 @@
    #:pool-exec-query-one
    #:pool-exec-query-optional
    #:pool-exec-statement
+   #:cursor-open
+   #:cursor-next
+   #:cursor-close
+   #:with-cursor
+   #:pool-cursor-open
+   #:with-pool-cursor
    #:stream-cursor
+   #:stream-cursor-bounded
+   #:pool-stream-cursor
+   #:pool-stream-cursor-bounded
 
    ;; Compile-time Turso `sqlx::Executor::describe()` macros, first-imposition ops, & registry (`macros.lisp`)
    #:def-migrations

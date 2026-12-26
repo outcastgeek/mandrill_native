@@ -27,6 +27,43 @@
                do (replace digest flat-octets :start2 start :end2 (+ start +sha256-digest-bytes+))
                collect digest)))))
 
+(defun %read-batch-u32-le (octets pos)
+  (logior (aref octets pos)
+          (ash (aref octets (+ pos 1)) 8)
+          (ash (aref octets (+ pos 2)) 16)
+          (ash (aref octets (+ pos 3)) 24)))
+
+(defun unpack-compress-batch (flat-octets expected-count ok-fn err-fn)
+  "Unpack Rust's `[count: u32 LE][len_0: u32 LE][bytes_0]...` Zstd compress-batch frame."
+  (let ((total (length flat-octets)))
+    (when (< total 4)
+      (return-from unpack-compress-batch
+        (coalton:call-coalton-function err-fn "compress batch payload truncated before item count")))
+    (let ((count (%read-batch-u32-le flat-octets 0))
+          (pos 4)
+          (items nil))
+      (when (/= count expected-count)
+        (return-from unpack-compress-batch
+          (coalton:call-coalton-function
+           err-fn (format nil "compress batch count mismatch: expected ~D, got ~D" expected-count count))))
+      (dotimes (_ count)
+        (when (> (+ pos 4) total)
+          (return-from unpack-compress-batch
+            (coalton:call-coalton-function err-fn "compress batch payload truncated before item length")))
+        (let ((item-len (%read-batch-u32-le flat-octets pos)))
+          (incf pos 4)
+          (when (> (+ pos item-len) total)
+            (return-from unpack-compress-batch
+              (coalton:call-coalton-function err-fn "compress batch payload truncated inside item bytes")))
+          (let ((vec (make-array item-len :element-type '(unsigned-byte 8))))
+            (replace vec flat-octets :start2 pos :end2 (+ pos item-len))
+            (incf pos item-len)
+            (push vec items))))
+      (when (/= pos total)
+        (return-from unpack-compress-batch
+          (coalton:call-coalton-function err-fn "compress batch payload contains trailing unconsumed bytes")))
+      (coalton:call-coalton-function ok-fn (nreverse items)))))
+
 ;; Bounded SBCL `sb-thread` CPU worker pool ------------------------------------
 
 (defstruct (fifo-queue (:conc-name %fifo-))

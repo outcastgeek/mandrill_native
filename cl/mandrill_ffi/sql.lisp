@@ -341,3 +341,380 @@ Returns `(values status col-name-or-nil)`."
 
 (defun sql-tx-rollback-to-savepoint-async (runtime tx-id name op-id)
   (with-utf8-foreign-slice (n-ptr n-len name) (%sql-tx-rollback-to-savepoint-async runtime tx-id n-ptr n-len op-id)))
+
+;; Phase R13 Full `crates/effect_sql` Config, Cursor, Migrator v2, Telemetry, & Verification
+
+(defstruct sql-pool-open-config
+  (url "" :type string)
+  (vfs "" :type string)
+  (encryption-cipher "" :type string)
+  (encryption-hexkey "" :type string)
+  (sync-remote-url "" :type string)
+  (sync-auth-token "" :type string)
+  (sync-client-name "" :type string)
+  (pragmas nil :type list)
+  (busy-timeout-ms 5000 :type (unsigned-byte 64))
+  (acquire-timeout-ms 0 :type (unsigned-byte 64))
+  (idle-timeout-ms 0 :type (unsigned-byte 64))
+  (max-lifetime-ms 0 :type (unsigned-byte 64))
+  (sync-long-poll-timeout-ms 0 :type (unsigned-byte 64))
+  (max-connections 4 :type (unsigned-byte 32))
+  (min-connections 0 :type (unsigned-byte 32))
+  (flags (logior +mandrill-sql-flag-create-if-missing+ +mandrill-sql-flag-foreign-keys+) :type (unsigned-byte 32))
+  (experimental-features-mask 0 :type (unsigned-byte 32))
+  (statement-cache-capacity 100 :type (unsigned-byte 32))
+  (sync-flags 0 :type (unsigned-byte 32))
+  (prepared-sessions 0 :type (unsigned-byte 32))
+  (prepared-row-lanes 0 :type (unsigned-byte 32))
+  (prepared-rows-per-lane 0 :type (unsigned-byte 32))
+  (max-rows-limit 0 :type (unsigned-byte 32)))
+
+(defstruct sql-dirty-migration-info
+  (has-dirty nil :type boolean)
+  (direction +mandrill-sql-mig-dir-up+ :type (unsigned-byte 32))
+  (version 0 :type integer)
+  (name "" :type string)
+  (checksum "" :type string))
+
+(defstruct sql-observation-snapshot
+  (completed 0 :type (unsigned-byte 64))
+  (succeeded 0 :type (unsigned-byte 64))
+  (failed 0 :type (unsigned-byte 64))
+  (defected 0 :type (unsigned-byte 64))
+  (interrupted 0 :type (unsigned-byte 64))
+  (cleanup-failed 0 :type (unsigned-byte 64))
+  (diagnostics-recorded 0 :type (unsigned-byte 64))
+  (last-duration-ns 0 :type (unsigned-byte 64))
+  (last-result-count 0 :type (unsigned-byte 64))
+  (has-last-result-count nil :type boolean)
+  (last-operation 0 :type (unsigned-byte 32))
+  (op-counts (make-array 9 :element-type '(unsigned-byte 64) :initial-element 0)))
+
+(defstruct sql-verification-query-spec
+  (name "" :type string)
+  (sql "" :type string)
+  (check-expected-params nil :type boolean)
+  (expected-params 0 :type (unsigned-byte 32)))
+
+(defstruct sql-verification-report
+  (migrations-applied 0 :type (unsigned-byte 64))
+  (queries-verified 0 :type (unsigned-byte 64))
+  (reversibility-verified nil :type boolean))
+
+(defun call-with-sql-migrations-v2 (migrations fn)
+  (declare (type function fn))
+  (let ((count (length migrations)))
+    (if (zerop count)
+        (funcall fn (cffi:null-pointer) 0)
+        (let ((acquired nil))
+          (unwind-protect
+               (cffi:with-foreign-object (arr '(:struct mandrill-sql-migration-spec-v2) count)
+                 (let ((idx 0))
+                   (map nil
+                        (lambda (raw)
+                          (let* ((mig (normalize-migration-spec raw))
+                                 (m-ptr (cffi:mem-aptr arr '(:struct mandrill-sql-migration-spec-v2) idx)))
+                            (set-foreign-slots! m-ptr mandrill-sql-migration-spec-v2
+                              (version (sql-migration-spec-version mig))
+                              (reversible (if (sql-migration-spec-reversible mig) 1 0))
+                              (no-tx (if (sql-migration-spec-no-tx mig) 1 0)))
+                            (dolist (pair (list (cons 'description (sql-migration-spec-description mig))
+                                                (cons 'up-sql (sql-migration-spec-up-sql mig))
+                                                (cons 'down-sql (sql-migration-spec-down-sql mig))))
+                              (let ((buf (alloc-borrowed-slice!
+                                          (cffi:foreign-slot-pointer
+                                           m-ptr '(:struct mandrill-sql-migration-spec-v2) (car pair))
+                                          (cdr pair))))
+                                (when buf (push buf acquired))))
+                            (incf idx)))
+                        migrations))
+                 (funcall fn arr count))
+            (dolist (buf acquired) (release-scratch-buffer buf)))))))
+
+(defun call-with-sql-verification-queries (queries fn)
+  (declare (type function fn))
+  (let ((count (length queries)))
+    (if (zerop count)
+        (funcall fn (cffi:null-pointer) 0)
+        (let ((acquired nil))
+          (unwind-protect
+               (cffi:with-foreign-object (arr '(:struct mandrill-sql-verification-query-spec) count)
+                 (let ((idx 0))
+                   (map nil
+                        (lambda (q)
+                          (let ((q-ptr (cffi:mem-aptr arr '(:struct mandrill-sql-verification-query-spec) idx)))
+                            (set-foreign-slots! q-ptr mandrill-sql-verification-query-spec
+                              (check-expected-params (if (sql-verification-query-spec-check-expected-params q) 1 0))
+                              (expected-params (sql-verification-query-spec-expected-params q)))
+                            (dolist (pair (list (cons 'name (sql-verification-query-spec-name q))
+                                                (cons 'sql (sql-verification-query-spec-sql q))))
+                              (let ((buf (alloc-borrowed-slice!
+                                          (cffi:foreign-slot-pointer
+                                           q-ptr '(:struct mandrill-sql-verification-query-spec) (car pair))
+                                          (cdr pair))))
+                                (when buf (push buf acquired))))
+                            (incf idx)))
+                        queries))
+                 (funcall fn arr count))
+            (dolist (buf acquired) (release-scratch-buffer buf)))))))
+
+(defun %call-with-sql-migrate-request (pool-id journal migrations count allow-maintenance-p step-applied-p fn)
+  (declare (type function fn))
+  (with-utf8-foreign-slice (j-ptr j-len (or journal ""))
+    (call-with-sql-migrations-v2 migrations
+      (lambda (m-ptr m-count)
+        (cffi:with-foreign-object (req '(:struct mandrill-sql-migrate-request))
+          (set-foreign-slots! req mandrill-sql-migrate-request
+            (pool-id pool-id)
+            (:slice journal j-ptr j-len)
+            (migrations-ptr m-ptr)
+            (migration-count m-count)
+            (count count)
+            (allow-maintenance (if allow-maintenance-p 1 0))
+            (step-applied (if step-applied-p 1 0)))
+          (funcall fn req))))))
+
+;; 11 New R13 C-ABI Entrypoints (`c_api_sql.rs`) ------------------------------
+
+(def-rt-cfun "mandrill_sql_pool_open_with_config" %sql-pool-open-with-config
+  ((runtime :pointer) (config-ptr :pointer) (out-pool-id :pointer)))
+
+(def-rt-cfun "mandrill_sql_migrate_up_v2_async" %sql-migrate-up-v2-async
+  ((runtime :pointer) (req-ptr :pointer) (op-id :uint64)))
+
+(def-rt-cfun "mandrill_sql_migrate_down_v2_async" %sql-migrate-down-v2-async
+  ((runtime :pointer) (req-ptr :pointer) (op-id :uint64)))
+
+(def-rt-cfun "mandrill_sql_migrate_plan_v2_async" %sql-migrate-plan-v2-async
+  ((runtime :pointer) (req-ptr :pointer) (op-id :uint64)))
+
+(def-rt-cfun "mandrill_sql_migrate_recover_v2_async" %sql-migrate-recover-v2-async
+  ((runtime :pointer) (req-ptr :pointer) (op-id :uint64)))
+
+(def-rt-cfun "mandrill_sql_take_migration_plan_detail" %sql-take-migration-plan-detail
+  ((runtime :pointer) (plan-id :uint64)
+   (out-pending-count :pointer) (out-dirty-info :pointer)
+   (out-down-versions-ptr :pointer) (out-down-versions-cap mandrill-usize)
+   (out-down-versions-len :pointer)))
+
+(def-rt-cfun "mandrill_sql_cursor_open_async" %sql-cursor-open-async
+  ((runtime :pointer) (spec-ptr :pointer) (op-id :uint64)))
+
+(def-rt-cfun "mandrill_sql_cursor_next_async" %sql-cursor-next-async
+  ((runtime :pointer) (cursor-id :uint64) (op-id :uint64)))
+
+(def-rt-cfun "mandrill_sql_cursor_close" %sql-cursor-close
+  ((runtime :pointer) (cursor-id :uint64)))
+
+(def-rt-cfun "mandrill_sql_telemetry_snapshot" %sql-telemetry-snapshot
+  ((runtime :pointer) (out-snapshot :pointer)))
+
+(def-rt-cfun "mandrill_sql_verify_catalog" %sql-verify-catalog
+  ((runtime :pointer) (req-ptr :pointer) (out-report :pointer)))
+
+;; High-Level Phase R13 Wrappers ----------------------------------------------
+
+(defun sql-pool-open-with-config (runtime config)
+  "Open a Turso SQL pool using a full `sql-pool-open-config`.
+Returns `(values status pool-id-or-nil)`."
+  (with-foreign-slices ((u-p u-l (sql-pool-open-config-url config))
+                        (v-p v-l (sql-pool-open-config-vfs config))
+                        (ec-p ec-l (sql-pool-open-config-encryption-cipher config))
+                        (eh-p eh-l (sql-pool-open-config-encryption-hexkey config))
+                        (sr-p sr-l (sql-pool-open-config-sync-remote-url config))
+                        (sa-p sa-l (sql-pool-open-config-sync-auth-token config))
+                        (sc-p sc-l (sql-pool-open-config-sync-client-name config)))
+    (with-header-pairs (pr-ptr pr-len (sql-pool-open-config-pragmas config))
+      (cffi:with-foreign-object (raw '(:struct mandrill-sql-pool-open-config))
+        (set-foreign-slots! raw mandrill-sql-pool-open-config
+          (:slice url u-p u-l)
+          (:slice vfs v-p v-l)
+          (:slice encryption-cipher ec-p ec-l)
+          (:slice encryption-hexkey eh-p eh-l)
+          (:slice sync-remote-url sr-p sr-l)
+          (:slice sync-auth-token sa-p sa-l)
+          (:slice sync-client-name sc-p sc-l)
+          (pragmas-ptr pr-ptr)
+          (pragmas-len pr-len)
+          (busy-timeout-ms (sql-pool-open-config-busy-timeout-ms config))
+          (acquire-timeout-ms (sql-pool-open-config-acquire-timeout-ms config))
+          (idle-timeout-ms (sql-pool-open-config-idle-timeout-ms config))
+          (max-lifetime-ms (sql-pool-open-config-max-lifetime-ms config))
+          (sync-long-poll-timeout-ms (sql-pool-open-config-sync-long-poll-timeout-ms config))
+          (max-connections (sql-pool-open-config-max-connections config))
+          (min-connections (sql-pool-open-config-min-connections config))
+          (flags (sql-pool-open-config-flags config))
+          (experimental-features-mask (sql-pool-open-config-experimental-features-mask config))
+          (statement-cache-capacity (sql-pool-open-config-statement-cache-capacity config))
+          (sync-flags (sql-pool-open-config-sync-flags config))
+          (prepared-sessions (sql-pool-open-config-prepared-sessions config))
+          (prepared-row-lanes (sql-pool-open-config-prepared-row-lanes config))
+          (prepared-rows-per-lane (sql-pool-open-config-prepared-rows-per-lane config))
+          (max-rows-limit (sql-pool-open-config-max-rows-limit config)))
+        (with-out-scalar (out-id :uint64)
+          (%sql-pool-open-with-config runtime raw out-id))))))
+
+(defun sql-migrate-up-v2-async (runtime pool-id journal migrations op-id &key allow-maintenance)
+  "Submit a v2 forward migration request (custom journal, `no-tx`, maintenance guard) onto `EventRing`."
+  (%call-with-sql-migrate-request pool-id journal migrations 0 allow-maintenance nil
+    (lambda (req) (%sql-migrate-up-v2-async runtime req op-id))))
+
+(defun sql-migrate-down-v2-async (runtime pool-id journal migrations count op-id &key allow-maintenance)
+  "Submit a v2 rollback migration request of COUNT steps onto `EventRing`."
+  (%call-with-sql-migrate-request pool-id journal migrations count allow-maintenance nil
+    (lambda (req) (%sql-migrate-down-v2-async runtime req op-id))))
+
+(defun sql-migrate-plan-v2-async (runtime pool-id journal migrations op-id &key (down-steps 0))
+  "Submit a v2 migration plan inspection request onto `EventRing` (`down-steps` sets `DownPlan` step count)."
+  (%call-with-sql-migrate-request pool-id journal migrations down-steps nil nil
+    (lambda (req) (%sql-migrate-plan-v2-async runtime req op-id))))
+
+(defun sql-migrate-recover-v2-async (runtime pool-id journal migrations step-applied-p op-id &key allow-maintenance)
+  "Submit a v2 dirty migration recovery request onto `EventRing`."
+  (%call-with-sql-migrate-request pool-id journal migrations 0 allow-maintenance step-applied-p
+    (lambda (req) (%sql-migrate-recover-v2-async runtime req op-id))))
+
+(defun %unpack-dirty-migration-info (raw)
+  (cffi:with-foreign-slots ((has-dirty direction version name-len checksum-len)
+                            raw (:struct mandrill-sql-dirty-migration-info))
+    (let* ((name-ptr (cffi:foreign-slot-pointer raw '(:struct mandrill-sql-dirty-migration-info) 'name))
+           (ck-ptr (cffi:foreign-slot-pointer raw '(:struct mandrill-sql-dirty-migration-info) 'checksum))
+           (safe-name-len (min name-len 256))
+           (safe-ck-len (min checksum-len 64)))
+      (make-sql-dirty-migration-info
+       :has-dirty (not (zerop has-dirty))
+       :direction direction
+       :version version
+       :name (read-foreign-utf8-string name-ptr safe-name-len)
+       :checksum (read-foreign-utf8-string ck-ptr safe-ck-len)))))
+
+(defun sql-take-migration-plan-detail (runtime plan-id &key (down-versions-capacity 0))
+  "Take and remove a detailed migration plan snapshot for PLAN-ID using two-phase sizing.
+Returns `(values status pending-count dirty-info down-versions-list)`."
+  (let ((cap (or down-versions-capacity 0))
+        (retries-left 2))
+    (cffi:with-foreign-objects ((out-pending 'mandrill-usize)
+                                (out-dirty '(:struct mandrill-sql-dirty-migration-info))
+                                (out-len 'mandrill-usize))
+      (loop
+        (setf (cffi:mem-ref out-pending 'mandrill-usize) 0
+              (cffi:mem-ref out-len 'mandrill-usize) 0)
+        (let ((status 0)
+              (needed 0)
+              (pending 0)
+              (dirty-info nil)
+              (versions nil))
+          (if (zerop cap)
+              (progn
+                (setf status (%sql-take-migration-plan-detail
+                              runtime plan-id out-pending out-dirty
+                              (cffi:null-pointer) 0 out-len)
+                      needed (cffi:mem-ref out-len 'mandrill-usize))
+                (when (= status +mandrill-status-ok+)
+                  (setf pending (cffi:mem-ref out-pending 'mandrill-usize)
+                        dirty-info (%unpack-dirty-migration-info out-dirty)
+                        versions nil)))
+              (cffi:with-foreign-object (ver-arr :int64 cap)
+                (setf status (%sql-take-migration-plan-detail
+                              runtime plan-id out-pending out-dirty
+                              ver-arr cap out-len)
+                      needed (cffi:mem-ref out-len 'mandrill-usize))
+                (when (= status +mandrill-status-ok+)
+                  (setf pending (cffi:mem-ref out-pending 'mandrill-usize)
+                        dirty-info (%unpack-dirty-migration-info out-dirty)
+                        versions (loop for i below needed
+                                       collect (cffi:mem-aref ver-arr :int64 i))))))
+          (cond
+            ((= status +mandrill-status-ok+)
+             (return (values status pending dirty-info versions)))
+            ((and (plusp retries-left)
+                  (= status +mandrill-status-memory-underbudget+)
+                  (> needed cap))
+             (decf retries-left)
+             (setf cap needed))
+            (t
+             (return (values status 0 nil nil)))))))))
+
+(defun sql-cursor-open-async (runtime pool-id tx-id sql-text op-id &key params (max-rows 0))
+  "Submit a non-blocking streaming `NativeCursor` open onto `EventRing` (`flags = 5`).
+Pass `tx-id = 0` for a pool-level cursor."
+  (with-utf8-foreign-slice (s-ptr s-len sql-text)
+    (call-with-sql-params params
+      (lambda (p-ptr p-count)
+        (cffi:with-foreign-object (spec '(:struct mandrill-sql-cursor-open-spec))
+          (set-foreign-slots! spec mandrill-sql-cursor-open-spec
+            (pool-id pool-id)
+            (tx-id tx-id)
+            (:slice sql s-ptr s-len)
+            (params-ptr p-ptr)
+            (param-count p-count)
+            (max-rows max-rows))
+          (%sql-cursor-open-async runtime spec op-id))))))
+
+(defun sql-cursor-next-async (runtime cursor-id op-id)
+  "Advance an open `NativeCursor` by one row onto `EventRing`."
+  (%sql-cursor-next-async runtime cursor-id op-id))
+
+(defun sql-cursor-close (runtime cursor-id)
+  "Close and release an open `NativeCursor`."
+  (%sql-cursor-close runtime cursor-id))
+
+(defun sql-telemetry-snapshot (runtime)
+  "Snapshot redacted `SqlObservation` telemetry counters.
+Returns `(values status sql-observation-snapshot-or-nil)`."
+  (cffi:with-foreign-object (raw '(:struct mandrill-sql-observation-snapshot))
+    (let ((st (%sql-telemetry-snapshot runtime raw)))
+      (if (= st +mandrill-status-ok+)
+          (cffi:with-foreign-slots ((completed succeeded failed defected interrupted
+                                     cleanup-failed diagnostics-recorded
+                                     last-duration-ns last-result-count
+                                     has-last-result-count last-operation)
+                                    raw (:struct mandrill-sql-observation-snapshot))
+            (let ((op-arr (make-array 9 :element-type '(unsigned-byte 64) :initial-element 0))
+                  (op-ptr (cffi:foreign-slot-pointer raw '(:struct mandrill-sql-observation-snapshot) 'op-counts)))
+              (dotimes (i 9)
+                (setf (aref op-arr i) (cffi:mem-aref op-ptr :uint64 i)))
+              (values st
+                      (make-sql-observation-snapshot
+                       :completed completed
+                       :succeeded succeeded
+                       :failed failed
+                       :defected defected
+                       :interrupted interrupted
+                       :cleanup-failed cleanup-failed
+                       :diagnostics-recorded diagnostics-recorded
+                       :last-duration-ns last-duration-ns
+                       :last-result-count last-result-count
+                       :has-last-result-count (not (zerop has-last-result-count))
+                       :last-operation last-operation
+                       :op-counts op-arr))))
+          (values st nil)))))
+
+(defun sql-verify-catalog (runtime journal migrations queries &key (verify-reversibility t))
+  "Verify a migration catalog and optional query list against an isolated in-memory Turso database.
+Returns `(values status sql-verification-report-or-nil)`."
+  (with-utf8-foreign-slice (j-ptr j-len (or journal ""))
+    (call-with-sql-migrations-v2 migrations
+      (lambda (m-ptr m-count)
+        (call-with-sql-verification-queries queries
+          (lambda (q-ptr q-count)
+            (cffi:with-foreign-objects ((req '(:struct mandrill-sql-verify-catalog-request))
+                                        (rep '(:struct mandrill-sql-verification-report)))
+              (set-foreign-slots! req mandrill-sql-verify-catalog-request
+                (:slice journal j-ptr j-len)
+                (migrations-ptr m-ptr)
+                (migration-count m-count)
+                (queries-ptr q-ptr)
+                (query-count q-count)
+                (verify-reversibility (if verify-reversibility 1 0))
+                (pad 0))
+              (let ((st (%sql-verify-catalog runtime req rep)))
+                (if (= st +mandrill-status-ok+)
+                    (cffi:with-foreign-slots ((migrations-applied queries-verified reversibility-verified)
+                                              rep (:struct mandrill-sql-verification-report))
+                      (values st
+                              (make-sql-verification-report
+                               :migrations-applied migrations-applied
+                               :queries-verified queries-verified
+                               :reversibility-verified (not (zerop reversibility-verified)))))
+                    (values st nil))))))))))

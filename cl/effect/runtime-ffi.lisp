@@ -19,6 +19,16 @@
 (defvar *exit-finalization-failed-ctor* nil)
 (defvar *exit-inspect-fn* nil)
 
+;; Lossless structured `DefectInfo` / `FinalizationInfo` weak-key metadata table
+(defvar *exit-metadata-table*
+  #+sbcl (make-hash-table :test 'eq :weakness :key :synchronized t)
+  #-sbcl (make-hash-table :test 'eq)
+  "Weak-key side table attaching lossless `DefectInfo` / `FinalizationInfo` to `Exit` objects (0 leaks).")
+
+(defvar *exit-make-lib-defect-fn* nil)
+(defvar *exit-combine-ensuring-fn* nil)
+(defvar *exit-format-fin-info-fn* nil)
+
 (defvar *effect-unwrap-fn* nil)
 (defvar *effect-wrap-fn* nil)
 
@@ -49,6 +59,31 @@
         *exit-inspect-fn* inspect-fn)
   t)
 
+(defun register-exit-meta-kit (make-lib-defect-fn combine-ensuring-fn format-fin-info-fn)
+  "Register lossless `DefectInfo` / `FinalizationInfo` builders & combiners from `exit.lisp`."
+  (setf *exit-make-lib-defect-fn* make-lib-defect-fn
+        *exit-combine-ensuring-fn* combine-ensuring-fn
+        *exit-format-fin-info-fn* format-fin-info-fn)
+  t)
+
+(defun attach-exit-meta (exit-obj meta)
+  "Attach lossless structured metadata META to EXIT-OBJ and return EXIT-OBJ."
+  (when (and exit-obj meta)
+    (setf (gethash exit-obj *exit-metadata-table*) meta))
+  exit-obj)
+
+(defun lookup-exit-meta (exit-obj)
+  "Return attached lossless metadata for EXIT-OBJ, or NIL."
+  (when exit-obj
+    (gethash exit-obj *exit-metadata-table*)))
+
+(defun copy-exit-meta (src-exit dst-exit)
+  "Copy any attached lossless metadata from SRC-EXIT onto DST-EXIT and return DST-EXIT."
+  (let ((meta (lookup-exit-meta src-exit)))
+    (when meta
+      (attach-exit-meta dst-exit meta)))
+  dst-exit)
+
 (defun register-effect-kit (unwrap-fn wrap-fn unit-val)
   "Register Coalton `Effect` wrapper/unwrapper and true `Unit` value."
   (setf *effect-unwrap-fn* unwrap-fn
@@ -61,8 +96,8 @@
   (setf *async-event-ctor* ctor-fn)
   t)
 
-(declaim (inline make-exit-succeeded make-exit-failed make-exit-defected
-                 make-exit-interrupted make-exit-finalization-failed
+(declaim (inline make-exit-succeeded make-exit-failed
+                 make-exit-interrupted
                  inspect-exit unwrap-effect wrap-effect))
 
 (defun make-exit-succeeded (value)
@@ -71,21 +106,38 @@
 (defun make-exit-failed (err)
   (coalton:call-coalton-function *exit-failed-ctor* err))
 
-(defun make-exit-defected (msg)
-  (coalton:call-coalton-function *exit-defected-ctor*
-                                 (if (stringp msg) msg (princ-to-string msg))))
+(defun make-exit-defected (msg &optional defect-info)
+  (let* ((str (if (stringp msg) msg (princ-to-string msg)))
+         (ex (coalton:call-coalton-function *exit-defected-ctor* str)))
+    (if defect-info (attach-exit-meta ex defect-info) ex)))
+
+(defun make-exit-library-defect (code msg)
+  (let* ((str (if (stringp msg) msg (princ-to-string msg)))
+         (info (when *exit-make-lib-defect-fn*
+                 (coalton:call-coalton-function *exit-make-lib-defect-fn* code str))))
+    (make-exit-defected str info)))
 
 (defun make-exit-interrupted ()
   *exit-interrupted-val*)
 
-(defun make-exit-finalization-failed (msg)
-  (coalton:call-coalton-function *exit-finalization-failed-ctor*
-                                 (if (stringp msg) msg (princ-to-string msg))))
+(defun make-exit-finalization-failed (msg &optional fin-info)
+  (let* ((str (if (stringp msg) msg (princ-to-string msg)))
+         (ex (coalton:call-coalton-function *exit-finalization-failed-ctor* str)))
+    (if fin-info (attach-exit-meta ex fin-info) ex)))
 
 (defun inspect-exit (exit-val)
   "Return `(values tag payload)` where `tag` is one of :SUCCEEDED :FAILED :DEFECTED :INTERRUPTED :FINALIZATION-FAILED."
   (let ((cell (coalton:call-coalton-function *exit-inspect-fn* exit-val)))
     (values (car cell) (cdr cell))))
+
+(defun build-ensuring-finalization-exit (primary-exit fin-exit)
+  "Combine PRIMARY-EXIT and failed FIN-EXIT into a lossless multi-finalizer `FinalizationFailed` exit."
+  (if (and *exit-combine-ensuring-fn* *exit-format-fin-info-fn*)
+      (let* ((info (coalton:call-coalton-function *exit-combine-ensuring-fn* primary-exit fin-exit))
+             (summary (coalton:call-coalton-function *exit-format-fin-info-fn* info)))
+        (make-exit-finalization-failed summary info))
+      (multiple-value-bind (tag payload) (inspect-exit fin-exit)
+        (make-exit-finalization-failed (format nil "finalizer failed (~A): ~A" tag payload)))))
 
 (defun unwrap-effect (eff)
   (coalton:call-coalton-function *effect-unwrap-fn* eff))
@@ -167,14 +219,150 @@
     (mandrill-ffi:budget-config cfg-or-plist)
     (list (apply #'mandrill-ffi:make-budget-config cfg-or-plist))))
 
+(defun ensure-runtime-policy-config (policy-or-plist)
+  (cond
+    ((null policy-or-plist) nil)
+    ((mandrill-ffi:runtime-policy-config-p policy-or-plist) policy-or-plist)
+    ((listp policy-or-plist) (apply #'mandrill-ffi:make-runtime-policy-config policy-or-plist))
+    (t (error "Expected runtime-policy-config, plist, or NIL, got ~S" policy-or-plist))))
+
+(defun validate-budget-config-fields (cfg-or-plist &key (min-process 0) (min-ring 0)
+                                                        (min-tokio 0) (min-rayon 0) (root-total 0))
+  "Validate all 24 fields of a `budget-config` struct or plist through the ACL2 Domain 16
+guard-verified kernel `mandrill-formal-kernels:validate-budget-config-kernel` BEFORE crossing FFI."
+  (flet ((field (struct-reader key)
+           (etypecase cfg-or-plist
+             (mandrill-ffi:budget-config (funcall struct-reader cfg-or-plist))
+             (list (getf cfg-or-plist key 0)))))
+    (mandrill-formal-kernels:validate-budget-config-kernel
+     (field #'mandrill-ffi:budget-config-process-bytes :process-bytes)
+     (field #'mandrill-ffi:budget-config-event-ring-capacity :event-ring-capacity)
+     (field #'mandrill-ffi:budget-config-event-ring-producers :event-ring-producers)
+     (field #'mandrill-ffi:budget-config-event-ring-takers :event-ring-takers)
+     (field #'mandrill-ffi:budget-config-panic-message-bytes :panic-message-bytes)
+     (field #'mandrill-ffi:budget-config-event-ring-bytes :event-ring-bytes)
+     (field #'mandrill-ffi:budget-config-tokio-workers :tokio-workers)
+     (field #'mandrill-ffi:budget-config-tokio-task-admission :tokio-task-admission)
+     (field #'mandrill-ffi:budget-config-tokio-blocking-admission :tokio-blocking-admission)
+     (field #'mandrill-ffi:budget-config-tokio-timers :tokio-timers)
+     (field #'mandrill-ffi:budget-config-tokio-bytes :tokio-bytes)
+     (field #'mandrill-ffi:budget-config-rayon-workers :rayon-workers)
+     (field #'mandrill-ffi:budget-config-rayon-admission :rayon-admission)
+     (field #'mandrill-ffi:budget-config-rayon-bytes :rayon-bytes)
+     (field #'mandrill-ffi:budget-config-server-bytes :server-bytes)
+     (field #'mandrill-ffi:budget-config-html-bytes :html-bytes)
+     (field #'mandrill-ffi:budget-config-cms-bytes :cms-bytes)
+     (field #'mandrill-ffi:budget-config-sql-bytes :sql-bytes)
+     (field #'mandrill-ffi:budget-config-identity-bytes :identity-bytes)
+     (field #'mandrill-ffi:budget-config-web-bytes :web-bytes)
+     (field #'mandrill-ffi:budget-config-otel-bytes :otel-bytes)
+     (field #'mandrill-ffi:budget-config-tracing-bytes :tracing-bytes)
+     (field #'mandrill-ffi:budget-config-error-detail-bytes :error-detail-bytes)
+     (field #'mandrill-ffi:budget-config-diagnostic-capacity :diagnostic-capacity)
+     min-process min-ring min-tokio min-rayon root-total)))
+
+(defun validate-runtime-policy-fields (policy-or-plist)
+  "Validate all 16 integer fields + prefix NUL safety of a `runtime-policy-config` struct or plist
+through the ACL2 Domain 16 guard-verified kernel `mandrill-formal-kernels:validate-runtime-policy-kernel`."
+  (when (null policy-or-plist)
+    (return-from validate-runtime-policy-fields (list :ok :valid)))
+  (flet ((field (struct-reader key default)
+           (etypecase policy-or-plist
+             (mandrill-ffi:runtime-policy-config (funcall struct-reader policy-or-plist))
+             (list (getf policy-or-plist key default)))))
+    (let ((res (mandrill-formal-kernels:validate-runtime-policy-kernel
+                (field #'mandrill-ffi:runtime-policy-config-memory-policy
+                       :memory-policy mandrill-ffi:+mandrill-memory-policy-bounded-allocation+)
+                (field #'mandrill-ffi:runtime-policy-config-custom-alignment :custom-alignment 0)
+                (field #'mandrill-ffi:runtime-policy-config-provider-drain-observers
+                       :provider-drain-observers mandrill-ffi:+default-provider-drain-observers+)
+                (field #'mandrill-ffi:runtime-policy-config-event-ring-cleanup-entries
+                       :event-ring-cleanup-entries mandrill-ffi:+default-event-ring-cleanup-entries+)
+                (field #'mandrill-ffi:runtime-policy-config-run-frames-cancellation-listeners
+                       :run-frames-cancellation-listeners mandrill-ffi:+default-run-frames-cancellation-listeners+)
+                (field #'mandrill-ffi:runtime-policy-config-run-frames-child-groups :run-frames-child-groups 0)
+                (field #'mandrill-ffi:runtime-policy-config-panic-message-overflow
+                       :panic-message-overflow mandrill-ffi:+mandrill-panic-overflow-utf8-prefix+)
+                (field #'mandrill-ffi:runtime-policy-config-inflight-capacity :inflight-capacity 0)
+                (field #'mandrill-ffi:runtime-policy-config-teardown-task-abort-ms
+                       :teardown-task-abort-ms mandrill-ffi:+default-teardown-task-abort-ms+)
+                (field #'mandrill-ffi:runtime-policy-config-teardown-drain-timeout-ms
+                       :teardown-drain-timeout-ms mandrill-ffi:+default-teardown-drain-timeout-ms+)
+                (field #'mandrill-ffi:runtime-policy-config-diagnostic-overflow
+                       :diagnostic-overflow mandrill-ffi:+mandrill-diag-overflow-discard-oldest+)
+                (field #'mandrill-ffi:runtime-policy-config-tokio-max-blocking-threads :tokio-max-blocking-threads 0)
+                (field #'mandrill-ffi:runtime-policy-config-tokio-worker-stack-bytes :tokio-worker-stack-bytes 0)
+                (field #'mandrill-ffi:runtime-policy-config-tokio-thread-keep-alive-ms :tokio-thread-keep-alive-ms 0)
+                (field #'mandrill-ffi:runtime-policy-config-install-os-signal-cancel :install-os-signal-cancel 0)
+                (field #'mandrill-ffi:runtime-policy-config-rayon-stack-bytes :rayon-stack-bytes 0)))
+          (prefix (field #'mandrill-ffi:runtime-policy-config-rayon-thread-name-prefix
+                         :rayon-thread-name-prefix "")))
+      (cond
+        ((not (eq (first res) :ok)) res)
+        ((not (and (stringp prefix) (not (find (code-char 0) prefix))))
+         (list :err :invalid-rayon-thread-name-prefix))
+        (t res)))))
+
+(defun %budget-kernel-reason->status (reason)
+  (if (member reason '(:process-underbudget :event-ring-underbudget :tokio-underbudget
+                       :rayon-underbudget :partition-sum-exceeds-root-total)
+              :test #'eq)
+      mandrill-ffi:+mandrill-status-memory-underbudget+
+      mandrill-ffi:+mandrill-status-invalid-config+))
+
 (defun ffi-status-ok-p (status)
   (= status mandrill-ffi:+mandrill-status-ok+))
 
 (defun ffi-status-code->keyword (status)
   (mandrill-ffi:status-keyword status))
 
+(defun ffi-compute-demand (budget-config-or-plist)
+  "Validate BUDGET-CONFIG-OR-PLIST with ACL2 Domain 16 kernel before calling `compute-demand`."
+  (let ((check (validate-budget-config-fields budget-config-or-plist)))
+    (if (not (eq (first check) :ok))
+        (values (%budget-kernel-reason->status (second check)) nil)
+        (mandrill-ffi:compute-demand (ensure-budget-config budget-config-or-plist)))))
+
+(defun ffi-compute-demand-with-policy (budget-config-or-plist &optional policy-or-plist)
+  "Validate budget & policy with ACL2 Domain 16 kernels before calling `compute-demand-with-policy`."
+  (let ((bcheck (validate-budget-config-fields budget-config-or-plist))
+        (pcheck (validate-runtime-policy-fields policy-or-plist)))
+    (cond
+      ((not (eq (first bcheck) :ok))
+       (values (%budget-kernel-reason->status (second bcheck)) nil))
+      ((not (eq (first pcheck) :ok))
+       (values mandrill-ffi:+mandrill-status-invalid-config+ nil))
+      (t
+       (mandrill-ffi:compute-demand-with-policy
+        (ensure-budget-config budget-config-or-plist)
+        (ensure-runtime-policy-config policy-or-plist))))))
+
 (defun ffi-runtime-create (budget-config-or-plist)
-  (mandrill-ffi:runtime-create (ensure-budget-config budget-config-or-plist)))
+  "Validate BUDGET-CONFIG-OR-PLIST with ACL2 Domain 16 kernel before creating `MandrillRuntime`."
+  (let ((check (validate-budget-config-fields budget-config-or-plist)))
+    (if (not (eq (first check) :ok))
+        (values (%budget-kernel-reason->status (second check)) nil)
+        (mandrill-ffi:runtime-create (ensure-budget-config budget-config-or-plist)))))
+
+(defun ffi-runtime-create-with-policy (budget-config-or-plist &optional policy-or-plist)
+  "Validate budget & policy with ACL2 Domain 16 kernels before creating `MandrillRuntime`."
+  (let ((bcheck (validate-budget-config-fields budget-config-or-plist))
+        (pcheck (validate-runtime-policy-fields policy-or-plist)))
+    (cond
+      ((not (eq (first bcheck) :ok))
+       (values (%budget-kernel-reason->status (second bcheck)) nil))
+      ((not (eq (first pcheck) :ok))
+       (values mandrill-ffi:+mandrill-status-invalid-config+ nil))
+      (t
+       (mandrill-ffi:runtime-create-with-policy
+        (ensure-budget-config budget-config-or-plist)
+        (ensure-runtime-policy-config policy-or-plist))))))
+
+(defun ffi-op-cancel (runtime-handle op-id)
+  "Cooperatively cancel active Rust operation OP-ID (returns `+mandrill-status-invalid-arg+` on null handle)."
+  (if (or (null runtime-handle) (cffi:null-pointer-p runtime-handle) (<= op-id 0))
+      mandrill-ffi:+mandrill-status-invalid-arg+
+      (mandrill-ffi:op-cancel runtime-handle op-id)))
 
 (defun ffi-runtime-destroy (runtime-handle)
   (multiple-value-bind (status report)
@@ -283,8 +471,23 @@
 (defun ffi-submit-timer (runtime-handle op-id delay-ms)
   (mandrill-ffi:tokio-submit-timer runtime-handle op-id delay-ms))
 
+(defun ffi-submit-timer-ns (runtime-handle op-id delay-ns)
+  (mandrill-ffi:tokio-submit-timer-ns runtime-handle op-id delay-ns))
+
 (defun ffi-cache-configure (runtime-handle max-entries max-total-bytes)
-  (mandrill-ffi:effect-cache-configure runtime-handle max-entries max-total-bytes))
+  "Validate cache bounds fail-closed via ACL2 Domain 17 `cache-config-valid-p` before crossing FFI."
+  (if (mandrill-formal-kernels:cache-config-valid-p max-entries max-total-bytes)
+      (mandrill-ffi:effect-cache-configure runtime-handle max-entries max-total-bytes)
+      mandrill-ffi:+mandrill-status-invalid-config+))
+
+(defun ffi-cache-configure-ex (runtime-handle max-entries max-total-bytes default-ttl-ms max-active)
+  "Validate cache bounds fail-closed via ACL2 Domain 17 `cache-config-valid-p` before crossing FFI."
+  (if (and (mandrill-formal-kernels:cache-config-valid-p max-entries max-total-bytes)
+           (integerp max-active)
+           (>= max-active 1))
+      (mandrill-ffi:effect-cache-configure-ex
+       runtime-handle max-entries max-total-bytes default-ttl-ms max-active)
+      mandrill-ffi:+mandrill-status-invalid-config+))
 
 (defun ffi-cache-put (runtime-handle key-octets val-octets ttl-ms)
   (mandrill-ffi:effect-cache-put runtime-handle key-octets val-octets ttl-ms))
@@ -324,8 +527,68 @@
 (defun ffi-web-prometheus-inc-counter (runtime-handle name help delta)
   (mandrill-ffi:web-prometheus-inc-counter runtime-handle name help delta))
 
+(defvar *json-writer-trackers*
+  #+sbcl (make-hash-table :test 'eql :synchronized t)
+  #-sbcl (make-hash-table :test 'eql)
+  "Active ACL2 Domain 17 `json-writer-state` table keyed by Rust `writer-id` (cleaned on release).")
+
+(defun %jw-reason->status (reason)
+  (case reason
+    (:closed mandrill-ffi:+mandrill-status-closed+)
+    (:depth-limit-exceeded mandrill-ffi:+mandrill-status-memory-underbudget+)
+    (:byte-budget-exceeded mandrill-ffi:+mandrill-status-memory-underbudget+)
+    (:invalid-arg mandrill-ffi:+mandrill-status-invalid-arg+)
+    (otherwise mandrill-ffi:+mandrill-status-protocol-error+)))
+
+(defun %register-jw-tracker (writer-id max-bytes max-depth)
+  (let ((init (mandrill-formal-kernels:initial-json-writer-state max-bytes max-depth)))
+    (when (eq (first init) :ok)
+      (setf (gethash writer-id *json-writer-trackers*) (cons (second init) nil)))))
+
+(defun step-json-writer-by-id (writer-id &rest ops)
+  "Advance ACL2 Domain 17 `json-writer-state` for WRITER-ID through OPS atomically.
+Returns `+mandrill-status-ok+` on valid transition or mapped error status on rejection."
+  (let ((cell (gethash writer-id *json-writer-trackers*)))
+    (when (null cell)
+      (return-from step-json-writer-by-id mandrill-ffi:+mandrill-status-ok+))
+    (let ((st (car cell)))
+      (dolist (op ops)
+        (let ((res (mandrill-formal-kernels:json-writer-step st op 0)))
+          (unless (eq (first res) :ok)
+            (return-from step-json-writer-by-id (%jw-reason->status (second res))))
+          (setf st (second res))))
+      (setf (car cell) st)
+      mandrill-ffi:+mandrill-status-ok+)))
+
 (defun ffi-json-writer-begin (runtime-handle &optional (max-bytes 0))
-  (mandrill-ffi:effect-json-writer-begin runtime-handle max-bytes))
+  (let ((acl2-bytes (if (and (integerp max-bytes) (plusp max-bytes)) max-bytes 1)))
+    (unless (eq (first (mandrill-formal-kernels:initial-json-writer-state acl2-bytes 64)) :ok)
+      (return-from ffi-json-writer-begin (values mandrill-ffi:+mandrill-status-invalid-config+ nil)))
+    (multiple-value-bind (st wid)
+        (mandrill-ffi:effect-json-writer-begin runtime-handle max-bytes)
+      (when (and (= st mandrill-ffi:+mandrill-status-ok+) wid)
+        (%register-jw-tracker wid acl2-bytes 64))
+      (values st wid))))
+
+(defun ffi-json-writer-begin-with-depth (runtime-handle max-bytes max-depth)
+  "Validate `(max-bytes, max-depth)` fail-closed via ACL2 Domain 17 `initial-json-writer-state`."
+  (let ((init (mandrill-formal-kernels:initial-json-writer-state max-bytes max-depth)))
+    (if (eq (first init) :ok)
+        (multiple-value-bind (st wid)
+            (mandrill-ffi:effect-json-writer-begin-with-depth runtime-handle max-bytes max-depth)
+          (when (and (= st mandrill-ffi:+mandrill-status-ok+) wid)
+            (%register-jw-tracker wid max-bytes max-depth))
+          (values st wid))
+        (values mandrill-ffi:+mandrill-status-invalid-config+ nil))))
+
+(defun ffi-json-writer-field-u64 (runtime-handle writer-id key val)
+  (mandrill-ffi:effect-json-writer-field-u64 runtime-handle writer-id key val))
+
+(defun ffi-json-writer-value-u64 (runtime-handle writer-id val)
+  (mandrill-ffi:effect-json-writer-value-u64 runtime-handle writer-id val))
+
+(defun ffi-json-writer-value-number-token (runtime-handle writer-id tok)
+  (mandrill-ffi:effect-json-writer-value-number-token runtime-handle writer-id tok))
 
 (defun ffi-json-writer-begin-object (runtime-handle writer-id)
   (mandrill-ffi:effect-json-writer-begin-object runtime-handle writer-id))
@@ -349,7 +612,10 @@
   (mandrill-ffi:effect-json-writer-field-bool runtime-handle writer-id key val))
 
 (defun ffi-json-writer-finish (runtime-handle writer-id &optional (max-out-bytes 0))
-  (mandrill-ffi:effect-json-writer-finish runtime-handle writer-id max-out-bytes))
+  (let ((tr-st (step-json-writer-by-id writer-id :finish)))
+    (if (zerop tr-st)
+        (mandrill-ffi:effect-json-writer-finish runtime-handle writer-id max-out-bytes)
+        (values tr-st nil))))
 
 (defun ffi-json-writer-field-f64 (runtime-handle writer-id key val)
   (mandrill-ffi:effect-json-writer-field-f64 runtime-handle writer-id key val))
@@ -376,6 +642,7 @@
   (mandrill-ffi:effect-json-writer-value-null runtime-handle writer-id))
 
 (defun ffi-json-writer-release (runtime-handle writer-id)
+  (remhash writer-id *json-writer-trackers*)
   (mandrill-ffi:effect-json-writer-release runtime-handle writer-id))
 
 (defun ffi-http-client-submit (runtime-handle op-id method url headers-alist body-octets timeout-ms max-response-bytes)

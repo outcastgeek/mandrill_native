@@ -59,6 +59,10 @@
    ;; Coalton bridge hooks registered at load time by exit.lisp / effect.lisp / capabilities.lisp
    #:*coalton-unit*
    #:register-exit-kit
+   #:register-exit-meta-kit
+   #:attach-exit-meta
+   #:lookup-exit-meta
+   #:copy-exit-meta
    #:register-result-kit
    #:register-effect-kit
    #:register-async-event-ctor
@@ -69,8 +73,10 @@
    #:make-exit-succeeded
    #:make-exit-failed
    #:make-exit-defected
+   #:make-exit-library-defect
    #:make-exit-interrupted
    #:make-exit-finalization-failed
+   #:build-ensuring-finalization-exit
    #:inspect-exit
    #:unwrap-effect
    #:wrap-effect
@@ -198,10 +204,185 @@
    #:reactivity-invalidate
    #:reactivity-await-change
 
+   ;; Phase R10 Rust regional `Prepared*` concurrency & streaming (prepared-concurrency.lisp)
+   #:PreparedQueueShutdownMode
+   #:QueueShutdownDrain
+   #:QueueShutdownDiscard
+   #:prepared-queue-shutdown-mode->string
+   #:prepared-queue-shutdown-mode-from-string
+   #:prepared-queue-shutdown-mode-code
+   #:prepared-queue-shutdown-mode-from-code
+   #:PreparedPubSubOverflow
+   #:PubSubBackpressure
+   #:PubSubDropNewest
+   #:PubSubDropOldest
+   #:prepared-pubsub-overflow->string
+   #:prepared-pubsub-overflow-from-string
+   #:prepared-pubsub-overflow-code
+   #:prepared-pubsub-overflow-from-code
+   #:PreparedPubSubShutdownMode
+   #:PubSubShutdownDrain
+   #:PubSubShutdownDiscard
+   #:prepared-pubsub-shutdown-mode->string
+   #:prepared-pubsub-shutdown-mode-from-string
+   #:prepared-pubsub-shutdown-mode-code
+   #:prepared-pubsub-shutdown-mode-from-code
+   #:CallbackPubSubOverflow
+   #:CallbackDropNewest
+   #:CallbackDropOldest
+   #:callback-pubsub-overflow->string
+   #:callback-pubsub-overflow-from-string
+   #:callback-pubsub-overflow-code
+   #:callback-pubsub-overflow-from-code
+   #:CallbackPubSubContention
+   #:CallbackContentionDropNewest
+   #:CallbackContentionReject
+   #:callback-pubsub-contention->string
+   #:callback-pubsub-contention-from-string
+   #:callback-pubsub-contention-code
+   #:callback-pubsub-contention-from-code
+   #:CallbackPublishStatus
+   #:CallbackAccepted
+   #:CallbackDroppedFull
+   #:CallbackDroppedContended
+   #:CallbackClosed
+   #:callback-publish-status->string
+   #:callback-publish-status-from-string
+   #:callback-publish-status-code
+   #:callback-publish-status-from-code
+   #:PreparedQueue
+   #:prepared-queue-id
+   #:PreparedPubSub
+   #:prepared-pubsub-id
+   #:PreparedCallbackPubSub
+   #:prepared-callback-pubsub-id
+   #:PreparedSubscription
+   #:prepared-subscription-id
+   #:PreparedWatch
+   #:prepared-watch-id
+   #:PreparedSemaphore
+   #:prepared-semaphore-id
+   #:PreparedPermit
+   #:prepared-permit-id
+   #:PreparedGate
+   #:prepared-gate-id
+   #:PreparedPartSem
+   #:prepared-part-sem-id
+   #:PreparedDeferred
+   #:prepared-deferred-id
+   #:PreparedLatch
+   #:prepared-latch-id
+   #:PreparedAtomicRef
+   #:prepared-atomic-ref-id
+   #:PreparedSyncRef
+   #:prepared-sync-ref-id
+   #:PreparedSubRef
+   #:prepared-sub-ref-id
+   #:PreparedPool
+   #:prepared-pool-id
+   #:PreparedPoolLease
+   #:prepared-pool-lease-id
+   #:PubSubPublishReport
+   #:pubsub-report-delivered
+   #:pubsub-report-dropped
+   #:CallbackPublishReport
+   #:cb-report-status
+   #:cb-report-delivered
+   #:cb-report-dropped
+   #:PreparedPoolAcquire
+   #:pool-acquire-lease
+   #:pool-acquire-token
+   #:PreparedSubEvent
+   #:PreparedSubItem
+   #:PreparedSubLagged
+   #:PreparedSubEnd
+   #:PreparedDeferredOutcome
+   #:PreparedDeferredOk
+   #:PreparedDeferredFailed
+   #:prepared-queue-create
+   #:prepared-queue-offer
+   #:prepared-queue-take
+   #:prepared-queue-size
+   #:prepared-queue-rearm
+   #:prepared-queue-shutdown
+   #:prepared-queue-destroy
+   #:prepared-pubsub-create
+   #:prepared-pubsub-subscribe
+   #:prepared-pubsub-subscribe-current
+   #:prepared-pubsub-publish
+   #:prepared-subscription-take
+   #:prepared-subscription-close
+   #:prepared-pubsub-shutdown
+   #:prepared-pubsub-destroy
+   #:prepared-callback-pubsub-create
+   #:prepared-callback-pubsub-try-publish
+   #:prepared-callback-pubsub-subscribe
+   #:prepared-callback-pubsub-destroy
+   #:prepared-watch-create
+   #:prepared-watch-publish
+   #:prepared-watch-borrow
+   #:prepared-watch-changed
+   #:prepared-watch-destroy
+   #:prepared-semaphore-create
+   #:prepared-semaphore-available
+   #:prepared-semaphore-try-acquire
+   #:prepared-semaphore-acquire
+   #:prepared-permit-release
+   #:prepared-semaphore-add-permits
+   #:prepared-semaphore-close
+   #:prepared-semaphore-destroy
+   #:prepared-gate-create
+   #:prepared-gate-enter
+   #:prepared-gate-close
+   #:prepared-gate-destroy
+   #:prepared-part-sem-create
+   #:prepared-part-sem-try-acquire
+   #:prepared-part-sem-prune-idle
+   #:prepared-part-sem-close
+   #:prepared-part-sem-destroy
+   #:prepared-deferred-create
+   #:prepared-deferred-publish
+   #:prepared-deferred-try-take
+   #:prepared-deferred-wait
+   #:prepared-deferred-destroy
+   #:prepared-latch-create
+   #:prepared-latch-open
+   #:prepared-latch-wait
+   #:prepared-latch-reset
+   #:prepared-latch-destroy
+   #:prepared-atomic-ref-create
+   #:prepared-atomic-ref-get
+   #:prepared-atomic-ref-set
+   #:prepared-atomic-ref-swap
+   #:prepared-atomic-ref-destroy
+   #:prepared-sync-ref-create
+   #:prepared-sync-ref-read
+   #:prepared-sync-ref-update
+   #:prepared-sync-ref-destroy
+   #:prepared-sub-ref-create
+   #:prepared-sub-ref-read
+   #:prepared-sub-ref-set
+   #:prepared-sub-ref-subscribe
+   #:prepared-sub-ref-destroy
+   #:prepared-pool-create
+   #:prepared-pool-acquire
+   #:prepared-pool-lease-release
+   #:prepared-pool-lease-discard
+   #:prepared-pool-shutdown
+   #:prepared-pool-destroy
+   #:prepared-stream-rechunk-fold
+
    ;; Runtime FFI wrappers (centralized Mandrill FFI boundary)
    #:ffi-status-ok-p
    #:ffi-status-code->keyword
+   #:ensure-runtime-policy-config
+   #:validate-budget-config-fields
+   #:validate-runtime-policy-fields
+   #:ffi-compute-demand
+   #:ffi-compute-demand-with-policy
    #:ffi-runtime-create
+   #:ffi-runtime-create-with-policy
+   #:ffi-op-cancel
    #:ffi-runtime-destroy
    #:ffi-runtime-counter-inc
    #:ffi-runtime-counter-get
@@ -219,7 +400,9 @@
    #:ffi-clock-now-ns
    #:ffi-clock-utc-ms
    #:ffi-submit-timer
+   #:ffi-submit-timer-ns
    #:ffi-cache-configure
+   #:ffi-cache-configure-ex
    #:ffi-cache-put
    #:ffi-cache-get
    #:ffi-cache-invalidate
@@ -233,18 +416,23 @@
    #:ffi-config-env-get
    #:ffi-web-prometheus-inc-counter
    #:ffi-json-writer-begin
+   #:ffi-json-writer-begin-with-depth
+   #:step-json-writer-by-id
    #:ffi-json-writer-begin-object
    #:ffi-json-writer-end-object
    #:ffi-json-writer-begin-array
    #:ffi-json-writer-end-array
    #:ffi-json-writer-field-str
    #:ffi-json-writer-field-i64
+   #:ffi-json-writer-field-u64
    #:ffi-json-writer-field-f64
    #:ffi-json-writer-field-bool
    #:ffi-json-writer-field-null
    #:ffi-json-writer-key
    #:ffi-json-writer-value-str
    #:ffi-json-writer-value-i64
+   #:ffi-json-writer-value-u64
+   #:ffi-json-writer-value-number-token
    #:ffi-json-writer-value-f64
    #:ffi-json-writer-value-bool
    #:ffi-json-writer-value-null
@@ -276,7 +464,9 @@
    #:defunits
 
    ;; Binary TLV decoder over Rust `mandrill_effect_json_parse` / `mandrill_comptime_parse_json_tlv_v1`
+   #:validate-and-decode-json-tlv
    #:parse-json-to-ast
+   #:parse-json-ex-to-ast
    #:parse-json-to-ast-comptime
    #:format-console-line
    #:parse-f64-strict
@@ -402,13 +592,40 @@
    #:count-where
    #:pairs->cl-alist
 
-   ;; 5-channel Exit :e :a (exit.lisp)
+   ;; 5-channel Exit :e :a & lossless metadata (exit.lisp)
+   #:DefectKind
+   #:UserDefect
+   #:LibraryDefectCode
+   #:DefectInfo
+   #:make-defect-info
+   #:defect-info-kind
+   #:defect-info-message
+   #:PrimaryOutcome
+   #:PrimarySucceeded
+   #:PrimaryFailed
+   #:PrimaryDefected
+   #:PrimaryInterrupted
+   #:CleanupFailure
+   #:CleanupFailed
+   #:CleanupDefected
+   #:CleanupInterrupted
+   #:FinalizationInfo
+   #:make-finalization-info
+   #:finalization-info-primary
+   #:finalization-info-failures
+   #:finalization-combine
+   #:finalization-append-failure
+   #:finalization-format
    #:Exit
    #:Succeeded
    #:Failed
    #:Defected
    #:Interrupted
    #:FinalizationFailed
+   #:exit-defected-with
+   #:exit-finalization-failed-with
+   #:exit-defect-info
+   #:exit-finalization-info
    #:exit-succeeded?
    #:exit-failed?
    #:exit-defected?
@@ -427,6 +644,8 @@
    #:eff-unit
    #:eff-fail
    #:eff-die
+   #:eff-die-with
+   #:eff-die-library
    #:eff-interrupt
    #:eff-sync
    #:eff-try-sync
@@ -729,6 +948,174 @@
    #:reactivity-invalidate
    #:reactivity-await-change
 
+   ;; Phase R10 Rust regional `Prepared*` concurrency & streaming (prepared-concurrency.lisp)
+   #:PreparedQueueShutdownMode
+   #:QueueShutdownDrain
+   #:QueueShutdownDiscard
+   #:prepared-queue-shutdown-mode->string
+   #:prepared-queue-shutdown-mode-from-string
+   #:prepared-queue-shutdown-mode-code
+   #:prepared-queue-shutdown-mode-from-code
+   #:PreparedPubSubOverflow
+   #:PubSubBackpressure
+   #:PubSubDropNewest
+   #:PubSubDropOldest
+   #:prepared-pubsub-overflow->string
+   #:prepared-pubsub-overflow-from-string
+   #:prepared-pubsub-overflow-code
+   #:prepared-pubsub-overflow-from-code
+   #:PreparedPubSubShutdownMode
+   #:PubSubShutdownDrain
+   #:PubSubShutdownDiscard
+   #:prepared-pubsub-shutdown-mode->string
+   #:prepared-pubsub-shutdown-mode-from-string
+   #:prepared-pubsub-shutdown-mode-code
+   #:prepared-pubsub-shutdown-mode-from-code
+   #:CallbackPubSubOverflow
+   #:CallbackDropNewest
+   #:CallbackDropOldest
+   #:callback-pubsub-overflow->string
+   #:callback-pubsub-overflow-from-string
+   #:callback-pubsub-overflow-code
+   #:callback-pubsub-overflow-from-code
+   #:CallbackPubSubContention
+   #:CallbackContentionDropNewest
+   #:CallbackContentionReject
+   #:callback-pubsub-contention->string
+   #:callback-pubsub-contention-from-string
+   #:callback-pubsub-contention-code
+   #:callback-pubsub-contention-from-code
+   #:CallbackPublishStatus
+   #:CallbackAccepted
+   #:CallbackDroppedFull
+   #:CallbackDroppedContended
+   #:CallbackClosed
+   #:callback-publish-status->string
+   #:callback-publish-status-from-string
+   #:callback-publish-status-code
+   #:callback-publish-status-from-code
+   #:PreparedQueue
+   #:prepared-queue-id
+   #:PreparedPubSub
+   #:prepared-pubsub-id
+   #:PreparedCallbackPubSub
+   #:prepared-callback-pubsub-id
+   #:PreparedSubscription
+   #:prepared-subscription-id
+   #:PreparedWatch
+   #:prepared-watch-id
+   #:PreparedSemaphore
+   #:prepared-semaphore-id
+   #:PreparedPermit
+   #:prepared-permit-id
+   #:PreparedGate
+   #:prepared-gate-id
+   #:PreparedPartSem
+   #:prepared-part-sem-id
+   #:PreparedDeferred
+   #:prepared-deferred-id
+   #:PreparedLatch
+   #:prepared-latch-id
+   #:PreparedAtomicRef
+   #:prepared-atomic-ref-id
+   #:PreparedSyncRef
+   #:prepared-sync-ref-id
+   #:PreparedSubRef
+   #:prepared-sub-ref-id
+   #:PreparedPool
+   #:prepared-pool-id
+   #:PreparedPoolLease
+   #:prepared-pool-lease-id
+   #:PubSubPublishReport
+   #:pubsub-report-delivered
+   #:pubsub-report-dropped
+   #:CallbackPublishReport
+   #:cb-report-status
+   #:cb-report-delivered
+   #:cb-report-dropped
+   #:PreparedPoolAcquire
+   #:pool-acquire-lease
+   #:pool-acquire-token
+   #:PreparedSubEvent
+   #:PreparedSubItem
+   #:PreparedSubLagged
+   #:PreparedSubEnd
+   #:PreparedDeferredOutcome
+   #:PreparedDeferredOk
+   #:PreparedDeferredFailed
+   #:prepared-queue-create
+   #:prepared-queue-offer
+   #:prepared-queue-take
+   #:prepared-queue-size
+   #:prepared-queue-rearm
+   #:prepared-queue-shutdown
+   #:prepared-queue-destroy
+   #:prepared-pubsub-create
+   #:prepared-pubsub-subscribe
+   #:prepared-pubsub-subscribe-current
+   #:prepared-pubsub-publish
+   #:prepared-subscription-take
+   #:prepared-subscription-close
+   #:prepared-pubsub-shutdown
+   #:prepared-pubsub-destroy
+   #:prepared-callback-pubsub-create
+   #:prepared-callback-pubsub-try-publish
+   #:prepared-callback-pubsub-subscribe
+   #:prepared-callback-pubsub-destroy
+   #:prepared-watch-create
+   #:prepared-watch-publish
+   #:prepared-watch-borrow
+   #:prepared-watch-changed
+   #:prepared-watch-destroy
+   #:prepared-semaphore-create
+   #:prepared-semaphore-available
+   #:prepared-semaphore-try-acquire
+   #:prepared-semaphore-acquire
+   #:prepared-permit-release
+   #:prepared-semaphore-add-permits
+   #:prepared-semaphore-close
+   #:prepared-semaphore-destroy
+   #:prepared-gate-create
+   #:prepared-gate-enter
+   #:prepared-gate-close
+   #:prepared-gate-destroy
+   #:prepared-part-sem-create
+   #:prepared-part-sem-try-acquire
+   #:prepared-part-sem-prune-idle
+   #:prepared-part-sem-close
+   #:prepared-part-sem-destroy
+   #:prepared-deferred-create
+   #:prepared-deferred-publish
+   #:prepared-deferred-try-take
+   #:prepared-deferred-wait
+   #:prepared-deferred-destroy
+   #:prepared-latch-create
+   #:prepared-latch-open
+   #:prepared-latch-wait
+   #:prepared-latch-reset
+   #:prepared-latch-destroy
+   #:prepared-atomic-ref-create
+   #:prepared-atomic-ref-get
+   #:prepared-atomic-ref-set
+   #:prepared-atomic-ref-swap
+   #:prepared-atomic-ref-destroy
+   #:prepared-sync-ref-create
+   #:prepared-sync-ref-read
+   #:prepared-sync-ref-update
+   #:prepared-sync-ref-destroy
+   #:prepared-sub-ref-create
+   #:prepared-sub-ref-read
+   #:prepared-sub-ref-set
+   #:prepared-sub-ref-subscribe
+   #:prepared-sub-ref-destroy
+   #:prepared-pool-create
+   #:prepared-pool-acquire
+   #:prepared-pool-lease-release
+   #:prepared-pool-lease-discard
+   #:prepared-pool-shutdown
+   #:prepared-pool-destroy
+   #:prepared-stream-rechunk-fold
+
    ;; Schema, Refinements, & Rust JsonWriter (schema.lisp)
    #:SchemaPathSegment
    #:PathField
@@ -758,17 +1145,22 @@
    #:json-writer-end-array
    #:json-writer-field-str
    #:json-writer-field-i64
+   #:json-writer-field-u64
    #:json-writer-field-f64
    #:json-writer-field-bool
    #:json-writer-field-null
    #:json-writer-key
    #:json-writer-value-str
    #:json-writer-value-i64
+   #:json-writer-value-u64
+   #:json-writer-value-number-token
    #:json-writer-value-f64
    #:json-writer-value-bool
    #:json-writer-value-null
    #:json-with-writer-on
    #:json-with-writer
+   #:json-with-writer-with-depth-on
+   #:json-with-writer-with-depth
    #:JsonFieldEncode
    #:json-write-field
    #:JsonEncode
@@ -825,6 +1217,48 @@
    #:params-merge
    #:params-decode
 
+   ;; Phase R10 Data Services: Regional JSON Parse, Exact Numbers, Pattern, Encoding, & PrimaryKey (data-ops.lisp)
+   #:JsonErrorMode
+   #:JsonErrorFirst
+   #:JsonErrorAccumulate
+   #:json-error-mode->string
+   #:json-error-mode-from-string
+   #:json-error-mode-code
+   #:json-error-mode-from-code
+   #:JsonUnknownFields
+   #:JsonUnknownIgnore
+   #:JsonUnknownReject
+   #:json-unknown-fields->string
+   #:json-unknown-fields-from-string
+   #:json-unknown-fields-code
+   #:json-unknown-fields-from-code
+   #:JsonDuplicateFields
+   #:JsonDupReject
+   #:JsonDupKeepFirst
+   #:JsonDupKeepLast
+   #:json-dup-fields->string
+   #:json-dup-fields-from-string
+   #:json-dup-fields-code
+   #:json-dup-fields-from-code
+   #:json-parse-ex
+   #:decimal-validate
+   #:exact-number-compare
+   #:exact-number-multiple-of
+   #:schema-export-json-schema
+   #:pattern-matches
+   #:frame-encode
+   #:frame-decode
+   #:ndjson-decode
+   #:schema-binary-encode
+   #:schema-binary-decode
+   #:schema-binary-roundtrip
+   #:KeySegment
+   #:KeySegText
+   #:KeySegBinary
+   #:KeySegUnsigned
+   #:primary-key-encode
+   #:primary-key-validate
+
    ;; Duration, Clock, Cron, & Schedule (schedule.lisp)
    #:Duration
    #:duration-zero
@@ -842,6 +1276,40 @@
    #:cron-expr-make
    #:cron-expr-raw
    #:cron-next-utc
+   #:CronDayMatch
+   #:CronDayEither
+   #:CronDayBoth
+   #:cron-day-match->string
+   #:cron-day-match-from-string
+   #:cron-day-match-code
+   #:cron-day-match-from-code
+   #:CronGapPolicy
+   #:CronGapSkip
+   #:CronGapReject
+   #:cron-gap-policy->string
+   #:cron-gap-policy-from-string
+   #:cron-gap-policy-code
+   #:cron-gap-policy-from-code
+   #:CronOverlapPolicy
+   #:CronOverlapEarlier
+   #:CronOverlapLater
+   #:CronOverlapBoth
+   #:CronOverlapReject
+   #:cron-overlap-policy->string
+   #:cron-overlap-policy-from-string
+   #:cron-overlap-policy-code
+   #:cron-overlap-policy-from-code
+   #:CronMissedPolicy
+   #:CronMissedSkip
+   #:CronMissedLatest
+   #:CronMissedAll
+   #:cron-missed-policy->string
+   #:cron-missed-policy-from-string
+   #:cron-missed-policy-code
+   #:cron-missed-policy-from-code
+   #:cron-occurrences-between
+   #:cron-due
+   #:cron-eval-dst-window
    #:clock-now-ns
    #:clock-utc-ms
    #:clock-sleep
@@ -856,15 +1324,54 @@
    #:eff-retry
    #:eff-repeat
 
-   ;; Regional Cache, Resource Pool, RequestResolver (cache.lisp)
+   ;; Regional Cache, WeakCache, DependencyCache, Resource Pool, RequestResolver (cache.lisp)
+   #:CacheObservation
+   #:CacheRetained
+   #:CacheShared
+   #:CacheLoaded
+   #:cache-observation->string
+   #:cache-observation-from-string
+   #:cache-observation-code
+   #:cache-observation-from-code
+   #:CacheStats
+   #:cache-stats-entries
+   #:cache-stats-total-bytes
+   #:CacheComputeBegin
+   #:CacheComputeHit
+   #:CacheComputeLeader
    #:RegionalCache
    #:cache-config
    #:cache-configure
+   #:cache-configure-ex
    #:cache-put
+   #:cache-refresh
    #:cache-get
+   #:cache-get-observed
+   #:cache-try-get
+   #:cache-contains?
+   #:cache-stats
+   #:cache-get-or-compute-begin
+   #:cache-get-or-compute-complete
    #:cache-invalidate
    #:cache-clear
    #:cache-get-or-compute
+   #:WeakCache
+   #:weak-cache-id
+   #:weak-cache-create
+   #:weak-cache-put-or-get
+   #:weak-cache-invalidate
+   #:weak-cache-destroy
+   #:with-weak-cache
+   #:DependencyCache
+   #:dep-cache-id
+   #:dep-cache-create
+   #:dep-cache-set
+   #:dep-cache-get
+   #:dep-cache-invalidate-key
+   #:dep-cache-invalidate-dep
+   #:dep-cache-clear
+   #:dep-cache-destroy
+   #:with-dep-cache
    #:ResourcePool
    #:pool-make
    #:pool-with-resource
@@ -919,6 +1426,216 @@
    #:process-stats-rss-bytes
    #:process-stats-cpu-us
    #:runtime-process-stats
+   #:ConfigStore
+   #:config-store-id
+   #:config-store-create
+   #:config-store-set-json
+   #:config-store-remove
+   #:config-store-get
+   #:config-store-destroy
+   #:with-config-store
+   #:MetricKind
+   #:MetricKindCounter
+   #:MetricKindGaugeInt
+   #:MetricKindGaugeFloat
+   #:MetricKindLatency
+   #:metric-kind->string
+   #:metric-kind-from-string
+   #:metric-kind-code
+   #:metric-kind-from-code
+   #:MetricDomain
+   #:MetricDomainGeneral
+   #:MetricDomainQueue
+   #:MetricDomainRetry
+   #:MetricDomainCommit
+   #:metric-domain->string
+   #:metric-domain-from-string
+   #:metric-domain-code
+   #:metric-domain-from-code
+   #:MetricSampleValue
+   #:MetricSampleCounter
+   #:MetricSampleGaugeInt
+   #:MetricSampleGaugeFloat
+   #:MetricSampleLatencyNs
+   #:MetricRecorder
+   #:metric-recorder-id
+   #:runtime-metric-recorder
+   #:metric-recorder-create
+   #:metric-record-labeled
+   #:metric-series-count
+   #:metric-snapshot-json
+   #:metric-recorder-destroy
+   #:with-metric-recorder
+
+   ;; Phase R9 Policy, Telemetry, Diagnostics, PreparedConsole, & Regional Memory Pools (`memory-pools.lisp`)
+   #:MemoryRegion
+   #:RegionEventRing
+   #:RegionTokio
+   #:RegionRayon
+   #:RegionServer
+   #:RegionHtml
+   #:RegionCms
+   #:RegionSql
+   #:RegionIdentity
+   #:RegionWeb
+   #:RegionOtel
+   #:RegionTracing
+   #:RegionProcess
+   #:memory-region-code
+   #:memory-region-from-code
+   #:MemoryPolicyKind
+   #:PolicyBoundedAllocation
+   #:PolicyPreparedReuse
+   #:memory-policy-kind-code
+   #:memory-policy-kind-from-code
+   #:PanicOverflowKind
+   #:PanicOverflowUtf8Prefix
+   #:PanicOverflowSummary
+   #:panic-overflow-kind-code
+   #:panic-overflow-kind-from-code
+   #:DiagnosticOverflowKind
+   #:DiagOverflowDiscardOldest
+   #:DiagOverflowDiscardNewest
+   #:diagnostic-overflow-kind-code
+   #:diagnostic-overflow-kind-from-code
+   #:ConsoleChannel
+   #:ConsoleStdout
+   #:ConsoleStderr
+   #:console-channel-code
+   #:console-channel-from-code
+   #:RuntimePolicyConfig
+   #:runtime-policy
+   #:runtime-policy-memory-policy
+   #:runtime-policy-custom-alignment
+   #:runtime-policy-provider-drain-observers
+   #:runtime-policy-event-ring-cleanup-entries
+   #:runtime-policy-run-frames-cancellation-listeners
+   #:runtime-policy-run-frames-child-groups
+   #:runtime-policy-panic-message-overflow
+   #:runtime-policy-inflight-capacity
+   #:runtime-policy-teardown-task-abort-ms
+   #:runtime-policy-teardown-drain-timeout-ms
+   #:runtime-policy-diagnostic-overflow
+   #:runtime-policy-tokio-max-blocking-threads
+   #:runtime-policy-tokio-worker-stack-bytes
+   #:runtime-policy-tokio-thread-keep-alive-ms
+   #:runtime-policy-install-os-signal-cancel?
+   #:runtime-policy-rayon-stack-bytes
+   #:runtime-policy-rayon-thread-name-prefix
+   #:runtime-create-with-policy
+   #:run-budget-with-policy
+   #:op-cancel
+   #:RegionUsage
+   #:region-usage-reserved
+   #:region-usage-committed
+   #:region-usage-retained-backing
+   #:region-usage-high-water-retained
+   #:region-usage-active-payload
+   #:region-usage-active-backing
+   #:region-usage-high-water-backing
+   #:region-usage-active-allocations
+   #:region-usage-rejected-allocations
+   #:MemoryReportFull
+   #:memory-report-reserved
+   #:memory-report-committed
+   #:memory-report-backing
+   #:memory-report-control
+   #:memory-report-partition-storage
+   #:memory-report-padding
+   #:memory-report-unassigned
+   #:memory-report-alignment
+   #:SlotPoolUsage
+   #:slot-pool-usage-capacity
+   #:slot-pool-usage-active
+   #:slot-pool-usage-high-water-active
+   #:slot-pool-usage-retired
+   #:slot-pool-usage-closed?
+   #:slot-pool-usage-attempts
+   #:slot-pool-usage-refusals
+   #:RunFramesUsage
+   #:run-frames-usage-work
+   #:run-frames-usage-cleanup
+   #:run-frames-usage-cancellations
+   #:run-frames-usage-child-cancellations
+   #:ProgramAllocatorUsage
+   #:program-allocator-usage-allocation-calls
+   #:program-allocator-usage-refused-calls
+   #:program-allocator-usage-deallocation-calls
+   #:program-allocator-usage-live-payload
+   #:program-allocator-usage-high-water-payload
+   #:program-allocator-usage-bootstrap-reserved
+   #:program-allocator-usage-process-reserved
+   #:program-allocator-usage-bootstrap-allocation-calls
+   #:program-allocator-usage-bootstrap-refused-calls
+   #:program-allocator-usage-bootstrap-live-payload
+   #:program-allocator-usage-process-allocation-calls
+   #:program-allocator-usage-process-refused-calls
+   #:program-allocator-usage-process-live-payload
+   #:runtime-region-usage
+   #:runtime-memory-report-full
+   #:runtime-run-frames-usage
+   #:runtime-program-allocator-usage
+   #:diagnostics-record
+   #:diagnostics-drain
+   #:diagnostics-discarded
+   #:prepared-console-write
+   #:MemoryScope
+   #:memory-scope-id
+   #:memory-scope-create
+   #:memory-scope-seal
+   #:memory-scope-report
+   #:memory-scope-usage
+   #:memory-scope-close
+   #:memory-scope-destroy
+   #:with-memory-scope
+   #:RegionalBuffer
+   #:regional-buffer-id
+   #:SharedRegionalBuffer
+   #:shared-buffer-id
+   #:regional-buffer-alloc
+   #:regional-buffer-write
+   #:regional-buffer-read
+   #:regional-buffer-share
+   #:shared-buffer-clone
+   #:shared-buffer-read
+   #:shared-buffer-release
+   #:regional-buffer-release
+   #:RegionalText
+   #:regional-text-id
+   #:regional-text-alloc
+   #:regional-text-push
+   #:regional-text-read
+   #:regional-text-release
+   #:RegionalSlotPool
+   #:slot-pool-id
+   #:slot-pool-create
+   #:slot-pool-checkout
+   #:slot-pool-usage
+   #:slot-pool-close
+   #:slot-pool-destroy
+   #:RegionalFramePool
+   #:frame-pool-id
+   #:RegionalFrame
+   #:regional-frame-id
+   #:frame-pool-create
+   #:frame-pool-reserve
+   #:frame-write
+   #:frame-read
+   #:frame-release
+   #:frame-pool-usage
+   #:frame-pool-close
+   #:frame-pool-destroy
+   #:NativeAllocDomain
+   #:native-domain-id
+   #:NativeAlloc
+   #:native-alloc-id
+   #:native-domain-create
+   #:native-domain-alloc
+   #:native-alloc-write
+   #:native-alloc-read
+   #:native-alloc-release
+   #:native-domain-close
+   #:native-domain-destroy
 
    ;; Outbound HTTP Client (http-client.lisp)
    #:HttpMethod
@@ -956,7 +1673,260 @@
    #:http-client-send
    #:http-client-get
    #:http-client-post-bytes
-   #:http-client-post-json))
+   #:http-client-post-json
+   #:PendingHttpRequest
+   #:pending-http-method
+   #:pending-http-url
+   #:pending-http-headers
+   #:pending-http-body
+   #:pending-http-synth-req-id
+   #:http-transport-pending-inspect
+   #:http-transport-settle-pending
+   #:http-transport-complete-loopback
+   #:WsClientConn
+   #:ws-client-conn-id
+   #:WsClientSendKind
+   #:WsSendText
+   #:WsSendBinary
+   #:ws-client-send-kind->string
+   #:ws-client-send-kind-from-string
+   #:ws-client-send-kind-code
+   #:ws-client-send-kind-from-code
+   #:WsClientPeerFrameKind
+   #:WsPeerText
+   #:WsPeerBinary
+   #:WsPeerContinuation
+   #:WsPeerClose
+   #:ws-client-peer-frame-kind->string
+   #:ws-client-peer-frame-kind-from-string
+   #:ws-client-peer-frame-kind-code
+   #:ws-client-peer-frame-kind-from-code
+   #:WsClientMessage
+   #:WsClientText
+   #:WsClientBinary
+   #:WsClientClosed
+   #:ws-client-connect
+   #:ws-client-send
+   #:ws-client-send-text
+   #:ws-client-send-bytes
+   #:ws-client-recv
+   #:ws-client-close
+   #:ws-client-subprotocol
+   #:ws-client-peer-push
+   #:ws-client-release
+   #:with-ws-client
+
+   ;; Phase R16 + F14 opt-in zero-cost `crates/effect` engines + Domain 23 ACL2 kernels (`engines.lisp`)
+   #:QueueSettleAction
+   #:QueueSettleAck
+   #:QueueSettleRequeue
+   #:QueueSettleDeadLetter
+   #:queue-settle-action-code
+   #:QueueRecordState
+   #:QueueStateReady
+   #:QueueStateClaimed
+   #:QueueStateAcked
+   #:QueueStateDeadLetter
+   #:queue-record-state-code
+   #:PersistOutcomeKind
+   #:PersistOutcomeOk
+   #:PersistOutcomeCasMismatch
+   #:PersistOutcomeUncertain
+   #:persist-outcome-kind-code
+   #:RateLimitSignal
+   #:RateLimitHealthy
+   #:RateLimitOverloaded
+   #:rate-limit-signal-code
+   #:WorkflowRunStatus
+   #:WfCompletedOk
+   #:WfCompletedErr
+   #:WfSuspended
+   #:WfCancelled
+   #:WfBusy
+   #:WfReady
+   #:WfAbandoned
+   #:workflow-run-status-code
+   #:workflow-run-status-from-code
+   #:WorkflowPhase
+   #:WfPhaseRunning
+   #:WfPhaseCompleted
+   #:WfPhaseFailed
+   #:WfPhaseCompensated
+   #:workflow-phase-code
+   #:RpcEnvelopeKind
+   #:RpcEnvRequest
+   #:RpcEnvSuccess
+   #:RpcEnvDomainError
+   #:RpcEnvStreamChunk
+   #:RpcEnvStreamEnd
+   #:RpcEnvAcknowledge
+   #:RpcEnvCancel
+   #:rpc-envelope-kind-code
+   #:rpc-envelope-kind-from-code
+   #:HydrationPolicy
+   #:HydrationKeepLocal
+   #:HydrationPreferHydrated
+   #:HydrationFailOnConflict
+   #:hydration-policy-code
+   #:ServiceJobMode
+   #:JobModeServiceSync
+   #:JobModeBlocking
+   #:JobModeCpu
+   #:service-job-mode-code
+   #:EnginesAStats
+   #:engines-a-stats-active-handles
+   #:engines-a-stats-total-reserved-bytes
+   #:engines-a-stats-stm-handles
+   #:engines-a-stats-persist-kv-handles
+   #:engines-a-stats-persist-queue-handles
+   #:engines-a-stats-ratelimit-handles
+   #:engines-a-stats-workflow-handles
+   #:engines-a-stats-cluster-handles
+   #:EnginesBStats
+   #:engines-b-stats-active-handles
+   #:engines-b-stats-total-reserved-bytes
+   #:engines-b-stats-eventlog-handles
+   #:engines-b-stats-rpc-handles
+   #:engines-b-stats-reactivity-handles
+   #:StmHandle
+   #:stm-handle-id
+   #:StmRefId
+   #:stm-ref-id-raw
+   #:StmReadResult
+   #:stm-read-version
+   #:stm-read-value
+   #:PersistKvHandle
+   #:persist-kv-handle-id
+   #:PersistKvReadResult
+   #:persist-kv-read-rev
+   #:persist-kv-read-value
+   #:PersistKvCasResult
+   #:persist-kv-cas-new-rev
+   #:persist-kv-cas-swapped?
+   #:PersistQueueHandle
+   #:persist-queue-handle-id
+   #:QueueClaim
+   #:queue-claim-id
+   #:queue-claim-gen
+   #:queue-claim-payload
+   #:RateLimitHandle
+   #:ratelimit-handle-id
+   #:RateLimitCheckResult
+   #:ratelimit-allowed?
+   #:ratelimit-remaining
+   #:WorkflowEngineHandle
+   #:workflow-engine-handle-id
+   #:WorkflowRunResult
+   #:workflow-run-result-status
+   #:workflow-run-result-exec-count
+   #:workflow-run-result-payload
+   #:ClusterHandle
+   #:cluster-handle-id
+   #:EventLogHandle
+   #:eventlog-handle-id
+   #:EventLogAppendResult
+   #:eventlog-append-seq
+   #:eventlog-append-deduplicated?
+   #:RpcHandle
+   #:rpc-handle-id
+   #:RpcEnvelopeMeta
+   #:rpc-meta-kind
+   #:rpc-meta-version
+   #:rpc-meta-sequence
+   #:rpc-meta-call-id
+   #:rpc-meta-op-name
+   #:rpc-meta-payload-len
+   #:RpcDecodedEnvelope
+   #:rpc-decoded-meta
+   #:rpc-decoded-payload
+   #:ReactivityHandle
+   #:reactivity-handle-id
+   #:ReactivityAtomValue
+   #:reactivity-atom-rev
+   #:reactivity-atom-value
+   #:ScheduleEvalResult
+   #:schedule-eval-allowed?
+   #:schedule-eval-delay-ms
+   #:ResolverDedupResult
+   #:resolver-dedup-unique-count
+   #:resolver-dedup-packed
+   ;; Domain 23 ACL2 kernel wrappers
+   #:eng-stm-policy-valid?
+   #:eng-stm-read-set-valid?
+   #:eng-cas-matches?
+   #:eng-persist-retry-safe?
+   #:eng-queue-claim-valid?
+   #:eng-queue-settle-allowed?
+   #:eng-queue-next-state
+   #:eng-ratelimit-policy-valid?
+   #:eng-ratelimit-admit?
+   #:eng-adaptive-window-valid?
+   #:eng-wf-replay-policy-valid?
+   #:eng-wf-activity-idempotent-hit?
+   #:eng-cluster-lease-valid?
+   #:eng-eventlog-seq-monotonic?
+   #:eng-eventlog-compaction-allowed?
+   #:eng-rpc-envelope-valid?
+   #:eng-reactivity-invalidation-step
+   #:eng-reactivity-depth-valid?
+   #:eng-hydration-policy-valid?
+   #:eng-schedule-attempt-allowed?
+   #:eng-optin-zero-cost?
+   ;; Live Group A & B opt-in engine operations
+   #:engines-a-stats
+   #:engines-b-stats
+   #:stm-create
+   #:stm-destroy
+   #:stm-ref-create
+   #:stm-ref-get
+   #:stm-tx-commit
+   #:stm-queue-offer
+   #:stm-queue-take
+   #:persist-kv-create
+   #:persist-kv-destroy
+   #:persist-kv-put
+   #:persist-kv-get
+   #:persist-kv-cas
+   #:persist-kv-remove
+   #:persist-kv-cleanup-expired
+   #:persist-queue-create
+   #:persist-queue-destroy
+   #:persist-queue-offer
+   #:persist-queue-claim
+   #:persist-queue-settle
+   #:ratelimit-create
+   #:ratelimit-destroy
+   #:ratelimit-check
+   #:ratelimit-feedback
+   #:workflow-engine-create
+   #:workflow-engine-destroy
+   #:workflow-run
+   #:cluster-create
+   #:cluster-destroy
+   #:cluster-lease-acquire
+   #:cluster-lease-check
+   #:cluster-dispatch
+   #:eventlog-create
+   #:eventlog-destroy
+   #:eventlog-append
+   #:eventlog-read-from
+   #:eventlog-projection-advance
+   #:eventlog-compact
+   #:rpc-create
+   #:rpc-destroy
+   #:rpc-encode-envelope
+   #:rpc-decode-envelope
+   #:rpc-call-inprocess
+   #:rpc-stream-cancel
+   #:reactivity-create
+   #:reactivity-destroy
+   #:reactivity-atom-set
+   #:reactivity-atom-get
+   #:reactivity-engine-invalidate
+   #:reactivity-hydrate
+   #:schedule-eval
+   #:resolver-batch-dedup
+   #:service-job-exec))
 
 (defpackage #:effect-budget
   (:use #:cl)

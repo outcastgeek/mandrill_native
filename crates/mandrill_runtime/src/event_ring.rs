@@ -3,19 +3,22 @@
 
 use crate::abi::{MandrillEvent, MandrillStatus};
 use crate::ffi::{BridgeResult, map_memory_status};
-use crate::memory::{EVENT_RING_CLEANUP_ENTRIES, EventRingShape};
-use crate::runtime::MandrillRuntimeEnv;
+use crate::memory::EventRingShape;
+use crate::runtime::{MandrillRuntimeEnv, timeout_on_clock};
 use effect::memory::{FixedIndex, MemoryError, MetadataLock, PreparedMemory, RegionId};
 use effect::{
-    Effect, Exit, PreparedCleanupConfig, PreparedCleanupPool, PreparedPanicPool, PreparedQueue,
-    QueueError, QueueShutdown, effect_future,
+    Cancellation, Effect, Exit, PreparedCleanupConfig, PreparedCleanupPool, PreparedPanicPool,
+    PreparedQueue, QueueError, QueueShutdown, effect_future,
 };
+use effect_tokio::PreparedTokioClock;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
+
+pub type RingTraceEmitter = Arc<dyn Fn(&str, &str) + Send + Sync>;
 
 /// Non-colliding internal in-flight operation ID namespaces for background actors
 /// that do not carry a user-supplied `op_id`.
@@ -46,6 +49,7 @@ pub struct InFlightGuard {
 
 fn retire_inflight((env, op_id): (Arc<MandrillRuntimeEnv>, u64)) {
     env.event_ring.end_inflight(op_id);
+    env.unregister_op_cancellation(op_id);
 }
 
 /// Metadata describing an active in-flight asynchronous operation on `EventRing`.
@@ -80,6 +84,7 @@ pub struct EventRing {
     trace_enabled: AtomicBool,
     ring_depth: AtomicUsize,
     inflight: MetadataLock<FixedIndex<'static, u64, InFlightOp>>,
+    trace_emitter: MetadataLock<Option<RingTraceEmitter>>,
 }
 
 impl EventRing {
@@ -94,7 +99,7 @@ impl EventRing {
             memory,
             region,
             shape.cleanup_accumulators,
-            EVENT_RING_CLEANUP_ENTRIES,
+            shape.cleanup_entries,
         )?;
         let cleanup_frames = memory.frames(
             region,
@@ -117,7 +122,20 @@ impl EventRing {
             trace_enabled: AtomicBool::new(false),
             ring_depth: AtomicUsize::new(0),
             inflight: MetadataLock::new(inflight),
+            trace_emitter: MetadataLock::new(None),
         })
+    }
+
+    /// Install the `OtelBackend`-backed structured trace emitter for `mandrill_runtime::event_ring`.
+    pub(crate) fn set_trace_emitter(&self, emitter: Option<RingTraceEmitter>) {
+        self.trace_emitter.with(|slot| *slot = emitter);
+    }
+
+    pub(crate) fn emit_ring_debug(&self, message: &str) {
+        let emitter = self.trace_emitter.with(|slot| slot.clone());
+        if let Some(emit) = emitter {
+            emit("mandrill_runtime::event_ring", message);
+        }
     }
 
     /// Unified enqueue path conserving `ring_depth` and emitting enqueue tracing on every push.
@@ -133,15 +151,9 @@ impl EventRing {
                 if matches!(exit, Exit::Success(())) {
                     let depth = self.ring_depth.fetch_add(1, Ordering::Relaxed) + 1;
                     if trace {
-                        tracing::debug!(
-                            target: "mandrill_runtime::event_ring",
-                            op_id,
-                            kind,
-                            ring_depth = depth,
-                            trace_id_hi,
-                            trace_id_lo,
-                            "event_ring enqueue"
-                        );
+                        self.emit_ring_debug(&format!(
+                            "event_ring enqueue op_id={op_id} kind={kind} ring_depth={depth} trace_id_hi={trace_id_hi} trace_id_lo={trace_id_lo}"
+                        ));
                     }
                 }
                 exit
@@ -189,31 +201,33 @@ impl EventRing {
             self.end_inflight(ev.op_id);
         }
         if self.trace_enabled.load(Ordering::Relaxed) {
-            tracing::debug!(
-                target: "mandrill_runtime::event_ring",
-                op_id = ev.op_id,
-                kind = ev.kind,
-                ring_depth = depth,
-                trace_id_hi = ev.trace_id_hi,
-                trace_id_lo = ev.trace_id_lo,
-                "event_ring dequeue"
-            );
+            self.emit_ring_debug(&format!(
+                "event_ring dequeue op_id={} kind={} ring_depth={depth} trace_id_hi={} trace_id_lo={}",
+                ev.op_id, ev.kind, ev.trace_id_hi, ev.trace_id_lo
+            ));
         }
     }
 
     async fn take_first_event(
         &self,
+        clock: &PreparedTokioClock,
+        cancel: Cancellation,
         timeout_ms: u32,
         trace: bool,
     ) -> BridgeResult<Option<MandrillEvent>> {
+        if let Some(ev) = self.try_take_ready()? {
+            return Ok(Some(ev));
+        }
         if timeout_ms == 0 {
-            return self.try_take_ready();
+            return Ok(None);
         }
         let take = self
             .queue
             .take_native()
             .map_err(|e| (map_memory_status(e), "event ring take reservation refused"))?;
-        match tokio::time::timeout(Duration::from_millis(u64::from(timeout_ms)), take).await {
+        match timeout_on_clock(clock, Duration::from_millis(u64::from(timeout_ms)), cancel, take)
+            .await
+        {
             Ok(Exit::Success(item)) => {
                 let ev = item.into_inner();
                 self.decrement_depth_and_trace_dequeue(&ev);
@@ -221,10 +235,7 @@ impl EventRing {
             }
             Ok(Exit::Fail(QueueError::Shutdown)) => {
                 if trace {
-                    tracing::debug!(
-                        target: "mandrill_runtime::event_ring",
-                        "event_ring wait_batch closed"
-                    );
+                    self.emit_ring_debug("event_ring wait_batch closed");
                 }
                 Err((MandrillStatus::Closed, "event ring closed"))
             }
@@ -256,19 +267,14 @@ impl EventRing {
     fn wait_batch_empty_err(&self, timeout_ms: u32, trace: bool) -> (MandrillStatus, &'static str) {
         if self.closed.load(Ordering::Acquire) {
             if trace {
-                tracing::debug!(
-                    target: "mandrill_runtime::event_ring",
-                    "event_ring wait_batch closed"
-                );
+                self.emit_ring_debug("event_ring wait_batch closed");
             }
             (MandrillStatus::Closed, "event ring closed")
         } else {
             if trace {
-                tracing::debug!(
-                    target: "mandrill_runtime::event_ring",
-                    timeout_ms,
-                    "event_ring wait_batch timeout"
-                );
+                self.emit_ring_debug(&format!(
+                    "event_ring wait_batch timeout timeout_ms={timeout_ms}"
+                ));
             }
             (MandrillStatus::Timeout, "event ring wait timeout")
         }
@@ -276,18 +282,18 @@ impl EventRing {
 
     fn trace_batch_delivered(&self, count: usize, trace: bool) {
         if trace {
-            tracing::debug!(
-                target: "mandrill_runtime::event_ring",
-                count,
-                ring_depth = self.ring_depth.load(Ordering::Relaxed),
-                "event_ring wait_batch delivered"
-            );
+            self.emit_ring_debug(&format!(
+                "event_ring wait_batch delivered count={count} ring_depth={}",
+                self.ring_depth.load(Ordering::Relaxed)
+            ));
         }
     }
 
     /// Wait up to `timeout_ms` for at least one event, then drain ready events into `out`.
     pub(crate) async fn wait_batch(
         &self,
+        clock: &PreparedTokioClock,
+        cancel: Cancellation,
         out: &mut [MandrillEvent],
         timeout_ms: u32,
     ) -> BridgeResult<usize> {
@@ -295,7 +301,7 @@ impl EventRing {
             return Ok(0);
         }
         let trace = self.trace_enabled.load(Ordering::Relaxed);
-        let Some(first_ev) = self.take_first_event(timeout_ms, trace).await? else {
+        let Some(first_ev) = self.take_first_event(clock, cancel, timeout_ms, trace).await? else {
             return Err(self.wait_batch_empty_err(timeout_ms, trace));
         };
         if let Some(slot) = out.first_mut() {
@@ -322,10 +328,7 @@ impl EventRing {
             }
             Poll::Ready(Exit::Fail(QueueError::Shutdown)) => {
                 if self.trace_enabled.load(Ordering::Relaxed) {
-                    tracing::debug!(
-                        target: "mandrill_runtime::event_ring",
-                        "event_ring try_take_ready closed"
-                    );
+                    self.emit_ring_debug("event_ring try_take_ready closed");
                 }
                 Err((MandrillStatus::Closed, "event ring closed"))
             }
@@ -355,17 +358,16 @@ impl EventRing {
         };
         let _ = self.inflight.with(|idx| idx.insert(meta.op_id, op));
         if self.trace_enabled.load(Ordering::Relaxed) {
-            tracing::debug!(
-                target: "mandrill_runtime::event_ring",
-                op_id = meta.op_id,
-                subsystem = meta.subsystem,
-                label = meta.label,
-                resource_id = meta.resource_id,
-                trace_id_hi = meta.trace_id_hi,
-                trace_id_lo = meta.trace_id_lo,
-                span_id = meta.span_id,
-                "event_ring inflight start"
-            );
+            self.emit_ring_debug(&format!(
+                "event_ring inflight start op_id={} subsystem={} label={} resource_id={} trace_id_hi={} trace_id_lo={} span_id={}",
+                meta.op_id,
+                meta.subsystem,
+                meta.label,
+                meta.resource_id,
+                meta.trace_id_hi,
+                meta.trace_id_lo,
+                meta.span_id
+            ));
         }
     }
 
@@ -380,18 +382,15 @@ impl EventRing {
         {
             let duration_us =
                 u64::try_from(op.started.elapsed().as_micros()).unwrap_or(u64::MAX);
-            tracing::debug!(
-                target: "mandrill_runtime::event_ring",
-                op_id,
-                subsystem = op.subsystem,
-                label = op.label,
-                resource_id = op.resource_id,
-                duration_us,
-                trace_id_hi = op.trace_id_hi,
-                trace_id_lo = op.trace_id_lo,
-                span_id = op.span_id,
-                "event_ring inflight complete"
-            );
+            self.emit_ring_debug(&format!(
+                "event_ring inflight complete op_id={op_id} subsystem={} label={} resource_id={} duration_us={duration_us} trace_id_hi={} trace_id_lo={} span_id={}",
+                op.subsystem,
+                op.label,
+                op.resource_id,
+                op.trace_id_hi,
+                op.trace_id_lo,
+                op.span_id
+            ));
         }
     }
 

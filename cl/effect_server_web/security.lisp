@@ -213,28 +213,28 @@
   (declare %make-web-security-config (U32 * U32 * U64 * String * String * String * String -> (Result WebError WebSecurityConfig)))
   (define (%make-web-security-config feature-flags hsts-max-age-secs max-body-bytes
                                      csp-policy cors-origin static-dir default-locale)
-    (let ((unknown-bits
-            (lisp (-> U32) (feature-flags)
-              (cl:logand feature-flags
-                         (cl:lognot (cl:logior ffi:+mandrill-web-flag-csp-nonce+
-                                               ffi:+mandrill-web-flag-hsts+
-                                               ffi:+mandrill-web-flag-compression+
-                                               ffi:+mandrill-web-flag-cors+
-                                               ffi:+mandrill-web-flag-etag+
-                                               ffi:+mandrill-web-flag-output-cache+)))))
+    (let ((flags-valid?
+            (lisp (-> Boolean) (feature-flags)
+              (fk:web-feature-flags-valid-p feature-flags)))
           (nonce-on (not (== (%u32-logand feature-flags web-flag-csp-nonce) 0)))
           (hsts-on  (not (== (%u32-logand feature-flags web-flag-hsts) 0)))
-          (cors-on  (not (== (%u32-logand feature-flags web-flag-cors) 0))))
+          (cors-on  (not (== (%u32-logand feature-flags web-flag-cors) 0)))
+          (hsts-ok?
+            (lisp (-> Boolean) (hsts-max-age-secs)
+              (fk:validate-hsts-policy-p hsts-max-age-secs cl:t cl:nil)))
+          (cors-ok?
+            (lisp (-> Boolean) ()
+              (fk:validate-cors-policy-p cl:nil cl:nil cl:t cl:nil cl:nil cl:nil 0))))
       (cond
-        ((not (== unknown-bits 0))
+        ((not flags-valid?)
          (Err (WebInvalidConfig "web-security-config: unrecognized feature-flags bits set")))
         ((== max-body-bytes 0)
          (Err (WebInvalidConfig "web-security-config: max-body-bytes must be >= 1")))
         ((and nonce-on (eff:str-blank? csp-policy))
          (Err (WebInvalidConfig "web-security-config: csp-policy must be non-empty when CSP nonce flag is enabled")))
-        ((and hsts-on (== hsts-max-age-secs 0))
+        ((and hsts-on (not hsts-ok?))
          (Err (WebInvalidConfig "web-security-config: hsts-max-age-secs must be >= 1 when HSTS flag is enabled")))
-        ((and cors-on (eff:str-blank? cors-origin))
+        ((and cors-on (or (eff:str-blank? cors-origin) (not cors-ok?)))
          (Err (WebInvalidConfig "web-security-config: cors-origin must be non-empty when CORS flag is enabled")))
         (True
          (Ok (WebSecurityConfig feature-flags hsts-max-age-secs max-body-bytes
@@ -426,3 +426,239 @@
     (%web-ffi "web-prometheus-scrape"
       (fn (rt-raw) (lisp (-> (Result I32 String)) (rt-raw)
                      (rt:ffi-result (ffi:web-prometheus-scrape rt-raw)))))))
+
+;; Phase R12 / Domain 19 Full Policy, TrustedForwarding, & CORS Preflight ------
+
+(eff:def-enum ForwardedHeaderKind (:prefix forwarded-header-kind
+                                   :code-type :u32
+                                   :code-fn forwarded-header-kind-code
+                                   :from-code forwarded-header-kind-from-code
+                                   :json cl:nil :sql cl:nil :html cl:nil)
+  (ForwardedNone     :none     :code ffi:+mandrill-forwarded-none+)
+  (ForwardedStandard :standard :code ffi:+mandrill-forwarded-standard+)
+  (ForwardedLegacy   :legacy   :code ffi:+mandrill-forwarded-legacy+))
+
+(eff:def-record WebPolicyConfig (:prefix web-policy :make make-web-policy-config)
+  (:feature-flags                  :u32)
+  (:hsts-include-subdomains        :bool)
+  (:hsts-preload                   :bool)
+  (:cors-credentials               :bool)
+  (:hsts-max-age-secs              :u64)
+  (:max-body-bytes                 :u64)
+  (:cors-max-age-secs              :u64)
+  (:forwarded-header-kind          ForwardedHeaderKind)
+  (:forwarded-max-hops             :u32)
+  (:method-override-form-max-bytes :u64)
+  (:static-append-index            :bool)
+  (:compression-level              :i32)
+  (:csp-policy                     :string)
+  (:referrer-policy                :string)
+  (:frame-options                  :string)
+  (:cors-origins                   :string)
+  (:cors-methods                   :string)
+  (:cors-headers                   :string)
+  (:cors-expose-headers            :string)
+  (:forwarded-peers                :string)
+  (:method-override-methods        :string)
+  (:method-override-header         :string)
+  (:method-override-form-field     :string)
+  (:static-prefix                  :string)
+  (:static-dir                     :string)
+  (:default-locale                 :string))
+
+(eff:def-record ForwardingResolution (:prefix forwarding-resolution)
+  (:client    :string)
+  (:scheme    :string)
+  (:authority :string))
+
+(eff:def-record CorsPreflightResult (:prefix cors-preflight)
+  (:allowed :bool)
+  (:headers (:list srv:HeaderPair)))
+
+(cl:defun %split-csv-tokens (raw)
+  "Split comma-separated RAW string into trimmed non-empty token strings."
+  (cl:when (cl:and (cl:stringp raw) (cl:plusp (cl:length raw)))
+    (cl:let ((out cl:nil)
+             (start 0)
+             (len (cl:length raw)))
+      (cl:loop :for idx :from 0 :to len
+               :when (cl:or (cl:= idx len) (cl:char= (cl:char raw idx) #\,))
+               :do (cl:let ((tok (cl:string-trim '(#\Space #\Tab #\Return #\Newline)
+                                                 (cl:subseq raw start idx))))
+                     (cl:when (cl:plusp (cl:length tok))
+                       (cl:push tok out)))
+                   (cl:setf start (cl:1+ idx)))
+      (cl:nreverse out))))
+
+(cl:defun %csv-has-wildcard-p (raw)
+  (cl:member "*" (%split-csv-tokens raw) :test #'cl:string=))
+
+(cl:defun %csv-has-safe-method-p (raw)
+  (cl:some (cl:lambda (tok)
+             (cl:member (cl:string-upcase tok) '("GET" "HEAD" "OPTIONS" "TRACE")
+                        :test #'cl:string=))
+           (%split-csv-tokens raw)))
+
+(cl:defun %web-policy-config->ffi (cfg)
+  (ffi:make-web-policy-config
+   :feature-flags (web-policy-feature-flags cfg)
+   :hsts-include-subdomains (web-policy-hsts-include-subdomains cfg)
+   :hsts-preload (web-policy-hsts-preload cfg)
+   :cors-credentials (web-policy-cors-credentials cfg)
+   :hsts-max-age-secs (web-policy-hsts-max-age-secs cfg)
+   :max-body-bytes (web-policy-max-body-bytes cfg)
+   :cors-max-age-secs (web-policy-cors-max-age-secs cfg)
+   :forwarded-header-kind (forwarded-header-kind-code (web-policy-forwarded-header-kind cfg))
+   :forwarded-max-hops (web-policy-forwarded-max-hops cfg)
+   :method-override-form-max-bytes (web-policy-method-override-form-max-bytes cfg)
+   :static-append-index (web-policy-static-append-index cfg)
+   :compression-level (web-policy-compression-level cfg)
+   :csp-policy (web-policy-csp-policy cfg)
+   :referrer-policy (web-policy-referrer-policy cfg)
+   :frame-options (web-policy-frame-options cfg)
+   :cors-origins (web-policy-cors-origins cfg)
+   :cors-methods (web-policy-cors-methods cfg)
+   :cors-headers (web-policy-cors-headers cfg)
+   :cors-expose-headers (web-policy-cors-expose-headers cfg)
+   :forwarded-peers (web-policy-forwarded-peers cfg)
+   :method-override-methods (web-policy-method-override-methods cfg)
+   :method-override-header (web-policy-method-override-header cfg)
+   :method-override-form-field (web-policy-method-override-form-field cfg)
+   :static-prefix (web-policy-static-prefix cfg)
+   :static-dir (web-policy-static-dir cfg)
+   :default-locale (web-policy-default-locale cfg)))
+
+(coalton-toplevel
+
+  (declare validate-web-policy-config (WebPolicyConfig -> (Result WebError WebPolicyConfig)))
+  (define (validate-web-policy-config cfg)
+    "Validate `WebPolicyConfig` against certified ACL2 Domain 19 `mandrill-formal-kernels` predicates."
+    (let ((flags     (.feature-flags cfg))
+          (hsts-sub  (.hsts-include-subdomains cfg))
+          (hsts-pre  (.hsts-preload cfg))
+          (hsts-age  (.hsts-max-age-secs cfg))
+          (max-body  (.max-body-bytes cfg))
+          (cors-cred (.cors-credentials cfg))
+          (cors-age  (.cors-max-age-secs cfg))
+          (c-orig    (.cors-origins cfg))
+          (c-meth    (.cors-methods cfg))
+          (c-hdrs    (.cors-headers cfg))
+          (c-exp     (.cors-expose-headers cfg))
+          (fwd-kind  (.forwarded-header-kind cfg))
+          (fwd-hops  (.forwarded-max-hops cfg))
+          (fwd-peers (.forwarded-peers cfg))
+          (mo-meth   (.method-override-methods cfg))
+          (mo-field  (.method-override-form-field cfg))
+          (mo-max    (.method-override-form-max-bytes cfg)))
+      (let ((hsts-on  (not (== (%u32-logand flags web-flag-hsts) 0)))
+            (cors-on  (not (== (%u32-logand flags web-flag-cors) 0)))
+            (fk-kind  (match fwd-kind
+                        ((ForwardedNone)     (the I32 -1))
+                        ((ForwardedStandard) (lisp (-> I32) () (fk:web-fwd-standard)))
+                        ((ForwardedLegacy)   (lisp (-> I32) () (fk:web-fwd-legacy))))))
+        (let ((flags-ok (lisp (-> Boolean) (flags) (fk:web-feature-flags-valid-p flags)))
+              (hsts-ok  (lisp (-> Boolean) (hsts-on hsts-age hsts-sub hsts-pre)
+                          (cl:if (cl:and (cl:not hsts-on) (cl:zerop hsts-age))
+                                 cl:t
+                                 (fk:validate-hsts-policy-p hsts-age hsts-sub hsts-pre))))
+              (cors-ok  (lisp (-> Boolean) (cors-on c-orig cors-cred c-meth c-hdrs c-exp cors-age)
+                          (cl:let ((orig-toks (%split-csv-tokens c-orig))
+                                   (wc-orig   (%csv-has-wildcard-p c-orig)))
+                            (cl:if (cl:and (cl:not cors-on) (cl:not wc-orig) (cl:null orig-toks))
+                                   cl:t
+                                   (cl:let ((meth-toks (%split-csv-tokens c-meth)))
+                                     (fk:validate-cors-policy-p
+                                      wc-orig cors-cred
+                                      (cl:not (cl:null meth-toks))
+                                      (%csv-has-wildcard-p c-meth)
+                                      (%csv-has-wildcard-p c-hdrs)
+                                      (%csv-has-wildcard-p c-exp)
+                                      cors-age))))))
+              (fwd-ok   (lisp (-> Boolean) (fk-kind fwd-peers fwd-hops)
+                          (cl:if (cl:< fk-kind 0)
+                                 cl:t
+                                 (fk:validate-trusted-forwarding-p
+                                  (cl:length (%split-csv-tokens fwd-peers))
+                                  fwd-hops fk-kind))))
+              (mo-ok    (lisp (-> Boolean) (mo-meth mo-field mo-max max-body)
+                          (cl:let ((meth-toks (%split-csv-tokens mo-meth)))
+                            (cl:if (cl:null meth-toks)
+                                   cl:t
+                                   (cl:let ((eff-form (cl:if (cl:plusp mo-max) mo-max 1))
+                                            (eff-lim  (cl:if (cl:plusp max-body) max-body (cl:max 1 mo-max)))
+                                            (eff-fld  (cl:if (cl:plusp (cl:length (cl:string-trim '(#\Space #\Tab) mo-field)))
+                                                             mo-field
+                                                             "_method")))
+                                     (fk:validate-method-override-p
+                                      cl:nil
+                                      (%csv-has-safe-method-p mo-meth)
+                                      (cl:zerop (cl:length eff-fld))
+                                      eff-form
+                                      eff-lim)))))))
+          (cond
+            ((not flags-ok)
+             (Err (WebInvalidConfig "web-configure-policy: unrecognized feature-flags bits set")))
+            ((not hsts-ok)
+             (Err (WebInvalidConfig "web-configure-policy: invalid HSTS policy (max-age > 0; preload requires includeSubDomains)")))
+            ((not cors-ok)
+             (Err (WebInvalidConfig "web-configure-policy: invalid CORS policy (non-empty methods; credentials forbids wildcards)")))
+            ((not fwd-ok)
+             (Err (WebInvalidConfig "web-configure-policy: invalid TrustedForwarding policy (trusted peers and max-hops must be > 0)")))
+            ((not mo-ok)
+             (Err (WebInvalidConfig "web-configure-policy: invalid MethodOverride policy (no safe methods; form <= max_body_bytes)")))
+            (True
+             (Ok cfg)))))))
+
+  (declare web-configure-policy ((eff:HasWeb :r) => WebPolicyConfig -> (eff:Effect :r WebError Unit)))
+  (define (web-configure-policy cfg)
+    "Validate and apply full Layer-1 `WebPolicyConfig` (CSP, HSTS, CORS, TrustedForwarding, MethodOverride, compression, static, i18n)."
+    (do
+      (valid <- (eff:eff-from-result (validate-web-policy-config cfg)))
+      (%web-ffi "web-configure-policy"
+        (fn (rt-raw)
+          (lisp (-> (Result I32 Unit)) (rt-raw valid)
+            (rt:ffi-status (ffi:web-configure-policy rt-raw (%web-policy-config->ffi valid))))))))
+
+  (declare web-resolve-forwarding
+           ((eff:HasWeb :r) => String * (List srv:HeaderPair)
+            -> (eff:Effect :r WebError ForwardingResolution)))
+  (define (web-resolve-forwarding peer-addr headers)
+    "Resolve effective client IP, scheme, and authority via configured `TrustedForwarding`."
+    (let ((hdr-alist (eff:pairs->cl-alist
+                      (map (fn (pair) (Tuple (srv:header-pair-name pair) (srv:header-pair-value pair)))
+                           headers))))
+      (%web-ffi "web-resolve-forwarding"
+        (fn (rt-raw)
+          (let ((mk ForwardingResolution))
+            (lisp (-> (Result I32 ForwardingResolution)) (rt-raw peer-addr hdr-alist mk)
+              (cl:multiple-value-bind (st client scheme authority)
+                  (ffi:web-resolve-forwarding rt-raw peer-addr hdr-alist)
+                (cl:if (cl:zerop st)
+                       (rt:make-result-ok
+                        (coalton:call-coalton-function mk
+                                                       (cl:or client "")
+                                                       (cl:or scheme "")
+                                                       (cl:or authority "")))
+                       (rt:make-result-err st)))))))))
+
+  (declare web-check-cors-preflight
+           ((eff:HasWeb :r) => String * String * String
+            -> (eff:Effect :r WebError CorsPreflightResult)))
+  (define (web-check-cors-preflight origin req-method req-headers)
+    "Evaluate a CORS preflight request via Rust `CorsPolicy::native()`."
+    (%web-ffi "web-check-cors-preflight"
+      (fn (rt-raw)
+        (let ((mk CorsPreflightResult)
+              (mk-hdr srv:make-header-pair))
+          (lisp (-> (Result I32 CorsPreflightResult)) (rt-raw origin req-method req-headers mk mk-hdr)
+            (cl:multiple-value-bind (st allowed-p hdr-alist)
+                (ffi:web-check-cors-preflight rt-raw origin req-method req-headers)
+              (cl:if (cl:zerop st)
+                     (rt:make-result-ok
+                      (coalton:call-coalton-function
+                       mk
+                       (cl:not (cl:null allowed-p))
+                       (cl:mapcar (cl:lambda (p)
+                                    (coalton:call-coalton-function mk-hdr (cl:car p) (cl:cdr p)))
+                                  hdr-alist)))
+                     (rt:make-result-err st)))))))))

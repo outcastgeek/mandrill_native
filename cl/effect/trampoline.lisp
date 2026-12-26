@@ -84,11 +84,13 @@
 (defstruct (node-fail (:constructor ast-fail (err)))
   err)
 
-(defstruct (node-die (:constructor ast-die (message)))
-  message)
+(defstruct (node-die (:constructor ast-die (message &optional defect-info)))
+  message
+  defect-info)
 
-(defstruct (node-fin-failed (:constructor ast-fin-failed (message)))
-  message)
+(defstruct (node-fin-failed (:constructor ast-fin-failed (message &optional fin-info)))
+  message
+  fin-info)
 
 (defstruct (node-interrupt (:constructor ast-interrupt ())))
 
@@ -373,10 +375,12 @@ Returns `:done` or `:suspended`."
             (setf exit-val (make-exit-failed (node-fail-err current))
                   current nil))
            (node-die
-            (setf exit-val (make-exit-defected (node-die-message current))
+            (setf exit-val (make-exit-defected (node-die-message current)
+                                               (node-die-defect-info current))
                   current nil))
            (node-fin-failed
-            (setf exit-val (make-exit-finalization-failed (node-fin-failed-message current))
+            (setf exit-val (make-exit-finalization-failed (node-fin-failed-message current)
+                                                          (node-fin-failed-fin-info current))
                   current nil))
            (node-interrupt
             (setf exit-val (make-exit-interrupted)
@@ -432,7 +436,8 @@ Returns `:done` or `:suspended`."
                   (interruptible-p (zerop (fiber-state-uninterruptible-depth fiber))))
               (cond
                 ((null sched)
-                 (setf exit-val (make-exit-defected
+                 (setf exit-val (make-exit-library-defect
+                                 "missing_scheduler"
                                  "Async runtime operation requires an active FiberScheduler")
                        current nil))
                 ;; ACL2 Domain 7 (`pre-cancelled-fiber-never-submits-ffi-op`):
@@ -442,7 +447,9 @@ Returns `:done` or `:suspended`."
                        current nil))
                 (t
                  (let* ((op-id (scheduler-next-op-id sched))
+                        (rt-handle (%sched-runtime-handle sched))
                         (cancel-lid nil)
+                        (submit-attempted-p nil)
                         (resume-once nil))
                    ;; Save trampoline state BEFORE exposing op-id to Rust EventRing!
                    (bt:with-lock-held ((fiber-state-lock fiber))
@@ -469,17 +476,25 @@ Returns `:done` or `:suspended`."
                              (cancellation-register-listener
                               cancel-tok
                               (lambda ()
+                                ;; Bidirectional Rust <-> CL cancellation: immediately cancel live Rust op_id
+                                (when submit-attempted-p
+                                  (ignore-errors (ffi-op-cancel rt-handle op-id)))
                                 (funcall resume-once :interrupted nil))))
                        (setf (pending-op-cancel-listener-id pending) cancel-lid))
                      ;; Re-check cancellation in case cancel-tok fired synchronously during listener registration!
                      (unless (and interruptible-p (cancellation-cancelled-p cancel-tok))
+                       (setf submit-attempted-p t)
                        (handler-case
                            (let ((status (funcall (node-suspend-op-submit-fn current)
                                                   (fiber-state-env fiber)
                                                   op-id)))
-                             (unless (ffi-status-ok-p status)
-                               (funcall resume-once :succeeded
-                                        (%build-error-async-event op-id status))))
+                             (cond
+                               ((not (ffi-status-ok-p status))
+                                (funcall resume-once :succeeded
+                                         (%build-error-async-event op-id status)))
+                               ((and interruptible-p (cancellation-cancelled-p cancel-tok))
+                                ;; Cancellation raced concurrently during FFI submission: propagate cancel to Rust.
+                                (ignore-errors (ffi-op-cancel rt-handle op-id)))))
                          (error (c)
                            (funcall resume-once :defected (princ-to-string c))))))
                    (return :suspended))))))
@@ -569,12 +584,14 @@ Returns `:done` or `:suspended`."
              (k-ensuring-done
               (setf (fiber-state-uninterruptible-depth fiber)
                     (k-ensuring-done-prev-depth frame))
-              (multiple-value-bind (tag payload) (inspect-exit exit-val)
+              (multiple-value-bind (tag _payload) (inspect-exit exit-val)
+                (declare (ignore _payload))
                 (if (eq tag :succeeded)
                     (setf exit-val (k-ensuring-done-primary-exit frame))
                     (setf exit-val
-                          (make-exit-finalization-failed
-                           (format nil "finalizer failed (~A): ~A" tag payload)))))))))))))
+                          (build-ensuring-finalization-exit
+                           (k-ensuring-done-primary-exit frame)
+                           exit-val))))))))))))
 
 (defun %drive-local-fiber-until-done (fiber)
   "Drive a standalone (non-scheduler) fiber synchronously on the current thread until `:done`."

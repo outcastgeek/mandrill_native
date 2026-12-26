@@ -167,3 +167,340 @@
     (call-with-resizable-out-string capacity
       (lambda (out-ptr out-cap out-len)
         (%html-datastar-patch-signals runtime j-ptr j-len out-ptr out-cap out-len)))))
+
+;; Phase R15 Full `crates/effect_html` C-ABI Bindings (25 new exports) --------
+
+(def-rt-cfun "mandrill_html_runtime_configure" %html-runtime-configure
+  ((runtime :pointer) (config :pointer)))
+
+(def-rt-cfun "mandrill_html_runtime_stats" %html-runtime-stats
+  ((runtime :pointer) (out-stats :pointer)))
+
+(def-rt-cfun "mandrill_html_sink_write_comment" %html-sink-write-comment
+  ((runtime :pointer) (sink-id :uint64) (body-ptr :pointer) (body-len mandrill-usize)))
+
+(def-rt-cfun "mandrill_html_sink_write_raw_text" %html-sink-write-raw-text
+  ((runtime :pointer) (sink-id :uint64)
+   (tag-ptr :pointer) (tag-len mandrill-usize)
+   (body-ptr :pointer) (body-len mandrill-usize)))
+
+(def-rt-cfun "mandrill_html_sink_write_ld_json" %html-sink-write-ld-json
+  ((runtime :pointer) (sink-id :uint64) (json-ptr :pointer) (json-len mandrill-usize)))
+
+(def-rt-cfun "mandrill_html_sink_write_shadow_root" %html-sink-write-shadow-root
+  ((runtime :pointer) (sink-id :uint64) (config :pointer) (inner-sink-id :uint64)))
+
+(def-rt-cfun "mandrill_html_sink_stream_outlet" %html-sink-stream-outlet
+  ((runtime :pointer) (sink-id :uint64)))
+
+(def-rt-cfun "mandrill_html_sink_write_localized" %html-sink-write-localized
+  ((runtime :pointer) (sink-id :uint64) (gen-id :uint64)
+   (locale-ptr :pointer) (locale-len mandrill-usize)
+   (key-ptr :pointer) (key-len mandrill-usize)
+   (args-ptr :pointer) (args-len mandrill-usize)))
+
+(def-rt-cfun "mandrill_html_sink_write_ui_sdk_csp_meta" %html-sink-write-ui-sdk-csp-meta
+  ((runtime :pointer) (sink-id :uint64) (nonce-ptr :pointer) (nonce-len mandrill-usize)))
+
+(def-rt-cfun "mandrill_html_check_safe_url" %html-check-safe-url
+  ((url-ptr :pointer) (url-len mandrill-usize) (out-is-safe :pointer)))
+
+(def-rt-cfun "mandrill_html_is_url_attr" %html-is-url-attr
+  ((name-ptr :pointer) (name-len mandrill-usize) (out-is-url-attr :pointer)))
+
+(def-rt-cfun "mandrill_html_ui_sdk_component_count" %html-ui-sdk-component-count
+  ((out-count :pointer)))
+
+(def-rt-cfun "mandrill_html_ui_sdk_component_name" %html-ui-sdk-component-name
+  ((index :uint32) (out-ptr :pointer) (out-cap mandrill-usize) (out-len :pointer)))
+
+(def-rt-cfun "mandrill_html_suspense_begin_v2" %html-suspense-begin-v2
+  ((runtime :pointer) (config :pointer) (out-stream-id :pointer)))
+
+(def-rt-cfun "mandrill_html_suspense_submit_slot_v2" %html-suspense-submit-slot-v2
+  ((runtime :pointer) (stream-id :uint64) (op-id :uint64) (slot :pointer)))
+
+(def-rt-cfun "mandrill_html_suspense_abort" %html-suspense-abort
+  ((runtime :pointer) (stream-id :uint64)))
+
+(def-rt-cfun "mandrill_html_http_suspense_begin_v2" %html-http-suspense-begin-v2
+  ((runtime :pointer) (request-id :uint64)
+   (prefix-sink-id :uint64) (suffix-sink-id :uint64)
+   (boundary-count :uint32) (config :pointer)))
+
+(def-rt-cfun "mandrill_html_http_suspense_resolve_slot_v2" %html-http-suspense-resolve-slot-v2
+  ((runtime :pointer) (request-id :uint64)
+   (slot-name-ptr :pointer) (slot-name-len mandrill-usize)
+   (chunk-sink-id :uint64) (fault-kind :uint32) (out-finished :pointer)))
+
+(def-rt-cfun "mandrill_html_progressive_begin" %html-progressive-begin
+  ((runtime :pointer) (request-id :uint64) (shell-sink-id :uint64) (out-stream-id :pointer)))
+
+(def-rt-cfun "mandrill_html_progressive_emit_outlet" %html-progressive-emit-outlet
+  ((runtime :pointer) (stream-id :uint64) (chunk-sink-id :uint64)))
+
+(def-rt-cfun "mandrill_html_progressive_finish" %html-progressive-finish
+  ((runtime :pointer) (stream-id :uint64)))
+
+(def-rt-cfun "mandrill_html_progressive_abort" %html-progressive-abort
+  ((runtime :pointer) (stream-id :uint64)))
+
+(def-rt-cfun "mandrill_html_datastar_patch_elements_v2" %html-datastar-patch-elements-v2
+  ((runtime :pointer) (options :pointer) (sink-id :uint64)
+   (out-ptr :pointer) (out-cap mandrill-usize) (out-len :pointer)))
+
+(def-rt-cfun "mandrill_html_datastar_patch_signals_v2" %html-datastar-patch-signals-v2
+  ((runtime :pointer) (json-ptr :pointer) (json-len mandrill-usize)
+   (only-if-missing :uint32)
+   (event-id-ptr :pointer) (event-id-len mandrill-usize)
+   (out-ptr :pointer) (out-cap mandrill-usize) (out-len :pointer)))
+
+(def-rt-cfun "mandrill_html_datastar_remove_elements" %html-datastar-remove-elements
+  ((runtime :pointer)
+   (selector-ptr :pointer) (selector-len mandrill-usize)
+   (event-id-ptr :pointer) (event-id-len mandrill-usize)
+   (out-ptr :pointer) (out-cap mandrill-usize) (out-len :pointer)))
+
+;; CL Mirror Structs (Phase R15) ----------------------------------------------
+
+(defstruct html-runtime-config
+  (max-concurrent-streams      4     :type (unsigned-byte 32))
+  (max-concurrent-suspense     2     :type (unsigned-byte 32))
+  (max-boundaries-per-suspense 4     :type (unsigned-byte 32))
+  (max-prefix-bytes            16384 :type (unsigned-byte 32))
+  (max-suffix-bytes            4096  :type (unsigned-byte 32))
+  (max-chunk-bytes             65536 :type (unsigned-byte 32))
+  (max-sse-frame-bytes         16384 :type (unsigned-byte 32))
+  (panic-message-bytes         256   :type (unsigned-byte 32)))
+
+(defstruct html-runtime-stats
+  (configured                    0 :type (unsigned-byte 32))
+  (required-alignment            0 :type (unsigned-byte 32))
+  (total-partition-bytes         0 :type (unsigned-byte 64))
+  (suspense-run-frames           0 :type (unsigned-byte 64))
+  (chunk-pool-capacity           0 :type (unsigned-byte 64))
+  (chunk-pool-active             0 :type (unsigned-byte 64))
+  (chunk-pool-high-water         0 :type (unsigned-byte 64))
+  (suspense-lanes-capacity       0 :type (unsigned-byte 64))
+  (suspense-lanes-active         0 :type (unsigned-byte 64))
+  (active-progressive-streams    0 :type (unsigned-byte 64))
+  (active-suspense-sessions      0 :type (unsigned-byte 64))
+  (active-http-suspense-sessions 0 :type (unsigned-byte 64)))
+
+(defstruct html-suspense-config
+  (shadow-mode     +mandrill-shadow-root-open+ :type (unsigned-byte 32))
+  (delegates-focus nil)
+  (clonable        nil)
+  (serializable    nil)
+  (timeout-ms      0 :type (unsigned-byte 64))
+  (max-boundaries  0 :type (unsigned-byte 32)))
+
+(defstruct html-suspense-slot-v2
+  (slot-index     0  :type (unsigned-byte 32))
+  (fault-kind     +mandrill-html-slot-fault-ok+ :type (unsigned-byte 32))
+  (delay-ms       0  :type (unsigned-byte 64))
+  (timeout-ms     0  :type (unsigned-byte 64))
+  (slot-name      "" :type string)
+  (ok-markup      "" :type string)
+  (err-markup     "" :type string)
+  (timeout-markup "" :type string))
+
+(defstruct datastar-patch-options
+  (mode                +mandrill-datastar-outer+ :type (unsigned-byte 32))
+  (use-view-transition nil)
+  (only-if-missing     nil)
+  (selector            "" :type string)
+  (event-id            "" :type string)
+  (if-missing-policy   "" :type string))
+
+(defun %fill-html-suspense-config! (ptr cfg)
+  (set-foreign-slots! ptr mandrill-html-suspense-config
+    (shadow-mode     (html-suspense-config-shadow-mode cfg))
+    (delegates-focus (if (html-suspense-config-delegates-focus cfg) 1 0))
+    (clonable        (if (html-suspense-config-clonable cfg) 1 0))
+    (serializable    (if (html-suspense-config-serializable cfg) 1 0))
+    (timeout-ms      (html-suspense-config-timeout-ms cfg))
+    (max-boundaries  (html-suspense-config-max-boundaries cfg))
+    (pad             0)))
+
+;; Public High-Level Wrappers (Phase R15) -------------------------------------
+
+(defun html-runtime-configure (runtime config)
+  "Configure and prepare `effect_html::runtime::HtmlRuntime` inside `REGION_HTML`."
+  (cffi:with-foreign-object (raw '(:struct mandrill-html-runtime-config))
+    (set-foreign-slots! raw mandrill-html-runtime-config
+      (max-concurrent-streams      (html-runtime-config-max-concurrent-streams config))
+      (max-concurrent-suspense     (html-runtime-config-max-concurrent-suspense config))
+      (max-boundaries-per-suspense (html-runtime-config-max-boundaries-per-suspense config))
+      (max-prefix-bytes            (html-runtime-config-max-prefix-bytes config))
+      (max-suffix-bytes            (html-runtime-config-max-suffix-bytes config))
+      (max-chunk-bytes             (html-runtime-config-max-chunk-bytes config))
+      (max-sse-frame-bytes         (html-runtime-config-max-sse-frame-bytes config))
+      (panic-message-bytes         (html-runtime-config-panic-message-bytes config)))
+    (%html-runtime-configure runtime raw)))
+
+(defun html-runtime-stats (runtime)
+  "Snapshot live `HtmlRuntimeStats`. Returns `(values status stats-or-nil)`."
+  (cffi:with-foreign-object (raw '(:struct mandrill-html-runtime-stats))
+    (let ((st (%html-runtime-stats runtime raw)))
+      (if (= st +mandrill-status-ok+)
+          (cffi:with-foreign-slots ((configured required-alignment total-partition-bytes
+                                     suspense-run-frames chunk-pool-capacity chunk-pool-active
+                                     chunk-pool-high-water suspense-lanes-capacity suspense-lanes-active
+                                     active-progressive-streams active-suspense-sessions
+                                     active-http-suspense-sessions)
+                                    raw (:struct mandrill-html-runtime-stats))
+            (values st (make-html-runtime-stats
+                        :configured configured
+                        :required-alignment required-alignment
+                        :total-partition-bytes total-partition-bytes
+                        :suspense-run-frames suspense-run-frames
+                        :chunk-pool-capacity chunk-pool-capacity
+                        :chunk-pool-active chunk-pool-active
+                        :chunk-pool-high-water chunk-pool-high-water
+                        :suspense-lanes-capacity suspense-lanes-capacity
+                        :suspense-lanes-active suspense-lanes-active
+                        :active-progressive-streams active-progressive-streams
+                        :active-suspense-sessions active-suspense-sessions
+                        :active-http-suspense-sessions active-http-suspense-sessions)))
+          (values st nil)))))
+
+(defun html-sink-write-comment (runtime sink-id body)
+  (with-utf8-foreign-slice (b-ptr b-len (or body ""))
+    (%html-sink-write-comment runtime sink-id b-ptr b-len)))
+
+(defun html-sink-write-raw-text (runtime sink-id tag body)
+  (with-foreign-slices ((t-ptr t-len tag) (b-ptr b-len (or body "")))
+    (%html-sink-write-raw-text runtime sink-id t-ptr t-len b-ptr b-len)))
+
+(defun html-sink-write-ld-json (runtime sink-id json-data)
+  (with-bytes-foreign-slice (j-ptr j-len json-data)
+    (%html-sink-write-ld-json runtime sink-id j-ptr j-len)))
+
+(defun html-sink-write-shadow-root (runtime sink-id config inner-sink-id)
+  (cffi:with-foreign-object (raw '(:struct mandrill-html-suspense-config))
+    (%fill-html-suspense-config! raw config)
+    (%html-sink-write-shadow-root runtime sink-id raw inner-sink-id)))
+
+(defun html-sink-stream-outlet (runtime sink-id)
+  (%html-sink-stream-outlet runtime sink-id))
+
+(defun html-sink-write-localized (runtime sink-id gen-id locale key &optional args)
+  (with-foreign-slices ((l-ptr l-len (or locale "")) (k-ptr k-len (or key "")))
+    (with-header-pairs (a-ptr a-len args)
+      (%html-sink-write-localized runtime sink-id gen-id l-ptr l-len k-ptr k-len a-ptr a-len))))
+
+(defun html-sink-write-ui-sdk-csp-meta (runtime sink-id &optional (nonce ""))
+  (with-utf8-foreign-slice (n-ptr n-len (or nonce ""))
+    (%html-sink-write-ui-sdk-csp-meta runtime sink-id n-ptr n-len)))
+
+(defun html-check-safe-url (url)
+  "Check URL safety via `effect_html::security::is_safe_url_bytes`. Returns `(values status safe-p)`."
+  (with-bytes-foreign-slice (u-ptr u-len (or url ""))
+    (multiple-value-bind (st val)
+        (with-out-scalar (out-safe :uint32)
+          (%html-check-safe-url u-ptr u-len out-safe))
+      (values st (and (= st +mandrill-status-ok+) (not (zerop val)))))))
+
+(defun html-is-url-attr (name)
+  "Check URL-bearing attribute name via `effect_html::attrs::is_url_attr_name`. Returns `(values status url-attr-p)`."
+  (with-utf8-foreign-slice (n-ptr n-len (or name ""))
+    (multiple-value-bind (st val)
+        (with-out-scalar (out-url :uint32)
+          (%html-is-url-attr n-ptr n-len out-url))
+      (values st (and (= st +mandrill-status-ok+) (not (zerop val)))))))
+
+(defun html-ui-sdk-component-count ()
+  "Return `(values status count)` for the 34 `@ui-sdk/web` components in `effect_html::ui_sdk`."
+  (with-out-scalar (out-cnt :uint32)
+    (%html-ui-sdk-component-count out-cnt)))
+
+(defun html-ui-sdk-component-name (index &optional (capacity 64))
+  "Return `(values status name)` for component `INDEX` (`0..34`) in `effect_html::ui_sdk`."
+  (call-with-resizable-out-string capacity
+    (lambda (out-ptr out-cap out-len)
+      (%html-ui-sdk-component-name index out-ptr out-cap out-len))))
+
+(defun html-suspense-begin-v2 (runtime config)
+  (cffi:with-foreign-object (raw '(:struct mandrill-html-suspense-config))
+    (%fill-html-suspense-config! raw config)
+    (with-out-scalar (out-id :uint64)
+      (%html-suspense-begin-v2 runtime raw out-id))))
+
+(defun html-suspense-submit-slot-v2 (runtime stream-id op-id slot)
+  (with-foreign-slices ((n-ptr n-len (or (html-suspense-slot-v2-slot-name slot) ""))
+                        (ok-ptr ok-len (or (html-suspense-slot-v2-ok-markup slot) ""))
+                        (er-ptr er-len (or (html-suspense-slot-v2-err-markup slot) ""))
+                        (to-ptr to-len (or (html-suspense-slot-v2-timeout-markup slot) "")))
+    (cffi:with-foreign-object (raw '(:struct mandrill-html-suspense-slot-v2))
+      (set-foreign-slots! raw mandrill-html-suspense-slot-v2
+        (slot-index (html-suspense-slot-v2-slot-index slot))
+        (fault-kind (html-suspense-slot-v2-fault-kind slot))
+        (delay-ms   (html-suspense-slot-v2-delay-ms slot))
+        (timeout-ms (html-suspense-slot-v2-timeout-ms slot))
+        (:slice slot-name n-ptr n-len)
+        (:slice ok-markup ok-ptr ok-len)
+        (:slice err-markup er-ptr er-len)
+        (:slice timeout-markup to-ptr to-len))
+      (%html-suspense-submit-slot-v2 runtime stream-id op-id raw))))
+
+(defun html-suspense-abort (runtime stream-id)
+  (%html-suspense-abort runtime stream-id))
+
+(defun html-http-suspense-begin-v2 (runtime request-id prefix-sink-id suffix-sink-id boundary-count config)
+  (cffi:with-foreign-object (raw '(:struct mandrill-html-suspense-config))
+    (%fill-html-suspense-config! raw config)
+    (%html-http-suspense-begin-v2 runtime request-id prefix-sink-id suffix-sink-id boundary-count raw)))
+
+(defun html-http-suspense-resolve-slot-v2 (runtime request-id slot-name chunk-sink-id fault-kind)
+  "Resolve one V2 HTTP Suspense slot with explicit `FAULT-KIND`. Returns `(values status finished-p)`."
+  (with-utf8-foreign-slice (s-ptr s-len slot-name)
+    (multiple-value-bind (status finished)
+        (with-out-scalar (out-fin :uint32)
+          (%html-http-suspense-resolve-slot-v2 runtime request-id s-ptr s-len chunk-sink-id fault-kind out-fin))
+      (values status (and (= status +mandrill-status-ok+) (not (zerop finished)))))))
+
+(defun html-progressive-begin (runtime request-id shell-sink-id)
+  (with-out-scalar (out-id :uint64)
+    (%html-progressive-begin runtime request-id shell-sink-id out-id)))
+
+(defun html-progressive-emit-outlet (runtime stream-id chunk-sink-id)
+  (%html-progressive-emit-outlet runtime stream-id chunk-sink-id))
+
+(defun html-progressive-finish (runtime stream-id)
+  (%html-progressive-finish runtime stream-id))
+
+(defun html-progressive-abort (runtime stream-id)
+  (%html-progressive-abort runtime stream-id))
+
+(defun html-datastar-patch-elements-v2 (runtime options sink-id &optional (capacity 0))
+  (with-foreign-slices ((sel-ptr sel-len (or (datastar-patch-options-selector options) ""))
+                        (eid-ptr eid-len (or (datastar-patch-options-event-id options) ""))
+                        (imp-ptr imp-len (or (datastar-patch-options-if-missing-policy options) "")))
+    (cffi:with-foreign-object (raw '(:struct mandrill-datastar-patch-options))
+      (set-foreign-slots! raw mandrill-datastar-patch-options
+        (mode                (datastar-patch-options-mode options))
+        (use-view-transition (if (datastar-patch-options-use-view-transition options) 1 0))
+        (only-if-missing     (if (datastar-patch-options-only-if-missing options) 1 0))
+        (pad                 0)
+        (:slice selector sel-ptr sel-len)
+        (:slice event-id eid-ptr eid-len)
+        (:slice if-missing-policy imp-ptr imp-len))
+      (call-with-resizable-out-string capacity
+        (lambda (out-ptr out-cap out-len)
+          (%html-datastar-patch-elements-v2 runtime raw sink-id out-ptr out-cap out-len))))))
+
+(defun html-datastar-patch-signals-v2 (runtime json-data &key (only-if-missing nil) (event-id "") (capacity 0))
+  (with-bytes-foreign-slice (j-ptr j-len json-data)
+    (with-utf8-foreign-slice (e-ptr e-len (or event-id ""))
+      (call-with-resizable-out-string capacity
+        (lambda (out-ptr out-cap out-len)
+          (%html-datastar-patch-signals-v2 runtime j-ptr j-len (if only-if-missing 1 0)
+                                           e-ptr e-len out-ptr out-cap out-len))))))
+
+(defun html-datastar-remove-elements (runtime selector &key (event-id "") (capacity 0))
+  (with-foreign-slices ((s-ptr s-len (or selector ""))
+                        (e-ptr e-len (or event-id "")))
+    (call-with-resizable-out-string capacity
+      (lambda (out-ptr out-cap out-len)
+        (%html-datastar-remove-elements runtime s-ptr s-len e-ptr e-len out-ptr out-cap out-len)))))

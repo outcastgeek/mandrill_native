@@ -1,18 +1,18 @@
 //! Compile-time Turso migration and `SQLx` query verification engine.
 //!
 //! Parses little-endian framed migration catalogs and optional SQL queries from Mojo
-//! `comptime`, boots and caches ephemeral `:memory:` `TursoPool` instances driven by
-//! real `effect_sql::SqlMigrator` (`initialize` -> `up` -> optional trailing-reversible
-//! `plan_down` -> `down` -> `up`), and verifies queries with real
-//! `sqlx::Executor::describe` against Turso.
+//! `comptime`, delegates authoritative catalog/reversibility/query verification to
+//! real `effect_sql::verifier::SqlVerifier`, and caches migrated `:memory:` `TursoPool`
+//! instances solely to extract `DescribeMeta` (`param_count`, `col_count`, `non_null_mask_lo`)
+//! for `mandrill_comptime_turso_verify_v1`.
 
 use effect::memory::MetadataLock;
-use effect_sql::{
-    MaintenanceGuard, MaintenanceProvider, MigrationCatalog, MigrationStep, NativeFuture, Rollback,
-    SQLX_JOURNAL, SqlError, SqlKernel,
-};
 use effect_sql::sqlx::migrate::{Migration, MigrationType};
 use effect_sql::sqlx::{AssertSqlSafe, Either, Executor, SqlSafeStr};
+use effect_sql::{
+    MaintenanceGuard, MaintenanceProvider, MigrationCatalog, MigrationStep, NativeFuture, Rollback,
+    SQLX_JOURNAL, SqlError, SqlKernel, SqlVerificationQuery, SqlVerifier,
+};
 use sqlx_turso::{TursoConnectOptions, TursoPool, TursoPoolOptions};
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -137,23 +137,23 @@ impl<'a> ByteReader<'a> {
     }
 }
 
-/// Exclusive maintenance guard for an unshared ephemeral `:memory:` verification database.
-struct EphemeralMaintenanceGuard;
+/// Exclusive maintenance guard for an unshared ephemeral `:memory:` describe-cache pool.
+struct EphemeralDescribeGuard;
 
-impl MaintenanceGuard for EphemeralMaintenanceGuard {
+impl MaintenanceGuard for EphemeralDescribeGuard {
     fn release(self: Box<Self>) -> NativeFuture<'static, ()> {
         Box::pin(async { Ok(()) })
     }
 }
 
-/// Exclusive maintenance authority scoped solely to a freshly constructed private `:memory:` DB
-/// prior to cache publication, enabling verification of `no_tx` migration steps.
-struct EphemeralMaintenanceProvider;
+/// Exclusive maintenance provider for populating the `:memory:` describe-cache pool
+/// strictly after `effect_sql::SqlVerifier` has verified the catalog.
+struct EphemeralDescribeMaintenance;
 
-impl MaintenanceProvider for EphemeralMaintenanceProvider {
+impl MaintenanceProvider for EphemeralDescribeMaintenance {
     fn acquire(&self, _kernel: SqlKernel) -> NativeFuture<'static, Box<dyn MaintenanceGuard>> {
         Box::pin(async {
-            let guard: Box<dyn MaintenanceGuard> = Box::new(EphemeralMaintenanceGuard);
+            let guard: Box<dyn MaintenanceGuard> = Box::new(EphemeralDescribeGuard);
             Ok(guard)
         })
     }
@@ -192,7 +192,7 @@ where
     }
 }
 
-/// Host-process cache of migrated `:memory:` `TursoPool` instances keyed by
+/// Host-process cache of `SqlVerifier`-verified `:memory:` `TursoPool` instances keyed by
 /// `[verify_reversibility_u8] || exact_migration_section_bytes`.
 type PoolCache = MetadataLock<HashMap<Vec<u8>, Arc<TursoPool>>>;
 
@@ -442,21 +442,12 @@ fn build_migration_catalog(migrations: &[MigrationInput]) -> Result<MigrationCat
     MigrationCatalog::new(SQLX_JOURNAL, steps).map_err(|err| format_sql_error(&err))
 }
 
-/// Boot a fresh ephemeral `:memory:` `TursoPool`, apply all migrations, and prove trailing
-/// reversible migrations round-trip cleanly when `verify_reversibility` is set.
-async fn create_migrated_pool(
-    migrations: &[MigrationInput],
-    verify_reversibility: bool,
-) -> Result<Arc<TursoPool>, String> {
-    let catalog = build_migration_catalog(migrations)?;
-    let trailing_reversible = catalog
-        .steps()
-        .iter()
-        .rev()
-        .take_while(|step| matches!(step.rollback, Rollback::Reversible(_)))
-        .count();
-
-    let options = TursoConnectOptions::new().in_memory(true);
+/// Populate a cached `:memory:` `TursoPool` with an already `SqlVerifier`-verified catalog
+/// for `DescribeMeta` column/nullability extraction.
+async fn open_verified_describe_pool(catalog: MigrationCatalog) -> Result<Arc<TursoPool>, String> {
+    let options = TursoConnectOptions::new()
+        .in_memory(true)
+        .pragma("foreign_keys", Some(String::from("ON")));
     let pool = TursoPoolOptions::new()
         .max_connections(1)
         .connect_with(options)
@@ -470,7 +461,7 @@ async fn create_migrated_pool(
         catalog: catalog,
     }
     .map_err(|err| format_sql_error(&err))?
-    .with_maintenance(Arc::new(EphemeralMaintenanceProvider));
+    .with_maintenance(Arc::new(EphemeralDescribeMaintenance));
 
     effect_sql::sql! {
         migrate_initialize;
@@ -485,27 +476,10 @@ async fn create_migrated_pool(
     .await
     .map_err(|err| format_sql_error(&err))?;
 
-    if verify_reversibility && trailing_reversible > 0 {
-        let down_plan = migrator
-            .plan_down(trailing_reversible)
-            .await
-            .map_err(|err| format_sql_error(&err))?;
-        let _ = migrator
-            .down(down_plan)
-            .await
-            .map_err(|err| format_sql_error(&err))?;
-        let _ = effect_sql::sql! {
-            migrate_up;
-            migrator: migrator,
-        }
-        .await
-        .map_err(|err| format_sql_error(&err))?;
-    }
-
     Ok(Arc::new(pool))
 }
 
-/// Run real `sqlx::Executor::describe` against the cached migrated `:memory:` pool.
+/// Run real `sqlx::Executor::describe` against the cached `SqlVerifier`-verified `:memory:` pool.
 async fn describe_query_on_pool(
     pool: &TursoPool,
     query_sql: &str,
@@ -562,28 +536,63 @@ async fn describe_query_on_pool(
     })
 }
 
-/// Async orchestrator: resolve cached migrated pool and optionally describe `query_sql`.
-async fn run_verify_async(req: &VerifyRequest) -> Result<DescribeMeta, String> {
-    let pool = if let Some(cached) =
-        lookup_cached_pool(req.verify_reversibility, &req.migration_section_bytes)
+/// Format an error returned by `SqlVerifier::verify_catalog_and_queries`, preserving the
+/// `"SQL describe failed: ..."` diagnostic prefix when query verification fails.
+fn format_verifier_error(err: &SqlError, has_query: bool) -> String {
+    if let SqlError::Provider(source) = err
+        && has_query
     {
-        cached
+        format!("SQL describe failed: {source}")
     } else {
-        let built = create_migrated_pool(&req.migrations, req.verify_reversibility).await?;
-        let key = build_cache_key(req.verify_reversibility, &req.migration_section_bytes);
-        store_cached_pool(key, built)
+        format_sql_error(err)
+    }
+}
+
+/// Async orchestrator: delegate catalog + reversibility + query verification to
+/// `effect_sql::verifier::SqlVerifier` on cache miss, and extract `DescribeMeta`.
+async fn run_verify_async(req: &VerifyRequest) -> Result<DescribeMeta, String> {
+    if let Some(cached) = lookup_cached_pool(req.verify_reversibility, &req.migration_section_bytes)
+    {
+        let Some(sql) = req.query_sql.as_deref() else {
+            return Ok(DescribeMeta::default());
+        };
+        return describe_query_on_pool(&cached, sql, req.check_expected_params, req.expected_params)
+            .await;
+    }
+
+    let catalog = build_migration_catalog(&req.migrations)?;
+    let queries: Vec<SqlVerificationQuery> = if let Some(sql) = req.query_sql.as_deref() {
+        let expected = if req.check_expected_params {
+            Some(
+                usize::try_from(req.expected_params)
+                    .map_err(|_| format!("expected_params ({}) overflows usize", req.expected_params))?,
+            )
+        } else {
+            None
+        };
+        vec![SqlVerificationQuery::owned(
+            String::from("comptime_query"),
+            sql.to_owned(),
+            expected,
+        )]
+    } else {
+        Vec::new()
     };
+
+    let _report = SqlVerifier::verify_catalog_and_queries(
+        catalog.clone(),
+        &queries,
+        req.verify_reversibility,
+    )
+    .await
+    .map_err(|err| format_verifier_error(&err, !queries.is_empty()))?;
 
     let Some(sql) = req.query_sql.as_deref() else {
         return Ok(DescribeMeta::default());
     };
-    describe_query_on_pool(
-        &pool,
-        sql,
-        req.check_expected_params,
-        req.expected_params,
-    )
-    .await
+    let key = build_cache_key(req.verify_reversibility, &req.migration_section_bytes);
+    let pool = store_cached_pool(key, open_verified_describe_pool(catalog).await?);
+    describe_query_on_pool(&pool, sql, req.check_expected_params, req.expected_params).await
 }
 
 /// Verify a framed Turso migration + optional SQL query request end-to-end.

@@ -95,9 +95,11 @@
   (values min-bytes required-align))
 
 (defun verify-budget-plist (raw-plist &key html-cap cms-cap tracing-cap
-                                           otel-cap sql-cap identity-cap web-cap asgi-cap)
-  "Validate every field of `raw-plist` against exact Rust demand calculators via
-`mandrill-ffi:compute-demand` and `mandrill-ffi:query-*-demand`.
+                                           otel-cap sql-cap identity-cap web-cap asgi-cap policy)
+  "Validate every field of `raw-plist` via ACL2 Domain 16 `validate-budget-config-kernel`
+(and optional `policy` via `validate-runtime-policy-kernel`) BEFORE crossing FFI, then cross-check
+against exact Rust demand calculators via `mandrill-ffi:compute-demand` / `compute-demand-with-policy`
+and `mandrill-ffi:query-*-demand`.
 Signals `mandrill-ffi:mandrill-budget-compile-error` if any field is missing, invalid,
 or underbudgeted. Returns a normalized immutable budget plist matching `MandrillBudgetConfig`."
   (let* ((process-bytes (%require-nonneg-int raw-plist :process-bytes "REGION_PROCESS"))
@@ -149,40 +151,48 @@ or underbudgeted. Returns a normalized immutable budget plist matching `Mandrill
                  :otel-bytes otel-bytes
                  :tracing-bytes tracing-bytes
                  :error-detail-bytes error-detail-bytes
-                 :diagnostic-capacity diagnostic-capacity))
-         (cfg-struct (apply #'mandrill-ffi:make-budget-config normalized)))
+                 :diagnostic-capacity diagnostic-capacity)))
 
-    ;; 1. Verify foundation demand via `mandrill-ffi:compute-demand`
-    (multiple-value-bind (status report)
-        (mandrill-ffi:compute-demand cfg-struct)
-      (unless (and (= status mandrill-ffi:+mandrill-status-ok+) report)
+    ;; 0. Fail-closed ACL2 Domain 16 pre-FFI structural & policy validation (zero spec-vs-impl drift)
+    (let ((pre-check (effect-internal:validate-budget-config-fields normalized)))
+      (unless (eq (first pre-check) :ok)
         (error 'mandrill-ffi:mandrill-budget-compile-error
-               :diagnostic (format nil "Rust compute-demand rejected budget config (status=~D)" status)))
-      (let ((min-process (mandrill-ffi:demand-report-min-process-bytes report))
-            (min-ring (mandrill-ffi:demand-report-min-event-ring-bytes report))
-            (min-tokio (mandrill-ffi:demand-report-min-tokio-bytes report))
-            (min-rayon (mandrill-ffi:demand-report-min-rayon-bytes report))
-            (align (mandrill-ffi:demand-report-required-alignment report)))
-        (when (< process-bytes min-process)
+               :diagnostic (format nil "Budget config rejected by ACL2 validate-budget-config-kernel: ~S"
+                                   (second pre-check)))))
+    (when policy
+      (let ((pol-check (effect-internal:validate-runtime-policy-fields policy)))
+        (unless (eq (first pol-check) :ok)
           (error 'mandrill-ffi:mandrill-budget-compile-error
-                 :diagnostic (format nil "process-bytes (~D) is below exact Rust demand (~D, align ~D)"
-                                     process-bytes min-process align)))
-        (when (< event-ring-bytes min-ring)
+                 :diagnostic (format nil "Runtime policy rejected by ACL2 validate-runtime-policy-kernel: ~S"
+                                     (second pol-check))))))
+
+    ;; 1. Verify foundation demand via `compute-demand` (or `compute-demand-with-policy`)
+    (let ((cfg-struct (apply #'mandrill-ffi:make-budget-config normalized)))
+      (multiple-value-bind (status report)
+          (if policy
+              (mandrill-ffi:compute-demand-with-policy
+               cfg-struct (effect-internal:ensure-runtime-policy-config policy))
+              (mandrill-ffi:compute-demand cfg-struct))
+        (unless (and (= status mandrill-ffi:+mandrill-status-ok+) report)
           (error 'mandrill-ffi:mandrill-budget-compile-error
-                 :diagnostic (format nil "event-ring-bytes (~D) is below exact Rust demand (~D, align ~D)"
-                                     event-ring-bytes min-ring align)))
-        (when (< tokio-bytes min-tokio)
-          (error 'mandrill-ffi:mandrill-budget-compile-error
-                 :diagnostic (format nil "tokio-bytes (~D) is below exact Rust demand (~D, align ~D)"
-                                     tokio-bytes min-tokio align)))
-        (if (> rayon-workers 0)
-            (when (< rayon-bytes min-rayon)
-              (error 'mandrill-ffi:mandrill-budget-compile-error
-                     :diagnostic (format nil "rayon-bytes (~D) is below exact Rust demand (~D, align ~D)"
-                                         rayon-bytes min-rayon align)))
-            (when (or (> rayon-admission 0) (> rayon-bytes 0))
-              (error 'mandrill-ffi:mandrill-budget-compile-error
-                     :diagnostic "rayon-admission and rayon-bytes must be 0 when rayon-workers == 0")))))
+                 :diagnostic (format nil "Rust compute-demand rejected budget config (status=~D)" status)))
+        (let* ((min-process (mandrill-ffi:demand-report-min-process-bytes report))
+               (min-ring (mandrill-ffi:demand-report-min-event-ring-bytes report))
+               (min-tokio (mandrill-ffi:demand-report-min-tokio-bytes report))
+               (min-rayon (mandrill-ffi:demand-report-min-rayon-bytes report))
+               (align (mandrill-ffi:demand-report-required-alignment report))
+               (floor-check (effect-internal:validate-budget-config-fields
+                             normalized
+                             :min-process min-process
+                             :min-ring min-ring
+                             :min-tokio min-tokio
+                             :min-rayon min-rayon
+                             :root-total 0)))
+          (unless (eq (first floor-check) :ok)
+            (error 'mandrill-ffi:mandrill-budget-compile-error
+                   :diagnostic
+                   (format nil "Budget is below exact Rust demand (failed ACL2 foundation-floor check ~S; min-process=~D, min-ring=~D, min-tokio=~D, min-rayon=~D, align=~D)"
+                           (second floor-check) min-process min-ring min-tokio min-rayon align))))))
 
     ;; 2. Cross-check Tokio & Rayon through `libmandrill_comptime_v1` typed demand calculators
     (multiple-value-bind (min-bytes align)
@@ -422,99 +432,117 @@ partitioned strictly by the consumer's explicit percentages."
       (when (> pct-sum 100)
         (error 'mandrill-ffi:mandrill-budget-compile-error
                :diagnostic (format nil "Partition percentages sum to ~D% (> 100%)" pct-sum)))
-      ;; Step 1: Query exact Rust foundation demand (process, event-ring, tokio, rayon)
-      (let ((base-probe (mandrill-ffi:make-budget-config
-                         :process-bytes 0
-                         :event-ring-capacity ev-cap :event-ring-producers ev-prod
-                         :event-ring-takers ev-take :panic-message-bytes panic-b
-                         :event-ring-bytes 0
-                         :tokio-workers tk-workers :tokio-task-admission tk-tasks
-                         :tokio-blocking-admission tk-block :tokio-timers tk-timers
-                         :tokio-bytes 0
-                         :rayon-workers ry-workers :rayon-admission ry-adm :rayon-bytes 0
-                         :error-detail-bytes err-bytes :diagnostic-capacity diag-cap)))
-        (multiple-value-bind (status report) (mandrill-ffi:compute-demand base-probe)
-          (unless (and (= status mandrill-ffi:+mandrill-status-ok+) report)
-            (error 'mandrill-ffi:mandrill-budget-compile-error
-                   :diagnostic (format nil "Rust compute-demand rejected declarative budget (status=~D)" status)))
-          (let* ((min-proc (mandrill-ffi:demand-report-min-process-bytes report))
-                 (min-ring (mandrill-ffi:demand-report-min-event-ring-bytes report))
-                 (min-tk   (mandrill-ffi:demand-report-min-tokio-bytes report))
-                 (min-ry   (mandrill-ffi:demand-report-min-rayon-bytes report))
-                 (ev-bytes (or (and (listp ev-sub) (getf ev-sub :bytes))
-                               (getf resolved :event-ring-bytes)
-                               min-ring))
-                 (tk-bytes (or (and (listp tk-sub) (getf tk-sub :bytes))
-                               (getf resolved :tokio-bytes)
-                               min-tk))
-                 (ry-bytes (or (and (listp ry-sub) (getf ry-sub :bytes))
-                               (getf resolved :rayon-bytes)
-                               min-ry))
-                 (foundation (+ min-proc ev-bytes tk-bytes ry-bytes)))
-            (when (< total-memory foundation)
+      ;; Step 1: Validate probe via ACL2 Domain 16 kernel BEFORE querying Rust foundation demand
+      (let* ((policy-plist (getf resolved :policy))
+             (probe-plist
+               (list :process-bytes 0
+                     :event-ring-capacity ev-cap :event-ring-producers ev-prod
+                     :event-ring-takers ev-take :panic-message-bytes panic-b
+                     :event-ring-bytes 0
+                     :tokio-workers tk-workers :tokio-task-admission tk-tasks
+                     :tokio-blocking-admission tk-block :tokio-timers tk-timers
+                     :tokio-bytes 0
+                     :rayon-workers ry-workers :rayon-admission ry-adm :rayon-bytes 0
+                     :error-detail-bytes err-bytes :diagnostic-capacity diag-cap))
+             (probe-check (effect-internal:validate-budget-config-fields probe-plist)))
+        (unless (eq (first probe-check) :ok)
+          (error 'mandrill-ffi:mandrill-budget-compile-error
+                 :diagnostic (format nil "Declarative budget rejected by ACL2 validate-budget-config-kernel: ~S"
+                                     (second probe-check))))
+        (when policy-plist
+          (let ((pol-check (effect-internal:validate-runtime-policy-fields policy-plist)))
+            (unless (eq (first pol-check) :ok)
               (error 'mandrill-ffi:mandrill-budget-compile-error
-                     :diagnostic
-                     (format nil "Total :memory (~D bytes) is below exact Rust foundation demand (~D bytes)"
-                             total-memory foundation)))
-            (let* ((distributable (- total-memory foundation))
-                   (pct-ints (mapcar (lambda (pair) (or (cdr pair) 0)) pct-pairs))
-                   (pct-res  (mandrill-formal-kernels:budget-pct-allocations-kernel distributable pct-ints)))
-              (unless (eq (car pct-res) :ok)
+                     :diagnostic (format nil "Declarative budget :policy rejected by ACL2 validate-runtime-policy-kernel: ~S"
+                                         (second pol-check))))))
+        (let ((base-probe (apply #'mandrill-ffi:make-budget-config probe-plist)))
+          (multiple-value-bind (status report)
+              (if policy-plist
+                  (mandrill-ffi:compute-demand-with-policy
+                   base-probe (effect-internal:ensure-runtime-policy-config policy-plist))
+                  (mandrill-ffi:compute-demand base-probe))
+            (unless (and (= status mandrill-ffi:+mandrill-status-ok+) report)
+              (error 'mandrill-ffi:mandrill-budget-compile-error
+                     :diagnostic (format nil "Rust compute-demand rejected declarative budget (status=~D)" status)))
+            (let* ((min-proc (mandrill-ffi:demand-report-min-process-bytes report))
+                   (min-ring (mandrill-ffi:demand-report-min-event-ring-bytes report))
+                   (min-tk   (mandrill-ffi:demand-report-min-tokio-bytes report))
+                   (min-ry   (mandrill-ffi:demand-report-min-rayon-bytes report))
+                   (ev-bytes (or (and (listp ev-sub) (getf ev-sub :bytes))
+                                 (getf resolved :event-ring-bytes)
+                                 min-ring))
+                   (tk-bytes (or (and (listp tk-sub) (getf tk-sub :bytes))
+                                 (getf resolved :tokio-bytes)
+                                 min-tk))
+                   (ry-bytes (or (and (listp ry-sub) (getf ry-sub :bytes))
+                                 (getf resolved :rayon-bytes)
+                                 min-ry))
+                   (foundation (+ min-proc ev-bytes tk-bytes ry-bytes)))
+              (when (< total-memory foundation)
                 (error 'mandrill-ffi:mandrill-budget-compile-error
-                       :diagnostic (format nil "Partition percentages invalid (~S, sum=~D%)"
-                                           (cadr pct-res) pct-sum)))
-              (let ((pct-bytes-alist (mapcar (lambda (pair alloc)
-                                               (cons (car pair) (and (cdr pair) alloc)))
-                                             pct-pairs (cadr pct-res))))
-              (flet ((sub-bytes (sub pct-key explicit-key)
-                       (let ((explicit (or (and (listp sub) (getf sub :bytes))
-                                           (getf resolved explicit-key)))
-                             (pct-alloc (cdr (assoc pct-key pct-bytes-alist))))
-                         (cond
-                           (explicit explicit)
-                           (pct-alloc pct-alloc)
-                           ((or (eq sub t)
-                                (and (listp sub) sub
-                                     (or (not (member :enabled sub)) (getf sub :enabled))))
-                            (error 'mandrill-ffi:mandrill-budget-compile-error
-                                   :diagnostic
-                                   (format nil "Enabled subsystem ~S requires explicit :bytes or ~A-pct"
-                                           pct-key pct-key)))
-                           (t 0)))))
-                (let* ((server-bytes   (sub-bytes srv-sub  :server   :server-bytes))
-                       (html-bytes     (sub-bytes html-sub :html     :html-bytes))
-                       (cms-bytes      (sub-bytes cms-sub  :cms      :cms-bytes))
-                       (sql-bytes      (sub-bytes sql-sub  :sql      :sql-bytes))
-                       (identity-bytes (sub-bytes id-sub   :identity :identity-bytes))
-                       (web-bytes      (sub-bytes web-sub  :web      :web-bytes))
-                       (otel-bytes     (sub-bytes otel-sub :otel     :otel-bytes))
-                       (tracing-bytes  (sub-bytes tr-sub   :tracing  :tracing-bytes))
-                       (subs-sum (+ server-bytes html-bytes cms-bytes sql-bytes
-                                    identity-bytes web-bytes otel-bytes tracing-bytes))
-                       (proc-bytes (or (getf resolved :process-bytes)
-                                       (- total-memory (+ ev-bytes tk-bytes ry-bytes subs-sum)))))
-                  (when (< proc-bytes min-proc)
-                    (error 'mandrill-ffi:mandrill-budget-compile-error
-                           :diagnostic
-                           (format nil "Subsystem allocations (~D bytes) leave ~D process bytes (< Rust minimum ~D)"
-                                   subs-sum proc-bytes min-proc)))
-                  (verify-budget-plist
-                   (list :process-bytes proc-bytes
-                         :event-ring-capacity ev-cap :event-ring-producers ev-prod
-                         :event-ring-takers ev-take :panic-message-bytes panic-b
-                         :event-ring-bytes ev-bytes
-                         :tokio-workers tk-workers :tokio-task-admission tk-tasks
-                         :tokio-blocking-admission tk-block :tokio-timers tk-timers
-                         :tokio-bytes tk-bytes
-                         :rayon-workers ry-workers :rayon-admission ry-adm
-                         :rayon-bytes ry-bytes
-                         :server-bytes server-bytes :html-bytes html-bytes
-                         :cms-bytes cms-bytes :sql-bytes sql-bytes
-                         :identity-bytes identity-bytes :web-bytes web-bytes
-                         :otel-bytes otel-bytes :tracing-bytes tracing-bytes
-                         :error-detail-bytes err-bytes :diagnostic-capacity diag-cap)
-                   :html-cap html-cap
-                   :cms-cap cms-cap)))))))))))
+                       :diagnostic
+                       (format nil "Total :memory (~D bytes) is below exact Rust foundation demand (~D bytes)"
+                               total-memory foundation)))
+              (let* ((distributable (- total-memory foundation))
+                     (pct-ints (mapcar (lambda (pair) (or (cdr pair) 0)) pct-pairs))
+                     (pct-res  (mandrill-formal-kernels:budget-pct-allocations-kernel distributable pct-ints)))
+                (unless (eq (car pct-res) :ok)
+                  (error 'mandrill-ffi:mandrill-budget-compile-error
+                         :diagnostic (format nil "Partition percentages invalid (~S, sum=~D%)"
+                                             (cadr pct-res) pct-sum)))
+                (let ((pct-bytes-alist (mapcar (lambda (pair alloc)
+                                                 (cons (car pair) (and (cdr pair) alloc)))
+                                               pct-pairs (cadr pct-res))))
+                  (flet ((sub-bytes (sub pct-key explicit-key)
+                           (let ((explicit (or (and (listp sub) (getf sub :bytes))
+                                               (getf resolved explicit-key)))
+                                 (pct-alloc (cdr (assoc pct-key pct-bytes-alist))))
+                             (cond
+                               (explicit explicit)
+                               (pct-alloc pct-alloc)
+                               ((or (eq sub t)
+                                    (and (listp sub) sub
+                                         (or (not (member :enabled sub)) (getf sub :enabled))))
+                                (error 'mandrill-ffi:mandrill-budget-compile-error
+                                       :diagnostic
+                                       (format nil "Enabled subsystem ~S requires explicit :bytes or ~A-pct"
+                                               pct-key pct-key)))
+                               (t 0)))))
+                    (let* ((server-bytes   (sub-bytes srv-sub  :server   :server-bytes))
+                           (html-bytes     (sub-bytes html-sub :html     :html-bytes))
+                           (cms-bytes      (sub-bytes cms-sub  :cms      :cms-bytes))
+                           (sql-bytes      (sub-bytes sql-sub  :sql      :sql-bytes))
+                           (identity-bytes (sub-bytes id-sub   :identity :identity-bytes))
+                           (web-bytes      (sub-bytes web-sub  :web      :web-bytes))
+                           (otel-bytes     (sub-bytes otel-sub :otel     :otel-bytes))
+                           (tracing-bytes  (sub-bytes tr-sub   :tracing  :tracing-bytes))
+                           (subs-sum (+ server-bytes html-bytes cms-bytes sql-bytes
+                                        identity-bytes web-bytes otel-bytes tracing-bytes))
+                           (proc-bytes (or (getf resolved :process-bytes)
+                                           (- total-memory (+ ev-bytes tk-bytes ry-bytes subs-sum)))))
+                      (when (< proc-bytes min-proc)
+                        (error 'mandrill-ffi:mandrill-budget-compile-error
+                               :diagnostic
+                               (format nil "Subsystem allocations (~D bytes) leave ~D process bytes (< Rust minimum ~D)"
+                                       subs-sum proc-bytes min-proc)))
+                      (verify-budget-plist
+                       (list :process-bytes proc-bytes
+                             :event-ring-capacity ev-cap :event-ring-producers ev-prod
+                             :event-ring-takers ev-take :panic-message-bytes panic-b
+                             :event-ring-bytes ev-bytes
+                             :tokio-workers tk-workers :tokio-task-admission tk-tasks
+                             :tokio-blocking-admission tk-block :tokio-timers tk-timers
+                             :tokio-bytes tk-bytes
+                             :rayon-workers ry-workers :rayon-admission ry-adm
+                             :rayon-bytes ry-bytes
+                             :server-bytes server-bytes :html-bytes html-bytes
+                             :cms-bytes cms-bytes :sql-bytes sql-bytes
+                             :identity-bytes identity-bytes :web-bytes web-bytes
+                             :otel-bytes otel-bytes :tracing-bytes tracing-bytes
+                             :error-detail-bytes err-bytes :diagnostic-capacity diag-cap)
+                       :html-cap html-cap
+                       :cms-cap cms-cap
+                       :policy policy-plist))))))))))))
 
 (effect-internal:defmacro! verified-budget (&rest plist-and-bridge-caps)
   "Compile-time budget verification macro (ZERO `cl:eval`).
@@ -541,7 +569,8 @@ with `mandrill-ffi:mandrill-budget-compile-error`."
             (sql-cap nil)
             (identity-cap nil)
             (web-cap nil)
-            (asgi-cap nil))
+            (asgi-cap nil)
+            (policy nil))
         (loop for (k v) on plist-and-bridge-caps by #'cddr
               do (case k
                    (:html-cap     (setf html-cap (%eval-budget-expr v)))
@@ -552,6 +581,7 @@ with `mandrill-ffi:mandrill-budget-compile-error`."
                    (:identity-cap (setf identity-cap (%eval-budget-expr v)))
                    (:web-cap      (setf web-cap (%eval-budget-expr v)))
                    (:asgi-cap     (setf asgi-cap (%eval-budget-expr v)))
+                   (:policy       (setf policy (%eval-budget-expr v)))
                    (otherwise
                     (let ((val (%eval-budget-expr v)))
                       (push val budget-args)
@@ -564,7 +594,8 @@ with `mandrill-ffi:mandrill-budget-compile-error`."
                                              :sql-cap sql-cap
                                              :identity-cap identity-cap
                                              :web-cap web-cap
-                                             :asgi-cap asgi-cap)))
+                                             :asgi-cap asgi-cap
+                                             :policy policy)))
           `',verified))))
 
 ;;; ---------------------------------------------------------------------------

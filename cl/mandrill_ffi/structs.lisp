@@ -33,6 +33,12 @@
 (defconstant +mandrill-status-internal-defect+ 15)
 (defconstant +mandrill-status-abi-mismatch+ 16)
 (defconstant +mandrill-status-subsystem-disabled+ 17)
+(defconstant +mandrill-status-row-limit+ 18)
+(defconstant +mandrill-status-maintenance-required+ 19)
+(defconstant +mandrill-status-replica-not-authoritative+ 20)
+(defconstant +mandrill-status-requires-two-factor+ 21)
+(defconstant +mandrill-status-missing-capability+ 22)
+(defconstant +mandrill-status-stale-grant+ 23)
 
 (defun status-keyword (code)
   "Map an `i32` `MandrillStatus` wire code into a keyword."
@@ -42,6 +48,8 @@
     (8 :not-found) (9 :conflict) (10 :unauthorized) (11 :forbidden)
     (12 :commit-outcome-unknown) (13 :io-error) (14 :protocol-error)
     (15 :internal-defect) (16 :abi-mismatch) (17 :subsystem-disabled)
+    (18 :row-limit) (19 :maintenance-required) (20 :replica-not-authoritative)
+    (21 :requires-two-factor) (22 :missing-capability) (23 :stale-grant)
     (otherwise :unknown)))
 
 ;; `MandrillSubsystem` (`#[repr(u32)]`)
@@ -125,6 +133,22 @@
 (defconstant +mandrill-cookie-same-site-lax+ 0)
 (defconstant +mandrill-cookie-same-site-strict+ 1)
 (defconstant +mandrill-cookie-same-site-none+ 2)
+
+;; `MandrillIdentityUiPage` (`#[repr(u32)]`, Phase R14)
+(defconstant +mandrill-identity-ui-register+ 0)
+(defconstant +mandrill-identity-ui-login+ 1)
+(defconstant +mandrill-identity-ui-logout+ 2)
+(defconstant +mandrill-identity-ui-forgot-password+ 3)
+(defconstant +mandrill-identity-ui-reset-password+ 4)
+(defconstant +mandrill-identity-ui-resend-confirmation-email+ 5)
+(defconstant +mandrill-identity-ui-confirm-email+ 6)
+(defconstant +mandrill-identity-ui-manage-info+ 7)
+(defconstant +mandrill-identity-ui-manage-two-factor+ 8)
+(defconstant +mandrill-identity-ui-manage-passkeys+ 9)
+(defconstant +mandrill-identity-ui-manage-external-logins+ 10)
+(defconstant +mandrill-identity-ui-manage-personal-data+ 11)
+(defconstant +mandrill-identity-ui-lockout+ 12)
+(defconstant +mandrill-identity-ui-access-denied+ 13)
 (defconstant +mandrill-cms-cap-query-list+ 0)
 (defconstant +mandrill-cms-cap-query-detail+ 1)
 (defconstant +mandrill-cms-cap-execute-command+ 2)
@@ -144,6 +168,48 @@
 (defconstant +mandrill-event-flag-sql-tx+ 2)
 (defconstant +mandrill-event-flag-sql-exec-summary+ 3)
 (defconstant +mandrill-event-flag-sql-migration-plan+ 4)
+(defconstant +mandrill-event-flag-sql-cursor+ 5)
+
+;; Phase R13 SQL pool flags, experimental feature mask, sync flags, migration dir, & ops
+(defconstant +mandrill-sql-flag-mvcc+ 1)
+(defconstant +mandrill-sql-flag-read-only+ 2)
+(defconstant +mandrill-sql-flag-create-if-missing+ 4)
+(defconstant +mandrill-sql-flag-shared-cache+ 8)
+(defconstant +mandrill-sql-flag-immutable+ 16)
+(defconstant +mandrill-sql-flag-test-before-acquire+ 32)
+(defconstant +mandrill-sql-flag-foreign-keys+ 64)
+(defconstant +mandrill-sql-flag-log-statements+ 128)
+(defconstant +mandrill-sql-flag-log-slow-statements+ 256)
+(defconstant +mandrill-sql-flags-valid-mask+ 511)
+
+(defconstant +mandrill-sql-exp-attach+ 1)
+(defconstant +mandrill-sql-exp-custom-types+ 2)
+(defconstant +mandrill-sql-exp-generated-columns+ 4)
+(defconstant +mandrill-sql-exp-index-method+ 8)
+(defconstant +mandrill-sql-exp-materialized-views+ 16)
+(defconstant +mandrill-sql-exp-multiprocess-wal+ 32)
+(defconstant +mandrill-sql-exp-mvcc-passive-checkpoint+ 64)
+(defconstant +mandrill-sql-exp-vacuum+ 128)
+(defconstant +mandrill-sql-exp-without-rowid+ 256)
+(defconstant +mandrill-sql-exp-valid-mask+ 511)
+
+(defconstant +mandrill-sql-sync-flag-bootstrap-if-empty+ 1)
+(defconstant +mandrill-sql-sync-flag-logical-mvcc-pull+ 2)
+(defconstant +mandrill-sql-sync-flag-page-stream-pull+ 4)
+(defconstant +mandrill-sql-sync-flags-valid-mask+ 15)
+
+(defconstant +mandrill-sql-mig-dir-up+ 0)
+(defconstant +mandrill-sql-mig-dir-down+ 1)
+
+(defconstant +mandrill-sql-op-execute+ 0)
+(defconstant +mandrill-sql-op-query+ 1)
+(defconstant +mandrill-sql-op-first+ 2)
+(defconstant +mandrill-sql-op-scalar+ 3)
+(defconstant +mandrill-sql-op-fold+ 4)
+(defconstant +mandrill-sql-op-batch+ 5)
+(defconstant +mandrill-sql-op-transaction+ 6)
+(defconstant +mandrill-sql-op-savepoint+ 7)
+(defconstant +mandrill-sql-op-migration+ 8)
 (defconstant +mandrill-route-flag-traverse+ 1)
 (defconstant +mandrill-route-flag-websocket+ 2)
 (defconstant +mandrill-response-flag-stream+ 1)
@@ -165,6 +231,35 @@
 (defconstant +mandrill-otel-log-info+ 2)
 (defconstant +mandrill-otel-log-warn+ 3)
 (defconstant +mandrill-otel-log-error+ 4)
+
+;; Canonical regional partition indices (`abi.rs` / `mandrill_runtime_region_usage`)
+(defconstant +mandrill-region-event-ring+ 0)
+(defconstant +mandrill-region-tokio+ 1)
+(defconstant +mandrill-region-rayon+ 2)
+(defconstant +mandrill-region-server+ 3)
+(defconstant +mandrill-region-html+ 4)
+(defconstant +mandrill-region-cms+ 5)
+(defconstant +mandrill-region-sql+ 6)
+(defconstant +mandrill-region-identity+ 7)
+(defconstant +mandrill-region-web+ 8)
+(defconstant +mandrill-region-otel+ 9)
+(defconstant +mandrill-region-tracing+ 10)
+(defconstant +mandrill-region-process+ 11)
+
+;; Phase R9 policy, overflow, & console channel constants (`abi.rs` / `c_api_memory.rs`)
+(defconstant +mandrill-memory-policy-bounded-allocation+ 0)
+(defconstant +mandrill-memory-policy-prepared-reuse+ 1)
+(defconstant +mandrill-panic-overflow-utf8-prefix+ 0)
+(defconstant +mandrill-panic-overflow-summary+ 1)
+(defconstant +mandrill-diag-overflow-discard-oldest+ 0)
+(defconstant +mandrill-diag-overflow-discard-newest+ 1)
+(defconstant +mandrill-console-stdout+ 0)
+(defconstant +mandrill-console-stderr+ 1)
+(defconstant +default-provider-drain-observers+ 2)
+(defconstant +default-event-ring-cleanup-entries+ 4)
+(defconstant +default-run-frames-cancellation-listeners+ 4)
+(defconstant +default-teardown-task-abort-ms+ 250)
+(defconstant +default-teardown-drain-timeout-ms+ 5000)
 
 ;; `libmandrill_comptime_v1` bridge selectors, Turso flags, & Vite selectors/errors
 (defconstant +comptime-bridge-asgi+ 1)
@@ -386,6 +481,41 @@
   (cookie-secure :uint32)
   (lockout-on-failure :uint32))
 
+;; Phase R14 `crates/effect_server_identity` V2 Config & Keyring Status -------
+
+(cffi:defcstruct mandrill-identity-config-v2
+  (base (:struct mandrill-identity-config))
+  (password-min-length :uint32)
+  (password-require-digit :uint32)
+  (password-require-lower :uint32)
+  (password-require-upper :uint32)
+  (password-require-non-alnum :uint32)
+  (password-required-unique-chars :uint32)
+  (lockout-max-failed-attempts :uint32)
+  (lockout-allowed-for-new-users :uint32)
+  (lockout-default-secs :int64)
+  (require-confirmed-email :uint32)
+  (require-confirmed-phone :uint32)
+  (require-unique-email :uint32)
+  (challenge-capacity :uint32)
+  (admission-limit :uint32)
+  (crypto-workers :uint32)
+  (cookie-http-only :uint32)
+  (enable-durable-sessions :uint32)
+  (role-claim-type (:struct mandrill-borrowed-slice))
+  (name-claim-type (:struct mandrill-borrowed-slice))
+  (user-id-claim-type (:struct mandrill-borrowed-slice))
+  (permission-claim-type (:struct mandrill-borrowed-slice)))
+
+(cffi:defcstruct mandrill-identity-keyring-status
+  (active-key-id :uint8 :count 36)
+  (active-key-id-len :uint32)
+  (active-count :uint32)
+  (decrypt-only-count :uint32)
+  (revoked-count :uint32)
+  (pad :uint32)
+  (total-rotations :uint64))
+
 (cffi:defcstruct mandrill-identity-auth-ctx
   (is-authenticated :uint32)
   (grant-mask :uint32)
@@ -439,6 +569,570 @@
   (traceparent (:struct mandrill-borrowed-slice))
   (span-kind :uint32)
   (log-level :uint32))
+
+;; Phase R9 Policy & Regional Memory Telemetry Structs (`abi.rs`) -----------
+
+(cffi:defcstruct mandrill-runtime-policy-config
+  (memory-policy :uint32)
+  (custom-alignment :uint64)
+  (provider-drain-observers :uint32)
+  (event-ring-cleanup-entries :uint32)
+  (run-frames-cancellation-listeners :uint32)
+  (run-frames-child-groups :uint32)
+  (panic-message-overflow :uint32)
+  (inflight-capacity :uint32)
+  (teardown-task-abort-ms :uint32)
+  (teardown-drain-timeout-ms :uint32)
+  (diagnostic-overflow :uint32)
+  (tokio-max-blocking-threads :uint32)
+  (tokio-worker-stack-bytes :uint64)
+  (tokio-thread-keep-alive-ms :uint32)
+  (install-os-signal-cancel :uint32)
+  (rayon-stack-bytes :uint64)
+  (rayon-thread-name-prefix (:struct mandrill-borrowed-slice)))
+
+(cffi:defcstruct mandrill-region-usage
+  (reserved :uint64)
+  (committed :uint64)
+  (retained-backing :uint64)
+  (high-water-retained :uint64)
+  (active-payload :uint64)
+  (active-backing :uint64)
+  (high-water-backing :uint64)
+  (active-allocations :uint64)
+  (rejected-allocations :uint64))
+
+(cffi:defcstruct mandrill-memory-report-full
+  (reserved :uint64)
+  (committed :uint64)
+  (backing :uint64)
+  (control :uint64)
+  (partition-storage :uint64)
+  (padding :uint64)
+  (unassigned :uint64)
+  (alignment :uint64))
+
+(cffi:defcstruct mandrill-slot-pool-usage
+  (capacity :uint64)
+  (active :uint64)
+  (high-water-active :uint64)
+  (retired :uint64)
+  (closed :uint64)
+  (attempts :uint64)
+  (refusals :uint64))
+
+(cffi:defcstruct mandrill-run-frames-usage
+  (work (:struct mandrill-slot-pool-usage))
+  (cleanup (:struct mandrill-slot-pool-usage))
+  (cancellations (:struct mandrill-slot-pool-usage))
+  (child-cancellations (:struct mandrill-slot-pool-usage))
+  (has-cancellations :uint32)
+  (has-child-cancellations :uint32))
+
+(cffi:defcstruct mandrill-program-allocator-usage
+  (allocation-calls :uint64)
+  (refused-calls :uint64)
+  (deallocation-calls :uint64)
+  (live-payload :uint64)
+  (high-water-payload :uint64)
+  (bootstrap-reserved :uint64)
+  (process-reserved :uint64)
+  (bootstrap-allocation-calls :uint64)
+  (bootstrap-refused-calls :uint64)
+  (bootstrap-live-payload :uint64)
+  (process-allocation-calls :uint64)
+  (process-refused-calls :uint64)
+  (process-live-payload :uint64))
+
+;; Phase R11 Server, WebSocket, Multipart, & SSE Policy Structs & Constants ---
+
+(defconstant +mandrill-http-proto-http1+ 0)
+(defconstant +mandrill-http-proto-http2+ 1)
+(defconstant +mandrill-http-proto-http1-and-2+ 2)
+
+(defconstant +mandrill-status-kind-body+ 0)
+(defconstant +mandrill-status-kind-problem+ 1)
+(defconstant +mandrill-status-kind-redirect+ 2)
+
+(defconstant +mandrill-validator-proceed+ 0)
+(defconstant +mandrill-validator-not-modified+ 1)
+(defconstant +mandrill-validator-precondition-failed+ 2)
+
+(defconstant +mandrill-byte-range-full+ 0)
+(defconstant +mandrill-byte-range-partial+ 1)
+(defconstant +mandrill-byte-range-unsatisfiable+ 2)
+
+(defconstant +mandrill-overload-body-service-unavailable+ 0)
+(defconstant +mandrill-overload-body-too-many-requests+ 1)
+(defconstant +mandrill-overload-body-server-overloaded+ 2)
+(defconstant +mandrill-overload-body-empty+ 3)
+
+(cffi:defcstruct mandrill-server-config
+  (protocols :uint32)
+  (has-http1-limits :uint32)
+  (http1-max-headers mandrill-usize)
+  (http1-read-buffer-bytes mandrill-usize)
+  (has-http1-header-timeout :uint32)
+  (http1-header-timeout-ms :uint64)
+  (has-http2-limits :uint32)
+  (http2-max-header-list-bytes :uint32)
+  (http2-max-frame-bytes :uint32)
+  (http2-stream-window-bytes :uint32)
+  (http2-connection-window-bytes :uint32)
+  (http2-max-send-buffer-bytes mandrill-usize)
+  (has-http2-reset-limits :uint32)
+  (http2-pending-accept-resets mandrill-usize)
+  (http2-local-error-resets mandrill-usize)
+  (has-first-head-timeout :uint32)
+  (first-head-timeout-ms :uint64)
+  (has-idle-timeout :uint32)
+  (idle-timeout-ms :uint64)
+  (body-frames mandrill-usize)
+  (body-chunk-bytes mandrill-usize)
+  (drain-timeout-ms :uint64)
+  (has-response-limits :uint32)
+  (resp-head-fields mandrill-usize)
+  (resp-head-bytes mandrill-usize)
+  (resp-data-frame-bytes mandrill-usize)
+  (resp-trailer-fields mandrill-usize)
+  (resp-trailer-bytes mandrill-usize)
+  (has-overload-reply :uint32)
+  (overload-status :uint16)
+  (pad0 :uint16)
+  (overload-body-preset :uint32)
+  (has-host-capacity :uint32)
+  (max-connections mandrill-usize)
+  (requests-per-connection mandrill-usize)
+  (children-per-connection mandrill-usize)
+  (terminal-origins mandrill-usize)
+  (has-request-queue :uint32)
+  (queue-capacity mandrill-usize)
+  (queue-waiters mandrill-usize)
+  (queue-wait-ms :uint64)
+  (enable-body-channels :uint32)
+  (enable-native-bytes-pool :uint32)
+  (enable-json-writer-pool :uint32)
+  (pad1 :uint32))
+
+(cffi:defcstruct mandrill-ws-options
+  (read-buffer-bytes mandrill-usize)
+  (write-buffer-bytes mandrill-usize)
+  (max-write-buffer-bytes mandrill-usize)
+  (max-frame-bytes mandrill-usize)
+  (max-message-bytes mandrill-usize)
+  (receive-buffer-bytes mandrill-usize)
+  (close-timeout-ms :uint64)
+  (accept-unmasked-frames :uint32)
+  (protocol-count :uint32)
+  (protocols-ptr :pointer))
+
+(cffi:defcstruct mandrill-multipart-policy
+  (body-bytes mandrill-usize)
+  (part-bytes mandrill-usize)
+  (header-bytes mandrill-usize)
+  (max-headers mandrill-usize)
+  (parts mandrill-usize)
+  (field-bytes mandrill-usize)
+  (memory-bytes mandrill-usize))
+
+(cffi:defcstruct mandrill-sse-policy
+  (frame-bytes mandrill-usize)
+  (cursor-bytes mandrill-usize))
+
+;; Phase R12 `crates/effect_server_web` Policy, i18n, Cache, Admission, Availability, Diagnostics, & Prometheus ---
+
+(defconstant +mandrill-forwarded-none+ 0)
+(defconstant +mandrill-forwarded-standard+ 1)
+(defconstant +mandrill-forwarded-legacy+ 2)
+
+(defconstant +mandrill-missing-message-fail+ 0)
+(defconstant +mandrill-missing-message-key+ 1)
+
+(defconstant +mandrill-maintenance-open+ 0)
+(defconstant +mandrill-maintenance-read-only+ 1)
+(defconstant +mandrill-maintenance-draining+ 2)
+
+(defconstant +mandrill-admission-read+ 0)
+(defconstant +mandrill-admission-mutation+ 1)
+(defconstant +mandrill-admission-new-session+ 2)
+(defconstant +mandrill-admission-operational+ 3)
+
+(defconstant +mandrill-probe-health+ 0)
+(defconstant +mandrill-probe-readiness+ 1)
+(defconstant +mandrill-probe-liveness+ 2)
+
+(defconstant +mandrill-signal-available+ 0)
+(defconstant +mandrill-signal-unavailable+ 1)
+(defconstant +mandrill-signal-timed-out+ 2)
+
+(cffi:defcstruct mandrill-web-policy-config
+  (feature-flags :uint32)
+  (hsts-include-subdomains :uint32)
+  (hsts-preload :uint32)
+  (cors-credentials :uint32)
+  (hsts-max-age-secs :uint64)
+  (max-body-bytes :uint64)
+  (cors-max-age-secs :uint64)
+  (forwarded-header-kind :uint32)
+  (forwarded-max-hops :uint32)
+  (method-override-form-max-bytes :uint64)
+  (static-append-index :uint32)
+  (compression-level :int32)
+  (csp-policy (:struct mandrill-borrowed-slice))
+  (referrer-policy (:struct mandrill-borrowed-slice))
+  (frame-options (:struct mandrill-borrowed-slice))
+  (cors-origins (:struct mandrill-borrowed-slice))
+  (cors-methods (:struct mandrill-borrowed-slice))
+  (cors-headers (:struct mandrill-borrowed-slice))
+  (cors-expose-headers (:struct mandrill-borrowed-slice))
+  (forwarded-peers (:struct mandrill-borrowed-slice))
+  (method-override-methods (:struct mandrill-borrowed-slice))
+  (method-override-header (:struct mandrill-borrowed-slice))
+  (method-override-form-field (:struct mandrill-borrowed-slice))
+  (static-prefix (:struct mandrill-borrowed-slice))
+  (static-dir (:struct mandrill-borrowed-slice))
+  (default-locale (:struct mandrill-borrowed-slice)))
+
+(cffi:defcstruct mandrill-i18n-limits-config
+  (max-resource-bytes :uint64)
+  (max-depth :uint32)
+  (max-keys :uint32)
+  (max-key-bytes :uint32)
+  (max-value-bytes :uint32)
+  (max-message-bytes :uint32)
+  (missing-policy :uint32)
+  (max-generations :uint32)
+  (max-resources :uint32))
+
+(cffi:defcstruct mandrill-output-cache-config
+  (name (:struct mandrill-borrowed-slice))
+  (vary-headers (:struct mandrill-borrowed-slice))
+  (response-bytes :uint64)
+  (key-bytes :uint64)
+  (entries :uint32)
+  (maximum-active :uint32)
+  (retain-ms :uint64)
+  (vary-query :uint32)
+  (max-dependencies :uint32))
+
+(cffi:defcstruct mandrill-output-cache-stats
+  (hits :uint64)
+  (misses :uint64)
+  (bypasses :uint64)
+  (invalidations :uint64)
+  (entries :uint64)
+  (generation :uint64))
+
+(cffi:defcstruct mandrill-availability-probe-spec
+  (name (:struct mandrill-borrowed-slice))
+  (role :uint32)
+  (required :uint32)
+  (initial-state :uint32)
+  (simulated-delay-ms :uint32))
+
+(cffi:defcstruct mandrill-availability-config
+  (service (:struct mandrill-borrowed-slice))
+  (probes-ptr :pointer)
+  (probes-len mandrill-usize)
+  (per-probe-timeout-ms :uint64)
+  (overall-timeout-ms :uint64)
+  (parallelism :uint32)
+  (use-maintenance-traffic-ready :uint32))
+
+(cffi:defcstruct mandrill-diagnostics-snapshot
+  (timestamp-unix-ms :uint64)
+  (process-id :uint32)
+  (cpu-available :uint32)
+  (cpu-us :uint64)
+  (peak-rss-available :uint32)
+  (working-set-available :uint32)
+  (peak-rss-bytes :uint64)
+  (working-set-bytes :uint64)
+  (active-operations :uint64)
+  (gc-collections-available :uint32)
+  (managed-thread-pool-available :uint32))
+
+(cffi:defcstruct mandrill-prometheus-host-config
+  (bind-addr (:struct mandrill-borrowed-slice))
+  (scrape-path (:struct mandrill-borrowed-slice))
+  (max-output-bytes :uint64)
+  (concurrent-scrapes :uint32)
+  (protocols :uint32))
+
+;; Phase R13 `crates/effect_sql` Pool Config, Cursor, Migrator v2, Telemetry, & Catalog Verification
+
+(cffi:defcstruct mandrill-sql-pool-open-config
+  (url (:struct mandrill-borrowed-slice))
+  (vfs (:struct mandrill-borrowed-slice))
+  (encryption-cipher (:struct mandrill-borrowed-slice))
+  (encryption-hexkey (:struct mandrill-borrowed-slice))
+  (sync-remote-url (:struct mandrill-borrowed-slice))
+  (sync-auth-token (:struct mandrill-borrowed-slice))
+  (sync-client-name (:struct mandrill-borrowed-slice))
+  (pragmas-ptr :pointer)
+  (pragmas-len mandrill-usize)
+  (busy-timeout-ms :uint64)
+  (acquire-timeout-ms :uint64)
+  (idle-timeout-ms :uint64)
+  (max-lifetime-ms :uint64)
+  (sync-long-poll-timeout-ms :uint64)
+  (max-connections :uint32)
+  (min-connections :uint32)
+  (flags :uint32)
+  (experimental-features-mask :uint32)
+  (statement-cache-capacity :uint32)
+  (sync-flags :uint32)
+  (prepared-sessions :uint32)
+  (prepared-row-lanes :uint32)
+  (prepared-rows-per-lane :uint32)
+  (max-rows-limit :uint32))
+
+(cffi:defcstruct mandrill-sql-cursor-open-spec
+  (pool-id :uint64)
+  (tx-id :uint64)
+  (sql (:struct mandrill-borrowed-slice))
+  (params-ptr :pointer)
+  (param-count mandrill-usize)
+  (max-rows :uint64))
+
+(cffi:defcstruct mandrill-sql-migration-spec-v2
+  (version :int64)
+  (reversible :uint32)
+  (no-tx :uint32)
+  (description (:struct mandrill-borrowed-slice))
+  (up-sql (:struct mandrill-borrowed-slice))
+  (down-sql (:struct mandrill-borrowed-slice)))
+
+(cffi:defcstruct mandrill-sql-migrate-request
+  (pool-id :uint64)
+  (journal (:struct mandrill-borrowed-slice))
+  (migrations-ptr :pointer)
+  (migration-count mandrill-usize)
+  (count mandrill-usize)
+  (allow-maintenance :uint32)
+  (step-applied :uint32))
+
+(cffi:defcstruct mandrill-sql-dirty-migration-info
+  (has-dirty :uint32)
+  (direction :uint32)
+  (version :int64)
+  (name-len :uint32)
+  (checksum-len :uint32)
+  (name :uint8 :count 256)
+  (checksum :uint8 :count 64))
+
+(cffi:defcstruct mandrill-sql-observation-snapshot
+  (completed :uint64)
+  (succeeded :uint64)
+  (failed :uint64)
+  (defected :uint64)
+  (interrupted :uint64)
+  (cleanup-failed :uint64)
+  (diagnostics-recorded :uint64)
+  (last-duration-ns :uint64)
+  (last-result-count :uint64)
+  (has-last-result-count :uint32)
+  (last-operation :uint32)
+  (op-counts :uint64 :count 9))
+
+(cffi:defcstruct mandrill-sql-verification-query-spec
+  (name (:struct mandrill-borrowed-slice))
+  (sql (:struct mandrill-borrowed-slice))
+  (check-expected-params :uint32)
+  (expected-params :uint32))
+
+(cffi:defcstruct mandrill-sql-verify-catalog-request
+  (journal (:struct mandrill-borrowed-slice))
+  (migrations-ptr :pointer)
+  (migration-count mandrill-usize)
+  (queries-ptr :pointer)
+  (query-count mandrill-usize)
+  (verify-reversibility :uint32)
+  (pad :uint32))
+
+(cffi:defcstruct mandrill-sql-verification-report
+  (migrations-applied :uint64)
+  (queries-verified :uint64)
+  (reversibility-verified :uint32)
+  (pad :uint32))
+
+;; Phase R15 `crates/effect_html` Constants & ABI Structs (`html_abi.rs`) -----
+
+(defconstant +mandrill-html-slot-flag-none+ 0)
+(defconstant +mandrill-html-slot-flag-err-fallback+ 1)
+(defconstant +mandrill-html-slot-flag-timeout-fallback+ 2)
+(defconstant +mandrill-html-ui-sdk-component-count+ 34)
+(defconstant +mandrill-html-default-chunk-bytes+ 65536)
+
+;; `MandrillShadowRootMode` (`#[repr(u32)]`)
+(defconstant +mandrill-shadow-root-open+ 0)
+(defconstant +mandrill-shadow-root-closed+ 1)
+
+;; `MandrillHtmlSlotFaultKind` (`#[repr(u32)]`)
+(defconstant +mandrill-html-slot-fault-ok+ 0)
+(defconstant +mandrill-html-slot-fault-expected-error+ 1)
+(defconstant +mandrill-html-slot-fault-timeout+ 2)
+(defconstant +mandrill-html-slot-fault-die+ 3)
+(defconstant +mandrill-html-slot-fault-memory-error+ 4)
+(defconstant +mandrill-html-slot-fault-interrupted+ 5)
+
+(cffi:defcstruct mandrill-html-runtime-config
+  (max-concurrent-streams :uint32)
+  (max-concurrent-suspense :uint32)
+  (max-boundaries-per-suspense :uint32)
+  (max-prefix-bytes :uint32)
+  (max-suffix-bytes :uint32)
+  (max-chunk-bytes :uint32)
+  (max-sse-frame-bytes :uint32)
+  (panic-message-bytes :uint32))
+
+(cffi:defcstruct mandrill-html-runtime-stats
+  (configured :uint32)
+  (required-alignment :uint32)
+  (total-partition-bytes :uint64)
+  (suspense-run-frames :uint64)
+  (chunk-pool-capacity :uint64)
+  (chunk-pool-active :uint64)
+  (chunk-pool-high-water :uint64)
+  (suspense-lanes-capacity :uint64)
+  (suspense-lanes-active :uint64)
+  (active-progressive-streams :uint64)
+  (active-suspense-sessions :uint64)
+  (active-http-suspense-sessions :uint64))
+
+(cffi:defcstruct mandrill-html-suspense-config
+  (shadow-mode :uint32)
+  (delegates-focus :uint32)
+  (clonable :uint32)
+  (serializable :uint32)
+  (timeout-ms :uint64)
+  (max-boundaries :uint32)
+  (pad :uint32))
+
+(cffi:defcstruct mandrill-html-suspense-slot-v2
+  (slot-index :uint32)
+  (fault-kind :uint32)
+  (delay-ms :uint64)
+  (timeout-ms :uint64)
+  (slot-name (:struct mandrill-borrowed-slice))
+  (ok-markup (:struct mandrill-borrowed-slice))
+  (err-markup (:struct mandrill-borrowed-slice))
+  (timeout-markup (:struct mandrill-borrowed-slice)))
+
+(cffi:defcstruct mandrill-datastar-patch-options
+  (mode :uint32)
+  (use-view-transition :uint32)
+  (only-if-missing :uint32)
+  (pad :uint32)
+  (selector (:struct mandrill-borrowed-slice))
+  (event-id (:struct mandrill-borrowed-slice))
+  (if-missing-policy (:struct mandrill-borrowed-slice)))
+
+;; Phase R15b `crates/effect_cms` Constants & ABI Structs (`cms_abi.rs`) ------
+
+(defconstant +mandrill-cms-route-mode-default+ 2)
+
+;; `MandrillCmsRouteMode` (`#[repr(u32)]`)
+(defconstant +mandrill-cms-route-mode-split+ 0)
+(defconstant +mandrill-cms-route-mode-unified+ 1)
+
+;; `MandrillCmsAccessAction` (`#[repr(u32)]`)
+(defconstant +mandrill-cms-access-view+ 0)
+(defconstant +mandrill-cms-access-create+ 1)
+(defconstant +mandrill-cms-access-edit+ 2)
+(defconstant +mandrill-cms-access-delete+ 3)
+
+;; `MandrillCmsAccessDecisionKind` (`#[repr(u32)]`)
+(defconstant +mandrill-cms-decision-allowed+ 0)
+(defconstant +mandrill-cms-decision-bypassed+ 1)
+(defconstant +mandrill-cms-decision-unauthorized+ 2)
+(defconstant +mandrill-cms-decision-forbidden-rbac+ 3)
+(defconstant +mandrill-cms-decision-forbidden-csrf+ 4)
+(defconstant +mandrill-cms-decision-stale-revision+ 5)
+
+(cffi:defcstruct mandrill-cms-memory-stats
+  (reserved-bytes :uint64)
+  (committed-bytes :uint64)
+  (active-payload-bytes :uint64)
+  (active-backing-bytes :uint64)
+  (active-allocations :uint64)
+  (rejected-allocations :uint64)
+  (cms-prepared-demand-bytes :uint64)
+  (shortcode-demand-bytes :uint64)
+  (registered-resources :uint32)
+  (pending-capability-calls :uint32)
+  (prepared :uint32)
+  (pad :uint32))
+
+(cffi:defcstruct mandrill-cms-platform-config
+  (csrf-field-name (:struct mandrill-borrowed-slice))
+  (default-base-path (:struct mandrill-borrowed-slice))
+  (default-dashboard-title (:struct mandrill-borrowed-slice))
+  (unauthorized-message-key (:struct mandrill-borrowed-slice))
+  (forbidden-message-key (:struct mandrill-borrowed-slice))
+  (freshness-week-secs :int64)
+  (freshness-month-secs :int64)
+  (route-mode :uint32)
+  (default-page-size :uint32)
+  (max-filter-values :uint32)
+  (max-query-segments :uint32))
+
+(cffi:defcstruct mandrill-cms-access-check-request
+  (kind (:struct mandrill-borrowed-slice))
+  (user-id (:struct mandrill-borrowed-slice))
+  (granted-permissions (:struct mandrill-borrowed-slice))
+  (submitted-csrf (:struct mandrill-borrowed-slice))
+  (expected-csrf (:struct mandrill-borrowed-slice))
+  (expected-revision :uint64)
+  (observed-revision :uint64)
+  (action :uint32)
+  (is-authenticated :uint32)
+  (is-managed :uint32)
+  (require-csrf :uint32)
+  (flags :uint32)
+  (pad :uint32))
+
+(cffi:defcstruct mandrill-cms-access-decision
+  (decision :uint32)
+  (http-status :uint32)
+  (allowed :uint32)
+  (requires-csrf :uint32))
+
+(cffi:defcstruct mandrill-cms-dashboard-filter-request
+  (user-id (:struct mandrill-borrowed-slice))
+  (granted-permissions (:struct mandrill-borrowed-slice))
+  (locale (:struct mandrill-borrowed-slice))
+  (base-path (:struct mandrill-borrowed-slice))
+  (now-unix-secs :int64)
+  (is-authenticated :uint32)
+  (pad :uint32))
+
+(cffi:defcstruct mandrill-cms-route-resolve-request
+  (kind (:struct mandrill-borrowed-slice))
+  (surface (:struct mandrill-borrowed-slice))
+  (record-id (:struct mandrill-borrowed-slice))
+  (base-path (:struct mandrill-borrowed-slice))
+  (locale (:struct mandrill-borrowed-slice))
+  (route-mode :uint32)
+  (manage-view :uint32))
+
+(cffi:defcstruct mandrill-cms-media-upload-spec
+  (filename (:struct mandrill-borrowed-slice))
+  (content-type (:struct mandrill-borrowed-slice))
+  (url (:struct mandrill-borrowed-slice))
+  (kind (:struct mandrill-borrowed-slice))
+  (source-kind (:struct mandrill-borrowed-slice))
+  (provider (:struct mandrill-borrowed-slice))
+  (size-bytes :uint64)
+  (max-bytes :uint64))
+
+(cffi:defcstruct mandrill-cms-media-picker-query
+  (search (:struct mandrill-borrowed-slice))
+  (kind (:struct mandrill-borrowed-slice))
+  (status (:struct mandrill-borrowed-slice))
+  (sort (:struct mandrill-borrowed-slice))
+  (limit :int64)
+  (offset :int64))
 
 ;; 12 `libmandrill_comptime_v1` Demand Input Structs (`demand.rs`) ----------
 
@@ -625,6 +1319,117 @@
   (localized-draft-bytes :uint32)
   (event-frames :uint32)
   (event-frame-bytes :uint32))
+
+;; Phase R16a `crates/effect` Group A Opt-In Engines (`engines_a_abi.rs`) -----
+
+;; `MandrillQueueSettleAction` (`#[repr(u32)]`)
+(defconstant +mandrill-queue-settle-ack+ 0)
+(defconstant +mandrill-queue-settle-requeue+ 1)
+(defconstant +mandrill-queue-settle-dead-letter+ 2)
+
+;; `MandrillRateLimitSignal` (`#[repr(u32)]`)
+(defconstant +mandrill-ratelimit-signal-healthy+ 0)
+(defconstant +mandrill-ratelimit-signal-overloaded+ 1)
+
+;; `MandrillWorkflowRunStatus` (`#[repr(u32)]`)
+(defconstant +mandrill-wf-status-completed-ok+ 0)
+(defconstant +mandrill-wf-status-completed-err+ 1)
+(defconstant +mandrill-wf-status-suspended+ 2)
+(defconstant +mandrill-wf-status-cancelled+ 3)
+(defconstant +mandrill-wf-status-busy+ 4)
+(defconstant +mandrill-wf-status-ready+ 5)
+(defconstant +mandrill-wf-status-abandoned+ 6)
+
+(cffi:defcstruct mandrill-engines-a-stats
+  (active-handles :uint64)
+  (total-reserved-bytes :uint64)
+  (stm-handles :uint32)
+  (persist-kv-handles :uint32)
+  (persist-queue-handles :uint32)
+  (ratelimit-handles :uint32)
+  (workflow-handles :uint32)
+  (cluster-handles :uint32))
+
+(cffi:defcstruct mandrill-stm-config
+  (max-cells :uint32)
+  (max-reads :uint32)
+  (max-writes :uint32)
+  (max-journals :uint32)
+  (max-retry-waiters :uint32)
+  (value-slots :uint32)
+  (queue-items :uint32)
+  (queue-snapshots :uint32)
+  (queue-items-per-snapshot :uint32)
+  (max-conflicts :uint32))
+
+(cffi:defcstruct mandrill-stm-read-entry
+  (ref-id :uint64)
+  (expected-ver :uint64))
+
+(cffi:defcstruct mandrill-stm-write-entry
+  (ref-id :uint64)
+  (value (:struct mandrill-borrowed-slice)))
+
+(cffi:defcstruct mandrill-persist-kv-config
+  (entries :uint32)
+  (key-slots :uint32)
+  (key-bytes :uint32)
+  (value-slots :uint32)
+  (value-bytes :uint32)
+  (batches :uint32)
+  (keys-per-batch :uint32)
+  (pad :uint32))
+
+;; Phase R16b `crates/effect` Group B Opt-In Engines (`engines_b_abi.rs`) -----
+
+(defconstant +mandrill-rpc-meta-buf-len+ 64)
+
+;; `MandrillRpcEnvelopeKind` (`#[repr(u32)]`)
+(defconstant +mandrill-rpc-env-request+ 0)
+(defconstant +mandrill-rpc-env-success+ 1)
+(defconstant +mandrill-rpc-env-domain-error+ 2)
+(defconstant +mandrill-rpc-env-stream-chunk+ 3)
+(defconstant +mandrill-rpc-env-stream-end+ 4)
+(defconstant +mandrill-rpc-env-acknowledge+ 5)
+(defconstant +mandrill-rpc-env-cancel+ 6)
+
+;; `MandrillHydrationPolicy` (`#[repr(u32)]`)
+(defconstant +mandrill-hydration-keep-local+ 0)
+(defconstant +mandrill-hydration-prefer-hydrated+ 1)
+(defconstant +mandrill-hydration-fail-on-conflict+ 2)
+
+;; `MandrillServiceJobMode` (`#[repr(u32)]`)
+(defconstant +mandrill-service-job-sync+ 0)
+(defconstant +mandrill-service-job-blocking+ 1)
+(defconstant +mandrill-service-job-cpu+ 2)
+
+(cffi:defcstruct mandrill-engines-b-stats
+  (active-handles :uint64)
+  (total-reserved-bytes :uint64)
+  (eventlog-handles :uint64)
+  (rpc-handles :uint64)
+  (reactivity-handles :uint64))
+
+(cffi:defcstruct mandrill-rpc-envelope-meta
+  (kind :uint32)
+  (version :uint32)
+  (sequence :uint64)
+  (call-id-len :uint32)
+  (op-name-len :uint32)
+  (payload-len :uint32)
+  (pad :uint32)
+  (call-id-buf :uint8 :count 64)
+  (op-name-buf :uint8 :count 64))
+
+(cffi:defcstruct mandrill-schedule-decision
+  (allowed :uint32)
+  (pad :uint32)
+  (delay-ms :uint64))
+
+(cffi:defcstruct mandrill-event-log-append-spec
+  (event-id (:struct mandrill-borrowed-slice))
+  (event-type (:struct mandrill-borrowed-slice))
+  (payload (:struct mandrill-borrowed-slice)))
 
 ;; BorrowedSlice Helpers ----------------------------------------------------
 

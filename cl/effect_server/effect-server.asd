@@ -10,6 +10,7 @@
   :description "Statically typed Effect :r :e :a HTTP server, reversible routes, Layer-1 pipeline stages, streaming responses, and content negotiation over crates/effect_server."
   :version "0.1.0"
   :depends-on ("coalton"
+               "mandrill-formal-kernels"
                "mandrill-ffi"
                "effect")
   :serial t

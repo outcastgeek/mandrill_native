@@ -13,6 +13,7 @@
   :version "0.1.0"
   :license "Proprietary"
   :depends-on ("coalton"
+               "mandrill-formal-kernels"
                "mandrill-ffi"
                "effect"
                "effect-html"
@@ -30,4 +31,5 @@
    (:file "capabilities")
    (:file "surfaces")
    (:file "content-seo")
+   (:file "platform")
    (:file "mer-extension")))

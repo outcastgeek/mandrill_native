@@ -201,38 +201,50 @@ fn build_list_pagination(
     }
 }
 
-/// Render a populated Tier-1/Tier-2 list page via `effect_cms::resourcepages::resource_list_page_content`.
-pub fn render_list_page_with_data(
+fn resolve_display_title(
     cms: &CmsState,
-    kind: &str,
-    payload_json: &str,
-) -> BridgeResult<String> {
-    let rec = cms.lookup_resource(kind)?;
-    if let Some(ov) = rec.page_overrides.first().and_then(Option::as_ref) {
-        return cms.wrap_layout(&rec.plural_label, ov);
+    locale: &str,
+    explicit: Option<&str>,
+    display_key: &str,
+    fallback: &str,
+) -> String {
+    if let Some(s) = explicit
+        && !s.trim().is_empty()
+    {
+        return s.to_owned();
     }
-    let parsed = parse_json_value(payload_json, JSON_DEPTH)
-        .map_err(|st| (st, "invalid list page payload JSON"))?;
-    let m = j_as_obj(&parsed).ok_or((MandrillStatus::InvalidArg, "list payload must be object"))?;
-    let locale = j_str_or(m, "locale", "");
-    let base_path = j_str_or(m, "base_path", "/admin/cms");
-    let base = base_path.trim_end_matches('/');
-    let res_base = format!("{base}/{kind}");
+    if !display_key.trim().is_empty() {
+        return cms.translate(locale, display_key.trim());
+    }
+    fallback.to_owned()
+}
+
+fn build_list_page_vm(
+    cms: &CmsState,
+    rec: &RegisteredResource,
+    m: &JsonValue,
+    locale: &str,
+    base: &str,
+    res_base: &str,
+) -> (String, ResourceListPageVM) {
     let csrf = j_str_or(m, "csrf_token", "");
-    let csrf_field_name = j_str_or(m, "csrf_field_name", "_csrf");
     let manage_view = j_bool(m, "manage_view").unwrap_or(true);
-    let title = j_str_or(m, "title", &rec.plural_label);
+    let title = resolve_display_title(
+        cms,
+        locale,
+        j_str(m, "title"),
+        &rec.definition.display.list_title_key,
+        &rec.plural_label,
+    );
     let subtitle = j_str_or(m, "subtitle", "");
     let search_val = j_str_or(m, "search", "");
     let active_filters = m.get("active_filters").and_then(j_as_obj);
-
     let items: Vec<ResourceListItemVM> = m.get("items").and_then(j_as_arr).map_or_default(|arr| {
         arr.iter()
             .filter_map(j_as_obj)
-            .map(|row| build_list_item(row, &res_base, manage_view, &csrf, cms, &locale))
+            .map(|row| build_list_item(row, res_base, manage_view, &csrf, cms, locale))
             .collect()
     });
-
     let total_items = j_i64(m, "total_count")
         .or_else(|| j_i64(m, "total"))
         .unwrap_or_else(|| i64::try_from(items.len()).unwrap_or(i64::MAX));
@@ -240,17 +252,16 @@ pub fn render_list_page_with_data(
     let page_size = j_i64(m, "page_size")
         .unwrap_or_else(|| i64::from(rec.default_page_size))
         .max(1);
-    let filter_opts = build_list_filters(&rec, active_filters, &res_base, cms, &locale);
-    let pagination = build_list_pagination(page, page_size, total_items, &res_base);
-
+    let filter_opts = build_list_filters(rec, active_filters, res_base, cms, locale);
+    let pagination = build_list_pagination(page, page_size, total_items, res_base);
     let vm = ResourceListPageVM {
-        kind: rec.definition.kind,
+        kind: rec.definition.kind.clone(),
         mode: ResourceViewMode::new(if manage_view { "manage" } else { "list" }),
         title: title.clone(),
         subtitle: subtitle.clone(),
         breadcrumb: ManagementBreadcrumbVM {
             dashboard_route: base.to_owned(),
-            dashboard_label: cms.translate(&locale, "common.dashboard"),
+            dashboard_label: cms.translate(locale, "common.dashboard"),
             current_label: title.clone(),
             current_subtitle: subtitle,
         },
@@ -259,7 +270,7 @@ pub fn render_list_page_with_data(
         can_create: manage_view,
         manage_view,
         toolbar: ListToolbarVM {
-            action: res_base.clone(),
+            action: res_base.to_owned(),
             search_key: ResourceFieldKey::new("q"),
             search_value: InputBytes::from(search_val),
             ..Default::default()
@@ -277,7 +288,29 @@ pub fn render_list_page_with_data(
         }],
         ..Default::default()
     };
+    (title, vm)
+}
 
+/// Render a populated Tier-1/Tier-2 list page via `effect_cms::resourcepages::resource_list_page_content`.
+pub fn render_list_page_with_data(
+    cms: &CmsState,
+    kind: &str,
+    payload_json: &str,
+) -> BridgeResult<String> {
+    let rec = cms.lookup_resource(kind)?;
+    if let Some(ov) = rec.page_overrides.first().and_then(Option::as_ref) {
+        return cms.wrap_layout(&rec.plural_label, ov);
+    }
+    let parsed = parse_json_value(payload_json, JSON_DEPTH)
+        .map_err(|st| (st, "invalid list page payload JSON"))?;
+    let m = j_as_obj(&parsed).ok_or((MandrillStatus::InvalidArg, "list payload must be object"))?;
+    let locale = j_str_or(m, "locale", "");
+    let base_path = cms.effective_base_path(j_str(m, "base_path"));
+    let base = base_path.trim_end_matches('/');
+    let res_base = format!("{base}/{kind}");
+    let csrf = j_str_or(m, "csrf_token", "");
+    let csrf_field_name = cms.effective_csrf_field_name(j_str(m, "csrf_field_name"));
+    let (title, vm) = build_list_page_vm(cms, &rec, m, &locale, base, &res_base);
     let req = synthetic_request(&res_base)?;
     let translator = make_translator(cms, &locale);
     let ctx = ResourceRenderContext {
@@ -366,29 +399,7 @@ fn build_list_item(
     }
 }
 
-/// Render a populated Tier-1/Tier-2 detail page via `effect_cms::resourcepages::resource_detail_page_content`.
-pub fn render_detail_page_with_data(
-    cms: &CmsState,
-    kind: &str,
-    payload_json: &str,
-) -> BridgeResult<String> {
-    let rec = cms.lookup_resource(kind)?;
-    if let Some(ov) = rec.page_overrides.get(1).and_then(Option::as_ref) {
-        return cms.wrap_layout(&rec.singular_label, ov);
-    }
-    let parsed = parse_json_value(payload_json, JSON_DEPTH)
-        .map_err(|st| (st, "invalid detail page payload JSON"))?;
-    let m = j_as_obj(&parsed).ok_or((MandrillStatus::InvalidArg, "detail payload must be object"))?;
-    let locale = j_str_or(m, "locale", "");
-    let base_path = j_str_or(m, "base_path", "/admin/cms");
-    let base = base_path.trim_end_matches('/');
-    let res_base = format!("{base}/{kind}");
-    let id = j_str_or(m, "id", "");
-    let title = j_str_or(m, "title", &rec.singular_label);
-    let csrf = j_str_or(m, "csrf_token", "");
-    let csrf_field_name = j_str_or(m, "csrf_field_name", "_csrf");
-    let manage_view = j_bool(m, "manage_view").unwrap_or(true);
-
+fn build_detail_sections(cms: &CmsState, m: &JsonValue, locale: &str) -> Vec<ResourceDetailSectionVM> {
     let mut sections: Vec<ResourceDetailSectionVM> = Vec::new();
     let fields: Vec<ResourceFieldVM> = m.get("fields").and_then(j_as_arr).map_or_default(|arr| {
         arr.iter()
@@ -411,7 +422,7 @@ pub fn render_detail_page_with_data(
     if !fields.is_empty() {
         sections.push(ResourceDetailSectionVM {
             key: ResourceSectionKey::new("overview"),
-            title: cms.translate(&locale, "common.details"),
+            title: cms.translate(locale, "common.details"),
             fields,
             ..Default::default()
         });
@@ -420,12 +431,44 @@ pub fn render_detail_page_with_data(
     if !raw_body.trim().is_empty() {
         sections.push(ResourceDetailSectionVM {
             key: ResourceSectionKey::new("content"),
-            title: cms.translate(&locale, "common.content"),
+            title: cms.translate(locale, "common.content"),
             body: sanitize_html(&raw_body),
             body_is_html: true,
             ..Default::default()
         });
     }
+    sections
+}
+
+/// Render a populated Tier-1/Tier-2 detail page via `effect_cms::resourcepages::resource_detail_page_content`.
+pub fn render_detail_page_with_data(
+    cms: &CmsState,
+    kind: &str,
+    payload_json: &str,
+) -> BridgeResult<String> {
+    let rec = cms.lookup_resource(kind)?;
+    if let Some(ov) = rec.page_overrides.get(1).and_then(Option::as_ref) {
+        return cms.wrap_layout(&rec.singular_label, ov);
+    }
+    let parsed = parse_json_value(payload_json, JSON_DEPTH)
+        .map_err(|st| (st, "invalid detail page payload JSON"))?;
+    let m = j_as_obj(&parsed).ok_or((MandrillStatus::InvalidArg, "detail payload must be object"))?;
+    let locale = j_str_or(m, "locale", "");
+    let base_path = cms.effective_base_path(j_str(m, "base_path"));
+    let base = base_path.trim_end_matches('/');
+    let res_base = format!("{base}/{kind}");
+    let id = j_str_or(m, "id", "");
+    let title = resolve_display_title(
+        cms,
+        &locale,
+        j_str(m, "title"),
+        &rec.definition.display.detail_title_key,
+        &rec.singular_label,
+    );
+    let csrf = j_str_or(m, "csrf_token", "");
+    let csrf_field_name = cms.effective_csrf_field_name(j_str(m, "csrf_field_name"));
+    let manage_view = j_bool(m, "manage_view").unwrap_or(true);
+    let sections = build_detail_sections(cms, m, &locale);
 
     let vm = ResourceDetailPageVM {
         kind: rec.definition.kind,
@@ -467,41 +510,35 @@ pub fn render_detail_page_with_data(
     cms.wrap_layout(&title, &html)
 }
 
-/// Render a populated Tier-1/Tier-2 form page via `effect_cms::resourcepages::resource_form_page_content`.
-pub fn render_form_page_with_state(
+fn build_form_page_vm(
     cms: &CmsState,
-    kind: &str,
-    payload_json: &str,
-) -> BridgeResult<String> {
-    let rec = cms.lookup_resource(kind)?;
-    if let Some(ov) = rec.page_overrides.get(2).and_then(Option::as_ref) {
-        return cms.wrap_layout(&rec.singular_label, ov);
-    }
-    let parsed = parse_json_value(payload_json, JSON_DEPTH)
-        .map_err(|st| (st, "invalid form page payload JSON"))?;
-    let m = j_as_obj(&parsed).ok_or((MandrillStatus::InvalidArg, "form payload must be object"))?;
+    rec: &RegisteredResource,
+    m: &JsonValue,
+    locale: &str,
+    base: &str,
+    res_base: &str,
+) -> (String, ResourceFormPageVM) {
     let mode_str = j_str_or(m, "mode", "new");
     let record_id = j_str_or(m, "record_id", "");
-    let locale = j_str_or(m, "locale", "");
-    let base_path = j_str_or(m, "base_path", "/admin/cms");
-    let base = base_path.trim_end_matches('/');
-    let res_base = format!("{base}/{kind}");
-    let csrf = j_str_or(m, "csrf_token", "");
-    let csrf_field_name = j_str_or(m, "csrf_field_name", "_csrf");
-    let default_title = if mode_str == "edit" {
-        format!("Edit {}", rec.singular_label)
+    let (display_key, fallback_title) = if mode_str == "edit" {
+        (
+            rec.definition.display.edit_title_key.as_str(),
+            format!("Edit {}", rec.singular_label),
+        )
     } else {
-        format!("New {}", rec.singular_label)
+        (
+            rec.definition.display.new_title_key.as_str(),
+            format!("New {}", rec.singular_label),
+        )
     };
-    let title = j_str_or(m, "title", &default_title);
+    let title = resolve_display_title(cms, locale, j_str(m, "title"), display_key, &fallback_title);
     let default_action = if mode_str == "edit" && !record_id.is_empty() {
         format!("{res_base}/{record_id}")
     } else {
-        res_base.clone()
+        res_base.to_owned()
     };
     let action_href = j_str_or(m, "action_href", &default_action);
-    let cancel_href = j_str_or(m, "cancel_href", &res_base);
-
+    let cancel_href = j_str_or(m, "cancel_href", res_base);
     let values_map = m.get("values").and_then(j_as_obj);
     let localized_map = m.get("localized_values").and_then(j_as_obj);
     let locales: Vec<String> = m.get("locales").and_then(j_as_arr).map_or_default(|arr| {
@@ -510,18 +547,16 @@ pub fn render_form_page_with_state(
             .collect()
     });
     let issues = parse_validation_issues(m);
-
-    let sections = build_form_sections(&rec, values_map, localized_map, &locales, &issues);
+    let sections = build_form_sections(rec, values_map, localized_map, &locales, &issues);
     let decision = decide_mode(&ResourceViewMode::new(&mode_str));
-    let submit_actions = resolve_form_submit_actions(cms, &rec, &decision.mode, &locale);
-
+    let submit_actions = resolve_form_submit_actions(cms, rec, &decision.mode, locale);
     let vm = ResourceFormPageVM {
         kind: rec.definition.kind.clone(),
         mode: decision.mode,
         title: title.clone(),
         breadcrumb: ManagementBreadcrumbVM {
             dashboard_route: base.to_owned(),
-            dashboard_label: cms.translate(&locale, "common.dashboard"),
+            dashboard_label: cms.translate(locale, "common.dashboard"),
             current_label: title.clone(),
             current_subtitle: rec.plural_label.clone(),
         },
@@ -542,7 +577,29 @@ pub fn render_form_page_with_state(
         sections,
         ..Default::default()
     };
+    (title, vm)
+}
 
+/// Render a populated Tier-1/Tier-2 form page via `effect_cms::resourcepages::resource_form_page_content`.
+pub fn render_form_page_with_state(
+    cms: &CmsState,
+    kind: &str,
+    payload_json: &str,
+) -> BridgeResult<String> {
+    let rec = cms.lookup_resource(kind)?;
+    if let Some(ov) = rec.page_overrides.get(2).and_then(Option::as_ref) {
+        return cms.wrap_layout(&rec.singular_label, ov);
+    }
+    let parsed = parse_json_value(payload_json, JSON_DEPTH)
+        .map_err(|st| (st, "invalid form page payload JSON"))?;
+    let m = j_as_obj(&parsed).ok_or((MandrillStatus::InvalidArg, "form payload must be object"))?;
+    let locale = j_str_or(m, "locale", "");
+    let base_path = cms.effective_base_path(j_str(m, "base_path"));
+    let base = base_path.trim_end_matches('/');
+    let res_base = format!("{base}/{kind}");
+    let csrf = j_str_or(m, "csrf_token", "");
+    let csrf_field_name = cms.effective_csrf_field_name(j_str(m, "csrf_field_name"));
+    let (title, vm) = build_form_page_vm(cms, &rec, m, &locale, base, &res_base);
     let req = synthetic_request(&res_base)?;
     let translator = make_translator(cms, &locale);
     let ctx = ResourceRenderContext {
@@ -657,6 +714,73 @@ fn build_localized_tabs_for_field(
     }))
 }
 
+fn build_single_form_field(
+    rec: &RegisteredResource,
+    fd: effect_cms::definitions::ResourceFormFieldDefinition,
+    values_map: Option<&JsonValue>,
+    localized_map: Option<&JsonValue>,
+    locales: &[String],
+    issues: &[ValidationIssueVM],
+) -> ResourceFieldVM {
+    let extras = rec.form_defaults.get(&fd.name);
+    let default_val = extras.map_or("", |e| e.default_value.as_str());
+    let val_str = values_map
+        .and_then(|vm| j_str(vm, &fd.name).or_else(|| j_str(vm, fd.key.as_str())))
+        .unwrap_or(default_val);
+    let sec_val = extras.map_or("", |e| e.secondary_value.as_str());
+    let options: Vec<ResourceFieldOptionVM> = extras.map_or_default(|e| {
+        e.options
+            .iter()
+            .map(|(ov, ol)| ResourceFieldOptionVM {
+                value: ov.clone(),
+                label: ol.clone(),
+                selected: ov == val_str,
+                attrs: BTreeMap::new(),
+            })
+            .collect()
+    });
+    let field_issues: Vec<ValidationIssueVM> = issues
+        .iter()
+        .filter(|iss| {
+            iss.field == fd.name || iss.field_key == fd.key.as_str() || iss.path == fd.name
+        })
+        .cloned()
+        .collect();
+    let err_msg = field_issues
+        .first()
+        .map_or_else(String::new, |i| i.message.clone());
+    let prepared_editor = rec
+        .typed_editors
+        .get(fd.key.as_str())
+        .or_else(|| rec.typed_editors.get(&fd.name))
+        .cloned();
+    let loc_tabs = build_localized_tabs_for_field(&fd, localized_map, locales);
+    ResourceFieldVM {
+        prepared_editor,
+        key: fd.key,
+        kind: fd.kind,
+        name: fd.name,
+        input_id: fd.input_id,
+        label: fd.label_key,
+        value: InputBytes::from(val_str),
+        display_value: val_str.to_owned(),
+        placeholder: fd.placeholder_key,
+        help_text: fd.help_text_key,
+        description: fd.description_key,
+        required: fd.required,
+        rows: fd.rows,
+        secondary_name: fd.secondary_name,
+        secondary_id: fd.secondary_id,
+        secondary_value: sec_val.to_owned(),
+        options,
+        localized_tabs: loc_tabs,
+        error: !field_issues.is_empty(),
+        error_message: err_msg,
+        errors: field_issues,
+        ..Default::default()
+    }
+}
+
 fn build_form_sections(
     rec: &RegisteredResource,
     values_map: Option<&JsonValue>,
@@ -675,66 +799,7 @@ fn build_form_sections(
                 .to_vec()
                 .into_iter()
                 .map(|fd| {
-                    let extras = rec.form_defaults.get(&fd.name);
-                    let default_val = extras.map_or("", |e| e.default_value.as_str());
-                    let val_str = values_map
-                        .and_then(|vm| j_str(vm, &fd.name).or_else(|| j_str(vm, fd.key.as_str())))
-                        .unwrap_or(default_val);
-                    let sec_val = extras.map_or("", |e| e.secondary_value.as_str());
-                    let options: Vec<ResourceFieldOptionVM> = extras.map_or_default(|e| {
-                        e.options
-                            .iter()
-                            .map(|(ov, ol)| ResourceFieldOptionVM {
-                                value: ov.clone(),
-                                label: ol.clone(),
-                                selected: ov == val_str,
-                                attrs: BTreeMap::new(),
-                            })
-                            .collect()
-                    });
-                    let field_issues: Vec<ValidationIssueVM> = issues
-                        .iter()
-                        .filter(|iss| {
-                            iss.field == fd.name
-                                || iss.field_key == fd.key.as_str()
-                                || iss.path == fd.name
-                        })
-                        .cloned()
-                        .collect();
-                    let err_msg = field_issues
-                        .first()
-                        .map_or_else(String::new, |i| i.message.clone());
-                    let prepared_editor = rec
-                        .typed_editors
-                        .get(fd.key.as_str())
-                        .or_else(|| rec.typed_editors.get(&fd.name))
-                        .cloned();
-                    let loc_tabs = build_localized_tabs_for_field(&fd, localized_map, locales);
-
-                    ResourceFieldVM {
-                        prepared_editor,
-                        key: fd.key,
-                        kind: fd.kind,
-                        name: fd.name,
-                        input_id: fd.input_id,
-                        label: fd.label_key,
-                        value: InputBytes::from(val_str),
-                        display_value: val_str.to_owned(),
-                        placeholder: fd.placeholder_key,
-                        help_text: fd.help_text_key,
-                        description: fd.description_key,
-                        required: fd.required,
-                        rows: fd.rows,
-                        secondary_name: fd.secondary_name,
-                        secondary_id: fd.secondary_id,
-                        secondary_value: sec_val.to_owned(),
-                        options,
-                        localized_tabs: loc_tabs,
-                        error: !field_issues.is_empty(),
-                        error_message: err_msg,
-                        errors: field_issues,
-                        ..Default::default()
-                    }
+                    build_single_form_field(rec, fd, values_map, localized_map, locales, issues)
                 })
                 .collect();
             ResourceFormSectionVM {
@@ -747,6 +812,48 @@ fn build_form_sections(
         .collect()
 }
 
+fn build_dashboard_sections(m: &JsonValue) -> Vec<ResourceDashboardSectionVM> {
+    m.get("sections").and_then(j_as_arr).map_or_default(|arr| {
+        arr.iter()
+            .filter_map(j_as_obj)
+            .map(|s| {
+                let metrics: Vec<ResourceDashboardMetricVM> =
+                    s.get("metrics").and_then(j_as_arr).map_or_default(|ma| {
+                        ma.iter()
+                            .filter_map(j_as_obj)
+                            .map(|mt| ResourceDashboardMetricVM {
+                                key: j_str_or(mt, "key", ""),
+                                label: j_str_or(mt, "label", ""),
+                                value: j_str_or(mt, "value", ""),
+                                description: j_str_or(mt, "description", ""),
+                            })
+                            .collect()
+                    });
+                let actions: Vec<DashboardActionVM> =
+                    s.get("actions").and_then(j_as_arr).map_or_default(|aa| {
+                        aa.iter()
+                            .filter_map(j_as_obj)
+                            .map(|a| DashboardActionVM {
+                                label: j_str_or(a, "label", ""),
+                                href: j_str_or(a, "href", ""),
+                                icon: j_str_or(a, "icon", ""),
+                                ..Default::default()
+                            })
+                            .collect()
+                    });
+                ResourceDashboardSectionVM {
+                    key: ResourceSectionKey::new(j_str_or(s, "key", "metrics")),
+                    title: j_str_or(s, "title", ""),
+                    description: j_str_or(s, "description", ""),
+                    metrics: (!metrics.is_empty()).then(|| SharedList::new(metrics)),
+                    actions: (!actions.is_empty()).then(|| SharedList::new(actions)),
+                    ..Default::default()
+                }
+            })
+            .collect()
+    })
+}
+
 /// Render a populated Tier-1/Tier-2 dashboard page via `effect_cms::resourcepages::resource_dashboard_page_content`.
 pub fn render_dashboard_page_with_data(
     cms: &CmsState,
@@ -754,7 +861,8 @@ pub fn render_dashboard_page_with_data(
     payload_json: &str,
 ) -> BridgeResult<String> {
     cms.require_enabled()?;
-    if let Ok(rec) = cms.lookup_resource(kind)
+    let reg_rec = cms.lookup_resource(kind).ok();
+    if let Some(rec) = reg_rec.as_ref()
         && let Some(ov) = rec.page_overrides.get(3).and_then(Option::as_ref)
     {
         return cms.wrap_layout(&rec.plural_label, ov);
@@ -763,52 +871,19 @@ pub fn render_dashboard_page_with_data(
         .map_err(|st| (st, "invalid dashboard payload JSON"))?;
     let m = j_as_obj(&parsed).ok_or((MandrillStatus::InvalidArg, "dashboard payload must be object"))?;
     let locale = j_str_or(m, "locale", "");
-    let base_path = j_str_or(m, "base_path", "/admin/cms");
-    let title = j_str_or(m, "title", "Dashboard");
-    let subtitle = j_str_or(m, "subtitle", "");
+    let base_path = cms.effective_base_path(j_str(m, "base_path"));
+    let default_dash = cms.effective_dashboard_title(None);
+    let dash_title_key = reg_rec
+        .as_ref()
+        .map_or("", |r| r.definition.display.dashboard_title_key.as_str());
+    let title = resolve_display_title(cms, &locale, j_str(m, "title"), dash_title_key, &default_dash);
+    let dash_desc_key = reg_rec
+        .as_ref()
+        .map_or("", |r| r.definition.display.dashboard_subtitle_key.as_str());
+    let subtitle = resolve_display_title(cms, &locale, j_str(m, "subtitle"), dash_desc_key, "");
     let csrf = j_str_or(m, "csrf_token", "");
-    let csrf_field_name = j_str_or(m, "csrf_field_name", "_csrf");
-
-    let sections: Vec<ResourceDashboardSectionVM> =
-        m.get("sections").and_then(j_as_arr).map_or_default(|arr| {
-            arr.iter()
-                .filter_map(j_as_obj)
-                .map(|s| {
-                    let metrics: Vec<ResourceDashboardMetricVM> =
-                        s.get("metrics").and_then(j_as_arr).map_or_default(|ma| {
-                            ma.iter()
-                                .filter_map(j_as_obj)
-                                .map(|mt| ResourceDashboardMetricVM {
-                                    key: j_str_or(mt, "key", ""),
-                                    label: j_str_or(mt, "label", ""),
-                                    value: j_str_or(mt, "value", ""),
-                                    description: j_str_or(mt, "description", ""),
-                                })
-                                .collect()
-                        });
-                    let actions: Vec<DashboardActionVM> =
-                        s.get("actions").and_then(j_as_arr).map_or_default(|aa| {
-                            aa.iter()
-                                .filter_map(j_as_obj)
-                                .map(|a| DashboardActionVM {
-                                    label: j_str_or(a, "label", ""),
-                                    href: j_str_or(a, "href", ""),
-                                    icon: j_str_or(a, "icon", ""),
-                                    ..Default::default()
-                                })
-                                .collect()
-                        });
-                    ResourceDashboardSectionVM {
-                        key: ResourceSectionKey::new(j_str_or(s, "key", "metrics")),
-                        title: j_str_or(s, "title", ""),
-                        description: j_str_or(s, "description", ""),
-                        metrics: (!metrics.is_empty()).then(|| SharedList::new(metrics)),
-                        actions: (!actions.is_empty()).then(|| SharedList::new(actions)),
-                        ..Default::default()
-                    }
-                })
-                .collect()
-        });
+    let csrf_field_name = cms.effective_csrf_field_name(j_str(m, "csrf_field_name"));
+    let sections = build_dashboard_sections(m);
 
     let vm = ResourceDashboardPageVM {
         kind: ResourceKind::new(kind),

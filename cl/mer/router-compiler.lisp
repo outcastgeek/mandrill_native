@@ -57,23 +57,31 @@
                (x-opt (if on-cls  (%opt-some (%resolve-coalton-view-fn on-cls))  (%opt-none))))
            (coalton:call-coalton-function mer::make-mer-ws-view-handler ct-hdrs c-opt m-opt x-opt))))
       ((and (consp sym) (eq (first sym) :cms-view))
-       (destructuring-bind (_tag vkind ext-desig store-desig &optional layout-desig) sym
+       (destructuring-bind (_tag vkind ext-desig store-desig &optional layout-desig media-desig) sym
          (declare (ignore _tag))
          (let* ((ext   (%resolve-cms-extension-value ext-desig))
                 (store (%resolve-cms-store-value store-desig))
+                (media (%resolve-cms-media-store-value media-desig))
                 (lay   (if layout-desig
                            (%opt-some (%resolve-coalton-view-fn layout-desig))
-                           (%opt-none))))
-           (ecase vkind
-             (:dashboard (coalton:call-coalton-function mer::make-cms-dashboard-handler ext store lay))
-             (:sitemap   (coalton:call-coalton-function mer::make-cms-sitemap-handler ext))
-             (:list      (coalton:call-coalton-function mer::make-cms-list-handler ext store lay))
-             (:new       (coalton:call-coalton-function mer::make-cms-new-form-handler ext lay))
-             (:create    (coalton:call-coalton-function mer::make-cms-create-handler ext store lay))
-             (:detail    (coalton:call-coalton-function mer::make-cms-detail-handler ext store lay))
-             (:edit      (coalton:call-coalton-function mer::make-cms-edit-form-handler ext store lay))
-             (:update    (coalton:call-coalton-function mer::make-cms-update-handler ext store lay))
-             (:delete    (coalton:call-coalton-function mer::make-cms-delete-handler ext store))))))
+                           (%opt-none)))
+                (handler
+                  (ecase vkind
+                    (:dashboard (coalton:call-coalton-function mer::make-cms-dashboard-handler ext store lay))
+                    (:sitemap   (coalton:call-coalton-function mer::make-cms-sitemap-handler ext))
+                    (:list      (coalton:call-coalton-function mer::make-cms-list-handler ext store lay))
+                    (:new       (coalton:call-coalton-function mer::make-cms-new-form-handler ext lay))
+                    (:create    (coalton:call-coalton-function mer::make-cms-create-handler ext store lay))
+                    (:detail    (coalton:call-coalton-function mer::make-cms-detail-handler ext store lay))
+                    (:edit      (coalton:call-coalton-function mer::make-cms-edit-form-handler ext store lay))
+                    (:update    (coalton:call-coalton-function mer::make-cms-update-handler ext store lay))
+                    (:delete    (coalton:call-coalton-function mer::make-cms-delete-handler ext store)))))
+           (if media
+               (lambda (req)
+                 (coalton:call-coalton-function
+                  mer:request-reified-set req "mer:cms:media-store" media)
+                 (coalton:call-coalton-function handler req))
+               handler))))
       ((and (symbolp sym) (boundp sym))  (symbol-value sym))
       ((and (symbolp sym) (fboundp sym)) (symbol-function sym))
       ((functionp sym)                   sym)
@@ -805,6 +813,14 @@
     (unless raw
       (error "mer CMS mount: cannot resolve :store ~S" designator))
     raw))
+
+(defun %resolve-cms-media-store-value (designator)
+  "Resolve an optional `:media-store` from a Coalton variable or 0-arg thunk."
+  (when designator
+    (let ((raw (%resolve-optional-coalton-value designator)))
+      (unless raw
+        (error "mer CMS mount: cannot resolve :media-store ~S" designator))
+      raw)))
 
 (defun %cl-cms-translations->coalton (tmap)
   (labels ((pair->tuple (pair)

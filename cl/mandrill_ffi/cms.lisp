@@ -727,3 +727,371 @@
                    (%cms-set-resource-form-schema runtime k-ptr k-len arr count))))
         (dolist (p allocs)
           (cffi:foreign-free p))))))
+
+;; Phase R15b Full `crates/effect_cms` Platform C-ABI Bindings (16 new exports)
+
+(def-rt-cfun "mandrill_cms_memory_stats" %cms-memory-stats
+  ((runtime :pointer) (out-stats :pointer)))
+
+(def-rt-cfun "mandrill_cms_platform_configure" %cms-platform-configure
+  ((runtime :pointer) (config :pointer)))
+
+(def-rt-cfun "mandrill_cms_access_check_resource" %cms-access-check-resource
+  ((runtime :pointer) (req :pointer) (out-decision :pointer)))
+
+(def-rt-cfun "mandrill_cms_dashboard_filter_resources" %cms-dashboard-filter-resources
+  ((runtime :pointer) (req :pointer)
+   (out-ptr :pointer) (out-cap mandrill-usize) (out-len :pointer)))
+
+(def-rt-cfun "mandrill_cms_validate_action_multi" %cms-validate-action-multi
+  ((runtime :pointer)
+   (kind-ptr :pointer) (kind-len mandrill-usize)
+   (action-ptr :pointer) (action-len mandrill-usize)
+   (payload-ptr :pointer) (payload-len mandrill-usize)
+   (out-ptr :pointer) (out-cap mandrill-usize) (out-len :pointer)))
+
+(def-rt-cfun "mandrill_cms_validate_relations_v2" %cms-validate-relations-v2
+  ((runtime :pointer)
+   (kind-ptr :pointer) (kind-len mandrill-usize)
+   (rel-ptr :pointer) (rel-len mandrill-usize)
+   (payload-ptr :pointer) (payload-len mandrill-usize)
+   (out-ptr :pointer) (out-cap mandrill-usize) (out-len :pointer)))
+
+(def-rt-cfun "mandrill_cms_route_set_resolve" %cms-route-set-resolve
+  ((runtime :pointer) (req :pointer)
+   (out-ptr :pointer) (out-cap mandrill-usize) (out-len :pointer)))
+
+(def-rt-cfun "mandrill_cms_execute_command_checked" %cms-execute-command-checked
+  ((runtime :pointer)
+   (kind-ptr :pointer) (kind-len mandrill-usize)
+   (action-ptr :pointer) (action-len mandrill-usize)
+   (payload-ptr :pointer) (payload-len mandrill-usize)
+   (out-ptr :pointer) (out-cap mandrill-usize) (out-len :pointer)))
+
+(def-rt-cfun "mandrill_cms_mutate_relations" %cms-mutate-relations
+  ((runtime :pointer)
+   (kind-ptr :pointer) (kind-len mandrill-usize)
+   (rel-ptr :pointer) (rel-len mandrill-usize)
+   (payload-ptr :pointer) (payload-len mandrill-usize)
+   (out-ptr :pointer) (out-cap mandrill-usize) (out-len :pointer)))
+
+(def-rt-cfun "mandrill_cms_media_promote_hero" %cms-media-promote-hero
+  ((runtime :pointer)
+   (attachments-ptr :pointer) (attachments-len mandrill-usize)
+   (asset-id-ptr :pointer) (asset-id-len mandrill-usize)
+   (out-ptr :pointer) (out-cap mandrill-usize) (out-len :pointer)))
+
+(def-rt-cfun "mandrill_cms_media_validate_upload" %cms-media-validate-upload
+  ((runtime :pointer) (spec :pointer)
+   (out-ptr :pointer) (out-cap mandrill-usize) (out-len :pointer)))
+
+(def-rt-cfun "mandrill_cms_media_picker_query" %cms-media-picker-query
+  ((runtime :pointer) (req :pointer)
+   (out-ptr :pointer) (out-cap mandrill-usize) (out-len :pointer)))
+
+(def-rt-cfun "mandrill_cms_form_evaluate" %cms-form-evaluate
+  ((runtime :pointer)
+   (kind-ptr :pointer) (kind-len mandrill-usize)
+   (payload-ptr :pointer) (payload-len mandrill-usize)
+   (out-ptr :pointer) (out-cap mandrill-usize) (out-len :pointer)))
+
+(def-rt-cfun "mandrill_cms_authoring_translate_key" %cms-authoring-translate-key
+  ((runtime :pointer) (op-id :uint64)
+   (kind-ptr :pointer) (kind-len mandrill-usize)
+   (locale-ptr :pointer) (locale-len mandrill-usize)
+   (key-ptr :pointer) (key-len mandrill-usize)
+   (out-ptr :pointer) (out-cap mandrill-usize) (out-len :pointer)))
+
+(def-rt-cfun "mandrill_cms_render_shortcodes_prepared" %cms-render-shortcodes-prepared
+  ((runtime :pointer)
+   (payload-ptr :pointer) (payload-len mandrill-usize)
+   (out-ptr :pointer) (out-cap mandrill-usize) (out-len :pointer)))
+
+(def-rt-cfun "mandrill_cms_dashboard_summary" %cms-dashboard-summary
+  ((runtime :pointer) (req :pointer)
+   (out-ptr :pointer) (out-cap mandrill-usize) (out-len :pointer)))
+
+;; CL Mirror Structs (Phase R15b) ---------------------------------------------
+
+(defstruct cms-memory-stats
+  (reserved-bytes            0 :type (unsigned-byte 64))
+  (committed-bytes           0 :type (unsigned-byte 64))
+  (active-payload-bytes      0 :type (unsigned-byte 64))
+  (active-backing-bytes      0 :type (unsigned-byte 64))
+  (active-allocations        0 :type (unsigned-byte 64))
+  (rejected-allocations      0 :type (unsigned-byte 64))
+  (cms-prepared-demand-bytes 0 :type (unsigned-byte 64))
+  (shortcode-demand-bytes    0 :type (unsigned-byte 64))
+  (registered-resources      0 :type (unsigned-byte 32))
+  (pending-capability-calls  0 :type (unsigned-byte 32))
+  (prepared                  0 :type (unsigned-byte 32)))
+
+(defstruct cms-platform-config
+  (csrf-field-name          "_csrf"      :type string)
+  (default-base-path        "/admin/cms" :type string)
+  (default-dashboard-title  "Dashboard"  :type string)
+  (unauthorized-message-key ""           :type string)
+  (forbidden-message-key    ""           :type string)
+  (freshness-week-secs      604800       :type (signed-byte 64))
+  (freshness-month-secs     2592000      :type (signed-byte 64))
+  (route-mode               +mandrill-cms-route-mode-split+ :type (unsigned-byte 32))
+  (default-page-size        20           :type (unsigned-byte 32))
+  (max-filter-values        0            :type (unsigned-byte 32))
+  (max-query-segments       0            :type (unsigned-byte 32)))
+
+(defstruct cms-access-check-request
+  (kind                "" :type string)
+  (user-id             "" :type string)
+  (granted-permissions "" :type string)
+  (submitted-csrf      "" :type string)
+  (expected-csrf       "" :type string)
+  (expected-revision   0  :type (unsigned-byte 64))
+  (observed-revision   0  :type (unsigned-byte 64))
+  (action              +mandrill-cms-access-view+ :type (unsigned-byte 32))
+  (is-authenticated    nil)
+  (is-managed          t)
+  (require-csrf        nil)
+  (flags               0  :type (unsigned-byte 32)))
+
+(defstruct cms-access-decision
+  (decision      0   :type (unsigned-byte 32))
+  (http-status   0   :type (unsigned-byte 32))
+  (allowed       nil)
+  (requires-csrf nil))
+
+(defstruct cms-dashboard-filter-request
+  (user-id             "" :type string)
+  (granted-permissions "" :type string)
+  (locale              "" :type string)
+  (base-path           "" :type string)
+  (now-unix-secs       0  :type (signed-byte 64))
+  (is-authenticated    nil))
+
+(defstruct cms-route-resolve-request
+  (kind        "" :type string)
+  (surface     "" :type string)
+  (record-id   "" :type string)
+  (base-path   "" :type string)
+  (locale      "" :type string)
+  (route-mode  +mandrill-cms-route-mode-default+ :type (unsigned-byte 32))
+  (manage-view t))
+
+(defstruct cms-media-upload-spec
+  (filename     "" :type string)
+  (content-type "" :type string)
+  (url          "" :type string)
+  (kind         "" :type string)
+  (source-kind  "" :type string)
+  (provider     "" :type string)
+  (size-bytes   0  :type (unsigned-byte 64))
+  (max-bytes    0  :type (unsigned-byte 64)))
+
+(defstruct cms-media-picker-query
+  (search "" :type string)
+  (kind   "" :type string)
+  (status "" :type string)
+  (sort   "" :type string)
+  (limit  20 :type (signed-byte 64))
+  (offset 0  :type (signed-byte 64)))
+
+;; Public High-Level Wrappers (Phase R15b) ------------------------------------
+
+(defun cms-memory-stats (runtime)
+  "Snapshot `REGION_CMS` usage and prepared demand. Returns `(values status stats-or-nil)`."
+  (cffi:with-foreign-object (raw '(:struct mandrill-cms-memory-stats))
+    (let ((st (%cms-memory-stats runtime raw)))
+      (if (= st +mandrill-status-ok+)
+          (cffi:with-foreign-slots ((reserved-bytes committed-bytes active-payload-bytes
+                                     active-backing-bytes active-allocations rejected-allocations
+                                     cms-prepared-demand-bytes shortcode-demand-bytes
+                                     registered-resources pending-capability-calls prepared)
+                                    raw (:struct mandrill-cms-memory-stats))
+            (values st (make-cms-memory-stats
+                        :reserved-bytes reserved-bytes
+                        :committed-bytes committed-bytes
+                        :active-payload-bytes active-payload-bytes
+                        :active-backing-bytes active-backing-bytes
+                        :active-allocations active-allocations
+                        :rejected-allocations rejected-allocations
+                        :cms-prepared-demand-bytes cms-prepared-demand-bytes
+                        :shortcode-demand-bytes shortcode-demand-bytes
+                        :registered-resources registered-resources
+                        :pending-capability-calls pending-capability-calls
+                        :prepared prepared)))
+          (values st nil)))))
+
+(defun cms-platform-configure (runtime config)
+  (with-foreign-slices ((cs-ptr cs-len (or (cms-platform-config-csrf-field-name config) ""))
+                        (bp-ptr bp-len (or (cms-platform-config-default-base-path config) ""))
+                        (dt-ptr dt-len (or (cms-platform-config-default-dashboard-title config) ""))
+                        (uk-ptr uk-len (or (cms-platform-config-unauthorized-message-key config) ""))
+                        (fk-ptr fk-len (or (cms-platform-config-forbidden-message-key config) "")))
+    (cffi:with-foreign-object (raw '(:struct mandrill-cms-platform-config))
+      (set-foreign-slots! raw mandrill-cms-platform-config
+        (:slice csrf-field-name cs-ptr cs-len)
+        (:slice default-base-path bp-ptr bp-len)
+        (:slice default-dashboard-title dt-ptr dt-len)
+        (:slice unauthorized-message-key uk-ptr uk-len)
+        (:slice forbidden-message-key fk-ptr fk-len)
+        (freshness-week-secs  (cms-platform-config-freshness-week-secs config))
+        (freshness-month-secs (cms-platform-config-freshness-month-secs config))
+        (route-mode           (cms-platform-config-route-mode config))
+        (default-page-size    (cms-platform-config-default-page-size config))
+        (max-filter-values    (cms-platform-config-max-filter-values config))
+        (max-query-segments   (cms-platform-config-max-query-segments config)))
+      (%cms-platform-configure runtime raw))))
+
+(defun cms-access-check-resource (runtime req)
+  "Check per-resource CMS access (auth, RBAC, TOCTOU, CSRF). Returns `(values status decision-or-nil)`."
+  (with-foreign-slices ((k-ptr k-len (or (cms-access-check-request-kind req) ""))
+                        (u-ptr u-len (or (cms-access-check-request-user-id req) ""))
+                        (p-ptr p-len (or (cms-access-check-request-granted-permissions req) ""))
+                        (sc-ptr sc-len (or (cms-access-check-request-submitted-csrf req) ""))
+                        (ec-ptr ec-len (or (cms-access-check-request-expected-csrf req) "")))
+    (cffi:with-foreign-object (raw '(:struct mandrill-cms-access-check-request))
+      (cffi:with-foreign-object (out '(:struct mandrill-cms-access-decision))
+        (set-foreign-slots! raw mandrill-cms-access-check-request
+          (:slice kind k-ptr k-len)
+          (:slice user-id u-ptr u-len)
+          (:slice granted-permissions p-ptr p-len)
+          (:slice submitted-csrf sc-ptr sc-len)
+          (:slice expected-csrf ec-ptr ec-len)
+          (expected-revision (cms-access-check-request-expected-revision req))
+          (observed-revision (cms-access-check-request-observed-revision req))
+          (action            (cms-access-check-request-action req))
+          (is-authenticated  (if (cms-access-check-request-is-authenticated req) 1 0))
+          (is-managed        (if (cms-access-check-request-is-managed req) 1 0))
+          (require-csrf      (if (cms-access-check-request-require-csrf req) 1 0))
+          (flags             (cms-access-check-request-flags req))
+          (pad               0))
+        (let ((st (%cms-access-check-resource runtime raw out)))
+          (if (= st +mandrill-status-ok+)
+              (cffi:with-foreign-slots ((decision http-status allowed requires-csrf)
+                                        out (:struct mandrill-cms-access-decision))
+                (values st (make-cms-access-decision
+                            :decision decision
+                            :http-status http-status
+                            :allowed (not (zerop allowed))
+                            :requires-csrf (not (zerop requires-csrf)))))
+              (values st nil)))))))
+
+(defun %with-cms-dashboard-filter-req (req fn)
+  (with-foreign-slices ((u-ptr u-len (or (cms-dashboard-filter-request-user-id req) ""))
+                        (p-ptr p-len (or (cms-dashboard-filter-request-granted-permissions req) ""))
+                        (l-ptr l-len (or (cms-dashboard-filter-request-locale req) ""))
+                        (b-ptr b-len (or (cms-dashboard-filter-request-base-path req) "")))
+    (cffi:with-foreign-object (raw '(:struct mandrill-cms-dashboard-filter-request))
+      (set-foreign-slots! raw mandrill-cms-dashboard-filter-request
+        (:slice user-id u-ptr u-len)
+        (:slice granted-permissions p-ptr p-len)
+        (:slice locale l-ptr l-len)
+        (:slice base-path b-ptr b-len)
+        (now-unix-secs    (cms-dashboard-filter-request-now-unix-secs req))
+        (is-authenticated (if (cms-dashboard-filter-request-is-authenticated req) 1 0))
+        (pad              0))
+      (funcall fn raw))))
+
+(defun cms-dashboard-filter-resources (runtime req &key (capacity 0))
+  (%with-cms-dashboard-filter-req req
+    (lambda (raw)
+      (call-with-resizable-out-string capacity
+        (lambda (out-ptr out-cap out-len)
+          (%cms-dashboard-filter-resources runtime raw out-ptr out-cap out-len))))))
+
+(defun cms-validate-action-multi (runtime kind action payload-json &key (capacity 0))
+  (%cms-call-3->str #'%cms-validate-action-multi runtime kind action payload-json capacity))
+
+(defun cms-validate-relations-v2 (runtime kind relation-name payload-json &key (capacity 0))
+  (%cms-call-3->str #'%cms-validate-relations-v2 runtime kind relation-name payload-json capacity))
+
+(defun cms-route-set-resolve (runtime req &key (capacity 0))
+  (with-foreign-slices ((k-ptr k-len (or (cms-route-resolve-request-kind req) ""))
+                        (s-ptr s-len (or (cms-route-resolve-request-surface req) ""))
+                        (r-ptr r-len (or (cms-route-resolve-request-record-id req) ""))
+                        (b-ptr b-len (or (cms-route-resolve-request-base-path req) ""))
+                        (l-ptr l-len (or (cms-route-resolve-request-locale req) "")))
+    (cffi:with-foreign-object (raw '(:struct mandrill-cms-route-resolve-request))
+      (set-foreign-slots! raw mandrill-cms-route-resolve-request
+        (:slice kind k-ptr k-len)
+        (:slice surface s-ptr s-len)
+        (:slice record-id r-ptr r-len)
+        (:slice base-path b-ptr b-len)
+        (:slice locale l-ptr l-len)
+        (route-mode  (cms-route-resolve-request-route-mode req))
+        (manage-view (if (cms-route-resolve-request-manage-view req) 1 0)))
+      (call-with-resizable-out-string capacity
+        (lambda (out-ptr out-cap out-len)
+          (%cms-route-set-resolve runtime raw out-ptr out-cap out-len))))))
+
+(defun cms-execute-command-checked (runtime kind action payload-json &key (capacity 0))
+  (%cms-call-3->str #'%cms-execute-command-checked runtime kind action payload-json capacity))
+
+(defun cms-mutate-relations (runtime kind relation-name payload-json &key (capacity 0))
+  (%cms-call-3->str #'%cms-mutate-relations runtime kind relation-name payload-json capacity))
+
+(defun cms-media-promote-hero (runtime attachments-json asset-id &key (capacity 0))
+  (%cms-call-2->str #'%cms-media-promote-hero runtime attachments-json asset-id capacity))
+
+(defun cms-media-validate-upload (runtime spec &key (capacity 0))
+  (with-foreign-slices ((fn-ptr fn-len (or (cms-media-upload-spec-filename spec) ""))
+                        (ct-ptr ct-len (or (cms-media-upload-spec-content-type spec) ""))
+                        (ur-ptr ur-len (or (cms-media-upload-spec-url spec) ""))
+                        (kd-ptr kd-len (or (cms-media-upload-spec-kind spec) ""))
+                        (sk-ptr sk-len (or (cms-media-upload-spec-source-kind spec) ""))
+                        (pr-ptr pr-len (or (cms-media-upload-spec-provider spec) "")))
+    (cffi:with-foreign-object (raw '(:struct mandrill-cms-media-upload-spec))
+      (set-foreign-slots! raw mandrill-cms-media-upload-spec
+        (:slice filename fn-ptr fn-len)
+        (:slice content-type ct-ptr ct-len)
+        (:slice url ur-ptr ur-len)
+        (:slice kind kd-ptr kd-len)
+        (:slice source-kind sk-ptr sk-len)
+        (:slice provider pr-ptr pr-len)
+        (size-bytes (cms-media-upload-spec-size-bytes spec))
+        (max-bytes  (cms-media-upload-spec-max-bytes spec)))
+      (call-with-resizable-out-string capacity
+        (lambda (out-ptr out-cap out-len)
+          (%cms-media-validate-upload runtime raw out-ptr out-cap out-len))))))
+
+(defun cms-media-picker-query (runtime req &key (capacity 0))
+  (with-foreign-slices ((s-ptr s-len (or (cms-media-picker-query-search req) ""))
+                        (k-ptr k-len (or (cms-media-picker-query-kind req) ""))
+                        (st-ptr st-len (or (cms-media-picker-query-status req) ""))
+                        (so-ptr so-len (or (cms-media-picker-query-sort req) "")))
+    (cffi:with-foreign-object (raw '(:struct mandrill-cms-media-picker-query))
+      (set-foreign-slots! raw mandrill-cms-media-picker-query
+        (:slice search s-ptr s-len)
+        (:slice kind k-ptr k-len)
+        (:slice status st-ptr st-len)
+        (:slice sort so-ptr so-len)
+        (limit  (cms-media-picker-query-limit req))
+        (offset (cms-media-picker-query-offset req)))
+      (call-with-resizable-out-string capacity
+        (lambda (out-ptr out-cap out-len)
+          (%cms-media-picker-query runtime raw out-ptr out-cap out-len))))))
+
+(defun cms-form-evaluate (runtime kind payload-json &key (capacity 0))
+  (%cms-call-2->str #'%cms-form-evaluate runtime kind payload-json capacity))
+
+(defun cms-authoring-translate-key (runtime op-id kind locale key &key (capacity 0))
+  (with-foreign-slices ((k-ptr k-len (or kind ""))
+                        (l-ptr l-len (or locale ""))
+                        (ky-ptr ky-len (or key "")))
+    (if (zerop op-id)
+        (call-with-resizable-out-string capacity
+          (lambda (out-ptr out-cap out-len)
+            (%cms-authoring-translate-key runtime 0 k-ptr k-len l-ptr l-len ky-ptr ky-len
+                                          out-ptr out-cap out-len)))
+        (values (%cms-authoring-translate-key runtime op-id k-ptr k-len l-ptr l-len ky-ptr ky-len
+                                              (cffi:null-pointer) 0 (cffi:null-pointer))
+                ""))))
+
+(defun cms-render-shortcodes-prepared (runtime payload-json &key (capacity 0))
+  (%cms-call-1->str #'%cms-render-shortcodes-prepared runtime payload-json capacity))
+
+(defun cms-dashboard-summary (runtime req &key (capacity 0))
+  (%with-cms-dashboard-filter-req req
+    (lambda (raw)
+      (call-with-resizable-out-string capacity
+        (lambda (out-ptr out-cap out-len)
+          (%cms-dashboard-summary runtime raw out-ptr out-cap out-len))))))

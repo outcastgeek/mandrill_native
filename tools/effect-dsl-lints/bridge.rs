@@ -60,7 +60,29 @@ pub fn is_bridge_crate(crate_name: &str) -> bool {
     )
 }
 
-/// Upstream crates owned by `crates/effect*` that bridge crates must not bypass directly.
+/// Strict compiler-enforced direct-dependency allowlist for `mandrill_runtime`.
+/// ZERO upstream crates (`tokio`, `rayon`, `tracing`, `zstd`, `time`, `hyper`, `axum`, etc.)
+/// and ZERO `native_build/*` crates (`native_async_runtime`, `effect_native_runtime`) are permitted.
+const MANDRILL_RUNTIME_ALLOWED_DIRECT_DEPS: &[&str] = &[
+    "std",
+    "core",
+    "alloc",
+    "proc_macro",
+    "effect",
+    "effect_cms",
+    "effect_html",
+    "effect_otel",
+    "effect_rayon",
+    "effect_server",
+    "effect_server_identity",
+    "effect_server_web",
+    "effect_sql",
+    "effect_tokio",
+    "effect_tracing",
+    "native_interop",
+];
+
+/// Upstream crates owned by `crates/effect*` that other bridge crates must not bypass directly.
 const FORBIDDEN_UPSTREAM_CRATES: &[&str] = &[
     "hyper",
     "hyper_util",
@@ -82,6 +104,8 @@ const FORBIDDEN_UPSTREAM_CRATES: &[&str] = &[
     "identity_rs",
     "turso",
     "maud",
+    "native_async_runtime",
+    "effect_native_runtime",
 ];
 
 /// Exact pre-audited direct dependency exceptions for existing `mandrill_comptime_v1` and `mpkgs/*/rust` crates.
@@ -182,8 +206,10 @@ fn allowed_block_on_site(local_crate: &str, caller_path: &str) -> bool {
             caller_path,
             "runtime::MandrillRuntimeEnv::block_on_framed"
                 | "runtime::MandrillRuntimeEnv::block_on_with_frames"
+                | "runtime::MandrillRuntimeEnv::block_on_timeout"
                 | "runtime::MandrillRuntimeInner::wait_batch"
                 | "runtime::MandrillRuntimeInner::request_shutdown"
+                | "runtime::MandrillRuntimeInner::drain_tasks_and_providers"
                 | "runtime::MandrillRuntimeInner::destroy"
                 | "sql::SqlState::shutdown"
                 | "http::ServerState::start_listener"
@@ -209,13 +235,9 @@ fn allowed_block_on_site(local_crate: &str, caller_path: &str) -> bool {
     }
 }
 
-/// Exact audited raw `tracing::event!` diagnostic sites (zero in `otel.rs`).
-fn allowed_raw_tracing_site(local_crate: &str, caller_path: &str) -> bool {
-    match local_crate {
-        "mandrill_runtime" => caller_path.starts_with("event_ring::"),
-        "effect_tracing_bridge" => true,
-        _ => false,
-    }
+/// Exact audited raw `tracing::event!` diagnostic sites (ZERO in `mandrill_runtime`).
+fn allowed_raw_tracing_site(local_crate: &str, _caller_path: &str) -> bool {
+    matches!(local_crate, "effect_tracing_bridge")
 }
 
 fn def_path(tcx: TyCtxt<'_>, id: DefId) -> String {
@@ -336,6 +358,21 @@ impl<'tcx> LateLintPass<'tcx> for BridgeBoundary {
             }
             let dep = cx.tcx.crate_name(cnum);
             let dep_name = dep.as_str();
+            if local_name == "mandrill_runtime" {
+                if !MANDRILL_RUNTIME_ALLOWED_DIRECT_DEPS.contains(&dep_name) {
+                    cx.emit_span_lint(
+                        BRIDGE_BYPASS_CRATE,
+                        ext.span,
+                        rustc_errors::DiagDecorator(|diag| {
+                            diag.primary_message(format!(
+                                "`mandrill_runtime` directly links disallowed crate `{dep_name}` (strict crates/effect* + native_interop allowlist)"
+                            ));
+                            diag.help("`mandrill_runtime` may depend ONLY on `crates/effect*` and `native_interop` — expose missing capabilities from the owning `crates/effect*` crate");
+                        }),
+                    );
+                }
+                continue;
+            }
             if FORBIDDEN_UPSTREAM_CRATES.contains(&dep_name)
                 && !allowed_direct_bypass_crate(local_name, dep_name)
             {
@@ -536,9 +573,11 @@ impl<'tcx> LateLintPass<'tcx> for BridgeBoundary {
             return;
         }
 
-        // 5. Forbid unaudited `tokio::runtime::{Runtime, Handle}::block_on`.
-        if cx.tcx.crate_name(callee_id.krate).as_str() == "tokio"
-            && cx.tcx.item_name(callee_id).as_str() == "block_on"
+        // 5. Forbid unaudited `tokio::runtime::{Runtime, Handle}::block_on` and `effect_tokio::RuntimeOwner::block_on`.
+        if matches!(
+            cx.tcx.crate_name(callee_id.krate).as_str(),
+            "tokio" | "effect_tokio"
+        ) && cx.tcx.item_name(callee_id).as_str() == "block_on"
             && !allowed_block_on_site(local_name, &caller_path)
         {
             cx.emit_span_lint(

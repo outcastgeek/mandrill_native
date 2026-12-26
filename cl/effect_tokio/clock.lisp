@@ -179,3 +179,177 @@
           (eff:eff-check-interrupt))
       (action next-ms)
       (eff:eff-succeed next-ms))))
+
+;; Phase R9 Nanosecond Timers, `PreparedTokioDeadline`, `TestWallClock`, & `PreparedTestClock`
+
+(eff:def-id PreparedDeadline  :u64 :sealed cl:t :raw prepared-deadline-id   :str cl:nil :sql cl:nil :html cl:nil :json cl:nil)
+(eff:def-id PreparedTestClock :u64 :sealed cl:t :raw prepared-test-clock-id :str cl:nil :sql cl:nil :html cl:nil :json cl:nil)
+
+(eff:def-ffi-effect test-wall-clock-set-ms ((epoch-ms :i64) -> :unit)
+  :cap eff:HasClock :handle eff:clock-handle :status cl:t
+  :err eff:RuntimeError :err-fn eff:runtime-error-from-status :ctx "test-wall-clock-set-ms"
+  :lisp (ffi:tokio-test-wall-clock-set-ms rt-raw epoch-ms))
+
+(eff:def-ffi-effect test-wall-clock-advance-ms ((delta-ms :u64) -> :i64)
+  :cap eff:HasClock :handle eff:clock-handle
+  :err eff:RuntimeError :err-fn eff:runtime-error-from-status :ctx "test-wall-clock-advance-ms"
+  :lisp (ffi:tokio-test-wall-clock-advance-ms rt-raw delta-ms))
+
+(eff:def-ffi-effect test-wall-clock-clear (-> :unit)
+  :cap eff:HasClock :handle eff:clock-handle :status cl:t
+  :err eff:RuntimeError :err-fn eff:runtime-error-from-status :ctx "test-wall-clock-clear"
+  :lisp (ffi:tokio-test-wall-clock-clear rt-raw))
+
+(coalton-toplevel
+
+  (declare tokio-sleep-ns (eff:HasClock :r => U64 -> (eff:Effect :r eff:RuntimeError Unit)))
+  (define (tokio-sleep-ns delay-ns)
+    "Cooperatively sleep for exact `delay-ns` nanoseconds via `PreparedTokioClock`."
+    (if (== delay-ns 0)
+        (eff:eff-check-interrupt)
+        (do
+          (rt-raw <- (eff:asks-rt eff:clock-handle))
+          (ev <- (eff:eff-interruptible
+                  (eff:await-runtime-op
+                   (fn (_ op-id)
+                     (lisp (-> I32) (rt-raw op-id delay-ns)
+                       (ffi:tokio-submit-timer-ns rt-raw op-id delay-ns))))))
+          (let st = (eff:async-event-status ev))
+          (if (== st 0)
+              (eff:eff-unit)
+              (eff:eff-fail
+               (eff:runtime-error-from-status
+                st (eff:runtime-last-error-detail rt-raw st "tokio-sleep-ns")))))))
+
+  ;; `PreparedTokioDeadline` handles (runtime-bound time domain) ---------------
+
+  (declare prepared-deadline-after-ns (eff:HasClock :r => U64 -> (eff:Effect :r eff:RuntimeError PreparedDeadline)))
+  (define (prepared-deadline-after-ns delay-ns)
+    (do
+      (rt-raw <- (eff:asks-rt eff:clock-handle))
+      (id <- (eff:from-ffi-rt eff:runtime-error-from-status rt-raw "prepared-deadline-after-ns"
+               (fn () (lisp (-> (Result I32 U64)) (rt-raw delay-ns)
+                        (rt:ffi-result (ffi:tokio-deadline-after-ns rt-raw delay-ns))))))
+      (eff:eff-succeed (%PreparedDeadline id))))
+
+  (declare prepared-deadline-after (eff:HasClock :r => eff:Duration -> (eff:Effect :r eff:RuntimeError PreparedDeadline)))
+  (define (prepared-deadline-after dur)
+    (prepared-deadline-after-ns (eff:duration-as-nanos dur)))
+
+  (declare prepared-deadline-elapsed? (eff:HasClock :r => PreparedDeadline -> (eff:Effect :r eff:RuntimeError Boolean)))
+  (define (prepared-deadline-elapsed? dl)
+    (let ((dl-id (prepared-deadline-id dl)))
+      (do
+        (rt-raw <- (eff:asks-rt eff:clock-handle))
+        (eff:from-ffi-rt eff:runtime-error-from-status rt-raw "prepared-deadline-elapsed?"
+          (fn () (lisp (-> (Result I32 Boolean)) (rt-raw dl-id)
+                   (rt:ffi-result (ffi:tokio-deadline-has-elapsed rt-raw dl-id))))))))
+
+  (declare prepared-deadline-release (eff:HasClock :r => PreparedDeadline -> (eff:Effect :r eff:RuntimeError Unit)))
+  (define (prepared-deadline-release dl)
+    (let ((dl-id (prepared-deadline-id dl)))
+      (do
+        (rt-raw <- (eff:asks-rt eff:clock-handle))
+        (eff:from-ffi-rt eff:runtime-error-from-status rt-raw "prepared-deadline-release"
+          (fn () (lisp (-> (Result I32 Unit)) (rt-raw dl-id)
+                   (rt:ffi-status (ffi:tokio-deadline-release rt-raw dl-id))))))))
+
+  (declare prepared-deadline-sleep (eff:HasClock :r => PreparedDeadline -> (eff:Effect :r eff:RuntimeError Unit)))
+  (define (prepared-deadline-sleep dl)
+    "Cooperatively sleep until `PreparedDeadline` `dl` elapses in its owning runtime's time domain."
+    (let ((dl-id (prepared-deadline-id dl)))
+      (do
+        (rt-raw <- (eff:asks-rt eff:clock-handle))
+        (ev <- (eff:eff-interruptible
+                (eff:await-runtime-op
+                 (fn (_ op-id)
+                   (lisp (-> I32) (rt-raw op-id dl-id)
+                     (ffi:tokio-submit-sleep-until rt-raw op-id dl-id))))))
+        (let st = (eff:async-event-status ev))
+        (if (== st 0)
+            (eff:eff-unit)
+            (eff:eff-fail
+             (eff:runtime-error-from-status
+              st (eff:runtime-last-error-detail rt-raw st "prepared-deadline-sleep")))))))
+
+  (declare with-prepared-deadline
+           (eff:HasClock :r => eff:Duration * (PreparedDeadline -> (eff:Effect :r eff:RuntimeError :a))
+            -> (eff:Effect :r eff:RuntimeError :a)))
+  (define (with-prepared-deadline dur use-fn)
+    (eff:eff-bracket
+     (prepared-deadline-after dur)
+     (fn (dl _) (eff:eff-ignore (prepared-deadline-release dl)))
+     use-fn))
+
+  ;; Regional deterministic `effect::PreparedTestClock` ------------------------
+
+  (declare test-clock-create (eff:HasClock :r => U64 * U32 * U32 -> (eff:Effect :r eff:RuntimeError PreparedTestClock)))
+  (define (test-clock-create initial-ns timers advances)
+    (do
+      (rt-raw <- (eff:asks-rt eff:clock-handle))
+      (id <- (eff:from-ffi-rt eff:runtime-error-from-status rt-raw "test-clock-create"
+               (fn () (lisp (-> (Result I32 U64)) (rt-raw initial-ns timers advances)
+                        (rt:ffi-result (ffi:tokio-test-clock-create rt-raw initial-ns timers advances))))))
+      (eff:eff-succeed (%PreparedTestClock id))))
+
+  (declare test-clock-now-ns (eff:HasClock :r => PreparedTestClock -> (eff:Effect :r eff:RuntimeError U64)))
+  (define (test-clock-now-ns clk)
+    (let ((cid (prepared-test-clock-id clk)))
+      (do
+        (rt-raw <- (eff:asks-rt eff:clock-handle))
+        (eff:from-ffi-rt eff:runtime-error-from-status rt-raw "test-clock-now-ns"
+          (fn () (lisp (-> (Result I32 U64)) (rt-raw cid)
+                   (rt:ffi-result (ffi:tokio-test-clock-now-ns rt-raw cid))))))))
+
+  (declare test-clock-pending (eff:HasClock :r => PreparedTestClock -> (eff:Effect :r eff:RuntimeError UFix)))
+  (define (test-clock-pending clk)
+    (let ((cid (prepared-test-clock-id clk)))
+      (do
+        (rt-raw <- (eff:asks-rt eff:clock-handle))
+        (eff:from-ffi-rt eff:runtime-error-from-status rt-raw "test-clock-pending"
+          (fn () (lisp (-> (Result I32 UFix)) (rt-raw cid)
+                   (rt:ffi-result (ffi:tokio-test-clock-pending rt-raw cid))))))))
+
+  (declare test-clock-advance-ns (eff:HasClock :r => PreparedTestClock * U64 -> (eff:Effect :r eff:RuntimeError U64)))
+  (define (test-clock-advance-ns clk delta-ns)
+    (let ((cid (prepared-test-clock-id clk)))
+      (do
+        (rt-raw <- (eff:asks-rt eff:clock-handle))
+        (eff:from-ffi-rt eff:runtime-error-from-status rt-raw "test-clock-advance-ns"
+          (fn () (lisp (-> (Result I32 U64)) (rt-raw cid delta-ns)
+                   (rt:ffi-result (ffi:tokio-test-clock-advance-ns rt-raw cid delta-ns))))))))
+
+  (declare test-clock-sleep-ns (eff:HasClock :r => PreparedTestClock * U64 -> (eff:Effect :r eff:RuntimeError Unit)))
+  (define (test-clock-sleep-ns clk delay-ns)
+    (let ((cid (prepared-test-clock-id clk)))
+      (do
+        (rt-raw <- (eff:asks-rt eff:clock-handle))
+        (ev <- (eff:eff-interruptible
+                (eff:await-runtime-op
+                 (fn (_ op-id)
+                   (lisp (-> I32) (rt-raw cid op-id delay-ns)
+                     (ffi:tokio-test-clock-submit-sleep-ns rt-raw cid op-id delay-ns))))))
+        (let st = (eff:async-event-status ev))
+        (if (== st 0)
+            (eff:eff-unit)
+            (eff:eff-fail
+             (eff:runtime-error-from-status
+              st (eff:runtime-last-error-detail rt-raw st "test-clock-sleep-ns")))))))
+
+  (declare test-clock-destroy (eff:HasClock :r => PreparedTestClock -> (eff:Effect :r eff:RuntimeError Unit)))
+  (define (test-clock-destroy clk)
+    (let ((cid (prepared-test-clock-id clk)))
+      (do
+        (rt-raw <- (eff:asks-rt eff:clock-handle))
+        (eff:from-ffi-rt eff:runtime-error-from-status rt-raw "test-clock-destroy"
+          (fn () (lisp (-> (Result I32 Unit)) (rt-raw cid)
+                   (rt:ffi-status (ffi:tokio-test-clock-destroy rt-raw cid))))))))
+
+  (declare with-test-clock
+           (eff:HasClock :r => U64 * U32 * U32 * (PreparedTestClock -> (eff:Effect :r eff:RuntimeError :a))
+            -> (eff:Effect :r eff:RuntimeError :a)))
+  (define (with-test-clock initial-ns timers advances use-fn)
+    (eff:eff-bracket
+     (test-clock-create initial-ns timers advances)
+     (fn (clk _) (eff:eff-ignore (test-clock-destroy clk)))
+     use-fn)))

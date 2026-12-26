@@ -26,7 +26,11 @@
   ;; Authoritative HTML5 / `@ui-sdk/web` compile-time tables & registries ------
 
   (defvar *html-url-attrs*
-    '("href" "src" "action" "formaction" "poster" "cite"))
+    '("href" "src" "action" "formaction" "poster" "cite" "xlink:href"))
+
+  (defun %string->byte-list (str)
+    (when (stringp str)
+      (loop for ch across str collect (char-code ch))))
 
   (defvar *html-boolean-attrs*
     '("disabled" "hidden" "required" "checked" "open" "selected"
@@ -106,9 +110,16 @@
       (t (html-compile-error "Expected static keyword or string name, got ~S" raw))))
 
   (defun validate-static-tag-name (raw-tag)
-    "Validate RAW-TAG via Rust `libmandrill_comptime_v1` (`effect_html::security`).
+    "Validate RAW-TAG via ACL2 Domain 22 `mandrill-formal-kernels:html-sec-valid-ident-codes-p`
+     and Rust `libmandrill_comptime_v1` (`effect_html::security`).
      Returns `(values tag-name is-void-p)`."
     (let ((tag (%normalize-keyword-or-string raw-tag)))
+      (when (and (not (find #\: tag))
+                 (not (mandrill-formal-kernels:html-sec-valid-ident-codes-p
+                       (%string->byte-list tag))))
+        (html-compile-error
+         "Invalid static HTML tag name ~S (from ~S): rejected by ACL2 html-sec-valid-ident-codes-p"
+         tag raw-tag))
       (multiple-value-bind (ok-p is-void-p diag)
           (mandrill-ffi:comptime-validate-html-ident :tag tag)
         (unless ok-p
@@ -118,9 +129,21 @@
         (values tag is-void-p))))
 
   (defun validate-static-attr-name (raw-attr)
-    "Validate RAW-ATTR via Rust `libmandrill_comptime_v1` (`effect_html::security`),
+    "Validate RAW-ATTR via ACL2 Domain 22 (`html-sec-event-handler-attr-p`,
+     `html-sec-valid-ident-codes-p`) and Rust `libmandrill_comptime_v1` (`effect_html::security`),
      rejecting invalid syntax and forbidden inline `on*` event handlers."
-    (let ((attr (%normalize-keyword-or-string raw-attr)))
+    (let* ((attr (%normalize-keyword-or-string raw-attr))
+           (codes (%string->byte-list attr)))
+      (when (mandrill-formal-kernels:html-sec-event-handler-attr-p codes)
+        (html-compile-error
+         "Forbidden inline event-handler attribute ~S (from ~S): rejected by ACL2 html-sec-event-handler-attr-p"
+         attr raw-attr))
+      (when (and (not (find #\: attr))
+                 (not (find #\. attr))
+                 (not (mandrill-formal-kernels:html-sec-valid-ident-codes-p codes)))
+        (html-compile-error
+         "Invalid static HTML attribute name ~S (from ~S): rejected by ACL2 html-sec-valid-ident-codes-p"
+         attr raw-attr))
       (multiple-value-bind (ok-p is-void-p diag)
           (mandrill-ffi:comptime-validate-html-ident :attr attr)
         (declare (ignore is-void-p))
@@ -130,7 +153,9 @@
            attr raw-attr (or diag "rejected by effect_html::security")))
         attr)))
 
-  (defun html-url-attr-p (attr)     (not (null (member attr *html-url-attrs* :test #'string-equal))))
+  (defun html-url-attr-p (attr)
+    (and (stringp attr)
+         (not (null (mandrill-formal-kernels:html-sec-url-attr-p attr)))))
   (defun html-boolean-attr-p (attr) (not (null (member attr *html-boolean-attrs* :test #'string-equal))))
 
   (defun %split-ascii-whitespace (str)
@@ -236,6 +261,10 @@
        (let ((static-str (%static-attr-string val-expr)))
          (cond
            ((and static-str (html-url-attr-p attr-name))
+            (unless (mandrill-formal-kernels:html-sec-safe-url-codes-p (%string->byte-list static-str))
+              (html-compile-error
+               "Unsafe static URL ~S in attribute ~S: rejected by ACL2 html-sec-safe-url-codes-p"
+               static-str attr-name))
             `(effect-html:html-sink-url-attr ,sink-var ,attr-name ,static-str))
            (static-str
             `(effect-html:html-sink-attr ,sink-var ,attr-name ,static-str))

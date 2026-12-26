@@ -6,8 +6,9 @@
 (defpackage #:effect-rayon-internal
   (:use #:cl)
   (:export
-   ;; `ParallelHashBatch` digest unpacking helper (`lisp-pool.lisp`)
+   ;; `ParallelHashBatch` & `CompressBatch` wire unpacking helpers (`lisp-pool.lisp`)
    #:unpack-hash-batch-digests
+   #:unpack-compress-batch
 
    ;; Bounded SBCL `sb-thread` CPU worker pool (`lisp-pool.lisp`)
    #:make-lisp-cpu-pool
@@ -37,14 +38,20 @@
    #:RayonParallelHashBatch
    #:rayon-job-kind-code
    #:rayon-job-kind-from-code
+   #:rayon-worker-count
+   #:rayon-active
    #:rayon-submit-raw
    #:rayon-read-result
    #:rayon-sha256
    #:rayon-sha256-string
    #:rayon-zstd-compress
    #:rayon-zstd-decompress
+   #:rayon-zstd-compress-ex
+   #:rayon-zstd-decompress-ex
    #:rayon-parallel-hash-batch
    #:rayon-parallel-hash-strings
+   #:rayon-compress-batch
+   #:rayon-prepared-run
 
    ;; Dedicated bounded SBCL `sb-thread` pure-Lisp CPU worker pool (`lisp-cpu.lisp`)
    #:LispCpuError

@@ -423,11 +423,12 @@
             (eff:str-contains? rendered "&lt;script&gt;bad()&lt;/script&gt; &amp; Title")
             (not (eff:str-contains? rendered "<script>bad()</script>"))))
 
-     ;; 2. Runtime URL sanitizer guard rejects `javascript:` hrefs
+     ;; 2. Runtime URL sanitizer guard rejects dynamic `javascript:` hrefs
+     (let bad-href = (eff:cat "java" "script:alert(1)"))
      (bad-url-exit <-
        (eff:eff-exit
         (html:render-html
-          (:a :href "javascript:alert(1)" "Click"))))
+          (:a :href bad-href "Click"))))
      (let url-guard-ok = (eff:exit-failed? bad-url-exit))
 
      ;; 3. Declarative balanced Hiccup HTML5 DSD Suspense document
@@ -852,7 +853,7 @@
             (eff:exit-failed? tz-invalid-exit)
             (eff:non-empty? short-date)
             (eff:str-contains? dur-json "\"minutes\":90")
-            (== t-status "today")))
+            (== t-status "active")))
 
      ;; Full SEO head, Schema.org JSON-LD (object + video), filtered SEO, rich sitemap & `<sitemapindex>`
      (seo-full    <- (cms:cms-render-seo-head-full

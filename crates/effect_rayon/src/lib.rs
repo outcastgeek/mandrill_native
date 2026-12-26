@@ -13,6 +13,11 @@ use effect::{
     ScheduledJob,
 };
 use std::sync::Arc;
+
+/// Native Rayon pool construction types accepted by [`RayonCpu`].
+pub mod native {
+    pub use rayon::{ThreadPool, ThreadPoolBuilder};
+}
 /// CPU executor backed by a caller-owned Rayon pool with explicit admission.
 pub struct RayonCpu {
     /// Caller-selected native pool retained for accepted job execution.

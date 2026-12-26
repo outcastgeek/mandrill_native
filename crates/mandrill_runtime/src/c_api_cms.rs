@@ -1,11 +1,16 @@
 //! Thin C-ABI exports for `crates/effect_cms` matching `cl/mandrill_ffi/cms.lisp`
-//! 1-for-1 (all 56 symbols).
+//! 1-for-1 (all 56 legacy symbols + 16 Phase R15 full-platform symbols = 72 total).
 
 use crate::abi::{
     MandrillCmsCapabilityKind, MandrillCmsFormFieldSpec, MandrillCmsResourceSpec,
     MandrillHeaderPair, MandrillRuntime, MandrillStatus, MandrillSubsystem,
 };
-use crate::cms::{domain, render};
+use crate::cms::{access_routing, domain, media_authoring, platform, render, workflows};
+use crate::cms_abi::{
+    MandrillCmsAccessCheckRequest, MandrillCmsAccessDecision, MandrillCmsDashboardFilterRequest,
+    MandrillCmsMediaPickerQuery, MandrillCmsMediaUploadSpec, MandrillCmsMemoryStats,
+    MandrillCmsPlatformConfig, MandrillCmsRouteResolveRequest,
+};
 use crate::ffi::{
     OutBuf, read_bytes, read_utf8, run_ffi_rt, write_out_scalar, write_out_str, write_two_out_bytes,
 };
@@ -721,7 +726,7 @@ pub unsafe extern "C" fn mandrill_cms_render_shortcodes(
             let text = read_utf8(text_ptr, text_len).map_err(|st| (st, "invalid text"))?;
             let targets =
                 read_utf8(targets_ptr, targets_len).map_err(|st| (st, "invalid targets"))?;
-            let out = domain::cms_render_shortcodes(&rt.cms, text, targets)?;
+            let out = media_authoring::cms_render_shortcodes_compat(rt, text, targets)?;
             write_out_str(&out, out_ptr, out_cap, out_len)
                 .map_err(|st| (st, "render_shortcodes output underbudget"))
         })
@@ -1128,7 +1133,7 @@ pub unsafe extern "C" fn mandrill_cms_validate_relation_rows(
             let rel = read_utf8(rel_ptr, rel_len).map_err(|st| (st, "invalid relation"))?;
             let payload =
                 read_utf8(payload_ptr, payload_len).map_err(|st| (st, "invalid payload"))?;
-            let out = domain::cms_validate_relation_rows(&rt.cms, kind, rel, payload)?;
+            let out = workflows::cms_validate_relations_v2(rt, kind, rel, payload)?;
             write_out_str(&out, out_ptr, out_cap, out_len)
                 .map_err(|st| (st, "validate_relation_rows output underbudget"))
         })
@@ -1582,7 +1587,7 @@ pub unsafe extern "C" fn mandrill_cms_build_sitemap_xml(
             let paths =
                 read_utf8(paths_csv_ptr, paths_csv_len).map_err(|st| (st, "invalid paths"))?;
             let lm = read_utf8(lastmod_ptr, lastmod_len).map_err(|st| (st, "invalid lastmod"))?;
-            let out = domain::cms_build_sitemap_xml(&rt.cms, origin, paths, lm)?;
+            let out = domain::cms_build_sitemap_xml(&rt.cms, &rt.memory, origin, paths, lm)?;
             write_out_str(&out, out_ptr, out_cap, out_len)
                 .map_err(|st| (st, "build_sitemap_xml output underbudget"))
         })
@@ -1607,7 +1612,7 @@ pub unsafe extern "C" fn mandrill_cms_build_sitemap_entries_xml(
         run_ffi_rt(runtime, MandrillSubsystem::Cms, |rt| {
             let entries =
                 read_utf8(entries_ptr, entries_len).map_err(|st| (st, "invalid entries"))?;
-            let out = domain::cms_build_sitemap_entries_xml(&rt.cms, entries)?;
+            let out = domain::cms_build_sitemap_entries_xml(&rt.cms, &rt.memory, entries)?;
             write_out_str(&out, out_ptr, out_cap, out_len)
                 .map_err(|st| (st, "build_sitemap_entries_xml output underbudget"))
         })
@@ -1632,9 +1637,462 @@ pub unsafe extern "C" fn mandrill_cms_build_sitemap_index_xml(
     unsafe {
         run_ffi_rt(runtime, MandrillSubsystem::Cms, |rt| {
             let origin = read_utf8(origin_ptr, origin_len).map_err(|st| (st, "invalid origin"))?;
-            let out = domain::cms_build_sitemap_index_xml(&rt.cms, origin, max_entries)?;
+            let out =
+                domain::cms_build_sitemap_index_xml(&rt.cms, &rt.memory, origin, max_entries)?;
             write_out_str(&out, out_ptr, out_cap, out_len)
                 .map_err(|st| (st, "build_sitemap_index_xml output underbudget"))
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Phase R15: Full `crates/effect_cms` Platform Bridge (16 new C-ABI exports)
+// ---------------------------------------------------------------------------
+
+/// Query `REGION_CMS` regional memory usage, capacity, and prepared pool telemetry.
+///
+/// # Safety
+/// `runtime` and `out_stats` must be valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mandrill_cms_memory_stats(
+    runtime: *mut MandrillRuntime,
+    out_stats: *mut MandrillCmsMemoryStats,
+) -> i32 {
+    // SAFETY: pointer validity guaranteed by caller.
+    unsafe {
+        run_ffi_rt(runtime, MandrillSubsystem::Cms, |rt| {
+            if out_stats.is_null() {
+                return Err((MandrillStatus::InvalidArg, "null MandrillCmsMemoryStats"));
+            }
+            let stats = platform::cms_memory_stats(rt)?;
+            write_out_scalar(out_stats, stats)
+                .map_err(|st| (st, "cms_memory_stats write failed"))
+        })
+    }
+}
+
+/// Configure CMS platform options (`FreshnessPolicy`, CSRF field name, route mode, labels, limits).
+///
+/// # Safety
+/// `runtime` and `config` (including its borrowed UTF-8 slices) must be valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mandrill_cms_platform_configure(
+    runtime: *mut MandrillRuntime,
+    config: *const MandrillCmsPlatformConfig,
+) -> i32 {
+    // SAFETY: pointer validity guaranteed by caller.
+    unsafe {
+        run_ffi_rt(runtime, MandrillSubsystem::Cms, |rt| {
+            if config.is_null() {
+                return Err((MandrillStatus::InvalidArg, "null MandrillCmsPlatformConfig"));
+            }
+            platform::cms_platform_configure(rt, &*config)
+        })
+    }
+}
+
+/// Check per-resource CMS access (auth, `<prefix>:{view,create,edit,delete}` RBAC,
+/// TOCTOU revision, and constant-time CSRF on mutating actions).
+///
+/// # Safety
+/// `runtime`, `req`, and `out_decision` must be valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mandrill_cms_access_check_resource(
+    runtime: *mut MandrillRuntime,
+    req: *const MandrillCmsAccessCheckRequest,
+    out_decision: *mut MandrillCmsAccessDecision,
+) -> i32 {
+    // SAFETY: pointer validity guaranteed by caller.
+    unsafe {
+        run_ffi_rt(runtime, MandrillSubsystem::Cms, |rt| {
+            if req.is_null() || out_decision.is_null() {
+                return Err((
+                    MandrillStatus::InvalidArg,
+                    "null access check request or decision pointer",
+                ));
+            }
+            let decision = access_routing::cms_access_check_resource(rt, &*req)?;
+            write_out_scalar(out_decision, decision)
+                .map_err(|st| (st, "access_check_resource write failed"))
+        })
+    }
+}
+
+/// Filter registered CMS resources by per-resource `<prefix>:view` RBAC via `ManagementAccessPolicy`.
+///
+/// # Safety
+/// `runtime`, `req`, and the output buffer must be valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mandrill_cms_dashboard_filter_resources(
+    runtime: *mut MandrillRuntime,
+    req: *const MandrillCmsDashboardFilterRequest,
+    out_ptr: *mut u8,
+    out_cap: usize,
+    out_len: *mut usize,
+) -> i32 {
+    // SAFETY: pointer validity guaranteed by caller.
+    unsafe {
+        run_ffi_rt(runtime, MandrillSubsystem::Cms, |rt| {
+            if req.is_null() {
+                return Err((
+                    MandrillStatus::InvalidArg,
+                    "null MandrillCmsDashboardFilterRequest",
+                ));
+            }
+            let json = access_routing::cms_dashboard_filter_resources(rt, &*req)?;
+            write_out_str(&json, out_ptr, out_cap, out_len)
+                .map_err(|st| (st, "dashboard_filter_resources output underbudget"))
+        })
+    }
+}
+
+/// Validate a CMS resource action via `ActionValidationService` in `REGION_CMS`,
+/// returning ALL field-level validation issues.
+///
+/// # Safety
+/// All pointers and lengths must be valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mandrill_cms_validate_action_multi(
+    runtime: *mut MandrillRuntime,
+    kind_ptr: *const u8,
+    kind_len: usize,
+    action_ptr: *const u8,
+    action_len: usize,
+    payload_ptr: *const u8,
+    payload_len: usize,
+    out_ptr: *mut u8,
+    out_cap: usize,
+    out_len: *mut usize,
+) -> i32 {
+    // SAFETY: pointer validity guaranteed by caller.
+    unsafe {
+        run_ffi_rt(runtime, MandrillSubsystem::Cms, |rt| {
+            let kind = read_utf8(kind_ptr, kind_len).map_err(|st| (st, "invalid kind"))?;
+            let action = read_utf8(action_ptr, action_len).map_err(|st| (st, "invalid action"))?;
+            let payload =
+                read_utf8(payload_ptr, payload_len).map_err(|st| (st, "invalid payload"))?;
+            let json = workflows::cms_validate_action_multi(rt, kind, action, payload)?;
+            write_out_str(&json, out_ptr, out_cap, out_len)
+                .map_err(|st| (st, "validate_action_multi output underbudget"))
+        })
+    }
+}
+
+/// Validate submitted relation rows via `effect_cms::validation::RelationValidationService`.
+///
+/// # Safety
+/// All pointers and lengths must be valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mandrill_cms_validate_relations_v2(
+    runtime: *mut MandrillRuntime,
+    kind_ptr: *const u8,
+    kind_len: usize,
+    rel_ptr: *const u8,
+    rel_len: usize,
+    payload_ptr: *const u8,
+    payload_len: usize,
+    out_ptr: *mut u8,
+    out_cap: usize,
+    out_len: *mut usize,
+) -> i32 {
+    // SAFETY: pointer validity guaranteed by caller.
+    unsafe {
+        run_ffi_rt(runtime, MandrillSubsystem::Cms, |rt| {
+            let kind = read_utf8(kind_ptr, kind_len).map_err(|st| (st, "invalid kind"))?;
+            let rel = read_utf8(rel_ptr, rel_len).map_err(|st| (st, "invalid relation"))?;
+            let payload =
+                read_utf8(payload_ptr, payload_len).map_err(|st| (st, "invalid payload"))?;
+            let json = workflows::cms_validate_relations_v2(rt, kind, rel, payload)?;
+            write_out_str(&json, out_ptr, out_cap, out_len)
+                .map_err(|st| (st, "validate_relations_v2 output underbudget"))
+        })
+    }
+}
+
+/// Resolve unified vs split `ResourceRouteSet` with strict RFC 3986 `{id}` encoding.
+///
+/// # Safety
+/// `runtime`, `req`, and the output buffer must be valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mandrill_cms_route_set_resolve(
+    runtime: *mut MandrillRuntime,
+    req: *const MandrillCmsRouteResolveRequest,
+    out_ptr: *mut u8,
+    out_cap: usize,
+    out_len: *mut usize,
+) -> i32 {
+    // SAFETY: pointer validity guaranteed by caller.
+    unsafe {
+        run_ffi_rt(runtime, MandrillSubsystem::Cms, |rt| {
+            if req.is_null() {
+                return Err((MandrillStatus::InvalidArg, "null MandrillCmsRouteResolveRequest"));
+            }
+            let json = access_routing::cms_route_set_resolve(&rt.cms, &*req)?;
+            write_out_str(&json, out_ptr, out_cap, out_len)
+                .map_err(|st| (st, "route_set_resolve output underbudget"))
+        })
+    }
+}
+
+/// Execute a CMS mutation through W7 `execute_resource_mutation`, enforcing
+/// validation-before-mutation and pre-cancellation (0 command executions on invalid/cancelled).
+///
+/// # Safety
+/// All pointers and lengths must be valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mandrill_cms_execute_command_checked(
+    runtime: *mut MandrillRuntime,
+    kind_ptr: *const u8,
+    kind_len: usize,
+    action_ptr: *const u8,
+    action_len: usize,
+    payload_ptr: *const u8,
+    payload_len: usize,
+    out_ptr: *mut u8,
+    out_cap: usize,
+    out_len: *mut usize,
+) -> i32 {
+    // SAFETY: pointer validity guaranteed by caller.
+    unsafe {
+        run_ffi_rt(runtime, MandrillSubsystem::Cms, |rt| {
+            let kind = read_utf8(kind_ptr, kind_len).map_err(|st| (st, "invalid kind"))?;
+            let action = read_utf8(action_ptr, action_len).map_err(|st| (st, "invalid action"))?;
+            let payload =
+                read_utf8(payload_ptr, payload_len).map_err(|st| (st, "invalid payload"))?;
+            let json = workflows::cms_execute_command_checked(rt, kind, action, payload)?;
+            write_out_str(&json, out_ptr, out_cap, out_len)
+                .map_err(|st| (st, "execute_command_checked output underbudget"))
+        })
+    }
+}
+
+/// Execute the W20 -> W21 `RelationValidationService` -> `RelationMutationService` pipeline.
+///
+/// # Safety
+/// All pointers and lengths must be valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mandrill_cms_mutate_relations(
+    runtime: *mut MandrillRuntime,
+    kind_ptr: *const u8,
+    kind_len: usize,
+    rel_ptr: *const u8,
+    rel_len: usize,
+    payload_ptr: *const u8,
+    payload_len: usize,
+    out_ptr: *mut u8,
+    out_cap: usize,
+    out_len: *mut usize,
+) -> i32 {
+    // SAFETY: pointer validity guaranteed by caller.
+    unsafe {
+        run_ffi_rt(runtime, MandrillSubsystem::Cms, |rt| {
+            let kind = read_utf8(kind_ptr, kind_len).map_err(|st| (st, "invalid kind"))?;
+            let rel = read_utf8(rel_ptr, rel_len).map_err(|st| (st, "invalid relation"))?;
+            let payload =
+                read_utf8(payload_ptr, payload_len).map_err(|st| (st, "invalid payload"))?;
+            let json = workflows::cms_mutate_relations(rt, kind, rel, payload)?;
+            write_out_str(&json, out_ptr, out_cap, out_len)
+                .map_err(|st| (st, "mutate_relations output underbudget"))
+        })
+    }
+}
+
+/// Promote a single media attachment to `"hero"` while preserving exact input order.
+///
+/// # Safety
+/// All pointers and lengths must be valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mandrill_cms_media_promote_hero(
+    runtime: *mut MandrillRuntime,
+    attachments_ptr: *const u8,
+    attachments_len: usize,
+    asset_id_ptr: *const u8,
+    asset_id_len: usize,
+    out_ptr: *mut u8,
+    out_cap: usize,
+    out_len: *mut usize,
+) -> i32 {
+    // SAFETY: pointer validity guaranteed by caller.
+    unsafe {
+        run_ffi_rt(runtime, MandrillSubsystem::Cms, |rt| {
+            let attachments = read_utf8(attachments_ptr, attachments_len)
+                .map_err(|st| (st, "invalid attachments JSON"))?;
+            let asset_id =
+                read_utf8(asset_id_ptr, asset_id_len).map_err(|st| (st, "invalid asset_id"))?;
+            let json = media_authoring::cms_media_promote_hero(&rt.cms, attachments, asset_id)?;
+            write_out_str(&json, out_ptr, out_cap, out_len)
+                .map_err(|st| (st, "media_promote_hero output underbudget"))
+        })
+    }
+}
+
+/// Validate and normalize a media upload specification via `effect_cms::media::assets`.
+///
+/// # Safety
+/// `runtime`, `spec`, and the output buffer must be valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mandrill_cms_media_validate_upload(
+    runtime: *mut MandrillRuntime,
+    spec: *const MandrillCmsMediaUploadSpec,
+    out_ptr: *mut u8,
+    out_cap: usize,
+    out_len: *mut usize,
+) -> i32 {
+    // SAFETY: pointer validity guaranteed by caller.
+    unsafe {
+        run_ffi_rt(runtime, MandrillSubsystem::Cms, |rt| {
+            if spec.is_null() {
+                return Err((MandrillStatus::InvalidArg, "null MandrillCmsMediaUploadSpec"));
+            }
+            let json = media_authoring::cms_media_validate_upload(&rt.cms, &*spec)?;
+            write_out_str(&json, out_ptr, out_cap, out_len)
+                .map_err(|st| (st, "media_validate_upload output underbudget"))
+        })
+    }
+}
+
+/// Normalize and validate a media picker query via `effect_cms::media::assets::normalize_media_query`.
+///
+/// # Safety
+/// `runtime`, `req`, and the output buffer must be valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mandrill_cms_media_picker_query(
+    runtime: *mut MandrillRuntime,
+    req: *const MandrillCmsMediaPickerQuery,
+    out_ptr: *mut u8,
+    out_cap: usize,
+    out_len: *mut usize,
+) -> i32 {
+    // SAFETY: pointer validity guaranteed by caller.
+    unsafe {
+        run_ffi_rt(runtime, MandrillSubsystem::Cms, |rt| {
+            if req.is_null() {
+                return Err((MandrillStatus::InvalidArg, "null MandrillCmsMediaPickerQuery"));
+            }
+            let json = media_authoring::cms_media_picker_query(&rt.cms, &*req)?;
+            write_out_str(&json, out_ptr, out_cap, out_len)
+                .map_err(|st| (st, "media_picker_query output underbudget"))
+        })
+    }
+}
+
+/// Evaluate a CMS form submission via `effect_cms::forms::Service::rehydrate`
+/// with multi-issue validation, constant-time CSRF check, and optional HTML rendering.
+///
+/// # Safety
+/// All pointers and lengths must be valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mandrill_cms_form_evaluate(
+    runtime: *mut MandrillRuntime,
+    kind_ptr: *const u8,
+    kind_len: usize,
+    payload_ptr: *const u8,
+    payload_len: usize,
+    out_ptr: *mut u8,
+    out_cap: usize,
+    out_len: *mut usize,
+) -> i32 {
+    // SAFETY: pointer validity guaranteed by caller.
+    unsafe {
+        run_ffi_rt(runtime, MandrillSubsystem::Cms, |rt| {
+            let kind = read_utf8(kind_ptr, kind_len).map_err(|st| (st, "invalid kind"))?;
+            let payload =
+                read_utf8(payload_ptr, payload_len).map_err(|st| (st, "invalid payload"))?;
+            let json = workflows::cms_form_evaluate(rt, kind, payload)?;
+            write_out_str(&json, out_ptr, out_cap, out_len)
+                .map_err(|st| (st, "form_evaluate output underbudget"))
+        })
+    }
+}
+
+/// Resolve an authoring translation key synchronously (`op_id == 0`) via `effect_cms::routing::translate`
+/// or dispatch an async reverse `MandrillCmsCapabilityKind::TranslateKey` event (`op_id != 0`).
+///
+/// # Safety
+/// All pointers and lengths must be valid (in async mode `op_id != 0`, `out_ptr`/`out_len` may be null).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mandrill_cms_authoring_translate_key(
+    runtime: *mut MandrillRuntime,
+    op_id: u64,
+    kind_ptr: *const u8,
+    kind_len: usize,
+    locale_ptr: *const u8,
+    locale_len: usize,
+    key_ptr: *const u8,
+    key_len: usize,
+    out_ptr: *mut u8,
+    out_cap: usize,
+    out_len: *mut usize,
+) -> i32 {
+    // SAFETY: pointer validity guaranteed by caller.
+    unsafe {
+        run_ffi_rt(runtime, MandrillSubsystem::Cms, |rt| {
+            let kind = read_utf8(kind_ptr, kind_len).map_err(|st| (st, "invalid kind"))?;
+            let locale = read_utf8(locale_ptr, locale_len).map_err(|st| (st, "invalid locale"))?;
+            let key = read_utf8(key_ptr, key_len).map_err(|st| (st, "invalid key"))?;
+            let out = media_authoring::cms_authoring_translate_key(rt, op_id, kind, locale, key)?;
+            if op_id != 0 {
+                if !out_len.is_null() {
+                    out_len.write(0);
+                }
+                return Ok(());
+            }
+            write_out_str(&out, out_ptr, out_cap, out_len)
+                .map_err(|st| (st, "authoring_translate_key output underbudget"))
+        })
+    }
+}
+
+/// Render shortcodes via `PreparedShortcodeRenderer` (`REGION_CMS`) + `ContentLinkShortcodeCatalog`.
+///
+/// # Safety
+/// All pointers and lengths must be valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mandrill_cms_render_shortcodes_prepared(
+    runtime: *mut MandrillRuntime,
+    payload_ptr: *const u8,
+    payload_len: usize,
+    out_ptr: *mut u8,
+    out_cap: usize,
+    out_len: *mut usize,
+) -> i32 {
+    // SAFETY: pointer validity guaranteed by caller.
+    unsafe {
+        run_ffi_rt(runtime, MandrillSubsystem::Cms, |rt| {
+            let payload =
+                read_utf8(payload_ptr, payload_len).map_err(|st| (st, "invalid payload"))?;
+            let json = media_authoring::cms_render_shortcodes_prepared(rt, payload)?;
+            write_out_str(&json, out_ptr, out_cap, out_len)
+                .map_err(|st| (st, "render_shortcodes_prepared output underbudget"))
+        })
+    }
+}
+
+/// Build a per-resource RBAC-filtered dashboard summary via `ManagementAccessPolicy`,
+/// `DashboardService::cards`, and `FreshnessPolicy`.
+///
+/// # Safety
+/// `runtime`, `req`, and the output buffer must be valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mandrill_cms_dashboard_summary(
+    runtime: *mut MandrillRuntime,
+    req: *const MandrillCmsDashboardFilterRequest,
+    out_ptr: *mut u8,
+    out_cap: usize,
+    out_len: *mut usize,
+) -> i32 {
+    // SAFETY: pointer validity guaranteed by caller.
+    unsafe {
+        run_ffi_rt(runtime, MandrillSubsystem::Cms, |rt| {
+            if req.is_null() {
+                return Err((
+                    MandrillStatus::InvalidArg,
+                    "null MandrillCmsDashboardFilterRequest",
+                ));
+            }
+            let json = access_routing::cms_dashboard_summary(rt, &*req)?;
+            write_out_str(&json, out_ptr, out_cap, out_len)
+                .map_err(|st| (st, "dashboard_summary output underbudget"))
         })
     }
 }

@@ -12,6 +12,7 @@
   :description "Compile-time-validated typed HTML5/SVG/DSD Suspense/Datastar v1 SSE and @ui-sdk/web components backed strictly by crates/effect_html::HtmlSink."
   :version "0.1.0"
   :depends-on ("coalton"
+               "mandrill-formal-kernels"
                "mandrill-ffi"
                "effect")
   :serial t

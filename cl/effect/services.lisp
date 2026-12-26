@@ -266,3 +266,196 @@
                      (rt:make-result-ok
                       (coalton:call-coalton-function mk (cl:first vals) (cl:second vals) (cl:third vals)))
                      (rt:make-result-err st)))))))))
+
+;; Regional `ConfigStore` (`PreparedMemoryConfigSource`) ----------------------
+
+(def-id ConfigStore :u64 :sealed cl:t :raw config-store-id :str cl:nil :sql cl:nil :html cl:nil :json cl:nil)
+
+(coalton-toplevel
+
+  (declare config-store-create (HasConfig :r => UFix * UFix * UFix -> (Effect :r RuntimeError ConfigStore)))
+  (define (config-store-create entries max-segments key-bytes)
+    "Create a regional `PreparedMemoryConfigSource` + `PreparedJsonParserPool` store."
+    (do
+      (require (> entries 0)      (RtInvalidConfig "config-store-create: entries must be >= 1"))
+      (require (> max-segments 0) (RtInvalidConfig "config-store-create: max-segments must be >= 1"))
+      (require (> key-bytes 0)    (RtInvalidConfig "config-store-create: key-bytes must be >= 1"))
+      (rt-raw <- (asks-rt config-handle))
+      (id <- (from-ffi-rt runtime-error-from-status rt-raw "config-store-create"
+               (fn () (lisp (-> (Result I32 U64)) (rt-raw entries max-segments key-bytes)
+                        (rt:ffi-result (ffi:effect-config-store-create
+                                        rt-raw entries max-segments key-bytes))))))
+      (eff-succeed (%ConfigStore id))))
+
+  (declare config-store-set-json (HasConfig :r => ConfigStore * (List String) * String -> (Effect :r RuntimeError Unit)))
+  (define (config-store-set-json store path json-str)
+    "Parse `json-str` into `PreparedJsonParserPool` and store under `path`."
+    (let ((cid (config-store-id store)))
+      (do
+        (rt-raw <- (asks-rt config-handle))
+        (from-ffi-rt runtime-error-from-status rt-raw "config-store-set-json"
+          (fn () (lisp (-> (Result I32 Unit)) (rt-raw cid path json-str)
+                   (rt:ffi-status (ffi:effect-config-store-set-json rt-raw cid path json-str))))))))
+
+  (declare config-store-remove (HasConfig :r => ConfigStore * (List String) -> (Effect :r RuntimeError Unit)))
+  (define (config-store-remove store path)
+    (let ((cid (config-store-id store)))
+      (do
+        (rt-raw <- (asks-rt config-handle))
+        (from-ffi-rt runtime-error-from-status rt-raw "config-store-remove"
+          (fn () (lisp (-> (Result I32 Unit)) (rt-raw cid path)
+                   (rt:ffi-status (ffi:effect-config-store-remove rt-raw cid path))))))))
+
+  (declare config-store-get (HasConfig :r => ConfigStore * (List String) * (Optional String) -> (Effect :r RuntimeError (Optional String))))
+  (define (config-store-get store path default-json)
+    "Load a JSON string from `store` at `path`, applying optional `default-json` fallback."
+    (let ((cid (config-store-id store))
+          (def-raw (match default-json
+                     ((Some s) (lisp (-> RawVal) (s) s))
+                     ((None)   (lisp (-> RawVal) () cl:nil)))))
+      (do
+        (rt-raw <- (asks-rt config-handle))
+        (from-ffi-rt-opt runtime-error-from-status rt-raw "config-store-get"
+          (fn () (lisp (-> (Result I32 String)) (rt-raw cid path def-raw)
+                   (rt:ffi-result (ffi:effect-config-store-get
+                                   rt-raw cid path :default-json def-raw))))))))
+
+  (declare config-store-destroy (HasConfig :r => ConfigStore -> (Effect :r RuntimeError Unit)))
+  (define (config-store-destroy store)
+    (let ((cid (config-store-id store)))
+      (do
+        (rt-raw <- (asks-rt config-handle))
+        (from-ffi-rt runtime-error-from-status rt-raw "config-store-destroy"
+          (fn () (lisp (-> (Result I32 Unit)) (rt-raw cid)
+                   (rt:ffi-status (ffi:effect-config-store-destroy rt-raw cid))))))))
+
+  (declare with-config-store (HasConfig :r => UFix * UFix * UFix * (ConfigStore -> (Effect :r RuntimeError :a)) -> (Effect :r RuntimeError :a)))
+  (define (with-config-store entries max-segments key-bytes use-fn)
+    "Bracket creating a regional `ConfigStore` and destroying it uninterruptibly on every `Exit`."
+    (eff-bracket
+     (config-store-create entries max-segments key-bytes)
+     (fn (cs _) (eff-ignore (config-store-destroy cs)))
+     use-fn)))
+
+;; Regional Labeled `MetricRecorder` (`PreparedMetricRecorder`) ---------------
+
+(def-enum MetricKind (:prefix metric-kind :code-type :u32
+                      :json cl:nil :sql cl:nil :html cl:nil)
+  (MetricKindCounter    :counter     :code 0)
+  (MetricKindGaugeInt   :gauge-int   :code 1)
+  (MetricKindGaugeFloat :gauge-float :code 2)
+  (MetricKindLatency    :latency     :code 3))
+
+(def-enum MetricDomain (:prefix metric-domain :code-type :u32
+                        :json cl:nil :sql cl:nil :html cl:nil)
+  (MetricDomainGeneral :general :code 0)
+  (MetricDomainQueue   :queue   :code 1)
+  (MetricDomainRetry   :retry   :code 2)
+  (MetricDomainCommit  :commit  :code 3))
+
+(def-id MetricRecorder :u64 :sealed cl:t :raw metric-recorder-id :str cl:nil :sql cl:nil :html cl:nil :json cl:nil)
+
+(coalton-toplevel
+
+  (derive Eq)
+  (define-type MetricSampleValue
+    "Typed sample payload matching `crates/effect::MetricValue`."
+    (MetricSampleCounter U64)
+    (MetricSampleGaugeInt I64)
+    (MetricSampleGaugeFloat F64)
+    (MetricSampleLatencyNs U64))
+
+  (declare runtime-metric-recorder (Void -> MetricRecorder))
+  (define (runtime-metric-recorder)
+    "Address the runtime's built-in `MemoryMetricRecorder` (`recorder_id = 0`)."
+    (%MetricRecorder 0))
+
+  (declare metric-recorder-create (HasMetrics :r => UFix * UFix * UFix -> (Effect :r RuntimeError MetricRecorder)))
+  (define (metric-recorder-create series-cap labels-per-series bytes-per-series)
+    "Create a regional `PreparedMetricRecorder` with explicit series, label, and text bounds."
+    (do
+      (require (> series-cap 0)       (RtInvalidConfig "metric-recorder-create: series-cap must be >= 1"))
+      (require (> bytes-per-series 0) (RtInvalidConfig "metric-recorder-create: bytes-per-series must be >= 1"))
+      (rt-raw <- (asks-rt metrics-handle))
+      (id <- (from-ffi-rt runtime-error-from-status rt-raw "metric-recorder-create"
+               (fn () (lisp (-> (Result I32 U64)) (rt-raw series-cap labels-per-series bytes-per-series)
+                        (rt:ffi-result (ffi:effect-metric-recorder-create
+                                        rt-raw series-cap labels-per-series bytes-per-series))))))
+      (eff-succeed (%MetricRecorder id))))
+
+  (declare metric-record-labeled
+           (HasMetrics :r => MetricRecorder * String * MetricDomain *
+            (List (Tuple String String)) * MetricSampleValue -> (Effect :r RuntimeError Unit)))
+  (define (metric-record-labeled recorder name domain labels sample)
+    "Record a labeled metric sample on `recorder` (runtime `0` or regional `PreparedMetricRecorder`)."
+    (let ((rid (metric-recorder-id recorder))
+          (dom-code (metric-domain-code domain))
+          (lbl-alist (pairs->cl-alist labels)))
+      (do
+        (rt-raw <- (asks-rt metrics-handle))
+        (match sample
+          ((MetricSampleCounter delta)
+           (let ((kcode (metric-kind-code MetricKindCounter)))
+             (from-ffi-rt runtime-error-from-status rt-raw "metric-record-labeled"
+               (fn () (lisp (-> (Result I32 Unit)) (rt-raw rid name kcode dom-code lbl-alist delta)
+                        (rt:ffi-status (ffi:effect-metric-record-labeled
+                                        rt-raw rid name kcode dom-code
+                                        :labels lbl-alist :i128-lo delta)))))))
+          ((MetricSampleGaugeInt val)
+           (let ((kcode (metric-kind-code MetricKindGaugeInt))
+                 (lo (lisp (-> U64) (val) (cl:logand val #xffffffffffffffff)))
+                 (hi (if (< val 0) (the I64 -1) (the I64 0))))
+             (from-ffi-rt runtime-error-from-status rt-raw "metric-record-labeled"
+               (fn () (lisp (-> (Result I32 Unit)) (rt-raw rid name kcode dom-code lbl-alist lo hi)
+                        (rt:ffi-status (ffi:effect-metric-record-labeled
+                                        rt-raw rid name kcode dom-code
+                                        :labels lbl-alist :i128-lo lo :i128-hi hi)))))))
+          ((MetricSampleGaugeFloat val)
+           (let ((kcode (metric-kind-code MetricKindGaugeFloat)))
+             (from-ffi-rt runtime-error-from-status rt-raw "metric-record-labeled"
+               (fn () (lisp (-> (Result I32 Unit)) (rt-raw rid name kcode dom-code lbl-alist val)
+                        (rt:ffi-status (ffi:effect-metric-record-labeled
+                                        rt-raw rid name kcode dom-code
+                                        :labels lbl-alist :f64-val val)))))))
+          ((MetricSampleLatencyNs ns)
+           (let ((kcode (metric-kind-code MetricKindLatency)))
+             (from-ffi-rt runtime-error-from-status rt-raw "metric-record-labeled"
+               (fn () (lisp (-> (Result I32 Unit)) (rt-raw rid name kcode dom-code lbl-alist ns)
+                        (rt:ffi-status (ffi:effect-metric-record-labeled
+                                        rt-raw rid name kcode dom-code
+                                        :labels lbl-alist :latency-ns ns)))))))))))
+
+  (declare metric-series-count (HasMetrics :r => MetricRecorder -> (Effect :r RuntimeError UFix)))
+  (define (metric-series-count recorder)
+    (let ((rid (metric-recorder-id recorder)))
+      (do
+        (rt-raw <- (asks-rt metrics-handle))
+        (from-ffi-rt runtime-error-from-status rt-raw "metric-series-count"
+          (fn () (lisp (-> (Result I32 UFix)) (rt-raw rid)
+                   (rt:ffi-result (ffi:effect-metric-series-count rt-raw rid))))))))
+
+  (declare metric-snapshot-json (HasMetrics :r => MetricRecorder -> (Effect :r RuntimeError String)))
+  (define (metric-snapshot-json recorder)
+    (let ((rid (metric-recorder-id recorder)))
+      (do
+        (rt-raw <- (asks-rt metrics-handle))
+        (from-ffi-rt runtime-error-from-status rt-raw "metric-snapshot-json"
+          (fn () (lisp (-> (Result I32 String)) (rt-raw rid)
+                   (rt:ffi-result (ffi:effect-metric-snapshot-json rt-raw rid))))))))
+
+  (declare metric-recorder-destroy (HasMetrics :r => MetricRecorder -> (Effect :r RuntimeError Unit)))
+  (define (metric-recorder-destroy recorder)
+    (let ((rid (metric-recorder-id recorder)))
+      (do
+        (rt-raw <- (asks-rt metrics-handle))
+        (from-ffi-rt runtime-error-from-status rt-raw "metric-recorder-destroy"
+          (fn () (lisp (-> (Result I32 Unit)) (rt-raw rid)
+                   (rt:ffi-status (ffi:effect-metric-recorder-destroy rt-raw rid))))))))
+
+  (declare with-metric-recorder (HasMetrics :r => UFix * UFix * UFix * (MetricRecorder -> (Effect :r RuntimeError :a)) -> (Effect :r RuntimeError :a)))
+  (define (with-metric-recorder series-cap labels-per-series bytes-per-series use-fn)
+    "Bracket creating a regional `MetricRecorder` and destroying it uninterruptibly on every `Exit`."
+    (eff-bracket
+     (metric-recorder-create series-cap labels-per-series bytes-per-series)
+     (fn (mr _) (eff-ignore (metric-recorder-destroy mr)))
+     use-fn)))

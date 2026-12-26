@@ -377,27 +377,36 @@
           (%emit-inline-suspense-slots sink (.suspense-slots doc))
           ((.suspense-suffix doc) sink)))))
 
+  (declare %build-http-suspense-slot-effects
+           (eff:HasHtml :r => U64 * (List (Tuple String (HtmlSink -> (eff:Effect :r HtmlError Unit))))
+            -> (List (eff:Effect :r HtmlError Unit))))
+  (define (%build-http-suspense-slot-effects request-id slots)
+    (match slots
+      ((Nil) Nil)
+      ((Cons (Tuple slot-name render-fn) rest)
+       (Cons
+        (with-html-sink
+          (fn (slot-sink)
+            (do
+              (render-fn slot-sink)
+              (html-sink-text slot-sink "")
+              (eff:eff-void (html-http-suspense-resolve-slot request-id slot-name slot-sink)))))
+        (%build-http-suspense-slot-effects request-id rest)))))
+
   (declare %resolve-http-suspense-slots
            (eff:HasHtml :r => U64 * (List (Tuple String (HtmlSink -> (eff:Effect :r HtmlError Unit))))
             -> (eff:Effect :r HtmlError Unit)))
   (define (%resolve-http-suspense-slots request-id slots)
     (match slots
       ((Nil) (eff:eff-unit))
-      ((Cons (Tuple slot-name render-fn) rest)
-       (do
-         (with-html-sink
-           (fn (slot-sink)
-             (do
-               (render-fn slot-sink)
-               (html-sink-text slot-sink "")
-               (eff:eff-void (html-http-suspense-resolve-slot request-id slot-name slot-sink)))))
-         (%resolve-http-suspense-slots request-id rest)))))
+      (_     (eff:eff-void (eff:all-concurrent (%build-http-suspense-slot-effects request-id slots))))))
 
   (declare stream-http-suspense
            (eff:HasHtml :r => U64 * (SuspenseDocument :r) -> (eff:Effect :r HtmlError Unit)))
   (define (stream-http-suspense request-id doc)
     "Stream a balanced `SuspenseDocument` as chunked out-of-order HTTP HTML5 DSD Suspense on `request-id`
-     with guaranteed abort cleanup on error, defect, or interruption."
+     resolving all slots concurrently via `eff:all-concurrent`, with guaranteed abort cleanup on error,
+     defect, or interruption."
     (let ((slots (.suspense-slots doc)))
       (let ((slot-cnt (lisp (-> U32) (slots) (cl:length slots))))
         (with-html-sink
@@ -441,3 +450,556 @@
       (eff:from-ffi-rt html-error-from-status rt "datastar-patch-signals"
         (fn () (lisp (-> (Result I32 String)) (rt encoded-json)
                  (rt:ffi-result (ffi:html-datastar-patch-signals rt encoded-json))))))))
+
+;; Phase R15 Full `crates/effect_html` Types & ACL2 Domain 22 Wired Ops --------
+
+(coalton-toplevel
+
+  (define-type ShadowRootMode
+    ShadowRootOpen
+    ShadowRootClosed)
+
+  (declare shadow-root-mode->u32 (ShadowRootMode -> U32))
+  (define (shadow-root-mode->u32 m)
+    (match m
+      ((ShadowRootOpen)   (lisp (-> U32) () ffi:+mandrill-shadow-root-open+))
+      ((ShadowRootClosed) (lisp (-> U32) () ffi:+mandrill-shadow-root-closed+))))
+
+  (define-type SlotFaultKind
+    SlotFaultOk
+    SlotFaultExpectedError
+    SlotFaultTimeout
+    SlotFaultDie
+    SlotFaultMemoryError
+    SlotFaultInterrupted)
+
+  (declare slot-fault-kind->u32 (SlotFaultKind -> U32))
+  (define (slot-fault-kind->u32 k)
+    (match k
+      ((SlotFaultOk)            (lisp (-> U32) () ffi:+mandrill-html-slot-fault-ok+))
+      ((SlotFaultExpectedError) (lisp (-> U32) () ffi:+mandrill-html-slot-fault-expected-error+))
+      ((SlotFaultTimeout)       (lisp (-> U32) () ffi:+mandrill-html-slot-fault-timeout+))
+      ((SlotFaultDie)           (lisp (-> U32) () ffi:+mandrill-html-slot-fault-die+))
+      ((SlotFaultMemoryError)   (lisp (-> U32) () ffi:+mandrill-html-slot-fault-memory-error+))
+      ((SlotFaultInterrupted)   (lisp (-> U32) () ffi:+mandrill-html-slot-fault-interrupted+))))
+
+  (declare slot-fault-isolates? (SlotFaultKind -> Boolean))
+  (define (slot-fault-isolates? k)
+    "True iff `k` isolates to its slot fallback per ACL2 `fk:hsusp-fault-isolates-p`."
+    (let ((code (slot-fault-kind->u32 k)))
+      (lisp (-> Boolean) (code)
+        (cl:not (cl:null (fk:hsusp-fault-isolates-p code))))))
+
+  (declare %str-byte-codes-comment-safe? (String -> Boolean))
+  (define (%str-byte-codes-comment-safe? s)
+    (lisp (-> Boolean) (s)
+      (cl:not (cl:null (fk:html-sec-comment-safe-p
+                        (cl:loop :for ch :across s :collect (cl:char-code ch)))))))
+
+  (declare %str-byte-codes-raw-text-safe? (String -> Boolean))
+  (define (%str-byte-codes-raw-text-safe? s)
+    (lisp (-> Boolean) (s)
+      (cl:not (cl:null (fk:html-sec-raw-text-safe-p
+                        (cl:loop :for ch :across s :collect (cl:char-code ch)))))))
+
+  (declare %str-byte-codes-sse-line-safe? (String -> Boolean))
+  (define (%str-byte-codes-sse-line-safe? s)
+    (lisp (-> Boolean) (s)
+      (cl:not (cl:null (fk:html-sec-sse-line-safe-p
+                        (cl:loop :for ch :across s :collect (cl:char-code ch)))))))
+
+  (declare %ds-mode-valid? (U32 -> Boolean))
+  (define (%ds-mode-valid? code)
+    (lisp (-> Boolean) (code)
+      (cl:not (cl:null (fk:ds-patch-mode-valid-p code)))))
+
+  (declare %shadow-mode-valid? (U32 -> Boolean))
+  (define (%shadow-mode-valid? code)
+    (lisp (-> Boolean) (code)
+      (cl:not (cl:null (fk:html-sec-shadow-mode-valid-p code)))))
+
+  (declare html-runtime-chunk-slot-demand (U32 * U32 * U32 -> U64))
+  (define (html-runtime-chunk-slot-demand max-streams max-suspense max-boundaries)
+    "Compute exact `HtmlRuntimeDemand` chunk-slot count via ACL2 `fk:hsusp-chunk-slot-demand`."
+    (lisp (-> U64) (max-streams max-suspense max-boundaries)
+      (fk:hsusp-chunk-slot-demand max-streams max-suspense max-boundaries))))
+
+(eff:def-record HtmlRuntimeConfig (:prefix html-runtime-config)
+  (:max-concurrent-streams      :u32)
+  (:max-concurrent-suspense     :u32)
+  (:max-boundaries-per-suspense :u32)
+  (:max-prefix-bytes            :u32)
+  (:max-suffix-bytes            :u32)
+  (:max-chunk-bytes             :u32)
+  (:max-sse-frame-bytes         :u32)
+  (:panic-message-bytes         :u32))
+
+(eff:def-record HtmlRuntimeStats (:prefix html-runtime-stats)
+  (:configured                    :u32)
+  (:required-alignment            :u32)
+  (:total-partition-bytes         :u64)
+  (:suspense-run-frames           :u64)
+  (:chunk-pool-capacity           :u64)
+  (:chunk-pool-active             :u64)
+  (:chunk-pool-high-water         :u64)
+  (:suspense-lanes-capacity       :u64)
+  (:suspense-lanes-active         :u64)
+  (:active-progressive-streams    :u64)
+  (:active-suspense-sessions      :u64)
+  (:active-http-suspense-sessions :u64))
+
+(eff:def-record HtmlSuspenseConfig (:prefix html-suspense-config)
+  (:shadow-mode     ShadowRootMode)
+  (:delegates-focus :bool :accessor html-suspense-config-delegates-focus?)
+  (:clonable        :bool :accessor html-suspense-config-clonable?)
+  (:serializable    :bool :accessor html-suspense-config-serializable?)
+  (:timeout-ms      :u64)
+  (:max-boundaries  :u32))
+
+(eff:def-record HtmlSuspenseSlotV2 (:prefix html-suspense-slot-v2)
+  (:fault-kind     SlotFaultKind)
+  (:delay-ms       :u64)
+  (:timeout-ms     :u64)
+  (:name           :string)
+  (:ok-markup      :string)
+  (:err-markup     :string)
+  (:timeout-markup :string))
+
+(eff:def-record DatastarPatchOptions (:prefix datastar-patch-options)
+  (:mode                DatastarMode)
+  (:use-view-transition :bool :accessor datastar-patch-options-use-view-transition?)
+  (:only-if-missing     :bool :accessor datastar-patch-options-only-if-missing?)
+  (:selector            :string)
+  (:event-id            :string)
+  (:if-missing-policy   :string))
+
+(eff:def-record ProgressiveHandle ()
+  (:progressive-rt        eff:RuntimeHandle :accessor %progressive-rt)
+  (:progressive-stream-id :u64              :accessor progressive-stream-id))
+
+(coalton-toplevel
+
+  (declare default-html-suspense-config (U32 -> HtmlSuspenseConfig))
+  (define (default-html-suspense-config max-boundaries)
+    (HtmlSuspenseConfig ShadowRootOpen False False False 0 max-boundaries))
+
+  ;; 1. Regional `HtmlRuntime` configure & stats
+  (declare html-runtime-configure ((eff:HasHtml :r) => HtmlRuntimeConfig -> (eff:Effect :r HtmlError Unit)))
+  (define (html-runtime-configure cfg)
+    (let ((mcs (html-runtime-config-max-concurrent-streams cfg))
+          (msu (html-runtime-config-max-concurrent-suspense cfg))
+          (mb  (html-runtime-config-max-boundaries-per-suspense cfg))
+          (mpr (html-runtime-config-max-prefix-bytes cfg))
+          (msx (html-runtime-config-max-suffix-bytes cfg))
+          (mch (html-runtime-config-max-chunk-bytes cfg))
+          (mse (html-runtime-config-max-sse-frame-bytes cfg))
+          (mpm (html-runtime-config-panic-message-bytes cfg)))
+      (do
+        (rt-raw <- (eff:asks-rt eff:html-handle))
+        (eff:from-ffi-rt html-error-from-status rt-raw "html-runtime-configure"
+          (fn () (lisp (-> (Result I32 Unit)) (rt-raw mcs msu mb mpr msx mch mse mpm)
+                   (rt:ffi-status
+                    (ffi:html-runtime-configure
+                     rt-raw
+                     (ffi:make-html-runtime-config
+                      :max-concurrent-streams mcs
+                      :max-concurrent-suspense msu
+                      :max-boundaries-per-suspense mb
+                      :max-prefix-bytes mpr
+                      :max-suffix-bytes msx
+                      :max-chunk-bytes mch
+                      :max-sse-frame-bytes mse
+                      :panic-message-bytes mpm)))))))))
+
+  (declare html-runtime-stats ((eff:HasHtml :r) => Void -> (eff:Effect :r HtmlError HtmlRuntimeStats)))
+  (define (html-runtime-stats)
+    (let ((mk (the (U32 * U32 * U64 * U64 * U64 * U64 * U64 * U64 * U64 * U64 * U64 * U64 -> HtmlRuntimeStats)
+                   HtmlRuntimeStats)))
+      (do
+        (rt-raw <- (eff:asks-rt eff:html-handle))
+        (eff:from-ffi-rt html-error-from-status rt-raw "html-runtime-stats"
+        (fn () (lisp (-> (Result I32 HtmlRuntimeStats)) (rt-raw mk)
+                 (cl:multiple-value-bind (st s) (ffi:html-runtime-stats rt-raw)
+                   (cl:if (cl:zerop st)
+                          (rt:make-result-ok
+                           (coalton:call-coalton-function
+                            mk
+                            (ffi:html-runtime-stats-configured s)
+                            (ffi:html-runtime-stats-required-alignment s)
+                            (ffi:html-runtime-stats-total-partition-bytes s)
+                            (ffi:html-runtime-stats-suspense-run-frames s)
+                            (ffi:html-runtime-stats-chunk-pool-capacity s)
+                            (ffi:html-runtime-stats-chunk-pool-active s)
+                            (ffi:html-runtime-stats-chunk-pool-high-water s)
+                            (ffi:html-runtime-stats-suspense-lanes-capacity s)
+                            (ffi:html-runtime-stats-suspense-lanes-active s)
+                            (ffi:html-runtime-stats-active-progressive-streams s)
+                            (ffi:html-runtime-stats-active-suspense-sessions s)
+                            (ffi:html-runtime-stats-active-http-suspense-sessions s)))
+                          (rt:make-result-err st)))))))))
+
+  ;; 2. Checked comments, raw-text, LD-JSON, ShadowRoot, outlet, localized, CSP meta
+  (declare html-write-comment (HtmlSink * String -> (eff:Effect :r HtmlError Unit)))
+  (define (html-write-comment sink body)
+    (let ((rt-raw (eff:runtime-handle-raw (.sink-rt sink)))
+          (sid    (.sink-id sink)))
+      (do
+        (eff:require (%str-byte-codes-comment-safe? body)
+                     (HtmlProtocolError "html-write-comment: comment breakout '--' rejected by ACL2 html-sec-comment-safe-p"))
+        (eff:from-ffi-rt html-error-from-status rt-raw "html-write-comment"
+          (fn () (lisp (-> (Result I32 Unit)) (rt-raw sid body)
+                   (rt:ffi-status (ffi:html-sink-write-comment rt-raw sid body))))))))
+
+  (declare html-write-raw-text (HtmlSink * String * String -> (eff:Effect :r HtmlError Unit)))
+  (define (html-write-raw-text sink tag body)
+    (let ((rt-raw (eff:runtime-handle-raw (.sink-rt sink)))
+          (sid    (.sink-id sink)))
+      (do
+        (eff:require (%str-byte-codes-raw-text-safe? body)
+                     (HtmlProtocolError "html-write-raw-text: raw-text breakout '</' rejected by ACL2 html-sec-raw-text-safe-p"))
+        (eff:from-ffi-rt html-error-from-status rt-raw "html-write-raw-text"
+          (fn () (lisp (-> (Result I32 Unit)) (rt-raw sid tag body)
+                   (rt:ffi-status (ffi:html-sink-write-raw-text rt-raw sid tag body))))))))
+
+  (declare html-write-ld-json (HtmlSink * String -> (eff:Effect :r HtmlError Unit)))
+  (define (html-write-ld-json sink json-str)
+    (let ((rt-raw (eff:runtime-handle-raw (.sink-rt sink)))
+          (sid    (.sink-id sink)))
+      (eff:from-ffi-rt html-error-from-status rt-raw "html-write-ld-json"
+        (fn () (lisp (-> (Result I32 Unit)) (rt-raw sid json-str)
+                 (rt:ffi-status (ffi:html-sink-write-ld-json rt-raw sid json-str)))))))
+
+  (declare html-write-shadow-root (HtmlSink * HtmlSuspenseConfig * HtmlSink -> (eff:Effect :r HtmlError Unit)))
+  (define (html-write-shadow-root sink cfg inner-sink)
+    (let ((rt-raw (eff:runtime-handle-raw (.sink-rt sink)))
+          (sid    (.sink-id sink))
+          (isid   (.sink-id inner-sink))
+          (sm     (shadow-root-mode->u32 (html-suspense-config-shadow-mode cfg)))
+          (df     (html-suspense-config-delegates-focus? cfg))
+          (cl     (html-suspense-config-clonable? cfg))
+          (sr     (html-suspense-config-serializable? cfg))
+          (tmo    (html-suspense-config-timeout-ms cfg))
+          (mb     (html-suspense-config-max-boundaries cfg)))
+      (do
+        (eff:require (%shadow-mode-valid? sm)
+                     (HtmlInvalidArg "html-write-shadow-root: invalid shadow root mode"))
+        (eff:from-ffi-rt html-error-from-status rt-raw "html-write-shadow-root"
+          (fn () (lisp (-> (Result I32 Unit)) (rt-raw sid isid sm df cl sr tmo mb)
+                   (rt:ffi-status
+                    (ffi:html-sink-write-shadow-root
+                     rt-raw sid
+                     (ffi:make-html-suspense-config
+                      :shadow-mode sm :delegates-focus df :clonable cl
+                      :serializable sr :timeout-ms tmo :max-boundaries mb)
+                     isid))))))))
+
+  (declare html-stream-outlet (HtmlSink -> (eff:Effect :r HtmlError Unit)))
+  (define (html-stream-outlet sink)
+    (let ((rt-raw (eff:runtime-handle-raw (.sink-rt sink)))
+          (sid    (.sink-id sink)))
+      (eff:from-ffi-rt html-error-from-status rt-raw "html-stream-outlet"
+        (fn () (lisp (-> (Result I32 Unit)) (rt-raw sid)
+                 (rt:ffi-status (ffi:html-sink-stream-outlet rt-raw sid)))))))
+
+  (declare html-write-localized (HtmlSink * U64 * String * String * (List (Tuple String String)) -> (eff:Effect :r HtmlError Unit)))
+  (define (html-write-localized sink gen-id locale key args)
+    (let ((rt-raw (eff:runtime-handle-raw (.sink-rt sink)))
+          (sid    (.sink-id sink))
+          (alist  (eff:pairs->cl-alist args)))
+      (eff:from-ffi-rt html-error-from-status rt-raw "html-write-localized"
+        (fn () (lisp (-> (Result I32 Unit)) (rt-raw sid gen-id locale key alist)
+                 (rt:ffi-status (ffi:html-sink-write-localized rt-raw sid gen-id locale key alist)))))))
+
+  (declare html-write-ui-sdk-csp-meta (HtmlSink * String -> (eff:Effect :r HtmlError Unit)))
+  (define (html-write-ui-sdk-csp-meta sink nonce)
+    (let ((rt-raw (eff:runtime-handle-raw (.sink-rt sink)))
+          (sid    (.sink-id sink)))
+      (eff:from-ffi-rt html-error-from-status rt-raw "html-write-ui-sdk-csp-meta"
+        (fn () (lisp (-> (Result I32 Unit)) (rt-raw sid nonce)
+                 (rt:ffi-status (ffi:html-sink-write-ui-sdk-csp-meta rt-raw sid nonce)))))))
+
+  ;; 3. Pure predicate & `@ui-sdk/web` metadata queries
+  (declare html-check-safe-url (String -> (Result HtmlError Boolean)))
+  (define (html-check-safe-url url)
+    (let ((mk-err (the (I32 * String -> HtmlError) html-error-from-status)))
+      (lisp (-> (Result HtmlError Boolean)) (url mk-err)
+        (cl:multiple-value-bind (st safe-p) (ffi:html-check-safe-url url)
+          (cl:if (cl:zerop st)
+                 (rt:make-result-ok (cl:if safe-p coalton:True coalton:False))
+                 (rt:make-result-err (coalton:call-coalton-function mk-err st "html-check-safe-url")))))))
+
+  (declare html-is-url-attr (String -> (Result HtmlError Boolean)))
+  (define (html-is-url-attr name)
+    (let ((mk-err (the (I32 * String -> HtmlError) html-error-from-status)))
+      (lisp (-> (Result HtmlError Boolean)) (name mk-err)
+        (cl:multiple-value-bind (st is-url-p) (ffi:html-is-url-attr name)
+          (cl:if (cl:zerop st)
+                 (rt:make-result-ok (cl:if is-url-p coalton:True coalton:False))
+                 (rt:make-result-err (coalton:call-coalton-function mk-err st "html-is-url-attr")))))))
+
+  (declare html-ui-sdk-component-count (Void -> (Result HtmlError U32)))
+  (define (html-ui-sdk-component-count)
+    (let ((mk-err (the (I32 * String -> HtmlError) html-error-from-status)))
+      (lisp (-> (Result HtmlError U32)) (mk-err)
+        (cl:multiple-value-bind (st cnt) (ffi:html-ui-sdk-component-count)
+          (cl:if (cl:zerop st)
+                 (rt:make-result-ok cnt)
+                 (rt:make-result-err (coalton:call-coalton-function mk-err st "html-ui-sdk-component-count")))))))
+
+  (declare html-ui-sdk-component-name (U32 -> (Result HtmlError String)))
+  (define (html-ui-sdk-component-name index)
+    (let ((mk-err (the (I32 * String -> HtmlError) html-error-from-status)))
+      (lisp (-> (Result HtmlError String)) (index mk-err)
+        (cl:multiple-value-bind (st name) (ffi:html-ui-sdk-component-name index)
+          (cl:if (cl:zerop st)
+                 (rt:make-result-ok (cl:or name ""))
+                 (rt:make-result-err (coalton:call-coalton-function mk-err st "html-ui-sdk-component-name")))))))
+
+  ;; 4. Suspense V2 & HTTP Suspense V2
+  (declare html-suspense-begin-v2 (eff:HasHtml :r => HtmlSuspenseConfig -> (eff:Effect :r HtmlError SuspenseHandle)))
+  (define (html-suspense-begin-v2 cfg)
+    (let ((sm  (shadow-root-mode->u32 (html-suspense-config-shadow-mode cfg)))
+          (df  (html-suspense-config-delegates-focus? cfg))
+          (cl  (html-suspense-config-clonable? cfg))
+          (sr  (html-suspense-config-serializable? cfg))
+          (tmo (html-suspense-config-timeout-ms cfg))
+          (mb  (html-suspense-config-max-boundaries cfg)))
+      (do
+        (eff:require (%shadow-mode-valid? sm)
+                     (HtmlInvalidArg "html-suspense-begin-v2: invalid shadow root mode"))
+        (rt-h <- (eff:eff-asks eff:html-handle))
+        (let rt-raw = (eff:runtime-handle-raw rt-h))
+        (stream-id <- (eff:from-ffi-rt html-error-from-status rt-raw "html-suspense-begin-v2"
+                        (fn () (lisp (-> (Result I32 U64)) (rt-raw sm df cl sr tmo mb)
+                                 (rt:ffi-result
+                                  (ffi:html-suspense-begin-v2
+                                   rt-raw
+                                   (ffi:make-html-suspense-config
+                                    :shadow-mode sm :delegates-focus df :clonable cl
+                                    :serializable sr :timeout-ms tmo :max-boundaries mb)))))))
+        (eff:eff-succeed (SuspenseHandle rt-h stream-id mb)))))
+
+  (declare html-suspense-submit-slot-v2 (SuspenseHandle * U32 * HtmlSuspenseSlotV2 -> (eff:Effect :r HtmlError U32)))
+  (define (html-suspense-submit-slot-v2 handle slot-index slot)
+    (let ((rt-raw (eff:runtime-handle-raw (.suspense-rt handle)))
+          (sid    (.suspense-stream-id handle))
+          (fk     (slot-fault-kind->u32 (html-suspense-slot-v2-fault-kind slot)))
+          (delay  (html-suspense-slot-v2-delay-ms slot))
+          (tmo    (html-suspense-slot-v2-timeout-ms slot))
+          (sname  (html-suspense-slot-v2-name slot))
+          (ok-m   (html-suspense-slot-v2-ok-markup slot))
+          (err-m  (html-suspense-slot-v2-err-markup slot))
+          (tmo-m  (html-suspense-slot-v2-timeout-markup slot)))
+      (do
+        (eff:require-non-empty sname (HtmlInvalidArg "html-suspense-submit-slot-v2: slot name must not be empty"))
+        (ev <- (eff:await-runtime-op
+                (fn (_ op-id)
+                  (lisp (-> I32) (rt-raw sid op-id slot-index fk delay tmo sname ok-m err-m tmo-m)
+                    (ffi:html-suspense-submit-slot-v2
+                     rt-raw sid op-id
+                     (ffi:make-html-suspense-slot-v2
+                      :slot-index slot-index :fault-kind fk :delay-ms delay :timeout-ms tmo
+                      :slot-name sname :ok-markup ok-m :err-markup err-m :timeout-markup tmo-m))))))
+        (let st = (eff:async-event-status ev))
+        (eff:require (== st 0)
+                     (html-error-from-status st (eff:runtime-last-error-detail rt-raw st "html-suspense-submit-slot-v2")))
+        (eff:eff-succeed slot-index))))
+
+  (declare html-suspense-abort (SuspenseHandle -> (eff:Effect :r HtmlError Unit)))
+  (define (html-suspense-abort handle)
+    (let ((rt-raw (eff:runtime-handle-raw (.suspense-rt handle)))
+          (sid    (.suspense-stream-id handle)))
+      (eff:from-ffi-rt html-error-from-status rt-raw "html-suspense-abort"
+        (fn () (lisp (-> (Result I32 Unit)) (rt-raw sid)
+                 (rt:ffi-status (ffi:html-suspense-abort rt-raw sid)))))))
+
+  (declare %build-suspense-v2-slot-effects
+           (SuspenseHandle * U32 * (List HtmlSuspenseSlotV2) -> (List (eff:Effect :r HtmlError U32))))
+  (define (%build-suspense-v2-slot-effects handle idx slots)
+    (match slots
+      ((Nil) Nil)
+      ((Cons slot rest)
+       (Cons (html-suspense-submit-slot-v2 handle idx slot)
+             (%build-suspense-v2-slot-effects handle (+ idx 1) rest)))))
+
+  (declare html-suspense-v2 (eff:HasHtml :r => HtmlSuspenseConfig * (List HtmlSuspenseSlotV2) -> (eff:Effect :r HtmlError String)))
+  (define (html-suspense-v2 cfg slots)
+    "Execute configurable V2 DSD Suspense slots concurrently with fault isolation and guaranteed abort cleanup."
+    (eff:eff-bracket
+     (html-suspense-begin-v2 cfg)
+     (fn (handle _) (eff:eff-ignore (html-suspense-abort handle)))
+     (fn (handle)
+       (do
+         (match slots
+           ((Nil) (eff:eff-unit))
+           (_     (eff:eff-void (eff:all-concurrent (%build-suspense-v2-slot-effects handle 0 slots)))))
+         (html-suspense-finish handle)))))
+
+  (declare html-http-suspense-begin-v2
+           (eff:HasHtml :r => U64 * HtmlSink * HtmlSink * U32 * HtmlSuspenseConfig -> (eff:Effect :r HtmlError Unit)))
+  (define (html-http-suspense-begin-v2 request-id prefix-sink suffix-sink boundary-count cfg)
+    (let ((sm  (shadow-root-mode->u32 (html-suspense-config-shadow-mode cfg)))
+          (df  (html-suspense-config-delegates-focus? cfg))
+          (cl  (html-suspense-config-clonable? cfg))
+          (sr  (html-suspense-config-serializable? cfg))
+          (tmo (html-suspense-config-timeout-ms cfg))
+          (mb  (html-suspense-config-max-boundaries cfg))
+          (pid (.sink-id prefix-sink))
+          (sid (.sink-id suffix-sink)))
+      (do
+        (eff:require (%shadow-mode-valid? sm)
+                     (HtmlInvalidArg "html-http-suspense-begin-v2: invalid shadow root mode"))
+        (rt-raw <- (eff:asks-rt eff:html-handle))
+        (eff:from-ffi-rt html-error-from-status rt-raw "html-http-suspense-begin-v2"
+          (fn () (lisp (-> (Result I32 Unit)) (rt-raw request-id pid sid boundary-count sm df cl sr tmo mb)
+                   (rt:ffi-status
+                    (ffi:html-http-suspense-begin-v2
+                     rt-raw request-id pid sid boundary-count
+                     (ffi:make-html-suspense-config
+                      :shadow-mode sm :delegates-focus df :clonable cl
+                      :serializable sr :timeout-ms tmo :max-boundaries mb)))))))))
+
+  (declare html-http-suspense-resolve-slot-v2
+           (eff:HasHtml :r => U64 * String * HtmlSink * SlotFaultKind -> (eff:Effect :r HtmlError Boolean)))
+  (define (html-http-suspense-resolve-slot-v2 request-id slot-name chunk-sink fault-kind)
+    (let ((cid (.sink-id chunk-sink))
+          (fk  (slot-fault-kind->u32 fault-kind)))
+      (do
+        (eff:require-non-empty slot-name
+                               (HtmlInvalidArg "html-http-suspense-resolve-slot-v2: slot-name must not be empty"))
+        (rt-raw <- (eff:asks-rt eff:html-handle))
+        (eff:from-ffi-rt html-error-from-status rt-raw "html-http-suspense-resolve-slot-v2"
+          (fn () (lisp (-> (Result I32 Boolean)) (rt-raw request-id slot-name cid fk)
+                   (rt:ffi-result
+                    (ffi:html-http-suspense-resolve-slot-v2 rt-raw request-id slot-name cid fk))))))))
+
+  ;; 5. Single-tree `ProgressivePage` streaming
+  (declare html-progressive-begin (eff:HasHtml :r => U64 * HtmlSink -> (eff:Effect :r HtmlError ProgressiveHandle)))
+  (define (html-progressive-begin request-id shell-sink)
+    (let ((ssid (.sink-id shell-sink)))
+      (do
+        (rt-h <- (eff:eff-asks eff:html-handle))
+        (let rt-raw = (eff:runtime-handle-raw rt-h))
+        (sid <- (eff:from-ffi-rt html-error-from-status rt-raw "html-progressive-begin"
+                  (fn () (lisp (-> (Result I32 U64)) (rt-raw request-id ssid)
+                           (rt:ffi-result (ffi:html-progressive-begin rt-raw request-id ssid))))))
+        (eff:eff-succeed (ProgressiveHandle rt-h sid)))))
+
+  (declare html-progressive-emit-outlet (ProgressiveHandle * HtmlSink -> (eff:Effect :r HtmlError Unit)))
+  (define (html-progressive-emit-outlet handle chunk-sink)
+    (let ((rt-raw (eff:runtime-handle-raw (.progressive-rt handle)))
+          (sid    (.progressive-stream-id handle))
+          (cid    (.sink-id chunk-sink)))
+      (eff:from-ffi-rt html-error-from-status rt-raw "html-progressive-emit-outlet"
+        (fn () (lisp (-> (Result I32 Unit)) (rt-raw sid cid)
+                 (rt:ffi-status (ffi:html-progressive-emit-outlet rt-raw sid cid)))))))
+
+  (declare html-progressive-finish (ProgressiveHandle -> (eff:Effect :r HtmlError Unit)))
+  (define (html-progressive-finish handle)
+    (let ((rt-raw (eff:runtime-handle-raw (.progressive-rt handle)))
+          (sid    (.progressive-stream-id handle)))
+      (eff:from-ffi-rt html-error-from-status rt-raw "html-progressive-finish"
+        (fn () (lisp (-> (Result I32 Unit)) (rt-raw sid)
+                 (rt:ffi-status (ffi:html-progressive-finish rt-raw sid)))))))
+
+  (declare html-progressive-abort (ProgressiveHandle -> (eff:Effect :r HtmlError Unit)))
+  (define (html-progressive-abort handle)
+    (let ((rt-raw (eff:runtime-handle-raw (.progressive-rt handle)))
+          (sid    (.progressive-stream-id handle)))
+      (eff:from-ffi-rt html-error-from-status rt-raw "html-progressive-abort"
+        (fn () (lisp (-> (Result I32 Unit)) (rt-raw sid)
+                 (rt:ffi-status (ffi:html-progressive-abort rt-raw sid)))))))
+
+  (declare %emit-progressive-chunks
+           (eff:HasHtml :r => ProgressiveHandle * (List (HtmlSink -> (eff:Effect :r HtmlError Unit)))
+            -> (eff:Effect :r HtmlError Unit)))
+  (define (%emit-progressive-chunks handle chunks)
+    (match chunks
+      ((Nil) (eff:eff-unit))
+      ((Cons render-fn rest)
+       (do
+         (with-html-sink
+           (fn (cs)
+             (do
+               (render-fn cs)
+               (html-progressive-emit-outlet handle cs))))
+         (%emit-progressive-chunks handle rest)))))
+
+  (declare html-progressive-page
+           (eff:HasHtml :r => U64 * (HtmlSink -> (eff:Effect :r HtmlError Unit))
+            * (List (HtmlSink -> (eff:Effect :r HtmlError Unit)))
+            -> (eff:Effect :r HtmlError Unit)))
+  (define (html-progressive-page request-id shell-fn outlet-chunks)
+    "Stream a single-tree `ProgressivePage` split at `html-stream-outlet`, aborting cleanly on failure."
+    (with-html-sink
+      (fn (shell-sink)
+        (do
+          (shell-fn shell-sink)
+          (eff:eff-bracket
+           (html-progressive-begin request-id shell-sink)
+           (fn (h _) (eff:eff-ignore (html-progressive-abort h)))
+           (fn (h)
+             (do
+               (%emit-progressive-chunks h outlet-chunks)
+               (html-progressive-finish h))))))))
+
+  ;; 6. Datastar v1 V2 (`patch_elements_v2`, `patch_signals_v2`, `remove_elements`)
+  (declare datastar-patch-elements-v2 (HtmlSink * DatastarPatchOptions -> (eff:Effect :r HtmlError String)))
+  (define (datastar-patch-elements-v2 sink opts)
+    (let ((rt-raw (eff:runtime-handle-raw (.sink-rt sink)))
+          (sid    (.sink-id sink))
+          (mode-c (datastar-mode-code (datastar-patch-options-mode opts)))
+          (vt     (datastar-patch-options-use-view-transition? opts))
+          (oim    (datastar-patch-options-only-if-missing? opts))
+          (sel    (datastar-patch-options-selector opts))
+          (eid    (datastar-patch-options-event-id opts))
+          (imp    (datastar-patch-options-if-missing-policy opts)))
+      (do
+        (eff:require (%ds-mode-valid? mode-c)
+                     (HtmlInvalidArg "datastar-patch-elements-v2: invalid Datastar patch mode"))
+        (eff:require (%str-byte-codes-sse-line-safe? sel)
+                     (HtmlProtocolError "datastar-patch-elements-v2: unsafe selector rejected by ACL2 html-sec-sse-line-safe-p"))
+        (eff:require (%str-byte-codes-sse-line-safe? eid)
+                     (HtmlProtocolError "datastar-patch-elements-v2: unsafe event-id rejected by ACL2 html-sec-sse-line-safe-p"))
+        (eff:eff-uninterruptible
+         (do
+           (sse <- (eff:from-ffi-rt html-error-from-status rt-raw "datastar-patch-elements-v2"
+                     (fn () (lisp (-> (Result I32 String)) (rt-raw sid mode-c vt oim sel eid imp)
+                              (rt:ffi-result
+                               (ffi:html-datastar-patch-elements-v2
+                                rt-raw
+                                (ffi:make-datastar-patch-options
+                                 :mode mode-c :use-view-transition vt :only-if-missing oim
+                                 :selector sel :event-id eid :if-missing-policy imp)
+                                sid))))))
+           (eff:ref-set (.sink-released sink) True)
+           (eff:eff-succeed sse))))))
+
+  (declare datastar-patch-signals-v2
+           ((eff:HasHtml :r) (eff:JsonEncode :a) => :a * Boolean * String -> (eff:Effect :r HtmlError String)))
+  (define (datastar-patch-signals-v2 signals only-if-missing? event-id)
+    (do
+      (eff:require (%str-byte-codes-sse-line-safe? event-id)
+                   (HtmlProtocolError "datastar-patch-signals-v2: unsafe event-id rejected by ACL2 html-sec-sse-line-safe-p"))
+      (rt-h <- (eff:eff-asks eff:html-handle))
+      (let rt-raw = (eff:runtime-handle-raw rt-h))
+      (encoded-json <- (%encode-json-on rt-h signals))
+      (eff:from-ffi-rt html-error-from-status rt-raw "datastar-patch-signals-v2"
+        (fn () (lisp (-> (Result I32 String)) (rt-raw encoded-json only-if-missing? event-id)
+                 (rt:ffi-result
+                  (ffi:html-datastar-patch-signals-v2
+                   rt-raw encoded-json :only-if-missing only-if-missing? :event-id event-id)))))))
+
+  (declare datastar-remove-elements (eff:HasHtml :r => String * String -> (eff:Effect :r HtmlError String)))
+  (define (datastar-remove-elements selector event-id)
+    (do
+      (eff:require-non-empty selector
+                             (HtmlInvalidArg "datastar-remove-elements: selector must not be empty"))
+      (eff:require (%str-byte-codes-sse-line-safe? selector)
+                   (HtmlProtocolError "datastar-remove-elements: unsafe selector rejected by ACL2 html-sec-sse-line-safe-p"))
+      (eff:require (%str-byte-codes-sse-line-safe? event-id)
+                   (HtmlProtocolError "datastar-remove-elements: unsafe event-id rejected by ACL2 html-sec-sse-line-safe-p"))
+      (rt-raw <- (eff:asks-rt eff:html-handle))
+      (eff:from-ffi-rt html-error-from-status rt-raw "datastar-remove-elements"
+        (fn () (lisp (-> (Result I32 String)) (rt-raw selector event-id)
+                 (rt:ffi-result (ffi:html-datastar-remove-elements rt-raw selector :event-id event-id))))))))

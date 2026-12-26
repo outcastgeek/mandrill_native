@@ -61,6 +61,136 @@
         (fn () (lisp (-> (Result I32 I64)) (rt-raw raw-str after-epoch-ms)
                  (rt:ffi-result (rt:ffi-cron-next-utc rt-raw raw-str after-epoch-ms))))))))
 
+;; Full Cron Policy Enums & ACL2 Domain 17 Validated Window Evaluators --------
+
+(def-enum CronDayMatch (:prefix cron-day-match :code-type :u32
+                        :json cl:nil :sql cl:nil :html cl:nil)
+  (CronDayEither :either :code 0)
+  (CronDayBoth   :both   :code 1))
+
+(def-enum CronGapPolicy (:prefix cron-gap-policy :code-type :u32
+                         :json cl:nil :sql cl:nil :html cl:nil)
+  (CronGapSkip   :skip   :code 0)
+  (CronGapReject :reject :code 1))
+
+(def-enum CronOverlapPolicy (:prefix cron-overlap-policy :code-type :u32
+                             :json cl:nil :sql cl:nil :html cl:nil)
+  (CronOverlapEarlier :earlier :code 0)
+  (CronOverlapLater   :later   :code 1)
+  (CronOverlapBoth    :both    :code 2)
+  (CronOverlapReject  :reject  :code 3))
+
+(def-enum CronMissedPolicy (:prefix cron-missed-policy :code-type :u32
+                            :json cl:nil :sql cl:nil :html cl:nil)
+  (CronMissedSkip   :skip   :code 0)
+  (CronMissedLatest :latest :code 1)
+  (CronMissedAll    :all    :code 2))
+
+(coalton-toplevel
+
+  (declare %validate-cron-policy
+           (CronDayMatch * I32 * CronGapPolicy * CronOverlapPolicy * CronMissedPolicy * UFix * UFix
+            -> (Effect :r RuntimeError Unit)))
+  (define (%validate-cron-policy day-match offset-secs gap-policy overlap-policy
+                                 missed-policy max-days max-candidates)
+    "Validate complete Cron policy fail-closed via ACL2 Domain 17 `validate-cron-policy-kernel`."
+    (let ((day-kw (match day-match
+                    ((CronDayEither) (lisp (-> RawVal) () :either))
+                    ((CronDayBoth)   (lisp (-> RawVal) () :both))))
+          (gap-kw (match gap-policy
+                    ((CronGapSkip)   (lisp (-> RawVal) () :skip))
+                    ((CronGapReject) (lisp (-> RawVal) () :error))))
+          (ov-kw  (match overlap-policy
+                    ((CronOverlapEarlier) (lisp (-> RawVal) () :first))
+                    ((CronOverlapLater)   (lisp (-> RawVal) () :second))
+                    ((CronOverlapBoth)    (lisp (-> RawVal) () :both))
+                    ((CronOverlapReject)  (lisp (-> RawVal) () :error))))
+          (ms-kw  (match missed-policy
+                    ((CronMissedSkip)   (lisp (-> RawVal) () :skip))
+                    ((CronMissedLatest) (lisp (-> RawVal) () :coalesce))
+                    ((CronMissedAll)    (lisp (-> RawVal) () :catch-up)))))
+      (eff-from-result
+       (match (lisp (-> (Result String Unit))
+                    (day-kw offset-secs gap-kw ov-kw ms-kw max-days max-candidates)
+                (cl:let ((res (mandrill-formal-kernels:validate-cron-policy-kernel
+                               day-kw offset-secs gap-kw ov-kw ms-kw max-days max-candidates)))
+                  (cl:if (cl:eq (cl:first res) :ok)
+                         (rt:make-result-ok rt:*coalton-unit*)
+                         (rt:make-result-err
+                          (cl:format cl:nil "cron policy rejected by ACL2 kernel: ~S" (cl:second res))))))
+         ((Ok _)    (Ok Unit))
+         ((Err msg) (Err (RtInvalidArg msg)))))))
+
+  (declare cron-occurrences-between
+           (HasRuntime :r => CronExpr * CronDayMatch * I32 * CronGapPolicy * CronOverlapPolicy *
+            UFix * UFix * I64 * I64 -> (Effect :r RuntimeError String)))
+  (define (cron-occurrences-between expr day-match offset-secs gap-policy overlap-policy
+                                    max-days max-candidates after-ms through-ms)
+    "Enumerate `CalendarOccurrence` JSON array in `(after-ms, through-ms]` via `effect::Cron`."
+    (do
+      (%validate-cron-policy day-match offset-secs gap-policy overlap-policy
+                             CronMissedSkip max-days max-candidates)
+      (rt-raw <- (asks-rt runtime-handle))
+      (let raw-str = (cron-expr-raw expr))
+      (let dm = (cron-day-match-code day-match))
+      (let gp = (cron-gap-policy-code gap-policy))
+      (let op = (cron-overlap-policy-code overlap-policy))
+      (from-ffi-rt runtime-error-from-status rt-raw "cron-occurrences-between"
+        (fn () (lisp (-> (Result I32 String))
+                     (rt-raw raw-str dm offset-secs gp op max-days max-candidates after-ms through-ms)
+                 (rt:ffi-result (ffi:effect-cron-occurrences-between
+                                 rt-raw raw-str dm offset-secs gp op
+                                 max-days max-candidates after-ms through-ms)))))))
+
+  (declare cron-due
+           (HasRuntime :r => CronExpr * CronDayMatch * I32 * CronGapPolicy * CronOverlapPolicy *
+            CronMissedPolicy * UFix * UFix * I64 * I64 -> (Effect :r RuntimeError String)))
+  (define (cron-due expr day-match offset-secs gap-policy overlap-policy missed-policy
+                    max-days max-candidates after-ms now-ms)
+    "Evaluate due/missed `CalendarOccurrence` JSON array in `(after-ms, now-ms]` via `effect::Cron::due`."
+    (do
+      (%validate-cron-policy day-match offset-secs gap-policy overlap-policy
+                             missed-policy max-days max-candidates)
+      (rt-raw <- (asks-rt runtime-handle))
+      (let raw-str = (cron-expr-raw expr))
+      (let dm = (cron-day-match-code day-match))
+      (let gp = (cron-gap-policy-code gap-policy))
+      (let op = (cron-overlap-policy-code overlap-policy))
+      (let mp = (cron-missed-policy-code missed-policy))
+      (from-ffi-rt runtime-error-from-status rt-raw "cron-due"
+        (fn () (lisp (-> (Result I32 String))
+                     (rt-raw raw-str dm offset-secs gp op mp max-days max-candidates after-ms now-ms)
+                 (rt:ffi-result (ffi:effect-cron-due
+                                 rt-raw raw-str dm offset-secs gp op mp
+                                 max-days max-candidates after-ms now-ms)))))))
+
+  (declare cron-eval-dst-window
+           (HasRuntime :r => CronExpr * CronDayMatch * I32 * I32 * I64 *
+            CronGapPolicy * CronOverlapPolicy * UFix * UFix * I64 * I64
+            -> (Effect :r RuntimeError String)))
+  (define (cron-eval-dst-window expr day-match before-offset-secs after-offset-secs
+                                transition-utc-ms gap-policy overlap-policy
+                                max-days max-candidates after-ms through-ms)
+    "Evaluate `effect::Cron` across a synthetic DST transition zone exercising gap & overlap policies."
+    (do
+      (%validate-cron-policy day-match before-offset-secs gap-policy overlap-policy
+                             CronMissedSkip max-days max-candidates)
+      (%validate-cron-policy day-match after-offset-secs gap-policy overlap-policy
+                             CronMissedSkip max-days max-candidates)
+      (rt-raw <- (asks-rt runtime-handle))
+      (let raw-str = (cron-expr-raw expr))
+      (let dm = (cron-day-match-code day-match))
+      (let gp = (cron-gap-policy-code gap-policy))
+      (let op = (cron-overlap-policy-code overlap-policy))
+      (from-ffi-rt runtime-error-from-status rt-raw "cron-eval-dst-window"
+        (fn () (lisp (-> (Result I32 String))
+                     (rt-raw raw-str dm before-offset-secs after-offset-secs transition-utc-ms
+                      gp op max-days max-candidates after-ms through-ms)
+                 (rt:ffi-result (ffi:effect-cron-eval-dst-window
+                                 rt-raw raw-str dm before-offset-secs after-offset-secs
+                                 transition-utc-ms gp op max-days max-candidates
+                                 after-ms through-ms))))))))
+
 ;; `PreparedTokioClock` Timestamps, Wall-Clock UTC, Async Sleep, & Timeout ----
 
 (def-ffi-effect clock-now-ns (-> :u64)
@@ -77,23 +207,20 @@
 
   (declare clock-sleep (HasClock :r => Duration -> (Effect :r RuntimeError Unit)))
   (define (clock-sleep dur)
-    "Cooperatively sleep for `dur` via Rust `PreparedTokioClock` (`EventRing` `TimerFired`)."
+    "Cooperatively sleep for `dur` (nanosecond precision) via Rust `PreparedTokioClock` (`EventRing` `TimerFired`)."
     (let ((ns (duration-as-nanos dur)))
       (if (== ns 0)
           (eff-check-interrupt)
-          (let* ((whole-ms (int:quot ns 1000000))
-                 ;; Preserve non-zero sub-millisecond durations at ceiling 1ms granularity
-                 (delay-ms (if (== (int:rem ns 1000000) 0) whole-ms (+ whole-ms 1))))
-            (do
-              (rt-raw <- (asks-rt clock-handle))
-              (ev <- (await-runtime-op
-                      (fn (_ op-id)
-                        (lisp (-> I32) (rt-raw op-id delay-ms)
-                          (rt:ffi-submit-timer rt-raw op-id delay-ms)))))
-              (let st = (.event-status ev))
-              (if (== st 0)
-                  (eff-unit)
-                  (eff-fail (runtime-error-from-status st (runtime-last-error-detail rt-raw st "submit-timer")))))))))
+          (do
+            (rt-raw <- (asks-rt clock-handle))
+            (ev <- (await-runtime-op
+                    (fn (_ op-id)
+                      (lisp (-> I32) (rt-raw op-id ns)
+                        (rt:ffi-submit-timer-ns rt-raw op-id ns)))))
+            (let st = (.event-status ev))
+            (if (== st 0)
+                (eff-unit)
+                (eff-fail (runtime-error-from-status st (runtime-last-error-detail rt-raw st "submit-timer-ns"))))))))
 
   (declare eff-timeout (HasClock :r => Duration * (Effect :r RuntimeError :a) -> (Effect :r RuntimeError (Optional :a))))
   (define (eff-timeout dur eff)

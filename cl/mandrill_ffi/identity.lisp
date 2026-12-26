@@ -616,3 +616,558 @@ Returns `(values status new-stamp)`."
   (with-foreign-slices ((u-ptr u-len username)
                         (p-ptr p-len password))
     (%identity-verify-password runtime u-ptr u-len p-ptr p-len)))
+
+;; Phase R14: V2 Config, Keyring, MFA, Passkeys, External Login, Bearer, Scoped Pages, & UI ---
+
+(defstruct identity-config-v2
+  (auth-cookie "" :type string)
+  (flash-cookie "" :type string)
+  (cookie-path "" :type string)
+  (session-ttl-secs 86400 :type integer)
+  (recent-auth-window-secs 900 :type integer)
+  (pbkdf2-iterations 10000 :type integer)
+  (same-site :lax)
+  (cookie-secure nil :type boolean)
+  (lockout-on-failure t :type boolean)
+  (password-min-length 6 :type integer)
+  (password-require-digit t :type boolean)
+  (password-require-lower t :type boolean)
+  (password-require-upper t :type boolean)
+  (password-require-non-alnum t :type boolean)
+  (password-required-unique-chars 1 :type integer)
+  (lockout-max-failed-attempts 5 :type integer)
+  (lockout-allowed-for-new-users t :type boolean)
+  (lockout-default-secs 300 :type integer)
+  (require-confirmed-email nil :type boolean)
+  (require-confirmed-phone nil :type boolean)
+  (require-unique-email nil :type boolean)
+  (challenge-capacity 32 :type integer)
+  (admission-limit 32 :type integer)
+  (crypto-workers 4 :type integer)
+  (cookie-http-only t :type boolean)
+  (enable-durable-sessions t :type boolean)
+  (role-claim-type "" :type string)
+  (name-claim-type "" :type string)
+  (user-id-claim-type "" :type string)
+  (permission-claim-type "" :type string))
+
+(defstruct identity-keyring-status
+  (active-key-id "" :type string)
+  (active-count 0 :type (unsigned-byte 32))
+  (decrypt-only-count 0 :type (unsigned-byte 32))
+  (revoked-count 0 :type (unsigned-byte 32))
+  (total-rotations 0 :type (unsigned-byte 64)))
+
+(defstruct scoped-account-item
+  (id "" :type string)
+  (user-name "" :type string)
+  (email "" :type string)
+  (email-confirmed-p nil :type boolean)
+  (two-factor-enabled-p nil :type boolean))
+
+(defstruct scoped-accounts-page
+  (items nil :type list)
+  (has-next-p nil :type boolean)
+  (next-cursor "" :type string))
+
+(defstruct scoped-role-item
+  (id "" :type string)
+  (name "" :type string))
+
+(defstruct scoped-roles-page
+  (items nil :type list)
+  (has-next-p nil :type boolean)
+  (next-cursor "" :type string))
+
+;; Raw Phase R14 C-ABI Entrypoints (24 exports)
+
+(def-rt-cfun "mandrill_identity_init_with_config_v2" %identity-init-with-config-v2
+  ((runtime :pointer) (sql-pool-id :uint64)
+   (cookie-key-ptr :pointer) (cookie-key-len mandrill-usize)
+   (config-v2 :pointer)))
+
+(def-rt-cfun "mandrill_identity_auth_outcome_cookie" %identity-auth-outcome-cookie
+  ((runtime :pointer) (outcome-id :uint64)
+   (out-ptr :pointer) (out-cap mandrill-usize) (out-len :pointer)))
+
+(def-rt-cfun "mandrill_identity_auth_outcome_pending_2fa" %identity-auth-outcome-pending-2fa
+  ((runtime :pointer) (outcome-id :uint64)
+   (out-is-pending :pointer)
+   (out-token-ptr :pointer) (out-token-cap mandrill-usize) (out-token-len :pointer)))
+
+(def-rt-cfun "mandrill_identity_keyring_rotate" %identity-keyring-rotate
+  ((runtime :pointer)
+   (out-key-id-ptr :pointer) (out-key-id-cap mandrill-usize) (out-key-id-len :pointer)))
+
+(def-rt-cfun "mandrill_identity_keyring_revoke" %identity-keyring-revoke
+  ((runtime :pointer) (key-id-ptr :pointer) (key-id-len mandrill-usize)))
+
+(def-rt-cfun "mandrill_identity_keyring_status" %identity-keyring-status
+  ((runtime :pointer) (out-status :pointer)))
+
+(def-rt-cfun "mandrill_identity_keyring_protect" %identity-keyring-protect
+  ((runtime :pointer)
+   (plaintext-ptr :pointer) (plaintext-len mandrill-usize)
+   (out-ptr :pointer) (out-cap mandrill-usize) (out-len :pointer)))
+
+(def-rt-cfun "mandrill_identity_keyring_unprotect" %identity-keyring-unprotect
+  ((runtime :pointer)
+   (ciphertext-ptr :pointer) (ciphertext-len mandrill-usize)
+   (out-ptr :pointer) (out-cap mandrill-usize) (out-len :pointer)))
+
+(def-rt-cfun "mandrill_identity_change_password" %identity-change-password
+  ((runtime :pointer)
+   (cookie-ptr :pointer) (cookie-len mandrill-usize)
+   (old-pw-ptr :pointer) (old-pw-len mandrill-usize)
+   (new-pw-ptr :pointer) (new-pw-len mandrill-usize)))
+
+(def-rt-cfun "mandrill_identity_generate_email_token" %identity-generate-email-token
+  ((runtime :pointer)
+   (user-id-ptr :pointer) (user-id-len mandrill-usize)
+   (out-token-ptr :pointer) (out-token-cap mandrill-usize) (out-token-len :pointer)))
+
+(def-rt-cfun "mandrill_identity_confirm_email" %identity-confirm-email
+  ((runtime :pointer)
+   (user-id-ptr :pointer) (user-id-len mandrill-usize)
+   (token-ptr :pointer) (token-len mandrill-usize)))
+
+(def-rt-cfun "mandrill_identity_mfa_enable_totp" %identity-mfa-enable-totp
+  ((runtime :pointer)
+   (cookie-ptr :pointer) (cookie-len mandrill-usize)
+   (out-shared-key-ptr :pointer) (out-shared-key-cap mandrill-usize) (out-shared-key-len :pointer)
+   (out-recovery-codes-ptr :pointer) (out-recovery-codes-cap mandrill-usize) (out-recovery-codes-len :pointer)))
+
+(def-rt-cfun "mandrill_identity_mfa_verify_totp" %identity-mfa-verify-totp
+  ((runtime :pointer)
+   (pending-token-ptr :pointer) (pending-token-len mandrill-usize)
+   (code-ptr :pointer) (code-len mandrill-usize)
+   (out-cookie-ptr :pointer) (out-cookie-cap mandrill-usize) (out-cookie-len :pointer)))
+
+(def-rt-cfun "mandrill_identity_mfa_consume_recovery_code" %identity-mfa-consume-recovery-code
+  ((runtime :pointer)
+   (pending-token-ptr :pointer) (pending-token-len mandrill-usize)
+   (recovery-code-ptr :pointer) (recovery-code-len mandrill-usize)
+   (out-cookie-ptr :pointer) (out-cookie-cap mandrill-usize) (out-cookie-len :pointer)))
+
+(def-rt-cfun "mandrill_identity_passkey_login_options" %identity-passkey-login-options
+  ((runtime :pointer)
+   (username-ptr :pointer) (username-len mandrill-usize)
+   (out-json-ptr :pointer) (out-json-cap mandrill-usize) (out-json-len :pointer)))
+
+(def-rt-cfun "mandrill_identity_passkey_login" %identity-passkey-login
+  ((runtime :pointer)
+   (assertion-json-ptr :pointer) (assertion-json-len mandrill-usize)
+   (out-cookie-ptr :pointer) (out-cookie-cap mandrill-usize) (out-cookie-len :pointer)))
+
+(def-rt-cfun "mandrill_identity_external_login" %identity-external-login
+  ((runtime :pointer)
+   (provider-ptr :pointer) (provider-len mandrill-usize)
+   (provider-key-ptr :pointer) (provider-key-len mandrill-usize)
+   (email-ptr :pointer) (email-len mandrill-usize)
+   (out-cookie-ptr :pointer) (out-cookie-cap mandrill-usize) (out-cookie-len :pointer)))
+
+(def-rt-cfun "mandrill_identity_bearer_issue" %identity-bearer-issue
+  ((runtime :pointer)
+   (username-ptr :pointer) (username-len mandrill-usize)
+   (password-ptr :pointer) (password-len mandrill-usize)
+   (out-access-ptr :pointer) (out-access-cap mandrill-usize) (out-access-len :pointer)
+   (out-refresh-ptr :pointer) (out-refresh-cap mandrill-usize) (out-refresh-len :pointer)))
+
+(def-rt-cfun "mandrill_identity_bearer_refresh" %identity-bearer-refresh
+  ((runtime :pointer)
+   (refresh-ptr :pointer) (refresh-len mandrill-usize)
+   (out-access-ptr :pointer) (out-access-cap mandrill-usize) (out-access-len :pointer)
+   (out-new-refresh-ptr :pointer) (out-new-refresh-cap mandrill-usize) (out-new-refresh-len :pointer)))
+
+(def-rt-cfun "mandrill_identity_bearer_logout" %identity-bearer-logout
+  ((runtime :pointer) (refresh-ptr :pointer) (refresh-len mandrill-usize)))
+
+(def-rt-cfun "mandrill_identity_personal_data_job" %identity-personal-data-job
+  ((runtime :pointer)
+   (cookie-ptr :pointer) (cookie-len mandrill-usize)
+   (out-json-ptr :pointer) (out-json-cap mandrill-usize) (out-json-len :pointer)))
+
+(def-rt-cfun "mandrill_identity_accounts_page_scoped" %identity-accounts-page-scoped
+  ((runtime :pointer)
+   (actor-cookie-ptr :pointer) (actor-cookie-len mandrill-usize)
+   (after-cursor-ptr :pointer) (after-cursor-len mandrill-usize)
+   (limit :uint32)
+   (required-perm-ptr :pointer) (required-perm-len mandrill-usize)
+   (out-ptr :pointer) (out-cap mandrill-usize) (out-len :pointer)))
+
+(def-rt-cfun "mandrill_identity_roles_page_scoped" %identity-roles-page-scoped
+  ((runtime :pointer)
+   (actor-cookie-ptr :pointer) (actor-cookie-len mandrill-usize)
+   (after-cursor-ptr :pointer) (after-cursor-len mandrill-usize)
+   (limit :uint32)
+   (required-perm-ptr :pointer) (required-perm-len mandrill-usize)
+   (out-ptr :pointer) (out-cap mandrill-usize) (out-len :pointer)))
+
+(def-rt-cfun "mandrill_identity_render_ui_page" %identity-render-ui-page
+  ((runtime :pointer) (page-kind :uint32)
+   (csrf-token-ptr :pointer) (csrf-token-len mandrill-usize)
+   (message-ptr :pointer) (message-len mandrill-usize)
+   (out-html-ptr :pointer) (out-html-cap mandrill-usize) (out-html-len :pointer)))
+
+;; High-Level Phase R14 Wrappers
+
+(defun identity-init-with-config-v2 (runtime sql-pool-id cookie-key config-v2)
+  "Initialize `effect_server_identity` with full V2 password, lockout, sign-in, claims,
+durable sessions, keyring, and regional prepared backing configuration."
+  (let ((cfg-v2 (or config-v2 (make-identity-config-v2))))
+    (with-bytes-foreign-slice (k-ptr k-len cookie-key)
+      (with-foreign-slices ((a-ptr a-len (or (identity-config-v2-auth-cookie cfg-v2) ""))
+                            (f-ptr f-len (or (identity-config-v2-flash-cookie cfg-v2) ""))
+                            (p-ptr p-len (or (identity-config-v2-cookie-path cfg-v2) ""))
+                            (rc-ptr rc-len (or (identity-config-v2-role-claim-type cfg-v2) ""))
+                            (nc-ptr nc-len (or (identity-config-v2-name-claim-type cfg-v2) ""))
+                            (uc-ptr uc-len (or (identity-config-v2-user-id-claim-type cfg-v2) ""))
+                            (pc-ptr pc-len (or (identity-config-v2-permission-claim-type cfg-v2) "")))
+        (cffi:with-foreign-object (raw '(:struct mandrill-identity-config-v2))
+          (let ((base-ptr (cffi:foreign-slot-pointer raw '(:struct mandrill-identity-config-v2) 'base)))
+            (set-foreign-slots! base-ptr mandrill-identity-config
+              (:slice auth-cookie-name a-ptr a-len)
+              (:slice flash-cookie-name f-ptr f-len)
+              (:slice cookie-path p-ptr p-len)
+              (session-ttl-secs (or (identity-config-v2-session-ttl-secs cfg-v2) 0))
+              (recent-auth-window-secs (or (identity-config-v2-recent-auth-window-secs cfg-v2) 0))
+              (pbkdf2-iterations (or (identity-config-v2-pbkdf2-iterations cfg-v2) 0))
+              (cookie-same-site (%normalize-same-site-code (identity-config-v2-same-site cfg-v2)))
+              (cookie-secure (if (identity-config-v2-cookie-secure cfg-v2) 1 0))
+              (lockout-on-failure (if (identity-config-v2-lockout-on-failure cfg-v2) 1 0))))
+          (set-foreign-slots! raw mandrill-identity-config-v2
+            (password-min-length (identity-config-v2-password-min-length cfg-v2))
+            (password-require-digit (if (identity-config-v2-password-require-digit cfg-v2) 1 0))
+            (password-require-lower (if (identity-config-v2-password-require-lower cfg-v2) 1 0))
+            (password-require-upper (if (identity-config-v2-password-require-upper cfg-v2) 1 0))
+            (password-require-non-alnum (if (identity-config-v2-password-require-non-alnum cfg-v2) 1 0))
+            (password-required-unique-chars (identity-config-v2-password-required-unique-chars cfg-v2))
+            (lockout-max-failed-attempts (identity-config-v2-lockout-max-failed-attempts cfg-v2))
+            (lockout-allowed-for-new-users (if (identity-config-v2-lockout-allowed-for-new-users cfg-v2) 1 0))
+            (lockout-default-secs (identity-config-v2-lockout-default-secs cfg-v2))
+            (require-confirmed-email (if (identity-config-v2-require-confirmed-email cfg-v2) 1 0))
+            (require-confirmed-phone (if (identity-config-v2-require-confirmed-phone cfg-v2) 1 0))
+            (require-unique-email (if (identity-config-v2-require-unique-email cfg-v2) 1 0))
+            (challenge-capacity (identity-config-v2-challenge-capacity cfg-v2))
+            (admission-limit (identity-config-v2-admission-limit cfg-v2))
+            (crypto-workers (identity-config-v2-crypto-workers cfg-v2))
+            (cookie-http-only (if (identity-config-v2-cookie-http-only cfg-v2) 1 0))
+            (enable-durable-sessions (if (identity-config-v2-enable-durable-sessions cfg-v2) 1 0))
+            (:slice role-claim-type rc-ptr rc-len)
+            (:slice name-claim-type nc-ptr nc-len)
+            (:slice user-id-claim-type uc-ptr uc-len)
+            (:slice permission-claim-type pc-ptr pc-len))
+          (%identity-init-with-config-v2 runtime sql-pool-id k-ptr k-len raw))))))
+
+(defun identity-auth-outcome-cookie (runtime outcome-id &optional (capacity 0))
+  "Copy the `Set-Cookie` header retained on OUTCOME-ID (or `0` for last sync outcome).
+Returns `(values status set-cookie-or-nil)`."
+  (let ((init-cap (if (and capacity (plusp capacity)) capacity +rfc6265-max-cookie-bytes+)))
+    (call-with-resizable-out-string init-cap
+      (lambda (out-ptr out-cap out-len)
+        (%identity-auth-outcome-cookie runtime outcome-id out-ptr out-cap out-len)))))
+
+(defun identity-auth-outcome-pending-2fa (runtime outcome-id &optional (capacity 0))
+  "Inspect whether OUTCOME-ID requires 2FA and copy its pending token.
+Returns `(values status pending-p token-or-nil)`."
+  (cffi:with-foreign-objects ((out-pending :uint32)
+                              (out-len 'mandrill-usize))
+    (let ((cap (if (and capacity (plusp capacity)) capacity 256))
+          (retries-left 1))
+      (loop
+        (setf (cffi:mem-ref out-pending :uint32) 0
+              (cffi:mem-ref out-len 'mandrill-usize) 0)
+        (multiple-value-bind (st pending-p tok needed)
+            (with-foreign-out-buffer (buf c cap)
+              (let ((s (%identity-auth-outcome-pending-2fa
+                        runtime outcome-id out-pending buf c out-len)))
+                (let ((pend (not (zerop (cffi:mem-ref out-pending :uint32))))
+                      (need (cffi:mem-ref out-len 'mandrill-usize)))
+                  (if (= s +mandrill-status-ok+)
+                      (values s pend (if pend (read-foreign-utf8-string buf need) nil) 0)
+                      (values s pend nil need)))))
+          (cond
+            ((= st +mandrill-status-ok+)
+             (return (values st pending-p tok)))
+            ((and (plusp retries-left)
+                  (= st +mandrill-status-memory-underbudget+)
+                  (> needed cap))
+             (decf retries-left)
+             (setf cap needed))
+            (t
+             (return (values st pending-p nil)))))))))
+
+(defun identity-keyring-rotate (runtime &optional (capacity 0))
+  "Rotate the durable keyring with ACL2 Domain 9 pre-checked output buffer.
+Returns `(values status active-key-id-or-nil)`."
+  (let ((init-cap (if (and capacity (plusp capacity)) capacity +rfc4122-uuid-bytes+)))
+    (call-with-prechecked-mutating-out init-cap #'read-foreign-utf8-string
+      (lambda (out-ptr out-cap out-len)
+        (%identity-keyring-rotate runtime out-ptr out-cap out-len)))))
+
+(defun identity-keyring-revoke (runtime key-id)
+  "Revoke a keyring key by UUID (terminal `Revoked` state persisted in durable SQL)."
+  (with-utf8-foreign-slice (k-ptr k-len key-id)
+    (%identity-keyring-revoke runtime k-ptr k-len)))
+
+(defun identity-keyring-status (runtime)
+  "Inspect durable keyring status. Returns `(values status identity-keyring-status-or-nil)`."
+  (cffi:with-foreign-object (st-ptr '(:struct mandrill-identity-keyring-status))
+    (let ((st (%identity-keyring-status runtime st-ptr)))
+      (if (= st +mandrill-status-ok+)
+          (cffi:with-foreign-slots ((active-key-id-len active-count decrypt-only-count
+                                     revoked-count total-rotations)
+                                    st-ptr (:struct mandrill-identity-keyring-status))
+            (let* ((key-bytes (cffi:foreign-slot-pointer
+                               st-ptr '(:struct mandrill-identity-keyring-status) 'active-key-id))
+                   (klen (min active-key-id-len +rfc4122-uuid-bytes+)))
+              (values st
+                      (make-identity-keyring-status
+                       :active-key-id (read-foreign-utf8-string key-bytes klen)
+                       :active-count active-count
+                       :decrypt-only-count decrypt-only-count
+                       :revoked-count revoked-count
+                       :total-rotations total-rotations))))
+          (values st nil)))))
+
+(defun identity-keyring-protect (runtime plaintext &optional (capacity 0))
+  "Encrypt PLAINTEXT (string or octet vector) under the newest `Active` keyring key.
+Returns `(values status ciphertext-or-nil)`."
+  (with-bytes-foreign-slice (p-ptr p-len plaintext)
+    (call-with-resizable-out-string (if (and capacity (plusp capacity)) capacity 256)
+      (lambda (out-ptr out-cap out-len)
+        (%identity-keyring-protect runtime p-ptr p-len out-ptr out-cap out-len)))))
+
+(defun identity-keyring-unprotect (runtime ciphertext &optional (capacity 0))
+  "Decrypt CIPHERTEXT under any `Active` or `DecryptOnly` key; rejects `Revoked` keys.
+Returns `(values status plaintext-octets-or-nil)`."
+  (with-utf8-foreign-slice (c-ptr c-len ciphertext)
+    (call-with-resizable-out-bytes (if (and capacity (plusp capacity)) capacity 256)
+      (lambda (out-ptr out-cap out-len)
+        (%identity-keyring-unprotect runtime c-ptr c-len out-ptr out-cap out-len)))))
+
+(defun identity-change-password (runtime cookie old-pw new-pw)
+  "Change password for the authenticated session, rotating `security_stamp` (`StaleGrant (23)` for prior sessions)."
+  (with-foreign-slices ((c-ptr c-len cookie)
+                        (o-ptr o-len old-pw)
+                        (n-ptr n-len new-pw))
+    (%identity-change-password runtime c-ptr c-len o-ptr o-len n-ptr n-len)))
+
+(defun identity-generate-email-token (runtime user-id &optional (capacity 0))
+  "Generate a purpose-bound email confirmation token for USER-ID.
+Returns `(values status token-or-nil)`."
+  (with-utf8-foreign-slice (u-ptr u-len user-id)
+    (call-with-resizable-out-string (if (and capacity (plusp capacity)) capacity 256)
+      (lambda (out-ptr out-cap out-len)
+        (%identity-generate-email-token runtime u-ptr u-len out-ptr out-cap out-len)))))
+
+(defun identity-confirm-email (runtime user-id token)
+  "Confirm USER-ID's email using a purpose-bound confirmation token."
+  (with-foreign-slices ((u-ptr u-len user-id)
+                        (t-ptr t-len token))
+    (%identity-confirm-email runtime u-ptr u-len t-ptr t-len)))
+
+(defun identity-mfa-enable-totp (runtime cookie &optional (shared-key-cap 0) (recovery-codes-cap 0))
+  "Enable TOTP 2FA and emit `(values status shared-key recovery-codes-nl)`."
+  (let ((k-cap (if (and shared-key-cap (plusp shared-key-cap)) shared-key-cap 64))
+        (r-cap (if (and recovery-codes-cap (plusp recovery-codes-cap)) recovery-codes-cap 512)))
+    (with-utf8-foreign-slice (c-ptr c-len cookie)
+      (call-with-two-resizable-outs
+       (lambda (kp kc kl rp rc rl)
+         (%identity-mfa-enable-totp runtime c-ptr c-len kp kc kl rp rc rl))
+       :first-string t
+       :second-string t
+       :initial-cap1 k-cap
+       :initial-cap2 r-cap))))
+
+(defun identity-mfa-verify-totp (runtime pending-token code &optional (capacity 0))
+  "Complete a pending 2FA login using a 6-digit TOTP code with ACL2 Domain 9 pre-checked output buffer.
+Returns `(values status set-cookie-or-nil)`."
+  (let ((init-cap (if (and capacity (plusp capacity)) capacity +rfc6265-max-cookie-bytes+)))
+    (with-foreign-slices ((p-ptr p-len pending-token)
+                          (code-ptr code-len code))
+      (call-with-prechecked-mutating-out init-cap #'read-foreign-utf8-string
+        (lambda (out-ptr out-cap out-len)
+          (%identity-mfa-verify-totp runtime p-ptr p-len code-ptr code-len out-ptr out-cap out-len))))))
+
+(defun identity-mfa-consume-recovery-code (runtime pending-token recovery-code &optional (capacity 0))
+  "Complete a pending 2FA login using a single-use recovery code with ACL2 Domain 9 pre-checked output buffer.
+Returns `(values status set-cookie-or-nil)`."
+  (let ((init-cap (if (and capacity (plusp capacity)) capacity +rfc6265-max-cookie-bytes+)))
+    (with-foreign-slices ((p-ptr p-len pending-token)
+                          (r-ptr r-len recovery-code))
+      (call-with-prechecked-mutating-out init-cap #'read-foreign-utf8-string
+        (lambda (out-ptr out-cap out-len)
+          (%identity-mfa-consume-recovery-code runtime p-ptr p-len r-ptr r-len out-ptr out-cap out-len))))))
+
+(defun identity-passkey-login-options (runtime username &optional (capacity 0))
+  "Generate WebAuthn passkey assertion options JSON. Returns `(values status json-or-nil)`."
+  (with-utf8-foreign-slice (u-ptr u-len (or username ""))
+    (call-with-resizable-out-string (if (and capacity (plusp capacity)) capacity 2048)
+      (lambda (out-ptr out-cap out-len)
+        (%identity-passkey-login-options runtime u-ptr u-len out-ptr out-cap out-len)))))
+
+(defun identity-passkey-login (runtime assertion-json &optional (capacity 0))
+  "Complete WebAuthn passkey assertion login with ACL2 Domain 9 pre-checked output buffer.
+Returns `(values status set-cookie-or-nil)`."
+  (let ((init-cap (if (and capacity (plusp capacity)) capacity +rfc6265-max-cookie-bytes+)))
+    (with-utf8-foreign-slice (a-ptr a-len assertion-json)
+      (call-with-prechecked-mutating-out init-cap #'read-foreign-utf8-string
+        (lambda (out-ptr out-cap out-len)
+          (%identity-passkey-login runtime a-ptr a-len out-ptr out-cap out-len))))))
+
+(defun identity-external-login (runtime provider provider-key email &optional (capacity 0))
+  "Complete external provider login with ACL2 Domain 9 pre-checked output buffer.
+Returns `(values status set-cookie-or-nil)`."
+  (let ((init-cap (if (and capacity (plusp capacity)) capacity +rfc6265-max-cookie-bytes+)))
+    (with-foreign-slices ((prov-ptr prov-len provider)
+                          (pk-ptr pk-len provider-key)
+                          (em-ptr em-len email))
+      (call-with-prechecked-mutating-out init-cap #'read-foreign-utf8-string
+        (lambda (out-ptr out-cap out-len)
+          (%identity-external-login runtime prov-ptr prov-len pk-ptr pk-len em-ptr em-len
+                                    out-ptr out-cap out-len))))))
+
+(defun identity-bearer-issue (runtime username password &optional (access-cap 0) (refresh-cap 0))
+  "Issue a bearer `(access-token, refresh-token)` pair. Returns `(values status access refresh)`."
+  (let ((a-cap (if (and access-cap (plusp access-cap)) access-cap 1024))
+        (r-cap (if (and refresh-cap (plusp refresh-cap)) refresh-cap 1024)))
+    (with-foreign-slices ((u-ptr u-len username)
+                          (p-ptr p-len password))
+      (call-with-two-resizable-outs
+       (lambda (ap ac al rp rc rl)
+         (%identity-bearer-issue runtime u-ptr u-len p-ptr p-len ap ac al rp rc rl))
+       :first-string t
+       :second-string t
+       :initial-cap1 a-cap
+       :initial-cap2 r-cap))))
+
+(defun identity-bearer-refresh (runtime refresh-token &optional (access-cap 0) (new-refresh-cap 0))
+  "Atomically rotate a bearer refresh token. Returns `(values status access new-refresh)`."
+  (let ((a-cap (if (and access-cap (plusp access-cap)) access-cap 1024))
+        (r-cap (if (and new-refresh-cap (plusp new-refresh-cap)) new-refresh-cap 1024)))
+    (with-utf8-foreign-slice (rt-ptr rt-len refresh-token)
+      (call-with-two-resizable-outs
+       (lambda (ap ac al rp rc rl)
+         (%identity-bearer-refresh runtime rt-ptr rt-len ap ac al rp rc rl))
+       :first-string t
+       :second-string t
+       :initial-cap1 a-cap
+       :initial-cap2 r-cap))))
+
+(defun identity-bearer-logout (runtime refresh-token)
+  "Revoke a bearer refresh token in SQL."
+  (with-utf8-foreign-slice (rt-ptr rt-len refresh-token)
+    (%identity-bearer-logout runtime rt-ptr rt-len)))
+
+(defun identity-personal-data-job (runtime cookie &optional (capacity 0))
+  "Export authenticated user personal data as structured JSON. Returns `(values status json-or-nil)`."
+  (with-utf8-foreign-slice (c-ptr c-len cookie)
+    (call-with-resizable-out-string (if (and capacity (plusp capacity)) capacity 4096)
+      (lambda (out-ptr out-cap out-len)
+        (%identity-personal-data-job runtime c-ptr c-len out-ptr out-cap out-len)))))
+
+(defun %unpack-scoped-accounts-page (octets)
+  "Unpack `[count:u32] { [id:len+utf8] [user-name:len+utf8] [email:len+utf8] [email-confirmed:u8] [two-factor-enabled:u8] }* [has-next:u8] [next-cursor:len+utf8]`."
+  (when (or (null octets) (zerop (length octets)))
+    (return-from %unpack-scoped-accounts-page (make-scoped-accounts-page)))
+  (let* ((total (length octets))
+         (pos 0)
+         (count (%read-u32-le-checked octets pos total)))
+    (incf pos 4)
+    (labels ((take-str ()
+               (let ((len (%read-u32-le-checked octets pos total)))
+                 (incf pos 4)
+                 (when (> (+ pos len) total)
+                   (error "Truncated scoped accounts string: need ~D bytes at offset ~D (length ~D)"
+                          len pos total))
+                 (prog1 (babel:octets-to-string octets :start pos :end (+ pos len) :encoding :utf-8)
+                   (incf pos len))))
+             (take-bool ()
+               (when (>= pos total)
+                 (error "Truncated scoped accounts bool flag at offset ~D (length ~D)" pos total))
+               (prog1 (not (zerop (aref octets pos)))
+                 (incf pos 1))))
+      (let* ((items (loop repeat count
+                          collect (make-scoped-account-item
+                                   :id (take-str)
+                                   :user-name (take-str)
+                                   :email (take-str)
+                                   :email-confirmed-p (take-bool)
+                                   :two-factor-enabled-p (take-bool))))
+             (has-next (take-bool))
+             (next-cursor (take-str)))
+        (make-scoped-accounts-page
+         :items items
+         :has-next-p has-next
+         :next-cursor next-cursor)))))
+
+(defun %unpack-scoped-roles-page (octets)
+  "Unpack `[count:u32] { [id:len+utf8] [name:len+utf8] }* [has-next:u8] [next-cursor:len+utf8]`."
+  (when (or (null octets) (zerop (length octets)))
+    (return-from %unpack-scoped-roles-page (make-scoped-roles-page)))
+  (let* ((total (length octets))
+         (pos 0)
+         (count (%read-u32-le-checked octets pos total)))
+    (incf pos 4)
+    (labels ((take-str ()
+               (let ((len (%read-u32-le-checked octets pos total)))
+                 (incf pos 4)
+                 (when (> (+ pos len) total)
+                   (error "Truncated scoped roles string: need ~D bytes at offset ~D (length ~D)"
+                          len pos total))
+                 (prog1 (babel:octets-to-string octets :start pos :end (+ pos len) :encoding :utf-8)
+                   (incf pos len))))
+             (take-bool ()
+               (when (>= pos total)
+                 (error "Truncated scoped roles bool flag at offset ~D (length ~D)" pos total))
+               (prog1 (not (zerop (aref octets pos)))
+                 (incf pos 1))))
+      (let* ((items (loop repeat count
+                          collect (make-scoped-role-item
+                                   :id (take-str)
+                                   :name (take-str))))
+             (has-next (take-bool))
+             (next-cursor (take-str)))
+        (make-scoped-roles-page
+         :items items
+         :has-next-p has-next
+         :next-cursor next-cursor)))))
+
+(defun identity-accounts-page-scoped (runtime actor-cookie after-cursor limit required-perm &optional (capacity 0))
+  "Scoped bounded accounts pagination (`limit` in `1..=200`). Returns `(values status scoped-accounts-page-or-nil)`."
+  (with-foreign-slices ((c-ptr c-len actor-cookie)
+                        (cur-ptr cur-len (or after-cursor ""))
+                        (p-ptr p-len (or required-perm "")))
+    (multiple-value-bind (status octets)
+        (call-with-resizable-out-bytes (if (and capacity (plusp capacity)) capacity 4096)
+          (lambda (out-ptr out-cap out-len)
+            (%identity-accounts-page-scoped
+             runtime c-ptr c-len cur-ptr cur-len limit p-ptr p-len out-ptr out-cap out-len)))
+      (if (= status +mandrill-status-ok+)
+          (values status (%unpack-scoped-accounts-page octets))
+          (values status nil)))))
+
+(defun identity-roles-page-scoped (runtime actor-cookie after-cursor limit required-perm &optional (capacity 0))
+  "Scoped bounded roles pagination (`limit` in `1..=200`). Returns `(values status scoped-roles-page-or-nil)`."
+  (with-foreign-slices ((c-ptr c-len actor-cookie)
+                        (cur-ptr cur-len (or after-cursor ""))
+                        (p-ptr p-len (or required-perm "")))
+    (multiple-value-bind (status octets)
+        (call-with-resizable-out-bytes (if (and capacity (plusp capacity)) capacity 4096)
+          (lambda (out-ptr out-cap out-len)
+            (%identity-roles-page-scoped
+             runtime c-ptr c-len cur-ptr cur-len limit p-ptr p-len out-ptr out-cap out-len)))
+      (if (= status +mandrill-status-ok+)
+          (values status (%unpack-scoped-roles-page octets))
+          (values status nil)))))
+
+(defun identity-render-ui-page (runtime page-kind csrf-token message &optional (capacity 0))
+  "Render an account UI page (`+mandrill-identity-ui-*+`, `0..=13`) via `EffectHtmlIdentityUiRenderer`.
+Returns `(values status html-string-or-nil)`."
+  (with-foreign-slices ((csrf-ptr csrf-len (or csrf-token ""))
+                        (msg-ptr msg-len (or message "")))
+    (call-with-resizable-out-string (if (and capacity (plusp capacity)) capacity 8192)
+      (lambda (out-ptr out-cap out-len)
+        (%identity-render-ui-page
+         runtime page-kind csrf-ptr csrf-len msg-ptr msg-len out-ptr out-cap out-len)))))

@@ -31,13 +31,13 @@ use effect_otel::{
     parse_w3c_traceparent_ids, validate_w3c_traceparent,
 };
 use effect_server::partition_demand::layout_envelope;
+use effect_tracing::native::{Dispatch, rebuild_interest_cache};
 use effect_tracing::{FilterLogSink, SharedDispatch, TargetFilter, TracingBackend};
 use std::collections::BTreeMap;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
-use tracing::Dispatch;
 
 /// Exact control-frame count per `TracingFoundation`: `TracingStorage` + `TracingBackend::{logger, tracer}`
 /// + `OtelBackend` + `Propagation` (with room for atomic reconfiguration overlap).
@@ -984,8 +984,21 @@ impl OtelState {
             .set_directives_atomic(directives, (flags & 2) != 0, (flags & 4) != 0)
             .map_err(|_| (MandrillStatus::InvalidArg, "invalid tracing filter directives"))?;
         self.env.event_ring.set_trace_enabled((flags & 1) != 0);
-        tracing::callsite::rebuild_interest_cache();
+        rebuild_interest_cache();
         Ok(())
+    }
+
+    /// Emit an internal debug trace event through `OtelBackend::emit_correlated_log`
+    /// when `target` is permitted by the active `FilterLogSink`.
+    pub fn emit_internal_debug(&self, target: &str, message: &str) {
+        if !self.sink.allows(target, Level::DEBUG) {
+            return;
+        }
+        let _ = self.with_active(|a| {
+            a.backend
+                .emit_correlated_log(Level::DEBUG, target, message, None)
+                .map_err(|e| map_native_error(&e))
+        });
     }
 
     /// Snapshot live export counters, discards, and provider status via `effect::JsonWriter`.

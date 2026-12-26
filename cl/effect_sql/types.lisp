@@ -38,7 +38,10 @@
   (cl:nil                                       SqlDecodeError)
   (cl:nil                                       SqlMigrationError)
   (ffi:+mandrill-status-subsystem-disabled+     SqlSubsystemDisabled)
-  (ffi:+mandrill-status-internal-defect+        SqlInternalDefect))
+  (ffi:+mandrill-status-internal-defect+        SqlInternalDefect)
+  (ffi:+mandrill-status-row-limit+              SqlRowLimit)
+  (ffi:+mandrill-status-maintenance-required+   SqlMaintenanceRequired)
+  (ffi:+mandrill-status-replica-not-authoritative+ SqlReplicaNotAuthoritative))
 
 (coalton-toplevel
 
@@ -60,6 +63,39 @@
   (define (sql-error-commit-outcome-unknown? err)
     (match err ((SqlCommitOutcomeUnknown _) True) (_ False)))
 
+  (declare sql-error-row-limit? (SqlError -> Boolean))
+  (define (sql-error-row-limit? err)
+    (match err ((SqlRowLimit _) True) (_ False)))
+
+  (declare sql-error-maintenance-required? (SqlError -> Boolean))
+  (define (sql-error-maintenance-required? err)
+    (match err ((SqlMaintenanceRequired _) True) (_ False)))
+
+  (declare sql-error-replica-not-authoritative? (SqlError -> Boolean))
+  (define (sql-error-replica-not-authoritative? err)
+    (match err ((SqlReplicaNotAuthoritative _) True) (_ False)))
+
+  (declare sql-error-distinct-code (SqlError -> I64))
+  (define (sql-error-distinct-code err)
+    "Map `SqlError` to its certified Domain 20 ACL2 distinct error code (`0..8`, never collapsed)."
+    (match err
+      ((SqlRowLimit _)
+       (lisp (-> I64) () (fk:sqlcfg-error-tag-distinct-code :row-limit)))
+      ((SqlMaintenanceRequired _)
+       (lisp (-> I64) () (fk:sqlcfg-error-tag-distinct-code :maintenance-required)))
+      ((SqlReplicaNotAuthoritative _)
+       (lisp (-> I64) () (fk:sqlcfg-error-tag-distinct-code :replica-not-authoritative)))
+      ((SqlCommitOutcomeUnknown _)
+       (lisp (-> I64) () (fk:sqlcfg-error-tag-distinct-code :commit-outcome-unknown)))
+      ((SqlMvccConflict _)
+       (lisp (-> I64) () (fk:sqlcfg-error-tag-distinct-code :conflict)))
+      ((SqlInvalidConfig _)
+       (lisp (-> I64) () (fk:sqlcfg-error-tag-distinct-code :configuration)))
+      ((SqlMemoryUnderbudget _)
+       (lisp (-> I64) () (fk:sqlcfg-error-tag-distinct-code :memory)))
+      (_
+       (lisp (-> I64) () (fk:sqlcfg-error-tag-distinct-code :protocol)))))
+
   (declare sql-error-retryable? (SqlError -> Boolean))
   (define (sql-error-retryable? err) (sql-error-mvcc-conflict? err)))
 
@@ -69,7 +105,49 @@
   (:rt           eff:RuntimeHandle :accessor %sql-pool-rt)
   (:id           :u64              :accessor sql-pool-id)
   (:url          :string           :accessor sql-pool-url)
-  (:mvcc-enabled :bool             :accessor sql-pool-mvcc-enabled?))
+  (:mvcc-enabled :bool             :accessor sql-pool-mvcc-enabled?)
+  (:read-only    :bool             :accessor sql-pool-read-only?))
+
+(eff:def-record SqlPragma (:prefix sql-pragma :make make-sql-pragma)
+  (:key   :string)
+  (:value :string))
+
+(eff:def-record SqlPoolOpenConfig (:prefix sql-pool-open-config :make make-sql-pool-open-config)
+  (:url                        :string)
+  (:vfs                        :string)
+  (:encryption-cipher          :string)
+  (:encryption-hexkey          :string)
+  (:sync-remote-url            :string)
+  (:sync-auth-token            :string)
+  (:sync-client-name           :string)
+  (:pragmas                    (:list SqlPragma))
+  (:busy-timeout-ms            :u64)
+  (:acquire-timeout-ms         :u64)
+  (:idle-timeout-ms            :u64)
+  (:max-lifetime-ms            :u64)
+  (:sync-long-poll-timeout-ms  :u64)
+  (:max-connections            :u32)
+  (:min-connections            :u32)
+  (:flags                      :u32)
+  (:experimental-features-mask :u32)
+  (:statement-cache-capacity   :u32)
+  (:sync-flags                 :u32)
+  (:prepared-sessions          :u32)
+  (:prepared-row-lanes         :u32)
+  (:prepared-rows-per-lane     :u32)
+  (:max-rows-limit             :u32))
+
+(coalton-toplevel
+  (declare default-sql-pool-open-config (String -> SqlPoolOpenConfig))
+  (define (default-sql-pool-open-config url)
+    (make-sql-pool-open-config
+     url "" "" "" "" "" "" Nil
+     5000 0 0 0 0
+     4 0
+     (lisp (-> U32) ()
+       (cl:logior ffi:+mandrill-sql-flag-create-if-missing+
+                  ffi:+mandrill-sql-flag-foreign-keys+))
+     0 100 0 0 0 0 0)))
 
 (eff:def-record SqlTx (:sealed cl:t :prefix sql-tx)
   (:rt   eff:RuntimeHandle :accessor %sql-tx-rt)
@@ -82,15 +160,74 @@
   (:row-count :u32              :accessor sql-rowset-row-count)
   (:col-count :u32              :accessor sql-rowset-col-count))
 
+(eff:def-record SqlCursor (:sealed cl:t :prefix sql-cursor)
+  (:rt          eff:RuntimeHandle :accessor %sql-cursor-rt)
+  (:id          :u64              :accessor sql-cursor-id)
+  (:max-rows    :u64              :accessor sql-cursor-max-rows)
+  (:yielded-ref (eff:Ref U64)     :accessor %sql-cursor-yielded-ref))
+
 (eff:def-record SqlExecResult (:prefix sql-exec :make make-sql-exec-result)
   (:rows-affected     :u64)
   (:last-insert-rowid :i64))
+
+(eff:def-enum SqlMigrationDirection (:prefix sql-migration-direction
+                                     :code-type :u32
+                                     :sql cl:nil
+                                     :html cl:nil)
+  (SqlMigUp   "up"   :code ffi:+mandrill-sql-mig-dir-up+)
+  (SqlMigDown "down" :code ffi:+mandrill-sql-mig-dir-down+))
+
+(eff:def-record MigrationSpecV2 (:prefix migration-spec-v2 :make make-migration-spec-v2)
+  (:version     :i64)
+  (:description :string)
+  (:up-sql      :string)
+  (:down-sql    :string)
+  (:reversible  :bool :accessor migration-spec-v2-reversible?)
+  (:no-tx       :bool :accessor migration-spec-v2-no-tx?))
+
+(eff:def-record DirtyMigrationInfo (:prefix dirty-migration :make make-dirty-migration-info)
+  (:has-dirty :bool                 :accessor dirty-migration-has-dirty?)
+  (:direction SqlMigrationDirection :accessor dirty-migration-direction)
+  (:version   :i64)
+  (:name      :string)
+  (:checksum  :string))
 
 (eff:def-record SqlMigrationPlan (:prefix sql-migration-plan :make make-sql-migration-plan)
   (:id            :u64)
   (:pending-count :u64)
   (:has-dirty     :bool       :accessor sql-migration-plan-has-dirty?)
   (:dirty-version (:opt :i64) :accessor sql-migration-plan-dirty-version))
+
+(eff:def-record MigrationPlanDetail (:prefix migration-plan-detail :make make-migration-plan-detail)
+  (:id            :u64)
+  (:pending-count :u64)
+  (:dirty         DirtyMigrationInfo)
+  (:down-versions (:list :i64)))
+
+(eff:def-record SqlObservationSnapshot (:prefix sql-obs :make make-sql-observation-snapshot)
+  (:completed            :u64)
+  (:succeeded            :u64)
+  (:failed               :u64)
+  (:defected             :u64)
+  (:interrupted          :u64)
+  (:cleanup-failed       :u64)
+  (:diagnostics-recorded :u64)
+  (:last-duration-ns     :u64)
+  (:last-result-count    :u64)
+  (:has-last-result-count :bool :accessor sql-obs-has-last-result-count?)
+  (:last-operation       :u32)
+  (:op-counts            (:list :u64)))
+
+(eff:def-record SqlVerificationQuery (:prefix sql-verification-query :make make-sql-verification-query)
+  (:name                  :string)
+  (:sql                   :string)
+  (:check-expected-params :bool :accessor sql-verification-query-check-expected-params?)
+  (:expected-params       :u32))
+
+(eff:def-record SqlVerificationReport (:prefix sql-verification-report :make make-sql-verification-report)
+  (:migrations-applied     :u64)
+  (:queries-verified       :u64)
+  (:reversibility-verified :bool :accessor sql-verification-report-reversibility-verified?))
 
 (eff:def-record SqlMigrationEntry (:prefix sql-migration :make make-sql-migration-entry)
   (:version     :i64)
@@ -102,6 +239,15 @@
 
 (eff:def-record MigrationCatalog (:sealed cl:t :prefix migration-catalog :make make-migration-catalog)
   (:entries (:list SqlMigrationEntry)))
+
+(coalton-toplevel
+  (declare migration-spec-v2-from-entry (SqlMigrationEntry -> MigrationSpecV2))
+  (define (migration-spec-v2-from-entry (SqlMigrationEntry ver desc up down rev no-tx))
+    (make-migration-spec-v2 ver desc up down rev no-tx))
+
+  (declare migration-catalog->v2 (MigrationCatalog -> (List MigrationSpecV2)))
+  (define (migration-catalog->v2 catalog)
+    (map migration-spec-v2-from-entry (migration-catalog-entries catalog))))
 
 ;; Zero-JSON bound parameters & codecs -----------------------------------------
 

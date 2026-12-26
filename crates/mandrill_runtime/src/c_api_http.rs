@@ -4,14 +4,15 @@
 
 use crate::abi::{
     MandrillBorrowedSlice, MandrillHeaderPair, MandrillHttpRequestHead, MandrillHttpResponseHead,
-    MandrillPipelineStageSpec, MandrillRouteSpec, MandrillRuntime, MandrillStatus,
-    MandrillSubsystem,
+    MandrillMultipartPolicy, MandrillPipelineStageSpec, MandrillRouteSpec, MandrillRuntime,
+    MandrillServerConfig, MandrillSsePolicy, MandrillStatus, MandrillSubsystem, MandrillWsOptions,
 };
 use crate::ffi::{
-    read_bytes, read_slice_utf8, read_utf8, run_ffi, run_ffi_rt, write_out_bytes,
-    OutBuf, write_out_scalar, write_out_str, write_two_out_bytes,
+    OutBuf, read_bytes, read_slice_utf8, read_utf8, run_ffi, run_ffi_rt, write_out_bytes,
+    write_out_scalar, write_out_str, write_two_out_bytes,
 };
-use crate::http_helpers;
+use crate::http_helpers::{self, MultipartBounds};
+use std::fmt::Write as _;
 
 unsafe fn read_header_pairs<'a>(
     ptr: *const MandrillHeaderPair,
@@ -938,9 +939,9 @@ pub unsafe extern "C" fn mandrill_ws_send_ping(
 ) -> i32 {
     // SAFETY: pointer validity guaranteed by caller.
     unsafe {
-        run_ffi_rt(runtime, MandrillSubsystem::Server, |rt| {
+        run_ffi_rt(runtime, MandrillSubsystem::Server, |_rt| {
             let data = read_bytes(data_ptr, data_len).map_err(|st| (st, "invalid WS ping"))?;
-            rt.server.ws_send_ping(conn_id, data)
+            crate::http::ServerState::ws_send_ping(conn_id, data)
         })
     }
 }
@@ -958,9 +959,9 @@ pub unsafe extern "C" fn mandrill_ws_send_pong(
 ) -> i32 {
     // SAFETY: pointer validity guaranteed by caller.
     unsafe {
-        run_ffi_rt(runtime, MandrillSubsystem::Server, |rt| {
+        run_ffi_rt(runtime, MandrillSubsystem::Server, |_rt| {
             let data = read_bytes(data_ptr, data_len).map_err(|st| (st, "invalid WS pong"))?;
-            rt.server.ws_send_pong(conn_id, data)
+            crate::http::ServerState::ws_send_pong(conn_id, data)
         })
     }
 }
@@ -983,6 +984,740 @@ pub unsafe extern "C" fn mandrill_ws_close(
             let reason =
                 read_utf8(reason_ptr, reason_len).map_err(|st| (st, "invalid WS close reason"))?;
             rt.server.ws_close(conn_id, close_code, reason)
+        })
+    }
+}
+
+// ===========================================================================
+// Phase R11: PreparedServer Config, WebSocketOptions, 4-Phase Pipeline,
+// Trailers, File Delivery, Multipart, Validators, Representations, SSE, Problem
+// ===========================================================================
+
+/// Configure `PreparedServer` limits, protocols, timeouts, overload, and pools before listen.
+///
+/// # Safety
+/// `runtime` and `config` must be valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mandrill_server_configure(
+    runtime: *mut MandrillRuntime,
+    config: *const MandrillServerConfig,
+) -> i32 {
+    // SAFETY: pointer validity guaranteed by caller.
+    unsafe {
+        run_ffi_rt(runtime, MandrillSubsystem::Server, |rt| {
+            if config.is_null() {
+                return Err((MandrillStatus::InvalidArg, "null MandrillServerConfig"));
+            }
+            rt.server.configure_server(&*config)
+        })
+    }
+}
+
+/// Snapshot the currently active `MandrillServerConfig`.
+///
+/// # Safety
+/// `runtime` and `out_config` must be valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mandrill_server_current_config(
+    runtime: *mut MandrillRuntime,
+    out_config: *mut MandrillServerConfig,
+) -> i32 {
+    // SAFETY: pointer validity guaranteed by caller.
+    unsafe {
+        run_ffi_rt(runtime, MandrillSubsystem::Server, |rt| {
+            let cfg = rt.server.current_server_config();
+            write_out_scalar(out_config, cfg).map_err(|st| (st, "null out_config"))
+        })
+    }
+}
+
+/// Configure bounded `WebSocketOptions` and offered subprotocols before listen.
+///
+/// # Safety
+/// `runtime` and `opts` (including `protocols_ptr..protocol_count`) must be valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mandrill_server_configure_ws_options(
+    runtime: *mut MandrillRuntime,
+    opts: *const MandrillWsOptions,
+) -> i32 {
+    // SAFETY: pointer validity guaranteed by caller.
+    unsafe {
+        run_ffi_rt(runtime, MandrillSubsystem::Server, |rt| {
+            if opts.is_null() {
+                return Err((MandrillStatus::InvalidArg, "null MandrillWsOptions"));
+            }
+            let raw = &*opts;
+            let count = usize::try_from(raw.protocol_count)
+                .map_err(|_| (MandrillStatus::InvalidArg, "protocol_count overflow"))?;
+            let protos = read_borrowed_utf8_list(raw.protocols_ptr, count)
+                .map_err(|st| (st, "invalid ws subprotocol list"))?;
+            rt.server.configure_ws_options(raw, &protos)
+        })
+    }
+}
+
+/// Configure active `MultipartPolicy` bounds on `runtime`.
+///
+/// # Safety
+/// `runtime` and `policy` must be valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mandrill_server_configure_multipart_policy(
+    runtime: *mut MandrillRuntime,
+    policy: *const MandrillMultipartPolicy,
+) -> i32 {
+    // SAFETY: pointer validity guaranteed by caller.
+    unsafe {
+        run_ffi_rt(runtime, MandrillSubsystem::Server, |rt| {
+            if policy.is_null() {
+                return Err((MandrillStatus::InvalidArg, "null MandrillMultipartPolicy"));
+            }
+            rt.server.configure_multipart_policy(&*policy)
+        })
+    }
+}
+
+/// Configure active `SsePolicy` bounds on `runtime`.
+///
+/// # Safety
+/// `runtime` and `policy` must be valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mandrill_server_configure_sse_policy(
+    runtime: *mut MandrillRuntime,
+    policy: *const MandrillSsePolicy,
+) -> i32 {
+    // SAFETY: pointer validity guaranteed by caller.
+    unsafe {
+        run_ffi_rt(runtime, MandrillSubsystem::Server, |rt| {
+            if policy.is_null() {
+                return Err((MandrillStatus::InvalidArg, "null MandrillSsePolicy"));
+            }
+            rt.server.configure_sse_policy(&*policy)
+        })
+    }
+}
+
+/// Register RFC 9110 §13.2.2 `ResourceValidators` for `route_id` (`0` = global default).
+///
+/// # Safety
+/// `runtime` and optional `etag_ptr..etag_len` must be valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mandrill_server_register_route_validators(
+    runtime: *mut MandrillRuntime,
+    route_id: u32,
+    exists: u32,
+    etag_ptr: *const u8,
+    etag_len: usize,
+    has_last_modified: u32,
+    last_modified_unix_secs: i64,
+) -> i32 {
+    // SAFETY: pointer validity guaranteed by caller.
+    unsafe {
+        run_ffi_rt(runtime, MandrillSubsystem::Server, |rt| {
+            let etag_raw =
+                read_utf8(etag_ptr, etag_len).map_err(|st| (st, "invalid UTF-8 ETag"))?;
+            let etag = (!etag_raw.is_empty()).then_some(etag_raw);
+            let lm = (has_last_modified != 0).then_some(last_modified_unix_secs);
+            rt.server
+                .register_route_validators(route_id, exists != 0, etag, lm)
+        })
+    }
+}
+
+/// Read total `OnExit` completions observed by `ServerPolicy::on_exit`.
+///
+/// # Safety
+/// `runtime` and `out_count` must be valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mandrill_server_on_exit_count(
+    runtime: *mut MandrillRuntime,
+    out_count: *mut u64,
+) -> i32 {
+    // SAFETY: pointer validity guaranteed by caller.
+    unsafe {
+        run_ffi_rt(runtime, MandrillSubsystem::Server, |rt| {
+            write_out_scalar(out_count, rt.server.on_exit_count())
+                .map_err(|st| (st, "null out_count"))
+        })
+    }
+}
+
+/// Drain recorded `OnExit` completions as newline-delimited TSV lines.
+///
+/// # Safety
+/// `runtime` and output buffer pointers must be valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mandrill_server_drain_on_exit_log(
+    runtime: *mut MandrillRuntime,
+    out_ptr: *mut u8,
+    out_cap: usize,
+    out_len: *mut usize,
+) -> i32 {
+    // SAFETY: pointer validity guaranteed by caller.
+    unsafe {
+        run_ffi_rt(runtime, MandrillSubsystem::Server, |rt| {
+            let entries = rt.server.drain_on_exit_log();
+            let mut text = String::new();
+            for rec in &entries {
+                let committed = u8::from(rec.committed);
+                let stages = rec.stage_keys.join(",");
+                let _ = writeln!(
+                    text,
+                    "{}\t{}\t{}\t{}\t{committed}\t{stages}",
+                    rec.method, rec.path, rec.outcome, rec.body_outcome
+                );
+            }
+            write_out_str(&text, out_ptr, out_cap, out_len)
+                .map_err(|st| (st, "on_exit_log buffer underbudget"))
+        })
+    }
+}
+
+/// Linearly settle an active HTTP request with finite bytes and HTTP trailers.
+///
+/// # Safety
+/// `runtime`, `head`, body slice, and trailer header pairs must be valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mandrill_http_respond_with_trailers(
+    runtime: *mut MandrillRuntime,
+    request_id: u64,
+    head: *const MandrillHttpResponseHead,
+    body_ptr: *const u8,
+    body_len: usize,
+    trailers_ptr: *const MandrillHeaderPair,
+    trailer_count: usize,
+) -> i32 {
+    // SAFETY: pointer validity guaranteed by caller.
+    unsafe {
+        run_ffi_rt(runtime, MandrillSubsystem::Server, |rt| {
+            if head.is_null() {
+                return Err((MandrillStatus::InvalidArg, "null MandrillHttpResponseHead"));
+            }
+            let h = &*head;
+            let hdr_cnt = usize::try_from(h.header_count)
+                .map_err(|_| (MandrillStatus::InvalidArg, "header_count overflow"))?;
+            let headers = read_header_pairs(h.headers_ptr, hdr_cnt)
+                .map_err(|st| (st, "invalid response headers"))?
+                .into_iter()
+                .map(|(k, v)| (k.to_owned(), v.to_owned()))
+                .collect();
+            let content_type = read_slice_utf8(h.content_type)
+                .map_err(|st| (st, "invalid content_type"))?
+                .to_owned();
+            let body = read_bytes(body_ptr, body_len)
+                .map_err(|st| (st, "invalid response body"))?
+                .to_vec();
+            let trailers: Vec<(String, String)> = read_header_pairs(trailers_ptr, trailer_count)
+                .map_err(|st| (st, "invalid response trailers"))?
+                .into_iter()
+                .map(|(k, v)| (k.to_owned(), v.to_owned()))
+                .collect();
+            rt.server.respond_with_trailers(
+                request_id,
+                crate::http::ResponsePayload {
+                    status_code: h.status_code,
+                    flags: h.flags,
+                    headers,
+                    content_type,
+                    body,
+                },
+                &trailers,
+            )
+        })
+    }
+}
+
+/// Linearly settle an active HTTP request with file delivery (`reply! { file_path(...) }`).
+///
+/// # Safety
+/// `runtime`, path, `content_type`, and headers must be valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mandrill_http_respond_file_path(
+    runtime: *mut MandrillRuntime,
+    request_id: u64,
+    path_ptr: *const u8,
+    path_len: usize,
+    content_type_ptr: *const u8,
+    content_type_len: usize,
+    headers_ptr: *const MandrillHeaderPair,
+    header_count: usize,
+) -> i32 {
+    // SAFETY: pointer validity guaranteed by caller.
+    unsafe {
+        run_ffi_rt(runtime, MandrillSubsystem::Server, |rt| {
+            let path = read_utf8(path_ptr, path_len).map_err(|st| (st, "invalid file path"))?;
+            let ct = read_utf8(content_type_ptr, content_type_len)
+                .map_err(|st| (st, "invalid file content_type"))?;
+            let headers = read_header_pairs(headers_ptr, header_count)
+                .map_err(|st| (st, "invalid file headers"))?
+                .into_iter()
+                .map(|(k, v)| (k.to_owned(), v.to_owned()))
+                .collect();
+            rt.server.respond_file_path(request_id, path, ct, headers)
+        })
+    }
+}
+
+/// Emit optional HTTP trailers and finish a streaming response.
+///
+/// # Safety
+/// `runtime` and trailer pairs must be valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mandrill_http_stream_finish_with_trailers(
+    runtime: *mut MandrillRuntime,
+    request_id: u64,
+    trailers_ptr: *const MandrillHeaderPair,
+    trailer_count: usize,
+) -> i32 {
+    // SAFETY: pointer validity guaranteed by caller.
+    unsafe {
+        run_ffi_rt(runtime, MandrillSubsystem::Server, |rt| {
+            let trailers: Vec<(String, String)> = read_header_pairs(trailers_ptr, trailer_count)
+                .map_err(|st| (st, "invalid stream trailers"))?
+                .into_iter()
+                .map(|(k, v)| (k.to_owned(), v.to_owned()))
+                .collect();
+            rt.server.stream_finish_with_trailers(request_id, &trailers)
+        })
+    }
+}
+
+/// Validate `BodyStatus` (`0`), `ProblemStatus` (`1`), or `RedirectStatus` (`2`).
+#[unsafe(no_mangle)]
+pub extern "C" fn mandrill_server_validate_status(kind: u32, code: u16) -> i32 {
+    run_ffi(|| match kind {
+        0 => http_helpers::validate_body_status(code).map(|_| ()),
+        1 => http_helpers::validate_problem_status(code).map(|_| ()),
+        2 => http_helpers::validate_redirect_status(code).map(|_| ()),
+        _ => Err(MandrillStatus::InvalidArg),
+    })
+}
+
+/// Evaluate RFC 9110 §13.2.2 `ResourceValidators` precedence against request headers.
+///
+/// # Safety
+/// All slices, header pairs, and output pointers must be valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mandrill_server_evaluate_validators(
+    method_ptr: *const u8,
+    method_len: usize,
+    exists: u32,
+    etag_ptr: *const u8,
+    etag_len: usize,
+    has_last_modified: u32,
+    last_modified_secs: i64,
+    req_headers_ptr: *const MandrillHeaderPair,
+    req_header_count: usize,
+    out_decision: *mut u32,
+    out_status: *mut u16,
+    out_headers_ptr: *mut u8,
+    out_headers_cap: usize,
+    out_headers_len: *mut usize,
+) -> i32 {
+    run_ffi(|| {
+        // SAFETY: pointer validity guaranteed by caller.
+        unsafe {
+            let method = read_utf8(method_ptr, method_len)?;
+            let etag_s = read_utf8(etag_ptr, etag_len)?;
+            let etag = (!etag_s.is_empty()).then_some(etag_s);
+            let lm = (has_last_modified != 0).then_some(last_modified_secs);
+            let headers = read_header_pairs(req_headers_ptr, req_header_count)?;
+            let res = http_helpers::evaluate_resource_validators(
+                method,
+                exists != 0,
+                etag,
+                lm,
+                &headers,
+            )?;
+            write_out_scalar(out_decision, res.decision)?;
+            write_out_scalar(out_status, res.status_code)?;
+            write_out_str(&res.headers_text, out_headers_ptr, out_headers_cap, out_headers_len)
+        }
+    })
+}
+
+/// Negotiate `Representations` (`Vary: Accept, Accept-Language`, `HEAD` skip, `406`).
+///
+/// # Safety
+/// All slices, pairs, and output buffers must be valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mandrill_server_negotiate_representation(
+    method_ptr: *const u8,
+    method_len: usize,
+    offers_ptr: *const MandrillHeaderPair,
+    offer_count: usize,
+    req_headers_ptr: *const MandrillHeaderPair,
+    req_header_count: usize,
+    out_matched: *mut u32,
+    out_index: *mut usize,
+    out_suppress_body: *mut u32,
+    out_ct_ptr: *mut u8,
+    out_ct_cap: usize,
+    out_ct_len: *mut usize,
+    out_lang_ptr: *mut u8,
+    out_lang_cap: usize,
+    out_lang_len: *mut usize,
+) -> i32 {
+    run_ffi(|| {
+        // SAFETY: pointer validity guaranteed by caller.
+        unsafe {
+            let method = read_utf8(method_ptr, method_len)?;
+            let raw_offers = read_header_pairs(offers_ptr, offer_count)?;
+            let offers: Vec<(&str, Option<&str>)> = raw_offers
+                .iter()
+                .map(|&(media, lang)| (media, (!lang.is_empty()).then_some(lang)))
+                .collect();
+            let req_hdrs = read_header_pairs(req_headers_ptr, req_header_count)?;
+            let res = http_helpers::negotiate_representation(method, &offers, &req_hdrs)?;
+            write_out_scalar(out_matched, u32::from(res.matched))?;
+            write_out_scalar(out_index, res.index)?;
+            write_out_scalar(out_suppress_body, u32::from(res.suppress_body))?;
+            write_two_out_bytes(
+                &OutBuf {
+                    src: res.content_type.as_bytes(),
+                    ptr: out_ct_ptr,
+                    cap: out_ct_cap,
+                    len: out_ct_len,
+                },
+                &OutBuf {
+                    src: res.content_language.as_bytes(),
+                    ptr: out_lang_ptr,
+                    cap: out_lang_cap,
+                    len: out_lang_len,
+                },
+            )
+        }
+    })
+}
+
+/// Encode a bounded `SseRecord` strictly via `effect_server::SsePolicy` & `SseRecord`.
+///
+/// # Safety
+/// `policy`, optional field slices, `data`, and output buffers must be valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mandrill_server_encode_sse_record(
+    policy: *const MandrillSsePolicy,
+    has_event: u32,
+    event_ptr: *const u8,
+    event_len: usize,
+    has_id: u32,
+    id_ptr: *const u8,
+    id_len: usize,
+    has_retry: u32,
+    retry_ms: u64,
+    data_ptr: *const u8,
+    data_len: usize,
+    out_ptr: *mut u8,
+    out_cap: usize,
+    out_len: *mut usize,
+) -> i32 {
+    run_ffi(|| {
+        // SAFETY: pointer validity guaranteed by caller.
+        unsafe {
+            if policy.is_null() {
+                return Err(MandrillStatus::InvalidArg);
+            }
+            let p = &*policy;
+            let event = if has_event != 0 {
+                Some(read_utf8(event_ptr, event_len)?)
+            } else {
+                None
+            };
+            let id = if has_id != 0 {
+                Some(read_utf8(id_ptr, id_len)?)
+            } else {
+                None
+            };
+            let retry = (has_retry != 0).then_some(retry_ms);
+            let data = read_utf8(data_ptr, data_len)?;
+            let encoded = http_helpers::encode_sse_record(
+                p.frame_bytes,
+                p.cursor_bytes,
+                event,
+                id,
+                retry,
+                data,
+            )?;
+            write_out_bytes(&encoded, out_ptr, out_cap, out_len)
+        }
+    })
+}
+
+/// Extract bounded `Last-Event-ID` cursor via `effect_server::sse_cursor`.
+///
+/// # Safety
+/// `policy`, request headers, and output buffers must be valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mandrill_server_extract_sse_cursor(
+    policy: *const MandrillSsePolicy,
+    req_headers_ptr: *const MandrillHeaderPair,
+    req_header_count: usize,
+    out_found: *mut u32,
+    out_ptr: *mut u8,
+    out_cap: usize,
+    out_len: *mut usize,
+) -> i32 {
+    run_ffi(|| {
+        // SAFETY: pointer validity guaranteed by caller.
+        unsafe {
+            if policy.is_null() {
+                return Err(MandrillStatus::InvalidArg);
+            }
+            let p = &*policy;
+            let hdrs = read_header_pairs(req_headers_ptr, req_header_count)?;
+            let cursor = http_helpers::extract_sse_cursor(&hdrs, p.frame_bytes, p.cursor_bytes)?;
+            cursor.map_or_else(
+                || {
+                    write_out_scalar(out_found, 0)?;
+                    write_out_scalar(out_len, 0)
+                },
+                |val| {
+                    write_out_scalar(out_found, 1)?;
+                    write_out_str(&val, out_ptr, out_cap, out_len)
+                },
+            )
+        }
+    })
+}
+
+/// Encode an RFC 9457 `HttpProblem` JSON document via `effect_server::HttpProblem::write_json`.
+///
+/// # Safety
+/// All slices and output buffers must be valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mandrill_server_format_http_problem(
+    status: u16,
+    type_ptr: *const u8,
+    type_len: usize,
+    title_ptr: *const u8,
+    title_len: usize,
+    has_detail: u32,
+    detail_ptr: *const u8,
+    detail_len: usize,
+    has_instance: u32,
+    instance_ptr: *const u8,
+    instance_len: usize,
+    out_ptr: *mut u8,
+    out_cap: usize,
+    out_len: *mut usize,
+) -> i32 {
+    run_ffi(|| {
+        // SAFETY: pointer validity guaranteed by caller.
+        unsafe {
+            let type_uri = read_utf8(type_ptr, type_len)?;
+            let title = read_utf8(title_ptr, title_len)?;
+            let detail = if has_detail != 0 {
+                Some(read_utf8(detail_ptr, detail_len)?)
+            } else {
+                None
+            };
+            let instance = if has_instance != 0 {
+                Some(read_utf8(instance_ptr, instance_len)?)
+            } else {
+                None
+            };
+            let json =
+                http_helpers::format_http_problem_json(status, type_uri, title, detail, instance)?;
+            write_out_bytes(&json, out_ptr, out_cap, out_len)
+        }
+    })
+}
+
+/// Encode an RFC 9457 `ValidationProblem` JSON document via `ValidationProblem::write_json`.
+///
+/// # Safety
+/// All slices, pairs, and output buffers must be valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mandrill_server_format_validation_problem(
+    status: u16,
+    title_ptr: *const u8,
+    title_len: usize,
+    errors_ptr: *const MandrillHeaderPair,
+    error_count: usize,
+    out_ptr: *mut u8,
+    out_cap: usize,
+    out_len: *mut usize,
+) -> i32 {
+    run_ffi(|| {
+        // SAFETY: pointer validity guaranteed by caller.
+        unsafe {
+            let title = read_utf8(title_ptr, title_len)?;
+            let errs = read_header_pairs(errors_ptr, error_count)?;
+            let json = http_helpers::format_validation_problem_json(status, title, &errs)?;
+            write_out_bytes(&json, out_ptr, out_cap, out_len)
+        }
+    })
+}
+
+/// Strictly validate an RFC 6265 `Set-Cookie` header value.
+///
+/// # Safety
+/// Input and output slices must be valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mandrill_server_validate_set_cookie(
+    raw_ptr: *const u8,
+    raw_len: usize,
+    out_ptr: *mut u8,
+    out_cap: usize,
+    out_len: *mut usize,
+) -> i32 {
+    run_ffi(|| {
+        // SAFETY: pointer validity guaranteed by caller.
+        unsafe {
+            let raw = read_utf8(raw_ptr, raw_len)?;
+            let valid = http_helpers::validate_set_cookie_header(raw)?;
+            write_out_str(&valid, out_ptr, out_cap, out_len)
+        }
+    })
+}
+
+/// Format a validated RFC 6265 deletion `Set-Cookie` header value.
+///
+/// # Safety
+/// All slices and output buffers must be valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mandrill_server_format_deletion_cookie(
+    name_ptr: *const u8,
+    name_len: usize,
+    path_ptr: *const u8,
+    path_len: usize,
+    has_domain: u32,
+    domain_ptr: *const u8,
+    domain_len: usize,
+    secure: u32,
+    http_only: u32,
+    has_same_site: u32,
+    same_site_ptr: *const u8,
+    same_site_len: usize,
+    out_ptr: *mut u8,
+    out_cap: usize,
+    out_len: *mut usize,
+) -> i32 {
+    run_ffi(|| {
+        // SAFETY: pointer validity guaranteed by caller.
+        unsafe {
+            let name = read_utf8(name_ptr, name_len)?;
+            let path = read_utf8(path_ptr, path_len)?;
+            let domain = if has_domain != 0 {
+                Some(read_utf8(domain_ptr, domain_len)?)
+            } else {
+                None
+            };
+            let same_site = if has_same_site != 0 {
+                Some(read_utf8(same_site_ptr, same_site_len)?)
+            } else {
+                None
+            };
+            let formatted = http_helpers::format_deletion_cookie(
+                name,
+                path,
+                domain,
+                secure != 0,
+                http_only != 0,
+                same_site,
+            )?;
+            write_out_str(&formatted, out_ptr, out_cap, out_len)
+        }
+    })
+}
+
+/// Resolve an RFC 9110 single byte-range (`Range` + `If-Range`) via `effect_server`.
+///
+/// # Safety
+/// All slices and output pointers must be valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mandrill_server_resolve_byte_range(
+    has_range: u32,
+    range_ptr: *const u8,
+    range_len: usize,
+    has_if_range: u32,
+    if_range_ptr: *const u8,
+    if_range_len: usize,
+    has_etag: u32,
+    etag_ptr: *const u8,
+    etag_len: usize,
+    has_last_modified: u32,
+    last_modified_secs: i64,
+    total_len: u64,
+    out_kind: *mut u32,
+    out_start: *mut u64,
+    out_end: *mut u64,
+    out_cr_ptr: *mut u8,
+    out_cr_cap: usize,
+    out_cr_len: *mut usize,
+) -> i32 {
+    run_ffi(|| {
+        // SAFETY: pointer validity guaranteed by caller.
+        unsafe {
+            let range = if has_range != 0 {
+                Some(read_utf8(range_ptr, range_len)?)
+            } else {
+                None
+            };
+            let if_range = if has_if_range != 0 {
+                Some(read_utf8(if_range_ptr, if_range_len)?)
+            } else {
+                None
+            };
+            let etag = if has_etag != 0 {
+                Some(read_utf8(etag_ptr, etag_len)?)
+            } else {
+                None
+            };
+            let lm = (has_last_modified != 0).then_some(last_modified_secs);
+            let res =
+                http_helpers::resolve_file_byte_range(range, if_range, etag, lm, total_len)?;
+            write_out_scalar(out_kind, res.kind)?;
+            write_out_scalar(out_start, res.start)?;
+            write_out_scalar(out_end, res.end)?;
+            write_out_str(&res.content_range, out_cr_ptr, out_cr_cap, out_cr_len)
+        }
+    })
+}
+
+/// Parse a `multipart/form-data` payload under `MultipartPolicy` via `effect_server`.
+///
+/// # Safety
+/// `runtime`, `policy`, content-type, body, and output buffers must be valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mandrill_server_parse_multipart(
+    runtime: *mut MandrillRuntime,
+    policy: *const MandrillMultipartPolicy,
+    content_type_ptr: *const u8,
+    content_type_len: usize,
+    body_ptr: *const u8,
+    body_len: usize,
+    out_ptr: *mut u8,
+    out_cap: usize,
+    out_len: *mut usize,
+) -> i32 {
+    // SAFETY: pointer validity guaranteed by caller.
+    unsafe {
+        run_ffi_rt(runtime, MandrillSubsystem::Server, |rt| {
+            if policy.is_null() {
+                return Err((MandrillStatus::InvalidArg, "null MandrillMultipartPolicy"));
+            }
+            let p = &*policy;
+            let ct = read_utf8(content_type_ptr, content_type_len)
+                .map_err(|st| (st, "invalid multipart content_type"))?;
+            let body = read_bytes(body_ptr, body_len)
+                .map_err(|st| (st, "invalid multipart body"))?;
+            let packed = http_helpers::parse_multipart_packed(
+                rt,
+                ct,
+                body,
+                MultipartBounds {
+                    body_bytes: p.body_bytes,
+                    part_bytes: p.part_bytes,
+                    header_bytes: p.header_bytes,
+                    max_headers: p.max_headers,
+                    parts: p.parts,
+                    field_bytes: p.field_bytes,
+                    memory_bytes: p.memory_bytes,
+                },
+            )
+            .map_err(|st| (st, "multipart parse rejected"))?;
+            write_out_bytes(&packed, out_ptr, out_cap, out_len)
+                .map_err(|st| (st, "multipart output buffer underbudget"))
         })
     }
 }

@@ -112,7 +112,9 @@ fn_params_excessive_bools = "forbid"
 must_use_candidate = "forbid"
 unwrap_used = "forbid"
 expect_used = "forbid"
-panic = "forbid"
+# `crates/effect` has 2 audited `#[expect(clippy::panic)]` trait impls (`Clone`, `RawWaker`);
+# `crates/mandrill_runtime` enforces `#![forbid(clippy::panic)]` at crate root.
+panic = "deny"
 print_stdout = "deny"
 print_stderr = "forbid"
 dbg_macro = "forbid"

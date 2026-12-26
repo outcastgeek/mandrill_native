@@ -15,6 +15,11 @@ pub use prepared_clock::{
     PreparedTokioSleepWithContext,
 };
 
+/// Native Tokio runtime construction types accepted by [`RuntimeOwner`] and `effect_server::HasTokio`.
+pub mod native {
+    pub use tokio::runtime::{Builder, Handle, Runtime};
+}
+
 use effect::memory::{FramePool, MemoryError, SharedFrameValue, WeakFrameValue};
 use effect::{
     AdmissionCapacity, BlockingExecutor, Cancellation, Clock, ClockError, ClockFuture, ClockTick,

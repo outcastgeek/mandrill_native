@@ -48,6 +48,12 @@
    #:+mandrill-status-internal-defect+
    #:+mandrill-status-abi-mismatch+
    #:+mandrill-status-subsystem-disabled+
+   #:+mandrill-status-row-limit+
+   #:+mandrill-status-maintenance-required+
+   #:+mandrill-status-replica-not-authoritative+
+   #:+mandrill-status-requires-two-factor+
+   #:+mandrill-status-missing-capability+
+   #:+mandrill-status-stale-grant+
 
    ;; `MandrillSubsystem` constants
    #:+mandrill-subsystem-runtime+
@@ -96,6 +102,43 @@
    #:+mandrill-event-flag-sql-tx+
    #:+mandrill-event-flag-sql-exec-summary+
    #:+mandrill-event-flag-sql-migration-plan+
+   #:+mandrill-event-flag-sql-cursor+
+   ;; Phase R13 SQL flags, experimental mask, sync flags, migration dir, & op kinds
+   #:+mandrill-sql-flag-mvcc+
+   #:+mandrill-sql-flag-read-only+
+   #:+mandrill-sql-flag-create-if-missing+
+   #:+mandrill-sql-flag-shared-cache+
+   #:+mandrill-sql-flag-immutable+
+   #:+mandrill-sql-flag-test-before-acquire+
+   #:+mandrill-sql-flag-foreign-keys+
+   #:+mandrill-sql-flag-log-statements+
+   #:+mandrill-sql-flag-log-slow-statements+
+   #:+mandrill-sql-flags-valid-mask+
+   #:+mandrill-sql-exp-attach+
+   #:+mandrill-sql-exp-custom-types+
+   #:+mandrill-sql-exp-generated-columns+
+   #:+mandrill-sql-exp-index-method+
+   #:+mandrill-sql-exp-materialized-views+
+   #:+mandrill-sql-exp-multiprocess-wal+
+   #:+mandrill-sql-exp-mvcc-passive-checkpoint+
+   #:+mandrill-sql-exp-vacuum+
+   #:+mandrill-sql-exp-without-rowid+
+   #:+mandrill-sql-exp-valid-mask+
+   #:+mandrill-sql-sync-flag-bootstrap-if-empty+
+   #:+mandrill-sql-sync-flag-logical-mvcc-pull+
+   #:+mandrill-sql-sync-flag-page-stream-pull+
+   #:+mandrill-sql-sync-flags-valid-mask+
+   #:+mandrill-sql-mig-dir-up+
+   #:+mandrill-sql-mig-dir-down+
+   #:+mandrill-sql-op-execute+
+   #:+mandrill-sql-op-query+
+   #:+mandrill-sql-op-first+
+   #:+mandrill-sql-op-scalar+
+   #:+mandrill-sql-op-fold+
+   #:+mandrill-sql-op-batch+
+   #:+mandrill-sql-op-transaction+
+   #:+mandrill-sql-op-savepoint+
+   #:+mandrill-sql-op-migration+
    #:+mandrill-sql-tx-concurrent+
    #:+mandrill-sql-tx-deferred+
    #:+mandrill-sql-tx-immediate+
@@ -131,6 +174,20 @@
    #:+mandrill-cookie-same-site-lax+
    #:+mandrill-cookie-same-site-strict+
    #:+mandrill-cookie-same-site-none+
+   #:+mandrill-identity-ui-register+
+   #:+mandrill-identity-ui-login+
+   #:+mandrill-identity-ui-logout+
+   #:+mandrill-identity-ui-forgot-password+
+   #:+mandrill-identity-ui-reset-password+
+   #:+mandrill-identity-ui-resend-confirmation-email+
+   #:+mandrill-identity-ui-confirm-email+
+   #:+mandrill-identity-ui-manage-info+
+   #:+mandrill-identity-ui-manage-two-factor+
+   #:+mandrill-identity-ui-manage-passkeys+
+   #:+mandrill-identity-ui-manage-external-logins+
+   #:+mandrill-identity-ui-manage-personal-data+
+   #:+mandrill-identity-ui-lockout+
+   #:+mandrill-identity-ui-access-denied+
    #:+mandrill-cms-cap-query-list+
    #:+mandrill-cms-cap-query-detail+
    #:+mandrill-cms-cap-execute-command+
@@ -143,6 +200,34 @@
    #:+mandrill-cms-flag-localized+
    #:+mandrill-cms-flag-attachments+
    #:+mandrill-cms-flag-public-seo+
+   ;; Phase R15 HTML constants (`html_abi.rs`)
+   #:+mandrill-html-slot-flag-none+
+   #:+mandrill-html-slot-flag-err-fallback+
+   #:+mandrill-html-slot-flag-timeout-fallback+
+   #:+mandrill-html-ui-sdk-component-count+
+   #:+mandrill-html-default-chunk-bytes+
+   #:+mandrill-shadow-root-open+
+   #:+mandrill-shadow-root-closed+
+   #:+mandrill-html-slot-fault-ok+
+   #:+mandrill-html-slot-fault-expected-error+
+   #:+mandrill-html-slot-fault-timeout+
+   #:+mandrill-html-slot-fault-die+
+   #:+mandrill-html-slot-fault-memory-error+
+   #:+mandrill-html-slot-fault-interrupted+
+   ;; Phase R15b CMS constants (`cms_abi.rs`)
+   #:+mandrill-cms-route-mode-default+
+   #:+mandrill-cms-route-mode-split+
+   #:+mandrill-cms-route-mode-unified+
+   #:+mandrill-cms-access-view+
+   #:+mandrill-cms-access-create+
+   #:+mandrill-cms-access-edit+
+   #:+mandrill-cms-access-delete+
+   #:+mandrill-cms-decision-allowed+
+   #:+mandrill-cms-decision-bypassed+
+   #:+mandrill-cms-decision-unauthorized+
+   #:+mandrill-cms-decision-forbidden-rbac+
+   #:+mandrill-cms-decision-forbidden-csrf+
+   #:+mandrill-cms-decision-stale-revision+
    #:+mandrill-route-flag-traverse+
    #:+mandrill-route-flag-websocket+
    #:+mandrill-response-flag-stream+
@@ -164,6 +249,68 @@
    #:+mandrill-otel-log-info+
    #:+mandrill-otel-log-warn+
    #:+mandrill-otel-log-error+
+   ;; Phase R9 region indices, policy/overflow/console constants
+   #:+mandrill-region-event-ring+
+   #:+mandrill-region-tokio+
+   #:+mandrill-region-rayon+
+   #:+mandrill-region-server+
+   #:+mandrill-region-html+
+   #:+mandrill-region-cms+
+   #:+mandrill-region-sql+
+   #:+mandrill-region-identity+
+   #:+mandrill-region-web+
+   #:+mandrill-region-otel+
+   #:+mandrill-region-tracing+
+   #:+mandrill-region-process+
+   #:+mandrill-memory-policy-bounded-allocation+
+   #:+mandrill-memory-policy-prepared-reuse+
+   #:+mandrill-panic-overflow-utf8-prefix+
+   #:+mandrill-panic-overflow-summary+
+   #:+mandrill-diag-overflow-discard-oldest+
+   #:+mandrill-diag-overflow-discard-newest+
+   #:+mandrill-console-stdout+
+   #:+mandrill-console-stderr+
+   #:+default-provider-drain-observers+
+   #:+default-event-ring-cleanup-entries+
+   #:+default-run-frames-cancellation-listeners+
+   #:+default-teardown-task-abort-ms+
+   #:+default-teardown-drain-timeout-ms+
+   ;; Phase R11 HTTP/server policy, validator, & byte-range constants
+   #:+mandrill-http-proto-http1+
+   #:+mandrill-http-proto-http2+
+   #:+mandrill-http-proto-http1-and-2+
+   #:+mandrill-status-kind-body+
+   #:+mandrill-status-kind-problem+
+   #:+mandrill-status-kind-redirect+
+   #:+mandrill-validator-proceed+
+   #:+mandrill-validator-not-modified+
+   #:+mandrill-validator-precondition-failed+
+   #:+mandrill-byte-range-full+
+   #:+mandrill-byte-range-partial+
+   #:+mandrill-byte-range-unsatisfiable+
+   #:+mandrill-overload-body-service-unavailable+
+   #:+mandrill-overload-body-too-many-requests+
+   #:+mandrill-overload-body-server-overloaded+
+   #:+mandrill-overload-body-empty+
+   ;; Phase R12 `crates/effect_server_web` enum constants
+   #:+mandrill-forwarded-none+
+   #:+mandrill-forwarded-standard+
+   #:+mandrill-forwarded-legacy+
+   #:+mandrill-missing-message-fail+
+   #:+mandrill-missing-message-key+
+   #:+mandrill-maintenance-open+
+   #:+mandrill-maintenance-read-only+
+   #:+mandrill-maintenance-draining+
+   #:+mandrill-admission-read+
+   #:+mandrill-admission-mutation+
+   #:+mandrill-admission-new-session+
+   #:+mandrill-admission-operational+
+   #:+mandrill-probe-health+
+   #:+mandrill-probe-readiness+
+   #:+mandrill-probe-liveness+
+   #:+mandrill-signal-available+
+   #:+mandrill-signal-unavailable+
+   #:+mandrill-signal-timed-out+
 
    ;; Comptime plugin constants
    #:+comptime-bridge-asgi+
@@ -223,10 +370,52 @@
    #:mandrill-sql-cell
    #:mandrill-sql-migration-spec
    #:mandrill-identity-config
+   #:mandrill-identity-config-v2
+   #:mandrill-identity-keyring-status
    #:mandrill-identity-auth-ctx
    #:mandrill-web-security-config
    #:mandrill-cms-resource-spec
    #:mandrill-otel-span-spec
+   #:mandrill-runtime-policy-config
+   #:mandrill-region-usage
+   #:mandrill-memory-report-full
+   #:mandrill-slot-pool-usage
+   #:mandrill-run-frames-usage
+   #:mandrill-program-allocator-usage
+   #:mandrill-server-config
+   #:mandrill-ws-options
+   #:mandrill-multipart-policy
+   #:mandrill-sse-policy
+   #:mandrill-web-policy-config
+   #:mandrill-i18n-limits-config
+   #:mandrill-output-cache-config
+   #:mandrill-output-cache-stats
+   #:mandrill-availability-probe-spec
+   #:mandrill-availability-config
+   #:mandrill-diagnostics-snapshot
+   #:mandrill-prometheus-host-config
+   #:mandrill-sql-pool-open-config
+   #:mandrill-sql-cursor-open-spec
+   #:mandrill-sql-migration-spec-v2
+   #:mandrill-sql-migrate-request
+   #:mandrill-sql-dirty-migration-info
+   #:mandrill-sql-observation-snapshot
+   #:mandrill-sql-verification-query-spec
+   #:mandrill-sql-verify-catalog-request
+   #:mandrill-sql-verification-report
+   #:mandrill-html-runtime-config
+   #:mandrill-html-runtime-stats
+   #:mandrill-html-suspense-config
+   #:mandrill-html-suspense-slot-v2
+   #:mandrill-datastar-patch-options
+   #:mandrill-cms-memory-stats
+   #:mandrill-cms-platform-config
+   #:mandrill-cms-access-check-request
+   #:mandrill-cms-access-decision
+   #:mandrill-cms-dashboard-filter-request
+   #:mandrill-cms-route-resolve-request
+   #:mandrill-cms-media-upload-spec
+   #:mandrill-cms-media-picker-query
    #:comptime-tokio-config
    #:comptime-asgi-host-capacities
    #:comptime-asgi-demand-input
@@ -322,6 +511,27 @@
    #:budget-config-tracing-bytes
    #:budget-config-error-detail-bytes
    #:budget-config-diagnostic-capacity
+   #:runtime-policy-config
+   #:make-runtime-policy-config
+   #:copy-runtime-policy-config
+   #:runtime-policy-config-p
+   #:runtime-policy-config-memory-policy
+   #:runtime-policy-config-custom-alignment
+   #:runtime-policy-config-provider-drain-observers
+   #:runtime-policy-config-event-ring-cleanup-entries
+   #:runtime-policy-config-run-frames-cancellation-listeners
+   #:runtime-policy-config-run-frames-child-groups
+   #:runtime-policy-config-panic-message-overflow
+   #:runtime-policy-config-inflight-capacity
+   #:runtime-policy-config-teardown-task-abort-ms
+   #:runtime-policy-config-teardown-drain-timeout-ms
+   #:runtime-policy-config-diagnostic-overflow
+   #:runtime-policy-config-tokio-max-blocking-threads
+   #:runtime-policy-config-tokio-worker-stack-bytes
+   #:runtime-policy-config-tokio-thread-keep-alive-ms
+   #:runtime-policy-config-install-os-signal-cancel
+   #:runtime-policy-config-rayon-stack-bytes
+   #:runtime-policy-config-rayon-thread-name-prefix
    #:demand-report
    #:make-demand-report
    #:demand-report-p
@@ -387,7 +597,10 @@
    #:foreign-event-payload-octets
    #:read-foreign-event
    #:compute-demand
+   #:compute-demand-with-policy
    #:runtime-create
+   #:runtime-create-with-policy
+   #:op-cancel
    #:runtime-destroy
    #:runtime-wait-batch-raw
    #:runtime-wait-batch
@@ -398,52 +611,316 @@
    #:runtime-last-error
    #:event-release-payload
 
+   ;; Phase R9 telemetry, Diagnostics, PreparedConsole, & regional MemoryScope/Pools (`memory-pools.lisp`)
+   #:region-usage
+   #:make-region-usage
+   #:region-usage-p
+   #:region-usage-reserved
+   #:region-usage-committed
+   #:region-usage-retained-backing
+   #:region-usage-high-water-retained
+   #:region-usage-active-payload
+   #:region-usage-active-backing
+   #:region-usage-high-water-backing
+   #:region-usage-active-allocations
+   #:region-usage-rejected-allocations
+   #:memory-report-full
+   #:make-memory-report-full
+   #:memory-report-full-p
+   #:memory-report-full-reserved
+   #:memory-report-full-committed
+   #:memory-report-full-backing
+   #:memory-report-full-control
+   #:memory-report-full-partition-storage
+   #:memory-report-full-padding
+   #:memory-report-full-unassigned
+   #:memory-report-full-alignment
+   #:slot-pool-usage
+   #:make-slot-pool-usage
+   #:slot-pool-usage-p
+   #:slot-pool-usage-capacity
+   #:slot-pool-usage-active
+   #:slot-pool-usage-high-water-active
+   #:slot-pool-usage-retired
+   #:slot-pool-usage-closed
+   #:slot-pool-usage-attempts
+   #:slot-pool-usage-refusals
+   #:run-frames-usage
+   #:make-run-frames-usage
+   #:run-frames-usage-p
+   #:run-frames-usage-work
+   #:run-frames-usage-cleanup
+   #:run-frames-usage-cancellations
+   #:run-frames-usage-child-cancellations
+   #:run-frames-usage-has-cancellations
+   #:run-frames-usage-has-child-cancellations
+   #:program-allocator-usage
+   #:make-program-allocator-usage
+   #:program-allocator-usage-p
+   #:program-allocator-usage-allocation-calls
+   #:program-allocator-usage-refused-calls
+   #:program-allocator-usage-deallocation-calls
+   #:program-allocator-usage-live-payload
+   #:program-allocator-usage-high-water-payload
+   #:program-allocator-usage-bootstrap-reserved
+   #:program-allocator-usage-process-reserved
+   #:program-allocator-usage-bootstrap-allocation-calls
+   #:program-allocator-usage-bootstrap-refused-calls
+   #:program-allocator-usage-bootstrap-live-payload
+   #:program-allocator-usage-process-allocation-calls
+   #:program-allocator-usage-process-refused-calls
+   #:program-allocator-usage-process-live-payload
+   #:runtime-region-usage
+   #:runtime-memory-report-full
+   #:runtime-run-frames-usage
+   #:runtime-program-allocator-usage
+   #:effect-diagnostics-record
+   #:effect-diagnostics-drain
+   #:effect-diagnostics-discarded
+   #:effect-console-write
+   #:memory-scope-create
+   #:memory-scope-seal
+   #:memory-scope-report
+   #:memory-scope-usage
+   #:memory-scope-close
+   #:memory-scope-destroy
+   #:memory-buffer-alloc
+   #:memory-buffer-write
+   #:memory-buffer-read
+   #:memory-buffer-share
+   #:memory-buffer-share-clone
+   #:memory-buffer-release
+   #:memory-text-alloc
+   #:memory-text-push
+   #:memory-text-read
+   #:memory-text-release
+   #:memory-slot-pool-create
+   #:memory-slot-pool-checkout
+   #:memory-slot-pool-usage
+   #:memory-slot-pool-close
+   #:memory-slot-pool-destroy
+   #:memory-frame-pool-create
+   #:memory-frame-pool-reserve
+   #:memory-frame-write
+   #:memory-frame-read
+   #:memory-frame-release
+   #:memory-frame-pool-usage
+   #:memory-frame-pool-close
+   #:memory-frame-pool-destroy
+   #:memory-native-domain-create
+   #:memory-native-domain-alloc
+   #:memory-native-alloc-write
+   #:memory-native-alloc-read
+   #:memory-native-alloc-release
+   #:memory-native-domain-close
+   #:memory-native-domain-destroy
+
    ;; `crates/effect` core runtime utilities (`effect-ops.lisp`)
    #:effect-cron-next-utc
+   #:effect-cron-occurrences-between
+   #:effect-cron-due
+   #:effect-cron-eval-dst-window
    #:effect-cache-configure
+   #:effect-cache-configure-ex
    #:effect-cache-put
    #:effect-cache-get
+   #:effect-cache-get-observed
+   #:effect-cache-try-get
+   #:effect-cache-contains
+   #:effect-cache-stats
+   #:effect-cache-refresh
+   #:effect-cache-get-or-compute-begin
+   #:effect-cache-get-or-compute-complete
    #:effect-cache-invalidate
    #:effect-cache-clear
+   #:effect-weak-cache-create
+   #:effect-weak-cache-put-or-get
+   #:effect-weak-cache-invalidate
+   #:effect-weak-cache-destroy
+   #:effect-dep-cache-create
+   #:effect-dep-cache-set
+   #:effect-dep-cache-get
+   #:effect-dep-cache-invalidate-key
+   #:effect-dep-cache-invalidate-dep
+   #:effect-dep-cache-clear
+   #:effect-dep-cache-destroy
    #:effect-random-bytes
    #:effect-random-u64
    #:effect-random-range
    #:effect-metric-counter-inc
    #:effect-metric-gauge-set
    #:effect-metric-histogram-observe
+   #:effect-metric-recorder-create
+   #:effect-metric-record-labeled
+   #:effect-metric-series-count
+   #:effect-metric-snapshot-json
+   #:effect-metric-recorder-destroy
    #:effect-config-env-get
+   #:effect-config-store-create
+   #:effect-config-store-set-json
+   #:effect-config-store-remove
+   #:effect-config-store-get
+   #:effect-config-store-destroy
    #:effect-json-writer-begin
+   #:effect-json-writer-begin-with-depth
    #:effect-json-writer-begin-object
    #:effect-json-writer-end-object
    #:effect-json-writer-begin-array
    #:effect-json-writer-end-array
    #:effect-json-writer-field-str
    #:effect-json-writer-field-i64
+   #:effect-json-writer-field-u64
    #:effect-json-writer-field-f64
    #:effect-json-writer-field-bool
    #:effect-json-writer-field-null
    #:effect-json-writer-key
    #:effect-json-writer-value-str
    #:effect-json-writer-value-i64
+   #:effect-json-writer-value-u64
+   #:effect-json-writer-value-number-token
    #:effect-json-writer-value-f64
    #:effect-json-writer-value-bool
    #:effect-json-writer-value-null
    #:effect-json-writer-release
    #:effect-json-writer-finish
    #:effect-json-parse
+   #:effect-json-parse-ex
+   #:effect-decimal-validate
+   #:effect-exact-number-compare
+   #:effect-exact-number-multiple-of
+   #:effect-schema-export-json-schema
+   #:effect-pattern-matches
+   #:effect-frame-encode
+   #:effect-frame-decode
+   #:effect-ndjson-decode
+   #:effect-schema-binary-encode
+   #:effect-schema-binary-decode
+   #:effect-schema-binary-roundtrip
+   #:effect-primary-key-encode
+   #:effect-primary-key-validate
    #:effect-http-client-submit
    #:effect-http-client-take-response
    #:effect-http-client-release
+   #:unpack-byte-frames
+   #:unpack-pending-http-request
+
+   ;; Phase R10 `crates/effect` regional `Prepared*` concurrency & transports (`effect-concurrency.lisp`)
+   #:effect-queue-create
+   #:effect-queue-offer
+   #:effect-queue-take
+   #:effect-queue-size
+   #:effect-queue-rearm
+   #:effect-queue-shutdown
+   #:effect-queue-destroy
+   #:effect-pubsub-create
+   #:effect-pubsub-subscribe
+   #:effect-pubsub-subscribe-current
+   #:effect-pubsub-publish
+   #:effect-pubsub-sub-take
+   #:effect-pubsub-sub-close
+   #:effect-pubsub-shutdown
+   #:effect-pubsub-destroy
+   #:effect-callback-pubsub-create
+   #:effect-callback-pubsub-try-publish
+   #:effect-callback-pubsub-subscribe
+   #:effect-callback-pubsub-destroy
+   #:effect-watch-create
+   #:effect-watch-publish
+   #:effect-watch-borrow
+   #:effect-watch-changed
+   #:effect-watch-destroy
+   #:effect-semaphore-create
+   #:effect-semaphore-available
+   #:effect-semaphore-try-acquire
+   #:effect-semaphore-acquire
+   #:effect-semaphore-permit-release
+   #:effect-semaphore-add-permits
+   #:effect-semaphore-close
+   #:effect-semaphore-destroy
+   #:effect-gate-create
+   #:effect-gate-enter
+   #:effect-gate-close
+   #:effect-gate-destroy
+   #:effect-part-sem-create
+   #:effect-part-sem-try-acquire
+   #:effect-part-sem-prune-idle
+   #:effect-part-sem-close
+   #:effect-part-sem-destroy
+   #:effect-deferred-create
+   #:effect-deferred-publish
+   #:effect-deferred-try-take
+   #:effect-deferred-wait
+   #:effect-deferred-destroy
+   #:effect-latch-create
+   #:effect-latch-open
+   #:effect-latch-wait
+   #:effect-latch-reset
+   #:effect-latch-destroy
+   #:effect-atomic-ref-create
+   #:effect-atomic-ref-get
+   #:effect-atomic-ref-set
+   #:effect-atomic-ref-swap
+   #:effect-atomic-ref-destroy
+   #:effect-sync-ref-create
+   #:effect-sync-ref-read
+   #:effect-sync-ref-update
+   #:effect-sync-ref-destroy
+   #:effect-sub-ref-create
+   #:effect-sub-ref-read
+   #:effect-sub-ref-set
+   #:effect-sub-ref-subscribe
+   #:effect-sub-ref-destroy
+   #:effect-pool-create
+   #:effect-pool-acquire
+   #:effect-pool-lease-release
+   #:effect-pool-lease-discard
+   #:effect-pool-shutdown
+   #:effect-pool-destroy
+   #:effect-stream-rechunk-and-fold
+   #:effect-http-transport-pending-inspect
+   #:effect-http-transport-settle-pending
+   #:effect-http-transport-complete-loopback
+   #:effect-ws-client-connect
+   #:effect-ws-client-send
+   #:effect-ws-client-recv
+   #:effect-ws-client-close
+   #:effect-ws-client-subprotocol
+   #:effect-ws-client-peer-push
+   #:effect-ws-client-release
 
    ;; `crates/effect_tokio` (`tokio.lisp`)
    #:tokio-clock-now-ns
    #:tokio-clock-utc-ms
    #:tokio-submit-timer
+   #:tokio-submit-timer-ns
+   #:tokio-deadline-after-ns
+   #:tokio-deadline-has-elapsed
+   #:tokio-deadline-release
+   #:tokio-submit-sleep-until
+   #:tokio-test-wall-clock-set-ms
+   #:tokio-test-wall-clock-advance-ms
+   #:tokio-test-wall-clock-clear
+   #:tokio-test-clock-create
+   #:tokio-test-clock-now-ns
+   #:tokio-test-clock-pending
+   #:tokio-test-clock-advance-ns
+   #:tokio-test-clock-submit-sleep-ns
+   #:tokio-test-clock-destroy
+   #:tokio-tasks-active
+   #:tokio-blocking-active
    #:tokio-submit-blocking-file-read
+   #:tokio-submit-blocking-file-write-atomic
+   #:tokio-submit-blocking-file-metadata
 
    ;; `crates/effect_rayon` (`rayon.lisp`)
+   #:rayon-worker-count
+   #:rayon-active
    #:rayon-submit-job
+   #:rayon-submit-zstd-compress-ex
+   #:rayon-submit-zstd-decompress-ex
    #:rayon-submit-hash-batch
+   #:rayon-submit-compress-batch
+   #:rayon-prepared-run
    #:rayon-read-result
 
    ;; `crates/effect_server` (`http.lisp`)
@@ -514,6 +991,113 @@
    #:ws-send-ping
    #:ws-send-pong
    #:ws-close
+   ;; Phase R11 server config, WS/multipart/SSE policies, validators, & reply helpers
+   #:server-config
+   #:make-server-config
+   #:copy-server-config
+   #:server-config-p
+   #:server-config-protocols
+   #:server-config-has-http1-limits
+   #:server-config-http1-max-headers
+   #:server-config-http1-read-buffer-bytes
+   #:server-config-has-http1-header-timeout
+   #:server-config-http1-header-timeout-ms
+   #:server-config-has-http2-limits
+   #:server-config-http2-max-header-list-bytes
+   #:server-config-http2-max-frame-bytes
+   #:server-config-http2-stream-window-bytes
+   #:server-config-http2-connection-window-bytes
+   #:server-config-http2-max-send-buffer-bytes
+   #:server-config-has-http2-reset-limits
+   #:server-config-http2-pending-accept-resets
+   #:server-config-http2-local-error-resets
+   #:server-config-has-first-head-timeout
+   #:server-config-first-head-timeout-ms
+   #:server-config-has-idle-timeout
+   #:server-config-idle-timeout-ms
+   #:server-config-body-frames
+   #:server-config-body-chunk-bytes
+   #:server-config-drain-timeout-ms
+   #:server-config-has-response-limits
+   #:server-config-resp-head-fields
+   #:server-config-resp-head-bytes
+   #:server-config-resp-data-frame-bytes
+   #:server-config-resp-trailer-fields
+   #:server-config-resp-trailer-bytes
+   #:server-config-has-overload-reply
+   #:server-config-overload-status
+   #:server-config-overload-body-preset
+   #:server-config-has-host-capacity
+   #:server-config-max-connections
+   #:server-config-requests-per-connection
+   #:server-config-children-per-connection
+   #:server-config-terminal-origins
+   #:server-config-has-request-queue
+   #:server-config-queue-capacity
+   #:server-config-queue-waiters
+   #:server-config-queue-wait-ms
+   #:server-config-enable-body-channels
+   #:server-config-enable-native-bytes-pool
+   #:server-config-enable-json-writer-pool
+   #:ws-options
+   #:make-ws-options
+   #:copy-ws-options
+   #:ws-options-p
+   #:ws-options-read-buffer-bytes
+   #:ws-options-write-buffer-bytes
+   #:ws-options-max-write-buffer-bytes
+   #:ws-options-max-frame-bytes
+   #:ws-options-max-message-bytes
+   #:ws-options-receive-buffer-bytes
+   #:ws-options-close-timeout-ms
+   #:ws-options-accept-unmasked-frames
+   #:ws-options-protocols
+   #:multipart-policy
+   #:make-multipart-policy
+   #:copy-multipart-policy
+   #:multipart-policy-p
+   #:multipart-policy-body-bytes
+   #:multipart-policy-part-bytes
+   #:multipart-policy-header-bytes
+   #:multipart-policy-max-headers
+   #:multipart-policy-parts
+   #:multipart-policy-field-bytes
+   #:multipart-policy-memory-bytes
+   #:sse-policy
+   #:make-sse-policy
+   #:copy-sse-policy
+   #:sse-policy-p
+   #:sse-policy-frame-bytes
+   #:sse-policy-cursor-bytes
+   #:multipart-part-info
+   #:make-multipart-part-info
+   #:multipart-part-info-p
+   #:multipart-part-info-name
+   #:multipart-part-info-filename
+   #:multipart-part-info-content-type
+   #:multipart-part-info-data
+   #:server-configure
+   #:server-current-config
+   #:server-configure-ws-options
+   #:server-configure-multipart-policy
+   #:server-configure-sse-policy
+   #:server-register-route-validators
+   #:server-on-exit-count
+   #:server-drain-on-exit-log
+   #:http-respond-with-trailers
+   #:http-respond-file-path
+   #:http-stream-finish-with-trailers
+   #:server-validate-status
+   #:server-evaluate-validators
+   #:server-negotiate-representation
+   #:server-encode-sse-record
+   #:server-extract-sse-cursor
+   #:server-format-http-problem
+   #:server-format-validation-problem
+   #:server-validate-set-cookie
+   #:server-format-deletion-cookie
+   #:server-resolve-byte-range
+   #:server-parse-multipart
 
    ;; `crates/effect_html` (`html.lisp`)
    #:html-sink-create
@@ -537,6 +1121,92 @@
    #:html-http-suspense-abort
    #:html-datastar-patch-elements
    #:html-datastar-patch-signals
+   ;; Phase R15 HTML mirror structs & 25 new C-ABI exports
+   #:html-runtime-config
+   #:make-html-runtime-config
+   #:copy-html-runtime-config
+   #:html-runtime-config-p
+   #:html-runtime-config-max-concurrent-streams
+   #:html-runtime-config-max-concurrent-suspense
+   #:html-runtime-config-max-boundaries-per-suspense
+   #:html-runtime-config-max-prefix-bytes
+   #:html-runtime-config-max-suffix-bytes
+   #:html-runtime-config-max-chunk-bytes
+   #:html-runtime-config-max-sse-frame-bytes
+   #:html-runtime-config-panic-message-bytes
+   #:html-runtime-stats
+   #:make-html-runtime-stats
+   #:copy-html-runtime-stats
+   #:html-runtime-stats-p
+   #:html-runtime-stats-configured
+   #:html-runtime-stats-required-alignment
+   #:html-runtime-stats-total-partition-bytes
+   #:html-runtime-stats-suspense-run-frames
+   #:html-runtime-stats-chunk-pool-capacity
+   #:html-runtime-stats-chunk-pool-active
+   #:html-runtime-stats-chunk-pool-high-water
+   #:html-runtime-stats-suspense-lanes-capacity
+   #:html-runtime-stats-suspense-lanes-active
+   #:html-runtime-stats-active-progressive-streams
+   #:html-runtime-stats-active-suspense-sessions
+   #:html-runtime-stats-active-http-suspense-sessions
+   #:html-suspense-config
+   #:make-html-suspense-config
+   #:copy-html-suspense-config
+   #:html-suspense-config-p
+   #:html-suspense-config-shadow-mode
+   #:html-suspense-config-delegates-focus
+   #:html-suspense-config-clonable
+   #:html-suspense-config-serializable
+   #:html-suspense-config-timeout-ms
+   #:html-suspense-config-max-boundaries
+   #:html-suspense-slot-v2
+   #:make-html-suspense-slot-v2
+   #:copy-html-suspense-slot-v2
+   #:html-suspense-slot-v2-p
+   #:html-suspense-slot-v2-slot-index
+   #:html-suspense-slot-v2-fault-kind
+   #:html-suspense-slot-v2-delay-ms
+   #:html-suspense-slot-v2-timeout-ms
+   #:html-suspense-slot-v2-slot-name
+   #:html-suspense-slot-v2-ok-markup
+   #:html-suspense-slot-v2-err-markup
+   #:html-suspense-slot-v2-timeout-markup
+   #:datastar-patch-options
+   #:make-datastar-patch-options
+   #:copy-datastar-patch-options
+   #:datastar-patch-options-p
+   #:datastar-patch-options-mode
+   #:datastar-patch-options-use-view-transition
+   #:datastar-patch-options-only-if-missing
+   #:datastar-patch-options-selector
+   #:datastar-patch-options-event-id
+   #:datastar-patch-options-if-missing-policy
+   #:html-runtime-configure
+   #:html-runtime-stats
+   #:html-sink-write-comment
+   #:html-sink-write-raw-text
+   #:html-sink-write-ld-json
+   #:html-sink-write-shadow-root
+   #:html-sink-stream-outlet
+   #:html-sink-write-localized
+   #:html-sink-write-ui-sdk-csp-meta
+   #:html-check-safe-url
+   #:html-is-url-attr
+   #:html-ui-sdk-component-count
+   #:html-ui-sdk-component-name
+   #:html-suspense-begin-v2
+   #:html-suspense-submit-slot-v2
+   #:html-suspense-abort
+   #:html-http-suspense-begin-v2
+   #:html-http-suspense-resolve-slot-v2
+   #:html-progressive-begin
+   #:html-progressive-emit-outlet
+   #:html-progressive-finish
+   #:html-progressive-abort
+   #:html-datastar-patch-elements-v2
+   #:html-datastar-patch-signals-v2
+   #:html-datastar-remove-elements
 
    ;; `crates/effect_sql` + `sqlx_turso` (`sql.lisp`)
    #:sql-param
@@ -583,6 +1253,83 @@
    #:sql-tx-savepoint-async
    #:sql-tx-release-savepoint-async
    #:sql-tx-rollback-to-savepoint-async
+   ;; Phase R13 `crates/effect_sql` mirror structs & 11 new C-ABI exports
+   #:sql-pool-open-config
+   #:make-sql-pool-open-config
+   #:copy-sql-pool-open-config
+   #:sql-pool-open-config-p
+   #:sql-pool-open-config-url
+   #:sql-pool-open-config-vfs
+   #:sql-pool-open-config-encryption-cipher
+   #:sql-pool-open-config-encryption-hexkey
+   #:sql-pool-open-config-sync-remote-url
+   #:sql-pool-open-config-sync-auth-token
+   #:sql-pool-open-config-sync-client-name
+   #:sql-pool-open-config-pragmas
+   #:sql-pool-open-config-busy-timeout-ms
+   #:sql-pool-open-config-acquire-timeout-ms
+   #:sql-pool-open-config-idle-timeout-ms
+   #:sql-pool-open-config-max-lifetime-ms
+   #:sql-pool-open-config-sync-long-poll-timeout-ms
+   #:sql-pool-open-config-max-connections
+   #:sql-pool-open-config-min-connections
+   #:sql-pool-open-config-flags
+   #:sql-pool-open-config-experimental-features-mask
+   #:sql-pool-open-config-statement-cache-capacity
+   #:sql-pool-open-config-sync-flags
+   #:sql-pool-open-config-prepared-sessions
+   #:sql-pool-open-config-prepared-row-lanes
+   #:sql-pool-open-config-prepared-rows-per-lane
+   #:sql-pool-open-config-max-rows-limit
+   #:sql-dirty-migration-info
+   #:make-sql-dirty-migration-info
+   #:sql-dirty-migration-info-p
+   #:sql-dirty-migration-info-has-dirty
+   #:sql-dirty-migration-info-direction
+   #:sql-dirty-migration-info-version
+   #:sql-dirty-migration-info-name
+   #:sql-dirty-migration-info-checksum
+   #:sql-observation-snapshot
+   #:make-sql-observation-snapshot
+   #:sql-observation-snapshot-p
+   #:sql-observation-snapshot-completed
+   #:sql-observation-snapshot-succeeded
+   #:sql-observation-snapshot-failed
+   #:sql-observation-snapshot-defected
+   #:sql-observation-snapshot-interrupted
+   #:sql-observation-snapshot-cleanup-failed
+   #:sql-observation-snapshot-diagnostics-recorded
+   #:sql-observation-snapshot-last-duration-ns
+   #:sql-observation-snapshot-last-result-count
+   #:sql-observation-snapshot-has-last-result-count
+   #:sql-observation-snapshot-last-operation
+   #:sql-observation-snapshot-op-counts
+   #:sql-verification-query-spec
+   #:make-sql-verification-query-spec
+   #:sql-verification-query-spec-p
+   #:sql-verification-query-spec-name
+   #:sql-verification-query-spec-sql
+   #:sql-verification-query-spec-check-expected-params
+   #:sql-verification-query-spec-expected-params
+   #:sql-verification-report
+   #:make-sql-verification-report
+   #:sql-verification-report-p
+   #:sql-verification-report-migrations-applied
+   #:sql-verification-report-queries-verified
+   #:sql-verification-report-reversibility-verified
+   #:call-with-sql-migrations-v2
+   #:call-with-sql-verification-queries
+   #:sql-pool-open-with-config
+   #:sql-migrate-up-v2-async
+   #:sql-migrate-down-v2-async
+   #:sql-migrate-plan-v2-async
+   #:sql-migrate-recover-v2-async
+   #:sql-take-migration-plan-detail
+   #:sql-cursor-open-async
+   #:sql-cursor-next-async
+   #:sql-cursor-close
+   #:sql-telemetry-snapshot
+   #:sql-verify-catalog
 
    ;; `crates/effect_server_identity` + `identity_rs` (`identity.lisp`)
    #:identity-auth-ctx
@@ -626,6 +1373,98 @@
    #:identity-add-user-claim
    #:identity-remove-user-claim
    #:identity-verify-password
+   ;; Phase R14 `crates/effect_server_identity` structs & 24 exports
+   #:identity-config-v2
+   #:make-identity-config-v2
+   #:copy-identity-config-v2
+   #:identity-config-v2-p
+   #:identity-config-v2-auth-cookie
+   #:identity-config-v2-flash-cookie
+   #:identity-config-v2-cookie-path
+   #:identity-config-v2-session-ttl-secs
+   #:identity-config-v2-recent-auth-window-secs
+   #:identity-config-v2-pbkdf2-iterations
+   #:identity-config-v2-same-site
+   #:identity-config-v2-cookie-secure
+   #:identity-config-v2-lockout-on-failure
+   #:identity-config-v2-password-min-length
+   #:identity-config-v2-password-require-digit
+   #:identity-config-v2-password-require-lower
+   #:identity-config-v2-password-require-upper
+   #:identity-config-v2-password-require-non-alnum
+   #:identity-config-v2-password-required-unique-chars
+   #:identity-config-v2-lockout-max-failed-attempts
+   #:identity-config-v2-lockout-allowed-for-new-users
+   #:identity-config-v2-lockout-default-secs
+   #:identity-config-v2-require-confirmed-email
+   #:identity-config-v2-require-confirmed-phone
+   #:identity-config-v2-require-unique-email
+   #:identity-config-v2-challenge-capacity
+   #:identity-config-v2-admission-limit
+   #:identity-config-v2-crypto-workers
+   #:identity-config-v2-cookie-http-only
+   #:identity-config-v2-enable-durable-sessions
+   #:identity-config-v2-role-claim-type
+   #:identity-config-v2-name-claim-type
+   #:identity-config-v2-user-id-claim-type
+   #:identity-config-v2-permission-claim-type
+   #:identity-keyring-status
+   #:make-identity-keyring-status
+   #:identity-keyring-status-p
+   #:identity-keyring-status-active-key-id
+   #:identity-keyring-status-active-count
+   #:identity-keyring-status-decrypt-only-count
+   #:identity-keyring-status-revoked-count
+   #:identity-keyring-status-total-rotations
+   #:scoped-account-item
+   #:make-scoped-account-item
+   #:scoped-account-item-p
+   #:scoped-account-item-id
+   #:scoped-account-item-user-name
+   #:scoped-account-item-email
+   #:scoped-account-item-email-confirmed-p
+   #:scoped-account-item-two-factor-enabled-p
+   #:scoped-accounts-page
+   #:make-scoped-accounts-page
+   #:scoped-accounts-page-p
+   #:scoped-accounts-page-items
+   #:scoped-accounts-page-has-next-p
+   #:scoped-accounts-page-next-cursor
+   #:scoped-role-item
+   #:make-scoped-role-item
+   #:scoped-role-item-p
+   #:scoped-role-item-id
+   #:scoped-role-item-name
+   #:scoped-roles-page
+   #:make-scoped-roles-page
+   #:scoped-roles-page-p
+   #:scoped-roles-page-items
+   #:scoped-roles-page-has-next-p
+   #:scoped-roles-page-next-cursor
+   #:identity-init-with-config-v2
+   #:identity-auth-outcome-cookie
+   #:identity-auth-outcome-pending-2fa
+   #:identity-keyring-rotate
+   #:identity-keyring-revoke
+   #:identity-keyring-status
+   #:identity-keyring-protect
+   #:identity-keyring-unprotect
+   #:identity-change-password
+   #:identity-generate-email-token
+   #:identity-confirm-email
+   #:identity-mfa-enable-totp
+   #:identity-mfa-verify-totp
+   #:identity-mfa-consume-recovery-code
+   #:identity-passkey-login-options
+   #:identity-passkey-login
+   #:identity-external-login
+   #:identity-bearer-issue
+   #:identity-bearer-refresh
+   #:identity-bearer-logout
+   #:identity-personal-data-job
+   #:identity-accounts-page-scoped
+   #:identity-roles-page-scoped
+   #:identity-render-ui-page
 
    ;; `crates/effect_server_web` (`web.lisp`)
    #:web-configure
@@ -652,6 +1491,136 @@
    #:web-compute-etag
    #:web-if-none-match
    #:web-read-static-file-full
+   ;; Phase R12 `crates/effect_server_web` structs & 20 new exports
+   #:web-policy-config
+   #:make-web-policy-config
+   #:copy-web-policy-config
+   #:web-policy-config-p
+   #:web-policy-config-feature-flags
+   #:web-policy-config-hsts-include-subdomains
+   #:web-policy-config-hsts-preload
+   #:web-policy-config-cors-credentials
+   #:web-policy-config-hsts-max-age-secs
+   #:web-policy-config-max-body-bytes
+   #:web-policy-config-cors-max-age-secs
+   #:web-policy-config-forwarded-header-kind
+   #:web-policy-config-forwarded-max-hops
+   #:web-policy-config-method-override-form-max-bytes
+   #:web-policy-config-static-append-index
+   #:web-policy-config-compression-level
+   #:web-policy-config-csp-policy
+   #:web-policy-config-referrer-policy
+   #:web-policy-config-frame-options
+   #:web-policy-config-cors-origins
+   #:web-policy-config-cors-methods
+   #:web-policy-config-cors-headers
+   #:web-policy-config-cors-expose-headers
+   #:web-policy-config-forwarded-peers
+   #:web-policy-config-method-override-methods
+   #:web-policy-config-method-override-header
+   #:web-policy-config-method-override-form-field
+   #:web-policy-config-static-prefix
+   #:web-policy-config-static-dir
+   #:web-policy-config-default-locale
+   #:i18n-limits-config
+   #:make-i18n-limits-config
+   #:copy-i18n-limits-config
+   #:i18n-limits-config-p
+   #:i18n-limits-config-max-resource-bytes
+   #:i18n-limits-config-max-depth
+   #:i18n-limits-config-max-keys
+   #:i18n-limits-config-max-key-bytes
+   #:i18n-limits-config-max-value-bytes
+   #:i18n-limits-config-max-message-bytes
+   #:i18n-limits-config-missing-policy
+   #:i18n-limits-config-max-generations
+   #:i18n-limits-config-max-resources
+   #:output-cache-config
+   #:make-output-cache-config
+   #:copy-output-cache-config
+   #:output-cache-config-p
+   #:output-cache-config-name
+   #:output-cache-config-vary-headers
+   #:output-cache-config-response-bytes
+   #:output-cache-config-key-bytes
+   #:output-cache-config-entries
+   #:output-cache-config-maximum-active
+   #:output-cache-config-retain-ms
+   #:output-cache-config-vary-query
+   #:output-cache-config-max-dependencies
+   #:output-cache-stats
+   #:make-output-cache-stats
+   #:copy-output-cache-stats
+   #:output-cache-stats-p
+   #:output-cache-stats-hits
+   #:output-cache-stats-misses
+   #:output-cache-stats-bypasses
+   #:output-cache-stats-invalidations
+   #:output-cache-stats-entries
+   #:output-cache-stats-generation
+   #:availability-probe-spec
+   #:make-availability-probe-spec
+   #:copy-availability-probe-spec
+   #:availability-probe-spec-p
+   #:availability-probe-spec-name
+   #:availability-probe-spec-role
+   #:availability-probe-spec-required
+   #:availability-probe-spec-initial-state
+   #:availability-probe-spec-simulated-delay-ms
+   #:availability-config
+   #:make-availability-config
+   #:copy-availability-config
+   #:availability-config-p
+   #:availability-config-service
+   #:availability-config-probes
+   #:availability-config-per-probe-timeout-ms
+   #:availability-config-overall-timeout-ms
+   #:availability-config-parallelism
+   #:availability-config-use-maintenance-traffic-ready
+   #:diagnostics-snapshot
+   #:make-diagnostics-snapshot
+   #:copy-diagnostics-snapshot
+   #:diagnostics-snapshot-p
+   #:diagnostics-snapshot-timestamp-unix-ms
+   #:diagnostics-snapshot-process-id
+   #:diagnostics-snapshot-cpu-available
+   #:diagnostics-snapshot-cpu-us
+   #:diagnostics-snapshot-peak-rss-available
+   #:diagnostics-snapshot-working-set-available
+   #:diagnostics-snapshot-peak-rss-bytes
+   #:diagnostics-snapshot-working-set-bytes
+   #:diagnostics-snapshot-active-operations
+   #:diagnostics-snapshot-gc-collections-available
+   #:diagnostics-snapshot-managed-thread-pool-available
+   #:prometheus-host-config
+   #:make-prometheus-host-config
+   #:copy-prometheus-host-config
+   #:prometheus-host-config-p
+   #:prometheus-host-config-bind-addr
+   #:prometheus-host-config-scrape-path
+   #:prometheus-host-config-max-output-bytes
+   #:prometheus-host-config-concurrent-scrapes
+   #:prometheus-host-config-protocols
+   #:web-configure-policy
+   #:web-resolve-forwarding
+   #:web-check-cors-preflight
+   #:web-i18n-configure-limits
+   #:web-i18n-reload
+   #:web-output-cache-configure
+   #:web-output-cache-stats
+   #:web-cache-invalidate-dependency
+   #:web-maintenance-init
+   #:web-maintenance-set-mode
+   #:web-maintenance-get-mode
+   #:web-maintenance-check
+   #:web-availability-configure
+   #:web-availability-report
+   #:web-diagnostics-snapshot
+   #:web-prometheus-inc-counter-labeled
+   #:web-prometheus-set-gauge
+   #:web-prometheus-observe-histogram
+   #:web-prometheus-start-loopback
+   #:web-prometheus-stop-loopback
 
    ;; `crates/effect_cms` (`cms.lisp`)
    #:cms-register-resource
@@ -710,6 +1679,120 @@
    #:cms-build-sitemap-xml
    #:cms-build-sitemap-entries-xml
    #:cms-build-sitemap-index-xml
+   ;; Phase R15b CMS mirror structs & 16 new C-ABI exports
+   #:cms-memory-stats
+   #:make-cms-memory-stats
+   #:copy-cms-memory-stats
+   #:cms-memory-stats-p
+   #:cms-memory-stats-reserved-bytes
+   #:cms-memory-stats-committed-bytes
+   #:cms-memory-stats-active-payload-bytes
+   #:cms-memory-stats-active-backing-bytes
+   #:cms-memory-stats-active-allocations
+   #:cms-memory-stats-rejected-allocations
+   #:cms-memory-stats-cms-prepared-demand-bytes
+   #:cms-memory-stats-shortcode-demand-bytes
+   #:cms-memory-stats-registered-resources
+   #:cms-memory-stats-pending-capability-calls
+   #:cms-memory-stats-prepared
+   #:cms-platform-config
+   #:make-cms-platform-config
+   #:copy-cms-platform-config
+   #:cms-platform-config-p
+   #:cms-platform-config-csrf-field-name
+   #:cms-platform-config-default-base-path
+   #:cms-platform-config-default-dashboard-title
+   #:cms-platform-config-unauthorized-message-key
+   #:cms-platform-config-forbidden-message-key
+   #:cms-platform-config-freshness-week-secs
+   #:cms-platform-config-freshness-month-secs
+   #:cms-platform-config-route-mode
+   #:cms-platform-config-default-page-size
+   #:cms-platform-config-max-filter-values
+   #:cms-platform-config-max-query-segments
+   #:cms-access-check-request
+   #:make-cms-access-check-request
+   #:copy-cms-access-check-request
+   #:cms-access-check-request-p
+   #:cms-access-check-request-kind
+   #:cms-access-check-request-user-id
+   #:cms-access-check-request-granted-permissions
+   #:cms-access-check-request-submitted-csrf
+   #:cms-access-check-request-expected-csrf
+   #:cms-access-check-request-expected-revision
+   #:cms-access-check-request-observed-revision
+   #:cms-access-check-request-action
+   #:cms-access-check-request-is-authenticated
+   #:cms-access-check-request-is-managed
+   #:cms-access-check-request-require-csrf
+   #:cms-access-check-request-flags
+   #:cms-access-decision
+   #:make-cms-access-decision
+   #:copy-cms-access-decision
+   #:cms-access-decision-p
+   #:cms-access-decision-decision
+   #:cms-access-decision-http-status
+   #:cms-access-decision-allowed
+   #:cms-access-decision-requires-csrf
+   #:cms-dashboard-filter-request
+   #:make-cms-dashboard-filter-request
+   #:copy-cms-dashboard-filter-request
+   #:cms-dashboard-filter-request-p
+   #:cms-dashboard-filter-request-user-id
+   #:cms-dashboard-filter-request-granted-permissions
+   #:cms-dashboard-filter-request-locale
+   #:cms-dashboard-filter-request-base-path
+   #:cms-dashboard-filter-request-now-unix-secs
+   #:cms-dashboard-filter-request-is-authenticated
+   #:cms-route-resolve-request
+   #:make-cms-route-resolve-request
+   #:copy-cms-route-resolve-request
+   #:cms-route-resolve-request-p
+   #:cms-route-resolve-request-kind
+   #:cms-route-resolve-request-surface
+   #:cms-route-resolve-request-record-id
+   #:cms-route-resolve-request-base-path
+   #:cms-route-resolve-request-locale
+   #:cms-route-resolve-request-route-mode
+   #:cms-route-resolve-request-manage-view
+   #:cms-media-upload-spec
+   #:make-cms-media-upload-spec
+   #:copy-cms-media-upload-spec
+   #:cms-media-upload-spec-p
+   #:cms-media-upload-spec-filename
+   #:cms-media-upload-spec-content-type
+   #:cms-media-upload-spec-url
+   #:cms-media-upload-spec-kind
+   #:cms-media-upload-spec-source-kind
+   #:cms-media-upload-spec-provider
+   #:cms-media-upload-spec-size-bytes
+   #:cms-media-upload-spec-max-bytes
+   #:cms-media-picker-query
+   #:make-cms-media-picker-query
+   #:copy-cms-media-picker-query
+   #:cms-media-picker-query-p
+   #:cms-media-picker-query-search
+   #:cms-media-picker-query-kind
+   #:cms-media-picker-query-status
+   #:cms-media-picker-query-sort
+   #:cms-media-picker-query-limit
+   #:cms-media-picker-query-offset
+   #:cms-memory-stats
+   #:cms-platform-configure
+   #:cms-access-check-resource
+   #:cms-dashboard-filter-resources
+   #:cms-validate-action-multi
+   #:cms-validate-relations-v2
+   #:cms-route-set-resolve
+   #:cms-execute-command-checked
+   #:cms-mutate-relations
+   #:cms-media-promote-hero
+   #:cms-media-validate-upload
+   #:cms-media-picker-query
+   #:cms-form-evaluate
+   #:cms-authoring-translate-key
+   #:cms-render-shortcodes-prepared
+   #:cms-dashboard-summary
 
    ;; `crates/effect_otel` + `crates/effect_tracing` (`otel.lisp`)
    #:+mandrill-otel-log-routing-native-events+
@@ -762,4 +1845,153 @@
    #:otel-configure-runtime
    #:otel-export-snapshot
    #:otel-shutdown-providers
-   #:runtime-inflight-ops))
+   #:runtime-inflight-ops
+
+   ;; Phase R16a/R16b opt-in zero-cost `crates/effect` Group A & B engines (`engines.lisp`)
+   #:+mandrill-queue-settle-ack+
+   #:+mandrill-queue-settle-requeue+
+   #:+mandrill-queue-settle-dead-letter+
+   #:+mandrill-ratelimit-signal-healthy+
+   #:+mandrill-ratelimit-signal-overloaded+
+   #:+mandrill-wf-status-completed-ok+
+   #:+mandrill-wf-status-completed-err+
+   #:+mandrill-wf-status-suspended+
+   #:+mandrill-wf-status-cancelled+
+   #:+mandrill-wf-status-busy+
+   #:+mandrill-wf-status-ready+
+   #:+mandrill-wf-status-abandoned+
+   #:+mandrill-rpc-meta-buf-len+
+   #:+mandrill-rpc-env-request+
+   #:+mandrill-rpc-env-success+
+   #:+mandrill-rpc-env-domain-error+
+   #:+mandrill-rpc-env-stream-chunk+
+   #:+mandrill-rpc-env-stream-end+
+   #:+mandrill-rpc-env-acknowledge+
+   #:+mandrill-rpc-env-cancel+
+   #:+mandrill-hydration-keep-local+
+   #:+mandrill-hydration-prefer-hydrated+
+   #:+mandrill-hydration-fail-on-conflict+
+   #:+mandrill-service-job-sync+
+   #:+mandrill-service-job-blocking+
+   #:+mandrill-service-job-cpu+
+   #:mandrill-engines-a-stats
+   #:mandrill-stm-config
+   #:mandrill-stm-read-entry
+   #:mandrill-stm-write-entry
+   #:mandrill-persist-kv-config
+   #:mandrill-engines-b-stats
+   #:mandrill-rpc-envelope-meta
+   #:mandrill-schedule-decision
+   #:mandrill-event-log-append-spec
+   #:engines-a-stats
+   #:make-engines-a-stats
+   #:copy-engines-a-stats
+   #:engines-a-stats-p
+   #:engines-a-stats-active-handles
+   #:engines-a-stats-total-reserved-bytes
+   #:engines-a-stats-stm-handles
+   #:engines-a-stats-persist-kv-handles
+   #:engines-a-stats-persist-queue-handles
+   #:engines-a-stats-ratelimit-handles
+   #:engines-a-stats-workflow-handles
+   #:engines-a-stats-cluster-handles
+   #:stm-config
+   #:make-stm-config
+   #:copy-stm-config
+   #:stm-config-p
+   #:stm-config-max-cells
+   #:stm-config-max-reads
+   #:stm-config-max-writes
+   #:stm-config-max-journals
+   #:stm-config-max-retry-waiters
+   #:stm-config-value-slots
+   #:stm-config-queue-items
+   #:stm-config-queue-snapshots
+   #:stm-config-queue-items-per-snapshot
+   #:stm-config-max-conflicts
+   #:persist-kv-config
+   #:make-persist-kv-config
+   #:copy-persist-kv-config
+   #:persist-kv-config-p
+   #:persist-kv-config-entries
+   #:persist-kv-config-key-slots
+   #:persist-kv-config-key-bytes
+   #:persist-kv-config-value-slots
+   #:persist-kv-config-value-bytes
+   #:persist-kv-config-batches
+   #:persist-kv-config-keys-per-batch
+   #:engines-b-stats
+   #:make-engines-b-stats
+   #:copy-engines-b-stats
+   #:engines-b-stats-p
+   #:engines-b-stats-active-handles
+   #:engines-b-stats-total-reserved-bytes
+   #:engines-b-stats-eventlog-handles
+   #:engines-b-stats-rpc-handles
+   #:engines-b-stats-reactivity-handles
+   #:rpc-envelope-meta
+   #:make-rpc-envelope-meta
+   #:copy-rpc-envelope-meta
+   #:rpc-envelope-meta-p
+   #:rpc-envelope-meta-kind
+   #:rpc-envelope-meta-version
+   #:rpc-envelope-meta-sequence
+   #:rpc-envelope-meta-call-id
+   #:rpc-envelope-meta-op-name
+   #:rpc-envelope-meta-payload-len
+   ;; 32 Group A wrappers
+   #:get-engines-a-stats
+   #:stm-create
+   #:stm-destroy
+   #:stm-ref-create
+   #:stm-ref-get
+   #:stm-tx-commit
+   #:stm-queue-offer
+   #:stm-queue-take
+   #:persist-kv-create
+   #:persist-kv-destroy
+   #:persist-kv-put
+   #:persist-kv-get
+   #:persist-kv-cas
+   #:persist-kv-remove
+   #:persist-kv-cleanup-expired
+   #:persist-queue-create
+   #:persist-queue-destroy
+   #:persist-queue-offer
+   #:persist-queue-claim
+   #:persist-queue-settle
+   #:ratelimit-create
+   #:ratelimit-destroy
+   #:ratelimit-check
+   #:ratelimit-feedback
+   #:workflow-engine-create
+   #:workflow-engine-destroy
+   #:workflow-run
+   #:cluster-create
+   #:cluster-destroy
+   #:cluster-lease-acquire
+   #:cluster-lease-check
+   #:cluster-dispatch
+   ;; 22 Group B wrappers
+   #:get-engines-b-stats
+   #:eventlog-create
+   #:eventlog-destroy
+   #:eventlog-append
+   #:eventlog-read-from
+   #:eventlog-projection-advance
+   #:eventlog-compact
+   #:rpc-create
+   #:rpc-destroy
+   #:rpc-encode-envelope
+   #:rpc-decode-envelope
+   #:rpc-call-inprocess
+   #:rpc-stream-cancel
+   #:reactivity-create
+   #:reactivity-destroy
+   #:reactivity-atom-set
+   #:reactivity-atom-get
+   #:reactivity-invalidate
+   #:reactivity-hydrate
+   #:schedule-eval
+   #:resolver-batch-dedup
+   #:service-job-exec))

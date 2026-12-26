@@ -31,6 +31,13 @@ pub use filter::{
     FilterLogSink, SharedDispatch, TargetFilter, TargetFilterError, clear_worker_dispatch,
     install_worker_dispatch,
 };
+
+/// Native `tracing` dispatch types accepted by [`TracingBackend`] and [`SharedDispatch`].
+pub mod native {
+    pub use tracing::Dispatch;
+    pub use tracing::callsite::rebuild_interest_cache;
+    pub use tracing::dispatcher::with_default;
+}
 pub use prepared::{
     PreparedSpanAnnotations, PreparedSpanStart, PreparedTracingCapacity, PreparedTracingDemand,
 };

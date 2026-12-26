@@ -122,16 +122,27 @@
   (define (%join-csv xs)
     (lisp (-> String) (xs) (cl:format cl:nil "~{~A~^,~}" xs)))
 
+  (define (%model-display-str spec key fallback)
+    (match (cms-resource-model-config spec)
+      ((Some (eff:JsonObject pairs))
+       (match (eff:find-key fst "display" pairs)
+         ((Some (Tuple _ (eff:JsonObject dfields)))
+          (let ((v (%json-obj-get-string key dfields)))
+            (if (eff:str-blank? v) fallback v)))
+         (_ fallback)))
+      (_ fallback)))
+
   (declare cms-build-list-page-vm (CmsResourceSpec * CmsListResult * String * String * Boolean -> CmsListPageVM))
   (define (cms-build-list-page-vm spec result locale base-path manage-view)
     (let* ((kind          (cms-resource-kind spec))
-           (title         (cms-resource-plural-label spec))
+           (title         (%model-display-str spec "list_title" (cms-resource-plural-label spec)))
+           (dash-label    (%model-display-str spec "dashboard_title" "Dashboard"))
            (resource-base (eff:cat base-path "/" kind))
            (create-href   (if manage-view (Some (eff:cat resource-base "/new")) None))
            (items         (map (fn (row)
                                  (let ((rid (cms-list-row-id row)))
                                    (CmsListItemVM rid (cms-list-row-title row) (cms-list-row-slug row)
-                                                  (cms-list-row-updated-at row)
+                                                  (cms-list-row-summary row)
                                                   (eff:cat resource-base "/" rid)
                                                   (eff:cat resource-base "/" rid "/edit")
                                                   (cms-list-row-status row))))
@@ -141,7 +152,7 @@
                                            (cms-list-result-total-count result)
                                            (%calc-total-pages (cms-list-result-total-count result)
                                                               (cms-list-result-page-size result))))
-           (breadcrumbs   (make-list (CmsBreadcrumbVM "Dashboard" base-path)
+           (breadcrumbs   (make-list (CmsBreadcrumbVM dash-label base-path)
                                      (CmsBreadcrumbVM title resource-base)))
            (seo           (CmsSeoVM title "" resource-base
                                     (if manage-view "noindex,nofollow" "index,follow"))))
@@ -150,10 +161,11 @@
   (declare cms-build-detail-page-vm (CmsResourceSpec * CmsDetailResult * String * String * Boolean -> CmsDetailPageVM))
   (define (cms-build-detail-page-vm spec detail locale base-path manage-view)
     (let* ((kind        (cms-resource-kind spec))
+           (dash-label  (%model-display-str spec "dashboard_title" "Dashboard"))
            (list-href   (eff:cat base-path "/" kind))
            (rec-href    (eff:cat list-href "/" (cms-detail-result-id detail)))
            (edit-href   (if manage-view (Some (eff:cat rec-href "/edit")) None))
-           (breadcrumbs (make-list (CmsBreadcrumbVM "Dashboard" base-path)
+           (breadcrumbs (make-list (CmsBreadcrumbVM dash-label base-path)
                                    (CmsBreadcrumbVM (cms-resource-plural-label spec) list-href)
                                    (CmsBreadcrumbVM (cms-detail-result-title detail) rec-href)))
            (seo         (CmsSeoVM (cms-detail-result-title detail) "" rec-href
@@ -185,10 +197,11 @@
   (define (cms-build-form-page-vm spec mode title locale action-href cancel-href csrf-token values errors)
     "Project a `CmsResourceSpec`'s declared per-field form schema (`:form`) into a Tier-3 `CmsFormPageVM`."
     (let* ((kind        (cms-resource-kind spec))
+           (csrf-field  (%model-display-str spec "csrf_field_name" "_csrf"))
            (breadcrumbs (make-list (CmsBreadcrumbVM (cms-resource-plural-label spec) cancel-href)
                                    (CmsBreadcrumbVM title action-href)))
            (fields      (%flatten-section-fields (cms-resource-form-sections spec) values errors)))
-      (CmsFormPageVM kind mode title locale action-href cancel-href "_csrf" csrf-token breadcrumbs fields)))
+      (CmsFormPageVM kind mode title locale action-href cancel-href csrf-field csrf-token breadcrumbs fields)))
 
   ;; Tier 1 & Tier 2: canonical + populated `@ui-sdk/web` render, async calls, & overrides
 
@@ -656,15 +669,38 @@
         (json-str <- (%cms-encode-json (to-json-value asset)))
         (eff:eff-succeed (eff:octets-from-string json-str)))))
 
+  (declare %cms-dispatch-translate-key
+           ((eff:HasCms :r) => CmsCapabilityCallEvent -> (eff:Effect :r CmsError eff:Octets)))
+  (define (%cms-dispatch-translate-key cap-ev)
+    "Resolve a `TranslateKey` reverse capability call via `cms-authoring-translate-key` (sync op-id = 0).
+     Payload format: `<locale>\\n<key>` or bare `<key>`."
+    (let ((kind (cms-cap-call-resource-kind cap-ev))
+          (raw  (eff:octets->non-empty-string-or (cms-cap-call-payload cap-ev) "")))
+      (let ((split (lisp (-> (Tuple String String)) (raw)
+                     (cl:let ((pos (cl:position #\Newline raw)))
+                       (cl:if pos
+                              (coalton-prelude:Tuple (cl:subseq raw 0 pos)
+                                                     (cl:string-trim '(#\Return) (cl:subseq raw (cl:1+ pos))))
+                              (coalton-prelude:Tuple "" raw))))))
+        (let ((locale (fst split))
+              (tkey   (snd split)))
+          (do
+            (translated <- (%cms-ffi "cms-authoring-translate-key"
+                             (fn (rt-raw) (lisp (-> (Result I32 String)) (rt-raw kind locale tkey)
+                                            (rt:ffi-result
+                                             (ffi:cms-authoring-translate-key rt-raw 0 kind locale tkey :capacity 0))))))
+            (eff:eff-succeed (eff:octets-from-string translated)))))))
+
   (declare cms-dispatch-cms-capability
            ((eff:HasCms :r) (CmsStoreCapability :r) (CmsMediaCapability :r)
             => (String -> (Optional U32)) * CmsCapabilityCallEvent
             -> (eff:Effect :r CmsError eff:Octets)))
   (define (cms-dispatch-cms-capability page-size-for-kind cap-ev)
-    "Unified dispatcher servicing BOTH `CmsStoreCapability` AND `CmsMediaCapability`."
+    "Unified dispatcher servicing `CmsStoreCapability`, `CmsMediaCapability`, and `CmsCapTranslateKey`."
     (match (cms-cap-call-kind cap-ev)
-      ((CmsCapMediaStore) (cms-dispatch-media-capability cap-ev))
-      (_                  (cms-dispatch-store-capability page-size-for-kind cap-ev))))
+      ((CmsCapMediaStore)   (cms-dispatch-media-capability cap-ev))
+      ((CmsCapTranslateKey) (%cms-dispatch-translate-key cap-ev))
+      (_                    (cms-dispatch-store-capability page-size-for-kind cap-ev))))
 
   (declare %cms-set-html-override
            ((eff:HasHtml :r) (eff:HasCms :r)

@@ -186,6 +186,7 @@ pub mod workflows;
 pub mod native {
     pub use http;
     pub use identity_rs::*;
+    pub use time;
 }
 
 /// Hygienic macro paths for consumers with renamed dependencies.

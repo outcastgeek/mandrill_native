@@ -63,6 +63,48 @@
              ((Err (id:IdentityForbidden m))  (eff:eff-fail (HttpForbidden m)))
              ((Err other)                     (eff:eff-fail (%identity-error->mer-error other)))))))))
 
+  (declare %cms-has-permission?
+           ((eff:HasIdentity :r)
+            => (Optional id:IdentityAuthContext) * String -> (eff:Effect :r MerError Boolean)))
+  (define (%cms-has-permission? auth-opt permission)
+    "Fail-closed live DB TOCTOU permission predicate returning `True` iff `auth-opt`
+     holds `permission` at its live policy revision."
+    (match auth-opt
+      ((None) (eff:eff-succeed False))
+      ((Some ctx)
+       (do
+         (db-res <- (id:identity-authorize-live-permission
+                     (id:auth-ctx-user-id ctx) permission (id:auth-ctx-policy-revision ctx)))
+         (match db-res
+           ((Ok _rev)                         (eff:eff-succeed True))
+           ((Err (id:IdentityUnauthorized _)) (eff:eff-succeed False))
+           ((Err (id:IdentityForbidden _))    (eff:eff-succeed False))
+           ((Err (id:IdentityConflict m))     (eff:eff-fail (HttpConflict m)))
+           ((Err other)                       (eff:eff-fail (%identity-error->mer-error other))))))))
+
+  (define (%cms-translate-or kind loc key fallback)
+    "Resolve localized CMS UI text via `cms:cms-authoring-translate-key`, falling back to `fallback`
+     when no translation key is registered."
+    (eff:eff-catch-all
+     (do
+       (txt <- (%lift-cms (cms:cms-authoring-translate-key kind loc key)))
+       (if (or (eff:str-blank? txt) (== txt key))
+           (eff:eff-succeed fallback)
+           (eff:eff-succeed txt)))
+     (fn (_) (eff:eff-succeed fallback))))
+
+  (define (%cms-display-label-or spec key fallback)
+    (match (cms:cms-resource-model-config spec)
+      ((Some (eff:JsonObject pairs))
+       (match (eff:find-key fst "display" pairs)
+         ((Some (Tuple _ (eff:JsonObject dfields)))
+          (match (eff:find-key fst key dfields)
+            ((Some (Tuple _ (eff:JsonString s)))
+             (if (eff:str-blank? s) fallback s))
+            (_ fallback)))
+         (_ fallback)))
+      (_ fallback)))
+
   (define (%cms-try-csrf req method uri)
     (eff:eff-catch-all
      (get-csrf-token req method uri)
@@ -183,13 +225,16 @@
   ;; 1. Dashboard (`GET <prefix>`) ---------------------------------------------
 
   (define (%cms-dashboard-section-for-resource ext store loc search-q spec)
-    (let ((kind   (cms:cms-resource-kind spec))
-          (plural (cms:cms-resource-plural-label spec))
-          (pfx    (cms:cms-extension-route-prefix ext))
-          (ps     (cms:cms-resource-default-page-size spec)))
+    (let ((kind       (cms:cms-resource-kind spec))
+          (plural     (%cms-display-label-or spec "plural_label" (cms:cms-resource-plural-label spec)))
+          (singular   (%cms-display-label-or spec "singular_label" (cms:cms-resource-singular-label spec)))
+          (pfx        (cms:cms-extension-route-prefix ext))
+          (ps         (cms:cms-resource-default-page-size spec)))
       (do
         (q   <- (%lift-cms (eff:eff-from-result (cms:list-query :kind kind :locale loc :page 1 :page-size ps :search search-q))))
         (res <- (%lift-cms ((cms:cms-store-handlers-list store) q)))
+        (view-lbl <- (%cms-translate-or kind loc "action.view" (eff:cat "View " plural)))
+        (new-lbl  <- (%cms-translate-or kind loc "action.new" (eff:cat "New " singular)))
         (let list-href = (eff:cat pfx "/" kind))
         (let new-href  = (eff:cat list-href "/new"))
         (let total-str = (lisp (-> String) (res)
@@ -213,17 +258,22 @@
           :title plural
           :metrics ((:key "total" :label plural :value total-str))
           :items (eff:JsonArray item-objs)
-          :actions ((:label (eff:cat "View " plural) :href list-href :location "section")
-                    (:label (eff:cat "New " (cms:cms-resource-singular-label spec)) :href new-href :location "section")))))))
+          :actions ((:label view-lbl :href list-href :location "section")
+                    (:label new-lbl :href new-href :location "section")))))))
 
-  (define (%cms-collect-dashboard-sections ext store loc search-q specs)
+  (define (%cms-collect-dashboard-sections ext store auth-opt loc search-q specs)
     (match specs
       ((Nil) (eff:eff-succeed Nil))
       ((Cons spec rest)
-       (do
-         (sec  <- (%cms-dashboard-section-for-resource ext store loc search-q spec))
-         (more <- (%cms-collect-dashboard-sections ext store loc search-q rest))
-         (eff:eff-succeed (Cons sec more))))))
+       (let ((perm (eff:cat (cms:cms-resource-permission-prefix spec) ":view")))
+         (do
+           (allowed? <- (%cms-has-permission? auth-opt perm))
+           (more     <- (%cms-collect-dashboard-sections ext store auth-opt loc search-q rest))
+           (if allowed?
+               (do
+                 (sec <- (%cms-dashboard-section-for-resource ext store loc search-q spec))
+                 (eff:eff-succeed (Cons sec more)))
+               (eff:eff-succeed more)))))))
 
   (declare make-cms-dashboard-handler
            (cms:CmsExtensionSpec * (cms:CmsStoreHandlers MerEnv)
@@ -235,11 +285,15 @@
             (pfx      (cms:cms-extension-route-prefix ext))
             (search-q (%cms-search-param req)))
         (do
+          (auth-opt <- (%authenticate-request-optional req))
+          (dash-title <- (%cms-translate-or "dashboard" loc "dashboard.title" "CMS Dashboard"))
+          (dash-crumb <- (%cms-translate-or "dashboard" loc "breadcrumb.dashboard" "Dashboard"))
           (csrf <- (%cms-try-csrf req "POST" pfx))
-          (secs <- (%cms-collect-dashboard-sections ext store loc search-q (cms:cms-extension-resources ext)))
+          (secs <- (%cms-collect-dashboard-sections ext store auth-opt loc search-q (cms:cms-extension-resources ext)))
           (let payload =
             (cms:data
-             :title "CMS Dashboard"
+             :title dash-title
+             :breadcrumb-label dash-crumb
              :locale loc
              :base-path pfx
              :search-query search-q
@@ -247,7 +301,7 @@
              :csrf-field-name (%cms-csrf-field-name req)
              :sections secs))
           (html-str <- (%lift-cms (cms:cms-render-dashboard-page "dashboard" payload)))
-          (%cms-wrap-page layout-opt req 200 "CMS Dashboard" html-str)))))
+          (%cms-wrap-page layout-opt req 200 dash-title html-str)))))
 
   ;; 2. Public Sitemap Index (`GET <prefix>/sitemap.xml`) ----------------------
 
@@ -325,40 +379,92 @@
     (fn (req)
       (do
         (spec <- (%cms-lookup-spec ext req))
-        (let kind   = (cms:cms-resource-kind spec))
-        (let title  = (eff:cat "New " (cms:cms-resource-singular-label spec)))
-        (let perm   = (eff:cat (cms:cms-resource-permission-prefix spec) ":create"))
-        (_          <- (%cms-require-permission req perm))
-        (let loc    = (%cms-request-locale req))
-        (let pfx    = (cms:cms-extension-route-prefix ext))
-        (let action = (eff:cat pfx "/" kind))
-        (csrf       <- (%cms-try-csrf req "POST" action))
+        (let kind     = (cms:cms-resource-kind spec))
+        (let singular = (%cms-display-label-or spec "singular_label" (cms:cms-resource-singular-label spec)))
+        (let perm     = (eff:cat (cms:cms-resource-permission-prefix spec) ":create"))
+        (_            <- (%cms-require-permission req perm))
+        (let loc      = (%cms-request-locale req))
+        (let pfx      = (cms:cms-extension-route-prefix ext))
+        (let action   = (eff:cat pfx "/" kind))
+        (title        <- (%cms-translate-or kind loc "form.new_title"
+                                            (%cms-display-label-or spec "new_title" (eff:cat "New " singular))))
+        (dash-crumb   <- (%cms-translate-or "dashboard" loc "breadcrumb.dashboard" "Dashboard"))
+        (csrf         <- (%cms-try-csrf req "POST" action))
         (let payload =
           (cms:data
            :mode "new"
+           :title title
+           :breadcrumb-label dash-crumb
            :locale loc
            :base-path pfx
            :action-href action
            :cancel-href action
            :csrf-token csrf
            :csrf-field-name (%cms-csrf-field-name req)))
-        (html-str   <- (%lift-cms (cms:cms-render-form-page kind payload)))
+        (html-str     <- (%lift-cms (cms:cms-render-form-page kind payload)))
         (%cms-wrap-page layout-opt req 200 title html-str))))
 
   ;; 5. Create (`POST <prefix>/{kind}`) ----------------------------------------
 
-  (define (%cms-render-rehydrated-form-422 layout-opt req ext spec mode record-id action-href err-msg)
-    (let ((kind  (cms:cms-resource-kind spec))
-          (title (eff:cat (if (== mode "edit") "Edit " "New ") (cms:cms-resource-singular-label spec)))
-          (loc   (%cms-request-locale req))
-          (pfx   (cms:cms-extension-route-prefix ext)))
+  (define (%cms-split-validation-issues err-msg)
+    "Split multi-line `field: message` errors into ALL field-level JSON issues;
+     single-line errors stay backwards-compatible as one `invalid_request` issue."
+    (let ((mk-obj  (the ((List (Tuple String eff:JsonValue)) -> eff:JsonValue) eff:JsonObject))
+          (mk-str  (the (String -> eff:JsonValue) eff:JsonString))
+          (mk-pair (the (String * eff:JsonValue -> (Tuple String eff:JsonValue)) Tuple)))
+      (lisp (-> (List eff:JsonValue)) (err-msg mk-obj mk-str mk-pair)
+        (cl:flet ((make-issue (code field message)
+                    (coalton:call-coalton-function
+                     mk-obj
+                     (cl:list (coalton:call-coalton-function mk-pair "code"
+                                (coalton:call-coalton-function mk-str code))
+                              (coalton:call-coalton-function mk-pair "field"
+                                (coalton:call-coalton-function mk-str field))
+                              (coalton:call-coalton-function mk-pair "message"
+                                (coalton:call-coalton-function mk-str message))))))
+          (cl:let ((lines cl:nil)
+                   (len (cl:length err-msg))
+                   (start 0))
+            (cl:loop :while (cl:< start len) :do
+              (cl:let* ((nl (cl:position #\Newline err-msg :start start))
+                        (end (cl:or nl len))
+                        (line (cl:string-trim '(#\Return #\Space #\Tab) (cl:subseq err-msg start end))))
+                (cl:when (cl:plusp (cl:length line))
+                  (cl:push line lines))
+                (cl:setf start (cl:if nl (cl:1+ nl) len))))
+            (cl:setf lines (cl:nreverse lines))
+            (cl:if (cl:null lines)
+                   (cl:list (make-issue "invalid_request" "" err-msg))
+                   (cl:mapcar
+                    (cl:lambda (line)
+                      (cl:let ((colon (cl:position #\: line)))
+                        (cl:if (cl:and colon (cl:plusp colon) (cl:not (cl:find #\Space line :end colon)))
+                               (make-issue "validation_error"
+                                           (cl:subseq line 0 colon)
+                                           (cl:string-trim '(#\Space #\Tab) (cl:subseq line (cl:1+ colon))))
+                               (make-issue "invalid_request" "" line))))
+                    lines)))))))
+
+  (define (%cms-render-rehydrated-form-422-multi layout-opt req ext spec mode record-id action-href status-msg issues)
+    (let ((kind     (cms:cms-resource-kind spec))
+          (singular (%cms-display-label-or spec "singular_label" (cms:cms-resource-singular-label spec)))
+          (loc      (%cms-request-locale req))
+          (pfx      (cms:cms-extension-route-prefix ext)))
       (do
-        (vals <- (eff:eff-catch-all (request-body-params req) (fn (_) (eff:eff-succeed (eff:params-empty)))))
-        (csrf <- (%cms-try-csrf req "POST" action-href))
+        (title      <- (if (== mode "edit")
+                           (%cms-translate-or kind loc "form.edit_title"
+                                              (%cms-display-label-or spec "edit_title" (eff:cat "Edit " singular)))
+                           (%cms-translate-or kind loc "form.new_title"
+                                              (%cms-display-label-or spec "new_title" (eff:cat "New " singular)))))
+        (dash-crumb <- (%cms-translate-or "dashboard" loc "breadcrumb.dashboard" "Dashboard"))
+        (vals       <- (eff:eff-catch-all (request-body-params req) (fn (_) (eff:eff-succeed (eff:params-empty)))))
+        (csrf       <- (%cms-try-csrf req "POST" action-href))
         (let payload =
           (cms:data
            :mode mode
            :record-id record-id
+           :title title
+           :breadcrumb-label dash-crumb
            :locale loc
            :base-path pfx
            :action-href action-href
@@ -366,10 +472,15 @@
            :csrf-token csrf
            :csrf-field-name (%cms-csrf-field-name req)
            :values vals
-           :status-message err-msg
-           :issues ((:code "invalid_request" :field "" :message err-msg))))
-        (html-str <- (%lift-cms (cms:cms-render-form-page kind payload)))
+           :status-message status-msg
+           :issues (eff:JsonArray issues)))
+        (html-str   <- (%lift-cms (cms:cms-render-form-page kind payload)))
         (%cms-wrap-page layout-opt req 422 title html-str))))
+
+  (define (%cms-render-rehydrated-form-422 layout-opt req ext spec mode record-id action-href err-msg)
+    (%cms-render-rehydrated-form-422-multi
+     layout-opt req ext spec mode record-id action-href err-msg
+     (%cms-split-validation-issues err-msg)))
 
   (declare make-cms-create-handler
            (cms:CmsExtensionSpec * (cms:CmsStoreHandlers MerEnv)
@@ -474,11 +585,16 @@
         (q          <- (%lift-cms (eff:eff-from-result (cms:make-cms-detail-query kind rid loc))))
         (detail     <- (%lift-cms ((cms:cms-store-handlers-detail store) q)))
         (csrf       <- (%cms-try-csrf req "POST" action))
-        (let title  = (eff:cat "Edit " (cms:cms-detail-result-title detail)))
+        (let rec-title = (cms:cms-detail-result-title detail))
+        (title      <- (%cms-translate-or kind loc "form.edit_title"
+                                          (%cms-display-label-or spec "edit_title" (eff:cat "Edit " rec-title))))
+        (dash-crumb <- (%cms-translate-or "dashboard" loc "breadcrumb.dashboard" "Dashboard"))
         (let payload =
           (cms:data
            :mode "edit"
            :record-id rid
+           :title title
+           :breadcrumb-label dash-crumb
            :locale loc
            :base-path pfx
            :action-href action

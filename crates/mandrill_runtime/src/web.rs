@@ -1,86 +1,78 @@
 //! Thin C-ABI export of `crates/effect_server_web`:
 //! - Declarative Layer-1 browser security (`Security`, `Csp`, `ResponseNonce`, `HstsPolicy`,
-//!   `CorsOrigin`, `BrowserDefaults`, `compute_strong_etag`)
-//! - `PinnedCatalog` i18n generations (`CultureId`, `Template::parse_dynamic`, `ArgumentList`,
-//!   `negotiate_accept_language`)
-//! - Vite manifests & path-safe RFC 9110 static file serving (`if_none_match_matches`,
-//!   `resolve_single_byte_range`)
-//! - Prometheus exposition via `effect_server_web::management::prometheus` (zero direct dep).
+//!   `CorsPolicy`, `CorsOrigin`, `TrustedForwarding`, `MethodOverride`, `BrowserDefaults`,
+//!   `StaticAssets`, `compute_strong_etag`, `effect_server_web::native::zstd`)
+//! - Real `Localization` (`web_i18n.rs`), `OutputCache`/`DependentReadThrough`, `Maintenance`,
+//!   `Availability`, `Diagnostics`, and `Prometheus` loopback host (`web_subsystems.rs`)
+//! - Vite manifests & path-safe RFC 9110 static file serving (`StaticAssets::native()`,
+//!   `if_none_match_matches`, `resolve_single_byte_range`).
 
-use crate::abi::{MandrillStatus, MandrillWebSecurityConfig};
+use crate::abi::{
+    MANDRILL_WEB_FLAG_COMPRESSION, MANDRILL_WEB_FLAG_CORS, MANDRILL_WEB_FLAG_CSP_NONCE,
+    MANDRILL_WEB_FLAG_ETAG, MANDRILL_WEB_FLAG_HSTS, MANDRILL_WEB_FLAG_OUTPUT_CACHE,
+    MandrillAvailabilityConfig, MandrillDiagnosticsSnapshot, MandrillForwardedHeaderKind,
+    MandrillI18nLimitsConfig, MandrillOutputCacheConfig, MandrillOutputCacheStats,
+    MandrillPrometheusHostConfig, MandrillStatus, MandrillWebPolicyConfig,
+    MandrillWebSecurityConfig,
+};
 use crate::effect_ops::parse_json_value as parse_effect_json;
 use crate::ffi::{BridgeResult, read_slice_utf8};
-use crate::http::WebRequestHooks;
-use effect::JsonValue;
+use crate::http::{WebRequestHooks, WebResponseContext};
+use crate::http_helpers::encode_url_part;
+use crate::runtime::{MandrillRuntimeEnv, MandrillRuntimeInner};
+use crate::web_i18n::I18nSubsystem;
+use crate::web_subsystems::{
+    AvailabilityReportResult, AvailabilitySubsystem, CachedHttpResponse, DiagnosticsSubsystem,
+    MaintenanceSubsystem, OutputCacheSubsystem, PrometheusSubsystem,
+};
 use effect::memory::MetadataLock;
+use effect::{JsonValue, effect_try_sync};
 use effect_server::native::axum::body::Body;
+use effect_server::native::bytes::Bytes as HttpBytes;
 use effect_server::native::headers::ETag;
-use effect_server::native::http::{self, HeaderMap, HeaderValue};
+use effect_server::native::http::header::{
+    ACCEPT_ENCODING, ACCESS_CONTROL_ALLOW_HEADERS, ACCESS_CONTROL_ALLOW_METHODS,
+    ACCESS_CONTROL_ALLOW_ORIGIN, ACCESS_CONTROL_REQUEST_HEADERS, ACCESS_CONTROL_REQUEST_METHOD,
+    CACHE_CONTROL, CONTENT_TYPE, HeaderName, HeaderValue, IF_NONE_MATCH, ORIGIN, VARY,
+};
+use effect_server::native::http::{self, HeaderMap, Method, StatusCode};
+use effect_server::native::tower::{Layer, Service, service_fn};
 use effect_server::{
-    ByteRangeOutcome, ServerError, if_none_match_matches, resolve_single_byte_range,
+    BodyLimit, ByteRangeOutcome, FieldBounds, FormPolicy, ServerError, TextUnit,
+    if_none_match_matches, resolve_single_byte_range,
 };
 use effect_server_identity::presets::{NativeOsRandomBytes, NativeRandomBytes};
-use effect_server_web::csp::{Csp, ResponseNonce};
-use effect_server_web::localization::{
-    ArgumentList, CultureId, LocalizationError, Template, negotiate_accept_language,
-};
-use effect_server_web::management::prometheus::{Encoder, IntCounter, Opts, Registry, TextEncoder};
-use effect_server_web::security;
+use effect_server_web::csp::{Csp, CspDirective, CspSource, CspSources, ResponseNonce};
+use effect_server_web::localization::{CultureId, negotiate_accept_language};
+use effect_server_web::native::zstd;
 use effect_server_web::security::{
-    BrowserDefaults, CorsOrigin, HstsPolicy, Security, compute_strong_etag,
+    BrowserDefaults, CorsOrigin, CorsOrigins, CorsPolicy, ForwardedHeader, HstsPolicy,
+    MethodOverride, Security, StaticAssets, TrustedForwarding, compute_strong_etag,
 };
+use effect_server_web::{csp, security};
 use std::collections::BTreeMap;
+use std::convert::Infallible;
 use std::fs;
-use std::num::NonZeroU64;
+use std::future::Future;
+use std::net::{IpAddr, SocketAddr};
+use std::num::{NonZeroU64, NonZeroUsize};
 use std::path::{Component, Path, PathBuf};
+use std::pin::{Pin, pin};
 use std::sync::Arc;
+use std::task::{Context, Poll, Waker};
+use std::time::Duration;
 
-/// Bit flags matching `cl/mandrill_ffi/structs.lisp`.
-pub const MANDRILL_WEB_FLAG_CSP_NONCE: u32 = 1;
-pub const MANDRILL_WEB_FLAG_HSTS: u32 = 2;
-pub const MANDRILL_WEB_FLAG_CORS: u32 = 8;
+const DEFAULT_MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
+const DEFAULT_ZSTD_LEVEL: i32 = 3;
+const MIN_ZSTD_LEVEL: i32 = -7;
+const MAX_ZSTD_LEVEL: i32 = 22;
 
-/// Hook implemented by Step 5 (`html.rs`) so `mandrill_web_i18n_write_html_sink*` streams
+/// Hook implemented by `html.rs` so `mandrill_web_i18n_write_html_sink*` streams
 /// HTML-escaped localized text directly into an active `effect_html` sink.
 pub trait HtmlTextWriter: Send + Sync + 'static {
     /// HTML-escape and write `text` into `sink_id` with atomic rollback on overflow.
     fn write_escaped_text(&self, sink_id: u64, text: &str) -> BridgeResult<()>;
 }
-
-#[derive(Clone)]
-struct OwnedArgs(Vec<(String, String)>);
-
-impl ArgumentList for OwnedArgs {
-    fn names(&self) -> Vec<&str> {
-        self.0.iter().map(|(k, _)| k.as_str()).collect()
-    }
-
-    fn value(&self, field: &str, _culture: &CultureId) -> Result<String, LocalizationError> {
-        self.0
-            .iter()
-            .find(|(k, _)| k == field)
-            .map(|(_, v)| v.clone())
-            .ok_or_else(|| LocalizationError::Template(field.into()))
-    }
-
-    fn write_value(
-        &self,
-        field: &str,
-        _culture: &CultureId,
-        append: &mut dyn FnMut(&str) -> Result<(), LocalizationError>,
-    ) -> Result<(), LocalizationError> {
-        let val = self
-            .0
-            .iter()
-            .find(|(k, _)| k == field)
-            .map(|(_, v)| v.as_str())
-            .ok_or_else(|| LocalizationError::Template(field.into()))?;
-        append(val)
-    }
-}
-
-/// Default maximum request body size when `MandrillWebSecurityConfig::max_body_bytes == 0`.
-const DEFAULT_MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
 
 struct SecurityConfigState {
     feature_flags: u32,
@@ -90,6 +82,7 @@ struct SecurityConfigState {
     static_dir: Option<PathBuf>,
     default_locale: String,
     max_body_bytes: usize,
+    compression_level: i32,
 }
 
 impl Default for SecurityConfigState {
@@ -102,33 +95,7 @@ impl Default for SecurityConfigState {
             static_dir: None,
             default_locale: String::from("en-US"),
             max_body_bytes: DEFAULT_MAX_BODY_BYTES,
-        }
-    }
-}
-
-#[derive(Clone, Default)]
-struct CatalogGeneration {
-    locales: Vec<(String, String)>,
-    entries: BTreeMap<String, BTreeMap<String, Template>>,
-}
-
-#[derive(Default)]
-struct I18nState {
-    active_gen: u64,
-    generations: BTreeMap<u64, Arc<CatalogGeneration>>,
-    staged: Vec<(String, String, Template)>,
-}
-
-struct PrometheusState {
-    registry: Registry,
-    counters: BTreeMap<String, IntCounter>,
-}
-
-impl PrometheusState {
-    fn new() -> Self {
-        Self {
-            registry: Registry::new(),
-            counters: BTreeMap::new(),
+            compression_level: DEFAULT_ZSTD_LEVEL,
         }
     }
 }
@@ -139,15 +106,6 @@ pub struct StaticFileResult {
     pub total_size: u64,
     pub headers: Vec<(String, String)>,
     pub body: Vec<u8>,
-}
-
-/// Complete `effect_server_web` state owned by `MandrillRuntimeInner`.
-pub struct WebState {
-    sec: MetadataLock<SecurityConfigState>,
-    i18n: MetadataLock<I18nState>,
-    vite: MetadataLock<BTreeMap<String, String>>,
-    prom: MetadataLock<PrometheusState>,
-    html_writer: MetadataLock<Option<Arc<dyn HtmlTextWriter>>>,
 }
 
 /// Parameters for `WebState::read_static_file_full`.
@@ -161,16 +119,44 @@ pub struct StaticFileRequest<'a> {
     pub immutable: bool,
 }
 
+/// Complete `effect_server_web` state owned by `MandrillRuntimeInner`.
+pub struct WebState {
+    env: Arc<MandrillRuntimeEnv>,
+    sec: MetadataLock<SecurityConfigState>,
+    i18n: I18nSubsystem,
+    output_cache: OutputCacheSubsystem,
+    maintenance: MaintenanceSubsystem,
+    availability: AvailabilitySubsystem,
+    diagnostics: DiagnosticsSubsystem,
+    prom: PrometheusSubsystem,
+    vite: MetadataLock<BTreeMap<String, String>>,
+    html_writer: MetadataLock<Option<Arc<dyn HtmlTextWriter>>>,
+}
+
 impl WebState {
     #[must_use]
-    pub fn new() -> Self {
+    pub fn new(env: Arc<MandrillRuntimeEnv>) -> Self {
         Self {
+            i18n: I18nSubsystem::new(Arc::clone(&env)),
+            output_cache: OutputCacheSubsystem::new(Arc::clone(&env)),
+            maintenance: MaintenanceSubsystem::new(Arc::clone(&env)),
+            availability: AvailabilitySubsystem::new(Arc::clone(&env)),
+            diagnostics: DiagnosticsSubsystem::new(),
+            prom: PrometheusSubsystem::new(Arc::clone(&env)),
+            env,
             sec: MetadataLock::new(SecurityConfigState::default()),
-            i18n: MetadataLock::new(I18nState::default()),
             vite: MetadataLock::new(BTreeMap::new()),
-            prom: MetadataLock::new(PrometheusState::new()),
             html_writer: MetadataLock::new(None),
         }
+    }
+
+    /// Deterministically tear down all regional `REGION_WEB` handles and background tasks.
+    pub fn shutdown(&self) {
+        self.prom.shutdown();
+        self.output_cache.shutdown();
+        self.availability.shutdown();
+        self.maintenance.shutdown();
+        self.i18n.shutdown();
     }
 
     /// Install the `effect_html` sink hook.
@@ -180,80 +166,33 @@ impl WebState {
         });
     }
 
-    /// Configure Layer-1 `effect_server_web::security::Security` from C-ABI struct.
+    /// Configure Layer-1 `effect_server_web::security::Security` from legacy 80B struct.
     ///
     /// # Safety
     /// Slices inside `cfg` must be valid for the call duration.
     pub unsafe fn configure(&self, cfg: &MandrillWebSecurityConfig) -> BridgeResult<()> {
+        let mut policy = MandrillWebPolicyConfig::defaults();
+        policy.feature_flags = cfg.feature_flags;
+        policy.hsts_include_subdomains = 1;
+        policy.hsts_max_age_secs = u64::from(cfg.hsts_max_age_secs);
+        policy.max_body_bytes = cfg.max_body_bytes;
+        policy.csp_policy = cfg.csp_policy;
+        policy.cors_origins = cfg.cors_origin;
+        policy.static_dir = cfg.static_dir;
+        policy.default_locale = cfg.default_locale;
         // SAFETY: caller guarantees slices in `cfg` are valid.
-        let (csp_raw, cors_raw, static_raw, locale_raw) = unsafe {
-            (
-                read_slice_utf8(cfg.csp_policy).map_err(|st| (st, "invalid csp_policy"))?,
-                read_slice_utf8(cfg.cors_origin).map_err(|st| (st, "invalid cors_origin"))?,
-                read_slice_utf8(cfg.static_dir).map_err(|st| (st, "invalid static_dir"))?,
-                read_slice_utf8(cfg.default_locale).map_err(|st| (st, "invalid default_locale"))?,
-            )
-        };
+        unsafe { self.configure_policy(&policy) }
+    }
 
-        let mut security: Security<ServerError, ()> = security! {
-            browser_defaults: BrowserDefaults {
-                referrer: HeaderValue::from_static("strict-origin-when-cross-origin"),
-                frame: HeaderValue::from_static("DENY"),
-            },
-        }
-        .map_err(|_| (MandrillStatus::InvalidConfig, "invalid security config"))?;
-
-        let nonce_on = (cfg.feature_flags & MANDRILL_WEB_FLAG_CSP_NONCE) != 0;
-        if !csp_raw.trim().is_empty() {
-            let parsed = Csp::parse(csp_raw)
-                .map_err(|_| (MandrillStatus::InvalidConfig, "invalid CSP policy"))?;
-            security.csp = Some(if nonce_on {
-                parsed
-                    .ensure_script_nonce()
-                    .map_err(|_| (MandrillStatus::InvalidConfig, "CSP script-src rejects nonce"))?
-            } else {
-                parsed
-            });
-        } else if nonce_on {
-            security.csp = Some(
-                Csp::parse("default-src 'self'; script-src 'self' 'nonce'")
-                    .map_err(|_| (MandrillStatus::InternalDefect, "default CSP build failed"))?,
-            );
-        }
-
-        if (cfg.feature_flags & MANDRILL_WEB_FLAG_HSTS) != 0 && cfg.hsts_max_age_secs > 0 {
-            let secs = NonZeroU64::new(u64::from(cfg.hsts_max_age_secs))
-                .ok_or((MandrillStatus::InvalidConfig, "HSTS max-age must be > 0"))?;
-            security.hsts = Some(
-                HstsPolicy::new(secs, true, false)
-                    .map_err(|_| (MandrillStatus::InvalidConfig, "invalid HSTS policy"))?,
-            );
-        }
-
-        let (cors_wildcard, cors_origins) = parse_cors_origins(cors_raw)?;
-        let default_locale = if locale_raw.trim().is_empty() {
-            String::from("en-US")
-        } else {
-            CultureId::parse_flexible(locale_raw)
-                .map_err(|_| (MandrillStatus::InvalidConfig, "invalid default_locale"))?
-                .canonical_bcp47()
-        };
-        let static_dir = (!static_raw.trim().is_empty()).then(|| PathBuf::from(static_raw));
-        let max_body_bytes = if cfg.max_body_bytes == 0 {
-            DEFAULT_MAX_BODY_BYTES
-        } else {
-            usize::try_from(cfg.max_body_bytes)
-                .map_err(|_| (MandrillStatus::InvalidConfig, "max_body_bytes exceeds usize"))?
-        };
-
+    /// Configure full Layer-1 `effect_server_web::security::Security` from R12 policy struct.
+    ///
+    /// # Safety
+    /// Slices inside `cfg` must be valid for the call duration.
+    pub unsafe fn configure_policy(&self, cfg: &MandrillWebPolicyConfig) -> BridgeResult<()> {
+        // SAFETY: caller guarantees slices inside `cfg` are valid.
+        let built = unsafe { build_security_state(cfg)? };
         self.sec.with(|st| {
-            st.feature_flags = cfg.feature_flags;
-            st.security = Some(security);
-            st.cors_wildcard = cors_wildcard;
-            st.cors_origins = cors_origins;
-            st.static_dir = static_dir;
-            st.default_locale = default_locale;
-            st.max_body_bytes = max_body_bytes;
+            *st = built;
         });
         Ok(())
     }
@@ -261,15 +200,14 @@ impl WebState {
     /// Generate a fresh 128-bit CSPRNG `ResponseNonce` and render `Csp::header`.
     pub fn generate_csp_header(&self) -> BridgeResult<(String, String)> {
         let nonce = generate_response_nonce()?;
-        let csp = self
+        let csp_opt = self
             .sec
             .with(|st| st.security.as_ref().and_then(|s| s.csp.clone()));
-        let policy = match csp {
+        let policy = match csp_opt {
             Some(c) => c
                 .ensure_script_nonce()
                 .map_err(|_| (MandrillStatus::InvalidConfig, "CSP script-src rejects nonce"))?,
-            None => Csp::parse("default-src 'self'; script-src 'self' 'nonce'")
-                .map_err(|_| (MandrillStatus::InternalDefect, "default CSP build failed"))?,
+            None => build_default_nonce_csp()?,
         };
         let hdr = policy
             .header(Some(&nonce))
@@ -298,119 +236,103 @@ impl WebState {
         }
     }
 
-    /// Register and immediately publish a single i18n entry (`effect_server_web::localization::Template`).
-    pub fn i18n_register(&self, locale: &str, key: &str, message: &str) -> BridgeResult<()> {
-        let (canonical, tmpl) = validate_i18n_entry(locale, key, message)?;
-        self.i18n.with(|st| {
-            let mut next = st
-                .generations
-                .get(&st.active_gen)
-                .map_or_else(CatalogGeneration::default, |g| (**g).clone());
-            insert_catalog_entry(&mut next, canonical, key.to_owned(), tmpl);
-            let next_id = st.active_gen.saturating_add(1);
-            st.active_gen = next_id;
-            let _ = st.generations.insert(next_id, Arc::new(next));
-        });
-        Ok(())
+    /// Evaluate a CORS preflight request through real `CorsPolicy::native()` (`CorsLayer`).
+    pub fn check_cors_preflight(
+        &self,
+        origin: &str,
+        req_method: &str,
+        req_headers: &str,
+    ) -> BridgeResult<(bool, Vec<(String, String)>)> {
+        let cors_opt = self
+            .sec
+            .with(|st| st.security.as_ref().and_then(|s| s.cors.clone()));
+        let Some(cors) = cors_opt else {
+            return Ok((false, Vec::new()));
+        };
+        run_cors_preflight(&cors, origin, req_method, req_headers)
     }
 
-    /// Stage a validated i18n entry without publishing a new generation yet.
-    pub fn i18n_stage(&self, locale: &str, key: &str, message: &str) -> BridgeResult<()> {
-        let (canonical, tmpl) = validate_i18n_entry(locale, key, message)?;
-        self.i18n.with(|st| {
-            st.staged.push((canonical, key.to_owned(), tmpl));
-        });
-        Ok(())
+    /// Resolve effective client/scheme/authority via configured `TrustedForwarding::resolve`.
+    pub fn resolve_forwarding(
+        &self,
+        peer_addr: &str,
+        headers: &[(&str, &str)],
+    ) -> BridgeResult<(String, String, String)> {
+        let peer = parse_peer_socket_addr(peer_addr)?;
+        let header_map = build_header_map(headers)?;
+        let tf_opt = self
+            .sec
+            .with(|st| st.security.as_ref().and_then(|s| s.forwarded_from.clone()));
+        let Some(tf) = tf_opt else {
+            return Ok((peer.ip().to_string(), String::new(), String::new()));
+        };
+        let resolved = tf
+            .resolve(peer, &header_map)
+            .map_err(|_| (MandrillStatus::ProtocolError, "malformed or rejected forwarding headers"))?;
+        let scheme = resolved
+            .scheme
+            .map_or_else(String::new, |s| s.as_str().to_owned());
+        let authority = resolved
+            .authority
+            .map_or_else(String::new, |a| a.as_str().to_owned());
+        Ok((resolved.client.to_string(), scheme, authority))
     }
 
-    /// Atomically publish all staged i18n entries into one new generation.
-    pub fn i18n_publish(&self) -> u64 {
-        self.i18n.with(|st| {
-            let mut next = st
-                .generations
-                .get(&st.active_gen)
-                .map_or_else(CatalogGeneration::default, |g| (**g).clone());
-            for (loc, key, tmpl) in st.staged.drain(..) {
-                insert_catalog_entry(&mut next, loc, key, tmpl);
-            }
-            let next_id = st.active_gen.saturating_add(1);
-            st.active_gen = next_id;
-            let _ = st.generations.insert(next_id, Arc::new(next));
-            next_id
-        })
-    }
+    // ---- Localization delegation (`web_i18n.rs`) ----
 
-    /// Load all `<locale>.json` files from `dir_path` using `effect::codec!` and publish ONE generation.
-    pub fn i18n_load_dir(&self, dir_path: &str) -> BridgeResult<(u64, usize)> {
-        let entries = fs::read_dir(dir_path)
-            .map_err(|_| (MandrillStatus::NotFound, "i18n directory not readable"))?;
-        let mut parsed_entries: Vec<(String, String, Template)> = Vec::new();
-        for item in entries {
-            let entry = item.map_err(|_| (MandrillStatus::IoError, "i18n dir entry error"))?;
-            let path = entry.path();
-            if path.extension().and_then(|e| e.to_str()) != Some("json") {
-                continue;
-            }
-            let stem = path
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .ok_or((MandrillStatus::InvalidArg, "non-UTF-8 locale filename"))?;
-            let canonical = CultureId::parse_flexible(stem)
-                .map_err(|_| (MandrillStatus::InvalidArg, "invalid locale filename"))?
-                .canonical_bcp47();
-            let raw = fs::read_to_string(&path)
-                .map_err(|_| (MandrillStatus::IoError, "failed reading locale JSON"))?;
-            let val = parse_json_value(&raw)?;
-            let mut flat = Vec::new();
-            flatten_effect_json(&val, "", &mut flat)?;
-            for (k, msg) in flat {
-                let tmpl = Template::parse_dynamic(&msg)
-                    .map_err(|_| (MandrillStatus::InvalidArg, "invalid i18n template"))?;
-                parsed_entries.push((canonical.clone(), k, tmpl));
-            }
-        }
-        let total = parsed_entries.len();
+    pub fn i18n_configure_limits(
+        &self,
+        rt: &MandrillRuntimeInner,
+        cfg: &MandrillI18nLimitsConfig,
+    ) -> BridgeResult<()> {
         let default_loc = self.sec.with(|st| st.default_locale.clone());
-        let gen_id = self.i18n.with(|st| {
-            let mut next = st
-                .generations
-                .get(&st.active_gen)
-                .map_or_else(CatalogGeneration::default, |g| (**g).clone());
-            for (loc, k, tmpl) in parsed_entries {
-                insert_catalog_entry(&mut next, loc, k, tmpl);
-            }
-            sort_catalog_locales(&mut next.locales, &default_loc);
-            let next_id = st.active_gen.saturating_add(1);
-            st.active_gen = next_id;
-            let _ = st.generations.insert(next_id, Arc::new(next));
-            next_id
-        });
-        Ok((gen_id, total))
+        self.i18n.configure_limits(rt, cfg, &default_loc)
     }
 
-    /// Pin the active catalog generation and negotiate the request's winning locale.
+    pub fn i18n_register(
+        &self,
+        rt: &MandrillRuntimeInner,
+        locale: &str,
+        key: &str,
+        message: &str,
+    ) -> BridgeResult<()> {
+        let default_loc = self.sec.with(|st| st.default_locale.clone());
+        self.i18n.register(rt, locale, key, message, &default_loc)
+    }
+
+    pub fn i18n_stage(&self, locale: &str, key: &str, message: &str) -> BridgeResult<()> {
+        self.i18n.stage(locale, key, message)
+    }
+
+    pub fn i18n_publish(&self, rt: &MandrillRuntimeInner) -> BridgeResult<u64> {
+        let default_loc = self.sec.with(|st| st.default_locale.clone());
+        self.i18n.publish(rt, &default_loc)
+    }
+
+    pub fn i18n_load_dir(
+        &self,
+        rt: &MandrillRuntimeInner,
+        dir_path: &str,
+    ) -> BridgeResult<(u64, usize)> {
+        let default_loc = self.sec.with(|st| st.default_locale.clone());
+        self.i18n.load_dir(rt, dir_path, &default_loc)
+    }
+
+    pub fn i18n_reload(&self, rt: &MandrillRuntimeInner) -> BridgeResult<(u64, usize)> {
+        let default_loc = self.sec.with(|st| st.default_locale.clone());
+        self.i18n.reload(rt, &default_loc)
+    }
+
     pub fn i18n_pin_request(
         &self,
         accept_language: &str,
         explicit_locale: &str,
     ) -> BridgeResult<(u64, String)> {
         let default_loc = self.sec.with(|st| st.default_locale.clone());
-        let (gen_id, catalog) = self.i18n.with(|st| {
-            (st.active_gen, st.generations.get(&st.active_gen).cloned())
-        });
-        let resolved = if !explicit_locale.trim().is_empty() {
-            CultureId::parse_flexible(explicit_locale)
-                .map_err(|_| (MandrillStatus::InvalidArg, "invalid explicit locale"))?
-                .canonical_bcp47()
-        } else if let Some(cat) = catalog {
-            negotiate_catalog_locale(accept_language, &cat.locales, &default_loc)
-        } else {
-            default_loc
-        };
-        Ok((gen_id, resolved))
+        self.i18n
+            .pin_request(accept_language, explicit_locale, &default_loc)
     }
 
-    /// Translate `key` with typed `args` against `gen_id` (`0` = active) via `Template::render`.
     pub fn i18n_translate_args(
         &self,
         gen_id: u64,
@@ -419,30 +341,10 @@ impl WebState {
         args: &[(&str, &str)],
     ) -> BridgeResult<(String, String)> {
         let default_loc = self.sec.with(|st| st.default_locale.clone());
-        let catalog = self.i18n.with(|st| {
-            let target = if gen_id == 0 { st.active_gen } else { gen_id };
-            st.generations.get(&target).cloned()
-        });
-        let Some(cat) = catalog else {
-            return Err((MandrillStatus::NotFound, "i18n catalog generation not found"));
-        };
-        let negotiated = negotiate_catalog_locale(locale_or_accept, &cat.locales, &default_loc);
-        let (winner_loc, tmpl) = resolve_catalog_entry(&cat, &negotiated, &default_loc, key)
-            .ok_or((MandrillStatus::NotFound, "i18n key not found"))?;
-        let culture = CultureId::parse_flexible(&winner_loc)
-            .map_err(|_| (MandrillStatus::InternalDefect, "invalid catalog culture"))?;
-        let owned = OwnedArgs(
-            args.iter()
-                .map(|&(k, v)| (k.to_owned(), v.to_owned()))
-                .collect(),
-        );
-        let rendered = tmpl
-            .render(&owned, &culture, 64 * 1024)
-            .map_err(|_| (MandrillStatus::InvalidArg, "i18n template formatting failed"))?;
-        Ok((winner_loc, rendered))
+        self.i18n
+            .translate_args(gen_id, locale_or_accept, key, args, &default_loc)
     }
 
-    /// Translate `key` with `args` and stream HTML-escaped text into `sink_id`.
     pub fn i18n_write_html_sink_args(
         &self,
         gen_id: u64,
@@ -459,6 +361,140 @@ impl WebState {
         w.write_escaped_text(sink_id, &text)
     }
 
+    // ---- OutputCache & DependentReadThrough delegation (`web_subsystems.rs`) ----
+
+    /// Configure regional `OutputCache` + `DependentReadThrough` in `REGION_WEB`.
+    ///
+    /// # Safety
+    /// Slices inside `cfg` must be valid for reads.
+    pub unsafe fn output_cache_configure(
+        &self,
+        rt: &MandrillRuntimeInner,
+        cfg: &MandrillOutputCacheConfig,
+    ) -> BridgeResult<()> {
+        // SAFETY: forwarded from caller.
+        unsafe { self.output_cache.configure(rt, cfg) }
+    }
+
+    #[must_use]
+    pub fn output_cache_stats(&self) -> MandrillOutputCacheStats {
+        self.output_cache.stats()
+    }
+
+    pub fn cache_invalidate_dependency(&self, dep: &str) -> BridgeResult<()> {
+        self.output_cache.invalidate_dependency(dep)
+    }
+
+    // ---- Maintenance & Admission delegation (`web_subsystems.rs`) ----
+
+    pub fn maintenance_init(
+        &self,
+        rt: &MandrillRuntimeInner,
+        initial_mode: u32,
+        retry_after_secs: u64,
+    ) -> BridgeResult<()> {
+        self.maintenance.init(rt, initial_mode, retry_after_secs)
+    }
+
+    pub fn maintenance_set_mode(&self, mode: u32) -> BridgeResult<()> {
+        self.maintenance.set_mode(mode)
+    }
+
+    #[must_use]
+    pub fn maintenance_get_mode(&self) -> u32 {
+        self.maintenance.get_mode()
+    }
+
+    pub fn maintenance_check(&self, admission_class: u32) -> BridgeResult<(bool, Vec<(String, String)>)> {
+        self.maintenance.check(admission_class)
+    }
+
+    // ---- Availability & Probes delegation (`web_subsystems.rs`) ----
+
+    /// Configure `Availability` + `PreparedAvailability` in `REGION_WEB`.
+    ///
+    /// # Safety
+    /// Slices and probe array inside `cfg` must be valid for reads.
+    pub unsafe fn availability_configure(
+        &self,
+        rt: &MandrillRuntimeInner,
+        cfg: &MandrillAvailabilityConfig,
+    ) -> BridgeResult<()> {
+        // SAFETY: forwarded from caller.
+        unsafe { self.availability.configure(rt, cfg, &self.maintenance) }
+    }
+
+    pub fn availability_report(&self, role: u32) -> BridgeResult<AvailabilityReportResult> {
+        self.availability.report(role)
+    }
+
+    // ---- Diagnostics delegation (`web_subsystems.rs`) ----
+
+    pub fn diagnostics_snapshot(&self) -> BridgeResult<MandrillDiagnosticsSnapshot> {
+        self.diagnostics.snapshot()
+    }
+
+    // ---- Prometheus & Loopback Host delegation (`web_subsystems.rs`) ----
+
+    pub fn prometheus_inc_counter(&self, name: &str, help: &str, delta: u64) -> BridgeResult<()> {
+        self.prom.inc_counter(name, help, delta)
+    }
+
+    pub fn prometheus_inc_counter_labeled(
+        &self,
+        name: &str,
+        help: &str,
+        labels: &[(&str, &str)],
+        delta: u64,
+    ) -> BridgeResult<()> {
+        self.prom.inc_counter_labeled(name, help, labels, delta)
+    }
+
+    pub fn prometheus_set_gauge(
+        &self,
+        name: &str,
+        help: &str,
+        labels: &[(&str, &str)],
+        value: f64,
+    ) -> BridgeResult<()> {
+        self.prom.set_gauge(name, help, labels, value)
+    }
+
+    pub fn prometheus_observe_histogram(
+        &self,
+        name: &str,
+        help: &str,
+        labels: &[(&str, &str)],
+        buckets: &[f64],
+        value: f64,
+    ) -> BridgeResult<()> {
+        self.prom
+            .observe_histogram(name, help, labels, buckets, value)
+    }
+
+    pub fn prometheus_scrape(&self) -> BridgeResult<String> {
+        self.prom.scrape()
+    }
+
+    /// Start an isolated loopback Prometheus exporter host in `REGION_WEB`.
+    ///
+    /// # Safety
+    /// Slices inside `cfg` must be valid for reads.
+    pub unsafe fn prometheus_start_loopback(
+        &self,
+        rt: &MandrillRuntimeInner,
+        cfg: &MandrillPrometheusHostConfig,
+    ) -> BridgeResult<u16> {
+        // SAFETY: forwarded from caller.
+        unsafe { self.prom.start_loopback(rt, cfg) }
+    }
+
+    pub fn prometheus_stop_loopback(&self) {
+        self.prom.stop_loopback();
+    }
+
+    // ---- Vite manifest & RFC 9110 static file serving ----
+
     /// Load a Vite manifest (`.vite/manifest.json` or `manifest.json`) using `effect::codec!`.
     pub fn load_vite_manifest(&self, static_dir: &str) -> BridgeResult<usize> {
         let dir = Path::new(static_dir);
@@ -473,7 +509,8 @@ impl WebState {
         };
         let raw = fs::read_to_string(&path)
             .map_err(|_| (MandrillStatus::IoError, "failed reading Vite manifest"))?;
-        let val = parse_json_value(&raw)?;
+        let val = parse_effect_json(&raw, 64)
+            .map_err(|_| (MandrillStatus::InvalidArg, "invalid Vite manifest JSON"))?;
         let JsonValue::Object(entries) = val else {
             return Err((MandrillStatus::InvalidArg, "Vite manifest root must be JSON object"));
         };
@@ -507,7 +544,7 @@ impl WebState {
         prefix: &str,
         root_dir: &str,
         req_path: &str,
-    ) -> BridgeResult<PathBuf> {
+    ) -> BridgeResult<(PathBuf, PathBuf, PathBuf)> {
         let base_root = if root_dir.trim().is_empty() {
             self.sec
                 .with(|st| st.static_dir.clone())
@@ -524,10 +561,11 @@ impl WebState {
         if !canon_file.starts_with(&canon_root) || !canon_file.is_file() {
             return Err((MandrillStatus::Forbidden, "static file escapes root"));
         }
-        Ok(canon_file)
+        Ok((canon_root, safe_rel, canon_file))
     }
 
-    /// Path-safe RFC 9110 static file reader with `ETag`, `If-None-Match`, and `Range` support.
+    /// Path-safe RFC 9110 static file reader backed by `StaticAssets::native()`,
+    /// `compute_strong_etag`, `if_none_match_matches`, and `resolve_single_byte_range`.
     pub fn read_static_file_full(&self, req: &StaticFileRequest<'_>) -> BridgeResult<StaticFileResult> {
         let StaticFileRequest {
             prefix,
@@ -538,8 +576,8 @@ impl WebState {
             max_age_secs,
             immutable,
         } = *req;
-        let canon_file = self.resolve_static_file_path(prefix, root_dir, req_path)?;
-
+        let (canon_root, safe_rel, canon_file) =
+            self.resolve_static_file_path(prefix, root_dir, req_path)?;
         let bytes =
             fs::read(&canon_file).map_err(|_| (MandrillStatus::IoError, "static file read error"))?;
         let total_size = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
@@ -547,15 +585,14 @@ impl WebState {
             .map_err(|_| (MandrillStatus::InternalDefect, "ETag computation failed"))?;
         let etag_str = format_etag_string(&etag)?;
         let cache_ctl = format_cache_control(max_age_secs, immutable);
-        let mime = guess_mime(&canon_file);
+        let mime = resolve_static_mime_via_serve_dir(&self.env, &canon_root, &safe_rel);
 
-        let mut headers = vec![
-            (String::from("Content-Type"), String::from(mime)),
+        let headers = vec![
+            (String::from("Content-Type"), mime),
             (String::from("ETag"), etag_str),
             (String::from("Accept-Ranges"), String::from("bytes")),
             (String::from("Cache-Control"), cache_ctl),
         ];
-
         if !inm_hdr.trim().is_empty()
             && if_none_match_matches(inm_hdr, &etag)
                 .map_err(|_| (MandrillStatus::InvalidArg, "invalid If-None-Match header"))?
@@ -567,95 +604,7 @@ impl WebState {
                 body: Vec::new(),
             });
         }
-
-        let range_hv = if range_hdr.trim().is_empty() {
-            None
-        } else {
-            Some(
-                HeaderValue::from_str(range_hdr.trim())
-                    .map_err(|_| (MandrillStatus::InvalidArg, "invalid Range header"))?,
-            )
-        };
-        let outcome = resolve_single_byte_range(
-            range_hv.as_ref(),
-            None,
-            Some(&etag),
-            None,
-            total_size,
-        )
-        .map_err(|_| (MandrillStatus::InvalidArg, "invalid Range header"))?;
-
-        match outcome {
-            ByteRangeOutcome::Full => Ok(StaticFileResult {
-                status: 200,
-                total_size,
-                headers,
-                body: bytes,
-            }),
-            ByteRangeOutcome::Partial {
-                start,
-                end_inclusive,
-            } => {
-                let s = usize::try_from(start).unwrap_or(bytes.len());
-                let e = usize::try_from(end_inclusive.saturating_add(1)).unwrap_or(bytes.len());
-                let slice = bytes.get(s..e).unwrap_or(&[]).to_vec();
-                headers.push((
-                    String::from("Content-Range"),
-                    format!("bytes {start}-{end_inclusive}/{total_size}"),
-                ));
-                Ok(StaticFileResult {
-                    status: 206,
-                    total_size,
-                    headers,
-                    body: slice,
-                })
-            }
-            ByteRangeOutcome::Unsatisfiable => {
-                headers.push((
-                    String::from("Content-Range"),
-                    format!("bytes */{total_size}"),
-                ));
-                Ok(StaticFileResult {
-                    status: 416,
-                    total_size,
-                    headers,
-                    body: Vec::new(),
-                })
-            }
-        }
-    }
-
-    /// Increment a Prometheus counter via `effect_server_web::management::prometheus`.
-    pub fn prometheus_inc_counter(&self, name: &str, help: &str, delta: u64) -> BridgeResult<()> {
-        if name.is_empty() {
-            return Err((MandrillStatus::InvalidArg, "empty Prometheus metric name"));
-        }
-        self.prom.with(|st| {
-            if let Some(counter) = st.counters.get(name) {
-                counter.inc_by(delta);
-                return Ok(());
-            }
-            let help_str = if help.is_empty() { name } else { help };
-            let counter = IntCounter::with_opts(Opts::new(name, help_str))
-                .map_err(|_| (MandrillStatus::InvalidArg, "invalid Prometheus metric name"))?;
-            st.registry
-                .register(Box::new(counter.clone()))
-                .map_err(|_| (MandrillStatus::InternalDefect, "Prometheus registration failed"))?;
-            counter.inc_by(delta);
-            let _ = st.counters.insert(name.to_owned(), counter);
-            Ok(())
-        })
-    }
-
-    /// Render Prometheus text exposition via `effect_server_web::management::prometheus::TextEncoder`.
-    pub fn prometheus_scrape(&self) -> BridgeResult<String> {
-        let families = self.prom.with(|st| st.registry.gather());
-        let mut buf = Vec::new();
-        TextEncoder::new()
-            .encode(&families, &mut buf)
-            .map_err(|_| (MandrillStatus::InternalDefect, "Prometheus text encoding failed"))?;
-        String::from_utf8(buf)
-            .map_err(|_| (MandrillStatus::InternalDefect, "non-UTF-8 Prometheus output"))
+        apply_static_byte_range(range_hdr, &etag, total_size, headers, bytes)
     }
 }
 
@@ -676,32 +625,930 @@ impl WebRequestHooks for WebState {
             .get(http::header::ACCEPT_LANGUAGE)
             .and_then(|v| v.to_str().ok())
             .unwrap_or("");
-        let locale = self.i18n.with(|st| {
-            st.generations.get(&st.active_gen).map_or_else(
-                || default_loc.clone(),
-                |cat| negotiate_catalog_locale(accept, &cat.locales, &default_loc),
-            )
-        });
+        let locale = self.i18n.negotiate_for_headers(accept, &default_loc);
         (nonce, locale)
     }
 
-    fn apply_response_headers(&self, nonce: &str, response: &mut http::Response<Body>) {
-        let parsed_nonce = if nonce.is_empty() {
+    fn resolve_secure_transport(&self, peer_addr: Option<SocketAddr>, headers: &HeaderMap) -> bool {
+        let Some(peer) = peer_addr else {
+            return false;
+        };
+        let tf_opt = self
+            .sec
+            .with(|st| st.security.as_ref().and_then(|s| s.forwarded_from.clone()));
+        let Some(tf) = tf_opt else {
+            return false;
+        };
+        tf.resolve(peer, headers)
+            .is_ok_and(|res| res.scheme == Some(http::uri::Scheme::HTTPS))
+    }
+
+    fn check_before_request<'a>(
+        &'a self,
+        method: &'a Method,
+        path: &'a str,
+        query: Option<&'a str>,
+        headers: &'a HeaderMap,
+    ) -> Pin<Box<dyn Future<Output = Option<http::Response<Body>>> + Send + 'a>> {
+        Box::pin(async move {
+            if *method == Method::GET
+                && let Some(rep) = self.availability.report_for_standard_path_async(path).await
+            {
+                let mut resp = http::Response::new(Body::from(HttpBytes::from(rep.json)));
+                *resp.status_mut() = StatusCode::from_u16(rep.http_status)
+                    .unwrap_or(StatusCode::SERVICE_UNAVAILABLE);
+                resp.headers_mut()
+                    .insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+                resp.headers_mut()
+                    .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+                return Some(resp);
+            }
+            if let Some(rej_hdrs) = self.maintenance.check_http_request(method) {
+                let mut resp = http::Response::new(Body::from(HttpBytes::from_static(
+                    b"Service Unavailable",
+                )));
+                *resp.status_mut() = StatusCode::SERVICE_UNAVAILABLE;
+                resp.headers_mut().insert(
+                    CONTENT_TYPE,
+                    HeaderValue::from_static("text/plain; charset=utf-8"),
+                );
+                for (k, v) in &rej_hdrs {
+                    resp.headers_mut().insert(k.clone(), v.clone());
+                }
+                return Some(resp);
+            }
+            let cache_on = self
+                .sec
+                .with(|st| (st.feature_flags & MANDRILL_WEB_FLAG_OUTPUT_CACHE) != 0);
+            if cache_on
+                && let Some(cached) = self
+                    .output_cache
+                    .lookup_request_async(method, path, query, headers)
+                    .await
+            {
+                return Some(build_cached_http_response(cached));
+            }
+            None
+        })
+    }
+
+    fn postprocess_finite_response<'a>(
+        &'a self,
+        ctx: &'a WebResponseContext<'a>,
+        status: &'a mut StatusCode,
+        headers: &'a mut Vec<(String, String)>,
+        content_type: &'a str,
+        body: &'a mut HttpBytes,
+    ) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
+        Box::pin(async move {
+            let (flags, comp_level) = self.sec.with(|st| (st.feature_flags, st.compression_level));
+            if (flags & MANDRILL_WEB_FLAG_OUTPUT_CACHE) != 0 {
+                let snapshot = CachedHttpResponse {
+                    status: status.as_u16(),
+                    content_type: content_type.to_owned(),
+                    headers: headers.clone(),
+                    body: body.to_vec(),
+                };
+                self.output_cache
+                    .store_response_async(
+                        ctx.method,
+                        ctx.path,
+                        ctx.query,
+                        ctx.req_headers,
+                        &snapshot,
+                    )
+                    .await;
+            }
+            if (flags & MANDRILL_WEB_FLAG_ETAG) != 0
+                && *status == StatusCode::OK
+                && !headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("etag"))
+                && let Ok(etag) = compute_strong_etag(body)
+                && let Ok(etag_str) = format_etag_string(&etag)
+            {
+                headers.push((String::from("ETag"), etag_str));
+                if let Some(inm) = ctx.req_headers.get(IF_NONE_MATCH).and_then(|v| v.to_str().ok())
+                    && if_none_match_matches(inm, &etag).unwrap_or(false)
+                {
+                    *status = StatusCode::NOT_MODIFIED;
+                    *body = HttpBytes::new();
+                }
+            }
+            if (flags & MANDRILL_WEB_FLAG_COMPRESSION) != 0 {
+                ensure_vary_accept_encoding(headers);
+                if *status != StatusCode::NO_CONTENT
+                    && *status != StatusCode::NOT_MODIFIED
+                    && !body.is_empty()
+                    && !headers
+                        .iter()
+                        .any(|(k, _)| k.eq_ignore_ascii_case("content-encoding"))
+                    && accepts_zstd(ctx.req_headers)
+                    && let Ok(compressed) = zstd::bulk::compress(body, comp_level)
+                {
+                    *body = HttpBytes::from(compressed);
+                    headers.push((String::from("Content-Encoding"), String::from("zstd")));
+                }
+            }
+        })
+    }
+
+    fn apply_response_headers(&self, ctx: &WebResponseContext<'_>, response: &mut http::Response<Body>) {
+        let parsed_nonce = if ctx.nonce.is_empty() {
             None
         } else {
-            ResponseNonce::new(nonce).ok()
+            ResponseNonce::new(ctx.nonce).ok()
         };
-        self.sec.with(|st| {
+        let secure = self.resolve_secure_transport(ctx.peer_addr, ctx.req_headers);
+        let (cors_opt, flags) = self.sec.with(|st| {
             if let Some(sec) = &st.security {
-                let secure = (st.feature_flags & MANDRILL_WEB_FLAG_HSTS) != 0;
                 let _ = sec.wrap_headers(response.headers_mut(), parsed_nonce.as_ref(), secure);
             }
+            (
+                st.security.as_ref().and_then(|s| s.cors.clone()),
+                st.feature_flags,
+            )
         });
+        if (flags & MANDRILL_WEB_FLAG_CORS) != 0
+            && let Some(cors) = cors_opt
+            && let Some(origin_hv) = ctx.req_headers.get(ORIGIN)
+            && let Ok(origin_str) = origin_hv.to_str()
+        {
+            apply_cors_response_headers(&cors, origin_str, response.headers_mut());
+        }
     }
 
     fn max_body_bytes(&self) -> usize {
         self.sec.with(|st| st.max_body_bytes)
     }
+}
+
+// ---------------------------------------------------------------------------
+// Security Policy Parsing & `security!` / `csp!` Construction
+// ---------------------------------------------------------------------------
+
+struct ParsedSecurityParts {
+    browser_defaults: BrowserDefaults,
+    body_limit: BodyLimit,
+    csp: Option<Csp>,
+    nonce_on: bool,
+    hsts: Option<HstsPolicy>,
+    cors: Option<CorsPolicy>,
+    cors_wildcard: bool,
+    cors_origins: Vec<CorsOrigin>,
+    forwarded_from: Option<TrustedForwarding>,
+    method_override: Option<MethodOverride>,
+    static_files: Option<StaticAssets>,
+    static_dir: Option<PathBuf>,
+    default_locale: String,
+    compression_level: i32,
+}
+
+unsafe fn build_security_state(cfg: &MandrillWebPolicyConfig) -> BridgeResult<SecurityConfigState> {
+    // SAFETY: caller guarantees slices inside `cfg` are valid.
+    let parts = unsafe { parse_security_parts(cfg)? };
+    let max_body_bytes = parts.body_limit.bytes();
+    let mut sec = assemble_security_via_macro(
+        parts.browser_defaults,
+        parts.body_limit,
+        parts.csp,
+        parts.nonce_on,
+        parts.method_override,
+        parts.static_files,
+    )?;
+    sec.hsts = parts.hsts;
+    sec.cors = parts.cors;
+    sec.forwarded_from = parts.forwarded_from;
+    Ok(SecurityConfigState {
+        feature_flags: cfg.feature_flags,
+        security: Some(sec),
+        cors_wildcard: parts.cors_wildcard,
+        cors_origins: parts.cors_origins,
+        static_dir: parts.static_dir,
+        default_locale: parts.default_locale,
+        max_body_bytes,
+        compression_level: parts.compression_level,
+    })
+}
+
+unsafe fn parse_security_parts(cfg: &MandrillWebPolicyConfig) -> BridgeResult<ParsedSecurityParts> {
+    // SAFETY: caller guarantees slices in `cfg` are valid.
+    let (csp_raw, ref_raw, frame_raw, locale_raw) = unsafe {
+        (
+            read_slice_utf8(cfg.csp_policy).map_err(|st| (st, "invalid csp_policy"))?,
+            read_slice_utf8(cfg.referrer_policy).map_err(|st| (st, "invalid referrer_policy"))?,
+            read_slice_utf8(cfg.frame_options).map_err(|st| (st, "invalid frame_options"))?,
+            read_slice_utf8(cfg.default_locale).map_err(|st| (st, "invalid default_locale"))?,
+        )
+    };
+    let browser_defaults = BrowserDefaults {
+        referrer: parse_header_or_default(ref_raw, "strict-origin-when-cross-origin")?,
+        frame: parse_header_or_default(frame_raw, "DENY")?,
+    };
+    let max_body = if cfg.max_body_bytes == 0 {
+        DEFAULT_MAX_BODY_BYTES
+    } else {
+        usize::try_from(cfg.max_body_bytes)
+            .map_err(|_| (MandrillStatus::InvalidConfig, "max_body_bytes exceeds usize"))?
+    };
+    let body_limit = BodyLimit::new(
+        NonZeroUsize::new(max_body)
+            .ok_or((MandrillStatus::InvalidConfig, "max_body_bytes must be > 0"))?,
+    );
+    let nonce_on = (cfg.feature_flags & MANDRILL_WEB_FLAG_CSP_NONCE) != 0;
+    let csp = parse_csp_policy(csp_raw, nonce_on)?;
+    let hsts = parse_hsts_policy(cfg)?;
+    // SAFETY: forwarded from caller.
+    let (cors, cors_wildcard, cors_origins) = unsafe { parse_cors_policy(cfg)? };
+    // SAFETY: forwarded from caller.
+    let forwarded_from = unsafe { parse_trusted_forwarding(cfg)? };
+    // SAFETY: forwarded from caller.
+    let method_override = unsafe { parse_method_override(cfg)? };
+    // SAFETY: forwarded from caller.
+    let (static_files, static_dir) = unsafe { parse_static_assets(cfg)? };
+    let default_locale = if locale_raw.trim().is_empty() {
+        String::from("en-US")
+    } else {
+        CultureId::parse_flexible(locale_raw)
+            .map_err(|_| (MandrillStatus::InvalidConfig, "invalid default_locale"))?
+            .canonical_bcp47()
+    };
+    let compression_level = parse_compression_level(cfg.compression_level)?;
+    Ok(ParsedSecurityParts {
+        browser_defaults,
+        body_limit,
+        csp,
+        nonce_on,
+        hsts,
+        cors,
+        cors_wildcard,
+        cors_origins,
+        forwarded_from,
+        method_override,
+        static_files,
+        static_dir,
+        default_locale,
+        compression_level,
+    })
+}
+
+fn assemble_security_via_macro(
+    browser_defaults: BrowserDefaults,
+    body_limit: BodyLimit,
+    csp_opt: Option<Csp>,
+    nonce_on: bool,
+    method_override: Option<MethodOverride>,
+    static_files: Option<StaticAssets>,
+) -> BridgeResult<Security<ServerError, ()>> {
+    let mut sec = build_security_core(browser_defaults, body_limit, csp_opt, nonce_on)?;
+    if let Some(mo) = method_override {
+        let checked: Security<ServerError, ()> = security! {
+            body_limit: body_limit,
+            method_override: mo.clone(),
+        }
+        .map_err(|_| {
+            (
+                MandrillStatus::InvalidConfig,
+                "method_override failed Security::validate",
+            )
+        })?;
+        sec.method_override = checked.method_override;
+    }
+    if let Some(assets) = static_files {
+        let checked: Security<ServerError, ()> = security! {
+            static_files: assets,
+        }
+        .map_err(|_| (MandrillStatus::InvalidConfig, "static_files failed Security::validate"))?;
+        sec.static_files = checked.static_files;
+    }
+    Ok(sec)
+}
+
+fn build_security_core(
+    browser_defaults: BrowserDefaults,
+    body_limit: BodyLimit,
+    csp_opt: Option<Csp>,
+    nonce_on: bool,
+) -> BridgeResult<Security<ServerError, ()>> {
+    let mk_nonce = || {
+        effect_try_sync! {
+            body: generate_response_nonce_server_err,
+            on_error: core::convert::identity,
+        }
+    };
+    let built = match (csp_opt, nonce_on) {
+        (Some(csp_val), true) => security! {
+            browser_defaults: browser_defaults,
+            body_limit: body_limit,
+            csp: csp_val,
+            nonce: mk_nonce,
+        },
+        (Some(csp_val), false) => security! {
+            browser_defaults: browser_defaults,
+            body_limit: body_limit,
+            csp: csp_val,
+        },
+        (None, true) => security! {
+            browser_defaults: browser_defaults,
+            body_limit: body_limit,
+            nonce: mk_nonce,
+        },
+        (None, false) => security! {
+            browser_defaults: browser_defaults,
+            body_limit: body_limit,
+        },
+    };
+    built.map_err(|_| (MandrillStatus::InvalidConfig, "Security::validate rejected policy"))
+}
+
+fn build_default_nonce_csp() -> BridgeResult<Csp> {
+    let script_sources = CspSources::new(vec![CspSource::SelfOrigin, CspSource::Nonce])
+        .map_err(|_| (MandrillStatus::InternalDefect, "default CSP sources failed"))?;
+    csp! {
+        directive(CspDirective::DefaultSrc, CspSources::self_origin());
+        directive(CspDirective::ScriptSrc, script_sources);
+    }
+    .map_err(|_| (MandrillStatus::InternalDefect, "default CSP build failed"))
+}
+
+fn parse_csp_policy(csp_raw: &str, nonce_on: bool) -> BridgeResult<Option<Csp>> {
+    if csp_raw.trim().is_empty() {
+        return if nonce_on {
+            Ok(Some(build_default_nonce_csp()?))
+        } else {
+            Ok(None)
+        };
+    }
+    let parsed =
+        Csp::parse(csp_raw).map_err(|_| (MandrillStatus::InvalidConfig, "invalid CSP policy"))?;
+    Ok(Some(if nonce_on {
+        parsed
+            .ensure_script_nonce()
+            .map_err(|_| (MandrillStatus::InvalidConfig, "CSP script-src rejects nonce"))?
+    } else {
+        parsed
+    }))
+}
+
+fn parse_hsts_policy(cfg: &MandrillWebPolicyConfig) -> BridgeResult<Option<HstsPolicy>> {
+    let include_subdomains = parse_bool_u32(cfg.hsts_include_subdomains, "hsts_include_subdomains")?;
+    let preload = parse_bool_u32(cfg.hsts_preload, "hsts_preload")?;
+    let hsts_flag = (cfg.feature_flags & MANDRILL_WEB_FLAG_HSTS) != 0;
+    if !hsts_flag && cfg.hsts_max_age_secs == 0 {
+        return Ok(None);
+    }
+    let secs = NonZeroU64::new(cfg.hsts_max_age_secs)
+        .ok_or((MandrillStatus::InvalidConfig, "HSTS max-age must be > 0"))?;
+    let policy = HstsPolicy::new(secs, include_subdomains, preload)
+        .map_err(|_| (MandrillStatus::InvalidConfig, "invalid HSTS policy"))?;
+    Ok(Some(policy))
+}
+
+unsafe fn parse_cors_policy(
+    cfg: &MandrillWebPolicyConfig,
+) -> BridgeResult<(Option<CorsPolicy>, bool, Vec<CorsOrigin>)> {
+    let credentials = parse_bool_u32(cfg.cors_credentials, "cors_credentials")?;
+    // SAFETY: caller guarantees slices inside `cfg` are valid.
+    let (origins_raw, methods_raw, headers_raw, expose_raw) = unsafe {
+        (
+            read_slice_utf8(cfg.cors_origins).map_err(|st| (st, "invalid cors_origins"))?,
+            read_slice_utf8(cfg.cors_methods).map_err(|st| (st, "invalid cors_methods"))?,
+            read_slice_utf8(cfg.cors_headers).map_err(|st| (st, "invalid cors_headers"))?,
+            read_slice_utf8(cfg.cors_expose_headers)
+                .map_err(|st| (st, "invalid cors_expose_headers"))?,
+        )
+    };
+    let (wildcard, origins_vec) = parse_cors_origins(origins_raw)?;
+    let cors_flag = (cfg.feature_flags & MANDRILL_WEB_FLAG_CORS) != 0;
+    if !cors_flag && !wildcard && origins_vec.is_empty() {
+        return Ok((None, false, Vec::new()));
+    }
+    if wildcard && !origins_vec.is_empty() {
+        return Err((
+            MandrillStatus::InvalidConfig,
+            "CORS cannot mix wildcard '*' with explicit origins",
+        ));
+    }
+    let origins = if wildcard {
+        CorsOrigins::Any
+    } else {
+        CorsOrigins::Explicit(origins_vec.clone())
+    };
+    let methods = parse_cors_methods(methods_raw)?;
+    let headers = parse_header_name_list(headers_raw, "invalid cors_headers")?;
+    let expose = parse_header_name_list(expose_raw, "invalid cors_expose_headers")?;
+    let max_age = (cfg.cors_max_age_secs > 0).then(|| Duration::from_secs(cfg.cors_max_age_secs));
+    let policy = CorsPolicy::new(origins, methods, headers, expose, credentials, max_age)
+        .map_err(|_| (MandrillStatus::InvalidConfig, "invalid CorsPolicy"))?;
+    Ok((Some(policy), wildcard, origins_vec))
+}
+
+unsafe fn parse_trusted_forwarding(
+    cfg: &MandrillWebPolicyConfig,
+) -> BridgeResult<Option<TrustedForwarding>> {
+    let header_kind = if cfg.forwarded_header_kind == MandrillForwardedHeaderKind::None as u32 {
+        return Ok(None);
+    } else if cfg.forwarded_header_kind == MandrillForwardedHeaderKind::Standard as u32 {
+        ForwardedHeader::Standard
+    } else if cfg.forwarded_header_kind == MandrillForwardedHeaderKind::Legacy as u32 {
+        ForwardedHeader::Legacy
+    } else {
+        return Err((
+            MandrillStatus::InvalidConfig,
+            "invalid forwarded_header_kind discriminant",
+        ));
+    };
+    // SAFETY: caller guarantees slice inside `cfg` is valid.
+    let peers_raw =
+        unsafe { read_slice_utf8(cfg.forwarded_peers).map_err(|st| (st, "invalid forwarded_peers"))? };
+    let mut peers = Vec::new();
+    for item in peers_raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        peers.push(parse_trusted_peer_ip(item)?);
+    }
+    let hops = usize::try_from(cfg.forwarded_max_hops)
+        .ok()
+        .and_then(NonZeroUsize::new)
+        .ok_or((MandrillStatus::InvalidConfig, "forwarded_max_hops must be > 0"))?;
+    let tf = TrustedForwarding::new(peers, hops, header_kind)
+        .map_err(|_| (MandrillStatus::InvalidConfig, "invalid TrustedForwarding"))?;
+    Ok(Some(tf))
+}
+
+fn parse_trusted_peer_ip(item: &str) -> BridgeResult<IpAddr> {
+    if let Some((addr_str, prefix_str)) = item.split_once('/') {
+        let ip: IpAddr = addr_str
+            .trim()
+            .parse()
+            .map_err(|_| (MandrillStatus::InvalidConfig, "invalid trusted peer IP"))?;
+        let prefix: u8 = prefix_str
+            .trim()
+            .parse()
+            .map_err(|_| (MandrillStatus::InvalidConfig, "invalid trusted peer CIDR prefix"))?;
+        let valid_host_prefix = match ip {
+            IpAddr::V4(_) => prefix == 32,
+            IpAddr::V6(_) => prefix == 128,
+        };
+        if !valid_host_prefix {
+            return Err((
+                MandrillStatus::InvalidConfig,
+                "trusted peer CIDR must be an exact host (/32 for IPv4, /128 for IPv6)",
+            ));
+        }
+        return Ok(ip);
+    }
+    item.parse()
+        .map_err(|_| (MandrillStatus::InvalidConfig, "invalid trusted peer IP"))
+}
+
+unsafe fn parse_method_override(cfg: &MandrillWebPolicyConfig) -> BridgeResult<Option<MethodOverride>> {
+    // SAFETY: caller guarantees slices inside `cfg` are valid.
+    let (methods_raw, header_raw, field_raw) = unsafe {
+        (
+            read_slice_utf8(cfg.method_override_methods)
+                .map_err(|st| (st, "invalid method_override_methods"))?,
+            read_slice_utf8(cfg.method_override_header)
+                .map_err(|st| (st, "invalid method_override_header"))?,
+            read_slice_utf8(cfg.method_override_form_field)
+                .map_err(|st| (st, "invalid method_override_form_field"))?,
+        )
+    };
+    if methods_raw.trim().is_empty() {
+        return Ok(None);
+    }
+    let mut allowed = Vec::new();
+    for item in methods_raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        let m = Method::from_bytes(item.to_ascii_uppercase().as_bytes())
+            .map_err(|_| (MandrillStatus::InvalidConfig, "invalid override HTTP method"))?;
+        allowed.push(m);
+    }
+    let hdr_str = if header_raw.trim().is_empty() {
+        "x-http-method-override"
+    } else {
+        header_raw.trim()
+    };
+    let header = HeaderName::from_bytes(hdr_str.as_bytes())
+        .map_err(|_| (MandrillStatus::InvalidConfig, "invalid method_override_header"))?;
+    let field = if field_raw.trim().is_empty() {
+        "_method"
+    } else {
+        field_raw.trim()
+    };
+    let form = if cfg.method_override_form_max_bytes > 0 {
+        let max = usize::try_from(cfg.method_override_form_max_bytes)
+            .ok()
+            .and_then(NonZeroUsize::new)
+            .ok_or((
+                MandrillStatus::InvalidConfig,
+                "method_override_form_max_bytes overflow",
+            ))?;
+        Some(FormPolicy {
+            body: BodyLimit::new(max),
+            fields: NonZeroUsize::MIN.saturating_add(15),
+            values: FieldBounds {
+                count: NonZeroUsize::MIN,
+                length: NonZeroUsize::MIN.saturating_add(31),
+                unit: TextUnit::Bytes,
+            },
+        })
+    } else {
+        None
+    };
+    let mo = MethodOverride::new(allowed, header, form, field)
+        .map_err(|_| (MandrillStatus::InvalidConfig, "invalid MethodOverride"))?;
+    Ok(Some(mo))
+}
+
+unsafe fn parse_static_assets(
+    cfg: &MandrillWebPolicyConfig,
+) -> BridgeResult<(Option<StaticAssets>, Option<PathBuf>)> {
+    let append_index = parse_bool_u32(cfg.static_append_index, "static_append_index")?;
+    // SAFETY: caller guarantees slices inside `cfg` are valid.
+    let (prefix_raw, dir_raw) = unsafe {
+        (
+            read_slice_utf8(cfg.static_prefix).map_err(|st| (st, "invalid static_prefix"))?,
+            read_slice_utf8(cfg.static_dir).map_err(|st| (st, "invalid static_dir"))?,
+        )
+    };
+    let static_dir = (!dir_raw.trim().is_empty()).then(|| PathBuf::from(dir_raw));
+    let assets = if prefix_raw.trim().is_empty() {
+        None
+    } else {
+        Some(StaticAssets {
+            prefix: Arc::from(prefix_raw.trim()),
+            directory: static_dir.clone().unwrap_or_default(),
+            append_index,
+        })
+    };
+    Ok((assets, static_dir))
+}
+
+const fn parse_compression_level(raw: i32) -> BridgeResult<i32> {
+    if raw == 0 {
+        Ok(DEFAULT_ZSTD_LEVEL)
+    } else if raw >= MIN_ZSTD_LEVEL && raw <= MAX_ZSTD_LEVEL {
+        Ok(raw)
+    } else {
+        Err((
+            MandrillStatus::InvalidConfig,
+            "compression_level must be 0 (default) or within -7..=22",
+        ))
+    }
+}
+
+const fn parse_bool_u32(val: u32, label: &'static str) -> BridgeResult<bool> {
+    match val {
+        0 => Ok(false),
+        1 => Ok(true),
+        _ => Err((MandrillStatus::InvalidConfig, label)),
+    }
+}
+
+fn parse_header_or_default(raw: &str, default_val: &'static str) -> BridgeResult<HeaderValue> {
+    if raw.trim().is_empty() {
+        Ok(HeaderValue::from_static(default_val))
+    } else {
+        HeaderValue::from_str(raw.trim())
+            .map_err(|_| (MandrillStatus::InvalidConfig, "invalid security header value"))
+    }
+}
+
+fn parse_cors_origins(raw: &str) -> BridgeResult<(bool, Vec<CorsOrigin>)> {
+    let mut wildcard = false;
+    let mut list = Vec::new();
+    for item in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        if item == "*" {
+            wildcard = true;
+        } else {
+            let origin = CorsOrigin::new(item)
+                .map_err(|_| (MandrillStatus::InvalidConfig, "invalid CORS origin"))?;
+            list.push(origin);
+        }
+    }
+    Ok((wildcard, list))
+}
+
+fn parse_cors_methods(raw: &str) -> BridgeResult<Vec<Method>> {
+    if raw.trim().is_empty() {
+        return Ok(vec![
+            Method::GET,
+            Method::HEAD,
+            Method::POST,
+            Method::PUT,
+            Method::PATCH,
+            Method::DELETE,
+            Method::OPTIONS,
+        ]);
+    }
+    let mut out = Vec::new();
+    for item in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        let m = Method::from_bytes(item.to_ascii_uppercase().as_bytes())
+            .map_err(|_| (MandrillStatus::InvalidConfig, "invalid CORS method"))?;
+        out.push(m);
+    }
+    Ok(out)
+}
+
+fn parse_header_name_list(raw: &str, msg: &'static str) -> BridgeResult<Vec<HeaderName>> {
+    let mut out = Vec::new();
+    for item in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        let hn = HeaderName::from_bytes(item.as_bytes())
+            .map_err(|_| (MandrillStatus::InvalidConfig, msg))?;
+        out.push(hn);
+    }
+    Ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// Real `CorsPolicy::native()`, `StaticAssets::native()`, & zstd Compression
+// ---------------------------------------------------------------------------
+
+fn poll_cors_once(cors: &CorsPolicy, req: http::Request<Body>) -> Option<http::Response<Body>> {
+    let mut svc = cors.native().layer(service_fn(|_r: http::Request<Body>| {
+        core::future::ready(Ok::<_, Infallible>(http::Response::new(Body::empty())))
+    }));
+    let mut cx = Context::from_waker(Waker::noop());
+    let _ = svc.poll_ready(&mut cx);
+    let mut fut = pin!(svc.call(req));
+    match fut.as_mut().poll(&mut cx) {
+        Poll::Ready(Ok(resp)) => Some(resp),
+        Poll::Ready(Err(never)) => match never {},
+        Poll::Pending => None,
+    }
+}
+
+fn run_cors_preflight(
+    cors: &CorsPolicy,
+    origin: &str,
+    req_method: &str,
+    req_headers: &str,
+) -> BridgeResult<(bool, Vec<(String, String)>)> {
+    let mut builder = http::Request::builder().method(Method::OPTIONS).uri("/");
+    if !origin.trim().is_empty() {
+        let hv = HeaderValue::from_str(origin.trim())
+            .map_err(|_| (MandrillStatus::InvalidArg, "invalid CORS Origin header"))?;
+        builder = builder.header(ORIGIN, hv);
+    }
+    let method_upper = req_method.trim().to_ascii_uppercase();
+    if !method_upper.is_empty() {
+        let hv = HeaderValue::from_str(&method_upper)
+            .map_err(|_| (MandrillStatus::InvalidArg, "invalid Access-Control-Request-Method"))?;
+        builder = builder.header(ACCESS_CONTROL_REQUEST_METHOD, hv);
+    }
+    if !req_headers.trim().is_empty() {
+        let hv = HeaderValue::from_str(req_headers.trim())
+            .map_err(|_| (MandrillStatus::InvalidArg, "invalid Access-Control-Request-Headers"))?;
+        builder = builder.header(ACCESS_CONTROL_REQUEST_HEADERS, hv);
+    }
+    let req = builder
+        .body(Body::empty())
+        .map_err(|_| (MandrillStatus::InvalidArg, "failed building CORS preflight request"))?;
+    let resp = poll_cors_once(cors, req)
+        .ok_or((MandrillStatus::InternalDefect, "CORS preflight did not settle"))?;
+    let hdrs = resp.headers();
+    let origin_ok = hdrs.contains_key(ACCESS_CONTROL_ALLOW_ORIGIN);
+    let method_ok =
+        method_upper.is_empty() || header_list_contains(hdrs, &ACCESS_CONTROL_ALLOW_METHODS, &method_upper);
+    let headers_ok = req_headers
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .all(|h| header_list_contains(hdrs, &ACCESS_CONTROL_ALLOW_HEADERS, h));
+    let allowed = origin_ok && method_ok && headers_ok;
+    let pairs = hdrs
+        .iter()
+        .filter_map(|(k, v)| {
+            v.to_str()
+                .ok()
+                .map(|val| (k.as_str().to_owned(), val.to_owned()))
+        })
+        .collect();
+    Ok((allowed, pairs))
+}
+
+fn header_list_contains(headers: &HeaderMap, name: &HeaderName, target: &str) -> bool {
+    for hv in headers.get_all(name) {
+        if let Ok(text) = hv.to_str() {
+            for item in text.split(',').map(str::trim) {
+                if item == "*" || item.eq_ignore_ascii_case(target) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn apply_cors_response_headers(
+    cors: &CorsPolicy,
+    origin: &str,
+    target_headers: &mut HeaderMap,
+) {
+    let Ok(origin_hv) = HeaderValue::from_str(origin) else {
+        return;
+    };
+    let Ok(req) = http::Request::builder()
+        .method(Method::GET)
+        .uri("/")
+        .header(ORIGIN, origin_hv)
+        .body(Body::empty())
+    else {
+        return;
+    };
+    let Some(resp) = poll_cors_once(cors, req) else {
+        return;
+    };
+    for (name, value) in resp.headers() {
+        if *name == VARY {
+            let _ = target_headers.try_append(VARY, value.clone());
+        } else {
+            let _ = target_headers.try_insert(name.clone(), value.clone());
+        }
+    }
+}
+
+fn resolve_static_mime_via_serve_dir(
+    env: &Arc<MandrillRuntimeEnv>,
+    canon_root: &Path,
+    safe_rel: &Path,
+) -> String {
+    let mut uri_path = String::new();
+    for comp in safe_rel.components() {
+        if let Component::Normal(part) = comp
+            && let Some(seg) = part.to_str()
+            && let Ok(enc) = encode_url_part(0, seg)
+        {
+            uri_path.push('/');
+            uri_path.push_str(&enc);
+        }
+    }
+    if uri_path.is_empty() {
+        return String::from("application/octet-stream");
+    }
+    let assets = StaticAssets {
+        prefix: Arc::from("/static"),
+        directory: canon_root.to_path_buf(),
+        append_index: false,
+    };
+    let Ok(req) = http::Request::builder()
+        .method(Method::HEAD)
+        .uri(uri_path)
+        .body(Body::empty())
+    else {
+        return String::from("application/octet-stream");
+    };
+    let mut svc = assets.native();
+    let Ok(Ok(resp)) = env.block_on_timeout(Duration::from_secs(2), async move {
+        let _ = core::future::poll_fn(|cx| {
+            <_ as Service<http::Request<Body>>>::poll_ready(&mut svc, cx)
+        })
+        .await;
+        Service::call(&mut svc, req).await
+    }) else {
+        return String::from("application/octet-stream");
+    };
+    resp.headers()
+        .get(CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map_or_else(
+            || String::from("application/octet-stream"),
+            str::to_owned,
+        )
+}
+
+fn accepts_zstd(headers: &HeaderMap) -> bool {
+    for hv in headers.get_all(ACCEPT_ENCODING) {
+        if let Ok(text) = hv.to_str() {
+            for item in text.split(',') {
+                let mut parts = item.split(';');
+                let Some(coding) = parts.next().map(str::trim) else {
+                    continue;
+                };
+                if !coding.eq_ignore_ascii_case("zstd") {
+                    continue;
+                }
+                let rejected = parts.any(|p| {
+                    p.trim()
+                        .split_once('=')
+                        .is_some_and(|(k, v)| k.trim().eq_ignore_ascii_case("q") && is_zero_q(v))
+                });
+                if !rejected {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn is_zero_q(raw: &str) -> bool {
+    let s = raw.trim();
+    s == "0" || s == "0.0" || s == "0.00" || s == "0.000"
+}
+
+fn ensure_vary_accept_encoding(headers: &mut Vec<(String, String)>) {
+    let has_it = headers.iter().any(|(k, v)| {
+        k.eq_ignore_ascii_case("vary")
+            && v.split(',')
+                .any(|p| p.trim().eq_ignore_ascii_case("accept-encoding"))
+    });
+    if !has_it {
+        headers.push((String::from("Vary"), String::from("Accept-Encoding")));
+    }
+}
+
+fn build_cached_http_response(cached: CachedHttpResponse) -> http::Response<Body> {
+    let mut resp = http::Response::new(Body::from(HttpBytes::from(cached.body)));
+    *resp.status_mut() = StatusCode::from_u16(cached.status).unwrap_or(StatusCode::OK);
+    if !cached.content_type.is_empty()
+        && let Ok(hv) = HeaderValue::from_str(&cached.content_type)
+    {
+        resp.headers_mut().insert(CONTENT_TYPE, hv);
+    }
+    for (k, v) in cached.headers {
+        if let (Ok(hn), Ok(hv)) = (HeaderName::from_bytes(k.as_bytes()), HeaderValue::from_str(&v)) {
+            resp.headers_mut().append(hn, hv);
+        }
+    }
+    resp.headers_mut().insert(
+        HeaderName::from_static("x-mandrill-cache"),
+        HeaderValue::from_static("HIT"),
+    );
+    resp
+}
+
+fn apply_static_byte_range(
+    range_hdr: &str,
+    etag: &ETag,
+    total_size: u64,
+    mut headers: Vec<(String, String)>,
+    bytes: Vec<u8>,
+) -> BridgeResult<StaticFileResult> {
+    let range_hv = if range_hdr.trim().is_empty() {
+        None
+    } else {
+        Some(
+            HeaderValue::from_str(range_hdr.trim())
+                .map_err(|_| (MandrillStatus::InvalidArg, "invalid Range header"))?,
+        )
+    };
+    let outcome = resolve_single_byte_range(range_hv.as_ref(), None, Some(etag), None, total_size)
+        .map_err(|_| (MandrillStatus::InvalidArg, "invalid Range header"))?;
+    match outcome {
+        ByteRangeOutcome::Full => Ok(StaticFileResult {
+            status: 200,
+            total_size,
+            headers,
+            body: bytes,
+        }),
+        ByteRangeOutcome::Partial {
+            start,
+            end_inclusive,
+        } => {
+            let s = usize::try_from(start).unwrap_or(bytes.len());
+            let e = usize::try_from(end_inclusive.saturating_add(1)).unwrap_or(bytes.len());
+            let slice = bytes.get(s..e).unwrap_or(&[]).to_vec();
+            headers.push((
+                String::from("Content-Range"),
+                format!("bytes {start}-{end_inclusive}/{total_size}"),
+            ));
+            Ok(StaticFileResult {
+                status: 206,
+                total_size,
+                headers,
+                body: slice,
+            })
+        }
+        ByteRangeOutcome::Unsatisfiable => {
+            headers.push((String::from("Content-Range"), format!("bytes */{total_size}")));
+            Ok(StaticFileResult {
+                status: 416,
+                total_size,
+                headers,
+                body: Vec::new(),
+            })
+        }
+    }
+}
+
+fn parse_peer_socket_addr(raw: &str) -> BridgeResult<SocketAddr> {
+    let trimmed = raw.trim();
+    if let Ok(sock) = trimmed.parse::<SocketAddr>() {
+        return Ok(sock);
+    }
+    let ip: IpAddr = trimmed
+        .parse()
+        .map_err(|_| (MandrillStatus::InvalidArg, "invalid peer_addr"))?;
+    Ok(SocketAddr::new(ip, 0))
+}
+
+fn build_header_map(headers: &[(&str, &str)]) -> BridgeResult<HeaderMap> {
+    let mut map = HeaderMap::new();
+    for &(k, v) in headers {
+        let hn = HeaderName::from_bytes(k.as_bytes())
+            .map_err(|_| (MandrillStatus::InvalidArg, "invalid HTTP header name"))?;
+        let hv = HeaderValue::from_str(v)
+            .map_err(|_| (MandrillStatus::InvalidArg, "invalid HTTP header value"))?;
+        map.append(hn, hv);
+    }
+    Ok(map)
 }
 
 // ---------------------------------------------------------------------------
@@ -779,134 +1626,8 @@ fn generate_response_nonce() -> BridgeResult<ResponseNonce> {
         .map_err(|_| (MandrillStatus::InternalDefect, "invalid generated hex nonce"))
 }
 
-fn parse_cors_origins(raw: &str) -> BridgeResult<(bool, Vec<CorsOrigin>)> {
-    let mut wildcard = false;
-    let mut list = Vec::new();
-    for item in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-        if item == "*" {
-            wildcard = true;
-        } else {
-            let origin = CorsOrigin::new(item)
-                .map_err(|_| (MandrillStatus::InvalidConfig, "invalid CORS origin"))?;
-            list.push(origin);
-        }
-    }
-    Ok((wildcard, list))
-}
-
-fn validate_i18n_entry(locale: &str, key: &str, message: &str) -> BridgeResult<(String, Template)> {
-    if key.trim().is_empty() {
-        return Err((MandrillStatus::InvalidArg, "empty i18n key"));
-    }
-    let canonical = CultureId::parse_flexible(locale)
-        .map_err(|_| (MandrillStatus::InvalidArg, "invalid i18n locale"))?
-        .canonical_bcp47();
-    let tmpl = Template::parse_dynamic(message)
-        .map_err(|_| (MandrillStatus::InvalidArg, "invalid i18n template"))?;
-    Ok((canonical, tmpl))
-}
-
-fn insert_catalog_entry(
-    gen_cat: &mut CatalogGeneration,
-    canonical: String,
-    key: String,
-    tmpl: Template,
-) {
-    let lower = canonical.to_ascii_lowercase();
-    if !gen_cat.locales.iter().any(|(l, _)| l == &lower) {
-        gen_cat.locales.push((lower, canonical.clone()));
-    }
-    let _ = gen_cat
-        .entries
-        .entry(canonical)
-        .or_default()
-        .insert(key, tmpl);
-}
-
-fn sort_catalog_locales(locales: &mut [(String, String)], default_locale: &str) {
-    let def_lower = default_locale.to_ascii_lowercase();
-    locales.sort_by(|(la, _), (lb, _)| {
-        let a_is_def = la == &def_lower;
-        let b_is_def = lb == &def_lower;
-        b_is_def.cmp(&a_is_def).then_with(|| la.cmp(lb))
-    });
-}
-
-fn resolve_catalog_entry<'a>(
-    cat: &'a CatalogGeneration,
-    negotiated: &str,
-    default_loc: &str,
-    key: &str,
-) -> Option<(String, &'a Template)> {
-    if let Some(t) = cat.entries.get(negotiated).and_then(|m| m.get(key)) {
-        return Some((negotiated.to_owned(), t));
-    }
-    // RFC 4647 progressive parent-subtag fallback (e.g. `fr-CA` -> `fr`) before default locale.
-    let mut prefix = negotiated;
-    while let Some((head, _)) = prefix.rsplit_once('-') {
-        if let Some((_, canon)) = cat
-            .locales
-            .iter()
-            .find(|(lower, _)| lower.eq_ignore_ascii_case(head))
-            && let Some(t) = cat.entries.get(canon).and_then(|m| m.get(key))
-        {
-            return Some((canon.clone(), t));
-        }
-        prefix = head;
-    }
-    cat.entries
-        .get(default_loc)
-        .and_then(|m| m.get(key))
-        .map(|t| (default_loc.to_owned(), t))
-}
-
-fn negotiate_catalog_locale(
-    accept: &str,
-    locales: &[(String, String)],
-    default_locale: &str,
-) -> String {
-    let pairs: Vec<(&str, &str)> = locales
-        .iter()
-        .map(|(l, c)| (l.as_str(), c.as_str()))
-        .collect();
-    negotiate_accept_language(accept, &pairs, default_locale)
-}
-
-fn parse_json_value(raw: &str) -> BridgeResult<JsonValue> {
-    parse_effect_json(raw, 64).map_err(|_| (MandrillStatus::InvalidArg, "invalid JSON document"))
-}
-
-fn flatten_effect_json(
-    val: &JsonValue,
-    prefix: &str,
-    out: &mut Vec<(String, String)>,
-) -> BridgeResult<()> {
-    let JsonValue::Object(entries) = val else {
-        return Err((MandrillStatus::InvalidArg, "locale JSON root must be object"));
-    };
-    for (k, v) in entries {
-        let full = if prefix.is_empty() {
-            k.clone()
-        } else {
-            format!("{prefix}.{k}")
-        };
-        match v {
-            JsonValue::String(text) => {
-                if full.trim().is_empty() {
-                    return Err((MandrillStatus::InvalidArg, "empty i18n key"));
-                }
-                out.push((full, text.clone()));
-            }
-            JsonValue::Object(_) => flatten_effect_json(v, &full, out)?,
-            JsonValue::Null
-            | JsonValue::Bool(_)
-            | JsonValue::Number(_)
-            | JsonValue::Array(_) => {
-                return Err((MandrillStatus::InvalidArg, "i18n JSON leaf must be string"));
-            }
-        }
-    }
-    Ok(())
+fn generate_response_nonce_server_err() -> Result<ResponseNonce, ServerError> {
+    generate_response_nonce().map_err(|(_, msg)| ServerError::Invalid(msg.into()))
 }
 
 fn strip_static_prefix<'a>(prefix: &str, req_path: &'a str) -> BridgeResult<&'a str> {
@@ -959,31 +1680,5 @@ fn format_cache_control(max_age_secs: u32, immutable: bool) -> String {
         format!("public, max-age={max_age_secs}, immutable")
     } else {
         format!("public, max-age={max_age_secs}")
-    }
-}
-
-fn guess_mime(path: &Path) -> &'static str {
-    match path
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(str::to_ascii_lowercase)
-        .as_deref()
-    {
-        Some("html" | "htm") => "text/html; charset=utf-8",
-        Some("css") => "text/css; charset=utf-8",
-        Some("js" | "mjs") => "application/javascript; charset=utf-8",
-        Some("json") => "application/json; charset=utf-8",
-        Some("svg") => "image/svg+xml",
-        Some("png") => "image/png",
-        Some("jpg" | "jpeg") => "image/jpeg",
-        Some("webp") => "image/webp",
-        Some("gif") => "image/gif",
-        Some("ico") => "image/x-icon",
-        Some("woff2") => "font/woff2",
-        Some("woff") => "font/woff",
-        Some("wasm") => "application/wasm",
-        Some("txt") => "text/plain; charset=utf-8",
-        Some("xml") => "application/xml; charset=utf-8",
-        _ => "application/octet-stream",
     }
 }

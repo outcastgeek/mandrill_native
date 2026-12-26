@@ -576,3 +576,587 @@ Returns `(values status http-status header-alist body)`."
   "Queue an outbound RFC 6455 Close control frame (CLOSE-CODE + UTF-8 REASON) on CONN-ID."
   (with-utf8-foreign-slice (r-ptr r-len (or reason ""))
     (%ws-close runtime conn-id close-code r-ptr r-len)))
+
+;; Phase R11 Server Policy Structs & 22 C-ABI Bindings -----------------------
+
+(defstruct server-config
+  "CL mirror of `MandrillServerConfig` populated with canonical defaults."
+  (protocols +mandrill-http-proto-http1-and-2+ :type (unsigned-byte 32))
+  (has-http1-limits nil :type boolean)
+  (http1-max-headers 0 :type (integer 0 *))
+  (http1-read-buffer-bytes 0 :type (integer 0 *))
+  (has-http1-header-timeout nil :type boolean)
+  (http1-header-timeout-ms 0 :type (unsigned-byte 64))
+  (has-http2-limits nil :type boolean)
+  (http2-max-header-list-bytes 0 :type (unsigned-byte 32))
+  (http2-max-frame-bytes 0 :type (unsigned-byte 32))
+  (http2-stream-window-bytes 0 :type (unsigned-byte 32))
+  (http2-connection-window-bytes 0 :type (unsigned-byte 32))
+  (http2-max-send-buffer-bytes 0 :type (integer 0 *))
+  (has-http2-reset-limits nil :type boolean)
+  (http2-pending-accept-resets 0 :type (integer 0 *))
+  (http2-local-error-resets 0 :type (integer 0 *))
+  (has-first-head-timeout nil :type boolean)
+  (first-head-timeout-ms 0 :type (unsigned-byte 64))
+  (has-idle-timeout nil :type boolean)
+  (idle-timeout-ms 0 :type (unsigned-byte 64))
+  (body-frames 64 :type (integer 0 *))
+  (body-chunk-bytes 65536 :type (integer 0 *))
+  (drain-timeout-ms 2000 :type (unsigned-byte 64))
+  (has-response-limits nil :type boolean)
+  (resp-head-fields 0 :type (integer 0 *))
+  (resp-head-bytes 0 :type (integer 0 *))
+  (resp-data-frame-bytes 0 :type (integer 0 *))
+  (resp-trailer-fields 0 :type (integer 0 *))
+  (resp-trailer-bytes 0 :type (integer 0 *))
+  (has-overload-reply nil :type boolean)
+  (overload-status 503 :type (unsigned-byte 16))
+  (overload-body-preset +mandrill-overload-body-service-unavailable+ :type (unsigned-byte 32))
+  (has-host-capacity nil :type boolean)
+  (max-connections 0 :type (integer 0 *))
+  (requests-per-connection 0 :type (integer 0 *))
+  (children-per-connection 0 :type (integer 0 *))
+  (terminal-origins 0 :type (integer 0 *))
+  (has-request-queue nil :type boolean)
+  (queue-capacity 0 :type (integer 0 *))
+  (queue-waiters 0 :type (integer 0 *))
+  (queue-wait-ms 0 :type (unsigned-byte 64))
+  (enable-body-channels nil :type boolean)
+  (enable-native-bytes-pool nil :type boolean)
+  (enable-json-writer-pool nil :type boolean))
+
+(defstruct ws-options
+  "CL mirror of `MandrillWsOptions` populated with canonical defaults."
+  (read-buffer-bytes 65536 :type (integer 0 *))
+  (write-buffer-bytes 65536 :type (integer 0 *))
+  (max-write-buffer-bytes 262144 :type (integer 0 *))
+  (max-frame-bytes 65536 :type (integer 0 *))
+  (max-message-bytes 65536 :type (integer 0 *))
+  (receive-buffer-bytes 65536 :type (integer 0 *))
+  (close-timeout-ms 2000 :type (unsigned-byte 64))
+  (accept-unmasked-frames nil :type boolean)
+  (protocols nil :type list))
+
+(defstruct multipart-policy
+  "CL mirror of `MandrillMultipartPolicy`."
+  (body-bytes 10485760 :type (integer 0 *))
+  (part-bytes 5242880 :type (integer 0 *))
+  (header-bytes 8192 :type (integer 0 *))
+  (max-headers 32 :type (integer 0 *))
+  (parts 32 :type (integer 0 *))
+  (field-bytes 65536 :type (integer 0 *))
+  (memory-bytes 1048576 :type (integer 0 *)))
+
+(defstruct sse-policy
+  "CL mirror of `MandrillSsePolicy`."
+  (frame-bytes 65536 :type (integer 0 *))
+  (cursor-bytes 256 :type (integer 0 *)))
+
+(defstruct multipart-part-info
+  "Decoded part returned by `server-parse-multipart`."
+  (name "" :type string)
+  (filename "" :type string)
+  (content-type "" :type string)
+  (data (make-array 0 :element-type '(unsigned-byte 8)) :type (simple-array (unsigned-byte 8) (*))))
+
+(def-rt-cfun "mandrill_server_configure" %server-configure
+  ((runtime :pointer) (config :pointer)))
+
+(def-rt-cfun "mandrill_server_current_config" %server-current-config
+  ((runtime :pointer) (out-config :pointer)))
+
+(def-rt-cfun "mandrill_server_configure_ws_options" %server-configure-ws-options
+  ((runtime :pointer) (opts :pointer)))
+
+(def-rt-cfun "mandrill_server_configure_multipart_policy" %server-configure-multipart-policy
+  ((runtime :pointer) (policy :pointer)))
+
+(def-rt-cfun "mandrill_server_configure_sse_policy" %server-configure-sse-policy
+  ((runtime :pointer) (policy :pointer)))
+
+(def-rt-cfun "mandrill_server_register_route_validators" %server-register-route-validators
+  ((runtime :pointer) (route-id :uint32) (exists :uint32)
+   (etag-ptr :pointer) (etag-len mandrill-usize)
+   (has-last-modified :uint32) (last-modified-unix-secs :int64)))
+
+(def-rt-cfun "mandrill_server_on_exit_count" %server-on-exit-count
+  ((runtime :pointer) (out-count :pointer)))
+
+(def-rt-cfun "mandrill_server_drain_on_exit_log" %server-drain-on-exit-log
+  ((runtime :pointer) (out-ptr :pointer) (out-cap mandrill-usize) (out-len :pointer)))
+
+(def-rt-cfun "mandrill_http_respond_with_trailers" %http-respond-with-trailers
+  ((runtime :pointer) (request-id :uint64) (head :pointer)
+   (body-ptr :pointer) (body-len mandrill-usize)
+   (trailers-ptr :pointer) (trailer-count mandrill-usize)))
+
+(def-rt-cfun "mandrill_http_respond_file_path" %http-respond-file-path
+  ((runtime :pointer) (request-id :uint64)
+   (path-ptr :pointer) (path-len mandrill-usize)
+   (ct-ptr :pointer) (ct-len mandrill-usize)
+   (headers-ptr :pointer) (header-count mandrill-usize)))
+
+(def-rt-cfun "mandrill_http_stream_finish_with_trailers" %http-stream-finish-with-trailers
+  ((runtime :pointer) (request-id :uint64)
+   (trailers-ptr :pointer) (trailer-count mandrill-usize)))
+
+(def-rt-cfun "mandrill_server_validate_status" %server-validate-status
+  ((kind :uint32) (code :uint16)))
+
+(def-rt-cfun "mandrill_server_evaluate_validators" %server-evaluate-validators
+  ((method-ptr :pointer) (method-len mandrill-usize)
+   (exists :uint32)
+   (etag-ptr :pointer) (etag-len mandrill-usize)
+   (has-lm :uint32) (lm-secs :int64)
+   (req-headers-ptr :pointer) (req-header-count mandrill-usize)
+   (out-decision :pointer) (out-status :pointer)
+   (out-headers-ptr :pointer) (out-headers-cap mandrill-usize) (out-headers-len :pointer)))
+
+(def-rt-cfun "mandrill_server_negotiate_representation" %server-negotiate-representation
+  ((method-ptr :pointer) (method-len mandrill-usize)
+   (offers-ptr :pointer) (offer-count mandrill-usize)
+   (req-headers-ptr :pointer) (req-header-count mandrill-usize)
+   (out-matched :pointer) (out-index :pointer) (out-suppress-body :pointer)
+   (out-ct-ptr :pointer) (out-ct-cap mandrill-usize) (out-ct-len :pointer)
+   (out-lang-ptr :pointer) (out-lang-cap mandrill-usize) (out-lang-len :pointer)))
+
+(def-rt-cfun "mandrill_server_encode_sse_record" %server-encode-sse-record
+  ((policy :pointer)
+   (has-event :uint32) (event-ptr :pointer) (event-len mandrill-usize)
+   (has-id :uint32) (id-ptr :pointer) (id-len mandrill-usize)
+   (has-retry :uint32) (retry-ms :uint64)
+   (data-ptr :pointer) (data-len mandrill-usize)
+   (out-ptr :pointer) (out-cap mandrill-usize) (out-len :pointer)))
+
+(def-rt-cfun "mandrill_server_extract_sse_cursor" %server-extract-sse-cursor
+  ((policy :pointer)
+   (req-headers-ptr :pointer) (req-header-count mandrill-usize)
+   (out-found :pointer)
+   (out-ptr :pointer) (out-cap mandrill-usize) (out-len :pointer)))
+
+(def-rt-cfun "mandrill_server_format_http_problem" %server-format-http-problem
+  ((status :uint16)
+   (type-ptr :pointer) (type-len mandrill-usize)
+   (title-ptr :pointer) (title-len mandrill-usize)
+   (has-detail :uint32) (detail-ptr :pointer) (detail-len mandrill-usize)
+   (has-instance :uint32) (instance-ptr :pointer) (instance-len mandrill-usize)
+   (out-ptr :pointer) (out-cap mandrill-usize) (out-len :pointer)))
+
+(def-rt-cfun "mandrill_server_format_validation_problem" %server-format-validation-problem
+  ((status :uint16)
+   (title-ptr :pointer) (title-len mandrill-usize)
+   (errors-ptr :pointer) (error-count mandrill-usize)
+   (out-ptr :pointer) (out-cap mandrill-usize) (out-len :pointer)))
+
+(def-rt-cfun "mandrill_server_validate_set_cookie" %server-validate-set-cookie
+  ((raw-ptr :pointer) (raw-len mandrill-usize)
+   (out-ptr :pointer) (out-cap mandrill-usize) (out-len :pointer)))
+
+(def-rt-cfun "mandrill_server_format_deletion_cookie" %server-format-deletion-cookie
+  ((name-ptr :pointer) (name-len mandrill-usize)
+   (path-ptr :pointer) (path-len mandrill-usize)
+   (has-domain :uint32) (domain-ptr :pointer) (domain-len mandrill-usize)
+   (secure :uint32) (http-only :uint32)
+   (has-same-site :uint32) (same-site-ptr :pointer) (same-site-len mandrill-usize)
+   (out-ptr :pointer) (out-cap mandrill-usize) (out-len :pointer)))
+
+(def-rt-cfun "mandrill_server_resolve_byte_range" %server-resolve-byte-range
+  ((has-range :uint32) (range-ptr :pointer) (range-len mandrill-usize)
+   (has-if-range :uint32) (if-range-ptr :pointer) (if-range-len mandrill-usize)
+   (has-etag :uint32) (etag-ptr :pointer) (etag-len mandrill-usize)
+   (has-lm :uint32) (lm-secs :int64)
+   (total-len :uint64)
+   (out-kind :pointer) (out-start :pointer) (out-end :pointer)
+   (out-cr-ptr :pointer) (out-cr-cap mandrill-usize) (out-cr-len :pointer)))
+
+(def-rt-cfun "mandrill_server_parse_multipart" %server-parse-multipart
+  ((runtime :pointer) (policy :pointer)
+   (ct-ptr :pointer) (ct-len mandrill-usize)
+   (body-ptr :pointer) (body-len mandrill-usize)
+   (out-ptr :pointer) (out-cap mandrill-usize) (out-len :pointer)))
+
+(defun %write-server-config! (ptr cfg)
+  (set-foreign-slots! ptr mandrill-server-config
+    (protocols (server-config-protocols cfg))
+    (has-http1-limits (if (server-config-has-http1-limits cfg) 1 0))
+    (http1-max-headers (server-config-http1-max-headers cfg))
+    (http1-read-buffer-bytes (server-config-http1-read-buffer-bytes cfg))
+    (has-http1-header-timeout (if (server-config-has-http1-header-timeout cfg) 1 0))
+    (http1-header-timeout-ms (server-config-http1-header-timeout-ms cfg))
+    (has-http2-limits (if (server-config-has-http2-limits cfg) 1 0))
+    (http2-max-header-list-bytes (server-config-http2-max-header-list-bytes cfg))
+    (http2-max-frame-bytes (server-config-http2-max-frame-bytes cfg))
+    (http2-stream-window-bytes (server-config-http2-stream-window-bytes cfg))
+    (http2-connection-window-bytes (server-config-http2-connection-window-bytes cfg))
+    (http2-max-send-buffer-bytes (server-config-http2-max-send-buffer-bytes cfg))
+    (has-http2-reset-limits (if (server-config-has-http2-reset-limits cfg) 1 0))
+    (http2-pending-accept-resets (server-config-http2-pending-accept-resets cfg))
+    (http2-local-error-resets (server-config-http2-local-error-resets cfg))
+    (has-first-head-timeout (if (server-config-has-first-head-timeout cfg) 1 0))
+    (first-head-timeout-ms (server-config-first-head-timeout-ms cfg))
+    (has-idle-timeout (if (server-config-has-idle-timeout cfg) 1 0))
+    (idle-timeout-ms (server-config-idle-timeout-ms cfg))
+    (body-frames (server-config-body-frames cfg))
+    (body-chunk-bytes (server-config-body-chunk-bytes cfg))
+    (drain-timeout-ms (server-config-drain-timeout-ms cfg))
+    (has-response-limits (if (server-config-has-response-limits cfg) 1 0))
+    (resp-head-fields (server-config-resp-head-fields cfg))
+    (resp-head-bytes (server-config-resp-head-bytes cfg))
+    (resp-data-frame-bytes (server-config-resp-data-frame-bytes cfg))
+    (resp-trailer-fields (server-config-resp-trailer-fields cfg))
+    (resp-trailer-bytes (server-config-resp-trailer-bytes cfg))
+    (has-overload-reply (if (server-config-has-overload-reply cfg) 1 0))
+    (overload-status (server-config-overload-status cfg))
+    (pad0 0)
+    (overload-body-preset (server-config-overload-body-preset cfg))
+    (has-host-capacity (if (server-config-has-host-capacity cfg) 1 0))
+    (max-connections (server-config-max-connections cfg))
+    (requests-per-connection (server-config-requests-per-connection cfg))
+    (children-per-connection (server-config-children-per-connection cfg))
+    (terminal-origins (server-config-terminal-origins cfg))
+    (has-request-queue (if (server-config-has-request-queue cfg) 1 0))
+    (queue-capacity (server-config-queue-capacity cfg))
+    (queue-waiters (server-config-queue-waiters cfg))
+    (queue-wait-ms (server-config-queue-wait-ms cfg))
+    (enable-body-channels (if (server-config-enable-body-channels cfg) 1 0))
+    (enable-native-bytes-pool (if (server-config-enable-native-bytes-pool cfg) 1 0))
+    (enable-json-writer-pool (if (server-config-enable-json-writer-pool cfg) 1 0))
+    (pad1 0)))
+
+(defun %read-server-config (ptr)
+  (cffi:with-foreign-slots
+      ((protocols has-http1-limits http1-max-headers http1-read-buffer-bytes
+        has-http1-header-timeout http1-header-timeout-ms
+        has-http2-limits http2-max-header-list-bytes http2-max-frame-bytes
+        http2-stream-window-bytes http2-connection-window-bytes http2-max-send-buffer-bytes
+        has-http2-reset-limits http2-pending-accept-resets http2-local-error-resets
+        has-first-head-timeout first-head-timeout-ms has-idle-timeout idle-timeout-ms
+        body-frames body-chunk-bytes drain-timeout-ms
+        has-response-limits resp-head-fields resp-head-bytes
+        resp-data-frame-bytes resp-trailer-fields resp-trailer-bytes
+        has-overload-reply overload-status overload-body-preset
+        has-host-capacity max-connections requests-per-connection
+        children-per-connection terminal-origins
+        has-request-queue queue-capacity queue-waiters queue-wait-ms
+        enable-body-channels enable-native-bytes-pool enable-json-writer-pool)
+       ptr (:struct mandrill-server-config))
+    (make-server-config
+     :protocols protocols
+     :has-http1-limits (not (zerop has-http1-limits))
+     :http1-max-headers http1-max-headers
+     :http1-read-buffer-bytes http1-read-buffer-bytes
+     :has-http1-header-timeout (not (zerop has-http1-header-timeout))
+     :http1-header-timeout-ms http1-header-timeout-ms
+     :has-http2-limits (not (zerop has-http2-limits))
+     :http2-max-header-list-bytes http2-max-header-list-bytes
+     :http2-max-frame-bytes http2-max-frame-bytes
+     :http2-stream-window-bytes http2-stream-window-bytes
+     :http2-connection-window-bytes http2-connection-window-bytes
+     :http2-max-send-buffer-bytes http2-max-send-buffer-bytes
+     :has-http2-reset-limits (not (zerop has-http2-reset-limits))
+     :http2-pending-accept-resets http2-pending-accept-resets
+     :http2-local-error-resets http2-local-error-resets
+     :has-first-head-timeout (not (zerop has-first-head-timeout))
+     :first-head-timeout-ms first-head-timeout-ms
+     :has-idle-timeout (not (zerop has-idle-timeout))
+     :idle-timeout-ms idle-timeout-ms
+     :body-frames body-frames
+     :body-chunk-bytes body-chunk-bytes
+     :drain-timeout-ms drain-timeout-ms
+     :has-response-limits (not (zerop has-response-limits))
+     :resp-head-fields resp-head-fields
+     :resp-head-bytes resp-head-bytes
+     :resp-data-frame-bytes resp-data-frame-bytes
+     :resp-trailer-fields resp-trailer-fields
+     :resp-trailer-bytes resp-trailer-bytes
+     :has-overload-reply (not (zerop has-overload-reply))
+     :overload-status overload-status
+     :overload-body-preset overload-body-preset
+     :has-host-capacity (not (zerop has-host-capacity))
+     :max-connections max-connections
+     :requests-per-connection requests-per-connection
+     :children-per-connection children-per-connection
+     :terminal-origins terminal-origins
+     :has-request-queue (not (zerop has-request-queue))
+     :queue-capacity queue-capacity
+     :queue-waiters queue-waiters
+     :queue-wait-ms queue-wait-ms
+     :enable-body-channels (not (zerop enable-body-channels))
+     :enable-native-bytes-pool (not (zerop enable-native-bytes-pool))
+     :enable-json-writer-pool (not (zerop enable-json-writer-pool)))))
+
+(defmacro %with-multipart-policy ((var policy) &body body)
+  (let ((p (gensym "MPOL")))
+    `(let ((,p ,policy))
+       (cffi:with-foreign-object (,var '(:struct mandrill-multipart-policy))
+         (set-foreign-slots! ,var mandrill-multipart-policy
+           (body-bytes (multipart-policy-body-bytes ,p))
+           (part-bytes (multipart-policy-part-bytes ,p))
+           (header-bytes (multipart-policy-header-bytes ,p))
+           (max-headers (multipart-policy-max-headers ,p))
+           (parts (multipart-policy-parts ,p))
+           (field-bytes (multipart-policy-field-bytes ,p))
+           (memory-bytes (multipart-policy-memory-bytes ,p)))
+         ,@body))))
+
+(defmacro %with-sse-policy ((var policy) &body body)
+  (let ((p (gensym "SPOL")))
+    `(let ((,p ,policy))
+       (cffi:with-foreign-object (,var '(:struct mandrill-sse-policy))
+         (set-foreign-slots! ,var mandrill-sse-policy
+           (frame-bytes (sse-policy-frame-bytes ,p))
+           (cursor-bytes (sse-policy-cursor-bytes ,p)))
+         ,@body))))
+
+(defun server-configure (runtime config)
+  (cffi:with-foreign-object (raw '(:struct mandrill-server-config))
+    (%write-server-config! raw config)
+    (%server-configure runtime raw)))
+
+(defun server-current-config (runtime)
+  (cffi:with-foreign-object (out '(:struct mandrill-server-config))
+    (let ((st (%server-current-config runtime out)))
+      (if (= st +mandrill-status-ok+)
+          (values st (%read-server-config out))
+          (values st nil)))))
+
+(defun server-configure-ws-options (runtime opts)
+  (with-borrowed-slices (p-ptr p-count (ws-options-protocols opts))
+    (cffi:with-foreign-object (raw '(:struct mandrill-ws-options))
+      (set-foreign-slots! raw mandrill-ws-options
+        (read-buffer-bytes (ws-options-read-buffer-bytes opts))
+        (write-buffer-bytes (ws-options-write-buffer-bytes opts))
+        (max-write-buffer-bytes (ws-options-max-write-buffer-bytes opts))
+        (max-frame-bytes (ws-options-max-frame-bytes opts))
+        (max-message-bytes (ws-options-max-message-bytes opts))
+        (receive-buffer-bytes (ws-options-receive-buffer-bytes opts))
+        (close-timeout-ms (ws-options-close-timeout-ms opts))
+        (accept-unmasked-frames (if (ws-options-accept-unmasked-frames opts) 1 0))
+        (protocol-count p-count)
+        (protocols-ptr p-ptr))
+      (%server-configure-ws-options runtime raw))))
+
+(defun server-configure-multipart-policy (runtime policy)
+  (%with-multipart-policy (raw policy)
+    (%server-configure-multipart-policy runtime raw)))
+
+(defun server-configure-sse-policy (runtime policy)
+  (%with-sse-policy (raw policy)
+    (%server-configure-sse-policy runtime raw)))
+
+(defun server-register-route-validators (runtime route-id exists
+                                         &key etag last-modified-unix-secs)
+  (with-utf8-foreign-slice (e-ptr e-len (or etag ""))
+    (%server-register-route-validators
+     runtime route-id (if exists 1 0) e-ptr e-len
+     (if last-modified-unix-secs 1 0) (or last-modified-unix-secs 0))))
+
+(defun server-on-exit-count (runtime)
+  (with-out-scalar (out-cnt :uint64)
+    (%server-on-exit-count runtime out-cnt)))
+
+(defun server-drain-on-exit-log (runtime &key (capacity 0))
+  (call-with-resizable-out-string capacity
+    (lambda (out-ptr out-cap out-len)
+      (%server-drain-on-exit-log runtime out-ptr out-cap out-len))))
+
+(defun http-respond-with-trailers (runtime request-id status-code body
+                                   &key headers (content-type "") (flags 0) trailers)
+  (%with-http-response-head (head status-code flags headers content-type)
+    (with-bytes-foreign-slice (b-ptr b-len body)
+      (with-header-pairs (t-ptr t-cnt trailers)
+        (%http-respond-with-trailers runtime request-id head b-ptr b-len t-ptr t-cnt)))))
+
+(defun http-respond-file-path (runtime request-id path content-type &key headers)
+  (with-foreign-slices ((p-ptr p-len path) (ct-ptr ct-len (or content-type "")))
+    (with-header-pairs (h-ptr h-cnt headers)
+      (%http-respond-file-path runtime request-id p-ptr p-len ct-ptr ct-len h-ptr h-cnt))))
+
+(defun http-stream-finish-with-trailers (runtime request-id &key trailers)
+  (with-header-pairs (t-ptr t-cnt trailers)
+    (%http-stream-finish-with-trailers runtime request-id t-ptr t-cnt)))
+
+(defun server-validate-status (kind code)
+  (%server-validate-status kind code))
+
+(defun server-evaluate-validators (method exists req-headers
+                                   &key etag last-modified-secs (capacity 0))
+  "Returns `(values status decision http-status headers-text)`."
+  (with-foreign-slices ((m-ptr m-len method) (e-ptr e-len (or etag "")))
+    (with-header-pairs (h-ptr h-cnt req-headers)
+      (cffi:with-foreign-objects ((out-dec :uint32) (out-st :uint16))
+        (setf (cffi:mem-ref out-dec :uint32) 0
+              (cffi:mem-ref out-st :uint16) 0)
+        (multiple-value-bind (status hdrs-text)
+            (call-with-resizable-out-string capacity
+              (lambda (out-ptr out-cap out-len)
+                (%server-evaluate-validators
+                 m-ptr m-len (if exists 1 0) e-ptr e-len
+                 (if last-modified-secs 1 0) (or last-modified-secs 0)
+                 h-ptr h-cnt out-dec out-st out-ptr out-cap out-len)))
+          (if (= status +mandrill-status-ok+)
+              (values status (cffi:mem-ref out-dec :uint32) (cffi:mem-ref out-st :uint16) hdrs-text)
+              (values status 0 0 nil)))))))
+
+(defun server-negotiate-representation (method offers req-headers
+                                        &key (ct-capacity 0) (lang-capacity 0))
+  "Returns `(values status matched-p index suppress-body-p content-type content-language)`."
+  (with-utf8-foreign-slice (m-ptr m-len method)
+    (with-header-pairs (o-ptr o-cnt offers)
+      (with-header-pairs (h-ptr h-cnt req-headers)
+        (cffi:with-foreign-objects ((out-m :uint32) (out-idx 'mandrill-usize) (out-sup :uint32))
+          (setf (cffi:mem-ref out-m :uint32) 0
+                (cffi:mem-ref out-idx 'mandrill-usize) 0
+                (cffi:mem-ref out-sup :uint32) 0)
+          (multiple-value-bind (status ct lang)
+              (call-with-two-resizable-outs
+               (lambda (ct-ptr ct-cap ct-len lang-ptr lang-cap lang-len)
+                 (%server-negotiate-representation
+                  m-ptr m-len o-ptr o-cnt h-ptr h-cnt
+                  out-m out-idx out-sup
+                  ct-ptr ct-cap ct-len lang-ptr lang-cap lang-len))
+               :first-string t :second-string t
+               :initial-cap1 ct-capacity :initial-cap2 lang-capacity)
+            (if (= status +mandrill-status-ok+)
+                (values status
+                        (not (zerop (cffi:mem-ref out-m :uint32)))
+                        (cffi:mem-ref out-idx 'mandrill-usize)
+                        (not (zerop (cffi:mem-ref out-sup :uint32)))
+                        ct lang)
+                (values status nil 0 nil nil nil))))))))
+
+(defun server-encode-sse-record (policy data &key event id retry-ms (capacity 0) (as-string nil))
+  (%with-sse-policy (raw-pol policy)
+    (with-foreign-slices ((e-ptr e-len (or event ""))
+                          (i-ptr i-len (or id ""))
+                          (d-ptr d-len (or data "")))
+      (call-with-resizable-out-decoded capacity as-string
+        (lambda (out-ptr out-cap out-len)
+          (%server-encode-sse-record
+           raw-pol
+           (if event 1 0) e-ptr e-len
+           (if id 1 0) i-ptr i-len
+           (if retry-ms 1 0) (or retry-ms 0)
+           d-ptr d-len out-ptr out-cap out-len))))))
+
+(defun server-extract-sse-cursor (policy req-headers &key (capacity 0))
+  "Returns `(values status found-p cursor-or-nil)`."
+  (%with-sse-policy (raw-pol policy)
+    (with-header-pairs (h-ptr h-cnt req-headers)
+      (cffi:with-foreign-object (out-found :uint32)
+        (setf (cffi:mem-ref out-found :uint32) 0)
+        (multiple-value-bind (status cursor)
+            (call-with-resizable-out-string capacity
+              (lambda (out-ptr out-cap out-len)
+                (%server-extract-sse-cursor raw-pol h-ptr h-cnt out-found out-ptr out-cap out-len)))
+          (if (= status +mandrill-status-ok+)
+              (let ((found-p (not (zerop (cffi:mem-ref out-found :uint32)))))
+                (values status found-p (if found-p cursor nil)))
+              (values status nil nil)))))))
+
+(defun server-format-http-problem (status type-uri title
+                                   &key detail instance (capacity 0) (as-string t))
+  (with-foreign-slices ((t-ptr t-len type-uri)
+                        (ti-ptr ti-len title)
+                        (d-ptr d-len (or detail ""))
+                        (in-ptr in-len (or instance "")))
+    (call-with-resizable-out-decoded capacity as-string
+      (lambda (out-ptr out-cap out-len)
+        (%server-format-http-problem
+         status t-ptr t-len ti-ptr ti-len
+         (if detail 1 0) d-ptr d-len
+         (if instance 1 0) in-ptr in-len
+         out-ptr out-cap out-len)))))
+
+(defun server-format-validation-problem (status title errors &key (capacity 0) (as-string t))
+  (with-utf8-foreign-slice (ti-ptr ti-len title)
+    (with-header-pairs (e-ptr e-cnt errors)
+      (call-with-resizable-out-decoded capacity as-string
+        (lambda (out-ptr out-cap out-len)
+          (%server-format-validation-problem status ti-ptr ti-len e-ptr e-cnt out-ptr out-cap out-len))))))
+
+(defun server-validate-set-cookie (raw &key (capacity 0))
+  (with-utf8-foreign-slice (r-ptr r-len raw)
+    (call-with-resizable-out-string capacity
+      (lambda (out-ptr out-cap out-len)
+        (%server-validate-set-cookie r-ptr r-len out-ptr out-cap out-len)))))
+
+(defun server-format-deletion-cookie (name path &key domain (secure t) (http-only t) same-site (capacity 0))
+  (with-foreign-slices ((n-ptr n-len name)
+                        (p-ptr p-len path)
+                        (d-ptr d-len (or domain ""))
+                        (s-ptr s-len (or same-site "")))
+    (call-with-resizable-out-string capacity
+      (lambda (out-ptr out-cap out-len)
+        (%server-format-deletion-cookie
+         n-ptr n-len p-ptr p-len
+         (if domain 1 0) d-ptr d-len
+         (if secure 1 0) (if http-only 1 0)
+         (if same-site 1 0) s-ptr s-len
+         out-ptr out-cap out-len)))))
+
+(defun server-resolve-byte-range (total-len &key range if-range etag last-modified-secs (capacity 0))
+  "Returns `(values status kind start end content-range)`."
+  (with-foreign-slices ((r-ptr r-len (or range ""))
+                        (ir-ptr ir-len (or if-range ""))
+                        (e-ptr e-len (or etag "")))
+    (cffi:with-foreign-objects ((out-kind :uint32) (out-start :uint64) (out-end :uint64))
+      (setf (cffi:mem-ref out-kind :uint32) 0
+            (cffi:mem-ref out-start :uint64) 0
+            (cffi:mem-ref out-end :uint64) 0)
+      (multiple-value-bind (status content-range)
+          (call-with-resizable-out-string capacity
+            (lambda (out-ptr out-cap out-len)
+              (%server-resolve-byte-range
+               (if range 1 0) r-ptr r-len
+               (if if-range 1 0) ir-ptr ir-len
+               (if etag 1 0) e-ptr e-len
+               (if last-modified-secs 1 0) (or last-modified-secs 0)
+               total-len out-kind out-start out-end out-ptr out-cap out-len)))
+        (if (= status +mandrill-status-ok+)
+            (values status
+                    (cffi:mem-ref out-kind :uint32)
+                    (cffi:mem-ref out-start :uint64)
+                    (cffi:mem-ref out-end :uint64)
+                    content-range)
+            (values status 0 0 0 nil))))))
+
+(defun %decode-multipart-parts (octets)
+  (let ((total (length octets))
+        (pos 0))
+    (labels ((take-u32 ()
+               (prog1 (%read-u32-le-checked octets pos total) (incf pos 4)))
+             (take-bytes ()
+               (let ((len (take-u32)))
+                 (when (> (+ pos len) total)
+                   (error "Truncated multipart part bytes: need ~D at offset ~D (len ~D)" len pos total))
+                 (let ((out (make-array len :element-type '(unsigned-byte 8))))
+                   (replace out octets :start2 pos :end2 (+ pos len))
+                   (incf pos len)
+                   out)))
+             (take-str ()
+               (let ((len (take-u32)))
+                 (when (> (+ pos len) total)
+                   (error "Truncated multipart part string: need ~D at offset ~D (len ~D)" len pos total))
+                 (prog1 (babel:octets-to-string octets :start pos :end (+ pos len) :encoding :utf-8)
+                   (incf pos len)))))
+      (let ((count (take-u32)))
+        (loop repeat count
+              collect (make-multipart-part-info
+                       :name (take-str)
+                       :filename (take-str)
+                       :content-type (take-str)
+                       :data (take-bytes)))))))
+
+(defun server-parse-multipart (runtime policy content-type body &key (capacity 0))
+  "Parse `multipart/form-data` payload under POLICY and return `(values status parts-list)`."
+  (%with-multipart-policy (raw-pol policy)
+    (with-foreign-slices ((ct-ptr ct-len content-type)
+                          (b-ptr b-len body :bytes))
+      (multiple-value-bind (status octets)
+          (call-with-resizable-out-bytes capacity
+            (lambda (out-ptr out-cap out-len)
+              (%server-parse-multipart runtime raw-pol ct-ptr ct-len b-ptr b-len out-ptr out-cap out-len)))
+        (if (= status +mandrill-status-ok+)
+            (values status (%decode-multipart-parts octets))
+            (values status nil))))))

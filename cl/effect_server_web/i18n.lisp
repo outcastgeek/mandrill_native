@@ -179,3 +179,101 @@
                                         "true")
                                        ((cl:eq pv 'coalton:False) "false")
                                        (cl:t `(i18n-param->string ,pv))))))))))
+
+;; Phase R12 / Domain 19 Bounded `CatalogLimits` & Atomic Directory Reload -----
+
+(eff:def-enum MissingMessagePolicy (:prefix missing-message-policy
+                                    :code-type :u32
+                                    :code-fn missing-message-policy-code
+                                    :from-code missing-message-policy-from-code
+                                    :json cl:nil :sql cl:nil :html cl:nil)
+  (MissingFail :fail :code ffi:+mandrill-missing-message-fail+)
+  (MissingKey  :key  :code ffi:+mandrill-missing-message-key+))
+
+(eff:def-record I18nLimitsConfig (:prefix i18n-limits :make make-i18n-limits-config)
+  (:max-resource-bytes :u64)
+  (:max-depth          :u32)
+  (:max-keys           :u32)
+  (:max-key-bytes      :u32)
+  (:max-value-bytes    :u32)
+  (:max-message-bytes  :u32)
+  (:missing-policy     MissingMessagePolicy)
+  (:max-generations    :u32)
+  (:max-resources      :u32))
+
+(eff:def-record I18nReloadResult (:prefix i18n-reload)
+  (:generation-id :u64)
+  (:entry-count   :ufix))
+
+(coalton-toplevel
+
+  (declare validate-i18n-limits-config (I18nLimitsConfig -> (Result WebError I18nLimitsConfig)))
+  (define (validate-i18n-limits-config cfg)
+    "Validate `I18nLimitsConfig` via certified ACL2 Domain 19 `validate-catalog-limits-p` and `validate-missing-message-policy-p`."
+    (let ((rbytes (.max-resource-bytes cfg))
+          (depth  (.max-depth cfg))
+          (keys   (.max-keys cfg))
+          (kbytes (.max-key-bytes cfg))
+          (vbytes (.max-value-bytes cfg))
+          (mbytes (.max-message-bytes cfg))
+          (mpol   (missing-message-policy-code (.missing-policy cfg)))
+          (gens   (.max-generations cfg))
+          (res    (.max-resources cfg)))
+      (let ((lims-ok (lisp (-> Boolean) (rbytes depth keys kbytes vbytes mbytes)
+                       (fk:validate-catalog-limits-p rbytes depth keys kbytes vbytes mbytes)))
+            (pol-ok  (lisp (-> Boolean) (mpol)
+                       (fk:validate-missing-message-policy-p mpol))))
+        (cond
+          ((not lims-ok)
+           (Err (WebInvalidConfig "web-i18n-configure-limits: all catalog resource bounds must be >= 1")))
+          ((not pol-ok)
+           (Err (WebInvalidConfig "web-i18n-configure-limits: invalid MissingMessagePolicy")))
+          ((or (== gens 0) (== res 0))
+           (Err (WebInvalidConfig "web-i18n-configure-limits: max-generations and max-resources must be >= 1")))
+          (True
+           (Ok cfg))))))
+
+  (declare web-i18n-configure-limits ((eff:HasI18n :r) => I18nLimitsConfig -> (eff:Effect :r WebError Unit)))
+  (define (web-i18n-configure-limits cfg)
+    "Validate and apply bounded i18n `CatalogLimits`, `MissingMessagePolicy`, and generation retention."
+    (do
+      (valid <- (eff:eff-from-result (validate-i18n-limits-config cfg)))
+      (let ((rbytes (.max-resource-bytes valid))
+            (depth  (.max-depth valid))
+            (keys   (.max-keys valid))
+            (kbytes (.max-key-bytes valid))
+            (vbytes (.max-value-bytes valid))
+            (mbytes (.max-message-bytes valid))
+            (mpol   (missing-message-policy-code (.missing-policy valid)))
+            (gens   (.max-generations valid))
+            (res    (.max-resources valid)))
+        (%i18n-ffi "web-i18n-configure-limits"
+          (fn (rt-raw)
+            (lisp (-> (Result I32 Unit))
+                  (rt-raw rbytes depth keys kbytes vbytes mbytes mpol gens res)
+              (rt:ffi-status
+               (ffi:web-i18n-configure-limits
+                rt-raw
+                (ffi:make-i18n-limits-config
+                 :max-resource-bytes rbytes
+                 :max-depth depth
+                 :max-keys keys
+                 :max-key-bytes kbytes
+                 :max-value-bytes vbytes
+                 :max-message-bytes mbytes
+                 :missing-policy mpol
+                 :max-generations gens
+                 :max-resources res)))))))))
+
+  (declare web-i18n-reload ((eff:HasI18n :r) => Void -> (eff:Effect :r WebError I18nReloadResult)))
+  (define (web-i18n-reload)
+    "Atomically reload the last loaded i18n directory through `CatalogRuntime::reload`."
+    (%i18n-ffi "web-i18n-reload"
+      (fn (rt-raw)
+        (let ((mk I18nReloadResult))
+          (lisp (-> (Result I32 I18nReloadResult)) (rt-raw mk)
+            (cl:multiple-value-bind (st gen-id count)
+                (ffi:web-i18n-reload rt-raw)
+              (cl:if (cl:zerop st)
+                     (rt:make-result-ok (coalton:call-coalton-function mk gen-id count))
+                     (rt:make-result-err st)))))))))

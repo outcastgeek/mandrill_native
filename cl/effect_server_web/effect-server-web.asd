@@ -12,6 +12,7 @@
   :version "0.1.0"
   :license "Proprietary"
   :depends-on ("coalton"
+               "mandrill-formal-kernels"
                "mandrill-ffi"
                "effect"
                "effect-server"
@@ -27,4 +28,5 @@
    (:file "security")
    (:file "vite")
    (:file "i18n-macros")
-   (:file "i18n")))
+   (:file "i18n")
+   (:file "subsystems")))

@@ -19,7 +19,9 @@ pub const fn map_memory_status(err: MemoryError) -> MandrillStatus {
         MemoryError::NoSlot | MemoryError::OwnerLimit | MemoryError::CapacityExceeded { .. } => {
             MandrillStatus::NoSlot
         }
-        MemoryError::Closed | MemoryError::Sealed => MandrillStatus::Closed,
+        MemoryError::Closed | MemoryError::Sealed | MemoryError::PreparedOnly => {
+            MandrillStatus::Closed
+        }
         MemoryError::BudgetExceeded { .. }
         | MemoryError::Exhausted { .. }
         | MemoryError::ValueTooLarge { .. }
@@ -36,7 +38,6 @@ pub const fn map_memory_status(err: MemoryError) -> MandrillStatus {
         | MemoryError::ArithmeticOverflow => MandrillStatus::InvalidConfig,
         MemoryError::Busy
         | MemoryError::NotSealed
-        | MemoryError::PreparedOnly
         | MemoryError::MissingRuntimeStorage
         | MemoryError::ConstructionAlreadyBound
         | MemoryError::ConstructionUnbound

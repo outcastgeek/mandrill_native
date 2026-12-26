@@ -317,7 +317,6 @@
   (each (lk loc-links)
     (:link :rel "alternate" :hreflang (hreflang-lang lk) :href (hreflang-href lk)))
   (:link :rel "alternate" :hreflang "x-default" :href (locale-href loc-links cafe-default-locale))
-  (:link :rel "icon" :href "data:,")
   (web:vite-stylesheet "assets/styles/cafe.css")
   (script-json bootstrap :id "cafe-page-data" :nonce nonce))
 

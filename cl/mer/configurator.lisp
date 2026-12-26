@@ -709,39 +709,48 @@
              (%register-route-entry! state "cms:delete"     "/{kind}/{id}/delete" '(:method :post) combined-prefix next-level)
              (%register-view-entry! state
                (list :route-name "cms:dashboard" :permission "cms:dashboard:view"
-                     :handler (list :cms-view :dashboard ext-desig store-desig layout-desig))
+                     :media-store media-desig
+                     :handler (list :cms-view :dashboard ext-desig store-desig layout-desig media-desig))
                next-level)
              (%register-view-entry! state
                (list :route-name "cms:sitemap" :public t
-                     :handler (list :cms-view :sitemap ext-desig store-desig layout-desig))
+                     :media-store media-desig
+                     :handler (list :cms-view :sitemap ext-desig store-desig layout-desig media-desig))
                next-level)
              (%register-view-entry! state
                (list :route-name "cms:collection" :public t :predicates '((:method :get))
-                     :handler (list :cms-view :list ext-desig store-desig layout-desig))
+                     :media-store media-desig
+                     :handler (list :cms-view :list ext-desig store-desig layout-desig media-desig))
                next-level)
              (%register-view-entry! state
                (list :route-name "cms:collection" :public t :csrf t :predicates '((:method :post))
-                     :handler (list :cms-view :create ext-desig store-desig layout-desig))
+                     :media-store media-desig
+                     :handler (list :cms-view :create ext-desig store-desig layout-desig media-desig))
                next-level)
              (%register-view-entry! state
                (list :route-name "cms:new" :public t
-                     :handler (list :cms-view :new ext-desig store-desig layout-desig))
+                     :media-store media-desig
+                     :handler (list :cms-view :new ext-desig store-desig layout-desig media-desig))
                next-level)
              (%register-view-entry! state
                (list :route-name "cms:item" :public t :predicates '((:method :get))
-                     :handler (list :cms-view :detail ext-desig store-desig layout-desig))
+                     :media-store media-desig
+                     :handler (list :cms-view :detail ext-desig store-desig layout-desig media-desig))
                next-level)
              (%register-view-entry! state
                (list :route-name "cms:item" :public t :csrf t :predicates '((:method :post))
-                     :handler (list :cms-view :update ext-desig store-desig layout-desig))
+                     :media-store media-desig
+                     :handler (list :cms-view :update ext-desig store-desig layout-desig media-desig))
                next-level)
              (%register-view-entry! state
                (list :route-name "cms:edit" :public t
-                     :handler (list :cms-view :edit ext-desig store-desig layout-desig))
+                     :media-store media-desig
+                     :handler (list :cms-view :edit ext-desig store-desig layout-desig media-desig))
                next-level)
              (%register-view-entry! state
                (list :route-name "cms:delete" :public t :csrf t
-                     :handler (list :cms-view :delete ext-desig store-desig layout-desig))
+                     :media-store media-desig
+                     :handler (list :cms-view :delete ext-desig store-desig layout-desig media-desig))
                next-level))))
         ((%is-d19-auth-module-symbol-p mod-sym)
          (%register-route-entry! state "identity-signup" "/signup" '(:method :post) combined-prefix next-level)

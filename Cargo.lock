@@ -3224,12 +3224,7 @@ dependencies = [
  "effect-tracing",
  "effect_cms",
  "native-interop",
- "rayon",
  "sha2 0.11.1",
- "time",
- "tokio",
- "tracing",
- "zstd 0.14.3",
 ]
 
 [[package]]

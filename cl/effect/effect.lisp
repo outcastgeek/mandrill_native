@@ -38,6 +38,17 @@
   (define (eff-die msg)
     (%Effect (lisp (-> RawVal) (msg) (rt:ast-die msg))))
 
+  (declare eff-die-with (DefectInfo -> (Effect :r :e :a)))
+  (define (eff-die-with info)
+    "Defect with structured `DefectInfo` (`UserDefect` or `LibraryDefectCode`)."
+    (let ((msg (.defect-message info)))
+      (%Effect (lisp (-> RawVal) (msg info) (rt:ast-die msg info)))))
+
+  (declare eff-die-library (String * String -> (Effect :r :e :a)))
+  (define (eff-die-library code msg)
+    "Defect with a structured `LibraryDefectCode` preserving both `code` and `msg` losslessly."
+    (eff-die-with (DefectInfo (LibraryDefectCode code) msg)))
+
   (declare eff-interrupt (Void -> (Effect :r :e :a)))
   (define (eff-interrupt)
     (%Effect (lisp (-> RawVal) () (rt:ast-interrupt))))
@@ -45,6 +56,11 @@
   (declare %eff-fin-failed (String -> (Effect :r :e :a)))
   (define (%eff-fin-failed msg)
     (%Effect (lisp (-> RawVal) (msg) (rt:ast-fin-failed msg))))
+
+  (declare %eff-fin-failed-with (FinalizationInfo -> (Effect :r :e :a)))
+  (define (%eff-fin-failed-with info)
+    (let ((msg (finalization-format info)))
+      (%Effect (lisp (-> RawVal) (msg info) (rt:ast-fin-failed msg info)))))
 
   (declare eff-sync ((Void -> :a) -> (Effect :r :e :a)))
   (define (eff-sync thunk)
@@ -169,13 +185,19 @@
 
   (declare eff-from-exit ((Exit :e :a) -> (Effect :r :e :a)))
   (define (eff-from-exit ex)
-    "Re-enter the trampoline from a materialized 5-channel `Exit`."
+    "Re-enter the trampoline from a materialized 5-channel `Exit`, preserving lossless defect/finalization metadata."
     (match ex
       ((Succeeded a)            (eff-succeed a))
       ((Failed e)               (eff-fail e))
-      ((Defected msg)           (eff-die msg))
+      ((Defected msg)
+       (match (exit-defect-info ex)
+         ((Some info) (eff-die-with info))
+         ((None)      (eff-die msg))))
       ((Interrupted)            (eff-interrupt))
-      ((FinalizationFailed msg) (%eff-fin-failed msg))))
+      ((FinalizationFailed msg)
+       (match (exit-finalization-info ex)
+         ((Some info) (%eff-fin-failed-with info))
+         ((None)      (%eff-fin-failed msg))))))
 
   (declare eff-from-result ((Result :e :a) -> (Effect :r :e :a)))
   (define (eff-from-result r)
@@ -195,16 +217,22 @@
 
   (declare eff-catch-all ((Effect :r :e :a) * (:e -> (Effect :r :e2 :a)) -> (Effect :r :e2 :a)))
   (define (eff-catch-all eff handler)
-    "Recover from typed `Failed` errors; propagate defects, interruptions, and finalization failures."
+    "Recover from typed `Failed` errors; propagate defects, interruptions, and finalization failures losslessly."
     (eff-fold-cause
      eff
      (fn (ex)
        (match ex
          ((Succeeded a)            (eff-succeed a))
          ((Failed e)               (handler e))
-         ((Defected msg)           (eff-die msg))
+         ((Defected msg)
+          (match (exit-defect-info ex)
+            ((Some info) (eff-die-with info))
+            ((None)      (eff-die msg))))
          ((Interrupted)            (eff-interrupt))
-         ((FinalizationFailed msg) (%eff-fin-failed msg))))))
+         ((FinalizationFailed msg)
+          (match (exit-finalization-info ex)
+            ((Some info) (%eff-fin-failed-with info))
+            ((None)      (%eff-fin-failed msg))))))))
 
   (declare eff-catch-some ((Effect :r :e :a) * (:e -> (Optional (Effect :r :e :a))) -> (Effect :r :e :a)))
   (define (eff-catch-some eff handler)

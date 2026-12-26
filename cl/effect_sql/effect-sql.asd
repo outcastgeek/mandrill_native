@@ -11,6 +11,7 @@
   :version "0.1.0"
   :depends-on ("coalton"
                "mandrill-ffi"
+               "mandrill-formal-kernels"
                "effect")
   :serial t
   :around-compile (lambda (next)

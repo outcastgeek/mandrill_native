@@ -32,7 +32,28 @@
    ;; `PreparedTokioClock` instants, measurement, debounce, interval, & cron (`clock.lisp`)
    ;; (Timestamps, sleep, timeout, retry, & repeat live canonically in `#:effect`)
    #:tokio-now
+   #:tokio-sleep-ns
    #:tokio-measure
+   #:PreparedDeadline
+   #:prepared-deadline-id
+   #:prepared-deadline-after-ns
+   #:prepared-deadline-after
+   #:prepared-deadline-elapsed?
+   #:prepared-deadline-release
+   #:prepared-deadline-sleep
+   #:with-prepared-deadline
+   #:test-wall-clock-set-ms
+   #:test-wall-clock-advance-ms
+   #:test-wall-clock-clear
+   #:PreparedTestClock
+   #:prepared-test-clock-id
+   #:test-clock-create
+   #:test-clock-now-ns
+   #:test-clock-pending
+   #:test-clock-advance-ns
+   #:test-clock-sleep-ns
+   #:test-clock-destroy
+   #:with-test-clock
    #:TokioDebouncer
    #:make-debouncer
    #:debouncer-window
@@ -42,7 +63,9 @@
    #:tokio-schedule-interval
    #:tokio-schedule-cron
 
-   ;; `TokioBlocking` bounded file I/O offload (`blocking.lisp`)
+   ;; `TokioTasks` / `TokioBlocking` activity & bounded file I/O offload (`blocking.lisp`)
+   #:tokio-tasks-active
+   #:tokio-blocking-active
    #:BlockingFileRead
    #:blocking-file-read
    #:blocking-file-read-path
@@ -53,4 +76,13 @@
    #:blocking-read-resource-id
    #:blocking-read-file-outcome
    #:blocking-read-file-bytes
-   #:blocking-read-file-utf8))
+   #:blocking-read-file-utf8
+   #:blocking-write-file-atomic
+   #:blocking-write-file-utf8-atomic
+   #:FileMetadata
+   #:file-metadata-size
+   #:file-metadata-is-file?
+   #:file-metadata-is-dir?
+   #:file-metadata-readonly?
+   #:file-metadata-modified-ms
+   #:blocking-file-metadata))

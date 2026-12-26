@@ -490,3 +490,856 @@
   :cap eff:HasRuntime :handle eff:runtime-handle
   :err ServerError :err-fn server-error-from-status :ctx "server-ws-close" :status t
   :lisp (ffi:ws-close rt-raw conn-id close-code reason))
+
+;; Phase R11 / Domain 18 ADTs, ACL2 Kernel Validation, & Coalton APIs --------
+
+(coalton-toplevel
+
+  (derive Eq)
+  (define-type HttpProtocolMode
+    ProtoHttp1
+    ProtoHttp2
+    ProtoHttp1And2)
+
+  (declare http-protocol-mode-code (HttpProtocolMode -> U32))
+  (define (http-protocol-mode-code mode)
+    (match mode
+      ((ProtoHttp1)     (lisp (-> U32) () ffi:+mandrill-http-proto-http1+))
+      ((ProtoHttp2)     (lisp (-> U32) () ffi:+mandrill-http-proto-http2+))
+      ((ProtoHttp1And2) (lisp (-> U32) () ffi:+mandrill-http-proto-http1-and-2+))))
+
+  (declare http-protocol-mode-from-code (U32 -> (Optional HttpProtocolMode)))
+  (define (http-protocol-mode-from-code code)
+    (cond
+      ((== code 0) (Some ProtoHttp1))
+      ((== code 1) (Some ProtoHttp2))
+      ((== code 2) (Some ProtoHttp1And2))
+      (True        None)))
+
+  (derive Eq)
+  (define-type ValidatorDecision
+    ValidatorProceed
+    ValidatorNotModified
+    ValidatorPreconditionFailed)
+
+  (derive Eq)
+  (define-type RepresentationSelection
+    (RepresentationMatched UFix Boolean String String)
+    RepresentationNotAcceptable)
+
+  (derive Eq)
+  (define-type ByteRangeResolution
+    (ByteRangeFull U64 U64)
+    (ByteRangePartial U64 U64 String)
+    (ByteRangeUnsatisfiable String)))
+
+(eff:def-record ServerConfig (:prefix srv-cfg)
+  (:srv-cfg-protocols                     HttpProtocolMode :accessor server-config-protocols)
+  (:srv-cfg-has-http1-limits              :bool            :accessor server-config-has-http1-limits)
+  (:srv-cfg-http1-max-headers             :u64             :accessor server-config-http1-max-headers)
+  (:srv-cfg-http1-read-buffer-bytes       :u64             :accessor server-config-http1-read-buffer-bytes)
+  (:srv-cfg-has-http1-header-timeout      :bool            :accessor server-config-has-http1-header-timeout)
+  (:srv-cfg-http1-header-timeout-ms       :u64             :accessor server-config-http1-header-timeout-ms)
+  (:srv-cfg-has-http2-limits              :bool            :accessor server-config-has-http2-limits)
+  (:srv-cfg-http2-max-header-list-bytes   :u32             :accessor server-config-http2-max-header-list-bytes)
+  (:srv-cfg-http2-max-frame-bytes         :u32             :accessor server-config-http2-max-frame-bytes)
+  (:srv-cfg-http2-stream-window-bytes     :u32             :accessor server-config-http2-stream-window-bytes)
+  (:srv-cfg-http2-connection-window-bytes :u32             :accessor server-config-http2-connection-window-bytes)
+  (:srv-cfg-http2-max-send-buffer-bytes   :u64             :accessor server-config-http2-max-send-buffer-bytes)
+  (:srv-cfg-has-http2-reset-limits        :bool            :accessor server-config-has-http2-reset-limits)
+  (:srv-cfg-http2-pending-accept-resets   :u64             :accessor server-config-http2-pending-accept-resets)
+  (:srv-cfg-http2-local-error-resets      :u64             :accessor server-config-http2-local-error-resets)
+  (:srv-cfg-has-first-head-timeout        :bool            :accessor server-config-has-first-head-timeout)
+  (:srv-cfg-first-head-timeout-ms         :u64             :accessor server-config-first-head-timeout-ms)
+  (:srv-cfg-has-idle-timeout              :bool            :accessor server-config-has-idle-timeout)
+  (:srv-cfg-idle-timeout-ms               :u64             :accessor server-config-idle-timeout-ms)
+  (:srv-cfg-body-frames                   :u64             :accessor server-config-body-frames)
+  (:srv-cfg-body-chunk-bytes              :u64             :accessor server-config-body-chunk-bytes)
+  (:srv-cfg-drain-timeout-ms              :u64             :accessor server-config-drain-timeout-ms)
+  (:srv-cfg-has-response-limits           :bool            :accessor server-config-has-response-limits)
+  (:srv-cfg-resp-head-fields              :u64             :accessor server-config-resp-head-fields)
+  (:srv-cfg-resp-head-bytes               :u64             :accessor server-config-resp-head-bytes)
+  (:srv-cfg-resp-data-frame-bytes         :u64             :accessor server-config-resp-data-frame-bytes)
+  (:srv-cfg-resp-trailer-fields           :u64             :accessor server-config-resp-trailer-fields)
+  (:srv-cfg-resp-trailer-bytes            :u64             :accessor server-config-resp-trailer-bytes)
+  (:srv-cfg-has-overload-reply            :bool            :accessor server-config-has-overload-reply)
+  (:srv-cfg-overload-status               :u16             :accessor server-config-overload-status)
+  (:srv-cfg-overload-body-preset          :u32             :accessor server-config-overload-body-preset)
+  (:srv-cfg-has-host-capacity             :bool            :accessor server-config-has-host-capacity)
+  (:srv-cfg-max-connections               :u64             :accessor server-config-max-connections)
+  (:srv-cfg-requests-per-connection       :u64             :accessor server-config-requests-per-connection)
+  (:srv-cfg-children-per-connection       :u64             :accessor server-config-children-per-connection)
+  (:srv-cfg-terminal-origins              :u64             :accessor server-config-terminal-origins)
+  (:srv-cfg-has-request-queue             :bool            :accessor server-config-has-request-queue)
+  (:srv-cfg-queue-capacity                :u64             :accessor server-config-queue-capacity)
+  (:srv-cfg-queue-waiters                 :u64             :accessor server-config-queue-waiters)
+  (:srv-cfg-queue-wait-ms                 :u64             :accessor server-config-queue-wait-ms)
+  (:srv-cfg-enable-body-channels          :bool            :accessor server-config-enable-body-channels)
+  (:srv-cfg-enable-native-bytes-pool      :bool            :accessor server-config-enable-native-bytes-pool)
+  (:srv-cfg-enable-json-writer-pool       :bool            :accessor server-config-enable-json-writer-pool))
+
+(eff:def-record WsOptions (:prefix ws-opt)
+  (:ws-opt-read-buffer-bytes      :u64            :accessor ws-options-read-buffer-bytes)
+  (:ws-opt-write-buffer-bytes     :u64            :accessor ws-options-write-buffer-bytes)
+  (:ws-opt-max-write-buffer-bytes :u64            :accessor ws-options-max-write-buffer-bytes)
+  (:ws-opt-max-frame-bytes        :u64            :accessor ws-options-max-frame-bytes)
+  (:ws-opt-max-message-bytes      :u64            :accessor ws-options-max-message-bytes)
+  (:ws-opt-receive-buffer-bytes   :u64            :accessor ws-options-receive-buffer-bytes)
+  (:ws-opt-close-timeout-ms       :u64            :accessor ws-options-close-timeout-ms)
+  (:ws-opt-accept-unmasked-frames :bool           :accessor ws-options-accept-unmasked-frames)
+  (:ws-opt-protocols              (:list :string) :accessor ws-options-protocols))
+
+(eff:def-record MultipartPolicy (:prefix mp-pol)
+  (:mp-pol-body-bytes   :u64 :accessor multipart-policy-body-bytes)
+  (:mp-pol-part-bytes   :u64 :accessor multipart-policy-part-bytes)
+  (:mp-pol-header-bytes :u64 :accessor multipart-policy-header-bytes)
+  (:mp-pol-max-headers  :u64 :accessor multipart-policy-max-headers)
+  (:mp-pol-parts        :u64 :accessor multipart-policy-parts)
+  (:mp-pol-field-bytes  :u64 :accessor multipart-policy-field-bytes)
+  (:mp-pol-memory-bytes :u64 :accessor multipart-policy-memory-bytes))
+
+(eff:def-record SsePolicy (:prefix sse-pol)
+  (:sse-pol-frame-bytes  :u64 :accessor sse-policy-frame-bytes)
+  (:sse-pol-cursor-bytes :u64 :accessor sse-policy-cursor-bytes))
+
+(eff:def-record ValidatorOutcome (:prefix val-out)
+  (:val-out-decision ValidatorDecision :accessor validator-outcome-decision)
+  (:val-out-status   :u16              :accessor validator-outcome-status)
+  (:val-out-headers  :string           :accessor validator-outcome-headers))
+
+(eff:def-record ServerMultipartPart (:prefix mp-part)
+  (:mp-part-name         :string :accessor multipart-part-name)
+  (:mp-part-filename     :string :accessor multipart-part-filename)
+  (:mp-part-content-type :string :accessor multipart-part-content-type)
+  (:mp-part-data         :octets :accessor multipart-part-data))
+
+(coalton-toplevel
+
+  (declare default-server-config (Void -> ServerConfig))
+  (define (default-server-config)
+    (ServerConfig
+     ProtoHttp1And2
+     False 0 0
+     False 0
+     False 0 0 0 0 0
+     False 0 0
+     False 0
+     False 0
+     64 (eff:bytes 64 kb) 2000
+     False 0 0 0 0 0
+     False 503 0
+     False 0 0 0 0
+     False 0 0 0
+     False False False))
+
+  (declare default-ws-options (Void -> WsOptions))
+  (define (default-ws-options)
+    (WsOptions (eff:bytes 64 kb) (eff:bytes 64 kb) 262144 (eff:bytes 64 kb) (eff:bytes 64 kb) (eff:bytes 64 kb) 2000 False Nil))
+
+  (declare default-multipart-policy (Void -> MultipartPolicy))
+  (define (default-multipart-policy)
+    (MultipartPolicy 10485760 5242880 (eff:bytes 8 kb) 32 32 (eff:bytes 64 kb) (eff:bytes 1 mb)))
+
+  (declare default-sse-policy (Void -> SsePolicy))
+  (define (default-sse-policy)
+    (SsePolicy (eff:bytes 64 kb) (eff:bytes 256 b)))
+
+  ;; Marshalling & ACL2 Domain 18 fail-closed validation helpers ---------------
+
+  (declare %server-config->ffi (ServerConfig -> eff:RawVal))
+  (define (%server-config->ffi cfg)
+    (let ((proto-code (http-protocol-mode-code (server-config-protocols cfg))))
+      (lisp (-> eff:RawVal) (cfg proto-code)
+        (ffi:make-server-config
+         :protocols proto-code
+         :has-http1-limits (coalton:call-coalton-function #'server-config-has-http1-limits cfg)
+         :http1-max-headers (coalton:call-coalton-function #'server-config-http1-max-headers cfg)
+         :http1-read-buffer-bytes (coalton:call-coalton-function #'server-config-http1-read-buffer-bytes cfg)
+         :has-http1-header-timeout (coalton:call-coalton-function #'server-config-has-http1-header-timeout cfg)
+         :http1-header-timeout-ms (coalton:call-coalton-function #'server-config-http1-header-timeout-ms cfg)
+         :has-http2-limits (coalton:call-coalton-function #'server-config-has-http2-limits cfg)
+         :http2-max-header-list-bytes (coalton:call-coalton-function #'server-config-http2-max-header-list-bytes cfg)
+         :http2-max-frame-bytes (coalton:call-coalton-function #'server-config-http2-max-frame-bytes cfg)
+         :http2-stream-window-bytes (coalton:call-coalton-function #'server-config-http2-stream-window-bytes cfg)
+         :http2-connection-window-bytes (coalton:call-coalton-function #'server-config-http2-connection-window-bytes cfg)
+         :http2-max-send-buffer-bytes (coalton:call-coalton-function #'server-config-http2-max-send-buffer-bytes cfg)
+         :has-http2-reset-limits (coalton:call-coalton-function #'server-config-has-http2-reset-limits cfg)
+         :http2-pending-accept-resets (coalton:call-coalton-function #'server-config-http2-pending-accept-resets cfg)
+         :http2-local-error-resets (coalton:call-coalton-function #'server-config-http2-local-error-resets cfg)
+         :has-first-head-timeout (coalton:call-coalton-function #'server-config-has-first-head-timeout cfg)
+         :first-head-timeout-ms (coalton:call-coalton-function #'server-config-first-head-timeout-ms cfg)
+         :has-idle-timeout (coalton:call-coalton-function #'server-config-has-idle-timeout cfg)
+         :idle-timeout-ms (coalton:call-coalton-function #'server-config-idle-timeout-ms cfg)
+         :body-frames (coalton:call-coalton-function #'server-config-body-frames cfg)
+         :body-chunk-bytes (coalton:call-coalton-function #'server-config-body-chunk-bytes cfg)
+         :drain-timeout-ms (coalton:call-coalton-function #'server-config-drain-timeout-ms cfg)
+         :has-response-limits (coalton:call-coalton-function #'server-config-has-response-limits cfg)
+         :resp-head-fields (coalton:call-coalton-function #'server-config-resp-head-fields cfg)
+         :resp-head-bytes (coalton:call-coalton-function #'server-config-resp-head-bytes cfg)
+         :resp-data-frame-bytes (coalton:call-coalton-function #'server-config-resp-data-frame-bytes cfg)
+         :resp-trailer-fields (coalton:call-coalton-function #'server-config-resp-trailer-fields cfg)
+         :resp-trailer-bytes (coalton:call-coalton-function #'server-config-resp-trailer-bytes cfg)
+         :has-overload-reply (coalton:call-coalton-function #'server-config-has-overload-reply cfg)
+         :overload-status (coalton:call-coalton-function #'server-config-overload-status cfg)
+         :overload-body-preset (coalton:call-coalton-function #'server-config-overload-body-preset cfg)
+         :has-host-capacity (coalton:call-coalton-function #'server-config-has-host-capacity cfg)
+         :max-connections (coalton:call-coalton-function #'server-config-max-connections cfg)
+         :requests-per-connection (coalton:call-coalton-function #'server-config-requests-per-connection cfg)
+         :children-per-connection (coalton:call-coalton-function #'server-config-children-per-connection cfg)
+         :terminal-origins (coalton:call-coalton-function #'server-config-terminal-origins cfg)
+         :has-request-queue (coalton:call-coalton-function #'server-config-has-request-queue cfg)
+         :queue-capacity (coalton:call-coalton-function #'server-config-queue-capacity cfg)
+         :queue-waiters (coalton:call-coalton-function #'server-config-queue-waiters cfg)
+         :queue-wait-ms (coalton:call-coalton-function #'server-config-queue-wait-ms cfg)
+         :enable-body-channels (coalton:call-coalton-function #'server-config-enable-body-channels cfg)
+         :enable-native-bytes-pool (coalton:call-coalton-function #'server-config-enable-native-bytes-pool cfg)
+         :enable-json-writer-pool (coalton:call-coalton-function #'server-config-enable-json-writer-pool cfg)))))
+
+  (declare %decode-server-config (eff:RawVal -> ServerConfig))
+  (define (%decode-server-config raw)
+    (let ((pcode (lisp (-> U32) (raw) (ffi:server-config-protocols raw))))
+      (ServerConfig
+       (match (http-protocol-mode-from-code pcode)
+         ((Some m) m)
+         ((None)   ProtoHttp1And2))
+       (lisp (-> Boolean) (raw) (ffi:server-config-has-http1-limits raw))
+       (lisp (-> U64) (raw) (ffi:server-config-http1-max-headers raw))
+       (lisp (-> U64) (raw) (ffi:server-config-http1-read-buffer-bytes raw))
+       (lisp (-> Boolean) (raw) (ffi:server-config-has-http1-header-timeout raw))
+       (lisp (-> U64) (raw) (ffi:server-config-http1-header-timeout-ms raw))
+       (lisp (-> Boolean) (raw) (ffi:server-config-has-http2-limits raw))
+       (lisp (-> U32) (raw) (ffi:server-config-http2-max-header-list-bytes raw))
+       (lisp (-> U32) (raw) (ffi:server-config-http2-max-frame-bytes raw))
+       (lisp (-> U32) (raw) (ffi:server-config-http2-stream-window-bytes raw))
+       (lisp (-> U32) (raw) (ffi:server-config-http2-connection-window-bytes raw))
+       (lisp (-> U64) (raw) (ffi:server-config-http2-max-send-buffer-bytes raw))
+       (lisp (-> Boolean) (raw) (ffi:server-config-has-http2-reset-limits raw))
+       (lisp (-> U64) (raw) (ffi:server-config-http2-pending-accept-resets raw))
+       (lisp (-> U64) (raw) (ffi:server-config-http2-local-error-resets raw))
+       (lisp (-> Boolean) (raw) (ffi:server-config-has-first-head-timeout raw))
+       (lisp (-> U64) (raw) (ffi:server-config-first-head-timeout-ms raw))
+       (lisp (-> Boolean) (raw) (ffi:server-config-has-idle-timeout raw))
+       (lisp (-> U64) (raw) (ffi:server-config-idle-timeout-ms raw))
+       (lisp (-> U64) (raw) (ffi:server-config-body-frames raw))
+       (lisp (-> U64) (raw) (ffi:server-config-body-chunk-bytes raw))
+       (lisp (-> U64) (raw) (ffi:server-config-drain-timeout-ms raw))
+       (lisp (-> Boolean) (raw) (ffi:server-config-has-response-limits raw))
+       (lisp (-> U64) (raw) (ffi:server-config-resp-head-fields raw))
+       (lisp (-> U64) (raw) (ffi:server-config-resp-head-bytes raw))
+       (lisp (-> U64) (raw) (ffi:server-config-resp-data-frame-bytes raw))
+       (lisp (-> U64) (raw) (ffi:server-config-resp-trailer-fields raw))
+       (lisp (-> U64) (raw) (ffi:server-config-resp-trailer-bytes raw))
+       (lisp (-> Boolean) (raw) (ffi:server-config-has-overload-reply raw))
+       (lisp (-> U16) (raw) (ffi:server-config-overload-status raw))
+       (lisp (-> U32) (raw) (ffi:server-config-overload-body-preset raw))
+       (lisp (-> Boolean) (raw) (ffi:server-config-has-host-capacity raw))
+       (lisp (-> U64) (raw) (ffi:server-config-max-connections raw))
+       (lisp (-> U64) (raw) (ffi:server-config-requests-per-connection raw))
+       (lisp (-> U64) (raw) (ffi:server-config-children-per-connection raw))
+       (lisp (-> U64) (raw) (ffi:server-config-terminal-origins raw))
+       (lisp (-> Boolean) (raw) (ffi:server-config-has-request-queue raw))
+       (lisp (-> U64) (raw) (ffi:server-config-queue-capacity raw))
+       (lisp (-> U64) (raw) (ffi:server-config-queue-waiters raw))
+       (lisp (-> U64) (raw) (ffi:server-config-queue-wait-ms raw))
+       (lisp (-> Boolean) (raw) (ffi:server-config-enable-body-channels raw))
+       (lisp (-> Boolean) (raw) (ffi:server-config-enable-native-bytes-pool raw))
+       (lisp (-> Boolean) (raw) (ffi:server-config-enable-json-writer-pool raw)))))
+
+  (declare %ws-options->ffi (WsOptions -> eff:RawVal))
+  (define (%ws-options->ffi opts)
+    (lisp (-> eff:RawVal) (opts)
+      (ffi:make-ws-options
+       :read-buffer-bytes (coalton:call-coalton-function #'ws-options-read-buffer-bytes opts)
+       :write-buffer-bytes (coalton:call-coalton-function #'ws-options-write-buffer-bytes opts)
+       :max-write-buffer-bytes (coalton:call-coalton-function #'ws-options-max-write-buffer-bytes opts)
+       :max-frame-bytes (coalton:call-coalton-function #'ws-options-max-frame-bytes opts)
+       :max-message-bytes (coalton:call-coalton-function #'ws-options-max-message-bytes opts)
+       :receive-buffer-bytes (coalton:call-coalton-function #'ws-options-receive-buffer-bytes opts)
+       :close-timeout-ms (coalton:call-coalton-function #'ws-options-close-timeout-ms opts)
+       :accept-unmasked-frames (coalton:call-coalton-function #'ws-options-accept-unmasked-frames opts)
+       :protocols (coalton:call-coalton-function #'ws-options-protocols opts))))
+
+  (declare %multipart-policy->ffi (MultipartPolicy -> eff:RawVal))
+  (define (%multipart-policy->ffi pol)
+    (lisp (-> eff:RawVal) (pol)
+      (ffi:make-multipart-policy
+       :body-bytes (coalton:call-coalton-function #'multipart-policy-body-bytes pol)
+       :part-bytes (coalton:call-coalton-function #'multipart-policy-part-bytes pol)
+       :header-bytes (coalton:call-coalton-function #'multipart-policy-header-bytes pol)
+       :max-headers (coalton:call-coalton-function #'multipart-policy-max-headers pol)
+       :parts (coalton:call-coalton-function #'multipart-policy-parts pol)
+       :field-bytes (coalton:call-coalton-function #'multipart-policy-field-bytes pol)
+       :memory-bytes (coalton:call-coalton-function #'multipart-policy-memory-bytes pol))))
+
+  (declare %sse-policy->ffi (SsePolicy -> eff:RawVal))
+  (define (%sse-policy->ffi pol)
+    (lisp (-> eff:RawVal) (pol)
+      (ffi:make-sse-policy
+       :frame-bytes (coalton:call-coalton-function #'sse-policy-frame-bytes pol)
+       :cursor-bytes (coalton:call-coalton-function #'sse-policy-cursor-bytes pol))))
+
+  (declare %validate-server-config-acl2 (ServerConfig -> (Result ServerError Unit)))
+  (define (%validate-server-config-acl2 cfg)
+    (let ((raw (%server-config->ffi cfg)))
+      (match (lisp (-> (Result String Unit)) (raw)
+               (cl:let* ((has-cap (ffi:server-config-has-host-capacity raw))
+                         (conns (cl:if has-cap (ffi:server-config-max-connections raw) 0))
+                         (rpc (cl:if has-cap (ffi:server-config-requests-per-connection raw) 0))
+                         (cpc (cl:if has-cap (ffi:server-config-children-per-connection raw) 0))
+                         (torig (cl:if has-cap (ffi:server-config-terminal-origins raw) 0))
+                         (req-slots (cl:if (cl:and has-cap (cl:plusp conns) (cl:plusp rpc) (cl:plusp torig))
+                                           (cl:max 1 (cl:* conns rpc))
+                                           0))
+                         (snap-slots (cl:* 4 req-slots))
+                         (res (fk:validate-prepared-server-config
+                               (ffi:server-config-protocols raw)
+                               (ffi:server-config-has-http1-limits raw)
+                               (ffi:server-config-http1-max-headers raw)
+                               (ffi:server-config-http1-read-buffer-bytes raw)
+                               (ffi:server-config-has-http1-header-timeout raw)
+                               (ffi:server-config-http1-header-timeout-ms raw)
+                               (ffi:server-config-has-http2-limits raw)
+                               (ffi:server-config-http2-max-header-list-bytes raw)
+                               (ffi:server-config-http2-max-frame-bytes raw)
+                               (ffi:server-config-http2-stream-window-bytes raw)
+                               (ffi:server-config-http2-connection-window-bytes raw)
+                               (ffi:server-config-http2-max-send-buffer-bytes raw)
+                               (ffi:server-config-has-http2-reset-limits raw)
+                               (ffi:server-config-http2-pending-accept-resets raw)
+                               (ffi:server-config-http2-local-error-resets raw)
+                               (cl:if (ffi:server-config-has-first-head-timeout raw)
+                                      (ffi:server-config-first-head-timeout-ms raw)
+                                      cl:nil)
+                               (cl:if (ffi:server-config-has-idle-timeout raw)
+                                      (ffi:server-config-idle-timeout-ms raw)
+                                      cl:nil)
+                               (ffi:server-config-body-frames raw)
+                               (ffi:server-config-body-chunk-bytes raw)
+                               conns rpc cpc torig req-slots snap-slots
+                               (ffi:server-config-has-request-queue raw)
+                               (ffi:server-config-queue-wait-ms raw)
+                               (cl:if (ffi:server-config-has-overload-reply raw)
+                                      (ffi:server-config-overload-status raw)
+                                      503))))
+                 (cl:cond
+                   ((cl:not (cl:eq (cl:car res) :ok))
+                    (rt:make-result-err (cl:format cl:nil "server-configure: ~S" (cl:second res))))
+                   ((cl:and has-cap
+                            (cl:or (cl:zerop conns) (cl:zerop rpc) (cl:zerop cpc) (cl:zerop torig)
+                                   (cl:> rpc (fk:srv-u32-max))))
+                    (rt:make-result-err "server-configure: invalid explicit host capacity"))
+                   ((cl:and (ffi:server-config-has-request-queue raw)
+                            (cl:zerop (ffi:server-config-queue-capacity raw)))
+                    (rt:make-result-err "server-configure: queue_capacity must be >= 1"))
+                   (cl:t
+                    (rt:make-result-ok coalton:Unit)))))
+        ((Ok _)    (Ok Unit))
+        ((Err msg) (Err (ServerInvalidConfig msg))))))
+
+  (declare %validate-ws-options-acl2 (WsOptions -> (Result ServerError Unit)))
+  (define (%validate-ws-options-acl2 opts)
+    (let ((raw (%ws-options->ffi opts)))
+      (match (lisp (-> (Result String Unit)) (raw)
+               (cl:let* ((proto-bytes
+                           (cl:mapcar (cl:lambda (s)
+                                        (cl:coerce (babel:string-to-octets s :encoding :utf-8) 'cl:list))
+                                      (ffi:ws-options-protocols raw)))
+                         (res (fk:validate-websocket-options
+                               (ffi:ws-options-read-buffer-bytes raw)
+                               (ffi:ws-options-write-buffer-bytes raw)
+                               (ffi:ws-options-max-write-buffer-bytes raw)
+                               (ffi:ws-options-max-frame-bytes raw)
+                               (ffi:ws-options-max-message-bytes raw)
+                               (ffi:ws-options-receive-buffer-bytes raw)
+                               proto-bytes)))
+                 (cl:if (cl:eq (cl:car res) :ok)
+                        (rt:make-result-ok coalton:Unit)
+                        (rt:make-result-err (cl:format cl:nil "ws-options: ~S" (cl:second res))))))
+        ((Ok _)    (Ok Unit))
+        ((Err msg) (Err (ServerInvalidConfig msg))))))
+
+  (declare %validate-multipart-policy-acl2 (MultipartPolicy -> (Result ServerError Unit)))
+  (define (%validate-multipart-policy-acl2 pol)
+    (let ((raw (%multipart-policy->ffi pol)))
+      (match (lisp (-> (Result String Unit)) (raw)
+               (cl:let ((res (fk:validate-multipart-policy
+                              (ffi:multipart-policy-body-bytes raw)
+                              (ffi:multipart-policy-part-bytes raw)
+                              (ffi:multipart-policy-header-bytes raw)
+                              (ffi:multipart-policy-max-headers raw)
+                              (ffi:multipart-policy-parts raw)
+                              (ffi:multipart-policy-field-bytes raw)
+                              (ffi:multipart-policy-memory-bytes raw))))
+                 (cl:if (cl:eq (cl:car res) :ok)
+                        (rt:make-result-ok coalton:Unit)
+                        (rt:make-result-err (cl:format cl:nil "multipart-policy: ~S" (cl:second res))))))
+        ((Ok _)    (Ok Unit))
+        ((Err msg) (Err (ServerInvalidConfig msg))))))
+
+  (declare %validate-sse-policy-acl2 (SsePolicy -> (Result ServerError Unit)))
+  (define (%validate-sse-policy-acl2 pol)
+    (let ((raw (%sse-policy->ffi pol)))
+      (match (lisp (-> (Result String Unit)) (raw)
+               (cl:let ((res (fk:validate-sse-policy
+                              (ffi:sse-policy-frame-bytes raw)
+                              (ffi:sse-policy-cursor-bytes raw))))
+                 (cl:if (cl:eq (cl:car res) :ok)
+                        (rt:make-result-ok coalton:Unit)
+                        (rt:make-result-err (cl:format cl:nil "sse-policy: ~S" (cl:second res))))))
+        ((Ok _)    (Ok Unit))
+        ((Err msg) (Err (ServerInvalidConfig msg))))))
+
+  ;; Runtime configuration, route validators, OnExit log, trailers, & file delivery
+
+  (declare server-configure (eff:HasRuntime :r => ServerConfig -> (eff:Effect :r ServerError Unit)))
+  (define (server-configure cfg)
+    (do
+      (_ <- (eff:eff-from-result (%validate-server-config-acl2 cfg)))
+      (rt <- (eff:asks-rt eff:runtime-handle))
+      (let ((raw (%server-config->ffi cfg)))
+        (eff:from-ffi-rt server-error-from-status rt "server-configure"
+          (fn () (lisp (-> (Result I32 Unit)) (rt raw)
+                   (cl:let ((st (ffi:server-configure rt raw)))
+                     (cl:if (cl:zerop st) (rt:make-result-ok coalton:Unit) (rt:make-result-err st)))))))))
+
+  (declare server-current-config (eff:HasRuntime :r => Void -> (eff:Effect :r ServerError ServerConfig)))
+  (define (server-current-config)
+    (do
+      (rt <- (eff:asks-rt eff:runtime-handle))
+      (eff:eff-map %decode-server-config
+                   (eff:from-ffi-rt server-error-from-status rt "server-current-config"
+                     (fn () (lisp (-> (Result I32 eff:RawVal)) (rt)
+                              (rt:ffi-result (ffi:server-current-config rt))))))))
+
+  (declare server-configure-ws-options (eff:HasRuntime :r => WsOptions -> (eff:Effect :r ServerError Unit)))
+  (define (server-configure-ws-options opts)
+    (do
+      (_ <- (eff:eff-from-result (%validate-ws-options-acl2 opts)))
+      (rt <- (eff:asks-rt eff:runtime-handle))
+      (let ((raw (%ws-options->ffi opts)))
+        (eff:from-ffi-rt server-error-from-status rt "server-configure-ws-options"
+          (fn () (lisp (-> (Result I32 Unit)) (rt raw)
+                   (cl:let ((st (ffi:server-configure-ws-options rt raw)))
+                     (cl:if (cl:zerop st) (rt:make-result-ok coalton:Unit) (rt:make-result-err st)))))))))
+
+  (declare server-configure-multipart-policy (eff:HasRuntime :r => MultipartPolicy -> (eff:Effect :r ServerError Unit)))
+  (define (server-configure-multipart-policy pol)
+    (do
+      (_ <- (eff:eff-from-result (%validate-multipart-policy-acl2 pol)))
+      (rt <- (eff:asks-rt eff:runtime-handle))
+      (let ((raw (%multipart-policy->ffi pol)))
+        (eff:from-ffi-rt server-error-from-status rt "server-configure-multipart-policy"
+          (fn () (lisp (-> (Result I32 Unit)) (rt raw)
+                   (cl:let ((st (ffi:server-configure-multipart-policy rt raw)))
+                     (cl:if (cl:zerop st) (rt:make-result-ok coalton:Unit) (rt:make-result-err st)))))))))
+
+  (declare server-configure-sse-policy (eff:HasRuntime :r => SsePolicy -> (eff:Effect :r ServerError Unit)))
+  (define (server-configure-sse-policy pol)
+    (do
+      (_ <- (eff:eff-from-result (%validate-sse-policy-acl2 pol)))
+      (rt <- (eff:asks-rt eff:runtime-handle))
+      (let ((raw (%sse-policy->ffi pol)))
+        (eff:from-ffi-rt server-error-from-status rt "server-configure-sse-policy"
+          (fn () (lisp (-> (Result I32 Unit)) (rt raw)
+                   (cl:let ((st (ffi:server-configure-sse-policy rt raw)))
+                     (cl:if (cl:zerop st) (rt:make-result-ok coalton:Unit) (rt:make-result-err st)))))))))
+
+  (declare server-register-route-validators
+           (eff:HasRuntime :r => U32 * Boolean * (Optional String) * (Optional I64) -> (eff:Effect :r ServerError Unit)))
+  (define (server-register-route-validators route-id exists etag last-modified-secs)
+    (do
+      (rt <- (eff:asks-rt eff:runtime-handle))
+      (let ((etag-str (eff:opt-or "" etag))
+            (lm-raw (match last-modified-secs
+                      ((Some secs) (lisp (-> eff:RawVal) (secs) secs))
+                      ((None)      (lisp (-> eff:RawVal) () cl:nil)))))
+        (eff:from-ffi-rt server-error-from-status rt "server-register-route-validators"
+          (fn () (lisp (-> (Result I32 Unit)) (rt route-id exists etag-str lm-raw)
+                   (cl:let ((st (ffi:server-register-route-validators
+                                 rt route-id exists
+                                 :etag (cl:if (cl:plusp (cl:length etag-str)) etag-str cl:nil)
+                                 :last-modified-unix-secs lm-raw)))
+                     (cl:if (cl:zerop st) (rt:make-result-ok coalton:Unit) (rt:make-result-err st)))))))))
+
+  (declare server-on-exit-count (eff:HasRuntime :r => Void -> (eff:Effect :r ServerError U64)))
+  (define (server-on-exit-count)
+    (do
+      (rt <- (eff:asks-rt eff:runtime-handle))
+      (eff:from-ffi-rt server-error-from-status rt "server-on-exit-count"
+        (fn () (lisp (-> (Result I32 U64)) (rt)
+                 (rt:ffi-result (ffi:server-on-exit-count rt)))))))
+
+  (declare server-drain-on-exit-log (eff:HasRuntime :r => Void -> (eff:Effect :r ServerError String)))
+  (define (server-drain-on-exit-log)
+    (do
+      (rt <- (eff:asks-rt eff:runtime-handle))
+      (eff:from-ffi-rt server-error-from-status rt "server-drain-on-exit-log"
+        (fn () (lisp (-> (Result I32 String)) (rt)
+                 (rt:ffi-result (ffi:server-drain-on-exit-log rt)))))))
+
+  (declare http-respond-with-trailers
+           (eff:HasRuntime :r => U64 * ResponseHead * eff:Octets * (List HeaderPair) -> (eff:Effect :r ServerError Unit)))
+  (define (http-respond-with-trailers request-id head body trailers)
+    (do
+      (rt <- (eff:asks-rt eff:runtime-handle))
+      (let ((status (.resp-status head))
+            (ctype (.resp-content-type head))
+            (hdrs-alist (%headers-to-alist (.resp-headers head)))
+            (flags (.resp-flags head))
+            (tr-alist (%headers-to-alist trailers)))
+        (eff:from-ffi-rt server-error-from-status rt "http-respond-with-trailers"
+          (fn () (lisp (-> (Result I32 Unit)) (rt request-id status body hdrs-alist ctype flags tr-alist)
+                   (cl:let ((st (ffi:http-respond-with-trailers
+                                 rt request-id status body
+                                 :headers hdrs-alist :content-type ctype :flags flags :trailers tr-alist)))
+                     (cl:if (cl:zerop st) (rt:make-result-ok coalton:Unit) (rt:make-result-err st)))))))))
+
+  (declare http-respond-file-path
+           (eff:HasRuntime :r => U64 * String * String * (List HeaderPair) -> (eff:Effect :r ServerError Unit)))
+  (define (http-respond-file-path request-id path content-type headers)
+    (do
+      (eff:require-non-empty path (ServerInvalidArg "http-respond-file-path: path must not be empty"))
+      (rt <- (eff:asks-rt eff:runtime-handle))
+      (let ((hdrs-alist (%headers-to-alist headers)))
+        (eff:from-ffi-rt server-error-from-status rt "http-respond-file-path"
+          (fn () (lisp (-> (Result I32 Unit)) (rt request-id path content-type hdrs-alist)
+                   (cl:let ((st (ffi:http-respond-file-path
+                                 rt request-id path content-type :headers hdrs-alist)))
+                     (cl:if (cl:zerop st) (rt:make-result-ok coalton:Unit) (rt:make-result-err st)))))))))
+
+  (declare http-stream-finish-with-trailers
+           (eff:HasRuntime :r => U64 * (List HeaderPair) -> (eff:Effect :r ServerError Unit)))
+  (define (http-stream-finish-with-trailers request-id trailers)
+    (do
+      (rt <- (eff:asks-rt eff:runtime-handle))
+      (let ((tr-alist (%headers-to-alist trailers)))
+        (eff:from-ffi-rt server-error-from-status rt "http-stream-finish-with-trailers"
+          (fn () (lisp (-> (Result I32 Unit)) (rt request-id tr-alist)
+                   (cl:let ((st (ffi:http-stream-finish-with-trailers rt request-id :trailers tr-alist)))
+                     (cl:if (cl:zerop st) (rt:make-result-ok coalton:Unit) (rt:make-result-err st)))))))))
+
+  ;; Status, Validator, Representation, SSE, Problem, Cookie, Byte-Range, & Multipart
+
+  (declare %validate-status-with-acl2 (U32 * String * U16 -> (Result ServerError U16)))
+  (define (%validate-status-with-acl2 kind ctx code)
+    (match (lisp (-> (Result ServerError U16)) (kind ctx code)
+             (cl:let ((acl2-res (cl:ecase kind
+                                  (0 (fk:validate-body-status code))
+                                  (1 (fk:validate-problem-status code))
+                                  (2 (fk:validate-redirect-status code)))))
+               (cl:if (cl:not (cl:eq (cl:car acl2-res) :ok))
+                      (rt:make-result-err
+                       (coalton:call-coalton-function #'ServerInvalidArg
+                        (cl:format cl:nil "~A: ~S (~D)" ctx (cl:second acl2-res) code)))
+                      (cl:let ((st (ffi:server-validate-status kind code)))
+                        (cl:if (cl:zerop st)
+                               (rt:make-result-ok code)
+                               (rt:make-result-err
+                                (coalton:call-coalton-function #'server-error-from-status st ctx)))))))
+      ((Ok c)  (Ok c))
+      ((Err e) (Err e))))
+
+  (declare server-validate-body-status (U16 -> (Result ServerError U16)))
+  (define (server-validate-body-status code)
+    (%validate-status-with-acl2 0 "server-validate-body-status" code))
+
+  (declare server-validate-problem-status (U16 -> (Result ServerError U16)))
+  (define (server-validate-problem-status code)
+    (%validate-status-with-acl2 1 "server-validate-problem-status" code))
+
+  (declare server-validate-redirect-status (U16 -> (Result ServerError U16)))
+  (define (server-validate-redirect-status code)
+    (%validate-status-with-acl2 2 "server-validate-redirect-status" code))
+
+  (declare server-evaluate-validators
+           (ServerMethod * Boolean * (Optional String) * (Optional I64) * (List HeaderPair)
+            -> (Result ServerError ValidatorOutcome)))
+  (define (server-evaluate-validators method exists etag last-modified-secs req-headers)
+    "Evaluate RFC 9110 §13.2.2 preconditions via Rust, cross-checked against ACL2 `evaluate-resource-validators`."
+    (let ((method-str (server-method->string method))
+          (etag-raw (match etag
+                      ((Some s) (lisp (-> eff:RawVal) (s) s))
+                      ((None)   (lisp (-> eff:RawVal) () cl:nil))))
+          (lm-raw (match last-modified-secs
+                    ((Some secs) (lisp (-> eff:RawVal) (secs) secs))
+                    ((None)      (lisp (-> eff:RawVal) () cl:nil))))
+          (hdrs-alist (%headers-to-alist req-headers))
+          (mk-out ValidatorOutcome)
+          (dec-proceed ValidatorProceed)
+          (dec-not-mod ValidatorNotModified)
+          (dec-pre-fail ValidatorPreconditionFailed))
+      (lisp (-> (Result ServerError ValidatorOutcome))
+            (method-str exists etag-raw lm-raw hdrs-alist mk-out dec-proceed dec-not-mod dec-pre-fail)
+        (cl:multiple-value-bind (st dec http-st hdrs-text)
+            (ffi:server-evaluate-validators
+             method-str exists hdrs-alist :etag etag-raw :last-modified-secs lm-raw)
+          (cl:if (cl:not (cl:zerop st))
+                 (rt:make-result-err
+                  (coalton:call-coalton-function #'server-error-from-status st "server-evaluate-validators"))
+                 (cl:let* ((has-im (cl:not (cl:null (cl:assoc "if-match" hdrs-alist :test #'cl:string-equal))))
+                           (has-ius (cl:not (cl:null (cl:assoc "if-unmodified-since" hdrs-alist :test #'cl:string-equal))))
+                           (inm-cell (cl:assoc "if-none-match" hdrs-alist :test #'cl:string-equal))
+                           (has-inm (cl:not (cl:null inm-cell)))
+                           (inm-wild (cl:and has-inm
+                                             (cl:string= (cl:string-trim '(#\Space #\Tab) (cl:cdr inm-cell)) "*")))
+                           (has-ims (cl:not (cl:null (cl:assoc "if-modified-since" hdrs-alist :test #'cl:string-equal))))
+                           (safe-p (cl:or (cl:string-equal method-str "GET")
+                                          (cl:string-equal method-str "HEAD")))
+                           (mismatch-p
+                             (cl:cond
+                               ((cl:not (cl:or has-im has-ius has-inm has-ims))
+                                (cl:not (cl:eq (fk:evaluate-resource-validators
+                                                safe-p exists cl:nil cl:nil cl:nil cl:nil cl:nil
+                                                cl:nil cl:nil cl:nil cl:nil cl:nil)
+                                               (cl:if (cl:= dec 0) :proceed :other))))
+                               ((cl:and has-im (cl:not exists))
+                                (cl:not (cl:eq (fk:evaluate-resource-validators
+                                                safe-p cl:nil cl:t cl:nil cl:nil has-ius cl:nil
+                                                has-inm inm-wild cl:nil has-ims cl:nil)
+                                               (cl:if (cl:= dec 2) :precondition-failed :other))))
+                               ((cl:and (cl:not has-im) (cl:not has-ius) inm-wild exists)
+                                (cl:not (cl:eq (fk:evaluate-resource-validators
+                                                safe-p cl:t cl:nil cl:nil cl:nil cl:nil cl:nil
+                                                cl:t cl:t cl:nil has-ims cl:nil)
+                                               (cl:case dec
+                                                 (0 :proceed)
+                                                 (1 :not-modified)
+                                                 (2 :precondition-failed)
+                                                 (cl:otherwise :other)))))
+                               (cl:t cl:nil))))
+                   (cl:cond
+                     (mismatch-p
+                      (rt:make-result-err
+                       (coalton:call-coalton-function #'ServerProtocolError
+                        "server-evaluate-validators: decision diverged from ACL2 kernel")))
+                     (cl:t
+                      (cl:let ((d (cl:case dec
+                                    (0 dec-proceed)
+                                    (1 dec-not-mod)
+                                    (2 dec-pre-fail)
+                                    (cl:otherwise cl:nil))))
+                        (cl:if (cl:null d)
+                               (rt:make-result-err
+                                (coalton:call-coalton-function #'ServerProtocolError
+                                 "server-evaluate-validators: unexpected decision code"))
+                               (rt:make-result-ok
+                                (coalton:call-coalton-function mk-out d http-st hdrs-text))))))))))))
+
+  (declare server-negotiate-representation
+           (ServerMethod * (List (Tuple String (Optional String))) * (List HeaderPair)
+            -> (Result ServerError RepresentationSelection)))
+  (define (server-negotiate-representation method offers req-headers)
+    "Negotiate `Representations` (`Vary`, `HEAD` skip, `406`), validated by ACL2 `select-representation-decision`."
+    (let ((method-str (server-method->string method))
+          (is-head-p (== method MethodHead))
+          (hdrs-alist (%headers-to-alist req-headers))
+          (offers-ffi (eff:pairs->cl-alist
+                       (map (fn (tup) (Tuple (fst tup) (eff:opt-or "" (snd tup)))) offers)))
+          (mk-matched RepresentationMatched)
+          (mk-not-acc RepresentationNotAcceptable))
+      (lisp (-> (Result ServerError RepresentationSelection))
+            (method-str is-head-p offers-ffi hdrs-alist mk-matched mk-not-acc)
+        (cl:let* ((offers-acl2 (cl:mapcar (cl:lambda (p)
+                                            (cl:cons (cl:car p)
+                                                     (cl:if (cl:plusp (cl:length (cl:cdr p)))
+                                                            (cl:cdr p)
+                                                            cl:nil)))
+                                          offers-ffi))
+                  (ov (fk:validate-representation-offers offers-acl2)))
+          (cl:if (cl:not (cl:eq (cl:car ov) :ok))
+                 (rt:make-result-err
+                  (coalton:call-coalton-function #'ServerInvalidArg
+                   (cl:format cl:nil "server-negotiate-representation: ~S" (cl:second ov))))
+                 (cl:multiple-value-bind (st matched-p idx suppress-p ct lang)
+                     (ffi:server-negotiate-representation method-str offers-ffi hdrs-alist)
+                   (cl:if (cl:not (cl:zerop st))
+                          (rt:make-result-err
+                           (coalton:call-coalton-function #'server-error-from-status st "server-negotiate-representation"))
+                          (cl:let* ((dec (fk:select-representation-decision
+                                          cl:t (cl:if matched-p idx cl:nil) is-head-p))
+                                    (tag (fk:rep-decision-tag dec))
+                                    (expect-suppress (cl:and matched-p
+                                                             (cl:not (fk:rep-decision-invoke-renderer-p dec)))))
+                            (cl:cond
+                              ((cl:and (cl:not matched-p) (cl:eq tag :not-acceptable))
+                               (rt:make-result-ok mk-not-acc))
+                              ((cl:and matched-p (cl:eq tag :ok)
+                                       (cl:eql idx (fk:rep-decision-index dec))
+                                       (cl:eq (cl:not (cl:null suppress-p))
+                                              (cl:not (cl:null expect-suppress))))
+                               (rt:make-result-ok
+                                (coalton:call-coalton-function mk-matched idx suppress-p ct lang)))
+                              (cl:t
+                               (rt:make-result-err
+                                (coalton:call-coalton-function #'ServerProtocolError
+                                 "server-negotiate-representation: decision diverged from ACL2 kernel"))))))))))))
+
+  (declare server-encode-sse-record
+           (SsePolicy * (Optional String) * (Optional String) * (Optional U64) * String
+            -> (Result ServerError eff:Octets)))
+  (define (server-encode-sse-record policy event id retry-ms data)
+    "Encode a bounded SSE record via Rust after ACL2 `validate-sse-policy` / event / id checks."
+    (do
+      (_ <- (%validate-sse-policy-acl2 policy))
+      (let ((raw-pol (%sse-policy->ffi policy))
+            (ev-raw (match event
+                      ((Some s) (lisp (-> eff:RawVal) (s) s))
+                      ((None)   (lisp (-> eff:RawVal) () cl:nil))))
+            (id-raw (match id
+                      ((Some s) (lisp (-> eff:RawVal) (s) s))
+                      ((None)   (lisp (-> eff:RawVal) () cl:nil))))
+            (retry-raw (match retry-ms
+                         ((Some ms) (lisp (-> eff:RawVal) (ms) ms))
+                         ((None)    (lisp (-> eff:RawVal) () cl:nil)))))
+        (lisp (-> (Result ServerError eff:Octets)) (raw-pol ev-raw id-raw retry-raw data)
+          (cl:cond
+            ((cl:and ev-raw
+                     (cl:not (fk:sse-event-name-valid-p
+                              (cl:coerce (babel:string-to-octets ev-raw :encoding :utf-8) 'cl:list))))
+             (rt:make-result-err
+              (coalton:call-coalton-function #'ServerInvalidArg "server-encode-sse-record: invalid event name")))
+            ((cl:and id-raw
+                     (cl:not (fk:sse-id-valid-p
+                              (cl:coerce (babel:string-to-octets id-raw :encoding :utf-8) 'cl:list)
+                              (ffi:sse-policy-cursor-bytes raw-pol))))
+             (rt:make-result-err
+              (coalton:call-coalton-function #'ServerInvalidArg "server-encode-sse-record: invalid SSE id")))
+            (cl:t
+             (cl:multiple-value-bind (st octets)
+                 (ffi:server-encode-sse-record raw-pol data :event ev-raw :id id-raw :retry-ms retry-raw)
+               (cl:if (cl:zerop st)
+                      (rt:make-result-ok octets)
+                      (rt:make-result-err
+                       (coalton:call-coalton-function #'server-error-from-status st "server-encode-sse-record"))))))))))
+
+  (declare server-extract-sse-cursor (SsePolicy * (List HeaderPair) -> (Result ServerError (Optional String))))
+  (define (server-extract-sse-cursor policy req-headers)
+    (do
+      (_ <- (%validate-sse-policy-acl2 policy))
+      (let ((raw-pol (%sse-policy->ffi policy))
+            (hdrs-alist (%headers-to-alist req-headers)))
+        (match (lisp (-> (Result I32 eff:RawVal)) (raw-pol hdrs-alist)
+                 (cl:multiple-value-bind (st found-p cursor)
+                     (ffi:server-extract-sse-cursor raw-pol hdrs-alist)
+                   (cl:if (cl:zerop st)
+                          (rt:make-result-ok (cl:if found-p cursor cl:nil))
+                          (rt:make-result-err st))))
+          ((Err st) (Err (server-error-from-status st "server-extract-sse-cursor")))
+          ((Ok raw)
+           (Ok (lisp (-> (Optional String)) (raw)
+                 (cl:if raw
+                        (coalton:call-coalton-function #'Some raw)
+                        (coalton:coalton None)))))))))
+
+  (declare server-format-http-problem
+           (U16 * String * String * (Optional String) * (Optional String) -> (Result ServerError String)))
+  (define (server-format-http-problem status type-uri title detail instance)
+    (do
+      (_ <- (server-validate-problem-status status))
+      (let ((detail-raw (match detail
+                          ((Some s) (lisp (-> eff:RawVal) (s) s))
+                          ((None)   (lisp (-> eff:RawVal) () cl:nil))))
+            (inst-raw (match instance
+                        ((Some s) (lisp (-> eff:RawVal) (s) s))
+                        ((None)   (lisp (-> eff:RawVal) () cl:nil)))))
+        (%map-ffi-string-result
+         "server-format-http-problem"
+         (lisp (-> (Result I32 String)) (status type-uri title detail-raw inst-raw)
+           (rt:ffi-result
+            (ffi:server-format-http-problem
+             status type-uri title :detail detail-raw :instance inst-raw :as-string cl:t)))))))
+
+  (declare server-format-validation-problem
+           (U16 * String * (List (Tuple String String)) -> (Result ServerError String)))
+  (define (server-format-validation-problem status title errors)
+    (do
+      (_ <- (server-validate-problem-status status))
+      (let ((errs-alist (eff:pairs->cl-alist errors)))
+        (%map-ffi-string-result
+         "server-format-validation-problem"
+         (lisp (-> (Result I32 String)) (status title errs-alist)
+           (rt:ffi-result
+            (ffi:server-format-validation-problem status title errs-alist :as-string cl:t)))))))
+
+  (declare server-validate-set-cookie (String -> (Result ServerError String)))
+  (define (server-validate-set-cookie raw)
+    (%map-ffi-string-result
+     "server-validate-set-cookie"
+     (lisp (-> (Result I32 String)) (raw)
+       (rt:ffi-result (ffi:server-validate-set-cookie raw)))))
+
+  (declare server-format-deletion-cookie
+           (String * String * (Optional String) * Boolean * Boolean * (Optional String) -> (Result ServerError String)))
+  (define (server-format-deletion-cookie name path domain secure http-only same-site)
+    (let ((dom-raw (match domain
+                     ((Some s) (lisp (-> eff:RawVal) (s) s))
+                     ((None)   (lisp (-> eff:RawVal) () cl:nil))))
+          (ss-raw (match same-site
+                    ((Some s) (lisp (-> eff:RawVal) (s) s))
+                    ((None)   (lisp (-> eff:RawVal) () cl:nil)))))
+      (%map-ffi-string-result
+       "server-format-deletion-cookie"
+       (lisp (-> (Result I32 String)) (name path dom-raw secure http-only ss-raw)
+         (rt:ffi-result
+          (ffi:server-format-deletion-cookie
+           name path :domain dom-raw :secure secure :http-only http-only :same-site ss-raw))))))
+
+  (declare server-resolve-byte-range
+           (U64 * (Optional String) * (Optional String) * (Optional String) * (Optional I64)
+            -> (Result ServerError ByteRangeResolution)))
+  (define (server-resolve-byte-range total-len range if-range etag last-modified-secs)
+    (let ((r-raw (match range
+                   ((Some s) (lisp (-> eff:RawVal) (s) s))
+                   ((None)   (lisp (-> eff:RawVal) () cl:nil))))
+          (ir-raw (match if-range
+                    ((Some s) (lisp (-> eff:RawVal) (s) s))
+                    ((None)   (lisp (-> eff:RawVal) () cl:nil))))
+          (e-raw (match etag
+                   ((Some s) (lisp (-> eff:RawVal) (s) s))
+                   ((None)   (lisp (-> eff:RawVal) () cl:nil))))
+          (lm-raw (match last-modified-secs
+                    ((Some secs) (lisp (-> eff:RawVal) (secs) secs))
+                    ((None)      (lisp (-> eff:RawVal) () cl:nil))))
+          (mk-full ByteRangeFull)
+          (mk-part ByteRangePartial)
+          (mk-unsat ByteRangeUnsatisfiable))
+      (lisp (-> (Result ServerError ByteRangeResolution))
+            (total-len r-raw ir-raw e-raw lm-raw mk-full mk-part mk-unsat)
+        (cl:multiple-value-bind (st kind start end cr)
+            (ffi:server-resolve-byte-range
+             total-len :range r-raw :if-range ir-raw :etag e-raw :last-modified-secs lm-raw)
+          (cl:if (cl:not (cl:zerop st))
+                 (rt:make-result-err
+                  (coalton:call-coalton-function #'server-error-from-status st "server-resolve-byte-range"))
+                 (cl:case kind
+                   (0 (rt:make-result-ok (coalton:call-coalton-function mk-full start end)))
+                   (1 (rt:make-result-ok (coalton:call-coalton-function mk-part start end cr)))
+                   (2 (rt:make-result-ok (coalton:call-coalton-function mk-unsat cr)))
+                   (cl:otherwise
+                    (rt:make-result-err
+                     (coalton:call-coalton-function #'ServerProtocolError
+                      "server-resolve-byte-range: unexpected range kind")))))))))
+
+  (declare server-parse-multipart
+           (eff:HasRuntime :r => MultipartPolicy * String * eff:Octets -> (eff:Effect :r ServerError (List ServerMultipartPart))))
+  (define (server-parse-multipart policy content-type body)
+    (do
+      (_ <- (eff:eff-from-result (%validate-multipart-policy-acl2 policy)))
+      (rt <- (eff:asks-rt eff:runtime-handle))
+      (let ((raw-pol (%multipart-policy->ffi policy))
+            (mk-part ServerMultipartPart))
+        (eff:from-ffi-rt server-error-from-status rt "server-parse-multipart"
+          (fn () (lisp (-> (Result I32 (List ServerMultipartPart))) (rt raw-pol content-type body mk-part)
+                   (cl:multiple-value-bind (st parts)
+                       (ffi:server-parse-multipart rt raw-pol content-type body)
+                     (cl:if (cl:zerop st)
+                            (rt:make-result-ok
+                             (cl:mapcar (cl:lambda (p)
+                                          (coalton:call-coalton-function
+                                           mk-part
+                                           (ffi:multipart-part-info-name p)
+                                           (ffi:multipart-part-info-filename p)
+                                           (ffi:multipart-part-info-content-type p)
+                                           (ffi:multipart-part-info-data p)))
+                                        parts))
+                            (rt:make-result-err st))))))))))

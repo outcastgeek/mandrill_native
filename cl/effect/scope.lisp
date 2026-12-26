@@ -41,29 +41,25 @@
     "Register an uninterruptible cleanup effect on `sc` (runs in LIFO order on close)."
     (scope-add-finalizer-exit sc (fn (_) (eff-map-error (fn (e) (lisp (-> RawVal) (e) e)) fin))))
 
-  (define (%finalizer-exit-error fin-ex)
-    (match fin-ex
-      ((Succeeded _)            None)
-      ((Failed e)               (Some (lisp (-> String) (e) (cl:format cl:nil "scope finalizer failed: ~A" e))))
-      ((Defected msg)           (Some msg))
-      ((Interrupted)            (Some "scope finalizer interrupted"))
-      ((FinalizationFailed msg) (Some msg))))
-
-  (define (%run-scope-finalizers fins exit-val first-err)
-    "Run every registered finalizer in strict LIFO order so one failure never skips later cleanups."
+  (define (%run-scope-finalizers fins exit-val acc-failures)
+    "Run every registered finalizer in strict LIFO order, collecting ALL cleanup failures losslessly."
     (match fins
       ((Nil)
-       (match first-err
-         ((None)     (eff-unit))
-         ((Some msg) (eff-fail msg))))
+       (match acc-failures
+         ((Nil) (eff-unit))
+         (_
+          (%eff-fin-failed-with
+           (FinalizationInfo (%primary-outcome-from-exit exit-val) acc-failures)))))
       ((Cons fin rest)
        (eff-fold-cause
         (fin exit-val)
         (fn (fin-ex)
-          (%run-scope-finalizers rest exit-val
-                                 (match first-err
-                                   ((Some _) first-err)
-                                   ((None)   (%finalizer-exit-error fin-ex)))))))))
+          (%run-scope-finalizers
+           rest
+           exit-val
+           (append acc-failures
+                   (%cleanup-failures-from-exit
+                    (lisp (-> (Exit RawVal RawVal)) (fin-ex) fin-ex)))))))))
 
   (declare %close-scope (Scope * (Exit :e :a) -> (Effect :r String Unit)))
   (define (%close-scope sc primary-exit)
@@ -74,7 +70,7 @@
                   (fn ()
                     (lisp (-> (List ((Exit RawVal RawVal) -> (Effect :r RawVal Unit)))) (raw)
                       (rt:scope-take-finalizers raw)))))
-        (%run-scope-finalizers fins erased-exit None))))
+        (%run-scope-finalizers fins erased-exit Nil))))
 
   (declare with-scope ((Scope -> (Effect :r :e :a)) -> (Effect :r :e :a)))
   (define (with-scope use)

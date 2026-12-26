@@ -556,15 +556,15 @@
   (define (%extract-csrf-token-with-source opts req)
     "Extract CSRF token and report exact delivery channel `(header-name, (param-name, token-opt))`
 for the ACL2 Domain 8 `csrf-verify-decision` kernel."
-    (match (%non-empty-opt (req-header req (.header-name opts)))
-      ((Some tok) (Tuple (.header-name opts) (Tuple "" (Some tok))))
-      ((None)
-       (match (%non-empty-opt (request-query-param req (.param-name opts)))
-         ((Some tok) (Tuple "" (Tuple (.param-name opts) (Some tok))))
-         ((None)
-          (match (%non-empty-opt (%extract-form-csrf-token opts req))
-            ((Some tok) (Tuple "" (Tuple (.param-name opts) (Some tok))))
-            ((None)     (Tuple "" (Tuple "" None)))))))))
+    (eff:cond-some
+      ((tok (%non-empty-opt (req-header req (.header-name opts))))
+       (Tuple (.header-name opts) (Tuple "" (Some tok))))
+      ((tok (%non-empty-opt (request-query-param req (.param-name opts))))
+       (Tuple "" (Tuple (.param-name opts) (Some tok))))
+      ((tok (%non-empty-opt (%extract-form-csrf-token opts req)))
+       (Tuple "" (Tuple (.param-name opts) (Some tok))))
+      (:else
+       (Tuple "" (Tuple "" None)))))
 
   (declare %csrf-precheck-via-acl2-kernel (CsrfOptions * String * Boolean * String * String * Boolean -> String))
   (define (%csrf-precheck-via-acl2-kernel opts method-str origin-ok? supplied-hdr supplied-param has-tok?)

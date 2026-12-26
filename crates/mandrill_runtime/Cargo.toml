@@ -22,11 +22,6 @@ effect-sql = { path = "../effect_sql", features = ["turso", "sync", "aws-lc-allo
 effect-tokio = { path = "../effect_tokio" }
 effect-tracing = { path = "../effect_tracing" }
 native-interop = { path = "../native_interop" }
-rayon = { workspace = true }
-time = { workspace = true }
-tokio = { workspace = true, features = ["rt-multi-thread", "time"] }
-tracing = { workspace = true }
-zstd = { workspace = true }
 
 [dev-dependencies]
 sha2 = { workspace = true }

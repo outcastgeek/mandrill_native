@@ -1,0 +1,935 @@
+//! Durable `KeyRepository` / `DataProtectionKeyRing`, `ProtectedUserStore`, rotating
+//! ticket/token providers, passkey/external policies, and full `MandrillNativeComponents`.
+
+use crate::abi::{MandrillIdentityKeyringStatus, MandrillStatus};
+use crate::identity_config::{
+    base64_std_encode, base64_url_decode, base64_url_encode, map_record_error,
+};
+use effect_server_identity::authority::IdentityClock;
+use effect_server_identity::capabilities::{NativeBackend, StorageBound, StorageConfiguration};
+use effect_server_identity::components::{
+    BearerIssuance, PreparedIdentityCrypto, PreparedPasswordWork, ProtectedUserStore,
+    UserStoreSelection,
+};
+use effect_server_identity::definition::IdentityComponents;
+use effect_server_identity::native::identity::external::{
+    ExternalAuthenticationProperties, ExternalAuthenticationResult,
+    ExternalAuthenticationSchemeProvider, ExternalIdentityVerifier, ExternalLoginChallenge,
+    ExternalLoginInfo, VerifiedExternalIdentity,
+};
+use effect_server_identity::native::identity::manager::{
+    ExternalLoginSignInManager, PasskeySignInManager, PasswordSignInManager, RoleClaimManager,
+    RoleLifecycleManager, RoleQueryableManager, SignInService,
+    TwoFactorAuthenticatorSignInManager, TwoFactorRecoveryCodeSignInManager,
+};
+use effect_server_identity::native::identity::models::{
+    AuthTokenValue, ClaimType, ClaimValue, IdentityClaim, IdentityRole, IdentityUser,
+    LoginProvider, ProviderKey, RoleId, UserId, UserLoginInfo, UserName,
+};
+use effect_server_identity::native::identity::options::DataProtectionTokenProviderOptions;
+use effect_server_identity::native::identity::passkeys::{
+    PasskeyAssertionResponse, PasskeyOptionsRequest, PasskeyPolicy, PasskeyPolicyError,
+    PasskeyUserVerificationRequirement, StaticPasskeyPolicy,
+};
+use effect_server_identity::native::identity::password::{OsRandomBytes, RandomBytes};
+use effect_server_identity::native::identity::principal::{
+    ClaimsIdentity, ClaimsPrincipal, DEFAULT_EMAIL_CLAIM_TYPE, DEFAULT_ROLE_CLAIM_TYPE,
+    DEFAULT_USER_ID_CLAIM_TYPE, DEFAULT_USER_NAME_CLAIM_TYPE,
+};
+use effect_server_identity::native::identity::protection::{
+    DataProtectionLookupProtector, DataProtectionLookupProtectorKeyRing,
+    DefaultPersonalDataProtector, ProtectedPersonalDataStore,
+};
+use effect_server_identity::native::identity::store::{
+    PasskeyChallengeStore, QueryableRoleStore, RoleClaimStore, RolePage,
+    UserAuthenticationTokenStore, UserAuthenticatorKeyStore, UserEmailStore, UserLockoutStore,
+    UserLoginStore, UserPasskeyStore, UserPhoneNumberStore, UserTwoFactorRecoveryCodeStore,
+    UserTwoFactorStore,
+};
+use effect_server_identity::native::identity::ticket::{
+    AuthenticationTicket, AuthenticationTicketFormat, DataProtectionTicketFormat,
+    TicketDataFormatOptions, TicketError, default_ticket_purposes,
+};
+use effect_server_identity::native::identity::tokens::data_protection::{
+    Aes256CbcHmacSha256, DataProtectionError, DataProtectionKey, DataProtectionKeyRingSource,
+    DataProtectorTokenProvider, build_aad, parse_header, write_header,
+};
+use effect_server_identity::native::identity::tokens::{
+    TokenProviderError, TokenProviderName, UserTokenProvider,
+};
+use effect_server_identity::native::identity::{
+    IdentityResult, PendingAuthentication, SignInSession,
+};
+use effect_server_identity::native::time::format_description::well_known::Rfc3339;
+use effect_server_identity::native::time::{Duration, OffsetDateTime};
+use effect_server_identity::presets::{
+    CombinedNativeComponents, CombinedNativeManager, NativeIdentityOptions, StandardUserManager,
+    scrub_bytes,
+};
+use effect_server_identity::store::components::{KeyDocument, KeyRepository, KeyRingSnapshot};
+use effect_server_identity::store::records::{RecordCodec, RecordError, RecordPolicy};
+use effect_server_identity::{IdentityError, SqlxIdentityStore};
+use std::fmt::Write as _;
+use std::num::{NonZeroU16, NonZeroU64, NonZeroUsize};
+use std::sync::Arc;
+use std::time::Duration as StdDuration;
+
+const KEYRING_OWNER: &str = "mandrill.keyring.v1";
+const KEYRING_DOC_ID: &str = "11111111-1111-4111-8111-111111111111";
+const KEYRING_PROTECT_PURPOSE: &[&str] = &["mandrill.keyring.protect.v1"];
+const KEYRING_LIFETIME_DAYS: i64 = 3650;
+const KEYRING_MAX_DOC_BYTES: usize = 65_536;
+
+/// Concrete `PersonalDataStorageProtector` composed over an acknowledged `KeyRingSnapshot`.
+pub type MandrillPersonalDataProtector = DefaultPersonalDataProtector<
+    DataProtectionLookupProtectorKeyRing<KeyRingSnapshot>,
+    DataProtectionLookupProtector<KeyRingSnapshot>,
+>;
+
+/// Concrete `ProtectedPersonalDataStore` produced by `ProtectedUserStore::bind`.
+pub type MandrillProtectedStore = ProtectedPersonalDataStore<
+    SqlxIdentityStore,
+    effect_server_identity::components::Retained<MandrillPersonalDataProtector>,
+>;
+
+/// Shared handle to `KeyRepository` satisfying `StorageBound` for `identity_store! { keys: ... }`.
+#[derive(Clone)]
+pub struct SharedKeyRepository(Arc<KeyRepository>);
+
+impl SharedKeyRepository {
+    #[must_use]
+    pub fn new(repo: KeyRepository) -> Self {
+        Self(Arc::new(repo))
+    }
+
+    #[must_use]
+    pub fn repo(&self) -> &KeyRepository {
+        &self.0
+    }
+}
+
+impl StorageBound for SharedKeyRepository {
+    fn belongs_to(&self, configuration: &StorageConfiguration) -> bool {
+        self.0.belongs_to(configuration)
+    }
+}
+
+/// Live `DataProtectionKeyRingSource` reading directly from `KeyRepository::snapshot()`.
+#[derive(Clone)]
+pub struct KeyRingSource {
+    repo: SharedKeyRepository,
+}
+
+impl KeyRingSource {
+    #[must_use]
+    pub const fn new(repo: SharedKeyRepository) -> Self {
+        Self { repo }
+    }
+
+    pub fn snapshot(&self) -> Result<KeyRingSnapshot, DataProtectionError> {
+        self.repo.repo().snapshot()
+    }
+}
+
+/// Build the `ProtectedUserStore`-backed encrypted personal-data store wired to `snapshot`.
+#[must_use]
+pub fn bind_protected_user_store(
+    backend: SqlxIdentityStore,
+    snapshot: KeyRingSnapshot,
+) -> MandrillProtectedStore {
+    let key_ring = DataProtectionLookupProtectorKeyRing::new(snapshot.clone());
+    let lookup = DataProtectionLookupProtector::new(snapshot);
+    let protector = DefaultPersonalDataProtector::new(key_ring, lookup);
+    let selection = ProtectedUserStore::new(protector);
+    selection.bind(backend)
+}
+
+/// Rotating native `AuthenticationTicketFormat` delegating to `DataProtectionTicketFormat`.
+#[derive(Clone)]
+pub struct RotatingTicketFormat {
+    source: KeyRingSource,
+    purposes: Vec<String>,
+    lifespan: StdDuration,
+    utc_now: fn() -> OffsetDateTime,
+}
+
+impl RotatingTicketFormat {
+    #[must_use]
+    pub fn new(
+        source: KeyRingSource,
+        scheme: &str,
+        lifespan: StdDuration,
+        utc_now: fn() -> OffsetDateTime,
+    ) -> Self {
+        Self {
+            source,
+            purposes: default_ticket_purposes(scheme),
+            lifespan,
+            utc_now,
+        }
+    }
+
+    fn format_for(&self, snap: KeyRingSnapshot) -> DataProtectionTicketFormat<KeyRingSnapshot> {
+        DataProtectionTicketFormat::with_options(
+            snap,
+            TicketDataFormatOptions::new()
+                .with_purposes(self.purposes.clone())
+                .with_ticket_lifespan(self.lifespan)
+                .with_utc_now(self.utc_now),
+        )
+    }
+}
+
+impl AuthenticationTicketFormat for RotatingTicketFormat {
+    fn validate_configuration(&self) -> Result<(), TicketError> {
+        let snap = self.source.snapshot().map_err(|_| TicketError::Unavailable)?;
+        self.format_for(snap).validate_configuration()
+    }
+
+    async fn protect(&self, ticket: &AuthenticationTicket) -> Result<String, TicketError> {
+        let snap = self.source.snapshot().map_err(|_| TicketError::Unavailable)?;
+        self.format_for(snap).protect(ticket).await
+    }
+
+    async fn unprotect(
+        &self,
+        protected_text: &str,
+    ) -> Result<Option<AuthenticationTicket>, TicketError> {
+        let snap = self.source.snapshot().map_err(|_| TicketError::Unavailable)?;
+        self.format_for(snap).unprotect(protected_text).await
+    }
+}
+
+/// Rotating `UserTokenProvider<IdentityUser>` + `BearerIssuance` delegating to
+/// `DataProtectorTokenProvider` over the latest acknowledged `KeyRingSnapshot`.
+#[derive(Clone)]
+pub struct RotatingTokenProvider {
+    source: KeyRingSource,
+    options: DataProtectionTokenProviderOptions,
+    utc_now: fn() -> OffsetDateTime,
+    access_lifetime: NonZeroU64,
+}
+
+impl RotatingTokenProvider {
+    pub fn new(
+        source: KeyRingSource,
+        purpose_name: &str,
+        access_lifetime: NonZeroU64,
+        utc_now: fn() -> OffsetDateTime,
+    ) -> Result<Self, IdentityError> {
+        let options = DataProtectionTokenProviderOptions {
+            name: TokenProviderName::parse(purpose_name)
+                .map_err(|_| IdentityError::Configuration("token provider purpose name"))?,
+            ..DataProtectionTokenProviderOptions::default()
+        };
+        Ok(Self {
+            source,
+            options,
+            utc_now,
+            access_lifetime,
+        })
+    }
+
+    fn provider_for(&self, snap: KeyRingSnapshot) -> DataProtectorTokenProvider<KeyRingSnapshot> {
+        DataProtectorTokenProvider::with_utc_now(snap, self.options.clone(), self.utc_now)
+    }
+}
+
+impl BearerIssuance for RotatingTokenProvider {
+    fn access_lifetime_seconds(&self) -> NonZeroU64 {
+        self.access_lifetime
+    }
+}
+
+impl UserTokenProvider<IdentityUser> for RotatingTokenProvider {
+    fn validate_configuration(&self) -> Result<(), TokenProviderError> {
+        let snap = self
+            .source
+            .snapshot()
+            .map_err(|_| TokenProviderError::Unavailable)?;
+        self.provider_for(snap).validate_configuration()
+    }
+
+    async fn generate(
+        &self,
+        purpose: &str,
+        user: &IdentityUser,
+    ) -> Result<String, TokenProviderError> {
+        let snap = self
+            .source
+            .snapshot()
+            .map_err(|_| TokenProviderError::Unavailable)?;
+        self.provider_for(snap).generate(purpose, user).await
+    }
+
+    async fn validate(
+        &self,
+        purpose: &str,
+        token: &str,
+        user: &IdentityUser,
+    ) -> Result<bool, TokenProviderError> {
+        let snap = self
+            .source
+            .snapshot()
+            .map_err(|_| TokenProviderError::Unavailable)?;
+        self.provider_for(snap).validate(purpose, token, user).await
+    }
+
+    async fn can_generate_two_factor_token(
+        &self,
+        user: &IdentityUser,
+    ) -> Result<bool, TokenProviderError> {
+        let snap = self
+            .source
+            .snapshot()
+            .map_err(|_| TokenProviderError::Unavailable)?;
+        self.provider_for(snap)
+            .can_generate_two_factor_token(user)
+            .await
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Passkey Policy, External Identity Verifier, & Personal Data Job Codec
+// ---------------------------------------------------------------------------
+
+/// Trusted static WebAuthn relying-party policy for `passkey_login_options` / `passkey_login`.
+#[derive(Clone, Debug)]
+pub struct MandrillPasskeyPolicy(StaticPasskeyPolicy);
+
+impl MandrillPasskeyPolicy {
+    pub fn localhost_default() -> Result<Self, IdentityError> {
+        let policy = StaticPasskeyPolicy::new(
+            "localhost",
+            "Mandrill",
+            vec![String::from("https://localhost")],
+            PasskeyUserVerificationRequirement::Preferred,
+        )
+        .map_err(|_| IdentityError::Configuration("default passkey policy"))?;
+        Ok(Self(policy))
+    }
+}
+
+impl PasskeyPolicy for MandrillPasskeyPolicy {
+    fn resolve(&self, origin: Option<&str>) -> Result<PasskeyOptionsRequest, PasskeyPolicyError> {
+        self.0.resolve(origin)
+    }
+}
+
+/// Verified external login evidence forwarded from C-ABI into `workflows::verify_external`.
+#[derive(Clone, Debug)]
+pub struct MandrillExternalEvidence {
+    pub provider: String,
+    pub provider_key: String,
+    pub email: String,
+}
+
+/// Application-owned external identity verifier implementing `ExternalIdentityVerifier`.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct MandrillExternalVerifier;
+
+impl ExternalIdentityVerifier<MandrillExternalEvidence> for MandrillExternalVerifier {
+    fn verify(
+        &self,
+        evidence: &MandrillExternalEvidence,
+    ) -> impl core::future::Future<Output = Result<Option<ExternalLoginInfo>, IdentityResult>> {
+        let Ok(provider) = LoginProvider::parse(&evidence.provider) else {
+            return core::future::ready(Ok(None));
+        };
+        let Ok(provider_key) = ProviderKey::parse(&evidence.provider_key) else {
+            return core::future::ready(Ok(None));
+        };
+        let Ok(user_id_claim_type) = ClaimType::parse(DEFAULT_USER_ID_CLAIM_TYPE) else {
+            return core::future::ready(Ok(None));
+        };
+        let Ok(user_id_claim_val) = ClaimValue::parse(&evidence.provider_key) else {
+            return core::future::ready(Ok(None));
+        };
+        let mut identity = ClaimsIdentity::new(
+            evidence.provider.clone(),
+            DEFAULT_USER_NAME_CLAIM_TYPE,
+            DEFAULT_ROLE_CLAIM_TYPE,
+        );
+        identity.add_claim(IdentityClaim::new(user_id_claim_type, user_id_claim_val));
+        if !evidence.email.trim().is_empty()
+            && let (Ok(email_claim_type), Ok(email_claim_val)) = (
+                ClaimType::parse(DEFAULT_EMAIL_CLAIM_TYPE),
+                ClaimValue::parse(evidence.email.trim()),
+            )
+        {
+            identity.add_claim(IdentityClaim::new(email_claim_type, email_claim_val));
+        }
+        let principal = ClaimsPrincipal::new(identity);
+        let display = Some(evidence.provider.clone());
+        let login = UserLoginInfo::new(provider, provider_key, display);
+        core::future::ready(Ok(Some(ExternalLoginInfo::new(
+            principal,
+            login,
+            Vec::new(),
+            ExternalAuthenticationProperties::new(),
+        ))))
+    }
+}
+
+/// Durable GDPR personal data export job document stored via `RequestRepository`.
+pub struct PersonalDataJobDoc {
+    pub export_json: String,
+}
+
+/// Version-1 codec for `PersonalDataJobDoc`.
+pub struct PersonalDataJobCodec;
+
+impl RecordCodec<PersonalDataJobDoc> for PersonalDataJobCodec {
+    fn version(&self) -> NonZeroU16 {
+        NonZeroU16::MIN
+    }
+
+    fn encode(&self, value: &PersonalDataJobDoc) -> Result<Vec<u8>, RecordError> {
+        Ok(value.export_json.as_bytes().to_vec())
+    }
+
+    fn decode(&self, version: NonZeroU16, bytes: &[u8]) -> Result<PersonalDataJobDoc, RecordError> {
+        if version != NonZeroU16::MIN {
+            return Err(RecordError::Corrupt);
+        }
+        let export_json = core::str::from_utf8(bytes)
+            .map_err(|_| RecordError::Corrupt)?
+            .to_owned();
+        Ok(PersonalDataJobDoc { export_json })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Full `MandrillNativeManager` + `MandrillNativeComponents` over `CombinedNativeComponents`
+// ---------------------------------------------------------------------------
+
+/// Thin adapter around `CombinedNativeManager<B>` exposing ALL `identity_rs` sign-in traits
+/// (2FA authenticator, 2FA recovery code, passkey, external login) alongside user & role managers.
+pub struct MandrillNativeManager<B: NativeBackend> {
+    pub inner: CombinedNativeManager<B>,
+}
+
+impl<B: NativeBackend> SignInService for MandrillNativeManager<B> {
+    type UserManager = StandardUserManager<B>;
+
+    fn user_manager(&self) -> &Self::UserManager {
+        self.inner.sign_in.user_manager()
+    }
+
+    fn authentication_scheme(&self) -> &str {
+        self.inner.sign_in.authentication_scheme()
+    }
+}
+
+impl<B> PasswordSignInManager for MandrillNativeManager<B>
+where
+    B: NativeBackend
+        + UserEmailStore
+        + UserLockoutStore
+        + UserTwoFactorStore
+        + UserAuthenticatorKeyStore,
+{
+    async fn check_password_sign_in_session(
+        &self,
+        user: &IdentityUser,
+        password: &str,
+        is_persistent: bool,
+        lockout_on_failure: bool,
+    ) -> Result<SignInSession, IdentityResult> {
+        self.inner
+            .check_password_sign_in_session(user, password, is_persistent, lockout_on_failure)
+            .await
+    }
+
+    async fn password_sign_in_session_by_name(
+        &self,
+        user_name: &str,
+        password: &str,
+        is_persistent: bool,
+        lockout_on_failure: bool,
+    ) -> Result<SignInSession, IdentityResult> {
+        self.inner
+            .password_sign_in_session_by_name(
+                user_name,
+                password,
+                is_persistent,
+                lockout_on_failure,
+            )
+            .await
+    }
+}
+
+impl<B> TwoFactorAuthenticatorSignInManager for MandrillNativeManager<B>
+where
+    B: NativeBackend
+        + UserEmailStore
+        + UserLockoutStore
+        + UserTwoFactorStore
+        + UserAuthenticatorKeyStore
+        + UserPhoneNumberStore,
+{
+    async fn two_factor_authenticator_sign_in_session(
+        &self,
+        pending: &PendingAuthentication,
+        code: &str,
+        is_persistent: bool,
+    ) -> Result<SignInSession, IdentityResult> {
+        self.inner
+            .sign_in
+            .two_factor_authenticator_sign_in_session(pending, code, is_persistent)
+            .await
+    }
+}
+
+impl<B> TwoFactorRecoveryCodeSignInManager for MandrillNativeManager<B>
+where
+    B: NativeBackend
+        + UserEmailStore
+        + UserLockoutStore
+        + UserTwoFactorStore
+        + UserAuthenticatorKeyStore
+        + UserTwoFactorRecoveryCodeStore,
+{
+    async fn two_factor_recovery_code_sign_in_session(
+        &self,
+        pending: &PendingAuthentication,
+        recovery_code: &str,
+        is_persistent: bool,
+    ) -> Result<SignInSession, IdentityResult> {
+        self.inner
+            .sign_in
+            .two_factor_recovery_code_sign_in_session(pending, recovery_code, is_persistent)
+            .await
+    }
+}
+
+impl<B> PasskeySignInManager for MandrillNativeManager<B>
+where
+    B: NativeBackend
+        + UserEmailStore
+        + UserLockoutStore
+        + UserTwoFactorStore
+        + UserAuthenticatorKeyStore
+        + UserPasskeyStore
+        + PasskeyChallengeStore,
+{
+    async fn passkey_sign_in(
+        &self,
+        response: &PasskeyAssertionResponse,
+        policy: &dyn PasskeyPolicy,
+    ) -> Result<SignInSession, IdentityResult> {
+        self.inner.sign_in.passkey_sign_in(response, policy).await
+    }
+}
+
+impl<B> ExternalLoginSignInManager for MandrillNativeManager<B>
+where
+    B: NativeBackend
+        + UserEmailStore
+        + UserLockoutStore
+        + UserTwoFactorStore
+        + UserAuthenticatorKeyStore
+        + UserLoginStore
+        + UserAuthenticationTokenStore,
+{
+    fn configure_external_authentication_properties(
+        &self,
+        provider: LoginProvider,
+        redirect_uri: Option<String>,
+        user_id: Option<&UserId>,
+    ) -> ExternalLoginChallenge {
+        self.inner
+            .sign_in
+            .configure_external_authentication_properties(provider, redirect_uri, user_id)
+    }
+
+    async fn get_external_login_info<P: ExternalAuthenticationSchemeProvider + ?Sized>(
+        &self,
+        authentication: &ExternalAuthenticationResult,
+        schemes: &P,
+        expected_xsrf: Option<&UserId>,
+    ) -> Option<ExternalLoginInfo> {
+        self.inner
+            .sign_in
+            .get_external_login_info(authentication, schemes, expected_xsrf)
+            .await
+    }
+
+    async fn update_external_authentication_tokens(
+        &self,
+        info: &ExternalLoginInfo,
+    ) -> IdentityResult {
+        self.inner
+            .sign_in
+            .update_external_authentication_tokens(info)
+            .await
+    }
+
+    async fn resume_external_pending<TP: UserTokenProvider<IdentityUser>>(
+        &self,
+        provider: &TP,
+        token: &AuthTokenValue,
+        binding: &str,
+    ) -> Result<Option<PendingAuthentication>, IdentityResult> {
+        self.inner
+            .sign_in
+            .resume_external_pending(provider, token, binding)
+            .await
+    }
+
+    async fn external_login_sign_in_session(
+        &self,
+        evidence: &VerifiedExternalIdentity,
+        is_persistent: bool,
+    ) -> Result<SignInSession, IdentityResult> {
+        self.inner
+            .sign_in
+            .external_login_sign_in_session(evidence, is_persistent)
+            .await
+    }
+}
+
+impl<B: NativeBackend> RoleLifecycleManager for MandrillNativeManager<B> {
+    async fn create(&self, role_name: UserName) -> Result<IdentityRole, IdentityResult> {
+        self.inner.roles.create(role_name).await
+    }
+
+    async fn update(&self, role: IdentityRole) -> Result<IdentityRole, IdentityResult> {
+        self.inner.roles.update(role).await
+    }
+
+    async fn delete(&self, role: &IdentityRole) -> IdentityResult {
+        self.inner.roles.delete(role).await
+    }
+
+    async fn role_exists(&self, role_name: UserName) -> Result<bool, IdentityResult> {
+        self.inner.roles.role_exists(role_name).await
+    }
+
+    async fn find_by_id(&self, role_id: &RoleId) -> Result<Option<IdentityRole>, IdentityResult> {
+        self.inner.roles.find_by_id(role_id).await
+    }
+
+    async fn find_by_name(
+        &self,
+        role_name: UserName,
+    ) -> Result<Option<IdentityRole>, IdentityResult> {
+        self.inner.roles.find_by_name(role_name).await
+    }
+}
+
+impl<B: NativeBackend + QueryableRoleStore> RoleQueryableManager for MandrillNativeManager<B> {
+    async fn roles_page(
+        &self,
+        after: Option<RoleId>,
+        limit: NonZeroU16,
+    ) -> Result<RolePage, IdentityResult> {
+        self.inner.roles.roles_page(after, limit).await
+    }
+}
+
+impl<B: NativeBackend + RoleClaimStore> RoleClaimManager for MandrillNativeManager<B> {
+    async fn get_claims(&self, role: &IdentityRole) -> Result<Vec<IdentityClaim>, IdentityResult> {
+        self.inner.roles.get_claims(role).await
+    }
+
+    async fn add_claim(&self, role: &IdentityRole, claim: IdentityClaim) -> IdentityResult {
+        self.inner.roles.add_claim(role, claim).await
+    }
+
+    async fn remove_claim(&self, role: &IdentityRole, claim: &IdentityClaim) -> IdentityResult {
+        self.inner.roles.remove_claim(role, claim).await
+    }
+}
+
+/// Reusable `IdentityComponents` built strictly over `CombinedNativeComponents::with_prepared_crypto`.
+pub struct MandrillNativeComponents {
+    inner: CombinedNativeComponents,
+}
+
+impl MandrillNativeComponents {
+    pub fn build(
+        scheme: String,
+        options: NativeIdentityOptions,
+        pbkdf2_iterations: u32,
+        crypto: Arc<PreparedIdentityCrypto>,
+    ) -> Result<Self, IdentityError> {
+        let combined = CombinedNativeComponents::standard(
+            scheme,
+            options,
+            pbkdf2_iterations,
+            NonZeroUsize::MIN,
+        )?
+        .with_prepared_crypto(crypto)?;
+        Ok(Self { inner: combined })
+    }
+}
+
+impl<B: NativeBackend, P: Send + Sync + 'static> IdentityComponents<B, P>
+    for MandrillNativeComponents
+{
+    type Native = MandrillNativeManager<B>;
+
+    fn construct(
+        &self,
+        backend: B,
+        clock: IdentityClock,
+        policies: Arc<P>,
+    ) -> Result<Self::Native, IdentityError> {
+        let inner = self.inner.construct(backend, clock, policies)?;
+        Ok(MandrillNativeManager { inner })
+    }
+
+    fn reserve_password_work(&self) -> Result<Option<PreparedPasswordWork>, IdentityError> {
+        <CombinedNativeComponents as IdentityComponents<B, P>>::reserve_password_work(&self.inner)
+    }
+
+    fn construct_with_password_work(
+        &self,
+        backend: B,
+        clock: IdentityClock,
+        policies: Arc<P>,
+        work: Option<PreparedPasswordWork>,
+    ) -> Result<Self::Native, IdentityError> {
+        let inner = self
+            .inner
+            .construct_with_password_work(backend, clock, policies, work)?;
+        Ok(MandrillNativeManager { inner })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Durable Keyring Lifecycle (`KeyRepository` + `DataProtectionKeyRing` XML)
+// ---------------------------------------------------------------------------
+
+pub fn open_key_repository(backend: SqlxIdentityStore) -> Result<SharedKeyRepository, MandrillStatus> {
+    let doc_id = UserId::parse(KEYRING_DOC_ID)
+        .map_err(|_| MandrillStatus::InternalDefect)?
+        .as_uuid();
+    let max_bytes = NonZeroUsize::new(KEYRING_MAX_DOC_BYTES).ok_or(MandrillStatus::InternalDefect)?;
+    let policy = RecordPolicy {
+        max_bytes,
+        page_limit: NonZeroU16::MIN,
+    };
+    Ok(SharedKeyRepository::new(KeyRepository::new(
+        backend,
+        String::from(KEYRING_OWNER),
+        doc_id,
+        policy,
+    )))
+}
+
+fn format_rfc3339(dt: OffsetDateTime) -> Result<String, MandrillStatus> {
+    dt.format(&Rfc3339).map_err(|_| MandrillStatus::InternalDefect)
+}
+
+fn append_key_xml(
+    out: &mut String,
+    id: &str,
+    creation: &str,
+    activation: &str,
+    expiration: &str,
+    master_key_b64: &str,
+) {
+    let _ = write!(
+        out,
+        r#"<key id="{id}" version="1"><creationDate>{creation}</creationDate><activationDate>{activation}</activationDate><expirationDate>{expiration}</expirationDate><descriptor deserializerType="AuthenticatedEncryptorDescriptorDeserializer"><descriptor><encryption algorithm="AES_256_CBC"/><validation algorithm="HMACSHA256"/><masterKey><value>{master_key_b64}</value></masterKey></descriptor></descriptor></key>"#
+    );
+}
+
+fn append_revocation_xml(out: &mut String, id: &str, revoked_at: &str) {
+    let _ = write!(
+        out,
+        r#"<revocation version="1"><revocationDate>{revoked_at}</revocationDate><key id="{id}"/></revocation>"#
+    );
+}
+
+fn render_keyring_xml(
+    existing: &[DataProtectionKey],
+    demote_active_at: Option<OffsetDateTime>,
+    revoke_id: Option<&str>,
+    new_key: Option<(&str, &[u8], OffsetDateTime)>,
+    now: OffsetDateTime,
+) -> Result<String, MandrillStatus> {
+    let mut xml = String::from("<repository>");
+    let now_rfc = format_rfc3339(now)?;
+    let demote_exp = demote_active_at
+        .map(|t| format_rfc3339(t - Duration::seconds(1)))
+        .transpose()?;
+    let mut revoked_ids: Vec<String> = Vec::new();
+    for key in existing {
+        let id_str = key.id.to_string();
+        let creation = format_rfc3339(key.creation_date.unwrap_or(now - Duration::seconds(2)))?;
+        let activation = format_rfc3339(key.activation_date.unwrap_or(now - Duration::seconds(2)))?;
+        let expiration = demote_exp.as_deref().map_or_else(
+            || {
+                format_rfc3339(
+                    key.expiration_date
+                        .unwrap_or(now + Duration::days(KEYRING_LIFETIME_DAYS)),
+                )
+            },
+            |exp| Ok(exp.to_owned()),
+        )?;
+        let mk_b64 = base64_std_encode(&key.descriptor.master_key);
+        append_key_xml(&mut xml, &id_str, &creation, &activation, &expiration, &mk_b64);
+        if key.is_revoked || revoke_id.is_some_and(|r| r == id_str) {
+            revoked_ids.push(id_str);
+        }
+    }
+    if let Some((new_id, raw_key, ts)) = new_key {
+        let created = format_rfc3339(ts - Duration::seconds(1))?;
+        let expires = format_rfc3339(ts + Duration::days(KEYRING_LIFETIME_DAYS))?;
+        let mk_b64 = base64_std_encode(raw_key);
+        append_key_xml(&mut xml, new_id, &created, &created, &expires, &mk_b64);
+    }
+    for rid in &revoked_ids {
+        append_revocation_xml(&mut xml, rid, &now_rfc);
+    }
+    xml.push_str("</repository>");
+    Ok(xml)
+}
+
+/// Reload persisted keyring from SQL if present, or bootstrap & persist initial active key.
+pub async fn bootstrap_or_reload_keyring(
+    repo: &KeyRepository,
+    seed_key: &[u8],
+) -> Result<KeyRingSnapshot, MandrillStatus> {
+    let now = OffsetDateTime::now_utc();
+    match repo.reload(now).await {
+        Ok(snap) => Ok(snap),
+        Err(RecordError::Conflict) => {
+            let new_id = UserId::new().to_string();
+            let xml = render_keyring_xml(&[], None, None, Some((&new_id, seed_key, now)), now)?;
+            let doc = KeyDocument::parse(xml).map_err(|_| MandrillStatus::InternalDefect)?;
+            repo.persist(None, doc).await.map_err(|e| map_record_error(&e))
+        }
+        Err(other) => Err(map_record_error(&other)),
+    }
+}
+
+/// Demote active keys to `DecryptOnly`, generate & persist a new CSPRNG `Active` key.
+pub async fn rotate_keyring(repo: &KeyRepository) -> Result<String, MandrillStatus> {
+    let now = OffsetDateTime::now_utc();
+    let snap = repo.reload(now).await.map_err(|e| map_record_error(&e))?;
+    let prev_rev = snap.revision();
+    let ring = snap.key_ring().map_err(|_| MandrillStatus::InternalDefect)?;
+    let new_id = UserId::new().to_string();
+    let mut raw_key = [0_u8; 64];
+    OsRandomBytes
+        .fill_bytes(&mut raw_key)
+        .map_err(|_| MandrillStatus::InternalDefect)?;
+    let xml = render_keyring_xml(
+        ring.keys(),
+        Some(now),
+        None,
+        Some((&new_id, &raw_key, now)),
+        now,
+    );
+    scrub_bytes(&mut raw_key);
+    let doc = KeyDocument::parse(xml?).map_err(|_| MandrillStatus::InternalDefect)?;
+    let _ = repo
+        .persist(Some(prev_rev), doc)
+        .await
+        .map_err(|e| map_record_error(&e))?;
+    Ok(new_id)
+}
+
+/// Transition `key_id` to terminal `Revoked` state in durable SQL `KeyRepository`.
+pub async fn revoke_keyring_key(repo: &KeyRepository, key_id: &str) -> Result<(), MandrillStatus> {
+    let target_uuid = UserId::parse(key_id)
+        .map_err(|_| MandrillStatus::InvalidArg)?
+        .as_uuid();
+    let target_str = target_uuid.to_string();
+    let now = OffsetDateTime::now_utc();
+    let snap = repo.reload(now).await.map_err(|e| map_record_error(&e))?;
+    let prev_rev = snap.revision();
+    let ring = snap.key_ring().map_err(|_| MandrillStatus::InternalDefect)?;
+    if !ring.keys().iter().any(|k| k.id == target_uuid) {
+        return Err(MandrillStatus::NotFound);
+    }
+    let xml = render_keyring_xml(ring.keys(), None, Some(&target_str), None, now)?;
+    let doc = KeyDocument::parse(xml).map_err(|_| MandrillStatus::InternalDefect)?;
+    let _ = repo
+        .persist(Some(prev_rev), doc)
+        .await
+        .map_err(|e| map_record_error(&e))?;
+    Ok(())
+}
+
+/// Inspect durable keyring status (active key ID, counts by state, total rotations).
+pub async fn status_keyring(
+    repo: &KeyRepository,
+) -> Result<MandrillIdentityKeyringStatus, MandrillStatus> {
+    let now = OffsetDateTime::now_utc();
+    let snap = repo.reload(now).await.map_err(|e| map_record_error(&e))?;
+    let ring = snap.key_ring().map_err(|_| MandrillStatus::InternalDefect)?;
+    let mut out = MandrillIdentityKeyringStatus::empty();
+    let mut active_count: u32 = 0;
+    let mut decrypt_only_count: u32 = 0;
+    let mut revoked_count: u32 = 0;
+    for key in ring.keys() {
+        if key.is_revoked {
+            revoked_count = revoked_count.saturating_add(1);
+        } else if key.is_active_at(now) {
+            active_count = active_count.saturating_add(1);
+        } else {
+            decrypt_only_count = decrypt_only_count.saturating_add(1);
+        }
+    }
+    if let Ok(active_key) = ring.default_key(now) {
+        let id_str = active_key.id.to_string();
+        let id_bytes = id_str.as_bytes();
+        let copy_len = id_bytes.len().min(out.active_key_id.len());
+        if let (Some(dst), Some(src)) = (out.active_key_id.get_mut(..copy_len), id_bytes.get(..copy_len))
+        {
+            dst.copy_from_slice(src);
+            out.active_key_id_len = u32::try_from(copy_len).unwrap_or(0);
+        }
+    }
+    out.active_count = active_count;
+    out.decrypt_only_count = decrypt_only_count;
+    out.revoked_count = revoked_count;
+    out.total_rotations = u64::try_from(ring.keys().len().saturating_sub(1)).unwrap_or(0);
+    Ok(out)
+}
+
+/// Encrypt `plaintext` strictly under the newest `Active` key in `DataProtectionKeyRing`.
+pub fn protect_with_keyring(
+    repo: &KeyRepository,
+    plaintext: &[u8],
+) -> Result<String, MandrillStatus> {
+    let now = OffsetDateTime::now_utc();
+    let snap = repo.snapshot().map_err(|_| MandrillStatus::Unauthorized)?;
+    let ring = snap.key_ring().map_err(|_| MandrillStatus::Unauthorized)?;
+    let active = ring.default_key(now).map_err(|_| MandrillStatus::Unauthorized)?;
+    let aad = build_aad(active.id, KEYRING_PROTECT_PURPOSE)
+        .map_err(|_| MandrillStatus::InternalDefect)?;
+    let cipher = Aes256CbcHmacSha256::new(&active.descriptor.master_key)
+        .map_err(|_| MandrillStatus::InternalDefect)?;
+    let protected = cipher
+        .protect(plaintext, &aad)
+        .map_err(|_| MandrillStatus::InternalDefect)?;
+    let mut envelope = write_header(active.id);
+    envelope.extend_from_slice(&protected);
+    Ok(base64_url_encode(&envelope))
+}
+
+/// Decrypt `ciphertext` under any `Active` or `DecryptOnly` key; rejects `Revoked` or unknown keys.
+pub fn unprotect_with_keyring(
+    repo: &KeyRepository,
+    ciphertext: &str,
+) -> Result<Vec<u8>, MandrillStatus> {
+    let snap = repo.snapshot().map_err(|_| MandrillStatus::Unauthorized)?;
+    let ring = snap.key_ring().map_err(|_| MandrillStatus::Unauthorized)?;
+    let blob = base64_url_decode(ciphertext).map_err(|_| MandrillStatus::Unauthorized)?;
+    let (key_id, payload) = parse_header(&blob).map_err(|_| MandrillStatus::Unauthorized)?;
+    let key = ring
+        .readable_key(key_id)
+        .ok_or(MandrillStatus::Unauthorized)?;
+    let aad = build_aad(key.id, KEYRING_PROTECT_PURPOSE).map_err(|_| MandrillStatus::Unauthorized)?;
+    let cipher = Aes256CbcHmacSha256::new(&key.descriptor.master_key)
+        .map_err(|_| MandrillStatus::InternalDefect)?;
+    cipher
+        .unprotect(payload, &aad)
+        .map_err(|_| MandrillStatus::Unauthorized)
+}

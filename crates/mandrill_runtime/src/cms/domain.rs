@@ -3,6 +3,7 @@
 //! `queries`, `validation`, `temporal`, `seo`). Zero `serde_json`, zero hand-built
 //! JSON/HTML/SSE/XML strings.
 
+use super::platform::with_cms_scratch_buffer;
 use super::{
     CmsState, JSON_DEPTH, j_as_arr, j_as_obj, j_bool, j_f64, j_for_each_entry, j_i64, j_str,
     j_str_or, json_obj, write_json_value_to_string,
@@ -12,6 +13,7 @@ use crate::effect_ops::parse_json_value;
 use crate::ffi::BridgeResult;
 use crate::html::HtmlState;
 use crate::runtime::MandrillRuntimeInner;
+use effect::memory::PreparedMemory;
 use effect::{
     DuplicateFields, JsonValue, ParseLimits, ParsePolicy, SchemaErrorMode, SchemaPolicy,
     UnknownFields,
@@ -29,12 +31,11 @@ use effect_cms::authoring::{
 use effect_cms::commands::{InputBytes, SubmitActionVM};
 use effect_cms::content::{
     content_format_from_stored_fields, content_storage_columns_for_format,
-    render_callout_shortcode_html, render_cta_shortcode_html, render_shortcode_link_html,
     resolve_content_asset_url, sanitize_html, slugify, source_content_from_stored_fields,
 };
 use effect_cms::definitions::{
-    RESOURCE_ACTION_TRANSLATE, ResourceAction, ResourceFilterDefinition, ResourceFilterKey,
-    ResourceFilterMode, ResourceViewMode, new_resource_relation_descriptor,
+    DefinitionRegistry, RESOURCE_ACTION_TRANSLATE, ResourceAction, ResourceFilterDefinition,
+    ResourceFilterKey, ResourceFilterMode, ResourceViewMode, new_resource_relation_descriptor,
 };
 use effect_cms::forms::{decide_mode, filter_submit_actions};
 use effect_cms::localization::{
@@ -51,21 +52,23 @@ use effect_cms::queries::{
     search_tokens_with_options,
 };
 use effect_cms::seo::{
-    Hreflang, ItemListEntry, MetaTag, SEOProps, collection_list_json_ld_blocks,
-    collection_page_json_ld, definition_sitemap_index, item_list_json_ld,
-    normalize_sitemap_lastmod, seo_head, seo_indexable,
+    Hreflang, ItemListEntry, MetaTag, SEOProps, SchemaObjectJSONLDInput, SitemapWriteError,
+    StructuredVideo, collection_list_json_ld_blocks, collection_page_json_ld,
+    definition_sitemap_index, item_list_json_ld, normalize_sitemap_lastmod, schema_object_json_ld,
+    schema_object_json_ld_from_map, seo_head, seo_indexable, video_object_json_ld,
+    write_sitemap_index,
 };
 use effect_cms::temporal::{
     BackgroundContext, DATE_TIME_VALIDATION_VALID, TemporalInstant, TemporalZone,
     breakdown_duration, format_date, format_date_iso, format_date_time, format_duration,
     format_localized_date_short_ctx, format_localized_date_time_ctx,
-    normalize_date_time_form_values, normalize_duration_value, parse_duration_minutes,
-    temporal_status_at,
+    normalize_date_time_form_values, normalize_duration_value, parse_display_date_time,
+    parse_duration_minutes, temporal_status_at,
 };
 use effect_cms::validation::{BuiltinContractError, validate_builtin_contract_serialized};
-use effect_html::security::html_entity;
+use effect_html::sink::{HtmlSink, TrustedHtml};
 use effect_server::Request;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::num::NonZeroUsize;
 
 // ---------------------------------------------------------------------------
@@ -114,146 +117,6 @@ pub fn cms_source_from_stored_fields(
     let _ = obj.insert("format".to_owned(), JsonValue::String(format));
     let _ = obj.insert("source".to_owned(), JsonValue::String(source));
     write_json_value_to_string(&json_obj(obj))
-}
-
-pub fn cms_render_shortcodes(
-    cms: &CmsState,
-    text: &str,
-    targets_json: &str,
-) -> BridgeResult<String> {
-    cms.require_enabled()?;
-    let targets = if targets_json.trim().is_empty() {
-        json_obj(BTreeMap::new())
-    } else {
-        parse_json_value(targets_json, JSON_DEPTH).unwrap_or_else(|_| json_obj(BTreeMap::new()))
-    };
-    let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some((before, after)) = rest.split_once("[[") {
-        out.push_str(before);
-        let Some((inner_raw, tail)) = after.split_once("]]") else {
-            out.push_str("[[");
-            out.push_str(after);
-            rest = "";
-            break;
-        };
-        let inner = inner_raw.trim();
-        let (name, args) = parse_shortcode_attrs(inner);
-        let rendered = match name.as_str() {
-            "callout" => {
-                let tone = args.get("tone").map_or("info", String::as_str);
-                let title = args.get("title").map_or("", String::as_str);
-                let body = args.get("body").map_or("", String::as_str);
-                Some(
-                    effect_cms::render_html_to_string(&render_callout_shortcode_html(
-                        tone, title, body,
-                    ))
-                    .map_err(|_| (MandrillStatus::InternalDefect, "callout shortcode render failed"))?,
-                )
-            }
-            "cta" => {
-                let title = args.get("title").map_or("", String::as_str);
-                let body = args.get("body").map_or("", String::as_str);
-                let href = args.get("href").map_or("", String::as_str);
-                let label = args.get("label").map_or("", String::as_str);
-                Some(
-                    effect_cms::render_html_to_string(&render_cta_shortcode_html(
-                        title, body, href, label,
-                    ))
-                    .map_err(|_| (MandrillStatus::InternalDefect, "cta shortcode render failed"))?,
-                )
-            }
-            "link" => {
-                let id = args.get("id").map_or("", String::as_str);
-                let target_obj = targets.get(id).and_then(j_as_obj);
-                let href = args
-                    .get("href")
-                    .map(String::as_str)
-                    .or_else(|| target_obj.and_then(|m| j_str(m, "href")))
-                    .unwrap_or("");
-                let label = args
-                    .get("label")
-                    .map(String::as_str)
-                    .or_else(|| target_obj.and_then(|m| j_str(m, "label")))
-                    .unwrap_or(id);
-                Some(
-                    effect_cms::render_html_to_string(&render_shortcode_link_html(label, href))
-                        .map_err(|_| {
-                            (MandrillStatus::InternalDefect, "link shortcode render failed")
-                        })?,
-                )
-            }
-            _ => None,
-        };
-        if let Some(html_frag) = rendered {
-            out.push_str(&html_frag);
-        } else {
-            out.push_str("[[");
-            out.push_str(inner);
-            out.push_str("]]");
-        }
-        rest = tail;
-    }
-    out.push_str(rest);
-    Ok(out)
-}
-
-fn parse_shortcode_attrs(inner: &str) -> (String, BTreeMap<String, String>) {
-    let mut chars = inner.chars().peekable();
-    let mut name = String::new();
-    while let Some(&c) = chars.peek() {
-        if c.is_whitespace() {
-            break;
-        }
-        name.push(c.to_ascii_lowercase());
-        let _ = chars.next();
-    }
-    let mut args = BTreeMap::new();
-    loop {
-        while chars.peek().is_some_and(|c| c.is_whitespace()) {
-            let _ = chars.next();
-        }
-        if chars.peek().is_none() {
-            break;
-        }
-        let mut key = String::new();
-        while let Some(&c) = chars.peek() {
-            if c == '=' || c.is_whitespace() {
-                break;
-            }
-            key.push(c.to_ascii_lowercase());
-            let _ = chars.next();
-        }
-        if chars.peek() != Some(&'=') {
-            continue;
-        }
-        let _ = chars.next();
-        let val = if let Some(&quote @ ('"' | '\'')) = chars.peek() {
-            let _ = chars.next();
-            let mut v = String::new();
-            for c in chars.by_ref() {
-                if c == quote {
-                    break;
-                }
-                v.push(c);
-            }
-            v
-        } else {
-            let mut v = String::new();
-            while let Some(&c) = chars.peek() {
-                if c.is_whitespace() {
-                    break;
-                }
-                v.push(c);
-                let _ = chars.next();
-            }
-            v
-        };
-        if !key.is_empty() {
-            let _ = args.insert(key, val);
-        }
-    }
-    (name, args)
 }
 
 pub fn cms_resolve_asset_url(cms: &CmsState, base: &str, path: &str) -> BridgeResult<String> {
@@ -726,68 +589,6 @@ pub fn cms_parse_relation_selection(
     write_json_value_to_string(&json_obj(obj))
 }
 
-pub fn cms_validate_relation_rows(
-    cms: &CmsState,
-    kind: &str,
-    relation_name: &str,
-    payload_json: &str,
-) -> BridgeResult<String> {
-    let rec = cms.lookup_resource(kind)?;
-    let rel_def = rec
-        .definition
-        .relations
-        .iter()
-        .find(|r| r.name.trim() == relation_name.trim())
-        .ok_or((MandrillStatus::NotFound, "unknown CMS relation name"))?;
-    let desc = new_resource_relation_descriptor(rec.definition.kind.clone(), rel_def.clone())
-        .map_err(|_| (MandrillStatus::InvalidConfig, "invalid relation descriptor"))?;
-    let parsed = parse_json_value(payload_json, JSON_DEPTH)
-        .map_err(|st| (st, "invalid relation rows JSON"))?;
-    let obj = j_as_obj(&parsed).ok_or((MandrillStatus::InvalidArg, "payload must be object"))?;
-    let rows = obj
-        .get("rows")
-        .and_then(j_as_arr)
-        .ok_or((MandrillStatus::InvalidArg, "missing rows array"))?;
-
-    let mut issues: Vec<String> = Vec::new();
-    let mut seen: BTreeSet<String> = BTreeSet::new();
-    for (idx, row) in rows.iter().enumerate() {
-        let Some(rm) = j_as_obj(row) else {
-            issues.push(format!("row {idx}: must be object"));
-            continue;
-        };
-        let tok = j_str_or(rm, "selection", "");
-        match eff_parse_relation_selection(&desc, &tok) {
-            Ok(sel) => {
-                let id = sel.identity();
-                if !seen.insert(id) {
-                    issues.push(format!("row {idx}: duplicate relation selection"));
-                }
-            }
-            Err(e) => issues.push(format!("row {idx}: {e}")),
-        }
-    }
-    let count_i64 = i64::try_from(rows.len()).unwrap_or(i64::MAX);
-    if let Some(min) = rel_def.editor.minimum
-        && count_i64 < min
-    {
-        issues.push(format!("minimum {min} rows required"));
-    }
-    if let Some(max) = rel_def.editor.maximum
-        && count_i64 > max
-    {
-        issues.push(format!("maximum {max} rows allowed"));
-    }
-    let mut out = BTreeMap::new();
-    let _ = out.insert("valid".to_owned(), JsonValue::Bool(issues.is_empty()));
-    let _ = out.insert("count".to_owned(), json_int(count_i64));
-    let _ = out.insert(
-        "issues".to_owned(),
-        JsonValue::Array(issues.into_iter().map(JsonValue::String).collect()),
-    );
-    write_json_value_to_string(&json_obj(out))
-}
-
 pub fn cms_validate_builtin_contract(
     cms: &CmsState,
     selector: &str,
@@ -981,18 +782,40 @@ pub fn cms_temporal_status(
     now_unix_secs: i64,
 ) -> BridgeResult<String> {
     cms.require_enabled()?;
-    let millis = now_unix_secs
-        .checked_mul(1000)
-        .ok_or((MandrillStatus::InvalidArg, "now_unix_secs overflow"))?;
-    let now = TemporalInstant::from_utc_millis(millis, TemporalZone::utc())
-        .ok_or((MandrillStatus::InvalidArg, "invalid now_unix_secs"))?;
-    let zone = if TemporalZone::iana(tz_or_dur.trim()).is_some() {
-        tz_or_dur.trim()
-    } else {
-        ""
-    };
-    let status = temporal_status_at(start_rfc3339, zone, &now)
+    let start_trimmed = start_rfc3339.trim();
+    if start_trimmed.is_empty() {
+        return Ok("unscheduled".to_owned());
+    }
+    let param = tz_or_dur.trim();
+    if param.is_empty() || TemporalZone::iana(param).is_some() {
+        let millis = now_unix_secs
+            .checked_mul(1000)
+            .ok_or((MandrillStatus::InvalidArg, "now_unix_secs overflow"))?;
+        let now = TemporalInstant::from_utc_millis(millis, TemporalZone::utc())
+            .ok_or((MandrillStatus::InvalidArg, "invalid now_unix_secs"))?;
+        let status = temporal_status_at(start_trimmed, param, &now)
+            .ok_or((MandrillStatus::InvalidArg, "unparseable start datetime"))?;
+        return Ok(status.to_owned());
+    }
+    let dur_mins = parse_duration_minutes(param)
+        .filter(|&m| m > 0)
+        .ok_or((MandrillStatus::InvalidArg, "invalid IANA timezone or duration expression"))?;
+    let start_parsed = parse_display_date_time(start_trimmed)
         .ok_or((MandrillStatus::InvalidArg, "unparseable start datetime"))?;
+    let start_secs = start_parsed.value.instant().timestamp();
+    let dur_secs = dur_mins
+        .checked_mul(60)
+        .ok_or((MandrillStatus::InvalidArg, "duration overflow"))?;
+    let end_secs = start_secs
+        .checked_add(dur_secs)
+        .ok_or((MandrillStatus::InvalidArg, "temporal interval end overflow"))?;
+    let status = if now_unix_secs < start_secs {
+        "upcoming"
+    } else if now_unix_secs < end_secs {
+        "active"
+    } else {
+        "ended"
+    };
     Ok(status.to_owned())
 }
 
@@ -1120,6 +943,22 @@ pub fn cms_build_json_ld(cms: &CmsState, kind: &str, payload_json: &str) -> Brid
     cms.require_enabled()?;
     let parsed = parse_json_value(payload_json, JSON_DEPTH)
         .map_err(|st| (st, "invalid JSON-LD payload"))?;
+    let trimmed_kind = kind.trim();
+    if trimmed_kind == "object" {
+        let JsonValue::Object(mut props) = parsed else {
+            return Err((MandrillStatus::InvalidArg, "JSON-LD payload must be object"));
+        };
+        let schema_type = props
+            .remove("schema_type")
+            .and_then(|v| v.as_str().map(ToOwned::to_owned))
+            .unwrap_or_else(|| "Thing".to_owned());
+        return Ok(schema_object_json_ld(SchemaObjectJSONLDInput {
+            schema_type,
+            props,
+            video: None,
+            trim_string: false,
+        }));
+    }
     let m = j_as_obj(&parsed).ok_or((MandrillStatus::InvalidArg, "JSON-LD payload must be object"))?;
     let parse_entries = |obj: &JsonValue| -> Vec<ItemListEntry> {
         obj.get("entries").and_then(j_as_arr).map_or_default(|a| {
@@ -1133,7 +972,7 @@ pub fn cms_build_json_ld(cms: &CmsState, kind: &str, payload_json: &str) -> Brid
                 .collect()
         })
     };
-    match kind.trim() {
+    match trimmed_kind {
         "collection" => Ok(collection_page_json_ld(
             &j_str_or(m, "name", ""),
             &j_str_or(m, "description", ""),
@@ -1157,43 +996,19 @@ pub fn cms_build_json_ld(cms: &CmsState, kind: &str, payload_json: &str) -> Brid
             write_json_value_to_string(&JsonValue::Array(arr))
         }
         "video" => {
-            let url = j_str_or(m, "url", "");
-            if url.trim().is_empty() {
-                return Err((MandrillStatus::InvalidArg, "video JSON-LD requires url"));
-            }
-            let mut out = BTreeMap::new();
-            let _ = out.insert("@context".to_owned(), JsonValue::String("https://schema.org".to_owned()));
-            let _ = out.insert("@type".to_owned(), JsonValue::String("VideoObject".to_owned()));
-            let _ = out.insert("name".to_owned(), JsonValue::String(j_str_or(m, "title", "")));
-            let _ = out.insert("description".to_owned(), JsonValue::String(j_str_or(m, "description", "")));
-            let _ = out.insert("contentUrl".to_owned(), JsonValue::String(url.clone()));
-            let _ = out.insert("embedUrl".to_owned(), JsonValue::String(url));
-            let thumb = j_str_or(m, "thumbnail_url", "");
-            if !thumb.trim().is_empty() {
-                let _ = out.insert("thumbnailUrl".to_owned(), JsonValue::String(thumb));
-            }
-            let pub_at = j_str_or(m, "published_at", "");
-            if !pub_at.trim().is_empty() {
-                let _ = out.insert("uploadDate".to_owned(), JsonValue::String(pub_at));
-            }
-            if let Some(dur) = j_i64(m, "duration_seconds")
-                && dur > 0
-            {
-                let _ = out.insert("duration".to_owned(), JsonValue::String(format!("PT{dur}S")));
-            }
-            write_json_value_to_string(&json_obj(out))
-        }
-        "object" => {
-            let schema_type = j_str_or(m, "schema_type", "Thing");
-            let mut out = BTreeMap::new();
-            let _ = out.insert("@context".to_owned(), JsonValue::String("https://schema.org".to_owned()));
-            let _ = out.insert("@type".to_owned(), JsonValue::String(schema_type));
-            j_for_each_entry(m, |k, v| {
-                if k != "schema_type" && !matches!(v, JsonValue::Null) {
-                    let _ = out.insert(k.to_owned(), v.clone());
-                }
-            });
-            write_json_value_to_string(&json_obj(out))
+            let sv = StructuredVideo {
+                title: j_str_or(m, "title", ""),
+                description: j_str_or(m, "description", ""),
+                url: j_str_or(m, "url", ""),
+                thumbnail_url: j_str_or(m, "thumbnail_url", ""),
+                published_at: j_str_or(m, "published_at", ""),
+                duration_seconds: j_i64(m, "duration_seconds").unwrap_or(0),
+                width: j_i64(m, "width").unwrap_or(0),
+                height: j_i64(m, "height").unwrap_or(0),
+            };
+            let mut video_map = video_object_json_ld(Some(&sv))
+                .ok_or((MandrillStatus::InvalidArg, "video JSON-LD requires url"))?;
+            Ok(schema_object_json_ld_from_map(&mut video_map, None))
         }
         _ => Err((MandrillStatus::InvalidArg, "unknown JSON-LD kind")),
     }
@@ -1230,34 +1045,67 @@ pub fn cms_filtered_list_seo(
     write_json_value_to_string(&json_obj(out))
 }
 
+fn sink_raw(sink: &mut HtmlSink<'_>, raw: &str) -> BridgeResult<()> {
+    let trusted = TrustedHtml::new(raw)
+        .map_err(|_| (MandrillStatus::InvalidArg, "XML contains NUL byte"))?;
+    sink.write_trusted(trusted);
+    Ok(())
+}
+
+fn sink_xml_text_elem(sink: &mut HtmlSink<'_>, open: &str, text: &str, close: &str) -> BridgeResult<()> {
+    sink_raw(sink, open)?;
+    sink.write_escaped_text(text);
+    sink_raw(sink, close)
+}
+
+fn finish_xml_sink(sink: HtmlSink<'_>) -> BridgeResult<()> {
+    let _ = sink
+        .finish()
+        .map_err(|_| (MandrillStatus::MemoryUnderbudget, "REGION_CMS XML buffer exceeded"))?;
+    Ok(())
+}
+
+fn buffer_to_utf8_string(buf: &effect::memory::Buffer<'static>) -> BridgeResult<String> {
+    core::str::from_utf8(buf.as_slice())
+        .map(ToOwned::to_owned)
+        .map_err(|_| (MandrillStatus::InternalDefect, "XML output non-UTF-8"))
+}
+
 pub fn cms_build_sitemap_xml(
     cms: &CmsState,
+    memory: &PreparedMemory<'static>,
     origin: &str,
     paths_csv: &str,
     lastmod: &str,
 ) -> BridgeResult<String> {
     cms.require_enabled()?;
     let norm_lastmod = normalize_sitemap_lastmod(lastmod);
-    let mut xml = VecXmlSink::new();
-    xml.prolog();
-    xml.open_attrs(
-        "urlset",
-        &[("xmlns", "http://www.sitemaps.org/schemas/sitemap/0.9")],
-    );
-    for path in split_csv(paths_csv) {
-        let loc = join_origin_path(origin, &path);
-        xml.open_tag("url");
-        xml.text_elem("loc", &loc);
-        if !norm_lastmod.is_empty() {
-            xml.text_elem("lastmod", &norm_lastmod);
+    with_cms_scratch_buffer(cms, memory, |buf| {
+        let mut sink = HtmlSink::writing(buf);
+        sink_raw(
+            &mut sink,
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<urlset xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\">",
+        )?;
+        for path in split_csv(paths_csv) {
+            let loc = join_origin_path(origin, &path);
+            sink_raw(&mut sink, "<url>")?;
+            sink_xml_text_elem(&mut sink, "<loc>", &loc, "</loc>")?;
+            if !norm_lastmod.is_empty() {
+                sink_xml_text_elem(&mut sink, "<lastmod>", &norm_lastmod, "</lastmod>")?;
+            }
+            sink_raw(&mut sink, "</url>")?;
         }
-        xml.close_tag("url");
-    }
-    xml.close_tag("urlset");
-    xml.finish()
+        sink_raw(&mut sink, "</urlset>")?;
+        finish_xml_sink(sink)?;
+        buffer_to_utf8_string(buf)
+    })
 }
 
-pub fn cms_build_sitemap_entries_xml(cms: &CmsState, entries_json: &str) -> BridgeResult<String> {
+pub fn cms_build_sitemap_entries_xml(
+    cms: &CmsState,
+    memory: &PreparedMemory<'static>,
+    entries_json: &str,
+) -> BridgeResult<String> {
     cms.require_enabled()?;
     let parsed = parse_json_value(entries_json, JSON_DEPTH)
         .map_err(|st| (st, "invalid sitemap entries JSON"))?;
@@ -1267,164 +1115,103 @@ pub fn cms_build_sitemap_entries_xml(cms: &CmsState, entries_json: &str) -> Brid
             .and_then(j_as_arr)
             .is_some_and(|a| !a.is_empty())
     });
-    let mut xml = VecXmlSink::new();
-    xml.prolog();
-    if has_alternates {
-        xml.open_attrs(
-            "urlset",
-            &[
-                ("xmlns", "http://www.sitemaps.org/schemas/sitemap/0.9"),
-                ("xmlns:xhtml", "http://www.w3.org/1999/xhtml"),
-            ],
-        );
-    } else {
-        xml.open_attrs(
-            "urlset",
-            &[("xmlns", "http://www.sitemaps.org/schemas/sitemap/0.9")],
-        );
+    with_cms_scratch_buffer(cms, memory, |buf| {
+        let mut sink = HtmlSink::writing(buf);
+        let open_urlset = if has_alternates {
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<urlset xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\" xmlns:xhtml=\"http://www.w3.org/1999/xhtml\">"
+        } else {
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<urlset xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\">"
+        };
+        sink_raw(&mut sink, open_urlset)?;
+        for entry in arr.iter().filter_map(j_as_obj) {
+            write_sitemap_entry_xml(&mut sink, entry)?;
+        }
+        sink_raw(&mut sink, "</urlset>")?;
+        finish_xml_sink(sink)?;
+        buffer_to_utf8_string(buf)
+    })
+}
+
+fn write_sitemap_entry_xml(sink: &mut HtmlSink<'_>, entry: &JsonValue) -> BridgeResult<()> {
+    let loc = j_str_or(entry, "loc", "");
+    if loc.trim().is_empty() {
+        return Ok(());
     }
-    for entry in arr.iter().filter_map(j_as_obj) {
-        let loc = j_str_or(entry, "loc", "");
-        if loc.trim().is_empty() {
-            continue;
-        }
-        xml.open_tag("url");
-        xml.text_elem("loc", loc.trim());
-        let lm = normalize_sitemap_lastmod(&j_str_or(entry, "lastmod", ""));
-        if !lm.is_empty() {
-            xml.text_elem("lastmod", &lm);
-        }
-        let cf = j_str_or(entry, "changefreq", "");
-        if !cf.trim().is_empty() {
-            xml.text_elem("changefreq", cf.trim());
-        }
-        if let Some(p) = j_f64(entry, "priority") {
-            let p_str = format!("{p:.1}");
-            xml.text_elem("priority", &p_str);
-        }
-        if let Some(alts) = entry.get("alternates").and_then(j_as_arr) {
-            for alt in alts.iter().filter_map(j_as_obj) {
-                let lang = j_str_or(alt, "lang", "");
-                let href = j_str_or(alt, "url", "");
-                if !lang.trim().is_empty() && !href.trim().is_empty() {
-                    xml.self_closing_attrs(
-                        "xhtml:link",
-                        &[
-                            ("rel", "alternate"),
-                            ("hreflang", lang.trim()),
-                            ("href", href.trim()),
-                        ],
-                    );
-                }
+    sink_raw(sink, "<url>")?;
+    sink_xml_text_elem(sink, "<loc>", loc.trim(), "</loc>")?;
+    let lm = normalize_sitemap_lastmod(&j_str_or(entry, "lastmod", ""));
+    if !lm.is_empty() {
+        sink_xml_text_elem(sink, "<lastmod>", &lm, "</lastmod>")?;
+    }
+    let cf = j_str_or(entry, "changefreq", "");
+    if !cf.trim().is_empty() {
+        sink_xml_text_elem(sink, "<changefreq>", cf.trim(), "</changefreq>")?;
+    }
+    if let Some(p) = j_f64(entry, "priority") {
+        sink_xml_text_elem(sink, "<priority>", &format!("{p:.1}"), "</priority>")?;
+    }
+    if let Some(alts) = entry.get("alternates").and_then(j_as_arr) {
+        for alt in alts.iter().filter_map(j_as_obj) {
+            let lang = j_str_or(alt, "lang", "");
+            let href = j_str_or(alt, "url", "");
+            if !lang.trim().is_empty() && !href.trim().is_empty() {
+                sink_raw(sink, "<xhtml:link rel=\"alternate\" hreflang=\"")?;
+                sink.write_escaped_attr(lang.trim());
+                sink_raw(sink, "\" href=\"")?;
+                sink.write_escaped_attr(href.trim());
+                sink_raw(sink, "\"/>")?;
             }
         }
-        xml.close_tag("url");
     }
-    xml.close_tag("urlset");
-    xml.finish()
+    sink_raw(sink, "</url>")
 }
 
 pub fn cms_build_sitemap_index_xml(
     cms: &CmsState,
+    memory: &PreparedMemory<'static>,
     origin: &str,
     max_entries: usize,
 ) -> BridgeResult<String> {
     cms.require_enabled()?;
-    if max_entries == 0 {
-        return Err((MandrillStatus::InvalidArg, "max_entries must be >= 1"));
-    }
+    let max_nz = NonZeroUsize::new(max_entries)
+        .ok_or((MandrillStatus::InvalidArg, "max_entries must be >= 1"))?;
     let defs = cms.all_definitions();
+    let registry = DefinitionRegistry::new(defs.clone());
+    // Validate bounded sitemap index serialization strictly via `effect_cms::seo::write_sitemap_index`
+    // inside `REGION_CMS`.
+    with_cms_scratch_buffer(cms, memory, |idx_buf| {
+        match write_sitemap_index(&registry, max_nz, idx_buf) {
+            Ok(()) | Err(SitemapWriteError::EntryLimit { .. }) => Ok(()),
+            Err(SitemapWriteError::Memory(mem)) => {
+                Err((crate::ffi::map_memory_status(mem), "REGION_CMS sitemap index buffer refused"))
+            }
+            Err(SitemapWriteError::OwnedIndexValidator | SitemapWriteError::Encoding(_)) => {
+                Err((MandrillStatus::InternalDefect, "sitemap index serialization failed"))
+            }
+        }
+    })?;
     let idx_vm = definition_sitemap_index(&defs);
-    let mut xml = VecXmlSink::new();
-    xml.prolog();
-    xml.open_attrs(
-        "sitemapindex",
-        &[("xmlns", "http://www.sitemaps.org/schemas/sitemap/0.9")],
-    );
-    for entry in idx_vm.entries.into_iter().take(max_entries) {
-        let loc = join_origin_path(origin, &entry.route_name);
-        xml.open_tag("sitemap");
-        xml.text_elem("loc", &loc);
-        xml.close_tag("sitemap");
-    }
-    xml.close_tag("sitemapindex");
-    xml.finish()
+    with_cms_scratch_buffer(cms, memory, |buf| {
+        let mut sink = HtmlSink::writing(buf);
+        sink_raw(
+            &mut sink,
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<sitemapindex xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\">",
+        )?;
+        for entry in idx_vm.entries.into_iter().take(max_entries) {
+            let loc = join_origin_path(origin, &entry.route_name);
+            sink_raw(&mut sink, "<sitemap>")?;
+            sink_xml_text_elem(&mut sink, "<loc>", &loc, "</loc>")?;
+            sink_raw(&mut sink, "</sitemap>")?;
+        }
+        sink_raw(&mut sink, "</sitemapindex>")?;
+        finish_xml_sink(sink)?;
+        buffer_to_utf8_string(buf)
+    })
 }
 
 // ---------------------------------------------------------------------------
 // Internal Helpers
 // ---------------------------------------------------------------------------
-
-/// Typed XML emitter backed by `effect_html::security::html_entity` (strict XML text/attr escaping).
-struct VecXmlSink(Vec<u8>);
-
-impl VecXmlSink {
-    fn new() -> Self {
-        Self(Vec::with_capacity(512))
-    }
-
-    fn write_escaped(&mut self, s: &str) {
-        for &b in s.as_bytes() {
-            if let Some(ent) = html_entity(b) {
-                self.0.extend_from_slice(ent);
-            } else {
-                self.0.push(b);
-            }
-        }
-    }
-
-    fn prolog(&mut self) {
-        self.0
-            .extend_from_slice(b"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
-    }
-
-    fn open_tag(&mut self, tag: &str) {
-        self.open_attrs(tag, &[]);
-    }
-
-    fn open_attrs(&mut self, tag: &str, attrs: &[(&str, &str)]) {
-        self.0.push(b'<');
-        self.0.extend_from_slice(tag.as_bytes());
-        for &(k, v) in attrs {
-            self.0.push(b' ');
-            self.0.extend_from_slice(k.as_bytes());
-            self.0.extend_from_slice(b"=\"");
-            self.write_escaped(v);
-            self.0.push(b'"');
-        }
-        self.0.push(b'>');
-    }
-
-    fn self_closing_attrs(&mut self, tag: &str, attrs: &[(&str, &str)]) {
-        self.0.push(b'<');
-        self.0.extend_from_slice(tag.as_bytes());
-        for &(k, v) in attrs {
-            self.0.push(b' ');
-            self.0.extend_from_slice(k.as_bytes());
-            self.0.extend_from_slice(b"=\"");
-            self.write_escaped(v);
-            self.0.push(b'"');
-        }
-        self.0.extend_from_slice(b"/>");
-    }
-
-    fn text_elem(&mut self, tag: &str, text: &str) {
-        self.open_tag(tag);
-        self.write_escaped(text);
-        self.close_tag(tag);
-    }
-
-    fn close_tag(&mut self, tag: &str) {
-        self.0.extend_from_slice(b"</");
-        self.0.extend_from_slice(tag.as_bytes());
-        self.0.push(b'>');
-    }
-
-    fn finish(self) -> BridgeResult<String> {
-        String::from_utf8(self.0)
-            .map_err(|_| (MandrillStatus::InternalDefect, "XML output non-UTF-8"))
-    }
-}
 
 pub fn synthetic_request(uri: &str) -> BridgeResult<Request> {
     let target = if uri.trim().is_empty() { "/" } else { uri.trim() };

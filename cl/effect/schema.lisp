@@ -118,7 +118,7 @@
               (Ok (%raw-json-to-value (lisp (-> RawVal) (parsed) (cl:cdr parsed))))
               (Err (schema-error-single Nil (lisp (-> String) (parsed) (cl:cdr parsed)))))))))
 
-;; Rust Regional `JsonWriter` (ZERO Hand-Concatenated JSON Strings) -----------
+;; Rust Regional `JsonWriter` (ACL2 Domain 17 Validated, ZERO Hand-Concatenated JSON)
 
 (def-record JsonWriter (:accessors cl:nil)
   (:jw-rt RuntimeHandle)
@@ -129,7 +129,7 @@
        `(cl:progn
           ,@(cl:mapcar
              (cl:lambda (spec)
-               (cl:destructuring-bind (fn-name params ffi-fn) spec
+               (cl:destructuring-bind (fn-name params ffi-fn acl2-ops) spec
                  (cl:let* ((w-sym 'w)
                            (ctx-str (cl:string-downcase (cl:symbol-name fn-name)))
                            (pnames (cl:mapcar #'cl:first params)))
@@ -138,32 +138,54 @@
                       :err RuntimeError :err-fn runtime-error-from-status
                       :ctx ,ctx-str :status cl:t
                       :let-binds ((wid (.jw-id ,w-sym)))
-                      :lisp (,ffi-fn rt-raw wid ,@pnames)))))
+                      :lisp (cl:let ((tr-st (rt:step-json-writer-by-id wid ,@acl2-ops)))
+                              (cl:if (cl:zerop tr-st)
+                                     (,ffi-fn rt-raw wid ,@pnames)
+                                     tr-st))))))
              specs))))
   (def-jw-ops
-    (json-writer-begin-object ()                           rt:ffi-json-writer-begin-object)
-    (json-writer-end-object   ()                           rt:ffi-json-writer-end-object)
-    (json-writer-begin-array  ()                           rt:ffi-json-writer-begin-array)
-    (json-writer-end-array    ()                           rt:ffi-json-writer-end-array)
-    (json-writer-key          ((key :string))              rt:ffi-json-writer-key)
-    (json-writer-field-str    ((key :string) (val :string)) rt:ffi-json-writer-field-str)
-    (json-writer-field-i64    ((key :string) (val :i64))   rt:ffi-json-writer-field-i64)
-    (json-writer-field-f64    ((key :string) (val :f64))   rt:ffi-json-writer-field-f64)
-    (json-writer-field-bool   ((key :string) (val :bool))  rt:ffi-json-writer-field-bool)
-    (json-writer-field-null   ((key :string))              rt:ffi-json-writer-field-null)
-    (json-writer-value-str    ((val :string))              rt:ffi-json-writer-value-str)
-    (json-writer-value-i64    ((val :i64))                 rt:ffi-json-writer-value-i64)
-    (json-writer-value-f64    ((val :f64))                 rt:ffi-json-writer-value-f64)
-    (json-writer-value-bool   ((val :bool))                rt:ffi-json-writer-value-bool)
-    (json-writer-value-null   ()                           rt:ffi-json-writer-value-null)))
+    (json-writer-begin-object       ()                           rt:ffi-json-writer-begin-object       (:begin-obj))
+    (json-writer-end-object         ()                           rt:ffi-json-writer-end-object         (:end-obj))
+    (json-writer-begin-array        ()                           rt:ffi-json-writer-begin-array        (:begin-arr))
+    (json-writer-end-array          ()                           rt:ffi-json-writer-end-array          (:end-arr))
+    (json-writer-key                ((key :string))              rt:ffi-json-writer-key                (:key))
+    (json-writer-field-str          ((key :string) (val :string)) rt:ffi-json-writer-field-str         (:key :scalar))
+    (json-writer-field-i64          ((key :string) (val :i64))   rt:ffi-json-writer-field-i64          (:key :scalar))
+    (json-writer-field-u64          ((key :string) (val :u64))   rt:ffi-json-writer-field-u64          (:key :scalar))
+    (json-writer-field-f64          ((key :string) (val :f64))   rt:ffi-json-writer-field-f64          (:key :scalar))
+    (json-writer-field-bool         ((key :string) (val :bool))  rt:ffi-json-writer-field-bool         (:key :scalar))
+    (json-writer-field-null         ((key :string))              rt:ffi-json-writer-field-null         (:key :scalar))
+    (json-writer-value-str          ((val :string))              rt:ffi-json-writer-value-str          (:scalar))
+    (json-writer-value-i64          ((val :i64))                 rt:ffi-json-writer-value-i64          (:scalar))
+    (json-writer-value-u64          ((val :u64))                 rt:ffi-json-writer-value-u64          (:scalar))
+    (json-writer-value-number-token ((tok :string))              rt:ffi-json-writer-value-number-token (:scalar))
+    (json-writer-value-f64          ((val :f64))                 rt:ffi-json-writer-value-f64          (:scalar))
+    (json-writer-value-bool         ((val :bool))                rt:ffi-json-writer-value-bool         (:scalar))
+    (json-writer-value-null         ()                           rt:ffi-json-writer-value-null         (:scalar))))
 
 (coalton-toplevel
+
+  (declare %validate-jw-bounds (UFix * UFix -> (Effect :r RuntimeError Unit)))
+  (define (%validate-jw-bounds max-bytes max-depth)
+    "Validate `(max-bytes, max-depth)` fail-closed via ACL2 Domain 17 `initial-json-writer-state`."
+    (eff-from-result
+     (match (lisp (-> (Result String Unit)) (max-bytes max-depth)
+              (cl:let ((init (mandrill-formal-kernels:initial-json-writer-state max-bytes max-depth)))
+                (cl:if (cl:eq (cl:first init) :ok)
+                       (rt:make-result-ok rt:*coalton-unit*)
+                       (rt:make-result-err
+                        (cl:format cl:nil "JsonWriter rejected by ACL2 initial-json-writer-state: ~S"
+                                   (cl:second init))))))
+       ((Ok _)    (Ok Unit))
+       ((Err msg) (Err (RtInvalidConfig msg))))))
 
   (declare json-with-writer-on (RuntimeHandle * UFix * (JsonWriter -> (Effect :r RuntimeError Unit)) -> (Effect :r RuntimeError String)))
   (define (json-with-writer-on rt-h max-bytes write-fn)
     "Allocate a Rust regional `JsonWriter` directly on `rt-h` (`max-bytes == 0` derives exact per-slot cap from verified `R`), run `write-fn`, and finalize into UTF-8 JSON (0-leak release on error/interruption)."
-    (let ((rt-raw (runtime-handle-raw rt-h)))
+    (let ((rt-raw (runtime-handle-raw rt-h))
+          (acl2-bytes (if (== max-bytes 0) 1 max-bytes)))
       (do
+        (%validate-jw-bounds acl2-bytes 64)
         (wid <- (from-ffi-rt runtime-error-from-status rt-raw "json-writer-begin"
                   (fn () (lisp (-> (Result I32 U64)) (rt-raw max-bytes)
                            (rt:ffi-result (rt:ffi-json-writer-begin rt-raw max-bytes))))))
@@ -182,6 +204,31 @@
     (do
       (rt-h <- (eff-asks runtime-handle))
       (json-with-writer-on rt-h max-bytes write-fn)))
+
+  (declare json-with-writer-with-depth-on (RuntimeHandle * UFix * UFix * (JsonWriter -> (Effect :r RuntimeError Unit)) -> (Effect :r RuntimeError String)))
+  (define (json-with-writer-with-depth-on rt-h max-bytes max-depth write-fn)
+    "Allocate a regional `PreparedJsonWriterPool`-backed `JsonWriter` with explicit `max-bytes >= 1` and `max-depth >= 1` validated fail-closed via ACL2 Domain 17."
+    (let ((rt-raw (runtime-handle-raw rt-h)))
+      (do
+        (%validate-jw-bounds max-bytes max-depth)
+        (wid <- (from-ffi-rt runtime-error-from-status rt-raw "json-writer-begin-with-depth"
+                  (fn () (lisp (-> (Result I32 U64)) (rt-raw max-bytes max-depth)
+                           (rt:ffi-result (rt:ffi-json-writer-begin-with-depth rt-raw max-bytes max-depth))))))
+        (eff-ensuring
+         (do
+           (write-fn (JsonWriter rt-h wid))
+           (from-ffi-rt runtime-error-from-status rt-raw "json-writer-finish"
+             (fn () (lisp (-> (Result I32 String)) (rt-raw wid max-bytes)
+                      (rt:ffi-result (rt:ffi-json-writer-finish rt-raw wid max-bytes))))))
+         (eff-sync (fn () (lisp (-> Unit) (rt-raw wid)
+                            (cl:progn (rt:ffi-json-writer-release rt-raw wid) rt:*coalton-unit*))))))))
+
+  (declare json-with-writer-with-depth (HasRuntime :r => UFix * UFix * (JsonWriter -> (Effect :r RuntimeError Unit)) -> (Effect :r RuntimeError String)))
+  (define (json-with-writer-with-depth max-bytes max-depth write-fn)
+    "Allocate a regional `PreparedJsonWriterPool`-backed `JsonWriter` with explicit `max-bytes` and `max-depth`."
+    (do
+      (rt-h <- (eff-asks runtime-handle))
+      (json-with-writer-with-depth-on rt-h max-bytes max-depth write-fn)))
 
   ;; `JsonFieldEncode`, `JsonEncode`, & `JsonDecode` Typeclasses --------------
 
@@ -208,9 +255,7 @@
 
   (define-instance (JsonFieldEncode U64)
     (define (json-write-field w k v)
-      (if (lisp (-> Boolean) (v) (cl:<= v #x7fffffffffffffff))
-          (json-writer-field-i64 w k (lisp (-> I64) (v) v))
-          (eff-fail (RtInvalidArg (cat "JsonFieldEncode U64 overflow on key: " k))))))
+      (json-writer-field-u64 w k v)))
 
   (define-instance (JsonFieldEncode Boolean)
     (define (json-write-field w k v) (json-writer-field-bool w k v)))
@@ -233,19 +278,7 @@
   (declare %json-with-writer-derived (RuntimeHandle * (JsonWriter -> (Effect :r RuntimeError Unit)) -> (Effect :r RuntimeError String)))
   (define (%json-with-writer-derived rt-h write-fn)
     "Allocate a Rust regional `JsonWriter` deriving exact per-slot capacity from verified `R`, run `write-fn`, and finalize."
-    (let ((rt-raw (runtime-handle-raw rt-h)))
-      (do
-        (wid <- (from-ffi-rt runtime-error-from-status rt-raw "json-writer-begin"
-                  (fn () (lisp (-> (Result I32 U64)) (rt-raw)
-                           (rt:ffi-result (rt:ffi-json-writer-begin rt-raw))))))
-        (eff-ensuring
-         (do
-           (write-fn (JsonWriter rt-h wid))
-           (from-ffi-rt runtime-error-from-status rt-raw "json-writer-finish"
-             (fn () (lisp (-> (Result I32 String)) (rt-raw wid)
-                      (rt:ffi-result (rt:ffi-json-writer-finish rt-raw wid))))))
-         (eff-sync (fn () (lisp (-> Unit) (rt-raw wid)
-                            (cl:progn (rt:ffi-json-writer-release rt-raw wid) rt:*coalton-unit*))))))))
+    (json-with-writer-on rt-h 0 write-fn))
 
   (declare json-encode-string ((HasRuntime :r) (JsonEncode :a) => UFix * :a -> (Effect :r RuntimeError String)))
   (define (json-encode-string max-bytes val)
@@ -269,6 +302,9 @@
 
   (define-instance (JsonEncode I64)
     (define (json-write-into w n) (json-writer-value-i64 w n)))
+
+  (define-instance (JsonEncode U64)
+    (define (json-write-into w n) (json-writer-value-u64 w n)))
 
   (define-instance (JsonEncode F64)
     (define (json-write-into w f) (json-writer-value-f64 w f)))

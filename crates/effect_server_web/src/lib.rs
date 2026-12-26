@@ -20,6 +20,11 @@ extern crate self as effect_server_web;
 // through the final binary's Rust allocator instead of C malloc/free.
 use zstd as _;
 
+/// Native compression codec pinned with `with-rust-allocator` for `ProgramAllocator` routing.
+pub mod native {
+    pub use zstd;
+}
+
 /// Typed callback blocks using this facade's existing Effect dependency.
 pub use effect::{
     EffectEnvironment, EffectErrorLabel, codec, effect_all, effect_all_concurrent, effect_blocking,
