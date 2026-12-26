@@ -570,7 +570,7 @@
    :workers              2
    :max-concurrency      32
    :panic-message-bytes  (effect:bytes 256 b)
-   :event-ring           (:capacity 64 :producers 4 :takers 2 :bytes (effect:bytes 512 kb))
+   :event-ring           (:capacity 64 :producers 4 :takers 2 :bytes (effect:bytes 2 mb))
    :tokio                (:blocking-admission 8)
    :error-detail-bytes   (effect:bytes 4 kb)
    :diagnostic-capacity  32)

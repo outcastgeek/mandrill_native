@@ -1,18 +1,15 @@
-import "@ui-sdk/web/accordion";
 import "@ui-sdk/web/alert-dialog";
 import "@ui-sdk/web/button";
 import "@ui-sdk/web/dialog";
 import "@ui-sdk/web/drawer";
 import "@ui-sdk/web/field";
 import "@ui-sdk/web/input";
-import "@ui-sdk/web/meter";
 import "@ui-sdk/web/number-input";
 import "@ui-sdk/web/password-input";
 import "@ui-sdk/web/progress";
 import "@ui-sdk/web/radio";
 import "@ui-sdk/web/segmented-control";
 import "@ui-sdk/web/select";
-import "@ui-sdk/web/separator";
 import "@ui-sdk/web/switch";
 import "@ui-sdk/web/tabs";
 import "@ui-sdk/web/textarea";
@@ -21,18 +18,44 @@ import { toast } from "@ui-sdk/web/toast";
 
 export function readPageBootstrap() {
   const el = document.getElementById("cafe-page-data");
-  if (!el || !el.textContent) return { page: "", locale: "en-US", user: "", item_count: 0 };
+  const fallback = {
+    page: "",
+    locale: document.documentElement.lang || "",
+    user: "",
+    item_count: 0,
+  };
+  if (!el || !el.textContent) return fallback;
   try {
-    return JSON.parse(el.textContent);
+    return { ...fallback, ...JSON.parse(el.textContent) };
   } catch {
-    return { page: "", locale: "en-US", user: "", item_count: 0 };
+    return fallback;
   }
+}
+
+function datasetKeyFor(prefix, key) {
+  const camel = key
+    .split("_")
+    .filter(Boolean)
+    .map((part) => part.charAt(0).toUpperCase() + part.slice(1))
+    .join("");
+  return prefix + camel;
+}
+
+export function message(key, vars = {}) {
+  const box = document.getElementById("cafe-client-i18n");
+  const attr = datasetKeyFor("msg", key);
+  let text = box?.dataset?.[attr] || key;
+  for (const [name, value] of Object.entries(vars)) {
+    text = text.replaceAll(`__${name.toUpperCase()}__`, String(value ?? ""));
+  }
+  return text;
 }
 
 export function localePath(logicalPath) {
   const data = readPageBootstrap();
-  const lang = data.lang || data.locale || "en-US";
+  const lang = data.lang || data.locale || document.documentElement.lang || "";
   const normalized = logicalPath.startsWith("/") ? logicalPath : `/${logicalPath}`;
+  if (!lang) return normalized;
   if (normalized === "/") return `/${lang}`;
   return `/${lang}${normalized}`;
 }
@@ -51,10 +74,24 @@ export function readMenuCatalog() {
 export async function readJsonSafe(resp) {
   const ct = (resp.headers.get("content-type") || "").toLowerCase();
   if (ct.includes("application/json")) {
-    return await resp.json();
+    try {
+      return await resp.json();
+    } catch {
+      return { error: "" };
+    }
   }
-  const text = await resp.text();
-  return { error: text.trim() || `HTTP ${resp.status}` };
+  const raw = await resp.text();
+  return { error: raw.trim() };
+}
+
+export function serverErrorText(data, status) {
+  const code = typeof data?.error === "string" ? data.error.trim() : "";
+  if (code) {
+    const key = `error_${code}`;
+    const translated = message(key);
+    if (translated !== key) return translated;
+  }
+  return message("client_request_failed", { status });
 }
 
 function csrfStorageKey(url, method = "POST") {
@@ -74,7 +111,16 @@ function clearAllCsrfTokens() {
     }
     keys.forEach((k) => sessionStorage.removeItem(k));
   } catch {
-    // Ignore storage failures
+    // Ignore storage failures.
+  }
+}
+
+export function rememberCsrfToken(url, method, token) {
+  if (!token) return;
+  try {
+    sessionStorage.setItem(csrfStorageKey(url, method), token);
+  } catch {
+    // Ignore storage failures.
   }
 }
 
@@ -86,7 +132,7 @@ export async function fetchFreshCsrf(url = "", method = "POST") {
   if (!resp.ok) return "";
   const data = await readJsonSafe(resp);
   const tok = data.csrf_token || "";
-  if (tok) sessionStorage.setItem(csrfStorageKey(url, method), tok);
+  if (tok) rememberCsrfToken(url, method, tok);
   return tok;
 }
 
@@ -102,6 +148,7 @@ export async function postJsonWithCsrf(url, payload, allowRetry = true) {
     credentials: "same-origin",
     headers: {
       "Content-Type": "application/json",
+      "Accept": "application/json",
       ...(tok ? { "X-CSRF-Token": tok } : {}),
     },
     body: JSON.stringify(payload),
@@ -115,17 +162,29 @@ export async function postJsonWithCsrf(url, payload, allowRetry = true) {
 }
 
 export function formatCents(cents) {
-  const safe = Math.max(0, Math.round(Number(cents) || 0));
-  const dollars = Math.floor(safe / 100);
-  const rem = safe % 100;
-  return `$${dollars}.${rem < 10 ? "0" : ""}${rem}`;
+  const value = Number(cents);
+  if (!Number.isFinite(value)) return "";
+  const rounded = Math.round(value);
+  const sign = rounded < 0 ? "-" : "";
+  const mag = Math.abs(rounded);
+  const dollars = Math.floor(mag / 100);
+  const rem = mag % 100;
+  const centsText = `${rem < 10 ? "0" : ""}${rem}`;
+  const template = message("price_template");
+  const resolved = template === "price_template" ? "__DOLLARS__.__CENTS__" : template;
+  return (
+    sign +
+    resolved
+      .replaceAll("__DOLLARS__", String(dollars))
+      .replaceAll("__CENTS__", centsText)
+  );
 }
 
 export function notifySuccess(title, description = "") {
   try {
     toast.success(title, description ? { description } : undefined);
   } catch {
-    // Toast region optional in minimal unit tests
+    // Toast region optional in minimal unit tests.
   }
 }
 
@@ -133,7 +192,7 @@ export function notifyError(title, description = "") {
   try {
     toast.error(title, description ? { description } : undefined);
   } catch {
-    // Toast region optional in minimal unit tests
+    // Toast region optional in minimal unit tests.
   }
 }
 

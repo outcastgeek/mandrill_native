@@ -33,6 +33,14 @@ pub(super) struct CloseFrames<A: Send + 'static, E: Send + 'static> {
 }
 
 impl<A: Send + 'static, E: Send + 'static> CloseFrames<A, E> {
+    /// Exact compiler-derived `Layout`s for pre-body/close continuations reserved on `RunFrames::work`.
+    pub(super) const fn layouts() -> [std::alloc::Layout; 2] {
+        [
+            std::alloc::Layout::new::<BodyComplete<A, E>>(),
+            std::alloc::Layout::new::<CloseComplete<A, E>>(),
+        ]
+    }
+
     /// Acquires the operation's physical entry, frame, and owner promises before invoking its business callback.
     pub(super) fn reserve(
         closing: &ScopeLink<E>,

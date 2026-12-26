@@ -11,12 +11,12 @@
 
 (def-app *cafe-app*
   (:budget
-    :memory (bytes 64 mb) :process-bytes (bytes 16 mb)
-    :workers 2 :max-concurrency 128 :panic-message-bytes (bytes 256 b)
+    :memory (bytes 256 mb) :process-bytes (bytes 16 mb)
+    :workers 2 :max-concurrency 16 :panic-message-bytes (bytes 256 b)
     :event-ring (:producers 16 :takers 4 :bytes (bytes 4 mb))
-    :tokio (:blocking-admission 32)
-    :server-pct 20 :html-pct 20 :sql-pct 20
-    :identity-pct 15 :web-pct 15 :otel-pct 5 :tracing-pct 5)
+    :tokio (:blocking-admission 16)
+    :server-pct 38 :html-pct 14 :sql-pct 14
+    :identity-pct 12 :web-pct 12 :otel-pct 5 :tracing-pct 5)
   (:settings
     :sql-tx-mode :concurrent
     :app-name    "full_stack_cafe")
@@ -77,25 +77,27 @@
     :orders.read :orders.place :orders.cancel :orders.collect
     :dashboard.view :orders.advance
     :admin.roles.manage :admin.accounts.manage)
-  (:websocket :ws-orders "/ws/orders"
-    :headers    (:x-cafe-ws "orders")
-    :on-message ws-orders-message)
+  (:websocket :ws-pickup-queue "/ws/pickup-queue"
+    :headers    (:x-cafe-ws "pickup-queue")
+    :on-message ws-pickup-queue-message)
 
   ;; Root Locale Redirect
   (:route :root-redirect "/" :get cafe-root-redirect :public True)
 
-  ;; Identity Auth & Antiforgery API (immutable `MerResponse` with custom status/Cache-Control)
+  ;; Identity Auth & Antiforgery API (immutable `RingResponse` with custom status/Cache-Control)
   (:route :identity-register "/identity/register" :post identity-register-view :public True :csrf False)
   (:route :identity-login    "/identity/login"    :post identity-login-view    :public True :csrf False)
   (:route :identity-csrf     "/identity/csrf"     :get  identity-csrf-view     :public True)
   (:route :identity-logout   "/identity/logout"   :post identity-logout-view   :public True :csrf True)
 
-  ;; Orders, Pickup, Barista, & Datastar SSE Telemetry
+  ;; Orders, Pickup, Barista, & Datastar SSE Live Updates
   (:route :orders "/orders"
     (:view :get  list-orders-view :permission :orders.read  :csrf False :renderer :json)
     (:view :post place-order-view :permission :orders.place :csrf True))
   (:route :orders-cancel     "/orders/cancel"            :post cancel-order-view     :permission :orders.cancel  :csrf True :renderer :json)
   (:route :pickup-collect    "/pickup/collect"           :post collect-order-view    :permission :orders.collect :csrf True)
+  (:route :pickup-orders-stream "/{lang}/pickup/orders/stream" :get pickup-orders-stream-view :permission :orders.read)
+  (:route :pickup-board-stream  "/{lang}/pickup/board/stream"  :get pickup-board-stream-view  :permission :orders.read)
   (:route :dashboard-stream  "/dashboard/stream"         :get  dashboard-stream-view :permission :dashboard.view)
   (:route :dashboard-advance "/dashboard/orders/advance" :post advance-order-view    :permission :orders.advance :csrf True :renderer :json)
 
@@ -103,15 +105,15 @@
   (:route :admin-roles "/admin/roles"
     (:view :get  admin-list-roles-view  :permission :admin.roles.manage :csrf False :renderer :json)
     (:view :post admin-create-role-view :permission :admin.roles.manage :csrf True))
-  (:route :admin-roles-rename           "/admin/roles/rename"           :post admin-rename-role-view       :permission :admin.roles.manage    :csrf True  :renderer :json)
-  (:route :admin-roles-delete           "/admin/roles/delete"           :post admin-delete-role-view       :permission :admin.roles.manage    :csrf True  :renderer :json)
-  (:route :admin-roles-claims-add       "/admin/roles/claims/add"       :post admin-add-role-claim-view    :permission :admin.roles.manage    :csrf True  :renderer :json)
-  (:route :admin-roles-claims-remove    "/admin/roles/claims/remove"    :post admin-remove-role-claim-view :permission :admin.roles.manage    :csrf True  :renderer :json)
+  (:route :admin-roles-rename           "/admin/roles/rename"           :post admin-rename-role-view       :permission :admin.roles.manage    :csrf True)
+  (:route :admin-roles-delete           "/admin/roles/delete"           :post admin-delete-role-view       :permission :admin.roles.manage    :csrf True)
+  (:route :admin-roles-claims-add       "/admin/roles/claims/add"       :post admin-add-role-claim-view    :permission :admin.roles.manage    :csrf True)
+  (:route :admin-roles-claims-remove    "/admin/roles/claims/remove"    :post admin-remove-role-claim-view :permission :admin.roles.manage    :csrf True)
   (:route :admin-accounts               "/admin/accounts"               :get  admin-list-accounts-view     :permission :admin.accounts.manage :csrf False :renderer :json)
-  (:route :admin-accounts-roles-assign  "/admin/accounts/roles/assign"  :post admin-assign-user-role-view  :permission :admin.accounts.manage :csrf True  :renderer :json)
-  (:route :admin-accounts-roles-revoke  "/admin/accounts/roles/revoke"  :post admin-revoke-user-role-view  :permission :admin.accounts.manage :csrf True  :renderer :json)
-  (:route :admin-accounts-claims-add    "/admin/accounts/claims/add"    :post admin-add-user-claim-view    :permission :admin.accounts.manage :csrf True  :renderer :json)
-  (:route :admin-accounts-claims-remove "/admin/accounts/claims/remove" :post admin-remove-user-claim-view :permission :admin.accounts.manage :csrf True  :renderer :json)
+  (:route :admin-accounts-roles-assign  "/admin/accounts/roles/assign"  :post admin-assign-user-role-view  :permission :admin.accounts.manage :csrf True)
+  (:route :admin-accounts-roles-revoke  "/admin/accounts/roles/revoke"  :post admin-revoke-user-role-view  :permission :admin.accounts.manage :csrf True)
+  (:route :admin-accounts-claims-add    "/admin/accounts/claims/add"    :post admin-add-user-claim-view    :permission :admin.accounts.manage :csrf True)
+  (:route :admin-accounts-claims-remove "/admin/accounts/claims/remove" :post admin-remove-user-claim-view :permission :admin.accounts.manage :csrf True)
 
   ;; Localized `@ui-sdk/web` SSR Pages (`:renderer :html`, auto `{lang}` predicate + pregenerator!)
   (:route :home                "/{lang}"                :get home-page-view           :public True :renderer :html)

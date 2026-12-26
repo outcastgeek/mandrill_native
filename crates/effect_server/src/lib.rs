@@ -100,7 +100,7 @@ mod body;
 mod endpoint;
 mod host;
 mod input;
-mod partition_demand;
+pub mod partition_demand;
 pub use partition_demand::PartitionDemand;
 mod prepared_body_completion;
 #[allow(dead_code)] // Connection settlement wiring is not yet connected to the host.

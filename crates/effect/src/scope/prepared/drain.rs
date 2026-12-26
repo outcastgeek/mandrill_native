@@ -285,6 +285,7 @@ impl<A: Send + 'static, E: Send + 'static, V: Send + 'static> PreparedScopeClose
         const CLOSE_PANIC_SITES: usize = 1;
         let (pending, complete) =
             FutureReservation::<WaitOutcome<E>, ScopeCloseStatus, E>::layouts();
+        let [body_complete, close_complete] = super::start::CloseFrames::<A, E>::layouts();
         let layouts = [
             Layout::new::<Drain<A, E, V>>(),
             Layout::new::<Resume<A, E, V>>(),
@@ -293,6 +294,8 @@ impl<A: Send + 'static, E: Send + 'static, V: Send + 'static> PreparedScopeClose
             PreparedCloseWait::<E>::layout::<V>(),
             pending,
             complete,
+            body_complete,
+            close_complete,
         ];
         let size = layouts.iter().map(Layout::size).max().unwrap_or(0);
         let align = layouts.iter().map(Layout::align).max().unwrap_or(1);

@@ -82,6 +82,8 @@
 (defconstant +mandrill-event-cms-capability-call+ 20)
 (defconstant +mandrill-event-otel-flush-complete+ 21)
 (defconstant +mandrill-event-ping-complete+ 22)
+(defconstant +mandrill-event-ws-ping+ 23)
+(defconstant +mandrill-event-ws-pong+ 24)
 
 ;; `MandrillSqlTxMode` & `MandrillSqlParamKind` (`#[repr(u32)]`)
 (defconstant +mandrill-sql-tx-concurrent+ 0)
@@ -120,6 +122,9 @@
 (defconstant +mandrill-grant-permission+ 3)
 (defconstant +mandrill-grant-role+ 4)
 (defconstant +mandrill-grant-scope+ 5)
+(defconstant +mandrill-cookie-same-site-lax+ 0)
+(defconstant +mandrill-cookie-same-site-strict+ 1)
+(defconstant +mandrill-cookie-same-site-none+ 2)
 (defconstant +mandrill-cms-cap-query-list+ 0)
 (defconstant +mandrill-cms-cap-query-detail+ 1)
 (defconstant +mandrill-cms-cap-execute-command+ 2)
@@ -133,11 +138,17 @@
 (defconstant +mandrill-cms-flag-attachments+ 2)
 (defconstant +mandrill-cms-flag-public-seo+ 4)
 
-;; HTTP, Web Security, & OTel flags/kinds
+;; HTTP, EventRing, Web Security, & OTel flags/kinds
+(defconstant +mandrill-event-flag-none+ 0)
+(defconstant +mandrill-event-flag-sql-rowset+ 1)
+(defconstant +mandrill-event-flag-sql-tx+ 2)
+(defconstant +mandrill-event-flag-sql-exec-summary+ 3)
+(defconstant +mandrill-event-flag-sql-migration-plan+ 4)
 (defconstant +mandrill-route-flag-traverse+ 1)
 (defconstant +mandrill-route-flag-websocket+ 2)
 (defconstant +mandrill-response-flag-stream+ 1)
 (defconstant +mandrill-response-flag-sse+ 2)
+(defconstant +mandrill-response-flag-ws-custom-ping+ 4)
 (defconstant +mandrill-web-flag-csp-nonce+ 1)
 (defconstant +mandrill-web-flag-hsts+ 2)
 (defconstant +mandrill-web-flag-compression+ 4)
@@ -363,6 +374,17 @@
   (description (:struct mandrill-borrowed-slice))
   (up-sql (:struct mandrill-borrowed-slice))
   (down-sql (:struct mandrill-borrowed-slice)))
+
+(cffi:defcstruct mandrill-identity-config
+  (auth-cookie-name (:struct mandrill-borrowed-slice))
+  (flash-cookie-name (:struct mandrill-borrowed-slice))
+  (cookie-path (:struct mandrill-borrowed-slice))
+  (session-ttl-secs :int64)
+  (recent-auth-window-secs :int64)
+  (pbkdf2-iterations :uint32)
+  (cookie-same-site :uint32)
+  (cookie-secure :uint32)
+  (lockout-on-failure :uint32))
 
 (cffi:defcstruct mandrill-identity-auth-ctx
   (is-authenticated :uint32)

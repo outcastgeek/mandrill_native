@@ -180,6 +180,14 @@ pub fn process<R: HasBlockingExecutor + Send + Sync + 'static>(
 ) -> Effect<RuntimeSnapshot, std::io::Error, R> {
     effect_try_blocking! { body: move |_| native_process(&tracker), on_error: |error| error, }
 }
+
+/// Synchronously capture a [`RuntimeSnapshot`] of the current native OS process.
+///
+/// # Errors
+/// Returns the native POSIX `getrusage` I/O failure if process resource observation fails.
+pub fn snapshot_process(tracker: &OperationTracker) -> Result<RuntimeSnapshot, std::io::Error> {
+    native_process(tracker)
+}
 /// Native POSIX getrusage observes the current process; unsafe pointers remain
 /// confined to initialized libc storage and checked syscall acknowledgment.
 #[cfg(unix)]

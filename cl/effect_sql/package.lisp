@@ -231,6 +231,7 @@
    #:def-insert
    #:def-update
    #:def-delete
+   #:tx-query
    #:tx-query-one
    #:tx-exec
    #:pool-query

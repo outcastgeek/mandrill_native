@@ -1,109 +1,135 @@
 {
   "../../../examples/full_stack_cafe/client/node_modules/@ui-sdk/core/dist/foundation/popups/sheet-presentation.js": {
-    "file": "js/sheet-presentation.C_rhgIIC.js",
+    "file": "js/sheet-presentation.BuhGItp3.js",
     "name": "sheet-presentation",
     "src": "../../../examples/full_stack_cafe/client/node_modules/@ui-sdk/core/dist/foundation/popups/sheet-presentation.js",
     "isDynamicEntry": true,
     "imports": [
-      "_cafe_agent.B75pyZb3.js",
+      "_cafe_agent.EAgc0yig.js",
       "../../../examples/full_stack_cafe/client/node_modules/@ui-sdk/core/dist/foundation/popups/sheet.js"
     ]
   },
   "../../../examples/full_stack_cafe/client/node_modules/@ui-sdk/core/dist/foundation/popups/sheet.js": {
-    "file": "js/sheet.CbHdxml8.js",
+    "file": "js/sheet.C5yCoQEY.js",
     "name": "sheet",
     "src": "../../../examples/full_stack_cafe/client/node_modules/@ui-sdk/core/dist/foundation/popups/sheet.js",
     "isDynamicEntry": true,
     "imports": [
-      "_cafe_agent.B75pyZb3.js"
+      "_cafe_agent.EAgc0yig.js"
     ]
   },
-  "_cafe_agent.B75pyZb3.js": {
-    "file": "js/cafe_agent.B75pyZb3.js",
+  "_cafe_agent.EAgc0yig.js": {
+    "file": "js/cafe_agent.EAgc0yig.js",
     "name": "cafe_agent",
     "dynamicImports": [
       "../../../examples/full_stack_cafe/client/node_modules/@ui-sdk/core/dist/foundation/popups/sheet-presentation.js",
       "../../../examples/full_stack_cafe/client/node_modules/@ui-sdk/core/dist/foundation/popups/sheet.js"
     ]
   },
-  "_order_bag.mwktxOM9.js": {
-    "file": "js/order_bag.mwktxOM9.js",
-    "name": "order_bag",
+  "_datastar_sse.CEUyHEAs.js": {
+    "file": "js/datastar_sse.CEUyHEAs.js",
+    "name": "datastar_sse"
+  },
+  "_live_queue.CpD7Zi_d.js": {
+    "file": "js/live_queue.CpD7Zi_d.js",
+    "name": "live_queue",
     "imports": [
-      "_ui_boot.BYjoVKsi.js"
+      "_ui_boot.C5KobDv2.js"
     ]
   },
-  "_ui_boot.BYjoVKsi.js": {
-    "file": "js/ui_boot.BYjoVKsi.js",
+  "_order_bag.v86bPaeF.js": {
+    "file": "js/order_bag.v86bPaeF.js",
+    "name": "order_bag",
+    "imports": [
+      "_ui_boot.C5KobDv2.js"
+    ]
+  },
+  "_ui_boot.C5KobDv2.js": {
+    "file": "js/ui_boot.C5KobDv2.js",
     "name": "ui_boot",
     "imports": [
-      "_cafe_agent.B75pyZb3.js"
+      "_cafe_agent.EAgc0yig.js"
+    ]
+  },
+  "assets/js/admin.js": {
+    "file": "js/admin.mfeplmcv.js",
+    "name": "admin",
+    "src": "assets/js/admin.js",
+    "isEntry": true,
+    "imports": [
+      "_cafe_agent.EAgc0yig.js"
     ]
   },
   "assets/js/auth.js": {
-    "file": "js/auth.BOYvzUNE.js",
+    "file": "js/auth.vJte1BW0.js",
     "name": "auth",
     "src": "assets/js/auth.js",
     "isEntry": true,
     "imports": [
-      "_ui_boot.BYjoVKsi.js",
-      "_cafe_agent.B75pyZb3.js"
+      "_ui_boot.C5KobDv2.js",
+      "_cafe_agent.EAgc0yig.js"
     ]
   },
   "assets/js/dashboard.js": {
-    "file": "js/dashboard.BxFuYzgX.js",
+    "file": "js/dashboard.B6l896OU.js",
     "name": "dashboard",
     "src": "assets/js/dashboard.js",
     "isEntry": true,
     "imports": [
-      "_ui_boot.BYjoVKsi.js",
-      "_cafe_agent.B75pyZb3.js"
+      "_ui_boot.C5KobDv2.js",
+      "_cafe_agent.EAgc0yig.js",
+      "_datastar_sse.CEUyHEAs.js"
     ]
   },
   "assets/js/home.js": {
-    "file": "js/home.BGq7JM73.js",
+    "file": "js/home.DTU66xUt.js",
     "name": "home",
     "src": "assets/js/home.js",
     "isEntry": true,
     "imports": [
-      "_ui_boot.BYjoVKsi.js",
-      "_cafe_agent.B75pyZb3.js",
-      "_order_bag.mwktxOM9.js"
+      "_cafe_agent.EAgc0yig.js",
+      "_live_queue.CpD7Zi_d.js",
+      "_order_bag.v86bPaeF.js",
+      "_ui_boot.C5KobDv2.js"
     ]
   },
   "assets/js/menu.js": {
-    "file": "js/menu.3lhN4D-l.js",
+    "file": "js/menu.DocP3GqU.js",
     "name": "menu",
     "src": "assets/js/menu.js",
     "isEntry": true,
     "imports": [
-      "_cafe_agent.B75pyZb3.js",
-      "_order_bag.mwktxOM9.js",
-      "_ui_boot.BYjoVKsi.js"
+      "_cafe_agent.EAgc0yig.js",
+      "_live_queue.CpD7Zi_d.js",
+      "_order_bag.v86bPaeF.js",
+      "_ui_boot.C5KobDv2.js"
     ]
   },
   "assets/js/pickup.js": {
-    "file": "js/pickup.CWWGdVAr.js",
+    "file": "js/pickup.BLIVWx7C.js",
     "name": "pickup",
     "src": "assets/js/pickup.js",
     "isEntry": true,
     "imports": [
-      "_ui_boot.BYjoVKsi.js",
-      "_order_bag.mwktxOM9.js",
-      "_cafe_agent.B75pyZb3.js"
+      "_ui_boot.C5KobDv2.js",
+      "_cafe_agent.EAgc0yig.js",
+      "_datastar_sse.CEUyHEAs.js",
+      "_live_queue.CpD7Zi_d.js"
     ]
   },
   "assets/js/pickup_stream.js": {
-    "file": "js/pickup_stream.Bex_Tqdl.js",
+    "file": "js/pickup_stream.BpACMrex.js",
     "name": "pickup_stream",
     "src": "assets/js/pickup_stream.js",
     "isEntry": true,
     "imports": [
-      "_cafe_agent.B75pyZb3.js"
+      "_ui_boot.C5KobDv2.js",
+      "_cafe_agent.EAgc0yig.js",
+      "_datastar_sse.CEUyHEAs.js"
     ]
   },
   "assets/styles/cafe.css": {
-    "file": "css/styles.ImOeojsZ.css",
+    "file": "css/styles.2QV0h2wF.css",
     "src": "assets/styles/cafe.css",
     "isEntry": true
   }

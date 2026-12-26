@@ -27,7 +27,12 @@
   (trace-id-lo 0 :type (unsigned-byte 64))
   (headers nil :type list)
   (captures nil :type list)
-  (body (make-array 0 :element-type '(unsigned-byte 8)) :type (simple-array (unsigned-byte 8) (*))))
+  (body (make-array 0 :element-type '(unsigned-byte 8)) :type (simple-array (unsigned-byte 8) (*)))
+  (server-port 0 :type (unsigned-byte 16))
+  (is-websocket nil :type boolean)
+  (secure-transport nil :type boolean)
+  (remote-addr "" :type string)
+  (protocol "HTTP/1.1" :type string))
 
 ;; Raw C-ABI Entrypoints (`c_api_web_html.rs`) --------------------------------
 
@@ -178,6 +183,15 @@
 
 (def-rt-cfun "mandrill_ws_send_text" %ws-send-text
   ((runtime :pointer) (conn-id :uint64) (text-ptr :pointer) (text-len mandrill-usize)))
+
+(def-rt-cfun "mandrill_ws_send_bytes" %ws-send-bytes
+  ((runtime :pointer) (conn-id :uint64) (data-ptr :pointer) (data-len mandrill-usize)))
+
+(def-rt-cfun "mandrill_ws_send_ping" %ws-send-ping
+  ((runtime :pointer) (conn-id :uint64) (data-ptr :pointer) (data-len mandrill-usize)))
+
+(def-rt-cfun "mandrill_ws_send_pong" %ws-send-pong
+  ((runtime :pointer) (conn-id :uint64) (data-ptr :pointer) (data-len mandrill-usize)))
 
 (def-rt-cfun "mandrill_ws_close" %ws-close
   ((runtime :pointer) (conn-id :uint64) (close-code :uint16)
@@ -349,6 +363,10 @@
   (with-foreign-slices ((h-ptr h-len host-header) (o-ptr o-len origin-or-referer))
     (%server-check-same-origin h-ptr h-len o-ptr o-len)))
 
+(defun %read-u16-le (octets pos)
+  (logior (aref octets pos)
+          (ash (aref octets (+ pos 1)) 8)))
+
 (defun %read-u32-le (octets pos)
   (logior (aref octets pos)
           (ash (aref octets (+ pos 1)) 8)
@@ -361,7 +379,11 @@
 
 (defun %decode-request-snapshot (octets)
   (let ((pos 0))
-    (labels ((take-u32 ()
+    (labels ((take-u8 ()
+               (prog1 (aref octets pos) (incf pos 1)))
+             (take-u16 ()
+               (prog1 (%read-u16-le octets pos) (incf pos 2)))
+             (take-u32 ()
                (prog1 (%read-u32-le octets pos) (incf pos 4)))
              (take-u64 ()
                (prog1 (%read-u64-le octets pos) (incf pos 8)))
@@ -389,12 +411,19 @@
              (locale-tag (take-str))
              (headers (take-pairs))
              (captures (take-pairs))
-             (body (take-bytes)))
+             (body (take-bytes))
+             (server-port (take-u16))
+             (is-websocket (not (zerop (take-u8))))
+             (secure-transport (not (zerop (take-u8))))
+             (remote-addr (take-str))
+             (protocol (take-str)))
         (make-http-request-snapshot-info
          :request-id req-id :route-id route-id :method method :path path :query query
          :csp-nonce csp-nonce :locale-tag locale-tag
          :trace-id-hi trace-hi :trace-id-lo trace-lo
-         :headers headers :captures captures :body body)))))
+         :headers headers :captures captures :body body
+         :server-port server-port :is-websocket is-websocket
+         :secure-transport secure-transport :remote-addr remote-addr :protocol protocol)))))
 
 (defun http-request-snapshot (runtime request-id &key (capacity 0))
   "Fetch entire active HTTP request (`head` + `headers` + `captures` + `body`) in ONE Rust FFI call."
@@ -527,6 +556,21 @@ Returns `(values status http-status header-alist body)`."
   "Queue an outbound RFC 6455 UTF-8 text frame on upgraded WebSocket session CONN-ID."
   (with-utf8-foreign-slice (t-ptr t-len text)
     (%ws-send-text runtime conn-id t-ptr t-len)))
+
+(defun ws-send-bytes (runtime conn-id octets)
+  "Queue an outbound RFC 6455 binary frame on upgraded WebSocket session CONN-ID."
+  (with-bytes-foreign-slice (d-ptr d-len octets)
+    (%ws-send-bytes runtime conn-id d-ptr d-len)))
+
+(defun ws-send-ping (runtime conn-id &optional octets)
+  "Queue an outbound RFC 6455 Ping control frame (<= 125 bytes) on CONN-ID."
+  (with-bytes-foreign-slice (d-ptr d-len (or octets (make-array 0 :element-type '(unsigned-byte 8))))
+    (%ws-send-ping runtime conn-id d-ptr d-len)))
+
+(defun ws-send-pong (runtime conn-id &optional octets)
+  "Queue an outbound RFC 6455 Pong control frame (<= 125 bytes) on CONN-ID."
+  (with-bytes-foreign-slice (d-ptr d-len (or octets (make-array 0 :element-type '(unsigned-byte 8))))
+    (%ws-send-pong runtime conn-id d-ptr d-len)))
 
 (defun ws-close (runtime conn-id close-code &optional (reason ""))
   "Queue an outbound RFC 6455 Close control frame (CLOSE-CODE + UTF-8 REASON) on CONN-ID."

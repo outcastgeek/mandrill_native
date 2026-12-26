@@ -50,7 +50,11 @@
    #:+mandrill-event-ws-connect+
    #:+mandrill-event-ws-message-text+
    #:+mandrill-event-ws-message-bytes+
-   #:+mandrill-event-ws-disconnect+)
+   #:+mandrill-event-ws-disconnect+
+   #:+mandrill-event-ws-ping+
+   #:+mandrill-event-ws-pong+
+   #:+mandrill-event-http-client-disconnect+
+   #:read-foreign-octets)
   (:export
    ;; Coalton bridge hooks registered at load time by exit.lisp / effect.lisp / capabilities.lisp
    #:*coalton-unit*
@@ -323,7 +327,11 @@
    #:+mandrill-event-ws-connect+
    #:+mandrill-event-ws-message-text+
    #:+mandrill-event-ws-message-bytes+
-   #:+mandrill-event-ws-disconnect+))
+   #:+mandrill-event-ws-disconnect+
+   #:+mandrill-event-ws-ping+
+   #:+mandrill-event-ws-pong+
+   #:+mandrill-event-http-client-disconnect+
+   #:read-foreign-octets))
 
 (defpackage #:effect
   (:use #:coalton #:coalton-prelude)

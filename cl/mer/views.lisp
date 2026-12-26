@@ -30,7 +30,7 @@
   (:vc-require-csrf    (:opt :bool)          :accessor view-config-require-csrf?)
   (:vc-http-cache      (:opt HttpCacheSpec))
   (:vc-predicates      (:list ViewPredicate) :accessor view-config-predicates)
-  (:vc-handler         ((MerRequest :ctx) -> (eff:Effect :r MerError MerResponse))
+  (:vc-handler         ((MerRequest :ctx) -> (eff:Effect :r MerError (ring:RingResponse :r)))
                        :accessor view-config-handler))
 
 (eff:def-record (ViewDeriverSpec :r :ctx) (:make %make-view-deriver-spec)
@@ -38,8 +38,8 @@
   (:vds-over  (:list :string) :accessor deriver-over)
   (:vds-under (:list :string) :accessor deriver-under)
   (:vds-apply ((ViewConfig :r :ctx)
-               * ((MerRequest :ctx) -> (eff:Effect :r MerError MerResponse))
-               -> ((MerRequest :ctx) -> (eff:Effect :r MerError MerResponse)))
+               * ((MerRequest :ctx) -> (eff:Effect :r MerError (ring:RingResponse :r)))
+               -> ((MerRequest :ctx) -> (eff:Effect :r MerError (ring:RingResponse :r))))
               :accessor deriver-apply))
 
 (coalton-toplevel
@@ -57,7 +57,7 @@
 (eff:def-record (ExceptionViewEntry :r :ctx) (:make make-exception-view-entry :accessors cl:nil)
   (:ev-kind       ExceptionKind)
   (:ev-predicates (:list ViewPredicate))
-  (:ev-handler    ((MerRequest :ctx) * MerError -> (eff:Effect :r MerError MerResponse))))
+  (:ev-handler    ((MerRequest :ctx) * MerError -> (eff:Effect :r MerError (ring:RingResponse :r)))))
 
 (eff:def-record (ExceptionViewTable :r :ctx) (:make make-exception-view-table :accessors cl:nil)
   (:evt-entries (:list (ExceptionViewEntry :r :ctx))))
@@ -71,7 +71,7 @@
   (:mrs-views               (:list (ViewConfig :r :ctx)))
   (:mrs-tweens              (:list (TweenSpec :r :ctx)))
   (:mrs-derivers            (:list (ViewDeriverSpec :r :ctx)))
-  (:mrs-renderers           RendererRegistry)
+  (:mrs-renderers           (RendererRegistry :r))
   (:mrs-subscribers         (:list (SubscriberEntry :r)))
   (:mrs-exc-views           (ExceptionViewTable :r :ctx))
   (:mrs-default-permission  (:opt :string))
@@ -336,7 +336,7 @@
 
   (declare %find-matching-exception-entry
            (ExceptionKind * (List (ExceptionViewEntry :r :ctx)) * (MerRequest :ctx)
-            -> (Optional ((MerRequest :ctx) * MerError -> (eff:Effect :r MerError MerResponse)))))
+            -> (Optional ((MerRequest :ctx) * MerError -> (eff:Effect :r MerError (ring:RingResponse :r))))))
   (define (%find-matching-exception-entry target-kind entries req)
     (match entries
       ((Nil) None)
@@ -346,7 +346,7 @@
            (Some (.ev-handler entry))
            (%find-matching-exception-entry target-kind rest req)))))
 
-  (declare dispatch-exception-view ((ExceptionViewTable :r :ctx) * (MerRequest :ctx) * MerError -> (eff:Effect :r MerError MerResponse)))
+  (declare dispatch-exception-view ((ExceptionViewTable :r :ctx) * (MerRequest :ctx) * MerError -> (eff:Effect :r MerError (ring:RingResponse :r))))
   (define (dispatch-exception-view table req err)
     (let ((target-kind (%error->exception-kind err))
           (entries (.evt-entries table))
@@ -368,8 +368,8 @@
                        (_ <- (%fire-before-render-bag subs req "exception"))
                        (r-ren <- (render-thunk))
                        (eff:eff-succeed
-                        (if (== (response-status r-ren) 200)
-                            (response-with-status r-ren (mer-error-status err))
+                        (if (== (ring:response-status r-ren) 200)
+                            (ring:response-with-status r-ren (mer-error-status err))
                             r-ren))))
                     (_ (eff:eff-succeed resp0))))
                 (eff:eff-succeed resp1)))))
@@ -417,7 +417,7 @@
 
   ;; Unified Runtime Router State & Request-Bound Service Builders -------------
 
-  (declare %make-mer-router-state ((List (ViewConfig :r :ctx)) * (List (TweenSpec :r :ctx)) * (List (ViewDeriverSpec :r :ctx)) * RendererRegistry * (List (SubscriberEntry :r)) * (ExceptionViewTable :r :ctx) * (Optional String) * CsrfOptions * (Optional ((MerRequest :ctx) * String -> (eff:Effect :r MerError AclDecision))) * (Optional (CsrfOptions * (MerRequest :ctx) -> (eff:Effect :r MerError Unit))) * (Optional ((MerRequest :ctx) -> (eff:Effect :r MerError (MerRequest :ctx)))) -> (MerRouterState :r :ctx)))
+  (declare %make-mer-router-state ((List (ViewConfig :r :ctx)) * (List (TweenSpec :r :ctx)) * (List (ViewDeriverSpec :r :ctx)) * (RendererRegistry :r) * (List (SubscriberEntry :r)) * (ExceptionViewTable :r :ctx) * (Optional String) * CsrfOptions * (Optional ((MerRequest :ctx) * String -> (eff:Effect :r MerError AclDecision))) * (Optional (CsrfOptions * (MerRequest :ctx) -> (eff:Effect :r MerError Unit))) * (Optional ((MerRequest :ctx) -> (eff:Effect :r MerError (MerRequest :ctx)))) -> (MerRouterState :r :ctx)))
   (define (%make-mer-router-state views tweens derivers renderers subscribers exc-views
                                   default-permission csrf-opts permits-fn csrf-verify-fn traverser)
     (MerRouterState views tweens derivers renderers subscribers exc-views
@@ -504,8 +504,16 @@
       ((Nil) resp)
       ((Cons pair rest)
        (%append-response-headers
-        (response-with-header resp (srv:header-pair-name pair) (srv:header-pair-value pair))
+        (if (== (str:downcase (srv:header-pair-name pair)) "content-type")
+            resp
+            (ring:response-with-header resp (srv:header-pair-name pair) (srv:header-pair-value pair)))
         rest))))
+
+  (define (%append-response-cookies resp extra-cookies)
+    (match extra-cookies
+      ((Nil) resp)
+      ((Cons ck rest)
+       (%append-response-cookies (ring:response-with-cookie resp ck) rest))))
 
   (declare %built-in-deriver-specs ((MerRouterState :r :ctx) -> (List (ViewDeriverSpec :r :ctx))))
   (define (%built-in-deriver-specs router)
@@ -580,19 +588,19 @@
                 (fn (resp)
                   (let* ((has-cc? (eff:opt-some?
                                    (eff:find-by (fn (h) (== (str:downcase (srv:header-pair-name h)) "cache-control"))
-                                                (response-headers resp))))
+                                                (ring:response-headers resp))))
                          (has-vary? (eff:opt-some?
                                      (eff:find-by (fn (h) (== (str:downcase (srv:header-pair-name h)) "vary"))
-                                                  (response-headers resp))))
+                                                  (ring:response-headers resp))))
                          (has-auth? (or (eff:opt-some? (req-header req "cookie"))
                                         (eff:opt-some? (req-header req "authorization"))))
                          (cc-val (cond
                                    ((and priv? has-auth?) "private, no-store")
                                    ((== secs 0)           "no-cache, no-store, must-revalidate")
                                    (True                  (eff:cat "max-age=" (eff:u64->string secs)))))
-                         (resp1 (if has-cc? resp (response-with-header resp "Cache-Control" cc-val))))
+                         (resp1 (if has-cc? resp (ring:response-with-header resp "cache-control" cc-val))))
                     (if (and (eff:non-empty? vary) (not has-vary?))
-                        (response-with-header resp1 "Vary" vary)
+                        (ring:response-with-header resp1 "vary" vary)
                         resp1)))
                 (next req))))))))
 
@@ -620,19 +628,21 @@
                       (merged <- (eff:eff-sync (fn () (%read-globals-from-bag globals-bag))))
                       (render-to-response (.mrs-renderers router) ren-name (RendererInput txt merged))))
                    ((None)
-                    (do
-                      (body-str <-
-                        (match (response-body-string raw-resp)
-                          ((Ok s)    (eff:eff-succeed s))
-                          ((Err msg) (eff:eff-fail (HttpInternalServerError
-                                                    (eff:cat "rendered deriver failed UTF-8 body decode: " msg))))))
-                      (merged <- (eff:eff-sync (fn () (%read-globals-from-bag globals-bag))))
-                      (render-to-response (.mrs-renderers router) ren-name (RendererInput body-str merged))))))
+                    (match (ring:response-body-string raw-resp)
+                      ((Ok body-str)
+                       (do
+                         (merged <- (eff:eff-sync (fn () (%read-globals-from-bag globals-bag))))
+                         (render-to-response (.mrs-renderers router) ren-name (RendererInput body-str merged))))
+                      ((Err _)
+                       (eff:eff-succeed raw-resp))))))
                (let status-preserved =
-                 (if (== (response-status raw-resp) 200)
+                 (if (== (ring:response-status raw-resp) 200)
                      rendered-resp
-                     (response-with-status rendered-resp (response-status raw-resp))))
-               (let with-raw-hdrs = (%append-response-headers status-preserved (response-headers raw-resp)))
+                     (ring:response-with-status rendered-resp (ring:response-status raw-resp))))
+               (let with-raw-hdrs =
+                 (%append-response-cookies
+                  (%append-response-headers status-preserved (ring:response-headers raw-resp))
+                  (ring:response-cookies raw-resp)))
                (eff:eff-succeed with-raw-hdrs)))))))
 
      ;; 7. decorated & 8. user-view
@@ -728,13 +738,13 @@
       ((Nil) base)
       ((Cons c rest) (%merge-custom-derivers rest (%merge-custom-deriver c base)))))
 
-  (declare %fold-derivers ((List (ViewDeriverSpec :r :ctx)) * (ViewConfig :r :ctx) * ((MerRequest :ctx) -> (eff:Effect :r MerError MerResponse)) -> ((MerRequest :ctx) -> (eff:Effect :r MerError MerResponse))))
+  (declare %fold-derivers ((List (ViewDeriverSpec :r :ctx)) * (ViewConfig :r :ctx) * ((MerRequest :ctx) -> (eff:Effect :r MerError (ring:RingResponse :r))) -> ((MerRequest :ctx) -> (eff:Effect :r MerError (ring:RingResponse :r)))))
   (define (%fold-derivers ordered-derivers cfg inner-handler)
     (match ordered-derivers
       ((Nil) inner-handler)
       ((Cons d rest) ((.vds-apply d) cfg (%fold-derivers rest cfg inner-handler)))))
 
-  (declare apply-view-derivers ((MerRouterState :r :ctx) * (ViewConfig :r :ctx) -> ((MerRequest :ctx) -> (eff:Effect :r MerError MerResponse))))
+  (declare apply-view-derivers ((MerRouterState :r :ctx) * (ViewConfig :r :ctx) -> ((MerRequest :ctx) -> (eff:Effect :r MerError (ring:RingResponse :r)))))
   (define (apply-view-derivers router cfg)
     (%fold-derivers (%merge-custom-derivers (.mrs-derivers router) (%built-in-deriver-specs router))
                     cfg (.vc-handler cfg)))
@@ -789,7 +799,7 @@
            (%split-tweens-around-excview rest over-acc (Cons tw under-acc))
            (%split-tweens-around-excview rest (Cons tw over-acc) under-acc)))))
 
-  (declare %build-router-tween-chain ((MerRouterState :r :ctx) * ((MerRequest :ctx) -> (eff:Effect :r MerError MerResponse)) -> ((MerRequest :ctx) -> (eff:Effect :r MerError MerResponse))))
+  (declare %build-router-tween-chain ((MerRouterState :r :ctx) * ((MerRequest :ctx) -> (eff:Effect :r MerError (ring:RingResponse :r))) -> ((MerRequest :ctx) -> (eff:Effect :r MerError (ring:RingResponse :r)))))
   (define (%build-router-tween-chain router main-handler)
     (let ((tweens (.mrs-tweens router)))
       (if (%tweens-contain-name? tween-excview tweens)
@@ -809,6 +819,7 @@
       (match (.mrs-db-config router)
         ((Some cfg) (mer-db:request-bind-db-config req cfg))
         ((None) Unit))
+      (request-bind-csrf-options req (.mrs-csrf-opts router))
       (match (.mrs-security-policy router)
         ((Some pol) (request-bind-security-policy req pol))
         ((None) Unit))
@@ -848,7 +859,7 @@
   (define (%run-finished-callbacks-eff req)
     (eff:eff-sync (fn () (run-finished-callbacks req))))
 
-  (declare dispatch-mer-request ((MerRouterState :r :ctx) * (MerRequest :ctx) -> (eff:Effect :r MerError MerResponse)))
+  (declare dispatch-mer-request ((MerRouterState :r :ctx) * (MerRequest :ctx) -> (eff:Effect :r MerError (ring:RingResponse :r))))
   (define (dispatch-mer-request router req)
     "Bind router services onto `req`, run full Pyramid lifecycle (`NewRequest` -> tweens ->
 route predicates -> per-route root `:factory` -> `BeforeTraversal` -> traversal -> `ContextFound`
@@ -908,9 +919,18 @@ route predicates -> per-route root `:factory` -> `BeforeTraversal` -> traversal 
 
 (coalton-toplevel
 
-  ;; Built-In Availability Probes & Prometheus Metrics Handlers ----------------
+  (declare router->ring-handler
+           ((MerRouterState :r :ctx) * (Void -> :ctx)
+            -> (ring:RingRequest -> (eff:Effect :r ring:RingError (ring:RingResponse :r)))))
+  (define (router->ring-handler router make-ctx)
+    "Lift a compiled Pyramid `MerRouterState` into a standard Ring Spec 1.5.1 `RingHandler`."
+    (fn (ring-req)
+      (eff:eff-map-error mer-error->ring-error
+                         (dispatch-mer-request router (request-from-ring ring-req (make-ctx))))))
 
-  (declare make-probes-liveness-handler (String -> ((MerRequest :ctx) -> (eff:Effect MerEnv MerError MerResponse))))
+  ;; Built-In Availability Probes, Prometheus Metrics, & WebSocket Handlers ----
+
+  (declare make-probes-liveness-handler (String -> ((MerRequest :ctx) -> (eff:Effect MerEnv MerError (ring:RingResponse MerEnv)))))
   (define (make-probes-liveness-handler service-name)
     "Built-in MER liveness probe returning structured JSON via Rust `JsonWriter`."
     (fn (req)
@@ -920,7 +940,7 @@ route predicates -> per-route root `:factory` -> `BeforeTraversal` -> traversal 
 
   (declare make-probes-readiness-handler
            (String * String * (Optional ((MerRequest :ctx) -> (eff:Effect MerEnv MerError Boolean)))
-            -> ((MerRequest :ctx) -> (eff:Effect MerEnv MerError MerResponse))))
+            -> ((MerRequest :ctx) -> (eff:Effect MerEnv MerError (ring:RingResponse MerEnv)))))
   (define (make-probes-readiness-handler service-name signal-name check-opt)
     "Built-in MER readiness probe running optional `check-opt` and returning HTTP 200 or 503 JSON."
     (fn (req)
@@ -939,9 +959,9 @@ route predicates -> per-route root `:factory` -> `BeforeTraversal` -> traversal 
                    (%ProbeResponseJson service-name "readiness"
                                        (if ok? "ok" "unavailable")
                                        ok? (not ok?) signals)))
-        (eff:eff-succeed (if ok? resp (response-with-status resp 503))))))
+        (eff:eff-succeed (if ok? resp (ring:response-with-status resp 503))))))
 
-  (declare make-metrics-scrape-handler (Void -> ((MerRequest :ctx) -> (eff:Effect MerEnv MerError MerResponse))))
+  (declare make-metrics-scrape-handler (Void -> ((MerRequest :ctx) -> (eff:Effect MerEnv MerError (ring:RingResponse MerEnv)))))
   (define (make-metrics-scrape-handler)
     "Built-in MER Prometheus `/metrics` scrape handler backed by Rust `web:web-prometheus-scrape`."
     (fn (_req)
@@ -949,16 +969,33 @@ route predicates -> per-route root `:factory` -> `BeforeTraversal` -> traversal 
         (body <- (eff:eff-map-error
                   (fn (e) (status-code->mer-error (web:web-error->status e) (web:web-error-message e)))
                   (web:web-prometheus-scrape)))
+        (eff:eff-succeed (%ring-ct-response 200 "text/plain; version=0.0.4; charset=utf-8" body)))))
+
+  (declare make-mer-ws-view-handler
+           ((List srv:HeaderPair)
+            * (Optional (U64 -> (eff:Effect MerEnv MerError Unit)))
+            * (Optional (U64 * String -> (eff:Effect MerEnv MerError Unit)))
+            * (Optional (U64 -> (eff:Effect MerEnv MerError Unit)))
+            -> ((MerRequest :ctx) -> (eff:Effect MerEnv MerError (ring:RingResponse MerEnv)))))
+  (define (make-mer-ws-view-handler hdrs on-conn-opt on-msg-opt on-cls-opt)
+    "Compile declarative `(:websocket ...)` callbacks into a standard Ring SPEC §3 `BodyWebSocket` response."
+    (let* ((ring-open (map (fn (f) (fn (sock) (eff:eff-map-error mer-error->ring-error (f (ring:ws-conn-id sock))))) on-conn-opt))
+           (ring-msg  (map (fn (f) (fn (sock txt) (eff:eff-map-error mer-error->ring-error (f (ring:ws-conn-id sock) txt)))) on-msg-opt))
+           (ring-cls  (map (fn (f) (fn (sock _code _reason) (eff:eff-map-error mer-error->ring-error (f (ring:ws-conn-id sock))))) on-cls-opt))
+           (listener  (ring::%make-ws-listener ring-open ring-msg None None None None ring-cls)))
+      (fn (_req)
         (eff:eff-succeed
-         (%make-mer-response 200 "text/plain; version=0.0.4; charset=utf-8" Nil
-                             (eff:octets-from-string body) srv:+response-flag-none+)))))
+         (ring:%build-ring-response
+          101 hdrs (ring:BodyWebSocket (ring:make-ws-upgrade-spec listener None)) None Nil)))))
 
   (declare %dispatch-and-commit-live-request
-           ((MerRouterState MerEnv :ctx) * U64 * (MerRequest :ctx) -> (eff:Effect MerEnv srv:ServerError Unit)))
+           ((MerRouterState MerEnv :ctx) * U64 * (MerRequest :ctx)
+            -> (eff:Effect MerEnv srv:ServerError
+                           (Optional (Tuple (ring:WsListener MerEnv) (Optional String))))))
   (define (%dispatch-and-commit-live-request router req-id req)
-    "Execute full Pyramid dispatch for a live TCP HTTP request and commit its response via `srv:respond-bytes`."
+    "Execute full Pyramid dispatch for a live/synthetic HTTP or WebSocket request and commit via `ring:commit-ring-response`."
     (eff:eff-flat-map
      (eff:eff-catch-all
       (dispatch-mer-request router req)
       (fn (err) (eff:eff-succeed (mer-error->response err))))
-     (fn (resp) (%commit-mer-response-default req-id resp)))))
+     (fn (resp) (ring:commit-ring-response req-id resp)))))

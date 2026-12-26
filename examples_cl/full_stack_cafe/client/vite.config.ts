@@ -14,6 +14,7 @@ export default defineConfig({
         pickup: "assets/js/pickup.js",
         pickup_stream: "assets/js/pickup_stream.js",
         dashboard: "assets/js/dashboard.js",
+        admin: "assets/js/admin.js",
       },
       output: {
         entryFileNames: "js/[name].[hash].js",

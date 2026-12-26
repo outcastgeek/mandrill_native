@@ -19,4 +19,11 @@ examples/*/public/static/
 *.db-shm
 *.db-wal
 mpkgs/asgi/.tools/
+*.fasl
+cl/formal/**/*.cert
+cl/formal/**/*.cert.out
+cl/formal/**/*.cert.time
+cl/formal/**/*.cert.dep
+cl/formal/**/*.cert.log
+cl/formal/**/*.port
 

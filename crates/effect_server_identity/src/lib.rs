@@ -170,6 +170,8 @@ pub use demand::{
 /// Typed native service composition and shared password-work admission.
 pub mod components;
 pub use components::BackendRoleClaimsSource;
+/// Host-neutral combined User+Role components, data-protection helpers, and curated re-exports.
+pub mod presets;
 /// Scoped HTTP route groups over the selected Identity definition and workflows.
 pub mod endpoints;
 /// Selected application delivery, notification, job and personal-data services.

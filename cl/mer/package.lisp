@@ -1,7 +1,8 @@
 ;;;; cl/mer/package.lisp
 ;;;;
-;;;; Unified package definitions for `cl/mer` (`#:mer-internal`, `#:mer`, `#:mer-db`,
-;;;; `#:mer-html`, `#:mer-i18n`, `#:mer-vite`, `#:mer-cli`, `#:mer-testing`, `#:mer/dsl`).
+;;;; Unified package definitions for `cl/mer` built directly on `cl/effect_ring` (`ring:`):
+;;;; `#:mer-internal`, `#:mer`, `#:mer-db`, `#:mer-html`, `#:mer-i18n`,
+;;;; `#:mer-vite`, `#:mer-cli`, `#:mer-testing`, and `#:mer/dsl`.
 
 (cl:in-package #:cl-user)
 
@@ -24,6 +25,9 @@
    #:*mer-resource-tree-traversers*
    #:*mer-route-pregenerators*
    #:*mer-view-renderers*
+   #:*mer-package-root-contexts*
+   #:register-package-root-context
+   #:lookup-package-root-context
    #:register-view-renderer
    #:lookup-view-renderer
    #:register-route-schema
@@ -52,6 +56,7 @@
    #:mer-app-spec-session-factory
    #:mer-app-spec-default-permission
    #:mer-app-spec-default-csrf-options
+   #:mer-app-spec-identity-config
    #:mer-app-spec-locale-negotiator
    #:mer-app-spec-db-config
    #:mer-app-spec-tweens-ordered
@@ -77,8 +82,9 @@
    #:mer-app-spec-introspector
    #:bootstrap-app-web-runtime!
    #:bootstrap-app-cms-runtime!
+   #:derive-app-default-locale
+   #:init-app-identity-runtime!
    #:%register-app-routes-and-pipeline!
-   #:%snapshot->mer-request
    #:%resolve-app-default-context
    #:mer-introspector
    #:make-mer-introspector
@@ -115,18 +121,20 @@
   (:use #:coalton #:coalton-prelude)
   (:shadow #:Traversable)
   (:local-nicknames
-   (#:mi #:mer-internal)
-   (#:eff #:effect)
-   (#:srv #:effect-server)
+   (#:mi   #:mer-internal)
+   (#:eff  #:effect)
+   (#:srv  #:effect-server)
+   (#:ring #:effect-ring)
+   (#:ri   #:effect-ring-internal)
    (#:html #:effect-html)
-   (#:sql #:effect-sql)
-   (#:id #:effect-server-identity)
-   (#:web #:effect-server-web)
-   (#:cms #:effect-cms)
+   (#:sql  #:effect-sql)
+   (#:id   #:effect-server-identity)
+   (#:web  #:effect-server-web)
+   (#:cms  #:effect-cms)
    (#:otel #:effect-otel)
-   (#:str #:coalton/string)
-   (#:lst #:coalton/list)
-   (#:opt #:coalton/optional))
+   (#:str  #:coalton/string)
+   (#:lst  #:coalton/list)
+   (#:opt  #:coalton/optional))
   (:import-from #:effect-server
    #:PipelineStageSpec
    #:pipeline-stage
@@ -135,8 +143,17 @@
    #:pipeline-stage-name
    #:pipeline-stage-key
    #:pipeline-stage-value)
+  (:import-from #:effect-ring
+   #:req-headers
+   #:req-header
+   #:req-body
+   #:decode-params
+   #:decode-body
+   #:decode-query
+   #:decode-path
+   #:def-handler)
   (:export
-   ;; --- Errors & Request / Response (`request.lisp`) ---
+   ;; --- Errors, Env, Request & Ring Interop (`request.lisp`) ---
    #:MerError
    #:HttpBadRequest
    #:HttpUnauthorized
@@ -157,6 +174,8 @@
    #:mer-error-status
    #:mer-error-message
    #:mer-error-location
+   #:mer-error->ring-error
+   #:ring-error->mer-error
    #:mer-error->response
    #:MerEnv
    #:mer-env
@@ -164,8 +183,14 @@
    #:mer-env-sql-pool
    #:mer-env-cancellation
    #:mer-env-locale-default
+   #:+key-mer-traversed+
+   #:+key-mer-subpath+
+   #:+key-mer-view-name+
    #:MerRequest
-   #:req
+   #:mer-req
+   #:request-ring
+   #:request-from-ring
+   #:wrap-ring-middleware
    #:request-id
    #:request-route-id
    #:request-route-name
@@ -190,6 +215,7 @@
    #:decode-params
    #:decode-body
    #:decode-query
+   #:decode-path
    #:request-trace-id-hi
    #:request-trace-id-lo
    #:request-context
@@ -213,24 +239,6 @@
    #:nullable-i64-from-opt
    #:runtime-counter-inc!
    #:runtime-counter-get
-   #:MerResponse
-   #:resp
-   #:response-status
-   #:response-content-type
-   #:response-headers
-   #:response-body
-   #:response-body-string
-   #:response-flags
-   #:response-with-header
-   #:response-with-status
-   #:response-with-cookie
-   #:response-ok
-   #:response-text
-   #:response-html
-   #:response-json
-   #:response-redirect
-   #:response-error
-   #:response-already-streamed
    #:commit-mer-response
 
    ;; --- Layer-1 Rust Pipeline (`pipeline.lisp`, unified with `#:effect-server`) ---
@@ -448,6 +456,8 @@
    #:has-permission
    #:CsrfOptions
    #:default-csrf-options
+   #:request-bind-csrf-options
+   #:request-csrf-options
    #:csrf-require?
    #:csrf-check-origin?
    #:csrf-header-name
@@ -476,7 +486,7 @@
    #:session-set-cookie-header
    #:MerEncryptedSessionFactory
    #:session-factory
-   #:session-factory-from-budget
+   #:mer-session-factory-from-budget
    #:request-session-factory
    #:request-bind-session-factory
    #:request-session
@@ -536,6 +546,7 @@
    #:invoke-request-method
    #:MerRouterState
    #:router-state
+   #:router->ring-handler
    #:HttpCacheSpec
    #:http-cache-spec
    #:make-probes-liveness-handler
@@ -603,10 +614,11 @@
 (cl:defpackage #:mer-db
   (:use #:coalton #:coalton-prelude)
   (:local-nicknames
-   (#:eff #:effect)
-   (#:sql #:effect-sql)
-   (#:srv #:effect-server)
-   (#:mer #:mer))
+   (#:eff  #:effect)
+   (#:sql  #:effect-sql)
+   (#:srv  #:effect-server)
+   (#:ring #:effect-ring)
+   (#:mer  #:mer))
   (:export
    #:MerDbConfig
    #:db-config
@@ -630,9 +642,10 @@
 (cl:defpackage #:mer-html
   (:use #:coalton #:coalton-prelude)
   (:local-nicknames
-   (#:eff #:effect)
-   (#:srv #:effect-server)
-   (#:mer #:mer))
+   (#:eff  #:effect)
+   (#:srv  #:effect-server)
+   (#:ring #:effect-ring)
+   (#:mer  #:mer))
   (:import-from #:effect-html
    #:HtmlSink
    #:HtmlError
@@ -720,11 +733,12 @@
 (cl:defpackage #:mer-i18n
   (:use #:coalton #:coalton-prelude)
   (:local-nicknames
-   (#:eff #:effect)
-   (#:web #:effect-server-web)
+   (#:eff  #:effect)
+   (#:web  #:effect-server-web)
    (#:html #:effect-html)
-   (#:str #:coalton/string)
-   (#:mer #:mer))
+   (#:str  #:coalton/string)
+   (#:ring #:effect-ring)
+   (#:mer  #:mer))
   (:import-from #:mer
    #:request-locale-name)
   (:export
@@ -798,7 +812,7 @@
   (:export
    #:skip-smoke-autorun-p
    #:mer-cli-command
-   #:serve
+   #:serve-app
    #:migrate
    #:cli-migrate-down
    #:cli-migrate-recover
@@ -811,14 +825,26 @@
 
 (cl:defpackage #:mer-testing
   (:use #:coalton #:coalton-prelude)
+  (:import-from #:effect-ring
+   #:resp-status
+   #:resp-headers
+   #:resp-header-alist
+   #:resp-header
+   #:resp-body
+   #:assert-status
+   #:assert-header
+   #:assert-body
+   #:expect-http
+   #:test-run-effect)
   (:local-nicknames
-   (#:mi #:mer-internal)
-   (#:eff #:effect)
-   (#:srv #:effect-server)
-   (#:sql #:effect-sql)
-   (#:id #:effect-server-identity)
-   (#:str #:coalton/string)
-   (#:mer #:mer))
+   (#:mi   #:mer-internal)
+   (#:eff  #:effect)
+   (#:srv  #:effect-server)
+   (#:ring #:effect-ring)
+   (#:sql  #:effect-sql)
+   (#:id   #:effect-server-identity)
+   (#:str  #:coalton/string)
+   (#:mer  #:mer))
   (:export
    #:TestRequestSpec
    #:test-request
@@ -834,7 +860,7 @@
    #:proof-exit-code
    #:proof-output
    #:run-negative-proof
-   ;; Clean flat zero-pyramid test harness (`test-harness.lisp`)
+   ;; Unified zero-port test harness (`test-harness.lisp`, standing on `ring:with-test-server`)
    #:with-test-app
    #:with-test-db
    #:with-temp-db-path
@@ -867,6 +893,7 @@
 
 ;;; ---------------------------------------------------------------------------
 ;;; Unified Readable Business-App DSL Package (`#:mer/dsl`)
+;;; Built directly on `cl/effect_ring` universal map ops + Ring responses
 ;;; Strictly <= 35 macros and <= 180 total exports (0 orphans, 0 firewall leaks)
 ;;; ---------------------------------------------------------------------------
 
@@ -890,6 +917,7 @@
   (:local-nicknames
    (#:eff  #:effect)
    (#:srv  #:effect-server)
+   (#:ring #:effect-ring)
    (#:html #:effect-html)
    (#:sql  #:effect-sql)
    (#:id   #:effect-server-identity)
@@ -914,6 +942,12 @@
    #:parse-i64 #:i64->string #:u64->string
    #:opt-or #:opt-some? #:opt-none?
    #:find-by)
+  (:reexport-from #:effect-ring
+   #:RingRequest #:RingResponse #:RingBody #:RingKey
+   #:get #:get-in #:assoc #:assoc-in
+   #:response #:status #:header
+   #:SseWriter #:sse-send-comment #:sse-send-retry
+   #:sse-patch-elements #:sse-patch-signals)
   (:reexport-from #:effect-html
    #:def-html #:def-layout #:html-suspense
    #:each #:when-html #:script-json
@@ -922,13 +956,13 @@
    #:def-migrations #:with-migrations #:def-turso-query
    #:TxConcurrent)
   (:reexport-from #:effect-server-web
-   #:def-i18n-catalog #:asset-url)
+   #:def-i18n-catalog)
   (:reexport-from #:mer
    #:def-app #:def-handler #:def-exception-handler #:def-page
    #:url-path #:url-for
-   #:MerRequest #:MerResponse #:MerError #:MerEnv
+   #:MerRequest #:MerError #:MerEnv
    #:Everyone #:acl-allowed? #:json-error-exception-view
-   #:request-vhm-root #:renderer-global #:req-header
+   #:request-vhm-root
    #:decode-body #:decode-query
    #:NullableI64 #:nullable-i64-from-opt)
   (:reexport-from #:mer-i18n
@@ -937,18 +971,15 @@
    #:sql-error->mer-error)
   (:export
    #:count #:count-i64 #:t!
-   #:match-param #:query-param
    #:effective-locale #:locale-links #:locale-href
-   #:IntoMerError #:into-mer-error #:mer-lift
+   #:IntoMerError #:into-mer-error
+   #:IntoMerReturn
    #:req-body-params
-   #:req-id #:req-path #:req-context #:req-csp-nonce
    #:dbsession #:db-query #:db-query-one #:db-query-opt #:db-find-or-404 #:db-exec
+   #:with-cms-tx
    #:pop-flash #:flash! #:flash-redirect!
    #:authenticated-username #:require-username
    #:authenticated? #:identity-ctx #:effective-principals #:require-stepup-password!
    #:req-has-permission
    #:maybe-csrf #:csrf-token-for-headers #:remember! #:forget!
-   #:html-ok #:html-status #:render-json #:render-datastar-sse #:stream-suspense-response
-   #:text-ok #:redirect-response
-   #:with-status #:with-header #:with-headers
    #:def-effect-check #:assert-true #:assert-eq))

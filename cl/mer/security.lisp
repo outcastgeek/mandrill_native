@@ -229,40 +229,98 @@
   (declare acl-allowed? (AclDecision -> Boolean))
   (define (acl-allowed? dec) (== dec AclAllowed))
 
-  ;; Pyramid ACLHelper Evaluation ----------------------------------------------
+  ;; Pyramid ACLHelper Evaluation (Backed by ACL2 Guard-Verified `acl-kernel`)
 
-  (define (%principal-member? target xs)
-    (match xs
-      ((Nil) False)
-      ((Cons head rest) (or (== head target) (%principal-member? target rest)))))
+  (declare %principal->kernel (Principal -> eff:RawVal))
+  (define (%principal->kernel p)
+    (match p
+      ((Everyone)              (lisp (-> eff:RawVal) () :everyone))
+      ((Authenticated)         (lisp (-> eff:RawVal) () :authenticated))
+      ((PrincipalUser s)       (lisp (-> eff:RawVal) (s) (cl:cons :user s)))
+      ((PrincipalRole s)       (lisp (-> eff:RawVal) (s) (cl:cons :role s)))
+      ((PrincipalPermission s) (lisp (-> eff:RawVal) (s) (cl:cons :perm s)))))
 
-  (define (%ace-perm-matches? ace-perm permission)
-    (match ace-perm
-      ((AllPermissions) True)
-      ((Perm p) (== p permission))))
+  (declare %kernel->principal (eff:RawVal -> Principal))
+  (define (%kernel->principal k)
+    (cond
+      ((lisp (-> Boolean) (k) (cl:eq k :everyone))      Everyone)
+      ((lisp (-> Boolean) (k) (cl:eq k :authenticated)) Authenticated)
+      ((lisp (-> Boolean) (k) (cl:and (cl:consp k) (cl:eq (cl:car k) :user)))
+       (PrincipalUser (lisp (-> String) (k) (cl:cdr k))))
+      ((lisp (-> Boolean) (k) (cl:and (cl:consp k) (cl:eq (cl:car k) :role)))
+       (PrincipalRole (lisp (-> String) (k) (cl:cdr k))))
+      (True
+       (PrincipalPermission (lisp (-> String) (k) (cl:cdr k))))))
 
-  (define (%ace-principal-matches? ace-principal principals)
-    (match ace-principal
-      ((Everyone) True)
-      (_ (%principal-member? ace-principal principals))))
+  (declare %principals->kernel ((List Principal) -> eff:RawVal))
+  (define (%principals->kernel ps)
+    (match ps
+      ((Nil) (lisp (-> eff:RawVal) () cl:nil))
+      ((Cons h rest)
+       (let ((hk (%principal->kernel h))
+             (rk (%principals->kernel rest)))
+         (lisp (-> eff:RawVal) (hk rk) (cl:cons hk rk))))))
+
+  (declare %kernel->principals (eff:RawVal -> (List Principal)))
+  (define (%kernel->principals ks)
+    (if (lisp (-> Boolean) (ks) (cl:null ks))
+        Nil
+        (Cons (%kernel->principal (lisp (-> eff:RawVal) (ks) (cl:car ks)))
+              (%kernel->principals (lisp (-> eff:RawVal) (ks) (cl:cdr ks))))))
+
+  (declare %ace->kernel (AclAce -> eff:RawVal))
+  (define (%ace->kernel ace)
+    (let ((act-k (match (.action ace)
+                   ((Allow) (lisp (-> eff:RawVal) () :allow))
+                   ((Deny)  (lisp (-> eff:RawVal) () :deny))))
+          (prin-k (%principal->kernel (.principal ace)))
+          (perm-k (match (.permission ace)
+                    ((AllPermissions) (lisp (-> eff:RawVal) () :all))
+                    ((Perm s)         (lisp (-> eff:RawVal) (s) (cl:cons :perm s))))))
+      (lisp (-> eff:RawVal) (act-k prin-k perm-k) (cl:list act-k prin-k perm-k))))
+
+  (declare %aces->kernel ((List AclAce) -> eff:RawVal))
+  (define (%aces->kernel aces)
+    (match aces
+      ((Nil) (lisp (-> eff:RawVal) () cl:nil))
+      ((Cons h rest)
+       (let ((hk (%ace->kernel h))
+             (rk (%aces->kernel rest)))
+         (lisp (-> eff:RawVal) (hk rk) (cl:cons hk rk))))))
+
+  (declare %lineage->kernel ((List (List AclAce)) -> eff:RawVal))
+  (define (%lineage->kernel acl-lineage)
+    (match acl-lineage
+      ((Nil) (lisp (-> eff:RawVal) () cl:nil))
+      ((Cons h rest)
+       (let ((hk (%aces->kernel h))
+             (rk (%lineage->kernel rest)))
+         (lisp (-> eff:RawVal) (hk rk) (cl:cons hk rk))))))
+
+  (declare %kernel-decision->opt (eff:RawVal -> (Optional AclDecision)))
+  (define (%kernel-decision->opt dec)
+    (cond
+      ((lisp (-> Boolean) (dec) (cl:eq dec :allowed)) (Some AclAllowed))
+      ((lisp (-> Boolean) (dec) (cl:eq dec :denied))  (Some AclDenied))
+      (True None)))
 
   (declare %eval-acl-list-opt ((List AclAce) * (List Principal) * String -> (Optional AclDecision)))
   (define (%eval-acl-list-opt aces principals permission)
-    (match aces
-      ((Nil) None)
-      ((Cons ace rest)
-       (if (and (%ace-perm-matches? (.permission ace) permission)
-                (%ace-principal-matches? (.principal ace) principals))
-           (Some (match (.action ace) ((Allow) AclAllowed) ((Deny) AclDenied)))
-           (%eval-acl-list-opt rest principals permission)))))
+    "Evaluate a single node's ACE list via ACL2 guard-verified `eval-acl-list-opt`."
+    (let ((ak (%aces->kernel aces))
+          (pk (%principals->kernel principals)))
+      (%kernel-decision->opt
+       (lisp (-> eff:RawVal) (ak pk permission)
+         (mandrill-formal-kernels:eval-acl-list-opt ak pk permission)))))
 
+  (declare %eval-acl-lineage-opt ((List (List AclAce)) * (List Principal) * String -> (Optional AclDecision)))
   (define (%eval-acl-lineage-opt acl-lineage principals permission)
-    (match acl-lineage
-      ((Nil) None)
-      ((Cons aces parent-acls)
-       (match (%eval-acl-list-opt aces principals permission)
-         ((Some dec) (Some dec))
-         ((None) (%eval-acl-lineage-opt parent-acls principals permission))))))
+    "Evaluate child-to-root ACL lineage via ACL2 guard-verified `eval-acl-lineage-opt`."
+    (let ((lk (%lineage->kernel acl-lineage))
+          (pk (%principals->kernel principals)))
+      (%kernel-decision->opt
+       (lisp (-> eff:RawVal) (lk pk permission)
+         (mandrill-formal-kernels:eval-acl-lineage-opt lk pk permission)))))
 
   (declare acl-permits? ((List AclAce) * (List Principal) * String -> AclDecision))
   (define (acl-permits? aces principals permission)
@@ -273,43 +331,13 @@
     (eff:opt-or AclDenied
                 (%eval-acl-lineage-opt (map resource-acl (lineage resource)) principals permission)))
 
-  (define (%principal-add-unique p xs)
-    (if (%principal-member? p xs) xs (Cons p xs)))
-
-  (define (%principal-remove target xs)
-    (match xs
-      ((Nil) Nil)
-      ((Cons head rest)
-       (if (== head target)
-           (%principal-remove target rest)
-           (Cons head (%principal-remove target rest))))))
-
-  (declare %apply-aces-for-allowed ((List AclAce) * String * (List Principal) -> (List Principal)))
-  (define (%apply-aces-for-allowed reversed-aces permission allowed)
-    (match reversed-aces
-      ((Nil) allowed)
-      ((Cons ace rest)
-       (let ((next-allowed
-               (if (%ace-perm-matches? (.permission ace) permission)
-                   (match (.action ace)
-                     ((Allow) (%principal-add-unique (.principal ace) allowed))
-                     ((Deny)
-                      (match (.principal ace)
-                        ((Everyone) Nil)
-                        (other (%principal-remove other allowed)))))
-                   allowed)))
-         (%apply-aces-for-allowed rest permission next-allowed)))))
-
-  (define (%apply-lineage-for-allowed root-to-child-acls permission allowed)
-    (match root-to-child-acls
-      ((Nil) allowed)
-      ((Cons aces rest)
-       (%apply-lineage-for-allowed
-        rest permission (%apply-aces-for-allowed (reverse aces) permission allowed)))))
-
   (declare principals-allowed-by-permission ((ResourceNode :n) (HasAcl :n) => :n * String -> (List Principal)))
   (define (principals-allowed-by-permission resource permission)
-    (%apply-lineage-for-allowed (reverse (map resource-acl (lineage resource))) permission Nil))
+    "Compute principals allowed `permission` via ACL2 guard-verified `principals-allowed-by-permission-lineage`."
+    (let ((lk (%lineage->kernel (map resource-acl (lineage resource)))))
+      (%kernel->principals
+       (lisp (-> eff:RawVal) (lk permission)
+         (mandrill-formal-kernels:principals-allowed-by-permission-lineage lk permission)))))
 
   ;; Pyramid 2.0 ISecurityPolicy & IdentitySecurityPolicy ----------------------
 
@@ -414,28 +442,37 @@
                 ((None) (eff:eff-succeed (%eval-anonymous-acl acl-lineage permission)))
                 ((Some ctx)
                  (do
-                   ;; Live DB `effect_identity_role_claims` + TOCTOU `policy_revision` check
+                   ;; Live DB `effect_identity_role_claims` + TOCTOU `policy_revision` check,
+                   ;; combined strictly by ACL2 guard-verified `policy-permits-decision`.
                    (db-res <- (id:identity-authorize-live-permission
                                (id:auth-ctx-user-id ctx) permission (id:auth-ctx-policy-revision ctx)))
                    (let base-principals = (%auth-ctx-principals ctx))
-                   (match db-res
-                     ((Ok _live-rev)
-                      (eff:eff-succeed
-                       (eff:opt-or AclAllowed
-                                   (%eval-acl-lineage-opt
-                                    acl-lineage
-                                    (Cons (PrincipalPermission permission) base-principals)
-                                    permission))))
-                     ((Err (id:IdentityConflict msg))
-                      (eff:eff-fail (HttpConflict msg)))
-                     ((Err (id:IdentityUnauthorized _))
+                   (let lk = (%lineage->kernel acl-lineage))
+                   (let pk = (%principals->kernel base-principals))
+                   (let db-status-k =
+                     (match db-res
+                       ((Ok _)                        (lisp (-> eff:RawVal) () :ok))
+                       ((Err (id:IdentityConflict _)) (lisp (-> eff:RawVal) () :conflict))
+                       ((Err (id:IdentityUnauthorized _)) (lisp (-> eff:RawVal) () :unauthorized))
+                       ((Err (id:IdentityForbidden _)) (lisp (-> eff:RawVal) () :forbidden))
+                       ((Err _)                       (lisp (-> eff:RawVal) () :other-error))))
+                   (let dec-k =
+                     (lisp (-> eff:RawVal) (permission no-permission-required db-status-k lk pk)
+                       (mandrill-formal-kernels:policy-permits-decision
+                        permission no-permission-required cl:t cl:t db-status-k lk pk)))
+                   (cond
+                     ((lisp (-> Boolean) (dec-k) (cl:eq dec-k :allowed))
+                      (eff:eff-succeed AclAllowed))
+                     ((lisp (-> Boolean) (dec-k) (cl:eq dec-k :denied))
                       (eff:eff-succeed AclDenied))
-                     ((Err (id:IdentityForbidden _))
-                      (eff:eff-succeed
-                       (eff:opt-or AclDenied
-                                   (%eval-acl-lineage-opt acl-lineage base-principals permission))))
-                     ((Err other)
-                      (eff:eff-fail (%identity-error->mer-error other)))))))))))))
+                     ((lisp (-> Boolean) (dec-k) (cl:eq dec-k :http-409-conflict))
+                      (match db-res
+                        ((Err (id:IdentityConflict msg)) (eff:eff-fail (HttpConflict msg)))
+                        (_ (eff:eff-fail (HttpConflict "policy revision conflict")))))
+                     (True
+                      (match db-res
+                        ((Err other) (eff:eff-fail (%identity-error->mer-error other)))
+                        (_ (eff:eff-succeed AclDenied))))))))))))))
 
     (define (policy-remember _pol _req email password)
       (eff:eff-map
@@ -458,8 +495,22 @@
 
   ;; CSRF Options, Same-Origin Check, & Method+URI-Bound ProtectedRequestGrant -
 
+  (define %csrf-opts-bag-key "mer:cfg:csrf-options")
+
   (declare default-csrf-options (Void -> CsrfOptions))
   (define (default-csrf-options) (CsrfOptions True True "X-CSRF-Token" "csrf_token"))
+
+  (declare request-bind-csrf-options ((MerRequest :ctx) * CsrfOptions -> Unit))
+  (define (request-bind-csrf-options req opts)
+    "Bind the app's configured `CsrfOptions` onto `req` so views, helpers, and CMS forms share one source of truth."
+    (request-reified-set req %csrf-opts-bag-key (lisp (-> eff:RawVal) (opts) opts)))
+
+  (declare request-csrf-options ((MerRequest :ctx) -> CsrfOptions))
+  (define (request-csrf-options req)
+    "Read the app's configured `CsrfOptions` from `req`, falling back to `default-csrf-options`."
+    (match (request-reified-get req %csrf-opts-bag-key)
+      ((Some raw) (lisp (-> CsrfOptions) (raw) raw))
+      ((None)     (default-csrf-options))))
 
   (declare %make-csrf-options (Boolean * Boolean * String * String -> (Result MerError CsrfOptions)))
   (define (%make-csrf-options require? check-origin? header-name param-name)
@@ -551,8 +602,8 @@
   (declare protected-mutating-view
            (eff:HasIdentity :r
             => CsrfOptions
-               * ((MerRequest :ctx) * id:ProtectedRequestGrant -> (eff:Effect :r MerError MerResponse))
-            -> ((MerRequest :ctx) -> (eff:Effect :r MerError MerResponse))))
+               * ((MerRequest :ctx) * id:ProtectedRequestGrant -> (eff:Effect :r MerError (ring:RingResponse :r)))
+            -> ((MerRequest :ctx) -> (eff:Effect :r MerError (ring:RingResponse :r)))))
   (define (protected-mutating-view csrf-opts handler)
     "Enforces `ProtectedRequestGrant` statically on mutating handlers (Negative Proof #15)."
     (fn (req)

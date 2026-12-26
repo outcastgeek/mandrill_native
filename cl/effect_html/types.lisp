@@ -120,6 +120,12 @@
   :let-binds ((sid (.sink-id sink)))
   :lisp (ffi:html-sink-checkpoint rt-raw sid))
 
+(coalton-toplevel
+  (declare html-doctype (HtmlSink -> (eff:Effect :r HtmlError Unit)))
+  (define (html-doctype sink)
+    "Emit the HTML5 document type declaration through the attested static sink."
+    (html-sink-trusted sink "<!DOCTYPE html>")))
+
 ;; `HtmlText` typeclass for safe escaped dynamic text --------------------------
 
 (coalton-toplevel

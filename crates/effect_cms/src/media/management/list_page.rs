@@ -395,6 +395,7 @@ pub fn media_asset_list_item_states(
                 label: translate("common.delete"),
                 href: delete_href,
                 confirm_message: translate("media.list.delete_confirm"),
+                ..ResourceItemActionVM::default()
             });
         }
         states.push(ResourceListItemState {

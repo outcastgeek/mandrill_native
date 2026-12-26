@@ -194,6 +194,10 @@
   (define-instance (JsonFieldEncode I64)
     (define (json-write-field w k v) (json-writer-field-i64 w k v)))
 
+  (define-instance (JsonFieldEncode U16)
+    (define (json-write-field w k v)
+      (json-writer-field-i64 w k (lisp (-> I64) (v) v))))
+
   (define-instance (JsonFieldEncode U32)
     (define (json-write-field w k v)
       (json-writer-field-i64 w k (lisp (-> I64) (v) v))))

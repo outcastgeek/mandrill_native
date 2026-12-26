@@ -1,135 +1,64 @@
-//! Complete C-ABI entrypoints for `crates/effect_cms` (`cms`), covering:
-//! - Resource registration, binary per-field form schema (`MandrillCmsFormFieldSpec`),
-//!   full `contentmgmt2` `ResourceDefinition` + `ResourceRelationDescriptor` configuration,
-//!   and localized UI translation catalog registration.
-//! - Tier-1/Tier-2/Tier-3 populated rendering (`list`, `detail`, `form`, `dashboard`,
-//!   Datastar live search/pagination SSE), per-`(kind, page_kind)` `SharedHtml` overrides
-//!   across all 4 page kinds, and document layout wrappers.
-//! - Zero-Foreign-Thread Reverse `CmsCapabilityCall` async flows (`QueryList`, `QueryDetail`,
-//!   `ExecuteCommand`, `MediaStore`) populating real consumer records & CSRF tokens.
-//! - Domain engines: `content` (formats/shortcodes/assets/sanitize/slugify), `attachments` &
-//!   `contentmedia`, `localization` & W13 `authoring`, `queries`/`validation`/`commands`,
-//!   full `seo` (JSON-LD, filtered list SEO, rich sitemaps & `<sitemapindex>`), and `temporal`.
+//! Thin C-ABI exports for `crates/effect_cms` matching `cl/mandrill_ffi/cms.lisp`
+//! 1-for-1 (all 56 symbols).
 
 use crate::abi::{
-    MandrillCmsCapabilityKind, MandrillCmsFormFieldSpec, MandrillCmsResourceSpec, MandrillEvent,
-    MandrillEventKind, MandrillHeaderPair, MandrillRuntime, MandrillStatus, MandrillSubsystem,
+    MandrillCmsCapabilityKind, MandrillCmsFormFieldSpec, MandrillCmsResourceSpec,
+    MandrillHeaderPair, MandrillRuntime, MandrillStatus, MandrillSubsystem,
 };
-use crate::c_api_core::{borrow_runtime, read_bytes, read_utf8, write_out_bytes};
-use crate::cms::{
-    CmsPageKind, CmsSitemapEntryInput, CmsSubsystemState, OwnedCmsResourceSpec,
-    parse_form_sections_abi,
+use crate::cms::{domain, render};
+use crate::ffi::{
+    read_bytes, read_utf8, run_ffi_rt, write_out_scalar, write_out_str, write_two_out_bytes,
 };
-use crate::event_ring::EventRing;
-use effect_cms::seo::SEOProps;
-use native_interop::catch_ffi;
-use serde_json::{Map, Value};
-use std::sync::Arc;
 
-/// Helper to build a failure [`MandrillEvent`] for `CmsReplyComplete`.
-const fn cms_reply_error_event(op_id: u64, status: MandrillStatus) -> MandrillEvent {
-    MandrillEvent {
-        kind: MandrillEventKind::CmsReplyComplete as u32,
-        status: status.as_i32(),
-        op_id,
-        resource_id: 0,
-        aux_id: 0,
-        flags: 0,
-        payload_len: 0,
-        payload_ptr: core::ptr::null(),
-        trace_id_hi: 0,
-        trace_id_lo: 0,
+unsafe fn read_pairs(
+    ptr: *const MandrillHeaderPair,
+    len: usize,
+) -> Result<Vec<(String, String)>, (MandrillStatus, &'static str)> {
+    if len == 0 {
+        return Ok(Vec::new());
     }
+    if ptr.is_null() {
+        return Err((MandrillStatus::InvalidArg, "null header pair array"));
+    }
+    // SAFETY: caller guarantees `ptr..len` is valid.
+    let slice = unsafe { core::slice::from_raw_parts(ptr, len) };
+    let mut out = Vec::with_capacity(len);
+    for p in slice {
+        // SAFETY: caller guarantees valid slices in each pair.
+        let k = unsafe { read_utf8(p.name.data, p.name.length) }
+            .map_err(|st| (st, "invalid pair key"))?;
+        // SAFETY: caller guarantees valid slices in each pair.
+        let v = unsafe { read_utf8(p.value.data, p.value.length) }
+            .map_err(|st| (st, "invalid pair value"))?;
+        out.push((k.to_owned(), v.to_owned()));
+    }
+    Ok(out)
 }
 
-/// Merge runtime request metadata (`locale`, `base_path`, `csrf_token`, `manage_view`) into
-/// consumer-returned JSON payload bytes for `QueryList` or `QueryDetail`.
-fn merge_consumer_page_payload(
-    raw_bytes: &[u8],
-    is_list: bool,
-    locale: &str,
-    base_path: &str,
-    csrf_token: &str,
-    manage_view: bool,
-) -> Result<String, MandrillStatus> {
-    let mut obj: Map<String, Value> = if raw_bytes.is_empty() {
-        Map::new()
-    } else {
-        let text = core::str::from_utf8(raw_bytes).map_err(|_| MandrillStatus::ProtocolError)?;
-        let trimmed = text.trim();
-        if trimmed.is_empty() {
-            Map::new()
-        } else {
-            let parsed: Value =
-                serde_json::from_str(trimmed).map_err(|_| MandrillStatus::ProtocolError)?;
-            match parsed {
-                Value::Object(map) => map,
-                Value::Array(arr) if is_list => {
-                    let mut m = Map::new();
-                    m.insert(String::from("items"), Value::Array(arr));
-                    m
-                }
-                _ => return Err(MandrillStatus::ProtocolError),
-            }
-        }
-    };
-    if !obj.contains_key("locale") && !locale.is_empty() {
-        obj.insert(String::from("locale"), Value::String(locale.to_owned()));
-    }
-    if !obj.contains_key("base_path") && !base_path.is_empty() {
-        obj.insert(
-            String::from("base_path"),
-            Value::String(base_path.to_owned()),
-        );
-    }
-    if !obj.contains_key("csrf_token") && !csrf_token.is_empty() {
-        obj.insert(
-            String::from("csrf_token"),
-            Value::String(csrf_token.to_owned()),
-        );
-    }
-    if !obj.contains_key("manage_view") {
-        obj.insert(String::from("manage_view"), Value::Bool(manage_view));
-    }
-    Ok(Value::Object(obj).to_string())
-}
-
-// ---------------------------------------------------------------------------
-// 1. Resource Registration, Schema, Full Definition, Translations & Overrides
-// ---------------------------------------------------------------------------
-
-/// Register a CMS resource definition and its synced `identity_rs` permission prefix.
+/// Register a CMS resource spec.
 ///
 /// # Safety
-/// `runtime` and `spec` must be valid pointers.
+/// `runtime` and `spec` must be valid.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mandrill_cms_register_resource(
     runtime: *mut MandrillRuntime,
     spec: *const MandrillCmsResourceSpec,
 ) -> i32 {
-    catch_ffi(|| {
-        let Ok(inner) = (unsafe { borrow_runtime(runtime) }) else {
-            return Ok(MandrillStatus::InvalidArg.as_i32());
-        };
-        if spec.is_null() {
-            return Ok(MandrillStatus::InvalidArg.as_i32());
-        }
-        let Ok(owned) = (unsafe { OwnedCmsResourceSpec::from_abi(&*spec) }) else {
-            return Ok(MandrillStatus::InvalidArg.as_i32());
-        };
-        Ok(match inner.cms.register_resource(owned) {
-            Ok(_) => MandrillStatus::Ok.as_i32(),
-            Err(st) => st.as_i32(),
+    // SAFETY: pointer validity guaranteed by caller.
+    unsafe {
+        run_ffi_rt(runtime, MandrillSubsystem::Cms, |rt| {
+            if spec.is_null() {
+                return Err((MandrillStatus::InvalidArg, "null MandrillCmsResourceSpec"));
+            }
+            rt.cms.register_resource(&*spec)
         })
-    })
-    .unwrap_or_else(|| MandrillStatus::InternalDefect.as_i32())
+    }
 }
 
-/// Register or replace the declared form sections and per-field form widgets for a CMS resource.
+/// Register ordered per-field form widget specs for a CMS resource.
 ///
 /// # Safety
-/// `runtime`, `kind_ptr`, and `fields_ptr[..fields_len]` (including embedded slices and option pairs)
-/// must remain valid for the duration of this call.
+/// All pointers and lengths must be valid.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mandrill_cms_set_resource_form_schema(
     runtime: *mut MandrillRuntime,
@@ -138,38 +67,26 @@ pub unsafe extern "C" fn mandrill_cms_set_resource_form_schema(
     fields_ptr: *const MandrillCmsFormFieldSpec,
     fields_len: usize,
 ) -> i32 {
-    catch_ffi(|| {
-        let Ok(inner) = (unsafe { borrow_runtime(runtime) }) else {
-            return Ok(MandrillStatus::InvalidArg.as_i32());
-        };
-        let Ok(kind) = (unsafe { read_utf8(kind_ptr, kind_len) }) else {
-            return Ok(MandrillStatus::InvalidArg.as_i32());
-        };
-        let raw_fields = if fields_len == 0 {
-            &[][..]
-        } else {
-            if fields_ptr.is_null() {
-                return Ok(MandrillStatus::InvalidArg.as_i32());
-            }
-            unsafe { core::slice::from_raw_parts(fields_ptr, fields_len) }
-        };
-        let sections = match unsafe { parse_form_sections_abi(raw_fields, inner.html.as_deref()) } {
-            Ok(secs) => secs,
-            Err(st) => return Ok(st.as_i32()),
-        };
-        Ok(inner
-            .cms
-            .set_resource_form_schema(kind, sections)
-            .as_i32())
-    })
-    .unwrap_or_else(|| MandrillStatus::InternalDefect.as_i32())
+    // SAFETY: pointer validity guaranteed by caller.
+    unsafe {
+        run_ffi_rt(runtime, MandrillSubsystem::Cms, |rt| {
+            let kind = read_utf8(kind_ptr, kind_len).map_err(|st| (st, "invalid kind"))?;
+            let slice = if fields_len == 0 {
+                &[]
+            } else if fields_ptr.is_null() {
+                return Err((MandrillStatus::InvalidArg, "null fields array"));
+            } else {
+                core::slice::from_raw_parts(fields_ptr, fields_len)
+            };
+            rt.cms.set_resource_form_schema(kind, slice)
+        })
+    }
 }
 
-/// Attach a frozen `SharedHtml` custom editor (from `sink_id`) onto a registered CMS resource
-/// form field (e.g., a `typed_value` field) and release `sink_id`.
+/// Bind a rendered `HtmlSink` as a custom `:typed-value` field editor.
 ///
 /// # Safety
-/// `runtime`, `kind_ptr`, and `field_key_ptr` must be valid pointers.
+/// All pointers and lengths must be valid.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mandrill_cms_set_field_typed_editor(
     runtime: *mut MandrillRuntime,
@@ -179,77 +96,43 @@ pub unsafe extern "C" fn mandrill_cms_set_field_typed_editor(
     field_key_len: usize,
     sink_id: u64,
 ) -> i32 {
-    catch_ffi(|| {
-        let Ok(inner) = (unsafe { borrow_runtime(runtime) }) else {
-            return Ok(MandrillStatus::InvalidArg.as_i32());
-        };
-        let Some(html) = inner.html.as_ref() else {
-            return Ok(MandrillStatus::SubsystemDisabled.as_i32());
-        };
-        let Ok(kind) = (unsafe { read_utf8(kind_ptr, kind_len) }) else {
-            return Ok(MandrillStatus::InvalidArg.as_i32());
-        };
-        let Ok(field_key) = (unsafe { read_utf8(field_key_ptr, field_key_len) }) else {
-            return Ok(MandrillStatus::InvalidArg.as_i32());
-        };
-        if let Err(st) = html.sink_close_pending_open_tag(sink_id) {
-            return Ok(st.as_i32());
-        }
-        let shared_id = match html.sink_freeze_shared(sink_id) {
-            Ok(id) => id,
-            Err(st) => return Ok(st.as_i32()),
-        };
-        let Some(shared) = html.shared_html_get(shared_id) else {
-            return Ok(MandrillStatus::NotFound.as_i32());
-        };
-        let _ = html.shared_html_release(shared_id);
-        let _ = html.sink_release(sink_id);
-        Ok(inner
-            .cms
-            .set_field_typed_editor(kind, field_key, shared)
-            .as_i32())
-    })
-    .unwrap_or_else(|| MandrillStatus::InternalDefect.as_i32())
+    // SAFETY: pointer validity guaranteed by caller.
+    unsafe {
+        run_ffi_rt(runtime, MandrillSubsystem::Cms, |rt| {
+            let kind = read_utf8(kind_ptr, kind_len).map_err(|st| (st, "invalid kind"))?;
+            let fk =
+                read_utf8(field_key_ptr, field_key_len).map_err(|st| (st, "invalid field_key"))?;
+            rt.cms.set_field_typed_editor(kind, fk, sink_id)
+        })
+    }
 }
 
-/// Configure full `contentmgmt2` `ResourceDefinition` (list, detail, dashboard, filters, actions,
-/// localized widgets, management route mode, display keys, SEO, sitemap, and checked relations).
+/// Configure full `contentmgmt2` model/relation metadata for a registered CMS resource.
 ///
 /// # Safety
-/// All pointers must be valid for their declared lengths.
+/// All pointers and lengths must be valid.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mandrill_cms_configure_resource_model(
     runtime: *mut MandrillRuntime,
     kind_ptr: *const u8,
     kind_len: usize,
-    model_json_ptr: *const u8,
-    model_json_len: usize,
+    model_ptr: *const u8,
+    model_len: usize,
 ) -> i32 {
-    catch_ffi(|| {
-        let Ok(inner) = (unsafe { borrow_runtime(runtime) }) else {
-            return Ok(MandrillStatus::InvalidArg.as_i32());
-        };
-        let Ok(kind) = (unsafe { read_utf8(kind_ptr, kind_len) }) else {
-            return Ok(MandrillStatus::InvalidArg.as_i32());
-        };
-        let Ok(model_json) = (unsafe { read_utf8(model_json_ptr, model_json_len) }) else {
-            return Ok(MandrillStatus::InvalidArg.as_i32());
-        };
-        match inner.cms.configure_resource_model_json(kind, model_json) {
-            Ok(_) => Ok(MandrillStatus::Ok.as_i32()),
-            Err((status, msg)) => {
-                inner.record_error(MandrillSubsystem::Cms, status, &msg);
-                Ok(status.as_i32())
-            }
-        }
-    })
-    .unwrap_or_else(|| MandrillStatus::InternalDefect.as_i32())
+    // SAFETY: pointer validity guaranteed by caller.
+    unsafe {
+        run_ffi_rt(runtime, MandrillSubsystem::Cms, |rt| {
+            let kind = read_utf8(kind_ptr, kind_len).map_err(|st| (st, "invalid kind"))?;
+            let model = read_utf8(model_ptr, model_len).map_err(|st| (st, "invalid model JSON"))?;
+            rt.cms.configure_resource_model(kind, model)
+        })
+    }
 }
 
-/// Register or merge localized UI message translations for `locale`.
+/// Register caller-supplied locale translation pairs for CMS rendering.
 ///
 /// # Safety
-/// `runtime`, `locale_ptr`, and `entries_ptr[..entries_len]` must remain valid for this call.
+/// All pointers and lengths must be valid.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mandrill_cms_set_translations(
     runtime: *mut MandrillRuntime,
@@ -258,41 +141,20 @@ pub unsafe extern "C" fn mandrill_cms_set_translations(
     entries_ptr: *const MandrillHeaderPair,
     entries_len: usize,
 ) -> i32 {
-    catch_ffi(|| {
-        let Ok(inner) = (unsafe { borrow_runtime(runtime) }) else {
-            return Ok(MandrillStatus::InvalidArg.as_i32());
-        };
-        let Ok(locale) = (unsafe { read_utf8(locale_ptr, locale_len) }) else {
-            return Ok(MandrillStatus::InvalidArg.as_i32());
-        };
-        let mut pairs = Vec::with_capacity(entries_len);
-        if entries_len > 0 {
-            if entries_ptr.is_null() {
-                return Ok(MandrillStatus::InvalidArg.as_i32());
-            }
-            let slice = unsafe { core::slice::from_raw_parts(entries_ptr, entries_len) };
-            for pair in slice {
-                let Ok(kb) = (unsafe { pair.name.as_slice() }) else {
-                    return Ok(MandrillStatus::InvalidArg.as_i32());
-                };
-                let Ok(vb) = (unsafe { pair.value.as_slice() }) else {
-                    return Ok(MandrillStatus::InvalidArg.as_i32());
-                };
-                let (Ok(k), Ok(v)) = (core::str::from_utf8(kb), core::str::from_utf8(vb)) else {
-                    return Ok(MandrillStatus::InvalidArg.as_i32());
-                };
-                pairs.push((k.to_owned(), v.to_owned()));
-            }
-        }
-        Ok(inner.cms.set_translations(locale, &pairs).as_i32())
-    })
-    .unwrap_or_else(|| MandrillStatus::InternalDefect.as_i32())
+    // SAFETY: pointer validity guaranteed by caller.
+    unsafe {
+        run_ffi_rt(runtime, MandrillSubsystem::Cms, |rt| {
+            let locale = read_utf8(locale_ptr, locale_len).map_err(|st| (st, "invalid locale"))?;
+            let pairs = read_pairs(entries_ptr, entries_len)?;
+            rt.cms.set_translations(locale, &pairs)
+        })
+    }
 }
 
-/// List all synced RBAC permissions (`<prefix>:{view,create,edit,delete}`) newline-delimited.
+/// List all synced RBAC permissions (`<prefix>:{view,create,edit,delete}`) joined by `\n`.
 ///
 /// # Safety
-/// All pointers must be valid for their declared capacities.
+/// `runtime` and output buffer must be valid.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mandrill_cms_list_synced_permissions(
     runtime: *mut MandrillRuntime,
@@ -300,29 +162,20 @@ pub unsafe extern "C" fn mandrill_cms_list_synced_permissions(
     out_cap: usize,
     out_len: *mut usize,
 ) -> i32 {
-    catch_ffi(|| {
-        let Ok(inner) = (unsafe { borrow_runtime(runtime) }) else {
-            return Ok(MandrillStatus::InvalidArg.as_i32());
-        };
-        match inner.cms.all_synced_permissions() {
-            Ok(perms) => {
-                let joined = perms.join("\n");
-                Ok(
-                    unsafe { write_out_bytes(joined.as_bytes(), out_ptr, out_cap, out_len) }
-                        .as_i32(),
-                )
-            }
-            Err(st) => Ok(st.as_i32()),
-        }
-    })
-    .unwrap_or_else(|| MandrillStatus::InternalDefect.as_i32())
+    // SAFETY: pointer validity guaranteed by caller.
+    unsafe {
+        run_ffi_rt(runtime, MandrillSubsystem::Cms, |rt| {
+            let perms = rt.cms.list_synced_permissions();
+            write_out_str(&perms, out_ptr, out_cap, out_len)
+                .map_err(|st| (st, "synced permissions output underbudget"))
+        })
+    }
 }
 
-/// Freeze `sink_id` into a `crates/effect_html::SharedHtml` override for CMS `(kind, page_kind)`
-/// (`0=List, 1=Detail, 2=Form, 3=Dashboard`), consuming & releasing `sink_id`.
+/// Install a Tier-2 `SharedHtml` page override from a regional `HtmlSink`.
 ///
 /// # Safety
-/// `runtime` and `kind_ptr` must be valid pointers.
+/// `runtime` and `kind_ptr..kind_len` must be valid.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mandrill_cms_set_page_override(
     runtime: *mut MandrillRuntime,
@@ -331,40 +184,19 @@ pub unsafe extern "C" fn mandrill_cms_set_page_override(
     page_kind: u32,
     sink_id: u64,
 ) -> i32 {
-    catch_ffi(|| {
-        let Ok(inner) = (unsafe { borrow_runtime(runtime) }) else {
-            return Ok(MandrillStatus::InvalidArg.as_i32());
-        };
-        let Some(html) = inner.html.as_ref() else {
-            return Ok(MandrillStatus::SubsystemDisabled.as_i32());
-        };
-        let Ok(kind) = (unsafe { read_utf8(kind_ptr, kind_len) }) else {
-            return Ok(MandrillStatus::InvalidArg.as_i32());
-        };
-        let Some(pk) = CmsPageKind::from_u32(page_kind) else {
-            return Ok(MandrillStatus::InvalidArg.as_i32());
-        };
-        if let Err(st) = html.sink_close_pending_open_tag(sink_id) {
-            return Ok(st.as_i32());
-        }
-        let shared_id = match html.sink_freeze_shared(sink_id) {
-            Ok(id) => id,
-            Err(st) => return Ok(st.as_i32()),
-        };
-        let Some(shared) = html.shared_html_get(shared_id) else {
-            return Ok(MandrillStatus::NotFound.as_i32());
-        };
-        let _ = html.shared_html_release(shared_id);
-        let _ = html.sink_release(sink_id);
-        Ok(inner.cms.set_page_override(kind, pk, shared).as_i32())
-    })
-    .unwrap_or_else(|| MandrillStatus::InternalDefect.as_i32())
+    // SAFETY: pointer validity guaranteed by caller.
+    unsafe {
+        run_ffi_rt(runtime, MandrillSubsystem::Cms, |rt| {
+            let kind = read_utf8(kind_ptr, kind_len).map_err(|st| (st, "invalid kind"))?;
+            rt.cms.set_page_override(kind, page_kind, sink_id)
+        })
+    }
 }
 
-/// Clear a previously registered per-page `SharedHtml` override (`0=List,1=Detail,2=Form,3=Dashboard`).
+/// Clear a previously registered Tier-2 page override.
 ///
 /// # Safety
-/// `runtime` and `kind_ptr` must be valid pointers.
+/// `runtime` and `kind_ptr..kind_len` must be valid.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mandrill_cms_clear_page_override(
     runtime: *mut MandrillRuntime,
@@ -372,25 +204,19 @@ pub unsafe extern "C" fn mandrill_cms_clear_page_override(
     kind_len: usize,
     page_kind: u32,
 ) -> i32 {
-    catch_ffi(|| {
-        let Ok(inner) = (unsafe { borrow_runtime(runtime) }) else {
-            return Ok(MandrillStatus::InvalidArg.as_i32());
-        };
-        let Ok(kind) = (unsafe { read_utf8(kind_ptr, kind_len) }) else {
-            return Ok(MandrillStatus::InvalidArg.as_i32());
-        };
-        let Some(pk) = CmsPageKind::from_u32(page_kind) else {
-            return Ok(MandrillStatus::InvalidArg.as_i32());
-        };
-        Ok(inner.cms.clear_page_override(kind, pk).as_i32())
-    })
-    .unwrap_or_else(|| MandrillStatus::InternalDefect.as_i32())
+    // SAFETY: pointer validity guaranteed by caller.
+    unsafe {
+        run_ffi_rt(runtime, MandrillSubsystem::Cms, |rt| {
+            let kind = read_utf8(kind_ptr, kind_len).map_err(|st| (st, "invalid kind"))?;
+            rt.cms.clear_page_override(kind, page_kind)
+        })
+    }
 }
 
-/// Install or clear an outer HTML5 document layout around `effect_cms` pages (empty `lang` clears).
+/// Configure or clear the outer HTML5 document wrapper for CMS pages.
 ///
 /// # Safety
-/// All pointers must be valid for their declared lengths.
+/// All pointers and lengths must be valid.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mandrill_cms_set_document_layout(
     runtime: *mut MandrillRuntime,
@@ -399,37 +225,21 @@ pub unsafe extern "C" fn mandrill_cms_set_document_layout(
     site_name_ptr: *const u8,
     site_name_len: usize,
 ) -> i32 {
-    catch_ffi(|| {
-        let Ok(inner) = (unsafe { borrow_runtime(runtime) }) else {
-            return Ok(MandrillStatus::InvalidArg.as_i32());
-        };
-        let Ok(lang) = (unsafe { read_utf8(lang_ptr, lang_len) }) else {
-            return Ok(MandrillStatus::InvalidArg.as_i32());
-        };
-        let Ok(site_name) = (unsafe { read_utf8(site_name_ptr, site_name_len) }) else {
-            return Ok(MandrillStatus::InvalidArg.as_i32());
-        };
-        let layout = if lang.trim().is_empty() {
-            None
-        } else {
-            Some(CmsSubsystemState::build_document_layout(
-                lang.to_owned(),
-                site_name.to_owned(),
-            ))
-        };
-        Ok(inner.cms.set_layout_override(layout).as_i32())
-    })
-    .unwrap_or_else(|| MandrillStatus::InternalDefect.as_i32())
+    // SAFETY: pointer validity guaranteed by caller.
+    unsafe {
+        run_ffi_rt(runtime, MandrillSubsystem::Cms, |rt| {
+            let lang = read_utf8(lang_ptr, lang_len).map_err(|st| (st, "invalid lang"))?;
+            let site =
+                read_utf8(site_name_ptr, site_name_len).map_err(|st| (st, "invalid site_name"))?;
+            rt.cms.set_document_layout(lang, site)
+        })
+    }
 }
 
-// ---------------------------------------------------------------------------
-// 2. Populated 3-Tier Renderers & Reverse Async Capability Workflows
-// ---------------------------------------------------------------------------
-
-/// Render a canonical `maud`-free `effect_cms` `@ui-sdk/web` page (`0=List,1=Detail,2=Form,3=Dashboard`).
+/// Render a canonical CMS page (or active Tier-2 override).
 ///
 /// # Safety
-/// All pointers must be valid for their declared lengths.
+/// All pointers and lengths must be valid.
 #[allow(clippy::too_many_arguments)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mandrill_cms_render_canonical_page(
@@ -445,40 +255,23 @@ pub unsafe extern "C" fn mandrill_cms_render_canonical_page(
     out_cap: usize,
     out_len: *mut usize,
 ) -> i32 {
-    catch_ffi(|| {
-        let Ok(inner) = (unsafe { borrow_runtime(runtime) }) else {
-            return Ok(MandrillStatus::InvalidArg.as_i32());
-        };
-        let Ok(kind) = (unsafe { read_utf8(kind_ptr, kind_len) }) else {
-            return Ok(MandrillStatus::InvalidArg.as_i32());
-        };
-        let Ok(title) = (unsafe { read_utf8(title_ptr, title_len) }) else {
-            return Ok(MandrillStatus::InvalidArg.as_i32());
-        };
-        let Ok(csrf) = (unsafe { read_utf8(csrf_ptr, csrf_len) }) else {
-            return Ok(MandrillStatus::InvalidArg.as_i32());
-        };
-        let Some(pk) = CmsPageKind::from_u32(page_kind) else {
-            return Ok(MandrillStatus::InvalidArg.as_i32());
-        };
-        match inner
-            .cms
-            .render_registered_canonical_page(kind, pk, title, csrf, "_csrf")
-        {
-            Ok(html_str) => {
-                Ok(unsafe { write_out_bytes(html_str.as_bytes(), out_ptr, out_cap, out_len) }
-                    .as_i32())
-            }
-            Err(st) => Ok(st.as_i32()),
-        }
-    })
-    .unwrap_or_else(|| MandrillStatus::InternalDefect.as_i32())
+    // SAFETY: pointer validity guaranteed by caller.
+    unsafe {
+        run_ffi_rt(runtime, MandrillSubsystem::Cms, |rt| {
+            let kind = read_utf8(kind_ptr, kind_len).map_err(|st| (st, "invalid kind"))?;
+            let title = read_utf8(title_ptr, title_len).map_err(|st| (st, "invalid title"))?;
+            let csrf = read_utf8(csrf_ptr, csrf_len).map_err(|st| (st, "invalid csrf"))?;
+            let html = render::render_canonical_page(&rt.cms, kind, page_kind, title, csrf)?;
+            write_out_str(&html, out_ptr, out_cap, out_len)
+                .map_err(|st| (st, "canonical page output underbudget"))
+        })
+    }
 }
 
-/// Render a populated Tier-1/Tier-2 list page from a structured JSON data payload.
+/// Render a populated list page from JSON data.
 ///
 /// # Safety
-/// All pointers must be valid for their declared lengths and capacities.
+/// All pointers and lengths must be valid.
 #[allow(clippy::too_many_arguments)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mandrill_cms_render_list_page_with_data(
@@ -491,31 +284,22 @@ pub unsafe extern "C" fn mandrill_cms_render_list_page_with_data(
     out_cap: usize,
     out_len: *mut usize,
 ) -> i32 {
-    catch_ffi(|| {
-        let Ok(inner) = (unsafe { borrow_runtime(runtime) }) else {
-            return Ok(MandrillStatus::InvalidArg.as_i32());
-        };
-        let Ok(kind) = (unsafe { read_utf8(kind_ptr, kind_len) }) else {
-            return Ok(MandrillStatus::InvalidArg.as_i32());
-        };
-        let Ok(payload) = (unsafe { read_utf8(payload_ptr, payload_len) }) else {
-            return Ok(MandrillStatus::InvalidArg.as_i32());
-        };
-        match inner.cms.render_list_page_with_data(kind, payload) {
-            Ok(html_str) => {
-                Ok(unsafe { write_out_bytes(html_str.as_bytes(), out_ptr, out_cap, out_len) }
-                    .as_i32())
-            }
-            Err(st) => Ok(st.as_i32()),
-        }
-    })
-    .unwrap_or_else(|| MandrillStatus::InternalDefect.as_i32())
+    // SAFETY: pointer validity guaranteed by caller.
+    unsafe {
+        run_ffi_rt(runtime, MandrillSubsystem::Cms, |rt| {
+            let kind = read_utf8(kind_ptr, kind_len).map_err(|st| (st, "invalid kind"))?;
+            let payload = read_utf8(payload_ptr, payload_len).map_err(|st| (st, "invalid JSON"))?;
+            let html = render::render_list_page_with_data(&rt.cms, kind, payload)?;
+            write_out_str(&html, out_ptr, out_cap, out_len)
+                .map_err(|st| (st, "list page output underbudget"))
+        })
+    }
 }
 
-/// Render a populated Tier-1/Tier-2 detail page from a structured JSON record payload.
+/// Render a populated detail page from JSON data.
 ///
 /// # Safety
-/// All pointers must be valid for their declared lengths and capacities.
+/// All pointers and lengths must be valid.
 #[allow(clippy::too_many_arguments)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mandrill_cms_render_detail_page_with_data(
@@ -528,33 +312,22 @@ pub unsafe extern "C" fn mandrill_cms_render_detail_page_with_data(
     out_cap: usize,
     out_len: *mut usize,
 ) -> i32 {
-    catch_ffi(|| {
-        let Ok(inner) = (unsafe { borrow_runtime(runtime) }) else {
-            return Ok(MandrillStatus::InvalidArg.as_i32());
-        };
-        let Ok(kind) = (unsafe { read_utf8(kind_ptr, kind_len) }) else {
-            return Ok(MandrillStatus::InvalidArg.as_i32());
-        };
-        let Ok(payload) = (unsafe { read_utf8(payload_ptr, payload_len) }) else {
-            return Ok(MandrillStatus::InvalidArg.as_i32());
-        };
-        match inner.cms.render_detail_page_with_data(kind, payload) {
-            Ok(html_str) => {
-                Ok(unsafe { write_out_bytes(html_str.as_bytes(), out_ptr, out_cap, out_len) }
-                    .as_i32())
-            }
-            Err(st) => Ok(st.as_i32()),
-        }
-    })
-    .unwrap_or_else(|| MandrillStatus::InternalDefect.as_i32())
+    // SAFETY: pointer validity guaranteed by caller.
+    unsafe {
+        run_ffi_rt(runtime, MandrillSubsystem::Cms, |rt| {
+            let kind = read_utf8(kind_ptr, kind_len).map_err(|st| (st, "invalid kind"))?;
+            let payload = read_utf8(payload_ptr, payload_len).map_err(|st| (st, "invalid JSON"))?;
+            let html = render::render_detail_page_with_data(&rt.cms, kind, payload)?;
+            write_out_str(&html, out_ptr, out_cap, out_len)
+                .map_err(|st| (st, "detail page output underbudget"))
+        })
+    }
 }
 
-/// Render a populated Tier-1/Tier-2 create/edit form page with live values, validation issues,
-/// mode-filtered submit actions, `LocalizedTabs`, `MediaAttachmentManager`, `relation_control`,
-/// and automatic two-column media workbench.
+/// Render a populated form page from JSON state.
 ///
 /// # Safety
-/// All pointers must be valid for their declared lengths and capacities.
+/// All pointers and lengths must be valid.
 #[allow(clippy::too_many_arguments)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mandrill_cms_render_form_page_with_state(
@@ -567,31 +340,22 @@ pub unsafe extern "C" fn mandrill_cms_render_form_page_with_state(
     out_cap: usize,
     out_len: *mut usize,
 ) -> i32 {
-    catch_ffi(|| {
-        let Ok(inner) = (unsafe { borrow_runtime(runtime) }) else {
-            return Ok(MandrillStatus::InvalidArg.as_i32());
-        };
-        let Ok(kind) = (unsafe { read_utf8(kind_ptr, kind_len) }) else {
-            return Ok(MandrillStatus::InvalidArg.as_i32());
-        };
-        let Ok(payload) = (unsafe { read_utf8(payload_ptr, payload_len) }) else {
-            return Ok(MandrillStatus::InvalidArg.as_i32());
-        };
-        match inner.cms.render_form_page_with_state(kind, payload) {
-            Ok(html_str) => {
-                Ok(unsafe { write_out_bytes(html_str.as_bytes(), out_ptr, out_cap, out_len) }
-                    .as_i32())
-            }
-            Err(st) => Ok(st.as_i32()),
-        }
-    })
-    .unwrap_or_else(|| MandrillStatus::InternalDefect.as_i32())
+    // SAFETY: pointer validity guaranteed by caller.
+    unsafe {
+        run_ffi_rt(runtime, MandrillSubsystem::Cms, |rt| {
+            let kind = read_utf8(kind_ptr, kind_len).map_err(|st| (st, "invalid kind"))?;
+            let payload = read_utf8(payload_ptr, payload_len).map_err(|st| (st, "invalid JSON"))?;
+            let html = render::render_form_page_with_state(&rt.cms, kind, payload)?;
+            write_out_str(&html, out_ptr, out_cap, out_len)
+                .map_err(|st| (st, "form page output underbudget"))
+        })
+    }
 }
 
-/// Render a populated Tier-1/Tier-2 dashboard page from a structured JSON data payload.
+/// Render a populated dashboard page from JSON data.
 ///
 /// # Safety
-/// All pointers must be valid for their declared lengths and capacities.
+/// All pointers and lengths must be valid.
 #[allow(clippy::too_many_arguments)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mandrill_cms_render_dashboard_page_with_data(
@@ -604,32 +368,22 @@ pub unsafe extern "C" fn mandrill_cms_render_dashboard_page_with_data(
     out_cap: usize,
     out_len: *mut usize,
 ) -> i32 {
-    catch_ffi(|| {
-        let Ok(inner) = (unsafe { borrow_runtime(runtime) }) else {
-            return Ok(MandrillStatus::InvalidArg.as_i32());
-        };
-        let Ok(kind) = (unsafe { read_utf8(kind_ptr, kind_len) }) else {
-            return Ok(MandrillStatus::InvalidArg.as_i32());
-        };
-        let Ok(payload) = (unsafe { read_utf8(payload_ptr, payload_len) }) else {
-            return Ok(MandrillStatus::InvalidArg.as_i32());
-        };
-        match inner.cms.render_dashboard_page_with_data(kind, payload) {
-            Ok(html_str) => {
-                Ok(unsafe { write_out_bytes(html_str.as_bytes(), out_ptr, out_cap, out_len) }
-                    .as_i32())
-            }
-            Err(st) => Ok(st.as_i32()),
-        }
-    })
-    .unwrap_or_else(|| MandrillStatus::InternalDefect.as_i32())
+    // SAFETY: pointer validity guaranteed by caller.
+    unsafe {
+        run_ffi_rt(runtime, MandrillSubsystem::Cms, |rt| {
+            let kind = read_utf8(kind_ptr, kind_len).map_err(|st| (st, "invalid kind"))?;
+            let payload = read_utf8(payload_ptr, payload_len).map_err(|st| (st, "invalid JSON"))?;
+            let html = render::render_dashboard_page_with_data(&rt.cms, kind, payload)?;
+            write_out_str(&html, out_ptr, out_cap, out_len)
+                .map_err(|st| (st, "dashboard page output underbudget"))
+        })
+    }
 }
 
-/// Render a Datastar v1 live search/pagination SSE patch (`datastar-patch-elements` + optional
-/// `datastar-patch-signals`) using `effect_cms::resourcepages` SSE URL rules.
+/// Render a Datastar v1 SSE live search/pagination patch.
 ///
 /// # Safety
-/// All pointers must be valid for their declared lengths and capacities.
+/// All pointers and lengths must be valid.
 #[allow(clippy::too_many_arguments)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mandrill_cms_render_search_sse(
@@ -647,44 +401,34 @@ pub unsafe extern "C" fn mandrill_cms_render_search_sse(
     out_cap: usize,
     out_len: *mut usize,
 ) -> i32 {
-    catch_ffi(|| {
-        let Ok(inner) = (unsafe { borrow_runtime(runtime) }) else {
-            return Ok(MandrillStatus::InvalidArg.as_i32());
-        };
-        let Ok(selector) = (unsafe { read_utf8(selector_ptr, selector_len) }) else {
-            return Ok(MandrillStatus::InvalidArg.as_i32());
-        };
-        let Ok(fragment) = (unsafe { read_utf8(fragment_ptr, fragment_len) }) else {
-            return Ok(MandrillStatus::InvalidArg.as_i32());
-        };
-        let Ok(signal) = (unsafe { read_utf8(signal_ptr, signal_len) }) else {
-            return Ok(MandrillStatus::InvalidArg.as_i32());
-        };
-        let Ok(next_url) = (unsafe { read_utf8(next_url_ptr, next_url_len) }) else {
-            return Ok(MandrillStatus::InvalidArg.as_i32());
-        };
-        match inner
-            .cms
-            .render_search_sse(selector, fragment, signal, next_url, replace_mode != 0)
-        {
-            Ok(sse) => {
-                Ok(unsafe { write_out_bytes(sse.as_bytes(), out_ptr, out_cap, out_len) }.as_i32())
-            }
-            Err(st) => Ok(st.as_i32()),
-        }
-    })
-    .unwrap_or_else(|| MandrillStatus::InternalDefect.as_i32())
+    // SAFETY: pointer validity guaranteed by caller.
+    unsafe {
+        run_ffi_rt(runtime, MandrillSubsystem::Cms, |rt| {
+            let selector =
+                read_utf8(selector_ptr, selector_len).map_err(|st| (st, "invalid selector"))?;
+            let fragment =
+                read_utf8(fragment_ptr, fragment_len).map_err(|st| (st, "invalid fragment"))?;
+            let signal = read_utf8(signal_ptr, signal_len).map_err(|st| (st, "invalid signal"))?;
+            let next_url =
+                read_utf8(next_url_ptr, next_url_len).map_err(|st| (st, "invalid next_url"))?;
+            let sse = render::render_search_sse(
+                rt,
+                selector,
+                fragment,
+                signal,
+                next_url,
+                replace_mode != 0,
+            )?;
+            write_out_str(&sse, out_ptr, out_cap, out_len)
+                .map_err(|st| (st, "search SSE output underbudget"))
+        })
+    }
 }
 
-/// Request a populated CMS list page asynchronously on Tokio.
-///
-/// Dispatches reverse `CmsCapabilityCall(QueryList)` onto `EventRing` (ZERO Tokio -> SBCL
-/// callbacks), parses the consumer's returned JSON rows/items and merges `locale`/`base_path`/
-/// `csrf_token`/`manage_view`, renders the populated `effect_cms` `@ui-sdk/web` page (or
-/// registered `SharedHtml` override), and emits `CmsReplyComplete`.
+/// Request a CMS list page asynchronously via reverse `QueryList` capability call.
 ///
 /// # Safety
-/// All pointers must be valid for their declared lengths.
+/// All pointers and lengths must be valid.
 #[allow(clippy::too_many_arguments)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mandrill_cms_request_list_page(
@@ -700,89 +444,24 @@ pub unsafe extern "C" fn mandrill_cms_request_list_page(
     csrf_len: usize,
     manage_view: u32,
 ) -> i32 {
-    catch_ffi(|| {
-        let Ok(inner) = (unsafe { borrow_runtime(runtime) }) else {
-            return Ok(MandrillStatus::InvalidArg.as_i32());
-        };
-        if !inner.cms.is_enabled() {
-            return Ok(MandrillStatus::SubsystemDisabled.as_i32());
-        }
-        let Ok(kind) = (unsafe { read_utf8(kind_ptr, kind_len) }) else {
-            return Ok(MandrillStatus::InvalidArg.as_i32());
-        };
-        let Ok(locale) = (unsafe { read_utf8(locale_ptr, locale_len) }) else {
-            return Ok(MandrillStatus::InvalidArg.as_i32());
-        };
-        let Ok(base_path) = (unsafe { read_utf8(base_path_ptr, base_path_len) }) else {
-            return Ok(MandrillStatus::InvalidArg.as_i32());
-        };
-        let Ok(csrf) = (unsafe { read_utf8(csrf_ptr, csrf_len) }) else {
-            return Ok(MandrillStatus::InvalidArg.as_i32());
-        };
-        let (Some(env), Some(rt)) = (inner.env.as_ref(), inner.tokio_owner.as_ref()) else {
-            return Ok(MandrillStatus::Closed.as_i32());
-        };
-        let Ok(queue) = env.event_ring.try_clone_queue() else {
-            return Ok(MandrillStatus::NoSlot.as_i32());
-        };
-        let cms = Arc::clone(&inner.cms);
-        let env_clone = Arc::clone(env);
-        let payloads = Arc::clone(&inner.event_payloads);
-        let kind_owned = kind.to_owned();
-        let locale_owned = locale.to_owned();
-        let base_path_owned = base_path.to_owned();
-        let csrf_owned = csrf.to_owned();
-        let manage = manage_view != 0;
-        let spawn_st = env.spawn_tracked(rt, async move {
-            let cap_res = cms
-                .dispatch_capability_call(
-                    &env_clone.event_ring,
-                    MandrillCmsCapabilityKind::QueryList,
-                    &kind_owned,
-                    locale_owned.as_bytes().to_vec(),
-                )
-                .await;
-            let event = match cap_res {
-                Ok(consumer_rows) => match merge_consumer_page_payload(
-                    &consumer_rows,
-                    true,
-                    &locale_owned,
-                    &base_path_owned,
-                    &csrf_owned,
-                    manage,
-                )
-                .and_then(|merged| cms.render_list_page_with_data(&kind_owned, &merged))
-                {
-                    Ok(rendered_html) => {
-                        let (res_id, ptr, len) = payloads.insert(rendered_html.into_bytes());
-                        MandrillEvent {
-                            kind: MandrillEventKind::CmsReplyComplete as u32,
-                            status: MandrillStatus::Ok.as_i32(),
-                            op_id,
-                            resource_id: res_id,
-                            aux_id: 0,
-                            flags: 0,
-                            payload_len: len,
-                            payload_ptr: ptr,
-                            trace_id_hi: 0,
-                            trace_id_lo: 0,
-                        }
-                    }
-                    Err(st) => cms_reply_error_event(op_id, st),
-                },
-                Err(st) => cms_reply_error_event(op_id, st),
-            };
-            let _ = EventRing::push_async(queue, event).await;
-        });
-        Ok(spawn_st.as_i32())
-    })
-    .unwrap_or_else(|| MandrillStatus::InternalDefect.as_i32())
+    // SAFETY: pointer validity guaranteed by caller.
+    unsafe {
+        run_ffi_rt(runtime, MandrillSubsystem::Cms, |rt| {
+            let kind = read_utf8(kind_ptr, kind_len).map_err(|st| (st, "invalid kind"))?;
+            let locale = read_utf8(locale_ptr, locale_len).map_err(|st| (st, "invalid locale"))?;
+            let base =
+                read_utf8(base_path_ptr, base_path_len).map_err(|st| (st, "invalid base_path"))?;
+            let csrf = read_utf8(csrf_ptr, csrf_len).map_err(|st| (st, "invalid csrf"))?;
+            rt.cms
+                .request_list_page(op_id, kind, locale, base, csrf, manage_view != 0)
+        })
+    }
 }
 
-/// Request a populated CMS detail page asynchronously on Tokio via reverse `QueryDetail`.
+/// Request a CMS detail page asynchronously via reverse `QueryDetail` capability call.
 ///
 /// # Safety
-/// All pointers must be valid for their declared lengths.
+/// All pointers and lengths must be valid.
 #[allow(clippy::too_many_arguments)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mandrill_cms_request_detail_page(
@@ -800,93 +479,26 @@ pub unsafe extern "C" fn mandrill_cms_request_detail_page(
     csrf_len: usize,
     manage_view: u32,
 ) -> i32 {
-    catch_ffi(|| {
-        let Ok(inner) = (unsafe { borrow_runtime(runtime) }) else {
-            return Ok(MandrillStatus::InvalidArg.as_i32());
-        };
-        if !inner.cms.is_enabled() {
-            return Ok(MandrillStatus::SubsystemDisabled.as_i32());
-        }
-        let Ok(kind) = (unsafe { read_utf8(kind_ptr, kind_len) }) else {
-            return Ok(MandrillStatus::InvalidArg.as_i32());
-        };
-        let Ok(record_id) = (unsafe { read_utf8(record_id_ptr, record_id_len) }) else {
-            return Ok(MandrillStatus::InvalidArg.as_i32());
-        };
-        let Ok(locale) = (unsafe { read_utf8(locale_ptr, locale_len) }) else {
-            return Ok(MandrillStatus::InvalidArg.as_i32());
-        };
-        let Ok(base_path) = (unsafe { read_utf8(base_path_ptr, base_path_len) }) else {
-            return Ok(MandrillStatus::InvalidArg.as_i32());
-        };
-        let Ok(csrf) = (unsafe { read_utf8(csrf_ptr, csrf_len) }) else {
-            return Ok(MandrillStatus::InvalidArg.as_i32());
-        };
-        let (Some(env), Some(rt)) = (inner.env.as_ref(), inner.tokio_owner.as_ref()) else {
-            return Ok(MandrillStatus::Closed.as_i32());
-        };
-        let Ok(queue) = env.event_ring.try_clone_queue() else {
-            return Ok(MandrillStatus::NoSlot.as_i32());
-        };
-        let cms = Arc::clone(&inner.cms);
-        let env_clone = Arc::clone(env);
-        let payloads = Arc::clone(&inner.event_payloads);
-        let kind_owned = kind.to_owned();
-        let rec_owned = record_id.to_owned();
-        let locale_owned = locale.to_owned();
-        let base_path_owned = base_path.to_owned();
-        let csrf_owned = csrf.to_owned();
-        let manage = manage_view != 0;
-        let spawn_st = env.spawn_tracked(rt, async move {
-            let cap_res = cms
-                .dispatch_capability_call(
-                    &env_clone.event_ring,
-                    MandrillCmsCapabilityKind::QueryDetail,
-                    &kind_owned,
-                    rec_owned.into_bytes(),
-                )
-                .await;
-            let event = match cap_res {
-                Ok(consumer_record) => match merge_consumer_page_payload(
-                    &consumer_record,
-                    false,
-                    &locale_owned,
-                    &base_path_owned,
-                    &csrf_owned,
-                    manage,
-                )
-                .and_then(|merged| cms.render_detail_page_with_data(&kind_owned, &merged))
-                {
-                    Ok(rendered_html) => {
-                        let (res_id, ptr, len) = payloads.insert(rendered_html.into_bytes());
-                        MandrillEvent {
-                            kind: MandrillEventKind::CmsReplyComplete as u32,
-                            status: MandrillStatus::Ok.as_i32(),
-                            op_id,
-                            resource_id: res_id,
-                            aux_id: 0,
-                            flags: 0,
-                            payload_len: len,
-                            payload_ptr: ptr,
-                            trace_id_hi: 0,
-                            trace_id_lo: 0,
-                        }
-                    }
-                    Err(st) => cms_reply_error_event(op_id, st),
-                },
-                Err(st) => cms_reply_error_event(op_id, st),
-            };
-            let _ = EventRing::push_async(queue, event).await;
-        });
-        Ok(spawn_st.as_i32())
-    })
-    .unwrap_or_else(|| MandrillStatus::InternalDefect.as_i32())
+    // SAFETY: pointer validity guaranteed by caller.
+    unsafe {
+        run_ffi_rt(runtime, MandrillSubsystem::Cms, |rt| {
+            let kind = read_utf8(kind_ptr, kind_len).map_err(|st| (st, "invalid kind"))?;
+            let rid =
+                read_utf8(record_id_ptr, record_id_len).map_err(|st| (st, "invalid record_id"))?;
+            let locale = read_utf8(locale_ptr, locale_len).map_err(|st| (st, "invalid locale"))?;
+            let base =
+                read_utf8(base_path_ptr, base_path_len).map_err(|st| (st, "invalid base_path"))?;
+            let csrf = read_utf8(csrf_ptr, csrf_len).map_err(|st| (st, "invalid csrf"))?;
+            rt.cms
+                .request_detail_page(op_id, kind, rid, locale, base, csrf, manage_view != 0)
+        })
+    }
 }
 
-/// Dispatch an async reverse `ExecuteCommand` capability call and return the settlement payload.
+/// Dispatch an async reverse `ExecuteCommand` capability call.
 ///
 /// # Safety
-/// All pointers must be valid for their declared lengths.
+/// All pointers and lengths must be valid.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mandrill_cms_request_execute_command(
     runtime: *mut MandrillRuntime,
@@ -896,68 +508,26 @@ pub unsafe extern "C" fn mandrill_cms_request_execute_command(
     payload_ptr: *const u8,
     payload_len: usize,
 ) -> i32 {
-    catch_ffi(|| {
-        let Ok(inner) = (unsafe { borrow_runtime(runtime) }) else {
-            return Ok(MandrillStatus::InvalidArg.as_i32());
-        };
-        if !inner.cms.is_enabled() {
-            return Ok(MandrillStatus::SubsystemDisabled.as_i32());
-        }
-        let Ok(kind) = (unsafe { read_utf8(kind_ptr, kind_len) }) else {
-            return Ok(MandrillStatus::InvalidArg.as_i32());
-        };
-        let Ok(bytes) = (unsafe { read_bytes(payload_ptr, payload_len) }) else {
-            return Ok(MandrillStatus::InvalidArg.as_i32());
-        };
-        let (Some(env), Some(rt)) = (inner.env.as_ref(), inner.tokio_owner.as_ref()) else {
-            return Ok(MandrillStatus::Closed.as_i32());
-        };
-        let Ok(queue) = env.event_ring.try_clone_queue() else {
-            return Ok(MandrillStatus::NoSlot.as_i32());
-        };
-        let cms = Arc::clone(&inner.cms);
-        let env_clone = Arc::clone(env);
-        let payloads = Arc::clone(&inner.event_payloads);
-        let kind_owned = kind.to_owned();
-        let req_bytes = bytes.to_vec();
-        let spawn_st = env.spawn_tracked(rt, async move {
-            let cap_res = cms
-                .dispatch_capability_call(
-                    &env_clone.event_ring,
-                    MandrillCmsCapabilityKind::ExecuteCommand,
-                    &kind_owned,
-                    req_bytes,
-                )
-                .await;
-            let event = match cap_res {
-                Ok(reply_bytes) => {
-                    let (res_id, ptr, len) = payloads.insert(reply_bytes);
-                    MandrillEvent {
-                        kind: MandrillEventKind::CmsReplyComplete as u32,
-                        status: MandrillStatus::Ok.as_i32(),
-                        op_id,
-                        resource_id: res_id,
-                        aux_id: 0,
-                        flags: 0,
-                        payload_len: len,
-                        payload_ptr: ptr,
-                        trace_id_hi: 0,
-                        trace_id_lo: 0,
-                    }
-                }
-                Err(st) => cms_reply_error_event(op_id, st),
-            };
-            let _ = EventRing::push_async(queue, event).await;
-        });
-        Ok(spawn_st.as_i32())
-    })
-    .unwrap_or_else(|| MandrillStatus::InternalDefect.as_i32())
+    // SAFETY: pointer validity guaranteed by caller.
+    unsafe {
+        run_ffi_rt(runtime, MandrillSubsystem::Cms, |rt| {
+            let kind = read_utf8(kind_ptr, kind_len).map_err(|st| (st, "invalid kind"))?;
+            let payload =
+                read_bytes(payload_ptr, payload_len).map_err(|st| (st, "invalid payload"))?;
+            rt.cms.request_passthrough_capability(
+                op_id,
+                MandrillCmsCapabilityKind::ExecuteCommand,
+                kind,
+                payload,
+            )
+        })
+    }
 }
 
-/// Dispatch an async reverse `MediaStore` capability call and return the resolved media payload.
+/// Dispatch an async reverse `MediaStore` capability call.
 ///
 /// # Safety
-/// All pointers must be valid for their declared lengths.
+/// All pointers and lengths must be valid.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mandrill_cms_request_media_resolve(
     runtime: *mut MandrillRuntime,
@@ -967,68 +537,26 @@ pub unsafe extern "C" fn mandrill_cms_request_media_resolve(
     payload_ptr: *const u8,
     payload_len: usize,
 ) -> i32 {
-    catch_ffi(|| {
-        let Ok(inner) = (unsafe { borrow_runtime(runtime) }) else {
-            return Ok(MandrillStatus::InvalidArg.as_i32());
-        };
-        if !inner.cms.is_enabled() {
-            return Ok(MandrillStatus::SubsystemDisabled.as_i32());
-        }
-        let Ok(kind) = (unsafe { read_utf8(kind_ptr, kind_len) }) else {
-            return Ok(MandrillStatus::InvalidArg.as_i32());
-        };
-        let Ok(bytes) = (unsafe { read_bytes(payload_ptr, payload_len) }) else {
-            return Ok(MandrillStatus::InvalidArg.as_i32());
-        };
-        let (Some(env), Some(rt)) = (inner.env.as_ref(), inner.tokio_owner.as_ref()) else {
-            return Ok(MandrillStatus::Closed.as_i32());
-        };
-        let Ok(queue) = env.event_ring.try_clone_queue() else {
-            return Ok(MandrillStatus::NoSlot.as_i32());
-        };
-        let cms = Arc::clone(&inner.cms);
-        let env_clone = Arc::clone(env);
-        let payloads = Arc::clone(&inner.event_payloads);
-        let kind_owned = kind.to_owned();
-        let req_bytes = bytes.to_vec();
-        let spawn_st = env.spawn_tracked(rt, async move {
-            let cap_res = cms
-                .dispatch_capability_call(
-                    &env_clone.event_ring,
-                    MandrillCmsCapabilityKind::MediaStore,
-                    &kind_owned,
-                    req_bytes,
-                )
-                .await;
-            let event = match cap_res {
-                Ok(reply_bytes) => {
-                    let (res_id, ptr, len) = payloads.insert(reply_bytes);
-                    MandrillEvent {
-                        kind: MandrillEventKind::CmsReplyComplete as u32,
-                        status: MandrillStatus::Ok.as_i32(),
-                        op_id,
-                        resource_id: res_id,
-                        aux_id: 0,
-                        flags: 0,
-                        payload_len: len,
-                        payload_ptr: ptr,
-                        trace_id_hi: 0,
-                        trace_id_lo: 0,
-                    }
-                }
-                Err(st) => cms_reply_error_event(op_id, st),
-            };
-            let _ = EventRing::push_async(queue, event).await;
-        });
-        Ok(spawn_st.as_i32())
-    })
-    .unwrap_or_else(|| MandrillStatus::InternalDefect.as_i32())
+    // SAFETY: pointer validity guaranteed by caller.
+    unsafe {
+        run_ffi_rt(runtime, MandrillSubsystem::Cms, |rt| {
+            let kind = read_utf8(kind_ptr, kind_len).map_err(|st| (st, "invalid kind"))?;
+            let payload =
+                read_bytes(payload_ptr, payload_len).map_err(|st| (st, "invalid payload"))?;
+            rt.cms.request_passthrough_capability(
+                op_id,
+                MandrillCmsCapabilityKind::MediaStore,
+                kind,
+                payload,
+            )
+        })
+    }
 }
 
-/// Complete a pending reverse `CmsCapabilityCall` from an SBCL `sb-thread` worker.
+/// Complete a pending reverse `CmsCapabilityCall` with status and settled bytes.
 ///
 /// # Safety
-/// `runtime` and `payload_ptr` must be valid pointers.
+/// `runtime` and `payload_ptr..payload_len` must be valid.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mandrill_cms_complete_capability_call(
     runtime: *mut MandrillRuntime,
@@ -1037,30 +565,20 @@ pub unsafe extern "C" fn mandrill_cms_complete_capability_call(
     payload_ptr: *const u8,
     payload_len: usize,
 ) -> i32 {
-    catch_ffi(|| {
-        let Ok(inner) = (unsafe { borrow_runtime(runtime) }) else {
-            return Ok(MandrillStatus::InvalidArg.as_i32());
-        };
-        let Ok(bytes) = (unsafe { read_bytes(payload_ptr, payload_len) }) else {
-            return Ok(MandrillStatus::InvalidArg.as_i32());
-        };
-        let mapped_status = if status == MandrillStatus::Ok.as_i32() {
-            MandrillStatus::Ok
-        } else {
-            MandrillStatus::ProtocolError
-        };
-        Ok(inner
-            .cms
-            .complete_capability_call(call_id, mapped_status, bytes.to_vec())
-            .as_i32())
-    })
-    .unwrap_or_else(|| MandrillStatus::InternalDefect.as_i32())
+    // SAFETY: pointer validity guaranteed by caller.
+    unsafe {
+        run_ffi_rt(runtime, MandrillSubsystem::Cms, |rt| {
+            let payload =
+                read_bytes(payload_ptr, payload_len).map_err(|st| (st, "invalid payload"))?;
+            rt.cms.complete_capability_call(call_id, status, payload)
+        })
+    }
 }
 
-/// Inspect a pending reverse `CmsCapabilityCall`'s `(call_kind, resource_kind, raw_payload)`.
+/// Inspect a pending reverse `CmsCapabilityCall` `(call_kind, resource_kind, payload)`.
 ///
 /// # Safety
-/// All pointers must be valid for their declared capacities.
+/// All pointers and capacities must be valid.
 #[allow(clippy::too_many_arguments)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mandrill_cms_pending_capability_details(
@@ -1074,52 +592,37 @@ pub unsafe extern "C" fn mandrill_cms_pending_capability_details(
     out_payload_cap: usize,
     out_payload_len: *mut usize,
 ) -> i32 {
-    catch_ffi(|| {
-        let Ok(inner) = (unsafe { borrow_runtime(runtime) }) else {
-            return Ok(MandrillStatus::InvalidArg.as_i32());
-        };
-        match inner.cms.pending_capability_details(call_id) {
-            Ok((call_kind, resource_kind, raw_payload)) => {
-                if !out_call_kind.is_null() {
-                    unsafe {
-                        out_call_kind.write(call_kind as u32);
-                    }
-                }
-                let st_k = unsafe {
-                    write_out_bytes(
-                        resource_kind.as_bytes(),
-                        out_kind_ptr,
-                        out_kind_cap,
-                        out_kind_len,
-                    )
-                };
-                if st_k != MandrillStatus::Ok {
-                    return Ok(st_k.as_i32());
-                }
-                Ok(unsafe {
-                    write_out_bytes(
-                        &raw_payload,
-                        out_payload_ptr,
-                        out_payload_cap,
-                        out_payload_len,
-                    )
-                }
-                .as_i32())
+    // SAFETY: pointer validity guaranteed by caller.
+    unsafe {
+        run_ffi_rt(runtime, MandrillSubsystem::Cms, |rt| {
+            let (ck, kind, payload) = rt.cms.pending_capability_details(call_id)?;
+            if !out_call_kind.is_null() {
+                write_out_scalar(out_call_kind, ck)
+                    .map_err(|st| (st, "out_call_kind write failed"))?;
             }
-            Err(st) => Ok(st.as_i32()),
-        }
-    })
-    .unwrap_or_else(|| MandrillStatus::InternalDefect.as_i32())
+            write_two_out_bytes(
+                kind.as_bytes(),
+                out_kind_ptr,
+                out_kind_cap,
+                out_kind_len,
+                &payload,
+                out_payload_ptr,
+                out_payload_cap,
+                out_payload_len,
+            )
+            .map_err(|st| (st, "capability details output underbudget"))
+        })
+    }
 }
 
 // ---------------------------------------------------------------------------
-// 3. Content, Shortcodes, Assets, Slugify, Attachments & ContentMedia
+// Content, Shortcodes, Attachments, Media, Localization, Authoring
 // ---------------------------------------------------------------------------
 
-/// Sanitize untrusted HTML via `crates/effect_cms::content::sanitize_html` (`html5ever`).
+/// Sanitize HTML via `effect_cms::content::sanitize_html`.
 ///
 /// # Safety
-/// All pointers must be valid for their declared lengths.
+/// All pointers and lengths must be valid.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mandrill_cms_sanitize_html(
     runtime: *mut MandrillRuntime,
@@ -1129,27 +632,21 @@ pub unsafe extern "C" fn mandrill_cms_sanitize_html(
     out_cap: usize,
     out_len: *mut usize,
 ) -> i32 {
-    catch_ffi(|| {
-        let Ok(inner) = (unsafe { borrow_runtime(runtime) }) else {
-            return Ok(MandrillStatus::InvalidArg.as_i32());
-        };
-        let Ok(raw) = (unsafe { read_utf8(raw_ptr, raw_len) }) else {
-            return Ok(MandrillStatus::InvalidArg.as_i32());
-        };
-        match inner.cms.sanitize_html(raw) {
-            Ok(clean) => {
-                Ok(unsafe { write_out_bytes(clean.as_bytes(), out_ptr, out_cap, out_len) }.as_i32())
-            }
-            Err(st) => Ok(st.as_i32()),
-        }
-    })
-    .unwrap_or_else(|| MandrillStatus::InternalDefect.as_i32())
+    // SAFETY: pointer validity guaranteed by caller.
+    unsafe {
+        run_ffi_rt(runtime, MandrillSubsystem::Cms, |rt| {
+            let raw = read_utf8(raw_ptr, raw_len).map_err(|st| (st, "invalid HTML"))?;
+            let clean = domain::cms_sanitize_html(&rt.cms, raw)?;
+            write_out_str(&clean, out_ptr, out_cap, out_len)
+                .map_err(|st| (st, "sanitize_html output underbudget"))
+        })
+    }
 }
 
-/// Normalize content format (`markdown`/`org`/`edn`) and compute storage columns as JSON.
+/// Compute content storage columns JSON for format (`markdown`/`org`/`edn`).
 ///
 /// # Safety
-/// All pointers must be valid for their declared lengths and capacities.
+/// All pointers and lengths must be valid.
 #[allow(clippy::too_many_arguments)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mandrill_cms_storage_columns_for_format(
@@ -1162,31 +659,22 @@ pub unsafe extern "C" fn mandrill_cms_storage_columns_for_format(
     out_cap: usize,
     out_len: *mut usize,
 ) -> i32 {
-    catch_ffi(|| {
-        let Ok(inner) = (unsafe { borrow_runtime(runtime) }) else {
-            return Ok(MandrillStatus::InvalidArg.as_i32());
-        };
-        let Ok(fmt) = (unsafe { read_utf8(fmt_ptr, fmt_len) }) else {
-            return Ok(MandrillStatus::InvalidArg.as_i32());
-        };
-        let Ok(body) = (unsafe { read_utf8(body_ptr, body_len) }) else {
-            return Ok(MandrillStatus::InvalidArg.as_i32());
-        };
-        match inner.cms.storage_columns_for_format(fmt, body) {
-            Ok(json_str) => {
-                Ok(unsafe { write_out_bytes(json_str.as_bytes(), out_ptr, out_cap, out_len) }
-                    .as_i32())
-            }
-            Err(st) => Ok(st.as_i32()),
-        }
-    })
-    .unwrap_or_else(|| MandrillStatus::InternalDefect.as_i32())
+    // SAFETY: pointer validity guaranteed by caller.
+    unsafe {
+        run_ffi_rt(runtime, MandrillSubsystem::Cms, |rt| {
+            let fmt = read_utf8(fmt_ptr, fmt_len).map_err(|st| (st, "invalid format"))?;
+            let body = read_utf8(body_ptr, body_len).map_err(|st| (st, "invalid body"))?;
+            let json = domain::cms_storage_columns_for_format(&rt.cms, fmt, body)?;
+            write_out_str(&json, out_ptr, out_cap, out_len)
+                .map_err(|st| (st, "storage_columns output underbudget"))
+        })
+    }
 }
 
-/// Reconstruct `{format, source}` from stored `content_markdown` and `content_org` columns.
+/// Reconstruct `{format, source}` JSON from stored markdown and org columns.
 ///
 /// # Safety
-/// All pointers must be valid for their declared lengths and capacities.
+/// All pointers and lengths must be valid.
 #[allow(clippy::too_many_arguments)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mandrill_cms_source_from_stored_fields(
@@ -1199,78 +687,51 @@ pub unsafe extern "C" fn mandrill_cms_source_from_stored_fields(
     out_cap: usize,
     out_len: *mut usize,
 ) -> i32 {
-    catch_ffi(|| {
-        let Ok(inner) = (unsafe { borrow_runtime(runtime) }) else {
-            return Ok(MandrillStatus::InvalidArg.as_i32());
-        };
-        let md = if md_ptr.is_null() {
-            None
-        } else {
-            let Ok(s) = (unsafe { read_utf8(md_ptr, md_len) }) else {
-                return Ok(MandrillStatus::InvalidArg.as_i32());
-            };
-            (!s.is_empty()).then_some(s)
-        };
-        let org = if org_ptr.is_null() {
-            None
-        } else {
-            let Ok(s) = (unsafe { read_utf8(org_ptr, org_len) }) else {
-                return Ok(MandrillStatus::InvalidArg.as_i32());
-            };
-            (!s.is_empty()).then_some(s)
-        };
-        match inner.cms.source_from_stored_fields(md, org) {
-            Ok(json_str) => {
-                Ok(unsafe { write_out_bytes(json_str.as_bytes(), out_ptr, out_cap, out_len) }
-                    .as_i32())
-            }
-            Err(st) => Ok(st.as_i32()),
-        }
-    })
-    .unwrap_or_else(|| MandrillStatus::InternalDefect.as_i32())
+    // SAFETY: pointer validity guaranteed by caller.
+    unsafe {
+        run_ffi_rt(runtime, MandrillSubsystem::Cms, |rt| {
+            let md = read_utf8(md_ptr, md_len).map_err(|st| (st, "invalid markdown"))?;
+            let org = read_utf8(org_ptr, org_len).map_err(|st| (st, "invalid org"))?;
+            let json = domain::cms_source_from_stored_fields(&rt.cms, md, org)?;
+            write_out_str(&json, out_ptr, out_cap, out_len)
+                .map_err(|st| (st, "source_from_stored output underbudget"))
+        })
+    }
 }
 
-/// Expand `[[callout ...]]`, `[[cta ...]]`, and `[[link ...]]` shortcodes into safe HTML.
+/// Expand shortcodes (`callout`, `cta`, `link`) via `effect_cms::content`.
 ///
 /// # Safety
-/// All pointers must be valid for their declared lengths and capacities.
+/// All pointers and lengths must be valid.
 #[allow(clippy::too_many_arguments)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mandrill_cms_render_shortcodes(
     runtime: *mut MandrillRuntime,
     text_ptr: *const u8,
     text_len: usize,
-    targets_json_ptr: *const u8,
-    targets_json_len: usize,
+    targets_ptr: *const u8,
+    targets_len: usize,
     out_ptr: *mut u8,
     out_cap: usize,
     out_len: *mut usize,
 ) -> i32 {
-    catch_ffi(|| {
-        let Ok(inner) = (unsafe { borrow_runtime(runtime) }) else {
-            return Ok(MandrillStatus::InvalidArg.as_i32());
-        };
-        let Ok(text) = (unsafe { read_utf8(text_ptr, text_len) }) else {
-            return Ok(MandrillStatus::InvalidArg.as_i32());
-        };
-        let Ok(targets) = (unsafe { read_utf8(targets_json_ptr, targets_json_len) }) else {
-            return Ok(MandrillStatus::InvalidArg.as_i32());
-        };
-        match inner.cms.render_shortcodes(text, targets) {
-            Ok(html_str) => {
-                Ok(unsafe { write_out_bytes(html_str.as_bytes(), out_ptr, out_cap, out_len) }
-                    .as_i32())
-            }
-            Err(st) => Ok(st.as_i32()),
-        }
-    })
-    .unwrap_or_else(|| MandrillStatus::InternalDefect.as_i32())
+    // SAFETY: pointer validity guaranteed by caller.
+    unsafe {
+        run_ffi_rt(runtime, MandrillSubsystem::Cms, |rt| {
+            let text = read_utf8(text_ptr, text_len).map_err(|st| (st, "invalid text"))?;
+            let targets =
+                read_utf8(targets_ptr, targets_len).map_err(|st| (st, "invalid targets"))?;
+            let out = domain::cms_render_shortcodes(&rt.cms, text, targets)?;
+            write_out_str(&out, out_ptr, out_cap, out_len)
+                .map_err(|st| (st, "render_shortcodes output underbudget"))
+        })
+    }
 }
 
-/// Resolve a content asset URL against `base_url` via `effect_cms::content::resolve_content_asset_url`.
+/// Resolve a content asset URL against `base_url`.
 ///
 /// # Safety
-/// All pointers must be valid for their declared lengths and capacities.
+/// All pointers and lengths must be valid.
 #[allow(clippy::too_many_arguments)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mandrill_cms_resolve_asset_url(
@@ -1283,30 +744,22 @@ pub unsafe extern "C" fn mandrill_cms_resolve_asset_url(
     out_cap: usize,
     out_len: *mut usize,
 ) -> i32 {
-    catch_ffi(|| {
-        let Ok(inner) = (unsafe { borrow_runtime(runtime) }) else {
-            return Ok(MandrillStatus::InvalidArg.as_i32());
-        };
-        let Ok(base) = (unsafe { read_utf8(base_ptr, base_len) }) else {
-            return Ok(MandrillStatus::InvalidArg.as_i32());
-        };
-        let Ok(path) = (unsafe { read_utf8(path_ptr, path_len) }) else {
-            return Ok(MandrillStatus::InvalidArg.as_i32());
-        };
-        match inner.cms.resolve_asset_url(base, path) {
-            Ok(url) => {
-                Ok(unsafe { write_out_bytes(url.as_bytes(), out_ptr, out_cap, out_len) }.as_i32())
-            }
-            Err(st) => Ok(st.as_i32()),
-        }
-    })
-    .unwrap_or_else(|| MandrillStatus::InternalDefect.as_i32())
+    // SAFETY: pointer validity guaranteed by caller.
+    unsafe {
+        run_ffi_rt(runtime, MandrillSubsystem::Cms, |rt| {
+            let base = read_utf8(base_ptr, base_len).map_err(|st| (st, "invalid base"))?;
+            let path = read_utf8(path_ptr, path_len).map_err(|st| (st, "invalid path"))?;
+            let out = domain::cms_resolve_asset_url(&rt.cms, base, path)?;
+            write_out_str(&out, out_ptr, out_cap, out_len)
+                .map_err(|st| (st, "resolve_asset_url output underbudget"))
+        })
+    }
 }
 
-/// Slugify `title` enforcing an explicit positive `max_chars` limit.
+/// Slugify `title` enforcing `max_chars`.
 ///
 /// # Safety
-/// All pointers must be valid for their declared lengths and capacities.
+/// All pointers and lengths must be valid.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mandrill_cms_slugify(
     runtime: *mut MandrillRuntime,
@@ -1317,33 +770,27 @@ pub unsafe extern "C" fn mandrill_cms_slugify(
     out_cap: usize,
     out_len: *mut usize,
 ) -> i32 {
-    catch_ffi(|| {
-        let Ok(inner) = (unsafe { borrow_runtime(runtime) }) else {
-            return Ok(MandrillStatus::InvalidArg.as_i32());
-        };
-        let Ok(title) = (unsafe { read_utf8(title_ptr, title_len) }) else {
-            return Ok(MandrillStatus::InvalidArg.as_i32());
-        };
-        match inner.cms.slugify_text(title, max_chars) {
-            Ok(slug) => {
-                Ok(unsafe { write_out_bytes(slug.as_bytes(), out_ptr, out_cap, out_len) }.as_i32())
-            }
-            Err(st) => Ok(st.as_i32()),
-        }
-    })
-    .unwrap_or_else(|| MandrillStatus::InternalDefect.as_i32())
+    // SAFETY: pointer validity guaranteed by caller.
+    unsafe {
+        run_ffi_rt(runtime, MandrillSubsystem::Cms, |rt| {
+            let title = read_utf8(title_ptr, title_len).map_err(|st| (st, "invalid title"))?;
+            let out = domain::cms_slugify(&rt.cms, title, max_chars)?;
+            write_out_str(&out, out_ptr, out_cap, out_len)
+                .map_err(|st| (st, "slugify output underbudget"))
+        })
+    }
 }
 
-/// Run attachment algebra (`dedupe`, `attach`, `promote`, `remove`) over JSON inputs.
+/// Run attachment algebra (`dedupe`/`attach`/`promote`/`remove`).
 ///
 /// # Safety
-/// All pointers must be valid for their declared lengths and capacities.
+/// All pointers and lengths must be valid.
 #[allow(clippy::too_many_arguments)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mandrill_cms_normalize_attachments(
     runtime: *mut MandrillRuntime,
-    inputs_json_ptr: *const u8,
-    inputs_json_len: usize,
+    inputs_ptr: *const u8,
+    inputs_len: usize,
     action_ptr: *const u8,
     action_len: usize,
     asset_id_ptr: *const u8,
@@ -1354,39 +801,25 @@ pub unsafe extern "C" fn mandrill_cms_normalize_attachments(
     out_cap: usize,
     out_len: *mut usize,
 ) -> i32 {
-    catch_ffi(|| {
-        let Ok(inner) = (unsafe { borrow_runtime(runtime) }) else {
-            return Ok(MandrillStatus::InvalidArg.as_i32());
-        };
-        let Ok(inputs) = (unsafe { read_utf8(inputs_json_ptr, inputs_json_len) }) else {
-            return Ok(MandrillStatus::InvalidArg.as_i32());
-        };
-        let Ok(action) = (unsafe { read_utf8(action_ptr, action_len) }) else {
-            return Ok(MandrillStatus::InvalidArg.as_i32());
-        };
-        let Ok(asset_id) = (unsafe { read_utf8(asset_id_ptr, asset_id_len) }) else {
-            return Ok(MandrillStatus::InvalidArg.as_i32());
-        };
-        let Ok(role) = (unsafe { read_utf8(role_ptr, role_len) }) else {
-            return Ok(MandrillStatus::InvalidArg.as_i32());
-        };
-        match inner
-            .cms
-            .normalize_attachments_json(inputs, action, asset_id, role)
-        {
-            Ok(res) => {
-                Ok(unsafe { write_out_bytes(res.as_bytes(), out_ptr, out_cap, out_len) }.as_i32())
-            }
-            Err(st) => Ok(st.as_i32()),
-        }
-    })
-    .unwrap_or_else(|| MandrillStatus::InternalDefect.as_i32())
+    // SAFETY: pointer validity guaranteed by caller.
+    unsafe {
+        run_ffi_rt(runtime, MandrillSubsystem::Cms, |rt| {
+            let inputs = read_utf8(inputs_ptr, inputs_len).map_err(|st| (st, "invalid inputs"))?;
+            let action = read_utf8(action_ptr, action_len).map_err(|st| (st, "invalid action"))?;
+            let aid =
+                read_utf8(asset_id_ptr, asset_id_len).map_err(|st| (st, "invalid asset_id"))?;
+            let role = read_utf8(role_ptr, role_len).map_err(|st| (st, "invalid role"))?;
+            let out = domain::cms_normalize_attachments(&rt.cms, inputs, action, aid, role)?;
+            write_out_str(&out, out_ptr, out_cap, out_len)
+                .map_err(|st| (st, "normalize_attachments output underbudget"))
+        })
+    }
 }
 
-/// Build a canonical `[[media ...]]` shortcode via `effect_cms::attachments::media_shortcode`.
+/// Build canonical `[[media ...]]` shortcode.
 ///
 /// # Safety
-/// All pointers must be valid for their declared lengths and capacities.
+/// All pointers and lengths must be valid.
 #[allow(clippy::too_many_arguments)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mandrill_cms_media_shortcode(
@@ -1399,73 +832,55 @@ pub unsafe extern "C" fn mandrill_cms_media_shortcode(
     out_cap: usize,
     out_len: *mut usize,
 ) -> i32 {
-    catch_ffi(|| {
-        let Ok(inner) = (unsafe { borrow_runtime(runtime) }) else {
-            return Ok(MandrillStatus::InvalidArg.as_i32());
-        };
-        let Ok(asset_id) = (unsafe { read_utf8(asset_id_ptr, asset_id_len) }) else {
-            return Ok(MandrillStatus::InvalidArg.as_i32());
-        };
-        let Ok(role) = (unsafe { read_utf8(role_ptr, role_len) }) else {
-            return Ok(MandrillStatus::InvalidArg.as_i32());
-        };
-        match inner.cms.build_media_shortcode(asset_id, role) {
-            Ok(sc) => {
-                Ok(unsafe { write_out_bytes(sc.as_bytes(), out_ptr, out_cap, out_len) }.as_i32())
-            }
-            Err(st) => Ok(st.as_i32()),
-        }
-    })
-    .unwrap_or_else(|| MandrillStatus::InternalDefect.as_i32())
+    // SAFETY: pointer validity guaranteed by caller.
+    unsafe {
+        run_ffi_rt(runtime, MandrillSubsystem::Cms, |rt| {
+            let aid =
+                read_utf8(asset_id_ptr, asset_id_len).map_err(|st| (st, "invalid asset_id"))?;
+            let role = read_utf8(role_ptr, role_len).map_err(|st| (st, "invalid role"))?;
+            let out = domain::cms_build_media_shortcode(&rt.cms, aid, role)?;
+            write_out_str(&out, out_ptr, out_cap, out_len)
+                .map_err(|st| (st, "media_shortcode output underbudget"))
+        })
+    }
 }
 
-/// Derive `ContentMediaItem[]` and primary `ContentVideo` JSON from attachment items JSON.
+/// Derive stored `ContentMediaItem[]` and primary `ContentVideo` JSON from attachments.
 ///
 /// # Safety
-/// All pointers must be valid for their declared lengths and capacities.
+/// All pointers and lengths must be valid.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mandrill_cms_content_media_from_attachments(
     runtime: *mut MandrillRuntime,
-    attachments_json_ptr: *const u8,
-    attachments_json_len: usize,
+    att_ptr: *const u8,
+    att_len: usize,
     out_ptr: *mut u8,
     out_cap: usize,
     out_len: *mut usize,
 ) -> i32 {
-    catch_ffi(|| {
-        let Ok(inner) = (unsafe { borrow_runtime(runtime) }) else {
-            return Ok(MandrillStatus::InvalidArg.as_i32());
-        };
-        let Ok(att_json) = (unsafe { read_utf8(attachments_json_ptr, attachments_json_len) })
-        else {
-            return Ok(MandrillStatus::InvalidArg.as_i32());
-        };
-        match inner.cms.content_media_from_attachments_json(att_json) {
-            Ok(res) => {
-                Ok(unsafe { write_out_bytes(res.as_bytes(), out_ptr, out_cap, out_len) }.as_i32())
-            }
-            Err(st) => Ok(st.as_i32()),
-        }
-    })
-    .unwrap_or_else(|| MandrillStatus::InternalDefect.as_i32())
+    // SAFETY: pointer validity guaranteed by caller.
+    unsafe {
+        run_ffi_rt(runtime, MandrillSubsystem::Cms, |rt| {
+            let att = read_utf8(att_ptr, att_len).map_err(|st| (st, "invalid attachments"))?;
+            let out = domain::cms_content_media_from_attachments(&rt.cms, att)?;
+            write_out_str(&out, out_ptr, out_cap, out_len)
+                .map_err(|st| (st, "content_media output underbudget"))
+        })
+    }
 }
 
-// ---------------------------------------------------------------------------
-// 4. Localization Drafts & W13 Authoring Translation
-// ---------------------------------------------------------------------------
-
-/// Extract localized text or content drafts from submitted form key-value JSON.
+/// Collect localized text or content drafts from form values JSON.
 ///
 /// # Safety
-/// All pointers must be valid for their declared lengths and capacities.
+/// All pointers and lengths must be valid.
 #[allow(clippy::too_many_arguments)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mandrill_cms_collect_localized_drafts(
     runtime: *mut MandrillRuntime,
-    form_json_ptr: *const u8,
-    form_json_len: usize,
-    locales_csv_ptr: *const u8,
-    locales_csv_len: usize,
+    form_ptr: *const u8,
+    form_len: usize,
+    locales_ptr: *const u8,
+    locales_len: usize,
     prefix_ptr: *const u8,
     prefix_len: usize,
     is_content: u32,
@@ -1473,104 +888,76 @@ pub unsafe extern "C" fn mandrill_cms_collect_localized_drafts(
     out_cap: usize,
     out_len: *mut usize,
 ) -> i32 {
-    catch_ffi(|| {
-        let Ok(inner) = (unsafe { borrow_runtime(runtime) }) else {
-            return Ok(MandrillStatus::InvalidArg.as_i32());
-        };
-        let Ok(form_json) = (unsafe { read_utf8(form_json_ptr, form_json_len) }) else {
-            return Ok(MandrillStatus::InvalidArg.as_i32());
-        };
-        let Ok(locales_csv) = (unsafe { read_utf8(locales_csv_ptr, locales_csv_len) }) else {
-            return Ok(MandrillStatus::InvalidArg.as_i32());
-        };
-        let Ok(prefix) = (unsafe { read_utf8(prefix_ptr, prefix_len) }) else {
-            return Ok(MandrillStatus::InvalidArg.as_i32());
-        };
-        match inner.cms.collect_localized_drafts_json(
-            form_json,
-            locales_csv,
-            prefix,
-            is_content != 0,
-        ) {
-            Ok(res) => {
-                Ok(unsafe { write_out_bytes(res.as_bytes(), out_ptr, out_cap, out_len) }.as_i32())
-            }
-            Err(st) => Ok(st.as_i32()),
-        }
-    })
-    .unwrap_or_else(|| MandrillStatus::InternalDefect.as_i32())
+    // SAFETY: pointer validity guaranteed by caller.
+    unsafe {
+        run_ffi_rt(runtime, MandrillSubsystem::Cms, |rt| {
+            let form = read_utf8(form_ptr, form_len).map_err(|st| (st, "invalid form"))?;
+            let locs = read_utf8(locales_ptr, locales_len).map_err(|st| (st, "invalid locales"))?;
+            let pref = read_utf8(prefix_ptr, prefix_len).map_err(|st| (st, "invalid prefix"))?;
+            let out =
+                domain::cms_collect_localized_drafts(&rt.cms, form, locs, pref, is_content != 0)?;
+            write_out_str(&out, out_ptr, out_cap, out_len)
+                .map_err(|st| (st, "collect_localized_drafts output underbudget"))
+        })
+    }
 }
 
-/// Serialize localized text drafts into compact canonical JSON.
+/// Serialize localized text drafts into canonical description JSON.
 ///
 /// # Safety
-/// All pointers must be valid for their declared lengths and capacities.
+/// All pointers and lengths must be valid.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mandrill_cms_serialize_localized_descriptions(
     runtime: *mut MandrillRuntime,
-    drafts_json_ptr: *const u8,
-    drafts_json_len: usize,
+    drafts_ptr: *const u8,
+    drafts_len: usize,
     out_ptr: *mut u8,
     out_cap: usize,
     out_len: *mut usize,
 ) -> i32 {
-    catch_ffi(|| {
-        let Ok(inner) = (unsafe { borrow_runtime(runtime) }) else {
-            return Ok(MandrillStatus::InvalidArg.as_i32());
-        };
-        let Ok(drafts) = (unsafe { read_utf8(drafts_json_ptr, drafts_json_len) }) else {
-            return Ok(MandrillStatus::InvalidArg.as_i32());
-        };
-        match inner.cms.serialize_localized_descriptions(drafts) {
-            Ok(res) => {
-                Ok(unsafe { write_out_bytes(res.as_bytes(), out_ptr, out_cap, out_len) }.as_i32())
-            }
-            Err(st) => Ok(st.as_i32()),
-        }
-    })
-    .unwrap_or_else(|| MandrillStatus::InternalDefect.as_i32())
+    // SAFETY: pointer validity guaranteed by caller.
+    unsafe {
+        run_ffi_rt(runtime, MandrillSubsystem::Cms, |rt| {
+            let drafts = read_utf8(drafts_ptr, drafts_len).map_err(|st| (st, "invalid drafts"))?;
+            let out = domain::cms_serialize_localized_descriptions(&rt.cms, drafts)?;
+            write_out_str(&out, out_ptr, out_cap, out_len)
+                .map_err(|st| (st, "serialize_localized_descriptions output underbudget"))
+        })
+    }
 }
 
-/// Parse stored description JSON into ordered localized text drafts across `locales_csv`.
+/// Parse stored description JSON into ordered localized drafts.
 ///
 /// # Safety
-/// All pointers must be valid for their declared lengths and capacities.
+/// All pointers and lengths must be valid.
 #[allow(clippy::too_many_arguments)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mandrill_cms_parse_localized_descriptions(
     runtime: *mut MandrillRuntime,
-    locales_csv_ptr: *const u8,
-    locales_csv_len: usize,
-    raw_json_ptr: *const u8,
-    raw_json_len: usize,
+    locales_ptr: *const u8,
+    locales_len: usize,
+    raw_ptr: *const u8,
+    raw_len: usize,
     out_ptr: *mut u8,
     out_cap: usize,
     out_len: *mut usize,
 ) -> i32 {
-    catch_ffi(|| {
-        let Ok(inner) = (unsafe { borrow_runtime(runtime) }) else {
-            return Ok(MandrillStatus::InvalidArg.as_i32());
-        };
-        let Ok(locales) = (unsafe { read_utf8(locales_csv_ptr, locales_csv_len) }) else {
-            return Ok(MandrillStatus::InvalidArg.as_i32());
-        };
-        let Ok(raw) = (unsafe { read_utf8(raw_json_ptr, raw_json_len) }) else {
-            return Ok(MandrillStatus::InvalidArg.as_i32());
-        };
-        match inner.cms.parse_localized_descriptions(locales, raw) {
-            Ok(res) => {
-                Ok(unsafe { write_out_bytes(res.as_bytes(), out_ptr, out_cap, out_len) }.as_i32())
-            }
-            Err(st) => Ok(st.as_i32()),
-        }
-    })
-    .unwrap_or_else(|| MandrillStatus::InternalDefect.as_i32())
+    // SAFETY: pointer validity guaranteed by caller.
+    unsafe {
+        run_ffi_rt(runtime, MandrillSubsystem::Cms, |rt| {
+            let locs = read_utf8(locales_ptr, locales_len).map_err(|st| (st, "invalid locales"))?;
+            let raw = read_utf8(raw_ptr, raw_len).map_err(|st| (st, "invalid raw JSON"))?;
+            let out = domain::cms_parse_localized_descriptions(&rt.cms, locs, raw)?;
+            write_out_str(&out, out_ptr, out_cap, out_len)
+                .map_err(|st| (st, "parse_localized_descriptions output underbudget"))
+        })
+    }
 }
 
-/// Parse provider-returned authoring translation JSON (stripping Markdown fences & repairing escapes).
+/// Parse provider-returned authoring translation JSON (fence stripping & escape repair).
 ///
 /// # Safety
-/// All pointers must be valid for their declared lengths and capacities.
+/// All pointers and lengths must be valid.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mandrill_cms_parse_authoring_fields_json(
     runtime: *mut MandrillRuntime,
@@ -1580,27 +967,21 @@ pub unsafe extern "C" fn mandrill_cms_parse_authoring_fields_json(
     out_cap: usize,
     out_len: *mut usize,
 ) -> i32 {
-    catch_ffi(|| {
-        let Ok(inner) = (unsafe { borrow_runtime(runtime) }) else {
-            return Ok(MandrillStatus::InvalidArg.as_i32());
-        };
-        let Ok(raw) = (unsafe { read_utf8(raw_ptr, raw_len) }) else {
-            return Ok(MandrillStatus::InvalidArg.as_i32());
-        };
-        match inner.cms.parse_authoring_fields_json(raw) {
-            Ok(res) => {
-                Ok(unsafe { write_out_bytes(res.as_bytes(), out_ptr, out_cap, out_len) }.as_i32())
-            }
-            Err(st) => Ok(st.as_i32()),
-        }
-    })
-    .unwrap_or_else(|| MandrillStatus::InternalDefect.as_i32())
+    // SAFETY: pointer validity guaranteed by caller.
+    unsafe {
+        run_ffi_rt(runtime, MandrillSubsystem::Cms, |rt| {
+            let raw = read_utf8(raw_ptr, raw_len).map_err(|st| (st, "invalid raw"))?;
+            let out = domain::cms_parse_authoring_fields_json(&rt.cms, raw)?;
+            write_out_str(&out, out_ptr, out_cap, out_len)
+                .map_err(|st| (st, "parse_authoring_fields output underbudget"))
+        })
+    }
 }
 
-/// Build a Datastar v1 SSE authoring translation patch (`status`/`failure`/`unavailable`/`translated`).
+/// Build Datastar v1 SSE authoring translation patch.
 ///
 /// # Safety
-/// All pointers must be valid for their declared lengths and capacities.
+/// All pointers and lengths must be valid.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mandrill_cms_build_authoring_sse_patch(
     runtime: *mut MandrillRuntime,
@@ -1610,31 +991,26 @@ pub unsafe extern "C" fn mandrill_cms_build_authoring_sse_patch(
     out_cap: usize,
     out_len: *mut usize,
 ) -> i32 {
-    catch_ffi(|| {
-        let Ok(inner) = (unsafe { borrow_runtime(runtime) }) else {
-            return Ok(MandrillStatus::InvalidArg.as_i32());
-        };
-        let Ok(payload) = (unsafe { read_utf8(payload_ptr, payload_len) }) else {
-            return Ok(MandrillStatus::InvalidArg.as_i32());
-        };
-        match inner.cms.build_authoring_sse_patch(payload) {
-            Ok(res) => {
-                Ok(unsafe { write_out_bytes(res.as_bytes(), out_ptr, out_cap, out_len) }.as_i32())
-            }
-            Err(st) => Ok(st.as_i32()),
-        }
-    })
-    .unwrap_or_else(|| MandrillStatus::InternalDefect.as_i32())
+    // SAFETY: pointer validity guaranteed by caller.
+    unsafe {
+        run_ffi_rt(runtime, MandrillSubsystem::Cms, |rt| {
+            let payload =
+                read_utf8(payload_ptr, payload_len).map_err(|st| (st, "invalid payload"))?;
+            let out = domain::cms_build_authoring_sse_patch(rt, payload)?;
+            write_out_str(&out, out_ptr, out_cap, out_len)
+                .map_err(|st| (st, "authoring_sse_patch output underbudget"))
+        })
+    }
 }
 
 // ---------------------------------------------------------------------------
-// 5. Queries, Filters, Relations, Validation Contracts & Action Resolution
+// Queries, Filters, Relations, Validation & Actions
 // ---------------------------------------------------------------------------
 
-/// Tokenize a CMS search query string via `effect_cms::queries::search_tokens_with_options`.
+/// Tokenize a search query into a JSON string array.
 ///
 /// # Safety
-/// All pointers must be valid for their declared lengths and capacities.
+/// All pointers and lengths must be valid.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mandrill_cms_tokenize_search(
     runtime: *mut MandrillRuntime,
@@ -1645,27 +1021,21 @@ pub unsafe extern "C" fn mandrill_cms_tokenize_search(
     out_cap: usize,
     out_len: *mut usize,
 ) -> i32 {
-    catch_ffi(|| {
-        let Ok(inner) = (unsafe { borrow_runtime(runtime) }) else {
-            return Ok(MandrillStatus::InvalidArg.as_i32());
-        };
-        let Ok(query) = (unsafe { read_utf8(query_ptr, query_len) }) else {
-            return Ok(MandrillStatus::InvalidArg.as_i32());
-        };
-        match inner.cms.tokenize_search(query, max_tokens) {
-            Ok(res) => {
-                Ok(unsafe { write_out_bytes(res.as_bytes(), out_ptr, out_cap, out_len) }.as_i32())
-            }
-            Err(st) => Ok(st.as_i32()),
-        }
-    })
-    .unwrap_or_else(|| MandrillStatus::InternalDefect.as_i32())
+    // SAFETY: pointer validity guaranteed by caller.
+    unsafe {
+        run_ffi_rt(runtime, MandrillSubsystem::Cms, |rt| {
+            let query = read_utf8(query_ptr, query_len).map_err(|st| (st, "invalid query"))?;
+            let out = domain::cms_tokenize_search(&rt.cms, query, max_tokens)?;
+            write_out_str(&out, out_ptr, out_cap, out_len)
+                .map_err(|st| (st, "tokenize_search output underbudget"))
+        })
+    }
 }
 
-/// Compute a toggled filter URL (`single` or `multi_all`) preserving unrelated query parameters.
+/// Compute a toggled filter URL (`single` or `multi_all`).
 ///
 /// # Safety
-/// All pointers must be valid for their declared lengths and capacities.
+/// All pointers and lengths must be valid.
 #[allow(clippy::too_many_arguments)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mandrill_cms_filter_toggle_url(
@@ -1685,42 +1055,33 @@ pub unsafe extern "C" fn mandrill_cms_filter_toggle_url(
     out_cap: usize,
     out_len: *mut usize,
 ) -> i32 {
-    catch_ffi(|| {
-        let Ok(inner) = (unsafe { borrow_runtime(runtime) }) else {
-            return Ok(MandrillStatus::InvalidArg.as_i32());
-        };
-        let Ok(url) = (unsafe { read_utf8(url_ptr, url_len) }) else {
-            return Ok(MandrillStatus::InvalidArg.as_i32());
-        };
-        let Ok(key) = (unsafe { read_utf8(key_ptr, key_len) }) else {
-            return Ok(MandrillStatus::InvalidArg.as_i32());
-        };
-        let Ok(param) = (unsafe { read_utf8(param_ptr, param_len) }) else {
-            return Ok(MandrillStatus::InvalidArg.as_i32());
-        };
-        let Ok(mode) = (unsafe { read_utf8(mode_ptr, mode_len) }) else {
-            return Ok(MandrillStatus::InvalidArg.as_i32());
-        };
-        let Ok(val) = (unsafe { read_utf8(val_ptr, val_len) }) else {
-            return Ok(MandrillStatus::InvalidArg.as_i32());
-        };
-        match inner
-            .cms
-            .filter_toggle_url(url, key, param, mode, val, reset_page != 0)
-        {
-            Ok(res) => {
-                Ok(unsafe { write_out_bytes(res.as_bytes(), out_ptr, out_cap, out_len) }.as_i32())
-            }
-            Err(st) => Ok(st.as_i32()),
-        }
-    })
-    .unwrap_or_else(|| MandrillStatus::InternalDefect.as_i32())
+    // SAFETY: pointer validity guaranteed by caller.
+    unsafe {
+        run_ffi_rt(runtime, MandrillSubsystem::Cms, |rt| {
+            let url = read_utf8(url_ptr, url_len).map_err(|st| (st, "invalid url"))?;
+            let key = read_utf8(key_ptr, key_len).map_err(|st| (st, "invalid key"))?;
+            let param = read_utf8(param_ptr, param_len).map_err(|st| (st, "invalid param"))?;
+            let mode = read_utf8(mode_ptr, mode_len).map_err(|st| (st, "invalid mode"))?;
+            let val = read_utf8(val_ptr, val_len).map_err(|st| (st, "invalid value"))?;
+            let out = domain::cms_filter_toggle_url(
+                &rt.cms,
+                url,
+                key,
+                param,
+                mode,
+                val,
+                reset_page != 0,
+            )?;
+            write_out_str(&out, out_ptr, out_cap, out_len)
+                .map_err(|st| (st, "filter_toggle_url output underbudget"))
+        })
+    }
 }
 
-/// Parse a raw composite or polymorphic relation selection token against a registered relation.
+/// Parse a relation selection token against a registered resource relation.
 ///
 /// # Safety
-/// All pointers must be valid for their declared lengths and capacities.
+/// All pointers and lengths must be valid.
 #[allow(clippy::too_many_arguments)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mandrill_cms_parse_relation_selection(
@@ -1735,33 +1096,23 @@ pub unsafe extern "C" fn mandrill_cms_parse_relation_selection(
     out_cap: usize,
     out_len: *mut usize,
 ) -> i32 {
-    catch_ffi(|| {
-        let Ok(inner) = (unsafe { borrow_runtime(runtime) }) else {
-            return Ok(MandrillStatus::InvalidArg.as_i32());
-        };
-        let Ok(kind) = (unsafe { read_utf8(kind_ptr, kind_len) }) else {
-            return Ok(MandrillStatus::InvalidArg.as_i32());
-        };
-        let Ok(rel) = (unsafe { read_utf8(rel_ptr, rel_len) }) else {
-            return Ok(MandrillStatus::InvalidArg.as_i32());
-        };
-        let Ok(token) = (unsafe { read_utf8(token_ptr, token_len) }) else {
-            return Ok(MandrillStatus::InvalidArg.as_i32());
-        };
-        match inner.cms.parse_relation_selection_json(kind, rel, token) {
-            Ok(res) => {
-                Ok(unsafe { write_out_bytes(res.as_bytes(), out_ptr, out_cap, out_len) }.as_i32())
-            }
-            Err(st) => Ok(st.as_i32()),
-        }
-    })
-    .unwrap_or_else(|| MandrillStatus::InternalDefect.as_i32())
+    // SAFETY: pointer validity guaranteed by caller.
+    unsafe {
+        run_ffi_rt(runtime, MandrillSubsystem::Cms, |rt| {
+            let kind = read_utf8(kind_ptr, kind_len).map_err(|st| (st, "invalid kind"))?;
+            let rel = read_utf8(rel_ptr, rel_len).map_err(|st| (st, "invalid relation"))?;
+            let tok = read_utf8(token_ptr, token_len).map_err(|st| (st, "invalid token"))?;
+            let out = domain::cms_parse_relation_selection(&rt.cms, kind, rel, tok)?;
+            write_out_str(&out, out_ptr, out_cap, out_len)
+                .map_err(|st| (st, "parse_relation_selection output underbudget"))
+        })
+    }
 }
 
-/// Validate submitted relation rows (cardinality, min/max, duplicate keys, patch/replacement).
+/// Validate submitted relation rows against a registered resource relation.
 ///
 /// # Safety
-/// All pointers must be valid for their declared lengths and capacities.
+/// All pointers and lengths must be valid.
 #[allow(clippy::too_many_arguments)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mandrill_cms_validate_relation_rows(
@@ -1776,33 +1127,24 @@ pub unsafe extern "C" fn mandrill_cms_validate_relation_rows(
     out_cap: usize,
     out_len: *mut usize,
 ) -> i32 {
-    catch_ffi(|| {
-        let Ok(inner) = (unsafe { borrow_runtime(runtime) }) else {
-            return Ok(MandrillStatus::InvalidArg.as_i32());
-        };
-        let Ok(kind) = (unsafe { read_utf8(kind_ptr, kind_len) }) else {
-            return Ok(MandrillStatus::InvalidArg.as_i32());
-        };
-        let Ok(rel) = (unsafe { read_utf8(rel_ptr, rel_len) }) else {
-            return Ok(MandrillStatus::InvalidArg.as_i32());
-        };
-        let Ok(payload) = (unsafe { read_utf8(payload_ptr, payload_len) }) else {
-            return Ok(MandrillStatus::InvalidArg.as_i32());
-        };
-        match inner.cms.validate_relation_rows_json(kind, rel, payload) {
-            Ok(res) => {
-                Ok(unsafe { write_out_bytes(res.as_bytes(), out_ptr, out_cap, out_len) }.as_i32())
-            }
-            Err(st) => Ok(st.as_i32()),
-        }
-    })
-    .unwrap_or_else(|| MandrillStatus::InternalDefect.as_i32())
+    // SAFETY: pointer validity guaranteed by caller.
+    unsafe {
+        run_ffi_rt(runtime, MandrillSubsystem::Cms, |rt| {
+            let kind = read_utf8(kind_ptr, kind_len).map_err(|st| (st, "invalid kind"))?;
+            let rel = read_utf8(rel_ptr, rel_len).map_err(|st| (st, "invalid relation"))?;
+            let payload =
+                read_utf8(payload_ptr, payload_len).map_err(|st| (st, "invalid payload"))?;
+            let out = domain::cms_validate_relation_rows(&rt.cms, kind, rel, payload)?;
+            write_out_str(&out, out_ptr, out_cap, out_len)
+                .map_err(|st| (st, "validate_relation_rows output underbudget"))
+        })
+    }
 }
 
 /// Validate a JSON payload against a built-in `effect_cms::validation` contract selector.
 ///
 /// # Safety
-/// All pointers must be valid for their declared lengths and capacities.
+/// All pointers and lengths must be valid.
 #[allow(clippy::too_many_arguments)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mandrill_cms_validate_builtin_contract(
@@ -1815,30 +1157,24 @@ pub unsafe extern "C" fn mandrill_cms_validate_builtin_contract(
     out_cap: usize,
     out_len: *mut usize,
 ) -> i32 {
-    catch_ffi(|| {
-        let Ok(inner) = (unsafe { borrow_runtime(runtime) }) else {
-            return Ok(MandrillStatus::InvalidArg.as_i32());
-        };
-        let Ok(selector) = (unsafe { read_utf8(selector_ptr, selector_len) }) else {
-            return Ok(MandrillStatus::InvalidArg.as_i32());
-        };
-        let Ok(payload) = (unsafe { read_utf8(payload_ptr, payload_len) }) else {
-            return Ok(MandrillStatus::InvalidArg.as_i32());
-        };
-        match inner.cms.validate_builtin_contract_json(selector, payload) {
-            Ok(res) => {
-                Ok(unsafe { write_out_bytes(res.as_bytes(), out_ptr, out_cap, out_len) }.as_i32())
-            }
-            Err(st) => Ok(st.as_i32()),
-        }
-    })
-    .unwrap_or_else(|| MandrillStatus::InternalDefect.as_i32())
+    // SAFETY: pointer validity guaranteed by caller.
+    unsafe {
+        run_ffi_rt(runtime, MandrillSubsystem::Cms, |rt| {
+            let sel =
+                read_utf8(selector_ptr, selector_len).map_err(|st| (st, "invalid selector"))?;
+            let payload =
+                read_utf8(payload_ptr, payload_len).map_err(|st| (st, "invalid payload"))?;
+            let out = domain::cms_validate_builtin_contract(&rt.cms, sel, payload)?;
+            write_out_str(&out, out_ptr, out_cap, out_len)
+                .map_err(|st| (st, "validate_builtin_contract output underbudget"))
+        })
+    }
 }
 
-/// Resolve mode-filtered `SubmitActionVM` buttons for `(resource_kind, mode, locale)`.
+/// Resolve mode-filtered form submit actions (including `translate` when localized).
 ///
 /// # Safety
-/// All pointers must be valid for their declared lengths and capacities.
+/// All pointers and lengths must be valid.
 #[allow(clippy::too_many_arguments)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mandrill_cms_resolve_actions(
@@ -1853,37 +1189,27 @@ pub unsafe extern "C" fn mandrill_cms_resolve_actions(
     out_cap: usize,
     out_len: *mut usize,
 ) -> i32 {
-    catch_ffi(|| {
-        let Ok(inner) = (unsafe { borrow_runtime(runtime) }) else {
-            return Ok(MandrillStatus::InvalidArg.as_i32());
-        };
-        let Ok(kind) = (unsafe { read_utf8(kind_ptr, kind_len) }) else {
-            return Ok(MandrillStatus::InvalidArg.as_i32());
-        };
-        let Ok(mode) = (unsafe { read_utf8(mode_ptr, mode_len) }) else {
-            return Ok(MandrillStatus::InvalidArg.as_i32());
-        };
-        let Ok(locale) = (unsafe { read_utf8(locale_ptr, locale_len) }) else {
-            return Ok(MandrillStatus::InvalidArg.as_i32());
-        };
-        match inner.cms.resolve_actions_json(kind, mode, locale) {
-            Ok(res) => {
-                Ok(unsafe { write_out_bytes(res.as_bytes(), out_ptr, out_cap, out_len) }.as_i32())
-            }
-            Err(st) => Ok(st.as_i32()),
-        }
-    })
-    .unwrap_or_else(|| MandrillStatus::InternalDefect.as_i32())
+    // SAFETY: pointer validity guaranteed by caller.
+    unsafe {
+        run_ffi_rt(runtime, MandrillSubsystem::Cms, |rt| {
+            let kind = read_utf8(kind_ptr, kind_len).map_err(|st| (st, "invalid kind"))?;
+            let mode = read_utf8(mode_ptr, mode_len).map_err(|st| (st, "invalid mode"))?;
+            let locale = read_utf8(locale_ptr, locale_len).map_err(|st| (st, "invalid locale"))?;
+            let out = domain::cms_resolve_actions(&rt.cms, kind, mode, locale)?;
+            write_out_str(&out, out_ptr, out_cap, out_len)
+                .map_err(|st| (st, "resolve_actions output underbudget"))
+        })
+    }
 }
 
 // ---------------------------------------------------------------------------
-// 6. Temporal (IANA Timezones, Datetimes, Durations, Status)
+// Temporal & SEO / Sitemaps
 // ---------------------------------------------------------------------------
 
-/// Validate an IANA time-zone identifier via `crates/effect_cms::temporal` (`chrono-tz`).
+/// Validate an IANA timezone name.
 ///
 /// # Safety
-/// All pointers must be valid for their declared lengths.
+/// All pointers and lengths must be valid.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mandrill_cms_validate_timezone(
     runtime: *mut MandrillRuntime,
@@ -1893,27 +1219,21 @@ pub unsafe extern "C" fn mandrill_cms_validate_timezone(
     out_cap: usize,
     out_len: *mut usize,
 ) -> i32 {
-    catch_ffi(|| {
-        let Ok(inner) = (unsafe { borrow_runtime(runtime) }) else {
-            return Ok(MandrillStatus::InvalidArg.as_i32());
-        };
-        let Ok(tz) = (unsafe { read_utf8(tz_ptr, tz_len) }) else {
-            return Ok(MandrillStatus::InvalidArg.as_i32());
-        };
-        match inner.cms.validate_timezone(tz) {
-            Ok(canon) => {
-                Ok(unsafe { write_out_bytes(canon.as_bytes(), out_ptr, out_cap, out_len) }.as_i32())
-            }
-            Err(st) => Ok(st.as_i32()),
-        }
-    })
-    .unwrap_or_else(|| MandrillStatus::InternalDefect.as_i32())
+    // SAFETY: pointer validity guaranteed by caller.
+    unsafe {
+        run_ffi_rt(runtime, MandrillSubsystem::Cms, |rt| {
+            let tz = read_utf8(tz_ptr, tz_len).map_err(|st| (st, "invalid timezone"))?;
+            let out = domain::cms_validate_timezone(&rt.cms, tz)?;
+            write_out_str(&out, out_ptr, out_cap, out_len)
+                .map_err(|st| (st, "validate_timezone output underbudget"))
+        })
+    }
 }
 
-/// Normalize form date/time + IANA zone into `(utc_rfc3339, canonical_iana_zone)`.
+/// Normalize a date/time and IANA timezone into `(utc_rfc3339, canonical_iana_zone)`.
 ///
 /// # Safety
-/// All pointers must be valid for their declared lengths and capacities.
+/// All pointers and lengths must be valid.
 #[allow(clippy::too_many_arguments)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mandrill_cms_normalize_datetime(
@@ -1929,39 +1249,31 @@ pub unsafe extern "C" fn mandrill_cms_normalize_datetime(
     out_tz_cap: usize,
     out_tz_len: *mut usize,
 ) -> i32 {
-    catch_ffi(|| {
-        let Ok(inner) = (unsafe { borrow_runtime(runtime) }) else {
-            return Ok(MandrillStatus::InvalidArg.as_i32());
-        };
-        let Ok(dt) = (unsafe { read_utf8(dt_ptr, dt_len) }) else {
-            return Ok(MandrillStatus::InvalidArg.as_i32());
-        };
-        let Ok(tz) = (unsafe { read_utf8(tz_ptr, tz_len) }) else {
-            return Ok(MandrillStatus::InvalidArg.as_i32());
-        };
-        match inner.cms.normalize_datetime(dt, tz) {
-            Ok((utc_str, canon_tz)) => {
-                let st_u = unsafe {
-                    write_out_bytes(utc_str.as_bytes(), out_utc_ptr, out_utc_cap, out_utc_len)
-                };
-                if st_u != MandrillStatus::Ok {
-                    return Ok(st_u.as_i32());
-                }
-                Ok(unsafe {
-                    write_out_bytes(canon_tz.as_bytes(), out_tz_ptr, out_tz_cap, out_tz_len)
-                }
-                .as_i32())
-            }
-            Err(st) => Ok(st.as_i32()),
-        }
-    })
-    .unwrap_or_else(|| MandrillStatus::InternalDefect.as_i32())
+    // SAFETY: pointer validity guaranteed by caller.
+    unsafe {
+        run_ffi_rt(runtime, MandrillSubsystem::Cms, |rt| {
+            let dt = read_utf8(dt_ptr, dt_len).map_err(|st| (st, "invalid datetime"))?;
+            let tz = read_utf8(tz_ptr, tz_len).map_err(|st| (st, "invalid timezone"))?;
+            let (utc, canon) = domain::cms_normalize_datetime(&rt.cms, dt, tz)?;
+            write_two_out_bytes(
+                utc.as_bytes(),
+                out_utc_ptr,
+                out_utc_cap,
+                out_utc_len,
+                canon.as_bytes(),
+                out_tz_ptr,
+                out_tz_cap,
+                out_tz_len,
+            )
+            .map_err(|st| (st, "normalize_datetime output underbudget"))
+        })
+    }
 }
 
-/// Format a UNIX timestamp (seconds) in an explicit IANA time zone via `effect_cms::temporal`.
+/// Format a UNIX timestamp in an explicit IANA timezone.
 ///
 /// # Safety
-/// All pointers must be valid for their declared lengths and capacities.
+/// All pointers and lengths must be valid.
 #[allow(clippy::too_many_arguments)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mandrill_cms_format_unix_timestamp(
@@ -1975,30 +1287,27 @@ pub unsafe extern "C" fn mandrill_cms_format_unix_timestamp(
     out_cap: usize,
     out_len: *mut usize,
 ) -> i32 {
-    catch_ffi(|| {
-        let Ok(inner) = (unsafe { borrow_runtime(runtime) }) else {
-            return Ok(MandrillStatus::InvalidArg.as_i32());
-        };
-        let Ok(tz) = (unsafe { read_utf8(tz_ptr, tz_len) }) else {
-            return Ok(MandrillStatus::InvalidArg.as_i32());
-        };
-        match inner
-            .cms
-            .format_unix_timestamp(unix_secs, tz, include_time != 0, iso_date != 0)
-        {
-            Ok(text) => {
-                Ok(unsafe { write_out_bytes(text.as_bytes(), out_ptr, out_cap, out_len) }.as_i32())
-            }
-            Err(st) => Ok(st.as_i32()),
-        }
-    })
-    .unwrap_or_else(|| MandrillStatus::InternalDefect.as_i32())
+    // SAFETY: pointer validity guaranteed by caller.
+    unsafe {
+        run_ffi_rt(runtime, MandrillSubsystem::Cms, |rt| {
+            let tz = read_utf8(tz_ptr, tz_len).map_err(|st| (st, "invalid timezone"))?;
+            let out = domain::cms_format_unix_timestamp(
+                &rt.cms,
+                unix_secs,
+                tz,
+                include_time != 0,
+                iso_date != 0,
+            )?;
+            write_out_str(&out, out_ptr, out_cap, out_len)
+                .map_err(|st| (st, "format_unix_timestamp output underbudget"))
+        })
+    }
 }
 
-/// Format a stored date/time string localized for `iana_zone` via `effect_cms::temporal`.
+/// Format a stored datetime localized for an IANA timezone.
 ///
 /// # Safety
-/// All pointers must be valid for their declared lengths and capacities.
+/// All pointers and lengths must be valid.
 #[allow(clippy::too_many_arguments)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mandrill_cms_format_localized_datetime(
@@ -2011,30 +1320,22 @@ pub unsafe extern "C" fn mandrill_cms_format_localized_datetime(
     out_cap: usize,
     out_len: *mut usize,
 ) -> i32 {
-    catch_ffi(|| {
-        let Ok(inner) = (unsafe { borrow_runtime(runtime) }) else {
-            return Ok(MandrillStatus::InvalidArg.as_i32());
-        };
-        let Ok(dt) = (unsafe { read_utf8(dt_ptr, dt_len) }) else {
-            return Ok(MandrillStatus::InvalidArg.as_i32());
-        };
-        let Ok(tz) = (unsafe { read_utf8(tz_ptr, tz_len) }) else {
-            return Ok(MandrillStatus::InvalidArg.as_i32());
-        };
-        match inner.cms.format_localized_datetime(dt, tz) {
-            Ok(text) => {
-                Ok(unsafe { write_out_bytes(text.as_bytes(), out_ptr, out_cap, out_len) }.as_i32())
-            }
-            Err(st) => Ok(st.as_i32()),
-        }
-    })
-    .unwrap_or_else(|| MandrillStatus::InternalDefect.as_i32())
+    // SAFETY: pointer validity guaranteed by caller.
+    unsafe {
+        run_ffi_rt(runtime, MandrillSubsystem::Cms, |rt| {
+            let dt = read_utf8(dt_ptr, dt_len).map_err(|st| (st, "invalid datetime"))?;
+            let tz = read_utf8(tz_ptr, tz_len).map_err(|st| (st, "invalid timezone"))?;
+            let out = domain::cms_format_localized_datetime(&rt.cms, dt, tz)?;
+            write_out_str(&out, out_ptr, out_cap, out_len)
+                .map_err(|st| (st, "format_localized_datetime output underbudget"))
+        })
+    }
 }
 
-/// Format a stored date/time string as a short localized date via `effect_cms::temporal`.
+/// Format a stored datetime as a short localized date for an IANA timezone.
 ///
 /// # Safety
-/// All pointers must be valid for their declared lengths and capacities.
+/// All pointers and lengths must be valid.
 #[allow(clippy::too_many_arguments)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mandrill_cms_format_localized_date_short(
@@ -2047,30 +1348,22 @@ pub unsafe extern "C" fn mandrill_cms_format_localized_date_short(
     out_cap: usize,
     out_len: *mut usize,
 ) -> i32 {
-    catch_ffi(|| {
-        let Ok(inner) = (unsafe { borrow_runtime(runtime) }) else {
-            return Ok(MandrillStatus::InvalidArg.as_i32());
-        };
-        let Ok(dt) = (unsafe { read_utf8(dt_ptr, dt_len) }) else {
-            return Ok(MandrillStatus::InvalidArg.as_i32());
-        };
-        let Ok(tz) = (unsafe { read_utf8(tz_ptr, tz_len) }) else {
-            return Ok(MandrillStatus::InvalidArg.as_i32());
-        };
-        match inner.cms.format_localized_date_short(dt, tz) {
-            Ok(text) => {
-                Ok(unsafe { write_out_bytes(text.as_bytes(), out_ptr, out_cap, out_len) }.as_i32())
-            }
-            Err(st) => Ok(st.as_i32()),
-        }
-    })
-    .unwrap_or_else(|| MandrillStatus::InternalDefect.as_i32())
+    // SAFETY: pointer validity guaranteed by caller.
+    unsafe {
+        run_ffi_rt(runtime, MandrillSubsystem::Cms, |rt| {
+            let dt = read_utf8(dt_ptr, dt_len).map_err(|st| (st, "invalid datetime"))?;
+            let tz = read_utf8(tz_ptr, tz_len).map_err(|st| (st, "invalid timezone"))?;
+            let out = domain::cms_format_localized_date_short(&rt.cms, dt, tz)?;
+            write_out_str(&out, out_ptr, out_cap, out_len)
+                .map_err(|st| (st, "format_localized_date_short output underbudget"))
+        })
+    }
 }
 
-/// Parse, normalize, break down, and format a duration expression (`"90m"`, `"2h 30m"`, `"1d"`).
+/// Parse, normalize, break down, and format a duration expression.
 ///
 /// # Safety
-/// All pointers must be valid for their declared lengths and capacities.
+/// All pointers and lengths must be valid.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mandrill_cms_normalize_duration(
     runtime: *mut MandrillRuntime,
@@ -2080,72 +1373,50 @@ pub unsafe extern "C" fn mandrill_cms_normalize_duration(
     out_cap: usize,
     out_len: *mut usize,
 ) -> i32 {
-    catch_ffi(|| {
-        let Ok(inner) = (unsafe { borrow_runtime(runtime) }) else {
-            return Ok(MandrillStatus::InvalidArg.as_i32());
-        };
-        let Ok(raw) = (unsafe { read_utf8(raw_ptr, raw_len) }) else {
-            return Ok(MandrillStatus::InvalidArg.as_i32());
-        };
-        match inner.cms.normalize_duration_json(raw) {
-            Ok(res) => {
-                Ok(unsafe { write_out_bytes(res.as_bytes(), out_ptr, out_cap, out_len) }.as_i32())
-            }
-            Err(st) => Ok(st.as_i32()),
-        }
-    })
-    .unwrap_or_else(|| MandrillStatus::InternalDefect.as_i32())
+    // SAFETY: pointer validity guaranteed by caller.
+    unsafe {
+        run_ffi_rt(runtime, MandrillSubsystem::Cms, |rt| {
+            let raw = read_utf8(raw_ptr, raw_len).map_err(|st| (st, "invalid duration"))?;
+            let out = domain::cms_normalize_duration(&rt.cms, raw)?;
+            write_out_str(&out, out_ptr, out_cap, out_len)
+                .map_err(|st| (st, "normalize_duration output underbudget"))
+        })
+    }
 }
 
-/// Compute temporal status (`"upcoming"`, `"ongoing"`, `"past"`) at `now_unix_secs`.
+/// Compute temporal status (`today`/`upcoming`/`past`) at `now_unix_secs`.
 ///
 /// # Safety
-/// All pointers must be valid for their declared lengths and capacities.
+/// All pointers and lengths must be valid.
 #[allow(clippy::too_many_arguments)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mandrill_cms_temporal_status(
     runtime: *mut MandrillRuntime,
     start_ptr: *const u8,
     start_len: usize,
-    duration_ptr: *const u8,
-    duration_len: usize,
+    dur_ptr: *const u8,
+    dur_len: usize,
     now_unix_secs: i64,
     out_ptr: *mut u8,
     out_cap: usize,
     out_len: *mut usize,
 ) -> i32 {
-    catch_ffi(|| {
-        let Ok(inner) = (unsafe { borrow_runtime(runtime) }) else {
-            return Ok(MandrillStatus::InvalidArg.as_i32());
-        };
-        let Ok(start) = (unsafe { read_utf8(start_ptr, start_len) }) else {
-            return Ok(MandrillStatus::InvalidArg.as_i32());
-        };
-        let Ok(dur) = (unsafe { read_utf8(duration_ptr, duration_len) }) else {
-            return Ok(MandrillStatus::InvalidArg.as_i32());
-        };
-        match inner
-            .cms
-            .compute_temporal_status(start, dur, now_unix_secs)
-        {
-            Ok(st_str) => {
-                Ok(unsafe { write_out_bytes(st_str.as_bytes(), out_ptr, out_cap, out_len) }
-                    .as_i32())
-            }
-            Err(st) => Ok(st.as_i32()),
-        }
-    })
-    .unwrap_or_else(|| MandrillStatus::InternalDefect.as_i32())
+    // SAFETY: pointer validity guaranteed by caller.
+    unsafe {
+        run_ffi_rt(runtime, MandrillSubsystem::Cms, |rt| {
+            let start = read_utf8(start_ptr, start_len).map_err(|st| (st, "invalid start"))?;
+            let dur = read_utf8(dur_ptr, dur_len).map_err(|st| (st, "invalid dur/tz"))?;
+            let out = domain::cms_temporal_status(&rt.cms, start, dur, now_unix_secs)?;
+            write_out_str(&out, out_ptr, out_cap, out_len)
+                .map_err(|st| (st, "temporal_status output underbudget"))
+        })
+    }
 }
 
-// ---------------------------------------------------------------------------
-// 7. SEO, Schema.org JSON-LD, Filtered List SEO & Sitemaps
-// ---------------------------------------------------------------------------
-
-/// Build an RFC 3986 percent-encoded canonical URL from `origin`, `path`, and query pairs.
+/// Build an RFC 3986 percent-encoded canonical URL.
 ///
 /// # Safety
-/// All pointers must be valid for their declared lengths and capacities.
+/// All pointers and lengths must be valid.
 #[allow(clippy::too_many_arguments)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mandrill_cms_build_canonical_url(
@@ -2160,49 +1431,23 @@ pub unsafe extern "C" fn mandrill_cms_build_canonical_url(
     out_cap: usize,
     out_len: *mut usize,
 ) -> i32 {
-    catch_ffi(|| {
-        let Ok(inner) = (unsafe { borrow_runtime(runtime) }) else {
-            return Ok(MandrillStatus::InvalidArg.as_i32());
-        };
-        let Ok(origin) = (unsafe { read_utf8(origin_ptr, origin_len) }) else {
-            return Ok(MandrillStatus::InvalidArg.as_i32());
-        };
-        let Ok(path) = (unsafe { read_utf8(path_ptr, path_len) }) else {
-            return Ok(MandrillStatus::InvalidArg.as_i32());
-        };
-        let mut pairs = Vec::with_capacity(query_count);
-        if query_count > 0 {
-            if query_ptr.is_null() {
-                return Ok(MandrillStatus::InvalidArg.as_i32());
-            }
-            let slice = unsafe { core::slice::from_raw_parts(query_ptr, query_count) };
-            for pair in slice {
-                let Ok(kb) = (unsafe { pair.name.as_slice() }) else {
-                    return Ok(MandrillStatus::InvalidArg.as_i32());
-                };
-                let Ok(vb) = (unsafe { pair.value.as_slice() }) else {
-                    return Ok(MandrillStatus::InvalidArg.as_i32());
-                };
-                let (Ok(k), Ok(v)) = (core::str::from_utf8(kb), core::str::from_utf8(vb)) else {
-                    return Ok(MandrillStatus::InvalidArg.as_i32());
-                };
-                pairs.push((k.to_owned(), v.to_owned()));
-            }
-        }
-        match inner.cms.build_canonical_url(origin, path, &pairs) {
-            Ok(url) => {
-                Ok(unsafe { write_out_bytes(url.as_bytes(), out_ptr, out_cap, out_len) }.as_i32())
-            }
-            Err(st) => Ok(st.as_i32()),
-        }
-    })
-    .unwrap_or_else(|| MandrillStatus::InternalDefect.as_i32())
+    // SAFETY: pointer validity guaranteed by caller.
+    unsafe {
+        run_ffi_rt(runtime, MandrillSubsystem::Cms, |rt| {
+            let origin = read_utf8(origin_ptr, origin_len).map_err(|st| (st, "invalid origin"))?;
+            let path = read_utf8(path_ptr, path_len).map_err(|st| (st, "invalid path"))?;
+            let pairs = read_pairs(query_ptr, query_count)?;
+            let out = domain::cms_build_canonical_url(&rt.cms, origin, path, &pairs)?;
+            write_out_str(&out, out_ptr, out_cap, out_len)
+                .map_err(|st| (st, "build_canonical_url output underbudget"))
+        })
+    }
 }
 
-/// Render `effect_cms::seo::seo_head` HTML tags with optional comma-separated `hreflang` locales.
+/// Render `effect_cms::seo::seo_head` HTML tags with optional `hreflang` alternates.
 ///
 /// # Safety
-/// All pointers must be valid for their declared lengths and capacities.
+/// All pointers and lengths must be valid.
 #[allow(clippy::too_many_arguments)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mandrill_cms_render_seo_head(
@@ -2223,103 +1468,55 @@ pub unsafe extern "C" fn mandrill_cms_render_seo_head(
     out_cap: usize,
     out_len: *mut usize,
 ) -> i32 {
-    catch_ffi(|| {
-        let Ok(inner) = (unsafe { borrow_runtime(runtime) }) else {
-            return Ok(MandrillStatus::InvalidArg.as_i32());
-        };
-        let Ok(title) = (unsafe { read_utf8(title_ptr, title_len) }) else {
-            return Ok(MandrillStatus::InvalidArg.as_i32());
-        };
-        let Ok(desc) = (unsafe { read_utf8(desc_ptr, desc_len) }) else {
-            return Ok(MandrillStatus::InvalidArg.as_i32());
-        };
-        let Ok(origin) = (unsafe { read_utf8(origin_ptr, origin_len) }) else {
-            return Ok(MandrillStatus::InvalidArg.as_i32());
-        };
-        let Ok(locales_csv) = (unsafe { read_utf8(locales_csv_ptr, locales_csv_len) }) else {
-            return Ok(MandrillStatus::InvalidArg.as_i32());
-        };
-        let Ok(default_locale) = (unsafe { read_utf8(default_locale_ptr, default_locale_len) })
-        else {
-            return Ok(MandrillStatus::InvalidArg.as_i32());
-        };
-        let Ok(path_suffix) = (unsafe { read_utf8(path_suffix_ptr, path_suffix_len) }) else {
-            return Ok(MandrillStatus::InvalidArg.as_i32());
-        };
-        let canonical = match inner.cms.build_canonical_url(origin, path_suffix, &[]) {
-            Ok(u) => u,
-            Err(st) => return Ok(st.as_i32()),
-        };
-        let hreflangs = if locales_csv.trim().is_empty() {
-            Vec::new()
-        } else {
-            let locales: Vec<String> = locales_csv
-                .split(',')
-                .map(|s| s.trim().to_owned())
-                .filter(|s| !s.is_empty())
-                .collect();
-            match inner
-                .cms
-                .build_hreflangs(origin, &locales, default_locale, path_suffix)
-            {
-                Ok(h) => h,
-                Err(st) => return Ok(st.as_i32()),
-            }
-        };
-        let props = SEOProps {
-            title: title.to_owned(),
-            description: desc.to_owned(),
-            url: canonical,
-            locale: default_locale.to_owned(),
-            hreflangs,
-            ..SEOProps::default()
-        };
-        match inner.cms.render_seo_head_html(&props) {
-            Ok(html_str) => {
-                Ok(unsafe { write_out_bytes(html_str.as_bytes(), out_ptr, out_cap, out_len) }
-                    .as_i32())
-            }
-            Err(st) => Ok(st.as_i32()),
-        }
-    })
-    .unwrap_or_else(|| MandrillStatus::InternalDefect.as_i32())
+    // SAFETY: pointer validity guaranteed by caller.
+    unsafe {
+        run_ffi_rt(runtime, MandrillSubsystem::Cms, |rt| {
+            let title = read_utf8(title_ptr, title_len).map_err(|st| (st, "invalid title"))?;
+            let desc = read_utf8(desc_ptr, desc_len).map_err(|st| (st, "invalid description"))?;
+            let origin = read_utf8(origin_ptr, origin_len).map_err(|st| (st, "invalid origin"))?;
+            let locs =
+                read_utf8(locales_csv_ptr, locales_csv_len).map_err(|st| (st, "invalid locales"))?;
+            let def_loc = read_utf8(default_locale_ptr, default_locale_len)
+                .map_err(|st| (st, "invalid default_locale"))?;
+            let suffix = read_utf8(path_suffix_ptr, path_suffix_len)
+                .map_err(|st| (st, "invalid path_suffix"))?;
+            let out = domain::cms_render_seo_head(
+                &rt.cms, title, desc, origin, locs, def_loc, suffix,
+            )?;
+            write_out_str(&out, out_ptr, out_cap, out_len)
+                .map_err(|st| (st, "render_seo_head output underbudget"))
+        })
+    }
 }
 
-/// Render full `effect_cms::seo::SEOProps` head HTML from JSON (robots, og_image, jsonld, meta).
+/// Render full `effect_cms::seo::SEOProps` head HTML from JSON.
 ///
 /// # Safety
-/// All pointers must be valid for their declared lengths and capacities.
+/// All pointers and lengths must be valid.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mandrill_cms_render_seo_head_full(
     runtime: *mut MandrillRuntime,
-    props_json_ptr: *const u8,
-    props_json_len: usize,
+    props_ptr: *const u8,
+    props_len: usize,
     out_ptr: *mut u8,
     out_cap: usize,
     out_len: *mut usize,
 ) -> i32 {
-    catch_ffi(|| {
-        let Ok(inner) = (unsafe { borrow_runtime(runtime) }) else {
-            return Ok(MandrillStatus::InvalidArg.as_i32());
-        };
-        let Ok(props_json) = (unsafe { read_utf8(props_json_ptr, props_json_len) }) else {
-            return Ok(MandrillStatus::InvalidArg.as_i32());
-        };
-        match inner.cms.render_seo_head_full_json(props_json) {
-            Ok(html_str) => {
-                Ok(unsafe { write_out_bytes(html_str.as_bytes(), out_ptr, out_cap, out_len) }
-                    .as_i32())
-            }
-            Err(st) => Ok(st.as_i32()),
-        }
-    })
-    .unwrap_or_else(|| MandrillStatus::InternalDefect.as_i32())
+    // SAFETY: pointer validity guaranteed by caller.
+    unsafe {
+        run_ffi_rt(runtime, MandrillSubsystem::Cms, |rt| {
+            let props = read_utf8(props_ptr, props_len).map_err(|st| (st, "invalid props JSON"))?;
+            let out = domain::cms_render_seo_head_full(&rt.cms, props)?;
+            write_out_str(&out, out_ptr, out_cap, out_len)
+                .map_err(|st| (st, "render_seo_head_full output underbudget"))
+        })
+    }
 }
 
-/// Generate Schema.org JSON-LD (`object`, `collection`, `item_list`, `collection_blocks`, `video`).
+/// Build Schema.org JSON-LD (`object`/`collection`/`item_list`/`collection_blocks`/`video`).
 ///
 /// # Safety
-/// All pointers must be valid for their declared lengths and capacities.
+/// All pointers and lengths must be valid.
 #[allow(clippy::too_many_arguments)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mandrill_cms_build_json_ld(
@@ -2332,30 +1529,23 @@ pub unsafe extern "C" fn mandrill_cms_build_json_ld(
     out_cap: usize,
     out_len: *mut usize,
 ) -> i32 {
-    catch_ffi(|| {
-        let Ok(inner) = (unsafe { borrow_runtime(runtime) }) else {
-            return Ok(MandrillStatus::InvalidArg.as_i32());
-        };
-        let Ok(kind) = (unsafe { read_utf8(kind_ptr, kind_len) }) else {
-            return Ok(MandrillStatus::InvalidArg.as_i32());
-        };
-        let Ok(payload) = (unsafe { read_utf8(payload_ptr, payload_len) }) else {
-            return Ok(MandrillStatus::InvalidArg.as_i32());
-        };
-        match inner.cms.build_json_ld(kind, payload) {
-            Ok(res) => {
-                Ok(unsafe { write_out_bytes(res.as_bytes(), out_ptr, out_cap, out_len) }.as_i32())
-            }
-            Err(st) => Ok(st.as_i32()),
-        }
-    })
-    .unwrap_or_else(|| MandrillStatus::InternalDefect.as_i32())
+    // SAFETY: pointer validity guaranteed by caller.
+    unsafe {
+        run_ffi_rt(runtime, MandrillSubsystem::Cms, |rt| {
+            let kind = read_utf8(kind_ptr, kind_len).map_err(|st| (st, "invalid kind"))?;
+            let payload =
+                read_utf8(payload_ptr, payload_len).map_err(|st| (st, "invalid payload"))?;
+            let out = domain::cms_build_json_ld(&rt.cms, kind, payload)?;
+            write_out_str(&out, out_ptr, out_cap, out_len)
+                .map_err(|st| (st, "build_json_ld output underbudget"))
+        })
+    }
 }
 
-/// Compute filtered-list SEO (`robots`, `canonical_url`, `indexable`) honoring resource policy.
+/// Compute filtered-list SEO (`robots`, `canonical_url`, `indexable`).
 ///
 /// # Safety
-/// All pointers must be valid for their declared lengths and capacities.
+/// All pointers and lengths must be valid.
 #[allow(clippy::too_many_arguments)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mandrill_cms_filtered_list_seo(
@@ -2368,30 +1558,23 @@ pub unsafe extern "C" fn mandrill_cms_filtered_list_seo(
     out_cap: usize,
     out_len: *mut usize,
 ) -> i32 {
-    catch_ffi(|| {
-        let Ok(inner) = (unsafe { borrow_runtime(runtime) }) else {
-            return Ok(MandrillStatus::InvalidArg.as_i32());
-        };
-        let Ok(kind) = (unsafe { read_utf8(kind_ptr, kind_len) }) else {
-            return Ok(MandrillStatus::InvalidArg.as_i32());
-        };
-        let Ok(payload) = (unsafe { read_utf8(payload_ptr, payload_len) }) else {
-            return Ok(MandrillStatus::InvalidArg.as_i32());
-        };
-        match inner.cms.compute_filtered_list_seo_json(kind, payload) {
-            Ok(res) => {
-                Ok(unsafe { write_out_bytes(res.as_bytes(), out_ptr, out_cap, out_len) }.as_i32())
-            }
-            Err(st) => Ok(st.as_i32()),
-        }
-    })
-    .unwrap_or_else(|| MandrillStatus::InternalDefect.as_i32())
+    // SAFETY: pointer validity guaranteed by caller.
+    unsafe {
+        run_ffi_rt(runtime, MandrillSubsystem::Cms, |rt| {
+            let kind = read_utf8(kind_ptr, kind_len).map_err(|st| (st, "invalid kind"))?;
+            let payload =
+                read_utf8(payload_ptr, payload_len).map_err(|st| (st, "invalid payload"))?;
+            let out = domain::cms_filtered_list_seo(&rt.cms, kind, payload)?;
+            write_out_str(&out, out_ptr, out_cap, out_len)
+                .map_err(|st| (st, "filtered_list_seo output underbudget"))
+        })
+    }
 }
 
-/// Build an XML-escaped Sitemap 0.9 document for comma-separated paths under `origin`.
+/// Build a Sitemap 0.9 XML document for `paths_csv` under `origin`.
 ///
 /// # Safety
-/// All pointers must be valid for their declared lengths and capacities.
+/// All pointers and lengths must be valid.
 #[allow(clippy::too_many_arguments)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mandrill_cms_build_sitemap_xml(
@@ -2406,83 +1589,49 @@ pub unsafe extern "C" fn mandrill_cms_build_sitemap_xml(
     out_cap: usize,
     out_len: *mut usize,
 ) -> i32 {
-    catch_ffi(|| {
-        let Ok(inner) = (unsafe { borrow_runtime(runtime) }) else {
-            return Ok(MandrillStatus::InvalidArg.as_i32());
-        };
-        let Ok(origin) = (unsafe { read_utf8(origin_ptr, origin_len) }) else {
-            return Ok(MandrillStatus::InvalidArg.as_i32());
-        };
-        let Ok(paths_csv) = (unsafe { read_utf8(paths_csv_ptr, paths_csv_len) }) else {
-            return Ok(MandrillStatus::InvalidArg.as_i32());
-        };
-        let Ok(lastmod_raw) = (unsafe { read_utf8(lastmod_ptr, lastmod_len) }) else {
-            return Ok(MandrillStatus::InvalidArg.as_i32());
-        };
-        let lastmod_opt = (!lastmod_raw.trim().is_empty()).then(|| lastmod_raw.to_owned());
-        let mut entries = Vec::new();
-        for raw_path in paths_csv.split(',') {
-            let trimmed = raw_path.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            let loc = match inner.cms.build_canonical_url(origin, trimmed, &[]) {
-                Ok(u) => u,
-                Err(st) => return Ok(st.as_i32()),
-            };
-            entries.push(CmsSitemapEntryInput {
-                loc,
-                lastmod: lastmod_opt.clone(),
-                changefreq: None,
-                priority: None,
-                alternates: Vec::new(),
-            });
-        }
-        match inner.cms.build_sitemap_xml(&entries) {
-            Ok(xml) => {
-                Ok(unsafe { write_out_bytes(xml.as_bytes(), out_ptr, out_cap, out_len) }.as_i32())
-            }
-            Err(st) => Ok(st.as_i32()),
-        }
-    })
-    .unwrap_or_else(|| MandrillStatus::InternalDefect.as_i32())
+    // SAFETY: pointer validity guaranteed by caller.
+    unsafe {
+        run_ffi_rt(runtime, MandrillSubsystem::Cms, |rt| {
+            let origin = read_utf8(origin_ptr, origin_len).map_err(|st| (st, "invalid origin"))?;
+            let paths =
+                read_utf8(paths_csv_ptr, paths_csv_len).map_err(|st| (st, "invalid paths"))?;
+            let lm = read_utf8(lastmod_ptr, lastmod_len).map_err(|st| (st, "invalid lastmod"))?;
+            let out = domain::cms_build_sitemap_xml(&rt.cms, origin, paths, lm)?;
+            write_out_str(&out, out_ptr, out_cap, out_len)
+                .map_err(|st| (st, "build_sitemap_xml output underbudget"))
+        })
+    }
 }
 
-/// Build an XML Sitemap 0.9 document from rich JSON entries (`loc`, `lastmod`, `changefreq`,
-/// `priority`, `alternates`).
+/// Build a Sitemap 0.9 XML document from rich JSON entries.
 ///
 /// # Safety
-/// All pointers must be valid for their declared lengths and capacities.
+/// All pointers and lengths must be valid.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mandrill_cms_build_sitemap_entries_xml(
     runtime: *mut MandrillRuntime,
-    entries_json_ptr: *const u8,
-    entries_json_len: usize,
+    entries_ptr: *const u8,
+    entries_len: usize,
     out_ptr: *mut u8,
     out_cap: usize,
     out_len: *mut usize,
 ) -> i32 {
-    catch_ffi(|| {
-        let Ok(inner) = (unsafe { borrow_runtime(runtime) }) else {
-            return Ok(MandrillStatus::InvalidArg.as_i32());
-        };
-        let Ok(entries_json) = (unsafe { read_utf8(entries_json_ptr, entries_json_len) }) else {
-            return Ok(MandrillStatus::InvalidArg.as_i32());
-        };
-        match inner.cms.build_sitemap_entries_json_xml(entries_json) {
-            Ok(xml) => {
-                Ok(unsafe { write_out_bytes(xml.as_bytes(), out_ptr, out_cap, out_len) }.as_i32())
-            }
-            Err(st) => Ok(st.as_i32()),
-        }
-    })
-    .unwrap_or_else(|| MandrillStatus::InternalDefect.as_i32())
+    // SAFETY: pointer validity guaranteed by caller.
+    unsafe {
+        run_ffi_rt(runtime, MandrillSubsystem::Cms, |rt| {
+            let entries =
+                read_utf8(entries_ptr, entries_len).map_err(|st| (st, "invalid entries"))?;
+            let out = domain::cms_build_sitemap_entries_xml(&rt.cms, entries)?;
+            write_out_str(&out, out_ptr, out_cap, out_len)
+                .map_err(|st| (st, "build_sitemap_entries_xml output underbudget"))
+        })
+    }
 }
 
-/// Build a `<sitemapindex>` XML document enumerating all sitemap-enabled registered resources.
+/// Build a `<sitemapindex>` XML document enumerating sitemap-enabled registered resources.
 ///
 /// # Safety
-/// All pointers must be valid for their declared lengths and capacities.
+/// All pointers and lengths must be valid.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mandrill_cms_build_sitemap_index_xml(
     runtime: *mut MandrillRuntime,
@@ -2493,19 +1642,13 @@ pub unsafe extern "C" fn mandrill_cms_build_sitemap_index_xml(
     out_cap: usize,
     out_len: *mut usize,
 ) -> i32 {
-    catch_ffi(|| {
-        let Ok(inner) = (unsafe { borrow_runtime(runtime) }) else {
-            return Ok(MandrillStatus::InvalidArg.as_i32());
-        };
-        let Ok(origin) = (unsafe { read_utf8(origin_ptr, origin_len) }) else {
-            return Ok(MandrillStatus::InvalidArg.as_i32());
-        };
-        match inner.cms.build_sitemap_index_xml(origin, max_entries) {
-            Ok(xml) => {
-                Ok(unsafe { write_out_bytes(xml.as_bytes(), out_ptr, out_cap, out_len) }.as_i32())
-            }
-            Err(st) => Ok(st.as_i32()),
-        }
-    })
-    .unwrap_or_else(|| MandrillStatus::InternalDefect.as_i32())
+    // SAFETY: pointer validity guaranteed by caller.
+    unsafe {
+        run_ffi_rt(runtime, MandrillSubsystem::Cms, |rt| {
+            let origin = read_utf8(origin_ptr, origin_len).map_err(|st| (st, "invalid origin"))?;
+            let out = domain::cms_build_sitemap_index_xml(&rt.cms, origin, max_entries)?;
+            write_out_str(&out, out_ptr, out_cap, out_len)
+                .map_err(|st| (st, "build_sitemap_index_xml output underbudget"))
+        })
+    }
 }

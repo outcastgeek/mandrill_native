@@ -1,344 +1,412 @@
 ;;;; examples_cl/full_stack_cafe/views-storefront.lisp
 ;;;;
-;;;; Storefront & Public `@ui-sdk/web` SSR Pages (100% 1:1 DOM Parity):
-;;;;   1. Home (`GET /{lang}`) — reads `:roast-batch` from Pyramid `BeforeRender` globals!
-;;;;   2. Menu (`GET /{lang}/menu`)
-;;;;   3. Login / Register (`GET /{lang}/login`)
-;;;;   4. Styled 401 / 403 / 404 Error Page
+;;;; Customer storefront pages for Mandrill Cafe:
+;;;;   1. Home (`GET /{lang}`) — neighbourhood cafe overview, hours, featured drinks, pickup steps
+;;;;   2. Menu (`GET /{lang}/menu`) — localized menu from Turso with drink customizer
+;;;;   3. Account (`GET /{lang}/login`) — sign in, create account, or manage your session
+;;;;   4. Localized 401 / 403 / 404 error page
 
 (cl:in-package #:full-stack-cafe)
 
-;;; Data-Driven Rung-1 Home Stat Cards & Architecture Tour --------------------
+;;; Pre-Seeded Demo Accounts -------------------------------------------------
 
-(eff:def-enum %HomeStatKind (:sql cl:nil :html cl:nil :json cl:nil)
-  (HsMemory   :memory)
-  (HsRequests :requests)
-  (HsPickup   :pickup)
-  (HsCacheWs  :cache-ws))
+(eff:def-enum %DemoRole (:sql cl:nil :html cl:nil :json cl:nil)
+  (DemoOperator :operator)
+  (DemoBarista  :barista)
+  (DemoCustomer :customer))
 
-(def-record %HomeStatCard (:accessors False)
-  (:kind  %HomeStatKind)
-  (:value :string))
+(def-record DemoAccount (:accessors False)
+  (:username    :string)
+  (:password    :string)
+  (:role        %DemoRole)
+  (:permissions (:list %PermissionKey)))
 
-(def-html %emit-home-stat-card ((req (MerRequest :ctx)) (card %HomeStatCard))
-  :capabilities (:i18n)
-  (:article :class "stat-card"
-    (:div :class "stat-label"
-      (match (.kind card)
-        ((HsMemory)   (t! req :stat_memory_label))
-        ((HsRequests) (t! req :stat_requests_label))
-        ((HsPickup)   (t! req :stat_pickup_label))
-        ((HsCacheWs)  (t! req :stat_cache_ws_label))))
-    (:div :class "stat-value" (.value card))
-    (:div :class "muted"
-      (match (.kind card)
-        ((HsMemory)   (t! req :stat_memory_sub))
-        ((HsRequests) (t! req :stat_requests_sub))
-        ((HsPickup)   (t! req :stat_pickup_sub))
-        ((HsCacheWs)  (t! req :stat_cache_ws_sub))))))
-
-(eff:def-enum %TourKey (:sql cl:nil :html cl:nil :json cl:nil)
-  (TourAsgi    :asgi)
-  (TourSql     :sql)
-  (TourIdentity :identity)
-  (TourHtmlWeb :html-web))
-
-(def-record %TourSection (:accessors False)
-  (:key       %TourKey)
-  (:value     :string)
-  (:heading   :string)
-  (:expanded? :bool))
-
-(eff:def-const %cafe-tour-sections (:list %TourSection)
+(eff:def-const %cafe-demo-accounts (:list DemoAccount)
   (make-list
-   (%TourSection TourAsgi     "effect-asgi"     "Effect Core + Rust Server + WebSockets" True)
-   (%TourSection TourSql      "effect-sql"      "Turso MVCC SQL (BEGIN CONCURRENT)" False)
-   (%TourSection TourIdentity "effect-identity" "Hardened identity_rs RBAC & CSRF" False)
-   (%TourSection TourHtmlWeb  "effect-html-web" "effect_html + DSD Suspense + Datastar SSE + @ui-sdk/web" False)))
+   (DemoAccount cafe-demo-operator-user cafe-demo-operator-pass DemoOperator
+    (make-list PermOrdersRead PermOrdersPlace PermOrdersCancel PermOrdersCollect
+               PermDashboardView PermOrdersAdvance PermAdminRolesManage PermAdminAccountsManage))
+   (DemoAccount cafe-demo-barista-user cafe-demo-barista-pass DemoBarista
+    (make-list PermOrdersRead PermDashboardView PermOrdersAdvance))
+   (DemoAccount cafe-demo-customer-user cafe-demo-customer-pass DemoCustomer
+    (make-list PermOrdersRead PermOrdersPlace PermOrdersCancel PermOrdersCollect))))
 
-(def-html %emit-tour-item ((req (MerRequest :ctx)) (sec %TourSection))
+(def-html demo-role-label ((req (MerRequest :ctx)) (role %DemoRole))
   :capabilities (:i18n)
-  (:ui-accordion-item :value (.value sec)
-    (:ui-accordion-header
-      (:h3
-        (:ui-accordion-trigger
-          (:button :type "button" :aria-expanded (if (.expanded? sec) "true" "false") (.heading sec)))))
-    (:ui-accordion-panel :hidden (not (.expanded? sec))
-      (:p :class "muted mb-0"
-        (match (.key sec)
-          ((TourAsgi)     (t! req :home_tour_effect_asgi_body))
-          ((TourSql)      (t! req :home_tour_effect_sql_body))
-          ((TourIdentity) (t! req :home_tour_effect_identity_body))
-          ((TourHtmlWeb)  (t! req :home_tour_effect_html_web_body)))))))
+  (match role
+    ((DemoOperator) (t! req :role_operator))
+    ((DemoBarista)  (t! req :role_barista))
+    ((DemoCustomer) (t! req :role_customer))))
+
+(def-html cafe-demo-accounts ((req (MerRequest :ctx)))
+  :capabilities (:runtime :i18n)
+  (:section :class "card demo-accounts" :aria-labelledby "demo-accounts-heading"
+    (:div :class "section-head"
+      (:div
+        (:h2 :id "demo-accounts-heading" (t! req :demo_accounts_heading))
+        (:p :class "muted mb-0" (t! req :demo_accounts_desc))))
+    (:div :class "demo-account-grid"
+      (each (acct %cafe-demo-accounts)
+        (:article :class "demo-account-card"
+          (:div :class "order-head"
+            (:strong (t! req :demo_username_label) ": " (:code (.username acct)))
+            (:span :class "badge badge-ok" (demo-role-label req (.role acct))))
+          (:p :class "demo-password"
+            (t! req :demo_password_label) ": " (:code (.password acct)))
+          (:h3 :class "demo-permissions-heading" (t! req :demo_permissions_label))
+          (:ul :class "permission-list"
+            (each (perm (.permissions acct))
+              (:li (admin-permission-label req perm))))
+          (:form :method "post" :action (mer:route-pattern :identity-login)
+                 :class "demo-signin-form"
+            (:input :type "hidden" :name "username" :value (.username acct))
+            (:input :type "hidden" :name "password" :value (.password acct))
+            (:ui-button :data-demo-account (.username acct)
+              (:button :type "submit" :data-variant "solid"
+                (t! req :demo_use_account_btn :user (.username acct))))))))))
+
+;;; Shared Storefront Fragments ------------------------------------------------
+
+(def-html price-text ((req (MerRequest :ctx)) (cents :i64))
+  :capabilities (:i18n)
+  (t! req :price_template
+      :dollars (price-dollars-text cents)
+      :cents (price-cents-text cents)))
+
+(def-html drink-option-label ((req (MerRequest :ctx)) (kind :string) (value :string))
+  :capabilities (:i18n)
+  (match kind
+    ("size"
+     (match value
+       ("small"  (t! req :size_small))
+       ("medium" (t! req :size_medium))
+       ("large"  (t! req :size_large))
+       (_        value)))
+    ("temp"
+     (match value
+       ("hot"  (t! req :temp_hot))
+       ("iced" (t! req :temp_iced))
+       (_      value)))
+    ("milk"
+     (match value
+       ("whole"  (t! req :milk_whole))
+       ("oat"    (t! req :milk_oat))
+       ("almond" (t! req :milk_almond))
+       ("none"   (t! req :milk_none))
+       (_        value)))
+    (_ value)))
+
+(def-html order-specs-text ((req (MerRequest :ctx)) (ord PickupOrderRow))
+  :capabilities (:i18n)
+  (drink-option-label req "size" (.size ord)) " · "
+  (drink-option-label req "temp" (.temperature ord)) " · "
+  (drink-option-label req "milk" (.milk ord))
+  (when-html (order-extra-shot? ord)
+    " · " (t! req :summary_extra_shot))
+  (when-html (> (.quantity ord) 1)
+    " · " (t! req :summary_quantity :count (.quantity ord))))
+
+(def-html cafe-queue-status-value ((req (MerRequest :ctx)) (open-count :i64))
+  :capabilities (:runtime :i18n)
+  (:strong :id "live-queue-status" :class "queue-status-value" :role "status" :aria-live "polite"
+           :data-ws-url (mer:route-pattern :ws-pickup-queue)
+           :data-ws-request cafe-ws-queue-request-token
+           :data-refresh-ms (u64->string cafe-queue-refresh-ms)
+    (if (== open-count 0)
+        (t! req :queue_status_zero)
+        (if (== open-count 1)
+            (t! req :queue_status_one :count open-count)
+            (t! req :queue_status_other :count open-count)))))
+
+(def-html cafe-queue-status ((req (MerRequest :ctx)) (open-count :i64))
+  :capabilities (:runtime :i18n)
+  (:div :class "queue-widget"
+    (:span :class "queue-label" (t! req :queue_heading))
+    (cafe-queue-status-value req open-count)))
 
 ;;; 1. Home Page (`GET /{lang}`) ----------------------------------------------
 
 (def-page cafe-home-page
-    (req (drinks (:list MenuItemRow))
-         (orders-total :i64) (orders-collected :i64) (requests-served :i64)
-         (cache-hits :i64) (ws-msgs :i64) (signed-in-user :string)
-         (loc-links (:list HreflangLink)))
+    (req (drinks (:list MenuItemRow)) (open-count :i64) (price-template :string)
+         (nav CafeNavState) (loc-links (:list HreflangLink)))
   :capabilities (:runtime :i18n)
+  (:doctype)
   (:html :lang (effective-locale req)
     (:head
       (:title (t! req :home_title))
-      (cafe-page-head-base (req-csp-nonce req) loc-links
-                           (PageBootstrapJson "home" (effective-locale req) signed-in-user (count-i64 drinks)))
-      (cafe-menu-json-script (menu-items->catalog-json drinks (effective-locale req)) (req-csp-nonce req))
-      (web:vite-script "assets/js/home.js" :nonce (req-csp-nonce req)))
+      (cafe-page-head-base (get req :csp-nonce) loc-links
+                           (PageBootstrapJson "home" (effective-locale req) (.user nav) (count-i64 drinks)))
+      (cafe-menu-json-script (menu-items->catalog-json drinks price-template)
+                             (get req :csp-nonce))
+      (web:vite-script "assets/js/home.js" :nonce (get req :csp-nonce)))
     (:body
-      (cafe-navbar req "home" True loc-links)
-      (:main :id "cafe-home" :class "cafe-container"
+      (cafe-navbar req "home" True nav loc-links)
+      (:main :id "main-content" :data-page "cafe-home" :class "cafe-container"
+             :data-rendered-locale (mer:renderer-global req :locale "")
         (:section :class "hero"
-          (:span :class "badge badge-hero"
-            (renderer-global req :roast-batch "") " · " (i64->string orders-total) " orders")
+          (:p :class "hero-eyebrow" (t! req :home_hero_eyebrow))
           (:h1 (t! req :home_hero_heading))
           (:p (t! req :home_hero_desc))
           (:div :class "actions"
-            (:ui-button (:a :href (url-path req :menu)           :data-variant "solid"    (t! req :home_cta_menu)))
-            (:ui-button (:a :href (url-path req :login-page)     :class "btn-hero-ghost"  (t! req :home_cta_login)))
-            (:ui-button (:a :href (url-path req :pickup-page)    :class "btn-hero-ghost"  (t! req :home_cta_pickup)))
-            (:ui-button (:a :href (url-path req :dashboard-page) :class "btn-hero-ghost"  (t! req :home_cta_dashboard)))))
-
-        (:section :class "grid-4 mb-4"
-          (each (card (make-list
-                       (%HomeStatCard HsMemory   (cat (u64->string cafe-memory-mb) " MiB"))
-                       (%HomeStatCard HsRequests (i64->string requests-served))
-                       (%HomeStatCard HsPickup   (i64->string orders-collected))
-                       (%HomeStatCard HsCacheWs  (cat (i64->string cache-hits) " / " (i64->string ws-msgs)))))
-            (%emit-home-stat-card req card)))
-
-        (:section :class "card"
-          (:div :class "section-head"
-            (:div
-              (:h2 (t! req :home_drinks_heading))
-              (:p :class "muted" (t! req :home_drinks_desc)))
             (:ui-button
-              (:a :href (url-path req :menu) (t! req :home_drinks_full_menu_btn))))
-          (:ul :class "drink-grid"
-            (each (d drinks)
-              (:li :class "drink-card"
-                (:div :class "drink-top"
-                  (:h3 (drink-name-for-locale d (effective-locale req)))
-                  (:span :class "price-pill" (format-cents-usd (.price-cents d))))
-                (:p :class "muted" (drink-desc-for-locale d (effective-locale req)))
-                (:div :class "actions"
-                  (:span :class "badge" (.slug d))
-                  (:ui-button :data-customize-slug (.slug d)
-                    (:button :type "button" :data-variant "solid"
-                      (t! req :btn_order_drink :drink (drink-name-for-locale d (effective-locale req))))))))))
+              (:a :href (url-path req :menu) :data-variant "solid" (t! req :home_cta_menu)))
+            (if (str-empty? (.user nav))
+                (:ui-button
+                  (:a :href (url-path req :login-page) :class "btn-hero-ghost" (t! req :home_cta_login)))
+                (:ui-button
+                  (:a :href (url-path req :pickup-page) :class "btn-hero-ghost" (t! req :home_cta_orders))))
+            (when-html (.can-dashboard nav)
+              (:ui-button
+                (:a :href (url-path req :dashboard-page) :class "btn-hero-ghost" (t! req :home_cta_staff))))))
+
+        (:section :class "info-grid" :aria-label (t! req :home_hero_eyebrow)
+          (:article :class "info-card"
+            (:span :class "info-label" (t! req :cafe_hours_label))
+            (:strong (t! req :cafe_hours_value)))
+          (:article :class "info-card"
+            (:span :class "info-label" (t! req :cafe_address_label))
+            (:strong (t! req :cafe_address_value)))
+          (:article :class "info-card"
+            (:span :class "info-label" (t! req :cafe_pickup_label))
+            (:strong (t! req :cafe_pickup_value))))
+
+        (:div :class "mb-4"
+          (cafe-queue-status req open-count))
 
         (:section :class "card"
           (:div :class "section-head"
             (:div
-              (:h2 (t! req :home_ws_heading :path "/ws/orders"))
-              (:p :class "muted" (t! req :home_ws_desc)))
-            (:span :id "ws-status" :class "badge" (t! req :status_idle)))
-          (:div :class "ws-controls"
-            (:ui-field :class "ws-field"
-              (:ui-field-label (t! req :home_ws_input_label))
-              (:ui-input :id "ws-msg"
-                (:input :type "text" :value "ping-order-42" :id "ws-msg-input")))
-            (:ui-button :id "ws-send"
-              (:button :type "button" :data-variant "solid" (t! req :home_ws_send_btn)))
-            (:ui-button :id "ws-reconnect"
-              (:button :type "button" (t! req :home_ws_reconnect_btn))))
-          (:pre :id "ws-log" :class "console-box" (t! req :home_ws_waiting)))
+              (:h2 (t! req :home_menu_heading))
+              (:p :class "muted" (t! req :home_menu_desc)))
+            (:ui-button
+              (:a :href (url-path req :menu) (t! req :home_menu_full_btn))))
+          (if (== (count drinks) 0)
+              (:p :class "muted" (t! req :menu_empty))
+              (:ul :class "drink-grid"
+                (each (d drinks)
+                  (:li :class "drink-card"
+                    (:div :class "drink-top"
+                      (:h3 (.name d))
+                      (:span :class "price-pill" (price-text req (.price-cents d))))
+                    (:p :class "muted" (.description d))
+                    (:div :class "actions"
+                      (:ui-button :data-customize-slug (.slug d)
+                        (:button :type "button" :data-variant "solid"
+                          (t! req :btn_order_drink :drink (.name d))))))))))
 
         (:section :class "card"
-          (:h2 (t! req :home_tour_heading))
-          (:p :class "muted" (t! req :home_tour_desc))
-          (:ui-accordion :default-value "effect-asgi" :aria-label (t! req :home_tour_aria)
-            (each (sec %cafe-tour-sections)
-              (%emit-tour-item req sec))))
+          (:h2 (t! req :home_how_heading))
+          (:p :class "muted" (t! req :home_how_desc))
+          (:ol :class "steps"
+            (:li
+              (:h3 (t! req :home_how_step1_title))
+              (:p :class "muted mb-0" (t! req :home_how_step1_body)))
+            (:li
+              (:h3 (t! req :home_how_step2_title))
+              (:p :class "muted mb-0" (t! req :home_how_step2_body)))
+            (:li
+              (:h3 (t! req :home_how_step3_title))
+              (:p :class "muted mb-0" (t! req :home_how_step3_body)))))
 
-        (cafe-footer-block req))
+        (:section :class "card story-card"
+          (:h2 (t! req :home_story_heading))
+          (:p :class "mb-0" (t! req :home_story_body))))
+
+      (cafe-footer-block req nav)
       (cafe-customizer-dialog req)
       (cafe-bag-drawer req))))
 
 ;;; 2. Menu Page (`GET /{lang}/menu`) -----------------------------------------
 
 (def-page cafe-menu-page
-    (req (drinks (:list MenuItemRow)) (orders-total :i64)
-         (signed-in-user :string) (effective-nonce :string)
+    (req (drinks (:list MenuItemRow)) (open-count :i64) (price-template :string)
+         (nav CafeNavState) (effective-nonce :string)
          (loc-links (:list HreflangLink)))
   :capabilities (:runtime :i18n)
+  (:doctype)
   (:html :lang (effective-locale req)
     (:head
       (:title (t! req :menu_title))
       (cafe-page-head-base effective-nonce loc-links
-                           (PageBootstrapJson "menu" (effective-locale req) signed-in-user (count-i64 drinks)))
-      (cafe-menu-json-script (menu-items->catalog-json drinks (effective-locale req)) effective-nonce)
+                           (PageBootstrapJson "menu" (effective-locale req) (.user nav) (count-i64 drinks)))
+      (cafe-menu-json-script (menu-items->catalog-json drinks price-template)
+                            effective-nonce)
       (if (non-empty? effective-nonce)
           (web:vite-script "assets/js/menu.js" :nonce effective-nonce)
           (web:vite-script "assets/js/menu.js")))
     (:body
-      (cafe-navbar req "menu" True loc-links)
-      (:main :id "cafe-menu" :class "cafe-container cafe-shell"
+      (cafe-navbar req "menu" True nav loc-links)
+      (:main :id "main-content" :data-page "cafe-menu" :class "cafe-container cafe-shell"
         (:header :class "hero-compact cafe-header"
-          (:div :class "section-head"
+          (:div :class "section-head mb-0"
             (:div
               (:h1 (t! req :menu_heading))
-              (:p :class "muted tagline" (t! req :menu_tagline)))
-            (:div :class "actions"
-              (:ui-button
-                (if (== (effective-locale req) "en-US")
-                    (:a :href (locale-href loc-links "en-US") :data-variant "solid" (t! req :lang_en_label))
-                    (:a :href (locale-href loc-links "en-US") (t! req :lang_en_label))))
-              (:ui-button
-                (if (== (effective-locale req) "fr")
-                    (:a :href (locale-href loc-links "fr") :data-variant "solid" (t! req :lang_fr_label))
-                    (:a :href (locale-href loc-links "fr") (t! req :lang_fr_label))))
-              (:ui-button
-                (if (== (effective-locale req) "fr-CA")
-                    (:a :href (locale-href loc-links "fr-CA") :data-variant "solid" (t! req :lang_fr_ca_label))
-                    (:a :href (locale-href loc-links "fr-CA") (t! req :lang_fr_ca_label))))))
-          (:div :class "actions"
-            (:span :class "badge badge-ok" (renderer-global req :roast-batch ""))
-            (:span :class "badge" (cat (i64->string orders-total) " orders"))
-            (:span :class "badge" (t! req :menu_badge_cache))
-            (:span :class "badge" (t! req :menu_badge_compression))))
+              (:p :class "muted tagline mb-0" (t! req :menu_tagline)))))
 
-        (:section :id "menu-board"
+        (:div :class "menu-status-row"
+          (cafe-queue-status req open-count)
+          (:p :class "muted mb-0" (t! req :menu_order_note)))
+
+        (:section :id "menu-board" :class "card"
           (:ul :id "menu-items" :class "drink-grid"
-            (each (d drinks)
-              (:li :class "drink-card menu-item" :data-slug (.slug d)
-                (:div
-                  (:div :class "drink-top"
-                    (:h2 (drink-name-for-locale d (effective-locale req)))
-                    (:span :class "price-pill price" (format-cents-usd (.price-cents d))))
-                  (:p :class "muted desc" (drink-desc-for-locale d (effective-locale req))))
-                (:div :class "section-head mb-0 mt-2"
-                  (:span :class "badge" (.slug d))
-                  (:ui-button :data-customize-slug (.slug d)
-                    (:button :type "button" :data-variant "solid"
-                      (t! req :btn_order_drink :drink (drink-name-for-locale d (effective-locale req))))))))))
+            (if (== (count drinks) 0)
+                (:li :class "muted" (t! req :menu_empty))
+                (each (d drinks)
+                  (:li :class "drink-card menu-item" :data-slug (.slug d)
+                    (:div
+                      (:div :class "drink-top"
+                        (:h2 (.name d))
+                        (:span :class "price-pill price" (price-text req (.price-cents d))))
+                      (:p :class "muted desc" (.description d)))
+                    (:div :class "actions mt-2"
+                      (:ui-button :data-customize-slug (.slug d)
+                        (:button :type "button" :data-variant "solid"
+                          (t! req :btn_order_drink :drink (.name d))))))))))
 
-        (:section :class "card mt-4"
+        (:section :class "card"
           (:div :class "section-head mb-0"
             (:div
               (:h2 (t! req :menu_cta_heading))
-              (:p :class "muted mb-0" (t! req :menu_cta_desc)))
-            (:div :class "actions"
-              (:ui-button
-                (:a :href (url-for req :login-page :_query ((:next (req-path req))))
-                    :data-variant "solid"
-                  (t! req :menu_cta_signin_btn)))
-              (:ui-button
-                (:a :href (url-path req :pickup-page) (t! req :menu_cta_pickup_btn))))))
+              (if (str-empty? (.user nav))
+                  (:p :class "muted mb-0" (t! req :menu_cta_desc))
+                  (:p :class "muted mb-0" (t! req :menu_cta_signed_desc))))
+            (if (str-empty? (.user nav))
+                (:ui-button
+                  (:a :href (url-for req :login-page :_query ((:next (get req :uri))))
+                      :data-variant "solid"
+                    (t! req :menu_cta_signin_btn)))
+                (:ui-button
+                  (:a :href (url-path req :pickup-page) :data-variant "solid"
+                    (t! req :menu_cta_orders_btn)))))))
 
-        (cafe-footer-block req))
+      (cafe-footer-block req nav)
       (cafe-customizer-dialog req)
       (cafe-bag-drawer req))))
 
-;;; 3. Login / Register Page (`GET /{lang}/login`) ----------------------------
+;;; 3. Account / Sign In Page (`GET /{lang}/login`) ---------------------------
 
-(def-page cafe-login-page (req (signed-in-user :string) (loc-links (:list HreflangLink)))
+(def-html account-staff-link ((req (MerRequest :ctx)) (nav CafeNavState))
   :capabilities (:runtime :i18n)
+  (if (.can-dashboard nav)
+      (:ui-button (:a :href (url-path req :dashboard-page) (t! req :nav_staff)))
+      (if (.can-admin-roles nav)
+          (:ui-button (:a :href (url-path req :admin-roles-page) (t! req :nav_staff)))
+          (when-html (.can-admin-accounts nav)
+            (:ui-button (:a :href (url-path req :admin-accounts-page) (t! req :nav_staff)))))))
+
+(def-page cafe-login-page
+    (req (nav CafeNavState) (flash :string) (loc-links (:list HreflangLink)))
+  :capabilities (:runtime :i18n)
+  (:doctype)
   (:html :lang (effective-locale req)
     (:head
       (:title (t! req :login_title))
-      (cafe-page-head-base (req-csp-nonce req) loc-links
-                           (PageBootstrapJson "auth" (effective-locale req) signed-in-user 0))
-      (web:vite-script "assets/js/auth.js" :nonce (req-csp-nonce req)))
+      (cafe-page-head-base (get req :csp-nonce) loc-links
+                           (PageBootstrapJson "auth" (effective-locale req) (.user nav) 0))
+      (web:vite-script "assets/js/auth.js" :nonce (get req :csp-nonce)))
     (:body
-      (cafe-navbar req "auth" False loc-links)
-      (:main :id "cafe-auth" :class "cafe-container"
+      (cafe-navbar req "auth" False nav loc-links)
+      (:main :id "main-content" :data-page "cafe-auth" :class "cafe-container"
         (:header :class "hero-compact"
           (:h1 (t! req :login_heading))
           (:p :class "muted mb-0" (t! req :auth_hero_desc)))
 
-        (when-html (non-empty? signed-in-user)
-          (:section :class "card"
-            (:div :class "section-head mb-0"
-              (:div
-                (:span :class "badge badge-ok" (t! req :auth_active_session_badge))
-                (:h2 (t! req :auth_signed_in_as :user signed-in-user)))
-              (:div :class "actions"
-                (:ui-button (:a :href (url-path req :pickup-page) :data-variant "solid" (t! req :nav_pickup)))
-                (:ui-button (:a :href (url-path req :dashboard-page) (t! req :nav_dashboard)))
-                (:ui-button :id "auth-logout-btn" :data-agent-confirm (t! req :confirm_sign_out)
-                  (:button :type "button" :data-variant "destructive" (t! req :btn_sign_out)))))))
+        (when-html (non-empty? flash)
+          (:div :id "auth-flash" :class "status-msg show ok" :role "status" :aria-live "polite" flash))
 
-        (:section :class "card"
-          (:ui-tabs :id "auth-tabs" :default-value "signin"
-            (:ui-tabs-list :aria-label (t! req :auth_tabs_aria)
-              (:ui-tabs-tab :value "signin"   (t! req :nav_login))
-              (:ui-tabs-tab :value "register" (t! req :auth_tab_register)))
-
-            (:ui-tabs-panel :value "signin" :class "auth-panel"
-              (:p :class "muted" (t! req :auth_signin_desc :path (mer:route-pattern :identity-login)))
-              (:form :id "login-form" :class "form-stack"
-                (:ui-field :name "username"
-                  (:ui-field-label (t! req :auth_signin_username_label))
-                  (:ui-input :id "login-username-wrap"
-                    (:input :type "text" :name "username" :id "login-username"
-                            :autocomplete "username" :placeholder "cafe_operator" :required True)))
-                (:ui-field :name "password"
-                  (:ui-field-label (t! req :auth_signin_password_label))
-                  (:ui-password-input :id "login-password-wrap" :name "password" :required True
-                    (:input :type "password" :id "login-password"
-                            :autocomplete "current-password"
-                            :placeholder (t! req :auth_signin_password_placeholder))
-                    (:ui-password-input-toggle
-                      (:button :type "button" :aria-label (t! req :auth_signin_password_toggle_aria)))))
+        (if (non-empty? (.user nav))
+            (:section :class "card"
+              (:div :class "section-head"
+                (:div
+                  (:span :class "badge badge-ok" (t! req :auth_active_session_badge))
+                  (:h2 (t! req :auth_signed_in_as :user (.user nav))))
                 (:div :class "actions"
-                  (:ui-button :id "login-submit-btn" :focusable-when-disabled True
-                    (:button :type "submit" :data-variant "solid" (t! req :nav_login)))
-                  (:ui-button :id "fill-demo-btn"
-                    (:button :type "button" (t! req :auth_fill_demo_btn)))))
-              (:div :id "login-status" :class "status-msg")
-              (:div :class "callout"
-                (:strong (t! req :auth_demo_callout_heading))
-                (:p :class "mb-0"
-                  (t! req :auth_demo_callout_prefix)
-                  (:code "operator, barista, customer")
-                  (t! req :auth_demo_callout_roles_suffix)
-                  (:code cafe-demo-operator-user) " / " (:code cafe-demo-operator-pass))))
+                  (:ui-button (:a :href (url-path req :pickup-page) :data-variant "solid"
+                                (t! req :nav_orders)))
+                  (account-staff-link req nav)
+                  (:ui-button :id "auth-logout-btn" :data-agent-confirm (t! req :confirm_sign_out)
+                    (:button :type "button" :data-variant "destructive" (t! req :btn_sign_out))))))
+            (:section :class "card"
+              (:ui-tabs :id "auth-tabs" :default-value "signin"
+                (:ui-tabs-list :aria-label (t! req :auth_tabs_aria)
+                  (:ui-tabs-tab :value "signin"
+                    (:button :type "button" (t! req :auth_tab_signin)))
+                  (:ui-tabs-tab :value "register"
+                    (:button :type "button" (t! req :auth_tab_register))))
 
-            (:ui-tabs-panel :value "register" :class "auth-panel" :hidden True
-              (:h2 (t! req :auth_register_heading))
-              (:p :class "muted" (t! req :auth_register_desc :path (mer:route-pattern :identity-register)))
-              (:form :id "register-form" :class "form-stack"
-                (:ui-field :name "username"
-                  (:ui-field-label (t! req :auth_reg_username_label))
-                  (:ui-input :id "reg-username-wrap"
-                    (:input :type "text" :name "username" :id "reg-username"
-                            :autocomplete "username"
-                            :placeholder (t! req :auth_reg_username_placeholder) :required True)))
-                (:ui-field :name "password"
-                  (:ui-field-label (t! req :auth_reg_password_label))
-                  (:ui-password-input :id "reg-password-wrap" :name "password" :required True
-                    (:input :type "password" :id "reg-password"
-                            :autocomplete "new-password"
-                            :placeholder (t! req :auth_reg_password_placeholder))
-                    (:ui-password-input-toggle
-                      (:button :type "button" :aria-label (t! req :auth_reg_password_toggle_aria)))))
-                (:div :class "actions"
-                  (:ui-button :id "reg-submit-btn" :focusable-when-disabled True
-                    (:button :type "submit" :data-variant "solid" (t! req :auth_reg_submit_btn)))))
-              (:div :id "register-status" :class "status-msg"))))
+                (:ui-tabs-panel :value "signin" :class "auth-panel"
+                  (:h2 (t! req :auth_signin_heading))
+                  (:form :id "login-form" :class "form-stack"
+                         :method "post" :action (mer:route-pattern :identity-login)
+                    (:ui-field :name "username"
+                      (:ui-field-label (t! req :auth_signin_username_label))
+                      (:ui-input :id "login-username-wrap"
+                        (:input :type "text" :name "username" :id "login-username"
+                                :autocomplete "username"
+                                :placeholder (t! req :auth_signin_username_placeholder)
+                                :required True)))
+                    (:ui-field :name "password"
+                      (:ui-field-label (t! req :auth_signin_password_label))
+                      (:ui-password-input :id "login-password-wrap" :name "password" :required True
+                        (:input :type "password" :id "login-password"
+                                :autocomplete "current-password"
+                                :placeholder (t! req :auth_signin_password_placeholder))
+                        (:ui-password-input-toggle
+                          (:button :type "button" :aria-label (t! req :auth_signin_password_toggle_aria)))))
+                    (:div :class "actions"
+                      (:ui-button :id "login-submit-btn" :focusable-when-disabled True
+                        (:button :type "submit" :data-variant "solid" (t! req :auth_tab_signin)))))
+                  (:div :id "login-status" :class "status-msg" :role "status" :aria-live "polite"))
 
-        (cafe-footer-block req)))))
+                (:ui-tabs-panel :value "register" :class "auth-panel" :hidden True
+                  (:h2 (t! req :auth_register_heading))
+                  (:p :class "muted" (t! req :auth_register_desc))
+                  (:form :id "register-form" :class "form-stack"
+                         :method "post" :action (mer:route-pattern :identity-register)
+                    (:ui-field :name "username"
+                      (:ui-field-label (t! req :auth_reg_username_label))
+                      (:ui-input :id "reg-username-wrap"
+                        (:input :type "text" :name "username" :id "reg-username"
+                                :autocomplete "username"
+                                :placeholder (t! req :auth_reg_username_placeholder)
+                                :required True)))
+                    (:ui-field :name "password"
+                      (:ui-field-label (t! req :auth_reg_password_label))
+                      (:ui-password-input :id "reg-password-wrap" :name "password" :required True
+                        (:input :type "password" :id "reg-password"
+                                :autocomplete "new-password"
+                                :placeholder (t! req :auth_reg_password_placeholder))
+                        (:ui-password-input-toggle
+                          (:button :type "button" :aria-label (t! req :auth_reg_password_toggle_aria)))))
+                    (:div :class "actions"
+                      (:ui-button :id "reg-submit-btn" :focusable-when-disabled True
+                        (:button :type "submit" :data-variant "solid" (t! req :auth_reg_submit_btn)))))
+                  (:div :id "register-status" :class "status-msg" :role "status" :aria-live "polite")))))
+
+        (when-html (str-empty? (.user nav))
+          (cafe-demo-accounts req)))
+      (cafe-footer-block req nav))))
 
 ;;; 4. Styled Error Page (401 / 403 / 404) ------------------------------------
 
 (def-page cafe-error-page
-    (req (status-code :u16) (heading :string) (detail :string) (loc-links (:list HreflangLink)))
+    (req (nav CafeNavState) (status-code :u16) (heading :string) (detail :string)
+         (loc-links (:list HreflangLink)))
   :capabilities (:runtime :i18n)
+  (:doctype)
   (:html :lang (effective-locale req)
     (:head
-      (:title (cat (u64->string (into status-code)) " " heading))
-      (cafe-page-head-base (req-csp-nonce req) loc-links
-                           (PageBootstrapJson "error" (effective-locale req) "" 0)))
+      (:title (cat (u64->string (into status-code)) " · " heading))
+      (cafe-page-head-base (get req :csp-nonce) loc-links
+                           (PageBootstrapJson "error" (effective-locale req) (.user nav) 0)))
     (:body
-      (cafe-navbar req "error" False loc-links)
-      (:main :id "cafe-error" :class "cafe-container"
+      (cafe-navbar req "error" False nav loc-links)
+      (:main :id "main-content" :data-page "cafe-error" :class "cafe-container"
         (:section :class "card"
           (:h1 (cat (u64->string (into status-code)) " · " heading))
           (:p :class "muted" detail)
           (:div :class "actions mt-2"
             (when-html (or (== status-code 401) (== status-code 403))
               (:ui-button (:a :href (url-path req :login-page) :data-variant "solid" (t! req :nav_login))))
-            (:ui-button (:a :href (url-path req :home) (t! req :nav_home))))))
-        (cafe-footer-block req))))
+            (:ui-button (:a :href (url-path req :home) (t! req :nav_home)))))))
+      (cafe-footer-block req nav)))

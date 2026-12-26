@@ -307,6 +307,16 @@
   :err eff:RuntimeError :err-fn eff:runtime-error-from-status :ctx "otel-read-recent-logs"
   :lisp (ffi:otel-read-recent-logs rt-raw))
 
+(eff:def-ffi-effect otel-configure-tracing ((filter-directives :string) (trace-event-ring? :bool) -> :unit)
+  :cap eff:HasOtel :handle eff:otel-handle
+  :err eff:RuntimeError :err-fn eff:runtime-error-from-status :ctx "otel-configure-tracing" :status cl:t
+  :lisp (ffi:otel-configure-tracing rt-raw filter-directives :trace-event-ring trace-event-ring?))
+
+(eff:def-ffi-effect otel-inflight-ops (-> :string)
+  :cap eff:HasOtel :handle eff:otel-handle
+  :err eff:RuntimeError :err-fn eff:runtime-error-from-status :ctx "otel-inflight-ops"
+  :lisp (ffi:runtime-inflight-ops rt-raw))
+
 (coalton-toplevel
 
   (declare otel-log (eff:HasOtel :r => OtelLogLevel * String * String -> (eff:Effect :r eff:RuntimeError Unit)))

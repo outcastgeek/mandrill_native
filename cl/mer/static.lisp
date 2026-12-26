@@ -47,29 +47,20 @@
   (define (%web-error->mer-error err)
     (status-code->mer-error (web:web-error->status err) (web:web-error-message err)))
 
-  (define (%strip-content-type-header hdrs)
-    (match hdrs
-      ((Nil) Nil)
-      ((Cons h rest)
-       (if (== (str:downcase (srv:header-pair-name h)) "content-type")
-           (%strip-content-type-header rest)
-           (Cons h (%strip-content-type-header rest))))))
-
-  (declare serve-static-request (eff:HasWeb :r => StaticViewSpec * (MerRequest :ctx) -> (eff:Effect :r MerError MerResponse)))
+  (declare serve-static-request (eff:HasWeb :r => StaticViewSpec * (MerRequest :ctx) -> (eff:Effect :r MerError (ring:RingResponse :r))))
   (define (serve-static-request spec req)
-    "Serve a static file strictly via Rust `web:web-read-static-file-full`, honoring `.prefix`
-     and `.dir` and preserving ALL RFC 9110 headers (`Content-Type`, `Cache-Control`, `ETag`,
-     `Content-Range`, `Accept-Ranges`)."
+    "Serve a static file strictly via Rust `web:web-read-static-file-full` into `ring:BodyFile`,
+     honoring `.prefix` and `.dir` and preserving ALL RFC 9110 headers (`Content-Type`,
+     `Cache-Control`, `ETag`, `Content-Range`, `Accept-Ranges`)."
     (let ((pfx-opt (if (eff:non-empty? (.prefix spec)) (Some (.prefix spec)) None))
           (dir-opt (if (eff:non-empty? (.dir spec))    (Some (.dir spec))    None)))
       (eff:eff-map
         (fn (file-resp)
-          (%make-mer-response
+          (ring:%make-ring-response
            (web:static-file-status file-resp)
-           (web:static-file-content-type file-resp)
-           (%strip-content-type-header (web:static-file-headers file-resp))
-           (web:static-file-body file-resp)
-           srv:+response-flag-none+))
+           (web:static-file-headers file-resp)
+           (ring:BodyFile file-resp)
+           None Nil))
         (eff:eff-map-error
          %web-error->mer-error
          (web:web-read-static-file-full
@@ -79,7 +70,7 @@
           (.cache-max-age spec)
           (.immutable spec))))))
 
-  (declare make-mer-static-view-handler (StaticViewSpec -> ((MerRequest :ctx) -> (eff:Effect MerEnv MerError MerResponse))))
+  (declare make-mer-static-view-handler (StaticViewSpec -> ((MerRequest :ctx) -> (eff:Effect MerEnv MerError (ring:RingResponse MerEnv)))))
   (define (make-mer-static-view-handler spec)
     "Build a concrete `MerEnv` static-view handler for `def-app` `:static` auto-serving."
     (fn (req) (serve-static-request spec req))))

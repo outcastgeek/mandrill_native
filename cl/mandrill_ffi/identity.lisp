@@ -17,6 +17,10 @@
 (def-rt-cfun "mandrill_identity_init" %identity-init
   ((runtime :pointer) (sql-pool-id :uint64) (cookie-key-ptr :pointer) (cookie-key-len mandrill-usize)))
 
+(def-rt-cfun "mandrill_identity_init_with_config" %identity-init-with-config
+  ((runtime :pointer) (sql-pool-id :uint64) (cookie-key-ptr :pointer) (cookie-key-len mandrill-usize)
+   (config :pointer)))
+
 (def-rt-cfun "mandrill_identity_signup" %identity-signup
   ((runtime :pointer)
    (email-ptr :pointer) (email-len mandrill-usize)
@@ -220,6 +224,39 @@
 (defun identity-init (runtime sql-pool-id cookie-key)
   (with-bytes-foreign-slice (k-ptr k-len cookie-key)
     (%identity-init runtime sql-pool-id k-ptr k-len)))
+
+(defun %normalize-same-site-code (same-site)
+  (cond
+    ((null same-site) +mandrill-cookie-same-site-lax+)
+    ((integerp same-site) same-site)
+    ((or (eq same-site :lax) (string-equal (string same-site) "lax")) +mandrill-cookie-same-site-lax+)
+    ((or (eq same-site :strict) (string-equal (string same-site) "strict")) +mandrill-cookie-same-site-strict+)
+    ((or (eq same-site :none) (string-equal (string same-site) "none")) +mandrill-cookie-same-site-none+)
+    (t (error "identity-init-with-config: invalid :same-site ~S (expected :lax, :strict, or :none)" same-site))))
+
+(defun identity-init-with-config (runtime sql-pool-id cookie-key
+                                  &key (auth-cookie "") (flash-cookie "") (cookie-path "")
+                                       (session-ttl-secs 0) (recent-auth-window-secs 0)
+                                       (pbkdf2-iterations 0) (same-site :lax)
+                                       (cookie-secure nil) (lockout-on-failure t))
+  "Initialize `effect_server_identity` with explicit per-app cookie & policy overrides
+   (RFC 6265bis + NIST SP 800-132 validated fail-closed in Rust)."
+  (with-bytes-foreign-slice (k-ptr k-len cookie-key)
+    (with-foreign-slices ((a-ptr a-len (or auth-cookie ""))
+                          (f-ptr f-len (or flash-cookie ""))
+                          (p-ptr p-len (or cookie-path "")))
+      (cffi:with-foreign-object (cfg '(:struct mandrill-identity-config))
+        (set-foreign-slots! cfg mandrill-identity-config
+          (:slice auth-cookie-name a-ptr a-len)
+          (:slice flash-cookie-name f-ptr f-len)
+          (:slice cookie-path p-ptr p-len)
+          (session-ttl-secs (or session-ttl-secs 0))
+          (recent-auth-window-secs (or recent-auth-window-secs 0))
+          (pbkdf2-iterations (or pbkdf2-iterations 0))
+          (cookie-same-site (%normalize-same-site-code same-site))
+          (cookie-secure (if cookie-secure 1 0))
+          (lockout-on-failure (if lockout-on-failure 1 0)))
+        (%identity-init-with-config runtime sql-pool-id k-ptr k-len cfg)))))
 
 (defun identity-signup (runtime email password &optional (capacity 0))
   "Register a new unprivileged user via `identity_rs` with auto-resizing output buffer.

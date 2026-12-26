@@ -2,12 +2,10 @@
 
 (in-package #:cl-user)
 
-(unless (find-package '#:mer-bootstrap)
-  (load (merge-pathnames #P"../../cl/bootstrap.lisp" (or *load-truename* *compile-file-truename*))))
+(unless (find-package '#:examples-bootstrap)
+  (load (merge-pathnames #P"../bootstrap.lisp" (or *load-truename* *compile-file-truename*))))
 (unless (find-package '#:mer-hello)
-  (mer-bootstrap:load-app
-   :mer-hello
-   :app-dir (make-pathname :name nil :type nil :defaults (or *load-truename* *compile-file-truename*))))
+  (examples-bootstrap:load-app :mer-hello))
 
 (defpackage #:mer-hello-smoke
   (:use #:cl)

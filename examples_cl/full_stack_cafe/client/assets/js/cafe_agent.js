@@ -32,9 +32,7 @@ export function initCafeAgent(options = {}) {
     return await allowConfirm(step.confirm, ctx?.signal);
   };
   const agent = createAgent({ allow });
-  const unregister = registerTools(agent, {
-    allow: () => true,
-  });
+  const unregister = registerTools(agent, { allow });
   if (typeof window !== "undefined") {
     window.__cafeAgent = agent;
     window.__cafeUnregisterTools = unregister;

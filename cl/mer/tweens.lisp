@@ -20,8 +20,8 @@
   (:name    :string)
   (:over    (:list :string))
   (:under   (:list :string))
-  (:factory (((MerRequest :ctx) -> (eff:Effect :r MerError MerResponse))
-             -> ((MerRequest :ctx) -> (eff:Effect :r MerError MerResponse)))))
+  (:factory (((MerRequest :ctx) -> (eff:Effect :r MerError (ring:RingResponse :r)))
+             -> ((MerRequest :ctx) -> (eff:Effect :r MerError (ring:RingResponse :r))))))
 
 (cl:defmacro tween-spec (cl:&rest opts)
   "Data-driven Clojure/Malli builder for `TweenSpec`:
@@ -59,13 +59,13 @@
 
   ;; Composition, Built-In EXCVIEW, & Subrequests ------------------------------
 
-  (declare compose-tweens ((List (TweenSpec :r :ctx)) * ((MerRequest :ctx) -> (eff:Effect :r MerError MerResponse)) -> ((MerRequest :ctx) -> (eff:Effect :r MerError MerResponse))))
+  (declare compose-tweens ((List (TweenSpec :r :ctx)) * ((MerRequest :ctx) -> (eff:Effect :r MerError (ring:RingResponse :r))) -> ((MerRequest :ctx) -> (eff:Effect :r MerError (ring:RingResponse :r)))))
   (define (compose-tweens ordered-tweens main-handler)
     (match ordered-tweens
       ((Nil) main-handler)
       ((Cons spec rest) ((.factory spec) (compose-tweens rest main-handler)))))
 
-  (declare excview-tween-factory (((MerRequest :ctx) * MerError -> (eff:Effect :r MerError MerResponse)) -> (((MerRequest :ctx) -> (eff:Effect :r MerError MerResponse)) -> ((MerRequest :ctx) -> (eff:Effect :r MerError MerResponse)))))
+  (declare excview-tween-factory (((MerRequest :ctx) * MerError -> (eff:Effect :r MerError (ring:RingResponse :r))) -> (((MerRequest :ctx) -> (eff:Effect :r MerError (ring:RingResponse :r))) -> ((MerRequest :ctx) -> (eff:Effect :r MerError (ring:RingResponse :r))))))
   (define (excview-tween-factory exception-dispatcher)
     "Catch typed `MerError` on `Failed` via `eff-catch-all`, letting defects/interrupts propagate."
     (fn (next-handler)
@@ -73,7 +73,7 @@
         (eff:eff-catch-all (next-handler req)
                            (fn (err) (exception-dispatcher req err))))))
 
-  (declare invoke-subrequest (((MerRequest :sub-ctx) -> (eff:Effect :r MerError MerResponse)) * (List (TweenSpec :r :sub-ctx)) * Boolean * (MerRequest :sub-ctx) -> (eff:Effect :r MerError MerResponse)))
+  (declare invoke-subrequest (((MerRequest :sub-ctx) -> (eff:Effect :r MerError (ring:RingResponse :r))) * (List (TweenSpec :r :sub-ctx)) * Boolean * (MerRequest :sub-ctx) -> (eff:Effect :r MerError (ring:RingResponse :r))))
   (define (invoke-subrequest dispatch-fn tweens use-tweens? subrequest)
     (let ((handler (if use-tweens? (compose-tweens tweens dispatch-fn) dispatch-fn)))
       (handler subrequest))))

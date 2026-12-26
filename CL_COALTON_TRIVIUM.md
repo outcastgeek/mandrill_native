@@ -401,14 +401,37 @@ Notice what disappeared:
 (set-header! req :cache-control "no-store")
 (eff-succeed payload)          ; relies on hidden mutable state on `req`!
 
-;; PREFER: ONE immutable Response value (Ring ethos) — works identically in handlers,
-;;         error views, middleware/tweens, renderers, and pure unit tests!
-(ok-json payload :status 201 :headers ((:cache-control "no-store")))
-;; or pure functional transformation on an immutable Response:
-(-> (json-response payload)
-    (with-status 201)
-    (with-headers ((:cache-control "no-store"))))
+;; AVOID: Proliferation of context-specific response & request accessor verbs
+(let ((name (opt-or "world" (match-param req "name"))))
+  (resp <- (html-ok req (hello-page name)))
+  (pure (with-header resp :x-greet-link "/hello/world")))
+
+;; PREFER: ONE immutable Ring Spec 1.5.1 keywordized map value + universal map ops
+;;         (`get`, `get-in`, `assoc`, `assoc-in`, `dissoc`), bare response maps (zero forced
+;;         `(response ...)` wrapper verb!), Ring destructuring, and transparent `Effect`/`Result`
+;;         auto-lifting (`LiftRing`/`IntoRingReturn`, `LiftMer`/`IntoMerReturn`)!
+(def-handler hello ((:body (inp OrderInput-schema) :as req))
+  (dest <- (url-path req :orders))       ; auto-lifted across error types!
+  (let name = (get-in req (:path-params :name) "world"))
+  (:status 201
+   :headers (:cache-control "no-store" :x-location dest)
+   :json (OrderReply name (.item inp))))
+
+;; Pure functional transformation on an immutable RingResponse works identically in
+;; handlers, middleware/tweens, exception views, renderers, and zero-port unit tests:
+(-> resp
+    (assoc :status 201)
+    (assoc-in (:headers :cache-control) "no-store"))
 ```
+
+### 5.3.1 Ring Spec 1.5.1 Base-Server Layering (`cl/effect_ring/` -> `cl/mer/`)
+
+Following Clojure's **Ring Spec 1.5.1** and **Fast-Twitch** design, HTTP transport is strictly separated into a minimal, standalone, immutable-map base layer (`cl/effect_ring/`, nickname `ring:`) on top of the Rust Effect runtime, while higher-level application frameworks (`cl/mer/`) layer strictly on top of that single request/response model with **zero** competing HTTP envelopes:
+
+- **One immutable `RingRequest` / `RingResponse :r`:** Both standalone `ring:` apps and `mer:` apps return `(RingResponse :r)` carrying a closed `RingBody :r` ADT (`BodyEmpty`, `BodyText`, `BodyBytes`, `BodyHtml`, `BodyJson`, `BodyFile`, `BodyStream`, `BodySuspense`, `BodySse`, `BodyWebSocket`, `BodyAlreadyStreamed`).
+- **One universal keywordized map vocabulary (`get`, `get-in`, `assoc`, `assoc-in`, `dissoc`):** Compiles statically in Coalton across `RingRequest`, `MerRequest :ctx`, `RingResponse :r`, `eff:Params`, headers, `eff:JsonValue`, and nominal `def-ring-key` extensions — eliminating dozens of single-purpose `req-*`/`with-*` verbs.
+- **Bare keywordized response maps (no forced `(response ...)` verb):** Inside `def-handler`, `def-exception-handler`, `def-middleware`, and `def-tween`, tail forms starting with a Ring response keyword (`(:status 200 :body "Hi")`, `(:status 201 :json val)`, `(:html (page ...))`, `(:redirect dest)`, `(:suspense doc)`, `(:sse fn)`, `(:ws-listener ...)`) compile directly into typed, lifted `RingResponse :r` values.
+- **Transparent `Effect`/`Result` auto-lifting & package `:context` inference:** Every `<-` step inside handlers/middleware lifts subsystem errors (`SqlError`, `IdentityError`, `WebError`, `HtmlError`, `ServerError`, `SchemaError`, `CmsError`, `RuntimeError`) automatically, and `(def-app-package #:app :context RootResource)` infers `(MerRequest RootResource)` so handlers simply write `(def-handler home (req) ...)`.
 
 ### 5.4 Plain Immutable Data Lists + Pure Functions (Replacing Copy-Pasted UI & Prefix Matchers)
 
@@ -490,6 +513,16 @@ Notice what disappeared:
 ### 5.7 Library Internals Held to the Same Standard
 
 Core libraries are read and maintained by humans too. Never dump 30 copy-pasted FFI wrappers, 25 manual `.field` accessor `declare`/`define` pairs, or 10 duplicate `*-with-*` builder functions inside library modules when one small `def-record` or `def-ffi-effect` macro or one immutable data spec keeps the library itself crisp and univocal.
+
+### 5.8 Anchoring the Logic Pillar with Mechanized Proofs (ACL2 Alongside Coalton)
+
+Coalton's Hindley–Milner type system proves algebraic exhaustiveness, nominal separation, and capability requirements statically, while **ACL2** (*A Computational Logic for Applicative Common Lisp*) proves multi-step inductive laws that static types alone cannot express — state-machine transition invariants, termination and soundness of graph/ordering algorithms, security policy non-bypassability, and exact integer partition arithmetic.
+
+To keep **Logic** rock-solid without introducing dialect sprawl or dev-loop friction:
+
+1. **Zero-Drift Dual Execution for Pure Decision Kernels:** Keep critical first-order decision algorithms (ACL evaluation, deterministic topological sort, capacity arithmetic, protocol reducers) as pure ANSI Common Lisp functions certified in ACL2 `:logic` mode with `:verify-guards t`, **0 `skip-proofs`**, and **0 unauthorized trust tags**, then compile those exact same files natively in SBCL through a minimal `#-acl2` compatibility shim — **0 bytes of ACL2 ever enter runtime binaries**.
+2. **Strict Layer Isolation (Zero ACL2 Leakage):** Confine ACL2 proof books (`defthm`, `include-book`, `in-theory`, `encapsulate`, `mbe`) strictly to a dedicated `formal/` verification tree. Never leak proof syntax or proof-only packages into consumer applications, UI layers, or everyday Coalton modules, and never duplicate higher-order monads or macro DSLs in ACL2.
+3. **Decoupled Gate + Runtime Trace Conformance:** Run ACL2 certification as a cached verification gate decoupled from interactive REPL/SLY reloads, and pair cross-boundary protocol models with automated runtime trace conformance tests asserting live execution traces satisfy the ACL2-proven transition relation.
 
 ---
 

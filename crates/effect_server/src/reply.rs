@@ -2281,67 +2281,90 @@ fn completion_wait_effect<E: Send + 'static, R: Send + Sync + 'static>(
         }
     }
 }
-/// Resolve a native validated single byte range, including suffix/clamping/If-Range.
-/// Multiple ranges deliberately fall back to the complete representation as HTTP allows;
-/// callers requiring multipart/byteranges can supply a native body without collection.
-fn file_range(
-    request: &Request,
-    response: &HeaderMap,
+/// Outcome of resolving a single RFC 9110 §14.2 `Range` request against a representation length.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ByteRangeOutcome {
+    /// Serve the complete representation (`200 OK`).
+    Full,
+    /// Serve the inclusive byte slice `[start..=end_inclusive]` (`206 Partial Content`).
+    Partial {
+        /// Inclusive zero-based start offset.
+        start: u64,
+        /// Inclusive zero-based end offset (`>= start`, `< total_size`).
+        end_inclusive: u64,
+    },
+    /// The requested range cannot be satisfied (`416 Range Not Satisfiable`).
+    Unsatisfiable,
+}
+
+/// Resolve a validated single RFC 9110 `bytes=...` range header (including suffix ranges,
+/// clamping, and optional `If-Range` precondition check).
+///
+/// Multiple comma-separated ranges fall back to [`ByteRangeOutcome::Full`] as HTTP allows.
+///
+/// # Errors
+/// Returns `ServerError::Invalid("Range")` when the `Range` header is malformed.
+pub fn resolve_single_byte_range(
+    range_header: Option<&HeaderValue>,
+    if_range: Option<&HeaderValue>,
+    etag: Option<&headers::ETag>,
+    last_modified: Option<&headers::LastModified>,
     length: u64,
-) -> Result<Option<(u64, u64, bool)>, ServerError> {
-    let full = Some((0, length, false));
-    if request.method() != Method::GET {
-        return Ok(full);
+) -> Result<ByteRangeOutcome, ServerError> {
+    let Some(range_hv) = range_header else {
+        return Ok(ByteRangeOutcome::Full);
+    };
+    // Validate via native `headers::Range` parser first.
+    let mut hdrs = HeaderMap::new();
+    hdrs.insert(http::header::RANGE, range_hv.clone());
+    if hdrs
+        .typed_try_get::<headers::Range>()
+        .map_err(|_| ServerError::Invalid("Range".into()))?
+        .is_none()
+    {
+        return Ok(ByteRangeOutcome::Full);
     }
-    if request.typed_header::<headers::Range>()?.is_none() {
-        return Ok(full);
-    }
-    if request.headers().contains_key(http::header::IF_RANGE) {
-        let matches = request
-            .typed_header::<headers::IfRange>()
+    if let Some(if_range_hv) = if_range {
+        let mut ir_hdrs = HeaderMap::new();
+        ir_hdrs.insert(http::header::IF_RANGE, if_range_hv.clone());
+        let matches = ir_hdrs
+            .typed_try_get::<headers::IfRange>()
             .ok()
             .flatten()
-            .is_some_and(|condition| {
-                !condition.is_modified(
-                    response.typed_get::<headers::ETag>().as_ref(),
-                    response.typed_get::<headers::LastModified>().as_ref(),
-                )
-            });
+            .is_some_and(|condition| !condition.is_modified(etag, last_modified));
         if !matches {
-            return Ok(full);
+            return Ok(ByteRangeOutcome::Full);
         }
     }
-    let text = request
-        .headers()
-        .get(http::header::RANGE)
-        .and_then(|value| value.to_str().ok())
-        .ok_or_else(|| ServerError::Invalid("Range".into()))?;
+    let text = range_hv
+        .to_str()
+        .map_err(|_| ServerError::Invalid("Range".into()))?;
     let Some(spec) = text.strip_prefix("bytes=") else {
-        return Ok(full);
+        return Ok(ByteRangeOutcome::Full);
     };
     if spec.contains(',') {
-        return Ok(full);
+        return Ok(ByteRangeOutcome::Full);
     }
-    let (start, end) = spec
+    let (start_s, end_s) = spec
         .trim()
         .split_once('-')
         .ok_or_else(|| ServerError::Invalid("Range".into()))?;
-    let parse = |text: &str| {
-        text.parse::<u64>()
+    let parse = |s: &str| {
+        s.parse::<u64>()
             .map_err(|_| ServerError::Invalid("Range".into()))
     };
-    let (start, end) = if start.is_empty() {
-        let suffix = parse(end)?;
+    let (start, end) = if start_s.is_empty() {
+        let suffix = parse(end_s)?;
         if suffix == 0 {
-            return Ok(None);
+            return Ok(ByteRangeOutcome::Unsatisfiable);
         }
         (length.saturating_sub(suffix), length)
     } else {
-        let start = parse(start)?;
-        let end = if end.is_empty() {
+        let start = parse(start_s)?;
+        let end = if end_s.is_empty() {
             length
         } else {
-            let last = parse(end)?;
+            let last = parse(end_s)?;
             if last < start {
                 return Err(ServerError::Invalid("Range".into()));
             }
@@ -2350,9 +2373,41 @@ fn file_range(
         (start, end)
     };
     if start >= length || end <= start {
-        Ok(None)
+        Ok(ByteRangeOutcome::Unsatisfiable)
     } else {
-        Ok(Some((start, end, true)))
+        Ok(ByteRangeOutcome::Partial {
+            start,
+            end_inclusive: end - 1,
+        })
+    }
+}
+
+/// Resolve a native validated single byte range, including suffix/clamping/If-Range.
+/// Multiple ranges deliberately fall back to the complete representation as HTTP allows;
+/// callers requiring multipart/byteranges can supply a native body without collection.
+fn file_range(
+    request: &Request,
+    response: &HeaderMap,
+    length: u64,
+) -> Result<Option<(u64, u64, bool)>, ServerError> {
+    if request.method() != Method::GET {
+        return Ok(Some((0, length, false)));
+    }
+    let etag = response.typed_get::<headers::ETag>();
+    let last_modified = response.typed_get::<headers::LastModified>();
+    match resolve_single_byte_range(
+        request.headers().get(http::header::RANGE),
+        request.headers().get(http::header::IF_RANGE),
+        etag.as_ref(),
+        last_modified.as_ref(),
+        length,
+    )? {
+        ByteRangeOutcome::Full => Ok(Some((0, length, false))),
+        ByteRangeOutcome::Partial {
+            start,
+            end_inclusive,
+        } => Ok(Some((start, end_inclusive.saturating_add(1), true))),
+        ByteRangeOutcome::Unsatisfiable => Ok(None),
     }
 }
 

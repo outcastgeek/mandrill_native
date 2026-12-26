@@ -1,40 +1,25 @@
 ;;;; cl/mer/test-harness.lisp
 ;;;;
-;;;; Flat zero-port in-process test harness (`with-test-app`, `with-test-db`,
+;;;; Flat zero-port in-process Pyramid test harness (`with-test-app`, `with-test-db`,
 ;;;; `test-request!`, `test-login!`, `test-csrf!`, `def-smoke-check`, `assert-*`)
-;;;; built on single-call `mandrill-ffi:http-request-snapshot` and 0-leak teardown.
+;;;; standing strictly on `cl/effect_ring`'s `ring:with-test-server` & `ring:request!`
+;;;; (ZERO duplicate synthetic transport, header normalization, or teardown plumbing).
 
 (in-package #:mer-internal)
 
-;;; 4. Flat Zero-Port In-Process Test Harness (`mer-testing:with-test-app`) ---
+;;; 4. Flat Zero-Port In-Process Test Harness Over `ring:with-test-server` ----
 
 (defstruct (%test-app-client (:constructor %make-test-app-client))
   (app-spec nil)
-  (runtime-handle nil)
-  (scheduler nil)
+  (ring-client nil)
   (router nil)
-  (env nil)
   (default-context nil)
-  (route-id->name (make-hash-table :test 'eql))
-  (headers-cap 0 :type fixnum)
-  (body-cap 0 :type fixnum))
+  (active-context-cell nil))
 
-(defstruct (%test-http-response (:constructor %make-test-http-response))
-  (status 0 :type fixnum)
-  (headers "" :type string)
-  (headers-alist nil :type list)
-  (body "" :type string))
-
-(defun mer-testing:resp-status (resp)          (%test-http-response-status resp))
-(defun mer-testing:resp-headers (resp)         (%test-http-response-headers resp))
-(defun mer-testing:resp-header-alist (resp)    (%test-http-response-headers-alist resp))
-(defun mer-testing:resp-header (resp name)
-  "Lookup the first response header matching NAME (case-insensitive string or keyword), or NIL."
-  (let ((target (if (keywordp name) (string-downcase (symbol-name name)) (princ-to-string name))))
-    (cdr (assoc target (%test-http-response-headers-alist resp) :test #'string-equal))))
-(defun mer-testing:resp-body (resp)            (%test-http-response-body resp))
-(defun mer-testing:test-app-runtime (client)   (%test-app-client-runtime-handle client))
-(defun mer-testing:test-app-router (client)    (%test-app-client-router client))
+(defun mer-testing:test-app-runtime (client)
+  (effect-ring-internal:ring-test-client-runtime-handle (%test-app-client-ring-client client)))
+(defun mer-testing:test-app-router (client)
+  (%test-app-client-router client))
 (defun mer-testing:test-app-policy (client)
   "Derive the verified `mer:IdentitySecurityPolicy` for `client`'s `def-app` budget."
   (%unwrap-coalton-result
@@ -43,91 +28,78 @@
     (mer-app-spec-budget-plist (%test-app-client-app-spec client)))
    "test-app-policy"))
 
-(defun %new-coalton-cancel-token ()
-  (multiple-value-bind (tag tok)
-      (effect-internal:inspect-exit
-       (coalton:call-coalton-function
-        effect:run-effect-sync
-        (coalton:call-coalton-function effect:cancellation-new)
-        effect-internal:*coalton-unit*))
-    (if (eq tag :succeeded) tok (error "with-test-app: failed to create cancellation token"))))
-
 (defun %call-with-test-app (app-spec body-fn &key (workers 2) (batch-size 16) (poll-timeout-ms 25)
                                                  headers-cap body-cap
-                                                 (locale-default "en-US")
+                                                 (locale-default nil)
                                                  (default-context nil default-context-supplied)
                                                  router env-fn
                                                  db-config security-policy session-factory
                                                  locale-negotiator tweens derivers renderers subscribers
                                                  exception-views traverser root-factory
                                                  permits-fn csrf-verify-fn)
-  "Flat lifecycle driver behind `mer-testing:with-test-app` with guaranteed 0-leak teardown."
+  "Flat lifecycle driver behind `mer-testing:with-test-app`, delegating synthetic HTTP
+   and 0-leak teardown directly to `ring:with-test-server`."
   (let* ((budget (mer-app-spec-budget-plist app-spec))
-         (srv-slice (effect-budget:budget-server-cap-bytes budget))
-         (resolved-body-cap (or body-cap srv-slice))
-         (resolved-headers-cap (or headers-cap srv-slice))
+         (eff-locale (derive-app-default-locale app-spec locale-default))
          (resolved-ctx (if default-context-supplied
                            default-context
                            (%resolve-app-default-context app-spec)))
-         (rt-handle (%unwrap-coalton-result
-                     (coalton:call-coalton-function effect:runtime-create budget)
-                     (format nil "with-test-app (~S): runtime-create" (mer-app-spec-name app-spec))))
-         (rt-raw (coalton:call-coalton-function effect:runtime-handle-raw rt-handle))
-         (cancel-tok (%new-coalton-cancel-token))
-         (route-id->name (make-hash-table :test 'eql))
-         (sched nil))
-    (unwind-protect
-         (progn
-           (%register-app-routes-and-pipeline! rt-raw app-spec route-id->name)
-           (bootstrap-app-web-runtime! rt-raw app-spec)
-           (bootstrap-app-cms-runtime! rt-handle cancel-tok app-spec)
-           (setf sched (effect-internal:make-scheduler rt-raw workers batch-size poll-timeout-ms))
-           (effect-internal:scheduler-start sched)
-           (let* ((live-router (or router
-                                   (mer:compile-app-router
-                                    app-spec
-                                    :db-config db-config
-                                    :security-policy security-policy
-                                    :session-factory session-factory
-                                    :locale-negotiator locale-negotiator
-                                    :tweens tweens
-                                    :derivers derivers
-                                    :renderers renderers
-                                    :subscribers subscribers
-                                    :exception-views exception-views
-                                    :traverser traverser
-                                    :root-factory root-factory
-                                    :permits-fn permits-fn
-                                    :csrf-verify-fn csrf-verify-fn)))
-                  (live-env (if env-fn
-                                (funcall env-fn rt-handle cancel-tok)
-                                (coalton:call-coalton-function
-                                 mer::%make-mer-env rt-handle (%opt-none) cancel-tok locale-default)))
-                  (client (%make-test-app-client
-                           :app-spec app-spec :runtime-handle rt-handle
-                           :scheduler sched :router live-router :env live-env
-                           :default-context resolved-ctx
-                           :route-id->name route-id->name
-                           :headers-cap resolved-headers-cap :body-cap resolved-body-cap)))
-             (funcall body-fn client)))
-      (when sched
-        (ignore-errors (effect-internal:scheduler-stop sched nil)))
-      (let ((report (%unwrap-coalton-result
-                     (coalton:call-coalton-function effect:runtime-destroy rt-handle)
-                     (format nil "with-test-app (~S): runtime-destroy" (mer-app-spec-name app-spec)))))
-        (unless (coalton:call-coalton-function effect:shutdown-report-clean? report)
-          (error "with-test-app (~S): teardown leak detected (status=~D leaked=~D unsettled=~D)"
-                 (mer-app-spec-name app-spec)
-                 (coalton:call-coalton-function effect:shutdown-report-status report)
-                 (coalton:call-coalton-function effect:shutdown-report-leaked-bytes report)
-                 (coalton:call-coalton-function effect:shutdown-report-unsettled-handles report)))))))
+         (active-ctx-cell (cons nil nil))
+         (live-router nil))
+    (effect-ring:with-test-server
+        (rclient #'identity
+                 :budget budget
+                 :locale-default eff-locale
+                 :workers workers
+                 :batch-size batch-size
+                 :poll-timeout-ms poll-timeout-ms
+                 :headers-cap headers-cap
+                 :body-cap body-cap
+                 :bootstrap-fn (lambda (rt-handle rt-raw cancel-tok route-id->name)
+                                 (%register-app-routes-and-pipeline! rt-raw app-spec route-id->name)
+                                 (bootstrap-app-web-runtime! rt-raw app-spec)
+                                 (bootstrap-app-cms-runtime! rt-handle cancel-tok app-spec))
+                 :env-fn (lambda (rt-handle _rt-raw _sched cancel-tok)
+                           (declare (ignore _rt-raw _sched))
+                           (setf live-router
+                                 (or router
+                                     (mer:compile-app-router
+                                      app-spec
+                                      :db-config db-config
+                                      :security-policy security-policy
+                                      :session-factory session-factory
+                                      :locale-negotiator locale-negotiator
+                                      :tweens tweens
+                                      :derivers derivers
+                                      :renderers renderers
+                                      :subscribers subscribers
+                                      :exception-views exception-views
+                                      :traverser traverser
+                                      :root-factory root-factory
+                                      :permits-fn permits-fn
+                                      :csrf-verify-fn csrf-verify-fn)))
+                           (if env-fn
+                               (funcall env-fn rt-handle cancel-tok)
+                               (coalton:call-coalton-function
+                                mer::%make-mer-env rt-handle (%opt-none) cancel-tok eff-locale)))
+                 :dispatch-commit-fn (lambda (req-id ring-req)
+                                       (let* ((ctx (if (car active-ctx-cell)
+                                                       (cdr active-ctx-cell)
+                                                       resolved-ctx))
+                                              (mer-req (coalton:call-coalton-function
+                                                        mer:request-from-ring ring-req ctx)))
+                                         (coalton:call-coalton-function
+                                          mer::%dispatch-and-commit-live-request live-router req-id mer-req))))
+      (funcall body-fn
+               (%make-test-app-client
+                :app-spec app-spec
+                :ring-client rclient
+                :router live-router
+                :default-context resolved-ctx
+                :active-context-cell active-ctx-cell)))))
 
-(defun mer-testing:test-run-effect (client coalton-effect)
-  "Run a Coalton `Effect` on `client`'s cooperative fiber scheduler."
-  (let ((exit-val (effect-internal:scheduler-run-effect
-                   (%test-app-client-scheduler client) coalton-effect (%test-app-client-env client))))
-    (multiple-value-bind (tag payload) (effect-internal:inspect-exit exit-val)
-      (if (eq tag :succeeded) payload (error "test-run-effect failed (~A): ~S" tag payload)))))
+(defmethod effect-ring:test-run-effect ((client %test-app-client) coalton-effect)
+  (effect-ring:test-run-effect (%test-app-client-ring-client client) coalton-effect))
 
 (defun mer-testing:test-call (client fn &rest args)
   "Invoke Coalton effect function FN with ARGS and run the resulting `Effect` on `client`."
@@ -137,115 +109,21 @@
          (eff (apply #'coalton:call-coalton-function callable args)))
     (mer-testing:test-run-effect client eff)))
 
-(defun %resolve-test-path (rt-raw path-or-route)
-  "Resolve a raw path string OR typed route-keyword spec (`:home` or `(:create-order :lang :en)`)
-   via Rust `mandrill-ffi:server-reverse-route-full` (ZERO hardcoded URLs in tests!)."
-  (cond
-    ((stringp path-or-route) path-or-route)
-    ((keywordp path-or-route)
-     (let ((rname (string-downcase (symbol-name path-or-route))))
-       (multiple-value-bind (st url)
-           (effect-server-internal:server-reverse-route-full rt-raw rname)
-         (unless (= st effect-internal:+mandrill-status-ok+)
-           (error "test route reverse failed for ~S (status=~D)" path-or-route st))
-         url)))
-    ((and (consp path-or-route) (keywordp (first path-or-route)))
-     (let ((rname (string-downcase (symbol-name (first path-or-route))))
-           (plist (rest path-or-route)))
-       (unless (evenp (length plist))
-         (error "Typed route spec ~S requires even capture key/value plist" path-or-route))
-       (let ((pairs (loop for (k v) on plist by #'cddr
-                          collect (cons (substitute #\_ #\- (string-downcase (symbol-name k)))
-                                        (cond
-                                          ((stringp v)  v)
-                                          ((keywordp v) (string-downcase (symbol-name v)))
-                                          (t            (princ-to-string v)))))))
-         (multiple-value-bind (st url)
-             (effect-server-internal:server-reverse-route-full rt-raw rname :params pairs)
-           (unless (= st effect-internal:+mandrill-status-ok+)
-             (error "test route reverse failed for ~S (status=~D)" path-or-route st))
-           url))))
-    (t (error "Expected path string or typed route spec (:route :k v ...), got ~S" path-or-route))))
-
-(defun %normalize-test-header-value (hk v)
-  (cond
-    ((null v) nil)
-    ((stringp v) v)
-    ((keywordp v)
-     (if (or (string-equal hk "accept-language")
-             (string-equal hk "content-language")
-             (search "locale" (string-downcase hk)))
-         (effect-server-web:canonicalize-bcp47-keyword v)
-         (string-downcase (symbol-name v))))
-    (t (princ-to-string v))))
-
-(defun %normalize-test-headers (headers)
-  "Normalize either an alist `((name . val) ...)` OR a keyword plist `(:host \"...\" :accept-language :fr-FR)`."
-  (cond
-    ((null headers) nil)
-    ((and (consp headers) (keywordp (first headers)))
-     (unless (evenp (length headers))
-       (error "test-request!: keyword :headers plist must have even length, got ~S" headers))
-     (loop for (k v) on headers by #'cddr
-           for hk = (if (keywordp k) (string-downcase (symbol-name k)) (princ-to-string k))
-           for hv = (%normalize-test-header-value hk v)
-           when hv collect (cons hk hv)))
-    ((listp headers)
-     (loop for pair in headers
-           for k = (car pair)
-           for v = (if (consp (cdr pair)) (cadr pair) (cdr pair))
-           for hk = (if (keywordp k) (string-downcase (symbol-name k)) (princ-to-string k))
-           for hv = (%normalize-test-header-value hk v)
-           when hv collect (cons hk hv)))
-    (t (error "test-request!: :headers must be an alist or keyword plist, got ~S" headers))))
-
-(defun %format-header-alist (alist)
-  (with-output-to-string (out)
-    (dolist (pair alist)
-      (format out "~A: ~A~C~C" (car pair) (cdr pair) #\Return #\Newline))))
-
 (defun mer-testing:test-request! (client method path-or-route &key (query "") headers (body "")
                                                                    (context nil context-supplied))
-  "Inject an in-process synthetic HTTP request through Rust Layer-1 `Pipeline` and `client`'s live router.
-   Accepts a raw path string OR typed route spec (`:menu` / `'(:create-order :lang :en)`),
-   and accepts `:headers` as an alist OR keyword plist `(:host \"...\" :accept-language :fr-FR)`."
-  (let* ((rt-raw (coalton:call-coalton-function effect:runtime-handle-raw
-                                                (%test-app-client-runtime-handle client)))
-         (path (%resolve-test-path rt-raw path-or-route))
-         (norm-headers (%normalize-test-headers headers))
-         (eff-context (if context-supplied context (%test-app-client-default-context client)))
-         (method-str (string-upcase (if (symbolp method) (symbol-name method) method)))
-         (body-octets (if (stringp body) (effect-internal:string->octets body) body)))
-    (multiple-value-bind (inj-st req-id)
-        (effect-server-internal:server-inject-synthetic-request
-         rt-raw method-str path :query query :headers norm-headers :body body-octets)
-      (unless (= inj-st effect-internal:+mandrill-status-ok+)
-        (error "test-request! (~A ~A): inject failed (status=~D)" method-str path inj-st))
-      (multiple-value-bind (snap-st snap) (effect-server-internal:http-request-snapshot rt-raw req-id)
-        (unless (= snap-st effect-internal:+mandrill-status-ok+)
-          (error "test-request! (~A ~A): request-snapshot failed (status=~D)" method-str path snap-st))
-        (let* ((mer-req (%snapshot->mer-request req-id snap (%test-app-client-route-id->name client) eff-context))
-               (resp-val (mer-testing:test-run-effect
-                          client
-                          (coalton:call-coalton-function
-                           mer:dispatch-mer-request (%test-app-client-router client) mer-req))))
-          (mer-testing:test-run-effect
-           client (coalton:call-coalton-function mer::%commit-mer-response-default req-id resp-val))
-          (multiple-value-bind (rst status hdrs-alist body-bytes)
-              (effect-server-internal:server-read-synthetic-response-packed
-               rt-raw req-id
-               :headers-capacity (%test-app-client-headers-cap client)
-               :body-capacity (%test-app-client-body-cap client))
-            (unless (= rst effect-internal:+mandrill-status-ok+)
-              (error "test-request! (~A ~A): read-synthetic-response-packed failed (status=~D)" method-str path rst))
-            (let ((body-str (if body-bytes
-                                (let ((dec (effect-internal:octets->string-checked body-bytes)))
-                                  (if (car dec) (cdr dec) ""))
-                                "")))
-              (%make-test-http-response :status status
-                                        :headers (%format-header-alist hdrs-alist)
-                                        :headers-alist hdrs-alist
-                                        :body body-str))))))))
+  "Inject an in-process synthetic HTTP request through Rust Layer-1 `Pipeline` and `client`'s
+   live MER router via `ring:request!`."
+  (let* ((cell (%test-app-client-active-context-cell client))
+         (prev-has (car cell))
+         (prev-ctx (cdr cell)))
+    (setf (car cell) t
+          (cdr cell) (if context-supplied context (%test-app-client-default-context client)))
+    (unwind-protect
+         (effect-ring:request! (%test-app-client-ring-client client)
+                               method path-or-route
+                               :query query :headers headers :body body)
+      (setf (car cell) prev-has
+            (cdr cell) prev-ctx))))
 
 (defun mer-testing:test-get! (client path-or-route &key (query "") headers (context nil context-supplied))
   (if context-supplied
@@ -256,51 +134,6 @@
   (if context-supplied
       (mer-testing:test-request! client :post path-or-route :query query :headers headers :body body :context context)
       (mer-testing:test-request! client :post path-or-route :query query :headers headers :body body)))
-
-(defun mer-testing:assert-status (resp expected)
-  (unless (= (mer-testing:resp-status resp) expected)
-    (error "Expected HTTP status ~D, got ~D (body: ~S)"
-           expected (mer-testing:resp-status resp) (mer-testing:resp-body resp)))
-  t)
-
-(defun mer-testing:assert-header (resp name expected-substr)
-  "Assert response header NAME (string or keyword) contains EXPECTED-SUBSTR using parsed Rust header pairs."
-  (let ((target (if (keywordp name) (string-downcase (symbol-name name)) (princ-to-string name)))
-        (alist (%test-http-response-headers-alist resp)))
-    (unless (some (lambda (pair)
-                    (and (string-equal (car pair) target)
-                         (search expected-substr (cdr pair))))
-                  alist)
-      (error "Expected header ~A containing ~S, got headers:~%~A"
-             name expected-substr (mer-testing:resp-headers resp))))
-  t)
-
-(defun mer-testing:assert-body (resp expected-substr)
-  (unless (search expected-substr (mer-testing:resp-body resp))
-    (error "Expected response body containing ~S, got:~%~A"
-           expected-substr (mer-testing:resp-body resp)))
-  t)
-
-(defun mer-testing:expect-http (resp &key status headers body not-body)
-  "Assert HTTP status, header substrings, and body/not-body substrings in one call; returns RESP."
-  (when status (mer-testing:assert-status resp status))
-  (when headers
-    (cond
-      ((and (consp headers) (keywordp (first headers)))
-       (loop for (k v) on headers by #'cddr
-             do (mer-testing:assert-header resp k v)))
-      ((listp headers)
-       (dolist (pair headers)
-         (mer-testing:assert-header resp (car pair) (if (consp (cdr pair)) (cadr pair) (cdr pair)))))))
-  (when body
-    (dolist (needle (if (listp body) body (list body)))
-      (mer-testing:assert-body resp needle)))
-  (when not-body
-    (let ((b (mer-testing:resp-body resp)))
-      (dolist (needle (if (listp not-body) not-body (list not-body)))
-        (when (search needle b)
-          (error "Expected response body NOT to contain ~S, got:~%~A" needle b)))))
-  resp)
 
 (defmacro mer-testing:with-test-app ((client-var app-spec &rest keys) &body body)
   `(%call-with-test-app ,app-spec
@@ -333,12 +166,16 @@
           nconc (list k v)))
 
 (defun %call-with-test-db (app-spec body-fn &rest keys
-                           &key db-path (max-conns 4) (locale-default "en-US")
+                           &key db-path (max-conns nil) (locale-default nil)
                                 migrations identity-signing-key (cleanup-p nil cleanup-p-supplied)
                            &allow-other-keys)
   "Open a Turso MVCC pool inside `with-test-app`, optionally migrate & initialize `identity_rs`,
    and guarantee 0-leak teardown."
   (let* ((owned-p (if cleanup-p-supplied cleanup-p (null db-path)))
+         (eff-locale (derive-app-default-locale app-spec locale-default))
+         (eff-max-conns (or max-conns
+                            (getf (mer-app-spec-db-config app-spec) :max-connections)
+                            4))
          (resolved-db (or db-path
                           (format nil "/tmp/mer-test-~D-~D.db"
                                   (get-universal-time) (random 1000000))))
@@ -358,12 +195,12 @@
                          (when identity-signing-key
                            (let* ((rt-raw (coalton:call-coalton-function
                                            effect:runtime-handle-raw
-                                           (%test-app-client-runtime-handle client)))
+                                           (mer-testing:test-app-runtime client)))
                                   (pool-id (coalton:call-coalton-function effect-sql:sql-pool-id pool))
                                   (key-octets (if (stringp identity-signing-key)
                                                   (effect-internal:string->octets identity-signing-key)
                                                   identity-signing-key))
-                                  (ist (effect-server-identity-internal:identity-init rt-raw pool-id key-octets)))
+                                  (ist (init-app-identity-runtime! rt-raw pool-id key-octets app-spec)))
                              (unless (= ist effect-internal:+mandrill-status-ok+)
                                (error "with-test-db: identity-init failed (status=~D)" ist))))
                          (funcall body-fn client pool))
@@ -374,7 +211,7 @@
                 :env-fn (lambda (rt cancel)
                           (let ((pair (coalton:call-coalton-function
                                        #'mer-testing::%test-open-mvcc-pool
-                                       rt cancel resolved-db max-conns locale-default)))
+                                       rt cancel resolved-db eff-max-conns eff-locale)))
                             (setf pool (coalton:call-coalton-function #'coalton-prelude:fst pair))
                             (coalton:call-coalton-function #'coalton-prelude:snd pair)))
                 app-keys)
@@ -421,8 +258,8 @@
   "Mint a method+URI-bound `identity_rs` CSRF token for COOKIE against METHOD and
    TARGET-URI-OR-ROUTE (raw URI string OR typed route spec `'(:create-order :lang :en)`)."
   (let* ((rt-raw (coalton:call-coalton-function effect:runtime-handle-raw
-                                                (%test-app-client-runtime-handle client)))
-         (target-uri (%resolve-test-path rt-raw target-uri-or-route))
+                                                (mer-testing:test-app-runtime client)))
+         (target-uri (effect-ring-internal::%resolve-ring-test-path rt-raw target-uri-or-route))
          (budget (mer-app-spec-budget-plist (%test-app-client-app-spec client)))
          (method-str (string-upcase (if (symbolp method) (symbol-name method) method))))
     (mer-testing:test-run-effect
@@ -440,7 +277,7 @@
 
 (defmacro mer-testing:def-smoke-suite (name (&rest lambda-list) &body body)
   "Define a smoke-test entrypoint NAME and auto-run it at load time unless
-   `mer-cli:*skip-smoke-autorun*` (or `cl-user::*mer-skip-smoke-autorun*`) is true."
+   `mer-cli:skip-smoke-autorun-p` is true."
   (let ((autorun-ok-p (or (null lambda-list)
                           (member (first lambda-list) '(&key &optional &rest) :test #'eq))))
     (effect-internal:maybe-wrap-export

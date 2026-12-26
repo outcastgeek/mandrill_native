@@ -427,53 +427,62 @@ Returns `:done` or `:suspended`."
             (push (make-k-ensuring :finalizer (node-ensuring-finalizer current)) stack)
             (setf current (unwrap-effect (node-ensuring-source current))))
            (node-suspend-op
-            (let ((sched (fiber-state-scheduler fiber)))
-              (if (null sched)
-                  (setf exit-val (make-exit-defected
-                                  "Async runtime operation requires an active FiberScheduler")
-                        current nil)
-                  (let* ((op-id (scheduler-next-op-id sched))
-                         (cancel-tok (fiber-state-cancel-token fiber))
-                         (interruptible-p (zerop (fiber-state-uninterruptible-depth fiber)))
-                         (cancel-lid nil)
-                         (resume-once nil))
-                    ;; Save trampoline state BEFORE exposing op-id to Rust EventRing!
-                    (bt:with-lock-held ((fiber-state-lock fiber))
-                      (setf (fiber-state-current fiber) nil
-                            (fiber-state-exit-val fiber) nil
-                            (fiber-state-stack fiber) stack
-                            (fiber-state-status fiber) :suspended))
-                    (setf resume-once
-                          (%make-once-resumer
-                           fiber
-                           (lambda (kind)
-                             (declare (ignore kind))
-                             (cancellation-unregister-listener cancel-tok cancel-lid)
-                             (bt:with-lock-held ((%sched-op-lock sched))
-                               (remhash op-id (%sched-op-table sched))))))
-                    (let ((pending (make-pending-op :fiber fiber
-                                                    :resume-once resume-once
-                                                    :cancel-listener-id nil)))
-                      ;; Register pending op BEFORE submitting to Rust so fast completions never race!
-                      (bt:with-lock-held ((%sched-op-lock sched))
-                        (setf (gethash op-id (%sched-op-table sched)) pending))
-                      (when interruptible-p
-                        (setf cancel-lid
-                              (cancellation-register-listener
-                               cancel-tok
-                               (lambda ()
-                                 (funcall resume-once :interrupted nil))))
-                        (setf (pending-op-cancel-listener-id pending) cancel-lid))
-                      (handler-case
-                          (let ((status (funcall (node-suspend-op-submit-fn current)
-                                                 (fiber-state-env fiber)
-                                                 op-id)))
-                            (unless (ffi-status-ok-p status)
-                              (funcall resume-once :succeeded
-                                       (%build-error-async-event op-id status))))
-                        (error (c)
-                          (funcall resume-once :defected (princ-to-string c)))))
-                    (return :suspended)))))
+            (let ((sched (fiber-state-scheduler fiber))
+                  (cancel-tok (fiber-state-cancel-token fiber))
+                  (interruptible-p (zerop (fiber-state-uninterruptible-depth fiber))))
+              (cond
+                ((null sched)
+                 (setf exit-val (make-exit-defected
+                                 "Async runtime operation requires an active FiberScheduler")
+                       current nil))
+                ;; ACL2 Domain 7 (`pre-cancelled-fiber-never-submits-ffi-op`):
+                ;; never register or submit an FFI op when cancellation already fired!
+                ((and interruptible-p (cancellation-cancelled-p cancel-tok))
+                 (setf exit-val (make-exit-interrupted)
+                       current nil))
+                (t
+                 (let* ((op-id (scheduler-next-op-id sched))
+                        (cancel-lid nil)
+                        (resume-once nil))
+                   ;; Save trampoline state BEFORE exposing op-id to Rust EventRing!
+                   (bt:with-lock-held ((fiber-state-lock fiber))
+                     (setf (fiber-state-current fiber) nil
+                           (fiber-state-exit-val fiber) nil
+                           (fiber-state-stack fiber) stack
+                           (fiber-state-status fiber) :suspended))
+                   (setf resume-once
+                         (%make-once-resumer
+                          fiber
+                          (lambda (kind)
+                            (declare (ignore kind))
+                            (cancellation-unregister-listener cancel-tok cancel-lid)
+                            (bt:with-lock-held ((%sched-op-lock sched))
+                              (remhash op-id (%sched-op-table sched))))))
+                   (let ((pending (make-pending-op :fiber fiber
+                                                   :resume-once resume-once
+                                                   :cancel-listener-id nil)))
+                     ;; Register pending op BEFORE submitting to Rust so fast completions never race!
+                     (bt:with-lock-held ((%sched-op-lock sched))
+                       (setf (gethash op-id (%sched-op-table sched)) pending))
+                     (when interruptible-p
+                       (setf cancel-lid
+                             (cancellation-register-listener
+                              cancel-tok
+                              (lambda ()
+                                (funcall resume-once :interrupted nil))))
+                       (setf (pending-op-cancel-listener-id pending) cancel-lid))
+                     ;; Re-check cancellation in case cancel-tok fired synchronously during listener registration!
+                     (unless (and interruptible-p (cancellation-cancelled-p cancel-tok))
+                       (handler-case
+                           (let ((status (funcall (node-suspend-op-submit-fn current)
+                                                  (fiber-state-env fiber)
+                                                  op-id)))
+                             (unless (ffi-status-ok-p status)
+                               (funcall resume-once :succeeded
+                                        (%build-error-async-event op-id status))))
+                         (error (c)
+                           (funcall resume-once :defected (princ-to-string c))))))
+                   (return :suspended))))))
            (node-suspend-wait
             (let* ((cancel-tok (fiber-state-cancel-token fiber))
                    (interruptible-p (zerop (fiber-state-uninterruptible-depth fiber)))
@@ -591,16 +600,32 @@ Returns `:done` or `:suspended`."
   "Execute `eff` synchronously with environment `env` and a fresh `CancellationToken`."
   (run-effect-sync-cancellable eff env (make-cancellation-token)))
 
-(defun %event-needs-payload-release-p (kind resource-id payload-len)
-  (and (> resource-id 0)
-       (or (> payload-len 0)
-           (= kind mandrill-ffi:+mandrill-event-rayon-cpu-complete+)
-           (= kind mandrill-ffi:+mandrill-event-cms-reply-complete+)
-           (= kind mandrill-ffi:+mandrill-event-blocking-op-complete+)
-           (= kind mandrill-ffi:+mandrill-event-http-client-complete+))))
+(defun %release-orphaned-event-resource! (rt-handle kind flags op-id resource-id payload-len)
+  "Release the exact Rust handle attached to an orphaned/cancelled async completion
+using the ACL2 Domain 7 guard-verified kernel `orphan-event-cleanup-action`."
+  (when rt-handle
+    (let ((act (mandrill-formal-kernels:orphan-event-cleanup-action
+                kind flags op-id resource-id payload-len)))
+      (case act
+        (:release-payload
+         (ignore-errors (ffi-event-release-payload rt-handle resource-id)))
+        (:release-http-client
+         (ignore-errors (mandrill-ffi:effect-http-client-release rt-handle resource-id)))
+        (:release-identity-outcome
+         (ignore-errors (mandrill-ffi:identity-auth-outcome-release rt-handle resource-id)))
+        (:release-sql-rowset
+         (ignore-errors (mandrill-ffi:sql-rowset-release rt-handle resource-id)))
+        (:rollback-sql-tx
+         (ignore-errors (mandrill-ffi:sql-tx-rollback rt-handle resource-id)))
+        (:take-sql-exec-summary
+         (ignore-errors (mandrill-ffi:sql-take-exec-summary rt-handle op-id)))
+        (:take-sql-migration-plan
+         (ignore-errors (mandrill-ffi:sql-take-migration-plan rt-handle resource-id)))
+        (otherwise nil)))))
 
 (defun %scheduler-dispatch-event (sched ev)
   (let ((kind (mandrill-ffi:runtime-event-kind ev))
+        (flags (mandrill-ffi:runtime-event-flags ev))
         (op-id (mandrill-ffi:runtime-event-op-id ev))
         (resource-id (mandrill-ffi:runtime-event-resource-id ev))
         (payload-len (mandrill-ffi:runtime-event-payload-len ev)))
@@ -627,16 +652,12 @@ Returns `:done` or `:suspended`."
          (if pending
              (let ((async-ev (%build-coalton-async-event ev)))
                (unless (funcall (pending-op-resume-once pending) :succeeded async-ev)
-                 ;; Late completion after fiber already cancelled/interrupted -> release Rust payload!
-                 (when (and (%sched-runtime-handle sched)
-                            (%event-needs-payload-release-p kind resource-id payload-len))
-                   (ignore-errors
-                     (ffi-event-release-payload (%sched-runtime-handle sched) resource-id)))))
-             ;; Waiter already cancelled before event arrived -> release Rust payload!
-             (when (and (%sched-runtime-handle sched)
-                        (%event-needs-payload-release-p kind resource-id payload-len))
-               (ignore-errors
-                 (ffi-event-release-payload (%sched-runtime-handle sched) resource-id))))))
+                 ;; Late completion after fiber already cancelled/interrupted -> exact typed Rust release!
+                 (%release-orphaned-event-resource!
+                  (%sched-runtime-handle sched) kind flags op-id resource-id payload-len)))
+             ;; Waiter already cancelled before event arrived -> exact typed Rust release!
+             (%release-orphaned-event-resource!
+              (%sched-runtime-handle sched) kind flags op-id resource-id payload-len))))
       (t
        (let ((handler (bt:with-lock-held ((%sched-lock sched))
                         (%sched-unsolicited-handler sched))))

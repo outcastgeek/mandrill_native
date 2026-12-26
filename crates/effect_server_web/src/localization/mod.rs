@@ -11,7 +11,7 @@ mod reload;
 
 pub use catalog::{
     Catalog, CatalogDefinition, CatalogLimits, CatalogResource, Contract, CultureId, CultureSet,
-    MissingMessage,
+    MissingMessage, flatten_json_catalog, negotiate_accept_language,
 };
 pub use message::{
     ArgumentList, ArgumentValue, BoundMessage, Message, MessageContract, NamedArgument, Template,

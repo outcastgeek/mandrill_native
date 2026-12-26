@@ -79,17 +79,24 @@ impl ResourceValidators {
             headers.typed_insert(LastModified::from(modified));
         }
     }
-    /// Evaluate If-Match, If-Unmodified-Since, If-None-Match, If-Modified-Since in protocol order.
+    /// Evaluate If-Match, If-Unmodified-Since, If-None-Match, If-Modified-Since in protocol order
+    /// directly against an HTTP `Method` and `HeaderMap`.
     /// Malformed tag syntax is typed; invalid dates are ignored as RFC 9110 requires.
     ///
     /// # Errors
     ///
     /// Propagates malformed entity-tag condition or singleton-header decoding
     /// errors. Invalid date conditions remain ignored in protocol order.
-    pub fn evaluate(&self, request: &Request) -> Result<ConditionalOutcome, ServerError> {
-        validate_tag_condition(request, &http::header::IF_MATCH)?;
-        validate_tag_condition(request, &http::header::IF_NONE_MATCH)?;
-        let matched = request.typed_header::<IfMatch>()?;
+    pub fn evaluate_headers(
+        &self,
+        method: &Method,
+        headers: &HeaderMap,
+    ) -> Result<ConditionalOutcome, ServerError> {
+        validate_tag_condition_headers(headers, &http::header::IF_MATCH)?;
+        validate_tag_condition_headers(headers, &http::header::IF_NONE_MATCH)?;
+        let matched = headers
+            .typed_try_get::<IfMatch>()
+            .map_err(|_| ServerError::Invalid("if-match".into()))?;
         if let Some(condition) = matched {
             let passes = self.exists
                 && (condition.is_any()
@@ -101,17 +108,19 @@ impl ResourceValidators {
                 return Ok(ConditionalOutcome::PreconditionFailed);
             }
         } else if let (Ok(Some(condition)), Some(modified)) = (
-            request.typed_header::<IfUnmodifiedSince>(),
+            headers.typed_try_get::<IfUnmodifiedSince>(),
             self.last_modified,
         ) && self.exists
             && !condition.precondition_passes(modified)
         {
             return Ok(ConditionalOutcome::PreconditionFailed);
         }
-        let retrieval = matches!(*request.method(), Method::GET | Method::HEAD);
-        if let Some(condition) = request.typed_header::<IfNoneMatch>()? {
-            let wildcard = request
-                .headers()
+        let retrieval = matches!(*method, Method::GET | Method::HEAD);
+        if let Some(condition) = headers
+            .typed_try_get::<IfNoneMatch>()
+            .map_err(|_| ServerError::Invalid("if-none-match".into()))?
+        {
+            let wildcard = headers
                 .get_all(http::header::IF_NONE_MATCH)
                 .iter()
                 .any(|value| value.as_bytes() == b"*");
@@ -130,7 +139,7 @@ impl ResourceValidators {
             }
         } else if retrieval
             && let (Ok(Some(condition)), Some(modified)) = (
-                request.typed_header::<IfModifiedSince>(),
+                headers.typed_try_get::<IfModifiedSince>(),
                 self.last_modified,
             )
             && self.exists
@@ -140,10 +149,49 @@ impl ResourceValidators {
         }
         Ok(ConditionalOutcome::Proceed)
     }
+
+    /// Evaluate If-Match, If-Unmodified-Since, If-None-Match, If-Modified-Since in protocol order.
+    /// Malformed tag syntax is typed; invalid dates are ignored as RFC 9110 requires.
+    ///
+    /// # Errors
+    ///
+    /// Propagates malformed entity-tag condition or singleton-header decoding
+    /// errors. Invalid date conditions remain ignored in protocol order.
+    pub fn evaluate(&self, request: &Request) -> Result<ConditionalOutcome, ServerError> {
+        self.evaluate_headers(request.method(), request.headers())
+    }
+}
+
+/// Evaluate an RFC 9110 §13.1.2 `If-None-Match` header value against a validated `ETag`
+/// using the authoritative [`ResourceValidators::evaluate_headers`] evaluator.
+///
+/// # Errors
+/// Returns `ServerError::Invalid` when `header_value` contains malformed entity-tag syntax.
+pub fn if_none_match_matches(header_value: &str, etag: &ETag) -> Result<bool, ServerError> {
+    let trimmed = header_value.trim();
+    if trimmed.is_empty() {
+        return Ok(false);
+    }
+    let hv = http::HeaderValue::from_str(trimmed)
+        .map_err(|_| ServerError::Invalid("if-none-match".into()))?;
+    let mut headers = HeaderMap::new();
+    headers.insert(http::header::IF_NONE_MATCH, hv);
+    let validators = ResourceValidators {
+        exists: true,
+        etag: Some(etag.clone()),
+        last_modified: None,
+    };
+    Ok(matches!(
+        validators.evaluate_headers(&Method::GET, &headers)?,
+        ConditionalOutcome::NotModified
+    ))
 }
 
 /// Validate every entity-tag list member using the native `ETag` parser, retaining quoted commas.
-fn validate_tag_condition(request: &Request, name: &http::HeaderName) -> Result<(), ServerError> {
+fn validate_tag_condition_headers(
+    headers: &HeaderMap,
+    name: &http::HeaderName,
+) -> Result<(), ServerError> {
     let invalid = || ServerError::Invalid(name.as_str().to_owned());
     let mut last_was_wildcard = None;
     let mut validate = |value: &str| -> Result<(), ServerError> {
@@ -158,7 +206,7 @@ fn validate_tag_condition(request: &Request, name: &http::HeaderName) -> Result<
         last_was_wildcard = Some(wildcard);
         Ok(())
     };
-    for value in request.headers().get_all(name) {
+    for value in headers.get_all(name) {
         let value = value.to_str().map_err(|_| invalid())?;
         let mut quoted = false;
         let mut start = 0;

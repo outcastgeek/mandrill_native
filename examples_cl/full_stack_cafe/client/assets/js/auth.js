@@ -1,20 +1,26 @@
 import {
   localePath,
+  message,
   notifyError,
   notifySuccess,
   onUiButtonAction,
   readJsonSafe,
+  rememberCsrfToken,
+  serverErrorText,
   signOutAndRedirect,
 } from "./ui_boot.js";
 import { initCafeAgent } from "./cafe_agent.js";
 
 window.__cafeAuthReady = true;
 
-function resolveNextTarget() {
+function resolveNextTarget(serverRedirect = "") {
   const params = new URLSearchParams(window.location.search);
   const next = params.get("next") || "";
   if (next.startsWith("/") && !next.startsWith("//")) {
     return next;
+  }
+  if (serverRedirect.startsWith("/") && !serverRedirect.startsWith("//")) {
+    return serverRedirect;
   }
   return localePath("/pickup");
 }
@@ -43,10 +49,11 @@ function initAuthForms() {
   const regForm = document.getElementById("register-form");
   const loginSubmitBtn = document.getElementById("login-submit-btn");
   const regSubmitBtn = document.getElementById("reg-submit-btn");
-  const fillBtn = document.getElementById("fill-demo-btn");
   const logoutBtn = document.getElementById("auth-logout-btn");
   const loginStatus = document.getElementById("login-status");
   const regStatus = document.getElementById("register-status");
+  const loginUsername = document.getElementById("login-username");
+  const loginPassword = document.getElementById("login-password");
 
   function showStatus(el, msg, ok) {
     if (!el) return;
@@ -54,15 +61,11 @@ function initAuthForms() {
     el.className = `status-msg show ${ok ? "ok" : "err"}`;
   }
 
-  onUiButtonAction(fillBtn, () => {
-    setFieldValue("login-username-wrap", "login-username", "cafe_operator");
-    setFieldValue("login-password-wrap", "login-password", "CafeOperator-2026!");
-    showStatus(
-      loginStatus,
-      "Filled demo operator credentials. Click Sign In to authenticate.",
-      true,
-    );
-  });
+  function markInvalid(input, invalid) {
+    if (!input) return;
+    if (invalid) input.setAttribute("aria-invalid", "true");
+    else input.removeAttribute("aria-invalid");
+  }
 
   if (loginForm) {
     loginForm.addEventListener("submit", async (ev) => {
@@ -70,37 +73,32 @@ function initAuthForms() {
       const username = readFieldValue("login-username-wrap", "login-username").trim();
       const password = readFieldValue("login-password-wrap", "login-password");
       if (loginSubmitBtn) loginSubmitBtn.disabled = true;
-      showStatus(loginStatus, "Signing in...", true);
+      showStatus(loginStatus, message("client_auth_signing_in"), true);
+      markInvalid(loginUsername, false);
+      markInvalid(loginPassword, false);
       try {
         const resp = await fetch("/identity/login", {
           method: "POST",
           credentials: "same-origin",
-          headers: { "Content-Type": "application/json" },
+          headers: { "Content-Type": "application/json", "Accept": "application/json" },
           body: JSON.stringify({ username, password }),
         });
         const data = await readJsonSafe(resp);
         if (!resp.ok || !data.authenticated) {
-          const msg = `Sign-in failed (${resp.status}): ${data.error || "invalid credentials"}`;
-          showStatus(loginStatus, msg, false);
-          notifyError("Sign-in failed", data.error || "Invalid credentials");
+          const detail = serverErrorText(data, resp.status);
+          showStatus(loginStatus, `${message("client_auth_signin_failed")}: ${detail}`, false);
+          notifyError(message("client_auth_signin_failed"), detail);
+          markInvalid(loginPassword, true);
           return;
         }
-        if (data.csrf_token) {
-          sessionStorage.setItem("cafe_csrf_token", data.csrf_token);
-        }
-        const dest = resolveNextTarget();
-        showStatus(
-          loginStatus,
-          `Signed in as ${data.username}! Redirecting to ${dest}...`,
-          true,
-        );
-        notifySuccess(`Welcome back, ${data.username}`);
-        setTimeout(() => {
-          window.location.href = dest;
-        }, 450);
-      } catch (err) {
-        showStatus(loginStatus, `Network error: ${String(err)}`, false);
-        notifyError("Network error", String(err));
+        rememberCsrfToken("/orders", "POST", data.csrf_token || "");
+        const dest = resolveNextTarget(data.redirect || "");
+        showStatus(loginStatus, message("client_auth_signed_in_redirect", { user: data.username, dest }), true);
+        notifySuccess(message("client_auth_welcome_back", { user: data.username }));
+        window.location.href = dest;
+      } catch {
+        showStatus(loginStatus, message("client_network_error"), false);
+        notifyError(message("client_network_error"));
       } finally {
         if (loginSubmitBtn) loginSubmitBtn.disabled = false;
       }
@@ -113,19 +111,19 @@ function initAuthForms() {
       const username = readFieldValue("reg-username-wrap", "reg-username").trim();
       const password = readFieldValue("reg-password-wrap", "reg-password");
       if (regSubmitBtn) regSubmitBtn.disabled = true;
-      showStatus(regStatus, "Registering customer account...", true);
+      showStatus(regStatus, message("client_auth_registering"), true);
       try {
         const resp = await fetch("/identity/register", {
           method: "POST",
           credentials: "same-origin",
-          headers: { "Content-Type": "application/json" },
+          headers: { "Content-Type": "application/json", "Accept": "application/json" },
           body: JSON.stringify({ username, password }),
         });
         const data = await readJsonSafe(resp);
         if (!resp.ok || !data.registered) {
-          const msg = `Registration failed (${resp.status}): ${data.error || "error"}`;
-          showStatus(regStatus, msg, false);
-          notifyError("Registration failed", data.error || "error");
+          const detail = serverErrorText(data, resp.status);
+          showStatus(regStatus, `${message("client_auth_registration_failed")}: ${detail}`, false);
+          notifyError(message("client_auth_registration_failed"), detail);
           return;
         }
         setFieldValue("login-username-wrap", "login-username", username);
@@ -133,13 +131,13 @@ function initAuthForms() {
         if (authTabs?.api?.setValue) authTabs.api.setValue("signin");
         showStatus(
           loginStatus,
-          `Created ${data.username} (${data.role})! Credentials ready to Sign In.`,
+          message("client_auth_created_ready", { user: data.username }),
           true,
         );
-        notifySuccess("Account created", `Ready to sign in as ${data.username}`);
-      } catch (err) {
-        showStatus(regStatus, `Network error: ${String(err)}`, false);
-        notifyError("Network error", String(err));
+        notifySuccess(message("client_auth_account_created"), data.username);
+      } catch {
+        showStatus(regStatus, message("client_network_error"), false);
+        notifyError(message("client_network_error"));
       } finally {
         if (regSubmitBtn) regSubmitBtn.disabled = false;
       }

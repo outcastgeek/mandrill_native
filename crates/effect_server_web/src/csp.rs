@@ -77,6 +77,34 @@ impl CspDirective {
             Self::ReportTo => "report-to",
         }
     }
+    /// Parse a standardized CSP Level 3 directive name (ASCII case-insensitive).
+    ///
+    /// # Errors
+    /// Returns `WebError::Configuration` for unrecognized directive names.
+    pub fn from_name(name: &str) -> Result<Self, WebError> {
+        match name.to_ascii_lowercase().as_str() {
+            "default-src" => Ok(Self::DefaultSrc),
+            "script-src" => Ok(Self::ScriptSrc),
+            "style-src" => Ok(Self::StyleSrc),
+            "img-src" => Ok(Self::ImgSrc),
+            "font-src" => Ok(Self::FontSrc),
+            "connect-src" => Ok(Self::ConnectSrc),
+            "media-src" => Ok(Self::MediaSrc),
+            "object-src" => Ok(Self::ObjectSrc),
+            "frame-src" => Ok(Self::FrameSrc),
+            "worker-src" => Ok(Self::WorkerSrc),
+            "frame-ancestors" => Ok(Self::FrameAncestors),
+            "base-uri" => Ok(Self::BaseUri),
+            "form-action" => Ok(Self::FormAction),
+            "upgrade-insecure-requests" => Ok(Self::UpgradeInsecureRequests),
+            "block-all-mixed-content" => Ok(Self::BlockAllMixedContent),
+            "sandbox" => Ok(Self::Sandbox),
+            "report-uri" => Ok(Self::ReportUri),
+            "report-to" => Ok(Self::ReportTo),
+            _ => Err(WebError::Configuration("CSP directive".into())),
+        }
+    }
+
     /// Whether this protocol directive accepts no values.
     const fn flag(self) -> bool {
         matches!(
@@ -129,6 +157,23 @@ impl CspSource {
         }
         HeaderValue::from_str(&value).map_err(|_| WebError::Configuration("CSP source".into()))?;
         Ok(Self::Native(CspToken(value)))
+    }
+
+    /// Parse a single CSP Level 3 source token (`'none'`, `'self'`, `'nonce'`, `'unsafe-inline'`,
+    /// `'unsafe-eval'`, `'strict-dynamic'`, or a validated native source token).
+    ///
+    /// # Errors
+    /// Returns `WebError::Configuration` if the source token is invalid.
+    pub fn parse(token: &str) -> Result<Self, WebError> {
+        match token {
+            "'none'" => Ok(Self::None),
+            "'self'" => Ok(Self::SelfOrigin),
+            "'nonce'" | "'nonce-{nonce}'" | "{nonce}" => Ok(Self::Nonce),
+            "'unsafe-inline'" => Ok(Self::UnsafeInline),
+            "'unsafe-eval'" => Ok(Self::UnsafeEval),
+            "'strict-dynamic'" => Ok(Self::StrictDynamic),
+            other => Self::native(other),
+        }
     }
 }
 /// Validated native token. Its private payload prevents bypassing delimiter and
@@ -261,6 +306,75 @@ impl Csp {
             directives: BTreeMap::new(),
             cached_static: OnceLock::new(),
         }
+    }
+
+    /// Parse a semicolon-separated CSP Level 3 policy string into a validated [`Csp`]
+    /// (rejecting empty policies, unknown directives, invalid tokens, or duplicate directives).
+    ///
+    /// # Errors
+    /// Returns `WebError::Configuration` on any invalid or duplicate directive/source.
+    pub fn parse(raw: &str) -> Result<Self, WebError> {
+        let mut directives = BTreeMap::new();
+        let mut count = 0usize;
+        for segment in raw.split(';') {
+            let trimmed = segment.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let mut tokens = trimmed.split_ascii_whitespace();
+            let Some(name_raw) = tokens.next() else {
+                return Err(WebError::Configuration("CSP directive".into()));
+            };
+            let directive = CspDirective::from_name(name_raw)?;
+            let mut sources = Vec::new();
+            for tok in tokens {
+                sources.push(CspSource::parse(tok)?);
+            }
+            let source_list = if sources.is_empty() {
+                CspSources::flag()
+            } else {
+                CspSources::new(sources)?
+            };
+            Self::check(directive, &source_list)?;
+            if directives.insert(directive, source_list).is_some() {
+                return Err(WebError::Configuration("duplicate CSP directive".into()));
+            }
+            count += 1;
+        }
+        if count == 0 {
+            return Err(WebError::Configuration("empty CSP".into()));
+        }
+        Ok(Self {
+            directives,
+            cached_static: OnceLock::new(),
+        })
+    }
+
+    /// Return a cloned policy guaranteed to include `'self'` and `'nonce'` in `script-src`
+    /// whenever the policy does not already bind a per-response nonce.
+    ///
+    /// # Errors
+    /// Returns `WebError::Configuration` if `script-src` holds an exclusive `'none'` source.
+    pub fn ensure_script_nonce(&self) -> Result<Self, WebError> {
+        if self.needs_nonce() {
+            return Ok(self.clone());
+        }
+        let mut combined = self
+            .directives
+            .get(&CspDirective::ScriptSrc)
+            .map_or_default(|s| s.values.to_vec());
+        if !combined.contains(&CspSource::SelfOrigin) {
+            combined.push(CspSource::SelfOrigin);
+        }
+        combined.push(CspSource::Nonce);
+        let sources = CspSources::new(combined)?;
+        Self::check(CspDirective::ScriptSrc, &sources)?;
+        let mut directives = self.directives.clone();
+        directives.insert(CspDirective::ScriptSrc, sources);
+        Ok(Self {
+            directives,
+            cached_static: OnceLock::new(),
+        })
     }
     /// Insert a directive once. Replacing an existing directive must be explicit.
     ///

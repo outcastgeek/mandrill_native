@@ -47,6 +47,12 @@
 (def-rt-cfun "mandrill_otel_read_recent_logs" %otel-read-recent-logs
   ((runtime :pointer) (out-ptr :pointer) (out-cap mandrill-usize) (out-len :pointer)))
 
+(def-rt-cfun "mandrill_otel_configure_tracing" %otel-configure-tracing
+  ((runtime :pointer) (filter-ptr :pointer) (filter-len mandrill-usize) (flags :uint32)))
+
+(def-rt-cfun "mandrill_runtime_inflight_ops" %runtime-inflight-ops
+  ((runtime :pointer) (out-ptr :pointer) (out-cap mandrill-usize) (out-len :pointer)))
+
 ;; W3C Trace Context Level 1 §3.2 canonical `traceparent` length (`00-<32 hex>-<16 hex>-<2 hex>` = 55 ASCII bytes).
 (defconstant +w3c-traceparent-bytes+ 55)
 
@@ -118,3 +124,16 @@
   (call-with-resizable-out-string capacity
     (lambda (out-ptr out-cap out-len)
       (%otel-read-recent-logs runtime out-ptr out-cap out-len))))
+
+(defun otel-configure-tracing (runtime filter-directives &key (trace-event-ring nil))
+  "Dynamically reload Rust `tracing_subscriber::EnvFilter` directives (e.g.
+\"effect_server=debug,effect_sql=trace,mandrill_runtime=debug\") and optionally enable
+`EventRing` enqueue/dequeue tracing (`flags` bit 0)."
+  (with-utf8-foreign-slice (f-ptr f-len (or filter-directives ""))
+    (%otel-configure-tracing runtime f-ptr f-len (if trace-event-ring 1 0))))
+
+(defun runtime-inflight-ops (runtime &key (capacity 0))
+  "Read a TSV snapshot of currently in-flight Rust `EventRing` operations."
+  (call-with-resizable-out-string capacity
+    (lambda (out-ptr out-cap out-len)
+      (%runtime-inflight-ops runtime out-ptr out-cap out-len))))

@@ -1,10 +1,14 @@
 //! Exact fresh-partition demand accounting over `RegionAllocator::fresh_partition_capacity`.
 
-use effect::memory::{Bytes, FramePool, MemoryError, RegionAllocator, RegionalOwner, SlotPool};
-use effect::{
-    PreparedLatch, PreparedOneshotPool, PreparedPayloadPool, PreparedQueue, PreparedQueueCapacity,
-    PreparedWatchPool, QueueCapacity,
+use effect::memory::{
+    Bytes, FixedIndex, FramePool, MemoryError, RegionAllocator, RegionalOwner, RunFrames, SlotPool,
 };
+use effect::{
+    PreparedCleanupPool, PreparedLatch, PreparedOneshotPool, PreparedPanicConfig,
+    PreparedPanicPool, PreparedPayloadPool, PreparedQueue, PreparedQueueCapacity,
+    PreparedWatchPool, ProviderAdmission, QueueCapacity,
+};
+use std::num::NonZeroUsize;
 use std::alloc::Layout;
 use std::mem::{align_of, size_of};
 
@@ -110,6 +114,9 @@ impl PartitionDemand {
 
 /// Combine a slice of layouts into the minimal padded envelope layout that satisfies
 /// every element's size and alignment requirements.
+///
+/// # Errors
+/// Returns `MemoryError::InvalidLayout` if the padded envelope exceeds layout limits.
 pub fn layout_envelope(layouts: &[Layout]) -> Result<Layout, MemoryError> {
     let mut max_size = 0usize;
     let mut max_align = 1usize;
@@ -123,6 +130,9 @@ pub fn layout_envelope(layouts: &[Layout]) -> Result<Layout, MemoryError> {
 }
 
 /// Exact sequential charge for a `PreparedCancellationPool` (detached cancellation states).
+///
+/// # Errors
+/// Returns `MemoryError` if cancellation storage demand or arithmetic overflows.
 pub fn prepared_cancellation_pool_demand(
     states: usize,
     listeners_per_state: usize,
@@ -142,6 +152,9 @@ pub fn prepared_cancellation_pool_demand(
 
 /// Exact worst-case sequential charge for one allocation of `layout` in a `RegionAllocator`
 /// partition, derived strictly from `RegionAllocator::fresh_partition_capacity` and `align_of::<usize>()`.
+///
+/// # Errors
+/// Returns `MemoryError` if the layout is invalid or charge arithmetic overflows.
 pub fn sequential_allocation_charge(layout: Layout) -> Result<Bytes, MemoryError> {
     if layout.size() == 0 {
         return Ok(Bytes::new(0));
@@ -188,6 +201,9 @@ fn align_up(size: usize, align: usize) -> Result<usize, MemoryError> {
 }
 
 /// Exact sequential charge for a `SlotPool<T>` of `count` slots.
+///
+/// # Errors
+/// Returns `MemoryError` if pool storage layout or arithmetic overflows.
 pub fn slot_pool_demand<T>(count: usize) -> Result<PartitionDemand, MemoryError> {
     let size = SlotPool::<T>::storage_bytes(count)?.get();
     let align = align_of::<T>().max(align_of::<usize>());
@@ -196,17 +212,26 @@ pub fn slot_pool_demand<T>(count: usize) -> Result<PartitionDemand, MemoryError>
 }
 
 /// Exact sequential charge for a `FixedVector<T>` of `capacity` elements.
+///
+/// # Errors
+/// Returns `MemoryError` if array layout or arithmetic overflows.
 pub fn fixed_vector_demand<T>(capacity: usize) -> Result<PartitionDemand, MemoryError> {
     let layout = Layout::array::<T>(capacity).map_err(|_| MemoryError::InvalidLayout)?;
     PartitionDemand::for_layout(layout)
 }
 
 /// Exact sequential charge for one `RegionalOwner<T, RegionAllocator<'static>>`.
+///
+/// # Errors
+/// Returns `MemoryError` if layout charge arithmetic overflows.
 pub fn regional_owner_demand<T>() -> Result<PartitionDemand, MemoryError> {
     PartitionDemand::for_layout(RegionalOwner::<T, RegionAllocator<'static>>::layout())
 }
 
 /// Exact sequential charge for a `FramePool` with `count` frames of `layout` and `0` return listeners.
+///
+/// # Errors
+/// Returns `MemoryError` if frame pool storage layout or arithmetic overflows.
 pub fn frame_pool_demand(count: usize, layout: Layout) -> Result<PartitionDemand, MemoryError> {
     let total_payload = FramePool::storage_bytes(count, layout)?.get();
     let frames_payload = layout
@@ -223,6 +248,9 @@ pub fn frame_pool_demand(count: usize, layout: Layout) -> Result<PartitionDemand
 
 /// Exact sequential charge for one `PreparedLatch` with `listeners` listeners.
 /// (`PreparedLatch::prepare` allocates 1 `SlotPool<PreparedLatchState>` + 1 `Event` = 3 word-aligned slabs.)
+///
+/// # Errors
+/// Returns `MemoryError` if latch storage demand or arithmetic overflows.
 pub fn prepared_latch_demand(listeners: usize) -> Result<PartitionDemand, MemoryError> {
     let payload = PreparedLatch::storage_bytes(listeners)?;
     let word = word_allocation_overhead()?;
@@ -236,6 +264,9 @@ pub fn prepared_latch_demand(listeners: usize) -> Result<PartitionDemand, Memory
 
 /// Exact sequential charge for a `PreparedOneshotPool<T>` of `capacity` channels.
 /// (`PreparedOneshotPool::prepare` allocates 1 `SlotPool<State<T>>` + `capacity * 2` event slabs.)
+///
+/// # Errors
+/// Returns `MemoryError` if oneshot storage demand or arithmetic overflows.
 pub fn prepared_oneshot_demand<T: Send + 'static>(
     capacity: usize,
 ) -> Result<PartitionDemand, MemoryError> {
@@ -266,6 +297,9 @@ pub fn prepared_oneshot_demand<T: Send + 'static>(
 /// Exact sequential charge for a `PreparedWatchPool<T>`.
 /// (`PreparedWatchPool::prepare` allocates 1 `SlotPool<State<T>>` + per watch:
 /// 1 `SlotPool<Mutex<Option<T>>>` + 2 notification `Event` slabs.)
+///
+/// # Errors
+/// Returns `MemoryError` if watch storage demand or arithmetic overflows.
 pub fn prepared_watch_demand<T: Send + 'static>(
     watches: usize,
     receivers: usize,
@@ -297,6 +331,9 @@ pub fn prepared_watch_demand<T: Send + 'static>(
 
 /// Exact sequential charge for a `PreparedPayloadPool<T>`.
 /// (`PreparedPayloadPool::prepare` allocates 1 `SlotPool<PayloadCell<T>>`.)
+///
+/// # Errors
+/// Returns `MemoryError` if payload pool layout or arithmetic overflows.
 pub fn prepared_payload_demand<T: Send + Sync + 'static>(
     capacity: usize,
 ) -> Result<PartitionDemand, MemoryError> {
@@ -307,6 +344,9 @@ pub fn prepared_payload_demand<T: Send + Sync + 'static>(
 }
 
 /// Exact sequential charge for a `PreparedQueue<T>`.
+///
+/// # Errors
+/// Returns `MemoryError` if queue demand, layout, or arithmetic overflows.
 pub fn prepared_queue_demand<T: Send + 'static>(
     logical: QueueCapacity,
     capacity: PreparedQueueCapacity,
@@ -373,6 +413,124 @@ pub fn prepared_queue_demand<T: Send + 'static>(
         alignment: align,
         allocations: total_allocs,
     })
+}
+
+/// Exact sequential charge for a `FixedIndex<K, V>` of `capacity` entries.
+///
+/// # Errors
+/// Returns `MemoryError` if the index storage layout or arithmetic overflows.
+pub fn fixed_index_demand<K: Eq, V>(capacity: usize) -> Result<PartitionDemand, MemoryError> {
+    let size = FixedIndex::<K, V>::storage_bytes(capacity)?.get();
+    let align = align_of::<(K, V)>().max(align_of::<usize>());
+    let layout = Layout::from_size_align(size, align).map_err(|_| MemoryError::InvalidLayout)?;
+    PartitionDemand::for_layout(layout)
+}
+
+/// Exact sequential charge for a `PreparedPanicPool` matching `config`.
+///
+/// # Errors
+/// Returns `MemoryError` if demand calculation or arithmetic overflows.
+pub fn prepared_panic_pool_demand(
+    config: PreparedPanicConfig,
+) -> Result<PartitionDemand, MemoryError> {
+    let payload = PreparedPanicPool::demand(config)?.region_payload;
+    let allocations = config
+        .slots
+        .checked_mul(2)
+        .and_then(|n| n.checked_add(2))
+        .ok_or(MemoryError::ArithmeticOverflow)?;
+    let word = word_allocation_overhead()?;
+    let bytes = payload.checked_add(word.checked_mul(allocations)?)?;
+    Ok(PartitionDemand {
+        bytes,
+        alignment: align_of::<usize>(),
+        allocations,
+    })
+}
+
+/// Exact sequential charge for a `PreparedCleanupPool<E>` plus its companion frame pool.
+///
+/// # Errors
+/// Returns `MemoryError` if storage layout or arithmetic overflows.
+pub fn prepared_cleanup_pool_demand<E: Send + 'static>(
+    accumulators: usize,
+    entries_per_accumulator: usize,
+) -> Result<PartitionDemand, MemoryError> {
+    let payload = PreparedCleanupPool::<E>::storage_bytes(accumulators, entries_per_accumulator)?;
+    let pool_allocs = accumulators
+        .checked_add(1)
+        .ok_or(MemoryError::ArithmeticOverflow)?;
+    let word = word_allocation_overhead()?;
+    let pool_demand = PartitionDemand {
+        bytes: payload.checked_add(word.checked_mul(pool_allocs)?)?,
+        alignment: align_of::<usize>(),
+        allocations: pool_allocs,
+    };
+    let frames = frame_pool_demand(accumulators, PreparedCleanupPool::<E>::frame_layout())?;
+    pool_demand.checked_add(frames)
+}
+
+/// Exact sequential charge for a `ProviderAdmission::reserve(prepared, region, slots)` bank.
+///
+/// # Errors
+/// Returns `MemoryError` if storage layout or arithmetic overflows.
+pub fn provider_admission_demand(slots: usize) -> Result<PartitionDemand, MemoryError> {
+    let payload = ProviderAdmission::storage_bytes(slots)?;
+    let allocations = slots
+        .checked_mul(4)
+        .ok_or(MemoryError::ArithmeticOverflow)?;
+    let word = word_allocation_overhead()?;
+    Ok(PartitionDemand {
+        bytes: payload.checked_add(word.checked_mul(allocations)?)?,
+        alignment: align_of::<usize>(),
+        allocations,
+    })
+}
+
+/// Exact sequential charge for a prepared regional `RunFrames` (work + cleanup pools plus
+/// optional detached and linked child cancellation banks).
+///
+/// # Errors
+/// Returns `MemoryError` if any frame layout or arithmetic overflows.
+#[allow(clippy::too_many_arguments)]
+pub fn run_frames_demand(
+    work_frames: usize,
+    work_layout: Layout,
+    cleanup_frames: usize,
+    cleanup_layout: Layout,
+    detached_cancellations: usize,
+    cancellation_listeners: usize,
+    child_cancellation_nodes: usize,
+    child_cancellation_groups: usize,
+) -> Result<PartitionDemand, MemoryError> {
+    let mut total = frame_pool_demand(work_frames, work_layout)?
+        .checked_add(frame_pool_demand(cleanup_frames, cleanup_layout)?)?;
+    if detached_cancellations > 0 {
+        total = total.checked_add(prepared_cancellation_pool_demand(
+            detached_cancellations,
+            cancellation_listeners,
+        )?)?;
+    }
+    if let Some(links) = NonZeroUsize::new(child_cancellation_nodes) {
+        let groups = NonZeroUsize::new(child_cancellation_groups.max(1))
+            .ok_or(MemoryError::InvalidLayout)?;
+        let bytes = RunFrames::child_cancellation_groups_partition_bytes(
+            child_cancellation_nodes,
+            cancellation_listeners.max(2),
+            groups,
+            links,
+        )?;
+        let allocs = child_cancellation_nodes
+            .checked_mul(3)
+            .and_then(|n| n.checked_add(groups.get() * 2 + 2))
+            .ok_or(MemoryError::ArithmeticOverflow)?;
+        total = total.checked_add(PartitionDemand {
+            bytes,
+            alignment: align_of::<usize>(),
+            allocations: allocs,
+        })?;
+    }
+    Ok(total)
 }
 
 #[cfg(test)]

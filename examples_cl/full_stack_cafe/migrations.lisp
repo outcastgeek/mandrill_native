@@ -1,9 +1,9 @@
 ;;;; examples_cl/full_stack_cafe/migrations.lisp
 ;;;;
-;;;; 1. Reversible Turso MVCC migrations (auto-derived native `ALTER TABLE DROP COLUMN`)
-;;;;    matching `examples/full_stack_cafe/database/schema.mojo` 1:1.
-;;;; 2. External 3-locale BCP-47 `PinnedCatalog` (`locales/{en-US,fr,fr-CA}.json`) with
-;;;;    compile-time checked `{param}` contracts.
+;;;; 1. Reversible Turso MVCC migrations (auto-derived native `ALTER TABLE DROP COLUMN`,)
+;;;;    including locale-keyed menu translations (`cafe_menu_item_translations`).
+;;;; 2. External BCP-47 `PinnedCatalog` (`locales/*.json`) with compile-time checked
+;;;;    `{param}` contracts.
 ;;;; 3. Compile-time verified Vite manifest (`public/static/manifest.json`).
 
 (cl:in-package #:full-stack-cafe)
@@ -35,53 +35,43 @@
        (:add-column :cafe-pickup-orders :extra-shot        :integer :not-null :default 0)
        (:add-column :cafe-pickup-orders :quantity          :integer :not-null :default 1)
        (:add-column :cafe-pickup-orders :unit-price-cents  :integer :not-null :default 0)
-       (:add-column :cafe-pickup-orders :total-price-cents :integer :not-null :default 0))))
+       (:add-column :cafe-pickup-orders :total-price-cents :integer :not-null :default 0)))
+  (4 :normalize-menu-item-translations
+     "CREATE TABLE cafe_menu_item_translations (
+        item_slug TEXT NOT NULL REFERENCES cafe_menu_items(slug) ON DELETE CASCADE,
+        locale TEXT NOT NULL,
+        name TEXT NOT NULL,
+        description TEXT NOT NULL,
+        PRIMARY KEY (item_slug, locale)
+      );
+      INSERT INTO cafe_menu_item_translations (item_slug, locale, name, description)
+      SELECT slug, 'en-US', name_en, description_en FROM cafe_menu_items;
+      INSERT INTO cafe_menu_item_translations (item_slug, locale, name, description)
+      SELECT slug, 'fr', name_fr, description_fr FROM cafe_menu_items;
+      INSERT INTO cafe_menu_item_translations (item_slug, locale, name, description)
+      SELECT slug, 'fr-CA', name_fr, description_fr FROM cafe_menu_items;
+      ALTER TABLE cafe_menu_items DROP COLUMN name_en;
+      ALTER TABLE cafe_menu_items DROP COLUMN name_fr;
+      ALTER TABLE cafe_menu_items DROP COLUMN description_en;
+      ALTER TABLE cafe_menu_items DROP COLUMN description_fr;"
+     :down "ALTER TABLE cafe_menu_items ADD COLUMN name_en TEXT NOT NULL DEFAULT '';
+      ALTER TABLE cafe_menu_items ADD COLUMN name_fr TEXT NOT NULL DEFAULT '';
+      ALTER TABLE cafe_menu_items ADD COLUMN description_en TEXT NOT NULL DEFAULT '';
+      ALTER TABLE cafe_menu_items ADD COLUMN description_fr TEXT NOT NULL DEFAULT '';
+      UPDATE cafe_menu_items SET
+        name_en = COALESCE((SELECT t.name FROM cafe_menu_item_translations t WHERE t.item_slug = cafe_menu_items.slug AND t.locale = 'en-US'), ''),
+        name_fr = COALESCE((SELECT t.name FROM cafe_menu_item_translations t WHERE t.item_slug = cafe_menu_items.slug AND t.locale = 'fr'), ''),
+        description_en = COALESCE((SELECT t.description FROM cafe_menu_item_translations t WHERE t.item_slug = cafe_menu_items.slug AND t.locale = 'en-US'), ''),
+        description_fr = COALESCE((SELECT t.description FROM cafe_menu_item_translations t WHERE t.item_slug = cafe_menu_items.slug AND t.locale = 'fr'), '');
+      DROP TABLE cafe_menu_item_translations;"))
 
 ;;; 2. External 3-Locale BCP-47 i18n Catalog (`locales/{en-US,fr,fr-CA}.json`)
+;;;    `{placeholders}` are auto-inferred and cross-checked across locales at compile time.
 
 (def-i18n-catalog *cafe-i18n*
   :default :en-US
   :dir     "locales/"
-  :system  :full-stack-cafe
-  :params  ((:footer_meta                      (:mb :any) (:port :any))
-            (:btn_order_drink                  (:drink :string))
-            (:home_ws_heading                  (:path :string))
-            (:auth_signed_in_as                (:user :string))
-            (:auth_signin_desc                 (:path :string))
-            (:auth_register_desc               (:path :string))
-            (:pickup_heading                   (:user :string))
-            (:pickup_signed_in_badge           (:user :string))
-            (:pickup_stream_link               (:path :string))
-            (:pickup_form_desc                 (:orders_path :string) (:collect_path :string))
-            (:pickup_rows_one                  (:count :any))
-            (:pickup_rows_other                (:count :any))
-            (:pickup_order_status_label        (:id :any))
-            (:pickup_mark_collected_btn        (:id :any))
-            (:pickup_cancel_order_btn          (:id :any))
-            (:pickup_cancel_order_confirm      (:id :any))
-            (:stream_badge                     (:user :string))
-            (:stream_barista_one               (:count :any) (:wait_min :any))
-            (:stream_barista_other             (:count :any) (:wait_min :any))
-            (:dashboard_operator_badge         (:user :string))
-            (:barista_order_progress           (:id :any))
-            (:barista_start_preparing          (:id :any))
-            (:barista_mark_ready               (:id :any))
-            (:barista_start_preparing_confirm  (:id :any))
-            (:barista_mark_ready_confirm       (:id :any))
-            (:snapshot_heading                 (:service :string))
-            (:snapshot_meta                    (:role :string) (:endpoint :string))
-            (:probes_json_link                 (:path :string))
-            (:console_sse_refresh_btn          (:path :string))
-            (:console_sse_connecting           (:path :string))
-            (:console_ws_heading               (:path :string))
-            (:console_ws_click_prompt          (:path :string))
-            (:admin_badge                      (:user :string))
-            (:admin_create_role_desc           (:path :string))
-            (:admin_rename_role_desc           (:path :string))
-            (:admin_delete_role_desc           (:path :string))
-            (:admin_role_claims_desc           (:add_path :string) (:remove_path :string))
-            (:admin_account_roles_desc         (:assign_path :string) (:revoke_path :string))
-            (:admin_account_claims_desc        (:add_path :string) (:remove_path :string))))
+  :system  :full-stack-cafe)
 
 ;;; 3. Compile-Time Verified Vite Asset Manifest (`public/static/manifest.json`)
 

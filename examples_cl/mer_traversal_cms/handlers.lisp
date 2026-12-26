@@ -1,10 +1,11 @@
 ;;;; examples_cl/mer_traversal_cms/handlers.lisp
 ;;;;
-;;;; First-Imposition Pyramid handlers, custom `:markdown` `NamedRenderer`,
-;;;; `cms-headers-tween`, `cms-before-render`, SQL-backed `cms-traverse`,
-;;;; MultiView dispatch, CSRF-protected Turso MVCC mutations, HTTP-streamed
-;;;; HTML5 DSD Suspense (`/stream`), and styled `404`/`403` exception views —
-;;;; ZERO `(lisp ...)`, ZERO hardcoded HTML/JSON strings, ZERO magic numbers.
+;;;; First-Imposition Pyramid handlers standing on `cl/effect_ring`, custom
+;;;; `:markdown` `NamedRenderer`, `cms-headers-tween`, `cms-before-render`,
+;;;; SQL-backed `cms-traverse`, MultiView dispatch, CSRF-protected Turso MVCC
+;;;; mutations, HTTP-streamed HTML5 DSD Suspense (`/stream`), and styled
+;;;; `404`/`403` exception views — ZERO `(lisp ...)`, ZERO hardcoded HTML/JSON,
+;;;; ZERO retired response/request verbs.
 
 (cl:in-package #:mer-traversal-cms)
 
@@ -75,13 +76,10 @@
                           "- ACL: " (.cms-acl meta) cms-nl2
                           (.body-md meta) cms-nl))
          (disp       (cat "inline; filename=\"" (.cms-slug meta) ".md\"")))
-    (Ok (with-headers
-         (mer:resp :status 200 :content-type "text/markdown; charset=utf-8" :body (eff:octets-from-string md))
-         :x-mer-renderer "markdown"
-         :content-disposition disp))))
-
-(def-fn %header-present? ((lower-name :string) (hdrs (:list srv:HeaderPair)) -> :bool)
-  (opt-some? (find-by (fn (h) (== (str:downcase (srv:header-pair-name h)) lower-name)) hdrs)))
+    (Ok (response :status 200
+                  :content-type "text/markdown; charset=utf-8"
+                  :headers (:x-mer-renderer "markdown" :content-disposition disp)
+                  :bytes (eff:octets-from-string md)))))
 
 (eff:def-const %ctype-renderer-tags (:list (:tuple :string :string))
   (make-list (Tuple "text/html"        "html")
@@ -96,15 +94,20 @@
   :over  :mer-db/retry-tween
   :under :ingress
   (resp <- (next req))
-  (if (== (mer:response-flags resp) srv:+response-flag-stream+)
-      (eff:eff-succeed resp)
-      (let* ((r1 (with-header resp :x-mer-cms-tween "active"))
-             (r2 (if (%header-present? "x-mer-renderer" (mer:response-headers r1))
-                     r1
-                     (match (%renderer-tag-for-ctype (mer:response-content-type r1))
-                       ((Some tag) (with-header r1 :x-mer-renderer tag))
-                       ((None)     r1)))))
-        (eff:eff-succeed r2))))
+  (match (get resp :body)
+    ((ring:BodySuspense _)      resp)
+    ((ring:BodyStream _)        resp)
+    ((ring:BodySse _)           resp)
+    ((ring:BodyAlreadyStreamed) resp)
+    (_
+     (let* ((r1 (assoc-in resp (:headers :x-mer-cms-tween) "active"))
+            (r2 (match (get-in r1 (:headers :x-mer-renderer))
+                  ((Some _) r1)
+                  ((None)
+                   (match (%renderer-tag-for-ctype (get-in r1 (:headers :content-type) ""))
+                     ((Some tag) (assoc-in r1 (:headers :x-mer-renderer) tag))
+                     ((None)     r1))))))
+       r2))))
 
 ;;; Auth, Principal, Role, Flash, & Visibility Helpers ------------------------
 
@@ -145,7 +148,7 @@
        (filter (fn (r) (can-principals-view-node? principals (.node-id r) all)) rows)))
 
 (def-fn %read-flash ((req (MerRequest CmsContext)) -> (Effect MerEnv MerError :string))
-  (let ((q-flash (opt-or "" (query-param req "flash"))))
+  (let ((q-flash (get-in req (:query-params :flash) "")))
     (if (non-empty? q-flash)
         (eff:eff-succeed q-flash)
         (eff:eff-catch-all
@@ -153,11 +156,11 @@
          (fn (_) (eff:eff-succeed ""))))))
 
 (def-fn %req-vhm-root ((req (MerRequest CmsContext)) -> :string)
-  (let ((ctx-vhm (.vhm-root (req-context req))))
+  (let ((ctx-vhm (.vhm-root (get req :context))))
     (if (non-empty? ctx-vhm) ctx-vhm (request-vhm-root req))))
 
 (def-fn %current-node-or-404 ((req (MerRequest CmsContext)) (all (:list CmsNode)) -> (Effect MerEnv MerError CmsNode))
-  (match (.node (req-context req))
+  (match (.node (get req :context))
     ((None)
      (eff:eff-fail (mer:HttpNotFound "Wiki page not found")))
     ((Some ctx-node)
@@ -165,11 +168,11 @@
        ((Some live) (eff:eff-succeed live))
        ((None)      (eff:eff-fail (mer:HttpNotFound "Wiki page not found")))))))
 
-(def-fn %redirect-wiki-trailing-slash ((req (MerRequest CmsContext)) -> (Effect MerEnv MerError MerResponse))
+(def-fn %redirect-wiki-trailing-slash ((req (MerRequest CmsContext)) -> (Effect MerEnv MerError (RingResponse MerEnv)))
   (let* ((base (cms-wiki-index-path ""))
-         (q    (mer:request-query req))
+         (q    (get req :query-string ""))
          (loc  (if (non-empty? q) (cat base "?" q) base)))
-    (redirect-response 301 loc)))
+    (eff:eff-succeed (response :status 301 :redirect loc))))
 
 ;;; Live SQL-Backed Pyramid Traverser (`cms-traverse`) ------------------------
 
@@ -205,13 +208,12 @@
 (def-fn cms-traverse ((req (MerRequest CmsContext)) -> (Effect MerEnv MerError (MerRequest CmsContext)))
   "Traverse `/wiki/*traverse` live against Turso `cms_nodes`, wiring `CmsContext`,
    child-to-root `__acl__` lineage, `@@view` selector, and `X-VHM-Root`."
-  (let ((vhm (normalize-vhm-root (opt-or "" (req-header req "x-vhm-root")))))
+  (let ((vhm (normalize-vhm-root (get-in req (:headers :x-vhm-root) ""))))
     (if (not (== (mer:request-route-name req) "wiki-traverse"))
-        (eff:eff-succeed (mer:request-with-context req (cms-root-context-with-vhm vhm)))
+        (eff:eff-succeed (assoc req :context (cms-root-context-with-vhm vhm)))
         (do
           (nodes <- (db-query req all-nodes))
-          (let raw-trav = (opt-or "" (match-param req "traverse")))
-          (let segs = (split-path-segments raw-trav))
+          (let segs = (split-path-segments (get-in req (:path-params :traverse) "")))
           (walked <- (eff:eff-from-result (%walk-cms-segments segs nodes (%WalkState 0 Nil Nil "" Nil))))
           (let ctx = (build-cms-context-lineage (.lineage walked) vhm))
           (let ctx-name = (if (== (.parent-id walked) 0) "CmsRoot" "CmsNode"))
@@ -225,77 +227,76 @@
 
 (def-fn %render-error-page-response
     ((req (MerRequest CmsContext)) (err MerError) (code :u16) (heading :string) (tag :string)
-     -> (Effect MerEnv MerError MerResponse))
+     -> (Effect MerEnv MerError (RingResponse MerEnv)))
   (do
     (viewer <- (%viewer-info req))
     (let vhm = (%req-vhm-root req))
     (let raw-detail = (mer:mer-error-message err))
     (let detail = (if (non-empty? raw-detail) raw-detail heading))
-    (resp <- (html-status req code
-               (cms-error-page req code heading detail (req-path req)
-                               :username (.username viewer)
-                               :roles-label (.roles-label viewer)
-                               :primary-role (.primary-role viewer)
-                               :virtual-root vhm)))
     (eff:eff-succeed
-     (with-headers resp :x-mer-renderer "html" :x-mer-exception-view tag))))
+     (response :status code
+               :headers (:x-mer-renderer "html" :x-mer-exception-view tag)
+               :html (cms-error-page req code heading detail (get req :uri)
+                                     :username (.username viewer)
+                                     :roles-label (.roles-label viewer)
+                                     :primary-role (.primary-role viewer)
+                                     :virtual-root vhm)))))
 
-(def-exception-handler cms-not-found-view ((req (MerRequest CmsContext)) err)
-  (if (== (req-path req) "/wiki")
+(def-exception-handler cms-not-found-view (req err)
+  (if (== (get req :uri) "/wiki")
       (%redirect-wiki-trailing-slash req)
       (%render-error-page-response req err 404 "Page Not Found" "notfound")))
 
-(def-exception-handler cms-forbidden-view ((req (MerRequest CmsContext)) err)
+(def-exception-handler cms-unauthorized-view (req err)
+  (%render-error-page-response req err 401 "Sign In Required" "unauthorized"))
+
+(def-exception-handler cms-forbidden-view (req err)
   (%render-error-page-response req err 403 "Access Forbidden" "forbidden"))
 
 ;;; Public Workspace, Auth, & Search MultiView Handlers -----------------------
 
-(def-handler home-view ((req (MerRequest CmsContext)))
+(def-handler home-view (req)
   (viewer <- (%viewer-info req))
   (flash  <- (%read-flash req))
-  (csrf   <- (maybe-csrf req "POST" (req-path req)))
+  (csrf   <- (maybe-csrf req "POST" (get req :uri)))
   (nodes  <- (db-query req all-nodes))
   (revs   <- (db-query req recent-revs :limit cms-dashboard-recent-limit))
   (let vhm     = (%req-vhm-root req))
   (let visible = (%filter-visible-nodes (.principals viewer) nodes))
   (let top     = (list-children-of 0 visible))
   (let recent  = (%enrich-recent-revs (.principals viewer) revs nodes vhm))
-  (eff:eff-succeed
-   (cms-home-page req top visible recent
+  (cms-home-page req top visible recent
+                 :username (.username viewer)
+                 :roles-label (.roles-label viewer)
+                 :primary-role (.primary-role viewer)
+                 :csrf-token csrf
+                 :flash-msg flash
+                 :virtual-root vhm))
+
+(def-handler login-get-view (req)
+  (viewer <- (%viewer-info req))
+  (flash  <- (%read-flash req))
+  (csrf   <- (maybe-csrf req "POST" (get req :uri)))
+  (nodes  <- (db-query req all-nodes))
+  (let vhm     = (%req-vhm-root req))
+  (let visible = (%filter-visible-nodes (.principals viewer) nodes))
+  (cms-login-page req visible
                   :username (.username viewer)
                   :roles-label (.roles-label viewer)
                   :primary-role (.primary-role viewer)
                   :csrf-token csrf
                   :flash-msg flash
-                  :virtual-root vhm)))
+                  :virtual-root vhm))
 
-(def-handler login-get-view ((req (MerRequest CmsContext)))
-  (viewer <- (%viewer-info req))
-  (flash  <- (%read-flash req))
-  (csrf   <- (maybe-csrf req "POST" (req-path req)))
-  (nodes  <- (db-query req all-nodes))
-  (let vhm     = (%req-vhm-root req))
-  (let visible = (%filter-visible-nodes (.principals viewer) nodes))
+(def-fn %render-invalid-login ((req (MerRequest CmsContext)) -> (Effect MerEnv MerError (RingResponse MerEnv)))
   (eff:eff-succeed
-   (cms-login-page req visible
-                   :username (.username viewer)
-                   :roles-label (.roles-label viewer)
-                   :primary-role (.primary-role viewer)
-                   :csrf-token csrf
-                   :flash-msg flash
-                   :virtual-root vhm)))
+   (response :status 401
+             :headers (:x-mer-renderer "html")
+             :html (cms-login-page req Nil
+                                   :error-message "Invalid username or password."
+                                   :virtual-root (%req-vhm-root req)))))
 
-(def-fn %render-invalid-login ((req (MerRequest CmsContext)) -> (Effect MerEnv MerError MerResponse))
-  (do
-    (let vhm = (%req-vhm-root req))
-    (resp <- (html-status req 401
-               (cms-login-page req Nil
-                               :error-message "Invalid username or password."
-                               :virtual-root vhm)))
-    (eff:eff-succeed (with-header resp :x-mer-renderer "html"))))
-
-(def-handler login-post-view ((req (MerRequest CmsContext)))
-  (inp <- (decode-body LoginFormInput-schema req))
+(def-handler login-post-view ((:body (inp LoginFormInput-schema) :as req))
   (let user = (.username inp))
   (let pw   = (.password inp))
   (if (or (str-empty? user) (str-empty? pw))
@@ -310,10 +311,10 @@
                (%render-invalid-login req)
                (eff:eff-fail err)))))))
 
-(def-handler logout-post-view ((req (MerRequest CmsContext)))
+(def-handler logout-post-view (req)
   (_ <- (forget! req))
   (login-url <- (url-path req :login))
-  (redirect-response 303 login-url))
+  (:status 303 :redirect login-url))
 
 (def-fn %run-search-hits ((req (MerRequest CmsContext)) (principals (:list mer:Principal))
                           (nodes (:list CmsNode)) (query :string) (vhm :string)
@@ -326,36 +327,35 @@
      (map (fn (n) (CmsSearchHit n (cms-node-path (.id n) nodes vhm)))
           (filter (fn (n) (can-principals-view-node? principals (.id n) nodes)) matched)))))
 
-(def-handler search-html-view ((req (MerRequest CmsContext)))
+(def-handler search-html-view (req)
   (viewer <- (%viewer-info req))
   (flash  <- (%read-flash req))
-  (csrf   <- (maybe-csrf req "POST" (req-path req)))
+  (csrf   <- (maybe-csrf req "POST" (get req :uri)))
   (nodes  <- (db-query req all-nodes))
-  (let query   = (str-trim (opt-or "" (query-param req "q"))))
+  (let query   = (str-trim (get-in req (:query-params :q) "")))
   (let vhm     = (%req-vhm-root req))
   (let visible = (%filter-visible-nodes (.principals viewer) nodes))
   (hits <- (%run-search-hits req (.principals viewer) nodes query vhm))
-  (eff:eff-succeed
-   (cms-search-page req query hits visible
-                    :username (.username viewer)
-                    :roles-label (.roles-label viewer)
-                    :primary-role (.primary-role viewer)
-                    :csrf-token csrf
-                    :flash-msg flash
-                    :virtual-root vhm)))
+  (cms-search-page req query hits visible
+                   :username (.username viewer)
+                   :roles-label (.roles-label viewer)
+                   :primary-role (.primary-role viewer)
+                   :csrf-token csrf
+                   :flash-msg flash
+                   :virtual-root vhm))
 
-(def-handler search-json-view ((req (MerRequest CmsContext)))
+(def-handler search-json-view (req)
   (viewer <- (%viewer-info req))
   (nodes  <- (db-query req all-nodes))
-  (let query = (str-trim (opt-or "" (query-param req "q"))))
+  (let query = (str-trim (get-in req (:query-params :q) "")))
   (let vhm   = (%req-vhm-root req))
   (hits <- (%run-search-hits req (.principals viewer) nodes query vhm))
   (eff:eff-succeed (CmsSearchJson query (count-i64 hits) (map search-hit->json hits))))
 
 ;;; Wiki Read MultiViews (`index`, `HTML`, `Markdown`, `JSON`, `@@edit`, `@@history`)
 
-(def-handler wiki-index-view ((req (MerRequest CmsContext)))
-  (if (== (req-path req) "/wiki")
+(def-handler wiki-index-view (req)
+  (if (== (get req :uri) "/wiki")
       (%redirect-wiki-trailing-slash req)
       (do
         (viewer <- (%viewer-info req))
@@ -366,17 +366,17 @@
         (let vhm     = (%req-vhm-root req))
         (let visible = (%filter-visible-nodes (.principals viewer) nodes))
         (let top     = (list-children-of 0 visible))
-        (resp <- (html-ok req
-                   (cms-wiki-index-page req top visible (acl-allowed? edit-d)
-                                        :username (.username viewer)
-                                        :roles-label (.roles-label viewer)
-                                        :primary-role (.primary-role viewer)
-                                        :csrf-token csrf
-                                        :flash-msg flash
-                                        :virtual-root vhm)))
-        (eff:eff-succeed (with-header resp :x-mer-renderer "html")))))
+        (:status 200
+         :headers (:x-mer-renderer "html")
+         :html (cms-wiki-index-page req top visible (acl-allowed? edit-d)
+                                    :username (.username viewer)
+                                    :roles-label (.roles-label viewer)
+                                    :primary-role (.primary-role viewer)
+                                    :csrf-token csrf
+                                    :flash-msg flash
+                                    :virtual-root vhm)))))
 
-(def-handler wiki-html-view ((req (MerRequest CmsContext)))
+(def-handler wiki-html-view (req)
   (viewer <- (%viewer-info req))
   (flash  <- (%read-flash req))
   (nodes  <- (db-query req all-nodes))
@@ -390,18 +390,17 @@
   (let visible = (%filter-visible-nodes (.principals viewer) nodes))
   (let kids    = (list-children-of (.id node) visible))
   (csrf <- (maybe-csrf req "POST" (cms-lineage-view-path lineage "@@new" vhm)))
-  (eff:eff-succeed
-   (cms-wiki-node-page req node path lineage kids visible
-                       (acl-allowed? edit-d) (acl-allowed? del-d)
-                       :username (.username viewer)
-                       :roles-label (.roles-label viewer)
-                       :primary-role (.primary-role viewer)
-                       :csrf-token csrf
-                       :flash-msg flash
-                       :active-rel rel
-                       :virtual-root vhm)))
+  (cms-wiki-node-page req node path lineage kids visible
+                      (acl-allowed? edit-d) (acl-allowed? del-d)
+                      :username (.username viewer)
+                      :roles-label (.roles-label viewer)
+                      :primary-role (.primary-role viewer)
+                      :csrf-token csrf
+                      :flash-msg flash
+                      :active-rel rel
+                      :virtual-root vhm))
 
-(def-handler wiki-markdown-view ((req (MerRequest CmsContext)))
+(def-handler wiki-markdown-view (req)
   (nodes <- (db-query req all-nodes))
   (node  <- (%current-node-or-404 req nodes))
   (let path = (cms-node-path (.id node) nodes (%req-vhm-root req)))
@@ -414,16 +413,16 @@
                 (Tuple "cms_author" (.author node))
                 (Tuple "cms_acl"    (.acl-preset node))
                 (Tuple "body_md"    (.body-md node)))))
-  (mer-lift (eff:json-encode payload-params)))
+  (eff:json-encode payload-params))
 
-(def-handler wiki-json-view ((req (MerRequest CmsContext)))
+(def-handler wiki-json-view (req)
   (nodes <- (db-query req all-nodes))
   (node  <- (%current-node-or-404 req nodes))
   (let vhm  = (%req-vhm-root req))
   (let path = (cms-node-path (.id node) nodes vhm))
   (eff:eff-succeed (make-page-json node path vhm cms-site-name)))
 
-(def-handler wiki-edit-get-view ((req (MerRequest CmsContext)))
+(def-handler wiki-edit-get-view (req)
   (viewer <- (%viewer-info req))
   (flash  <- (%read-flash req))
   (nodes  <- (db-query req all-nodes))
@@ -435,18 +434,17 @@
   (let rel         = (node-rel-path-from-lineage lineage))
   (let visible     = (%filter-visible-nodes (.principals viewer) nodes))
   (csrf <- (maybe-csrf req "POST" edit-action))
-  (eff:eff-sync (fn () (mer:add-response-callback req (fn (_r resp) (with-header resp :x-mer-view "edit")))))
-  (eff:eff-succeed
-   (cms-edit-page req node path edit-action visible
-                  :username (.username viewer)
-                  :roles-label (.roles-label viewer)
-                  :primary-role (.primary-role viewer)
-                  :csrf-token csrf
-                  :flash-msg flash
-                  :active-rel rel
-                  :virtual-root vhm)))
+  (eff:eff-sync (fn () (mer:add-response-callback req (fn (_r resp) (assoc-in resp (:headers :x-mer-view) "edit")))))
+  (cms-edit-page req node path edit-action visible
+                 :username (.username viewer)
+                 :roles-label (.roles-label viewer)
+                 :primary-role (.primary-role viewer)
+                 :csrf-token csrf
+                 :flash-msg flash
+                 :active-rel rel
+                 :virtual-root vhm))
 
-(def-handler wiki-history-view ((req (MerRequest CmsContext)))
+(def-handler wiki-history-view (req)
   (viewer <- (%viewer-info req))
   (flash  <- (%read-flash req))
   (nodes  <- (db-query req all-nodes))
@@ -460,15 +458,14 @@
   (let rel            = (node-rel-path-from-lineage lineage))
   (let visible        = (%filter-visible-nodes (.principals viewer) nodes))
   (csrf <- (maybe-csrf req "POST" restore-action))
-  (eff:eff-succeed
-   (cms-history-page req node path restore-action revs visible (acl-allowed? edit-d)
-                     :username (.username viewer)
-                     :roles-label (.roles-label viewer)
-                     :primary-role (.primary-role viewer)
-                     :csrf-token csrf
-                     :flash-msg flash
-                     :active-rel rel
-                     :virtual-root vhm)))
+  (cms-history-page req node path restore-action revs visible (acl-allowed? edit-d)
+                    :username (.username viewer)
+                    :roles-label (.roles-label viewer)
+                    :primary-role (.primary-role viewer)
+                    :csrf-token csrf
+                    :flash-msg flash
+                    :active-rel rel
+                    :virtual-root vhm))
 
 ;;; CSRF-Protected Turso MVCC Mutations (`@@edit`, `@@new`, `@@restore`, `@@delete`)
 
@@ -485,10 +482,9 @@
     (let s = (opt-or "" uname))
     (eff:eff-succeed (if (non-empty? s) s "editor"))))
 
-(def-handler wiki-edit-post-view ((req (MerRequest CmsContext)))
+(def-handler wiki-edit-post-view ((:body (inp WikiEditInput-schema) :as req))
   (nodes <- (db-query req all-nodes))
   (node  <- (%current-node-or-404 req nodes))
-  (inp   <- (decode-body WikiEditInput-schema req))
   (let title   = (if (non-empty? (.title inp)) (.title inp) (.title node)))
   (let acl     = (if (non-empty? (.acl-preset inp)) (.acl-preset inp) (.acl-preset node)))
   (require (valid-acl-preset? acl) (mer:HttpBadRequest "Invalid acl_preset"))
@@ -506,9 +502,8 @@
            :author author :note note)
   (flash-redirect! req dest (cat "Saved rev #" (i64->string next-rev))))
 
-(def-handler wiki-new-post-view ((req (MerRequest CmsContext)))
+(def-handler wiki-new-post-view ((:body (inp WikiNewInput-schema) :as req))
   (nodes <- (db-query req all-nodes))
-  (inp   <- (decode-body WikiNewInput-schema req))
   (let slug  = (.slug inp))
   (let title = (.title inp))
   (let kind  = (if (non-empty? (.kind inp)) (.kind inp) "page"))
@@ -517,7 +512,7 @@
   (require (non-empty? title)       (mer:HttpBadRequest "Title is required"))
   (require (valid-kind? kind)       (mer:HttpBadRequest "Invalid kind"))
   (require (valid-acl-preset? acl)  (mer:HttpBadRequest "Invalid acl_preset"))
-  (let parent-opt = (map .id (.node (req-context req))))
+  (let parent-opt = (map .id (.node (get req :context))))
   (let parent-id  = (opt-or 0 parent-opt))
   (require (opt-none? (find-child-by-slug parent-id slug nodes))
            (mer:HttpConflict "Duplicate sibling slug"))
@@ -540,10 +535,9 @@
                       :note "Initial creation" :parent-id parent-id :slug slug))))
   (flash-redirect! req dest (cat "Created " title)))
 
-(def-handler wiki-restore-post-view ((req (MerRequest CmsContext)))
+(def-handler wiki-restore-post-view ((:body (inp WikiRestoreInput-schema) :as req))
   (nodes <- (db-query req all-nodes))
   (node  <- (%current-node-or-404 req nodes))
-  (inp   <- (decode-body WikiRestoreInput-schema req))
   (let target-rev = (opt-or 0 (parse-i64 (.rev-num inp))))
   (require (> target-rev 0) (mer:HttpBadRequest "Valid rev_num required"))
   (rev-opt <- (db-query-opt req revision-by-num :node-id (.id node) :rev-num target-rev))
@@ -560,7 +554,7 @@
            :author author :note (cat "Restored from rev #" (i64->string target-rev)))
   (flash-redirect! req dest (cat "Restored rev #" (i64->string target-rev))))
 
-(def-handler wiki-delete-post-view ((req (MerRequest CmsContext)))
+(def-handler wiki-delete-post-view (req)
   (nodes <- (db-query req all-nodes))
   (node  <- (%current-node-or-404 req nodes))
   (let parent-dest = (cms-node-path (node-parent-id node) nodes (%req-vhm-root req)))
@@ -573,12 +567,36 @@
               (eff:eff-unit)))))
   (flash-redirect! req parent-dest (cat "Deleted " (.title node))))
 
+;;; Admin CMS Workspace Layout (`cms:mer-extension :layout cms-admin-layout`) -
+
+(def-fn cms-admin-layout
+    ((req (MerRequest CmsContext)) (status :u16) (title :string) (body-html :string)
+     -> (Effect MerEnv MerError (RingResponse MerEnv)))
+  "Wrap every `/admin/cms/*` page in the unified `cms-workspace` shell with Vite `@ui-sdk/web` assets."
+  (do
+    (viewer <- (%viewer-info req))
+    (flash  <- (%read-flash req))
+    (csrf   <- (maybe-csrf req "POST" (get req :uri)))
+    (nodes  <- (db-query req all-nodes))
+    (let vhm     = (%req-vhm-root req))
+    (let visible = (%filter-visible-nodes (.principals viewer) nodes))
+    (eff:eff-succeed
+     (response :status status
+               :headers (:x-mer-renderer "html")
+               :html (cms-admin-shell-page req title body-html visible
+                                           :username (.username viewer)
+                                           :roles-label (.roles-label viewer)
+                                           :primary-role (.primary-role viewer)
+                                           :csrf-token csrf
+                                           :flash-msg flash
+                                           :virtual-root vhm)))))
+
 ;;; Live SQL HTTP-Streamed HTML5 DSD Suspense (`/stream`) ---------------------
 
-(def-handler stream-view ((req (MerRequest CmsContext)))
+(def-handler stream-view (req)
   (viewer <- (%viewer-info req))
   (nodes  <- (db-query req all-nodes))
   (revs   <- (db-query req recent-revs :limit cms-stream-feed-limit))
   (let vhm    = (%req-vhm-root req))
   (let recent = (%enrich-recent-revs (.principals viewer) revs nodes vhm))
-  (stream-suspense-response req (build-cms-stream-doc req vhm recent)))
+  (:suspense (build-cms-stream-doc req vhm recent)))

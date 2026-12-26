@@ -257,10 +257,11 @@ Returns `(values canonical-key validated-arg-pairs)` or signals `mandrill-i18n-c
     (unless (consp raw-messages)
       (%i18n-compile-error catalog-name key-str
                            "Message key ~S must provide at least one locale translation" key-str))
-    (let* ((params (%parse-param-specs raw-params catalog-name key-str))
+    (let* ((explicit-params (%parse-param-specs raw-params catalog-name key-str))
            (seen-locales (make-hash-table :test 'equalp))
            (has-default nil)
-           (messages
+           (default-phs nil)
+           (parsed-entries
              (loop for entry in raw-messages
                    do (unless (and (consp entry) (= (length entry) 2))
                         (%i18n-compile-error catalog-name key-str
@@ -272,19 +273,40 @@ Returns `(values canonical-key validated-arg-pairs)` or signals `mandrill-i18n-c
                                  (%i18n-compile-error catalog-name key-str
                                                       "Duplicate locale ~S for message key ~S" loc key-str))
                                (setf (gethash loc seen-locales) t)
-                               (when (string-equal loc default-locale) (setf has-default t))
-                               (dolist (ph (%extract-template-placeholders tpl catalog-name key-str loc))
-                                 (unless (assoc ph params :test #'string=)
-                                   (%i18n-compile-error
-                                    catalog-name key-str
-                                    "Template for key ~S locale ~S uses undeclared placeholder {~A} (declared :params: ~S)"
-                                    key-str loc ph (mapcar #'car params))))
-                               (cons loc tpl))))))
+                               (let ((phs (%extract-template-placeholders tpl catalog-name key-str loc)))
+                                 (when (string-equal loc default-locale)
+                                   (setf has-default t
+                                         default-phs phs))
+                                 (list loc tpl phs)))))))
       (unless has-default
         (%i18n-compile-error catalog-name key-str
                              "Message key ~S is missing required translation for default locale ~S"
                              key-str default-locale))
-      (make-i18n-message-contract :key key-str :params params :messages messages)))
+      ;; Verify any optional explicit `:params` entries correspond to real `{placeholder}`s
+      ;; in the default locale template (auto-inferred Single Source of Truth).
+      (dolist (ep explicit-params)
+        (unless (member (car ep) default-phs :test #'string=)
+          (%i18n-compile-error
+           catalog-name key-str
+           "Explicit :params declares {~A} for key ~S, which does not appear in default locale ~S template (found: ~S)"
+           (car ep) key-str default-locale default-phs)))
+      ;; Cross-check every non-default locale uses only placeholders from the default locale contract.
+      (dolist (pe parsed-entries)
+        (destructuring-bind (loc _tpl phs) pe
+          (declare (ignore _tpl))
+          (unless (string-equal loc default-locale)
+            (dolist (ph phs)
+              (unless (member ph default-phs :test #'string=)
+                (%i18n-compile-error
+                 catalog-name key-str
+                 "Template for key ~S locale ~S uses placeholder {~A} not present in default locale ~S (contract placeholders: ~S)"
+                 key-str loc ph default-locale default-phs))))))
+      (let ((final-params
+              (loop for ph in default-phs
+                    for override = (assoc ph explicit-params :test #'string=)
+                    collect (cons ph (if override (cdr override) :any))))
+            (messages (mapcar (lambda (pe) (cons (first pe) (second pe))) parsed-entries)))
+        (make-i18n-message-contract :key key-str :params final-params :messages messages))))
 
   (defun %parse-key-clause (clause catalog-name default-locale)
     "Parse ONE canonical flat Clojure-style entry `(:msg-key [:params (...)] :en-US \"...\" ...)`."
@@ -436,14 +458,17 @@ Returns `(values canonical-key validated-arg-pairs)` or signals `mandrill-i18n-c
 
 (defmacro def-i18n-catalog (name &body body)
   "Declare and compile-time validate a typed `MessageContract` i18n catalog at NAME.
+   `{placeholder}` arguments are automatically inferred from the `:default` locale templates
+   and cross-checked across all locales at macroexpansion time (`:params` is strictly optional
+   only when narrowing specific placeholders to `:i64`, `:string`, or `:bool`).
    ONE canonical syntax:
      (def-i18n-catalog *cafe-i18n*
-       :default :en-US :dir \"locales/\" :system :full-stack-cafe
-       :params ((:order-summary (:name :string) (:count :i64))))
+       :default :en-US :dir \"locales/\" :system :full-stack-cafe)
      ;; or inline flat entries:
      (def-i18n-catalog *app-i18n*
        :default :en-US
-       (:nav-menu :en-US \"Menu\" :fr \"Carte\"))"
+       (:nav-menu :en-US \"Menu\" :fr \"Carte\")
+       (:welcome  :en-US \"Welcome {name} ({count})\" :fr \"Bienvenue {name} ({count})\"))"
   (unless (and (symbolp name) (not (keywordp name)))
     (%i18n-compile-error name nil "def-i18n-catalog name must be a non-keyword symbol, got ~S" name))
   (let ((rest body)

@@ -537,4 +537,198 @@ describe("Mer Traversal CMS @ui-sdk/web workspace", () => {
     expect(Array.isArray(snapResult)).toBe(true);
     unregister();
   });
+
+  test("canonical admin CMS list and form pages register all @ui-sdk/web controls, pass strict agent checks, and enforce delete confirmation", async () => {
+    document.body.innerHTML = `
+      <main id="cms-main-content" class="cms-main">
+        <section data-cms-part="page-container" data-page="list">
+          <nav aria-label="Breadcrumb" data-cms-part="breadcrumb">
+            <ol data-cms-part="breadcrumb-list">
+              <li data-cms-part="breadcrumb-item"><a href="/admin/cms">Dashboard</a></li>
+              <li data-cms-part="breadcrumb-item" aria-current="page">Wiki Pages</li>
+            </ol>
+          </nav>
+          <header data-cms-part="page-header">
+            <div data-cms-part="page-heading">
+              <h1 data-cms-part="page-title">Wiki Pages</h1>
+            </div>
+            <ui-button>
+              <a href="/admin/cms/pages/new" data-cms-part="new-action" data-variant="primary">New</a>
+            </ui-button>
+          </header>
+          <ui-toolbar aria-label="Filter" data-cms-part="list-toolbar">
+            <form method="GET" action="/admin/cms/pages" role="search" aria-label="Search" data-cms-part="list-search-form">
+              <ui-input-group data-cms-part="search-input-group">
+                <ui-input>
+                  <input type="search" id="contentmgmt-search" name="search" value="" placeholder="Search" aria-label="Search" data-cms-part="search-input" data-shortcut="/" />
+                </ui-input>
+                <ui-input-clear>
+                  <button type="button" aria-label="Clear"></button>
+                </ui-input-clear>
+              </ui-input-group>
+              <ui-button>
+                <button type="submit" data-cms-part="search-submit" data-variant="outline">Filter</button>
+              </ui-button>
+            </form>
+            <ui-separator orientation="vertical" data-cms-part="toolbar-divider"></ui-separator>
+            <ui-toolbar-group role="group" aria-label="Filter" data-cms-part="filter-group">
+              <ui-button><a href="/admin/cms/pages?acl=public" data-cms-part="filter-chip" data-variant="outline" data-state="inactive">Public</a></ui-button>
+              <ui-button><a href="/admin/cms/pages?acl=members" data-cms-part="filter-chip" data-variant="outline" data-state="inactive">Members</a></ui-button>
+            </ui-toolbar-group>
+          </ui-toolbar>
+          <section data-cms-part="list-section" data-section="results">
+            <div data-cms-part="list-items" data-layout="grid">
+              <article data-cms-part="list-item" data-item-key="1">
+                <div data-cms-part="list-item-body">
+                  <header data-cms-part="list-item-header">
+                    <h3 data-cms-part="list-item-title"><a href="/admin/cms/pages/1">Administration</a></h3>
+                    <span data-cms-part="badge" data-variant="outline">published</span>
+                  </header>
+                  <div data-cms-part="list-item-actions">
+                    <ui-button>
+                      <a href="/admin/cms/pages/1/edit" aria-label="Edit: Administration" data-cms-part="item-action" data-variant="ghost">Edit</a>
+                    </ui-button>
+                    <form id="row-delete-form" method="POST" action="/admin/cms/pages/1/delete" data-cms-part="delete-form">
+                      <input type="hidden" name="csrf_token" value="row-csrf-1" />
+                      <ui-alert-dialog aria-label="Delete: Administration" data-cms-part="delete-confirm-dialog" data-variant="destructive">
+                        <ui-alert-dialog-trigger>
+                          <button type="button" aria-label="Delete: Administration">Delete</button>
+                        </ui-alert-dialog-trigger>
+                        <ui-alert-dialog-backdrop hidden></ui-alert-dialog-backdrop>
+                        <ui-alert-dialog-content hidden>
+                          <ui-alert-dialog-title>Delete: Administration</ui-alert-dialog-title>
+                          <ui-alert-dialog-description>Delete Administration?</ui-alert-dialog-description>
+                          <div data-slot="row" data-cms-part="dialog-actions">
+                            <ui-alert-dialog-close>
+                              <button type="button">Cancel</button>
+                            </ui-alert-dialog-close>
+                            <ui-alert-dialog-close value="confirm">
+                              <button type="submit" data-agent-confirm="Delete Administration?">Confirm</button>
+                            </ui-alert-dialog-close>
+                          </div>
+                        </ui-alert-dialog-content>
+                      </ui-alert-dialog>
+                    </form>
+                  </div>
+                </div>
+              </article>
+            </div>
+          </section>
+        </section>
+
+        <form id="cms-resource-form" method="POST" action="/admin/cms/pages" data-cms-part="resource-form">
+          <ui-field name="title" required data-cms-part="text-field">
+            <ui-field-label>Title</ui-field-label>
+            <ui-input><input type="text" id="title" name="title" value="" required /></ui-input>
+            <ui-field-error></ui-field-error>
+          </ui-field>
+          <ui-field name="acl_preset" data-cms-part="select-field">
+            <ui-field-label>Access Policy</ui-field-label>
+            <ui-select id="acl-preset" name="acl_preset" default-value="public">
+              <ui-select-trigger>
+                <button type="button" aria-label="Access Policy"><ui-select-value></ui-select-value></button>
+              </ui-select-trigger>
+              <ui-select-content hidden>
+                <ui-select-list>
+                  <ui-select-item value="public"><ui-select-item-text>Public</ui-select-item-text><ui-select-item-indicator></ui-select-item-indicator></ui-select-item>
+                  <ui-select-item value="members"><ui-select-item-text>Members</ui-select-item-text><ui-select-item-indicator></ui-select-item-indicator></ui-select-item>
+                </ui-select-list>
+              </ui-select-content>
+            </ui-select>
+            <ui-field-error></ui-field-error>
+          </ui-field>
+          <ui-field name="published" data-cms-part="checkbox-field">
+            <label>
+              <ui-checkbox id="published" name="published" value="1" default-checked>
+                <ui-checkbox-indicator></ui-checkbox-indicator>
+              </ui-checkbox>
+              <span>Published</span>
+            </label>
+          </ui-field>
+          <div data-cms-part="form-actions">
+            <ui-button>
+              <button type="submit" name="submit_action" value="create" data-cms-part="submit-action" data-variant="primary">Create</button>
+            </ui-button>
+          </div>
+        </form>
+      </main>
+    `;
+
+    activeHandle = initCmsWorkspace(document, { navigate: vi.fn(), initAgent: false });
+    await tick();
+
+    for (const tag of [
+      "ui-input-group",
+      "ui-input-clear",
+      "ui-checkbox",
+      "ui-pagination",
+      "ui-alert-dialog",
+      "ui-select",
+    ]) {
+      expect(customElements.get(tag), `${tag} must be registered`).toBeDefined();
+    }
+
+    const rowDeleteForm = document.getElementById("row-delete-form") as HTMLFormElement;
+    let rowDeleteSubmits = 0;
+    rowDeleteForm.addEventListener("submit", (event) => {
+      event.preventDefault();
+      rowDeleteSubmits += 1;
+    });
+
+    const components = sharedAgent
+      .snapshot()
+      .filter((entry) => !entry.offPage && entry.component !== "more" && entry.component !== "closed");
+    for (const entry of components) {
+      expect(entry.label, `${entry.component} ${entry.ref} has no label`).toBeTruthy();
+    }
+    const labels = components.map((entry) => entry.label);
+    for (const expected of [
+      "New",
+      "Search",
+      "Filter",
+      "Edit: Administration",
+      "Delete: Administration",
+      "Title",
+      "Access Policy",
+      "Published",
+      "Create",
+    ]) {
+      expect(labels, `${expected} missing from snapshot`).toContain(expected);
+    }
+
+    const formEditRes = await sharedAgent.act({
+      steps: [
+        { ref: "Title", action: "setValue", args: ["Runbook"] },
+        { ref: "Access Policy", action: "setValue", args: ["Members"] },
+        { ref: "Published", action: "setChecked", args: [false] },
+      ],
+    });
+    expect(formEditRes.ok, formEditRes.error?.message).toBe(true);
+    await tick();
+
+    const resourceForm = document.getElementById("cms-resource-form") as HTMLFormElement;
+    resourceForm.addEventListener("submit", (event) => event.preventDefault());
+    resourceForm.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+    expect(
+      resourceForm.querySelector<HTMLInputElement>('input[name="published"][data-cms-checkbox-fallback]')?.value,
+    ).toBe("0");
+
+    allowConfirm = false;
+    const denied = await sharedAgent.act({
+      steps: [{ ref: "Delete: Administration", action: "press", args: ["Confirm"] }],
+    });
+    expect(denied.ok).toBe(false);
+    expect(rowDeleteSubmits).toBe(0);
+
+    allowConfirm = true;
+    const approved = await sharedAgent.act({
+      steps: [{ ref: "Delete: Administration", action: "press", args: ["Confirm"] }],
+    });
+    expect(approved.ok, approved.error?.message).toBe(true);
+    await tick();
+    expect(rowDeleteSubmits).toBe(1);
+    expect(
+      rowDeleteForm.querySelector<HTMLInputElement>('input[name="csrf_token"]')?.value,
+    ).toBe("row-csrf-1");
+  });
 });

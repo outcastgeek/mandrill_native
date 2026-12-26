@@ -1,12 +1,14 @@
 import {
   formatCents,
   localePath,
+  message,
   notifyError,
   notifySuccess,
   onUiButtonAction,
   postJsonWithCsrf,
   readMenuCatalog,
   readPageBootstrap,
+  serverErrorText,
 } from "./ui_boot.js";
 
 const BAG_STORAGE_KEY = "cafe_order_bag_v1";
@@ -34,7 +36,24 @@ export function loadOrderBag() {
 }
 
 export function saveOrderBag(items) {
-  sessionStorage.setItem(BAG_STORAGE_KEY, JSON.stringify(items));
+  try {
+    sessionStorage.setItem(BAG_STORAGE_KEY, JSON.stringify(items));
+  } catch {
+    // Storage may be unavailable in privacy modes.
+  }
+}
+
+function selectedLabel(control, value) {
+  if (!control) return value;
+  try {
+    const item = control.querySelector(`[value="${CSS.escape(String(value))}"]`);
+    if (!item) return value;
+    const label = item.closest("label") || item;
+    const text = (label.textContent || "").trim();
+    return text || value;
+  } catch {
+    return value;
+  }
 }
 
 export function initOrderExperience() {
@@ -66,10 +85,10 @@ export function initOrderExperience() {
   const bagStatusEl = document.getElementById("bag-status");
 
   let activeDrink = catalog[0] || {
-    slug: "espresso",
-    name: "Espresso",
-    price_cents: 350,
-    formatted_price: "$3.50",
+    slug: "",
+    name: "",
+    price_cents: 0,
+    formatted_price: formatCents(0),
     description: "",
   };
 
@@ -105,7 +124,10 @@ export function initOrderExperience() {
     const custom = currentCustomization();
     const unit = computeClientUnitPrice(activeDrink.price_cents, custom);
     const total = unit * custom.quantity;
-    previewEl.textContent = `${formatCents(unit)} each · Total ${formatCents(total)}`;
+    previewEl.textContent = message("client_price_each_total", {
+      unit: formatCents(unit),
+      total: formatCents(total),
+    });
   }
 
   function setStatus(el, msg, ok) {
@@ -117,9 +139,12 @@ export function initOrderExperience() {
   function openCustomizerFor(slug) {
     const found = bySlug.get(slug);
     if (found) activeDrink = found;
-    if (titleEl) titleEl.textContent = `Customize ${activeDrink.name}`;
+    if (titleEl) titleEl.textContent = message("client_customizer_title_for", { drink: activeDrink.name });
     if (descEl) {
-      descEl.textContent = `${activeDrink.description || ""} Base price ${formatCents(activeDrink.price_cents)}.`;
+      descEl.textContent = message("client_customizer_base_price", {
+        description: activeDrink.description || "",
+        price: formatCents(activeDrink.price_cents),
+      });
     }
     customState = {
       size: "medium",
@@ -154,17 +179,21 @@ export function initOrderExperience() {
       bagCountBadge.textContent = String(totalCups);
     }
     if (!bagListEl) return;
+    const focusedIndex = Number(document.activeElement?.dataset?.bagRemoveIndex);
     bagListEl.replaceChildren();
     if (bag.length === 0) {
       if (bagEmptyEl) bagEmptyEl.hidden = false;
-      if (bagTotalEl) bagTotalEl.textContent = "$0.00";
+      if (bagTotalEl) bagTotalEl.textContent = formatCents(0);
       if (bagCheckoutBtn) bagCheckoutBtn.disabled = true;
+      if (bagClearBtn) bagClearBtn.disabled = true;
       return;
     }
     if (bagEmptyEl) bagEmptyEl.hidden = true;
     if (bagCheckoutBtn) bagCheckoutBtn.disabled = false;
+    if (bagClearBtn) bagClearBtn.disabled = false;
 
     let grandTotal = 0;
+    let restoredFocus = null;
     bag.forEach((entry, idx) => {
       const unit = computeClientUnitPrice(entry.base_price_cents, entry);
       const lineTotal = unit * entry.quantity;
@@ -175,10 +204,16 @@ export function initOrderExperience() {
 
       const info = document.createElement("div");
       const strong = document.createElement("strong");
-      strong.textContent = `${entry.name} x${entry.quantity}`;
+      strong.textContent = `${entry.name} ×${entry.quantity}`;
       const meta = document.createElement("div");
       meta.className = "muted";
-      meta.textContent = `${entry.size} · ${entry.temperature} · ${entry.milk} milk${entry.extra_shot ? " · +shot" : ""}${entry.note ? ` · "${entry.note}"` : ""}`;
+      meta.textContent = message("client_bag_meta", {
+        size: entry.size_label || entry.size,
+        temp: entry.temperature_label || entry.temperature,
+        milk: entry.milk_label || entry.milk,
+        shot: entry.extra_shot ? message("client_bag_shot_suffix") : "",
+        note: entry.note ? message("client_bag_note_suffix", { note: entry.note }) : "",
+      });
       info.append(strong, meta);
 
       const right = document.createElement("div");
@@ -190,13 +225,19 @@ export function initOrderExperience() {
       const rmUi = document.createElement("ui-button");
       const rmBtn = document.createElement("button");
       rmBtn.type = "button";
-      rmBtn.setAttribute("aria-label", `Remove ${entry.name} from bag`);
-      rmBtn.textContent = "Remove";
+      rmBtn.dataset.bagRemoveIndex = String(idx);
+      rmBtn.setAttribute("aria-label", message("client_bag_remove_aria", { drink: entry.name }));
+      rmBtn.textContent = message("client_bag_remove_btn");
       rmUi.append(rmBtn);
+      if (idx === focusedIndex) restoredFocus = rmBtn;
       onUiButtonAction(rmUi, () => {
         const next = loadOrderBag().filter((_, i) => i !== idx);
         saveOrderBag(next);
         renderBag();
+        if (!restoredFocus) {
+          const nextButton = bagListEl.querySelector("[data-bag-remove-index]");
+          (nextButton || bagClearBtn || bagCheckoutBtn)?.focus?.();
+        }
       });
 
       right.append(priceSpan, rmUi);
@@ -205,6 +246,7 @@ export function initOrderExperience() {
     });
 
     if (bagTotalEl) bagTotalEl.textContent = formatCents(grandTotal);
+    if (restoredFocus) restoredFocus.focus();
   }
 
   async function placeSingleOrder(payload) {
@@ -253,11 +295,14 @@ export function initOrderExperience() {
       item: activeDrink.slug,
       name: activeDrink.name,
       base_price_cents: activeDrink.price_cents,
+      size_label: selectedLabel(sizeEl, custom.size),
+      temperature_label: selectedLabel(tempEl, custom.temperature),
+      milk_label: selectedLabel(milkEl, custom.milk),
       ...custom,
     });
     saveOrderBag(bag);
     renderBag();
-    notifySuccess(`Added ${activeDrink.name} to Order Bag`);
+    notifySuccess(message("client_bag_added_title"), activeDrink.name);
     if (dialogEl?.api?.close) dialogEl.api.close();
     if (drawerEl?.api?.open) drawerEl.api.open();
   });
@@ -265,7 +310,7 @@ export function initOrderExperience() {
   onUiButtonAction(orderNowBtn, async () => {
     const custom = currentCustomization();
     const payload = { item: activeDrink.slug, ...custom };
-    setStatus(customizerStatus, "Sending order to the barista bar...", true);
+    setStatus(customizerStatus, message("client_order_sending"), true);
     const { needsAuth, res } = await placeSingleOrder(payload);
     if (needsAuth) {
       const bag = loadOrderBag();
@@ -273,28 +318,30 @@ export function initOrderExperience() {
         item: activeDrink.slug,
         name: activeDrink.name,
         base_price_cents: activeDrink.price_cents,
+        size_label: selectedLabel(sizeEl, custom.size),
+        temperature_label: selectedLabel(tempEl, custom.temperature),
+        milk_label: selectedLabel(milkEl, custom.milk),
         ...custom,
       });
       saveOrderBag(bag);
       renderBag();
-      setStatus(
-        customizerStatus,
-        "Saved to your Order Bag. Sign in to submit your order.",
-        false,
-      );
+      setStatus(customizerStatus, message("client_order_saved_signin"), false);
       window.location.href = `${localePath("/login")}?next=${encodeURIComponent(localePath("/menu"))}`;
       return;
     }
     if (!res.ok) {
-      const msg = `Order rejected (${res.status}): ${res.data.error || "invalid_request"}`;
+      const msg = serverErrorText(res.data, res.status);
       setStatus(customizerStatus, msg, false);
-      notifyError("Order failed", msg);
+      notifyError(message("client_order_rejected"), msg);
       return;
     }
     const order = res.data;
     notifySuccess(
-      `Order #${order.order_id} placed`,
-      `${order.item} (${order.formatted_total}) sent to barista queue`,
+      message("client_order_placed_title", { id: order.order_id }),
+      message("client_order_placed_desc", {
+        item: activeDrink.name,
+        total: order.formatted_total,
+      }),
     );
     if (dialogEl?.api?.close) dialogEl.api.close();
     window.location.href = localePath("/pickup");
@@ -303,7 +350,7 @@ export function initOrderExperience() {
   onUiButtonAction(bagCheckoutBtn, async () => {
     const bag = loadOrderBag();
     if (bag.length === 0) return;
-    setStatus(bagStatusEl, `Placing ${bag.length} coffee order(s)...`, true);
+    setStatus(bagStatusEl, message("client_bag_placing", { count: bag.length }), true);
     const placedIds = [];
     for (let i = 0; i < bag.length; i += 1) {
       const entry = bag[i];
@@ -317,20 +364,16 @@ export function initOrderExperience() {
         note: entry.note || "",
       });
       if (needsAuth) {
-        setStatus(
-          bagStatusEl,
-          "Sign in as a customer to complete checkout. Your bag is saved.",
-          false,
-        );
+        setStatus(bagStatusEl, message("client_bag_signin_needed"), false);
         window.location.href = `${localePath("/login")}?next=${encodeURIComponent(localePath("/menu"))}`;
         return;
       }
       if (!res.ok) {
         saveOrderBag(bag.slice(i));
         renderBag();
-        const errText = `Checkout stopped (${res.status}): ${res.data.error || "error"}`;
+        const errText = serverErrorText(res.data, res.status);
         setStatus(bagStatusEl, errText, false);
-        notifyError("Checkout failed", errText);
+        notifyError(message("client_bag_checkout_failed"), errText);
         return;
       }
       placedIds.push(res.data.order_id);
@@ -338,8 +381,8 @@ export function initOrderExperience() {
     saveOrderBag([]);
     renderBag();
     notifySuccess(
-      `Placed ${placedIds.length} order(s)`,
-      `Order IDs: ${placedIds.map((id) => `#${id}`).join(", ")}`,
+      message("client_bag_placed_title", { count: placedIds.length }),
+      message("client_bag_placed_desc", { ids: placedIds.map((id) => `#${id}`).join(", ") }),
     );
     window.location.href = localePath("/pickup");
   });
@@ -347,15 +390,11 @@ export function initOrderExperience() {
   onUiButtonAction(bagClearBtn, () => {
     saveOrderBag([]);
     renderBag();
-    notifySuccess("Order Bag cleared");
+    notifySuccess(message("client_bag_cleared"));
   });
 
   if (bootstrap.user && loadOrderBag().length > 0 && bagStatusEl) {
-    setStatus(
-      bagStatusEl,
-      `Signed in as ${bootstrap.user}. Ready to submit your saved bag.`,
-      true,
-    );
+    setStatus(bagStatusEl, message("client_bag_ready_user", { user: bootstrap.user }), true);
   }
 
   renderBag();

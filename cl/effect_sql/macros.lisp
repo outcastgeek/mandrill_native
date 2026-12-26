@@ -1017,6 +1017,10 @@
   "Variadic SQL parameter tuple builder (`(sql:sql-params)` -> `Unit`, `(sql:sql-params a b c ...)` -> nested `Tuple`)."
   (effect-sql-internal:expand-variadic-sql-params exprs))
 
+(cl:defmacro tx-query (tx query cl:&rest kv-params)
+  "Execute verified multi-row query in `tx` with compile-time-checked named/variadic parameters."
+  (effect-sql-internal:expand-sql-exec-call 'effect-sql:exec-query tx query kv-params "sql:tx-query"))
+
 (cl:defmacro tx-query-one (tx query cl:&rest kv-params)
   "Execute verified single-row query in `tx` with compile-time-checked named/variadic parameters."
   (effect-sql-internal:expand-sql-exec-call 'effect-sql:exec-query-one tx query kv-params "sql:tx-query-one"))

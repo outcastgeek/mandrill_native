@@ -1,0 +1,1 @@
+import{i}from"./cafe_agent.EAgc0yig.js";import{i as t}from"./live_queue.CpD7Zi_d.js";import{i as n}from"./order_bag.v86bPaeF.js";import"./ui_boot.C5KobDv2.js";window.__cafeHomeReady=!0;function e(){n(),i(),t()}document.readyState==="loading"?document.addEventListener("DOMContentLoaded",e):e();

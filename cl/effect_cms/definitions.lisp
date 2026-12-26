@@ -474,14 +474,14 @@
                                  (eff:JsonObject (coalton:make-list ,@(cl:nreverse model-pairs)))))))
       `(%make-cms-resource-spec ,kind ,singular ,plural ,perm-prefix ,page-size ,flags ,form-sections ,model-opt))))
 
-(rt:defmacro! list-query (cl:&key kind locale page page-size (search ""))
+(rt:defmacro! list-query (cl:&key kind locale page page-size (search "") (filters 'coalton:Nil))
   "Data-driven Clojure/Malli builder for `CmsListQuery` (requires `:kind`, `:locale`, `:page`, `:page-size`):
-     (cms:list-query :kind :articles :locale :en-US :page 1 :page-size 20 :search \"\")"
+     (cms:list-query :kind :articles :locale :en-US :page 1 :page-size 20 :search \"\" :filters Nil)"
   (cl:unless (cl:and kind locale page page-size)
     (cl:error "cms:list-query requires explicit :kind, :locale, :page, and :page-size"))
   `(%make-cms-list-query ,(%cms-kw-str kind)
                          ,(%cms-canonical-locale locale "cms:list-query")
-                         ,page ,page-size ,search))
+                         ,page ,page-size ,search ,filters))
 
 (rt:defmacro! detail-fields (cl:&body field-triples)
   "Data-driven Clojure builder for `(List CmsDetailField)`:
@@ -546,6 +546,37 @@
     (let ((pfx (.permission-prefix spec)))
       (make-list (eff:cat pfx ":view") (eff:cat pfx ":create")
                  (eff:cat pfx ":edit") (eff:cat pfx ":delete"))))
+
+  (declare %json-obj-get-string (String * (List (Tuple String eff:JsonValue)) -> String))
+  (define (%json-obj-get-string target pairs)
+    (match (eff:find-key fst target pairs)
+      ((Some (Tuple _ (eff:JsonString s))) s)
+      (_ "")))
+
+  (declare %extract-filter-spec-pairs ((List eff:JsonValue) -> (List (Tuple String String))))
+  (define (%extract-filter-spec-pairs items)
+    (match items
+      ((Nil) Nil)
+      ((Cons item rest)
+       (match item
+         ((eff:JsonObject fields)
+          (let* ((k (%json-obj-get-string "key" fields))
+                 (p (%json-obj-get-string "param" fields))
+                 (eff-param (if (eff:str-blank? p) k p)))
+            (if (eff:str-blank? k)
+                (%extract-filter-spec-pairs rest)
+                (Cons (Tuple k eff-param) (%extract-filter-spec-pairs rest)))))
+         (_ (%extract-filter-spec-pairs rest))))))
+
+  (declare cms-resource-filter-specs (CmsResourceSpec -> (List (Tuple String String))))
+  (define (cms-resource-filter-specs spec)
+    "Extract declared `(Tuple filter-key query-param)` pairs from `spec`'s `:filters` config."
+    (match (.model-config spec)
+      ((Some (eff:JsonObject pairs))
+       (match (eff:find-key fst "filters" pairs)
+         ((Some (Tuple _ (eff:JsonArray arr))) (%extract-filter-spec-pairs arr))
+         (_ Nil)))
+      (_ Nil)))
 
   ;; Registration, full `contentmgmt2` model config, & translations ------------
 

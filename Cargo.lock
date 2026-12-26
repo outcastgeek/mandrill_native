@@ -1711,6 +1711,7 @@ name = "effect-server-identity"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "base64 0.22.1",
  "effect",
  "effect-html",
  "effect-macros",
@@ -1723,10 +1724,12 @@ dependencies = [
  "serde_json",
  "sha2 0.11.1",
  "sqlx-turso-sqlx",
+ "subtle",
  "time",
  "tokio",
  "tower",
  "uuid",
+ "zeroize",
 ]
 
 [[package]]
@@ -1778,6 +1781,7 @@ dependencies = [
  "prometheus",
  "serde",
  "serde_json",
+ "sha2 0.11.1",
  "time",
  "tokio",
  "tower",
@@ -3209,9 +3213,6 @@ dependencies = [
 name = "mandrill-runtime"
 version = "0.1.0"
 dependencies = [
- "bytes",
- "chrono",
- "cookie",
  "effect",
  "effect-html",
  "effect-otel",
@@ -3223,22 +3224,12 @@ dependencies = [
  "effect-tokio",
  "effect-tracing",
  "effect_cms",
- "futures-util",
- "http",
- "identity_rs",
  "native-interop",
- "opentelemetry",
- "percent-encoding",
- "prometheus",
  "rayon",
- "serde_json",
  "sha2 0.11.1",
- "sqlx-turso-sqlx",
- "sqlx_turso",
  "time",
  "tokio",
  "tracing",
- "uuid",
  "zstd 0.14.3",
 ]
 

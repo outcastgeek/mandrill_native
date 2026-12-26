@@ -4,12 +4,16 @@
 //! not a Web text-format serializer. A separate loopback listener/router owns the
 //! scrape surface; forging Host on the application listener does not reach it.
 
+#[cfg(feature = "prometheus")]
+pub use prometheus;
+
 use crate::effect_future;
 use effect::{Effect, EffectConstruction, HasCancellation, HasTaskSpawner};
 use effect_server::{HasTokio, HttpProtocols, Route, ServerError, ServerHost, ServerPolicy};
 use effect_server::{router, server};
 use std::convert::Infallible;
 use std::net::SocketAddr;
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 
 /// Explicit management exposure, validated against the native listener address.
@@ -242,6 +246,52 @@ impl<E> PreparedMetricsOutput<E> {
         // retained mapper frame; `self.mapper` keeps that stable payload live for the call.
         let errors = unsafe { self.errors.as_ref() };
         errors(error)
+    }
+
+    /// Synchronously encode `registry` into a bounded regional `BufferView<'static>` checked out
+    /// from this `PreparedMetricsOutput` pool using the official `prometheus::TextEncoder`.
+    ///
+    /// # Errors
+    /// Returns mapped capacity or encoder errors without allocating outside the prepared buffer.
+    pub fn encode_registry(
+        &self,
+        registry: &prometheus::Registry,
+        maximum_bytes: NonZeroUsize,
+        errors: impl Fn(prometheus::Error) -> E,
+    ) -> Result<(BufferView<'static>, http::HeaderValue), E> {
+        use prometheus::Encoder;
+        if maximum_bytes.get() > self.buffer_capacity {
+            return Err(self.capacity_error(MemoryError::ValueTooLarge {
+                requested: Bytes::new(maximum_bytes.get()),
+                capacity: Bytes::new(self.buffer_capacity),
+            }));
+        }
+        let mut lease = self
+            .buffers
+            .try_checkout()
+            .map_err(|err| self.capacity_error(err))?;
+        lease.clear();
+        let mut output = BoundedMetrics {
+            maximum: maximum_bytes.get(),
+            bytes: MetricsBytes::Prepared(lease),
+            failure: None,
+        };
+        let encoder = prometheus::TextEncoder::new();
+        let families = registry.gather();
+        if let Err(error) = encoder.encode(&families, &mut output) {
+            let failure = output.failure;
+            drop(output);
+            if let Some(mem_err) = failure {
+                return Err(self.capacity_error(mem_err));
+            }
+            return Err(errors(error));
+        }
+        let media = http::HeaderValue::from_str(encoder.format_type())
+            .map_err(|error| errors(prometheus::Error::Msg(error.to_string())))?;
+        match output.bytes {
+            MetricsBytes::Prepared(buffer) => Ok((BufferView::new(buffer.share()), media)),
+            MetricsBytes::Ordinary(_) => Err(self.capacity_error(MemoryError::UnsupportedRunContract)),
+        }
     }
 }
 

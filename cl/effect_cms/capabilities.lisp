@@ -15,12 +15,14 @@
   (:locale    :string)
   (:page      :u32)
   (:page-size :u32)
-  (:search    :string))
+  (:search    :string)
+  (:filters   (:list (:tuple :string :string))))
 
 (eff:def-record CmsListRow (:prefix cms-list-row :json cl:t)
   (:id         :string)
   (:title      :string)
   (:slug       :string)
+  (:summary    :string)
   (:status     :string)
   (:updated-at :string))
 
@@ -72,12 +74,12 @@
 
 ;; Data-driven Clojure/Malli keyword builders ----------------------------------
 
-(rt:defmacro! list-row (cl:&key ((:id id-arg) cl:nil) title slug status (updated-at ""))
+(rt:defmacro! list-row (cl:&key ((:id id-arg) cl:nil) title slug (summary "") status (updated-at ""))
   "Data-driven Clojure/Malli builder for `CmsListRow`:
-     (cms:list-row :id \"a1\" :title \"Hello\" :slug \"hello\" :status :published :updated-at ts)"
+     (cms:list-row :id \"a1\" :title \"Hello\" :slug \"hello\" :summary \"...\" :status :published :updated-at ts)"
   (cl:unless (cl:and id-arg title slug status)
     (cl:error "cms:list-row requires :id, :title, :slug, and :status"))
-  `(CmsListRow ,id-arg ,title ,slug ,(%cms-kw-str status) ,updated-at))
+  `(CmsListRow ,id-arg ,title ,slug ,summary ,(%cms-kw-str status) ,updated-at))
 
 (rt:defmacro! list-result (cl:&key (items cl:nil items-p)
                                    (query cl:nil)
@@ -198,13 +200,18 @@
 
   ;; Validated DTO constructors & payload helpers ------------------------------
 
-  (declare %make-cms-list-query (String * String * U32 * U32 * String -> (Result CmsError CmsListQuery)))
-  (define (%make-cms-list-query kind locale page page-size search)
+  (declare %make-cms-list-query (String * String * U32 * U32 * String * (List (Tuple String String)) -> (Result CmsError CmsListQuery)))
+  (define (%make-cms-list-query kind locale page page-size search filters)
     (cond
       ((eff:str-blank? kind) (Err (CmsInvalidArg "cms-list-query: resource kind must not be empty")))
       ((== page 0)           (Err (CmsInvalidArg "cms-list-query: page must be >= 1")))
       ((== page-size 0)      (Err (CmsInvalidArg "cms-list-query: page-size must be >= 1")))
-      (True                  (Ok (CmsListQuery kind locale page page-size search)))))
+      (True                  (Ok (CmsListQuery kind locale page page-size search filters)))))
+
+  (declare cms-list-query-filter (CmsListQuery * String -> (Optional String)))
+  (define (cms-list-query-filter q key)
+    "Look up an active filter value by filter key on `CmsListQuery`."
+    (map snd (eff:find-key fst key (cms-list-query-filters q))))
 
   (declare make-cms-detail-query (String * String * String -> (Result CmsError CmsDetailQuery)))
   (define (make-cms-detail-query kind record-id locale)
@@ -250,6 +257,7 @@
         (Tuple "id"         (eff:JsonString (cms-list-row-id row)))
         (Tuple "title"      (eff:JsonString (cms-list-row-title row)))
         (Tuple "slug"       (eff:JsonString (cms-list-row-slug row)))
+        (Tuple "summary"    (eff:JsonString (cms-list-row-summary row)))
         (Tuple "status"     (eff:JsonString (cms-list-row-status row)))
         (Tuple "updated_at" (eff:JsonString (cms-list-row-updated-at row)))))))
 

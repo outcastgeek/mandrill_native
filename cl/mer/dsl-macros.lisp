@@ -13,9 +13,10 @@
 
 (defmacro mer:def-app-package (name &rest extra-options)
   "Define a business application package using `#:coalton`, `#:coalton-prelude`, and `#:mer/dsl`.
-   Auto-export is ENABLED by default (`:auto-export t`); pass `:auto-export cl:nil` or
-   `(:auto-export cl:nil)` to opt out."
+   Auto-export is ENABLED by default (`:auto-export t`); optional `:context RootType` registers
+   the package's default Pyramid context type so `def-handler` / `def-exception-handler` omit type ceremony."
   (let ((auto-export-p t)
+        (root-ctx nil)
         (pkg-clauses nil)
         (rest extra-options))
     (loop while rest do
@@ -25,6 +26,10 @@
            (setf auto-export-p (effect-internal:opt-true-p (pop rest))))
           ((and (consp item) (eq (first item) :auto-export))
            (setf auto-export-p (effect-internal:opt-true-p (second item))))
+          ((eq item :context)
+           (setf root-ctx (pop rest)))
+          ((and (consp item) (eq (first item) :context))
+           (setf root-ctx (second item)))
           (t (push item pkg-clauses)))))
     (let ((defpkg-form
             `(cl:defpackage ,name
@@ -32,6 +37,9 @@
                (:local-nicknames
                 (#:eff      #:effect)
                 (#:srv      #:effect-server)
+                (#:ring     #:effect-ring)
+                (#:ring-mw  #:effect-ring-middleware)
+                (#:ring-ws  #:effect-ring-ws)
                 (#:html     #:effect-html)
                 (#:sql      #:effect-sql)
                 (#:id       #:effect-server-identity)
@@ -49,12 +57,11 @@
                 (#:mtest    #:mer-testing)
                 (#:str      #:coalton/string))
                ,@(nreverse pkg-clauses))))
-      (if auto-export-p
-          `(cl:eval-when (:compile-toplevel :load-toplevel :execute)
-             (cl:unless (cl:find-package ',name)
-               ,defpkg-form)
-             (effect-internal:enable-auto-export ',name))
-          defpkg-form))))
+      `(cl:eval-when (:compile-toplevel :load-toplevel :execute)
+         (cl:unless (cl:find-package ',name)
+           ,defpkg-form)
+         ,@(when auto-export-p `((effect-internal:enable-auto-export ',name)))
+         ,@(when root-ctx `((mer-internal:register-package-root-context ',name ',root-ctx)))))))
 
 ;;; 2. First-Imposition MER Grammar Macros (`def-view`, `def-handler`, --------
 ;;;    `def-protected-handler`, `def-page`, `def-tween`, `def-before-render`,
@@ -237,7 +244,7 @@
                  (mer:request-set-render-payload!
                   ,req-var
                   (mer:RenderDeferred (coalton:fn () (mer:render-json-payload-now ,req-var ,val-sym)))))
-                (effect:eff-succeed (mer:response-ok "")))
+                (effect:eff-succeed (effect-ring:response "")))
               (mer:render-json-payload-now ,req-var ,val-sym)))))
       ((member renderer '("html" "effect-html" "shared-html") :test #'string=)
        (let ((page-sym (gensym "HTML-PAGE-")))
@@ -249,7 +256,7 @@
                  (mer:request-set-render-payload!
                   ,req-var
                   (mer:RenderDeferred (coalton:fn () (mer:render-html-payload-now ,req-var ,page-sym)))))
-                (effect:eff-succeed (mer:response-ok "")))
+                (effect:eff-succeed (effect-ring:response "")))
               (mer:render-html-payload-now ,req-var ,page-sym)))))
       (t
        ;; `"text"`, `"string"`, or custom named renderer (e.g., `"markdown"`): body yields String
@@ -260,62 +267,126 @@
               (coalton:do
                 (coalton:_ coalton:<-
                  (mer:request-set-render-payload! ,req-var (mer:RenderTextValue ,txt-sym)))
-                (effect:eff-succeed (mer:response-ok "")))
-              (effect:eff-succeed (mer:response-ok ,txt-sym))))))))
+                (effect:eff-succeed (effect-ring:response "")))
+              (effect:eff-succeed (effect-ring:response ,txt-sym))))))))
 
-  (defun %infer-context-req-type (req-param context-pat)
-    "Resolve `(values req-var req-type-or-nil)` for `def-handler` / `def-protected-handler`."
+  (defun %resolve-mer-default-req-type (context-pat pkg)
+    "Resolve default `MerRequest` type from `:context` pattern or package `:context`."
     (cond
-      ((consp req-param) (values (first req-param) (second req-param)))
       ((and context-pat (consp context-pat) (symbolp (first context-pat)))
        (let ((tree-ty (gethash (first context-pat) *mer-resource-tree-ctors*)))
-         (values req-param (if tree-ty `(mer:MerRequest ,tree-ty) nil))))
-      (t (values req-param '(mer:MerRequest :ctx)))))
+         (if tree-ty `(mer:MerRequest ,tree-ty) '(mer:MerRequest :ctx))))
+      ((let ((pkg-ctx (lookup-package-root-context pkg)))
+         (when pkg-ctx
+           `(mer:MerRequest ,(intern (symbol-name pkg-ctx) pkg)))))
+      (t '(mer:MerRequest :ctx))))
 
-  (defun %wrap-handler-context (req-var context-pat not-found-msg body)
-    (if context-pat
-        `(coalton:match (mer:request-context ,req-var)
-           (,context-pat (coalton:do ,@body))
-           (coalton:_ (effect:eff-fail (mer:HttpNotFound ,not-found-msg))))
-        `(coalton:do ,@body))))
+  (defun %compile-mer-handler-body (req-var prefix-steps context-pat not-found-msg renderer body)
+    "Compile handler body with transparent `LiftMer` on `<-` steps, bare Ring response maps,
+     and automatic `IntoMerReturn` / Pyramid renderer payload lifting."
+    (let* ((last-form (car (last body)))
+           (bare-ring-map-p (effect-ring-internal:ring-response-map-head-p last-form))
+           (effective-renderer (if bare-ring-map-p nil renderer))
+           (tail-lift-fn (cond
+                           ((null effective-renderer) 'mer/dsl::into-mer-return)
+                           ((member effective-renderer '("html" "effect-html" "shared-html") :test #'string=)
+                            'effect:eff-succeed)
+                           (t 'mer/dsl::lift-mer)))
+           (inner-body (effect-ring-internal:transform-ring-body-exprs
+                        body
+                        :prefix-steps (if context-pat nil prefix-steps)
+                        :lift-step-fn 'mer/dsl::lift-mer
+                        :lift-return-fn tail-lift-fn))
+           (ctx-body (if context-pat
+                         (let ((match-form
+                                 `(coalton:match (mer:request-context ,req-var)
+                                    (,context-pat ,inner-body)
+                                    (coalton:_ (effect:eff-fail (mer:HttpNotFound ,not-found-msg))))))
+                           (if prefix-steps
+                               (effect-ring-internal:transform-ring-body-exprs
+                                (list match-form)
+                                :prefix-steps prefix-steps
+                                :lift-step-fn 'mer/dsl::lift-mer
+                                :lift-return-fn 'mer/dsl::into-mer-return)
+                               match-form))
+                         inner-body)))
+      (%wrap-handler-renderer req-var effective-renderer ctx-body))))
 
-(effect-internal:defmacro! mer:def-handler (name (req) &body clauses-and-body)
-  "Define a First-Imposition MER request handler with implicit `coalton:do`, automatic Pyramid
-   `:renderer` adaptation (inferred from `def-app` or explicit `:renderer :json|:html|:markdown|:response`),
-   optional `:context (Ctor ...) :not-found \"...\"`, `:capabilities (:html :sql)`, and invisible `(declare ...)`."
-  (multiple-value-bind (env-type capabilities error-type _csrf context-pat not-found-msg renderer export-opt body)
-      (%parse-handler-options clauses-and-body 'def-handler name)
-    (declare (ignore _csrf))
-    (multiple-value-bind (req-var req-type) (%infer-context-req-type req context-pat)
-      (let* ((fn-sig   (when req-type `(,req-type coalton:-> (effect:Effect ,env-type ,error-type mer:MerResponse))))
-             (full-sig (when fn-sig (if capabilities `(,@capabilities coalton:=> ,@fn-sig) fn-sig)))
-             (wrapped  (%wrap-handler-renderer req-var renderer (%wrap-handler-context req-var context-pat not-found-msg body))))
-        (effect-internal:maybe-wrap-export
-         export-opt (list name)
-         `(coalton:coalton-toplevel
-            ,@(when full-sig `((coalton:declare ,name ,full-sig)))
-            (coalton:define (,name ,req-var)
-              ,wrapped)))))))
+(eval-when (:compile-toplevel :load-toplevel :execute)
+  (defun %req-spec-has-mer-request-p (spec)
+    (cond
+      ((symbolp spec) (eq spec 'mer:MerRequest))
+      ((consp spec) (or (%req-spec-has-mer-request-p (car spec))
+                        (%req-spec-has-mer-request-p (cdr spec))))
+      (t nil)))
+
+  (defun %mer-def-handler-applies-p (name req-spec clauses-and-body)
+    (let* ((pkg (or (symbol-package name) *package*))
+           (uses (package-use-list pkg))
+           (mer-dsl-pkg (find-package '#:mer/dsl))
+           (mer-pkg (find-package '#:mer)))
+      (or (member mer-dsl-pkg uses :test #'eq)
+          (member mer-pkg uses :test #'eq)
+          (%req-spec-has-mer-request-p req-spec)
+          (lookup-view-renderer name)
+          (loop for tail on clauses-and-body by #'cddr
+                while (keywordp (first tail))
+                thereis (member (first tail) '(:renderer :context :not-found :csrf-options) :test #'eq)))))
+
+  (defun %expand-mer-def-handler (name req clauses-and-body)
+    (multiple-value-bind (env-type capabilities error-type _csrf context-pat not-found-msg renderer export-opt body)
+        (%parse-handler-options clauses-and-body 'def-handler name)
+      (declare (ignore _csrf))
+      (let* ((pkg (or (symbol-package name) *package*))
+             (def-req-ty (%resolve-mer-default-req-type context-pat pkg)))
+        (multiple-value-bind (req-var req-type prefix-steps)
+            (effect-ring-internal:expand-ring-destructure
+             req
+             :default-type def-req-ty
+             :decode-body-fn 'effect-ring:decode-body
+             :decode-query-fn 'effect-ring:decode-query
+             :decode-path-fn 'effect-ring:decode-path)
+          (let* ((fn-sig `(,req-type coalton:-> (effect:Effect ,env-type ,error-type (effect-ring:RingResponse ,env-type))))
+                 (full-sig (if capabilities `(,@capabilities coalton:=> ,@fn-sig) fn-sig))
+                 (wrapped (%compile-mer-handler-body req-var prefix-steps context-pat not-found-msg renderer body)))
+            (effect-internal:maybe-wrap-export
+             export-opt (list name)
+             `(coalton:coalton-toplevel
+                (coalton:declare ,name ,full-sig)
+                (coalton:define (,name ,req-var)
+                  ,wrapped))))))))
+
+  (effect-ring-internal:register-def-handler-hook
+   #'%mer-def-handler-applies-p
+   #'%expand-mer-def-handler))
 
 (effect-internal:defmacro! mer:def-exception-handler (name (req err) &body clauses-and-body)
-  "Define a First-Imposition Pyramid MultiView exception handler `(req err)` with implicit `coalton:do`,
-   automatic `:renderer` adaptation (inferred from `def-app` `(:exceptions ...)` or explicit `:renderer`),
-   and invisible `(declare name ((MerRequest :ctx) * MerError -> (Effect MerEnv MerError MerResponse)))`."
+  "Define a First-Imposition Pyramid MultiView exception handler `(req err)` built on `cl/effect_ring`
+   with Ring destructuring, bare keywordized Ring response maps, transparent `LiftMer`, and `:renderer` support."
   (multiple-value-bind (env-type capabilities error-type _csrf _ctx _nf renderer export-opt body)
       (%parse-handler-options clauses-and-body 'def-exception-handler name)
     (declare (ignore _csrf _ctx _nf))
-    (multiple-value-bind (req-var req-type) (%infer-context-req-type req nil)
-      (let* ((err-var  (if (consp err) (first err) err))
-             (err-type (if (consp err) (second err) 'mer:MerError))
-             (fn-sig   `(,req-type coalton-prelude:* ,err-type coalton:-> (effect:Effect ,env-type ,error-type mer:MerResponse)))
-             (full-sig (if capabilities `(,@capabilities coalton:=> ,@fn-sig) fn-sig))
-             (wrapped  (%wrap-handler-renderer req-var renderer `(coalton:do ,@body))))
-        (effect-internal:maybe-wrap-export
-         export-opt (list name)
-         `(coalton:coalton-toplevel
-            (coalton:declare ,name ,full-sig)
-            (coalton:define (,name ,req-var ,err-var)
-              ,wrapped)))))))
+    (let* ((pkg (or (symbol-package name) *package*))
+           (def-req-ty (%resolve-mer-default-req-type nil pkg)))
+      (multiple-value-bind (req-var req-type prefix-steps)
+          (effect-ring-internal:expand-ring-destructure
+           req
+           :default-type def-req-ty
+           :decode-body-fn 'effect-ring:decode-body
+           :decode-query-fn 'effect-ring:decode-query
+           :decode-path-fn 'effect-ring:decode-path)
+        (let* ((err-var  (if (consp err) (first err) err))
+               (err-type (if (consp err) (second err) 'mer:MerError))
+               (fn-sig   `(,req-type coalton-prelude:* ,err-type
+                                     coalton:-> (effect:Effect ,env-type ,error-type (effect-ring:RingResponse ,env-type))))
+               (full-sig (if capabilities `(,@capabilities coalton:=> ,@fn-sig) fn-sig))
+               (wrapped  (%compile-mer-handler-body req-var prefix-steps nil "Resource not found" renderer body)))
+          (effect-internal:maybe-wrap-export
+           export-opt (list name)
+           `(coalton:coalton-toplevel
+              (coalton:declare ,name ,full-sig)
+              (coalton:define (,name ,req-var ,err-var)
+                ,wrapped))))))))
 
 (effect-internal:defmacro! mer:def-request-method (name params-and-ret &body clauses-and-body)
   "Define a statically typed Pyramid request method (`config.add_request_method(..., reify=True)`)
@@ -443,7 +514,7 @@
                      (push `(,lang-sym (mer/dsl::req-lang ,req-param)) binds))
                    (when (and (not (member nonce-sym param-names :test #'eq))
                               (%tree-free-sym-p compiled-body nonce-sym))
-                     (push `(,nonce-sym (mer/dsl:req-csp-nonce ,req-param)) binds))
+                     (push `(,nonce-sym (effect-ring:get ,req-param :csp-nonce)) binds))
                    (nreverse binds))))
              (final-body (if auto-bindings
                              `(coalton:let ,auto-bindings ,compiled-body)
@@ -498,7 +569,11 @@
              (eff-env     (if (and capabilities (not has-env)) :r env-type))
              (void-sym    (intern "VOID" pkg))
              (fn-sig      `(,void-sym coalton:-> (mer:TweenSpec ,eff-env :ctx)))
-             (full-sig    (if capabilities `(,@capabilities coalton:=> ,@fn-sig) fn-sig)))
+             (full-sig    (if capabilities `(,@capabilities coalton:=> ,@fn-sig) fn-sig))
+             (compiled    (effect-ring-internal:transform-ring-body-exprs
+                           body
+                           :lift-step-fn 'mer/dsl::lift-mer
+                           :lift-return-fn 'mer/dsl::into-mer-return)))
         (register-defined-tween name tween-name over-canon under-canon)
         (effect-internal:maybe-wrap-export
          export-opt (list name)
@@ -514,7 +589,7 @@
                  (coalton:make-list ,@under-list)
                  (coalton:fn (,next)
                    (coalton:fn (,req)
-                     (coalton:do ,@body))))))))))))
+                     ,compiled)))))))))))
 
 (effect-internal:defmacro! mer:def-before-render (name (req) &body clauses-and-bindings)
   "Define a declarative `BeforeRender` subscriber binding `(key value-expr)` pairs into renderer globals
@@ -672,10 +747,15 @@
           (:export      (setf export-opt v))
           (otherwise    (error "Unknown option ~S in def-renderer ~S" k name)))))
     (when (null body)
-      (error "def-renderer ~S requires a body expression returning (Result MerError MerResponse)" name))
-    (let ((void-sym  (intern "VOID" pkg))
-          (body-form (if (null (cdr body)) (car body) `(coalton:progn ,@body)))
-          (add-op    (if override-p 'mer:registry-override-renderer 'mer:registry-add-renderer)))
+      (error "def-renderer ~S requires a body expression returning (Result MerError (RingResponse :r)) or a bare Ring response map" name))
+    (let* ((void-sym  (intern "VOID" pkg))
+           (raw-last  (car (last body)))
+           (body-form (cond
+                        ((and (null (cdr body)) (effect-ring-internal:ring-response-map-head-p raw-last))
+                         `(coalton-prelude:Ok ,(effect-ring-internal:expand-ring-response-map raw-last)))
+                        ((null (cdr body)) raw-last)
+                        (t `(coalton:progn ,@body))))
+           (add-op    (if override-p 'mer:registry-override-renderer 'mer:registry-add-renderer)))
       (register-defined-renderer name ren-name reg-fn override-p)
       (effect-internal:maybe-wrap-export
        export-opt (list name reg-fn)
@@ -683,11 +763,11 @@
           (eval-when (:compile-toplevel :load-toplevel :execute)
             (register-defined-renderer ',name ,ren-name ',reg-fn ,(not (null override-p))))
           (coalton:coalton-toplevel
-            (coalton:declare ,name (,void-sym coalton:-> mer:NamedRenderer))
+            (coalton:declare ,name (,void-sym coalton:-> (mer:NamedRenderer :r)))
             (coalton:define (,name)
               (mer::%make-named-renderer ,ren-name
                 (coalton:fn (,input-var) ,body-form)))
-            (coalton:declare ,reg-fn (,void-sym coalton:-> mer:RendererRegistry))
+            (coalton:declare ,reg-fn (,void-sym coalton:-> (mer:RendererRegistry :r)))
             (coalton:define (,reg-fn)
               (coalton:match (,add-op (mer:default-renderer-registry) (,name))
                 ((coalton-prelude:Ok ,g!reg) ,g!reg)
@@ -744,17 +824,6 @@
   (multiple-value-bind (src-expr canonical-key args-expr)
       (%parse-and-validate-t!-args (list* src key args))
     `(mer/dsl::%t-text ,src-expr ,canonical-key ,args-expr)))
-
-(defmacro mer/dsl:with-headers (resp &rest kv-pairs)
-  "Apply one or more header key/value pairs to a `MerResponse` (ONE canonical multi-header verb):
-     (with-headers resp :x-cafe-audit \"verified\" :traceparent tp)"
-  (unless (evenp (length kv-pairs))
-    (error "with-headers expects an even list of header key/value pairs, got ~S" kv-pairs))
-  (let ((acc resp))
-    (loop for (k v) on kv-pairs by #'cddr do
-      (let ((k-expr (if (keywordp k) (string-downcase (symbol-name k)) k)))
-        (setf acc `(mer:response-with-header ,acc ,k-expr ,v))))
-    acc))
 
 ;;; 2d. Compile-Time-Checked Named SQL Parameter Macros (`db-query`, `db-exec`, ...)
 

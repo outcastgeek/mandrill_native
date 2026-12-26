@@ -344,6 +344,9 @@ struct TursoConnectOptionsInner {
     log_settings: LogSettings,
     /// Shared lazy native database state for this logical in-memory target.
     memory_state: Option<Arc<TursoMemoryState>>,
+    /// Shared lazy native database state for a local file target so every pooled connection
+    /// shares one in-process Turso MVCC store instead of opening conflicting file handles.
+    file_state: Option<Arc<TursoMemoryState>>,
     /// Optional preconfigured local native database retained instead of rebuilt.
     native_database: Option<TursoNativeDatabase>,
     #[cfg(feature = "sync")]
@@ -469,6 +472,8 @@ impl TursoConnectOptionsInner {
         cache_mode: TursoCacheMode,
         memory_state: Option<Arc<TursoMemoryState>>,
     ) -> Self {
+        let file_state = matches!(&target, TursoDatabaseTarget::File(_))
+            .then(|| Arc::new(TursoMemoryState::new()));
         Self {
             target,
             open_mode: TursoOpenMode::ReadWrite,
@@ -484,6 +489,7 @@ impl TursoConnectOptionsInner {
             pragmas: Cow::Borrowed(DEFAULT_PRAGMAS),
             log_settings: LogSettings::default(),
             memory_state,
+            file_state,
             native_database: None,
             #[cfg(feature = "sync")]
             native_sync_database: None,
@@ -690,6 +696,11 @@ impl TursoConnectOptions {
         self.0.memory_state.as_deref()
     }
 
+    /// Borrow the shared initialization state when these options select a local file target.
+    pub(crate) fn file_state(&self) -> Option<&TursoMemoryState> {
+        self.0.file_state.as_deref()
+    }
+
     /// Retain the preconfigured local database, if one was supplied.
     pub(crate) fn native_database(&self) -> Option<turso::Database> {
         self.0
@@ -714,6 +725,7 @@ impl TursoConnectOptions {
         inner.target = TursoDatabaseTarget::File(filename.as_ref().to_path_buf());
         inner.cache_mode = TursoCacheMode::Private;
         inner.memory_state = None;
+        inner.file_state = Some(Arc::new(TursoMemoryState::new()));
         self
     }
 
@@ -726,6 +738,7 @@ impl TursoConnectOptions {
             inner.target = new_memory_target();
             inner.cache_mode = TursoCacheMode::Shared;
             inner.memory_state = Some(Arc::new(TursoMemoryState::new()));
+            inner.file_state = None;
             return self;
         }
 
@@ -733,6 +746,7 @@ impl TursoConnectOptions {
             inner.target = TursoDatabaseTarget::File(PathBuf::from(":memory:"));
             inner.cache_mode = TursoCacheMode::Private;
             inner.memory_state = None;
+            inner.file_state = Some(Arc::new(TursoMemoryState::new()));
         }
 
         self

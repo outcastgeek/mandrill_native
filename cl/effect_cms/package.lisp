@@ -96,6 +96,7 @@
    #:cms-resource-form-sections
    #:cms-resource-model-config
    #:cms-resource-synced-permissions
+   #:cms-resource-filter-specs
    #:cms-register-resource
    #:cms-set-resource-form-schema
    #:cms-configure-resource-model
@@ -111,11 +112,14 @@
    #:cms-list-query-page
    #:cms-list-query-page-size
    #:cms-list-query-search
+   #:cms-list-query-filters
+   #:cms-list-query-filter
    #:CmsListRow
    #:list-row
    #:cms-list-row-id
    #:cms-list-row-title
    #:cms-list-row-slug
+   #:cms-list-row-summary
    #:cms-list-row-status
    #:cms-list-row-updated-at
    #:CmsListResult
@@ -270,6 +274,7 @@
    #:cms-set-page-override
    #:cms-clear-page-override
    #:cms-set-document-layout
+   #:cms-body
    #:cms-list-synced-permissions
    #:cms-build-canonical-url
    #:cms-normalize-datetime

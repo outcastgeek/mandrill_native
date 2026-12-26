@@ -6,6 +6,12 @@
 
 (in-package #:effect-cms)
 
+;; Typed `effect-html` component for embedding attested `effect_cms` `SharedHtml`
+
+(html:def-html cms-body ((body-html :string))
+  "Embed attested `crates/effect_cms` `SharedHtml` markup inside a typed `def-html` / `def-page` / `def-layout`."
+  (html:html-sink-trusted body-html))
+
 ;; Tier 3: pure View-Model structs ---------------------------------------------
 
 (eff:def-record CmsBreadcrumbVM (:prefix cms-breadcrumb)
@@ -619,7 +625,7 @@
                     ((None)   (eff:eff-fail
                                (CmsNotFound (eff:cat "cms-dispatch-store-capability: unknown CMS resource kind " kind))))))
            (let locale = (eff:octets->non-empty-string-or raw-payload ""))
-           (q <- (eff:eff-from-result (%make-cms-list-query kind locale 1 ps "")))
+           (q <- (eff:eff-from-result (%make-cms-list-query kind locale 1 ps "" Nil)))
            (res <- (cms-query-list q))
            (json-str <- (%cms-encode-json (to-json-value res)))
            (eff:eff-succeed (eff:octets-from-string json-str))))

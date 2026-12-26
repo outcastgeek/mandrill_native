@@ -1,1832 +1,1192 @@
-//! Async Turso MVCC SQL subsystem backed by `crates/effect_sql` and `crates/sqlx_turso`.
-//!
-//! Enforces:
-//! - Turso native MVCC (`PRAGMA journal_mode = 'mvcc'` + `BEGIN CONCURRENT` via typed
-//!   `TursoTransactionMode::Concurrent`, NEVER hardcoded to `BEGIN IMMEDIATE`).
-//! - Dedicated connection checkout per active transaction with real async `ROLLBACK` on
-//!   explicit rollback or runtime shutdown, and strict `CommitOutcomeUnknown` preservation
-//!   on uncertain commit acknowledgment (quarantining the connection, NEVER silently retrying).
-//! - Zero-JSON binary parameter binding (`MandrillSqlParam`) and owned rowset decoding
-//!   (`SqlRowSet` -> `MandrillSqlCell` with borrowed UTF-8/blob slices).
-//! - Reversible `effect_sql::SqlMigrator` (`up`, `down`, `plan_up`/`inspect_dirty`, `recover`).
-//! - Effect-first async execution (`effect_future!` + `effect! { run; ... }`) delivering
-//!   completions onto the regional `PreparedQueue` event ring (zero Tokio -> SBCL callbacks).
+//! Thin C-ABI export of `crates/effect_sql` + native Turso MVCC (`BEGIN CONCURRENT`,
+//! reversible `SqlMigrator`, `Identifier`-validated savepoints, `CommitOutcomeUnknown`
+//! preservation, and unified framed `Effect<A, E, R>` execution for both sync and async APIs).
 
 use crate::abi::{
     MandrillEvent, MandrillEventKind, MandrillSqlCell, MandrillSqlMigrationSpec, MandrillSqlParam,
-    MandrillSqlParamKind, MandrillSqlTxMode, MandrillStatus,
+    MandrillSqlParamKind, MandrillStatus,
 };
-use crate::event_ring::EventRing;
-use crate::runtime::MandrillRuntimeEnv;
-use core::future::Future;
-use core::str::FromStr;
-use effect::memory::MemoryError;
-use effect::{Effect, Exit, effect, effect_future};
+use crate::ffi::{BridgeResult, map_memory_status, read_slice, read_slice_utf8};
+use crate::memory::REGION_SQL;
+use crate::runtime::{MandrillRuntimeEnv, MandrillRuntimeInner};
+use effect::memory::{Bytes as MemBytes, MemoryError, MemoryPlan, MetadataLock, Partition, RegionId};
+use effect::{Effect, effect, effect_try_future};
+use effect_sql::sqlx::migrate::{Migration, MigrationType};
+use effect_sql::sqlx::{
+    AssertSqlSafe, Column, Executor, Row, SqlSafeStr, Turso, TursoConnectOptions, TursoConnection,
+    TursoPool, TursoPoolOptions, TursoRow, TypeInfo, ValueRef,
+};
 use effect_sql::{
-    MigrationCatalog, MigrationStep, RecoveryDecision, Rollback, SQLX_JOURNAL, SqlError, SqlKernel,
-    sql,
+    Identifier, MigrationCatalog, MigrationStep, RecoveryDecision, Rollback, SQLX_JOURNAL,
+    SqlClient, SqlError, SqlKernel, SqlTransactionMode, sql,
 };
-use effect_tokio::RuntimeOwner;
-use native_interop::BorrowedSlice;
-use sqlx::migrate::{Migration, MigrationType};
-use sqlx::pool::PoolConnection;
-use sqlx::{
-    Arguments, AssertSqlSafe, Column, Decode, Executor, Row, SqlSafeStr, TypeInfo, ValueRef,
-};
-use sqlx_turso::{
-    Turso, TursoArguments, TursoConnectOptions, TursoPool, TursoPoolOptions, TursoRow,
-    TursoTransactionManager, TursoTransactionMode,
-};
+use std::alloc::Layout;
 use std::borrow::Cow;
-use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::collections::BTreeMap;
+use std::error::Error as StdError;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+use tokio::sync::{mpsc, oneshot};
 
-/// Decode a raw `u32` ABI discriminant into a typed [`MandrillSqlTxMode`].
-///
-/// # Errors
-/// Returns [`MandrillStatus::InvalidArg`] for any unrecognized discriminant.
-pub const fn tx_mode_from_u32(raw: u32) -> Result<MandrillSqlTxMode, MandrillStatus> {
-    match raw {
-        0 => Ok(MandrillSqlTxMode::Concurrent),
-        1 => Ok(MandrillSqlTxMode::Deferred),
-        2 => Ok(MandrillSqlTxMode::Immediate),
-        3 => Ok(MandrillSqlTxMode::Exclusive),
-        _ => Err(MandrillStatus::InvalidArg),
-    }
-}
-
-/// Convert a [`MandrillSqlTxMode`] into the exact `sqlx_turso::TursoTransactionMode`.
-#[must_use]
-const fn to_turso_tx_mode(mode: MandrillSqlTxMode) -> TursoTransactionMode {
-    match mode {
-        MandrillSqlTxMode::Concurrent => TursoTransactionMode::Concurrent,
-        MandrillSqlTxMode::Deferred => TursoTransactionMode::Deferred,
-        MandrillSqlTxMode::Immediate => TursoTransactionMode::Immediate,
-        MandrillSqlTxMode::Exclusive => TursoTransactionMode::Exclusive,
-    }
-}
-
-/// Owned, detached SQL bound parameter parsed from zero-JSON [`MandrillSqlParam`].
-#[derive(Clone, Debug)]
+/// Owned typed SQL parameter decoded from C-ABI `MandrillSqlParam`.
+#[derive(Clone)]
 pub enum OwnedSqlParam {
-    /// SQL `NULL`.
     Null,
-    /// Signed 64-bit integer.
     Int64(i64),
-    /// IEEE-754 64-bit float.
     Float64(f64),
-    /// Boolean scalar.
     Bool(bool),
-    /// Owned UTF-8 text.
     Text(String),
-    /// Owned binary blob.
     Blob(Vec<u8>),
 }
 
-impl OwnedSqlParam {
-    /// Parse a single C-ABI [`MandrillSqlParam`] into owned storage.
-    ///
-    /// # Safety
-    /// Any `Text` or `Blob` `BorrowedSlice<u8>` in `raw` must be valid for the duration of this call.
-    ///
-    /// # Errors
-    /// Returns [`MandrillStatus::InvalidArg`] on unknown kinds, non-boolean `bool_val`, invalid
-    /// slice pointers, or invalid UTF-8 in `Text` parameters.
-    pub(crate) unsafe fn from_abi(raw: &MandrillSqlParam) -> Result<Self, MandrillStatus> {
-        match raw.kind {
-            0 => Ok(Self::Null),
-            1 => Ok(Self::Int64(raw.int_val)),
-            2 => Ok(Self::Float64(raw.float_val)),
-            3 => match raw.bool_val {
-                0 => Ok(Self::Bool(false)),
-                1 => Ok(Self::Bool(true)),
-                _ => Err(MandrillStatus::InvalidArg),
-            },
-            4 => {
-                // SAFETY: caller guarantees `raw.bytes` is readable for the duration of `from_abi`.
-                let bytes = unsafe { raw.bytes.as_slice() }.map_err(|_| MandrillStatus::InvalidArg)?;
-                let text = core::str::from_utf8(bytes).map_err(|_| MandrillStatus::InvalidArg)?;
-                Ok(Self::Text(text.to_owned()))
-            }
-            5 => {
-                // SAFETY: caller guarantees `raw.bytes` is readable for the duration of `from_abi`.
-                let bytes = unsafe { raw.bytes.as_slice() }.map_err(|_| MandrillStatus::InvalidArg)?;
-                Ok(Self::Blob(bytes.to_vec()))
-            }
-            _ => Err(MandrillStatus::InvalidArg),
-        }
-    }
-
-    /// Parse a slice of C-ABI [`MandrillSqlParam`] entries into owned parameters.
-    ///
-    /// # Safety
-    /// Every `BorrowedSlice<u8>` embedded in `raw_params` must remain readable during this call.
-    ///
-    /// # Errors
-    /// Returns [`MandrillStatus::InvalidArg`] if any element fails validation.
-    pub(crate) unsafe fn from_abi_slice(
-        raw_params: &[MandrillSqlParam],
-    ) -> Result<Vec<Self>, MandrillStatus> {
-        let mut out = Vec::with_capacity(raw_params.len());
-        for param in raw_params {
-            // SAFETY: upheld by caller contract on `raw_params`.
-            out.push(unsafe { Self::from_abi(param)? });
-        }
-        Ok(out)
-    }
+/// Owned migration declaration decoded from C-ABI `MandrillSqlMigrationSpec`.
+#[derive(Clone)]
+pub struct OwnedMigrationSpec {
+    pub version: i64,
+    pub reversible: bool,
+    pub description: String,
+    pub up_sql: String,
+    pub down_sql: String,
 }
 
-/// Owned decoded SQL cell backing zero-copy [`MandrillSqlCell`] borrows.
-#[derive(Clone, Debug)]
-pub enum SqlOwnedCell {
-    /// SQL `NULL`.
+/// Owned SQL result cell with stable backing bytes for `MandrillSqlCell.bytes`.
+pub enum OwnedSqlCell {
     Null,
-    /// Signed 64-bit integer.
     Int64(i64),
-    /// IEEE-754 64-bit float.
     Float64(f64),
-    /// Boolean scalar.
     Bool(bool),
-    /// Owned UTF-8 text.
-    Text(String),
-    /// Owned binary blob.
-    Blob(Vec<u8>),
+    Text(Box<[u8]>),
+    Blob(Box<[u8]>),
 }
 
-impl SqlOwnedCell {
-    /// Borrow this cell as a zero-JSON [`MandrillSqlCell`].
+/// Retained immutable rowset until `mandrill_sql_rowset_release`.
+pub struct SqlRowset {
+    pub col_names: Vec<String>,
+    pub rows: Vec<Vec<OwnedSqlCell>>,
+}
+
+/// Retained DML/DDL execution summary until `mandrill_sql_take_exec_summary`.
+#[derive(Clone, Copy)]
+pub struct SqlExecSummary {
+    pub rows_affected: u64,
+    pub last_insert_rowid: i64,
+}
+
+/// Retained migration preflight plan until `mandrill_sql_take_migration_plan`.
+#[derive(Clone, Copy)]
+pub struct SqlMigrationPlanSnapshot {
+    pub pending_count: usize,
+    pub has_dirty: bool,
+    pub dirty_version: i64,
+}
+
+#[derive(Clone, Copy)]
+pub enum SavepointOp {
+    Create,
+    Release,
+    RollbackTo,
+}
+
+enum TxCommand {
+    Exec {
+        sql: String,
+        params: Vec<OwnedSqlParam>,
+        reply: oneshot::Sender<Result<SqlExecSummary, MandrillStatus>>,
+    },
+    Query {
+        sql: String,
+        params: Vec<OwnedSqlParam>,
+        reply: oneshot::Sender<Result<SqlRowset, MandrillStatus>>,
+    },
+    Savepoint {
+        name: String,
+        op: SavepointOp,
+        reply: oneshot::Sender<Result<(), MandrillStatus>>,
+    },
+    Commit {
+        reply: oneshot::Sender<Result<(), MandrillStatus>>,
+    },
+    Rollback {
+        reply: oneshot::Sender<Result<(), MandrillStatus>>,
+    },
+}
+
+struct LivePool {
+    client: SqlClient,
+    pool: TursoPool,
+    _recipe_mem: Option<effect::memory::Memory<'static>>,
+}
+
+/// Complete `effect_sql` state owned by `MandrillRuntimeInner`.
+pub struct SqlState {
+    env: Arc<MandrillRuntimeEnv>,
+    pools: MetadataLock<BTreeMap<u64, LivePool>>,
+    txs: MetadataLock<BTreeMap<u64, (u64, mpsc::Sender<TxCommand>)>>,
+    rowsets: MetadataLock<BTreeMap<u64, Arc<SqlRowset>>>,
+    exec_summaries: MetadataLock<BTreeMap<u64, SqlExecSummary>>,
+    migration_plans: MetadataLock<BTreeMap<u64, SqlMigrationPlanSnapshot>>,
+    next_id: AtomicU64,
+}
+
+impl SqlState {
     #[must_use]
-    pub(crate) fn as_abi_cell(&self) -> MandrillSqlCell {
-        match self {
-            Self::Null => MandrillSqlCell {
+    pub const fn new(env: Arc<MandrillRuntimeEnv>) -> Self {
+        Self {
+            env,
+            pools: MetadataLock::new(BTreeMap::new()),
+            txs: MetadataLock::new(BTreeMap::new()),
+            rowsets: MetadataLock::new(BTreeMap::new()),
+            exec_summaries: MetadataLock::new(BTreeMap::new()),
+            migration_plans: MetadataLock::new(BTreeMap::new()),
+            next_id: AtomicU64::new(1),
+        }
+    }
+
+    /// Borrow an open `SqlKernel` for cross-subsystem reuse (`identity.rs`).
+    pub fn pool_kernel(&self, pool_id: u64) -> BridgeResult<SqlKernel> {
+        self.pools.with(|m| {
+            m.get(&pool_id)
+                .map(|p| p.client.kernel().clone())
+                .ok_or((MandrillStatus::NotFound, "SQL pool not found"))
+        })
+    }
+
+    /// Deterministically roll back open transactions and close all Turso pools before leak audit.
+    pub fn shutdown(&self) {
+        // Dropping senders causes every active `SqlKernel::transaction_with_mode` task to run async ROLLBACK.
+        self.txs.with(BTreeMap::clear);
+        self.rowsets.with(BTreeMap::clear);
+        self.exec_summaries.with(BTreeMap::clear);
+        self.migration_plans.with(BTreeMap::clear);
+        let pools: Vec<LivePool> = self
+            .pools
+            .with(|m| core::mem::take(m).into_values().collect());
+        for live in pools {
+            let pool = live.pool.clone();
+            self.env.tasks.runtime().block_on(async move {
+                let _ = tokio::time::timeout(Duration::from_secs(3), pool.close()).await;
+            });
+            drop(live);
+        }
+    }
+
+    /// Open a native Turso pool via `effect_sql::sql! { open; ... }` with optional MVCC mode.
+    pub fn pool_open(
+        &self,
+        rt: &MandrillRuntimeInner,
+        url: &str,
+        max_connections: u32,
+        enable_mvcc: bool,
+    ) -> BridgeResult<u64> {
+        if url.trim().is_empty() || max_connections == 0 {
+            return Err((
+                MandrillStatus::InvalidArg,
+                "SQL pool URL must be non-empty and max_connections > 0",
+            ));
+        }
+        let (recipes, recipe_mem) = prepare_sql_recipe_pool(rt)?;
+        let options = build_turso_options(url, enable_mvcc);
+        let eff = effect_try_future! {
+            once;
+            body: move |_cancel| async move {
+                let client = sql! {
+                    open;
+                    memory: None,
+                    recipes: recipes,
+                    pool: move || async move {
+                        TursoPoolOptions::new()
+                            .max_connections(max_connections)
+                            .connect_with(options)
+                            .await
+                            .map_err(SqlError::Provider)
+                    },
+                }
+                .await
+                .map_err(|_| MandrillStatus::IoError)?;
+                let pool = client.kernel().pool().clone();
+                Ok::<(SqlClient, TursoPool), MandrillStatus>((client, pool))
+            },
+            on_error: core::convert::identity,
+        };
+        let (client, pool) = rt.run_sync_effect(&eff, "SQL pool open failed")?;
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        self.pools.with(|m| {
+            let _ = m.insert(
+                id,
+                LivePool {
+                    client,
+                    pool,
+                    _recipe_mem: recipe_mem,
+                },
+            );
+        });
+        Ok(id)
+    }
+
+    /// Close an open Turso pool cleanly via framed `Effect`.
+    pub fn pool_close(&self, rt: &MandrillRuntimeInner, pool_id: u64) -> BridgeResult<()> {
+        let live = self
+            .pools
+            .with(|m| m.remove(&pool_id))
+            .ok_or((MandrillStatus::NotFound, "SQL pool not found"))?;
+        // ACL2 Domain 11: drop all active tx senders on `pool_id` BEFORE `pool.close().await`
+        // so open tx actors run implicit async ROLLBACK and return connections without deadlocking.
+        self.txs.with(|m| m.retain(|_, (pid, _)| *pid != pool_id));
+        let pool = live.pool.clone();
+        let eff = effect_try_future! {
+            once;
+            body: move |_cancel| async move {
+                pool.close().await;
+                Ok::<(), MandrillStatus>(())
+            },
+            on_error: core::convert::identity,
+        };
+        rt.run_sync_effect(&eff, "SQL pool close failed")?;
+        drop(live);
+        Ok(())
+    }
+
+    // -----------------------------------------------------------------------
+    // Unified Framed `Effect` Builders (Shared 1-for-1 by Sync & Async C-ABI)
+    // -----------------------------------------------------------------------
+
+    /// Build ONE `Effect` applying forward migrations via `effect_sql::SqlMigrator`.
+    pub fn make_migrate_up_effect(
+        &self,
+        pool_id: u64,
+        specs: &[OwnedMigrationSpec],
+    ) -> BridgeResult<Effect<usize, MandrillStatus, MandrillRuntimeEnv>> {
+        let kernel = self.pool_kernel(pool_id)?;
+        let catalog = build_migration_catalog(specs)?;
+        let migrator = sql! { migrator; kernel: kernel, catalog: catalog }
+            .map_err(|e| (map_sql_error(&e), "SqlMigrator::new failed"))?;
+        Ok(effect_try_future! {
+            once;
+            body: move |_cancel| async move {
+                sql! { migrate_up; migrator: migrator }
+                    .await
+                    .map_err(|e| map_sql_error(&e))
+            },
+            on_error: core::convert::identity,
+        })
+    }
+
+    /// Build ONE `Effect` reverting migrations down to `target_version` (or exact `step_count`).
+    pub fn make_migrate_down_effect(
+        &self,
+        pool_id: u64,
+        specs: &[OwnedMigrationSpec],
+        target_version: Option<i64>,
+        step_count: Option<usize>,
+    ) -> BridgeResult<Effect<usize, MandrillStatus, MandrillRuntimeEnv>> {
+        let kernel = self.pool_kernel(pool_id)?;
+        let catalog = build_migration_catalog(specs)?;
+        let migrator = sql! { migrator; kernel: kernel, catalog: catalog.clone() }
+            .map_err(|e| (map_sql_error(&e), "SqlMigrator::new failed"))?;
+        Ok(effect_try_future! {
+            once;
+            body: move |_cancel| async move {
+                let count = if let Some(n) = step_count {
+                    n
+                } else {
+                    let target = target_version.unwrap_or(0);
+                    let pending = migrator.plan_up().await.map_err(|e| map_sql_error(&e))?;
+                    let applied = catalog.steps().len().saturating_sub(pending.len());
+                    catalog
+                        .steps()
+                        .iter()
+                        .take(applied)
+                        .filter(|s| s.up.version > target)
+                        .count()
+                };
+                if count == 0 {
+                    return Ok(0);
+                }
+                let plan = migrator.plan_down(count).await.map_err(|e| map_sql_error(&e))?;
+                migrator.down(plan).await.map_err(|e| map_sql_error(&e))
+            },
+            on_error: core::convert::identity,
+        })
+    }
+
+    /// Build ONE `Effect` inspecting pending & dirty migrations via `effect_sql::SqlMigrator`.
+    pub fn make_migrate_plan_effect(
+        self: &Arc<Self>,
+        pool_id: u64,
+        specs: &[OwnedMigrationSpec],
+    ) -> BridgeResult<Effect<u64, MandrillStatus, MandrillRuntimeEnv>> {
+        let kernel = self.pool_kernel(pool_id)?;
+        let catalog = build_migration_catalog(specs)?;
+        let migrator = sql! { migrator; kernel: kernel, catalog: catalog }
+            .map_err(|e| (map_sql_error(&e), "SqlMigrator::new failed"))?;
+        let state = Arc::clone(self);
+        Ok(effect_try_future! {
+            once;
+            body: move |_cancel| async move {
+                let dirty = migrator
+                    .inspect_dirty()
+                    .await
+                    .map_err(|e| map_sql_error(&e))?;
+                let snap = if let Some(d) = dirty {
+                    SqlMigrationPlanSnapshot {
+                        pending_count: 0,
+                        has_dirty: true,
+                        dirty_version: d.version(),
+                    }
+                } else {
+                    let pending = migrator.plan_up().await.map_err(|e| map_sql_error(&e))?;
+                    SqlMigrationPlanSnapshot {
+                        pending_count: pending.len(),
+                        has_dirty: false,
+                        dirty_version: 0,
+                    }
+                };
+                let plan_id = state.next_id.fetch_add(1, Ordering::Relaxed);
+                state.migration_plans.with(|m| {
+                    let _ = m.insert(plan_id, snap);
+                });
+                Ok(plan_id)
+            },
+            on_error: core::convert::identity,
+        })
+    }
+
+    /// Build ONE `Effect` reconciling a dirty migration via `effect_sql::SqlMigrator::recover`.
+    pub fn make_migrate_recover_effect(
+        &self,
+        pool_id: u64,
+        specs: &[OwnedMigrationSpec],
+        step_applied: bool,
+    ) -> BridgeResult<Effect<(), MandrillStatus, MandrillRuntimeEnv>> {
+        let kernel = self.pool_kernel(pool_id)?;
+        let catalog = build_migration_catalog(specs)?;
+        let migrator = sql! { migrator; kernel: kernel, catalog: catalog }
+            .map_err(|e| (map_sql_error(&e), "SqlMigrator::new failed"))?;
+        Ok(effect_try_future! {
+            once;
+            body: move |_cancel| async move {
+                let decision = if step_applied {
+                    RecoveryDecision::StepApplied
+                } else {
+                    RecoveryDecision::StepNotApplied
+                };
+                migrator
+                    .recover(move |_dirty, _conn| Box::pin(async move { Ok(decision) }))
+                    .await
+                    .map_err(|e| map_sql_error(&e))
+            },
+            on_error: core::convert::identity,
+        })
+    }
+
+    /// Build ONE `Effect` executing a direct pool DML/DDL statement via `sql! { kernel_connection; ... }`.
+    pub fn make_pool_exec_effect(
+        &self,
+        pool_id: u64,
+        sql_text: String,
+        params: Vec<OwnedSqlParam>,
+    ) -> BridgeResult<Effect<SqlExecSummary, MandrillStatus, MandrillRuntimeEnv>> {
+        let kernel = self.pool_kernel(pool_id)?;
+        Ok(effect_try_future! {
+            once;
+            body: move |_cancel| async move {
+                sql! {
+                    kernel_connection;
+                    kernel: kernel,
+                    body: move |conn| Box::pin(async move {
+                        exec_on_conn(conn, &sql_text, &params).await
+                    }),
+                }
+                .await
+                .map_err(|e| map_sql_error(&e))
+            },
+            on_error: core::convert::identity,
+        })
+    }
+
+    /// Build ONE `Effect` executing a direct pool query via `sql! { kernel_connection; ... }`.
+    pub fn make_pool_query_effect(
+        self: &Arc<Self>,
+        pool_id: u64,
+        sql_text: String,
+        params: Vec<OwnedSqlParam>,
+    ) -> BridgeResult<Effect<u64, MandrillStatus, MandrillRuntimeEnv>> {
+        let kernel = self.pool_kernel(pool_id)?;
+        let state = Arc::clone(self);
+        Ok(effect_try_future! {
+            once;
+            body: move |_cancel| async move {
+                let rowset = sql! {
+                    kernel_connection;
+                    kernel: kernel,
+                    body: move |conn| Box::pin(async move {
+                        query_on_conn(conn, &sql_text, &params).await
+                    }),
+                }
+                .await
+                .map_err(|e| map_sql_error(&e))?;
+                Ok(state.insert_rowset(rowset))
+            },
+            on_error: core::convert::identity,
+        })
+    }
+
+    /// Build ONE `Effect` opening an `effect_sql::SqlKernel::transaction_with_mode` actor.
+    pub fn make_tx_begin_effect(
+        self: &Arc<Self>,
+        pool_id: u64,
+        mode_raw: u32,
+    ) -> BridgeResult<Effect<u64, MandrillStatus, MandrillRuntimeEnv>> {
+        let mode = parse_tx_mode(mode_raw)?;
+        let kernel = self.pool_kernel(pool_id)?;
+        let state = Arc::clone(self);
+        Ok(effect_try_future! {
+            once;
+            body: move |_cancel| async move {
+                let (cmd_tx, mut cmd_rx) = mpsc::channel::<TxCommand>(32);
+                let (ready_tx, ready_rx) = oneshot::channel::<Result<(), MandrillStatus>>();
+                let tx_id = state.next_id.fetch_add(1, Ordering::Relaxed);
+                let frames = state
+                    .env
+                    .run_frames
+                    .try_clone()
+                    .map_err(map_memory_status)?;
+                let env = Arc::clone(&state.env);
+                let state_clean = Arc::clone(&state);
+
+                let actor = effect_try_future! {
+                    once;
+                    body: move |_c| async move {
+                        let ready_slot = Arc::new(MetadataLock::new(Some(ready_tx)));
+                        let commit_slot = Arc::new(MetadataLock::new(
+                            None::<oneshot::Sender<Result<(), MandrillStatus>>>,
+                        ));
+                        let rb_slot = Arc::new(MetadataLock::new(
+                            None::<oneshot::Sender<Result<(), MandrillStatus>>>,
+                        ));
+                        let ready_inner = Arc::clone(&ready_slot);
+                        let commit_inner = Arc::clone(&commit_slot);
+                        let rb_inner = Arc::clone(&rb_slot);
+
+                        let tx_res = kernel
+                            .transaction_with_mode(mode, move |conn| {
+                                Box::pin(async move {
+                                    if let Some(tx) = ready_inner.with(Option::take) {
+                                        let _ = tx.send(Ok(()));
+                                    }
+                                    drive_tx_commands(conn, &mut cmd_rx, &commit_inner, &rb_inner)
+                                        .await
+                                })
+                            })
+                            .await;
+
+                        if let Some(tx) = ready_slot.with(Option::take) {
+                            let st = tx_res.as_ref().err().map_or(MandrillStatus::Closed, map_sql_error);
+                            let _ = tx.send(Err(st));
+                        }
+                        if let Some(reply) = commit_slot.with(Option::take) {
+                            let _ = reply.send(tx_res.map_err(|e| map_sql_error(&e)));
+                        } else if let Some(reply) = rb_slot.with(Option::take) {
+                            let _ = reply.send(Ok(()));
+                        }
+                        state_clean.txs.with(|m| {
+                            let _ = m.remove(&tx_id);
+                        });
+                        Ok::<(), MandrillStatus>(())
+                    },
+                    on_error: core::convert::identity,
+                };
+                state.env.spawn_tracked_task(async move {
+                    let _ = effect! {
+                        run_with_frames;
+                        program: actor,
+                        environment: env,
+                        frames: frames,
+                    }
+                    .await;
+                });
+
+                ready_rx.await.map_err(|_| MandrillStatus::Closed)??;
+                state.txs.with(|m| {
+                    let _ = m.insert(tx_id, (pool_id, cmd_tx));
+                });
+                Ok(tx_id)
+            },
+            on_error: core::convert::identity,
+        })
+    }
+
+    pub fn make_tx_exec_effect(
+        &self,
+        tx_id: u64,
+        sql_text: String,
+        params: Vec<OwnedSqlParam>,
+    ) -> BridgeResult<Effect<SqlExecSummary, MandrillStatus, MandrillRuntimeEnv>> {
+        let sender = self.tx_sender(tx_id)?;
+        Ok(effect_try_future! {
+            once;
+            body: move |_cancel| async move {
+                let (reply_tx, reply_rx) = oneshot::channel();
+                sender
+                    .send(TxCommand::Exec {
+                        sql: sql_text,
+                        params,
+                        reply: reply_tx,
+                    })
+                    .await
+                    .map_err(|_| MandrillStatus::Closed)?;
+                reply_rx.await.map_err(|_| MandrillStatus::Closed)?
+            },
+            on_error: core::convert::identity,
+        })
+    }
+
+    pub fn make_tx_query_effect(
+        self: &Arc<Self>,
+        tx_id: u64,
+        sql_text: String,
+        params: Vec<OwnedSqlParam>,
+    ) -> BridgeResult<Effect<u64, MandrillStatus, MandrillRuntimeEnv>> {
+        let sender = self.tx_sender(tx_id)?;
+        let state = Arc::clone(self);
+        Ok(effect_try_future! {
+            once;
+            body: move |_cancel| async move {
+                let (reply_tx, reply_rx) = oneshot::channel();
+                sender
+                    .send(TxCommand::Query {
+                        sql: sql_text,
+                        params,
+                        reply: reply_tx,
+                    })
+                    .await
+                    .map_err(|_| MandrillStatus::Closed)?;
+                let rowset = reply_rx.await.map_err(|_| MandrillStatus::Closed)??;
+                Ok(state.insert_rowset(rowset))
+            },
+            on_error: core::convert::identity,
+        })
+    }
+
+    pub fn make_tx_savepoint_effect(
+        &self,
+        tx_id: u64,
+        name: &str,
+        op: SavepointOp,
+    ) -> BridgeResult<Effect<(), MandrillStatus, MandrillRuntimeEnv>> {
+        // Validate savepoint identifier strictly via `effect_sql::Identifier::new` (zero hand-rolled validator!).
+        let validated = Identifier::new(name)
+            .map_err(|_| (MandrillStatus::InvalidArg, "invalid SQL savepoint identifier"))?;
+        let quoted = validated.quoted().to_owned();
+        let sender = self.tx_sender(tx_id)?;
+        Ok(effect_try_future! {
+            once;
+            body: move |_cancel| async move {
+                let (reply_tx, reply_rx) = oneshot::channel();
+                sender
+                    .send(TxCommand::Savepoint {
+                        name: quoted,
+                        op,
+                        reply: reply_tx,
+                    })
+                    .await
+                    .map_err(|_| MandrillStatus::Closed)?;
+                reply_rx.await.map_err(|_| MandrillStatus::Closed)?
+            },
+            on_error: core::convert::identity,
+        })
+    }
+
+    pub fn make_tx_settle_effect(
+        &self,
+        tx_id: u64,
+        commit: bool,
+    ) -> BridgeResult<Effect<(), MandrillStatus, MandrillRuntimeEnv>> {
+        let (_, sender) = self
+            .txs
+            .with(|m| m.remove(&tx_id))
+            .ok_or((MandrillStatus::NotFound, "SQL transaction not found"))?;
+        Ok(effect_try_future! {
+            once;
+            body: move |_cancel| async move {
+                let (reply_tx, reply_rx) = oneshot::channel();
+                let cmd = if commit {
+                    TxCommand::Commit { reply: reply_tx }
+                } else {
+                    TxCommand::Rollback { reply: reply_tx }
+                };
+                sender.send(cmd).await.map_err(|_| MandrillStatus::Closed)?;
+                reply_rx.await.map_err(|_| MandrillStatus::Closed)?
+            },
+            on_error: core::convert::identity,
+        })
+    }
+
+    /// Spawn ANY unified SQL `Effect` onto `rt.env.tasks` using `effect! { run_with_frames; ... }`
+    /// and deliver ONE `MandrillEventKind::SqlOpComplete` onto `EventRing` tagged with `event_flags`
+    /// so cancelled CL waiters deterministically release the exact Rust handle (ACL2 Domain 7).
+    pub fn spawn_sql_effect<A: Send + 'static>(
+        self: &Arc<Self>,
+        op_id: u64,
+        event_flags: u32,
+        program: Effect<A, MandrillStatus, MandrillRuntimeEnv>,
+        on_success: impl FnOnce(&Self, A) -> (u64, u64) + Send + 'static,
+    ) -> BridgeResult<()> {
+        let env = Arc::clone(&self.env);
+        let state = Arc::clone(self);
+        let frames = self
+            .env
+            .run_frames
+            .try_clone()
+            .map_err(|e| (map_memory_status(e), "RunFrames clone refused"))?;
+        self.env.spawn_tracked_task(async move {
+            let exit = effect! {
+                run_with_frames;
+                program: program,
+                environment: Arc::clone(&env),
+                frames: frames,
+            }
+            .await;
+            let (status, resource_id, aux_id) = match exit {
+                effect::Exit::Success(val) => {
+                    let (res, aux) = on_success(&state, val);
+                    (MandrillStatus::Ok, res, aux)
+                }
+                effect::Exit::Fail(st) => (st, 0, 0),
+                effect::Exit::Interrupted => (MandrillStatus::Cancelled, 0, 0),
+                effect::Exit::Die(_) | effect::Exit::FinalizationFailed(_) => {
+                    (MandrillStatus::InternalDefect, 0, 0)
+                }
+            };
+            let flags = if status == MandrillStatus::Ok { event_flags } else { 0 };
+            let _ = env
+                .event_ring
+                .push_async(MandrillEvent {
+                    kind: MandrillEventKind::SqlOpComplete as u32,
+                    status: status.as_i32(),
+                    op_id,
+                    resource_id,
+                    aux_id,
+                    flags,
+                    ..MandrillEvent::empty()
+                })
+                .await;
+        });
+        Ok(())
+    }
+
+    pub fn store_exec_summary(&self, op_id: u64, summary: SqlExecSummary) {
+        self.exec_summaries.with(|m| {
+            let _ = m.insert(op_id, summary);
+        });
+    }
+
+    pub fn take_exec_summary(&self, op_id: u64) -> BridgeResult<SqlExecSummary> {
+        self.exec_summaries
+            .with(|m| m.remove(&op_id))
+            .ok_or((MandrillStatus::NotFound, "SQL exec summary not found"))
+    }
+
+    pub fn take_migration_plan(&self, plan_id: u64) -> BridgeResult<SqlMigrationPlanSnapshot> {
+        self.migration_plans
+            .with(|m| m.remove(&plan_id))
+            .ok_or((MandrillStatus::NotFound, "SQL migration plan not found"))
+    }
+
+    pub fn rowset_dims(&self, rowset_id: u64) -> BridgeResult<(u32, u32)> {
+        let rs = self.get_rowset(rowset_id)?;
+        let rows = u32::try_from(rs.rows.len()).unwrap_or(u32::MAX);
+        let cols = u32::try_from(rs.col_names.len()).unwrap_or(u32::MAX);
+        Ok((rows, cols))
+    }
+
+    pub fn rowset_col_name(&self, rowset_id: u64, col_idx: u32) -> BridgeResult<String> {
+        let rs = self.get_rowset(rowset_id)?;
+        let idx = usize::try_from(col_idx).map_err(|_| (MandrillStatus::InvalidArg, "col_idx"))?;
+        rs.col_names
+            .get(idx)
+            .cloned()
+            .ok_or((MandrillStatus::NotFound, "SQL column index out of bounds"))
+    }
+
+    pub fn rowset_cell(
+        &self,
+        rowset_id: u64,
+        row_idx: u32,
+        col_idx: u32,
+    ) -> BridgeResult<MandrillSqlCell> {
+        let rs = self.get_rowset(rowset_id)?;
+        let r = usize::try_from(row_idx).map_err(|_| (MandrillStatus::InvalidArg, "row_idx"))?;
+        let c = usize::try_from(col_idx).map_err(|_| (MandrillStatus::InvalidArg, "col_idx"))?;
+        let cell = rs
+            .rows
+            .get(r)
+            .and_then(|row| row.get(c))
+            .ok_or((MandrillStatus::NotFound, "SQL cell out of bounds"))?;
+        Ok(match cell {
+            OwnedSqlCell::Null => MandrillSqlCell {
                 kind: MandrillSqlParamKind::Null as u32,
                 bool_val: 0,
                 int_val: 0,
                 float_val: 0.0,
-                bytes: BorrowedSlice::from_slice(&[]),
+                bytes: native_interop::BorrowedSlice::from_slice(&[]),
             },
-            Self::Int64(v) => MandrillSqlCell {
+            OwnedSqlCell::Int64(v) => MandrillSqlCell {
                 kind: MandrillSqlParamKind::Int64 as u32,
                 bool_val: 0,
                 int_val: *v,
                 float_val: 0.0,
-                bytes: BorrowedSlice::from_slice(&[]),
+                bytes: native_interop::BorrowedSlice::from_slice(&[]),
             },
-            Self::Float64(v) => MandrillSqlCell {
+            OwnedSqlCell::Float64(v) => MandrillSqlCell {
                 kind: MandrillSqlParamKind::Float64 as u32,
                 bool_val: 0,
                 int_val: 0,
                 float_val: *v,
-                bytes: BorrowedSlice::from_slice(&[]),
+                bytes: native_interop::BorrowedSlice::from_slice(&[]),
             },
-            Self::Bool(v) => MandrillSqlCell {
+            OwnedSqlCell::Bool(v) => MandrillSqlCell {
                 kind: MandrillSqlParamKind::Bool as u32,
                 bool_val: u32::from(*v),
-                int_val: i64::from(*v),
+                int_val: 0,
                 float_val: 0.0,
-                bytes: BorrowedSlice::from_slice(&[]),
+                bytes: native_interop::BorrowedSlice::from_slice(&[]),
             },
-            Self::Text(s) => MandrillSqlCell {
+            OwnedSqlCell::Text(b) => MandrillSqlCell {
                 kind: MandrillSqlParamKind::Text as u32,
                 bool_val: 0,
                 int_val: 0,
                 float_val: 0.0,
-                bytes: BorrowedSlice::from_slice(s.as_bytes()),
+                bytes: native_interop::BorrowedSlice::from_slice(b),
             },
-            Self::Blob(b) => MandrillSqlCell {
+            OwnedSqlCell::Blob(b) => MandrillSqlCell {
                 kind: MandrillSqlParamKind::Blob as u32,
                 bool_val: 0,
                 int_val: 0,
                 float_val: 0.0,
-                bytes: BorrowedSlice::from_slice(b.as_slice()),
+                bytes: native_interop::BorrowedSlice::from_slice(b),
             },
-        }
-    }
-}
-
-/// Owned tabular query result retaining column names and typed cells for zero-JSON C-ABI access.
-#[derive(Clone, Debug)]
-pub struct SqlRowSet {
-    /// Ordered result column names.
-    columns: Vec<String>,
-    /// Ordered rows, each containing `columns.len()` cells.
-    rows: Vec<Vec<SqlOwnedCell>>,
-}
-
-impl SqlRowSet {
-    /// Number of decoded result rows.
-    #[must_use]
-    pub(crate) const fn row_count(&self) -> usize {
-        self.rows.len()
-    }
-
-    /// Number of decoded result columns.
-    #[must_use]
-    pub(crate) const fn col_count(&self) -> usize {
-        self.columns.len()
-    }
-
-    /// Borrow column name at `col`, if within bounds.
-    #[must_use]
-    pub(crate) fn col_name(&self, col: usize) -> Option<&str> {
-        self.columns.get(col).map(String::as_str)
-    }
-
-    /// Borrow decoded cell `(row, col)` as a zero-JSON [`MandrillSqlCell`].
-    #[must_use]
-    pub(crate) fn cell(&self, row: usize, col: usize) -> Option<MandrillSqlCell> {
-        self.rows
-            .get(row)
-            .and_then(|r| r.get(col))
-            .map(SqlOwnedCell::as_abi_cell)
-    }
-}
-
-/// Execution summary for a DML/DDL `exec_async` call.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct SqlExecSummary {
-    /// Number of rows affected by the statement.
-    pub(crate) rows_affected: u64,
-    /// Last inserted row ID reported by Turso (`0` if not applicable).
-    pub(crate) last_insert_rowid: i64,
-}
-
-/// Execution target for `query_async` / `exec_async`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SqlExecTarget {
-    /// Execute directly on an open pool handle (`pool_id`).
-    Pool(u64),
-    /// Execute inside an active scoped transaction (`tx_id`).
-    Transaction(u64),
-}
-
-/// Owned migration step parsed from [`MandrillSqlMigrationSpec`].
-#[derive(Clone, Debug)]
-pub struct OwnedMigrationSpec {
-    /// Monotonically increasing positive migration version.
-    pub(crate) version: i64,
-    /// Whether this migration declares a reversible `down_sql`.
-    pub(crate) reversible: bool,
-    /// Stable migration description.
-    pub(crate) description: String,
-    /// Forward SQL script.
-    pub(crate) up_sql: String,
-    /// Reverse SQL script (required non-empty iff `reversible == true`).
-    pub(crate) down_sql: String,
-}
-
-impl OwnedMigrationSpec {
-    /// Parse a single C-ABI [`MandrillSqlMigrationSpec`] into owned storage.
-    ///
-    /// # Safety
-    /// All embedded `BorrowedSlice<u8>` fields must remain readable during this call.
-    ///
-    /// # Errors
-    /// Returns [`MandrillStatus::InvalidArg`] on invalid UTF-8, invalid flags, empty description/SQL,
-    /// or mismatch between `reversible` and `down_sql`.
-    pub(crate) unsafe fn from_abi(raw: &MandrillSqlMigrationSpec) -> Result<Self, MandrillStatus> {
-        let reversible = match raw.reversible {
-            0 => false,
-            1 => true,
-            _ => return Err(MandrillStatus::InvalidArg),
-        };
-        if raw.version <= 0 {
-            return Err(MandrillStatus::InvalidArg);
-        }
-        // SAFETY: caller guarantees embedded slices remain readable for this call.
-        let desc_bytes =
-            unsafe { raw.description.as_slice() }.map_err(|_| MandrillStatus::InvalidArg)?;
-        // SAFETY: caller guarantees embedded slices remain readable for this call.
-        let up_bytes = unsafe { raw.up_sql.as_slice() }.map_err(|_| MandrillStatus::InvalidArg)?;
-        // SAFETY: caller guarantees embedded slices remain readable for this call.
-        let down_bytes =
-            unsafe { raw.down_sql.as_slice() }.map_err(|_| MandrillStatus::InvalidArg)?;
-
-        let description = core::str::from_utf8(desc_bytes)
-            .map_err(|_| MandrillStatus::InvalidArg)?
-            .to_owned();
-        let up_sql = core::str::from_utf8(up_bytes)
-            .map_err(|_| MandrillStatus::InvalidArg)?
-            .to_owned();
-        let down_sql = core::str::from_utf8(down_bytes)
-            .map_err(|_| MandrillStatus::InvalidArg)?
-            .to_owned();
-
-        if description.trim().is_empty() || up_sql.trim().is_empty() {
-            return Err(MandrillStatus::InvalidArg);
-        }
-        if reversible && down_sql.trim().is_empty() {
-            return Err(MandrillStatus::InvalidArg);
-        }
-        if !reversible && !down_sql.is_empty() {
-            return Err(MandrillStatus::InvalidArg);
-        }
-
-        Ok(Self {
-            version: raw.version,
-            reversible,
-            description,
-            up_sql,
-            down_sql,
         })
     }
 
-    /// Parse a slice of C-ABI [`MandrillSqlMigrationSpec`] descriptors.
-    ///
-    /// # Safety
-    /// Every embedded `BorrowedSlice<u8>` in `raw_specs` must remain readable during this call.
-    ///
-    /// # Errors
-    /// Returns [`MandrillStatus::InvalidArg`] if any entry fails validation.
-    pub(crate) unsafe fn from_abi_slice(
-        raw_specs: &[MandrillSqlMigrationSpec],
-    ) -> Result<Vec<Self>, MandrillStatus> {
-        let mut out = Vec::with_capacity(raw_specs.len());
-        for spec in raw_specs {
-            // SAFETY: upheld by caller contract.
-            out.push(unsafe { Self::from_abi(spec)? });
-        }
-        Ok(out)
-    }
-}
-
-/// Snapshot produced by `migrate_plan_async`.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct SqlMigrationPlanResult {
-    /// Ordered pending forward migration versions not yet applied.
-    pub(crate) pending_versions: Vec<i64>,
-    /// Unresolved dirty migration version, if any.
-    pub(crate) dirty_version: Option<i64>,
-}
-
-/// Active Turso pool entry retaining both the `TursoPool` and `SqlKernel`.
-struct SqlPoolEntry {
-    /// Underlying `sqlx_turso` pool.
-    pool: TursoPool,
-    /// `effect_sql::SqlKernel` sharing the same pool for `SqlMigrator` and Identity stores.
-    kernel: SqlKernel,
-}
-
-/// Active scoped transaction owning a dedicated checked-out Turso connection.
-struct ActiveTransaction {
-    /// Owning pool ID (for targeted cleanup on `close_pool_async`).
-    pool_id: u64,
-    /// Dedicated checked-out connection serialized across async operations.
-    conn: tokio::sync::Mutex<Option<PoolConnection<Turso>>>,
-}
-
-/// SQL subsystem state funded by `REGION_SQL` / `ProgramAllocator`.
-pub struct SqlSubsystemState {
-    /// Whether `REGION_SQL` was budgeted (`sql_bytes > 0`).
-    enabled: bool,
-    /// Set once `shutdown_async` starts to reject new handles deterministically.
-    closed: AtomicBool,
-    /// Monotonic non-zero ID generator for pools, transactions, rowsets, and plan snapshots.
-    next_id: AtomicU64,
-    /// Open Turso connection pools keyed by `pool_id`.
-    pools: Mutex<HashMap<u64, SqlPoolEntry>>,
-    /// Open scoped transactions keyed by `tx_id`.
-    transactions: Mutex<HashMap<u64, Arc<ActiveTransaction>>>,
-    /// Retained query result sets keyed by `rowset_id` until `rowset_release`.
-    rowsets: Mutex<HashMap<u64, Arc<SqlRowSet>>>,
-    /// Retained `exec_async` summaries keyed by `op_id`.
-    exec_summaries: Mutex<HashMap<u64, SqlExecSummary>>,
-    /// Retained `migrate_plan_async` snapshots keyed by `plan_id`.
-    migration_plans: Mutex<HashMap<u64, SqlMigrationPlanResult>>,
-}
-
-impl SqlSubsystemState {
-    /// Construct a new SQL subsystem state (`enabled == (cfg.sql_bytes > 0)`).
-    #[must_use]
-    pub(crate) fn new(enabled: bool) -> Self {
-        Self {
-            enabled,
-            closed: AtomicBool::new(false),
-            next_id: AtomicU64::new(1),
-            pools: Mutex::new(HashMap::new()),
-            transactions: Mutex::new(HashMap::new()),
-            rowsets: Mutex::new(HashMap::new()),
-            exec_summaries: Mutex::new(HashMap::new()),
-            migration_plans: Mutex::new(HashMap::new()),
-        }
-    }
-
-    /// Check subsystem enabled & open invariants before admitting work.
-    fn check_active(&self) -> Result<(), MandrillStatus> {
-        if !self.enabled {
-            return Err(MandrillStatus::SubsystemDisabled);
-        }
-        if self.closed.load(Ordering::Acquire) {
-            return Err(MandrillStatus::Closed);
-        }
-        Ok(())
-    }
-
-    /// Allocate the next monotonic non-zero handle ID.
-    fn alloc_id(&self) -> u64 {
-        self.next_id.fetch_add(1, Ordering::Relaxed)
-    }
-
-    /// Open a native Turso MVCC connection pool asynchronously.
-    ///
-    /// - Rejects `max_connections == 0` or empty `url` (zero silent clamps).
-    /// - Always enables `PRAGMA foreign_keys = ON`.
-    /// - Enables `PRAGMA journal_mode = 'mvcc'` via `TursoConnectOptions::mvcc(true)` when
-    ///   `enable_mvcc` is set.
-    ///
-    /// # Errors
-    /// Returns `(MandrillStatus, String)` on disabled subsystem, invalid arguments, or connection error.
-    pub(crate) async fn open_pool_async(
-        &self,
-        url: &str,
-        max_connections: u32,
-        enable_mvcc: bool,
-    ) -> Result<u64, (MandrillStatus, String)> {
-        self.check_active()
-            .map_err(|status| (status, String::from("SQL subsystem is disabled or closed")))?;
-        let trimmed = url.trim();
-        if trimmed.is_empty() {
-            return Err((
-                MandrillStatus::InvalidArg,
-                String::from("Turso pool URL must not be empty"),
-            ));
-        }
-        if max_connections == 0 {
-            return Err((
-                MandrillStatus::InvalidConfig,
-                String::from("Turso pool max_connections must be >= 1"),
-            ));
-        }
-
-        let options = build_turso_connect_options_async(trimmed, enable_mvcc).await?;
-        let pool = TursoPoolOptions::new()
-            .min_connections(1)
-            .max_connections(max_connections)
-            .connect_with(options)
-            .await
-            .map_err(|err| (map_sqlx_error(&err), format!("failed to open Turso pool: {err}")))?;
-
-        let kernel = SqlKernel::new(pool.clone());
-        let pool_id = self.alloc_id();
-        let inserted = {
-            let mut guard = self.pools.lock().unwrap_or_else(PoisonError::into_inner);
-            if self.closed.load(Ordering::Acquire) {
-                drop(guard);
-                false
-            } else {
-                guard.insert(
-                    pool_id,
-                    SqlPoolEntry {
-                        pool: pool.clone(),
-                        kernel,
-                    },
-                );
-                drop(guard);
-                true
-            }
-        };
-        if !inserted {
-            pool.close().await;
-            return Err((MandrillStatus::Closed, String::from("SQL subsystem closed")));
-        }
-        drop(pool);
-        Ok(pool_id)
-    }
-
-    /// Open a native Turso MVCC connection pool synchronously using `rt_owner`.
-    ///
-    /// # Errors
-    /// Returns `(MandrillStatus, String)` on invalid config or driver open failure.
-    pub(crate) fn open_pool(
-        &self,
-        rt_owner: &RuntimeOwner,
-        url: &str,
-        max_connections: u32,
-        enable_mvcc: bool,
-    ) -> Result<u64, (MandrillStatus, String)> {
-        rt_owner.block_on(self.open_pool_async(url, max_connections, enable_mvcc))
-    }
-
-    /// Clone the `TursoPool` handle for `pool_id` (used by `IdentitySubsystemState`).
-    ///
-    /// # Errors
-    /// Returns [`MandrillStatus::SubsystemDisabled`], [`MandrillStatus::Closed`], or [`MandrillStatus::NotFound`].
-    pub(crate) fn get_pool(&self, pool_id: u64) -> Result<TursoPool, MandrillStatus> {
-        self.check_active()?;
-        self.pools
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(&pool_id)
-            .map(|entry| entry.pool.clone())
-            .ok_or(MandrillStatus::NotFound)
-    }
-
-    /// Clone the `effect_sql::SqlKernel` handle for `pool_id`.
-    ///
-    /// # Errors
-    /// Returns [`MandrillStatus::SubsystemDisabled`], [`MandrillStatus::Closed`], or [`MandrillStatus::NotFound`].
-    pub(crate) fn get_kernel(&self, pool_id: u64) -> Result<SqlKernel, MandrillStatus> {
-        self.check_active()?;
-        self.pools
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(&pool_id)
-            .map(|entry| entry.kernel.clone())
-            .ok_or(MandrillStatus::NotFound)
-    }
-
-    /// Close a specific pool, rolling back any active transactions bound to it first.
-    pub(crate) async fn close_pool_async(&self, pool_id: u64) -> MandrillStatus {
-        let Some(SqlPoolEntry { pool, kernel }) = self
-            .pools
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(&pool_id)
-        else {
-            return MandrillStatus::NotFound;
-        };
-        drop(kernel);
-
-        // Roll back any lingering active transactions belonging to `pool_id`.
-        let orphaned: Vec<Arc<ActiveTransaction>> = {
-            let mut tx_guard = self
-                .transactions
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            let matching_ids: Vec<u64> = tx_guard
-                .iter()
-                .filter_map(|(&id, tx)| (tx.pool_id == pool_id).then_some(id))
-                .collect();
-            let mut removed = Vec::with_capacity(matching_ids.len());
-            for id in matching_ids {
-                if let Some(tx) = tx_guard.remove(&id) {
-                    removed.push(tx);
-                }
-            }
-            drop(tx_guard);
-            removed
-        };
-        for tx in orphaned {
-            rollback_and_release_tx(&tx).await;
-        }
-
-        pool.close().await;
-        drop(pool);
-        MandrillStatus::Ok
-    }
-
-    /// Begin a scoped async Turso transaction in `mode` (`BEGIN CONCURRENT`, `BEGIN DEFERRED`,
-    /// `BEGIN IMMEDIATE`, or `BEGIN EXCLUSIVE`) and emit `MandrillEventKind::SqlOpComplete`
-    /// with `resource_id = tx_id` onto `EventRing`.
-    pub(crate) fn tx_begin_async(
-        self: &Arc<Self>,
-        env: &Arc<MandrillRuntimeEnv>,
-        rt_owner: &RuntimeOwner,
-        pool_id: u64,
-        mode: MandrillSqlTxMode,
-        op_id: u64,
-    ) -> MandrillStatus {
-        if let Err(status) = self.check_active() {
-            return status;
-        }
-        let state = Arc::clone(self);
-        let turso_mode = to_turso_tx_mode(mode);
-        spawn_sql_event_effect(env, rt_owner, async move {
-            let pool = match state.get_pool(pool_id) {
-                Ok(p) => p,
-                Err(status) => return sql_complete_event(status, op_id, 0, 0),
-            };
-            let conn = match acquire_and_begin_tx(&pool, turso_mode).await {
-                Ok(c) => c,
-                Err(status) => return sql_complete_event(status, op_id, 0, 0),
-            };
-            drop(pool);
-            let tx_id = state.alloc_id();
-            let active = Arc::new(ActiveTransaction {
-                pool_id,
-                conn: tokio::sync::Mutex::new(Some(conn)),
-            });
-            let inserted = {
-                let mut guard = state
-                    .transactions
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner);
-                if state.closed.load(Ordering::Acquire) {
-                    false
-                } else {
-                    guard.insert(tx_id, Arc::clone(&active));
-                    true
-                }
-            };
-            if !inserted {
-                rollback_and_release_tx(&active).await;
-                return sql_complete_event(MandrillStatus::Closed, op_id, 0, 0);
-            }
-            sql_complete_event(MandrillStatus::Ok, op_id, tx_id, 0)
-        })
-    }
-
-    /// Create a named savepoint (`SAVEPOINT <name>`) inside an active transaction.
-    pub(crate) fn tx_savepoint_async(
-        self: &Arc<Self>,
-        env: &Arc<MandrillRuntimeEnv>,
-        rt_owner: &RuntimeOwner,
-        tx_id: u64,
-        name: String,
-        op_id: u64,
-    ) -> MandrillStatus {
-        self.tx_savepoint_op_async(env, rt_owner, tx_id, name, SavepointOp::Create, op_id)
-    }
-
-    /// Release a named savepoint (`RELEASE SAVEPOINT <name>`) inside an active transaction.
-    pub(crate) fn tx_release_savepoint_async(
-        self: &Arc<Self>,
-        env: &Arc<MandrillRuntimeEnv>,
-        rt_owner: &RuntimeOwner,
-        tx_id: u64,
-        name: String,
-        op_id: u64,
-    ) -> MandrillStatus {
-        self.tx_savepoint_op_async(env, rt_owner, tx_id, name, SavepointOp::Release, op_id)
-    }
-
-    /// Roll back to a named savepoint (`ROLLBACK TO SAVEPOINT <name>`) inside an active transaction.
-    pub(crate) fn tx_rollback_to_savepoint_async(
-        self: &Arc<Self>,
-        env: &Arc<MandrillRuntimeEnv>,
-        rt_owner: &RuntimeOwner,
-        tx_id: u64,
-        name: String,
-        op_id: u64,
-    ) -> MandrillStatus {
-        self.tx_savepoint_op_async(env, rt_owner, tx_id, name, SavepointOp::RollbackTo, op_id)
-    }
-
-    /// Shared async savepoint execution validating identifier syntax `[A-Za-z_][A-Za-z0-9_]*`.
-    fn tx_savepoint_op_async(
-        self: &Arc<Self>,
-        env: &Arc<MandrillRuntimeEnv>,
-        rt_owner: &RuntimeOwner,
-        tx_id: u64,
-        name: String,
-        op: SavepointOp,
-        op_id: u64,
-    ) -> MandrillStatus {
-        if let Err(status) = self.check_active() {
-            return status;
-        }
-        if let Err(status) = validate_sql_identifier(&name) {
-            return status;
-        }
-        let state = Arc::clone(self);
-        spawn_sql_event_effect(env, rt_owner, async move {
-            let Some(tx) = state.lookup_transaction(tx_id) else {
-                return sql_complete_event(MandrillStatus::NotFound, op_id, tx_id, 0);
-            };
-            let statement = match op {
-                SavepointOp::Create => format!("SAVEPOINT {name}"),
-                SavepointOp::Release => format!("RELEASE SAVEPOINT {name}"),
-                SavepointOp::RollbackTo => format!("ROLLBACK TO SAVEPOINT {name}"),
-            };
-            let mut conn_guard = tx.conn.lock().await;
-            let Some(conn) = conn_guard.as_mut() else {
-                return sql_complete_event(MandrillStatus::Closed, op_id, tx_id, 0);
-            };
-            let exec_res = (&mut **conn)
-                .execute(AssertSqlSafe(statement).into_sql_str())
-                .await;
-            drop(conn_guard);
-            match exec_res {
-                Ok(_) => sql_complete_event(MandrillStatus::Ok, op_id, tx_id, 0),
-                Err(err) => sql_complete_event(map_sqlx_error(&err), op_id, tx_id, 0),
-            }
-        })
-    }
-
-    /// Commit an active scoped transaction asynchronously.
-    ///
-    /// - Removes `tx_id` linearly so a transaction cannot be double-committed.
-    /// - Maps MVCC snapshot/write conflicts to [`MandrillStatus::Conflict`].
-    /// - Maps uncertain commit/transport failures to [`MandrillStatus::CommitOutcomeUnknown`],
-    ///   quarantining the connection via `close()` and NEVER silently retrying.
-    pub(crate) fn tx_commit_async(
-        self: &Arc<Self>,
-        env: &Arc<MandrillRuntimeEnv>,
-        rt_owner: &RuntimeOwner,
-        tx_id: u64,
-        op_id: u64,
-    ) -> MandrillStatus {
-        if let Err(status) = self.check_active() {
-            return status;
-        }
-        let state = Arc::clone(self);
-        spawn_sql_event_effect(env, rt_owner, async move {
-            let Some(tx) = state.remove_transaction(tx_id) else {
-                return sql_complete_event(MandrillStatus::NotFound, op_id, tx_id, 0);
-            };
-            let mut conn_guard = tx.conn.lock().await;
-            let Some(mut conn) = conn_guard.take() else {
-                return sql_complete_event(MandrillStatus::Closed, op_id, tx_id, 0);
-            };
-            drop(conn_guard);
-
-            match TursoTransactionManager::commit_owned(&mut conn).await {
-                Ok(()) => {
-                    drop(conn);
-                    sql_complete_event(MandrillStatus::Ok, op_id, tx_id, 0)
-                }
-                Err(err) => {
-                    let status = classify_commit_error(&err);
-                    if status == MandrillStatus::Conflict {
-                        // Attempt explicit rollback; quarantine connection if rollback fails.
-                        if TursoTransactionManager::rollback_owned(&mut conn)
-                            .await
-                            .is_err()
-                        {
-                            let _ = conn.close().await;
-                        }
-                    } else {
-                        // Uncertain commit outcome: quarantine connection, NEVER reuse or retry.
-                        let _ = conn.close().await;
-                    }
-                    sql_complete_event(status, op_id, tx_id, 0)
-                }
-            }
-        })
-    }
-
-    /// Roll back an active scoped transaction asynchronously before releasing its connection.
-    pub(crate) fn tx_rollback_async(
-        self: &Arc<Self>,
-        env: &Arc<MandrillRuntimeEnv>,
-        rt_owner: &RuntimeOwner,
-        tx_id: u64,
-        op_id: u64,
-    ) -> MandrillStatus {
-        if let Err(status) = self.check_active() {
-            return status;
-        }
-        let state = Arc::clone(self);
-        spawn_sql_event_effect(env, rt_owner, async move {
-            let Some(tx) = state.remove_transaction(tx_id) else {
-                return sql_complete_event(MandrillStatus::NotFound, op_id, tx_id, 0);
-            };
-            let status = rollback_and_release_tx(&tx).await;
-            sql_complete_event(status, op_id, tx_id, 0)
-        })
-    }
-
-    /// Execute a zero-JSON parameterized SQL query against a pool or active transaction,
-    /// storing the decoded [`SqlRowSet`] and emitting `MandrillEventKind::SqlOpComplete`
-    /// with `resource_id = rowset_id` and `aux_id = row_count`.
-    pub(crate) fn query_async(
-        self: &Arc<Self>,
-        env: &Arc<MandrillRuntimeEnv>,
-        rt_owner: &RuntimeOwner,
-        target: SqlExecTarget,
-        sql_text: String,
-        params: Vec<OwnedSqlParam>,
-        op_id: u64,
-    ) -> MandrillStatus {
-        if let Err(status) = self.check_active() {
-            return status;
-        }
-        if sql_text.trim().is_empty() {
-            return MandrillStatus::InvalidArg;
-        }
-        let state = Arc::clone(self);
-        spawn_sql_event_effect(env, rt_owner, async move {
-            let args = match build_turso_arguments(&params) {
-                Ok(a) => a,
-                Err(status) => return sql_complete_event(status, op_id, 0, 0),
-            };
-            let rows_res = match target {
-                SqlExecTarget::Pool(pool_id) => {
-                    let pool = match state.get_pool(pool_id) {
-                        Ok(p) => p,
-                        Err(status) => return sql_complete_event(status, op_id, 0, 0),
-                    };
-                    sqlx::query_with(AssertSqlSafe(sql_text).into_sql_str(), args)
-                        .fetch_all(&pool)
-                        .await
-                }
-                SqlExecTarget::Transaction(tx_id) => {
-                    let Some(tx) = state.lookup_transaction(tx_id) else {
-                        return sql_complete_event(MandrillStatus::NotFound, op_id, 0, 0);
-                    };
-                    let mut conn_guard = tx.conn.lock().await;
-                    let Some(conn) = conn_guard.as_mut() else {
-                        return sql_complete_event(MandrillStatus::Closed, op_id, 0, 0);
-                    };
-                    let fetched = sqlx::query_with(AssertSqlSafe(sql_text).into_sql_str(), args)
-                        .fetch_all(&mut **conn)
-                        .await;
-                    drop(conn_guard);
-                    fetched
-                }
-            };
-            let rows = match rows_res {
-                Ok(r) => r,
-                Err(err) => return sql_complete_event(map_sqlx_error(&err), op_id, 0, 0),
-            };
-            let rowset = match decode_rowset(&rows) {
-                Ok(rs) => rs,
-                Err(status) => return sql_complete_event(status, op_id, 0, 0),
-            };
-            let row_count = u64::try_from(rowset.row_count()).unwrap_or(u64::MAX);
-            let rowset_id = state.alloc_id();
-            let inserted = {
-                let mut guard = state.rowsets.lock().unwrap_or_else(PoisonError::into_inner);
-                if state.closed.load(Ordering::Acquire) {
-                    false
-                } else {
-                    guard.insert(rowset_id, Arc::new(rowset));
-                    true
-                }
-            };
-            if !inserted {
-                return sql_complete_event(MandrillStatus::Closed, op_id, 0, 0);
-            }
-            sql_complete_event(MandrillStatus::Ok, op_id, rowset_id, row_count)
-        })
-    }
-
-    /// Execute a zero-JSON parameterized DML/DDL statement against a pool or active transaction,
-    /// emitting `MandrillEventKind::SqlOpComplete` with `resource_id = rows_affected` and
-    /// `aux_id = last_insert_rowid` (and retaining the typed [`SqlExecSummary`] under `op_id`).
-    pub(crate) fn exec_async(
-        self: &Arc<Self>,
-        env: &Arc<MandrillRuntimeEnv>,
-        rt_owner: &RuntimeOwner,
-        target: SqlExecTarget,
-        sql_text: String,
-        params: Vec<OwnedSqlParam>,
-        op_id: u64,
-    ) -> MandrillStatus {
-        if let Err(status) = self.check_active() {
-            return status;
-        }
-        if sql_text.trim().is_empty() {
-            return MandrillStatus::InvalidArg;
-        }
-        let state = Arc::clone(self);
-        spawn_sql_event_effect(env, rt_owner, async move {
-            let args = match build_turso_arguments(&params) {
-                Ok(a) => a,
-                Err(status) => return sql_complete_event(status, op_id, 0, 0),
-            };
-            let exec_res = match target {
-                SqlExecTarget::Pool(pool_id) => {
-                    let pool = match state.get_pool(pool_id) {
-                        Ok(p) => p,
-                        Err(status) => return sql_complete_event(status, op_id, 0, 0),
-                    };
-                    sqlx::query_with(AssertSqlSafe(sql_text).into_sql_str(), args)
-                        .execute(&pool)
-                        .await
-                }
-                SqlExecTarget::Transaction(tx_id) => {
-                    let Some(tx) = state.lookup_transaction(tx_id) else {
-                        return sql_complete_event(MandrillStatus::NotFound, op_id, 0, 0);
-                    };
-                    let mut conn_guard = tx.conn.lock().await;
-                    let Some(conn) = conn_guard.as_mut() else {
-                        return sql_complete_event(MandrillStatus::Closed, op_id, 0, 0);
-                    };
-                    let executed = sqlx::query_with(AssertSqlSafe(sql_text).into_sql_str(), args)
-                        .execute(&mut **conn)
-                        .await;
-                    drop(conn_guard);
-                    executed
-                }
-            };
-            let result = match exec_res {
-                Ok(res) => res,
-                Err(err) => return sql_complete_event(map_sqlx_error(&err), op_id, 0, 0),
-            };
-            let rows_affected = result.rows_affected();
-            let last_insert_rowid = result.last_insert_rowid();
-            {
-                let mut guard = state
-                    .exec_summaries
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner);
-                if !state.closed.load(Ordering::Acquire) {
-                    guard.insert(
-                        op_id,
-                        SqlExecSummary {
-                            rows_affected,
-                            last_insert_rowid,
-                        },
-                    );
-                }
-            }
-            let aux = u64::from_ne_bytes(last_insert_rowid.to_ne_bytes());
-            sql_complete_event(MandrillStatus::Ok, op_id, rows_affected, aux)
-        })
-    }
-
-    /// Take and remove the retained [`SqlExecSummary`] for `op_id`.
-    ///
-    /// # Errors
-    /// Returns [`MandrillStatus::NotFound`] if no summary exists for `op_id`.
-    pub(crate) fn take_exec_summary(&self, op_id: u64) -> Result<SqlExecSummary, MandrillStatus> {
-        self.exec_summaries
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(&op_id)
-            .ok_or(MandrillStatus::NotFound)
-    }
-
-    /// Retain a shared reference to a live [`SqlRowSet`] by `rowset_id`.
-    ///
-    /// # Errors
-    /// Returns [`MandrillStatus::NotFound`] if `rowset_id` does not exist or was released.
-    pub(crate) fn rowset(&self, rowset_id: u64) -> Result<Arc<SqlRowSet>, MandrillStatus> {
-        self.rowsets
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(&rowset_id)
-            .map(Arc::clone)
-            .ok_or(MandrillStatus::NotFound)
-    }
-
-    /// Release a retained [`SqlRowSet`] handle, freeing its backing memory deterministically.
-    pub(crate) fn rowset_release(&self, rowset_id: u64) -> MandrillStatus {
-        let removed = self
-            .rowsets
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(&rowset_id)
-            .is_some();
-        if removed {
-            MandrillStatus::Ok
+    pub fn rowset_release(&self, rowset_id: u64) -> BridgeResult<()> {
+        let existed = self.rowsets.with(|m| m.remove(&rowset_id).is_some());
+        if existed {
+            Ok(())
         } else {
-            MandrillStatus::NotFound
+            Err((MandrillStatus::NotFound, "SQL rowset not found"))
         }
     }
 
-    /// Apply all pending forward migrations via `effect_sql::SqlMigrator` (`initialize` + `up`).
-    ///
-    /// Emits `MandrillEventKind::SqlOpComplete` with `resource_id = applied_count`.
-    pub(crate) fn migrate_up_async(
-        self: &Arc<Self>,
-        env: &Arc<MandrillRuntimeEnv>,
-        rt_owner: &RuntimeOwner,
-        pool_id: u64,
-        specs: Vec<OwnedMigrationSpec>,
-        op_id: u64,
-    ) -> MandrillStatus {
-        if let Err(status) = self.check_active() {
-            return status;
-        }
-        let state = Arc::clone(self);
-        spawn_sql_event_effect(env, rt_owner, async move {
-            let kernel = match state.get_kernel(pool_id) {
-                Ok(k) => k,
-                Err(status) => return sql_complete_event(status, op_id, 0, 0),
-            };
-            let catalog = match build_migration_catalog(&specs) {
-                Ok(c) => c,
-                Err(status) => return sql_complete_event(status, op_id, 0, 0),
-            };
-            let migrator = match sql! { migrator; kernel: kernel, catalog: catalog, } {
-                Ok(m) => m,
-                Err(err) => return sql_complete_event(map_effect_sql_error(&err), op_id, 0, 0),
-            };
-            if let Err(err) = sql! { migrate_initialize; migrator: migrator, }.await {
-                return sql_complete_event(map_effect_sql_error(&err), op_id, 0, 0);
-            }
-            match sql! { migrate_up; migrator: migrator, }.await {
-                Ok(applied) => {
-                    let count = u64::try_from(applied).unwrap_or(u64::MAX);
-                    sql_complete_event(MandrillStatus::Ok, op_id, count, 0)
-                }
-                Err(err) => sql_complete_event(map_effect_sql_error(&err), op_id, 0, 0),
-            }
+    fn tx_sender(&self, tx_id: u64) -> BridgeResult<mpsc::Sender<TxCommand>> {
+        self.txs.with(|m| {
+            m.get(&tx_id)
+                .map(|(_, s)| s.clone())
+                .ok_or((MandrillStatus::NotFound, "SQL transaction not found"))
         })
     }
 
-    /// Revert `count` reversible tail migrations via `effect_sql::SqlMigrator` (`plan_down` + `down`).
-    ///
-    /// Emits `MandrillEventKind::SqlOpComplete` with `resource_id = reverted_count`.
-    pub(crate) fn migrate_down_async(
-        self: &Arc<Self>,
-        env: &Arc<MandrillRuntimeEnv>,
-        rt_owner: &RuntimeOwner,
-        pool_id: u64,
-        specs: Vec<OwnedMigrationSpec>,
-        count: usize,
-        op_id: u64,
-    ) -> MandrillStatus {
-        if let Err(status) = self.check_active() {
-            return status;
-        }
-        if count == 0 {
-            return MandrillStatus::InvalidArg;
-        }
-        let state = Arc::clone(self);
-        spawn_sql_event_effect(env, rt_owner, async move {
-            let kernel = match state.get_kernel(pool_id) {
-                Ok(k) => k,
-                Err(status) => return sql_complete_event(status, op_id, 0, 0),
-            };
-            let catalog = match build_migration_catalog(&specs) {
-                Ok(c) => c,
-                Err(status) => return sql_complete_event(status, op_id, 0, 0),
-            };
-            let migrator = match sql! { migrator; kernel: kernel, catalog: catalog, } {
-                Ok(m) => m,
-                Err(err) => return sql_complete_event(map_effect_sql_error(&err), op_id, 0, 0),
-            };
-            let plan = match migrator.plan_down(count).await {
-                Ok(p) => p,
-                Err(err) => return sql_complete_event(map_effect_sql_error(&err), op_id, 0, 0),
-            };
-            match migrator.down(plan).await {
-                Ok(reverted) => {
-                    let reverted_u64 = u64::try_from(reverted).unwrap_or(u64::MAX);
-                    sql_complete_event(MandrillStatus::Ok, op_id, reverted_u64, 0)
-                }
-                Err(err) => sql_complete_event(map_effect_sql_error(&err), op_id, 0, 0),
-            }
-        })
-    }
-
-    /// Inspect dirty migration state and compute pending forward migration versions via
-    /// `effect_sql::SqlMigrator` (`inspect_dirty` + `plan_up`).
-    ///
-    /// Emits `MandrillEventKind::SqlOpComplete` with `resource_id = plan_id` and
-    /// `aux_id = pending_versions.len()`.
-    pub(crate) fn migrate_plan_async(
-        self: &Arc<Self>,
-        env: &Arc<MandrillRuntimeEnv>,
-        rt_owner: &RuntimeOwner,
-        pool_id: u64,
-        specs: Vec<OwnedMigrationSpec>,
-        op_id: u64,
-    ) -> MandrillStatus {
-        if let Err(status) = self.check_active() {
-            return status;
-        }
-        let state = Arc::clone(self);
-        spawn_sql_event_effect(env, rt_owner, async move {
-            let kernel = match state.get_kernel(pool_id) {
-                Ok(k) => k,
-                Err(status) => return sql_complete_event(status, op_id, 0, 0),
-            };
-            let catalog = match build_migration_catalog(&specs) {
-                Ok(c) => c,
-                Err(status) => return sql_complete_event(status, op_id, 0, 0),
-            };
-            let migrator = match sql! { migrator; kernel: kernel, catalog: catalog, } {
-                Ok(m) => m,
-                Err(err) => return sql_complete_event(map_effect_sql_error(&err), op_id, 0, 0),
-            };
-            let dirty = match migrator.inspect_dirty().await {
-                Ok(d) => d,
-                Err(err) => return sql_complete_event(map_effect_sql_error(&err), op_id, 0, 0),
-            };
-            let result = if let Some(dirty_step) = dirty {
-                SqlMigrationPlanResult {
-                    pending_versions: Vec::new(),
-                    dirty_version: Some(dirty_step.version()),
-                }
-            } else {
-                match migrator.plan_up().await {
-                    Ok(pending_versions) => SqlMigrationPlanResult {
-                        pending_versions,
-                        dirty_version: None,
-                    },
-                    Err(err) => {
-                        return sql_complete_event(map_effect_sql_error(&err), op_id, 0, 0);
-                    }
-                }
-            };
-            let pending_len = u64::try_from(result.pending_versions.len()).unwrap_or(u64::MAX);
-            let plan_id = state.alloc_id();
-            {
-                let mut guard = state
-                    .migration_plans
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner);
-                if state.closed.load(Ordering::Acquire) {
-                    return sql_complete_event(MandrillStatus::Closed, op_id, 0, 0);
-                }
-                guard.insert(plan_id, result);
-            }
-            sql_complete_event(MandrillStatus::Ok, op_id, plan_id, pending_len)
-        })
-    }
-
-    /// Take and remove a retained [`SqlMigrationPlanResult`] by `plan_id`.
-    ///
-    /// # Errors
-    /// Returns [`MandrillStatus::NotFound`] if `plan_id` is absent.
-    pub(crate) fn take_migration_plan(
-        &self,
-        plan_id: u64,
-    ) -> Result<SqlMigrationPlanResult, MandrillStatus> {
-        self.migration_plans
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(&plan_id)
-            .ok_or(MandrillStatus::NotFound)
-    }
-
-    /// Reconcile a dirty migration marker under database write authority via
-    /// `effect_sql::SqlMigrator::recover`, applying the operator's explicit `step_applied` decision.
-    pub(crate) fn migrate_recover_async(
-        self: &Arc<Self>,
-        env: &Arc<MandrillRuntimeEnv>,
-        rt_owner: &RuntimeOwner,
-        pool_id: u64,
-        specs: Vec<OwnedMigrationSpec>,
-        step_applied: bool,
-        op_id: u64,
-    ) -> MandrillStatus {
-        if let Err(status) = self.check_active() {
-            return status;
-        }
-        let state = Arc::clone(self);
-        spawn_sql_event_effect(env, rt_owner, async move {
-            let kernel = match state.get_kernel(pool_id) {
-                Ok(k) => k,
-                Err(status) => return sql_complete_event(status, op_id, 0, 0),
-            };
-            let catalog = match build_migration_catalog(&specs) {
-                Ok(c) => c,
-                Err(status) => return sql_complete_event(status, op_id, 0, 0),
-            };
-            let migrator = match sql! { migrator; kernel: kernel, catalog: catalog, } {
-                Ok(m) => m,
-                Err(err) => return sql_complete_event(map_effect_sql_error(&err), op_id, 0, 0),
-            };
-            let decision = if step_applied {
-                RecoveryDecision::StepApplied
-            } else {
-                RecoveryDecision::StepNotApplied
-            };
-            match migrator
-                .recover(move |_dirty, _conn| Box::pin(async move { Ok(decision) }))
-                .await
-            {
-                Ok(()) => sql_complete_event(MandrillStatus::Ok, op_id, 0, 0),
-                Err(err) => sql_complete_event(map_effect_sql_error(&err), op_id, 0, 0),
-            }
-        })
-    }
-
-    /// Synchronous-await helper for `mandrill_sql_tx_begin` (called on host thread via `block_on`).
-    pub(crate) async fn tx_begin_now(
-        &self,
-        pool_id: u64,
-        mode: MandrillSqlTxMode,
-    ) -> Result<u64, MandrillStatus> {
-        self.check_active()?;
-        let pool = self.get_pool(pool_id)?;
-        let turso_mode = to_turso_tx_mode(mode);
-        let conn = acquire_and_begin_tx(&pool, turso_mode).await?;
-        drop(pool);
-        let tx_id = self.alloc_id();
-        let active = Arc::new(ActiveTransaction {
-            pool_id,
-            conn: tokio::sync::Mutex::new(Some(conn)),
+    fn insert_rowset(&self, rowset: SqlRowset) -> u64 {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        self.rowsets.with(|m| {
+            let _ = m.insert(id, Arc::new(rowset));
         });
-        let inserted = {
-            let mut guard = self
-                .transactions
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            if self.closed.load(Ordering::Acquire) {
-                false
-            } else {
-                guard.insert(tx_id, Arc::clone(&active));
-                true
-            }
-        };
-        if !inserted {
-            rollback_and_release_tx(&active).await;
-            return Err(MandrillStatus::Closed);
-        }
-        Ok(tx_id)
+        id
     }
 
-    /// Synchronous-await helper for `mandrill_sql_tx_exec`.
-    pub(crate) async fn tx_exec_now(
-        &self,
-        tx_id: u64,
-        sql_text: String,
-        params: &[OwnedSqlParam],
-    ) -> Result<u64, MandrillStatus> {
-        self.check_active()?;
-        if sql_text.trim().is_empty() {
-            return Err(MandrillStatus::InvalidArg);
-        }
-        let args = build_turso_arguments(params)?;
-        let tx = self.lookup_transaction(tx_id).ok_or(MandrillStatus::NotFound)?;
-        let mut conn_guard = tx.conn.lock().await;
-        let conn = conn_guard.as_mut().ok_or(MandrillStatus::Closed)?;
-        let res = sqlx::query_with(AssertSqlSafe(sql_text).into_sql_str(), args)
-            .execute(&mut **conn)
-            .await
-            .map_err(|e| map_sqlx_error(&e))?;
-        drop(conn_guard);
-        Ok(res.rows_affected())
+    fn get_rowset(&self, rowset_id: u64) -> BridgeResult<Arc<SqlRowset>> {
+        self.rowsets.with(|m| {
+            m.get(&rowset_id)
+                .cloned()
+                .ok_or((MandrillStatus::NotFound, "SQL rowset not found"))
+        })
     }
+}
 
-    /// Synchronous-await helper for `mandrill_sql_tx_query`.
-    pub(crate) async fn tx_query_now(
-        &self,
-        tx_id: u64,
-        sql_text: String,
-        params: &[OwnedSqlParam],
-    ) -> Result<u64, MandrillStatus> {
-        self.check_active()?;
-        if sql_text.trim().is_empty() {
-            return Err(MandrillStatus::InvalidArg);
-        }
-        let args = build_turso_arguments(params)?;
-        let tx = self.lookup_transaction(tx_id).ok_or(MandrillStatus::NotFound)?;
-        let mut conn_guard = tx.conn.lock().await;
-        let conn = conn_guard.as_mut().ok_or(MandrillStatus::Closed)?;
-        let rows = sqlx::query_with(AssertSqlSafe(sql_text).into_sql_str(), args)
-            .fetch_all(&mut **conn)
-            .await
-            .map_err(|e| map_sqlx_error(&e))?;
-        drop(conn_guard);
-        let rowset = decode_rowset(&rows)?;
-        let rowset_id = self.alloc_id();
-        let inserted = {
-            let mut guard = self.rowsets.lock().unwrap_or_else(PoisonError::into_inner);
-            if self.closed.load(Ordering::Acquire) {
-                false
-            } else {
-                guard.insert(rowset_id, Arc::new(rowset));
-                true
-            }
-        };
-        if !inserted {
-            return Err(MandrillStatus::Closed);
-        }
-        Ok(rowset_id)
-    }
+// ---------------------------------------------------------------------------
+// Internal Native Execution Helpers (Running Strictly Inside `effect_sql`)
+// ---------------------------------------------------------------------------
 
-    /// Synchronous-await helper for `mandrill_sql_tx_commit`.
-    pub(crate) async fn tx_commit_now(&self, tx_id: u64) -> MandrillStatus {
-        if let Err(status) = self.check_active() {
-            return status;
-        }
-        let Some(tx) = self.remove_transaction(tx_id) else {
-            return MandrillStatus::NotFound;
-        };
-        let mut conn_guard = tx.conn.lock().await;
-        let Some(mut conn) = conn_guard.take() else {
-            return MandrillStatus::Closed;
-        };
-        drop(conn_guard);
-        match TursoTransactionManager::commit_owned(&mut conn).await {
-            Ok(()) => {
-                drop(conn);
-                MandrillStatus::Ok
-            }
-            Err(err) => {
-                let status = classify_commit_error(&err);
-                let _ = conn.close().await;
-                status
-            }
-        }
-    }
+type SettleReplySlot = Arc<MetadataLock<Option<oneshot::Sender<Result<(), MandrillStatus>>>>>;
 
-    /// Synchronous-await helper for `mandrill_sql_tx_rollback`.
-    pub(crate) async fn tx_rollback_now(&self, tx_id: u64) -> MandrillStatus {
-        if let Err(status) = self.check_active() {
-            return status;
-        }
-        let Some(tx) = self.remove_transaction(tx_id) else {
-            return MandrillStatus::NotFound;
-        };
-        rollback_and_release_tx(&tx).await;
-        MandrillStatus::Ok
-    }
-
-    /// Synchronous-await helper for `mandrill_sql_migrate_up`.
-    pub(crate) async fn migrate_up_now(
-        &self,
-        pool_id: u64,
-        specs: &[OwnedMigrationSpec],
-    ) -> Result<u64, MandrillStatus> {
-        self.check_active()?;
-        let kernel = self.get_kernel(pool_id)?;
-        let catalog = build_migration_catalog(specs)?;
-        let migrator = sql! { migrator; kernel: kernel, catalog: catalog, }
-            .map_err(|e| map_effect_sql_error(&e))?;
-        sql! { migrate_initialize; migrator: migrator, }
-            .await
-            .map_err(|e| map_effect_sql_error(&e))?;
-        let applied = sql! { migrate_up; migrator: migrator, }
-            .await
-            .map_err(|e| map_effect_sql_error(&e))?;
-        drop(migrator);
-        Ok(u64::try_from(applied).unwrap_or(u64::MAX))
-    }
-
-    /// Synchronous-await helper for `mandrill_sql_migrate_down` targeting `target_version`.
-    pub(crate) async fn migrate_down_to_version_now(
-        &self,
-        pool_id: u64,
-        specs: &[OwnedMigrationSpec],
-        target_version: i64,
-    ) -> Result<u64, MandrillStatus> {
-        self.check_active()?;
-        let kernel = self.get_kernel(pool_id)?;
-        let catalog = build_migration_catalog(specs)?;
-        let migrator = sql! { migrator; kernel: kernel, catalog: catalog, }
-            .map_err(|e| map_effect_sql_error(&e))?;
-        let pending = migrator
-            .plan_up()
-            .await
-            .map_err(|e| map_effect_sql_error(&e))?;
-        let count = specs
-            .iter()
-            .filter(|spec| spec.version > target_version && !pending.contains(&spec.version))
-            .count();
-        if count == 0 {
-            drop(migrator);
-            return Ok(0);
-        }
-        let reverted = migrator
-            .down(
-                migrator
-                    .plan_down(count)
+#[expect(
+    clippy::result_large_err,
+    reason = "retains effect_sql::SqlError across native kernel callback boundary"
+)]
+async fn drive_tx_commands(
+    conn: &mut TursoConnection,
+    cmd_rx: &mut mpsc::Receiver<TxCommand>,
+    commit_slot: &SettleReplySlot,
+    rb_slot: &SettleReplySlot,
+) -> Result<(), SqlError> {
+    while let Some(cmd) = cmd_rx.recv().await {
+        match cmd {
+            TxCommand::Exec { sql, params, reply } => {
+                let res = exec_on_conn(conn, &sql, &params)
                     .await
-                    .map_err(|e| map_effect_sql_error(&e))?,
-            )
-            .await
-            .map_err(|e| map_effect_sql_error(&e))?;
-        drop(migrator);
-        Ok(u64::try_from(reverted).unwrap_or(u64::MAX))
-    }
-
-    /// Deterministic shutdown: rolls back every lingering active transaction asynchronously,
-    /// releases all retained rowsets/summaries/plans, and closes every open Turso pool.
-    pub(crate) async fn shutdown_async(&self) {
-        self.closed.store(true, Ordering::Release);
-
-        let active_txs: Vec<Arc<ActiveTransaction>> = self
-            .transactions
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .drain()
-            .map(|(_, tx)| tx)
-            .collect();
-        for tx in active_txs {
-            rollback_and_release_tx(&tx).await;
-        }
-
-        self.rowsets
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clear();
-        self.exec_summaries
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clear();
-        self.migration_plans
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clear();
-
-        let open_pools: Vec<SqlPoolEntry> = self
-            .pools
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .drain()
-            .map(|(_, entry)| entry)
-            .collect();
-        for entry in open_pools {
-            entry.pool.close().await;
+                    .map_err(|e| map_sql_error(&e));
+                let _ = reply.send(res);
+            }
+            TxCommand::Query { sql, params, reply } => {
+                let res = query_on_conn(conn, &sql, &params)
+                    .await
+                    .map_err(|e| map_sql_error(&e));
+                let _ = reply.send(res);
+            }
+            TxCommand::Savepoint { name, op, reply } => {
+                let stmt = match op {
+                    SavepointOp::Create => format!("SAVEPOINT {name}"),
+                    SavepointOp::Release => format!("RELEASE SAVEPOINT {name}"),
+                    SavepointOp::RollbackTo => format!("ROLLBACK TO SAVEPOINT {name}"),
+                };
+                let res = conn
+                    .execute(AssertSqlSafe(stmt))
+                    .await
+                    .map(|_| ())
+                    .map_err(|e| map_sql_error(&SqlError::Provider(e)));
+                let _ = reply.send(res);
+            }
+            TxCommand::Commit { reply } => {
+                commit_slot.with(|slot| *slot = Some(reply));
+                return Ok(());
+            }
+            TxCommand::Rollback { reply } => {
+                rb_slot.with(|slot| *slot = Some(reply));
+                return Err(SqlError::InactiveSession);
+            }
         }
     }
-
-    /// Look up an active transaction without removing it.
-    fn lookup_transaction(&self, tx_id: u64) -> Option<Arc<ActiveTransaction>> {
-        self.transactions
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(&tx_id)
-            .map(Arc::clone)
-    }
-
-    /// Linearly remove an active transaction for terminal settlement (`commit` or `rollback`).
-    fn remove_transaction(&self, tx_id: u64) -> Option<Arc<ActiveTransaction>> {
-        self.transactions
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(&tx_id)
-    }
+    Err(SqlError::InactiveSession)
 }
 
-/// Internal savepoint command discriminator.
-#[derive(Clone, Copy)]
-enum SavepointOp {
-    /// `SAVEPOINT <name>`.
-    Create,
-    /// `RELEASE SAVEPOINT <name>`.
-    Release,
-    /// `ROLLBACK TO SAVEPOINT <name>`.
-    RollbackTo,
-}
-
-/// Build validated `TursoConnectOptions` with mandatory `foreign_keys = ON` and optional native MVCC.
-///
-/// For local file-backed databases, retains a single shared `turso::Database` handle inside
-/// `TursoConnectOptions::from_native_database` and enables `PRAGMA journal_mode = 'mvcc'` once
-/// at pool-open time so connection checkouts reuse the live MVCC database handle without
-/// repeatedly reopening the file or replaying the MVCC log on every query.
-async fn build_turso_connect_options_async(
-    url: &str,
-    enable_mvcc: bool,
-) -> Result<TursoConnectOptions, (MandrillStatus, String)> {
-    if url == ":memory:" || url == "turso::memory:" || url == "turso://:memory:" {
-        let mut opts = TursoConnectOptions::new()
-            .in_memory(true)
-            .pragma("foreign_keys", Some("ON".to_owned()));
-        if enable_mvcc {
-            opts = opts.mvcc(true);
-        }
-        return Ok(opts);
+#[expect(
+    clippy::result_large_err,
+    reason = "retains effect_sql::SqlError across native kernel callback boundary"
+)]
+async fn exec_on_conn(
+    conn: &mut TursoConnection,
+    sql_text: &str,
+    params: &[OwnedSqlParam],
+) -> Result<SqlExecSummary, SqlError> {
+    let mut query = effect_sql::sqlx::query::<Turso>(AssertSqlSafe(sql_text.to_owned()));
+    for p in params {
+        query = bind_param(query, p);
     }
-    if url.starts_with("turso:") {
-        let mut opts = TursoConnectOptions::from_str(url)
-            .map_err(|err| (MandrillStatus::InvalidConfig, format!("invalid Turso URL: {err}")))?
-            .pragma("foreign_keys", Some("ON".to_owned()));
-        if enable_mvcc {
-            opts = opts.mvcc(true);
-        }
-        return Ok(opts);
-    }
-    let db = sqlx_turso::turso::Builder::new_local(url)
-        .build()
-        .await
-        .map_err(|err| {
-            (
-                MandrillStatus::IoError,
-                format!("failed to open local Turso database '{url}': {err}"),
-            )
-        })?;
-    if enable_mvcc {
-        let setup_conn = db.connect().map_err(|err| {
-            (
-                MandrillStatus::IoError,
-                format!("failed to open setup connection for '{url}': {err}"),
-            )
-        })?;
-        setup_conn
-            .pragma_update("journal_mode", "'mvcc'")
-            .await
-            .map_err(|err| {
-                (
-                    MandrillStatus::ProtocolError,
-                    format!("failed to enable Turso MVCC on '{url}': {err}"),
-                )
-            })?;
-        drop(setup_conn);
-    }
-    Ok(TursoConnectOptions::from_native_database(db)
-        .pragma("foreign_keys", Some("ON".to_owned())))
-}
-
-/// Validate a SQL identifier strictly against `[A-Za-z_][A-Za-z0-9_]*`.
-fn validate_sql_identifier(name: &str) -> Result<(), MandrillStatus> {
-    let mut bytes = name.bytes();
-    let Some(first) = bytes.next() else {
-        return Err(MandrillStatus::InvalidArg);
-    };
-    if !(first.is_ascii_alphabetic() || first == b'_') {
-        return Err(MandrillStatus::InvalidArg);
-    }
-    for byte in bytes {
-        if !(byte.is_ascii_alphanumeric() || byte == b'_') {
-            return Err(MandrillStatus::InvalidArg);
-        }
-    }
-    Ok(())
-}
-
-/// Bind owned SQL parameters into a `TursoArguments` buffer with zero JSON round-tripping.
-fn build_turso_arguments(params: &[OwnedSqlParam]) -> Result<TursoArguments, MandrillStatus> {
-    let mut args = TursoArguments::default();
-    args.try_reserve_exact(params.len())
-        .map_err(|_| MandrillStatus::MemoryUnderbudget)?;
-    for param in params {
-        let added = match param {
-            OwnedSqlParam::Null => args.add(Option::<i64>::None),
-            OwnedSqlParam::Int64(v) => args.add(*v),
-            OwnedSqlParam::Float64(v) => args.add(*v),
-            OwnedSqlParam::Bool(v) => args.add(*v),
-            OwnedSqlParam::Text(s) => args.add(s.clone()),
-            OwnedSqlParam::Blob(b) => args.add(b.clone()),
-        };
-        if added.is_err() {
-            return Err(MandrillStatus::ProtocolError);
-        }
-    }
-    Ok(args)
-}
-
-/// Decode `TursoRow` results into an owned [`SqlRowSet`] inspecting exact storage classes.
-fn decode_rowset(rows: &[TursoRow]) -> Result<SqlRowSet, MandrillStatus> {
-    let Some(first_row) = rows.first() else {
-        return Ok(SqlRowSet {
-            columns: Vec::new(),
-            rows: Vec::new(),
-        });
-    };
-    let col_defs = first_row.columns();
-    let columns: Vec<String> = col_defs
-        .iter()
-        .map(|col| col.name().to_owned())
-        .collect();
-    let col_is_bool: Vec<bool> = col_defs
-        .iter()
-        .map(|col| {
-            let name = col.type_info().name();
-            name.eq_ignore_ascii_case("BOOLEAN") || name.eq_ignore_ascii_case("BOOL")
-        })
-        .collect();
-
-    let mut decoded_rows = Vec::with_capacity(rows.len());
-    for row in rows {
-        let mut cells = Vec::with_capacity(columns.len());
-        for (col_idx, &is_bool_col) in col_is_bool.iter().enumerate() {
-            let raw = row
-                .try_get_raw(col_idx)
-                .map_err(|_| MandrillStatus::ProtocolError)?;
-            let cell = if raw.is_null() {
-                SqlOwnedCell::Null
-            } else if let Ok(v) = <i64 as Decode<'_, Turso>>::decode(raw) {
-                if is_bool_col && (v == 0 || v == 1) {
-                    SqlOwnedCell::Bool(v != 0)
-                } else {
-                    SqlOwnedCell::Int64(v)
-                }
-            } else if let Ok(v) = <f64 as Decode<'_, Turso>>::decode(raw) {
-                SqlOwnedCell::Float64(v)
-            } else if let Ok(v) = <&str as Decode<'_, Turso>>::decode(raw) {
-                SqlOwnedCell::Text(v.to_owned())
-            } else if let Ok(v) = <&[u8] as Decode<'_, Turso>>::decode(raw) {
-                SqlOwnedCell::Blob(v.to_vec())
-            } else {
-                return Err(MandrillStatus::ProtocolError);
-            };
-            cells.push(cell);
-        }
-        decoded_rows.push(cells);
-    }
-
-    Ok(SqlRowSet {
-        columns,
-        rows: decoded_rows,
+    let res = query.execute(conn).await.map_err(SqlError::Provider)?;
+    Ok(SqlExecSummary {
+        rows_affected: res.rows_affected(),
+        last_insert_rowid: res.last_insert_rowid(),
     })
 }
 
-/// Build a validated `effect_sql::MigrationCatalog` over `SQLX_JOURNAL`.
-fn build_migration_catalog(specs: &[OwnedMigrationSpec]) -> Result<MigrationCatalog, MandrillStatus> {
-    let mut prev_version: Option<i64> = None;
-    let mut steps = Vec::with_capacity(specs.len());
-    for spec in specs {
-        if let Some(prev) = prev_version
-            && spec.version <= prev
-        {
-            return Err(MandrillStatus::InvalidConfig);
+#[expect(
+    clippy::result_large_err,
+    reason = "retains effect_sql::SqlError across native kernel callback boundary"
+)]
+async fn query_on_conn(
+    conn: &mut TursoConnection,
+    sql_text: &str,
+    params: &[OwnedSqlParam],
+) -> Result<SqlRowset, SqlError> {
+    let mut query = effect_sql::sqlx::query::<Turso>(AssertSqlSafe(sql_text.to_owned()));
+    for p in params {
+        query = bind_param(query, p);
+    }
+    let raw_rows: Vec<TursoRow> = query.fetch_all(conn).await.map_err(SqlError::Provider)?;
+    let col_names = raw_rows.first().map_or_else(Vec::new, |first| {
+        first
+            .columns()
+            .iter()
+            .map(|c| c.name().to_owned())
+            .collect()
+    });
+    let mut rows = Vec::with_capacity(raw_rows.len());
+    for row in &raw_rows {
+        let mut cells = Vec::with_capacity(row.len());
+        for col_idx in 0..row.len() {
+            cells.push(extract_cell(row, col_idx)?);
         }
-        prev_version = Some(spec.version);
+        rows.push(cells);
+    }
+    Ok(SqlRowset { col_names, rows })
+}
 
-        let rollback = if spec.reversible {
+fn bind_param<'q>(
+    q: effect_sql::sqlx::query::Query<'q, Turso, effect_sql::sqlx::TursoArguments>,
+    param: &'q OwnedSqlParam,
+) -> effect_sql::sqlx::query::Query<'q, Turso, effect_sql::sqlx::TursoArguments> {
+    match param {
+        OwnedSqlParam::Null => q.bind(Option::<i64>::None),
+        OwnedSqlParam::Int64(v) => q.bind(*v),
+        OwnedSqlParam::Float64(v) => q.bind(*v),
+        OwnedSqlParam::Bool(v) => q.bind(*v),
+        OwnedSqlParam::Text(s) => q.bind(s.as_str()),
+        OwnedSqlParam::Blob(b) => q.bind(b.as_slice()),
+    }
+}
+
+#[expect(
+    clippy::result_large_err,
+    reason = "retains effect_sql::SqlError across native kernel callback boundary"
+)]
+fn extract_cell(row: &TursoRow, idx: usize) -> Result<OwnedSqlCell, SqlError> {
+    let raw = row.try_get_raw(idx).map_err(SqlError::Provider)?;
+    if raw.is_null() {
+        return Ok(OwnedSqlCell::Null);
+    }
+    let type_name = raw.type_info().name().to_ascii_uppercase();
+    if (type_name == "BOOLEAN" || type_name == "BOOL")
+        && let Ok(b) = row.try_get::<bool, _>(idx)
+    {
+        return Ok(OwnedSqlCell::Bool(b));
+    }
+    if type_name.contains("INT")
+        && let Ok(v) = row.try_get::<i64, _>(idx)
+    {
+        return Ok(OwnedSqlCell::Int64(v));
+    }
+    if (type_name.contains("REAL") || type_name.contains("FLOAT") || type_name.contains("DOUB"))
+        && let Ok(v) = row.try_get::<f64, _>(idx)
+    {
+        return Ok(OwnedSqlCell::Float64(v));
+    }
+    if type_name.contains("BLOB")
+        && let Ok(v) = row.try_get::<Vec<u8>, _>(idx)
+    {
+        return Ok(OwnedSqlCell::Blob(v.into_boxed_slice()));
+    }
+    if let Ok(s) = row.try_get::<String, _>(idx) {
+        return Ok(OwnedSqlCell::Text(s.into_bytes().into_boxed_slice()));
+    }
+    if let Ok(v) = row.try_get::<i64, _>(idx) {
+        return Ok(OwnedSqlCell::Int64(v));
+    }
+    if let Ok(v) = row.try_get::<f64, _>(idx) {
+        return Ok(OwnedSqlCell::Float64(v));
+    }
+    let blob = row.try_get::<Vec<u8>, _>(idx).map_err(SqlError::Provider)?;
+    Ok(OwnedSqlCell::Blob(blob.into_boxed_slice()))
+}
+
+fn build_turso_options(url: &str, enable_mvcc: bool) -> TursoConnectOptions {
+    let trimmed = url.trim();
+    let base = if trimmed == ":memory:" || trimmed == "turso::memory:" {
+        TursoConnectOptions::new().in_memory(true)
+    } else {
+        let path_str = trimmed
+            .strip_prefix("turso://")
+            .or_else(|| trimmed.strip_prefix("file:"))
+            .unwrap_or(trimmed);
+        TursoConnectOptions::new()
+            .filename(PathBuf::from(path_str))
+            .create_if_missing(true)
+    };
+    base.mvcc(enable_mvcc)
+        .pragma("foreign_keys", Some(String::from("ON")))
+        .busy_timeout(Duration::from_secs(5))
+}
+
+const REGION_SQL_RECIPES: RegionId = RegionId::named("mandrill.sql.recipes");
+
+fn prepare_sql_recipe_pool(
+    rt: &MandrillRuntimeInner,
+) -> BridgeResult<(
+    effect::memory::FramePool<'static>,
+    Option<effect::memory::Memory<'static>>,
+)> {
+    let map_mem = |e: MemoryError| (map_memory_status(e), "SQL recipe pool refused");
+    let layout = Layout::from_size_align(4096, 64)
+        .map_err(|_| (MandrillStatus::InvalidConfig, "invalid SQL recipe layout"))?;
+    if rt.config.sql_bytes > 0
+        && let Ok(pool) = rt.memory.frames(REGION_SQL, 8, layout)
+    {
+        return Ok((pool, None));
+    }
+    let bytes = MemBytes::new(128 * 1024);
+    let partitions = [Partition {
+        id: REGION_SQL_RECIPES,
+        capacity: bytes,
+    }];
+    let plan = MemoryPlan::new(bytes, &partitions)
+        .and_then(|p| p.metadata(REGION_SQL_RECIPES)?.alignment(64))
+        .map_err(map_mem)?;
+    let mem = match crate::memory::GLOBAL.active_region_allocator() {
+        Some(alloc) => plan.prepare_in(alloc.try_clone().map_err(map_mem)?),
+        None => plan.prepare(),
+    }
+    .map_err(map_mem)?;
+    let pool = mem.frames(REGION_SQL_RECIPES, 8, layout).map_err(map_mem)?;
+    Ok((pool, Some(mem.seal())))
+}
+
+fn build_migration_catalog(specs: &[OwnedMigrationSpec]) -> BridgeResult<MigrationCatalog> {
+    let mut steps = Vec::with_capacity(specs.len());
+    for s in specs {
+        let up = Migration::new(
+            s.version,
+            Cow::Owned(s.description.clone()),
+            MigrationType::ReversibleUp,
+            AssertSqlSafe(s.up_sql.clone()).into_sql_str(),
+            false,
+        );
+        let rollback = if s.reversible && !s.down_sql.trim().is_empty() {
             Rollback::Reversible(Migration::new(
-                spec.version,
-                Cow::Owned(spec.description.clone()),
+                s.version,
+                Cow::Owned(s.description.clone()),
                 MigrationType::ReversibleDown,
-                AssertSqlSafe(spec.down_sql.clone()).into_sql_str(),
+                AssertSqlSafe(s.down_sql.clone()).into_sql_str(),
                 false,
             ))
         } else {
             Rollback::Irreversible
         };
-        let up_type = if spec.reversible {
-            MigrationType::ReversibleUp
-        } else {
-            MigrationType::Simple
-        };
-        let up = Migration::new(
-            spec.version,
-            Cow::Owned(spec.description.clone()),
-            up_type,
-            AssertSqlSafe(spec.up_sql.clone()).into_sql_str(),
-            false,
-        );
         steps.push(MigrationStep::new(up, rollback));
     }
-    MigrationCatalog::new(SQLX_JOURNAL, steps).map_err(|err| map_effect_sql_error(&err))
+    MigrationCatalog::new(SQLX_JOURNAL, steps)
+        .map_err(|e| (map_sql_error(&e), "invalid SQL migration catalog"))
 }
 
-/// Acquire a dedicated Turso connection from `pool` and start a transaction in `turso_mode`.
-async fn acquire_and_begin_tx(
-    pool: &TursoPool,
-    turso_mode: TursoTransactionMode,
-) -> Result<PoolConnection<Turso>, MandrillStatus> {
-    let mut conn = pool.acquire().await.map_err(|e| map_sqlx_error(&e))?;
-    if let Err(err) = TursoTransactionManager::begin_owned_with_mode(&mut conn, turso_mode).await {
-        let status = map_sqlx_error(&err);
-        let _ = conn.close().await;
-        return Err(status);
-    }
-    Ok(conn)
-}
-
-/// Execute a real async `ROLLBACK` on `tx`'s dedicated connection, quarantining on error.
-async fn rollback_and_release_tx(tx: &ActiveTransaction) -> MandrillStatus {
-    let mut conn_guard = tx.conn.lock().await;
-    let Some(mut conn) = conn_guard.take() else {
-        return MandrillStatus::Closed;
-    };
-    drop(conn_guard);
-
-    match TursoTransactionManager::rollback_owned(&mut conn).await {
-        Ok(()) => {
-            drop(conn);
-            MandrillStatus::Ok
-        }
-        Err(err) => {
-            let status = map_sqlx_error(&err);
-            let _ = conn.close().await;
-            status
-        }
+const fn parse_tx_mode(raw: u32) -> BridgeResult<SqlTransactionMode> {
+    match raw {
+        0 => Ok(SqlTransactionMode::Concurrent),
+        1 => Ok(SqlTransactionMode::Deferred),
+        2 => Ok(SqlTransactionMode::Immediate),
+        3 => Ok(SqlTransactionMode::Exclusive),
+        _ => Err((MandrillStatus::InvalidArg, "invalid MandrillSqlTxMode")),
     }
 }
 
-/// Classify a commit error: definite MVCC write/constraint conflict vs uncertain commit outcome.
-fn classify_commit_error(err: &sqlx::Error) -> MandrillStatus {
-    if let sqlx::Error::Database(db_err) = err
-        && matches!(
-            db_err.code().as_deref(),
-            Some("SQLITE_BUSY" | "SQLITE_BUSY_SNAPSHOT" | "SQLITE_CONSTRAINT")
-        )
-    {
-        return MandrillStatus::Conflict;
-    }
-    MandrillStatus::CommitOutcomeUnknown
-}
-
-/// Map a `sqlx::Error` into a stable [`MandrillStatus`] without wildcard-omitting known variants.
-fn map_sqlx_error(err: &sqlx::Error) -> MandrillStatus {
+/// Map `effect_sql::SqlError` (preserving `CommitOutcomeUnknown` & constraint violations) to `MandrillStatus`.
+pub fn map_sql_error(err: &SqlError) -> MandrillStatus {
     match err {
-        sqlx::Error::RowNotFound => MandrillStatus::NotFound,
-        sqlx::Error::PoolTimedOut => MandrillStatus::Timeout,
-        sqlx::Error::PoolClosed => MandrillStatus::Closed,
-        sqlx::Error::Configuration(_) | sqlx::Error::ConfigFile(_) => MandrillStatus::InvalidConfig,
-        sqlx::Error::InvalidArgument(_) => MandrillStatus::InvalidArg,
-        sqlx::Error::Io(_) | sqlx::Error::Tls(_) => MandrillStatus::IoError,
-        sqlx::Error::Database(db_err) => match db_err.code().as_deref() {
-            Some("SQLITE_CONSTRAINT" | "SQLITE_BUSY" | "SQLITE_BUSY_SNAPSHOT") => {
-                MandrillStatus::Conflict
-            }
-            Some("TURSO_QUERY_RETURNED_NO_ROWS") => MandrillStatus::NotFound,
-            Some(_) | None => MandrillStatus::ProtocolError,
-        },
-        sqlx::Error::Protocol(_)
-        | sqlx::Error::ColumnDecode { .. }
-        | sqlx::Error::Decode(_)
-        | sqlx::Error::Encode(_)
-        | sqlx::Error::ColumnNotFound(_)
-        | sqlx::Error::ColumnIndexOutOfBounds { .. }
-        | sqlx::Error::TypeNotFound { .. }
-        | sqlx::Error::AnyDriverError(_)
-        | sqlx::Error::Migrate(_)
-        | sqlx::Error::InvalidSavePointStatement
-        | sqlx::Error::BeginFailed => MandrillStatus::ProtocolError,
-        sqlx::Error::WorkerCrashed | _ => MandrillStatus::InternalDefect,
-    }
-}
-
-/// Map an `effect_sql::SqlError` into a stable [`MandrillStatus`], preserving `CommitOutcomeUnknown`.
-fn map_effect_sql_error(err: &SqlError) -> MandrillStatus {
-    match err {
-        SqlError::CommitOutcomeUnknown(_)
-        | SqlError::Migration {
-            uncertain: true, ..
-        } => MandrillStatus::CommitOutcomeUnknown,
-        SqlError::Configuration(_) | SqlError::MaintenanceRequired | SqlError::ReplicaNotAuthoritative => {
-            MandrillStatus::InvalidConfig
-        }
-        SqlError::Identifier(_) => MandrillStatus::InvalidArg,
+        SqlError::CommitOutcomeUnknown(_) => MandrillStatus::CommitOutcomeUnknown,
+        SqlError::Memory(m) => map_memory_status(*m),
         SqlError::RowAbsent => MandrillStatus::NotFound,
-        SqlError::Provider(source) => map_sqlx_error(source),
+        SqlError::InactiveSession | SqlError::Consumed => MandrillStatus::Closed,
+        SqlError::Configuration(_) | SqlError::Identifier(_) | SqlError::PreparedStatement(_) => {
+            MandrillStatus::InvalidArg
+        }
+        SqlError::Provider(db_err) => classify_sqlx_error(db_err),
+        SqlError::Binding(source) => {
+            if is_conflict_in_chain(source.as_ref()) {
+                MandrillStatus::Conflict
+            } else {
+                MandrillStatus::InvalidArg
+            }
+        }
+        SqlError::Migration { source, .. } => map_sql_error(source),
         SqlError::Cleanup { primary, cleanup } => primary
             .as_deref()
-            .map_or_else(|| map_effect_sql_error(cleanup), map_effect_sql_error),
-        SqlError::Migration {
-            uncertain: false,
-            source,
-            ..
-        } => map_effect_sql_error(source),
-        SqlError::Memory(_) | SqlError::PreparedRow(_) | SqlError::RowLimit { .. } => {
-            MandrillStatus::MemoryUnderbudget
-        }
-        SqlError::InactiveSession | SqlError::Consumed => MandrillStatus::Closed,
-        SqlError::Binding(_)
-        | SqlError::Decode(_)
-        | SqlError::PreparedStatement(_)
+            .map_or_else(|| map_sql_error(cleanup), map_sql_error),
+        SqlError::Decode(_)
+        | SqlError::PreparedRow(_)
+        | SqlError::RowLimit { .. }
+        | SqlError::MaintenanceRequired
+        | SqlError::ReplicaNotAuthoritative
         | SqlError::NativeInvocation(_) => MandrillStatus::ProtocolError,
     }
 }
 
-/// Build a `MandrillEventKind::SqlOpComplete` record.
-#[must_use]
-const fn sql_complete_event(
-    status: MandrillStatus,
-    op_id: u64,
-    resource_id: u64,
-    aux_id: u64,
-) -> MandrillEvent {
-    MandrillEvent {
-        kind: MandrillEventKind::SqlOpComplete as u32,
-        status: status.as_i32(),
-        op_id,
-        resource_id,
-        aux_id,
-        flags: 0,
-        payload_len: 0,
-        payload_ptr: core::ptr::null(),
-        trace_id_hi: 0,
-        trace_id_lo: 0,
+fn classify_sqlx_error(err: &effect_sql::sqlx::Error) -> MandrillStatus {
+    if is_conflict_in_chain(err) {
+        MandrillStatus::Conflict
+    } else {
+        MandrillStatus::ProtocolError
     }
 }
 
-/// Exhaustively map a `MemoryError` from `EventRing::try_clone_queue` into [`MandrillStatus`].
-#[must_use]
-const fn map_ring_clone_error(err: MemoryError) -> MandrillStatus {
-    match err {
-        MemoryError::Closed => MandrillStatus::Closed,
-        MemoryError::NoSlot
-        | MemoryError::OwnerLimit
-        | MemoryError::BudgetExceeded { .. }
-        | MemoryError::Exhausted { .. } => MandrillStatus::NoSlot,
-        MemoryError::ArithmeticOverflow
-        | MemoryError::CollectionReservationFailed
-        | MemoryError::Busy
-        | MemoryError::InvalidUtf8Boundary
-        | MemoryError::InvalidRange
-        | MemoryError::MissingRuntimeStorage
-        | MemoryError::UnsupportedRunContract
-        | MemoryError::ConstructionAlreadyBound
-        | MemoryError::ConstructionUnbound
-        | MemoryError::ConstructionDuplicateKey(_)
-        | MemoryError::ConstructionMissingKey(_)
-        | MemoryError::ConstructionTypeMismatch(_)
-        | MemoryError::ConstructionAlreadyClaimed(_)
-        | MemoryError::ControlPoolAlias
-        | MemoryError::ValueTooLarge { .. }
-        | MemoryError::CapacityExceeded { .. }
-        | MemoryError::InvalidLayout
-        | MemoryError::DuplicateRegion(_)
-        | MemoryError::UnknownRegion(_)
-        | MemoryError::BackingAllocationFailed
-        | MemoryError::BackingExceedsBudget { .. }
-        | MemoryError::UnsupportedAlignment { .. }
-        | MemoryError::Sealed
-        | MemoryError::NotSealed
-        | MemoryError::PreparedOnly => MandrillStatus::InternalDefect,
+/// Inspect the `Error::source()` chain for UNIQUE/PRIMARY/MVCC write-conflict violations.
+pub fn is_conflict_in_chain(mut err: &(dyn StdError + 'static)) -> bool {
+    loop {
+        let msg = err.to_string().to_ascii_lowercase();
+        if msg.contains("unique")
+            || msg.contains("constraint")
+            || msg.contains("conflict")
+            || msg.contains("write-write")
+            || msg.contains("busy")
+        {
+            return true;
+        }
+        match err.source() {
+            Some(next) => err = next,
+            None => return false,
+        }
     }
 }
 
-/// Execute an async SQL workflow as an `Effect` on `rt_owner` and post its completion onto `EventRing`.
-fn spawn_sql_event_effect<Fut>(
-    env: &Arc<MandrillRuntimeEnv>,
-    rt_owner: &RuntimeOwner,
-    fut: Fut,
-) -> MandrillStatus
-where
-    Fut: Future<Output = MandrillEvent> + Send + 'static,
-{
-    let queue = match env.event_ring.try_clone_queue() {
-        Ok(q) => q,
-        Err(err) => return map_ring_clone_error(err),
-    };
-    let program: Effect<(), core::convert::Infallible, MandrillRuntimeEnv> = effect_future! {
-        once;
-        body: move |_cancel| {
-            async move {
-                let event = fut.await;
-                let _ = EventRing::push_async(queue, event).await;
+/// Decode C-ABI `MandrillSqlParam` array into owned parameters.
+///
+/// # Safety
+/// `ptr..count` and all referenced byte slices must be readable for the call.
+pub unsafe fn read_sql_params(
+    ptr: *const MandrillSqlParam,
+    count: usize,
+) -> Result<Vec<OwnedSqlParam>, MandrillStatus> {
+    if count == 0 {
+        return Ok(Vec::new());
+    }
+    if ptr.is_null() {
+        return Err(MandrillStatus::InvalidArg);
+    }
+    // SAFETY: caller guarantees `ptr..count` is readable.
+    let raw = unsafe { core::slice::from_raw_parts(ptr, count) };
+    let mut out = Vec::with_capacity(count);
+    for &p in raw {
+        let owned = match p.kind {
+            0 => OwnedSqlParam::Null,
+            1 => OwnedSqlParam::Int64(p.int_val),
+            2 => OwnedSqlParam::Float64(p.float_val),
+            3 => OwnedSqlParam::Bool(p.bool_val != 0),
+            4 => {
+                // SAFETY: caller guarantees slice valid.
+                let text = unsafe { read_slice_utf8(p.bytes)? };
+                OwnedSqlParam::Text(text.to_owned())
             }
-        },
-    };
-    let env_clone = Arc::clone(env);
-    env.spawn_tracked(rt_owner, async move {
-        let outcome = effect! { run; program: program, environment: env_clone, }.await;
-        let _ = matches!(outcome, Exit::Success(()));
-    })
+            5 => {
+                // SAFETY: caller guarantees slice valid.
+                let bytes = unsafe { read_slice(p.bytes)? };
+                OwnedSqlParam::Blob(bytes.to_vec())
+            }
+            _ => return Err(MandrillStatus::InvalidArg),
+        };
+        out.push(owned);
+    }
+    Ok(out)
+}
+
+/// Decode C-ABI `MandrillSqlMigrationSpec` array into owned specs.
+///
+/// # Safety
+/// `ptr..count` and all referenced byte slices must be readable for the call.
+pub unsafe fn read_migration_specs(
+    ptr: *const MandrillSqlMigrationSpec,
+    count: usize,
+) -> Result<Vec<OwnedMigrationSpec>, MandrillStatus> {
+    if count == 0 {
+        return Ok(Vec::new());
+    }
+    if ptr.is_null() {
+        return Err(MandrillStatus::InvalidArg);
+    }
+    // SAFETY: caller guarantees `ptr..count` is readable.
+    let raw = unsafe { core::slice::from_raw_parts(ptr, count) };
+    let mut out = Vec::with_capacity(count);
+    for &m in raw {
+        // SAFETY: caller guarantees slices valid.
+        let description = unsafe { read_slice_utf8(m.description)? }.to_owned();
+        // SAFETY: caller guarantees slices valid.
+        let up_sql = unsafe { read_slice_utf8(m.up_sql)? }.to_owned();
+        // SAFETY: caller guarantees slices valid.
+        let down_sql = unsafe { read_slice_utf8(m.down_sql)? }.to_owned();
+        out.push(OwnedMigrationSpec {
+            version: m.version,
+            reversible: m.reversible != 0,
+            description,
+            up_sql,
+            down_sql,
+        });
+    }
+    Ok(out)
 }

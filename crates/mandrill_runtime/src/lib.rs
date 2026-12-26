@@ -1,24 +1,21 @@
-//! Language-neutral prebuilt Rust `Effect<A, E, R>` server runtime (`libmandrill_runtime`).
-//!
-//! Exposes a 100% zero-JSON `#[repr(C)]` C ABI consumed by SBCL 2.6 + Coalton 0.2 via `cffi`
-//! (and any other native host), standing strictly on untouched `crates/effect*` foundations:
-//! - Pure-Rust root `PreparedMemory` + `ProgramAllocator` + AWS-LC + zstd (`with-rust-allocator`)
-//! - Exact mathematical demand calculation with zero magic numbers and zero silent clamps
-//! - Regional `PreparedQueue<MandrillEvent>` event/completion ring (ZERO Tokio/Rayon -> SBCL callbacks)
-//! - Full Phase 2 C ABIs: `effect_ops`, `tokio_ops`, `rayon_ops`, `http`, `html`, `web`, `sql`,
-//!   `identity`, `cms` (`maud`-free on `effect_html` + `@ui-sdk/web`), and `otel`
-//! - Deterministic reverse-order shutdown auditing 0 leaked bytes / 0 unsettled handles
+//! Thin C-ABI root for `libmandrill_runtime` standing strictly on `crates/effect*`.
 
 pub mod abi;
 mod c_api_cms;
 mod c_api_core;
-mod c_api_data;
-mod c_api_web_html;
+mod c_api_html;
+mod c_api_http;
+mod c_api_identity;
+mod c_api_otel;
+mod c_api_sql;
+mod c_api_web;
 mod cms;
 mod effect_ops;
 mod event_ring;
+mod ffi;
 mod html;
 mod http;
+mod http_helpers;
 mod identity;
 pub mod memory;
 mod otel;
@@ -28,232 +25,96 @@ mod sql;
 mod tokio_ops;
 mod web;
 
+pub use c_api_cms::*;
+pub use c_api_core::*;
+pub use c_api_html::*;
+pub use c_api_http::*;
+pub use c_api_identity::*;
+pub use c_api_otel::*;
+pub use c_api_sql::*;
+pub use c_api_web::*;
+
 pub use abi::{
     MANDRILL_ABI_VERSION, MandrillAbiInfo, MandrillBorrowedSlice, MandrillBudgetConfig,
     MandrillCmsCapabilityKind, MandrillCmsFormFieldSpec, MandrillCmsResourceSpec,
-    MandrillDatastarMode, MandrillDemandReport, MandrillErrorDetail, MandrillEvent,
-    MandrillEventKind, MandrillHeaderPair, MandrillHttpClientRequest, MandrillHttpRequestHead,
-    MandrillHttpResponseHead, MandrillIdentityAuthCtx, MandrillIdentityGrantKind,
+    MandrillCookieSameSite, MandrillDatastarMode, MandrillDemandReport, MandrillErrorDetail,
+    MandrillEvent, MandrillEventKind, MandrillHeaderPair, MandrillHttpClientRequest,
+    MandrillHttpRequestHead, MandrillHttpResponseHead, MandrillIdentityAuthCtx,
+    MandrillIdentityConfig, MandrillIdentityGrantKind,
     MandrillMemoryStats, MandrillOtelSpanSpec, MandrillPipelinePhase, MandrillPipelineStageSpec,
     MandrillRayonJobKind, MandrillRouteSpec, MandrillRuntime, MandrillShutdownReport,
     MandrillSqlCell, MandrillSqlMigrationSpec, MandrillSqlParam, MandrillSqlParamKind,
     MandrillSqlTxMode, MandrillStatus, MandrillSubsystem, MandrillWebSecurityConfig,
 };
-pub use c_api_cms::{
-    mandrill_cms_build_authoring_sse_patch, mandrill_cms_build_canonical_url,
-    mandrill_cms_build_json_ld, mandrill_cms_build_sitemap_entries_xml,
-    mandrill_cms_build_sitemap_index_xml, mandrill_cms_build_sitemap_xml,
-    mandrill_cms_clear_page_override, mandrill_cms_collect_localized_drafts,
-    mandrill_cms_complete_capability_call, mandrill_cms_configure_resource_model,
-    mandrill_cms_content_media_from_attachments, mandrill_cms_filter_toggle_url,
-    mandrill_cms_filtered_list_seo, mandrill_cms_format_localized_date_short,
-    mandrill_cms_format_localized_datetime, mandrill_cms_format_unix_timestamp,
-    mandrill_cms_list_synced_permissions, mandrill_cms_media_shortcode,
-    mandrill_cms_normalize_attachments, mandrill_cms_normalize_datetime,
-    mandrill_cms_normalize_duration, mandrill_cms_parse_authoring_fields_json,
-    mandrill_cms_parse_localized_descriptions, mandrill_cms_parse_relation_selection,
-    mandrill_cms_pending_capability_details, mandrill_cms_register_resource,
-    mandrill_cms_render_canonical_page, mandrill_cms_render_dashboard_page_with_data,
-    mandrill_cms_render_detail_page_with_data, mandrill_cms_render_form_page_with_state,
-    mandrill_cms_render_list_page_with_data, mandrill_cms_render_search_sse,
-    mandrill_cms_render_seo_head, mandrill_cms_render_seo_head_full,
-    mandrill_cms_render_shortcodes, mandrill_cms_request_detail_page,
-    mandrill_cms_request_execute_command, mandrill_cms_request_list_page,
-    mandrill_cms_request_media_resolve, mandrill_cms_resolve_actions,
-    mandrill_cms_resolve_asset_url, mandrill_cms_sanitize_html,
-    mandrill_cms_serialize_localized_descriptions, mandrill_cms_set_document_layout,
-    mandrill_cms_set_field_typed_editor, mandrill_cms_set_page_override,
-    mandrill_cms_set_resource_form_schema, mandrill_cms_set_translations, mandrill_cms_slugify,
-    mandrill_cms_source_from_stored_fields, mandrill_cms_storage_columns_for_format,
-    mandrill_cms_temporal_status, mandrill_cms_tokenize_search,
-    mandrill_cms_validate_builtin_contract, mandrill_cms_validate_relation_rows,
-    mandrill_cms_validate_timezone,
-};
-pub use c_api_core::{
-    mandrill_effect_cache_clear, mandrill_effect_cache_configure, mandrill_effect_cache_get,
-    mandrill_effect_cache_invalidate, mandrill_effect_cache_put, mandrill_effect_config_env_get,
-    mandrill_effect_cron_next_utc, mandrill_effect_http_client_release,
-    mandrill_effect_http_client_submit, mandrill_effect_http_client_take_response,
-    mandrill_effect_json_parse, mandrill_effect_json_writer_begin,
-    mandrill_effect_json_writer_begin_array, mandrill_effect_json_writer_begin_object,
-    mandrill_effect_json_writer_end_array, mandrill_effect_json_writer_end_object,
-    mandrill_effect_json_writer_field_bool, mandrill_effect_json_writer_field_f64,
-    mandrill_effect_json_writer_field_i64, mandrill_effect_json_writer_field_null,
-    mandrill_effect_json_writer_field_str, mandrill_effect_json_writer_finish,
-    mandrill_effect_json_writer_key, mandrill_effect_json_writer_release,
-    mandrill_effect_json_writer_value_bool, mandrill_effect_json_writer_value_f64,
-    mandrill_effect_json_writer_value_i64, mandrill_effect_json_writer_value_null,
-    mandrill_effect_json_writer_value_str, mandrill_effect_metric_counter_inc,
-    mandrill_effect_metric_gauge_set, mandrill_effect_metric_histogram_observe,
-    mandrill_effect_random_bytes, mandrill_effect_random_range, mandrill_effect_random_u64,
-    mandrill_event_release_payload, mandrill_rayon_read_result, mandrill_rayon_submit_hash_batch,
-    mandrill_rayon_submit_job, mandrill_runtime_process_stats, mandrill_tokio_clock_now_ns,
-    mandrill_tokio_clock_utc_ms, mandrill_tokio_submit_blocking_file_read,
-    mandrill_tokio_submit_timer,
-};
-pub use c_api_data::{
-    mandrill_identity_add_role_claim, mandrill_identity_add_user_claim,
-    mandrill_identity_assign_user_role, mandrill_identity_auth_outcome_ctx,
-    mandrill_identity_auth_outcome_details, mandrill_identity_auth_outcome_release,
-    mandrill_identity_authenticate_async, mandrill_identity_authenticate_cookie,
-    mandrill_identity_authorize_live_async, mandrill_identity_check_permission,
-    mandrill_identity_create_role, mandrill_identity_delete_role,
-    mandrill_identity_grant_role_claim, mandrill_identity_init, mandrill_identity_list_roles,
-    mandrill_identity_list_users, mandrill_identity_login, mandrill_identity_login_async,
-    mandrill_identity_logout, mandrill_identity_mint_csrf, mandrill_identity_remove_role_claim,
-    mandrill_identity_remove_user_claim, mandrill_identity_rename_role,
-    mandrill_identity_revoke_role_claim, mandrill_identity_session_flash_peek,
-    mandrill_identity_session_flash_pop, mandrill_identity_session_flash_push,
-    mandrill_identity_signup, mandrill_identity_signup_async, mandrill_identity_verify_csrf,
-    mandrill_identity_verify_password, mandrill_otel_log_emit,
-    mandrill_otel_read_recent_logs, mandrill_otel_record_counter, mandrill_otel_record_latency_ms,
-    mandrill_otel_span_add_event, mandrill_otel_span_end, mandrill_otel_span_set_attr,
-    mandrill_otel_span_start, mandrill_otel_span_traceparent, mandrill_otel_submit_flush,
-    mandrill_otel_validate_traceparent, mandrill_sql_migrate_down,
-    mandrill_sql_migrate_down_async, mandrill_sql_migrate_plan_async,
-    mandrill_sql_migrate_recover_async, mandrill_sql_migrate_up, mandrill_sql_migrate_up_async,
-    mandrill_sql_pool_close, mandrill_sql_pool_exec_async, mandrill_sql_pool_open,
-    mandrill_sql_pool_query_async, mandrill_sql_rowset_cell, mandrill_sql_rowset_col_name,
-    mandrill_sql_rowset_dims, mandrill_sql_rowset_release, mandrill_sql_take_exec_summary,
-    mandrill_sql_take_migration_plan, mandrill_sql_tx_begin, mandrill_sql_tx_begin_async,
-    mandrill_sql_tx_commit, mandrill_sql_tx_commit_async, mandrill_sql_tx_exec,
-    mandrill_sql_tx_exec_async, mandrill_sql_tx_query, mandrill_sql_tx_query_async,
-    mandrill_sql_tx_release_savepoint_async, mandrill_sql_tx_rollback,
-    mandrill_sql_tx_rollback_async, mandrill_sql_tx_rollback_to_savepoint_async,
-    mandrill_sql_tx_savepoint_async,
-};
-pub use c_api_web_html::{
-    mandrill_html_datastar_patch_elements, mandrill_html_datastar_patch_signals,
-    mandrill_html_http_suspense_abort, mandrill_html_http_suspense_begin,
-    mandrill_html_http_suspense_resolve_slot, mandrill_html_sink_attr,
-    mandrill_html_sink_bool_attr, mandrill_html_sink_checkpoint, mandrill_html_sink_close_tag,
-    mandrill_html_sink_create, mandrill_html_sink_finish, mandrill_html_sink_open_tag,
-    mandrill_html_sink_raw_script_json, mandrill_html_sink_release, mandrill_html_sink_rollback,
-    mandrill_html_sink_text, mandrill_html_sink_trusted, mandrill_html_sink_url_attr,
-    mandrill_html_suspense_begin, mandrill_html_suspense_finish,
-    mandrill_html_suspense_submit_slot, mandrill_http_request_body, mandrill_http_request_head,
-    mandrill_http_request_header, mandrill_http_request_route_param,
-    mandrill_http_request_snapshot, mandrill_http_respond_bytes, mandrill_http_stream_begin,
-    mandrill_http_stream_finish, mandrill_http_stream_push_chunk,
-    mandrill_server_accept_matches, mandrill_server_check_same_origin, mandrill_server_cookie_get,
-    mandrill_server_encode_url_part, mandrill_server_form_param, mandrill_server_format_url,
-    mandrill_server_inject_synthetic_request, mandrill_server_join_encoded_path,
-    mandrill_server_negotiate_accept, mandrill_server_parse_set_cookie_pair,
-    mandrill_server_parse_traversal_segments, mandrill_server_query_param,
-    mandrill_server_read_synthetic_response, mandrill_server_read_synthetic_response_packed,
-    mandrill_server_register_pipeline_stage, mandrill_server_register_route,
-    mandrill_server_resolve_authority, mandrill_server_reverse_route,
-    mandrill_server_reverse_route_full, mandrill_server_start_listener,
-    mandrill_web_canonicalize_locale, mandrill_web_check_cors_origin, mandrill_web_compute_etag,
-    mandrill_web_configure, mandrill_web_culture_primary_subtag, mandrill_web_generate_csp_header,
-    mandrill_web_i18n_load_dir, mandrill_web_i18n_pin_request, mandrill_web_i18n_publish,
-    mandrill_web_i18n_register, mandrill_web_i18n_stage, mandrill_web_i18n_translate,
-    mandrill_web_i18n_translate_args, mandrill_web_i18n_write_html_sink,
-    mandrill_web_i18n_write_html_sink_args, mandrill_web_if_none_match,
-    mandrill_web_load_vite_manifest, mandrill_web_negotiate_locale,
-    mandrill_web_prometheus_inc_counter, mandrill_web_prometheus_scrape,
-    mandrill_web_read_static_file, mandrill_web_read_static_file_full,
-    mandrill_web_read_static_file_meta, mandrill_web_resolve_vite_asset, mandrill_ws_close,
-    mandrill_ws_send_text,
-};
 
-use core::time::Duration;
+use effect_server_web::diagnostics::{Measurement, OperationTracker, snapshot_process};
+use ffi::{run_ffi, run_ffi_rt, write_out_scalar, write_out_str};
+use memory::compute_foundation_demand;
 use native_interop::catch_ffi;
 use runtime::MandrillRuntimeInner;
 
-/// Populate `*out_info` with exact ABI version and `size_of`/`align_of` of every C-ABI struct.
+/// Populate `*out_info` with exact ABI version and `size_of`/`align_of` of every core struct.
 ///
 /// # Safety
 /// `out_info` must be non-null and writable for one [`MandrillAbiInfo`].
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mandrill_runtime_abi_info(out_info: *mut MandrillAbiInfo) -> i32 {
-    catch_ffi(|| {
-        if out_info.is_null() {
-            return Ok(MandrillStatus::InvalidArg.as_i32());
-        }
-        // SAFETY: caller guarantees `out_info` is non-null and properly aligned for write.
-        unsafe {
-            out_info.write(MandrillAbiInfo::current());
-        }
-        Ok(MandrillStatus::Ok.as_i32())
+    run_ffi(|| {
+        // SAFETY: forwarded from caller.
+        unsafe { write_out_scalar(out_info, MandrillAbiInfo::current()) }
     })
-    .unwrap_or_else(|| MandrillStatus::InternalDefect.as_i32())
 }
 
-/// Compute exact mathematical minimum byte budgets for `config` without allocating any runtime.
+/// Compute exact minimum foundation byte budgets using `effect_server::partition_demand`.
 ///
 /// # Safety
-/// `config` must be readable for one [`MandrillBudgetConfig`]; `out_demand` must be writable
-/// for one [`MandrillDemandReport`].
+/// `config` must be readable and `out_demand` writable.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mandrill_runtime_compute_demand(
     config: *const MandrillBudgetConfig,
     out_demand: *mut MandrillDemandReport,
 ) -> i32 {
-    catch_ffi(|| {
+    run_ffi(|| {
         if config.is_null() || out_demand.is_null() {
-            return Ok(MandrillStatus::InvalidArg.as_i32());
+            return Err(MandrillStatus::InvalidArg);
         }
-        // SAFETY: null pointers checked above; caller guarantees valid aligned structs.
+        // SAFETY: non-null readable pointer guaranteed by caller.
         let cfg = unsafe { &*config };
-        match memory::compute_foundation_demand(cfg) {
-            Ok(report) => {
-                // SAFETY: `out_demand` checked non-null above.
-                unsafe {
-                    out_demand.write(report);
-                }
-                Ok(MandrillStatus::Ok.as_i32())
-            }
-            Err((status, _)) => Ok(status.as_i32()),
-        }
+        let demand = compute_foundation_demand(cfg).map_err(|(st, _)| st)?;
+        // SAFETY: `out_demand` checked non-null and writable.
+        unsafe { write_out_scalar(out_demand, demand) }
     })
-    .unwrap_or_else(|| MandrillStatus::InternalDefect.as_i32())
 }
 
-/// Validate caller-supplied budgets, prepare ONE pure-Rust `PreparedMemory`, and start the runtime.
+/// Create a budgeted `MandrillRuntime` over `PreparedMemory`, `TokioTasks`, `RayonCpu`, and `EventRing`.
 ///
 /// # Safety
-/// `config` must be readable for one [`MandrillBudgetConfig`]; `out_runtime` must be writable
-/// for one `*mut MandrillRuntime` pointer.
+/// `config` must be readable and `out_runtime` writable.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mandrill_runtime_create(
     config: *const MandrillBudgetConfig,
     out_runtime: *mut *mut MandrillRuntime,
 ) -> i32 {
-    catch_ffi(|| {
+    run_ffi(|| {
         if config.is_null() || out_runtime.is_null() {
-            return Ok(MandrillStatus::InvalidArg.as_i32());
+            return Err(MandrillStatus::InvalidArg);
         }
-        // SAFETY: `config` validated non-null above.
+        // SAFETY: `out_runtime` initialized to null before fallible setup.
+        unsafe { out_runtime.write(core::ptr::null_mut()) };
+        // SAFETY: `config` checked non-null and readable.
         let cfg = unsafe { &*config };
-        match MandrillRuntimeInner::create(cfg) {
-            Ok(inner) => {
-                let raw = Box::into_raw(inner).cast::<MandrillRuntime>();
-                // SAFETY: `out_runtime` validated non-null above.
-                unsafe {
-                    out_runtime.write(raw);
-                }
-                Ok(MandrillStatus::Ok.as_i32())
-            }
-            Err((status, _)) => {
-                // SAFETY: `out_runtime` validated non-null above.
-                unsafe {
-                    out_runtime.write(core::ptr::null_mut());
-                }
-                Ok(status.as_i32())
-            }
-        }
+        let raw = Box::into_raw(MandrillRuntimeInner::create(cfg).map_err(|(st, _)| st)?)
+            .cast::<MandrillRuntime>();
+        // SAFETY: `out_runtime` checked non-null and writable.
+        unsafe { out_runtime.write(raw) };
+        Ok(())
     })
-    .unwrap_or_else(|| MandrillStatus::InternalDefect.as_i32())
 }
 
-/// Wait on the calling host worker thread (`sb-thread`) until `1..=max_events` arrive on the
-/// regional `PreparedQueue` event ring, `timeout_ms` expires, or the runtime shuts down.
+/// Pull a batch of completion events from the regional `PreparedQueue` event ring.
 ///
 /// # Safety
-/// - `runtime` must be a live pointer returned by [`mandrill_runtime_create`].
-/// - `out_events` must be writable for `max_events` elements in non-moving C memory.
-/// - `out_count` must be non-null and writable for one `usize`.
+/// `runtime` must be live; `out_events` must hold `max_events` writable slots; `out_count` writable.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mandrill_runtime_wait_batch(
     runtime: *mut MandrillRuntime,
@@ -262,121 +123,91 @@ pub unsafe extern "C" fn mandrill_runtime_wait_batch(
     timeout_ms: u32,
     out_count: *mut usize,
 ) -> i32 {
-    catch_ffi(|| {
-        if runtime.is_null() || out_events.is_null() || out_count.is_null() || max_events == 0 {
-            return Ok(MandrillStatus::InvalidArg.as_i32());
-        }
-        // SAFETY: caller guarantees `out_events` is writable for `max_events` elements.
-        let slice = unsafe { core::slice::from_raw_parts_mut(out_events, max_events) };
-        // SAFETY: caller guarantees `runtime` is a live `MandrillRuntimeInner` pointer.
-        let (status, count) = unsafe { &*runtime.cast::<MandrillRuntimeInner>() }
-            .wait_batch(slice, Duration::from_millis(u64::from(timeout_ms)));
-        // SAFETY: `out_count` validated non-null above.
-        unsafe {
+    // SAFETY: `runtime` validity guaranteed by caller.
+    unsafe {
+        run_ffi_rt(runtime, MandrillSubsystem::Runtime, |rt| {
+            if out_count.is_null() || (max_events > 0 && out_events.is_null()) {
+                return Err((MandrillStatus::InvalidArg, "null output buffer in wait_batch"));
+            }
+            // SAFETY: `out_count` checked non-null.
+            out_count.write(0);
+            if max_events == 0 {
+                return Ok(());
+            }
+            // SAFETY: caller guarantees `out_events` is writable for `max_events` elements.
+            let slice = core::slice::from_raw_parts_mut(out_events, max_events);
+            let count = rt.wait_batch(slice, timeout_ms)?;
+            // SAFETY: `out_count` checked non-null.
             out_count.write(count);
-        }
-        Ok(status.as_i32())
-    })
-    .unwrap_or_else(|| MandrillStatus::InternalDefect.as_i32())
+            Ok(())
+        })
+    }
 }
 
-/// Submit an async ping executed on Tokio via `Effect<A, E, R>`, delivering
-/// `MandrillEventKind::PingComplete` onto the regional event ring.
+/// Submit an asynchronous `PingComplete` Effect through `MandrillRuntimeEnv` and `EventRing`.
 ///
 /// # Safety
-/// `runtime` must be a live pointer returned by [`mandrill_runtime_create`].
+/// `runtime` must be live.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mandrill_runtime_submit_ping(
     runtime: *mut MandrillRuntime,
     op_id: u64,
     aux_id: u64,
 ) -> i32 {
-    catch_ffi(|| {
-        if runtime.is_null() {
-            return Ok(MandrillStatus::InvalidArg.as_i32());
-        }
-        // SAFETY: caller guarantees `runtime` is live.
-        let inner = unsafe { &*runtime.cast::<MandrillRuntimeInner>() };
-        Ok(inner.submit_ping(op_id, aux_id).as_i32())
-    })
-    .unwrap_or_else(|| MandrillStatus::InternalDefect.as_i32())
+    // SAFETY: `runtime` validity guaranteed by caller.
+    unsafe { run_ffi_rt(runtime, MandrillSubsystem::Runtime, |rt| rt.submit_ping(op_id, aux_id)) }
 }
 
-/// Request graceful shutdown: cancels root `Cancellation` and emits `LifespanShutdown`.
+/// Request cooperative cancellation and emit `LifespanShutdown` on the event ring.
 ///
 /// # Safety
-/// `runtime` must be a live pointer returned by [`mandrill_runtime_create`].
+/// `runtime` must be live.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mandrill_runtime_request_shutdown(runtime: *mut MandrillRuntime) -> i32 {
-    catch_ffi(|| {
-        if runtime.is_null() {
-            return Ok(MandrillStatus::InvalidArg.as_i32());
-        }
-        // SAFETY: caller guarantees `runtime` is live.
-        let inner = unsafe { &*runtime.cast::<MandrillRuntimeInner>() };
-        Ok(inner.request_shutdown().as_i32())
-    })
-    .unwrap_or_else(|| MandrillStatus::InternalDefect.as_i32())
+    // SAFETY: `runtime` validity guaranteed by caller.
+    unsafe { run_ffi_rt(runtime, MandrillSubsystem::Runtime, MandrillRuntimeInner::request_shutdown) }
 }
 
-/// Copy live regional and process memory counters into `*out_stats`.
+/// Snapshot regional memory, `ProgramAllocator`, and AWS-LC allocation statistics.
 ///
 /// # Safety
-/// `runtime` must be live; `out_stats` must be writable for one [`MandrillMemoryStats`].
+/// `runtime` must be live and `out_stats` writable.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mandrill_runtime_memory_report(
     runtime: *mut MandrillRuntime,
     out_stats: *mut MandrillMemoryStats,
 ) -> i32 {
-    catch_ffi(|| {
-        if runtime.is_null() || out_stats.is_null() {
-            return Ok(MandrillStatus::InvalidArg.as_i32());
-        }
-        // SAFETY: caller guarantees `runtime` is live and `out_stats` is writable.
-        let stats = unsafe { &*runtime.cast::<MandrillRuntimeInner>() }.memory_stats();
-        unsafe {
-            out_stats.write(stats);
-        }
-        Ok(MandrillStatus::Ok.as_i32())
-    })
-    .unwrap_or_else(|| MandrillStatus::InternalDefect.as_i32())
+    // SAFETY: `runtime` and `out_stats` validity guaranteed by caller.
+    unsafe {
+        run_ffi_rt(runtime, MandrillSubsystem::Memory, |rt| {
+            write_out_scalar(out_stats, rt.memory_stats())
+                .map_err(|st| (st, "null out_stats pointer"))
+        })
+    }
 }
 
-/// Read the latest structured error detail from the runtime's regional error buffer.
+/// Read the latest recorded diagnostic error detail from `REGION_EVENT_RING`.
 ///
 /// # Safety
-/// `runtime` must be live; `out_detail` must be writable for one [`MandrillErrorDetail`].
+/// `runtime` must be live and `out_detail` writable.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mandrill_runtime_last_error(
     runtime: *mut MandrillRuntime,
     out_detail: *mut MandrillErrorDetail,
 ) -> i32 {
-    catch_ffi(|| {
-        if runtime.is_null() || out_detail.is_null() {
-            return Ok(MandrillStatus::InvalidArg.as_i32());
-        }
-        // SAFETY: caller guarantees `runtime` is live and `out_detail` is writable.
-        let inner = unsafe { &*runtime.cast::<MandrillRuntimeInner>() };
-        inner.last_error_detail().map_or_else(
-            || Ok(MandrillStatus::Closed.as_i32()),
-            |detail| {
-                unsafe {
-                    out_detail.write(detail);
-                }
-                Ok(MandrillStatus::Ok.as_i32())
-            },
-        )
-    })
-    .unwrap_or_else(|| MandrillStatus::InternalDefect.as_i32())
+    // SAFETY: `runtime` and `out_detail` validity guaranteed by caller.
+    unsafe {
+        run_ffi_rt(runtime, MandrillSubsystem::Runtime, |rt| {
+            write_out_scalar(out_detail, rt.last_error_detail())
+                .map_err(|st| (st, "null out_detail pointer"))
+        })
+    }
 }
 
-/// Deterministically drain all providers, release all regional storage, audit 0-leak /
-/// 0-unsettled-handle invariants, and destroy `runtime`.
+/// Drain providers, destroy `runtime`, and populate `*out_report` with leak-audit counters.
 ///
 /// # Safety
-/// - `runtime` must be a live, uniquely owned pointer returned by [`mandrill_runtime_create`].
-/// - `out_report` may be null or writable for one [`MandrillShutdownReport`].
-/// - Calling this consumes `runtime`; it must never be dereferenced again.
+/// `runtime` transfers unique ownership from `mandrill_runtime_create`; `out_report` may be null or writable.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mandrill_runtime_destroy(
     runtime: *mut MandrillRuntime,
@@ -386,15 +217,86 @@ pub unsafe extern "C" fn mandrill_runtime_destroy(
         if runtime.is_null() {
             return Ok(MandrillStatus::InvalidArg.as_i32());
         }
-        // SAFETY: caller transfers unique ownership of the `Box<MandrillRuntimeInner>`.
+        // SAFETY: unique ownership transferred back to Rust by caller.
         let report = unsafe { Box::from_raw(runtime.cast::<MandrillRuntimeInner>()) }.destroy();
         if !out_report.is_null() {
-            // SAFETY: `out_report` checked non-null above.
-            unsafe {
-                out_report.write(report);
-            }
+            // SAFETY: non-null writable pointer guaranteed by caller.
+            unsafe { out_report.write(report) };
         }
         Ok(report.status)
     })
     .unwrap_or_else(|| MandrillStatus::InternalDefect.as_i32())
+}
+
+/// Release a pinned event payload buffer owned by `REGION_EVENT_RING`.
+///
+/// # Safety
+/// `runtime` must be live.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mandrill_event_release_payload(
+    runtime: *mut MandrillRuntime,
+    resource_id: u64,
+) -> i32 {
+    // SAFETY: `runtime` validity guaranteed by caller.
+    unsafe {
+        run_ffi_rt(runtime, MandrillSubsystem::Memory, |rt| {
+            rt.env
+                .payloads
+                .release(resource_id)
+                .map_err(|st| (st, "event payload handle not found"))
+        })
+    }
+}
+
+/// Observe real OS process telemetry (PID, peak RSS bytes, cumulative CPU microseconds)
+/// strictly via `effect_server_web::diagnostics::snapshot_process`.
+///
+/// # Safety
+/// `out_pid`, `out_rss_bytes`, and `out_cpu_us` must be non-null writable pointers.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mandrill_runtime_process_stats(
+    out_pid: *mut u32,
+    out_rss_bytes: *mut u64,
+    out_cpu_us: *mut u64,
+) -> i32 {
+    run_ffi(|| {
+        let tracker = OperationTracker::new();
+        let snap = snapshot_process(&tracker).map_err(|_| MandrillStatus::IoError)?;
+        let rss = match snap.peak_resident_bytes {
+            Measurement::Available(v) => v,
+            Measurement::Unavailable(_) => 0,
+        };
+        let cpu_us = match snap.cpu {
+            Measurement::Available(d) => u64::try_from(d.as_micros()).unwrap_or(u64::MAX),
+            Measurement::Unavailable(_) => 0,
+        };
+        // SAFETY: pointers validated non-null by `write_out_scalar`.
+        unsafe {
+            write_out_scalar(out_pid, snap.process_id)?;
+            write_out_scalar(out_rss_bytes, rss)?;
+            write_out_scalar(out_cpu_us, cpu_us)?;
+        }
+        Ok(())
+    })
+}
+
+/// Snapshot active in-flight asynchronous operations tracked on `EventRing` as TSV.
+///
+/// # Safety
+/// `runtime` must be live; `out_ptr`/`out_cap`/`out_len` follow the two-phase output contract.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mandrill_runtime_inflight_ops(
+    runtime: *mut MandrillRuntime,
+    out_ptr: *mut u8,
+    out_cap: usize,
+    out_len: *mut usize,
+) -> i32 {
+    // SAFETY: `runtime` and output buffers guaranteed by caller.
+    unsafe {
+        run_ffi_rt(runtime, MandrillSubsystem::Telemetry, |rt| {
+            let tsv = rt.env.event_ring.snapshot_inflight_tsv();
+            write_out_str(&tsv, out_ptr, out_cap, out_len)
+                .map_err(|st| (st, "inflight_ops output buffer underbudget"))
+        })
+    }
 }

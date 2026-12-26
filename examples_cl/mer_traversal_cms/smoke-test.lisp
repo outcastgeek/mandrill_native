@@ -17,12 +17,10 @@
 
 (in-package #:cl-user)
 
-(unless (find-package '#:mer-bootstrap)
-  (load (merge-pathnames #P"../../cl/bootstrap.lisp" (or *load-truename* *compile-file-truename*))))
+(unless (find-package '#:examples-bootstrap)
+  (load (merge-pathnames #P"../bootstrap.lisp" (or *load-truename* *compile-file-truename*))))
 (unless (find-package '#:mer-traversal-cms)
-  (mer-bootstrap:load-app
-   :mer-traversal-cms
-   :app-dir (make-pathname :name nil :type nil :defaults (or *load-truename* *compile-file-truename*))))
+  (examples-bootstrap:load-app :mer-traversal-cms))
 
 ;;; Coalton Seed & DB Verification Helper (`#:mer-traversal-cms-smoke-ct`) ----
 
@@ -376,7 +374,120 @@
         (expect-http (test-get! app '(:wiki-traverse :traverse "does-not-exist"))
                      :status 404
                      :headers '(:x-mer-exception-view "notfound")
-                     :body "404 Page Not Found"))))
+                     :body "404 Page Not Found"))
+
+      ;; 12. Live Mounted `cms:mer-extension` at `/admin/cms` (Sitemap, RBAC, Datastar SSE, 422 Rehydration, Turso CRUD)
+      (def-smoke-check "Live mounted /admin/cms extension (sitemap, RBAC, widgets, Datastar SSE, 422, Turso CRUD)"
+        ;; Public sitemap index
+        (expect-http (test-get! app "/admin/cms/sitemap.xml" :headers '(:host "cms.test"))
+                     :status 200
+                     :body '("<sitemapindex" "cms.test/sitemap-pages.xml"))
+        ;; Unauthenticated access fails closed
+        (assert (member (resp-status (test-get! app "/admin/cms")) '(401 403)))
+        (assert (= (resp-status (test-get! app "/admin/cms/pages")) 401))
+        ;; Viewer without CMS claims gets 403
+        (let* ((v-login  (test-post! app :login
+                                     :headers '(:content-type "application/x-www-form-urlencoded")
+                                     :body (%form-body "username" "viewer" "password" "Viewer-Demo-1!")))
+               (v-cookie (%extract-cookie-header v-login)))
+          (assert (= (resp-status (test-get! app "/admin/cms/pages" :headers (list :cookie v-cookie))) 403)))
+        ;; Editor gets dashboard, list, Datastar SSE search, new form widgets, 422 validation, create, detail, edit, update — but denied delete!
+        (let* ((e-login  (test-post! app :login
+                                     :headers '(:content-type "application/x-www-form-urlencoded")
+                                     :body (%form-body "username" "editor" "password" "Editor-Demo-1!")))
+               (e-cookie (%extract-cookie-header e-login)))
+          (expect-http (test-get! app "/admin/cms" :headers (list :cookie e-cookie))
+                       :status 200
+                       :body '("<!DOCTYPE html>" "cms-workspace" "CMS Dashboard" "Wiki Pages"))
+          (let ((list-resp (test-get! app "/admin/cms/pages" :headers (list :cookie e-cookie))))
+            (expect-http list-resp
+                         :status 200
+                         :body '("<!DOCTYPE html>" "cms-workspace" "Getting Started" "Filter"
+                                 "data-cms-part=\"breadcrumb\""))
+            (assert (not (search "common.filter" (resp-body list-resp)))))
+          (let ((acl-resp (test-get! app "/admin/cms/pages" :query "acl=public" :headers (list :cookie e-cookie))))
+            (expect-http acl-resp
+                         :status 200
+                         :body '("Getting Started" "data-state=\"active\""))
+            (assert (not (search "Administration" (resp-body acl-resp)))))
+          (let* ((srch-resp (test-get! app "/admin/cms/pages" :query "search=Architecture" :headers (list :cookie e-cookie)))
+                 (srch-body (resp-body srch-resp))
+                 (sec-pos   (search "data-cms-part=\"list-section\"" srch-body)))
+            (expect-http srch-resp
+                         :status 200
+                         :body '("Architecture"))
+            (assert sec-pos)
+            (assert (not (search "Getting Started" srch-body :start2 sec-pos))))
+          (expect-http (test-get! app "/admin/cms/pages" :query "patch=replace" :headers (list :cookie e-cookie))
+                       :status 200
+                       :body '("datastar-patch-elements"))
+          (expect-http (test-get! app "/admin/cms/pages/new" :headers (list :cookie e-cookie))
+                       :status 200
+                       :body '("<!DOCTYPE html>" "cms-workspace" "<ui-input" "<ui-select" "<ui-textarea" "<ui-checkbox"))
+          ;; Missing CSRF rejected
+          (assert (= (resp-status
+                      (test-post! app "/admin/cms/pages"
+                                  :headers (list :cookie e-cookie :host "cms.test" :origin "http://cms.test"
+                                                 :content-type "application/x-www-form-urlencoded")
+                                  :body (%form-body "title" "No Csrf" "slug" "no-csrf")))
+                     403))
+          ;; Valid CSRF + missing title -> 422 rehydrated form
+          (let ((csrf-create (test-csrf! app e-cookie :post "/admin/cms/pages")))
+            (expect-http
+             (test-post! app "/admin/cms/pages"
+                         :headers (list :cookie e-cookie :host "cms.test" :origin "http://cms.test"
+                                        :x-csrf-token csrf-create
+                                        :content-type "application/x-www-form-urlencoded")
+                         :body (%form-body "title" "" "slug" "bad-page"))
+             :status 422
+             :body "Title is required")
+            ;; Valid CSRF + valid payload -> 303 & persisted in Turso
+            (expect-http
+             (test-post! app "/admin/cms/pages"
+                         :headers (list :cookie e-cookie :host "cms.test" :origin "http://cms.test"
+                                        :x-csrf-token csrf-create
+                                        :content-type "application/x-www-form-urlencoded")
+                         :body (%form-body "title" "Admin Created Page" "slug" "admin-created-page"
+                                           "kind" "page" "acl_preset" "public"
+                                           "summary" "Created via CMS" "body_md" "# Hello CMS"))
+             :status 303))
+          ;; Detail & Edit form on created page
+          (expect-http (test-get! app "/admin/cms/pages/admin-created-page" :headers (list :cookie e-cookie))
+                       :status 200
+                       :body '("Admin Created Page" "Created via CMS"))
+          (expect-http (test-get! app "/admin/cms/pages/admin-created-page/edit" :headers (list :cookie e-cookie))
+                       :status 200
+                       :body '("Admin Created Page"))
+          ;; Update via POST -> 303
+          (let ((csrf-upd (test-csrf! app e-cookie :post "/admin/cms/pages/admin-created-page")))
+            (expect-http
+             (test-post! app "/admin/cms/pages/admin-created-page"
+                         :headers (list :cookie e-cookie :host "cms.test" :origin "http://cms.test"
+                                        :x-csrf-token csrf-upd
+                                        :content-type "application/x-www-form-urlencoded")
+                         :body (%form-body "title" "Admin Updated Page" "acl_preset" "public"))
+             :status 303))
+          ;; Editor denied delete (lacks cms:pages:delete)
+          (let ((csrf-del (test-csrf! app e-cookie :post "/admin/cms/pages/admin-created-page/delete")))
+            (assert (= (resp-status
+                        (test-post! app "/admin/cms/pages/admin-created-page/delete"
+                                    :headers (list :cookie e-cookie :host "cms.test" :origin "http://cms.test"
+                                                   :x-csrf-token csrf-del)))
+                       403))))
+        ;; Admin deletes the page cleanly -> 303 -> 404
+        (let* ((a-login  (test-post! app :login
+                                     :headers '(:content-type "application/x-www-form-urlencoded")
+                                     :body (%form-body "username" "admin" "password" "Admin-Demo-1!")))
+               (a-cookie (%extract-cookie-header a-login))
+               (csrf-del (test-csrf! app a-cookie :post "/admin/cms/pages/admin-created-page/delete")))
+          (expect-http
+           (test-post! app "/admin/cms/pages/admin-created-page/delete"
+                       :headers (list :cookie a-cookie :host "cms.test" :origin "http://cms.test"
+                                      :x-csrf-token csrf-del))
+           :status 303)
+          (assert (= (resp-status
+                      (test-get! app "/admin/cms/pages/admin-created-page" :headers (list :cookie a-cookie)))
+                     404))))))
   (format t "[PASS] examples_cl/mer_traversal_cms full 1:1 parity smoke suite succeeded (0 leaks)~%")
   (finish-output)
   t)

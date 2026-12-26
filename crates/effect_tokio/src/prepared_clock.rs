@@ -72,6 +72,12 @@ impl PreparedTokioDeadline {
 }
 
 impl PreparedTokioClock {
+    /// Exact compile-time `Layout` of one pinned regional `tokio::time::Sleep` timer frame.
+    #[must_use]
+    pub const fn frame_layout() -> Layout {
+        Layout::new::<Sleep>()
+    }
+
     /// Physical timer frame demand excluding region allocator overhead and the
     /// enclosing graph's independent cancellation listener storage.
     ///

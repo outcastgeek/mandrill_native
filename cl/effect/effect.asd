@@ -9,6 +9,7 @@
   :description "Statically typed Effect :r :e :a, 5-channel Exit, Scope, Fibers, Concurrency, Schema, Schedule, Regional Cache, Services, Outbound HTTP Client, and Compile-Time Budget Verification in SBCL 2.6 + Coalton 0.2"
   :version "0.1.0"
   :depends-on ("coalton"
+               "mandrill-formal-kernels"
                "mandrill-ffi"
                "babel"
                "alexandria"

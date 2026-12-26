@@ -68,19 +68,22 @@
         (when pool-id (effect-sql-internal:sql-pool-close rt pool-id))
         (%assert-clean-shutdown! rt label)))))
 
-(defun %extract-bind-host (bind-addr)
-  (let ((colon (position #\: bind-addr :from-end t)))
-    (if (and colon (plusp colon))
-        (subseq bind-addr 0 colon)
-        "127.0.0.1")))
-
 (defun %derive-app-default-locale (spec explicit)
-  (or explicit
-      (let ((wloc (getf (mer-internal:mer-app-spec-web-config spec) :default-locale)))
-        (when (and (stringp wloc) (plusp (length wloc))) wloc))
-      (let ((sloc (cdr (assoc "default-locale" (mer-internal:mer-app-spec-settings spec) :test #'string-equal))))
-        (when (and (stringp sloc) (plusp (length sloc))) sloc))
-      "en-US"))
+  (mer-internal:derive-app-default-locale spec explicit))
+
+(defun %derive-app-max-connections (spec explicit supplied-p)
+  (cond
+    (supplied-p explicit)
+    ((and spec (integerp (getf (mer-internal:mer-app-spec-db-config spec) :max-connections)))
+     (getf (mer-internal:mer-app-spec-db-config spec) :max-connections))
+    (t 4)))
+
+(defun %parse-env-bool (val)
+  (cond
+    ((or (null val) (zerop (length val))) (values nil nil))
+    ((member val '("1" "true" "yes" "on") :test #'string-equal) (values t t))
+    ((member val '("0" "false" "no" "off") :test #'string-equal) (values nil t))
+    (t (error "Invalid boolean value ~S (expected true/false/1/0)" val))))
 
 (defun %make-live-db-config (spec pool)
   (let ((db-spec (mer-internal:mer-app-spec-db-config spec)))
@@ -96,250 +99,122 @@
             (coalton:coalton coalton:False)))
        "mer-cli:serve: %make-mer-db-config"))))
 
-(defun %resolve-ws-callback (designator)
-  (when designator
-    (mer-internal::%resolve-coalton-view-fn designator)))
-
-(defun %build-ws-by-route-id (ws-specs route-id->name)
-  "Build `route-id -> resolved-ws-spec` lookup table from `mer-app-spec-websockets` and ROUTE-ID->NAME."
-  (let ((by-name (make-hash-table :test 'equal))
-        (by-rid  (make-hash-table :test 'eql)))
-    (dolist (ws ws-specs)
-      (setf (gethash (getf ws :name) by-name)
-            (list :name       (getf ws :name)
-                  :headers    (getf ws :headers)
-                  :on-connect (%resolve-ws-callback (getf ws :on-connect))
-                  :on-message (%resolve-ws-callback (getf ws :on-message))
-                  :on-close   (%resolve-ws-callback (getf ws :on-close)))))
-    (when (and route-id->name (plusp (hash-table-count by-name)))
-      (maphash (lambda (rid rname)
-                 (let ((resolved (gethash rname by-name)))
-                   (when resolved
-                     (setf (gethash rid by-rid) resolved))))
-               route-id->name))
-    by-rid))
-
-(defun %fork-ws-callback (sched env conn-id phase cb &rest extra-args)
-  "Invoke a Coalton (or CL) WebSocket callback and fork any returned `Effect` onto SCHED."
-  (handler-case
-      (let ((eff (if (functionp cb)
-                     (apply cb conn-id extra-args)
-                     (apply #'coalton:call-coalton-function cb conn-id extra-args))))
-        (when eff
-          (let ((fiber (effect-internal:scheduler-fork-effect sched eff env)))
-            (effect-internal:fiber-register-waiter
-             fiber
-             (lambda (ex)
-               (multiple-value-bind (tag payload) (effect-internal:inspect-exit ex)
-                 (unless (eq tag :succeeded)
-                   (format *error-output* "~&[mer-cli:serve] ws ~A conn ~D failed (~A): ~S~%"
-                           phase conn-id tag payload)
-                   (finish-output *error-output*))))))))
-    (error (c)
-      (format *error-output* "~&[mer-cli:serve] ws ~A error for conn ~D: ~A~%" phase conn-id c)
-      (finish-output *error-output*))))
-
-(defun %make-live-http-event-handler (rt-raw sched live-router env route-id->name context-fn &optional ws-specs)
-  "Build the non-blocking unsolicited `EventRing` dispatcher for live HTTP & WebSocket events."
-  (let ((ws-by-route-id (%build-ws-by-route-id ws-specs route-id->name))
-        (ws-conn->spec  (make-hash-table :test 'eql)))
-    (lambda (ev)
-      (let ((kind (effect-internal:runtime-event-kind ev)))
-        (cond
-          ((= kind effect-internal:+mandrill-event-http-request+)
-           (let ((req-id (effect-internal:runtime-event-resource-id ev)))
-             (handler-case
-                 (multiple-value-bind (snap-st snap)
-                     (effect-server-internal:http-request-snapshot rt-raw req-id)
-                   (if (= snap-st effect-internal:+mandrill-status-ok+)
-                       (let* ((ctx (funcall context-fn))
-                              (mer-req (mer-internal:%snapshot->mer-request req-id snap route-id->name ctx))
-                              (eff (coalton:call-coalton-function
-                                    mer::%dispatch-and-commit-live-request live-router req-id mer-req))
-                              (fiber (effect-internal:scheduler-fork-effect sched eff env)))
-                         (effect-internal:fiber-register-waiter
-                          fiber
-                          (lambda (ex)
-                            (multiple-value-bind (tag payload) (effect-internal:inspect-exit ex)
-                              (unless (eq tag :succeeded)
-                                (format *error-output* "~&[mer-cli:serve] request ~D failed (~A): ~S~%"
-                                        req-id tag payload)
-                                (finish-output *error-output*)
-                                (ignore-errors
-                                  (effect-server-internal:http-respond-bytes
-                                   rt-raw req-id 500 (effect-internal:string->octets "Internal Server Error")
-                                   :content-type "text/plain; charset=utf-8")))))))
-                       (ignore-errors
-                         (effect-server-internal:http-respond-bytes
-                          rt-raw req-id 500 (effect-internal:string->octets "Request Snapshot Error")
-                          :content-type "text/plain; charset=utf-8"))))
-               (error (c)
-                 (format *error-output* "~&[mer-cli:serve] dispatch error for request ~D: ~A~%" req-id c)
-                 (finish-output *error-output*)
-                 (ignore-errors
-                   (effect-server-internal:http-respond-bytes
-                    rt-raw req-id 500 (effect-internal:string->octets "Internal Server Error")
-                    :content-type "text/plain; charset=utf-8"))))))
-
-          ((= kind effect-internal:+mandrill-event-ws-connect+)
-           (let* ((conn-id  (effect-internal:runtime-event-resource-id ev))
-                  (route-id (effect-internal:runtime-event-aux-id ev))
-                  (ws-spec  (gethash route-id ws-by-route-id)))
-             (if (null ws-spec)
-                 (ignore-errors
-                   (effect-server-internal:http-respond-bytes
-                    rt-raw conn-id 404 (effect-internal:string->octets "WebSocket Route Not Found")
-                    :content-type "text/plain; charset=utf-8"))
-                 (progn
-                   (setf (gethash conn-id ws-conn->spec) ws-spec)
-                   (let ((st (effect-server-internal:http-respond-bytes
-                              rt-raw conn-id 101 (effect-internal:make-empty-octets)
-                              :headers (getf ws-spec :headers))))
-                     (if (= st effect-internal:+mandrill-status-ok+)
-                         (let ((on-conn (getf ws-spec :on-connect)))
-                           (when on-conn
-                             (%fork-ws-callback sched env conn-id "on-connect" on-conn)))
-                         (remhash conn-id ws-conn->spec)))))))
-
-          ((= kind effect-internal:+mandrill-event-ws-message-text+)
-           (let* ((conn-id     (effect-internal:runtime-event-resource-id ev))
-                  (payload-id  (effect-internal:runtime-event-aux-id ev))
-                  (payload-ptr (effect-internal:runtime-event-payload-ptr ev))
-                  (payload-len (effect-internal:runtime-event-payload-len ev))
-                  (text
-                    (unwind-protect
-                         (if (and payload-ptr (plusp payload-len))
-                             (effect-internal:read-foreign-utf8-string payload-ptr payload-len)
-                             "")
-                      (when (plusp payload-id)
-                        (ignore-errors
-                          (effect-internal:event-release-payload rt-raw payload-id))))))
-             (let* ((ws-spec (gethash conn-id ws-conn->spec))
-                    (on-msg  (and ws-spec (getf ws-spec :on-message))))
-               (when on-msg
-                 (%fork-ws-callback sched env conn-id "on-message" on-msg text)))))
-
-          ((= kind effect-internal:+mandrill-event-ws-message-bytes+)
-           (let ((payload-id (effect-internal:runtime-event-aux-id ev)))
-             (when (plusp payload-id)
-               (ignore-errors (effect-internal:event-release-payload rt-raw payload-id)))))
-
-          ((= kind effect-internal:+mandrill-event-ws-disconnect+)
-           (let* ((conn-id (effect-internal:runtime-event-resource-id ev))
-                  (ws-spec (gethash conn-id ws-conn->spec))
-                  (on-cls  (and ws-spec (getf ws-spec :on-close))))
-             (remhash conn-id ws-conn->spec)
-             (when on-cls
-               (%fork-ws-callback sched env conn-id "on-close" on-cls)))))))))
-
-(defun serve (app-or-name &key (bind-addr "127.0.0.1:8080") (budget-override nil)
-                               (db-url nil) (max-connections 4) (enable-mvcc t)
-                               (identity-signing-key nil) (locale-default nil)
+(defun serve-app (app-or-name &key (bind-addr "127.0.0.1:8080") (budget-override nil)
+                                   (db-url nil) (max-connections 4 max-connections-supplied)
+                                   (enable-mvcc t)
+                               (identity-signing-key nil)
+                               (cookie-secure nil cookie-secure-supplied)
+                               (locale-default nil)
                                (context nil context-supplied) (context-fn nil)
                                (workers 2) (batch-size 16) (poll-timeout-ms 25)
                                (reopen-runtime nil) (on-ready nil)
                                (request-handler nil) (shutdown-after-ready nil))
-  "Start the live MER HTTP/1.1 server for APP-OR-NAME with cooperative `FiberScheduler`
-   dispatch, optional Turso MVCC `SqlPool` + `identity_rs` initialization, and 0-leak
-   teardown (never runs implicit migrations or seeds)."
-  (when reopen-runtime (effect-internal:reopen-runtime-library))
+  "Start the live MER HTTP/1.1 + Streaming + SSE + WebSocket server for APP-OR-NAME,
+   delegating the unified `EventRing` + `FiberScheduler` transport directly to
+   `effect-ring:serve` with optional Turso MVCC `SqlPool` + `identity_rs` initialization
+   and deterministic 0-leak teardown (never runs implicit migrations or seeds)."
   (let* ((spec (if (mer-internal:mer-app-spec-p app-or-name) app-or-name (mer:lookup-app app-or-name)))
          (budget (or budget-override (and spec (mer-internal:mer-app-spec-budget-plist spec)))))
     (unless spec   (error "mer-cli:serve: unknown MER app ~S" app-or-name))
     (unless budget (error "mer-cli:serve: app ~S has no verified budget plist" (mer-internal:mer-app-spec-name spec)))
-    (let* ((rt-handle (mer-internal::%unwrap-coalton-result
-                       (coalton:call-coalton-function effect:runtime-create budget)
-                       (format nil "mer-cli:serve (~S): runtime-create" (mer-internal:mer-app-spec-name spec))))
-           (rt-raw (coalton:call-coalton-function effect:runtime-handle-raw rt-handle))
-           (cancel-tok
-             (multiple-value-bind (tag tok)
-                 (effect-internal:inspect-exit
-                  (coalton:call-coalton-function
-                   effect:run-effect-sync
-                   (coalton:call-coalton-function effect:cancellation-new)
-                   effect-internal:*coalton-unit*))
-               (if (eq tag :succeeded) tok (error "mer-cli:serve: failed to allocate cancellation token"))))
-           (route-id->name (make-hash-table :test 'eql))
-           (sched (effect-internal:make-scheduler rt-raw workers batch-size poll-timeout-ms))
-           (eff-locale (%derive-app-default-locale spec locale-default))
+    (let* ((eff-locale    (%derive-app-default-locale spec locale-default))
+           (eff-max-conns (%derive-app-max-connections spec max-connections max-connections-supplied))
            (sql-enabled-p (and (listp budget) (plusp (or (getf budget :sql-bytes) 0))))
            (id-enabled-p  (and (listp budget) (plusp (or (getf budget :identity-bytes) 0))))
-           (pool nil)
-           (pool-id nil)
-           (bound-port nil)
-           (started nil))
-      (unwind-protect
-           (progn
-             (mer-internal:%register-app-routes-and-pipeline! rt-raw spec route-id->name)
-             (mer-internal:bootstrap-app-web-runtime! rt-raw spec)
-             (mer-internal:bootstrap-app-cms-runtime! rt-handle cancel-tok spec)
-             (effect-internal:scheduler-start sched)
-             (setf started t)
-             ;; Open Turso MVCC pool when app budgets `:sql` and `--db-url` was supplied
-             (when (and sql-enabled-p (stringp db-url) (plusp (length db-url)))
-               (let* ((boot-env (coalton:call-coalton-function
-                                 mer::%make-mer-env rt-handle (coalton:coalton coalton-prelude:None) cancel-tok eff-locale))
-                      (ct-mvcc (if enable-mvcc (coalton:coalton coalton:True) (coalton:coalton coalton:False)))
-                      (open-eff (coalton:call-coalton-function mer-db::%cli-pool-open db-url max-connections ct-mvcc))
-                      (open-exit (effect-internal:scheduler-run-effect sched open-eff boot-env)))
-                 (multiple-value-bind (otag opened) (effect-internal:inspect-exit open-exit)
-                   (unless (eq otag :succeeded)
-                     (error "mer-cli:serve: sql-pool-open ~S failed (~A): ~S" db-url otag opened))
-                   (setf pool opened
-                         pool-id (coalton:call-coalton-function effect-sql:sql-pool-id opened))))
-               (when id-enabled-p
-                 (unless (and (stringp identity-signing-key) (plusp (length identity-signing-key)))
-                   (unless shutdown-after-ready
-                     (error "mer-cli:serve requires --identity-signing-key <key> (or MER_IDENTITY_SIGNING_KEY) when :identity budget is enabled")))
-                 (when (and (stringp identity-signing-key) (plusp (length identity-signing-key)))
-                   (let ((ist (effect-server-identity-internal:identity-init
-                               rt-raw pool-id (effect-internal:string->octets identity-signing-key))))
-                     (unless (= ist effect-internal:+mandrill-status-ok+)
-                       (error "mer-cli:serve: identity-init failed (status=~D)" ist))))))
-             (let* ((pool-opt (if pool
-                                  (coalton:call-coalton-function coalton-prelude:Some pool)
-                                  (coalton:coalton coalton-prelude:None)))
-                    (env (coalton:call-coalton-function
-                          mer::%make-mer-env rt-handle pool-opt cancel-tok eff-locale))
-                    (db-cfg (when pool (%make-live-db-config spec pool)))
-                    (live-router (mer:compile-app-router spec :db-config db-cfg))
-                    (ctx-fn (cond
-                              (context-fn context-fn)
-                              (context-supplied (lambda () context))
-                              (t (lambda () (mer-internal:%resolve-app-default-context spec)))))
-                    (handler (or request-handler
-                                 (%make-live-http-event-handler
-                                  rt-raw sched live-router env route-id->name ctx-fn
-                                  (mer-internal:mer-app-spec-websockets spec)))))
-               (effect-internal:scheduler-register-unsolicited-handler sched handler))
-             (multiple-value-bind (lst port)
-                 (effect-server-internal:server-start-listener rt-raw bind-addr)
-               (unless (= lst effect-internal:+mandrill-status-ok+)
-                 (error "mer-cli:serve: server-start-listener failed for ~S (status=~D)" bind-addr lst))
-               (setf bound-port port))
-             (when on-ready (funcall on-ready bound-port rt-raw sched))
-             (unless shutdown-after-ready
-               (format t "~&[~A] Listening on http://~A:~D~%"
-                       (string-downcase (string-trim '(#\*) (symbol-name (mer-internal:mer-app-spec-name spec))))
-                       (%extract-bind-host bind-addr)
-                       bound-port)
-               (finish-output)
-               (handler-case
-                   (loop while (effect-internal:scheduler-running-p sched) do (sleep 0.05))
-                 (sb-sys:interactive-interrupt () nil)))
-             bound-port)
-        (when started (effect-internal:scheduler-stop sched t))
-        (when pool-id (ignore-errors (effect-sql-internal:sql-pool-close rt-raw pool-id)))
-        (let ((destroy-res (coalton:call-coalton-function effect:runtime-destroy rt-handle)))
-          (multiple-value-bind (dtag report)
-              (effect-internal:inspect-exit
+           (banner-name   (string-downcase (string-trim '(#\*) (symbol-name (mer-internal:mer-app-spec-name spec)))))
+           (ctx-fn        (cond
+                            (context-fn context-fn)
+                            (context-supplied (lambda () context))
+                            (t (lambda () (mer-internal:%resolve-app-default-context spec)))))
+           (rt-raw-ref    nil)
+           (pool          nil)
+           (pool-id       nil)
+           (live-router   nil)
+           (bootstrap-fn
+             (lambda (rt-handle rt-raw cancel-tok route-id->name)
+               (setf rt-raw-ref rt-raw)
+               (mer-internal:%register-app-routes-and-pipeline! rt-raw spec route-id->name)
+               (mer-internal:bootstrap-app-web-runtime! rt-raw spec)
+               (mer-internal:bootstrap-app-cms-runtime! rt-handle cancel-tok spec)))
+           (env-fn
+             (lambda (rt-handle rt-raw sched cancel-tok)
+               (when (and sql-enabled-p (stringp db-url) (plusp (length db-url)))
+                 (let* ((boot-env (coalton:call-coalton-function
+                                   mer::%make-mer-env rt-handle (coalton:coalton coalton-prelude:None) cancel-tok eff-locale))
+                        (ct-mvcc (if enable-mvcc (coalton:coalton coalton:True) (coalton:coalton coalton:False)))
+                        (open-eff (coalton:call-coalton-function mer-db::%cli-pool-open db-url eff-max-conns ct-mvcc))
+                        (open-exit (effect-internal:scheduler-run-effect sched open-eff boot-env)))
+                   (multiple-value-bind (otag opened) (effect-internal:inspect-exit open-exit)
+                     (unless (eq otag :succeeded)
+                       (error "mer-cli:serve: sql-pool-open ~S failed (~A): ~S" db-url otag opened))
+                     (setf pool opened
+                           pool-id (coalton:call-coalton-function effect-sql:sql-pool-id opened))))
+                 (when id-enabled-p
+                   (unless (and (stringp identity-signing-key) (plusp (length identity-signing-key)))
+                     (unless shutdown-after-ready
+                       (error "mer-cli:serve requires --identity-signing-key <key> (or MER_IDENTITY_SIGNING_KEY) when :identity budget is enabled")))
+                   (when (and (stringp identity-signing-key) (plusp (length identity-signing-key)))
+                     (let ((ist (if cookie-secure-supplied
+                                    (mer-internal:init-app-identity-runtime!
+                                     rt-raw pool-id (effect-internal:string->octets identity-signing-key) spec
+                                     :cookie-secure-override cookie-secure)
+                                    (mer-internal:init-app-identity-runtime!
+                                     rt-raw pool-id (effect-internal:string->octets identity-signing-key) spec))))
+                       (unless (= ist effect-internal:+mandrill-status-ok+)
+                         (error "mer-cli:serve: identity-init failed (status=~D)" ist))))))
+               (let* ((pool-opt (if pool
+                                    (coalton:call-coalton-function coalton-prelude:Some pool)
+                                    (coalton:coalton coalton-prelude:None)))
+                      (db-cfg (when pool (%make-live-db-config spec pool))))
+                 (setf live-router (mer:compile-app-router spec :db-config db-cfg))
+                 (coalton:call-coalton-function
+                  mer::%make-mer-env rt-handle pool-opt cancel-tok eff-locale))))
+           (req-transform-fn
+             (lambda (ring-req)
+               (coalton:call-coalton-function mer:request-from-ring ring-req (funcall ctx-fn))))
+           (dispatch-commit-fn
+             (lambda (req-id mer-req)
                (coalton:call-coalton-function
-                effect:run-effect-sync
-                (coalton:call-coalton-function effect:eff-from-result destroy-res)
-                effect-internal:*coalton-unit*))
-            (unless (and (eq dtag :succeeded)
-                         (coalton:call-coalton-function effect:shutdown-report-clean? report))
-              (error "mer-cli:serve: teardown leak detected (~A): ~S" dtag report))))))))
+                mer::%dispatch-and-commit-live-request live-router req-id mer-req)))
+           (on-stop-fn
+             (lambda ()
+               (when (and rt-raw-ref pool-id)
+                 (ignore-errors (effect-sql-internal:sql-pool-close rt-raw-ref pool-id))))))
+      (if shutdown-after-ready
+          (effect-ring:with-server (srv nil
+                                        :budget               budget
+                                        :bind-addr            bind-addr
+                                        :locale-default       eff-locale
+                                        :workers              workers
+                                        :batch-size           batch-size
+                                        :poll-timeout-ms      poll-timeout-ms
+                                        :reopen-runtime       reopen-runtime
+                                        :bootstrap-fn         bootstrap-fn
+                                        :env-fn               env-fn
+                                        :request-transform-fn req-transform-fn
+                                        :dispatch-commit-fn   dispatch-commit-fn
+                                        :unsolicited-handler  request-handler
+                                        :on-ready             on-ready
+                                        :on-stop              on-stop-fn
+                                        :banner-name          banner-name)
+            (effect-ring:server-port srv))
+          (effect-ring:serve nil
+                             :budget               budget
+                             :bind-addr            bind-addr
+                             :locale-default       eff-locale
+                             :workers              workers
+                             :batch-size           batch-size
+                             :poll-timeout-ms      poll-timeout-ms
+                             :block                t
+                             :reopen-runtime       reopen-runtime
+                             :bootstrap-fn         bootstrap-fn
+                             :env-fn               env-fn
+                             :request-transform-fn req-transform-fn
+                             :dispatch-commit-fn   dispatch-commit-fn
+                             :unsolicited-handler  request-handler
+                             :on-ready             on-ready
+                             :on-stop              on-stop-fn
+                             :banner-name          banner-name)))))
 
 (defun migrate (budget-plist db-url migrations &key (max-connections 4) (enable-mvcc t))
   "Explicit CLI-only forward Turso migration runner (`sql-migrate-up`)."
@@ -400,6 +275,7 @@
                                    (workers 2) (batch-size 16) (poll-timeout-ms 25)
                                    (locale-default "en-US")
                                    (identity-signing-key nil)
+                                   (app-spec nil)
                                    (init-identity nil))
   "Open a cooperative `FiberScheduler` + Turso MVCC `SqlPool`, run `(fn sched env pool)`,
    close the pool cooperatively, and enforce a 0-leak `MandrillShutdownReport`."
@@ -446,8 +322,8 @@
                         (unless (and (stringp identity-signing-key) (plusp (length identity-signing-key)))
                           (error "mer-cli:~A requires --identity-signing-key <key> (or MER_IDENTITY_SIGNING_KEY) when :identity budget is enabled" label))
                         (let* ((pid (coalton:call-coalton-function effect-sql:sql-pool-id pool))
-                               (ist (effect-server-identity-internal:identity-init
-                                     rt-raw pid (effect-internal:string->octets identity-signing-key))))
+                               (ist (mer-internal:init-app-identity-runtime!
+                                     rt-raw pid (effect-internal:string->octets identity-signing-key) app-spec)))
                           (unless (= ist effect-internal:+mandrill-status-ok+)
                             (error "mer-cli:~A: identity-init failed (status=~D)" label ist))))
                       (funcall fn sched env pool))
@@ -494,7 +370,8 @@
 (defun seed-effect (budget-plist db-url seed-effect-fn
                     &key (max-connections 4) (enable-mvcc t)
                          (workers 2) (batch-size 16) (poll-timeout-ms 25)
-                         (locale-default "en-US")
+                         (locale-default nil)
+                         (app-spec nil)
                          (identity-signing-key nil))
   "Explicit CLI-only typed Coalton seed runner: opens a Turso MVCC `SqlPool`, initializes
    `identity_rs` when `:identity` is budgeted, executes `(seed-effect-fn pool)` on the
@@ -515,8 +392,9 @@
          sval)))
    :max-connections max-connections :enable-mvcc enable-mvcc
    :workers workers :batch-size batch-size :poll-timeout-ms poll-timeout-ms
-   :locale-default locale-default
+   :locale-default (%derive-app-default-locale app-spec locale-default)
    :identity-signing-key identity-signing-key
+   :app-spec app-spec
    :init-identity t))
 
 (defun %find-flag-value (args flag)
@@ -535,14 +413,25 @@
               (serve-db (or explicit-db
                             (when (not shutdown-after-ready) db-url)))
               (id-key (or (%find-flag-value rest-args "--identity-signing-key")
-                          (sb-ext:posix-getenv "MER_IDENTITY_SIGNING_KEY"))))
-         (serve app
-                :bind-addr (or (%find-flag-value rest-args "--bind") "127.0.0.1:8080")
-                :budget-override budget
-                :db-url serve-db
-                :identity-signing-key id-key
-                :reopen-runtime (not (null (member "--reopen-runtime" rest-args :test #'string=)))
-                :shutdown-after-ready shutdown-after-ready)))
+                          (sb-ext:posix-getenv "MER_IDENTITY_SIGNING_KEY")))
+              (max-conns-raw (%find-flag-value rest-args "--max-connections"))
+              (has-sec-flag (not (null (member "--cookie-secure" rest-args :test #'string=))))
+              (has-nosec-flag (not (null (member "--no-cookie-secure" rest-args :test #'string=)))))
+         (multiple-value-bind (env-csec env-csec-set)
+             (%parse-env-bool (sb-ext:posix-getenv "MER_COOKIE_SECURE"))
+           (apply #'serve-app app
+                  :bind-addr (or (%find-flag-value rest-args "--bind") "127.0.0.1:8080")
+                  :budget-override budget
+                  :db-url serve-db
+                  :identity-signing-key id-key
+                  :reopen-runtime (not (null (member "--reopen-runtime" rest-args :test #'string=)))
+                  :shutdown-after-ready shutdown-after-ready
+                  (append
+                   (when max-conns-raw (list :max-connections (parse-integer max-conns-raw)))
+                   (cond
+                     (has-sec-flag   (list :cookie-secure t))
+                     (has-nosec-flag (list :cookie-secure nil))
+                     (env-csec-set   (list :cookie-secure env-csec))))))))
       ((string= cmd "migrate")
        (migrate budget effective-db migrations))
       ((string= cmd "migrate-down")
@@ -554,10 +443,16 @@
          (unless applied-raw (error "mer-cli:dispatch-cli migrate-recover requires --step-applied <true|false>"))
          (cli-migrate-recover budget effective-db migrations (string-equal applied-raw "true"))))
       ((string= cmd "seed")
-       (let ((id-key (or (%find-flag-value rest-args "--identity-signing-key")
-                         (sb-ext:posix-getenv "MER_IDENTITY_SIGNING_KEY"))))
+       (let* ((id-key (or (%find-flag-value rest-args "--identity-signing-key")
+                          (sb-ext:posix-getenv "MER_IDENTITY_SIGNING_KEY")))
+              (resolved-spec (cond
+                               ((mer-internal:mer-app-spec-p app) app)
+                               ((symbolp app) (mer:lookup-app app))
+                               (t nil))))
          (cond
-           (seed-effect (seed-effect budget effective-db seed-effect :identity-signing-key id-key))
+           (seed-effect (seed-effect budget effective-db seed-effect
+                                     :app-spec resolved-spec
+                                     :identity-signing-key id-key))
            (seed-fn     (seed budget effective-db seed-fn))
            (t (error "mer-cli:dispatch-cli seed requires :seed-effect or :seed-fn")))))
       (t (error "mer-cli:dispatch-cli: unknown subcommand ~S" cmd)))))
@@ -613,7 +508,7 @@
         (defun ,serve-fn (&key (bind-addr ,default-bind) (db-url nil)
                                (identity-signing-key nil) (reopen-runtime nil)
                                (on-ready nil) (shutdown-after-ready nil))
-          (mer-cli:serve ',app :bind-addr bind-addr :budget-override ,budget-expr
+          (mer-cli:serve-app ',app :bind-addr bind-addr :budget-override ,budget-expr
                          :db-url db-url :identity-signing-key identity-signing-key
                          :reopen-runtime reopen-runtime :on-ready on-ready
                          :shutdown-after-ready shutdown-after-ready))
@@ -692,7 +587,7 @@
       (format out "  migrate-recover --db-url <path> --step-applied <t|f> Recover dirty migration~%"))
     (when has-seed
       (format out "  seed            --db-url <path> [--identity-signing-key <key>] Idempotently seed application data~%"))
-    (format out "  serve           --bind <host:port> [--db-url <path>] [--identity-signing-key <key>] [--shutdown-after-ready]~%")))
+    (format out "  serve           --bind <host:port> [--db-url <path>] [--max-connections <n>] [--identity-signing-key <key>] [--cookie-secure|--no-cookie-secure] [--shutdown-after-ready]~%")))
 
 (defun build-app-binary (&key output name system app migrations cli-main
                               smoke-file smoke-fn (default-smoke nil)

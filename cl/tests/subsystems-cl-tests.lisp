@@ -68,8 +68,9 @@
 (web:def-i18n-catalog *subsystems-i18n-catalog*
   :default :en-US
   (:greeting   :en-US "Hello from Mandrill"              :fr-FR "Bonjour de Mandrill")
-  (:welcome    :params (name (count :i64))
+  (:welcome    :params ((count :i64))
                :en-US "Welcome {name} ({count})"         :fr-FR "Bienvenue {name} ({count})")
+  (:auto-order :en-US "Order #{id} for {customer}"       :fr-FR "Commande #{id} pour {customer}")
   (:xss-sample :en-US "<script>alert(1)</script> & cafe" :fr-FR "<script>alert(1)</script> & bistro"))
 
 (sql:def-migrations *test-items-migrations*
@@ -201,7 +202,13 @@
                            :effect workflow)
       ((Ok (Tuple (eff:Succeeded passed) report))
        (and passed (eff:shutdown-report-clean? report)))
-      (_ False)))
+      (other
+       (progn
+         (lisp (-> Unit) (other)
+           (cl:format cl:*error-output* "~&[subsystems-test] non-succeeded result: ~S~%" other)
+           (cl:finish-output cl:*error-output*)
+           coalton:Unit)
+         False))))
 
   (define (%parse-cookie-pair raw-set-cookie)
     (eff:eff-map-error
@@ -336,12 +343,20 @@
              (eff:eff-succeed (and (not (== root-tp child-tp))
                                    bad-zero-rejected
                                    bad-upper-rejected))))))
+     ;; Dynamic CL-configured Rust EnvFilter + EventRing in-flight TSV snapshot
+     (otel:otel-configure-tracing "effect_server=debug,effect_sql=info" True)
+     (inflight-tsv <- (otel:otel-inflight-ops))
+     (otel:otel-configure-tracing "off" False)
+     (let cfg-inflight-ok =
+       (and (eff:str-contains? inflight-tsv "ring_depth=")
+            (eff:str-contains? inflight-tsv "in_flight=")))
+
      (flush-summary <- (otel:otel-flush))
      (let flush-ok =
        (and (>= (otel:otel-flush-spans-ended flush-summary) 3)
             (>= (otel:otel-flush-logs-emitted flush-summary) 2)))
 
-     (eff:eff-succeed (and tr-ok otel-ok flush-ok)))))
+     (eff:eff-succeed (and tr-ok otel-ok cfg-inflight-ok flush-ok)))))
 
 ;; ---------------------------------------------------------------------------
 ;; Group 4: `effect-server` (Routes, Reverse URLs, Pipeline, Accept, Synthetic)
@@ -749,8 +764,8 @@
      (cols-edn    <- (cms:cms-storage-columns-for-format "edn" "{:blocks [:hero]}"))
      (src-stored  <- (cms:cms-source-from-stored-fields (Some "edn:{:blocks [:hero]}") None))
      (sc-html     <- (cms:cms-render-shortcodes
-                      "Intro [[callout tone=\"info\" title=\"Note\" body=\"Read carefully\"]] [[cta label=\"Shop\" href=\"/shop\"]] [[link kind=\"articles\" id=\"a1\" label=\"Guide\"]]"
-                      (cms:data "articles/a1" (:href "/articles/a1" :title "Guide"))))
+                      "Intro [[callout tone=\"info\" title=\"Note\" body=\"Read carefully\"]] [[cta label=\"Shop\" href=\"/shop\"]] [[link id=\"a1\" label=\"Guide\"]]"
+                      (cms:data "a1" (:href "/articles/a1" :label "Guide"))))
      (asset-url   <- (cms:cms-resolve-asset-url "https://cdn.roastlog.test" "images/hero.webp"))
      (slug-str    <- (cms:cms-slugify "Hello, Espresso World! 2026" 32))
      (let content-ok =
@@ -787,7 +802,9 @@
      (desc-json   <- (cms:cms-serialize-localized-descriptions
                       (cms:data ((:language "en" :value "Hello") (:language "fr" :value "Bonjour")))))
      (desc-parsed <- (cms:cms-parse-localized-descriptions (make-list "en" "fr") desc-json))
-     (repaired    <- (cms:cms-parse-authoring-fields-json "```json\n{\"title\":\"Bonjour\"}\n```"))
+     (repaired    <- (cms:cms-parse-authoring-fields-json "```json
+{\"fields\":{\"title\":\"Bonjour\"}}
+```"))
      (auth-sse    <- (cms:cms-build-authoring-sse-patch
                       (cms:data :mode "translated" :status-text "Done"
                                 :translated-signals (:title_fr "Bonjour"))))
@@ -801,9 +818,17 @@
      ;; Queries, filters, composite relations, builtin validation contracts, & actions
      (toks-json   <- (cms:cms-tokenize-search "single origin ethiopia" 4))
      (toggle-url  <- (cms:cms-filter-toggle-url "/admin/cms/articles?page=3" "status" "status" "single" "published" True))
-     (rel-sel     <- (cms:cms-parse-relation-selection "articles" "tags" "tag-1"))
+     (tag1-tok    <- (eff:eff-map-error
+                      (fn (e) (cms:CmsInvalidArg (eff:runtime-error-message e)))
+                      (eff:json-encode (cms:data "Target" "tags" "Tag" ""
+                                                 "Keys" (:arr (:obj "Field" "id" "Type" "string" "Text" "tag-1"))))))
+     (tag2-tok    <- (eff:eff-map-error
+                      (fn (e) (cms:CmsInvalidArg (eff:runtime-error-message e)))
+                      (eff:json-encode (cms:data "Target" "tags" "Tag" ""
+                                                 "Keys" (:arr (:obj "Field" "id" "Type" "string" "Text" "tag-2"))))))
+     (rel-sel     <- (cms:cms-parse-relation-selection "articles" "tags" tag1-tok))
      (rel-val     <- (cms:cms-validate-relation-rows "articles" "tags"
-                      (cms:data :rows ((:selection "tag-1") (:selection "tag-2")))))
+                      (cms:data :rows ((:selection tag1-tok) (:selection tag2-tok)))))
      (contract-ok <- (cms:cms-validate-builtin-contract "#MutationResultVM"
                       (cms:data "Kind" "articles" "Action" "create" "RedirectRoute" "/admin/cms/articles")))
      (actions-new <- (cms:cms-resolve-actions "articles" "new" "en-US"))
@@ -827,27 +852,27 @@
             (eff:exit-failed? tz-invalid-exit)
             (eff:non-empty? short-date)
             (eff:str-contains? dur-json "\"minutes\":90")
-            (== t-status "ongoing")))
+            (== t-status "today")))
 
      ;; Full SEO head, Schema.org JSON-LD (object + video), filtered SEO, rich sitemap & `<sitemapindex>`
      (seo-full    <- (cms:cms-render-seo-head-full
                       (cms:data :title "RoastLog Journal" :description "Guides"
                                 :url "https://roastlog.test/articles" :robots "index,follow"
-                                :og-image "https://roastlog.test/og.png")))
+                                :image "https://roastlog.test/og.png")))
      (jsonld-obj  <- (cms:cms-build-json-ld "object"
                       (cms:data :schema-type "Article" :name "Pour-Over Guide"
                                 :url "https://roastlog.test/articles/pour-over")))
      (jsonld-vid  <- (cms:cms-build-json-ld "video"
-                      (cms:data :name "Dial-In" :content-url "https://roastlog.test/v.mp4"
+                      (cms:data :title "Dial-In" :url "https://roastlog.test/v.mp4"
                                 :thumbnail-url "https://roastlog.test/v.jpg"
-                                :upload-date "2026-06-01")))
+                                :published-at "2026-06-01")))
      (filt-seo    <- (cms:cms-filtered-list-seo "articles"
-                      (cms:data :origin "https://roastlog.test" :base-path "/articles"
+                      (cms:data :origin "https://roastlog.test" :path "/articles"
                                 :has-filters True)))
      (sm-rich     <- (cms:cms-build-sitemap-entries-xml
                       (cms:data ((:loc "https://roastlog.test/articles/a1"
                                   :lastmod "2026-06-15" :changefreq "weekly" :priority 0.8
-                                  :alternates ((:hreflang "fr" :href "https://roastlog.test/fr/articles/a1")))))))
+                                  :alternates ((:lang "fr" :url "https://roastlog.test/fr/articles/a1")))))))
      (sm-index    <- (cms:cms-build-sitemap-index-xml "https://roastlog.test" 10))
      (let seo-ok =
        (and (eff:str-contains? seo-full "roastlog.test/og.png")
@@ -881,8 +906,8 @@
                              :values (:title "Ethiopian Washed" :status "published")
                              :localized-values (:body (:obj "en-US" (:value "Hello" :format "markdown")
                                                             "fr-FR" (:value "Bonjour" :format "org")))
-                             :relations (:tags (:options ((:selection "t1" :label "Single Origin"))
-                                                :selected ((:selection "t1" :label "Single Origin"))))
+                             :relations (:tags (:options ((:selection tag1-tok :label "Single Origin"))
+                                                :selected ((:selection tag1-tok :label "Single Origin"))))
                              :issues ((:code "required" :field "summary" :message "Summary is required")))))
      (pop-dash <- (cms:cms-render-dashboard-page "dashboard"
                    (cms:data :title "RoastLog CMS" :base-path "/admin/cms"
@@ -1010,17 +1035,18 @@
 
 (defparameter *subsystems-test-budget*
   (effect-budget:verified-budget
-   :memory               (effect:bytes 32 mb)
+   :memory               (effect:bytes 256 mb)
+   :process-bytes        (effect:bytes 16 mb)
    :workers              2
-   :max-concurrency      64
+   :max-concurrency      16
    :panic-message-bytes  (effect:bytes 256 b)
-   :event-ring           (:capacity 64 :producers 8 :takers 2 :bytes (effect:bytes 512 kb))
+   :event-ring           (:capacity 64 :producers 8 :takers 2 :bytes (effect:bytes 2 mb))
    :tokio                (:blocking-admission 16)
    :rayon                (:workers 2 :admission 16)
    :error-detail-bytes   (effect:bytes 4 kb)
    :diagnostic-capacity  64
-   :server-pct           6
-   :html                 (:pct 6
+   :server-pct           38
+   :html                 (:pct 10
                           :max-concurrent-streams 4
                           :max-concurrent-suspense 2
                           :max-boundaries-per-suspense 4
@@ -1028,7 +1054,7 @@
                           :max-suffix-bytes (effect:bytes 1 kb)
                           :max-chunk-bytes (effect:bytes 2 kb)
                           :max-sse-frame-bytes (effect:bytes 1 kb))
-   :cms                  (:pct 6
+   :cms                  (:pct 10
                           :forms 4
                           :form-fields 32
                           :form-bytes (effect:bytes 4 kb)
@@ -1039,11 +1065,11 @@
                           :localized-draft-bytes (effect:bytes 4 kb)
                           :event-frames 8
                           :event-frame-bytes (effect:bytes 2 kb))
-   :sql-pct              6
-   :identity-pct         6
-   :web-pct              6
-   :otel-pct             4
-   :tracing-pct          4)
+   :sql-pct              12
+   :identity-pct         10
+   :web-pct              10
+   :otel-pct             5
+   :tracing-pct          5)
   "Compile-time verified Phase 4 subsystems budget checked against exact Rust demand calculators.")
 
 (defun %assert-test (label passed)
@@ -1235,7 +1261,28 @@ macroexpansion time with `effect-server-web:mandrill-i18n-compile-error`."
      (expect-i18n-compile-error
       '(effect-server-web:i18n-check-message
         subsystems-cl-tests-ct:*subsystems-i18n-catalog* :welcome :name "Alice" :count 3 :unexpected "x"))
-     ;; Literal type mismatch (`:count` declared `:integer`, given string)
+     ;; Auto-inferred `{id}` & `{customer}` with ZERO `:params` clause still compile-time checked!
+     (effect-server-web:bound-message-p
+      (eval '(effect-server-web:i18n-check-message
+              subsystems-cl-tests-ct:*subsystems-i18n-catalog*
+              :auto-order :id 42 :customer "Ada")))
+     (expect-i18n-compile-error
+      '(effect-server-web:i18n-check-message
+        subsystems-cl-tests-ct:*subsystems-i18n-catalog* :auto-order :id 42))
+     (expect-i18n-compile-error
+      '(effect-server-web:i18n-check-message
+        subsystems-cl-tests-ct:*subsystems-i18n-catalog* :auto-order :id 42 :customer "Ada" :extra "x"))
+     ;; Cross-locale placeholder drift rejected at macroexpansion time
+     (expect-i18n-compile-error
+      '(effect-server-web:def-i18n-catalog *bad-drift-catalog*
+         :default :en-US
+         (:drift :en-US "Hello {name}" :fr "Bonjour {nom}")))
+     ;; Stale explicit :params not in template rejected at macroexpansion time
+     (expect-i18n-compile-error
+      '(effect-server-web:def-i18n-catalog *bad-stale-param-catalog*
+         :default :en-US
+         (:stale :params ((ghost :i64)) :en-US "Hello {name}" :fr "Bonjour {name}")))
+     ;; Literal type mismatch (`:count` narrowed to `:i64`, given string)
      (expect-i18n-compile-error
       '(effect-server-web:i18n-check-message
         subsystems-cl-tests-ct:*subsystems-i18n-catalog* :welcome :name "Alice" :count "three")))))

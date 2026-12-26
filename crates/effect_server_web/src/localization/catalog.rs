@@ -42,11 +42,220 @@ impl CultureId {
         }
         Ok(Self(normalized.into()))
     }
-    /// Borrow normalized culture metadata for native formatting/response headers.
+
+    /// Validate a BCP 47 tag accepting either `-` or `_` subtag separators (trimming outer whitespace).
+    ///
+    /// # Errors
+    /// Returns `LocalizationError::Definition` on empty or malformed tags.
+    pub fn parse_flexible(value: &str) -> Result<Self, LocalizationError> {
+        let trimmed = value.trim();
+        if trimmed.is_empty() {
+            return Err(LocalizationError::Definition("culture".into()));
+        }
+        let hyphenated = trimmed.replace('_', "-");
+        Self::new(&hyphenated)
+    }
+
+    /// Borrow normalized lowercase culture metadata for native formatting/response headers.
     #[must_use]
     pub fn as_str(&self) -> &str {
         &self.0
     }
+
+    /// Return the lowercase primary language subtag (e.g., `"fr"` for `"fr-CA"`, `"en"` for `"en-US"`).
+    #[must_use]
+    pub fn primary_subtag(&self) -> &str {
+        self.0.split('-').next().unwrap_or(&self.0)
+    }
+
+    /// Format this culture tag with canonical RFC 5646 §2.1.1 subtag casing
+    /// (e.g., `en-US`, `fr-CA`, `zh-Hant-TW`, `es-419`).
+    #[must_use]
+    pub fn canonical_bcp47(&self) -> String {
+        let mut out = String::with_capacity(self.0.len());
+        let mut in_extension = false;
+        for (idx, subtag) in self.0.split('-').enumerate() {
+            if idx > 0 {
+                out.push('-');
+            }
+            if idx == 0 {
+                out.push_str(subtag);
+            } else if in_extension {
+                out.push_str(subtag);
+            } else if subtag.len() == 1 {
+                in_extension = true;
+                out.push_str(subtag);
+            } else if subtag.len() == 4 && subtag.bytes().all(|b| b.is_ascii_alphabetic()) {
+                let mut chars = subtag.chars();
+                if let Some(first) = chars.next() {
+                    out.push(first.to_ascii_uppercase());
+                    for ch in chars {
+                        out.push(ch.to_ascii_lowercase());
+                    }
+                }
+            } else if subtag.len() == 2 && subtag.bytes().all(|b| b.is_ascii_alphabetic()) {
+                out.push_str(&subtag.to_ascii_uppercase());
+            } else {
+                out.push_str(subtag);
+            }
+        }
+        out
+    }
+}
+
+/// Parse an RFC 9110 §12.4.2 quality value (`0..=1`, up to 3 fractional digits) into `0..=1000`.
+fn parse_lang_qvalue(raw: &str) -> Option<u16> {
+    let s = raw.trim().as_bytes();
+    match *s {
+        [b'1'] => Some(1_000),
+        [b'1', b'.', ref rest @ ..] if !rest.is_empty() && rest.len() <= 3 => {
+            rest.iter().all(|&b| b == b'0').then_some(1_000)
+        }
+        [b'0'] => Some(0),
+        [b'0', b'.', ref rest @ ..] if !rest.is_empty() && rest.len() <= 3 => {
+            let mut acc = 0_u16;
+            let mut scale = 100_u16;
+            for &b in rest {
+                if !b.is_ascii_digit() {
+                    return None;
+                }
+                acc += u16::from(b - b'0') * scale;
+                scale /= 10;
+            }
+            Some(acc)
+        }
+        _ => None,
+    }
+}
+
+/// Negotiate the winning canonical BCP 47 locale tag from an HTTP `Accept-Language` header
+/// against `supported` (`(normalized_lower, canonical_display)` pairs) using RFC 9110 `q`-weights
+/// and RFC 4647 Lookup fallback, returning `default_locale` when nothing matches.
+#[must_use]
+pub fn negotiate_accept_language(
+    accept_header: &str,
+    supported: &[(&str, &str)],
+    default_locale: &str,
+) -> String {
+    if supported.is_empty() {
+        return default_locale.to_owned();
+    }
+    let mut prefs: Vec<(String, u16, usize)> = Vec::new();
+    for (idx, item) in accept_header.split(',').enumerate() {
+        let mut parts = item.split(';');
+        let Some(raw_tag) = parts.next().map(str::trim) else {
+            continue;
+        };
+        if raw_tag.is_empty() {
+            continue;
+        }
+        let mut q: u16 = 1_000;
+        let mut valid_params = true;
+        for param in parts {
+            let p = param.trim();
+            if p.is_empty() {
+                continue;
+            }
+            if let Some((k, v)) = p.split_once('=')
+                && k.trim().eq_ignore_ascii_case("q")
+            {
+                if let Some(parsed_q) = parse_lang_qvalue(v) {
+                    q = parsed_q;
+                } else {
+                    valid_params = false;
+                    break;
+                }
+            }
+        }
+        if !valid_params || q == 0 {
+            continue;
+        }
+        if raw_tag == "*" {
+            prefs.push(("*".to_owned(), q, idx));
+        } else if let Ok(cid) = CultureId::parse_flexible(raw_tag) {
+            prefs.push((cid.as_str().to_owned(), q, idx));
+        }
+    }
+    // Sort by descending qvalue, preserving declaration order on ties.
+    prefs.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.2.cmp(&b.2)));
+
+    for (tag, _, _) in &prefs {
+        if tag == "*" {
+            return supported
+                .first()
+                .map_or_else(|| default_locale.to_owned(), |(_, disp)| (*disp).to_owned());
+        }
+        // 1. Exact case-insensitive match.
+        if let Some((_, disp)) = supported
+            .iter()
+            .find(|(norm, _)| norm.eq_ignore_ascii_case(tag))
+        {
+            return (*disp).to_owned();
+        }
+        // 2. RFC 4647 progressive subtag truncation lookup (`fr-ca` -> `fr`).
+        let mut prefix = tag.as_str();
+        while let Some((head, _)) = prefix.rsplit_once('-') {
+            if let Some((_, disp)) = supported
+                .iter()
+                .find(|(norm, _)| norm.eq_ignore_ascii_case(head))
+            {
+                return (*disp).to_owned();
+            }
+            prefix = head;
+        }
+        // 3. Primary language match (`fr` matching offered `fr-FR`).
+        let primary = tag.split('-').next().unwrap_or(tag.as_str());
+        if let Some((_, disp)) = supported.iter().find(|(norm, _)| {
+            norm.split('-')
+                .next()
+                .is_some_and(|p| p.eq_ignore_ascii_case(primary))
+        }) {
+            return (*disp).to_owned();
+        }
+    }
+    default_locale.to_owned()
+}
+
+/// Flatten a nested JSON locale resource object into dot-separated `(key, template_text)` entries
+/// matching `CatalogDefinition`'s dot-key contract (rejecting empty keys and non-string leaves).
+///
+/// # Errors
+/// Returns `LocalizationError::Resource` on invalid JSON structure or non-string leaf values.
+pub fn flatten_json_catalog(
+    value: &serde_json::Value,
+    prefix: &str,
+    out: &mut Vec<(String, String)>,
+) -> Result<(), LocalizationError> {
+    let Some(obj) = value.as_object() else {
+        return Err(LocalizationError::Resource("expected JSON object".into()));
+    };
+    for (k, v) in obj {
+        let key = if prefix.is_empty() {
+            k.clone()
+        } else {
+            format!("{prefix}.{k}")
+        };
+        match v {
+            serde_json::Value::String(text) => {
+                if key.trim().is_empty() {
+                    return Err(LocalizationError::Key("empty key".into()));
+                }
+                out.push((key, text.clone()));
+            }
+            serde_json::Value::Object(_) => {
+                flatten_json_catalog(v, &key, out)?;
+            }
+            serde_json::Value::Null
+            | serde_json::Value::Bool(_)
+            | serde_json::Value::Number(_)
+            | serde_json::Value::Array(_) => {
+                return Err(LocalizationError::Resource(
+                    "translation leaf must be a JSON string".into(),
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 /// Registered grandfathered tags use their complete identity rather than ordinary subtags.
 fn grandfathered_language_tag(value: &str) -> bool {

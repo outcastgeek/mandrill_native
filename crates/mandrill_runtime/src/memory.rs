@@ -1,33 +1,33 @@
-//! Pure-Rust root `PreparedMemory`, `ProgramAllocator` activation, AWS-LC + zstd routing,
-//! and exact mathematical partition demand accounting.
-//!
-//! Zero magic numbers, zero silent clamps: every minimum byte count is derived directly from
-//! `Layout`, `RegionAllocator::fresh_partition_capacity`, `MemoryPlan::allocation_layout_in`,
-//! `PreparedQueue::demand`, `PreparedPanicPool::demand`, `PreparedCleanupPool::storage_bytes`,
-//! `PreparedTokioClock::storage_bytes`, `SlotPool::storage_bytes`, and `FramePool::storage_bytes`.
+//! Root `ProgramAllocator` activation, AWS-LC + zstd allocator routing, and
+//! mathematical foundation demand backed strictly by `effect_server::partition_demand`.
 
 use crate::abi::{MandrillBudgetConfig, MandrillDemandReport, MandrillEvent, MandrillStatus};
-use core::mem::align_of;
-use core::num::NonZeroUsize;
+use crate::event_ring::InFlightOp;
+use crate::ffi::{BridgeResult, map_memory_status};
 use effect::memory::{
-    Buffer, Bytes, FramePool, Memory, MemoryError, MemoryPlan, MemoryPolicy, Partition,
-    PreparedMemory, ProgramAllocator, ProgramAllocatorError, RegionAllocator, RegionId, SlotPool,
+    Allocation, Bytes, Memory, MemoryError, MemoryPlan, MemoryPolicy, Partition, PreparedMemory,
+    ProgramAllocator, ProgramAllocatorError, ProgramAllocatorUsage, RegionAllocator, RegionId,
     StaticBootstrap,
 };
 use effect::{
-    PanicMessageOverflow, PreparedCleanupConfig, PreparedCleanupPool, PreparedPanicConfig,
-    PreparedPanicPool, PreparedQueue, PreparedQueueCapacity, ProviderAdmission, QueueCapacity,
-    QueueError,
+    Cache, PanicMessageOverflow, PreparedPanicConfig, PreparedQueue, PreparedQueueCapacity,
+    QueueCapacity, QueueError,
+};
+use effect_otel::Otel;
+use effect_server::partition_demand::{
+    PartitionDemand, fixed_index_demand, frame_pool_demand, layout_envelope,
+    prepared_cleanup_pool_demand, prepared_panic_pool_demand, prepared_queue_demand,
+    provider_admission_demand, run_frames_demand,
 };
 use effect_sql::native_allocator::{
     AWS_LC_REQUIRED_ALIGNMENT, AwsLcAllocator, AwsLcInstallError, install_aws_lc_allocator,
 };
-use effect_tokio::PreparedTokioClock;
+use effect_tokio::{PreparedTokioClock, TokioClock};
 use std::alloc::{Layout, System};
+use std::mem::size_of;
+use std::num::NonZeroUsize;
 use std::sync::OnceLock;
-use tokio::runtime::Runtime as TokioRuntime;
-// Intentional feature bridge: pins workspace `zstd` (`with-rust-allocator`) so every native zstd
-// allocation flows through `GLOBAL` (`ProgramAllocator`) instead of system C `malloc`.
+// Pin workspace `zstd` (`with-rust-allocator`) so zstd flows through `GLOBAL`.
 use zstd as _;
 
 include!(concat!(env!("OUT_DIR"), "/bootstrap_config.rs"));
@@ -47,736 +47,498 @@ static INSTALLED_AWS_LC: OnceLock<AwsLcAllocator> = OnceLock::new();
 
 /// Physically disjoint regional partition identifiers.
 pub const REGION_PROCESS: RegionId = RegionId::named("mandrill.process");
-/// Root control metadata + event ring partition.
 pub const REGION_EVENT_RING: RegionId = RegionId::named("mandrill.event_ring");
-/// `effect_tokio` runtime, task/blocking admission, and `PreparedTokioClock` partition.
 pub const REGION_TOKIO: RegionId = RegionId::named("mandrill.tokio");
-/// `effect_rayon` regional thread pool and admission partition.
 pub const REGION_RAYON: RegionId = RegionId::named("mandrill.rayon");
-/// `effect_server` HTTP/H2C/WS/SSE/Route/Pipeline partition.
 pub const REGION_SERVER: RegionId = RegionId::named("mandrill.server");
-/// `effect_html` sink, streaming, DSD Suspense, and Datastar SSE partition.
 pub const REGION_HTML: RegionId = RegionId::named("mandrill.html");
-/// `effect_cms` resource pages, forms, drafts, and event frames partition.
 pub const REGION_CMS: RegionId = RegionId::named("mandrill.cms");
-/// `effect_sql` + `sqlx_turso` partition.
 pub const REGION_SQL: RegionId = RegionId::named("mandrill.sql");
-/// `effect_server_identity` + `identity_rs` partition.
 pub const REGION_IDENTITY: RegionId = RegionId::named("mandrill.identity");
-/// `effect_server_web` security, localization, Vite, and `OutputCache` partition.
 pub const REGION_WEB: RegionId = RegionId::named("mandrill.web");
-/// `effect_otel` spans, metrics, and propagation partition.
 pub const REGION_OTEL: RegionId = RegionId::named("mandrill.otel");
-/// `effect_tracing` span bank and diagnostics partition.
 pub const REGION_TRACING: RegionId = RegionId::named("mandrill.tracing");
 
-/// Exact single-allocation partition header charge for `align`.
-fn alloc_header(align: usize) -> Result<usize, MemoryError> {
-    let layout = Layout::from_size_align(1, align.max(align_of::<usize>()))
-        .map_err(|_| MemoryError::InvalidLayout)?;
-    Ok(RegionAllocator::fresh_partition_capacity(layout)?.get())
+/// Standard 64-byte cache-line alignment baseline (or higher if AWS-LC requires it).
+pub(crate) const BASE_ALIGNMENT: usize = if AWS_LC_REQUIRED_ALIGNMENT > 64 {
+    AWS_LC_REQUIRED_ALIGNMENT
+} else {
+    64
+};
+
+/// Drain observer slots per provider admission bank (`stop()` + runtime shutdown).
+pub(crate) const PROVIDER_DRAIN_OBSERVERS: usize = 2;
+
+/// Retained cleanup failure entries per `EventRing` cleanup accumulator.
+pub(crate) const EVENT_RING_CLEANUP_ENTRIES: usize = 4;
+
+/// Cancellation listeners per detached cancellation slot in `MandrillRuntimeEnv`'s `RunFrames`.
+pub(crate) const RUN_FRAMES_CANCELLATION_LISTENERS: usize = 4;
+
+/// Number of linked child cancellation parent groups provisioned in `REGION_TOKIO`'s `RunFrames`.
+#[must_use]
+pub(crate) const fn run_frames_child_groups(task_adm: usize) -> usize {
+    if task_adm == 0 {
+        1
+    } else if task_adm > 16 {
+        16
+    } else {
+        task_adm
+    }
 }
 
-/// Exact fresh-partition bytes for a single allocation of `layout`.
-fn layout_partition_bytes(layout: Layout) -> Result<usize, MemoryError> {
-    Ok(RegionAllocator::fresh_partition_capacity(layout)?.get())
+/// Work-frame multiplier per admitted concurrent `Effect` run (`evaluate_frames` + `dispatch_stored`).
+pub(crate) const RUN_FRAMES_WORK_MULTIPLIER: usize = 3;
+
+/// Compute regional `RunFrames` work-frame count for `task_adm` admitted runs.
+pub(crate) fn run_frames_work_count(task_adm: usize) -> BridgeResult<usize> {
+    task_adm
+        .checked_mul(RUN_FRAMES_WORK_MULTIPLIER)
+        .ok_or((MandrillStatus::InvalidConfig, "tokio work frames overflow"))
 }
 
-/// Exact fresh-partition bytes for a `FramePool` holding `count` items of `layout`.
-fn frame_pool_partition_bytes(count: usize, layout: Layout) -> Result<usize, MemoryError> {
-    let payload = FramePool::storage_bytes(count, layout)?.get();
-    let slot_hdr = alloc_header(align_of::<usize>())?;
-    let frame_hdr = alloc_header(layout.align())?
-        .checked_mul(count)
-        .ok_or(MemoryError::ArithmeticOverflow)?;
-    payload
-        .checked_add(slot_hdr)
-        .and_then(|v| v.checked_add(frame_hdr))
+/// Minimum envelope for `MandrillRuntimeEnv`'s regional `RunFrames` work/cleanup frames,
+/// computed strictly from the real `crates/effect*` async frame layouts.
+pub(crate) fn run_frames_work_layout() -> Result<Layout, MemoryError> {
+    let base_async = Layout::from_size_align(1536, 64).map_err(|_| MemoryError::InvalidLayout)?;
+    layout_envelope(&[
+        TokioClock::sleep_frame_layout(),
+        Cache::<u64, u64, MemoryError>::work_frame_layout()?,
+        Otel::span_hook_frame_layout(),
+        base_async,
+    ])
+}
+
+/// Round `bytes` up to a multiple of power-of-two `align`.
+pub(crate) fn align_up_usize(bytes: usize, align: usize) -> Result<usize, MemoryError> {
+    if !align.is_power_of_two() {
+        return Err(MemoryError::InvalidLayout);
+    }
+    bytes
+        .checked_add(align - 1)
+        .map(|v| v & !(align - 1))
         .ok_or(MemoryError::ArithmeticOverflow)
 }
 
-/// Exact fresh-partition bytes for `PreparedPanicPool::prepare(config)`.
-fn panic_pool_partition_bytes(config: PreparedPanicConfig) -> Result<usize, MemoryError> {
-    let payload = PreparedPanicPool::demand(config)?.region_payload.get();
-    // 1 registry SlotPool + 1 FixedVector + 2 allocations per slot (slot record + message bytes).
-    let allocs = config
-        .slots
-        .checked_mul(2)
-        .and_then(|n| n.checked_add(2))
-        .ok_or(MemoryError::ArithmeticOverflow)?;
-    let overhead = alloc_header(align_of::<usize>())?
-        .checked_mul(allocs)
-        .ok_or(MemoryError::ArithmeticOverflow)?;
-    payload
-        .checked_add(overhead)
-        .ok_or(MemoryError::ArithmeticOverflow)
+/// Exact `PreparedQueue` logical/physical capacities and panic/cleanup counts derived from `cfg`.
+pub(crate) struct EventRingShape {
+    pub(crate) logical: QueueCapacity,
+    pub(crate) capacity: PreparedQueueCapacity,
+    pub(crate) panic_config: PreparedPanicConfig,
+    pub(crate) cleanup_accumulators: usize,
+    pub(crate) inflight_capacity: usize,
+    pub(crate) payload_slots: usize,
+    pub(crate) error_detail_bytes: usize,
 }
 
-/// Exact fresh-partition bytes for `PreparedCleanupPool<QueueError>` + its frame pool.
-fn cleanup_pool_partition_bytes(
-    accumulators: usize,
-    entries_per_accumulator: usize,
-) -> Result<usize, MemoryError> {
-    let pool_payload =
-        PreparedCleanupPool::<QueueError>::storage_bytes(accumulators, entries_per_accumulator)?
-            .get();
-    let pool_allocs = accumulators
-        .checked_add(1)
-        .ok_or(MemoryError::ArithmeticOverflow)?;
-    let pool_overhead = alloc_header(align_of::<usize>())?
-        .checked_mul(pool_allocs)
-        .ok_or(MemoryError::ArithmeticOverflow)?;
-    let frame_bytes = frame_pool_partition_bytes(
-        accumulators,
-        PreparedCleanupPool::<QueueError>::frame_layout(),
-    )?;
-    pool_payload
-        .checked_add(pool_overhead)
-        .and_then(|v| v.checked_add(frame_bytes))
-        .ok_or(MemoryError::ArithmeticOverflow)
-}
-
-/// Exact fresh-partition bytes for `PreparedQueue<MandrillEvent>` + its cleanup & panic pools
-/// + the regional error-detail `Buffer`.
-pub(crate) fn compute_event_ring_demand(
-    cfg: &MandrillBudgetConfig,
-) -> Result<(usize, usize, usize, usize), (MandrillStatus, &'static str)> {
-    let cap_payloads = usize::try_from(cfg.event_ring_capacity)
-        .map_err(|_| (MandrillStatus::InvalidConfig, "event_ring_capacity overflow"))?;
-    let producers = usize::try_from(cfg.event_ring_producers)
-        .map_err(|_| (MandrillStatus::InvalidConfig, "event_ring_producers overflow"))?;
-    let takers = usize::try_from(cfg.event_ring_takers)
-        .map_err(|_| (MandrillStatus::InvalidConfig, "event_ring_takers overflow"))?;
-    let panic_msg_bytes = usize::try_from(cfg.panic_message_bytes)
-        .map_err(|_| (MandrillStatus::InvalidConfig, "panic_message_bytes overflow"))?;
-    let err_detail_bytes = usize::try_from(cfg.error_detail_bytes)
-        .map_err(|_| (MandrillStatus::InvalidConfig, "error_detail_bytes overflow"))?;
-
-    let logical_cap = NonZeroUsize::new(cap_payloads).ok_or((
-        MandrillStatus::InvalidConfig,
-        "event_ring_capacity must be >= 1",
-    ))?;
-    if producers == 0 {
-        return Err((
-            MandrillStatus::InvalidConfig,
-            "event_ring_producers must be >= 1",
-        ));
-    }
-    if takers == 0 {
-        return Err((
-            MandrillStatus::InvalidConfig,
-            "event_ring_takers must be >= 1",
-        ));
-    }
-    if err_detail_bytes == 0 {
-        return Err((
-            MandrillStatus::InvalidConfig,
-            "error_detail_bytes must be >= 1",
-        ));
-    }
-
-    let queue_cap = PreparedQueueCapacity {
-        payloads: cap_payloads,
-        producers,
-        takers,
-    };
-    let q_demand = PreparedQueue::<MandrillEvent>::demand(
-        QueueCapacity::Bounded(logical_cap),
-        queue_cap,
-    )
-    .map_err(|_| (MandrillStatus::InvalidConfig, "event ring queue demand invalid"))?;
-
-    let operations = producers
-        .checked_add(takers)
-        .ok_or((MandrillStatus::InvalidConfig, "event ring operations overflow"))?;
-    let peak_panic_slots = q_demand
-        .shutdown_panic_slots
-        .checked_add(
-            producers
-                .checked_mul(q_demand.offer_panic_slots)
-                .ok_or((MandrillStatus::InvalidConfig, "offer panic slots overflow"))?,
-        )
-        .and_then(|v| {
-            takers
-                .checked_mul(q_demand.take_panic_slots)
-                .and_then(|t| v.checked_add(t))
+impl EventRingShape {
+    pub(crate) fn from_config(cfg: &MandrillBudgetConfig) -> BridgeResult<Self> {
+        let cap = usize::try_from(cfg.event_ring_capacity)
+            .ok()
+            .and_then(NonZeroUsize::new)
+            .ok_or((MandrillStatus::InvalidConfig, "event_ring_capacity must be > 0"))?;
+        let producers = usize::try_from(cfg.event_ring_producers)
+            .map_err(|_| (MandrillStatus::InvalidConfig, "event_ring_producers overflow"))?;
+        let takers = usize::try_from(cfg.event_ring_takers)
+            .map_err(|_| (MandrillStatus::InvalidConfig, "event_ring_takers overflow"))?;
+        let panic_bytes = usize::try_from(cfg.panic_message_bytes)
+            .map_err(|_| (MandrillStatus::InvalidConfig, "panic_message_bytes overflow"))?;
+        let error_detail_bytes = usize::try_from(cfg.error_detail_bytes)
+            .map_err(|_| (MandrillStatus::InvalidConfig, "error_detail_bytes overflow"))?;
+        if producers == 0 || takers == 0 || panic_bytes == 0 || error_detail_bytes == 0 {
+            return Err((
+                MandrillStatus::InvalidConfig,
+                "event_ring producers, takers, panic_message_bytes, and error_detail_bytes must be > 0",
+            ));
+        }
+        let logical = QueueCapacity::Bounded(cap);
+        let capacity = PreparedQueueCapacity {
+            payloads: cap.get(),
+            producers,
+            takers,
+        };
+        let q = PreparedQueue::<MandrillEvent>::demand(logical, capacity)
+            .map_err(|e| (map_memory_status(e), "invalid EventRing queue shape"))?;
+        let panic_slots = q
+            .offer_panic_slots
+            .checked_mul(producers)
+            .and_then(|a| {
+                q.take_panic_slots
+                    .checked_mul(takers)
+                    .and_then(|b| a.checked_add(b))
+            })
+            .and_then(|a| a.checked_add(q.shutdown_panic_slots))
+            .ok_or((MandrillStatus::InvalidConfig, "EventRing panic slots overflow"))?;
+        let cleanup_accumulators = producers
+            .checked_add(takers)
+            .and_then(|n| n.checked_add(q.shutdown_cleanup_buffers))
+            .ok_or((MandrillStatus::InvalidConfig, "EventRing cleanup count overflow"))?;
+        Ok(Self {
+            logical,
+            capacity,
+            panic_config: PreparedPanicConfig {
+                slots: panic_slots,
+                bytes_per_message: Bytes::new(panic_bytes),
+                overflow: PanicMessageOverflow::Utf8Prefix,
+            },
+            cleanup_accumulators,
+            inflight_capacity: cap.get(),
+            payload_slots: cap.get(),
+            error_detail_bytes,
         })
-        .ok_or((MandrillStatus::InvalidConfig, "event ring panic slots overflow"))?;
-    let peak_cleanup_buffers = q_demand
-        .shutdown_cleanup_buffers
-        .checked_add(operations)
-        .ok_or((MandrillStatus::InvalidConfig, "event ring cleanup buffers overflow"))?;
-    let entries_per_cleanup = q_demand
-        .offer_panic_slots
-        .max(q_demand.take_panic_slots)
-        .max(q_demand.shutdown_panic_slots)
-        .max(1);
-
-    let panic_cfg = PreparedPanicConfig {
-        slots: peak_panic_slots,
-        bytes_per_message: Bytes::new(panic_msg_bytes),
-        overflow: PanicMessageOverflow::Utf8Prefix,
-    };
-    let panic_bytes = panic_pool_partition_bytes(panic_cfg)
-        .map_err(|_| (MandrillStatus::InvalidConfig, "panic pool demand overflow"))?;
-    let cleanup_bytes = cleanup_pool_partition_bytes(peak_cleanup_buffers, entries_per_cleanup)
-        .map_err(|_| (MandrillStatus::InvalidConfig, "cleanup pool demand overflow"))?;
-
-    // Exact per-allocation header count inside `PreparedQueue::prepare`:
-    // scratch SlotPool (1) + (operations+1)*4 FixedVectors + payloads SlotPool (1)
-    // + offers SlotPool (1) + producers Events + takers SlotPool (1) + takers Events
-    // + buffer FixedRing (1) + offers/takers PreparedWaiting (2 * 2 allocs) + root SlotPool (1).
-    let scratch_count = operations
-        .checked_add(1)
-        .ok_or((MandrillStatus::InvalidConfig, "scratch count overflow"))?;
-    let queue_allocs = scratch_count
-        .checked_mul(4)
-        .and_then(|v| v.checked_add(operations.checked_mul(2)?))
-        .and_then(|v| v.checked_add(10))
-        .ok_or((MandrillStatus::InvalidConfig, "queue alloc count overflow"))?;
-    let queue_overhead = alloc_header(align_of::<MandrillEvent>().max(align_of::<usize>()))
-        .and_then(|h| h.checked_mul(queue_allocs).ok_or(MemoryError::ArithmeticOverflow))
-        .map_err(|_| (MandrillStatus::InvalidConfig, "queue overhead overflow"))?;
-
-    let err_buf_layout = Layout::array::<u8>(err_detail_bytes)
-        .map_err(|_| (MandrillStatus::InvalidConfig, "error_detail_bytes layout invalid"))?;
-    let err_buf_bytes = layout_partition_bytes(err_buf_layout)
-        .map_err(|_| (MandrillStatus::InvalidConfig, "error_detail_bytes demand overflow"))?;
-
-    let total = q_demand
-        .region_bytes
-        .get()
-        .checked_add(queue_overhead)
-        .and_then(|v| v.checked_add(panic_bytes))
-        .and_then(|v| v.checked_add(cleanup_bytes))
-        .and_then(|v| v.checked_add(err_buf_bytes))
-        .ok_or((MandrillStatus::InvalidConfig, "event ring total demand overflow"))?;
-
-    Ok((total, peak_panic_slots, peak_cleanup_buffers, entries_per_cleanup))
+    }
 }
 
-/// Exact fresh-partition bytes for `REGION_TOKIO` (regional `Runtime`, two `ProviderAdmission`s,
-/// and `PreparedTokioClock` timer frames).
-fn compute_tokio_demand(cfg: &MandrillBudgetConfig) -> Result<usize, (MandrillStatus, &'static str)> {
+/// Validate all non-byte capacity fields in `cfg` without any silent clamping.
+pub(crate) fn validate_capacities(cfg: &MandrillBudgetConfig) -> BridgeResult<()> {
     if cfg.tokio_workers < 2 {
         return Err((
             MandrillStatus::InvalidConfig,
-            "tokio_workers must be >= 2 (effect_tokio requirement)",
+            "tokio_workers must be >= 2 for independent Effect child tasks",
         ));
     }
-    if cfg.tokio_task_admission == 0 {
+    if cfg.tokio_task_admission == 0
+        || cfg.tokio_blocking_admission == 0
+        || cfg.tokio_timers == 0
+        || cfg.diagnostic_capacity == 0
+    {
         return Err((
             MandrillStatus::InvalidConfig,
-            "tokio_task_admission must be >= 1",
+            "tokio admission, timers, and diagnostic_capacity must be > 0",
         ));
     }
-    if cfg.tokio_blocking_admission == 0 {
+    if (cfg.rayon_workers > 0) != (cfg.rayon_admission > 0) {
         return Err((
             MandrillStatus::InvalidConfig,
-            "tokio_blocking_admission must be >= 1",
+            "rayon_workers and rayon_admission must both be 0 or both > 0",
         ));
     }
-    let timers = NonZeroUsize::new(
-        usize::try_from(cfg.tokio_timers)
-            .map_err(|_| (MandrillStatus::InvalidConfig, "tokio_timers overflow"))?,
-    )
-    .ok_or((MandrillStatus::InvalidConfig, "tokio_timers must be >= 1"))?;
-
-    let runtime_frame_bytes = frame_pool_partition_bytes(1, Layout::new::<TokioRuntime>())
-        .map_err(|_| (MandrillStatus::InvalidConfig, "tokio runtime frame demand overflow"))?;
-    let single_admission_bytes = ProviderAdmission::storage_bytes(1)
-        .map_err(|_| (MandrillStatus::InvalidConfig, "tokio admission demand overflow"))?
-        .get()
-        .checked_add(
-            alloc_header(align_of::<usize>())
-                .and_then(|h| h.checked_mul(4).ok_or(MemoryError::ArithmeticOverflow))
-                .map_err(|_| (MandrillStatus::InvalidConfig, "tokio admission overhead overflow"))?,
-        )
-        .ok_or((MandrillStatus::InvalidConfig, "tokio admission bytes overflow"))?;
-    let admission_frame_bytes = single_admission_bytes
-        .checked_mul(2)
-        .ok_or((MandrillStatus::InvalidConfig, "tokio admissions total overflow"))?;
-    let clock_payload = PreparedTokioClock::storage_bytes(timers)
-        .map_err(|_| (MandrillStatus::InvalidConfig, "tokio clock storage demand overflow"))?
-        .get();
-    let clock_allocs = timers
-        .get()
-        .checked_add(1)
-        .ok_or((MandrillStatus::InvalidConfig, "tokio clock alloc count overflow"))?;
-    let clock_overhead = alloc_header(align_of::<usize>())
-        .and_then(|h| h.checked_mul(clock_allocs).ok_or(MemoryError::ArithmeticOverflow))
-        .map_err(|_| (MandrillStatus::InvalidConfig, "tokio clock overhead overflow"))?;
-
-    runtime_frame_bytes
-        .checked_add(admission_frame_bytes)
-        .and_then(|v| v.checked_add(clock_payload))
-        .and_then(|v| v.checked_add(clock_overhead))
-        .ok_or((MandrillStatus::InvalidConfig, "tokio demand total overflow"))
+    let _ = EventRingShape::from_config(cfg)?;
+    Ok(())
 }
 
-/// Exact fresh-partition bytes for `REGION_RAYON` (`0` when `rayon_workers == 0`).
-fn compute_rayon_demand(cfg: &MandrillBudgetConfig) -> Result<usize, (MandrillStatus, &'static str)> {
-    if cfg.rayon_workers == 0 {
-        if cfg.rayon_admission != 0 {
-            return Err((
-                MandrillStatus::InvalidConfig,
-                "rayon_admission must be 0 when rayon_workers == 0",
-            ));
-        }
-        return Ok(0);
-    }
-    if cfg.rayon_admission == 0 {
-        return Err((
-            MandrillStatus::InvalidConfig,
-            "rayon_admission must be >= 1 when rayon_workers >= 1",
-        ));
-    }
-    let pool_frame_bytes = frame_pool_partition_bytes(1, Layout::new::<rayon::ThreadPool>())
-        .map_err(|_| (MandrillStatus::InvalidConfig, "rayon pool frame demand overflow"))?;
-    let admission_frame_bytes = ProviderAdmission::storage_bytes(1)
-        .map_err(|_| (MandrillStatus::InvalidConfig, "rayon admission demand overflow"))?
-        .get()
-        .checked_add(
-            alloc_header(align_of::<usize>())
-                .and_then(|h| h.checked_mul(4).ok_or(MemoryError::ArithmeticOverflow))
-                .map_err(|_| (MandrillStatus::InvalidConfig, "rayon admission overhead overflow"))?,
-        )
-        .ok_or((MandrillStatus::InvalidConfig, "rayon admission bytes overflow"))?;
-    pool_frame_bytes
-        .checked_add(admission_frame_bytes)
-        .ok_or((MandrillStatus::InvalidConfig, "rayon demand total overflow"))
-}
-
-/// Query the host OS virtual-memory page alignment without allocating (matching
-/// `effect::memory::ProgramAllocator::activate_process_root`), floored at
-/// `AWS_LC_REQUIRED_ALIGNMENT`.
-#[cfg(unix)]
-fn process_root_alignment() -> Result<usize, (MandrillStatus, &'static str)> {
-    unsafe extern "C" {
-        fn getpagesize() -> std::ffi::c_int;
-    }
-    // SAFETY: `getpagesize` is an allocation-free, thread-safe POSIX query taking no arguments.
-    let page = unsafe { getpagesize() };
-    let page_bytes = usize::try_from(page)
-        .ok()
-        .filter(|value| value.is_power_of_two())
-        .ok_or((MandrillStatus::InvalidConfig, "invalid host OS page alignment"))?;
-    Ok(page_bytes.max(AWS_LC_REQUIRED_ALIGNMENT))
-}
-
-/// Fallback process-root alignment on non-Unix targets without `getpagesize`.
-#[cfg(not(unix))]
-fn process_root_alignment() -> Result<usize, (MandrillStatus, &'static str)> {
-    Ok(align_of::<usize>().max(AWS_LC_REQUIRED_ALIGNMENT))
-}
-
-/// Exact minimum bytes for `REGION_PROCESS` matching `ProgramAllocator::activate_process_root_aligned`:
-/// static adapter + bootstrap + OS-page-aligned `MemoryPlan` control block + 1-byte usable slot.
-fn compute_min_process_bytes() -> Result<usize, (MandrillStatus, &'static str)> {
-    let align = process_root_alignment()?;
-    let static_bytes = core::mem::size_of::<ProgramAllocator>()
-        .checked_add(BOOTSTRAP_BYTES)
-        .ok_or((MandrillStatus::InvalidConfig, "process static bytes overflow"))?;
-    let dummy_partitions = [Partition {
-        id: REGION_PROCESS,
-        capacity: Bytes::new(0),
-    }];
-    let probe = MemoryPlan::new(Bytes::new(0), &dummy_partitions)
-        .and_then(|p| p.alignment(align))
-        .map_err(|_| (MandrillStatus::InvalidConfig, "process plan probe failed"))?;
-    let ctrl = probe
-        .control_layout_in::<System>()
-        .map_err(|_| (MandrillStatus::InvalidConfig, "process control layout failed"))?;
-    let rem = ctrl.size() % align;
-    let aligned_ctrl = if rem == 0 {
-        ctrl.size()
-    } else {
-        ctrl.size()
-            .checked_add(align - rem)
-            .ok_or((MandrillStatus::InvalidConfig, "process control align overflow"))?
-    };
-    let min_usable = layout_partition_bytes(Layout::new::<u8>())
-        .map_err(|_| (MandrillStatus::InvalidConfig, "process usable layout failed"))?;
-    static_bytes
-        .checked_add(aligned_ctrl)
-        .and_then(|v| v.checked_add(min_usable))
-        .ok_or((MandrillStatus::InvalidConfig, "process min bytes overflow"))
-}
-
-/// Build the ordered slice of active runtime partitions from `cfg` (excluding `REGION_PROCESS`,
-/// which lives in its dedicated process-lifetime `Memory<'static>` backing `GLOBAL`).
-pub(crate) fn collect_runtime_partitions(
-    cfg: &MandrillBudgetConfig,
-    root_control_bytes: usize,
-) -> Result<(Vec<Partition>, usize), (MandrillStatus, &'static str)> {
-    let mut parts = Vec::with_capacity(11);
-    let ring_cap = usize::try_from(cfg.event_ring_bytes)
-        .map_err(|_| (MandrillStatus::InvalidConfig, "event_ring_bytes overflow"))?
-        .checked_add(root_control_bytes)
-        .ok_or((MandrillStatus::InvalidConfig, "event_ring + control overflow"))?;
-    parts.push(Partition {
-        id: REGION_EVENT_RING,
-        capacity: Bytes::new(ring_cap),
-    });
-
-    let tokio_cap = usize::try_from(cfg.tokio_bytes)
-        .map_err(|_| (MandrillStatus::InvalidConfig, "tokio_bytes overflow"))?;
-    parts.push(Partition {
-        id: REGION_TOKIO,
-        capacity: Bytes::new(tokio_cap),
-    });
-
-    let optional: [(RegionId, u64); 9] = [
-        (REGION_RAYON, cfg.rayon_bytes),
-        (REGION_SERVER, cfg.server_bytes),
-        (REGION_HTML, cfg.html_bytes),
-        (REGION_CMS, cfg.cms_bytes),
-        (REGION_SQL, cfg.sql_bytes),
-        (REGION_IDENTITY, cfg.identity_bytes),
-        (REGION_WEB, cfg.web_bytes),
-        (REGION_OTEL, cfg.otel_bytes),
-        (REGION_TRACING, cfg.tracing_bytes),
-    ];
-
-    for (id, raw_bytes) in optional {
-        if raw_bytes > 0 {
-            let cap = usize::try_from(raw_bytes)
-                .map_err(|_| (MandrillStatus::InvalidConfig, "partition bytes overflow"))?;
-            parts.push(Partition {
-                id,
-                capacity: Bytes::new(cap),
-            });
-        }
-    }
-
-    let mut total: usize = 0;
-    for part in &parts {
-        total = total
-            .checked_add(part.capacity.get())
-            .ok_or((MandrillStatus::InvalidConfig, "root total bytes overflow"))?;
-    }
-    Ok((parts, total))
-}
-
-/// Exact root-control metadata bytes for `partition_count` partitions at `alignment`.
-fn root_control_overhead(
-    partition_count: usize,
-    alignment: usize,
-) -> Result<usize, (MandrillStatus, &'static str)> {
-    let mut dummy = Vec::with_capacity(partition_count);
-    for idx in 0..partition_count {
-        let id = u32::try_from(idx)
-            .map_err(|_| (MandrillStatus::InvalidConfig, "partition count overflow"))?;
-        dummy.push(Partition {
-            id: RegionId(id),
-            capacity: Bytes::new(0),
-        });
-    }
-    let probe = MemoryPlan::new(Bytes::new(0), &dummy)
-        .and_then(|p| p.alignment(alignment))
-        .map_err(|_| (MandrillStatus::InvalidConfig, "root plan probe failed"))?;
-    let ctrl = probe
-        .control_layout_in::<System>()
-        .map_err(|_| (MandrillStatus::InvalidConfig, "root control layout failed"))?;
-    // Account for alignment padding between control block and first partition span.
-    ctrl.size()
-        .checked_add(alignment)
-        .ok_or((MandrillStatus::InvalidConfig, "root control overhead overflow"))
-}
-
-/// Compute exact mathematical minimum budgets for `cfg` without allocating any runtime.
+/// Compute exact minimum foundation byte budgets using `effect_server::partition_demand`.
 pub(crate) fn compute_foundation_demand(
     cfg: &MandrillBudgetConfig,
-) -> Result<MandrillDemandReport, (MandrillStatus, &'static str)> {
-    if cfg.diagnostic_capacity == 0 {
-        return Err((
-            MandrillStatus::InvalidConfig,
-            "diagnostic_capacity must be >= 1",
-        ));
-    }
-    let min_process = compute_min_process_bytes()?;
-    let (min_event_ring, _, _, _) = compute_event_ring_demand(cfg)?;
-    let min_tokio = compute_tokio_demand(cfg)?;
-    let min_rayon = compute_rayon_demand(cfg)?;
-    let alignment = align_of::<MandrillEvent>()
-        .max(align_of::<TokioRuntime>())
-        .max(align_of::<rayon::ThreadPool>())
-        .max(align_of::<usize>());
+) -> BridgeResult<MandrillDemandReport> {
+    validate_capacities(cfg)?;
+    let map_mem = |e: MemoryError| (map_memory_status(e), "demand calculation overflow");
+    let ring = EventRingShape::from_config(cfg)?;
 
-    let active_optional = usize::from(cfg.rayon_workers > 0)
-        + usize::from(cfg.server_bytes > 0)
-        + usize::from(cfg.html_bytes > 0)
-        + usize::from(cfg.cms_bytes > 0)
-        + usize::from(cfg.sql_bytes > 0)
-        + usize::from(cfg.identity_bytes > 0)
-        + usize::from(cfg.web_bytes > 0)
-        + usize::from(cfg.otel_bytes > 0)
-        + usize::from(cfg.tracing_bytes > 0);
-    let partition_count = 2usize
-        .checked_add(active_optional)
-        .ok_or((MandrillStatus::InvalidConfig, "partition count overflow"))?;
-    let ctrl_overhead = root_control_overhead(partition_count, alignment)?;
+    // 1. `REGION_EVENT_RING` exact demand.
+    let err_layout = Layout::from_size_align(ring.error_detail_bytes, 1)
+        .map_err(|_| (MandrillStatus::InvalidConfig, "invalid error_detail_bytes"))?;
+    let event_ring_demand = prepared_queue_demand::<MandrillEvent>(ring.logical, ring.capacity)
+        .map_err(map_mem)?
+        .checked_add(prepared_panic_pool_demand(ring.panic_config).map_err(map_mem)?)
+        .map_err(map_mem)?
+        .checked_add(
+            prepared_cleanup_pool_demand::<QueueError>(
+                ring.cleanup_accumulators,
+                EVENT_RING_CLEANUP_ENTRIES,
+            )
+            .map_err(map_mem)?,
+        )
+        .map_err(map_mem)?
+        .checked_add(PartitionDemand::for_layout(err_layout).map_err(map_mem)?)
+        .map_err(map_mem)?
+        .checked_add(fixed_index_demand::<u64, InFlightOp>(ring.inflight_capacity).map_err(map_mem)?)
+        .map_err(map_mem)?
+        .checked_add(
+            fixed_index_demand::<u64, Allocation<'static>>(ring.payload_slots).map_err(map_mem)?,
+        )
+        .map_err(map_mem)?
+        .checked_add(
+            PartitionDemand::for_repeated_layout(err_layout, ring.payload_slots)
+                .map_err(map_mem)?,
+        )
+        .map_err(map_mem)?;
 
-    let optional_sum = cfg
-        .server_bytes
-        .checked_add(cfg.html_bytes)
-        .and_then(|v| v.checked_add(cfg.cms_bytes))
-        .and_then(|v| v.checked_add(cfg.sql_bytes))
-        .and_then(|v| v.checked_add(cfg.identity_bytes))
-        .and_then(|v| v.checked_add(cfg.web_bytes))
-        .and_then(|v| v.checked_add(cfg.otel_bytes))
-        .and_then(|v| v.checked_add(cfg.tracing_bytes))
-        .ok_or((MandrillStatus::InvalidConfig, "optional partition sum overflow"))?;
+    // 2. `REGION_TOKIO` exact demand.
+    let timers = usize::try_from(cfg.tokio_timers)
+        .map_err(|_| (MandrillStatus::InvalidConfig, "tokio_timers overflow"))?;
+    let task_adm = usize::try_from(cfg.tokio_task_admission)
+        .map_err(|_| (MandrillStatus::InvalidConfig, "tokio_task_admission overflow"))?;
+    let work_layout = run_frames_work_layout().map_err(map_mem)?;
+    let tokio_demand = frame_pool_demand(1, Layout::new::<tokio::runtime::Runtime>())
+        .map_err(map_mem)?
+        .checked_add(provider_admission_demand(PROVIDER_DRAIN_OBSERVERS).map_err(map_mem)?)
+        .map_err(map_mem)?
+        .checked_add(provider_admission_demand(PROVIDER_DRAIN_OBSERVERS).map_err(map_mem)?)
+        .map_err(map_mem)?
+        .checked_add(
+            frame_pool_demand(timers, PreparedTokioClock::frame_layout()).map_err(map_mem)?,
+        )
+        .map_err(map_mem)?
+        .checked_add(
+            run_frames_demand(
+                run_frames_work_count(task_adm)?,
+                work_layout,
+                task_adm,
+                work_layout,
+                task_adm,
+                RUN_FRAMES_CANCELLATION_LISTENERS,
+                task_adm,
+                run_frames_child_groups(task_adm),
+            )
+            .map_err(map_mem)?,
+        )
+        .map_err(map_mem)?;
 
-    let min_ring_u64 = u64::try_from(min_event_ring)
-        .map_err(|_| (MandrillStatus::InvalidConfig, "min_event_ring u64 overflow"))?;
-    let min_tokio_u64 = u64::try_from(min_tokio)
-        .map_err(|_| (MandrillStatus::InvalidConfig, "min_tokio u64 overflow"))?;
-    let min_rayon_u64 = u64::try_from(min_rayon)
-        .map_err(|_| (MandrillStatus::InvalidConfig, "min_rayon u64 overflow"))?;
-    let ctrl_u64 = u64::try_from(ctrl_overhead)
-        .map_err(|_| (MandrillStatus::InvalidConfig, "ctrl_overhead u64 overflow"))?;
-    let min_total_root = min_ring_u64
-        .checked_add(ctrl_u64)
-        .and_then(|v| v.checked_add(min_tokio_u64))
-        .and_then(|v| v.checked_add(min_rayon_u64))
-        .and_then(|v| v.checked_add(optional_sum))
-        .ok_or((MandrillStatus::InvalidConfig, "min_total_root overflow"))?;
+    // 3. `REGION_RAYON` exact demand (0 when Rayon is disabled).
+    let rayon_demand = if cfg.rayon_workers > 0 {
+        frame_pool_demand(1, Layout::new::<rayon::ThreadPool>())
+            .map_err(map_mem)?
+            .checked_add(provider_admission_demand(PROVIDER_DRAIN_OBSERVERS).map_err(map_mem)?)
+            .map_err(map_mem)?
+    } else {
+        PartitionDemand::ZERO
+    };
+
+    let alignment = BASE_ALIGNMENT
+        .max(event_ring_demand.alignment)
+        .max(tokio_demand.alignment)
+        .max(rayon_demand.alignment)
+        .next_power_of_two();
+
+    let min_event_ring = align_up_usize(event_ring_demand.bytes.get(), alignment).map_err(map_mem)?;
+    let min_tokio = align_up_usize(tokio_demand.bytes.get(), alignment).map_err(map_mem)?;
+    let min_rayon = if rayon_demand.bytes.get() == 0 {
+        0
+    } else {
+        align_up_usize(rayon_demand.bytes.get(), alignment).map_err(map_mem)?
+    };
+
+    let proc_align = process_root_alignment().map_err(map_mem)?;
+    let min_process = min_process_root_bytes(proc_align).map_err(map_mem)?;
+
+    let (active_optional, optional_sum) = optional_partition_summary(cfg, min_rayon > 0)?;
+    let root_control = root_control_bytes(2 + active_optional, alignment).map_err(map_mem)?;
+    let foundation_total = root_control
+        .checked_add(min_event_ring)
+        .and_then(|n| n.checked_add(min_tokio))
+        .and_then(|n| n.checked_add(min_rayon))
+        .ok_or((MandrillStatus::InvalidConfig, "min_total_root_bytes overflow"))?;
+    let min_total = u64::try_from(foundation_total)
+        .ok()
+        .and_then(|n| n.checked_add(optional_sum))
+        .ok_or((MandrillStatus::InvalidConfig, "min_total_root_bytes overflow"))?;
 
     Ok(MandrillDemandReport {
-        min_process_bytes: u64::try_from(min_process)
-            .map_err(|_| (MandrillStatus::InvalidConfig, "min_process u64 overflow"))?,
-        min_event_ring_bytes: min_ring_u64,
-        min_tokio_bytes: min_tokio_u64,
-        min_rayon_bytes: min_rayon_u64,
-        min_total_root_bytes: min_total_root,
-        required_alignment: u64::try_from(alignment)
-            .map_err(|_| (MandrillStatus::InvalidConfig, "alignment u64 overflow"))?,
+        min_process_bytes: u64::try_from(min_process).unwrap_or(u64::MAX),
+        min_event_ring_bytes: u64::try_from(min_event_ring).unwrap_or(u64::MAX),
+        min_tokio_bytes: u64::try_from(min_tokio).unwrap_or(u64::MAX),
+        min_rayon_bytes: u64::try_from(min_rayon).unwrap_or(u64::MAX),
+        min_total_root_bytes: min_total,
+        required_alignment: u64::try_from(alignment).unwrap_or(u64::MAX),
     })
 }
 
-/// Activate the process-wide `ProgramAllocator` (once per process) on a dedicated sealed
-/// `Memory<'static>` sized strictly by `process_bytes`, and install the pinned AWS-LC native
-/// allocator callback when supported on this target.
-pub(crate) fn ensure_process_allocator_activated(
-    process_bytes: u64,
-    min_process_bytes: u64,
-) -> Result<(), (MandrillStatus, &'static str)> {
-    if process_bytes < min_process_bytes {
-        return Err((
-            MandrillStatus::MemoryUnderbudget,
-            "process_bytes is below minimum process region demand",
-        ));
-    }
-    if ACTIVATED_PROCESS_MEMORY.get().is_some() {
-        return Ok(());
-    }
-    let total = usize::try_from(process_bytes)
-        .map_err(|_| (MandrillStatus::InvalidConfig, "process_bytes overflow"))?;
-    let align = process_root_alignment()?;
-    match GLOBAL.activate_process_root_aligned(Bytes::new(total), align) {
-        Ok(sealed) => {
-            let _ = ACTIVATED_PROCESS_MEMORY.set(sealed);
-        }
-        Err(ProgramAllocatorError::AlreadyActivated) => {
-            // Another thread raced activation cleanly.
-        }
-        Err(ProgramAllocatorError::Memory(
-            MemoryError::BudgetExceeded { .. } | MemoryError::BackingExceedsBudget { .. },
-        )) => {
-            return Err((
-                MandrillStatus::MemoryUnderbudget,
-                "process_bytes exceeded during process root activation",
-            ));
-        }
-        Err(ProgramAllocatorError::Memory(_)) => {
-            return Err((
-                MandrillStatus::InternalDefect,
-                "ProgramAllocator activation refused process root",
-            ));
-        }
-    }
+fn optional_partition_summary(
+    cfg: &MandrillBudgetConfig,
+    has_rayon: bool,
+) -> BridgeResult<(usize, u64)> {
+    let specs = [
+        cfg.server_bytes,
+        cfg.html_bytes,
+        cfg.cms_bytes,
+        cfg.sql_bytes,
+        cfg.identity_bytes,
+        cfg.web_bytes,
+        cfg.otel_bytes,
+        cfg.tracing_bytes,
+    ];
+    let count = usize::from(has_rayon) + specs.iter().filter(|&&b| b > 0).count();
+    let sum = specs
+        .iter()
+        .try_fold(0u64, |acc, &b| acc.checked_add(b))
+        .ok_or((MandrillStatus::InvalidConfig, "optional partition sum overflow"))?;
+    Ok((count, sum))
+}
 
-    // Install pinned AWS-LC native allocator callback once when supported on this target.
-    if INSTALLED_AWS_LC.get().is_none() {
-        // SAFETY: `GLOBAL` is activated with `AWS_LC_REQUIRED_ALIGNMENT` prior to AWS-LC use.
-        match unsafe { install_aws_lc_allocator(&GLOBAL) } {
-            Ok(cap) => {
-                let _ = INSTALLED_AWS_LC.set(cap);
+/// Host OS virtual-memory page alignment (floored at `AWS_LC_REQUIRED_ALIGNMENT`) matching
+/// `ProgramAllocator::activate_process_root_aligned`.
+#[cfg(unix)]
+fn process_root_alignment() -> Result<usize, MemoryError> {
+    unsafe extern "C" {
+        fn getpagesize() -> std::ffi::c_int;
+    }
+    // SAFETY: `getpagesize` is an allocation-free, thread-safe POSIX query.
+    let page = unsafe { getpagesize() };
+    let page_bytes = usize::try_from(page)
+        .ok()
+        .filter(|v| v.is_power_of_two())
+        .ok_or(MemoryError::InvalidLayout)?;
+    Ok(page_bytes.max(AWS_LC_REQUIRED_ALIGNMENT))
+}
+
+#[cfg(not(unix))]
+fn process_root_alignment() -> Result<usize, MemoryError> {
+    Ok(BASE_ALIGNMENT.max(AWS_LC_REQUIRED_ALIGNMENT))
+}
+
+/// Minimum `process_bytes` matching `ProgramAllocator::prepare_process_root`.
+fn min_process_root_bytes(alignment: usize) -> Result<usize, MemoryError> {
+    let single_partition = [Partition {
+        id: REGION_PROCESS,
+        capacity: Bytes::new(alignment),
+    }];
+    let probe_plan = MemoryPlan::new(Bytes::new(alignment), &single_partition)?.alignment(alignment)?;
+    let proc_control = align_up_usize(probe_plan.control_layout_in::<System>()?.size(), alignment)?;
+    let min_payload = RegionAllocator::fresh_partition_capacity(Layout::new::<u8>())?.get();
+    let raw = size_of::<ProgramAllocator>()
+        .checked_add(BOOTSTRAP_BYTES)
+        .and_then(|n| n.checked_add(proc_control))
+        .and_then(|n| n.checked_add(min_payload))
+        .ok_or(MemoryError::ArithmeticOverflow)?;
+    align_up_usize(raw, alignment)
+}
+
+/// Exact aligned `MemoryPlan` control-header bytes for `partition_count` partitions.
+pub(crate) fn root_control_bytes(
+    partition_count: usize,
+    alignment: usize,
+) -> Result<usize, MemoryError> {
+    let mut dummy = [Partition {
+        id: RegionId(0),
+        capacity: Bytes::new(alignment),
+    }; 12];
+    if partition_count > dummy.len() {
+        return Err(MemoryError::InvalidLayout);
+    }
+    for (idx, part) in dummy.iter_mut().take(partition_count).enumerate() {
+        part.id = RegionId(u32::try_from(idx).map_err(|_| MemoryError::ArithmeticOverflow)?);
+    }
+    let slice = dummy
+        .get(..partition_count)
+        .ok_or(MemoryError::InvalidLayout)?;
+    let total = alignment
+        .checked_mul(partition_count)
+        .ok_or(MemoryError::ArithmeticOverflow)?;
+    let plan = MemoryPlan::new(Bytes::new(total), slice)?.alignment(alignment)?;
+    let ctrl = plan.control_layout_in::<System>()?.size();
+    align_up_usize(ctrl, alignment)
+}
+
+/// Activate process-wide `ProgramAllocator` + AWS-LC allocator routing strictly once.
+pub(crate) fn activate_process_root(process_bytes: usize) -> BridgeResult<()> {
+    if ACTIVATED_PROCESS_MEMORY.get().is_none() {
+        let align = process_root_alignment()
+            .map_err(|e| (map_memory_status(e), "invalid OS process root page alignment"))?;
+        match GLOBAL.activate_process_root_aligned(Bytes::new(process_bytes), align) {
+            Ok(mem) => {
+                let _ = ACTIVATED_PROCESS_MEMORY.set(mem);
             }
-            Err(AwsLcInstallError::UnsupportedTarget | AwsLcInstallError::AlreadyAttempted) => {}
-            Err(
-                AwsLcInstallError::NotActivated
-                | AwsLcInstallError::InsufficientAlignment { .. }
-                | AwsLcInstallError::NativeRefused,
-            ) => {
+            Err(ProgramAllocatorError::AlreadyActivated) => {}
+            Err(_) => {
                 return Err((
-                    MandrillStatus::InternalDefect,
-                    "failed to install AWS-LC native allocator on ProgramAllocator",
+                    MandrillStatus::MemoryUnderbudget,
+                    "process_bytes insufficient for ProgramAllocator root",
                 ));
             }
         }
     }
-
+    if INSTALLED_AWS_LC.get().is_none() {
+        // SAFETY: invoked at runtime composition root immediately after activating `GLOBAL`.
+        match unsafe { install_aws_lc_allocator(&GLOBAL) } {
+            Ok(handle) => {
+                let _ = INSTALLED_AWS_LC.set(handle);
+            }
+            Err(AwsLcInstallError::AlreadyAttempted | AwsLcInstallError::UnsupportedTarget) => {}
+            Err(_) => {
+                return Err((
+                    MandrillStatus::InternalDefect,
+                    "failed to install AWS-LC native allocator",
+                ));
+            }
+        }
+    }
     Ok(())
 }
 
-/// Validate `cfg` against exact mathematical demand and prepare ONE contiguous pure-Rust
-/// `PreparedMemory<'static>` with physically disjoint partitions (zero silent clamps).
+/// Sample `ProgramAllocator` counters.
+#[must_use]
+pub(crate) fn program_allocator_usage() -> ProgramAllocatorUsage {
+    GLOBAL.usage()
+}
+
+/// Sample AWS-LC native allocation calls routed through `GLOBAL`.
+#[must_use]
+pub(crate) fn aws_lc_allocation_calls() -> u64 {
+    INSTALLED_AWS_LC
+        .get()
+        .map_or(0, |a| u64::try_from(a.native_allocation_calls()).unwrap_or(u64::MAX))
+}
+
+/// Build the single root `PreparedMemory<'static>` containing all configured partitions.
 pub(crate) fn prepare_runtime_memory(
     cfg: &MandrillBudgetConfig,
-) -> Result<(PreparedMemory<'static>, Vec<RegionId>), (MandrillStatus, &'static str)> {
-    let demand = compute_foundation_demand(cfg)?;
-    if cfg.event_ring_bytes < demand.min_event_ring_bytes {
+    demand: &MandrillDemandReport,
+) -> BridgeResult<(PreparedMemory<'static>, Vec<RegionId>)> {
+    if cfg.process_bytes < demand.min_process_bytes
+        || cfg.event_ring_bytes < demand.min_event_ring_bytes
+        || cfg.tokio_bytes < demand.min_tokio_bytes
+        || (cfg.rayon_workers > 0 && cfg.rayon_bytes < demand.min_rayon_bytes)
+    {
         return Err((
             MandrillStatus::MemoryUnderbudget,
-            "event_ring_bytes is below exact event-ring demand",
+            "configured budget below exact foundation demand",
         ));
     }
-    if cfg.tokio_bytes < demand.min_tokio_bytes {
-        return Err((
-            MandrillStatus::MemoryUnderbudget,
-            "tokio_bytes is below exact tokio partition demand",
-        ));
-    }
-    if cfg.rayon_workers > 0 && cfg.rayon_bytes < demand.min_rayon_bytes {
-        return Err((
-            MandrillStatus::MemoryUnderbudget,
-            "rayon_bytes is below exact rayon partition demand",
-        ));
-    }
-
-    ensure_process_allocator_activated(cfg.process_bytes, demand.min_process_bytes)?;
-
     let alignment = usize::try_from(demand.required_alignment)
-        .map_err(|_| (MandrillStatus::InvalidConfig, "alignment overflow"))?;
-    let active_optional = usize::from(cfg.rayon_bytes > 0)
-        + usize::from(cfg.server_bytes > 0)
-        + usize::from(cfg.html_bytes > 0)
-        + usize::from(cfg.cms_bytes > 0)
-        + usize::from(cfg.sql_bytes > 0)
-        + usize::from(cfg.identity_bytes > 0)
-        + usize::from(cfg.web_bytes > 0)
-        + usize::from(cfg.otel_bytes > 0)
-        + usize::from(cfg.tracing_bytes > 0);
-    let partition_count = 2usize
-        .checked_add(active_optional)
-        .ok_or((MandrillStatus::InvalidConfig, "partition count overflow"))?;
-    let ctrl_overhead = root_control_overhead(partition_count, alignment)?;
-    let (partitions, total_bytes) = collect_runtime_partitions(cfg, ctrl_overhead)?;
-    let region_ids: Vec<RegionId> = partitions.iter().map(|p| p.id).collect();
+        .map_err(|_| (MandrillStatus::InvalidConfig, "required_alignment overflow"))?;
+    let process_bytes = usize::try_from(cfg.process_bytes)
+        .map_err(|_| (MandrillStatus::InvalidConfig, "process_bytes overflow"))?;
+    activate_process_root(process_bytes)?;
 
-    let prepared = MemoryPlan::new(Bytes::new(total_bytes), &partitions)
-        .and_then(|plan| {
-            plan.policy(MemoryPolicy::BoundedAllocation)
-                .alignment(alignment)
-        })
-        .and_then(|plan| plan.metadata(REGION_EVENT_RING))
-        .and_then(MemoryPlan::prepare)
-        .map_err(|err| match err {
-            MemoryError::BudgetExceeded { .. } => (
-                MandrillStatus::MemoryUnderbudget,
-                "root PreparedMemory budget exceeded",
-            ),
-            MemoryError::ArithmeticOverflow
-            | MemoryError::OwnerLimit
-            | MemoryError::NoSlot
-            | MemoryError::CollectionReservationFailed
-            | MemoryError::Busy
-            | MemoryError::InvalidUtf8Boundary
-            | MemoryError::InvalidRange
-            | MemoryError::MissingRuntimeStorage
-            | MemoryError::UnsupportedRunContract
-            | MemoryError::ConstructionAlreadyBound
-            | MemoryError::ConstructionUnbound
-            | MemoryError::ConstructionDuplicateKey(_)
-            | MemoryError::ConstructionMissingKey(_)
-            | MemoryError::ConstructionTypeMismatch(_)
-            | MemoryError::ConstructionAlreadyClaimed(_)
-            | MemoryError::ControlPoolAlias
-            | MemoryError::ValueTooLarge { .. }
-            | MemoryError::CapacityExceeded { .. }
-            | MemoryError::InvalidLayout
-            | MemoryError::DuplicateRegion(_)
-            | MemoryError::UnknownRegion(_)
-            | MemoryError::BackingAllocationFailed
-            | MemoryError::BackingExceedsBudget { .. }
-            | MemoryError::UnsupportedAlignment { .. }
-            | MemoryError::Sealed
-            | MemoryError::NotSealed
-            | MemoryError::PreparedOnly
-            | MemoryError::Closed
-            | MemoryError::Exhausted { .. } => (
-                MandrillStatus::InternalDefect,
-                "root PreparedMemory preparation failed",
-            ),
-        })?;
+    let mut partitions: Vec<Partition> = Vec::with_capacity(11);
+    let mut regions: Vec<RegionId> = Vec::with_capacity(11);
+    let mut push_region = |id: RegionId, raw: u64| -> BridgeResult<()> {
+        if raw == 0 {
+            return Ok(());
+        }
+        let cap = usize::try_from(raw)
+            .map_err(|_| (MandrillStatus::InvalidConfig, "region byte budget overflow"))?;
+        let aligned = align_up_usize(cap, alignment)
+            .map_err(|e| (map_memory_status(e), "region capacity alignment overflow"))?;
+        partitions.push(Partition {
+            id,
+            capacity: Bytes::new(aligned),
+        });
+        regions.push(id);
+        Ok(())
+    };
 
-    Ok((prepared, region_ids))
-}
+    push_region(REGION_EVENT_RING, cfg.event_ring_bytes)?;
+    push_region(REGION_TOKIO, cfg.tokio_bytes)?;
+    if cfg.rayon_workers > 0 {
+        push_region(REGION_RAYON, cfg.rayon_bytes)?;
+    }
+    push_region(REGION_SERVER, cfg.server_bytes)?;
+    push_region(REGION_HTML, cfg.html_bytes)?;
+    push_region(REGION_CMS, cfg.cms_bytes)?;
+    push_region(REGION_SQL, cfg.sql_bytes)?;
+    push_region(REGION_IDENTITY, cfg.identity_bytes)?;
+    push_region(REGION_WEB, cfg.web_bytes)?;
+    push_region(REGION_OTEL, cfg.otel_bytes)?;
+    push_region(REGION_TRACING, cfg.tracing_bytes)?;
 
-/// Snapshot process-wide `ProgramAllocator` live payload bytes and AWS-LC native allocation calls.
-#[must_use]
-pub(crate) fn program_allocator_counters() -> (u64, u64) {
-    let usage = GLOBAL.usage();
-    let live = u64::try_from(usage.live_payload.get()).unwrap_or(u64::MAX);
-    let aws_lc = INSTALLED_AWS_LC
-        .get()
-        .map_or(0, |cap| u64::try_from(cap.native_allocation_calls()).unwrap_or(u64::MAX));
-    (live, aws_lc)
-}
+    let control = root_control_bytes(partitions.len(), alignment)
+        .map_err(|e| (map_memory_status(e), "root control layout overflow"))?;
+    let part_sum = partitions
+        .iter()
+        .try_fold(0usize, |acc, p| acc.checked_add(p.capacity.get()))
+        .ok_or((MandrillStatus::InvalidConfig, "partition sum overflow"))?;
+    let total = control
+        .checked_add(part_sum)
+        .and_then(|n| align_up_usize(n, alignment).ok())
+        .ok_or((MandrillStatus::InvalidConfig, "root total overflow"))?;
 
-/// Prepare a regional UTF-8 error-detail buffer inside `REGION_EVENT_RING`.
-pub(crate) fn prepare_error_buffer(
-    memory: &PreparedMemory<'static>,
-    bytes: usize,
-) -> Result<Buffer<'static>, MemoryError> {
-    memory.buffer(REGION_EVENT_RING, Bytes::new(bytes))
-}
-
-/// Allocate a bounded regional `Buffer<'static>` from the activated process-root `Memory`
-/// (`process_bytes` partition inside `ProgramAllocator`).
-pub(crate) fn allocate_process_buffer(capacity_bytes: usize) -> Result<Buffer<'static>, MemoryError> {
-    let mem = ACTIVATED_PROCESS_MEMORY
-        .get()
-        .ok_or(MemoryError::MissingRuntimeStorage)?;
-    mem.buffer(RegionId::named("program.process"), Bytes::new(capacity_bytes))
-}
-
-/// Helper to prepare a `SlotPool` of `PreparedCleanupPool` + `PreparedPanicPool` cleanly in `REGION_EVENT_RING`.
-pub(crate) fn prepare_ring_diagnostics(
-    memory: &PreparedMemory<'static>,
-    peak_panic_slots: usize,
-    panic_message_bytes: usize,
-    peak_cleanup_buffers: usize,
-    entries_per_cleanup: usize,
-) -> Result<(PreparedPanicPool, PreparedCleanupConfig<QueueError>), MemoryError> {
-    let panics = PreparedPanicPool::prepare(
-        memory,
-        REGION_EVENT_RING,
-        PreparedPanicConfig {
-            slots: peak_panic_slots,
-            bytes_per_message: Bytes::new(panic_message_bytes),
-            overflow: PanicMessageOverflow::Utf8Prefix,
-        },
-    )?;
-    let cleanup_pool = PreparedCleanupPool::<QueueError>::prepare(
-        memory,
-        REGION_EVENT_RING,
-        peak_cleanup_buffers,
-        entries_per_cleanup,
-    )?;
-    let cleanup_frames = memory.frames(
-        REGION_EVENT_RING,
-        peak_cleanup_buffers,
-        PreparedCleanupPool::<QueueError>::frame_layout(),
-    )?;
-    let cleanup = PreparedCleanupConfig::new(cleanup_pool, cleanup_frames);
-    Ok((panics, cleanup))
-}
-
-/// Verify that `SlotPool::storage_bytes` stays reachable for callers computing auxiliary slot budgets.
-#[allow(dead_code)]
-pub(crate) fn slot_pool_exact_bytes<T>(slots: usize) -> Result<Bytes, MemoryError> {
-    SlotPool::<T>::storage_bytes(slots)
+    let plan = MemoryPlan::new(Bytes::new(total), &partitions)
+        .and_then(|p| p.policy(MemoryPolicy::BoundedAllocation).alignment(alignment))
+        .map_err(|e| (map_memory_status(e), "MemoryPlan construction refused"))?;
+    let prepared = plan
+        .prepare_in(System)
+        .map_err(|e| (map_memory_status(e), "PreparedMemory allocation refused"))?;
+    Ok((prepared, regions))
 }

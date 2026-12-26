@@ -1,16 +1,24 @@
 import "@ui-sdk/web/alert-dialog";
 import "@ui-sdk/web/button";
+import "@ui-sdk/web/checkbox";
+import "@ui-sdk/web/collapsible";
+import "@ui-sdk/web/date-picker";
 import "@ui-sdk/web/dialog";
+import "@ui-sdk/web/drawer";
 import "@ui-sdk/web/field";
 import "@ui-sdk/web/input";
+import "@ui-sdk/web/number-input";
+import "@ui-sdk/web/pagination";
 import "@ui-sdk/web/password-input";
 import "@ui-sdk/web/select";
 import "@ui-sdk/web/separator";
 import "@ui-sdk/web/switch";
 import "@ui-sdk/web/tabs";
 import "@ui-sdk/web/textarea";
+import "@ui-sdk/web/time-input";
 import "@ui-sdk/web/timeline";
 import "@ui-sdk/web/toast";
+import "@ui-sdk/web/token-input";
 import "@ui-sdk/web/toolbar";
 import "@ui-sdk/web/tree";
 import {
@@ -23,6 +31,7 @@ import {
   type TabsEvents,
   type TreeEvents,
   type UiAlertDialogElement,
+  type UiCheckboxElement,
   type UiDialogElement,
   type UiFieldElement,
   type UiInputElement,
@@ -400,6 +409,85 @@ export function initCmsWorkspace(
     cleanups.push(() =>
       deleteDialog.removeEventListener("openchange", onDeleteOpenChange),
     );
+  }
+
+  for (const cmsDeleteForm of root.querySelectorAll<HTMLFormElement>(
+    'form[data-cms-part="delete-form"]',
+  )) {
+    const confirmDialog = cmsDeleteForm.querySelector<UiAlertDialogElement>(
+      'ui-alert-dialog[data-cms-part="delete-confirm-dialog"]',
+    );
+    if (!confirmDialog) continue;
+    let submitted = false;
+    const onFormSubmit = () => {
+      submitted = true;
+    };
+    const onConfirmOpenChange = (event: AlertDialogEvents["openchange"]) => {
+      if (event.detail.value) {
+        submitted = false;
+        return;
+      }
+      if (event.detail.returnValue === "confirm" && !submitted) {
+        submitted = true;
+        submitForm(cmsDeleteForm);
+      }
+    };
+    cmsDeleteForm.addEventListener("submit", onFormSubmit);
+    confirmDialog.addEventListener("openchange", onConfirmOpenChange);
+    cleanups.push(() => {
+      cmsDeleteForm.removeEventListener("submit", onFormSubmit);
+      confirmDialog.removeEventListener("openchange", onConfirmOpenChange);
+    });
+  }
+
+  for (const resourceForm of root.querySelectorAll<HTMLFormElement>(
+    'form[data-cms-part="resource-form"], form[data-cms-part="media-resource-form"]',
+  )) {
+    const onResourceFormSubmit = () => {
+      for (const fallback of resourceForm.querySelectorAll<HTMLInputElement>(
+        "input[data-cms-checkbox-fallback]",
+      )) {
+        fallback.remove();
+      }
+      for (const cb of resourceForm.querySelectorAll<UiCheckboxElement>("ui-checkbox[name]")) {
+        const name = cb.getAttribute("name")?.trim();
+        if (!name || cb.disabled) continue;
+        const isChecked =
+          typeof cb.checked === "boolean"
+            ? cb.checked
+            : cb.hasAttribute("data-checked") || cb.hasAttribute("default-checked");
+        if (!isChecked) {
+          const hidden = doc.createElement("input");
+          hidden.type = "hidden";
+          hidden.name = name;
+          hidden.value = "0";
+          hidden.setAttribute("data-cms-checkbox-fallback", "true");
+          resourceForm.append(hidden);
+        }
+      }
+    };
+    resourceForm.addEventListener("submit", onResourceFormSubmit);
+    cleanups.push(() =>
+      resourceForm.removeEventListener("submit", onResourceFormSubmit),
+    );
+  }
+
+  const cmsSearchInput = root.querySelector<HTMLInputElement>(
+    'input[data-cms-part="search-input"]',
+  );
+  if (cmsSearchInput) {
+    const unregisterSearch = registerShortcut(
+      "/",
+      () => {
+        cmsSearchInput.focus();
+        cmsSearchInput.select();
+      },
+      {
+        allowInInput: false,
+        description: "Focus CMS search",
+      },
+    );
+    cleanups.push(unregisterSearch);
   }
 
   const flashRaw = doc.body?.dataset.cmsFlash?.trim();

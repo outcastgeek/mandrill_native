@@ -17,7 +17,11 @@
    ;; Re-exported Layer-1 identity host lifecycle & grant constants so Layer-3 `cl/mer/`
    ;; never calls `mandrill-ffi:*` directly.
    #:identity-init
+   #:identity-init-with-config
    #:+mandrill-status-ok+
+   #:+mandrill-cookie-same-site-lax+
+   #:+mandrill-cookie-same-site-strict+
+   #:+mandrill-cookie-same-site-none+
    #:+mandrill-grant-self+
    #:+mandrill-grant-recent-self+
    #:+mandrill-grant-protected-request+
@@ -26,7 +30,11 @@
    #:+mandrill-grant-scope+)
   (:export
    #:identity-init
+   #:identity-init-with-config
    #:+mandrill-status-ok+
+   #:+mandrill-cookie-same-site-lax+
+   #:+mandrill-cookie-same-site-strict+
+   #:+mandrill-cookie-same-site-none+
    #:+mandrill-grant-self+
    #:+mandrill-grant-recent-self+
    #:+mandrill-grant-protected-request+

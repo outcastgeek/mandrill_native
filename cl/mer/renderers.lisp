@@ -1,9 +1,9 @@
 ;;;; cl/mer/renderers.lisp
 ;;;;
-;;;; Pyramid Pluggable Renderer Protocol (`RendererInput`, `MerRenderer`, `NamedRenderer`,
-;;;; `RendererRegistry` with 8 built-in renderers, `render-to-response`,
-;;;; `render-with-before-render`, `ResponseAdapter`, RFC 9110 `negotiate-representation`),
-;;;; plus `#:mer-html` response helpers backed strictly by Rust `crates/effect_html`.
+;;;; Pyramid Pluggable Renderer Protocol (`RendererInput`, `MerRenderer`, `NamedRenderer :r`,
+;;;; `RendererRegistry :r` with 8 built-in renderers, `render-to-response`,
+;;;; `render-with-before-render`, `ResponseAdapter :r :a`, RFC 9110 `negotiate-representation`),
+;;;; producing `ring:RingResponse :r`, plus `#:mer-html` response helpers backed strictly by Rust.
 
 (cl:in-package #:mer)
 
@@ -19,16 +19,16 @@
   (:value   :string)
   (:globals (:list (:tuple :string :string))))
 
-(eff:def-record NamedRenderer (:prefix named-renderer :make %make-named-renderer)
+(eff:def-record (NamedRenderer :r) (:prefix named-renderer :make %make-named-renderer)
   (:name :string)
-  (:fn   (RendererInput -> (Result MerError MerResponse))))
+  (:fn   (RendererInput -> (Result MerError (ring:RingResponse :r)))))
 
-(eff:def-record RendererRegistry (:prefix %rr :accessors cl:nil)
-  (:entries (:list NamedRenderer)))
+(eff:def-record (RendererRegistry :r) (:prefix %rr :accessors cl:nil)
+  (:entries (:list (NamedRenderer :r))))
 
-(eff:def-record (ResponseAdapter :a) (:prefix response-adapter :make %make-response-adapter :accessors cl:nil)
+(eff:def-record (ResponseAdapter :r :a) (:prefix response-adapter :make %make-response-adapter :accessors cl:nil)
   (:name    :string)
-  (:convert (:a -> (Result MerError MerResponse))))
+  (:convert (:a -> (Result MerError (ring:RingResponse :r)))))
 
 (cl:defmacro renderer-input (cl:&rest opts)
   "Data-driven Clojure/Malli builder for `RendererInput`:
@@ -139,7 +139,7 @@
   ;; Typed Pyramid Render Payload (Deferred into `rendered` Deriver After `BeforeRender`)
 
   (define-type (RenderPayload :r)
-    (RenderDeferred (Void -> (eff:Effect :r MerError MerResponse)))
+    (RenderDeferred (Void -> (eff:Effect :r MerError (ring:RingResponse :r))))
     (RenderTextValue String))
 
   (declare request-in-rendered-deriver? ((MerRequest :ctx) -> Boolean))
@@ -185,56 +185,63 @@
       ((Some raw) (lisp (-> UFix) (raw) (cl:if (cl:and (cl:integerp raw) (cl:> raw 0)) raw 0)))
       ((None)     0)))
 
+  (declare %ring-ct-response (U16 * String * String -> (ring:RingResponse :r)))
+  (define (%ring-ct-response code ct text)
+    (ring:%build-ring-response code
+                               (singleton (srv:make-header-pair "content-type" ct))
+                               (ring:BodyText text)
+                               None Nil))
+
   (declare render-json-payload-now
-           ((eff:HasRuntime :r) (eff:JsonEncode :a) => (MerRequest :ctx) * :a -> (eff:Effect :r MerError MerResponse)))
+           ((eff:HasRuntime :r) (eff:JsonEncode :a)
+            => (MerRequest :ctx) * :a -> (eff:Effect :r MerError (ring:RingResponse :r))))
   (define (render-json-payload-now req payload)
-    "Encode `payload` as HTTP JSON using `req`'s verified JSON budget (or auto-sized regional writer)."
+    "Encode `payload` as HTTP JSON via Rust regional `JsonWriter` into a `ring:RingResponse`."
     (let ((cap (%req-budget-or-auto req "mer:cfg:max-json-bytes")))
-      (if (> cap 0)
-          (response-json 200 cap payload)
-          (eff:eff-map
-           (fn (encoded)
-             (%make-mer-response 200 "application/json; charset=utf-8" Nil
-                                 (eff:octets-from-string encoded) srv:+response-flag-none+))
-           (eff:eff-map-error
-            (fn (e) (status-code->mer-error (eff:runtime-error->status e) (eff:runtime-error-message e)))
+      (eff:eff-map
+       (fn (encoded) (%ring-ct-response 200 "application/json; charset=utf-8" encoded))
+       (eff:eff-map-error
+        (fn (e) (status-code->mer-error (eff:runtime-error->status e) (eff:runtime-error-message e)))
+        (if (> cap 0)
+            (eff:json-encode-string cap payload)
             (eff:json-encode payload))))))
 
   (declare render-html-payload-now
-           (eff:HasHtml :r => (MerRequest :ctx) * (html:HtmlSink -> (eff:Effect :r html:HtmlError Unit))
-            -> (eff:Effect :r MerError MerResponse)))
+           (eff:HasHtml :r
+            => (MerRequest :ctx) * (html:HtmlSink -> (eff:Effect :r html:HtmlError Unit))
+            -> (eff:Effect :r MerError (ring:RingResponse :r))))
   (define (render-html-payload-now _req render-fn)
-    "Render typed `def-html` / `def-page` node into HTTP HTML via auto-sized regional `HtmlSink`."
+    "Render typed `def-html` / `def-page` node via Rust regional `HtmlSink` into a `ring:RingResponse`."
     (eff:eff-map
-     (fn (html-str) (response-html 200 html-str))
+     (fn (html-str) (%ring-ct-response 200 "text/html; charset=utf-8" html-str))
      (eff:eff-map-error
       (fn (e) (status-code->mer-error (html:html-error->status e) (html:html-error-message e)))
       (html:render-html-to-string render-fn))))
 
   ;; MerRenderer Typeclass & RendererRegistry ----------------------------------
 
-  (define-class (MerRenderer :ren)
+  (define-class (MerRenderer :ren :r (:ren -> :r))
     (renderer-name (:ren -> String))
-    (render-value (:ren * RendererInput -> (Result MerError MerResponse))))
+    (render-value (:ren * RendererInput -> (Result MerError (ring:RingResponse :r)))))
 
-  (define-instance (MerRenderer NamedRenderer)
+  (define-instance (MerRenderer (NamedRenderer :r) :r)
     (define (renderer-name ren) (.name ren))
     (define (render-value ren input) ((.fn ren) input)))
 
   ;; RendererRegistry & 8 Built-In MER Renderers -------------------------------
 
-  (declare empty-renderer-registry (Void -> RendererRegistry))
+  (declare empty-renderer-registry (Void -> (RendererRegistry :r)))
   (define (empty-renderer-registry) (RendererRegistry Nil))
 
-  (declare %find-named-renderer (String * (List NamedRenderer) -> (Optional NamedRenderer)))
+  (declare %find-named-renderer (String * (List (NamedRenderer :r)) -> (Optional (NamedRenderer :r))))
   (define (%find-named-renderer name entries)
     (eff:find-key .name name entries))
 
-  (declare registry-find-renderer (RendererRegistry * String -> (Optional NamedRenderer)))
+  (declare registry-find-renderer ((RendererRegistry :r) * String -> (Optional (NamedRenderer :r))))
   (define (registry-find-renderer reg name)
     (%find-named-renderer name (.entries reg)))
 
-  (declare registry-add-renderer (RendererRegistry * NamedRenderer -> (Result MerError RendererRegistry)))
+  (declare registry-add-renderer ((RendererRegistry :r) * (NamedRenderer :r) -> (Result MerError (RendererRegistry :r))))
   (define (registry-add-renderer reg ren)
     (let ((name (.name ren)))
       (cond
@@ -245,7 +252,7 @@
         (True
          (Ok (RendererRegistry (Cons ren (.entries reg))))))))
 
-  (declare %replace-named-renderer (NamedRenderer * (List NamedRenderer) -> (List NamedRenderer)))
+  (declare %replace-named-renderer ((NamedRenderer :r) * (List (NamedRenderer :r)) -> (List (NamedRenderer :r))))
   (define (%replace-named-renderer ren entries)
     (match entries
       ((Nil) (singleton ren))
@@ -254,41 +261,42 @@
            (Cons ren rest)
            (Cons head (%replace-named-renderer ren rest))))))
 
-  (declare registry-override-renderer (RendererRegistry * NamedRenderer -> (Result MerError RendererRegistry)))
+  (declare registry-override-renderer ((RendererRegistry :r) * (NamedRenderer :r) -> (Result MerError (RendererRegistry :r))))
   (define (registry-override-renderer reg ren)
     (if (eff:str-empty? (.name ren))
         (Err (HttpInternalServerError "registry-override-renderer: renderer name must not be empty"))
         (Ok (RendererRegistry (%replace-named-renderer ren (.entries reg))))))
 
-  (declare %render-text-builtin (RendererInput -> (Result MerError MerResponse)))
-  (define (%render-text-builtin input) (Ok (response-ok (.value input))))
-  (declare %render-html-builtin (RendererInput -> (Result MerError MerResponse)))
-  (define (%render-html-builtin input) (Ok (response-html 200 (.value input))))
+  (declare %render-text-builtin (RendererInput -> (Result MerError (ring:RingResponse :r))))
+  (define (%render-text-builtin input)
+    (Ok (%ring-ct-response 200 "text/plain; charset=utf-8" (.value input))))
 
-  (declare %render-html-stream-builtin (RendererInput -> (Result MerError MerResponse)))
+  (declare %render-html-builtin (RendererInput -> (Result MerError (ring:RingResponse :r))))
+  (define (%render-html-builtin input)
+    (Ok (%ring-ct-response 200 "text/html; charset=utf-8" (.value input))))
+
+  (declare %render-html-stream-builtin (RendererInput -> (Result MerError (ring:RingResponse :r))))
   (define (%render-html-stream-builtin input)
-    (Ok (%make-mer-response 200 "text/html; charset=utf-8" Nil
-                            (eff:octets-from-string (.value input))
-                            srv:+response-flag-stream+)))
+    (Ok (%ring-ct-response 200 "text/html; charset=utf-8" (.value input))))
 
-  (declare %render-datastar-sse-builtin (RendererInput -> (Result MerError MerResponse)))
+  (declare %render-datastar-sse-builtin (RendererInput -> (Result MerError (ring:RingResponse :r))))
   (define (%render-datastar-sse-builtin input)
-    (Ok (%make-mer-response 200 "text/event-stream; charset=utf-8"
-                            (singleton (srv:make-header-pair "Cache-Control" "no-cache"))
-                            (eff:octets-from-string (.value input))
-                            srv:+response-flag-sse+)))
+    (Ok (ring:%build-ring-response
+         200
+         (make-list (srv:make-header-pair "content-type" "text/event-stream; charset=utf-8")
+                    (srv:make-header-pair "cache-control" "no-cache"))
+         (ring:BodyText (.value input))
+         None Nil)))
 
-  (declare %render-json-builtin (RendererInput -> (Result MerError MerResponse)))
+  (declare %render-json-builtin (RendererInput -> (Result MerError (ring:RingResponse :r))))
   (define (%render-json-builtin input)
     (let ((payload (.value input)))
       (if (eff:str-empty? payload)
           (Err (HttpInternalServerError
                 "json renderer: empty JSON payload (serialize strictly via effect:json-encode)"))
-          (Ok (%make-mer-response 200 "application/json; charset=utf-8" Nil
-                                  (eff:octets-from-string payload)
-                                  srv:+response-flag-none+)))))
+          (Ok (%ring-ct-response 200 "application/json; charset=utf-8" payload)))))
 
-  (declare default-renderer-registry (Void -> RendererRegistry))
+  (declare default-renderer-registry (Void -> (RendererRegistry :r)))
   (define (default-renderer-registry)
     (RendererRegistry
      (make-list
@@ -304,7 +312,7 @@
 
   ;; Direct Rendering & BeforeRender Dispatch ----------------------------------
 
-  (declare render-to-response (RendererRegistry * String * RendererInput -> (eff:Effect :r MerError MerResponse)))
+  (declare render-to-response ((RendererRegistry :r) * String * RendererInput -> (eff:Effect :r MerError (ring:RingResponse :r))))
   (define (render-to-response reg name input)
     (do
       (ren <- (eff:eff-from-optional
@@ -328,7 +336,9 @@
                   (lisp (-> String) (pair) (cl:cdr pair))))
          (lisp (-> (List eff:RawVal)) (bag) (%mer-globals-bag-entries bag))))
 
-  (declare render-with-before-render (RendererRegistry * (List (SubscriberEntry :r)) * (MerRequest :ctx) * String * RendererInput -> (eff:Effect :r MerError MerResponse)))
+  (declare render-with-before-render
+           ((RendererRegistry :r) * (List (SubscriberEntry :r)) * (MerRequest :ctx) * String * RendererInput
+            -> (eff:Effect :r MerError (ring:RingResponse :r))))
   (define (render-with-before-render reg subscribers req name input)
     (do
       (globals-bag <-
@@ -369,18 +379,18 @@
 
   ;; Built-in Pyramid JSON Error Exception View (`{"error": "..."}`) -----------
 
-  (declare json-error-exception-view ((MerRequest :ctx) * MerError -> (eff:Effect MerEnv MerError MerResponse)))
+  (declare json-error-exception-view ((MerRequest :ctx) * MerError -> (eff:Effect MerEnv MerError (ring:RingResponse MerEnv))))
   (define (json-error-exception-view req err)
     "Pyramid built-in JSON `EXCVIEW` exception view encoding `{\"error\": message}` via Rust `JsonWriter`."
     (let ((st (mer-error-status err))
           (msg (mer-error-message err)))
       (eff:eff-map
-       (fn (resp) (response-with-status resp st))
+       (fn (resp) (ring:response-with-status resp st))
        (render-json-payload-now req (%MerErrorJson msg)))))
 
   ;; ResponseAdapter & RFC 9110 Content Negotiation ----------------------------
 
-  (declare adapt-to-response ((ResponseAdapter :a) * :a -> (eff:Effect :r MerError MerResponse)))
+  (declare adapt-to-response ((ResponseAdapter :r :a) * :a -> (eff:Effect :r MerError (ring:RingResponse :r))))
   (define (adapt-to-response adapter value)
     (eff:eff-from-result ((.convert adapter) value)))
 
@@ -410,18 +420,31 @@
     (mer:status-code->mer-error (effect-html:html-error->status err) (effect-html:html-error-message err)))
 
   (define (%sse-response sse-frame)
-    (mer::%make-mer-response
-     200 "text/event-stream; charset=utf-8"
-     (singleton (srv:make-header-pair "Cache-Control" "no-cache"))
-     (eff:octets-from-string sse-frame) srv:+response-flag-sse+))
+    (ring:%build-ring-response
+     200
+     (make-list (srv:make-header-pair "content-type" "text/event-stream; charset=utf-8")
+                (srv:make-header-pair "cache-control" "no-cache"))
+     (ring:BodyText sse-frame)
+     None Nil))
 
-  (declare render-html-response (eff:HasHtml :r => U16 * (HtmlSink -> (eff:Effect :r HtmlError Unit)) -> (eff:Effect :r mer:MerError mer:MerResponse)))
+  (declare render-html-response
+           (eff:HasHtml :r
+            => U16 * (HtmlSink -> (eff:Effect :r HtmlError Unit))
+            -> (eff:Effect :r mer:MerError (ring:RingResponse :r))))
   (define (render-html-response status render-fn)
     (eff:eff-map
-     (fn (html-str) (mer:response-html status html-str))
+     (fn (html-str)
+       (ring:%build-ring-response
+        status
+        (singleton (srv:make-header-pair "content-type" "text/html; charset=utf-8"))
+        (ring:BodyText html-str)
+        None Nil))
      (eff:eff-map-error %html-error->mer-error (render-html-to-string render-fn))))
 
-  (declare render-datastar-patch-response (eff:HasHtml :r => String * DatastarMode * (HtmlSink -> (eff:Effect :r HtmlError Unit)) -> (eff:Effect :r mer:MerError mer:MerResponse)))
+  (declare render-datastar-patch-response
+           (eff:HasHtml :r
+            => String * DatastarMode * (HtmlSink -> (eff:Effect :r HtmlError Unit))
+            -> (eff:Effect :r mer:MerError (ring:RingResponse :r))))
   (define (render-datastar-patch-response selector mode render-fn)
     (eff:eff-map
      %sse-response
@@ -433,7 +456,9 @@
             (_ <- (render-fn sink))
             (datastar-patch-elements sink selector mode)))))))
 
-  (declare render-datastar-signals-response ((eff:HasHtml :r) (eff:JsonEncode :a) => :a -> (eff:Effect :r mer:MerError mer:MerResponse)))
+  (declare render-datastar-signals-response
+           ((eff:HasHtml :r) (eff:JsonEncode :a)
+            => :a -> (eff:Effect :r mer:MerError (ring:RingResponse :r))))
   (define (render-datastar-signals-response signals)
     (eff:eff-map
      %sse-response

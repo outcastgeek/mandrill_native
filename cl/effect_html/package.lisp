@@ -88,6 +88,7 @@
    #:html-sink-close-tag
    #:html-sink-checkpoint
    #:html-sink-rollback
+   #:html-doctype
 
    ;; Out-of-Order HTML5 DSD Suspense & Datastar v1 SSE (`types.lisp`)
    #:html-suspense-begin

@@ -66,7 +66,12 @@
        (lisp (-> (List (Tuple String String))) (info mk-tup)
          (cl:mapcar (cl:lambda (p) (coalton:call-coalton-function mk-tup (cl:car p) (cl:cdr p)))
                     (ffi:http-request-snapshot-info-captures info)))
-       (%ensure-simple-octets (lisp (-> eff:RawVal) (info) (ffi:http-request-snapshot-info-body info))))))
+       (%ensure-simple-octets (lisp (-> eff:RawVal) (info) (ffi:http-request-snapshot-info-body info)))
+       (lisp (-> U16) (info) (ffi:http-request-snapshot-info-server-port info))
+       (lisp (-> Boolean) (info) (cl:not (cl:null (ffi:http-request-snapshot-info-is-websocket info))))
+       (lisp (-> Boolean) (info) (cl:not (cl:null (ffi:http-request-snapshot-info-secure-transport info))))
+       (lisp (-> String) (info) (ffi:http-request-snapshot-info-remote-addr info))
+       (lisp (-> String) (info) (ffi:http-request-snapshot-info-protocol info)))))
 
   (define (%not-found->none eff-op)
     (eff:eff-catch-all
@@ -461,12 +466,27 @@
 
 ;; Full-duplex RFC 6455 WebSocket outbound frames ------------------------------
 
-(eff:def-ffi-effect ws-send-text ((conn-id U64) (text String) -> Unit)
+(eff:def-ffi-effect server-ws-send-text ((conn-id U64) (text String) -> Unit)
   :cap eff:HasRuntime :handle eff:runtime-handle
-  :err ServerError :err-fn server-error-from-status :ctx "ws-send-text" :status t
+  :err ServerError :err-fn server-error-from-status :ctx "server-ws-send-text" :status t
   :lisp (ffi:ws-send-text rt-raw conn-id text))
 
-(eff:def-ffi-effect ws-close ((conn-id U64) (close-code U16) (reason String) -> Unit)
+(eff:def-ffi-effect server-ws-send-bytes ((conn-id U64) (data eff:Octets) -> Unit)
   :cap eff:HasRuntime :handle eff:runtime-handle
-  :err ServerError :err-fn server-error-from-status :ctx "ws-close" :status t
+  :err ServerError :err-fn server-error-from-status :ctx "server-ws-send-bytes" :status t
+  :lisp (ffi:ws-send-bytes rt-raw conn-id data))
+
+(eff:def-ffi-effect ws-send-ping ((conn-id U64) (data eff:Octets) -> Unit)
+  :cap eff:HasRuntime :handle eff:runtime-handle
+  :err ServerError :err-fn server-error-from-status :ctx "ws-send-ping" :status t
+  :lisp (ffi:ws-send-ping rt-raw conn-id data))
+
+(eff:def-ffi-effect ws-send-pong ((conn-id U64) (data eff:Octets) -> Unit)
+  :cap eff:HasRuntime :handle eff:runtime-handle
+  :err ServerError :err-fn server-error-from-status :ctx "ws-send-pong" :status t
+  :lisp (ffi:ws-send-pong rt-raw conn-id data))
+
+(eff:def-ffi-effect server-ws-close ((conn-id U64) (close-code U16) (reason String) -> Unit)
+  :cap eff:HasRuntime :handle eff:runtime-handle
+  :err ServerError :err-fn server-error-from-status :ctx "server-ws-close" :status t
   :lisp (ffi:ws-close rt-raw conn-id close-code reason))

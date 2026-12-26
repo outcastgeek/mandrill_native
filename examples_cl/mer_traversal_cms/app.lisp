@@ -8,12 +8,12 @@
 
 (def-app *cms-app*
   (:budget
-    :memory (bytes 64 mb) :process-bytes (bytes 16 mb)
-    :workers 2 :max-concurrency 64 :panic-message-bytes (bytes 256 b)
+    :memory (bytes 256 mb) :process-bytes (bytes 16 mb)
+    :workers 2 :max-concurrency 16 :panic-message-bytes (bytes 256 b)
     :event-ring (:producers 16 :takers 4 :bytes (bytes 4 mb))
-    :tokio (:blocking-admission 32)
-    :server-pct 20 :html-pct 20 :sql-pct 20
-    :identity-pct 15 :web-pct 15 :cms-pct 10)
+    :tokio (:blocking-admission 16)
+    :server-pct 38 :html-pct 14 :sql-pct 16
+    :identity-pct 12 :web-pct 10 :cms-pct 10)
   (:settings
     :sql-tx-mode :concurrent
     :app-name    "mer_traversal_cms")
@@ -47,11 +47,16 @@
   (:traverser    cms-traverse)
   (:root-context cms-default-context)
   (:exceptions
-    (:not-found cms-not-found-view)
-    (:forbidden cms-forbidden-view))
+    (:not-found    cms-not-found-view)
+    (:unauthorized cms-unauthorized-view)
+    (:forbidden    cms-forbidden-view))
   (:permissions :view :edit :delete)
   (:includes
-    (:module cms:mer-extension :prefix "/admin/cms"))
+    (:module cms:mer-extension
+     :prefix    "/admin/cms"
+     :extension cms-admin-ext
+     :store     cms-admin-store
+     :layout    cms-admin-layout))
 
   ;; Public Workspace, Auth, Search MultiView, & DSD Suspense Stream
   (:route :home   "/"       :get  home-view        :public True :renderer :html)

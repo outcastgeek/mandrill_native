@@ -257,8 +257,8 @@
 
 (defparameter *workspace-public-packages*
   '("EFFECT" "EFFECT-BUDGET" "EFFECT-TOKIO" "EFFECT-RAYON"
-    "EFFECT-TRACING" "EFFECT-OTEL" "EFFECT-SERVER" "EFFECT-HTML"
-    "EFFECT-SQL" "EFFECT-SERVER-IDENTITY" "EFFECT-SERVER-WEB" "EFFECT-CMS"
+    "EFFECT-TRACING" "EFFECT-OTEL" "EFFECT-SERVER" "EFFECT-RING"
+    "EFFECT-HTML" "EFFECT-SQL" "EFFECT-SERVER-IDENTITY" "EFFECT-SERVER-WEB" "EFFECT-CMS"
     "MER" "MER-DB" "MER-HTML" "MER-I18N" "MER-VITE" "MER-CLI" "MER-TESTING"
     "MER/DSL"))
 
@@ -421,9 +421,19 @@
                  ;; (h) `effect-budget:kb`/`mb` duplicating `effect:bytes`
                  (when (and (string= pname "EFFECT-BUDGET") (member name '("KB" "MB") :test #'string=))
                    (record-violation :unit-synonym fq "Duplicates `effect:bytes` compile-time unit"))
-                 ;; (i) Legacy `DEF-VIEW` / `CSP-NONCE-META` conflict
-                 (when (member name '("DEF-VIEW" "CSP-NONCE-META") :test #'string=)
-                   (record-violation :legacy-synonym fq "Superseded legacy form (delete and unify on single canonical form)"))
+                 ;; (i) Legacy `DEF-VIEW` / `CSP-NONCE-META` / retired pre-Ring MER response & request verbs
+                 (when (or (member name '("DEF-VIEW" "CSP-NONCE-META"
+                                          "MER-LIFT" "HTML-OK" "HTML-STATUS" "TEXT-OK"
+                                          "REDIRECT-RESPONSE" "RENDER-JSON" "RENDER-DATASTAR-SSE"
+                                          "STREAM-SUSPENSE-RESPONSE" "WITH-HEADER" "WITH-HEADERS" "WITH-STATUS"
+                                          "MER-RESPONSE" "RESPONSE-OK" "RESPONSE-TEXT" "RESPONSE-HTML"
+                                          "RESPONSE-JSON" "RESPONSE-REDIRECT" "RESPONSE-ALREADY-STREAMED")
+                                   :test #'string=)
+                           (and (member pname '("MER" "MER/DSL") :test #'string=)
+                                (member name '("RESP" "MERRESPONSE" "REQ-ID" "REQ-PATH" "REQ-CONTEXT"
+                                               "REQ-CSP-NONCE" "MATCH-PARAM" "QUERY-PARAM")
+                                        :test #'string=)))
+                   (record-violation :legacy-synonym fq "Superseded legacy form (use canonical cl/effect_ring keywordized maps & get/assoc)"))
                  ;; (j) Schedule procedural verbs beside `SCHEDULE-SPEC`
                  (when (and (string= pname "EFFECT")
                             (member name '("SCHEDULE-RECURS" "SCHEDULE-ONCE" "SCHEDULE-FOREVER"
@@ -728,6 +738,7 @@
         (let* ((top-items (%list-items top))
                (top-head  (and top-items (%sym-name (first top-items))))
                (in-def-app (string= top-head "DEF-APP"))
+               (in-route-table (member top-head '("DEF-APP" "DEF-MODULE" "DEF-ROUTES") :test #'string=))
                (in-vite    (string= top-head "DEF-VITE-MANIFEST")))
           (when top-head
             ;; 0. Static package export audit on ANY consumer project's `(defpackage ...)`
@@ -841,7 +852,7 @@
                   (when (some (lambda (frag) (search frag sv :test #'char-equal)) *raw-html-fragments*)
                     (record-violation :hardcoded-html rel
                                       (format nil "Raw HTML string literal ~S in app/project" sv)))
-                  (when (and (not in-def-app) (not in-vite)
+                  (when (and (not in-route-table) (not in-vite)
                              (some (lambda (pfx)
                                      (or (string= sv pfx) (%starts-with-p sv pfx)))
                                    *hardcoded-internal-prefixes*))
@@ -880,6 +891,17 @@
                   (when (string= head "IDENTITY-ADD-ROLE-CLAIM-RAW")
                     (record-violation :leaked-raw-ffi-cap rel
                                       "Calls `identity-add-role-claim-raw` (use unsized `identity-add-role-claim`)"))
+                  ;; Retired pre-Ring MER verbs forbidden in consumer applications
+                  (when (member head '("MER-LIFT" "HTML-OK" "HTML-STATUS" "TEXT-OK"
+                                       "REDIRECT-RESPONSE" "RENDER-JSON" "RENDER-DATASTAR-SSE"
+                                       "STREAM-SUSPENSE-RESPONSE" "WITH-HEADER" "WITH-HEADERS" "WITH-STATUS"
+                                       "RESPONSE-OK" "RESPONSE-TEXT" "RESPONSE-HTML" "RESPONSE-JSON"
+                                       "RESPONSE-REDIRECT" "RESPONSE-ALREADY-STREAMED"
+                                       "REQ-ID" "REQ-PATH" "REQ-CONTEXT" "REQ-CSP-NONCE"
+                                       "MATCH-PARAM" "QUERY-PARAM")
+                                :test #'string=)
+                    (record-violation :retired-mer-verb rel
+                                      (format nil "Retired pre-Ring verb `~A` (use Ring bare response maps, `get`/`get-in`/`assoc-in`, and transparent `<-` lifting)" head)))
                   (when (and (string= head "WHEN-HTML")
                              (>= (length items) 2)
                              (let ((c (%list-items (second items))))
@@ -997,6 +1019,77 @@
     (dolist (f (%walk-files dir "ct"))
       (record-violation :legacy-ct-file (%rel-path f) "Forbidden `.ct` extension (use `.lisp`)"))))
 
+(defun %formal-file-p (rel)
+  (or (%starts-with-p rel "cl/formal/")
+      (search "/formal/kernels/" rel)
+      (search "/formal/models/" rel)))
+
+(defun %check-formal-books (formal-files non-formal-lib-files app-files scan-roots)
+  "Enforce ACL2 formal-verification soundness & strict boundary isolation:
+   1. Zero proof cheats (`skip-proofs`, `skip-proofs-okp`, unauthorized `defttag`, or `:program` in kernels)
+      across all `cl/formal/` books and `.acl2` portcullis files.
+   2. Zero ACL2 leakage (`mandrill-formal-models`, `defthm`, `include-book`, `in-theory`, `encapsulate`,
+      `mbe`, `skip-proofs`, `defttag`, `certify-book`) into consumer apps or non-formal CL/Coalton modules."
+  ;; 1a. Audit all `.lisp` formal books
+  (dolist (file formal-files)
+    (let* ((rel (%rel-path file))
+           (is-compat (%ends-with-p rel "kernel-compat.lisp"))
+           (is-kernel (not (null (search "/formal/kernels/" rel))))
+           (forms (%read-forms file)))
+      (unless is-compat
+        (dolist (top forms)
+          (%walk-ast
+           top
+           (lambda (node)
+             (let* ((items (%list-items node))
+                    (head  (and items (%sym-name (first items)))))
+               (when head
+                 (when (member head '("SKIP-PROOFS" "SKIP-PROOFS-OKP" "DEFTTAG") :test #'string=)
+                   (record-violation :formal-proof-cheat rel
+                                     (format nil "Forbidden ACL2 proof cheat / trust tag `~A` in formal book" head))))
+               (when (and is-kernel (consp node) (eq (first node) :kw)
+                          (string= (second node) ":PROGRAM"))
+                 (record-violation :formal-proof-cheat rel
+                                   "Executable formal kernel uses `:program` mode (must be `:logic` + `:verify-guards t`)"))))
+           :skip-unit-ints t
+           :skip-docstrings t)))))
+  ;; 1b. Audit all `.acl2` / `.lsp` formal configuration files for `:ttags` or `skip-proofs`
+  (dolist (dir scan-roots)
+    (dolist (ext '("acl2" "lsp"))
+      (dolist (f (%walk-files dir ext))
+        (let ((rel (%rel-path f)))
+          (when (%formal-file-p rel)
+            (let ((text (string-downcase (%read-file-text f))))
+              (when (or (search "skip-proofs" text)
+                        (search "defttag" text)
+                        (search ":ttags" text))
+                (record-violation :formal-proof-cheat rel
+                                  "Forbidden `skip-proofs`, `defttag`, or `:ttags` in ACL2 certification config"))))))))
+  ;; 2. Zero ACL2 leakage into non-formal CL libraries & consumer applications
+  (let ((banned-acl2-forms '("DEFTHM" "DEFTHMD" "INCLUDE-BOOK" "IN-THEORY"
+                             "ENCAPSULATE" "MBE" "SKIP-PROOFS" "SKIP-PROOFS-OKP"
+                             "DEFTTAG" "CERTIFY-BOOK")))
+    (dolist (file (append non-formal-lib-files app-files))
+      (let* ((rel (%rel-path file))
+             (forms (%read-forms file)))
+        (dolist (top forms)
+          (%walk-ast
+           top
+           (lambda (node)
+             (let* ((items (%list-items node))
+                    (head  (and items (%sym-name (first items))))
+                    (raw-sym (and (consp node) (eq (first node) :sym) (second node)))
+                    (raw-str (%str-val node)))
+               (when (and head (member head banned-acl2-forms :test #'string=))
+                 (record-violation :acl2-leakage rel
+                                   (format nil "Forbidden ACL2 proof form `~A` outside `cl/formal/`" head)))
+               (when (or (and raw-sym (search "MANDRILL-FORMAL-MODELS" raw-sym))
+                         (and raw-str (search "MANDRILL-FORMAL-MODELS" (string-upcase raw-str))))
+                 (record-violation :acl2-leakage rel
+                                   "Forbidden reference to proof-only package `MANDRILL-FORMAL-MODELS` outside `cl/formal/`"))))
+           :skip-unit-ints t
+           :skip-docstrings t))))))
+
 ;;; 6. Runner -----------------------------------------------------------------
 
 (defun run-trivium-gate (&optional (argv sb-ext:*posix-argv*))
@@ -1023,23 +1116,26 @@
              (remove-duplicates
               (mapcan (lambda (d) (%walk-files d "lisp")) scan-roots)
               :test #'equal :key #'namestring))
-           (lib-files  nil)
-           (test-files nil)
-           (app-files  nil)
-           (app-dirs   nil))
+           (lib-files    nil)
+           (formal-files nil)
+           (test-files   nil)
+           (app-files    nil)
+           (app-dirs     nil))
       ;; Classify every discovered `.lisp` file automatically (zero hardcoded project list!)
       (dolist (f all-lisp-files)
         (let ((rel (%rel-path f)))
           (cond
+            ((%formal-file-p rel) (push f formal-files))
             ((%test-or-build-file-p rel f) (push f test-files))
             ((%lib-file-p rel extra-lib-prefixes) (push f lib-files))
             (t
              (push f app-files)
              (pushnew (%top-dir-of rel) app-dirs :test #'string=)))))
-      (setf lib-files  (nreverse lib-files)
-            test-files (nreverse test-files)
-            app-files  (nreverse app-files)
-            app-dirs   (sort app-dirs #'string<))
+      (setf lib-files    (nreverse lib-files)
+            formal-files (nreverse formal-files)
+            test-files   (nreverse test-files)
+            app-files    (nreverse app-files)
+            app-dirs     (sort app-dirs #'string<))
 
       ;; Register all discovered ASDF trees and load core framework packages when present
       (asdf:initialize-source-registry
@@ -1056,15 +1152,17 @@
           (%check-package-equivocations public-packages)
           (%check-package-grammar-explosion public-packages (append test-files app-files)))
         (%check-cl-libraries public-packages lib-files test-files app-files)
-        (%check-consumer-apps app-files))
+        (%check-consumer-apps app-files)
+        (%check-formal-books formal-files lib-files app-files scan-roots))
 
       (let ((ordered (nreverse *violations*))
             (counts  (make-hash-table :test 'eq)))
         (dolist (v ordered)
           (incf (gethash (first v) counts 0)))
         (format t "~%=== Mandrill Extreme Trivium + Clojure Data/FP + LOL Automated Gate ===~%")
-        (format t "Scope: ~D library file(s), ~D app/project file(s) (~{~A~^, ~}), ~D test/build file(s)~%"
+        (format t "Scope: ~D library file(s), ~D formal book(s), ~D app/project file(s) (~{~A~^, ~}), ~D test/build file(s)~%"
                 (length lib-files)
+                (length formal-files)
                 (length app-files)
                 (or app-dirs '("none"))
                 (length test-files))

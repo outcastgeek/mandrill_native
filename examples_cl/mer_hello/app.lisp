@@ -23,8 +23,10 @@
 
 (def-handler home (req)
   (hello-href <- (url-path req :hello :name "world"))
-  (resp <- (html-ok req (hello-page "Hello from MER on SBCL + Coalton!" hello-href)))
-  (pure (with-header resp :x-greet-link hello-href)))
+  (:status 200
+   :headers (:x-greet-link hello-href)
+   :html (hello-page "Hello from MER on SBCL + Coalton!" hello-href)))
 
 (def-handler hello (req)
-  (text-ok (cat "Hello, " (opt-or "world" (match-param req "name")) "!")))
+  (:status 200
+   :body (cat "Hello, " (get-in req (:path-params :name) "world") "!")))

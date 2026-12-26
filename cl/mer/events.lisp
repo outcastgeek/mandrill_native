@@ -18,13 +18,13 @@
     EvtBeforeRender
     EvtNewResponse)
 
-  (define-type MerLifecycleEvent
+  (define-type (MerLifecycleEvent :r)
     (ApplicationCreatedEvent String)
     (NewRequestEvent (MerRequest eff:RawVal))
     (BeforeTraversalEvent (MerRequest eff:RawVal))
     (ContextFoundEvent (MerRequest eff:RawVal))
     (BeforeRenderEvent (MerRequest eff:RawVal) String eff:RawVal)
-    (NewResponseEvent (MerRequest eff:RawVal) MerResponse))
+    (NewResponseEvent (MerRequest eff:RawVal) (ring:RingResponse :r)))
 
   (define (%lifecycle-event-kind ev)
     (match ev
@@ -39,12 +39,12 @@
   (:event-kind MerEventKind)
   (:name       :string)
   (:predicates (:list ViewPredicate))
-  (:handler    (MerLifecycleEvent -> (eff:Effect :r MerError Unit))))
+  (:handler    ((MerLifecycleEvent :r) -> (eff:Effect :r MerError Unit))))
 
 (coalton-toplevel
 
   (declare make-subscriber-entry
-           (MerEventKind * String * (MerLifecycleEvent -> (eff:Effect :r MerError Unit)) -> (SubscriberEntry :r)))
+           (MerEventKind * String * ((MerLifecycleEvent :r) -> (eff:Effect :r MerError Unit)) -> (SubscriberEntry :r)))
   (define (make-subscriber-entry kind name handler)
     (make-subscriber-entry-with-predicates kind name Nil handler)))
 
@@ -102,7 +102,7 @@
          ((None)     False)
          ((Some req) (evaluate-view-predicates preds req))))))
 
-  (declare %notify-loop (MerEventKind * (List (SubscriberEntry :r)) * MerLifecycleEvent -> (eff:Effect :r MerError Unit)))
+  (declare %notify-loop (MerEventKind * (List (SubscriberEntry :r)) * (MerLifecycleEvent :r) -> (eff:Effect :r MerError Unit)))
   (define (%notify-loop target-kind subs ev)
     (match subs
       ((Nil) (eff:eff-unit))
@@ -114,6 +114,6 @@
              (%notify-loop target-kind rest ev))
            (%notify-loop target-kind rest ev)))))
 
-  (declare notify-subscribers ((List (SubscriberEntry :r)) * MerLifecycleEvent -> (eff:Effect :r MerError Unit)))
+  (declare notify-subscribers ((List (SubscriberEntry :r)) * (MerLifecycleEvent :r) -> (eff:Effect :r MerError Unit)))
   (define (notify-subscribers subs ev)
     (%notify-loop (%lifecycle-event-kind ev) subs ev)))

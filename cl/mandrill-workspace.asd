@@ -7,7 +7,8 @@
   :description "Umbrella ASDF workspace for the SBCL + Coalton Effect/MER server framework over libmandrill_runtime."
   :version "0.1.0"
   :license "Proprietary"
-  :depends-on ("mandrill-ffi"
+  :depends-on ("mandrill-formal-kernels"
+               "mandrill-ffi"
                "effect"
                "effect-tokio"
                "effect-rayon"
@@ -17,6 +18,7 @@
                "effect-server"
                "effect-server-identity"
                "effect-server-web"
+               "effect-ring"
                "effect-cms"
                "mer")
   :components ())
@@ -29,5 +31,7 @@
   :pathname "tests/"
   :serial t
   :components ((:file "effect-tests")
+               (:file "ring-tests")
                (:file "subsystems-cl-tests")
-               (:file "mer-tests")))
+               (:file "mer-tests")
+               (:file "formal-conformance-tests")))

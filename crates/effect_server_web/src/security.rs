@@ -60,6 +60,41 @@ impl CorsOrigin {
             .map(Self)
             .map_err(|_| WebError::Configuration("CORS origin".into()))
     }
+
+    /// Borrow the canonical validated `{scheme}://{authority}` header value.
+    #[must_use]
+    pub const fn as_header_value(&self) -> &HeaderValue {
+        &self.0
+    }
+
+    /// Borrow the canonical validated `{scheme}://{authority}` origin string.
+    ///
+    /// # Errors
+    /// Returns `WebError::Metadata` if the header value is not valid UTF-8.
+    pub fn as_str(&self) -> Result<&str, WebError> {
+        self.0
+            .to_str()
+            .map_err(|_| WebError::Metadata("CORS origin".into()))
+    }
+}
+
+/// Compute a strong RFC 9110 quoted `SHA-256` `ETag` (`"<64 lowercase hex>"`) over `bytes`.
+///
+/// # Errors
+/// Returns `WebError::Metadata` only if `headers::ETag` rejects the formatted digest.
+pub fn compute_strong_etag(bytes: &[u8]) -> Result<effect_server::native::headers::ETag, WebError> {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(bytes);
+    let mut out = String::with_capacity(digest.len() * 2 + 2);
+    out.push('"');
+    for &byte in digest.as_slice() {
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        out.push(char::from(HEX[usize::from(byte >> 4)]));
+        out.push(char::from(HEX[usize::from(byte & 0x0F)]));
+    }
+    out.push('"');
+    out.parse::<effect_server::native::headers::ETag>()
+        .map_err(|_| WebError::Metadata("ETag".into()))
 }
 /// CORS origin policy. Credentialed requests require explicit origins.
 #[derive(Clone)]
@@ -773,7 +808,10 @@ impl<E: Send + 'static, R: Send + Sync + 'static> Security<E, R> {
     /// Apply selected outer response headers using caller-provided bounded renderers.
     /// Repeated custom values replace existing names; HSTS is rendered only for
     /// checked secure transport. Header capacity failures remain typed memory errors.
-    pub(crate) fn wrap_headers_with(
+    ///
+    /// # Errors
+    /// Returns CSP/HSTS rendering errors or typed regional memory failures.
+    pub fn wrap_headers_with(
         &self,
         headers: &mut HeaderMap,
         secure_transport: bool,

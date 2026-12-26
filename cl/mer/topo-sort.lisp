@@ -65,59 +65,39 @@
       ((listp val) (mapcar normalizer val))
       (t (list (funcall normalizer val)))))
 
-  ;; Deterministic Kahn Topological Sort (Negative Proofs #11 & #12) -----------
+  ;; Deterministic Kahn Topological Sort (ACL2 Guard-Verified Kernel; Negative Proofs #11 & #12)
 
   (defun topo-sort-named-items (items &key (kind :generic))
-    "Topologically sort ITEMS (`(:name s :over (...) :under (...))`) via Kahn's algorithm.
+    "Topologically sort ITEMS (`(:name s :over (...) :under (...))`) via the ACL2
+guard-verified pure functional `mandrill-formal-kernels:topo-sort-kernel`.
 `A :over B` adds edge `A -> B`; `A :under B` adds edge `B -> A`. Signals
-`mandrill-mer-config-error` immediately on cycles or unknown dependency targets."
-    (let ((by-name (make-hash-table :test 'equal))
-          (order-index (make-hash-table :test 'equal))
-          (adj (make-hash-table :test 'equal))
-          (in-degree (make-hash-table :test 'equal))
-          (names nil))
-      (loop for item in items
-            for idx from 0
-            for name = (getf item :name)
-            do (when (gethash name by-name)
-                 (%config-error "Duplicate ~A entry ~S" kind name))
-               (setf (gethash name by-name) item
-                     (gethash name order-index) idx
-                     (gethash name adj) nil
-                     (gethash name in-degree) 0)
-               (push name names))
-      (setf names (nreverse names))
-      (labels ((add-edge (from to)
-                 (unless (gethash from by-name) (%config-error "Unknown ~A reference ~S" kind from))
-                 (unless (gethash to by-name)   (%config-error "Unknown ~A reference ~S" kind to))
-                 (when (string= from to)
-                   (case kind
-                     (:tween   (%config-error "Cycle detected in tween graph: self-dependency on ~S" from))
-                     (:deriver (%config-error "Cycle detected in view derivers: self-dependency on ~S" from))
-                     (otherwise (%config-error "Cycle detected in ~A graph: self-dependency on ~S" kind from))))
-                 (unless (member to (gethash from adj) :test #'string=)
-                   (push to (gethash from adj))
-                   (incf (gethash to in-degree)))))
-        (dolist (item items)
-          (let ((name (getf item :name)))
-            (dolist (target (getf item :over))  (add-edge name target))
-            (dolist (target (getf item :under)) (add-edge target name)))))
-      (let ((ready (loop for n in names when (zerop (gethash n in-degree)) collect n))
-            (sorted nil))
-        (labels ((insert-ready (node)
-                   (setf ready (merge 'list ready (list node)
-                                      (lambda (a b) (< (gethash a order-index) (gethash b order-index)))))))
-          (loop while ready do
-            (let ((cur (pop ready)))
-              (push (gethash cur by-name) sorted)
-              (dolist (nbr (gethash cur adj))
-                (when (zerop (decf (gethash nbr in-degree)))
-                  (insert-ready nbr))))))
-        (setf sorted (nreverse sorted))
-        (when (< (length sorted) (length items))
-          (let ((cycle-nodes (loop for n in names when (plusp (gethash n in-degree)) collect n)))
-            (case kind
-              (:tween    (%config-error "Cycle detected in tween graph involving: ~{~A~^, ~}" cycle-nodes))
-              (:deriver  (%config-error "Cycle detected in view derivers involving: ~{~A~^, ~}" cycle-nodes))
-              (otherwise (%config-error "Cycle detected in ~A graph involving: ~{~A~^, ~}" kind cycle-nodes)))))
-        sorted)))
+`mandrill-mer-config-error` immediately on duplicates, unknown targets, or cycles."
+    (let* ((by-name (mapcar (lambda (item) (cons (getf item :name) item)) items))
+           (kernel-items (mapcar (lambda (item)
+                                   (list (getf item :name)
+                                         (getf item :over)
+                                         (getf item :under)))
+                                 items))
+           (res (mandrill-formal-kernels:topo-sort-kernel kernel-items)))
+      (if (eq (car res) :ok)
+          (mapcar (lambda (name) (cdr (assoc name by-name :test #'string=)))
+                  (cadr res))
+          (let ((reason (cadr res))
+                (detail (caddr res)))
+            (case reason
+              (:duplicate
+               (%config-error "Duplicate ~A entry ~S" kind detail))
+              (:unknown-ref
+               (%config-error "Unknown ~A reference ~S" kind detail))
+              (:self-loop
+               (case kind
+                 (:tween    (%config-error "Cycle detected in tween graph: self-dependency on ~S" detail))
+                 (:deriver  (%config-error "Cycle detected in view derivers: self-dependency on ~S" detail))
+                 (otherwise (%config-error "Cycle detected in ~A graph: self-dependency on ~S" kind detail))))
+              (:cycle
+               (case kind
+                 (:tween    (%config-error "Cycle detected in tween graph involving: ~{~A~^, ~}" detail))
+                 (:deriver  (%config-error "Cycle detected in view derivers involving: ~{~A~^, ~}" detail))
+                 (otherwise (%config-error "Cycle detected in ~A graph involving: ~{~A~^, ~}" kind detail))))
+              (otherwise
+               (%config-error "Topological sort error (~S) in ~A graph: ~S" reason kind detail)))))))

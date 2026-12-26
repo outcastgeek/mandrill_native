@@ -5,9 +5,9 @@
 
 (defparameter *build-dir*
   (make-pathname :name nil :type nil :defaults (or *load-truename* *compile-file-truename*)))
-(unless (find-package '#:mer-bootstrap)
-  (load (merge-pathnames #P"../../cl/bootstrap.lisp" *build-dir*)))
-(mer-bootstrap:load-app :mer-hello :app-dir *build-dir*)
+(unless (find-package '#:examples-bootstrap)
+  (load (merge-pathnames #P"../bootstrap.lisp" *build-dir*)))
+(examples-bootstrap:load-app :mer-hello)
 
 (mer-cli:build-app-binary
  :name          "mer_hello"

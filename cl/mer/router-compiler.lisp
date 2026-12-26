@@ -46,20 +46,33 @@
           (if chk (%opt-some (%resolve-coalton-view-fn chk)) (%opt-none)))))
       ((and (consp sym) (eq (first sym) :metrics-scrape))
        (coalton:call-coalton-function mer:make-metrics-scrape-handler))
+      ((and (consp sym) (eq (first sym) :ws-view))
+       (destructuring-bind (_tag hdrs-alist on-conn on-msg on-cls) sym
+         (declare (ignore _tag))
+         (let ((ct-hdrs (%cl-list->coalton-list
+                         (loop for (hn . hv) in hdrs-alist
+                               collect (coalton:call-coalton-function effect-server:make-header-pair hn hv))))
+               (c-opt (if on-conn (%opt-some (%resolve-coalton-view-fn on-conn)) (%opt-none)))
+               (m-opt (if on-msg  (%opt-some (%resolve-coalton-view-fn on-msg))  (%opt-none)))
+               (x-opt (if on-cls  (%opt-some (%resolve-coalton-view-fn on-cls))  (%opt-none))))
+           (coalton:call-coalton-function mer::make-mer-ws-view-handler ct-hdrs c-opt m-opt x-opt))))
       ((and (consp sym) (eq (first sym) :cms-view))
-       (destructuring-bind (_tag vkind ext-desig store-desig) sym
+       (destructuring-bind (_tag vkind ext-desig store-desig &optional layout-desig) sym
          (declare (ignore _tag))
          (let* ((ext   (%resolve-cms-extension-value ext-desig))
-                (store (%resolve-cms-store-value store-desig)))
+                (store (%resolve-cms-store-value store-desig))
+                (lay   (if layout-desig
+                           (%opt-some (%resolve-coalton-view-fn layout-desig))
+                           (%opt-none))))
            (ecase vkind
-             (:dashboard (coalton:call-coalton-function mer::make-cms-dashboard-handler ext store))
+             (:dashboard (coalton:call-coalton-function mer::make-cms-dashboard-handler ext store lay))
              (:sitemap   (coalton:call-coalton-function mer::make-cms-sitemap-handler ext))
-             (:list      (coalton:call-coalton-function mer::make-cms-list-handler ext store))
-             (:new       (coalton:call-coalton-function mer::make-cms-new-form-handler ext))
-             (:create    (coalton:call-coalton-function mer::make-cms-create-handler ext store))
-             (:detail    (coalton:call-coalton-function mer::make-cms-detail-handler ext store))
-             (:edit      (coalton:call-coalton-function mer::make-cms-edit-form-handler ext store))
-             (:update    (coalton:call-coalton-function mer::make-cms-update-handler ext store))
+             (:list      (coalton:call-coalton-function mer::make-cms-list-handler ext store lay))
+             (:new       (coalton:call-coalton-function mer::make-cms-new-form-handler ext lay))
+             (:create    (coalton:call-coalton-function mer::make-cms-create-handler ext store lay))
+             (:detail    (coalton:call-coalton-function mer::make-cms-detail-handler ext store lay))
+             (:edit      (coalton:call-coalton-function mer::make-cms-edit-form-handler ext store lay))
+             (:update    (coalton:call-coalton-function mer::make-cms-update-handler ext store lay))
              (:delete    (coalton:call-coalton-function mer::make-cms-delete-handler ext store))))))
       ((and (symbolp sym) (boundp sym))  (symbol-value sym))
       ((and (symbolp sym) (fboundp sym)) (symbol-function sym))
@@ -142,8 +155,8 @@
                    (error () nil)))))
           (when (and (integerp id-bytes) (> id-bytes 0))
             (%unwrap-coalton-result
-             (coalton:call-coalton-function mer:session-factory-from-budget budget)
-             "compile-app-router: session-factory-from-budget"))))))
+             (coalton:call-coalton-function mer:mer-session-factory-from-budget budget)
+             "compile-app-router: mer-session-factory-from-budget"))))))
 
 (defun %db-tx-keyword->coalton (kw)
   (ecase kw
@@ -498,7 +511,18 @@
                                nil))
              (view-preds (%compile-runtime-view-predicates (getf v :predicates)))
              (preds (%cl-list->coalton-list (append method-preds view-preds)))
-             (handler-fn (%resolve-coalton-view-fn (getf v :handler))))
+             (base-handler (%resolve-coalton-view-fn (getf v :handler)))
+             (handler-fn
+               (let ((cur base-handler))
+                 (dolist (mw-ref (reverse (getf v :middleware)) cur)
+                   (let ((mw-fn
+                           (cond
+                             ((and (consp mw-ref) (eq (first mw-ref) :mw-thunk))
+                              (coalton:call-coalton-function (%resolve-coalton-view-fn (second mw-ref))))
+                             ((and (consp mw-ref) (eq (first mw-ref) :mw-fn))
+                              (%resolve-coalton-view-fn (second mw-ref)))
+                             (t (%resolve-coalton-view-fn mw-ref)))))
+                     (setf cur (coalton:call-coalton-function mer:wrap-ring-middleware mw-fn cur)))))))
         (push (coalton:call-coalton-function
                mer::%make-view-config
                rname cname vname renderer perm-opt csrf-opt cache-opt preds handler-fn)
@@ -691,14 +715,121 @@
       (error "mer CMS mount: cannot resolve :store ~S" designator))
     raw))
 
+(defun %cl-cms-translations->coalton (tmap)
+  (labels ((pair->tuple (pair)
+             (coalton:call-coalton-function coalton-prelude:Tuple
+                                            (car pair)
+                                            (if (consp (cdr pair)) (second pair) (cdr pair))))
+           (pairs->list (pairs)
+             (%cl-list->coalton-list (mapcar #'pair->tuple pairs)))
+           (locale->tuple (loc-entry)
+             (coalton:call-coalton-function coalton-prelude:Tuple
+                                            (car loc-entry)
+                                            (pairs->list (cdr loc-entry)))))
+    (%cl-list->coalton-list (mapcar #'locale->tuple tmap))))
+
+(defun %default-cms-translations ()
+  "Default fallback UI message labels supplied by MER for canonical `effect_cms` pages.
+Any app-provided `:translations` entries override these defaults per locale and key."
+  '((""
+     ("common.filter" . "Filter")
+     ("common.search" . "Search")
+     ("common.clear" . "Clear")
+     ("common.search_shortcut" . "/")
+     ("common.cancel" . "Cancel")
+     ("common.confirm" . "Confirm")
+     ("common.save" . "Save")
+     ("common.create" . "Create")
+     ("common.update" . "Update")
+     ("common.edit" . "Edit")
+     ("common.delete" . "Delete")
+     ("common.back" . "Back")
+     ("common.remove" . "Remove")
+     ("common.actions" . "Actions")
+     ("common.new" . "New")
+     ("common.previous" . "Previous")
+     ("common.next" . "Next")
+     ("common.pagination.label" . "Pagination")
+     ("common.pagination.previous" . "Previous")
+     ("common.pagination.next" . "Next")
+     ("common.pagination.page_label" . "Page")
+     ("common.pagination.showing_range" . "Showing results")
+     ("common.status" . "Status")
+     ("common.dashboard" . "Dashboard")
+     ("common.updated" . "Updated")
+     ("common.details" . "Details")
+     ("common.content" . "Content")
+     ("common.empty_title" . "No items found")
+     ("common.empty_description" . "Try adjusting your search or filter criteria.")
+     ("component.dialog.close_aria_label" . "Close")
+     ("component.tabs.aria_label" . "Localized content")
+     ("component.datetimepicker.use_24_hour" . "true")
+     ("component.datetimepicker.week_starts_on" . "monday"))))
+
+(defun derive-app-default-locale (app-spec &optional explicit)
+  "Resolve the effective default locale for APP-SPEC from EXPLICIT, `:web :default-locale`,
+   `:settings` `\"default-locale\"`, or fallback `\"en-US\"`."
+  (or (when (and (stringp explicit) (plusp (length explicit))) explicit)
+      (let ((wloc (and app-spec (getf (mer-app-spec-web-config app-spec) :default-locale))))
+        (when (and (stringp wloc) (plusp (length wloc))) wloc))
+      (let ((sloc (and app-spec
+                       (cdr (assoc "default-locale" (mer-app-spec-settings app-spec) :test #'string-equal)))))
+        (when (and (stringp sloc) (plusp (length sloc))) sloc))
+      "en-US"))
+
+(defun init-app-identity-runtime! (rt-raw pool-id key-octets app-spec
+                                   &key (cookie-secure-override nil cookie-secure-supplied))
+  "Initialize Rust `effect_server_identity` using APP-SPEC's `:security` overrides
+   and optional deployment-time `:cookie-secure-override`, pre-validated by the
+   ACL2 Domain 8 guard-verified kernel before crossing FFI."
+  (let* ((id-cfg (and app-spec (mer-app-spec-identity-config app-spec)))
+         (auth-c (or (getf id-cfg :auth-cookie) ""))
+         (flash-c (or (getf id-cfg :flash-cookie) ""))
+         (cpath (or (getf id-cfg :cookie-path) ""))
+         (sttl (or (getf id-cfg :session-ttl-secs) 0))
+         (rwin (or (getf id-cfg :recent-auth-window-secs) 0))
+         (pbkdf2 (or (getf id-cfg :pbkdf2-iterations) 0))
+         (ss (or (getf id-cfg :same-site) :lax))
+         (csec (mandrill-formal-kernels:resolve-cookie-secure-override
+                (getf id-cfg :cookie-secure)
+                cookie-secure-supplied cookie-secure-override
+                nil nil))
+         (lockout (if (member :lockout-on-failure id-cfg :test #'eq)
+                      (not (null (getf id-cfg :lockout-on-failure)))
+                      t))
+         (check (mandrill-formal-kernels:validate-identity-policy-config
+                 auth-c flash-c cpath csec ss sttl rwin pbkdf2)))
+    (unless (eq (first check) :ok)
+      (error "init-app-identity-runtime!: effective identity policy rejected (~S)" (second check)))
+    (effect-server-identity-internal:identity-init-with-config
+     rt-raw pool-id key-octets
+     :auth-cookie auth-c
+     :flash-cookie flash-c
+     :cookie-path cpath
+     :session-ttl-secs sttl
+     :recent-auth-window-secs rwin
+     :pbkdf2-iterations pbkdf2
+     :same-site ss
+     :cookie-secure csec
+     :lockout-on-failure lockout)))
+
 (defun bootstrap-app-cms-runtime! (rt-handle cancel-tok app-spec)
   "Automatically register all declared `(:includes (:module cms:mer-extension ... :extension ...))`
-   resources (base specs, `:form` widgets, full `contentmgmt2` models/relations, and optional
-   `:translations`) into Rust `CmsSubsystemState` during app startup."
+   resources (base specs, `:form` widgets, full `contentmgmt2` models/relations, default UI labels,
+   and optional `:translations` overrides) into Rust `CmsSubsystemState` during app startup."
   (let ((exts (mer-app-spec-cms-extensions app-spec)))
     (when exts
       (let ((boot-env (coalton:call-coalton-function
-                       mer::%make-mer-env rt-handle (%opt-none) cancel-tok "en-US")))
+                       mer::%make-mer-env rt-handle (%opt-none) cancel-tok
+                       (derive-app-default-locale app-spec))))
+        (let* ((def-eff (coalton:call-coalton-function
+                         mer::%bootstrap-cms-translations-sync
+                         (%cl-cms-translations->coalton (%default-cms-translations))))
+               (def-ex (coalton:call-coalton-function effect:run-effect-sync def-eff boot-env)))
+          (multiple-value-bind (tag payload) (effect-internal:inspect-exit def-ex)
+            (unless (eq tag :succeeded)
+              (error "bootstrap-app-cms-runtime! (~S): default CMS translations failed (~A): ~S"
+                     (mer-app-spec-name app-spec) tag payload))))
         (dolist (entry exts)
           (let ((ext-desig (getf entry :extension))
                 (trans-desig (getf entry :translations)))
@@ -711,40 +842,20 @@
                     (error "bootstrap-app-cms-runtime! (~S): CMS resource registration failed (~A): ~S"
                            (mer-app-spec-name app-spec) tag payload)))))
             (when trans-desig
-              (let ((rt-raw (coalton:call-coalton-function effect:runtime-handle-raw rt-handle))
-                    (tmap (%resolve-optional-coalton-value trans-desig)))
-                (when (listp tmap)
-                  (dolist (loc-entry tmap)
-                    (mandrill-ffi:cms-set-translations rt-raw (car loc-entry) (cdr loc-entry))))))))))))
+              (let* ((tmap (%resolve-optional-coalton-value trans-desig))
+                     (eff (coalton:call-coalton-function
+                           mer::%bootstrap-cms-translations-sync
+                           (%cl-cms-translations->coalton (if (listp tmap) tmap nil))))
+                     (ex (coalton:call-coalton-function effect:run-effect-sync eff boot-env)))
+                (multiple-value-bind (tag payload) (effect-internal:inspect-exit ex)
+                  (unless (eq tag :succeeded)
+                    (error "bootstrap-app-cms-runtime! (~S): CMS translations failed (~A): ~S"
+                           (mer-app-spec-name app-spec) tag payload)))))
+            ))))))
 
 (defun %resolve-app-default-context (app-spec)
   "Resolve `def-app`'s optional `(:root-context ...)` thunk/value, defaulting to Coalton `Unit`."
   (let ((decl (mer-app-spec-root-context app-spec)))
     (or (when decl (%resolve-optional-coalton-value decl))
         (coalton:coalton coalton:Unit))))
-
-(defun %snapshot->mer-request (req-id snap route-id->name context)
-  "Construct a typed Coalton `mer:MerRequest` from a Rust `http-request-snapshot-info`."
-  (let* ((rid (effect-server-internal:http-request-snapshot-info-route-id snap))
-         (rname (or (and route-id->name (gethash rid route-id->name)) ""))
-         (match-pairs
-           (loop for (pname . pval) in (effect-server-internal:http-request-snapshot-info-captures snap)
-                 collect (coalton:call-coalton-function coalton-prelude:Tuple pname pval)))
-         (hdr-pairs
-           (loop for (hn . hv) in (effect-server-internal:http-request-snapshot-info-headers snap)
-                 collect (coalton:call-coalton-function effect-server:make-header-pair hn hv))))
-    (coalton:call-coalton-function
-     mer::%make-mer-request
-     req-id rid rname
-     (%method-keyword->coalton-method (effect-server-internal:http-request-snapshot-info-method snap))
-     (effect-server-internal:http-request-snapshot-info-path snap)
-     (effect-server-internal:http-request-snapshot-info-query snap)
-     (%cl-list->coalton-list hdr-pairs)
-     (effect-server-internal:http-request-snapshot-info-body snap)
-     (%cl-list->coalton-list match-pairs)
-     (effect-server-internal:http-request-snapshot-info-csp-nonce snap)
-     (effect-server-internal:http-request-snapshot-info-locale-tag snap)
-     (effect-server-internal:http-request-snapshot-info-trace-id-hi snap)
-     (effect-server-internal:http-request-snapshot-info-trace-id-lo snap)
-     context)))
 

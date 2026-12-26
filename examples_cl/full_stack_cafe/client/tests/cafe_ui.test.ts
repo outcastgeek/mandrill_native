@@ -4,6 +4,9 @@ import userEvent from "@testing-library/user-event";
 import { createAgent, registerTools } from "@ui-sdk/web/agent";
 import "../assets/js/ui_boot.js";
 import { initOrderExperience, loadOrderBag } from "../assets/js/order_bag.js";
+import { initCafeAgent } from "../assets/js/cafe_agent.js";
+import { applyElementPatch, openDatastarSse } from "../assets/js/datastar_sse.js";
+import { initLiveQueue } from "../assets/js/live_queue.js";
 
 let allowConfirm = false;
 const sharedAgent = createAgent({
@@ -126,6 +129,18 @@ function mountOrderSurface() {
         </ui-toast>
       </template>
     </ui-toast-region>
+    <div id="cafe-client-i18n" hidden
+      data-msg-price-template="$__DOLLARS__.__CENTS__"
+      data-msg-client-customizer-title-for="Customize __DRINK__"
+      data-msg-client-customizer-base-price="__DESCRIPTION__ Base price __PRICE__."
+      data-msg-client-price-each-total="__UNIT__ each · Total __TOTAL__"
+      data-msg-client-bag-remove-aria="Remove __DRINK__ from bag"
+      data-msg-client-bag-meta="__SIZE__ · __TEMP__ · __MILK____SHOT____NOTE__"
+      data-msg-client-bag-remove-btn="Remove"
+      data-msg-client-bag-shot-suffix=" · +shot"
+      data-msg-client-bag-note-suffix=" · &quot;__NOTE__&quot;"
+      data-msg-client-bag-ready-user="Signed in as __USER__. Ready to submit your saved bag."
+    ></div>
   `;
 }
 
@@ -204,7 +219,7 @@ describe("Full-Stack Cafe @ui-sdk/web integration", () => {
         headers: { "Content-Type": "application/json" },
       }),
     );
-    sessionStorage.setItem("cafe_csrf_token", "test-csrf-token");
+    sessionStorage.setItem("cafe_csrf_token:POST:/orders", "test-csrf-token");
     allowConfirm = false;
 
     try {
@@ -284,5 +299,181 @@ describe("Full-Stack Cafe @ui-sdk/web integration", () => {
     const snapResult = await tools.get("snapshot")!.execute({});
     expect(Array.isArray(snapResult)).toBe(true);
     unregister();
+  });
+
+  test("Cafe agent allow hook enforces data-agent-confirm for registered WebMCP actions", async () => {
+    mountOrderSurface();
+    initOrderExperience();
+    await tick();
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockResolvedValue(
+      new Response(JSON.stringify({ order_id: 11, item: "oat-cortado", formatted_total: "$5.50" }), {
+        status: 201,
+        headers: { "Content-Type": "application/json" },
+      }),
+    );
+    const { agent, unregister } = initCafeAgent({ confirmHandler: async () => false });
+    try {
+      const openRes = await agent.act({ steps: [{ ref: "Order Oat Cortado", action: "press" }] });
+      expect(openRes.ok, openRes.error?.message).toBe(true);
+      await tick();
+      const denied = await agent.act({ steps: [{ ref: "Place Order Now", action: "press" }] });
+      expect(denied.ok).toBe(false);
+      expect(fetchSpy).not.toHaveBeenCalled();
+    } finally {
+      unregister();
+      fetchSpy.mockRestore();
+    }
+  });
+
+  test("Datastar SSE element patches replace order cards and preserve focus or fall back to the status region", () => {
+    document.body.innerHTML = `
+      <main>
+        <section id="pickup-orders" tabindex="-1">
+          <div id="pickup-orders-body">
+            <ul id="orders-list" class="order-list">
+              <li class="order-card" data-order-id="7">
+                <span class="status-pill status-preparing">Preparing</span>
+                <ui-button data-cancel-order-id="7"><button type="button">Cancel order #7</button></ui-button>
+              </li>
+            </ul>
+          </div>
+        </section>
+      </main>
+    `;
+    const oldButton = document.querySelector("[data-cancel-order-id='7'] button") as HTMLButtonElement;
+    oldButton.focus();
+    expect(document.activeElement).toBe(oldButton);
+
+    applyElementPatch(
+      `selector #pickup-orders-body\nelements <div id="pickup-orders-body"><ul id="orders-list" class="order-list"><li class="order-card" data-order-id="7"><span class="status-pill status-ready">Ready</span><ui-button data-cancel-order-id="7"><button type="button">Cancel order #7</button></ui-button></li></ul></div>`,
+      { fallbackFocusId: "pickup-orders" },
+    );
+    expect(document.querySelector(".status-pill")?.textContent).toBe("Ready");
+    const restoredButton = document.querySelector("[data-cancel-order-id='7'] button") as HTMLButtonElement;
+    expect(restoredButton).not.toBe(oldButton);
+    expect(document.activeElement).toBe(restoredButton);
+
+    applyElementPatch(
+      `selector #pickup-orders-body\nelements <div id="pickup-orders-body"><div class="empty-state">No orders</div></div>`,
+      { fallbackFocusId: "pickup-orders" },
+    );
+    expect(document.querySelector(".empty-state")?.textContent).toBe("No orders");
+    expect(document.activeElement).toBe(document.getElementById("pickup-orders"));
+  });
+
+  test("openDatastarSse applies element patches, updates connection status, and closes cleanly", () => {
+    document.body.innerHTML = `
+      <div id="pickup-orders-body"><p>Waiting</p></div>
+    `;
+    const sources: Array<{
+      url: string;
+      listeners: Map<string, Array<(event: { data?: string }) => void>>;
+      closed: boolean;
+    }> = [];
+    class FakeEventSource {
+      url: string;
+      listeners = new Map<string, Array<(event: { data?: string }) => void>>();
+      closed = false;
+      constructor(url: string) {
+        this.url = url;
+        sources.push(this);
+      }
+      addEventListener(type: string, fn: (event: { data?: string }) => void) {
+        const list = this.listeners.get(type) ?? [];
+        list.push(fn);
+        this.listeners.set(type, list);
+      }
+      emit(type: string, data?: string) {
+        for (const fn of this.listeners.get(type) ?? []) fn({ data });
+      }
+      close() {
+        this.closed = true;
+      }
+    }
+    vi.stubGlobal("EventSource", FakeEventSource);
+    const statuses: string[] = [];
+    try {
+      const stream = openDatastarSse({
+        url: "/en-US/pickup/orders/stream",
+        retryMs: 3000,
+        fallbackFocusId: "pickup-orders-body",
+        onStatus: (state) => statuses.push(state),
+      });
+      expect(sources).toHaveLength(1);
+      expect(sources[0].url).toBe("/en-US/pickup/orders/stream");
+      sources[0].emit("open");
+      const patch = `selector #pickup-orders-body\nelements <div id="pickup-orders-body"><p>Ready</p></div>`;
+      sources[0].emit("datastar-patch-elements", patch);
+      const appliedParagraph = document.querySelector("#pickup-orders-body p");
+      expect(appliedParagraph?.textContent).toBe("Ready");
+      sources[0].emit("datastar-patch-elements", patch);
+      expect(document.querySelector("#pickup-orders-body p")).toBe(appliedParagraph);
+      sources[0].emit("datastar-patch-signals", `signals {"version":2}`);
+      expect(statuses).toEqual(["connecting", "connected"]);
+      stream.close();
+      expect(sources[0].closed).toBe(true);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+  test("initLiveQueue keeps updating the current queue element after an SSE patch replaces it", () => {
+    document.body.innerHTML = `
+      <div id="cafe-client-i18n" hidden
+        data-msg-client-queue-status-zero="No wait right now"
+        data-msg-client-queue-status-one="__COUNT__ drink in the queue"
+        data-msg-client-queue-status-other="__COUNT__ drinks in the queue"
+        data-msg-client-queue-status-connecting="Checking the pickup queue..."
+        data-msg-client-queue-status-offline="Pickup queue updates unavailable"
+      ></div>
+      <div class="queue-widget">
+        <strong id="live-queue-status" class="queue-status-value" role="status" aria-live="polite"
+          data-ws-url="/ws/pickup-queue" data-ws-request="queue-status" data-refresh-ms="0">No wait right now</strong>
+      </div>
+    `;
+    class FakeWebSocket {
+      static OPEN = 1;
+      static instances: FakeWebSocket[] = [];
+      readyState = 0;
+      listeners = new Map<string, Array<(event?: { data?: string }) => void>>();
+      sent: string[] = [];
+      constructor(public url: string) {
+        FakeWebSocket.instances.push(this);
+      }
+      addEventListener(type: string, fn: (event?: { data?: string }) => void) {
+        const list = this.listeners.get(type) ?? [];
+        list.push(fn);
+        this.listeners.set(type, list);
+      }
+      emit(type: string, event: { data?: string } = {}) {
+        for (const fn of this.listeners.get(type) ?? []) fn(event);
+      }
+      send(data: string) {
+        this.sent.push(data);
+      }
+      close() {
+        this.readyState = 3;
+        this.emit("close");
+      }
+    }
+    vi.stubGlobal("WebSocket", FakeWebSocket);
+    try {
+      initLiveQueue();
+      const socket = FakeWebSocket.instances[0];
+      expect(socket.url.endsWith("/ws/pickup-queue")).toBe(true);
+      socket.readyState = FakeWebSocket.OPEN;
+      socket.emit("open");
+      expect(socket.sent).toContain("queue-status");
+
+      applyElementPatch(
+        `selector #live-queue-status\nelements <strong id="live-queue-status" class="queue-status-value" role="status" aria-live="polite" data-ws-url="/ws/pickup-queue" data-ws-request="queue-status" data-refresh-ms="0">No wait right now</strong>`,
+      );
+      const replaced = document.getElementById("live-queue-status");
+      socket.emit("message", { data: JSON.stringify({ type: "queue_status", open_orders: 2 }) });
+      expect(document.getElementById("live-queue-status")).toBe(replaced);
+      expect(replaced?.textContent).toBe("2 drinks in the queue");
+      window.dispatchEvent(new Event("beforeunload"));
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 });

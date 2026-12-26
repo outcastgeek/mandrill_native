@@ -1,20 +1,22 @@
 ;;;; examples_cl/full_stack_cafe/handlers-core.lisp
 ;;;;
-;;;; Core cross-cutting Pyramid handlers for Full-Stack Cafe:
-;;;; - `BeforeRender` subscriber (`cafe-before-render`) injecting `:roast-batch` & `:locale`
+;;;; Core cross-cutting Pyramid handlers for Mandrill Cafe on `cl/effect_ring`:
+;;;; - `BeforeRender` subscriber (`cafe-before-render`)
 ;;;; - Observability tween (`cafe-obs-tween`) incrementing Prometheus counter + `X-Cafe-Service`
 ;;;; - MultiView `EXCVIEW` exception handlers (API 401/403 distinction + localized HTML error pages)
-;;;; - Root locale redirect (`/`) and RFC 6455 `/ws/orders` echo handler.
+;;;; - Root locale redirect (`/`) and RFC 6455 `/ws/pickup-queue` live queue-status feed.
 
 (cl:in-package #:full-stack-cafe)
 
-(eff:def-const cafe-roast-batch :string "2026-Q4-Single-Origin-Ethiopia")
-
-;;; Pyramid `BeforeRender` Subscriber & Observability Tween -------------------
+(def-fn %html-form-request? ((req (MerRequest CafeRootResource)) -> :bool)
+  "True for a native browser form POST (urlencoded body or explicit `Accept: text/html`)."
+  (let ((ct     (str:downcase (get-in req (:headers :content-type) "")))
+        (accept (str:downcase (get-in req (:headers :accept) ""))))
+    (or (str-starts-with? ct "application/x-www-form-urlencoded")
+        (and (str-empty? ct) (str-contains? accept "text/html")))))
 
 (mer:def-before-render cafe-before-render (req)
-  (:roast-batch cafe-roast-batch)
-  (:locale      (effective-locale req)))
+  (:locale (effective-locale req)))
 
 (mer:def-tween cafe-obs-tween (next req)
   :over  :mer-db/retry-tween
@@ -23,54 +25,67 @@
   (_ <- (eff:eff-ignore
          (web:web-prometheus-inc-counter
           "cafe_http_requests_total"
-          "Total HTTP requests served by Full-Stack Cafe"
+          "Total HTTP requests served by Mandrill Cafe"
           1)))
   (resp <- (next req))
-  (if (== (mer:response-flags resp) srv:+response-flag-streamed-handled+)
-      (eff:eff-succeed resp)
-      (eff:eff-succeed (with-header resp :x-cafe-service cafe-service-name))))
+  (match (get resp :body)
+    ((ring:BodyAlreadyStreamed) resp)
+    (_ (assoc-in resp (:headers :x-cafe-service) cafe-service-name))))
 
 ;;; Pyramid MultiView Exception Views (`EXCVIEW`) -----------------------------
 
-(def-exception-handler cafe-api-forbidden ((req (MerRequest CafeRootResource)) _err)
+(def-exception-handler cafe-api-forbidden (req _err)
   (authed? <- (eff:eff-catch-all (authenticated? req) (fn (_) (eff:eff-succeed False))))
   (json-error-exception-view
    req (if authed? (mer:HttpForbidden "forbidden") (mer:HttpUnauthorized "unauthorized"))))
 
-(def-exception-handler cafe-html-not-found ((req (MerRequest CafeRootResource)) _err)
-  (links <- (locale-links req "home"))
-  (eff:eff-succeed
-   (cafe-error-page req 404 "Not Found" (cat "No route matched " (req-path req)) links)))
+(def-exception-handler cafe-html-not-found (req _err)
+  (title  <- (t! req :error_not_found_title))
+  (detail <- (t! req :error_not_found_desc :path (get req :uri)))
+  (nav    <- (cafe-nav-state req))
+  (links  <- (locale-links req "home"))
+  (cafe-error-page req nav 404 title detail links))
 
-(def-exception-handler cafe-html-unauthorized ((req (MerRequest CafeRootResource)) _err)
-  (links <- (locale-links req "home"))
-  (eff:eff-succeed
-   (cafe-error-page req 401 "Sign In Required" "Please sign in to access this workspace." links)))
+(def-exception-handler cafe-html-unauthorized (req _err)
+  (title  <- (t! req :error_unauthorized_title))
+  (detail <- (t! req :error_unauthorized_desc))
+  (nav    <- (cafe-nav-state req))
+  (links  <- (locale-links req "home"))
+  (cafe-error-page req nav 401 title detail links))
 
-(def-exception-handler cafe-html-forbidden ((req (MerRequest CafeRootResource)) _err)
+(def-exception-handler cafe-html-forbidden (req _err)
   (authed? <- (eff:eff-catch-all (authenticated? req) (fn (_) (eff:eff-succeed False))))
-  (links   <- (locale-links req "home"))
+  (nav    <- (cafe-nav-state req))
+  (links  <- (locale-links req "home"))
   (if authed?
-      (html-status req 403
-        (cafe-error-page req 403 "Forbidden"
-                         "Your account does not hold the required RBAC role or permission for this page."
-                         links))
-      (html-status req 401
-        (cafe-error-page req 401 "Sign In Required"
-                         "Please sign in to access this workspace."
-                         links))))
+      (do
+        (title  <- (t! req :error_forbidden_title))
+        (detail <- (t! req :error_forbidden_desc))
+        (:status 403 :html (cafe-error-page req nav 403 title detail links)))
+      (do
+        (title  <- (t! req :error_unauthorized_title))
+        (detail <- (t! req :error_unauthorized_desc))
+        (:status 401 :html (cafe-error-page req nav 401 title detail links)))))
 
-;;; Root Locale Redirect & Full-Duplex RFC 6455 WebSocket (`/ws/orders`) ------
+;;; Root Locale Redirect & Live Pickup Queue WebSocket ------------------------
 
-(def-handler cafe-root-redirect ((req (MerRequest CafeRootResource)))
+(def-handler cafe-root-redirect (req)
   (dest <- (url-path req :home))
-  (eff:eff-succeed (with-header (mer:response-redirect 302 dest) :vary "Accept-Language")))
+  (:status 302 :redirect dest :headers (:vary "Accept-Language")))
 
-(def-fn ws-orders-message ((conn-id :u64) (text :string) -> (Effect MerEnv MerError Unit))
-  "Handle incoming RFC 6455 text frames on `/ws/orders`, echoing typed `WsStatusJson` via Rust `JsonWriter`."
-  (do
-    (ws-cnt  <- (cafe-inc-ws-messages!))
-    (req-cnt <- (cafe-requests-served))
-    (encoded <- (mer-lift (eff:json-encode
-                           (WsStatusJson "ws_status" cafe-service-name text ws-cnt 0 req-cnt))))
-    (mer-lift (srv:ws-send-text conn-id encoded))))
+(def-fn ws-pickup-queue-message ((conn-id :u64) (text :string) -> (Effect MerEnv MerError Unit))
+  "Answer a `queue-status` WebSocket frame with the live count of open drinks at the bar."
+  (if (== text cafe-ws-queue-request-token)
+      (do
+        (_ <- (cafe-inc-ws-messages!))
+        (env <- (eff:eff-ask))
+        (match (mer:mer-env-sql-pool env)
+          ((Some pool)
+           (do
+             (open-count <- (eff:eff-map-error into-mer-error (sql:pool-query-one pool count-open-barista-orders)))
+             (encoded    <- (eff:eff-map-error into-mer-error
+                                               (eff:json-encode (QueueStatusJson "queue_status" open-count))))
+             (eff:eff-map-error into-mer-error (srv:server-ws-send-text conn-id encoded))))
+          ((None)
+           (eff:eff-fail (mer:HttpServiceUnavailable "database unavailable")))))
+      (eff:eff-succeed Unit)))

@@ -489,6 +489,12 @@ impl OtelBackend {
         Ok(self)
     }
 
+    /// Borrow the underlying per-backend `tracing::Dispatch` without installing a global subscriber.
+    #[must_use]
+    pub const fn dispatch_ref(&self) -> &tracing::Dispatch {
+        self.tracing.dispatch()
+    }
+
     /// Compose official trace and log layers with explicit event routing.
     ///
     /// The supplied SDK tracer/provider already contains the caller's samplers,
@@ -504,6 +510,30 @@ impl OtelBackend {
         scope: opentelemetry::InstrumentationScope,
         routing: LogRouting,
     ) -> Result<tracing::Dispatch, NativeError> {
+        Self::dispatch_with_layer(
+            providers,
+            scope,
+            routing,
+            tracing_subscriber::layer::Identity::new(),
+        )
+    }
+
+    /// Compose official trace and log layers with explicit event routing plus an additional
+    /// caller-owned `tracing_subscriber::Layer` (for example, a hot-reloadable `EnvFilter` +
+    /// formatter or regional log observer) without installing a process-global subscriber.
+    ///
+    /// # Errors
+    /// Returns provider admission refusal or a native error if SDK layer
+    /// construction panics.
+    pub fn dispatch_with_layer<L>(
+        providers: &BorrowedProviders,
+        scope: opentelemetry::InstrumentationScope,
+        routing: LogRouting,
+        extra_layer: L,
+    ) -> Result<tracing::Dispatch, NativeError>
+    where
+        L: tracing_subscriber::Layer<tracing_subscriber::Registry> + Send + Sync + 'static,
+    {
         let _permit = providers.admit()?;
         catch_unwind(AssertUnwindSafe(|| {
             use opentelemetry::trace::TracerProvider;
@@ -522,7 +552,12 @@ impl OtelBackend {
                     && (matches!(routing, LogRouting::NativeEventsAsLogs)
                         || metadata.target() == "effect::log")
             }));
-            tracing::Dispatch::new(tracing_subscriber::registry().with(trace).with(logs))
+            tracing::Dispatch::new(
+                tracing_subscriber::registry()
+                    .with(extra_layer)
+                    .with(trace)
+                    .with(logs),
+            )
         }))
         .map_err(|panic| NativeError::Native(Defect::from_panic(panic)))
     }
@@ -1663,6 +1698,13 @@ impl Otel {
                 }
             },
         }
+    }
+
+    /// Exact compiler-derived recipe-frame `Layout` for the `PreparedPollHook` installed by
+    /// [`Self::span_in`].
+    #[must_use]
+    pub const fn span_hook_frame_layout() -> Layout {
+        Layout::new::<PreparedSpanHook>()
     }
 
     /// Framed prepared counterpart of [`Self::span`] drawing recipe and poll-hook

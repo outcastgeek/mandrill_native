@@ -20,11 +20,24 @@
   (defvar *mer-defined-request-methods*  (make-hash-table :test 'eq))
   (defvar *mer-resource-tree-traversers* (make-hash-table :test 'eq))
   (defvar *mer-view-renderers*           (make-hash-table :test 'eq))
+  (defvar *mer-package-root-contexts*    (make-hash-table :test 'eq))
+  (defvar *mer-scope-middlewares*        nil)
   (defparameter *built-in-renderer-names*
     '("effect-html" "shared-html" "html-stream" "html-suspense"
       "datastar-sse" "json" "text" "string" "html"))
   (defparameter *route-method-keywords*
     '(:get :post :put :patch :delete :head :options :any)))
+
+  (defun register-package-root-context (pkg-designator ctx-type)
+    "Register default Pyramid context type CTX-TYPE for package PKG-DESIGNATOR so `def-handler` omits type ceremony."
+    (let ((pkg (find-package pkg-designator)))
+      (when (and pkg ctx-type)
+        (setf (gethash pkg *mer-package-root-contexts*) ctx-type)))
+    ctx-type)
+
+  (defun lookup-package-root-context (&optional (pkg *package*))
+    (when pkg
+      (gethash (if (packagep pkg) pkg (find-package pkg)) *mer-package-root-contexts*)))
 
   (defun register-view-renderer (handler-sym renderer-name)
     "Record the Pyramid `:renderer` declared for HANDLER-SYM in `def-app` so `def-handler`/`def-exception-handler` automatically adapts."
@@ -77,7 +90,7 @@
   (defstruct (mer-app-spec
               (:constructor make-mer-app-spec
                   (&key name budget-plist pipeline-stages security-policy session-factory
-                        default-permission default-csrf-options locale-negotiator db-config
+                        default-permission default-csrf-options identity-config locale-negotiator db-config
                         tweens-ordered derivers-ordered routes views renderers subscribers
                         static-views cms-extensions settings
                         web-config vite-manifest i18n-catalog i18n-locales probes metrics
@@ -90,6 +103,7 @@
     (session-factory nil)
     (default-permission nil)
     (default-csrf-options nil)
+    (identity-config nil :type list)
     (locale-negotiator nil)
     (db-config nil :type list)
     (tweens-ordered nil :type list)
@@ -286,7 +300,8 @@
     (budget-raw nil) (budget-eval nil)
     (pipeline nil :type list)
     (security-policy nil) (session-factory nil)
-    (default-permission nil) (default-csrf-options nil) (locale-negotiator nil)
+    (default-permission nil) (default-csrf-options nil) (identity-config nil :type list)
+    (locale-negotiator nil)
     (db-config nil :type list)
     (tweens nil :type list) (explicit-tweens nil :type list) (has-explicit-tweens nil :type boolean)
     (derivers nil :type list)
@@ -366,7 +381,8 @@
       (%config-error ":db expects a keyword plist, got ~S" opts))
     (let ((tx nil) (has-tx nil)
           (retries nil) (has-retries nil)
-          (read-only-safe nil) (has-ro nil))
+          (read-only-safe nil) (has-ro nil)
+          (max-conns nil))
       (loop for (k v) on opts by #'cddr do
         (case k
           (:tx
@@ -379,12 +395,18 @@
            (setf retries v has-retries t))
           (:read-only-safe
            (setf read-only-safe (effect-internal:opt-true-p v) has-ro t))
+          (:max-connections
+           (let ((mc (%eval-comptime-data-expr v)))
+             (unless (and (integerp mc) (>= mc 1))
+               (%config-error ":db :max-connections must be an integer >= 1, got ~S" v))
+             (setf max-conns mc)))
           (otherwise
-           (%config-error "Unknown :db option ~S (allowed: :tx :retries :read-only-safe)" k))))
+           (%config-error "Unknown :db option ~S (allowed: :tx :retries :read-only-safe :max-connections)" k))))
       (unless has-tx (%config-error ":db requires explicit :tx (:concurrent/:deferred/:immediate/:exclusive)"))
       (unless has-retries (%config-error ":db requires explicit :retries (>= 1)"))
       (unless has-ro (%config-error ":db requires explicit :read-only-safe (True/False)"))
-      (list :tx tx :retries retries :read-only-safe read-only-safe)))
+      (append (list :tx tx :retries retries :read-only-safe read-only-safe)
+              (when max-conns (list :max-connections max-conns)))))
 
   (defun %head-name-eq (form expected)
     (and (consp form) (symbolp (first form)) (string-equal (symbol-name (first form)) expected)))
@@ -436,6 +458,9 @@
       ((%permission-is-anonymous-p raw) :no-permission-required)
       (t (%canonical-permission-config-name raw))))
 
+  (defun %normalize-mer-mw-list (raw)
+    (effect-ring::%normalize-mw-list raw))
+
   (defun %register-view-entry! (state opts level)
     (unless (and (listp opts) (evenp (length opts)))
       (%config-error ":view expects keyword arguments, got ~S" opts))
@@ -447,6 +472,8 @@
                    (t :%inherit%)))
            (has-csrf (not (null (member :csrf opts))))
            (req-csrf (effect-internal:opt-true-p (getf opts :csrf)))
+           (mws (append *mer-scope-middlewares*
+                        (%normalize-mer-mw-list (getf opts :middleware))))
            (http-cache (when (member :http-cache opts)
                          (let ((raw-hc (getf opts :http-cache)))
                            (if (and (consp raw-hc) (keywordp (first raw-hc)))
@@ -457,6 +484,7 @@
                   :view-name (or (getf opts :name) "") :renderer renderer
                   :permission perm :require-csrf req-csrf
                   :has-require-csrf has-csrf
+                  :middleware mws
                   :http-cache-secs http-cache :predicates (getf opts :predicates)
                   :handler (getf opts :handler) :level level)
             (%cfg-state-views state))))
@@ -505,13 +533,18 @@
         (%config-error ":includes module ~S options must be a keyword plist, got ~S" mod-sym opts))
       (cond
         ((%is-cms-extension-symbol-p mod-sym)
-         (let ((ext-desig   (getf opts :extension))
-               (store-desig (getf opts :store))
-               (media-desig (getf opts :media-store))
-               (trans-desig (getf opts :translations)))
+         (loop for (k nil) on opts by #'cddr do
+           (unless (member k '(:prefix :extension :store :media-store :translations :layout) :test #'eq)
+             (%config-error "Unknown :module cms:mer-extension option ~S (allowed: :prefix :extension :store :media-store :translations :layout)" k)))
+         (let ((ext-desig    (getf opts :extension))
+               (store-desig  (getf opts :store))
+               (media-desig  (getf opts :media-store))
+               (trans-desig  (getf opts :translations))
+               (layout-desig (getf opts :layout)))
            (push (list :module mod-sym :route-prefix combined-prefix
                        :extension ext-desig :store store-desig
                        :media-store media-desig :translations trans-desig
+                       :layout layout-desig
                        :level next-level)
                  (%cfg-state-cms-extensions state))
            (%register-route-entry! state "cms:dashboard" "/" '(:method :get) combined-prefix next-level)
@@ -525,39 +558,39 @@
              (%register-route-entry! state "cms:delete"     "/{kind}/{id}/delete" '(:method :post) combined-prefix next-level)
              (%register-view-entry! state
                (list :route-name "cms:dashboard" :permission "cms:dashboard:view"
-                     :handler (list :cms-view :dashboard ext-desig store-desig))
+                     :handler (list :cms-view :dashboard ext-desig store-desig layout-desig))
                next-level)
              (%register-view-entry! state
                (list :route-name "cms:sitemap" :public t
-                     :handler (list :cms-view :sitemap ext-desig store-desig))
+                     :handler (list :cms-view :sitemap ext-desig store-desig layout-desig))
                next-level)
              (%register-view-entry! state
                (list :route-name "cms:collection" :public t :predicates '((:method :get))
-                     :handler (list :cms-view :list ext-desig store-desig))
+                     :handler (list :cms-view :list ext-desig store-desig layout-desig))
                next-level)
              (%register-view-entry! state
                (list :route-name "cms:collection" :public t :csrf t :predicates '((:method :post))
-                     :handler (list :cms-view :create ext-desig store-desig))
+                     :handler (list :cms-view :create ext-desig store-desig layout-desig))
                next-level)
              (%register-view-entry! state
                (list :route-name "cms:new" :public t
-                     :handler (list :cms-view :new ext-desig store-desig))
+                     :handler (list :cms-view :new ext-desig store-desig layout-desig))
                next-level)
              (%register-view-entry! state
                (list :route-name "cms:item" :public t :predicates '((:method :get))
-                     :handler (list :cms-view :detail ext-desig store-desig))
+                     :handler (list :cms-view :detail ext-desig store-desig layout-desig))
                next-level)
              (%register-view-entry! state
                (list :route-name "cms:item" :public t :csrf t :predicates '((:method :post))
-                     :handler (list :cms-view :update ext-desig store-desig))
+                     :handler (list :cms-view :update ext-desig store-desig layout-desig))
                next-level)
              (%register-view-entry! state
                (list :route-name "cms:edit" :public t
-                     :handler (list :cms-view :edit ext-desig store-desig))
+                     :handler (list :cms-view :edit ext-desig store-desig layout-desig))
                next-level)
              (%register-view-entry! state
                (list :route-name "cms:delete" :public t :csrf t
-                     :handler (list :cms-view :delete ext-desig store-desig))
+                     :handler (list :cms-view :delete ext-desig store-desig layout-desig))
                next-level))))
         ((%is-d19-auth-module-symbol-p mod-sym)
          (%register-route-entry! state "identity-signup" "/signup" '(:method :post) combined-prefix next-level)
@@ -608,7 +641,8 @@
         (%config-error ":view ~S options must be a keyword plist, got ~S" (or rname handler) tail))
       (let ((view-opts (list :route-name rname :handler handler))
             (accept nil)
-            (extra-preds nil))
+            (extra-preds nil)
+            (mws nil))
         (loop for (k v) on tail by #'cddr do
           (case k
             (:route
@@ -617,6 +651,8 @@
              (setf (getf view-opts :route-name) v))
             (:public     (setf (getf view-opts :public) v))
             (:permission (setf (getf view-opts :permission) v))
+            (:role       (setf mws (append mws (list `(effect-ring:wrap-role ,(effect-ring-internal:normalize-auth-name v nil))))))
+            (:middleware (setf mws (append mws (%normalize-mer-mw-list v))))
             (:csrf       (setf (getf view-opts :csrf) v))
             (:renderer   (setf (getf view-opts :renderer) v))
             (:http-cache (setf (getf view-opts :http-cache) v))
@@ -625,7 +661,9 @@
             (:accept     (setf accept v))
             (:predicates (setf extra-preds v))
             (otherwise
-             (%config-error "Unknown :view option ~S (allowed: :route :public :permission :csrf :renderer :http-cache :context :name :accept :predicates)" k))))
+             (%config-error "Unknown :view option ~S (allowed: :route :public :permission :role :middleware :csrf :renderer :http-cache :context :name :accept :predicates)" k))))
+        (when mws
+          (setf (getf view-opts :middleware) mws))
         (let ((merged-preds (%merge-view-predicates method accept extra-preds)))
           (when merged-preds
             (setf (getf view-opts :predicates) merged-preds)))
@@ -684,7 +722,7 @@
       (when (and handler nested-views)
         (%config-error ":route ~S cannot combine an inline handler with nested (:view ...) clauses" rname))
       (let ((route-flags nil) (route-factory nil) (route-pregen nil) (route-preds nil)
-            (view-opts nil) (accept nil) (extra-preds nil))
+            (view-opts nil) (accept nil) (extra-preds nil) (route-mws nil))
         (loop for (k v) on rest-opts by #'cddr do
           (case k
             (:flags            (setf route-flags v))
@@ -693,6 +731,8 @@
             (:route-predicates (setf route-preds v))
             (:public           (setf (getf view-opts :public) v))
             (:permission       (setf (getf view-opts :permission) v))
+            (:role             (setf route-mws (append route-mws (list `(effect-ring:wrap-role ,(effect-ring-internal:normalize-auth-name v nil))))))
+            (:middleware       (setf route-mws (append route-mws (%normalize-mer-mw-list v))))
             (:csrf             (setf (getf view-opts :csrf) v))
             (:renderer         (setf (getf view-opts :renderer) v))
             (:http-cache       (setf (getf view-opts :http-cache) v))
@@ -701,15 +741,16 @@
             (:accept           (setf accept v))
             (:predicates       (setf extra-preds v))
             (otherwise
-             (%config-error "Unknown :route option ~S on ~S (allowed: :flags :factory :pregenerator :route-predicates :public :permission :csrf :renderer :http-cache :context :name :accept :predicates)"
+             (%config-error "Unknown :route option ~S on ~S (allowed: :flags :factory :pregenerator :route-predicates :public :permission :role :middleware :csrf :renderer :http-cache :context :name :accept :predicates)"
                             k rname))))
         (if nested-views
             (progn
               (when (or view-opts accept extra-preds)
                 (%config-error ":route ~S with nested (:view ...) clauses must place view options on each (:view ...)" rname))
-              (let ((nested-methods
-                      (mapcar (lambda (vargs) (%process-view-spec! state rname vargs level))
-                              nested-views)))
+              (let* ((*mer-scope-middlewares* (append *mer-scope-middlewares* route-mws))
+                     (nested-methods
+                       (mapcar (lambda (vargs) (%process-view-spec! state rname vargs level))
+                               nested-views)))
                 (%register-route-entry!
                  state rname pattern
                  (list :method (%infer-route-method explicit-method nested-methods)
@@ -722,7 +763,9 @@
                (list :method method :factory route-factory :pregenerator route-pregen
                      :predicates route-preds :flags route-flags)
                prefix level)
-              (when (or handler view-opts accept extra-preds)
+              (when (or handler view-opts accept extra-preds route-mws)
+                (when route-mws
+                  (setf (getf view-opts :middleware) route-mws))
                 (let ((full-vopts (list* :route-name rname :handler handler view-opts))
                       (merged (%merge-view-predicates method accept extra-preds)))
                   (when merged (setf (getf full-vopts :predicates) merged))
@@ -770,6 +813,10 @@
                                                  '(:websocket))
                                       :predicates predicates)
                                 prefix level)
+        (%register-view-entry! state
+          (list :route-name rname :public t
+                :handler (list :ws-view headers on-connect on-message on-close))
+          level)
         (push (list :name rname
                     :pattern (%join-route-prefix prefix pattern)
                     :headers headers
@@ -1016,22 +1063,100 @@
        (dolist (item (rest clause)) (%process-include-item! state item prefix level)))
       (:route               (%process-inline-route! state (rest clause) prefix level))
       (:view                (%process-view-spec! state nil (rest clause) level))
+      (:scope
+       (let ((sub-prefix (second clause))
+             (tail (cddr clause))
+             (scope-mws nil)
+             (auth-opts nil))
+         (unless (stringp sub-prefix)
+           (%config-error ":scope expects `(:scope \"/prefix\" [:middleware ...] [:role ...] [:permission ...] [:csrf ...] <clauses...>)`, got ~S" clause))
+         (loop while (and tail (keywordp (first tail))) do
+           (when (null (cdr tail))
+             (%config-error ":scope ~S option ~S is missing its value" sub-prefix (first tail)))
+           (let ((sk (pop tail)) (sv (pop tail)))
+             (cond
+               ((eq sk :middleware)
+                (setf scope-mws (append scope-mws (%normalize-mer-mw-list sv))))
+               ((member sk '(:authenticated :recent-auth :role :roles :permission :permissions :scope :scopes :csrf) :test #'eq)
+                (setf auth-opts (append auth-opts (list sk sv))))
+               (t
+                (%config-error "Unknown :scope option ~S (allowed: :middleware :authenticated :recent-auth :role :roles :permission :permissions :scope :scopes :csrf)" sk)))))
+         (let* ((combined-prefix (%join-route-prefix prefix sub-prefix))
+                (*mer-scope-middlewares*
+                  (append *mer-scope-middlewares*
+                          scope-mws
+                          (when auth-opts (effect-ring-internal:expand-auth-middleware-forms auth-opts)))))
+           (dolist (inner tail)
+             (%process-clause! state inner combined-prefix level)))))
       (:websocket           (%process-websocket-clause! state (rest clause) prefix level))
       (:exceptions
        (dolist (item (rest clause)) (%process-exception-item! state item level)))
       (:request-methods
        (dolist (item (rest clause)) (%process-request-method-item! state item level)))
       (:security
-       (let ((opts (rest clause)))
+       (let ((opts (rest clause))
+             (id-cfg (copy-list (%cfg-state-identity-config state))))
          (unless (evenp (length opts))
-           (%config-error ":security expects a keyword plist (:policy ... :session ... :default-permission ... :csrf ...), got ~S" opts))
+           (%config-error ":security expects a keyword plist, got ~S" opts))
          (loop for (k v) on opts by #'cddr do
            (case k
              (:policy             (setf (%cfg-state-security-policy state) v))
              (:session            (setf (%cfg-state-session-factory state) v))
              (:default-permission (setf (%cfg-state-default-permission state) (%normalize-view-perm-value v)))
              (:csrf               (setf (%cfg-state-default-csrf-options state) v))
-             (otherwise           (%config-error "Unknown :security option ~S (allowed: :policy :session :default-permission :csrf)" k))))))
+             (:auth-cookie
+              (let ((s (%eval-comptime-data-expr v)))
+                (unless (and (stringp s) (plusp (length s)))
+                  (%config-error ":security :auth-cookie must be a non-empty string, got ~S" v))
+                (setf (getf id-cfg :auth-cookie) s)))
+             (:flash-cookie
+              (let ((s (%eval-comptime-data-expr v)))
+                (unless (and (stringp s) (plusp (length s)))
+                  (%config-error ":security :flash-cookie must be a non-empty string, got ~S" v))
+                (setf (getf id-cfg :flash-cookie) s)))
+             (:cookie-path
+              (let ((s (%eval-comptime-data-expr v)))
+                (unless (and (stringp s) (plusp (length s)) (char= (char s 0) #\/))
+                  (%config-error ":security :cookie-path must start with '/', got ~S" v))
+                (setf (getf id-cfg :cookie-path) s)))
+             (:cookie-secure
+              (setf (getf id-cfg :cookie-secure) (effect-internal:opt-true-p v)))
+             (:same-site
+              (unless (member v '(:lax :strict :none) :test #'eq)
+                (%config-error ":security :same-site must be :lax, :strict, or :none, got ~S" v))
+              (setf (getf id-cfg :same-site) v))
+             (:session-ttl
+              (let ((n (%eval-comptime-data-expr v)))
+                (unless (and (integerp n) (> n 0))
+                  (%config-error ":security :session-ttl must be an integer > 0 seconds, got ~S" v))
+                (setf (getf id-cfg :session-ttl-secs) n)))
+             (:recent-auth-window
+              (let ((n (%eval-comptime-data-expr v)))
+                (unless (and (integerp n) (> n 0))
+                  (%config-error ":security :recent-auth-window must be an integer > 0 seconds, got ~S" v))
+                (setf (getf id-cfg :recent-auth-window-secs) n)))
+             (:pbkdf2-iterations
+              (let ((n (%eval-comptime-data-expr v)))
+                (unless (and (integerp n) (>= n 10000))
+                  (%config-error ":security :pbkdf2-iterations must be an integer >= 10000, got ~S" v))
+                (setf (getf id-cfg :pbkdf2-iterations) n)))
+             (:lockout-on-failure
+              (setf (getf id-cfg :lockout-on-failure) (effect-internal:opt-true-p v)))
+             (otherwise
+              (%config-error "Unknown :security option ~S (allowed: :policy :session :default-permission :csrf :auth-cookie :flash-cookie :cookie-path :cookie-secure :same-site :session-ttl :recent-auth-window :pbkdf2-iterations :lockout-on-failure)" k))))
+         ;; Eager compile-time RFC 6265bis + NIST SP 800-132 + TTL validation via ACL2 Domain 8 kernel
+         (let ((check (mandrill-formal-kernels:validate-identity-policy-config
+                       (or (getf id-cfg :auth-cookie) "")
+                       (or (getf id-cfg :flash-cookie) "")
+                       (or (getf id-cfg :cookie-path) "")
+                       (not (null (getf id-cfg :cookie-secure)))
+                       (or (getf id-cfg :same-site) :lax)
+                       (or (getf id-cfg :session-ttl-secs) 0)
+                       (or (getf id-cfg :recent-auth-window-secs) 0)
+                       (or (getf id-cfg :pbkdf2-iterations) 0))))
+           (unless (eq (first check) :ok)
+             (%config-error ":security identity policy rejected by RFC 6265bis/NIST validator (~S)" (second check))))
+         (setf (%cfg-state-identity-config state) id-cfg)))
       (:web
        (setf (%cfg-state-web-config state) (%parse-web-config-clause (rest clause))))
       (:vite
@@ -1425,6 +1550,7 @@
                   :session-factory (%cfg-state-session-factory state)
                   :default-permission default-perm
                   :default-csrf-options (%cfg-state-default-csrf-options state)
+                  :identity-config (%cfg-state-identity-config state)
                   :locale-negotiator (%cfg-state-locale-negotiator state)
                   :db-config (%cfg-state-db-config state)
                   :tweens-ordered tweens-ordered :derivers-ordered derivers-ordered
@@ -1510,11 +1636,43 @@
                       collect `(register-view-renderer ',h ,rn))))
            (raw-neg (mer-app-spec-locale-negotiator spec))
            (inline-neg-p (and (consp raw-neg) (keywordp (first raw-neg))))
-           (pkg (or (symbol-package name) *package*))
+           (pkg *package*)
            (neg-sym (when inline-neg-p
                       (effect-internal:symb-in pkg "%" (string-trim '(#\*) (symbol-name name)) "-LOCALE-NEGOTIATOR")))
            (void-sym (intern "VOID" pkg))
            (effective-neg (if inline-neg-p neg-sym raw-neg))
+           (mw-thunk-defs nil)
+           (mw-idx 0)
+           (compiled-views
+             (loop for v in (mer-app-spec-views spec)
+                   for raw-mws = (getf v :middleware)
+                   collect
+                   (if (null raw-mws)
+                       v
+                       (let* ((copy (copy-list v))
+                              (refs
+                                (loop for mw in raw-mws
+                                      collect
+                                      (if (and (symbolp mw) (not (keywordp mw)))
+                                          (list :mw-fn mw)
+                                          (let* ((idx (incf mw-idx))
+                                                 (tsym (effect-internal:symb-in
+                                                        pkg "%" (string-trim '(#\*) (symbol-name name))
+                                                        "-MW-" (princ-to-string idx))))
+                                            (push
+                                             `(coalton:coalton-toplevel
+                                                (coalton:declare ,tsym
+                                                  (,void-sym coalton:->
+                                                    ((effect-ring:RingRequest coalton:->
+                                                      (effect:Effect mer:MerEnv effect-ring:RingError (effect-ring:RingResponse mer:MerEnv)))
+                                                     coalton:->
+                                                     (effect-ring:RingRequest coalton:->
+                                                      (effect:Effect mer:MerEnv effect-ring:RingError (effect-ring:RingResponse mer:MerEnv))))))
+                                                (coalton:define (,tsym) ,mw))
+                                             mw-thunk-defs)
+                                            (list :mw-thunk tsym))))))
+                         (setf (getf copy :middleware) refs)
+                         copy))))
            (budget-expr (cond
                           ((mer-app-spec-budget-plist spec) `',(mer-app-spec-budget-plist spec))
                           (budget-raw budget-raw)
@@ -1527,12 +1685,13 @@
               `((coalton:coalton-toplevel
                   (coalton:declare ,neg-sym (,void-sym coalton:-> mer-i18n:LocaleNegotiator))
                   (coalton:define (,neg-sym) (mer-i18n:locale-negotiator ,@raw-neg)))))
+          ,@(nreverse mw-thunk-defs)
           (eval-when (:compile-toplevel :load-toplevel :execute)
             ,@route-schema-forms
             ,@view-renderer-forms
             (let* ((intro (make-mer-introspector
                            :routes ',(mer-introspector-routes (mer-app-spec-introspector spec))
-                           :views ',(mer-introspector-views (mer-app-spec-introspector spec))
+                           :views ',compiled-views
                            :tweens ',(mer-introspector-tweens (mer-app-spec-introspector spec))
                            :derivers ',(mer-introspector-derivers (mer-app-spec-introspector spec))
                            :renderers ',(mer-introspector-renderers (mer-app-spec-introspector spec))
@@ -1547,11 +1706,12 @@
                          :session-factory ',(mer-app-spec-session-factory spec)
                          :default-permission ',(mer-app-spec-default-permission spec)
                          :default-csrf-options ',(mer-app-spec-default-csrf-options spec)
+                         :identity-config ',(mer-app-spec-identity-config spec)
                          :locale-negotiator ',effective-neg
                          :db-config ',(mer-app-spec-db-config spec)
                          :tweens-ordered ',(mer-app-spec-tweens-ordered spec)
                          :derivers-ordered ',(mer-app-spec-derivers-ordered spec)
-                         :routes ',routes :views ',(mer-app-spec-views spec)
+                         :routes ',routes :views ',compiled-views
                          :renderers ',(mer-app-spec-renderers spec)
                          :subscribers ',(mer-app-spec-subscribers spec)
                          :static-views ',(mer-app-spec-static-views spec)

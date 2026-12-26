@@ -172,8 +172,8 @@
   (declare tm-tween-factory
            (eff:HasSql :r
             => MerDbConfig
-            -> (((mer:MerRequest :ctx) -> (eff:Effect :r mer:MerError mer:MerResponse))
-                -> ((mer:MerRequest :ctx) -> (eff:Effect :r mer:MerError mer:MerResponse)))))
+            -> (((mer:MerRequest :ctx) -> (eff:Effect :r mer:MerError (ring:RingResponse :r)))
+                -> ((mer:MerRequest :ctx) -> (eff:Effect :r mer:MerError (ring:RingResponse :r))))))
   (define (tm-tween-factory _cfg)
     (fn (next-handler)
       (fn (req)
@@ -216,7 +216,10 @@
                 (eff:eff-fail e)))
            (_ (eff:eff-from-exit ex)))))))
 
-  (declare retry-tween-factory (MerDbConfig -> (((mer:MerRequest :ctx) -> (eff:Effect :r mer:MerError mer:MerResponse)) -> ((mer:MerRequest :ctx) -> (eff:Effect :r mer:MerError mer:MerResponse)))))
+  (declare retry-tween-factory
+           (MerDbConfig
+            -> (((mer:MerRequest :ctx) -> (eff:Effect :r mer:MerError (ring:RingResponse :r)))
+                -> ((mer:MerRequest :ctx) -> (eff:Effect :r mer:MerError (ring:RingResponse :r))))))
   (define (retry-tween-factory cfg)
     (let ((max-attempts (.retry-max-attempts cfg)))
       (fn (next-handler)

@@ -44,17 +44,18 @@
 
 (defun budget-per-slot-bytes (budget-plist region-key &key (divisor 1))
   "Derive an exact per-operation byte capacity `floor(region_bytes / (concurrency * divisor))`
-   from `budget-plist` with ZERO magic numbers and ZERO silent clamps."
+   from `budget-plist` via the ACL2 guard-verified `budget-per-slot-kernel`
+   (ZERO magic numbers, ZERO silent clamps)."
   (unless (and (integerp divisor) (>= divisor 1))
     (error "budget-per-slot-bytes divisor must be >= 1, got ~S" divisor))
   (let* ((region-bytes (budget-plist-get budget-plist region-key))
-         (slots (* (budget-concurrency budget-plist) divisor))
-         (cap (floor region-bytes slots)))
-    (when (zerop cap)
-      (error 'mandrill-ffi:mandrill-budget-compile-error
-             :diagnostic (format nil "Derived per-slot capacity for ~S is 0 (region=~D bytes, slots=~D)"
-                                 region-key region-bytes slots)))
-    cap))
+         (concurrency  (budget-concurrency budget-plist))
+         (res (mandrill-formal-kernels:budget-per-slot-kernel region-bytes concurrency divisor)))
+    (if (eq (car res) :ok)
+        (cadr res)
+        (error 'mandrill-ffi:mandrill-budget-compile-error
+               :diagnostic (format nil "Derived per-slot capacity for ~S is 0 (region=~D bytes, slots=~D)"
+                                   region-key region-bytes (* concurrency divisor))))))
 
 (defun budget-html-cap-bytes (budget-plist &key (divisor 1))
   "Derive per-render HTML/SSE/Suspense byte capacity from `:html-bytes`."
@@ -84,11 +85,13 @@
 ;;; ---------------------------------------------------------------------------
 
 (defun %assert-bridge-floor (label supplied-bytes min-bytes required-align)
-  (when (< supplied-bytes min-bytes)
-    (error 'mandrill-ffi:mandrill-budget-compile-error
-           :diagnostic
-           (format nil "~A budget (~D bytes) is below exact Rust demand (~D bytes, align ~D)"
-                   label supplied-bytes min-bytes required-align)))
+  "Validate `supplied-bytes >= min-bytes` via the ACL2 guard-verified `budget-assert-floor-kernel`."
+  (let ((res (mandrill-formal-kernels:budget-assert-floor-kernel supplied-bytes min-bytes)))
+    (unless (eq (car res) :ok)
+      (error 'mandrill-ffi:mandrill-budget-compile-error
+             :diagnostic
+             (format nil "~A budget (~D bytes) is below exact Rust demand (~D bytes, align ~D)"
+                     label supplied-bytes min-bytes required-align))))
   (values min-bytes required-align))
 
 (defun verify-budget-plist (raw-plist &key html-cap cms-cap tracing-cap
@@ -453,14 +456,23 @@ partitioned strictly by the consumer's explicit percentages."
                      :diagnostic
                      (format nil "Total :memory (~D bytes) is below exact Rust foundation demand (~D bytes)"
                              total-memory foundation)))
-            (let ((distributable (- total-memory foundation)))
+            (let* ((distributable (- total-memory foundation))
+                   (pct-ints (mapcar (lambda (pair) (or (cdr pair) 0)) pct-pairs))
+                   (pct-res  (mandrill-formal-kernels:budget-pct-allocations-kernel distributable pct-ints)))
+              (unless (eq (car pct-res) :ok)
+                (error 'mandrill-ffi:mandrill-budget-compile-error
+                       :diagnostic (format nil "Partition percentages invalid (~S, sum=~D%)"
+                                           (cadr pct-res) pct-sum)))
+              (let ((pct-bytes-alist (mapcar (lambda (pair alloc)
+                                               (cons (car pair) (and (cdr pair) alloc)))
+                                             pct-pairs (cadr pct-res))))
               (flet ((sub-bytes (sub pct-key explicit-key)
                        (let ((explicit (or (and (listp sub) (getf sub :bytes))
                                            (getf resolved explicit-key)))
-                             (pct (cdr (assoc pct-key pct-pairs))))
+                             (pct-alloc (cdr (assoc pct-key pct-bytes-alist))))
                          (cond
                            (explicit explicit)
-                           (pct (floor (* distributable pct) 100))
+                           (pct-alloc pct-alloc)
                            ((or (eq sub t)
                                 (and (listp sub) sub
                                      (or (not (member :enabled sub)) (getf sub :enabled))))
@@ -502,7 +514,7 @@ partitioned strictly by the consumer's explicit percentages."
                          :otel-bytes otel-bytes :tracing-bytes tracing-bytes
                          :error-detail-bytes err-bytes :diagnostic-capacity diag-cap)
                    :html-cap html-cap
-                   :cms-cap cms-cap))))))))))
+                   :cms-cap cms-cap)))))))))))
 
 (effect-internal:defmacro! verified-budget (&rest plist-and-bridge-caps)
   "Compile-time budget verification macro (ZERO `cl:eval`).

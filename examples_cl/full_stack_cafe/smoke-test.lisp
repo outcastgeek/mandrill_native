@@ -14,12 +14,10 @@
 
 (in-package #:cl-user)
 
-(unless (find-package '#:mer-bootstrap)
-  (load (merge-pathnames #P"../../cl/bootstrap.lisp" (or *load-truename* *compile-file-truename*))))
+(unless (find-package '#:examples-bootstrap)
+  (load (merge-pathnames #P"../bootstrap.lisp" (or *load-truename* *compile-file-truename*))))
 (unless (find-package '#:full-stack-cafe)
-  (mer-bootstrap:load-app
-   :full-stack-cafe
-   :app-dir (make-pathname :name nil :type nil :defaults (or *load-truename* *compile-file-truename*))))
+  (examples-bootstrap:load-app :full-stack-cafe))
 
 ;;; Coalton Seed Verification Helper (`#:full-stack-cafe-smoke-ct`) -----------
 
@@ -32,12 +30,17 @@
   ;; Run starter seed twice to prove idempotency
   (app:seed-cafe-data! pool)
   (app:seed-cafe-data! pool)
-  (drinks <- (sql:pool-query pool app:list-menu-items))
+  (drinks <- (sql:pool-query pool app:list-menu-items :locale "en-US" :default-locale "en-US"))
   (assert-eq (count drinks) 4 "Expected 4 seeded drinks after idempotent seed-cafe-data!")
+  (assert-true (== (app:menu-item-display-name drinks "oat-cortado") "Oat Cortado")
+               "Expected English menu translation from cafe_menu_item_translations")
+  (fr-drinks <- (sql:pool-query pool app:list-menu-items :locale "fr" :default-locale "en-US"))
+  (assert-true (== (app:menu-item-display-name fr-drinks "oat-cortado") "Cortado à l'avoine")
+               "Expected French menu translation from cafe_menu_item_translations")
   (roles <- (id:identity-list-roles))
   (assert-true (>= (count roles) 3) "Expected >= 3 seeded RBAC roles (customer, barista, operator)")
   (users <- (id:identity-list-users))
-  (assert-true (>= (count users) 1) "Expected seeded demo cafe_operator account"))
+  (assert-true (>= (count users) 3) "Expected one seeded demo account per RBAC role"))
 
 (def-fn encode-params-json ((p Params) -> (Effect MerEnv eff:RuntimeError :string))
   (eff:json-encode p))
@@ -105,6 +108,18 @@
         (push (cons kstr v) alist)))
     (coalton:call-coalton-function effect:params-from-alist (nreverse alist))))
 
+(defun %post-form (app uri body &key cookie)
+  "Submit a native urlencoded browser form POST (Accept: text/html)."
+  (let ((hdrs (list (cons "Host" "cafe.local")
+                    (cons "Origin" "https://cafe.local")
+                    (cons "Accept" "text/html")
+                    (cons "Content-Type" "application/x-www-form-urlencoded"))))
+    (when cookie (push (cons "Cookie" cookie) hdrs))
+    (test-post! app uri :headers hdrs :body body)))
+
+(defun %body-has? (resp needle)
+  (not (null (search needle (resp-body resp)))))
+
 (defun %fetch-csrf (app cookie uri &optional (method "POST"))
   (let* ((resp (test-get! app "/identity/csrf"
                           :query (format nil "method=~A&uri=~A" method uri)
@@ -152,21 +167,27 @@
 
       ;; 3. 3-locale SSR HTML, Menu cache miss->hit, Vite assets, & /i18n/fr-CA.json ETag/304
       (def-smoke-check "3-locale SSR Home/Menu, Vite assets (ETag/304), & /i18n/fr-CA.json"
-        (expect-http (test-get! app "/en-US")
-                     :status 200
-                     :headers '(:x-cafe-service "full-stack-cafe")
-                     :body (list "Mandrill Cafe" "Oat Cortado" vite-css vite-home
-                                 "drink-customizer-dialog" "order-bag-drawer"))
+        (let ((home (test-get! app "/en-US")))
+          (expect-http home
+                       :status 200
+                       :headers '(:x-cafe-service "full-stack-cafe")
+                       :body (list "Mandrill Cafe" "Oat Cortado" vite-css vite-home
+                                   "drink-customizer-dialog" "order-bag-drawer"
+                                   "Good coffee, ready when you are." "hreflang=\"fr\""
+                                   "Français" "Every day · 7:00–18:00"))
+          (assert (not (%body-has? home "MemoryPlan")) nil "Home exposed MemoryPlan telemetry")
+          (assert (not (%body-has? home "WebSocket Order Console")) nil "Home exposed old WebSocket console")
+          (assert (not (%body-has? home "Explore the Full Stack")) nil "Home exposed architecture tour"))
         (expect-http (test-get! app "/fr")
                      :status 200
-                     :body (list "Cortado a l avoine" "ui-accordion"))
+                     :body (list "Cortado à l'avoine" "Commandez à" "Langue"))
         (expect-http (test-get! app "/fr-CA")
                      :status 200
-                     :body (list "Café Mandrill Montréal" "Sac de commande" "Comptoir de cueillette"))
+                     :body (list "Café Mandrill Montréal" "Votre sac" "Aller au contenu principal"))
         (expect-http (test-get! app "/en-US/menu")
                      :status 200
                      :headers '(:x-cafe-cache "miss")
-                     :body (list "menu-board" vite-menu "Seasonal Maple Cold Brew"))
+                     :body (list "menu-board" vite-menu "Seasonal Maple Cold Brew" "Live pickup queue"))
         (expect-http (test-get! app "/en-US/menu")
                      :status 200
                      :headers '(:x-cafe-cache "hit"))
@@ -178,7 +199,7 @@
                        :status 304))
         (let* ((i18n-r (test-get! app "/i18n/fr-CA.json"))
                (etag   (resp-header i18n-r "etag")))
-          (expect-http i18n-r :status 200 :body (list "Café Mandrill Montréal" "Sac de commande" "Comptoir de cueillette"))
+          (expect-http i18n-r :status 200 :body (list "Café Mandrill Montréal" "Votre sac" "Mes commandes"))
           (assert (and etag (plusp (length etag))) nil "Missing ETag on /i18n/fr-CA.json")
           (expect-http (test-get! app "/i18n/fr-CA.json" :headers (list (cons "If-None-Match" etag)))
                        :status 304))
@@ -197,7 +218,9 @@
             (placed-order-id nil)
             (cancel-order-id nil))
         (def-smoke-check "Unauthenticated 401 gates, customer register/login/CSRF, & 403 RBAC isolation"
-          (expect-http (test-get! app "/en-US/pickup") :status 401 :body (list "Sign In Required"))
+          (expect-http (test-get! app "/en-US/pickup") :status 401 :body (list "Sign in required"))
+          (expect-http (test-get! app "/en-US/pickup/orders/stream") :status 401)
+          (expect-http (test-get! app "/en-US/pickup/board/stream") :status 401)
           (expect-http (%post-json app "/orders" "{\"item\":\"espresso\"}") :status 401)
           (expect-http (%post-json app "/identity/register"
                                    "{\"username\":\"alice\",\"password\":\"Alice-Pass-2026!\",\"role\":\"operator\"}")
@@ -271,7 +294,7 @@
                                        :cookie alice-cookie :csrf cancel-csrf)
                            :status 409 :body (list "invalid_order_transition")))))
 
-        (def-smoke-check "Barista advance lifecycle, customer collect, 3-slot DSD Suspense, & Datastar SSE"
+        (def-smoke-check "Barista advance lifecycle, live customer/board/dashboard Datastar SSE, & DSD Suspense"
           (let ((lr (%post-json app "/identity/login"
                                 (%encode-json-payload :username "cafe_operator" :password "CafeOperator-2026!"))))
             (expect-http lr :status 200)
@@ -294,6 +317,32 @@
                                      (%encode-json-payload :order-id placed-order-id)
                                      :cookie op-cookie :csrf adv-csrf)
                          :status 409))
+          ;; Customer order page and pickup board receive live Datastar SSE patches
+          (let ((orders-sse (test-get! app "/en-US/pickup/orders/stream"
+                                       :query "once=1"
+                                       :headers (list (cons "Cookie" alice-cookie)))))
+            (expect-http orders-sse
+                         :status 200
+                         :headers '(:content-type "text/event-stream")
+                         :body (list "event: datastar-patch-elements"
+                                     "event: datastar-patch-signals"
+                                     "selector #pickup-orders-body"
+                                     "selector #live-queue-status"
+                                     "status-ready" "1 drink in the queue"
+                                     "\"order_count\":2"))
+            (assert (%body-has? orders-sse
+                                (format nil "data-collect-order-id=\"~D\"" placed-order-id))
+                    nil "Customer SSE did not include ready collect action"))
+          (expect-http (test-get! app "/en-US/pickup/board/stream"
+                                  :query "once=1"
+                                  :headers (list (cons "Cookie" alice-cookie)))
+                       :status 200
+                       :headers '(:content-type "text/event-stream")
+                       :body (list "event: datastar-patch-elements"
+                                   "selector #pickup-stream-orders"
+                                   "selector #pickup-stream-specials"
+                                   "selector #pickup-stream-barista"
+                                   "status-ready" "\"open_orders\":1"))
           ;; Alice collects ready order (Mode A) & direct counter collect (Mode B)
           (let ((col-csrf (%fetch-csrf app alice-cookie "/pickup/collect")))
             (expect-http (%post-json app "/pickup/collect"
@@ -304,9 +353,24 @@
                                      (%encode-json-payload :item "matcha-latte" :note "at counter")
                                      :cookie alice-cookie :csrf col-csrf)
                          :status 200 :body (list "\"status\":\"collected\"" "\"item\":\"matcha-latte\"")))
-          ;; Pickup page & 3-slot SQL HTML5 DSD Suspense stream
-          (expect-http (test-get! app "/en-US/pickup" :headers (list (cons "Cookie" alice-cookie)))
-                       :status 200 :body (list "place-order-form" "oat-cortado" "matcha-latte"))
+          ;; Customer orders page & 3-slot HTML5 DSD pickup board
+          (let ((pickup (test-get! app "/en-US/pickup" :headers (list (cons "Cookie" alice-cookie)))))
+            (expect-http pickup :status 200
+                         :body (list "pickup-orders" "orders-list" "Oat Cortado" "Live pickup queue"
+                                     "Open live pickup board"
+                                     "data-pickup-orders-stream=\"/en-US/pickup/orders/stream\""
+                                     "pickup-live-status"))
+            (assert (not (%body-has? pickup "place-order-form")) nil "Duplicate order form returned to My orders")
+            (assert (not (%body-has? pickup "Direct Counter Pickup")) nil "Counter form leaked to My orders"))
+          (expect-http (test-get! app "/en-US/pickup/orders/stream"
+                                  :query "once=1"
+                                  :headers (list (cons "Cookie" alice-cookie)))
+                       :status 200
+                       :headers '(:content-type "text/event-stream")
+                       :body (list "selector #pickup-orders-body"
+                                   "selector #live-queue-status"
+                                   "status-collected" "No wait right now"
+                                   "\"order_count\":3"))
           (expect-http (test-get! app "/en-US/pickup/stream" :headers (list (cons "Cookie" alice-cookie)))
                        :status 200
                        :body (list "shadowrootmode=\"open\""
@@ -316,17 +380,127 @@
                                    "slot=\"active-orders\""
                                    "slot=\"menu-specials\""
                                    "slot=\"barista-queue\""
-                                   "Oat Cortado"))
-          ;; Operator dashboard & live Datastar SSE stream
-          (expect-http (test-get! app "/en-US/dashboard" :headers (list (cons "Cookie" op-cookie)))
-                       :status 200 :body (list "operator-dashboard" "barista-queue" "runtime-snapshot"))
-          (expect-http (test-get! app "/dashboard/stream" :headers (list (cons "Cookie" op-cookie)))
+                                   "Oat Cortado" "Live pickup board"
+                                   "data-pickup-board-stream=\"/en-US/pickup/board/stream\""
+                                   "pickup-board-live-status"))
+          ;; Barista counter & live Datastar SSE queue stream
+          (let ((dash (test-get! app "/en-US/dashboard" :headers (list (cons "Cookie" op-cookie)))))
+            (expect-http dash :status 200 :body (list "operator-dashboard" "barista-queue"
+                                                      "barista-queue-list" "Barista counter"
+                                                      "barista-collected-count"))
+            (assert (not (%body-has? dash "runtime-snapshot")) nil "Dashboard exposed telemetry snapshot")
+            (assert (not (%body-has? dash "Prometheus")) nil "Dashboard exposed Prometheus link"))
+          (expect-http (test-get! app "/dashboard/stream" :query "once=1" :headers (list (cons "Cookie" op-cookie)))
                        :status 200
                        :headers '(:content-type "text/event-stream")
                        :body (list "event: datastar-patch-elements"
                                    "event: datastar-patch-signals"
-                                   "#runtime-snapshot"
-                                   "\"rss_bytes\":")))
+                                   "#barista-queue-list"
+                                   "#barista-open-count"
+                                   "#barista-collected-count"
+                                   "\"open_orders\":"))
+          (assert (not (%body-has? (test-get! app "/dashboard/stream" :query "once=1" :headers (list (cons "Cookie" op-cookie)))
+                                   "#runtime-snapshot"))
+                  nil "SSE stream still patches telemetry snapshot"))
+
+        (def-smoke-check "SSR doctype/accessibility markup, native HTML forms, role-aware login redirect, & SSE patches"
+          ;; Anonymous home: doctype, skip link, aria-current, permission-aware nav (no staff/admin link)
+          (let ((home (test-get! app "/en-US")))
+            (expect-http home :status 200 :body (list "<!DOCTYPE html>" "skip-link" "aria-current=\"page\""
+                                                      "hreflang=\"fr-CA\"" "Français (Canada)"))
+            (assert (not (%body-has? home "href=\"/en-US/admin/roles\"")) nil "Anonymous home exposed admin nav")
+            (assert (not (%body-has? home "href=\"/en-US/dashboard\"")) nil "Anonymous home exposed staff nav")
+            (assert (%body-has? home "data-customize-slug=\"oat-cortado\"") nil "Missing customizer trigger"))
+          ;; Login tabs must contain native buttons
+          (let ((login-page (test-get! app "/en-US/login")))
+            (expect-http login-page :status 200
+                         :body (list "<ui-tabs-tab value=\"signin\"><button type=\"button\""
+                                     "<ui-tabs-tab value=\"register\"><button type=\"button\"")))
+          ;; Native form registration -> 303 to localized login page
+          (let* ((reg ( %post-form app "/identity/register"
+                                   "username=bob_form&password=Bob-Form-Pass-2026!"))
+                 (reg-cookie (%extract-cookie-header reg)))
+            (expect-http reg :status 303 :headers '(:location "/en-US/login"))
+            (expect-http (test-get! app "/en-US/login" :headers (list (cons "Cookie" reg-cookie)))
+                         :status 200 :body (list "Account bob_form created. Sign in to continue.")))
+          ;; Native form login as customer -> 303 to localized pickup page + session cookie
+          (let* ((lr (%post-form app "/identity/login"
+                                 "username=bob_form&password=Bob-Form-Pass-2026!"))
+                 (bob-cookie (%extract-cookie-header lr)))
+            (expect-http lr :status 303 :headers '(:location "/en-US/pickup"))
+            (assert (plusp (length bob-cookie)) nil "Missing Set-Cookie for native customer login")
+            (let ((pickup (test-get! app "/en-US/pickup" :headers (list (cons "Cookie" bob-cookie)))))
+              (expect-http pickup :status 200
+                           :body (list "<!DOCTYPE html>" "pickup-orders"
+                                       "You haven&#39;t placed any orders yet."))
+              (let ((bob-sse (test-get! app "/en-US/pickup/orders/stream"
+                                        :query "once=1"
+                                        :headers (list (cons "Cookie" bob-cookie)))))
+                (expect-http bob-sse :status 200
+                             :body (list "selector #pickup-orders-body"
+                                         "You haven&#39;t placed any orders yet."
+                                         "\"order_count\":0"))
+                (assert (not (%body-has? bob-sse "Oat Cortado"))
+                        nil "Customer SSE leaked another customer's orders")))
+            (let ((tok (%fetch-csrf app bob-cookie "/orders")))
+              (let* ((placed (%post-form app "/orders"
+                                         (format nil "csrf_token=~A&item=espresso&size=medium&temperature=hot&milk=whole&quantity=1&note=form-order" tok)
+                                         :cookie bob-cookie))
+                     (flash-cookie (%extract-cookie-header placed)))
+                (expect-http placed :status 303 :headers '(:location "/en-US/pickup"))
+                (expect-http (test-get! app "/en-US/pickup"
+                                        :headers (list (cons "Cookie"  (concatenate 'string bob-cookie "; " flash-cookie))))
+                             :status 200 :body (list "ready at the counter."))))
+            (expect-http (test-get! app "/orders" :headers (list (cons "Cookie" bob-cookie)))
+                         :status 200 :body (list "\"status\":\"placed\"" "form-order")))
+          ;; Native form operator login -> 303 to dashboard (role-aware)
+          (let* ((olr (%post-form app "/identity/login"
+                                  "username=cafe_operator&password=CafeOperator-2026!"))
+                 (form-op-cookie (%extract-cookie-header olr)))
+            (expect-http olr :status 303 :headers '(:location "/en-US/dashboard"))
+            (assert (plusp (length form-op-cookie)) nil "Missing Set-Cookie for native operator login")
+            (let ((roles-page (test-get! app "/en-US/admin/roles" :headers (list (cons "Cookie" form-op-cookie)))))
+              (expect-http roles-page :status 200
+                           :body (list "<!DOCTYPE html>" "/static/js/admin." "admin-create-role-form"
+                                       "<ui-field" "name=\"csrf_token\"")))
+            (let ((admin-tok (%fetch-csrf app form-op-cookie "/admin/roles")))
+              (let* ((created (%post-form app "/admin/roles"
+                                          (format nil "csrf_token=~A&name=form_role&password=CafeOperator-2026!" admin-tok)
+                                          :cookie form-op-cookie))
+                     (flash-cookie (%extract-cookie-header created)))
+                (expect-http created :status 303 :headers '(:location "/en-US/admin/roles"))
+                (expect-http (test-get! app "/en-US/admin/roles"
+                                        :headers (list (cons "Cookie"  (concatenate 'string form-op-cookie "; " flash-cookie))))
+                             :status 200 :body (list "Role form_role created.")))
+              (expect-http (test-get! app "/admin/roles" :headers (list (cons "Cookie" form-op-cookie)))
+                           :status 200 :body (list "\"name\":\"form_role\""))))
+          )
+
+        (def-smoke-check "Pre-seeded role accounts and login-page demo account cards"
+          (expect-http (test-get! app "/en-US/login")
+                       :status 200
+                       :body (list "demo-accounts" "cafe_operator" "cafe_barista" "cafe_customer"
+                                   "Manage roles" "Use barista counter" "Place orders"))
+          (let* ((br (%post-form app "/identity/login"
+                                 "username=cafe_barista&password=CafeBarista-2026!"))
+                 (br-cookie (%extract-cookie-header br)))
+            (expect-http br :status 303 :headers '(:location "/en-US/dashboard"))
+            (assert (plusp (length br-cookie)) nil "Missing Set-Cookie for seeded barista login")
+            (expect-http (test-get! app "/en-US/dashboard" :headers (list (cons "Cookie" br-cookie)))
+                         :status 200 :body (list "Barista counter"))
+            (expect-http (test-get! app "/en-US/admin/roles" :headers (list (cons "Cookie" br-cookie)))
+                         :status 403))
+          (let* ((cu (%post-form app "/identity/login"
+                                 "username=cafe_customer&password=CafeCustomer-2026!"))
+                 (cu-cookie (%extract-cookie-header cu)))
+            (expect-http cu :status 303 :headers '(:location "/en-US/pickup"))
+            (assert (plusp (length cu-cookie)) nil "Missing Set-Cookie for seeded customer login")
+            (expect-http (test-get! app "/en-US/pickup" :headers (list (cons "Cookie" cu-cookie)))
+                         :status 200 :body (list "pickup-orders"))
+            (expect-http (test-get! app "/en-US/dashboard" :headers (list (cons "Cookie" cu-cookie)))
+                         :status 403)
+            (expect-http (test-get! app "/en-US/admin/roles" :headers (list (cons "Cookie" cu-cookie)))
+                         :status 403)))
 
         (def-smoke-check "Live identity_rs RBAC Admin API (roles CRUD, step-up, ConcurrencyStamp, accounts) & logout"
           (expect-http (test-get! app "/en-US/admin/roles" :headers (list (cons "Cookie" op-cookie)))

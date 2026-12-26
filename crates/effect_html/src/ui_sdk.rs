@@ -578,27 +578,30 @@ pub fn UiAlertDialog<'a>(
     #[prop(default = "Cancel")] cancel_label: &'a str,
     #[prop(default = "submit")] confirm_button_type: &'a str,
     #[prop(optional)] confirm_on_click: Option<&'a str>,
+    #[prop(optional)] trigger_aria_label: Option<&'a str>,
     #[attrs] attrs: HtmlAttrs<'a>,
 ) -> impl HtmlNode + 'a {
     html! {
         ui-alert-dialog ..attrs {
             ui-alert-dialog-trigger {
-                button type="button" { (trigger_label) }
+                button type="button" aria-label=[trigger_aria_label] { (trigger_label) }
             }
             ui-alert-dialog-backdrop hidden {}
             ui-alert-dialog-content hidden {
                 ui-alert-dialog-title { (title) }
                 ui-alert-dialog-description { (description) }
-                ui-alert-dialog-close {
-                    button type="button" { (cancel_label) }
-                }
-                ui-alert-dialog-close value="confirm" {
-                    button
-                        type=(confirm_button_type)
-                        data-agent-confirm=(confirm_prompt)
-                        data-on:click=[confirm_on_click]
-                    {
-                        (confirm_label)
+                div data-slot="row" data-cms-part="dialog-actions" {
+                    ui-alert-dialog-close {
+                        button type="button" { (cancel_label) }
+                    }
+                    ui-alert-dialog-close value="confirm" {
+                        button
+                            type=(confirm_button_type)
+                            data-agent-confirm=(confirm_prompt)
+                            data-on:click=[confirm_on_click]
+                        {
+                            (confirm_label)
+                        }
                     }
                 }
             }
@@ -704,7 +707,7 @@ pub fn UiPagination<'a>(
     children: HtmlRef<'a>,
 ) -> impl HtmlNode + 'a {
     html! {
-        ui-pagination aria-label=(label) count=(count) page=(page) ..attrs {
+        ui-pagination aria-label=(label) page-count=(count) page=(page) ..attrs {
             ui-pagination-list {
                 (children)
             }

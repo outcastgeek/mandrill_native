@@ -87,8 +87,15 @@
    #:+mandrill-event-cms-capability-call+
    #:+mandrill-event-otel-flush-complete+
    #:+mandrill-event-ping-complete+
+   #:+mandrill-event-ws-ping+
+   #:+mandrill-event-ws-pong+
 
    ;; Enum & flag constants (`structs.lisp`)
+   #:+mandrill-event-flag-none+
+   #:+mandrill-event-flag-sql-rowset+
+   #:+mandrill-event-flag-sql-tx+
+   #:+mandrill-event-flag-sql-exec-summary+
+   #:+mandrill-event-flag-sql-migration-plan+
    #:+mandrill-sql-tx-concurrent+
    #:+mandrill-sql-tx-deferred+
    #:+mandrill-sql-tx-immediate+
@@ -121,6 +128,9 @@
    #:+mandrill-grant-permission+
    #:+mandrill-grant-role+
    #:+mandrill-grant-scope+
+   #:+mandrill-cookie-same-site-lax+
+   #:+mandrill-cookie-same-site-strict+
+   #:+mandrill-cookie-same-site-none+
    #:+mandrill-cms-cap-query-list+
    #:+mandrill-cms-cap-query-detail+
    #:+mandrill-cms-cap-execute-command+
@@ -137,6 +147,7 @@
    #:+mandrill-route-flag-websocket+
    #:+mandrill-response-flag-stream+
    #:+mandrill-response-flag-sse+
+   #:+mandrill-response-flag-ws-custom-ping+
    #:+mandrill-web-flag-csp-nonce+
    #:+mandrill-web-flag-hsts+
    #:+mandrill-web-flag-compression+
@@ -211,6 +222,7 @@
    #:mandrill-sql-param
    #:mandrill-sql-cell
    #:mandrill-sql-migration-spec
+   #:mandrill-identity-config
    #:mandrill-identity-auth-ctx
    #:mandrill-web-security-config
    #:mandrill-cms-resource-spec
@@ -463,6 +475,11 @@
    #:http-request-snapshot-info-headers
    #:http-request-snapshot-info-captures
    #:http-request-snapshot-info-body
+   #:http-request-snapshot-info-server-port
+   #:http-request-snapshot-info-is-websocket
+   #:http-request-snapshot-info-secure-transport
+   #:http-request-snapshot-info-remote-addr
+   #:http-request-snapshot-info-protocol
    #:server-register-route
    #:server-reverse-route
    #:server-reverse-route-full
@@ -493,6 +510,9 @@
    #:http-stream-push-chunk
    #:http-stream-finish
    #:ws-send-text
+   #:ws-send-bytes
+   #:ws-send-ping
+   #:ws-send-pong
    #:ws-close
 
    ;; `crates/effect_html` (`html.lisp`)
@@ -575,6 +595,7 @@
    #:identity-auth-ctx-concurrency-stamp
    #:identity-auth-ctx-csrf-token
    #:identity-init
+   #:identity-init-with-config
    #:identity-signup
    #:identity-login
    #:identity-logout
@@ -701,4 +722,6 @@
    #:otel-validate-traceparent
    #:otel-record-counter
    #:otel-record-latency-ms
-   #:otel-read-recent-logs))
+   #:otel-read-recent-logs
+   #:otel-configure-tracing
+   #:runtime-inflight-ops))

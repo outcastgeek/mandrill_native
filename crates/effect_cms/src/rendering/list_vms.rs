@@ -167,6 +167,8 @@ pub struct ResourceItemActionVM {
     pub href: String,
     /// Confirmation message.
     pub confirm_message: String,
+    /// Optional per-action CSRF token bound to this action's exact method and URI.
+    pub csrf_token: String,
 }
 
 /// One rendered list item.

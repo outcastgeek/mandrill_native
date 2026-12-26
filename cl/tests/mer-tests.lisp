@@ -42,6 +42,7 @@
   (:local-nicknames
    (#:eff   #:effect)
    (#:srv   #:effect-server)
+   (#:ring  #:effect-ring)
    (#:html  #:effect-html)
    (#:sql   #:effect-sql)
    (#:id    #:effect-server-identity)
@@ -103,7 +104,11 @@
    #:pyr-html-403
    #:live-cms-ext
    #:live-cms-store
-   #:grant-cms-perms-to-user))
+   #:auth-cookie-user-id
+   #:grant-cms-perms-to-user
+   #:ring-mw-echo-view
+   #:ring-mw-body-perm-view
+   #:grant-barista-ops-to-user))
 
 (in-package #:mer-tests-ct)
 
@@ -289,7 +294,7 @@
                          (eff:ref-update trace-ref (fn (xs) (Cons "outer:pre" xs)))
                          (resp <- (next req))
                          (eff:ref-update trace-ref (fn (xs) (Cons "outer:post" xs)))
-                         (eff:eff-succeed (mer:response-with-header resp "x-outer-tween" "yes")))))))
+                         (eff:eff-succeed (ring:header resp "x-outer-tween" "yes")))))))
        (let inner-tween =
          (mer:tween-spec
           :name :inner-wrap :over (:excview) :under (:outer-audit)
@@ -306,7 +311,7 @@
           (fn (_req)
             (do
               (eff:ref-update trace-ref (fn (xs) (Cons "main" xs)))
-              (eff:eff-succeed (mer:resp 200 "pong-from-mer"))))))
+              (eff:eff-succeed (ring:response :status 200 :body "pong-from-mer"))))))
 
        (syn-resp    <- (mtest:test-dispatch-synthetic (mtest:test-request :get "/ping")
                                                       srv-cap srv-cap composed Unit))
@@ -319,20 +324,20 @@
               (%header-has? (srv:synthetic-response-headers syn-resp) "x-outer-tween" "yes")))
 
        ;; 4. First-class `invoke-subrequest` (with tweens vs bypassing tweens)
-       (let sub-req = (mer:req :get "/sub" :id 1 :route-id 1 :route :sub :nonce "nonce-1"))
+       (let sub-req = (mer:mer-req :get "/sub" :id 1 :route-id 1 :route :sub :nonce "nonce-1"))
        (sub-with-tweens <-
          (eff:eff-map-error
           (fn (e) (srv:ServerProtocolError (mer:mer-error-message e)))
-          (mer:invoke-subrequest (fn (_) (eff:eff-succeed (mer:resp 200 "sub-ok")))
+          (mer:invoke-subrequest (fn (_) (eff:eff-succeed (ring:response :status 200 :body "sub-ok")))
                                  (singleton outer-tween) True sub-req)))
        (sub-no-tweens <-
          (eff:eff-map-error
           (fn (e) (srv:ServerProtocolError (mer:mer-error-message e)))
-          (mer:invoke-subrequest (fn (_) (eff:eff-succeed (mer:resp 200 "sub-direct")))
+          (mer:invoke-subrequest (fn (_) (eff:eff-succeed (ring:response :status 200 :body "sub-direct")))
                                  (singleton outer-tween) False sub-req)))
        (let subreq-ok =
-         (and (%header-has? (mer:response-headers sub-with-tweens) "x-outer-tween" "yes")
-              (not (%header-present? (mer:response-headers sub-no-tweens) "x-outer-tween"))))
+         (and (%header-has? (ring:response-headers sub-with-tweens) "x-outer-tween" "yes")
+              (not (%header-present? (ring:response-headers sub-no-tweens) "x-outer-tween"))))
 
        (eff:eff-succeed (and bad-stage-rejected tween-order-ok syn-ok subreq-ok))))))
 
@@ -347,10 +352,10 @@
      (srv:server-register-route
       (srv:route-spec :id 1 :name :article-detail :pattern "/{lang}/articles/{slug}" :method :get))
      (let req =
-       (mer:req :get "/fr/articles/intro"
+       (mer:mer-req :get "/fr/articles/intro"
                 :id 1 :route-id 1 :route :article-detail
                 :headers ((:host "cafe.mandrill.test"))
-                :matchdict ((:lang "fr") (:slug "intro"))
+                :path-params ((:lang "fr") (:slug "intro"))
                 :locale "fr"))
 
      ;; RFC 3986 percent-encoding on path segment + query + anchor + authority
@@ -412,7 +417,7 @@
 
             ;; virtual-root honoring X-Vhm-Root header
             (let vhm-req =
-              (mer:req :get "/espresso"
+              (mer:mer-req :get "/espresso"
                        :id 1 :route-id 1 :nonce "nonce-1" :context root-folder
                        :headers ((:x-vhm-root "/drinks"))))
             (vroot <- (mer:virtual-root vhm-req root-folder))
@@ -457,7 +462,7 @@
                :name :x-custom-tag :over (:user-view) :under (:decorated)
                :apply (fn (_cfg next)
                         (fn (req)
-                          (eff:eff-map (fn (resp) (mer:response-with-header resp "x-deriver" "applied"))
+                          (eff:eff-map (fn (resp) (ring:header resp "x-deriver" "applied"))
                                        (next req))))))
 
             ;; Two MultiViews on same route differentiated by ViewPredMethod & ViewPredAccept
@@ -465,21 +470,21 @@
               (mer:view-spec :route :items :renderer :text :permission :public
                              :csrf cl:nil :http-cache (eff:seconds 1 m)
                              :predicates ((:method :get) (:accept "application/json"))
-                             :handler (fn (_) (eff:eff-succeed (mer:resp 200 "json-branch")))))
+                             :handler (fn (_) (eff:eff-succeed (ring:response :status 200 :body "json-branch")))))
             (let html-view =
               (mer:view-spec :route :items :renderer :html :permission :public :csrf cl:nil
                              :predicates ((:method :get) (:accept "text/html"))
-                             :handler (fn (_) (eff:eff-succeed (mer:resp 200 "html-branch")))))
+                             :handler (fn (_) (eff:eff-succeed (ring:response :status 200 :body "html-branch")))))
             (let secret-view =
               (mer:view-spec :route :secret :permission "admin:view" :csrf cl:nil
-                             :handler (fn (_) (eff:eff-succeed (mer:resp 200 "never-reached")))))
+                             :handler (fn (_) (eff:eff-succeed (ring:response :status 200 :body "never-reached")))))
 
             (let exc-table =
               (mer:exception-views
-               (:not-found (fn (_r _e) (eff:eff-succeed (mer:resp 404 "json-404"))) :accept "application/json")
-               (:not-found (fn (_r _e) (eff:eff-succeed (mer:resp 404 "custom-404"))))
-               (:forbidden (fn (_r _e) (eff:eff-succeed (mer:resp 403 "custom-403"))))
-               (:general   (fn (_r err) (eff:eff-succeed (mer:resp 500 (mer:mer-error-message err)))))))
+               (:not-found (fn (_r _e) (eff:eff-succeed (ring:response :status 404 :body "json-404"))) :accept "application/json")
+               (:not-found (fn (_r _e) (eff:eff-succeed (ring:response :status 404 :body "custom-404"))))
+               (:forbidden (fn (_r _e) (eff:eff-succeed (ring:response :status 403 :body "custom-403"))))
+               (:general   (fn (_r err) (eff:eff-succeed (ring:response :status 500 :body (mer:mer-error-message err)))))))
 
             (let router =
               (mer:router-state
@@ -487,33 +492,41 @@
                :derivers   (singleton custom-deriver)
                :exceptions exc-table))
 
-            ;; Match json-view (with http-cache + custom deriver), html-view, 404, and 403
+            ;; Match json-view (with http-cache + custom deriver), html-view, 404, 403, & Ring handler adapter
             (r-json <- (mer:dispatch-mer-request
-                        router (mer:req :get "/items" :id 1 :route-id 1 :route :items :nonce "nonce-1"
+                        router (mer:mer-req :get "/items" :id 1 :route-id 1 :route :items :nonce "nonce-1"
                                         :headers ((:accept "application/json")))))
+            (r-ring <- (eff:eff-map-error
+                        mer:ring-error->mer-error
+                        ((mer:router->ring-handler router (fn () Unit))
+                         (ring:assoc
+                          (ring:req :get "/items" :request-id 1 :route-id 1 :csp-nonce "nonce-1"
+                                    :headers ((:accept "application/json")))
+                          :route-name "items"))))
             (r-html <- (mer:dispatch-mer-request
-                        router (mer:req :get "/items" :id 1 :route-id 1 :route :items :nonce "nonce-1"
+                        router (mer:mer-req :get "/items" :id 1 :route-id 1 :route :items :nonce "nonce-1"
                                         :headers ((:accept "text/html")))))
             (r-404  <- (mer:dispatch-mer-request
-                        router (mer:req :get "/nope" :id 1 :route-id 1 :route :unknown :nonce "nonce-1")))
+                        router (mer:mer-req :get "/nope" :id 1 :route-id 1 :route :unknown :nonce "nonce-1")))
             (r-404j <- (mer:dispatch-mer-request
-                        router (mer:req :get "/nope" :id 1 :route-id 1 :route :unknown :nonce "nonce-1"
+                        router (mer:mer-req :get "/nope" :id 1 :route-id 1 :route :unknown :nonce "nonce-1"
                                         :headers ((:accept "application/json")))))
             (r-403  <- (mer:dispatch-mer-request
-                        router (mer:req :get "/secret" :id 1 :route-id 1 :route :secret :nonce "nonce-1")))
+                        router (mer:mer-req :get "/secret" :id 1 :route-id 1 :route :secret :nonce "nonce-1")))
 
             (eff:eff-succeed
              (and eight-ok
-                  (== (mer:response-body-string r-json) (Ok "json-branch"))
-                  (%header-has? (mer:response-headers r-json) "Cache-Control" "max-age=60")
-                  (%header-has? (mer:response-headers r-json) "x-deriver" "applied")
-                  (== (mer:response-body-string r-html) (Ok "html-branch"))
-                  (== (mer:response-status r-404) 404)
-                  (== (mer:response-body-string r-404) (Ok "custom-404"))
-                  (== (mer:response-status r-404j) 404)
-                  (== (mer:response-body-string r-404j) (Ok "json-404"))
-                  (== (mer:response-status r-403) 403)
-                  (== (mer:response-body-string r-403) (Ok "custom-403")))))))
+                  (== (ring:response-body-string r-json) (Ok "json-branch"))
+                  (== (ring:response-body-string r-ring) (Ok "json-branch"))
+                  (%header-has? (ring:response-headers r-json) "Cache-Control" "max-age=60")
+                  (%header-has? (ring:response-headers r-json) "x-deriver" "applied")
+                  (== (ring:response-body-string r-html) (Ok "html-branch"))
+                  (== (ring:response-status r-404) 404)
+                  (== (ring:response-body-string r-404) (Ok "custom-404"))
+                  (== (ring:response-status r-404j) 404)
+                  (== (ring:response-body-string r-404j) (Ok "json-404"))
+                  (== (ring:response-status r-403) 403)
+                  (== (ring:response-body-string r-403) (Ok "custom-403")))))))
     (== (eff:run-effect-sync prog Unit) (eff:Succeeded True))))
 
 ;; ---------------------------------------------------------------------------
@@ -568,16 +581,16 @@
                     (eff:eff-sync
                      (fn ()
                        (progn
-                         (mer:add-response-callback req (fn (_r resp) (mer:response-with-header resp "x-order" "first")))
-                         (mer:add-response-callback req (fn (_r resp) (mer:response-with-header resp "x-order-2" "second")))
+                         (mer:add-response-callback req (fn (_r resp) (ring:header resp "x-order" "first")))
+                         (mer:add-response-callback req (fn (_r resp) (ring:header resp "x-order-2" "second")))
                          (mer:add-finished-callback req (record-fin "fin1"))
                          (mer:add-finished-callback req (record-fin "fin2"))
                          Unit)))
-                    (eff:eff-succeed (mer:resp 200 "lifecycle-ok"))))))
+                    (eff:eff-succeed (ring:response :status 200 :body "lifecycle-ok"))))))
             (let router =
               (mer:router-state :views (singleton view) :subscribers subs))
             (resp         <- (mer:dispatch-mer-request
-                              router (mer:req :get "/" :id 1 :route-id 1 :route :home :nonce "nonce-1")))
+                              router (mer:mer-req :get "/" :id 1 :route-id 1 :route :home :nonce "nonce-1")))
             (events-fired <- (eff:eff-map reverse (eff:ref-get log-ref)))
             (fin-order    <- (eff:eff-map reverse (eff:ref-get cb-ref)))
 
@@ -586,8 +599,8 @@
                       (make-list "ApplicationCreated" "NewRequest" "BeforeTraversal"
                                  "ContextFound" "BeforeRender" "NewResponse"))
                   (== fin-order (make-list "fin2" "fin1"))
-                  (%header-has? (mer:response-headers resp) "x-order" "first")
-                  (%header-has? (mer:response-headers resp) "x-order-2" "second"))))))
+                  (%header-has? (ring:response-headers resp) "x-order" "first")
+                  (%header-has? (ring:response-headers resp) "x-order-2" "second"))))))
     (== (eff:run-effect-sync prog Unit) (eff:Succeeded True))))
 
 ;; ---------------------------------------------------------------------------
@@ -603,7 +616,7 @@
      (let custom-ren =
        (mer:named-renderer
         :name :card
-        :fn (fn (inp) (Ok (mer:resp 200 (eff:cat "v1:" (mer:renderer-input-value inp)))))))
+        :fn (fn (inp) (Ok (ring:response :status 200 :body (eff:cat "v1:" (mer:renderer-input-value inp)))))))
      (reg1 <- (eff:eff-from-result (mer:registry-add-renderer base-reg custom-ren)))
      (let dup-rejected =
        (match (mer:registry-add-renderer reg1 custom-ren)
@@ -616,7 +629,7 @@
               (let ((site (match (mer:renderer-input-globals inp)
                             ((Cons (Tuple k v) _) (eff:cat k "=" v))
                             ((Nil) "none"))))
-                (Ok (mer:resp 200 (eff:cat "v2:" (mer:renderer-input-value inp) ":" site)))))))
+                (Ok (ring:response :status 200 :body (eff:cat "v2:" (mer:renderer-input-value inp) ":" site)))))))
      (reg2 <- (eff:eff-from-result (mer:registry-override-renderer reg1 override-ren)))
      (let br-sub =
        (mer:subscriber
@@ -627,25 +640,25 @@
                       (eff:eff-sync (fn () (dsl::%before-render-set! bag "site" "MER"))))
                      (_ (eff:eff-unit))))))
      (let req =
-       (mer:req :get "/" :id 1 :route-id 1 :route :r :nonce "nonce-1"
+       (mer:mer-req :get "/" :id 1 :route-id 1 :route :r :nonce "nonce-1"
                 :headers ((:accept "text/html;q=0.4, application/json;q=0.9"))))
      (rendered-resp <-
        (mer:render-with-before-render
         reg2 (singleton br-sub) req "card" (mer:renderer-input :value "hello")))
      (let render-ok =
        (and dup-rejected
-            (== (mer:response-body-string rendered-resp) (Ok "v2:hello:site=MER"))))
+            (== (ring:response-body-string rendered-resp) (Ok "v2:hello:site=MER"))))
 
      ;; 2. ResponseAdapter + RFC 9110 negotiate-representation
      (let adapter =
-       (mer:response-adapter :name "int->text" :convert (fn (n) (Ok (mer:resp 200 (eff:i64->string n))))))
+       (mer:response-adapter :name "int->text" :convert (fn (n) (Ok (ring:response :status 200 :body (eff:i64->string n))))))
      (adapted <- (mer:adapt-to-response adapter (the I64 99)))
      (rep     <- (mer:negotiate-representation
                   req
                   (make-list (srv:media-rep "text/html"        :tag "html")
                              (srv:media-rep "application/json" :tag "json"))))
      (let adapter-neg-ok =
-       (and (== (mer:response-body-string adapted) (Ok "99"))
+       (and (== (ring:response-body-string adapted) (Ok "99"))
             (== (srv:media-representation-tag rep) "json")))
 
      ;; 3. `mer-html`: typed `html:html-frag` + Datastar v1 SSE elements & typed JsonEncode signals (0-cap)
@@ -664,9 +677,9 @@
         (MerSignalPayload 7 "orders" True)))
      (let html-ok =
        (match (do
-                (h <- (mer:response-body-string html-resp))
-                (p <- (mer:response-body-string ds-patch))
-                (s <- (mer:response-body-string ds-sigs))
+                (h <- (ring:response-body-string html-resp))
+                (p <- (ring:response-body-string ds-patch))
+                (s <- (ring:response-body-string ds-sigs))
                 (Ok (and (eff:str-contains? h "Safe &lt;script&gt; &amp; MER")
                          (not (eff:str-contains? h "<script>"))
                          (eff:str-contains? p "event: datastar-patch-elements")
@@ -718,11 +731,11 @@
                  (fn (e) (mer:HttpInternalServerError (id:identity-error-message e)))
                  (id:identity-signup "barista@mer.test" "Str0ng!Pass#2026")))
         (policy <- (eff:eff-from-result (mer:identity-security-policy-from-budget budget-plist)))
-        (let anon-req = (mer:req :post "/login" :id 1 :route-id 1 :route :login :nonce "nonce-1" :context parent-res))
+        (let anon-req = (mer:mer-req :post "/login" :id 1 :route-id 1 :route :login :nonce "nonce-1" :context parent-res))
         (rem-hdrs <- (mer:policy-remember policy anon-req "barista@mer.test" "Str0ng!Pass#2026"))
         (let cookie-val = (mer:first-set-cookie-pair rem-hdrs))
         (let authed-req =
-          (mer:req :post "/orders/advance" :id 1 :route-id 1 :route :order :nonce "nonce-1" :context parent-res
+          (mer:mer-req :post "/orders/advance" :id 1 :route-id 1 :route :order :nonce "nonce-1" :context parent-res
                    :headers ((:cookie cookie-val)
                              (:host "cafe.mer.test")
                              (:origin "https://cafe.mer.test"))))
@@ -753,13 +766,13 @@
         ;; 3. Method+URI-bound CSRF (header + form-urlencoded body) & `protected-mutating-view`
         (csrf-tok <- (mer:get-csrf-token authed-req "POST" "/orders/advance"))
         (let csrf-req =
-          (mer:req :post "/orders/advance" :id 1 :route-id 1 :route :order :nonce "nonce-1" :context parent-res
+          (mer:mer-req :post "/orders/advance" :id 1 :route-id 1 :route :order :nonce "nonce-1" :context parent-res
                    :headers ((:cookie cookie-val)
                              (:host "cafe.mer.test")
                              (:origin "https://cafe.mer.test")
                              (:x-csrf-token csrf-tok))))
         (let bad-origin-req =
-          (mer:req :post "/orders/advance" :id 1 :route-id 1 :route :order :nonce "nonce-1" :context parent-res
+          (mer:mer-req :post "/orders/advance" :id 1 :route-id 1 :route :order :nonce "nonce-1" :context parent-res
                    :headers ((:cookie cookie-val)
                              (:host "cafe.mer.test")
                              (:origin "https://evil.example")
@@ -768,14 +781,14 @@
                       (fn (e) (mer:HttpInternalServerError (srv:server-error-message e)))
                       (eff:eff-from-result (srv:server-encode-url-part srv:UrlPartQuery csrf-tok))))
         (let form-csrf-req =
-          (mer:req :post "/orders/advance" :id 1 :route-id 1 :route :order :nonce "nonce-1" :context parent-res
+          (mer:mer-req :post "/orders/advance" :id 1 :route-id 1 :route :order :nonce "nonce-1" :context parent-res
                    :headers ((:cookie cookie-val)
                              (:host "cafe.mer.test")
                              (:origin "https://cafe.mer.test")
                              (:content-type "application/x-www-form-urlencoded"))
                    :body (eff:octets-from-string (eff:cat "item=espresso&csrf_token=" enc-csrf))))
         (let bad-form-csrf-req =
-          (mer:req :post "/orders/advance" :id 1 :route-id 1 :route :order :nonce "nonce-1" :context parent-res
+          (mer:mer-req :post "/orders/advance" :id 1 :route-id 1 :route :order :nonce "nonce-1" :context parent-res
                    :headers ((:cookie cookie-val)
                              (:host "cafe.mer.test")
                              (:origin "https://cafe.mer.test")
@@ -785,37 +798,37 @@
         (let protected-view =
           (mer:protected-mutating-view
            csrf-opts
-           (fn (_r grant) (eff:eff-succeed (mer:resp 200 (id:protected-request-uri grant))))))
+           (fn (_r grant) (eff:eff-succeed (ring:response :status 200 :body (id:protected-request-uri grant))))))
         (csrf-ok-resp      <- (protected-view csrf-req))
         (csrf-bad-exit     <- (eff:eff-exit (protected-view bad-origin-req)))
         (form-csrf-ok-resp <- (protected-view form-csrf-req))
         (form-csrf-bad     <- (eff:eff-exit (protected-view bad-form-csrf-req)))
         ;; RFC 3986 IPv6 same-origin check via Rust (`[::1]:8443` ok, userinfo `@` rejected)
         (let ipv6-ok-req =
-          (mer:req :post "/orders/advance" :id 1 :route-id 1 :route :order :nonce "nonce-1" :context parent-res
+          (mer:mer-req :post "/orders/advance" :id 1 :route-id 1 :route :order :nonce "nonce-1" :context parent-res
                    :headers ((:host "[::1]:8443") (:origin "https://[::1]:8443"))))
         (let ipv6-userinfo-req =
-          (mer:req :post "/orders/advance" :id 1 :route-id 1 :route :order :nonce "nonce-1" :context parent-res
+          (mer:mer-req :post "/orders/advance" :id 1 :route-id 1 :route :order :nonce "nonce-1" :context parent-res
                    :headers ((:host "[::1]:8443") (:origin "https://evil@[::1]:8443"))))
         (ipv6-ok-exit   <- (eff:eff-exit (mer:check-csrf-origin ipv6-ok-req)))
         (ipv6-user-exit <- (eff:eff-exit (mer:check-csrf-origin ipv6-userinfo-req)))
         (let csrf-ok =
-          (and (== (mer:response-body-string csrf-ok-resp) (Ok "/orders/advance"))
+          (and (== (ring:response-body-string csrf-ok-resp) (Ok "/orders/advance"))
                (eff:exit-failed? csrf-bad-exit)
-               (== (mer:response-body-string form-csrf-ok-resp) (Ok "/orders/advance"))
+               (== (ring:response-body-string form-csrf-ok-resp) (Ok "/orders/advance"))
                (eff:exit-failed? form-csrf-bad)
                (eff:exit-succeeded? ipv6-ok-exit)
                (eff:exit-failed? ipv6-user-exit)))
 
         ;; 4. Encrypted Cookie Sessions + Flash + FIFO response callback
-        (sess-fac <- (eff:eff-from-result (mer:session-factory-from-budget budget-plist)))
-        (let s-req1 = (mer:req :post "/f" :id 1 :route-id 1 :route :f :nonce "nonce-1"))
+        (sess-fac <- (eff:eff-from-result (mer:mer-session-factory-from-budget budget-plist)))
+        (let s-req1 = (mer:mer-req :post "/f" :id 1 :route-id 1 :route :f :nonce "nonce-1"))
         (sess1 <- (eff:eff-from-result (mer:request-session sess-fac s-req1)))
         (mer:session-flash sess1 "Order queued")
-        (let committed-resp = (mer:run-response-callbacks s-req1 (mer:resp 200 "ok")))
-        (let flash-cookie = (mer:first-set-cookie-pair (mer:response-headers committed-resp)))
+        (let committed-resp = (mer:run-response-callbacks s-req1 (ring:response :status 200 :body "ok")))
+        (let flash-cookie = (mer:first-set-cookie-pair (ring:response-headers committed-resp)))
         (let s-req2 =
-          (mer:req :get "/f" :id 1 :route-id 1 :route :f :nonce "nonce-1"
+          (mer:mer-req :get "/f" :id 1 :route-id 1 :route :f :nonce "nonce-1"
                    :headers ((:cookie flash-cookie))))
         (sess2  <- (eff:eff-from-result (mer:request-session sess-fac s-req2)))
         (peeked <- (mer:session-peek-flash sess2))
@@ -823,7 +836,7 @@
 
         ;; Unrelated/stale host cookie from browser must return None (never 401 on public pages)
         (let foreign-req =
-          (mer:req :get "/f" :id 1 :route-id 1 :route :f :nonce "nonce-1"
+          (mer:mer-req :get "/f" :id 1 :route-id 1 :route :f :nonce "nonce-1"
                    :headers ((:cookie "other_localhost_cookie=stale_value"))))
         (foreign-sess <- (eff:eff-from-result (mer:request-session sess-fac foreign-req)))
         (foreign-pop  <- (mer:session-pop-flash foreign-sess))
@@ -832,7 +845,7 @@
         (rem-hdrs2 <- (mer:policy-remember policy anon-req "barista@mer.test" "Str0ng!Pass#2026"))
         (let cookie-val2 = (mer:first-set-cookie-pair rem-hdrs2))
         (let s-req3 =
-          (mer:req :post "/logout" :id 1 :route-id 1 :route :logout :nonce "nonce-1"
+          (mer:mer-req :post "/logout" :id 1 :route-id 1 :route :logout :nonce "nonce-1"
                    :headers ((:cookie cookie-val2))))
         (sess3 <- (eff:eff-from-result (mer:request-session sess-fac s-req3)))
         (mer:session-invalidate sess3)
@@ -873,8 +886,8 @@
 
         ;; 1. Route NOT calling request-dbsession performs zero DB work
         (let noop-handler =
-          (mer:compose-tweens stack (fn (_) (eff:eff-succeed (mer:resp 200 "no-db")))))
-        (r-noop <- (noop-handler (mer:req :get "/health" :id 1 :route-id 1 :route :health :nonce "nonce-1")))
+          (mer:compose-tweens stack (fn (_) (eff:eff-succeed (ring:response :status 200 :body "no-db")))))
+        (r-noop <- (noop-handler (mer:mer-req :get "/health" :id 1 :route-id 1 :route :health :nonce "nonce-1")))
 
         ;; 2. Commit on Succeeded + reification returns identical tx within same request
         (let commit-handler =
@@ -887,9 +900,9 @@
                (eff:eff-map-error mdb:sql-error->mer-error
                                   (sql:tx-exec tx1 %insert-mer-order :code "ORD-COMMIT" :cents (the I64 550)))
                (eff:eff-succeed
-                (mer:resp 200 (if (== (sql:sql-tx-id tx1) (sql:sql-tx-id tx2))
-                                  "same-tx" "diff-tx")))))))
-        (r-commit <- (commit-handler (mer:req :post "/orders" :id 1 :route-id 1 :route :ord :nonce "nonce-1")))
+                (ring:response :status 200 :body (if (== (sql:sql-tx-id tx1) (sql:sql-tx-id tx2))
+                                                     "same-tx" "diff-tx")))))))
+        (r-commit <- (commit-handler (mer:mer-req :post "/orders" :id 1 :route-id 1 :route :ord :nonce "nonce-1")))
 
         ;; 3. Async rollback on Failed (row MUST NOT survive!)
         (let rollback-handler =
@@ -902,7 +915,7 @@
                                   (sql:tx-exec tx %insert-mer-order :code "ORD-ROLLBACK" :cents (the I64 999)))
                (eff:eff-fail (mer:HttpBadRequest "intentional rollback"))))))
         (rb-exit <- (eff:eff-exit
-                     (rollback-handler (mer:req :post "/orders" :id 1 :route-id 1 :route :ord :nonce "nonce-1"))))
+                     (rollback-handler (mer:mer-req :post "/orders" :id 1 :route-id 1 :route :ord :nonce "nonce-1"))))
 
         ;; 4. Typed MVCC conflict retried up to retry-max-attempts (3), clearing stale tx!
         (mvcc-attempts <- (eff:ref-make (the I64 0)))
@@ -918,8 +931,8 @@
                    (do
                      (eff:eff-map-error mdb:sql-error->mer-error
                                         (sql:tx-exec tx %insert-mer-order :code "ORD-RETRIED" :cents (the I64 775)))
-                     (eff:eff-succeed (mer:resp 200 "retried-ok"))))))))
-        (r-mvcc     <- (mvcc-handler (mer:req :post "/orders" :id 1 :route-id 1 :route :ord :nonce "nonce-1")))
+                     (eff:eff-succeed (ring:response :status 200 :body "retried-ok"))))))))
+        (r-mvcc     <- (mvcc-handler (mer:mer-req :post "/orders" :id 1 :route-id 1 :route :ord :nonce "nonce-1")))
         (mvcc-tries <- (eff:ref-get mvcc-attempts))
 
         ;; 5. Typed CommitOutcomeUnknown MUST NEVER be retried (runs EXACTLY 1 time!)
@@ -932,7 +945,7 @@
                (eff:ref-update unknown-attempts (fn (x) (+ x 1)))
                (eff:eff-fail (mer:HttpCommitOutcomeUnknown "ambiguous"))))))
         (unk-exit  <- (eff:eff-exit
-                       (unknown-handler (mer:req :post "/orders" :id 1 :route-id 1 :route :ord :nonce "nonce-1"))))
+                       (unknown-handler (mer:mer-req :post "/orders" :id 1 :route-id 1 :route :ord :nonce "nonce-1"))))
         (unk-tries <- (eff:ref-get unknown-attempts))
 
         ;; Verify DB contains ONLY ORD-COMMIT and ORD-RETRIED (count == 2)
@@ -941,10 +954,10 @@
                              (sql:with-tx pool (fn (tx) (sql:tx-query-one tx %count-mer-orders)))))
 
         (eff:eff-succeed
-         (and (== (mer:response-body-string r-noop) (Ok "no-db"))
-              (== (mer:response-body-string r-commit) (Ok "same-tx"))
+         (and (== (ring:response-body-string r-noop) (Ok "no-db"))
+              (== (ring:response-body-string r-commit) (Ok "same-tx"))
               (eff:exit-failed? rb-exit)
-              (== (mer:response-body-string r-mvcc) (Ok "retried-ok"))
+              (== (ring:response-body-string r-mvcc) (Ok "retried-ok"))
               (== mvcc-tries 3)
               (eff:exit-failed? unk-exit)
               (== unk-tries 1)
@@ -974,7 +987,7 @@
 
        ;; 2. `mer-i18n`: Localizer, TranslationString, pluralize, `html:render-html`, RFC 9110 q=, hreflang
        (let req-fr =
-         (mer:req :get "/fr/menu"
+         (mer:mer-req :get "/fr/menu"
                   :id 1 :route-id 1 :route :home
                   :headers ((:host "cafe.mer.test") (:accept-language "fr-FR,en-US;q=0.5"))
                   :locale "fr-FR"))
@@ -998,11 +1011,11 @@
           :sources ((:header :x-app-locale) (:header :accept-language))))
        ;; RFC 9110 `q=`-weighted `Accept-Language` negotiation (higher q wins even when listed later!)
        (let req-q-fr =
-         (mer:req :get "/menu" :id 1 :route-id 1 :route :home :locale ""
+         (mer:mer-req :get "/menu" :id 1 :route-id 1 :route :home :locale ""
                   :headers ((:host "cafe.mer.test")
                             (:accept-language "en-US;q=0.1, fr-FR;q=0.9"))))
        (let req-q-en =
-         (mer:req :get "/menu" :id 1 :route-id 1 :route :home :locale ""
+         (mer:mer-req :get "/menu" :id 1 :route-id 1 :route :home :locale ""
                   :headers ((:host "cafe.mer.test")
                             (:accept-language "fr-FR;q=0.2, en-US;q=0.8"))))
        (let neg-ok =
@@ -1053,27 +1066,27 @@
        (st-full <- (eff:eff-map-error
                     (fn (e) (web:WebProtocolError (mer:mer-error-message e)))
                     (mer:serve-static-request
-                     static-spec (mer:req :get "/static/assets/app-deadbeef.js" :id 1 :route-id 1 :nonce "nonce-1"))))
+                     static-spec (mer:mer-req :get "/static/assets/app-deadbeef.js" :id 1 :route-id 1 :nonce "nonce-1"))))
        (st-range <- (eff:eff-map-error
                      (fn (e) (web:WebProtocolError (mer:mer-error-message e)))
                      (mer:serve-static-request
-                      static-spec (mer:req :get "/static/assets/app-deadbeef.js" :id 1 :route-id 1 :nonce "nonce-1"
+                      static-spec (mer:mer-req :get "/static/assets/app-deadbeef.js" :id 1 :route-id 1 :nonce "nonce-1"
                                            :headers ((:range "bytes=0-6"))))))
        (st-trav-exit     <- (eff:eff-exit
                              (mer:serve-static-request
-                              static-spec (mer:req :get "/static/../secret.txt" :id 1 :route-id 1 :nonce "nonce-1"))))
+                              static-spec (mer:mer-req :get "/static/../secret.txt" :id 1 :route-id 1 :nonce "nonce-1"))))
        (st-manifest-exit <- (eff:eff-exit
                              (mer:serve-static-request
-                              static-spec (mer:req :get "/static/manifest.json" :id 1 :route-id 1 :nonce "nonce-1"))))
+                              static-spec (mer:mer-req :get "/static/manifest.json" :id 1 :route-id 1 :nonce "nonce-1"))))
 
        (let vite-cb = (mvite:vite-cache-buster "/static"))
        (busted-url <- (mvite:cache-buster-resolve vite-cb "src/main.ts"))
        (let static-vite-ok =
-         (and (== (mer:response-status st-full) 200)
-              (%header-has? (mer:response-headers st-full)
+         (and (== (ring:response-status st-full) 200)
+              (%header-has? (ring:response-headers st-full)
                             "Cache-Control" "public, max-age=31536000, immutable")
-              (== (mer:response-status st-range) 206)
-              (== (mer:response-body-string st-range) (Ok "console"))
+              (== (ring:response-status st-range) 206)
+              (== (ring:response-body-string st-range) (Ok "console"))
               (eff:exit-failed? st-trav-exit)
               (eff:exit-failed? st-manifest-exit)
               (== busted-url "/static/assets/app-deadbeef.js")))
@@ -1087,70 +1100,81 @@
 
 (mer:def-handler dsl-me-view ((req (mer:MerRequest Unit)))
   (authed? <- (dsl:authenticated? req))
-  (dsl:text-ok (if authed? "authed" "anon")))
+  (:status 200 :body (if authed? "authed" "anon")))
 
 (mer:def-handler dsl-login-view ((req (mer:MerRequest Unit)))
   (dsl:remember! req "dsl-barista@mer.test" "Str0ng!Pass#2026")
-  (dsl:text-ok "logged-in"))
+  (:status 200 :body "logged-in"))
 
 (mer:def-handler dsl-flash-set-view ((req (mer:MerRequest Unit)))
   (dsl:flash! req "Saved via dsl")
-  (dsl:text-ok "flashed"))
+  (:status 200 :body "flashed"))
 
 (mer:def-handler dsl-flash-pop-view ((req (mer:MerRequest Unit)))
   (msg-opt <- (dsl:pop-flash req))
-  (dsl:text-ok (eff:opt-or "empty" msg-opt)))
+  (:status 200 :body (eff:opt-or "empty" msg-opt)))
 
 (mer:def-handler dsl-create-order-view ((req (mer:MerRequest Unit)))
   (tx1 <- (dsl:dbsession req))
   (tx2 <- (dsl:dbsession req))
   (dsl:db-exec req %insert-mer-order :code "ORD-DSL" :cents (the I64 625))
-  (dsl:text-ok (if (== (sql:sql-tx-id tx1) (sql:sql-tx-id tx2)) "dsl-same-tx" "dsl-diff-tx")))
+  (:status 200 :body (if (== (sql:sql-tx-id tx1) (sql:sql-tx-id tx2)) "dsl-same-tx" "dsl-diff-tx")))
 
 (mer:def-handler dsl-count-orders-view ((req (mer:MerRequest Unit)))
   (cnt <- (dsl:db-query-one req %count-mer-orders))
-  (dsl:text-ok (eff:cat "count=" (eff:i64->string cnt))))
+  (:status 200 :body (eff:cat "count=" (eff:i64->string cnt))))
 
 (mer:def-handler dsl-vip-view ((_req (mer:MerRequest Unit)))
-  (dsl:text-ok "vip-ok"))
+  (:status 200 :body "vip-ok"))
 
 (mer:def-handler dsl-secret-view ((_req (mer:MerRequest Unit)))
-  (dsl:text-ok "secret-ok"))
+  (:status 200 :body "secret-ok"))
+
+(mer:def-handler ring-mw-echo-view ((req (mer:MerRequest Unit)))
+  (let cid = (ring:get req :correlation-id "no-cid"))
+  (let uname = (match (ring:get req :identity)
+                 ((Some ctx) (id:auth-ctx-username ctx))
+                 ((None)     "anon")))
+  (:status 200 :headers (:x-seen-cid cid) :body (eff:cat "ring-mw:" uname)))
+
+(mer:def-handler ring-mw-body-perm-view ((req (mer:MerRequest Unit)))
+  (ctx <- (eff:eff-map-error mer:ring-error->mer-error (ring:require-permission req "ops:read")))
+  (:status 200 :body (eff:cat "ring-body:" (id:auth-ctx-username ctx))))
+
+(eff:def-fn grant-barista-ops-to-user ((uid :string) -> (eff:Effect mer:MerEnv id:IdentityError Unit))
+  (id:identity-grant-role-claim (id:IdentityUserId uid) "barista" "ops:read"))
 
 (mer:def-handler dsl-form-echo-view ((req (mer:MerRequest Unit)))
   (uname-opt <- (dsl:authenticated-username req))
   (pld       <- (dsl:req-body-params req))
   (let drink = (eff:opt-or "none" (eff:params-get "drink" pld)))
-  (let rid = (dsl:req-id req))
-  (let streamed = (mer:response-already-streamed))
-  (let flag-ok = (== (mer:response-flags streamed) srv:+response-flag-streamed-handled+))
-  (dsl:text-ok
-   (eff:cat "drink=" drink
-            ";user=" (eff:opt-or "anon" uname-opt)
-            ";rid>0=" (if (> rid 0) "t" "f")
-            ";streamed=" (if flag-ok "t" "f"))))
+  (let rid = (ring:get req :request-id))
+  (let streamed = (the (ring:RingResponse mer:MerEnv) (ring:response :already-streamed True)))
+  (let flag-ok = (match (ring:response-body streamed) ((ring:BodyAlreadyStreamed) True) (_ False)))
+  (:status 200
+   :body (eff:cat "drink=" drink
+                  ";user=" (eff:opt-or "anon" uname-opt)
+                  ";rid>0=" (if (> rid 0) "t" "f")
+                  ";streamed=" (if flag-ok "t" "f"))))
 
-(eff:def-fn dsl-not-found-view
-    ((_req (mer:MerRequest Unit)) (_err mer:MerError)
-     -> (eff:Effect mer:MerEnv mer:MerError mer:MerResponse))
-  (eff:eff-succeed (mer:resp 404 "custom-404")))
+(mer:def-exception-handler dsl-not-found-view ((_req (mer:MerRequest Unit)) _err)
+  (:status 404 :body "custom-404"))
 
-(eff:def-fn dsl-forbidden-view
-    ((_req (mer:MerRequest Unit)) (_err mer:MerError)
-     -> (eff:Effect mer:MerEnv mer:MerError mer:MerResponse))
-  (eff:eff-succeed (mer:resp 403 "custom-403")))
+(mer:def-exception-handler dsl-forbidden-view ((_req (mer:MerRequest Unit)) _err)
+  (:status 403 :body "custom-403"))
 
 (eff:def-fn dsl-ws-msg-fn
     ((conn-id U64) (text String)
-     -> (eff:Effect mer:MerEnv srv:ServerError Unit))
-  (srv:ws-send-text conn-id (eff:cat "echo:" text)))
+     -> (eff:Effect mer:MerEnv mer:MerError Unit))
+  (eff:eff-map-error (fn (e) (mer:HttpInternalServerError (srv:server-error-message e)))
+                     (srv:server-ws-send-text conn-id (eff:cat "echo:" text))))
 
 (eff:def-fn dsl-tag-deriver-fn
     ((_cfg (mer:ViewConfig mer:MerEnv Unit))
-     (next ((mer:MerRequest Unit) -> (eff:Effect mer:MerEnv mer:MerError mer:MerResponse)))
-     -> ((mer:MerRequest Unit) -> (eff:Effect mer:MerEnv mer:MerError mer:MerResponse)))
+     (next ((mer:MerRequest Unit) -> (eff:Effect mer:MerEnv mer:MerError (ring:RingResponse mer:MerEnv))))
+     -> ((mer:MerRequest Unit) -> (eff:Effect mer:MerEnv mer:MerError (ring:RingResponse mer:MerEnv))))
   (fn (req)
-    (eff:eff-map (fn (resp) (mer:response-with-header resp "x-dsl-deriver" "wired"))
+    (eff:eff-map (fn (resp) (ring:header resp "x-dsl-deriver" "wired"))
                  (next req))))
 
 ;;; Live Pyramid Hook Verification Fixtures (Group 16) ------------------------
@@ -1180,7 +1204,7 @@
     (n <- (mer:runtime-counter-inc! "pyr-reify"))
     (eff:eff-succeed (eff:cat "stamp-" (eff:i64->string n)))))
 
-(eff:def-fn pyr-audit-subscriber ((ev mer:MerLifecycleEvent) -> (eff:Effect mer:MerEnv mer:MerError Unit))
+(eff:def-fn pyr-audit-subscriber ((ev (mer:MerLifecycleEvent mer:MerEnv)) -> (eff:Effect mer:MerEnv mer:MerError Unit))
   (match ev
     ((mer:NewRequestEvent r)
      (eff:eff-sync (fn () (progn (mer:request-reified-set r "pyr:audited" (lisp (-> eff:RawVal) () "yes")) Unit))))
@@ -1191,40 +1215,38 @@
     (match (mer:request-reified-get req "pyr:audited")
       ((Some raw) (lisp (-> String) (raw) (cl:if (cl:stringp raw) raw "no")))
       ((None)     "no")))
-  (eff:eff-succeed (mer:resp 200 (eff:cat (.tag (mer:request-context req)) "|audit=" audited))))
+  (:status 200 :body (eff:cat (.tag (mer:request-context req)) "|audit=" audited)))
 
 (mer:def-handler pyr-gated-view ((req (mer:MerRequest PyrCtx)))
   (let _ = req)
-  (eff:eff-succeed (mer:resp 200 "gate-passed")))
+  (:status 200 :body "gate-passed"))
 
 (mer:def-handler pyr-reify-view ((req (mer:MerRequest PyrCtx)))
   (s1 <- (pyr-reified-stamp req))
   (s2 <- (pyr-reified-stamp req))
   (raw <- (mer:invoke-request-method req "reified_stamp"))
   (let s3 = (lisp (-> String) (raw) (cl:if (cl:stringp raw) raw "")))
-  (eff:eff-succeed (mer:resp 200 (eff:cat s1 "|" s2 "|" s3))))
+  (:status 200 :body (eff:cat s1 "|" s2 "|" s3)))
 
 (mer:def-handler pyr-pregen-view ((req (mer:MerRequest PyrCtx)))
-  (p <- (eff:eff-map-error
-         (fn (e) (mer:status-code->mer-error (srv:server-error->status e) (srv:server-error-message e)))
-         (mer:route-path req "pyr-locale" Nil)))
-  (eff:eff-succeed (mer:resp 200 p)))
+  (p <- (mer:route-path req "pyr-locale" Nil))
+  (:status 200 :body p))
 
 (mer:def-exception-handler pyr-api-404 ((req (mer:MerRequest PyrCtx)) _err)
   (let _ = req)
-  (eff:eff-succeed (mer:resp 404 "pyr-api-404")))
+  (:status 404 :body "pyr-api-404"))
 
 (mer:def-exception-handler pyr-html-404 ((req (mer:MerRequest PyrCtx)) _err)
   (let _ = req)
-  (eff:eff-succeed (mer:resp 404 "pyr-html-404")))
+  (:status 404 :body "pyr-html-404"))
 
 (mer:def-exception-handler pyr-api-403 ((req (mer:MerRequest PyrCtx)) _err)
   (let _ = req)
-  (eff:eff-succeed (mer:resp 403 "pyr-api-403")))
+  (:status 403 :body "pyr-api-403"))
 
 (mer:def-exception-handler pyr-html-403 ((req (mer:MerRequest PyrCtx)) _err)
   (let _ = req)
-  (eff:eff-succeed (mer:resp 403 "pyr-html-403")))
+  (:status 403 :body "pyr-html-403"))
 
 (eff:def-fn test-subprocess-tween-cycle-proof (-> :bool)
   (let* ((spec (mtest:negative-proof
@@ -1281,6 +1303,10 @@
             (cms:command-result :record-id (eff:opt-or "art-2" (cms:cms-command-record-id cmd))
                                 :redirect-path "/admin/cms/articles")))))))
 
+(eff:def-fn auth-cookie-user-id ((cookie :string) -> (eff:Effect mer:MerEnv id:IdentityError :string))
+  (eff:eff-map (fn (ctx) (id:identity-user-id-raw (id:auth-ctx-user-id ctx)))
+               (id:identity-authenticate-cookie cookie)))
+
 (eff:def-fn grant-cms-perms-to-user ((uid :string) -> (eff:Effect mer:MerEnv id:IdentityError Unit))
   (let ((user-id (id:IdentityUserId uid)))
     (do
@@ -1304,42 +1330,44 @@
 
 (defconstant +mer-temp-nonce-bound+ 1000000)
 
-(defparameter *mer-test-budget*
-  (effect-budget:verified-budget
-   :memory               (effect:bytes 32 mb)
-   :workers              2
-   :max-concurrency      64
-   :panic-message-bytes  (effect:bytes 256 b)
-   :event-ring           (:capacity 64 :producers 8 :takers 2 :bytes (effect:bytes 512 kb))
-   :tokio                (:blocking-admission 16)
-   :error-detail-bytes   (effect:bytes 4 kb)
-   :diagnostic-capacity  64
-   :server-pct           6
-   :html                 (:pct 6
-                          :max-concurrent-streams 4
-                          :max-concurrent-suspense 2
-                          :max-boundaries-per-suspense 4
-                          :max-prefix-bytes (effect:bytes 4 kb)
-                          :max-suffix-bytes (effect:bytes 1 kb)
-                          :max-chunk-bytes (effect:bytes 2 kb)
-                          :max-sse-frame-bytes (effect:bytes 1 kb))
-   :cms                  (:pct 6
-                          :forms 4
-                          :form-fields 32
-                          :form-bytes (effect:bytes 4 kb)
-                          :validation-results 4
-                          :validation-issues 16
-                          :validation-bytes (effect:bytes 2 kb)
-                          :localized-drafts 4
-                          :localized-draft-bytes (effect:bytes 4 kb)
-                          :event-frames 8
-                          :event-frame-bytes (effect:bytes 2 kb))
-   :sql-pct              6
-   :identity-pct         6
-   :web-pct              6
-   :otel-pct             4
-   :tracing-pct          4)
-  "Compile-time verified Phase 5 MER test budget checked against exact Rust demand calculators.")
+(eval-when (:compile-toplevel :load-toplevel :execute)
+  (defparameter *mer-test-budget*
+    (effect-budget:verified-budget
+     :memory               (effect:bytes 256 mb)
+     :process-bytes        (effect:bytes 16 mb)
+     :workers              2
+     :max-concurrency      16
+     :panic-message-bytes  (effect:bytes 256 b)
+     :event-ring           (:capacity 64 :producers 8 :takers 2 :bytes (effect:bytes 2 mb))
+     :tokio                (:blocking-admission 16)
+     :error-detail-bytes   (effect:bytes 4 kb)
+     :diagnostic-capacity  64
+     :server-pct           38
+     :html                 (:pct 10
+                            :max-concurrent-streams 4
+                            :max-concurrent-suspense 2
+                            :max-boundaries-per-suspense 4
+                            :max-prefix-bytes (effect:bytes 4 kb)
+                            :max-suffix-bytes (effect:bytes 1 kb)
+                            :max-chunk-bytes (effect:bytes 2 kb)
+                            :max-sse-frame-bytes (effect:bytes 1 kb))
+     :cms                  (:pct 10
+                            :forms 4
+                            :form-fields 32
+                            :form-bytes (effect:bytes 4 kb)
+                            :validation-results 4
+                            :validation-issues 16
+                            :validation-bytes (effect:bytes 2 kb)
+                            :localized-drafts 4
+                            :localized-draft-bytes (effect:bytes 4 kb)
+                            :event-frames 8
+                            :event-frame-bytes (effect:bytes 2 kb))
+     :sql-pct              12
+     :identity-pct         10
+     :web-pct              10
+     :otel-pct             5
+     :tracing-pct          5)
+    "Compile-time verified Phase 5 MER test budget checked against exact Rust demand calculators."))
 
 (defun %assert-test (label passed)
   (unless passed
@@ -1491,7 +1519,7 @@ guaranteed 0-leak teardown, and request-bound `mer/dsl` helpers (`dbsession`, `d
          (ws-route (find "dsl-ws" (mer:introspector-routes intro)
                          :key (lambda (r) (getf r :name)) :test #'string=)))
     (assert (= (length (mer:introspector-routes intro)) 10))
-    (assert (= (length (mer:introspector-views intro)) 9))
+    (assert (= (length (mer:introspector-views intro)) 10))
     (assert (find :not-found (mer-internal:mer-app-spec-exception-views app) :key (lambda (e) (getf e :kind))))
     (assert (find :forbidden (mer-internal:mer-app-spec-exception-views app) :key (lambda (e) (getf e :kind))))
     (assert (= (length (mer-internal:mer-app-spec-websockets app)) 1))
@@ -1647,10 +1675,10 @@ and #23 (non-`Traversable` root passed to `traverse-typed-root`)."
                  (read-from-string
                   "(cl:progn
                      (mer:def-handler %bad-mutating-handler ((_req (mer:MerRequest Unit)))
-                       (eff:eff-succeed (mer:resp 200 \"unprotected\")))
+                       (:status 200 :body \"unprotected\"))
                      (eff:def-fn %bad-protected-wrap
                          ((req (mer:MerRequest Unit))
-                          -> (eff:Effect mer:MerEnv mer:MerError mer:MerResponse))
+                          -> (eff:Effect mer:MerEnv mer:MerError (ring:RingResponse mer:MerEnv)))
                        ((mer:protected-mutating-view (mer:default-csrf-options) %bad-mutating-handler) req)))"))
                 nil)
             (error (c)
@@ -1699,7 +1727,7 @@ subprocess compile check and verifies non-zero exit + expected diagnostic substr
                     (declare (ignore rt))
                     (setf seeded-pool-id pool-id)
                     t))
-    (setf bound-port (mer-cli:serve '*mer-cli-smoke-app*
+    (setf bound-port (mer-cli:serve-app '*mer-cli-smoke-app*
                                     :bind-addr "127.0.0.1:0"
                                     :shutdown-after-ready t))
     (and (integerp seeded-pool-id) (plusp seeded-pool-id)
@@ -1797,8 +1825,7 @@ subprocess compile check and verifies non-zero exit + expected diagnostic substr
       (assert (= (mer-testing:resp-status (mer-testing:test-get! client "/admin/cms/articles")) 401))
       ;; 3. Authenticated user WITHOUT CMS permissions is denied (403)
       (let* ((cookie (mer-testing:test-login! client "cms-editor@mer.test" "Str0ng!Pass#2026" :signup t))
-             (auth-ctx (mer-testing:test-call client #'effect-server-identity:identity-authenticate-cookie cookie))
-             (uid (coalton:call-coalton-function effect-server-identity:auth-ctx-user-id auth-ctx)))
+             (uid (mer-testing:test-call client #'mer-tests-ct:auth-cookie-user-id cookie)))
         (assert (= (mer-testing:resp-status
                     (mer-testing:test-get! client "/admin/cms/articles" :headers (list :cookie cookie)))
                    403))
@@ -1867,6 +1894,149 @@ subprocess compile check and verifies non-zero exit + expected diagnostic substr
           (mer-testing:expect-http del :status 303)))))
   t)
 
+(mer:def-app *mer-ring-mw-app*
+  (:budget *mer-test-budget*)
+  (:security :policy :identity-policy)
+  (:route :mw-body "/mw-body" :get mer-tests-ct:ring-mw-body-perm-view :public t)
+  (:route :mw-perm "/mw-perm" :get mer-tests-ct:ring-mw-echo-view :public t
+          :middleware ((effect-ring:wrap-request-id (effect-ring:request-id-config))
+                       (effect-ring:wrap-permission "ops:read")))
+  (:route :mw-role "/mw-role" :get mer-tests-ct:ring-mw-echo-view :public t
+          :role :barista)
+  (:scope "/ring-ops" :middleware ((effect-ring:wrap-role "barista")
+                                   (effect-ring:wrap-anti-forgery (effect-ring:csrf-config)))
+    (:route :ops-list "/list" :get mer-tests-ct:ring-mw-echo-view :public t)
+    (:route :ops-act  "/act"  :post mer-tests-ct:ring-mw-echo-view :public t :csrf nil)))
+
+(defun test-mer-ring-middleware-wrapping (verified-budget db-url)
+  "End-to-end proof of Ring middleware wrapping MER routes, `:scope` groups, `:role`, and handler bodies."
+  (declare (ignore verified-budget))
+  (let ((app (mer:lookup-app '*mer-ring-mw-app*)))
+    (mer-testing:with-test-db (client _pool app
+                                      :db-path db-url
+                                      :migrations mer-tests-ct:*mer-test-migrations*
+                                      :identity-signing-key "abcdef0123456789abcdef0123456789")
+      ;; 1. Unauthenticated fails closed 401 across body, route :middleware, :role, & :scope
+      (mer-testing:expect-http (mer-testing:test-get!  client "/mw-body") :status 401)
+      (mer-testing:expect-http (mer-testing:test-get!  client "/mw-perm") :status 401)
+      (mer-testing:expect-http (mer-testing:test-get!  client "/mw-role") :status 401)
+      (mer-testing:expect-http (mer-testing:test-get!  client "/ring-ops/list") :status 401)
+      (mer-testing:expect-http (mer-testing:test-post! client "/ring-ops/act") :status 401)
+      ;; 2. Authenticated user WITHOUT barista role / ops:read denied 403
+      (let* ((cookie (mer-testing:test-login! client "ring-user@mer.test" "Str0ng!Pass#2026" :signup t))
+             (uid    (mer-testing:test-call client #'mer-tests-ct:auth-cookie-user-id cookie)))
+        (mer-testing:expect-http (mer-testing:test-get! client "/mw-body" :headers (list :cookie cookie)) :status 403)
+        (mer-testing:expect-http (mer-testing:test-get! client "/mw-perm" :headers (list :cookie cookie)) :status 403)
+        (mer-testing:expect-http (mer-testing:test-get! client "/mw-role" :headers (list :cookie cookie)) :status 403)
+        (mer-testing:expect-http (mer-testing:test-get! client "/ring-ops/list" :headers (list :cookie cookie)) :status 403)
+        ;; 3. Grant barista role + ops:read -> live DB TOCTOU immediately allows!
+        (mer-testing:test-call client #'mer-tests-ct:grant-barista-ops-to-user uid)
+        (mer-testing:expect-http (mer-testing:test-get! client "/mw-body" :headers (list :cookie cookie))
+                                 :status 200 :body "ring-body:ring-user@mer.test")
+        (mer-testing:expect-http (mer-testing:test-get! client "/mw-perm"
+                                                        :headers (list :cookie cookie :x-request-id "mer-cid-9"))
+                                 :status 200
+                                 :headers '(:x-request-id "mer-cid-9" :x-seen-cid "mer-cid-9")
+                                 :body "ring-mw:ring-user@mer.test")
+        (mer-testing:expect-http (mer-testing:test-get! client "/mw-role" :headers (list :cookie cookie))
+                                 :status 200 :body "ring-mw:ring-user@mer.test")
+        (mer-testing:expect-http (mer-testing:test-get! client "/ring-ops/list" :headers (list :cookie cookie))
+                                 :status 200 :body "ring-mw:ring-user@mer.test")
+        ;; 4. Scoped POST enforces Ring CSRF (403 without token, 200 with valid method+URI token)
+        (mer-testing:expect-http (mer-testing:test-post! client "/ring-ops/act" :headers (list :cookie cookie)) :status 403)
+        (let ((csrf (mer-testing:test-csrf! client cookie "POST" "/ring-ops/act")))
+          (mer-testing:expect-http (mer-testing:test-post! client "/ring-ops/act"
+                                                           :headers (list :cookie cookie :host "localhost"
+                                                                          :origin "http://localhost"
+                                                                          :x-csrf-token csrf))
+                                   :status 200 :body "ring-mw:ring-user@mer.test")))))
+  t)
+
+(mer:def-app *mer-custom-sec-app*
+  (:budget *mer-test-budget*)
+  (:db :tx :concurrent :retries 2 :read-only-safe t :max-connections 6)
+  (:security
+    :policy             :identity-policy
+    :auth-cookie        "custom_app_auth"
+    :flash-cookie       "custom_app_flash"
+    :cookie-path        "/"
+    :cookie-secure      nil
+    :same-site          :strict
+    :session-ttl        3600
+    :recent-auth-window 300
+    :pbkdf2-iterations  11000
+    :lockout-on-failure nil
+    :csrf               (:require t :check-origin t :header "X-Custom-CSRF" :param "_custom_csrf"))
+  (:includes
+    (:module effect-cms:mer-extension
+     :prefix "/admin/cms"
+     :extension mer-tests-ct:live-cms-ext
+     :store mer-tests-ct:live-cms-store)))
+
+(defun test-project-level-security-and-csrf-overrides (verified-budget db-url)
+  "Verify per-app `:security` identity cookie/policy overrides, compile-time RFC 6265bis validation,
+   `:db :max-connections`, and single-source `:csrf :param`/`:header` propagation into mounted CMS forms."
+  (declare (ignore verified-budget))
+  ;; 1. Compile-time RFC 6265bis & TTL rejections in `def-app`
+  (flet ((expect-cfg-err (form)
+           (handler-case (progn (macroexpand-1 form) nil)
+             (error () t))))
+    (assert (expect-cfg-err
+             '(mer:def-app *bad-host-sec-app*
+                (:budget *mer-test-budget*)
+                (:security :auth-cookie "__Host-bad" :cookie-secure nil))))
+    (assert (expect-cfg-err
+             '(mer:def-app *bad-samesite-sec-app*
+                (:budget *mer-test-budget*)
+                (:security :same-site :none :cookie-secure nil))))
+    (assert (expect-cfg-err
+             '(mer:def-app *bad-ttl-sec-app*
+                (:budget *mer-test-budget*)
+                (:security :session-ttl 300 :recent-auth-window 600)))))
+  ;; 2. Live per-app identity cookie & single-source CSRF overrides on mounted CMS
+  (let ((app (mer:lookup-app '*mer-custom-sec-app*)))
+    (assert (= (getf (mer-internal:mer-app-spec-db-config app) :max-connections) 6))
+    (mer-testing:with-test-db (client _pool app
+                                      :db-path db-url
+                                      :migrations mer-tests-ct:*mer-test-migrations*
+                                      :identity-signing-key "abcdef0123456789abcdef0123456789")
+      (let* ((cookie (mer-testing:test-login! client "custom-sec@mer.test" "Str0ng!Pass#2026" :signup t))
+             (uid    (mer-testing:test-call client #'mer-tests-ct:auth-cookie-user-id cookie)))
+        (assert (and (>= (length cookie) 16)
+                     (string= (subseq cookie 0 16) "custom_app_auth=")))
+        (mer-testing:test-call client #'mer-tests-ct:grant-cms-perms-to-user uid)
+        ;; Mounted CMS list & form MUST emit configured `_custom_csrf` field name (NOT hardcoded csrf_token/_csrf!)
+        (let ((lst (mer-testing:test-get! client "/admin/cms/articles" :headers (list :cookie cookie)))
+              (nf  (mer-testing:test-get! client "/admin/cms/articles/new" :headers (list :cookie cookie))))
+          (mer-testing:expect-http lst :status 200)
+          (assert (search "name=\"_custom_csrf\"" (mer-testing:resp-body lst)))
+          (assert (not (search "name=\"csrf_token\"" (mer-testing:resp-body lst))))
+          (mer-testing:expect-http nf :status 200)
+          (assert (search "name=\"_custom_csrf\"" (mer-testing:resp-body nf))))
+        ;; POST create rejects old default `X-CSRF-Token` header and accepts overridden `X-Custom-CSRF` + `_custom_csrf` form field
+        (let ((csrf-create (mer-testing:test-csrf! client cookie "POST" "/admin/cms/articles")))
+          (mer-testing:expect-http
+           (mer-testing:test-post! client "/admin/cms/articles"
+                                   :headers (list :cookie cookie :host "localhost" :origin "http://localhost"
+                                                  :x-csrf-token csrf-create
+                                                  :content-type "application/x-www-form-urlencoded")
+                                   :body "title=WrongHeader")
+           :status 403)
+          (mer-testing:expect-http
+           (mer-testing:test-post! client "/admin/cms/articles"
+                                   :headers (list :cookie cookie :host "localhost" :origin "http://localhost"
+                                                  :x-custom-csrf csrf-create
+                                                  :content-type "application/x-www-form-urlencoded")
+                                   :body "title=CustomHeaderOk")
+           :status 303)
+          (mer-testing:expect-http
+           (mer-testing:test-post! client "/admin/cms/articles"
+                                   :headers (list :cookie cookie :host "localhost" :origin "http://localhost"
+                                                  :content-type "application/x-www-form-urlencoded")
+                                   :body (format nil "title=CustomFormOk&_custom_csrf=~A" csrf-create))
+           :status 303)))))
+  t)
+
 (defun run-all-mer-tests ()
   "Execute the complete Phase 5 `cl/mer` unit, live integration, CLI, DSL, and compile-time
 negative-proof test suite."
@@ -1879,50 +2049,56 @@ negative-proof test suite."
         (mer-testing:with-temp-db-path (cli-db-file :prefix "mer-cli")
           (mer-testing:with-temp-db-path (dsl-db-file :prefix "mer-dsl")
             (mer-testing:with-temp-db-path (cms-db-file :prefix "mer-cms")
-              (multiple-value-bind (manifest-path asset-path) (%setup-vite-fixture verified-budget vite-dir)
-              (unwind-protect
-                   (progn
-                     (%assert-test "1. Configurator 4-phase commit, Introspector, add-directive, include-module + :prefix, checked-route-url"
-                                   (test-configurator-and-introspector))
-                     (%assert-test "2. Layer-1 Pipeline before/after + Layer-2 Tweens INGRESS/EXCVIEW/MAIN + invoke-subrequest + synthetic HTTP + 0-leak teardown"
-                                   (coalton:call-coalton-function
-                                    #'mer-tests-ct:test-pipeline-tweens-and-synthetic verified-budget))
-                     (%assert-test "3. Reverse URLs (RFC 3986 route-url/path, pregenerator, resource-url, static-url, current-route-url) + 0-leak teardown"
-                                   (coalton:call-coalton-function
-                                    #'mer-tests-ct:test-reverse-urls-and-pregenerator verified-budget))
-                     (%assert-test "4. Resource-Tree Traversal (lineage, find-root/resource, inside?, X-Vhm-Root virtual-root, @@viewname, def-resource-tree)"
-                                   (coalton:coalton (mer-tests-ct:test-resource-traversal-and-location)))
-                     (%assert-test "5. All 8 built-in Pyramid View Derivers + custom deriver + MultiViews + NotFound/Forbidden/General Exception Views"
-                                   (coalton:coalton (mer-tests-ct:test-views-derivers-and-exceptions)))
-                     (%assert-test "6. All 6 Pyramid Lifecycle Events + FIFO response callbacks + LIFO finished callbacks"
-                                   (coalton:coalton (mer-tests-ct:test-lifecycle-events-and-callbacks)))
-                     (%assert-test "7. Pluggable Renderers + override-renderer + BeforeRender + ResponseAdapter + RFC 9110 Accept + mer-html/Datastar + 0-leak teardown"
-                                   (coalton:call-coalton-function
-                                    #'mer-tests-ct:test-renderers-and-mer-html verified-budget))
-                     (%assert-test "8. Pyramid 2.0 ISecurityPolicy + ACLHelper + live PrincipalRole ACL + header/form-body CSRF + Encrypted Sessions + 0-leak teardown"
-                                   (coalton:call-coalton-function
-                                    #'mer-tests-ct:test-security-acl-csrf-and-sessions verified-budget id-db-file))
-                     (%assert-test "9. mer-db:tm-tween + mer-db:retry-tween on live Turso MVCC BEGIN CONCURRENT (commit/rollback/typed MVCC retry/no retry on CommitOutcomeUnknown) + 0-leak teardown"
-                                   (coalton:call-coalton-function
-                                    #'mer-tests-ct:test-db-tm-and-retry-tweens verified-budget tm-db-file))
-                     (%assert-test "10. mer-i18n (PinnedCatalog -> HtmlSink, RFC 9110 q= Accept-Language, hreflang), mer:settings-spec, Static Views, & mer-vite CacheBuster + 0-leak teardown"
-                                   (coalton:call-coalton-function
-                                    #'mer-tests-ct:test-i18n-settings-static-and-vite verified-budget vite-dir))
-                     (%assert-test "11. Explicit mer-cli (migrate, migrate-down, seed, serve on 127.0.0.1:0) + 0-leak teardown"
-                                   (test-mer-cli-explicit-commands verified-budget cli-db-file))
-                     (%assert-test "12. Request-bound mer/dsl + runtime def-app :predicates/:view-derivers + inline (:route ...) + mer-testing:with-test-db + 0-leak teardown"
-                                   (test-request-bound-dsl-and-with-test-app verified-budget dsl-db-file))
-                     (%assert-test "13. Negative Proofs #10/#11/#12/#13/#14/#16/#19/#22: compile-time Configurator & reverse-URL rejections"
-                                   (test-negative-proofs-configurator-and-urls))
-                     (%assert-test "14. Negative Proofs #15/#23: Coalton 0.2 ProtectedRequestGrant & Traversable compile-time rejections"
-                                   (test-negative-proofs-coalton-types))
-                     (%assert-test "15. Automated SBCL subprocess negative compile-fail proof runner (mer-testing:run-negative-proof)"
-                                   (test-subprocess-negative-proof-runner))
-                     (%assert-test "16. Live Pyramid hooks (per-route :factory, :pregenerator, :route-predicates, subscriber :predicates, :request-methods :reify True, MultiView :exceptions)"
-                                   (test-live-pyramid-hooks verified-budget))
-                     (%assert-test "17. Live cms:mer-extension HTTP CRUD, RBAC, CSRF, Datastar SSE, 422 rehydration, & Sitemap XML + 0-leak teardown"
-                                   (test-live-cms-mer-extension verified-budget cms-db-file)))
-                (%delete-file-if-exists manifest-path)
-                (%delete-file-if-exists asset-path)))))))))
-  (format t "=== Phase 5 `cl/mer` Test Suite: ALL 17 GROUPS PASSED ===~%")
+              (mer-testing:with-temp-db-path (ring-mw-db-file :prefix "mer-ring-mw")
+                (mer-testing:with-temp-db-path (custom-sec-db-file :prefix "mer-custom-sec")
+                  (multiple-value-bind (manifest-path asset-path) (%setup-vite-fixture verified-budget vite-dir)
+                (unwind-protect
+                     (progn
+                       (%assert-test "1. Configurator 4-phase commit, Introspector, add-directive, include-module + :prefix, checked-route-url"
+                                     (test-configurator-and-introspector))
+                       (%assert-test "2. Layer-1 Pipeline before/after + Layer-2 Tweens INGRESS/EXCVIEW/MAIN + invoke-subrequest + synthetic HTTP + 0-leak teardown"
+                                     (coalton:call-coalton-function
+                                      #'mer-tests-ct:test-pipeline-tweens-and-synthetic verified-budget))
+                       (%assert-test "3. Reverse URLs (RFC 3986 route-url/path, pregenerator, resource-url, static-url, current-route-url) + 0-leak teardown"
+                                     (coalton:call-coalton-function
+                                      #'mer-tests-ct:test-reverse-urls-and-pregenerator verified-budget))
+                       (%assert-test "4. Resource-Tree Traversal (lineage, find-root/resource, inside?, X-Vhm-Root virtual-root, @@viewname, def-resource-tree)"
+                                     (coalton:coalton (mer-tests-ct:test-resource-traversal-and-location)))
+                       (%assert-test "5. All 8 built-in Pyramid View Derivers + custom deriver + MultiViews + NotFound/Forbidden/General Exception Views"
+                                     (coalton:coalton (mer-tests-ct:test-views-derivers-and-exceptions)))
+                       (%assert-test "6. All 6 Pyramid Lifecycle Events + FIFO response callbacks + LIFO finished callbacks"
+                                     (coalton:coalton (mer-tests-ct:test-lifecycle-events-and-callbacks)))
+                       (%assert-test "7. Pluggable Renderers + override-renderer + BeforeRender + ResponseAdapter + RFC 9110 Accept + mer-html/Datastar + 0-leak teardown"
+                                     (coalton:call-coalton-function
+                                      #'mer-tests-ct:test-renderers-and-mer-html verified-budget))
+                       (%assert-test "8. Pyramid 2.0 ISecurityPolicy + ACLHelper + live PrincipalRole ACL + header/form-body CSRF + Encrypted Sessions + 0-leak teardown"
+                                     (coalton:call-coalton-function
+                                      #'mer-tests-ct:test-security-acl-csrf-and-sessions verified-budget id-db-file))
+                       (%assert-test "9. mer-db:tm-tween + mer-db:retry-tween on live Turso MVCC BEGIN CONCURRENT (commit/rollback/typed MVCC retry/no retry on CommitOutcomeUnknown) + 0-leak teardown"
+                                     (coalton:call-coalton-function
+                                      #'mer-tests-ct:test-db-tm-and-retry-tweens verified-budget tm-db-file))
+                       (%assert-test "10. mer-i18n (PinnedCatalog -> HtmlSink, RFC 9110 q= Accept-Language, hreflang), mer:settings-spec, Static Views, & mer-vite CacheBuster + 0-leak teardown"
+                                     (coalton:call-coalton-function
+                                      #'mer-tests-ct:test-i18n-settings-static-and-vite verified-budget vite-dir))
+                       (%assert-test "11. Explicit mer-cli (migrate, migrate-down, seed, serve on 127.0.0.1:0) + 0-leak teardown"
+                                     (test-mer-cli-explicit-commands verified-budget cli-db-file))
+                       (%assert-test "12. Request-bound mer/dsl + runtime def-app :predicates/:view-derivers + inline (:route ...) + mer-testing:with-test-db + 0-leak teardown"
+                                     (test-request-bound-dsl-and-with-test-app verified-budget dsl-db-file))
+                       (%assert-test "13. Negative Proofs #10/#11/#12/#13/#14/#16/#19/#22: compile-time Configurator & reverse-URL rejections"
+                                     (test-negative-proofs-configurator-and-urls))
+                       (%assert-test "14. Negative Proofs #15/#23: Coalton 0.2 ProtectedRequestGrant & Traversable compile-time rejections"
+                                     (test-negative-proofs-coalton-types))
+                       (%assert-test "15. Automated SBCL subprocess negative compile-fail proof runner (mer-testing:run-negative-proof)"
+                                     (test-subprocess-negative-proof-runner))
+                       (%assert-test "16. Live Pyramid hooks (per-route :factory, :pregenerator, :route-predicates, subscriber :predicates, :request-methods :reify True, MultiView :exceptions)"
+                                     (test-live-pyramid-hooks verified-budget))
+                       (%assert-test "17. Live cms:mer-extension HTTP CRUD, RBAC, CSRF, Datastar SSE, 422 rehydration, & Sitemap XML + 0-leak teardown"
+                                     (test-live-cms-mer-extension verified-budget cms-db-file))
+                       (%assert-test "18. Ring middleware wrapping MER routes, :scope groups, :role, & handler bodies + 0-leak teardown"
+                                     (test-mer-ring-middleware-wrapping verified-budget ring-mw-db-file))
+                       (%assert-test "19. Per-app :security cookie/policy overrides, RFC 6265bis compile checks, :db :max-connections, & single-source CMS CSRF + 0-leak teardown"
+                                     (test-project-level-security-and-csrf-overrides verified-budget custom-sec-db-file)))
+                  (%delete-file-if-exists manifest-path)
+                  (%delete-file-if-exists asset-path)))))))))))
+  (format t "=== Phase 5 `cl/mer` Test Suite: ALL 19 GROUPS PASSED ===~%")
   t)

@@ -16,6 +16,7 @@
                "effect-html"
                "effect-sql"
                "effect-server"
+               "effect-ring"
                "effect-server-identity"
                "effect-server-web"
                "effect-cms"
@@ -27,5 +28,6 @@
    (:file "domain")
    (:file "markdown")
    (:file "app")
+   (:file "cms-admin")
    (:file "views")
    (:file "handlers")))

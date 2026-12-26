@@ -260,6 +260,93 @@ impl SqlxIdentityStore {
         drop(migrator);
         Ok(())
     }
+
+    /// Initialize the Identity schema, respecting an application's shared `_sqlx_migrations`
+    /// journal if `Self::migration_step()` was already applied there, and otherwise isolating
+    /// Identity migrations into `fallback_journal` (e.g. `"_effect_identity_migrations"`).
+    ///
+    /// # Errors
+    /// Returns a SQL configuration error if the shared journal contains a dirty or checksum-mismatched
+    /// entry for the Identity schema, or propagates migration initialization/execution failures.
+    #[expect(
+        clippy::result_large_err,
+        reason = "retains owned SQL diagnostics without an extra heap allocation"
+    )]
+    pub async fn initialize_with_journal(&self, fallback_journal: &str) -> Result<(), SqlError> {
+        use effect_sql::NativeOperation;
+        use sqlx::{AssertSqlSafe, Row};
+
+        /// Presence state of the Identity migration inside the shared `_sqlx_migrations` table.
+        enum SharedJournalState {
+            Absent,
+            AppliedValid,
+            Corrupt,
+        }
+
+        /// Check `_sqlx_migrations` for an already-applied Identity schema entry.
+        struct CheckSharedJournal {
+            version: i64,
+            expected_checksum: Vec<u8>,
+        }
+
+        impl NativeOperation<SharedJournalState> for CheckSharedJournal {
+            async fn run<'a>(
+                self,
+                conn: &'a mut sqlx::TursoConnection,
+            ) -> Result<SharedJournalState, SqlError>
+            where
+                Self: 'a,
+            {
+                let row_res = sqlx::query(AssertSqlSafe(
+                    "SELECT success, checksum FROM _sqlx_migrations WHERE version = ? LIMIT 1",
+                ))
+                .bind(self.version)
+                .fetch_optional(conn)
+                .await;
+                let Ok(Some(row)) = row_res else {
+                    return Ok(SharedJournalState::Absent);
+                };
+                let success: bool = row.try_get(0).map_err(|_| {
+                    SqlError::Configuration("corrupt _sqlx_migrations success column".into())
+                })?;
+                let checksum: Vec<u8> = row.try_get(1).map_err(|_| {
+                    SqlError::Configuration("corrupt _sqlx_migrations checksum column".into())
+                })?;
+                if success && checksum == self.expected_checksum {
+                    Ok(SharedJournalState::AppliedValid)
+                } else {
+                    Ok(SharedJournalState::Corrupt)
+                }
+            }
+        }
+
+        let step = Self::migration_step();
+        let state = sql! {
+            connection_operation;
+            kernel: self.kernel.clone(),
+            operation: CheckSharedJournal {
+                version: step.up.version,
+                expected_checksum: step.up.checksum.to_vec(),
+            },
+        }
+        .await?;
+
+        match state {
+            SharedJournalState::AppliedValid => Ok(()),
+            SharedJournalState::Corrupt => Err(SqlError::Configuration(
+                "shared _sqlx_migrations entry for effect identity schema is dirty or checksum-mismatched"
+                    .into(),
+            )),
+            SharedJournalState::Absent => {
+                let catalog = MigrationCatalog::new(fallback_journal, vec![step])?;
+                let migrator = sql! { migrator; kernel: self.kernel.clone(), catalog: catalog, }?;
+                sql! { migrate_initialize; migrator: migrator, }.await?;
+                sql! { migrate_up; migrator: migrator, }.await?;
+                drop(migrator);
+                Ok(())
+            }
+        }
+    }
 }
 
 /// Server-backed browser store retaining the exact account backend generation.

@@ -1,22 +1,33 @@
 {
   "assets/js/cms.ts": {
-    "file": "js/cms.CAPTavdS.js",
+    "file": "js/cms.DOS2Lf3o.js",
     "name": "cms",
     "src": "assets/js/cms.ts",
     "isEntry": true,
     "dynamicImports": [
-      "node_modules/@ui-sdk/core/dist/foundation/popups/sheet-presentation.js"
+      "node_modules/@ui-sdk/core/dist/foundation/popups/sheet-presentation.js",
+      "node_modules/@ui-sdk/core/dist/foundation/popups/sheet.js"
     ]
   },
   "assets/styles/cms.css": {
-    "file": "css/styles.mMe1laXW.css",
+    "file": "css/styles.BHD1744B.css",
     "src": "assets/styles/cms.css",
     "isEntry": true
   },
   "node_modules/@ui-sdk/core/dist/foundation/popups/sheet-presentation.js": {
-    "file": "js/sheet-presentation.CJdoI52K.js",
+    "file": "js/sheet-presentation.DsuWrS4r.js",
     "name": "sheet-presentation",
     "src": "node_modules/@ui-sdk/core/dist/foundation/popups/sheet-presentation.js",
+    "isDynamicEntry": true,
+    "imports": [
+      "assets/js/cms.ts",
+      "node_modules/@ui-sdk/core/dist/foundation/popups/sheet.js"
+    ]
+  },
+  "node_modules/@ui-sdk/core/dist/foundation/popups/sheet.js": {
+    "file": "js/sheet.B01rDlub.js",
+    "name": "sheet",
+    "src": "node_modules/@ui-sdk/core/dist/foundation/popups/sheet.js",
     "isDynamicEntry": true,
     "imports": [
       "assets/js/cms.ts"

@@ -1,86 +1,81 @@
-//! Regional `PreparedQueue<MandrillEvent>` event & completion ring.
-//!
-//! Strictly enforces the Zero-Foreign-Thread-Callback invariant:
-//! - Tokio and Rayon worker threads ONLY push `MandrillEvent` values into this regional
-//!   `PreparedQueue` — they NEVER invoke SBCL/Coalton callbacks.
-//! - SBCL's own `sb-thread` workers call `EventRing::wait_batch` (via `mandrill_runtime_wait_batch`)
-//!   with caller-allocated non-moving foreign C memory (`cffi:with-foreign-object`).
-//! - On teardown, `shutdown_drain` and `shutdown_discard` deterministically retire every
-//!   buffered event and return 100% of regional slots to `REGION_EVENT_RING`.
+//! Regional `effect::PreparedQueue<MandrillEvent>` completion ring and bounded in-flight
+//! operation tracker (`mandrill_runtime_inflight_ops`).
 
-use crate::abi::{MandrillBudgetConfig, MandrillEvent, MandrillStatus};
-use crate::memory::{REGION_EVENT_RING, compute_event_ring_demand, prepare_ring_diagnostics};
-use core::num::NonZeroUsize;
-use core::time::Duration;
-use effect::memory::{MemoryError, PreparedMemory};
+use crate::abi::{MandrillEvent, MandrillStatus};
+use crate::ffi::{BridgeResult, map_memory_status};
+use crate::memory::{EVENT_RING_CLEANUP_ENTRIES, EventRingShape};
+use effect::memory::{FixedIndex, MemoryError, MetadataLock, PreparedMemory, RegionId};
 use effect::{
-    Effect, Exit, PreparedQueue, PreparedQueueCapacity, QueueCapacity, QueueError, QueueShutdown,
-    effect_future,
+    Effect, Exit, PreparedCleanupConfig, PreparedCleanupPool, PreparedPanicPool, PreparedQueue,
+    QueueError, QueueShutdown, effect_future,
 };
-use effect_tokio::RuntimeOwner;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::task::{Context, Poll, Waker};
+use std::time::{Duration, Instant};
 
-/// Regional FIFO ring transferring transport events and async/CPU completions to SBCL workers.
+/// Bounded regional record of an active asynchronous operation submitted to the runtime.
+#[derive(Clone, Copy)]
+pub struct InFlightOp {
+    pub(crate) subsystem: &'static str,
+    pub(crate) label: &'static str,
+    pub(crate) resource_id: u64,
+    pub(crate) started: Instant,
+}
+
+/// Regional FIFO completion ring backed strictly by `effect::PreparedQueue<MandrillEvent>`.
 pub struct EventRing {
-    /// Regional `PreparedQueue` funded exclusively by `REGION_EVENT_RING`.
     queue: PreparedQueue<MandrillEvent>,
-    /// Retained Tokio runtime owner used ONLY on SBCL worker threads inside `wait_batch`.
-    runtime: RuntimeOwner,
+    closed: AtomicBool,
+    trace_enabled: AtomicBool,
+    ring_depth: AtomicUsize,
+    inflight: MetadataLock<FixedIndex<'static, u64, InFlightOp>>,
 }
 
 impl EventRing {
-    /// Prepare the event ring inside `REGION_EVENT_RING` using exact caller-configured bounds.
+    /// Prepare the completion queue, its panic/cleanup pools, and in-flight index in `region`.
     pub(crate) fn prepare(
-        prepared: &PreparedMemory<'static>,
-        runtime: RuntimeOwner,
-        cfg: &MandrillBudgetConfig,
-    ) -> Result<Self, (MandrillStatus, &'static str)> {
-        let (_, peak_panic_slots, peak_cleanup_buffers, entries_per_cleanup) =
-            compute_event_ring_demand(cfg)?;
-        let cap_payloads = usize::try_from(cfg.event_ring_capacity)
-            .map_err(|_| (MandrillStatus::InvalidConfig, "event_ring_capacity overflow"))?;
-        let producers = usize::try_from(cfg.event_ring_producers)
-            .map_err(|_| (MandrillStatus::InvalidConfig, "event_ring_producers overflow"))?;
-        let takers = usize::try_from(cfg.event_ring_takers)
-            .map_err(|_| (MandrillStatus::InvalidConfig, "event_ring_takers overflow"))?;
-        let panic_msg_bytes = usize::try_from(cfg.panic_message_bytes)
-            .map_err(|_| (MandrillStatus::InvalidConfig, "panic_message_bytes overflow"))?;
-        let logical_cap = NonZeroUsize::new(cap_payloads).ok_or((
-            MandrillStatus::InvalidConfig,
-            "event_ring_capacity must be >= 1",
-        ))?;
-
-        let (panics, cleanup) = prepare_ring_diagnostics(
-            prepared,
-            peak_panic_slots,
-            panic_msg_bytes,
-            peak_cleanup_buffers,
-            entries_per_cleanup,
-        )
-        .map_err(map_memory_err)?;
-
+        memory: &PreparedMemory<'static>,
+        region: RegionId,
+        shape: &EventRingShape,
+    ) -> Result<Self, MemoryError> {
+        let panics = PreparedPanicPool::prepare(memory, region, shape.panic_config)?;
+        let cleanup_pool = PreparedCleanupPool::<QueueError>::prepare(
+            memory,
+            region,
+            shape.cleanup_accumulators,
+            EVENT_RING_CLEANUP_ENTRIES,
+        )?;
+        let cleanup_frames = memory.frames(
+            region,
+            shape.cleanup_accumulators,
+            PreparedCleanupPool::<QueueError>::frame_layout(),
+        )?;
+        let cleanup = PreparedCleanupConfig::new(cleanup_pool, cleanup_frames);
         let queue = PreparedQueue::prepare(
-            prepared,
-            REGION_EVENT_RING,
-            QueueCapacity::Bounded(logical_cap),
-            PreparedQueueCapacity {
-                payloads: cap_payloads,
-                producers,
-                takers,
-            },
+            memory,
+            region,
+            shape.logical,
+            shape.capacity,
             &cleanup,
             &panics,
-        )
-        .map_err(map_memory_err)?;
-
-        Ok(Self { queue, runtime })
+        )?;
+        let inflight = FixedIndex::prepare(memory.allocator(region)?, shape.inflight_capacity)?;
+        Ok(Self {
+            queue,
+            closed: AtomicBool::new(false),
+            trace_enabled: AtomicBool::new(false),
+            ring_depth: AtomicUsize::new(0),
+            inflight: MetadataLock::new(inflight),
+        })
     }
 
-    /// Clone handle to the underlying regional `PreparedQueue` without heap allocation.
     pub(crate) fn try_clone_queue(&self) -> Result<PreparedQueue<MandrillEvent>, MemoryError> {
         self.queue.try_clone()
     }
 
-    /// Construct a typed `Effect<(), QueueError, R>` that pushes `event` into the regional ring.
+    /// Construct an `Effect` that enqueues `event` into `queue` with typed `QueueError`.
     pub(crate) fn push_effect<R: Send + Sync + 'static>(
         queue: PreparedQueue<MandrillEvent>,
         event: MandrillEvent,
@@ -105,155 +100,191 @@ impl EventRing {
         }
     }
 
-    /// Push one event asynchronously from a Tokio worker thread (zero SBCL callbacks).
-    pub(crate) async fn push_async(
-        queue: PreparedQueue<MandrillEvent>,
-        event: MandrillEvent,
-    ) -> MandrillStatus {
-        match queue.offer_native(move || event) {
+    /// Enqueue `event` from an async context, returning `Exit`.
+    pub(crate) async fn push_async(&self, event: MandrillEvent) -> Result<(), MandrillStatus> {
+        let trace = self.trace_enabled.load(Ordering::Relaxed);
+        let op_id = event.op_id;
+        let kind = event.kind;
+        match self.queue.offer_native(move || event) {
             Ok(offer) => match offer.await {
-                Exit::Success(()) => MandrillStatus::Ok,
-                Exit::Fail(QueueError::Shutdown) => MandrillStatus::Closed,
-                Exit::Interrupted => MandrillStatus::Cancelled,
-                Exit::Die(_) | Exit::FinalizationFailed(_) => MandrillStatus::InternalDefect,
-            },
-            Err((MemoryError::NoSlot, _)) => MandrillStatus::NoSlot,
-            Err((MemoryError::Closed, _)) => MandrillStatus::Closed,
-            Err((_, _)) => MandrillStatus::InternalDefect,
-        }
-    }
-
-    /// Wait on the calling SBCL worker thread for `1..=out.len()` events or `timeout`.
-    ///
-    /// Returns `(status, events_written)`. Once the first event arrives, immediately drains
-    /// any additional buffered events up to `out.len()` without blocking further.
-    pub(crate) fn wait_batch(
-        &self,
-        out: &mut [MandrillEvent],
-        timeout: Duration,
-    ) -> (MandrillStatus, usize) {
-        if out.is_empty() {
-            return (MandrillStatus::InvalidArg, 0);
-        }
-        let queue = match self.queue.try_clone() {
-            Ok(q) => q,
-            Err(MemoryError::Closed) => return (MandrillStatus::Closed, 0),
-            Err(_) => return (MandrillStatus::NoSlot, 0),
-        };
-        let max_events = out.len();
-        let first_result = self.runtime.block_on(async move {
-            let take = match queue.take_native() {
-                Ok(t) => t,
-                Err(MemoryError::Closed) => return Err(MandrillStatus::Closed),
-                Err(MemoryError::NoSlot) => return Err(MandrillStatus::NoSlot),
-                Err(_) => return Err(MandrillStatus::InternalDefect),
-            };
-            let first = if timeout.is_zero() {
-                match tokio::time::timeout(Duration::ZERO, take).await {
-                    Ok(exit) => exit,
-                    Err(_) => return Err(MandrillStatus::Timeout),
+                Exit::Success(()) => {
+                    let depth = self.ring_depth.fetch_add(1, Ordering::Relaxed) + 1;
+                    if trace {
+                        tracing::debug!(
+                            target: "mandrill_runtime::event_ring",
+                            op_id,
+                            kind,
+                            ring_depth = depth,
+                            "event_ring enqueue"
+                        );
+                    }
+                    Ok(())
                 }
-            } else {
-                match tokio::time::timeout(timeout, take).await {
-                    Ok(exit) => exit,
-                    Err(_) => return Err(MandrillStatus::Timeout),
-                }
-            };
-            match first {
-                Exit::Success(item) => Ok(item.into_inner()),
                 Exit::Fail(QueueError::Shutdown) => Err(MandrillStatus::Closed),
                 Exit::Interrupted => Err(MandrillStatus::Cancelled),
                 Exit::Die(_) | Exit::FinalizationFailed(_) => Err(MandrillStatus::InternalDefect),
+            },
+            Err((err, _)) => Err(map_memory_status(err)),
+        }
+    }
+
+    /// Wait up to `timeout_ms` for at least one event, then drain ready events into `out`.
+    pub(crate) async fn wait_batch(
+        &self,
+        out: &mut [MandrillEvent],
+        timeout_ms: u32,
+    ) -> BridgeResult<usize> {
+        if out.is_empty() {
+            return Ok(0);
+        }
+        let first = if timeout_ms == 0 {
+            self.try_take_ready()?
+        } else {
+            let take = self
+                .queue
+                .take_native()
+                .map_err(|e| (map_memory_status(e), "event ring take reservation refused"))?;
+            match tokio::time::timeout(Duration::from_millis(u64::from(timeout_ms)), take).await {
+                Ok(Exit::Success(item)) => {
+                    let _ = self
+                        .ring_depth
+                        .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                            Some(n.saturating_sub(1))
+                        });
+                    Some(item.into_inner())
+                }
+                Ok(Exit::Fail(QueueError::Shutdown)) => {
+                    return Err((MandrillStatus::Closed, "event ring closed"));
+                }
+                Ok(Exit::Interrupted) => {
+                    return Err((MandrillStatus::Cancelled, "event ring wait interrupted"));
+                }
+                Ok(Exit::Die(_) | Exit::FinalizationFailed(_)) => {
+                    return Err((MandrillStatus::InternalDefect, "event ring take defect"));
+                }
+                Err(_) => None,
             }
-        });
-
-        let first_event = match first_result {
-            Ok(ev) => ev,
-            Err(status) => return (status, 0),
         };
-        let Some(first_slot) = out.first_mut() else {
-            return (MandrillStatus::InvalidArg, 0);
-        };
-        *first_slot = first_event;
-        let mut written: usize = 1;
 
-        // Opportunistically drain already-buffered events into the remaining batch slots.
-        while written < max_events && self.queue.size_now() > 0 {
-            let Ok(take) = self.queue.take_native() else {
-                break;
+        let Some(first_ev) = first else {
+            return if self.closed.load(Ordering::Acquire) {
+                Err((MandrillStatus::Closed, "event ring closed"))
+            } else {
+                Err((MandrillStatus::Timeout, "event ring wait timeout"))
             };
-            let next = self.runtime.block_on(async move {
-                tokio::time::timeout(Duration::ZERO, take).await.ok()
-            });
-            match next {
-                Some(Exit::Success(item)) => {
-                    if let Some(slot) = out.get_mut(written) {
-                        *slot = item.into_inner();
-                        written += 1;
+        };
+
+        if let Some(slot) = out.first_mut() {
+            *slot = first_ev;
+        }
+        let mut count = 1usize;
+        while count < out.len() {
+            match self.try_take_ready() {
+                Ok(Some(ev)) => {
+                    if let Some(slot) = out.get_mut(count) {
+                        *slot = ev;
+                        count += 1;
                     } else {
                         break;
                     }
                 }
-                Some(
-                    Exit::Fail(QueueError::Shutdown)
-                    | Exit::Interrupted
-                    | Exit::Die(_)
-                    | Exit::FinalizationFailed(_),
-                )
-                | None => break,
+                Ok(None) | Err((MandrillStatus::Closed, _)) => break,
+                Err(err) => return Err(err),
             }
         }
-
-        (MandrillStatus::Ok, written)
+        Ok(count)
     }
 
-    /// Deterministically close the event ring and retire any remaining buffered payloads.
+    /// Non-blocking single poll against `PreparedQueue::take_native()`.
+    fn try_take_ready(&self) -> BridgeResult<Option<MandrillEvent>> {
+        let mut take = self
+            .queue
+            .take_native()
+            .map_err(|e| (map_memory_status(e), "event ring non-blocking take refused"))?;
+        let waker = Waker::noop();
+        let mut cx = Context::from_waker(waker);
+        match Pin::new(&mut take).poll(&mut cx) {
+            Poll::Ready(Exit::Success(item)) => {
+                let _ = self
+                    .ring_depth
+                    .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                        Some(n.saturating_sub(1))
+                    });
+                Ok(Some(item.into_inner()))
+            }
+            Poll::Ready(Exit::Fail(QueueError::Shutdown)) => {
+                Err((MandrillStatus::Closed, "event ring closed"))
+            }
+            Poll::Ready(Exit::Interrupted) => {
+                Err((MandrillStatus::Cancelled, "event ring interrupted"))
+            }
+            Poll::Ready(Exit::Die(_) | Exit::FinalizationFailed(_)) => {
+                Err((MandrillStatus::InternalDefect, "event ring take defect"))
+            }
+            Poll::Pending => Ok(None),
+        }
+    }
+
+    /// Register an active async op for live observability (`mandrill_runtime_inflight_ops`).
+    pub(crate) fn begin_inflight(
+        &self,
+        op_id: u64,
+        subsystem: &'static str,
+        label: &'static str,
+        resource_id: u64,
+    ) {
+        if op_id == 0 {
+            return;
+        }
+        let op = InFlightOp {
+            subsystem,
+            label,
+            resource_id,
+            started: Instant::now(),
+        };
+        let _ = self.inflight.with(|idx| idx.insert(op_id, op));
+    }
+
+    /// Mark an active async op completed.
+    pub(crate) fn end_inflight(&self, op_id: u64) {
+        if op_id != 0 {
+            let _ = self.inflight.with(|idx| idx.remove(&op_id));
+        }
+    }
+
+    /// Toggle `EventRing` enqueue/dequeue tracing (`mandrill_otel_configure_tracing` bit 0).
+    pub(crate) fn set_trace_enabled(&self, enabled: bool) {
+        self.trace_enabled.store(enabled, Ordering::Release);
+    }
+
+    /// Render active in-flight ops as deterministic TSV preceded by a `ring_depth`/`in_flight` header.
+    #[must_use]
+    pub(crate) fn snapshot_inflight_tsv(&self) -> String {
+        use std::fmt::Write as _;
+        let now = Instant::now();
+        let depth = self.ring_depth.load(Ordering::Relaxed);
+        let mut out = String::new();
+        self.inflight.with(|idx| {
+            let active = idx.len();
+            let _ = writeln!(out, "ring_depth={depth}\tin_flight={active}");
+            for (op_id, op) in idx.entries() {
+                let age_ms = now.saturating_duration_since(op.started).as_millis();
+                let _ = writeln!(
+                    out,
+                    "{op_id}\t{}\t{}\t{}\t{age_ms}",
+                    op.subsystem, op.label, op.resource_id
+                );
+            }
+        });
+        out
+    }
+
+    /// Clear remaining in-flight records and drain/close the queue during shutdown.
     pub(crate) fn shutdown(&self) {
+        self.closed.store(true, Ordering::Release);
+        self.ring_depth.store(0, Ordering::Release);
+        self.inflight.with(FixedIndex::clear);
         let _ = self.queue.shutdown_now(QueueShutdown::Drain);
         let _ = self.queue.shutdown_now(QueueShutdown::Discard);
-    }
-}
-
-/// Map regional memory refusals during event-ring preparation into stable status codes.
-const fn map_memory_err(err: MemoryError) -> (MandrillStatus, &'static str) {
-    match err {
-        MemoryError::BudgetExceeded { .. } | MemoryError::Exhausted { .. } => (
-            MandrillStatus::MemoryUnderbudget,
-            "event_ring_bytes insufficient while preparing PreparedQueue",
-        ),
-        MemoryError::NoSlot => (
-            MandrillStatus::NoSlot,
-            "event ring slot pool exhausted during preparation",
-        ),
-        MemoryError::ArithmeticOverflow
-        | MemoryError::OwnerLimit
-        | MemoryError::CollectionReservationFailed
-        | MemoryError::Busy
-        | MemoryError::InvalidUtf8Boundary
-        | MemoryError::InvalidRange
-        | MemoryError::MissingRuntimeStorage
-        | MemoryError::UnsupportedRunContract
-        | MemoryError::ConstructionAlreadyBound
-        | MemoryError::ConstructionUnbound
-        | MemoryError::ConstructionDuplicateKey(_)
-        | MemoryError::ConstructionMissingKey(_)
-        | MemoryError::ConstructionTypeMismatch(_)
-        | MemoryError::ConstructionAlreadyClaimed(_)
-        | MemoryError::ControlPoolAlias
-        | MemoryError::ValueTooLarge { .. }
-        | MemoryError::CapacityExceeded { .. }
-        | MemoryError::InvalidLayout
-        | MemoryError::DuplicateRegion(_)
-        | MemoryError::UnknownRegion(_)
-        | MemoryError::BackingAllocationFailed
-        | MemoryError::BackingExceedsBudget { .. }
-        | MemoryError::UnsupportedAlignment { .. }
-        | MemoryError::Sealed
-        | MemoryError::NotSealed
-        | MemoryError::PreparedOnly
-        | MemoryError::Closed => (
-            MandrillStatus::InternalDefect,
-            "event ring regional preparation failed",
-        ),
     }
 }

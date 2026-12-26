@@ -1,1049 +1,698 @@
-//! OpenTelemetry & `tracing` telemetry subsystem funded by `REGION_OTEL` / `REGION_TRACING`.
-//!
-//! Provides:
-//! - W3C Trace Context Level 1 `traceparent` parsing & formatting
-//!   (`00-<32-hex-trace-id>-<16-hex-span-id>-<2-hex-flags>`) with OS CSPRNG non-zero IDs when
-//!   absent or invalid.
-//! - Active span registry (`span_start`, `span_set_attr`, `span_add_event`, `span_end`) emitting
-//!   structured `tracing` spans/events, attaching `opentelemetry::KeyValue` attributes, and
-//!   recording latency histograms and span/status counters.
-//! - Bounded diagnostic log emission (`log_emit`) correlated by `(trace_id_hi, trace_id_lo)`.
-//! - Effect-first async flush (`flush_async`) pushing `MandrillEventKind::OtelFlushComplete`
-//!   onto the regional `EventRing` (zero Tokio -> SBCL callbacks).
-//! - Deterministic `clear_all()` closing every active span cleanly on shutdown.
+//! Thin C-ABI export of `crates/effect_otel` + `crates/effect_tracing` + `effect::MetricRecorder`:
+//! - Regional `TracingStorage` + `TracingBackend` + `effect::Logger` in `REGION_TRACING`/`REGION_OTEL`
+//! - W3C Trace Context Level 1 §3.2 `traceparent` parsing, validation, and CSPRNG span correlation
+//! - `effect_otel::{SpanKind, KeyValue, Level, Status}` span metadata & events
+//! - `effect::MemoryMetricRecorder` counters & latency histograms
+//! - Dynamic target=level tracing filter reload (`mandrill_otel_configure_tracing`) without
+//!   `tracing-subscriber` or `opentelemetry_sdk` bypass crates
+//! - Framed `effect! { run_with_frames; ... }` async `OTel` flush onto `EventRing`.
 
-use crate::abi::{MandrillEvent, MandrillEventKind, MandrillOtelSpanSpec, MandrillStatus};
-use crate::event_ring::EventRing;
+use crate::abi::{MandrillEvent, MandrillEventKind, MandrillStatus};
+use crate::ffi::{BridgeResult, map_memory_status};
+use crate::memory::{REGION_OTEL, REGION_TRACING};
 use crate::runtime::MandrillRuntimeEnv;
-use effect::memory::MemoryError;
-use effect::{Effect, Exit, effect, effect_future};
-use effect_otel::{KeyValue, SpanKind, Status};
-use effect_tokio::RuntimeOwner;
-use identity_rs::identity::password::{OsRandomBytes, RandomBytes};
-use std::collections::{BTreeMap, HashMap, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Instant;
-use tracing::Level;
+use effect::memory::{MetadataLock, PreparedMemory, RegionId};
+use effect::{
+    Diagnostics, Exit, LogEvent, LogLevel, Logger, MetricDescriptor, MetricDomain, MetricKind,
+    MetricLabels, MetricName, MetricRecorder, MetricSample, MetricValue, TraceContext, effect,
+    effect_sync,
+};
+use effect_otel::{KeyValue, Level, SpanKind, Status};
+use effect_server_identity::presets::{NativeOsRandomBytes, NativeRandomBytes};
+use effect_tracing::{TracingBackend, TracingStorage};
+use std::alloc::Layout;
+use std::collections::{BTreeMap, VecDeque};
+use std::fmt::Write as _;
+use std::num::NonZeroUsize;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+use tracing::field::{Field, Visit};
+use tracing::span::{Attributes, Id, Record};
+use tracing::{Dispatch, Event, Metadata, Subscriber};
 
-/// W3C Trace Context Level 1 version byte (`00`).
-const W3C_TRACEPARENT_VERSION: &str = "00";
-/// W3C Trace Context Level 1 sampled flag (`0x01`).
-const W3C_TRACE_FLAG_SAMPLED: u8 = 0x01;
-/// Maximum CSPRNG draws to reject the forbidden all-zero W3C trace/span ID (P(zero) = 2^-64 per draw).
-const MAX_CSPRNG_NONZERO_ATTEMPTS: usize = 4;
-/// OpenTelemetry HTTP Semantic Conventions recommended duration bucket upper bounds (milliseconds).
-pub const OTEL_DURATION_BUCKETS_MS: [f64; 14] = [
-    5.0, 10.0, 25.0, 50.0, 75.0, 100.0, 250.0, 500.0, 750.0, 1_000.0, 2_500.0, 5_000.0, 7_500.0,
-    10_000.0,
-];
+const MAX_RECENT_LOGS: usize = 512;
+const DEFAULT_SPAN_SLOTS: usize = 64;
+const CONTROL_FRAME_BYTES: usize = 1024;
+const CONTROL_FRAME_COUNT: usize = 8;
 
-/// Parsed W3C `traceparent` components (`00-<trace_id>-<span_id>-<flags>`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ParsedTraceparent {
-    /// Upper 64 bits of the 128-bit W3C trace ID.
-    pub(crate) trace_id_hi: u64,
-    /// Lower 64 bits of the 128-bit W3C trace ID.
-    pub(crate) trace_id_lo: u64,
-    /// 64-bit W3C parent/current span ID.
-    pub(crate) span_id: u64,
-    /// 8-bit W3C trace flags (`0x01` = sampled).
-    pub(crate) trace_flags: u8,
+/// Dynamic target-prefix -> level filter + bounded recent-log ring shared with `MandrillSubscriber`.
+struct FilterAndLogRing {
+    default_level: Option<Level>,
+    rules: Vec<(String, Option<Level>)>,
+    recent_logs: VecDeque<String>,
 }
 
-impl ParsedTraceparent {
-    /// Format as canonical W3C `traceparent` header string.
-    #[must_use]
-    pub(crate) fn format(self) -> String {
-        format!(
-            "{W3C_TRACEPARENT_VERSION}-{:016x}{:016x}-{:016x}-{:02x}",
-            self.trace_id_hi, self.trace_id_lo, self.span_id, self.trace_flags
-        )
-    }
-}
-
-/// Strictly parse a W3C Trace Context Level 1 `traceparent` header.
-///
-/// Rejects malformed segments, invalid version (`!= "00"`), uppercase hex, all-zero `trace-id`,
-/// or all-zero `parent-id`.
-///
-/// # Errors
-/// Returns [`MandrillStatus::InvalidArg`] on any W3C specification violation.
-pub fn parse_traceparent(raw: &str) -> Result<ParsedTraceparent, MandrillStatus> {
-    let trimmed = raw.trim();
-    let mut parts = trimmed.split('-');
-    let version = parts.next().ok_or(MandrillStatus::InvalidArg)?;
-    let trace_hex = parts.next().ok_or(MandrillStatus::InvalidArg)?;
-    let span_hex = parts.next().ok_or(MandrillStatus::InvalidArg)?;
-    let flags_hex = parts.next().ok_or(MandrillStatus::InvalidArg)?;
-    if version != W3C_TRACEPARENT_VERSION || parts.next().is_some() {
-        return Err(MandrillStatus::InvalidArg);
-    }
-    if trace_hex.len() != 32 || span_hex.len() != 16 || flags_hex.len() != 2 {
-        return Err(MandrillStatus::InvalidArg);
-    }
-    let hi_hex = trace_hex.get(0..16).ok_or(MandrillStatus::InvalidArg)?;
-    let lo_hex = trace_hex.get(16..32).ok_or(MandrillStatus::InvalidArg)?;
-    let trace_id_hi = parse_lower_hex_u64(hi_hex)?;
-    let trace_id_lo = parse_lower_hex_u64(lo_hex)?;
-    let span_id = parse_lower_hex_u64(span_hex)?;
-    let trace_flags = parse_lower_hex_u8(flags_hex)?;
-
-    if (trace_id_hi | trace_id_lo) == 0 || span_id == 0 {
-        return Err(MandrillStatus::InvalidArg);
-    }
-
-    Ok(ParsedTraceparent {
-        trace_id_hi,
-        trace_id_lo,
-        span_id,
-        trace_flags,
-    })
-}
-
-/// Parse `raw` when present and valid, or mint fresh CSPRNG non-zero W3C trace/span IDs.
-///
-/// # Errors
-/// Returns [`MandrillStatus::InternalDefect`] only if OS CSPRNG fails.
-pub fn parse_or_new_traceparent(
-    raw: Option<&str>,
-) -> Result<ParsedTraceparent, MandrillStatus> {
-    if let Some(candidate) = raw
-        && !candidate.trim().is_empty()
-        && let Ok(parsed) = parse_traceparent(candidate)
-    {
-        return Ok(parsed);
-    }
-    let (trace_id_hi, trace_id_lo) = generate_nonzero_trace_id()?;
-    let span_id = generate_nonzero_span_id()?;
-    Ok(ParsedTraceparent {
-        trace_id_hi,
-        trace_id_lo,
-        span_id,
-        trace_flags: W3C_TRACE_FLAG_SAMPLED,
-    })
-}
-
-/// Metadata returned when starting an active span via [`OtelSubsystemState::span_start`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct StartedSpanInfo {
-    /// Local monotonic span handle used for `span_set_attr`, `span_add_event`, and `span_end`.
-    pub(crate) handle: u64,
-    /// Upper 64 bits of the span's W3C trace ID.
-    pub(crate) trace_id_hi: u64,
-    /// Lower 64 bits of the span's W3C trace ID.
-    pub(crate) trace_id_lo: u64,
-    /// 64-bit W3C span ID.
-    pub(crate) span_id: u64,
-}
-
-/// Timestamped span event record stored on an active span.
-#[derive(Clone, Debug)]
-struct SpanEventRecord {
-    /// Event name.
-    name: String,
-    /// Elapsed milliseconds since span start.
-    offset_ms: f64,
-}
-
-/// Active telemetry span entry tracked in `OtelSubsystemState`.
-struct ActiveSpan {
-    /// Human-readable span name.
-    name: String,
-    /// W3C trace context components (`trace_id`, `span_id`, `flags`).
-    traceparent: ParsedTraceparent,
-    /// Optional parent span ID extracted from inbound `traceparent`.
-    parent_span_id: Option<u64>,
-    /// OpenTelemetry `SpanKind`.
-    span_kind: SpanKind,
-    /// `tracing::Level` for structured emission.
-    level: Level,
-    /// Monotonic start instant for exact duration recording.
-    started_at: Instant,
-    /// Attached OpenTelemetry `KeyValue` attributes.
-    attributes: Vec<KeyValue>,
-    /// Recorded span events.
-    events: Vec<SpanEventRecord>,
-    /// Underlying `tracing::Span` closed cleanly on `span_end` or `clear_all`.
-    tracing_span: tracing::Span,
-}
-
-/// Exact explicit-bucket latency histogram snapshot.
-#[derive(Clone, Debug, PartialEq)]
-pub struct LatencyHistogramSnapshot {
-    /// Total observed samples.
-    pub(crate) count: u64,
-    /// Sum of observed durations in milliseconds.
-    pub(crate) sum_ms: f64,
-    /// Minimum observed duration in milliseconds.
-    pub(crate) min_ms: f64,
-    /// Maximum observed duration in milliseconds.
-    pub(crate) max_ms: f64,
-    /// Cumulative bucket counts aligned with [`OTEL_DURATION_BUCKETS_MS`].
-    pub(crate) bucket_counts: [u64; 14],
-    /// Overflow bucket count (`> 10_000.0 ms`).
-    pub(crate) inf_count: u64,
-}
-
-impl LatencyHistogramSnapshot {
-    /// Record one finite non-negative sample in milliseconds.
-    fn observe(&mut self, duration_ms: f64) {
-        if self.count == 0 {
-            self.min_ms = duration_ms;
-            self.max_ms = duration_ms;
-        } else {
-            if duration_ms < self.min_ms {
-                self.min_ms = duration_ms;
-            }
-            if duration_ms > self.max_ms {
-                self.max_ms = duration_ms;
-            }
-        }
-        self.count = self.count.saturating_add(1);
-        self.sum_ms += duration_ms;
-
-        let mut placed = false;
-        for (bound, slot) in OTEL_DURATION_BUCKETS_MS
-            .iter()
-            .zip(self.bucket_counts.iter_mut())
-        {
-            if duration_ms <= *bound {
-                *slot = slot.saturating_add(1);
-                placed = true;
-                break;
-            }
-        }
-        if !placed {
-            self.inf_count = self.inf_count.saturating_add(1);
-        }
-    }
-}
-
-impl Default for LatencyHistogramSnapshot {
-    fn default() -> Self {
+impl FilterAndLogRing {
+    const fn new() -> Self {
         Self {
-            count: 0,
-            sum_ms: 0.0,
-            min_ms: 0.0,
-            max_ms: 0.0,
-            bucket_counts: [0_u64; 14],
-            inf_count: 0,
-        }
-    }
-}
-
-/// One structured diagnostic log record stored in the bounded log ring.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct OtelLogRecord {
-    /// Severity discriminant (`0` = Trace .. `4` = Error).
-    pub(crate) level: u32,
-    /// Diagnostic target/module label.
-    pub(crate) target: String,
-    /// Diagnostic message text.
-    pub(crate) message: String,
-    /// Correlated W3C trace ID upper 64 bits (`0` if uncorrelated).
-    pub(crate) trace_id_hi: u64,
-    /// Correlated W3C trace ID lower 64 bits (`0` if uncorrelated).
-    pub(crate) trace_id_lo: u64,
-}
-
-/// Snapshot of counters, histograms, and span/log lifecycle metrics.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct OtelMetricsSnapshot {
-    /// Total spans started.
-    pub(crate) spans_started: u64,
-    /// Total spans ended normally or with error.
-    pub(crate) spans_ended: u64,
-    /// Currently open active spans.
-    pub(crate) spans_active: u64,
-    /// Spans ended with `Status::Error`.
-    pub(crate) spans_errored: u64,
-    /// Total diagnostic logs emitted.
-    pub(crate) logs_emitted: u64,
-    /// Logs evicted from bounded ring buffer due to caller capacity limit.
-    pub(crate) logs_dropped: u64,
-    /// Named monotonic counters.
-    pub(crate) counters: BTreeMap<String, u64>,
-    /// Named latency histograms (including per-span duration histograms).
-    pub(crate) histograms: BTreeMap<String, LatencyHistogramSnapshot>,
-}
-
-/// OpenTelemetry & tracing subsystem state funded by `REGION_OTEL` / `REGION_TRACING`.
-pub struct OtelSubsystemState {
-    /// Whether telemetry was enabled by caller budget (`otel_bytes > 0 || tracing_bytes > 0`).
-    enabled: bool,
-    /// Set on `clear_all()` to prevent post-shutdown span creation.
-    closed: AtomicBool,
-    /// Explicit caller-supplied bounded log ring capacity (`0` = emit via `tracing` only, no ring).
-    log_ring_capacity: usize,
-    /// Monotonic non-zero span handle generator.
-    next_handle: AtomicU64,
-    /// Total spans started.
-    spans_started: AtomicU64,
-    /// Total spans ended.
-    spans_ended: AtomicU64,
-    /// Total spans ended with error status.
-    spans_errored: AtomicU64,
-    /// Total diagnostic logs emitted.
-    logs_emitted: AtomicU64,
-    /// Total logs dropped/evicted from bounded diagnostic ring.
-    logs_dropped: AtomicU64,
-    /// Active open spans keyed by `handle`.
-    spans: Mutex<HashMap<u64, ActiveSpan>>,
-    /// Monotonic counters keyed by metric name.
-    counters: Mutex<BTreeMap<String, u64>>,
-    /// Latency histograms keyed by metric name.
-    histograms: Mutex<BTreeMap<String, LatencyHistogramSnapshot>>,
-    /// Bounded ring buffer of recent diagnostic log records.
-    logs: Mutex<VecDeque<OtelLogRecord>>,
-}
-
-impl OtelSubsystemState {
-    /// Construct a new telemetry subsystem state with explicit caller `log_ring_capacity`.
-    #[must_use]
-    pub(crate) fn new(enabled: bool, log_ring_capacity: usize) -> Self {
-        Self {
-            enabled,
-            closed: AtomicBool::new(false),
-            log_ring_capacity,
-            next_handle: AtomicU64::new(1),
-            spans_started: AtomicU64::new(0),
-            spans_ended: AtomicU64::new(0),
-            spans_errored: AtomicU64::new(0),
-            logs_emitted: AtomicU64::new(0),
-            logs_dropped: AtomicU64::new(0),
-            spans: Mutex::new(HashMap::new()),
-            counters: Mutex::new(BTreeMap::new()),
-            histograms: Mutex::new(BTreeMap::new()),
-            logs: Mutex::new(VecDeque::with_capacity(log_ring_capacity)),
+            default_level: None,
+            rules: Vec::new(),
+            recent_logs: VecDeque::new(),
         }
     }
 
-    /// Validate enabled and open invariants.
-    fn check_active(&self) -> Result<(), MandrillStatus> {
-        if !self.enabled {
-            return Err(MandrillStatus::SubsystemDisabled);
-        }
-        if self.closed.load(Ordering::Acquire) {
-            return Err(MandrillStatus::Closed);
-        }
-        Ok(())
-    }
-
-    /// Start an active span from a C-ABI [`MandrillOtelSpanSpec`].
-    ///
-    /// # Safety
-    /// Embedded `name` and `traceparent` `BorrowedSlice<u8>` fields must remain readable during this call.
-    ///
-    /// # Errors
-    /// Returns [`MandrillStatus::InvalidArg`] on blank name, invalid UTF-8, or unknown span kind/level.
-    pub(crate) unsafe fn span_start(
-        &self,
-        spec: &MandrillOtelSpanSpec,
-    ) -> Result<StartedSpanInfo, MandrillStatus> {
-        // SAFETY: caller guarantees embedded slices remain readable for this call.
-        let name_bytes = unsafe { spec.name.as_slice() }.map_err(|_| MandrillStatus::InvalidArg)?;
-        // SAFETY: caller guarantees embedded slices remain readable for this call.
-        let tp_bytes =
-            unsafe { spec.traceparent.as_slice() }.map_err(|_| MandrillStatus::InvalidArg)?;
-
-        let name = core::str::from_utf8(name_bytes).map_err(|_| MandrillStatus::InvalidArg)?;
-        let traceparent = if tp_bytes.is_empty() {
-            None
-        } else {
-            Some(core::str::from_utf8(tp_bytes).map_err(|_| MandrillStatus::InvalidArg)?)
-        };
-        self.span_start_owned(name, traceparent, spec.span_kind, spec.log_level)
-    }
-
-    /// Start an active span from validated owned/borrowed inputs, emitting a structured `tracing`
-    /// span and returning its [`StartedSpanInfo`].
-    ///
-    /// # Errors
-    /// Returns [`MandrillStatus::InvalidArg`] on blank name or unknown `span_kind`/`log_level`.
-    pub(crate) fn span_start_owned(
-        &self,
-        name: &str,
-        parent_traceparent: Option<&str>,
-        span_kind_raw: u32,
-        log_level_raw: u32,
-    ) -> Result<StartedSpanInfo, MandrillStatus> {
-        self.check_active()?;
-        let trimmed_name = name.trim();
-        if trimmed_name.is_empty() {
-            return Err(MandrillStatus::InvalidArg);
-        }
-        let span_kind = decode_span_kind(span_kind_raw)?;
-        let level = decode_tracing_level(log_level_raw)?;
-
-        let (trace_id_hi, trace_id_lo, parent_span_id, trace_flags) = match parent_traceparent {
-            Some(raw) if !raw.trim().is_empty() => {
-                if let Ok(parent) = parse_traceparent(raw) {
-                    (
-                        parent.trace_id_hi,
-                        parent.trace_id_lo,
-                        Some(parent.span_id),
-                        parent.trace_flags,
-                    )
-                } else {
-                    let fresh = parse_or_new_traceparent(None)?;
-                    (fresh.trace_id_hi, fresh.trace_id_lo, None, fresh.trace_flags)
+    fn allows(&self, target: &str, level: Level) -> bool {
+        let mut matched: Option<(usize, Option<Level>)> = None;
+        for (prefix, max_lvl) in &self.rules {
+            if target == prefix
+                || (target.starts_with(prefix.as_str())
+                    && target.as_bytes().get(prefix.len()) == Some(&b':'))
+            {
+                let len = prefix.len();
+                if matched.is_none_or(|(best, _)| len > best) {
+                    matched = Some((len, *max_lvl));
                 }
             }
-            Some(_) | None => {
-                let fresh = parse_or_new_traceparent(None)?;
-                (fresh.trace_id_hi, fresh.trace_id_lo, None, fresh.trace_flags)
-            }
-        };
-
-        let span_id = generate_nonzero_span_id()?;
-        let traceparent = ParsedTraceparent {
-            trace_id_hi,
-            trace_id_lo,
-            span_id,
-            trace_flags,
-        };
-        let trace_id_hex = format!("{trace_id_hi:016x}{trace_id_lo:016x}");
-        let span_id_hex = format!("{span_id:016x}");
-
-        let tracing_span = create_tracing_span(
-            level,
-            trimmed_name,
-            &trace_id_hex,
-            &span_id_hex,
-            span_kind_label(&span_kind),
-        );
-        emit_tracing_event(
-            level,
-            "mandrill.otel.span",
-            &format!("span.start name={trimmed_name} kind={}", span_kind_label(&span_kind)),
-            trace_id_hi,
-            trace_id_lo,
-        );
-
-        let handle = self.next_handle.fetch_add(1, Ordering::Relaxed);
-        let active = ActiveSpan {
-            name: trimmed_name.to_owned(),
-            traceparent,
-            parent_span_id,
-            span_kind,
-            level,
-            started_at: Instant::now(),
-            attributes: Vec::new(),
-            events: Vec::new(),
-            tracing_span,
-        };
-
-        {
-            let mut guard = self.spans.lock().unwrap_or_else(PoisonError::into_inner);
-            if self.closed.load(Ordering::Acquire) {
-                return Err(MandrillStatus::Closed);
-            }
-            guard.insert(handle, active);
         }
-        self.spans_started.fetch_add(1, Ordering::Relaxed);
+        let limit = matched.map_or(self.default_level, |(_, lvl)| lvl);
+        limit.is_some_and(|max_lvl| level <= max_lvl)
+    }
 
-        Ok(StartedSpanInfo {
-            handle,
-            trace_id_hi,
-            trace_id_lo,
-            span_id,
+    fn push_log(&mut self, line: String) {
+        if self.recent_logs.len() >= MAX_RECENT_LOGS {
+            let _ = self.recent_logs.pop_front();
+        }
+        self.recent_logs.push_back(line);
+    }
+
+    fn set_directives(&mut self, raw: &str) -> Result<(), MandrillStatus> {
+        let trimmed = raw.trim();
+        let mut default_level = None;
+        let mut rules: Vec<(String, Option<Level>)> = Vec::new();
+        if !trimmed.is_empty() {
+            for part in trimmed.split(',') {
+                let item = part.trim();
+                if item.is_empty() {
+                    continue;
+                }
+                if let Some((target, lvl_str)) = item.split_once('=') {
+                    let t = target.trim();
+                    if t.is_empty() {
+                        return Err(MandrillStatus::InvalidArg);
+                    }
+                    let parsed = parse_level_opt(lvl_str.trim())?;
+                    rules.push((t.to_owned(), parsed));
+                } else {
+                    default_level = parse_level_opt(item)?;
+                }
+            }
+        }
+        self.default_level = default_level;
+        self.rules = rules;
+        Ok(())
+    }
+}
+
+const fn parse_level_opt(raw: &str) -> Result<Option<Level>, MandrillStatus> {
+    if raw.eq_ignore_ascii_case("off") || raw.eq_ignore_ascii_case("none") {
+        Ok(None)
+    } else if raw.eq_ignore_ascii_case("error") {
+        Ok(Some(Level::ERROR))
+    } else if raw.eq_ignore_ascii_case("warn") || raw.eq_ignore_ascii_case("warning") {
+        Ok(Some(Level::WARN))
+    } else if raw.eq_ignore_ascii_case("info") {
+        Ok(Some(Level::INFO))
+    } else if raw.eq_ignore_ascii_case("debug") {
+        Ok(Some(Level::DEBUG))
+    } else if raw.eq_ignore_ascii_case("trace") {
+        Ok(Some(Level::TRACE))
+    } else {
+        Err(MandrillStatus::InvalidArg)
+    }
+}
+
+/// Minimal zero-dep `tracing::Subscriber` powering `effect_tracing::TracingBackend` without `tracing-subscriber`.
+struct MandrillSubscriber {
+    shared: Arc<MetadataLock<FilterAndLogRing>>,
+    next_span_id: AtomicU64,
+}
+
+struct MessageVisitor {
+    out: String,
+}
+
+impl Visit for MessageVisitor {
+    fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+        if !self.out.is_empty() {
+            self.out.push(' ');
+        }
+        if field.name() == "message" {
+            let _ = write!(self.out, "{value:?}");
+        } else {
+            let _ = write!(self.out, "{}={value:?}", field.name());
+        }
+    }
+
+    fn record_str(&mut self, field: &Field, value: &str) {
+        if !self.out.is_empty() {
+            self.out.push(' ');
+        }
+        if field.name() == "message" {
+            self.out.push_str(value);
+        } else {
+            let _ = write!(self.out, "{}={value}", field.name());
+        }
+    }
+}
+
+impl Subscriber for MandrillSubscriber {
+    fn enabled(&self, metadata: &Metadata<'_>) -> bool {
+        self.shared
+            .with(|s| s.allows(metadata.target(), *metadata.level()))
+    }
+
+    fn new_span(&self, _span: &Attributes<'_>) -> Id {
+        let raw = self.next_span_id.fetch_add(1, Ordering::Relaxed);
+        Id::from_u64(if raw == 0 { 1 } else { raw })
+    }
+
+    fn record(&self, _span: &Id, _values: &Record<'_>) {}
+
+    fn record_follows_from(&self, _span: &Id, _follows: &Id) {}
+
+    fn event(&self, event: &Event<'_>) {
+        let meta = event.metadata();
+        if !self.enabled(meta) {
+            return;
+        }
+        let mut visitor = MessageVisitor { out: String::new() };
+        event.record(&mut visitor);
+        let line = format!("{}\t{}\t{}", meta.level(), meta.target(), visitor.out);
+        self.shared.with(|s| s.push_log(line));
+    }
+
+    fn enter(&self, _span: &Id) {}
+
+    fn exit(&self, _span: &Id) {}
+}
+
+struct TracingRuntime {
+    dispatch: Dispatch,
+    _backend: TracingBackend,
+    logger: Logger,
+}
+
+struct LiveOtelSpan {
+    trace_id_hi: u64,
+    trace_id_lo: u64,
+    span_id: u64,
+    trace_flags: u8,
+    _kind: SpanKind,
+    _level: Level,
+    attrs: Vec<KeyValue>,
+    events: Vec<String>,
+    _native_span: Option<tracing::Span>,
+}
+
+/// Complete `effect_otel` + `effect_tracing` state owned by `MandrillRuntimeInner`.
+pub struct OtelState {
+    env: Arc<MandrillRuntimeEnv>,
+    enabled: bool,
+    filter_and_logs: Arc<MetadataLock<FilterAndLogRing>>,
+    tracing_rt: MetadataLock<Option<TracingRuntime>>,
+    spans: MetadataLock<BTreeMap<u64, LiveOtelSpan>>,
+    next_handle: AtomicU64,
+    spans_ended: AtomicU64,
+    logs_emitted: AtomicU64,
+}
+
+impl OtelState {
+    /// Provision `effect_tracing::TracingStorage` + `TracingBackend` + `effect::Logger` in
+    /// `REGION_TRACING` / `REGION_OTEL` when either budget is enabled.
+    pub fn prepare(
+        env: Arc<MandrillRuntimeEnv>,
+        memory: &PreparedMemory<'static>,
+        otel_bytes: u64,
+        tracing_bytes: u64,
+        diagnostics: &Diagnostics,
+    ) -> BridgeResult<Self> {
+        let enabled = otel_bytes > 0 || tracing_bytes > 0;
+        let filter_and_logs = Arc::new(MetadataLock::new(FilterAndLogRing::new()));
+        let tracing_rt = if enabled {
+            let region = if tracing_bytes > 0 {
+                REGION_TRACING
+            } else {
+                REGION_OTEL
+            };
+            prepare_tracing_runtime(memory, region, Arc::clone(&filter_and_logs), diagnostics)?
+        } else {
+            None
+        };
+        Ok(Self {
+            env,
+            enabled,
+            filter_and_logs,
+            tracing_rt: MetadataLock::new(tracing_rt),
+            spans: MetadataLock::new(BTreeMap::new()),
+            next_handle: AtomicU64::new(1),
+            spans_ended: AtomicU64::new(0),
+            logs_emitted: AtomicU64::new(0),
         })
     }
 
-    /// Attach a string key/value attribute (`opentelemetry::KeyValue`) to an active span.
-    pub(crate) fn span_set_attr(&self, handle: u64, key: &str, value: &str) -> MandrillStatus {
-        if let Err(status) = self.check_active() {
-            return status;
-        }
-        let clean_key = key.trim();
-        if clean_key.is_empty() {
-            return MandrillStatus::InvalidArg;
-        }
-        self.span_set_attr_kv(handle, KeyValue::new(clean_key.to_owned(), value.to_owned()))
+    /// Release all live spans, log ring entries, and regional `TracingStorage`/`FramePool` handles.
+    pub fn shutdown(&self) {
+        self.spans.with(BTreeMap::clear);
+        self.tracing_rt.with(|slot| *slot = None);
+        self.filter_and_logs.with(|s| s.recent_logs.clear());
     }
 
-    /// Attach a typed `opentelemetry::KeyValue` attribute to an active span.
-    pub(crate) fn span_set_attr_kv(&self, handle: u64, kv: KeyValue) -> MandrillStatus {
-        if let Err(status) = self.check_active() {
-            return status;
-        }
-        if kv.key.as_str().trim().is_empty() {
-            return MandrillStatus::InvalidArg;
-        }
-        let updated = self
-            .spans
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get_mut(&handle)
-            .is_some_and(|span| {
-                span.attributes.push(kv);
-                true
-            });
-        if updated {
-            MandrillStatus::Ok
+    const fn require_enabled(&self) -> BridgeResult<()> {
+        if self.enabled {
+            Ok(())
         } else {
-            MandrillStatus::NotFound
+            Err((MandrillStatus::SubsystemDisabled, "otel/tracing subsystem disabled"))
         }
     }
 
-    /// Record a named timestamped event on an active span and emit via `tracing`.
-    pub(crate) fn span_add_event(&self, handle: u64, event_name: &str) -> MandrillStatus {
-        if let Err(status) = self.check_active() {
-            return status;
-        }
-        let clean_name = event_name.trim();
-        if clean_name.is_empty() {
-            return MandrillStatus::InvalidArg;
-        }
-        let Some((level, trace_hi, trace_lo, span_name)) = ({
-            let mut guard = self.spans.lock().unwrap_or_else(PoisonError::into_inner);
-            let out = guard.get_mut(&handle).map(|span| {
-                let offset_ms = span.started_at.elapsed().as_secs_f64() * 1_000.0;
-                span.events.push(SpanEventRecord {
-                    name: clean_name.to_owned(),
-                    offset_ms,
-                });
-                (
-                    span.level,
-                    span.traceparent.trace_id_hi,
-                    span.traceparent.trace_id_lo,
-                    span.name.clone(),
-                )
-            });
-            drop(guard);
-            out
-        }) else {
-            return MandrillStatus::NotFound;
-        };
-        emit_tracing_event(
-            level,
-            "mandrill.otel.event",
-            &format!("span.event span={span_name} event={clean_name}"),
-            trace_hi,
-            trace_lo,
-        );
-        MandrillStatus::Ok
-    }
-
-    /// End an active span (`status_code`: `0` = Unset, `1` = Ok, `2` = Error), recording its
-    /// latency histogram, status counters, and structured `tracing` completion event.
-    pub(crate) fn span_end(&self, handle: u64, status_code: u32) -> MandrillStatus {
-        if let Err(status) = self.check_active() {
-            return status;
-        }
-        let otel_status = match status_code {
-            0 => Status::Unset,
-            1 => Status::Ok,
-            2 => Status::error("span error"),
-            _ => return MandrillStatus::InvalidArg,
-        };
-
-        let span = self
-            .spans
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(&handle);
-        let Some(span) = span else {
-            return MandrillStatus::NotFound;
-        };
-
-        self.finalize_span(span, &otel_status);
-        MandrillStatus::Ok
-    }
-
-    /// Format the W3C `traceparent` header (`00-<trace>-<span>-<flags>`) of an active span.
-    ///
-    /// # Errors
-    /// Returns [`MandrillStatus::NotFound`] if `handle` is not active.
-    pub(crate) fn span_traceparent(&self, handle: u64) -> Result<String, MandrillStatus> {
-        self.check_active()?;
-        self.spans
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(&handle)
-            .map(|span| span.traceparent.format())
-            .ok_or(MandrillStatus::NotFound)
-    }
-
-    /// Increment a named monotonic counter by `delta`.
-    pub(crate) fn record_counter(&self, name: &str, delta: u64) -> MandrillStatus {
-        if let Err(status) = self.check_active() {
-            return status;
-        }
-        let clean = name.trim();
-        if clean.is_empty() {
-            return MandrillStatus::InvalidArg;
-        }
-        {
-            let mut guard = self.counters.lock().unwrap_or_else(PoisonError::into_inner);
-            let entry = guard.entry(clean.to_owned()).or_insert(0);
-            *entry = entry.saturating_add(delta);
-            drop(guard);
-        }
-        MandrillStatus::Ok
-    }
-
-    /// Observe a latency sample in milliseconds on a named explicit-bucket histogram.
-    pub(crate) fn record_latency_ms(&self, name: &str, duration_ms: f64) -> MandrillStatus {
-        if let Err(status) = self.check_active() {
-            return status;
-        }
-        let clean = name.trim();
-        if clean.is_empty() || !duration_ms.is_finite() || duration_ms < 0.0 {
-            return MandrillStatus::InvalidArg;
-        }
-        self.histograms
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .entry(clean.to_owned())
-            .or_default()
-            .observe(duration_ms);
-        MandrillStatus::Ok
-    }
-
-    /// Emit a bounded correlated diagnostic log record via `tracing` and the bounded log ring.
-    pub(crate) fn log_emit(
+    /// Start a correlated W3C `TraceContext` span backed by `effect_tracing` + `effect_otel`.
+    pub fn span_start(
         &self,
-        level_raw: u32,
+        name: &str,
+        parent_traceparent: &str,
+        span_kind: u32,
+        log_level: u32,
+    ) -> BridgeResult<(u64, u64, u64, u64)> {
+        self.require_enabled()?;
+        if name.trim().is_empty() {
+            return Err((MandrillStatus::InvalidArg, "span name must not be empty"));
+        }
+        let (trace_id_hi, trace_id_lo, parent_span_id, trace_flags) =
+            if parent_traceparent.trim().is_empty() {
+                let (hi, lo) = random_nonzero_trace_id()?;
+                (hi, lo, 0_u64, 0x01_u8)
+            } else {
+                parse_traceparent(parent_traceparent)
+                    .map_err(|st| (st, "invalid W3C traceparent header"))?
+            };
+        let mut span_id = random_nonzero_u64()?;
+        if span_id == parent_span_id {
+            span_id = random_nonzero_u64()?;
+        }
+        let kind = map_span_kind(span_kind);
+        let level = map_otel_level(log_level);
+
+        let native_span = self.tracing_rt.with(|slot| {
+            slot.as_ref().map(|rt| {
+                tracing::dispatcher::with_default(&rt.dispatch, || {
+                    tracing::info_span!(
+                        "mandrill.otel.span",
+                        otel.name = name,
+                        trace_id_hi = trace_id_hi,
+                        trace_id_lo = trace_id_lo,
+                        span_id = span_id
+                    )
+                })
+            })
+        });
+
+        let handle = self.next_handle.fetch_add(1, Ordering::Relaxed);
+        self.spans.with(|m| {
+            let _ = m.insert(
+                handle,
+                LiveOtelSpan {
+                    trace_id_hi,
+                    trace_id_lo,
+                    span_id,
+                    trace_flags,
+                    _kind: kind,
+                    _level: level,
+                    attrs: Vec::new(),
+                    events: Vec::new(),
+                    _native_span: native_span,
+                },
+            );
+        });
+        Ok((handle, trace_id_hi, trace_id_lo, span_id))
+    }
+
+    /// Attach a typed `effect_otel::KeyValue` attribute to a live span.
+    pub fn span_set_attr(&self, handle: u64, key: &str, value: &str) -> BridgeResult<()> {
+        self.require_enabled()?;
+        if key.trim().is_empty() {
+            return Err((MandrillStatus::InvalidArg, "span attribute key must not be empty"));
+        }
+        self.spans.with(|m| {
+            let span = m
+                .get_mut(&handle)
+                .ok_or((MandrillStatus::NotFound, "unknown otel span handle"))?;
+            span.attrs
+                .push(KeyValue::new(key.to_owned(), value.to_owned()));
+            Ok(())
+        })
+    }
+
+    /// Record a span event on a live span.
+    pub fn span_add_event(&self, handle: u64, name: &str) -> BridgeResult<()> {
+        self.require_enabled()?;
+        if name.trim().is_empty() {
+            return Err((MandrillStatus::InvalidArg, "span event name must not be empty"));
+        }
+        self.spans.with(|m| {
+            let span = m
+                .get_mut(&handle)
+                .ok_or((MandrillStatus::NotFound, "unknown otel span handle"))?;
+            span.events.push(name.to_owned());
+            Ok(())
+        })
+    }
+
+    /// Format the canonical 55-byte W3C `traceparent` for a live span.
+    pub fn span_traceparent(&self, handle: u64) -> BridgeResult<String> {
+        self.require_enabled()?;
+        self.spans.with(|m| {
+            let span = m
+                .get(&handle)
+                .ok_or((MandrillStatus::NotFound, "unknown otel span handle"))?;
+            Ok(format_traceparent(
+                span.trace_id_hi,
+                span.trace_id_lo,
+                span.span_id,
+                span.trace_flags,
+            ))
+        })
+    }
+
+    /// Close a live span with status code (`Status::Ok` / `Status::error`).
+    pub fn span_end(&self, handle: u64, status_code: i32) -> BridgeResult<()> {
+        self.require_enabled()?;
+        let removed = self.spans.with(|m| m.remove(&handle));
+        let Some(span) = removed else {
+            return Err((MandrillStatus::NotFound, "unknown otel span handle"));
+        };
+        let _status = if status_code == MandrillStatus::Ok.as_i32() {
+            Status::Ok
+        } else {
+            Status::error("mandrill span error")
+        };
+        drop(span);
+        self.spans_ended.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// Emit a trace-correlated structured log through `effect_tracing::TracingBackend::logger`
+    /// and retain it in the bounded recent-log ring.
+    pub fn log_emit(
+        &self,
+        level_code: u32,
         target: &str,
         message: &str,
         trace_id_hi: u64,
         trace_id_lo: u64,
-    ) -> MandrillStatus {
-        if let Err(status) = self.check_active() {
-            return status;
-        }
-        let Ok(level) = decode_tracing_level(level_raw) else {
-            return MandrillStatus::InvalidArg;
+    ) -> BridgeResult<()> {
+        self.require_enabled()?;
+        let log_level = map_log_level(level_code);
+        let level_label = match level_code {
+            0 => "TRACE",
+            1 => "DEBUG",
+            3 => "WARN",
+            4 => "ERROR",
+            _ => "INFO",
         };
-        let clean_target = target.trim();
-        if clean_target.is_empty() {
-            return MandrillStatus::InvalidArg;
-        }
-
-        emit_tracing_event(level, clean_target, message, trace_id_hi, trace_id_lo);
-        self.logs_emitted.fetch_add(1, Ordering::Relaxed);
-
-        if self.log_ring_capacity > 0 {
-            let mut guard = self.logs.lock().unwrap_or_else(PoisonError::into_inner);
-            if guard.len() >= self.log_ring_capacity {
-                let _ = guard.pop_front();
-                self.logs_dropped.fetch_add(1, Ordering::Relaxed);
+        let formatted = if trace_id_hi == 0 && trace_id_lo == 0 {
+            format!("{level_label}\t{target}\t{message}")
+        } else {
+            format!("{level_label}\t{target}\t{trace_id_hi:016x}{trace_id_lo:016x}\t{message}")
+        };
+        self.tracing_rt.with(|slot| {
+            if let Some(rt) = slot.as_ref() {
+                rt.logger.emit(LogEvent {
+                    level: log_level,
+                    message: Arc::from(formatted.as_str()),
+                    context: TraceContext::default(),
+                });
             }
-            guard.push_back(OtelLogRecord {
-                level: level_raw,
-                target: clean_target.to_owned(),
-                message: message.to_owned(),
-                trace_id_hi,
-                trace_id_lo,
-            });
-        }
-        MandrillStatus::Ok
+        });
+        self.filter_and_logs.with(|s| s.push_log(formatted));
+        self.logs_emitted.fetch_add(1, Ordering::Relaxed);
+        Ok(())
     }
 
-    /// Snapshot recent bounded diagnostic logs retained in the ring buffer.
+    /// Record a monotonic counter increment into `MandrillRuntimeEnv.metrics` (`effect::MetricRecorder`).
+    pub fn record_counter(&self, name: &str, delta: u64) -> BridgeResult<()> {
+        self.require_enabled()?;
+        let metric_name = MetricName::new(name)
+            .map_err(|_| (MandrillStatus::InvalidArg, "metric name must not be empty"))?;
+        let desc = MetricDescriptor::new(metric_name, MetricKind::Counter, MetricDomain::General);
+        let sample = MetricSample::new(desc, MetricLabels::default(), MetricValue::Counter(delta))
+            .map_err(|_| (MandrillStatus::InvalidArg, "invalid counter sample"))?;
+        self.env
+            .metrics
+            .record(&sample)
+            .map_err(|_| (MandrillStatus::NoSlot, "metric recorder capacity reached"))
+    }
+
+    /// Record a latency histogram sample (ms) into `MandrillRuntimeEnv.metrics` (`effect::MetricRecorder`).
+    pub fn record_latency_ms(&self, name: &str, duration_ms: f64) -> BridgeResult<()> {
+        self.require_enabled()?;
+        if !duration_ms.is_finite() || duration_ms < 0.0 {
+            return Err((
+                MandrillStatus::InvalidArg,
+                "latency duration_ms must be finite and non-negative",
+            ));
+        }
+        let metric_name = MetricName::new(name)
+            .map_err(|_| (MandrillStatus::InvalidArg, "metric name must not be empty"))?;
+        let desc = MetricDescriptor::new(metric_name, MetricKind::Latency, MetricDomain::General);
+        let dur = Duration::from_secs_f64(duration_ms / 1000.0);
+        let sample = MetricSample::new(desc, MetricLabels::default(), MetricValue::Latency(dur))
+            .map_err(|_| (MandrillStatus::InvalidArg, "invalid latency sample"))?;
+        self.env
+            .metrics
+            .record(&sample)
+            .map_err(|_| (MandrillStatus::NoSlot, "metric recorder capacity reached"))
+    }
+
+    /// Read all recent correlated logs retained in the bounded ring, joined by `\n`.
     #[must_use]
-    pub(crate) fn recent_logs(&self) -> Vec<OtelLogRecord> {
-        self.logs
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .iter()
-            .cloned()
-            .collect()
-    }
-
-    /// Capture a live metrics snapshot across span lifecycle counters, named counters, and histograms.
-    #[must_use]
-    pub(crate) fn metrics_snapshot(&self) -> OtelMetricsSnapshot {
-        let spans_active = {
-            let guard = self.spans.lock().unwrap_or_else(PoisonError::into_inner);
-            u64::try_from(guard.len()).unwrap_or(u64::MAX)
-        };
-        let counters = {
-            let guard = self.counters.lock().unwrap_or_else(PoisonError::into_inner);
-            guard.clone()
-        };
-        let histograms = {
-            let guard = self
-                .histograms
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            guard.clone()
-        };
-        OtelMetricsSnapshot {
-            spans_started: self.spans_started.load(Ordering::Relaxed),
-            spans_ended: self.spans_ended.load(Ordering::Relaxed),
-            spans_active,
-            spans_errored: self.spans_errored.load(Ordering::Relaxed),
-            logs_emitted: self.logs_emitted.load(Ordering::Relaxed),
-            logs_dropped: self.logs_dropped.load(Ordering::Relaxed),
-            counters,
-            histograms,
-        }
-    }
-
-    /// Execute an async telemetry flush as an `Effect` on `rt_owner`, pushing
-    /// `MandrillEventKind::OtelFlushComplete` (`resource_id = spans_ended`, `aux_id = logs_emitted`)
-    /// onto `EventRing`.
-    pub(crate) fn flush_async(
-        self: &Arc<Self>,
-        env: &Arc<MandrillRuntimeEnv>,
-        rt_owner: &RuntimeOwner,
-        op_id: u64,
-    ) -> MandrillStatus {
-        if let Err(status) = self.check_active() {
-            return status;
-        }
-        let queue = match env.event_ring.try_clone_queue() {
-            Ok(q) => q,
-            Err(err) => return map_ring_clone_error(err),
-        };
-        let state = Arc::clone(self);
-        let program: Effect<(), core::convert::Infallible, MandrillRuntimeEnv> = effect_future! {
-            once;
-            body: move |_cancel| {
-                async move {
-                    let snap = state.metrics_snapshot();
-                    tracing::info!(
-                        target: "mandrill.otel.flush",
-                        spans_started = snap.spans_started,
-                        spans_ended = snap.spans_ended,
-                        spans_active = snap.spans_active,
-                        spans_errored = snap.spans_errored,
-                        logs_emitted = snap.logs_emitted,
-                        "otel telemetry flush completed"
-                    );
-                    let event = MandrillEvent {
-                        kind: MandrillEventKind::OtelFlushComplete as u32,
-                        status: MandrillStatus::Ok.as_i32(),
-                        op_id,
-                        resource_id: snap.spans_ended,
-                        aux_id: snap.logs_emitted,
-                        flags: 0,
-                        payload_len: 0,
-                        payload_ptr: core::ptr::null(),
-                        trace_id_hi: 0,
-                        trace_id_lo: 0,
-                    };
-                    let _ = EventRing::push_async(queue, event).await;
+    pub fn read_recent_logs(&self) -> String {
+        self.filter_and_logs.with(|s| {
+            let mut out = String::new();
+            for (idx, line) in s.recent_logs.iter().enumerate() {
+                if idx > 0 {
+                    out.push('\n');
                 }
-            },
-        };
-        let env_clone = Arc::clone(env);
-        env.spawn_tracked(rt_owner, async move {
-            let outcome = effect! { run; program: program, environment: env_clone, }.await;
-            let _ = matches!(outcome, Exit::Success(()));
+                out.push_str(line);
+            }
+            out
         })
     }
 
-    /// Deterministically close every remaining active span and clear all telemetry buffers on shutdown.
-    pub(crate) fn clear_all(&self) {
-        self.closed.store(true, Ordering::Release);
-        let lingering: Vec<ActiveSpan> = self
-            .spans
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .drain()
-            .map(|(_, span)| span)
-            .collect();
-        let shutdown_status = Status::error("closed during runtime shutdown");
-        for span in lingering {
-            self.finalize_span(span, &shutdown_status);
-        }
-        self.logs
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clear();
-        self.counters
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clear();
-        self.histograms
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clear();
+    /// Dynamically reload target=level tracing directives and `EventRing` trace flag (`flags & 1`).
+    pub fn configure_tracing(&self, directives: &str, flags: u32) -> BridgeResult<()> {
+        self.filter_and_logs
+            .with(|s| s.set_directives(directives))
+            .map_err(|st| (st, "invalid tracing filter directives"))?;
+        self.env.event_ring.set_trace_enabled((flags & 1) != 0);
+        Ok(())
     }
 
-    /// Emit end event, record duration histogram + counters, and drop `tracing::Span`.
-    fn finalize_span(&self, span: ActiveSpan, otel_status: &Status) {
-        let duration_ms = span.started_at.elapsed().as_secs_f64() * 1_000.0;
-        let is_error = matches!(otel_status, Status::Error { .. });
-        let status_label = match otel_status {
-            Status::Unset => "unset",
-            Status::Ok => "ok",
-            Status::Error { .. } => "error",
-        };
-        let attr_count = span.attributes.len();
-        let event_count = span.events.len();
-        let parent_id = span.parent_span_id.unwrap_or(0);
-        let (last_event_name, last_event_offset_ms) = span
-            .events
-            .last()
-            .map_or(("", 0.0), |ev| (ev.name.as_str(), ev.offset_ms));
-        let hist_key = format!("span.duration_ms.{}", span.name);
-
-        self.histograms
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .entry(hist_key)
-            .or_default()
-            .observe(duration_ms);
-        self.spans_ended.fetch_add(1, Ordering::Relaxed);
-        if is_error {
-            self.spans_errored.fetch_add(1, Ordering::Relaxed);
-        }
-
-        emit_tracing_event(
-            span.level,
-            "mandrill.otel.span",
-            &format!(
-                "span.end name={} kind={} status={status_label} duration_ms={duration_ms:.3} \
-                 parent_span_id={parent_id:016x} attrs={attr_count} events={event_count} \
-                 last_event={last_event_name} last_event_ms={last_event_offset_ms:.3}",
-                span.name,
-                span_kind_label(&span.span_kind),
-            ),
-            span.traceparent.trace_id_hi,
-            span.traceparent.trace_id_lo,
-        );
-        drop(span.tracing_span);
+    /// Submit a framed `Effect` flush onto `EventRing` delivering `(spans_ended, logs_emitted)`.
+    pub fn submit_flush(self: &Arc<Self>, op_id: u64) -> BridgeResult<()> {
+        self.require_enabled()?;
+        let env = Arc::clone(&self.env);
+        let state = Arc::clone(self);
+        let frames = self
+            .env
+            .run_frames
+            .try_clone()
+            .map_err(|e| (map_memory_status(e), "RunFrames clone refused"))?;
+        self.env.spawn_tracked_task(async move {
+            let st_for_eff = Arc::clone(&state);
+            let prog: effect::Effect<(u64, u64), MandrillStatus, MandrillRuntimeEnv> =
+                effect_sync! {
+                    body: move || {
+                        (
+                            st_for_eff.spans_ended.load(Ordering::Acquire),
+                            st_for_eff.logs_emitted.load(Ordering::Acquire),
+                        )
+                    },
+                };
+            let exit = effect! {
+                run_with_frames;
+                program: prog,
+                environment: Arc::clone(&env),
+                frames: frames,
+            }
+            .await;
+            let (status, spans_ended, logs_emitted) = match exit {
+                Exit::Success((s, l)) => (MandrillStatus::Ok, s, l),
+                Exit::Fail(st) => (st, 0, 0),
+                Exit::Interrupted => (MandrillStatus::Cancelled, 0, 0),
+                Exit::Die(_) | Exit::FinalizationFailed(_) => (MandrillStatus::InternalDefect, 0, 0),
+            };
+            let _ = env
+                .event_ring
+                .push_async(MandrillEvent {
+                    kind: MandrillEventKind::OtelFlushComplete as u32,
+                    status: status.as_i32(),
+                    op_id,
+                    resource_id: spans_ended,
+                    aux_id: logs_emitted,
+                    ..MandrillEvent::empty()
+                })
+                .await;
+        });
+        Ok(())
     }
 }
 
-/// Exhaustively map a `MemoryError` from `EventRing::try_clone_queue` into [`MandrillStatus`].
-#[must_use]
-const fn map_ring_clone_error(err: MemoryError) -> MandrillStatus {
-    match err {
-        MemoryError::Closed => MandrillStatus::Closed,
-        MemoryError::NoSlot
-        | MemoryError::OwnerLimit
-        | MemoryError::BudgetExceeded { .. }
-        | MemoryError::Exhausted { .. } => MandrillStatus::NoSlot,
-        MemoryError::ArithmeticOverflow
-        | MemoryError::CollectionReservationFailed
-        | MemoryError::Busy
-        | MemoryError::InvalidUtf8Boundary
-        | MemoryError::InvalidRange
-        | MemoryError::MissingRuntimeStorage
-        | MemoryError::UnsupportedRunContract
-        | MemoryError::ConstructionAlreadyBound
-        | MemoryError::ConstructionUnbound
-        | MemoryError::ConstructionDuplicateKey(_)
-        | MemoryError::ConstructionMissingKey(_)
-        | MemoryError::ConstructionTypeMismatch(_)
-        | MemoryError::ConstructionAlreadyClaimed(_)
-        | MemoryError::ControlPoolAlias
-        | MemoryError::ValueTooLarge { .. }
-        | MemoryError::CapacityExceeded { .. }
-        | MemoryError::InvalidLayout
-        | MemoryError::DuplicateRegion(_)
-        | MemoryError::UnknownRegion(_)
-        | MemoryError::BackingAllocationFailed
-        | MemoryError::BackingExceedsBudget { .. }
-        | MemoryError::UnsupportedAlignment { .. }
-        | MemoryError::Sealed
-        | MemoryError::NotSealed
-        | MemoryError::PreparedOnly => MandrillStatus::InternalDefect,
-    }
+/// Validate a W3C Trace Context Level 1 §3.2 `traceparent` header and return canonical 55-byte form.
+pub fn validate_traceparent(raw: &str) -> Result<String, MandrillStatus> {
+    let (hi, lo, parent_id, flags) = parse_traceparent(raw)?;
+    Ok(format_traceparent(hi, lo, parent_id, flags))
 }
 
-/// Decode C-ABI `span_kind` (`0..=4`) into `opentelemetry::trace::SpanKind`.
-const fn decode_span_kind(raw: u32) -> Result<SpanKind, MandrillStatus> {
-    match raw {
-        0 => Ok(SpanKind::Internal),
-        1 => Ok(SpanKind::Server),
-        2 => Ok(SpanKind::Client),
-        3 => Ok(SpanKind::Producer),
-        4 => Ok(SpanKind::Consumer),
-        _ => Err(MandrillStatus::InvalidArg),
+fn parse_traceparent(raw: &str) -> Result<(u64, u64, u64, u8), MandrillStatus> {
+    let s = raw.trim_matches(|c| c == ' ' || c == '\t');
+    let bytes = s.as_bytes();
+    if bytes.len() != 55
+        || bytes.get(2) != Some(&b'-')
+        || bytes.get(35) != Some(&b'-')
+        || bytes.get(52) != Some(&b'-')
+    {
+        return Err(MandrillStatus::InvalidArg);
     }
+    let version = parse_lower_hex_u8(s.get(0..2).ok_or(MandrillStatus::InvalidArg)?)?;
+    if version != 0x00 {
+        return Err(MandrillStatus::InvalidArg);
+    }
+    let trace_hi = parse_lower_hex_u64(s.get(3..19).ok_or(MandrillStatus::InvalidArg)?)?;
+    let trace_lo = parse_lower_hex_u64(s.get(19..35).ok_or(MandrillStatus::InvalidArg)?)?;
+    if trace_hi == 0 && trace_lo == 0 {
+        return Err(MandrillStatus::InvalidArg);
+    }
+    let parent_id = parse_lower_hex_u64(s.get(36..52).ok_or(MandrillStatus::InvalidArg)?)?;
+    if parent_id == 0 {
+        return Err(MandrillStatus::InvalidArg);
+    }
+    let flags = parse_lower_hex_u8(s.get(53..55).ok_or(MandrillStatus::InvalidArg)?)?;
+    Ok((trace_hi, trace_lo, parent_id, flags))
 }
 
-/// Stable static label for `SpanKind`.
-const fn span_kind_label(kind: &SpanKind) -> &'static str {
-    match kind {
-        SpanKind::Internal => "internal",
-        SpanKind::Server => "server",
-        SpanKind::Client => "client",
-        SpanKind::Producer => "producer",
-        SpanKind::Consumer => "consumer",
-    }
+fn format_traceparent(trace_hi: u64, trace_lo: u64, span_id: u64, flags: u8) -> String {
+    format!("00-{trace_hi:016x}{trace_lo:016x}-{span_id:016x}-{flags:02x}")
 }
 
-/// Decode C-ABI `log_level` (`0..=4`) into `tracing::Level`.
-const fn decode_tracing_level(raw: u32) -> Result<Level, MandrillStatus> {
-    match raw {
-        0 => Ok(Level::TRACE),
-        1 => Ok(Level::DEBUG),
-        2 => Ok(Level::INFO),
-        3 => Ok(Level::WARN),
-        4 => Ok(Level::ERROR),
-        _ => Err(MandrillStatus::InvalidArg),
+fn parse_lower_hex_u8(s: &str) -> Result<u8, MandrillStatus> {
+    if s.len() != 2 || !s.bytes().all(is_lower_hex) {
+        return Err(MandrillStatus::InvalidArg);
     }
+    u8::from_str_radix(s, 16).map_err(|_| MandrillStatus::InvalidArg)
 }
 
-/// Create a `tracing::Span` at the requested runtime `Level`.
-fn create_tracing_span(
-    level: Level,
-    span_name: &str,
-    trace_id: &str,
-    span_id: &str,
-    span_kind: &str,
-) -> tracing::Span {
-    match level {
-        Level::TRACE => tracing::trace_span!(
-            "mandrill.span",
-            otel.name = span_name,
-            trace_id = trace_id,
-            span_id = span_id,
-            otel.kind = span_kind
-        ),
-        Level::DEBUG => tracing::debug_span!(
-            "mandrill.span",
-            otel.name = span_name,
-            trace_id = trace_id,
-            span_id = span_id,
-            otel.kind = span_kind
-        ),
-        Level::INFO => tracing::info_span!(
-            "mandrill.span",
-            otel.name = span_name,
-            trace_id = trace_id,
-            span_id = span_id,
-            otel.kind = span_kind
-        ),
-        Level::WARN => tracing::warn_span!(
-            "mandrill.span",
-            otel.name = span_name,
-            trace_id = trace_id,
-            span_id = span_id,
-            otel.kind = span_kind
-        ),
-        Level::ERROR => tracing::error_span!(
-            "mandrill.span",
-            otel.name = span_name,
-            trace_id = trace_id,
-            span_id = span_id,
-            otel.kind = span_kind
-        ),
+fn parse_lower_hex_u64(s: &str) -> Result<u64, MandrillStatus> {
+    if s.len() != 16 || !s.bytes().all(is_lower_hex) {
+        return Err(MandrillStatus::InvalidArg);
     }
+    u64::from_str_radix(s, 16).map_err(|_| MandrillStatus::InvalidArg)
 }
 
-/// Emit a structured `tracing` event correlated by W3C trace ID.
-fn emit_tracing_event(
-    level: Level,
-    log_target: &str,
-    message: &str,
-    trace_id_hi: u64,
-    trace_id_lo: u64,
-) {
-    match level {
-        Level::TRACE => tracing::trace!(
-            log_target = log_target,
-            trace_id_hi = trace_id_hi,
-            trace_id_lo = trace_id_lo,
-            "{message}"
-        ),
-        Level::DEBUG => tracing::debug!(
-            log_target = log_target,
-            trace_id_hi = trace_id_hi,
-            trace_id_lo = trace_id_lo,
-            "{message}"
-        ),
-        Level::INFO => tracing::info!(
-            log_target = log_target,
-            trace_id_hi = trace_id_hi,
-            trace_id_lo = trace_id_lo,
-            "{message}"
-        ),
-        Level::WARN => tracing::warn!(
-            log_target = log_target,
-            trace_id_hi = trace_id_hi,
-            trace_id_lo = trace_id_lo,
-            "{message}"
-        ),
-        Level::ERROR => tracing::error!(
-            log_target = log_target,
-            trace_id_hi = trace_id_hi,
-            trace_id_lo = trace_id_lo,
-            "{message}"
-        ),
-    }
+const fn is_lower_hex(b: u8) -> bool {
+    b.is_ascii_digit() || (b >= b'a' && b <= b'f')
 }
 
-/// Generate a cryptographically random non-zero 128-bit W3C trace ID `(hi, lo)`.
-fn generate_nonzero_trace_id() -> Result<(u64, u64), MandrillStatus> {
-    let mut buf = [0_u8; 16];
-    for _ in 0..MAX_CSPRNG_NONZERO_ATTEMPTS {
-        OsRandomBytes
-            .fill_bytes(&mut buf)
-            .map_err(|_| MandrillStatus::InternalDefect)?;
-        let hi_slice = buf.get(0..8).ok_or(MandrillStatus::InternalDefect)?;
-        let lo_slice = buf.get(8..16).ok_or(MandrillStatus::InternalDefect)?;
-        let hi = u64::from_be_bytes(
-            hi_slice
-                .try_into()
-                .map_err(|_| MandrillStatus::InternalDefect)?,
-        );
-        let lo = u64::from_be_bytes(
-            lo_slice
-                .try_into()
-                .map_err(|_| MandrillStatus::InternalDefect)?,
-        );
-        if (hi | lo) != 0 {
+fn random_nonzero_trace_id() -> BridgeResult<(u64, u64)> {
+    let mut raw = [0_u8; 16];
+    for _ in 0..4 {
+        NativeOsRandomBytes
+            .fill_bytes(&mut raw)
+            .map_err(|_| (MandrillStatus::InternalDefect, "OS CSPRNG failure"))?;
+        let hi = u64::from_be_bytes(*raw.first_chunk::<8>().unwrap_or(&[0; 8]));
+        let lo = u64::from_be_bytes(*raw.last_chunk::<8>().unwrap_or(&[0; 8]));
+        if hi != 0 || lo != 0 {
             return Ok((hi, lo));
         }
     }
-    Err(MandrillStatus::InternalDefect)
+    Err((MandrillStatus::InternalDefect, "OS CSPRNG yielded zero trace_id"))
 }
 
-/// Generate a cryptographically random non-zero 64-bit W3C span ID.
-fn generate_nonzero_span_id() -> Result<u64, MandrillStatus> {
-    let mut buf = [0_u8; 8];
-    for _ in 0..MAX_CSPRNG_NONZERO_ATTEMPTS {
-        OsRandomBytes
-            .fill_bytes(&mut buf)
-            .map_err(|_| MandrillStatus::InternalDefect)?;
-        let val = u64::from_be_bytes(buf);
+fn random_nonzero_u64() -> BridgeResult<u64> {
+    let mut raw = [0_u8; 8];
+    for _ in 0..4 {
+        NativeOsRandomBytes
+            .fill_bytes(&mut raw)
+            .map_err(|_| (MandrillStatus::InternalDefect, "OS CSPRNG failure"))?;
+        let val = u64::from_be_bytes(raw);
         if val != 0 {
             return Ok(val);
         }
     }
-    Err(MandrillStatus::InternalDefect)
+    Err((MandrillStatus::InternalDefect, "OS CSPRNG yielded zero span_id"))
 }
 
-/// Parse 16 lowercase ASCII hex characters into a `u64` (strict W3C lowercase hex).
-fn parse_lower_hex_u64(hex: &str) -> Result<u64, MandrillStatus> {
-    if hex.len() != 16 {
-        return Err(MandrillStatus::InvalidArg);
+const fn map_span_kind(code: u32) -> SpanKind {
+    match code {
+        1 => SpanKind::Server,
+        2 => SpanKind::Client,
+        3 => SpanKind::Producer,
+        4 => SpanKind::Consumer,
+        _ => SpanKind::Internal,
     }
-    let mut acc: u64 = 0;
-    for byte in hex.bytes() {
-        let nibble = lower_hex_nibble(byte).ok_or(MandrillStatus::InvalidArg)?;
-        acc = (acc << 4) | u64::from(nibble);
-    }
-    Ok(acc)
 }
 
-/// Parse 2 lowercase ASCII hex characters into a `u8` (strict W3C lowercase hex).
-fn parse_lower_hex_u8(hex: &str) -> Result<u8, MandrillStatus> {
-    let bytes = hex.as_bytes();
-    if bytes.len() != 2 {
-        return Err(MandrillStatus::InvalidArg);
+const fn map_otel_level(code: u32) -> Level {
+    match code {
+        0 => Level::TRACE,
+        1 => Level::DEBUG,
+        3 => Level::WARN,
+        4 => Level::ERROR,
+        _ => Level::INFO,
     }
-    let hi = lower_hex_nibble(*bytes.first().ok_or(MandrillStatus::InvalidArg)?)
-        .ok_or(MandrillStatus::InvalidArg)?;
-    let lo = lower_hex_nibble(*bytes.get(1).ok_or(MandrillStatus::InvalidArg)?)
-        .ok_or(MandrillStatus::InvalidArg)?;
-    Ok((hi << 4) | lo)
 }
 
-/// Decode one lowercase ASCII hexadecimal digit (`0-9`, `a-f`).
-const fn lower_hex_nibble(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        _ => None,
+const fn map_log_level(code: u32) -> LogLevel {
+    match code {
+        0 | 1 => LogLevel::Debug,
+        3 => LogLevel::Warn,
+        4 => LogLevel::Error,
+        _ => LogLevel::Info,
     }
+}
+
+fn prepare_tracing_runtime(
+    memory: &PreparedMemory<'static>,
+    region: RegionId,
+    shared: Arc<MetadataLock<FilterAndLogRing>>,
+    diagnostics: &Diagnostics,
+) -> BridgeResult<Option<TracingRuntime>> {
+    let Ok(usage) = memory.usage(region) else {
+        return Ok(None);
+    };
+    let avail = usage.committed.get().saturating_sub(usage.active_backing.get());
+    let ctrl_layout = Layout::from_size_align(CONTROL_FRAME_BYTES, 64)
+        .map_err(|_| (MandrillStatus::InternalDefect, "invalid tracing control layout"))?;
+    let span_cap = NonZeroUsize::MIN.saturating_add(DEFAULT_SPAN_SLOTS - 1);
+    let needed = TracingStorage::partition_bytes(span_cap)
+        .map_err(|e| (map_memory_status(e), "TracingStorage demand overflow"))?
+        .get()
+        .saturating_add(CONTROL_FRAME_BYTES * CONTROL_FRAME_COUNT + 4096);
+    if avail < needed {
+        return Ok(None);
+    }
+    let controls = memory
+        .frames(region, CONTROL_FRAME_COUNT, ctrl_layout)
+        .map_err(|e| (map_memory_status(e), "tracing control FramePool allocation failed"))?;
+    let storage = TracingStorage::prepare(&controls, memory, region, span_cap)
+        .map_err(|e| (map_memory_status(e), "TracingStorage preparation failed"))?;
+    let dispatch = Dispatch::new(MandrillSubscriber {
+        shared,
+        next_span_id: AtomicU64::new(1),
+    });
+    let backend = TracingBackend::new(
+        dispatch.clone(),
+        &storage,
+        diagnostics.clone(),
+        Level::INFO,
+    )
+    .map_err(|e| (map_memory_status(e), "TracingBackend construction failed"))?;
+    let logger = backend
+        .logger(LogLevel::Debug, |annotations| Ok(annotations.clone()))
+        .map_err(|e| (map_memory_status(e), "TracingBackend::logger construction failed"))?;
+    Ok(Some(TracingRuntime {
+        dispatch,
+        _backend: backend,
+        logger,
+    }))
 }

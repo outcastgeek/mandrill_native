@@ -702,6 +702,11 @@ pub fn resource_dashboard_item(
             .iter()
             .map(|a| {
                 if a.kind.as_str() == RESOURCE_ITEM_ACTION_KIND_DELETE {
+                    let action_token = if a.csrf_token.trim().is_empty() {
+                        token
+                    } else {
+                        a.csrf_token.as_str()
+                    };
                     render_delete_action_form(DeleteActionSpec {
                         action: a.href.clone(),
                         label: a.label.clone(),
@@ -709,7 +714,7 @@ pub fn resource_dashboard_item(
                         confirm_message: a.confirm_message.clone(),
                         confirm_label: c.t("common.confirm"),
                         cancel_label: c.t("common.cancel"),
-                        csrf_token: token.to_owned(),
+                        csrf_token: action_token.to_owned(),
                         csrf_field_name: field.to_owned(),
                     })
                 } else {

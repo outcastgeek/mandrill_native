@@ -103,15 +103,16 @@
 ;;; Outer HTML5 Document Shell & Full Workspace Chrome Layouts ----------------
 
 (def-layout cms-doc (&key req (title "") (page-id "") (csrf-token "") (flash-msg ""))
+  (:doctype)
   (:html :lang "en"
     (:head
       (:meta :charset "utf-8")
       (:meta :name "viewport" :content "width=device-width, initial-scale=1")
-      (ui-sdk-csp-meta :nonce (req-csp-nonce req))
+      (ui-sdk-csp-meta :nonce (get req :csp-nonce))
       (:title title " · Mer Traversal CMS")
       (:link :rel "icon" :href "data:,")
       (web:vite-stylesheet "assets/styles/cms.css")
-      (web:vite-script "assets/js/cms.ts" :nonce (req-csp-nonce req)))
+      (web:vite-script "assets/js/cms.ts" :nonce (get req :csp-nonce)))
     (:body :data-cms-page page-id
            :data-cms-csrf csrf-token
            :data-cms-flash flash-msg
@@ -130,7 +131,8 @@
           (:a :class "cms-brand" :href (url-path req :home) "Mer Traversal CMS")
           (:nav :class "cms-top-links" :aria-label "Primary"
             (:a :href (cms-wiki-index-path virtual-root) "Wiki")
-            (:a :href (url-path req :stream) "Live Feed")))
+            (:a :href (url-path req :stream) "Live Feed")
+            (:a :href (url-path req "cms:dashboard") "Admin CMS")))
         (:div :class "cms-header-controls"
           (:form :class "cms-search-form" :method "get" :action (url-path req :search) :role "search"
             (:ui-input :id "cms-search-input"
@@ -451,18 +453,30 @@
         (:ui-button
           (:a :href (cms-wiki-index-path virtual-root) "Back to Wiki"))))))
 
-;;; 9. HTTP-Streamed HTML5 DSD Suspense Document (`/stream`) ------------------
+;; 9. Admin CMS Workspace Shell (`/admin/cms/*`)
+(def-page cms-admin-shell-page
+    (req (title :string) (body-html :string) (visible-nodes (:list CmsNode))
+     &key (username "") (roles-label "") (primary-role "guest")
+          (csrf-token "") (flash-msg "") (virtual-root ""))
+  :capabilities (:runtime :identity)
+  (cms-workspace :req req :title title :page-id "admin-cms"
+                 :csrf-token csrf-token :flash-msg flash-msg
+                 :username username :roles-label roles-label :primary-role primary-role
+                 :virtual-root virtual-root :visible-nodes visible-nodes
+    (cms:cms-body body-html)))
+
+;;; 10. HTTP-Streamed HTML5 DSD Suspense Document (`/stream`) -----------------
 
 (def-html cms-stream-head ((req (MerRequest :ctx)))
   :capabilities (:runtime)
   (:head
     (:meta :charset "utf-8")
     (:meta :name "viewport" :content "width=device-width, initial-scale=1")
-    (ui-sdk-csp-meta :nonce (req-csp-nonce req))
+    (ui-sdk-csp-meta :nonce (get req :csp-nonce))
     (:title "Live SQL Feed · Mer Traversal CMS")
     (:link :rel "icon" :href "data:,")
     (web:vite-stylesheet "assets/styles/cms.css")
-    (web:vite-script "assets/js/cms.ts" :nonce (req-csp-nonce req))))
+    (web:vite-script "assets/js/cms.ts" :nonce (get req :csp-nonce))))
 
 (def-html cms-stream-header ((req (MerRequest :ctx)) (virtual-root :string))
   :capabilities (:runtime)

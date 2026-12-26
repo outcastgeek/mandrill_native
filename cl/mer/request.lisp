@@ -1,8 +1,8 @@
 ;;;; cl/mer/request.lisp
 ;;;;
 ;;;; Core MER error channel (`MerError`), 17-capability environment (`MerEnv`),
-;;;; immutable request snapshot (`MerRequest :ctx`) with reification/callbacks,
-;;;; and linear HTTP response value (`MerResponse`).
+;;;; and Pyramid `MerRequest :ctx` built directly on `ring:RingRequest` and
+;;;; `ring:RingResponse :r` (ZERO duplicate HTTP envelopes or transport parsers).
 
 (cl:in-package #:mer)
 
@@ -76,51 +76,16 @@
                        (coalton:call-coalton-function cb req))))
   cl:t)
 
-;;; ---------------------------------------------------------------------------
-;;; Cookie & URL-Encoded Query Parsing Helpers
-;;; ---------------------------------------------------------------------------
-
 (cl:defun %mer-trim-http-ws (s)
   (cl:string-trim '(#\Space #\Tab #\Return #\Newline) s))
 
-(cl:defun %mer-find-query-param (query target-key)
-  "Look up decoded parameter TARGET-KEY in QUERY strictly via Rust `server-query-param`."
-  (cl:let ((trimmed (cl:if (cl:and (cl:plusp (cl:length query))
-                                   (cl:char= (cl:char query 0) #\?))
-                           (cl:subseq query 1)
-                           query)))
-    (cl:multiple-value-bind (st val)
-        (effect-server-internal:server-query-param trimmed target-key)
-      (cl:if (cl:= st effect-internal:+mandrill-status-ok+)
-             (cl:cons cl:t (cl:or val ""))
-             (cl:cons cl:nil "")))))
+;;; ---------------------------------------------------------------------------
+;;; Typed Pyramid Traversal `RingKey`s on `ring:RingRequest`
+;;; ---------------------------------------------------------------------------
 
-(cl:defun %mer-extract-urlencoded-keys (raw)
-  "Extract unique raw parameter keys from a `k=v&k2=v2` query or form string."
-  (cl:let ((trimmed (cl:if (cl:and (cl:plusp (cl:length raw)) (cl:char= (cl:char raw 0) #\?))
-                           (cl:subseq raw 1)
-                           raw))
-           (keys cl:nil)
-           (pos 0)
-           (len 0))
-    (cl:setf len (cl:length trimmed))
-    (cl:loop :while (cl:< pos len) :do
-      (cl:let* ((amp (cl:or (cl:position #\& trimmed :start pos) len))
-                (seg (cl:subseq trimmed pos amp))
-                (eqp (cl:position #\= seg))
-                (k   (cl:if eqp (cl:subseq seg 0 eqp) seg)))
-        (cl:when (cl:plusp (cl:length k))
-          (cl:pushnew k keys :test #'cl:string=))
-        (cl:setf pos (cl:1+ amp))))
-    (cl:nreverse keys)))
-
-(cl:defun %mer-find-cookie-in-header (header-val target-name)
-  "Extract RFC 6265 cookie TARGET-NAME from HEADER-VAL strictly via Rust `server-cookie-get`."
-  (cl:multiple-value-bind (st val)
-      (effect-server-internal:server-cookie-get header-val target-name)
-    (cl:if (cl:= st effect-internal:+mandrill-status-ok+)
-           (cl:cons cl:t (cl:or val ""))
-           (cl:cons cl:nil ""))))
+(ring:def-ring-key +key-mer-traversed+ :traversed (:list :string))
+(ring:def-ring-key +key-mer-subpath+   :subpath   (:list :string))
+(ring:def-ring-key +key-mer-view-name+ :view-name :string)
 
 (coalton-toplevel
 
@@ -218,7 +183,56 @@
   (define (mer-error-location err)
     (match err
       ((HttpRedirect _ loc) (Some loc))
-      (_ None))))
+      (_ None)))
+
+  (declare mer-error->ring-error (MerError -> ring:RingError))
+  (define (mer-error->ring-error err)
+    (match err
+      ((HttpBadRequest m)           (ring:RingBadRequest m))
+      ((HttpUnauthorized m)         (ring:RingUnauthorized m))
+      ((HttpForbidden m)            (ring:RingForbidden m))
+      ((HttpNotFound m)             (ring:RingNotFound m))
+      ((HttpMethodNotAllowed m)     (ring:RingMethodNotAllowed m))
+      ((HttpConflict m)             (ring:RingConflict m))
+      ((HttpMvccConflict m)         (ring:RingConflict m))
+      ((HttpPayloadTooLarge m)      (ring:RingPayloadTooLarge m))
+      ((HttpUnsupportedMediaType m) (ring:RingUnsupportedMediaType m))
+      ((HttpUnprocessableEntity m)  (ring:RingUnprocessableEntity m))
+      ((HttpInternalServerError m)  (ring:RingInternalServerError m))
+      ((HttpCommitOutcomeUnknown m) (ring:RingInternalServerError m))
+      ((HttpServiceUnavailable m)   (ring:RingServiceUnavailable m))
+      ((HttpRedirect code loc)      (ring:RingRedirect code loc))
+      ((HttpCustomError code m)     (ring:RingCustomError code m))))
+
+  (declare ring-error->mer-error (ring:RingError -> MerError))
+  (define (ring-error->mer-error err)
+    (match err
+      ((ring:RingBadRequest m)           (HttpBadRequest m))
+      ((ring:RingUnauthorized m)         (HttpUnauthorized m))
+      ((ring:RingForbidden m)            (HttpForbidden m))
+      ((ring:RingNotFound m)             (HttpNotFound m))
+      ((ring:RingMethodNotAllowed m)     (HttpMethodNotAllowed m))
+      ((ring:RingConflict m)             (HttpConflict m))
+      ((ring:RingPayloadTooLarge m)      (HttpPayloadTooLarge m))
+      ((ring:RingUnsupportedMediaType m) (HttpUnsupportedMediaType m))
+      ((ring:RingUnprocessableEntity m)  (HttpUnprocessableEntity m))
+      ((ring:RingTooManyRequests m)      (HttpCustomError 429 m))
+      ((ring:RingInternalServerError m)  (HttpInternalServerError m))
+      ((ring:RingServiceUnavailable m)   (HttpServiceUnavailable m))
+      ((ring:RingRedirect code loc)      (HttpRedirect code loc))
+      ((ring:RingCustomError code m)     (HttpCustomError code m))))
+
+  (declare mer-error->response (MerError -> (ring:RingResponse :r)))
+  (define (mer-error->response err)
+    (ring:ring-error->response (mer-error->ring-error err)))
+
+  (declare commit-mer-response
+           ((eff:HasRuntime :r) (eff:HasHtml :r)
+            => U64 * (ring:RingResponse :r)
+            -> (eff:Effect :r srv:ServerError (Optional (Tuple (ring:WsListener :r) (Optional String))))))
+  (define (commit-mer-response req-id resp)
+    "Commit a `ring:RingResponse :r` directly through `ring:commit-ring-response`."
+    (ring:commit-ring-response req-id resp)))
 
 ;;; Unified 17-Capability Environment -----------------------------------------
 
@@ -230,187 +244,194 @@
 
 (eff:def-capability-instances MerEnv :capabilities :all :rt .runtime :cancel .cancellation)
 
-;;; Linear HTTP Response Value ------------------------------------------------
-
-(eff:def-record MerResponse (:prefix "response" :make %make-mer-response)
-  (:status       :u16 :with response-with-status)
-  (:content-type :string)
-  (:headers      (:list srv:HeaderPair))
-  (:body         :octets)
-  (:flags        :u16))
-
 (coalton-toplevel
-
-  (declare response-body-string (MerResponse -> (Result String String)))
-  (define (response-body-string r)  (eff:octets->string (.body r)))
-
-  (declare response-with-header (MerResponse * String * String -> MerResponse))
-  (define (response-with-header resp name value)
-    (MerResponse (.status resp) (.content-type resp)
-                 (append (.headers resp) (singleton (srv:make-header-pair name value)))
-                 (.body resp) (.flags resp)))
-
-  (declare response-with-cookie (MerResponse * String -> MerResponse))
-  (define (response-with-cookie resp set-cookie-value)
-    (response-with-header resp "Set-Cookie" set-cookie-value))
-
-  (declare response-text (U16 * String -> MerResponse))
-  (define (response-text status text)
-    (MerResponse status "text/plain; charset=utf-8" Nil
-                 (eff:octets-from-string text) srv:+response-flag-none+))
-
-  (declare response-ok (String -> MerResponse))
-  (define (response-ok text) (response-text 200 text))
-
-  (declare response-html (U16 * String -> MerResponse))
-  (define (response-html status html-str)
-    (MerResponse status "text/html; charset=utf-8" Nil
-                 (eff:octets-from-string html-str) srv:+response-flag-none+))
-
-  (declare response-json ((eff:HasRuntime :r) (eff:JsonEncode :a) => U16 * UFix * :a -> (eff:Effect :r MerError MerResponse)))
-  (define (response-json status max-json-bytes payload)
-    "Serialize `payload` via Rust regional `JsonWriter` bounded by explicit `max-json-bytes`."
-    (do
-      (_ <- (eff:require (> max-json-bytes 0)
-                         (HttpInternalServerError "response-json: max-json-bytes must be >= 1")))
-      (encoded <- (eff:eff-map-error
-                   (fn (e) (HttpInternalServerError (eff:runtime-error-message e)))
-                   (eff:json-encode-string max-json-bytes payload)))
-      (eff:eff-succeed
-       (MerResponse status "application/json; charset=utf-8" Nil
-                    (eff:octets-from-string encoded) srv:+response-flag-none+))))
-
-  (declare response-redirect (U16 * String -> MerResponse))
-  (define (response-redirect status location)
-    (MerResponse status "text/plain; charset=utf-8"
-                 (singleton (srv:make-header-pair "Location" location))
-                 (eff:octets-empty) srv:+response-flag-none+))
-
-  (declare response-error (U16 * String -> MerResponse))
-  (define (response-error status message) (response-text status message))
-
-  (declare response-already-streamed (Void -> MerResponse))
-  (define (response-already-streamed)
-    "Sentinel response indicating the handler already streamed and finished its HTTP response directly."
-    (MerResponse 200 "" Nil (eff:octets-empty) srv:+response-flag-streamed-handled+))
-
-  (declare mer-error->response (MerError -> MerResponse))
-  (define (mer-error->response err)
-    (match err
-      ((HttpRedirect code loc) (response-redirect code loc))
-      (_ (response-error (mer-error-status err) (mer-error-message err)))))
-
-  (declare commit-mer-response (eff:HasRuntime :r => U64 * MerResponse -> (eff:Effect :r srv:ServerError Unit)))
-  (define (commit-mer-response req-id resp)
-    (let ((flags (.flags resp)))
-      (if (lisp (-> Boolean) (flags) (cl:not (cl:null (cl:logbitp 3 flags))))
-          (eff:eff-unit)
-          (srv:respond-bytes
-           req-id
-           (srv:response-head (.status resp) (.content-type resp) (.headers resp) flags)
-           (.body resp)))))
-
-  (declare %commit-mer-response-default (U64 * MerResponse -> (eff:Effect MerEnv srv:ServerError Unit)))
+  (declare %commit-mer-response-default
+           (U64 * (ring:RingResponse MerEnv)
+            -> (eff:Effect MerEnv srv:ServerError (Optional (Tuple (ring:WsListener MerEnv) (Optional String))))))
   (define (%commit-mer-response-default req-id resp)
-    (commit-mer-response req-id resp)))
+    (ring:commit-ring-response req-id resp)))
 
-;;; Immutable Request Snapshot & Request-Scoped Bag API -----------------------
+;;; Pyramid `MerRequest :ctx` — 3-Field Typed Wrapper Over `ring:RingRequest` -
 
-(eff:def-record (MerRequest :ctx) (:prefix "request")
-  (req-id      U64                          :accessor request-id)
-  (route-id    U32)
-  (route-name  String)
-  (method      srv:ServerMethod)
-  (path        String)
-  (query       String)
-  (headers     (List srv:HeaderPair)        :accessor req-headers)
-  (body        eff:Octets                   :accessor req-body)
-  (matchdict   (List (Tuple String String)))
-  (csp-nonce   String)
-  (locale-name String :with request-with-locale)
-  (trace-id-hi U64)
-  (trace-id-lo U64)
-  (context     :ctx)
-  (traversed   (List String))
-  (subpath     (List String))
-  (view-name   String)
-  (bag         eff:RawVal                   :accessor %request-bag))
+(eff:def-record (MerRequest :ctx) (:prefix "request" :make %make-mer-request-raw)
+  (ring-req ring:RingRequest :accessor request-ring)
+  (context  :ctx             :accessor request-context)
+  (bag      eff:RawVal       :accessor %request-bag))
 
 (coalton-toplevel
 
-  (declare request-body-string ((MerRequest :ctx) -> (Result String String)))
-  (define (request-body-string r) (eff:octets->string (.body r)))
+  ;; Seamless `effect-ring` Universal Map Operations on `MerRequest :ctx` -----
 
-  (declare %make-mer-request (U64 * U32 * String * srv:ServerMethod * String * String * (List srv:HeaderPair) * eff:Octets * (List (Tuple String String)) * String * String * U64 * U64 * :ctx -> (MerRequest :ctx)))
+  (define-instance (ring:HasRingRequest (MerRequest :ctx))
+    (define (ring:as-ring-request req) (.ring-req req))
+    (define (ring:map-ring-request f req)
+      (%make-mer-request-raw (f (.ring-req req)) (.context req) (.bag req))))
+
+  (define-instance (ring:HasContextField (MerRequest :ctx) :ctx)
+    (define (ring:%field-context req) (.context req))
+    (define (ring:%field-set-context req new-ctx)
+      (%make-mer-request-raw (.ring-req req) new-ctx (.bag req))))
+
+  (define-instance (ring:HasHeadersField (MerRequest :ctx))
+    (define (ring:%field-headers req) (ring:req-headers (.ring-req req)))
+    (define (ring:%field-set-headers req hdrs)
+      (ring:map-ring-request (fn (r) (ring:req-with-headers r hdrs)) req)))
+
+  (define-instance (ring:HasBodyField (MerRequest :ctx) eff:Octets)
+    (define (ring:%field-body req) (ring:req-body (.ring-req req)))
+    (define (ring:%field-set-body req b)
+      (ring:map-ring-request (fn (r) (ring:req-with-body r b)) req)))
+
+  (define-instance (ring:HasCookiesField (MerRequest :ctx) eff:Params)
+    (define (ring:%field-cookies req) (ring:req-cookies (.ring-req req)))
+    (define (ring:%field-set-cookies req c)
+      (ring:map-ring-request (fn (r) (ring:req-with-cookies r c)) req)))
+
+  (define-instance (ring:HasFlashField (MerRequest :ctx))
+    (define (ring:%field-flash req) (ring:req-ext-get ring:+key-flash+ (.ring-req req)))
+    (define (ring:%field-set-flash req opt)
+      (ring:map-ring-request
+       (fn (r)
+         (match opt
+           ((Some s) (ring:req-ext-assoc ring:+key-flash+ s r))
+           ((None)   (ring:req-ext-dissoc ring:+key-flash+ r))))
+       req)))
+
+  ;; Request Construction & Thin Delegation Accessors -------------------------
+
+  (declare %enrich-ring-request-params (ring:RingRequest -> ring:RingRequest))
+  (define (%enrich-ring-request-params r)
+    "Ensure `:query-params`, `:params`, and `:cookies` are populated via Rust `effect-ring`."
+    (let* ((qp (ring::%parse-query-to-params (ring:req-query-string r)))
+           (ck (match (ring:req-header r "cookie")
+                 ((None) (eff:params-empty))
+                 ((Some raw) (ring::%parse-cookies-header raw))))
+           (merged (eff:params-merge (ring:req-path-params r) qp)))
+      (ring:req-with-cookies
+       (ring:req-with-params
+        (ring:req-with-query-params r qp)
+        merged)
+       ck)))
+
+  (declare request-from-ring (ring:RingRequest * :ctx -> (MerRequest :ctx)))
+  (define (request-from-ring r ctx)
+    "Wrap a `ring:RingRequest` and initial Pyramid `:ctx` into a `MerRequest :ctx`."
+    (%make-mer-request-raw (%enrich-ring-request-params r)
+                           ctx
+                           (lisp (-> eff:RawVal) () (mi:make-request-bag))))
+
+  (declare wrap-ring-middleware
+           (((ring:RingRequest -> (eff:Effect :r ring:RingError (ring:RingResponse :r)))
+             -> (ring:RingRequest -> (eff:Effect :r ring:RingError (ring:RingResponse :r))))
+            * ((MerRequest :ctx) -> (eff:Effect :r MerError (ring:RingResponse :r)))
+            -> ((MerRequest :ctx) -> (eff:Effect :r MerError (ring:RingResponse :r)))))
+  (define (wrap-ring-middleware ring-mw mer-handler)
+    "Wrap a MER view handler with any composable Ring middleware (`ring:wrap-permission`,
+     `ring:wrap-role`, `ring:wrap-authenticated`, `ring:wrap-anti-forgery`, `ring:wrap-auth`,
+     `ring:wrap-rate-limit`, `ring:wrap-request-id`, etc.), preserving `:ctx` and request bag."
+    (fn (mer-req)
+      (eff:eff-map-error
+       ring-error->mer-error
+       ((ring-mw
+         (fn (next-ring-req)
+           (eff:eff-map-error
+            mer-error->ring-error
+            (mer-handler (ring:map-ring-request (fn (_) next-ring-req) mer-req)))))
+        (ring:as-ring-request mer-req)))))
+
+  (declare %make-mer-request
+           (U64 * U32 * String * srv:ServerMethod * String * String * (List srv:HeaderPair)
+            * eff:Octets * (List (Tuple String String)) * String * String * U64 * U64 * :ctx
+            -> (MerRequest :ctx)))
   (define (%make-mer-request req-id route-id route-name method path query headers body
                              matchdict csp-nonce locale-name trace-id-hi trace-id-lo context)
-    (MerRequest req-id route-id route-name method path query headers body
-                matchdict csp-nonce locale-name trace-id-hi trace-id-lo context
-                Nil Nil "" (lisp (-> eff:RawVal) () (mi:make-request-bag))))
+    (let* ((q-opt (if (eff:str-empty? query) None (Some query)))
+           (base  (ring:%make-ring-request
+                   80 "" "127.0.0.1" path q-opt ring:SchemeHttp method "HTTP/1.1"
+                   headers body req-id route-id False csp-nonce locale-name
+                   trace-id-hi trace-id-lo (eff:params-from-pairs matchdict)))
+           (tagged (if (eff:non-empty? route-name)
+                       (ring:req-ext-assoc ring:+key-route-name+ route-name base)
+                       base)))
+      (request-from-ring tagged context)))
 
-  (define (%find-header-ci target-lower hdrs)
-    (match hdrs
-      ((Nil) None)
-      ((Cons pair rest)
-       (if (== (str:downcase (srv:header-pair-name pair)) target-lower)
-           (Some (srv:header-pair-value pair))
-           (%find-header-ci target-lower rest)))))
+  (declare request-id ((MerRequest :ctx) -> U64))
+  (define (request-id r) (ring:req-request-id (.ring-req r)))
 
-  (declare req-header ((MerRequest :ctx) * String -> (Optional String)))
-  (define (req-header req name)
-    (%find-header-ci (str:downcase name) (.headers req)))
+  (declare request-route-id ((MerRequest :ctx) -> U32))
+  (define (request-route-id r) (ring:req-route-id (.ring-req r)))
 
-  (declare %find-cookie-across-headers (String * (List srv:HeaderPair) -> (Optional String)))
-  (define (%find-cookie-across-headers cookie-name hdrs)
-    (match hdrs
-      ((Nil) None)
-      ((Cons pair rest)
-       (if (== (str:downcase (srv:header-pair-name pair)) "cookie")
-           (let* ((hval (srv:header-pair-value pair))
-                  (res (lisp (-> eff:RawVal) (hval cookie-name)
-                         (%mer-find-cookie-in-header hval cookie-name))))
-             (if (lisp (-> Boolean) (res) (cl:car res))
-                 (Some (lisp (-> String) (res) (cl:cdr res)))
-                 (%find-cookie-across-headers cookie-name rest)))
-           (%find-cookie-across-headers cookie-name rest)))))
+  (declare request-route-name ((MerRequest :ctx) -> String))
+  (define (request-route-name r) (eff:opt-or "" (ring:req-ext-get ring:+key-route-name+ (.ring-req r))))
+
+  (declare request-method ((MerRequest :ctx) -> srv:ServerMethod))
+  (define (request-method r) (ring:req-method (.ring-req r)))
+
+  (declare request-path ((MerRequest :ctx) -> String))
+  (define (request-path r) (ring:req-uri (.ring-req r)))
+
+  (define-instance (ring:FromRingError MerError)
+    (define (ring:from-ring-error e) (ring-error->mer-error e)))
+
+  (declare request-query ((MerRequest :ctx) -> String))
+  (define (request-query r) (eff:opt-or "" (ring:req-query-string (.ring-req r))))
 
   (declare request-cookie ((MerRequest :ctx) * String -> (Optional String)))
-  (define (request-cookie req cookie-name)
-    (%find-cookie-across-headers cookie-name (.headers req)))
+  (define (request-cookie r cookie-name) (ring:req-cookie (.ring-req r) cookie-name))
 
-  (define (%lookup-assoc-string key pairs)
-    (match pairs
-      ((Nil) None)
-      ((Cons (Tuple k v) rest)
-       (if (== k key) (Some v) (%lookup-assoc-string key rest)))))
+  (declare request-body-string ((MerRequest :ctx) -> (Result String String)))
+  (define (request-body-string r) (ring:req-body-string (.ring-req r)))
+
+  (declare request-matchdict ((MerRequest :ctx) -> (List (Tuple String String))))
+  (define (request-matchdict r) (eff:params-to-pairs (ring:req-path-params (.ring-req r))))
 
   (declare request-match-param ((MerRequest :ctx) * String -> (Optional String)))
-  (define (request-match-param req key)
-    (%lookup-assoc-string key (.matchdict req)))
+  (define (request-match-param r key) (eff:params-get key (ring:req-path-params (.ring-req r))))
 
   (declare request-query-param ((MerRequest :ctx) * String -> (Optional String)))
-  (define (request-query-param req key)
-    (let* ((q (.query req))
-           (res (lisp (-> eff:RawVal) (q key) (%mer-find-query-param q key))))
-      (if (lisp (-> Boolean) (res) (cl:car res))
-          (Some (lisp (-> String) (res) (cl:cdr res)))
-          None)))
+  (define (request-query-param r key)
+    (match (ring:req-query-string (.ring-req r))
+      ((None)   None)
+      ((Some q) (srv:server-query-param q key))))
+
+  (declare request-csp-nonce ((MerRequest :ctx) -> String))
+  (define (request-csp-nonce r) (ring:req-csp-nonce (.ring-req r)))
+
+  (declare request-locale-name ((MerRequest :ctx) -> String))
+  (define (request-locale-name r) (ring:req-locale (.ring-req r)))
+
+  (declare request-with-locale ((MerRequest :ctx) * String -> (MerRequest :ctx)))
+  (define (request-with-locale r loc)
+    (ring:map-ring-request (fn (rr) (ring:req-with-locale rr loc)) r))
+
+  (declare request-trace-id-hi ((MerRequest :ctx) -> U64))
+  (define (request-trace-id-hi r) (ring:req-trace-id-hi (.ring-req r)))
+
+  (declare request-trace-id-lo ((MerRequest :ctx) -> U64))
+  (define (request-trace-id-lo r) (ring:req-trace-id-lo (.ring-req r)))
+
+  (declare request-traversed ((MerRequest :ctx) -> (List String)))
+  (define (request-traversed r) (eff:opt-or Nil (ring:req-ext-get +key-mer-traversed+ (.ring-req r))))
+
+  (declare request-subpath ((MerRequest :ctx) -> (List String)))
+  (define (request-subpath r) (eff:opt-or Nil (ring:req-ext-get +key-mer-subpath+ (.ring-req r))))
+
+  (declare request-view-name ((MerRequest :ctx) -> String))
+  (define (request-view-name r) (eff:opt-or "" (ring:req-ext-get +key-mer-view-name+ (.ring-req r))))
 
   (declare request-with-context ((MerRequest :a) * :b -> (MerRequest :b)))
   (define (request-with-context req new-ctx)
-    (MerRequest (.req-id req) (.route-id req) (.route-name req) (.method req)
-                (.path req) (.query req) (.headers req) (.body req)
-                (.matchdict req) (.csp-nonce req) (.locale-name req)
-                (.trace-id-hi req) (.trace-id-lo req) new-ctx
-                (.traversed req) (.subpath req) (.view-name req) (.bag req)))
+    (%make-mer-request-raw (.ring-req req) new-ctx (.bag req)))
 
-  (declare request-with-traversal ((MerRequest :a) * :b * (List String) * (List String) * String -> (MerRequest :b)))
+  (declare request-with-traversal
+           ((MerRequest :a) * :b * (List String) * (List String) * String -> (MerRequest :b)))
   (define (request-with-traversal req new-ctx traversed subpath view-name)
-    (MerRequest (.req-id req) (.route-id req) (.route-name req) (.method req)
-                (.path req) (.query req) (.headers req) (.body req)
-                (.matchdict req) (.csp-nonce req) (.locale-name req)
-                (.trace-id-hi req) (.trace-id-lo req) new-ctx
-                traversed subpath view-name (.bag req)))
+    (let* ((r1 (ring:req-ext-assoc +key-mer-traversed+ traversed (.ring-req req)))
+           (r2 (ring:req-ext-assoc +key-mer-subpath+ subpath r1))
+           (r3 (ring:req-ext-assoc +key-mer-view-name+ view-name r2)))
+      (%make-mer-request-raw r3 new-ctx (.bag req))))
+
+  ;; Request-Scoped Reified Properties & Callbacks ----------------------------
 
   (declare request-reified-get ((MerRequest :ctx) * String -> (Optional eff:RawVal)))
   (define (request-reified-get req key)
@@ -432,15 +453,17 @@
         (mi:request-bag-reify bag key
                               (cl:lambda () (coalton:call-coalton-function compute-fn))))))
 
-  (declare add-response-callback ((MerRequest :ctx) * ((MerRequest :ctx) * MerResponse -> MerResponse) -> Unit))
+  (declare add-response-callback
+           ((MerRequest :ctx) * ((MerRequest :ctx) * (ring:RingResponse :r) -> (ring:RingResponse :r)) -> Unit))
   (define (add-response-callback req cb)
     (let ((bag (%request-bag req)))
       (progn (lisp (-> eff:RawVal) (bag cb) (mi:request-bag-add-response-callback bag cb)) Unit)))
 
-  (declare run-response-callbacks ((MerRequest :ctx) * MerResponse -> MerResponse))
+  (declare run-response-callbacks ((MerRequest :ctx) * (ring:RingResponse :r) -> (ring:RingResponse :r)))
   (define (run-response-callbacks req resp)
     (let ((bag (%request-bag req)))
-      (lisp (-> MerResponse) (bag req resp) (mi:request-bag-run-response-callbacks bag req resp))))
+      (lisp (-> (ring:RingResponse :r)) (bag req resp)
+        (mi:request-bag-run-response-callbacks bag req resp))))
 
   (declare add-finished-callback ((MerRequest :ctx) * ((MerRequest :ctx) -> Unit) -> Unit))
   (define (add-finished-callback req cb)
@@ -452,7 +475,7 @@
     (let ((bag (%request-bag req)))
       (progn (lisp (-> eff:RawVal) (bag req) (mi:request-bag-run-finished-callbacks bag req)) Unit)))
 
-  ;; Pyramid `X-VHM-Root` Virtual Host Root & `request.response` Overrides ----
+  ;; Pyramid `X-VHM-Root` Virtual Host Root -----------------------------------
 
   (declare %normalize-vhm-root (String -> String))
   (define (%normalize-vhm-root raw)
@@ -469,130 +492,51 @@
     "Return the normalized `X-VHM-Root` virtual host root prefix (or `\"\"` when unset)."
     (%normalize-vhm-root (eff:opt-or "" (req-header req "x-vhm-root"))))
 
-  ;; Unified Immutable `eff:Params` + Malli `decode-params` / `decode-body` ----
-  ;; Authoritative `serde_json` default recursion limit (128).
-
-  (declare %ct-lower ((MerRequest :ctx) -> String))
-  (define (%ct-lower req)
-    (str:downcase (eff:str-trim (eff:opt-or "" (req-header req "content-type")))))
-
-  (declare %is-json-ct? (String -> Boolean))
-  (define (%is-json-ct? ct)
-    (or (eff:str-starts-with? ct "application/json")
-        (eff:str-contains? ct "+json")))
-
-  (declare %is-form-ct? (String -> Boolean))
-  (define (%is-form-ct? ct)
-    (eff:str-starts-with? ct "application/x-www-form-urlencoded"))
-
-  (declare %parse-json-object-strict ((MerRequest :ctx) -> (Result MerError (List (Tuple String eff:JsonValue)))))
-  (define (%parse-json-object-strict req)
-    (match (request-body-string req)
-      ((Err _) (Err (HttpBadRequest "invalid_utf8")))
-      ((Ok raw)
-       (let ((trimmed (eff:str-trim raw)))
-         (if (eff:str-empty? trimmed)
-             (Ok Nil)
-             (match (eff:json-parse-value 128 trimmed)
-               ((Err _)                  (Err (HttpBadRequest "invalid_json")))
-               ((Ok (eff:JsonObject xs)) (Ok xs))
-               ((Ok _)                   (Err (HttpBadRequest "invalid_json_object")))))))))
-
-  (declare %collect-decoded-pairs ((List String) * (String -> (Optional String)) * (List (Tuple String String)) -> (List (Tuple String String))))
-  (define (%collect-decoded-pairs keys lookup-fn acc)
-    (match keys
-      ((Nil) (reverse acc))
-      ((Cons k rest)
-       (match (lookup-fn k)
-         ((Some v) (%collect-decoded-pairs rest lookup-fn (Cons (Tuple k v) acc)))
-         ((None)   (%collect-decoded-pairs rest lookup-fn acc))))))
-
-  (declare %raw-keys->coalton (String -> (List String)))
-  (define (%raw-keys->coalton raw)
-    (lisp (-> (List String)) (raw)
-      (cl:let ((acc (coalton:coalton coalton:Nil)))
-        (cl:dolist (k (cl:reverse (%mer-extract-urlencoded-keys raw)) acc)
-          (cl:setf acc (coalton:call-coalton-function coalton:Cons k acc))))))
+  ;; Typed Parameter & Body Decoding Delegated Directly to `effect-ring` ------
 
   (declare request-query-params ((MerRequest :ctx) -> eff:Params))
-  (define (request-query-params req)
-    "Decode all URL query parameters on `req` into ONE immutable `eff:Params`."
-    (let ((q (.query req)))
-      (eff:params-from-pairs
-       (%collect-decoded-pairs (%raw-keys->coalton q) (fn (k) (request-query-param req k)) Nil))))
+  (define (request-query-params req) (ring:req-query-params (.ring-req req)))
 
   (declare request-match-params ((MerRequest :ctx) -> eff:Params))
-  (define (request-match-params req)
-    "Expose route matchdict captures on `req` as ONE immutable `eff:Params`."
-    (eff:params-from-pairs (.matchdict req)))
+  (define (request-match-params req) (ring:req-path-params (.ring-req req)))
 
   (declare request-json-body ((MerRequest :ctx) -> (eff:Effect :r MerError (List (Tuple String eff:JsonValue)))))
   (define (request-json-body req)
-    "Pyramid `request.json_body`: parse and reify a JSON object request body (415 on non-JSON, 400 on invalid JSON)."
+    "Pyramid `request.json_body`: parse and reify a JSON object body (415 on non-JSON, 400 on invalid JSON)."
     (match (request-reified-get req "mer:body:json")
       ((Some raw) (eff:eff-succeed (lisp (-> (List (Tuple String eff:JsonValue))) (raw) raw)))
       ((None)
-       (let ((ct (%ct-lower req)))
-         (if (not (%is-json-ct? ct))
+       (let ((ct (ring::%ring-ct-lower (.ring-req req))))
+         (if (not (ring::%ring-json-ct? ct))
              (eff:eff-fail (HttpUnsupportedMediaType "unsupported_media_type"))
-             (match (%parse-json-object-strict req)
-               ((Err e) (eff:eff-fail e))
-               ((Ok xs)
-                (do
-                  (_ <- (eff:eff-sync (fn () (request-reified-set req "mer:body:json" (lisp (-> eff:RawVal) (xs) xs)))))
-                  (eff:eff-succeed xs)))))))))
+             (match (request-body-string req)
+               ((Err _) (eff:eff-fail (HttpBadRequest "invalid_utf8")))
+               ((Ok raw)
+                (let ((trimmed (eff:str-trim raw)))
+                  (if (eff:str-empty? trimmed)
+                      (eff:eff-succeed Nil)
+                      (match (eff:json-parse-value 128 trimmed)
+                        ((Err _) (eff:eff-fail (HttpBadRequest "invalid_json")))
+                        ((Ok (eff:JsonObject xs))
+                         (do
+                           (_ <- (eff:eff-sync (fn () (request-reified-set req "mer:body:json"
+                                                                           (lisp (-> eff:RawVal) (xs) xs)))))
+                           (eff:eff-succeed xs)))
+                        ((Ok _) (eff:eff-fail (HttpBadRequest "invalid_json_object")))))))))))))
 
   (declare request-body-params ((MerRequest :ctx) -> (eff:Effect :r MerError eff:Params)))
   (define (request-body-params req)
-    "Parse and reify a JSON or URL-encoded form body into ONE immutable `eff:Params` (415 on unsupported media type)."
+    "Parse and reify a JSON or URL-encoded form body into `eff:Params` via `effect-ring`."
     (match (request-reified-get req "mer:body:params")
       ((Some raw) (eff:eff-succeed (lisp (-> eff:Params) (raw) raw)))
       ((None)
-       (let ((ct (%ct-lower req)))
-         (cond
-           ((%is-json-ct? ct)
-            (match (%parse-json-object-strict req)
-              ((Err e) (eff:eff-fail e))
-              ((Ok xs)
-               (match (eff:params-from-json (eff:JsonObject xs))
-                 ((Err se) (eff:eff-fail (HttpBadRequest (eff:schema-error-first-message se))))
-                 ((Ok p)
-                  (do
-                    (_ <- (eff:eff-sync (fn () (request-reified-set req "mer:body:params" (lisp (-> eff:RawVal) (p) p)))))
-                    (eff:eff-succeed p)))))))
-           ((or (%is-form-ct? ct) (eff:str-empty? ct))
-            (let* ((octs (.body req))
-                   (raw  (eff:result-or "" (eff:octets->string octs)))
-                   (eff-ct (if (eff:str-empty? ct) "application/x-www-form-urlencoded" ct))
-                   (p (eff:params-from-pairs
-                       (%collect-decoded-pairs
-                        (%raw-keys->coalton raw)
-                        (fn (k) (srv:server-form-param eff-ct octs k))
-                        Nil))))
-              (do
-                (_ <- (eff:eff-sync (fn () (request-reified-set req "mer:body:params" (lisp (-> eff:RawVal) (p) p)))))
-                (eff:eff-succeed p))))
-           (True
-            (eff:eff-fail (HttpUnsupportedMediaType "unsupported_media_type"))))))))
-
-  (declare decode-params ((eff:Schema :a) * eff:Params -> (eff:Effect :r MerError :a)))
-  (define (decode-params schema params)
-    "Decode ONE immutable `eff:Params` through ONE Malli `Schema :a`, mapping validation issues to `HttpBadRequest`."
-    (match (eff:params-decode schema params)
-      ((Ok val) (eff:eff-succeed val))
-      ((Err se) (eff:eff-fail (HttpBadRequest (eff:schema-error-first-message se))))))
-
-  (declare decode-body ((eff:Schema :a) * (MerRequest :ctx) -> (eff:Effect :r MerError :a)))
-  (define (decode-body schema req)
-    "Parse `req` body (JSON or form-urlencoded) into `eff:Params` and decode through ONE Malli `Schema :a`."
-    (do
-      (params <- (request-body-params req))
-      (decode-params schema params)))
-
-  (declare decode-query ((eff:Schema :a) * (MerRequest :ctx) -> (eff:Effect :r MerError :a)))
-  (define (decode-query schema req)
-    "Decode URL query params on `req` through ONE Malli `Schema :a`."
-    (decode-params schema (request-query-params req)))
+       (match (ring::%parse-body-to-params (.ring-req req))
+         ((Err e) (eff:eff-fail (ring-error->mer-error e)))
+         ((Ok p)
+          (do
+            (_ <- (eff:eff-sync (fn () (request-reified-set req "mer:body:params"
+                                                            (lisp (-> eff:RawVal) (p) p)))))
+            (eff:eff-succeed p)))))))
 
   (declare request-with-context-name ((MerRequest :ctx) * String -> (MerRequest :ctx)))
   (define (request-with-context-name req ctx-name)
@@ -641,41 +585,10 @@
              (effect-internal:ffi-runtime-counter-get raw name))))))))
 
 ;;; ---------------------------------------------------------------------------
-;;; Data-Driven Keyword Request Constructor (`mer:req`)
+;;; Data-Driven Keyword Request & Env Constructors (`mer:req`, `mer:mer-env`)
 ;;; ---------------------------------------------------------------------------
 
 (cl:eval-when (:compile-toplevel :load-toplevel :execute)
-  (cl:defun %req-header-key->string (k)
-    (cl:cond
-      ((cl:stringp k) k)
-      ((cl:keywordp k)
-       (cl:case k
-         (:cookie          "Cookie")
-         (:host            "Host")
-         (:origin          "Origin")
-         (:accept-language "Accept-Language")
-         (:x-csrf-token    "X-CSRF-Token")
-         (:content-type    "Content-Type")
-         (:authorization   "Authorization")
-         (:accept          "Accept")
-         (:traceparent     "traceparent")
-         (cl:otherwise     (cl:string-downcase (cl:symbol-name k)))))
-      (cl:t (cl:error "mer:req header key must be a keyword or string, got ~S" k))))
-
-  (cl:defun %req-method->expr (m)
-    (cl:if (cl:keywordp m)
-           (cl:case m
-             (:get     'srv:MethodGet)
-             (:post    'srv:MethodPost)
-             (:put     'srv:MethodPut)
-             (:patch   'srv:MethodPatch)
-             (:delete  'srv:MethodDelete)
-             (:head    'srv:MethodHead)
-             (:options 'srv:MethodOptions)
-             (:any     'srv:MethodAny)
-             (cl:otherwise (cl:error "Unknown HTTP method keyword ~S in mer:req" m)))
-           m))
-
   (cl:defun %req-pair-list-p (form)
     (cl:and (cl:consp form)
             (cl:every (cl:lambda (entry)
@@ -685,15 +598,15 @@
                                        (cl:stringp (cl:car entry)))))
                       form))))
 
-(cl:defmacro req (method path cl:&rest opts)
-  "Data-driven keyword constructor for `MerRequest`:
-     (mer:req :post \"/en/orders\"
+(cl:defmacro mer-req (method path cl:&rest opts)
+  "Data-driven keyword constructor for `MerRequest` built directly on `ring:req`:
+     (mer:mer-req :post \"/en/orders\"
        :route :create-order
-       :headers ((:cookie cookie) (:host \"cafe.mandrill.test\"))
-       :matchdict ((:lang \"en\"))
+       :headers (:cookie cookie :host \"cafe.mandrill.test\")
+       :path-params ((:lang \"en\"))
        :context root)"
   (cl:unless (cl:evenp (cl:length opts))
-    (cl:error "mer:req requires an even keyword plist after METHOD and PATH, got ~S" opts))
+    (cl:error "mer:mer-req requires an even keyword plist after METHOD and PATH, got ~S" opts))
   (cl:let ((req-id 0) (route-id 0) (route "") (query "")
            (headers 'coalton:Nil) (body '(eff:octets-empty))
            (matchdict 'coalton:Nil) (nonce "") (locale "en-US")
@@ -704,22 +617,18 @@
         (:route-id  (cl:setf route-id v))
         (:route     (cl:setf route (cl:if (cl:keywordp v) (cl:string-downcase (cl:symbol-name v)) v)))
         (:query     (cl:setf query v))
-        (:headers
-         (cl:setf headers
-                  (cl:cond
-                    ((cl:or (cl:null v) (cl:eq v 'coalton:Nil)) 'coalton:Nil)
-                    ((%req-pair-list-p v)
-                     `(coalton:make-list
-                       ,@(cl:mapcar (cl:lambda (pair)
-                                      `(srv:make-header-pair ,(%req-header-key->string (cl:first pair))
-                                                             ,(cl:second pair)))
-                                    v)))
-                    (cl:t v))))
+        (:headers   (cl:setf headers (ri:normalize-header-pairs-form v)))
         (:body      (cl:setf body (cl:if (cl:stringp v) `(eff:octets-from-string ,v) v)))
-        (:matchdict
+        (:path-params
          (cl:setf matchdict
                   (cl:cond
                     ((cl:or (cl:null v) (cl:eq v 'coalton:Nil)) 'coalton:Nil)
+                    ((cl:and (cl:consp v) (cl:keywordp (cl:first v)))
+                     `(coalton:make-list
+                       ,@(cl:loop :for (pk pv) :on v :by #'cl:cddr
+                                  :collect `(coalton-prelude:Tuple
+                                             ,(cl:substitute #\_ #\- (cl:string-downcase (cl:symbol-name pk)))
+                                             ,pv))))
                     ((%req-pair-list-p v)
                      `(coalton:make-list
                        ,@(cl:mapcar (cl:lambda (pair)
@@ -731,48 +640,13 @@
                                     v)))
                     (cl:t v))))
         (:nonce     (cl:setf nonce v))
-        (:locale    (cl:setf locale v))
+        (:locale    (cl:setf locale (cl:if (cl:keywordp v) (web:canonicalize-bcp47-keyword v) v)))
         (:trace-hi  (cl:setf trace-hi v))
         (:trace-lo  (cl:setf trace-lo v))
         (:context   (cl:setf context v))
-        (cl:otherwise (cl:error "Unknown mer:req option ~S" k))))
-    `(%make-mer-request ,req-id ,route-id ,route ,(%req-method->expr method) ,path ,query
+        (cl:otherwise (cl:error "Unknown mer:mer-req option ~S" k))))
+    `(%make-mer-request ,req-id ,route-id ,route ,(ri:ring-method-keyword->expr method) ,path ,query
                         ,headers ,body ,matchdict ,nonce ,locale ,trace-hi ,trace-lo ,context)))
-
-(cl:defmacro resp (cl:&rest opts)
-  "Data-driven Clojure/Malli builder for `MerResponse`:
-     (mer:resp :status 201 :content-type \"text/plain; charset=utf-8\" :headers ((:x-a \"1\")) :body \"ok\")
-     (mer:resp 200 \"ok\")"
-  (cl:if (cl:and (cl:= (cl:length opts) 2) (cl:not (cl:keywordp (cl:first opts))))
-         `(response-text ,(cl:first opts) ,(cl:second opts))
-         (cl:progn
-           (cl:unless (cl:evenp (cl:length opts))
-             (cl:error "mer:resp requires an even keyword plist (or positional status body), got ~S" opts))
-           (cl:let ((status 200)
-                    (ctype "text/plain; charset=utf-8")
-                    (hdrs 'coalton:Nil)
-                    (body '(eff:octets-empty))
-                    (flags 'srv:+response-flag-none+))
-             (cl:loop :for (k v) :on opts :by #'cl:cddr :do
-               (cl:case k
-                 (:status       (cl:setf status v))
-                 (:content-type (cl:setf ctype v))
-                 (:headers
-                  (cl:setf hdrs
-                           (cl:cond
-                             ((cl:or (cl:null v) (cl:eq v 'coalton:Nil)) 'coalton:Nil)
-                             ((%req-pair-list-p v)
-                              `(coalton:make-list
-                                ,@(cl:mapcar (cl:lambda (pair)
-                                               `(srv:make-header-pair
-                                                 ,(%req-header-key->string (cl:first pair))
-                                                 ,(cl:second pair)))
-                                             v)))
-                             (cl:t v))))
-                 (:body  (cl:setf body (cl:if (cl:stringp v) `(eff:octets-from-string ,v) v)))
-                 (:flags (cl:setf flags v))
-                 (cl:otherwise (cl:error "Unknown mer:resp option ~S (allowed: :status :content-type :headers :body :flags)" k))))
-             `(%make-mer-response ,status ,ctype ,hdrs ,body ,flags)))))
 
 (cl:defmacro mer-env (cl:&rest opts)
   "Data-driven Clojure/Malli builder for `MerEnv`:

@@ -123,14 +123,19 @@
     (let ((resp (match handler-exit
                   ((eff:Succeeded ok-resp)       (mer:run-response-callbacks req ok-resp))
                   ((eff:Failed mer-err)          (mer:run-response-callbacks req (mer:mer-error->response mer-err)))
-                  ((eff:Defected msg)            (mer:response-error 500 msg))
-                  ((eff:Interrupted)             (mer:response-error 503 "Request interrupted"))
-                  ((eff:FinalizationFailed msg)  (mer:response-error 500 msg)))))
+                  ((eff:Defected msg)            (ring:response :status 500 :body msg))
+                  ((eff:Interrupted)             (ring:response :status 503 :body "Request interrupted"))
+                  ((eff:FinalizationFailed msg)  (ring:response :status 500 :body msg)))))
       (eff:eff-ensuring
-       (mer:commit-mer-response req-id resp)
+       (eff:eff-void (mer:commit-mer-response req-id resp))
        (eff:eff-sync (fn () (mer:run-finished-callbacks req))))))
 
-  (declare test-dispatch-synthetic (eff:HasRuntime :r => TestRequestSpec * UFix * UFix * ((mer:MerRequest :ctx) -> (eff:Effect :r mer:MerError mer:MerResponse)) * :ctx -> (eff:Effect :r srv:ServerError srv:SyntheticResponse)))
+  (declare test-dispatch-synthetic
+           ((eff:HasRuntime :r) (eff:HasHtml :r)
+            => TestRequestSpec * UFix * UFix
+               * ((mer:MerRequest :ctx) -> (eff:Effect :r mer:MerError (ring:RingResponse :r)))
+               * :ctx
+            -> (eff:Effect :r srv:ServerError srv:SyntheticResponse)))
   (define (test-dispatch-synthetic spec headers-capacity body-capacity handler initial-ctx)
     (do
       (_ <- (eff:require (> headers-capacity 0)
@@ -224,7 +229,7 @@
               (eff:err->string (%grant-role-claims uid claims))
               (eff:eff-succeed (Some uid)))
             (eff:eff-succeed None)))
-      (let login-req = (mer:req :post "/auth/login" :route :identity-login))
+      (let login-req = (mer:mer-req :post "/auth/login" :route :identity-login))
       (hdrs <- (eff:err->string (mer:policy-remember pol login-req email password)))
       (let cookie = (mer:first-set-cookie-pair hdrs))
       (resolved-uid <-
@@ -232,7 +237,7 @@
           ((Some u) (eff:eff-succeed u))
           ((None)
            (do
-             (let chk-req = (mer:req :get "/" :headers ((:cookie cookie))))
+             (let chk-req = (mer:mer-req :get "/" :headers ((:cookie cookie))))
              (uid-opt <- (eff:err->string (mer:policy-authenticated-userid pol chk-req)))
              (eff:eff-from-optional (fn () "test-login!: session cookie did not resolve user") uid-opt)))))
       (eff:eff-succeed (Tuple cookie resolved-uid))))
@@ -240,5 +245,5 @@
   (declare %test-mint-csrf
            (eff:RawVal * String * String * String -> (eff:Effect mer:MerEnv String String)))
   (define (%test-mint-csrf _budget cookie target-method target-uri)
-    (let ((req (mer:req :post target-uri :headers ((:cookie cookie)))))
+    (let ((req (mer:mer-req :post target-uri :headers ((:cookie cookie)))))
       (eff:err->string (mer:get-csrf-token req target-method target-uri)))))

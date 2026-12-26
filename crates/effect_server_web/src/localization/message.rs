@@ -528,6 +528,54 @@ impl Template {
             parts: parts.into(),
         })
     }
+    /// Parse `{name}` with doubled brace escapes for dynamically-keyed catalogs whose placeholder
+    /// names are discovered at load time (preserving exact brace-escape validation).
+    ///
+    /// # Errors
+    /// Returns `LocalizationError::Template` on malformed braces, empty placeholders, or invalid characters.
+    pub fn parse_dynamic(text: &str) -> Result<Self, LocalizationError> {
+        if !text.contains(['{', '}']) {
+            let parts = if text.is_empty() {
+                Arc::from([])
+            } else {
+                Arc::from([Part::Text(Arc::from(text))])
+            };
+            return Ok(Self { parts });
+        }
+        let mut fields: Vec<&str> = Vec::new();
+        let mut rest = text;
+        while let Some(pos) = rest.find(['{', '}']) {
+            let Some(after) = rest.get(pos..) else {
+                break;
+            };
+            if let Some(tail) = after.strip_prefix("{{") {
+                rest = tail;
+            } else if let Some(tail) = after.strip_prefix("}}") {
+                rest = tail;
+            } else if let Some(open) = after.strip_prefix('{') {
+                let Some((field, tail)) = open.split_once('}') else {
+                    return Err(LocalizationError::Template("unclosed placeholder".into()));
+                };
+                if field.is_empty()
+                    || !field
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+                {
+                    return Err(LocalizationError::Template("invalid placeholder".into()));
+                }
+                if !fields.contains(&field) {
+                    fields.push(field);
+                }
+                rest = tail;
+            } else {
+                return Err(LocalizationError::Template(
+                    "unmatched closing brace".into(),
+                ));
+            }
+        }
+        Self::parse(text, &fields)
+    }
+
     /// Render only the already checked typed argument list under explicit culture
     /// and a caller-supplied byte bound. No raw template execution fallback exists.
     ///
@@ -549,7 +597,10 @@ impl Template {
 
     /// Write validated literal and named-field operations through the checked
     /// append destination while enforcing the aggregate output byte ceiling.
-    pub(super) fn write(
+    ///
+    /// # Errors
+    /// Returns argument-formatting or byte-limit errors.
+    pub fn write(
         &self,
         arguments: &impl ArgumentList,
         culture: &super::CultureId,

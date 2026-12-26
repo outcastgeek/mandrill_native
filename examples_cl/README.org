@@ -1,30 +1,39 @@
 #+title: Mandrill Common Lisp + Coalton Reference Examples (~examples_cl/~)
-#+subtitle: Actionable Runbooks, Route Maps, & End-to-End Verification Playbooks
+#+subtitle: Actionable Runbooks, Route Maps, & End-to-End Verification Playbooks for All 4 Standalone Apps
 #+options: toc:3 num:nil
 
 * Overview
 
-=examples_cl/= contains three progressive, production-grade reference applications built on [[file:../cl/README.org][cl/mer]] (SBCL 2.6.11+ + Coalton 0.2 + Rust =libmandrill_runtime=).
+=examples_cl/= contains four progressive, production-grade reference applications built on [[file:../cl/README.org][cl/]] (SBCL 2.6.11+ + Coalton 0.2 + Rust =libmandrill_runtime=):
 
-All three applications pass [[file:../cl/tests/trivium-gate.lisp][cl/tests/trivium-gate.lisp]] with *0 violations*, compile with *0 SBCL/Coalton warnings*, build into standalone executables under =dist/bin/=, and pass 0-leak teardown audits:
+1. *~ring_hello~* — Standalone Ring Spec 1.5.1 + Fast-Twitch HTTP, JSON, HTML, SSE, & WebSocket server on ~cl/effect_ring/~ (zero MER dependency).
+2. *~mer_hello~* — Minimal (~30 LOC) Pyramid Hello World on ~cl/mer/~ with bare Ring response maps & compile-time reverse URLs.
+3. *~mer_traversal_cms~* — Hierarchical Turso MVCC Wiki CMS with Pyramid traversal, child-to-root ACL lineage, MultiView negotiation, DSD Suspense, AND live mounted ~cms:mer-extension~ at =/admin/cms=.
+4. *~full_stack_cafe~* — Full multi-locale (=en-US=, =fr=, =fr-CA=) coffeehouse storefront, barista counter with live Datastar SSE & WebSockets, 3-slot SQL DSD Suspense, and 10 live ~identity_rs~ RBAC admin endpoints.
 
-- *Zero hardcoded HTML or JSON strings*: typed =def-html= / =def-page= / =def-suspense-page= (=effect-html= + =@ui-sdk/web=) and typed =def-record= / =def-schema= + Rust =JsonWriter=.
-- *Zero manual URL concatenation*: compile-time checked reverse URLs (=url-path=, =url-for=) and Vite manifest URLs (=asset-url=).
-- *Explicit CLI separation*: =migrate=, =migrate-down=, =migrate-recover=, =seed=, and =serve= are strictly explicit subcommands; =serve= never runs implicit migrations or seeds.
+All four applications pass [[file:../cl/tests/trivium-gate.lisp][cl/tests/trivium-gate.lisp]] with *0 violations*, compile with *0 SBCL/Coalton warnings*, build into standalone executables under =dist/bin/=, and pass 0-leak teardown audits:
 
-** Feature Comparison Matrix
+- *Zero hardcoded HTML or JSON strings* :: Typed =def-html= / =def-page= / =html-suspense= (=effect-html= + =@ui-sdk/web=) and typed =def-record= / =def-schema= + Rust =JsonWriter=.
+- *Zero manual URL concatenation* :: Compile-time checked reverse URLs (=url-path=, =url-for=, =mer:route-pattern=) and Vite manifest URLs (=asset-url=).
+- *Ring-idiomatic data-driven responses* :: Bare keywordized Ring response maps (=:status=, =:headers=, =:body=, =:html=, =:json=, =:suspense=, =:sse=, =:redirect=, =:ws-listener=), universal =get=/=get-in=/=assoc=/=assoc-in=/=dissoc=, Ring destructuring, and transparent =<-= error lifting.
+- *Explicit CLI separation* :: =migrate=, =migrate-down=, =migrate-recover=, =seed=, and =serve= are strictly explicit subcommands; =serve= never runs implicit migrations or seeds.
 
-| Feature                                | ~mer_hello~               | ~mer_traversal_cms~                                     | ~full_stack_cafe~                                                                      |
-|----------------------------------------+---------------------------+---------------------------------------------------------+----------------------------------------------------------------------------------------|
-| Source size                            | 1 app file (about 30 LOC) | 7 source files                                          | 11 source files                                                                        |
-| Standalone binary                      | =dist/bin/mer_hello=      | =dist/bin/mer_traversal_cms=                            | =dist/bin/full_stack_cafe=                                                             |
-| Budgeted partitions                    | =server=, =html=          | =server=, =html=, =sql=, =identity=, =web=, =cms=       | =server=, =html=, =sql=, =identity=, =web=, =otel=, =tracing=                          |
-| Turso MVCC SQL & reversible migrations | —                         | Yes (=*cms-migrations*=)                                | Yes (=*cafe-migrations*=, native =DROP COLUMN=)                                        |
-| =identity_rs= Auth / RBAC / CSRF       | —                         | Sessions, ACLs, CSRF                                    | Full RBAC, step-up password, =ConcurrencyStamp=, 10 admin APIs                         |
-| Routing paradigm                       | URL dispatch              | Hybrid URL + SQL Resource-Tree Traversal (=@@viewname=) | Multi-locale URL dispatch (=/{lang}/...=) + MultiView exceptions                       |
-| Renderers & Streaming                  | Typed HTML, Text          | HTML, JSON, custom =:markdown=, DSD Suspense            | =@ui-sdk/web= HTML, JSON, 3-slot SQL DSD Suspense, Datastar SSE, WebSockets            |
-| i18n & Observability                   | —                         | —                                                       | =en-US= / =fr= / =fr-CA= (=PinnedCatalog= + =hreflang=), probes, Prometheus =/metrics= |
-| Frontend client bundle                 | None                      | Vite + TypeScript + =@ui-sdk/web=                       | Vite + TypeScript + =@ui-sdk/web= (customizer, order bag, WebMCP agent)                |
+** Reference App Comparison
+
+- *~ring_hello~ (=dist/bin/ring_hello=)* :: Standalone ~cl/effect_ring/~ app (zero MER dependency). Partitions: =server=, =html=. Features: Ring Spec 1.5.1 + Fast-Twitch middleware extras (=wrap-request-id=, =wrap-x-headers=, =wrap-content-length=, =wrap-default-charset=, =wrap-method-override=, =wrap-nested-params=, =wrap-request-size-limit=, =wrap-cache-policy=), =ring:def-routes= with scoped =:context= middleware, bare keywordized HTML/JSON/text response maps, Malli =:body= destructuring, Server-Sent Events (=:sse=), and Ring SPEC §3 WebSockets (=:ws-listener=).
+- *~mer_hello~ (=dist/bin/mer_hello=)* :: Minimal Pyramid ~cl/mer/~ app (~30 LOC). Partitions: =server=, =html=. Features: =def-app=, verified =:budget=, typed HTML, compile-time =url-path=, bare Ring response maps, =get-in=.
+- *~mer_traversal_cms~ (=dist/bin/mer_traversal_cms=)* :: Hierarchical Wiki + live Admin CMS (8 source files). Partitions: =server=, =html=, =sql=, =identity=, =web=, =cms=. Features: Turso MVCC =*cms-migrations*=, hybrid URL + SQL traversal (=@@viewname=, =X-Vhm-Root=), child-to-root ACLs, HTML / custom =:markdown= / JSON MultiViews, HTML5 DSD Suspense, Vite + =@ui-sdk/web= frontend, AND live mounted =cms:mer-extension= at =/admin/cms= backed by Turso =cms_nodes= + =cms_revisions=.
+- *~full_stack_cafe~ (=dist/bin/full_stack_cafe=)* :: Multi-locale coffeehouse + RBAC admin portal (11 source files). Partitions: =server=, =html=, =sql=, =identity=, =web=, =otel=, =tracing=. Features: Turso MVCC (native =DROP COLUMN=), 3-locale BCP-47 =PinnedCatalog= (=en-US=, =fr=, =fr-CA=), step-up password + =ConcurrencyStamp= + 10 RBAC admin APIs, 3-slot SQL DSD Suspense, Ring =(:sse ...)= Datastar streams, RFC 6455 =/ws/pickup-queue=, availability probes, and Prometheus =/metrics=.
+
+* Bootstrap (~examples_cl/bootstrap.lisp~)
+
+Use the examples bootstrap for interactive REPL/SLY/SLIME work without repeating ASDF paths:
+
+#+begin_src lisp
+(load "examples_cl/bootstrap.lisp")
+(examples-bootstrap:load-app :ring-hello)
+;; or :mer-hello / :mer-traversal-cms / :full-stack-cafe
+#+end_src
 
 * Quick Start (Build, Smoke-Test, & Gate)
 
@@ -33,27 +42,19 @@ Run from the repository root (ensure native shared libraries exist in =dist/lib/
 ** 1. Run All Zero-Port Smoke Suites (No Ports Bound)
 
 #+begin_src sh
+sbcl --non-interactive --load examples_cl/ring_hello/smoke-test.lisp
 sbcl --non-interactive --load examples_cl/mer_hello/smoke-test.lisp
 sbcl --non-interactive --load examples_cl/mer_traversal_cms/smoke-test.lisp
 sbcl --non-interactive --load examples_cl/full_stack_cafe/smoke-test.lisp
 #+end_src
 
-** 2. Build & Smoke-Test All Three Standalone Executables
-
-Using SBCL directly:
+** 2. Build & Smoke-Test All Four Standalone Executables
 
 #+begin_src sh
+sbcl --non-interactive --load examples_cl/ring_hello/build.lisp        && ./dist/bin/ring_hello --smoke
 sbcl --non-interactive --load examples_cl/mer_hello/build.lisp         && ./dist/bin/mer_hello --smoke
 sbcl --non-interactive --load examples_cl/mer_traversal_cms/build.lisp && ./dist/bin/mer_traversal_cms --smoke
 sbcl --non-interactive --load examples_cl/full_stack_cafe/build.lisp   && ./dist/bin/full_stack_cafe --smoke
-#+end_src
-
-Or via the pure Zig build orchestrator (=zig build cl-app= invokes =sbcl= on =examples_cl/<app>/build.lisp=):
-
-#+begin_src sh
-zig build cl-app -Dapp=mer_hello
-zig build cl-app -Dapp=mer_traversal_cms
-zig build cl-app -Dapp=full_stack_cafe
 #+end_src
 
 ** 3. Run the Strict Workspace Gate
@@ -62,180 +63,173 @@ zig build cl-app -Dapp=full_stack_cafe
 sbcl --non-interactive --load cl/tests/trivium-gate.lisp -- --all
 #+end_src
 
-* Example 1: MER Hello (~examples_cl/mer_hello/~)
+* Example 1: Ring Hello (~examples_cl/ring_hello/~)
 
-A minimal (about 30 LOC) Pyramid application proving zero-ceremony readability on ~cl/mer~.
+A standalone Ring Spec 1.5.1 + Fast-Twitch application built directly on ~cl/effect_ring/~ with zero MER dependency.
 
 ** File Map
 
-| File            | Responsibility                                                                        |
-|-----------------+---------------------------------------------------------------------------------------|
-| [[file:mer_hello/mer-hello.asd][mer-hello.asd]]   | ASDF system (=mer-hello=).                                                            |
-| [[file:mer_hello/app.lisp][app.lisp]]        | =def-app *hello-app*=, =def-html hello-page=, =home= & =hello= handlers.              |
-| [[file:mer_hello/smoke-test.lisp][smoke-test.lisp]] | Zero-port synthetic HTTP verification & 0-leak teardown assertion.                    |
-| [[file:mer_hello/build.lisp][build.lisp]]      | Standalone binary builder (=dist/bin/mer_hello=, defaults to =--smoke= with no args). |
+- [[file:ring_hello/ring-hello.asd][ring-hello.asd]] :: ASDF system (=ring-hello=, depends only on =effect-ring=, =effect=, =effect-html=).
+- [[file:ring_hello/app.lisp][app.lisp]] :: =ring:def-ring-package=, verified =ring-hello-budget=, =ring:def-handler= (HTML, text, JSON with =:body= Malli destructuring, SSE, WebSocket), =ring:def-middleware=, =ring:def-routes= with scoped =:context=, and Fast-Twitch extras.
+- [[file:ring_hello/smoke-test.lisp][smoke-test.lisp]] :: Zero-port =ring:with-test-server= + =ring:expect-http= smoke suite (0 leaks audited).
+- [[file:ring_hello/build.lisp][build.lisp]] :: Standalone binary builder (=dist/bin/ring_hello=).
 
 ** Routes
 
-| Route    | Method | Path            | Response                                                                                        |
-|----------+--------+-----------------+-------------------------------------------------------------------------------------------------|
-| =:home=  | =GET=  | =/=             | Typed HTML greeting with compile-time reverse link to =/hello/world= and =X-Greet-Link= header. |
-| =:hello= | =GET=  | =/hello/{name}= | =text/plain= greeting (=Hello, <name>!=).                                                       |
+- *~GET /~ (=:home=)* :: Typed HTML page using bare =(:status 200 :html ...)= with compile-time reverse links, =X-Request-ID=, and =X-Headers=.
+- *~GET /hello/{who}~ (=:greet=)* :: Text greeting reading =(get-in req (:path-params :who) "world")=, =Content-Length=, =default-charset=, and =ETag=/=304=.
+- *~POST /echo~ (=:echo=)* :: JSON endpoint using Ring =(:body (inp echo-input-schema) :as req)= destructuring, =wrap-request-size-limit= (=413=), and bare =(:status 201 :json ...)=.
+- *~ANY /api/profile~ (=:api-profile=)* :: Scoped =(:context "/api" :middleware (wrap-api-scope-tag) ...)= endpoint showcasing =wrap-nested-params=, =wrap-method-override=, and =X-Request-ID= correlation.
+- *~GET /events~ (=:events=)* :: Server-Sent Events stream using bare =(:sse (fn (sse) ...))=.
+- *~GET /ws/echo~ (=:ws-echo=)* :: Ring SPEC §3 WebSocket echo using bare =(:ws-listener (ws-listener :on-message ...))=.
 
 ** Live Runbook & ~curl~ Verification
 
 #+begin_src sh
-# Build & start live server
-sbcl --non-interactive --load examples_cl/mer_hello/build.lisp
-./dist/bin/mer_hello serve --bind 127.0.0.1:18081
+sbcl --non-interactive --load examples_cl/ring_hello/build.lisp
+./dist/bin/ring_hello serve --bind 127.0.0.1:18080
 
 # In another terminal:
+curl -i http://127.0.0.1:18080/
+curl -i http://127.0.0.1:18080/hello/Ring
+curl -i -H "Content-Type: application/json" -d '{"message":"hello"}' http://127.0.0.1:18080/api/echo
+curl -i http://127.0.0.1:18080/events
+#+end_src
+
+* Example 2: MER Hello (~examples_cl/mer_hello/~)
+
+A minimal (~30 LOC) Pyramid application on ~cl/mer/~ showcasing bare Ring response maps and compile-time reverse URLs.
+
+** File Map
+
+- [[file:mer_hello/mer-hello.asd][mer-hello.asd]] :: ASDF system (=mer-hello=).
+- [[file:mer_hello/app.lisp][app.lisp]] :: =def-app *hello-app*=, =def-html hello-page=, =home= & =hello= handlers.
+- [[file:mer_hello/smoke-test.lisp][smoke-test.lisp]] :: Zero-port synthetic HTTP verification & 0-leak teardown assertion.
+- [[file:mer_hello/build.lisp][build.lisp]] :: Standalone binary builder (=dist/bin/mer_hello=).
+
+** Routes & Live Runbook
+
+- *~GET /~ (=:home=)* :: Typed HTML greeting with compile-time reverse link to =/hello/world= and =X-Greet-Link= header.
+- *~GET /hello/{name}~ (=:hello=)* :: =text/plain= greeting (=Hello, <name>!=).
+
+#+begin_src sh
+sbcl --non-interactive --load examples_cl/mer_hello/build.lisp
+./dist/bin/mer_hello serve --bind 127.0.0.1:18081
 curl -i http://127.0.0.1:18081/
 curl -i http://127.0.0.1:18081/hello/Mandrill
 #+end_src
 
-* Example 2: MER Traversal CMS (~examples_cl/mer_traversal_cms/~)
+* Example 3: MER Traversal CMS (~examples_cl/mer_traversal_cms/~)
 
-A Pyramid-style hierarchical Wiki CMS demonstrating SQL-backed resource-tree traversal, per-node ACL lineage, MultiView content negotiation (~HTML~ / ~Markdown~ / ~JSON~), a custom ~:markdown~ ~NamedRenderer~, a tween + ~BeforeRender~ subscriber, Turso MVCC revision history/rollback, HTML5 DSD Suspense streaming, Vite assets, and ~cms:mer-extension~ inclusion.
+A Pyramid-style hierarchical Wiki CMS demonstrating SQL-backed resource-tree traversal, per-node ACL lineage, MultiView content negotiation (=HTML= / custom =:markdown= / =JSON=), a tween + =BeforeRender= subscriber, Turso MVCC revision history/rollback, HTML5 DSD Suspense streaming, Vite assets, AND a live Turso-backed =cms:mer-extension= admin mounted at =/admin/cms=.
 
 ** File Map
 
-| File                         | Responsibility                                                                                                                                                                         |
-|------------------------------+----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| [[file:mer_traversal_cms/mer-traversal-cms.asd][mer-traversal-cms.asd]]        | ASDF system (=mer-traversal-cms=).                                                                                                                                                     |
-| [[file:mer_traversal_cms/package.lisp][package.lisp]]                 | App package & compile-time checked =def-vite-manifest *cms-vite*=.                                                                                                                     |
-| [[file:mer_traversal_cms/migrations.lisp][migrations.lisp]]              | Reversible Turso MVCC schema migrations (=*cms-migrations*=).                                                                                                                          |
-| [[file:mer_traversal_cms/domain.lisp][domain.lisp]]                  | Verified Turso SQL queries (=def-turso-query=), ACL helpers, and idempotent =seed-cms-data!=.                                                                                          |
-| [[file:mer_traversal_cms/markdown.lisp][markdown.lisp]]                | Pure typed Markdown -> =effect-html= compiler (headings, lists, blockquotes, fenced code, inline code/bold/italic).                                                                    |
-| [[file:mer_traversal_cms/app.lisp][app.lisp]]                     | Single-source-of-truth =def-app *cms-app*= + =mer-cli:def-cli cms=.                                                                                                                    |
-| [[file:mer_traversal_cms/views.lisp][views.lisp]]                   | Typed =@ui-sdk/web= HTML views & DSD Suspense stream page.                                                                                                                             |
-| [[file:mer_traversal_cms/handlers.lisp][handlers.lisp]]                | Malli input schemas, custom ~:markdown~ renderer, ~cms-headers-tween~, ~cms-before-render~, SQL ~cms-traverse~, MultiView & named-view handlers, styled ~404~ / ~403~ exception views. |
-| [[file:mer_traversal_cms/client/][client/]] & [[file:mer_traversal_cms/public/][public/]]            | Vite/TypeScript frontend source, Vitest tests, and built fingerprinted static assets.                                                                                                  |
-| [[file:mer_traversal_cms/smoke-test.lisp][smoke-test.lisp]] & [[file:mer_traversal_cms/build.lisp][build.lisp]] | 11-check zero-port smoke suite & standalone binary builder (=dist/bin/mer_traversal_cms=).                                                                                             |
+- [[file:mer_traversal_cms/mer-traversal-cms.asd][mer-traversal-cms.asd]] :: ASDF system (=mer-traversal-cms=).
+- [[file:mer_traversal_cms/package.lisp][package.lisp]] :: =def-app-package= with =:context CmsContext= (eliminating repeated request type annotations).
+- [[file:mer_traversal_cms/migrations.lisp][migrations.lisp]] :: Reversible Turso MVCC schema migrations (=*cms-migrations*=) & compile-time checked =def-vite-manifest *cms-vite*=.
+- [[file:mer_traversal_cms/domain.lisp][domain.lisp]] :: Verified Turso SQL queries (=def-turso-query=), ACL helpers, and idempotent =seed-cms-data!= (including =cms:pages:*= RBAC claims).
+- [[file:mer_traversal_cms/markdown.lisp][markdown.lisp]] :: Pure typed Markdown -> =effect-html= compiler.
+- [[file:mer_traversal_cms/app.lisp][app.lisp]] :: Single-source-of-truth =def-app *cms-app*= (wiring live =cms:mer-extension= at =/admin/cms=) + =mer-cli:def-cli cms=.
+- [[file:mer_traversal_cms/cms-admin.lisp][cms-admin.lisp]] :: Declarative =contentmgmt2= =cms:cms-resource= (per-field =:form= widgets, filters, detail sections, sitemap) + live Turso =cms:store-handlers= (=with-cms-tx=).
+- [[file:mer_traversal_cms/views.lisp][views.lisp]] :: Typed =@ui-sdk/web= HTML views (with reverse-URL =Admin CMS= nav link) & DSD Suspense stream page.
+- [[file:mer_traversal_cms/handlers.lisp][handlers.lisp]] :: Malli input schemas, custom =:markdown= renderer, =cms-headers-tween=, =cms-before-render=, SQL =cms-traverse=, MultiView & named-view handlers, bare =(:suspense ...)=, styled =404= / =403= exception views.
+- [[file:mer_traversal_cms/client/][client/]] & [[file:mer_traversal_cms/public/][public/]] :: Vite/TypeScript frontend source, Vitest tests, and built fingerprinted static assets.
+- [[file:mer_traversal_cms/smoke-test.lisp][smoke-test.lisp]] & [[file:mer_traversal_cms/build.lisp][build.lisp]] :: 12-check zero-port smoke suite (covering both Wiki traversal AND live =/admin/cms/*= CRUD/RBAC/SSE/422) & standalone binary builder (=dist/bin/mer_traversal_cms=).
 
 ** Routes & MultiViews
 
-| Route                        | Method     | Path / Named View                                                 | Auth / Negotiation                                                                                      |
-|------------------------------+------------+-------------------------------------------------------------------+---------------------------------------------------------------------------------------------------------|
-| ~:home~                      | ~GET~      | ~/~                                                               | Public; styled CMS workspace home + wiki tree + recent revisions.                                       |
-| ~:login~ / ~:logout~         | ~GET/POST~ | ~/login~, ~/logout~                                               | Public login (~identity_rs~ session cookie); CSRF-protected logout.                                     |
-| ~:search~                    | ~GET~      | ~/search?q=<term>~                                                | Public MultiView: ~Accept: text/html~ vs ~Accept: application/json~.                                    |
-| =:stream=                    | =GET=      | =/stream=                                                         | Public HTTP-streamed HTML5 Declarative Shadow DOM Suspense revision feed.                               |
-| =:wiki-traverse=             | =GET=      | =/wiki/= and =/wiki/<folder>/<slug>=                              | =:view= ACL; MultiView: =text/html=, =text/markdown= (custom =:markdown= renderer), =application/json=. |
-| =:wiki-traverse= named views | =GET/POST= | =/wiki/.../@@edit=, =@@new=, =@@history=, =@@restore=, =@@delete= | ACL-gated (=:view=, =:edit=, =:delete=) + CSRF-protected Turso MVCC mutations.                          |
-| =cms:mer-extension=          | —          | =/admin/cms/...=                                                  | Included Rust =effect_cms= extension module.                                                            |
+- *~GET /~ (=:home=)* :: Public; styled CMS workspace home + wiki tree + recent revisions + Admin CMS link.
+- *~GET/POST /login~, ~POST /logout~* :: Public login (=identity_rs= session cookie); CSRF-protected logout.
+- *~GET /search?q=<term>~ (=:search=)* :: Public MultiView: =Accept: text/html= vs =Accept: application/json=.
+- *~GET /stream~ (=:stream=)* :: Public HTTP-streamed HTML5 Declarative Shadow DOM Suspense revision feed.
+- *~GET /wiki/~ & ~/wiki/<folder>/<slug>~ (=:wiki-traverse=)* :: =:view= ACL; MultiView: =text/html=, =text/markdown= (custom =:markdown= renderer), =application/json=.
+- *~GET/POST /wiki/.../@@edit~, ~@@new~, ~@@history~, ~@@restore~, ~@@delete~* :: ACL-gated (=:view=, =:edit=, =:delete=) + CSRF-protected Turso MVCC mutations.
+- *~/admin/cms~, ~/admin/cms/sitemap.xml~, ~/admin/cms/pages/*~ (=cms:mer-extension=)* :: Live Turso-backed =effect_cms= admin dashboard, public sitemap, list + Datastar SSE (=?patch=replace=), =@ui-sdk/web= forms with 422 validation rehydration, detail, edit, update, and admin-only delete.
 
-** Seeded Demo Accounts (=seed-cms-data!=)
+** Seeded Demo Accounts (~seed-cms-data!~)
 
-| Username | Password         | Role / Effective Permissions                                             |
-|----------+------------------+--------------------------------------------------------------------------|
-| =viewer= | =Viewer-Demo-1!= | Read public & viewer-scoped wiki pages (=:view=).                        |
-| =editor= | =Editor-Demo-1!= | View, create, edit, and restore wiki revisions (=:view=, =:edit=).       |
-| =admin=  | =Admin-Demo-1!=  | Full wiki administration including delete (=:view=, =:edit=, =:delete=). |
+- *=viewer= / =Viewer-Demo-1!=* :: Read public & viewer-scoped wiki pages (=:view=). Denied =/admin/cms/pages= (=403=).
+- *=editor= / =Editor-Demo-1!=* :: View, create, edit, and restore wiki revisions (=:view=, =:edit=), plus =/admin/cms= view/create/edit (=cms:dashboard:view=, =cms:pages:{view,create,edit}=; denied delete).
+- *=admin= / =Admin-Demo-1!=* :: Full wiki and =/admin/cms= administration including delete (=:view=, =:edit=, =:delete=, =cms:pages:delete=).
 
 ** Live Runbook & ~curl~ Playbook
 
 #+begin_src sh
-# 1. Build binary
 sbcl --non-interactive --load examples_cl/mer_traversal_cms/build.lisp
 
-# 2. Migrate & seed an isolated Turso MVCC database
 export MER_IDENTITY_SIGNING_KEY="dev-cms-signing-key-at-least-32-bytes!"
 ./dist/bin/mer_traversal_cms migrate --db-url /tmp/wiki.db
 ./dist/bin/mer_traversal_cms seed    --db-url /tmp/wiki.db
+./dist/bin/mer_traversal_cms serve   --db-url /tmp/wiki.db --bind 127.0.0.1:18082
 
-# 3. Serve live
-./dist/bin/mer_traversal_cms serve --db-url /tmp/wiki.db --bind 127.0.0.1:18082
-
-# 4. Exercise MultiView content negotiation, search, & DSD Suspense streaming
+# Exercise MultiView content negotiation, search, DSD Suspense, & CMS sitemap:
 curl -i -H "Accept: text/html"        http://127.0.0.1:18082/wiki/docs/getting-started
 curl -i -H "Accept: text/markdown"    http://127.0.0.1:18082/wiki/docs/getting-started
 curl -i -H "Accept: application/json" http://127.0.0.1:18082/wiki/docs/getting-started
 curl -i -H "Accept: application/json" "http://127.0.0.1:18082/search?q=traversal"
 curl -i http://127.0.0.1:18082/stream
+curl -i http://127.0.0.1:18082/admin/cms/sitemap.xml
 #+end_src
 
-** Rebuilding & Testing the CMS Frontend Client
+* Example 4: Full-Stack Cafe (~examples_cl/full_stack_cafe/~)
 
-#+begin_src sh
-cd examples_cl/mer_traversal_cms/client
-bun install
-bun run test    # Vitest unit tests
-bun run build   # Updates examples_cl/mer_traversal_cms/public/ + Vite manifest
-# Then recompile Lisp binary so def-vite-manifest validates the new manifest!
-#+end_src
-
-* Example 3: Full-Stack Cafe (~examples_cl/full_stack_cafe/~)
-
-A full-featured multi-locale (~en-US~, ~fr~, ~fr-CA~) coffeehouse storefront, real-time order-management console, Datastar SSE telemetry dashboard, and live ~identity_rs~ RBAC administration app exercising every subsystem of ~cl/mer~.
+A full-featured multi-locale (=en-US=, =fr=, =fr-CA=) coffeehouse storefront, barista order counter with Ring =(:sse ...)= Datastar live streams, 3-slot SQL DSD Suspense, WebSocket queue feed, and 10 live =identity_rs= RBAC admin endpoints.
 
 ** File Map
 
-| File                         | Responsibility                                                                                                                                                                              |
-|------------------------------+---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| [[file:full_stack_cafe/full-stack-cafe.asd][full-stack-cafe.asd]]          | ASDF system (=full-stack-cafe=).                                                                                                                                                            |
-| [[file:full_stack_cafe/package.lisp][package.lisp]]                 | App package, =def-vite-manifest *cafe-vite*=, and =def-i18n-catalog *cafe-i18n*= (=en-US=, =fr=, =fr-CA=).                                                                                  |
-| [[file:full_stack_cafe/migrations.lisp][migrations.lisp]]              | Reversible Turso MVCC migrations (=*cafe-migrations*=) including native =ALTER TABLE ... DROP COLUMN=.                                                                                      |
-| [[file:full_stack_cafe/domain.lisp][domain.lisp]]                  | Typed domain records/enums, verified Turso SQL queries, exact cents-based drink customization pricing, order transition state machine, and idempotent =seed-cafe-data!=.                    |
-| [[file:full_stack_cafe/routes.lisp][routes.lisp]]                  | Single-source-of-truth =def-app *cafe-app*= (27 routes, dual static mounts, probes, Prometheus =/metrics=, WebSocket =/ws/orders=, MultiView API/HTML exceptions) & =mer-cli:def-cli cafe=. |
-| [[file:full_stack_cafe/views-chrome.lisp][views-chrome.lisp]]            | Shared =@ui-sdk/web= navigation chrome, locale switcher (=hreflang=), CSP nonce meta, localized error views.                                                                                |
-| [[file:full_stack_cafe/views-storefront.lisp][views-storefront.lisp]]        | Home, Menu + Drink Customizer modal, Login/Register, Pickup Counter, and 3-slot SQL HTML5 DSD Suspense page.                                                                                |
-| [[file:full_stack_cafe/views-ops.lisp][views-ops.lisp]]               | Operator Telemetry Dashboard (Barista Queue + Datastar SSE panel) and RBAC Roles & Accounts administration consoles.                                                                        |
-| [[file:full_stack_cafe/handlers-core.lisp][handlers-core.lisp]]           | Root locale negotiation redirect, observability tween, =BeforeRender= subscriber, reified request method, availability readiness check.                                                     |
-| [[file:full_stack_cafe/handlers-auth.lisp][handlers-auth.lisp]]           | =/identity/{register,login,csrf,logout}= and =require-stepup-password!=.                                                                                                                    |
-| [[file:full_stack_cafe/handlers-orders.lisp][handlers-orders.lisp]]         | Orders API (=GET/POST /orders=, =/orders/cancel=, =/pickup/collect=, =/dashboard/orders/advance=), Datastar SSE (=/dashboard/stream=), WebSocket (=/ws/orders=).                            |
-| [[file:full_stack_cafe/handlers-pages.lisp][handlers-pages.lisp]]          | Localized SSR page handlers & 3-slot SQL DSD Suspense stream handler.                                                                                                                       |
-| [[file:full_stack_cafe/handlers-admin.lisp][handlers-admin.lisp]]          | All 10 live =identity_rs= RBAC Admin API endpoints with Malli =:uuid= validation, step-up password checks, and =ConcurrencyStamp= optimistic locking.                                       |
-| [[file:full_stack_cafe/locales/][locales/]]                     | Compile-time validated JSON message catalogs (=en-US.json=, =fr.json=, =fr-CA.json=), also served under =/i18n/*=.                                                                          |
-| [[file:full_stack_cafe/client/][client/]] & [[file:full_stack_cafe/public/][public/]]            | Vite/TypeScript client (=home.ts=, =menu.ts=, =order_bag.ts=, =cafe_agent.ts=, =ui_boot.ts=, CSS), Vitest tests, and fingerprinted production assets.                                       |
-| [[file:full_stack_cafe/smoke-test.lisp][smoke-test.lisp]] & [[file:full_stack_cafe/build.lisp][build.lisp]] | 8-group zero-port smoke suite & standalone binary builder (=dist/bin/full_stack_cafe=).                                                                                                     |
+- [[file:full_stack_cafe/full-stack-cafe.asd][full-stack-cafe.asd]] :: ASDF system (=full-stack-cafe=).
+- [[file:full_stack_cafe/package.lisp][package.lisp]] :: =def-app-package= with =:context CafeRootResource=.
+- [[file:full_stack_cafe/migrations.lisp][migrations.lisp]] :: Reversible Turso MVCC migrations (=*cafe-migrations*=, native =ALTER TABLE ... DROP COLUMN=), =def-vite-manifest *cafe-vite*=, and =def-i18n-catalog *cafe-i18n*=.
+- [[file:full_stack_cafe/domain.lisp][domain.lisp]] :: Typed domain records/enums, verified Turso SQL queries, exact cents-based drink pricing, order state machine, and idempotent =seed-cafe-data!=.
+- [[file:full_stack_cafe/routes.lisp][routes.lisp]] :: Single-source-of-truth =def-app *cafe-app*= (30 routes, dual static mounts, probes, Prometheus =/metrics=, WebSocket =/ws/pickup-queue=, MultiView API/HTML exceptions) & =mer-cli:def-cli cafe=.
+- [[file:full_stack_cafe/views-chrome.lisp][views-chrome.lisp]] :: Shared =@ui-sdk/web= navigation chrome, locale switcher (=hreflang=), CSP nonce meta, localized error views.
+- [[file:full_stack_cafe/views-storefront.lisp][views-storefront.lisp]] :: Storefront home, Menu + Drink Customizer modal, Account sign-in/register, and error pages.
+- [[file:full_stack_cafe/views-ops.lisp][views-ops.lisp]] :: Customer order history, 3-slot SQL DSD pickup board, barista counter, and RBAC roles/accounts admin pages.
+- [[file:full_stack_cafe/handlers-core.lisp][handlers-core.lisp]] :: Root locale redirect, observability tween, =BeforeRender= subscriber, MultiView exception views, and WebSocket queue feed.
+- [[file:full_stack_cafe/handlers-auth.lisp][handlers-auth.lisp]] :: =/identity/{register,login,csrf,logout}= using bare Ring JSON/redirect maps.
+- [[file:full_stack_cafe/handlers-orders.lisp][handlers-orders.lisp]] :: Orders API (=GET/POST /orders=, =/orders/cancel=, =/pickup/collect=, =/dashboard/orders/advance=) with Ring =:body= destructuring and Ring =(:sse ...)= Datastar live streams.
+- [[file:full_stack_cafe/handlers-pages.lisp][handlers-pages.lisp]] :: Localized SSR page handlers & bare =(:suspense ...)= 3-slot pickup board.
+- [[file:full_stack_cafe/handlers-admin.lisp][handlers-admin.lisp]] :: All 10 live =identity_rs= RBAC Admin API endpoints with Malli =:uuid= validation, step-up password checks, and =ConcurrencyStamp= optimistic locking.
+- [[file:full_stack_cafe/locales/][locales/]], [[file:full_stack_cafe/client/][client/]], & [[file:full_stack_cafe/public/][public/]] :: Compile-time validated JSON message catalogs (=en-US=, =fr=, =fr-CA=) and Vite/TypeScript =@ui-sdk/web= frontend bundle.
+- [[file:full_stack_cafe/smoke-test.lisp][smoke-test.lisp]] & [[file:full_stack_cafe/build.lisp][build.lisp]] :: 10-check zero-port smoke suite & standalone binary builder (=dist/bin/full_stack_cafe=).
 
 ** Endpoint Summary
 
-| Surface                   | Endpoints                                                                                                                                                                                 | Notes                                                                                                                                                                                                         |
-|---------------------------+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------+---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| Locale & Storefront SSR   | ~/~ (302), ~/{lang}~, ~/{lang}/menu~, ~/{lang}/login~, ~/{lang}/pickup~, ~/{lang}/pickup/stream~                                                                                          | ~en-US~, ~fr~, ~fr-CA~; ~/{lang}/menu~ sends ~Cache-Control~ + ~Vary: Accept-Language, Cookie~; ~/{lang}/pickup/stream~ streams 3 SQL DSD Suspense slots (~active-orders~, ~menu-specials~, ~barista-queue~). |
-| Operator & Admin UI       | ~/{lang}/dashboard~, ~/{lang}/admin/roles~, ~/{lang}/admin/accounts~                                                                                                                      | Permission-gated (~:dashboard.view~, ~:admin.roles.manage~, ~:admin.accounts.manage~).                                                                                                                        |
-| Auth & CSRF API           | ~POST /identity/register~, ~POST /identity/login~, ~GET /identity/csrf~, ~POST /identity/logout~                                                                                          | Method+URI-bound ~ProtectedRequestGrant~ CSRF tokens via ~GET /identity/csrf?method=POST&uri=/orders~.                                                                                                        |
-| Orders & Real-Time        | =GET/POST /orders=, =POST /orders/cancel=, =POST /pickup/collect=, =POST /dashboard/orders/advance=, =GET /dashboard/stream= (Datastar SSE), =WS /ws/orders=                              | Exact server-side cents pricing; strict state machine (=placed -> preparing -> ready -> collected= or =cancelled=).                                                                                           |
-| Live RBAC Admin API (10)  | =GET/POST /admin/roles=, =POST /admin/roles/{rename,delete,claims/add,claims/remove}=, =GET /admin/accounts=, =POST /admin/accounts/{roles/assign,roles/revoke,claims/add,claims/remove}= | Role create/rename/delete require step-up operator password; rename/delete/claims enforce =ConcurrencyStamp= optimistic locking (=409= on stale stamp).                                                       |
-| Probes, Metrics, & Static | =/live=, =/livez=, =/ready=, =/readyz=, =/health=, =/healthz=, =/metrics=, =/static/*=, =/i18n/*=                                                                                         | Built-in Rust JSON probes, Prometheus scrape text, ETag/304 static serving.                                                                                                                                   |
+- *Locale & Storefront SSR* :: =/= (302), =/{lang}=, =/{lang}/menu= (=Cache-Control= + =Vary=), =/{lang}/login=, =/{lang}/pickup=, =/{lang}/pickup/stream= (3-slot SQL DSD Suspense).
+- *Operator & Admin UI* :: =/{lang}/dashboard=, =/{lang}/admin/roles=, =/{lang}/admin/accounts= (permission-gated).
+- *Auth & CSRF API* :: =POST /identity/register=, =POST /identity/login=, =GET /identity/csrf?method=POST&uri=/orders=, =POST /identity/logout=.
+- *Orders & Real-Time* :: =GET/POST /orders=, =POST /orders/cancel=, =POST /pickup/collect=, =POST /dashboard/orders/advance=, =GET /{lang}/pickup/orders/stream= (SSE), =GET /{lang}/pickup/board/stream= (SSE), =GET /dashboard/stream= (SSE), =WS /ws/pickup-queue=.
+- *Live RBAC Admin API (10)* :: =GET/POST /admin/roles=, =POST /admin/roles/{rename,delete,claims/add,claims/remove}=, =GET /admin/accounts=, =POST /admin/accounts/{roles/assign,roles/revoke,claims/add,claims/remove}=.
+- *Probes, Metrics, & Static* :: =/live=, =/livez=, =/ready=, =/readyz=, =/health=, =/healthz=, =/metrics=, =/static/*=, =/i18n/*=.
 
-** Seeded Demo Account (=seed-cafe-data!=)
+** Seeded Demo Accounts (~seed-cafe-data!~)
 
-| Username        | Password             | Role / Effective Permissions                                                                      |
-|-----------------+----------------------+---------------------------------------------------------------------------------------------------|
-| =cafe_operator= | =CafeOperator-2026!= | =operator= role with full barista, dashboard, and RBAC roles/accounts administration permissions. |
-
-New customer accounts can self-register (strictly unprivileged =customer= role) in the browser at =/en-US/login= or via =POST /identity/register=.
+- *=cafe_operator= / =CafeOperator-2026!=* :: Role =operator=: orders read/place/cancel/collect, barista counter, order progress, and RBAC roles/accounts management.
+- *=cafe_barista= / =CafeBarista-2026!=* :: Role =barista=: view orders, barista counter, and order progress.
+- *=cafe_customer= / =CafeCustomer-2026!=* :: Role =customer=: view/place/cancel orders and mark orders collected.
 
 ** Live Runbook & ~curl~ Playbook
 
 #+begin_src sh
-# 1. Build binary
 sbcl --non-interactive --load examples_cl/full_stack_cafe/build.lisp
 
-# 2. Migrate & seed an isolated Turso MVCC database
 export MER_IDENTITY_SIGNING_KEY="dev-cafe-signing-key-at-least-32-bytes!"
 ./dist/bin/full_stack_cafe migrate --db-url /tmp/cafe.db
 ./dist/bin/full_stack_cafe seed    --db-url /tmp/cafe.db
+./dist/bin/full_stack_cafe serve   --db-url /tmp/cafe.db --bind 127.0.0.1:18083
 
-# 3. Serve live
-./dist/bin/full_stack_cafe serve --db-url /tmp/cafe.db --bind 127.0.0.1:18083
-
-# 4. Verify probes, Prometheus metrics, & locale negotiation
 curl -s http://127.0.0.1:18083/health
 curl -s http://127.0.0.1:18083/metrics | head -n 20
 curl -i -H "Accept-Language: fr-CA" http://127.0.0.1:18083/
 
-# 5. Sign in as operator, mint a method+URI-bound CSRF token, & place a customized order ($16.50)
 curl -c /tmp/cafe.cookies -H "Content-Type: application/json" \
   -d '{"username":"cafe_operator","password":"CafeOperator-2026!"}' \
   http://127.0.0.1:18083/identity/login
 
 CSRF=$(curl -s -b /tmp/cafe.cookies \
   "http://127.0.0.1:18083/identity/csrf?method=POST&uri=/orders" \
-  | sed -n 's/.*"token":"\([^"]*\)".*/\1/p')
+  | sed -n 's/.*"csrf_token":"\([^"]*\)".*/\1/p')
 
 curl -i -b /tmp/cafe.cookies \
   -H "Content-Type: application/json" \
@@ -244,32 +238,21 @@ curl -i -b /tmp/cafe.cookies \
   -d '{"item":"oat-cortado","size":"large","temperature":"iced","milk":"oat","extra_shot":true,"quantity":2,"note":"extra foam"}' \
   http://127.0.0.1:18083/orders
 
-# 6. Inspect live Datastar SSE snapshot (1 event) & RBAC roles
-curl -s -b /tmp/cafe.cookies "http://127.0.0.1:18083/dashboard/stream?max_events=1"
+curl -s -b /tmp/cafe.cookies "http://127.0.0.1:18083/dashboard/stream?once=1"
 curl -s -b /tmp/cafe.cookies http://127.0.0.1:18083/admin/roles
 rm -f /tmp/cafe.cookies
 #+end_src
 
-** Rebuilding & Testing the Cafe Frontend Client
-
-#+begin_src sh
-cd examples_cl/full_stack_cafe/client
-bun install
-bun run test    # Vitest unit tests
-bun run build   # Updates examples_cl/full_stack_cafe/public/ + Vite manifest
-# Then recompile Lisp binary so def-vite-manifest validates the new manifest!
-#+end_src
-
 * Operational Notes & Troubleshooting
 
-- *CLI Flag Names*: Always use =--db-url <path>= (not =--db=), =--bind <host:port>=, and =--identity-signing-key <key>= (or =MER_IDENTITY_SIGNING_KEY=). You can also override default DB paths via =CMS_DB_URL= (=mer_traversal_cms=) or =CAFE_DB_URL= (=full_stack_cafe=).
-- *Signing Key Consistency*: Use the same signing key (at least 32 bytes) when running =seed= and =serve= against a given database; omitting it fails fast at startup.
-- *CSRF & Origin Verification*: Both =mer_traversal_cms= and =full_stack_cafe= enable =:csrf (:require True :check-origin True)=. Every state-changing =curl= call requires a matching =Origin= header (matching the =Host= scheme/authority) plus a freshly minted =X-CSRF-Token= bound to the exact HTTP method and URI path.
-- *CI Startup Probe*: Pass =--shutdown-after-ready= to =serve= to verify full initialization, port bind, and 0-leak teardown without leaving a background process running.
-- *Vite Manifest Sync*: Whenever you rebuild frontend bundles under =client/=, rebuild the Lisp binary afterward so =def-vite-manifest= embeds and validates the updated hashed asset filenames at compile time.
+- *CLI Flag Names* :: Always use =--db-url <path>= (not =--db=), =--bind <host:port>=, and =--identity-signing-key <key>= (or =MER_IDENTITY_SIGNING_KEY=).
+- *Signing Key Consistency* :: Use the same signing key (at least 32 bytes) when running =seed= and =serve= against a given database; omitting it fails fast at startup.
+- *CSRF & Origin Verification* :: Both =mer_traversal_cms= and =full_stack_cafe= enable =:csrf (:require True :check-origin True)=. Every state-changing =curl= call requires a matching =Origin= header plus a freshly minted =X-CSRF-Token= bound to the exact HTTP method and URI path.
+- *CI Startup Probe* :: Pass =--shutdown-after-ready= to =serve= to verify full initialization, port bind, and 0-leak teardown cleanly.
+- *Vite Manifest Sync* :: Whenever you rebuild frontend bundles under =client/= (=bun install && bun run test && bun run build=), rebuild the Lisp binary afterward so =def-vite-manifest= embeds and validates the updated hashed asset filenames at compile time.
 
 * See Also
 
-- [[file:TUTORIAL.org][examples_cl/TUTORIAL.org]] — Complete 14-chapter hands-on tutorial building a full-stack app across every subsystem in =cl/=.
-- [[file:../cl/README.org][cl/README.org]] — Framework architecture, =def-app= & =mer/dsl= reference, new-app guide, test suites, and troubleshooting.
+- [[file:TUTORIAL.org][examples_cl/TUTORIAL.org]] — Complete 15-chapter hands-on tutorial covering =cl/effect_ring=, =cl/mer=, =effect-cms=, and every subsystem in =cl/=.
+- [[file:../cl/README.org][cl/README.org]] — Framework architecture, =cl/effect_ring= & =cl/mer= references, new-app guide, test suites, and troubleshooting.
 - [[file:../CL_COALTON_TRIVIUM.md][CL_COALTON_TRIVIUM.md]] — Governing Trivium + /Let Over Lambda/ + Clojure Data/FP engineering standards.

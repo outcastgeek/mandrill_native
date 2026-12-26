@@ -2672,6 +2672,34 @@ fn notify_entry<K: Send + Sync + 'static, A: Send + 'static, E: Send + 'static>(
     failures.finish();
 }
 impl<K: Send + Sync + 'static, A: Send + 'static, E: Send + 'static> Cache<K, A, E> {
+    /// Exact compiler-derived `RunFrames::work` frame `Layout` covering the cache owner
+    /// (`Inner<K, A, E>`), prepared loader frames, and canonical shutdown future/settlement frames.
+    ///
+    /// # Errors
+    /// Returns `MemoryError::InvalidLayout` if the combined layout cannot be represented.
+    pub fn work_frame_layout() -> Result<Layout, MemoryError> {
+        const fn future_layout<I, F: Future>(_: fn(I) -> F) -> Layout {
+            Layout::new::<F>()
+        }
+        let inner = Layout::new::<Inner<K, A, E>>();
+        let loader = loader_layout::<K, A, E>()?;
+        let shutdown_finish = Layout::new::<ShutdownFinish<E>>();
+        let shutdown_future = future_layout(Self::finish_shutdown);
+        let size = inner
+            .size()
+            .max(loader.size())
+            .max(shutdown_finish.size())
+            .max(shutdown_future.size());
+        let align = inner
+            .align()
+            .max(loader.align())
+            .max(shutdown_finish.align())
+            .max(shutdown_future.align());
+        Layout::from_size_align(size, align)
+            .map(|layout| layout.pad_to_align())
+            .map_err(|_| MemoryError::InvalidLayout)
+    }
+
     /// Lazily construct a scoped cache with legacy fixed TTL and unbounded active admission.
     ///
     /// R supplies clock and task spawner. Retention still follows config.capacity and

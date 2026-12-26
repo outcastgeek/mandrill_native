@@ -15,6 +15,7 @@
                "effect-html"
                "effect-sql"
                "effect-server"
+               "effect-ring"
                "effect-server-identity"
                "effect-server-web"
                "effect-otel"

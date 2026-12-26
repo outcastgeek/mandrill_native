@@ -38,7 +38,17 @@
    #:http-request-snapshot-info-locale-tag
    #:http-request-snapshot-info-trace-id-hi
    #:http-request-snapshot-info-trace-id-lo
+   #:http-request-snapshot-info-server-port
+   #:http-request-snapshot-info-is-websocket
+   #:http-request-snapshot-info-secure-transport
+   #:http-request-snapshot-info-remote-addr
+   #:http-request-snapshot-info-protocol
    #:http-respond-bytes
+   #:ws-send-text
+   #:ws-send-bytes
+   #:ws-send-ping
+   #:ws-send-pong
+   #:ws-close
    #:+mandrill-pipeline-before+
    #:+mandrill-pipeline-preconditions+
    #:+mandrill-pipeline-after+
@@ -47,7 +57,8 @@
    #:+mandrill-route-flag-websocket+
    #:+comptime-route-flag-wildcard+
    #:+mandrill-response-flag-stream+
-   #:+mandrill-response-flag-sse+)
+   #:+mandrill-response-flag-sse+
+   #:+mandrill-response-flag-ws-custom-ping+)
   (:export
    #:comptime-validate-pipeline-stage
    #:comptime-parse-route-pattern
@@ -76,7 +87,17 @@
    #:http-request-snapshot-info-locale-tag
    #:http-request-snapshot-info-trace-id-hi
    #:http-request-snapshot-info-trace-id-lo
+   #:http-request-snapshot-info-server-port
+   #:http-request-snapshot-info-is-websocket
+   #:http-request-snapshot-info-secure-transport
+   #:http-request-snapshot-info-remote-addr
+   #:http-request-snapshot-info-protocol
    #:http-respond-bytes
+   #:ws-send-text
+   #:ws-send-bytes
+   #:ws-send-ping
+   #:ws-send-pong
+   #:ws-close
    #:+mandrill-pipeline-before+
    #:+mandrill-pipeline-preconditions+
    #:+mandrill-pipeline-after+
@@ -85,7 +106,8 @@
    #:+mandrill-route-flag-websocket+
    #:+comptime-route-flag-wildcard+
    #:+mandrill-response-flag-stream+
-   #:+mandrill-response-flag-sse+))
+   #:+mandrill-response-flag-sse+
+   #:+mandrill-response-flag-ws-custom-ping+))
 
 (defpackage #:effect-server
   (:use #:coalton #:coalton-prelude)
@@ -153,6 +175,11 @@
    #:request-snapshot-headers
    #:request-snapshot-captures
    #:request-snapshot-body
+   #:request-snapshot-server-port
+   #:request-snapshot-is-websocket
+   #:request-snapshot-secure-transport
+   #:request-snapshot-remote-addr
+   #:request-snapshot-protocol
 
    #:ResponseHead
    #:response-head
@@ -167,6 +194,7 @@
    #:+response-flag-none+
    #:+response-flag-stream+
    #:+response-flag-sse+
+   #:+response-flag-ws-custom-ping+
    #:+response-flag-streamed-handled+
 
    #:RouteSpec
@@ -295,5 +323,8 @@
    #:stream-push-chunk
    #:stream-finish
    #:with-response-stream
-   #:ws-send-text
-   #:ws-close))
+   #:server-ws-send-text
+   #:server-ws-send-bytes
+   #:ws-send-ping
+   #:ws-send-pong
+   #:server-ws-close))

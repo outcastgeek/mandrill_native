@@ -59,6 +59,7 @@ pub(super) fn render_delete_action_form(spec: DeleteActionSpec) -> SharedHtml {
             @if let Some(prompt) = &confirm_prompt {
                 UiAlertDialog
                     trigger-label=(spec.label.as_str())
+                    trigger-aria-label=(spec.aria_label.as_str())
                     title=(spec.aria_label.as_str())
                     description=(prompt.as_str())
                     confirm-label=(spec.confirm_label.as_str())
@@ -342,6 +343,11 @@ fn build_list_item_actions(
             .filter(|a| !a.href.trim().is_empty() && !a.label.trim().is_empty())
             .map(|a| {
                 if a.kind.as_str() == RESOURCE_ITEM_ACTION_KIND_DELETE {
+                    let action_token = if a.csrf_token.trim().is_empty() {
+                        token
+                    } else {
+                        a.csrf_token.as_str()
+                    };
                     render_delete_action_form(DeleteActionSpec {
                         action: a.href.clone(),
                         label: a.label.clone(),
@@ -349,7 +355,7 @@ fn build_list_item_actions(
                         confirm_message: a.confirm_message.clone(),
                         confirm_label: c.t("common.confirm"),
                         cancel_label: c.t("common.cancel"),
-                        csrf_token: token.to_owned(),
+                        csrf_token: action_token.to_owned(),
                         csrf_field_name: field.to_owned(),
                     })
                 } else {
@@ -644,11 +650,11 @@ pub fn resource_pagination(c: ResourceRenderContext<'_>, p: &ListPaginationVM) -
             @for link in &links {
                 ui-pagination-item {
                     ui-pagination-link
-                        value=(link.page)
+                        page=(link.page)
                         data-state=(if link.current { "current" } else { "idle" })
                     {
                         @if link.current {
-                            span aria-current="page" { @display(link.page) }
+                            a href=(link.href) aria-current="page" { @display(link.page) }
                         } @else {
                             a href=(link.href) { @display(link.page) }
                         }

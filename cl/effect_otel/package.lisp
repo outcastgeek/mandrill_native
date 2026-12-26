@@ -99,6 +99,8 @@
    #:otel-log-in-span
    #:otel-log-with-context
    #:otel-read-recent-logs
+   #:otel-configure-tracing
+   #:otel-inflight-ops
    #:otel-record-counter
    #:otel-record-latency-ms
    #:otel-flush))
