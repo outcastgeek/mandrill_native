@@ -17,7 +17,7 @@ pub mod workflows;
 use self::platform::{CmsPlatformConfig, PreparedCmsBundle, prepare_cms_bundle};
 use crate::abi::{
     MandrillCmsCapabilityKind, MandrillCmsFormFieldSpec, MandrillCmsResourceSpec, MandrillEvent,
-    MandrillEventKind, MandrillStatus,
+    MandrillEventKind, MandrillHeaderPair, MandrillStatus,
 };
 use crate::effect_ops::parse_json_value;
 use crate::event_ring::{EventRing, StackFmt};
@@ -26,10 +26,10 @@ use crate::ffi::{
 };
 use crate::html::HtmlState;
 use crate::runtime::{MandrillRuntimeEnv, OpEnv};
-use effect::memory::{MetadataLock, PreparedMemory, RegionAllocator};
+use effect::memory::{FixedVector, MetadataLock, PreparedMemory, RegionAllocator};
 use effect::{
     Deferred, Effect, Exit, JsonValue, JsonWriter, JsonWriterPolicy, SchemaIssue,
-    effect, effect_drop_guard, effect_resource, effect_sync, effect_try_sync,
+    effect_drop_guard, effect_try_future,
     memory_write,
 };
 use effect_cms::definitions::{
@@ -139,39 +139,23 @@ fn retire_pending_call((cms, call_id): (Arc<CmsState>, u64)) {
 
 fn build_capability_workflow_effect(
     cms: Arc<CmsState>,
-    call_id: u64,
-    reply: &Deferred<Vec<u8>, MandrillStatus>,
+    reply: Deferred<Vec<u8>, MandrillStatus>,
     on_settled: impl FnOnce(&CmsState, Vec<u8>) -> BridgeResult<String> + Send + 'static,
 ) -> Effect<String, MandrillStatus, OpEnv> {
-    let on_settled_slot = MetadataLock::new(Some(on_settled));
-    let cms_settle = Arc::clone(&cms);
-    let core_work: Effect<String, MandrillStatus, OpEnv> = effect! {
-        bind;
-        program: reply.await_value::<OpEnv>(),
-        body: move |settled: Vec<u8>| {
-            let cms_settle = Arc::clone(&cms_settle);
-            let cb = on_settled_slot.with(Option::take);
-            effect_try_sync! {
-                once;
-                body: move || {
-                    let f = cb.ok_or(MandrillStatus::InternalDefect)?;
-                    f(&cms_settle, settled).map_err(|(s, _)| s)
-                },
-                on_error: core::convert::identity,
-            }
+    effect_try_future! {
+        once;
+        body: move |cancel| async move {
+            let settled = match cms.env.await_deferred(&reply, cancel).await {
+                Exit::Success(bytes) => bytes,
+                Exit::Fail(st) => return Err(st),
+                Exit::Interrupted => return Err(MandrillStatus::Cancelled),
+                Exit::Die(_) | Exit::FinalizationFailed(_) => {
+                    return Err(MandrillStatus::InternalDefect);
+                }
+            };
+            on_settled(&cms, settled).map_err(|(s, _)| s)
         },
-    };
-    effect_resource! {
-        ensuring;
-        program: core_work,
-        release: move |_primary: effect::PrimaryOutcomeRef<'_, MandrillStatus>| {
-            let cms_rel = Arc::clone(&cms);
-            effect_sync! {
-                body: move || {
-                    let _ = cms_rel.pending_calls.remove(&call_id);
-                },
-            }
-        },
+        on_error: core::convert::identity,
     }
 }
 
@@ -213,11 +197,15 @@ impl CmsState {
         self.prepared.with(|slot| *slot = None);
     }
 
-    const fn require_cms_alloc(&self) -> BridgeResult<&RegionAllocator<'static>> {
+    pub const fn cms_alloc(&self) -> BridgeResult<&RegionAllocator<'static>> {
         match self.alloc.as_ref() {
             Some(alloc) => Ok(alloc),
             None => Err((MandrillStatus::SubsystemDisabled, "cms partition disabled")),
         }
+    }
+
+    const fn require_cms_alloc(&self) -> BridgeResult<&RegionAllocator<'static>> {
+        self.cms_alloc()
     }
 
     fn update_resource(
@@ -395,39 +383,60 @@ impl CmsState {
         })
     }
 
-    fn merge_locale_entries(out: &mut Vec<(String, String)>, table: &RegionalMap<String, String>) {
+    fn merge_locale_entries(
+        out: &mut FixedVector<'static, (String, String)>,
+        table: &RegionalMap<String, String>,
+    ) {
         table.with_entries(|entries| {
             for (k, v) in entries {
-                if let Some((_, slot)) = out.iter_mut().find(|(ek, _)| ek == k) {
+                if let Some((_, slot)) = out.as_mut_slice().iter_mut().find(|(ek, _)| ek == k) {
                     v.clone_into(slot);
                 } else {
-                    out.push((k.clone(), v.clone()));
+                    let _ = out.push((k.clone(), v.clone()));
                 }
             }
         });
     }
 
-    /// Collect merged `(key, value)` pairs for `locale` with `""` < `base` < `locale` precedence.
+    /// Collect merged `(key, value)` pairs for `locale` in `REGION_CMS` with `""` < `base` < `locale` precedence.
     #[must_use]
-    pub fn collect_translations_for_locale(&self, locale: &str) -> Vec<(String, String)> {
+    pub fn collect_translations_for_locale(
+        &self,
+        locale: &str,
+    ) -> Option<FixedVector<'static, (String, String)>> {
+        let alloc = self.alloc.as_ref()?;
         let loc = locale.trim();
-        let mut merged = Vec::new();
+        let base_loc = loc.split_once(['-', '_']).map(|(b, _)| b);
         self.translations.with_entries(|locales| {
-            if let Some((_, t)) = locales.iter().find(|(l, _)| l.is_empty()) {
+            let def_tbl = locales.iter().find(|(l, _)| l.is_empty()).map(|(_, t)| t);
+            let base_tbl =
+                base_loc.and_then(|b| locales.iter().find(|(l, _)| l == b).map(|(_, t)| t));
+            let loc_tbl = (!loc.is_empty())
+                .then(|| locales.iter().find(|(l, _)| l == loc).map(|(_, t)| t))
+                .flatten();
+            let total_cap = def_tbl.map_or(0, RegionalMap::len)
+                + base_tbl.map_or(0, RegionalMap::len)
+                + loc_tbl.map_or(0, RegionalMap::len);
+            if total_cap == 0 {
+                return None;
+            }
+            let Ok(cloned) = alloc.try_clone() else {
+                return None;
+            };
+            let Ok(mut merged) = FixedVector::prepare(cloned, total_cap) else {
+                return None;
+            };
+            if let Some(t) = def_tbl {
                 Self::merge_locale_entries(&mut merged, t);
             }
-            if let Some((base, _)) = loc.split_once(['-', '_'])
-                && let Some((_, t)) = locales.iter().find(|(l, _)| l == base)
-            {
+            if let Some(t) = base_tbl {
                 Self::merge_locale_entries(&mut merged, t);
             }
-            if !loc.is_empty()
-                && let Some((_, t)) = locales.iter().find(|(l, _)| l == loc)
-            {
+            if let Some(t) = loc_tbl {
                 Self::merge_locale_entries(&mut merged, t);
             }
-        });
-        merged
+            Some(merged)
+        })
     }
 
     /// Register a CMS resource definition in `REGION_CMS`.
@@ -570,7 +579,15 @@ impl CmsState {
         self.update_resource(kind, |rec| rec.set_typed_editor(field_key.to_owned(), shared))
     }
 
-    pub fn set_translations(&self, locale: &str, entries: &[(String, String)]) -> BridgeResult<()> {
+    /// Register caller-supplied locale translation pairs directly in `REGION_CMS`.
+    ///
+    /// # Safety
+    /// Every `MandrillHeaderPair` in `entries` must contain valid UTF-8 byte slices.
+    pub unsafe fn set_translations(
+        &self,
+        locale: &str,
+        entries: &[MandrillHeaderPair],
+    ) -> BridgeResult<()> {
         let alloc = self.require_cms_alloc()?;
         self.require_enabled()?;
         if entries.is_empty() {
@@ -595,12 +612,18 @@ impl CmsState {
             let Some((_, table)) = locales.iter().find(|(l, _)| l == loc) else {
                 return Err((MandrillStatus::NotFound, "cms translation locale missing"));
             };
-            for (k, v) in entries {
+            for pair in entries {
+                // SAFETY: caller guarantees valid slices in each pair.
+                let k = unsafe { read_utf8(pair.name.data, pair.name.length) }
+                    .map_err(|st| (st, "invalid pair key"))?;
+                // SAFETY: caller guarantees valid slices in each pair.
+                let v = unsafe { read_utf8(pair.value.data, pair.value.length) }
+                    .map_err(|st| (st, "invalid pair value"))?;
                 let _ = table.insert_in(
                     alloc,
                     entry_cap,
-                    k.clone(),
-                    v.clone(),
+                    k.to_owned(),
+                    v.to_owned(),
                     "cms translations entry capacity exhausted",
                 )?;
             }
@@ -608,27 +631,46 @@ impl CmsState {
         })
     }
 
-    #[must_use]
-    pub fn list_synced_permissions(&self) -> String {
-        self.resources.with_entries(|entries| {
-            let mut out = String::new();
-            let mut first = true;
-            for (_, rec) in entries {
-                if rec.permission_prefix.is_empty() {
-                    continue;
-                }
-                for suffix in ["view", "create", "edit", "delete"] {
-                    if !first {
-                        out.push('\n');
+    pub fn list_synced_permissions(
+        &self,
+        memory: &PreparedMemory<'static>,
+    ) -> BridgeResult<String> {
+        self.require_enabled()?;
+        platform::with_cms_scratch_buffer(self, memory, |buf| {
+            self.resources.with_entries(|entries| {
+                let mut first = true;
+                for (_, rec) in entries {
+                    if rec.permission_prefix.is_empty() {
+                        continue;
                     }
-                    first = false;
-                    let _ = memory_write! {
-                        into: out,
-                        format: format_args!("{}:{suffix}", rec.permission_prefix),
-                    };
+                    for suffix in ["view", "create", "edit", "delete"] {
+                        if !first {
+                            buf.extend_from_slice(b"\n").map_err(|_| {
+                                (
+                                    MandrillStatus::MemoryUnderbudget,
+                                    "REGION_CMS permissions buffer exceeded",
+                                )
+                            })?;
+                        }
+                        first = false;
+                        let mut line = StackFmt::<128>::new();
+                        let _ = memory_write! {
+                            into: line,
+                            format: format_args!("{}:{suffix}", rec.permission_prefix),
+                        };
+                        buf.extend_from_slice(line.as_str().as_bytes())
+                            .map_err(|_| {
+                                (
+                                    MandrillStatus::MemoryUnderbudget,
+                                    "REGION_CMS permissions buffer exceeded",
+                                )
+                            })?;
+                    }
                 }
-            }
-            out
+                core::str::from_utf8(buf.as_slice())
+                    .map(ToOwned::to_owned)
+                    .map_err(|_| (MandrillStatus::InternalDefect, "permissions output non-UTF-8"))
+            })
         })
     }
 
@@ -893,8 +935,7 @@ impl CmsState {
         };
         let workflow_eff = build_capability_workflow_effect(
             Arc::clone(self),
-            call_id,
-            &reply,
+            reply,
             on_settled,
         );
         let env_task = Arc::clone(&self.env);

@@ -8,6 +8,8 @@ use crate::abi::{
     MandrillStatus,
 };
 use crate::ffi::{BridgeResult, read_slice_utf8};
+use crate::runtime::MandrillRuntimeEnv;
+use effect::{Effect, effect_try_future};
 use effect_sql::sqlx::migrate::{Migration, MigrationType};
 use effect_sql::sqlx::{AssertSqlSafe, SqlSafeStr};
 use effect_sql::{
@@ -204,22 +206,29 @@ impl MaintenanceProvider for RuntimeMaintenanceProvider {
     }
 }
 
-/// Run real `effect_sql::verifier::SqlVerifier` on a migration catalog and query list.
-pub async fn verify_catalog_async(
+/// Build a lazy `Effect` running `effect_sql::verifier::SqlVerifier` on a migration catalog
+/// and query list.
+pub fn verify_catalog_effect(
     catalog: MigrationCatalog,
     queries: Vec<SqlVerificationQuery>,
     verify_reversibility: bool,
-) -> Result<MandrillSqlVerificationReport, MandrillStatus> {
-    let report =
-        SqlVerifier::verify_catalog_and_queries(catalog, &queries, verify_reversibility)
-            .await
-            .map_err(|e| crate::sql::map_sql_error(&e))?;
-    Ok(MandrillSqlVerificationReport {
-        migrations_applied: u64::try_from(report.migrations_applied).unwrap_or(u64::MAX),
-        queries_verified: u64::try_from(report.queries_verified).unwrap_or(u64::MAX),
-        reversibility_verified: u32::from(report.reversibility_verified),
-        pad: 0,
-    })
+) -> Effect<MandrillSqlVerificationReport, MandrillStatus, MandrillRuntimeEnv> {
+    effect_try_future! {
+        once;
+        body: move |_cancel| async move {
+            let report =
+                SqlVerifier::verify_catalog_and_queries(catalog, &queries, verify_reversibility)
+                    .await
+                    .map_err(|e| crate::sql::map_sql_error(&e))?;
+            Ok(MandrillSqlVerificationReport {
+                migrations_applied: u64::try_from(report.migrations_applied).unwrap_or(u64::MAX),
+                queries_verified: u64::try_from(report.queries_verified).unwrap_or(u64::MAX),
+                reversibility_verified: u32::from(report.reversibility_verified),
+                pad: 0,
+            })
+        },
+        on_error: core::convert::identity,
+    }
 }
 
 /// Decode legacy C-ABI `MandrillSqlMigrationSpec` array into owned specs (`no_tx = false`).

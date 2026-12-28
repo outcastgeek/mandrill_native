@@ -1426,6 +1426,61 @@ fn write_otlp_resource(jw: &mut JsonWriter, service_name: &str) -> OTelSdkResult
     jw.end_object().map_err(map_err)
 }
 
+fn write_otlp_trace_span_ids(
+    jw: &mut JsonWriter,
+    trace_id: &impl core::fmt::Display,
+    span_id: &impl core::fmt::Display,
+) -> OTelSdkResult {
+    let map_err = |e: effect::SchemaIssue| OTelSdkError::InternalFailure(e.to_string());
+    let mut trace_buf = StackFmt::<40>::new();
+    let _ = memory_write! {
+        into: trace_buf,
+        format: format_args!("{trace_id}"),
+    };
+    let mut span_buf = StackFmt::<24>::new();
+    let _ = memory_write! {
+        into: span_buf,
+        format: format_args!("{span_id}"),
+    };
+    jw.property("traceId")
+        .and_then(|()| jw.string(trace_buf.as_str()))
+        .map_err(map_err)?;
+    jw.property("spanId")
+        .and_then(|()| jw.string(span_buf.as_str()))
+        .map_err(map_err)
+}
+
+fn encode_otlp_metrics_batch(
+    jw: &mut JsonWriter,
+    service_name: &str,
+    metrics: &effect_otel::native::metrics::data::ResourceMetrics,
+) -> OTelSdkResult {
+    let map_err = |e: effect::SchemaIssue| OTelSdkError::InternalFailure(e.to_string());
+    jw.property("resourceMetrics").and_then(|()| jw.begin_array()).map_err(map_err)?;
+    jw.begin_object().map_err(map_err)?;
+    write_otlp_resource(jw, service_name)?;
+    jw.property("scopeMetrics").and_then(|()| jw.begin_array()).map_err(map_err)?;
+    for sm in metrics.scope_metrics() {
+        jw.begin_object().map_err(map_err)?;
+        jw.property("metrics").and_then(|()| jw.begin_array()).map_err(map_err)?;
+        for metric in sm.metrics() {
+            jw.begin_object().map_err(map_err)?;
+            jw.property("name")
+                .and_then(|()| jw.string(metric.name()))
+                .map_err(map_err)?;
+            jw.property("unit")
+                .and_then(|()| jw.string(metric.unit()))
+                .map_err(map_err)?;
+            jw.end_object().map_err(map_err)?;
+        }
+        jw.end_array().map_err(map_err)?;
+        jw.end_object().map_err(map_err)?;
+    }
+    jw.end_array().map_err(map_err)?;
+    jw.end_object().map_err(map_err)?;
+    jw.end_array().map_err(map_err)
+}
+
 fn encode_otlp_json_batch(
     batch: PreparedExportBatch<'_>,
     jw: &mut JsonWriter,
@@ -1442,23 +1497,12 @@ fn encode_otlp_json_batch(
             jw.begin_object().map_err(map_err)?;
             jw.property("spans").and_then(|()| jw.begin_array()).map_err(map_err)?;
             for span in records {
-                let mut trace_buf = StackFmt::<40>::new();
-                let _ = memory_write! {
-                    into: trace_buf,
-                    format: format_args!("{}", span.span_context.trace_id()),
-                };
-                let mut span_buf = StackFmt::<24>::new();
-                let _ = memory_write! {
-                    into: span_buf,
-                    format: format_args!("{}", span.span_context.span_id()),
-                };
                 jw.begin_object().map_err(map_err)?;
-                jw.property("traceId")
-                    .and_then(|()| jw.string(trace_buf.as_str()))
-                    .map_err(map_err)?;
-                jw.property("spanId")
-                    .and_then(|()| jw.string(span_buf.as_str()))
-                    .map_err(map_err)?;
+                write_otlp_trace_span_ids(
+                    jw,
+                    &span.span_context.trace_id(),
+                    &span.span_context.span_id(),
+                )?;
                 jw.property("name")
                     .and_then(|()| jw.string(span.name.as_ref()))
                     .map_err(map_err)?;
@@ -1486,22 +1530,7 @@ fn encode_otlp_json_batch(
                     jw.property("target").and_then(|()| jw.string(tgt)).map_err(map_err)?;
                 }
                 if let Some(tc) = rec.trace_context() {
-                    let mut trace_buf = StackFmt::<40>::new();
-                    let _ = memory_write! {
-                        into: trace_buf,
-                        format: format_args!("{}", tc.trace_id),
-                    };
-                    let mut span_buf = StackFmt::<24>::new();
-                    let _ = memory_write! {
-                        into: span_buf,
-                        format: format_args!("{}", tc.span_id),
-                    };
-                    jw.property("traceId")
-                        .and_then(|()| jw.string(trace_buf.as_str()))
-                        .map_err(map_err)?;
-                    jw.property("spanId")
-                        .and_then(|()| jw.string(span_buf.as_str()))
-                        .map_err(map_err)?;
+                    write_otlp_trace_span_ids(jw, &tc.trace_id, &tc.span_id)?;
                 }
                 jw.end_object().map_err(map_err)?;
             }
@@ -1511,31 +1540,7 @@ fn encode_otlp_json_batch(
             jw.end_object().map_err(map_err)?;
             jw.end_array().map_err(map_err)?;
         }
-        PreparedExportBatch::Metrics(m) => {
-            jw.property("resourceMetrics").and_then(|()| jw.begin_array()).map_err(map_err)?;
-            jw.begin_object().map_err(map_err)?;
-            write_otlp_resource(jw, service_name)?;
-            jw.property("scopeMetrics").and_then(|()| jw.begin_array()).map_err(map_err)?;
-            for sm in m.scope_metrics() {
-                jw.begin_object().map_err(map_err)?;
-                jw.property("metrics").and_then(|()| jw.begin_array()).map_err(map_err)?;
-                for metric in sm.metrics() {
-                    jw.begin_object().map_err(map_err)?;
-                    jw.property("name")
-                        .and_then(|()| jw.string(metric.name()))
-                        .map_err(map_err)?;
-                    jw.property("unit")
-                        .and_then(|()| jw.string(metric.unit()))
-                        .map_err(map_err)?;
-                    jw.end_object().map_err(map_err)?;
-                }
-                jw.end_array().map_err(map_err)?;
-                jw.end_object().map_err(map_err)?;
-            }
-            jw.end_array().map_err(map_err)?;
-            jw.end_object().map_err(map_err)?;
-            jw.end_array().map_err(map_err)?;
-        }
+        PreparedExportBatch::Metrics(m) => encode_otlp_metrics_batch(jw, service_name, m)?,
     }
     jw.end_object().map_err(map_err)
 }

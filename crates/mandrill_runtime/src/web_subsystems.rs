@@ -15,32 +15,46 @@ use crate::abi::{
 };
 use crate::effect_ops::parse_json_value;
 use crate::event_ring::StackFmt;
-use crate::ffi::{BridgeResult, RegionalMap, map_memory_status, read_slice_utf8};
+use crate::ffi::{
+    BridgeResult, RegionalHandleTable, RegionalMap, map_memory_status, read_slice_utf8,
+};
 use crate::memory::REGION_WEB;
 use crate::runtime::{MandrillRuntimeEnv, MandrillRuntimeInner, TrackedTask};
 use crate::tokio_ops::{await_with_prepared_timeout, map_clock_err};
 use effect::memory::{Bytes, MemoryError, MetadataLock, PreparedMemory, RegionAllocator, RunFrames};
+use effect::persistence::{
+    HasRateLimitStore, MemoryRateLimitError, MemoryRateLimitStore, RateLimitDecision,
+    RateLimitError, RateLimitPeriod, RateLimitPolicy, RateLimitStoreCapacity, RateLimiter,
+    UtcMillis,
+};
 use effect::{
-    CacheCapacity, Cancellation, Deferred, DependencyCacheError, Effect, EffectConstruction,
-    EffectEnvironment, Exit, JsonValue, PanicMessageOverflow, PreparedCacheCapacity,
-    PreparedCacheRefusals, PreparedCleanupConfig, PreparedCleanupPool, PreparedPanicConfig,
-    PreparedPanicPool, PreparedScopeLimits, PreparedScopedExecution, SharedValue, effect,
-    effect_fail, effect_future, effect_map, effect_scope, effect_sync, effect_try_future,
+    AdmissionError, CacheCapacity, Cancellation, Deferred, DependencyCacheError, Effect,
+    EffectConstruction, EffectEnvironment, Exit, JsonValue, KeyDomain, KeyNamespace, KeySegment,
+    PanicMessageOverflow, PreparedAdmissionError, PreparedCacheCapacity, PreparedCacheRefusals,
+    PreparedCleanupConfig, PreparedCleanupPool, PreparedPanicConfig, PreparedPanicPool,
+    PreparedProviderAdmission, PreparedScopeLimits, PreparedScopedExecution, Scope, SharedValue,
+    StableKey, Tracer, effect, effect_fail, effect_from_result, effect_future, effect_map,
+    effect_provide_some, effect_scope, effect_sync, effect_try_future, effect_try_sync,
     memory_write,
 };
+use effect_otel::server::{PreparedRequestSpan, RequestObservation};
+use effect_otel::{NativeError as OtelNativeError, OtelBackend};
+use effect_server::native::axum::body::Body;
 use effect_server::native::bytes::Bytes as HttpBytes;
-use effect_server::native::http::{self, HeaderMap, HeaderName, Method, StatusCode};
+use effect_server::native::http::{self, HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
 use effect_server::partition_demand::{
     frame_pool_demand, layout_envelope, prepared_cleanup_pool_demand, prepared_panic_pool_demand,
     run_frames_demand,
 };
 use effect_server::{
-    BodyPolicy, HostPolicy, HttpProtocols, PreparedHostCapacity, PreparedHostExecutionDemand,
-    PreparedRequestControlCapacity, ServerError, ServerHost, reply, server,
+    BodyPolicy, HostPolicy, HtmlContent, HttpProtocols, PreparedHostCapacity,
+    PreparedHostExecutionDemand, PreparedRequestControlCapacity, Request, Route, Router, Server,
+    ServerError, ServerHost, SsePolicy, reply, router, server,
 };
 use effect_server_web::admission::{
-    AdmissionClass, Maintenance, MaintenanceMode, RetryAfter,
+    AdmissionClass, Maintenance, MaintenanceMode, RetryAfter, SessionAdmission, enforce_rate,
 };
+use effect_server_web::application::PreparedWeb;
 use effect_server_web::availability::{
     Availability, AvailabilityError, AvailabilityPaths, AvailabilityScopes, CollectionFailure,
     PreparedAvailability, ProbeDeadlines, ProbeFailure, ProbeRole, SignalState,
@@ -48,7 +62,16 @@ use effect_server_web::availability::{
 use effect_server_web::cache::{
     DependentReadThrough, LoadAdmission, PreparedDependentReadThroughStorage, Retain, Retention,
 };
-use effect_server_web::diagnostics::{Measurement, OperationTracker, snapshot_process};
+use effect_server_web::dashboard::{
+    DashboardPage, DashboardPolicy, DashboardPresentation, FRAGMENT_TARGET, OperatorAccess,
+    PreparedDashboardOutput, ProtectedDashboard,
+};
+use effect_server_web::database as web_database;
+use effect_server_web::diagnostics::{
+    DiagnosticsError, Measurement, OperationTracker, PreparedDiagnostics, RuntimeSampler,
+    RuntimeSnapshot, process as sample_process_effect, snapshot_process,
+};
+use effect_server_web::identity as web_identity;
 use effect_server_web::management::prometheus::{
     Encoder, Gauge, GaugeVec, Histogram, HistogramOpts, HistogramVec, IntCounter, IntCounterVec,
     Opts, Registry, TextEncoder,
@@ -57,8 +80,14 @@ use effect_server_web::management::{
     LoopbackExposure, PreparedMetricsOutput, prometheus_host_execution_demand,
     with_prepared_prometheus_host,
 };
+use effect_server_web::observability::Observability;
 use effect_server_web::output_cache::{FiniteOutputPolicy, OutputCacheDefinition};
+use effect_server_web::rendering::prepared_html_into;
 use effect_server_web::{WebError, availability, dependent_read_through, web};
+use effect_sql::sqlx::{PreparedTursoRowsCapacity, PreparedTursoRowsPool};
+use effect_sql::{
+    PreparedNativeRowsError, PreparedSqlSessionCapacity, SqlClient, SqlError, sql,
+};
 use effect_tokio::{TokioClock, TokioTasks};
 use std::alloc::Layout;
 use std::future::Future;
@@ -1832,6 +1861,48 @@ const fn map_availability_err(err: &AvailabilityError) -> (MandrillStatus, &'sta
 // 4. Diagnostics (`effect_server_web::diagnostics`)
 // ===========================================================================
 
+fn runtime_snapshot_to_abi(snap: RuntimeSnapshot) -> MandrillDiagnosticsSnapshot {
+    let timestamp_unix_ms = snap
+        .at
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|d| u64::try_from(d.as_millis()).ok())
+        .unwrap_or(0);
+    let (cpu_available, cpu_us) = match snap.cpu {
+        Measurement::Available(d) => (1, u64::try_from(d.as_micros()).unwrap_or(u64::MAX)),
+        Measurement::Unavailable(_) => (0, 0),
+    };
+    let (peak_rss_available, peak_rss_bytes) = match snap.peak_resident_bytes {
+        Measurement::Available(v) => (1, v),
+        Measurement::Unavailable(_) => (0, 0),
+    };
+    let (working_set_available, working_set_bytes) = match snap.working_set_bytes {
+        Measurement::Available(v) => (1, v),
+        Measurement::Unavailable(_) => (0, 0),
+    };
+    let gc_collections_available = match snap.gc_collections {
+        Measurement::Available(_) => 1,
+        Measurement::Unavailable(_) => 0,
+    };
+    let managed_thread_pool_available = match snap.managed_thread_pool {
+        Measurement::Available(_) => 1,
+        Measurement::Unavailable(_) => 0,
+    };
+    MandrillDiagnosticsSnapshot {
+        timestamp_unix_ms,
+        process_id: snap.process_id,
+        cpu_available,
+        cpu_us,
+        peak_rss_available,
+        working_set_available,
+        peak_rss_bytes,
+        working_set_bytes,
+        active_operations: u64::try_from(snap.active_operations).unwrap_or(u64::MAX),
+        gc_collections_available,
+        managed_thread_pool_available,
+    }
+}
+
 /// Process telemetry subsystem backed by `effect_server_web::diagnostics::OperationTracker`.
 pub struct DiagnosticsSubsystem {
     tracker: OperationTracker,
@@ -1848,45 +1919,7 @@ impl DiagnosticsSubsystem {
     pub fn snapshot(&self) -> BridgeResult<MandrillDiagnosticsSnapshot> {
         let snap = snapshot_process(&self.tracker)
             .map_err(|_| (MandrillStatus::IoError, "diagnostics snapshot_process failed"))?;
-        let timestamp_unix_ms = snap
-            .at
-            .duration_since(UNIX_EPOCH)
-            .ok()
-            .and_then(|d| u64::try_from(d.as_millis()).ok())
-            .unwrap_or(0);
-        let (cpu_available, cpu_us) = match snap.cpu {
-            Measurement::Available(d) => (1, u64::try_from(d.as_micros()).unwrap_or(u64::MAX)),
-            Measurement::Unavailable(_) => (0, 0),
-        };
-        let (peak_rss_available, peak_rss_bytes) = match snap.peak_resident_bytes {
-            Measurement::Available(v) => (1, v),
-            Measurement::Unavailable(_) => (0, 0),
-        };
-        let (working_set_available, working_set_bytes) = match snap.working_set_bytes {
-            Measurement::Available(v) => (1, v),
-            Measurement::Unavailable(_) => (0, 0),
-        };
-        let gc_collections_available = match snap.gc_collections {
-            Measurement::Available(_) => 1,
-            Measurement::Unavailable(_) => 0,
-        };
-        let managed_thread_pool_available = match snap.managed_thread_pool {
-            Measurement::Available(_) => 1,
-            Measurement::Unavailable(_) => 0,
-        };
-        Ok(MandrillDiagnosticsSnapshot {
-            timestamp_unix_ms,
-            process_id: snap.process_id,
-            cpu_available,
-            cpu_us,
-            peak_rss_available,
-            working_set_available,
-            peak_rss_bytes,
-            working_set_bytes,
-            active_operations: u64::try_from(snap.active_operations).unwrap_or(u64::MAX),
-            gc_collections_available,
-            managed_thread_pool_available,
-        })
+        Ok(runtime_snapshot_to_abi(snap))
     }
 }
 
@@ -2854,4 +2887,1634 @@ fn start_prepared_prom_host(
         },
         bound_port,
     ))
+}
+
+// ===========================================================================
+// 6. SessionAdmission (`effect_server_web::admission::SessionAdmission`)
+// ===========================================================================
+
+struct LiveSessionPermit {
+    release_signal: Cancellation,
+    join_handle: TrackedTask,
+}
+
+struct LiveSessionAdmission {
+    owner: SessionAdmission,
+    storage: EffectConstruction<MandrillRuntimeEnv, MandrillStatus>,
+    execution: PreparedScopedExecution<MandrillStatus>,
+    run_frames: RunFrames,
+}
+
+/// Scoped regional `SessionAdmission` subsystem backed strictly by `REGION_WEB`.
+pub struct SessionAdmissionSubsystem {
+    env: Arc<MandrillRuntimeEnv>,
+    alloc: Option<RegionAllocator<'static>>,
+    live: MetadataLock<Option<LiveSessionAdmission>>,
+    permits: RegionalHandleTable<LiveSessionPermit>,
+    next_id: AtomicU64,
+}
+
+impl SessionAdmissionSubsystem {
+    #[must_use]
+    pub const fn new(
+        env: Arc<MandrillRuntimeEnv>,
+        alloc: Option<RegionAllocator<'static>>,
+    ) -> Self {
+        Self {
+            env,
+            alloc,
+            live: MetadataLock::new(None),
+            permits: RegionalHandleTable::new(),
+            next_id: AtomicU64::new(1),
+        }
+    }
+
+    const fn require_alloc(&self) -> BridgeResult<&RegionAllocator<'static>> {
+        match self.alloc.as_ref() {
+            Some(a) => Ok(a),
+            None => Err((MandrillStatus::SubsystemDisabled, "web partition disabled")),
+        }
+    }
+
+    pub fn init(&self, rt: &MandrillRuntimeInner, maximum: u32) -> BridgeResult<()> {
+        let _ = self.require_alloc()?;
+        if rt.memory.allocator(REGION_WEB).is_err() {
+            return Err((MandrillStatus::SubsystemDisabled, "REGION_WEB is disabled"));
+        }
+        let max_nz = usize::try_from(maximum)
+            .ok()
+            .and_then(NonZeroUsize::new)
+            .ok_or((MandrillStatus::InvalidConfig, "session admission maximum must be > 0"))?;
+        self.shutdown();
+        let map_mem = |e: MemoryError| (map_memory_status(e), "session admission REGION_WEB refused");
+        let owner = SessionAdmission::prepare(&rt.memory, REGION_WEB, max_nz, 2).map_err(map_mem)?;
+        let scope_slots = max_nz.get().min(64).saturating_add(2);
+        let (storage, execution, run_frames) =
+            prepare_session_admission_scope(&rt.memory, scope_slots)?;
+        self.live.with(|slot| {
+            *slot = Some(LiveSessionAdmission {
+                owner,
+                storage,
+                execution,
+                run_frames,
+            });
+        });
+        Ok(())
+    }
+
+    pub fn acquire(&self) -> BridgeResult<u64> {
+        let alloc = self.require_alloc()?;
+        let handle = self.live.with(|slot| {
+            slot.as_ref().map(|s| {
+                (
+                    s.owner.try_clone(),
+                    s.storage.try_clone(),
+                    s.execution.try_clone(),
+                    s.run_frames.try_clone(),
+                )
+            })
+        });
+        let Some((owner_res, storage_res, exec_res, frames_res)) = handle else {
+            return Err((MandrillStatus::NotFound, "session admission not initialized"));
+        };
+        let map_mem = |e: MemoryError| (map_memory_status(e), "session admission clone refused");
+        let owner = owner_res.map_err(map_mem)?;
+        let storage = storage_res.map_err(map_mem)?;
+        let execution = exec_res.map_err(map_mem)?;
+        let frames = frames_res.map_err(map_mem)?;
+        let release_signal = Cancellation::try_new().map_err(map_mem)?;
+        let ready = Deferred::<(), (MandrillStatus, &'static str)>::new();
+        let lifecycle = build_session_permit_lifecycle(
+            owner,
+            storage,
+            &execution,
+            ready.clone(),
+            release_signal.try_clone().map_err(map_mem)?,
+        );
+        let join_handle = spawn_session_permit_actor(&self.env, &lifecycle, frames, ready.clone());
+        await_actor_startup(
+            &self.env,
+            &ready,
+            &release_signal,
+            &join_handle,
+            "timed out acquiring session permit",
+            "session permit acquire cancelled",
+            "session permit acquire defect",
+        )?;
+        let session_id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let permit = LiveSessionPermit {
+            release_signal,
+            join_handle,
+        };
+        match self.permits.try_insert_in(
+            alloc,
+            self.env.handle_capacity(),
+            session_id,
+            permit,
+            "session permit table full",
+        ) {
+            Ok(_) => Ok(session_id),
+            Err((st, msg, rejected)) => {
+                release_session_permit(&self.env, &rejected);
+                Err((st, msg))
+            }
+        }
+    }
+
+    pub fn release(&self, session_id: u64) -> BridgeResult<()> {
+        let Some(permit) = self.permits.remove(&session_id) else {
+            return Err((MandrillStatus::NotFound, "session permit not found"));
+        };
+        release_session_permit(&self.env, &permit);
+        Ok(())
+    }
+
+    pub fn active(&self) -> BridgeResult<usize> {
+        self.live
+            .with(|slot| slot.as_ref().map(|s| s.owner.active()))
+            .ok_or((MandrillStatus::NotFound, "session admission not initialized"))
+    }
+
+    pub fn shutdown_admission(&self) -> BridgeResult<()> {
+        self.release_all_permits();
+        let handle = self.live.with(|slot| {
+            slot.as_ref().map(|s| {
+                (
+                    s.owner.try_clone(),
+                    s.storage.try_clone(),
+                    s.run_frames.try_clone(),
+                )
+            })
+        });
+        let Some((owner_res, storage_res, frames_res)) = handle else {
+            return Err((MandrillStatus::NotFound, "session admission not initialized"));
+        };
+        let map_mem = |e: MemoryError| (map_memory_status(e), "session shutdown clone refused");
+        let owner = owner_res.map_err(map_mem)?;
+        let storage = storage_res.map_err(map_mem)?;
+        let frames = frames_res.map_err(map_mem)?;
+        let eff = owner.shutdown(&storage);
+        match self.env.block_on_with_frames(&eff, frames) {
+            Exit::Success(()) => Ok(()),
+            Exit::Fail(st) => Err((st, "session admission shutdown failed")),
+            Exit::Interrupted => Err((MandrillStatus::Cancelled, "session shutdown cancelled")),
+            Exit::Die(_) | Exit::FinalizationFailed(_) => {
+                Err((MandrillStatus::InternalDefect, "session shutdown defect"))
+            }
+        }
+    }
+
+    fn release_all_permits(&self) {
+        while let Some((_, permit)) = self.permits.pop_first() {
+            release_session_permit(&self.env, &permit);
+        }
+    }
+
+    pub fn shutdown(&self) {
+        self.release_all_permits();
+        let live = self.live.with(Option::take);
+        if let Some(s) = live {
+            if let Ok(frames) = s.run_frames.try_clone() {
+                let eff = s.owner.shutdown(&s.storage);
+                let _ = self.env.block_on_with_frames(&eff, frames);
+            }
+            drop(s);
+        }
+        self.permits.clear_and_release();
+    }
+}
+
+fn release_session_permit(env: &Arc<MandrillRuntimeEnv>, permit: &LiveSessionPermit) {
+    let _ = permit.release_signal.request();
+    let timeout = Duration::from_millis(u64::from(env.policy.teardown_drain_timeout_ms));
+    env.join_task_sync(&permit.join_handle, timeout);
+}
+
+const fn map_admission_error(err: AdmissionError) -> MandrillStatus {
+    match err {
+        AdmissionError::Full => MandrillStatus::NoSlot,
+        AdmissionError::Closed => MandrillStatus::Closed,
+        AdmissionError::Overflow => MandrillStatus::InternalDefect,
+    }
+}
+
+fn prepare_session_admission_scope(
+    memory: &PreparedMemory<'static>,
+    scope_slots: usize,
+) -> BridgeResult<(
+    EffectConstruction<MandrillRuntimeEnv, MandrillStatus>,
+    PreparedScopedExecution<MandrillStatus>,
+    RunFrames,
+)> {
+    let map_mem = |e: MemoryError| (map_memory_status(e), "session admission scope refused");
+    let layout = Layout::from_size_align(4096, 64)
+        .map_err(|_| (MandrillStatus::InvalidConfig, "invalid session frame layout"))?;
+    let recipe_slots = scope_slots.saturating_mul(12).max(32);
+    let work_slots = scope_slots.saturating_mul(24).max(64);
+    let cleanup_slots = scope_slots.saturating_mul(4).max(16);
+    let recipes = memory.frames(REGION_WEB, recipe_slots, layout).map_err(map_mem)?;
+    let run_frames = RunFrames::new(
+        memory.frames(REGION_WEB, work_slots, layout).map_err(map_mem)?,
+        memory.frames(REGION_WEB, cleanup_slots, layout).map_err(map_mem)?,
+    )
+    .and_then(|rf| rf.with_cancellation(memory, REGION_WEB, cleanup_slots, 4))
+    .map_err(map_mem)?;
+    let cleanup = PreparedCleanupConfig::new(
+        PreparedCleanupPool::<MandrillStatus>::prepare(memory, REGION_WEB, cleanup_slots, 4)
+            .map_err(map_mem)?,
+        memory
+            .frames(
+                REGION_WEB,
+                cleanup_slots,
+                PreparedCleanupPool::<MandrillStatus>::frame_layout(),
+            )
+            .map_err(map_mem)?,
+    );
+    let panics = PreparedPanicPool::prepare(memory, REGION_WEB, WEB_PANIC_CFG).map_err(map_mem)?;
+    let pool = effect_scope! {
+        prepare_pool;
+        memory: memory,
+        metadata: REGION_WEB,
+        scopes: scope_slots,
+        limits: WEB_SCOPE_LIMITS,
+        callbacks: memory.frames(REGION_WEB, cleanup_slots, layout).map_err(map_mem)?,
+        cleanup: cleanup,
+        panic_diagnostics: panics,
+    }
+    .map_err(map_mem)?;
+    let execution = effect_scope! {
+        prepare_execution;
+        scopes: &pool,
+        frames: &run_frames,
+    }
+    .map_err(map_mem)?;
+    let storage = effect! {
+        construction;
+        pool: &recipes,
+        on_capacity: map_memory_status,
+    }
+    .map_err(map_mem)?;
+    Ok((storage, execution, run_frames))
+}
+
+fn build_session_permit_lifecycle(
+    owner: SessionAdmission,
+    storage: EffectConstruction<MandrillRuntimeEnv, MandrillStatus>,
+    execution: &PreparedScopedExecution<MandrillStatus>,
+    ready: Deferred<(), (MandrillStatus, &'static str)>,
+    release_signal: Cancellation,
+) -> Effect<(), MandrillStatus, MandrillRuntimeEnv> {
+    let outer = match storage.try_clone() {
+        Ok(s) => s,
+        Err(e) => {
+            return effect_from_result! { once; result: Err(map_memory_status(e)), };
+        }
+    };
+    let owner_slot = MetadataLock::new(Some((owner, storage)));
+    effect_scope! {
+        storage: &outer,
+        execution: execution,
+        body: move |scope| {
+            let ready = ready.clone();
+            let release_signal = release_signal.try_clone().ok();
+            let Some((owner, storage)) = owner_slot.with(Option::take) else {
+                return effect_fail! { error: MandrillStatus::InternalDefect, };
+            };
+            let acquire = owner.acquire(&storage, scope, map_admission_error);
+            effect! {
+                bind;
+                storage: &storage,
+                program: acquire,
+                body: move |()| {
+                    let ready = ready.clone();
+                    let release_signal = release_signal.as_ref().and_then(|c| c.try_clone().ok());
+                    effect_future! {
+                        exit_with_context;
+                        body: move |env: Arc<MandrillRuntimeEnv>, _ctx| {
+                            let ready = ready.clone();
+                            let release_signal =
+                                release_signal.as_ref().and_then(|c| c.try_clone().ok());
+                            async move {
+                                let _ = env.complete_deferred_now(&ready, Exit::Success(()));
+                                if let Some(sig) = release_signal {
+                                    let _ = sig.cancelled().await;
+                                }
+                                Exit::Success(())
+                            }
+                        },
+                    }
+                },
+            }
+        },
+    }
+}
+
+fn spawn_session_permit_actor(
+    env: &Arc<MandrillRuntimeEnv>,
+    lifecycle: &Effect<(), MandrillStatus, MandrillRuntimeEnv>,
+    frames: RunFrames,
+    ready: Deferred<(), (MandrillStatus, &'static str)>,
+) -> TrackedTask {
+    let env_task = Arc::clone(env);
+    let (trace_hi, trace_lo, span_id) = env.current_trace_ids();
+    let inflight = crate::event_ring::InFlightGuard::begin_actor(
+        Arc::clone(env),
+        crate::event_ring::InFlightMeta {
+            op_id: env.next_actor_op_id(),
+            subsystem: "web",
+            label: "session_admission_permit",
+            resource_id: 0,
+            trace_id_hi: trace_hi,
+            trace_id_lo: trace_lo,
+            span_id,
+        },
+    );
+    let run_fut = effect! {
+        run_with_frames;
+        program: lifecycle,
+        environment: Arc::clone(&env_task),
+        frames: frames,
+    };
+    env.spawn_tracked_handle(ActorExitFuture {
+        run: Box::pin(run_fut),
+        on_exit: Some(move |exit| {
+            let err = match exit {
+                Exit::Success(()) => (MandrillStatus::Closed, "session permit closed early"),
+                Exit::Fail(st) => (st, "session admission rejected"),
+                Exit::Interrupted => (MandrillStatus::Cancelled, "session permit interrupted"),
+                Exit::Die(_) | Exit::FinalizationFailed(_) => {
+                    (MandrillStatus::InternalDefect, "session permit defect")
+                }
+            };
+            let _ = env_task.complete_deferred_now(&ready, Exit::Fail(err));
+        }),
+        _inflight: inflight,
+    })
+}
+
+// ===========================================================================
+// 7. Rate Limiting (`effect_server_web::admission::enforce_rate`)
+// ===========================================================================
+
+struct WebRateDomain;
+
+impl KeyDomain for WebRateDomain {
+    const TAG: &'static str = "mandrill.web.ratelimit";
+}
+
+struct WebRateEnv(Arc<MemoryRateLimitStore>);
+
+impl HasRateLimitStore for WebRateEnv {
+    type Store = MemoryRateLimitStore;
+
+    fn rate_limit_store(&self) -> Arc<Self::Store> {
+        Arc::clone(&self.0)
+    }
+}
+
+/// Structured result of `effect_server_web::admission::enforce_rate`.
+#[derive(Clone, Copy)]
+pub struct WebRateDecision {
+    pub allowed: bool,
+    pub decision_code: u32,
+    pub remaining: u64,
+    pub retry_after_ms: u64,
+}
+
+struct LiveWebRateLimiter {
+    store: Arc<MemoryRateLimitStore>,
+    limiter: RateLimiter<WebRateDomain>,
+    namespace: KeyNamespace<WebRateDomain>,
+    storage: EffectConstruction<WebRateEnv, MandrillStatus>,
+    run_frames: RunFrames,
+}
+
+/// Web rate-limit subsystem backed by `effect_server_web::admission::enforce_rate` in `REGION_WEB`.
+pub struct RateLimitSubsystem {
+    env: Arc<MandrillRuntimeEnv>,
+    live: MetadataLock<Option<LiveWebRateLimiter>>,
+}
+
+impl RateLimitSubsystem {
+    #[must_use]
+    pub const fn new(env: Arc<MandrillRuntimeEnv>) -> Self {
+        Self {
+            env,
+            live: MetadataLock::new(None),
+        }
+    }
+
+    pub fn init(
+        &self,
+        rt: &MandrillRuntimeInner,
+        capacity: u64,
+        period_ms: u64,
+        max_partitions: u32,
+    ) -> BridgeResult<()> {
+        if rt.memory.allocator(REGION_WEB).is_err() {
+            return Err((MandrillStatus::SubsystemDisabled, "REGION_WEB is disabled"));
+        }
+        let cap_nz = NonZeroU64::new(capacity)
+            .ok_or((MandrillStatus::InvalidConfig, "rate limit capacity must be > 0"))?;
+        let per_nz = NonZeroU64::new(period_ms)
+            .ok_or((MandrillStatus::InvalidConfig, "rate limit period_ms must be > 0"))?;
+        let parts_nz = usize::try_from(max_partitions)
+            .ok()
+            .and_then(NonZeroUsize::new)
+            .ok_or((MandrillStatus::InvalidConfig, "rate limit max_partitions must be > 0"))?;
+        let map_mem = |e: MemoryError| (map_memory_status(e), "rate limit REGION_WEB refused");
+        self.live.with(|slot| *slot = None);
+        let layout = Layout::from_size_align(4096, 64)
+            .map_err(|_| (MandrillStatus::InvalidConfig, "invalid rate limit frame layout"))?;
+        let recipes = rt.memory.frames(REGION_WEB, 16, layout).map_err(map_mem)?;
+        let run_frames = RunFrames::new(
+            rt.memory.frames(REGION_WEB, 32, layout).map_err(map_mem)?,
+            rt.memory.frames(REGION_WEB, 8, layout).map_err(map_mem)?,
+        )
+        .and_then(|rf| rf.with_cancellation(&rt.memory, REGION_WEB, 8, 4))
+        .map_err(map_mem)?;
+        let storage = effect! {
+            construction;
+            pool: &recipes,
+            on_capacity: map_memory_status,
+        }
+        .map_err(map_mem)?;
+        let namespace = KeyNamespace::<WebRateDomain>::new("web")
+            .map_err(|_| (MandrillStatus::InternalDefect, "invalid rate limit namespace"))?;
+        let policy = RateLimitPolicy::FixedWindow {
+            capacity: cap_nz,
+            period: RateLimitPeriod::from_millis(per_nz),
+        };
+        let store = Arc::new(MemoryRateLimitStore::new(RateLimitStoreCapacity::Bounded(
+            parts_nz,
+        )));
+        self.live.with(|slot| {
+            *slot = Some(LiveWebRateLimiter {
+                store,
+                limiter: RateLimiter::new(policy),
+                namespace,
+                storage,
+                run_frames,
+            });
+        });
+        Ok(())
+    }
+
+    pub fn enforce(
+        &self,
+        partition_key: &str,
+        cost: u64,
+        now_utc_ms: i64,
+    ) -> BridgeResult<WebRateDecision> {
+        if partition_key.trim().is_empty() {
+            return Err((MandrillStatus::InvalidArg, "rate limit partition_key must not be empty"));
+        }
+        let cost_nz = NonZeroU64::new(cost)
+            .ok_or((MandrillStatus::InvalidArg, "rate limit cost must be > 0"))?;
+        let now = if now_utc_ms == 0 {
+            self.env.wall_clock.now_utc_millis()
+        } else {
+            UtcMillis::new(now_utc_ms)
+        };
+        let handle = self.live.with(|slot| {
+            slot.as_ref().map(|l| {
+                let key = StableKey::new(
+                    &l.namespace,
+                    [KeySegment::Binary(Arc::from(partition_key.as_bytes()))],
+                );
+                (
+                    Arc::clone(&l.store),
+                    l.limiter.clone(),
+                    key,
+                    l.storage.try_clone(),
+                    l.run_frames.try_clone(),
+                )
+            })
+        });
+        let Some((store, limiter, key_res, storage_res, frames_res)) = handle else {
+            return Err((MandrillStatus::NotFound, "rate limiter not initialized"));
+        };
+        let partition = key_res.map_err(|_| (MandrillStatus::InvalidArg, "invalid partition key"))?;
+        let storage =
+            storage_res.map_err(|e| (map_memory_status(e), "rate limit storage clone refused"))?;
+        let frames =
+            frames_res.map_err(|e| (map_memory_status(e), "rate limit frames clone refused"))?;
+        let rate_eff = enforce_rate(
+            &storage,
+            &limiter,
+            partition,
+            now,
+            cost_nz,
+            |err| map_web_rate_err(&err),
+            || {
+                effect_sync! {
+                    body {
+                        WebRateDecision {
+                            allowed: true,
+                            decision_code: 0,
+                            remaining: 0,
+                            retry_after_ms: 0,
+                        }
+                    },
+                }
+            },
+            |decision| {
+                let mapped = map_rate_decision(decision);
+                effect_sync! { body: move || mapped, }
+            },
+        );
+        let rate_env = Arc::new(WebRateEnv(store));
+        let eff = effect_provide_some! {
+            shared;
+            program: rate_eff,
+            project: move |_: &MandrillRuntimeEnv| Arc::clone(&rate_env),
+        };
+        match self.env.block_on_with_frames(&eff, frames) {
+            Exit::Success(decision) => Ok(decision),
+            Exit::Fail(st) => Err((st, "rate limit store error")),
+            Exit::Interrupted => Err((MandrillStatus::Cancelled, "rate limit check cancelled")),
+            Exit::Die(_) | Exit::FinalizationFailed(_) => {
+                Err((MandrillStatus::InternalDefect, "rate limit check defect"))
+            }
+        }
+    }
+
+    pub fn shutdown(&self) {
+        self.live.with(|slot| *slot = None);
+    }
+}
+
+const fn map_web_rate_err(err: &RateLimitError<MemoryRateLimitError>) -> MandrillStatus {
+    match err {
+        RateLimitError::UnsupportedFeedback => MandrillStatus::InvalidConfig,
+        RateLimitError::Uncertain(MemoryRateLimitError::CapacityExceeded) => MandrillStatus::NoSlot,
+        RateLimitError::Uncertain(
+            MemoryRateLimitError::PolicyConflict | MemoryRateLimitError::ClockRegression,
+        ) => MandrillStatus::Conflict,
+        RateLimitError::Uncertain(MemoryRateLimitError::ArithmeticOverflow) => {
+            MandrillStatus::InvalidArg
+        }
+    }
+}
+
+fn map_rate_decision(decision: RateLimitDecision) -> WebRateDecision {
+    match decision {
+        RateLimitDecision::Allowed { remaining } => WebRateDecision {
+            allowed: true,
+            decision_code: 0,
+            remaining,
+            retry_after_ms: 0,
+        },
+        RateLimitDecision::Denied {
+            remaining,
+            retry_after,
+        } => WebRateDecision {
+            allowed: false,
+            decision_code: 1,
+            remaining,
+            retry_after_ms: u64::try_from(retry_after.as_millis()).unwrap_or(u64::MAX),
+        },
+        RateLimitDecision::ImpossibleCost { .. } => WebRateDecision {
+            allowed: false,
+            decision_code: 2,
+            remaining: 0,
+            retry_after_ms: 0,
+        },
+        RateLimitDecision::AdaptationRequired { .. } => WebRateDecision {
+            allowed: false,
+            decision_code: 3,
+            remaining: 0,
+            retry_after_ms: 0,
+        },
+    }
+}
+
+// ===========================================================================
+// 8. Observability (`effect_server_web::observability::Observability`)
+// ===========================================================================
+
+#[derive(EffectEnvironment)]
+#[effect_environment(clock(provider = TokioClock, get = clock), tracer = tracer, otel = otel)]
+struct WebObsEnv {
+    clock: TokioClock,
+    tracer: Tracer,
+    otel: OtelBackend,
+}
+
+struct LiveWebObservability {
+    _hooks: Observability<ServerError, WebObsEnv>,
+    span_name: String,
+    max_concurrent_spans: u32,
+}
+
+/// Prepared `effect_server_web::observability::Observability` policy subsystem in `REGION_WEB`.
+pub struct ObservabilitySubsystem {
+    live: MetadataLock<Option<LiveWebObservability>>,
+}
+
+impl ObservabilitySubsystem {
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            live: MetadataLock::new(None),
+        }
+    }
+
+    pub fn configure(
+        &self,
+        rt: &MandrillRuntimeInner,
+        enabled: bool,
+        span_name: &str,
+        max_concurrent_spans: u32,
+    ) -> BridgeResult<()> {
+        if !enabled {
+            self.live.with(|slot| *slot = None);
+            return Ok(());
+        }
+        if rt.memory.allocator(REGION_WEB).is_err() {
+            return Err((MandrillStatus::SubsystemDisabled, "REGION_WEB is disabled"));
+        }
+        let trimmed = span_name.trim();
+        if trimmed.is_empty() {
+            return Err((MandrillStatus::InvalidConfig, "observability span_name must not be empty"));
+        }
+        let max_spans = usize::try_from(max_concurrent_spans)
+            .ok()
+            .and_then(NonZeroUsize::new)
+            .ok_or((
+                MandrillStatus::InvalidConfig,
+                "observability max_concurrent_spans must be > 0",
+            ))?;
+        let Some((_, propagation)) = rt.otel.active_backend_and_propagation() else {
+            return Err((
+                MandrillStatus::SubsystemDisabled,
+                "effect_otel propagation not initialized",
+            ));
+        };
+        let map_mem = |e: MemoryError| (map_memory_status(e), "observability REGION_WEB refused");
+        self.live.with(|slot| *slot = None);
+        let core_name: Arc<str> = Arc::from(trimmed);
+        let meta_name = Arc::clone(&core_name);
+        let metadata = move |_req: &Request, emit: &mut dyn FnMut(PreparedRequestSpan<'_>)| {
+            emit(PreparedRequestSpan {
+                name: meta_name.as_ref(),
+                attributes: &[],
+            });
+        };
+        let observe = |_obs: RequestObservation| effect_sync! { body { () }, };
+        let ctrl_layout =
+            Observability::<ServerError, WebObsEnv>::control_frame_layout(&metadata, &observe);
+        let ctrl_frames = rt.memory.frames(REGION_WEB, 2, ctrl_layout).map_err(map_mem)?;
+        let recipe_layout = Layout::from_size_align(2048, 64)
+            .map_err(|_| (MandrillStatus::InvalidConfig, "invalid observability recipe layout"))?;
+        let recipes = rt.memory.frames(REGION_WEB, 8, recipe_layout).map_err(map_mem)?;
+        let storage = effect! {
+            construction;
+            pool: &recipes,
+            on_capacity: ServerError::Memory,
+        }
+        .map_err(map_mem)?;
+        let admission = PreparedProviderAdmission::prepare(&rt.memory, REGION_WEB, max_spans, 0)
+            .map_err(map_mem)?;
+        let hooks = Observability::new_prepared(
+            &ctrl_frames,
+            &storage,
+            propagation,
+            core_name,
+            metadata,
+            observe,
+            map_otel_to_server_err,
+        )
+        .map_err(map_mem)?
+        .with_prepared_admission(admission, |err| map_obs_admission_err(&err));
+        let _verified_clone = hooks.try_clone().map_err(map_mem)?;
+        self.live.with(|slot| {
+            *slot = Some(LiveWebObservability {
+                _hooks: hooks,
+                span_name: trimmed.to_owned(),
+                max_concurrent_spans,
+            });
+        });
+        Ok(())
+    }
+
+    #[must_use]
+    pub fn status(&self) -> (bool, u32, String) {
+        self.live.with(|slot| {
+            slot.as_ref().map_or_else(
+                || (false, 0, String::new()),
+                |live| (true, live.max_concurrent_spans, live.span_name.clone()),
+            )
+        })
+    }
+
+    pub fn shutdown(&self) {
+        self.live.with(|slot| *slot = None);
+    }
+}
+
+fn map_otel_to_server_err(err: OtelNativeError) -> ServerError {
+    match err {
+        OtelNativeError::Memory(m) => ServerError::Memory(m),
+        OtelNativeError::NoActiveSpan => ServerError::Invalid("no active otel span".into()),
+        OtelNativeError::Parent(_) => ServerError::Invalid("invalid otel parent context".into()),
+        OtelNativeError::ProviderClosed => ServerError::Disconnected,
+        OtelNativeError::Native(d) => ServerError::Invalid(d.message().to_owned()),
+    }
+}
+
+fn map_obs_admission_err(err: &PreparedAdmissionError) -> ServerError {
+    match err {
+        PreparedAdmissionError::Admission(AdmissionError::Full) => {
+            ServerError::Limit("observability span admission full".into())
+        }
+        PreparedAdmissionError::Admission(AdmissionError::Closed) => ServerError::Disconnected,
+        PreparedAdmissionError::Admission(AdmissionError::Overflow) => {
+            ServerError::Invalid("observability span admission overflow".into())
+        }
+        PreparedAdmissionError::Memory(m) => ServerError::Memory(*m),
+    }
+}
+
+// ===========================================================================
+// 9. Dashboard (`effect_server_web::dashboard::{ProtectedDashboard, OperatorAccess}`)
+// ===========================================================================
+
+#[derive(EffectEnvironment)]
+#[effect_environment(request = request)]
+struct WebDashboardEnv {
+    request: Request,
+}
+
+/// Validated configuration inputs for `DashboardSubsystem::configure`.
+pub struct DashboardConfigInput<'a> {
+    pub page_path: &'a str,
+    pub live_path: &'a str,
+    pub compat_path: &'a str,
+    pub html_bytes: u64,
+    pub sse_frame_bytes: u64,
+    pub max_sessions: u32,
+    pub required_role: &'a str,
+}
+
+struct LiveDashboard {
+    _dashboard: ProtectedDashboard<ServerError, WebDashboardEnv>,
+    sampler: RuntimeSampler<std::io::Error>,
+    status_storage: EffectConstruction<MandrillRuntimeEnv, DiagnosticsError<std::io::Error>>,
+    run_frames: RunFrames,
+    required_role: String,
+    close_signal: Cancellation,
+    join_handle: Option<TrackedTask>,
+}
+
+/// Operator-authorized diagnostic dashboard subsystem backed strictly by `REGION_WEB`.
+pub struct DashboardSubsystem {
+    env: Arc<MandrillRuntimeEnv>,
+    live: MetadataLock<Option<LiveDashboard>>,
+}
+
+impl DashboardSubsystem {
+    #[must_use]
+    pub const fn new(env: Arc<MandrillRuntimeEnv>) -> Self {
+        Self {
+            env,
+            live: MetadataLock::new(None),
+        }
+    }
+
+    pub fn configure(
+        &self,
+        rt: &MandrillRuntimeInner,
+        cfg: &DashboardConfigInput<'_>,
+    ) -> BridgeResult<()> {
+        if rt.memory.allocator(REGION_WEB).is_err() {
+            return Err((MandrillStatus::SubsystemDisabled, "REGION_WEB is disabled"));
+        }
+        let policy = parse_dashboard_policy(cfg)?;
+        let required_role = cfg.required_role.trim();
+        if required_role.is_empty() {
+            return Err((
+                MandrillStatus::InvalidConfig,
+                "dashboard required_role must not be empty",
+            ));
+        }
+        self.shutdown();
+        let live = open_dashboard_actor(rt, policy, required_role.to_owned())?;
+        self.live.with(|slot| *slot = Some(live));
+        Ok(())
+    }
+
+    pub fn check_access_and_snapshot(
+        &self,
+        role: &str,
+    ) -> BridgeResult<(bool, String, MandrillDiagnosticsSnapshot)> {
+        let handle = self.live.with(|slot| {
+            slot.as_ref().map(|d| {
+                (
+                    d.required_role.clone(),
+                    d.sampler.try_clone(),
+                    d.status_storage.try_clone(),
+                    d.run_frames.try_clone(),
+                )
+            })
+        });
+        let Some((required, sampler_res, storage_res, frames_res)) = handle else {
+            return Err((MandrillStatus::NotFound, "dashboard not configured"));
+        };
+        let allowed = role.trim() == required;
+        let map_mem = |e: MemoryError| (map_memory_status(e), "dashboard status clone refused");
+        let sampler = sampler_res.map_err(map_mem)?;
+        let storage = storage_res.map_err(map_mem)?;
+        let frames = frames_res.map_err(map_mem)?;
+        let status_eff = sampler.status(&storage);
+        let snap = match self.env.block_on_with_frames(&status_eff, frames) {
+            Exit::Success(pub_val) => runtime_snapshot_to_abi(pub_val.sample),
+            Exit::Fail(_) => {
+                return Err((MandrillStatus::IoError, "dashboard sampler status failed"));
+            }
+            Exit::Interrupted => {
+                return Err((MandrillStatus::Cancelled, "dashboard snapshot cancelled"));
+            }
+            Exit::Die(_) | Exit::FinalizationFailed(_) => {
+                return Err((MandrillStatus::InternalDefect, "dashboard snapshot defect"));
+            }
+        };
+        Ok((allowed, String::from(FRAGMENT_TARGET), snap))
+    }
+
+    pub fn shutdown(&self) {
+        let live = self.live.with(Option::take);
+        if let Some(mut d) = live {
+            let _ = d.close_signal.request();
+            if let Some(join) = d.join_handle.take() {
+                let timeout =
+                    Duration::from_millis(u64::from(self.env.policy.teardown_drain_timeout_ms));
+                self.env.join_task_sync(&join, timeout);
+            }
+            drop(d);
+        }
+    }
+}
+
+fn parse_dashboard_policy(cfg: &DashboardConfigInput<'_>) -> BridgeResult<DashboardPolicy> {
+    for path in [cfg.page_path, cfg.live_path, cfg.compat_path] {
+        Route::validate_literal(path)
+            .map_err(|_| (MandrillStatus::InvalidConfig, "invalid dashboard literal path"))?;
+    }
+    let html_bytes = usize::try_from(cfg.html_bytes)
+        .ok()
+        .and_then(NonZeroUsize::new)
+        .ok_or((MandrillStatus::InvalidConfig, "dashboard html_bytes must be > 0"))?;
+    let frame_bytes = usize::try_from(cfg.sse_frame_bytes)
+        .ok()
+        .and_then(NonZeroUsize::new)
+        .ok_or((MandrillStatus::InvalidConfig, "dashboard sse_frame_bytes must be > 0"))?;
+    let sessions = usize::try_from(cfg.max_sessions)
+        .ok()
+        .and_then(NonZeroUsize::new)
+        .ok_or((MandrillStatus::InvalidConfig, "dashboard max_sessions must be > 0"))?;
+    Ok(DashboardPolicy {
+        page: Arc::from(cfg.page_path),
+        live: Arc::from(cfg.live_path),
+        compatibility: Arc::from(cfg.compat_path),
+        html_bytes,
+        sse: SsePolicy {
+            frame_bytes,
+            cursor_bytes: NonZeroUsize::MIN.saturating_add(127),
+        },
+        sessions,
+    })
+}
+
+type DashboardSamplerScope = (
+    EffectConstruction<MandrillRuntimeEnv, DiagnosticsError<std::io::Error>>,
+    PreparedScopedExecution<DiagnosticsError<std::io::Error>>,
+    RunFrames,
+);
+
+fn prepare_dashboard_sampler_scope(
+    memory: &PreparedMemory<'static>,
+) -> BridgeResult<DashboardSamplerScope> {
+    type DiagErr = DiagnosticsError<std::io::Error>;
+    let map_mem = |e: MemoryError| (map_memory_status(e), "dashboard sampler REGION_WEB refused");
+    let base = Layout::from_size_align(6144, 64)
+        .map_err(|_| (MandrillStatus::InvalidConfig, "invalid dashboard frame layout"))?;
+    let layout = layout_envelope(&[base, TokioClock::sleep_frame_layout()]).map_err(map_mem)?;
+    let recipes = memory.frames(REGION_WEB, 24, layout).map_err(map_mem)?;
+    let run_frames = RunFrames::new(
+        memory.frames(REGION_WEB, 64, layout).map_err(map_mem)?,
+        memory.frames(REGION_WEB, 16, layout).map_err(map_mem)?,
+    )
+    .and_then(|rf| rf.with_cancellation(memory, REGION_WEB, 16, 8))
+    .and_then(|rf| {
+        rf.with_child_cancellation_groups(
+            memory,
+            REGION_WEB,
+            16,
+            8,
+            NonZeroUsize::MIN.saturating_add(3),
+            NonZeroUsize::MIN.saturating_add(3),
+        )
+    })
+    .map_err(map_mem)?;
+    let cleanup = PreparedCleanupConfig::new(
+        PreparedCleanupPool::<DiagErr>::prepare(memory, REGION_WEB, 8, 4).map_err(map_mem)?,
+        memory
+            .frames(REGION_WEB, 8, PreparedCleanupPool::<DiagErr>::frame_layout())
+            .map_err(map_mem)?,
+    );
+    let panics = PreparedPanicPool::prepare(memory, REGION_WEB, WEB_PANIC_CFG).map_err(map_mem)?;
+    let pool = effect_scope! {
+        prepare_pool;
+        memory: memory,
+        metadata: REGION_WEB,
+        scopes: 4,
+        limits: WEB_SCOPE_LIMITS,
+        callbacks: memory.frames(REGION_WEB, 8, layout).map_err(map_mem)?,
+        cleanup: cleanup,
+        panic_diagnostics: panics,
+    }
+    .map_err(map_mem)?;
+    let execution = effect_scope! {
+        prepare_execution;
+        scopes: &pool,
+        frames: &run_frames,
+    }
+    .map_err(map_mem)?;
+    let storage = effect! {
+        construction;
+        pool: &recipes,
+        on_capacity: DiagnosticsError::Memory,
+    }
+    .map_err(map_mem)?;
+    Ok((storage, execution, run_frames))
+}
+
+fn open_dashboard_actor(
+    rt: &MandrillRuntimeInner,
+    policy: DashboardPolicy,
+    required_role: String,
+) -> BridgeResult<LiveDashboard> {
+    let map_mem = |e: MemoryError| (map_memory_status(e), "dashboard REGION_WEB refused");
+    let output = PreparedDashboardOutput::prepare(
+        &rt.memory,
+        REGION_WEB,
+        2,
+        Bytes::new(policy.html_bytes.get()),
+        2,
+        Bytes::new(policy.sse.frame_bytes.get()),
+        policy.sessions,
+    )
+    .map_err(map_mem)?;
+    let diag_mem = Arc::new(
+        PreparedDiagnostics::<std::io::Error>::prepare(
+            &rt.memory,
+            REGION_WEB,
+            NonZeroUsize::MIN,
+            NonZeroUsize::MIN.saturating_add(1),
+        )
+        .map_err(map_mem)?,
+    );
+    let (storage, execution, run_frames) = prepare_dashboard_sampler_scope(&rt.memory)?;
+    let status_storage = storage.try_clone().map_err(map_mem)?;
+    let actor_frames = run_frames.try_clone().map_err(map_mem)?;
+    let ready = Deferred::<RuntimeSampler<std::io::Error>, (MandrillStatus, &'static str)>::new();
+    let close_signal = Cancellation::try_new().map_err(map_mem)?;
+    let lifecycle = build_dashboard_sampler_lifecycle(
+        storage,
+        &execution,
+        diag_mem,
+        ready.clone(),
+        close_signal.try_clone().map_err(map_mem)?,
+    );
+    let join_handle = spawn_dashboard_sampler_actor(&rt.env, &lifecycle, actor_frames, ready.clone());
+    let sampler = await_actor_startup(
+        &rt.env,
+        &ready,
+        &close_signal,
+        &join_handle,
+        "timed out starting dashboard sampler",
+        "dashboard sampler start cancelled",
+        "dashboard sampler start defect",
+    )?;
+    let dash_sampler = sampler.try_clone().map_err(map_mem)?;
+    let dashboard = build_protected_dashboard(&rt.memory, policy, &required_role, dash_sampler, output)?;
+    Ok(LiveDashboard {
+        _dashboard: dashboard,
+        sampler,
+        status_storage,
+        run_frames,
+        required_role,
+        close_signal,
+        join_handle: Some(join_handle),
+    })
+}
+
+fn build_dashboard_sampler_lifecycle(
+    storage: EffectConstruction<MandrillRuntimeEnv, DiagnosticsError<std::io::Error>>,
+    execution: &PreparedScopedExecution<DiagnosticsError<std::io::Error>>,
+    diag_mem: Arc<PreparedDiagnostics<std::io::Error>>,
+    ready: Deferred<RuntimeSampler<std::io::Error>, (MandrillStatus, &'static str)>,
+    close_signal: Cancellation,
+) -> Effect<(), DiagnosticsError<std::io::Error>, MandrillRuntimeEnv> {
+    let outer = match storage.try_clone() {
+        Ok(s) => s,
+        Err(e) => {
+            return effect_from_result! { once; result: Err(DiagnosticsError::Memory(e)), };
+        }
+    };
+    let slot = MetadataLock::new(Some((storage, diag_mem)));
+    effect_scope! {
+        storage: &outer,
+        execution: execution,
+        body: move |scope| {
+            let ready = ready.clone();
+            let close_signal = close_signal.try_clone().ok();
+            let Some((storage, diag_mem)) = slot.with(Option::take) else {
+                return effect_fail! { error: DiagnosticsError::Memory(MemoryError::Busy), };
+            };
+            let tracker = OperationTracker::new();
+            let acquired = RuntimeSampler::scoped_prepared(
+                &storage,
+                scope,
+                Duration::from_secs(5),
+                diag_mem,
+                move || {
+                    let t = tracker.try_clone().unwrap_or_default();
+                    sample_process_effect(t)
+                },
+            );
+            effect! {
+                bind;
+                storage: &storage,
+                program: acquired,
+                body: move |sampler| {
+                    let ready = ready.clone();
+                    let close_signal = close_signal.as_ref().and_then(|c| c.try_clone().ok());
+                    let cloned = sampler.try_clone();
+                    effect_future! {
+                        exit_with_context;
+                        body: move |env: Arc<MandrillRuntimeEnv>, _ctx| {
+                            let ready = ready.clone();
+                            let close_signal = close_signal.as_ref().and_then(|c| c.try_clone().ok());
+                            let cloned = cloned
+                                .as_ref()
+                                .map_err(|e| *e)
+                                .and_then(RuntimeSampler::try_clone);
+                            async move {
+                                match cloned {
+                                    Ok(s) => {
+                                        let _ = env.complete_deferred_now(&ready, Exit::Success(s));
+                                        if let Some(cancel) = close_signal {
+                                            let _ = cancel.cancelled().await;
+                                        }
+                                        Exit::Success(())
+                                    }
+                                    Err(e) => {
+                                        let _ = env.complete_deferred_now(
+                                            &ready,
+                                            Exit::Fail((
+                                                map_memory_status(e),
+                                                "dashboard sampler clone failed",
+                                            )),
+                                        );
+                                        Exit::Fail(DiagnosticsError::Memory(e))
+                                    }
+                                }
+                            }
+                        },
+                    }
+                },
+            }
+        },
+    }
+}
+
+fn spawn_dashboard_sampler_actor(
+    env: &Arc<MandrillRuntimeEnv>,
+    lifecycle: &Effect<(), DiagnosticsError<std::io::Error>, MandrillRuntimeEnv>,
+    frames: RunFrames,
+    ready: Deferred<RuntimeSampler<std::io::Error>, (MandrillStatus, &'static str)>,
+) -> TrackedTask {
+    let env_task = Arc::clone(env);
+    let (trace_hi, trace_lo, span_id) = env.current_trace_ids();
+    let inflight = crate::event_ring::InFlightGuard::begin_actor(
+        Arc::clone(env),
+        crate::event_ring::InFlightMeta {
+            op_id: env.next_actor_op_id(),
+            subsystem: "web",
+            label: "dashboard_sampler_actor",
+            resource_id: 0,
+            trace_id_hi: trace_hi,
+            trace_id_lo: trace_lo,
+            span_id,
+        },
+    );
+    let run_fut = effect! {
+        run_with_frames;
+        program: lifecycle,
+        environment: Arc::clone(&env_task),
+        frames: frames,
+    };
+    env.spawn_tracked_handle(ActorExitFuture {
+        run: Box::pin(run_fut),
+        on_exit: Some(move |exit| {
+            let err = match exit {
+                Exit::Success(()) => (MandrillStatus::Closed, "dashboard sampler exited early"),
+                Exit::Fail(_) => (MandrillStatus::IoError, "dashboard sampler failed"),
+                Exit::Interrupted => (MandrillStatus::Cancelled, "dashboard sampler interrupted"),
+                Exit::Die(_) | Exit::FinalizationFailed(_) => {
+                    (MandrillStatus::InternalDefect, "dashboard sampler defect")
+                }
+            };
+            let _ = env_task.complete_deferred_now(&ready, Exit::Fail(err));
+        }),
+        _inflight: inflight,
+    })
+}
+
+fn build_protected_dashboard(
+    memory: &PreparedMemory<'static>,
+    policy: DashboardPolicy,
+    required_role: &str,
+    sampler: RuntimeSampler<std::io::Error>,
+    output: PreparedDashboardOutput,
+) -> BridgeResult<ProtectedDashboard<ServerError, WebDashboardEnv>> {
+    let map_mem = |e: MemoryError| (map_memory_status(e), "dashboard route storage refused");
+    let layout = Layout::from_size_align(2048, 64)
+        .map_err(|_| (MandrillStatus::InvalidConfig, "invalid dashboard route layout"))?;
+    let recipes = memory.frames(REGION_WEB, 12, layout).map_err(map_mem)?;
+    let storage = effect! {
+        construction;
+        pool: &recipes,
+        on_capacity: ServerError::Memory,
+    }
+    .map_err(map_mem)?;
+    let role_expected = required_role.to_owned();
+    let access = OperatorAccess::native(move |req: Request| {
+        let expected = role_expected.clone();
+        effect_try_sync! {
+            once;
+            body: move || {
+                let got = req
+                    .headers()
+                    .get("x-operator-role")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("");
+                if got == expected {
+                    Ok(())
+                } else {
+                    Err(ServerError::Invalid("operator access denied".into()))
+                }
+            },
+            on_error: core::convert::identity,
+        }
+    });
+    let presentation = DashboardPresentation {
+        page: Arc::new(|page: DashboardPage| {
+            let text = page.path.to_string();
+            effect_sync! { once; body: move || HtmlContent::text(text), }
+        }),
+        fragment: Arc::new(|_page: DashboardPage| {
+            effect_sync! { once; body: move || HtmlContent::text(FRAGMENT_TARGET), }
+        }),
+        compatibility: Arc::new(|page: DashboardPage| {
+            let text = page.path.to_string();
+            effect_sync! { once; body: move || HtmlContent::text(text), }
+        }),
+        capacity: Arc::new(|_err| {
+            effect_sync! { once; body: move || HtmlContent::text("capacity exceeded"), }
+        }),
+    };
+    ProtectedDashboard::new_prepared(
+        &storage,
+        policy,
+        access,
+        presentation,
+        sampler,
+        |err| match err {
+            DiagnosticsError::Memory(m) => ServerError::Memory(m),
+            DiagnosticsError::Source(_)
+            | DiagnosticsError::Subscription(_)
+            | DiagnosticsError::Native(_)
+            | DiagnosticsError::Definition => ServerError::Invalid("dashboard diagnostics".into()),
+        },
+        core::convert::identity,
+        output,
+    )
+    .map_err(|_| (MandrillStatus::InvalidConfig, "ProtectedDashboard construction failed"))
+}
+
+// ===========================================================================
+// 10. Application (`web!`), Database, Identity, & Rendering Bridges
+// ===========================================================================
+
+/// Compiler-derived `PreparedWeb` hook frame demand and descriptor summary.
+#[derive(Clone, Copy)]
+pub struct WebApplicationSummary {
+    pub startup_recipe_frames: usize,
+    pub per_request_recipe_frames: usize,
+    pub recipe_frame_bytes: usize,
+    pub work_frame_bytes: usize,
+    pub has_static_assets: bool,
+}
+
+/// Assemble an inert `PreparedWeb` descriptor via `effect_server_web::web!` and report
+/// compiler-derived hook frame demands and static-asset mountability.
+pub fn describe_web_application(
+    env: &Arc<MandrillRuntimeEnv>,
+    listen_addr: &str,
+    protocols_raw: u32,
+    has_static_assets: bool,
+) -> BridgeResult<WebApplicationSummary> {
+    let addr: SocketAddr = listen_addr
+        .trim()
+        .parse()
+        .map_err(|_| (MandrillStatus::InvalidArg, "invalid web application listen address"))?;
+    let protocols = match protocols_raw {
+        0 => HttpProtocols::Http1,
+        1 => HttpProtocols::Http2,
+        2 => HttpProtocols::Http1And2,
+        _ => return Err((MandrillStatus::InvalidConfig, "invalid HTTP protocols discriminant")),
+    };
+    let policy = server! {
+        policy;
+        body_policy: BodyPolicy {
+            frames: NonZeroUsize::MIN.saturating_add(3),
+            chunk_bytes: NonZeroUsize::MIN.saturating_add(4095),
+        },
+        host_policy: HostPolicy {
+            drain: Duration::from_secs(1),
+        },
+        native_error: core::convert::identity,
+        on_error: |_err: ServerError| {
+            effect_sync! { once; body: move || reply! { text(String::from("error")) }, }
+        },
+    };
+    let base_router: Router<ServerError, MandrillRuntimeEnv> = router! {}
+        .map_err(|_| (MandrillStatus::InternalDefect, "web application router init failed"))?;
+    let env_for_app = Arc::clone(env);
+    let app: PreparedWeb<(), ServerError, MandrillRuntimeEnv> = web! {
+        policy: policy,
+        web_errors: |err: WebError| ServerError::Configuration(err.to_string()),
+        startup: |_scope: Scope<ServerError>| effect_sync! { body { () }, },
+        environment: move |_caps: Arc<()>, _req: Request| {
+            let env = Arc::clone(&env_for_app);
+            effect_sync! { once; body: move || env, }
+        },
+        listen: addr,
+        protocols: protocols,
+        routes: move |_caps: Arc<()>| base_router.clone(),
+        memory: |_srv: Server<ServerError, MandrillRuntimeEnv>| {
+            Err(ServerError::Configuration("inert application descriptor".into()))
+        },
+    };
+    let _verified = app
+        .try_clone()
+        .map_err(|e| (map_memory_status(e), "PreparedWeb try_clone refused"))?;
+    let demand = PreparedWeb::<(), ServerError, MandrillRuntimeEnv>::prepared_hook_demand()
+        .map_err(|e| (map_memory_status(e), "PreparedWeb hook demand overflow"))?;
+    Ok(WebApplicationSummary {
+        startup_recipe_frames: demand.startup_recipe_frames,
+        per_request_recipe_frames: demand.per_request_recipe_frames,
+        recipe_frame_bytes: demand.recipe_frame_layout.size(),
+        work_frame_bytes: demand.work_frame_layout.size(),
+        has_static_assets,
+    })
+}
+
+/// Safe SQL readiness & sync-panel projection returned by `effect_server_web::database`.
+#[derive(Clone, Copy)]
+pub struct WebDatabaseStatus {
+    pub ready: bool,
+    pub sync_available: bool,
+    pub cdc_operations: i64,
+    pub main_wal_bytes: u64,
+    pub revert_wal_bytes: u64,
+    pub network_sent_bytes: usize,
+    pub network_received_bytes: usize,
+}
+
+fn web_database_layouts() -> Result<(Layout, Layout), MemoryError> {
+    let base = Layout::from_size_align(4096, 64).map_err(|_| MemoryError::InvalidLayout)?;
+    let scalar = SqlClient::scalar_demand::<
+        effect_sql::FreshStatement,
+        fn() -> Result<effect_sql::SqlStatement, SqlError>,
+        i64,
+        MandrillRuntimeEnv,
+    >()?;
+    let first = SqlClient::first_demand::<
+        effect_sql::FreshStatement,
+        fn() -> Result<effect_sql::SqlStatement, SqlError>,
+        i64,
+        MandrillRuntimeEnv,
+    >()?;
+    let recipe = layout_envelope(&[
+        base,
+        scalar.recipe.frame_layout,
+        first.recipe.frame_layout,
+    ])?;
+    let work = layout_envelope(&[
+        base,
+        crate::memory::run_frames_work_layout()?,
+        scalar.maximum_work_layout()?,
+        first.maximum_work_layout()?,
+    ])?;
+    Ok((recipe, work))
+}
+
+/// Run `effect_server_web::database::{readiness, readiness_prepared, sync_panel}` against
+/// an open SQL pool using `REGION_WEB`-budgeted storage.
+pub fn check_web_database_status(
+    rt: &MandrillRuntimeInner,
+    pool_id: u64,
+    prepared_readiness: bool,
+) -> BridgeResult<WebDatabaseStatus> {
+    if rt.memory.allocator(REGION_WEB).is_err() {
+        return Err((MandrillStatus::SubsystemDisabled, "REGION_WEB is disabled"));
+    }
+    let kernel = rt.sql.pool_kernel(pool_id)?;
+    let pool = kernel.pool().clone();
+    let map_mem = |e: MemoryError| (map_memory_status(e), "web database REGION_WEB refused");
+    let (recipe_layout, work_layout) = web_database_layouts().map_err(map_mem)?;
+    let client_recipes = rt.memory.frames(REGION_WEB, 16, recipe_layout).map_err(map_mem)?;
+    let panel_recipes = rt.memory.frames(REGION_WEB, 12, recipe_layout).map_err(map_mem)?;
+    let run_frames = RunFrames::new(
+        rt.memory.frames(REGION_WEB, 32, work_layout).map_err(map_mem)?,
+        rt.memory.frames(REGION_WEB, 8, work_layout).map_err(map_mem)?,
+    )
+    .and_then(|rf| rf.with_cancellation(&rt.memory, REGION_WEB, 8, 4))
+    .map_err(map_mem)?;
+    let client = build_web_sql_client(rt, pool, client_recipes, prepared_readiness)?;
+    let ready_eff = if prepared_readiness {
+        web_database::readiness_prepared::<MandrillRuntimeEnv>(&client)
+    } else {
+        web_database::readiness::<MandrillRuntimeEnv>(&client)
+    };
+    let ready_frames = run_frames.try_clone().map_err(map_mem)?;
+    let ready = match rt.env.block_on_with_frames(&ready_eff, ready_frames) {
+        Exit::Success(ok) => ok,
+        Exit::Fail(SqlError::Memory(m)) => {
+            return Err((map_memory_status(m), "web database readiness memory refused"));
+        }
+        Exit::Fail(_) => false,
+        Exit::Interrupted => return Err((MandrillStatus::Cancelled, "web database readiness cancelled")),
+        Exit::Die(_) | Exit::FinalizationFailed(_) => {
+            return Err((MandrillStatus::InternalDefect, "web database readiness defect"));
+        }
+    };
+    let panel_storage = effect! {
+        construction;
+        pool: &panel_recipes,
+        on_capacity: SqlError::Memory,
+    }
+    .map_err(map_mem)?;
+    let panel_eff = web_database::sync_panel(
+        &panel_storage,
+        &client,
+        core::convert::identity,
+        |obs| effect_sync! { once; body: move || obs, },
+    );
+    drop(client);
+    let sync_status = match rt.env.block_on_with_frames(&panel_eff, run_frames) {
+        Exit::Success(obs) => WebDatabaseStatus {
+            ready,
+            sync_available: true,
+            cdc_operations: obs.cdc_operations,
+            main_wal_bytes: obs.main_wal_bytes,
+            revert_wal_bytes: obs.revert_wal_bytes,
+            network_sent_bytes: obs.network_sent_bytes,
+            network_received_bytes: obs.network_received_bytes,
+        },
+        Exit::Fail(_) => WebDatabaseStatus {
+            ready,
+            sync_available: false,
+            cdc_operations: 0,
+            main_wal_bytes: 0,
+            revert_wal_bytes: 0,
+            network_sent_bytes: 0,
+            network_received_bytes: 0,
+        },
+        Exit::Interrupted => return Err((MandrillStatus::Cancelled, "web database sync cancelled")),
+        Exit::Die(_) | Exit::FinalizationFailed(_) => {
+            return Err((MandrillStatus::InternalDefect, "web database sync defect"));
+        }
+    };
+    Ok(sync_status)
+}
+
+fn build_web_sql_client(
+    rt: &MandrillRuntimeInner,
+    pool: effect_sql::sqlx::TursoPool,
+    recipes: effect::memory::FramePool<'static>,
+    prepared_readiness: bool,
+) -> BridgeResult<SqlClient> {
+    let map_mem = |e: MemoryError| (map_memory_status(e), "web database client REGION_WEB refused");
+    if !prepared_readiness {
+        return sql! {
+            client;
+            pool: pool,
+            recipes: recipes,
+        }
+        .map_err(map_mem);
+    }
+    let session_pool = Arc::new(
+        sql! {
+            prepared_session_pool;
+            memory: rt.memory,
+            region: REGION_WEB,
+            capacity: PreparedSqlSessionCapacity {
+                sessions: 1,
+                frames_per_session: 4,
+            },
+        }
+        .map_err(map_mem)?,
+    );
+    let rows_pool: PreparedTursoRowsPool = sql! {
+        prepared_native_rows;
+        memory: rt.memory,
+        region: REGION_WEB,
+        capacity: PreparedTursoRowsCapacity {
+            rows: 2,
+            max_columns: 2,
+            bytes_per_row: 128,
+            column_name_bytes: 32,
+            column_type_bytes: 32,
+        },
+    }
+    .map_err(|err| match err {
+        PreparedNativeRowsError::Region(m) => map_mem(m),
+        PreparedNativeRowsError::Rows(_) => {
+            (MandrillStatus::MemoryUnderbudget, "web database rows pool refused")
+        }
+    })?;
+    sql! {
+        client;
+        pool: pool,
+        recipes: recipes,
+        session_pool: session_pool,
+    }
+    .map(|client| client.with_rows_pool(Arc::new(rows_pool)))
+    .map_err(map_mem)
+}
+
+/// Evaluate `effect_server_web::identity::{admitted_stage, verified_bearer, prepared_verified_bearer,
+/// verified_cookie, prepared_verified_cookie}` against a synthetic request header in `REGION_WEB`.
+pub fn check_web_identity_stage(
+    rt: &MandrillRuntimeInner,
+    stage_kind: u32,
+    max_concurrent: u32,
+    header_bytes: usize,
+    header_value: &str,
+) -> BridgeResult<bool> {
+    if stage_kind == 4 {
+        return Err((
+            MandrillStatus::SubsystemDisabled,
+            "server_antiforgery requires BrowserSelection on RuntimeIdentityPolicies",
+        ));
+    }
+    if stage_kind > 4 {
+        return Err((MandrillStatus::InvalidArg, "invalid web identity stage_kind"));
+    }
+    if rt.memory.allocator(REGION_WEB).is_err() {
+        return Err((MandrillStatus::SubsystemDisabled, "REGION_WEB is disabled"));
+    }
+    let max_nz = usize::try_from(max_concurrent)
+        .ok()
+        .and_then(NonZeroUsize::new)
+        .ok_or((MandrillStatus::InvalidConfig, "identity stage max_concurrent must be > 0"))?;
+    let engine = rt.identity.require_engine()?;
+    let map_mem = |e: MemoryError| (map_memory_status(e), "web identity stage REGION_WEB refused");
+    let layout = Layout::from_size_align(4096, 64)
+        .map_err(|_| (MandrillStatus::InvalidConfig, "invalid web identity frame layout"))?;
+    let recipes = rt.memory.frames(REGION_WEB, 24, layout).map_err(map_mem)?;
+    let run_frames = RunFrames::new(
+        rt.memory.frames(REGION_WEB, 48, layout).map_err(map_mem)?,
+        rt.memory.frames(REGION_WEB, 16, layout).map_err(map_mem)?,
+    )
+    .and_then(|rf| rf.with_cancellation(&rt.memory, REGION_WEB, 12, 4))
+    .map_err(map_mem)?;
+    let storage = effect! {
+        construction;
+        pool: &recipes,
+        on_capacity: map_memory_status,
+    }
+    .map_err(map_mem)?;
+    let admission =
+        PreparedProviderAdmission::prepare(&rt.memory, REGION_WEB, max_nz, 0).map_err(map_mem)?;
+    let guard = build_identity_guard(&storage, &engine.definition, stage_kind, header_bytes)?;
+    let admitted = web_identity::admitted_stage(&storage, guard, admission, |err| match err {
+        PreparedAdmissionError::Admission(a) => map_admission_error(a),
+        PreparedAdmissionError::Memory(m) => map_memory_status(m),
+    });
+    let req = build_stage_request(stage_kind, header_value)?;
+    let eff = admitted(req);
+    match rt.env.block_on_with_frames(&eff, run_frames) {
+        Exit::Success(ok) => Ok(ok),
+        Exit::Fail(st) => Err((st, "web identity stage failed")),
+        Exit::Interrupted => Err((MandrillStatus::Cancelled, "web identity stage cancelled")),
+        Exit::Die(_) | Exit::FinalizationFailed(_) => {
+            Err((MandrillStatus::InternalDefect, "web identity stage defect"))
+        }
+    }
+}
+
+fn build_identity_guard(
+    storage: &EffectConstruction<MandrillRuntimeEnv, MandrillStatus>,
+    definition: &crate::identity::RuntimeIdentityDef,
+    stage_kind: u32,
+    header_bytes: usize,
+) -> BridgeResult<effect_server_web::security::SecurityGuard<MandrillStatus, MandrillRuntimeEnv>> {
+    match stage_kind {
+        0 => Ok(web_identity::verified_bearer(storage, definition)),
+        1 => {
+            let cap = NonZeroUsize::new(header_bytes).ok_or((
+                MandrillStatus::InvalidConfig,
+                "prepared_verified_bearer header_bytes must be > 0",
+            ))?;
+            Ok(web_identity::prepared_verified_bearer(storage, definition, cap))
+        }
+        2 => Ok(web_identity::verified_cookie(storage, definition)),
+        3 => {
+            let cap = NonZeroUsize::new(header_bytes).ok_or((
+                MandrillStatus::InvalidConfig,
+                "prepared_verified_cookie header_bytes must be > 0",
+            ))?;
+            Ok(web_identity::prepared_verified_cookie(storage, definition, cap))
+        }
+        _ => Err((MandrillStatus::InvalidArg, "invalid web identity stage_kind")),
+    }
+}
+
+fn build_stage_request(stage_kind: u32, header_value: &str) -> BridgeResult<Request> {
+    let mut builder = http::Request::builder().method(Method::GET).uri("/");
+    if !header_value.is_empty() {
+        let hv = HeaderValue::from_str(header_value)
+            .map_err(|_| (MandrillStatus::InvalidArg, "invalid identity stage header value"))?;
+        let name = if stage_kind <= 1 {
+            http::header::AUTHORIZATION
+        } else {
+            http::header::COOKIE
+        };
+        builder = builder.header(name, hv);
+    }
+    let http_req = builder
+        .body(Body::empty())
+        .map_err(|_| (MandrillStatus::InvalidArg, "failed building identity stage request"))?;
+    let cancel = Cancellation::try_new()
+        .map_err(|e| (map_memory_status(e), "identity stage cancel failed"))?;
+    Request::from_native(http_req, cancel)
+        .map_err(|_| (MandrillStatus::InternalDefect, "identity stage Request wrap failed"))
+}
+
+/// Render escaped HTML (`PreparedHtmlWriter::write_text` + optional trusted prefix/suffix)
+/// strictly into a regional `Buffer<'static>` lease carved from `REGION_WEB`.
+pub fn render_escaped_html_prepared(
+    rt: &MandrillRuntimeInner,
+    prefix_markup: &str,
+    escaped_text: &str,
+    suffix_markup: &str,
+    buffer_bytes: usize,
+) -> BridgeResult<String> {
+    if rt.memory.allocator(REGION_WEB).is_err() {
+        return Err((MandrillStatus::SubsystemDisabled, "REGION_WEB is disabled"));
+    }
+    let max_nz = NonZeroUsize::new(buffer_bytes)
+        .ok_or((MandrillStatus::InvalidArg, "HTML buffer_bytes must be > 0"))?;
+    let map_mem = |e: MemoryError| (map_memory_status(e), "PreparedHtmlWriter REGION_WEB refused");
+    let pool = rt
+        .memory
+        .buffers(REGION_WEB, 1, Bytes::new(max_nz.get()))
+        .map_err(map_mem)?;
+    let lease = pool.checkout().map_err(map_mem)?;
+    let reply = prepared_html_into::<_, ServerError, MandrillRuntimeEnv>(
+        lease,
+        (prefix_markup, escaped_text, suffix_markup),
+        |(prefix, text, suffix), writer| {
+            if !prefix.is_empty() {
+                writer.write_trusted(prefix)?;
+            }
+            writer.write_text(text)?;
+            if !suffix.is_empty() {
+                writer.write_trusted(suffix)?;
+            }
+            Ok(())
+        },
+        core::convert::identity,
+    )
+    .map_err(|err| {
+        if let ServerError::Memory(m) = err {
+            (map_memory_status(m), "PreparedHtmlWriter buffer overflow")
+        } else {
+            (MandrillStatus::InvalidArg, "PreparedHtmlWriter formatting failed")
+        }
+    })?;
+    let finite = reply
+        .into_finite(max_nz)
+        .map_err(|_| (MandrillStatus::MemoryUnderbudget, "rendered HTML exceeds buffer_bytes"))?;
+    let rendered = String::from_utf8(finite.bytes.to_vec())
+        .map_err(|_| (MandrillStatus::InternalDefect, "non-UTF-8 rendered HTML"))?;
+    drop(finite);
+    drop(pool);
+    Ok(rendered)
 }

@@ -53,8 +53,8 @@ fn make_translator(cms: &CmsState, locale: &str) -> TranslateKeyFunc<Request> {
     let entries = cms.collect_translations_for_locale(locale);
     Arc::new(move |_req: &Request, key: &str| {
         entries
-            .iter()
-            .find(|(k, _)| k == key)
+            .as_ref()
+            .and_then(|vec| vec.as_slice().iter().find(|(k, _)| k == key))
             .map_or_else(|| key.to_owned(), |(_, v)| v.clone())
     })
 }

@@ -233,6 +233,11 @@
    #:rep-decision-vary-p
    #:rep-decision-invoke-renderer-p
    #:rep-decision-index
+   #:srv-cookie-token-valid-p
+   #:srv-cookie-starts-with-p
+   #:srv-cookie-same-site-valid-p
+   #:validate-reply-cookie-attrs-p
+   #:validate-reply-cookie-deletion-p
    ;; Domain 19: Full `effect_server_web` security, cache, maintenance, availability & i18n policy kernel
    #:web-flag-csp-nonce
    #:web-flag-hsts
@@ -281,6 +286,16 @@
    #:validate-catalog-limits-p
    #:validate-missing-message-policy-p
    #:validate-compression-vary-p
+   #:web-rate-allowed
+   #:web-rate-denied
+   #:web-rate-impossible-cost
+   #:web-rate-adaptation-required
+   #:rate-decision-kind-valid-p
+   #:session-admission-step-valid-p
+   #:dashboard-access-allowed-p
+   #:web-nonempty-string-p
+   #:resolve-locale-preference
+   #:locale-preference-fallback-p
    ;; Domain 20: Full `crates/effect_sql` config, migrator, observation, cursor & error-mapping kernel
    #:sqlcfg-flag-mvcc
    #:sqlcfg-flag-read-only
@@ -340,6 +355,9 @@
    #:sqlcur-can-settle-tx-p
    #:sqlcur-can-close-pool-p
    #:sqlcfg-error-tag-distinct-code
+   #:sqlcfg-busy-timeout-valid-p
+   #:sqlcfg-nonempty-sql-strings-p
+   #:sqlcfg-batch-statements-valid-p
    ;; Domain 21: Full `crates/effect_server_identity` workflows, keyring, MFA, sessions & authority kernel
    #:idw-key-pending
    #:idw-key-active
@@ -374,6 +392,16 @@
    #:idw-authority-decide
    #:idw-page-limit-valid-p
    #:idw-scoped-record-emitted-p
+   #:idw-prefix-at-p
+   #:idw-starts-with-p
+   #:idw-passkey-origin-valid-p
+   #:idw-passkey-origins-valid-p
+   #:idw-validate-passkey-rp-p
+   #:idw-string-in-list-p
+   #:idw-external-provider-allowed-p
+   #:idw-cookie-max-age-valid-p
+   #:idw-optional-nonempty-strings-p
+   #:idw-token-options-valid-p
    ;; Domain 22 (Part 1): Full `crates/effect_html` security, Datastar SSE & DSD Suspense kernel
    #:html-sec-shadow-open
    #:html-sec-shadow-closed
@@ -406,6 +434,8 @@
    #:hsusp-fault-isolates-p
    #:html-runtime-config-valid-p
    #:validate-html-runtime-config
+   #:html-builder-caps-allowed-p
+   #:html-builder-narrow-caps
    ;; Domain 22 (Part 2): Full `crates/effect_cms` temporal, access, validation, attachment & SEO kernel
    #:cms-tmp-upcoming
    #:cms-tmp-active
@@ -436,6 +466,7 @@
    #:cms-seo-noindex-p
    #:cms-seo-lastmod-valid-p
    #:cms-dom-slug-len-valid-p
+   #:cms-csrf-field-name-valid-p
    ;; Domain 23: All 8 Advanced Opt-In `crates/effect` Engines kernel
    #:eng-qstate-ready
    #:eng-qstate-claimed

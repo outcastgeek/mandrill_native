@@ -733,3 +733,648 @@
   :err IdentityError :err-fn identity-error-from-status :ctx "identity-personal-data-job"
   :validate ((eff:require-non-empty cookie (IdentityUnauthorized "identity-personal-data-job: cookie is empty")))
   :lisp (ffi:identity-personal-data-job rt-raw cookie))
+
+;; Feature 4B: Extended Configuration, Full Workflows, Browser, & Stage Checks ---
+
+(coalton-toplevel
+
+  (repr :enum)
+  (derive Eq)
+  (define-type IdentityPasskeyUserVerification
+    PasskeyUvRequired
+    PasskeyUvPreferred
+    PasskeyUvDiscouraged)
+
+  (repr :enum)
+  (derive Eq)
+  (define-type IdentityLockoutMutation
+    LockoutUnchanged
+    LockoutEnable
+    LockoutDisable)
+
+  (repr :enum)
+  (derive Eq)
+  (define-type IdentityStageKind
+    StageCookie
+    StagePreparedCookie
+    StageSelectedBearer
+    StagePreparedBearer
+    StageSelectedAntiforgery
+    StageAuthorization))
+
+;; Public Additive Configuration & Request Records (plain Coalton constructors, zero macros)
+
+(eff:def-record IdentityExtConfig (:prefix identity-ext-config :eq cl:t)
+  (:allowed-user-name-characters :string)
+  (:default-provider             :string)
+  (:email-confirmation-provider  :string)
+  (:change-email-provider        :string)
+  (:password-reset-provider      :string)
+  (:change-phone-provider        :string)
+  (:authenticator-provider       :string)
+  (:authenticator-issuer         :string)
+  (:token-lifespan-secs          :u64)
+  (:email-claim-type             :string)
+  (:security-stamp-claim-type    :string))
+
+(eff:def-record IdentitySnapshotMutation (:prefix identity-snapshot-mutation :eq cl:t)
+  (:expected-revision   :i64)
+  (:phone               :string)
+  (:clear-phone         :bool :accessor identity-snapshot-mutation-clear-phone?)
+  (:lockout-mode        IdentityLockoutMutation)
+  (:reset-access-failed :bool :accessor identity-snapshot-mutation-reset-access-failed?))
+
+(eff:def-record IdentityStageCheckRequest (:prefix identity-stage-req :eq cl:t)
+  (:stage            IdentityStageKind)
+  (:method           :string)
+  (:uri              :string)
+  (:origin           :string)
+  (:cookie           :string)
+  (:authorization    :string)
+  (:csrf             :string)
+  (:required-policy  :string)
+  (:max-header-bytes :u64))
+
+;; Sealed Workflow Outcome Records (raw constructors NOT exported!)
+
+(eff:def-record PasskeyEnrollmentChallenge (:prefix passkey-enrollment :sealed cl:t :eq cl:t)
+  (:token        :string)
+  (:options-json :string))
+
+(eff:def-record IdentityPreferenceDoc (:prefix preference-doc :sealed cl:t :eq cl:t)
+  (:revision     :string)
+  (:payload-json :string))
+
+(eff:def-record IdentityAccountSnapshot (:prefix account-snapshot :sealed cl:t :eq cl:t)
+  (:revision     :i64)
+  (:summary-json :string))
+
+(eff:def-record IdentityDurableReceipt (:prefix durable-receipt :sealed cl:t :eq cl:t)
+  (:id       :string)
+  (:revision :string))
+
+(eff:def-record IdentityBrowserAntiforgery (:prefix browser-antiforgery :sealed cl:t :eq cl:t)
+  (:token      :string)
+  (:set-cookie :string))
+
+(coalton-toplevel
+
+  (declare %passkey-uv->code (IdentityPasskeyUserVerification -> U32))
+  (define (%passkey-uv->code uv)
+    (match uv
+      ((PasskeyUvRequired)    (lisp (-> U32) () ffi:+mandrill-passkey-uv-required+))
+      ((PasskeyUvPreferred)   (lisp (-> U32) () ffi:+mandrill-passkey-uv-preferred+))
+      ((PasskeyUvDiscouraged) (lisp (-> U32) () ffi:+mandrill-passkey-uv-discouraged+))))
+
+  (declare %lockout-mutation->code (IdentityLockoutMutation -> U32))
+  (define (%lockout-mutation->code mode)
+    (match mode
+      ((LockoutUnchanged) (lisp (-> U32) () ffi:+mandrill-lockout-unchanged+))
+      ((LockoutEnable)    (lisp (-> U32) () ffi:+mandrill-lockout-enable+))
+      ((LockoutDisable)   (lisp (-> U32) () ffi:+mandrill-lockout-disable+))))
+
+  (declare identity-stage-kind-code (IdentityStageKind -> U32))
+  (define (identity-stage-kind-code stage)
+    (match stage
+      ((StageCookie)              (lisp (-> U32) () ffi:+mandrill-identity-stage-cookie+))
+      ((StagePreparedCookie)      (lisp (-> U32) () ffi:+mandrill-identity-stage-prepared-cookie+))
+      ((StageSelectedBearer)      (lisp (-> U32) () ffi:+mandrill-identity-stage-selected-bearer+))
+      ((StagePreparedBearer)      (lisp (-> U32) () ffi:+mandrill-identity-stage-prepared-bearer+))
+      ((StageSelectedAntiforgery) (lisp (-> U32) () ffi:+mandrill-identity-stage-selected-antiforgery+))
+      ((StageAuthorization)       (lisp (-> U32) () ffi:+mandrill-identity-stage-authorization+))))
+
+  (declare default-identity-ext-config (Void -> IdentityExtConfig))
+  (define (default-identity-ext-config)
+    (IdentityExtConfig "" "" "" "" "" "" "" "" 0 "" ""))
+
+  (declare default-identity-snapshot-mutation (Void -> IdentitySnapshotMutation))
+  (define (default-identity-snapshot-mutation)
+    (IdentitySnapshotMutation -1 "" False LockoutUnchanged False))
+
+  (declare default-identity-stage-check-request (IdentityStageKind -> IdentityStageCheckRequest))
+  (define (default-identity-stage-check-request stage)
+    (IdentityStageCheckRequest stage "GET" "/" "" "" "" "" "" 0))
+
+  ;; Extended Runtime Configuration Effects
+
+  (declare identity-configure-ext
+           ((eff:HasIdentity :r) => IdentityExtConfig -> (eff:Effect :r IdentityError Unit)))
+  (define (identity-configure-ext cfg)
+    (let ((allowed  (identity-ext-config-allowed-user-name-characters cfg))
+          (def-p    (identity-ext-config-default-provider cfg))
+          (em-p     (identity-ext-config-email-confirmation-provider cfg))
+          (ch-em-p  (identity-ext-config-change-email-provider cfg))
+          (pw-p     (identity-ext-config-password-reset-provider cfg))
+          (ch-ph-p  (identity-ext-config-change-phone-provider cfg))
+          (auth-p   (identity-ext-config-authenticator-provider cfg))
+          (issuer   (identity-ext-config-authenticator-issuer cfg))
+          (lifespan (identity-ext-config-token-lifespan-secs cfg))
+          (em-cl    (identity-ext-config-email-claim-type cfg))
+          (st-cl    (identity-ext-config-security-stamp-claim-type cfg)))
+      (%id-ffi "identity-configure-ext"
+        (fn (rt-raw)
+          (lisp (-> (Result I32 Unit))
+                (rt-raw allowed def-p em-p ch-em-p pw-p ch-ph-p auth-p issuer lifespan em-cl st-cl)
+            (rt:ffi-status
+             (ffi:identity-configure-ext
+              rt-raw
+              :allowed-user-name-characters allowed
+              :default-provider def-p
+              :email-confirmation-provider em-p
+              :change-email-provider ch-em-p
+              :password-reset-provider pw-p
+              :change-phone-provider ch-ph-p
+              :authenticator-provider auth-p
+              :authenticator-issuer issuer
+              :token-lifespan-secs lifespan
+              :email-claim-type em-cl
+              :security-stamp-claim-type st-cl)))))))
+
+  (declare identity-configure-passkeys
+           ((eff:HasIdentity :r) => String * String * (List String) * IdentityPasskeyUserVerification
+            -> (eff:Effect :r IdentityError Unit)))
+  (define (identity-configure-passkeys rp-id rp-name origins uv)
+    (do
+      (eff:require-non-empty rp-id (IdentityInvalidConfig "identity-configure-passkeys: rp-id must not be empty"))
+      (eff:require-non-empty rp-name (IdentityInvalidConfig "identity-configure-passkeys: rp-name must not be empty"))
+      (let origins-nl = (lisp (-> String) (origins)
+                          (cl:format cl:nil "~{~A~^~%~}" origins)))
+      (eff:require-non-empty origins-nl (IdentityInvalidConfig "identity-configure-passkeys: origins must not be empty"))
+      (let uv-code = (%passkey-uv->code uv))
+      (%id-ffi "identity-configure-passkeys"
+        (fn (rt-raw)
+          (lisp (-> (Result I32 Unit)) (rt-raw rp-id rp-name origins-nl uv-code)
+            (rt:ffi-status
+             (ffi:identity-configure-passkeys rt-raw rp-id rp-name origins-nl uv-code)))))))
+
+  (declare identity-configure-external-provider
+           ((eff:HasIdentity :r) => String * eff:Octets -> (eff:Effect :r IdentityError Unit)))
+  (define (identity-configure-external-provider provider signing-key)
+    (do
+      (eff:require-non-empty provider (IdentityInvalidConfig "identity-configure-external-provider: provider must not be empty"))
+      (eff:require (>= (eff:octets-length signing-key)
+                       (lisp (-> UFix) () +min-signing-key-bytes+))
+                   (IdentityInvalidConfig "identity-configure-external-provider: signing-key must be >= 32 bytes"))
+      (%id-ffi "identity-configure-external-provider"
+        (fn (rt-raw)
+          (lisp (-> (Result I32 Unit)) (rt-raw provider signing-key)
+            (rt:ffi-status (ffi:identity-configure-external-provider rt-raw provider signing-key)))))))
+
+  (declare identity-sign-external-assertion
+           ((eff:HasIdentity :r) => String * String * String * I64 -> (eff:Effect :r IdentityError String)))
+  (define (identity-sign-external-assertion provider provider-key email ttl-secs)
+    (do
+      (eff:require-non-empty provider (IdentityInvalidArg "identity-sign-external-assertion: provider must not be empty"))
+      (eff:require-non-empty provider-key (IdentityInvalidArg "identity-sign-external-assertion: provider-key must not be empty"))
+      (eff:require (> ttl-secs 0) (IdentityInvalidArg "identity-sign-external-assertion: ttl-secs must be > 0"))
+      (%id-ffi "identity-sign-external-assertion"
+        (fn (rt-raw)
+          (lisp (-> (Result I32 String)) (rt-raw provider provider-key email ttl-secs)
+            (rt:ffi-result (ffi:identity-sign-external-assertion rt-raw provider provider-key email ttl-secs)))))))
+
+  (declare identity-configure-browser
+           ((eff:HasIdentity :r) => (List String) -> (eff:Effect :r IdentityError Unit)))
+  (define (identity-configure-browser origins)
+    (do
+      (let origins-nl = (lisp (-> String) (origins)
+                          (cl:format cl:nil "~{~A~^~%~}" origins)))
+      (eff:require-non-empty origins-nl (IdentityInvalidConfig "identity-configure-browser: origins must not be empty"))
+      (%id-ffi "identity-configure-browser"
+        (fn (rt-raw)
+          (lisp (-> (Result I32 Unit)) (rt-raw origins-nl)
+            (rt:ffi-status (ffi:identity-configure-browser rt-raw origins-nl)))))))
+
+  ;; MFA / Factor Completion & Management Effects
+
+  (declare identity-mfa-complete-external-authenticator
+           ((eff:HasIdentity :r) => IdentityPending2fa * String * Boolean -> (eff:Effect :r IdentityError String)))
+  (define (identity-mfa-complete-external-authenticator pending code persistent?)
+    (do
+      (let tok = (pending-2fa-token pending))
+      (eff:require-non-empty tok (IdentityInvalidArg "identity-mfa-complete-external-authenticator: empty pending token"))
+      (eff:require-non-empty code (IdentityInvalidArg "identity-mfa-complete-external-authenticator: empty code"))
+      (%id-ffi "identity-mfa-complete-external-authenticator"
+        (fn (rt-raw)
+          (lisp (-> (Result I32 String)) (rt-raw tok code persistent?)
+            (rt:ffi-result
+             (ffi:identity-mfa-complete-external-authenticator rt-raw tok code :persistent persistent?)))))))
+
+  (declare identity-mfa-complete-external-recovery-code
+           ((eff:HasIdentity :r) => IdentityPending2fa * String * Boolean -> (eff:Effect :r IdentityError String)))
+  (define (identity-mfa-complete-external-recovery-code pending recovery-code persistent?)
+    (do
+      (let tok = (pending-2fa-token pending))
+      (eff:require-non-empty tok (IdentityInvalidArg "identity-mfa-complete-external-recovery-code: empty pending token"))
+      (eff:require-non-empty recovery-code (IdentityInvalidArg "identity-mfa-complete-external-recovery-code: empty recovery code"))
+      (%id-ffi "identity-mfa-complete-external-recovery-code"
+        (fn (rt-raw)
+          (lisp (-> (Result I32 String)) (rt-raw tok recovery-code persistent?)
+            (rt:ffi-result
+             (ffi:identity-mfa-complete-external-recovery-code rt-raw tok recovery-code :persistent persistent?)))))))
+
+  (declare identity-mfa-complete-registry-factor
+           ((eff:HasIdentity :r) => IdentityPending2fa * String * String * Boolean -> (eff:Effect :r IdentityError String)))
+  (define (identity-mfa-complete-registry-factor pending provider code persistent?)
+    (do
+      (let tok = (pending-2fa-token pending))
+      (eff:require-non-empty tok (IdentityInvalidArg "identity-mfa-complete-registry-factor: empty pending token"))
+      (eff:require-non-empty provider (IdentityInvalidArg "identity-mfa-complete-registry-factor: empty provider"))
+      (eff:require-non-empty code (IdentityInvalidArg "identity-mfa-complete-registry-factor: empty code"))
+      (%id-ffi "identity-mfa-complete-registry-factor"
+        (fn (rt-raw)
+          (lisp (-> (Result I32 String)) (rt-raw tok provider code persistent?)
+            (rt:ffi-result
+             (ffi:identity-mfa-complete-registry-factor rt-raw tok provider code :persistent persistent?)))))))
+
+  (declare identity-mfa-complete-external-registry-factor
+           ((eff:HasIdentity :r) => IdentityPending2fa * String * String * Boolean -> (eff:Effect :r IdentityError String)))
+  (define (identity-mfa-complete-external-registry-factor pending provider code persistent?)
+    (do
+      (let tok = (pending-2fa-token pending))
+      (eff:require-non-empty tok (IdentityInvalidArg "identity-mfa-complete-external-registry-factor: empty pending token"))
+      (eff:require-non-empty provider (IdentityInvalidArg "identity-mfa-complete-external-registry-factor: empty provider"))
+      (eff:require-non-empty code (IdentityInvalidArg "identity-mfa-complete-external-registry-factor: empty code"))
+      (%id-ffi "identity-mfa-complete-external-registry-factor"
+        (fn (rt-raw)
+          (lisp (-> (Result I32 String)) (rt-raw tok provider code persistent?)
+            (rt:ffi-result
+             (ffi:identity-mfa-complete-external-registry-factor rt-raw tok provider code :persistent persistent?)))))))
+
+  (declare identity-mfa-pending-factor-providers
+           ((eff:HasIdentity :r) => IdentityPending2fa -> (eff:Effect :r IdentityError (List String))))
+  (define (identity-mfa-pending-factor-providers pending)
+    (do
+      (let tok = (pending-2fa-token pending))
+      (eff:require-non-empty tok (IdentityInvalidArg "identity-mfa-pending-factor-providers: empty pending token"))
+      (%id-ffi "identity-mfa-pending-factor-providers"
+        (fn (rt-raw)
+          (let ((split-lines %split-non-empty-lines))
+            (lisp (-> (Result I32 (List String))) (rt-raw tok split-lines)
+              (cl:multiple-value-bind (st providers-nl)
+                  (ffi:identity-mfa-pending-factor-providers rt-raw tok)
+                (cl:if (cl:zerop st)
+                       (rt:make-result-ok (coalton:call-coalton-function split-lines (cl:or providers-nl "")))
+                       (rt:make-result-err st)))))))))
+
+  (declare identity-mfa-pending-factor-token
+           ((eff:HasIdentity :r) => IdentityPending2fa * String -> (eff:Effect :r IdentityError String)))
+  (define (identity-mfa-pending-factor-token pending provider)
+    (do
+      (let tok = (pending-2fa-token pending))
+      (eff:require-non-empty tok (IdentityInvalidArg "identity-mfa-pending-factor-token: empty pending token"))
+      (eff:require-non-empty provider (IdentityInvalidArg "identity-mfa-pending-factor-token: empty provider"))
+      (%id-ffi "identity-mfa-pending-factor-token"
+        (fn (rt-raw)
+          (lisp (-> (Result I32 String)) (rt-raw tok provider)
+            (rt:ffi-result (ffi:identity-mfa-pending-factor-token rt-raw tok provider)))))))
+
+  (declare identity-mfa-regenerate-recovery-codes
+           ((eff:HasIdentity :r) => String * U32 -> (eff:Effect :r IdentityError (List String))))
+  (define (identity-mfa-regenerate-recovery-codes cookie count)
+    (do
+      (eff:require-non-empty cookie (IdentityUnauthorized "identity-mfa-regenerate-recovery-codes: empty cookie"))
+      (eff:require (> count 0) (IdentityInvalidArg "identity-mfa-regenerate-recovery-codes: count must be > 0"))
+      (%id-ffi "identity-mfa-regenerate-recovery-codes"
+        (fn (rt-raw)
+          (let ((split-lines %split-non-empty-lines))
+            (lisp (-> (Result I32 (List String))) (rt-raw cookie count split-lines)
+              (cl:multiple-value-bind (st codes-nl)
+                  (ffi:identity-mfa-regenerate-recovery-codes rt-raw cookie count)
+                (cl:if (cl:zerop st)
+                       (rt:make-result-ok (coalton:call-coalton-function split-lines (cl:or codes-nl "")))
+                       (rt:make-result-err st)))))))))
+
+  ;; Passkey Enrollment & External Login Verified Effects
+
+  (declare identity-passkey-begin-enrollment
+           ((eff:HasIdentity :r) => String * String -> (eff:Effect :r IdentityError PasskeyEnrollmentChallenge)))
+  (define (identity-passkey-begin-enrollment cookie origin)
+    (do
+      (eff:require-non-empty cookie (IdentityUnauthorized "identity-passkey-begin-enrollment: empty cookie"))
+      (%id-ffi "identity-passkey-begin-enrollment"
+        (fn (rt-raw)
+          (let ((mk %PasskeyEnrollmentChallenge))
+            (lisp (-> (Result I32 PasskeyEnrollmentChallenge)) (rt-raw cookie origin mk)
+              (cl:multiple-value-bind (st tok opts-json)
+                  (ffi:identity-passkey-begin-enrollment rt-raw cookie :origin origin)
+                (cl:if (cl:zerop st)
+                       (rt:make-result-ok
+                        (coalton:call-coalton-function mk (cl:or tok "") (cl:or opts-json "")))
+                       (rt:make-result-err st)))))))))
+
+  (declare identity-passkey-enroll
+           ((eff:HasIdentity :r) => PasskeyEnrollmentChallenge * String * String -> (eff:Effect :r IdentityError Unit)))
+  (define (identity-passkey-enroll challenge registration-json passkey-name)
+    (do
+      (let tok = (passkey-enrollment-token challenge))
+      (eff:require-non-empty tok (IdentityInvalidArg "identity-passkey-enroll: empty enrollment token"))
+      (eff:require-non-empty registration-json (IdentityInvalidArg "identity-passkey-enroll: empty registration-json"))
+      (%id-ffi "identity-passkey-enroll"
+        (fn (rt-raw)
+          (lisp (-> (Result I32 Unit)) (rt-raw tok registration-json passkey-name)
+            (rt:ffi-status (ffi:identity-passkey-enroll rt-raw tok registration-json passkey-name)))))))
+
+  (declare identity-external-login-verified
+           ((eff:HasIdentity :r) => String * String * Boolean -> (eff:Effect :r IdentityError String)))
+  (define (identity-external-login-verified provider signed-assertion persistent?)
+    (do
+      (eff:require-non-empty provider (IdentityInvalidArg "identity-external-login-verified: empty provider"))
+      (eff:require-non-empty signed-assertion (IdentityInvalidArg "identity-external-login-verified: empty signed-assertion"))
+      (%id-ffi "identity-external-login-verified"
+        (fn (rt-raw)
+          (lisp (-> (Result I32 String)) (rt-raw provider signed-assertion persistent?)
+            (rt:ffi-result
+             (ffi:identity-external-login-verified rt-raw provider signed-assertion :persistent persistent?)))))))
+
+  ;; Preferences, Account Snapshot, & Durable Request Effects
+
+  (declare identity-preferences-get
+           ((eff:HasIdentity :r) => String * String -> (eff:Effect :r IdentityError IdentityPreferenceDoc)))
+  (define (identity-preferences-get cookie key-uuid)
+    (do
+      (eff:require-non-empty cookie (IdentityUnauthorized "identity-preferences-get: empty cookie"))
+      (eff:require-non-empty key-uuid (IdentityInvalidArg "identity-preferences-get: empty key-uuid"))
+      (%id-ffi "identity-preferences-get"
+        (fn (rt-raw)
+          (let ((mk %IdentityPreferenceDoc))
+            (lisp (-> (Result I32 IdentityPreferenceDoc)) (rt-raw cookie key-uuid mk)
+              (cl:multiple-value-bind (st rev json)
+                  (ffi:identity-preferences-get rt-raw cookie key-uuid)
+                (cl:if (cl:zerop st)
+                       (rt:make-result-ok
+                        (coalton:call-coalton-function mk (cl:or rev "") (cl:or json "")))
+                       (rt:make-result-err st)))))))))
+
+  (declare identity-preferences-put
+           ((eff:HasIdentity :r) => String * String * String * String * I64 -> (eff:Effect :r IdentityError String)))
+  (define (identity-preferences-put cookie key-uuid expected-rev payload-json expires-at-unix)
+    (do
+      (eff:require-non-empty cookie (IdentityUnauthorized "identity-preferences-put: empty cookie"))
+      (eff:require-non-empty key-uuid (IdentityInvalidArg "identity-preferences-put: empty key-uuid"))
+      (eff:require-non-empty payload-json (IdentityInvalidArg "identity-preferences-put: empty payload-json"))
+      (%id-ffi "identity-preferences-put"
+        (fn (rt-raw)
+          (lisp (-> (Result I32 String)) (rt-raw cookie key-uuid expected-rev payload-json expires-at-unix)
+            (rt:ffi-result
+             (ffi:identity-preferences-put
+              rt-raw cookie key-uuid payload-json
+              :expected-rev expected-rev :expires-at-unix expires-at-unix)))))))
+
+  (declare identity-account-snapshot
+           ((eff:HasIdentity :r) => String -> (eff:Effect :r IdentityError IdentityAccountSnapshot)))
+  (define (identity-account-snapshot cookie)
+    (do
+      (eff:require-non-empty cookie (IdentityUnauthorized "identity-account-snapshot: empty cookie"))
+      (%id-ffi "identity-account-snapshot"
+        (fn (rt-raw)
+          (let ((mk %IdentityAccountSnapshot))
+            (lisp (-> (Result I32 IdentityAccountSnapshot)) (rt-raw cookie mk)
+              (cl:multiple-value-bind (st rev json)
+                  (ffi:identity-account-snapshot rt-raw cookie)
+                (cl:if (cl:zerop st)
+                       (rt:make-result-ok
+                        (coalton:call-coalton-function mk rev (cl:or json "")))
+                       (rt:make-result-err st)))))))))
+
+  (declare identity-mutate-account-snapshot
+           ((eff:HasIdentity :r) => String * IdentitySnapshotMutation -> (eff:Effect :r IdentityError I64)))
+  (define (identity-mutate-account-snapshot cookie mutation)
+    (do
+      (eff:require-non-empty cookie (IdentityUnauthorized "identity-mutate-account-snapshot: empty cookie"))
+      (let expected-rev = (identity-snapshot-mutation-expected-revision mutation))
+      (let phone        = (identity-snapshot-mutation-phone mutation))
+      (let clear-phone  = (identity-snapshot-mutation-clear-phone? mutation))
+      (let lockout-code = (%lockout-mutation->code (identity-snapshot-mutation-lockout-mode mutation)))
+      (let reset-failed = (identity-snapshot-mutation-reset-access-failed? mutation))
+      (%id-ffi "identity-mutate-account-snapshot"
+        (fn (rt-raw)
+          (lisp (-> (Result I32 I64))
+                (rt-raw cookie expected-rev phone clear-phone lockout-code reset-failed)
+            (rt:ffi-result
+             (ffi:identity-mutate-account-snapshot
+              rt-raw cookie
+              :expected-revision expected-rev
+              :phone phone
+              :clear-phone clear-phone
+              :lockout-mode lockout-code
+              :reset-access-failed reset-failed)))))))
+
+  (declare identity-deliver
+           ((eff:HasIdentity :r) => String * String * String * String * I64 -> (eff:Effect :r IdentityError IdentityDurableReceipt)))
+  (define (identity-deliver cookie request-id kind payload-json ttl-secs)
+    (do
+      (eff:require-non-empty cookie (IdentityUnauthorized "identity-deliver: empty cookie"))
+      (eff:require-non-empty kind (IdentityInvalidArg "identity-deliver: empty kind"))
+      (%id-ffi "identity-deliver"
+        (fn (rt-raw)
+          (let ((mk %IdentityDurableReceipt))
+            (lisp (-> (Result I32 IdentityDurableReceipt))
+                  (rt-raw cookie request-id kind payload-json ttl-secs mk)
+              (cl:multiple-value-bind (st id rev)
+                  (ffi:identity-deliver rt-raw cookie kind payload-json
+                                        :request-id request-id :ttl-secs ttl-secs)
+                (cl:if (cl:zerop st)
+                       (rt:make-result-ok
+                        (coalton:call-coalton-function mk (cl:or id "") (cl:or rev "")))
+                       (rt:make-result-err st)))))))))
+
+  (declare identity-notify
+           ((eff:HasIdentity :r) => String * String * String * String * I64 -> (eff:Effect :r IdentityError IdentityDurableReceipt)))
+  (define (identity-notify cookie request-id kind payload-json ttl-secs)
+    (do
+      (eff:require-non-empty cookie (IdentityUnauthorized "identity-notify: empty cookie"))
+      (eff:require-non-empty kind (IdentityInvalidArg "identity-notify: empty kind"))
+      (%id-ffi "identity-notify"
+        (fn (rt-raw)
+          (let ((mk %IdentityDurableReceipt))
+            (lisp (-> (Result I32 IdentityDurableReceipt))
+                  (rt-raw cookie request-id kind payload-json ttl-secs mk)
+              (cl:multiple-value-bind (st id rev)
+                  (ffi:identity-notify rt-raw cookie kind payload-json
+                                       :request-id request-id :ttl-secs ttl-secs)
+                (cl:if (cl:zerop st)
+                       (rt:make-result-ok
+                        (coalton:call-coalton-function mk (cl:or id "") (cl:or rev "")))
+                       (rt:make-result-err st)))))))))
+
+  (declare identity-request-personal-data-job
+           ((eff:HasIdentity :r) => String * String * String * I64 -> (eff:Effect :r IdentityError IdentityDurableReceipt)))
+  (define (identity-request-personal-data-job cookie job-id payload-json ttl-secs)
+    (do
+      (eff:require-non-empty cookie (IdentityUnauthorized "identity-request-personal-data-job: empty cookie"))
+      (%id-ffi "identity-request-personal-data-job"
+        (fn (rt-raw)
+          (let ((mk %IdentityDurableReceipt))
+            (lisp (-> (Result I32 IdentityDurableReceipt))
+                  (rt-raw cookie job-id payload-json ttl-secs mk)
+              (cl:multiple-value-bind (st id rev)
+                  (ffi:identity-request-personal-data-job rt-raw cookie payload-json
+                                                          :job-id job-id :ttl-secs ttl-secs)
+                (cl:if (cl:zerop st)
+                       (rt:make-result-ok
+                        (coalton:call-coalton-function mk (cl:or id "") (cl:or rev "")))
+                       (rt:make-result-err st)))))))))
+
+  ;; Server-Backed Browser Antiforgery, Pending Login, & Stage Checks
+
+  (declare identity-browser-issue-antiforgery
+           ((eff:HasIdentity :r) => String * String -> (eff:Effect :r IdentityError IdentityBrowserAntiforgery)))
+  (define (identity-browser-issue-antiforgery origin cookie)
+    (do
+      (eff:require-non-empty origin (IdentityInvalidArg "identity-browser-issue-antiforgery: empty origin"))
+      (%id-ffi "identity-browser-issue-antiforgery"
+        (fn (rt-raw)
+          (let ((mk %IdentityBrowserAntiforgery))
+            (lisp (-> (Result I32 IdentityBrowserAntiforgery)) (rt-raw origin cookie mk)
+              (cl:multiple-value-bind (st tok set-cookie)
+                  (ffi:identity-browser-issue-antiforgery rt-raw origin cookie)
+                (cl:if (cl:zerop st)
+                       (rt:make-result-ok
+                        (coalton:call-coalton-function mk (cl:or tok "") (cl:or set-cookie "")))
+                       (rt:make-result-err st)))))))))
+
+  (declare identity-browser-retain-pending
+           ((eff:HasIdentity :r) => IdentityPending2fa * String * String * String -> (eff:Effect :r IdentityError Unit)))
+  (define (identity-browser-retain-pending pending origin cookie csrf-token)
+    (do
+      (let tok = (pending-2fa-token pending))
+      (eff:require-non-empty tok (IdentityInvalidArg "identity-browser-retain-pending: empty pending token"))
+      (eff:require-non-empty origin (IdentityInvalidArg "identity-browser-retain-pending: empty origin"))
+      (eff:require-non-empty csrf-token (IdentityInvalidArg "identity-browser-retain-pending: empty csrf-token"))
+      (%id-ffi "identity-browser-retain-pending"
+        (fn (rt-raw)
+          (lisp (-> (Result I32 Unit)) (rt-raw tok origin cookie csrf-token)
+            (rt:ffi-status (ffi:identity-browser-retain-pending rt-raw tok origin cookie csrf-token)))))))
+
+  (declare identity-browser-resume-pending
+           ((eff:HasIdentity :r) => String * String * String -> (eff:Effect :r IdentityError IdentityPending2fa)))
+  (define (identity-browser-resume-pending origin cookie csrf-token)
+    (do
+      (eff:require-non-empty origin (IdentityInvalidArg "identity-browser-resume-pending: empty origin"))
+      (eff:require-non-empty csrf-token (IdentityInvalidArg "identity-browser-resume-pending: empty csrf-token"))
+      (%id-ffi "identity-browser-resume-pending"
+        (fn (rt-raw)
+          (let ((mk %IdentityPending2fa))
+            (lisp (-> (Result I32 IdentityPending2fa)) (rt-raw origin cookie csrf-token mk)
+              (cl:multiple-value-bind (st tok)
+                  (ffi:identity-browser-resume-pending rt-raw origin cookie csrf-token)
+                (cl:if (cl:zerop st)
+                       (rt:make-result-ok (coalton:call-coalton-function mk (cl:or tok "")))
+                       (rt:make-result-err st)))))))))
+
+  (declare identity-stage-check
+           ((eff:HasIdentity :r) => IdentityStageCheckRequest -> (eff:Effect :r IdentityError Boolean)))
+  (define (identity-stage-check req)
+    (let ((stage-code (identity-stage-kind-code (identity-stage-req-stage req)))
+          (method     (identity-stage-req-method req))
+          (uri        (identity-stage-req-uri req))
+          (origin     (identity-stage-req-origin req))
+          (cookie     (identity-stage-req-cookie req))
+          (auth       (identity-stage-req-authorization req))
+          (csrf       (identity-stage-req-csrf req))
+          (policy     (identity-stage-req-required-policy req))
+          (max-bytes  (identity-stage-req-max-header-bytes req)))
+      (%id-ffi "identity-stage-check"
+        (fn (rt-raw)
+          (lisp (-> (Result I32 Boolean))
+                (rt-raw stage-code method uri origin cookie auth csrf policy max-bytes)
+            (cl:multiple-value-bind (st passed-p)
+                (ffi:identity-stage-check
+                 rt-raw stage-code
+                 :method method :uri uri :origin origin :cookie cookie
+                 :authorization auth :csrf csrf :required-policy policy
+                 :max-header-bytes max-bytes)
+              (cl:if (cl:zerop st)
+                     (rt:make-result-ok (cl:if passed-p coalton:True coalton:False))
+                     (rt:make-result-err st)))))))))
+
+;; Remaining Direct `def-ffi-effect` Feature 4B Operations --------------------
+
+(eff:def-ffi-effect identity-step-up-password ((cookie String) (password String) -> Unit)
+  :cap eff:HasIdentity :handle eff:identity-handle
+  :err IdentityError :err-fn identity-error-from-status :ctx "identity-step-up-password" :status t
+  :validate ((eff:require-non-empty cookie (IdentityUnauthorized "identity-step-up-password: cookie is empty"))
+             (eff:require-non-empty password (IdentityUnauthorized "identity-step-up-password: password is empty")))
+  :lisp (ffi:identity-step-up-password rt-raw cookie password))
+
+(eff:def-ffi-effect identity-remove-password ((cookie String) -> Unit)
+  :cap eff:HasIdentity :handle eff:identity-handle
+  :err IdentityError :err-fn identity-error-from-status :ctx "identity-remove-password" :status t
+  :validate ((eff:require-non-empty cookie (IdentityUnauthorized "identity-remove-password: cookie is empty")))
+  :lisp (ffi:identity-remove-password rt-raw cookie))
+
+(eff:def-ffi-effect identity-password-recovery-token ((user-id IdentityUserId) -> String)
+  :cap eff:HasIdentity :handle eff:identity-handle
+  :err IdentityError :err-fn identity-error-from-status :ctx "identity-password-recovery-token"
+  :validate ((eff:require-non-empty (identity-user-id-raw user-id) (IdentityInvalidArg "identity-password-recovery-token: user-id must not be empty")))
+  :let-binds ((uid-str (identity-user-id-raw user-id)))
+  :lisp (ffi:identity-password-recovery-token rt-raw uid-str))
+
+(eff:def-ffi-effect identity-recover-password ((user-id IdentityUserId) (token String) (new-password String) -> Unit)
+  :cap eff:HasIdentity :handle eff:identity-handle
+  :err IdentityError :err-fn identity-error-from-status :ctx "identity-recover-password" :status t
+  :validate ((eff:require-non-empty (identity-user-id-raw user-id) (IdentityInvalidArg "identity-recover-password: user-id must not be empty"))
+             (eff:require-non-empty token (IdentityInvalidArg "identity-recover-password: token must not be empty"))
+             (eff:require-non-empty new-password (IdentityInvalidArg "identity-recover-password: new-password must not be empty")))
+  :let-binds ((uid-str (identity-user-id-raw user-id)))
+  :lisp (ffi:identity-recover-password rt-raw uid-str token new-password))
+
+(eff:def-ffi-effect identity-mfa-reset-authenticator ((cookie String) -> String)
+  :cap eff:HasIdentity :handle eff:identity-handle
+  :err IdentityError :err-fn identity-error-from-status :ctx "identity-mfa-reset-authenticator"
+  :validate ((eff:require-non-empty cookie (IdentityUnauthorized "identity-mfa-reset-authenticator: cookie is empty")))
+  :lisp (ffi:identity-mfa-reset-authenticator rt-raw cookie))
+
+(eff:def-ffi-effect identity-mfa-enable-authenticator ((cookie String) (code String) -> Unit)
+  :cap eff:HasIdentity :handle eff:identity-handle
+  :err IdentityError :err-fn identity-error-from-status :ctx "identity-mfa-enable-authenticator" :status t
+  :validate ((eff:require-non-empty cookie (IdentityUnauthorized "identity-mfa-enable-authenticator: cookie is empty"))
+             (eff:require-non-empty code (IdentityInvalidArg "identity-mfa-enable-authenticator: code must not be empty")))
+  :lisp (ffi:identity-mfa-enable-authenticator rt-raw cookie code))
+
+(eff:def-ffi-effect identity-mfa-disable-two-factor ((cookie String) -> Unit)
+  :cap eff:HasIdentity :handle eff:identity-handle
+  :err IdentityError :err-fn identity-error-from-status :ctx "identity-mfa-disable-two-factor" :status t
+  :validate ((eff:require-non-empty cookie (IdentityUnauthorized "identity-mfa-disable-two-factor: cookie is empty")))
+  :lisp (ffi:identity-mfa-disable-two-factor rt-raw cookie))
+
+(eff:def-ffi-effect identity-passkey-remove ((cookie String) (credential-id-b64 String) -> Unit)
+  :cap eff:HasIdentity :handle eff:identity-handle
+  :err IdentityError :err-fn identity-error-from-status :ctx "identity-passkey-remove" :status t
+  :validate ((eff:require-non-empty cookie (IdentityUnauthorized "identity-passkey-remove: cookie is empty"))
+             (eff:require-non-empty credential-id-b64 (IdentityInvalidArg "identity-passkey-remove: credential-id must not be empty")))
+  :lisp (ffi:identity-passkey-remove rt-raw cookie credential-id-b64))
+
+(eff:def-ffi-effect identity-external-link ((cookie String) (provider String) (signed-assertion String) -> Unit)
+  :cap eff:HasIdentity :handle eff:identity-handle
+  :err IdentityError :err-fn identity-error-from-status :ctx "identity-external-link" :status t
+  :validate ((eff:require-non-empty cookie (IdentityUnauthorized "identity-external-link: cookie is empty"))
+             (eff:require-non-empty provider (IdentityInvalidArg "identity-external-link: provider must not be empty"))
+             (eff:require-non-empty signed-assertion (IdentityInvalidArg "identity-external-link: signed-assertion must not be empty")))
+  :lisp (ffi:identity-external-link rt-raw cookie provider signed-assertion))
+
+(eff:def-ffi-effect identity-external-unlink ((cookie String) (provider String) (provider-key String) -> Unit)
+  :cap eff:HasIdentity :handle eff:identity-handle
+  :err IdentityError :err-fn identity-error-from-status :ctx "identity-external-unlink" :status t
+  :validate ((eff:require-non-empty cookie (IdentityUnauthorized "identity-external-unlink: cookie is empty"))
+             (eff:require-non-empty provider (IdentityInvalidArg "identity-external-unlink: provider must not be empty"))
+             (eff:require-non-empty provider-key (IdentityInvalidArg "identity-external-unlink: provider-key must not be empty")))
+  :lisp (ffi:identity-external-unlink rt-raw cookie provider provider-key))
+
+(eff:def-ffi-effect identity-set-email ((cookie String) (email String) -> Unit)
+  :cap eff:HasIdentity :handle eff:identity-handle
+  :err IdentityError :err-fn identity-error-from-status :ctx "identity-set-email" :status t
+  :validate ((eff:require-non-empty cookie (IdentityUnauthorized "identity-set-email: cookie is empty")))
+  :lisp (ffi:identity-set-email rt-raw cookie email))
+
+(eff:def-ffi-effect identity-set-phone-number ((cookie String) (phone String) -> Unit)
+  :cap eff:HasIdentity :handle eff:identity-handle
+  :err IdentityError :err-fn identity-error-from-status :ctx "identity-set-phone-number" :status t
+  :validate ((eff:require-non-empty cookie (IdentityUnauthorized "identity-set-phone-number: cookie is empty")))
+  :lisp (ffi:identity-set-phone-number rt-raw cookie phone))
+
+(eff:def-ffi-effect identity-delete-account ((cookie String) -> Unit)
+  :cap eff:HasIdentity :handle eff:identity-handle
+  :err IdentityError :err-fn identity-error-from-status :ctx "identity-delete-account" :status t
+  :validate ((eff:require-non-empty cookie (IdentityUnauthorized "identity-delete-account: cookie is empty")))
+  :lisp (ffi:identity-delete-account rt-raw cookie))

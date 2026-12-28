@@ -7,17 +7,22 @@ use crate::ffi::map_memory_status;
 use crate::memory::{clone_region_alloc, prepare_subregion_with_alloc};
 use crate::runtime::MandrillRuntimeEnv;
 use crate::sql::{OwnedSqlCell, OwnedSqlParam, SqlRowset, map_sql_error};
-use effect::memory::{Bytes, Memory, MemoryPolicy, RegionAllocator, RegionId};
+use effect::memory::{
+    Bytes, Memory, MemoryError, MemoryPolicy, MetadataLock, RegionAllocator, RegionId,
+};
 use effect::{
-    Cancellation, Deferred, Exit, PanicMessageOverflow, PreparedCleanupConfig,
-    PreparedCleanupPool, PreparedPanicConfig, PreparedPanicPool, PreparedQueue,
-    PreparedQueueCapacity, QueueCapacity, QueueError, QueueShutdown,
+    Deferred, Effect, Exit, PanicMessageOverflow, PreparedCleanupConfig, PreparedCleanupPool,
+    PreparedPanicConfig, PreparedPanicPool, PreparedQueue, PreparedQueueCapacity, QueueCapacity,
+    QueueError, QueueShutdown, effect, effect_future, effect_try_future,
 };
 use effect_server::partition_demand::{
     prepared_cleanup_pool_demand, prepared_panic_pool_demand, prepared_queue_demand,
 };
 use effect_sql::sqlx::{Column, Row, TursoRow, TypeInfo, ValueRef};
-use effect_sql::{NativeCursor, NativeSession, SqlError, SqlStatement, sql};
+use effect_sql::{
+    NativeCursor, NativeSession, PreparedSqlBindingRef, PreparedSqlStatement,
+    PreparedSqlStatementError, PreparedSqlStatementPool, SqlError, SqlStatement, sql,
+};
 use std::future::Future;
 use std::num::NonZeroUsize;
 use std::pin::pin;
@@ -141,65 +146,122 @@ impl<T: Send + 'static> RegionalActorQueue<T> {
     }
 }
 
-/// Offer a command onto a regional `PreparedQueue<T>` cooperatively honoring `cancel`.
-pub async fn offer_prepared_command<T: Send + 'static>(
-    queue: &PreparedQueue<T>,
-    cmd: T,
-    cancel: &Cancellation,
-) -> Result<(), MandrillStatus> {
-    if cancel.is_requested() {
-        return Err(MandrillStatus::Cancelled);
-    }
-    let offer = queue
-        .offer_native(move || cmd)
-        .map_err(|(err, _)| map_memory_status(err))?;
-    let mut cancelled = cancel.reserve_wait_owned().map_err(map_memory_status)?;
-    let mut offer = pin!(offer);
-    let outcome = core::future::poll_fn(|cx| {
-        if let Poll::Ready(exit) = offer.as_mut().poll(cx) {
-            return Poll::Ready(Some(exit));
-        }
-        if cancel.is_requested() || cancelled.poll_wait(cx).is_ready() {
-            return Poll::Ready(None);
-        }
-        Poll::Pending
-    })
-    .await;
-    match outcome {
-        Some(Exit::Success(())) => Ok(()),
-        Some(Exit::Fail(QueueError::Shutdown)) => Err(MandrillStatus::Closed),
-        Some(Exit::Interrupted) | None => Err(MandrillStatus::Cancelled),
-        Some(Exit::Die(_) | Exit::FinalizationFailed(_)) => Err(MandrillStatus::InternalDefect),
+/// Convert a 5-channel `Exit<T, MandrillStatus>` into `Result<T, MandrillStatus>`.
+pub fn exit_to_result<T>(exit: Exit<T, MandrillStatus>) -> Result<T, MandrillStatus> {
+    match exit {
+        Exit::Success(val) => Ok(val),
+        Exit::Fail(st) => Err(st),
+        Exit::Interrupted => Err(MandrillStatus::Cancelled),
+        Exit::Die(_) | Exit::FinalizationFailed(_) => Err(MandrillStatus::InternalDefect),
     }
 }
 
-/// Take the next command from a regional `PreparedQueue<T>` cooperatively honoring `cancel`.
-pub async fn take_prepared_command<T: Send + 'static>(
-    queue: &PreparedQueue<T>,
-    cancel: &Cancellation,
-) -> Result<T, MandrillStatus> {
-    if cancel.is_requested() {
-        return Err(MandrillStatus::Cancelled);
+/// Build a lazy `Effect` offering a command onto a regional `PreparedQueue<T>`,
+/// cooperatively honoring cancellation.
+pub fn offer_prepared_command_effect<T: Send + 'static>(
+    queue: PreparedQueue<T>,
+    cmd: T,
+) -> Effect<(), MandrillStatus, MandrillRuntimeEnv> {
+    effect_try_future! {
+        once;
+        body: move |cancel| async move {
+            if cancel.is_requested() {
+                return Err(MandrillStatus::Cancelled);
+            }
+            let offer = queue
+                .offer_native(move || cmd)
+                .map_err(|(err, _)| map_memory_status(err))?;
+            let mut cancelled = cancel.reserve_wait_owned().map_err(map_memory_status)?;
+            let mut offer = pin!(offer);
+            let outcome = core::future::poll_fn(|cx| {
+                if let Poll::Ready(exit) = offer.as_mut().poll(cx) {
+                    return Poll::Ready(Some(exit));
+                }
+                if cancel.is_requested() || cancelled.poll_wait(cx).is_ready() {
+                    return Poll::Ready(None);
+                }
+                Poll::Pending
+            })
+            .await;
+            match outcome {
+                Some(Exit::Success(())) => Ok(()),
+                Some(Exit::Fail(QueueError::Shutdown)) => Err(MandrillStatus::Closed),
+                Some(Exit::Interrupted) | None => Err(MandrillStatus::Cancelled),
+                Some(Exit::Die(_) | Exit::FinalizationFailed(_)) => {
+                    Err(MandrillStatus::InternalDefect)
+                }
+            }
+        },
+        on_error: core::convert::identity,
     }
-    let take = queue.take_native().map_err(map_memory_status)?;
-    let mut cancelled = cancel.reserve_wait_owned().map_err(map_memory_status)?;
-    let mut take = pin!(take);
-    let outcome = core::future::poll_fn(|cx| {
-        if let Poll::Ready(exit) = take.as_mut().poll(cx) {
-            return Poll::Ready(Some(exit));
-        }
-        if cancel.is_requested() || cancelled.poll_wait(cx).is_ready() {
-            return Poll::Ready(None);
-        }
-        Poll::Pending
+}
+
+/// Build a lazy `Effect` taking the next command from a regional `PreparedQueue<T>`,
+/// cooperatively honoring cancellation.
+pub fn take_prepared_command_effect<T: Send + 'static>(
+    queue: PreparedQueue<T>,
+) -> Effect<T, MandrillStatus, MandrillRuntimeEnv> {
+    effect_try_future! {
+        once;
+        body: move |cancel| async move {
+            if cancel.is_requested() {
+                return Err(MandrillStatus::Cancelled);
+            }
+            let take = queue.take_native().map_err(map_memory_status)?;
+            let mut cancelled = cancel.reserve_wait_owned().map_err(map_memory_status)?;
+            let mut take = pin!(take);
+            let outcome = core::future::poll_fn(|cx| {
+                if let Poll::Ready(exit) = take.as_mut().poll(cx) {
+                    return Poll::Ready(Some(exit));
+                }
+                if cancel.is_requested() || cancelled.poll_wait(cx).is_ready() {
+                    return Poll::Ready(None);
+                }
+                Poll::Pending
+            })
+            .await;
+            match outcome {
+                Some(Exit::Success(item)) => Ok(item.into_inner()),
+                Some(Exit::Fail(QueueError::Shutdown)) => Err(MandrillStatus::Closed),
+                Some(Exit::Interrupted) | None => Err(MandrillStatus::Cancelled),
+                Some(Exit::Die(_) | Exit::FinalizationFailed(_)) => {
+                    Err(MandrillStatus::InternalDefect)
+                }
+            }
+        },
+        on_error: core::convert::identity,
+    }
+}
+
+/// Build a lazy `Effect` offering `cmd` onto a regional actor queue and awaiting `reply`,
+/// releasing the regional queue handle immediately after the reply resolves.
+pub fn request_actor_effect<Cmd: Send + 'static, A: Send + 'static>(
+    env: Arc<MandrillRuntimeEnv>,
+    queue: RegionalActorQueue<Cmd>,
+    cmd: Cmd,
+    reply: Deferred<A, MandrillStatus>,
+) -> Result<Effect<A, MandrillStatus, MandrillRuntimeEnv>, MandrillStatus> {
+    let offer_queue = queue.queue.try_clone().map_err(map_memory_status)?;
+    let offer_eff = offer_prepared_command_effect(offer_queue, cmd);
+    let hold = Arc::new(MetadataLock::new(Some(queue)));
+    Ok(effect! {
+        bind;
+        program: offer_eff,
+        body: move |()| {
+            let env_wait = Arc::clone(&env);
+            let reply_wait = reply.clone();
+            let hold_wait = Arc::clone(&hold);
+            effect_try_future! {
+                once;
+                body: move |cancel| async move {
+                    let res = exit_to_result(env_wait.await_deferred(&reply_wait, cancel).await);
+                    drop(hold_wait.with(Option::take));
+                    res
+                },
+                on_error: core::convert::identity,
+            }
+        },
     })
-    .await;
-    match outcome {
-        Some(Exit::Success(item)) => Ok(item.into_inner()),
-        Some(Exit::Fail(QueueError::Shutdown)) => Err(MandrillStatus::Closed),
-        Some(Exit::Interrupted) | None => Err(MandrillStatus::Cancelled),
-        Some(Exit::Die(_) | Exit::FinalizationFailed(_)) => Err(MandrillStatus::InternalDefect),
-    }
 }
 
 /// Command sent to a live streaming `NativeCursor` actor.
@@ -226,26 +288,21 @@ struct PlaceholderSpan {
     param_idx: usize,
 }
 
-/// Build an `effect_sql::SqlStatement` via the `sql!` DSL macro supporting anonymous `?`,
+/// Build an `effect_sql::SqlStatement` strictly via the `sql!` DSL macro supporting anonymous `?`,
 /// numbered `?N`, and `$N` placeholders (skipping quoted literals and comments).
+/// Fails closed with `MandrillStatus::InvalidArg` on any malformed or mismatched placeholders.
 pub fn try_build_sql_statement(
     sql_text: &str,
     params: &[OwnedSqlParam],
-) -> Result<Option<SqlStatement>, MandrillStatus> {
+) -> Result<SqlStatement, MandrillStatus> {
+    let spans = find_unquoted_placeholders(sql_text, params.len())?;
     if params.is_empty() {
-        return sql! { text(sql_text); }
-            .map(Some)
-            .map_err(|e| map_sql_error(&e));
+        return sql! { text(sql_text); }.map_err(|e| map_sql_error(&e));
     }
-    let Some(spans) = find_unquoted_placeholders(sql_text, params.len()) else {
-        return Ok(None);
-    };
-    let Some(&first) = spans.first() else {
-        return Ok(None);
-    };
-    let Some(first_param) = params.get(first.param_idx) else {
-        return Ok(None);
-    };
+    let first = spans.first().ok_or(MandrillStatus::InvalidArg)?;
+    let first_param = params
+        .get(first.param_idx)
+        .ok_or(MandrillStatus::InvalidArg)?;
     let head = sql_text.get(..first.start).unwrap_or("");
     let second_start = spans.get(1).map_or(sql_text.len(), |s| s.start);
     let after_first = sql_text.get(first.end..second_start).unwrap_or("");
@@ -254,20 +311,90 @@ pub fn try_build_sql_statement(
         let Some(&span) = spans.get(idx) else {
             break;
         };
-        let Some(p) = params.get(span.param_idx) else {
-            return Ok(None);
-        };
+        let p = params
+            .get(span.param_idx)
+            .ok_or(MandrillStatus::InvalidArg)?;
         let next_start = spans
             .get(idx.saturating_add(1))
             .map_or(sql_text.len(), |s| s.start);
         let tail = sql_text.get(span.end..next_start).unwrap_or("");
         stmt = append_param_statement(stmt, p, tail)?;
     }
-    Ok(Some(stmt))
+    Ok(stmt)
 }
 
-/// Scan `sql_text` for unquoted `?` and `?N` placeholders, skipping string literals and SQL comments.
-fn find_unquoted_placeholders(sql_text: &str, param_count: usize) -> Option<Vec<PlaceholderSpan>> {
+fn to_prepared_binding_ref(param: &OwnedSqlParam) -> PreparedSqlBindingRef<'_> {
+    match param {
+        OwnedSqlParam::Null => PreparedSqlBindingRef::Null,
+        OwnedSqlParam::Int64(v) => PreparedSqlBindingRef::Integer(*v),
+        OwnedSqlParam::Float64(v) => PreparedSqlBindingRef::Real(*v),
+        OwnedSqlParam::Bool(v) => PreparedSqlBindingRef::Integer(i64::from(*v)),
+        OwnedSqlParam::Text(s) => PreparedSqlBindingRef::Text(s),
+        OwnedSqlParam::Blob(b) => PreparedSqlBindingRef::Blob(b),
+    }
+}
+
+fn finish_staged_statement(
+    res: Result<PreparedSqlStatement, PreparedSqlStatementError>,
+) -> Result<Option<PreparedSqlStatement>, MandrillStatus> {
+    match res {
+        Ok(stmt) => Ok(Some(stmt)),
+        Err(PreparedSqlStatementError::Memory(err)) => {
+            if matches!(err, MemoryError::ValueTooLarge { .. } | MemoryError::NoSlot) {
+                Ok(None)
+            } else {
+                Err(map_memory_status(err))
+            }
+        }
+        Err(
+            PreparedSqlStatementError::InvalidIdentifier | PreparedSqlStatementError::InvalidSql,
+        ) => Err(MandrillStatus::InvalidArg),
+    }
+}
+
+/// Stage a parameterized SQL statement inside `pool` (`REGION_SQL`) using the same quote-aware
+/// placeholder scanner as [`try_build_sql_statement`]. Returns `Ok(None)` if the pool has no
+/// free slot or the statement exceeds fixed per-slot capacity, and `Err` on validation failure.
+pub fn try_stage_prepared_sql_statement(
+    pool: &PreparedSqlStatementPool,
+    sql_text: &str,
+    params: &[OwnedSqlParam],
+) -> Result<Option<PreparedSqlStatement>, MandrillStatus> {
+    let spans = find_unquoted_placeholders(sql_text, params.len())?;
+    if params.is_empty() {
+        return finish_staged_statement(sql! {
+            prepared_statement;
+            pool: pool,
+            text(sql_text);
+        });
+    }
+    let mut normalized = String::with_capacity(sql_text.len());
+    let mut bindings = Vec::with_capacity(spans.len());
+    let mut cursor: usize = 0;
+    for span in spans {
+        normalized.push_str(sql_text.get(cursor..span.start).unwrap_or(""));
+        normalized.push('?');
+        let param = params
+            .get(span.param_idx)
+            .ok_or(MandrillStatus::InvalidArg)?;
+        bindings.push(to_prepared_binding_ref(param));
+        cursor = span.end;
+    }
+    normalized.push_str(sql_text.get(cursor..).unwrap_or(""));
+    finish_staged_statement(sql! {
+        prepared_statement;
+        pool: pool,
+        text(normalized.as_str());
+        bindings(bindings);
+    })
+}
+
+/// Scan `sql_text` for unquoted `?`, `?N`, and `$N` placeholders, skipping quoted strings,
+/// quoted identifiers, and SQL comments. Rejects malformed or mismatched placeholders fail-closed.
+fn find_unquoted_placeholders(
+    sql_text: &str,
+    param_count: usize,
+) -> Result<Vec<PlaceholderSpan>, MandrillStatus> {
     let bytes = sql_text.as_bytes();
     let mut out = Vec::new();
     let mut next_auto: usize = 0;
@@ -277,7 +404,7 @@ fn find_unquoted_placeholders(sql_text: &str, param_count: usize) -> Option<Vec<
         let Some(&b) = bytes.get(i) else {
             break;
         };
-        if b == b'\'' || b == b'"' {
+        if b == b'\'' || b == b'"' || b == b'`' {
             i = skip_quoted(bytes, i, b);
         } else if b == b'-' && bytes.get(i + 1) == Some(&b'-') {
             i = skip_line_comment(bytes, i + 2);
@@ -294,7 +421,8 @@ fn find_unquoted_placeholders(sql_text: &str, param_count: usize) -> Option<Vec<
             });
             i = end;
         } else if b == b'$' && bytes.get(i + 1).is_some_and(u8::is_ascii_digit) {
-            let (end, param_idx) = parse_dollar_placeholder_at(sql_text, bytes, i, param_count)?;
+            let (end, param_idx) =
+                parse_dollar_placeholder_at(sql_text, bytes, i, param_count, &mut next_auto)?;
             any_numbered = true;
             out.push(PlaceholderSpan {
                 start: i,
@@ -306,10 +434,13 @@ fn find_unquoted_placeholders(sql_text: &str, param_count: usize) -> Option<Vec<
             i += 1;
         }
     }
-    if out.is_empty() || (!any_numbered && out.len() != param_count) {
-        return None;
+    if param_count == 0 {
+        return Ok(out);
     }
-    Some(out)
+    if out.is_empty() || (!any_numbered && out.len() != param_count) {
+        return Err(MandrillStatus::InvalidArg);
+    }
+    Ok(out)
 }
 
 fn parse_dollar_placeholder_at(
@@ -317,16 +448,21 @@ fn parse_dollar_placeholder_at(
     bytes: &[u8],
     start: usize,
     param_count: usize,
-) -> Option<(usize, usize)> {
+    next_auto: &mut usize,
+) -> Result<(usize, usize), MandrillStatus> {
     let mut end = start + 1;
     while bytes.get(end).is_some_and(u8::is_ascii_digit) {
         end += 1;
     }
-    let n = sql_text.get(start + 1..end)?.parse::<usize>().ok()?;
+    let n = sql_text
+        .get(start + 1..end)
+        .and_then(|s| s.parse::<usize>().ok())
+        .ok_or(MandrillStatus::InvalidArg)?;
     if n == 0 || n > param_count {
-        return None;
+        return Err(MandrillStatus::InvalidArg);
     }
-    Some((end, n - 1))
+    *next_auto = (*next_auto).max(n);
+    Ok((end, n - 1))
 }
 
 fn parse_placeholder_at(
@@ -335,25 +471,28 @@ fn parse_placeholder_at(
     start: usize,
     param_count: usize,
     next_auto: &mut usize,
-) -> Option<(usize, usize, bool)> {
+) -> Result<(usize, usize, bool), MandrillStatus> {
     let mut end = start + 1;
     while bytes.get(end).is_some_and(u8::is_ascii_digit) {
         end += 1;
     }
     if end > start + 1 {
-        let n = sql_text.get(start + 1..end)?.parse::<usize>().ok()?;
+        let n = sql_text
+            .get(start + 1..end)
+            .and_then(|s| s.parse::<usize>().ok())
+            .ok_or(MandrillStatus::InvalidArg)?;
         if n == 0 || n > param_count {
-            return None;
+            return Err(MandrillStatus::InvalidArg);
         }
-        *next_auto = n;
-        Some((end, n - 1, true))
+        *next_auto = (*next_auto).max(n);
+        Ok((end, n - 1, true))
     } else {
         let idx = *next_auto;
         if idx >= param_count {
-            return None;
+            return Err(MandrillStatus::InvalidArg);
         }
         *next_auto = idx + 1;
-        Some((end, idx, false))
+        Ok((end, idx, false))
     }
 }
 
@@ -424,13 +563,18 @@ fn append_param_statement(
     res.map_err(|e| map_sql_error(&e))
 }
 
-/// Extract a single `TursoRow` into a 1-row `SqlRowset` without buffering any subsequent rows.
-pub fn extract_single_row(row: &TursoRow) -> Result<SqlRowset, MandrillStatus> {
-    let col_names: Vec<String> = row.columns().iter().map(|c| c.name().to_owned()).collect();
+fn extract_row_cells(row: &TursoRow) -> Result<Vec<OwnedSqlCell>, MandrillStatus> {
     let mut cells = Vec::with_capacity(row.len());
     for col_idx in 0..row.len() {
         cells.push(extract_cell(row, col_idx)?);
     }
+    Ok(cells)
+}
+
+/// Extract a single `TursoRow` into a 1-row `SqlRowset` without buffering any subsequent rows.
+pub fn extract_single_row(row: &TursoRow) -> Result<SqlRowset, MandrillStatus> {
+    let col_names: Vec<String> = row.columns().iter().map(|c| c.name().to_owned()).collect();
+    let cells = extract_row_cells(row)?;
     Ok(SqlRowset {
         col_names,
         rows: vec![cells],
@@ -481,112 +625,180 @@ pub fn extract_cell(row: &TursoRow, idx: usize) -> Result<OwnedSqlCell, Mandrill
     Ok(OwnedSqlCell::Blob(blob.into_boxed_slice()))
 }
 
-/// Drain a `NativeCursor` into a `SqlRowset`, enforcing optional `max_rows` (`MandrillStatus::RowLimit`).
-pub async fn collect_cursor_rowset(
+/// Build a lazy `Effect` draining a `NativeCursor` into a `SqlRowset`, enforcing optional
+/// `max_rows` (`MandrillStatus::RowLimit`) and closing the cursor on completion.
+pub fn collect_cursor_rowset_effect(
     mut cursor: NativeCursor,
     max_rows: usize,
-) -> Result<SqlRowset, MandrillStatus> {
-    let mut col_names: Vec<String> = Vec::new();
-    let mut rows: Vec<Vec<OwnedSqlCell>> = Vec::new();
-    let res = loop {
-        match cursor.next_row().await {
-            Ok(Some(row)) => {
-                if max_rows > 0 && rows.len() >= max_rows {
-                    break Err(MandrillStatus::RowLimit);
+) -> Effect<SqlRowset, MandrillStatus, MandrillRuntimeEnv> {
+    effect_try_future! {
+        once;
+        body: move |_cancel| async move {
+            let mut col_names: Vec<String> = Vec::new();
+            let mut rows: Vec<Vec<OwnedSqlCell>> = Vec::new();
+            let res = loop {
+                match cursor.next_row().await {
+                    Ok(Some(row)) => {
+                        if max_rows > 0 && rows.len() >= max_rows {
+                            break Err(MandrillStatus::RowLimit);
+                        }
+                        if col_names.is_empty() {
+                            col_names =
+                                row.columns().iter().map(|c| c.name().to_owned()).collect();
+                        }
+                        match extract_row_cells(&row) {
+                            Ok(cells) => rows.push(cells),
+                            Err(st) => break Err(st),
+                        }
+                    }
+                    Ok(None) => break Ok(SqlRowset { col_names, rows }),
+                    Err(e) => break Err(map_sql_error(&e)),
                 }
-                if col_names.is_empty() {
-                    col_names = row.columns().iter().map(|c| c.name().to_owned()).collect();
+            };
+            let _ = cursor.close().await;
+            res
+        },
+        on_error: core::convert::identity,
+    }
+}
+
+type CursorRowOutcome = Result<Option<SqlRowset>, MandrillStatus>;
+type CursorStepOutcome = (NativeCursor, CursorRowOutcome);
+
+fn pull_one_cursor_row_effect(
+    mut cursor: NativeCursor,
+    max_rows: usize,
+    yielded: u64,
+) -> Effect<CursorStepOutcome, MandrillStatus, MandrillRuntimeEnv> {
+    effect_try_future! {
+        once;
+        body: move |_cancel| async move {
+            let res = match cursor.next_row().await {
+                Ok(Some(row)) => {
+                    let max_u64 = u64::try_from(max_rows).unwrap_or(u64::MAX);
+                    if max_rows > 0 && yielded >= max_u64 {
+                        Err(MandrillStatus::RowLimit)
+                    } else {
+                        extract_single_row(&row).map(Some)
+                    }
                 }
-                let mut cells = Vec::with_capacity(row.len());
-                let mut cell_err = None;
-                for col_idx in 0..row.len() {
-                    match extract_cell(&row, col_idx) {
-                        Ok(cell) => cells.push(cell),
-                        Err(st) => {
-                            cell_err = Some(st);
+                Ok(None) => Ok(None),
+                Err(e) => Err(map_sql_error(&e)),
+            };
+            Ok((cursor, res))
+        },
+        on_error: core::convert::identity,
+    }
+}
+
+fn finish_cursor_step(
+    env: &Arc<MandrillRuntimeEnv>,
+    reply: &Deferred<Option<SqlRowset>, MandrillStatus>,
+    step_exit: Exit<CursorStepOutcome, MandrillStatus>,
+    yielded: &mut u64,
+) -> Option<NativeCursor> {
+    match step_exit {
+        Exit::Success((next_cur, res)) => {
+            if matches!(res, Ok(Some(_))) {
+                *yielded = yielded.saturating_add(1);
+            }
+            let reply_exit = match res {
+                Ok(opt) => Exit::Success(opt),
+                Err(st) => Exit::Fail(st),
+            };
+            let _ = env.complete_deferred_now(reply, reply_exit);
+            Some(next_cur)
+        }
+        Exit::Fail(st) => {
+            let _ = env.complete_deferred_now(reply, Exit::Fail(st));
+            None
+        }
+        Exit::Interrupted => {
+            let _ = env.complete_deferred_now(reply, Exit::Fail(MandrillStatus::Cancelled));
+            None
+        }
+        Exit::Die(_) | Exit::FinalizationFailed(_) => {
+            let _ = env.complete_deferred_now(reply, Exit::Fail(MandrillStatus::InternalDefect));
+            None
+        }
+    }
+}
+
+/// Build a lazy `Effect` driving a streaming `NativeCursor` command loop, yielding ONE row per
+/// `Next` command with zero `fetch_all` buffering and enforcing `max_rows` (`RowLimit`).
+pub fn drive_cursor_actor_effect(
+    cursor: NativeCursor,
+    owned_session: Option<NativeSession>,
+    max_rows: usize,
+    cmd_rx: PreparedQueue<CursorCommand>,
+) -> Effect<u64, MandrillStatus, MandrillRuntimeEnv> {
+    let state = Arc::new(MetadataLock::new(Some((cursor, owned_session, cmd_rx))));
+    effect_future! {
+        exit_with_context;
+        body: move |env: Arc<MandrillRuntimeEnv>, ctx| {
+            let state = Arc::clone(&state);
+            async move {
+                let Some((cursor, owned_session, cmd_rx)) = state.with(Option::take) else {
+                    return Exit::Fail(MandrillStatus::Closed);
+                };
+                let mut cursor_opt = Some(cursor);
+                let mut yielded: u64 = 0;
+                let mut close_reply: Option<Deferred<(), MandrillStatus>> = None;
+                loop {
+                    let Ok(take_q) = cmd_rx.try_clone() else {
+                        break;
+                    };
+                    let cmd_exit = effect! {
+                        run_in_context;
+                        context: ctx,
+                        program: take_prepared_command_effect(take_q),
+                        environment: Arc::clone(&env),
+                    }
+                    .await;
+                    let Exit::Success(cmd) = cmd_exit else {
+                        break;
+                    };
+                    match cmd {
+                        CursorCommand::Next { reply } => {
+                            let Some(cur) = cursor_opt.take() else {
+                                let _ = env
+                                    .complete_deferred_now(&reply, Exit::Fail(MandrillStatus::Closed));
+                                drop(reply);
+                                break;
+                            };
+                            let step_exit = effect! {
+                                run_in_context;
+                                context: ctx,
+                                program: pull_one_cursor_row_effect(cur, max_rows, yielded),
+                                environment: Arc::clone(&env),
+                            }
+                            .await;
+                            cursor_opt = finish_cursor_step(&env, &reply, step_exit, &mut yielded);
+                            drop(reply);
+                            if cursor_opt.is_none() {
+                                break;
+                            }
+                        }
+                        CursorCommand::Close { reply } => {
+                            close_reply = Some(reply);
                             break;
                         }
                     }
                 }
-                if let Some(st) = cell_err {
-                    break Err(st);
+                drop(cmd_rx);
+                if let Some(cur) = cursor_opt.take() {
+                    let _ = cur.close().await;
                 }
-                rows.push(cells);
+                if let Some(session) = owned_session {
+                    let _ = session.close().await;
+                    drop(session);
+                }
+                if let Some(reply) = close_reply {
+                    let _ = env.complete_deferred_now(&reply, Exit::Success(()));
+                    drop(reply);
+                }
+                Exit::Success(yielded)
             }
-            Ok(None) => break Ok(SqlRowset { col_names, rows }),
-            Err(e) => break Err(map_sql_error(&e)),
-        }
-    };
-    let _ = cursor.close().await;
-    res
-}
-
-/// Drive a streaming `NativeCursor` command loop, yielding ONE row per `Next` command
-/// with zero `fetch_all` buffering and enforcing `max_rows` (`RowLimit`).
-pub async fn drive_cursor_actor(
-    env: &Arc<MandrillRuntimeEnv>,
-    mut cursor: NativeCursor,
-    owned_session: Option<NativeSession>,
-    max_rows: usize,
-    cmd_rx: &PreparedQueue<CursorCommand>,
-    cancel: &Cancellation,
-) -> u64 {
-    let mut yielded: u64 = 0;
-    let mut close_reply: Option<Deferred<(), MandrillStatus>> = None;
-    loop {
-        let Ok(cmd) = take_prepared_command(cmd_rx, cancel).await else {
-            break;
-        };
-        match cmd {
-            CursorCommand::Next { reply } => {
-                let res = pull_one_cursor_row(&mut cursor, max_rows, &mut yielded).await;
-                let exit = match res {
-                    Ok(opt) => Exit::Success(opt),
-                    Err(st) => Exit::Fail(st),
-                };
-                let _ = env.complete_deferred_now(&reply, exit);
-            }
-            CursorCommand::Close { reply } => {
-                close_reply = Some(reply);
-                break;
-            }
-        }
+        },
     }
-    let _ = cursor.close().await;
-    if let Some(session) = owned_session {
-        let _ = session.close().await;
-    }
-    if let Some(reply) = close_reply {
-        let _ = env.complete_deferred_now(&reply, Exit::Success(()));
-    }
-    yielded
-}
-
-async fn pull_one_cursor_row(
-    cursor: &mut NativeCursor,
-    max_rows: usize,
-    yielded: &mut u64,
-) -> Result<Option<SqlRowset>, MandrillStatus> {
-    match cursor.next_row().await {
-        Ok(Some(row)) => {
-            let max_u64 = u64::try_from(max_rows).unwrap_or(u64::MAX);
-            if max_rows > 0 && *yielded >= max_u64 {
-                return Err(MandrillStatus::RowLimit);
-            }
-            let rowset = extract_single_row(&row)?;
-            *yielded = yielded.saturating_add(1);
-            Ok(Some(rowset))
-        }
-        Ok(None) => Ok(None),
-        Err(e) => Err(map_sql_error(&e)),
-    }
-}
-
-/// Offer a `CursorCommand` onto a cursor actor's regional `PreparedQueue`.
-pub async fn offer_cursor_command(
-    queue: &PreparedQueue<CursorCommand>,
-    cmd: CursorCommand,
-    cancel: &Cancellation,
-) -> Result<(), MandrillStatus> {
-    offer_prepared_command(queue, cmd, cancel).await
 }

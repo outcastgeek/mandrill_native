@@ -2595,6 +2595,118 @@
 
 ;;; Group 22 (Phase R11 + ACL2 Phase F9): Domain 18 Conformance ---------------
 
+(coalton-toplevel
+
+  (declare %d18-has-set-cookie? ((List srv:HeaderPair) * String -> Boolean))
+  (define (%d18-has-set-cookie? hdrs needle)
+    (match hdrs
+      ((Nil) False)
+      ((Cons hp rest)
+       (if (and (lisp (-> Boolean) (hp)
+                  (cl:string-equal (coalton:call-coalton-function #'srv:header-pair-name hp)
+                                   "set-cookie"))
+                (eff:str-contains? (srv:header-pair-value hp) needle))
+           True
+           (%d18-has-set-cookie? rest needle)))))
+
+  (declare %run-domain-18-reply-cookie-conformance (Void -> (Result String Unit)))
+  (define (%run-domain-18-reply-cookie-conformance)
+    (let ((ok-host (srv:reply-cookie-new
+                    "__Host-sid" "tok123" "/" None (Some 3600) True True (Some srv:ReplyCookieSameSiteLax)))
+          (ok-none (srv:reply-cookie-new
+                    "cross" "v1" "/" None None True True (Some srv:ReplyCookieSameSiteNone)))
+          (bad-none (srv:reply-cookie-new
+                     "cross" "v1" "/" None None False True (Some srv:ReplyCookieSameSiteNone)))
+          (bad-secure (srv:reply-cookie-new
+                       "__Secure-s" "v1" "/" None None False True (Some srv:ReplyCookieSameSiteLax)))
+          (bad-host-dom (srv:reply-cookie-new
+                         "__Host-s" "v1" "/" (Some "example.com") None True True (Some srv:ReplyCookieSameSiteLax)))
+          (bad-host-path (srv:reply-cookie-new
+                          "__Host-s" "v1" "/app" None None True True (Some srv:ReplyCookieSameSiteLax)))
+          (bad-name (srv:reply-cookie-new
+                     "" "v1" "/" None None True True None))
+          (ok-del (srv:reply-cookie-deletion
+                   "__Host-old" "/" None True True (Some srv:ReplyCookieSameSiteLax)))
+          (bad-del (srv:reply-cookie-deletion
+                    "__Host-old" "/" None False True (Some srv:ReplyCookieSameSiteLax))))
+      (match (Tuple ok-host ok-del)
+        ((Tuple (Ok c-set) (Ok c-del))
+         (let ((del-val (srv:reply-cookie-header-value c-del))
+               (acl2-set-ok
+                 (lisp (-> Boolean) ()
+                   (cl:and (fk:validate-reply-cookie-attrs-p "__Host-sid" "/" cl:nil cl:t cl:t :lax)
+                           (fk:validate-reply-cookie-attrs-p "cross" "/" cl:nil cl:t cl:t :none)
+                           (cl:not (fk:validate-reply-cookie-attrs-p "cross" "/" cl:nil cl:nil cl:t :none))
+                           (cl:not (fk:validate-reply-cookie-attrs-p "__Secure-s" "/" cl:nil cl:nil cl:t :lax))
+                           (cl:not (fk:validate-reply-cookie-attrs-p "__Host-s" "/" "example.com" cl:t cl:t :lax))
+                           (cl:not (fk:validate-reply-cookie-attrs-p "__Host-s" "/app" cl:nil cl:t cl:t :lax))
+                           (cl:not (fk:validate-reply-cookie-attrs-p "" "/" cl:nil cl:t cl:t cl:nil)))))
+               (acl2-del-ok
+                 (lisp (-> Boolean) (del-val)
+                   (cl:let ((has-ma0 (cl:not (cl:null (cl:search "Max-Age=0" del-val))))
+                            (has-exp (cl:not (cl:null (cl:search "Expires=Thu, 01 Jan 1970 00:00:00 GMT" del-val)))))
+                     (cl:and has-ma0
+                             has-exp
+                             (fk:validate-reply-cookie-deletion-p "__Host-old" "/" cl:nil cl:t cl:t :lax 0 cl:t)
+                             (cl:not (fk:validate-reply-cookie-deletion-p "__Host-old" "/" cl:nil cl:nil cl:t :lax 0 cl:t))
+                             (cl:not (fk:validate-reply-cookie-deletion-p "__Host-old" "/" cl:nil cl:t cl:t :lax 60 cl:t)))))))
+           (cond
+             ((not (and acl2-set-ok acl2-del-ok
+                        (match ok-none ((Ok _) True) (_ False))
+                        (match bad-none ((Err _) True) (_ False))
+                        (match bad-secure ((Err _) True) (_ False))
+                        (match bad-host-dom ((Err _) True) (_ False))
+                        (match bad-host-path ((Err _) True) (_ False))
+                        (match bad-name ((Err _) True) (_ False))
+                        (match bad-del ((Err _) True) (_ False))))
+              (Err "Domain 18 Feature 3A: ReplyCookie ACL2/Coalton validation mismatch"))
+             (True
+              (let ((prog
+                      (the (eff:Effect eff:DefaultRuntimeEnv srv:ServerError (Result String Unit))
+                           (do
+                             (_ <- (srv:server-register-route
+                                    (srv:route-spec :id 1802
+                                                    :name "d18-cookies"
+                                                    :pattern "/d18/cookies"
+                                                    :method srv:MethodGet
+                                                    :flags srv:+route-flag-none+)))
+                             (req-id <- (srv:server-inject-synthetic-request
+                                         srv:MethodGet "/d18/cookies" "" Nil (eff:octets-empty)))
+                             (_ <- (srv:http-respond-with-cookies
+                                    req-id
+                                    (srv:response-head 200 "text/plain" Nil srv:+response-flag-none+)
+                                    (eff:octets-from-string "cookie-ok")
+                                    (Cons c-set Nil)
+                                    (Cons c-del Nil)))
+                             (syn <- (srv:server-read-synthetic-response req-id))
+                             (let ((st (srv:synthetic-response-status syn))
+                                   (hdrs (srv:synthetic-response-headers syn)))
+                               (eff:eff-succeed
+                                (if (and (== st 200)
+                                         (%d18-has-set-cookie? hdrs "__Host-sid=tok123")
+                                         (%d18-has-set-cookie? hdrs "__Host-old=")
+                                         (%d18-has-set-cookie? hdrs "Max-Age=0"))
+                                    (Ok Unit)
+                                    (Err "Domain 18 Feature 3A: http-respond-with-cookies missing expected Set-Cookie headers"))))))))
+                (match (eff:run-budget
+                        :budget (lisp (-> eff:RawVal) () *conformance-budget*)
+                        :scheduler (eff:scheduler-config :workers 2 :batch 16 :poll-ms 25)
+                        :env eff:make-default-runtime-env
+                        :effect prog)
+                  ((Err _) (Err "Domain 18 Feature 3A: run-budget failed"))
+                  ((Ok (Tuple ex report))
+                   (cond
+                     ((not (eff:shutdown-report-clean? report))
+                      (Err "Domain 18 Feature 3A: http-respond-with-cookies leaked memory or handles"))
+                     (True
+                      (match ex
+                        ((eff:Succeeded inner) inner)
+                        ((eff:Failed srv-err) (Err (srv:server-error-message srv-err)))
+                        ((eff:Defected msg) (Err msg))
+                        ((eff:Interrupted) (Err "Domain 18 Feature 3A: interrupted"))
+                        ((eff:FinalizationFailed msg) (Err msg))))))))))))
+        (_ (Err "Domain 18 Feature 3A: valid reply-cookie-new / reply-cookie-deletion failed"))))))
+
 (cl:defun %run-domain-18-server-config-conformance ()
   "Verify ACL2 Domain 18 (`server-config-kernel`) <-> live Rust Phase R11 C-ABI
    equivalence across HTTP/1 & HTTP/2 limits, BodyPolicy, StaticOverloadReply,
@@ -2857,9 +2969,259 @@
       (cl:multiple-value-bind (dst rep) (effect-internal:ffi-runtime-destroy rt)
         (cl:assert (cl:= dst mandrill-ffi:+mandrill-status-ok+))
         (cl:assert (cl:zerop (cl:getf rep :leaked-bytes)))
-        (cl:assert (cl:zerop (cl:getf rep :unsettled-handles)))))))
+        (cl:assert (cl:zerop (cl:getf rep :unsettled-handles))))))
+
+  ;; 6. Feature 3A: Coalton `ReplyCookie` (`reply-cookie-new`, `reply-cookie-deletion`,
+  ;;    `http-respond-with-cookies`) <-> ACL2 `validate-reply-cookie-*` conformance
+  (%assert-coalton-ok
+   (coalton:call-coalton-function #'%run-domain-18-reply-cookie-conformance)
+   "Domain 18 Feature 3A ReplyCookie conformance"))
 
 ;;; Group 23 (Phase R12 + ACL2 Phase F10): Domain 19 Conformance ---------------
+
+(cl:defparameter *d19-web-conformance-budget*
+  (effect-budget:verified-budget
+    :memory (effect:bytes 192 mb)
+    :workers 2
+    :max-concurrency 16
+    :panic-message-bytes 512
+    :process-bytes (effect:bytes 8 mb)
+    :event-ring-bytes (effect:bytes 16 mb)
+    :tokio-bytes (effect:bytes 4 mb)
+    :rayon (:workers 2 :admission 8 :bytes (effect:bytes 2 mb))
+    :sql-pct 20
+    :server-pct 15
+    :html-pct 10
+    :web-pct 30
+    :otel-pct 10
+    :tracing-pct 10))
+
+(eff:def-env D19WebEnv ()
+  :ctor make-d19-web-env
+  :capabilities (:runtime :web :i18n :html :sql))
+
+(coalton-toplevel
+
+  (declare %run-domain-19-feature-3b-conformance (Void -> (Result String Unit)))
+  (define (%run-domain-19-feature-3b-conformance)
+    (let ((prog
+            (the (eff:Effect D19WebEnv effect-server-web:WebError (Result String Unit))
+                 (do
+                   ;; 1. SessionAdmission (`init`, `acquire`, `active`, `release`, `shutdown`)
+                   (_ <- (effect-server-web:web-session-admission-init 2))
+                   (s1 <- (effect-server-web:web-session-acquire))
+                   (a1 <- (effect-server-web:web-session-active))
+                   (s2 <- (effect-server-web:web-session-acquire))
+                   (a2 <- (effect-server-web:web-session-active))
+                   (s3-ex <- (eff:eff-exit (effect-server-web:web-session-acquire)))
+                   (a2b <- (effect-server-web:web-session-active))
+                   (_ <- (effect-server-web:web-session-release s2))
+                   (_ <- (effect-server-web:web-session-release s1))
+                   (a0 <- (effect-server-web:web-session-active))
+                   (_ <- (effect-server-web:web-session-admission-shutdown))
+                   (s4-ex <- (eff:eff-exit (effect-server-web:web-session-acquire)))
+                   (a0b <- (effect-server-web:web-session-active))
+                   (let sess-ok =
+                           (and (== a1 1)
+                                (== a2 2)
+                                (match s3-ex ((eff:Failed _) True) (_ False))
+                                (== a2b 2)
+                                (== a0 0)
+                                (match s4-ex ((eff:Failed _) True) (_ False))
+                                (== a0b 0)
+                                (lisp (-> Boolean) (a1 a2 a2b a0 a0b)
+                                  (cl:and (fk:session-admission-step-valid-p 0 2 cl:nil :acquire a1 cl:nil cl:t)
+                                          (fk:session-admission-step-valid-p a1 2 cl:nil :acquire a2 cl:nil cl:t)
+                                          (fk:session-admission-step-valid-p a2 2 cl:nil :acquire a2b cl:nil cl:nil)
+                                          (fk:session-admission-step-valid-p 1 2 cl:nil :release a0 cl:nil cl:t)
+                                          (fk:session-admission-step-valid-p a0 2 cl:nil :shutdown a0 cl:t cl:t)
+                                          (fk:session-admission-step-valid-p a0 2 cl:t :acquire a0b cl:t cl:nil)))))
+
+                   ;; 2. Rate limiting (`web-rate-limit-init`, `web-rate-limit-enforce`)
+                   (_ <- (effect-server-web:web-rate-limit-init 2 60000 8))
+                   (r1 <- (effect-server-web:web-rate-limit-enforce "d19-rl" 1 1700000000000))
+                   (r2 <- (effect-server-web:web-rate-limit-enforce "d19-rl" 1 1700000000001))
+                   (r3 <- (effect-server-web:web-rate-limit-enforce "d19-rl" 1 1700000000002))
+                   (r4 <- (effect-server-web:web-rate-limit-enforce "d19-rl" 5 1700000000003))
+                   (let c1 = (effect-server-web:web-rate-decision-kind-code
+                              (effect-server-web:web-rate-decision-kind r1)))
+                   (let c2 = (effect-server-web:web-rate-decision-kind-code
+                              (effect-server-web:web-rate-decision-kind r2)))
+                   (let c3 = (effect-server-web:web-rate-decision-kind-code
+                              (effect-server-web:web-rate-decision-kind r3)))
+                   (let c4 = (effect-server-web:web-rate-decision-kind-code
+                              (effect-server-web:web-rate-decision-kind r4)))
+                   (let rate-ok =
+                           (and (effect-server-web:web-rate-decision-allowed r1)
+                                (== (effect-server-web:web-rate-decision-kind r1) effect-server-web:WebRateAllowed)
+                                (effect-server-web:web-rate-decision-allowed r2)
+                                (not (effect-server-web:web-rate-decision-allowed r3))
+                                (== (effect-server-web:web-rate-decision-kind r3) effect-server-web:WebRateDenied)
+                                (not (effect-server-web:web-rate-decision-allowed r4))
+                                (== (effect-server-web:web-rate-decision-kind r4) effect-server-web:WebRateImpossibleCost)
+                                (lisp (-> Boolean) (c1 c2 c3 c4)
+                                  (cl:and (fk:rate-decision-kind-valid-p c1)
+                                          (fk:rate-decision-kind-valid-p c2)
+                                          (fk:rate-decision-kind-valid-p c3)
+                                          (fk:rate-decision-kind-valid-p c4)))))
+
+                   ;; 3. ProtectedDashboard (`web-dashboard-configure`, `web-dashboard-check-access`)
+                   (_ <- (effect-server-web:web-dashboard-configure
+                          "/ops/dash" "/ops/dash/live" "/ops/dash/compat" 4096 2048 4 "ops"))
+                   (d-ok <- (effect-server-web:web-dashboard-check-access "ops"))
+                   (d-deny <- (effect-server-web:web-dashboard-check-access "viewer"))
+                   (d-empty <- (effect-server-web:web-dashboard-check-access ""))
+                   (let a-ops = (effect-server-web:web-dashboard-access-allowed d-ok))
+                   (let a-vwr = (effect-server-web:web-dashboard-access-allowed d-deny))
+                   (let a-emp = (effect-server-web:web-dashboard-access-allowed d-empty))
+                   (let dash-ok =
+                           (and a-ops
+                                (not a-vwr)
+                                (not a-emp)
+                                (lisp (-> Boolean) (a-ops a-vwr a-emp)
+                                  (cl:and (cl:eq a-ops (fk:dashboard-access-allowed-p "ops" "ops"))
+                                          (cl:eq a-vwr (fk:dashboard-access-allowed-p "ops" "viewer"))
+                                          (cl:eq a-emp (fk:dashboard-access-allowed-p "ops" ""))))))
+
+                   ;; 4. `web-application-describe` & `web-observability-*`
+                   (app-sum <- (effect-server-web:web-application-describe "127.0.0.1:0" 0))
+                   (_ <- (effect-server-web:web-observability-configure True "d19.http" 16))
+                   (obs <- (effect-server-web:web-observability-status))
+                   (let app-obs-ok =
+                           (and (>= (effect-server-web:web-application-summary-recipe-bytes app-sum) 0)
+                                (>= (effect-server-web:web-application-summary-work-bytes app-sum) 0)
+                                (effect-server-web:web-observability-status-enabled obs)
+                                (== (effect-server-web:web-observability-status-max-concurrent-spans obs) 16)
+                                (== (effect-server-web:web-observability-status-span-name obs) "d19.http")))
+
+                   ;; 5. `web-database-status` on a bracketed `:memory:` SQL pool
+                   (rt-h <- (eff:asks-rt eff:runtime-handle))
+                   (db-ready <-
+                     (eff:eff-bracket
+                      (eff:from-ffi-rt effect-server-web:web-error-from-status rt-h "d19-sql-open"
+                        (fn () (lisp (-> (Result I32 U64)) (rt-h)
+                                 (effect-internal:ffi-result
+                                  (mandrill-ffi:sql-pool-open rt-h ":memory:" 2 :enable-mvcc cl:t)))))
+                      (fn (pid _)
+                        (eff:eff-ignore
+                         (eff:from-ffi-rt effect-server-web:web-error-from-status rt-h "d19-sql-close"
+                           (fn () (lisp (-> (Result I32 Unit)) (rt-h pid)
+                                    (effect-internal:ffi-status
+                                     (mandrill-ffi:sql-pool-close rt-h pid)))))))
+                      (fn (pid)
+                        (do
+                          (dbs <- (effect-server-web:web-database-status pid False))
+                          (eff:eff-succeed (effect-server-web:web-database-status-ready dbs))))))
+
+                   ;; 6. `web-identity-stage-check` & `web-render-escaped-html`
+                   (id-ex <- (eff:eff-exit
+                              (effect-server-web:web-identity-stage-check
+                               effect-server-web:WebIdentityServerAntiforgery 4 1024 "csrf=1")))
+                   (rendered <- (effect-server-web:web-render-escaped-html
+                                 "<p>" "<script>&\"x\"" "</p>" 256))
+                   (let id-render-ok =
+                           (and (match id-ex
+                                  ((eff:Failed (effect-server-web:WebSubsystemDisabled _)) True)
+                                  (_ False))
+                                (eff:str-contains? rendered "<p>")
+                                (eff:str-contains? rendered "&lt;script&gt;")
+                                (eff:str-contains? rendered "</p>")
+                                (not (eff:str-contains? rendered "<script>"))))
+
+                   ;; Publish catalog including `en-US` and `de-DE` before culture negotiation
+                   (_ <- (eff:from-ffi-rt effect-server-web:web-error-from-status rt-h "d19-i18n-stage-1"
+                           (fn () (lisp (-> (Result I32 Unit)) (rt-h)
+                                    (effect-internal:ffi-status
+                                     (mandrill-ffi:web-i18n-stage rt-h "en-US" "d19.hello" "Hello <world>"))))))
+                   (_ <- (eff:from-ffi-rt effect-server-web:web-error-from-status rt-h "d19-i18n-stage-2"
+                           (fn () (lisp (-> (Result I32 Unit)) (rt-h)
+                                    (effect-internal:ffi-status
+                                     (mandrill-ffi:web-i18n-stage rt-h "en-US" "d19.greet" "Hi {name}"))))))
+                   (_ <- (eff:from-ffi-rt effect-server-web:web-error-from-status rt-h "d19-i18n-stage-de"
+                           (fn () (lisp (-> (Result I32 Unit)) (rt-h)
+                                    (effect-internal:ffi-status
+                                     (mandrill-ffi:web-i18n-stage rt-h "de-DE" "d19.hello" "Hallo <welt>"))))))
+                   (_ <- (eff:from-ffi-rt effect-server-web:web-error-from-status rt-h "d19-i18n-pub"
+                           (fn () (lisp (-> (Result I32 U64)) (rt-h)
+                                    (effect-internal:ffi-result
+                                     (mandrill-ffi:web-i18n-publish rt-h))))))
+
+                   ;; 7. `web-i18n-preferences-*` & `web-i18n-resolve-cultures`
+                   (_ <- (eff:from-ffi-rt effect-server-web:web-error-from-status rt-h "d19-web-cfg"
+                           (fn () (lisp (-> (Result I32 Unit)) (rt-h)
+                                    (effect-internal:ffi-status
+                                     (mandrill-ffi:web-configure-policy
+                                      rt-h (mandrill-ffi:make-web-policy-config :default-locale "en-US")))))))
+                   (_ <- (effect-server-web:web-i18n-preferences-init 4 8 500))
+                   (_ <- (effect-server-web:web-i18n-preferences-submit "alice" "fr-FR"))
+                   (pref-st <- (effect-server-web:web-i18n-preferences-status))
+                   (c-acc <- (effect-server-web:web-i18n-resolve-cultures "" "de-DE" "" ""))
+                   (c-def <- (effect-server-web:web-i18n-resolve-cultures "" "" "" ""))
+                   (let ui-acc = (effect-server-web:resolved-cultures-ui c-acc))
+                   (let ui-def = (effect-server-web:resolved-cultures-ui c-def))
+                   (let fmt-def = (effect-server-web:resolved-cultures-formatting c-def))
+                   (let i18n-pref-ok =
+                           (and (not (effect-server-web:locale-preference-status-has-failure pref-st))
+                                (lisp (-> Boolean) (ui-acc ui-def fmt-def)
+                                  (cl:and (fk:locale-preference-fallback-p "" "de-DE" "en-US" ui-acc)
+                                          (fk:locale-preference-fallback-p "" "" "en-US" ui-def)
+                                          (fk:locale-preference-fallback-p "" "" "en-US" fmt-def)))))
+
+                   ;; 8. `web-i18n-write-html-sink` & `web-i18n-write-html-sink-args`
+                   (sink-out <-
+                     (eff:eff-bracket
+                      (eff:from-ffi-rt effect-server-web:web-error-from-status rt-h "d19-sink-create"
+                        (fn () (lisp (-> (Result I32 U64)) (rt-h)
+                                 (effect-internal:ffi-result
+                                  (mandrill-ffi:html-sink-create rt-h 4096)))))
+                      (fn (sid _)
+                        (eff:eff-ignore
+                         (eff:from-ffi-rt effect-server-web:web-error-from-status rt-h "d19-sink-release"
+                           (fn () (lisp (-> (Result I32 Unit)) (rt-h sid)
+                                    (effect-internal:ffi-status
+                                     (mandrill-ffi:html-sink-release rt-h sid)))))))
+                      (fn (sid)
+                        (do
+                          (_ <- (effect-server-web:web-i18n-write-html-sink "en-US" "d19.hello" sid))
+                          (_ <- (effect-server-web:web-i18n-write-html-sink-args
+                                 0 "en-US" "d19.greet" (Cons (Tuple "name" "<Alice>") Nil) sid))
+                          (eff:from-ffi-rt effect-server-web:web-error-from-status rt-h "d19-sink-finish"
+                            (fn () (lisp (-> (Result I32 String)) (rt-h sid)
+                                     (effect-internal:ffi-result
+                                      (mandrill-ffi:html-sink-finish rt-h sid)))))))))
+                   (let sink-ok =
+                           (and (eff:str-contains? sink-out "Hello &lt;world&gt;")
+                                (eff:str-contains? sink-out "Hi &lt;Alice&gt;")
+                                (not (eff:str-contains? sink-out "<world>"))
+                                (not (eff:str-contains? sink-out "<Alice>"))))
+                   (eff:eff-succeed
+                    (cond
+                      ((not sess-ok) (Err "Domain 19 Feature 3B: SessionAdmission conformance failed"))
+                      ((not rate-ok) (Err "Domain 19 Feature 3B: rate-limit conformance failed"))
+                      ((not dash-ok) (Err "Domain 19 Feature 3B: dashboard access conformance failed"))
+                      ((not app-obs-ok) (Err "Domain 19 Feature 3B: application/observability conformance failed"))
+                      ((not db-ready) (Err "Domain 19 Feature 3B: web-database-status readiness failed"))
+                      ((not id-render-ok) (Err "Domain 19 Feature 3B: identity stage / escaped HTML failed"))
+                      ((not i18n-pref-ok) (Err "Domain 19 Feature 3B: i18n preferences / resolve-cultures failed"))
+                      ((not sink-ok) (Err "Domain 19 Feature 3B: i18n write-html-sink conformance failed"))
+                      (True (Ok Unit))))))))
+      (match (eff:run-budget
+              :budget (lisp (-> eff:RawVal) () *d19-web-conformance-budget*)
+              :scheduler (eff:scheduler-config :workers 2 :batch 16 :poll-ms 25)
+              :env make-d19-web-env
+              :effect prog)
+        ((Err _) (Err "Domain 19 Feature 3B: run-budget failed"))
+        ((Ok (Tuple ex report))
+         (cond
+           ((not (eff:shutdown-report-clean? report))
+            (Err "Domain 19 Feature 3B: leaked memory or unsettled handles"))
+           (True
+            (match ex
+              ((eff:Succeeded inner) inner)
+              ((eff:Failed web-err) (Err (effect-server-web:web-error-message web-err)))
+              ((eff:Defected msg) (Err msg))
+              ((eff:Interrupted) (Err "Domain 19 Feature 3B: interrupted"))
+              ((eff:FinalizationFailed msg) (Err msg))))))))))
 
 (cl:defun %run-domain-19-web-policy-conformance ()
   "Verify ACL2 Domain 19 (`web-policy-kernel`) <-> live Rust Phase R12 C-ABI
@@ -3175,9 +3537,116 @@
       (cl:multiple-value-bind (dst rep) (effect-internal:ffi-runtime-destroy rt)
         (cl:assert (cl:= dst mandrill-ffi:+mandrill-status-ok+))
         (cl:assert (cl:zerop (cl:getf rep :leaked-bytes)))
-        (cl:assert (cl:zerop (cl:getf rep :unsettled-handles)))))))
+        (cl:assert (cl:zerop (cl:getf rep :unsettled-handles))))))
+
+  ;; 11. Feature 3B: ACL2 Domain 19 extensions (`session-admission-step-valid-p`,
+  ;;     `rate-decision-kind-valid-p`, `dashboard-access-allowed-p`, `locale-preference-fallback-p`)
+  (cl:assert (fk:rate-decision-kind-valid-p (fk:web-rate-allowed)))
+  (cl:assert (fk:rate-decision-kind-valid-p (fk:web-rate-denied)))
+  (cl:assert (fk:rate-decision-kind-valid-p (fk:web-rate-impossible-cost)))
+  (cl:assert (fk:rate-decision-kind-valid-p (fk:web-rate-adaptation-required)))
+  (cl:assert (cl:not (fk:rate-decision-kind-valid-p 4)))
+  (cl:assert (fk:session-admission-step-valid-p 0 2 cl:nil :acquire 1 cl:nil cl:t))
+  (cl:assert (fk:session-admission-step-valid-p 2 2 cl:nil :acquire 2 cl:nil cl:nil))
+  (cl:assert (cl:not (fk:session-admission-step-valid-p 2 2 cl:nil :acquire 3 cl:nil cl:t)))
+  (cl:assert (fk:session-admission-step-valid-p 0 2 cl:nil :release 0 cl:nil cl:nil))
+  (cl:assert (cl:not (fk:session-admission-step-valid-p 0 2 cl:t :acquire 1 cl:t cl:t)))
+  (cl:assert (fk:dashboard-access-allowed-p "ops" "ops"))
+  (cl:assert (cl:not (fk:dashboard-access-allowed-p "" "ops")))
+  (cl:assert (cl:not (fk:dashboard-access-allowed-p cl:nil "ops")))
+  (cl:assert (cl:not (fk:dashboard-access-allowed-p "ops" "viewer")))
+  (cl:assert (fk:locale-preference-fallback-p "fr-FR" "de-DE" "en-US" "fr-FR"))
+  (cl:assert (fk:locale-preference-fallback-p "" "de-DE" "en-US" "de-DE"))
+  (cl:assert (fk:locale-preference-fallback-p "" "" "en-US" "en-US"))
+  (cl:assert (cl:not (fk:locale-preference-fallback-p "" "" "" "")))
+
+  ;; 12. Feature 3B Coalton conformance suite (0 leaks)
+  (%assert-coalton-ok
+   (coalton:call-coalton-function #'%run-domain-19-feature-3b-conformance)
+   "Domain 19 Feature 3B web subsystems conformance"))
 
 ;;; Group 24 (Phase R13 + ACL2 Phase F11): Domain 20 Conformance ---------------
+
+(eff:def-env D20SqlBatchEnv ()
+  :ctor make-d20-sql-batch-env
+  :capabilities (:runtime :sql))
+
+(sql:def-migrations *d20-batch-migrations*
+  :export cl:nil
+  (1 "create_d20_batch_items"
+     "CREATE TABLE d20_batch_items (id INTEGER PRIMARY KEY, val INTEGER NOT NULL)"
+     :down "DROP TABLE d20_batch_items"))
+
+(sql:def-turso-query %d20-q-first
+  :export cl:nil
+  :migrations *d20-batch-migrations*
+  :row I64
+  :params ((id I64))
+  "SELECT val FROM d20_batch_items WHERE id = :id")
+
+(sql:def-turso-query %d20-q-scalar
+  :export cl:nil
+  :migrations *d20-batch-migrations*
+  :row I64
+  "SELECT COUNT(*) FROM d20_batch_items")
+
+(coalton-toplevel
+
+  (declare %run-domain-20-sql-batch-conformance (Void -> (Result String Unit)))
+  (define (%run-domain-20-sql-batch-conformance)
+    (let ((prog
+            (the (eff:Effect D20SqlBatchEnv sql:SqlError (Result String Unit))
+                 (sql:with-pool-config
+                  (sql:sql-pool-open-config
+                   :url ":memory:"
+                   :max-connections 2
+                   :flags (lisp (-> U32) ()
+                            (cl:logior mandrill-ffi:+mandrill-sql-flag-foreign-keys+
+                                       mandrill-ffi:+mandrill-sql-flag-mvcc+))
+                   :prepared-sessions 2
+                   :prepared-row-lanes 2
+                   :prepared-rows-per-lane 16)
+                   (fn (pool)
+                     (do
+                       (_ <- (sql:sql-exec-batch
+                              pool
+                              (make-list
+                               "CREATE TABLE d20_batch_items (id INTEGER PRIMARY KEY, val INTEGER NOT NULL)"
+                               "INSERT INTO d20_batch_items (id, val) VALUES (1, 100)")))
+                       (_ <- (sql:sql-exec-batch-atomic
+                              pool
+                              (make-list
+                               "INSERT INTO d20_batch_items (id, val) VALUES (2, 200)"
+                               "INSERT INTO d20_batch_items (id, val) VALUES (3, 300)")))
+                       (hit  <- (sql:sql-query-first pool %d20-q-first (the I64 2)))
+                       (miss <- (sql:sql-query-first pool %d20-q-first (the I64 999)))
+                       (cnt  <- (sql:sql-query-scalar pool %d20-q-scalar Unit))
+                       (eff:eff-succeed
+                        (cond
+                          ((not (== hit (Some 200)))
+                           (Err "Domain 20: sql-query-first expected (Some 200)"))
+                          ((not (== miss None))
+                           (Err "Domain 20: sql-query-first expected None for missing row"))
+                          ((not (== cnt 3))
+                           (Err "Domain 20: sql-query-scalar expected count 3"))
+                          (True (Ok Unit))))))))))
+      (match (eff:run-budget
+              :budget (lisp (-> eff:RawVal) () *telemetry-conformance-budget*)
+              :scheduler (eff:scheduler-config :workers 2 :batch 16 :poll-ms 25)
+              :env make-d20-sql-batch-env
+              :effect prog)
+        ((Err _) (Err "Domain 20: sql-batch run-budget failed"))
+        ((Ok (Tuple ex report))
+         (cond
+           ((not (eff:shutdown-report-clean? report))
+            (Err "Domain 20: sql-batch run-budget leaked memory or handles"))
+           (True
+            (match ex
+              ((eff:Succeeded inner) inner)
+              ((eff:Failed sql-err) (Err (sql:sql-error-message sql-err)))
+              ((eff:Defected msg) (Err msg))
+              ((eff:Interrupted) (Err "Domain 20: sql-batch interrupted"))
+              ((eff:FinalizationFailed msg) (Err msg))))))))))
 
 (cl:defun %d20-await-sql-op (rt op-id)
   "Drain `EventRing` until SQL completion event for OP-ID arrives; returns the event."
@@ -3273,6 +3742,21 @@
                                :replica-not-authoritative :commit-outcome-unknown
                                :conflict :configuration :memory :protocol))))
     (cl:assert (cl:= (cl:length codes) (cl:length (cl:remove-duplicates codes)))))
+
+  ;; Busy timeout (`0` honored explicitly) & batch statements validation
+  (cl:assert (fk:sqlcfg-busy-timeout-valid-p 0))
+  (cl:assert (fk:sqlcfg-busy-timeout-valid-p 5000))
+  (cl:assert (cl:not (fk:sqlcfg-busy-timeout-valid-p -1)))
+  (cl:assert (fk:sqlcfg-batch-statements-valid-p '("SELECT 1")))
+  (cl:assert (fk:sqlcfg-batch-statements-valid-p '("CREATE TABLE t (id INT)" "INSERT INTO t VALUES (1)")))
+  (cl:assert (cl:not (fk:sqlcfg-batch-statements-valid-p cl:nil)))
+  (cl:assert (cl:not (fk:sqlcfg-batch-statements-valid-p '(""))))
+  (cl:assert (cl:not (fk:sqlcfg-batch-statements-valid-p '("SELECT 1" ""))))
+
+  ;; Live Coalton `sql-query-first`, `sql-query-scalar`, `sql-exec-batch`, `sql-exec-batch-atomic` (0 leaks)
+  (%assert-coalton-ok
+   (coalton:call-coalton-function #'%run-domain-20-sql-batch-conformance)
+   "Domain 20 Coalton sql-query-first/scalar/exec-batch/exec-batch-atomic conformance")
 
   ;; 2. Live Rust <-> CL Phase R13 Parity Suite (0 leaks on teardown)
   (cl:multiple-value-bind (st rt) (effect-internal:ffi-runtime-create *telemetry-conformance-budget*)
@@ -3556,6 +4040,27 @@
   (cl:assert (cl:not (fk:idw-scoped-record-emitted-p cl:nil cl:t)))
   (cl:assert (cl:not (fk:idw-scoped-record-emitted-p cl:t cl:nil)))
 
+  ;; Feature 4C: Passkey RP, fail-closed external provider, cookie Max-Age, & token options
+  (cl:assert (fk:idw-validate-passkey-rp-p "example.com" "Example" '("https://example.com")))
+  (cl:assert (fk:idw-validate-passkey-rp-p "localhost" "Local" '("http://localhost:8080" "http://127.0.0.1:8080")))
+  (cl:assert (cl:not (fk:idw-validate-passkey-rp-p "" "Example" '("https://example.com"))))
+  (cl:assert (cl:not (fk:idw-validate-passkey-rp-p "example.com" "" '("https://example.com"))))
+  (cl:assert (cl:not (fk:idw-validate-passkey-rp-p "example.com" "Example" cl:nil)))
+  (cl:assert (cl:not (fk:idw-validate-passkey-rp-p "example.com" "Example" '("http://example.com"))))
+  (cl:assert (fk:idw-external-provider-allowed-p "oidc" '("oidc" "github") cl:t))
+  (cl:assert (cl:not (fk:idw-external-provider-allowed-p "oidc" cl:nil cl:t)))
+  (cl:assert (cl:not (fk:idw-external-provider-allowed-p "oidc" '("github") cl:t)))
+  (cl:assert (cl:not (fk:idw-external-provider-allowed-p "oidc" '("oidc") cl:nil)))
+  (cl:assert (fk:idw-cookie-max-age-valid-p cl:t 3600 0))
+  (cl:assert (cl:not (fk:idw-cookie-max-age-valid-p cl:t 3600 3600)))
+  (cl:assert (fk:idw-cookie-max-age-valid-p cl:nil 3600 3600))
+  (cl:assert (cl:not (fk:idw-cookie-max-age-valid-p cl:nil 3600 0)))
+  (cl:assert (cl:not (fk:idw-cookie-max-age-valid-p cl:nil 0 0)))
+  (cl:assert (fk:idw-token-options-valid-p '("Default" cl:nil "Email") 3600))
+  (cl:assert (fk:idw-token-options-valid-p cl:nil 0))
+  (cl:assert (cl:not (fk:idw-token-options-valid-p '("") 3600)))
+  (cl:assert (cl:not (fk:idw-token-options-valid-p '("Default") -1)))
+
   ;; 2. Live Rust <-> CL Phase R14 Parity Checks (0 leaks on teardown)
   (mer-testing:with-temp-db-path (db-path :prefix "formal-d21-identity-v2")
     (cl:let ((key (effect-internal:string->octets "0123456789abcdef0123456789abcdef"))
@@ -3836,7 +4341,68 @@
                     (lisp (-> eff:RawVal) (msg) (cl:cons cl:nil msg))))
                  ((eff:Defected m)  (lisp (-> eff:RawVal) (m) (cl:cons cl:nil m)))
                  ((eff:Interrupted) (lisp (-> eff:RawVal) () (cl:cons cl:nil "interrupted")))
-                 ((eff:FinalizationFailed m) (lisp (-> eff:RawVal) (m) (cl:cons cl:nil m)))))))))))))
+                 ((eff:FinalizationFailed m) (lisp (-> eff:RawVal) (m) (cl:cons cl:nil m))))))))))))
+
+  (declare %d22-exercise-html-builder (Void -> eff:RawVal))
+  (define (%d22-exercise-html-builder)
+    (let ((allow-full? (html:html-builder-check-caps html:+html-cap-all+ html:+html-cap-nonce+))
+          (deny-inert? (html:html-builder-check-caps html:+html-cap-none+ html:+html-cap-nonce+))
+          (allow-none? (html:html-builder-check-caps html:+html-cap-none+ html:+html-cap-none+)))
+      (cond
+        ((not (match allow-full? ((Ok (True)) True) (_ False)))
+         (lisp (-> eff:RawVal) () (cl:cons cl:nil "Domain 22: html-builder-check-caps rejected +html-cap-nonce+ on +html-cap-all+")))
+        ((not (match deny-inert? ((Ok (False)) True) (_ False)))
+         (lisp (-> eff:RawVal) () (cl:cons cl:nil "Domain 22: html-builder-check-caps allowed +html-cap-nonce+ on +html-cap-none+")))
+        ((not (match allow-none? ((Ok (True)) True) (_ False)))
+         (lisp (-> eff:RawVal) () (cl:cons cl:nil "Domain 22: html-builder-check-caps rejected +html-cap-none+ on +html-cap-none+")))
+        (True
+         (match (eff:runtime-policy)
+           ((Err e)
+            (let ((msg (eff:runtime-error-message e)))
+              (lisp (-> eff:RawVal) (msg) (cl:cons cl:nil msg))))
+           ((Ok pol)
+            (let ((scfg (eff:scheduler-config :workers 2 :batch 16 :poll-ms 25)))
+              (match (eff:run-budget-with-policy
+                      (lisp (-> eff:RawVal) () *telemetry-conformance-budget*)
+                      pol
+                      scfg
+                      make-d22-html-env
+                      (html:render-html-to-string
+                       (fn (sink)
+                         (do
+                           (html:html-builder-inert-text sink "hello <inert>")
+                           (html:html-builder-csp-nonce-meta sink (html:html-builder-with-nonce "nonce-d22"))
+                           (missing-cap-ex <-
+                            (eff:eff-exit
+                             (the (eff:Effect D22HtmlEnv html:HtmlError Unit)
+                                  (html:html-builder-csp-nonce-meta sink (html:inert-html)))))
+                           (eff:require
+                            (match missing-cap-ex
+                              ((eff:Failed (html:HtmlMissingCapability _)) True)
+                              (_ False))
+                            (html:HtmlProtocolError
+                             "Domain 22: html-builder-csp-nonce-meta with inert-html did not fail with HtmlMissingCapability"))
+                           (html:html-builder-csrf-hidden-input sink (html:html-builder-with-csrf "_csrf" "tok-d22"))
+                           (html:html-builder-write-locale sink (html:html-builder-with-locale "en-US"))
+                           (html:html-sink-open-tag sink "div" False)
+                           (html:html-builder-datastar-signals sink (html:html-builder-with-datastar) "{\"ready\":true}")
+                           (html:html-sink-close-tag sink "div")))))
+                ((Err e)
+                 (let ((msg (eff:runtime-error-message e)))
+                   (lisp (-> eff:RawVal) (msg) (cl:cons cl:nil msg))))
+                ((Ok (Tuple ex report))
+                 (cond
+                   ((not (eff:shutdown-report-clean? report))
+                    (lisp (-> eff:RawVal) () (cl:cons cl:nil "Domain 22: HtmlBuilder live render leaked memory or handles")))
+                   (True
+                    (match ex
+                      ((eff:Succeeded s) (lisp (-> eff:RawVal) (s) (cl:cons cl:t s)))
+                      ((eff:Failed e)
+                       (let ((msg (html:html-error-message e)))
+                         (lisp (-> eff:RawVal) (msg) (cl:cons cl:nil msg))))
+                      ((eff:Defected m)  (lisp (-> eff:RawVal) (m) (cl:cons cl:nil m)))
+                      ((eff:Interrupted) (lisp (-> eff:RawVal) () (cl:cons cl:nil "interrupted")))
+                      ((eff:FinalizationFailed m) (lisp (-> eff:RawVal) (m) (cl:cons cl:nil m))))))))))))))))
 
 (cl:defun %d22-bytes (str)
   (cl:loop :for ch :across str :collect (cl:char-code ch)))
@@ -3911,6 +4477,18 @@
   (cl:assert (cl:not (fk:html-runtime-config-valid-p -1 2 4 16384 4096 65536 16384 256)))
   (cl:assert (cl:not (fk:html-runtime-config-valid-p 4294967296 2 4 16384 4096 65536 16384 256)))
   (cl:assert (cl:not (fk:html-runtime-config-valid-p cl:nil 2 4 16384 4096 65536 16384 256)))
+  ;; `html-builder-caps-allowed-p` & `html-builder-narrow-caps` pure kernel vectors
+  (cl:assert (fk:html-builder-caps-allowed-p 0 0))
+  (cl:assert (cl:not (fk:html-builder-caps-allowed-p 0 1)))
+  (cl:assert (cl:not (fk:html-builder-caps-allowed-p 0 15)))
+  (cl:assert (fk:html-builder-caps-allowed-p 15 0))
+  (cl:assert (fk:html-builder-caps-allowed-p 15 1))
+  (cl:assert (fk:html-builder-caps-allowed-p 15 15))
+  (cl:assert (cl:not (fk:html-builder-caps-allowed-p 3 4)))
+  (cl:assert (cl:= (fk:html-builder-narrow-caps 15 5) 5))
+  (cl:assert (cl:= (fk:html-builder-narrow-caps 3 6) 2))
+  (cl:assert (fk:html-builder-caps-allowed-p (fk:html-builder-narrow-caps 15 5) 1))
+  (cl:assert (cl:not (fk:html-builder-caps-allowed-p (fk:html-builder-narrow-caps 15 5) 2)))
 
   ;; 2. Pure ACL2 Domain 22 `cms-domain-kernel` checks
   (cl:assert (fk:cms-dom-id-segment-safe-p (%d22-bytes "article-42")))
@@ -3950,6 +4528,25 @@
   (cl:assert (cl:not (fk:cms-seo-lastmod-valid-p 1969 12 31)))
   (cl:assert (fk:cms-dom-slug-len-valid-p 12 64))
   (cl:assert (cl:not (fk:cms-dom-slug-len-valid-p 0 64)))
+  ;; `cms-csrf-field-name-valid-p` pure kernel vectors
+  (cl:assert (fk:cms-csrf-field-name-valid-p "_csrf"))
+  (cl:assert (fk:cms-csrf-field-name-valid-p "  _csrf  "))
+  (cl:assert (cl:not (fk:cms-csrf-field-name-valid-p "")))
+  (cl:assert (cl:not (fk:cms-csrf-field-name-valid-p "   ")))
+  (cl:assert (cl:not (fk:cms-csrf-field-name-valid-p "bad field")))
+  (cl:assert (cl:not (fk:cms-csrf-field-name-valid-p (cl:format cl:nil "bad~Cfield" #\Null))))
+  (cl:assert (cl:not (fk:cms-csrf-field-name-valid-p cl:nil)))
+
+  ;; 2b. Live Coalton `effect-html` `HtmlBuilder<CAPS>` conformance (bracketed `HtmlSink`, 0 leaks)
+  (cl:let ((builder-res (coalton:call-coalton-function %d22-exercise-html-builder)))
+    (cl:assert (cl:car builder-res) () "HtmlBuilder live conformance failed: ~A" (cl:cdr builder-res))
+    (cl:let ((builder-html (cl:cdr builder-res)))
+      (cl:assert (cl:search "hello &lt;inert&gt;" builder-html))
+      (cl:assert (cl:search "nonce-d22" builder-html))
+      (cl:assert (cl:search "name=\"_csrf\"" builder-html))
+      (cl:assert (cl:search "value=\"tok-d22\"" builder-html))
+      (cl:assert (cl:search "en-US" builder-html))
+      (cl:assert (cl:search "data-signals" builder-html))))
 
   ;; 3. Live Rust <-> CL parity checks (0 leaks on teardown)
   (cl:multiple-value-bind (st rt)

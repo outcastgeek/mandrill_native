@@ -22,7 +22,7 @@ This tutorial is written for a *Common Lisp developer* who can read Coalton (wit
 - *Chapter 11 — Real-Time Streaming: DSD Suspense, Datastar SSE, & WebSockets* :: Multi-slot SQL HTML5 DSD Suspense (~html-suspense~ + bare ~(:suspense ...)~), Ring ~(:sse ...)~ Datastar v1 live streams (~sse-send-retry~, ~sse-patch-elements~, ~sse-patch-signals~, ~sse-send-comment~), and RFC 6455 WebSockets (~:websocket~ + Ring SPEC §3 ~(:ws-listener ...)~).
 - *Chapter 12 — Full Pyramid Extensibility* :: ~def-resource-tree~ traversal, lineage & ~X-Vhm-Root~, ~@@viewname~, Layer-1 ~:pipeline~ vs Layer-2 ~def-tween~ & ~invoke-subrequest~, 8 built-in + custom ~:view-derivers~, all 6 lifecycle events, FIFO/LIFO callbacks, ~def-renderer~, ~:override-renderers~, ~def-request-method~, ~def-module~, ~add-directive~, ~settings-spec~, and ~Introspector~.
 - *Chapter 13 — Resource-Driven 3-Tier CMS (~effect-cms~ / ~contentmgmt2~)* :: Declarative ~cms:cms-resource~ models with per-field ~:form~ widget selection (~:text~, ~:select~, ~:textarea~, ~:localized~, ~:media~, ~:typed-value~, ~:datetime~, ~:duration~, ~:checkbox~, ~:hidden~, ~:tags~), ~:list~, ~:detail~, ~:filters~, ~:relations~, ~:seo~, ~:sitemap~, synced RBAC permissions, Turso ~cms:store-handlers~ (~with-cms-tx~), live ~cms:mer-extension~ mounting, custom ~:typed-value~ field editors, Tier-1 canonical pages & 422 rehydration, Tier-2 ~SharedHtml~ overrides on all 4 page kinds, Tier-3 ViewModels & reverse ~CmsCapabilityCall~ workers, ~html5ever~, ~chrono-tz~, and ~sitemap.xml~.
-- *Chapter 14 — Testing, ACL2 Certification, Negative Proofs, Standalone Binaries, & Trivium Gate* :: Zero-port ~ring:with-test-server~ & ~mer-testing:with-test-db~ (with ~test-recent-logs~ & ~test-inflight-ops~), GC stress, 56 certified ACL2 books (~./cl/formal/run-acl2-gate.sh~), 28 subprocess negative compile-fail proofs (~run-negative-proof~), ~mer-cli:def-cli~, ~build-app-binary~, explicit ~migrate~ / ~seed~ / ~serve~ CLI flags, and ~cl/tests/trivium-gate.lisp~.
+- *Chapter 14 — Testing, ACL2 Certification, Negative Proofs, Standalone Binaries, & Trivium Gate* :: Zero-port ~ring:with-test-server~ & ~mer-testing:with-test-db~ (with ~test-recent-logs~, ~test-inflight-ops~, & ~test-inflight-fibers~), GC stress, 56 certified ACL2 books (~./cl/formal/run-acl2-gate.sh~), 28 subprocess negative compile-fail proofs (~run-negative-proof~), ~mer-cli:def-cli~, ~build-app-binary~, explicit ~migrate~ / ~seed~ / ~serve~ CLI flags, and ~cl/tests/trivium-gate.lisp~.
 
 ** Prerequisites
 
@@ -542,7 +542,7 @@ All concurrency runs cooperatively on SBCL's ~FiberScheduler~ backed by Rust's r
       (log! :info "roast-request " (get req :uri ""))
       resp))
   #+end_src
-- *Inspecting Live In-Flight Operations & Tasks Across FFI* :: Query live Rust sync/async/actor operations across all 18 subsystems via ~otel:otel-inflight-ops~ / ~otel:otel-inflight-ops-parsed~ (or ~test-inflight-ops~ in tests), query live CL fibers via ~eff:inflight-fibers~, and read the retained correlated log ring via ~otel:otel-recent-logs~ / ~test-recent-logs~.
+- *Inspecting Live In-Flight Operations & Tasks Across FFI* :: Query live Rust sync/async/actor operations across all 18 subsystems via ~otel:otel-inflight-ops~ / ~otel:otel-inflight-ops-parsed~ (or ~test-inflight-ops~ in tests), query live CL fibers via ~eff:inflight-fibers~ (or ~test-inflight-fibers~ in tests), and read the retained correlated log ring via ~otel:otel-recent-logs~ / ~test-recent-logs~.
 - *Universal Non-MER OTLP Transport Callbacks* :: Any CL program (standalone ~eff:run-budget~, Ring, or MER) can receive OTLP JSON export batches (~/v1/traces~, ~/v1/logs~, ~/v1/metrics~) directly via ~otel:otel-register-otlp-handler~ or ~otel:otel-register-fiber-otlp-handler~.
 
 #+begin_src lisp
@@ -996,7 +996,7 @@ Choose the exact customization tier per resource or page kind:
 
 ** 14.1 Zero-Port Integration Testing, Observability Assertions, & GC Stress
 
-Both ~ring:with-test-server~ and ~mer-testing:with-test-db~ execute full HTTP requests in-process over Rust's synthetic request channel with zero open TCP ports, reversible migration checks (~assert-reversible-migrations!~), GC stress testing (~run-gc-stress!~), live cross-FFI log/in-flight assertions (~test-recent-logs~ & ~test-inflight-ops~), and automatic 0-leak ~MandrillShutdownReport~ verification on exit.
+Both ~ring:with-test-server~ and ~mer-testing:with-test-db~ execute full HTTP requests in-process over Rust's synthetic request channel with zero open TCP ports, reversible migration checks (~assert-reversible-migrations!~), GC stress testing (~run-gc-stress!~), live cross-FFI log/in-flight assertions (~test-recent-logs~, ~test-inflight-ops~, & ~test-inflight-fibers~), and automatic 0-leak ~MandrillShutdownReport~ verification on exit.
 
 ** 14.2 Mandatory ACL2 Mechanical Certification & Conformance
 
@@ -1014,7 +1014,7 @@ Verify that security, config, and soundness invariants genuinely fail to compile
 
 ** 14.4 Explicit CLI & Standalone Executables
 
-Declare explicit subcommands with ~mer-cli:def-cli~ and compile a standalone binary with ~mer-cli:build-app-binary~. Every CLI supports runtime overrides for telemetry (~--log-filter~, ~--console-logs~ / ~--no-console-logs~, ~--log-format text|json~, ~--otel-exporter ring-only|console|json|otlp~, ~--trace-event-ring~), security (~--cookie-secure~ / ~--no-cookie-secure~ / ~MER_COOKIE_SECURE~), and DB pooling (~--max-connections~):
+Declare explicit subcommands with ~mer-cli:def-cli~ and compile a standalone binary with ~mer-cli:build-app-binary~. Every CLI supports runtime overrides for telemetry (~--log-filter~, ~--console-logs~ / ~--no-console-logs~, ~--log-format text|json~, ~--otel-exporter ring-only|console|json|otlp~, ~--trace-event-ring~ / ~--no-trace-event-ring~; standalone ~ring_hello~ additionally exposes ~--otel-endpoint~ / ~OTEL_EXPORTER_OTLP_ENDPOINT~, ~--otel-service-name~ / ~OTEL_SERVICE_NAME~, ~--otel-log-routing~, and ~--otel-shutdown-budget-ms~), security (~--cookie-secure~ / ~--no-cookie-secure~ / ~MER_COOKIE_SECURE~), and DB pooling (~--max-connections~):
 
 #+begin_src sh
 sbcl --non-interactive --load examples_cl/mer_traversal_cms/build.lisp

@@ -473,3 +473,25 @@ or `(:err reason-keyword)`."
        (if (posp demand)
            (list :ok demand)
          (list :err :non-positive-chunk-slot-demand))))))
+
+;;; ===========================================================================
+;;; 5. Capability-Typed `HtmlBuilder<CAPS>` Bitmask Guard Kernel
+;;; ===========================================================================
+
+(defun html-builder-caps-allowed-p (caps required)
+  "True iff capability bitmask `caps` satisfies `required` (`(logand caps required) == required`)
+with `natp` arguments, matching `effect_html::builder::HtmlBuilder<CAPS>`."
+  (declare (xargs :guard (and (natp caps) (natp required))
+                  :verify-guards t))
+  (if (and (natp caps)
+           (natp required)
+           (eql (logand caps required) required))
+      t
+    nil))
+
+(defun html-builder-narrow-caps (caps mask)
+  "Narrow capability bitmask `caps` by `mask` via `(logand caps mask)`, matching
+`effect_html::builder::HtmlBuilder::narrow`."
+  (declare (xargs :guard (and (natp caps) (natp mask))
+                  :verify-guards t))
+  (logand (nfix caps) (nfix mask)))

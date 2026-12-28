@@ -358,6 +358,10 @@
    #:pool-exec-query-one
    #:pool-exec-query-optional
    #:pool-exec-statement
+   #:sql-query-first
+   #:sql-query-scalar
+   #:sql-exec-batch
+   #:sql-exec-batch-atomic
    #:cursor-open
    #:cursor-next
    #:cursor-close

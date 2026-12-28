@@ -652,3 +652,150 @@ All 12 inputs are booleans. Returns `:proceed`, `:not-modified` (304), or
 (defun rep-decision-index (d)
   (declare (xargs :guard (true-listp d) :verify-guards t))
   (nth 4 d))
+
+;;; ===========================================================================
+;;; 9. RFC 6265 / 6265bis `ReplyCookie` Attribute & Deletion Validator
+;;; ===========================================================================
+
+(defun srv-cookie-tchar-code-p (code)
+  "RFC 6265 §4.1.1 / RFC 9110 token byte: ASCII graphic (33..126) excluding separators."
+  (declare (xargs :guard (natp code) :verify-guards t))
+  (if (and (>= code 33)
+           (<= code 126)
+           (not (equal code 40))  ; (
+           (not (equal code 41))  ; )
+           (not (equal code 60))  ; <
+           (not (equal code 62))  ; >
+           (not (equal code 64))  ; @
+           (not (equal code 44))  ; ,
+           (not (equal code 59))  ; ;
+           (not (equal code 58))  ; :
+           (not (equal code 92))  ; \
+           (not (equal code 34))  ; "
+           (not (equal code 47))  ; /
+           (not (equal code 91))  ; [
+           (not (equal code 93))  ; ]
+           (not (equal code 63))  ; ?
+           (not (equal code 61))  ; =
+           (not (equal code 123)) ; {
+           (not (equal code 125))) ; }
+      t
+    nil))
+
+(defun srv-cookie-name-scan (s idx)
+  (declare (xargs :guard (and (stringp s) (natp idx) (<= idx (length s)))
+                  :measure (nfix (- (length s) (nfix idx)))
+                  :verify-guards t))
+  (if (not (and (stringp s) (natp idx) (< idx (length s))))
+      t
+    (and (srv-cookie-tchar-code-p (char-code (char s idx)))
+         (srv-cookie-name-scan s (+ idx 1)))))
+
+(defun srv-cookie-token-valid-p (s)
+  "T iff `s` is a non-empty RFC 6265 cookie name token."
+  (declare (xargs :guard t :verify-guards t))
+  (if (and (stringp s)
+           (> (length s) 0)
+           (srv-cookie-name-scan s 0))
+      t
+    nil))
+
+(defun srv-cookie-prefix-at-p (s prefix idx)
+  (declare (xargs :guard (and (stringp s) (stringp prefix)
+                              (natp idx)
+                              (<= idx (length prefix))
+                              (<= (length prefix) (length s)))
+                  :measure (nfix (- (length prefix) (nfix idx)))
+                  :verify-guards t))
+  (if (not (and (stringp s) (stringp prefix) (natp idx)
+                (< idx (length prefix)) (< idx (length s))))
+      t
+    (and (equal (char s idx) (char prefix idx))
+         (srv-cookie-prefix-at-p s prefix (+ idx 1)))))
+
+(defun srv-cookie-starts-with-p (s prefix)
+  "T iff string `s` begins with `prefix`."
+  (declare (xargs :guard (and (stringp s) (stringp prefix)) :verify-guards t))
+  (if (and (<= (length prefix) (length s))
+           (srv-cookie-prefix-at-p s prefix 0))
+      t
+    nil))
+
+(defun srv-cookie-av-value-scan (s idx)
+  "RFC 6265 attribute-value scan: visible ASCII + space (`32..126`) excluding `;` (59)."
+  (declare (xargs :guard (and (stringp s) (natp idx) (<= idx (length s)))
+                  :measure (nfix (- (length s) (nfix idx)))
+                  :verify-guards t))
+  (if (not (and (stringp s) (natp idx) (< idx (length s))))
+      t
+    (let ((code (char-code (char s idx))))
+      (and (>= code 32)
+           (<= code 126)
+           (not (equal code 59))
+           (srv-cookie-av-value-scan s (+ idx 1))))))
+
+(defun srv-cookie-domain-scan (s idx)
+  "RFC 6265 Domain attribute scan: printable non-space ASCII (`33..126`) excluding `;` (59)."
+  (declare (xargs :guard (and (stringp s) (natp idx) (<= idx (length s)))
+                  :measure (nfix (- (length s) (nfix idx)))
+                  :verify-guards t))
+  (if (not (and (stringp s) (natp idx) (< idx (length s))))
+      t
+    (let ((code (char-code (char s idx))))
+      (and (>= code 33)
+           (<= code 126)
+           (not (equal code 59))
+           (srv-cookie-domain-scan s (+ idx 1))))))
+
+(defun srv-cookie-same-site-valid-p (same-site)
+  "T iff `same-site` is `nil` (unspecified), `:lax`, `:strict`, or `:none`."
+  (declare (xargs :guard t :verify-guards t))
+  (if (or (null same-site)
+          (eq same-site :lax)
+          (eq same-site :strict)
+          (eq same-site :none))
+      t
+    nil))
+
+(defun validate-reply-cookie-attrs-p (name path domain secure http-only same-site)
+  "Fail-closed RFC 6265 / RFC 6265bis `ReplyCookie` attribute validator matching
+`crates/mandrill_runtime/src/http.rs` and `cl/effect_server/server.lisp`:
+- `name`: non-empty RFC 6265 token
+- `path`: valid RFC 6265 attribute-value string
+- `domain`: `nil` or non-empty valid domain attribute string
+- `secure`, `http-only`: booleans
+- `same-site`: `nil`, `:lax`, `:strict`, or `:none`
+- `SameSite=None => Secure`
+- `__Secure-` prefix => `Secure`
+- `__Host-` prefix => `Secure`, `Path=/`, and `Domain` absent (`nil`)."
+  (declare (xargs :guard t :verify-guards t))
+  (if (and (srv-cookie-token-valid-p name)
+           (stringp path)
+           (srv-cookie-av-value-scan path 0)
+           (or (null domain)
+               (and (stringp domain)
+                    (> (length domain) 0)
+                    (srv-cookie-domain-scan domain 0)))
+           (booleanp secure)
+           (booleanp http-only)
+           (srv-cookie-same-site-valid-p same-site)
+           (or (not (eq same-site :none)) secure)
+           (or (not (srv-cookie-starts-with-p name "__Secure-")) secure)
+           (or (not (srv-cookie-starts-with-p name "__Host-"))
+               (and secure
+                    (equal path "/")
+                    (null domain))))
+      t
+    nil))
+
+(defun validate-reply-cookie-deletion-p
+    (name path domain secure http-only same-site max-age-secs expires-epoch-p)
+  "Fail-closed RFC 6265 / RFC 6265bis deletion `ReplyCookie` validator:
+requires valid cookie attributes plus immediate expiration (`Max-Age=0` and
+`Expires=Thu, 01 Jan 1970 00:00:00 GMT`)."
+  (declare (xargs :guard t :verify-guards t))
+  (if (and (validate-reply-cookie-attrs-p name path domain secure http-only same-site)
+           (equal max-age-secs 0)
+           (equal expires-epoch-p t))
+      t
+    nil))

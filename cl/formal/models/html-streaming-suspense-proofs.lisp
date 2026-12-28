@@ -646,3 +646,66 @@
                   (posp (cadr res)))
              (and (equal (car res) :err)
                   (keywordp (cadr res)))))))
+
+;;; ===========================================================================
+;;; Part 6: Capability-Typed `HtmlBuilder<CAPS>` Bitmask Guard Theorems
+;;; ===========================================================================
+
+(encapsulate ()
+  (local (include-book "centaur/bitops/ihsext-basics" :dir :system))
+
+  (local
+   (defthm html-builder-logand-absorb-left
+     (equal (logand caps (logand (logand caps mask) required))
+            (logand (logand caps mask) required))
+     :hints (("Goal"
+              :in-theory (enable bitops::associativity-of-logand
+                                 bitops::logand-of-logand-self-1)))))
+
+  (local
+   (defthm html-builder-logand-subset-monotonic
+     (implies (and (natp caps)
+                   (natp mask)
+                   (natp required)
+                   (equal (logand (logand caps mask) required) required))
+              (equal (logand caps required) required))
+     :hints (("Goal"
+              :use ((:instance html-builder-logand-absorb-left
+                               (caps caps)
+                               (mask mask)
+                               (required required)))
+              :in-theory (disable html-builder-logand-absorb-left)))))
+
+  (defthm html-builder-inert-denies-nonzero-cap
+    (implies (posp required)
+             (equal (mandrill-formal-kernels::html-builder-caps-allowed-p 0 required)
+                    nil)))
+
+  (defthm html-builder-narrow-monotonic
+    (implies (and (natp caps)
+                  (natp mask)
+                  (natp required)
+                  (mandrill-formal-kernels::html-builder-caps-allowed-p
+                   (mandrill-formal-kernels::html-builder-narrow-caps caps mask)
+                   required))
+             (mandrill-formal-kernels::html-builder-caps-allowed-p caps required))
+    :hints (("Goal"
+             :use ((:instance html-builder-logand-subset-monotonic
+                              (caps caps)
+                              (mask mask)
+                              (required required))))))
+
+  (defthm html-builder-full-allows-subset
+    (implies (and (natp required)
+                  (<= required 15))
+             (equal (mandrill-formal-kernels::html-builder-caps-allowed-p 15 required)
+                    t))
+    :hints (("Goal"
+             :cases ((equal required 0)  (equal required 1)
+                     (equal required 2)  (equal required 3)
+                     (equal required 4)  (equal required 5)
+                     (equal required 6)  (equal required 7)
+                     (equal required 8)  (equal required 9)
+                     (equal required 10) (equal required 11)
+                     (equal required 12) (equal required 13)
+                     (equal required 14) (equal required 15))))))

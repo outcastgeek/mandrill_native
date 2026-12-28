@@ -503,114 +503,196 @@
 
 (coalton-toplevel
 
-  ;; Lazy Pull-Based `Stream :r :e :a` & `Sink :r :e :a :b` -------------------
+  ;; Lazy Pull-Based Scoped `Stream :r :e :a` & `Sink :r :e :a :b` ------------
 
   (define-type (%StreamStep :r :e :a)
     %StreamEnd
     (%StreamEmit :a (Stream :r :e :a)))
 
-  (define-type (Stream :r :e :a) (%Stream (Effect :r :e (%StreamStep :r :e :a))))
-  (define (%stream-pull s) (match s ((%Stream eff) eff)))
+  (define-type (Stream :r :e :a)
+    (%Stream (Scope -> (Effect :r :e (%StreamStep :r :e :a)))))
+
+  (declare %stream-pull-in (Scope * (Stream :r :e :a) -> (Effect :r :e (%StreamStep :r :e :a))))
+  (define (%stream-pull-in sc st)
+    (match st ((%Stream f) (f sc))))
+
+  (declare %stream-make-child-scope (Scope -> (Effect :r :e Scope)))
+  (define (%stream-make-child-scope parent-sc)
+    "Create a child `Scope` linked to `parent-sc` so closing `parent-sc` closes the child too."
+    (eff-uninterruptible
+     (do
+       (child-sc <- (%scope-create))
+       (scope-add-finalizer-exit
+        parent-sc
+        (fn (ex)
+          (eff-map-error (fn (e) (lisp (-> RawVal) (e) e))
+                         (%close-scope child-sc ex))))
+       (eff-succeed child-sc))))
+
+  (declare %stream-close-child-ok (Scope -> (Effect :r String Unit)))
+  (define (%stream-close-child-ok child-sc)
+    (%close-scope child-sc (the (Exit Unit Unit) (Succeeded Unit))))
+
+  (declare %stream-scoped-pull (Scope * (Stream :r :e :a) -> (Stream :r :e :a)))
+  (define (%stream-scoped-pull child-sc st)
+    (%Stream
+     (fn (_)
+       (do
+         (step <- (%stream-pull-in child-sc st))
+         (match step
+           ((%StreamEnd)
+            (eff-ensuring (eff-succeed %StreamEnd) (%stream-close-child-ok child-sc)))
+           ((%StreamEmit a nxt)
+            (eff-succeed (%StreamEmit a (%stream-scoped-pull child-sc nxt)))))))))
 
   (declare stream-empty (Void -> (Stream :r :e :a)))
-  (define (stream-empty)     (%Stream (eff-succeed %StreamEnd)))
+  (define (stream-empty)     (%Stream (fn (_) (eff-succeed %StreamEnd))))
   (declare stream-succeed (:a -> (Stream :r :e :a)))
-  (define (stream-succeed x) (%Stream (eff-succeed (%StreamEmit x (stream-empty)))))
+  (define (stream-succeed x) (%Stream (fn (_) (eff-succeed (%StreamEmit x (stream-empty))))))
 
   (declare stream-from-list ((List :a) -> (Stream :r :e :a)))
   (define (stream-from-list xs)
     (match xs
       ((Nil)      (stream-empty))
-      ((Cons h t) (%Stream (eff-succeed (%StreamEmit h (stream-from-list t)))))))
+      ((Cons h t) (%Stream (fn (_) (eff-succeed (%StreamEmit h (stream-from-list t))))))))
 
   (declare stream-from-effect ((Effect :r :e :a) -> (Stream :r :e :a)))
   (define (stream-from-effect eff)
-    (%Stream (eff-map (fn (a) (%StreamEmit a (stream-empty))) eff)))
+    (%Stream (fn (_) (eff-map (fn (a) (%StreamEmit a (stream-empty))) eff))))
 
   (declare stream-from-queue ((Queue :a) -> (Stream :r :e :a)))
   (define (stream-from-queue q)
     (%Stream
-     (eff-map (fn (opt) (match opt ((None) %StreamEnd) ((Some item) (%StreamEmit item (stream-from-queue q)))))
-              (queue-take q))))
+     (fn (_)
+       (eff-map (fn (opt) (match opt ((None) %StreamEnd) ((Some item) (%StreamEmit item (stream-from-queue q)))))
+                (queue-take q)))))
+
+  (declare stream-bracket
+           ((Effect :r :e :res)
+            * (:res -> (Effect :r :e-fin Unit))
+            * (:res -> (Stream :r :e :a))
+            -> (Stream :r :e :a)))
+  (define (stream-bracket acquire release use)
+    "Acquire `:res` uninterruptibly in a child `Scope`, stream `(use res)`, and
+     deterministically run `(release res)` once on EOF, `stream-take` early stop,
+     typed failure, defect, or fiber interruption."
+    (%Stream
+     (fn (parent-sc)
+       (eff-uninterruptible
+        (do
+          (child-sc <- (%stream-make-child-scope parent-sc))
+          (res <- (acquire-release child-sc acquire release))
+          (eff-interruptible
+           (%stream-pull-in parent-sc (%stream-scoped-pull child-sc (use res)))))))))
+
+  (declare stream-ensuring ((Stream :r :e :a) * (Effect :r :e-fin Unit) -> (Stream :r :e :a)))
+  (define (stream-ensuring st finalizer)
+    "Attach an uninterruptible `finalizer` to `st`, guaranteeing it runs once on
+     EOF, early termination (`stream-take` / `sink-head`), error, defect, or interruption."
+    (stream-bracket (eff-unit) (fn (_) finalizer) (fn (_) st)))
 
   (declare stream-map ((:a -> :b) * (Stream :r :e :a) -> (Stream :r :e :b)))
   (define (stream-map f st)
     (%Stream
-     (eff-map (fn (step)
-                (match step
-                  ((%StreamEnd)        %StreamEnd)
-                  ((%StreamEmit a nxt) (%StreamEmit (f a) (stream-map f nxt)))))
-              (%stream-pull st))))
+     (fn (sc)
+       (eff-map (fn (step)
+                  (match step
+                    ((%StreamEnd)        %StreamEnd)
+                    ((%StreamEmit a nxt) (%StreamEmit (f a) (stream-map f nxt)))))
+                (%stream-pull-in sc st)))))
 
   (declare stream-map-effect ((:a -> (Effect :r :e :b)) * (Stream :r :e :a) -> (Stream :r :e :b)))
   (define (stream-map-effect f st)
     (%Stream
-     (do
-       (step <- (%stream-pull st))
-       (match step
-         ((%StreamEnd)        (eff-succeed %StreamEnd))
-         ((%StreamEmit a nxt) (eff-map (fn (b) (%StreamEmit b (stream-map-effect f nxt))) (f a)))))))
+     (fn (sc)
+       (do
+         (step <- (%stream-pull-in sc st))
+         (match step
+           ((%StreamEnd)        (eff-succeed %StreamEnd))
+           ((%StreamEmit a nxt) (eff-map (fn (b) (%StreamEmit b (stream-map-effect f nxt))) (f a))))))))
 
-  (define (%stream-filter-step pred st)
+  (define (%stream-filter-step sc pred st)
     (do
-      (step <- (%stream-pull st))
+      (step <- (%stream-pull-in sc st))
       (match step
         ((%StreamEnd)        (eff-succeed %StreamEnd))
         ((%StreamEmit a nxt) (if (pred a)
                                  (eff-succeed (%StreamEmit a (stream-filter pred nxt)))
-                                 (%stream-filter-step pred nxt))))))
+                                 (%stream-filter-step sc pred nxt))))))
 
   (declare stream-filter ((:a -> Boolean) * (Stream :r :e :a) -> (Stream :r :e :a)))
-  (define (stream-filter pred st) (%Stream (%stream-filter-step pred st)))
+  (define (stream-filter pred st) (%Stream (fn (sc) (%stream-filter-step sc pred st))))
+
+  (declare %stream-take-in (Scope * UFix * (Stream :r :e :a) -> (Stream :r :e :a)))
+  (define (%stream-take-in child-sc n st)
+    (%Stream
+     (fn (_)
+       (if (== n 0)
+           (eff-ensuring (eff-succeed %StreamEnd) (%stream-close-child-ok child-sc))
+           (do
+             (step <- (%stream-pull-in child-sc st))
+             (match step
+               ((%StreamEnd)
+                (eff-ensuring (eff-succeed %StreamEnd) (%stream-close-child-ok child-sc)))
+               ((%StreamEmit a nxt)
+                (if (== n 1)
+                    (eff-ensuring (eff-succeed (%StreamEmit a (stream-empty)))
+                                  (%stream-close-child-ok child-sc))
+                    (eff-succeed (%StreamEmit a (%stream-take-in child-sc (- n 1) nxt)))))))))))
 
   (declare stream-take (UFix * (Stream :r :e :a) -> (Stream :r :e :a)))
   (define (stream-take n st)
     (if (== n 0)
         (stream-empty)
         (%Stream
-         (eff-map (fn (step)
-                    (match step
-                      ((%StreamEnd)        %StreamEnd)
-                      ((%StreamEmit a nxt) (%StreamEmit a (stream-take (- n 1) nxt)))))
-                  (%stream-pull st)))))
+         (fn (parent-sc)
+           (do
+             (child-sc <- (%stream-make-child-scope parent-sc))
+             (%stream-pull-in parent-sc (%stream-take-in child-sc n st)))))))
 
-  (define (%stream-drop-step n st)
+  (define (%stream-drop-step sc n st)
     (if (== n (the UFix 0))
-        (%stream-pull st)
+        (%stream-pull-in sc st)
         (do
-          (step <- (%stream-pull st))
+          (step <- (%stream-pull-in sc st))
           (match step
             ((%StreamEnd)        (eff-succeed %StreamEnd))
-            ((%StreamEmit _ nxt) (%stream-drop-step (- n 1) nxt))))))
+            ((%StreamEmit _ nxt) (%stream-drop-step sc (- n 1) nxt))))))
 
   (declare stream-drop (UFix * (Stream :r :e :a) -> (Stream :r :e :a)))
-  (define (stream-drop n st) (%Stream (%stream-drop-step n st)))
+  (define (stream-drop n st) (%Stream (fn (sc) (%stream-drop-step sc n st))))
 
   (declare stream-concat ((Stream :r :e :a) * (Stream :r :e :a) -> (Stream :r :e :a)))
   (define (stream-concat s1 s2)
     (%Stream
-     (do
-       (step <- (%stream-pull s1))
-       (match step
-         ((%StreamEnd)        (%stream-pull s2))
-         ((%StreamEmit a nxt) (eff-succeed (%StreamEmit a (stream-concat nxt s2))))))))
+     (fn (sc)
+       (do
+         (step <- (%stream-pull-in sc s1))
+         (match step
+           ((%StreamEnd)        (%stream-pull-in sc s2))
+           ((%StreamEmit a nxt) (eff-succeed (%StreamEmit a (stream-concat nxt s2)))))))))
 
   (declare stream-flat-map ((:a -> (Stream :r :e :b)) * (Stream :r :e :a) -> (Stream :r :e :b)))
   (define (stream-flat-map f st)
     (%Stream
-     (do
-       (step <- (%stream-pull st))
-       (match step
-         ((%StreamEnd)        (eff-succeed %StreamEnd))
-         ((%StreamEmit a nxt) (%stream-pull (stream-concat (f a) (stream-flat-map f nxt))))))))
+     (fn (sc)
+       (do
+         (step <- (%stream-pull-in sc st))
+         (match step
+           ((%StreamEnd)        (eff-succeed %StreamEnd))
+           ((%StreamEmit a nxt) (%stream-pull-in sc (stream-concat (f a) (stream-flat-map f nxt)))))))))
+
+  (declare %stream-run-fold-in (Scope * (:b * :a -> :b) * :b * (Stream :r :e :a) -> (Effect :r :e :b)))
+  (define (%stream-run-fold-in sc f acc st)
+    (do
+      (step <- (%stream-pull-in sc st))
+      (match step
+        ((%StreamEnd)        (eff-succeed acc))
+        ((%StreamEmit a nxt) (%stream-run-fold-in sc f (f acc a) nxt)))))
 
   (declare stream-run-fold ((:b * :a -> :b) * :b * (Stream :r :e :a) -> (Effect :r :e :b)))
   (define (stream-run-fold f acc st)
-    (do
-      (step <- (%stream-pull st))
-      (match step
-        ((%StreamEnd)        (eff-succeed acc))
-        ((%StreamEmit a nxt) (stream-run-fold f (f acc a) nxt)))))
+    (with-scope (fn (sc) (%stream-run-fold-in sc f acc st))))
 
   (declare stream-run-collect ((Stream :r :e :a) -> (Effect :r :e (List :a))))
   (define (stream-run-collect st) (eff-map reverse (stream-run-fold (fn (acc x) (Cons x acc)) Nil st)))
@@ -634,5 +716,7 @@
   (define (sink-head)
     (%Sink
      (fn (st)
-       (eff-map (fn (step) (match step ((%StreamEnd) None) ((%StreamEmit a _) (Some a))))
-                (%stream-pull st))))))
+       (with-scope
+        (fn (sc)
+          (eff-map (fn (step) (match step ((%StreamEnd) None) ((%StreamEmit a _) (Some a))))
+                   (%stream-pull-in sc st))))))))

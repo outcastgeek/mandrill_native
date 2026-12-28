@@ -59,7 +59,8 @@
    #:test-cms-zero-budget-rejected
    #:test-feature2-first-imposition
    #:test-feature3-first-imposition
-   #:test-cross-ffi-observability-otlp-and-web-wrappers))
+   #:test-cross-ffi-observability-otlp-and-web-wrappers
+   #:test-sql-stream-cursor-early-take))
 
 (in-package #:subsystems-cl-tests-ct)
 
@@ -141,7 +142,13 @@
   (sql:def-turso-query %count-test-items
     :row    :i64
     :select (:count :*)
-    :from   :test_items))
+    :from   :test_items)
+
+  (sql:def-turso-query %select-all-test-items
+    :row      TestItemRow
+    :select   (:id :slug :title :score)
+    :from     :test_items
+    :order-by (:id :asc)))
 
 (html:def-html %sample-card-component ((heading :string) (href :string) (items (:list :string)))
   (:section :data-slot "card"
@@ -554,6 +561,60 @@
                  (== (.ti-title row) "Espresso")
                  (== (.ti-score row) 25)
                  (== cnt 1)))))))))
+
+;; ---------------------------------------------------------------------------
+;; Group 19: `eff:stream-bracket` / `eff:stream-ensuring` + `sql:stream-cursor`
+;;           Early Termination (`stream-take 1`) Closes Cursor Deterministically
+;; ---------------------------------------------------------------------------
+
+(eff:def-fn test-sql-stream-cursor-early-take ((budget-plist :raw) -> :bool)
+  (%run-bool-workflow
+   budget-plist
+   (sql:with-pool-spec (pool :url ":memory:" :connections 1 :mvcc cl:t)
+     (sql:migrate-up pool *test-items-migrations*)
+     (sql:with-tx pool
+       (fn (tx)
+         (do
+           (sql:tx-exec tx %insert-test-item :slug "row-1" :title "One"   :score (the I64 1))
+           (sql:tx-exec tx %insert-test-item :slug "row-2" :title "Two"   :score (the I64 2))
+           (sql:tx-exec tx %insert-test-item :slug "row-3" :title "Three" :score (the I64 3))
+           (eff:eff-unit))))
+     ;; 1. `stream-take 1` on a 3-row tx `stream-cursor` must close the native cursor before commit
+     ;;    (otherwise Rust `make_tx_settle_effect` rejects commit with `Conflict`).
+     (tx-rows <-
+       (sql:with-tx pool
+         (fn (tx)
+           (eff:stream-run-collect
+            (eff:stream-take 1 (sql:stream-cursor tx %select-all-test-items Unit))))))
+     (let tx-cursor-ok =
+       (match tx-rows
+         ((Cons r (Nil)) (== (.ti-slug r) "row-1"))
+         (_              False)))
+     ;; 2. `stream-take 1` on a 3-row `pool-stream-cursor` must close the cursor before `pool-close`
+     ;;    (otherwise Rust `pool_close` rejects with `Conflict`).
+     (pool-rows <-
+       (eff:stream-run-collect
+        (eff:stream-take 1 (sql:pool-stream-cursor pool %select-all-test-items Unit))))
+     (let pool-cursor-ok =
+       (match pool-rows
+         ((Cons r (Nil)) (== (.ti-slug r) "row-1"))
+         (_              False)))
+     ;; 3. `eff:stream-ensuring` runs its release finalizer exactly once on early `stream-take 1`.
+     (fin-ref <- (eff:ref-make (the UFix 0)))
+     (ensured-items <-
+       (eff:stream-run-collect
+        (eff:stream-take
+         1
+         (eff:stream-ensuring
+          (eff:stream-from-list (make-list (the I64 10) 20 30))
+          (eff:ref-update fin-ref (fn (n) (+ n 1)))))))
+     (fin-count <- (eff:ref-get fin-ref))
+     (let ensuring-ok =
+       (and (== fin-count 1)
+            (match ensured-items
+              ((Cons x (Nil)) (== x 10))
+              (_              False))))
+     (eff:eff-succeed (and tx-cursor-ok pool-cursor-ok ensuring-ok)))))
 
 ;; ---------------------------------------------------------------------------
 ;; Group 7: `effect-server-identity` (Auth, Live RBAC, TOCTOU, CSRF, Flash)
@@ -1865,11 +1926,14 @@ macroexpansion time with `effect-server-web:mandrill-i18n-compile-error`."
                                  #'subsystems-cl-tests-ct:test-feature3-first-imposition verified-budget))
                   (%assert-test "18. Universal cross-FFI Rust crate logging, EventRing inflight, non-MER OTLP handler, & web/i18n wrappers"
                                 (coalton:call-coalton-function
-                                 #'subsystems-cl-tests-ct:test-cross-ffi-observability-otlp-and-web-wrappers verified-budget vite-dir)))
+                                 #'subsystems-cl-tests-ct:test-cross-ffi-observability-otlp-and-web-wrappers verified-budget vite-dir))
+                  (%assert-test "19. effect-sql stream-cursor + eff:stream-bracket early stream-take 1 closes cursor with 0 leaks"
+                                (coalton:call-coalton-function
+                                 #'subsystems-cl-tests-ct:test-sql-stream-cursor-early-take verified-budget)))
               (%delete-file-if-exists manifest-path)
               (%delete-file-if-exists asset-path))))
       (%delete-file-if-exists blocking-file)
       (%cleanup-turso-db-files sql-db-file)
       (%cleanup-turso-db-files id-db-file)))
-  (format t "=== Phase 4 Subsystems Integration Suite: ALL 18 GROUPS PASSED ===~%")
+  (format t "=== Phase 4 Subsystems Integration Suite: ALL 19 GROUPS PASSED ===~%")
   t)

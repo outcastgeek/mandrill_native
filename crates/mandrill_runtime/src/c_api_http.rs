@@ -1226,6 +1226,64 @@ pub unsafe extern "C" fn mandrill_http_respond_with_trailers(
     }
 }
 
+/// Linearly settle an active HTTP request with finite bytes plus validated `Set-Cookie` and
+/// deletion `Set-Cookie` headers (one uncoalesced `Set-Cookie` field per cookie).
+///
+/// # Safety
+/// `runtime`, `head`, body slice, `set_cookies_ptr..set_cookie_count`, and
+/// `delete_cookies_ptr..delete_cookie_count` must be valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mandrill_http_respond_with_cookies(
+    runtime: *mut MandrillRuntime,
+    request_id: u64,
+    head: *const MandrillHttpResponseHead,
+    body_ptr: *const u8,
+    body_len: usize,
+    set_cookies_ptr: *const MandrillBorrowedSlice,
+    set_cookie_count: usize,
+    delete_cookies_ptr: *const MandrillBorrowedSlice,
+    delete_cookie_count: usize,
+) -> i32 {
+    // SAFETY: pointer validity guaranteed by caller.
+    unsafe {
+        run_ffi_rt(runtime, MandrillSubsystem::Server, |rt| {
+            if head.is_null() {
+                return Err((MandrillStatus::InvalidArg, "null MandrillHttpResponseHead"));
+            }
+            let h = &*head;
+            let hdr_cnt = usize::try_from(h.header_count)
+                .map_err(|_| (MandrillStatus::InvalidArg, "header_count overflow"))?;
+            let headers = read_header_pairs(h.headers_ptr, hdr_cnt)
+                .map_err(|st| (st, "invalid response headers"))?
+                .into_iter()
+                .map(|(k, v)| (k.to_owned(), v.to_owned()))
+                .collect();
+            let content_type = read_slice_utf8(h.content_type)
+                .map_err(|st| (st, "invalid content_type"))?
+                .to_owned();
+            let body = read_bytes(body_ptr, body_len)
+                .map_err(|st| (st, "invalid response body"))?
+                .to_vec();
+            let set_cookies = read_borrowed_utf8_list(set_cookies_ptr, set_cookie_count)
+                .map_err(|st| (st, "invalid set_cookies list"))?;
+            let delete_cookies = read_borrowed_utf8_list(delete_cookies_ptr, delete_cookie_count)
+                .map_err(|st| (st, "invalid delete_cookies list"))?;
+            rt.server.respond_with_cookies(
+                request_id,
+                crate::http::ResponsePayload {
+                    status_code: h.status_code,
+                    flags: h.flags,
+                    headers,
+                    content_type,
+                    body,
+                },
+                &set_cookies,
+                &delete_cookies,
+            )
+        })
+    }
+}
+
 /// Linearly settle an active HTTP request with file delivery (`reply! { file_path(...) }`).
 ///
 /// # Safety

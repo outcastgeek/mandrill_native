@@ -690,6 +690,12 @@ Returns `(values status http-status header-alist body)`."
    (body-ptr :pointer) (body-len mandrill-usize)
    (trailers-ptr :pointer) (trailer-count mandrill-usize)))
 
+(def-rt-cfun "mandrill_http_respond_with_cookies" %http-respond-with-cookies
+  ((runtime :pointer) (request-id :uint64) (head :pointer)
+   (body-ptr :pointer) (body-len mandrill-usize)
+   (set-cookies-ptr :pointer) (set-cookie-count mandrill-usize)
+   (delete-cookies-ptr :pointer) (delete-cookie-count mandrill-usize)))
+
 (def-rt-cfun "mandrill_http_respond_file_path" %http-respond-file-path
   ((runtime :pointer) (request-id :uint64)
    (path-ptr :pointer) (path-len mandrill-usize)
@@ -966,6 +972,17 @@ Returns `(values status http-status header-alist body)`."
     (with-bytes-foreign-slice (b-ptr b-len body)
       (with-header-pairs (t-ptr t-cnt trailers)
         (%http-respond-with-trailers runtime request-id head b-ptr b-len t-ptr t-cnt)))))
+
+(defun http-respond-with-cookies (runtime request-id status-code body
+                                  &key headers (content-type "") (flags 0)
+                                       set-cookies delete-cookies)
+  "Linearly settle REQUEST-ID with BODY plus validated SET-COOKIES and DELETE-COOKIES headers."
+  (%with-http-response-head (head status-code flags headers content-type)
+    (with-bytes-foreign-slice (b-ptr b-len body)
+      (with-borrowed-slices (sc-ptr sc-cnt set-cookies)
+        (with-borrowed-slices (dc-ptr dc-cnt delete-cookies)
+          (%http-respond-with-cookies
+           runtime request-id head b-ptr b-len sc-ptr sc-cnt dc-ptr dc-cnt))))))
 
 (defun http-respond-file-path (runtime request-id path content-type &key headers)
   (with-foreign-slices ((p-ptr p-len path) (ct-ptr ct-len (or content-type "")))

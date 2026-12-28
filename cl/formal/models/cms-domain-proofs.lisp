@@ -476,3 +476,12 @@
        (equal (mandrill-formal-kernels::cms-dom-slug-len-valid-p 65 64) nil)
        (equal (mandrill-formal-kernels::cms-dom-slug-len-valid-p 12 0) nil)
        (equal (mandrill-formal-kernels::cms-dom-slug-len-valid-p 12 64) t)))
+
+(defthm cms-csrf-field-empty-rejected
+  (and (equal (mandrill-formal-kernels::cms-csrf-field-name-valid-p "") nil)
+       (equal (mandrill-formal-kernels::cms-csrf-field-name-valid-p "   ") nil)
+       (equal (mandrill-formal-kernels::cms-csrf-field-name-valid-p "bad field") nil)
+       (implies (not (stringp s))
+                (equal (mandrill-formal-kernels::cms-csrf-field-name-valid-p s) nil))
+       (equal (mandrill-formal-kernels::cms-csrf-field-name-valid-p "_csrf") t)
+       (equal (mandrill-formal-kernels::cms-csrf-field-name-valid-p "  _csrf  ") t)))

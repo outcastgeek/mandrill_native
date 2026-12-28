@@ -17,6 +17,7 @@ use crate::effect_ops::parse_json_value;
 use crate::event_ring::StackFmt;
 use crate::ffi::{BridgeResult, map_memory_status, read_slice_utf8};
 use crate::runtime::{MandrillRuntimeEnv, MandrillRuntimeInner};
+use effect::memory::FixedVector;
 use effect::{Exit, JsonValue, effect_sync, memory_write};
 use effect_cms::attachments::{
     MediaAttachmentInput, MediaAttachmentRoleOptions, promote_attachment_input,
@@ -116,6 +117,39 @@ fn starts_with_ignore_ascii_case(s: &str, prefix: &str) -> bool {
         .is_some_and(|head| head.eq_ignore_ascii_case(prefix.as_bytes()))
 }
 
+struct UploadValidationIssues {
+    items: [Option<String>; 4],
+    len: usize,
+}
+
+impl UploadValidationIssues {
+    const fn new() -> Self {
+        Self {
+            items: [None, None, None, None],
+            len: 0,
+        }
+    }
+
+    fn push(&mut self, msg: String) {
+        if let Some(slot) = self.items.get_mut(self.len) {
+            *slot = Some(msg);
+            self.len += 1;
+        }
+    }
+
+    const fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    fn iter(&self) -> impl Iterator<Item = &str> {
+        self.items
+            .get(..self.len)
+            .unwrap_or(&[])
+            .iter()
+            .filter_map(Option::as_deref)
+    }
+}
+
 fn validate_upload_fields(
     filename: &str,
     content_type: &str,
@@ -123,8 +157,8 @@ fn validate_upload_fields(
     kind: &str,
     size_bytes: u64,
     max_bytes: u64,
-) -> Vec<String> {
-    let mut issues = Vec::new();
+) -> UploadValidationIssues {
+    let mut issues = UploadValidationIssues::new();
     if filename.trim().is_empty() {
         issues.push("filename is required".to_owned());
     } else if filename.contains('/')
@@ -231,7 +265,7 @@ pub unsafe fn cms_media_validate_upload(
         json_bool_field(w, "renderable_as_image", renderable)?;
         w.property("issues")?;
         w.begin_array()?;
-        for iss in &issues {
+        for iss in issues.iter() {
             w.string(iss)?;
         }
         w.end_array()?;
@@ -578,7 +612,25 @@ pub fn cms_render_shortcodes_prepared(
         .with_prepared_bundle(&rt.memory, |b| Ok(Arc::clone(&b.shortcodes)))?;
 
     if let Some(tokens_arr) = obj.get("tokens").and_then(j_as_arr) {
-        let mut frags = Vec::with_capacity(tokens_arr.len());
+        let mut frags = if tokens_arr.is_empty() {
+            None
+        } else {
+            let alloc = rt.cms.cms_alloc()?;
+            let cloned = alloc.try_clone().map_err(|e| {
+                (
+                    map_memory_status(e),
+                    "REGION_CMS shortcode allocator clone refused",
+                )
+            })?;
+            Some(
+                FixedVector::prepare(cloned, tokens_arr.len()).map_err(|e| {
+                    (
+                        map_memory_status(e),
+                        "REGION_CMS shortcode fragment list budget exceeded",
+                    )
+                })?,
+            )
+        };
         let mut combined = String::new();
         for item in tokens_arr.iter().filter_map(j_as_obj) {
             let tok = parse_explicit_token(item);
@@ -589,22 +641,25 @@ pub fn cms_render_shortcodes_prepared(
                 let html_str = core::str::from_utf8(frag.html.as_ref())
                     .map_err(|_| (MandrillStatus::InternalDefect, "shortcode HTML non-UTF-8"))?;
                 combined.push_str(html_str);
-                frags.push(RenderedFragmentRecord {
-                    name: tok_name,
-                    html: html_str.to_owned(),
-                    block: frag.block,
-                    cache_key: frag.cache_key,
-                    no_cache: frag.no_cache,
-                });
+                if let Some(vec) = frags.as_mut() {
+                    let _ = vec.push(RenderedFragmentRecord {
+                        name: tok_name,
+                        html: html_str.to_owned(),
+                        block: frag.block,
+                        cache_key: frag.cache_key,
+                        no_cache: frag.no_cache,
+                    });
+                }
             }
         }
+        let frags_slice = frags.as_ref().map_or(&[][..], FixedVector::as_slice);
         return build_json_string(|w| {
             w.begin_object()?;
             json_str_field(w, "rendered", &combined)?;
-            json_usize_field(w, "resolved_count", frags.len())?;
+            json_usize_field(w, "resolved_count", frags_slice.len())?;
             w.property("fragments")?;
             w.begin_array()?;
-            for f in &frags {
+            for f in frags_slice {
                 w.begin_object()?;
                 json_str_field(w, "name", &f.name)?;
                 json_str_field(w, "html", &f.html)?;

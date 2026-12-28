@@ -430,3 +430,23 @@
      (sqlcfg-err-protocol))
     (t
      (sqlcfg-err-protocol))))
+
+(defun sqlcfg-busy-timeout-valid-p (busy-timeout-ms)
+  "Valid busy timeout in milliseconds: any non-negative integer (`0` is honored explicitly as 0ms, never rewritten)."
+  (declare (xargs :guard t :verify-guards t))
+  (natp busy-timeout-ms))
+
+(defun sqlcfg-nonempty-sql-strings-p (stmts)
+  "True iff `stmts` is a proper list where every element is a non-empty SQL string."
+  (declare (xargs :guard t :verify-guards t))
+  (cond
+    ((atom stmts) (null stmts))
+    (t (and (stringp (car stmts))
+            (> (length (car stmts)) 0)
+            (sqlcfg-nonempty-sql-strings-p (cdr stmts))))))
+
+(defun sqlcfg-batch-statements-valid-p (stmts)
+  "Valid SQL batch iff `stmts` is a non-empty proper list of non-empty SQL strings."
+  (declare (xargs :guard t :verify-guards t))
+  (and (consp stmts)
+       (sqlcfg-nonempty-sql-strings-p stmts)))

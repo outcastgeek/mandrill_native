@@ -953,6 +953,8 @@
    #:stream-drop
    #:stream-concat
    #:stream-flat-map
+   #:stream-bracket
+   #:stream-ensuring
    #:stream-run-collect
    #:stream-run-drain
    #:stream-run-fold

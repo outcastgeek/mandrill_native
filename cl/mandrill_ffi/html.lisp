@@ -504,3 +504,123 @@
     (call-with-resizable-out-string capacity
       (lambda (out-ptr out-cap out-len)
         (%html-datastar-remove-elements runtime s-ptr s-len e-ptr e-len out-ptr out-cap out-len)))))
+
+;; Capability-Typed `effect_html::builder::HtmlBuilder<CAPS>` Bindings --------
+
+(defconstant +mandrill-html-cap-none+     0)
+(defconstant +mandrill-html-cap-nonce+    1)
+(defconstant +mandrill-html-cap-locale+   2)
+(defconstant +mandrill-html-cap-csrf+     4)
+(defconstant +mandrill-html-cap-datastar+ 8)
+(defconstant +mandrill-html-cap-all+      15)
+
+(def-rt-cfun "mandrill_html_builder_check_caps" %html-builder-check-caps
+  ((caps :uint32) (required-caps :uint32) (out-allowed :pointer)))
+
+(def-rt-cfun "mandrill_html_builder_inert_text" %html-builder-inert-text
+  ((runtime :pointer) (sink-id :uint64) (text-ptr :pointer) (text-len mandrill-usize)))
+
+(def-rt-cfun "mandrill_html_builder_csp_nonce_meta" %html-builder-csp-nonce-meta
+  ((runtime :pointer) (sink-id :uint64) (caps :uint32)
+   (nonce-ptr :pointer) (nonce-len mandrill-usize)))
+
+(def-rt-cfun "mandrill_html_builder_script_src" %html-builder-script-src
+  ((runtime :pointer) (sink-id :uint64) (caps :uint32)
+   (nonce-ptr :pointer) (nonce-len mandrill-usize)
+   (src-ptr :pointer) (src-len mandrill-usize)
+   (is-module :uint32) (defer :uint32)))
+
+(def-rt-cfun "mandrill_html_builder_inline_script" %html-builder-inline-script
+  ((runtime :pointer) (sink-id :uint64) (caps :uint32)
+   (nonce-ptr :pointer) (nonce-len mandrill-usize)
+   (code-ptr :pointer) (code-len mandrill-usize)))
+
+(def-rt-cfun "mandrill_html_builder_inline_style" %html-builder-inline-style
+  ((runtime :pointer) (sink-id :uint64) (caps :uint32)
+   (nonce-ptr :pointer) (nonce-len mandrill-usize)
+   (css-ptr :pointer) (css-len mandrill-usize)))
+
+(def-rt-cfun "mandrill_html_builder_csrf_hidden_input" %html-builder-csrf-hidden-input
+  ((runtime :pointer) (sink-id :uint64) (caps :uint32)
+   (field-name-ptr :pointer) (field-name-len mandrill-usize)
+   (token-ptr :pointer) (token-len mandrill-usize)))
+
+(def-rt-cfun "mandrill_html_builder_write_locale" %html-builder-write-locale
+  ((runtime :pointer) (sink-id :uint64) (caps :uint32)
+   (locale-ptr :pointer) (locale-len mandrill-usize)))
+
+(def-rt-cfun "mandrill_html_builder_datastar_on" %html-builder-datastar-on
+  ((runtime :pointer) (sink-id :uint64) (caps :uint32)
+   (event-ptr :pointer) (event-len mandrill-usize)
+   (expr-ptr :pointer) (expr-len mandrill-usize)))
+
+(def-rt-cfun "mandrill_html_builder_datastar_bind" %html-builder-datastar-bind
+  ((runtime :pointer) (sink-id :uint64) (caps :uint32)
+   (signal-ptr :pointer) (signal-len mandrill-usize)))
+
+(def-rt-cfun "mandrill_html_builder_datastar_signals" %html-builder-datastar-signals
+  ((runtime :pointer) (sink-id :uint64) (caps :uint32)
+   (json-ptr :pointer) (json-len mandrill-usize)))
+
+(defun html-builder-check-caps (caps required-caps)
+  "Check `HtmlBuilder<CAPS>` subset/narrowing (`REQUIRED-CAPS ⊆ CAPS`). Returns `(values status allowed-p)`."
+  (multiple-value-bind (st val)
+      (with-out-scalar (out-allowed :uint32)
+        (%html-builder-check-caps caps required-caps out-allowed))
+    (values st (and (= st +mandrill-status-ok+) (not (zerop val))))))
+
+(defun html-builder-inert-text (runtime sink-id text)
+  "Write escaped inert text into SINK-ID via `effect_html::builder::inert_html()`."
+  (with-utf8-foreign-slice (t-ptr t-len (or text ""))
+    (%html-builder-inert-text runtime sink-id t-ptr t-len)))
+
+(defun html-builder-csp-nonce-meta (runtime sink-id caps nonce)
+  "Render `HtmlBuilder<HTML_CAP_NONCE>::csp_nonce_meta()` into SINK-ID."
+  (with-utf8-foreign-slice (n-ptr n-len (or nonce ""))
+    (%html-builder-csp-nonce-meta runtime sink-id caps n-ptr n-len)))
+
+(defun html-builder-script-src (runtime sink-id caps nonce src &key (module-p nil) (defer-p nil))
+  "Render `HtmlBuilder<HTML_CAP_NONCE>::script_src()` into SINK-ID."
+  (with-foreign-slices ((n-ptr n-len (or nonce ""))
+                        (s-ptr s-len (or src "")))
+    (%html-builder-script-src runtime sink-id caps n-ptr n-len s-ptr s-len
+                              (if module-p 1 0) (if defer-p 1 0))))
+
+(defun html-builder-inline-script (runtime sink-id caps nonce code)
+  "Render `HtmlBuilder<HTML_CAP_NONCE>::inline_script()` into SINK-ID."
+  (with-foreign-slices ((n-ptr n-len (or nonce ""))
+                        (c-ptr c-len (or code "")))
+    (%html-builder-inline-script runtime sink-id caps n-ptr n-len c-ptr c-len)))
+
+(defun html-builder-inline-style (runtime sink-id caps nonce css)
+  "Render `HtmlBuilder<HTML_CAP_NONCE>::inline_style()` into SINK-ID."
+  (with-foreign-slices ((n-ptr n-len (or nonce ""))
+                        (c-ptr c-len (or css "")))
+    (%html-builder-inline-style runtime sink-id caps n-ptr n-len c-ptr c-len)))
+
+(defun html-builder-csrf-hidden-input (runtime sink-id caps field-name token)
+  "Render `HtmlBuilder<HTML_CAP_CSRF>::csrf_hidden_input()` into SINK-ID."
+  (with-foreign-slices ((f-ptr f-len (or field-name ""))
+                        (t-ptr t-len (or token "")))
+    (%html-builder-csrf-hidden-input runtime sink-id caps f-ptr f-len t-ptr t-len)))
+
+(defun html-builder-write-locale (runtime sink-id caps locale)
+  "Write escaped `HtmlBuilder<HTML_CAP_LOCALE>::locale()` into SINK-ID."
+  (with-utf8-foreign-slice (l-ptr l-len (or locale ""))
+    (%html-builder-write-locale runtime sink-id caps l-ptr l-len)))
+
+(defun html-builder-datastar-on (runtime sink-id caps event expr)
+  "Emit `HtmlBuilder<HTML_CAP_DATASTAR>::datastar_on(event, expr)` onto the open tag of SINK-ID."
+  (with-foreign-slices ((e-ptr e-len (or event ""))
+                        (x-ptr x-len (or expr "")))
+    (%html-builder-datastar-on runtime sink-id caps e-ptr e-len x-ptr x-len)))
+
+(defun html-builder-datastar-bind (runtime sink-id caps signal)
+  "Emit `HtmlBuilder<HTML_CAP_DATASTAR>::datastar_bind(signal)` onto the open tag of SINK-ID."
+  (with-utf8-foreign-slice (s-ptr s-len (or signal ""))
+    (%html-builder-datastar-bind runtime sink-id caps s-ptr s-len)))
+
+(defun html-builder-datastar-signals (runtime sink-id caps json)
+  "Emit `HtmlBuilder<HTML_CAP_DATASTAR>::datastar_signals(json)` onto the open tag of SINK-ID."
+  (with-utf8-foreign-slice (j-ptr j-len (or json ""))
+    (%html-builder-datastar-signals runtime sink-id caps j-ptr j-len)))

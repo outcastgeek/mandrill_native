@@ -819,3 +819,22 @@ recorded/suppressed separately and NEVER alters `business-exit` or `cleanup-ok`.
                 (not (equal t1 t2)))
            (not (equal (mandrill-formal-kernels::sqlcfg-error-tag-distinct-code t1)
                        (mandrill-formal-kernels::sqlcfg-error-tag-distinct-code t2)))))
+
+;;; ===========================================================================
+;;; Part 6: Busy-Timeout Explicit Zero & Batch Statements Validation Proofs
+;;; ===========================================================================
+
+(defthm sqlcfg-busy-timeout-zero-accepted
+  (and (equal (mandrill-formal-kernels::sqlcfg-busy-timeout-valid-p 0) t)
+       (iff (mandrill-formal-kernels::sqlcfg-busy-timeout-valid-p ms)
+            (natp ms))
+       (equal (mandrill-formal-kernels::sqlcfg-busy-timeout-valid-p -1) nil)))
+
+(defthm sqlcfg-batch-rejects-empty
+  (and (equal (mandrill-formal-kernels::sqlcfg-batch-statements-valid-p nil) nil)
+       (equal (mandrill-formal-kernels::sqlcfg-batch-statements-valid-p (list "")) nil)
+       (equal (mandrill-formal-kernels::sqlcfg-batch-statements-valid-p (list "SELECT 1" "")) nil)
+       (equal (mandrill-formal-kernels::sqlcfg-batch-statements-valid-p (list "SELECT 1")) t)
+       (implies (not (consp stmts))
+                (equal (mandrill-formal-kernels::sqlcfg-batch-statements-valid-p stmts)
+                       nil))))

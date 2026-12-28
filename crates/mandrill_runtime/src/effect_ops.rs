@@ -37,8 +37,8 @@ use effect::{
     PreparedJsonWriterCapacity, PreparedJsonWriterPool, PreparedPanicConfig, PreparedPanicPool,
     PreparedScopeLimits, PreparedWeakCacheCapacity, PreparedWeakCacheStorage, SchemaIssue,
     SharedValue, WeakCache, WeakCacheValue, cache, dependency_cache, effect, effect_fail,
-    effect_future, effect_scope, effect_sync, effect_try_future, effect_try_sync, json_string,
-    memory_write, weak_cache,
+    effect_future, effect_resource, effect_scope, effect_sync, effect_try_future, effect_try_sync,
+    json_string, memory_write, weak_cache,
 };
 use effect_server::partition_demand::{
     PartitionDemand, fixed_vector_demand, frame_pool_demand, layout_envelope,
@@ -274,18 +274,20 @@ fn prepare_scoped_cache_runtime<E: Send + 'static>(
     })
 }
 
-fn map_scope_open_exit<E: Send + 'static>(
-    exit: &Exit<(), SharedValue<E>>,
+fn map_scope_open_outcome<E: Send + 'static>(
+    primary: &effect::PrimaryOutcomeRef<'_, SharedValue<E>>,
 ) -> (MandrillStatus, &'static str) {
-    match exit {
-        Exit::Fail(_) => (MandrillStatus::InternalDefect, "cache scope returned Fail"),
-        Exit::Interrupted => (MandrillStatus::Cancelled, "cache scope interrupted"),
-        Exit::Die(d) => (map_defect_status(d), "cache scope died with defect"),
-        Exit::FinalizationFailed(_) => (
-            MandrillStatus::InternalDefect,
-            "cache scope finalization failed",
-        ),
-        Exit::Success(()) => (
+    match primary {
+        effect::PrimaryOutcomeRef::Failed(_) => {
+            (MandrillStatus::InternalDefect, "cache scope returned Fail")
+        }
+        effect::PrimaryOutcomeRef::WasInterrupted => {
+            (MandrillStatus::Cancelled, "cache scope interrupted")
+        }
+        effect::PrimaryOutcomeRef::Defected(d) => {
+            (map_defect_status(d), "cache scope died with defect")
+        }
+        effect::PrimaryOutcomeRef::Succeeded => (
             MandrillStatus::InternalDefect,
             "cache scope exited before sending handle",
         ),
@@ -362,26 +364,41 @@ fn spawn_scoped_actor<H: Send + 'static, E: Send + 'static>(
             span_id,
         },
     );
-    let join_handle = env.spawn_tracked_handle(async move {
-        let _inflight = inflight;
-        let keep_mem = sealed_mem;
-        let exit = {
-            let frames = cache_frames;
-            let program = lifecycle;
-            effect! {
-                run_with_frames;
-                program: program,
-                environment: Arc::clone(&env_clone),
-                frames: frames,
+    let inflight_slot = MetadataLock::new(Some(inflight));
+    let env_rel = Arc::clone(&env_clone);
+    let guarded_lifecycle: Effect<(), SharedValue<E>, MandrillRuntimeEnv> = effect_resource! {
+        ensuring;
+        program: lifecycle,
+        release: move |primary: effect::PrimaryOutcomeRef<'_, SharedValue<E>>| {
+            let err = map_scope_open_outcome(&primary);
+            let env_rel = Arc::clone(&env_rel);
+            let ready_for_err = ready_for_err.clone();
+            let guard = inflight_slot.with(Option::take);
+            effect_sync! {
+                once;
+                body: move || {
+                    let _ = env_rel.complete_deferred_now(&ready_for_err, Exit::Fail(err));
+                    drop(guard);
+                },
             }
-            .await
+        },
+    };
+    let close_mem: fn(Memory<'static>) = |mem| {
+        mem.close();
+        drop(mem);
+    };
+    let join_handle = env.spawn_tracked_handle(async move {
+        let _mem_guard = effect::effect_drop_guard! {
+            value: sealed_mem,
+            cleanup: close_mem,
         };
-        let _ = env_clone.complete_deferred_now(
-            &ready_for_err,
-            Exit::Fail(map_scope_open_exit(&exit)),
-        );
-        keep_mem.close();
-        drop(keep_mem);
+        let _ = effect! {
+            run_with_frames;
+            program: guarded_lifecycle,
+            environment: env_clone,
+            frames: cache_frames,
+        }
+        .await;
     });
     let open_exit = await_deferred_bounded(
         env,
@@ -1702,63 +1719,7 @@ impl EffectOpsState {
             let live = slot
                 .as_ref()
                 .ok_or((MandrillStatus::Closed, "cache unavailable"))?;
-            if live.inflight.contains_key(&key_arc) {
-                return Ok(None);
-            }
-            let (cache_handle, frames) = live
-                .clone_handle()
-                .map_err(|st| (st, "cache clone refused"))?;
-            if live.inflight.len() >= live.max_active {
-                return Err((MandrillStatus::NoSlot, "cache active admission limit reached"));
-            }
-            let token = live.next_flight_token.fetch_add(1, Ordering::Relaxed);
-            let started = Deferred::<(), ()>::new();
-            let result_def = Deferred::<CachedEntry, CacheError>::new();
-            if let Err((st, msg, _)) = live.inflight.try_insert_in(
-                &self.alloc,
-                live.max_active,
-                Arc::clone(&key_arc),
-                InFlightCompute {
-                    token,
-                    key: Arc::clone(&key_arc),
-                    started: started.clone(),
-                    result: result_def,
-                    leader_task: None,
-                },
-                "cache inflight compute map refused",
-            ) {
-                return Err((st, msg));
-            }
-            let env_bg = Arc::clone(&rt.env);
-            let key_bg = Arc::clone(&key_arc);
-            let (trace_hi, trace_lo, span_id) = rt.env.current_trace_ids();
-            let inflight = crate::event_ring::InFlightGuard::begin_actor(
-                Arc::clone(&rt.env),
-                crate::event_ring::InFlightMeta {
-                    op_id: rt.env.next_actor_op_id(),
-                    subsystem: "cache",
-                    label: "singleflight_compute",
-                    resource_id: token,
-                    trace_id_hi: trace_hi,
-                    trace_id_lo: trace_lo,
-                    span_id,
-                },
-            );
-            let leader_task = rt.env.spawn_tracked_handle(async move {
-                let _inflight = inflight;
-                let eff = cache_handle.get_observed::<MandrillRuntimeEnv>(key_bg);
-                let _ = effect! {
-                    run_with_frames;
-                    program: eff,
-                    environment: env_bg,
-                    frames: frames,
-                }
-                .await;
-            });
-            let _ = live.inflight.get_mut_with(&key_arc, |entry| {
-                entry.leader_task = Some(leader_task);
-            });
-            Ok(Some((token, started)))
+            self.try_start_compute_flight(rt, live, &key_arc)
         })?;
         if let Some((token, started)) = action {
             let _ = await_deferred_bounded(
@@ -1771,6 +1732,83 @@ impl EffectOpsState {
         }
         let (bytes, observation) = self.cache_get_observed(rt, key)?;
         Ok(ComputeBeginOutcome::Hit { bytes, observation })
+    }
+
+    fn try_start_compute_flight(
+        &self,
+        rt: &MandrillRuntimeInner,
+        live: &LiveCache,
+        key_arc: &Arc<[u8]>,
+    ) -> BridgeResult<Option<(u64, Deferred<(), ()>)>> {
+        if live.inflight.contains_key(key_arc) {
+            return Ok(None);
+        }
+        let (cache_handle, frames) = live
+            .clone_handle()
+            .map_err(|st| (st, "cache clone refused"))?;
+        if live.inflight.len() >= live.max_active {
+            return Err((MandrillStatus::NoSlot, "cache active admission limit reached"));
+        }
+        let token = live.next_flight_token.fetch_add(1, Ordering::Relaxed);
+        let started = Deferred::<(), ()>::new();
+        let result_def = Deferred::<CachedEntry, CacheError>::new();
+        if let Err((st, msg, _)) = live.inflight.try_insert_in(
+            &self.alloc,
+            live.max_active,
+            Arc::clone(key_arc),
+            InFlightCompute {
+                token,
+                key: Arc::clone(key_arc),
+                started: started.clone(),
+                result: result_def,
+                leader_task: None,
+            },
+            "cache inflight compute map refused",
+        ) {
+            return Err((st, msg));
+        }
+        let env_bg = Arc::clone(&rt.env);
+        let key_bg = Arc::clone(key_arc);
+        let (trace_hi, trace_lo, span_id) = rt.env.current_trace_ids();
+        let inflight = crate::event_ring::InFlightGuard::begin_actor(
+            Arc::clone(&rt.env),
+            crate::event_ring::InFlightMeta {
+                op_id: rt.env.next_actor_op_id(),
+                subsystem: "cache",
+                label: "singleflight_compute",
+                resource_id: token,
+                trace_id_hi: trace_hi,
+                trace_id_lo: trace_lo,
+                span_id,
+            },
+        );
+        let inflight_slot = MetadataLock::new(Some(inflight));
+        let leader_eff = effect_resource! {
+            ensuring;
+            program: cache_handle.get_observed::<MandrillRuntimeEnv>(key_bg),
+            release: move |_primary: effect::PrimaryOutcomeRef<'_, SharedValue<CacheError>>| {
+                let guard = inflight_slot.with(Option::take);
+                effect_sync! {
+                    once;
+                    body: move || {
+                        drop(guard);
+                    },
+                }
+            },
+        };
+        let leader_task = rt.env.spawn_tracked_handle(async move {
+            let _ = effect! {
+                run_with_frames;
+                program: leader_eff,
+                environment: env_bg,
+                frames: frames,
+            }
+            .await;
+        });
+        let _ = live.inflight.get_mut_with(key_arc, |entry| {
+            entry.leader_task = Some(leader_task);
+        });
+        Ok(Some((token, started)))
     }
 
     /// Complete or abort a single-flight leader token, waking all coalesced waiters atomically.

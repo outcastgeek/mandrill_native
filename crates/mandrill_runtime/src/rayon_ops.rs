@@ -5,7 +5,6 @@
 //! and uses `effect_server_web::native::zstd` (pinned `with-rust-allocator` for `ProgramAllocator`).
 
 use crate::abi::{MandrillEvent, MandrillEventKind, MandrillRayonJobKind, MandrillStatus};
-use crate::event_ring::EventRing;
 use crate::ffi::{BridgeResult, map_memory_status};
 use crate::memory::{BASE_ALIGNMENT, REGION_RAYON, prepare_subregion_exact_bytes};
 use crate::runtime::{MandrillRuntimeEnv, MandrillRuntimeInner, OpEnv};
@@ -16,7 +15,7 @@ use effect::prepared_provider::{
     ProviderDiagnostic, ProviderDiagnosticSinkLease, ProviderNativeEnvelope, ProviderRefusal,
     ProviderSettlement, ProviderStartupError, ProviderWorkingSet,
 };
-use effect::{Cancellation, Effect, Exit, effect_try_cpu, effect_try_future};
+use effect::{Cancellation, Effect, Exit, effect_future, effect_try_cpu, effect_try_future};
 use effect_rayon::RayonCpu;
 use effect_server::native::http::HeaderValue;
 use effect_server::partition_demand::frame_pool_demand;
@@ -26,6 +25,7 @@ use effect_server_web::native::zstd::zstd_safe::{
 };
 use effect_server_web::security::compute_strong_etag;
 use std::alloc::Layout;
+use std::convert::Infallible;
 use std::io::Read as _;
 use std::sync::Arc;
 use std::time::Duration;
@@ -342,27 +342,29 @@ fn build_rayon_event(
     event
 }
 
-async fn run_rayon_effect_and_emit(
+fn build_rayon_dispatch_effect(
     env: Arc<MandrillRuntimeEnv>,
     op_cancel: Cancellation,
     cpu_eff: Effect<RayonOutput, MandrillStatus, OpEnv>,
     op_id: u64,
     trace_id_hi: u64,
     trace_id_lo: u64,
-) {
-    let outcome = env.run_cancellable_framed(op_cancel, cpu_eff).await;
-    let event = build_rayon_event(&env, op_id, trace_id_hi, trace_id_lo, outcome);
-    let pinned_id = if event.status == MandrillStatus::Ok.as_i32() {
-        event.resource_id
-    } else {
-        0
-    };
-    let pushed = matches!(
-        env.run_framed(EventRing::push_effect(event)).await,
-        Ok(Exit::Success(()))
-    );
-    if !pushed && pinned_id > 0 {
-        let _ = env.payloads.release(pinned_id);
+) -> Effect<(), Infallible, MandrillRuntimeEnv> {
+    effect_future! {
+        once;
+        body: move |_cancel| async move {
+            let outcome = env.run_cancellable_framed(op_cancel, cpu_eff).await;
+            let event = build_rayon_event(&env, op_id, trace_id_hi, trace_id_lo, outcome);
+            let pinned_id = if event.status == MandrillStatus::Ok.as_i32() {
+                event.resource_id
+            } else {
+                0
+            };
+            let pushed = env.event_ring.push_async(event).await.is_ok();
+            if !pushed && pinned_id > 0 {
+                let _ = env.payloads.release(pinned_id);
+            }
+        },
     }
 }
 
@@ -373,9 +375,20 @@ fn dispatch_rayon_effect(
     cpu_eff: Effect<RayonOutput, MandrillStatus, OpEnv>,
 ) -> BridgeResult<()> {
     let (trace_id_hi, trace_id_lo, _) = rt.env.current_trace_ids();
-    rt.spawn_cancellable_driver(op_id, "rayon", label, 0, move |env, op_cancel| {
-        run_rayon_effect_and_emit(env, op_cancel, cpu_eff, op_id, trace_id_hi, trace_id_lo)
-    })
+    let op_cancel = rt.env.register_op_cancellation(op_id)?;
+    let eff = build_rayon_dispatch_effect(
+        Arc::clone(&rt.env),
+        op_cancel,
+        cpu_eff,
+        op_id,
+        trace_id_hi,
+        trace_id_lo,
+    );
+    let res = rt.spawn_tracked_effect(op_id, "rayon", label, 0, eff);
+    if res.is_err() {
+        rt.env.unregister_op_cancellation(op_id);
+    }
+    res
 }
 
 /// Submit a single parallel CPU job (`Sha256`, `ZstdCompress`, `ZstdDecompress`) via `effect_try_cpu!`.

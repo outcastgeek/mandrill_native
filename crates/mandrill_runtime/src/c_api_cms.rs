@@ -15,29 +15,18 @@ use crate::ffi::{
     OutBuf, read_bytes, read_utf8, run_ffi_rt, write_out_scalar, write_out_str, write_two_out_bytes,
 };
 
-unsafe fn read_pairs(
+const unsafe fn read_pair_slice<'a>(
     ptr: *const MandrillHeaderPair,
     len: usize,
-) -> Result<Vec<(String, String)>, (MandrillStatus, &'static str)> {
+) -> Result<&'a [MandrillHeaderPair], (MandrillStatus, &'static str)> {
     if len == 0 {
-        return Ok(Vec::new());
+        return Ok(&[]);
     }
     if ptr.is_null() {
         return Err((MandrillStatus::InvalidArg, "null header pair array"));
     }
     // SAFETY: caller guarantees `ptr..len` is valid.
-    let slice = unsafe { core::slice::from_raw_parts(ptr, len) };
-    let mut out = Vec::with_capacity(len);
-    for p in slice {
-        // SAFETY: caller guarantees valid slices in each pair.
-        let k = unsafe { read_utf8(p.name.data, p.name.length) }
-            .map_err(|st| (st, "invalid pair key"))?;
-        // SAFETY: caller guarantees valid slices in each pair.
-        let v = unsafe { read_utf8(p.value.data, p.value.length) }
-            .map_err(|st| (st, "invalid pair value"))?;
-        out.push((k.to_owned(), v.to_owned()));
-    }
-    Ok(out)
+    Ok(unsafe { core::slice::from_raw_parts(ptr, len) })
 }
 
 /// Register a CMS resource spec.
@@ -150,8 +139,8 @@ pub unsafe extern "C" fn mandrill_cms_set_translations(
     unsafe {
         run_ffi_rt(runtime, MandrillSubsystem::Cms, |rt| {
             let locale = read_utf8(locale_ptr, locale_len).map_err(|st| (st, "invalid locale"))?;
-            let pairs = read_pairs(entries_ptr, entries_len)?;
-            rt.cms.set_translations(locale, &pairs)
+            let pairs = read_pair_slice(entries_ptr, entries_len)?;
+            rt.cms.set_translations(locale, pairs)
         })
     }
 }
@@ -170,7 +159,7 @@ pub unsafe extern "C" fn mandrill_cms_list_synced_permissions(
     // SAFETY: pointer validity guaranteed by caller.
     unsafe {
         run_ffi_rt(runtime, MandrillSubsystem::Cms, |rt| {
-            let perms = rt.cms.list_synced_permissions();
+            let perms = rt.cms.list_synced_permissions(&rt.memory)?;
             write_out_str(&perms, out_ptr, out_cap, out_len)
                 .map_err(|st| (st, "synced permissions output underbudget"))
         })
@@ -1431,8 +1420,8 @@ pub unsafe extern "C" fn mandrill_cms_build_canonical_url(
         run_ffi_rt(runtime, MandrillSubsystem::Cms, |rt| {
             let origin = read_utf8(origin_ptr, origin_len).map_err(|st| (st, "invalid origin"))?;
             let path = read_utf8(path_ptr, path_len).map_err(|st| (st, "invalid path"))?;
-            let pairs = read_pairs(query_ptr, query_count)?;
-            let out = domain::cms_build_canonical_url(&rt.cms, origin, path, &pairs)?;
+            let pairs = read_pair_slice(query_ptr, query_count)?;
+            let out = domain::cms_build_canonical_url(&rt.cms, origin, path, pairs)?;
             write_out_str(&out, out_ptr, out_cap, out_len)
                 .map_err(|st| (st, "build_canonical_url output underbudget"))
         })

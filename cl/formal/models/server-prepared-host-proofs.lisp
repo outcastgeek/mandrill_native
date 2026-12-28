@@ -978,3 +978,38 @@ Returns `(list outcome status-or-nil dispatched-delta next-state)`."
                 (equal (nth 3 (live-router-dispatch routes :head path)) t)
                 (equal (nth 1 (synthetic-router-dispatch routes :head path)) :matched)
                 (equal (nth 3 (synthetic-router-dispatch routes :head path)) t))))
+
+;;; ===========================================================================
+;;; Part 8: Feature 3A `ReplyCookie` RFC 6265 / 6265bis Invariants
+;;; ===========================================================================
+
+(defthm samesite-none-requires-secure
+  (implies (mandrill-formal-kernels::validate-reply-cookie-attrs-p
+            name path domain secure http-only :none)
+           (equal secure t))
+  :rule-classes nil)
+
+(defthm secure-prefix-requires-secure
+  (implies (and (mandrill-formal-kernels::validate-reply-cookie-attrs-p
+                 name path domain secure http-only same-site)
+                (mandrill-formal-kernels::srv-cookie-starts-with-p name "__Secure-"))
+           (equal secure t))
+  :rule-classes nil)
+
+(defthm host-prefix-requires-secure-root-path-no-domain
+  (implies (and (mandrill-formal-kernels::validate-reply-cookie-attrs-p
+                 name path domain secure http-only same-site)
+                (mandrill-formal-kernels::srv-cookie-starts-with-p name "__Host-"))
+           (and (equal secure t)
+                (equal path "/")
+                (equal domain nil)))
+  :rule-classes nil)
+
+(defthm deletion-cookie-always-expires
+  (implies (mandrill-formal-kernels::validate-reply-cookie-deletion-p
+            name path domain secure http-only same-site max-age-secs expires-epoch-p)
+           (and (equal max-age-secs 0)
+                (equal expires-epoch-p t)
+                (mandrill-formal-kernels::validate-reply-cookie-attrs-p
+                 name path domain secure http-only same-site)))
+  :rule-classes nil)

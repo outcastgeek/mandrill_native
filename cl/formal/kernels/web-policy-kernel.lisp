@@ -370,3 +370,115 @@
        enabled
        accept-encoding-zstd-p
        (eql status-code 200)))
+
+;;; ===========================================================================
+;;; 3. Feature 3B: `SessionAdmission`, `enforce_rate`, `OperatorAccess`, & `LocalePreferences`
+;;; ===========================================================================
+
+;;; Rate decision kinds (1:1 with `WebRateDecisionKind` / `mandrill-ffi:+mandrill-web-rate-*+`)
+
+(defun web-rate-allowed ()
+  "Rate decision tag for `WebRateAllowed` (`0`)."
+  (declare (xargs :guard t :verify-guards t))
+  0)
+
+(defun web-rate-denied ()
+  "Rate decision tag for `WebRateDenied` (`1`)."
+  (declare (xargs :guard t :verify-guards t))
+  1)
+
+(defun web-rate-impossible-cost ()
+  "Rate decision tag for `WebRateImpossibleCost` (`2`)."
+  (declare (xargs :guard t :verify-guards t))
+  2)
+
+(defun web-rate-adaptation-required ()
+  "Rate decision tag for `WebRateAdaptationRequired` (`3`)."
+  (declare (xargs :guard t :verify-guards t))
+  3)
+
+(defun rate-decision-kind-valid-p (kind)
+  "Valid `WebRateDecisionKind`: `0` (Allowed), `1` (Denied), `2` (ImpossibleCost), or `3` (AdaptationRequired)."
+  (declare (xargs :guard t :verify-guards t))
+  (if (or (eql kind (web-rate-allowed))
+          (eql kind (web-rate-denied))
+          (eql kind (web-rate-impossible-cost))
+          (eql kind (web-rate-adaptation-required)))
+      t
+    nil))
+
+(defun session-admission-step-valid-p
+    (active max-active shutting-down-p action next-active next-shutting-down-p admitted-p)
+  "Guard-verified `SessionAdmission` transition validator:
+- Maintains `0 <= active <= max-active` with `max-active >= 1`.
+- `:acquire`: admits and increments `active` iff `(not shutting-down-p)` and `(< active max-active)`;
+  refuses (`admitted-p = nil`, unchanged `active`) at `max-active` or during shutdown.
+- `:release`: admits and decrements `active` iff `(> active 0)`; refuses at `0`.
+- `:shutdown`: transitions `next-shutting-down-p = t` without altering `active`."
+  (declare (xargs :guard t :verify-guards t))
+  (if (and (natp active)
+           (posp max-active)
+           (<= active max-active)
+           (booleanp shutting-down-p)
+           (natp next-active)
+           (booleanp next-shutting-down-p)
+           (booleanp admitted-p))
+      (cond
+        ((eq action :acquire)
+         (if (and (not shutting-down-p) (< active max-active))
+             (and (equal admitted-p t)
+                  (equal next-active (+ active 1))
+                  (equal next-shutting-down-p shutting-down-p))
+           (and (equal admitted-p nil)
+                (equal next-active active)
+                (equal next-shutting-down-p shutting-down-p))))
+        ((eq action :release)
+         (if (> active 0)
+             (and (equal admitted-p t)
+                  (equal next-active (- active 1))
+                  (equal next-shutting-down-p shutting-down-p))
+           (and (equal admitted-p nil)
+                (equal next-active 0)
+                (equal next-shutting-down-p shutting-down-p))))
+        ((eq action :shutdown)
+         (and (equal admitted-p t)
+              (equal next-active active)
+              (equal next-shutting-down-p t)))
+        (t nil))
+    nil))
+
+(defun dashboard-access-allowed-p (required-role presented-role)
+  "Fail-closed `OperatorAccess` role check: empty/non-string `required-role`,
+empty/non-string `presented-role`, or any role mismatch always denies (`nil`)."
+  (declare (xargs :guard t :verify-guards t))
+  (if (and (stringp required-role)
+           (stringp presented-role)
+           (> (length required-role) 0)
+           (> (length presented-role) 0)
+           (equal required-role presented-role))
+      t
+    nil))
+
+(defun web-nonempty-string-p (s)
+  (declare (xargs :guard t :verify-guards t))
+  (if (and (stringp s) (> (length s) 0)) t nil))
+
+(defun resolve-locale-preference (persisted-pref accept-lang default-locale)
+  "Deterministic locale preference resolution:
+persisted user preference > Accept-Language > default fallback."
+  (declare (xargs :guard t :verify-guards t))
+  (cond
+    ((web-nonempty-string-p persisted-pref) persisted-pref)
+    ((web-nonempty-string-p accept-lang) accept-lang)
+    ((web-nonempty-string-p default-locale) default-locale)
+    (t "")))
+
+(defun locale-preference-fallback-p (persisted-pref accept-lang default-locale resolved)
+  "True iff `default-locale` is a non-empty string and `resolved` matches the
+deterministic precedence chain: persisted user pref > Accept-Language > default fallback."
+  (declare (xargs :guard t :verify-guards t))
+  (if (and (web-nonempty-string-p default-locale)
+           (equal resolved
+                  (resolve-locale-preference persisted-pref accept-lang default-locale)))
+      t
+    nil))

@@ -572,3 +572,299 @@
      (web-prometheus-start-loopback cfg)
      (fn (_ _) (eff:eff-ignore (web-prometheus-stop-loopback)))
      use-fn)))
+
+;; 6. `SessionAdmission` & `enforce_rate` (`effect_server_web::admission`) ----
+
+(eff:def-enum WebRateDecisionKind (:prefix web-rate-decision-kind
+                                   :code-type :u32
+                                   :code-fn web-rate-decision-kind-code
+                                   :from-code web-rate-decision-kind-from-code
+                                   :json cl:nil :sql cl:nil :html cl:nil)
+  (WebRateAllowed            :allowed             :code ffi:+mandrill-web-rate-allowed+)
+  (WebRateDenied             :denied              :code ffi:+mandrill-web-rate-denied+)
+  (WebRateImpossibleCost     :impossible-cost     :code ffi:+mandrill-web-rate-impossible-cost+)
+  (WebRateAdaptationRequired :adaptation-required :code ffi:+mandrill-web-rate-adaptation-required+))
+
+(eff:def-record WebRateDecision (:prefix web-rate-decision :eq cl:t)
+  (:allowed        :bool)
+  (:kind           WebRateDecisionKind)
+  (:remaining      :u64)
+  (:retry-after-ms :u64))
+
+(coalton-toplevel
+
+  (declare web-session-admission-init ((eff:HasWeb :r) => U32 -> (eff:Effect :r WebError Unit)))
+  (define (web-session-admission-init maximum)
+    "Initialize bounded `effect_server_web::admission::SessionAdmission` in `REGION_WEB`."
+    (do
+      (eff:require (> maximum 0)
+                   (WebInvalidConfig "web-session-admission-init: maximum must be >= 1"))
+      (%web-ffi "web-session-admission-init"
+        (fn (rt-raw)
+          (lisp (-> (Result I32 Unit)) (rt-raw maximum)
+            (rt:ffi-status (ffi:web-session-admission-init rt-raw maximum)))))))
+
+  (declare web-session-acquire ((eff:HasWeb :r) => Void -> (eff:Effect :r WebError U64)))
+  (define (web-session-acquire)
+    "Acquire one scoped `SessionAdmission` permit, returning its handle ID."
+    (%web-ffi "web-session-acquire"
+      (fn (rt-raw)
+        (lisp (-> (Result I32 U64)) (rt-raw)
+          (rt:ffi-result (ffi:web-session-acquire rt-raw))))))
+
+  (declare web-session-release ((eff:HasWeb :r) => U64 -> (eff:Effect :r WebError Unit)))
+  (define (web-session-release session-id)
+    "Release a previously acquired `SessionAdmission` permit handle deterministically."
+    (%web-ffi "web-session-release"
+      (fn (rt-raw)
+        (lisp (-> (Result I32 Unit)) (rt-raw session-id)
+          (rt:ffi-status (ffi:web-session-release rt-raw session-id))))))
+
+  (declare web-session-active ((eff:HasWeb :r) => Void -> (eff:Effect :r WebError UFix)))
+  (define (web-session-active)
+    "Read the active live session count from `SessionAdmission::active`."
+    (%web-ffi "web-session-active"
+      (fn (rt-raw)
+        (lisp (-> (Result I32 UFix)) (rt-raw)
+          (rt:ffi-result (ffi:web-session-active rt-raw))))))
+
+  (declare web-session-admission-shutdown ((eff:HasWeb :r) => Void -> (eff:Effect :r WebError Unit)))
+  (define (web-session-admission-shutdown)
+    "Close new session admission and drain reservations via `SessionAdmission::shutdown`."
+    (%web-ffi "web-session-admission-shutdown"
+      (fn (rt-raw)
+        (lisp (-> (Result I32 Unit)) (rt-raw)
+          (rt:ffi-status (ffi:web-session-admission-shutdown rt-raw))))))
+
+  (declare with-session-admission
+           ((eff:HasWeb :r)
+            => (U64 -> (eff:Effect :r WebError :a))
+            -> (eff:Effect :r WebError :a)))
+  (define (with-session-admission use-fn)
+    "Bracket acquiring a `SessionAdmission` permit and releasing it uninterruptibly on every `Exit`."
+    (eff:eff-bracket
+     (web-session-acquire)
+     (fn (sid _) (eff:eff-ignore (web-session-release sid)))
+     use-fn))
+
+  (declare web-rate-limit-init ((eff:HasWeb :r) => U64 * U64 * U32 -> (eff:Effect :r WebError Unit)))
+  (define (web-rate-limit-init capacity period-ms max-partitions)
+    "Initialize `effect_server_web::admission::enforce_rate` backing in `REGION_WEB`."
+    (do
+      (eff:require (> capacity 0)
+                   (WebInvalidConfig "web-rate-limit-init: capacity must be >= 1"))
+      (eff:require (> period-ms 0)
+                   (WebInvalidConfig "web-rate-limit-init: period-ms must be >= 1"))
+      (eff:require (> max-partitions 0)
+                   (WebInvalidConfig "web-rate-limit-init: max-partitions must be >= 1"))
+      (%web-ffi "web-rate-limit-init"
+        (fn (rt-raw)
+          (lisp (-> (Result I32 Unit)) (rt-raw capacity period-ms max-partitions)
+            (rt:ffi-status (ffi:web-rate-limit-init rt-raw capacity period-ms max-partitions)))))))
+
+  (declare web-rate-limit-enforce
+           ((eff:HasWeb :r) => String * U64 * I64 -> (eff:Effect :r WebError WebRateDecision)))
+  (define (web-rate-limit-enforce partition cost now-utc-ms)
+    "Evaluate `effect_server_web::admission::enforce_rate` (`now-utc-ms = 0` uses runtime wall clock)."
+    (do
+      (eff:require-non-empty partition (WebInvalidArg "web-rate-limit-enforce: partition must not be empty"))
+      (eff:require (> cost 0) (WebInvalidArg "web-rate-limit-enforce: cost must be >= 1"))
+      (%web-ffi "web-rate-limit-enforce"
+        (fn (rt-raw)
+          (let ((mk WebRateDecision)
+                (decode-kind (fn (code) (eff:opt-or WebRateDenied (web-rate-decision-kind-from-code code)))))
+            (lisp (-> (Result I32 WebRateDecision)) (rt-raw partition cost now-utc-ms mk decode-kind)
+              (cl:multiple-value-bind (st allowed-p code remaining retry-ms)
+                  (ffi:web-rate-limit-enforce rt-raw partition cost :now-utc-ms now-utc-ms)
+                (cl:if (cl:zerop st)
+                       (rt:make-result-ok
+                        (coalton:call-coalton-function
+                         mk
+                         (cl:not (cl:null allowed-p))
+                         (coalton:call-coalton-function decode-kind code)
+                         remaining
+                         retry-ms))
+                       (rt:make-result-err st))))))))))
+
+;; 7. `application`, `observability`, `dashboard`, `database`, `identity`, `rendering`
+
+(eff:def-record WebApplicationSummary (:prefix web-application-summary :eq cl:t)
+  (:startup-frames     :ufix)
+  (:per-request-frames :ufix)
+  (:recipe-bytes       :ufix)
+  (:work-bytes         :ufix)
+  (:has-static-assets  :bool))
+
+(eff:def-record WebObservabilityStatus (:prefix web-observability-status :eq cl:t)
+  (:enabled              :bool)
+  (:max-concurrent-spans :u32)
+  (:span-name            :string))
+
+(eff:def-record WebDashboardAccess (:prefix web-dashboard-access)
+  (:allowed         :bool)
+  (:fragment-target :string)
+  (:snapshot        DiagnosticsSnapshot))
+
+(eff:def-record WebDatabaseStatus (:prefix web-database-status :eq cl:t)
+  (:ready                  :bool)
+  (:sync-available         :bool)
+  (:cdc-operations         :i64)
+  (:main-wal-bytes         :u64)
+  (:revert-wal-bytes       :u64)
+  (:network-sent-bytes     :ufix)
+  (:network-received-bytes :ufix))
+
+(eff:def-enum WebIdentityStageKind (:prefix web-identity-stage-kind
+                                    :code-type :u32
+                                    :code-fn web-identity-stage-kind-code
+                                    :from-code web-identity-stage-kind-from-code
+                                    :json cl:nil :sql cl:nil :html cl:nil)
+  (WebIdentityVerifiedBearer         :verified-bearer          :code ffi:+mandrill-web-identity-stage-verified-bearer+)
+  (WebIdentityPreparedVerifiedBearer :prepared-verified-bearer :code ffi:+mandrill-web-identity-stage-prepared-verified-bearer+)
+  (WebIdentityVerifiedCookie         :verified-cookie          :code ffi:+mandrill-web-identity-stage-verified-cookie+)
+  (WebIdentityPreparedVerifiedCookie :prepared-verified-cookie :code ffi:+mandrill-web-identity-stage-prepared-verified-cookie+)
+  (WebIdentityServerAntiforgery      :server-antiforgery       :code ffi:+mandrill-web-identity-stage-server-antiforgery+))
+
+(coalton-toplevel
+
+  (declare web-application-describe
+           ((eff:HasWeb :r) => String * U32 -> (eff:Effect :r WebError WebApplicationSummary)))
+  (define (web-application-describe listen-addr protocols)
+    "Assemble an inert `PreparedWeb` descriptor via `web!` and report compiler-derived hook frame demands."
+    (do
+      (eff:require-non-empty listen-addr (WebInvalidArg "web-application-describe: listen-addr must not be empty"))
+      (%web-ffi "web-application-describe"
+        (fn (rt-raw)
+          (let ((mk WebApplicationSummary))
+            (lisp (-> (Result I32 WebApplicationSummary)) (rt-raw listen-addr protocols mk)
+              (cl:multiple-value-bind (st sf prf rb wb has-static)
+                  (ffi:web-application-describe rt-raw listen-addr protocols)
+                (cl:if (cl:zerop st)
+                       (rt:make-result-ok
+                        (coalton:call-coalton-function
+                         mk sf prf rb wb (cl:not (cl:null has-static))))
+                       (rt:make-result-err st)))))))))
+
+  (declare web-observability-configure
+           ((eff:HasWeb :r) => Boolean * String * U32 -> (eff:Effect :r WebError Unit)))
+  (define (web-observability-configure enabled? span-name max-concurrent-spans)
+    "Configure `effect_server_web::observability::Observability` policy in `REGION_WEB`."
+    (%web-ffi "web-observability-configure"
+      (fn (rt-raw)
+        (lisp (-> (Result I32 Unit)) (rt-raw enabled? span-name max-concurrent-spans)
+          (rt:ffi-status
+           (ffi:web-observability-configure rt-raw enabled? span-name max-concurrent-spans))))))
+
+  (declare web-observability-status
+           ((eff:HasWeb :r) => Void -> (eff:Effect :r WebError WebObservabilityStatus)))
+  (define (web-observability-status)
+    "Inspect active `effect_server_web::observability::Observability` policy status."
+    (%web-ffi "web-observability-status"
+      (fn (rt-raw)
+        (let ((mk WebObservabilityStatus))
+          (lisp (-> (Result I32 WebObservabilityStatus)) (rt-raw mk)
+            (cl:multiple-value-bind (st enabled-p max-spans span-name)
+                (ffi:web-observability-status rt-raw)
+              (cl:if (cl:zerop st)
+                     (rt:make-result-ok
+                      (coalton:call-coalton-function
+                       mk (cl:not (cl:null enabled-p)) max-spans (cl:or span-name "")))
+                     (rt:make-result-err st))))))))
+
+  (declare web-dashboard-configure
+           ((eff:HasWeb :r)
+            => String * String * String * U64 * U64 * U32 * String
+            -> (eff:Effect :r WebError Unit)))
+  (define (web-dashboard-configure page-path live-path compat-path html-bytes sse-frame-bytes max-sessions required-role)
+    "Configure `ProtectedDashboard`, `OperatorAccess`, and `PreparedDashboardOutput` in `REGION_WEB`."
+    (do
+      (eff:require-non-empty required-role
+                             (WebInvalidConfig "web-dashboard-configure: required-role must not be empty"))
+      (%web-ffi "web-dashboard-configure"
+        (fn (rt-raw)
+          (lisp (-> (Result I32 Unit))
+                (rt-raw page-path live-path compat-path html-bytes sse-frame-bytes max-sessions required-role)
+            (rt:ffi-status
+             (ffi:web-dashboard-configure
+              rt-raw page-path live-path compat-path html-bytes sse-frame-bytes max-sessions required-role)))))))
+
+  (declare web-dashboard-check-access
+           ((eff:HasWeb :r) => String -> (eff:Effect :r WebError WebDashboardAccess)))
+  (define (web-dashboard-check-access role)
+    "Evaluate `OperatorAccess` role check and capture current `ProtectedDashboard` snapshot + `FRAGMENT_TARGET`."
+    (%web-ffi "web-dashboard-check-access"
+      (fn (rt-raw)
+        (let ((mk WebDashboardAccess)
+              (mk-snap DiagnosticsSnapshot))
+          (lisp (-> (Result I32 WebDashboardAccess)) (rt-raw role mk mk-snap)
+            (cl:multiple-value-bind (st allowed-p target snap)
+                (ffi:web-dashboard-check-access rt-raw role)
+              (cl:if (cl:zerop st)
+                     (rt:make-result-ok
+                      (coalton:call-coalton-function
+                       mk
+                       (cl:not (cl:null allowed-p))
+                       (cl:or target "")
+                       (coalton:call-coalton-function
+                        mk-snap
+                        (ffi:diagnostics-snapshot-timestamp-unix-ms snap)
+                        (ffi:diagnostics-snapshot-process-id snap)
+                        (cl:not (cl:null (ffi:diagnostics-snapshot-cpu-available snap)))
+                        (ffi:diagnostics-snapshot-cpu-us snap)
+                        (cl:not (cl:null (ffi:diagnostics-snapshot-peak-rss-available snap)))
+                        (cl:not (cl:null (ffi:diagnostics-snapshot-working-set-available snap)))
+                        (ffi:diagnostics-snapshot-peak-rss-bytes snap)
+                        (ffi:diagnostics-snapshot-working-set-bytes snap)
+                        (ffi:diagnostics-snapshot-active-operations snap)
+                        (cl:not (cl:null (ffi:diagnostics-snapshot-gc-collections-available snap)))
+                        (cl:not (cl:null (ffi:diagnostics-snapshot-managed-thread-pool-available snap))))))
+                     (rt:make-result-err st))))))))
+
+  (declare web-database-status
+           ((eff:HasWeb :r) => U64 * Boolean -> (eff:Effect :r WebError WebDatabaseStatus)))
+  (define (web-database-status pool-id prepared-readiness?)
+    "Evaluate `effect_server_web::database::{readiness, readiness_prepared, sync_panel}` in `REGION_WEB`."
+    (%web-ffi "web-database-status"
+      (fn (rt-raw)
+        (let ((mk WebDatabaseStatus))
+          (lisp (-> (Result I32 WebDatabaseStatus)) (rt-raw pool-id prepared-readiness? mk)
+            (cl:multiple-value-bind (st ready-p sync-p cdc mwal rwal sent recv)
+                (ffi:web-database-status rt-raw pool-id :prepared-readiness prepared-readiness?)
+              (cl:if (cl:zerop st)
+                     (rt:make-result-ok
+                      (coalton:call-coalton-function
+                       mk (cl:not (cl:null ready-p)) (cl:not (cl:null sync-p))
+                       cdc mwal rwal sent recv))
+                     (rt:make-result-err st))))))))
+
+  (declare web-identity-stage-check
+           ((eff:HasWeb :r) => WebIdentityStageKind * U32 * UFix * String
+            -> (eff:Effect :r WebError Boolean)))
+  (define (web-identity-stage-check stage-kind max-concurrent header-bytes header-value)
+    "Evaluate `effect_server_web::identity` admitted verification stage against `header-value` in `REGION_WEB`."
+    (let ((code (web-identity-stage-kind-code stage-kind)))
+      (%web-ffi "web-identity-stage-check"
+        (fn (rt-raw)
+          (lisp (-> (Result I32 Boolean)) (rt-raw code max-concurrent header-bytes header-value)
+            (cl:multiple-value-bind (st admitted-p)
+                (ffi:web-identity-stage-check rt-raw code max-concurrent header-bytes header-value)
+              (cl:if (cl:zerop st)
+                     (rt:make-result-ok (cl:not (cl:null admitted-p)))
+                     (rt:make-result-err st))))))))
+
+  (declare web-render-escaped-html
+           ((eff:HasWeb :r) => String * String * String * UFix -> (eff:Effect :r WebError String)))
+  (define (web-render-escaped-html prefix-markup escaped-text suffix-markup buffer-bytes)
+    "Render escaped HTML (`PreparedHtmlWriter::write_text` + optional trusted prefix/suffix) into a regional `REGION_WEB` buffer."
+    (do
+      (eff:require (> buffer-bytes 0)
+                   (WebInvalidArg "web-render-escaped-html: buffer-bytes must be >= 1"))
+      (%web-ffi "web-render-escaped-html"
+        (fn (rt-raw)
+          (lisp (-> (Result I32 String))
+                (rt-raw prefix-markup escaped-text suffix-markup buffer-bytes)
+            (rt:ffi-result
+             (ffi:web-render-escaped-html
+              rt-raw escaped-text buffer-bytes
+              :prefix-markup prefix-markup
+              :suffix-markup suffix-markup))))))))

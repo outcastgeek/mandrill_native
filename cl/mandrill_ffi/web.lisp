@@ -926,3 +926,358 @@ Returns `(values status http-status accepting-traffic-p degraded-p json)`."
 (defun web-prometheus-stop-loopback (runtime)
   "Stop isolated loopback Prometheus exporter and release `REGION_WEB` handles."
   (%web-prometheus-stop-loopback runtime))
+
+;; Feature 3B: Full-Surface `crates/effect_server_web` Parity Bindings --------
+
+(defconstant +mandrill-web-rate-allowed+ 0)
+(defconstant +mandrill-web-rate-denied+ 1)
+(defconstant +mandrill-web-rate-impossible-cost+ 2)
+(defconstant +mandrill-web-rate-adaptation-required+ 3)
+
+(defconstant +mandrill-web-identity-stage-verified-bearer+ 0)
+(defconstant +mandrill-web-identity-stage-prepared-verified-bearer+ 1)
+(defconstant +mandrill-web-identity-stage-verified-cookie+ 2)
+(defconstant +mandrill-web-identity-stage-prepared-verified-cookie+ 3)
+(defconstant +mandrill-web-identity-stage-server-antiforgery+ 4)
+
+(def-rt-cfun "mandrill_web_i18n_preferences_init" %web-i18n-preferences-init
+  ((runtime :pointer) (buffered :uint32) (maximum-offers :uint32) (offer-deadline-ms :uint64)))
+
+(def-rt-cfun "mandrill_web_i18n_preferences_submit" %web-i18n-preferences-submit
+  ((runtime :pointer)
+   (user-ptr :pointer) (user-len mandrill-usize)
+   (locale-ptr :pointer) (locale-len mandrill-usize)
+   (out-accepted :pointer)))
+
+(def-rt-cfun "mandrill_web_i18n_preferences_status" %web-i18n-preferences-status
+  ((runtime :pointer)
+   (out-has-persisted :pointer) (out-has-failure :pointer)
+   (out-user-ptr :pointer) (out-user-cap mandrill-usize) (out-user-len :pointer)
+   (out-locale-ptr :pointer) (out-locale-cap mandrill-usize) (out-locale-len :pointer)))
+
+(def-rt-cfun "mandrill_web_i18n_resolve_cultures" %web-i18n-resolve-cultures
+  ((runtime :pointer)
+   (user-ptr :pointer) (user-len mandrill-usize)
+   (accept-language-ptr :pointer) (accept-language-len mandrill-usize)
+   (explicit-ui-ptr :pointer) (explicit-ui-len mandrill-usize)
+   (explicit-fmt-ptr :pointer) (explicit-fmt-len mandrill-usize)
+   (out-ui-ptr :pointer) (out-ui-cap mandrill-usize) (out-ui-len :pointer)
+   (out-fmt-ptr :pointer) (out-fmt-cap mandrill-usize) (out-fmt-len :pointer)))
+
+(def-rt-cfun "mandrill_web_session_admission_init" %web-session-admission-init
+  ((runtime :pointer) (maximum :uint32)))
+
+(def-rt-cfun "mandrill_web_session_acquire" %web-session-acquire
+  ((runtime :pointer) (out-session-id :pointer)))
+
+(def-rt-cfun "mandrill_web_session_release" %web-session-release
+  ((runtime :pointer) (session-id :uint64)))
+
+(def-rt-cfun "mandrill_web_session_active" %web-session-active
+  ((runtime :pointer) (out-active :pointer)))
+
+(def-rt-cfun "mandrill_web_session_admission_shutdown" %web-session-admission-shutdown
+  ((runtime :pointer)))
+
+(def-rt-cfun "mandrill_web_rate_limit_init" %web-rate-limit-init
+  ((runtime :pointer) (capacity :uint64) (period-ms :uint64) (max-partitions :uint32)))
+
+(def-rt-cfun "mandrill_web_rate_limit_enforce" %web-rate-limit-enforce
+  ((runtime :pointer)
+   (partition-ptr :pointer) (partition-len mandrill-usize)
+   (cost :uint64) (now-utc-ms :int64)
+   (out-allowed :pointer) (out-decision-code :pointer)
+   (out-remaining :pointer) (out-retry-after-ms :pointer)))
+
+(def-rt-cfun "mandrill_web_application_describe" %web-application-describe
+  ((runtime :pointer)
+   (listen-addr-ptr :pointer) (listen-addr-len mandrill-usize)
+   (protocols :uint32)
+   (out-startup-frames :pointer) (out-per-request-frames :pointer)
+   (out-recipe-bytes :pointer) (out-work-bytes :pointer)
+   (out-has-static-assets :pointer)))
+
+(def-rt-cfun "mandrill_web_observability_configure" %web-observability-configure
+  ((runtime :pointer) (enabled :uint8)
+   (span-name-ptr :pointer) (span-name-len mandrill-usize)
+   (max-concurrent-spans :uint32)))
+
+(def-rt-cfun "mandrill_web_observability_status" %web-observability-status
+  ((runtime :pointer)
+   (out-enabled :pointer) (out-max-spans :pointer)
+   (out-span-name-ptr :pointer) (out-span-name-cap mandrill-usize) (out-span-name-len :pointer)))
+
+(def-rt-cfun "mandrill_web_dashboard_configure" %web-dashboard-configure
+  ((runtime :pointer)
+   (page-path-ptr :pointer) (page-path-len mandrill-usize)
+   (live-path-ptr :pointer) (live-path-len mandrill-usize)
+   (compat-path-ptr :pointer) (compat-path-len mandrill-usize)
+   (html-bytes :uint64) (sse-frame-bytes :uint64) (max-sessions :uint32)
+   (required-role-ptr :pointer) (required-role-len mandrill-usize)))
+
+(def-rt-cfun "mandrill_web_dashboard_check_access" %web-dashboard-check-access
+  ((runtime :pointer)
+   (role-ptr :pointer) (role-len mandrill-usize)
+   (out-allowed :pointer)
+   (out-fragment-target-ptr :pointer) (out-fragment-target-cap mandrill-usize) (out-fragment-target-len :pointer)
+   (out-snapshot :pointer)))
+
+(def-rt-cfun "mandrill_web_database_status" %web-database-status
+  ((runtime :pointer) (pool-id :uint64) (prepared-readiness :uint8)
+   (out-ready :pointer) (out-sync-available :pointer)
+   (out-cdc-ops :pointer) (out-main-wal-bytes :pointer) (out-revert-wal-bytes :pointer)
+   (out-net-sent-bytes :pointer) (out-net-recv-bytes :pointer)))
+
+(def-rt-cfun "mandrill_web_identity_stage_check" %web-identity-stage-check
+  ((runtime :pointer) (stage-kind :uint32) (max-concurrent :uint32) (header-bytes mandrill-usize)
+   (header-value-ptr :pointer) (header-value-len mandrill-usize)
+   (out-admitted :pointer)))
+
+(def-rt-cfun "mandrill_web_render_escaped_html" %web-render-escaped-html
+  ((runtime :pointer)
+   (prefix-markup-ptr :pointer) (prefix-markup-len mandrill-usize)
+   (text-ptr :pointer) (text-len mandrill-usize)
+   (suffix-markup-ptr :pointer) (suffix-markup-len mandrill-usize)
+   (buffer-bytes mandrill-usize)
+   (out-ptr :pointer) (out-cap mandrill-usize) (out-len :pointer)))
+
+(defun web-i18n-preferences-init (runtime buffered maximum-offers offer-deadline-ms)
+  "Initialize a scoped `LocalePreferences` worker backed strictly by `REGION_WEB`."
+  (%web-i18n-preferences-init runtime buffered maximum-offers offer-deadline-ms))
+
+(defun web-i18n-preferences-submit (runtime user locale)
+  "Submit an immutable `(user, locale)` update through `LocalePreferences::submit`.
+Returns `(values status accepted-p)`."
+  (with-foreign-slices ((u-p u-l (or user "")) (l-p l-l (or locale "")))
+    (multiple-value-bind (st accepted)
+        (with-out-scalar (out-acc :uint8)
+          (%web-i18n-preferences-submit runtime u-p u-l l-p l-l out-acc))
+      (values st (and (= st +mandrill-status-ok+) (not (zerop accepted)))))))
+
+(defun web-i18n-preferences-status (runtime &key (user-capacity 0) (locale-capacity 0))
+  "Inspect `LocalePreferences::status()`. Returns `(values status has-persisted-p has-failure-p user locale)`."
+  (cffi:with-foreign-objects ((out-pers :uint8) (out-fail :uint8))
+    (setf (cffi:mem-ref out-pers :uint8) 0
+          (cffi:mem-ref out-fail :uint8) 0)
+    (multiple-value-bind (st user locale)
+        (call-with-two-resizable-outs
+         (lambda (u-ptr u-cap u-len l-ptr l-cap l-len)
+           (%web-i18n-preferences-status runtime out-pers out-fail u-ptr u-cap u-len l-ptr l-cap l-len))
+         :first-string t
+         :second-string t
+         :initial-cap1 user-capacity
+         :initial-cap2 locale-capacity)
+      (if (= st +mandrill-status-ok+)
+          (values st
+                  (not (zerop (cffi:mem-ref out-pers :uint8)))
+                  (not (zerop (cffi:mem-ref out-fail :uint8)))
+                  user
+                  locale)
+          (values st nil nil nil nil)))))
+
+(defun web-i18n-resolve-cultures (runtime &key (user "") (accept-language "")
+                                               (explicit-ui "") (explicit-fmt "")
+                                               (ui-capacity 0) (fmt-capacity 0))
+  "Resolve effective UI and formatting cultures with preference precedence.
+Returns `(values status ui-culture formatting-culture)`."
+  (with-foreign-slices ((u-p u-l (or user ""))
+                        (al-p al-l (or accept-language ""))
+                        (eui-p eui-l (or explicit-ui ""))
+                        (efmt-p efmt-l (or explicit-fmt "")))
+    (call-with-two-resizable-outs
+     (lambda (ui-ptr ui-cap ui-len fmt-ptr fmt-cap fmt-len)
+       (%web-i18n-resolve-cultures runtime u-p u-l al-p al-l eui-p eui-l efmt-p efmt-l
+                                   ui-ptr ui-cap ui-len fmt-ptr fmt-cap fmt-len))
+     :first-string t
+     :second-string t
+     :initial-cap1 ui-capacity
+     :initial-cap2 fmt-capacity)))
+
+(defun web-session-admission-init (runtime maximum)
+  "Initialize bounded `effect_server_web::admission::SessionAdmission` in `REGION_WEB`."
+  (%web-session-admission-init runtime maximum))
+
+(defun web-session-acquire (runtime)
+  "Acquire one scoped `SessionAdmission` permit. Returns `(values status session-id)`."
+  (with-out-scalar (out-sid :uint64)
+    (%web-session-acquire runtime out-sid)))
+
+(defun web-session-release (runtime session-id)
+  "Release a previously acquired `SessionAdmission` permit handle."
+  (%web-session-release runtime session-id))
+
+(defun web-session-active (runtime)
+  "Read active live session count from `SessionAdmission::active`. Returns `(values status active)`."
+  (with-out-scalar (out-act 'mandrill-usize)
+    (%web-session-active runtime out-act)))
+
+(defun web-session-admission-shutdown (runtime)
+  "Close new session admission and drain active permits via `SessionAdmission::shutdown`."
+  (%web-session-admission-shutdown runtime))
+
+(defun web-rate-limit-init (runtime capacity period-ms max-partitions)
+  "Initialize `effect_server_web::admission::enforce_rate` backing in `REGION_WEB`."
+  (%web-rate-limit-init runtime capacity period-ms max-partitions))
+
+(defun web-rate-limit-enforce (runtime partition cost &key (now-utc-ms 0))
+  "Evaluate `effect_server_web::admission::enforce_rate`.
+Returns `(values status allowed-p decision-code remaining retry-after-ms)`."
+  (with-utf8-foreign-slice (p-p p-l (or partition ""))
+    (cffi:with-foreign-objects ((out-allowed :uint8)
+                                (out-code :uint32)
+                                (out-rem :uint64)
+                                (out-retry :uint64))
+      (setf (cffi:mem-ref out-allowed :uint8) 0
+            (cffi:mem-ref out-code :uint32) 0
+            (cffi:mem-ref out-rem :uint64) 0
+            (cffi:mem-ref out-retry :uint64) 0)
+      (let ((st (%web-rate-limit-enforce runtime p-p p-l cost now-utc-ms
+                                         out-allowed out-code out-rem out-retry)))
+        (if (= st +mandrill-status-ok+)
+            (values st
+                    (not (zerop (cffi:mem-ref out-allowed :uint8)))
+                    (cffi:mem-ref out-code :uint32)
+                    (cffi:mem-ref out-rem :uint64)
+                    (cffi:mem-ref out-retry :uint64))
+            (values st nil 0 0 0))))))
+
+(defun web-application-describe (runtime listen-addr protocols)
+  "Assemble an inert `PreparedWeb` via `web!` and query compiler-derived hook frame demands.
+Returns `(values status startup-frames per-request-frames recipe-bytes work-bytes has-static-assets-p)`."
+  (with-utf8-foreign-slice (l-p l-l (or listen-addr ""))
+    (cffi:with-foreign-objects ((out-sf 'mandrill-usize)
+                                (out-prf 'mandrill-usize)
+                                (out-rb 'mandrill-usize)
+                                (out-wb 'mandrill-usize)
+                                (out-static :uint8))
+      (setf (cffi:mem-ref out-sf 'mandrill-usize) 0
+            (cffi:mem-ref out-prf 'mandrill-usize) 0
+            (cffi:mem-ref out-rb 'mandrill-usize) 0
+            (cffi:mem-ref out-wb 'mandrill-usize) 0
+            (cffi:mem-ref out-static :uint8) 0)
+      (let ((st (%web-application-describe runtime l-p l-l protocols
+                                           out-sf out-prf out-rb out-wb out-static)))
+        (if (= st +mandrill-status-ok+)
+            (values st
+                    (cffi:mem-ref out-sf 'mandrill-usize)
+                    (cffi:mem-ref out-prf 'mandrill-usize)
+                    (cffi:mem-ref out-rb 'mandrill-usize)
+                    (cffi:mem-ref out-wb 'mandrill-usize)
+                    (not (zerop (cffi:mem-ref out-static :uint8))))
+            (values st 0 0 0 0 nil))))))
+
+(defun web-observability-configure (runtime enabled span-name max-concurrent-spans)
+  "Configure `effect_server_web::observability::Observability` policy in `REGION_WEB`."
+  (with-utf8-foreign-slice (s-p s-l (or span-name ""))
+    (%web-observability-configure runtime (if enabled 1 0) s-p s-l max-concurrent-spans)))
+
+(defun web-observability-status (runtime &key (capacity 0))
+  "Inspect active `Observability` policy. Returns `(values status enabled-p max-spans span-name)`."
+  (cffi:with-foreign-objects ((out-en :uint8) (out-max :uint32))
+    (setf (cffi:mem-ref out-en :uint8) 0
+          (cffi:mem-ref out-max :uint32) 0)
+    (multiple-value-bind (st span-name)
+        (call-with-resizable-out-string capacity
+          (lambda (out-ptr out-cap out-len)
+            (%web-observability-status runtime out-en out-max out-ptr out-cap out-len)))
+      (if (= st +mandrill-status-ok+)
+          (values st
+                  (not (zerop (cffi:mem-ref out-en :uint8)))
+                  (cffi:mem-ref out-max :uint32)
+                  span-name)
+          (values st nil 0 nil)))))
+
+(defun web-dashboard-configure (runtime page-path live-path compat-path
+                                html-bytes sse-frame-bytes max-sessions required-role)
+  "Configure `ProtectedDashboard` + `OperatorAccess` + `PreparedDashboardOutput` in `REGION_WEB`."
+  (with-foreign-slices ((pp-p pp-l (or page-path ""))
+                        (lp-p lp-l (or live-path ""))
+                        (cp-p cp-l (or compat-path ""))
+                        (rr-p rr-l (or required-role "")))
+    (%web-dashboard-configure runtime pp-p pp-l lp-p lp-l cp-p cp-l
+                              html-bytes sse-frame-bytes max-sessions rr-p rr-l)))
+
+(defun web-dashboard-check-access (runtime role &key (target-capacity 0))
+  "Evaluate `OperatorAccess` role check and capture dashboard snapshot + `FRAGMENT_TARGET`.
+Returns `(values status allowed-p fragment-target diagnostics-snapshot)`."
+  (with-utf8-foreign-slice (r-p r-l (or role ""))
+    (cffi:with-foreign-objects ((out-allowed :uint8)
+                                (raw '(:struct mandrill-diagnostics-snapshot)))
+      (setf (cffi:mem-ref out-allowed :uint8) 0)
+      (multiple-value-bind (st target)
+          (call-with-resizable-out-string target-capacity
+            (lambda (out-ptr out-cap out-len)
+              (%web-dashboard-check-access runtime r-p r-l out-allowed
+                                           out-ptr out-cap out-len raw)))
+        (if (= st +mandrill-status-ok+)
+            (cffi:with-foreign-slots ((timestamp-unix-ms process-id cpu-available cpu-us
+                                       peak-rss-available working-set-available
+                                       peak-rss-bytes working-set-bytes active-operations
+                                       gc-collections-available managed-thread-pool-available)
+                                      raw (:struct mandrill-diagnostics-snapshot))
+              (values st
+                      (not (zerop (cffi:mem-ref out-allowed :uint8)))
+                      target
+                      (make-diagnostics-snapshot
+                       :timestamp-unix-ms timestamp-unix-ms
+                       :process-id process-id
+                       :cpu-available (not (zerop cpu-available))
+                       :cpu-us cpu-us
+                       :peak-rss-available (not (zerop peak-rss-available))
+                       :working-set-available (not (zerop working-set-available))
+                       :peak-rss-bytes peak-rss-bytes
+                       :working-set-bytes working-set-bytes
+                       :active-operations active-operations
+                       :gc-collections-available (not (zerop gc-collections-available))
+                       :managed-thread-pool-available (not (zerop managed-thread-pool-available)))))
+            (values st nil nil nil))))))
+
+(defun web-database-status (runtime pool-id &key (prepared-readiness nil))
+  "Evaluate `effect_server_web::database::{readiness, readiness_prepared, sync_panel}`.
+Returns `(values status ready-p sync-available-p cdc-ops main-wal-bytes revert-wal-bytes net-sent-bytes net-recv-bytes)`."
+  (cffi:with-foreign-objects ((out-ready :uint8)
+                              (out-sync :uint8)
+                              (out-cdc :int64)
+                              (out-mwal :uint64)
+                              (out-rwal :uint64)
+                              (out-sent 'mandrill-usize)
+                              (out-recv 'mandrill-usize))
+    (setf (cffi:mem-ref out-ready :uint8) 0
+          (cffi:mem-ref out-sync :uint8) 0
+          (cffi:mem-ref out-cdc :int64) 0
+          (cffi:mem-ref out-mwal :uint64) 0
+          (cffi:mem-ref out-rwal :uint64) 0
+          (cffi:mem-ref out-sent 'mandrill-usize) 0
+          (cffi:mem-ref out-recv 'mandrill-usize) 0)
+    (let ((st (%web-database-status runtime pool-id (if prepared-readiness 1 0)
+                                    out-ready out-sync out-cdc out-mwal out-rwal out-sent out-recv)))
+      (if (= st +mandrill-status-ok+)
+          (values st
+                  (not (zerop (cffi:mem-ref out-ready :uint8)))
+                  (not (zerop (cffi:mem-ref out-sync :uint8)))
+                  (cffi:mem-ref out-cdc :int64)
+                  (cffi:mem-ref out-mwal :uint64)
+                  (cffi:mem-ref out-rwal :uint64)
+                  (cffi:mem-ref out-sent 'mandrill-usize)
+                  (cffi:mem-ref out-recv 'mandrill-usize))
+          (values st nil nil 0 0 0 0 0)))))
+
+(defun web-identity-stage-check (runtime stage-kind max-concurrent header-bytes header-value)
+  "Evaluate `effect_server_web::identity` admitted stage check. Returns `(values status admitted-p)`."
+  (with-utf8-foreign-slice (h-p h-l (or header-value ""))
+    (multiple-value-bind (st admitted)
+        (with-out-scalar (out-adm :uint8)
+          (%web-identity-stage-check runtime stage-kind max-concurrent header-bytes h-p h-l out-adm))
+      (values st (and (= st +mandrill-status-ok+) (not (zerop admitted)))))))
+
+(defun web-render-escaped-html (runtime text buffer-bytes
+                                &key (prefix-markup "") (suffix-markup "") (capacity 0))
+  "Render escaped HTML via `PreparedHtmlWriter` into a regional `REGION_WEB` buffer.
+Returns `(values status html-string)`."
+  (with-foreign-slices ((p-p p-l (or prefix-markup ""))
+                        (t-p t-l (or text ""))
+                        (s-p s-l (or suffix-markup "")))
+    (call-with-resizable-out-string capacity
+      (lambda (out-ptr out-cap out-len)
+        (%web-render-escaped-html runtime p-p p-l t-p t-l s-p s-l
+                                  buffer-bytes out-ptr out-cap out-len)))))

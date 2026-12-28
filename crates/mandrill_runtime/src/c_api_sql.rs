@@ -6,14 +6,14 @@
 use crate::abi::{
     MANDRILL_EVENT_FLAG_NONE, MANDRILL_EVENT_FLAG_SQL_CURSOR, MANDRILL_EVENT_FLAG_SQL_EXEC_SUMMARY,
     MANDRILL_EVENT_FLAG_SQL_MIGRATION_PLAN, MANDRILL_EVENT_FLAG_SQL_ROWSET,
-    MANDRILL_EVENT_FLAG_SQL_TX, MandrillRuntime, MandrillSqlCell, MandrillSqlCursorOpenSpec,
-    MandrillSqlDirtyMigrationInfo, MandrillSqlMigrateRequest, MandrillSqlMigrationSpec,
-    MandrillSqlObservationSnapshot, MandrillSqlParam, MandrillSqlPoolOpenConfig,
-    MandrillSqlVerificationReport, MandrillSqlVerifyCatalogRequest, MandrillStatus,
-    MandrillSubsystem,
+    MANDRILL_EVENT_FLAG_SQL_TX, MandrillBorrowedSlice, MandrillRuntime, MandrillSqlCell,
+    MandrillSqlCursorOpenSpec, MandrillSqlDirtyMigrationInfo, MandrillSqlMigrateRequest,
+    MandrillSqlMigrationSpec, MandrillSqlObservationSnapshot, MandrillSqlParam,
+    MandrillSqlPoolOpenConfig, MandrillSqlVerificationReport, MandrillSqlVerifyCatalogRequest,
+    MandrillStatus, MandrillSubsystem,
 };
 use crate::ffi::{read_slice_utf8, read_utf8, run_ffi_rt, write_out_scalar, write_out_str};
-use crate::sql::{SavepointOp, read_sql_params};
+use crate::sql::{SavepointOp, read_sql_batch_statements, read_sql_params};
 use crate::sql_config::parse_and_validate_pool_config;
 use crate::sql_migrate::{
     read_migration_specs_v1, read_migration_specs_v2, read_verification_queries,
@@ -555,6 +555,172 @@ pub unsafe extern "C" fn mandrill_sql_pool_query_async(
                 MANDRILL_EVENT_FLAG_SQL_ROWSET,
                 eff,
                 |_, rs_id| (rs_id, 0),
+            )
+        })
+    }
+}
+
+/// Submit a non-blocking single-row optional pool query via `SqlClient::first`
+/// (`sql! { first; ... }`) onto `EventRing`.
+///
+/// On row present: `status = Ok`, `resource_id = rowset_id` (1-row rowset), `aux_id = 1`,
+/// `flags = MANDRILL_EVENT_FLAG_SQL_ROWSET`.
+/// On 0 rows: `status = Ok`, `resource_id = 0`, `aux_id = 0`, `flags = MANDRILL_EVENT_FLAG_NONE`.
+///
+/// # Safety
+/// `runtime`, `sql_ptr`, and `params_ptr..param_count` must be valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mandrill_sql_query_first_async(
+    runtime: *mut MandrillRuntime,
+    pool_id: u64,
+    sql_ptr: *const u8,
+    sql_len: usize,
+    params_ptr: *const MandrillSqlParam,
+    param_count: usize,
+    op_id: u64,
+) -> i32 {
+    // SAFETY: pointer validity guaranteed by caller.
+    unsafe {
+        run_ffi_rt(runtime, MandrillSubsystem::Sql, |rt| {
+            let sql_text = read_utf8(sql_ptr, sql_len)
+                .map_err(|st| (st, "invalid SQL first query"))?;
+            let params = read_sql_params(params_ptr, param_count)
+                .map_err(|st| (st, "invalid SQL params"))?;
+            let eff = rt
+                .sql
+                .make_pool_query_first_effect(pool_id, sql_text, &params)?;
+            rt.sql.spawn_sql_effect(
+                op_id,
+                MANDRILL_EVENT_FLAG_SQL_ROWSET,
+                eff,
+                |_, opt_rs_id| opt_rs_id.map_or((0, 0), |rs_id| (rs_id, 1)),
+            )
+        })
+    }
+}
+
+/// Submit a non-blocking required ordinal-0 scalar pool query via `SqlClient::scalar`
+/// (`sql! { scalar; ... }`) onto `EventRing`.
+///
+/// On row present: `status = Ok`, `resource_id = rowset_id` (1x1 rowset), `aux_id = 0`,
+/// `flags = MANDRILL_EVENT_FLAG_SQL_ROWSET`.
+/// On 0 rows: `status = NotFound` (`SqlError::RowAbsent`).
+///
+/// # Safety
+/// `runtime`, `sql_ptr`, and `params_ptr..param_count` must be valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mandrill_sql_query_scalar_async(
+    runtime: *mut MandrillRuntime,
+    pool_id: u64,
+    sql_ptr: *const u8,
+    sql_len: usize,
+    params_ptr: *const MandrillSqlParam,
+    param_count: usize,
+    op_id: u64,
+) -> i32 {
+    // SAFETY: pointer validity guaranteed by caller.
+    unsafe {
+        run_ffi_rt(runtime, MandrillSubsystem::Sql, |rt| {
+            let sql_text = read_utf8(sql_ptr, sql_len)
+                .map_err(|st| (st, "invalid SQL scalar query"))?;
+            let params = read_sql_params(params_ptr, param_count)
+                .map_err(|st| (st, "invalid SQL params"))?;
+            let eff = rt
+                .sql
+                .make_pool_query_scalar_effect(pool_id, sql_text, &params)?;
+            rt.sql.spawn_sql_effect(
+                op_id,
+                MANDRILL_EVENT_FLAG_SQL_ROWSET,
+                eff,
+                |_, rs_id| (rs_id, 0),
+            )
+        })
+    }
+}
+
+/// Submit a non-blocking ordered batch of SQL statements via `SqlClient::batch`
+/// (`sql! { batch; ... }`) onto `EventRing` using `SqlExecSummary` handoff.
+///
+/// # Safety
+/// `runtime`, `statements_ptr..statement_count`, and (when `param_counts_ptr` is non-null)
+/// `param_counts_ptr..statement_count` and `params_ptr..sum(param_counts)` must be valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mandrill_sql_exec_batch_async(
+    runtime: *mut MandrillRuntime,
+    pool_id: u64,
+    statements_ptr: *const MandrillBorrowedSlice,
+    statement_count: usize,
+    params_ptr: *const MandrillSqlParam,
+    param_counts_ptr: *const usize,
+    op_id: u64,
+) -> i32 {
+    // SAFETY: pointer validity guaranteed by caller.
+    unsafe {
+        run_ffi_rt(runtime, MandrillSubsystem::Sql, |rt| {
+            let statements = read_sql_batch_statements(
+                statements_ptr,
+                statement_count,
+                params_ptr,
+                param_counts_ptr,
+            )
+            .map_err(|st| (st, "invalid SQL batch statements"))?;
+            let stmt_count_u64 = u64::try_from(statements.len()).unwrap_or(0);
+            let eff = rt.sql.make_pool_exec_batch_effect(pool_id, &statements)?;
+            rt.sql.spawn_sql_effect(
+                op_id,
+                MANDRILL_EVENT_FLAG_SQL_EXEC_SUMMARY,
+                eff,
+                move |state, summary| {
+                    state.store_exec_summary(op_id, summary);
+                    (summary.rows_affected, stmt_count_u64)
+                },
+            )
+        })
+    }
+}
+
+/// Submit a non-blocking atomic prepared SQL batch onto `EventRing`.
+///
+/// Executes via `PreparedSqlStatementPool`, `PreparedSqlBatchPool`, and `PreparedSqlRowsPool`
+/// (`sql! { prepared_batch; ... }` + `sql! { atomic_batch; ... }`) using `SqlExecSummary`
+/// handoff. Requires the pool to be opened with `prepared_sessions > 0` in
+/// `MandrillSqlPoolOpenConfig`.
+///
+/// # Safety
+/// `runtime`, `statements_ptr..statement_count`, and (when `param_counts_ptr` is non-null)
+/// `param_counts_ptr..statement_count` and `params_ptr..sum(param_counts)` must be valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mandrill_sql_exec_batch_atomic_async(
+    runtime: *mut MandrillRuntime,
+    pool_id: u64,
+    statements_ptr: *const MandrillBorrowedSlice,
+    statement_count: usize,
+    params_ptr: *const MandrillSqlParam,
+    param_counts_ptr: *const usize,
+    op_id: u64,
+) -> i32 {
+    // SAFETY: pointer validity guaranteed by caller.
+    unsafe {
+        run_ffi_rt(runtime, MandrillSubsystem::Sql, |rt| {
+            let statements = read_sql_batch_statements(
+                statements_ptr,
+                statement_count,
+                params_ptr,
+                param_counts_ptr,
+            )
+            .map_err(|st| (st, "invalid SQL atomic batch statements"))?;
+            let stmt_count_u64 = u64::try_from(statements.len()).unwrap_or(0);
+            let eff = rt
+                .sql
+                .make_pool_exec_batch_atomic_effect(pool_id, &statements)?;
+            rt.sql.spawn_sql_effect(
+                op_id,
+                MANDRILL_EVENT_FLAG_SQL_EXEC_SUMMARY,
+                eff,
+                move |state, summary| {
+                    state.store_exec_summary(op_id, summary);
+                    (summary.rows_affected, stmt_count_u64)
+                },
             )
         })
     }

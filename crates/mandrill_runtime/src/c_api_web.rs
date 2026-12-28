@@ -13,7 +13,8 @@ use crate::ffi::{
     write_out_scalar, write_out_str, write_two_out_bytes,
 };
 use crate::http_helpers::{format_headers_text, pack_headers_binary};
-use crate::web;
+use crate::web::{self, WebState};
+use crate::web_subsystems::DashboardConfigInput;
 
 const unsafe fn copy_out_buf(buf: &OutBuf<'_>) -> Result<(), MandrillStatus> {
     if buf.src.is_empty() {
@@ -111,7 +112,7 @@ pub unsafe extern "C" fn mandrill_web_configure(
             if config.is_null() {
                 return Err((MandrillStatus::InvalidArg, "null MandrillWebSecurityConfig"));
             }
-            rt.web.configure(&*config)
+            rt.web.configure(rt, &*config)
         })
     }
 }
@@ -133,7 +134,7 @@ pub unsafe extern "C" fn mandrill_web_generate_csp_header(
     // SAFETY: pointer validity guaranteed by caller.
     unsafe {
         run_ffi_rt(runtime, MandrillSubsystem::Web, |rt| {
-            let (nonce, hdr) = rt.web.generate_csp_header()?;
+            let (nonce, hdr) = rt.web.generate_csp_header(rt)?;
             write_two_out_bytes(
                 &OutBuf {
                     src: nonce.as_bytes(),
@@ -833,7 +834,7 @@ pub unsafe extern "C" fn mandrill_web_configure_policy(
             if config.is_null() {
                 return Err((MandrillStatus::InvalidArg, "null MandrillWebPolicyConfig"));
             }
-            rt.web.configure_policy(&*config)
+            rt.web.configure_policy(rt, &*config)
         })
     }
 }
@@ -1299,6 +1300,570 @@ pub unsafe extern "C" fn mandrill_web_prometheus_stop_loopback(
         run_ffi_rt(runtime, MandrillSubsystem::Web, |rt| {
             rt.web.prometheus_stop_loopback();
             Ok(())
+        })
+    }
+}
+
+// ===========================================================================
+// Feature 3B: Full-Surface `crates/effect_server_web` C-ABI Parity (19 symbols)
+// ===========================================================================
+
+/// Initialize a scoped `LocalePreferences` worker backed strictly by `REGION_WEB`.
+///
+/// # Safety
+/// `runtime` must be valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mandrill_web_i18n_preferences_init(
+    runtime: *mut MandrillRuntime,
+    buffered: u32,
+    maximum_offers: u32,
+    offer_deadline_ms: u64,
+) -> i32 {
+    // SAFETY: pointer validity guaranteed by caller.
+    unsafe {
+        run_ffi_rt(runtime, MandrillSubsystem::Web, |rt| {
+            rt.web
+                .i18n_preferences_init(rt, buffered, maximum_offers, offer_deadline_ms)
+        })
+    }
+}
+
+/// Submit an immutable `(user, locale)` update through `LocalePreferences::submit`.
+///
+/// # Safety
+/// `runtime`, UTF-8 slices, and `out_accepted` must be valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mandrill_web_i18n_preferences_submit(
+    runtime: *mut MandrillRuntime,
+    user_ptr: *const u8,
+    user_len: usize,
+    locale_ptr: *const u8,
+    locale_len: usize,
+    out_accepted: *mut u8,
+) -> i32 {
+    // SAFETY: pointer validity guaranteed by caller.
+    unsafe {
+        run_ffi_rt(runtime, MandrillSubsystem::Web, |rt| {
+            let user = read_utf8(user_ptr, user_len).map_err(|st| (st, "invalid user"))?;
+            let locale = read_utf8(locale_ptr, locale_len).map_err(|st| (st, "invalid locale"))?;
+            let accepted = rt.web.i18n_preferences_submit(user, locale)?;
+            write_out_scalar(out_accepted, u8::from(accepted))
+                .map_err(|st| (st, "null out_accepted"))
+        })
+    }
+}
+
+/// Read protected `LocalePreferences::status()` (last persisted user/locale and failure flag).
+///
+/// # Safety
+/// `runtime` and all output pointers/buffers must be valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mandrill_web_i18n_preferences_status(
+    runtime: *mut MandrillRuntime,
+    out_has_persisted: *mut u8,
+    out_has_failure: *mut u8,
+    out_user_ptr: *mut u8,
+    out_user_cap: usize,
+    out_user_len: *mut usize,
+    out_locale_ptr: *mut u8,
+    out_locale_cap: usize,
+    out_locale_len: *mut usize,
+) -> i32 {
+    // SAFETY: pointer validity guaranteed by caller.
+    unsafe {
+        run_ffi_rt(runtime, MandrillSubsystem::Web, |rt| {
+            let status = rt.web.i18n_preferences_status()?;
+            write_out_scalar(out_has_persisted, u8::from(status.has_persisted))
+                .map_err(|st| (st, "null out_has_persisted"))?;
+            write_out_scalar(out_has_failure, u8::from(status.has_failure))
+                .map_err(|st| (st, "null out_has_failure"))?;
+            write_two_out_bytes(
+                &OutBuf {
+                    src: status.user.as_bytes(),
+                    ptr: out_user_ptr,
+                    cap: out_user_cap,
+                    len: out_user_len,
+                },
+                &OutBuf {
+                    src: status.locale.as_bytes(),
+                    ptr: out_locale_ptr,
+                    cap: out_locale_cap,
+                    len: out_locale_len,
+                },
+            )
+            .map_err(|st| (st, "preferences status output buffer underbudget"))
+        })
+    }
+}
+
+/// Resolve effective UI and formatting cultures with precedence:
+/// explicit override > persisted `LocalePreferences` > `Accept-Language` > default locale.
+///
+/// # Safety
+/// `runtime`, UTF-8 slices, and output buffers must be valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mandrill_web_i18n_resolve_cultures(
+    runtime: *mut MandrillRuntime,
+    user_ptr: *const u8,
+    user_len: usize,
+    accept_language_ptr: *const u8,
+    accept_language_len: usize,
+    explicit_ui_ptr: *const u8,
+    explicit_ui_len: usize,
+    explicit_fmt_ptr: *const u8,
+    explicit_fmt_len: usize,
+    out_ui_ptr: *mut u8,
+    out_ui_cap: usize,
+    out_ui_len: *mut usize,
+    out_fmt_ptr: *mut u8,
+    out_fmt_cap: usize,
+    out_fmt_len: *mut usize,
+) -> i32 {
+    // SAFETY: pointer validity guaranteed by caller.
+    unsafe {
+        run_ffi_rt(runtime, MandrillSubsystem::Web, |rt| {
+            let user = read_utf8(user_ptr, user_len).map_err(|st| (st, "invalid user"))?;
+            let accept = read_utf8(accept_language_ptr, accept_language_len)
+                .map_err(|st| (st, "invalid Accept-Language"))?;
+            let explicit_ui = read_utf8(explicit_ui_ptr, explicit_ui_len)
+                .map_err(|st| (st, "invalid explicit UI locale"))?;
+            let explicit_fmt = read_utf8(explicit_fmt_ptr, explicit_fmt_len)
+                .map_err(|st| (st, "invalid explicit formatting locale"))?;
+            let (ui, fmt) = rt
+                .web
+                .i18n_resolve_cultures(user, accept, explicit_ui, explicit_fmt)?;
+            write_two_out_bytes(
+                &OutBuf {
+                    src: ui.as_bytes(),
+                    ptr: out_ui_ptr,
+                    cap: out_ui_cap,
+                    len: out_ui_len,
+                },
+                &OutBuf {
+                    src: fmt.as_bytes(),
+                    ptr: out_fmt_ptr,
+                    cap: out_fmt_cap,
+                    len: out_fmt_len,
+                },
+            )
+            .map_err(|st| (st, "resolve_cultures output buffer underbudget"))
+        })
+    }
+}
+
+/// Initialize bounded `effect_server_web::admission::SessionAdmission` in `REGION_WEB`.
+///
+/// # Safety
+/// `runtime` must be valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mandrill_web_session_admission_init(
+    runtime: *mut MandrillRuntime,
+    maximum: u32,
+) -> i32 {
+    // SAFETY: pointer validity guaranteed by caller.
+    unsafe {
+        run_ffi_rt(runtime, MandrillSubsystem::Web, |rt| {
+            rt.web.session_admission_init(rt, maximum)
+        })
+    }
+}
+
+/// Acquire one scoped `SessionAdmission` permit, returning its handle ID.
+///
+/// # Safety
+/// `runtime` and `out_session_id` must be valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mandrill_web_session_acquire(
+    runtime: *mut MandrillRuntime,
+    out_session_id: *mut u64,
+) -> i32 {
+    // SAFETY: pointer validity guaranteed by caller.
+    unsafe {
+        run_ffi_rt(runtime, MandrillSubsystem::Web, |rt| {
+            let sid = rt.web.session_acquire()?;
+            write_out_scalar(out_session_id, sid).map_err(|st| (st, "null out_session_id"))
+        })
+    }
+}
+
+/// Release a previously acquired `SessionAdmission` permit handle deterministically.
+///
+/// # Safety
+/// `runtime` must be valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mandrill_web_session_release(
+    runtime: *mut MandrillRuntime,
+    session_id: u64,
+) -> i32 {
+    // SAFETY: pointer validity guaranteed by caller.
+    unsafe {
+        run_ffi_rt(runtime, MandrillSubsystem::Web, |rt| {
+            rt.web.session_release(session_id)
+        })
+    }
+}
+
+/// Read the active live session permit count from `SessionAdmission::active`.
+///
+/// # Safety
+/// `runtime` and `out_active` must be valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mandrill_web_session_active(
+    runtime: *mut MandrillRuntime,
+    out_active: *mut usize,
+) -> i32 {
+    // SAFETY: pointer validity guaranteed by caller.
+    unsafe {
+        run_ffi_rt(runtime, MandrillSubsystem::Web, |rt| {
+            let active = rt.web.session_active()?;
+            write_out_scalar(out_active, active).map_err(|st| (st, "null out_active"))
+        })
+    }
+}
+
+/// Close new session admission and drain active reservations via `SessionAdmission::shutdown`.
+///
+/// # Safety
+/// `runtime` must be valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mandrill_web_session_admission_shutdown(
+    runtime: *mut MandrillRuntime,
+) -> i32 {
+    // SAFETY: pointer validity guaranteed by caller.
+    unsafe {
+        run_ffi_rt(runtime, MandrillSubsystem::Web, |rt| {
+            rt.web.session_admission_shutdown()
+        })
+    }
+}
+
+/// Initialize a `REGION_WEB`-framed rate limiter for `effect_server_web::admission::enforce_rate`.
+///
+/// # Safety
+/// `runtime` must be valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mandrill_web_rate_limit_init(
+    runtime: *mut MandrillRuntime,
+    capacity: u64,
+    period_ms: u64,
+    max_partitions: u32,
+) -> i32 {
+    // SAFETY: pointer validity guaranteed by caller.
+    unsafe {
+        run_ffi_rt(runtime, MandrillSubsystem::Web, |rt| {
+            rt.web.rate_limit_init(rt, capacity, period_ms, max_partitions)
+        })
+    }
+}
+
+/// Evaluate `effect_server_web::admission::enforce_rate` for `(partition, cost, now_utc_ms)`.
+///
+/// # Safety
+/// `runtime`, UTF-8 partition slice, and all output pointers must be valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mandrill_web_rate_limit_enforce(
+    runtime: *mut MandrillRuntime,
+    partition_ptr: *const u8,
+    partition_len: usize,
+    cost: u64,
+    now_utc_ms: i64,
+    out_allowed: *mut u8,
+    out_decision_code: *mut u32,
+    out_remaining: *mut u64,
+    out_retry_after_ms: *mut u64,
+) -> i32 {
+    // SAFETY: pointer validity guaranteed by caller.
+    unsafe {
+        run_ffi_rt(runtime, MandrillSubsystem::Web, |rt| {
+            let partition = read_utf8(partition_ptr, partition_len)
+                .map_err(|st| (st, "invalid rate limit partition"))?;
+            let dec = rt.web.rate_limit_enforce(partition, cost, now_utc_ms)?;
+            write_out_scalar(out_allowed, u8::from(dec.allowed))
+                .map_err(|st| (st, "null out_allowed"))?;
+            write_out_scalar(out_decision_code, dec.decision_code)
+                .map_err(|st| (st, "null out_decision_code"))?;
+            write_out_scalar(out_remaining, dec.remaining)
+                .map_err(|st| (st, "null out_remaining"))?;
+            write_out_scalar(out_retry_after_ms, dec.retry_after_ms)
+                .map_err(|st| (st, "null out_retry_after_ms"))
+        })
+    }
+}
+
+/// Assemble an inert `PreparedWeb` descriptor via `web!` and report compiler-derived hook frame demands.
+///
+/// # Safety
+/// `runtime`, `listen_addr_ptr`, and all output pointers must be valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mandrill_web_application_describe(
+    runtime: *mut MandrillRuntime,
+    listen_addr_ptr: *const u8,
+    listen_addr_len: usize,
+    protocols: u32,
+    out_startup_frames: *mut usize,
+    out_per_request_frames: *mut usize,
+    out_recipe_bytes: *mut usize,
+    out_work_bytes: *mut usize,
+    out_has_static_assets: *mut u8,
+) -> i32 {
+    // SAFETY: pointer validity guaranteed by caller.
+    unsafe {
+        run_ffi_rt(runtime, MandrillSubsystem::Web, |rt| {
+            let listen = read_utf8(listen_addr_ptr, listen_addr_len)
+                .map_err(|st| (st, "invalid listen_addr"))?;
+            let summary = rt.web.application_describe(listen, protocols)?;
+            write_out_scalar(out_startup_frames, summary.startup_recipe_frames)
+                .map_err(|st| (st, "null out_startup_frames"))?;
+            write_out_scalar(out_per_request_frames, summary.per_request_recipe_frames)
+                .map_err(|st| (st, "null out_per_request_frames"))?;
+            write_out_scalar(out_recipe_bytes, summary.recipe_frame_bytes)
+                .map_err(|st| (st, "null out_recipe_bytes"))?;
+            write_out_scalar(out_work_bytes, summary.work_frame_bytes)
+                .map_err(|st| (st, "null out_work_bytes"))?;
+            write_out_scalar(out_has_static_assets, u8::from(summary.has_static_assets))
+                .map_err(|st| (st, "null out_has_static_assets"))
+        })
+    }
+}
+
+/// Configure `effect_server_web::observability::Observability` policy in `REGION_WEB`.
+///
+/// # Safety
+/// `runtime` and `span_name_ptr..span_name_len` must be valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mandrill_web_observability_configure(
+    runtime: *mut MandrillRuntime,
+    enabled: u8,
+    span_name_ptr: *const u8,
+    span_name_len: usize,
+    max_concurrent_spans: u32,
+) -> i32 {
+    // SAFETY: pointer validity guaranteed by caller.
+    unsafe {
+        run_ffi_rt(runtime, MandrillSubsystem::Web, |rt| {
+            let span_name =
+                read_utf8(span_name_ptr, span_name_len).map_err(|st| (st, "invalid span_name"))?;
+            rt.web
+                .observability_configure(rt, enabled != 0, span_name, max_concurrent_spans)
+        })
+    }
+}
+
+/// Inspect active `effect_server_web::observability::Observability` policy status.
+///
+/// # Safety
+/// `runtime` and all output pointers/buffers must be valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mandrill_web_observability_status(
+    runtime: *mut MandrillRuntime,
+    out_enabled: *mut u8,
+    out_max_spans: *mut u32,
+    out_span_name_ptr: *mut u8,
+    out_span_name_cap: usize,
+    out_span_name_len: *mut usize,
+) -> i32 {
+    // SAFETY: pointer validity guaranteed by caller.
+    unsafe {
+        run_ffi_rt(runtime, MandrillSubsystem::Web, |rt| {
+            let (enabled, max_spans, span_name) = rt.web.observability_status();
+            write_out_scalar(out_enabled, u8::from(enabled))
+                .map_err(|st| (st, "null out_enabled"))?;
+            write_out_scalar(out_max_spans, max_spans)
+                .map_err(|st| (st, "null out_max_spans"))?;
+            write_out_str(
+                &span_name,
+                out_span_name_ptr,
+                out_span_name_cap,
+                out_span_name_len,
+            )
+            .map_err(|st| (st, "observability span_name buffer underbudget"))
+        })
+    }
+}
+
+/// Configure `ProtectedDashboard` + `OperatorAccess` + `PreparedDashboardOutput` in `REGION_WEB`.
+///
+/// # Safety
+/// `runtime` and all UTF-8 path/role slices must be valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mandrill_web_dashboard_configure(
+    runtime: *mut MandrillRuntime,
+    page_path_ptr: *const u8,
+    page_path_len: usize,
+    live_path_ptr: *const u8,
+    live_path_len: usize,
+    compat_path_ptr: *const u8,
+    compat_path_len: usize,
+    html_bytes: u64,
+    sse_frame_bytes: u64,
+    max_sessions: u32,
+    required_role_ptr: *const u8,
+    required_role_len: usize,
+) -> i32 {
+    // SAFETY: pointer validity guaranteed by caller.
+    unsafe {
+        run_ffi_rt(runtime, MandrillSubsystem::Web, |rt| {
+            let page_path =
+                read_utf8(page_path_ptr, page_path_len).map_err(|st| (st, "invalid page_path"))?;
+            let live_path =
+                read_utf8(live_path_ptr, live_path_len).map_err(|st| (st, "invalid live_path"))?;
+            let compat_path = read_utf8(compat_path_ptr, compat_path_len)
+                .map_err(|st| (st, "invalid compat_path"))?;
+            let required_role = read_utf8(required_role_ptr, required_role_len)
+                .map_err(|st| (st, "invalid required_role"))?;
+            rt.web.dashboard_configure(
+                rt,
+                &DashboardConfigInput {
+                    page_path,
+                    live_path,
+                    compat_path,
+                    html_bytes,
+                    sse_frame_bytes,
+                    max_sessions,
+                    required_role,
+                },
+            )
+        })
+    }
+}
+
+/// Evaluate `OperatorAccess` role check and capture current `ProtectedDashboard` snapshot + `FRAGMENT_TARGET`.
+///
+/// # Safety
+/// `runtime`, `role_ptr..role_len`, and all output pointers/buffers must be valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mandrill_web_dashboard_check_access(
+    runtime: *mut MandrillRuntime,
+    role_ptr: *const u8,
+    role_len: usize,
+    out_allowed: *mut u8,
+    out_fragment_target_ptr: *mut u8,
+    out_fragment_target_cap: usize,
+    out_fragment_target_len: *mut usize,
+    out_snapshot: *mut MandrillDiagnosticsSnapshot,
+) -> i32 {
+    // SAFETY: pointer validity guaranteed by caller.
+    unsafe {
+        run_ffi_rt(runtime, MandrillSubsystem::Web, |rt| {
+            let role = read_utf8(role_ptr, role_len).map_err(|st| (st, "invalid operator role"))?;
+            let (allowed, target, snap) = rt.web.dashboard_check_access_and_snapshot(role)?;
+            write_out_scalar(out_allowed, u8::from(allowed))
+                .map_err(|st| (st, "null out_allowed"))?;
+            write_out_scalar(out_snapshot, snap).map_err(|st| (st, "null out_snapshot"))?;
+            write_out_str(
+                &target,
+                out_fragment_target_ptr,
+                out_fragment_target_cap,
+                out_fragment_target_len,
+            )
+            .map_err(|st| (st, "dashboard fragment_target buffer underbudget"))
+        })
+    }
+}
+
+/// Evaluate `effect_server_web::database::{readiness, readiness_prepared, sync_panel}` in `REGION_WEB`.
+///
+/// # Safety
+/// `runtime` and all output pointers must be valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mandrill_web_database_status(
+    runtime: *mut MandrillRuntime,
+    pool_id: u64,
+    prepared_readiness: u8,
+    out_ready: *mut u8,
+    out_sync_available: *mut u8,
+    out_cdc_ops: *mut i64,
+    out_main_wal_bytes: *mut u64,
+    out_revert_wal_bytes: *mut u64,
+    out_net_sent_bytes: *mut usize,
+    out_net_recv_bytes: *mut usize,
+) -> i32 {
+    // SAFETY: pointer validity guaranteed by caller.
+    unsafe {
+        run_ffi_rt(runtime, MandrillSubsystem::Web, |rt| {
+            let status = WebState::database_status(rt, pool_id, prepared_readiness != 0)?;
+            write_out_scalar(out_ready, u8::from(status.ready))
+                .map_err(|st| (st, "null out_ready"))?;
+            write_out_scalar(out_sync_available, u8::from(status.sync_available))
+                .map_err(|st| (st, "null out_sync_available"))?;
+            write_out_scalar(out_cdc_ops, status.cdc_operations)
+                .map_err(|st| (st, "null out_cdc_ops"))?;
+            write_out_scalar(out_main_wal_bytes, status.main_wal_bytes)
+                .map_err(|st| (st, "null out_main_wal_bytes"))?;
+            write_out_scalar(out_revert_wal_bytes, status.revert_wal_bytes)
+                .map_err(|st| (st, "null out_revert_wal_bytes"))?;
+            write_out_scalar(out_net_sent_bytes, status.network_sent_bytes)
+                .map_err(|st| (st, "null out_net_sent_bytes"))?;
+            write_out_scalar(out_net_recv_bytes, status.network_received_bytes)
+                .map_err(|st| (st, "null out_net_recv_bytes"))
+        })
+    }
+}
+
+/// Evaluate `effect_server_web::identity::{admitted_stage, verified_bearer, prepared_verified_bearer,
+/// verified_cookie, prepared_verified_cookie}` in `REGION_WEB`.
+///
+/// # Safety
+/// `runtime`, `header_value_ptr..header_value_len`, and `out_admitted` must be valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mandrill_web_identity_stage_check(
+    runtime: *mut MandrillRuntime,
+    stage_kind: u32,
+    max_concurrent: u32,
+    header_bytes: usize,
+    header_value_ptr: *const u8,
+    header_value_len: usize,
+    out_admitted: *mut u8,
+) -> i32 {
+    // SAFETY: pointer validity guaranteed by caller.
+    unsafe {
+        run_ffi_rt(runtime, MandrillSubsystem::Web, |rt| {
+            let header_val = read_utf8(header_value_ptr, header_value_len)
+                .map_err(|st| (st, "invalid identity stage header"))?;
+            let admitted = WebState::identity_stage_check(
+                rt,
+                stage_kind,
+                max_concurrent,
+                header_bytes,
+                header_val,
+            )?;
+            write_out_scalar(out_admitted, u8::from(admitted))
+                .map_err(|st| (st, "null out_admitted"))
+        })
+    }
+}
+
+/// Render escaped HTML (`PreparedHtmlWriter::write_text` + optional trusted prefix/suffix)
+/// strictly into a regional `Buffer<'static>` in `REGION_WEB`.
+///
+/// # Safety
+/// `runtime`, UTF-8 input slices, and output buffer must be valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mandrill_web_render_escaped_html(
+    runtime: *mut MandrillRuntime,
+    prefix_markup_ptr: *const u8,
+    prefix_markup_len: usize,
+    text_ptr: *const u8,
+    text_len: usize,
+    suffix_markup_ptr: *const u8,
+    suffix_markup_len: usize,
+    buffer_bytes: usize,
+    out_ptr: *mut u8,
+    out_cap: usize,
+    out_len: *mut usize,
+) -> i32 {
+    // SAFETY: pointer validity guaranteed by caller.
+    unsafe {
+        run_ffi_rt(runtime, MandrillSubsystem::Web, |rt| {
+            let prefix = read_utf8(prefix_markup_ptr, prefix_markup_len)
+                .map_err(|st| (st, "invalid prefix_markup"))?;
+            let text = read_utf8(text_ptr, text_len).map_err(|st| (st, "invalid text"))?;
+            let suffix = read_utf8(suffix_markup_ptr, suffix_markup_len)
+                .map_err(|st| (st, "invalid suffix_markup"))?;
+            let rendered =
+                WebState::render_escaped_html(rt, prefix, text, suffix, buffer_bytes)?;
+            write_out_str(&rendered, out_ptr, out_cap, out_len)
+                .map_err(|st| (st, "escaped HTML output buffer underbudget"))
         })
     }
 }

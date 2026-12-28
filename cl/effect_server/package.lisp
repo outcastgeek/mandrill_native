@@ -51,6 +51,7 @@
    #:http-request-snapshot-info-remote-addr
    #:http-request-snapshot-info-protocol
    #:http-respond-bytes
+   #:http-respond-with-cookies
    #:ws-send-text
    #:ws-send-bytes
    #:ws-send-ping
@@ -107,6 +108,7 @@
    #:http-request-snapshot-info-remote-addr
    #:http-request-snapshot-info-protocol
    #:http-respond-bytes
+   #:http-respond-with-cookies
    #:ws-send-text
    #:ws-send-bytes
    #:ws-send-ping
@@ -454,6 +456,16 @@
    #:server-on-exit-count
    #:server-drain-on-exit-log
    #:http-respond-with-trailers
+   #:ReplyCookie
+   #:ReplyCookieSameSite
+   #:ReplyCookieSameSiteLax
+   #:ReplyCookieSameSiteStrict
+   #:ReplyCookieSameSiteNone
+   #:reply-cookie-new
+   #:reply-cookie-parse
+   #:reply-cookie-deletion
+   #:reply-cookie-header-value
+   #:http-respond-with-cookies
    #:http-respond-file-path
    #:http-stream-finish-with-trailers
    #:server-validate-body-status

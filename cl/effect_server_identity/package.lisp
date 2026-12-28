@@ -19,9 +19,26 @@
    #:identity-init
    #:identity-init-with-config
    #:identity-init-with-config-v2
+   #:identity-configure-ext
+   #:identity-configure-passkeys
+   #:identity-configure-external-provider
+   #:identity-sign-external-assertion
+   #:identity-configure-browser
    #:identity-config-v2
    #:make-identity-config-v2
    #:identity-keyring-status
+   #:+mandrill-passkey-uv-required+
+   #:+mandrill-passkey-uv-preferred+
+   #:+mandrill-passkey-uv-discouraged+
+   #:+mandrill-lockout-unchanged+
+   #:+mandrill-lockout-enable+
+   #:+mandrill-lockout-disable+
+   #:+mandrill-identity-stage-cookie+
+   #:+mandrill-identity-stage-prepared-cookie+
+   #:+mandrill-identity-stage-selected-bearer+
+   #:+mandrill-identity-stage-prepared-bearer+
+   #:+mandrill-identity-stage-selected-antiforgery+
+   #:+mandrill-identity-stage-authorization+
    #:+mandrill-status-ok+
    #:+mandrill-status-requires-two-factor+
    #:+mandrill-status-missing-capability+
@@ -53,9 +70,26 @@
    #:identity-init
    #:identity-init-with-config
    #:identity-init-with-config-v2
+   #:identity-configure-ext
+   #:identity-configure-passkeys
+   #:identity-configure-external-provider
+   #:identity-sign-external-assertion
+   #:identity-configure-browser
    #:identity-config-v2
    #:make-identity-config-v2
    #:identity-keyring-status
+   #:+mandrill-passkey-uv-required+
+   #:+mandrill-passkey-uv-preferred+
+   #:+mandrill-passkey-uv-discouraged+
+   #:+mandrill-lockout-unchanged+
+   #:+mandrill-lockout-enable+
+   #:+mandrill-lockout-disable+
+   #:+mandrill-identity-stage-cookie+
+   #:+mandrill-identity-stage-prepared-cookie+
+   #:+mandrill-identity-stage-selected-bearer+
+   #:+mandrill-identity-stage-prepared-bearer+
+   #:+mandrill-identity-stage-selected-antiforgery+
+   #:+mandrill-identity-stage-authorization+
    #:+mandrill-status-ok+
    #:+mandrill-status-requires-two-factor+
    #:+mandrill-status-missing-capability+
@@ -446,4 +480,114 @@
    #:identity-personal-data-job
    #:identity-accounts-page-scoped
    #:identity-roles-page-scoped
-   #:identity-render-ui-page))
+   #:identity-render-ui-page
+
+   ;; Feature 4B enums, records, sealed outcomes, configuration, & full workflows (`workflows.lisp`)
+   #:IdentityPasskeyUserVerification
+   #:PasskeyUvRequired
+   #:PasskeyUvPreferred
+   #:PasskeyUvDiscouraged
+   #:IdentityLockoutMutation
+   #:LockoutUnchanged
+   #:LockoutEnable
+   #:LockoutDisable
+   #:IdentityStageKind
+   #:StageCookie
+   #:StagePreparedCookie
+   #:StageSelectedBearer
+   #:StagePreparedBearer
+   #:StageSelectedAntiforgery
+   #:StageAuthorization
+   #:identity-stage-kind-code
+
+   #:IdentityExtConfig
+   #:default-identity-ext-config
+   #:identity-ext-config-allowed-user-name-characters
+   #:identity-ext-config-default-provider
+   #:identity-ext-config-email-confirmation-provider
+   #:identity-ext-config-change-email-provider
+   #:identity-ext-config-password-reset-provider
+   #:identity-ext-config-change-phone-provider
+   #:identity-ext-config-authenticator-provider
+   #:identity-ext-config-authenticator-issuer
+   #:identity-ext-config-token-lifespan-secs
+   #:identity-ext-config-email-claim-type
+   #:identity-ext-config-security-stamp-claim-type
+
+   #:IdentitySnapshotMutation
+   #:default-identity-snapshot-mutation
+   #:identity-snapshot-mutation-expected-revision
+   #:identity-snapshot-mutation-phone
+   #:identity-snapshot-mutation-clear-phone?
+   #:identity-snapshot-mutation-lockout-mode
+   #:identity-snapshot-mutation-reset-access-failed?
+
+   #:IdentityStageCheckRequest
+   #:default-identity-stage-check-request
+   #:identity-stage-req-stage
+   #:identity-stage-req-method
+   #:identity-stage-req-uri
+   #:identity-stage-req-origin
+   #:identity-stage-req-cookie
+   #:identity-stage-req-authorization
+   #:identity-stage-req-csrf
+   #:identity-stage-req-required-policy
+   #:identity-stage-req-max-header-bytes
+
+   ;; Sealed Feature 4B outcome records (raw constructors NOT exported!)
+   #:PasskeyEnrollmentChallenge
+   #:passkey-enrollment-token
+   #:passkey-enrollment-options-json
+   #:IdentityPreferenceDoc
+   #:preference-doc-revision
+   #:preference-doc-payload-json
+   #:IdentityAccountSnapshot
+   #:account-snapshot-revision
+   #:account-snapshot-summary-json
+   #:IdentityDurableReceipt
+   #:durable-receipt-id
+   #:durable-receipt-revision
+   #:IdentityBrowserAntiforgery
+   #:browser-antiforgery-token
+   #:browser-antiforgery-set-cookie
+
+   ;; Feature 4B runtime config, step-up, & workflow `Effect` operations
+   #:identity-configure-ext
+   #:identity-configure-passkeys
+   #:identity-configure-external-provider
+   #:identity-sign-external-assertion
+   #:identity-configure-browser
+   #:identity-step-up-password
+   #:identity-remove-password
+   #:identity-password-recovery-token
+   #:identity-recover-password
+   #:identity-mfa-complete-external-authenticator
+   #:identity-mfa-complete-external-recovery-code
+   #:identity-mfa-complete-registry-factor
+   #:identity-mfa-complete-external-registry-factor
+   #:identity-mfa-pending-factor-providers
+   #:identity-mfa-pending-factor-token
+   #:identity-mfa-reset-authenticator
+   #:identity-mfa-enable-authenticator
+   #:identity-mfa-disable-two-factor
+   #:identity-mfa-regenerate-recovery-codes
+   #:identity-passkey-begin-enrollment
+   #:identity-passkey-enroll
+   #:identity-passkey-remove
+   #:identity-external-login-verified
+   #:identity-external-link
+   #:identity-external-unlink
+   #:identity-set-email
+   #:identity-set-phone-number
+   #:identity-preferences-get
+   #:identity-preferences-put
+   #:identity-account-snapshot
+   #:identity-mutate-account-snapshot
+   #:identity-delete-account
+   #:identity-deliver
+   #:identity-notify
+   #:identity-request-personal-data-job
+   #:identity-browser-issue-antiforgery
+   #:identity-browser-retain-pending
+   #:identity-browser-resume-pending
+   #:identity-stage-check))

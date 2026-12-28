@@ -17,21 +17,27 @@ use crate::abi::{
 };
 use crate::effect_ops::parse_json_value as parse_effect_json;
 use crate::event_ring::StackFmt;
-use crate::ffi::{BridgeResult, RegionalMap, read_slice_utf8};
+use crate::ffi::{BridgeResult, RegionalMap, map_memory_status, read_slice_utf8};
 use crate::http::{WebRequestHooks, WebResponseContext};
 use crate::http_helpers::encode_url_part;
+use crate::memory::REGION_WEB;
 use crate::runtime::{MandrillRuntimeEnv, MandrillRuntimeInner};
 use crate::tokio_ops::await_with_prepared_timeout;
-use crate::web_i18n::I18nSubsystem;
+use crate::web_i18n::{CultureResolveRequest, I18nSubsystem, LocalePreferenceStatus};
 use crate::web_subsystems::{
     AvailabilityHookAction, AvailabilityReportResult, AvailabilitySubsystem, CachedHttpResponse,
-    DiagnosticsSubsystem, MaintenanceSubsystem, OutputCacheError, OutputCacheSubsystem,
-    PrometheusSubsystem,
+    DashboardConfigInput, DashboardSubsystem, DiagnosticsSubsystem, MaintenanceSubsystem,
+    ObservabilitySubsystem, OutputCacheError, OutputCacheSubsystem, PrometheusSubsystem,
+    RateLimitSubsystem, SessionAdmissionSubsystem, WebApplicationSummary, WebDatabaseStatus,
+    WebRateDecision, check_web_database_status, check_web_identity_stage, describe_web_application,
+    render_escaped_html_prepared,
 };
-use effect::memory::{MetadataLock, RegionAllocator};
+use effect::memory::{Allocation, Buffer, Bytes, MetadataLock, RegionAllocator, SlotPool};
 use effect::{
-    Effect, Exit, JsonValue, effect, effect_try_future, effect_try_sync, memory_write,
+    Effect, Exit, JsonValue, effect, effect_try_blocking, effect_try_future, effect_try_sync,
+    memory_write,
 };
+use effect_server::native::axum::Router as AxumRouter;
 use effect_server::native::axum::body::Body;
 use effect_server::native::bytes::Bytes as HttpBytes;
 use effect_server::native::headers::ETag;
@@ -55,10 +61,12 @@ use effect_server_web::security::{
     BrowserDefaults, CorsOrigin, CorsOrigins, CorsPolicy, ForwardedHeader, HstsPolicy,
     MethodOverride, Security, StaticAssets, TrustedForwarding, compute_strong_etag,
 };
-use effect_server_web::{csp, security};
+use effect_server_web::{WebError, csp, security};
+use std::alloc::Layout;
 use std::convert::Infallible;
 use std::fs;
 use std::future::Future;
+use std::io::Read as _;
 use std::net::{IpAddr, SocketAddr};
 use std::num::{NonZeroU64, NonZeroUsize};
 use std::path::{Component, Path, PathBuf};
@@ -71,6 +79,8 @@ const DEFAULT_MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
 const DEFAULT_ZSTD_LEVEL: i32 = 3;
 const MIN_ZSTD_LEVEL: i32 = -7;
 const MAX_ZSTD_LEVEL: i32 = 22;
+const CSP_BUFFER_SLOTS: usize = 4;
+const MIN_CSP_BUFFER_BYTES: usize = 256;
 
 /// Hook implemented by `html.rs` so `mandrill_web_i18n_write_html_sink*` streams
 /// HTML-escaped localized text directly into an active `effect_html` sink.
@@ -151,14 +161,20 @@ pub struct WebState {
     env: Arc<MandrillRuntimeEnv>,
     alloc: Option<RegionAllocator<'static>>,
     sec: MetadataLock<SecurityConfigState>,
+    csp_buffers: MetadataLock<Option<(usize, SlotPool<'static, Buffer<'static>>)>>,
     i18n: I18nSubsystem,
     output_cache: OutputCacheSubsystem,
     maintenance: MaintenanceSubsystem,
     availability: AvailabilitySubsystem,
     diagnostics: DiagnosticsSubsystem,
     prom: PrometheusSubsystem,
+    session_admission: SessionAdmissionSubsystem,
+    rate_limit: RateLimitSubsystem,
+    observability: ObservabilitySubsystem,
+    dashboard: DashboardSubsystem,
     vite: RegionalMap<String, String>,
     html_writer: MetadataLock<Option<Arc<dyn HtmlTextWriter>>>,
+    static_version: std::sync::atomic::AtomicU64,
 }
 
 impl WebState {
@@ -166,6 +182,7 @@ impl WebState {
     pub fn new(env: Arc<MandrillRuntimeEnv>, alloc: Option<RegionAllocator<'static>>) -> Self {
         let i18n_alloc = clone_opt_alloc(alloc.as_ref());
         let prom_alloc = clone_opt_alloc(alloc.as_ref());
+        let session_alloc = clone_opt_alloc(alloc.as_ref());
         Self {
             i18n: I18nSubsystem::new(Arc::clone(&env), i18n_alloc),
             output_cache: OutputCacheSubsystem::new(Arc::clone(&env)),
@@ -173,21 +190,32 @@ impl WebState {
             availability: AvailabilitySubsystem::new(Arc::clone(&env)),
             diagnostics: DiagnosticsSubsystem::new(),
             prom: PrometheusSubsystem::new(Arc::clone(&env), prom_alloc),
+            session_admission: SessionAdmissionSubsystem::new(Arc::clone(&env), session_alloc),
+            rate_limit: RateLimitSubsystem::new(Arc::clone(&env)),
+            observability: ObservabilitySubsystem::new(),
+            dashboard: DashboardSubsystem::new(Arc::clone(&env)),
             env,
             alloc,
             sec: MetadataLock::new(SecurityConfigState::default()),
+            csp_buffers: MetadataLock::new(None),
             vite: RegionalMap::new(),
             html_writer: MetadataLock::new(None),
+            static_version: std::sync::atomic::AtomicU64::new(0),
         }
     }
 
     /// Deterministically tear down all regional `REGION_WEB` handles and background tasks.
     pub fn shutdown(&self) {
+        self.dashboard.shutdown();
+        self.observability.shutdown();
+        self.rate_limit.shutdown();
+        self.session_admission.shutdown();
         self.prom.shutdown();
         self.output_cache.shutdown();
         self.availability.shutdown();
         self.maintenance.shutdown();
         self.i18n.shutdown();
+        self.csp_buffers.with(|slot| *slot = None);
         self.vite.clear_and_release();
     }
 
@@ -198,11 +226,70 @@ impl WebState {
         });
     }
 
+    /// Mount configured `effect_server_web::security::StaticAssets::native()` (`ServeDir`)
+    /// onto an `effect_server::native::axum::Router` when `static_files` is configured.
+    ///
+    /// # Errors
+    /// Returns `ServerError::Configuration` if the configured static prefix is invalid or conflicts.
+    pub fn mount_static_assets(&self, router: AxumRouter) -> Result<AxumRouter, ServerError> {
+        let assets_opt = self
+            .sec
+            .with(|st| st.security.as_ref().and_then(|s| s.static_files.clone()));
+        let Some(assets) = assets_opt else {
+            return Ok(router);
+        };
+        if assets.prefix.as_ref() == "/" {
+            return Err(ServerError::Configuration(
+                "static asset prefix cannot be root '/'".into(),
+            ));
+        }
+        effect_server::Route::validate_literal(&assets.prefix)
+            .map_err(|_| ServerError::Configuration("invalid static asset prefix".into()))?;
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            router.nest_service(&assets.prefix, assets.native())
+        }))
+        .map_err(|_| ServerError::Configuration("native static asset registration conflict".into()))
+    }
+
+    fn prepare_csp_buffer_pool(
+        &self,
+        rt: &MandrillRuntimeInner,
+        min_bytes: usize,
+    ) -> BridgeResult<SlotPool<'static, Buffer<'static>>> {
+        let existing = self.csp_buffers.with(|slot| {
+            slot.as_ref()
+                .filter(|(cap, _)| *cap >= min_bytes)
+                .map(|(_, pool)| pool.try_clone())
+        });
+        if let Some(pool_res) = existing {
+            return pool_res
+                .map_err(|e| (map_memory_status(e), "CSP buffer pool clone refused"));
+        }
+        if rt.memory.allocator(REGION_WEB).is_err() {
+            return Err((MandrillStatus::SubsystemDisabled, "web partition disabled"));
+        }
+        self.csp_buffers.with(|slot| *slot = None);
+        let cap = min_bytes.max(MIN_CSP_BUFFER_BYTES);
+        let pool = rt
+            .memory
+            .buffers(REGION_WEB, CSP_BUFFER_SLOTS, Bytes::new(cap))
+            .map_err(|e| (map_memory_status(e), "CSP regional buffer pool refused"))?;
+        let ret = pool
+            .try_clone()
+            .map_err(|e| (map_memory_status(e), "CSP buffer pool clone refused"))?;
+        self.csp_buffers.with(|slot| *slot = Some((cap, pool)));
+        Ok(ret)
+    }
+
     /// Configure Layer-1 `effect_server_web::security::Security` from legacy 80B struct.
     ///
     /// # Safety
     /// Slices inside `cfg` must be valid for the call duration.
-    pub unsafe fn configure(&self, cfg: &MandrillWebSecurityConfig) -> BridgeResult<()> {
+    pub unsafe fn configure(
+        &self,
+        rt: &MandrillRuntimeInner,
+        cfg: &MandrillWebSecurityConfig,
+    ) -> BridgeResult<()> {
         let mut policy = MandrillWebPolicyConfig::defaults();
         policy.feature_flags = cfg.feature_flags;
         policy.hsts_include_subdomains = 1;
@@ -213,24 +300,62 @@ impl WebState {
         policy.static_dir = cfg.static_dir;
         policy.default_locale = cfg.default_locale;
         // SAFETY: caller guarantees slices in `cfg` are valid.
-        unsafe { self.configure_policy(&policy) }
+        unsafe { self.configure_policy(rt, &policy) }
     }
 
     /// Configure full Layer-1 `effect_server_web::security::Security` from R12 policy struct.
     ///
     /// # Safety
     /// Slices inside `cfg` must be valid for the call duration.
-    pub unsafe fn configure_policy(&self, cfg: &MandrillWebPolicyConfig) -> BridgeResult<()> {
+    pub unsafe fn configure_policy(
+        &self,
+        rt: &MandrillRuntimeInner,
+        cfg: &MandrillWebPolicyConfig,
+    ) -> BridgeResult<()> {
         // SAFETY: caller guarantees slices inside `cfg` are valid.
         let built = unsafe { build_security_state(cfg)? };
-        self.sec.with(|st| {
+        let needed_csp_bytes = built
+            .security
+            .as_ref()
+            .and_then(|s| s.csp.as_ref())
+            .and_then(|c| {
+                let nbytes = if c.needs_nonce() {
+                    ResponseNonce::HEX_NONCE_BYTES
+                } else {
+                    0
+                };
+                c.prepared_header_bytes(nbytes).ok().map(Bytes::get)
+            });
+        if let Some(bytes) = needed_csp_bytes
+            && rt.memory.allocator(REGION_WEB).is_ok()
+        {
+            let _ = self.prepare_csp_buffer_pool(rt, bytes)?;
+        }
+        let static_changed = built
+            .security
+            .as_ref()
+            .and_then(|s| s.static_files.as_ref())
+            .map(|a| (a.prefix.clone(), a.directory.clone(), a.append_index));
+        let prev_static = self.sec.with(|st| {
+            let prev = st
+                .security
+                .as_ref()
+                .and_then(|s| s.static_files.as_ref())
+                .map(|a| (a.prefix.clone(), a.directory.clone(), a.append_index));
             *st = built;
+            prev
         });
+        if prev_static != static_changed {
+            let _ = self
+                .static_version
+                .fetch_add(1, std::sync::atomic::Ordering::Release);
+        }
         Ok(())
     }
 
-    /// Generate a fresh 128-bit CSPRNG `ResponseNonce` and render `Csp::header`.
-    pub fn generate_csp_header(&self) -> BridgeResult<(String, String)> {
+    /// Generate a fresh 128-bit CSPRNG `ResponseNonce` and render `Csp::header_prepared`
+    /// backed by a regional `Buffer<'static>` from `REGION_WEB`.
+    pub fn generate_csp_header(&self, rt: &MandrillRuntimeInner) -> BridgeResult<(String, String)> {
         let nonce = generate_response_nonce()?;
         let csp_opt = self
             .sec
@@ -241,13 +366,22 @@ impl WebState {
                 .map_err(|_| (MandrillStatus::InvalidConfig, "CSP script-src rejects nonce"))?,
             None => build_default_nonce_csp()?,
         };
+        let required = policy
+            .prepared_header_bytes(ResponseNonce::HEX_NONCE_BYTES)
+            .map_err(|_| (MandrillStatus::InvalidConfig, "CSP prepared header sizing failed"))?;
+        let pool = self.prepare_csp_buffer_pool(rt, required.get())?;
+        let mut lease = pool
+            .checkout()
+            .map_err(|e| (map_memory_status(e), "CSP regional buffer checkout refused"))?;
+        lease.clear();
         let hdr = policy
-            .header(Some(&nonce))
-            .map_err(|_| (MandrillStatus::InvalidConfig, "CSP header render failed"))?;
+            .header_prepared(Some(&nonce), lease)
+            .map_err(|_| (MandrillStatus::InvalidConfig, "CSP prepared header render failed"))?;
         let hdr_str = hdr
             .to_str()
             .map_err(|_| (MandrillStatus::InternalDefect, "non-UTF-8 CSP header"))?
             .to_owned();
+        drop(hdr);
         Ok((nonce.as_str().to_owned(), hdr_str))
     }
 
@@ -404,6 +538,162 @@ impl WebState {
         w.write_escaped_text(sink_id, &text)
     }
 
+    pub fn i18n_preferences_init(
+        &self,
+        rt: &MandrillRuntimeInner,
+        buffered: u32,
+        maximum_offers: u32,
+        offer_deadline_ms: u64,
+    ) -> BridgeResult<()> {
+        self.i18n
+            .init_preferences(rt, buffered, maximum_offers, offer_deadline_ms)
+    }
+
+    pub fn i18n_preferences_submit(&self, user: &str, locale: &str) -> BridgeResult<bool> {
+        self.i18n.submit_preference(user, locale)
+    }
+
+    pub fn i18n_preferences_status(&self) -> BridgeResult<LocalePreferenceStatus> {
+        self.i18n.preference_status()
+    }
+
+    pub fn i18n_resolve_cultures(
+        &self,
+        user: &str,
+        accept_language: &str,
+        explicit_ui: &str,
+        explicit_fmt: &str,
+    ) -> BridgeResult<(String, String)> {
+        let default_loc = self.sec.with(|st| st.default_locale.clone());
+        self.i18n.resolve_cultures(&CultureResolveRequest {
+            user,
+            accept_language,
+            explicit_ui,
+            explicit_fmt,
+            default_locale: &default_loc,
+        })
+    }
+
+    // ---- SessionAdmission & RateLimit delegation (`web_subsystems.rs`) ----
+
+    pub fn session_admission_init(
+        &self,
+        rt: &MandrillRuntimeInner,
+        maximum: u32,
+    ) -> BridgeResult<()> {
+        self.session_admission.init(rt, maximum)
+    }
+
+    pub fn session_acquire(&self) -> BridgeResult<u64> {
+        self.session_admission.acquire()
+    }
+
+    pub fn session_release(&self, session_id: u64) -> BridgeResult<()> {
+        self.session_admission.release(session_id)
+    }
+
+    pub fn session_active(&self) -> BridgeResult<usize> {
+        self.session_admission.active()
+    }
+
+    pub fn session_admission_shutdown(&self) -> BridgeResult<()> {
+        self.session_admission.shutdown_admission()
+    }
+
+    pub fn rate_limit_init(
+        &self,
+        rt: &MandrillRuntimeInner,
+        capacity: u64,
+        period_ms: u64,
+        max_partitions: u32,
+    ) -> BridgeResult<()> {
+        self.rate_limit.init(rt, capacity, period_ms, max_partitions)
+    }
+
+    pub fn rate_limit_enforce(
+        &self,
+        partition_key: &str,
+        cost: u64,
+        now_utc_ms: i64,
+    ) -> BridgeResult<WebRateDecision> {
+        self.rate_limit.enforce(partition_key, cost, now_utc_ms)
+    }
+
+    // ---- Application, Observability, Dashboard, Database, Identity, Rendering ----
+
+    pub fn application_describe(
+        &self,
+        listen_addr: &str,
+        protocols: u32,
+    ) -> BridgeResult<WebApplicationSummary> {
+        let has_static = self
+            .sec
+            .with(|st| st.security.as_ref().is_some_and(|s| s.static_files.is_some()));
+        let _mounted = self
+            .mount_static_assets(AxumRouter::new())
+            .map_err(|_| (MandrillStatus::InvalidConfig, "static assets mount validation failed"))?;
+        describe_web_application(&self.env, listen_addr, protocols, has_static)
+    }
+
+    pub fn observability_configure(
+        &self,
+        rt: &MandrillRuntimeInner,
+        enabled: bool,
+        span_name: &str,
+        max_concurrent_spans: u32,
+    ) -> BridgeResult<()> {
+        self.observability
+            .configure(rt, enabled, span_name, max_concurrent_spans)
+    }
+
+    #[must_use]
+    pub fn observability_status(&self) -> (bool, u32, String) {
+        self.observability.status()
+    }
+
+    pub fn dashboard_configure(
+        &self,
+        rt: &MandrillRuntimeInner,
+        cfg: &DashboardConfigInput<'_>,
+    ) -> BridgeResult<()> {
+        self.dashboard.configure(rt, cfg)
+    }
+
+    pub fn dashboard_check_access_and_snapshot(
+        &self,
+        role: &str,
+    ) -> BridgeResult<(bool, String, MandrillDiagnosticsSnapshot)> {
+        self.dashboard.check_access_and_snapshot(role)
+    }
+
+    pub fn database_status(
+        rt: &MandrillRuntimeInner,
+        pool_id: u64,
+        prepared_readiness: bool,
+    ) -> BridgeResult<WebDatabaseStatus> {
+        check_web_database_status(rt, pool_id, prepared_readiness)
+    }
+
+    pub fn identity_stage_check(
+        rt: &MandrillRuntimeInner,
+        stage_kind: u32,
+        max_concurrent: u32,
+        header_bytes: usize,
+        header_value: &str,
+    ) -> BridgeResult<bool> {
+        check_web_identity_stage(rt, stage_kind, max_concurrent, header_bytes, header_value)
+    }
+
+    pub fn render_escaped_html(
+        rt: &MandrillRuntimeInner,
+        prefix_markup: &str,
+        escaped_text: &str,
+        suffix_markup: &str,
+        buffer_bytes: usize,
+    ) -> BridgeResult<String> {
+        render_escaped_html_prepared(rt, prefix_markup, escaped_text, suffix_markup, buffer_bytes)
+    }
+
     // ---- OutputCache & DependentReadThrough delegation (`web_subsystems.rs`) ----
 
     /// Configure regional `OutputCache` + `DependentReadThrough` in `REGION_WEB`.
@@ -538,26 +828,57 @@ impl WebState {
 
     // ---- Vite manifest & RFC 9110 static file serving ----
 
-    /// Load a Vite manifest (`.vite/manifest.json` or `manifest.json`) using `effect::codec!`.
+    /// Load a Vite manifest (`.vite/manifest.json` or `manifest.json`) using `effect_try_blocking!`
+    /// + regional `REGION_WEB` allocation and `effect::codec!`.
     pub fn load_vite_manifest(&self, static_dir: &str) -> BridgeResult<usize> {
         let alloc = self
             .alloc
             .as_ref()
             .ok_or((MandrillStatus::SubsystemDisabled, "web partition disabled"))?;
-        let dir = Path::new(static_dir);
-        let candidate_dot = dir.join(".vite").join("manifest.json");
-        let candidate_root = dir.join("manifest.json");
-        let path = if candidate_dot.is_file() {
-            candidate_dot
-        } else if candidate_root.is_file() {
-            candidate_root
-        } else {
-            return Err((MandrillStatus::NotFound, "Vite manifest.json not found"));
+        let alloc_bg = alloc
+            .try_clone()
+            .map_err(|e| (map_memory_status(e), "web allocator clone refused"))?;
+        let max_bytes = self.sec.with(|st| st.max_body_bytes);
+        let dir = PathBuf::from(static_dir);
+        let read_eff: Effect<Allocation<'static>, (MandrillStatus, &'static str), MandrillRuntimeEnv> =
+            effect_try_blocking! {
+                once;
+                body: move |cancel| {
+                    if cancel.is_requested() {
+                        return Err((MandrillStatus::Cancelled, "Vite manifest read cancelled"));
+                    }
+                    let candidate_dot = dir.join(".vite").join("manifest.json");
+                    let candidate_root = dir.join("manifest.json");
+                    let path = if candidate_dot.is_file() {
+                        candidate_dot
+                    } else if candidate_root.is_file() {
+                        candidate_root
+                    } else {
+                        return Err((MandrillStatus::NotFound, "Vite manifest.json not found"));
+                    };
+                    read_bounded_file_into_region(&path, &alloc_bg, max_bytes, "Vite manifest")
+                },
+                on_error: core::convert::identity,
+            };
+        let buf = match self
+            .env
+            .block_on_framed(&read_eff)
+            .map_err(|e| (map_memory_status(e), "Vite manifest blocking frame refused"))?
+        {
+            Exit::Success(buf) => buf,
+            Exit::Fail(err) => return Err(err),
+            Exit::Interrupted => {
+                return Err((MandrillStatus::Cancelled, "Vite manifest read interrupted"));
+            }
+            Exit::Die(_) | Exit::FinalizationFailed(_) => {
+                return Err((MandrillStatus::InternalDefect, "Vite manifest read defect"));
+            }
         };
-        let raw = fs::read_to_string(&path)
-            .map_err(|_| (MandrillStatus::IoError, "failed reading Vite manifest"))?;
-        let val = parse_effect_json(&raw, 64)
+        let raw = core::str::from_utf8(&buf)
+            .map_err(|_| (MandrillStatus::InvalidArg, "Vite manifest must be valid UTF-8"))?;
+        let val = parse_effect_json(raw, 64)
             .map_err(|_| (MandrillStatus::InvalidArg, "invalid Vite manifest JSON"))?;
+        drop(buf);
         let JsonValue::Object(entries) = val else {
             return Err((MandrillStatus::InvalidArg, "Vite manifest root must be JSON object"));
         };
@@ -591,73 +912,109 @@ impl WebState {
         })
     }
 
-    fn resolve_static_file_path(
-        &self,
-        prefix: &str,
-        root_dir: &str,
-        req_path: &str,
-    ) -> BridgeResult<(PathBuf, PathBuf, PathBuf)> {
-        let base_root = if root_dir.trim().is_empty() {
-            self.sec
-                .with(|st| st.static_dir.clone())
-                .ok_or((MandrillStatus::NotFound, "static_dir not configured"))?
-        } else {
-            PathBuf::from(root_dir)
-        };
-        let rel = strip_static_prefix(prefix, req_path)?;
-        let safe_rel = validate_safe_rel_path(rel)?;
-        let canon_root = fs::canonicalize(&base_root)
-            .map_err(|_| (MandrillStatus::NotFound, "static root dir missing"))?;
-        let canon_file = fs::canonicalize(canon_root.join(&safe_rel))
-            .map_err(|_| (MandrillStatus::NotFound, "static file not found"))?;
-        if !canon_file.starts_with(&canon_root) || !canon_file.is_file() {
-            return Err((MandrillStatus::Forbidden, "static file escapes root"));
-        }
-        Ok((canon_root, safe_rel, canon_file))
-    }
-
-    /// Path-safe RFC 9110 static file reader backed by `StaticAssets::native()`,
-    /// `compute_strong_etag`, `if_none_match_matches`, and `resolve_single_byte_range`.
+    /// Path-safe RFC 9110 static file reader backed by `effect_try_blocking!` (`TokioBlocking`),
+    /// regional `REGION_WEB` allocation, `StaticAssets::native()`, `compute_strong_etag`,
+    /// `if_none_match_matches`, and `resolve_single_byte_range`.
     pub fn read_static_file_full(&self, req: &StaticFileRequest<'_>) -> BridgeResult<StaticFileResult> {
         let StaticFileRequest {
             prefix,
             root_dir,
             req_path,
-            range_hdr,
-            inm_hdr,
-            max_age_secs,
-            immutable,
+            ..
         } = *req;
-        let (canon_root, safe_rel, canon_file) =
-            self.resolve_static_file_path(prefix, root_dir, req_path)?;
-        let bytes =
-            fs::read(&canon_file).map_err(|_| (MandrillStatus::IoError, "static file read error"))?;
-        let total_size = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
-        let etag = compute_strong_etag(&bytes)
-            .map_err(|_| (MandrillStatus::InternalDefect, "ETag computation failed"))?;
-        let etag_str = format_etag_string(&etag)?;
-        let cache_ctl = format_cache_control(max_age_secs, immutable);
-        let mime = resolve_static_mime_via_serve_dir(&self.env, &canon_root, &safe_rel);
-
-        let headers = vec![
-            (String::from("Content-Type"), mime),
-            (String::from("ETag"), etag_str),
-            (String::from("Accept-Ranges"), String::from("bytes")),
-            (String::from("Cache-Control"), cache_ctl),
-        ];
-        if !inm_hdr.trim().is_empty()
-            && if_none_match_matches(inm_hdr, &etag)
-                .map_err(|_| (MandrillStatus::InvalidArg, "invalid If-None-Match header"))?
+        let alloc = self
+            .alloc
+            .as_ref()
+            .ok_or((MandrillStatus::SubsystemDisabled, "web partition disabled"))?;
+        let alloc_bg = alloc
+            .try_clone()
+            .map_err(|e| (map_memory_status(e), "web allocator clone refused"))?;
+        let (base_root, max_bytes) = self.sec.with(|st| {
+            let root = if root_dir.trim().is_empty() {
+                st.static_dir.clone()
+            } else {
+                Some(PathBuf::from(root_dir))
+            };
+            (root, st.max_body_bytes)
+        });
+        let base_root =
+            base_root.ok_or((MandrillStatus::NotFound, "static_dir not configured"))?;
+        let rel = strip_static_prefix(prefix, req_path)?;
+        let safe_rel = validate_safe_rel_path(rel)?;
+        let safe_rel_bg = safe_rel.clone();
+        let read_eff: Effect<
+            (PathBuf, Allocation<'static>),
+            (MandrillStatus, &'static str),
+            MandrillRuntimeEnv,
+        > = effect_try_blocking! {
+            once;
+            body: move |cancel| {
+                if cancel.is_requested() {
+                    return Err((MandrillStatus::Cancelled, "static file read cancelled"));
+                }
+                let canon_root = fs::canonicalize(&base_root)
+                    .map_err(|_| (MandrillStatus::NotFound, "static root dir missing"))?;
+                let canon_file = fs::canonicalize(canon_root.join(&safe_rel_bg))
+                    .map_err(|_| (MandrillStatus::NotFound, "static file not found"))?;
+                if !canon_file.starts_with(&canon_root) || !canon_file.is_file() {
+                    return Err((MandrillStatus::Forbidden, "static file escapes root"));
+                }
+                let buf =
+                    read_bounded_file_into_region(&canon_file, &alloc_bg, max_bytes, "static file")?;
+                Ok((canon_root, buf))
+            },
+            on_error: core::convert::identity,
+        };
+        let (canon_root, buf) = match self
+            .env
+            .block_on_framed(&read_eff)
+            .map_err(|e| (map_memory_status(e), "static file blocking frame refused"))?
         {
-            return Ok(StaticFileResult {
-                status: 304,
-                total_size,
-                headers,
-                body: Vec::new(),
-            });
-        }
-        apply_static_byte_range(range_hdr, &etag, total_size, headers, bytes)
+            Exit::Success(pair) => pair,
+            Exit::Fail(err) => return Err(err),
+            Exit::Interrupted => {
+                return Err((MandrillStatus::Cancelled, "static file read interrupted"));
+            }
+            Exit::Die(_) | Exit::FinalizationFailed(_) => {
+                return Err((MandrillStatus::InternalDefect, "static file read defect"));
+            }
+        };
+        finalize_static_file_response(&self.env, &canon_root, &safe_rel, &buf, req)
     }
+}
+
+fn finalize_static_file_response(
+    env: &Arc<MandrillRuntimeEnv>,
+    canon_root: &Path,
+    safe_rel: &Path,
+    bytes: &[u8],
+    req: &StaticFileRequest<'_>,
+) -> BridgeResult<StaticFileResult> {
+    let total_size = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+    let etag = compute_strong_etag(bytes)
+        .map_err(|_| (MandrillStatus::InternalDefect, "ETag computation failed"))?;
+    let etag_str = format_etag_string(&etag)?;
+    let cache_ctl = format_cache_control(req.max_age_secs, req.immutable);
+    let mime = resolve_static_mime_via_serve_dir(env, canon_root, safe_rel);
+
+    let headers = vec![
+        (String::from("Content-Type"), mime),
+        (String::from("ETag"), etag_str),
+        (String::from("Accept-Ranges"), String::from("bytes")),
+        (String::from("Cache-Control"), cache_ctl),
+    ];
+    if !req.inm_hdr.trim().is_empty()
+        && if_none_match_matches(req.inm_hdr, &etag)
+            .map_err(|_| (MandrillStatus::InvalidArg, "invalid If-None-Match header"))?
+    {
+        return Ok(StaticFileResult {
+            status: 304,
+            total_size,
+            headers,
+            body: Vec::new(),
+        });
+    }
+    apply_static_byte_range(req.range_hdr, &etag, total_size, headers, bytes)
 }
 
 impl WebRequestHooks for WebState {
@@ -800,9 +1157,17 @@ impl WebRequestHooks for WebState {
             ResponseNonce::new(ctx.nonce).ok()
         };
         let secure = self.resolve_secure_transport(ctx.peer_addr, ctx.req_headers);
+        let csp_pool = self
+            .csp_buffers
+            .with(|slot| slot.as_ref().and_then(|(_, pool)| pool.try_clone().ok()));
         let (cors_opt, flags) = self.sec.with(|st| {
             if let Some(sec) = &st.security {
-                let _ = sec.wrap_headers(response.headers_mut(), parsed_nonce.as_ref(), secure);
+                let _ = sec.wrap_headers_with(
+                    response.headers_mut(),
+                    secure,
+                    |csp| render_csp_with_optional_pool(csp_pool.as_ref(), csp, parsed_nonce.as_ref()),
+                    || sec.hsts.map(HstsPolicy::header).transpose(),
+                );
             }
             (
                 st.security.as_ref().and_then(|s| s.cors.clone()),
@@ -821,6 +1186,45 @@ impl WebRequestHooks for WebState {
     fn max_body_bytes(&self) -> usize {
         self.sec.with(|st| st.max_body_bytes)
     }
+
+    fn mount_extra_routes(
+        &self,
+        router: effect_server::native::axum::Router,
+    ) -> effect_server::native::axum::Router {
+        let has_static = self
+            .sec
+            .with(|st| st.security.as_ref().is_some_and(|s| s.static_files.is_some()));
+        if !has_static {
+            return router;
+        }
+        self.mount_static_assets(router.clone()).unwrap_or_else(|_| {
+            self.env.emit_subsystem_log(
+                effect_otel::Level::WARN,
+                "effect_server_web::static",
+                "static asset mount skipped due to route prefix conflict",
+            );
+            router
+        })
+    }
+
+    fn extra_routes_version(&self) -> u64 {
+        self.static_version
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+}
+
+fn render_csp_with_optional_pool(
+    pool_opt: Option<&SlotPool<'static, Buffer<'static>>>,
+    csp: &Csp,
+    nonce: Option<&ResponseNonce>,
+) -> Result<HeaderValue, WebError> {
+    if let Some(pool) = pool_opt
+        && let Ok(mut lease) = pool.checkout()
+    {
+        lease.clear();
+        return csp.header_prepared(nonce, lease);
+    }
+    csp.header(nonce)
 }
 
 // ---------------------------------------------------------------------------
@@ -1654,12 +2058,37 @@ fn build_cached_http_response(cached: CachedHttpResponse) -> http::Response<Body
     resp
 }
 
+fn read_bounded_file_into_region(
+    path: &Path,
+    alloc: &RegionAllocator<'static>,
+    max_bytes: usize,
+    label: &'static str,
+) -> BridgeResult<Allocation<'static>> {
+    let mut file = fs::File::open(path).map_err(|_| (MandrillStatus::IoError, label))?;
+    let meta = file.metadata().map_err(|_| (MandrillStatus::IoError, label))?;
+    let len = usize::try_from(meta.len())
+        .map_err(|_| (MandrillStatus::MemoryUnderbudget, "file length exceeds usize"))?;
+    if len > max_bytes {
+        return Err((MandrillStatus::MemoryUnderbudget, "file exceeds configured max_body_bytes"));
+    }
+    let layout = Layout::array::<u8>(len)
+        .map_err(|_| (MandrillStatus::MemoryUnderbudget, "invalid file buffer layout"))?;
+    let mut buf = alloc
+        .allocate_bytes(layout)
+        .map_err(|e| (map_memory_status(e), "regional file buffer allocation refused"))?;
+    if len > 0 {
+        file.read_exact(&mut buf)
+            .map_err(|_| (MandrillStatus::IoError, label))?;
+    }
+    Ok(buf)
+}
+
 fn apply_static_byte_range(
     range_hdr: &str,
     etag: &ETag,
     total_size: u64,
     mut headers: Vec<(String, String)>,
-    bytes: Vec<u8>,
+    bytes: &[u8],
 ) -> BridgeResult<StaticFileResult> {
     let range_hv = if range_hdr.trim().is_empty() {
         None
@@ -1676,7 +2105,7 @@ fn apply_static_byte_range(
             status: 200,
             total_size,
             headers,
-            body: bytes,
+            body: bytes.to_vec(),
         }),
         ByteRangeOutcome::Partial {
             start,

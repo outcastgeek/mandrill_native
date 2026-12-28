@@ -60,7 +60,9 @@ CERT_PL_CERTS := \
      ../../../../../../../opt/homebrew/Cellar/acl2/8.7_9/libexec/books/arithmetic/rationals.cert \
      ../../../../../../../opt/homebrew/Cellar/acl2/8.7_9/libexec/books/arithmetic/real-listp.cert \
      ../../../../../../../opt/homebrew/Cellar/acl2/8.7_9/libexec/books/arithmetic/realp.cert \
+     ../../../../../../../opt/homebrew/Cellar/acl2/8.7_9/libexec/books/arithmetic/top-with-meta.cert \
      ../../../../../../../opt/homebrew/Cellar/acl2/8.7_9/libexec/books/arithmetic/top.cert \
+     ../../../../../../../opt/homebrew/Cellar/acl2/8.7_9/libexec/books/centaur/bitops/ihsext-basics.cert \
      ../../../../../../../opt/homebrew/Cellar/acl2/8.7_9/libexec/books/centaur/bitops/portcullis.cert \
      ../../../../../../../opt/homebrew/Cellar/acl2/8.7_9/libexec/books/centaur/fty/basetypes.cert \
      ../../../../../../../opt/homebrew/Cellar/acl2/8.7_9/libexec/books/centaur/fty/fixtype.cert \
@@ -77,13 +79,23 @@ CERT_PL_CERTS := \
      ../../../../../../../opt/homebrew/Cellar/acl2/8.7_9/libexec/books/ihs/ihs-doc-topic.cert \
      ../../../../../../../opt/homebrew/Cellar/acl2/8.7_9/libexec/books/ihs/ihs-init.cert \
      ../../../../../../../opt/homebrew/Cellar/acl2/8.7_9/libexec/books/ihs/ihs-theories.cert \
+     ../../../../../../../opt/homebrew/Cellar/acl2/8.7_9/libexec/books/ihs/logops-definitions.cert \
+     ../../../../../../../opt/homebrew/Cellar/acl2/8.7_9/libexec/books/ihs/logops-lemmas.cert \
      ../../../../../../../opt/homebrew/Cellar/acl2/8.7_9/libexec/books/ihs/math-lemmas.cert \
      ../../../../../../../opt/homebrew/Cellar/acl2/8.7_9/libexec/books/ihs/quotient-remainder-lemmas.cert \
      ../../../../../../../opt/homebrew/Cellar/acl2/8.7_9/libexec/books/kestrel/utilities/defmacroq.cert \
      ../../../../../../../opt/homebrew/Cellar/acl2/8.7_9/libexec/books/kestrel/utilities/make-termination-theorem.cert \
+     ../../../../../../../opt/homebrew/Cellar/acl2/8.7_9/libexec/books/meta/meta-plus-equal.cert \
+     ../../../../../../../opt/homebrew/Cellar/acl2/8.7_9/libexec/books/meta/meta-plus-lessp.cert \
+     ../../../../../../../opt/homebrew/Cellar/acl2/8.7_9/libexec/books/meta/meta-times-equal.cert \
+     ../../../../../../../opt/homebrew/Cellar/acl2/8.7_9/libexec/books/meta/meta.cert \
+     ../../../../../../../opt/homebrew/Cellar/acl2/8.7_9/libexec/books/meta/pseudo-termp-lemmas.cert \
+     ../../../../../../../opt/homebrew/Cellar/acl2/8.7_9/libexec/books/meta/term-defuns.cert \
+     ../../../../../../../opt/homebrew/Cellar/acl2/8.7_9/libexec/books/meta/term-lemmas.cert \
      ../../../../../../../opt/homebrew/Cellar/acl2/8.7_9/libexec/books/misc/symbol-print-full-escapes.cert \
      ../../../../../../../opt/homebrew/Cellar/acl2/8.7_9/libexec/books/std/alists/alist-keys.cert \
      ../../../../../../../opt/homebrew/Cellar/acl2/8.7_9/libexec/books/std/basic/arith-equiv-defs.cert \
+     ../../../../../../../opt/homebrew/Cellar/acl2/8.7_9/libexec/books/std/basic/arith-equivs.cert \
      ../../../../../../../opt/homebrew/Cellar/acl2/8.7_9/libexec/books/std/basic/defs.cert \
      ../../../../../../../opt/homebrew/Cellar/acl2/8.7_9/libexec/books/std/basic/inductions.cert \
      ../../../../../../../opt/homebrew/Cellar/acl2/8.7_9/libexec/books/std/basic/maybe-natp.cert \
@@ -137,7 +149,9 @@ CERT_PL_CERTS := \
      ../../../../../../../opt/homebrew/Cellar/acl2/8.7_9/libexec/books/std/util/cons.cert \
      ../../../../../../../opt/homebrew/Cellar/acl2/8.7_9/libexec/books/std/util/da-base.cert \
      ../../../../../../../opt/homebrew/Cellar/acl2/8.7_9/libexec/books/std/util/define.cert \
+     ../../../../../../../opt/homebrew/Cellar/acl2/8.7_9/libexec/books/std/util/defredundant.cert \
      ../../../../../../../opt/homebrew/Cellar/acl2/8.7_9/libexec/books/std/util/defrule.cert \
+     ../../../../../../../opt/homebrew/Cellar/acl2/8.7_9/libexec/books/std/util/defval.cert \
      ../../../../../../../opt/homebrew/Cellar/acl2/8.7_9/libexec/books/std/util/formals.cert \
      ../../../../../../../opt/homebrew/Cellar/acl2/8.7_9/libexec/books/std/util/look-up.cert \
      ../../../../../../../opt/homebrew/Cellar/acl2/8.7_9/libexec/books/std/util/returnspecs.cert \
@@ -260,7 +274,10 @@ CERT_PL_SOURCES := \
      ../../../../../../../opt/homebrew/Cellar/acl2/8.7_9/libexec/books/arithmetic/rationals.lisp \
      ../../../../../../../opt/homebrew/Cellar/acl2/8.7_9/libexec/books/arithmetic/real-listp.lisp \
      ../../../../../../../opt/homebrew/Cellar/acl2/8.7_9/libexec/books/arithmetic/realp.lisp \
+     ../../../../../../../opt/homebrew/Cellar/acl2/8.7_9/libexec/books/arithmetic/top-with-meta.lisp \
      ../../../../../../../opt/homebrew/Cellar/acl2/8.7_9/libexec/books/arithmetic/top.lisp \
+     ../../../../../../../opt/homebrew/Cellar/acl2/8.7_9/libexec/books/centaur/bitops/cert.acl2 \
+     ../../../../../../../opt/homebrew/Cellar/acl2/8.7_9/libexec/books/centaur/bitops/ihsext-basics.lisp \
      ../../../../../../../opt/homebrew/Cellar/acl2/8.7_9/libexec/books/centaur/bitops/package.lsp \
      ../../../../../../../opt/homebrew/Cellar/acl2/8.7_9/libexec/books/centaur/bitops/portcullis.acl2 \
      ../../../../../../../opt/homebrew/Cellar/acl2/8.7_9/libexec/books/centaur/bitops/portcullis.lisp \
@@ -293,13 +310,24 @@ CERT_PL_SOURCES := \
      ../../../../../../../opt/homebrew/Cellar/acl2/8.7_9/libexec/books/ihs/ihs-init.acl2 \
      ../../../../../../../opt/homebrew/Cellar/acl2/8.7_9/libexec/books/ihs/ihs-init.lisp \
      ../../../../../../../opt/homebrew/Cellar/acl2/8.7_9/libexec/books/ihs/ihs-theories.lisp \
+     ../../../../../../../opt/homebrew/Cellar/acl2/8.7_9/libexec/books/ihs/logops-definitions.lisp \
+     ../../../../../../../opt/homebrew/Cellar/acl2/8.7_9/libexec/books/ihs/logops-lemmas.lisp \
      ../../../../../../../opt/homebrew/Cellar/acl2/8.7_9/libexec/books/ihs/math-lemmas.lisp \
      ../../../../../../../opt/homebrew/Cellar/acl2/8.7_9/libexec/books/ihs/quotient-remainder-lemmas.lisp \
      ../../../../../../../opt/homebrew/Cellar/acl2/8.7_9/libexec/books/kestrel/utilities/defmacroq.lisp \
      ../../../../../../../opt/homebrew/Cellar/acl2/8.7_9/libexec/books/kestrel/utilities/make-termination-theorem.lisp \
+     ../../../../../../../opt/homebrew/Cellar/acl2/8.7_9/libexec/books/meta/meta-plus-equal.lisp \
+     ../../../../../../../opt/homebrew/Cellar/acl2/8.7_9/libexec/books/meta/meta-plus-lessp.lisp \
+     ../../../../../../../opt/homebrew/Cellar/acl2/8.7_9/libexec/books/meta/meta-times-equal.acl2 \
+     ../../../../../../../opt/homebrew/Cellar/acl2/8.7_9/libexec/books/meta/meta-times-equal.lisp \
+     ../../../../../../../opt/homebrew/Cellar/acl2/8.7_9/libexec/books/meta/meta.lisp \
+     ../../../../../../../opt/homebrew/Cellar/acl2/8.7_9/libexec/books/meta/pseudo-termp-lemmas.lisp \
+     ../../../../../../../opt/homebrew/Cellar/acl2/8.7_9/libexec/books/meta/term-defuns.lisp \
+     ../../../../../../../opt/homebrew/Cellar/acl2/8.7_9/libexec/books/meta/term-lemmas.lisp \
      ../../../../../../../opt/homebrew/Cellar/acl2/8.7_9/libexec/books/misc/symbol-print-full-escapes.lisp \
      ../../../../../../../opt/homebrew/Cellar/acl2/8.7_9/libexec/books/std/alists/alist-keys.lisp \
      ../../../../../../../opt/homebrew/Cellar/acl2/8.7_9/libexec/books/std/basic/arith-equiv-defs.lisp \
+     ../../../../../../../opt/homebrew/Cellar/acl2/8.7_9/libexec/books/std/basic/arith-equivs.lisp \
      ../../../../../../../opt/homebrew/Cellar/acl2/8.7_9/libexec/books/std/basic/cert.acl2 \
      ../../../../../../../opt/homebrew/Cellar/acl2/8.7_9/libexec/books/std/basic/defs.lisp \
      ../../../../../../../opt/homebrew/Cellar/acl2/8.7_9/libexec/books/std/basic/inductions.lisp \
@@ -359,7 +387,9 @@ CERT_PL_SOURCES := \
      ../../../../../../../opt/homebrew/Cellar/acl2/8.7_9/libexec/books/std/util/cons.lisp \
      ../../../../../../../opt/homebrew/Cellar/acl2/8.7_9/libexec/books/std/util/da-base.lisp \
      ../../../../../../../opt/homebrew/Cellar/acl2/8.7_9/libexec/books/std/util/define.lisp \
+     ../../../../../../../opt/homebrew/Cellar/acl2/8.7_9/libexec/books/std/util/defredundant.lisp \
      ../../../../../../../opt/homebrew/Cellar/acl2/8.7_9/libexec/books/std/util/defrule.lisp \
+     ../../../../../../../opt/homebrew/Cellar/acl2/8.7_9/libexec/books/std/util/defval.lisp \
      ../../../../../../../opt/homebrew/Cellar/acl2/8.7_9/libexec/books/std/util/formals.lisp \
      ../../../../../../../opt/homebrew/Cellar/acl2/8.7_9/libexec/books/std/util/look-up.lisp \
      ../../../../../../../opt/homebrew/Cellar/acl2/8.7_9/libexec/books/std/util/returnspecs.lisp \
@@ -441,11 +471,21 @@ CERT_PL_SOURCES := \
      portcullis.acl2 \
      portcullis.lisp
 
+CERT_PL_USES_GLUCOSE :=
+
+CERT_PL_NON_CMUCL :=
+
+CERT_PL_CCL_ONLY :=
+
+CERT_PL_USES_CPP :=
+
+CERT_PL_NON_SBCL :=
+
 CERT_PL_NON_ACL2R :=
 
-CERT_PL_NON_ALLEGRO :=
+CERT_PL_NON_GCL :=
 
-CERT_PL_USES_STP :=
+CERT_PL_NON_ALLEGRO :=
 
 CERT_PL_ANSI_ONLY :=
 
@@ -453,27 +493,17 @@ CERT_PL_USES_QUICKLISP :=
 
 CERT_PL_NON_ACL2P :=
 
-CERT_PL_USES_ABC :=
-
-CERT_PL_USES_GLUCOSE :=
-
-CERT_PL_NON_CMUCL :=
-
-CERT_PL_CCL_ONLY :=
-
-CERT_PL_USES_SMTLINK :=
+CERT_PL_USES_IPASIR :=
 
 CERT_PL_USES_ACL2R :=
 
+CERT_PL_USES_STP :=
+
+CERT_PL_USES_SMTLINK :=
+
+CERT_PL_USES_ABC :=
+
 CERT_PL_NON_LISPWORKS :=
-
-CERT_PL_NON_GCL :=
-
-CERT_PL_NON_SBCL :=
-
-CERT_PL_USES_IPASIR :=
-
-CERT_PL_USES_CPP :=
 
 ../../../../../../../opt/homebrew/Cellar/acl2/8.7_9/libexec/books/arithmetic-3/bind-free/arithmetic-theory.cert : acl2x = 0
 ../../../../../../../opt/homebrew/Cellar/acl2/8.7_9/libexec/books/arithmetic-3/bind-free/arithmetic-theory.cert : pcert = 0
@@ -843,6 +873,15 @@ CERT_PL_USES_CPP :=
      ../../../../../../../opt/homebrew/Cellar/acl2/8.7_9/libexec/books/arithmetic/realp.lisp
 
 
+../../../../../../../opt/homebrew/Cellar/acl2/8.7_9/libexec/books/arithmetic/top-with-meta.cert : acl2x = 0
+../../../../../../../opt/homebrew/Cellar/acl2/8.7_9/libexec/books/arithmetic/top-with-meta.cert : pcert = 0
+
+../../../../../../../opt/homebrew/Cellar/acl2/8.7_9/libexec/books/arithmetic/top-with-meta.cert : \
+     ../../../../../../../opt/homebrew/Cellar/acl2/8.7_9/libexec/books/arithmetic/top-with-meta.lisp \
+     ../../../../../../../opt/homebrew/Cellar/acl2/8.7_9/libexec/books/arithmetic/top.cert \
+     ../../../../../../../opt/homebrew/Cellar/acl2/8.7_9/libexec/books/meta/meta.cert
+
+
 ../../../../../../../opt/homebrew/Cellar/acl2/8.7_9/libexec/books/arithmetic/top.cert : acl2x = 0
 ../../../../../../../opt/homebrew/Cellar/acl2/8.7_9/libexec/books/arithmetic/top.cert : pcert = 0
 
@@ -856,6 +895,21 @@ CERT_PL_USES_CPP :=
      ../../../../../../../opt/homebrew/Cellar/acl2/8.7_9/libexec/books/arithmetic/inequalities.cert \
      ../../../../../../../opt/homebrew/Cellar/acl2/8.7_9/libexec/books/arithmetic/natp-posp.cert \
      ../../../../../../../opt/homebrew/Cellar/acl2/8.7_9/libexec/books/arithmetic/rationals.cert
+
+
+../../../../../../../opt/homebrew/Cellar/acl2/8.7_9/libexec/books/centaur/bitops/ihsext-basics.cert : acl2x = 0
+../../../../../../../opt/homebrew/Cellar/acl2/8.7_9/libexec/books/centaur/bitops/ihsext-basics.cert : pcert = 0
+
+../../../../../../../opt/homebrew/Cellar/acl2/8.7_9/libexec/books/centaur/bitops/ihsext-basics.cert : \
+     ../../../../../../../opt/homebrew/Cellar/acl2/8.7_9/libexec/books/centaur/bitops/ihsext-basics.lisp \
+     ../../../../../../../opt/homebrew/Cellar/acl2/8.7_9/libexec/books/centaur/bitops/cert.acl2 \
+     ../../../../../../../opt/homebrew/Cellar/acl2/8.7_9/libexec/books/std/basic/arith-equivs.cert \
+     ../../../../../../../opt/homebrew/Cellar/acl2/8.7_9/libexec/books/ihs/quotient-remainder-lemmas.cert \
+     ../../../../../../../opt/homebrew/Cellar/acl2/8.7_9/libexec/books/arithmetic/top-with-meta.cert \
+     ../../../../../../../opt/homebrew/Cellar/acl2/8.7_9/libexec/books/ihs/logops-lemmas.cert \
+     ../../../../../../../opt/homebrew/Cellar/acl2/8.7_9/libexec/books/std/util/defredundant.cert \
+     ../../../../../../../opt/homebrew/Cellar/acl2/8.7_9/libexec/books/ihs/logops-lemmas.cert \
+     ../../../../../../../opt/homebrew/Cellar/acl2/8.7_9/libexec/books/centaur/bitops/portcullis.cert
 
 
 ../../../../../../../opt/homebrew/Cellar/acl2/8.7_9/libexec/books/centaur/bitops/portcullis.cert : acl2x = 0
@@ -1038,6 +1092,40 @@ CERT_PL_USES_CPP :=
      ../../../../../../../opt/homebrew/Cellar/acl2/8.7_9/libexec/books/data-structures/portcullis.cert
 
 
+../../../../../../../opt/homebrew/Cellar/acl2/8.7_9/libexec/books/ihs/logops-definitions.cert : acl2x = 0
+../../../../../../../opt/homebrew/Cellar/acl2/8.7_9/libexec/books/ihs/logops-definitions.cert : pcert = 0
+
+../../../../../../../opt/homebrew/Cellar/acl2/8.7_9/libexec/books/ihs/logops-definitions.cert : \
+     ../../../../../../../opt/homebrew/Cellar/acl2/8.7_9/libexec/books/ihs/logops-definitions.lisp \
+     ../../../../../../../opt/homebrew/Cellar/acl2/8.7_9/libexec/books/ihs/cert.acl2 \
+     ../../../../../../../opt/homebrew/Cellar/acl2/8.7_9/libexec/books/ihs/ihs-init.cert \
+     ../../../../../../../opt/homebrew/Cellar/acl2/8.7_9/libexec/books/ihs/ihs-theories.cert \
+     ../../../../../../../opt/homebrew/Cellar/acl2/8.7_9/libexec/books/std/util/defval.cert \
+     ../../../../../../../opt/homebrew/Cellar/acl2/8.7_9/libexec/books/ihs/math-lemmas.cert \
+     ../../../../../../../opt/homebrew/Cellar/acl2/8.7_9/libexec/books/ihs/quotient-remainder-lemmas.cert \
+     ../../../../../../../opt/homebrew/Cellar/acl2/8.7_9/libexec/books/ihs/basic-definitions.cert \
+     ../../../../../../../opt/homebrew/Cellar/acl2/8.7_9/libexec/books/std/portcullis.cert \
+     ../../../../../../../opt/homebrew/Cellar/acl2/8.7_9/libexec/books/cowles/portcullis.cert \
+     ../../../../../../../opt/homebrew/Cellar/acl2/8.7_9/libexec/books/data-structures/portcullis.cert
+
+
+../../../../../../../opt/homebrew/Cellar/acl2/8.7_9/libexec/books/ihs/logops-lemmas.cert : acl2x = 0
+../../../../../../../opt/homebrew/Cellar/acl2/8.7_9/libexec/books/ihs/logops-lemmas.cert : pcert = 0
+
+../../../../../../../opt/homebrew/Cellar/acl2/8.7_9/libexec/books/ihs/logops-lemmas.cert : \
+     ../../../../../../../opt/homebrew/Cellar/acl2/8.7_9/libexec/books/ihs/logops-lemmas.lisp \
+     ../../../../../../../opt/homebrew/Cellar/acl2/8.7_9/libexec/books/ihs/cert.acl2 \
+     ../../../../../../../opt/homebrew/Cellar/acl2/8.7_9/libexec/books/ihs/ihs-init.cert \
+     ../../../../../../../opt/homebrew/Cellar/acl2/8.7_9/libexec/books/ihs/ihs-theories.cert \
+     ../../../../../../../opt/homebrew/Cellar/acl2/8.7_9/libexec/books/ihs/math-lemmas.cert \
+     ../../../../../../../opt/homebrew/Cellar/acl2/8.7_9/libexec/books/ihs/quotient-remainder-lemmas.cert \
+     ../../../../../../../opt/homebrew/Cellar/acl2/8.7_9/libexec/books/ihs/logops-definitions.cert \
+     ../../../../../../../opt/homebrew/Cellar/acl2/8.7_9/libexec/books/std/util/defrule.cert \
+     ../../../../../../../opt/homebrew/Cellar/acl2/8.7_9/libexec/books/std/portcullis.cert \
+     ../../../../../../../opt/homebrew/Cellar/acl2/8.7_9/libexec/books/cowles/portcullis.cert \
+     ../../../../../../../opt/homebrew/Cellar/acl2/8.7_9/libexec/books/data-structures/portcullis.cert
+
+
 ../../../../../../../opt/homebrew/Cellar/acl2/8.7_9/libexec/books/ihs/math-lemmas.cert : acl2x = 0
 ../../../../../../../opt/homebrew/Cellar/acl2/8.7_9/libexec/books/ihs/math-lemmas.cert : pcert = 0
 
@@ -1084,6 +1172,70 @@ CERT_PL_USES_CPP :=
      ../../../../../../../opt/homebrew/Cellar/acl2/8.7_9/libexec/books/kestrel/utilities/defmacroq.cert
 
 
+../../../../../../../opt/homebrew/Cellar/acl2/8.7_9/libexec/books/meta/meta-plus-equal.cert : acl2x = 0
+../../../../../../../opt/homebrew/Cellar/acl2/8.7_9/libexec/books/meta/meta-plus-equal.cert : pcert = 0
+
+../../../../../../../opt/homebrew/Cellar/acl2/8.7_9/libexec/books/meta/meta-plus-equal.cert : \
+     ../../../../../../../opt/homebrew/Cellar/acl2/8.7_9/libexec/books/meta/meta-plus-equal.lisp \
+     ../../../../../../../opt/homebrew/Cellar/acl2/8.7_9/libexec/books/meta/term-defuns.cert \
+     ../../../../../../../opt/homebrew/Cellar/acl2/8.7_9/libexec/books/meta/term-lemmas.cert
+
+
+../../../../../../../opt/homebrew/Cellar/acl2/8.7_9/libexec/books/meta/meta-plus-lessp.cert : acl2x = 0
+../../../../../../../opt/homebrew/Cellar/acl2/8.7_9/libexec/books/meta/meta-plus-lessp.cert : pcert = 0
+
+../../../../../../../opt/homebrew/Cellar/acl2/8.7_9/libexec/books/meta/meta-plus-lessp.cert : \
+     ../../../../../../../opt/homebrew/Cellar/acl2/8.7_9/libexec/books/meta/meta-plus-lessp.lisp \
+     ../../../../../../../opt/homebrew/Cellar/acl2/8.7_9/libexec/books/meta/term-defuns.cert \
+     ../../../../../../../opt/homebrew/Cellar/acl2/8.7_9/libexec/books/meta/term-lemmas.cert
+
+
+../../../../../../../opt/homebrew/Cellar/acl2/8.7_9/libexec/books/meta/meta-times-equal.cert : acl2x = 0
+../../../../../../../opt/homebrew/Cellar/acl2/8.7_9/libexec/books/meta/meta-times-equal.cert : pcert = 0
+
+../../../../../../../opt/homebrew/Cellar/acl2/8.7_9/libexec/books/meta/meta-times-equal.cert : \
+     ../../../../../../../opt/homebrew/Cellar/acl2/8.7_9/libexec/books/meta/meta-times-equal.lisp \
+     ../../../../../../../opt/homebrew/Cellar/acl2/8.7_9/libexec/books/meta/meta-times-equal.acl2 \
+     ../../../../../../../opt/homebrew/Cellar/acl2/8.7_9/libexec/books/meta/term-defuns.cert \
+     ../../../../../../../opt/homebrew/Cellar/acl2/8.7_9/libexec/books/meta/term-lemmas.cert \
+     ../../../../../../../opt/homebrew/Cellar/acl2/8.7_9/libexec/books/arithmetic/equalities.cert \
+     ../../../../../../../opt/homebrew/Cellar/acl2/8.7_9/libexec/books/cowles/portcullis.cert \
+     ../../../../../../../opt/homebrew/Cellar/acl2/8.7_9/libexec/books/std/portcullis.cert
+
+
+../../../../../../../opt/homebrew/Cellar/acl2/8.7_9/libexec/books/meta/meta.cert : acl2x = 0
+../../../../../../../opt/homebrew/Cellar/acl2/8.7_9/libexec/books/meta/meta.cert : pcert = 0
+
+../../../../../../../opt/homebrew/Cellar/acl2/8.7_9/libexec/books/meta/meta.cert : \
+     ../../../../../../../opt/homebrew/Cellar/acl2/8.7_9/libexec/books/meta/meta.lisp \
+     ../../../../../../../opt/homebrew/Cellar/acl2/8.7_9/libexec/books/meta/meta-plus-equal.cert \
+     ../../../../../../../opt/homebrew/Cellar/acl2/8.7_9/libexec/books/meta/meta-plus-lessp.cert \
+     ../../../../../../../opt/homebrew/Cellar/acl2/8.7_9/libexec/books/meta/meta-times-equal.cert
+
+
+../../../../../../../opt/homebrew/Cellar/acl2/8.7_9/libexec/books/meta/pseudo-termp-lemmas.cert : acl2x = 0
+../../../../../../../opt/homebrew/Cellar/acl2/8.7_9/libexec/books/meta/pseudo-termp-lemmas.cert : pcert = 0
+
+../../../../../../../opt/homebrew/Cellar/acl2/8.7_9/libexec/books/meta/pseudo-termp-lemmas.cert : \
+     ../../../../../../../opt/homebrew/Cellar/acl2/8.7_9/libexec/books/meta/pseudo-termp-lemmas.lisp
+
+
+../../../../../../../opt/homebrew/Cellar/acl2/8.7_9/libexec/books/meta/term-defuns.cert : acl2x = 0
+../../../../../../../opt/homebrew/Cellar/acl2/8.7_9/libexec/books/meta/term-defuns.cert : pcert = 0
+
+../../../../../../../opt/homebrew/Cellar/acl2/8.7_9/libexec/books/meta/term-defuns.cert : \
+     ../../../../../../../opt/homebrew/Cellar/acl2/8.7_9/libexec/books/meta/term-defuns.lisp
+
+
+../../../../../../../opt/homebrew/Cellar/acl2/8.7_9/libexec/books/meta/term-lemmas.cert : acl2x = 0
+../../../../../../../opt/homebrew/Cellar/acl2/8.7_9/libexec/books/meta/term-lemmas.cert : pcert = 0
+
+../../../../../../../opt/homebrew/Cellar/acl2/8.7_9/libexec/books/meta/term-lemmas.cert : \
+     ../../../../../../../opt/homebrew/Cellar/acl2/8.7_9/libexec/books/meta/term-lemmas.lisp \
+     ../../../../../../../opt/homebrew/Cellar/acl2/8.7_9/libexec/books/meta/term-defuns.cert \
+     ../../../../../../../opt/homebrew/Cellar/acl2/8.7_9/libexec/books/meta/pseudo-termp-lemmas.cert
+
+
 ../../../../../../../opt/homebrew/Cellar/acl2/8.7_9/libexec/books/misc/symbol-print-full-escapes.cert : acl2x = 0
 ../../../../../../../opt/homebrew/Cellar/acl2/8.7_9/libexec/books/misc/symbol-print-full-escapes.cert : pcert = 0
 
@@ -1109,6 +1261,17 @@ CERT_PL_USES_CPP :=
      ../../../../../../../opt/homebrew/Cellar/acl2/8.7_9/libexec/books/ihs/basic-definitions.cert \
      ../../../../../../../opt/homebrew/Cellar/acl2/8.7_9/libexec/books/centaur/fty/basetypes.cert \
      ../../../../../../../opt/homebrew/Cellar/acl2/8.7_9/libexec/books/tools/rulesets.cert \
+     ../../../../../../../opt/homebrew/Cellar/acl2/8.7_9/libexec/books/std/portcullis.cert
+
+
+../../../../../../../opt/homebrew/Cellar/acl2/8.7_9/libexec/books/std/basic/arith-equivs.cert : acl2x = 0
+../../../../../../../opt/homebrew/Cellar/acl2/8.7_9/libexec/books/std/basic/arith-equivs.cert : pcert = 0
+
+../../../../../../../opt/homebrew/Cellar/acl2/8.7_9/libexec/books/std/basic/arith-equivs.cert : \
+     ../../../../../../../opt/homebrew/Cellar/acl2/8.7_9/libexec/books/std/basic/arith-equivs.lisp \
+     ../../../../../../../opt/homebrew/Cellar/acl2/8.7_9/libexec/books/std/basic/cert.acl2 \
+     ../../../../../../../opt/homebrew/Cellar/acl2/8.7_9/libexec/books/std/basic/arith-equiv-defs.cert \
+     ../../../../../../../opt/homebrew/Cellar/acl2/8.7_9/libexec/books/std/lists/mfc-utils.cert \
      ../../../../../../../opt/homebrew/Cellar/acl2/8.7_9/libexec/books/std/portcullis.cert
 
 
@@ -1815,6 +1978,16 @@ CERT_PL_USES_CPP :=
      ../../../../../../../opt/homebrew/Cellar/acl2/8.7_9/libexec/books/std/portcullis.cert
 
 
+../../../../../../../opt/homebrew/Cellar/acl2/8.7_9/libexec/books/std/util/defredundant.cert : acl2x = 0
+../../../../../../../opt/homebrew/Cellar/acl2/8.7_9/libexec/books/std/util/defredundant.cert : pcert = 0
+
+../../../../../../../opt/homebrew/Cellar/acl2/8.7_9/libexec/books/std/util/defredundant.cert : \
+     ../../../../../../../opt/homebrew/Cellar/acl2/8.7_9/libexec/books/std/util/defredundant.lisp \
+     ../../../../../../../opt/homebrew/Cellar/acl2/8.7_9/libexec/books/std/util/cert.acl2 \
+     ../../../../../../../opt/homebrew/Cellar/acl2/8.7_9/libexec/books/std/util/support.cert \
+     ../../../../../../../opt/homebrew/Cellar/acl2/8.7_9/libexec/books/std/portcullis.cert
+
+
 ../../../../../../../opt/homebrew/Cellar/acl2/8.7_9/libexec/books/std/util/defrule.cert : acl2x = 0
 ../../../../../../../opt/homebrew/Cellar/acl2/8.7_9/libexec/books/std/util/defrule.cert : pcert = 0
 
@@ -1824,6 +1997,17 @@ CERT_PL_USES_CPP :=
      ../../../../../../../opt/homebrew/Cellar/acl2/8.7_9/libexec/books/xdoc/top.cert \
      ../../../../../../../opt/homebrew/Cellar/acl2/8.7_9/libexec/books/std/util/support.cert \
      ../../../../../../../opt/homebrew/Cellar/acl2/8.7_9/libexec/books/tools/rulesets.cert \
+     ../../../../../../../opt/homebrew/Cellar/acl2/8.7_9/libexec/books/std/portcullis.cert
+
+
+../../../../../../../opt/homebrew/Cellar/acl2/8.7_9/libexec/books/std/util/defval.cert : acl2x = 0
+../../../../../../../opt/homebrew/Cellar/acl2/8.7_9/libexec/books/std/util/defval.cert : pcert = 0
+
+../../../../../../../opt/homebrew/Cellar/acl2/8.7_9/libexec/books/std/util/defval.cert : \
+     ../../../../../../../opt/homebrew/Cellar/acl2/8.7_9/libexec/books/std/util/defval.lisp \
+     ../../../../../../../opt/homebrew/Cellar/acl2/8.7_9/libexec/books/std/util/cert.acl2 \
+     ../../../../../../../opt/homebrew/Cellar/acl2/8.7_9/libexec/books/xdoc/top.cert \
+     ../../../../../../../opt/homebrew/Cellar/acl2/8.7_9/libexec/books/std/util/support.cert \
      ../../../../../../../opt/homebrew/Cellar/acl2/8.7_9/libexec/books/std/portcullis.cert
 
 
@@ -2292,6 +2476,7 @@ models/html-streaming-suspense-proofs.cert : \
      models/cert.acl2 \
      kernels/html-security-kernel.cert \
      ../../../../../../../opt/homebrew/Cellar/acl2/8.7_9/libexec/books/arithmetic-3/bind-free/top.cert \
+     ../../../../../../../opt/homebrew/Cellar/acl2/8.7_9/libexec/books/centaur/bitops/ihsext-basics.cert \
      portcullis.cert
 
 

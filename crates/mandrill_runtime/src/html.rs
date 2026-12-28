@@ -26,10 +26,15 @@ use crate::html_abi::{
 use crate::memory::REGION_HTML;
 use crate::runtime::{MandrillRuntimeEnv, MandrillRuntimeInner};
 use crate::web::HtmlTextWriter;
-use effect::memory::{Buffer, Bytes as MemBytes, MetadataLock, RegionAllocator};
+use effect::memory::{Allocation, Buffer, Bytes as MemBytes, FixedVector, MetadataLock, RegionAllocator};
 use effect::memory_write;
 use effect_html::attrs::{
-    BoolAttr, DynamicAttr, HtmlAttr, NoAttrs, UrlAttr, emit_attrs, is_url_attr_name,
+    BoolAttr, DatastarEventAttr, DynamicAttr, HtmlAttr, NoAttrs, UrlAttr, emit_attrs,
+    is_url_attr_name,
+};
+use effect_html::builder::{
+    HTML_CAP_ALL, HTML_CAP_CSRF, HTML_CAP_DATASTAR, HTML_CAP_LOCALE, HTML_CAP_NONCE,
+    HTML_CAP_NONE, HtmlBuilder, inert_html,
 };
 use effect_html::compose::HtmlWriter;
 use effect_html::datastar::{
@@ -48,12 +53,13 @@ use effect_html::security::{
 use effect_html::sink::{HtmlSink, TrustedHtml};
 use effect_html::tags;
 use effect_html::ui_sdk::UiSdkCspMeta;
+use std::alloc::Layout;
 use std::cell::Cell;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use streaming::{
-    HttpSuspenseSession, LiveHtmlRuntime, ProgressiveSession, SuspenseConfig, SuspenseSession,
-    parse_bool_u32, prepare_live_html_runtime,
+    HttpSuspenseSession, LiveHtmlRuntime, ProgressiveSession, RegionalHtmlBytes, SuspenseConfig,
+    SuspenseSession, parse_bool_u32, prepare_live_html_runtime,
 };
 
 /// Canonical names of all 34 components exported by `effect_html::ui_sdk`.
@@ -172,16 +178,242 @@ fn write_incremental_open_tag(
     append_capped(buffer, max_bytes, b">")
 }
 
-#[derive(Clone)]
-enum PendingAttr {
-    Standard(String, String),
-    Bool(String),
-    Url(String, String),
+const PENDING_ATTR_INITIAL_CAP: usize = 8;
+const PENDING_TEXT_INITIAL_CAP: usize = 256;
+const INLINE_TAG_MAX_BYTES: usize = 32;
+
+/// Immutable exact-fit UTF-8 string carved strictly from `REGION_HTML` (0 bytes when empty).
+pub struct RegionalStr {
+    alloc: Option<Allocation<'static>>,
+}
+
+impl RegionalStr {
+    pub fn from_str(alloc: &RegionAllocator<'static>, text: &str) -> BridgeResult<Self> {
+        if text.is_empty() {
+            return Ok(Self { alloc: None });
+        }
+        let layout = Layout::array::<u8>(text.len())
+            .map_err(|_| (MandrillStatus::InvalidArg, "regional string layout overflow"))?;
+        let mut storage = alloc
+            .allocate_bytes(layout)
+            .map_err(|e| (map_memory_status(e), "REGION_HTML string allocation refused"))?;
+        storage.copy_from_slice(text.as_bytes());
+        Ok(Self {
+            alloc: Some(storage),
+        })
+    }
+
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        self.alloc
+            .as_deref()
+            .and_then(|buf| core::str::from_utf8(buf).ok())
+            .unwrap_or("")
+    }
+
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.alloc.as_deref().map_or(0, <[u8]>::len)
+    }
+}
+
+/// Growable regional byte arena strictly backed by `REGION_HTML` (released on drop).
+struct RegionalByteBuf {
+    alloc: Allocation<'static>,
+    len: usize,
+}
+
+impl RegionalByteBuf {
+    fn with_capacity(alloc: &RegionAllocator<'static>, cap: usize) -> BridgeResult<Self> {
+        let cap = cap.max(1);
+        let layout = Layout::array::<u8>(cap)
+            .map_err(|_| (MandrillStatus::InvalidArg, "HTML attr buffer layout overflow"))?;
+        let storage = alloc
+            .allocate_bytes(layout)
+            .map_err(|e| (map_memory_status(e), "REGION_HTML attr buffer refused"))?;
+        Ok(Self {
+            alloc: storage,
+            len: 0,
+        })
+    }
+
+    fn as_slice(&self) -> &[u8] {
+        self.alloc.get(..self.len).unwrap_or(&[])
+    }
+
+    fn push_str(
+        &mut self,
+        alloc: &RegionAllocator<'static>,
+        text: &str,
+    ) -> BridgeResult<(usize, usize)> {
+        let start = self.len;
+        let bytes = text.as_bytes();
+        let end = start
+            .checked_add(bytes.len())
+            .ok_or((MandrillStatus::MemoryUnderbudget, "HTML attr buffer overflow"))?;
+        if end > self.alloc.len() {
+            let doubled = self.alloc.len().saturating_mul(2);
+            let next_cap = end.max(doubled);
+            let mut grown = Self::with_capacity(alloc, next_cap)?;
+            let old = self.as_slice();
+            if let Some(dst) = grown.alloc.get_mut(..old.len()) {
+                dst.copy_from_slice(old);
+                grown.len = old.len();
+            }
+            *self = grown;
+        }
+        let dst = self
+            .alloc
+            .get_mut(start..end)
+            .ok_or((MandrillStatus::MemoryUnderbudget, "HTML attr buffer overflow"))?;
+        dst.copy_from_slice(bytes);
+        self.len = end;
+        Ok((start, bytes.len()))
+    }
+}
+
+enum PendingTag {
+    Inline(StackFmt<INLINE_TAG_MAX_BYTES>),
+    Regional(RegionalStr),
+}
+
+impl PendingTag {
+    fn new(alloc: &RegionAllocator<'static>, tag: &str) -> BridgeResult<Self> {
+        if tag.len() <= INLINE_TAG_MAX_BYTES {
+            let mut fmt = StackFmt::<INLINE_TAG_MAX_BYTES>::new();
+            memory_write! {
+                into: fmt,
+                format: format_args!("{tag}"),
+            }
+            .map_err(|_| (MandrillStatus::InternalDefect, "HTML tag stack format failed"))?;
+            Ok(Self::Inline(fmt))
+        } else {
+            Ok(Self::Regional(RegionalStr::from_str(alloc, tag)?))
+        }
+    }
+
+    fn as_str(&self) -> &str {
+        match self {
+            Self::Inline(fmt) => fmt.as_str(),
+            Self::Regional(reg) => reg.as_str(),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum PendingAttrKind {
+    Standard,
+    Bool,
+    Url,
+    DatastarEvent,
+}
+
+#[derive(Clone, Copy)]
+struct PendingAttrSpan {
+    kind: PendingAttrKind,
+    name_start: usize,
+    name_len: usize,
+    val_start: usize,
+    val_len: usize,
 }
 
 struct PendingOpenTag {
-    tag: String,
-    attrs: Vec<PendingAttr>,
+    tag: PendingTag,
+    attr_bytes: Option<RegionalByteBuf>,
+    attrs: Option<FixedVector<'static, PendingAttrSpan>>,
+}
+
+impl PendingOpenTag {
+    fn new(alloc: &RegionAllocator<'static>, tag: &str) -> BridgeResult<Self> {
+        Ok(Self {
+            tag: PendingTag::new(alloc, tag)?,
+            attr_bytes: None,
+            attrs: None,
+        })
+    }
+
+    fn push_attr(
+        &mut self,
+        alloc: &RegionAllocator<'static>,
+        kind: PendingAttrKind,
+        name: &str,
+        value: &str,
+    ) -> BridgeResult<()> {
+        let needed = name.len().saturating_add(value.len());
+        if self.attr_bytes.is_none() {
+            let init_cap = needed.max(PENDING_TEXT_INITIAL_CAP);
+            self.attr_bytes = Some(RegionalByteBuf::with_capacity(alloc, init_cap)?);
+        }
+        let Some(buf) = self.attr_bytes.as_mut() else {
+            return Err((MandrillStatus::InternalDefect, "HTML attr buffer missing"));
+        };
+        let (name_start, name_len) = buf.push_str(alloc, name)?;
+        let (val_start, val_len) = if value.is_empty() {
+            (0, 0)
+        } else {
+            buf.push_str(alloc, value)?
+        };
+        push_attr_span(
+            &mut self.attrs,
+            alloc,
+            PendingAttrSpan {
+                kind,
+                name_start,
+                name_len,
+                val_start,
+                val_len,
+            },
+        )
+    }
+}
+
+fn push_attr_span(
+    attrs: &mut Option<FixedVector<'static, PendingAttrSpan>>,
+    alloc: &RegionAllocator<'static>,
+    span: PendingAttrSpan,
+) -> BridgeResult<()> {
+    if attrs.is_none() {
+        let cloned = alloc
+            .try_clone()
+            .map_err(|e| (map_memory_status(e), "REGION_HTML allocator clone refused"))?;
+        let vec = FixedVector::prepare(cloned, PENDING_ATTR_INITIAL_CAP)
+            .map_err(|e| (map_memory_status(e), "REGION_HTML attr vector refused"))?;
+        *attrs = Some(vec);
+    }
+    if let Some(vec) = attrs.as_mut()
+        && vec.len() == vec.capacity()
+    {
+        let next_cap = vec
+            .capacity()
+            .checked_mul(2)
+            .ok_or((MandrillStatus::MemoryUnderbudget, "HTML attr vector overflow"))?;
+        let cloned = alloc
+            .try_clone()
+            .map_err(|e| (map_memory_status(e), "REGION_HTML allocator clone refused"))?;
+        let mut grown = FixedVector::prepare(cloned, next_cap)
+            .map_err(|e| (map_memory_status(e), "REGION_HTML attr vector growth refused"))?;
+        for &item in vec.as_slice() {
+            grown
+                .push(item)
+                .map_err(|_| (MandrillStatus::NoSlot, "HTML attr vector growth full"))?;
+        }
+        *vec = grown;
+    }
+    let Some(vec) = attrs.as_mut() else {
+        return Err((MandrillStatus::InternalDefect, "HTML attr vector missing"));
+    };
+    vec.push(span)
+        .map_err(|_| (MandrillStatus::NoSlot, "HTML attr vector full"))
+}
+
+/// Parameters for `HtmlState::sink_builder_script_src`.
+pub struct BuilderScriptSrc<'a> {
+    pub sink_id: u64,
+    pub caps: u32,
+    pub nonce: &'a str,
+    pub src: &'a str,
+    pub is_module: u32,
+    pub defer: u32,
 }
 
 struct LiveHtmlSink {
@@ -257,70 +489,156 @@ impl LocalizedCatalog<LocalizedLookup<'_>> for RuntimeLocalizedCatalog<'_> {
     }
 }
 
-struct PendingAttrList<'a>(&'a [PendingAttr]);
+struct PendingAttrList<'a> {
+    bytes: &'a [u8],
+    spans: &'a [PendingAttrSpan],
+}
+
+impl<'a> PendingAttrList<'a> {
+    fn slice_str(&self, start: usize, len: usize) -> &'a str {
+        if len == 0 {
+            return "";
+        }
+        let end = start.saturating_add(len);
+        self.bytes
+            .get(start..end)
+            .and_then(|b| core::str::from_utf8(b).ok())
+            .unwrap_or("")
+    }
+}
 
 impl HtmlAttr for PendingAttrList<'_> {
     fn emit_non_merged(&self, sink: &mut HtmlSink<'_>) {
-        for attr in self.0 {
-            match attr {
-                PendingAttr::Standard(k, v) => {
-                    DynamicAttr { name: k, value: v }.emit_non_merged(sink);
+        for span in self.spans {
+            let name = self.slice_str(span.name_start, span.name_len);
+            let value = self.slice_str(span.val_start, span.val_len);
+            match span.kind {
+                PendingAttrKind::Standard => {
+                    DynamicAttr { name, value }.emit_non_merged(sink);
                 }
-                PendingAttr::Bool(k) => BoolAttr { name: k, enabled: true }.emit_non_merged(sink),
-                PendingAttr::Url(k, v) => UrlAttr { name: k, url: v }.emit_non_merged(sink),
+                PendingAttrKind::Bool => {
+                    BoolAttr {
+                        name,
+                        enabled: true,
+                    }
+                    .emit_non_merged(sink);
+                }
+                PendingAttrKind::Url => {
+                    UrlAttr { name, url: value }.emit_non_merged(sink);
+                }
+                PendingAttrKind::DatastarEvent => {
+                    DatastarEventAttr {
+                        event: name,
+                        expr: value,
+                    }
+                    .emit_non_merged(sink);
+                }
             }
         }
     }
 
     fn has_class(&self) -> bool {
-        self.0.iter().any(|a| match a {
-            PendingAttr::Standard(k, v) => DynamicAttr { name: k, value: v }.has_class(),
-            PendingAttr::Bool(_) | PendingAttr::Url(_, _) => false,
+        self.spans.iter().any(|s| match s.kind {
+            PendingAttrKind::Standard => DynamicAttr {
+                name: self.slice_str(s.name_start, s.name_len),
+                value: self.slice_str(s.val_start, s.val_len),
+            }
+            .has_class(),
+            PendingAttrKind::Bool | PendingAttrKind::Url | PendingAttrKind::DatastarEvent => false,
         })
     }
 
     fn emit_class_parts(&self, sink: &mut HtmlSink<'_>, first: &mut bool) {
-        for attr in self.0 {
-            if let PendingAttr::Standard(k, v) = attr {
-                DynamicAttr { name: k, value: v }.emit_class_parts(sink, first);
+        for s in self.spans {
+            if matches!(s.kind, PendingAttrKind::Standard) {
+                DynamicAttr {
+                    name: self.slice_str(s.name_start, s.name_len),
+                    value: self.slice_str(s.val_start, s.val_len),
+                }
+                .emit_class_parts(sink, first);
             }
         }
     }
 
     fn has_style(&self) -> bool {
-        self.0.iter().any(|a| match a {
-            PendingAttr::Standard(k, v) => DynamicAttr { name: k, value: v }.has_style(),
-            PendingAttr::Bool(_) | PendingAttr::Url(_, _) => false,
+        self.spans.iter().any(|s| match s.kind {
+            PendingAttrKind::Standard => DynamicAttr {
+                name: self.slice_str(s.name_start, s.name_len),
+                value: self.slice_str(s.val_start, s.val_len),
+            }
+            .has_style(),
+            PendingAttrKind::Bool | PendingAttrKind::Url | PendingAttrKind::DatastarEvent => false,
         })
     }
 
     fn emit_style_parts(&self, sink: &mut HtmlSink<'_>, first: &mut bool) {
-        for attr in self.0 {
-            if let PendingAttr::Standard(k, v) = attr {
-                DynamicAttr { name: k, value: v }.emit_style_parts(sink, first);
+        for s in self.spans {
+            if matches!(s.kind, PendingAttrKind::Standard) {
+                DynamicAttr {
+                    name: self.slice_str(s.name_start, s.name_len),
+                    value: self.slice_str(s.val_start, s.val_len),
+                }
+                .emit_style_parts(sink, first);
             }
         }
     }
 
     fn has_datastar_events(&self) -> bool {
-        self.0.iter().any(|a| match a {
-            PendingAttr::Standard(k, v) => DynamicAttr { name: k, value: v }.has_datastar_events(),
-            PendingAttr::Bool(_) | PendingAttr::Url(_, _) => false,
+        self.spans.iter().any(|s| match s.kind {
+            PendingAttrKind::Standard => DynamicAttr {
+                name: self.slice_str(s.name_start, s.name_len),
+                value: self.slice_str(s.val_start, s.val_len),
+            }
+            .has_datastar_events(),
+            PendingAttrKind::DatastarEvent => DatastarEventAttr {
+                event: self.slice_str(s.name_start, s.name_len),
+                expr: self.slice_str(s.val_start, s.val_len),
+            }
+            .has_datastar_events(),
+            PendingAttrKind::Bool | PendingAttrKind::Url => false,
         })
     }
 
     fn visit_event_names(&self, visitor: &mut dyn FnMut(&str)) {
-        for attr in self.0 {
-            if let PendingAttr::Standard(k, v) = attr {
-                DynamicAttr { name: k, value: v }.visit_event_names(visitor);
+        for s in self.spans {
+            match s.kind {
+                PendingAttrKind::Standard => {
+                    DynamicAttr {
+                        name: self.slice_str(s.name_start, s.name_len),
+                        value: self.slice_str(s.val_start, s.val_len),
+                    }
+                    .visit_event_names(visitor);
+                }
+                PendingAttrKind::DatastarEvent => {
+                    DatastarEventAttr {
+                        event: self.slice_str(s.name_start, s.name_len),
+                        expr: self.slice_str(s.val_start, s.val_len),
+                    }
+                    .visit_event_names(visitor);
+                }
+                PendingAttrKind::Bool | PendingAttrKind::Url => {}
             }
         }
     }
 
     fn emit_event_parts(&self, event: &str, sink: &mut HtmlSink<'_>, first: &mut bool) {
-        for attr in self.0 {
-            if let PendingAttr::Standard(k, v) = attr {
-                DynamicAttr { name: k, value: v }.emit_event_parts(event, sink, first);
+        for s in self.spans {
+            match s.kind {
+                PendingAttrKind::Standard => {
+                    DynamicAttr {
+                        name: self.slice_str(s.name_start, s.name_len),
+                        value: self.slice_str(s.val_start, s.val_len),
+                    }
+                    .emit_event_parts(event, sink, first);
+                }
+                PendingAttrKind::DatastarEvent => {
+                    DatastarEventAttr {
+                        event: self.slice_str(s.name_start, s.name_len),
+                        expr: self.slice_str(s.val_start, s.val_len),
+                    }
+                    .emit_event_parts(event, sink, first);
+                }
+                PendingAttrKind::Bool | PendingAttrKind::Url => {}
             }
         }
     }
@@ -336,18 +654,25 @@ impl LiveHtmlSink {
             return Ok(());
         };
         let cp = self.buffer.len();
-        let attrs = PendingAttrList(&open.attrs);
-        let res = if let Some(raw_tag) = raw_or_legacy_open_tag(&open.tag) {
+        let tag_str = open.tag.as_str();
+        let attrs = PendingAttrList {
+            bytes: open
+                .attr_bytes
+                .as_ref()
+                .map_or(&[][..], RegionalByteBuf::as_slice),
+            spans: open.attrs.as_ref().map_or(&[][..], FixedVector::as_slice),
+        };
+        let res = if let Some(raw_tag) = raw_or_legacy_open_tag(tag_str) {
             write_incremental_open_tag(&mut self.buffer, self.max_bytes, raw_tag, &attrs)
         } else {
             let mut sink = HtmlSink::writing_capped(&mut self.buffer, self.max_bytes);
-            if let Some(void_el) = void_tag_builder(&open.tag) {
+            if let Some(void_el) = void_tag_builder(tag_str) {
                 void_el.attrs(attrs).render_into(&mut sink);
-            } else if eq_ascii_ci(&open.tag, "title") {
+            } else if eq_ascii_ci(tag_str, "title") {
                 let el = tags::title().attrs(attrs);
                 HtmlWriter::new(&mut sink).write_open_tag_only(&el);
             } else {
-                HtmlWriter::new(&mut sink).write_custom_open_tag_only(&open.tag, &attrs);
+                HtmlWriter::new(&mut sink).write_custom_open_tag_only(tag_str, &attrs);
             }
             sink.finish().map(|_| ()).map_err(map_html_err)
         };
@@ -405,6 +730,13 @@ impl HtmlState {
             Some(alloc) => Ok(alloc),
             None => Err((MandrillStatus::SubsystemDisabled, "html partition disabled")),
         }
+    }
+
+    /// Fallibly clone the `REGION_HTML` allocator for bounded C-ABI scratch vectors.
+    pub fn clone_html_alloc(&self) -> BridgeResult<RegionAllocator<'static>> {
+        self.html_alloc()?
+            .try_clone()
+            .map_err(|e| (map_memory_status(e), "REGION_HTML allocator clone refused"))
     }
 
     fn with_sink_mut<T>(
@@ -565,12 +897,10 @@ impl HtmlState {
         if !is_valid_html_tag(tag) {
             return Err((MandrillStatus::ProtocolError, "invalid HTML5 tag name"));
         }
+        let alloc = self.html_alloc()?;
         self.with_sink_mut(sink_id, |sink| {
             sink.flush_pending()?;
-            sink.pending = Some(PendingOpenTag {
-                tag: tag.to_owned(),
-                attrs: Vec::new(),
-            });
+            sink.pending = Some(PendingOpenTag::new(alloc, tag)?);
             Ok(())
         })
     }
@@ -582,13 +912,12 @@ impl HtmlState {
         if is_url_attr_name(name) && !is_safe_url(value) {
             return Err((MandrillStatus::ProtocolError, "unsafe URL attribute rejected"));
         }
+        let alloc = self.html_alloc()?;
         self.with_sink_mut(sink_id, |sink| {
             let Some(open) = sink.pending.as_mut() else {
                 return Err((MandrillStatus::ProtocolError, "attribute outside open tag"));
             };
-            open.attrs
-                .push(PendingAttr::Standard(name.to_owned(), value.to_owned()));
-            Ok(())
+            open.push_attr(alloc, PendingAttrKind::Standard, name, value)
         })
     }
 
@@ -596,12 +925,12 @@ impl HtmlState {
         if !is_valid_html_attr(name) {
             return Err((MandrillStatus::ProtocolError, "invalid boolean HTML attribute"));
         }
+        let alloc = self.html_alloc()?;
         self.with_sink_mut(sink_id, |sink| {
             let Some(open) = sink.pending.as_mut() else {
                 return Err((MandrillStatus::ProtocolError, "bool attr outside open tag"));
             };
-            open.attrs.push(PendingAttr::Bool(name.to_owned()));
-            Ok(())
+            open.push_attr(alloc, PendingAttrKind::Bool, name, "")
         })
     }
 
@@ -609,14 +938,173 @@ impl HtmlState {
         if !is_valid_html_attr(name) || url.as_bytes().contains(&0) || !is_safe_url(url) {
             return Err((MandrillStatus::ProtocolError, "unsafe URL attribute rejected"));
         }
+        let alloc = self.html_alloc()?;
         self.with_sink_mut(sink_id, |sink| {
             let Some(open) = sink.pending.as_mut() else {
                 return Err((MandrillStatus::ProtocolError, "URL attr outside open tag"));
             };
-            open.attrs
-                .push(PendingAttr::Url(name.to_owned(), url.to_owned()));
-            Ok(())
+            open.push_attr(alloc, PendingAttrKind::Url, name, url)
         })
+    }
+
+    // -----------------------------------------------------------------------
+    // Capability-Typed `effect_html::builder::HtmlBuilder<CAPS>` Operations
+    // -----------------------------------------------------------------------
+
+    /// Render inert escaped text using `effect_html::builder::inert_html()` (`HTML_CAP_NONE`).
+    pub fn sink_builder_inert_text(&self, sink_id: u64, text: &str) -> BridgeResult<()> {
+        let _inert = inert_html().narrow::<HTML_CAP_NONE>();
+        self.with_sink_mut(sink_id, |sink| {
+            sink.with_sink(|s| html! { (text) }.render_into(s))
+        })
+    }
+
+    /// Render `HtmlBuilder::csp_nonce_meta()` into `sink_id` (requires `HTML_CAP_NONCE`).
+    pub fn sink_builder_csp_nonce_meta(
+        &self,
+        sink_id: u64,
+        caps: u32,
+        nonce: &str,
+    ) -> BridgeResult<()> {
+        require_builder_cap(caps, HTML_CAP_NONCE)?;
+        let builder = HtmlBuilder::<HTML_CAP_NONCE>::from_parts(Some(nonce), None, None, None)
+            .map_err(map_html_err)?;
+        self.with_sink_mut(sink_id, |sink| {
+            sink.with_sink(|s| builder.csp_nonce_meta().render_into(s))
+        })
+    }
+
+    /// Render `HtmlBuilder::script_src()` into `sink_id` (requires `HTML_CAP_NONCE`).
+    pub fn sink_builder_script_src(&self, req: &BuilderScriptSrc<'_>) -> BridgeResult<()> {
+        require_builder_cap(req.caps, HTML_CAP_NONCE)?;
+        let is_module = parse_bool_u32(req.is_module, "is_module")?;
+        let defer = parse_bool_u32(req.defer, "defer")?;
+        let builder = HtmlBuilder::<HTML_CAP_NONCE>::from_parts(Some(req.nonce), None, None, None)
+            .map_err(map_html_err)?;
+        self.with_sink_mut(req.sink_id, |sink| {
+            sink.with_sink(|s| builder.script_src(req.src, is_module, defer).render_into(s))
+        })
+    }
+
+    /// Render `HtmlBuilder::inline_script()` into `sink_id` (requires `HTML_CAP_NONCE`).
+    pub fn sink_builder_inline_script(
+        &self,
+        sink_id: u64,
+        caps: u32,
+        nonce: &str,
+        code: &str,
+    ) -> BridgeResult<()> {
+        require_builder_cap(caps, HTML_CAP_NONCE)?;
+        let builder = HtmlBuilder::<HTML_CAP_NONCE>::from_parts(Some(nonce), None, None, None)
+            .map_err(map_html_err)?;
+        self.with_sink_mut(sink_id, |sink| {
+            sink.with_sink(|s| builder.inline_script(code).render_into(s))
+        })
+    }
+
+    /// Render `HtmlBuilder::inline_style()` into `sink_id` (requires `HTML_CAP_NONCE`).
+    pub fn sink_builder_inline_style(
+        &self,
+        sink_id: u64,
+        caps: u32,
+        nonce: &str,
+        css: &str,
+    ) -> BridgeResult<()> {
+        require_builder_cap(caps, HTML_CAP_NONCE)?;
+        let builder = HtmlBuilder::<HTML_CAP_NONCE>::from_parts(Some(nonce), None, None, None)
+            .map_err(map_html_err)?;
+        self.with_sink_mut(sink_id, |sink| {
+            sink.with_sink(|s| builder.inline_style(css).render_into(s))
+        })
+    }
+
+    /// Render `HtmlBuilder::csrf_hidden_input()` into `sink_id` (requires `HTML_CAP_CSRF`).
+    pub fn sink_builder_csrf_hidden_input(
+        &self,
+        sink_id: u64,
+        caps: u32,
+        field_name: &str,
+        token: &str,
+    ) -> BridgeResult<()> {
+        require_builder_cap(caps, HTML_CAP_CSRF)?;
+        let builder = HtmlBuilder::<HTML_CAP_CSRF>::from_parts(
+            None,
+            None,
+            Some(field_name),
+            Some(token),
+        )
+        .map_err(map_html_err)?;
+        self.with_sink_mut(sink_id, |sink| {
+            sink.with_sink(|s| builder.csrf_hidden_input().render_into(s))
+        })
+    }
+
+    /// Emit escaped `HtmlBuilder::locale()` into `sink_id` (requires `HTML_CAP_LOCALE`).
+    pub fn sink_builder_write_locale(
+        &self,
+        sink_id: u64,
+        caps: u32,
+        locale: &str,
+    ) -> BridgeResult<()> {
+        require_builder_cap(caps, HTML_CAP_LOCALE)?;
+        let builder = HtmlBuilder::<HTML_CAP_LOCALE>::from_parts(None, Some(locale), None, None)
+            .map_err(map_html_err)?;
+        let loc = builder.locale();
+        self.with_sink_mut(sink_id, |sink| {
+            sink.with_sink(|s| html! { (loc) }.render_into(s))
+        })
+    }
+
+    /// Emit `HtmlBuilder::datastar_on(event, expr)` onto the open tag of `sink_id` (requires `HTML_CAP_DATASTAR`).
+    pub fn sink_builder_datastar_on(
+        &self,
+        sink_id: u64,
+        caps: u32,
+        event: &str,
+        expr: &str,
+    ) -> BridgeResult<()> {
+        require_builder_cap(caps, HTML_CAP_DATASTAR)?;
+        if event.is_empty() || !is_valid_html_attr(event) || expr.as_bytes().contains(&0) {
+            return Err((MandrillStatus::ProtocolError, "invalid Datastar event attribute"));
+        }
+        let builder = HtmlBuilder::<HTML_CAP_DATASTAR>::from_parts(None, None, None, None)
+            .map_err(map_html_err)?;
+        let attr = builder.datastar_on(event, expr);
+        let alloc = self.html_alloc()?;
+        self.with_sink_mut(sink_id, |sink| {
+            let Some(open) = sink.pending.as_mut() else {
+                return Err((MandrillStatus::ProtocolError, "Datastar attr outside open tag"));
+            };
+            open.push_attr(alloc, PendingAttrKind::DatastarEvent, attr.event, attr.expr)
+        })
+    }
+
+    /// Emit `HtmlBuilder::datastar_bind(signal)` onto the open tag of `sink_id` (requires `HTML_CAP_DATASTAR`).
+    pub fn sink_builder_datastar_bind(
+        &self,
+        sink_id: u64,
+        caps: u32,
+        signal: &str,
+    ) -> BridgeResult<()> {
+        require_builder_cap(caps, HTML_CAP_DATASTAR)?;
+        let builder = HtmlBuilder::<HTML_CAP_DATASTAR>::from_parts(None, None, None, None)
+            .map_err(map_html_err)?;
+        let attr = builder.datastar_bind(signal);
+        self.sink_attr(sink_id, attr.name, attr.value)
+    }
+
+    /// Emit `HtmlBuilder::datastar_signals(json)` onto the open tag of `sink_id` (requires `HTML_CAP_DATASTAR`).
+    pub fn sink_builder_datastar_signals(
+        &self,
+        sink_id: u64,
+        caps: u32,
+        json: &str,
+    ) -> BridgeResult<()> {
+        require_builder_cap(caps, HTML_CAP_DATASTAR)?;
+        let builder = HtmlBuilder::<HTML_CAP_DATASTAR>::from_parts(None, None, None, None)
+            .map_err(map_html_err)?;
+        let attr = builder.datastar_signals(json);
+        self.sink_attr(sink_id, attr.name, attr.value)
     }
 
     pub fn sink_text(&self, sink_id: u64, text: &str) -> BridgeResult<()> {
@@ -798,7 +1286,43 @@ impl HtmlState {
         })
     }
 
-    /// Non-destructive two-phase finish: retains `sink_id` on `out_cap` underbudget, consumes on fit.
+    /// Zero-heap two-phase finish directly into caller output callback: retains `sink_id` on
+    /// `out_cap` underbudget and consumes `sink_id` on successful fit.
+    pub fn sink_finish_write(
+        &self,
+        sink_id: u64,
+        out_cap: usize,
+        write: impl FnOnce(&[u8]) -> Result<(), MandrillStatus>,
+    ) -> BridgeResult<()> {
+        let mut write_opt = Some(write);
+        let (write_res, fits) = self.with_sink_mut(sink_id, |sink| {
+            sink.flush_pending()?;
+            if sink.seen_outlets > 0 {
+                return Err((
+                    MandrillStatus::ProtocolError,
+                    "split stream_outlet sink must be finalized via progressive_begin",
+                ));
+            }
+            let slice = sink.buffer.as_slice();
+            let fits = out_cap >= slice.len();
+            let res = write_opt
+                .take()
+                .map_or(Err(MandrillStatus::InternalDefect), |f| f(slice));
+            Ok((res, fits))
+        })?;
+        if fits && write_res.is_ok() {
+            let _ = self.sinks.remove(&sink_id);
+        }
+        if matches!(write_res, Err(MandrillStatus::InvalidArg)) {
+            return Err((MandrillStatus::InvalidArg, "HTML sink output write failed"));
+        }
+        if !fits {
+            return Err((MandrillStatus::MemoryUnderbudget, "HTML sink output underbudget"));
+        }
+        write_res.map_err(|st| (st, "HTML sink output write failed"))
+    }
+
+    /// Non-destructive two-phase finish returning `Vec<u8>` (preserved for `cms` internal caller).
     pub fn sink_finish(&self, sink_id: u64, out_cap: usize) -> BridgeResult<(Vec<u8>, bool)> {
         let (bytes, fits) = self.with_sink_mut(sink_id, |sink| {
             sink.flush_pending()?;
@@ -877,7 +1401,7 @@ impl HtmlState {
         mode_raw: u32,
         sink_id: u64,
         out_cap: usize,
-    ) -> BridgeResult<(Vec<u8>, bool)> {
+    ) -> BridgeResult<(RegionalHtmlBytes, bool)> {
         self.datastar_patch_elements_v2(
             rt,
             &DatastarPatchV2Request {
@@ -899,7 +1423,7 @@ impl HtmlState {
         &self,
         rt: &MandrillRuntimeInner,
         req: &DatastarPatchV2Request<'_>,
-    ) -> BridgeResult<(Vec<u8>, bool)> {
+    ) -> BridgeResult<(RegionalHtmlBytes, bool)> {
         let mode = parse_datastar_mode(req.mode_raw)?;
         let use_vt = parse_bool_u32(req.use_view_transition, "use_view_transition")?;
         let only_missing = parse_bool_u32(req.only_if_missing, "only_if_missing")?;
@@ -931,7 +1455,7 @@ impl HtmlState {
             };
             self.render_datastar_elements_frame(rt, req, meta, &node)
         })?;
-        let fits = req.out_cap >= frame.len();
+        let fits = req.out_cap >= frame.as_slice().len();
         if fits {
             let _ = self.sinks.remove(&req.sink_id);
         }
@@ -945,7 +1469,7 @@ impl HtmlState {
         event_id: Option<&str>,
         meta: DatastarRenderMeta,
         node: &impl HtmlNode,
-    ) -> BridgeResult<Vec<u8>> {
+    ) -> BridgeResult<RegionalHtmlBytes> {
         let pooled = self.live_runtime.with(|slot| {
             slot.as_ref().map(|live| {
                 let cap = MemBytes::new(live.config.max_sse_frame_bytes.get());
@@ -958,7 +1482,7 @@ impl HtmlState {
                     node,
                     cap,
                 )
-                .map(|v| v.as_ref().to_vec())
+                .map(RegionalHtmlBytes::Pooled)
             })
         });
         pooled.map_or_else(
@@ -977,7 +1501,7 @@ impl HtmlState {
         req: &DatastarPatchV2Request<'_>,
         meta: DatastarRenderMeta,
         node: &impl HtmlNode,
-    ) -> BridgeResult<Vec<u8>> {
+    ) -> BridgeResult<RegionalHtmlBytes> {
         let sel_opt = (!req.selector.is_empty()).then_some(req.selector);
         let eid_opt = (!req.event_id.is_empty()).then_some(req.event_id);
         if meta.has_missing {
@@ -1002,7 +1526,8 @@ impl HtmlState {
     }
 
     /// Format a Datastar v1 `datastar-patch-elements` SSE frame from raw trusted HTML
-    /// strictly via `effect_html::datastar::emit_datastar_patch_elements` inside `REGION_HTML`.
+    /// strictly via `effect_html::datastar::emit_datastar_patch_elements` inside `REGION_HTML`
+    /// (returns `Vec<u8>` for untouched `cms` caller).
     pub fn datastar_patch_elements_raw(
         rt: &MandrillRuntimeInner,
         selector: Option<&str>,
@@ -1017,25 +1542,30 @@ impl HtmlState {
             has_missing: false,
             html_len: html_str.len(),
         };
-        rt.html
-            .render_datastar_elements_leased(rt, selector, None, meta, &node)
+        let frame = rt
+            .html
+            .render_datastar_elements_leased(rt, selector, None, meta, &node)?;
+        Ok(frame.as_slice().to_vec())
     }
 
-    /// Format a Datastar v1 `datastar-patch-signals` SSE frame directly via `effect_html::datastar`.
+    /// Format a Datastar v1 `datastar-patch-signals` SSE frame directly via `effect_html::datastar`
+    /// (returns `Vec<u8>` for untouched `cms` callers).
     pub fn datastar_patch_signals(
         rt: &MandrillRuntimeInner,
         json_bytes: &[u8],
     ) -> BridgeResult<Vec<u8>> {
-        Self::datastar_patch_signals_v2(rt, json_bytes, 0, "")
+        let frame = Self::datastar_patch_signals_v2(rt, json_bytes, 0, "")?;
+        Ok(frame.as_slice().to_vec())
     }
 
-    /// Full configurable Datastar v1 `datastar-patch-signals` SSE frame (`only_if_missing`, `event_id`).
+    /// Full configurable Datastar v1 `datastar-patch-signals` SSE frame (`only_if_missing`, `event_id`)
+    /// retained strictly in `REGION_HTML` with zero heap copy.
     pub fn datastar_patch_signals_v2(
         rt: &MandrillRuntimeInner,
         json_bytes: &[u8],
         only_if_missing: u32,
         event_id: &str,
-    ) -> BridgeResult<Vec<u8>> {
+    ) -> BridgeResult<RegionalHtmlBytes> {
         let only_missing = parse_bool_u32(only_if_missing, "only_if_missing")?;
         if !is_valid_sse_single_line(event_id.as_bytes()) {
             return Err((MandrillStatus::ProtocolError, "invalid Datastar event_id"));
@@ -1051,13 +1581,14 @@ impl HtmlState {
             })
     }
 
-    /// Format a Datastar v1 element-removal SSE frame (`mode remove` + `selector` + optional `event_id`).
+    /// Format a Datastar v1 element-removal SSE frame (`mode remove` + `selector` + optional `event_id`)
+    /// retained strictly in `REGION_HTML` with zero heap copy.
     pub fn datastar_remove_elements(
         &self,
         rt: &MandrillRuntimeInner,
         selector: &str,
         event_id: &str,
-    ) -> BridgeResult<Vec<u8>> {
+    ) -> BridgeResult<RegionalHtmlBytes> {
         if selector.is_empty()
             || !is_valid_sse_single_line(selector.as_bytes())
             || !is_valid_sse_single_line(event_id.as_bytes())
@@ -1072,7 +1603,7 @@ impl HtmlState {
             slot.as_ref().map(|live| {
                 let cap = MemBytes::new(live.config.max_sse_frame_bytes.get());
                 datastar_remove_elements_lease(live.runtime.chunk_pool(), selector, eid_opt, cap)
-                    .map(|v| v.as_ref().to_vec())
+                    .map(RegionalHtmlBytes::Pooled)
             })
         });
         if let Some(res) = pooled {
@@ -1089,7 +1620,7 @@ impl HtmlState {
         payload_len: usize,
         meta_len: usize,
         emit: impl FnOnce(&mut HtmlSink<'_>),
-    ) -> BridgeResult<Vec<u8>> {
+    ) -> BridgeResult<RegionalHtmlBytes> {
         let mut emit_opt = Some(emit);
         let pooled = self.live_runtime.with(|slot| {
             slot.as_ref().map(|live| {
@@ -1105,7 +1636,9 @@ impl HtmlState {
                             f(&mut sse_sink);
                         }
                         let _ = sse_sink.finish()?;
-                        Ok(lease.as_slice().to_vec())
+                        Ok(RegionalHtmlBytes::Pooled(effect::memory::BufferView::new(
+                            lease.share(),
+                        )))
                     })
             })
         });
@@ -1122,13 +1655,37 @@ impl HtmlState {
             f(&mut sse_sink);
         }
         let _ = sse_sink.finish().map_err(map_html_err)?;
-        Ok(buf.as_slice().to_vec())
+        Ok(RegionalHtmlBytes::Regional(buf))
     }
 }
 
 impl HtmlTextWriter for HtmlState {
     fn write_escaped_text(&self, sink_id: u64, text: &str) -> BridgeResult<()> {
         self.sink_text(sink_id, text)
+    }
+}
+
+/// Stateless `HtmlBuilder<CAPS>` capability-subset check matching `CapSet::CanNarrowTo<SUB>`.
+///
+/// Rejects unknown capability bits outside `HTML_CAP_ALL` with `InvalidArg`.
+pub const fn check_builder_caps(caps: u32, required_caps: u32) -> BridgeResult<bool> {
+    if (caps & !HTML_CAP_ALL) != 0 || (required_caps & !HTML_CAP_ALL) != 0 {
+        return Err((
+            MandrillStatus::InvalidArg,
+            "HtmlBuilder capability bitmask contains unknown bits",
+        ));
+    }
+    Ok((required_caps & !caps) == 0)
+}
+
+const fn require_builder_cap(caps: u32, required: u32) -> BridgeResult<()> {
+    match check_builder_caps(caps, required) {
+        Ok(true) => Ok(()),
+        Ok(false) => Err((
+            MandrillStatus::MissingCapability,
+            "HtmlBuilder missing required capability bit",
+        )),
+        Err(err) => Err(err),
     }
 }
 

@@ -960,24 +960,114 @@
              (ffi:sql-pool-exec-async rt-raw pid sql-text op-id :params ffi-params)))
          "sql-pool-exec-async"))))
 
+  ;; Direct `SqlClient::{first, scalar, batch}` & Atomic Prepared Batch Ops ----
+
+  (declare %decode-row-from-rowset-id
+           ((RowDecoder :row) => eff:RuntimeHandle * eff:RawVal * U64 -> (eff:Effect :r SqlError :row)))
+  (define (%decode-row-from-rowset-id rt-h rt-raw rs-id)
+    (eff:eff-bracket
+     (eff:eff-on-exit
+      (eff:from-ffi-rt sql-error-from-status rt-raw "sql-rowset-dims"
+        (fn ()
+          (let ((mk %SqlRowSet))
+            (lisp (-> (Result I32 SqlRowSet)) (rt-raw rt-h rs-id mk)
+              (cl:multiple-value-bind (st rows cols) (ffi:sql-rowset-dims rt-raw rs-id)
+                (cl:if (cl:zerop st)
+                       (rt:make-result-ok (coalton:call-coalton-function mk rt-h rs-id rows cols))
+                       (rt:make-result-err st)))))))
+      (fn (ex)
+        (match ex
+          ((eff:Succeeded _) (eff:eff-unit))
+          (_                 (%release-rowset-id-sync rt-raw rs-id)))))
+     (fn (rs _exit) (%release-rowset rs))
+     (fn (rs)
+       (do
+         (raw-row <- (rowset-read-row rs 0))
+         (eff:eff-from-result (decode-row raw-row))))))
+
+  (declare %string->ffi (String -> eff:RawVal))
+  (define (%string->ffi s)
+    (lisp (-> eff:RawVal) (s) s))
+
+  (declare sql-query-first
+           ((eff:HasSql :r) (ToSqlParams :params) (RowDecoder :row) =>
+            SqlPool * (VerifiedQuery :params :row) * :params -> (eff:Effect :r SqlError (Optional :row))))
+  (define (sql-query-first pool query params)
+    "Execute a verified single-row optional query directly on `pool` via `SqlClient::first` (`sql-query-first-async`)."
+    (let ((param-list (to-sql-params params)))
+      (do
+        (%check-param-arity query param-list)
+        (let pid = (sql-pool-id pool))
+        (let sql-text = (verified-query-sql query))
+        (let ffi-params = (%marshal-list %sql-param->ffi param-list))
+        (eff:eff-uninterruptible
+         (do
+           (rt-h <- (eff:eff-asks eff:sql-handle))
+           (let rt-raw = (eff:runtime-handle-raw rt-h))
+           (ev <- (eff:eff-interruptible
+                   (%await-sql-op
+                    (fn (h-raw op-id)
+                      (lisp (-> I32) (h-raw pid sql-text op-id ffi-params)
+                        (ffi:sql-query-first-async h-raw pid sql-text op-id :params ffi-params)))
+                    sql-error-from-status "sql-query-first-async")))
+           (let has-row = (eff:async-event-aux-id ev))
+           (if (== has-row 0)
+               (eff:eff-succeed None)
+               (eff:eff-map Some
+                 (%decode-row-from-rowset-id rt-h rt-raw (eff:async-event-resource-id ev)))))))))
+
+  (declare sql-query-scalar
+           ((eff:HasSql :r) (ToSqlParams :params) (RowDecoder :row) =>
+            SqlPool * (VerifiedQuery :params :row) * :params -> (eff:Effect :r SqlError :row)))
+  (define (sql-query-scalar pool query params)
+    "Execute a verified required ordinal-0 scalar query directly on `pool` via `SqlClient::scalar` (`sql-query-scalar-async`)."
+    (let ((param-list (to-sql-params params)))
+      (do
+        (%check-param-arity query param-list)
+        (let pid = (sql-pool-id pool))
+        (let sql-text = (verified-query-sql query))
+        (let ffi-params = (%marshal-list %sql-param->ffi param-list))
+        (eff:eff-uninterruptible
+         (do
+           (rt-h <- (eff:eff-asks eff:sql-handle))
+           (let rt-raw = (eff:runtime-handle-raw rt-h))
+           (ev <- (eff:eff-interruptible
+                   (%await-sql-op
+                    (fn (h-raw op-id)
+                      (lisp (-> I32) (h-raw pid sql-text op-id ffi-params)
+                        (ffi:sql-query-scalar-async h-raw pid sql-text op-id :params ffi-params)))
+                    sql-error-from-status "sql-query-scalar-async")))
+           (%decode-row-from-rowset-id rt-h rt-raw (eff:async-event-resource-id ev)))))))
+
+  (declare sql-exec-batch
+           ((eff:HasSql :r) => SqlPool * (List String) -> (eff:Effect :r SqlError SqlExecResult)))
+  (define (sql-exec-batch pool statements)
+    "Execute an ordered batch of SQL statements directly on `pool` via `SqlClient::batch` (`sql-exec-batch-async`)."
+    (let ((pid (sql-pool-id pool))
+          (ffi-stmts (%marshal-list %string->ffi statements)))
+      (%exec-statement-from-op
+       (fn (rt-raw op-id)
+         (lisp (-> I32) (rt-raw pid ffi-stmts op-id)
+           (ffi:sql-exec-batch-async rt-raw pid ffi-stmts op-id)))
+       "sql-exec-batch-async")))
+
+  (declare sql-exec-batch-atomic
+           ((eff:HasSql :r) => SqlPool * (List String) -> (eff:Effect :r SqlError SqlExecResult)))
+  (define (sql-exec-batch-atomic pool statements)
+    "Execute an atomic prepared SQL batch on `pool` via `PreparedSqlStatementPool`, `PreparedSqlBatchPool`, and `PreparedSqlRowsPool`."
+    (let ((pid (sql-pool-id pool))
+          (ffi-stmts (%marshal-list %string->ffi statements)))
+      (%exec-statement-from-op
+       (fn (rt-raw op-id)
+         (lisp (-> I32) (rt-raw pid ffi-stmts op-id)
+           (ffi:sql-exec-batch-atomic-async rt-raw pid ffi-stmts op-id)))
+       "sql-exec-batch-atomic-async")))
+
   ;; True Streaming `NativeCursor` (Row-by-Row over `EventRing`) ---------------
 
   (declare sql-cursor-rows-yielded (SqlCursor -> (eff:Effect :r SqlError U64)))
   (define (sql-cursor-rows-yielded cursor)
     (eff:ref-get (%sql-cursor-yielded-ref cursor)))
-
-  (declare %cursor-close-id-sync (eff:RawVal * U64 -> (eff:Effect :r :e Unit)))
-  (define (%cursor-close-id-sync rt-raw cid)
-    (eff:eff-sync
-     (fn ()
-       (progn
-         (lisp (-> I32) (rt-raw cid) (ffi:sql-cursor-close rt-raw cid))
-         Unit))))
-
-  (declare %cursor-close-sync (SqlCursor -> (eff:Effect :r :e Unit)))
-  (define (%cursor-close-sync cursor)
-    (%cursor-close-id-sync (eff:runtime-handle-raw (%sql-cursor-rt cursor))
-                           (sql-cursor-id cursor)))
 
   (declare cursor-close (SqlCursor -> (eff:Effect :r SqlError Unit)))
   (define (cursor-close cursor)
@@ -1080,28 +1170,21 @@
     (eff:stream-flat-map
      (fn (opt-row)
        (match opt-row
-         ((None)
-          (eff:stream-flat-map
-           (fn (_) (eff:stream-empty))
-           (eff:stream-from-effect (cursor-close cursor))))
-         ((Some row)
-          (eff:stream-concat
-           (eff:stream-succeed row)
-           (%cursor-pull-stream cursor)))))
-     (eff:stream-from-effect
-      (eff:eff-on-exit
-       (cursor-next cursor)
-       (fn (ex)
-         (match ex
-           ((eff:Succeeded _) (eff:eff-unit))
-           (_                 (%cursor-close-sync cursor))))))))
+         ((None)     (eff:stream-empty))
+         ((Some row) (eff:stream-concat
+                      (eff:stream-succeed row)
+                      (%cursor-pull-stream cursor)))))
+     (eff:stream-from-effect (cursor-next cursor))))
 
   (declare stream-cursor-bounded ((eff:HasSql :r) (ToSqlParams :params) (RowDecoder :row) => SqlTx * (VerifiedQuery :params :row) * :params * U64 -> (eff:Stream :r SqlError :row)))
   (define (stream-cursor-bounded tx query params max-rows)
     "True streaming `NativeCursor` pull stream bound to `tx` with row cap `max-rows` (`0` = unbounded).
-     Closes the cursor deterministically on EOF, error (including `SqlRowLimit`), or cancellation."
-    (eff:stream-flat-map %cursor-pull-stream
-                         (eff:stream-from-effect (cursor-open tx query params max-rows))))
+     Uses `eff:stream-bracket` so the cursor closes deterministically once on EOF, `stream-take` early stop,
+     error (including `SqlRowLimit`), defect, or cancellation."
+    (eff:stream-bracket
+     (cursor-open tx query params max-rows)
+     cursor-close
+     %cursor-pull-stream))
 
   (declare stream-cursor ((eff:HasSql :r) (ToSqlParams :params) (RowDecoder :row) => SqlTx * (VerifiedQuery :params :row) * :params -> (eff:Stream :r SqlError :row)))
   (define (stream-cursor tx query params)
@@ -1109,9 +1192,13 @@
 
   (declare pool-stream-cursor-bounded ((eff:HasSql :r) (ToSqlParams :params) (RowDecoder :row) => SqlPool * (VerifiedQuery :params :row) * :params * U64 -> (eff:Stream :r SqlError :row)))
   (define (pool-stream-cursor-bounded pool query params max-rows)
-    "True streaming pool-level `NativeCursor` pull stream with row cap `max-rows` (`0` = unbounded)."
-    (eff:stream-flat-map %cursor-pull-stream
-                         (eff:stream-from-effect (pool-cursor-open pool query params max-rows))))
+    "True streaming pool-level `NativeCursor` pull stream with row cap `max-rows` (`0` = unbounded).
+     Uses `eff:stream-bracket` so the cursor closes deterministically once on EOF, `stream-take` early stop,
+     error, defect, or cancellation."
+    (eff:stream-bracket
+     (pool-cursor-open pool query params max-rows)
+     cursor-close
+     %cursor-pull-stream))
 
   (declare pool-stream-cursor ((eff:HasSql :r) (ToSqlParams :params) (RowDecoder :row) => SqlPool * (VerifiedQuery :params :row) * :params -> (eff:Stream :r SqlError :row)))
   (define (pool-stream-cursor pool query params)

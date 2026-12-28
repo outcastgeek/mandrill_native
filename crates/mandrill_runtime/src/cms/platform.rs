@@ -37,8 +37,6 @@ use std::sync::Arc;
 const DEFAULT_WEEK_SECS: i64 = 7 * 24 * 3600;
 const DEFAULT_MONTH_SECS: i64 = 30 * 24 * 3600;
 const DEFAULT_CSRF_FIELD: &str = "_csrf";
-const DEFAULT_BASE_PATH: &str = "/admin/cms";
-const DEFAULT_DASHBOARD_TITLE: &str = "Dashboard";
 const SCRATCH_SLOTS_STANDARD: usize = 2;
 const SCRATCH_BYTES_STANDARD: usize = 32 * 1024;
 const SCRATCH_BYTES_COMPACT: usize = 8 * 1024;
@@ -95,8 +93,8 @@ impl Default for CmsPlatformConfig {
     fn default() -> Self {
         Self {
             csrf_field_name: DEFAULT_CSRF_FIELD.to_owned(),
-            default_base_path: DEFAULT_BASE_PATH.to_owned(),
-            default_dashboard_title: DEFAULT_DASHBOARD_TITLE.to_owned(),
+            default_base_path: String::new(),
+            default_dashboard_title: String::new(),
             unauthorized_message_key: String::new(),
             forbidden_message_key: String::new(),
             freshness_week_secs: DEFAULT_WEEK_SECS,
@@ -473,7 +471,14 @@ pub unsafe fn cms_platform_configure(
     // SAFETY: valid slice.
     let forbid_raw = unsafe { read_slice_utf8(raw.forbidden_message_key) }
         .map_err(|st| (st, "invalid forbidden_message_key"))?;
-    if csrf_raw.bytes().any(|b| b == 0 || b.is_ascii_whitespace()) {
+    let csrf_trimmed = csrf_raw.trim();
+    if csrf_trimmed.is_empty() {
+        return Err((
+            MandrillStatus::InvalidConfig,
+            "csrf_field_name must not be empty",
+        ));
+    }
+    if csrf_trimmed.bytes().any(|b| b == 0 || b.is_ascii_whitespace()) {
         return Err((
             MandrillStatus::InvalidConfig,
             "csrf_field_name must not contain NUL or whitespace",
@@ -492,21 +497,9 @@ pub unsafe fn cms_platform_configure(
     };
     let _ = build_freshness_policy(week_secs, month_secs)?;
     let next = CmsPlatformConfig {
-        csrf_field_name: if csrf_raw.is_empty() {
-            DEFAULT_CSRF_FIELD.to_owned()
-        } else {
-            csrf_raw.to_owned()
-        },
-        default_base_path: if base_raw.trim().is_empty() {
-            DEFAULT_BASE_PATH.to_owned()
-        } else {
-            base_raw.trim().to_owned()
-        },
-        default_dashboard_title: if dash_raw.trim().is_empty() {
-            DEFAULT_DASHBOARD_TITLE.to_owned()
-        } else {
-            dash_raw.trim().to_owned()
-        },
+        csrf_field_name: csrf_trimmed.to_owned(),
+        default_base_path: base_raw.trim().to_owned(),
+        default_dashboard_title: dash_raw.trim().to_owned(),
         unauthorized_message_key: unauth_raw.trim().to_owned(),
         forbidden_message_key: forbid_raw.trim().to_owned(),
         freshness_week_secs: week_secs,

@@ -29,6 +29,7 @@
    #:HtmlConflict
    #:HtmlProtocolError
    #:HtmlSubsystemDisabled
+   #:HtmlMissingCapability
    #:HtmlJsonEncodeError
    #:HtmlInternalDefect
    #:HtmlUnexpectedStatus
@@ -201,6 +202,36 @@
    #:datastar-patch-elements-v2
    #:datastar-patch-signals-v2
    #:datastar-remove-elements
+
+   ;; Capability-Typed `HtmlBuilder<CAPS>` (`types.lisp`)
+   #:+html-cap-none+
+   #:+html-cap-nonce+
+   #:+html-cap-locale+
+   #:+html-cap-csrf+
+   #:+html-cap-datastar+
+   #:+html-cap-all+
+   #:HtmlBuilder
+   #:html-builder-caps
+   #:inert-html
+   #:html-builder-with-nonce
+   #:html-builder-with-locale
+   #:html-builder-with-csrf
+   #:html-builder-with-datastar
+   #:html-builder-full
+   #:html-builder-check-caps
+   #:html-builder-narrow
+   #:html-builder-nonce
+   #:html-builder-locale
+   #:html-builder-inert-text
+   #:html-builder-csp-nonce-meta
+   #:html-builder-script-src
+   #:html-builder-inline-script
+   #:html-builder-inline-style
+   #:html-builder-csrf-hidden-input
+   #:html-builder-write-locale
+   #:html-builder-datastar-on
+   #:html-builder-datastar-bind
+   #:html-builder-datastar-signals
 
    ;; Compile-Time Verification Condition & Template Macros (`macros.lisp`)
    #:mandrill-html-compile-error

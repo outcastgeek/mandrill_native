@@ -14,29 +14,38 @@ use crate::identity_config::{
     base64_url_decode, base64_url_encode, check_identity_result, push_str, push_u32,
 };
 use crate::identity_keyring::{
-    MandrillExternalEvidence, PersonalDataJobDoc, protect_with_keyring, revoke_keyring_key_effect,
-    rotate_keyring_effect, status_keyring_effect, unprotect_with_keyring,
+    DurableRequestDoc, MandrillExternalEvidence, PersonalDataJobDoc, PreferenceDoc,
+    protect_with_keyring, revoke_keyring_key_effect, rotate_keyring_effect, status_keyring_effect,
+    unprotect_with_keyring,
 };
 use crate::memory::{REGION_IDENTITY, prepare_subregion_exact_bytes};
 use effect::memory::{Bytes, MemoryPolicy, PreparedMemory, RegionId};
 use effect::{
-    JsonValue, JsonWriter, SchemaIssue, effect, effect_fail, effect_map, memory_write,
+    Cancellation, JsonValue, JsonWriter, SchemaIssue, effect, effect_fail, effect_map,
+    effect_try_future, memory_write,
 };
 use effect_html::demand::HtmlRenderDemand;
 use effect_html::{SharedHtml, html, render_to_buffer};
+use effect_server::Request as ServerRequest;
+use effect_server::native::axum::body::{Body as ServerBody, to_bytes as body_to_bytes};
+use effect_server::native::http::{
+    self as server_http, HeaderMap, HeaderName, HeaderValue, Method,
+};
 use effect_server_identity::authority::{PermissionOperation, PermissionTarget, SelfGrant};
 use effect_server_identity::definition::{LoginInput, LoginOutcome};
 use effect_server_identity::native::http::StatusCode;
 use effect_server_identity::native::identity::CompletedAuthentication;
 use effect_server_identity::native::identity::models::{
-    EmailAddress, IdentityUser, LoginProvider, PasskeyCredentialId, PhoneNumber, ProviderKey,
-    RecoveryCode, RoleId, UserId, UserLoginInfo, UserName,
+    EmailAddress, IdentityUser, LoginProvider, PasskeyCredentialId, PasskeyName, PasskeyTransport,
+    PhoneNumber, ProviderKey, RecoveryCode, RoleId, UserId, UserLoginInfo, UserName,
 };
 use effect_server_identity::native::identity::passkeys::{
-    PasskeyAssertionResponse, PasskeyPolicy, PublicKeyCredentialRequestOptions,
+    PasskeyAssertionResponse, PasskeyPolicy, PasskeyRegistrationResponse,
+    PublicKeyCredentialCreationOptions, PublicKeyCredentialRequestOptions,
 };
 use effect_server_identity::native::identity::tokens::{
-    bearer_login_provider, issue_bearer_tokens, refresh_token_hash, refresh_token_name,
+    TokenProviderName, bearer_login_provider, issue_bearer_tokens, refresh_token_hash,
+    refresh_token_name,
 };
 use effect_server_identity::native::identity::ui::{IdentityUiPage, IdentityUiQuery};
 use effect_server_identity::native::time::{Duration, OffsetDateTime};
@@ -44,20 +53,97 @@ use effect_server_identity::policies::{
     AuthenticatorSelection, EmailSelection, PasskeySelection, TokenSelection,
 };
 use effect_server_identity::presets::RoleClaimAuthorizationPolicy;
+use effect_server_identity::store::accounts::{AccountSnapshot as StoredAccountSnapshot, AccountState};
 use effect_server_identity::workflows::{
-    AccountView, AuthenticatorCompletion, RecoveryCodeCompletion, RoleView,
+    AccountView, AuthenticatorCompletion, PasskeyEnrollment, PasswordRecovery,
+    RecoveryCodeCompletion, RegistryFactorCompletion, RoleView,
 };
 use effect_server_identity::{
     EffectHtmlIdentityUiConfig, EffectHtmlIdentityUiRenderer, IdentityError,
     evaluate_actor_decision, evaluate_actor_policy, identity,
 };
-use std::num::NonZeroU16;
+use std::num::{NonZeroU16, NonZeroUsize};
 use std::sync::Arc;
 
 const MAX_SCOPED_PAGE_LIMIT: u32 = 200;
 const NATIVE_PAGE_CHUNK: u32 = 100;
 const DEFAULT_RECOVERY_CODE_COUNT: usize = 8;
+const MAX_RECOVERY_CODE_COUNT: usize = 64;
+const MAX_ANTIFORGERY_BODY_BYTES: usize = 16 * 1024;
 const UI_PAGE_CAPACITY_BYTES: usize = 64 * 1024;
+
+/// Selector for grouped pending-factor completion workflows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PendingFactorKind {
+    ExternalAuthenticator,
+    ExternalRecoveryCode,
+    RegistryFactor,
+    ExternalRegistryFactor,
+}
+
+/// Request payload for grouped pending-factor completion workflows.
+pub struct PendingFactorRequest<'a> {
+    pub kind: PendingFactorKind,
+    pub pending_token: &'a str,
+    pub provider: &'a str,
+    pub code: &'a str,
+    pub persistent: bool,
+}
+
+/// Request payload for durable user preference writes (`workflows::update_preferences`).
+pub struct PreferencePutRequest<'a> {
+    pub cookie_header: &'a str,
+    pub key_uuid: &'a str,
+    pub expected_rev: &'a str,
+    pub expires_at_unix: i64,
+    pub payload_json: &'a str,
+}
+
+/// Request payload for atomic account snapshot mutation (`workflows::mutate_account_snapshot`).
+pub struct AccountSnapshotMutation<'a> {
+    pub cookie_header: &'a str,
+    pub expected_revision: i64,
+    pub phone_number: &'a str,
+    pub clear_phone: bool,
+    pub lockout_mode: u32,
+    pub reset_access_failed: bool,
+}
+
+/// Request payload for durable delivery/notification/job acceptance workflows.
+pub struct DurableRequestInput<'a> {
+    pub cookie_header: &'a str,
+    pub request_id: &'a str,
+    pub ttl_secs: i64,
+    pub kind: &'a str,
+    pub payload_json: &'a str,
+}
+
+/// Request headers for server-backed browser antiforgery/pending-login workflows.
+pub struct BrowserPendingRequest<'a> {
+    pub origin: &'a str,
+    pub cookie_header: &'a str,
+    pub csrf_token: &'a str,
+}
+
+/// Request payload for evaluating `effect_server_identity` HTTP pipeline stages.
+pub struct IdentityStageCheckRequest<'a> {
+    pub stage_kind: u32,
+    pub method: &'a str,
+    pub uri: &'a str,
+    pub origin: &'a str,
+    pub cookie: &'a str,
+    pub authorization: &'a str,
+    pub csrf: &'a str,
+    pub required_policy: &'a str,
+    pub max_header_bytes: usize,
+}
+
+struct SnapshotTransformInput {
+    phone: Option<PhoneNumber>,
+    clear_phone: bool,
+    lockout_mode: u32,
+    reset_access_failed: bool,
+}
 
 const fn map_ui_page(page_kind: u32) -> BridgeResult<IdentityUiPage> {
     let page = match page_kind {
@@ -169,6 +255,98 @@ impl IdentityState {
         };
         drop(engine);
         self.run_sync(&eff, "identity change_password failed")
+    }
+
+    /// Refresh a single-use `RecentSelfGrant` for an authenticated session cookie by
+    /// re-verifying the current account password via `identity! { login(...) }`.
+    pub fn step_up_password(&self, cookie_header: &str, password: &str) -> BridgeResult<()> {
+        let engine = self.require_engine()?;
+        let auth_eff = authenticate_cookie_session_effect(
+            Arc::clone(&self.env),
+            Arc::clone(&engine),
+            cookie_header.to_owned(),
+        );
+        let (cookie_actor, session) =
+            self.run_sync(&auth_eff, "identity step_up_password cookie auth failed")?;
+        let user_name = session
+            .0
+            .user_name()
+            .map(|u| u.as_str().to_owned())
+            .ok_or((MandrillStatus::Unauthorized, "authenticated user has no username"))?;
+        let session_id = session.1.session_id.clone();
+        let login_eff = identity! {
+            identity: &engine.definition,
+            storage: &engine.backing.construction,
+            login(LoginInput {
+                user_name,
+                password: password.to_owned(),
+                persistent: false,
+                lockout_on_failure: engine.policy.lockout.on_failure,
+            }),
+        };
+        drop(engine);
+        match self.run_sync(&login_eff, "identity step_up_password login failed")? {
+            LoginOutcome::Completed { actor, recent, .. } => {
+                if actor.user_id() != cookie_actor.user_id() {
+                    return Err((MandrillStatus::Unauthorized, "step-up user mismatch"));
+                }
+                self.retain_recent_grant(&session_id, recent)
+            }
+            LoginOutcome::Pending(_) => Err((
+                MandrillStatus::RequiresTwoFactor,
+                "step-up requires two-factor authentication",
+            )),
+            LoginOutcome::Rejected(_) => Err((MandrillStatus::Unauthorized, "invalid password")),
+        }
+    }
+
+    pub fn remove_password(&self, cookie_header: &str) -> BridgeResult<()> {
+        let (engine, _sid, recent) = self.take_recent_grant_for_cookie(cookie_header)?;
+        let eff = identity! {
+            identity: &engine.definition,
+            storage: &engine.backing.construction,
+            remove_password(recent),
+        };
+        drop(engine);
+        let _ = self.run_sync(&eff, "identity remove_password failed")?;
+        Ok(())
+    }
+
+    pub fn password_recovery_token(&self, user_id: &str) -> BridgeResult<String> {
+        let engine = self.require_engine()?;
+        let uid = UserId::parse(user_id.trim())
+            .map_err(|_| (MandrillStatus::InvalidArg, "invalid user_id"))?;
+        let eff = identity! {
+            identity: &engine.definition,
+            storage: &engine.backing.construction,
+            password_recovery_token(uid),
+        };
+        drop(engine);
+        self.run_sync(&eff, "identity password_recovery_token failed")?
+            .ok_or((MandrillStatus::NotFound, "user not found for password recovery"))
+    }
+
+    pub fn recover_password(
+        &self,
+        user_id: &str,
+        token: &str,
+        new_password: &str,
+    ) -> BridgeResult<()> {
+        let engine = self.require_engine()?;
+        let uid = UserId::parse(user_id.trim())
+            .map_err(|_| (MandrillStatus::InvalidArg, "invalid user_id"))?;
+        let eff = identity! {
+            identity: &engine.definition,
+            storage: &engine.backing.construction,
+            recover_password(PasswordRecovery {
+                user_id: uid,
+                token: token.to_owned(),
+                new_password: new_password.to_owned(),
+            }),
+        };
+        drop(engine);
+        let _ = self.run_sync(&eff, "identity recover_password failed")?;
+        Ok(())
     }
 
     pub fn generate_email_token(&self, user_id: &str) -> BridgeResult<String> {
@@ -348,6 +526,177 @@ impl IdentityState {
         )
     }
 
+    pub fn complete_pending_factor(
+        self: &Arc<Self>,
+        req: &PendingFactorRequest<'_>,
+    ) -> BridgeResult<String> {
+        let engine = self.require_engine()?;
+        let pending = self.take_pending_login(req.pending_token)?;
+        let (eff, ctx) = match req.kind {
+            PendingFactorKind::ExternalAuthenticator => (
+                identity! {
+                    identity: &engine.definition,
+                    storage: &engine.backing.construction,
+                    complete_external_authenticator(AuthenticatorCompletion {
+                        pending,
+                        code: req.code.to_owned(),
+                        persistent: req.persistent,
+                    }),
+                },
+                "identity complete_external_authenticator failed",
+            ),
+            PendingFactorKind::ExternalRecoveryCode => {
+                let parsed = RecoveryCode::parse(req.code.trim())
+                    .map_err(|_| (MandrillStatus::Unauthorized, "invalid recovery code format"))?;
+                (
+                    identity! {
+                        identity: &engine.definition,
+                        storage: &engine.backing.construction,
+                        complete_external_recovery_code(RecoveryCodeCompletion {
+                            pending,
+                            code: parsed,
+                            persistent: req.persistent,
+                        }),
+                    },
+                    "identity complete_external_recovery_code failed",
+                )
+            }
+            PendingFactorKind::RegistryFactor => {
+                let provider = TokenProviderName::parse(req.provider.trim())
+                    .map_err(|_| (MandrillStatus::InvalidArg, "invalid factor provider name"))?;
+                (
+                    identity! {
+                        identity: &engine.definition,
+                        storage: &engine.backing.construction,
+                        complete_registry_factor(RegistryFactorCompletion {
+                            pending,
+                            provider,
+                            code: req.code.to_owned(),
+                            persistent: req.persistent,
+                        }),
+                    },
+                    "identity complete_registry_factor failed",
+                )
+            }
+            PendingFactorKind::ExternalRegistryFactor => {
+                let provider = TokenProviderName::parse(req.provider.trim())
+                    .map_err(|_| (MandrillStatus::InvalidArg, "invalid factor provider name"))?;
+                (
+                    identity! {
+                        identity: &engine.definition,
+                        storage: &engine.backing.construction,
+                        complete_external_registry_factor(RegistryFactorCompletion {
+                            pending,
+                            provider,
+                            code: req.code.to_owned(),
+                            persistent: req.persistent,
+                        }),
+                    },
+                    "identity complete_external_registry_factor failed",
+                )
+            }
+        };
+        self.complete_step_up_to_cookie(engine, eff, ctx)
+    }
+
+    pub fn pending_factor_providers(&self, pending_token: &str) -> BridgeResult<String> {
+        let engine = self.require_engine()?;
+        let pending = self.take_pending_login(pending_token)?;
+        let eff = identity! {
+            identity: &engine.definition,
+            storage: &engine.backing.construction,
+            pending_factor_providers(pending),
+        };
+        drop(engine);
+        let (returned, providers) =
+            self.run_sync(&eff, "identity pending_factor_providers failed")?;
+        self.retain_pending_login_with_token(pending_token, returned)?;
+        Ok(providers
+            .iter()
+            .map(TokenProviderName::as_str)
+            .collect::<Vec<_>>()
+            .join("\n"))
+    }
+
+    pub fn pending_factor_token(
+        &self,
+        pending_token: &str,
+        provider: &str,
+    ) -> BridgeResult<String> {
+        let engine = self.require_engine()?;
+        let provider_name = TokenProviderName::parse(provider.trim())
+            .map_err(|_| (MandrillStatus::InvalidArg, "invalid factor provider name"))?;
+        let pending = self.take_pending_login(pending_token)?;
+        let eff = identity! {
+            identity: &engine.definition,
+            storage: &engine.backing.construction,
+            pending_factor_token(pending, provider_name),
+        };
+        drop(engine);
+        let (returned, token) = self.run_sync(&eff, "identity pending_factor_token failed")?;
+        self.retain_pending_login_with_token(pending_token, returned)?;
+        Ok(token)
+    }
+
+    pub fn reset_authenticator(&self, cookie_header: &str) -> BridgeResult<String> {
+        let (engine, _sid, recent) = self.take_recent_grant_for_cookie(cookie_header)?;
+        let eff = identity! {
+            identity: &engine.definition,
+            storage: &engine.backing.construction,
+            reset_authenticator(recent),
+        };
+        drop(engine);
+        let key = self.run_sync(&eff, "identity reset_authenticator failed")?;
+        Ok(key.as_str().to_owned())
+    }
+
+    pub fn enable_authenticator(&self, cookie_header: &str, code: &str) -> BridgeResult<()> {
+        let (engine, _sid, recent) = self.take_recent_grant_for_cookie(cookie_header)?;
+        let eff = identity! {
+            identity: &engine.definition,
+            storage: &engine.backing.construction,
+            enable_authenticator(recent, code.trim().to_owned()),
+        };
+        drop(engine);
+        self.run_sync(&eff, "identity enable_authenticator failed")
+    }
+
+    pub fn disable_two_factor(&self, cookie_header: &str) -> BridgeResult<()> {
+        let (engine, _sid, recent) = self.take_recent_grant_for_cookie(cookie_header)?;
+        let eff = identity! {
+            identity: &engine.definition,
+            storage: &engine.backing.construction,
+            disable_two_factor(recent),
+        };
+        drop(engine);
+        self.run_sync(&eff, "identity disable_two_factor failed")
+    }
+
+    pub fn regenerate_recovery_codes(
+        &self,
+        cookie_header: &str,
+        count: u32,
+    ) -> BridgeResult<String> {
+        let count_usize = usize::try_from(count)
+            .ok()
+            .filter(|n| *n > 0 && *n <= MAX_RECOVERY_CODE_COUNT)
+            .and_then(NonZeroUsize::new)
+            .ok_or((MandrillStatus::InvalidArg, "recovery code count must be in 1..=64"))?;
+        let (engine, _sid, recent) = self.take_recent_grant_for_cookie(cookie_header)?;
+        let eff = identity! {
+            identity: &engine.definition,
+            storage: &engine.backing.construction,
+            regenerate_recovery_codes(recent, count_usize),
+        };
+        drop(engine);
+        let codes = self.run_sync(&eff, "identity regenerate_recovery_codes failed")?;
+        Ok(codes
+            .iter()
+            .map(RecoveryCode::as_str)
+            .collect::<Vec<_>>()
+            .join("\n"))
+    }
+
     // -----------------------------------------------------------------------
     // Passkeys & External Login Workflows
     // -----------------------------------------------------------------------
@@ -410,61 +759,132 @@ impl IdentityState {
         self.complete_step_up_to_cookie(engine, login_eff, "identity passkey_login failed")
     }
 
-    pub fn external_login(
-        self: &Arc<Self>,
-        provider: &str,
-        provider_key: &str,
-        email: &str,
-    ) -> BridgeResult<String> {
-        let parsed_provider = LoginProvider::parse(provider.trim())
-            .map_err(|_| (MandrillStatus::InvalidArg, "invalid external provider"))?;
-        let parsed_key = ProviderKey::parse(provider_key.trim())
-            .map_err(|_| (MandrillStatus::InvalidArg, "invalid external provider_key"))?;
-        let email_trimmed = email.trim();
-        let parsed_email = if email_trimmed.is_empty() {
+    pub fn begin_passkey_enrollment(
+        &self,
+        cookie_header: &str,
+        origin: &str,
+    ) -> BridgeResult<(String, String)> {
+        let (engine, _sid, recent) = self.take_recent_grant_for_cookie(cookie_header)?;
+        let origin_opt = {
+            let trimmed = origin.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_owned())
+        };
+        let eff = identity! {
+            identity: &engine.definition,
+            storage: &engine.backing.construction,
+            begin_passkey_enrollment(recent, origin_opt),
+        };
+        drop(engine);
+        let (grant, options) = self.run_sync(&eff, "identity begin_passkey_enrollment failed")?;
+        let options_json = serialize_passkey_creation_options(&options)?;
+        let enrollment_token = self.retain_enrollment_grant(grant)?;
+        Ok((enrollment_token, options_json))
+    }
+
+    pub fn enroll_passkey(
+        &self,
+        enrollment_token: &str,
+        registration_json: &str,
+        passkey_name: &str,
+    ) -> BridgeResult<()> {
+        let response = parse_passkey_registration_json(registration_json)?;
+        let name = if passkey_name.trim().is_empty() {
             None
         } else {
             Some(
-                EmailAddress::parse(email_trimmed)
-                    .map_err(|_| (MandrillStatus::InvalidArg, "invalid external email"))?,
+                PasskeyName::parse(passkey_name.trim())
+                    .map_err(|_| (MandrillStatus::InvalidArg, "invalid passkey_name"))?,
             )
         };
         let engine = self.require_engine()?;
-        let evidence = MandrillExternalEvidence {
-            provider: parsed_provider.as_str().to_owned(),
-            provider_key: parsed_key.as_str().to_owned(),
-            email: email_trimmed.to_owned(),
-        };
-        let ensure_eff = identity! {
+        let grant = self.take_enrollment_grant(enrollment_token)?;
+        let eff = identity! {
             identity: &engine.definition,
             storage: &engine.backing.construction,
-            invoke_once((parsed_provider, parsed_key, parsed_email)),
-            native |native, (provider, key, email_opt), authority, policies| {
-                let _ = validate_invocation_policies(&authority, &policies)?;
-                let um = native.inner.sign_in.user_manager();
-                if um.find_by_login(&provider, &key).await.map_err(IdentityError::Native)?.is_some()
-                {
-                    return Ok(());
-                }
-                let Some(email_addr) = email_opt else {
-                    return Ok(());
-                };
-                let user = if let Some(existing) =
-                    um.find_by_name(email_addr.as_str()).await.map_err(IdentityError::Native)?
-                {
-                    existing
-                } else {
-                    let uname = UserName::parse(email_addr.as_str())
-                        .map_err(|_| IdentityError::Configuration("invalid external username"))?;
-                    let fresh = IdentityUser::with_user_name(uname).with_email(Some(email_addr));
-                    um.create(fresh).await.map_err(IdentityError::Native)?
-                };
-                let info = UserLoginInfo::new(provider.clone(), key, Some(provider.as_str().to_owned()));
-                check_identity_result(um.add_login(&user, info).await)
-            },
+            enroll_passkey(PasskeyEnrollment {
+                grant,
+                response,
+                name,
+            }),
         };
-        self.run_sync(&ensure_eff, "identity external_login account link failed")?;
+        drop(engine);
+        self.run_sync(&eff, "identity enroll_passkey failed")
+    }
 
+    pub fn remove_passkey(&self, cookie_header: &str, credential_id_b64: &str) -> BridgeResult<()> {
+        let cred_bytes = base64_url_decode(credential_id_b64.trim())
+            .map_err(|st| (st, "invalid base64url passkey credential_id"))?;
+        let cred_id = PasskeyCredentialId::parse(cred_bytes)
+            .map_err(|_| (MandrillStatus::InvalidArg, "invalid PasskeyCredentialId"))?;
+        let (engine, _sid, recent) = self.take_recent_grant_for_cookie(cookie_header)?;
+        let eff = identity! {
+            identity: &engine.definition,
+            storage: &engine.backing.construction,
+            remove_passkey(recent, cred_id),
+        };
+        drop(engine);
+        self.run_sync(&eff, "identity remove_passkey failed")
+    }
+
+    /// Fail-closed external login (legacy signature). `provider_key` must carry a
+    /// cryptographically signed assertion for an allowlisted provider; unconfigured providers
+    /// or unsigned strings are rejected with `Unauthorized`.
+    pub fn external_login(
+        self: &Arc<Self>,
+        provider: &str,
+        signed_assertion: &str,
+        expected_email: &str,
+    ) -> BridgeResult<String> {
+        let parsed_provider = LoginProvider::parse(provider.trim())
+            .map_err(|_| (MandrillStatus::InvalidArg, "invalid external provider"))?;
+        let email_trimmed = expected_email.trim();
+        let expected_email_opt = if email_trimmed.is_empty() {
+            None
+        } else {
+            let _ = EmailAddress::parse(email_trimmed)
+                .map_err(|_| (MandrillStatus::InvalidArg, "invalid external email"))?;
+            Some(email_trimmed.to_owned())
+        };
+        self.run_verified_external_login(
+            MandrillExternalEvidence {
+                provider: parsed_provider.as_str().to_owned(),
+                assertion: signed_assertion.trim().to_owned(),
+                expected_key: None,
+                expected_email: expected_email_opt,
+            },
+            false,
+            "identity external_login failed",
+        )
+    }
+
+    /// Fail-closed external login with an explicit signed assertion and persistence flag.
+    pub fn external_login_verified(
+        self: &Arc<Self>,
+        provider: &str,
+        signed_assertion: &str,
+        persistent: bool,
+    ) -> BridgeResult<String> {
+        let parsed_provider = LoginProvider::parse(provider.trim())
+            .map_err(|_| (MandrillStatus::InvalidArg, "invalid external provider"))?;
+        self.run_verified_external_login(
+            MandrillExternalEvidence {
+                provider: parsed_provider.as_str().to_owned(),
+                assertion: signed_assertion.trim().to_owned(),
+                expected_key: None,
+                expected_email: None,
+            },
+            persistent,
+            "identity external_login_verified failed",
+        )
+    }
+
+    fn run_verified_external_login(
+        self: &Arc<Self>,
+        evidence: MandrillExternalEvidence,
+        persistent: bool,
+        context: &'static str,
+    ) -> BridgeResult<String> {
+        let engine = self.require_engine()?;
         let verify_eff = identity! {
             identity: &engine.definition,
             storage: &engine.backing.construction,
@@ -481,12 +901,108 @@ impl IdentityState {
                     |verified| identity! {
                         identity: &eng_login.definition,
                         storage: &eng_login.backing.construction,
-                        external_login(verified, false),
+                        external_login(verified, persistent),
                     },
                 )
             },
         };
-        self.complete_step_up_to_cookie(engine, ext_eff, "identity external_login failed")
+        self.complete_step_up_to_cookie(engine, ext_eff, context)
+    }
+
+    pub fn link_external(
+        &self,
+        cookie_header: &str,
+        provider: &str,
+        signed_assertion: &str,
+    ) -> BridgeResult<()> {
+        let parsed_provider = LoginProvider::parse(provider.trim())
+            .map_err(|_| (MandrillStatus::InvalidArg, "invalid external provider"))?;
+        let (engine, _sid, recent) = self.take_recent_grant_for_cookie(cookie_header)?;
+        let evidence = MandrillExternalEvidence {
+            provider: parsed_provider.as_str().to_owned(),
+            assertion: signed_assertion.trim().to_owned(),
+            expected_key: None,
+            expected_email: None,
+        };
+        let verify_eff = identity! {
+            identity: &engine.definition,
+            storage: &engine.backing.construction,
+            verify_external(evidence),
+        };
+        let verified = self
+            .run_sync(&verify_eff, "identity verify_external failed")?
+            .ok_or((MandrillStatus::Unauthorized, "external identity verification failed"))?;
+        let link_eff = identity! {
+            identity: &engine.definition,
+            storage: &engine.backing.construction,
+            link_external(recent, verified),
+        };
+        drop(engine);
+        self.run_sync(&link_eff, "identity link_external failed")
+    }
+
+    pub fn unlink_external(
+        &self,
+        cookie_header: &str,
+        provider: &str,
+        provider_key: &str,
+    ) -> BridgeResult<()> {
+        let parsed_provider = LoginProvider::parse(provider.trim())
+            .map_err(|_| (MandrillStatus::InvalidArg, "invalid external provider"))?;
+        let parsed_key = ProviderKey::parse(provider_key.trim())
+            .map_err(|_| (MandrillStatus::InvalidArg, "invalid external provider_key"))?;
+        let (engine, _sid, recent) = self.take_recent_grant_for_cookie(cookie_header)?;
+        let eff = identity! {
+            identity: &engine.definition,
+            storage: &engine.backing.construction,
+            unlink_external(recent, parsed_provider, parsed_key),
+        };
+        drop(engine);
+        self.run_sync(&eff, "identity unlink_external failed")
+    }
+
+    // -----------------------------------------------------------------------
+    // Contact Update Workflows (`set_email`, `set_phone_number`)
+    // -----------------------------------------------------------------------
+
+    pub fn set_email(&self, cookie_header: &str, email: &str) -> BridgeResult<()> {
+        let email_opt = if email.trim().is_empty() {
+            None
+        } else {
+            Some(
+                EmailAddress::parse(email.trim())
+                    .map_err(|_| (MandrillStatus::InvalidArg, "invalid email address"))?,
+            )
+        };
+        let (engine, _sid, recent) = self.take_recent_grant_for_cookie(cookie_header)?;
+        let eff = identity! {
+            identity: &engine.definition,
+            storage: &engine.backing.construction,
+            set_email(recent, email_opt),
+        };
+        drop(engine);
+        let _ = self.run_sync(&eff, "identity set_email failed")?;
+        Ok(())
+    }
+
+    pub fn set_phone_number(&self, cookie_header: &str, phone: &str) -> BridgeResult<()> {
+        let phone_opt = if phone.trim().is_empty() {
+            None
+        } else {
+            Some(
+                PhoneNumber::parse(phone.trim())
+                    .map_err(|_| (MandrillStatus::InvalidArg, "invalid phone number"))?,
+            )
+        };
+        let (engine, _sid, recent) = self.take_recent_grant_for_cookie(cookie_header)?;
+        let eff = identity! {
+            identity: &engine.definition,
+            storage: &engine.backing.construction,
+            set_phone_number(recent, phone_opt),
+        };
+        drop(engine);
+        let _ = self.run_sync(&eff, "identity set_phone_number failed")?;
+        Ok(())
     }
 
     // -----------------------------------------------------------------------
@@ -718,6 +1234,427 @@ impl IdentityState {
             .run_sync(&read_bound, "identity personal_data_job failed")?
             .ok_or((MandrillStatus::NotFound, "personal data export job not found"))?;
         Ok(doc.value.export_json)
+    }
+
+    // -----------------------------------------------------------------------
+    // Preferences, Atomic Account Snapshots, Deletion, & Durable Requests
+    // -----------------------------------------------------------------------
+
+    pub fn preferences_get(
+        &self,
+        cookie_header: &str,
+        key_uuid: &str,
+    ) -> BridgeResult<(String, String)> {
+        let key = UserId::parse(key_uuid.trim())
+            .map_err(|_| (MandrillStatus::InvalidArg, "invalid preference key UUID"))?
+            .as_uuid();
+        let (engine, actor) = self.authenticate_cookie_for_workflow(cookie_header)?;
+        let eff = identity! {
+            identity: &engine.definition,
+            storage: &engine.backing.construction,
+            preferences(actor, key),
+        };
+        drop(engine);
+        let doc = self
+            .run_sync(&eff, "identity preferences_get failed")?
+            .ok_or((MandrillStatus::NotFound, "preference record not found"))?;
+        Ok((doc.revision.to_string(), doc.value.payload_json))
+    }
+
+    pub fn preferences_put(&self, req: &PreferencePutRequest<'_>) -> BridgeResult<String> {
+        let key = UserId::parse(req.key_uuid.trim())
+            .map_err(|_| (MandrillStatus::InvalidArg, "invalid preference key UUID"))?
+            .as_uuid();
+        let expected = if req.expected_rev.trim().is_empty() {
+            None
+        } else {
+            Some(
+                UserId::parse(req.expected_rev.trim())
+                    .map_err(|_| (MandrillStatus::InvalidArg, "invalid expected_rev UUID"))?
+                    .as_uuid(),
+            )
+        };
+        let expires_at = parse_optional_unix_expiry(req.expires_at_unix)?;
+        let _ = parse_json_value(req.payload_json, 32)
+            .map_err(|_| (MandrillStatus::InvalidArg, "preference payload must be valid JSON"))?;
+        let (engine, actor) = self.authenticate_cookie_for_workflow(req.cookie_header)?;
+        let eff = identity! {
+            identity: &engine.definition,
+            storage: &engine.backing.construction,
+            update_preferences(
+                actor,
+                key,
+                expected,
+                expires_at,
+                PreferenceDoc {
+                    payload_json: req.payload_json.to_owned(),
+                },
+            ),
+        };
+        drop(engine);
+        let rev = self.run_sync(&eff, "identity preferences_put failed")?;
+        Ok(rev.to_string())
+    }
+
+    pub fn account_snapshot(&self, cookie_header: &str) -> BridgeResult<(i64, String)> {
+        let (engine, actor) = self.authenticate_cookie_for_workflow(cookie_header)?;
+        let eff = identity! {
+            identity: &engine.definition,
+            storage: &engine.backing.construction,
+            account_snapshot(actor),
+        };
+        drop(engine);
+        let versioned = self
+            .run_sync(&eff, "identity account_snapshot failed")?
+            .ok_or((MandrillStatus::NotFound, "account snapshot not found"))?;
+        let summary_json = encode_account_snapshot_summary_json(&versioned.snapshot)?;
+        Ok((versioned.revision.value(), summary_json))
+    }
+
+    pub fn mutate_account_snapshot(&self, req: &AccountSnapshotMutation<'_>) -> BridgeResult<i64> {
+        if req.lockout_mode > 2 {
+            return Err((
+                MandrillStatus::InvalidArg,
+                "invalid lockout_mode (0=unchanged, 1=enable, 2=disable)",
+            ));
+        }
+        let phone = if !req.clear_phone && !req.phone_number.trim().is_empty() {
+            Some(
+                PhoneNumber::parse(req.phone_number.trim())
+                    .map_err(|_| (MandrillStatus::InvalidArg, "invalid phone number"))?,
+            )
+        } else {
+            None
+        };
+        if req.expected_revision >= 0 {
+            let (current_rev, _) = self.account_snapshot(req.cookie_header)?;
+            if current_rev != req.expected_revision {
+                return Err((MandrillStatus::Conflict, "account snapshot revision mismatch"));
+            }
+        }
+        let (engine, _sid, recent) = self.take_recent_grant_for_cookie(req.cookie_header)?;
+        let input = SnapshotTransformInput {
+            phone,
+            clear_phone: req.clear_phone,
+            lockout_mode: req.lockout_mode,
+            reset_access_failed: req.reset_access_failed,
+        };
+        let eff = identity! {
+            identity: &engine.definition,
+            storage: &engine.backing.construction,
+            mutate_account_snapshot(recent, input),
+            transform |_native, mut snapshot, input| {
+                let AccountState::Plain(user_box) = snapshot.user else {
+                    return Err(IdentityError::Configuration(
+                        "protected account snapshot mutation requires protected codec",
+                    ));
+                };
+                let mut user = *user_box;
+                if input.clear_phone {
+                    user = user.with_phone_number(None);
+                } else if let Some(phone_val) = input.phone {
+                    user = user.with_phone_number(Some(phone_val));
+                }
+                match input.lockout_mode {
+                    1 => user = user.with_lockout_enabled(true),
+                    2 => user = user.with_lockout_enabled(false),
+                    _ => {}
+                }
+                if input.reset_access_failed {
+                    user = user.with_access_failed_count(0);
+                }
+                snapshot.user = AccountState::Plain(Box::new(user));
+                Ok(snapshot)
+            },
+        };
+        drop(engine);
+        let rev = self.run_sync(&eff, "identity mutate_account_snapshot failed")?;
+        Ok(rev.value())
+    }
+
+    pub fn delete_account(&self, cookie_header: &str) -> BridgeResult<()> {
+        let (engine, _sid, recent) = self.take_recent_grant_for_cookie(cookie_header)?;
+        let eff = identity! {
+            identity: &engine.definition,
+            storage: &engine.backing.construction,
+            delete_account(recent),
+        };
+        drop(engine);
+        self.run_sync(&eff, "identity delete_account failed")
+    }
+
+    pub fn deliver_request(&self, req: &DurableRequestInput<'_>) -> BridgeResult<(String, String)> {
+        let (id, expires_at, doc) = parse_durable_request(req)?;
+        let (engine, actor) = self.authenticate_cookie_for_workflow(req.cookie_header)?;
+        let eff = identity! {
+            identity: &engine.definition,
+            storage: &engine.backing.construction,
+            deliver(actor, id.as_uuid(), expires_at, doc),
+            transport |accepted| {
+                Ok((accepted.id.to_string(), accepted.revision.to_string()))
+            },
+        };
+        drop(engine);
+        self.run_sync(&eff, "identity deliver failed")
+    }
+
+    pub fn notify_request(&self, req: &DurableRequestInput<'_>) -> BridgeResult<(String, String)> {
+        let (id, expires_at, doc) = parse_durable_request(req)?;
+        let (engine, actor) = self.authenticate_cookie_for_workflow(req.cookie_header)?;
+        let eff = identity! {
+            identity: &engine.definition,
+            storage: &engine.backing.construction,
+            notify(actor, id.as_uuid(), expires_at, doc),
+            dispatch |accepted| {
+                Ok((accepted.id.to_string(), accepted.revision.to_string()))
+            },
+        };
+        drop(engine);
+        self.run_sync(&eff, "identity notify failed")
+    }
+
+    pub fn request_personal_data_job(
+        &self,
+        req: &DurableRequestInput<'_>,
+    ) -> BridgeResult<(String, String)> {
+        let id = parse_optional_uuid_or_new(req.request_id, "invalid personal_data_job UUID")?;
+        let expires_at = parse_optional_ttl_expiry(req.ttl_secs)?;
+        let export_json = if req.payload_json.trim().is_empty() {
+            String::from("{}")
+        } else {
+            let _ = parse_json_value(req.payload_json, 32)
+                .map_err(|_| (MandrillStatus::InvalidArg, "job payload must be valid JSON"))?;
+            req.payload_json.to_owned()
+        };
+        let (engine, _sid, recent) = self.take_recent_grant_for_cookie(req.cookie_header)?;
+        let eff = identity! {
+            identity: &engine.definition,
+            storage: &engine.backing.construction,
+            request_personal_data_job(
+                recent,
+                id.as_uuid(),
+                expires_at,
+                PersonalDataJobDoc { export_json },
+            ),
+            accept |accepted| {
+                Ok((accepted.id.to_string(), accepted.revision.to_string()))
+            },
+        };
+        drop(engine);
+        self.run_sync(&eff, "identity request_personal_data_job failed")
+    }
+
+    // -----------------------------------------------------------------------
+    // Server-Backed Browser Antiforgery & Pending Login Workflows
+    // -----------------------------------------------------------------------
+
+    pub fn browser_issue_antiforgery(
+        &self,
+        origin: &str,
+        cookie_header: &str,
+    ) -> BridgeResult<(String, String)> {
+        let engine = self.require_engine()?;
+        let headers = build_browser_headers(origin, cookie_header, "")?;
+        let issue_eff = identity! {
+            identity: &engine.definition,
+            storage: &engine.backing.construction,
+            issue_antiforgery(headers),
+        };
+        let parse_eff = effect! {
+            bind;
+            storage: &engine.backing.construction,
+            program: issue_eff,
+            body: move |resp| {
+                effect_try_future! {
+                    once;
+                    body: move |_cancel| async move {
+                        let status = resp.status();
+                        if !status.is_success() {
+                            return Err(map_http_status_to_mandrill(status));
+                        }
+                        let set_cookie = resp
+                            .headers()
+                            .get(server_http::header::SET_COOKIE)
+                            .and_then(|v| v.to_str().ok())
+                            .ok_or(MandrillStatus::InternalDefect)?
+                            .to_owned();
+                        let bytes = body_to_bytes(resp.into_body(), MAX_ANTIFORGERY_BODY_BYTES)
+                            .await
+                            .map_err(|_| MandrillStatus::IoError)?;
+                        let text = core::str::from_utf8(&bytes)
+                            .map_err(|_| MandrillStatus::InternalDefect)?;
+                        let parsed = parse_json_value(text, 8)
+                            .map_err(|_| MandrillStatus::InternalDefect)?;
+                        let token = parsed
+                            .get("token")
+                            .and_then(JsonValue::as_str)
+                            .ok_or(MandrillStatus::InternalDefect)?
+                            .to_owned();
+                        Ok((token, set_cookie))
+                    },
+                    on_error: core::convert::identity,
+                }
+            },
+        };
+        drop(engine);
+        self.run_sync(&parse_eff, "identity browser_issue_antiforgery failed")
+    }
+
+    pub fn browser_retain_pending(
+        &self,
+        pending_token: &str,
+        req: &BrowserPendingRequest<'_>,
+    ) -> BridgeResult<()> {
+        let engine = self.require_engine()?;
+        let headers = build_browser_headers(req.origin, req.cookie_header, req.csrf_token)?;
+        let pending = self.take_pending_login(pending_token)?;
+        let eff = identity! {
+            identity: &engine.definition,
+            storage: &engine.backing.construction,
+            retain_pending_browser(pending, headers),
+        };
+        drop(engine);
+        self.run_sync(&eff, "identity browser_retain_pending failed")
+    }
+
+    pub fn browser_resume_pending(&self, req: &BrowserPendingRequest<'_>) -> BridgeResult<String> {
+        let engine = self.require_engine()?;
+        let headers = build_browser_headers(req.origin, req.cookie_header, req.csrf_token)?;
+        let eff = identity! {
+            identity: &engine.definition,
+            storage: &engine.backing.construction,
+            resume_pending_browser(headers),
+        };
+        drop(engine);
+        let pending = self
+            .run_sync(&eff, "identity browser_resume_pending failed")?
+            .ok_or((MandrillStatus::NotFound, "no pending browser login retained"))?;
+        self.retain_pending_login(pending)
+    }
+
+    // -----------------------------------------------------------------------
+    // Server Stage Descriptors & Checks (`workflows::{cookie,bearer,antiforgery,authorization}_stage`)
+    // -----------------------------------------------------------------------
+
+    pub fn stage_check(&self, req: &IdentityStageCheckRequest<'_>) -> BridgeResult<bool> {
+        let engine = self.require_engine()?;
+        let server_req = build_stage_server_request(req)?;
+        let (eff, ctx) = match req.stage_kind {
+            0 => (
+                identity! {
+                    identity: &engine.definition,
+                    storage: &engine.backing.construction,
+                    cookie_stage(),
+                }(server_req),
+                "identity cookie_stage failed",
+            ),
+            1 => {
+                let cap = parse_stage_header_cap(req.max_header_bytes)?;
+                (
+                    identity! {
+                        identity: &engine.definition,
+                        storage: &engine.backing.construction,
+                        prepared_cookie_stage(cap),
+                    }(server_req),
+                    "identity prepared_cookie_stage failed",
+                )
+            }
+            2 => (
+                identity! {
+                    identity: &engine.definition,
+                    storage: &engine.backing.construction,
+                    selected_bearer_stage(),
+                }(server_req),
+                "identity selected_bearer_stage failed",
+            ),
+            3 => {
+                let cap = parse_stage_header_cap(req.max_header_bytes)?;
+                (
+                    identity! {
+                        identity: &engine.definition,
+                        storage: &engine.backing.construction,
+                        prepared_bearer_stage(cap),
+                    }(server_req),
+                    "identity prepared_bearer_stage failed",
+                )
+            }
+            4 => {
+                self.install_stage_actor_if_present(&engine, &server_req, req)?;
+                (
+                    identity! {
+                        identity: &engine.definition,
+                        storage: &engine.backing.construction,
+                        selected_antiforgery_stage(),
+                    }(server_req),
+                    "identity selected_antiforgery_stage failed",
+                )
+            }
+            5 => {
+                self.install_stage_actor_if_present(&engine, &server_req, req)?;
+                let policy = parse_stage_authorization_policy(
+                    &engine.policy.permission_claim_type,
+                    req.required_policy,
+                )?;
+                let eff = identity! {
+                    identity: &engine.definition,
+                    storage: &engine.backing.construction,
+                    authorization_stage(policy),
+                }(server_req);
+                drop(engine);
+                self.run_sync(&eff, "identity authorization_stage failed")?;
+                return Ok(true);
+            }
+            _ => {
+                drop(engine);
+                return Err((MandrillStatus::InvalidArg, "invalid identity stage_kind (0..=5)"));
+            }
+        };
+        drop(engine);
+        self.run_sync(&eff, ctx)
+    }
+
+    fn install_stage_actor_if_present(
+        &self,
+        engine: &Arc<IdentityEngine>,
+        server_req: &ServerRequest,
+        req: &IdentityStageCheckRequest<'_>,
+    ) -> BridgeResult<()> {
+        if !req.authorization.trim().is_empty() {
+            let cloned = server_req
+                .try_clone()
+                .map_err(|e| (map_memory_status(e), "stage request clone failed"))?;
+            let stage = identity! {
+                identity: &engine.definition,
+                storage: &engine.backing.construction,
+                selected_bearer_stage(),
+            };
+            let _ = self.run_sync(&stage(cloned), "stage bearer auth failed")?;
+            return Ok(());
+        }
+        if !req.cookie.trim().is_empty() {
+            let cloned = server_req
+                .try_clone()
+                .map_err(|e| (map_memory_status(e), "stage request clone failed"))?;
+            let stage = identity! {
+                identity: &engine.definition,
+                storage: &engine.backing.construction,
+                cookie_stage(),
+            };
+            if self.run_sync(&stage(cloned), "stage native cookie auth failed")? {
+                return Ok(());
+            }
+            let auth_eff = authenticate_cookie_session_effect(
+                Arc::clone(&self.env),
+                Arc::clone(engine),
+                req.cookie.to_owned(),
+            );
+            if let Ok((actor, _session)) =
+                self.run_sync(&auth_eff, "stage session cookie auth failed")
+            {
+                server_req.insert_extension(actor);
+            }
+        }
+        Ok(())
     }
 
     // -----------------------------------------------------------------------
@@ -1300,6 +2237,337 @@ fn parse_passkey_assertion_json(raw: &str) -> BridgeResult<PasskeyAssertionRespo
         signature,
         user_handle,
     ))
+}
+
+fn serialize_passkey_creation_options(
+    options: &PublicKeyCredentialCreationOptions,
+) -> BridgeResult<String> {
+    let timeout_ms = u64::try_from(options.timeout().as_millis()).unwrap_or(300_000);
+    let challenge = base64_url_encode(options.challenge().as_bytes());
+    let user_id = base64_url_encode(options.user().id());
+    build_json_string(|w| {
+        w.begin_object()?;
+        json_str_field(w, "challenge", &challenge)?;
+        w.property("timeout")?;
+        w.u64(timeout_ms)?;
+        w.property("rp")?;
+        w.begin_object()?;
+        json_str_field(w, "id", options.relying_party().id())?;
+        json_str_field(w, "name", options.relying_party().name())?;
+        w.end_object()?;
+        w.property("user")?;
+        w.begin_object()?;
+        json_str_field(w, "id", &user_id)?;
+        json_str_field(w, "name", options.user().name())?;
+        json_str_field(w, "displayName", options.user().display_name())?;
+        w.end_object()?;
+        w.property("pubKeyCredParams")?;
+        w.begin_array()?;
+        for param in options.public_key_credential_parameters() {
+            w.begin_object()?;
+            json_str_field(w, "type", param.credential_type())?;
+            w.property("alg")?;
+            w.i64(i64::from(param.algorithm()))?;
+            w.end_object()?;
+        }
+        w.end_array()?;
+        w.property("excludeCredentials")?;
+        w.begin_array()?;
+        for desc in options.exclude_credentials() {
+            let cred_id = base64_url_encode(desc.id().as_bytes());
+            w.begin_object()?;
+            json_str_field(w, "id", &cred_id)?;
+            json_str_field(w, "type", desc.credential_type())?;
+            w.end_object()?;
+        }
+        w.end_array()?;
+        w.property("authenticatorSelection")?;
+        w.begin_object()?;
+        json_str_field(w, "residentKey", options.authenticator_selection().resident_key())?;
+        json_bool_field(
+            w,
+            "requireResidentKey",
+            options.authenticator_selection().require_resident_key(),
+        )?;
+        json_str_field(
+            w,
+            "userVerification",
+            options.authenticator_selection().user_verification().as_str(),
+        )?;
+        w.end_object()?;
+        json_str_field(w, "attestation", options.attestation())?;
+        w.end_object()
+    })
+}
+
+fn parse_passkey_registration_json(raw: &str) -> BridgeResult<PasskeyRegistrationResponse> {
+    let val = parse_json_value(raw, 16)
+        .map_err(|_| (MandrillStatus::InvalidArg, "invalid passkey registration JSON"))?;
+    let client_b64 = val
+        .get("client_data_json")
+        .or_else(|| val.get("clientDataJSON"))
+        .and_then(JsonValue::as_str)
+        .ok_or((
+            MandrillStatus::InvalidArg,
+            "missing client_data_json in passkey registration",
+        ))?;
+    let attest_b64 = val
+        .get("attestation_object")
+        .or_else(|| val.get("attestationObject"))
+        .and_then(JsonValue::as_str)
+        .ok_or((
+            MandrillStatus::InvalidArg,
+            "missing attestation_object in passkey registration",
+        ))?;
+    let client_data = base64_url_decode(client_b64)
+        .map_err(|st| (st, "invalid base64url client_data_json"))?;
+    let attestation = base64_url_decode(attest_b64)
+        .map_err(|st| (st, "invalid base64url attestation_object"))?;
+    let transports = match val.get("transports").and_then(JsonValue::as_array) {
+        Some(items) => {
+            let mut parsed = Vec::with_capacity(items.len());
+            for item in items {
+                let s = item
+                    .as_str()
+                    .ok_or((MandrillStatus::InvalidArg, "passkey transport must be string"))?;
+                let tr = PasskeyTransport::parse(s)
+                    .map_err(|_| (MandrillStatus::InvalidArg, "invalid passkey transport"))?;
+                parsed.push(tr);
+            }
+            Some(parsed)
+        }
+        None => None,
+    };
+    Ok(PasskeyRegistrationResponse::new(
+        client_data,
+        attestation,
+        transports,
+    ))
+}
+
+fn parse_optional_uuid_or_new(
+    raw: &str,
+    err: &'static str,
+) -> BridgeResult<effect_server_identity::native::identity::models::UserId> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        Ok(UserId::new())
+    } else {
+        UserId::parse(trimmed).map_err(|_| (MandrillStatus::InvalidArg, err))
+    }
+}
+
+fn parse_optional_unix_expiry(unix_secs: i64) -> BridgeResult<Option<OffsetDateTime>> {
+    if unix_secs == 0 {
+        return Ok(None);
+    }
+    if unix_secs < 0 {
+        return Err((MandrillStatus::InvalidArg, "expires_at_unix must be >= 0"));
+    }
+    OffsetDateTime::from_unix_timestamp(unix_secs)
+        .map(Some)
+        .map_err(|_| (MandrillStatus::InvalidArg, "invalid expires_at_unix timestamp"))
+}
+
+fn parse_optional_ttl_expiry(ttl_secs: i64) -> BridgeResult<Option<OffsetDateTime>> {
+    if ttl_secs == 0 {
+        return Ok(None);
+    }
+    if ttl_secs < 0 {
+        return Err((MandrillStatus::InvalidArg, "ttl_secs must be >= 0"));
+    }
+    OffsetDateTime::now_utc()
+        .checked_add(Duration::seconds(ttl_secs))
+        .map(Some)
+        .ok_or((MandrillStatus::InvalidArg, "ttl_secs expiry overflow"))
+}
+
+fn parse_durable_request(
+    req: &DurableRequestInput<'_>,
+) -> BridgeResult<(
+    effect_server_identity::native::identity::models::UserId,
+    Option<OffsetDateTime>,
+    DurableRequestDoc,
+)> {
+    let id = parse_optional_uuid_or_new(req.request_id, "invalid durable request UUID")?;
+    let expires_at = parse_optional_ttl_expiry(req.ttl_secs)?;
+    let kind = req.kind.trim();
+    if kind.is_empty() || kind.len() > 128 {
+        return Err((MandrillStatus::InvalidArg, "durable request kind must be 1..=128 bytes"));
+    }
+    let payload_json = if req.payload_json.trim().is_empty() {
+        String::from("{}")
+    } else {
+        let _ = parse_json_value(req.payload_json, 32)
+            .map_err(|_| (MandrillStatus::InvalidArg, "durable payload must be valid JSON"))?;
+        req.payload_json.to_owned()
+    };
+    Ok((
+        id,
+        expires_at,
+        DurableRequestDoc {
+            kind: kind.to_owned(),
+            payload_json,
+        },
+    ))
+}
+
+fn encode_account_snapshot_summary_json(snapshot: &StoredAccountSnapshot) -> BridgeResult<String> {
+    let user = snapshot.user.metadata();
+    let is_protected = matches!(snapshot.user, AccountState::Protected(_));
+    let mut uid_buf = StackFmt::<64>::new();
+    let _ = memory_write! {
+        into: uid_buf,
+        format: format_args!("{}", user.id()),
+    };
+    build_json_string(|w| {
+        w.begin_object()?;
+        json_str_field(w, "user_id", uid_buf.as_str())?;
+        json_opt_str_field(w, "user_name", user.user_name().map(UserName::as_str))?;
+        json_opt_str_field(w, "email", user.email().map(EmailAddress::as_str))?;
+        json_bool_field(w, "email_confirmed", user.email_confirmed())?;
+        json_opt_str_field(w, "phone_number", user.phone_number().map(PhoneNumber::as_str))?;
+        json_bool_field(w, "phone_number_confirmed", user.phone_number_confirmed())?;
+        json_bool_field(w, "two_factor_enabled", user.two_factor_enabled())?;
+        json_bool_field(w, "lockout_enabled", user.lockout_enabled())?;
+        json_bool_field(w, "is_protected", is_protected)?;
+        w.property("access_failed_count")?;
+        w.u64(u64::from(user.access_failed_count()))?;
+        w.property("role_count")?;
+        w.u64(u64::try_from(snapshot.roles.len()).unwrap_or(0))?;
+        w.property("claim_count")?;
+        w.u64(u64::try_from(snapshot.claims.len()).unwrap_or(0))?;
+        w.property("login_count")?;
+        w.u64(u64::try_from(snapshot.logins.len()).unwrap_or(0))?;
+        w.property("token_count")?;
+        w.u64(u64::try_from(snapshot.tokens.len()).unwrap_or(0))?;
+        w.property("recovery_hash_count")?;
+        w.u64(u64::try_from(snapshot.recovery_hashes.len()).unwrap_or(0))?;
+        w.property("passkey_count")?;
+        w.u64(u64::try_from(snapshot.passkeys.len()).unwrap_or(0))?;
+        w.end_object()
+    })
+}
+
+fn build_browser_headers(
+    origin: &str,
+    cookie_header: &str,
+    csrf_token: &str,
+) -> BridgeResult<HeaderMap> {
+    let mut headers = HeaderMap::new();
+    if !origin.trim().is_empty() {
+        let hv = HeaderValue::from_str(origin.trim())
+            .map_err(|_| (MandrillStatus::InvalidArg, "invalid browser origin header"))?;
+        let _ = headers.insert(server_http::header::ORIGIN, hv);
+    }
+    if !cookie_header.trim().is_empty() {
+        let hv = HeaderValue::from_str(cookie_header.trim())
+            .map_err(|_| (MandrillStatus::InvalidArg, "invalid browser cookie header"))?;
+        let _ = headers.insert(server_http::header::COOKIE, hv);
+    }
+    if !csrf_token.trim().is_empty() {
+        let hv = HeaderValue::from_str(csrf_token.trim())
+            .map_err(|_| (MandrillStatus::InvalidArg, "invalid browser csrf header"))?;
+        let _ = headers.insert(HeaderName::from_static("x-identity-csrf"), hv);
+    }
+    Ok(headers)
+}
+
+fn build_stage_server_request(req: &IdentityStageCheckRequest<'_>) -> BridgeResult<ServerRequest> {
+    let method_str = if req.method.trim().is_empty() {
+        "GET"
+    } else {
+        req.method.trim()
+    };
+    let method = Method::from_bytes(method_str.as_bytes())
+        .map_err(|_| (MandrillStatus::InvalidArg, "invalid HTTP method for identity stage"))?;
+    let uri = if req.uri.trim().is_empty() {
+        "/"
+    } else {
+        req.uri.trim()
+    };
+    let mut builder = server_http::Request::builder().method(method).uri(uri);
+    if !req.origin.trim().is_empty() {
+        let hv = HeaderValue::from_str(req.origin.trim())
+            .map_err(|_| (MandrillStatus::InvalidArg, "invalid stage origin header"))?;
+        builder = builder.header(server_http::header::ORIGIN, hv);
+    }
+    if !req.cookie.trim().is_empty() {
+        let hv = HeaderValue::from_str(req.cookie.trim())
+            .map_err(|_| (MandrillStatus::InvalidArg, "invalid stage cookie header"))?;
+        builder = builder.header(server_http::header::COOKIE, hv);
+    }
+    if !req.authorization.trim().is_empty() {
+        let hv = HeaderValue::from_str(req.authorization.trim())
+            .map_err(|_| (MandrillStatus::InvalidArg, "invalid stage authorization header"))?;
+        builder = builder.header(server_http::header::AUTHORIZATION, hv);
+    }
+    if !req.csrf.trim().is_empty() {
+        let hv = HeaderValue::from_str(req.csrf.trim())
+            .map_err(|_| (MandrillStatus::InvalidArg, "invalid stage csrf header"))?;
+        builder = builder.header(HeaderName::from_static("x-identity-csrf"), hv);
+    }
+    let http_req = builder
+        .body(ServerBody::empty())
+        .map_err(|_| (MandrillStatus::InvalidArg, "failed building identity stage request"))?;
+    let cancel = Cancellation::try_new()
+        .map_err(|e| (map_memory_status(e), "identity stage cancellation failed"))?;
+    ServerRequest::from_native(http_req, cancel)
+        .map_err(|_| (MandrillStatus::InternalDefect, "identity stage Request wrap failed"))
+}
+
+fn parse_stage_authorization_policy(
+    perm_claim_type: &str,
+    required_policy: &str,
+) -> BridgeResult<RoleClaimAuthorizationPolicy> {
+    let trimmed = required_policy.trim();
+    if trimmed.is_empty() {
+        return Ok(RoleClaimAuthorizationPolicy::require_authenticated_user());
+    }
+    if let Some(role) = trimmed.strip_prefix("role:") {
+        let r = role.trim();
+        if r.is_empty() {
+            return Err((MandrillStatus::InvalidArg, "empty role: authorization requirement"));
+        }
+        return Ok(RoleClaimAuthorizationPolicy::require_role(r.to_owned()));
+    }
+    if let Some(claim_spec) = trimmed.strip_prefix("claim:") {
+        let Some((ct, cv)) = claim_spec.split_once('=') else {
+            return Err((
+                MandrillStatus::InvalidArg,
+                "claim: authorization policy requires claim:<type>=<value>",
+            ));
+        };
+        if ct.trim().is_empty() || cv.trim().is_empty() {
+            return Err((MandrillStatus::InvalidArg, "empty claim type or value"));
+        }
+        return Ok(RoleClaimAuthorizationPolicy::require_claim(
+            ct.trim().to_owned(),
+            cv.trim().to_owned(),
+        ));
+    }
+    Ok(RoleClaimAuthorizationPolicy::require_claim(
+        perm_claim_type.to_owned(),
+        trimmed.to_owned(),
+    ))
+}
+
+fn parse_stage_header_cap(max_header_bytes: usize) -> BridgeResult<NonZeroUsize> {
+    NonZeroUsize::new(max_header_bytes).ok_or((
+        MandrillStatus::InvalidConfig,
+        "prepared identity stage max_header_bytes must be > 0",
+    ))
+}
+
+const fn map_http_status_to_mandrill(status: StatusCode) -> MandrillStatus {
+    match status {
+        StatusCode::BAD_REQUEST => MandrillStatus::InvalidArg,
+        StatusCode::UNAUTHORIZED => MandrillStatus::Unauthorized,
+        StatusCode::FORBIDDEN => MandrillStatus::Forbidden,
+        StatusCode::NOT_FOUND => MandrillStatus::NotFound,
+        StatusCode::CONFLICT => MandrillStatus::Conflict,
+        _ => MandrillStatus::IoError,
+    }
 }
 
 fn encode_personal_data_json(

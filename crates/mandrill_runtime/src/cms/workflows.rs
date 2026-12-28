@@ -777,11 +777,14 @@ fn check_relation_rows_draft(
 ) -> effect_cms::validation::RelationRowsObservation<CmsBridgeError> {
     let mut issues = Vec::new();
     let rows = draft.rows();
-    let mut seen: Vec<String> = Vec::with_capacity(rows.len());
-    for row in &rows {
+    for (idx, row) in rows.iter().enumerate() {
         if row.selection.is_valid() {
             let ident = row.selection.identity();
-            if seen.iter().any(|s| s == &ident) {
+            let is_dup = rows.get(..idx).is_some_and(|prev| {
+                prev.iter()
+                    .any(|p| p.selection.is_valid() && p.selection.identity() == ident)
+            });
+            if is_dup {
                 let mut msg = StackFmt::<128>::new();
                 let _ = memory_write! {
                     into: msg,
@@ -793,8 +796,6 @@ fn check_relation_rows_draft(
                     code: "duplicate".to_owned(),
                     message: msg.as_str().to_owned(),
                 });
-            } else {
-                seen.push(ident);
             }
         }
     }

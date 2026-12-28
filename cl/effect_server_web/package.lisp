@@ -385,6 +385,21 @@
    #:validate-i18n-limits-config
    #:web-i18n-configure-limits
    #:web-i18n-reload
+   ;; Feature 3B i18n HTML sink writes, `LocalePreferences`, & culture resolution (`i18n.lisp`)
+   #:web-i18n-write-html-sink
+   #:web-i18n-write-html-sink-args
+   #:LocalePreferenceStatus
+   #:locale-preference-status-has-persisted
+   #:locale-preference-status-has-failure
+   #:locale-preference-status-user
+   #:locale-preference-status-locale
+   #:ResolvedCultures
+   #:resolved-cultures-ui
+   #:resolved-cultures-formatting
+   #:web-i18n-preferences-init
+   #:web-i18n-preferences-submit
+   #:web-i18n-preferences-status
+   #:web-i18n-resolve-cultures
 
    ;; Phase R12 / Domain 19 OutputCache, Maintenance, Availability, Diagnostics, & Prometheus (`subsystems.lisp`)
    #:OutputCacheConfig
@@ -500,4 +515,64 @@
    #:output-cache-eligible?
    #:output-cache-partition-match?
    #:probe-signal-healthy?
-   #:compression-vary-eligible?))
+   #:compression-vary-eligible?
+   ;; Feature 3B SessionAdmission, enforce_rate, application, observability,
+   ;; dashboard, database, identity, & rendering (`subsystems.lisp`)
+   #:WebRateDecisionKind
+   #:WebRateAllowed
+   #:WebRateDenied
+   #:WebRateImpossibleCost
+   #:WebRateAdaptationRequired
+   #:web-rate-decision-kind-code
+   #:web-rate-decision-kind-from-code
+   #:WebRateDecision
+   #:web-rate-decision-allowed
+   #:web-rate-decision-kind
+   #:web-rate-decision-remaining
+   #:web-rate-decision-retry-after-ms
+   #:web-session-admission-init
+   #:web-session-acquire
+   #:web-session-release
+   #:web-session-active
+   #:web-session-admission-shutdown
+   #:with-session-admission
+   #:web-rate-limit-init
+   #:web-rate-limit-enforce
+   #:WebApplicationSummary
+   #:web-application-summary-startup-frames
+   #:web-application-summary-per-request-frames
+   #:web-application-summary-recipe-bytes
+   #:web-application-summary-work-bytes
+   #:web-application-summary-has-static-assets
+   #:web-application-describe
+   #:WebObservabilityStatus
+   #:web-observability-status-enabled
+   #:web-observability-status-max-concurrent-spans
+   #:web-observability-status-span-name
+   #:web-observability-configure
+   #:web-observability-status
+   #:WebDashboardAccess
+   #:web-dashboard-access-allowed
+   #:web-dashboard-access-fragment-target
+   #:web-dashboard-access-snapshot
+   #:web-dashboard-configure
+   #:web-dashboard-check-access
+   #:WebDatabaseStatus
+   #:web-database-status-ready
+   #:web-database-status-sync-available
+   #:web-database-status-cdc-operations
+   #:web-database-status-main-wal-bytes
+   #:web-database-status-revert-wal-bytes
+   #:web-database-status-network-sent-bytes
+   #:web-database-status-network-received-bytes
+   #:web-database-status
+   #:WebIdentityStageKind
+   #:WebIdentityVerifiedBearer
+   #:WebIdentityPreparedVerifiedBearer
+   #:WebIdentityVerifiedCookie
+   #:WebIdentityPreparedVerifiedCookie
+   #:WebIdentityServerAntiforgery
+   #:web-identity-stage-kind-code
+   #:web-identity-stage-kind-from-code
+   #:web-identity-stage-check
+   #:web-render-escaped-html))

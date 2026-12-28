@@ -10134,32 +10134,92 @@ fn r14_verify_scoped_pages(
     r14_verify_render_ui_page(rt)
 }
 
-#[test]
-fn phase_r14_bearer_external_passkey_gdpr_scoped_pages_and_ui() -> Result<(), String> {
-    let rt = create_full_runtime()?;
-    let pool_id = open_r13_memory_pool(rt)?;
-    r14_init_v2(rt, pool_id)?;
-
-    let email = "flows-r14@example.test";
-    let user_id = r14_signup_user(rt, email, R14_VALID_PASSWORD)?;
-    let actor_cookie = r14_login_async_cookie(rt, email, R14_VALID_PASSWORD, 1421)?;
-    r14_verify_bearer_lifecycle(rt, email, R14_VALID_PASSWORD)?;
-
+fn r14_verify_external_and_passkey(
+    rt: *mut MandrillRuntime,
+    email: &str,
+    actor_cookie: &[u8],
+) -> Result<(), String> {
     let (mut ext_cookie_buf, mut ext_cookie_len) = ([0_u8; 4096], 0_usize);
-    // SAFETY: external login issues valid session cookie.
+    // SAFETY: fail-closed rejection BEFORE configuring external provider.
+    let unconfigured_ext_rc = unsafe {
+        mandrill_identity_external_login(
+            rt, b"oidc".as_ptr(), 4, b"ext-key-14".as_ptr(), 10,
+            email.as_ptr(), email.len(),
+            ext_cookie_buf.as_mut_ptr(), ext_cookie_buf.len(), &raw mut ext_cookie_len,
+        )
+    };
+    assert_ne!(unconfigured_ext_rc, MandrillStatus::Ok.as_i32());
+
+    let (mut json_buf, mut json_len) = ([0_u8; 8192], 0_usize);
+    // SAFETY: fail-closed rejection BEFORE configuring Passkey RP.
+    let unconfigured_pk_rc = unsafe {
+        mandrill_identity_passkey_login_options(
+            rt, email.as_ptr(), email.len(),
+            json_buf.as_mut_ptr(), json_buf.len(), &raw mut json_len,
+        )
+    };
+    assert_ne!(unconfigured_pk_rc, MandrillStatus::Ok.as_i32());
+
+    let ext_signing_key = b"r14-external-signing-key-32bytes";
+    check_ok(
+        unsafe {
+            mandrill_runtime::mandrill_identity_configure_external_provider(
+                rt, b"oidc".as_ptr(), 4, ext_signing_key.as_ptr(), ext_signing_key.len(),
+            )
+        },
+        "r14 configure_external_provider",
+    )?;
+    let (mut assertion_buf, mut assertion_len) = ([0_u8; 4096], 0_usize);
+    check_ok(
+        unsafe {
+            mandrill_runtime::mandrill_identity_sign_external_assertion(
+                rt, b"oidc".as_ptr(), 4, b"ext-key-14".as_ptr(), 10,
+                email.as_ptr(), email.len(), 300,
+                assertion_buf.as_mut_ptr(), assertion_buf.len(), &raw mut assertion_len,
+            )
+        },
+        "r14 sign_external_assertion",
+    )?;
+    assert!(assertion_len > 0);
+    check_ok(
+        unsafe {
+            mandrill_runtime::mandrill_identity_external_link(
+                rt, actor_cookie.as_ptr(), actor_cookie.len(),
+                b"oidc".as_ptr(), 4, assertion_buf.as_ptr(), assertion_len,
+            )
+        },
+        "r14 external_link",
+    )?;
+    // SAFETY: verified signed external login issues valid session cookie.
     check_ok(
         unsafe {
             mandrill_identity_external_login(
-                rt, b"oidc".as_ptr(), 4, b"ext-key-14".as_ptr(), 10,
-                b"ext-r14@example.test".as_ptr(), 20,
+                rt, b"oidc".as_ptr(), 4, assertion_buf.as_ptr(), assertion_len,
+                email.as_ptr(), email.len(),
                 ext_cookie_buf.as_mut_ptr(), ext_cookie_buf.len(), &raw mut ext_cookie_len,
             )
         },
         "r14 external_login",
     )?;
     assert!(ext_cookie_len > 0);
+    Ok(())
+}
 
+fn r14_verify_passkey_and_gdpr(
+    rt: *mut MandrillRuntime,
+    email: &str,
+    actor_cookie: &[u8],
+) -> Result<(), String> {
     let (mut json_buf, mut json_len) = ([0_u8; 8192], 0_usize);
+    check_ok(
+        unsafe {
+            mandrill_runtime::mandrill_identity_configure_passkeys(
+                rt, b"example.test".as_ptr(), 12, b"R14 Example".as_ptr(), 11,
+                b"https://example.test".as_ptr(), 20, 1,
+            )
+        },
+        "r14 configure_passkeys",
+    )?;
     check_ok(
         unsafe {
             mandrill_identity_passkey_login_options(
@@ -10190,6 +10250,21 @@ fn phase_r14_bearer_external_passkey_gdpr_scoped_pages_and_ui() -> Result<(), St
         "r14 personal_data_job",
     )?;
     assert!(json_len > 2);
+    Ok(())
+}
+
+#[test]
+fn phase_r14_bearer_external_passkey_gdpr_scoped_pages_and_ui() -> Result<(), String> {
+    let rt = create_full_runtime()?;
+    let pool_id = open_r13_memory_pool(rt)?;
+    r14_init_v2(rt, pool_id)?;
+
+    let email = "flows-r14@example.test";
+    let user_id = r14_signup_user(rt, email, R14_VALID_PASSWORD)?;
+    let actor_cookie = r14_login_async_cookie(rt, email, R14_VALID_PASSWORD, 1421)?;
+    r14_verify_bearer_lifecycle(rt, email, R14_VALID_PASSWORD)?;
+    r14_verify_external_and_passkey(rt, email, actor_cookie.as_bytes())?;
+    r14_verify_passkey_and_gdpr(rt, email, actor_cookie.as_bytes())?;
 
     r14_verify_scoped_pages(rt, &user_id, &actor_cookie)?;
     check_ok(unsafe { mandrill_sql_pool_close(rt, pool_id) }, "r14 close flows pool")?;

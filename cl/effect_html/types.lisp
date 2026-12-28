@@ -20,6 +20,7 @@
   (ffi:+mandrill-status-conflict+           HtmlConflict)
   (ffi:+mandrill-status-protocol-error+     HtmlProtocolError)
   (ffi:+mandrill-status-subsystem-disabled+ HtmlSubsystemDisabled)
+  (ffi:+mandrill-status-missing-capability+ HtmlMissingCapability)
   (cl:nil                                   HtmlJsonEncodeError)
   (ffi:+mandrill-status-internal-defect+    HtmlInternalDefect))
 
@@ -1113,3 +1114,237 @@
       (eff:from-ffi-rt html-error-from-status rt-raw "datastar-remove-elements"
         (fn () (lisp (-> (Result I32 String)) (rt-raw selector event-id)
                  (rt:ffi-result (ffi:html-datastar-remove-elements rt-raw selector :event-id event-id))))))))
+
+;; Capability-Typed `effect_html::builder::HtmlBuilder<CAPS>` ------------------
+
+(eff:def-const +html-cap-none+ :u32
+  (lisp (-> U32) () ffi:+mandrill-html-cap-none+)
+  "Pure inert HTML rendering capability bitmask (`HTML_CAP_NONE`)."
+  :export cl:nil)
+
+(eff:def-const +html-cap-nonce+ :u32
+  (lisp (-> U32) () ffi:+mandrill-html-cap-nonce+)
+  "CSP per-response nonce emission capability bit (`HTML_CAP_NONCE`)."
+  :export cl:nil)
+
+(eff:def-const +html-cap-locale+ :u32
+  (lisp (-> U32) () ffi:+mandrill-html-cap-locale+)
+  "Request locale access capability bit (`HTML_CAP_LOCALE`)."
+  :export cl:nil)
+
+(eff:def-const +html-cap-csrf+ :u32
+  (lisp (-> U32) () ffi:+mandrill-html-cap-csrf+)
+  "CSRF hidden input emission capability bit (`HTML_CAP_CSRF`)."
+  :export cl:nil)
+
+(eff:def-const +html-cap-datastar+ :u32
+  (lisp (-> U32) () ffi:+mandrill-html-cap-datastar+)
+  "Datastar reactive attribute emission capability bit (`HTML_CAP_DATASTAR`)."
+  :export cl:nil)
+
+(eff:def-const +html-cap-all+ :u32
+  (lisp (-> U32) () ffi:+mandrill-html-cap-all+)
+  "Combined request capability bitmask (`HTML_CAP_ALL`)."
+  :export cl:nil)
+
+(eff:def-record HtmlBuilder ()
+  (:builder-caps       :u32    :accessor html-builder-caps)
+  (:builder-nonce      :string :accessor %html-builder-nonce-val)
+  (:builder-locale     :string :accessor %html-builder-locale-val)
+  (:builder-csrf-field :string :accessor %html-builder-csrf-field-val)
+  (:builder-csrf-token :string :accessor %html-builder-csrf-token-val))
+
+(coalton-toplevel
+
+  (declare %cap-bit-set? (U32 * U32 -> Boolean))
+  (define (%cap-bit-set? mask bit)
+    (lisp (-> Boolean) (mask bit)
+      (cl:if (cl:zerop (cl:logand mask bit)) coalton:False coalton:True)))
+
+  (declare inert-html (Void -> HtmlBuilder))
+  (define (inert-html)
+    "Construct an inert `HtmlBuilder` carrying zero capabilities (`+html-cap-none+`)."
+    (HtmlBuilder +html-cap-none+ "" "" "" ""))
+
+  (declare html-builder-with-nonce (String -> HtmlBuilder))
+  (define (html-builder-with-nonce nonce)
+    "Construct an `HtmlBuilder` carrying strictly `+html-cap-nonce+`."
+    (HtmlBuilder +html-cap-nonce+ nonce "" "" ""))
+
+  (declare html-builder-with-locale (String -> HtmlBuilder))
+  (define (html-builder-with-locale locale)
+    "Construct an `HtmlBuilder` carrying strictly `+html-cap-locale+`."
+    (HtmlBuilder +html-cap-locale+ "" locale "" ""))
+
+  (declare html-builder-with-csrf (String * String -> HtmlBuilder))
+  (define (html-builder-with-csrf field-name token)
+    "Construct an `HtmlBuilder` carrying strictly `+html-cap-csrf+`."
+    (HtmlBuilder +html-cap-csrf+ "" "" field-name token))
+
+  (declare html-builder-with-datastar (Void -> HtmlBuilder))
+  (define (html-builder-with-datastar)
+    "Construct an `HtmlBuilder` carrying strictly `+html-cap-datastar+`."
+    (HtmlBuilder +html-cap-datastar+ "" "" "" ""))
+
+  (declare html-builder-full (String * String * String * String -> HtmlBuilder))
+  (define (html-builder-full nonce locale csrf-field csrf-token)
+    "Construct a full-capability `HtmlBuilder` (`+html-cap-all+`)."
+    (HtmlBuilder +html-cap-all+ nonce locale csrf-field csrf-token))
+
+  (declare html-builder-check-caps (U32 * U32 -> (Result HtmlError Boolean)))
+  (define (html-builder-check-caps caps required-caps)
+    "Verify `required-caps ⊆ caps` via Rust `effect_html::builder` capability bitmask rules."
+    (let ((mk-err (the (I32 * String -> HtmlError) html-error-from-status)))
+      (lisp (-> (Result HtmlError Boolean)) (caps required-caps mk-err)
+        (cl:multiple-value-bind (st allowed-p) (ffi:html-builder-check-caps caps required-caps)
+          (cl:if (cl:zerop st)
+                 (rt:make-result-ok (cl:if allowed-p coalton:True coalton:False))
+                 (rt:make-result-err (coalton:call-coalton-function mk-err st "html-builder-check-caps")))))))
+
+  (declare html-builder-narrow (HtmlBuilder * U32 -> (Result HtmlError HtmlBuilder)))
+  (define (html-builder-narrow builder sub-caps)
+    "Covariantly narrow `builder` capabilities to `sub-caps` (`sub-caps ⊆ caps`); rejects widening."
+    (match (html-builder-check-caps (html-builder-caps builder) sub-caps)
+      ((Err e) (Err e))
+      ((Ok allowed?)
+       (if allowed?
+           (Ok (HtmlBuilder
+                sub-caps
+                (if (%cap-bit-set? sub-caps +html-cap-nonce+) (%html-builder-nonce-val builder) "")
+                (if (%cap-bit-set? sub-caps +html-cap-locale+) (%html-builder-locale-val builder) "")
+                (if (%cap-bit-set? sub-caps +html-cap-csrf+) (%html-builder-csrf-field-val builder) "")
+                (if (%cap-bit-set? sub-caps +html-cap-csrf+) (%html-builder-csrf-token-val builder) "")))
+           (Err (HtmlMissingCapability "html-builder-narrow: cannot widen HtmlBuilder capabilities"))))))
+
+  (declare html-builder-nonce (HtmlBuilder -> (Result HtmlError String)))
+  (define (html-builder-nonce builder)
+    "Read the active CSP nonce from `builder`; rejects when `+html-cap-nonce+` is absent or empty."
+    (match (html-builder-check-caps (html-builder-caps builder) +html-cap-nonce+)
+      ((Err e) (Err e))
+      ((Ok allowed?)
+       (if allowed?
+           (let ((nonce (%html-builder-nonce-val builder)))
+             (if (eff:str-empty? nonce)
+                 (Err (HtmlProtocolError "html-builder-nonce: empty CSP nonce"))
+                 (Ok nonce)))
+           (Err (HtmlMissingCapability "html-builder-nonce: requires +html-cap-nonce+"))))))
+
+  (declare html-builder-locale (HtmlBuilder -> (Result HtmlError String)))
+  (define (html-builder-locale builder)
+    "Read the active request locale from `builder`; rejects when `+html-cap-locale+` is absent or empty."
+    (match (html-builder-check-caps (html-builder-caps builder) +html-cap-locale+)
+      ((Err e) (Err e))
+      ((Ok allowed?)
+       (if allowed?
+           (let ((locale (%html-builder-locale-val builder)))
+             (if (eff:str-empty? locale)
+                 (Err (HtmlProtocolError "html-builder-locale: empty locale"))
+                 (Ok locale)))
+           (Err (HtmlMissingCapability "html-builder-locale: requires +html-cap-locale+"))))))
+
+  (declare html-builder-inert-text (HtmlSink * String -> (eff:Effect :r HtmlError Unit)))
+  (define (html-builder-inert-text sink text)
+    "Write escaped inert text into `sink` via Rust `effect_html::builder::inert_html()`."
+    (let ((rt-raw (eff:runtime-handle-raw (.sink-rt sink)))
+          (sid    (.sink-id sink)))
+      (eff:from-ffi-rt html-error-from-status rt-raw "html-builder-inert-text"
+        (fn () (lisp (-> (Result I32 Unit)) (rt-raw sid text)
+                 (rt:ffi-status (ffi:html-builder-inert-text rt-raw sid text)))))))
+
+  (declare html-builder-csp-nonce-meta (HtmlSink * HtmlBuilder -> (eff:Effect :r HtmlError Unit)))
+  (define (html-builder-csp-nonce-meta sink builder)
+    "Render `HtmlBuilder::csp_nonce_meta()` into `sink` (requires `+html-cap-nonce+`)."
+    (let ((rt-raw (eff:runtime-handle-raw (.sink-rt sink)))
+          (sid    (.sink-id sink))
+          (caps   (html-builder-caps builder))
+          (nonce  (%html-builder-nonce-val builder)))
+      (eff:from-ffi-rt html-error-from-status rt-raw "html-builder-csp-nonce-meta"
+        (fn () (lisp (-> (Result I32 Unit)) (rt-raw sid caps nonce)
+                 (rt:ffi-status (ffi:html-builder-csp-nonce-meta rt-raw sid caps nonce)))))))
+
+  (declare html-builder-script-src (HtmlSink * HtmlBuilder * String * Boolean * Boolean -> (eff:Effect :r HtmlError Unit)))
+  (define (html-builder-script-src sink builder src module? defer?)
+    "Render `HtmlBuilder::script_src()` into `sink` (requires `+html-cap-nonce+`)."
+    (let ((rt-raw (eff:runtime-handle-raw (.sink-rt sink)))
+          (sid    (.sink-id sink))
+          (caps   (html-builder-caps builder))
+          (nonce  (%html-builder-nonce-val builder)))
+      (eff:from-ffi-rt html-error-from-status rt-raw "html-builder-script-src"
+        (fn () (lisp (-> (Result I32 Unit)) (rt-raw sid caps nonce src module? defer?)
+                 (rt:ffi-status (ffi:html-builder-script-src rt-raw sid caps nonce src
+                                                             :module-p module? :defer-p defer?)))))))
+
+  (declare html-builder-inline-script (HtmlSink * HtmlBuilder * String -> (eff:Effect :r HtmlError Unit)))
+  (define (html-builder-inline-script sink builder code)
+    "Render `HtmlBuilder::inline_script()` into `sink` (requires `+html-cap-nonce+`)."
+    (let ((rt-raw (eff:runtime-handle-raw (.sink-rt sink)))
+          (sid    (.sink-id sink))
+          (caps   (html-builder-caps builder))
+          (nonce  (%html-builder-nonce-val builder)))
+      (eff:from-ffi-rt html-error-from-status rt-raw "html-builder-inline-script"
+        (fn () (lisp (-> (Result I32 Unit)) (rt-raw sid caps nonce code)
+                 (rt:ffi-status (ffi:html-builder-inline-script rt-raw sid caps nonce code)))))))
+
+  (declare html-builder-inline-style (HtmlSink * HtmlBuilder * String -> (eff:Effect :r HtmlError Unit)))
+  (define (html-builder-inline-style sink builder css)
+    "Render `HtmlBuilder::inline_style()` into `sink` (requires `+html-cap-nonce+`)."
+    (let ((rt-raw (eff:runtime-handle-raw (.sink-rt sink)))
+          (sid    (.sink-id sink))
+          (caps   (html-builder-caps builder))
+          (nonce  (%html-builder-nonce-val builder)))
+      (eff:from-ffi-rt html-error-from-status rt-raw "html-builder-inline-style"
+        (fn () (lisp (-> (Result I32 Unit)) (rt-raw sid caps nonce css)
+                 (rt:ffi-status (ffi:html-builder-inline-style rt-raw sid caps nonce css)))))))
+
+  (declare html-builder-csrf-hidden-input (HtmlSink * HtmlBuilder -> (eff:Effect :r HtmlError Unit)))
+  (define (html-builder-csrf-hidden-input sink builder)
+    "Render `HtmlBuilder::csrf_hidden_input()` into `sink` (requires `+html-cap-csrf+`)."
+    (let ((rt-raw (eff:runtime-handle-raw (.sink-rt sink)))
+          (sid    (.sink-id sink))
+          (caps   (html-builder-caps builder))
+          (field  (%html-builder-csrf-field-val builder))
+          (token  (%html-builder-csrf-token-val builder)))
+      (eff:from-ffi-rt html-error-from-status rt-raw "html-builder-csrf-hidden-input"
+        (fn () (lisp (-> (Result I32 Unit)) (rt-raw sid caps field token)
+                 (rt:ffi-status (ffi:html-builder-csrf-hidden-input rt-raw sid caps field token)))))))
+
+  (declare html-builder-write-locale (HtmlSink * HtmlBuilder -> (eff:Effect :r HtmlError Unit)))
+  (define (html-builder-write-locale sink builder)
+    "Write escaped `HtmlBuilder::locale()` into `sink` (requires `+html-cap-locale+`)."
+    (let ((rt-raw (eff:runtime-handle-raw (.sink-rt sink)))
+          (sid    (.sink-id sink))
+          (caps   (html-builder-caps builder))
+          (locale (%html-builder-locale-val builder)))
+      (eff:from-ffi-rt html-error-from-status rt-raw "html-builder-write-locale"
+        (fn () (lisp (-> (Result I32 Unit)) (rt-raw sid caps locale)
+                 (rt:ffi-status (ffi:html-builder-write-locale rt-raw sid caps locale)))))))
+
+  (declare html-builder-datastar-on (HtmlSink * HtmlBuilder * String * String -> (eff:Effect :r HtmlError Unit)))
+  (define (html-builder-datastar-on sink builder event expr)
+    "Emit `HtmlBuilder::datastar_on(event, expr)` onto the open tag of `sink` (requires `+html-cap-datastar+`)."
+    (let ((rt-raw (eff:runtime-handle-raw (.sink-rt sink)))
+          (sid    (.sink-id sink))
+          (caps   (html-builder-caps builder)))
+      (eff:from-ffi-rt html-error-from-status rt-raw "html-builder-datastar-on"
+        (fn () (lisp (-> (Result I32 Unit)) (rt-raw sid caps event expr)
+                 (rt:ffi-status (ffi:html-builder-datastar-on rt-raw sid caps event expr)))))))
+
+  (declare html-builder-datastar-bind (HtmlSink * HtmlBuilder * String -> (eff:Effect :r HtmlError Unit)))
+  (define (html-builder-datastar-bind sink builder signal)
+    "Emit `HtmlBuilder::datastar_bind(signal)` onto the open tag of `sink` (requires `+html-cap-datastar+`)."
+    (let ((rt-raw (eff:runtime-handle-raw (.sink-rt sink)))
+          (sid    (.sink-id sink))
+          (caps   (html-builder-caps builder)))
+      (eff:from-ffi-rt html-error-from-status rt-raw "html-builder-datastar-bind"
+        (fn () (lisp (-> (Result I32 Unit)) (rt-raw sid caps signal)
+                 (rt:ffi-status (ffi:html-builder-datastar-bind rt-raw sid caps signal)))))))
+
+  (declare html-builder-datastar-signals (HtmlSink * HtmlBuilder * String -> (eff:Effect :r HtmlError Unit)))
+  (define (html-builder-datastar-signals sink builder json)
+    "Emit `HtmlBuilder::datastar_signals(json)` onto the open tag of `sink` (requires `+html-cap-datastar+`)."
+    (let ((rt-raw (eff:runtime-handle-raw (.sink-rt sink)))
+          (sid    (.sink-id sink))
+          (caps   (html-builder-caps builder)))
+      (eff:from-ffi-rt html-error-from-status rt-raw "html-builder-datastar-signals"
+        (fn () (lisp (-> (Result I32 Unit)) (rt-raw sid caps json)
+                 (rt:ffi-status (ffi:html-builder-datastar-signals rt-raw sid caps json))))))))

@@ -71,8 +71,8 @@
 
 (eff:def-record CmsPlatformConfig (:prefix cms-platform-config :builder cms-platform-config)
   (:csrf-field-name          :string       :default "_csrf")
-  (:default-base-path        :string       :default "/admin/cms")
-  (:default-dashboard-title  :string       :default "Dashboard")
+  (:default-base-path        :string       :default "")
+  (:default-dashboard-title  :string       :default "")
   (:unauthorized-message-key :string       :default "")
   (:forbidden-message-key    :string       :default "")
   (:freshness-week-secs      :i64          :default (effect:seconds 7 d))

@@ -17,11 +17,13 @@ use crate::abi::{
 use crate::ffi::{BridgeResult, map_memory_status, read_slice_utf8};
 use crate::memory::{REGION_SQL, run_frames_work_layout};
 use crate::runtime::{MandrillRuntimeEnv, MandrillRuntimeInner};
+use crate::sql::{DynamicSqlScalar, SqlRowset};
 use effect::memory::{
     Admission, Bytes, CapacityUnit, FramePool, MemoryError, ResourceCapacity, RunFrames,
 };
 use effect::{
-    EffectConstruction, PanicMessageOverflow, PreparedPanicConfig, PreparedPanicPool, effect,
+    Effect, EffectConstruction, PanicMessageOverflow, PreparedPanicConfig, PreparedPanicPool,
+    effect, effect_try_future,
 };
 use effect_server::partition_demand::layout_envelope;
 use effect_sql::sqlx::{
@@ -30,8 +32,10 @@ use effect_sql::sqlx::{
     TursoSyncOptions,
 };
 use effect_sql::{
-    PreparedNativeRowsError, PreparedSqlRowLanes, PreparedSqlSessionCapacity,
-    PreparedSqlSessionPool, SqlClient, SqlError, sql,
+    OwnedStatement, PreparedNativeRowsError, PreparedSqlBatchCapacity, PreparedSqlBatchItem,
+    PreparedSqlBatchPool, PreparedSqlRowLanes, PreparedSqlRowsCapacity, PreparedSqlRowsPool,
+    PreparedSqlSessionCapacity, PreparedSqlSessionPool, PreparedSqlStatement,
+    PreparedSqlStatementCapacity, PreparedSqlStatementPool, SqlClient, SqlError, SqlStatement, sql,
 };
 use std::alloc::Layout;
 use std::path::PathBuf;
@@ -44,7 +48,7 @@ const SQL_OBS_FRAME_COUNT: usize = 32;
 const SQL_RECIPE_FRAME_BYTES: usize = 4096;
 const SQL_OBS_FRAME_BYTES: usize = 1024;
 const SQL_RECIPE_FRAME_ALIGN: usize = 64;
-const SQL_OBS_FRAMES_PER_OP: usize = 8;
+const SQL_OBS_FRAMES_PER_OP: usize = 24;
 const SQL_OBS_CANCEL_LISTENERS: usize = 4;
 const SQL_PANIC_SLOTS: usize = 12;
 const SQL_PANIC_MSG_BYTES: usize = 256;
@@ -53,6 +57,10 @@ const DEFAULT_ROW_BYTES_PER_ROW: usize = 4096;
 const DEFAULT_ROW_COL_NAME_BYTES: usize = 512;
 const DEFAULT_ROW_COL_TYPE_BYTES: usize = 256;
 const DEFAULT_SESSION_FRAMES: usize = 8;
+const DEFAULT_PREPARED_BATCH_STATEMENTS: usize = 8;
+const DEFAULT_PREPARED_STMT_SQL_BYTES: usize = 1024;
+const DEFAULT_PREPARED_STMT_BINDINGS: usize = 16;
+const DEFAULT_PREPARED_STMT_BINDING_BYTES: usize = 1024;
 
 /// Validated pool/connect configuration ready to open against Turso + `REGION_SQL`.
 pub struct ValidatedPoolConfig {
@@ -81,13 +89,20 @@ pub struct PreparedSqlRegionBundle {
     pub session_pool: Option<Arc<PreparedSqlSessionPool>>,
     pub row_lanes: Option<Arc<PreparedSqlRowLanes>>,
     pub shared_rows: Option<Arc<PreparedTursoRowsPool>>,
+    pub statement_pool: Option<Arc<PreparedSqlStatementPool>>,
+    pub batch_pool: Option<Arc<PreparedSqlBatchPool>>,
+    pub batch_rows_pool: Option<Arc<PreparedSqlRowsPool<PreparedSqlBatchItem<()>>>>,
 }
 
-/// Assembled `SqlClient` paired with its regional observation storage and `RunFrames`.
+/// Assembled `SqlClient` paired with its regional observation storage, `RunFrames`, and
+/// optional prepared statement/batch/rows pools in `REGION_SQL`.
 pub struct AssembledSqlClient {
     pub client: SqlClient,
     pub obs_storage: EffectConstruction<MandrillRuntimeEnv, MandrillStatus>,
     pub obs_run_frames: RunFrames,
+    pub statement_pool: Option<Arc<PreparedSqlStatementPool>>,
+    pub batch_pool: Option<Arc<PreparedSqlBatchPool>>,
+    pub batch_rows_pool: Option<Arc<PreparedSqlRowsPool<PreparedSqlBatchItem<()>>>>,
 }
 
 struct DecodedPoolStrings<'a> {
@@ -124,6 +139,7 @@ pub fn validate_legacy_pool_open(
     let cfg = MandrillSqlPoolOpenConfig {
         max_connections,
         flags,
+        busy_timeout_ms: DEFAULT_BUSY_TIMEOUT_MS,
         ..MandrillSqlPoolOpenConfig::defaults()
     };
     let strings = DecodedPoolStrings {
@@ -465,12 +481,7 @@ fn apply_connect_flags(
         "foreign_keys",
         Some(String::from(if foreign_keys { "ON" } else { "OFF" })),
     );
-    let busy_ms = if busy_timeout_ms == 0 {
-        DEFAULT_BUSY_TIMEOUT_MS
-    } else {
-        busy_timeout_ms
-    };
-    opts = opts.busy_timeout(Duration::from_millis(busy_ms));
+    opts = opts.busy_timeout(Duration::from_millis(busy_timeout_ms));
     if stmt_cache > 0
         && let Ok(cap) = usize::try_from(stmt_cache)
     {
@@ -585,8 +596,8 @@ fn prepare_sql_obs_run_frames(
         8.. => 8,
     };
     let work_count = ops.saturating_mul(SQL_OBS_FRAMES_PER_OP);
-    let cleanup_count = ops.saturating_mul(2);
-    let cancel_slots = ops.saturating_mul(2);
+    let cleanup_count = ops.saturating_mul(4);
+    let cancel_slots = ops.saturating_mul(4);
     RunFrames::new(
         rt.memory
             .frames(REGION_SQL, work_count, work_layout)
@@ -606,8 +617,59 @@ fn prepare_sql_obs_run_frames(
     .map_err(map_mem)
 }
 
+fn sql_client_op_layouts(include_atomic_batch: bool) -> Result<(Layout, Layout), MemoryError> {
+    let base_recipe = Layout::from_size_align(SQL_RECIPE_FRAME_BYTES, SQL_RECIPE_FRAME_ALIGN)
+        .map_err(|_| MemoryError::InvalidLayout)?;
+    let first_owned =
+        SqlClient::first_demand::<OwnedStatement, SqlStatement, SqlRowset, MandrillRuntimeEnv>()?;
+    let first_prepared = SqlClient::first_demand::<
+        OwnedStatement,
+        PreparedSqlStatement,
+        SqlRowset,
+        MandrillRuntimeEnv,
+    >()?;
+    let scalar_owned = SqlClient::scalar_demand::<
+        OwnedStatement,
+        SqlStatement,
+        Option<DynamicSqlScalar>,
+        MandrillRuntimeEnv,
+    >()?;
+    let scalar_prepared = SqlClient::scalar_demand::<
+        OwnedStatement,
+        PreparedSqlStatement,
+        Option<DynamicSqlScalar>,
+        MandrillRuntimeEnv,
+    >()?;
+    let batch_op = SqlClient::batch_demand::<
+        fn() -> Result<Vec<SqlStatement>, SqlError>,
+        MandrillRuntimeEnv,
+    >()?;
+    let mut recipe = layout_envelope(&[
+        base_recipe,
+        first_owned.recipe.frame_layout,
+        first_prepared.recipe.frame_layout,
+        scalar_owned.recipe.frame_layout,
+        scalar_prepared.recipe.frame_layout,
+        batch_op.recipe.frame_layout,
+    ])?;
+    let mut work = layout_envelope(&[
+        first_owned.maximum_work_layout()?,
+        first_prepared.maximum_work_layout()?,
+        scalar_owned.maximum_work_layout()?,
+        scalar_prepared.maximum_work_layout()?,
+        batch_op.maximum_work_layout()?,
+    ])?;
+    if include_atomic_batch {
+        let atomic_batch = SqlClient::batch_into_rows_atomic_demand::<(), MandrillRuntimeEnv>()?;
+        recipe = layout_envelope(&[recipe, atomic_batch.recipe.frame_layout])?;
+        work = layout_envelope(&[work, atomic_batch.maximum_work_layout()?])?;
+    }
+    Ok((recipe, work))
+}
+
 /// Prepare ALL SQL recipe frames, observation frames, observation `RunFrames`, panic diagnostics,
-/// checkout admission, session pool, and native row pools strictly from `rt.memory` (`REGION_SQL`).
+/// checkout admission, session pool, statement/batch/rows pools, and native row pools strictly
+/// from `rt.memory` (`REGION_SQL`).
 /// Fails closed with `MandrillStatus::MemoryUnderbudget` when `REGION_SQL` is disabled
 /// or underbudgeted — ZERO unbudgeted fallback `MemoryPlan`s!
 pub fn prepare_sql_region_bundle(
@@ -621,12 +683,14 @@ pub fn prepare_sql_region_bundle(
         ));
     }
     let map_mem = |e: MemoryError| (map_memory_status(e), "REGION_SQL memory underbudget");
-    let layout = Layout::from_size_align(SQL_RECIPE_FRAME_BYTES, SQL_RECIPE_FRAME_ALIGN)
-        .map_err(|_| (MandrillStatus::InvalidConfig, "invalid SQL recipe layout"))?;
-    let (obs_layout, obs_work_layout) = sql_observe_layouts().map_err(map_mem)?;
+    let (recipe_layout, client_work_layout) =
+        sql_client_op_layouts(cfg.prepared_sessions > 0).map_err(map_mem)?;
+    let (obs_layout, obs_base_work_layout) = sql_observe_layouts().map_err(map_mem)?;
+    let obs_work_layout =
+        layout_envelope(&[obs_base_work_layout, client_work_layout]).map_err(map_mem)?;
     let recipes = rt
         .memory
-        .frames(REGION_SQL, SQL_RECIPE_FRAME_COUNT, layout)
+        .frames(REGION_SQL, SQL_RECIPE_FRAME_COUNT, recipe_layout)
         .map_err(map_mem)?;
     let obs_frames = rt
         .memory
@@ -662,6 +726,8 @@ pub fn prepare_sql_region_bundle(
     let session_pool = prepare_optional_session_pool(rt, cfg.prepared_sessions)?;
     let (row_lanes, shared_rows) =
         prepare_optional_row_pools(rt, cfg.prepared_row_lanes, cfg.prepared_rows_per_lane)?;
+    let (statement_pool, batch_pool, batch_rows_pool) =
+        prepare_optional_batch_pools(rt, cfg.prepared_sessions)?;
     Ok(PreparedSqlRegionBundle {
         recipes,
         obs_storage,
@@ -671,7 +737,68 @@ pub fn prepare_sql_region_bundle(
         session_pool,
         row_lanes,
         shared_rows,
+        statement_pool,
+        batch_pool,
+        batch_rows_pool,
     })
+}
+
+type OptionalBatchPools = (
+    Option<Arc<PreparedSqlStatementPool>>,
+    Option<Arc<PreparedSqlBatchPool>>,
+    Option<Arc<PreparedSqlRowsPool<PreparedSqlBatchItem<()>>>>,
+);
+
+fn prepare_optional_batch_pools(
+    rt: &MandrillRuntimeInner,
+    sessions: usize,
+) -> BridgeResult<OptionalBatchPools> {
+    if sessions == 0 {
+        return Ok((None, None, None));
+    }
+    let stmt_count = sessions
+        .checked_mul(DEFAULT_PREPARED_BATCH_STATEMENTS)
+        .ok_or((MandrillStatus::InvalidConfig, "prepared statement count overflow"))?;
+    let stmt_cap = PreparedSqlStatementCapacity {
+        statements: stmt_count,
+        sql_bytes: DEFAULT_PREPARED_STMT_SQL_BYTES,
+        bindings: DEFAULT_PREPARED_STMT_BINDINGS,
+        binding_bytes: DEFAULT_PREPARED_STMT_BINDING_BYTES,
+    };
+    let statement_pool = sql! {
+        prepared_statement_pool;
+        memory: rt.memory,
+        region: REGION_SQL,
+        capacity: stmt_cap,
+    }
+    .map_err(|e| (map_memory_status(e), "REGION_SQL PreparedSqlStatementPool underbudget"))?;
+    let batch_cap = PreparedSqlBatchCapacity {
+        batches: sessions,
+        statements_per_batch: DEFAULT_PREPARED_BATCH_STATEMENTS,
+    };
+    let batch_pool = sql! {
+        prepared_batch_pool;
+        memory: rt.memory,
+        region: REGION_SQL,
+        capacity: batch_cap,
+    }
+    .map_err(|e| (map_memory_status(e), "REGION_SQL PreparedSqlBatchPool underbudget"))?;
+    let rows_cap = PreparedSqlRowsCapacity {
+        outputs: sessions,
+        rows_per_output: DEFAULT_PREPARED_BATCH_STATEMENTS,
+    };
+    let batch_rows_pool: PreparedSqlRowsPool<PreparedSqlBatchItem<()>> = sql! {
+        prepared_rows;
+        memory: rt.memory,
+        region: REGION_SQL,
+        capacity: rows_cap,
+    }
+    .map_err(|e| (map_memory_status(e), "REGION_SQL PreparedSqlRowsPool underbudget"))?;
+    Ok((
+        Some(Arc::new(statement_pool)),
+        Some(Arc::new(batch_pool)),
+        Some(Arc::new(batch_rows_pool)),
+    ))
 }
 
 fn prepare_optional_session_pool(
@@ -777,6 +904,9 @@ pub fn assemble_sql_client(
         session_pool,
         row_lanes,
         shared_rows,
+        statement_pool,
+        batch_pool,
+        batch_rows_pool,
     } = bundle;
     let client = {
         let built = match (session_pool, row_lanes) {
@@ -820,16 +950,25 @@ pub fn assemble_sql_client(
         client,
         obs_storage,
         obs_run_frames,
+        statement_pool,
+        batch_pool,
+        batch_rows_pool,
     })
 }
 
-/// Connect a Turso pool using validated connect and pool options.
-pub async fn connect_turso_pool(
+/// Build a lazy `Effect` connecting a Turso pool using validated connect and pool options.
+pub fn connect_turso_pool_effect(
     pool_options: TursoPoolOptions,
     connect_options: TursoConnectOptions,
-) -> Result<TursoPool, MandrillStatus> {
-    pool_options
-        .connect_with(connect_options)
-        .await
-        .map_err(|e| crate::sql::map_sql_error(&SqlError::Provider(e)))
+) -> Effect<TursoPool, MandrillStatus, MandrillRuntimeEnv> {
+    effect_try_future! {
+        once;
+        body: move |_cancel| async move {
+            pool_options
+                .connect_with(connect_options)
+                .await
+                .map_err(|e| crate::sql::map_sql_error(&SqlError::Provider(e)))
+        },
+        on_error: core::convert::identity,
+    }
 }

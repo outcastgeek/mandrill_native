@@ -1,8 +1,25 @@
 //! Regional `effect_html::runtime::HtmlRuntime`, out-of-order HTML5 DSD Suspense V1/V2,
 //! HTTP-streamed DSD Suspense (`Cache-Control: no-cache`), and single-tree `stream_outlet()`
 //! `ProgressivePage` split rendering inside `REGION_HTML`.
+//!
+//! Upstream `crates/effect_html` visibility & const-generic boundaries (zero edits to `crates/effect*`):
+//! - `effect_html::suspense::SuspenseBoundarySpec::run_and_offer` (`crates/effect_html/src/suspense.rs:262`)
+//!   is private (`fn`), and `SuspensePage<Page, E, R, const N: usize>` (`suspense.rs:272`) +
+//!   `suspense` / `suspense_with_error` (`suspense.rs:477,609`) only produce opaque
+//!   `effect_server::Reply<E, R>` (whose `body` field in `crates/effect_server/src/reply.rs:808` is private).
+//! - `effect_html::runtime::SuspenseLane` (`crates/effect_html/src/runtime.rs:401`) has private `queue`
+//!   and no `pub fn rearm_quiescent`; `SuspenseLaneLease` (`runtime.rs:408`), `SuspenseLaneLease::queue`
+//!   (`runtime.rs:415`), `SuspenseLaneLease::reset_after_scope` (`runtime.rs:421`), and
+//!   `HtmlRuntime::{checkout_suspense_lane, construction, execution, timeout_construction, timeout_execution}`
+//!   (`runtime.rs:679-704`) are all `pub(crate)`.
+//! - `effect_html::stream::ProgressiveStep::execute` (`crates/effect_html/src/stream.rs:265`) is private,
+//!   and `ProgressivePage<Prefix, E, R, const N: usize>` (`stream.rs:272`) requires compile-time `const N` +
+//!   `Prefix: HtmlNode + Send + Sync + 'static` and only returns opaque `effect_server::Reply<E, R>` via
+//!   `stream` / `stream_with_error` (`stream.rs:296,324`).
+//!   Therefore this bridge delegates directly to all public `effect_html` surfaces (`HtmlRuntime::prepare`,
+//!   `chunk_pool()`, `render_split_into_pooled_leases`, `measure_split_html`, `shadow_root`, `HtmlSink`, `html!`).
 
-use super::{HtmlState, checkout_html_temp_buffer, map_html_err};
+use super::{HtmlState, RegionalStr, checkout_html_temp_buffer, map_html_err};
 use crate::abi::{MandrillEvent, MandrillEventKind, MandrillStatus};
 use crate::event_ring::{EventRing, InFlightMeta};
 use crate::ffi::{BridgeResult, RegionalVec, map_memory_status};
@@ -186,8 +203,8 @@ impl SuspenseConfig {
 }
 
 pub struct SettledSuspenseSlot {
-    pub name: String,
-    pub body: String,
+    pub name: RegionalStr,
+    pub body: RegionalStr,
     pub trusted: bool,
 }
 
@@ -252,10 +269,10 @@ struct SlotV2TaskArgs {
     fault_kind: MandrillHtmlSlotFaultKind,
     delay_ms: u64,
     effective_timeout_ms: u64,
-    slot_name: String,
-    ok_markup: String,
-    err_markup: String,
-    timeout_markup: String,
+    slot_name: RegionalStr,
+    ok_markup: RegionalStr,
+    err_markup: RegionalStr,
+    timeout_markup: RegionalStr,
 }
 
 struct SlotBodyNode<'a> {
@@ -607,8 +624,8 @@ enum SlotWaitStatus {
 
 enum SlotV2Outcome {
     Settled {
-        name: String,
-        body: String,
+        name: RegionalStr,
+        body: RegionalStr,
         trusted: bool,
         event_flags: u32,
     },
@@ -841,8 +858,8 @@ fn push_settled_slot(
 fn apply_slot_v1_exit(
     html_state: &HtmlState,
     meta: SlotEventMeta,
-    name: String,
-    body: String,
+    name: RegionalStr,
+    body: RegionalStr,
     outcome: &Result<Exit<(), MandrillStatus>, MemoryError>,
 ) -> MandrillEvent {
     let status = match outcome {
@@ -1078,7 +1095,9 @@ impl HtmlState {
         let delay_eff = slot_v1_delay_effect(sleep_res);
         let html_state = Arc::clone(self);
         let runner_env = Arc::clone(&self.env);
-        let (name, body) = (req.slot_name.to_owned(), req.body_text.to_owned());
+        let alloc = self.html_alloc()?;
+        let name = RegionalStr::from_str(alloc, req.slot_name)?;
+        let body = RegionalStr::from_str(alloc, req.body_text)?;
         self.env.spawn_tracked_async_op_with_trace(
             InFlightMeta {
                 op_id: req.op_id,
@@ -1146,6 +1165,7 @@ impl HtmlState {
                 .map_err(|e| (map_memory_status(e), "Cancellation clone refused"))?,
         };
         let (trace_hi, trace_lo, span_id) = self.env.current_trace_ids();
+        let alloc = self.html_alloc()?;
         let args = SlotV2TaskArgs {
             meta: SlotEventMeta {
                 stream_id: req.stream_id,
@@ -1157,10 +1177,10 @@ impl HtmlState {
             fault_kind: req.fault_kind,
             delay_ms: req.delay_ms,
             effective_timeout_ms,
-            slot_name: req.slot_name.to_owned(),
-            ok_markup: req.ok_markup.to_owned(),
-            err_markup: req.err_markup.to_owned(),
-            timeout_markup: req.timeout_markup.to_owned(),
+            slot_name: RegionalStr::from_str(alloc, req.slot_name)?,
+            ok_markup: RegionalStr::from_str(alloc, req.ok_markup)?,
+            err_markup: RegionalStr::from_str(alloc, req.err_markup)?,
+            timeout_markup: RegionalStr::from_str(alloc, req.timeout_markup)?,
         };
         let exec_env_opt = self.live_runtime.with(|slot| {
             slot.as_ref()
@@ -1234,17 +1254,20 @@ impl HtmlState {
         }
     }
 
-    /// Render settled DSD Suspense slots via `effect_html::html!` + `shadow_root` (two-phase).
-    pub fn suspense_finish(
+    /// Render settled DSD Suspense slots via `effect_html::html!` + `shadow_root` directly into
+    /// caller output callback (two-phase, zero intermediate heap `Vec<u8>`).
+    pub fn suspense_finish_write(
         &self,
         rt: &MandrillRuntimeInner,
         stream_id: u64,
         out_cap: usize,
-    ) -> BridgeResult<(Vec<u8>, bool)> {
+        write: impl FnOnce(&[u8]) -> Result<(), MandrillStatus>,
+    ) -> BridgeResult<()> {
         enum FinishOutcome {
             Fatal((MandrillStatus, &'static str)),
-            Ready(Vec<u8>, bool),
+            Ready(Result<(), MandrillStatus>, bool),
         }
+        let mut write_opt = Some(write);
         let outcome = self
             .suspense
             .get_mut_with(&stream_id, |sess| {
@@ -1262,7 +1285,10 @@ impl HtmlState {
                     .as_ref()
                     .map_or(&[][..], RegionalHtmlBytes::as_slice);
                 let fits = out_cap >= slice.len();
-                Ok(FinishOutcome::Ready(slice.to_vec(), fits))
+                let res = write_opt
+                    .take()
+                    .map_or(Err(MandrillStatus::InternalDefect), |f| f(slice));
+                Ok(FinishOutcome::Ready(res, fits))
             })
             .ok_or((MandrillStatus::NotFound, "Suspense stream not found"))??;
         match outcome {
@@ -1270,11 +1296,17 @@ impl HtmlState {
                 let _ = self.suspense.remove(&stream_id);
                 Err(err)
             }
-            FinishOutcome::Ready(bytes, fits) => {
-                if fits {
+            FinishOutcome::Ready(write_res, fits) => {
+                if fits && write_res.is_ok() {
                     let _ = self.suspense.remove(&stream_id);
                 }
-                Ok((bytes, fits))
+                if matches!(write_res, Err(MandrillStatus::InvalidArg)) {
+                    return Err((MandrillStatus::InvalidArg, "Suspense output write failed"));
+                }
+                if !fits {
+                    return Err((MandrillStatus::MemoryUnderbudget, "Suspense output underbudget"));
+                }
+                write_res.map_err(|st| (st, "Suspense output write failed"))
             }
         }
     }

@@ -138,6 +138,24 @@
   ((runtime :pointer) (pool-id :uint64) (sql-ptr :pointer) (sql-len mandrill-usize)
    (params-ptr :pointer) (param-count mandrill-usize) (op-id :uint64)))
 
+(def-rt-cfun "mandrill_sql_query_first_async" %sql-query-first-async
+  ((runtime :pointer) (pool-id :uint64) (sql-ptr :pointer) (sql-len mandrill-usize)
+   (params-ptr :pointer) (param-count mandrill-usize) (op-id :uint64)))
+
+(def-rt-cfun "mandrill_sql_query_scalar_async" %sql-query-scalar-async
+  ((runtime :pointer) (pool-id :uint64) (sql-ptr :pointer) (sql-len mandrill-usize)
+   (params-ptr :pointer) (param-count mandrill-usize) (op-id :uint64)))
+
+(def-rt-cfun "mandrill_sql_exec_batch_async" %sql-exec-batch-async
+  ((runtime :pointer) (pool-id :uint64)
+   (statements-ptr :pointer) (statement-count mandrill-usize)
+   (params-ptr :pointer) (param-counts-ptr :pointer) (op-id :uint64)))
+
+(def-rt-cfun "mandrill_sql_exec_batch_atomic_async" %sql-exec-batch-atomic-async
+  ((runtime :pointer) (pool-id :uint64)
+   (statements-ptr :pointer) (statement-count mandrill-usize)
+   (params-ptr :pointer) (param-counts-ptr :pointer) (op-id :uint64)))
+
 (def-rt-cfun "mandrill_sql_take_exec_summary" %sql-take-exec-summary
   ((runtime :pointer) (op-id :uint64)
    (out-rows-affected :pointer) (out-last-insert-rowid :pointer)))
@@ -251,6 +269,56 @@ Returns `(values status pending-count has-dirty-p dirty-version)`."
   (with-utf8-foreign-slice (s-ptr s-len sql-text)
     (call-with-sql-params params
       (lambda (p-ptr p-count) (%sql-pool-query-async runtime pool-id s-ptr s-len p-ptr p-count op-id)))))
+
+(defun %call-with-sql-batch-args (statements params-list fn)
+  (declare (type function fn))
+  (with-borrowed-slices (s-ptr s-count statements)
+    (if (null params-list)
+        (funcall fn s-ptr s-count (cffi:null-pointer) (cffi:null-pointer))
+        (let* ((param-groups (coerce params-list 'list))
+               (counts (mapcar #'length param-groups))
+               (expected-total (reduce #'+ counts :initial-value 0))
+               (flat-params (apply #'append (mapcar (lambda (g) (coerce g 'list)) param-groups))))
+          (if (/= (length counts) s-count)
+              +mandrill-status-invalid-arg+
+              (call-with-sql-params flat-params
+                (lambda (p-ptr p-count)
+                  (cond
+                    ((/= p-count expected-total) +mandrill-status-invalid-arg+)
+                    ((zerop s-count)
+                     (funcall fn s-ptr 0 p-ptr (cffi:null-pointer)))
+                    (t
+                     (cffi:with-foreign-object (c-arr 'mandrill-usize s-count)
+                       (loop for cnt in counts
+                             for idx from 0
+                             do (setf (cffi:mem-aref c-arr 'mandrill-usize idx) cnt))
+                       (funcall fn s-ptr s-count p-ptr c-arr)))))))))))
+
+(defun sql-query-first-async (runtime pool-id sql-text op-id &key params)
+  "Submit a non-blocking single-row optional query (`SqlClient::first`) directly on POOL-ID onto `EventRing`."
+  (with-utf8-foreign-slice (s-ptr s-len sql-text)
+    (call-with-sql-params params
+      (lambda (p-ptr p-count)
+        (%sql-query-first-async runtime pool-id s-ptr s-len p-ptr p-count op-id)))))
+
+(defun sql-query-scalar-async (runtime pool-id sql-text op-id &key params)
+  "Submit a non-blocking required ordinal-0 scalar query (`SqlClient::scalar`) directly on POOL-ID onto `EventRing`."
+  (with-utf8-foreign-slice (s-ptr s-len sql-text)
+    (call-with-sql-params params
+      (lambda (p-ptr p-count)
+        (%sql-query-scalar-async runtime pool-id s-ptr s-len p-ptr p-count op-id)))))
+
+(defun sql-exec-batch-async (runtime pool-id statements op-id &key params-list)
+  "Submit a non-blocking ordered batch of SQL statements (`SqlClient::batch`) on POOL-ID onto `EventRing`."
+  (%call-with-sql-batch-args statements params-list
+    (lambda (s-ptr s-count p-ptr c-ptr)
+      (%sql-exec-batch-async runtime pool-id s-ptr s-count p-ptr c-ptr op-id))))
+
+(defun sql-exec-batch-atomic-async (runtime pool-id statements op-id &key params-list)
+  "Submit a non-blocking atomic prepared SQL batch (`PreparedSqlBatchPool` + `PreparedSqlRowsPool`) on POOL-ID onto `EventRing`."
+  (%call-with-sql-batch-args statements params-list
+    (lambda (s-ptr s-count p-ptr c-ptr)
+      (%sql-exec-batch-atomic-async runtime pool-id s-ptr s-count p-ptr c-ptr op-id))))
 
 (defun sql-take-exec-summary (runtime op-id)
   "Take and remove the retained execution summary for OP-ID.

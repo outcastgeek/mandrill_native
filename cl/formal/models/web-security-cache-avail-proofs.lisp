@@ -679,3 +679,70 @@
 (defthm compression-enabled-always-preserves-vary-accept-encoding
   (implies (equal enabled t)
            (compression-emits-vary-accept-encoding-p enabled)))
+
+;;; ===========================================================================
+;;; Part 9: Feature 3B `SessionAdmission`, `enforce_rate`, `OperatorAccess`, & `LocalePreferences`
+;;; ===========================================================================
+
+(defthm rate-decision-kind-exact-domain
+  (iff (mandrill-formal-kernels::rate-decision-kind-valid-p kind)
+       (or (equal kind (mandrill-formal-kernels::web-rate-allowed))
+           (equal kind (mandrill-formal-kernels::web-rate-denied))
+           (equal kind (mandrill-formal-kernels::web-rate-impossible-cost))
+           (equal kind (mandrill-formal-kernels::web-rate-adaptation-required)))))
+
+(defthm session-admission-never-exceeds-max
+  (implies (mandrill-formal-kernels::session-admission-step-valid-p
+            active max-active shutting-down-p action
+            next-active next-shutting-down-p admitted-p)
+           (and (natp next-active)
+                (<= 0 next-active)
+                (<= next-active max-active))))
+
+(defthm session-admission-shutdown-rejects-acquire
+  (implies (mandrill-formal-kernels::session-admission-step-valid-p
+            active max-active t :acquire
+            next-active next-shutting-down-p admitted-p)
+           (and (equal admitted-p nil)
+                (equal next-active active)
+                (equal next-shutting-down-p t)))
+  :rule-classes nil)
+
+(defthm dashboard-access-fail-closed
+  (and (equal (mandrill-formal-kernels::dashboard-access-allowed-p "" presented-role) nil)
+       (equal (mandrill-formal-kernels::dashboard-access-allowed-p nil presented-role) nil)
+       (equal (mandrill-formal-kernels::dashboard-access-allowed-p required-role "") nil)
+       (equal (mandrill-formal-kernels::dashboard-access-allowed-p required-role nil) nil)
+       (implies (not (equal required-role presented-role))
+                (equal (mandrill-formal-kernels::dashboard-access-allowed-p
+                        required-role presented-role)
+                       nil))
+       (implies (mandrill-formal-kernels::dashboard-access-allowed-p
+                 required-role presented-role)
+                (and (stringp required-role)
+                     (stringp presented-role)
+                     (> (length required-role) 0)
+                     (equal required-role presented-role))))
+  :rule-classes nil)
+
+(defthm locale-pref-always-resolves-nonempty
+  (implies (mandrill-formal-kernels::locale-preference-fallback-p
+            persisted-pref accept-lang default-locale resolved)
+           (and (stringp resolved)
+                (> (length resolved) 0))))
+
+(defthm locale-pref-precedence-order
+  (and (implies (and (mandrill-formal-kernels::web-nonempty-string-p persisted-pref)
+                     (mandrill-formal-kernels::web-nonempty-string-p default-locale))
+                (mandrill-formal-kernels::locale-preference-fallback-p
+                 persisted-pref accept-lang default-locale persisted-pref))
+       (implies (and (not (mandrill-formal-kernels::web-nonempty-string-p persisted-pref))
+                     (mandrill-formal-kernels::web-nonempty-string-p accept-lang)
+                     (mandrill-formal-kernels::web-nonempty-string-p default-locale))
+                (mandrill-formal-kernels::locale-preference-fallback-p
+                 persisted-pref accept-lang default-locale accept-lang))
+       (implies (and (not (mandrill-formal-kernels::web-nonempty-string-p persisted-pref))
+                     (not (mandrill-formal-kernels::web-nonempty-string-p accept-lang))
+                     (mandrill-formal-kernels::web-nonempty-string-p default-locale))
+                (mandrill-formal-kernels::locale-preference-fallback-p
+                 persisted-pref accept-lang default-locale default-locale))))

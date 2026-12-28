@@ -1171,3 +1171,712 @@ Returns `(values status html-string-or-nil)`."
       (lambda (out-ptr out-cap out-len)
         (%identity-render-ui-page
          runtime page-kind csrf-ptr csrf-len msg-ptr msg-len out-ptr out-cap out-len)))))
+
+;; Feature 4B: Full-Surface `effect_server_identity` Config & Workflow Bindings ---
+
+;; Named protocol/buffer size & enum constants (zero magic numbers in Layer-2 wrappers)
+(defconstant +mandrill-passkey-uv-required+ 0)
+(defconstant +mandrill-passkey-uv-preferred+ 1)
+(defconstant +mandrill-passkey-uv-discouraged+ 2)
+
+(defconstant +mandrill-lockout-unchanged+ 0)
+(defconstant +mandrill-lockout-enable+ 1)
+(defconstant +mandrill-lockout-disable+ 2)
+
+(defconstant +mandrill-identity-stage-cookie+ 0)
+(defconstant +mandrill-identity-stage-prepared-cookie+ 1)
+(defconstant +mandrill-identity-stage-selected-bearer+ 2)
+(defconstant +mandrill-identity-stage-prepared-bearer+ 3)
+(defconstant +mandrill-identity-stage-selected-antiforgery+ 4)
+(defconstant +mandrill-identity-stage-authorization+ 5)
+
+(defconstant +identity-token-init-bytes+ 512)
+(defconstant +identity-json-init-bytes+ 4096)
+(defconstant +identity-assertion-init-bytes+ 1024)
+(defconstant +identity-authenticator-key-init-bytes+ 128)
+(defconstant +identity-recovery-codes-init-bytes+ 1024)
+(defconstant +identity-passkey-options-init-bytes+ 4096)
+
+;; Raw Feature 4B C-ABI Entrypoints (39 exports)
+
+(def-rt-cfun "mandrill_identity_configure_ext" %identity-configure-ext
+  ((runtime :pointer)
+   (allowed-username-chars-ptr :pointer) (allowed-username-chars-len mandrill-usize)
+   (default-provider-ptr :pointer) (default-provider-len mandrill-usize)
+   (email-provider-ptr :pointer) (email-provider-len mandrill-usize)
+   (change-email-provider-ptr :pointer) (change-email-provider-len mandrill-usize)
+   (password-reset-provider-ptr :pointer) (password-reset-provider-len mandrill-usize)
+   (change-phone-provider-ptr :pointer) (change-phone-provider-len mandrill-usize)
+   (authenticator-provider-ptr :pointer) (authenticator-provider-len mandrill-usize)
+   (authenticator-issuer-ptr :pointer) (authenticator-issuer-len mandrill-usize)
+   (token-lifespan-secs :uint64)
+   (email-claim-type-ptr :pointer) (email-claim-type-len mandrill-usize)
+   (security-stamp-claim-type-ptr :pointer) (security-stamp-claim-type-len mandrill-usize)))
+
+(def-rt-cfun "mandrill_identity_configure_passkeys" %identity-configure-passkeys
+  ((runtime :pointer)
+   (rp-id-ptr :pointer) (rp-id-len mandrill-usize)
+   (rp-name-ptr :pointer) (rp-name-len mandrill-usize)
+   (origins-nl-ptr :pointer) (origins-nl-len mandrill-usize)
+   (user-verification :uint32)))
+
+(def-rt-cfun "mandrill_identity_configure_external_provider" %identity-configure-external-provider
+  ((runtime :pointer)
+   (provider-ptr :pointer) (provider-len mandrill-usize)
+   (signing-key-ptr :pointer) (signing-key-len mandrill-usize)))
+
+(def-rt-cfun "mandrill_identity_sign_external_assertion" %identity-sign-external-assertion
+  ((runtime :pointer)
+   (provider-ptr :pointer) (provider-len mandrill-usize)
+   (provider-key-ptr :pointer) (provider-key-len mandrill-usize)
+   (email-ptr :pointer) (email-len mandrill-usize)
+   (ttl-secs :int64)
+   (out-assertion-ptr :pointer) (out-assertion-cap mandrill-usize) (out-assertion-len :pointer)))
+
+(def-rt-cfun "mandrill_identity_configure_browser" %identity-configure-browser
+  ((runtime :pointer)
+   (origins-nl-ptr :pointer) (origins-nl-len mandrill-usize)))
+
+(def-rt-cfun "mandrill_identity_step_up_password" %identity-step-up-password
+  ((runtime :pointer)
+   (cookie-ptr :pointer) (cookie-len mandrill-usize)
+   (password-ptr :pointer) (password-len mandrill-usize)))
+
+(def-rt-cfun "mandrill_identity_remove_password" %identity-remove-password
+  ((runtime :pointer)
+   (cookie-ptr :pointer) (cookie-len mandrill-usize)))
+
+(def-rt-cfun "mandrill_identity_password_recovery_token" %identity-password-recovery-token
+  ((runtime :pointer)
+   (user-id-ptr :pointer) (user-id-len mandrill-usize)
+   (out-token-ptr :pointer) (out-token-cap mandrill-usize) (out-token-len :pointer)))
+
+(def-rt-cfun "mandrill_identity_recover_password" %identity-recover-password
+  ((runtime :pointer)
+   (user-id-ptr :pointer) (user-id-len mandrill-usize)
+   (token-ptr :pointer) (token-len mandrill-usize)
+   (new-pw-ptr :pointer) (new-pw-len mandrill-usize)))
+
+(def-rt-cfun "mandrill_identity_mfa_complete_external_authenticator"
+    %identity-mfa-complete-external-authenticator
+  ((runtime :pointer)
+   (pending-token-ptr :pointer) (pending-token-len mandrill-usize)
+   (code-ptr :pointer) (code-len mandrill-usize)
+   (persistent :uint32)
+   (out-cookie-ptr :pointer) (out-cookie-cap mandrill-usize) (out-cookie-len :pointer)))
+
+(def-rt-cfun "mandrill_identity_mfa_complete_external_recovery_code"
+    %identity-mfa-complete-external-recovery-code
+  ((runtime :pointer)
+   (pending-token-ptr :pointer) (pending-token-len mandrill-usize)
+   (code-ptr :pointer) (code-len mandrill-usize)
+   (persistent :uint32)
+   (out-cookie-ptr :pointer) (out-cookie-cap mandrill-usize) (out-cookie-len :pointer)))
+
+(def-rt-cfun "mandrill_identity_mfa_complete_registry_factor"
+    %identity-mfa-complete-registry-factor
+  ((runtime :pointer)
+   (pending-token-ptr :pointer) (pending-token-len mandrill-usize)
+   (provider-ptr :pointer) (provider-len mandrill-usize)
+   (code-ptr :pointer) (code-len mandrill-usize)
+   (persistent :uint32)
+   (out-cookie-ptr :pointer) (out-cookie-cap mandrill-usize) (out-cookie-len :pointer)))
+
+(def-rt-cfun "mandrill_identity_mfa_complete_external_registry_factor"
+    %identity-mfa-complete-external-registry-factor
+  ((runtime :pointer)
+   (pending-token-ptr :pointer) (pending-token-len mandrill-usize)
+   (provider-ptr :pointer) (provider-len mandrill-usize)
+   (code-ptr :pointer) (code-len mandrill-usize)
+   (persistent :uint32)
+   (out-cookie-ptr :pointer) (out-cookie-cap mandrill-usize) (out-cookie-len :pointer)))
+
+(def-rt-cfun "mandrill_identity_mfa_pending_factor_providers"
+    %identity-mfa-pending-factor-providers
+  ((runtime :pointer)
+   (pending-token-ptr :pointer) (pending-token-len mandrill-usize)
+   (out-providers-ptr :pointer) (out-providers-cap mandrill-usize) (out-providers-len :pointer)))
+
+(def-rt-cfun "mandrill_identity_mfa_pending_factor_token"
+    %identity-mfa-pending-factor-token
+  ((runtime :pointer)
+   (pending-token-ptr :pointer) (pending-token-len mandrill-usize)
+   (provider-ptr :pointer) (provider-len mandrill-usize)
+   (out-token-ptr :pointer) (out-token-cap mandrill-usize) (out-token-len :pointer)))
+
+(def-rt-cfun "mandrill_identity_mfa_reset_authenticator" %identity-mfa-reset-authenticator
+  ((runtime :pointer)
+   (cookie-ptr :pointer) (cookie-len mandrill-usize)
+   (out-key-ptr :pointer) (out-key-cap mandrill-usize) (out-key-len :pointer)))
+
+(def-rt-cfun "mandrill_identity_mfa_enable_authenticator" %identity-mfa-enable-authenticator
+  ((runtime :pointer)
+   (cookie-ptr :pointer) (cookie-len mandrill-usize)
+   (code-ptr :pointer) (code-len mandrill-usize)))
+
+(def-rt-cfun "mandrill_identity_mfa_disable_two_factor" %identity-mfa-disable-two-factor
+  ((runtime :pointer)
+   (cookie-ptr :pointer) (cookie-len mandrill-usize)))
+
+(def-rt-cfun "mandrill_identity_mfa_regenerate_recovery_codes"
+    %identity-mfa-regenerate-recovery-codes
+  ((runtime :pointer)
+   (cookie-ptr :pointer) (cookie-len mandrill-usize)
+   (count :uint32)
+   (out-codes-ptr :pointer) (out-codes-cap mandrill-usize) (out-codes-len :pointer)))
+
+(def-rt-cfun "mandrill_identity_passkey_begin_enrollment" %identity-passkey-begin-enrollment
+  ((runtime :pointer)
+   (cookie-ptr :pointer) (cookie-len mandrill-usize)
+   (origin-ptr :pointer) (origin-len mandrill-usize)
+   (out-token-ptr :pointer) (out-token-cap mandrill-usize) (out-token-len :pointer)
+   (out-options-json-ptr :pointer) (out-options-json-cap mandrill-usize) (out-options-json-len :pointer)))
+
+(def-rt-cfun "mandrill_identity_passkey_enroll" %identity-passkey-enroll
+  ((runtime :pointer)
+   (enrollment-token-ptr :pointer) (enrollment-token-len mandrill-usize)
+   (registration-json-ptr :pointer) (registration-json-len mandrill-usize)
+   (passkey-name-ptr :pointer) (passkey-name-len mandrill-usize)))
+
+(def-rt-cfun "mandrill_identity_passkey_remove" %identity-passkey-remove
+  ((runtime :pointer)
+   (cookie-ptr :pointer) (cookie-len mandrill-usize)
+   (credential-id-b64-ptr :pointer) (credential-id-b64-len mandrill-usize)))
+
+(def-rt-cfun "mandrill_identity_external_login_verified" %identity-external-login-verified
+  ((runtime :pointer)
+   (provider-ptr :pointer) (provider-len mandrill-usize)
+   (signed-assertion-ptr :pointer) (signed-assertion-len mandrill-usize)
+   (persistent :uint32)
+   (out-cookie-ptr :pointer) (out-cookie-cap mandrill-usize) (out-cookie-len :pointer)))
+
+(def-rt-cfun "mandrill_identity_external_link" %identity-external-link
+  ((runtime :pointer)
+   (cookie-ptr :pointer) (cookie-len mandrill-usize)
+   (provider-ptr :pointer) (provider-len mandrill-usize)
+   (signed-assertion-ptr :pointer) (signed-assertion-len mandrill-usize)))
+
+(def-rt-cfun "mandrill_identity_external_unlink" %identity-external-unlink
+  ((runtime :pointer)
+   (cookie-ptr :pointer) (cookie-len mandrill-usize)
+   (provider-ptr :pointer) (provider-len mandrill-usize)
+   (provider-key-ptr :pointer) (provider-key-len mandrill-usize)))
+
+(def-rt-cfun "mandrill_identity_set_email" %identity-set-email
+  ((runtime :pointer)
+   (cookie-ptr :pointer) (cookie-len mandrill-usize)
+   (email-ptr :pointer) (email-len mandrill-usize)))
+
+(def-rt-cfun "mandrill_identity_set_phone_number" %identity-set-phone-number
+  ((runtime :pointer)
+   (cookie-ptr :pointer) (cookie-len mandrill-usize)
+   (phone-ptr :pointer) (phone-len mandrill-usize)))
+
+(def-rt-cfun "mandrill_identity_preferences_get" %identity-preferences-get
+  ((runtime :pointer)
+   (cookie-ptr :pointer) (cookie-len mandrill-usize)
+   (key-uuid-ptr :pointer) (key-uuid-len mandrill-usize)
+   (out-rev-ptr :pointer) (out-rev-cap mandrill-usize) (out-rev-len :pointer)
+   (out-json-ptr :pointer) (out-json-cap mandrill-usize) (out-json-len :pointer)))
+
+(def-rt-cfun "mandrill_identity_preferences_put" %identity-preferences-put
+  ((runtime :pointer)
+   (cookie-ptr :pointer) (cookie-len mandrill-usize)
+   (key-uuid-ptr :pointer) (key-uuid-len mandrill-usize)
+   (expected-rev-ptr :pointer) (expected-rev-len mandrill-usize)
+   (expires-at-unix :int64)
+   (payload-json-ptr :pointer) (payload-json-len mandrill-usize)
+   (out-rev-ptr :pointer) (out-rev-cap mandrill-usize) (out-rev-len :pointer)))
+
+(def-rt-cfun "mandrill_identity_account_snapshot" %identity-account-snapshot
+  ((runtime :pointer)
+   (cookie-ptr :pointer) (cookie-len mandrill-usize)
+   (out-revision :pointer)
+   (out-json-ptr :pointer) (out-json-cap mandrill-usize) (out-json-len :pointer)))
+
+(def-rt-cfun "mandrill_identity_mutate_account_snapshot" %identity-mutate-account-snapshot
+  ((runtime :pointer)
+   (cookie-ptr :pointer) (cookie-len mandrill-usize)
+   (expected-revision :int64)
+   (phone-ptr :pointer) (phone-len mandrill-usize)
+   (clear-phone :uint32)
+   (lockout-mode :uint32)
+   (reset-access-failed :uint32)
+   (out-revision :pointer)))
+
+(def-rt-cfun "mandrill_identity_delete_account" %identity-delete-account
+  ((runtime :pointer)
+   (cookie-ptr :pointer) (cookie-len mandrill-usize)))
+
+(def-rt-cfun "mandrill_identity_deliver" %identity-deliver
+  ((runtime :pointer)
+   (cookie-ptr :pointer) (cookie-len mandrill-usize)
+   (request-id-ptr :pointer) (request-id-len mandrill-usize)
+   (ttl-secs :int64)
+   (kind-ptr :pointer) (kind-len mandrill-usize)
+   (payload-json-ptr :pointer) (payload-json-len mandrill-usize)
+   (out-id-ptr :pointer) (out-id-cap mandrill-usize) (out-id-len :pointer)
+   (out-rev-ptr :pointer) (out-rev-cap mandrill-usize) (out-rev-len :pointer)))
+
+(def-rt-cfun "mandrill_identity_notify" %identity-notify
+  ((runtime :pointer)
+   (cookie-ptr :pointer) (cookie-len mandrill-usize)
+   (request-id-ptr :pointer) (request-id-len mandrill-usize)
+   (ttl-secs :int64)
+   (kind-ptr :pointer) (kind-len mandrill-usize)
+   (payload-json-ptr :pointer) (payload-json-len mandrill-usize)
+   (out-id-ptr :pointer) (out-id-cap mandrill-usize) (out-id-len :pointer)
+   (out-rev-ptr :pointer) (out-rev-cap mandrill-usize) (out-rev-len :pointer)))
+
+(def-rt-cfun "mandrill_identity_request_personal_data_job" %identity-request-personal-data-job
+  ((runtime :pointer)
+   (cookie-ptr :pointer) (cookie-len mandrill-usize)
+   (job-id-ptr :pointer) (job-id-len mandrill-usize)
+   (ttl-secs :int64)
+   (payload-json-ptr :pointer) (payload-json-len mandrill-usize)
+   (out-id-ptr :pointer) (out-id-cap mandrill-usize) (out-id-len :pointer)
+   (out-rev-ptr :pointer) (out-rev-cap mandrill-usize) (out-rev-len :pointer)))
+
+(def-rt-cfun "mandrill_identity_browser_issue_antiforgery" %identity-browser-issue-antiforgery
+  ((runtime :pointer)
+   (origin-ptr :pointer) (origin-len mandrill-usize)
+   (cookie-ptr :pointer) (cookie-len mandrill-usize)
+   (out-token-ptr :pointer) (out-token-cap mandrill-usize) (out-token-len :pointer)
+   (out-set-cookie-ptr :pointer) (out-set-cookie-cap mandrill-usize) (out-set-cookie-len :pointer)))
+
+(def-rt-cfun "mandrill_identity_browser_retain_pending" %identity-browser-retain-pending
+  ((runtime :pointer)
+   (pending-token-ptr :pointer) (pending-token-len mandrill-usize)
+   (origin-ptr :pointer) (origin-len mandrill-usize)
+   (cookie-ptr :pointer) (cookie-len mandrill-usize)
+   (csrf-ptr :pointer) (csrf-len mandrill-usize)))
+
+(def-rt-cfun "mandrill_identity_browser_resume_pending" %identity-browser-resume-pending
+  ((runtime :pointer)
+   (origin-ptr :pointer) (origin-len mandrill-usize)
+   (cookie-ptr :pointer) (cookie-len mandrill-usize)
+   (csrf-ptr :pointer) (csrf-len mandrill-usize)
+   (out-pending-token-ptr :pointer) (out-pending-token-cap mandrill-usize) (out-pending-token-len :pointer)))
+
+(def-rt-cfun "mandrill_identity_stage_check" %identity-stage-check
+  ((runtime :pointer)
+   (stage-kind :uint32)
+   (method-ptr :pointer) (method-len mandrill-usize)
+   (uri-ptr :pointer) (uri-len mandrill-usize)
+   (origin-ptr :pointer) (origin-len mandrill-usize)
+   (cookie-ptr :pointer) (cookie-len mandrill-usize)
+   (authorization-ptr :pointer) (authorization-len mandrill-usize)
+   (csrf-ptr :pointer) (csrf-len mandrill-usize)
+   (required-policy-ptr :pointer) (required-policy-len mandrill-usize)
+   (max-header-bytes mandrill-usize)
+   (out-passed :pointer)))
+
+;; High-Level Feature 4B Wrappers ---------------------------------------------
+
+(defun identity-configure-ext (runtime
+                               &key (allowed-user-name-characters "")
+                                    (default-provider "")
+                                    (email-confirmation-provider "")
+                                    (change-email-provider "")
+                                    (password-reset-provider "")
+                                    (change-phone-provider "")
+                                    (authenticator-provider "")
+                                    (authenticator-issuer "")
+                                    (token-lifespan-secs 0)
+                                    (email-claim-type "")
+                                    (security-stamp-claim-type ""))
+  "Apply strictly additive extended identity configuration (`TokenOptions`, `UserOptions`, extra claims)."
+  (with-foreign-slices ((a-ptr a-len (or allowed-user-name-characters ""))
+                        (dp-ptr dp-len (or default-provider ""))
+                        (ep-ptr ep-len (or email-confirmation-provider ""))
+                        (ce-ptr ce-len (or change-email-provider ""))
+                        (pr-ptr pr-len (or password-reset-provider ""))
+                        (cp-ptr cp-len (or change-phone-provider ""))
+                        (ap-ptr ap-len (or authenticator-provider ""))
+                        (ai-ptr ai-len (or authenticator-issuer ""))
+                        (ec-ptr ec-len (or email-claim-type ""))
+                        (sc-ptr sc-len (or security-stamp-claim-type "")))
+    (%identity-configure-ext
+     runtime a-ptr a-len dp-ptr dp-len ep-ptr ep-len ce-ptr ce-len pr-ptr pr-len
+     cp-ptr cp-len ap-ptr ap-len ai-ptr ai-len (or token-lifespan-secs 0)
+     ec-ptr ec-len sc-ptr sc-len)))
+
+(defun identity-configure-passkeys (runtime rp-id rp-name origins-nl
+                                    &optional (user-verification +mandrill-passkey-uv-required+))
+  "Configure explicit WebAuthn/Passkey RP ID, display name, newline-separated trusted origins, and UV policy."
+  (with-foreign-slices ((id-ptr id-len rp-id)
+                        (nm-ptr nm-len rp-name)
+                        (or-ptr or-len origins-nl))
+    (%identity-configure-passkeys runtime id-ptr id-len nm-ptr nm-len or-ptr or-len user-verification)))
+
+(defun identity-configure-external-provider (runtime provider signing-key)
+  "Register or rotate an allowlisted external identity provider with a >= 32-byte signing key."
+  (with-utf8-foreign-slice (p-ptr p-len provider)
+    (with-bytes-foreign-slice (k-ptr k-len signing-key)
+      (%identity-configure-external-provider runtime p-ptr p-len k-ptr k-len))))
+
+(defun identity-sign-external-assertion (runtime provider provider-key email ttl-secs &optional (capacity 0))
+  "Mint a cryptographically signed, time-bounded external assertion for an allowlisted provider.
+Returns `(values status assertion-or-nil)`."
+  (let ((init-cap (if (and capacity (plusp capacity)) capacity +identity-assertion-init-bytes+)))
+    (with-foreign-slices ((p-ptr p-len provider)
+                          (pk-ptr pk-len provider-key)
+                          (em-ptr em-len (or email "")))
+      (call-with-resizable-out-string init-cap
+        (lambda (out-ptr out-cap out-len)
+          (%identity-sign-external-assertion
+           runtime p-ptr p-len pk-ptr pk-len em-ptr em-len ttl-secs out-ptr out-cap out-len))))))
+
+(defun identity-configure-browser (runtime origins-nl)
+  "Configure explicit newline-separated trusted browser origins for `BrowserSelection`."
+  (with-utf8-foreign-slice (o-ptr o-len origins-nl)
+    (%identity-configure-browser runtime o-ptr o-len)))
+
+(defun identity-step-up-password (runtime cookie password)
+  "Refresh a single-use `RecentSelfGrant` for COOKIE by re-verifying PASSWORD."
+  (with-foreign-slices ((c-ptr c-len cookie) (p-ptr p-len password))
+    (%identity-step-up-password runtime c-ptr c-len p-ptr p-len)))
+
+(defun identity-remove-password (runtime cookie)
+  "Remove the account password via `workflows::remove_password` (requires recent auth)."
+  (with-utf8-foreign-slice (c-ptr c-len cookie)
+    (%identity-remove-password runtime c-ptr c-len)))
+
+(defun identity-password-recovery-token (runtime user-id &optional (capacity 0))
+  "Generate a purpose-bound password recovery token. Returns `(values status token-or-nil)`."
+  (let ((init-cap (if (and capacity (plusp capacity)) capacity +identity-token-init-bytes+)))
+    (with-utf8-foreign-slice (u-ptr u-len user-id)
+      (call-with-resizable-out-string init-cap
+        (lambda (out-ptr out-cap out-len)
+          (%identity-password-recovery-token runtime u-ptr u-len out-ptr out-cap out-len))))))
+
+(defun identity-recover-password (runtime user-id token new-password)
+  "Complete purpose-bound password recovery via `workflows::recover_password`."
+  (with-foreign-slices ((u-ptr u-len user-id)
+                        (t-ptr t-len token)
+                        (p-ptr p-len new-password))
+    (%identity-recover-password runtime u-ptr u-len t-ptr t-len p-ptr p-len)))
+
+(defun identity-mfa-complete-external-authenticator (runtime pending-token code
+                                                     &key (persistent nil) (capacity 0))
+  "Complete external primary proof with authenticator code. Returns `(values status set-cookie-or-nil)`."
+  (let ((init-cap (if (and capacity (plusp capacity)) capacity +rfc6265-max-cookie-bytes+)))
+    (with-foreign-slices ((p-ptr p-len pending-token) (c-ptr c-len code))
+      (call-with-prechecked-mutating-out init-cap #'read-foreign-utf8-string
+        (lambda (out-ptr out-cap out-len)
+          (%identity-mfa-complete-external-authenticator
+           runtime p-ptr p-len c-ptr c-len (if persistent 1 0) out-ptr out-cap out-len))))))
+
+(defun identity-mfa-complete-external-recovery-code (runtime pending-token recovery-code
+                                                     &key (persistent nil) (capacity 0))
+  "Complete external primary proof with recovery code. Returns `(values status set-cookie-or-nil)`."
+  (let ((init-cap (if (and capacity (plusp capacity)) capacity +rfc6265-max-cookie-bytes+)))
+    (with-foreign-slices ((p-ptr p-len pending-token) (c-ptr c-len recovery-code))
+      (call-with-prechecked-mutating-out init-cap #'read-foreign-utf8-string
+        (lambda (out-ptr out-cap out-len)
+          (%identity-mfa-complete-external-recovery-code
+           runtime p-ptr p-len c-ptr c-len (if persistent 1 0) out-ptr out-cap out-len))))))
+
+(defun identity-mfa-complete-registry-factor (runtime pending-token provider code
+                                              &key (persistent nil) (capacity 0))
+  "Complete pending login with a named registry factor. Returns `(values status set-cookie-or-nil)`."
+  (let ((init-cap (if (and capacity (plusp capacity)) capacity +rfc6265-max-cookie-bytes+)))
+    (with-foreign-slices ((p-ptr p-len pending-token)
+                          (pr-ptr pr-len provider)
+                          (c-ptr c-len code))
+      (call-with-prechecked-mutating-out init-cap #'read-foreign-utf8-string
+        (lambda (out-ptr out-cap out-len)
+          (%identity-mfa-complete-registry-factor
+           runtime p-ptr p-len pr-ptr pr-len c-ptr c-len (if persistent 1 0)
+           out-ptr out-cap out-len))))))
+
+(defun identity-mfa-complete-external-registry-factor (runtime pending-token provider code
+                                                       &key (persistent nil) (capacity 0))
+  "Complete external pending login with a named registry factor. Returns `(values status set-cookie-or-nil)`."
+  (let ((init-cap (if (and capacity (plusp capacity)) capacity +rfc6265-max-cookie-bytes+)))
+    (with-foreign-slices ((p-ptr p-len pending-token)
+                          (pr-ptr pr-len provider)
+                          (c-ptr c-len code))
+      (call-with-prechecked-mutating-out init-cap #'read-foreign-utf8-string
+        (lambda (out-ptr out-cap out-len)
+          (%identity-mfa-complete-external-registry-factor
+           runtime p-ptr p-len pr-ptr pr-len c-ptr c-len (if persistent 1 0)
+           out-ptr out-cap out-len))))))
+
+(defun identity-mfa-pending-factor-providers (runtime pending-token &optional (capacity 0))
+  "List eligible registry two-factor providers (`\\n`-separated) for PENDING-TOKEN.
+Returns `(values status providers-nl-or-nil)`."
+  (let ((init-cap (if (and capacity (plusp capacity)) capacity +identity-token-init-bytes+)))
+    (with-utf8-foreign-slice (p-ptr p-len pending-token)
+      (call-with-resizable-out-string init-cap
+        (lambda (out-ptr out-cap out-len)
+          (%identity-mfa-pending-factor-providers runtime p-ptr p-len out-ptr out-cap out-len))))))
+
+(defun identity-mfa-pending-factor-token (runtime pending-token provider &optional (capacity 0))
+  "Generate a factor delivery token for PROVIDER under PENDING-TOKEN.
+Returns `(values status token-or-nil)`."
+  (let ((init-cap (if (and capacity (plusp capacity)) capacity +identity-token-init-bytes+)))
+    (with-foreign-slices ((p-ptr p-len pending-token) (pr-ptr pr-len provider))
+      (call-with-resizable-out-string init-cap
+        (lambda (out-ptr out-cap out-len)
+          (%identity-mfa-pending-factor-token
+           runtime p-ptr p-len pr-ptr pr-len out-ptr out-cap out-len))))))
+
+(defun identity-mfa-reset-authenticator (runtime cookie &optional (capacity 0))
+  "Reset and install a fresh authenticator shared key. Returns `(values status key-or-nil)`."
+  (let ((init-cap (if (and capacity (plusp capacity)) capacity +identity-authenticator-key-init-bytes+)))
+    (with-utf8-foreign-slice (c-ptr c-len cookie)
+      (call-with-prechecked-mutating-out init-cap #'read-foreign-utf8-string
+        (lambda (out-ptr out-cap out-len)
+          (%identity-mfa-reset-authenticator runtime c-ptr c-len out-ptr out-cap out-len))))))
+
+(defun identity-mfa-enable-authenticator (runtime cookie code)
+  "Verify TOTP possession and enable authenticator MFA via `workflows::enable_authenticator`."
+  (with-foreign-slices ((c-ptr c-len cookie) (k-ptr k-len code))
+    (%identity-mfa-enable-authenticator runtime c-ptr c-len k-ptr k-len)))
+
+(defun identity-mfa-disable-two-factor (runtime cookie)
+  "Disable two-factor authentication via `workflows::disable_two_factor`."
+  (with-utf8-foreign-slice (c-ptr c-len cookie)
+    (%identity-mfa-disable-two-factor runtime c-ptr c-len)))
+
+(defun identity-mfa-regenerate-recovery-codes (runtime cookie count &optional (capacity 0))
+  "Regenerate COUNT (`1..=64`) recovery codes (`\\n`-separated). Returns `(values status codes-nl-or-nil)`."
+  (let ((init-cap (if (and capacity (plusp capacity)) capacity +identity-recovery-codes-init-bytes+)))
+    (with-utf8-foreign-slice (c-ptr c-len cookie)
+      (call-with-prechecked-mutating-out init-cap #'read-foreign-utf8-string
+        (lambda (out-ptr out-cap out-len)
+          (%identity-mfa-regenerate-recovery-codes
+           runtime c-ptr c-len count out-ptr out-cap out-len))))))
+
+(defun identity-passkey-begin-enrollment (runtime cookie &key (origin "") (token-cap 0) (options-cap 0))
+  "Begin WebAuthn passkey enrollment. Returns `(values status enrollment-token options-json)`."
+  (let ((t-cap (if (and token-cap (plusp token-cap)) token-cap +identity-token-init-bytes+))
+        (o-cap (if (and options-cap (plusp options-cap)) options-cap +identity-passkey-options-init-bytes+)))
+    (with-foreign-slices ((c-ptr c-len cookie) (or-ptr or-len (or origin "")))
+      (call-with-two-resizable-outs
+       (lambda (tp tc tl op oc ol)
+         (%identity-passkey-begin-enrollment runtime c-ptr c-len or-ptr or-len tp tc tl op oc ol))
+       :first-string t
+       :second-string t
+       :initial-cap1 t-cap
+       :initial-cap2 o-cap))))
+
+(defun identity-passkey-enroll (runtime enrollment-token registration-json &optional (passkey-name ""))
+  "Complete WebAuthn passkey enrollment via `workflows::enroll_passkey`."
+  (with-foreign-slices ((t-ptr t-len enrollment-token)
+                        (r-ptr r-len registration-json)
+                        (n-ptr n-len (or passkey-name "")))
+    (%identity-passkey-enroll runtime t-ptr t-len r-ptr r-len n-ptr n-len)))
+
+(defun identity-passkey-remove (runtime cookie credential-id-b64)
+  "Remove an owned passkey credential (base64url ID) via `workflows::remove_passkey`."
+  (with-foreign-slices ((c-ptr c-len cookie) (id-ptr id-len credential-id-b64))
+    (%identity-passkey-remove runtime c-ptr c-len id-ptr id-len)))
+
+(defun identity-external-login-verified (runtime provider signed-assertion
+                                         &key (persistent nil) (capacity 0))
+  "Complete fail-closed external login with a signed assertion. Returns `(values status set-cookie-or-nil)`."
+  (let ((init-cap (if (and capacity (plusp capacity)) capacity +rfc6265-max-cookie-bytes+)))
+    (with-foreign-slices ((p-ptr p-len provider) (a-ptr a-len signed-assertion))
+      (call-with-prechecked-mutating-out init-cap #'read-foreign-utf8-string
+        (lambda (out-ptr out-cap out-len)
+          (%identity-external-login-verified
+           runtime p-ptr p-len a-ptr a-len (if persistent 1 0) out-ptr out-cap out-len))))))
+
+(defun identity-external-link (runtime cookie provider signed-assertion)
+  "Link a verified external identity onto a recently authenticated account."
+  (with-foreign-slices ((c-ptr c-len cookie)
+                        (p-ptr p-len provider)
+                        (a-ptr a-len signed-assertion))
+    (%identity-external-link runtime c-ptr c-len p-ptr p-len a-ptr a-len)))
+
+(defun identity-external-unlink (runtime cookie provider provider-key)
+  "Unlink an external identity from a recently authenticated account."
+  (with-foreign-slices ((c-ptr c-len cookie)
+                        (p-ptr p-len provider)
+                        (k-ptr k-len provider-key))
+    (%identity-external-unlink runtime c-ptr c-len p-ptr p-len k-ptr k-len)))
+
+(defun identity-set-email (runtime cookie email)
+  "Update (or clear when empty) the authenticated user's email via `workflows::set_email`."
+  (with-foreign-slices ((c-ptr c-len cookie) (e-ptr e-len (or email "")))
+    (%identity-set-email runtime c-ptr c-len e-ptr e-len)))
+
+(defun identity-set-phone-number (runtime cookie phone)
+  "Update (or clear when empty) the authenticated user's phone via `workflows::set_phone_number`."
+  (with-foreign-slices ((c-ptr c-len cookie) (p-ptr p-len (or phone "")))
+    (%identity-set-phone-number runtime c-ptr c-len p-ptr p-len)))
+
+(defun identity-preferences-get (runtime cookie key-uuid &optional (rev-cap 0) (json-cap 0))
+  "Read durable consent/preference document. Returns `(values status revision-or-nil json-or-nil)`."
+  (let ((r-cap (if (and rev-cap (plusp rev-cap)) rev-cap +rfc4122-uuid-bytes+))
+        (j-cap (if (and json-cap (plusp json-cap)) json-cap +identity-json-init-bytes+)))
+    (with-foreign-slices ((c-ptr c-len cookie) (k-ptr k-len key-uuid))
+      (call-with-two-resizable-outs
+       (lambda (rp rc rl jp jc jl)
+         (%identity-preferences-get runtime c-ptr c-len k-ptr k-len rp rc rl jp jc jl))
+       :first-string t
+       :second-string t
+       :initial-cap1 r-cap
+       :initial-cap2 j-cap))))
+
+(defun identity-preferences-put (runtime cookie key-uuid payload-json
+                                 &key (expected-rev "") (expires-at-unix 0) (capacity 0))
+  "Write durable consent/preference document. Returns `(values status new-revision-or-nil)`."
+  (let ((init-cap (if (and capacity (plusp capacity)) capacity +rfc4122-uuid-bytes+)))
+    (with-foreign-slices ((c-ptr c-len cookie)
+                          (k-ptr k-len key-uuid)
+                          (e-ptr e-len (or expected-rev ""))
+                          (p-ptr p-len payload-json))
+      (call-with-prechecked-mutating-out init-cap #'read-foreign-utf8-string
+        (lambda (out-ptr out-cap out-len)
+          (%identity-preferences-put
+           runtime c-ptr c-len k-ptr k-len e-ptr e-len (or expires-at-unix 0)
+           p-ptr p-len out-ptr out-cap out-len))))))
+
+(defun identity-account-snapshot (runtime cookie &optional (capacity 0))
+  "Read safe non-secret account snapshot metadata & counts plus aggregate revision.
+Returns `(values status revision-or-nil summary-json-or-nil)`."
+  (let ((init-cap (if (and capacity (plusp capacity)) capacity +identity-json-init-bytes+)))
+    (with-utf8-foreign-slice (c-ptr c-len cookie)
+      (cffi:with-foreign-object (out-rev :int64)
+        (setf (cffi:mem-ref out-rev :int64) 0)
+        (multiple-value-bind (status json)
+            (call-with-resizable-out-string init-cap
+              (lambda (out-ptr out-cap out-len)
+                (%identity-account-snapshot runtime c-ptr c-len out-rev out-ptr out-cap out-len)))
+          (if (= status +mandrill-status-ok+)
+              (values status (cffi:mem-ref out-rev :int64) json)
+              (values status nil nil)))))))
+
+(defun identity-mutate-account-snapshot (runtime cookie
+                                         &key (expected-revision -1)
+                                              (phone "")
+                                              (clear-phone nil)
+                                              (lockout-mode +mandrill-lockout-unchanged+)
+                                              (reset-access-failed nil))
+  "Atomically mutate safe account snapshot fields. Returns `(values status new-revision-or-nil)`."
+  (with-foreign-slices ((c-ptr c-len cookie) (p-ptr p-len (or phone "")))
+    (with-out-scalar (out-rev :int64)
+      (%identity-mutate-account-snapshot
+       runtime c-ptr c-len expected-revision p-ptr p-len
+       (if clear-phone 1 0) lockout-mode (if reset-access-failed 1 0) out-rev))))
+
+(defun identity-delete-account (runtime cookie)
+  "Delete the authenticated account aggregate atomically via `workflows::delete_account`."
+  (with-utf8-foreign-slice (c-ptr c-len cookie)
+    (%identity-delete-account runtime c-ptr c-len)))
+
+(defun identity-deliver (runtime cookie kind payload-json
+                         &key (request-id "") (ttl-secs 0) (id-cap 0) (rev-cap 0))
+  "Accept a durable delivery request via `workflows::deliver`. Returns `(values status id rev)`."
+  (let ((ic (if (and id-cap (plusp id-cap)) id-cap +rfc4122-uuid-bytes+))
+        (rc (if (and rev-cap (plusp rev-cap)) rev-cap +rfc4122-uuid-bytes+)))
+    (with-foreign-slices ((c-ptr c-len cookie)
+                          (r-ptr r-len (or request-id ""))
+                          (k-ptr k-len kind)
+                          (p-ptr p-len (or payload-json "")))
+      (call-with-two-resizable-outs
+       (lambda (ip icap il rp rcap rl)
+         (%identity-deliver runtime c-ptr c-len r-ptr r-len (or ttl-secs 0)
+                            k-ptr k-len p-ptr p-len ip icap il rp rcap rl))
+       :first-string t
+       :second-string t
+       :initial-cap1 ic
+       :initial-cap2 rc))))
+
+(defun identity-notify (runtime cookie kind payload-json
+                        &key (request-id "") (ttl-secs 0) (id-cap 0) (rev-cap 0))
+  "Accept a durable notification request via `workflows::notify`. Returns `(values status id rev)`."
+  (let ((ic (if (and id-cap (plusp id-cap)) id-cap +rfc4122-uuid-bytes+))
+        (rc (if (and rev-cap (plusp rev-cap)) rev-cap +rfc4122-uuid-bytes+)))
+    (with-foreign-slices ((c-ptr c-len cookie)
+                          (r-ptr r-len (or request-id ""))
+                          (k-ptr k-len kind)
+                          (p-ptr p-len (or payload-json "")))
+      (call-with-two-resizable-outs
+       (lambda (ip icap il rp rcap rl)
+         (%identity-notify runtime c-ptr c-len r-ptr r-len (or ttl-secs 0)
+                           k-ptr k-len p-ptr p-len ip icap il rp rcap rl))
+       :first-string t
+       :second-string t
+       :initial-cap1 ic
+       :initial-cap2 rc))))
+
+(defun identity-request-personal-data-job (runtime cookie payload-json
+                                           &key (job-id "") (ttl-secs 0) (id-cap 0) (rev-cap 0))
+  "Persist a durable GDPR personal-data job request via `workflows::request_personal_data_job`.
+Returns `(values status id rev)`."
+  (let ((ic (if (and id-cap (plusp id-cap)) id-cap +rfc4122-uuid-bytes+))
+        (rc (if (and rev-cap (plusp rev-cap)) rev-cap +rfc4122-uuid-bytes+)))
+    (with-foreign-slices ((c-ptr c-len cookie)
+                          (j-ptr j-len (or job-id ""))
+                          (p-ptr p-len (or payload-json "")))
+      (call-with-two-resizable-outs
+       (lambda (ip icap il rp rcap rl)
+         (%identity-request-personal-data-job
+          runtime c-ptr c-len j-ptr j-len (or ttl-secs 0)
+          p-ptr p-len ip icap il rp rcap rl))
+       :first-string t
+       :second-string t
+       :initial-cap1 ic
+       :initial-cap2 rc))))
+
+(defun identity-browser-issue-antiforgery (runtime origin cookie
+                                           &key (token-cap 0) (cookie-cap 0))
+  "Issue server-backed browser antiforgery context & token.
+Returns `(values status token-or-nil set-cookie-or-nil)`."
+  (let ((tc (if (and token-cap (plusp token-cap)) token-cap +identity-token-init-bytes+))
+        (cc (if (and cookie-cap (plusp cookie-cap)) cookie-cap +rfc6265-max-cookie-bytes+)))
+    (with-foreign-slices ((o-ptr o-len origin) (c-ptr c-len (or cookie "")))
+      (call-with-two-resizable-outs
+       (lambda (tp tcap tl cp ccap cl)
+         (%identity-browser-issue-antiforgery runtime o-ptr o-len c-ptr c-len tp tcap tl cp ccap cl))
+       :first-string t
+       :second-string t
+       :initial-cap1 tc
+       :initial-cap2 cc))))
+
+(defun identity-browser-retain-pending (runtime pending-token origin cookie csrf-token)
+  "Seal a pending login grant into the server-backed browser context."
+  (with-foreign-slices ((p-ptr p-len pending-token)
+                        (o-ptr o-len origin)
+                        (c-ptr c-len cookie)
+                        (x-ptr x-len csrf-token))
+    (%identity-browser-retain-pending
+     runtime p-ptr p-len o-ptr o-len c-ptr c-len x-ptr x-len)))
+
+(defun identity-browser-resume-pending (runtime origin cookie csrf-token &optional (capacity 0))
+  "Consume a pending login grant from the server-backed browser context.
+Returns `(values status pending-token-or-nil)`."
+  (let ((init-cap (if (and capacity (plusp capacity)) capacity +identity-token-init-bytes+)))
+    (with-foreign-slices ((o-ptr o-len origin)
+                          (c-ptr c-len cookie)
+                          (x-ptr x-len csrf-token))
+      (call-with-prechecked-mutating-out init-cap #'read-foreign-utf8-string
+        (lambda (out-ptr out-cap out-len)
+          (%identity-browser-resume-pending
+           runtime o-ptr o-len c-ptr c-len x-ptr x-len out-ptr out-cap out-len))))))
+
+(defun identity-stage-check (runtime stage-kind
+                             &key (method "GET") (uri "/") (origin "") (cookie "")
+                                  (authorization "") (csrf "") (required-policy "")
+                                  (max-header-bytes 0))
+  "Evaluate an `effect_server_identity` HTTP pipeline stage (`+mandrill-identity-stage-*+`).
+Returns `(values status passed-p)`."
+  (with-foreign-slices ((m-ptr m-len (or method "GET"))
+                        (u-ptr u-len (or uri "/"))
+                        (o-ptr o-len (or origin ""))
+                        (c-ptr c-len (or cookie ""))
+                        (a-ptr a-len (or authorization ""))
+                        (x-ptr x-len (or csrf ""))
+                        (p-ptr p-len (or required-policy "")))
+    (multiple-value-bind (status passed-u32)
+        (with-out-scalar (out-passed :uint32)
+          (%identity-stage-check
+           runtime stage-kind m-ptr m-len u-ptr u-len o-ptr o-len c-ptr c-len
+           a-ptr a-len x-ptr x-len p-ptr p-len (or max-header-bytes 0) out-passed))
+      (if (= status +mandrill-status-ok+)
+          (values status (not (zerop passed-u32)))
+          (values status nil)))))

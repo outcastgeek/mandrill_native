@@ -1490,12 +1490,17 @@ impl EffectTransportState {
             .otel_alloc
             .as_ref()
             .ok_or(MandrillStatus::SubsystemDisabled)?;
+        let raw_timeout_ms = timeout.as_millis();
+        if raw_timeout_ms == 0 {
+            return Err(MandrillStatus::InvalidArg);
+        }
+        let timeout_ms =
+            u32::try_from(raw_timeout_ms).map_err(|_| MandrillStatus::InvalidArg)?;
         let op_id = OTLP_OP_ID_BASE | self.next_otlp_op_id.fetch_add(1, Ordering::Relaxed);
         let op_cancel = self
             .env
             .register_op_cancellation(op_id)
             .map_err(|(st, _)| st)?;
-        let timeout_ms = u32::try_from(timeout.as_millis()).unwrap_or(5_000).max(1);
         let headers = [("content-type", "application/json")];
         let spec = HttpClientRequestSpec {
             method: "POST",

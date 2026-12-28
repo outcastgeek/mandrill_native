@@ -1086,6 +1086,7 @@
    #:server-on-exit-count
    #:server-drain-on-exit-log
    #:http-respond-with-trailers
+   #:http-respond-with-cookies
    #:http-respond-file-path
    #:http-stream-finish-with-trailers
    #:server-validate-status
@@ -1117,6 +1118,24 @@
    #:html-suspense-begin
    #:html-suspense-submit-slot
    #:html-suspense-finish
+   ;; Capability-Typed `effect_html::builder::HtmlBuilder<CAPS>` (`html.lisp`)
+   #:+mandrill-html-cap-none+
+   #:+mandrill-html-cap-nonce+
+   #:+mandrill-html-cap-locale+
+   #:+mandrill-html-cap-csrf+
+   #:+mandrill-html-cap-datastar+
+   #:+mandrill-html-cap-all+
+   #:html-builder-check-caps
+   #:html-builder-inert-text
+   #:html-builder-csp-nonce-meta
+   #:html-builder-script-src
+   #:html-builder-inline-script
+   #:html-builder-inline-style
+   #:html-builder-csrf-hidden-input
+   #:html-builder-write-locale
+   #:html-builder-datastar-on
+   #:html-builder-datastar-bind
+   #:html-builder-datastar-signals
    #:html-http-suspense-begin
    #:html-http-suspense-resolve-slot
    #:html-http-suspense-abort
@@ -1331,6 +1350,11 @@
    #:sql-cursor-close
    #:sql-telemetry-snapshot
    #:sql-verify-catalog
+   ;; Feature 4A `crates/effect_sql` full-surface parity
+   #:sql-query-first-async
+   #:sql-query-scalar-async
+   #:sql-exec-batch-async
+   #:sql-exec-batch-atomic-async
 
    ;; `crates/effect_server_identity` + `identity_rs` (`identity.lisp`)
    #:identity-auth-ctx
@@ -1466,6 +1490,58 @@
    #:identity-accounts-page-scoped
    #:identity-roles-page-scoped
    #:identity-render-ui-page
+   ;; Feature 4B `crates/effect_server_identity` full-surface parity constants & functions
+   #:+mandrill-passkey-uv-required+
+   #:+mandrill-passkey-uv-preferred+
+   #:+mandrill-passkey-uv-discouraged+
+   #:+mandrill-lockout-unchanged+
+   #:+mandrill-lockout-enable+
+   #:+mandrill-lockout-disable+
+   #:+mandrill-identity-stage-cookie+
+   #:+mandrill-identity-stage-prepared-cookie+
+   #:+mandrill-identity-stage-selected-bearer+
+   #:+mandrill-identity-stage-prepared-bearer+
+   #:+mandrill-identity-stage-selected-antiforgery+
+   #:+mandrill-identity-stage-authorization+
+   #:identity-configure-ext
+   #:identity-configure-passkeys
+   #:identity-configure-external-provider
+   #:identity-sign-external-assertion
+   #:identity-configure-browser
+   #:identity-step-up-password
+   #:identity-remove-password
+   #:identity-password-recovery-token
+   #:identity-recover-password
+   #:identity-mfa-complete-external-authenticator
+   #:identity-mfa-complete-external-recovery-code
+   #:identity-mfa-complete-registry-factor
+   #:identity-mfa-complete-external-registry-factor
+   #:identity-mfa-pending-factor-providers
+   #:identity-mfa-pending-factor-token
+   #:identity-mfa-reset-authenticator
+   #:identity-mfa-enable-authenticator
+   #:identity-mfa-disable-two-factor
+   #:identity-mfa-regenerate-recovery-codes
+   #:identity-passkey-begin-enrollment
+   #:identity-passkey-enroll
+   #:identity-passkey-remove
+   #:identity-external-login-verified
+   #:identity-external-link
+   #:identity-external-unlink
+   #:identity-set-email
+   #:identity-set-phone-number
+   #:identity-preferences-get
+   #:identity-preferences-put
+   #:identity-account-snapshot
+   #:identity-mutate-account-snapshot
+   #:identity-delete-account
+   #:identity-deliver
+   #:identity-notify
+   #:identity-request-personal-data-job
+   #:identity-browser-issue-antiforgery
+   #:identity-browser-retain-pending
+   #:identity-browser-resume-pending
+   #:identity-stage-check
 
    ;; `crates/effect_server_web` (`web.lisp`)
    #:web-configure
@@ -1622,6 +1698,35 @@
    #:web-prometheus-observe-histogram
    #:web-prometheus-start-loopback
    #:web-prometheus-stop-loopback
+   ;; Feature 3B `crates/effect_server_web` full-surface parity constants & functions
+   #:+mandrill-web-rate-allowed+
+   #:+mandrill-web-rate-denied+
+   #:+mandrill-web-rate-impossible-cost+
+   #:+mandrill-web-rate-adaptation-required+
+   #:+mandrill-web-identity-stage-verified-bearer+
+   #:+mandrill-web-identity-stage-prepared-verified-bearer+
+   #:+mandrill-web-identity-stage-verified-cookie+
+   #:+mandrill-web-identity-stage-prepared-verified-cookie+
+   #:+mandrill-web-identity-stage-server-antiforgery+
+   #:web-i18n-preferences-init
+   #:web-i18n-preferences-submit
+   #:web-i18n-preferences-status
+   #:web-i18n-resolve-cultures
+   #:web-session-admission-init
+   #:web-session-acquire
+   #:web-session-release
+   #:web-session-active
+   #:web-session-admission-shutdown
+   #:web-rate-limit-init
+   #:web-rate-limit-enforce
+   #:web-application-describe
+   #:web-observability-configure
+   #:web-observability-status
+   #:web-dashboard-configure
+   #:web-dashboard-check-access
+   #:web-database-status
+   #:web-identity-stage-check
+   #:web-render-escaped-html
 
    ;; `crates/effect_cms` (`cms.lisp`)
    #:cms-register-resource

@@ -4,18 +4,21 @@
 use crate::abi::{MandrillIdentityKeyringStatus, MandrillStatus};
 use crate::event_ring::StackFmt;
 use crate::identity_config::{
-    base64_std_encode, base64_url_decode, base64_url_encode, map_record_error,
+    base64_std_encode, base64_url_decode, base64_url_encode, map_record_error, push_str, take_str,
 };
 use crate::runtime::MandrillRuntimeEnv;
 use core::fmt::Write as _;
+use crate::ffi::RegionalMap;
+use effect::memory::{MetadataLock, RegionAllocator};
 use effect::{Effect, effect_try_future, memory_write};
 use effect_server_identity::authority::IdentityClock;
 use effect_server_identity::capabilities::{NativeBackend, StorageBound, StorageConfiguration};
 use effect_server_identity::components::{
-    BearerIssuance, PreparedIdentityCrypto, PreparedPasswordWork, ProtectedUserStore,
-    UserStoreSelection,
+    BearerIssuance, BrowserComponents, PreparedIdentityCrypto, PreparedPasswordWork,
+    ProtectedUserStore, UserStoreSelection,
 };
 use effect_server_identity::definition::IdentityComponents;
+use effect_server_identity::native::identity::axum::browser::BrowserSecurityPolicy;
 use effect_server_identity::native::identity::external::{
     ExternalAuthenticationProperties, ExternalAuthenticationResult,
     ExternalAuthenticationSchemeProvider, ExternalIdentityVerifier, ExternalLoginChallenge,
@@ -25,12 +28,13 @@ use effect_server_identity::native::identity::manager::{
     ExternalLoginSignInManager, PasskeySignInManager, PasswordSignInManager, RoleClaimManager,
     RoleLifecycleManager, RoleQueryableManager, SignInService,
     TwoFactorAuthenticatorSignInManager, TwoFactorRecoveryCodeSignInManager,
+    TwoFactorTokenSignInManager,
 };
 use effect_server_identity::native::identity::models::{
-    AuthTokenValue, ClaimType, ClaimValue, IdentityClaim, IdentityRole, IdentityUser,
+    AuthTokenValue, ClaimType, ClaimValue, EmailAddress, IdentityClaim, IdentityRole, IdentityUser,
     LoginProvider, ProviderKey, RoleId, UserId, UserLoginInfo, UserName,
 };
-use effect_server_identity::native::identity::options::DataProtectionTokenProviderOptions;
+use effect_server_identity::native::identity::options::TokenOptions;
 use effect_server_identity::native::identity::passkeys::{
     PasskeyAssertionResponse, PasskeyOptionsRequest, PasskeyPolicy, PasskeyPolicyError,
     PasskeyUserVerificationRequirement, StaticPasskeyPolicy,
@@ -59,7 +63,8 @@ use effect_server_identity::native::identity::tokens::data_protection::{
     DataProtectorTokenProvider, build_aad, parse_header, write_header,
 };
 use effect_server_identity::native::identity::tokens::{
-    TokenProviderError, TokenProviderName, UserTokenProvider,
+    DefaultTokenProviderRegistry, TokenProviderError, TokenProviderName, UserTokenProvider,
+    UserTokenProviderRegistry,
 };
 use effect_server_identity::native::identity::{
     IdentityResult, PendingAuthentication, SignInSession,
@@ -67,8 +72,8 @@ use effect_server_identity::native::identity::{
 use effect_server_identity::native::time::format_description::well_known::Rfc3339;
 use effect_server_identity::native::time::{Duration, OffsetDateTime};
 use effect_server_identity::presets::{
-    CombinedNativeComponents, CombinedNativeManager, NativeIdentityOptions, StandardUserManager,
-    scrub_bytes,
+    CombinedNativeComponents, CombinedNativeManager, NativeIdentityOptions, PurposeProtector,
+    StandardUserManager, constant_time_eq, scrub_bytes,
 };
 use effect_server_identity::store::components::{KeyDocument, KeyRepository, KeyRingSnapshot};
 use effect_server_identity::store::records::{RecordCodec, RecordError, RecordPolicy};
@@ -80,6 +85,10 @@ use std::time::Duration as StdDuration;
 const KEYRING_OWNER: &str = "mandrill.keyring.v1";
 const KEYRING_DOC_ID: &str = "11111111-1111-4111-8111-111111111111";
 const KEYRING_PROTECT_PURPOSE: &[&str] = &["mandrill.keyring.protect.v1"];
+const EXTERNAL_ASSERTION_PURPOSE: &str = "mandrill.external.assertion.v1";
+const EXTERNAL_ASSERTION_MAGIC: &[u8; 4] = b"MEXT";
+const MAX_EXTERNAL_ASSERTION_TTL_SECS: i64 = 3600;
+const EXTERNAL_CLOCK_SKEW_SECS: i64 = 60;
 const KEYRING_LIFETIME_DAYS: i64 = 3650;
 const KEYRING_MAX_DOC_BYTES: usize = 65_536;
 
@@ -203,38 +212,46 @@ impl AuthenticationTicketFormat for RotatingTicketFormat {
     }
 }
 
-/// Rotating `UserTokenProvider<IdentityUser>` + `BearerIssuance` delegating to
-/// `DataProtectorTokenProvider` over the latest acknowledged `KeyRingSnapshot`.
+/// Rotating `UserTokenProvider<IdentityUser>` + `UserTokenProviderRegistry<IdentityUser>` +
+/// `BearerIssuance` delegating to `DataProtectorTokenProvider` and `DefaultTokenProviderRegistry`
+/// over the latest acknowledged `KeyRingSnapshot`.
 #[derive(Clone)]
 pub struct RotatingTokenProvider {
     source: KeyRingSource,
-    options: DataProtectionTokenProviderOptions,
+    token_options: TokenOptions,
     utc_now: fn() -> OffsetDateTime,
     access_lifetime: NonZeroU64,
 }
 
 impl RotatingTokenProvider {
-    pub fn new(
+    #[must_use]
+    pub const fn new(
         source: KeyRingSource,
-        purpose_name: &str,
+        token_options: TokenOptions,
         access_lifetime: NonZeroU64,
         utc_now: fn() -> OffsetDateTime,
-    ) -> Result<Self, IdentityError> {
-        let options = DataProtectionTokenProviderOptions {
-            name: TokenProviderName::parse(purpose_name)
-                .map_err(|_| IdentityError::Configuration("token provider purpose name"))?,
-            ..DataProtectionTokenProviderOptions::default()
-        };
-        Ok(Self {
+    ) -> Self {
+        Self {
             source,
-            options,
+            token_options,
             utc_now,
             access_lifetime,
-        })
+        }
     }
 
     fn provider_for(&self, snap: KeyRingSnapshot) -> DataProtectorTokenProvider<KeyRingSnapshot> {
-        DataProtectorTokenProvider::with_utc_now(snap, self.options.clone(), self.utc_now)
+        DataProtectorTokenProvider::with_utc_now(
+            snap,
+            self.token_options.data_protection.clone(),
+            self.utc_now,
+        )
+    }
+
+    fn registry_for(
+        &self,
+        snap: KeyRingSnapshot,
+    ) -> DefaultTokenProviderRegistry<KeyRingSnapshot> {
+        DefaultTokenProviderRegistry::with_default_token_providers(snap, &self.token_options)
     }
 }
 
@@ -292,30 +309,96 @@ impl UserTokenProvider<IdentityUser> for RotatingTokenProvider {
     }
 }
 
+impl UserTokenProviderRegistry<IdentityUser> for RotatingTokenProvider {
+    async fn generate(
+        &self,
+        provider_name: &TokenProviderName,
+        purpose: &str,
+        user: &IdentityUser,
+    ) -> Result<String, TokenProviderError> {
+        let snap = self
+            .source
+            .snapshot()
+            .map_err(|_| TokenProviderError::Unavailable)?;
+        self.registry_for(snap)
+            .generate(provider_name, purpose, user)
+            .await
+    }
+
+    async fn validate(
+        &self,
+        provider_name: &TokenProviderName,
+        purpose: &str,
+        token: &str,
+        user: &IdentityUser,
+    ) -> Result<bool, TokenProviderError> {
+        let snap = self
+            .source
+            .snapshot()
+            .map_err(|_| TokenProviderError::Unavailable)?;
+        self.registry_for(snap)
+            .validate(provider_name, purpose, token, user)
+            .await
+    }
+
+    async fn can_generate_two_factor_token(
+        &self,
+        provider_name: &TokenProviderName,
+        user: &IdentityUser,
+    ) -> Result<bool, TokenProviderError> {
+        let snap = self
+            .source
+            .snapshot()
+            .map_err(|_| TokenProviderError::Unavailable)?;
+        self.registry_for(snap)
+            .can_generate_two_factor_token(provider_name, user)
+            .await
+    }
+}
+
 // ---------------------------------------------------------------------------
-// Passkey Policy, External Identity Verifier, & Personal Data Job Codec
+// Configurable Passkey Policy, Signed External Verifier, Browser Policy, & Codecs
 // ---------------------------------------------------------------------------
 
-/// Trusted static WebAuthn relying-party policy for `passkey_login_options` / `passkey_login`.
-#[derive(Clone, Debug)]
-pub struct MandrillPasskeyPolicy(StaticPasskeyPolicy);
+/// Configurable `WebAuthn` relying-party policy backed by `StaticPasskeyPolicy`.
+/// Fails closed until explicitly configured via `configure(...)`.
+#[derive(Clone)]
+pub struct MandrillPasskeyPolicy {
+    inner: Arc<MetadataLock<Option<StaticPasskeyPolicy>>>,
+}
 
 impl MandrillPasskeyPolicy {
-    pub fn localhost_default() -> Result<Self, IdentityError> {
-        let policy = StaticPasskeyPolicy::new(
-            "localhost",
-            "Mandrill",
-            vec![String::from("https://localhost")],
-            PasskeyUserVerificationRequirement::Preferred,
-        )
-        .map_err(|_| IdentityError::Configuration("default passkey policy"))?;
-        Ok(Self(policy))
+    #[must_use]
+    pub fn unconfigured() -> Self {
+        Self {
+            inner: Arc::new(MetadataLock::new(None)),
+        }
+    }
+
+    pub fn configure(
+        &self,
+        rp_id: &str,
+        rp_name: &str,
+        origins: Vec<String>,
+        user_verification: PasskeyUserVerificationRequirement,
+    ) -> Result<(), IdentityError> {
+        let policy = StaticPasskeyPolicy::new(rp_id, rp_name, origins, user_verification)
+            .map_err(|_| IdentityError::Configuration("invalid passkey relying-party policy"))?;
+        self.inner.with(|slot| *slot = Some(policy));
+        Ok(())
+    }
+
+    pub fn clear(&self) {
+        self.inner.with(|slot| *slot = None);
     }
 }
 
 impl PasskeyPolicy for MandrillPasskeyPolicy {
     fn resolve(&self, origin: Option<&str>) -> Result<PasskeyOptionsRequest, PasskeyPolicyError> {
-        self.0.resolve(origin)
+        self.inner.with(|slot| {
+            slot.as_ref()
+                .map_or(Err(PasskeyPolicyError), |policy| policy.resolve(origin))
+        })
     }
 }
 
@@ -323,54 +406,339 @@ impl PasskeyPolicy for MandrillPasskeyPolicy {
 #[derive(Clone, Debug)]
 pub struct MandrillExternalEvidence {
     pub provider: String,
-    pub provider_key: String,
-    pub email: String,
+    pub assertion: String,
+    pub expected_key: Option<String>,
+    pub expected_email: Option<String>,
 }
 
-/// Application-owned external identity verifier implementing `ExternalIdentityVerifier`.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct MandrillExternalVerifier;
+/// Decoded cryptographically signed external assertion payload.
+struct VerifiedAssertionPayload {
+    provider_key: String,
+    email: String,
+    issued_unix: i64,
+    expires_unix: i64,
+}
+
+fn encode_external_assertion(
+    provider_key: &str,
+    email: &str,
+    issued_unix: i64,
+    expires_unix: i64,
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(64);
+    out.extend_from_slice(EXTERNAL_ASSERTION_MAGIC);
+    push_str(&mut out, provider_key);
+    push_str(&mut out, email);
+    out.extend_from_slice(&issued_unix.to_le_bytes());
+    out.extend_from_slice(&expires_unix.to_le_bytes());
+    out
+}
+
+fn decode_external_assertion(bytes: &[u8]) -> Result<VerifiedAssertionPayload, MandrillStatus> {
+    if bytes.get(..4) != Some(EXTERNAL_ASSERTION_MAGIC.as_slice()) {
+        return Err(MandrillStatus::Unauthorized);
+    }
+    let mut pos = 4_usize;
+    let provider_key = take_str(bytes, &mut pos)?;
+    let email = take_str(bytes, &mut pos)?;
+    let issued_sl = bytes
+        .get(pos..pos + 8)
+        .ok_or(MandrillStatus::Unauthorized)?;
+    let issued_arr: [u8; 8] = issued_sl
+        .try_into()
+        .map_err(|_| MandrillStatus::Unauthorized)?;
+    pos += 8;
+    let expires_sl = bytes
+        .get(pos..pos + 8)
+        .ok_or(MandrillStatus::Unauthorized)?;
+    let expires_arr: [u8; 8] = expires_sl
+        .try_into()
+        .map_err(|_| MandrillStatus::Unauthorized)?;
+    pos += 8;
+    if pos != bytes.len() {
+        return Err(MandrillStatus::Unauthorized);
+    }
+    Ok(VerifiedAssertionPayload {
+        provider_key,
+        email,
+        issued_unix: i64::from_le_bytes(issued_arr),
+        expires_unix: i64::from_le_bytes(expires_arr),
+    })
+}
+
+/// Explicit-allowlist external identity verifier requiring cryptographic `PurposeProtector`
+/// assertion verification per configured provider. Fails closed when a provider is
+/// unconfigured or signature/expiry/claim binding fails.
+#[derive(Clone)]
+pub struct MandrillExternalVerifier {
+    providers: Arc<RegionalMap<String, Arc<PurposeProtector>>>,
+}
+
+impl MandrillExternalVerifier {
+    #[must_use]
+    pub fn empty() -> Self {
+        Self {
+            providers: Arc::new(RegionalMap::new()),
+        }
+    }
+
+    pub fn configure_provider(
+        &self,
+        alloc: &RegionAllocator<'static>,
+        capacity: usize,
+        provider: &str,
+        signing_key: &[u8],
+    ) -> Result<(), MandrillStatus> {
+        let parsed = LoginProvider::parse(provider.trim())
+            .map_err(|_| MandrillStatus::InvalidConfig)?;
+        let protector = PurposeProtector::from_raw_key(signing_key)
+            .map_err(|_| MandrillStatus::InvalidConfig)?;
+        let _ = self
+            .providers
+            .insert_in(
+                alloc,
+                capacity,
+                parsed.as_str().to_owned(),
+                Arc::new(protector),
+                "external_providers",
+            )
+            .map_err(|(st, _)| st)?;
+        Ok(())
+    }
+
+    pub fn sign_assertion(
+        &self,
+        provider: &str,
+        provider_key: &str,
+        email: &str,
+        ttl_secs: i64,
+    ) -> Result<String, MandrillStatus> {
+        let parsed_provider =
+            LoginProvider::parse(provider.trim()).map_err(|_| MandrillStatus::InvalidArg)?;
+        let parsed_key =
+            ProviderKey::parse(provider_key.trim()).map_err(|_| MandrillStatus::InvalidArg)?;
+        let email_trimmed = email.trim();
+        if !email_trimmed.is_empty() {
+            let _ = EmailAddress::parse(email_trimmed).map_err(|_| MandrillStatus::InvalidArg)?;
+        }
+        if ttl_secs <= 0 || ttl_secs > MAX_EXTERNAL_ASSERTION_TTL_SECS {
+            return Err(MandrillStatus::InvalidArg);
+        }
+        let protector = self
+            .providers
+            .get_with(&parsed_provider.as_str().to_owned(), Arc::clone)
+            .ok_or(MandrillStatus::Forbidden)?;
+        let now_unix = OffsetDateTime::now_utc().unix_timestamp();
+        let expires_unix = now_unix.saturating_add(ttl_secs);
+        let payload = encode_external_assertion(
+            parsed_key.as_str(),
+            email_trimmed,
+            now_unix,
+            expires_unix,
+        );
+        protector
+            .protect(
+                &[EXTERNAL_ASSERTION_PURPOSE, parsed_provider.as_str()],
+                &payload,
+            )
+            .map_err(|_| MandrillStatus::InternalDefect)
+    }
+
+    pub fn clear(&self) {
+        self.providers.clear_and_release();
+    }
+
+    fn verify_sync(&self, evidence: &MandrillExternalEvidence) -> Option<ExternalLoginInfo> {
+        let provider = LoginProvider::parse(evidence.provider.trim()).ok()?;
+        let protector = self
+            .providers
+            .get_with(&provider.as_str().to_owned(), Arc::clone)?;
+        let assertion = evidence.assertion.trim();
+        if assertion.is_empty() {
+            return None;
+        }
+        let plain = protector
+            .unprotect(&[EXTERNAL_ASSERTION_PURPOSE, provider.as_str()], assertion)
+            .ok()?;
+        let decoded = decode_external_assertion(&plain).ok()?;
+        let now_unix = OffsetDateTime::now_utc().unix_timestamp();
+        if now_unix > decoded.expires_unix
+            || now_unix < decoded.issued_unix.saturating_sub(EXTERNAL_CLOCK_SKEW_SECS)
+        {
+            return None;
+        }
+        if let Some(ref exp_key) = evidence.expected_key
+            && !constant_time_eq(exp_key.trim().as_bytes(), decoded.provider_key.as_bytes())
+        {
+            return None;
+        }
+        if let Some(ref exp_email) = evidence.expected_email
+            && !exp_email.trim().is_empty()
+            && !constant_time_eq(exp_email.trim().as_bytes(), decoded.email.as_bytes())
+        {
+            return None;
+        }
+        let provider_key = ProviderKey::parse(&decoded.provider_key).ok()?;
+        let user_id_claim_type = ClaimType::parse(DEFAULT_USER_ID_CLAIM_TYPE).ok()?;
+        let user_id_claim_val = ClaimValue::parse(provider_key.as_str()).ok()?;
+        let mut identity = ClaimsIdentity::new(
+            provider.as_str().to_owned(),
+            DEFAULT_USER_NAME_CLAIM_TYPE,
+            DEFAULT_ROLE_CLAIM_TYPE,
+        );
+        identity.add_claim(IdentityClaim::new(user_id_claim_type, user_id_claim_val));
+        if !decoded.email.is_empty()
+            && let (Ok(email_claim_type), Ok(email_claim_val)) = (
+                ClaimType::parse(DEFAULT_EMAIL_CLAIM_TYPE),
+                ClaimValue::parse(&decoded.email),
+            )
+        {
+            identity.add_claim(IdentityClaim::new(email_claim_type, email_claim_val));
+        }
+        let principal = ClaimsPrincipal::new(identity);
+        let display = Some(provider.as_str().to_owned());
+        let login = UserLoginInfo::new(provider, provider_key, display);
+        Some(ExternalLoginInfo::new(
+            principal,
+            login,
+            Vec::new(),
+            ExternalAuthenticationProperties::new(),
+        ))
+    }
+}
 
 impl ExternalIdentityVerifier<MandrillExternalEvidence> for MandrillExternalVerifier {
     fn verify(
         &self,
         evidence: &MandrillExternalEvidence,
     ) -> impl core::future::Future<Output = Result<Option<ExternalLoginInfo>, IdentityResult>> {
-        let Ok(provider) = LoginProvider::parse(&evidence.provider) else {
-            return core::future::ready(Ok(None));
-        };
-        let Ok(provider_key) = ProviderKey::parse(&evidence.provider_key) else {
-            return core::future::ready(Ok(None));
-        };
-        let Ok(user_id_claim_type) = ClaimType::parse(DEFAULT_USER_ID_CLAIM_TYPE) else {
-            return core::future::ready(Ok(None));
-        };
-        let Ok(user_id_claim_val) = ClaimValue::parse(&evidence.provider_key) else {
-            return core::future::ready(Ok(None));
-        };
-        let mut identity = ClaimsIdentity::new(
-            evidence.provider.clone(),
-            DEFAULT_USER_NAME_CLAIM_TYPE,
-            DEFAULT_ROLE_CLAIM_TYPE,
-        );
-        identity.add_claim(IdentityClaim::new(user_id_claim_type, user_id_claim_val));
-        if !evidence.email.trim().is_empty()
-            && let (Ok(email_claim_type), Ok(email_claim_val)) = (
-                ClaimType::parse(DEFAULT_EMAIL_CLAIM_TYPE),
-                ClaimValue::parse(evidence.email.trim()),
-            )
-        {
-            identity.add_claim(IdentityClaim::new(email_claim_type, email_claim_val));
+        core::future::ready(Ok(self.verify_sync(evidence)))
+    }
+}
+
+/// Configurable server-backed browser security policy (`BrowserSelection` / `BrowserComponents`).
+/// Fails closed (`MissingPolicy("browser")`) until trusted origins are explicitly configured.
+#[derive(Clone)]
+pub struct MandrillBrowserPolicy {
+    configuration: StorageConfiguration,
+    origins: Arc<MetadataLock<Option<Arc<[String]>>>>,
+    cookie: String,
+}
+
+impl MandrillBrowserPolicy {
+    #[must_use]
+    pub const fn new(
+        configuration: StorageConfiguration,
+        origins: Arc<MetadataLock<Option<Arc<[String]>>>>,
+        cookie: String,
+    ) -> Self {
+        Self {
+            configuration,
+            origins,
+            cookie,
         }
-        let principal = ClaimsPrincipal::new(identity);
-        let display = Some(evidence.provider.clone());
-        let login = UserLoginInfo::new(provider, provider_key, display);
-        core::future::ready(Ok(Some(ExternalLoginInfo::new(
-            principal,
-            login,
-            Vec::new(),
-            ExternalAuthenticationProperties::new(),
-        ))))
+    }
+}
+
+pub fn validate_browser_origins(
+    backend: &SqlxIdentityStore,
+    origins: Vec<String>,
+    cookie: &str,
+) -> Result<Vec<String>, IdentityError> {
+    let _ = BrowserSecurityPolicy::new(origins.clone(), backend.clone(), cookie.to_owned())
+        .map_err(IdentityError::Policy)?;
+    Ok(origins)
+}
+
+impl BrowserComponents<SqlxIdentityStore> for MandrillBrowserPolicy {
+    type Browser = BrowserSecurityPolicy<SqlxIdentityStore>;
+
+    fn bind_browser(
+        &self,
+        backend: SqlxIdentityStore,
+        clock: IdentityClock,
+    ) -> Result<Self::Browser, IdentityError> {
+        if !self
+            .configuration
+            .same_configuration(&backend.configuration())
+        {
+            return Err(IdentityError::WrongConfiguration);
+        }
+        let origins = self
+            .origins
+            .with(|o| o.as_ref().map(|s| s.to_vec()))
+            .unwrap_or_default();
+        if origins.is_empty() {
+            return Err(IdentityError::MissingPolicy("browser"));
+        }
+        Ok(
+            BrowserSecurityPolicy::new(origins, backend, self.cookie.clone())
+                .map_err(IdentityError::Policy)?
+                .with_utc_now(clock.callable()),
+        )
+    }
+}
+
+/// Durable user consent/preference document stored via `SqlRecordAdapter` (`RecordCategory::Consent`).
+pub struct PreferenceDoc {
+    pub payload_json: String,
+}
+
+/// Version-1 codec for `PreferenceDoc`.
+pub struct PreferenceCodec;
+
+impl RecordCodec<PreferenceDoc> for PreferenceCodec {
+    fn version(&self) -> NonZeroU16 {
+        NonZeroU16::MIN
+    }
+
+    fn encode(&self, value: &PreferenceDoc) -> Result<Vec<u8>, RecordError> {
+        Ok(value.payload_json.as_bytes().to_vec())
+    }
+
+    fn decode(&self, version: NonZeroU16, bytes: &[u8]) -> Result<PreferenceDoc, RecordError> {
+        if version != NonZeroU16::MIN {
+            return Err(RecordError::Corrupt);
+        }
+        let payload_json = core::str::from_utf8(bytes)
+            .map_err(|_| RecordError::Corrupt)?
+            .to_owned();
+        Ok(PreferenceDoc { payload_json })
+    }
+}
+
+/// Durable delivery/notification acceptance payload stored via `RequestRepository`.
+pub struct DurableRequestDoc {
+    pub kind: String,
+    pub payload_json: String,
+}
+
+/// Version-1 codec for `DurableRequestDoc`.
+pub struct DurableRequestCodec;
+
+impl RecordCodec<DurableRequestDoc> for DurableRequestCodec {
+    fn version(&self) -> NonZeroU16 {
+        NonZeroU16::MIN
+    }
+
+    fn encode(&self, value: &DurableRequestDoc) -> Result<Vec<u8>, RecordError> {
+        let mut out = Vec::with_capacity(value.kind.len() + value.payload_json.len() + 8);
+        push_str(&mut out, &value.kind);
+        push_str(&mut out, &value.payload_json);
+        Ok(out)
+    }
+
+    fn decode(&self, version: NonZeroU16, bytes: &[u8]) -> Result<DurableRequestDoc, RecordError> {
+        if version != NonZeroU16::MIN {
+            return Err(RecordError::Corrupt);
+        }
+        let mut pos = 0_usize;
+        let kind = take_str(bytes, &mut pos).map_err(|_| RecordError::Corrupt)?;
+        let payload_json = take_str(bytes, &mut pos).map_err(|_| RecordError::Corrupt)?;
+        if pos != bytes.len() {
+            return Err(RecordError::Corrupt);
+        }
+        Ok(DurableRequestDoc { kind, payload_json })
     }
 }
 
@@ -502,6 +870,39 @@ where
         self.inner
             .sign_in
             .two_factor_recovery_code_sign_in_session(pending, recovery_code, is_persistent)
+            .await
+    }
+}
+
+impl<B> TwoFactorTokenSignInManager for MandrillNativeManager<B>
+where
+    B: NativeBackend
+        + UserEmailStore
+        + UserLockoutStore
+        + UserTwoFactorStore
+        + UserAuthenticatorKeyStore
+        + UserPhoneNumberStore,
+{
+    async fn two_factor_sign_in_session_from_registry<R>(
+        &self,
+        pending: &PendingAuthentication,
+        registry: &R,
+        provider_name: &TokenProviderName,
+        code: &str,
+        is_persistent: bool,
+    ) -> Result<SignInSession, IdentityResult>
+    where
+        R: UserTokenProviderRegistry<IdentityUser>,
+    {
+        self.inner
+            .sign_in
+            .two_factor_sign_in_session_from_registry(
+                pending,
+                registry,
+                provider_name,
+                code,
+                is_persistent,
+            )
             .await
     }
 }

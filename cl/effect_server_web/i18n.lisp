@@ -285,4 +285,121 @@
                 (ffi:web-i18n-reload rt-raw)
               (cl:if (cl:zerop st)
                      (rt:make-result-ok (coalton:call-coalton-function mk gen-id count))
+                     (rt:make-result-err st))))))))
+
+  ;; Feature 3B: HTML Sink Localized Writes (`web-i18n-write-html-sink*`) ------
+
+  (declare web-i18n-write-html-sink
+           ((eff:HasI18n :r) => String * String * U64 -> (eff:Effect :r WebError Unit)))
+  (define (web-i18n-write-html-sink accept-language key sink-id)
+    "Format `key` in the negotiated locale directly into an active Rust `HtmlSink` (HTML-escaped)."
+    (do
+      (eff:require-non-empty key (WebInvalidArg "web-i18n-write-html-sink: key must not be empty"))
+      (%i18n-ffi "web-i18n-write-html-sink"
+        (fn (rt-raw)
+          (lisp (-> (Result I32 Unit)) (rt-raw accept-language key sink-id)
+            (rt:ffi-status (ffi:web-i18n-write-html-sink rt-raw accept-language key sink-id)))))))
+
+  (declare web-i18n-write-html-sink-args
+           ((eff:HasI18n :r) => U64 * String * String * (List (Tuple String String)) * U64
+            -> (eff:Effect :r WebError Unit)))
+  (define (web-i18n-write-html-sink-args generation-id accept-language key arg-pairs sink-id)
+    "Format `key` with named `arg-pairs` against `generation-id` (0 = active) directly into an active Rust `HtmlSink`."
+    (let ((cl-args (eff:pairs->cl-alist arg-pairs)))
+      (do
+        (eff:require-non-empty key (WebInvalidArg "web-i18n-write-html-sink-args: key must not be empty"))
+        (%i18n-ffi "web-i18n-write-html-sink-args"
+          (fn (rt-raw)
+            (lisp (-> (Result I32 Unit)) (rt-raw generation-id accept-language key cl-args sink-id)
+              (rt:ffi-status
+               (ffi:web-i18n-write-html-sink-args
+                rt-raw accept-language key cl-args sink-id :generation-id generation-id)))))))))
+
+;; Feature 3B: `LocalePreferences` & Effective UI/Formatting Culture Resolution
+
+(eff:def-record LocalePreferenceStatus (:prefix locale-preference-status :eq cl:t)
+  (:has-persisted :bool)
+  (:has-failure   :bool)
+  (:user          :string)
+  (:locale        :string))
+
+(eff:def-record ResolvedCultures (:prefix resolved-cultures :eq cl:t)
+  (:ui         :string)
+  (:formatting :string))
+
+(coalton-toplevel
+
+  (declare web-i18n-preferences-init
+           ((eff:HasI18n :r) => U32 * U32 * U64 -> (eff:Effect :r WebError Unit)))
+  (define (web-i18n-preferences-init buffered maximum-offers offer-deadline-ms)
+    "Initialize a scoped `LocalePreferences` worker backed strictly by `REGION_WEB`."
+    (do
+      (eff:require (> buffered 0)
+                   (WebInvalidConfig "web-i18n-preferences-init: buffered must be >= 1"))
+      (eff:require (> maximum-offers 0)
+                   (WebInvalidConfig "web-i18n-preferences-init: maximum-offers must be >= 1"))
+      (eff:require (> offer-deadline-ms 0)
+                   (WebInvalidConfig "web-i18n-preferences-init: offer-deadline-ms must be >= 1"))
+      (%i18n-ffi "web-i18n-preferences-init"
+        (fn (rt-raw)
+          (lisp (-> (Result I32 Unit)) (rt-raw buffered maximum-offers offer-deadline-ms)
+            (rt:ffi-status
+             (ffi:web-i18n-preferences-init rt-raw buffered maximum-offers offer-deadline-ms)))))))
+
+  (declare web-i18n-preferences-submit
+           ((eff:HasI18n :r) => String * String -> (eff:Effect :r WebError Boolean)))
+  (define (web-i18n-preferences-submit user locale)
+    "Submit an immutable `(user, locale)` update through `LocalePreferences::submit` (`True` = Accepted, `False` = Busy)."
+    (do
+      (eff:require-non-empty user (WebInvalidArg "web-i18n-preferences-submit: user must not be empty"))
+      (eff:require-non-empty locale (WebInvalidArg "web-i18n-preferences-submit: locale must not be empty"))
+      (%i18n-ffi "web-i18n-preferences-submit"
+        (fn (rt-raw)
+          (lisp (-> (Result I32 Boolean)) (rt-raw user locale)
+            (cl:multiple-value-bind (st accepted-p)
+                (ffi:web-i18n-preferences-submit rt-raw user locale)
+              (cl:if (cl:zerop st)
+                     (rt:make-result-ok (cl:not (cl:null accepted-p)))
+                     (rt:make-result-err st))))))))
+
+  (declare web-i18n-preferences-status
+           ((eff:HasI18n :r) => Void -> (eff:Effect :r WebError LocalePreferenceStatus)))
+  (define (web-i18n-preferences-status)
+    "Read protected `LocalePreferences::status()` (last persisted user/locale and retained failure flag)."
+    (%i18n-ffi "web-i18n-preferences-status"
+      (fn (rt-raw)
+        (let ((mk LocalePreferenceStatus))
+          (lisp (-> (Result I32 LocalePreferenceStatus)) (rt-raw mk)
+            (cl:multiple-value-bind (st has-pers has-fail user locale)
+                (ffi:web-i18n-preferences-status rt-raw)
+              (cl:if (cl:zerop st)
+                     (rt:make-result-ok
+                      (coalton:call-coalton-function
+                       mk
+                       (cl:not (cl:null has-pers))
+                       (cl:not (cl:null has-fail))
+                       (cl:or user "")
+                       (cl:or locale "")))
+                     (rt:make-result-err st))))))))
+
+  (declare web-i18n-resolve-cultures
+           ((eff:HasI18n :r) => String * String * String * String
+            -> (eff:Effect :r WebError ResolvedCultures)))
+  (define (web-i18n-resolve-cultures user accept-language explicit-ui explicit-fmt)
+    "Resolve effective UI and formatting cultures with precedence: explicit override > persisted `LocalePreferences` > `Accept-Language` > default."
+    (%i18n-ffi "web-i18n-resolve-cultures"
+      (fn (rt-raw)
+        (let ((mk ResolvedCultures))
+          (lisp (-> (Result I32 ResolvedCultures))
+                (rt-raw user accept-language explicit-ui explicit-fmt mk)
+            (cl:multiple-value-bind (st ui fmt)
+                (ffi:web-i18n-resolve-cultures
+                 rt-raw
+                 :user user
+                 :accept-language accept-language
+                 :explicit-ui explicit-ui
+                 :explicit-fmt explicit-fmt)
+              (cl:if (cl:zerop st)
+                     (rt:make-result-ok
+                      (coalton:call-coalton-function mk (cl:or ui "") (cl:or fmt "")))
                      (rt:make-result-err st)))))))))

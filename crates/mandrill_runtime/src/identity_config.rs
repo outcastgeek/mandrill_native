@@ -9,7 +9,11 @@ use crate::http_helpers::cookie_get;
 use crate::sql::is_conflict_in_chain;
 use effect_server_identity::IdentityError;
 use effect_server_identity::native::http::StatusCode;
+use effect_server_identity::native::identity::options::{
+    TokenProviderDescriptor, TokenProviderMap,
+};
 use effect_server_identity::native::identity::ticket::CookieSameSite;
+use effect_server_identity::native::identity::tokens::TokenProviderName;
 use effect_server_identity::presets::{
     ClaimType, ClaimValue, ClaimsIdentityOptions, DEFAULT_PERMISSION_CLAIM_TYPE,
     DefaultIdentityErrorDescriber, IdentityResult, NativeIdentityClaim, NativeIdentityOptions,
@@ -33,6 +37,8 @@ const DEFAULT_PBKDF2_ITERATIONS: u32 = 10_000;
 const MIN_PASSWORD_LENGTH: u32 = 6;
 const MAX_PASSWORD_LENGTH: u32 = 1024;
 const MAX_LOCKOUT_SECS: i64 = 631_139_039_999;
+const MAX_ALLOWED_USERNAME_CHARS_BYTES: usize = 4096;
+const MAX_AUTHENTICATOR_ISSUER_BYTES: usize = 512;
 
 const PW_REQ_DIGIT: u8 = 1 << 0;
 const PW_REQ_LOWER: u8 = 1 << 1;
@@ -86,6 +92,104 @@ pub struct SignInPolicyConfig {
     pub require_unique_email: bool,
 }
 
+/// Token provider naming & lifespan configuration (`TokenOptions`).
+#[derive(Clone, Debug, Default)]
+pub struct TokenPolicyConfig {
+    pub default_provider: Option<String>,
+    pub email_confirmation_provider: Option<String>,
+    pub change_email_provider: Option<String>,
+    pub password_reset_provider: Option<String>,
+    pub change_phone_provider: Option<String>,
+    pub authenticator_provider: Option<String>,
+    pub authenticator_issuer: Option<String>,
+    pub token_lifespan_secs: Option<u64>,
+}
+
+impl TokenPolicyConfig {
+    /// Validate and apply token provider overrides onto `NativeIdentityOptions::tokens`.
+    pub fn apply_to(&self, opts: &mut NativeIdentityOptions) -> BridgeResult<()> {
+        let mut custom_entries: Vec<(TokenProviderName, TokenProviderDescriptor)> = Vec::new();
+        if let Some(ref raw) = self.default_provider {
+            let name = parse_provider_name(raw, "invalid default_token_provider")?;
+            opts.tokens.data_protection.name = name.clone();
+            custom_entries.push((name, TokenProviderDescriptor::DataProtection));
+        }
+        if let Some(ref raw) = self.email_confirmation_provider {
+            let name = parse_provider_name(raw, "invalid email_confirmation_token_provider")?;
+            opts.tokens.email_confirmation_token_provider = name.clone();
+            custom_entries.push((name, TokenProviderDescriptor::DataProtection));
+        }
+        if let Some(ref raw) = self.change_email_provider {
+            let name = parse_provider_name(raw, "invalid change_email_token_provider")?;
+            opts.tokens.change_email_token_provider = name.clone();
+            custom_entries.push((name, TokenProviderDescriptor::DataProtection));
+        }
+        if let Some(ref raw) = self.password_reset_provider {
+            let name = parse_provider_name(raw, "invalid password_reset_token_provider")?;
+            opts.tokens.password_reset_token_provider = name.clone();
+            custom_entries.push((name, TokenProviderDescriptor::DataProtection));
+        }
+        if let Some(ref raw) = self.change_phone_provider {
+            let name = parse_provider_name(raw, "invalid change_phone_number_token_provider")?;
+            opts.tokens.change_phone_number_token_provider = name.clone();
+            custom_entries.push((name, TokenProviderDescriptor::Phone));
+        }
+        if let Some(ref raw) = self.authenticator_provider {
+            let name = parse_provider_name(raw, "invalid authenticator_token_provider")?;
+            opts.tokens.authenticator_token_provider = name.clone();
+            custom_entries.push((name, TokenProviderDescriptor::Authenticator));
+        }
+        if !custom_entries.is_empty() {
+            let mut map = TokenProviderMap::with_default_token_providers();
+            for (name, desc) in custom_entries {
+                let _ = map.insert(name, desc);
+            }
+            opts.tokens.provider_map = map;
+        }
+        if let Some(ref issuer) = self.authenticator_issuer {
+            let trimmed = issuer.trim();
+            if trimmed.is_empty()
+                || trimmed.len() > MAX_AUTHENTICATOR_ISSUER_BYTES
+                || trimmed.chars().any(char::is_control)
+            {
+                return Err((
+                    MandrillStatus::InvalidConfig,
+                    "invalid authenticator_issuer (1..=512 non-control bytes)",
+                ));
+            }
+            trimmed.clone_into(&mut opts.tokens.authenticator_issuer);
+        }
+        if let Some(secs) = self.token_lifespan_secs {
+            let max_secs = u64::try_from(MAX_LOCKOUT_SECS).unwrap_or(u64::MAX);
+            if secs == 0 || secs > max_secs {
+                return Err((
+                    MandrillStatus::InvalidConfig,
+                    "token_lifespan_secs must be > 0 and within bounds",
+                ));
+            }
+            opts.tokens.data_protection.token_lifespan = StdDuration::from_secs(secs);
+        }
+        Ok(())
+    }
+}
+
+/// Strictly additive extended identity configuration (`TokenOptions`, `UserOptions`, extra claims).
+#[derive(Clone, Debug, Default)]
+pub struct IdentityExtConfig {
+    pub allowed_user_name_characters: Option<String>,
+    pub tokens: TokenPolicyConfig,
+    pub email_claim_type: Option<String>,
+    pub security_stamp_claim_type: Option<String>,
+}
+
+fn parse_provider_name(raw: &str, err: &'static str) -> BridgeResult<TokenProviderName> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err((MandrillStatus::InvalidConfig, err));
+    }
+    TokenProviderName::parse(trimmed).map_err(|_| (MandrillStatus::InvalidConfig, err))
+}
+
 /// Per-application identity cookie, password, lockout, sign-in, claims, and prepared backing policy.
 #[derive(Clone, Debug)]
 pub struct IdentityPolicyConfig {
@@ -101,6 +205,8 @@ pub struct IdentityPolicyConfig {
     pub password: PasswordPolicyConfig,
     pub lockout: LockoutPolicyConfig,
     pub sign_in: SignInPolicyConfig,
+    pub allowed_user_name_characters: Option<String>,
+    pub tokens: TokenPolicyConfig,
     pub challenge_capacity: NonZeroUsize,
     pub admission_limit: NonZeroUsize,
     pub crypto_workers: NonZeroUsize,
@@ -108,6 +214,8 @@ pub struct IdentityPolicyConfig {
     pub role_claim_type: Option<String>,
     pub name_claim_type: Option<String>,
     pub user_id_claim_type: Option<String>,
+    pub email_claim_type: Option<String>,
+    pub security_stamp_claim_type: Option<String>,
     pub permission_claim_type: String,
 }
 
@@ -126,6 +234,8 @@ impl Default for IdentityPolicyConfig {
             password: PasswordPolicyConfig::default(),
             lockout: LockoutPolicyConfig::default(),
             sign_in: SignInPolicyConfig::default(),
+            allowed_user_name_characters: None,
+            tokens: TokenPolicyConfig::default(),
             challenge_capacity: NonZeroUsize::MIN.saturating_add(31),
             admission_limit: NonZeroUsize::MIN.saturating_add(31),
             crypto_workers: NonZeroUsize::MIN.saturating_add(3),
@@ -133,6 +243,8 @@ impl Default for IdentityPolicyConfig {
             role_claim_type: None,
             name_claim_type: None,
             user_id_claim_type: None,
+            email_claim_type: None,
+            security_stamp_claim_type: None,
             permission_claim_type: String::from(DEFAULT_PERMISSION_CLAIM_TYPE),
         }
     }
@@ -151,18 +263,25 @@ fn parse_nonzero_u32(val: u32, err: &'static str) -> BridgeResult<NonZeroUsize> 
     NonZeroUsize::new(n).ok_or((MandrillStatus::InvalidConfig, err))
 }
 
-fn parse_optional_claim_override(
-    raw: native_interop::BorrowedSlice<u8>,
+pub fn parse_optional_claim_override_str(
+    text: &str,
     err: &'static str,
 ) -> BridgeResult<Option<String>> {
-    // SAFETY: caller guarantees borrowed slice validity inside `MandrillIdentityConfigV2`.
-    let text = unsafe { read_slice_utf8(raw) }.map_err(|st| (st, err))?;
     let trimmed = text.trim();
     if trimmed.is_empty() {
         return Ok(None);
     }
     let _ = ClaimType::parse(trimmed).map_err(|_| (MandrillStatus::InvalidConfig, err))?;
     Ok(Some(trimmed.to_owned()))
+}
+
+fn parse_optional_claim_override(
+    raw: native_interop::BorrowedSlice<u8>,
+    err: &'static str,
+) -> BridgeResult<Option<String>> {
+    // SAFETY: caller guarantees borrowed slice validity inside `MandrillIdentityConfigV2`.
+    let text = unsafe { read_slice_utf8(raw) }.map_err(|st| (st, err))?;
+    parse_optional_claim_override_str(text, err)
 }
 
 const fn validate_v2_numeric_bounds(raw: &MandrillIdentityConfigV2) -> BridgeResult<()> {
@@ -396,6 +515,66 @@ impl IdentityPolicyConfig {
         Ok(())
     }
 
+    /// Apply validated extended configuration (`TokenOptions`, `UserOptions`, extra claim types).
+    pub fn apply_ext_config(&mut self, ext: &IdentityExtConfig) -> BridgeResult<()> {
+        if let Some(ref chars) = ext.allowed_user_name_characters {
+            if chars.is_empty() || chars.len() > MAX_ALLOWED_USERNAME_CHARS_BYTES {
+                return Err((
+                    MandrillStatus::InvalidConfig,
+                    "allowed_user_name_characters must be 1..=4096 bytes",
+                ));
+            }
+            self.allowed_user_name_characters = Some(chars.clone());
+        }
+        if ext.tokens.default_provider.is_some() {
+            self.tokens
+                .default_provider
+                .clone_from(&ext.tokens.default_provider);
+        }
+        if ext.tokens.email_confirmation_provider.is_some() {
+            self.tokens
+                .email_confirmation_provider
+                .clone_from(&ext.tokens.email_confirmation_provider);
+        }
+        if ext.tokens.change_email_provider.is_some() {
+            self.tokens
+                .change_email_provider
+                .clone_from(&ext.tokens.change_email_provider);
+        }
+        if ext.tokens.password_reset_provider.is_some() {
+            self.tokens
+                .password_reset_provider
+                .clone_from(&ext.tokens.password_reset_provider);
+        }
+        if ext.tokens.change_phone_provider.is_some() {
+            self.tokens
+                .change_phone_provider
+                .clone_from(&ext.tokens.change_phone_provider);
+        }
+        if ext.tokens.authenticator_provider.is_some() {
+            self.tokens
+                .authenticator_provider
+                .clone_from(&ext.tokens.authenticator_provider);
+        }
+        if ext.tokens.authenticator_issuer.is_some() {
+            self.tokens
+                .authenticator_issuer
+                .clone_from(&ext.tokens.authenticator_issuer);
+        }
+        if ext.tokens.token_lifespan_secs.is_some() {
+            self.tokens.token_lifespan_secs = ext.tokens.token_lifespan_secs;
+        }
+        if let Some(ref ec) = ext.email_claim_type {
+            self.email_claim_type = parse_optional_claim_override_str(ec, "invalid email_claim_type")?;
+        }
+        if let Some(ref sc) = ext.security_stamp_claim_type {
+            self.security_stamp_claim_type =
+                parse_optional_claim_override_str(sc, "invalid security_stamp_claim_type")?;
+        }
+        let _ = self.build_native_identity_options()?;
+        Ok(())
+    }
+
     /// Build validated `identity_rs::identity::IdentityOptions` from this policy.
     pub fn build_native_identity_options(&self) -> BridgeResult<NativeIdentityOptions> {
         let lockout_secs = u64::try_from(self.lockout.default_secs)
@@ -413,12 +592,22 @@ impl IdentityPolicyConfig {
         opts.sign_in.require_confirmed_email = self.sign_in.require_confirmed_email;
         opts.sign_in.require_confirmed_phone_number = self.sign_in.require_confirmed_phone;
         opts.user.require_unique_email = self.sign_in.require_unique_email;
+        if let Some(ref chars) = self.allowed_user_name_characters {
+            if chars.is_empty() || chars.len() > MAX_ALLOWED_USERNAME_CHARS_BYTES {
+                return Err((
+                    MandrillStatus::InvalidConfig,
+                    "allowed_user_name_characters must be 1..=4096 bytes",
+                ));
+            }
+            opts.user.allowed_user_name_characters.clone_from(chars);
+        }
+        self.tokens.apply_to(&mut opts)?;
         opts.validate()
             .map_err(|_| (MandrillStatus::InvalidConfig, "identity_rs options validation failed"))?;
         Ok(opts)
     }
 
-    /// Build `ClaimsIdentityOptions` honoring V2 claim-type overrides.
+    /// Build `ClaimsIdentityOptions` honoring all 5 claim-type overrides.
     #[must_use]
     pub fn build_claims_options(&self) -> ClaimsIdentityOptions {
         let mut opts = ClaimsIdentityOptions::default();
@@ -430,6 +619,12 @@ impl IdentityPolicyConfig {
         }
         if let Some(ref uid) = self.user_id_claim_type {
             opts.user_id_claim_type.clone_from(uid);
+        }
+        if let Some(ref email) = self.email_claim_type {
+            opts.email_claim_type.clone_from(email);
+        }
+        if let Some(ref stamp) = self.security_stamp_claim_type {
+            opts.security_stamp_claim_type.clone_from(stamp);
         }
         opts
     }
@@ -454,13 +649,20 @@ impl IdentityPolicyConfig {
 
     #[must_use]
     pub fn format_set_cookie(&self, name: &str, value: &str, clear: bool) -> String {
-        let mut out = format!(
-            "{name}={value}; Path={}; {}{}SameSite={}",
-            self.cookie_path,
-            if clear { "Max-Age=0; " } else { "" },
-            if self.cookie_http_only { "HttpOnly; " } else { "" },
-            self.same_site_str(),
-        );
+        let mut out = format!("{name}={value}; Path={}; ", self.cookie_path);
+        if clear {
+            out.push_str("Max-Age=0; ");
+        } else if self.session_ttl_secs > 0 {
+            let _ = core::fmt::Write::write_fmt(
+                &mut out,
+                format_args!("Max-Age={}; ", self.session_ttl_secs),
+            );
+        }
+        if self.cookie_http_only {
+            out.push_str("HttpOnly; ");
+        }
+        out.push_str("SameSite=");
+        out.push_str(self.same_site_str());
         if self.cookie_secure {
             out.push_str("; Secure");
         }

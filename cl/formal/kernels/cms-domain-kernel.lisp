@@ -300,3 +300,81 @@ within `year in 1970..9999`, `month in 1..12`, `day in 1..31`."
            (<= slug-len max-len))
       t
     nil))
+
+;;; ===========================================================================
+;;; 4. Platform CSRF Field-Name Fail-Closed Validator
+;;; ===========================================================================
+
+(defun cms-dom-ascii-ws-code-p (code)
+  (declare (xargs :guard (natp code) :verify-guards t))
+  (or (eql code 32)
+      (eql code 9)
+      (eql code 10)
+      (eql code 13)
+      (eql code 11)
+      (eql code 12)))
+
+(defun cms-dom-trim-start (s idx)
+  (declare (xargs :guard (and (stringp s)
+                              (natp idx)
+                              (<= idx (length s)))
+                  :measure (nfix (- (length s) (nfix idx)))
+                  :verify-guards t))
+  (if (not (and (stringp s)
+                (natp idx)
+                (< idx (length s))))
+      (nfix idx)
+    (if (cms-dom-ascii-ws-code-p (char-code (char s idx)))
+        (cms-dom-trim-start s (+ idx 1))
+      idx)))
+
+(defun cms-dom-trim-end (s end)
+  (declare (xargs :guard (and (stringp s)
+                              (natp end)
+                              (<= end (length s)))
+                  :measure (nfix end)
+                  :verify-guards t))
+  (if (not (and (stringp s)
+                (posp end)
+                (<= end (length s))))
+      (nfix end)
+    (if (cms-dom-ascii-ws-code-p (char-code (char s (- end 1))))
+        (cms-dom-trim-end s (- end 1))
+      end)))
+
+(defun cms-dom-csrf-slice-ok-p (s idx end)
+  (declare (xargs :guard (and (stringp s)
+                              (natp idx)
+                              (natp end)
+                              (<= idx end)
+                              (<= end (length s)))
+                  :measure (nfix (- (nfix end) (nfix idx)))
+                  :verify-guards t))
+  (if (not (and (stringp s)
+                (natp idx)
+                (natp end)
+                (< idx end)
+                (<= end (length s))))
+      t
+    (let ((code (char-code (char s idx))))
+      (and (> code 32)
+           (not (eql code 127))
+           (cms-dom-csrf-slice-ok-p s (+ idx 1) end)))))
+
+(defun cms-csrf-field-name-valid-p (name)
+  "True iff `name` is a string whose trimmed value is non-empty and contains zero
+ASCII whitespace or control characters (rejects `\"\"`, `\"   \"`, NUL, and
+embedded whitespace/control chars), matching `cms/platform.rs` fail-closed validation."
+  (declare (xargs :guard t :verify-guards t))
+  (if (not (stringp name))
+      nil
+    (let* ((len   (length name))
+           (start (cms-dom-trim-start name 0))
+           (end   (cms-dom-trim-end name len)))
+      (if (and (natp start)
+               (natp end)
+               (< start end)
+               (<= end len)
+               (cms-dom-csrf-slice-ok-p name start end))
+          t
+        nil))))

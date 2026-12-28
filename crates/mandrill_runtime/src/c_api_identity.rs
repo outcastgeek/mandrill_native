@@ -10,6 +10,16 @@ use crate::ffi::{
     write_out_scalar, write_out_str, write_two_out_bytes,
 };
 use crate::identity::{IdentityPolicyConfig, LiveAuthzRequest};
+use crate::identity_config::{IdentityExtConfig, TokenPolicyConfig};
+use crate::identity_workflows::{
+    AccountSnapshotMutation, BrowserPendingRequest, DurableRequestInput,
+    IdentityStageCheckRequest, PendingFactorKind, PendingFactorRequest, PreferencePutRequest,
+};
+
+fn opt_non_empty(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
 
 /// Initialize `effect_server_identity` over an open `effect_sql` pool and 32+ byte encryption key.
 ///
@@ -1682,6 +1692,1463 @@ pub unsafe extern "C" fn mandrill_identity_render_ui_page(
             let html_bytes = rt.identity.render_ui_page(&rt.memory, page_kind, csrf, msg)?;
             write_out_bytes(&html_bytes, out_html_ptr, out_html_cap, out_html_len)
                 .map_err(|st| (st, "render_ui_page HTML output underbudget"))
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Feature 4B: Full-Surface `effect_server_identity` Config & Workflow C-ABI
+// ---------------------------------------------------------------------------
+
+/// Apply strictly additive extended options (`TokenOptions`, `UserOptions::allowed_user_name_characters`,
+/// and email/security-stamp `ClaimsIdentityOptions`). Safe before or after `init*`.
+///
+/// # Safety
+/// All pointers and slice lengths must be valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mandrill_identity_configure_ext(
+    runtime: *mut MandrillRuntime,
+    allowed_username_chars_ptr: *const u8,
+    allowed_username_chars_len: usize,
+    default_provider_ptr: *const u8,
+    default_provider_len: usize,
+    email_provider_ptr: *const u8,
+    email_provider_len: usize,
+    change_email_provider_ptr: *const u8,
+    change_email_provider_len: usize,
+    password_reset_provider_ptr: *const u8,
+    password_reset_provider_len: usize,
+    change_phone_provider_ptr: *const u8,
+    change_phone_provider_len: usize,
+    authenticator_provider_ptr: *const u8,
+    authenticator_provider_len: usize,
+    authenticator_issuer_ptr: *const u8,
+    authenticator_issuer_len: usize,
+    token_lifespan_secs: u64,
+    email_claim_type_ptr: *const u8,
+    email_claim_type_len: usize,
+    security_stamp_claim_type_ptr: *const u8,
+    security_stamp_claim_type_len: usize,
+) -> i32 {
+    // SAFETY: pointer validity guaranteed by caller.
+    unsafe {
+        run_ffi_rt(runtime, MandrillSubsystem::Identity, |rt| {
+            let allowed = read_utf8(allowed_username_chars_ptr, allowed_username_chars_len)
+                .map_err(|st| (st, "invalid allowed_user_name_characters"))?;
+            let def_p = read_utf8(default_provider_ptr, default_provider_len)
+                .map_err(|st| (st, "invalid default_provider"))?;
+            let email_p = read_utf8(email_provider_ptr, email_provider_len)
+                .map_err(|st| (st, "invalid email_provider"))?;
+            let ch_email_p = read_utf8(change_email_provider_ptr, change_email_provider_len)
+                .map_err(|st| (st, "invalid change_email_provider"))?;
+            let pw_reset_p = read_utf8(password_reset_provider_ptr, password_reset_provider_len)
+                .map_err(|st| (st, "invalid password_reset_provider"))?;
+            let ch_phone_p = read_utf8(change_phone_provider_ptr, change_phone_provider_len)
+                .map_err(|st| (st, "invalid change_phone_provider"))?;
+            let auth_p = read_utf8(authenticator_provider_ptr, authenticator_provider_len)
+                .map_err(|st| (st, "invalid authenticator_provider"))?;
+            let issuer = read_utf8(authenticator_issuer_ptr, authenticator_issuer_len)
+                .map_err(|st| (st, "invalid authenticator_issuer"))?;
+            let email_claim = read_utf8(email_claim_type_ptr, email_claim_type_len)
+                .map_err(|st| (st, "invalid email_claim_type"))?;
+            let stamp_claim =
+                read_utf8(security_stamp_claim_type_ptr, security_stamp_claim_type_len)
+                    .map_err(|st| (st, "invalid security_stamp_claim_type"))?;
+            let ext = IdentityExtConfig {
+                allowed_user_name_characters: (!allowed.is_empty()).then(|| allowed.to_owned()),
+                tokens: TokenPolicyConfig {
+                    default_provider: opt_non_empty(def_p),
+                    email_confirmation_provider: opt_non_empty(email_p),
+                    change_email_provider: opt_non_empty(ch_email_p),
+                    password_reset_provider: opt_non_empty(pw_reset_p),
+                    change_phone_provider: opt_non_empty(ch_phone_p),
+                    authenticator_provider: opt_non_empty(auth_p),
+                    authenticator_issuer: opt_non_empty(issuer),
+                    token_lifespan_secs: (token_lifespan_secs > 0).then_some(token_lifespan_secs),
+                },
+                email_claim_type: opt_non_empty(email_claim),
+                security_stamp_claim_type: opt_non_empty(stamp_claim),
+            };
+            rt.identity.configure_ext(rt, ext)
+        })
+    }
+}
+
+/// Configure explicit `WebAuthn`/Passkey relying-party ID, display name, `\n`-separated trusted
+/// origins, and user verification policy (`0=Required`, `1=Preferred`, `2=Discouraged`).
+///
+/// # Safety
+/// All pointers and slice lengths must be valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mandrill_identity_configure_passkeys(
+    runtime: *mut MandrillRuntime,
+    rp_id_ptr: *const u8,
+    rp_id_len: usize,
+    rp_name_ptr: *const u8,
+    rp_name_len: usize,
+    origins_nl_ptr: *const u8,
+    origins_nl_len: usize,
+    user_verification: u32,
+) -> i32 {
+    // SAFETY: pointer validity guaranteed by caller.
+    unsafe {
+        run_ffi_rt(runtime, MandrillSubsystem::Identity, |rt| {
+            let rp_id = read_utf8(rp_id_ptr, rp_id_len).map_err(|st| (st, "invalid rp_id"))?;
+            let rp_name =
+                read_utf8(rp_name_ptr, rp_name_len).map_err(|st| (st, "invalid rp_name"))?;
+            let origins = read_utf8(origins_nl_ptr, origins_nl_len)
+                .map_err(|st| (st, "invalid passkey origins"))?;
+            rt.identity
+                .configure_passkeys(rp_id, rp_name, origins, user_verification)
+        })
+    }
+}
+
+/// Register or rotate an allowlisted external identity provider with a `>= 32`-byte signing key.
+///
+/// # Safety
+/// All pointers and slice lengths must be valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mandrill_identity_configure_external_provider(
+    runtime: *mut MandrillRuntime,
+    provider_ptr: *const u8,
+    provider_len: usize,
+    signing_key_ptr: *const u8,
+    signing_key_len: usize,
+) -> i32 {
+    // SAFETY: pointer validity guaranteed by caller.
+    unsafe {
+        run_ffi_rt(runtime, MandrillSubsystem::Identity, |rt| {
+            let provider =
+                read_utf8(provider_ptr, provider_len).map_err(|st| (st, "invalid provider"))?;
+            let key = read_bytes(signing_key_ptr, signing_key_len)
+                .map_err(|st| (st, "invalid signing_key"))?;
+            rt.identity.configure_external_provider(provider, key)
+        })
+    }
+}
+
+/// Mint a cryptographically signed, time-bounded external assertion for an allowlisted provider.
+///
+/// # Safety
+/// All pointers and buffer bounds must be valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mandrill_identity_sign_external_assertion(
+    runtime: *mut MandrillRuntime,
+    provider_ptr: *const u8,
+    provider_len: usize,
+    provider_key_ptr: *const u8,
+    provider_key_len: usize,
+    email_ptr: *const u8,
+    email_len: usize,
+    ttl_secs: i64,
+    out_assertion_ptr: *mut u8,
+    out_assertion_cap: usize,
+    out_assertion_len: *mut usize,
+) -> i32 {
+    // SAFETY: pointer validity guaranteed by caller.
+    unsafe {
+        run_ffi_rt(runtime, MandrillSubsystem::Identity, |rt| {
+            let provider =
+                read_utf8(provider_ptr, provider_len).map_err(|st| (st, "invalid provider"))?;
+            let pkey = read_utf8(provider_key_ptr, provider_key_len)
+                .map_err(|st| (st, "invalid provider_key"))?;
+            let email = read_utf8(email_ptr, email_len).map_err(|st| (st, "invalid email"))?;
+            let assertion = rt
+                .identity
+                .sign_external_assertion(provider, pkey, email, ttl_secs)?;
+            write_out_str(
+                &assertion,
+                out_assertion_ptr,
+                out_assertion_cap,
+                out_assertion_len,
+            )
+            .map_err(|st| (st, "sign_external_assertion output underbudget"))
+        })
+    }
+}
+
+/// Configure explicit trusted browser origins (`\n`-separated) for `BrowserSelection`.
+///
+/// # Safety
+/// All pointers and slice lengths must be valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mandrill_identity_configure_browser(
+    runtime: *mut MandrillRuntime,
+    origins_nl_ptr: *const u8,
+    origins_nl_len: usize,
+) -> i32 {
+    // SAFETY: pointer validity guaranteed by caller.
+    unsafe {
+        run_ffi_rt(runtime, MandrillSubsystem::Identity, |rt| {
+            let origins = read_utf8(origins_nl_ptr, origins_nl_len)
+                .map_err(|st| (st, "invalid browser origins"))?;
+            rt.identity.configure_browser(origins)
+        })
+    }
+}
+
+/// Refresh a single-use `RecentSelfGrant` for an authenticated session cookie by re-verifying password.
+///
+/// # Safety
+/// All pointers and slice lengths must be valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mandrill_identity_step_up_password(
+    runtime: *mut MandrillRuntime,
+    cookie_ptr: *const u8,
+    cookie_len: usize,
+    password_ptr: *const u8,
+    password_len: usize,
+) -> i32 {
+    // SAFETY: pointer validity guaranteed by caller.
+    unsafe {
+        run_ffi_rt(runtime, MandrillSubsystem::Identity, |rt| {
+            let cookie = read_utf8(cookie_ptr, cookie_len).map_err(|st| (st, "invalid cookie"))?;
+            let pw = read_utf8(password_ptr, password_len).map_err(|st| (st, "invalid password"))?;
+            rt.identity.step_up_password(cookie, pw)
+        })
+    }
+}
+
+/// Remove the password for a recently authenticated session via `workflows::remove_password`.
+///
+/// # Safety
+/// All pointers and slice lengths must be valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mandrill_identity_remove_password(
+    runtime: *mut MandrillRuntime,
+    cookie_ptr: *const u8,
+    cookie_len: usize,
+) -> i32 {
+    // SAFETY: pointer validity guaranteed by caller.
+    unsafe {
+        run_ffi_rt(runtime, MandrillSubsystem::Identity, |rt| {
+            let cookie = read_utf8(cookie_ptr, cookie_len).map_err(|st| (st, "invalid cookie"))?;
+            rt.identity.remove_password(cookie)
+        })
+    }
+}
+
+/// Generate a purpose-bound password recovery token via `workflows::password_recovery_token`.
+///
+/// # Safety
+/// All pointers and buffer bounds must be valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mandrill_identity_password_recovery_token(
+    runtime: *mut MandrillRuntime,
+    user_id_ptr: *const u8,
+    user_id_len: usize,
+    out_token_ptr: *mut u8,
+    out_token_cap: usize,
+    out_token_len: *mut usize,
+) -> i32 {
+    // SAFETY: pointer validity guaranteed by caller.
+    unsafe {
+        run_ffi_rt(runtime, MandrillSubsystem::Identity, |rt| {
+            let uid = read_utf8(user_id_ptr, user_id_len).map_err(|st| (st, "invalid user_id"))?;
+            let tok = rt.identity.password_recovery_token(uid)?;
+            write_out_str(&tok, out_token_ptr, out_token_cap, out_token_len)
+                .map_err(|st| (st, "password_recovery_token output underbudget"))
+        })
+    }
+}
+
+/// Complete purpose-bound password recovery via `workflows::recover_password`.
+///
+/// # Safety
+/// All pointers and slice lengths must be valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mandrill_identity_recover_password(
+    runtime: *mut MandrillRuntime,
+    user_id_ptr: *const u8,
+    user_id_len: usize,
+    token_ptr: *const u8,
+    token_len: usize,
+    new_pw_ptr: *const u8,
+    new_pw_len: usize,
+) -> i32 {
+    // SAFETY: pointer validity guaranteed by caller.
+    unsafe {
+        run_ffi_rt(runtime, MandrillSubsystem::Identity, |rt| {
+            let uid = read_utf8(user_id_ptr, user_id_len).map_err(|st| (st, "invalid user_id"))?;
+            let tok = read_utf8(token_ptr, token_len).map_err(|st| (st, "invalid token"))?;
+            let new_pw = read_utf8(new_pw_ptr, new_pw_len).map_err(|st| (st, "invalid new_pw"))?;
+            rt.identity.recover_password(uid, tok, new_pw)
+        })
+    }
+}
+
+struct CFactorArgs {
+    pending_ptr: *const u8,
+    pending_len: usize,
+    provider_ptr: *const u8,
+    provider_len: usize,
+    code_ptr: *const u8,
+    code_len: usize,
+    persistent: u32,
+    out_cookie_ptr: *mut u8,
+    out_cookie_cap: usize,
+    out_cookie_len: *mut usize,
+}
+
+unsafe fn c_complete_pending_factor(
+    runtime: *mut MandrillRuntime,
+    kind: PendingFactorKind,
+    args: &CFactorArgs,
+) -> i32 {
+    // SAFETY: pointer validity guaranteed by caller.
+    unsafe {
+        run_ffi_rt(runtime, MandrillSubsystem::Identity, |rt| {
+            require_writable_out_buf(args.out_cookie_ptr, args.out_cookie_cap, args.out_cookie_len)
+                .map_err(|st| (st, "factor completion requires non-null cookie buffer"))?;
+            let pending = read_utf8(args.pending_ptr, args.pending_len)
+                .map_err(|st| (st, "invalid pending_token"))?;
+            let provider = read_utf8(args.provider_ptr, args.provider_len)
+                .map_err(|st| (st, "invalid provider"))?;
+            let code =
+                read_utf8(args.code_ptr, args.code_len).map_err(|st| (st, "invalid factor code"))?;
+            let cookie = rt.identity.complete_pending_factor(&PendingFactorRequest {
+                kind,
+                pending_token: pending,
+                provider,
+                code,
+                persistent: args.persistent != 0,
+            })?;
+            write_out_str(
+                &cookie,
+                args.out_cookie_ptr,
+                args.out_cookie_cap,
+                args.out_cookie_len,
+            )
+            .map_err(|st| (st, "factor completion cookie output underbudget"))
+        })
+    }
+}
+
+/// Complete external primary proof with native authenticator via `workflows::complete_external_authenticator`.
+///
+/// # Safety
+/// All pointers and buffer bounds must be valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mandrill_identity_mfa_complete_external_authenticator(
+    runtime: *mut MandrillRuntime,
+    pending_token_ptr: *const u8,
+    pending_token_len: usize,
+    code_ptr: *const u8,
+    code_len: usize,
+    persistent: u32,
+    out_cookie_ptr: *mut u8,
+    out_cookie_cap: usize,
+    out_cookie_len: *mut usize,
+) -> i32 {
+    // SAFETY: pointer validity guaranteed by caller.
+    unsafe {
+        c_complete_pending_factor(
+            runtime,
+            PendingFactorKind::ExternalAuthenticator,
+            &CFactorArgs {
+                pending_ptr: pending_token_ptr,
+                pending_len: pending_token_len,
+                provider_ptr: core::ptr::null(),
+                provider_len: 0,
+                code_ptr,
+                code_len,
+                persistent,
+                out_cookie_ptr,
+                out_cookie_cap,
+                out_cookie_len,
+            },
+        )
+    }
+}
+
+/// Complete external primary proof with recovery code via `workflows::complete_external_recovery_code`.
+///
+/// # Safety
+/// All pointers and buffer bounds must be valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mandrill_identity_mfa_complete_external_recovery_code(
+    runtime: *mut MandrillRuntime,
+    pending_token_ptr: *const u8,
+    pending_token_len: usize,
+    code_ptr: *const u8,
+    code_len: usize,
+    persistent: u32,
+    out_cookie_ptr: *mut u8,
+    out_cookie_cap: usize,
+    out_cookie_len: *mut usize,
+) -> i32 {
+    // SAFETY: pointer validity guaranteed by caller.
+    unsafe {
+        c_complete_pending_factor(
+            runtime,
+            PendingFactorKind::ExternalRecoveryCode,
+            &CFactorArgs {
+                pending_ptr: pending_token_ptr,
+                pending_len: pending_token_len,
+                provider_ptr: core::ptr::null(),
+                provider_len: 0,
+                code_ptr,
+                code_len,
+                persistent,
+                out_cookie_ptr,
+                out_cookie_cap,
+                out_cookie_len,
+            },
+        )
+    }
+}
+
+/// Complete primary proof with a named token-registry factor via `workflows::complete_registry_factor`.
+///
+/// # Safety
+/// All pointers and buffer bounds must be valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mandrill_identity_mfa_complete_registry_factor(
+    runtime: *mut MandrillRuntime,
+    pending_token_ptr: *const u8,
+    pending_token_len: usize,
+    provider_ptr: *const u8,
+    provider_len: usize,
+    code_ptr: *const u8,
+    code_len: usize,
+    persistent: u32,
+    out_cookie_ptr: *mut u8,
+    out_cookie_cap: usize,
+    out_cookie_len: *mut usize,
+) -> i32 {
+    // SAFETY: pointer validity guaranteed by caller.
+    unsafe {
+        c_complete_pending_factor(
+            runtime,
+            PendingFactorKind::RegistryFactor,
+            &CFactorArgs {
+                pending_ptr: pending_token_ptr,
+                pending_len: pending_token_len,
+                provider_ptr,
+                provider_len,
+                code_ptr,
+                code_len,
+                persistent,
+                out_cookie_ptr,
+                out_cookie_cap,
+                out_cookie_len,
+            },
+        )
+    }
+}
+
+/// Complete external primary proof with a named token-registry factor via `workflows::complete_external_registry_factor`.
+///
+/// # Safety
+/// All pointers and buffer bounds must be valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mandrill_identity_mfa_complete_external_registry_factor(
+    runtime: *mut MandrillRuntime,
+    pending_token_ptr: *const u8,
+    pending_token_len: usize,
+    provider_ptr: *const u8,
+    provider_len: usize,
+    code_ptr: *const u8,
+    code_len: usize,
+    persistent: u32,
+    out_cookie_ptr: *mut u8,
+    out_cookie_cap: usize,
+    out_cookie_len: *mut usize,
+) -> i32 {
+    // SAFETY: pointer validity guaranteed by caller.
+    unsafe {
+        c_complete_pending_factor(
+            runtime,
+            PendingFactorKind::ExternalRegistryFactor,
+            &CFactorArgs {
+                pending_ptr: pending_token_ptr,
+                pending_len: pending_token_len,
+                provider_ptr,
+                provider_len,
+                code_ptr,
+                code_len,
+                persistent,
+                out_cookie_ptr,
+                out_cookie_cap,
+                out_cookie_len,
+            },
+        )
+    }
+}
+
+/// List eligible two-factor registry providers (`\n`-separated) for a pending login token.
+///
+/// # Safety
+/// All pointers and buffer bounds must be valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mandrill_identity_mfa_pending_factor_providers(
+    runtime: *mut MandrillRuntime,
+    pending_token_ptr: *const u8,
+    pending_token_len: usize,
+    out_providers_ptr: *mut u8,
+    out_providers_cap: usize,
+    out_providers_len: *mut usize,
+) -> i32 {
+    // SAFETY: pointer validity guaranteed by caller.
+    unsafe {
+        run_ffi_rt(runtime, MandrillSubsystem::Identity, |rt| {
+            let pending = read_utf8(pending_token_ptr, pending_token_len)
+                .map_err(|st| (st, "invalid pending_token"))?;
+            let providers = rt.identity.pending_factor_providers(pending)?;
+            write_out_str(
+                &providers,
+                out_providers_ptr,
+                out_providers_cap,
+                out_providers_len,
+            )
+            .map_err(|st| (st, "pending_factor_providers output underbudget"))
+        })
+    }
+}
+
+/// Generate a delivery factor token for an eligible named registry provider under a pending login.
+///
+/// # Safety
+/// All pointers and buffer bounds must be valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mandrill_identity_mfa_pending_factor_token(
+    runtime: *mut MandrillRuntime,
+    pending_token_ptr: *const u8,
+    pending_token_len: usize,
+    provider_ptr: *const u8,
+    provider_len: usize,
+    out_token_ptr: *mut u8,
+    out_token_cap: usize,
+    out_token_len: *mut usize,
+) -> i32 {
+    // SAFETY: pointer validity guaranteed by caller.
+    unsafe {
+        run_ffi_rt(runtime, MandrillSubsystem::Identity, |rt| {
+            let pending = read_utf8(pending_token_ptr, pending_token_len)
+                .map_err(|st| (st, "invalid pending_token"))?;
+            let provider =
+                read_utf8(provider_ptr, provider_len).map_err(|st| (st, "invalid provider"))?;
+            let token = rt.identity.pending_factor_token(pending, provider)?;
+            write_out_str(&token, out_token_ptr, out_token_cap, out_token_len)
+                .map_err(|st| (st, "pending_factor_token output underbudget"))
+        })
+    }
+}
+
+/// Reset and install a fresh authenticator shared key via `workflows::reset_authenticator`.
+///
+/// # Safety
+/// All pointers and buffer bounds must be valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mandrill_identity_mfa_reset_authenticator(
+    runtime: *mut MandrillRuntime,
+    cookie_ptr: *const u8,
+    cookie_len: usize,
+    out_key_ptr: *mut u8,
+    out_key_cap: usize,
+    out_key_len: *mut usize,
+) -> i32 {
+    // SAFETY: pointer validity guaranteed by caller.
+    unsafe {
+        run_ffi_rt(runtime, MandrillSubsystem::Identity, |rt| {
+            require_writable_out_buf(out_key_ptr, out_key_cap, out_key_len)
+                .map_err(|st| (st, "reset_authenticator requires non-null key buffer"))?;
+            let cookie = read_utf8(cookie_ptr, cookie_len).map_err(|st| (st, "invalid cookie"))?;
+            let key = rt.identity.reset_authenticator(cookie)?;
+            write_out_str(&key, out_key_ptr, out_key_cap, out_key_len)
+                .map_err(|st| (st, "reset_authenticator key output underbudget"))
+        })
+    }
+}
+
+/// Enable authenticator MFA after verifying possession of a valid TOTP code via `workflows::enable_authenticator`.
+///
+/// # Safety
+/// All pointers and slice lengths must be valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mandrill_identity_mfa_enable_authenticator(
+    runtime: *mut MandrillRuntime,
+    cookie_ptr: *const u8,
+    cookie_len: usize,
+    code_ptr: *const u8,
+    code_len: usize,
+) -> i32 {
+    // SAFETY: pointer validity guaranteed by caller.
+    unsafe {
+        run_ffi_rt(runtime, MandrillSubsystem::Identity, |rt| {
+            let cookie = read_utf8(cookie_ptr, cookie_len).map_err(|st| (st, "invalid cookie"))?;
+            let code = read_utf8(code_ptr, code_len).map_err(|st| (st, "invalid code"))?;
+            rt.identity.enable_authenticator(cookie, code)
+        })
+    }
+}
+
+/// Disable two-factor authentication for a recently authenticated session via `workflows::disable_two_factor`.
+///
+/// # Safety
+/// All pointers and slice lengths must be valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mandrill_identity_mfa_disable_two_factor(
+    runtime: *mut MandrillRuntime,
+    cookie_ptr: *const u8,
+    cookie_len: usize,
+) -> i32 {
+    // SAFETY: pointer validity guaranteed by caller.
+    unsafe {
+        run_ffi_rt(runtime, MandrillSubsystem::Identity, |rt| {
+            let cookie = read_utf8(cookie_ptr, cookie_len).map_err(|st| (st, "invalid cookie"))?;
+            rt.identity.disable_two_factor(cookie)
+        })
+    }
+}
+
+/// Regenerate `count` (`1..=64`) recovery codes (`\n`-separated) via `workflows::regenerate_recovery_codes`.
+///
+/// # Safety
+/// All pointers and buffer bounds must be valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mandrill_identity_mfa_regenerate_recovery_codes(
+    runtime: *mut MandrillRuntime,
+    cookie_ptr: *const u8,
+    cookie_len: usize,
+    count: u32,
+    out_codes_ptr: *mut u8,
+    out_codes_cap: usize,
+    out_codes_len: *mut usize,
+) -> i32 {
+    // SAFETY: pointer validity guaranteed by caller.
+    unsafe {
+        run_ffi_rt(runtime, MandrillSubsystem::Identity, |rt| {
+            require_writable_out_buf(out_codes_ptr, out_codes_cap, out_codes_len)
+                .map_err(|st| (st, "regenerate_recovery_codes requires non-null codes buffer"))?;
+            let cookie = read_utf8(cookie_ptr, cookie_len).map_err(|st| (st, "invalid cookie"))?;
+            let codes = rt.identity.regenerate_recovery_codes(cookie, count)?;
+            write_out_str(&codes, out_codes_ptr, out_codes_cap, out_codes_len)
+                .map_err(|st| (st, "regenerate_recovery_codes output underbudget"))
+        })
+    }
+}
+
+/// Begin WebAuthn passkey enrollment via `workflows::begin_passkey_enrollment`, returning
+/// `(enrollment_token, creation_options_json)`.
+///
+/// # Safety
+/// All pointers and buffer bounds must be valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mandrill_identity_passkey_begin_enrollment(
+    runtime: *mut MandrillRuntime,
+    cookie_ptr: *const u8,
+    cookie_len: usize,
+    origin_ptr: *const u8,
+    origin_len: usize,
+    out_token_ptr: *mut u8,
+    out_token_cap: usize,
+    out_token_len: *mut usize,
+    out_options_json_ptr: *mut u8,
+    out_options_json_cap: usize,
+    out_options_json_len: *mut usize,
+) -> i32 {
+    // SAFETY: pointer validity guaranteed by caller.
+    unsafe {
+        run_ffi_rt(runtime, MandrillSubsystem::Identity, |rt| {
+            require_writable_out_buf(out_token_ptr, out_token_cap, out_token_len)
+                .map_err(|st| (st, "begin_passkey_enrollment requires non-null token buffer"))?;
+            require_writable_out_buf(
+                out_options_json_ptr,
+                out_options_json_cap,
+                out_options_json_len,
+            )
+            .map_err(|st| (st, "begin_passkey_enrollment requires non-null options buffer"))?;
+            let cookie = read_utf8(cookie_ptr, cookie_len).map_err(|st| (st, "invalid cookie"))?;
+            let origin = read_utf8(origin_ptr, origin_len).map_err(|st| (st, "invalid origin"))?;
+            let (token, options_json) = rt.identity.begin_passkey_enrollment(cookie, origin)?;
+            write_two_out_bytes(
+                &OutBuf {
+                    src: token.as_bytes(),
+                    ptr: out_token_ptr,
+                    cap: out_token_cap,
+                    len: out_token_len,
+                },
+                &OutBuf {
+                    src: options_json.as_bytes(),
+                    ptr: out_options_json_ptr,
+                    cap: out_options_json_cap,
+                    len: out_options_json_len,
+                },
+            )
+            .map_err(|st| (st, "begin_passkey_enrollment output underbudget"))
+        })
+    }
+}
+
+/// Complete WebAuthn passkey enrollment via `workflows::enroll_passkey`.
+///
+/// # Safety
+/// All pointers and slice lengths must be valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mandrill_identity_passkey_enroll(
+    runtime: *mut MandrillRuntime,
+    enrollment_token_ptr: *const u8,
+    enrollment_token_len: usize,
+    registration_json_ptr: *const u8,
+    registration_json_len: usize,
+    passkey_name_ptr: *const u8,
+    passkey_name_len: usize,
+) -> i32 {
+    // SAFETY: pointer validity guaranteed by caller.
+    unsafe {
+        run_ffi_rt(runtime, MandrillSubsystem::Identity, |rt| {
+            let token = read_utf8(enrollment_token_ptr, enrollment_token_len)
+                .map_err(|st| (st, "invalid enrollment_token"))?;
+            let reg_json = read_utf8(registration_json_ptr, registration_json_len)
+                .map_err(|st| (st, "invalid registration_json"))?;
+            let name = read_utf8(passkey_name_ptr, passkey_name_len)
+                .map_err(|st| (st, "invalid passkey_name"))?;
+            rt.identity.enroll_passkey(token, reg_json, name)
+        })
+    }
+}
+
+/// Remove an owned passkey credential (base64url credential ID) via `workflows::remove_passkey`.
+///
+/// # Safety
+/// All pointers and slice lengths must be valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mandrill_identity_passkey_remove(
+    runtime: *mut MandrillRuntime,
+    cookie_ptr: *const u8,
+    cookie_len: usize,
+    credential_id_b64_ptr: *const u8,
+    credential_id_b64_len: usize,
+) -> i32 {
+    // SAFETY: pointer validity guaranteed by caller.
+    unsafe {
+        run_ffi_rt(runtime, MandrillSubsystem::Identity, |rt| {
+            let cookie = read_utf8(cookie_ptr, cookie_len).map_err(|st| (st, "invalid cookie"))?;
+            let cred_id = read_utf8(credential_id_b64_ptr, credential_id_b64_len)
+                .map_err(|st| (st, "invalid credential_id_b64"))?;
+            rt.identity.remove_passkey(cookie, cred_id)
+        })
+    }
+}
+
+/// Complete fail-closed external login with a cryptographically signed assertion and persistence flag.
+///
+/// # Safety
+/// All pointers and buffer bounds must be valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mandrill_identity_external_login_verified(
+    runtime: *mut MandrillRuntime,
+    provider_ptr: *const u8,
+    provider_len: usize,
+    signed_assertion_ptr: *const u8,
+    signed_assertion_len: usize,
+    persistent: u32,
+    out_cookie_ptr: *mut u8,
+    out_cookie_cap: usize,
+    out_cookie_len: *mut usize,
+) -> i32 {
+    // SAFETY: pointer validity guaranteed by caller.
+    unsafe {
+        run_ffi_rt(runtime, MandrillSubsystem::Identity, |rt| {
+            require_writable_out_buf(out_cookie_ptr, out_cookie_cap, out_cookie_len)
+                .map_err(|st| (st, "external_login_verified requires non-null cookie buffer"))?;
+            let provider =
+                read_utf8(provider_ptr, provider_len).map_err(|st| (st, "invalid provider"))?;
+            let assertion = read_utf8(signed_assertion_ptr, signed_assertion_len)
+                .map_err(|st| (st, "invalid signed_assertion"))?;
+            let cookie =
+                rt.identity
+                    .external_login_verified(provider, assertion, persistent != 0)?;
+            write_out_str(&cookie, out_cookie_ptr, out_cookie_cap, out_cookie_len)
+                .map_err(|st| (st, "external_login_verified cookie output underbudget"))
+        })
+    }
+}
+
+/// Link a verified external login onto a recently authenticated account via `workflows::link_external`.
+///
+/// # Safety
+/// All pointers and slice lengths must be valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mandrill_identity_external_link(
+    runtime: *mut MandrillRuntime,
+    cookie_ptr: *const u8,
+    cookie_len: usize,
+    provider_ptr: *const u8,
+    provider_len: usize,
+    signed_assertion_ptr: *const u8,
+    signed_assertion_len: usize,
+) -> i32 {
+    // SAFETY: pointer validity guaranteed by caller.
+    unsafe {
+        run_ffi_rt(runtime, MandrillSubsystem::Identity, |rt| {
+            let cookie = read_utf8(cookie_ptr, cookie_len).map_err(|st| (st, "invalid cookie"))?;
+            let provider =
+                read_utf8(provider_ptr, provider_len).map_err(|st| (st, "invalid provider"))?;
+            let assertion = read_utf8(signed_assertion_ptr, signed_assertion_len)
+                .map_err(|st| (st, "invalid signed_assertion"))?;
+            rt.identity.link_external(cookie, provider, assertion)
+        })
+    }
+}
+
+/// Unlink an external login from a recently authenticated account via `workflows::unlink_external`.
+///
+/// # Safety
+/// All pointers and slice lengths must be valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mandrill_identity_external_unlink(
+    runtime: *mut MandrillRuntime,
+    cookie_ptr: *const u8,
+    cookie_len: usize,
+    provider_ptr: *const u8,
+    provider_len: usize,
+    provider_key_ptr: *const u8,
+    provider_key_len: usize,
+) -> i32 {
+    // SAFETY: pointer validity guaranteed by caller.
+    unsafe {
+        run_ffi_rt(runtime, MandrillSubsystem::Identity, |rt| {
+            let cookie = read_utf8(cookie_ptr, cookie_len).map_err(|st| (st, "invalid cookie"))?;
+            let provider =
+                read_utf8(provider_ptr, provider_len).map_err(|st| (st, "invalid provider"))?;
+            let pkey = read_utf8(provider_key_ptr, provider_key_len)
+                .map_err(|st| (st, "invalid provider_key"))?;
+            rt.identity.unlink_external(cookie, provider, pkey)
+        })
+    }
+}
+
+/// Update (or clear when empty) the account email via `workflows::set_email`.
+///
+/// # Safety
+/// All pointers and slice lengths must be valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mandrill_identity_set_email(
+    runtime: *mut MandrillRuntime,
+    cookie_ptr: *const u8,
+    cookie_len: usize,
+    email_ptr: *const u8,
+    email_len: usize,
+) -> i32 {
+    // SAFETY: pointer validity guaranteed by caller.
+    unsafe {
+        run_ffi_rt(runtime, MandrillSubsystem::Identity, |rt| {
+            let cookie = read_utf8(cookie_ptr, cookie_len).map_err(|st| (st, "invalid cookie"))?;
+            let email = read_utf8(email_ptr, email_len).map_err(|st| (st, "invalid email"))?;
+            rt.identity.set_email(cookie, email)
+        })
+    }
+}
+
+/// Update (or clear when empty) the account phone number via `workflows::set_phone_number`.
+///
+/// # Safety
+/// All pointers and slice lengths must be valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mandrill_identity_set_phone_number(
+    runtime: *mut MandrillRuntime,
+    cookie_ptr: *const u8,
+    cookie_len: usize,
+    phone_ptr: *const u8,
+    phone_len: usize,
+) -> i32 {
+    // SAFETY: pointer validity guaranteed by caller.
+    unsafe {
+        run_ffi_rt(runtime, MandrillSubsystem::Identity, |rt| {
+            let cookie = read_utf8(cookie_ptr, cookie_len).map_err(|st| (st, "invalid cookie"))?;
+            let phone = read_utf8(phone_ptr, phone_len).map_err(|st| (st, "invalid phone"))?;
+            rt.identity.set_phone_number(cookie, phone)
+        })
+    }
+}
+
+/// Read an owner's durable consent/preference document via `workflows::preferences`.
+///
+/// # Safety
+/// All pointers and buffer bounds must be valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mandrill_identity_preferences_get(
+    runtime: *mut MandrillRuntime,
+    cookie_ptr: *const u8,
+    cookie_len: usize,
+    key_uuid_ptr: *const u8,
+    key_uuid_len: usize,
+    out_rev_ptr: *mut u8,
+    out_rev_cap: usize,
+    out_rev_len: *mut usize,
+    out_json_ptr: *mut u8,
+    out_json_cap: usize,
+    out_json_len: *mut usize,
+) -> i32 {
+    // SAFETY: pointer validity guaranteed by caller.
+    unsafe {
+        run_ffi_rt(runtime, MandrillSubsystem::Identity, |rt| {
+            let cookie = read_utf8(cookie_ptr, cookie_len).map_err(|st| (st, "invalid cookie"))?;
+            let key =
+                read_utf8(key_uuid_ptr, key_uuid_len).map_err(|st| (st, "invalid key_uuid"))?;
+            let (rev, json) = rt.identity.preferences_get(cookie, key)?;
+            write_two_out_bytes(
+                &OutBuf {
+                    src: rev.as_bytes(),
+                    ptr: out_rev_ptr,
+                    cap: out_rev_cap,
+                    len: out_rev_len,
+                },
+                &OutBuf {
+                    src: json.as_bytes(),
+                    ptr: out_json_ptr,
+                    cap: out_json_cap,
+                    len: out_json_len,
+                },
+            )
+            .map_err(|st| (st, "preferences_get output underbudget"))
+        })
+    }
+}
+
+/// Write an owner's durable consent/preference document via `workflows::update_preferences`.
+///
+/// # Safety
+/// All pointers and buffer bounds must be valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mandrill_identity_preferences_put(
+    runtime: *mut MandrillRuntime,
+    cookie_ptr: *const u8,
+    cookie_len: usize,
+    key_uuid_ptr: *const u8,
+    key_uuid_len: usize,
+    expected_rev_ptr: *const u8,
+    expected_rev_len: usize,
+    expires_at_unix: i64,
+    payload_json_ptr: *const u8,
+    payload_json_len: usize,
+    out_rev_ptr: *mut u8,
+    out_rev_cap: usize,
+    out_rev_len: *mut usize,
+) -> i32 {
+    // SAFETY: pointer validity guaranteed by caller.
+    unsafe {
+        run_ffi_rt(runtime, MandrillSubsystem::Identity, |rt| {
+            require_writable_out_buf(out_rev_ptr, out_rev_cap, out_rev_len)
+                .map_err(|st| (st, "preferences_put requires non-null revision buffer"))?;
+            let cookie = read_utf8(cookie_ptr, cookie_len).map_err(|st| (st, "invalid cookie"))?;
+            let key =
+                read_utf8(key_uuid_ptr, key_uuid_len).map_err(|st| (st, "invalid key_uuid"))?;
+            let expected = read_utf8(expected_rev_ptr, expected_rev_len)
+                .map_err(|st| (st, "invalid expected_rev"))?;
+            let payload = read_utf8(payload_json_ptr, payload_json_len)
+                .map_err(|st| (st, "invalid payload_json"))?;
+            let rev = rt.identity.preferences_put(&PreferencePutRequest {
+                cookie_header: cookie,
+                key_uuid: key,
+                expected_rev: expected,
+                expires_at_unix,
+                payload_json: payload,
+            })?;
+            write_out_str(&rev, out_rev_ptr, out_rev_cap, out_rev_len)
+                .map_err(|st| (st, "preferences_put revision output underbudget"))
+        })
+    }
+}
+
+/// Read safe non-secret metadata & counts plus aggregate CAS revision via `workflows::account_snapshot`.
+///
+/// # Safety
+/// All pointers and buffer bounds must be valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mandrill_identity_account_snapshot(
+    runtime: *mut MandrillRuntime,
+    cookie_ptr: *const u8,
+    cookie_len: usize,
+    out_revision: *mut i64,
+    out_json_ptr: *mut u8,
+    out_json_cap: usize,
+    out_json_len: *mut usize,
+) -> i32 {
+    // SAFETY: pointer validity guaranteed by caller.
+    unsafe {
+        run_ffi_rt(runtime, MandrillSubsystem::Identity, |rt| {
+            if out_revision.is_null() {
+                return Err((MandrillStatus::InvalidArg, "null out_revision pointer"));
+            }
+            let cookie = read_utf8(cookie_ptr, cookie_len).map_err(|st| (st, "invalid cookie"))?;
+            let (rev, json) = rt.identity.account_snapshot(cookie)?;
+            write_out_str(&json, out_json_ptr, out_json_cap, out_json_len)
+                .map_err(|st| (st, "account_snapshot JSON output underbudget"))?;
+            out_revision.write(rev);
+            Ok(())
+        })
+    }
+}
+
+/// Atomically mutate safe account snapshot fields via `workflows::mutate_account_snapshot`.
+///
+/// # Safety
+/// All pointers and buffer bounds must be valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mandrill_identity_mutate_account_snapshot(
+    runtime: *mut MandrillRuntime,
+    cookie_ptr: *const u8,
+    cookie_len: usize,
+    expected_revision: i64,
+    phone_ptr: *const u8,
+    phone_len: usize,
+    clear_phone: u32,
+    lockout_mode: u32,
+    reset_access_failed: u32,
+    out_revision: *mut i64,
+) -> i32 {
+    // SAFETY: pointer validity guaranteed by caller.
+    unsafe {
+        run_ffi_rt(runtime, MandrillSubsystem::Identity, |rt| {
+            if out_revision.is_null() {
+                return Err((MandrillStatus::InvalidArg, "null out_revision pointer"));
+            }
+            let cookie = read_utf8(cookie_ptr, cookie_len).map_err(|st| (st, "invalid cookie"))?;
+            let phone = read_utf8(phone_ptr, phone_len).map_err(|st| (st, "invalid phone"))?;
+            let next_rev = rt
+                .identity
+                .mutate_account_snapshot(&AccountSnapshotMutation {
+                    cookie_header: cookie,
+                    expected_revision,
+                    phone_number: phone,
+                    clear_phone: clear_phone != 0,
+                    lockout_mode,
+                    reset_access_failed: reset_access_failed != 0,
+                })?;
+            out_revision.write(next_rev);
+            Ok(())
+        })
+    }
+}
+
+/// Delete the authenticated account aggregate atomically via `workflows::delete_account`.
+///
+/// # Safety
+/// All pointers and slice lengths must be valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mandrill_identity_delete_account(
+    runtime: *mut MandrillRuntime,
+    cookie_ptr: *const u8,
+    cookie_len: usize,
+) -> i32 {
+    // SAFETY: pointer validity guaranteed by caller.
+    unsafe {
+        run_ffi_rt(runtime, MandrillSubsystem::Identity, |rt| {
+            let cookie = read_utf8(cookie_ptr, cookie_len).map_err(|st| (st, "invalid cookie"))?;
+            rt.identity.delete_account(cookie)
+        })
+    }
+}
+
+#[derive(Clone, Copy)]
+enum DurableDomain {
+    Delivery,
+    Notification,
+    Job,
+}
+
+struct CDurableArgs {
+    cookie_ptr: *const u8,
+    cookie_len: usize,
+    request_id_ptr: *const u8,
+    request_id_len: usize,
+    ttl_secs: i64,
+    kind_ptr: *const u8,
+    kind_len: usize,
+    payload_json_ptr: *const u8,
+    payload_json_len: usize,
+    out_id_ptr: *mut u8,
+    out_id_cap: usize,
+    out_id_len: *mut usize,
+    out_rev_ptr: *mut u8,
+    out_rev_cap: usize,
+    out_rev_len: *mut usize,
+}
+
+unsafe fn c_durable_request(
+    runtime: *mut MandrillRuntime,
+    domain: DurableDomain,
+    args: &CDurableArgs,
+) -> i32 {
+    // SAFETY: pointer validity guaranteed by caller.
+    unsafe {
+        run_ffi_rt(runtime, MandrillSubsystem::Identity, |rt| {
+            require_writable_out_buf(args.out_id_ptr, args.out_id_cap, args.out_id_len)
+                .map_err(|st| (st, "durable request requires non-null id buffer"))?;
+            require_writable_out_buf(args.out_rev_ptr, args.out_rev_cap, args.out_rev_len)
+                .map_err(|st| (st, "durable request requires non-null revision buffer"))?;
+            let cookie =
+                read_utf8(args.cookie_ptr, args.cookie_len).map_err(|st| (st, "invalid cookie"))?;
+            let req_id = read_utf8(args.request_id_ptr, args.request_id_len)
+                .map_err(|st| (st, "invalid request_id"))?;
+            let kind =
+                read_utf8(args.kind_ptr, args.kind_len).map_err(|st| (st, "invalid kind"))?;
+            let payload = read_utf8(args.payload_json_ptr, args.payload_json_len)
+                .map_err(|st| (st, "invalid payload_json"))?;
+            let input = DurableRequestInput {
+                cookie_header: cookie,
+                request_id: req_id,
+                ttl_secs: args.ttl_secs,
+                kind,
+                payload_json: payload,
+            };
+            let (id, rev) = match domain {
+                DurableDomain::Delivery => rt.identity.deliver_request(&input)?,
+                DurableDomain::Notification => rt.identity.notify_request(&input)?,
+                DurableDomain::Job => rt.identity.request_personal_data_job(&input)?,
+            };
+            write_two_out_bytes(
+                &OutBuf {
+                    src: id.as_bytes(),
+                    ptr: args.out_id_ptr,
+                    cap: args.out_id_cap,
+                    len: args.out_id_len,
+                },
+                &OutBuf {
+                    src: rev.as_bytes(),
+                    ptr: args.out_rev_ptr,
+                    cap: args.out_rev_cap,
+                    len: args.out_rev_len,
+                },
+            )
+            .map_err(|st| (st, "durable request receipt output underbudget"))
+        })
+    }
+}
+
+/// Accept a durable delivery request via `workflows::deliver`.
+///
+/// # Safety
+/// All pointers and buffer bounds must be valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mandrill_identity_deliver(
+    runtime: *mut MandrillRuntime,
+    cookie_ptr: *const u8,
+    cookie_len: usize,
+    request_id_ptr: *const u8,
+    request_id_len: usize,
+    ttl_secs: i64,
+    kind_ptr: *const u8,
+    kind_len: usize,
+    payload_json_ptr: *const u8,
+    payload_json_len: usize,
+    out_id_ptr: *mut u8,
+    out_id_cap: usize,
+    out_id_len: *mut usize,
+    out_rev_ptr: *mut u8,
+    out_rev_cap: usize,
+    out_rev_len: *mut usize,
+) -> i32 {
+    // SAFETY: pointer validity guaranteed by caller.
+    unsafe {
+        c_durable_request(
+            runtime,
+            DurableDomain::Delivery,
+            &CDurableArgs {
+                cookie_ptr,
+                cookie_len,
+                request_id_ptr,
+                request_id_len,
+                ttl_secs,
+                kind_ptr,
+                kind_len,
+                payload_json_ptr,
+                payload_json_len,
+                out_id_ptr,
+                out_id_cap,
+                out_id_len,
+                out_rev_ptr,
+                out_rev_cap,
+                out_rev_len,
+            },
+        )
+    }
+}
+
+/// Accept a durable notification request via `workflows::notify`.
+///
+/// # Safety
+/// All pointers and buffer bounds must be valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mandrill_identity_notify(
+    runtime: *mut MandrillRuntime,
+    cookie_ptr: *const u8,
+    cookie_len: usize,
+    request_id_ptr: *const u8,
+    request_id_len: usize,
+    ttl_secs: i64,
+    kind_ptr: *const u8,
+    kind_len: usize,
+    payload_json_ptr: *const u8,
+    payload_json_len: usize,
+    out_id_ptr: *mut u8,
+    out_id_cap: usize,
+    out_id_len: *mut usize,
+    out_rev_ptr: *mut u8,
+    out_rev_cap: usize,
+    out_rev_len: *mut usize,
+) -> i32 {
+    // SAFETY: pointer validity guaranteed by caller.
+    unsafe {
+        c_durable_request(
+            runtime,
+            DurableDomain::Notification,
+            &CDurableArgs {
+                cookie_ptr,
+                cookie_len,
+                request_id_ptr,
+                request_id_len,
+                ttl_secs,
+                kind_ptr,
+                kind_len,
+                payload_json_ptr,
+                payload_json_len,
+                out_id_ptr,
+                out_id_cap,
+                out_id_len,
+                out_rev_ptr,
+                out_rev_cap,
+                out_rev_len,
+            },
+        )
+    }
+}
+
+/// Persist a durable GDPR personal-data export/delete request via `workflows::request_personal_data_job`.
+///
+/// # Safety
+/// All pointers and buffer bounds must be valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mandrill_identity_request_personal_data_job(
+    runtime: *mut MandrillRuntime,
+    cookie_ptr: *const u8,
+    cookie_len: usize,
+    job_id_ptr: *const u8,
+    job_id_len: usize,
+    ttl_secs: i64,
+    payload_json_ptr: *const u8,
+    payload_json_len: usize,
+    out_id_ptr: *mut u8,
+    out_id_cap: usize,
+    out_id_len: *mut usize,
+    out_rev_ptr: *mut u8,
+    out_rev_cap: usize,
+    out_rev_len: *mut usize,
+) -> i32 {
+    // SAFETY: pointer validity guaranteed by caller.
+    unsafe {
+        c_durable_request(
+            runtime,
+            DurableDomain::Job,
+            &CDurableArgs {
+                cookie_ptr,
+                cookie_len,
+                request_id_ptr: job_id_ptr,
+                request_id_len: job_id_len,
+                ttl_secs,
+                kind_ptr: core::ptr::null(),
+                kind_len: 0,
+                payload_json_ptr,
+                payload_json_len,
+                out_id_ptr,
+                out_id_cap,
+                out_id_len,
+                out_rev_ptr,
+                out_rev_cap,
+                out_rev_len,
+            },
+        )
+    }
+}
+
+/// Issue server-backed browser antiforgery context & token via `workflows::issue_antiforgery`.
+///
+/// # Safety
+/// All pointers and buffer bounds must be valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mandrill_identity_browser_issue_antiforgery(
+    runtime: *mut MandrillRuntime,
+    origin_ptr: *const u8,
+    origin_len: usize,
+    cookie_ptr: *const u8,
+    cookie_len: usize,
+    out_token_ptr: *mut u8,
+    out_token_cap: usize,
+    out_token_len: *mut usize,
+    out_set_cookie_ptr: *mut u8,
+    out_set_cookie_cap: usize,
+    out_set_cookie_len: *mut usize,
+) -> i32 {
+    // SAFETY: pointer validity guaranteed by caller.
+    unsafe {
+        run_ffi_rt(runtime, MandrillSubsystem::Identity, |rt| {
+            require_writable_out_buf(out_token_ptr, out_token_cap, out_token_len)
+                .map_err(|st| (st, "browser_issue_antiforgery requires non-null token buffer"))?;
+            require_writable_out_buf(out_set_cookie_ptr, out_set_cookie_cap, out_set_cookie_len)
+                .map_err(|st| {
+                    (st, "browser_issue_antiforgery requires non-null set_cookie buffer")
+                })?;
+            let origin = read_utf8(origin_ptr, origin_len).map_err(|st| (st, "invalid origin"))?;
+            let cookie = read_utf8(cookie_ptr, cookie_len).map_err(|st| (st, "invalid cookie"))?;
+            let (token, set_cookie) = rt.identity.browser_issue_antiforgery(origin, cookie)?;
+            write_two_out_bytes(
+                &OutBuf {
+                    src: token.as_bytes(),
+                    ptr: out_token_ptr,
+                    cap: out_token_cap,
+                    len: out_token_len,
+                },
+                &OutBuf {
+                    src: set_cookie.as_bytes(),
+                    ptr: out_set_cookie_ptr,
+                    cap: out_set_cookie_cap,
+                    len: out_set_cookie_len,
+                },
+            )
+            .map_err(|st| (st, "browser_issue_antiforgery output underbudget"))
+        })
+    }
+}
+
+/// Seal a pending login grant into the server-backed browser context via `workflows::retain_pending_browser`.
+///
+/// # Safety
+/// All pointers and slice lengths must be valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mandrill_identity_browser_retain_pending(
+    runtime: *mut MandrillRuntime,
+    pending_token_ptr: *const u8,
+    pending_token_len: usize,
+    origin_ptr: *const u8,
+    origin_len: usize,
+    cookie_ptr: *const u8,
+    cookie_len: usize,
+    csrf_ptr: *const u8,
+    csrf_len: usize,
+) -> i32 {
+    // SAFETY: pointer validity guaranteed by caller.
+    unsafe {
+        run_ffi_rt(runtime, MandrillSubsystem::Identity, |rt| {
+            let pending = read_utf8(pending_token_ptr, pending_token_len)
+                .map_err(|st| (st, "invalid pending_token"))?;
+            let origin = read_utf8(origin_ptr, origin_len).map_err(|st| (st, "invalid origin"))?;
+            let cookie = read_utf8(cookie_ptr, cookie_len).map_err(|st| (st, "invalid cookie"))?;
+            let csrf = read_utf8(csrf_ptr, csrf_len).map_err(|st| (st, "invalid csrf_token"))?;
+            rt.identity.browser_retain_pending(
+                pending,
+                &BrowserPendingRequest {
+                    origin,
+                    cookie_header: cookie,
+                    csrf_token: csrf,
+                },
+            )
+        })
+    }
+}
+
+/// Consume a pending login grant from the server-backed browser context via `workflows::resume_pending_browser`.
+///
+/// # Safety
+/// All pointers and buffer bounds must be valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mandrill_identity_browser_resume_pending(
+    runtime: *mut MandrillRuntime,
+    origin_ptr: *const u8,
+    origin_len: usize,
+    cookie_ptr: *const u8,
+    cookie_len: usize,
+    csrf_ptr: *const u8,
+    csrf_len: usize,
+    out_pending_token_ptr: *mut u8,
+    out_pending_token_cap: usize,
+    out_pending_token_len: *mut usize,
+) -> i32 {
+    // SAFETY: pointer validity guaranteed by caller.
+    unsafe {
+        run_ffi_rt(runtime, MandrillSubsystem::Identity, |rt| {
+            require_writable_out_buf(
+                out_pending_token_ptr,
+                out_pending_token_cap,
+                out_pending_token_len,
+            )
+            .map_err(|st| (st, "browser_resume_pending requires non-null token buffer"))?;
+            let origin = read_utf8(origin_ptr, origin_len).map_err(|st| (st, "invalid origin"))?;
+            let cookie = read_utf8(cookie_ptr, cookie_len).map_err(|st| (st, "invalid cookie"))?;
+            let csrf = read_utf8(csrf_ptr, csrf_len).map_err(|st| (st, "invalid csrf_token"))?;
+            let token = rt.identity.browser_resume_pending(&BrowserPendingRequest {
+                origin,
+                cookie_header: cookie,
+                csrf_token: csrf,
+            })?;
+            write_out_str(
+                &token,
+                out_pending_token_ptr,
+                out_pending_token_cap,
+                out_pending_token_len,
+            )
+            .map_err(|st| (st, "browser_resume_pending token output underbudget"))
+        })
+    }
+}
+
+/// Evaluate an `effect_server_identity` HTTP pipeline stage (`0=cookie`, `1=prepared_cookie`,
+/// `2=selected_bearer`, `3=prepared_bearer`, `4=selected_antiforgery`, `5=authorization`).
+///
+/// # Safety
+/// All pointers and buffer bounds must be valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mandrill_identity_stage_check(
+    runtime: *mut MandrillRuntime,
+    stage_kind: u32,
+    method_ptr: *const u8,
+    method_len: usize,
+    uri_ptr: *const u8,
+    uri_len: usize,
+    origin_ptr: *const u8,
+    origin_len: usize,
+    cookie_ptr: *const u8,
+    cookie_len: usize,
+    authorization_ptr: *const u8,
+    authorization_len: usize,
+    csrf_ptr: *const u8,
+    csrf_len: usize,
+    required_policy_ptr: *const u8,
+    required_policy_len: usize,
+    max_header_bytes: usize,
+    out_passed: *mut u32,
+) -> i32 {
+    // SAFETY: pointer validity guaranteed by caller.
+    unsafe {
+        run_ffi_rt(runtime, MandrillSubsystem::Identity, |rt| {
+            if out_passed.is_null() {
+                return Err((MandrillStatus::InvalidArg, "null out_passed pointer"));
+            }
+            let method = read_utf8(method_ptr, method_len).map_err(|st| (st, "invalid method"))?;
+            let uri = read_utf8(uri_ptr, uri_len).map_err(|st| (st, "invalid uri"))?;
+            let origin = read_utf8(origin_ptr, origin_len).map_err(|st| (st, "invalid origin"))?;
+            let cookie = read_utf8(cookie_ptr, cookie_len).map_err(|st| (st, "invalid cookie"))?;
+            let auth = read_utf8(authorization_ptr, authorization_len)
+                .map_err(|st| (st, "invalid authorization"))?;
+            let csrf = read_utf8(csrf_ptr, csrf_len).map_err(|st| (st, "invalid csrf"))?;
+            let policy = read_utf8(required_policy_ptr, required_policy_len)
+                .map_err(|st| (st, "invalid required_policy"))?;
+            let passed = rt.identity.stage_check(&IdentityStageCheckRequest {
+                stage_kind,
+                method,
+                uri,
+                origin,
+                cookie,
+                authorization: auth,
+                csrf,
+                required_policy: policy,
+                max_header_bytes,
+            })?;
+            out_passed.write(u32::from(passed));
+            Ok(())
         })
     }
 }

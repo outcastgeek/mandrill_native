@@ -8,18 +8,22 @@
 
 use crate::abi::{MandrillHeaderPair, MandrillRuntime, MandrillStatus, MandrillSubsystem};
 use crate::ffi::{
-    read_bytes, read_slice_utf8, read_utf8, run_ffi, run_ffi_rt, write_out_bytes, write_out_scalar,
-    write_out_str,
+    BridgeResult, map_memory_status, read_bytes, read_slice_utf8, read_utf8, run_ffi, run_ffi_rt,
+    write_out_bytes, write_out_scalar, write_out_str,
 };
 use crate::html::{
-    DatastarPatchV2Request, HtmlState, LocalizedSinkWrite, SuspenseSlotSubmit,
-    SuspenseSlotSubmitV2, check_is_url_attr_name, check_safe_url_bytes, parse_slot_fault_kind,
-    ui_sdk_component_name,
+    BuilderScriptSrc, DatastarPatchV2Request, HtmlState, LocalizedSinkWrite, SuspenseSlotSubmit,
+    SuspenseSlotSubmitV2, check_builder_caps, check_is_url_attr_name, check_safe_url_bytes,
+    parse_slot_fault_kind, ui_sdk_component_name,
 };
 use crate::html_abi::{
     MANDRILL_HTML_UI_SDK_COMPONENT_COUNT, MandrillDatastarPatchOptions, MandrillHtmlRuntimeConfig,
     MandrillHtmlRuntimeStats, MandrillHtmlSuspenseConfig, MandrillHtmlSuspenseSlotV2,
 };
+use crate::runtime::MandrillRuntimeInner;
+use effect::memory::FixedVector;
+
+const LOCALIZED_INLINE_ARGS: usize = 16;
 
 // ===========================================================================
 // Regional `HtmlRuntime` Configuration & Live Stats (Phase R15)
@@ -306,12 +310,9 @@ pub unsafe extern "C" fn mandrill_html_sink_finish(
     // SAFETY: pointer validity guaranteed by caller.
     unsafe {
         run_ffi_rt(runtime, MandrillSubsystem::Html, |rt| {
-            let (bytes, fits) = rt.html.sink_finish(sink_id, out_cap)?;
-            let status = write_out_bytes(&bytes, out_ptr, out_cap, out_len);
-            if !fits {
-                return Err((MandrillStatus::MemoryUnderbudget, "HTML sink output underbudget"));
-            }
-            status.map_err(|st| (st, "HTML sink output write failed"))
+            rt.html.sink_finish_write(sink_id, out_cap, |bytes| {
+                write_out_bytes(bytes, out_ptr, out_cap, out_len)
+            })
         })
     }
 }
@@ -439,6 +440,83 @@ pub unsafe extern "C" fn mandrill_html_sink_stream_outlet(
     }
 }
 
+/// Read localized argument pairs into inline stack storage (`<= 16`) or a regional
+/// `FixedVector` in `REGION_HTML` (zero global-heap `Vec`) and invoke `sink_write_localized`.
+///
+/// # Safety
+/// When `args_len > 0`, `args_ptr` and all `MandrillHeaderPair` slices must be valid.
+unsafe fn invoke_localized_sink_write(
+    rt: &MandrillRuntimeInner,
+    sink_id: u64,
+    gen_id: u64,
+    locale: &str,
+    key: &str,
+    args_ptr: *const MandrillHeaderPair,
+    args_len: usize,
+) -> BridgeResult<()> {
+    if args_len == 0 {
+        return rt.html.sink_write_localized(
+            rt,
+            &LocalizedSinkWrite {
+                sink_id,
+                gen_id,
+                locale,
+                key,
+                args: &[],
+            },
+        );
+    }
+    if args_ptr.is_null() {
+        return Err((MandrillStatus::InvalidArg, "null args_ptr with non-zero args_len"));
+    }
+    // SAFETY: `args_ptr` checked non-null and caller guarantees `args_len` readable pairs.
+    let raw_pairs = unsafe { core::slice::from_raw_parts(args_ptr, args_len) };
+    if args_len <= LOCALIZED_INLINE_ARGS {
+        let mut stack_pairs = [("", ""); LOCALIZED_INLINE_ARGS];
+        for (dst, pair) in stack_pairs.iter_mut().zip(raw_pairs.iter()) {
+            // SAFETY: caller guarantees pair slice validity.
+            let k = unsafe { read_slice_utf8(pair.name) }.map_err(|st| (st, "invalid arg name"))?;
+            // SAFETY: caller guarantees pair slice validity.
+            let v =
+                unsafe { read_slice_utf8(pair.value) }.map_err(|st| (st, "invalid arg value"))?;
+            *dst = (k, v);
+        }
+        let slice = stack_pairs.get(..args_len).unwrap_or(&[]);
+        return rt.html.sink_write_localized(
+            rt,
+            &LocalizedSinkWrite {
+                sink_id,
+                gen_id,
+                locale,
+                key,
+                args: slice,
+            },
+        );
+    }
+    let alloc = rt.html.clone_html_alloc()?;
+    let mut reg_pairs = FixedVector::prepare(alloc, args_len)
+        .map_err(|e| (map_memory_status(e), "REGION_HTML localized args vector refused"))?;
+    for pair in raw_pairs {
+        // SAFETY: caller guarantees pair slice validity.
+        let k = unsafe { read_slice_utf8(pair.name) }.map_err(|st| (st, "invalid arg name"))?;
+        // SAFETY: caller guarantees pair slice validity.
+        let v = unsafe { read_slice_utf8(pair.value) }.map_err(|st| (st, "invalid arg value"))?;
+        reg_pairs
+            .push((k, v))
+            .map_err(|_| (MandrillStatus::NoSlot, "REGION_HTML localized args vector full"))?;
+    }
+    rt.html.sink_write_localized(
+        rt,
+        &LocalizedSinkWrite {
+            sink_id,
+            gen_id,
+            locale,
+            key,
+            args: reg_pairs.as_slice(),
+        },
+    )
+}
+
 /// Render a localized i18n message directly into `sink_id` via `effect_html::localize::LocalizedCatalog`.
 ///
 /// # Safety
@@ -460,28 +538,7 @@ pub unsafe extern "C" fn mandrill_html_sink_write_localized(
         run_ffi_rt(runtime, MandrillSubsystem::Html, |rt| {
             let locale = read_utf8(locale_ptr, locale_len).map_err(|st| (st, "invalid locale"))?;
             let key = read_utf8(key_ptr, key_len).map_err(|st| (st, "invalid i18n key"))?;
-            let mut pairs: Vec<(&str, &str)> = Vec::with_capacity(args_len);
-            if args_len > 0 {
-                if args_ptr.is_null() {
-                    return Err((MandrillStatus::InvalidArg, "null args_ptr with non-zero args_len"));
-                }
-                let raw_pairs = core::slice::from_raw_parts(args_ptr, args_len);
-                for pair in raw_pairs {
-                    let k = read_slice_utf8(pair.name).map_err(|st| (st, "invalid arg name"))?;
-                    let v = read_slice_utf8(pair.value).map_err(|st| (st, "invalid arg value"))?;
-                    pairs.push((k, v));
-                }
-            }
-            rt.html.sink_write_localized(
-                rt,
-                &LocalizedSinkWrite {
-                    sink_id,
-                    gen_id,
-                    locale,
-                    key,
-                    args: &pairs,
-                },
-            )
+            invoke_localized_sink_write(rt, sink_id, gen_id, locale, key, args_ptr, args_len)
         })
     }
 }
@@ -735,12 +792,10 @@ pub unsafe extern "C" fn mandrill_html_suspense_finish(
     // SAFETY: pointer validity guaranteed by caller.
     unsafe {
         run_ffi_rt(runtime, MandrillSubsystem::Html, |rt| {
-            let (bytes, fits) = rt.html.suspense_finish(rt, stream_id, out_cap)?;
-            let status = write_out_bytes(&bytes, out_ptr, out_cap, out_len);
-            if !fits {
-                return Err((MandrillStatus::MemoryUnderbudget, "Suspense output underbudget"));
-            }
-            status.map_err(|st| (st, "Suspense output write failed"))
+            rt.html
+                .suspense_finish_write(rt, stream_id, out_cap, |bytes| {
+                    write_out_bytes(bytes, out_ptr, out_cap, out_len)
+                })
         })
     }
 }
@@ -988,7 +1043,7 @@ pub unsafe extern "C" fn mandrill_html_datastar_patch_elements(
             let (frame, fits) =
                 rt.html
                     .datastar_patch_elements(rt, selector, mode, sink_id, out_cap)?;
-            let status = write_out_bytes(&frame, out_ptr, out_cap, out_len);
+            let status = write_out_bytes(frame.as_slice(), out_ptr, out_cap, out_len);
             if !fits {
                 return Err((MandrillStatus::MemoryUnderbudget, "Datastar SSE output underbudget"));
             }
@@ -1037,7 +1092,7 @@ pub unsafe extern "C" fn mandrill_html_datastar_patch_elements_v2(
                     out_cap,
                 },
             )?;
-            let status = write_out_bytes(&frame, out_ptr, out_cap, out_len);
+            let status = write_out_bytes(frame.as_slice(), out_ptr, out_cap, out_len);
             if !fits {
                 return Err((MandrillStatus::MemoryUnderbudget, "Datastar SSE output underbudget"));
             }
@@ -1063,8 +1118,8 @@ pub unsafe extern "C" fn mandrill_html_datastar_patch_signals(
     unsafe {
         run_ffi_rt(runtime, MandrillSubsystem::Html, |rt| {
             let json = read_bytes(json_ptr, json_len).map_err(|st| (st, "invalid signals JSON"))?;
-            let frame = HtmlState::datastar_patch_signals(rt, json)?;
-            write_out_bytes(&frame, out_ptr, out_cap, out_len)
+            let frame = HtmlState::datastar_patch_signals_v2(rt, json, 0, "")?;
+            write_out_bytes(frame.as_slice(), out_ptr, out_cap, out_len)
                 .map_err(|st| (st, "Datastar signals SSE output underbudget"))
         })
     }
@@ -1093,7 +1148,7 @@ pub unsafe extern "C" fn mandrill_html_datastar_patch_signals_v2(
             let event_id =
                 read_utf8(event_id_ptr, event_id_len).map_err(|st| (st, "invalid event_id"))?;
             let frame = HtmlState::datastar_patch_signals_v2(rt, json, only_if_missing, event_id)?;
-            write_out_bytes(&frame, out_ptr, out_cap, out_len)
+            write_out_bytes(frame.as_slice(), out_ptr, out_cap, out_len)
                 .map_err(|st| (st, "Datastar signals SSE output underbudget"))
         })
     }
@@ -1122,8 +1177,270 @@ pub unsafe extern "C" fn mandrill_html_datastar_remove_elements(
             let event_id =
                 read_utf8(event_id_ptr, event_id_len).map_err(|st| (st, "invalid event_id"))?;
             let frame = rt.html.datastar_remove_elements(rt, selector, event_id)?;
-            write_out_bytes(&frame, out_ptr, out_cap, out_len)
+            write_out_bytes(frame.as_slice(), out_ptr, out_cap, out_len)
                 .map_err(|st| (st, "Datastar remove SSE output underbudget"))
+        })
+    }
+}
+
+// ===========================================================================
+// Capability-Typed `effect_html::builder::HtmlBuilder<CAPS>` Exports
+// ===========================================================================
+
+/// Verify `HtmlBuilder<CAPS>` capability subset / narrowing (`required_caps ⊆ caps`).
+///
+/// Rejects unknown capability bits outside `HTML_CAP_ALL` with `InvalidArg`.
+///
+/// # Safety
+/// `out_allowed` must be valid and writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mandrill_html_builder_check_caps(
+    caps: u32,
+    required_caps: u32,
+    out_allowed: *mut u32,
+) -> i32 {
+    run_ffi(|| {
+        let allowed = check_builder_caps(caps, required_caps).map_err(|(st, _)| st)?;
+        // SAFETY: null checked inside `write_out_scalar`.
+        unsafe { write_out_scalar(out_allowed, u32::from(allowed)) }
+    })
+}
+
+/// Write escaped inert text into `sink_id` via `effect_html::builder::inert_html()`.
+///
+/// # Safety
+/// `runtime` and `text_ptr..text_len` must be valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mandrill_html_builder_inert_text(
+    runtime: *mut MandrillRuntime,
+    sink_id: u64,
+    text_ptr: *const u8,
+    text_len: usize,
+) -> i32 {
+    // SAFETY: pointer validity guaranteed by caller.
+    unsafe {
+        run_ffi_rt(runtime, MandrillSubsystem::Html, |rt| {
+            let text = read_utf8(text_ptr, text_len).map_err(|st| (st, "invalid inert text"))?;
+            rt.html.sink_builder_inert_text(sink_id, text)
+        })
+    }
+}
+
+/// Render `HtmlBuilder<HTML_CAP_NONCE>::csp_nonce_meta()` directly into `sink_id`.
+///
+/// # Safety
+/// `runtime` and `nonce_ptr..nonce_len` must be valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mandrill_html_builder_csp_nonce_meta(
+    runtime: *mut MandrillRuntime,
+    sink_id: u64,
+    caps: u32,
+    nonce_ptr: *const u8,
+    nonce_len: usize,
+) -> i32 {
+    // SAFETY: pointer validity guaranteed by caller.
+    unsafe {
+        run_ffi_rt(runtime, MandrillSubsystem::Html, |rt| {
+            let nonce = read_utf8(nonce_ptr, nonce_len).map_err(|st| (st, "invalid nonce"))?;
+            rt.html.sink_builder_csp_nonce_meta(sink_id, caps, nonce)
+        })
+    }
+}
+
+/// Render `HtmlBuilder<HTML_CAP_NONCE>::script_src()` directly into `sink_id`.
+///
+/// # Safety
+/// `runtime`, `nonce_ptr`, and `src_ptr` must be valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mandrill_html_builder_script_src(
+    runtime: *mut MandrillRuntime,
+    sink_id: u64,
+    caps: u32,
+    nonce_ptr: *const u8,
+    nonce_len: usize,
+    src_ptr: *const u8,
+    src_len: usize,
+    is_module: u32,
+    defer: u32,
+) -> i32 {
+    // SAFETY: pointer validity guaranteed by caller.
+    unsafe {
+        run_ffi_rt(runtime, MandrillSubsystem::Html, |rt| {
+            let nonce = read_utf8(nonce_ptr, nonce_len).map_err(|st| (st, "invalid nonce"))?;
+            let src = read_utf8(src_ptr, src_len).map_err(|st| (st, "invalid script src"))?;
+            rt.html.sink_builder_script_src(&BuilderScriptSrc {
+                sink_id,
+                caps,
+                nonce,
+                src,
+                is_module,
+                defer,
+            })
+        })
+    }
+}
+
+/// Render `HtmlBuilder<HTML_CAP_NONCE>::inline_script()` directly into `sink_id`.
+///
+/// # Safety
+/// `runtime`, `nonce_ptr`, and `code_ptr` must be valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mandrill_html_builder_inline_script(
+    runtime: *mut MandrillRuntime,
+    sink_id: u64,
+    caps: u32,
+    nonce_ptr: *const u8,
+    nonce_len: usize,
+    code_ptr: *const u8,
+    code_len: usize,
+) -> i32 {
+    // SAFETY: pointer validity guaranteed by caller.
+    unsafe {
+        run_ffi_rt(runtime, MandrillSubsystem::Html, |rt| {
+            let nonce = read_utf8(nonce_ptr, nonce_len).map_err(|st| (st, "invalid nonce"))?;
+            let code = read_utf8(code_ptr, code_len).map_err(|st| (st, "invalid script code"))?;
+            rt.html.sink_builder_inline_script(sink_id, caps, nonce, code)
+        })
+    }
+}
+
+/// Render `HtmlBuilder<HTML_CAP_NONCE>::inline_style()` directly into `sink_id`.
+///
+/// # Safety
+/// `runtime`, `nonce_ptr`, and `css_ptr` must be valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mandrill_html_builder_inline_style(
+    runtime: *mut MandrillRuntime,
+    sink_id: u64,
+    caps: u32,
+    nonce_ptr: *const u8,
+    nonce_len: usize,
+    css_ptr: *const u8,
+    css_len: usize,
+) -> i32 {
+    // SAFETY: pointer validity guaranteed by caller.
+    unsafe {
+        run_ffi_rt(runtime, MandrillSubsystem::Html, |rt| {
+            let nonce = read_utf8(nonce_ptr, nonce_len).map_err(|st| (st, "invalid nonce"))?;
+            let css = read_utf8(css_ptr, css_len).map_err(|st| (st, "invalid style css"))?;
+            rt.html.sink_builder_inline_style(sink_id, caps, nonce, css)
+        })
+    }
+}
+
+/// Render `HtmlBuilder<HTML_CAP_CSRF>::csrf_hidden_input()` directly into `sink_id`.
+///
+/// # Safety
+/// `runtime`, `field_name_ptr`, and `token_ptr` must be valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mandrill_html_builder_csrf_hidden_input(
+    runtime: *mut MandrillRuntime,
+    sink_id: u64,
+    caps: u32,
+    field_name_ptr: *const u8,
+    field_name_len: usize,
+    token_ptr: *const u8,
+    token_len: usize,
+) -> i32 {
+    // SAFETY: pointer validity guaranteed by caller.
+    unsafe {
+        run_ffi_rt(runtime, MandrillSubsystem::Html, |rt| {
+            let field_name = read_utf8(field_name_ptr, field_name_len)
+                .map_err(|st| (st, "invalid CSRF field_name"))?;
+            let token =
+                read_utf8(token_ptr, token_len).map_err(|st| (st, "invalid CSRF token"))?;
+            rt.html
+                .sink_builder_csrf_hidden_input(sink_id, caps, field_name, token)
+        })
+    }
+}
+
+/// Write escaped `HtmlBuilder<HTML_CAP_LOCALE>::locale()` directly into `sink_id`.
+///
+/// # Safety
+/// `runtime` and `locale_ptr..locale_len` must be valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mandrill_html_builder_write_locale(
+    runtime: *mut MandrillRuntime,
+    sink_id: u64,
+    caps: u32,
+    locale_ptr: *const u8,
+    locale_len: usize,
+) -> i32 {
+    // SAFETY: pointer validity guaranteed by caller.
+    unsafe {
+        run_ffi_rt(runtime, MandrillSubsystem::Html, |rt| {
+            let locale = read_utf8(locale_ptr, locale_len).map_err(|st| (st, "invalid locale"))?;
+            rt.html.sink_builder_write_locale(sink_id, caps, locale)
+        })
+    }
+}
+
+/// Emit `HtmlBuilder<HTML_CAP_DATASTAR>::datastar_on(event, expr)` onto the open tag of `sink_id`.
+///
+/// # Safety
+/// `runtime`, `event_ptr`, and `expr_ptr` must be valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mandrill_html_builder_datastar_on(
+    runtime: *mut MandrillRuntime,
+    sink_id: u64,
+    caps: u32,
+    event_ptr: *const u8,
+    event_len: usize,
+    expr_ptr: *const u8,
+    expr_len: usize,
+) -> i32 {
+    // SAFETY: pointer validity guaranteed by caller.
+    unsafe {
+        run_ffi_rt(runtime, MandrillSubsystem::Html, |rt| {
+            let event =
+                read_utf8(event_ptr, event_len).map_err(|st| (st, "invalid Datastar event"))?;
+            let expr = read_utf8(expr_ptr, expr_len).map_err(|st| (st, "invalid Datastar expr"))?;
+            rt.html.sink_builder_datastar_on(sink_id, caps, event, expr)
+        })
+    }
+}
+
+/// Emit `HtmlBuilder<HTML_CAP_DATASTAR>::datastar_bind(signal)` onto the open tag of `sink_id`.
+///
+/// # Safety
+/// `runtime` and `signal_ptr..signal_len` must be valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mandrill_html_builder_datastar_bind(
+    runtime: *mut MandrillRuntime,
+    sink_id: u64,
+    caps: u32,
+    signal_ptr: *const u8,
+    signal_len: usize,
+) -> i32 {
+    // SAFETY: pointer validity guaranteed by caller.
+    unsafe {
+        run_ffi_rt(runtime, MandrillSubsystem::Html, |rt| {
+            let signal =
+                read_utf8(signal_ptr, signal_len).map_err(|st| (st, "invalid Datastar signal"))?;
+            rt.html.sink_builder_datastar_bind(sink_id, caps, signal)
+        })
+    }
+}
+
+/// Emit `HtmlBuilder<HTML_CAP_DATASTAR>::datastar_signals(json)` onto the open tag of `sink_id`.
+///
+/// # Safety
+/// `runtime` and `json_ptr..json_len` must be valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mandrill_html_builder_datastar_signals(
+    runtime: *mut MandrillRuntime,
+    sink_id: u64,
+    caps: u32,
+    json_ptr: *const u8,
+    json_len: usize,
+) -> i32 {
+    // SAFETY: pointer validity guaranteed by caller.
+    unsafe {
+        run_ffi_rt(runtime, MandrillSubsystem::Html, |rt| {
+            let json =
+                read_utf8(json_ptr, json_len).map_err(|st| (st, "invalid Datastar signals json"))?;
+            rt.html.sink_builder_datastar_signals(sink_id, caps, json)
         })
     }
 }

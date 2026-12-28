@@ -531,7 +531,17 @@
   (define-type ByteRangeResolution
     (ByteRangeFull U64 U64)
     (ByteRangePartial U64 U64 String)
-    (ByteRangeUnsatisfiable String)))
+    (ByteRangeUnsatisfiable String))
+
+  (derive Eq)
+  (define-type ReplyCookieSameSite
+    ReplyCookieSameSiteLax
+    ReplyCookieSameSiteStrict
+    ReplyCookieSameSiteNone)
+
+  (derive Eq)
+  (define-type ReplyCookie
+    (%ReplyCookie String)))
 
 (eff:def-record ServerConfig (:prefix srv-cfg :builder server-config)
   (:srv-cfg-protocols                     HttpProtocolMode :accessor server-config-protocols                     :arg :protocols                     :default effect-server:ProtoHttp1And2)
@@ -612,6 +622,169 @@
   (:mp-part-filename     :string :accessor multipart-part-filename)
   (:mp-part-content-type :string :accessor multipart-part-content-type)
   (:mp-part-data         :octets :accessor multipart-part-data))
+
+;; Pure RFC 6265 / 6265bis fail-closed cookie validation helpers ---------------
+
+(cl:defun %reply-cookie-ascii-alnum-p (ch)
+  (cl:or (cl:char<= #\0 ch #\9)
+         (cl:char<= #\A ch #\Z)
+         (cl:char<= #\a ch #\z)))
+
+(cl:defun %reply-cookie-token-valid-p (s)
+  (cl:and (cl:stringp s)
+          (cl:plusp (cl:length s))
+          (cl:every (cl:lambda (ch)
+                      (cl:or (%reply-cookie-ascii-alnum-p ch)
+                             (cl:not (cl:null (cl:find ch "!#$%&'*+-.^_`|~")))))
+                    s)))
+
+(cl:defun %reply-cookie-octet-p (ch)
+  (cl:and (cl:char<= #\! ch #\~)
+          (cl:not (cl:member ch '(#\" #\, #\; #\\) :test #'cl:char=))))
+
+(cl:defun %reply-cookie-value-valid-p (s)
+  (cl:and (cl:stringp s)
+          (cl:let ((len (cl:length s)))
+            (cl:cond
+              ((cl:zerop len) cl:t)
+              ((cl:and (cl:>= len 2)
+                       (cl:char= (cl:char s 0) #\")
+                       (cl:char= (cl:char s (cl:1- len)) #\"))
+               (cl:every #'%reply-cookie-octet-p (cl:subseq s 1 (cl:1- len))))
+              (cl:t
+               (cl:every #'%reply-cookie-octet-p s))))))
+
+(cl:defun %reply-cookie-av-value-valid-p (s)
+  (cl:and (cl:stringp s)
+          (cl:every (cl:lambda (ch)
+                      (cl:and (cl:char<= #\Space ch #\~)
+                              (cl:char/= ch #\;)))
+                    s)))
+
+(cl:defun %reply-cookie-domain-valid-p (s)
+  (cl:and (cl:stringp s)
+          (cl:plusp (cl:length s))
+          (cl:every (cl:lambda (ch)
+                      (cl:and (cl:char<= #\! ch #\~)
+                              (cl:char/= ch #\;)))
+                    s)))
+
+(cl:defun %reply-cookie-digits-p (s start)
+  (cl:and (cl:< start (cl:length s))
+          (cl:loop :for i :from start :below (cl:length s)
+                   :always (cl:char<= #\0 (cl:char s i) #\9))))
+
+(cl:defun %reply-cookie-max-age-valid-p (val)
+  (cl:and (cl:stringp val)
+          (cl:plusp (cl:length val))
+          (cl:if (cl:char= (cl:char val 0) #\-)
+                 (%reply-cookie-digits-p val 1)
+                 (%reply-cookie-digits-p val 0))))
+
+(cl:defun %reply-cookie-starts-with-p (s prefix)
+  (cl:and (cl:>= (cl:length s) (cl:length prefix))
+          (cl:string= s prefix :end1 (cl:length prefix))))
+
+(cl:defun %reply-cookie-split-semicolons (s)
+  (cl:loop :with len := (cl:length s)
+           :for start := 0 :then (cl:1+ pos)
+           :for pos := (cl:position #\; s :start start)
+           :collect (cl:subseq s start (cl:or pos len))
+           :while pos))
+
+(cl:defun %reply-cookie-validate-fields (name value path domain secure same-site)
+  (cl:cond
+    ((cl:not (%reply-cookie-token-valid-p name))
+     "reply-cookie: invalid RFC 6265 cookie name token")
+    ((cl:not (%reply-cookie-value-valid-p value))
+     "reply-cookie: invalid RFC 6265 cookie value")
+    ((cl:not (%reply-cookie-av-value-valid-p path))
+     "reply-cookie: invalid Path attribute")
+    ((cl:and domain (cl:not (%reply-cookie-domain-valid-p domain)))
+     "reply-cookie: invalid Domain attribute")
+    ((cl:and same-site
+             (cl:not (cl:or (cl:string-equal same-site "Lax")
+                            (cl:string-equal same-site "Strict")
+                            (cl:string-equal same-site "None"))))
+     "reply-cookie: invalid SameSite attribute")
+    ((cl:and same-site (cl:string-equal same-site "None") (cl:not secure))
+     "reply-cookie: SameSite=None requires Secure")
+    ((cl:and (%reply-cookie-starts-with-p name "__Secure-") (cl:not secure))
+     "reply-cookie: __Secure- cookie requires Secure")
+    ((cl:and (%reply-cookie-starts-with-p name "__Host-")
+             (cl:or (cl:not secure) domain (cl:not (cl:string= path "/"))))
+     "reply-cookie: __Host- cookie requires Secure, Path=/, and no Domain")
+    (cl:t cl:nil)))
+
+(cl:defun %reply-cookie-validate-raw (raw)
+  (cl:let* ((ws '(#\Space #\Tab))
+            (parts (%reply-cookie-split-semicolons raw))
+            (first-part (cl:first parts))
+            (eq-pos (cl:position #\= first-part)))
+    (cl:cond
+      ((cl:null eq-pos)
+       "reply-cookie: Set-Cookie missing '='")
+      (cl:t
+       (cl:let ((name (cl:string-trim ws (cl:subseq first-part 0 eq-pos)))
+                (val  (cl:string-trim ws (cl:subseq first-part (cl:1+ eq-pos))))
+                (has-secure cl:nil)
+                (has-domain cl:nil)
+                (has-root-path cl:nil)
+                (samesite-none cl:nil))
+         (cl:cond
+           ((cl:not (%reply-cookie-token-valid-p name))
+            "reply-cookie: invalid RFC 6265 cookie name token")
+           ((cl:not (%reply-cookie-value-valid-p val))
+            "reply-cookie: invalid RFC 6265 cookie value")
+           (cl:t
+            (cl:dolist (raw-attr (cl:rest parts))
+              (cl:let* ((attr (cl:string-trim ws raw-attr))
+                        (apos (cl:position #\= attr)))
+                (cl:when (cl:zerop (cl:length attr))
+                  (cl:return-from %reply-cookie-validate-raw "reply-cookie: empty Set-Cookie attribute"))
+                (cl:if (cl:null apos)
+                       (cl:cond
+                         ((cl:string-equal attr "Secure") (cl:setf has-secure cl:t))
+                         ((cl:or (cl:string-equal attr "HttpOnly")
+                                 (cl:string-equal attr "Partitioned")))
+                         (cl:t
+                          (cl:return-from %reply-cookie-validate-raw "reply-cookie: unknown Set-Cookie flag attribute")))
+                       (cl:let ((aname (cl:string-trim ws (cl:subseq attr 0 apos)))
+                                (aval  (cl:string-trim ws (cl:subseq attr (cl:1+ apos)))))
+                         (cl:cond
+                           ((cl:string-equal aname "Path")
+                            (cl:unless (cl:and (cl:plusp (cl:length aval))
+                                               (%reply-cookie-av-value-valid-p aval))
+                              (cl:return-from %reply-cookie-validate-raw "reply-cookie: invalid Path attribute"))
+                            (cl:setf has-root-path (cl:string= aval "/")))
+                           ((cl:string-equal aname "Domain")
+                            (cl:unless (%reply-cookie-domain-valid-p aval)
+                              (cl:return-from %reply-cookie-validate-raw "reply-cookie: invalid Domain attribute"))
+                            (cl:setf has-domain cl:t))
+                           ((cl:string-equal aname "Max-Age")
+                            (cl:unless (%reply-cookie-max-age-valid-p aval)
+                              (cl:return-from %reply-cookie-validate-raw "reply-cookie: invalid Max-Age attribute")))
+                           ((cl:string-equal aname "Expires")
+                            (cl:unless (cl:and (cl:plusp (cl:length aval))
+                                               (%reply-cookie-av-value-valid-p aval))
+                              (cl:return-from %reply-cookie-validate-raw "reply-cookie: invalid Expires attribute")))
+                           ((cl:string-equal aname "SameSite")
+                            (cl:cond
+                              ((cl:string-equal aval "None") (cl:setf samesite-none cl:t))
+                              ((cl:or (cl:string-equal aval "Lax") (cl:string-equal aval "Strict")))
+                              (cl:t
+                               (cl:return-from %reply-cookie-validate-raw "reply-cookie: invalid SameSite attribute"))))
+                           (cl:t
+                            (cl:return-from %reply-cookie-validate-raw "reply-cookie: unsupported Set-Cookie attribute")))))))
+            (cl:cond
+              ((cl:and samesite-none (cl:not has-secure))
+               "reply-cookie: SameSite=None requires Secure")
+              ((cl:and (%reply-cookie-starts-with-p name "__Secure-") (cl:not has-secure))
+               "reply-cookie: __Secure- cookie requires Secure")
+              ((cl:and (%reply-cookie-starts-with-p name "__Host-")
+                       (cl:or (cl:not has-secure) has-domain (cl:not has-root-path)))
+               "reply-cookie: __Host- cookie requires Secure, Path=/, and no Domain")
+              (cl:t cl:nil)))))))))
 
 (coalton-toplevel
 
@@ -1270,6 +1443,124 @@
          (rt:ffi-result
           (ffi:server-format-deletion-cookie
            name path :domain dom-raw :secure secure :http-only http-only :same-site ss-raw))))))
+
+  (declare %reply-cookie-same-site->string (ReplyCookieSameSite -> String))
+  (define (%reply-cookie-same-site->string same-site)
+    (match same-site
+      ((ReplyCookieSameSiteLax)    "Lax")
+      ((ReplyCookieSameSiteStrict) "Strict")
+      ((ReplyCookieSameSiteNone)   "None")))
+
+  (declare reply-cookie-header-value (ReplyCookie -> String))
+  (define (reply-cookie-header-value cookie)
+    "Return the validated serialized RFC 6265 `Set-Cookie` header value."
+    (match cookie
+      ((%ReplyCookie raw) raw)))
+
+  (declare reply-cookie-new
+           (String * String * String * (Optional String) * (Optional U64) * Boolean * Boolean * (Optional ReplyCookieSameSite)
+            -> (Result ServerError ReplyCookie)))
+  (define (reply-cookie-new name value path domain max-age-secs secure http-only same-site)
+    "Build and validate an RFC 6265 / 6265bis `ReplyCookie` fail-closed (validating name token, cookie value, attributes, `__Secure-`/`__Host-`, `SameSite=None`, and Rust `Set-Cookie` syntax)."
+    (let ((dom-raw (match domain
+                     ((Some s) (lisp (-> eff:RawVal) (s) s))
+                     ((None)   (lisp (-> eff:RawVal) () cl:nil))))
+          (max-age-raw (match max-age-secs
+                         ((Some n) (lisp (-> eff:RawVal) (n) n))
+                         ((None)   (lisp (-> eff:RawVal) () cl:nil))))
+          (ss-raw (match same-site
+                    ((Some ss) (let ((s (%reply-cookie-same-site->string ss)))
+                                 (lisp (-> eff:RawVal) (s) s)))
+                    ((None)    (lisp (-> eff:RawVal) () cl:nil))))
+          (mk-cookie %ReplyCookie))
+      (lisp (-> (Result ServerError ReplyCookie))
+            (name value path dom-raw max-age-raw secure http-only ss-raw mk-cookie)
+        (cl:let ((err-msg (%reply-cookie-validate-fields
+                           name value path dom-raw secure ss-raw)))
+          (cl:if err-msg
+                 (rt:make-result-err (coalton:call-coalton-function #'ServerInvalidArg err-msg))
+                 (cl:let ((formatted
+                            (cl:with-output-to-string (out)
+                              (cl:format out "~A=~A" name value)
+                              (cl:when http-only (cl:write-string "; HttpOnly" out))
+                              (cl:when ss-raw (cl:format out "; SameSite=~A" ss-raw))
+                              (cl:when secure (cl:write-string "; Secure" out))
+                              (cl:when (cl:plusp (cl:length path)) (cl:format out "; Path=~A" path))
+                              (cl:when dom-raw (cl:format out "; Domain=~A" dom-raw))
+                              (cl:when max-age-raw (cl:format out "; Max-Age=~D" max-age-raw)))))
+                   (cl:multiple-value-bind (st validated)
+                       (ffi:server-validate-set-cookie formatted)
+                     (cl:if (cl:zerop st)
+                            (rt:make-result-ok (coalton:call-coalton-function mk-cookie validated))
+                            (rt:make-result-err
+                             (coalton:call-coalton-function
+                              #'server-error-from-status st "reply-cookie-new"))))))))))
+
+  (declare reply-cookie-parse (String -> (Result ServerError ReplyCookie)))
+  (define (reply-cookie-parse raw)
+    "Parse and validate a serialized RFC 6265 / 6265bis `Set-Cookie` header fail-closed into a `ReplyCookie`."
+    (let ((mk-cookie %ReplyCookie))
+      (lisp (-> (Result ServerError ReplyCookie)) (raw mk-cookie)
+        (cl:let ((err-msg (%reply-cookie-validate-raw raw)))
+          (cl:if err-msg
+                 (rt:make-result-err (coalton:call-coalton-function #'ServerInvalidArg err-msg))
+                 (cl:multiple-value-bind (st validated)
+                     (ffi:server-validate-set-cookie raw)
+                   (cl:if (cl:zerop st)
+                          (rt:make-result-ok (coalton:call-coalton-function mk-cookie validated))
+                          (rt:make-result-err
+                           (coalton:call-coalton-function
+                            #'server-error-from-status st "reply-cookie-parse")))))))))
+
+  (declare reply-cookie-deletion
+           (String * String * (Optional String) * Boolean * Boolean * (Optional ReplyCookieSameSite)
+            -> (Result ServerError ReplyCookie)))
+  (define (reply-cookie-deletion name path domain secure http-only same-site)
+    "Build a validated RFC 6265 / 6265bis deletion `ReplyCookie` (`Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT`)."
+    (let ((dom-raw (match domain
+                     ((Some s) (lisp (-> eff:RawVal) (s) s))
+                     ((None)   (lisp (-> eff:RawVal) () cl:nil))))
+          (ss-raw (match same-site
+                    ((Some ss) (let ((s (%reply-cookie-same-site->string ss)))
+                                 (lisp (-> eff:RawVal) (s) s)))
+                    ((None)    (lisp (-> eff:RawVal) () cl:nil))))
+          (mk-cookie %ReplyCookie))
+      (lisp (-> (Result ServerError ReplyCookie))
+            (name path dom-raw secure http-only ss-raw mk-cookie)
+        (cl:let ((err-msg (%reply-cookie-validate-fields
+                           name "" path dom-raw secure ss-raw)))
+          (cl:if err-msg
+                 (rt:make-result-err (coalton:call-coalton-function #'ServerInvalidArg err-msg))
+                 (cl:multiple-value-bind (st formatted)
+                     (ffi:server-format-deletion-cookie
+                      name path :domain dom-raw :secure secure :http-only http-only :same-site ss-raw)
+                   (cl:if (cl:zerop st)
+                          (rt:make-result-ok (coalton:call-coalton-function mk-cookie formatted))
+                          (rt:make-result-err
+                           (coalton:call-coalton-function
+                            #'server-error-from-status st "reply-cookie-deletion")))))))))
+
+  (declare http-respond-with-cookies
+           (eff:HasRuntime :r => U64 * ResponseHead * eff:Octets * (List ReplyCookie) * (List ReplyCookie)
+            -> (eff:Effect :r ServerError Unit)))
+  (define (http-respond-with-cookies request-id head body set-cookies delete-cookies)
+    "Linearly settle `request-id` with `body` plus validated `set-cookies` and `delete-cookies` (`Set-Cookie` headers)."
+    (do
+      (rt <- (eff:asks-rt eff:runtime-handle))
+      (let ((status (.resp-status head))
+            (ctype (.resp-content-type head))
+            (hdrs-alist (%headers-to-alist (.resp-headers head)))
+            (flags (.resp-flags head))
+            (set-list (map reply-cookie-header-value set-cookies))
+            (del-list (map reply-cookie-header-value delete-cookies)))
+        (eff:from-ffi-rt server-error-from-status rt "http-respond-with-cookies"
+          (fn () (lisp (-> (Result I32 Unit))
+                       (rt request-id status body hdrs-alist ctype flags set-list del-list)
+                   (cl:let ((st (ffi:http-respond-with-cookies
+                                 rt request-id status body
+                                 :headers hdrs-alist :content-type ctype :flags flags
+                                 :set-cookies set-list :delete-cookies del-list)))
+                     (cl:if (cl:zerop st) (rt:make-result-ok coalton:Unit) (rt:make-result-err st)))))))))
 
   (declare server-resolve-byte-range
            (U64 * (Optional String) * (Optional String) * (Optional String) * (Optional I64)

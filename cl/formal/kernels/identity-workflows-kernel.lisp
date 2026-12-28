@@ -252,3 +252,105 @@
   (if (and decide-ok-p record-allowed-p)
       t
       nil))
+
+(defun idw-prefix-at-p (s prefix idx)
+  "True iff string `s` matches `prefix` starting at index `idx`."
+  (declare (xargs :guard (and (stringp s) (stringp prefix)
+                              (natp idx)
+                              (<= idx (length prefix))
+                              (<= (length prefix) (length s)))
+                  :measure (nfix (- (length prefix) (nfix idx)))
+                  :verify-guards t))
+  (if (not (and (stringp s) (stringp prefix) (natp idx)
+                (< idx (length prefix)) (< idx (length s))))
+      t
+      (and (equal (char s idx) (char prefix idx))
+           (idw-prefix-at-p s prefix (+ idx 1)))))
+
+(defun idw-starts-with-p (s prefix)
+  "True iff string `s` begins with `prefix`."
+  (declare (xargs :guard (and (stringp s) (stringp prefix)) :verify-guards t))
+  (if (and (<= (length prefix) (length s))
+           (idw-prefix-at-p s prefix 0))
+      t
+      nil))
+
+(defun idw-passkey-origin-valid-p (origin)
+  "True iff `origin` is a string starting with `https://`, `http://localhost`, or `http://127.0.0.1`."
+  (declare (xargs :guard t :verify-guards t))
+  (if (and (stringp origin)
+           (or (idw-starts-with-p origin "https://")
+               (idw-starts-with-p origin "http://localhost")
+               (idw-starts-with-p origin "http://127.0.0.1")))
+      t
+      nil))
+
+(defun idw-passkey-origins-valid-p (origins)
+  "True iff `origins` is a proper list where every element satisfies `idw-passkey-origin-valid-p`."
+  (declare (xargs :guard t :verify-guards t))
+  (cond
+    ((atom origins) (null origins))
+    (t (and (idw-passkey-origin-valid-p (car origins))
+            (idw-passkey-origins-valid-p (cdr origins))))))
+
+(defun idw-validate-passkey-rp-p (rp-id rp-name origins)
+  "Fail-closed WebAuthn Passkey RP validator: non-empty `rp-id`, non-empty `rp-name`, and non-empty `origins` list where every origin starts with `https://`, `http://localhost`, or `http://127.0.0.1`."
+  (declare (xargs :guard t :verify-guards t))
+  (if (and (stringp rp-id)
+           (> (length rp-id) 0)
+           (stringp rp-name)
+           (> (length rp-name) 0)
+           (consp origins)
+           (idw-passkey-origins-valid-p origins))
+      t
+      nil))
+
+(defun idw-string-in-list-p (needle haystack)
+  "True iff string `needle` appears in list `haystack`."
+  (declare (xargs :guard t :verify-guards t))
+  (cond
+    ((atom haystack) nil)
+    ((and (stringp (car haystack))
+          (equal (car haystack) needle))
+     t)
+    (t (idw-string-in-list-p needle (cdr haystack)))))
+
+(defun idw-external-provider-allowed-p (provider configured-providers assertion-verified-p)
+  "Fail-closed external login policy: `provider` must be a non-empty string present in `configured-providers` AND `assertion-verified-p` must be `t`."
+  (declare (xargs :guard t :verify-guards t))
+  (if (and (stringp provider)
+           (> (length provider) 0)
+           (string-listp configured-providers)
+           (idw-string-in-list-p provider configured-providers)
+           (equal assertion-verified-p t))
+      t
+      nil))
+
+(defun idw-cookie-max-age-valid-p (clear-p ttl-secs emitted-max-age-secs)
+  "Valid Set-Cookie Max-Age policy: `clear-p = t` requires `emitted-max-age-secs = 0`; `clear-p = nil` requires `ttl-secs > 0` and `emitted-max-age-secs = ttl-secs`."
+  (declare (xargs :guard t :verify-guards t))
+  (cond
+    ((not (booleanp clear-p)) nil)
+    (clear-p
+     (equal emitted-max-age-secs 0))
+    (t
+     (and (posp ttl-secs)
+          (equal emitted-max-age-secs ttl-secs)))))
+
+(defun idw-optional-nonempty-strings-p (items)
+  "True iff `items` is a proper list where each entry is either `nil` (omitted) or a non-empty string."
+  (declare (xargs :guard t :verify-guards t))
+  (cond
+    ((atom items) (null items))
+    (t (and (or (null (car items))
+                (and (stringp (car items))
+                     (> (length (car items)) 0)))
+            (idw-optional-nonempty-strings-p (cdr items))))))
+
+(defun idw-token-options-valid-p (providers lifespan-secs)
+  "Valid `TokenOptions` policy: every supplied provider name in `providers` is a non-empty string (omitted entries are `nil`) and `lifespan-secs` is non-negative."
+  (declare (xargs :guard t :verify-guards t))
+  (if (and (idw-optional-nonempty-strings-p providers)
+           (natp lifespan-secs))
+      t
+      nil))

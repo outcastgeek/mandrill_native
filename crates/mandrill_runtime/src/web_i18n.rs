@@ -17,9 +17,9 @@ use effect::{
     PreparedCleanupConfig, PreparedCleanupPool, PreparedIssueMemory, PreparedIssueMemoryCapacity,
     PreparedJsonArrayCapacity, PreparedJsonKind, PreparedJsonParserCapacity,
     PreparedJsonParserPool, PreparedJsonReaderPool, PreparedJsonValue, PreparedPanicConfig,
-    PreparedPanicPool, PreparedScopeLimits, PreparedScopedExecution, SchemaIssue, SchemaIssueKind,
-    SemaphoreMemory, effect, effect_from_result, effect_future, effect_scope, effect_sync,
-    effect_try_future, memory_write,
+    PreparedPanicPool, PreparedScopeLimits, PreparedScopedExecution, QueueError, SchemaIssue,
+    SchemaIssueKind, SemaphoreMemory, effect, effect_from_result, effect_future,
+    effect_scope, effect_sync, effect_try_future, effect_try_sync, memory_write,
 };
 use effect_server::Request;
 use effect_server::native::axum::body::Body;
@@ -28,21 +28,20 @@ use effect_server::native::http;
 use effect_server::partition_demand::layout_envelope;
 use effect_server_web::localization::{
     ArgumentList, CatalogDefinition, CatalogLimits, CatalogResource, CatalogRuntime,
-    CatalogSelection, Contract, CultureId, CultureSet, LocalizationError,
+    CatalogSelection, Contract, CultureId, CultureSet, LocalePreferences, LocalizationError,
     LocalizationRuntimeMemory, Message, MessageContract, MissingMessage, NamedArgument,
-    PinnedCatalog, PreparedCatalogGenerations, Template, negotiate_accept_language,
+    PinnedCatalog, PreferenceError, PreferencePolicy, PreferenceShutdown, PreferenceSubmission,
+    PreparedCatalogGenerations, PreparedLocalePreferences, Template, negotiate_accept_language,
 };
 use effect_server_web::{localization, message_arguments};
+use effect_tokio::TokioClock;
 use std::alloc::Layout;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::future::Future;
 use std::num::NonZeroUsize;
 use std::path::PathBuf;
-use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::task::{Context, Poll};
 use std::time::Duration;
 
 const I18N_SCOPE_LIMITS: PreparedScopeLimits = PreparedScopeLimits {
@@ -175,6 +174,32 @@ impl ValidatedI18nConfig {
     }
 }
 
+/// Parameters for resolving effective UI and formatting cultures with preference precedence.
+pub struct CultureResolveRequest<'a> {
+    pub user: &'a str,
+    pub accept_language: &'a str,
+    pub explicit_ui: &'a str,
+    pub explicit_fmt: &'a str,
+    pub default_locale: &'a str,
+}
+
+/// Snapshot of `LocalePreferences::status()` returned across C-ABI.
+pub struct LocalePreferenceStatus {
+    pub has_persisted: bool,
+    pub has_failure: bool,
+    pub user: String,
+    pub locale: String,
+}
+
+struct LivePreferencesActor {
+    prefs: LocalePreferences<String, MandrillStatus>,
+    submit_storage: EffectConstruction<MandrillRuntimeEnv, PreferenceError<MandrillStatus>>,
+    submit_execution: PreparedScopedExecution<PreferenceError<MandrillStatus>>,
+    run_frames: RunFrames,
+    close_signal: Cancellation,
+    join_handle: Option<TrackedTask>,
+}
+
 struct LiveCatalogActor {
     runtime: CatalogRuntime<MandrillCatalogFamily, MandrillRuntimeEnv>,
     version: Arc<AtomicU64>,
@@ -207,6 +232,8 @@ pub struct I18nSubsystem {
     state: MetadataLock<I18nInner>,
     generations: RegionalMap<u64, Arc<PublishedCatalog>>,
     staged: RegionalVec<(CultureId, String, Template)>,
+    prefs_actor: MetadataLock<Option<LivePreferencesActor>>,
+    persisted_prefs: Arc<RegionalMap<String, CultureId>>,
 }
 
 impl I18nSubsystem {
@@ -223,6 +250,8 @@ impl I18nSubsystem {
             }),
             generations: RegionalMap::new(),
             staged: RegionalVec::new(),
+            prefs_actor: MetadataLock::new(None),
+            persisted_prefs: Arc::new(RegionalMap::new()),
         }
     }
 
@@ -441,7 +470,171 @@ impl I18nSubsystem {
         .unwrap_or_else(|| default_locale.to_owned())
     }
 
+    /// Initialize a scoped `LocalePreferences` worker backed strictly by `REGION_WEB`.
+    pub fn init_preferences(
+        &self,
+        rt: &MandrillRuntimeInner,
+        buffered: u32,
+        maximum_offers: u32,
+        offer_deadline_ms: u64,
+    ) -> BridgeResult<()> {
+        let alloc = self.require_alloc()?;
+        if rt.memory.allocator(REGION_WEB).is_err() {
+            return Err((MandrillStatus::SubsystemDisabled, "REGION_WEB is disabled"));
+        }
+        let buffered_nz = usize::try_from(buffered)
+            .ok()
+            .and_then(NonZeroUsize::new)
+            .ok_or((MandrillStatus::InvalidConfig, "preferences buffered must be > 0"))?;
+        let offers_nz = usize::try_from(maximum_offers)
+            .ok()
+            .and_then(NonZeroUsize::new)
+            .ok_or((MandrillStatus::InvalidConfig, "preferences maximum_offers must be > 0"))?;
+        let policy = PreferencePolicy {
+            buffered: buffered_nz,
+            maximum_offers: offers_nz,
+            offer_deadline: Duration::from_millis(offer_deadline_ms),
+            shutdown: PreferenceShutdown::DiscardPending,
+        }
+        .validate()
+        .map_err(|e| map_i18n_err(&e))?;
+        let old = self.prefs_actor.with(Option::take);
+        if let Some(prev) = old {
+            stop_preferences_actor(&self.env, prev);
+        }
+        self.persisted_prefs.clear_and_release();
+        let writer_alloc = alloc
+            .try_clone()
+            .map_err(|e| (map_memory_status(e), "preferences allocator clone refused"))?;
+        let actor = open_preferences_actor(
+            rt,
+            policy,
+            Arc::clone(&self.persisted_prefs),
+            writer_alloc,
+            self.env.handle_capacity(),
+        )?;
+        self.prefs_actor.with(|slot| {
+            *slot = Some(actor);
+        });
+        Ok(())
+    }
+
+    /// Submit one immutable locale preference job through `LocalePreferences::submit`.
+    pub fn submit_preference(&self, user: &str, locale: &str) -> BridgeResult<bool> {
+        if user.trim().is_empty() {
+            return Err((MandrillStatus::InvalidArg, "preference user must not be empty"));
+        }
+        let culture = CultureId::parse_flexible(locale)
+            .map_err(|_| (MandrillStatus::InvalidArg, "invalid preference locale"))?;
+        let handle = self.prefs_actor.with(|slot| {
+            slot.as_ref().map(|a| {
+                (
+                    a.prefs.try_clone(),
+                    a.submit_storage.try_clone(),
+                    a.submit_execution.try_clone(),
+                    a.run_frames.try_clone(),
+                )
+            })
+        });
+        let Some((prefs_res, storage_res, exec_res, frames_res)) = handle else {
+            return Err((MandrillStatus::NotFound, "locale preferences not initialized"));
+        };
+        let prefs = prefs_res.map_err(|e| (map_memory_status(e), "preferences clone refused"))?;
+        let storage =
+            storage_res.map_err(|e| (map_memory_status(e), "preferences storage refused"))?;
+        let exec = exec_res.map_err(|e| (map_memory_status(e), "preferences execution refused"))?;
+        let frames = frames_res.map_err(|e| (map_memory_status(e), "preferences frames refused"))?;
+        let eff = prefs.submit(&storage, &exec, Arc::new(user.to_owned()), culture);
+        match self.env.block_on_with_frames(&eff, frames) {
+            Exit::Success(PreferenceSubmission::Accepted) => Ok(true),
+            Exit::Success(PreferenceSubmission::Busy) => Ok(false),
+            Exit::Fail(err) => Err(map_preference_err(&err)),
+            Exit::Interrupted => Err((MandrillStatus::Cancelled, "locale preference submit cancelled")),
+            Exit::Die(_) | Exit::FinalizationFailed(_) => {
+                Err((MandrillStatus::InternalDefect, "locale preference submit defect"))
+            }
+        }
+    }
+
+    /// Read protected last persisted job and retained writer failure via `LocalePreferences::status`.
+    pub fn preference_status(&self) -> BridgeResult<LocalePreferenceStatus> {
+        let prefs_opt = self
+            .prefs_actor
+            .with(|slot| slot.as_ref().map(|a| a.prefs.try_clone()));
+        let Some(prefs_res) = prefs_opt else {
+            return Err((MandrillStatus::NotFound, "locale preferences not initialized"));
+        };
+        let prefs = prefs_res.map_err(|e| (map_memory_status(e), "preferences clone refused"))?;
+        let status = prefs
+            .status()
+            .map_err(|e| (map_memory_status(e), "preferences status read refused"))?;
+        let (has_persisted, user, locale) = status.persisted.map_or_else(
+            || (false, String::new(), String::new()),
+            |job| (true, (*job.user).clone(), job.culture.canonical_bcp47()),
+        );
+        Ok(LocalePreferenceStatus {
+            has_persisted,
+            has_failure: status.failure.is_some(),
+            user,
+            locale,
+        })
+    }
+
+    /// Resolve effective UI and formatting cultures with explicit precedence:
+    /// explicit override > persisted user `LocalePreferences` > negotiated `Accept-Language` > default.
+    pub fn resolve_cultures(&self, req: &CultureResolveRequest<'_>) -> BridgeResult<(String, String)> {
+        let user_pref = self.lookup_user_preference(req.user);
+        let ui = if !req.explicit_ui.trim().is_empty() {
+            CultureId::parse_flexible(req.explicit_ui)
+                .map_err(|_| (MandrillStatus::InvalidArg, "invalid explicit UI locale"))?
+                .canonical_bcp47()
+        } else if let Some(pref) = &user_pref {
+            pref.canonical_bcp47()
+        } else {
+            let negotiated = self.negotiate_for_headers(req.accept_language, req.default_locale);
+            CultureId::parse_flexible(&negotiated)
+                .map_err(|_| (MandrillStatus::InvalidConfig, "invalid negotiated UI locale"))?
+                .canonical_bcp47()
+        };
+        let formatting = if !req.explicit_fmt.trim().is_empty() {
+            CultureId::parse_flexible(req.explicit_fmt)
+                .map_err(|_| (MandrillStatus::InvalidArg, "invalid explicit formatting locale"))?
+                .canonical_bcp47()
+        } else if let Some(pref) = &user_pref {
+            pref.canonical_bcp47()
+        } else {
+            ui.clone()
+        };
+        Ok((ui, formatting))
+    }
+
+    fn lookup_user_preference(&self, user: &str) -> Option<CultureId> {
+        let trimmed = user.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        if let Some(found) = self
+            .persisted_prefs
+            .get_with(&trimmed.to_owned(), Clone::clone)
+        {
+            return Some(found);
+        }
+        let prefs = self
+            .prefs_actor
+            .with(|slot| slot.as_ref().and_then(|a| a.prefs.try_clone().ok()))?;
+        let status = prefs.status().ok()?;
+        status
+            .persisted
+            .filter(|job| job.user.as_str() == trimmed)
+            .map(|job| job.culture)
+    }
+
     pub fn shutdown(&self) {
+        let prefs = self.prefs_actor.with(Option::take);
+        if let Some(actor) = prefs {
+            stop_preferences_actor(&self.env, actor);
+        }
+        self.persisted_prefs.clear_and_release();
         self.generations.clear_and_release();
         self.staged.clear_and_release();
         let actor = self.state.with(|st| {
@@ -1096,32 +1289,6 @@ fn build_sentinel_localization(
     .map_err(|e| map_i18n_err(&e))
 }
 
-struct ActorExitFuture<F, OnExit> {
-    run: Pin<Box<F>>,
-    on_exit: Option<OnExit>,
-    _inflight: crate::event_ring::InFlightGuard,
-}
-
-impl<F, OnExit> Future for ActorExitFuture<F, OnExit>
-where
-    F: Future,
-    OnExit: FnOnce(F::Output) + Unpin,
-{
-    type Output = ();
-
-    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
-        match self.run.as_mut().poll(cx) {
-            Poll::Pending => Poll::Pending,
-            Poll::Ready(exit) => {
-                if let Some(finish) = self.on_exit.take() {
-                    finish(exit);
-                }
-                Poll::Ready(())
-            }
-        }
-    }
-}
-
 fn await_actor_ready<H: Send + 'static>(
     env: &Arc<MandrillRuntimeEnv>,
     ready: &Deferred<H, (MandrillStatus, &'static str)>,
@@ -1175,6 +1342,71 @@ fn await_actor_ready<H: Send + 'static>(
     }
 }
 
+struct ActorGuardSpec<E> {
+    label: &'static str,
+    early_msg: &'static str,
+    cancel_msg: &'static str,
+    defect_msg: &'static str,
+    map_err: fn(&E) -> (MandrillStatus, &'static str),
+}
+
+fn spawn_i18n_actor_task<E, H>(
+    env: &Arc<MandrillRuntimeEnv>,
+    lifecycle: Effect<(), E, MandrillRuntimeEnv>,
+    actor_frames: RunFrames,
+    ready: &Deferred<H, (MandrillStatus, &'static str)>,
+    spec: &ActorGuardSpec<E>,
+) -> TrackedTask
+where
+    E: Send + 'static,
+    H: Send + 'static,
+{
+    let ActorGuardSpec {
+        label,
+        early_msg,
+        cancel_msg,
+        defect_msg,
+        map_err,
+    } = *spec;
+    let ready_err = ready.clone();
+    let (trace_hi, trace_lo, span_id) = env.current_trace_ids();
+    let inflight = crate::event_ring::InFlightGuard::begin_actor(
+        Arc::clone(env),
+        crate::event_ring::InFlightMeta {
+            op_id: env.next_actor_op_id(),
+            subsystem: "web",
+            label,
+            resource_id: 0,
+            trace_id_hi: trace_hi,
+            trace_id_lo: trace_lo,
+            span_id,
+        },
+    );
+    let env_task = Arc::clone(env);
+    env.spawn_tracked_handle(async move {
+        let _inflight = inflight;
+        let exit = effect! {
+            run_with_frames;
+            program: lifecycle,
+            environment: Arc::clone(&env_task),
+            frames: actor_frames,
+        }
+        .await;
+        let err = match exit {
+            Exit::Success(()) => (MandrillStatus::Closed, early_msg),
+            Exit::Fail(e) => map_err(&e),
+            Exit::Interrupted => (MandrillStatus::Cancelled, cancel_msg),
+            Exit::Die(d) => d
+                .memory_error()
+                .map_or((MandrillStatus::InternalDefect, defect_msg), |me| {
+                    (map_memory_status(me), defect_msg)
+                }),
+            Exit::FinalizationFailed(_) => (MandrillStatus::InternalDefect, defect_msg),
+        };
+        let _ = env_task.complete_deferred_now(&ready_err, Exit::Fail(err));
+    })
+}
+
 fn spawn_catalog_actor(
     env: &Arc<MandrillRuntimeEnv>,
     args: CatalogActorBuildArgs,
@@ -1216,42 +1448,19 @@ fn spawn_catalog_actor(
             .try_clone()
             .map_err(|e| (map_memory_status(e), "i18n close signal clone failed"))?,
     );
-    let env_task = Arc::clone(env);
-    let ready_err = ready.clone();
-    let (trace_hi, trace_lo, span_id) = env.current_trace_ids();
-    let inflight = crate::event_ring::InFlightGuard::begin_actor(
-        Arc::clone(env),
-        crate::event_ring::InFlightMeta {
-            op_id: env.next_actor_op_id(),
-            subsystem: "web",
+    let join_handle = spawn_i18n_actor_task(
+        env,
+        lifecycle,
+        actor_frames,
+        &ready,
+        &ActorGuardSpec {
             label: "i18n_catalog_actor",
-            resource_id: 0,
-            trace_id_hi: trace_hi,
-            trace_id_lo: trace_lo,
-            span_id,
+            early_msg: "i18n catalog actor closed early",
+            cancel_msg: "i18n catalog actor interrupted",
+            defect_msg: "i18n catalog actor defect",
+            map_err: map_i18n_err,
         },
     );
-    let run_fut = effect! {
-        run_with_frames;
-        program: lifecycle,
-        environment: Arc::clone(&env_task),
-        frames: actor_frames,
-    };
-    let join_handle = env.spawn_tracked_handle(ActorExitFuture {
-        run: Box::pin(run_fut),
-        on_exit: Some(move |exit| {
-            let err = match exit {
-                Exit::Success(()) => (MandrillStatus::Closed, "i18n catalog actor closed early"),
-                Exit::Fail(e) => map_i18n_err(&e),
-                Exit::Interrupted => (MandrillStatus::Cancelled, "i18n catalog actor interrupted"),
-                Exit::Die(_) | Exit::FinalizationFailed(_) => {
-                    (MandrillStatus::InternalDefect, "i18n catalog actor defect")
-                }
-            };
-            let _ = env_task.complete_deferred_now(&ready_err, Exit::Fail(err));
-        }),
-        _inflight: inflight,
-    });
     let runtime = match await_actor_ready(env, &ready) {
         Ok(rt_handle) => rt_handle,
         Err(err) => {
@@ -1363,6 +1572,331 @@ fn build_catalog_lifecycle(
 }
 
 fn stop_catalog_actor(env: &Arc<MandrillRuntimeEnv>, mut actor: LiveCatalogActor) {
+    let _ = actor.close_signal.request();
+    if let Some(join) = actor.join_handle.take() {
+        let timeout = Duration::from_millis(u64::from(env.policy.teardown_drain_timeout_ms));
+        env.join_task_sync(&join, timeout);
+    }
+    drop(actor);
+}
+
+const fn map_preference_err(err: &PreferenceError<MandrillStatus>) -> (MandrillStatus, &'static str) {
+    match err {
+        PreferenceError::Writer(_) => (MandrillStatus::IoError, "locale preference writer failed"),
+        PreferenceError::Queue(QueueError::Shutdown) => {
+            (MandrillStatus::Closed, "locale preference queue shut down")
+        }
+        PreferenceError::TimedOut => (MandrillStatus::Timeout, "locale preference offer timed out"),
+        PreferenceError::Admission(effect::AdmissionError::Full) => {
+            (MandrillStatus::NoSlot, "locale preference admission full")
+        }
+        PreferenceError::Admission(effect::AdmissionError::Closed) => {
+            (MandrillStatus::Closed, "locale preference admission closed")
+        }
+        PreferenceError::Admission(effect::AdmissionError::Overflow) => {
+            (MandrillStatus::InternalDefect, "locale preference admission overflow")
+        }
+        PreferenceError::Definition(e) => map_i18n_err(e),
+        PreferenceError::Memory(m) => (map_memory_status(*m), "locale preference memory refused"),
+    }
+}
+
+struct PrefScopeStorage {
+    prepared: PreparedLocalePreferences<String, MandrillStatus>,
+    storage: EffectConstruction<MandrillRuntimeEnv, PreferenceError<MandrillStatus>>,
+    execution: PreparedScopedExecution<PreferenceError<MandrillStatus>>,
+    run_frames: RunFrames,
+}
+
+fn prepare_preferences_scope(
+    memory: &PreparedMemory<'static>,
+    policy: PreferencePolicy,
+) -> BridgeResult<PrefScopeStorage> {
+    type PrefErr = PreferenceError<MandrillStatus>;
+    let map_mem = |e: MemoryError| (map_memory_status(e), "locale preferences REGION_WEB refused");
+    let base_layout = Layout::from_size_align(6144, 64)
+        .map_err(|_| (MandrillStatus::InvalidConfig, "invalid preferences frame layout"))?;
+    let layout = layout_envelope(&[base_layout, TokioClock::sleep_frame_layout()]).map_err(map_mem)?;
+    let recipes = memory.frames(REGION_WEB, 48, layout).map_err(map_mem)?;
+    let run_frames = RunFrames::new(
+        memory.frames(REGION_WEB, 96, layout).map_err(map_mem)?,
+        memory.frames(REGION_WEB, 32, layout).map_err(map_mem)?,
+    )
+    .and_then(|rf| rf.with_cancellation(memory, REGION_WEB, 24, 8))
+    .and_then(|rf| {
+        rf.with_child_cancellation_groups(
+            memory,
+            REGION_WEB,
+            24,
+            8,
+            NonZeroUsize::MIN.saturating_add(7),
+            NonZeroUsize::MIN.saturating_add(7),
+        )
+    })
+    .map_err(map_mem)?;
+    let queue_cleanup_slots = policy.maximum_offers.get().saturating_mul(2).saturating_add(16);
+    let queue_cleanup = PreparedCleanupConfig::new(
+        PreparedCleanupPool::<QueueError>::prepare(memory, REGION_WEB, queue_cleanup_slots, 8)
+            .map_err(map_mem)?,
+        memory
+            .frames(
+                REGION_WEB,
+                queue_cleanup_slots,
+                PreparedCleanupPool::<QueueError>::frame_layout(),
+            )
+            .map_err(map_mem)?,
+    );
+    let pref_cleanup = PreparedCleanupConfig::new(
+        PreparedCleanupPool::<PrefErr>::prepare(memory, REGION_WEB, 16, 8).map_err(map_mem)?,
+        memory
+            .frames(REGION_WEB, 16, PreparedCleanupPool::<PrefErr>::frame_layout())
+            .map_err(map_mem)?,
+    );
+    let pref_panic_cfg = PreparedPanicConfig {
+        slots: policy
+            .maximum_offers
+            .get()
+            .saturating_mul(6)
+            .saturating_add(policy.buffered.get())
+            .saturating_add(16),
+        bytes_per_message: Bytes::new(128),
+        overflow: PanicMessageOverflow::Utf8Prefix,
+    };
+    let panics = PreparedPanicPool::prepare(memory, REGION_WEB, pref_panic_cfg).map_err(map_mem)?;
+    let prepared = PreparedLocalePreferences::<String, MandrillStatus>::prepare(
+        memory,
+        REGION_WEB,
+        policy,
+        NonZeroUsize::MIN,
+        &queue_cleanup,
+        &panics,
+    )
+    .map_err(map_mem)?;
+    let pool = effect_scope! {
+        prepare_pool;
+        memory: memory,
+        metadata: REGION_WEB,
+        scopes: 8,
+        limits: I18N_SCOPE_LIMITS,
+        callbacks: memory.frames(REGION_WEB, 16, layout).map_err(map_mem)?,
+        cleanup: pref_cleanup,
+        panic_diagnostics: panics,
+    }
+    .map_err(map_mem)?;
+    let execution = effect_scope! {
+        prepare_execution;
+        scopes: &pool,
+        frames: &run_frames,
+    }
+    .map_err(map_mem)?;
+    let storage = effect! {
+        construction;
+        pool: &recipes,
+        on_capacity: PreferenceError::Memory,
+    }
+    .map_err(map_mem)?;
+    Ok(PrefScopeStorage {
+        prepared,
+        storage,
+        execution,
+        run_frames,
+    })
+}
+
+fn open_preferences_actor(
+    rt: &MandrillRuntimeInner,
+    policy: PreferencePolicy,
+    persisted_prefs: Arc<RegionalMap<String, CultureId>>,
+    writer_alloc: RegionAllocator<'static>,
+    handle_cap: usize,
+) -> BridgeResult<LivePreferencesActor> {
+    let map_mem = |e: MemoryError| (map_memory_status(e), "locale preferences clone refused");
+    let bundle = prepare_preferences_scope(&rt.memory, policy)?;
+    let submit_storage = bundle.storage.try_clone().map_err(map_mem)?;
+    let submit_execution = bundle.execution.try_clone().map_err(map_mem)?;
+    let actor_frames = bundle.run_frames.try_clone().map_err(map_mem)?;
+    let ready = Deferred::<
+        LocalePreferences<String, MandrillStatus>,
+        (MandrillStatus, &'static str),
+    >::new();
+    let close_signal = Cancellation::try_new().map_err(map_mem)?;
+    let lifecycle = build_preferences_lifecycle(
+        PrefLifecycleInputs {
+            prepared: bundle.prepared,
+            storage: bundle.storage,
+            persisted_prefs,
+            writer_alloc,
+            handle_cap,
+        },
+        &bundle.execution,
+        ready.clone(),
+        close_signal.try_clone().map_err(map_mem)?,
+    );
+    let join_handle = spawn_i18n_actor_task(
+        &rt.env,
+        lifecycle,
+        actor_frames,
+        &ready,
+        &ActorGuardSpec {
+            label: "i18n_preferences_actor",
+            early_msg: "locale preferences actor exited early",
+            cancel_msg: "locale preferences actor interrupted",
+            defect_msg: "locale preferences actor defect",
+            map_err: map_preference_err,
+        },
+    );
+    let prefs = match await_actor_ready(&rt.env, &ready) {
+        Ok(p) => p,
+        Err(err) => {
+            let _ = close_signal.request();
+            let timeout = Duration::from_millis(u64::from(rt.env.policy.teardown_drain_timeout_ms));
+            rt.env.join_task_sync(&join_handle, timeout);
+            return Err(err);
+        }
+    };
+    Ok(LivePreferencesActor {
+        prefs,
+        submit_storage,
+        submit_execution,
+        run_frames: bundle.run_frames,
+        close_signal,
+        join_handle: Some(join_handle),
+    })
+}
+
+struct PrefLifecycleInputs {
+    prepared: PreparedLocalePreferences<String, MandrillStatus>,
+    storage: EffectConstruction<MandrillRuntimeEnv, PreferenceError<MandrillStatus>>,
+    persisted_prefs: Arc<RegionalMap<String, CultureId>>,
+    writer_alloc: RegionAllocator<'static>,
+    handle_cap: usize,
+}
+
+fn hold_preferences_handle(
+    prefs: &LocalePreferences<String, MandrillStatus>,
+    ready: Deferred<LocalePreferences<String, MandrillStatus>, (MandrillStatus, &'static str)>,
+    close_signal: Option<Cancellation>,
+) -> Effect<(), PreferenceError<MandrillStatus>, MandrillRuntimeEnv> {
+    let cloned = prefs.try_clone();
+    effect_future! {
+        exit_with_context;
+        body: move |env: Arc<MandrillRuntimeEnv>, _ctx| {
+            let ready = ready.clone();
+            let close_signal = close_signal.as_ref().and_then(|c| c.try_clone().ok());
+            let cloned = cloned
+                .as_ref()
+                .map_err(|e| *e)
+                .and_then(LocalePreferences::try_clone);
+            async move {
+                match cloned {
+                    Ok(h) => {
+                        let _ = env.complete_deferred_now(&ready, Exit::Success(h));
+                        if let Some(cancel) = close_signal {
+                            let _ = cancel.cancelled().await;
+                        }
+                        Exit::Success(())
+                    }
+                    Err(e) => {
+                        let _ = env.complete_deferred_now(
+                            &ready,
+                            Exit::Fail((
+                                map_memory_status(e),
+                                "locale preferences clone failed",
+                            )),
+                        );
+                        Exit::Fail(PreferenceError::Memory(e))
+                    }
+                }
+            }
+        },
+    }
+}
+
+fn build_preferences_lifecycle(
+    args: PrefLifecycleInputs,
+    execution: &PreparedScopedExecution<PreferenceError<MandrillStatus>>,
+    ready: Deferred<LocalePreferences<String, MandrillStatus>, (MandrillStatus, &'static str)>,
+    close_signal: Cancellation,
+) -> Effect<(), PreferenceError<MandrillStatus>, MandrillRuntimeEnv> {
+    let outer_storage = args.storage.try_clone();
+    let inputs = MetadataLock::new(Some(args));
+    let Ok(outer_storage) = outer_storage else {
+        return effect_from_result! {
+            once;
+            result: Err(PreferenceError::Memory(MemoryError::NoSlot)),
+        };
+    };
+    effect_scope! {
+        storage: &outer_storage,
+        execution: execution,
+        body: move |scope| {
+            let ready = ready.clone();
+            let close_signal = close_signal.try_clone().ok();
+            let Some(inp) = inputs.with(Option::take) else {
+                return effect_from_result! {
+                    once;
+                    result: Err(PreferenceError::Memory(MemoryError::Busy)),
+                };
+            };
+            let bind_storage = match inp.storage.try_clone() {
+                Ok(s) => s,
+                Err(e) => {
+                    return effect_from_result! {
+                        once;
+                        storage: &inp.storage,
+                        result: Err(PreferenceError::Memory(e)),
+                    };
+                }
+            };
+            let persisted = inp.persisted_prefs;
+            let writer_alloc = inp.writer_alloc;
+            let cap = inp.handle_cap;
+            let writer = move |user: Arc<String>, culture: CultureId| {
+                let persisted = Arc::clone(&persisted);
+                let alloc_res = writer_alloc.try_clone();
+                effect_try_sync! {
+                    once;
+                    body: move || {
+                        let alloc = alloc_res.map_err(map_memory_status)?;
+                        let _ = persisted
+                            .insert_in(
+                                &alloc,
+                                cap,
+                                (*user).clone(),
+                                culture,
+                                "locale preferences regional map full",
+                            )
+                            .map_err(|(st, _)| st)?;
+                        Ok(())
+                    },
+                    on_error: core::convert::identity,
+                }
+            };
+            let acquired = LocalePreferences::scoped_prepared(
+                &inp.storage,
+                scope,
+                inp.prepared,
+                |a: &String, b: &String| a == b,
+                writer,
+                core::convert::identity,
+            );
+            effect! {
+                bind;
+                storage: &bind_storage,
+                program: acquired,
+                body: move |prefs| {
+                    hold_preferences_handle(
+                        &prefs,
+                        ready.clone(),
+                        close_signal.as_ref().and_then(|c| c.try_clone().ok()),
+                    )
+                },
+            }
+        },
+    }
+}
+
+fn stop_preferences_actor(env: &Arc<MandrillRuntimeEnv>, mut actor: LivePreferencesActor) {
     let _ = actor.close_signal.request();
     if let Some(join) = actor.join_handle.take() {
         let timeout = Duration::from_millis(u64::from(env.policy.teardown_drain_timeout_ms));

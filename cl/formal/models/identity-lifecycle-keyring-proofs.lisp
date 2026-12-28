@@ -877,3 +877,71 @@
                             (limit limit)))
            :in-theory (disable scoped-page-respects-limit
                                idw-filter-scoped-page))))
+
+;;; ===========================================================================
+;;; Part 7: Fail-Closed External Login, Passkey RP, Cookie Max-Age & Token Policy
+;;; ===========================================================================
+
+(defthm idw-external-unconfigured-always-denied
+  (and (equal (mandrill-formal-kernels::idw-external-provider-allowed-p
+               provider nil assertion-verified-p)
+              nil)
+       (implies (not (mandrill-formal-kernels::idw-string-in-list-p
+                      provider configured-providers))
+                (equal (mandrill-formal-kernels::idw-external-provider-allowed-p
+                        provider configured-providers assertion-verified-p)
+                       nil))))
+
+(defthm idw-external-unsigned-always-denied
+  (and (equal (mandrill-formal-kernels::idw-external-provider-allowed-p
+               provider configured-providers nil)
+              nil)
+       (implies (not (equal assertion-verified-p t))
+                (equal (mandrill-formal-kernels::idw-external-provider-allowed-p
+                        provider configured-providers assertion-verified-p)
+                       nil))))
+
+(defthm idw-passkey-empty-origins-rejected
+  (and (equal (mandrill-formal-kernels::idw-validate-passkey-rp-p rp-id rp-name nil)
+              nil)
+       (implies (not (consp origins))
+                (equal (mandrill-formal-kernels::idw-validate-passkey-rp-p
+                        rp-id rp-name origins)
+                       nil))
+       (equal (mandrill-formal-kernels::idw-validate-passkey-rp-p
+               "example.com" "Example" (list "https://example.com"))
+              t)
+       (equal (mandrill-formal-kernels::idw-validate-passkey-rp-p
+               "localhost" "Local" (list "http://localhost:8080"))
+              t)
+       (equal (mandrill-formal-kernels::idw-validate-passkey-rp-p
+               "127.0.0.1" "Loopback" (list "http://127.0.0.1:8080"))
+              t)
+       (equal (mandrill-formal-kernels::idw-validate-passkey-rp-p
+               "example.com" "Example" (list "http://example.com"))
+              nil)))
+
+(defthm idw-cookie-clear-always-zero-max-age
+  (and (iff (mandrill-formal-kernels::idw-cookie-max-age-valid-p t ttl-secs emitted-max-age-secs)
+            (equal emitted-max-age-secs 0))
+       (implies (not (equal emitted-max-age-secs 0))
+                (equal (mandrill-formal-kernels::idw-cookie-max-age-valid-p
+                        t ttl-secs emitted-max-age-secs)
+                       nil))))
+
+(defthm idw-cookie-active-emits-ttl-max-age
+  (and (iff (mandrill-formal-kernels::idw-cookie-max-age-valid-p nil ttl-secs emitted-max-age-secs)
+            (and (posp ttl-secs)
+                 (equal emitted-max-age-secs ttl-secs)))
+       (implies (posp ttl-secs)
+                (equal (mandrill-formal-kernels::idw-cookie-max-age-valid-p
+                        nil ttl-secs ttl-secs)
+                       t))
+       (equal (mandrill-formal-kernels::idw-cookie-max-age-valid-p nil 0 emitted-max-age-secs)
+              nil)))
+
+(defthm idw-token-options-rejects-empty-or-negative
+  (and (equal (mandrill-formal-kernels::idw-token-options-valid-p nil 0) t)
+       (equal (mandrill-formal-kernels::idw-token-options-valid-p (list "Default" nil "Email") 3600) t)
+       (equal (mandrill-formal-kernels::idw-token-options-valid-p (list "") 3600) nil)
+       (equal (mandrill-formal-kernels::idw-token-options-valid-p (list "Default") -1) nil)))

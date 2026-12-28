@@ -20,21 +20,21 @@ use crate::otel::OtelState;
 use crate::runtime::{Either, MandrillRuntimeEnv, MandrillRuntimeInner, TrackedTask, race_futures};
 use crate::tokio_ops::{await_with_prepared_timeout, map_clock_err};
 use effect::memory::{
-    Bytes as MemBytes, FramePool, MemoryError, MetadataLock, PreparedMemory, RegionAllocator,
-    RunFrames,
+    Admission, Buffer, Bytes as MemBytes, CapacityUnit, FramePool, MemoryError, MetadataLock,
+    PreparedMemory, RegionAllocator, ResourceCapacity, RunFrames,
 };
 use effect::{
     AsyncQueue, Cancellation, Deferred, Effect, EffectConstruction, EffectEnvironment, Exit,
-    Logger, PanicMessageOverflow, PreparedCleanupConfig, PreparedCleanupPool,
+    Logger, PanicMessageOverflow, PreparedCleanupConfig, PreparedCleanupPool, PreparedDeferred,
     PreparedJsonWriterCapacity, PreparedJsonWriterPool, PreparedPanicConfig, PreparedPanicPool,
     PreparedScopedExecution, PreparedSemaphore, QueueCapacity, QueueError, QueueShutdown,
     ResourceValue, SpanOutcome, Tracer, WebSocketConnection, WebSocketError, WebSocketLimits,
     WebSocketMemory, WebSocketMemoryCapacity, WebSocketMessage, WebSocketMetadataCapacity,
     WebSocketMetadataMemory, WebSocketReceive, effect, effect_future, effect_map,
-    effect_map_error, effect_recover, effect_scope, effect_sync, effect_try_future,
-    effect_try_sync,
+    effect_map_error, effect_recover, effect_scope, effect_sync, effect_try_blocking,
+    effect_try_future, effect_try_sync,
 };
-use effect_otel::server::{RequestHooks, RequestObservation, RequestSpan};
+use effect_otel::server::{PreparedRequestSpan, RequestHooks, RequestObservation};
 use effect_otel::{KeyValue, Level, NativeError, Otel, OtelBackend, Propagation, otel};
 use effect_server::native::axum::Router as AxumRouter;
 use effect_server::native::axum::body::{Body, to_bytes};
@@ -42,26 +42,27 @@ use effect_server::native::bytes::Bytes;
 use effect_server::native::headers::ETag;
 use effect_server::native::http::header::{
     ACCEPT_RANGES, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, HeaderName, HeaderValue, IF_RANGE,
-    RANGE,
+    RANGE, SET_COOKIE,
 };
 use effect_server::native::http::{self, HeaderMap, Method, StatusCode, Version};
 use effect_server::native::tower::Service;
 use effect_server::partition_demand::{
-    fixed_index_demand, fixed_vector_demand, frame_pool_demand, layout_envelope,
-    prepared_cleanup_pool_demand, prepared_panic_pool_demand, run_frames_demand,
+    PartitionDemand, fixed_index_demand, fixed_vector_demand, frame_pool_demand, layout_envelope,
+    prepared_cleanup_pool_demand, prepared_panic_pool_demand, run_frames_demand, slot_pool_demand,
 };
 use effect_server::{
     BodyLimit, BodyOutcome, BodyPolicy, BodyStatus, ByteRangeOutcome, ConditionalOutcome,
     HasRequest, HasTokio, HostPolicy, HttpMethodSet, HttpProtocols, MultipartPolicy,
-    PreparedBodyChannelCapacity, PreparedHostCapacity, PreparedHostExecutionDemand,
-    PreparedHostResult, PreparedHttp1Limits, PreparedHttp2Limits, PreparedHttp2ResetLimits,
-    PreparedHttpLimits, PreparedHttpTimeouts, PreparedNativeBytesCapacity, PreparedNativeBytesPool,
-    PreparedRequestControlCapacity, PreparedRequestStorageCapacity, PreparedRequestStoragePool,
-    PreparedResponseHeadersPool, PreparedResponseLimits, PreparedServer, Reply, Request,
-    RequestCompletion, ResourceValidators, ResponseHeaders, Route, Router, RoutingRequest, Server,
-    ServerError, ServerHost, ServerPolicy, SsePolicy, StaticOverloadReply, UpgradeSlot,
-    WebSocketOptions, WebSocketPolicy, WebSocketUpgradeMemory, endpoint, reply,
-    resolve_single_byte_range, route, router, server, stream,
+    PreparedBodyChannelCapacity, PreparedEndpointBytePools, PreparedHostCapacity,
+    PreparedHostExecutionDemand, PreparedHostResult, PreparedHttp1Limits, PreparedHttp2Limits,
+    PreparedHttp2ResetLimits, PreparedHttpLimits, PreparedHttpTimeouts,
+    PreparedNativeBytesCapacity, PreparedNativeBytesPool, PreparedRequestControlCapacity,
+    PreparedRequestStorageCapacity, PreparedRequestStoragePool, PreparedResponseHeadersPool,
+    PreparedResponseLimits, PreparedServer, Reply, Request, RequestCompletion, ResourceValidators,
+    ResponseHeaders, Route, Router, RoutingRequest, Server, ServerError, ServerHost, ServerPolicy,
+    SsePolicy, StaticOverloadReply, UpgradeSlot, WebSocketOptions, WebSocketPolicy,
+    WebSocketUpgradeMemory, endpoint, reply, resolve_single_byte_range, route, router, server,
+    stream,
 };
 use effect_tokio::{TokioBlocking, TokioClock, TokioTasks};
 use std::alloc::Layout;
@@ -87,6 +88,10 @@ const MIN_ROUTE_CAPACITY: usize = 256;
 const MIN_HTTP2_MAX_FRAME_BYTES: u32 = 16_384;
 /// Maximum HTTP/2 max frame size per RFC 9113 §4.2.
 const MAX_HTTP2_MAX_FRAME_BYTES: u32 = 16_777_215;
+/// Per-slot regional byte capacity for `PreparedEndpointBytePools` output buffers in `REGION_SERVER`.
+const ENDPOINT_OUTPUT_BUFFER_BYTES: usize = 4_096;
+/// Per-slot regional byte capacity for `PreparedEndpointBytePools` response-header buffers in `REGION_SERVER`.
+const ENDPOINT_RESPONSE_HEADER_BUFFER_BYTES: usize = 2_048;
 
 /// Request context passed to `WebRequestHooks` for checked transport security, CORS, `ETag`,
 /// compression, and output-cache processing.
@@ -128,6 +133,17 @@ pub trait WebRequestHooks: Send + Sync + 'static {
     fn apply_response_headers(&self, ctx: &WebResponseContext<'_>, response: &mut http::Response<Body>);
     /// Configured maximum request body bytes (from `MandrillWebSecurityConfig::max_body_bytes`).
     fn max_body_bytes(&self) -> usize;
+    /// Optional hook allowing `effect_server_web` (e.g., `StaticAssets::native()` / `ServeDir`)
+    /// to mount native routes onto the single authoritative `effect_server` `AxumRouter`
+    /// without duplicating routers.
+    fn mount_extra_routes(&self, router: AxumRouter) -> AxumRouter {
+        router
+    }
+    /// Monotonic version counter bumped whenever `mount_extra_routes` changes so cached
+    /// synthetic routers rebuild automatically.
+    fn extra_routes_version(&self) -> u64 {
+        0
+    }
 }
 
 /// Parameters for `ServerState::reverse_route_full`.
@@ -186,12 +202,27 @@ struct RequestMetaExt {
 struct WsConnIdExt(u64);
 
 /// Extension carried by in-process synthetic requests through the single `effect_server` pipeline.
-#[derive(Clone)]
-struct SynthRequestExt {
+struct SynthRequestExtInner {
     req_id: u64,
-    ready_gate: Deferred<(), ()>,
-    on_exit_gate: Deferred<(), ()>,
+    ready_gate: PreparedDeferred<(), ()>,
+    on_exit_gate: PreparedDeferred<(), ()>,
     entered_boundary: Arc<AtomicBool>,
+}
+
+#[derive(Clone)]
+struct SynthRequestExt(Arc<SynthRequestExtInner>);
+
+impl std::ops::Deref for SynthRequestExt {
+    type Target = SynthRequestExtInner;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl SynthRequestExt {
+    fn try_clone(&self) -> Self {
+        self.clone()
+    }
 }
 
 /// Validated request-queue parameters for `PreparedServer::with_request_queue`.
@@ -620,6 +651,37 @@ where
     }
 }
 
+/// Await a regional `PreparedDeferred<(), ()>` synchronously under a `PreparedTokioClock` deadline
+/// strictly via typed `Effect` execution (`effect_try_future!` + `MandrillRuntimeEnv::block_on_framed`).
+fn await_prepared_deferred_bounded(
+    env: &Arc<MandrillRuntimeEnv>,
+    deferred: &PreparedDeferred<(), ()>,
+    limit: Duration,
+) -> Result<(), MandrillStatus> {
+    if env.cancellation.is_requested() {
+        return Err(MandrillStatus::Cancelled);
+    }
+    let wait = deferred.wait().map_err(map_memory_status)?;
+    let sleep = env
+        .prepared_clock
+        .reserve_sleep(limit)
+        .map_err(|e| map_clock_err(&e))?;
+    let timer_cancel = env.cancellation.try_clone().map_err(map_memory_status)?;
+    let eff: Effect<(), MandrillStatus, MandrillRuntimeEnv> = effect_try_future! {
+        once;
+        body: move |_cancel| async move {
+            await_with_prepared_timeout(wait, sleep, timer_cancel).await
+        },
+        on_error: core::convert::identity,
+    };
+    match env.block_on_framed(&eff).map_err(map_memory_status)? {
+        Exit::Success(()) => Ok(()),
+        Exit::Fail(st) => Err(st),
+        Exit::Interrupted => Err(MandrillStatus::Cancelled),
+        Exit::Die(_) | Exit::FinalizationFailed(_) => Err(MandrillStatus::InternalDefect),
+    }
+}
+
 impl WsConfig {
     fn from_abi(raw: &MandrillWsOptions, protocols: &[&str]) -> BridgeResult<Self> {
         let read_buffer_bytes = parse_nonzero(raw.read_buffer_bytes, "read_buffer_bytes must be >= 1")?;
@@ -932,6 +994,7 @@ enum ClResponse {
         content_type: String,
         body: Bytes,
         trailers: HeaderMap,
+        cookies: Vec<HeaderValue>,
     },
     Stream {
         status: StatusCode,
@@ -1050,6 +1113,7 @@ trait HttpServerEnv:
     ) -> Result<Arc<Self>, MemoryError>;
 
     fn install_otel_hooks(
+        _mem: &PreparedMemory<'static>,
         _storage: &EffectConstruction<Self, HttpBridgeError>,
         srv: Server<HttpBridgeError, Self>,
         _propagation: Option<Propagation>,
@@ -1099,12 +1163,13 @@ impl HttpServerEnv for OtelServerEnv {
     }
 
     fn install_otel_hooks(
+        mem: &PreparedMemory<'static>,
         storage: &EffectConstruction<Self, HttpBridgeError>,
         srv: Server<HttpBridgeError, Self>,
         propagation: Option<Propagation>,
     ) -> BridgeResult<Server<HttpBridgeError, Self>> {
         if let Some(prop) = propagation {
-            install_otel_server_hooks(storage, srv, prop)
+            install_otel_server_hooks(mem, storage, srv, prop)
         } else {
             Ok(srv)
         }
@@ -1115,6 +1180,7 @@ struct LiveServer {
     host: ServerHost,
     mounted_router: AxumRouter,
     routes_version: u64,
+    extra_routes_version: u64,
     otel_active: bool,
     port: u16,
     synth_dispatched: usize,
@@ -1142,7 +1208,7 @@ struct SharedServerCore {
     active_streams: RegionalHandleTable<AsyncQueue<StreamItem>>,
     active_ws: RegionalHandleTable<AsyncQueue<OutboundWsCmd>>,
     synthetic_responses: RegionalHandleTable<SettledSyntheticResponse>,
-    synthetic_pending: RegionalHandleTable<Deferred<(), ()>>,
+    synthetic_pending: RegionalHandleTable<PreparedDeferred<(), ()>>,
     synthetic_tasks: RegionalHandleTable<TrackedTask>,
     next_req_id: AtomicU64,
     bound_port: AtomicU64,
@@ -1228,12 +1294,21 @@ enum StreamStep {
     Eof,
 }
 
-struct OpenFileReplyArgs<'a> {
-    file: std::fs::File,
-    method: &'a Method,
-    req_headers: &'a HeaderMap,
-    content_type: &'a str,
-    headers: Vec<(String, String)>,
+enum ResolvedFileReply {
+    LivePath(PathBuf),
+    Buffered {
+        status_code: StatusCode,
+        length: u64,
+        start: u64,
+        end: u64,
+        partial: bool,
+        body: Bytes,
+    },
+    Unsatisfiable {
+        length: u64,
+    },
+    BadRange,
+    IoError,
 }
 
 struct ActiveRequestBuildArgs<'a> {
@@ -1642,7 +1717,8 @@ impl SharedServerCore {
         if self.shutting_down.load(Ordering::Acquire) {
             return Err(StatusCode::SERVICE_UNAVAILABLE);
         }
-        let synth = req.with_extensions(|ext| ext.get::<SynthRequestExt>().cloned());
+        let synth =
+            req.with_extensions(|ext| ext.get::<SynthRequestExt>().map(SynthRequestExt::try_clone));
         let req_id = synth
             .as_ref()
             .map_or_else(|| self.next_req_id.fetch_add(1, Ordering::Relaxed), |s| s.req_id);
@@ -1727,7 +1803,7 @@ impl SharedServerCore {
                     body: move |_cancel| async move {
                         let _guard = live_guard;
                         let outcome = if let Some(s) = synth {
-                            let _ = core.env.complete_deferred_now(&s.ready_gate, Exit::Success(()));
+                            let _ = s.ready_gate.publish_now(Exit::Success(()));
                             let c = core.reserve_request_cancel(&req)?;
                             match race_futures(
                                 core.env.await_deferred(&responder, c),
@@ -1910,34 +1986,63 @@ fn settle_cl_reply_effect<R: HttpServerEnv>(
     info: Arc<RequestReplyMeta>,
     settled: Result<(u64, ClResponse), StatusCode>,
 ) -> Effect<Reply<HttpBridgeError, R>, HttpBridgeError, R> {
-    effect_try_future! {
-        once;
-        body: move |_cancel| async move {
-            let (req_id, mut cl_resp) = match settled {
-                Ok(pair) => pair,
-                Err(status) => {
-                    return Ok(reply! {
-                        native(build_native_bytes_response(status, &[], "", Bytes::new()))
-                    });
+    let (req_id, cl_resp) = match settled {
+        Ok(pair) => pair,
+        Err(status) => return native_status_reply_effect(status),
+    };
+    match cl_resp {
+        ClResponse::Bytes { status, headers, content_type, body, trailers, cookies } => {
+            if let Some(h) = hooks && trailers.is_empty() && cookies.is_empty() {
+                effect_try_future! {
+                    once;
+                    body: move |_cancel| async move {
+                        let (mut status, mut headers, mut body) = (status, headers, body);
+                        let ctx = WebResponseContext {
+                            nonce: &info.nonce,
+                            method: &info.method,
+                            path: &info.path,
+                            query: info.query.as_deref(),
+                            req_headers: &info.headers,
+                            peer_addr: info.peer_addr,
+                        };
+                        h.postprocess_finite_response(
+                            &ctx,
+                            &mut status,
+                            &mut headers,
+                            &content_type,
+                            &mut body,
+                        )
+                        .await;
+                        Ok(build_bytes_reply(status, headers, &content_type, body, trailers, cookies))
+                    },
+                    on_error: core::convert::identity,
                 }
-            };
-            if let Some(h) = &hooks
-                && let ClResponse::Bytes { status, headers, content_type, body, trailers } = &mut cl_resp
-                && trailers.is_empty()
-            {
-                let ctx = WebResponseContext {
-                    nonce: &info.nonce,
-                    method: &info.method,
-                    path: &info.path,
-                    query: info.query.as_deref(),
-                    req_headers: &info.headers,
-                    peer_addr: info.peer_addr,
-                };
-                h.postprocess_finite_response(&ctx, status, headers, content_type, body).await;
+            } else {
+                effect_sync! {
+                    once;
+                    body: move || build_bytes_reply(status, headers, &content_type, body, trailers, cookies),
+                }
             }
-            Ok(build_reply_from_cl(core, req_id, cl_resp, &info.method, &info.headers, info.is_synthetic))
-        },
-        on_error: core::convert::identity,
+        }
+        ClResponse::Stream { status, flags, headers, content_type, rx } => {
+            effect_sync! {
+                once;
+                body: move || build_stream_reply(core, req_id, status, flags, headers, &content_type, rx),
+            }
+        }
+        ClResponse::File { path, opened_file, content_type, headers } => {
+            if let Some(file) = opened_file {
+                resolve_open_file_reply_effect::<R>(&core, file, path, info, content_type, headers)
+            } else {
+                effect_sync! {
+                    once;
+                    body: move || {
+                        let media = resolve_media_header(&content_type, "application/octet-stream");
+                        append_extra_headers(reply! { file_path(path, media) }, headers)
+                    },
+                }
+            }
+        }
     }
 }
 
@@ -1974,40 +2079,119 @@ fn append_extra_headers<R: HttpServerEnv>(
     rep
 }
 
-fn read_open_file_range(
-    file: &mut std::fs::File,
-    method: &Method,
-    start: u64,
-    span: usize,
-) -> Option<Bytes> {
-    if *method == Method::HEAD {
-        return Some(Bytes::new());
+fn build_bytes_reply<R: HttpServerEnv>(
+    status: StatusCode,
+    headers: Vec<(String, String)>,
+    content_type: &str,
+    body: Bytes,
+    trailers: HeaderMap,
+    cookies: Vec<HeaderValue>,
+) -> Reply<HttpBridgeError, R> {
+    let Ok(bs) = BodyStatus::new(status) else {
+        let mut resp = build_native_bytes_response(status, &headers, content_type, body);
+        for cookie in cookies {
+            resp.headers_mut().append(SET_COOKIE, cookie);
+        }
+        return reply! { native(resp) };
+    };
+    let media = resolve_media_header(content_type, "application/octet-stream");
+    let rep = if trailers.is_empty() {
+        reply! { status(bs), bytes(body, media) }
+    } else {
+        let body_prog = stream! {
+            body |writer| {
+                let body = body.clone();
+                let trailers = trailers.clone();
+                if !body.is_empty() {
+                    stream! { write; writer: writer, bytes: body }?;
+                }
+                writer.trailers(trailers)?;
+                ()
+            }
+        };
+        reply! { status(bs), stream(body_prog, media) }
+    };
+    let mut rep = apply_reply_headers(rep, headers, content_type);
+    for cookie in cookies {
+        rep = reply! { append_header(SET_COOKIE, cookie), source(rep) };
     }
-    let mut buf = vec![0_u8; span];
-    if span > 0 && (file.seek(SeekFrom::Start(start)).is_err() || file.read_exact(&mut buf).is_err()) {
-        return None;
-    }
-    Some(Bytes::from(buf))
+    rep
 }
 
-fn build_open_file_reply<R: HttpServerEnv>(args: OpenFileReplyArgs<'_>) -> Reply<HttpBridgeError, R> {
-    let OpenFileReplyArgs { mut file, method, req_headers, content_type, headers } = args;
+fn resolve_open_file_blocking(
+    mut file: std::fs::File,
+    path: PathBuf,
+    info: &RequestReplyMeta,
+    alloc: Option<&RegionAllocator<'static>>,
+    max_body_bytes: usize,
+) -> ResolvedFileReply {
+    if !info.is_synthetic && path.exists() {
+        drop(file);
+        return ResolvedFileReply::LivePath(path);
+    }
     let Ok(meta) = file.metadata() else {
-        return reply! { native(build_native_bytes_response(StatusCode::INTERNAL_SERVER_ERROR, &[], "", Bytes::new())) };
+        return ResolvedFileReply::IoError;
     };
     let length = meta.len();
-    let media = resolve_media_header(content_type, "application/octet-stream");
-    let range_outcome = if *method == Method::GET {
-        resolve_single_byte_range(req_headers.get(RANGE), req_headers.get(IF_RANGE), None, None, length)
+    let range_outcome = if info.method == Method::GET {
+        resolve_single_byte_range(
+            info.headers.get(RANGE),
+            info.headers.get(IF_RANGE),
+            None,
+            None,
+            length,
+        )
     } else {
         Ok(ByteRangeOutcome::Full)
     };
     let (status_code, start, end, partial) = match range_outcome {
         Ok(ByteRangeOutcome::Full) => (StatusCode::OK, 0_u64, length, false),
-        Ok(ByteRangeOutcome::Partial { start, end_inclusive }) => {
-            (StatusCode::PARTIAL_CONTENT, start, end_inclusive.saturating_add(1), true)
+        Ok(ByteRangeOutcome::Partial { start, end_inclusive }) => (
+            StatusCode::PARTIAL_CONTENT,
+            start,
+            end_inclusive.saturating_add(1),
+            true,
+        ),
+        Ok(ByteRangeOutcome::Unsatisfiable) => return ResolvedFileReply::Unsatisfiable { length },
+        Err(_) => return ResolvedFileReply::BadRange,
+    };
+    let Ok(span) = usize::try_from(end.saturating_sub(start)) else {
+        return ResolvedFileReply::IoError;
+    };
+    if span > max_body_bytes {
+        return ResolvedFileReply::IoError;
+    }
+    let body = if info.method == Method::HEAD || span == 0 {
+        Bytes::new()
+    } else {
+        let Some(alloc) = alloc else {
+            return ResolvedFileReply::IoError;
+        };
+        let Ok(layout) = Layout::array::<u8>(span) else {
+            return ResolvedFileReply::IoError;
+        };
+        let Ok(mut regional_buf) = alloc.allocate_bytes(layout) else {
+            return ResolvedFileReply::IoError;
+        };
+        if file.seek(SeekFrom::Start(start)).is_err() || file.read_exact(&mut regional_buf).is_err() {
+            return ResolvedFileReply::IoError;
         }
-        Ok(ByteRangeOutcome::Unsatisfiable) => {
+        Bytes::copy_from_slice(&regional_buf)
+    };
+    ResolvedFileReply::Buffered { status_code, length, start, end, partial, body }
+}
+
+fn finalize_resolved_file_reply<R: HttpServerEnv>(
+    resolved: ResolvedFileReply,
+    content_type: &str,
+    headers: Vec<(String, String)>,
+) -> Reply<HttpBridgeError, R> {
+    let media = resolve_media_header(content_type, "application/octet-stream");
+    match resolved {
+        ResolvedFileReply::LivePath(path) => {
+            append_extra_headers(reply! { file_path(path, media) }, headers)
+        }
+        ResolvedFileReply::Unsatisfiable { length } => {
             let mut range_buf = StackFmt::<64>::new();
             let _ = write!(range_buf, "bytes */{length}");
             let bs = BodyStatus::new(StatusCode::RANGE_NOT_SATISFIABLE).unwrap_or(BodyStatus::Ok);
@@ -2015,81 +2199,67 @@ fn build_open_file_reply<R: HttpServerEnv>(args: OpenFileReplyArgs<'_>) -> Reply
             if let Ok(hv) = HeaderValue::from_str(range_buf.as_str()) {
                 rep = reply! { header(CONTENT_RANGE, hv), source(rep) };
             }
-            return rep;
+            rep
         }
-        Err(_) => {
-            return reply! { native(build_native_bytes_response(StatusCode::BAD_REQUEST, &[], "text/plain", Bytes::new())) };
+        ResolvedFileReply::BadRange => {
+            reply! { native(build_native_bytes_response(StatusCode::BAD_REQUEST, &[], "text/plain", Bytes::new())) }
         }
-    };
-    let span = usize::try_from(end.saturating_sub(start)).unwrap_or(0);
-    let Some(body) = read_open_file_range(&mut file, method, start, span) else {
-        return reply! { native(build_native_bytes_response(StatusCode::INTERNAL_SERVER_ERROR, &[], "", Bytes::new())) };
-    };
-    let bs = BodyStatus::new(status_code).unwrap_or(BodyStatus::Ok);
-    let mut rep = reply! {
-        status(bs),
-        header(ACCEPT_RANGES, HeaderValue::from_static("bytes")),
-        header(CONTENT_LENGTH, HeaderValue::from(span)),
-        bytes(body, media)
-    };
-    if partial {
-        let mut range_buf = StackFmt::<64>::new();
-        let _ = write!(range_buf, "bytes {start}-{}/{length}", end.saturating_sub(1));
-        if let Ok(hv) = HeaderValue::from_str(range_buf.as_str()) {
-            rep = reply! { header(CONTENT_RANGE, hv), source(rep) };
+        ResolvedFileReply::IoError => {
+            reply! { native(build_native_bytes_response(StatusCode::INTERNAL_SERVER_ERROR, &[], "", Bytes::new())) }
+        }
+        ResolvedFileReply::Buffered { status_code, length, start, end, partial, body } => {
+            let span = body.len();
+            let bs = BodyStatus::new(status_code).unwrap_or(BodyStatus::Ok);
+            let mut rep = reply! {
+                status(bs),
+                header(ACCEPT_RANGES, HeaderValue::from_static("bytes")),
+                header(CONTENT_LENGTH, HeaderValue::from(span)),
+                bytes(body, media)
+            };
+            if partial {
+                let mut range_buf = StackFmt::<64>::new();
+                let _ = write!(range_buf, "bytes {start}-{}/{length}", end.saturating_sub(1));
+                if let Ok(hv) = HeaderValue::from_str(range_buf.as_str()) {
+                    rep = reply! { header(CONTENT_RANGE, hv), source(rep) };
+                }
+            }
+            append_extra_headers(rep, headers)
         }
     }
-    append_extra_headers(rep, headers)
 }
 
-fn build_reply_from_cl<R: HttpServerEnv>(
-    core: Arc<SharedServerCore>,
-    req_id: u64,
-    cl_resp: ClResponse,
-    req_method: &Method,
-    req_headers: &HeaderMap,
-    is_synthetic: bool,
-) -> Reply<HttpBridgeError, R> {
-    match cl_resp {
-        ClResponse::Bytes { status, headers, content_type, body, trailers } => {
-            let Ok(bs) = BodyStatus::new(status) else {
-                return reply! { native(build_native_bytes_response(status, &headers, &content_type, body)) };
-            };
-            let media = resolve_media_header(&content_type, "application/octet-stream");
-            let rep = if trailers.is_empty() {
-                reply! { status(bs), bytes(body, media) }
-            } else {
-                let body_prog = stream! {
-                    body |writer| {
-                        let body = body.clone();
-                        let trailers = trailers.clone();
-                        if !body.is_empty() {
-                            stream! { write; writer: writer, bytes: body }?;
-                        }
-                        writer.trailers(trailers)?;
-                        ()
-                    }
-                };
-                reply! { status(bs), stream(body_prog, media) }
-            };
-            apply_reply_headers(rep, headers, &content_type)
-        }
-        ClResponse::Stream { status, flags, headers, content_type, rx } => {
-            build_stream_reply(core, req_id, status, flags, headers, &content_type, rx)
-        }
-        ClResponse::File { path, opened_file, content_type, headers } => {
-            if let Some(file) = opened_file && (is_synthetic || !path.exists()) {
-                return build_open_file_reply(OpenFileReplyArgs {
-                    file,
-                    method: req_method,
-                    req_headers,
-                    content_type: &content_type,
-                    headers,
-                });
+fn resolve_open_file_reply_effect<R: HttpServerEnv>(
+    core: &SharedServerCore,
+    file: std::fs::File,
+    path: PathBuf,
+    info: Arc<RequestReplyMeta>,
+    content_type: String,
+    headers: Vec<(String, String)>,
+) -> Effect<Reply<HttpBridgeError, R>, HttpBridgeError, R> {
+    let alloc = core.require_alloc().ok().and_then(|a| a.try_clone().ok());
+    let max_body_bytes = core.web_hooks.with(|slot| {
+        slot.as_ref()
+            .map_or(DEFAULT_HTTP_MAX_BODY_BYTES, |h| h.max_body_bytes())
+    });
+    let blocking_read: Effect<ResolvedFileReply, HttpBridgeError, R> = effect_try_blocking! {
+        once;
+        body: move |cancel| {
+            if cancel.is_requested() {
+                return Ok(ResolvedFileReply::IoError);
             }
-            let media = resolve_media_header(&content_type, "application/octet-stream");
-            append_extra_headers(reply! { file_path(path, media) }, headers)
-        }
+            Ok(resolve_open_file_blocking(
+                file,
+                path,
+                &info,
+                alloc.as_ref(),
+                max_body_bytes,
+            ))
+        },
+        on_error: core::convert::identity,
+    };
+    effect_map! {
+        program: blocking_read,
+        map: move |resolved| finalize_resolved_file_reply(resolved, &content_type, headers.clone()),
     }
 }
 
@@ -2494,6 +2664,7 @@ struct HostStartSpec<'a> {
     ws_cfg: &'a WsConfig,
     ws_routes: usize,
     routes_version: u64,
+    extra_routes_version: u64,
     is_live_listener: bool,
     observers: usize,
 }
@@ -2504,9 +2675,9 @@ struct SynthTaskSpec {
     http_req: http::Request<Body>,
     req_id: u64,
     csp_nonce: String,
-    ready_gate: Deferred<(), ()>,
-    done_gate: Deferred<(), ()>,
-    on_exit_gate: Deferred<(), ()>,
+    ready_gate: PreparedDeferred<(), ()>,
+    done_gate: PreparedDeferred<(), ()>,
+    on_exit_gate: PreparedDeferred<(), ()>,
     entered_boundary: Arc<AtomicBool>,
 }
 
@@ -2771,7 +2942,7 @@ impl ServerState {
             ctx,
             router_slot,
         )?;
-        let eff_server = R::install_otel_hooks(&scope.storage, inert, propagation)?;
+        let eff_server = R::install_otel_hooks(&rt.memory, &scope.storage, inert, propagation)?;
         let cleanup = scope
             .cleanup
             .try_clone()
@@ -2898,6 +3069,7 @@ impl ServerState {
             host: bound_host,
             mounted_router,
             routes_version: spec.routes_version,
+            extra_routes_version: spec.extra_routes_version,
             otel_active,
             port,
             synth_dispatched: 0,
@@ -2918,12 +3090,17 @@ impl ServerState {
         let ws_routes = self.core.routes.with_slice(|list| {
             list.iter().filter(|r| (r.flags & MANDRILL_ROUTE_FLAG_WEBSOCKET) != 0).count()
         });
+        let extra_routes_version = self
+            .core
+            .web_hooks
+            .with(|slot| slot.as_ref().map_or(0, |h| h.extra_routes_version()));
         let mut spec = HostStartSpec {
             listen,
             cfg: &cfg,
             ws_cfg: &ws_cfg,
             ws_routes,
             routes_version: self.core.routes_version.load(Ordering::Acquire),
+            extra_routes_version,
             is_live_listener,
             observers: 1,
         };
@@ -2940,10 +3117,15 @@ impl ServerState {
 
     fn ensure_mounted_router(&self, rt: &MandrillRuntimeInner) -> BridgeResult<AxumRouter> {
         let version = self.core.routes_version.load(Ordering::Acquire);
+        let extra_version = self
+            .core
+            .web_hooks
+            .with(|slot| slot.as_ref().map_or(0, |h| h.extra_routes_version()));
         let otel_active = self.core.otel.active_backend_and_propagation().is_some();
         let reused = self.synth_host.with(|slot| {
             let h = slot.as_mut()?;
             if h.routes_version == version
+                && h.extra_routes_version == extra_version
                 && h.otel_active == otel_active
                 && h.synth_dispatched < h.synth_max_dispatches
             {
@@ -3000,8 +3182,18 @@ impl ServerState {
         let (csp_nonce, locale_tag, trace_hi, trace_lo, trace_span_id) =
             self.core.apply_before_stages(http_req.headers_mut());
         let req_id = self.core.next_req_id.fetch_add(1, Ordering::Relaxed);
-        let (ready_gate, done_gate, on_exit_gate) =
-            (Deferred::new(), Deferred::new(), Deferred::new());
+        let map_gate =
+            |e: MemoryError| (map_memory_status(e), "synthetic PreparedDeferred gate refused");
+        let ready_gate =
+            PreparedDeferred::<(), ()>::prepare(&rt.memory, REGION_SERVER, 1).map_err(map_gate)?;
+        let done_gate =
+            PreparedDeferred::<(), ()>::prepare(&rt.memory, REGION_SERVER, 1).map_err(map_gate)?;
+        let on_exit_gate =
+            PreparedDeferred::<(), ()>::prepare(&rt.memory, REGION_SERVER, 1).map_err(map_gate)?;
+        let ready_ext = ready_gate.try_clone().map_err(map_gate)?;
+        let on_exit_ext = on_exit_gate.try_clone().map_err(map_gate)?;
+        let done_pending = done_gate.try_clone().map_err(map_gate)?;
+        let ready_task = ready_gate.try_clone().map_err(map_gate)?;
         let entered_boundary = Arc::new(AtomicBool::new(false));
         let exts = http_req.extensions_mut();
         exts.insert(RequestMetaExt {
@@ -3014,21 +3206,21 @@ impl ServerState {
             peer_addr: None,
         });
         exts.insert(ResponseHeaders::default());
-        exts.insert(SynthRequestExt {
+        exts.insert(SynthRequestExt(Arc::new(SynthRequestExtInner {
             req_id,
-            ready_gate: ready_gate.clone(),
-            on_exit_gate: on_exit_gate.clone(),
+            ready_gate: ready_ext,
+            on_exit_gate: on_exit_ext,
             entered_boundary: Arc::clone(&entered_boundary),
-        });
+        })));
         reap_finished_synthetic_tasks(&self.core);
-        let _ = self.core.synthetic_pending.insert_in(alloc, cap, req_id, done_gate.clone(), "synthetic_pending")?;
+        let _ = self.core.synthetic_pending.insert_in(alloc, cap, req_id, done_pending, "synthetic_pending")?;
         let synth_eff = build_synthetic_request_effect(SynthTaskSpec {
             core: Arc::clone(&self.core),
             mounted_router,
             http_req,
             req_id,
             csp_nonce,
-            ready_gate: ready_gate.clone(),
+            ready_gate: ready_task,
             done_gate,
             on_exit_gate,
             entered_boundary,
@@ -3057,7 +3249,7 @@ impl ServerState {
             rt.env.join_task_sync(&rejected_task, Duration::from_secs(2));
             return Err((st, msg));
         }
-        let _ = await_deferred_bounded(&rt.env, &ready_gate, Duration::from_secs(5));
+        let _ = await_prepared_deferred_bounded(&rt.env, &ready_gate, Duration::from_secs(5));
         Ok(req_id)
     }
 
@@ -3070,7 +3262,7 @@ impl ServerState {
         body_cap: usize,
     ) -> BridgeResult<(u16, Vec<u8>, Vec<u8>, bool)> {
         if let Some(done) = self.core.synthetic_pending.remove(&request_id) {
-            let _ = await_deferred_bounded(&self.core.env, &done, Duration::from_secs(5));
+            let _ = await_prepared_deferred_bounded(&self.core.env, &done, Duration::from_secs(5));
         }
         reap_finished_synthetic_tasks(&self.core);
         let result = self
@@ -3097,7 +3289,7 @@ impl ServerState {
     /// `PreparedRequestStoragePool`, `Scope`, and response slots are released deterministically.
     pub fn drain_synthetic_request(&self, request_id: u64) {
         if let Some(done) = self.core.synthetic_pending.remove(&request_id) {
-            let _ = await_deferred_bounded(&self.core.env, &done, Duration::from_secs(5));
+            let _ = await_prepared_deferred_bounded(&self.core.env, &done, Duration::from_secs(5));
         }
         let _ = self.core.synthetic_responses.remove(&request_id);
         reap_finished_synthetic_tasks(&self.core);
@@ -3206,12 +3398,12 @@ impl ServerState {
         )
     }
 
-    /// Linearly settle an active request with a finite byte body and optional HTTP trailers.
-    pub fn respond_with_trailers(
+    fn complete_bytes_response(
         &self,
         request_id: u64,
         payload: ResponsePayload,
-        trailers: &[(String, String)],
+        trailers: HeaderMap,
+        cookies: Vec<HeaderValue>,
     ) -> BridgeResult<()> {
         let ResponsePayload {
             status_code,
@@ -3222,8 +3414,7 @@ impl ServerState {
         } = payload;
         let status = StatusCode::from_u16(status_code)
             .map_err(|_| (MandrillStatus::InvalidArg, "invalid HTTP status code"))?;
-        let trailer_map = parse_header_map(trailers, "invalid HTTP trailer")?;
-        if !trailer_map.is_empty() && BodyStatus::new(status).is_err() {
+        if !trailers.is_empty() && BodyStatus::new(status).is_err() {
             return Err((
                 MandrillStatus::InvalidArg,
                 "body-forbidden status cannot emit trailers",
@@ -3242,13 +3433,51 @@ impl ServerState {
                 headers,
                 content_type,
                 body: Bytes::from(body),
-                trailers: trailer_map,
+                trailers,
+                cookies,
             }),
         ) {
             Ok(())
         } else {
             Err((MandrillStatus::Closed, "HTTP request client disconnected"))
         }
+    }
+
+    /// Linearly settle an active request with a finite byte body and optional HTTP trailers.
+    pub fn respond_with_trailers(
+        &self,
+        request_id: u64,
+        payload: ResponsePayload,
+        trailers: &[(String, String)],
+    ) -> BridgeResult<()> {
+        let trailer_map = parse_header_map(trailers, "invalid HTTP trailer")?;
+        self.complete_bytes_response(request_id, payload, trailer_map, Vec::new())
+    }
+
+    /// Linearly settle an active request with a finite byte body plus validated `Set-Cookie`
+    /// and deletion `Set-Cookie` headers (one uncoalesced `Set-Cookie` field per cookie).
+    ///
+    /// Upstream boundary: `effect_server::ReplyCookie::{new, deletion}` (`reply.rs:563-590`)
+    /// requires `cookie::Cookie<'static>`, which is not re-exported by `effect_server::native`
+    /// (`crates/effect_server/src/lib.rs:369`); each cookie is validated fail-closed here and
+    /// emitted via `reply! { append_header(SET_COOKIE, cookie), source(rep) }`, matching
+    /// `ReplyDraft::set_cookie` / `delete_cookie` (`reply.rs:925-931`) identically.
+    pub fn respond_with_cookies(
+        &self,
+        request_id: u64,
+        payload: ResponsePayload,
+        set_cookies: &[&str],
+        delete_cookies: &[&str],
+    ) -> BridgeResult<()> {
+        let mut validated = Vec::with_capacity(set_cookies.len().saturating_add(delete_cookies.len()));
+        for &raw in set_cookies {
+            let (hv, _is_removal) = validate_set_cookie_entry(raw)?;
+            validated.push(hv);
+        }
+        for &raw in delete_cookies {
+            validated.push(validate_delete_cookie_entry(raw)?);
+        }
+        self.complete_bytes_response(request_id, payload, HeaderMap::new(), validated)
     }
 
     /// Linearly settle an active request with file delivery via `reply! { file_path(...) }` and RFC 9110 byte ranges.
@@ -3453,7 +3682,7 @@ impl ServerState {
             }
         });
         self.core.synthetic_pending.drain_each(|_, done| {
-            let _ = self.core.env.complete_deferred_now(&done, Exit::Fail(()));
+            let _ = done.publish_now(Exit::Fail(()));
         });
         self.core.synthetic_tasks.drain_each(|_, task| {
             self.core.env.join_task_sync(&task, Duration::from_secs(5));
@@ -3520,22 +3749,39 @@ fn build_synthetic_request_effect(spec: SynthTaskSpec) -> Effect<(), Infallible,
                 );
             }
             if entered_boundary.load(Ordering::Acquire) {
-                if let Ok(sleep) = core.env.prepared_clock.reserve_sleep(Duration::from_secs(2))
+                if let Ok(wait) = on_exit_gate.wait()
+                    && let Ok(sleep) = core.env.prepared_clock.reserve_sleep(Duration::from_secs(2))
                     && let Ok(tc) = core.env.cancellation.try_clone()
-                    && let Ok(wc) = core.env.cancellation.try_clone()
                 {
-                    let _ = await_with_prepared_timeout(core.env.await_deferred(&on_exit_gate, wc), sleep, tc).await;
+                    let _ = await_with_prepared_timeout(wait, sleep, tc).await;
                 }
             } else {
                 core.record_on_exit(method_str, path_str, "success", "completed", true);
             }
-            let _ = core.env.complete_deferred_now(&ready_gate, Exit::Success(()));
-            let _ = core.env.complete_deferred_now(&done_gate, Exit::Success(()));
+            let _ = ready_gate.publish_now(Exit::Success(()));
+            let _ = done_gate.publish_now(Exit::Success(()));
         },
     }
 }
 
+fn map_otel_native_error(err: NativeError) -> HttpBridgeError {
+    match err {
+        NativeError::Memory(mem) => HttpBridgeError::Server(ServerError::Memory(mem)),
+        NativeError::Native(defect) => HttpBridgeError::Server(ServerError::Transport(defect)),
+        NativeError::NoActiveSpan => {
+            HttpBridgeError::Server(ServerError::Invalid(String::from("no active OTel span")))
+        }
+        NativeError::Parent(msg) => {
+            HttpBridgeError::Server(ServerError::Invalid(msg.as_ref().to_owned()))
+        }
+        NativeError::ProviderClosed => {
+            HttpBridgeError::Server(ServerError::Invalid(String::from("OTel provider closed")))
+        }
+    }
+}
+
 fn install_otel_server_hooks(
+    mem: &PreparedMemory<'static>,
     storage: &EffectConstruction<OtelServerEnv, HttpBridgeError>,
     srv: Server<HttpBridgeError, OtelServerEnv>,
     propagation: Propagation,
@@ -3543,48 +3789,65 @@ fn install_otel_server_hooks(
     let hooks_storage = storage
         .try_clone()
         .map_err(|e| (map_memory_status(e), "OTel RequestHooks storage clone refused"))?;
-    let hooks = RequestHooks::new(
+    let metadata = |req: &Request, emit: &mut dyn FnMut(PreparedRequestSpan<'_>)| {
+        let mut name = StackFmt::<128>::new();
+        let _ = write!(name, "{} {}", req.method().as_str(), req.uri().path());
+        let attrs = [
+            KeyValue::new("http.request.method", req.method().as_str().to_owned()),
+            KeyValue::new("url.path", req.uri().path().to_owned()),
+        ];
+        emit(PreparedRequestSpan {
+            name: name.as_str(),
+            attributes: &attrs,
+        });
+    };
+    let observe = move |obs: RequestObservation| {
+        let outcome = match obs.primary {
+            SpanOutcome::Succeeded => "succeeded",
+            SpanOutcome::Failed => "failed",
+            SpanOutcome::Defected => "defected",
+            SpanOutcome::Interrupted => "interrupted",
+            SpanOutcome::Abandoned => "abandoned",
+        };
+        let body_state = match obs.body {
+            BodyOutcome::Open => "open",
+            BodyOutcome::Completed => "completed",
+            BodyOutcome::Disconnected => "disconnected",
+            BodyOutcome::Failed => "failed",
+        };
+        effect_future! {
+            exit_with_context;
+            storage: &hooks_storage,
+            body: move |env: Arc<OtelServerEnv>, native| {
+                let attrs = [
+                    KeyValue::new("http.outcome", outcome),
+                    KeyValue::new("http.body_outcome", body_state),
+                    KeyValue::new("http.committed", obs.committed),
+                    KeyValue::new("http.cleanup_failed", obs.cleanup_failed),
+                ];
+                if let Ok(trace) = native.trace()
+                    && let Some(span_id) = trace.span.as_ref()
+                {
+                    let _ = env
+                        .otel
+                        .add_span_event(span_id, "http.request.completed", &attrs);
+                }
+                core::future::ready(Exit::Success(()))
+            },
+        }
+    };
+    let hooks_layout =
+        RequestHooks::<HttpBridgeError, OtelServerEnv>::control_frame_layout(&metadata, &observe);
+    let hooks_frames = mem
+        .frames(REGION_SERVER, 1, hooks_layout)
+        .map_err(|e| (map_memory_status(e), "OTel RequestHooks frame pool refused"))?;
+    let hooks = RequestHooks::new_prepared(
+        &hooks_frames,
         storage,
-        |req: &Request| {
-            let mut name = StackFmt::<128>::new();
-            let _ = write!(name, "{} {}", req.method().as_str(), req.uri().path());
-            RequestSpan {
-                name: Arc::<str>::from(name.as_str()),
-                attributes: vec![
-                    KeyValue::new("http.request.method", req.method().as_str().to_owned()),
-                    KeyValue::new("url.path", req.uri().path().to_owned()),
-                ],
-            }
-        },
-        move |obs: RequestObservation| {
-            let outcome = match obs.primary {
-                SpanOutcome::Succeeded => "succeeded",
-                SpanOutcome::Failed => "failed",
-                SpanOutcome::Defected => "defected",
-                SpanOutcome::Interrupted => "interrupted",
-                SpanOutcome::Abandoned => "abandoned",
-            };
-            let body_state = match obs.body {
-                BodyOutcome::Open => "open",
-                BodyOutcome::Completed => "completed",
-                BodyOutcome::Disconnected => "disconnected",
-                BodyOutcome::Failed => "failed",
-            };
-            let attrs = vec![
-                KeyValue::new("http.outcome", outcome),
-                KeyValue::new("http.body_outcome", body_state),
-                KeyValue::new("http.committed", obs.committed),
-                KeyValue::new("http.cleanup_failed", obs.cleanup_failed),
-            ];
-            otel! { event; storage: &hooks_storage, name: "http.request.completed", attributes: attrs, }
-        },
-        |err: NativeError| match err {
-            NativeError::Memory(mem) => HttpBridgeError::Server(ServerError::Memory(mem)),
-            NativeError::Native(defect) => HttpBridgeError::Server(ServerError::Transport(defect)),
-            NativeError::NoActiveSpan => HttpBridgeError::Server(ServerError::Invalid(String::from("no active OTel span"))),
-            NativeError::Parent(msg) => HttpBridgeError::Server(ServerError::Invalid(msg.as_ref().to_owned())),
-            NativeError::ProviderClosed => HttpBridgeError::Server(ServerError::Invalid(String::from("OTel provider closed"))),
-        },
+        Arc::from("http.server.request"),
+        metadata,
+        observe,
+        map_otel_native_error,
     )
     .map_err(|e| (map_memory_status(e), "OTel RequestHooks construction refused"))?;
     otel! { install_request_hooks; hooks: hooks, server: srv, propagation: propagation, }
@@ -3655,8 +3918,10 @@ fn build_server_policy<R: HttpServerEnv>(
             let core = Arc::clone(&core_exit);
             let method = req.method().as_str().to_owned();
             let path = req.uri().path().to_owned();
-            let on_exit_gate =
-                req.with_extensions(|ext| ext.get::<SynthRequestExt>().map(|s| s.on_exit_gate.clone()));
+            let on_exit_gate = req.with_extensions(|ext| {
+                ext.get::<SynthRequestExt>()
+                    .and_then(|s| s.on_exit_gate.try_clone().ok())
+            });
             let outcome = match &completion.exit {
                 Exit::Success(()) => "success",
                 Exit::Fail(_) => "fail",
@@ -3676,7 +3941,7 @@ fn build_server_policy<R: HttpServerEnv>(
                 body: move || {
                     core.record_on_exit(method, path, outcome, body_outcome, committed);
                     if let Some(gate) = on_exit_gate {
-                        let _ = core.env.complete_deferred_now(&gate, Exit::Success(()));
+                        let _ = gate.publish_now(Exit::Success(()));
                     }
                 },
             }
@@ -3695,6 +3960,7 @@ fn build_inert_server<R: HttpServerEnv>(
 ) -> BridgeResult<Server<HttpBridgeError, R>> {
     let core_before = Arc::clone(core);
     let core_after = Arc::clone(core);
+    let core_configure = Arc::clone(core);
     let rt_env = Arc::clone(&rt.env);
     let policy = build_server_policy::<R>(core, cfg);
     let binding = server! {
@@ -3738,6 +4004,10 @@ fn build_inert_server<R: HttpServerEnv>(
             }
         },
         configure_app: move |app: AxumRouter| {
+            let app = match core_configure.web_hooks.with(|slot| slot.clone()) {
+                Some(hooks) => hooks.mount_extra_routes(app),
+                None => app,
+            };
             router_slot.with(|slot| *slot = Some(app.clone()));
             Ok(app)
         },
@@ -3775,6 +4045,8 @@ fn configure_prepared_server<R: HttpServerEnv>(
     .map_err(map_mem)?;
     prepared = server! { prepared_configure; source: prepared, request_storage(req_storage) }
         .map_err(map_mem)?;
+    prepared = install_endpoint_byte_pools(prepared, mem, storage_requests)?;
+    prepared = install_observer_batch_admission(prepared, mem, requests)?;
     let resp_headers = Arc::new(
         PreparedResponseHeadersPool::prepare(mem, REGION_SERVER, storage_requests).map_err(map_mem)?,
     );
@@ -4181,12 +4453,23 @@ fn ws_extra_partition_bytes<R: HttpServerEnv>(
         .saturating_add(WebSocketMemory::storage_bytes(shape.mem_cap)?.get()))
 }
 
+fn prepared_deferred_unit_demand() -> Result<PartitionDemand, MemoryError> {
+    let payload = PreparedDeferred::<(), ()>::storage_bytes(1)?;
+    let headers = PartitionDemand::for_repeated_layout(Layout::new::<usize>(), 4)?;
+    Ok(PartitionDemand {
+        bytes: payload.checked_add(headers.bytes)?,
+        alignment: headers.alignment,
+        allocations: 4,
+    })
+}
+
 fn estimate_plan_bytes<R: HttpServerEnv>(
     plan: &SelectedHostPlan,
     cfg: &ServerConfig,
     ws_cfg: &WsConfig,
     ws_routes: usize,
     observers: usize,
+    is_live_listener: bool,
 ) -> Result<usize, MemoryError> {
     let requests = plan
         .capacity
@@ -4208,6 +4491,8 @@ fn estimate_plan_bytes<R: HttpServerEnv>(
             snapshots,
         },
     )?)?
+    .checked_add(endpoint_byte_pools_demand(storage_requests)?)?
+    .checked_add(observer_batch_admission_demand()?)?
     .checked_add(PreparedResponseHeadersPool::partition_demand(storage_requests)?)?
     .checked_add(frame_pool_demand(plan.exec.result_frames, plan.exec.result_frame_layout)?)?
     .checked_add(frame_pool_demand(plan.exec.recipe_frames, plan.recipe_layout)?)?
@@ -4228,6 +4513,16 @@ fn estimate_plan_bytes<R: HttpServerEnv>(
         plan.exec.cleanup_entries_per_buffer,
     )?)?
     .checked_add(prepared_panic_pool_demand(plan.panic_cfg)?)?;
+    if observers > 1 {
+        let hook_layout =
+            Layout::from_size_align(256, 64).map_err(|_| MemoryError::InvalidLayout)?;
+        d = d.checked_add(frame_pool_demand(1, hook_layout)?)?;
+    }
+    if !is_live_listener {
+        d = d.checked_add(
+            prepared_deferred_unit_demand()?.checked_mul(requests.saturating_mul(3))?,
+        )?;
+    }
     if cfg.enable_body_channels {
         let bc_cap = PreparedBodyChannelCapacity {
             channels: requests,
@@ -4300,7 +4595,7 @@ fn build_host_plan_for_capacity<R: HttpServerEnv>(
     let mut exec =
         PreparedServer::<HttpBridgeError, R>::host_execution_demand::<()>(cap, controls, observers)?;
     let ws_conns = if ws_routes > 0 { cap.connections } else { 0 };
-    let otel_recipes = if observers > 1 { requests.saturating_mul(10).saturating_add(6) } else { 0 };
+    let otel_recipes = if observers > 1 { requests.saturating_mul(10).saturating_add(7) } else { 0 };
     let otel_frames = if observers > 1 { requests.saturating_mul(6).saturating_add(4) } else { 0 };
     let ws_extra_recipes = ws_routes.saturating_mul(6).saturating_add(ws_conns.saturating_mul(6));
     exec.recipe_frames = exec.recipe_frames.saturating_add(requests * 2 + 4 + ws_extra_recipes + otel_recipes);
@@ -4367,7 +4662,7 @@ fn unallocated_tables_bytes(core: &SharedServerCore) -> usize {
         .saturating_add(add(core.active_streams.is_empty(), fixed_index_demand::<u64, AsyncQueue<StreamItem>>(cap)))
         .saturating_add(add(core.active_ws.is_empty(), fixed_index_demand::<u64, AsyncQueue<OutboundWsCmd>>(cap)))
         .saturating_add(add(core.synthetic_responses.is_empty(), fixed_index_demand::<u64, SettledSyntheticResponse>(cap)))
-        .saturating_add(add(core.synthetic_pending.is_empty(), fixed_index_demand::<u64, Deferred<(), ()>>(cap)))
+        .saturating_add(add(core.synthetic_pending.is_empty(), fixed_index_demand::<u64, PreparedDeferred<(), ()>>(cap)))
         .saturating_add(add(core.synthetic_tasks.is_empty(), fixed_index_demand::<u64, TrackedTask>(cap)))
 }
 
@@ -4383,7 +4678,14 @@ fn select_server_host_plan<R: HttpServerEnv>(
             spec.is_live_listener,
         )
         .map_err(|e| (map_memory_status(e), "explicit host capacity overflow"))?;
-        let need = estimate_plan_bytes::<R>(&plan, spec.cfg, spec.ws_cfg, spec.ws_routes, spec.observers)
+        let need = estimate_plan_bytes::<R>(
+            &plan,
+            spec.cfg,
+            spec.ws_cfg,
+            spec.ws_routes,
+            spec.observers,
+            spec.is_live_listener,
+        )
             .map_err(|e| (map_memory_status(e), "explicit host demand overflow"))?;
         if need <= server_budget {
             return Ok(plan);
@@ -4411,7 +4713,14 @@ fn select_server_host_plan<R: HttpServerEnv>(
             spec.ws_routes,
             spec.observers,
             spec.is_live_listener,
-        ) && estimate_plan_bytes::<R>(&plan, spec.cfg, spec.ws_cfg, spec.ws_routes, spec.observers)
+        ) && estimate_plan_bytes::<R>(
+            &plan,
+            spec.cfg,
+            spec.ws_cfg,
+            spec.ws_routes,
+            spec.observers,
+            spec.is_live_listener,
+        )
             .is_ok_and(|need| need <= server_budget)
         {
             return Ok(plan);
@@ -4652,4 +4961,286 @@ fn push_pairs(out: &mut Vec<u8>, pairs: &[(String, String)]) {
         push_len_str(out, k);
         push_len_str(out, v);
     }
+}
+
+fn install_endpoint_byte_pools<R: HttpServerEnv>(
+    prepared: PreparedServer<HttpBridgeError, R>,
+    mem: &PreparedMemory<'static>,
+    slots: usize,
+) -> BridgeResult<PreparedServer<HttpBridgeError, R>> {
+    let map_mem = |e: MemoryError| {
+        (
+            map_memory_status(e),
+            "PreparedEndpointBytePools preparation failed",
+        )
+    };
+    let output_pool = mem
+        .buffers(REGION_SERVER, slots, MemBytes::new(ENDPOINT_OUTPUT_BUFFER_BYTES))
+        .map_err(map_mem)?;
+    let resp_header_pool = mem
+        .buffers(
+            REGION_SERVER,
+            slots,
+            MemBytes::new(ENDPOINT_RESPONSE_HEADER_BUFFER_BYTES),
+        )
+        .map_err(map_mem)?;
+    let byte_pools = Arc::new(
+        PreparedEndpointBytePools::output_only(output_pool)
+            .with_response_header_buffer(resp_header_pool),
+    );
+    server! { prepared_configure; source: prepared, request_byte_pools(byte_pools) }
+        .map_err(map_mem)
+}
+
+fn install_observer_batch_admission<R: HttpServerEnv>(
+    prepared: PreparedServer<HttpBridgeError, R>,
+    mem: &PreparedMemory<'static>,
+    requests: usize,
+) -> BridgeResult<PreparedServer<HttpBridgeError, R>> {
+    let map_mem = |e: MemoryError| {
+        (
+            map_memory_status(e),
+            "ObserverBatchPool admission preparation failed",
+        )
+    };
+    let admission = Admission::<1>::prepare(
+        mem,
+        REGION_SERVER,
+        [ResourceCapacity {
+            unit: CapacityUnit::Slots,
+            work: requests,
+            control: 0,
+        }],
+    )
+    .map_err(map_mem)?;
+    server! { prepared_configure; source: prepared, observer_batch_admission(admission) }
+        .map_err(map_mem)
+}
+
+fn endpoint_buffer_pool_demand(
+    slots: usize,
+    bytes_per_slot: usize,
+) -> Result<PartitionDemand, MemoryError> {
+    let buf_layout = Layout::array::<u8>(bytes_per_slot).map_err(|_| MemoryError::InvalidLayout)?;
+    slot_pool_demand::<Buffer<'static>>(slots)?
+        .checked_add(PartitionDemand::for_repeated_layout(buf_layout, slots)?)
+}
+
+fn endpoint_byte_pools_demand(slots: usize) -> Result<PartitionDemand, MemoryError> {
+    endpoint_buffer_pool_demand(slots, ENDPOINT_OUTPUT_BUFFER_BYTES)?.checked_add(
+        endpoint_buffer_pool_demand(slots, ENDPOINT_RESPONSE_HEADER_BUFFER_BYTES)?,
+    )
+}
+
+fn observer_batch_admission_demand() -> Result<PartitionDemand, MemoryError> {
+    let size = Admission::<1>::storage_bytes()?.get();
+    let layout = Layout::from_size_align(size, core::mem::align_of::<usize>())
+        .map_err(|_| MemoryError::InvalidLayout)?;
+    PartitionDemand::for_layout(layout)
+}
+
+const fn is_cookie_token_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric()
+        || matches!(
+            b,
+            b'!' | b'#'
+                | b'$'
+                | b'%'
+                | b'&'
+                | b'\''
+                | b'*'
+                | b'+'
+                | b'-'
+                | b'.'
+                | b'^'
+                | b'_'
+                | b'`'
+                | b'|'
+                | b'~'
+        )
+}
+
+const fn is_cookie_octet(b: u8) -> bool {
+    b >= 0x21 && b <= 0x7E && !matches!(b, b'"' | b',' | b';' | b'\\')
+}
+
+fn is_valid_cookie_value(val: &str) -> bool {
+    if val.is_empty() {
+        return true;
+    }
+    let inner = val
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .unwrap_or(val);
+    inner.bytes().all(is_cookie_octet)
+}
+
+#[derive(Clone, Copy, Default)]
+struct CookieAttrFlags(u8);
+
+impl CookieAttrFlags {
+    const SECURE: u8 = 1 << 0;
+    const DOMAIN: u8 = 1 << 1;
+    const ROOT_PATH: u8 = 1 << 2;
+    const SAMESITE_NONE: u8 = 1 << 3;
+    const REMOVAL: u8 = 1 << 4;
+
+    const fn has(self, bit: u8) -> bool {
+        (self.0 & bit) != 0
+    }
+
+    const fn set(&mut self, bit: u8, enabled: bool) {
+        if enabled {
+            self.0 |= bit;
+        } else {
+            self.0 &= !bit;
+        }
+    }
+}
+
+fn apply_cookie_kv_attr(
+    attr_name: &str,
+    attr_val: &str,
+    flags: &mut CookieAttrFlags,
+) -> BridgeResult<()> {
+    if attr_name.eq_ignore_ascii_case("path") {
+        if attr_val.is_empty() || !attr_val.bytes().all(|b| (0x20..=0x7E).contains(&b) && b != b';')
+        {
+            return Err((MandrillStatus::InvalidArg, "invalid Set-Cookie Path attribute"));
+        }
+        flags.set(CookieAttrFlags::ROOT_PATH, attr_val == "/");
+        return Ok(());
+    }
+    if attr_name.eq_ignore_ascii_case("domain") {
+        if attr_val.is_empty() || !attr_val.bytes().all(|b| (0x21..=0x7E).contains(&b) && b != b';')
+        {
+            return Err((MandrillStatus::InvalidArg, "invalid Set-Cookie Domain attribute"));
+        }
+        flags.set(CookieAttrFlags::DOMAIN, true);
+        return Ok(());
+    }
+    if attr_name.eq_ignore_ascii_case("max-age") {
+        if attr_val.is_empty() || attr_val.starts_with('+') {
+            return Err((MandrillStatus::InvalidArg, "invalid Set-Cookie Max-Age attribute"));
+        }
+        let secs = attr_val
+            .parse::<i64>()
+            .map_err(|_| (MandrillStatus::InvalidArg, "invalid Set-Cookie Max-Age integer"))?;
+        if secs <= 0 {
+            flags.set(CookieAttrFlags::REMOVAL, true);
+        }
+        return Ok(());
+    }
+    if attr_name.eq_ignore_ascii_case("expires") {
+        if attr_val.is_empty() || !attr_val.bytes().all(|b| (0x20..=0x7E).contains(&b) && b != b';')
+        {
+            return Err((MandrillStatus::InvalidArg, "invalid Set-Cookie Expires attribute"));
+        }
+        if attr_val.eq_ignore_ascii_case("Thu, 01 Jan 1970 00:00:00 GMT") {
+            flags.set(CookieAttrFlags::REMOVAL, true);
+        }
+        return Ok(());
+    }
+    if attr_name.eq_ignore_ascii_case("samesite") {
+        if attr_val.eq_ignore_ascii_case("none") {
+            flags.set(CookieAttrFlags::SAMESITE_NONE, true);
+            return Ok(());
+        }
+        if attr_val.eq_ignore_ascii_case("lax") || attr_val.eq_ignore_ascii_case("strict") {
+            return Ok(());
+        }
+        return Err((MandrillStatus::InvalidArg, "invalid Set-Cookie SameSite attribute"));
+    }
+    Err((MandrillStatus::InvalidArg, "unsupported Set-Cookie attribute"))
+}
+
+fn apply_cookie_attr(raw_attr: &str, flags: &mut CookieAttrFlags) -> BridgeResult<()> {
+    let attr = raw_attr.trim();
+    if attr.is_empty() {
+        return Err((MandrillStatus::InvalidArg, "empty Set-Cookie attribute"));
+    }
+    match attr.split_once('=') {
+        Some((name, val)) => apply_cookie_kv_attr(name.trim(), val.trim(), flags),
+        None if attr.eq_ignore_ascii_case("secure") => {
+            flags.set(CookieAttrFlags::SECURE, true);
+            Ok(())
+        }
+        None if attr.eq_ignore_ascii_case("httponly")
+            || attr.eq_ignore_ascii_case("partitioned") =>
+        {
+            Ok(())
+        }
+        None => Err((MandrillStatus::InvalidArg, "unknown Set-Cookie flag attribute")),
+    }
+}
+
+fn validate_set_cookie_entry(raw: &str) -> BridgeResult<(HeaderValue, bool)> {
+    let _checked = crate::http_helpers::validate_set_cookie_header(raw)
+        .map_err(|st| (st, "invalid Set-Cookie header"))?;
+    let mut parts = raw.split(';');
+    let first = parts
+        .next()
+        .ok_or((MandrillStatus::InvalidArg, "empty Set-Cookie header"))?;
+    let (raw_name, raw_val) = first
+        .split_once('=')
+        .ok_or((MandrillStatus::InvalidArg, "Set-Cookie missing '='"))?;
+    let name = raw_name.trim();
+    let val = raw_val.trim();
+    if name.is_empty() || !name.bytes().all(is_cookie_token_byte) {
+        return Err((MandrillStatus::InvalidArg, "invalid Set-Cookie name token"));
+    }
+    if !is_valid_cookie_value(val) {
+        return Err((MandrillStatus::InvalidArg, "invalid Set-Cookie value"));
+    }
+    let mut flags = CookieAttrFlags::default();
+    for attr in parts {
+        apply_cookie_attr(attr, &mut flags)?;
+    }
+    if flags.has(CookieAttrFlags::SAMESITE_NONE) && !flags.has(CookieAttrFlags::SECURE) {
+        return Err((MandrillStatus::InvalidArg, "SameSite=None cookie requires Secure"));
+    }
+    if name.starts_with("__Secure-") && !flags.has(CookieAttrFlags::SECURE) {
+        return Err((MandrillStatus::InvalidArg, "__Secure- cookie requires Secure"));
+    }
+    if name.starts_with("__Host-")
+        && (!flags.has(CookieAttrFlags::SECURE)
+            || flags.has(CookieAttrFlags::DOMAIN)
+            || !flags.has(CookieAttrFlags::ROOT_PATH))
+    {
+        return Err((
+            MandrillStatus::InvalidArg,
+            "__Host- cookie requires Secure, Path=/, and no Domain",
+        ));
+    }
+    let hv = HeaderValue::from_str(raw)
+        .map_err(|_| (MandrillStatus::InvalidArg, "invalid Set-Cookie HeaderValue"))?;
+    Ok((hv, flags.has(CookieAttrFlags::REMOVAL)))
+}
+
+fn validate_delete_cookie_entry(raw: &str) -> BridgeResult<HeaderValue> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err((MandrillStatus::InvalidArg, "empty delete_cookie entry"));
+    }
+    if trimmed.contains('=') {
+        let (hv, is_removal) = validate_set_cookie_entry(trimmed)?;
+        if !is_removal {
+            return Err((
+                MandrillStatus::InvalidArg,
+                "delete_cookie must specify Max-Age<=0 or epoch Expires",
+            ));
+        }
+        return Ok(hv);
+    }
+    let formatted = crate::http_helpers::format_deletion_cookie(
+        trimmed,
+        "/",
+        None,
+        true,
+        true,
+        Some("Lax"),
+    )
+    .map_err(|st| (st, "invalid delete_cookie name"))?;
+    HeaderValue::from_str(&formatted)
+        .map_err(|_| (MandrillStatus::InvalidArg, "invalid delete_cookie HeaderValue"))
 }

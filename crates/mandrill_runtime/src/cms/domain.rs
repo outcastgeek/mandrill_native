@@ -8,10 +8,10 @@ use super::{
     CmsState, JSON_DEPTH, build_json_string, j_as_arr, j_as_obj, j_bool, j_f64, j_for_each_entry,
     j_i64, j_str, j_str_or, j_str_or_ref, json_bool_field, json_i64_field, json_str_field,
 };
-use crate::abi::MandrillStatus;
+use crate::abi::{MandrillHeaderPair, MandrillStatus};
 use crate::effect_ops::parse_json_value;
 use crate::event_ring::StackFmt;
-use crate::ffi::BridgeResult;
+use crate::ffi::{BridgeResult, read_utf8};
 use crate::html::HtmlState;
 use crate::runtime::MandrillRuntimeInner;
 use effect::memory::{Buffer, PreparedMemory};
@@ -826,11 +826,15 @@ pub fn cms_temporal_status(
 // 6. SEO, Schema.org JSON-LD & Sitemap XML (`effect_cms::seo` + `effect_html`)
 // ---------------------------------------------------------------------------
 
-pub fn cms_build_canonical_url(
+/// Build an RFC 3986 percent-encoded canonical URL from `origin`, `path`, and borrowed query pairs.
+///
+/// # Safety
+/// Every `MandrillHeaderPair` in `query_pairs` must contain valid UTF-8 byte slices.
+pub unsafe fn cms_build_canonical_url(
     cms: &CmsState,
     origin: &str,
     path: &str,
-    query_pairs: &[(String, String)],
+    query_pairs: &[MandrillHeaderPair],
 ) -> BridgeResult<String> {
     cms.require_enabled()?;
     let base = join_origin_path(origin, path);
@@ -838,10 +842,16 @@ pub fn cms_build_canonical_url(
         return Ok(base);
     }
     let mut qv: QueryValues = BTreeMap::new();
-    for (k, v) in query_pairs {
-        qv.entry(InputBytes::from(k.as_str()))
+    for pair in query_pairs {
+        // SAFETY: caller guarantees valid slices in each pair.
+        let k = unsafe { read_utf8(pair.name.data, pair.name.length) }
+            .map_err(|st| (st, "invalid pair key"))?;
+        // SAFETY: caller guarantees valid slices in each pair.
+        let v = unsafe { read_utf8(pair.value.data, pair.value.length) }
+            .map_err(|st| (st, "invalid pair value"))?;
+        qv.entry(InputBytes::from(k))
             .or_default()
-            .push(InputBytes::from(v.as_str()));
+            .push(InputBytes::from(v));
     }
     Ok(append_encoded_query(&base, &qv))
 }
