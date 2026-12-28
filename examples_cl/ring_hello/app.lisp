@@ -10,7 +10,7 @@
 ;;;; `def-routes` `:context` & `:middleware`), SSE, and Ring SPEC §3 WebSockets.
 
 (ring:def-ring-package #:ring-hello
-  (:export #:ring-hello-budget #:*ring-hello-app* #:*ring-hello-routes*))
+  (:export #:ring-hello-budget #:ring-hello-telemetry #:*ring-hello-app* #:*ring-hello-routes*))
 
 (cl:in-package #:ring-hello)
 
@@ -24,8 +24,18 @@
    :workers 2
    :max-concurrency 16
    :panic-message-bytes (eff:bytes 256 b)
-   :server-pct 75
-   :html-pct 25))
+   :server-pct 64
+   :html-pct 20
+   :otel-pct 8
+   :tracing-pct 8))
+
+(cl:defun ring-hello-telemetry ()
+  "Return declarative telemetry spec validated by ACL2 Domain 14 on startup (quiet SRE defaults)."
+  '(:service-name "ring-hello"
+    :log-filter "warn,ring_hello=info"
+    :console-output t
+    :exporter :ring-only
+    :trace-event-ring nil))
 
 ;;; 2. Typed Domain Records & Malli Request Schema ----------------------------
 
@@ -73,9 +83,12 @@
 (def-handler greet-handler ((:keys (path-params query-params)))
   (let who = (get path-params :who "world"))
   (let salutation = (get query-params :greeting "Hello"))
-  (:status 200
-   :headers (:content-type "text/plain")
-   :body (eff:cat salutation ", " who "!")))
+  (with-span "ring.greet" :kind :server
+    (log! :info "greet requested for " who)
+    (metric! :count :ring_hello_greets_total)
+    (:status 200
+     :headers (:content-type "text/plain")
+     :body (eff:cat salutation ", " who "!"))))
 
 (def-handler echo-handler ((:keys (request-method) :body (inp echo-input-schema)))
   (:status 201
@@ -102,7 +115,7 @@
 (def-handler events-handler (_)
   (:sse (fn (sse)
           (do
-            (_ <- (sse-send-event sse (sse-event :event "ready" :id "1" :data "ring-sse-online")))
+            (sse-send-event sse (sse-event :event "ready" :id "1" :data "ring-sse-online"))
             (sse-send-data sse "done")))))
 
 (def-handler ws-echo-handler ((:keys (is-websocket)))
@@ -157,6 +170,7 @@
       :default-charset "utf-8"
       :request-id (request-id-config :header "x-request-id" :response-header True)
       :request-size-limit (request-size-limit-config :max-bytes (eff:bytes 64 kb))
+      :logging (logging-config :level :info :target "ring_hello")
       :not-modified True
       :head True))
     (routes-handler *ring-hello-routes*))))

@@ -312,7 +312,7 @@
   (:meta :name "viewport" :content "width=device-width, initial-scale=1")
   (:meta :name "color-scheme" :content "light")
   (if (non-empty? nonce)
-      (ui-sdk-csp-meta :nonce nonce)
+      (html:ui-sdk-csp-meta :nonce nonce)
       (:meta :property "csp-nonce"))
   (each (lk loc-links)
     (:link :rel "alternate" :hreflang (hreflang-lang lk) :href (hreflang-href lk)))

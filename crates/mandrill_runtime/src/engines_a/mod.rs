@@ -9,74 +9,31 @@ pub mod persistence;
 pub mod stm;
 pub mod workflow;
 
-use crate::abi::MandrillStatus;
 use crate::engines_a_abi::MandrillEnginesAStats;
-use crate::ffi::{BridgeResult, map_memory_status};
-use crate::memory::{BASE_ALIGNMENT, align_up_usize, root_control_bytes};
-use effect::memory::{
-    Bytes, MemoryError, MemoryPlan, MemoryPolicy, MetadataLock, Partition, PreparedMemory,
-    RegionAllocator, RegionId,
-};
+use crate::ffi::BridgeResult;
+pub use crate::memory::exact_payload_demand;
+use crate::memory::prepare_subregion_with_alloc;
+use effect::memory::{MemoryPolicy, MetadataLock, PreparedMemory, RegionAllocator, RegionId};
 use effect_server::partition_demand::PartitionDemand;
-use std::alloc::{Layout, System};
 use std::collections::BTreeMap;
-use std::mem::{align_of, size_of};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-/// Compute exact partition demand from payload bytes and bounded allocation count.
-pub fn exact_payload_demand(
-    payload: Bytes,
-    allocs: usize,
-    max_align: usize,
-) -> Result<PartitionDemand, MemoryError> {
-    let word_charge = RegionAllocator::fresh_partition_capacity(Layout::new::<usize>())?.get();
-    let header = word_charge
-        .checked_sub(size_of::<usize>())
-        .ok_or(MemoryError::InvalidLayout)?;
-    let align = max_align.max(align_of::<usize>());
-    let per_alloc = header
-        .checked_add(align.saturating_sub(1))
-        .ok_or(MemoryError::ArithmeticOverflow)?;
-    let overhead = per_alloc
-        .checked_mul(allocs)
-        .ok_or(MemoryError::ArithmeticOverflow)?;
-    let bytes = payload.checked_add(Bytes::new(overhead))?;
-    Ok(PartitionDemand {
-        bytes,
-        alignment: align,
-        allocations: allocs,
-    })
-}
-
-/// Prepare a dedicated single-partition regional `PreparedMemory` for one opt-in engine handle.
+/// Prepare a single-partition regional `PreparedMemory` carved strictly inside `alloc`.
 pub fn prepare_engine_region(
+    alloc: RegionAllocator<'static>,
     region: RegionId,
     demand: PartitionDemand,
     label: &'static str,
 ) -> BridgeResult<PreparedMemory<'static>> {
-    let map_err = |e| (map_memory_status(e), label);
-    let align = demand.alignment.max(BASE_ALIGNMENT);
-    let part_bytes = align_up_usize(demand.bytes.get().max(align), align).map_err(map_err)?;
-    let ctrl = root_control_bytes(1, align).map_err(map_err)?;
-    let total = ctrl
-        .checked_add(part_bytes)
-        .and_then(|n| align_up_usize(n, align).ok())
-        .ok_or((MandrillStatus::InvalidConfig, "engine region size overflow"))?;
-    let parts = [Partition {
-        id: region,
-        capacity: Bytes::new(part_bytes),
-    }];
-    MemoryPlan::new(Bytes::new(total), &parts)
-        .and_then(|p| p.policy(MemoryPolicy::PreparedReuse).alignment(align))
-        .and_then(|p| p.prepare_in(System))
-        .map_err(map_err)
+    prepare_subregion_with_alloc(alloc, region, demand, MemoryPolicy::PreparedReuse, label)
 }
 
 /// Per-runtime opt-in handle registry for Group A engines.
 ///
 /// Allocates **0 bytes** on `new()` and releases every live handle cleanly on `shutdown()`.
 pub struct EnginesAState {
+    pub(crate) alloc: RegionAllocator<'static>,
     next_id: AtomicU64,
     pub(crate) stm: MetadataLock<BTreeMap<u64, Arc<stm::StmHandle>>>,
     pub(crate) persist_kv: MetadataLock<BTreeMap<u64, Arc<persistence::KvHandle>>>,
@@ -86,17 +43,12 @@ pub struct EnginesAState {
     pub(crate) cluster: MetadataLock<BTreeMap<u64, Arc<cluster::ClusterHandle>>>,
 }
 
-impl Default for EnginesAState {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl EnginesAState {
     /// Construct an empty zero-cost Group A engine registry (0 allocated bytes).
     #[must_use]
-    pub const fn new() -> Self {
+    pub const fn new(alloc: RegionAllocator<'static>) -> Self {
         Self {
+            alloc,
             next_id: AtomicU64::new(1),
             stm: MetadataLock::new(BTreeMap::new()),
             persist_kv: MetadataLock::new(BTreeMap::new()),

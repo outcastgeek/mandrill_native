@@ -16,17 +16,15 @@
   (res <- (eff:eff-fold (id:identity-signup (.username inp) (.password inp))
                         Err Ok))
   (match res
-    ((Err (id:IdentityConflict _)) (eff:eff-fail (mer:httpconflict "account_exists")))
-    ((Err (id:id-err _)) (eff:eff-fail (mer:HttpBadRequest
-                                        (id:identity-error-message id-err))))
+    ((Err (id:IdentityConflict _)) (eff:eff-fail (mer:HttpConflict "account_exists")))
+    ((Err id-err) (eff:eff-fail (mer:HttpBadRequest
+                                 (id:identity-error-message id-err))))
     ((Ok uid)
      (do
-      ;; Strictly unpriviledged role on public registration!
-      (_ <- (mer-lift (id:identity-assign-user-role
-                       (id:identity-user-id-raw uid) "taster")))
-      (resp <- (render-json req (RegisterOkJson True (.username inp) "taster")))
-      (pure (with-status resp 201))
-      ))))
+      ;; Strictly unprivileged role on public registration!
+      (_ <- (id:identity-assign-user-role
+             (id:identity-user-id-raw uid) "taster"))
+      (:status 201 :json (RegisterOkJson True (.username inp) "taster"))))))
 
 (def-handler auth-login-view ((req (MerRequest RoastRoot)))
   (inp <- (decode-body CredentialsInput-schema req))
@@ -39,8 +37,9 @@
                (mer:HttpUnauthorized "invalid_credentials")))))
   ;; Mint an initial method+URI-bound CSRF token bound to the newly issued session cookie
   (tok <- (csrf-token-for-headers req hdrs "POST" (mer:route-pattern :api-batches)))
-  (resp <- (render-json req (LoginOkJson True (.username inp) tok)))
-  (pure (with-header resp :cache-control "no-store")))
+  (:status 200
+   :headers (:cache-control "no-store")
+   :json (LoginOkJson True (.username inp) tok)))
 
 (def-handler auth-csrf-view ((req (MerRequest RoastRoot)))
   (q   <- (decode-query CsrfQueryInput-schema req))

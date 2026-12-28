@@ -79,6 +79,58 @@
   (:lease PreparedPoolLease)
   (:token :u64))
 
+;; Immutable Config Records for Scoped Lifecycle Brackets ---------------------
+
+(def-record PreparedQueueConfig (:accessors cl:nil :builder prepared-queue-config)
+  (:capacity  :ufix :default 16)
+  (:producers :ufix :default 1)
+  (:takers    :ufix :default 1))
+
+(def-record PreparedPubSubConfig (:accessors cl:nil :builder prepared-pubsub-config)
+  (:capacity       :ufix                  :default 16)
+  (:overflow       PreparedPubSubOverflow :default PubSubDropOldest)
+  (:replay         :ufix                  :default 0)
+  (:retain-current :bool                  :default coalton:False)
+  (:publishers     :ufix                  :default 1)
+  (:subscribers    :ufix                  :default 1))
+
+(def-record PreparedCallbackPubSubConfig (:accessors cl:nil :builder prepared-callback-pubsub-config)
+  (:capacity    :ufix                    :default 16)
+  (:overflow    CallbackPubSubOverflow   :default CallbackDropOldest)
+  (:replay      :ufix                    :default 0)
+  (:contention  CallbackPubSubContention :default CallbackContentionDropNewest)
+  (:subscribers :ufix                    :default 1))
+
+(def-record PreparedWatchConfig (:accessors cl:nil :builder prepared-watch-config)
+  (:receivers :ufix  :default 2)
+  (:versions  :ufix  :default 4)
+  (:initial   Octets :default (octets-empty)))
+
+(def-record PreparedSemaphoreConfig (:accessors cl:nil :builder prepared-semaphore-config)
+  (:capacity :ufix :default 1)
+  (:initial  :ufix :default 1)
+  (:waiters  :ufix :default 1))
+
+(def-record PreparedPartSemConfig (:accessors cl:nil :builder prepared-part-sem-config)
+  (:cap-per-part     :ufix :default 1)
+  (:partitions       :ufix :default 1)
+  (:waiters-per-part :ufix :default 1))
+
+(def-record PreparedSyncRefConfig (:accessors cl:nil :builder prepared-sync-ref-config)
+  (:versions :ufix  :default 4)
+  (:waiters  :ufix  :default 2)
+  (:initial  Octets :default (octets-empty)))
+
+(def-record PreparedSubRefConfig (:accessors cl:nil :builder prepared-sub-ref-config)
+  (:capacity    :ufix                  :default 16)
+  (:overflow    PreparedPubSubOverflow :default PubSubDropOldest)
+  (:subscribers :ufix                  :default 1)
+  (:initial     Octets                 :default (octets-empty)))
+
+(def-record PreparedPoolConfig (:accessors cl:nil :builder prepared-pool-config)
+  (:capacity    :ufix :default 4)
+  (:idle-ttl-ms :u64  :default (effect:ms 1 m)))
+
 (coalton-toplevel
   (derive Eq)
   (define-type PreparedSubEvent
@@ -607,4 +659,167 @@
                                     (rt:make-result-err st)))))))
         (eff-succeed (PreparedPoolAcquire
                       (%PreparedPoolLease (lisp (-> U64) (raw) (cl:car raw)))
-                      (lisp (-> U64) (raw) (cl:cdr raw))))))))
+                      (lisp (-> U64) (raw) (cl:cdr raw)))))))
+
+  ;; 8. Scoped Lifecycle Brackets
+  (declare with-prepared-queue
+           (HasRuntime :r => PreparedQueueConfig * (PreparedQueue -> (Effect :r RuntimeError :a))
+            -> (Effect :r RuntimeError :a)))
+  (define (with-prepared-queue cfg use-fn)
+    "Bracket creating a regional `PreparedQueue` and destroying it uninterruptibly on every `Exit`."
+    (eff-bracket
+     (prepared-queue-create (.capacity cfg) (.producers cfg) (.takers cfg))
+     (fn (q _) (eff-ignore (prepared-queue-destroy q)))
+     use-fn))
+
+  (declare with-prepared-pubsub
+           (HasRuntime :r => PreparedPubSubConfig * (PreparedPubSub -> (Effect :r RuntimeError :a))
+            -> (Effect :r RuntimeError :a)))
+  (define (with-prepared-pubsub cfg use-fn)
+    "Bracket creating a regional `PreparedPubSub` and destroying it uninterruptibly on every `Exit`."
+    (eff-bracket
+     (prepared-pubsub-create (.capacity cfg) (.overflow cfg) (.replay cfg)
+                             (.retain-current cfg) (.publishers cfg) (.subscribers cfg))
+     (fn (ps _) (eff-ignore (prepared-pubsub-destroy ps)))
+     use-fn))
+
+  (declare with-prepared-subscription
+           (HasRuntime :r => PreparedPubSub * (PreparedSubscription -> (Effect :r RuntimeError :a))
+            -> (Effect :r RuntimeError :a)))
+  (define (with-prepared-subscription ps use-fn)
+    "Bracket subscribing to `ps` and closing the `PreparedSubscription` uninterruptibly on every `Exit`."
+    (eff-bracket
+     (prepared-pubsub-subscribe ps)
+     (fn (sub _) (eff-ignore (prepared-subscription-close sub)))
+     use-fn))
+
+  (declare with-prepared-callback-pubsub
+           (HasRuntime :r => PreparedCallbackPubSubConfig * (PreparedCallbackPubSub -> (Effect :r RuntimeError :a))
+            -> (Effect :r RuntimeError :a)))
+  (define (with-prepared-callback-pubsub cfg use-fn)
+    "Bracket creating a regional `PreparedCallbackPubSub` and destroying it uninterruptibly on every `Exit`."
+    (eff-bracket
+     (prepared-callback-pubsub-create (.capacity cfg) (.overflow cfg) (.replay cfg)
+                                      (.contention cfg) (.subscribers cfg))
+     (fn (hub _) (eff-ignore (prepared-callback-pubsub-destroy hub)))
+     use-fn))
+
+  (declare with-prepared-watch
+           (HasRuntime :r => PreparedWatchConfig * (PreparedWatch -> (Effect :r RuntimeError :a))
+            -> (Effect :r RuntimeError :a)))
+  (define (with-prepared-watch cfg use-fn)
+    "Bracket creating a regional `PreparedWatch` and destroying it uninterruptibly on every `Exit`."
+    (eff-bracket
+     (prepared-watch-create (.receivers cfg) (.versions cfg) (.initial cfg))
+     (fn (w _) (eff-ignore (prepared-watch-destroy w)))
+     use-fn))
+
+  (declare with-prepared-semaphore
+           (HasRuntime :r => PreparedSemaphoreConfig * (PreparedSemaphore -> (Effect :r RuntimeError :a))
+            -> (Effect :r RuntimeError :a)))
+  (define (with-prepared-semaphore cfg use-fn)
+    "Bracket creating a regional `PreparedSemaphore` and destroying it uninterruptibly on every `Exit`."
+    (eff-bracket
+     (prepared-semaphore-create (.capacity cfg) (.initial cfg) (.waiters cfg))
+     (fn (sem _) (eff-ignore (prepared-semaphore-destroy sem)))
+     use-fn))
+
+  (declare with-prepared-permit
+           (HasRuntime :r => PreparedSemaphore * UFix * U64 * (PreparedPermit -> (Effect :r RuntimeError :a))
+            -> (Effect :r RuntimeError :a)))
+  (define (with-prepared-permit sem count timeout-ms use-fn)
+    "Bracket acquiring a `PreparedPermit` from `sem` and releasing it uninterruptibly on every `Exit`."
+    (eff-bracket
+     (prepared-semaphore-acquire sem count timeout-ms)
+     (fn (perm _) (eff-ignore (prepared-permit-release perm)))
+     use-fn))
+
+  (declare with-prepared-gate
+           (HasRuntime :r => UFix * (PreparedGate -> (Effect :r RuntimeError :a))
+            -> (Effect :r RuntimeError :a)))
+  (define (with-prepared-gate waiters use-fn)
+    "Bracket creating a regional `PreparedGate` and destroying it uninterruptibly on every `Exit`."
+    (eff-bracket
+     (prepared-gate-create waiters)
+     (fn (gate _) (eff-ignore (prepared-gate-destroy gate)))
+     use-fn))
+
+  (declare with-prepared-part-sem
+           (HasRuntime :r => PreparedPartSemConfig * (PreparedPartSem -> (Effect :r RuntimeError :a))
+            -> (Effect :r RuntimeError :a)))
+  (define (with-prepared-part-sem cfg use-fn)
+    "Bracket creating a regional `PreparedPartSem` and destroying it uninterruptibly on every `Exit`."
+    (eff-bracket
+     (prepared-part-sem-create (.cap-per-part cfg) (.partitions cfg) (.waiters-per-part cfg))
+     (fn (ps _) (eff-ignore (prepared-part-sem-destroy ps)))
+     use-fn))
+
+  (declare with-prepared-deferred
+           (HasRuntime :r => UFix * (PreparedDeferred -> (Effect :r RuntimeError :a))
+            -> (Effect :r RuntimeError :a)))
+  (define (with-prepared-deferred listeners use-fn)
+    "Bracket creating a regional `PreparedDeferred` and destroying it uninterruptibly on every `Exit`."
+    (eff-bracket
+     (prepared-deferred-create listeners)
+     (fn (d _) (eff-ignore (prepared-deferred-destroy d)))
+     use-fn))
+
+  (declare with-prepared-latch
+           (HasRuntime :r => UFix * (PreparedLatch -> (Effect :r RuntimeError :a))
+            -> (Effect :r RuntimeError :a)))
+  (define (with-prepared-latch capacity use-fn)
+    "Bracket creating a regional `PreparedLatch` and destroying it uninterruptibly on every `Exit`."
+    (eff-bracket
+     (prepared-latch-create capacity)
+     (fn (l _) (eff-ignore (prepared-latch-destroy l)))
+     use-fn))
+
+  (declare with-prepared-atomic-ref
+           (HasRuntime :r => Octets * (PreparedAtomicRef -> (Effect :r RuntimeError :a))
+            -> (Effect :r RuntimeError :a)))
+  (define (with-prepared-atomic-ref initial use-fn)
+    "Bracket creating a regional `PreparedAtomicRef` and destroying it uninterruptibly on every `Exit`."
+    (eff-bracket
+     (prepared-atomic-ref-create initial)
+     (fn (r _) (eff-ignore (prepared-atomic-ref-destroy r)))
+     use-fn))
+
+  (declare with-prepared-sync-ref
+           (HasRuntime :r => PreparedSyncRefConfig * (PreparedSyncRef -> (Effect :r RuntimeError :a))
+            -> (Effect :r RuntimeError :a)))
+  (define (with-prepared-sync-ref cfg use-fn)
+    "Bracket creating a regional `PreparedSyncRef` and destroying it uninterruptibly on every `Exit`."
+    (eff-bracket
+     (prepared-sync-ref-create (.versions cfg) (.waiters cfg) (.initial cfg))
+     (fn (r _) (eff-ignore (prepared-sync-ref-destroy r)))
+     use-fn))
+
+  (declare with-prepared-sub-ref
+           (HasRuntime :r => PreparedSubRefConfig * (PreparedSubRef -> (Effect :r RuntimeError :a))
+            -> (Effect :r RuntimeError :a)))
+  (define (with-prepared-sub-ref cfg use-fn)
+    "Bracket creating a regional `PreparedSubRef` and destroying it uninterruptibly on every `Exit`."
+    (eff-bracket
+     (prepared-sub-ref-create (.capacity cfg) (.overflow cfg) (.subscribers cfg) (.initial cfg))
+     (fn (sr _) (eff-ignore (prepared-sub-ref-destroy sr)))
+     use-fn))
+
+  (declare with-prepared-pool
+           (HasRuntime :r => PreparedPoolConfig * (PreparedPool -> (Effect :r RuntimeError :a))
+            -> (Effect :r RuntimeError :a)))
+  (define (with-prepared-pool cfg use-fn)
+    "Bracket creating a regional `PreparedPool` and destroying it uninterruptibly on every `Exit`."
+    (eff-bracket
+     (prepared-pool-create (.capacity cfg) (.idle-ttl-ms cfg))
+     (fn (pool _) (eff-ignore (prepared-pool-destroy pool)))
+     use-fn))
+
+  (declare with-prepared-pool-lease
+           (HasRuntime :r => PreparedPool * (PreparedPoolAcquire -> (Effect :r RuntimeError :a))
+            -> (Effect :r RuntimeError :a)))
+  (define (with-prepared-pool-lease pool use-fn)
+    "Bracket acquiring a `PreparedPoolAcquire` from `pool` and releasing its lease uninterruptibly on every `Exit`."
+    (eff-bracket
+     (prepared-pool-acquire pool)
+     (fn (acq _) (eff-ignore (prepared-pool-lease-release (pool-acquire-lease acq))))
+     use-fn)))

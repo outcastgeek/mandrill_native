@@ -836,14 +836,11 @@
       (fn (req)
         (let ((span-name (eff:cat span-prefix " " (srv:server-method->string (req-method req)) " " (req-uri req)))
               (inbound-tp (req-header req "traceparent")))
-          (do
-            (opts <- (eff:eff-map-error
-                      into-ring-error
-                      (eff:eff-from-result (otel:span-opts span-name :parent inbound-tp :kind :server))))
-            (otel:with-otel-span-in
-             opts
-             into-ring-error
-             (fn (sp)
+          (otel:with-span span-name :parent inbound-tp :kind :server
+            (sp-opt <- (otel:current-span))
+            (match sp-opt
+              ((None) (next req))
+              ((Some sp)
                (do
                  (tp <- (eff:eff-map-error into-ring-error (otel:otel-span-traceparent sp)))
                  (ctx <- (eff:eff-map-error into-ring-error (otel:otel-span-context sp)))
@@ -865,8 +862,8 @@
           (end-ns <- (eff:eff-map-error into-ring-error (eff:clock-now-ns)))
           (let elapsed-ms = (lisp (-> F64) (start-ns end-ns)
                               (cl:/ (cl:float (cl:max 0 (cl:- end-ns start-ns)) 1.0d0) 1000000.0d0)))
-          (_ <- (eff:eff-ignore (otel:otel-record-counter (eff:cat metric-prefix "_requests_total") "Total HTTP requests" 1)))
-          (_ <- (eff:eff-ignore (otel:otel-record-latency-ms (eff:cat metric-prefix "_duration_ms") elapsed-ms)))
+          (otel:metric! :count (eff:cat metric-prefix "_requests_total"))
+          (otel:metric! :latency (eff:cat metric-prefix "_duration_ms") elapsed-ms)
           (eff:eff-succeed resp)))))
 
   (declare wrap-timeout

@@ -5,6 +5,7 @@ use crate::abi::{MandrillRuntime, MandrillStatus, MandrillSubsystem};
 use crate::runtime::MandrillRuntimeInner;
 use effect::Defect;
 use effect::memory::{Allocation, FixedIndex, MemoryError, MetadataLock, RegionAllocator};
+use effect_tracing::native::with_default as with_tracing_default;
 use native_interop::{BorrowedSlice, catch_ffi};
 use std::alloc::Layout;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -330,7 +331,9 @@ pub fn run_ffi(body: impl FnOnce() -> Result<(), MandrillStatus>) -> i32 {
     .unwrap_or_else(|| MandrillStatus::InternalDefect.as_i32())
 }
 
-/// Panic-guarded C-ABI wrapper borrowing `MandrillRuntimeInner` and recording failure details.
+/// Panic-guarded C-ABI wrapper borrowing `MandrillRuntimeInner`, installing the active
+/// runtime `SharedDispatch` so real `crates/effect*` `tracing`/`Logger` events route
+/// through `R`'s configured `FilterSinkLayer`, and recording failure details on `Err`.
 ///
 /// # Safety
 /// `runtime` must be null or point to a live `MandrillRuntimeInner`.
@@ -342,14 +345,17 @@ pub unsafe fn run_ffi_rt(
     catch_ffi(|| {
         // SAFETY: caller guarantees `runtime` validity.
         match unsafe { borrow_runtime(runtime) } {
-            Ok(rt) => Ok(match body(rt) {
-                Ok(()) => MandrillStatus::Ok.as_i32(),
-                Err((status, msg)) => {
-                    let (trace_id_hi, trace_id_lo, span_id) = rt.env.current_trace_ids();
-                    rt.record_error(subsystem, status, trace_id_hi, trace_id_lo, span_id, msg);
-                    status.as_i32()
-                }
-            }),
+            Ok(rt) => {
+                let dispatch = rt.env.dispatch_slot.as_dispatch();
+                Ok(with_tracing_default(&dispatch, || match body(rt) {
+                    Ok(()) => MandrillStatus::Ok.as_i32(),
+                    Err((status, msg)) => {
+                        let (hi, lo, sid) = rt.env.current_trace_ids();
+                        rt.record_error(subsystem, status, hi, lo, sid, msg);
+                        status.as_i32()
+                    }
+                }))
+            }
             Err(status) => Ok(status.as_i32()),
         }
     })

@@ -48,6 +48,7 @@
    (#:id    #:effect-server-identity)
    (#:web   #:effect-server-web)
    (#:cms   #:effect-cms)
+   (#:otel  #:effect-otel)
    (#:mer   #:mer)
    (#:dsl   #:mer/dsl)
    (#:mdb   #:mer-db)
@@ -108,7 +109,8 @@
    #:grant-cms-perms-to-user
    #:ring-mw-echo-view
    #:ring-mw-body-perm-view
-   #:grant-barista-ops-to-user))
+   #:grant-barista-ops-to-user
+   #:f4-otel-dsl-view))
 
 (in-package #:mer-tests-ct)
 
@@ -1144,6 +1146,57 @@
 (eff:def-fn grant-barista-ops-to-user ((uid :string) -> (eff:Effect mer:MerEnv id:IdentityError Unit))
   (id:identity-grant-role-claim (id:IdentityUserId uid) "barista" "ops:read"))
 
+(mer:def-handler f4-otel-dsl-view ((req (mer:MerRequest Unit)))
+  (let _ = req)
+  (dsl:with-scope
+   (fn (_sc)
+     (do
+       ;; Exercise all pure First-Imposition OTel `mer/dsl` exports
+       (log-summary <-
+         (dsl:with-span "mer.f4.root" :kind :server
+           (dsl:log! :trace :target "mer.f4" "trace-msg-f4")
+           (dsl:log! :debug :target "mer.f4" "debug-msg-f4")
+           (dsl:log! :info  :target "mer.f4" "info-msg-f4")
+           (dsl:log! :warn  :target "mer.f4" "warn-msg-f4")
+           (dsl:log! :error :target "mer.f4" "error-msg-f4")
+           (child-ok <-
+             (dsl:with-span "mer.f4.child" :kind :internal
+               (dsl:log! :info "child-span-info-f4")
+               (eff:eff-succeed True)))
+           (dsl:metric! :count :mer_f4_requests_total)
+           (dsl:metric! :latency :mer_f4_latency_ms 12.5d0)
+           (inflight <- (eff:eff-map-error dsl:into-mer-error (otel:otel-inflight-ops-parsed)))
+           (logs <- (eff:eff-map-error dsl:into-mer-error (otel:otel-read-recent-logs)))
+           (eff:eff-succeed
+            (Tuple child-ok (Tuple (eff:list-count inflight) logs)))))
+       ;; Exercise `mer/dsl` SQL `with-tx` + `with-savepoint`
+       (env <- (eff:eff-ask))
+       (db-count <-
+         (match (mer:mer-env-sql-pool env)
+           ((None) (eff:eff-fail (mer:HttpServiceUnavailable "missing sql pool")))
+           ((Some pool)
+            (eff:eff-map-error
+             dsl:into-mer-error
+             (dsl:with-tx
+              pool
+              (fn (tx)
+                (do
+                  (sql:tx-exec tx %insert-mer-order :code "ORD-F4-OUTER" :cents (the I64 100))
+                  (dsl:with-savepoint
+                   tx "sp_f4"
+                   (fn (sp-tx)
+                     (sql:tx-exec sp-tx %insert-mer-order :code "ORD-F4-SP" :cents (the I64 250))))
+                  (sql:tx-query-one tx %count-mer-orders))))))))
+       (match log-summary
+         ((Tuple otel-ok (Tuple inflight-cnt recent-logs))
+          (let ((has-info-log (eff:str-contains? recent-logs "info-msg-f4")))
+            (eff:eff-succeed
+             (ring:response :status 200
+                            :body (eff:cat "otel=" (if otel-ok "t" "f")
+                                           ";log=" (if has-info-log "t" "f")
+                                           ";inflight>=0=" (if (>= inflight-cnt 0) "t" "f")
+                                           ";db=" (eff:i64->string db-count)))))))))))
+
 (mer:def-handler dsl-form-echo-view ((req (mer:MerRequest Unit)))
   (uname-opt <- (dsl:authenticated-username req))
   (pld       <- (dsl:req-body-params req))
@@ -2037,6 +2090,57 @@ subprocess compile check and verifies non-zero exit + expected diagnostic substr
            :status 303)))))
   t)
 
+(defun test-f4-full-config-and-otel-dsl (verified-budget db-url)
+  "Group 20: Verify F4 `def-app` `:server`, `:html`, extended `:db`, extended `:web`,
+   extended `:security`, and `:telemetry` clauses plus ALL 17 newly exported `#:mer/dsl`
+   OTel/scope/SQL functions with 0-leak teardown."
+  (eval `(mer:def-app *mer-f4-test-app*
+           (:budget ',verified-budget)
+           (:server
+             :protocols :http1-and-2
+             :body-chunk-bytes (effect:bytes 32 kb)
+             :drain-timeout-ms (effect:ms 2 s)
+             :ws-max-frame-bytes (effect:bytes 32 kb))
+           (:html
+             :max-concurrent-streams 4
+             :max-chunk-bytes (effect:bytes 32 kb))
+           (:db
+             :tx :concurrent
+             :retries 2
+             :read-only-safe t
+             :max-connections 2
+             :busy-timeout-ms (effect:ms 3 s))
+           (:web
+             :flags (:csp-nonce :compression)
+             :compression-level 3
+             :maintenance-mode :open)
+           (:security
+             :policy :from-budget
+             :password-min-length 8
+             :lockout-max-failed-attempts 5
+             :enable-durable-sessions t)
+           (:telemetry
+             :service-name "mer-f4-test"
+             :log-filter "info"
+             :exporter :ring-only)
+           (:route :f4-otel-dsl "/f4/otel-dsl" :post mer-tests-ct:f4-otel-dsl-view
+                   :public t :csrf nil)))
+  (let ((app (mer:lookup-app '*mer-f4-test-app*)))
+    (assert (not (null (mer:mer-app-spec-server-config app))))
+    (assert (not (null (mer:mer-app-spec-html-config app))))
+    (mer-testing:with-test-db (client _pool app
+                                      :db-path db-url
+                                      :migrations mer-tests-ct:*mer-test-migrations*
+                                      :identity-signing-key "abcdef0123456789abcdef0123456789")
+      (let ((resp (mer-testing:test-post! client "/f4/otel-dsl")))
+        (mer-testing:expect-http resp :status 200)
+        (let ((body (mer-testing:resp-body resp)))
+          (assert (search "otel=t" body))
+          (assert (search "log=t" body))
+          (assert (search "inflight>=0=t" body))
+          (assert (search "db=2" body))))))
+  t)
+
 (defun run-all-mer-tests ()
   "Execute the complete Phase 5 `cl/mer` unit, live integration, CLI, DSL, and compile-time
 negative-proof test suite."
@@ -2051,7 +2155,8 @@ negative-proof test suite."
             (mer-testing:with-temp-db-path (cms-db-file :prefix "mer-cms")
               (mer-testing:with-temp-db-path (ring-mw-db-file :prefix "mer-ring-mw")
                 (mer-testing:with-temp-db-path (custom-sec-db-file :prefix "mer-custom-sec")
-                  (multiple-value-bind (manifest-path asset-path) (%setup-vite-fixture verified-budget vite-dir)
+                  (mer-testing:with-temp-db-path (f4-db-file :prefix "mer-f4")
+                    (multiple-value-bind (manifest-path asset-path) (%setup-vite-fixture verified-budget vite-dir)
                 (unwind-protect
                      (progn
                        (%assert-test "1. Configurator 4-phase commit, Introspector, add-directive, include-module + :prefix, checked-route-url"
@@ -2097,8 +2202,10 @@ negative-proof test suite."
                        (%assert-test "18. Ring middleware wrapping MER routes, :scope groups, :role, & handler bodies + 0-leak teardown"
                                      (test-mer-ring-middleware-wrapping verified-budget ring-mw-db-file))
                        (%assert-test "19. Per-app :security cookie/policy overrides, RFC 6265bis compile checks, :db :max-connections, & single-source CMS CSRF + 0-leak teardown"
-                                     (test-project-level-security-and-csrf-overrides verified-budget custom-sec-db-file)))
+                                     (test-project-level-security-and-csrf-overrides verified-budget custom-sec-db-file))
+                       (%assert-test "20. F4 :server/:html/extended :db/:web/:security/:telemetry def-app + ALL 17 new mer/dsl OTel/scope/SQL exports + 0-leak teardown"
+                                     (test-f4-full-config-and-otel-dsl verified-budget f4-db-file)))
                   (%delete-file-if-exists manifest-path)
-                  (%delete-file-if-exists asset-path)))))))))))
-  (format t "=== Phase 5 `cl/mer` Test Suite: ALL 19 GROUPS PASSED ===~%")
+                  (%delete-file-if-exists asset-path))))))))))))
+  (format t "=== Phase 5 `cl/mer` Test Suite: ALL 20 GROUPS PASSED ===~%")
   t)

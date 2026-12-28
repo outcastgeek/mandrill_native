@@ -135,7 +135,9 @@ pub use engines_b_abi::{
 };
 
 use effect_server_web::diagnostics::{Measurement, OperationTracker, snapshot_process};
-use ffi::{read_slice_utf8, run_ffi, run_ffi_rt, write_out_scalar, write_out_str};
+use ffi::{
+    read_slice_utf8, run_ffi, run_ffi_rt, write_out_scalar, write_out_str,
+};
 use memory::{RuntimePolicy, compute_foundation_demand, compute_foundation_demand_with_policy};
 use native_interop::catch_ffi;
 use runtime::MandrillRuntimeInner;

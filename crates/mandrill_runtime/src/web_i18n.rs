@@ -1097,7 +1097,21 @@ fn spawn_catalog_actor(
     );
     let env_task = Arc::clone(env);
     let ready_err = ready.clone();
+    let (trace_hi, trace_lo, span_id) = env.current_trace_ids();
+    let inflight = crate::event_ring::InFlightGuard::begin_actor(
+        Arc::clone(env),
+        crate::event_ring::InFlightMeta {
+            op_id: env.next_actor_op_id(),
+            subsystem: "web",
+            label: "i18n_catalog_actor",
+            resource_id: 0,
+            trace_id_hi: trace_hi,
+            trace_id_lo: trace_lo,
+            span_id,
+        },
+    );
     let join_handle = env.spawn_tracked_handle(async move {
+        let _inflight = inflight;
         let exit = effect! {
             run_with_frames;
             program: lifecycle,

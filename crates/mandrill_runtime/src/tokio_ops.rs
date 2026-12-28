@@ -4,15 +4,14 @@
 
 use crate::abi::{MandrillEvent, MandrillEventKind, MandrillStatus};
 use crate::ffi::{BridgeResult, map_memory_status};
-use crate::memory::{BASE_ALIGNMENT, align_up_usize, root_control_bytes};
+use crate::memory::{BASE_ALIGNMENT, REGION_TOKIO, prepare_subregion_exact_bytes};
 use crate::runtime::{MandrillRuntimeEnv, MandrillRuntimeInner, OpEnv};
-use effect::memory::{Bytes, Memory, MemoryPlan, MemoryPolicy, MetadataLock, Partition, RegionId};
+use effect::memory::{Memory, MemoryPolicy, MetadataLock, RegionId};
 use effect::{
     Cancellation, ClockError, Exit, PreparedClockCapacity, PreparedClockError, PreparedTestClock,
     effect_future, effect_try_blocking,
 };
 use effect_tokio::{PreparedTokioClockError, PreparedTokioSleep};
-use std::alloc::System;
 use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::future::Future;
@@ -324,18 +323,16 @@ pub fn test_clock_create(
     };
     let map_mem = |e| (map_memory_status(e), "PreparedTestClock memory refused");
     let raw_bytes = cap.storage_bytes().map_err(map_mem)?.get();
-    let part_cap = align_up_usize(raw_bytes.saturating_mul(2).saturating_add(16 * 1024), BASE_ALIGNMENT)
-        .map_err(map_mem)?;
-    let ctrl = root_control_bytes(1, BASE_ALIGNMENT).map_err(map_mem)?;
-    let total = align_up_usize(ctrl.saturating_add(part_cap), BASE_ALIGNMENT).map_err(map_mem)?;
-    let partitions = [Partition {
-        id: REGION_TEST_CLOCK,
-        capacity: Bytes::new(part_cap),
-    }];
-    let mem = MemoryPlan::new(Bytes::new(total), &partitions)
-        .and_then(|p| p.policy(MemoryPolicy::PreparedReuse).alignment(BASE_ALIGNMENT))
-        .and_then(|p| p.prepare_in(System))
-        .map_err(map_mem)?;
+    let part_cap = raw_bytes.saturating_mul(2).saturating_add(16 * 1024);
+    let mem = prepare_subregion_exact_bytes(
+        &rt.memory,
+        REGION_TOKIO,
+        REGION_TEST_CLOCK,
+        part_cap,
+        BASE_ALIGNMENT,
+        MemoryPolicy::PreparedReuse,
+        "PreparedTestClock memory refused",
+    )?;
     let clock =
         PreparedTestClock::prepare(&mem, REGION_TEST_CLOCK, Duration::from_nanos(initial_ns), cap)
             .map_err(map_mem)?;

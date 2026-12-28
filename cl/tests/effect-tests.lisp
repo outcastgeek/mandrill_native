@@ -29,7 +29,8 @@
    #:test-streams-and-sinks
    #:test-pool-resolver-layer
    #:test-schema-and-refinements
-   #:test-live-runtime-integration))
+   #:test-live-runtime-integration
+   #:test-first-imposition-brackets))
 
 (in-package #:effect-tests-ct)
 
@@ -554,13 +555,282 @@
          (and passed (eff:shutdown-report-clean? report)))
         (_ False)))))
 
+;; ---------------------------------------------------------------------------
+;; Test 9: First-Imposition Contractions — Builders & Scoped `with-*` Brackets
+;; ---------------------------------------------------------------------------
+
+(eff:def-fn test-first-imposition-brackets ((verified-budget-plist :raw) -> :bool)
+  (let ((sched-ok
+          (let ((dflt   (eff:scheduler-config))
+                (custom (eff:scheduler-config :workers 2 :batch 16 :poll-ms 25)))
+            (and (== (.worker-count dflt) 1)
+                 (== (.poll-batch-size dflt) 16)
+                 (== (.poll-timeout-ms dflt) 25)
+                 (== (.worker-count custom) 2)
+                 (== (.poll-batch-size custom) 16)
+                 (== (.poll-timeout-ms custom) 25))))
+        (policy-default (eff:runtime-policy))
+        (policy-reuse   (eff:runtime-policy :memory-policy :prepared-reuse))
+        (with-rt-ok
+          (match (eff:run-effect-sync
+                  (the (eff:Effect Unit eff:RuntimeError (Tuple Boolean eff:ShutdownReport))
+                       (eff:with-runtime verified-budget-plist
+                         (fn (rt-h)
+                           (eff:eff-succeed
+                            (and (match (eff:runtime-memory-report rt-h)
+                                   ((Ok _) True)
+                                   ((Err _) False))
+                                 (match (eff:scheduler-create rt-h (eff:scheduler-config :workers 0))
+                                   ((Err _) True)
+                                   ((Ok _) False)))))))
+                  Unit)
+            ((eff:Succeeded (Tuple rt-ok report)) (and rt-ok (eff:shutdown-report-clean? report)))
+            (_ False))))
+    (match (Tuple policy-default policy-reuse)
+      ((Tuple (Ok _) (Ok pol-reuse))
+       (let ((workflow
+               (do
+                 ;; 1. Managed regional `MemoryScope` + buffer/text/slot-pool/frame-pool/native-domain/native-alloc
+                 (mem-ok <-
+                   (eff:with-memory-scope (eff:bytes 256 kb) eff:PolicyPreparedReuse 64
+                     (fn (sc)
+                       (do
+                         (buf-ok <-
+                           (eff:with-regional-buffer sc 64
+                             (fn (buf)
+                               (do
+                                 (eff:regional-buffer-write buf (eff:octets-from-string "fi-buf"))
+                                 (out <- (eff:regional-buffer-read buf))
+                                 (eff:eff-succeed (eff:octets-equal? out (eff:octets-from-string "fi-buf")))))))
+                         (txt-ok <-
+                           (eff:with-regional-text sc 64
+                             (fn (txt)
+                               (do
+                                 (eff:regional-text-push txt "fi-txt")
+                                 (out <- (eff:regional-text-read txt))
+                                 (eff:eff-succeed (== out "fi-txt"))))))
+                         (sp-ok <-
+                           (eff:with-slot-pool sc (eff:slot-pool-config :count 2 :buf-bytes (eff:bytes 64 b))
+                             (fn (sp)
+                               (do
+                                 (usage <- (eff:slot-pool-usage sp))
+                                 (eff:eff-succeed (> (eff:slot-pool-usage-capacity usage) 0))))))
+                         (fp-ok <-
+                           (eff:with-frame-pool sc (eff:frame-pool-config :count 2 :frame-bytes (eff:bytes 64 b) :align 8)
+                             (fn (fp)
+                               (do
+                                 (usage <- (eff:frame-pool-usage fp))
+                                 (eff:eff-succeed (> (eff:slot-pool-usage-capacity usage) 0))))))
+                         (nd-ok <-
+                           (eff:with-native-domain sc (eff:native-domain-config :class-bytes (eff:bytes 64 b) :align 8 :slots 2)
+                             (fn (dom)
+                               (eff:with-native-alloc dom 64 8
+                                 (fn (alloc)
+                                   (do
+                                     (eff:native-alloc-write alloc (eff:octets-from-string "fi-na"))
+                                     (out <- (eff:native-alloc-read alloc))
+                                     (eff:eff-succeed
+                                      (and (== (eff:octets-length out) 64)
+                                           (match (eff:octets->string out)
+                                             ((Ok s) (eff:str-starts-with? s "fi-na"))
+                                             ((Err _) False))))))))))
+                         (eff:eff-succeed (and buf-ok txt-ok sp-ok fp-ok nd-ok))))))
+
+                 ;; 2. Regional `Prepared*` concurrency brackets
+                 (pq-ok <-
+                   (eff:with-prepared-queue (eff:prepared-queue-config :capacity 4 :producers 2 :takers 2)
+                     (fn (pq)
+                       (do
+                         (eff:prepared-queue-offer pq (eff:octets-from-string "q1") 100)
+                         (out <- (eff:prepared-queue-take pq 100))
+                         (eff:eff-succeed (eff:octets-equal? out (eff:octets-from-string "q1")))))))
+                 (pps-ok <-
+                   (eff:with-prepared-pubsub
+                     (eff:prepared-pubsub-config :capacity 4 :overflow eff:PubSubDropOldest :replay 1 :retain-current True :publishers 2 :subscribers 2)
+                     (fn (pps)
+                       (eff:with-prepared-subscription pps
+                         (fn (psub)
+                           (do
+                             (eff:prepared-pubsub-publish pps (eff:octets-from-string "ev1") 100)
+                             (ev <- (eff:prepared-subscription-take psub 100))
+                             (eff:eff-succeed
+                              (match ev
+                                ((eff:PreparedSubItem bs) (eff:octets-equal? bs (eff:octets-from-string "ev1")))
+                                (_ False)))))))))
+                 (cbps-ok <-
+                   (eff:with-prepared-callback-pubsub
+                     (eff:prepared-callback-pubsub-config :capacity 4 :overflow eff:CallbackDropOldest :replay 1 :contention eff:CallbackContentionDropNewest :subscribers 2)
+                     (fn (cbps)
+                       (do
+                         (rep <- (eff:prepared-callback-pubsub-try-publish cbps (eff:octets-from-string "cb1")))
+                         (eff:eff-succeed (== (eff:cb-report-status rep) eff:CallbackAccepted))))))
+                 (pw-ok <-
+                   (eff:with-prepared-watch
+                     (eff:prepared-watch-config :receivers 2 :versions 4 :initial (eff:octets-from-string "w0"))
+                     (fn (pw)
+                       (do
+                         (eff:prepared-watch-publish pw (eff:octets-from-string "w1"))
+                         (out <- (eff:prepared-watch-borrow pw))
+                         (eff:eff-succeed (eff:octets-equal? out (eff:octets-from-string "w1")))))))
+                 (psem-ok <-
+                   (eff:with-prepared-semaphore (eff:prepared-semaphore-config :capacity 2 :initial 2 :waiters 2)
+                     (fn (psem)
+                       (eff:with-prepared-permit psem 1 100
+                         (fn (_)
+                           (do
+                             (avail <- (eff:prepared-semaphore-available psem))
+                             (eff:eff-succeed (== avail 1))))))))
+                 (pgate-ok <-
+                   (eff:with-prepared-gate 2
+                     (fn (pgate)
+                       (eff:eff-map (fn (_) True) (eff:prepared-gate-close pgate)))))
+                 (ppsem-ok <-
+                   (eff:with-prepared-part-sem (eff:prepared-part-sem-config :cap-per-part 2 :partitions 4 :waiters-per-part 2)
+                     (fn (ppsem)
+                       (do
+                         (opt <- (eff:prepared-part-sem-try-acquire ppsem "tenant-1" 1))
+                         (match opt
+                           ((Some p) (eff:eff-map (fn (_) True) (eff:prepared-permit-release p)))
+                           ((None)   (eff:eff-succeed False)))))))
+                 (pdef-ok <-
+                   (eff:with-prepared-deferred 2
+                     (fn (pdef)
+                       (do
+                         (eff:prepared-deferred-publish pdef 0 (eff:octets-from-string "done"))
+                         (out <- (eff:prepared-deferred-wait pdef 100))
+                         (eff:eff-succeed
+                          (match out
+                            ((eff:PreparedDeferredOk bs) (eff:octets-equal? bs (eff:octets-from-string "done")))
+                            (_ False)))))))
+                 (platch-ok <-
+                   (eff:with-prepared-latch 2
+                     (fn (platch)
+                       (do
+                         (eff:prepared-latch-open platch)
+                         (eff:eff-map (fn (_) True) (eff:prepared-latch-wait platch 100))))))
+                 (paref-ok <-
+                   (eff:with-prepared-atomic-ref (eff:octets-from-string "a0")
+                     (fn (paref)
+                       (do
+                         (eff:prepared-atomic-ref-swap paref (eff:octets-from-string "a1"))
+                         (out <- (eff:prepared-atomic-ref-get paref))
+                         (eff:eff-succeed (eff:octets-equal? out (eff:octets-from-string "a1")))))))
+                 (psref-ok <-
+                   (eff:with-prepared-sync-ref
+                     (eff:prepared-sync-ref-config :versions 4 :waiters 2 :initial (eff:octets-from-string "s0"))
+                     (fn (psref)
+                       (do
+                         (eff:prepared-sync-ref-update psref (eff:octets-from-string "s1") 100)
+                         (out <- (eff:prepared-sync-ref-read psref))
+                         (eff:eff-succeed (eff:octets-equal? out (eff:octets-from-string "s1")))))))
+                 (psubref-ok <-
+                   (eff:with-prepared-sub-ref
+                     (eff:prepared-sub-ref-config :capacity 4 :overflow eff:PubSubDropOldest :subscribers 2 :initial (eff:octets-from-string "r0"))
+                     (fn (psubref)
+                       (do
+                         (out <- (eff:prepared-sub-ref-read psubref))
+                         (eff:eff-succeed (eff:octets-equal? out (eff:octets-from-string "r0")))))))
+                 (ppool-ok <-
+                   (eff:with-prepared-pool (eff:prepared-pool-config :capacity 2 :idle-ttl-ms (eff:ms 1 m))
+                     (fn (ppool)
+                       (eff:with-prepared-pool-lease ppool
+                         (fn (acq)
+                           (eff:eff-succeed (> (eff:pool-acquire-token acq) 0)))))))
+
+                 ;; 3. Opt-in R16 engine brackets
+                 (stm-ok <-
+                   (eff:with-stm
+                     (fn (stm)
+                       (do
+                         (rid <- (eff:stm-ref-create stm (eff:octets-from-string "v1")))
+                         (res <- (eff:stm-ref-get stm rid))
+                         (eff:eff-succeed (eff:octets-equal? (eff:stm-read-value res)
+                                                             (eff:octets-from-string "v1")))))))
+                 (kv-ok <-
+                   (eff:with-persist-kv
+                     (fn (kv)
+                       (do
+                         (eff:persist-kv-put kv (eff:octets-from-string "k1") (eff:octets-from-string "v1") 0)
+                         (res <- (eff:persist-kv-get kv (eff:octets-from-string "k1")))
+                         (eff:eff-succeed (eff:octets-equal? (eff:persist-kv-read-value res)
+                                                             (eff:octets-from-string "v1")))))))
+                 (pqueue-ok <-
+                   (eff:with-persist-queue 4
+                     (fn (pqueue)
+                       (do
+                         (eff:persist-queue-offer pqueue (eff:octets-from-string "job1"))
+                         (clm <- (eff:persist-queue-claim pqueue))
+                         (eff:persist-queue-settle pqueue
+                                                   (eff:queue-claim-id clm)
+                                                   (eff:queue-claim-gen clm)
+                                                   eff:QueueSettleAck)
+                         (eff:eff-succeed (eff:octets-equal? (eff:queue-claim-payload clm)
+                                                             (eff:octets-from-string "job1")))))))
+                 (rl-ok <-
+                   (eff:with-ratelimit (eff:ratelimiter-config :limit 10 :window-ms (eff:ms 1 s) :min-limit 1 :max-limit 20)
+                     (fn (rl)
+                       (do
+                         (chk <- (eff:ratelimit-check rl (eff:octets-from-string "ip-1")))
+                         (eff:eff-succeed (eff:ratelimit-allowed? chk))))))
+                 (wf-ok <-
+                   (eff:with-workflow-engine (eff:workflow-engine-config :max-steps 8 :max-history 16)
+                     (fn (wf)
+                       (do
+                         (res <- (eff:workflow-run wf "run-fi-1" "payload" 0))
+                         (eff:eff-succeed (== (eff:workflow-run-result-status res) eff:WfCompletedOk))))))
+                 (cl-ok <-
+                   (eff:with-cluster 4
+                     (fn (cl-h)
+                       (do
+                         (gen <- (eff:cluster-lease-acquire cl-h "order" "o-1" "node-a" 5000))
+                         (eff:eff-succeed (> gen 0))))))
+                 (el-ok <-
+                   (eff:with-eventlog 16
+                     (fn (el)
+                       (do
+                         (app <- (eff:eventlog-append el "ev-1" "created" (eff:octets-from-string "d1")))
+                         (eff:eff-succeed (> (eff:eventlog-append-seq app) 0))))))
+                 (rpc-ok <-
+                   (eff:with-rpc 1024 4
+                     (fn (rpc-h)
+                       (do
+                         (wire <- (eff:rpc-encode-envelope rpc-h eff:RpcEnvRequest 1 "c-1" "ping"
+                                                           (eff:octets-from-string "hi")))
+                         (dec  <- (eff:rpc-decode-envelope rpc-h wire))
+                         (eff:eff-succeed (== (eff:rpc-meta-op-name (eff:rpc-decoded-meta dec)) "ping"))))))
+                 (rx-ok <-
+                   (eff:with-reactivity 16 8
+                     (fn (rx)
+                       (do
+                         (eff:reactivity-atom-set rx "k" (eff:octets-from-string "v"))
+                         (av <- (eff:reactivity-atom-get rx "k"))
+                         (eff:eff-succeed (eff:octets-equal? (eff:reactivity-atom-value av)
+                                                             (eff:octets-from-string "v")))))))
+
+                 (eff:eff-succeed
+                  (and mem-ok
+                       pq-ok pps-ok cbps-ok pw-ok psem-ok pgate-ok ppsem-ok
+                       pdef-ok platch-ok paref-ok psref-ok psubref-ok ppool-ok
+                       stm-ok kv-ok pqueue-ok rl-ok wf-ok cl-ok el-ok rpc-ok rx-ok)))))
+         (let ((sched-cfg (eff:scheduler-config :workers 2 :batch 16 :poll-ms 25)))
+           (match (eff:run-budget-with-policy verified-budget-plist
+                                              pol-reuse
+                                              sched-cfg
+                                              eff:make-default-runtime-env
+                                              workflow)
+             ((Ok (Tuple (eff:Succeeded passed) report))
+              (and sched-ok with-rt-ok passed (eff:shutdown-report-clean? report)))
+             (_ False)))))
+      (_ False))))
+
 ;;; ---------------------------------------------------------------------------
 ;;; Common Lisp Test Runner & Compile-Time Negative Proof Suite
 ;;; ---------------------------------------------------------------------------
 
 (defpackage #:effect-tests
   (:use #:cl)
-  (:export #:run-all-effect-tests))
+  (:export #:run-all-effect-tests
+           #:run-first-imposition-brackets-tests))
 
 (in-package #:effect-tests)
 
@@ -570,11 +840,28 @@
    :workers              2
    :max-concurrency      32
    :panic-message-bytes  (effect:bytes 256 b)
-   :event-ring           (:capacity 64 :producers 4 :takers 2 :bytes (effect:bytes 2 mb))
-   :tokio                (:blocking-admission 8)
+   :event-ring           (:capacity 64 :producers 4 :takers 2 :bytes (effect:bytes 4 mb))
+   :tokio                (:blocking-admission 8 :bytes (effect:bytes 2 mb))
    :error-detail-bytes   (effect:bytes 4 kb)
    :diagnostic-capacity  32)
   "Compile-time verified `cl/effect` test budget derived via Rust `compute-demand`.")
+
+(defparameter *first-imposition-test-budget*
+  (effect-budget:verified-budget
+   :memory               (effect:bytes 128 mb)
+   :process-bytes        (effect:bytes 16 mb)
+   :workers              2
+   :max-concurrency      16
+   :panic-message-bytes  (effect:bytes 512 b)
+   :event-ring           (:capacity 64 :producers 4 :takers 2 :bytes (effect:bytes 24 mb))
+   :tokio                (:blocking-admission 8 :bytes (effect:bytes 4 mb))
+   :rayon                (:workers 2 :admission 8 :bytes (effect:bytes 2 mb))
+   :server-pct           15
+   :html-pct             5
+   :web-pct              5
+   :error-detail-bytes   (effect:bytes 4 kb)
+   :diagnostic-capacity  32)
+  "Compile-time verified budget for First-Imposition bracket tests.")
 
 (defun %assert-test (label passed)
   (unless passed
@@ -624,6 +911,13 @@
                        (search "UNKNOWN INSTANCE" msg)
                        (search "NO INSTANCE" msg))))))))
 
+(defun run-first-imposition-brackets-tests ()
+  "Execute First-Imposition contraction tests (builders & scoped `with-*` brackets)."
+  (%assert-test "11. First-Imposition builders & scoped with-* brackets (MemoryScope/Prepared*/Engines + 0-leak teardown)"
+                (coalton:call-coalton-function #'effect-tests-ct:test-first-imposition-brackets
+                                               *first-imposition-test-budget*))
+  t)
+
 (defun run-all-effect-tests ()
   "Execute the complete Phase 3 `cl/effect` unit, integration, and negative compile-fail test suite."
   (format t "~%=== Running Phase 3 `cl/effect` Test Suite ===~%")
@@ -648,5 +942,6 @@
                 (test-compile-time-underbudget-rejection))
   (%assert-test "10. Negative Proof: Coalton 0.2 rejects missing HasSql capability on DefaultRuntimeEnv"
                 (test-compile-time-missing-capability-rejection))
-  (format t "=== Phase 3 `cl/effect` Test Suite: ALL 10 GROUPS PASSED ===~%")
+  (run-first-imposition-brackets-tests)
+  (format t "=== Phase 3 `cl/effect` Test Suite: ALL 11 GROUPS PASSED ===~%")
   t)

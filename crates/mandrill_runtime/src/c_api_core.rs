@@ -1665,16 +1665,23 @@ pub unsafe extern "C" fn mandrill_effect_json_parse_ex(
 ) -> i32 {
     // SAFETY: pointer validity guaranteed by caller.
     unsafe {
-        run_ffi_rt(runtime, MandrillSubsystem::EffectCore, |_rt| {
+        run_ffi_rt(runtime, MandrillSubsystem::EffectCore, |rt| {
             let raw = read_utf8(json_ptr, json_len).map_err(|st| (st, "invalid UTF-8 JSON"))?;
-            let tlv = effect_data::parse_json_ex_to_tlv(&JsonParseExRequest {
-                raw,
-                max_bytes,
-                max_depth,
-                error_mode,
-                unknown_fields,
-                dup_fields,
-            })?;
+            let alloc = crate::memory::clone_region_alloc(
+                &rt.effect_ops.alloc,
+                "json parse allocator clone refused",
+            )?;
+            let tlv = effect_data::parse_json_ex_to_tlv(
+                alloc,
+                &JsonParseExRequest {
+                    raw,
+                    max_bytes,
+                    max_depth,
+                    error_mode,
+                    unknown_fields,
+                    dup_fields,
+                },
+            )?;
             write_out_bytes(&tlv, out_ptr, out_cap, out_len)
                 .map_err(|st| (st, "json_parse_ex output underbudget"))
         })
@@ -1834,10 +1841,18 @@ pub unsafe extern "C" fn mandrill_effect_frame_encode(
 ) -> i32 {
     // SAFETY: pointer validity guaranteed by caller.
     unsafe {
-        run_ffi_rt(runtime, MandrillSubsystem::EffectCore, |_rt| {
+        run_ffi_rt(runtime, MandrillSubsystem::EffectCore, |rt| {
             let payload = read_bytes(payload_ptr, payload_len)
                 .map_err(|st| (st, "invalid frame payload"))?;
-            let encoded = effect_data::frame_encode(payload, max_payload)?;
+            let alloc = crate::memory::clone_region_alloc(
+                &rt.effect_ops.alloc,
+                "frame encode allocator clone refused",
+            )?;
+            let encoded = effect_data::frame_encode(
+                alloc,
+                payload,
+                max_payload,
+            )?;
             write_out_bytes(&encoded, out_ptr, out_cap, out_len)
                 .map_err(|st| (st, "frame_encode output underbudget"))
         })
@@ -2045,7 +2060,7 @@ pub unsafe extern "C" fn mandrill_effect_primary_key_encode(
 ) -> i32 {
     // SAFETY: pointer validity guaranteed by caller.
     unsafe {
-        run_ffi_rt(runtime, MandrillSubsystem::EffectCore, |_rt| {
+        run_ffi_rt(runtime, MandrillSubsystem::EffectCore, |rt| {
             let domain = read_utf8(domain_ptr, domain_len)
                 .map_err(|st| (st, "invalid primary key domain"))?;
             let namespace = read_utf8(namespace_ptr, namespace_len)
@@ -2059,7 +2074,16 @@ pub unsafe extern "C" fn mandrill_effect_primary_key_encode(
                     OwnedKeySegment::Unsigned(u) => KeySegmentRef::Unsigned(*u),
                 })
                 .collect();
-            let encoded = effect_data::primary_key_encode(domain, namespace, &refs)?;
+            let alloc = crate::memory::clone_region_alloc(
+                &rt.effect_ops.alloc,
+                "primary key encode allocator clone refused",
+            )?;
+            let encoded = effect_data::primary_key_encode(
+                alloc,
+                domain,
+                namespace,
+                &refs,
+            )?;
             write_out_bytes(&encoded, out_ptr, out_cap, out_len)
                 .map_err(|st| (st, "primary_key_encode output underbudget"))
         })

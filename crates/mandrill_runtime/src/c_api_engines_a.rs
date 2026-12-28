@@ -124,7 +124,11 @@ pub unsafe extern "C" fn mandrill_stm_create(
             } else {
                 *cfg_ptr
             };
-            let handle = Arc::new(StmHandle::create(cfg)?);
+            let alloc = crate::memory::clone_region_alloc(
+                &rt.engines_a.alloc,
+                "stm allocator clone refused",
+            )?;
+            let handle = Arc::new(StmHandle::create(alloc, cfg)?);
             let id = rt.engines_a.next_handle_id();
             rt.engines_a.stm.with(|map| {
                 map.insert(id, handle);
@@ -320,7 +324,11 @@ pub unsafe extern "C" fn mandrill_persist_kv_create(
             } else {
                 *cfg_ptr
             };
-            let kv = Arc::new(KvHandle::create(cfg)?);
+            let alloc = crate::memory::clone_region_alloc(
+                &rt.engines_a.alloc,
+                "persist kv allocator clone refused",
+            )?;
+            let kv = Arc::new(KvHandle::create(alloc, cfg)?);
             let id = rt.engines_a.next_handle_id();
             rt.engines_a.persist_kv.with(|map| {
                 map.insert(id, kv);
@@ -788,7 +796,15 @@ pub unsafe extern "C" fn mandrill_workflow_engine_create(
     // SAFETY: pointer validity guaranteed by caller.
     unsafe {
         run_ffi_rt(runtime, MandrillSubsystem::Runtime, |rt| {
-            let wf = Arc::new(WorkflowHandle::create(max_steps, max_history)?);
+            let alloc = crate::memory::clone_region_alloc(
+                &rt.engines_a.alloc,
+                "workflow allocator clone refused",
+            )?;
+            let wf = Arc::new(WorkflowHandle::create(
+                alloc,
+                max_steps,
+                max_history,
+            )?);
             let id = rt.engines_a.next_handle_id();
             rt.engines_a.workflow.with(|map| {
                 map.insert(id, wf);
@@ -883,7 +899,11 @@ pub unsafe extern "C" fn mandrill_cluster_create(
     // SAFETY: pointer validity guaranteed by caller.
     unsafe {
         run_ffi_rt(runtime, MandrillSubsystem::Runtime, |rt| {
-            let cl = Arc::new(ClusterHandle::create(shard_count)?);
+            let alloc = crate::memory::clone_region_alloc(
+                &rt.engines_a.alloc,
+                "cluster allocator clone refused",
+            )?;
+            let cl = Arc::new(ClusterHandle::create(alloc, shard_count)?);
             let id = rt.engines_a.next_handle_id();
             rt.engines_a.cluster.with(|map| {
                 map.insert(id, cl);

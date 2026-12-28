@@ -11,28 +11,30 @@ This tutorial is written for a *Common Lisp developer* who can read Coalton (wit
 - *Chapter 0 — Architecture & Coalton Reading Guide* :: CL-brain / Rust-runtime split, 2-way FFI over ~EventRing~ and ~FiberScheduler~ (zero Rust -> SBCL callbacks), regional budgets, Coalton syntax & typeclasses, and all 5 DB lifecycles.
 - *Chapter 1 — Standalone Ring Spec 1.5.1 + Fast-Twitch (~cl/effect_ring/~)* :: ~ring:def-ring-package~, immutable ~RingRequest~ / ~RingResponse :r~ / ~RingBody :r~, universal ~get~ / ~get-in~ / ~assoc~ / ~assoc-in~ / ~dissoc~, bare keywordized response maps (zero forced ~(response ...)~ wrapper), Ring destructuring, transparent ~LiftRing~ / ~IntoRingReturn~, Rust-backed middleware suite, ~ring:def-routes~, SSE, Ring SPEC §3 WebSockets, ~ring:serve~, and zero-port ~ring:with-test-server~.
 - *Chapter 2 — Minimal MER Hello World on Ring (~cl/mer/~)* :: ~def-app-package~ (with ~:context~), ~def-app~, verified ~:budget~, ~def-html~, ~url-path~, ~def-handler~, ~mer:router->ring-handler~, and zero-port ~with-test-app~.
-- *Chapter 3 — Domain Modeling, Malli Schemas, & MultiView ~EXCVIEW~* :: ~def-id~, ~def-enum~, ~def-record~, ~def-domain-error~, ~IntoMerError~, Malli ~def-schema~ & ~eff:Params~, Rust ~JsonWriter~, MultiViews, and ~(:exceptions ...)~.
-- *Chapter 4 — Core ~Effect :r :e :a~* :: 5-channel ~Exit~, ~eff-catch-all~, ~eff-fold-cause~, ~eff-ensuring~, ~eff-bracket~, ~eff-uninterruptible~, LIFO ~Scope~, all 17 capabilities, ~def-env~, ~Layer~, and standalone ~run-budget~.
-- *Chapter 5 — Fibers, Concurrency, Sync, & Streams* :: ~fork~, ~fork-in-scope~, ~race~, ~all-concurrent~, ~for-each-concurrent~, ~Ref~, ~SynchronizedRef~, ~SubscriptionRef~, ~Deferred~, ~Latch~, ~Semaphore~, ~PartitionedSemaphore~, ~Queue~, ~PubSub~, ~Watch~, ~Reactivity~, ~Stream~, and ~Sink~.
+- *Chapter 3 — Domain Modeling, Malli Schemas, & MultiView ~EXCVIEW~* :: ~def-id~, ~def-enum~, ~def-record~, ~def-domain-error~ (automatic ~:http~ -> ~IntoMerError~), Malli ~def-schema~ & ~eff:Params~, Rust ~JsonWriter~, MultiViews, and ~(:exceptions ...)~.
+- *Chapter 4 — Core ~Effect :r :e :a~* :: 5-channel ~Exit~, ~eff-catch-all~, ~eff-fold-cause~, ~eff-ensuring~, ~eff-bracket~, ~eff-uninterruptible~, LIFO ~Scope~, all 17 capabilities, ~def-env~, ~Layer~, regional memory pools, and standalone ~run-budget~.
+- *Chapter 5 — Fibers, Concurrency, Sync, Engines, & Streams* :: ~fork~, ~fork-in-scope~, ~race~, ~all-concurrent~, ~for-each-concurrent~, live ~eff:inflight-fibers~, ~Ref~, ~SynchronizedRef~, ~SubscriptionRef~, ~Deferred~, ~Latch~, ~Semaphore~, ~PartitionedSemaphore~, ~Queue~, ~PubSub~, ~Watch~, ~Reactivity~, Rust-backed ~Prepared*~ concurrency primitives, ~crates/effect~ engines (~STM~, ~EventLog~, ~Persistence~, ~Workflow~, ~Cluster~, ~RPC~, ~BatchScheduler~), ~Stream~, and ~Sink~.
 - *Chapter 6 — Schedules, Cache, Pools, Batching, & Services* :: ~schedule-spec~, ~eff-retry~, ~eff-repeat~, ~eff-timeout~, ~CronExpr~, ~RegionalCache~, ~ResourcePool~, ~RequestResolver~ (N+1 batching), ~Config~, ~Random~, ~Console~, ~Metrics~, and outbound ~HttpClient~.
-- *Chapter 7 — Tokio, Rayon, & OpenTelemetry (~effect-tokio~, ~effect-rayon~, ~effect-otel~)* :: Clocks, deadlines, debouncers, cron runners, blocking file I/O; Rust Rayon SHA-256 / Zstd / batch & SBCL ~LispCpuPool~; OTel spans, W3C ~traceparent~, trace-correlated logs, and async flush.
-- *Chapter 8 — Turso Native MVCC SQL & ~mer-db~* :: Turso ~TxConcurrent~ (~BEGIN CONCURRENT~), reversible ~def-migrations~ (native ~ALTER TABLE ... DROP COLUMN~), compile-time ~with-migrations~ + ~def-turso-query~ (raw SQL & HoneySQL), ~def-insert~ / ~def-update~ / ~def-delete~, ~NullableI64~, ~tm-tween~, ~retry-tween~, savepoints, and ~CommitOutcomeUnknown~.
-- *Chapter 9 — Hardened Security, Authn, Authz, RBAC, & Sessions* :: ~effect-server-identity~ + ~mer~: sealed nominal grants (~SelfGrant~, ~RecentSelfGrant~, ~ProtectedRequestGrant~, ~PermissionGrant~, ~ConcurrencyStamp~), ~def-acl-resource~, ~ACLHelper~, unprivileged signup, ~remember!~, ~forget!~, live DB TOCTOU ~policy_revision~, CSRF + Origin, step-up password, 10 RBAC CRUD APIs, ~d19-handle~, Encrypt-then-MAC flash & sessions.
-- *Chapter 10 — Typed UI, Static Assets, Vite, & i18n* :: ~@ui-sdk/web~ component library, ~def-layout~, ~def-page~, ~script-json~, ARIA/URL/XSS guards, ~def-vite-manifest~, CSP/CORS/HSTS, dual ~:static~ ~FileRange~ mounts, ~def-i18n-catalog~ + ~(t! ...)~, ~HreflangLink~, ~:probes~, and ~:metrics~.
+- *Chapter 7 — Tokio, Rayon, OpenTelemetry, & Cross-FFI Observability (~effect-tokio~, ~effect-rayon~, ~effect-otel~)* :: Clocks, deadlines, debouncers, cron runners, blocking file I/O; Rust Rayon SHA-256 / Zstd / batch & SBCL ~LispCpuPool~; declarative ~:telemetry~, zero-~otel-~-prefix ~with-span~ / ~log!~ / ~metric!~, per-crate Rust runtime logging from CL across all 11 ~crates/effect*~ targets, universal cross-FFI in-flight task tracking (18 Rust subsystems + CL ~effect::fiber~), W3C ~traceparent~, and universal non-MER OTLP transport callbacks.
+- *Chapter 8 — Turso Native MVCC SQL & ~mer-db~* :: Turso ~TxConcurrent~ (~BEGIN CONCURRENT~), reversible ~def-migrations~ (native ~ALTER TABLE ... DROP COLUMN~), compile-time ~with-migrations~ + ~def-turso-query~ (raw SQL & HoneySQL), ~def-insert~ / ~def-update~ / ~def-delete~, ~NullableI64~, ~tm-tween~, ~retry-tween~, ~:max-connections~, savepoints, and ~CommitOutcomeUnknown~.
+- *Chapter 9 — Hardened Security, Authn, Authz, RBAC, & Sessions* :: ~effect-server-identity~ + ~mer~: sealed nominal grants (~SelfGrant~, ~RecentSelfGrant~, ~ProtectedRequestGrant~, ~PermissionGrant~, ~ConcurrencyStamp~), ~def-acl-resource~, configurable ~:security~ cookie/TTL/PBKDF2/lockout/V2-password overrides (ACL2 Domain 21), unprivileged signup, ~remember!~, ~forget!~, live DB TOCTOU ~policy_revision~, CSRF + Origin, step-up password, 10 RBAC CRUD APIs, ~d19-handle~, Encrypt-then-MAC flash & sessions.
+- *Chapter 10 — Typed UI, Static Assets, Vite, & i18n* :: ~@ui-sdk/web~ component library, ~def-layout~, ~def-page~, ~script-json~, ARIA/URL/XSS guards, declarative ~:server~ / ~:html~ / ~:web~ configs (ACL2 Domains 18–19), ~def-vite-manifest~ + ~web:resolve-vite-relative-url~, CSP/CORS/HSTS, dual ~:static~ ~FileRange~ mounts, ~def-i18n-catalog~ + ~(t! ...)~ + ~web:i18n-translate~ + ~html:html-write-localized~, ~HreflangLink~, ~:probes~, and ~:metrics~.
 - *Chapter 11 — Real-Time Streaming: DSD Suspense, Datastar SSE, & WebSockets* :: Multi-slot SQL HTML5 DSD Suspense (~html-suspense~ + bare ~(:suspense ...)~), Ring ~(:sse ...)~ Datastar v1 live streams (~sse-send-retry~, ~sse-patch-elements~, ~sse-patch-signals~, ~sse-send-comment~), and RFC 6455 WebSockets (~:websocket~ + Ring SPEC §3 ~(:ws-listener ...)~).
 - *Chapter 12 — Full Pyramid Extensibility* :: ~def-resource-tree~ traversal, lineage & ~X-Vhm-Root~, ~@@viewname~, Layer-1 ~:pipeline~ vs Layer-2 ~def-tween~ & ~invoke-subrequest~, 8 built-in + custom ~:view-derivers~, all 6 lifecycle events, FIFO/LIFO callbacks, ~def-renderer~, ~:override-renderers~, ~def-request-method~, ~def-module~, ~add-directive~, ~settings-spec~, and ~Introspector~.
 - *Chapter 13 — Resource-Driven 3-Tier CMS (~effect-cms~ / ~contentmgmt2~)* :: Declarative ~cms:cms-resource~ models with per-field ~:form~ widget selection (~:text~, ~:select~, ~:textarea~, ~:localized~, ~:media~, ~:typed-value~, ~:datetime~, ~:duration~, ~:checkbox~, ~:hidden~, ~:tags~), ~:list~, ~:detail~, ~:filters~, ~:relations~, ~:seo~, ~:sitemap~, synced RBAC permissions, Turso ~cms:store-handlers~ (~with-cms-tx~), live ~cms:mer-extension~ mounting, custom ~:typed-value~ field editors, Tier-1 canonical pages & 422 rehydration, Tier-2 ~SharedHtml~ overrides on all 4 page kinds, Tier-3 ViewModels & reverse ~CmsCapabilityCall~ workers, ~html5ever~, ~chrono-tz~, and ~sitemap.xml~.
-- *Chapter 14 — Testing, Negative Proofs, Standalone Binaries, & Trivium Gate* :: Zero-port ~ring:with-test-server~ & ~mer-testing:with-test-db~, GC stress, subprocess negative compile-fail proofs (~run-negative-proof~), ~mer-cli:def-cli~, ~build-app-binary~, explicit ~migrate~ / ~seed~ / ~serve~, and ~cl/tests/trivium-gate.lisp~.
+- *Chapter 14 — Testing, ACL2 Certification, Negative Proofs, Standalone Binaries, & Trivium Gate* :: Zero-port ~ring:with-test-server~ & ~mer-testing:with-test-db~ (with ~test-recent-logs~ & ~test-inflight-ops~), GC stress, 56 certified ACL2 books (~./cl/formal/run-acl2-gate.sh~), 28 subprocess negative compile-fail proofs (~run-negative-proof~), ~mer-cli:def-cli~, ~build-app-binary~, explicit ~migrate~ / ~seed~ / ~serve~ CLI flags, and ~cl/tests/trivium-gate.lisp~.
 
 ** Prerequisites
 
-From the repository root, ensure both Rust shared libraries are built in ~dist/lib/~ (or ~zig-out/lib/~) and SBCL 2.6.11+ with Quicklisp is installed:
+From the repository root, build the debug Rust shared libraries into ~dist/lib/~ for fast local development and ensure SBCL 2.6.11+ with Quicklisp is installed:
 
 #+begin_src sh
-zig build runtime-prebuilt
-# Or pure Cargo (zero Zig dependency):
-# cargo build --release -p mandrill-runtime -p mandrill-comptime
-# mkdir -p dist/lib && cp target/release/libmandrill_runtime.* target/release/libmandrill_comptime_v1.* dist/lib/
+# Fast dev build (use --release only for production/benchmark builds):
+cargo build -p mandrill-runtime -p mandrill-comptime
+mkdir -p dist/lib
+# On macOS arm64, always remove before copying so AMFI sees a fresh code-signature inode:
+rm -f dist/lib/libmandrill_runtime.* dist/lib/libmandrill_comptime_v1.*
+cp target/debug/libmandrill_runtime.* target/debug/libmandrill_comptime_v1.* dist/lib/
 #+end_src
 
 * 0. Architecture & Reading Coalton in ~cl/~
@@ -87,18 +89,25 @@ A defining engineering invariant of ~cl/~ is *zero* ~cffi:defcallback~ registrat
             +-> forks a new Coalton fiber on FiberScheduler (unified in cl/effect_ring!)
             +-> fiber runs Ring/MER handler -> commits linear HttpResponseHandle / ws_send
 
-   [4] True 2-Way Reverse Capability Call (e.g. Rust effect_cms calling SBCL Turso Store):
+   [4] True 2-Way Reverse Capability Call (e.g. Rust effect_cms & OTLP Transport):
                                                   Rust CMS needs rows from consumer's store
        SBCL cms:with-cms-worker fiber <---------- Pushes CmsCapabilityCall{call_id, kind, payload}
        pulls call from EventRing                  into EventRing & awaits oneshot inside Tokio
             |
             +-> runs Coalton CmsStoreCapability (Turso MVCC queries)
             +-> calls cms-complete-capability-call(call_id, status, bytes) ---> unblocks Rust!
+
+       Same pattern powers universal non-MER OTLP export callbacks:
+       otel:otel-register-otlp-handler / otel-register-fiber-otlp-handler pulls
+       OtlpExportRequest batches (/v1/traces, /v1/logs, /v1/metrics) from EventRing
+       and completes them asynchronously without Rust ever calling back into SBCL.
 #+end_example
 
 Key operational rules for your code:
 
 - *Never block an SBCL worker fiber* :: Avoid synchronous OS sleeps, raw sockets, or heavy CPU loops on HTTP fibers. Use ~effect-tokio~, ~effect-rayon~ (or SBCL ~LispCpuPool~), ~effect-sql~, and ~effect-server-identity~ so fibers suspend cooperatively on ~EventRing~.
+- *SRE cross-FFI observability & in-flight tracking* :: Real asynchronous operations and long-lived background actors across all 18 Rust subsystems (~:runtime~, ~:memory~, ~:effect~, ~:tokio~, ~:rayon~, ~:server~, ~:sql~, ~:sql-tx~, ~:identity~, ~:web~, ~:cms~, ~:html~, ~:otel~, ~:http-live~, ~:http-synth~, ~:http-client~, ~:ws~, ~:cache~) are tracked in ~EventRing~ via RAII ~InFlightGuard~ and inspectable at near-zero overhead via ~otel:otel-inflight-ops~ / ~otel-inflight-ops-parsed~. On the CL side, ~FiberScheduler~ tracks live CL fibers via ~eff:inflight-fibers~. Real ~crates/effect*~ logs route through ~R~'s ~SharedDispatch~ / ~HasLogger~ / ~FilterSinkLayer~; defaults stay quiet (~warn~ / ~info~, ~:trace-event-ring False~), with ~mandrill_runtime::event_ring=debug~ and ~effect::fiber=debug~ strictly opt-in when diagnosing an issue.
+- *ACL2 mechanical certification (zero runtime overhead)* :: Critical validation, routing, security, telemetry, and FFI lifecycle kernels under ~cl/formal/~ (56 certified ACL2 books) compile natively into SBCL as pure ANSI-CL with zero ACL2 runtime packages loaded.
 - *Zero JSON glue across FFI* :: Requests, headers, SQL params/rows, auth contexts, CMS form field specs, and events cross the boundary as fixed C-ABI structs (~cl/mandrill_ffi/structs.lisp~, verified at load time by ~abi-check.lisp~).
 - *Standalone executables* :: ~save-lisp-and-die~ closes foreign library handles before image dump (~close-for-image-dump~) and reopens ~libmandrill_runtime~ on binary startup (~reopen-runtime-library~).
 
@@ -163,17 +172,31 @@ See the working reference app in [[file:ring_hello/app.lisp][examples_cl/ring_he
 (ring:def-ring-package #:roast-ping)
 (cl:in-package #:roast-ping)
 
-(def-record EchoInput (:derive (:eq))
+(cl:defun roast-ping-budget ()
+  (effect-budget:verified-budget
+   :memory (eff:bytes 128 mb) :process-bytes (eff:bytes 8 mb)
+   :workers 2 :max-concurrency 16 :panic-message-bytes (eff:bytes 256 b)
+   :server-pct 64 :html-pct 20 :otel-pct 8 :tracing-pct 8))
+
+(cl:defun roast-ping-telemetry ()
+  '(:service-name "roast-ping"
+    :log-filter "warn,roast_ping=info"
+    :console-output t
+    :exporter :ring-only
+    :trace-event-ring nil))
+
+(eff:def-record EchoInput (:json cl:nil :sql cl:nil :html cl:nil)
   (:message :string))
 
-(def-schema EchoInput
-  (:map (:message (:string :trim t :min 1 :error "message_required"))))
+(eff:def-schema echo-input-schema
+  (:map EchoInput
+    (:message (:string :trim cl:t :min 1 :error "message_required"))))
 
-(def-record EchoReply (:derive (:eq :json))
+(eff:def-record EchoReply (:json cl:t :sql cl:nil :html cl:nil)
   (:echo   :string)
   (:method :string))
 
-(def-html home-page ((greet-href :string))
+(html:def-html home-page ((greet-href :string))
   (:html :lang :en
     (:head (:meta :charset :utf-8) (:title "RoastPing Ring"))
     (:body
@@ -182,20 +205,26 @@ See the working reference app in [[file:ring_hello/app.lisp][examples_cl/ring_he
         (:p (:a :href greet-href "Greet world"))))))
 
 ;; 1. HTML handler — bare keywordized Ring response map, zero `(response ...)` wrapper
-(def-handler home (req)
+(def-handler home ((:keys (uri)))
+  (greet-href <- (reverse-path "hello" (make-list (Tuple "name" "world")) Nil))
   (:status 200
-   :html (home-page (url-path *routes* :hello :name "world"))))
+   :headers (:x-ring-uri uri)
+   :html (home-page greet-href)))
 
-;; 2. Path parameter via `get-in`
+;; 2. Path parameter via `get-in` + First-Imposition span/log/metric
 (def-handler hello (req)
-  (:status 200
-   :body (cat "Hello, " (get-in req (:path-params :name) "world") "!")))
+  (let who = (get-in req (:path-params :name) "world"))
+  (with-span "roast_ping.hello" :kind :server
+    (log! :info "hello requested for " who)
+    (metric! :count :roast_ping_hellos_total)
+    (:status 200
+     :body (eff:cat "Hello, " who "!"))))
 
 ;; 3. JSON API with Malli `:body` destructuring + bare `:status 201 :json`
-(def-handler echo-api ((:body (inp EchoInput-schema) :as req))
+(def-handler echo-api ((:keys (request-method) :body (inp echo-input-schema)))
   (:status 201
    :headers (:cache-control "no-store")
-   :json (EchoReply (.message inp) (srv:server-method->string (get req :request-method)))))
+   :json (EchoReply (.message inp) (srv:server-method->string request-method))))
 
 ;; 4. Server-Sent Events via bare `(:sse ...)`
 (def-handler tick-stream (_req)
@@ -206,10 +235,12 @@ See the working reference app in [[file:ring_hello/app.lisp][examples_cl/ring_he
             (sse-send-event sse (sse-event :event "tick" :id "1" :data "ready"))))))
 
 ;; 5. Ring SPEC §3 WebSocket via bare `(:ws-listener ...)` (RFC 6455 auto-pong built in!)
-(def-handler ws-echo (_req)
-  (:ws-listener
-   (ws-listener
-    :on-message (fn (sock msg) (ws-send-text sock (cat "echo:" msg))))))
+(def-handler ws-echo ((:keys (is-websocket)))
+  (if is-websocket
+      (:ws-listener
+       (ws-listener
+        :on-message (fn (sock msg) (ws-send-text sock (eff:cat "echo:" msg)))))
+      (:status 426 :body "WebSocket Upgrade Required")))
 
 ;; 6. Pure functional Ring middleware
 (def-middleware wrap-service-header (handler req)
@@ -218,20 +249,19 @@ See the working reference app in [[file:ring_hello/app.lisp][examples_cl/ring_he
 
 ;; 7. Fast-Twitch data route table + middleware stack
 (def-routes *routes*
-  (:get  "/"             home)
-  (:get  "/hello/{name}" hello)
-  (:post "/api/echo"     echo-api)
-  (:get  "/events"       tick-stream)
-  (:ws   "/ws/echo"      ws-echo))
+  (:get  "/"             home        :name :home)
+  (:get  "/hello/{name}" hello       :name :hello)
+  (:post "/api/echo"     echo-api    :name :echo)
+  (:get  "/events"       tick-stream :name :events)
+  (:get  "/ws/echo"      ws-echo     :name :ws-echo :websocket t))
 
-(def-fn app-handler ((req RingRequest) -> (Effect RingEnv RingError (RingResponse RingEnv)))
-  ((compose-middleware
-    (make-list wrap-service-header
-               ring-mw:wrap-params
-               ring-mw:wrap-json-body
-               ring-mw:wrap-json-response)
-    (routes-handler *routes*))
-   req))
+(eff:def-const *roast-ping-app*
+  (RingRequest -> (eff:Effect RingEnv RingError (RingResponse RingEnv)))
+  (wrap-service-header
+   ((wrap-defaults
+     (defaults-config :params True :json-body True :json-response True
+                      :logging (logging-config :level :info :target "roast_ping")))
+    (routes-handler *routes*))))
 #+end_src
 
 ** 1.3 Built-In Rust-Backed Ring & Fast-Twitch Middleware Suite
@@ -257,16 +287,21 @@ In ~ring:def-routes~, attach middleware per route OR across a scoped ~(:context 
                       :permission :orders/advance :csrf t)))
 #+end_src
 
-Test any Ring handler in-process at zero port cost with deterministic 0-leak verification:
+Test any Ring handler in-process at zero port cost with deterministic 0-leak verification, recent-log inspection, and EventRing in-flight snapshots:
 
 #+begin_src lisp
-(ring:with-test-server (srv #'roast-ping:app-handler
-                            :budget *roast-ping-budget*
+(ring:with-test-server (srv roast-ping:*roast-ping-app*
+                            :budget (roast-ping:roast-ping-budget)
+                            :telemetry (roast-ping:roast-ping-telemetry)
                             :routes roast-ping:*routes*)
   (ring:expect-http (ring:request! srv :get "/hello/Ada")
                     :status 200
                     :headers '(:x-service "roast-ping")
-                    :body "Hello, Ada!"))
+                    :body "Hello, Ada!")
+  (let ((logs (ring:test-recent-logs srv))
+        (inflight (ring:test-inflight-ops srv)))
+    (assert (search "hello requested for Ada" logs))
+    (assert (search "ring_depth=" inflight))))
 #+end_src
 
 * 2. Minimal MER Hello World on Top of Ring (~cl/mer/~)
@@ -280,14 +315,22 @@ Because ~cl/mer/~ stands directly on ~cl/effect_ring/~:
 - Any compiled MER router lifts back into a standard Ring handler via ~(mer:router->ring-handler router ctx-fn)~.
 
 #+begin_src lisp
-;; examples_cl/mer_hello/app.lisp (~30 LOC total)
+;; examples_cl/mer_hello/app.lisp
 (mer:def-app-package #:roastlog-hello)
 (cl:in-package #:roastlog-hello)
 
 (def-app *roastlog-hello*
-  (:budget :memory (bytes 64 mb) :process-bytes (bytes 16 mb)
+  (:budget :memory (bytes 104 mb) :process-bytes (bytes 8 mb)
            :workers 2 :max-concurrency 16 :panic-message-bytes (bytes 256 b)
-           :server-pct 70 :html-pct 30)
+           :server-pct 68 :html-pct 16 :otel-pct 8 :tracing-pct 8)
+  (:telemetry
+    :service-name     "roastlog-hello"
+    :log-filter       "warn,roastlog_hello=info"
+    :console-output   True
+    :trace-event-ring False
+    :exporter         :ring-only)
+  (:server :protocols :http1-and-2 :drain-timeout-ms (eff:ms 2 s))
+  (:html :max-concurrent-streams 4 :max-chunk-bytes (eff:bytes 32 kb))
   (:route :home  "/"             :get home  :public True)
   (:route :hello "/hello/{name}" :get hello :public True))
 
@@ -300,14 +343,21 @@ Because ~cl/mer/~ stands directly on ~cl/effect_ring/~:
         (:p (:a :href hello-href "Say hello to RoastLog"))))))
 
 (def-handler home (req)
-  (hello-href <- (url-path req :hello :name "RoastLog"))
-  (:status 200
-   :headers (:x-greet-link hello-href)
-   :html (hello-page "Welcome to RoastLog!" hello-href)))
+  (with-span "roastlog.home" :kind :server
+    (log! :info "home requested")
+    (metric! :count :roastlog_home_total)
+    (hello-href <- (url-path req :hello :name "RoastLog"))
+    (:status 200
+     :headers (:x-greet-link hello-href)
+     :html (hello-page "Welcome to RoastLog!" hello-href))))
 
 (def-handler hello (req)
-  (:status 200
-   :body (cat "Hello, " (get-in req (:path-params :name) "world") "!")))
+  (let name = (get-in req (:path-params :name) "world"))
+  (with-span "roastlog.hello" :kind :server
+    (log! :info "hello requested for " name)
+    (metric! :count :roastlog_hellos_total)
+    (:status 200
+     :body (cat "Hello, " name "!"))))
 #+end_src
 
 Test it with ~mer-testing:with-test-app~ (which delegates directly to ~ring:with-test-server~):
@@ -320,19 +370,22 @@ Test it with ~mer-testing:with-test-app~ (which delegates directly to ~ring:with
                            :body "Welcome to RoastLog!")
   (mer-testing:expect-http (mer-testing:test-get! app '(:hello :name "Ada"))
                            :status 200
-                           :body "Hello, Ada!"))
+                           :body "Hello, Ada!")
+  (assert (search "hello requested for Ada" (mer-testing:test-recent-logs app)))
+  (assert (search "in_flight=" (mer-testing:test-inflight-ops app))))
 #+end_src
 
 * 3. Domain Modeling, Malli Schemas, & MultiView ~EXCVIEW~
 
 ** 3.1 Nominal IDs, Closed Enums, Records, & Domain Errors
 
-Avoid raw ~String~ or ~I64~ equivocation by using ~eff:def-id~, ~eff:def-enum~, ~def-record~, and ~eff:def-domain-error~:
+Avoid raw ~String~ or ~I64~ equivocation by using ~eff:def-id~, ~eff:def-enum~, ~def-record~, and ~eff:def-domain-error~. Never write raw ~(coalton-toplevel (define-instance (IntoMerError ...) ...))~ walls in application code — when any variant in ~eff:def-domain-error~ declares ~:http~, it automatically generates both ~<name>->mer-error~ and ~(IntoMerError <Name>)~:
 
 #+begin_src lisp
 (eff:def-id BatchId :i64)
 
-(eff:def-enum RoastLevel (:derive (:eq :sql :json))
+;; Automatically derives Eq + string parse/format + SQL/HTML/JSON codecs for wire enums
+(eff:def-enum RoastLevel ()
   (RoastLight  "light")
   (RoastMedium "medium")
   (RoastDark   "dark"))
@@ -345,10 +398,13 @@ Avoid raw ~String~ or ~I64~ equivocation by using ~eff:def-id~, ~eff:def-enum~, 
   (:grams       :i64)
   (:price-cents :i64))
 
-(eff:def-domain-error RoastError
-  (RoastNotFound     :status 404 :message "Roast batch not found")
-  (RoastSoldOut      :status 409 :message "Roast batch sold out")
-  (RoastInvalidGrams :status 400 :message "Grams must be positive"))
+;; Closed domain error ADT with `:http` variants -> auto-generates `roast-error->mer-error`
+;; AND `(IntoMerError RoastError)` for transparent `<-` lifting in `def-handler`!
+(eff:def-domain-error RoastError ()
+  (BatchNotFound      :string         :http :not-found           :message "batch_not_found:")
+  (DuplicateBatchSlug :string         :http :conflict            :message "duplicate_slug:")
+  (InvalidTransition  :string :string :http :conflict            :message "cannot_transition:")
+  (RoasterOffline     :string         :http :service-unavailable :message "roaster_offline:"))
 #+end_src
 
 ** 3.2 Malli Schemas (~def-schema~) & Ring Destructuring
@@ -424,11 +480,11 @@ Core combinators (~#:effect~ / ~eff:~):
 
 Capabilities are Coalton typeclasses satisfied by ~MerEnv~ (and subsets by ~RingEnv~ or custom ~eff:def-env~ records): ~HasRuntime~, ~HasClock~, ~HasBlocking~, ~HasCpu~, ~HasCancellation~, ~HasConfig~, ~HasRandom~, ~HasMetrics~, ~HasHttpClient~, ~HasTracing~, ~HasOtel~, ~HasSql~, ~HasIdentity~, ~HasHtml~, ~HasWeb~, ~HasCms~, and ~HasI18n~. When you write a reusable library function constrained only by ~(eff:HasSql :r) => ...~, it works identically in a standalone ~run-budget~ script, a ~ring:~ API, or a full ~mer:~ app.
 
-* 5. Fibers, Concurrency, Synchronization, & Reactive Streams
+* 5. Fibers, Concurrency, Synchronization, Regional Engines, & Reactive Streams
 
 All concurrency runs cooperatively on SBCL's ~FiberScheduler~ backed by Rust's regional ~EventRing~ — zero raw OS locks around Effect state:
 
-- *Structured Concurrency* :: ~eff:fork~, ~eff:fork-in-scope~ (ties child lifetime to enclosing ~Scope~), ~eff:fiber-join~, ~eff:fiber-interrupt~, ~eff:race~ (interrupts loser automatically), ~eff:all-concurrent~, ~eff:for-each-concurrent~.
+- *Structured Concurrency & Live Fiber Inspection* :: ~eff:fork~, ~eff:fork-in-scope~ (ties child lifetime to enclosing ~Scope~), ~eff:fiber-join~, ~eff:fiber-interrupt~, ~eff:race~ (interrupts loser automatically), ~eff:all-concurrent~, ~eff:for-each-concurrent~, plus ~eff:inflight-fibers~ (returning ACL2-certified ~InFlightFiber~ snapshots of all active/suspended CL tasks with trace/span correlation).
 - *Effect-Native State & Coordination* ::
   - ~eff:Ref~ (~ref-make~, ~ref-get~, ~ref-set~, ~ref-update~, ~ref-modify~) for lock-free atomic state.
   - ~eff:SynchronizedRef~ for effectful atomic read-modify-write.
@@ -436,6 +492,10 @@ All concurrency runs cooperatively on SBCL's ~FiberScheduler~ backed by Rust's r
   - ~eff:Deferred~ (one-shot promise) and ~eff:Latch~ (countdown gate).
   - ~eff:Semaphore~ & ~eff:PartitionedSemaphore~ (per-key concurrency limits, e.g., per-roaster throttle).
   - ~eff:Queue~ (bounded backpressured MPMC) & ~eff:PubSub~ (multi-subscriber topic fan-out).
+- *Rust-Backed Regional Concurrency, Memory Pools, & Engines* ::
+  - ~cl/effect/prepared-concurrency.lisp~: Rust-backed ~PreparedQueue~, ~PreparedSemaphore~, ~PreparedBroadcast~, ~PreparedWatch~, and ~PreparedCancellationPool~ funded directly inside ~R~.
+  - ~cl/effect/memory-pools.lisp~: Fixed, bump, slab, and ring regional memory pools allocated strictly from the verified runtime budget.
+  - ~cl/effect/engines.lisp~: Full FFI bindings to all 8 ~crates/effect~ runtime engines — ~STM~ (~stm-*~), ~EventLog~ (~eventlog-*~), ~Persistence~ (~persistence-*~), ~Workflow~ (~workflow-*~), ~Cluster~ (~cluster-*~), ~RPC~ (~rpc-*~), ~BatchScheduler~ (~batch-sched-*~), and ~Reactivity~ (~reactivity-*~).
 - *Pull-Based Streams & Sinks* :: ~eff:Stream~ & ~eff:Sink~ compose chunked transformations (~stream-map~, ~stream-filter~, ~stream-take~, ~stream-run-collect~) with deterministic scope cleanup.
 
 #+begin_src lisp
@@ -457,11 +517,33 @@ All concurrency runs cooperatively on SBCL's ~FiberScheduler~ backed by Rust's r
 - *Resource Pools & N+1 Batching* :: ~eff:ResourcePool~ (~pool-with-resource~) and ~eff:RequestResolver~ coalesce concurrent per-item lookups into a single batched query.
 - *Built-In Services* :: ~eff:config-get~, ~eff:random-bytes~ / ~random-u64~, ~eff:console-info~, ~eff:metric-counter-inc~, and outbound non-blocking ~eff:HttpClient~ (~http-client-request~ -> ~EventRing~).
 
-* 7. Tokio, Rayon, & OpenTelemetry (~effect-tokio~, ~effect-rayon~, ~effect-otel~)
+* 7. Tokio, Rayon, OpenTelemetry, & Cross-FFI Observability (~effect-tokio~, ~effect-rayon~, ~effect-otel~)
 
 - *~effect-tokio~ (~tok:~)* :: Monotonic ~TokioInstant~ & ~TokioDeadline~, ~tokio-measure~, ~tokio-sleep~, debouncers, interval/cron runners, and non-blocking Tokio threadpool file reads (~tokio-read-file-bytes~, ~tokio-read-file-string~).
 - *~effect-rayon~ (~ray:~)* :: Offloads heavy CPU work to Rust Rayon's bounded admission pool (~rayon-sha256~, ~rayon-zstd-compress~, ~rayon-zstd-decompress~, ~rayon-batch~) or pure-Lisp CPU tasks to SBCL's ~LispCpuPool~ without blocking HTTP fibers.
-- *~effect-otel~ (~otel:~)* :: Creates structured tracing spans (~otel:span-opts~, ~otel:with-span~), propagates W3C ~traceparent~ across inbound/outbound HTTP (built into ~ring-mw:wrap-otel~), correlates structured logs with trace/span IDs, and flushes asynchronously on shutdown.
+- *Declarative ~(:telemetry ...)~ & SRE Quiet Defaults + Dynamic Opt-In Diagnostics* :: Keep production and app defaults quiet (~warn~ + your app target at ~info~, ~:trace-event-ring False~) so logging never degrades latency or drowns out signal. All real ~crates/effect*~ ~HasLogger~ / ~tracing~ logs route through ~R~'s ~SharedDispatch~ + ~FilterSinkLayer~; opt into targeted diagnostics dynamically via ~--log-filter~ / ~--trace-event-ring~ or ~otel:otel-configure-tracing~ / ~otel-configure-runtime~:
+  #+begin_src lisp
+  (:telemetry
+    :service-name     "roastlog"
+    :log-filter       "warn,roastlog=info"
+    :console-output   True
+    :trace-event-ring False
+    :log-routing      :native-events-as-logs
+    :exporter         :ring-only)
+  #+end_src
+- *First-Imposition Spans, Logs, & Metrics (Zero ~otel-~ Prefix in App Code)* :: Inside ~def-handler~, ~def-tween~, or ~def-middleware~, use ~with-span~, ~log!~, and ~metric!~ directly — trace context propagates automatically across both CL fibers and Rust FFI calls:
+  #+begin_src lisp
+  (mer:def-tween roast-obs-tween (next req)
+    :over  :mer-db/retry-tween
+    :under :ingress
+    (with-span "roastlog::http" :kind :server
+      (metric! :count :roastlog_http_requests_total)
+      (resp <- (next req))
+      (log! :info "roast-request " (get req :uri ""))
+      resp))
+  #+end_src
+- *Inspecting Live In-Flight Operations & Tasks Across FFI* :: Query live Rust sync/async/actor operations across all 18 subsystems via ~otel:otel-inflight-ops~ / ~otel:otel-inflight-ops-parsed~ (or ~test-inflight-ops~ in tests), query live CL fibers via ~eff:inflight-fibers~, and read the retained correlated log ring via ~otel:otel-recent-logs~ / ~test-recent-logs~.
+- *Universal Non-MER OTLP Transport Callbacks* :: Any CL program (standalone ~eff:run-budget~, Ring, or MER) can receive OTLP JSON export batches (~/v1/traces~, ~/v1/logs~, ~/v1/metrics~) directly via ~otel:otel-register-otlp-handler~ or ~otel:otel-register-fiber-otlp-handler~.
 
 #+begin_src lisp
 (def-handler export-manifest-digest (req)
@@ -525,7 +607,7 @@ Wrap queries inside ~(with-migrations *roast-migrations* ...)~. At macroexpansio
 
 ** 8.3 Per-Request MVCC Transactions (~tm-tween~ & ~retry-tween~)
 
-Declare ~(:db :tx :concurrent :retries 3 :read-only-safe True)~ in ~def-app~. Inside handlers:
+Declare ~(:db :tx :concurrent :retries 3 :read-only-safe True :max-connections 16)~ in ~def-app~ (with ~--max-connections~ CLI override). Inside handlers:
 - ~db-query~, ~db-query-one~, ~db-query-opt~, ~db-find-or-404~, and ~db-exec~ lazily open *one* ~BEGIN CONCURRENT~ transaction per request on first use (routes that do not touch the DB incur zero DB overhead).
 - On success, ~tm-tween~ commits automatically; on error, it rolls back asynchronously.
 - On ~HttpMvccConflict~, ~retry-tween~ clears the transaction and retries cleanly up to ~:retries~.
@@ -555,13 +637,23 @@ Security stands directly on Rust ~identity_rs~ — never plaintext cookies, neve
          (:deny  :everyone      :admin.roles.manage)))
 #+end_src
 
-Enable hardened policy, Encrypt-then-MAC sessions, and origin-checked CSRF in ONE ~def-app~ clause:
+Enable hardened policy, Encrypt-then-MAC sessions, origin-checked CSRF, and optional per-app cookie/TTL/PBKDF2/lockout/V2-password overrides (validated by ACL2 Domain 21) in ONE ~def-app~ clause:
 
 #+begin_src lisp
 (:security
-  :policy  :from-budget
-  :session :from-budget
-  :csrf    (:require True :check-origin True))
+  :policy            :from-budget
+  :session           :from-budget
+  :csrf              (:require True :check-origin True)
+  ;; Optional per-app overrides (RFC 6265bis + NIST SP 800-132 validated):
+  :auth-cookie       "roastlog_auth"
+  :flash-cookie      "roastlog_flash"
+  :cookie-path       "/"
+  :cookie-secure     False          ; override in prod via --cookie-secure or MER_COOKIE_SECURE=1
+  :same-site         :lax
+  :session-ttl       (seconds 24 h)
+  :recent-auth-window (seconds 15 m)
+  :pbkdf2-iterations 100000
+  :lockout-on-failure True)
 #+end_src
 
 ** 9.3 Auth, Step-Up, CSRF, Flash, & Live RBAC Admin APIs
@@ -580,10 +672,9 @@ Every authorization & antiforgery style executes the *exact same* live DB ~ident
 3. *Wrapping handlers or route groups with Ring middleware* :: Wrap any standalone Ring handler with ~ring:wrap-authenticated~, ~ring:wrap-role~, ~ring:wrap-permission~, ~ring:wrap-policy~, ~ring:wrap-anti-forgery~, or data-driven ~ring:wrap-auth~ — or wrap any MER handler with ~mer:wrap-ring-middleware~ and any MER route group with ~(:scope "/prefix" :middleware (...) ...)~:
 
 #+begin_src lisp
-;; 1. Handler-body live DB check (RingRequest OR MerRequest :ctx)
+;; 1. Handler-body live DB check (RingRequest OR MerRequest :ctx — transparent `<-` lifting!)
 (def-handler manual-check-view (req)
-  (ctx <- (eff:eff-map-error mer:ring-error->mer-error
-                             (ring:require-permission req "roast:manage")))
+  (ctx <- (ring:require-permission req "roast:manage"))
   (:status 200 :body (cat "Authorized: " (id:auth-ctx-username ctx))))
 
 ;; 2. Wrap a single Ring handler directly with data-driven `ring:wrap-auth`
@@ -630,9 +721,9 @@ Every HTML element is emitted through ~effect-html~'s typed DSL with automatic R
 
 ** 10.2 Vite Manifests, Dual Static Mounts, & Web Security
 
-- *Compile-time Vite verification* :: ~(web:def-vite-manifest *roast-vite* :dir "public/" :system :roastlog :url-prefix "/static")~ verifies every referenced JS/CSS entry in ~manifest.json~ at macroexpansion time and emits hashed URLs via ~web:vite-stylesheet~ / ~web:vite-script~ / ~asset-url~.
+- *Compile-time Vite verification* :: ~(web:def-vite-manifest *roast-vite* :dir "public/" :system :roastlog :url-prefix "/static")~ verifies every referenced JS/CSS entry in ~manifest.json~ at macroexpansion time and emits hashed URLs via ~web:vite-stylesheet~ / ~web:vite-script~ / ~web:asset-url~ (plus ~web:resolve-vite-relative-url~ for runtime resolution).
 - *Rust ~FileRange~ static serving* :: Declare ~(:vite *roast-vite*)~ + ~(:static (:max-age (seconds 365 d) :immutable True :serve True))~ for ETag/304, HTTP byte ranges (~206 Partial Content~), path-traversal rejection, and ~manifest.json~ blocking.
-- *CSP, CORS, HSTS, Probes, & Metrics* :: Configured declaratively in ~def-app~ via ~(:web ...)~, ~(:probes :service "roastlog" :readiness-check db-ready?)~ (auto-mounts ~/live~, ~/ready~, ~/health~ + ~*z~), and ~(:metrics :path "/metrics")~.
+- *ACL2-Validated ~:server~, ~:html~, & ~:web~ Configs + Probes & Metrics* :: Configure HTTP/1.1+H2C protocols & drain timeouts in ~(:server ...)~ (ACL2 Domain 18), HTML5 streaming limits in ~(:html ...)~, CSP/CORS/HSTS/output-cache in ~(:web ...)~ (ACL2 Domain 19), ~(:probes :service "roastlog" :readiness-check db-ready?)~ (auto-mounts ~/live~, ~/ready~, ~/health~ + ~*z~), and ~(:metrics :path "/metrics")~.
 
 ** 10.3 Compile-Time Verified i18n (~def-i18n-catalog~ & ~t!~)
 
@@ -653,7 +744,7 @@ Every HTML element is emitted through ~effect-html~'s typed DSL with automatic R
   (:batch_summary   :en-US "{origin}: {g}g"   :fr "{origin} : {g} g"))
 #+end_src
 
-Mount ~(:i18n :catalog *roast-i18n* :route-param :lang :negotiator (:locales (:en-US :fr) :sources ((:match-param :lang) (:header :accept-language))))~ in ~def-app~. MER automatically validates ~{lang}~ routes, pre-fills ~:lang~ in ~(url-path req :batches)~, pins the catalog generation per request, escapes translated text into ~HtmlSink~ via ~(t! req :batch_summary :origin (.origin b) :g (.grams b))~, and builds SEO ~HreflangLink~ alternates via ~(locale-links req "batches")~.
+Mount ~(:i18n :catalog *roast-i18n* :route-param :lang :negotiator (:locales (:en-US :fr) :sources ((:match-param :lang) (:header :accept-language))))~ in ~def-app~. MER automatically validates ~{lang}~ routes, pre-fills ~:lang~ in ~(url-path req :batches)~, pins the catalog generation per request, escapes translated text into ~HtmlSink~ via ~(t! req :batch_summary :origin (.origin b) :g (.grams b))~ (backed by ~web:i18n-translate~ and single-owner ~html:html-write-localized~), and builds SEO ~HreflangLink~ alternates via ~(locale-links req "batches")~.
 
 * 11. Real-Time Streaming: DSD Suspense, Datastar SSE, & WebSockets
 
@@ -901,35 +992,48 @@ Choose the exact customization tier per resource or page kind:
   #+end_src
 - *Tier 3 (Public Storefront Pages & Pure ViewModels + Reverse ~CmsCapabilityCall~ Workers)* :: Project domain rows into pure typed ViewModels (~cms:cms-build-list-page-vm~, ~cms:cms-build-detail-page-vm~, ~cms:cms-build-form-page-vm~) to render completely bespoke public pages using the exact same Turso tables, SEO head (~cms:cms-render-seo-head-full~), Schema.org JSON-LD (~cms:cms-build-json-ld~), rich sitemaps (~cms:cms-build-sitemap-entries-xml~), ~html5ever~ sanitizer (~cms:cms-sanitize-html~), shortcodes (~cms:cms-render-shortcodes~), content formats (~markdown~/~org~/~edn~), ~chrono-tz~ formatting (~cms:cms-format-localized-date-short~), and reverse ~EventRing~ workers (~cms:def-cms-store~, ~cms:def-cms-media~, ~cms:with-cms-worker~).
 
-* 14. Testing, Negative Proofs, Standalone Binaries, & Trivium Gate
+* 14. Testing, ACL2 Certification, Negative Proofs, Standalone Binaries, & Trivium Gate
 
-** 14.1 Zero-Port Integration Testing & GC Stress
+** 14.1 Zero-Port Integration Testing, Observability Assertions, & GC Stress
 
-Both ~ring:with-test-server~ and ~mer-testing:with-test-db~ execute full HTTP requests in-process over Rust's synthetic request channel with zero open TCP ports, reversible migration checks (~assert-reversible-migrations!~), GC stress testing (~run-gc-stress!~), and automatic 0-leak ~MandrillShutdownReport~ verification on exit.
+Both ~ring:with-test-server~ and ~mer-testing:with-test-db~ execute full HTTP requests in-process over Rust's synthetic request channel with zero open TCP ports, reversible migration checks (~assert-reversible-migrations!~), GC stress testing (~run-gc-stress!~), live cross-FFI log/in-flight assertions (~test-recent-logs~ & ~test-inflight-ops~), and automatic 0-leak ~MandrillShutdownReport~ verification on exit.
 
-** 14.2 Compile-Time Negative Proofs (~run-negative-proof~)
+** 14.2 Mandatory ACL2 Mechanical Certification & Conformance
 
-Verify that security and soundness invariants genuinely fail to compile — not merely pass happy-path tests:
-- ~cl/tests/negative/run-all.lisp~ runs 24 isolated SBCL subprocess compile checks proving unknown SQL columns, non-monotonic migrations, cyclic tweens/derivers, missing ~ProtectedRequestGrant~, non-~Traversable~ roots, missing ~:cms~ budget, raw ~(raw-html ...)~, and hand-rolled ARIA roles all fail at compile time.
+All guard-verified runtime kernels and cross-FFI protocol models in ~cl/formal/~ (56 books, 0 ~skip-proofs~, 0 ~defttag~, 0 ACL2 runtime packages in SBCL) are mechanically certified and verified against the live Rust + CL runtime:
 
-** 14.3 Explicit CLI & Standalone Executables
+#+begin_src sh
+./cl/formal/run-acl2-gate.sh
+sbcl --non-interactive --load cl/tests/formal-conformance-tests.lisp
+#+end_src
 
-Declare explicit subcommands with ~mer-cli:def-cli~ and compile a single compressed binary with ~mer-cli:build-app-binary~:
+** 14.3 Compile-Time Negative Proofs (~run-negative-proof~)
+
+Verify that security, config, and soundness invariants genuinely fail to compile — not merely pass happy-path tests:
+- ~cl/tests/negative/run-all.lisp~ runs *28* isolated SBCL subprocess compile checks proving unknown SQL columns, non-monotonic migrations, cyclic tweens/derivers, missing ~ProtectedRequestGrant~, non-~Traversable~ roots, missing ~:cms~ budget, raw ~(raw-html ...)~, hand-rolled ARIA roles, and invalid ACL2-validated ~:server~, ~:web~ CORS, ~:security~ V2 password, and ~with-span~ declarations all fail at compile time.
+
+** 14.4 Explicit CLI & Standalone Executables
+
+Declare explicit subcommands with ~mer-cli:def-cli~ and compile a standalone binary with ~mer-cli:build-app-binary~. Every CLI supports runtime overrides for telemetry (~--log-filter~, ~--console-logs~ / ~--no-console-logs~, ~--log-format text|json~, ~--otel-exporter ring-only|console|json|otlp~, ~--trace-event-ring~), security (~--cookie-secure~ / ~--no-cookie-secure~ / ~MER_COOKIE_SECURE~), and DB pooling (~--max-connections~):
 
 #+begin_src sh
 sbcl --non-interactive --load examples_cl/mer_traversal_cms/build.lisp
 ./dist/bin/mer_traversal_cms --smoke
 ./dist/bin/mer_traversal_cms migrate --db-url /tmp/roast.db
 ./dist/bin/mer_traversal_cms seed    --db-url /tmp/roast.db --identity-signing-key "<32+ byte secret>"
-./dist/bin/mer_traversal_cms serve   --db-url /tmp/roast.db --identity-signing-key "<32+ byte secret>" --bind 127.0.0.1:8080
+./dist/bin/mer_traversal_cms serve   --db-url /tmp/roast.db --identity-signing-key "<32+ byte secret>" \
+  --bind 127.0.0.1:8080
+# Opt-in targeted diagnostic tracing when troubleshooting a live issue:
+# ./dist/bin/mer_traversal_cms serve --db-url /tmp/roast.db --identity-signing-key "<32+ byte secret>" \
+#   --bind 127.0.0.1:8080 --log-filter "warn,mandrill_runtime::event_ring=debug,effect::fiber=debug" --trace-event-ring
 #+end_src
 
-** 14.4 Automated Workspace Anti-Drift Gate (~trivium-gate.lisp~)
+** 14.5 Automated Workspace Anti-Drift Gate (~trivium-gate.lisp~)
 
-Run the strict Trivium + Clojure Data/FP + /Let Over Lambda/ gate across ~cl/~, ~examples_cl/~, and any future project directory before shipping:
+Run the strict Trivium + Clojure Data/FP + /Let Over Lambda/ gate unfiltered across ~cl/~, ~examples_cl/~, and any future project directory before shipping (exit code MUST be ~0~ with ~0 violations~):
 
 #+begin_src sh
 sbcl --non-interactive --load cl/tests/trivium-gate.lisp -- --all
 #+end_src
 
-It enforces 0 violations across all 14 universal gates (no legacy synonyms or retired pre-Ring MER verbs, no equivocations, no magic numbers, no raw ~(lisp ...)~ or hardcoded HTML/JSON/URLs in consumer apps, <= 35 macros and <= 180 exports in ~#:mer/dsl~, and <= 3% plumbing density).
+It enforces 0 violations across all 14 universal gates (no legacy synonyms or retired pre-Ring MER verbs, no equivocations, no magic numbers, no raw ~(lisp ...)~, ~(coalton-toplevel ...)~, or hardcoded HTML/JSON/URLs in consumer apps, <= 35 macros and <= 180 exports in ~#:mer/dsl~, and <= 3% plumbing density).

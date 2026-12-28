@@ -146,12 +146,16 @@ impl SqlObservation for MandrillSqlObserver {
             }
         });
 
-        let op_name = sql_operation_label(completion.operation);
-        let count_val = completion.result_count.unwrap_or(0);
-        // Strictly redacted telemetry: operation category, outcome, duration, count only.
-        self.env.event_ring.emit_ring_debug(&format!(
-            "sql op={op_name} outcome={outcome_label} duration_ns={dur_ns} count={count_val}"
-        ));
+        // Strictly redacted opt-in diagnostic trace (zero formatting/allocation when trace_enabled is off).
+        if self.env.event_ring.is_trace_enabled() {
+            let op_name = sql_operation_label(completion.operation);
+            let count_val = completion.result_count.unwrap_or(0);
+            self.env.event_ring.emit_ring_trace_if_enabled(0, 0, 0, || {
+                format!(
+                    "sql op={op_name} outcome={outcome_label} duration_ns={dur_ns} count={count_val}"
+                )
+            });
+        }
     }
 
     fn diagnostic(&self, _defect: Defect) {

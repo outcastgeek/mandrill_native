@@ -272,7 +272,7 @@
                   (:p :class "muted mb-0" (t! req :menu_cta_signed_desc))))
             (if (str-empty? (.user nav))
                 (:ui-button
-                  (:a :href (url-for req :login-page :_query ((:next (get req :uri))))
+                  (:a :href (mer:url-for req :login-page :_query ((:next (get req :uri))))
                       :data-variant "solid"
                     (t! req :menu_cta_signin_btn)))
                 (:ui-button

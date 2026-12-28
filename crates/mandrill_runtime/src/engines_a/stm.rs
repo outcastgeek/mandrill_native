@@ -161,7 +161,10 @@ pub struct StmHandle {
 
 impl StmHandle {
     /// Prepare a self-contained regional STM domain and FIFO queue.
-    pub(crate) fn create(raw: MandrillStmConfig) -> BridgeResult<Self> {
+    pub(crate) fn create(
+        alloc: effect::memory::RegionAllocator<'static>,
+        raw: MandrillStmConfig,
+    ) -> BridgeResult<Self> {
         let cfg = ValidStmConfig::from_abi(raw)?;
         let map_mem = |e| (map_memory_status(e), "STM regional storage calculation failed");
         let domain_bytes = TransactionDomain::storage_bytes(cfg.domain_cap).map_err(map_mem)?;
@@ -184,7 +187,8 @@ impl StmHandle {
             .saturating_add(cfg.queue_cap.snapshots.get().saturating_mul(2))
             .saturating_add(64);
         let demand = exact_payload_demand(payload, allocs, BASE_ALIGNMENT).map_err(map_mem)?;
-        let prepared = prepare_engine_region(STM_REGION, demand, "STM region preparation refused")?;
+        let prepared =
+            prepare_engine_region(alloc, STM_REGION, demand, "STM region preparation refused")?;
         let reserved_bytes = u64::try_from(prepared.report().reserved.get()).unwrap_or(u64::MAX);
         let domain = transaction! {
             prepare_domain;

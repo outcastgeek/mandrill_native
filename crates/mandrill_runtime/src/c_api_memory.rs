@@ -241,7 +241,7 @@ pub unsafe extern "C" fn mandrill_memory_scope_create(
         run_ffi_rt(runtime, MandrillSubsystem::Memory, |rt| {
             let id = rt
                 .memory_pools
-                .scope_create(bytes, memory_policy, alignment)?;
+                .scope_create(&rt.memory, bytes, memory_policy, alignment)?;
             write_out_scalar(out_scope_id, id).map_err(|st| (st, "null out_scope_id pointer"))
         })
     }

@@ -92,6 +92,7 @@
 (defconstant +mandrill-event-ping-complete+ 22)
 (defconstant +mandrill-event-ws-ping+ 23)
 (defconstant +mandrill-event-ws-pong+ 24)
+(defconstant +mandrill-event-otel-export-request+ 25)
 
 ;; `MandrillSqlTxMode` & `MandrillSqlParamKind` (`#[repr(u32)]`)
 (defconstant +mandrill-sql-tx-concurrent+ 0)

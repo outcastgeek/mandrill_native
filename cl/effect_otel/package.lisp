@@ -28,6 +28,7 @@
    #:otel-configure-tracing
    #:otel-shutdown-providers
    #:otel-export-snapshot
+   #:make-cl-otlp-event-handler
    #:+default-otel-shutdown-budget-ms+
    #:+default-otel-batch-queue+
    #:+default-otel-batch-size+
@@ -111,6 +112,7 @@
    ;; Runtime telemetry & tracing options (`otel.lisp`)
    #:OtelRuntimeConfig
    #:otel-config
+   #:validate-otel-config
    #:otel-config-service-name
    #:otel-config-filter-directives
    #:otel-config-otlp-endpoint
@@ -188,11 +190,9 @@
    #:otel-span-traceparent
    #:otel-span-context
    #:otel-span-end
+   #:current-span
+   #:with-span
    #:with-otel-span
-   #:with-otel-span-in
-   #:with-child-otel-span
-   #:with-server-otel-span
-   #:with-client-otel-span
 
    ;; Trace-correlated logs, labeled OTel metrics, export snapshot, provider lifecycle, & EventRing ops (`otel.lisp`)
    #:OtelFlushSummary
@@ -201,15 +201,37 @@
    #:otel-log
    #:otel-log-in-span
    #:otel-log-with-context
+   #:log!
+   #:metric!
    #:otel-read-recent-logs
    #:otel-configure-tracing
    #:otel-configure-tracing-full
    #:otel-configure-runtime
    #:otel-inflight-ops
    #:otel-inflight-ops-parsed
-   #:otel-record-counter
-   #:otel-record-latency-ms
    #:otel-record-metric-labeled
    #:otel-export-snapshot
    #:otel-shutdown-providers
-   #:otel-flush))
+   #:otel-flush
+
+   ;; Universal OTLP HTTP transport handler (works directly with `cl/effect`, zero MER dependency)
+   #:OtlpSignal
+   #:OtlpTraces
+   #:OtlpLogs
+   #:OtlpMetrics
+   #:otlp-signal-code
+   #:otlp-signal-from-code
+   #:OtlpExportBatch
+   #:otlp-batch-signal
+   #:otlp-batch-method
+   #:otlp-batch-url
+   #:otlp-batch-headers
+   #:otlp-batch-body
+   #:OtlpExportResponse
+   #:make-otlp-export-response
+   #:otlp-response-status
+   #:otlp-response-headers
+   #:otlp-response-body
+   #:otlp-ok-response
+   #:otel-register-otlp-handler
+   #:otel-register-fiber-otlp-handler))

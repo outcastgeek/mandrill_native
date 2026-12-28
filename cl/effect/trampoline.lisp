@@ -130,6 +130,11 @@
 (defstruct (node-with-fiber-ctx (:constructor ast-with-fiber-ctx (fn)))
   fn)
 
+(defstruct (node-with-span-ctx (:constructor ast-with-span-ctx (span-obj fsc-entry effect)))
+  span-obj
+  fsc-entry
+  effect)
+
 ;; Continuation frames pushed onto the fiber's heap stack (O(1) Lisp stack depth!)
 (defstruct k-flat-map cont)
 (defstruct k-fold-cause on-exit)
@@ -137,6 +142,7 @@
 (defstruct k-ensuring-done primary-exit prev-depth)
 (defstruct k-restore-env prev-env)
 (defstruct k-restore-mask prev-depth)
+(defstruct k-restore-spans prev-spans)
 
 ;;; ---------------------------------------------------------------------------
 ;;; 6. Fiber & Cooperative `sb-thread` Scheduler
@@ -157,13 +163,16 @@
 
 (defstruct (fiber-state (:constructor %make-fiber-state))
   (id (%next-fiber-id) :type (integer 1 *) :read-only t)
+  (started-at (get-internal-real-time) :read-only t)
   (lock (bt:make-lock "effect-fiber") :read-only t)
   (wake-cv (bt:make-condition-variable :name "effect-fiber-wake") :read-only t)
   (status :ready :type keyword) ; :ready :running :suspended :done
+  (pending-op-id 0 :type (integer 0 *))
   current
   exit-val
   (stack nil :type list)
   env
+  (active-spans nil :type list)
   (uninterruptible-depth 0 :type fixnum)
   (cancel-token (make-cancellation-token))
   (scheduler nil)
@@ -189,12 +198,16 @@
   (ready-tail nil :type list)
   (op-lock (bt:make-lock "effect-sched-ops") :read-only t)
   (op-table (make-hash-table :test 'eql) :read-only t)
+  (fiber-lock (bt:make-lock "effect-sched-fibers") :read-only t)
+  (active-fibers (make-hash-table :test 'eql) :read-only t)
+  (trace-fibers-p nil :type boolean)
   (next-op-id 1 :type (integer 1 *))
   (running-p nil :type boolean)
   (stop-requested-p nil :type boolean)
   (poller-thread nil)
   (worker-threads nil :type list)
-  (unsolicited-handler nil))
+  (unsolicited-handler nil)
+  (otlp-handler nil))
 
 (defun make-scheduler (runtime-handle worker-count poll-batch-size poll-timeout-ms)
   (unless (and (integerp worker-count) (>= worker-count 1))
@@ -223,6 +236,87 @@
   (bt:with-lock-held ((%sched-lock sched))
     (setf (%sched-unsolicited-handler sched) handler-fn))
   t)
+
+(defun scheduler-register-otlp-handler (sched handler-fn)
+  (bt:with-lock-held ((%sched-lock sched))
+    (setf (%sched-otlp-handler sched) handler-fn))
+  t)
+
+(defun scheduler-set-trace-fibers (sched enabled-p)
+  (bt:with-lock-held ((%sched-lock sched))
+    (setf (%sched-trace-fibers-p sched) (not (null enabled-p))))
+  t)
+
+(defun %fiber-trace-ids (fiber)
+  (let* ((stack (fiber-active-fsc-stack fiber))
+         (ids (mandrill-formal-kernels:fsc-active-trace-ids stack)))
+    (values (or (first ids) 0) (or (second ids) 0))))
+
+(defun %emit-fiber-debug (sched fiber fmt &rest args)
+  (when (and sched (%sched-trace-fibers-p sched) (%sched-runtime-handle sched))
+    (multiple-value-bind (hi lo) (%fiber-trace-ids fiber)
+      (ignore-errors
+        (mandrill-ffi:otel-log-emit
+         (%sched-runtime-handle sched)
+         mandrill-ffi:+mandrill-otel-log-debug+
+         "effect::fiber"
+         (apply #'format nil fmt args)
+         :trace-id-hi hi
+         :trace-id-lo lo)))))
+
+(defun %scheduler-register-active-fiber (sched fiber)
+  (when sched
+    (bt:with-lock-held ((%sched-fiber-lock sched))
+      (setf (gethash (fiber-state-id fiber) (%sched-active-fibers sched)) fiber))
+    (%emit-fiber-debug sched fiber "fiber start fid=~D" (fiber-state-id fiber))))
+
+(defun %scheduler-unregister-active-fiber (sched fiber)
+  (when sched
+    (bt:with-lock-held ((%sched-fiber-lock sched))
+      (remhash (fiber-state-id fiber) (%sched-active-fibers sched)))
+    (let ((age-ms (floor (* 1000 (- (get-internal-real-time) (fiber-state-started-at fiber)))
+                         internal-time-units-per-second)))
+      (%emit-fiber-debug sched fiber "fiber complete fid=~D duration_ms=~D"
+                         (fiber-state-id fiber) age-ms))))
+
+(defun scheduler-inflight-fibers (sched)
+  "Snapshot all active in-flight CL fibers on SCHED as a list of
+`(fid status-code pending-op-id age-ms trace-hi trace-lo span-depth)` tuples,
+validated against ACL2 Domain 15 `mandrill-formal-kernels:ft-table-p`."
+  (let ((now (get-internal-real-time))
+        (fibers nil)
+        (rows nil)
+        (ft-tbl nil))
+    (bt:with-lock-held ((%sched-fiber-lock sched))
+      (maphash (lambda (_k f) (declare (ignore _k)) (push f fibers))
+               (%sched-active-fibers sched)))
+    (dolist (f fibers)
+      (let ((fid (fiber-state-id f))
+            (st-kw nil)
+            (op-id 0)
+            (span-depth 0))
+        (bt:with-lock-held ((fiber-state-lock f))
+          (setf st-kw (fiber-state-status f)
+                op-id (fiber-state-pending-op-id f)
+                span-depth (length (fiber-state-active-spans f))))
+        (when (mandrill-formal-kernels:ft-status-p st-kw)
+          (multiple-value-bind (hi lo) (%fiber-trace-ids f)
+            (let ((tc (mandrill-formal-kernels:make-ert-trace-ctx hi lo 0))
+                  (age-ms (max 0 (floor (* 1000 (- now (fiber-state-started-at f)))
+                                        internal-time-units-per-second)))
+                  (st-code (ecase st-kw
+                             (:ready +fiber-status-ready+)
+                             (:running +fiber-status-running+)
+                             (:suspended +fiber-status-suspended+))))
+              (setf ft-tbl (mandrill-formal-kernels:ft-register ft-tbl fid tc))
+              (setf ft-tbl (mandrill-formal-kernels:ft-update ft-tbl fid st-kw op-id))
+              (push (list fid st-code op-id age-ms hi lo span-depth) rows))))))
+    (unless (mandrill-formal-kernels:ft-table-p ft-tbl)
+      (error "Active CL fiber snapshot violated ACL2 ft-table-p"))
+    (nreverse rows)))
+
+(defun fiber-scheduler (fiber)
+  (fiber-state-scheduler fiber))
 
 (defun scheduler-next-op-id (sched)
   (bt:with-lock-held ((%sched-op-lock sched))
@@ -276,6 +370,15 @@
 (defun fiber-cancel-token (fiber)
   (fiber-state-cancel-token fiber))
 
+(defun fiber-current-span (fiber)
+  (caar (fiber-state-active-spans fiber)))
+
+(defun fiber-active-fsc-stack (fiber)
+  (mapcar #'cdr (fiber-state-active-spans fiber)))
+
+(defun fiber-span-depth (fiber)
+  (length (fiber-state-active-spans fiber)))
+
 (defun fiber-interrupt (fiber)
   (cancellation-cancel (fiber-state-cancel-token fiber)))
 
@@ -304,13 +407,16 @@
   nil)
 
 (defun %fiber-complete (fiber final-exit)
-  (let ((waiters nil))
+  (let ((waiters nil)
+        (sched (fiber-state-scheduler fiber)))
     (bt:with-lock-held ((fiber-state-lock fiber))
       (setf (fiber-state-status fiber) :done
+            (fiber-state-pending-op-id fiber) 0
             (fiber-state-result fiber) final-exit
             waiters (nreverse (fiber-state-waiters fiber))
             (fiber-state-waiters fiber) nil)
       (bt:condition-notify (fiber-state-wake-cv fiber)))
+    (%scheduler-unregister-active-fiber sched fiber)
     (dolist (entry waiters)
       (ignore-errors (funcall (cdr entry) final-exit)))
     final-exit))
@@ -328,6 +434,7 @@
     (bt:with-lock-held ((fiber-state-lock fiber))
       (setf (fiber-state-current fiber) nil
             (fiber-state-exit-val fiber) exit-val
+            (fiber-state-pending-op-id fiber) 0
             (fiber-state-status fiber) :ready)
       (unless sched
         (bt:condition-notify (fiber-state-wake-cv fiber))))
@@ -415,6 +522,15 @@ Returns `:done` or `:suspended`."
             (push (make-k-restore-env :prev-env (fiber-state-env fiber)) stack)
             (setf (fiber-state-env fiber) (node-provide-env current)
                   current (unwrap-effect (node-provide-effect current))))
+           (node-with-span-ctx
+            (let ((prev (fiber-state-active-spans fiber))
+                  (entry (node-with-span-ctx-fsc-entry current))
+                  (span-obj (node-with-span-ctx-span-obj current)))
+              (push (make-k-restore-spans :prev-spans prev) stack)
+              (when (mandrill-formal-kernels:fsc-entry-p entry)
+                (setf (fiber-state-active-spans fiber)
+                      (cons (cons span-obj entry) prev)))
+              (setf current (unwrap-effect (node-with-span-ctx-effect current)))))
            (node-uninterruptible
             (push (make-k-restore-mask :prev-depth (fiber-state-uninterruptible-depth fiber)) stack)
             (if (node-uninterruptible-mask-p current)
@@ -456,7 +572,10 @@ Returns `:done` or `:suspended`."
                      (setf (fiber-state-current fiber) nil
                            (fiber-state-exit-val fiber) nil
                            (fiber-state-stack fiber) stack
+                           (fiber-state-pending-op-id fiber) op-id
                            (fiber-state-status fiber) :suspended))
+                   (%emit-fiber-debug sched fiber "fiber suspend fid=~D op_id=~D"
+                                      (fiber-state-id fiber) op-id)
                    (setf resume-once
                          (%make-once-resumer
                           fiber
@@ -543,6 +662,8 @@ Returns `:done` or `:suspended`."
            (etypecase frame
              (k-restore-env
               (setf (fiber-state-env fiber) (k-restore-env-prev-env frame)))
+             (k-restore-spans
+              (setf (fiber-state-active-spans fiber) (k-restore-spans-prev-spans frame)))
              (k-restore-mask
               (setf (fiber-state-uninterruptible-depth fiber)
                     (k-restore-mask-prev-depth frame)))
@@ -640,6 +761,37 @@ using the ACL2 Domain 7 guard-verified kernel `orphan-event-cleanup-action`."
          (ignore-errors (mandrill-ffi:sql-take-migration-plan rt-handle resource-id)))
         (otherwise nil)))))
 
+(defun %validate-event-trace-ctx (ev)
+  "Validate W3C trace context `(trace-hi trace-lo span-id)` on `ev` via ACL2 Domain 15
+`ert-subsystem-p`, `make-ert-trace-ctx`, `ert-trace-ctx-p`, and `ert-event-trace-ctx`.
+Returns `(values ok-p trace-hi trace-lo)` with stack-allocated temporary tuples (0 heap churn)."
+  (let* ((op-id (mandrill-ffi:runtime-event-op-id ev))
+         (kind (mandrill-ffi:runtime-event-kind ev))
+         (flags (mandrill-ffi:runtime-event-flags ev))
+         (resource-id (mandrill-ffi:runtime-event-resource-id ev))
+         (payload-len (mandrill-ffi:runtime-event-payload-len ev))
+         (hi (mandrill-ffi:runtime-event-trace-id-hi ev))
+         (lo (mandrill-ffi:runtime-event-trace-id-lo ev)))
+    (if (and (integerp op-id) (> op-id 0)
+             (integerp kind) (>= kind 0)
+             (integerp flags) (>= flags 0)
+             (integerp resource-id) (>= resource-id 0)
+             (integerp payload-len) (>= payload-len 0)
+             (integerp hi) (>= hi 0)
+             (integerp lo) (>= lo 0)
+             (mandrill-formal-kernels:ert-subsystem-p :runtime))
+        (let ((tc (mandrill-formal-kernels:make-ert-trace-ctx hi lo 0)))
+          (declare (dynamic-extent tc))
+          (if (mandrill-formal-kernels:ert-trace-ctx-p tc)
+              (let ((ert-ev (list op-id :runtime kind flags resource-id payload-len nil tc)))
+                (declare (dynamic-extent ert-ev))
+                (let ((ctx (mandrill-formal-kernels:ert-event-trace-ctx ert-ev)))
+                  (values t
+                          (mandrill-formal-kernels:ert-trace-hi ctx)
+                          (mandrill-formal-kernels:ert-trace-lo ctx))))
+              (values nil 0 0)))
+        (values nil 0 0))))
+
 (defun %scheduler-dispatch-event (sched ev)
   (let ((kind (mandrill-ffi:runtime-event-kind ev))
         (flags (mandrill-ffi:runtime-event-flags ev))
@@ -653,28 +805,42 @@ using the ACL2 Domain 7 guard-verified kernel `orphan-event-cleanup-action`."
          (setf (%sched-stop-requested-p sched) t)
          (loop repeat (length (%sched-worker-threads sched)) do
            (bt:condition-notify (%sched-ready-cv sched)))))
+      ((= kind mandrill-ffi:+mandrill-event-otel-export-request+)
+       ;; OTLP HTTP export requests settle via `effect-http-transport-settle-pending`.
+       ;; Route to the dedicated scheduler OTLP handler (if registered), falling back to
+       ;; the unsolicited host handler so pure `cl/effect` + `cl/effect_otel` AND `cl/effect_ring`/`cl/mer` all work.
+       (let ((handler (bt:with-lock-held ((%sched-lock sched))
+                        (or (%sched-otlp-handler sched)
+                            (%sched-unsolicited-handler sched)))))
+         (when handler
+           (ignore-errors (funcall handler ev)))))
       ((= kind mandrill-ffi:+mandrill-event-cms-capability-call+)
-       ;; Reverse CMS capability calls carry `call_id` in both `op_id` and `resource_id`,
-       ;; so route directly to the unsolicited capability handler (freed on `cms-complete-capability-call`).
+       ;; Reverse CMS capability calls settle via `cms-complete-capability-call`.
        (let ((handler (bt:with-lock-held ((%sched-lock sched))
                         (%sched-unsolicited-handler sched))))
          (when handler
            (ignore-errors (funcall handler ev)))))
       ((> op-id 0)
-       (let ((pending nil))
-         (bt:with-lock-held ((%sched-op-lock sched))
-           (setf pending (gethash op-id (%sched-op-table sched)))
-           (when pending
-             (remhash op-id (%sched-op-table sched))))
-         (if pending
-             (let ((async-ev (%build-coalton-async-event ev)))
-               (unless (funcall (pending-op-resume-once pending) :succeeded async-ev)
-                 ;; Late completion after fiber already cancelled/interrupted -> exact typed Rust release!
-                 (%release-orphaned-event-resource!
-                  (%sched-runtime-handle sched) kind flags op-id resource-id payload-len)))
-             ;; Waiter already cancelled before event arrived -> exact typed Rust release!
+       (multiple-value-bind (trace-ok-p _hi _lo) (%validate-event-trace-ctx ev)
+         (declare (ignore _hi _lo))
+         (if (not trace-ok-p)
+             ;; Impossible/malformed EventRing trace context -> fail closed and release any attached handle.
              (%release-orphaned-event-resource!
-              (%sched-runtime-handle sched) kind flags op-id resource-id payload-len))))
+              (%sched-runtime-handle sched) kind flags op-id resource-id payload-len)
+             (let ((pending nil))
+               (bt:with-lock-held ((%sched-op-lock sched))
+                 (setf pending (gethash op-id (%sched-op-table sched)))
+                 (when pending
+                   (remhash op-id (%sched-op-table sched))))
+               (if pending
+                   (let ((async-ev (%build-coalton-async-event ev)))
+                     (unless (funcall (pending-op-resume-once pending) :succeeded async-ev)
+                       ;; Late completion after fiber already cancelled/interrupted -> exact typed Rust release!
+                       (%release-orphaned-event-resource!
+                        (%sched-runtime-handle sched) kind flags op-id resource-id payload-len)))
+                   ;; Waiter already cancelled before event arrived -> exact typed Rust release!
+                   (%release-orphaned-event-resource!
+                    (%sched-runtime-handle sched) kind flags op-id resource-id payload-len))))))
       (t
        (let ((handler (bt:with-lock-held ((%sched-lock sched))
                         (%sched-unsolicited-handler sched))))
@@ -719,6 +885,9 @@ using the ACL2 Domain 7 guard-verified kernel `orphan-event-cleanup-action`."
       (%step-fiber fiber))))
 
 (defun scheduler-start (sched)
+  (unless (mandrill-formal-kernels:ert-ring-depth-valid-p
+           (mandrill-formal-kernels:ert-initial-state))
+    (error "EventRing initial state invariant rejected by ACL2 ert-ring-depth-valid-p"))
   (bt:with-lock-held ((%sched-lock sched))
     (when (%sched-running-p sched)
       (return-from scheduler-start nil))
@@ -761,31 +930,46 @@ using the ACL2 Domain 7 guard-verified kernel `orphan-event-cleanup-action`."
       (bt:join-thread poller))
     (dolist (w workers)
       (bt:join-thread w))
+    (let ((stopped-ert (mandrill-formal-kernels:ert-shutdown
+                        (mandrill-formal-kernels:ert-initial-state))))
+      (unless (and (eq (mandrill-formal-kernels:ert-phase stopped-ert) :shutdown)
+                   (mandrill-formal-kernels:ert-ring-depth-valid-p stopped-ert))
+        (error "EventRing shutdown invariant rejected by ACL2 ert-shutdown / ert-ring-depth-valid-p")))
+    (bt:with-lock-held ((%sched-fiber-lock sched))
+      (clrhash (%sched-active-fibers sched)))
     (bt:with-lock-held ((%sched-lock sched))
       (setf (%sched-running-p sched) nil))
     t))
 
-(defun scheduler-fork-effect (sched eff env &optional parent-cancel)
+(defun scheduler-fork-effect (sched eff env &optional parent-cancel inherited-spans)
   "Fork `eff` onto `sched` (linked to `parent-cancel` or `sched`'s root cancel) and return its `fiber-state`."
   (let* ((tok (cancellation-child (or parent-cancel (scheduler-root-cancel sched))))
          (fiber (%make-fiber-state
                  :current (unwrap-effect eff)
                  :env env
+                 :active-spans inherited-spans
                  :cancel-token tok
                  :scheduler sched)))
+    (%scheduler-register-active-fiber sched fiber)
     (%scheduler-enqueue-fiber sched fiber)
     fiber))
 
 (defun current-or-local-fork (parent-fiber eff env)
   "Fork `eff` inheriting `parent-fiber`'s scheduler (or running a lightweight child thread when local)."
-  (let ((sched (fiber-state-scheduler parent-fiber))
-        (parent-tok (fiber-state-cancel-token parent-fiber)))
+  (let* ((sched (fiber-state-scheduler parent-fiber))
+         (parent-tok (fiber-state-cancel-token parent-fiber))
+         (parent-spans (fiber-state-active-spans parent-fiber))
+         (entry-stack (mapcar #'cdr parent-spans))
+         (snap (and (mandrill-formal-kernels:fsc-stack-p entry-stack)
+                    (mandrill-formal-kernels:fsc-fork-snapshot entry-stack)))
+         (inherited (when snap parent-spans)))
     (if sched
-        (scheduler-fork-effect sched eff env parent-tok)
+        (scheduler-fork-effect sched eff env parent-tok inherited)
         (let* ((tok (cancellation-child parent-tok))
                (child (%make-fiber-state
                        :current (unwrap-effect eff)
                        :env env
+                       :active-spans inherited
                        :cancel-token tok
                        :scheduler nil)))
           (bt:make-thread

@@ -4,7 +4,7 @@
 use crate::abi::{MandrillIdentityKeyringStatus, MandrillIdentityUiPage, MandrillStatus};
 use crate::cms::write_json_value_to_string;
 use crate::effect_ops::parse_json_value;
-use crate::ffi::{BridgeResult, map_memory_status};
+use crate::ffi::BridgeResult;
 use crate::identity::{
     IdentityEngine, IdentityState, authenticate_cookie_session, finish_login_outcome_effect,
     validate_invocation_policies,
@@ -17,7 +17,8 @@ use crate::identity_keyring::{
     MandrillExternalEvidence, PersonalDataJobDoc, protect_with_keyring, revoke_keyring_key,
     rotate_keyring, status_keyring, unprotect_with_keyring,
 };
-use effect::memory::{Bytes, MemoryPlan, MemoryPolicy, Partition, RegionId};
+use crate::memory::{REGION_IDENTITY, prepare_subregion_exact_bytes};
+use effect::memory::{Bytes, MemoryPolicy, PreparedMemory, RegionId};
 use effect::{JsonValue, effect, effect_try_future};
 use effect_html::{SharedHtml, html, render_to_buffer};
 use effect_server_identity::authority::{
@@ -823,6 +824,7 @@ impl IdentityState {
 
     pub fn render_ui_page(
         &self,
+        memory: &PreparedMemory<'static>,
         page_kind: u32,
         csrf_token: &str,
         message: &str,
@@ -831,19 +833,15 @@ impl IdentityState {
         let page = map_ui_page(page_kind)?;
         let ui_region = RegionId::named("mandrill.identity.ui");
         let page_cap = Bytes::new(UI_PAGE_CAPACITY_BYTES);
-        let region_cap = Bytes::new(UI_REGION_CAPACITY_BYTES);
-        let ui_mem = MemoryPlan::new(
-            region_cap,
-            &[Partition {
-                id: ui_region,
-                capacity: region_cap,
-            }],
-        )
-        .map(|plan| plan.policy(MemoryPolicy::BoundedAllocation))
-        .and_then(|plan| plan.metadata(ui_region))
-        .and_then(|plan| plan.alignment(64))
-        .and_then(MemoryPlan::prepare)
-        .map_err(|e| (map_memory_status(e), "identity UI memory prepare failed"))?
+        let ui_mem = prepare_subregion_exact_bytes(
+            memory,
+            REGION_IDENTITY,
+            ui_region,
+            UI_REGION_CAPACITY_BYTES,
+            64,
+            MemoryPolicy::BoundedAllocation,
+            "identity UI memory prepare failed",
+        )?
         .seal();
 
         let mut cfg = EffectHtmlIdentityUiConfig::new(ui_mem, ui_region, page_cap, "en");

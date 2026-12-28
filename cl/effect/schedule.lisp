@@ -57,9 +57,14 @@
     (do
       (rt-raw <- (asks-rt runtime-handle))
       (let raw-str = (cron-expr-raw expr))
-      (from-ffi-rt runtime-error-from-status rt-raw "cron-next-utc"
-        (fn () (lisp (-> (Result I32 I64)) (rt-raw raw-str after-epoch-ms)
-                 (rt:ffi-result (rt:ffi-cron-next-utc rt-raw raw-str after-epoch-ms))))))))
+      (next-ms <- (from-ffi-rt runtime-error-from-status rt-raw "cron-next-utc"
+                    (fn () (lisp (-> (Result I32 I64)) (rt-raw raw-str after-epoch-ms)
+                             (rt:ffi-result (rt:ffi-cron-next-utc rt-raw raw-str after-epoch-ms))))))
+      (require (lisp (-> Boolean) (after-epoch-ms next-ms)
+                 (cl:not (cl:null (mandrill-formal-kernels:cron-occurrence-monotonic-p
+                                   after-epoch-ms next-ms))))
+               (RtInternalDefect "cron-next-utc violated ACL2 cron-occurrence-monotonic-p (next <= after)"))
+      (eff-succeed next-ms))))
 
 ;; Full Cron Policy Enums & ACL2 Domain 17 Validated Window Evaluators --------
 
@@ -112,12 +117,18 @@
       (eff-from-result
        (match (lisp (-> (Result String Unit))
                     (day-kw offset-secs gap-kw ov-kw ms-kw max-days max-candidates)
-                (cl:let ((res (mandrill-formal-kernels:validate-cron-policy-kernel
-                               day-kw offset-secs gap-kw ov-kw ms-kw max-days max-candidates)))
-                  (cl:if (cl:eq (cl:first res) :ok)
-                         (rt:make-result-ok rt:*coalton-unit*)
-                         (rt:make-result-err
-                          (cl:format cl:nil "cron policy rejected by ACL2 kernel: ~S" (cl:second res))))))
+                (cl:cond
+                  ((cl:not (mandrill-formal-kernels:cron-day-match-p day-kw))
+                   (rt:make-result-err "cron policy rejected by ACL2 cron-day-match-p"))
+                  ((cl:not (mandrill-formal-kernels:cron-offset-valid-p offset-secs))
+                   (rt:make-result-err "cron policy rejected by ACL2 cron-offset-valid-p"))
+                  (cl:t
+                   (cl:let ((res (mandrill-formal-kernels:validate-cron-policy-kernel
+                                  day-kw offset-secs gap-kw ov-kw ms-kw max-days max-candidates)))
+                     (cl:if (cl:eq (cl:first res) :ok)
+                            (rt:make-result-ok rt:*coalton-unit*)
+                            (rt:make-result-err
+                             (cl:format cl:nil "cron policy rejected by ACL2 kernel: ~S" (cl:second res))))))))
          ((Ok _)    (Ok Unit))
          ((Err msg) (Err (RtInvalidArg msg)))))))
 

@@ -104,7 +104,7 @@
            url))))
     (t (error "Expected path string or typed route spec (:route :k v ...), got ~S" path-or-route))))
 
-(defun %call-with-test-server (handler body-fn &key budget routes web-config
+(defun %call-with-test-server (handler body-fn &key budget routes web-config telemetry
                                                     (locale-default "en-US")
                                                     (workers 2) (batch-size 16) (poll-timeout-ms 25)
                                                     headers-cap body-cap
@@ -129,9 +129,19 @@
              (register-ring-routes! rt-raw routes route-id->name))
            (when web-config
              (bootstrap-ring-web-runtime! rt-raw web-config))
+           (when telemetry
+             (bootstrap-ring-telemetry-runtime! rt-raw telemetry))
            (when bootstrap-fn
              (funcall bootstrap-fn rt-handle rt-raw cancel-tok route-id->name))
            (setf sched (effect-internal:make-scheduler rt-raw workers batch-size poll-timeout-ms))
+           (when telemetry
+             (when (getf telemetry :trace-event-ring)
+               (effect-internal:scheduler-set-trace-fibers sched t))
+             (let ((otlp-fn (getf telemetry :otlp-handler)))
+               (when otlp-fn
+                 (effect-internal:scheduler-register-otlp-handler
+                  sched
+                  (effect-otel-internal:make-cl-otlp-event-handler rt-raw otlp-fn)))))
            (effect-internal:scheduler-start sched)
            (let* ((resolved-h (resolve-coalton-fn handler))
                   (live-env (if env-fn
@@ -175,6 +185,18 @@
                    (ring-test-client-env client))))
     (multiple-value-bind (tag payload) (effect-internal:inspect-exit exit-val)
       (if (eq tag :succeeded) payload (error "ring:test-run-effect failed (~A): ~S" tag payload)))))
+
+(defgeneric effect-ring:test-recent-logs (client)
+  (:documentation "Read recent OTel/tracing log records from `client`'s runtime."))
+
+(defmethod effect-ring:test-recent-logs ((client ring-test-client))
+  (effect-ring:test-run-effect client (coalton:call-coalton-function effect-ring::%ring-recent-logs)))
+
+(defgeneric effect-ring:test-inflight-ops (client)
+  (:documentation "Snapshot active Rust `EventRing` in-flight ops TSV from `client`'s runtime."))
+
+(defmethod effect-ring:test-inflight-ops ((client ring-test-client))
+  (effect-ring:test-run-effect client (coalton:call-coalton-function effect-ring::%ring-inflight-ops)))
 
 (defun effect-ring:request! (client method path-or-route &key (query "") headers (body "")
                                                               request-transform-fn)

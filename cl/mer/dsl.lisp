@@ -172,6 +172,12 @@
     "Lift any subsystem `Effect :r :e :a` into `(Effect :r mer:MerError :a)` via `IntoMerError`."
     (eff:eff-map-error into-mer-error eff-op))
 
+  (declare %mer-recent-logs (Void -> (eff:Effect mer:MerEnv eff:RuntimeError String)))
+  (define (%mer-recent-logs) (otel:otel-read-recent-logs))
+
+  (declare %mer-inflight-ops (Void -> (eff:Effect mer:MerEnv eff:RuntimeError String)))
+  (define (%mer-inflight-ops) (otel:otel-inflight-ops))
+
   (define-class (IntoMerReturn :m :r)
     (into-mer-return (:m -> (eff:Effect :r mer:MerError (ring:RingResponse :r)))))
 

@@ -209,7 +209,7 @@
 ;;; Mandatory Domain 15 Theorems 1–9
 ;;; ===========================================================================
 
-;; Theorem 1: All 13 runtime subsystem kinds are universally recognized by `ert-subsystem-p`.
+;; Theorem 1: All 17 runtime/FFI subsystem kinds are universally recognized by `ert-subsystem-p`.
 (defthm ert-all-13-subsystems-recognized
   (and (mandrill-formal-kernels::ert-subsystem-p :runtime)
        (mandrill-formal-kernels::ert-subsystem-p :tokio)
@@ -222,6 +222,27 @@
        (mandrill-formal-kernels::ert-subsystem-p :otel)
        (mandrill-formal-kernels::ert-subsystem-p :http-live)
        (mandrill-formal-kernels::ert-subsystem-p :http-synth)
+       (mandrill-formal-kernels::ert-subsystem-p :ws)
+       (mandrill-formal-kernels::ert-subsystem-p :cache))
+  :hints (("Goal" :in-theory (enable mandrill-formal-kernels::ert-subsystem-p))))
+
+(defthm ert-all-18-ffi-subsystems-recognized
+  (and (mandrill-formal-kernels::ert-subsystem-p :runtime)
+       (mandrill-formal-kernels::ert-subsystem-p :memory)
+       (mandrill-formal-kernels::ert-subsystem-p :effect)
+       (mandrill-formal-kernels::ert-subsystem-p :tokio)
+       (mandrill-formal-kernels::ert-subsystem-p :rayon)
+       (mandrill-formal-kernels::ert-subsystem-p :server)
+       (mandrill-formal-kernels::ert-subsystem-p :sql)
+       (mandrill-formal-kernels::ert-subsystem-p :sql-tx)
+       (mandrill-formal-kernels::ert-subsystem-p :identity)
+       (mandrill-formal-kernels::ert-subsystem-p :web)
+       (mandrill-formal-kernels::ert-subsystem-p :cms)
+       (mandrill-formal-kernels::ert-subsystem-p :html)
+       (mandrill-formal-kernels::ert-subsystem-p :otel)
+       (mandrill-formal-kernels::ert-subsystem-p :http-live)
+       (mandrill-formal-kernels::ert-subsystem-p :http-synth)
+       (mandrill-formal-kernels::ert-subsystem-p :http-client)
        (mandrill-formal-kernels::ert-subsystem-p :ws)
        (mandrill-formal-kernels::ert-subsystem-p :cache))
   :hints (("Goal" :in-theory (enable mandrill-formal-kernels::ert-subsystem-p))))
@@ -456,3 +477,39 @@
                   (equal (cadr enqr) sd)
                   (equal (car canr) :closed)
                   (equal (cadr canr) sd)))))
+
+;; Theorems 10–13: CL In-Flight Fiber/Task Table Lifecycle & Trace Preservation
+(local
+ (defthm ft-remove-when-absent
+   (implies (and (mandrill-formal-kernels::ft-table-p tbl)
+                 (posp fid)
+                 (not (mandrill-formal-kernels::ft-find fid tbl)))
+            (equal (mandrill-formal-kernels::ft-remove fid tbl) tbl))))
+
+(defthm ft-register-then-complete-leaves-zero-orphans
+  (implies (and (mandrill-formal-kernels::ft-table-p tbl)
+                (posp fid)
+                (mandrill-formal-kernels::ert-trace-ctx-p ctx)
+                (not (mandrill-formal-kernels::ft-find fid tbl)))
+           (equal (mandrill-formal-kernels::ft-complete
+                   (mandrill-formal-kernels::ft-register tbl fid ctx)
+                   fid)
+                  tbl)))
+
+(defthm ft-update-preserves-table-and-trace
+  (implies (and (mandrill-formal-kernels::ft-table-p tbl)
+                (posp fid)
+                (mandrill-formal-kernels::ft-status-p st)
+                (natp op-id))
+           (and (mandrill-formal-kernels::ft-table-p
+                 (mandrill-formal-kernels::ft-update tbl fid st op-id))
+                (implies (mandrill-formal-kernels::ft-find fid tbl)
+                         (equal (nth 3 (mandrill-formal-kernels::ft-find
+                                        fid
+                                        (mandrill-formal-kernels::ft-update tbl fid st op-id)))
+                                (nth 3 (mandrill-formal-kernels::ft-find fid tbl)))))))
+
+(defthm ft-shutdown-guarantees-empty-fibers
+  (implies (mandrill-formal-kernels::ft-table-p tbl)
+           (and (mandrill-formal-kernels::ft-table-p (mandrill-formal-kernels::ft-shutdown tbl))
+                (equal (mandrill-formal-kernels::ft-shutdown tbl) nil))))

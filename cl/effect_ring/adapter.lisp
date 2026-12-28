@@ -394,6 +394,57 @@
         (unless (= st effect-internal:+mandrill-status-ok+)
           (error "effect-ring: web-configure failed (status=~D)" st))))))
 
+(defun bootstrap-ring-telemetry-runtime! (rt-raw telemetry-plist)
+  "Validate declarative `:telemetry` plist via ACL2 Domain 14 `validate-telemetry-config`
+   and configure Rust `effect_otel` + `effect_tracing` via `effect-otel-internal:otel-configure-runtime`."
+  (when telemetry-plist
+    (let* ((service-name       (getf telemetry-plist :service-name "effect-ring"))
+           (log-filter         (getf telemetry-plist :log-filter "info"))
+           (otlp-endpoint      (getf telemetry-plist :otlp-endpoint ""))
+           (log-routing        (getf telemetry-plist :log-routing :native-events-as-logs))
+           (exporter           (getf telemetry-plist :exporter :ring-only))
+           (shutdown-budget-ms (getf telemetry-plist :shutdown-budget-ms
+                                     effect-otel-internal:+default-otel-shutdown-budget-ms+))
+           (batch-queue        (getf telemetry-plist :batch-queue
+                                     effect-otel-internal:+default-otel-batch-queue+))
+           (batch-size         (getf telemetry-plist :batch-size
+                                     effect-otel-internal:+default-otel-batch-size+))
+           (trace-event-ring   (not (null (getf telemetry-plist :trace-event-ring nil))))
+           (console-output     (not (null (getf telemetry-plist :console-output nil))))
+           (json-format        (not (null (getf telemetry-plist :json-format nil))))
+           (flush-before-shutdown (not (null (getf telemetry-plist :flush-before-shutdown t))))
+           (check              (mandrill-formal-kernels:validate-telemetry-config
+                                service-name log-filter log-routing exporter
+                                shutdown-budget-ms batch-queue batch-size
+                                effect-otel-internal:+default-otel-record-bytes+
+                                effect-otel-internal:+default-otel-max-concurrent-exports+
+                                effect-otel-internal:+default-otel-metric-interval-ms+
+                                effect-otel-internal:+default-otel-metric-series+)))
+      (unless (eq (first check) :ok)
+        (error "effect-ring: invalid :telemetry config (~S)" (second check)))
+      (let ((ep-check (mandrill-formal-kernels:validate-otlp-exporter-endpoint
+                       exporter otlp-endpoint)))
+        (unless (eq (first ep-check) :ok)
+          (error "effect-ring: invalid :otlp-endpoint (~S), got ~S"
+                 (second ep-check) otlp-endpoint))
+        (let ((st (effect-otel-internal:otel-configure-runtime
+                   rt-raw
+                   :service-name service-name
+                   :filter-directives log-filter
+                   :otlp-endpoint (second ep-check)
+                   :log-routing log-routing
+                   :exporter-kind exporter
+                   :shutdown-budget-ms shutdown-budget-ms
+                   :batch-queue batch-queue
+                   :batch-size batch-size
+                   :trace-event-ring trace-event-ring
+                   :console-output console-output
+                   :json-format json-format
+                   :flush-before-shutdown flush-before-shutdown)))
+          (unless (= st effect-internal:+mandrill-status-ok+)
+            (error "effect-ring: otel-configure-runtime failed (status=~D)" st))
+          st)))))
+
 (defun %fork-ws-listener-effect (sched env conn-id listener sock phase opt-eff)
   (multiple-value-bind (present-p eff) (%unwrap-coalton-opt opt-eff)
     (when present-p
@@ -693,7 +744,7 @@
         "127.0.0.1")))
 
 (defun effect-ring:serve (handler &key budget (bind-addr "127.0.0.1:8080")
-                                       routes web-config (locale-default "en-US")
+                                       routes web-config telemetry (locale-default "en-US")
                                        (workers 2) (batch-size 16) (poll-timeout-ms 25)
                                        (block nil) (reopen-runtime nil)
                                        env-fn bootstrap-fn request-transform-fn
@@ -727,6 +778,15 @@
         (register-ring-routes! rt-raw routes route-id->name))
       (when web-config
         (bootstrap-ring-web-runtime! rt-raw web-config))
+      (when telemetry
+        (bootstrap-ring-telemetry-runtime! rt-raw telemetry)
+        (when (getf telemetry :trace-event-ring)
+          (effect-internal:scheduler-set-trace-fibers sched t))
+        (let ((otlp-fn (getf telemetry :otlp-handler)))
+          (when otlp-fn
+            (effect-internal:scheduler-register-otlp-handler
+             sched
+             (effect-otel-internal:make-cl-otlp-event-handler rt-raw otlp-fn)))))
       (when bootstrap-fn
         (funcall bootstrap-fn rt-handle rt-raw cancel-tok route-id->name))
       (effect-internal:scheduler-start sched)

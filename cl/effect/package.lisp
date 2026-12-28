@@ -53,6 +53,7 @@
    #:+mandrill-event-ws-disconnect+
    #:+mandrill-event-ws-ping+
    #:+mandrill-event-ws-pong+
+   #:+mandrill-event-otel-export-request+
    #:+mandrill-event-http-client-disconnect+
    #:read-foreign-octets)
   (:export
@@ -108,6 +109,7 @@
    #:ast-suspend-op
    #:ast-suspend-wait
    #:ast-with-fiber-ctx
+   #:ast-with-span-ctx
 
    ;; Cancellation tree
    #:make-cancellation-token
@@ -139,14 +141,21 @@
    #:scheduler-runtime-handle
    #:scheduler-root-cancel
    #:scheduler-register-unsolicited-handler
+   #:scheduler-register-otlp-handler
+   #:scheduler-set-trace-fibers
+   #:scheduler-inflight-fibers
    #:scheduler-next-op-id
    #:scheduler-submit-ping
    #:scheduler-fork-effect
    #:scheduler-run-effect
    #:fiber-id
+   #:fiber-scheduler
    #:fiber-status-code
    #:fiber-result-if-done
    #:fiber-cancel-token
+   #:fiber-current-span
+   #:fiber-active-fsc-stack
+   #:fiber-span-depth
    #:fiber-interrupt
    #:fiber-register-waiter
    #:fiber-unregister-waiter
@@ -520,6 +529,7 @@
    #:+mandrill-event-ws-disconnect+
    #:+mandrill-event-ws-ping+
    #:+mandrill-event-ws-pong+
+   #:+mandrill-event-otel-export-request+
    #:+mandrill-event-http-client-disconnect+
    #:read-foreign-octets))
 
@@ -808,8 +818,6 @@
    #:FiberScheduler
    #:SchedulerConfig
    #:scheduler-config
-   #:IntoSchedulerConfig
-   #:resolve-scheduler-config
    #:MemoryStats
    #:memory-stats-root-committed
    #:memory-stats-active-payload
@@ -832,9 +840,22 @@
    #:scheduler-start
    #:scheduler-stop
    #:scheduler-running?
+   #:scheduler-runtime-handle
    #:scheduler-run-effect
    #:scheduler-submit-ping
    #:scheduler-register-unsolicited-handler
+   #:scheduler-register-otlp-handler
+   #:scheduler-set-trace-fibers
+   #:scheduler-inflight-fibers
+   #:InFlightFiber
+   #:inflight-fiber-id
+   #:inflight-fiber-status
+   #:inflight-fiber-pending-op-id
+   #:inflight-fiber-age-ms
+   #:inflight-fiber-trace-id-hi
+   #:inflight-fiber-trace-id-lo
+   #:inflight-fiber-span-depth
+   #:inflight-fibers
    #:run-effect-with-runtime
    #:run-budget-effect
    #:run-budget-with-config
@@ -1926,7 +1947,69 @@
    #:reactivity-hydrate
    #:schedule-eval
    #:resolver-batch-dedup
-   #:service-job-exec))
+   #:service-job-exec
+   ;; Feature 1 First-Imposition scoped resource brackets (`eff-bracket`)
+   #:with-runtime
+   #:with-regional-buffer
+   #:with-regional-text
+   #:with-slot-pool
+   #:with-frame-pool
+   #:with-native-alloc
+   #:with-native-domain
+   #:with-prepared-queue
+   #:with-prepared-pubsub
+   #:with-prepared-subscription
+   #:with-prepared-callback-pubsub
+   #:with-prepared-watch
+   #:with-prepared-semaphore
+   #:with-prepared-permit
+   #:with-prepared-gate
+   #:with-prepared-part-sem
+   #:with-prepared-deferred
+   #:with-prepared-latch
+   #:with-prepared-atomic-ref
+   #:with-prepared-sync-ref
+   #:with-prepared-sub-ref
+   #:with-prepared-pool
+   #:with-prepared-pool-lease
+   #:with-stm
+   #:with-persist-kv
+   #:with-persist-queue
+   #:with-ratelimit
+   #:with-workflow-engine
+   #:with-cluster
+   #:with-eventlog
+   #:with-rpc
+   #:with-reactivity
+   ;; Plain immutable config specs & `:builder` macros
+   #:PreparedQueueConfig
+   #:prepared-queue-config
+   #:PreparedPubSubConfig
+   #:prepared-pubsub-config
+   #:PreparedCallbackPubSubConfig
+   #:prepared-callback-pubsub-config
+   #:PreparedWatchConfig
+   #:prepared-watch-config
+   #:PreparedSemaphoreConfig
+   #:prepared-semaphore-config
+   #:PreparedPartSemConfig
+   #:prepared-part-sem-config
+   #:PreparedSyncRefConfig
+   #:prepared-sync-ref-config
+   #:PreparedSubRefConfig
+   #:prepared-sub-ref-config
+   #:PreparedPoolConfig
+   #:prepared-pool-config
+   #:RateLimiterConfig
+   #:ratelimiter-config
+   #:WorkflowEngineConfig
+   #:workflow-engine-config
+   #:SlotPoolConfig
+   #:slot-pool-config
+   #:FramePoolConfig
+   #:frame-pool-config
+   #:NativeDomainConfig
+   #:native-domain-config))
 
 (defpackage #:effect-budget
   (:use #:cl)

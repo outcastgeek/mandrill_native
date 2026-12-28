@@ -1136,7 +1136,8 @@
                  (coalton:define (effect:error-message ,g!e) (,msg-fn ,g!e)))
               forms))
       (when to-mer-fn
-        (let ((mer-err-ty (%require-pkg-sym "MER" "MERERROR" "def-domain-error :to-mer-fn")))
+        (let ((mer-err-ty (%require-pkg-sym "MER" "MERERROR" "def-domain-error :to-mer-fn"))
+              (dsl-pkg    (find-package "MER/DSL")))
           (push `(coalton:declare ,to-mer-fn (,name coalton:-> ,mer-err-ty)) forms)
           (push `(coalton:define (,to-mer-fn ,g!e)
                    (coalton:match ,g!e
@@ -1153,7 +1154,14 @@
                                    `((,(getf p :ctor) ,@vars)
                                      (,mer-ctor ,(%domain-error-msg-expr ps vars cmsg)))))
                                parsed)))
-                forms)))
+                forms)
+          (when (and (opt-true-p (getf options :into-mer-error t)) dsl-pkg)
+            (let ((into-cls (find-symbol "INTOMERERROR" dsl-pkg))
+                  (into-fn  (find-symbol "INTO-MER-ERROR" dsl-pkg)))
+              (when (and into-cls into-fn)
+                (push `(coalton:define-instance (,into-cls ,name)
+                         (coalton:define (,into-fn ,g!e) (,to-mer-fn ,g!e)))
+                      forms))))))
       (%wrap-with-optional-export
        export-p (list* name msg-fn to-mer-fn (mapcar (lambda (p) (getf p :ctor)) parsed))
        `(coalton:coalton-toplevel ,@(nreverse forms))))))

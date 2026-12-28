@@ -7,6 +7,7 @@
 //!   validation, `PreparedExport` batch encoding, and framed `otel! { start; ... }` / `otel! { close; ... }`.
 
 use crate::abi::{MandrillEvent, MandrillEventKind, MandrillStatus};
+use crate::effect_transport::EffectTransportState;
 use crate::ffi::{BridgeResult, map_memory_status};
 use crate::memory::{REGION_OTEL, REGION_TRACING};
 use crate::runtime::MandrillRuntimeEnv;
@@ -149,15 +150,70 @@ impl Default for OtelRuntimeConfig {
 
 struct ValidatedRuntimeConfig {
     service_name: String,
+    otlp_endpoint: String,
     log_routing: LogRouting,
     exporter_kind: ExporterKind,
     shutdown_policy: ShutdownPolicy,
+    otlp_timeout: Duration,
     batch_queue: NonZeroUsize,
     batch_size: NonZeroUsize,
     trace_event_ring: bool,
     console_output: bool,
     json_format: bool,
     parsed_filter: TargetFilter,
+}
+
+/// Validate OTLP/HTTP endpoint matching ACL2 Domain 14 `tp-otlp-endpoint-valid-p` 1:1:
+/// trimmed string begins with `http://` or `https://`, has non-empty authority (char after
+/// scheme is not `/`), and contains strictly printable non-whitespace ASCII (`33..=126`).
+fn is_valid_otlp_endpoint(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || !trimmed.bytes().all(|b| (33..=126).contains(&b)) {
+        return false;
+    }
+    trimmed
+        .strip_prefix("http://")
+        .or_else(|| trimmed.strip_prefix("https://"))
+        .is_some_and(|rest| !rest.is_empty() && !rest.starts_with('/'))
+}
+
+/// Validate `(exporter_kind, endpoint)` matching ACL2 `validate-otlp-exporter-endpoint` 1:1.
+fn validate_otlp_endpoint(kind: ExporterKind, raw: &str) -> BridgeResult<String> {
+    let trimmed = raw.trim();
+    if kind == ExporterKind::Otlp {
+        if !is_valid_otlp_endpoint(raw) {
+            return Err((
+                MandrillStatus::InvalidConfig,
+                "OTLP endpoint must be a printable http:// or https:// URL with authority",
+            ));
+        }
+        return Ok(trimmed.trim_end_matches('/').to_owned());
+    }
+    if trimmed.is_empty() {
+        return Ok(String::new());
+    }
+    if !is_valid_otlp_endpoint(raw) {
+        return Err((
+            MandrillStatus::InvalidConfig,
+            "otlp_endpoint must be empty or a valid http:// or https:// URL",
+        ));
+    }
+    Ok(trimmed.trim_end_matches('/').to_owned())
+}
+
+/// Resolve canonical OTLP/HTTP signal URL matching ACL2 `tp-otlp-signal-path` 1:1.
+fn otlp_signal_url(base: &str, signal: Signal) -> String {
+    let suffix = match signal {
+        Signal::Traces => "/v1/traces",
+        Signal::Logs => "/v1/logs",
+        Signal::Metrics => "/v1/metrics",
+    };
+    let clean = base.trim().trim_end_matches('/');
+    if clean.ends_with(suffix) {
+        clean.to_owned()
+    } else {
+        format!("{clean}{suffix}")
+    }
 }
 
 impl ValidatedRuntimeConfig {
@@ -170,16 +226,7 @@ impl ValidatedRuntimeConfig {
             .map_err(|st| (st, "invalid otel log_routing (expected 0 or 1)"))?;
         let exporter_kind = ExporterKind::parse(cfg.exporter_kind)
             .map_err(|st| (st, "invalid otel exporter_kind (expected 0..=3)"))?;
-        if exporter_kind == ExporterKind::Otlp {
-            let ep = cfg.otlp_endpoint.trim();
-            if !(ep.starts_with("http://") || ep.starts_with("https://")) {
-                return Err((MandrillStatus::InvalidConfig, "OTLP requires http:// or https://"));
-            }
-            return Err((
-                MandrillStatus::SubsystemDisabled,
-                "OTLP exporter requires effect::HttpTransport (not yet bridged)",
-            ));
-        }
+        let otlp_endpoint = validate_otlp_endpoint(exporter_kind, &cfg.otlp_endpoint)?;
         if cfg.shutdown_budget_ms == 0 {
             return Err((MandrillStatus::InvalidConfig, "otel shutdown_budget_ms must be > 0"));
         }
@@ -188,6 +235,7 @@ impl ValidatedRuntimeConfig {
             (cfg.flags & 8) != 0,
         )
         .map_err(|_| (MandrillStatus::InvalidConfig, "invalid otel ShutdownPolicy"))?;
+        let otlp_timeout = Duration::from_millis(cfg.shutdown_budget_ms.min(5_000));
         let batch_queue = usize::try_from(cfg.batch_queue)
             .ok()
             .and_then(NonZeroUsize::new)
@@ -203,9 +251,11 @@ impl ValidatedRuntimeConfig {
             .map_err(|_| (MandrillStatus::InvalidArg, "invalid otel tracing filter directives"))?;
         Ok(Self {
             service_name: service_name.to_owned(),
+            otlp_endpoint,
             log_routing,
             exporter_kind,
             shutdown_policy,
+            otlp_timeout,
             batch_queue,
             batch_size,
             trace_event_ring: (cfg.flags & 1) != 0,
@@ -344,6 +394,7 @@ struct ActiveOtelRuntime {
 /// Thin C-ABI state bridging `effect_otel` + `effect_tracing` for `MandrillRuntimeInner`.
 pub struct OtelState {
     env: Arc<MandrillRuntimeEnv>,
+    effect_transport: Arc<EffectTransportState>,
     enabled: bool,
     metric_cap: NonZeroUsize,
     sink: Arc<FilterLogSink>,
@@ -361,6 +412,7 @@ pub struct OtelState {
 /// Parameters for preparing `OtelState`.
 pub struct OtelPrepareArgs {
     pub env: Arc<MandrillRuntimeEnv>,
+    pub effect_transport: Arc<EffectTransportState>,
     pub otel_bytes: u64,
     pub tracing_bytes: u64,
     pub diagnostic_capacity: u32,
@@ -376,6 +428,7 @@ impl OtelState {
     ) -> BridgeResult<Self> {
         let OtelPrepareArgs {
             env,
+            effect_transport,
             otel_bytes,
             tracing_bytes,
             diagnostic_capacity,
@@ -398,6 +451,7 @@ impl OtelState {
         };
         let state = Self {
             env,
+            effect_transport,
             enabled,
             metric_cap,
             sink: Arc::new(FilterLogSink::new(max_logs, is_forbidden_telemetry_key)),
@@ -519,12 +573,22 @@ impl OtelState {
             .map_err(|e| (map_memory_status(e), "otel region usage query failed"))?;
         let avail = usage.committed.get().saturating_sub(usage.active_backing.get());
         let batch_slots = NonZeroUsize::MIN.saturating_add(2);
-        let bytes_per_batch = avail / (batch_slots.get() * 2);
+        // Reserve 75% of REGION_OTEL headroom when OTLP is active so `effect::HttpTransport`
+        // sub-regions carve cleanly inside REGION_OTEL alongside staged export batches.
+        let divisor = if valid.exporter_kind == ExporterKind::Otlp {
+            batch_slots.get() * 4
+        } else {
+            batch_slots.get() * 2
+        };
+        let bytes_per_batch = avail / divisor;
         if bytes_per_batch == 0 {
             return Err((MandrillStatus::MemoryUnderbudget, "otel region underbudget for export"));
         }
         let (c_enc, c_send) = (Arc::clone(&self.counters), Arc::clone(&self.counters));
         let (svc, kind) = (valid.service_name.clone(), valid.exporter_kind);
+        let otlp_base = valid.otlp_endpoint.clone();
+        let otlp_timeout = valid.otlp_timeout;
+        let transport = Arc::clone(&self.effect_transport);
         PreparedExport::prepare(
             memory,
             otel_region,
@@ -532,15 +596,39 @@ impl OtelState {
                 batches: batch_slots,
                 bytes_per_batch: Bytes::new(bytes_per_batch),
             },
-            move |batch, writer| encode_prepared_batch(batch, writer, &svc, bytes_per_batch, &c_enc),
+            move |batch, writer| {
+                encode_prepared_batch(batch, writer, &svc, kind, bytes_per_batch, &c_enc)
+            },
             move |signal, payload| {
-                c_send.note_sent(signal);
-                if matches!(kind, ExporterKind::Console | ExporterKind::Json)
-                    && let Ok(text) = core::str::from_utf8(payload)
-                {
-                    let _ = StandardConsole.write(ConsoleChannel::Error, text);
+                if kind == ExporterKind::Otlp {
+                    let url = otlp_signal_url(&otlp_base, signal);
+                    let sig_code = match signal {
+                        Signal::Traces => 0,
+                        Signal::Logs => 1,
+                        Signal::Metrics => 2,
+                    };
+                    match transport.dispatch_otlp_batch(sig_code, &url, payload, otlp_timeout) {
+                        Ok(status) if (200..=299).contains(&status) => {
+                            c_send.note_sent(signal);
+                            Ok(())
+                        }
+                        Ok(status) => Err(OTelSdkError::InternalFailure(format!(
+                            "OTLP collector returned HTTP {status}"
+                        ))),
+                        Err(st) => Err(OTelSdkError::InternalFailure(format!(
+                            "OTLP HttpTransport failed with status {}",
+                            st.as_i32()
+                        ))),
+                    }
+                } else {
+                    c_send.note_sent(signal);
+                    if matches!(kind, ExporterKind::Console | ExporterKind::Json)
+                        && let Ok(text) = core::str::from_utf8(payload)
+                    {
+                        let _ = StandardConsole.write(ConsoleChannel::Error, text);
+                    }
+                    Ok(())
                 }
-                Ok(())
             },
         )
         .map(|exp| (Arc::new(exp), bytes_per_batch))
@@ -989,14 +1077,28 @@ impl OtelState {
     }
 
     /// Emit an internal debug trace event through `OtelBackend::emit_correlated_log`
-    /// when `target` is permitted by the active `FilterLogSink`.
-    pub fn emit_internal_debug(&self, target: &str, message: &str) {
-        if !self.sink.allows(target, Level::DEBUG) {
+    /// when `target` is permitted by the active `FilterLogSink`, carrying active W3C trace context.
+    pub fn emit_internal_debug_with_trace(
+        &self,
+        target: &str,
+        message: &str,
+        trace_id_hi: u64,
+        trace_id_lo: u64,
+        span_id: u64,
+    ) {
+        if !self.enabled || !self.sink.allows(target, Level::DEBUG) {
             return;
         }
+        let (hi, lo, sid) = if trace_id_hi != 0 || trace_id_lo != 0 {
+            (trace_id_hi, trace_id_lo, span_id)
+        } else {
+            self.env.current_trace_ids()
+        };
+        let ctx = (hi != 0 || lo != 0)
+            .then(|| OtelContext::from_trace_ids(hi, lo, if sid != 0 { sid } else { 1 }, 0x01));
         let _ = self.with_active(|a| {
             a.backend
-                .emit_correlated_log(Level::DEBUG, target, message, None)
+                .emit_correlated_log(Level::DEBUG, target, message, ctx.as_ref())
                 .map_err(|e| map_native_error(&e))
         });
     }
@@ -1145,6 +1247,21 @@ impl OtelState {
             },
         )
     }
+    /// Construct the opt-in `RingTraceEmitter` strictly for `"mandrill_runtime::event_ring"`
+    /// diagnostics when `:trace-event-ring` is enabled, routing through `OtelBackend`.
+    #[must_use]
+    pub fn ring_trace_emitter(self: &Arc<Self>) -> crate::event_ring::RingTraceEmitter {
+        let state = Arc::clone(self);
+        Arc::new(move |message, trace_id_hi, trace_id_lo, span_id| {
+            state.emit_internal_debug_with_trace(
+                "mandrill_runtime::event_ring",
+                message,
+                trace_id_hi,
+                trace_id_lo,
+                span_id,
+            );
+        })
+    }
 }
 
 /// Validate a W3C Trace Context Level 1 §3.2 `traceparent` via `effect_otel`.
@@ -1191,14 +1308,123 @@ fn build_provider_factories(
         .map_err(|_| (MandrillStatus::InvalidConfig, "invalid OTel provider batch/metric limits"))
 }
 
+fn write_otlp_resource(jw: &mut JsonWriter, service_name: &str) -> OTelSdkResult {
+    let map_err = |e: effect::SchemaIssue| OTelSdkError::InternalFailure(e.to_string());
+    jw.property("resource").and_then(|()| jw.begin_object()).map_err(map_err)?;
+    jw.property("attributes").and_then(|()| jw.begin_array()).map_err(map_err)?;
+    jw.begin_object().map_err(map_err)?;
+    jw.property("key").and_then(|()| jw.string("service.name")).map_err(map_err)?;
+    jw.property("value").and_then(|()| jw.begin_object()).map_err(map_err)?;
+    jw.property("stringValue").and_then(|()| jw.string(service_name)).map_err(map_err)?;
+    jw.end_object().map_err(map_err)?;
+    jw.end_object().map_err(map_err)?;
+    jw.end_array().map_err(map_err)?;
+    jw.end_object().map_err(map_err)
+}
+
+fn encode_otlp_json_batch(
+    batch: PreparedExportBatch<'_>,
+    jw: &mut JsonWriter,
+    service_name: &str,
+) -> OTelSdkResult {
+    let map_err = |e: effect::SchemaIssue| OTelSdkError::InternalFailure(e.to_string());
+    jw.begin_object().map_err(map_err)?;
+    match batch {
+        PreparedExportBatch::Traces { records, .. } => {
+            jw.property("resourceSpans").and_then(|()| jw.begin_array()).map_err(map_err)?;
+            jw.begin_object().map_err(map_err)?;
+            write_otlp_resource(jw, service_name)?;
+            jw.property("scopeSpans").and_then(|()| jw.begin_array()).map_err(map_err)?;
+            jw.begin_object().map_err(map_err)?;
+            jw.property("spans").and_then(|()| jw.begin_array()).map_err(map_err)?;
+            for span in records {
+                jw.begin_object().map_err(map_err)?;
+                jw.property("traceId")
+                    .and_then(|()| jw.string(&span.span_context.trace_id().to_string()))
+                    .map_err(map_err)?;
+                jw.property("spanId")
+                    .and_then(|()| jw.string(&span.span_context.span_id().to_string()))
+                    .map_err(map_err)?;
+                jw.property("name")
+                    .and_then(|()| jw.string(span.name.as_ref()))
+                    .map_err(map_err)?;
+                jw.end_object().map_err(map_err)?;
+            }
+            jw.end_array().map_err(map_err)?;
+            jw.end_object().map_err(map_err)?;
+            jw.end_array().map_err(map_err)?;
+            jw.end_object().map_err(map_err)?;
+            jw.end_array().map_err(map_err)?;
+        }
+        PreparedExportBatch::Logs { records, .. } => {
+            jw.property("resourceLogs").and_then(|()| jw.begin_array()).map_err(map_err)?;
+            jw.begin_object().map_err(map_err)?;
+            write_otlp_resource(jw, service_name)?;
+            jw.property("scopeLogs").and_then(|()| jw.begin_array()).map_err(map_err)?;
+            jw.begin_object().map_err(map_err)?;
+            jw.property("logRecords").and_then(|()| jw.begin_array()).map_err(map_err)?;
+            for (rec, _) in records.iter() {
+                jw.begin_object().map_err(map_err)?;
+                if let Some(sev) = rec.severity_text() {
+                    jw.property("severityText").and_then(|()| jw.string(sev)).map_err(map_err)?;
+                }
+                if let Some(tgt) = rec.target() {
+                    jw.property("target").and_then(|()| jw.string(tgt)).map_err(map_err)?;
+                }
+                if let Some(tc) = rec.trace_context() {
+                    jw.property("traceId")
+                        .and_then(|()| jw.string(&tc.trace_id.to_string()))
+                        .map_err(map_err)?;
+                    jw.property("spanId")
+                        .and_then(|()| jw.string(&tc.span_id.to_string()))
+                        .map_err(map_err)?;
+                }
+                jw.end_object().map_err(map_err)?;
+            }
+            jw.end_array().map_err(map_err)?;
+            jw.end_object().map_err(map_err)?;
+            jw.end_array().map_err(map_err)?;
+            jw.end_object().map_err(map_err)?;
+            jw.end_array().map_err(map_err)?;
+        }
+        PreparedExportBatch::Metrics(m) => {
+            jw.property("resourceMetrics").and_then(|()| jw.begin_array()).map_err(map_err)?;
+            jw.begin_object().map_err(map_err)?;
+            write_otlp_resource(jw, service_name)?;
+            jw.property("scopeMetrics").and_then(|()| jw.begin_array()).map_err(map_err)?;
+            for sm in m.scope_metrics() {
+                jw.begin_object().map_err(map_err)?;
+                jw.property("metrics").and_then(|()| jw.begin_array()).map_err(map_err)?;
+                for metric in sm.metrics() {
+                    jw.begin_object().map_err(map_err)?;
+                    jw.property("name")
+                        .and_then(|()| jw.string(metric.name()))
+                        .map_err(map_err)?;
+                    jw.property("unit")
+                        .and_then(|()| jw.string(metric.unit()))
+                        .map_err(map_err)?;
+                    jw.end_object().map_err(map_err)?;
+                }
+                jw.end_array().map_err(map_err)?;
+                jw.end_object().map_err(map_err)?;
+            }
+            jw.end_array().map_err(map_err)?;
+            jw.end_object().map_err(map_err)?;
+            jw.end_array().map_err(map_err)?;
+        }
+    }
+    jw.end_object().map_err(map_err)
+}
+
 fn encode_prepared_batch(
     batch: PreparedExportBatch<'_>,
     writer: &mut ExportBuffer<'_>,
     service_name: &str,
+    exporter_kind: ExporterKind,
     max_bytes: usize,
     counters: &ExportCounters,
 ) -> OTelSdkResult {
-    let (signal, label, count) = match batch {
+    let (signal, label, count) = match &batch {
         PreparedExportBatch::Traces { records, .. } => (Signal::Traces, "traces", records.len()),
         PreparedExportBatch::Logs { records, .. } => (Signal::Logs, "logs", records.iter().count()),
         PreparedExportBatch::Metrics(m) => (
@@ -1210,16 +1436,20 @@ fn encode_prepared_batch(
     counters.note_encoded(signal, count);
     let mut jw = JsonWriter::new(JsonWriterPolicy {
         bytes: NonZeroUsize::new(max_bytes).unwrap_or(NonZeroUsize::MIN),
-        depth: NonZeroUsize::MIN.saturating_add(7),
+        depth: NonZeroUsize::MIN.saturating_add(15),
     });
     let map_err = |e: effect::SchemaIssue| OTelSdkError::InternalFailure(e.to_string());
-    jw.begin_object().map_err(map_err)?;
-    jw.property("service_name").and_then(|()| jw.string(service_name)).map_err(map_err)?;
-    jw.property("signal").and_then(|()| jw.string(label)).map_err(map_err)?;
-    jw.property("count")
-        .and_then(|()| jw.u64(u64::try_from(count).unwrap_or(u64::MAX)))
-        .map_err(map_err)?;
-    jw.end_object().map_err(map_err)?;
+    if exporter_kind == ExporterKind::Otlp {
+        encode_otlp_json_batch(batch, &mut jw, service_name)?;
+    } else {
+        jw.begin_object().map_err(map_err)?;
+        jw.property("service_name").and_then(|()| jw.string(service_name)).map_err(map_err)?;
+        jw.property("signal").and_then(|()| jw.string(label)).map_err(map_err)?;
+        jw.property("count")
+            .and_then(|()| jw.u64(u64::try_from(count).unwrap_or(u64::MAX)))
+            .map_err(map_err)?;
+        jw.end_object().map_err(map_err)?;
+    }
     writer
         .extend(&jw.finish().map_err(map_err)?)
         .map_err(|e| OTelSdkError::InternalFailure(e.to_string()))

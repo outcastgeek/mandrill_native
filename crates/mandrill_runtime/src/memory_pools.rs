@@ -7,16 +7,16 @@ use crate::abi::{
 };
 use crate::ffi::{BridgeResult, map_memory_status};
 use crate::memory::{
-    BASE_ALIGNMENT, align_up_usize, memory_report_to_abi, memory_usage_to_abi, root_control_bytes,
-    slot_pool_usage_to_abi,
+    BASE_ALIGNMENT, REGION_EVENT_RING, memory_report_to_abi, memory_usage_to_abi,
+    prepare_subregion_exact_bytes, slot_pool_usage_to_abi,
 };
 use effect::memory::{
-    Buffer, BufferLease, Bytes, FramePool, Memory, MemoryPlan, MemoryPolicy, MetadataLock,
+    Buffer, BufferLease, Bytes, FramePool, Memory, MemoryPolicy, MetadataLock,
     NativeAllocation, NativeAllocationClass, NativeAllocationDomain, NativeDomain as _,
-    NativeRefusal, Partition, PinnedValue, PreparedMemory, RegionId, SharedBuffer, SlotPool, Text,
+    NativeRefusal, PinnedValue, PreparedMemory, RegionId, SharedBuffer, SlotPool, Text,
 };
 use effect_server::partition_demand::layout_envelope;
-use std::alloc::{Layout, System};
+use std::alloc::Layout;
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -360,6 +360,7 @@ impl MemoryPoolsState {
 
     pub fn scope_create(
         &self,
+        memory: &PreparedMemory<'static>,
         bytes: u64,
         memory_policy_raw: u32,
         alignment_raw: u64,
@@ -387,21 +388,15 @@ impl MemoryPoolsState {
         if requested == 0 {
             return Err((MandrillStatus::InvalidConfig, "scope bytes must be > 0"));
         }
-        let map_mem = |e| (map_memory_status(e), "MemoryScope preparation refused");
-        let part_cap = align_up_usize(requested, align).map_err(map_mem)?;
-        let ctrl = root_control_bytes(1, align).map_err(map_mem)?;
-        let total = ctrl
-            .checked_add(part_cap)
-            .and_then(|n| align_up_usize(n, align).ok())
-            .ok_or((MandrillStatus::InvalidConfig, "scope total bytes overflow"))?;
-        let partitions = [Partition {
-            id: SCOPE_REGION_0,
-            capacity: Bytes::new(part_cap),
-        }];
-        let prepared = MemoryPlan::new(Bytes::new(total), &partitions)
-            .and_then(|p| p.policy(policy).alignment(align))
-            .and_then(|p| p.prepare_in(System))
-            .map_err(map_mem)?;
+        let prepared = prepare_subregion_exact_bytes(
+            memory,
+            REGION_EVENT_RING,
+            SCOPE_REGION_0,
+            requested,
+            align,
+            policy,
+            "MemoryScope preparation refused",
+        )?;
         let id = self.alloc_id();
         self.scopes.with(|m| {
             let _ = m.insert(

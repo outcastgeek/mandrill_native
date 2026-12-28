@@ -56,7 +56,10 @@
    #:test-web-and-i18n-subsystems
    #:test-cms-subsystem
    #:test-cms-async-capability-roundtrip
-   #:test-cms-zero-budget-rejected))
+   #:test-cms-zero-budget-rejected
+   #:test-feature2-first-imposition
+   #:test-feature3-first-imposition
+   #:test-cross-ffi-observability-otlp-and-web-wrappers))
 
 (in-package #:subsystems-cl-tests-ct)
 
@@ -308,7 +311,7 @@
    budget-plist
    (do
      ;; Unified `effect-otel` internal tracing span + attrs + event + correlated log
-     (tr-opts <- (eff:eff-from-result (otel:span-opts "phase4.tracing.root" :kind :internal :level :info)))
+     (let tr-opts = (otel:span-opts "phase4.tracing.root" :kind :internal :level :info))
      (tr-ok <-
        (otel:with-otel-span tr-opts
          (fn (sp)
@@ -319,7 +322,7 @@
              (eff:eff-succeed (otel:otel-span-correlated? sp))))))
 
      ;; effect-otel server span + child client span + W3C traceparent validation + async flush
-     (server-opts <- (eff:eff-from-result (otel:span-opts "GET /phase4" :kind :server)))
+     (let server-opts = (otel:span-opts "GET /phase4" :kind :server))
      (otel-ok <-
        (otel:with-otel-span server-opts
          (fn (root-sp)
@@ -328,10 +331,20 @@
              (otel:otel-span-add-event root-sp "request.dispatched")
              (root-tp  <- (otel:otel-span-traceparent root-sp))
              (otel:otel-log-in-span root-sp otel:OtelLogInfo "phase4.otel" "root span log")
-             (child-tp <- (otel:with-child-otel-span root-sp "turso.query" otel:SpanClient
-                            otel:otel-span-traceparent))
+             (child-tp <-
+               (otel:with-span "turso.query" :kind :client
+                 (sp-opt <- (otel:current-span))
+                 (match sp-opt
+                   ((Some child-sp) (otel:otel-span-traceparent child-sp))
+                   ((None) (eff:eff-succeed "")))))
              (eff:eff-from-result (otel:validate-traceparent root-tp))
              (eff:eff-from-result (otel:validate-traceparent child-tp))
+             (let same-trace-id =
+               (match (Tuple (eff:str-between "00-" "-" root-tp)
+                             (eff:str-between "00-" "-" child-tp))
+                 ((Tuple (Some (Tuple rt-id _)) (Some (Tuple ch-id _)))
+                  (== rt-id ch-id))
+                 (_ False)))
              (let bad-zero-rejected =
                (match (otel:validate-traceparent "00-00000000000000000000000000000000-00f067aa0ba902b7-01")
                  ((Err _) True)
@@ -341,11 +354,46 @@
                  ((Err _) True)
                  ((Ok _) False)))
              (eff:eff-succeed (and (not (== root-tp child-tp))
+                                   same-trace-id
                                    bad-zero-rejected
                                    bad-upper-rejected))))))
      ;; Dynamic CL-configured Rust EnvFilter + EventRing in-flight TSV snapshot
      (otel:otel-configure-tracing "effect_server=debug,effect_sql=info" True)
      (inflight-tsv <- (otel:otel-inflight-ops))
+     ;; First-Imposition `otel-config`, `otel-tracing-options`, & per-level logging helpers
+     (let rt-cfg =
+       (otel:otel-config :service-name "mandrill-phase4"
+                         :log-filter "effect_server=debug"
+                         :log-routing :native-events-as-logs
+                         :exporter :ring-only
+                         :trace-event-ring cl:t))
+     (let rt-cfg-ok =
+       (match (otel:validate-otel-config rt-cfg)
+         ((Ok v) (== (otel:otel-config-service-name v) "mandrill-phase4"))
+         ((Err _) False)))
+     (let tr-opts-cfg = (otel:otel-tracing-options "trace" :trace-event-ring cl:t))
+     (otel:otel-configure-tracing-full tr-opts-cfg)
+     (otel:log! :trace :target "phase4.cl" "fi-log-trace")
+     (otel:log! :debug :target "phase4.cl" "fi-log-debug")
+     (otel:log! :info  :target "phase4.cl" "fi-log-info")
+     (otel:log! :warn  :target "phase4.cl" "fi-log-warn")
+     (otel:log! :error :target "phase4.cl" "fi-log-error")
+     (otel:with-span "phase4.cl.span" :kind :internal
+       (otel:log! :info  "fi-span-info")
+       (otel:log! :warn  "fi-span-warn")
+       (otel:log! :error "fi-span-error")
+       (otel:metric! :count :phase4_cl_total)
+       (otel:metric! :latency :phase4_cl_ms 4.5d0))
+     (recent-logs <- (otel:otel-read-recent-logs))
+     (let log-helpers-ok =
+       (and (eff:str-contains? recent-logs "fi-log-trace")
+            (eff:str-contains? recent-logs "fi-log-debug")
+            (eff:str-contains? recent-logs "fi-log-info")
+            (eff:str-contains? recent-logs "fi-log-warn")
+            (eff:str-contains? recent-logs "fi-log-error")
+            (eff:str-contains? recent-logs "fi-span-info")
+            (eff:str-contains? recent-logs "fi-span-warn")
+            (eff:str-contains? recent-logs "fi-span-error")))
      (otel:otel-configure-tracing "off" False)
      (let cfg-inflight-ok =
        (and (eff:str-contains? inflight-tsv "ring_depth=")
@@ -353,10 +401,10 @@
 
      (flush-summary <- (otel:otel-flush))
      (let flush-ok =
-       (and (>= (otel:otel-flush-spans-ended flush-summary) 3)
-            (>= (otel:otel-flush-logs-emitted flush-summary) 2)))
+       (and (>= (otel:otel-flush-spans-ended flush-summary) 4)
+            (>= (otel:otel-flush-logs-emitted flush-summary) 10)))
 
-     (eff:eff-succeed (and tr-ok otel-ok cfg-inflight-ok flush-ok)))))
+     (eff:eff-succeed (and tr-ok otel-ok rt-cfg-ok log-helpers-ok cfg-inflight-ok flush-ok)))))
 
 ;; ---------------------------------------------------------------------------
 ;; Group 4: `effect-server` (Routes, Reverse URLs, Pipeline, Accept, Synthetic)
@@ -974,7 +1022,7 @@
 (eff:def-fn test-cms-async-capability-roundtrip ((budget-plist :raw) -> :bool)
   (let ((res
           (do
-            (cfg  <- (eff:scheduler-config :workers 2 :batch 16 :poll-ms 25))
+            (let cfg = (eff:scheduler-config :workers 2 :batch 16 :poll-ms 25))
             (rt-h <- (eff:runtime-create budget-plist))
             (let cancel-tok =
               (match (eff:run-effect-sync (the (eff:Effect Unit Unit eff:CancellationToken)
@@ -1022,6 +1070,465 @@
       ((Ok ok?) ok?)
       ((Err _) False))))
 
+;; ---------------------------------------------------------------------------
+;; Group 16: Feature 2 First-Imposition Builders, `web-static-file-meta`,
+;;           & `with-prometheus-loopback`
+;; ---------------------------------------------------------------------------
+
+(eff:def-fn test-feature2-first-imposition ((budget-plist :raw) (static-dir :string) -> :bool)
+  (%run-bool-workflow
+   budget-plist
+   (do
+     ;; 1. `effect-server` First-Imposition builders (defaults + overrides + field accessors + runtime configure)
+     (let srv-def = (srv:server-config))
+     (let srv-cfg = (srv:server-config :protocols srv:ProtoHttp1And2 :drain-timeout-ms (eff:ms 3 s)))
+     (let ws-def  = (srv:ws-options))
+     (let ws-cfg  = (srv:ws-options :max-frame-bytes (eff:bytes 32 kb)))
+     (let mp-def  = (srv:multipart-policy))
+     (let mp-cfg  = (srv:multipart-policy :max-headers 16))
+     (let sse-def = (srv:sse-policy))
+     (let sse-cfg = (srv:sse-policy :frame-bytes (eff:bytes 32 kb)))
+     (eff:eff-map-error
+      (fn (e) (web:WebProtocolError (srv:server-error-message e)))
+      (do
+        (srv:server-configure srv-cfg)
+        (srv:server-configure-ws-options ws-cfg)
+        (srv:server-configure-multipart-policy mp-cfg)
+        (srv:server-configure-sse-policy sse-cfg)))
+     (let srv-ok =
+       (and (== (srv:server-config-protocols srv-def) srv:ProtoHttp1And2)
+            (== (srv:server-config-drain-timeout-ms srv-def) (eff:ms 2 s))
+            (== (srv:server-config-protocols srv-cfg) srv:ProtoHttp1And2)
+            (== (srv:server-config-drain-timeout-ms srv-cfg) (eff:ms 3 s))
+            (== (srv:ws-options-max-frame-bytes ws-def) (eff:bytes 64 kb))
+            (== (srv:ws-options-max-frame-bytes ws-cfg) (eff:bytes 32 kb))
+            (== (srv:multipart-policy-max-headers mp-def) 32)
+            (== (srv:multipart-policy-max-headers mp-cfg) 16)
+            (== (srv:sse-policy-frame-bytes sse-def) (eff:bytes 64 kb))
+            (== (srv:sse-policy-frame-bytes sse-cfg) (eff:bytes 32 kb))))
+
+     ;; 2. `effect-server-web` First-Imposition builders + ACL2 validation
+     (let wp-def   = (web:web-policy-config))
+     (let wp-cfg   = (web:web-policy-config :hsts-max-age-secs (eff:seconds 1 d)))
+     (let i18n-cfg = (web:i18n-limits-config :max-keys 500))
+     (let oc-cfg   = (web:output-cache-config
+                      :name "t"
+                      :response-bytes (eff:bytes 16 kb)
+                      :key-bytes (eff:bytes 256 b)
+                      :entries 32
+                      :maximum-active 4
+                      :retain-ms (eff:ms 10 s)))
+     (let prb      = (web:availability-probe :name "db"))
+     (let av-cfg   = (web:availability-config
+                      :service "svc"
+                      :per-probe-timeout-ms (eff:ms 1 s)
+                      :overall-timeout-ms (eff:ms 2 s)
+                      :probes (make-list prb)))
+     (let prom-cfg = (web:prometheus-host-config :bind-addr "127.0.0.1:0"))
+     (let web-builders-ok =
+       (and (== (web:web-policy-hsts-max-age-secs wp-def) 0)
+            (== (web:web-policy-hsts-max-age-secs wp-cfg) (eff:seconds 1 d))
+            (== (web:i18n-limits-max-keys i18n-cfg) 500)
+            (== (web:output-cache-config-name oc-cfg) "t")
+            (== (web:output-cache-config-response-bytes oc-cfg) (eff:bytes 16 kb))
+            (== (web:output-cache-config-key-bytes oc-cfg) (eff:bytes 256 b))
+            (== (web:output-cache-config-entries oc-cfg) 32)
+            (== (web:output-cache-config-maximum-active oc-cfg) 4)
+            (== (web:output-cache-config-retain-ms oc-cfg) (eff:ms 10 s))
+            (== (web:availability-probe-name prb) "db")
+            (== (web:availability-config-service av-cfg) "svc")
+            (== (web:availability-config-per-probe-timeout-ms av-cfg) (eff:ms 1 s))
+            (== (web:availability-config-overall-timeout-ms av-cfg) (eff:ms 2 s))
+            (== (web:prometheus-host-bind-addr prom-cfg) "127.0.0.1:0")
+            (match (web:validate-web-policy-config wp-cfg) ((Ok _) True) ((Err _) False))
+            (match (web:validate-i18n-limits-config i18n-cfg) ((Ok _) True) ((Err _) False))
+            (match (web:validate-output-cache-config oc-cfg) ((Ok _) True) ((Err _) False))
+            (match (web:validate-availability-config av-cfg) ((Ok _) True) ((Err _) False))
+            (match (web:validate-prometheus-host-config prom-cfg) ((Ok _) True) ((Err _) False))))
+
+     ;; 3. `web:with-prometheus-loopback` bracket lifecycle
+     (prom-ok <-
+       (web:with-prometheus-loopback
+        (web:prometheus-host-config :bind-addr "127.0.0.1:0")
+        (fn (port) (eff:eff-succeed (> port 0)))))
+
+     ;; 4. `web:web-static-file-meta` against the live Vite fixture directory
+     (sec-cfg <- (eff:eff-from-result
+                  (web:web-security-config
+                   :flags (:etag)
+                   :hsts-max-age (eff:seconds 1 d)
+                   :max-body (eff:bytes 1 mb)
+                   :static-dir static-dir
+                   :default-locale "en-US")))
+     (web:web-configure sec-cfg)
+     (sf-meta <- (web:web-static-file-meta "assets/app-deadbeef.js" None None))
+     (let sf-meta-ok =
+       (and (== (web:static-file-meta-status sf-meta) 200)
+            (> (web:static-file-meta-total-size sf-meta) 0)
+            (eff:non-empty? (web:static-file-meta-headers sf-meta))
+            (> (eff:octets-length (web:static-file-meta-body sf-meta)) 0)))
+
+     ;; 5. `effect-sql` First-Imposition builders + ACL2 validation
+     (let sql-def = (sql:sql-pool-open-config :url ":memory:"))
+     (let sql-cfg = (sql:sql-pool-open-config :url ":memory:" :max-connections 2 :busy-timeout-ms (eff:ms 2 s)))
+     (let mig-v2  = (sql:migration-spec-v2 :version 1 :up-sql "CREATE TABLE t (id INTEGER);"))
+     (let vq      = (sql:sql-verification-query :name "q1" :sql "SELECT 1"))
+     (let sql-ok =
+       (and (== (sql:sql-pool-open-config-url sql-def) ":memory:")
+            (== (sql:sql-pool-open-config-url sql-cfg) ":memory:")
+            (== (sql:sql-pool-open-config-max-connections sql-cfg) 2)
+            (== (sql:sql-pool-open-config-busy-timeout-ms sql-cfg) (eff:ms 2 s))
+            (match (sql:validate-pool-open-config sql-def) ((Ok _) True) ((Err _) False))
+            (match (sql:validate-pool-open-config sql-cfg) ((Ok _) True) ((Err _) False))
+            (== (sql:migration-spec-v2-version mig-v2) 1)
+            (== (sql:migration-spec-v2-up-sql mig-v2) "CREATE TABLE t (id INTEGER);")
+            (== (sql:sql-verification-query-name vq) "q1")
+            (== (sql:sql-verification-query-sql vq) "SELECT 1")))
+
+     (eff:eff-succeed (and srv-ok web-builders-ok prom-ok sf-meta-ok sql-ok)))))
+
+;; ---------------------------------------------------------------------------
+;; Group 17: Feature 3 First-Imposition Builders & Scoped `with-*` Brackets
+;;           (`effect-server-identity`, `effect-html`, `effect-cms`)
+;; ---------------------------------------------------------------------------
+
+(eff:def-fn test-feature3-first-imposition ((budget-plist :raw) -> :bool)
+  (%run-bool-workflow
+   budget-plist
+   (do
+     ;; 1. `effect-server-identity` First-Imposition builders & `==` parity with defaults
+     (let id-def   = (id:identity-config))
+     (let id-cfg   = (id:identity-config :cookie-path "/app" :session-ttl-secs (eff:seconds 2 h)))
+     (let id2-def  = (id:identity-config-v2))
+     (let id2-cfg  = (id:identity-config-v2 :password-min-length 10 :lockout-max-failed-attempts 3))
+     (let id-ok =
+       (and (== id-def (id:default-identity-config))
+            (== id2-def (id:default-identity-config-v2))
+            (== (id:identity-config-cookie-path id-def) "/")
+            (== (id:identity-config-cookie-path id-cfg) "/app")
+            (== (id:identity-config-session-ttl-secs id-cfg) (eff:seconds 2 h))
+            (== (id:identity-config-v2-password-min-length id2-def) 6)
+            (== (id:identity-config-v2-password-min-length id2-cfg) 10)
+            (== (id:identity-config-v2-lockout-max-failed-attempts id2-def) 5)
+            (== (id:identity-config-v2-lockout-max-failed-attempts id2-cfg) 3)))
+
+     ;; 2. `effect-html` First-Imposition builders + `html-runtime-configure`
+     (let hr-def   = (html:html-runtime-config))
+     (let hr-cfg   = (html:html-runtime-config :max-concurrent-streams 8))
+     (let susp-def = (html:html-suspense-config))
+     (let susp-cfg = (html:html-suspense-config :max-boundaries 2 :shadow-mode html:ShadowRootClosed))
+     (let slot-v2  = (html:html-suspense-slot-v2 :name "s1" :ok-markup "slot-ok"))
+     (let ds-def   = (html:datastar-patch-options))
+     (let ds-opts  = (html:datastar-patch-options :selector "#box" :use-view-transition True))
+     (html:html-runtime-configure hr-cfg)
+     (let html-builders-ok =
+       (and (== (html:html-runtime-config-max-concurrent-streams hr-def) 4)
+            (== (html:html-runtime-config-max-concurrent-streams hr-cfg) 8)
+            (== (html:html-suspense-config-max-boundaries susp-def) 0)
+            (== (html:shadow-root-mode->u32 (html:html-suspense-config-shadow-mode susp-def))
+                (html:shadow-root-mode->u32 html:ShadowRootOpen))
+            (== (html:html-suspense-config-max-boundaries susp-cfg) 2)
+            (== (html:shadow-root-mode->u32 (html:html-suspense-config-shadow-mode susp-cfg))
+                (html:shadow-root-mode->u32 html:ShadowRootClosed))
+            (== (html:html-suspense-slot-v2-name slot-v2) "s1")
+            (== (html:html-suspense-slot-v2-ok-markup slot-v2) "slot-ok")
+            (== (html:datastar-patch-options-use-view-transition? ds-def) False)
+            (== (html:datastar-patch-options-selector ds-opts) "#box")
+            (== (html:datastar-patch-options-use-view-transition? ds-opts) True)))
+
+     ;; 2b. `html:with-suspense-v2` bracket lifecycle (begin -> submit -> finish)
+     (susp-doc <-
+       (html:with-suspense-v2
+        (html:html-suspense-config :max-boundaries 1 :shadow-mode html:ShadowRootOpen)
+        (fn (h)
+          (do
+            (html:html-suspense-submit-slot-v2 h 0 slot-v2)
+            (html:html-suspense-finish h)))))
+     (let susp-v2-ok = (eff:str-contains? susp-doc "slot-ok"))
+
+     ;; 2c. `html:with-http-suspense-v2` bracket lifecycle on a synthetic request
+     (hs-req-id <-
+       (eff:eff-map-error
+        (fn (e) (html:HtmlProtocolError (srv:server-error-message e)))
+        (do
+          (srv:server-register-route
+           (srv:route-spec :id 1701 :name :f3-http-suspense :pattern "/f3/http-suspense" :method :get))
+          (srv:server-inject-synthetic-request
+           srv:MethodGet "/f3/http-suspense" "" Nil (eff:octets-empty)))))
+     (html:with-html-sink
+       (fn (prefix-sink)
+         (do
+           (html:html-sink-open-tag prefix-sink "main" False)
+           (html:html-sink-text prefix-sink "shell-pre")
+           (html:with-html-sink
+             (fn (suffix-sink)
+               (do
+                 (html:html-sink-text suffix-sink "shell-post")
+                 (html:html-sink-close-tag suffix-sink "main")
+                 (html:with-http-suspense-v2
+                  hs-req-id prefix-sink suffix-sink 1
+                  (html:html-suspense-config :max-boundaries 1 :shadow-mode html:ShadowRootOpen)
+                  (fn (rid)
+                    (html:with-html-sink
+                      (fn (chunk-sink)
+                        (do
+                          (html:html-sink-text chunk-sink "http-slot-ok")
+                          (eff:eff-void
+                           (html:html-http-suspense-resolve-slot-v2
+                            rid "s1" chunk-sink html:SlotFaultOk)))))))))))))
+     (hs-resp <-
+       (eff:eff-map-error
+        (fn (e) (html:HtmlProtocolError (srv:server-error-message e)))
+        (srv:server-read-synthetic-response hs-req-id)))
+     (let http-susp-v2-ok =
+       (and (== (srv:synthetic-response-status hs-resp) 200)
+            (match (srv:synthetic-response-body-string hs-resp)
+              ((Ok body) (eff:str-contains? body "http-slot-ok"))
+              ((Err _) False))))
+
+     ;; 2d. `html:with-progressive` bracket lifecycle on a synthetic request
+     (prog-req-id <-
+       (eff:eff-map-error
+        (fn (e) (html:HtmlProtocolError (srv:server-error-message e)))
+        (do
+          (srv:server-register-route
+           (srv:route-spec :id 1702 :name :f3-progressive :pattern "/f3/progressive" :method :get))
+          (srv:server-inject-synthetic-request
+           srv:MethodGet "/f3/progressive" "" Nil (eff:octets-empty)))))
+     (html:with-html-sink
+       (fn (shell-sink)
+         (do
+           (html:html-sink-open-tag shell-sink "main" False)
+           (html:html-stream-outlet shell-sink)
+           (html:html-sink-close-tag shell-sink "main")
+           (html:with-progressive
+            prog-req-id shell-sink
+            (fn (h)
+              (html:with-html-sink
+                (fn (chunk-sink)
+                  (do
+                    (html:html-sink-text chunk-sink "outlet-chunk")
+                    (html:html-progressive-emit-outlet h chunk-sink)))))))))
+     (prog-resp <-
+       (eff:eff-map-error
+        (fn (e) (html:HtmlProtocolError (srv:server-error-message e)))
+        (srv:server-read-synthetic-response prog-req-id)))
+     (let prog-ok =
+       (and (== (srv:synthetic-response-status prog-resp) 200)
+            (match (srv:synthetic-response-body-string prog-resp)
+              ((Ok body) (eff:str-contains? body "outlet-chunk"))
+              ((Err _) False))))
+
+     ;; 3. `effect-cms` First-Imposition builders + platform configure & checks
+     (let cp-def   = (cms:cms-platform-config))
+     (let cp-cfg   = (cms:cms-platform-config :route-mode cms:CmsRouteUnified :default-page-size 50))
+     (let acc-req  = (cms:cms-access-check-request :kind "posts" :action cms:CmsActionView :is-authenticated True))
+     (let dash-req = (cms:cms-dashboard-filter-request :is-authenticated True))
+     (let rte-req  = (cms:cms-route-resolve-request :kind "posts"))
+     (let up-spec  = (cms:cms-media-upload-spec :filename "hero.png" :size-bytes (eff:bytes 16 kb) :max-bytes (eff:bytes 1 mb)))
+     (let mp-q     = (cms:cms-media-picker-query-spec :search "hero" :limit 10))
+     (cms-checks-ok <-
+       (eff:eff-map-error
+        (fn (e) (html:HtmlProtocolError (cms:cms-error-message e)))
+        (do
+          (post-spec <- (eff:eff-from-result
+                         (cms:cms-resource
+                          :kind :posts :singular "Post" :plural "Posts"
+                          :permission-prefix :cms/posts :page-size 20 :flags (:none))))
+          (cms:cms-register-resource post-spec)
+          (cms:cms-platform-configure cp-cfg)
+          (acc-dec  <- (cms:cms-access-check-resource acc-req))
+          (dash-res <- (cms:cms-dashboard-filter-resources dash-req))
+          (rte-res  <- (cms:cms-route-set-resolve rte-req))
+          (up-res   <- (cms:cms-media-validate-upload up-spec))
+          (mp-res   <- (cms:cms-media-picker-query mp-q))
+          (eff:eff-succeed
+           (and (== (cms:cms-route-mode->u32 (cms:cms-platform-config-route-mode cp-def))
+                    (cms:cms-route-mode->u32 cms:CmsRouteSplit))
+                (== (cms:cms-route-mode->u32 (cms:cms-platform-config-route-mode cp-cfg))
+                    (cms:cms-route-mode->u32 cms:CmsRouteUnified))
+                (== (cms:cms-platform-config-default-page-size cp-cfg) 50)
+                (== (cms:cms-access-check-request-kind acc-req) "posts")
+                (== (cms:cms-access-action->u32 (cms:cms-access-check-request-action acc-req))
+                    (cms:cms-access-action->u32 cms:CmsActionView))
+                (cms:cms-access-check-request-is-authenticated? acc-req)
+                (cms:cms-dashboard-filter-request-is-authenticated? dash-req)
+                (== (cms:cms-route-resolve-request-kind rte-req) "posts")
+                (== (cms:cms-media-upload-spec-filename up-spec) "hero.png")
+                (== (cms:cms-media-upload-spec-size-bytes up-spec) (eff:bytes 16 kb))
+                (== (cms:cms-media-upload-spec-max-bytes up-spec) (eff:bytes 1 mb))
+                (== (cms:cms-media-picker-query-search mp-q) "hero")
+                (== (cms:cms-media-picker-query-limit mp-q) 10)
+                (>= (cms:cms-access-decision-http-status acc-dec) 200)
+                (eff:non-empty? dash-res)
+                (eff:non-empty? rte-res)
+                (eff:non-empty? up-res)
+                (eff:non-empty? mp-res))))))
+
+     (eff:eff-succeed (and id-ok html-builders-ok susp-v2-ok http-susp-v2-ok prog-ok cms-checks-ok)))))
+
+;; ---------------------------------------------------------------------------
+;; Group 18: Universal Cross-FFI Rust Crate Logging, In-Flight Tracking,
+;; Universal Non-MER OTLP Transport Handler, & Complete Web/i18n Wrappers
+;; ---------------------------------------------------------------------------
+
+(eff:def-fn test-cross-ffi-observability-otlp-and-web-wrappers ((budget-plist :raw) (vite-dir :string) -> :bool)
+  (%run-bool-workflow
+   budget-plist
+   (do
+     ;; 1. Opt-in diagnostic EventRing & CL fiber tracing configured from CL (ZERO MER!)
+     (otel:otel-configure-tracing
+      "off,effect::fiber=debug,mandrill_runtime::event_ring=debug"
+      True)
+     ;; Verify live CL in-flight fiber/task snapshot (`eff:inflight-fibers`) + opt-in `effect::fiber` logs
+     (fiber-obs-ok <-
+       (otel:with-span "cl.cross_ffi.fibers" :kind :internal
+         (do
+           (latch <- (eff:latch-make 1))
+           (child-fib <- (eff:fork (eff:latch-await latch)))
+           (live-fibers <- (eff:inflight-fibers))
+           (eff:latch-count-down latch)
+           (_ <- (eff:fiber-join child-fib))
+           (fib-logs <- (otel:otel-read-recent-logs))
+           (let saw-child =
+             (eff:opt-some?
+              (eff:find-by (fn (f)
+                             (== (eff:FiberId (eff:inflight-fiber-id f))
+                                 (eff:fiber-id child-fib)))
+                           live-fibers)))
+           (eff:eff-succeed
+            (and saw-child
+                 (>= (length live-fibers) 2)
+                 (eff:str-contains? fib-logs "effect::fiber")
+                 (eff:str-contains? fib-logs "fiber start")
+                 (eff:str-contains? fib-logs "fiber complete"))))))
+     (sql-and-logs-ok <-
+       (otel:with-span "cl.cross_ffi.sql" :kind :internal
+         (do
+           (sql-ok <-
+             (eff:eff-map-error
+              (fn (e) (eff:RtIoError (sql:sql-error-message e)))
+              (sql:with-pool-spec (pool :url ":memory:" :connections 2 :mvcc cl:t)
+                (do
+                  (sql:migrate-up pool *test-items-migrations*)
+                  (sql:with-tx pool
+                    (fn (tx)
+                      (do
+                        (sql:tx-exec tx %insert-test-item :slug "ffi-obs" :title "FFI Obs" :score (the I64 1))
+                        (eff:eff-succeed True))))))))
+           (sql-logs <- (otel:otel-read-recent-logs))
+           (eff:eff-succeed
+            (and sql-ok
+                 (eff:str-contains? sql-logs "mandrill_runtime::event_ring")
+                 (eff:str-contains? sql-logs "subsystem=sql")
+                 (eff:str-contains? sql-logs "inflight start")
+                 (eff:str-contains? sql-logs "inflight complete"))))))
+
+     ;; 2. Exercise `web:i18n-translate`, single-owner `html:html-write-localized`, & `web:resolve-vite-relative-url`
+     ;; Switch back to quiet SRE mode first: zero ring/sync-FFI debug noise during HTML rendering!
+     (otel:otel-configure-tracing "warn" False)
+     (html-and-i18n-ok <-
+       (otel:with-span "cl.cross_ffi.html" :kind :internal
+         (do
+           (_ <- (eff:eff-map-error
+                  (fn (e) (eff:RtIoError (web:web-error-message e)))
+                  (web:register-i18n-catalog *subsystems-i18n-catalog*)))
+           (tr-en <- (eff:eff-map-error
+                      (fn (e) (eff:RtIoError (web:web-error-message e)))
+                      (web:i18n-translate "en-US" "greeting")))
+           (pinned-fr <- (eff:eff-map-error
+                          (fn (e) (eff:RtIoError (web:web-error-message e)))
+                          (web:i18n-pin-catalog "fr-FR,en;q=0.5")))
+           (let fr-gen = (web:pinned-catalog-generation-id pinned-fr))
+           (rendered-i18n-html <-
+             (eff:eff-map-error
+              (fn (e) (eff:RtIoError (html:html-error-message e)))
+              (html:render-html-to-string
+               (fn (sink)
+                 (do
+                   (html:html-write-localized sink 0 "en-US" "greeting" Nil)
+                   (html:html-write-localized sink 0 "en-US" "welcome"
+                     (make-list (Tuple "name" "Ada") (Tuple "count" "7")))
+                   (html:html-write-localized sink fr-gen "fr-FR" "xss-sample" Nil)
+                   (html:html-write-localized sink fr-gen "fr-FR" "auto-order"
+                     (make-list (Tuple "id" "9") (Tuple "customer" "Lisp"))))))))
+           (let rel-vite =
+             (lisp (-> String) (vite-dir)
+               (web:resolve-vite-relative-url vite-dir "src/main.ts")))
+           (eff:eff-succeed
+            (and (== (web:localized-text tr-en) "Hello from Mandrill")
+                 (eff:str-contains? rendered-i18n-html "Hello from Mandrill")
+                 (eff:str-contains? rendered-i18n-html "Welcome Ada (7)")
+                 (eff:str-contains? rendered-i18n-html "&lt;script&gt;alert(1)&lt;/script&gt;")
+                 (eff:str-contains? rendered-i18n-html "Commande #9 pour Lisp")
+                 (eff:str-contains? rel-vite "assets/app-deadbeef.js"))))))
+
+     ;; 3. Verify `otel:otel-inflight-ops-parsed` decodes live Rust actor rows via ACL2 Domain 15
+     (inflight-list <- (otel:otel-inflight-ops-parsed))
+     (let inflight-parsed-ok =
+       (eff:opt-some?
+        (eff:find-by (fn (rec)
+                       (and (== (otel:inflight-op-subsystem rec) "web")
+                            (== (otel:inflight-op-label rec) "i18n_catalog_actor")))
+                     inflight-list)))
+
+     ;; 4. Universal non-MER OTLP transport handler directly inside `eff:run-budget`!
+     (seen-ref <- (eff:ref-make (the (List (Tuple String String)) Nil)))
+     (otel:otel-register-fiber-otlp-handler
+      (fn (batch)
+        (let ((url (otel:otlp-batch-url batch))
+              (body-txt (match (eff:octets->string (otel:otlp-batch-body batch))
+                          ((Ok s) s)
+                          ((Err _) ""))))
+          (progn
+            (eff:run-effect-sync (the (eff:Effect Unit Unit Unit)
+                                      (eff:ref-update seen-ref (fn (xs) (Cons (Tuple url body-txt) xs))))
+                                 Unit)
+            (otel:otlp-ok-response)))))
+     (otel:otel-configure-runtime
+      (otel:otel-config :service-name "effect-only-otlp"
+                        :log-filter "info"
+                        :exporter :otlp
+                        :otlp-endpoint "https://otlp.effect-only.local:4318"
+                        :shutdown-budget-ms 3000
+                        :batch-queue 64
+                        :batch-size 16))
+     (otel:with-span "effect.only.otlp.span" :kind :internal
+       (otel:log! :info "effect-only-otlp-log")
+       (otel:metric! :count :effect_only_otlp_total))
+     (_ <- (otel:otel-flush))
+     (seen-batches <- (eff:ref-get seen-ref))
+     (snap-json <- (otel:otel-export-snapshot))
+     (otel:otel-shutdown-providers)
+     (let otlp-ok =
+       (and (eff:opt-some? (eff:find-by (fn (p)
+                                          (match p
+                                            ((Tuple u b)
+                                             (and (eff:str-contains? u "/v1/traces")
+                                                  (eff:str-contains? b "resourceSpans")
+                                                  (eff:str-contains? b "effect-only-otlp")))))
+                                        seen-batches))
+            (eff:opt-some? (eff:find-by (fn (p)
+                                          (match p
+                                            ((Tuple u b)
+                                             (and (eff:str-contains? u "/v1/logs")
+                                                  (eff:str-contains? b "resourceLogs")
+                                                  (eff:str-contains? b "effect-only-otlp")))))
+                                        seen-batches))
+            (eff:opt-some? (eff:find-by (fn (p)
+                                          (match p
+                                            ((Tuple u b)
+                                             (and (eff:str-contains? u "/v1/metrics")
+                                                  (eff:str-contains? b "resourceMetrics")
+                                                  (eff:str-contains? b "effect-only-otlp")))))
+                                        seen-batches))
+            (eff:str-contains? snap-json "\"exporter_kind\":\"otlp\"")
+            (not (eff:str-contains? snap-json "\"exported_trace_batches\":0"))
+            (not (eff:str-contains? snap-json "\"exported_log_batches\":0"))
+            (not (eff:str-contains? snap-json "\"exported_metric_batches\":0"))))
+
+     (eff:eff-succeed (and fiber-obs-ok sql-and-logs-ok html-and-i18n-ok inflight-parsed-ok otlp-ok)))))
+
 ;;; ---------------------------------------------------------------------------
 ;;; Common Lisp Runner, Fixture Management, & Compile-Time Negative Proof Suite
 ;;; ---------------------------------------------------------------------------
@@ -1041,9 +1548,9 @@
    :workers              2
    :max-concurrency      16
    :panic-message-bytes  (effect:bytes 256 b)
-   :event-ring           (:capacity 64 :producers 8 :takers 2 :bytes (effect:bytes 2 mb))
-   :tokio                (:blocking-admission 16)
-   :rayon                (:workers 2 :admission 16)
+   :event-ring           (:capacity 64 :producers 8 :takers 2 :bytes (effect:bytes 8 mb))
+   :tokio                (:blocking-admission 16 :bytes (effect:bytes 4 mb))
+   :rayon                (:workers 2 :admission 16 :bytes (effect:bytes 2 mb))
    :error-detail-bytes   (effect:bytes 4 kb)
    :diagnostic-capacity  64
    :server-pct           38
@@ -1342,11 +1849,20 @@ macroexpansion time with `effect-server-web:mandrill-i18n-compile-error`."
                   (%assert-test "14. Negative Proof #19: Coalton missing CmsStoreCapability & zero :cms-bytes rejections"
                                 (test-negative-proof-cms-capability-and-budget))
                   (%assert-test "15. Negative Proof #21: compile-time i18n MessageContract key/arg/type rejections"
-                                (test-negative-proof-i18n-comptime)))
+                                (test-negative-proof-i18n-comptime))
+                  (%assert-test "16. Feature 2 First-Imposition builders, web-static-file-meta, & with-prometheus-loopback"
+                                (coalton:call-coalton-function
+                                 #'subsystems-cl-tests-ct:test-feature2-first-imposition verified-budget vite-dir))
+                  (%assert-test "17. Feature 3 First-Imposition builders & scoped with-* brackets (identity, html, cms)"
+                                (coalton:call-coalton-function
+                                 #'subsystems-cl-tests-ct:test-feature3-first-imposition verified-budget))
+                  (%assert-test "18. Universal cross-FFI Rust crate logging, EventRing inflight, non-MER OTLP handler, & web/i18n wrappers"
+                                (coalton:call-coalton-function
+                                 #'subsystems-cl-tests-ct:test-cross-ffi-observability-otlp-and-web-wrappers verified-budget vite-dir)))
               (%delete-file-if-exists manifest-path)
               (%delete-file-if-exists asset-path))))
       (%delete-file-if-exists blocking-file)
       (%cleanup-turso-db-files sql-db-file)
       (%cleanup-turso-db-files id-db-file)))
-  (format t "=== Phase 4 Subsystems Integration Suite: ALL 15 GROUPS PASSED ===~%")
+  (format t "=== Phase 4 Subsystems Integration Suite: ALL 18 GROUPS PASSED ===~%")
   t)

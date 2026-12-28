@@ -108,7 +108,7 @@
     (:head
       (:meta :charset "utf-8")
       (:meta :name "viewport" :content "width=device-width, initial-scale=1")
-      (ui-sdk-csp-meta :nonce (get req :csp-nonce))
+      (html:ui-sdk-csp-meta :nonce (get req :csp-nonce))
       (:title title " · Mer Traversal CMS")
       (web:vite-stylesheet "assets/styles/cms.css")
       (web:vite-script "assets/js/cms.ts" :nonce (get req :csp-nonce)))
@@ -471,7 +471,7 @@
   (:head
     (:meta :charset "utf-8")
     (:meta :name "viewport" :content "width=device-width, initial-scale=1")
-    (ui-sdk-csp-meta :nonce (get req :csp-nonce))
+    (html:ui-sdk-csp-meta :nonce (get req :csp-nonce))
     (:title "Live SQL Feed · Mer Traversal CMS")
     (web:vite-stylesheet "assets/styles/cms.css")
     (web:vite-script "assets/js/cms.ts" :nonce (get req :csp-nonce))))

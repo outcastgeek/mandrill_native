@@ -106,7 +106,10 @@ pub struct LiveEventLog {
 
 impl LiveEventLog {
     /// Allocate and seal a dedicated regional `PreparedMemory` for `max_events`.
-    pub fn create(max_events: usize) -> BridgeResult<Self> {
+    pub fn create(
+        alloc: effect::memory::RegionAllocator<'static>,
+        max_events: usize,
+    ) -> BridgeResult<Self> {
         let Some(entries_nz) = NonZeroUsize::new(max_events) else {
             return Err((MandrillStatus::InvalidArg, "max_events must be >= 1"));
         };
@@ -146,7 +149,7 @@ impl LiveEventLog {
             .saturating_add(PROJECTION_SNAPSHOT_SLOTS)
             .saturating_add(8);
         let demand = exact_region_demand(payload_bytes, allocs, BASE_ALIGNMENT).map_err(map_mem)?;
-        let prepared = prepare_engine_region(EVENTLOG_REGION, demand)?;
+        let prepared = prepare_engine_region(alloc, EVENTLOG_REGION, demand)?;
         let journal =
             PreparedMemoryEventJournal::prepare(&prepared, EVENTLOG_REGION, journal_cap)
                 .map_err(map_mem)?;

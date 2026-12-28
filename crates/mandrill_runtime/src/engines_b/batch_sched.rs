@@ -172,6 +172,7 @@ struct ResolverScopeParts {
 }
 
 fn prepare_resolver_memory_and_parts(
+    alloc: effect::memory::RegionAllocator<'static>,
     count: usize,
     max_key_bytes: usize,
 ) -> BridgeResult<(PreparedMemory<'static>, ResolverScopeParts)> {
@@ -216,7 +217,7 @@ fn prepare_resolver_memory_and_parts(
             )?)
         })
         .map_err(map_mem)?;
-    let mem = prepare_engine_region(RESOLVER_REGION, total_demand)?;
+    let mem = prepare_engine_region(alloc, RESOLVER_REGION, total_demand)?;
     let parts = prepare_resolver_parts(&mem, cap, layout)?;
     Ok((mem, parts))
 }
@@ -404,7 +405,15 @@ pub fn resolver_batch_dedup(
         }
         requests.push(Request::new(RequestKey::from_stable(stable), group.clone(), key));
     }
-    let (mem, parts) = prepare_resolver_memory_and_parts(requests.len(), max_key_bytes)?;
+    let alloc = crate::memory::clone_region_alloc(
+        &rt.engines_b.alloc,
+        "batch resolver allocator clone refused",
+    )?;
+    let (mem, parts) = prepare_resolver_memory_and_parts(
+        alloc,
+        requests.len(),
+        max_key_bytes,
+    )?;
     let sealed = mem.seal();
     let recorded = Arc::new(MetadataLock::new(Vec::<Vec<u8>>::new()));
     let exit = {

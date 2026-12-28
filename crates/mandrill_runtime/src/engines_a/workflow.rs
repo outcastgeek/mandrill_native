@@ -433,11 +433,19 @@ pub struct WorkflowHandle {
 
 impl WorkflowHandle {
     /// Prepare a regional `PreparedMemoryWorkflowEngine` and its durable scope backing.
-    pub(crate) fn create(max_steps: u32, max_history: u32) -> BridgeResult<Self> {
+    pub(crate) fn create(
+        alloc: effect::memory::RegionAllocator<'static>,
+        max_steps: u32,
+        max_history: u32,
+    ) -> BridgeResult<Self> {
         let cap = build_workflow_capacity(max_steps, max_history)?;
         let (total, layout) = compute_workflow_demand(cap)?;
-        let prepared =
-            prepare_engine_region(WF_REGION, total, "workflow region preparation refused")?;
+        let prepared = prepare_engine_region(
+            alloc,
+            WF_REGION,
+            total,
+            "workflow region preparation refused",
+        )?;
         let reserved_bytes = u64::try_from(prepared.report().reserved.get()).unwrap_or(u64::MAX);
         let engine = workflow! {
             prepare_engine;

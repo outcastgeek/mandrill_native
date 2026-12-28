@@ -8,11 +8,13 @@
 
 use crate::abi::MandrillStatus;
 use crate::ffi::{BridgeResult, map_defect_status, map_memory_status};
-use crate::memory::{BASE_ALIGNMENT, align_up_usize, root_control_bytes, run_frames_work_layout};
+use crate::memory::{
+    BASE_ALIGNMENT, exact_payload_demand, prepare_subregion_with_alloc, run_frames_work_layout,
+};
 use crate::runtime::{Either, MandrillRuntimeEnv, MandrillRuntimeInner, race_futures};
 use effect::memory::{
-    Bytes, Memory, MemoryError, MemoryPlan, MemoryPolicy, MetadataLock, Partition, PreparedMemory,
-    RegionAllocator, RegionId, RunFrames,
+    Bytes, Memory, MemoryError, MemoryPolicy, MetadataLock, PreparedMemory, RegionAllocator,
+    RegionId, RunFrames,
 };
 use effect::{
     CallbackContention, CallbackDrop, CallbackOverflow, CallbackPubSubOptions, CallbackPublish,
@@ -35,10 +37,10 @@ use effect_server::partition_demand::{
     prepared_panic_pool_demand, prepared_queue_demand, run_frames_demand,
 };
 use effect_tokio::PreparedTokioClockError;
-use std::alloc::{Layout, System};
+use std::alloc::Layout;
 use std::collections::BTreeMap;
 use std::future::Future;
-use std::mem::{align_of, size_of};
+use std::mem::align_of;
 use std::num::NonZeroUsize;
 use std::pin::pin;
 use std::sync::Arc;
@@ -90,51 +92,18 @@ pub enum DeferredTakeOutcome {
 // Exact Regional Funding & Mapping Helpers
 // ===========================================================================
 
-fn word_header_bytes() -> Result<usize, MemoryError> {
-    let word_charge = RegionAllocator::fresh_partition_capacity(Layout::new::<usize>())?.get();
-    word_charge
-        .checked_sub(size_of::<usize>())
-        .ok_or(MemoryError::InvalidLayout)
-}
-
-fn exact_payload_demand(
-    payload: Bytes,
-    allocs: usize,
-    max_align: usize,
-) -> Result<PartitionDemand, MemoryError> {
-    let header = word_header_bytes()?;
-    let align = max_align.max(align_of::<usize>());
-    let per_alloc = header
-        .checked_add(align.saturating_sub(1))
-        .ok_or(MemoryError::ArithmeticOverflow)?;
-    let overhead = per_alloc
-        .checked_mul(allocs)
-        .ok_or(MemoryError::ArithmeticOverflow)?;
-    let bytes = payload.checked_add(Bytes::new(overhead))?;
-    Ok(PartitionDemand {
-        bytes,
-        alignment: align,
-        allocations: allocs,
-    })
-}
-
-fn prepare_exact_region(demand: PartitionDemand) -> BridgeResult<PreparedMemory<'static>> {
-    let map_err = |e| (map_memory_status(e), "regional concurrency memory plan refused");
-    let align = demand.alignment.max(BASE_ALIGNMENT);
-    let part_bytes = align_up_usize(demand.bytes.get().max(align), align).map_err(map_err)?;
-    let ctrl = root_control_bytes(1, align).map_err(map_err)?;
-    let total = ctrl
-        .checked_add(part_bytes)
-        .and_then(|n| align_up_usize(n, align).ok())
-        .ok_or((MandrillStatus::InvalidConfig, "region total size overflow"))?;
-    let parts = [Partition {
-        id: CONC_REGION,
-        capacity: Bytes::new(part_bytes),
-    }];
-    MemoryPlan::new(Bytes::new(total), &parts)
-        .and_then(|p| p.policy(MemoryPolicy::PreparedReuse).alignment(align))
-        .and_then(|p| p.prepare_in(System))
-        .map_err(map_err)
+fn prepare_exact_region(
+    alloc: &RegionAllocator<'static>,
+    demand: PartitionDemand,
+) -> BridgeResult<PreparedMemory<'static>> {
+    let cloned = crate::memory::clone_region_alloc(alloc, "regional concurrency allocator clone refused")?;
+    prepare_subregion_with_alloc(
+        cloned,
+        CONC_REGION,
+        demand,
+        MemoryPolicy::PreparedReuse,
+        "regional concurrency memory plan refused",
+    )
 }
 
 fn panic_config(slots: usize) -> PreparedPanicConfig {
@@ -632,6 +601,7 @@ struct ManagedPoolLease {
 /// Runtime-owned handle tables for all `crates/effect` regional `Prepared*`
 /// concurrency, pub/sub, synchronization, ref, pool, and stream primitives.
 pub struct EffectConcurrencyState {
+    alloc: RegionAllocator<'static>,
     next_id: AtomicU64,
     queues: MetadataLock<BTreeMap<u64, ManagedQueue>>,
     pubsubs: MetadataLock<BTreeMap<u64, ManagedPubSub>>,
@@ -651,17 +621,12 @@ pub struct EffectConcurrencyState {
     pool_leases: MetadataLock<BTreeMap<u64, ManagedPoolLease>>,
 }
 
-impl Default for EffectConcurrencyState {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl EffectConcurrencyState {
-    /// Construct empty regional concurrency handle tables.
+    /// Construct empty regional concurrency handle tables budgeted strictly inside `alloc`.
     #[must_use]
-    pub const fn new() -> Self {
+    pub const fn new(alloc: RegionAllocator<'static>) -> Self {
         Self {
+            alloc,
             next_id: AtomicU64::new(1),
             queues: MetadataLock::new(BTreeMap::new()),
             pubsubs: MetadataLock::new(BTreeMap::new()),
@@ -822,7 +787,7 @@ impl EffectConcurrencyState {
             .and_then(|d| d.checked_add(prepared_panic_pool_demand(pcfg)?))
             .and_then(|d| d.checked_add(prepared_cleanup_pool_demand::<QueueError>(cleanup_count, CLEANUP_ENTRIES)?))
             .map_err(map_mem)?;
-        let prepared = prepare_exact_region(demand)?;
+        let prepared = prepare_exact_region(&self.alloc, demand)?;
         let panics = PreparedPanicPool::prepare(&prepared, CONC_REGION, pcfg).map_err(map_mem)?;
         let cleanup = prepare_cleanup::<QueueError>(&prepared, cleanup_count).map_err(map_mem)?;
         let queue = PreparedQueue::prepare(&prepared, CONC_REGION, logical, phys, &cleanup, &panics)
@@ -1023,7 +988,7 @@ impl EffectConcurrencyState {
             takers_per_subscriber: 2,
         };
         let (hub, cleanup, cancel, runner, sealed) =
-            prepare_managed_pubsub(options, phys, spec.retain_current)?;
+            prepare_managed_pubsub(&self.alloc, options, phys, spec.retain_current)?;
         let id = self.alloc_id();
         self.pubsubs.with(|m| {
             let _ = m.insert(
@@ -1256,7 +1221,7 @@ impl EffectConcurrencyState {
             .and_then(|d| d.checked_add(prepared_panic_pool_demand(pcfg)?))
             .and_then(|d| d.checked_add(cancel_demand(listeners)?))
             .map_err(map_mem)?;
-        let prepared = prepare_exact_region(demand)?;
+        let prepared = prepare_exact_region(&self.alloc, demand)?;
         let panics = PreparedPanicPool::prepare(&prepared, CONC_REGION, pcfg).map_err(map_mem)?;
         let cancel = PreparedCancellation::prepare(&prepared, CONC_REGION, 1, listeners)
             .map_err(map_mem)?;
@@ -1363,7 +1328,7 @@ impl EffectConcurrencyState {
         let bytes =
             PreparedWatchPool::<Vec<u8>>::storage_bytes(1, receivers, versions).map_err(map_mem)?;
         let demand = exact_payload_demand(bytes, 6, BASE_ALIGNMENT).map_err(map_mem)?;
-        let prepared = prepare_exact_region(demand)?;
+        let prepared = prepare_exact_region(&self.alloc, demand)?;
         let pool =
             PreparedWatchPool::prepare(&prepared, CONC_REGION, 1, receivers, versions)
                 .map_err(map_mem)?;
@@ -1488,7 +1453,7 @@ impl EffectConcurrencyState {
         let map_mem = |e| (map_memory_status(e), "PreparedSemaphore demand refused");
         let bytes = PreparedSemaphore::storage_bytes(waiters).map_err(map_mem)?;
         let demand = exact_payload_demand(bytes, 4, align_of::<usize>()).map_err(map_mem)?;
-        let prepared = prepare_exact_region(demand)?;
+        let prepared = prepare_exact_region(&self.alloc, demand)?;
         let sem = PreparedSemaphore::prepare(&prepared, CONC_REGION, cap, initial, waiters)
             .map_err(|e| (map_prep_sem_error(&e), "PreparedSemaphore prepare refused"))?;
         let id = self.alloc_id();
@@ -1615,7 +1580,7 @@ impl EffectConcurrencyState {
         let map_mem = |e| (map_memory_status(e), "PreparedGate demand refused");
         let bytes = PreparedGate::storage_bytes(waiters).map_err(map_mem)?;
         let demand = exact_payload_demand(bytes, 4, align_of::<usize>()).map_err(map_mem)?;
-        let prepared = prepare_exact_region(demand)?;
+        let prepared = prepare_exact_region(&self.alloc, demand)?;
         let gate = PreparedGate::prepare(&prepared, CONC_REGION, waiters)
             .map_err(|e| (map_prep_sem_error(&e), "PreparedGate prepare refused"))?;
         let id = self.alloc_id();
@@ -1715,7 +1680,7 @@ impl EffectConcurrencyState {
                 )?)
             })
             .map_err(map_mem)?;
-        let prepared = prepare_exact_region(demand)?;
+        let prepared = prepare_exact_region(&self.alloc, demand)?;
         let panics = PreparedPanicPool::prepare(&prepared, CONC_REGION, pcfg).map_err(map_mem)?;
         let cleanup = prepare_cleanup::<SemaphoreError>(&prepared, 2).map_err(map_mem)?;
         let sem = PreparedPartitionedSemaphore::<String>::prepare(
@@ -1828,7 +1793,7 @@ impl EffectConcurrencyState {
         let bytes = PreparedDeferred::<Vec<u8>, MandrillStatus>::storage_bytes(listeners)
             .map_err(map_mem)?;
         let demand = exact_payload_demand(bytes, 4, align_of::<usize>()).map_err(map_mem)?;
-        let prepared = prepare_exact_region(demand)?;
+        let prepared = prepare_exact_region(&self.alloc, demand)?;
         let deferred = PreparedDeferred::prepare(&prepared, CONC_REGION, listeners)
             .map_err(map_mem)?;
         let id = self.alloc_id();
@@ -1968,7 +1933,7 @@ impl EffectConcurrencyState {
         let map_mem = |e| (map_memory_status(e), "PreparedLatch demand refused");
         let bytes = PreparedLatch::storage_bytes(capacity).map_err(map_mem)?;
         let demand = exact_payload_demand(bytes, 4, BASE_ALIGNMENT).map_err(map_mem)?;
-        let prepared = prepare_exact_region(demand)?;
+        let prepared = prepare_exact_region(&self.alloc, demand)?;
         let latch = PreparedLatch::prepare(&prepared, CONC_REGION, capacity).map_err(map_mem)?;
         let id = self.alloc_id();
         self.latches.with(|m| {
@@ -2046,7 +2011,7 @@ impl EffectConcurrencyState {
     // -----------------------------------------------------------------------
 
     pub fn atomic_ref_create(&self, initial: Vec<u8>) -> BridgeResult<u64> {
-        let (reference, runner, sealed) = prepare_managed_atomic_ref(initial)?;
+        let (reference, runner, sealed) = prepare_managed_atomic_ref(&self.alloc, initial)?;
         let id = self.alloc_id();
         self.atomic_refs.with(|m| {
             let _ = m.insert(
@@ -2125,7 +2090,8 @@ impl EffectConcurrencyState {
                 "PreparedSynchronizedRef requires versions >= 2",
             ));
         }
-        let (reference, runner, sealed) = prepare_managed_sync_ref(versions, waiters, initial)?;
+        let (reference, runner, sealed) =
+            prepare_managed_sync_ref(&self.alloc, versions, waiters, initial)?;
         let id = self.alloc_id();
         self.sync_refs.with(|m| {
             let _ = m.insert(
@@ -2209,7 +2175,7 @@ impl EffectConcurrencyState {
         }
         let overflow = parse_pubsub_overflow(overflow_raw)?;
         let (reference, cleanup, cancel, runner, sealed) =
-            prepare_managed_sub_ref(cap, overflow, subscribers, initial)?;
+            prepare_managed_sub_ref(&self.alloc, cap, overflow, subscribers, initial)?;
         let id = self.alloc_id();
         self.sub_refs.with(|m| {
             let _ = m.insert(
@@ -2344,6 +2310,7 @@ impl EffectConcurrencyState {
         let cleanup_outcomes = NonZeroUsize::new(capacity.saturating_mul(4).max(8))
             .ok_or((MandrillStatus::InvalidConfig, "Pool cleanup_outcomes overflow"))?;
         let (prepared_mem, scope_parts) = prepare_pool_region_and_scope(
+            &self.alloc,
             cap,
             waiters,
             pop_calls,
@@ -2520,7 +2487,7 @@ impl EffectConcurrencyState {
             .checked_add(d_dst)
             .and_then(|d| d.checked_add(d_fold))
             .map_err(map_mem)?;
-        let prepared = prepare_exact_region(total_demand)?;
+        let prepared = prepare_exact_region(&rt.effect_concurrency.alloc, total_demand)?;
         let source_pool =
             PreparedChunkPool::<u8>::prepare(&prepared, CONC_REGION, batches, src_items)
                 .map_err(map_mem)?;
@@ -2795,6 +2762,7 @@ type ManagedPubSubBundle = (
 );
 
 fn prepare_managed_pubsub(
+    alloc: &RegionAllocator<'static>,
     options: PubSubOptions,
     phys: PreparedPubSubCapacity,
     retain_current: bool,
@@ -2831,7 +2799,7 @@ fn prepare_managed_pubsub(
     };
     let (demand, panic_slots, cleanup_count, listeners) =
         compute_pubsub_region_demand(options, phys, retain_current, &info)?;
-    let prepared = prepare_exact_region(demand)?;
+    let prepared = prepare_exact_region(alloc, demand)?;
     let panics = PreparedPanicPool::prepare(&prepared, CONC_REGION, panic_config(panic_slots))
         .map_err(map_mem)?;
     let cleanup = prepare_cleanup::<MandrillStatus>(&prepared, cleanup_count).map_err(map_mem)?;
@@ -2906,7 +2874,10 @@ type ManagedAtomicRefBundle = (
     Memory<'static>,
 );
 
-fn prepare_managed_atomic_ref(initial: Vec<u8>) -> BridgeResult<ManagedAtomicRefBundle> {
+fn prepare_managed_atomic_ref(
+    alloc: &RegionAllocator<'static>,
+    initial: Vec<u8>,
+) -> BridgeResult<ManagedAtomicRefBundle> {
     let plan = effect_prepare! {
         graph;
         program: effect! {
@@ -2943,7 +2914,7 @@ fn prepare_managed_atomic_ref(initial: Vec<u8>) -> BridgeResult<ManagedAtomicRef
             )?)
         })
         .map_err(map_mem)?;
-    let prepared = prepare_exact_region(demand)?;
+    let prepared = prepare_exact_region(alloc, demand)?;
     let panics = PreparedPanicPool::prepare(&prepared, CONC_REGION, pcfg).map_err(map_mem)?;
     let cleanup =
         prepare_cleanup::<MandrillStatus>(&prepared, gd.cleanup_sites.max(1)).map_err(map_mem)?;
@@ -3047,6 +3018,7 @@ type ManagedSyncRefBundle = (
 );
 
 fn prepare_managed_sync_ref(
+    alloc: &RegionAllocator<'static>,
     versions: usize,
     waiters: usize,
     initial: Vec<u8>,
@@ -3082,7 +3054,7 @@ fn prepare_managed_sync_ref(
         cleanup_sites: gd.cleanup_sites,
     };
     let (demand, panic_slots, cleanup_count) = compute_sync_ref_demand(versions, waiters, &info)?;
-    let prepared = prepare_exact_region(demand)?;
+    let prepared = prepare_exact_region(alloc, demand)?;
     let panics = PreparedPanicPool::prepare(&prepared, CONC_REGION, panic_config(panic_slots))
         .map_err(map_mem)?;
     let cleanup = prepare_cleanup::<MandrillStatus>(&prepared, cleanup_count).map_err(map_mem)?;
@@ -3379,12 +3351,13 @@ type ManagedSubRefBundle = (
 );
 
 fn prepare_sub_ref_core(
+    alloc: &RegionAllocator<'static>,
     spec: &SubRefPlanSpec,
     g_demands: [PartitionDemand; 3],
     initial: Vec<u8>,
 ) -> BridgeResult<SubRefCoreBundle> {
     let map_mem = |e| (map_memory_status(e), "PreparedSubscriptionRef prepare refused");
-    let prepared = prepare_exact_region(sub_ref_region_demand(spec, g_demands)?)?;
+    let prepared = prepare_exact_region(alloc, sub_ref_region_demand(spec, g_demands)?)?;
     let panics = PreparedPanicPool::prepare(&prepared, CONC_REGION, panic_config(spec.panic_slots))
         .map_err(map_mem)?;
     let cleanup = prepare_cleanup::<MandrillStatus>(&prepared, spec.cleanup_count).map_err(map_mem)?;
@@ -3458,6 +3431,7 @@ where
 }
 
 fn prepare_managed_sub_ref(
+    alloc: &RegionAllocator<'static>,
     cap: NonZeroUsize,
     overflow: PubSubOverflow,
     subscribers: usize,
@@ -3522,7 +3496,7 @@ fn prepare_managed_sub_ref(
     let (spec, g_demands, layouts) =
         build_sub_ref_spec_and_demands(cap, overflow, subscribers, &raw_demands)?;
     let (prepared, panics, cleanup, cancel, reference) =
-        prepare_sub_ref_core(&spec, g_demands, initial)?;
+        prepare_sub_ref_core(alloc, &spec, g_demands, initial)?;
     let runner = prepare_sub_ref_graphs(
         &prepared,
         panics,
@@ -3551,6 +3525,7 @@ struct PoolScopeParts {
 }
 
 fn prepare_pool_region_and_scope(
+    alloc: &RegionAllocator<'static>,
     capacity: NonZeroUsize,
     waiters: usize,
     pop_calls: NonZeroUsize,
@@ -3597,7 +3572,7 @@ fn prepare_pool_region_and_scope(
             )?)
         })
         .map_err(map_mem)?;
-    let mem = Arc::new(prepare_exact_region(total_demand)?);
+    let mem = Arc::new(prepare_exact_region(alloc, total_demand)?);
     let parts = prepare_pool_scope_parts(&mem, layout)?;
     Ok((mem, parts))
 }
@@ -3788,7 +3763,21 @@ fn spawn_managed_pool(
     let finish_fn: fn(DoneDrop) = |(env, d)| {
         let _ = env.complete_deferred_now(&d, Exit::Success(()));
     };
+    let (trace_hi, trace_lo, span_id) = rt.env.current_trace_ids();
+    let inflight = crate::event_ring::InFlightGuard::begin_actor(
+        Arc::clone(&rt.env),
+        crate::event_ring::InFlightMeta {
+            op_id: rt.env.next_actor_op_id(),
+            subsystem: "effect",
+            label: "pool_actor",
+            resource_id: 0,
+            trace_id_hi: trace_hi,
+            trace_id_lo: trace_lo,
+            span_id,
+        },
+    );
     rt.env.spawn_tracked_task(async move {
+        let _inflight = inflight;
         let _done_guard = effect_drop_guard! {
             value: (env_for_done, done_task),
             cleanup: finish_fn,

@@ -58,7 +58,9 @@
       :max-concurrency 16
       :panic-message-bytes 512
       :process-bytes (effect:bytes 8 mb)
-      :rayon (:workers 2 :admission 8)
+      :event-ring-bytes (effect:bytes 16 mb)
+      :tokio-bytes (effect:bytes 4 mb)
+      :rayon (:workers 2 :admission 8 :bytes (effect:bytes 2 mb))
       :sql-pct 20
       :server-pct 20
       :html-pct 10
@@ -72,7 +74,9 @@
       :max-concurrency 16
       :panic-message-bytes 512
       :process-bytes (effect:bytes 8 mb)
-      :rayon (:workers 2 :admission 8)
+      :event-ring-bytes (effect:bytes 8 mb)
+      :tokio-bytes (effect:bytes 4 mb)
+      :rayon (:workers 2 :admission 8 :bytes (effect:bytes 2 mb))
       :policy (:memory-policy 0
                :custom-alignment 128
                :provider-drain-observers 2
@@ -199,16 +203,17 @@
 
   (declare %run-domain-14-otel-coalton-conformance (Void -> (Result String Unit)))
   (define (%run-domain-14-otel-coalton-conformance)
-    ;; 1. Verify eager ACL2 validation on `otel:otel-config` data builder
-    (let ((bad-empty  (otel:otel-config :service-name ""))
-          (bad-otlp   (otel:otel-config :service-name "svc" :exporter :otlp :otlp-endpoint "ftp://bad"))
-          (bad-budget (otel:otel-config :service-name "svc" :shutdown-budget-ms 0))
-          (bad-batch  (otel:otel-config :service-name "svc" :batch-queue 16 :batch-size 32))
-          (good-res   (otel:otel-config :service-name "conformance-svc"
-                                        :log-filter "info,conformance=debug"
-                                        :log-routing :effect-logs-only
-                                        :exporter :ring-only
-                                        :trace-event-ring True))
+    ;; 1. Verify eager ACL2 validation on `otel:validate-otel-config`
+    (let ((bad-empty  (otel:validate-otel-config (otel:otel-config :service-name "")))
+          (bad-otlp   (otel:validate-otel-config (otel:otel-config :service-name "svc" :exporter :otlp :otlp-endpoint "ftp://bad")))
+          (bad-budget (otel:validate-otel-config (otel:otel-config :service-name "svc" :shutdown-budget-ms 0)))
+          (bad-batch  (otel:validate-otel-config (otel:otel-config :service-name "svc" :batch-queue 16 :batch-size 32)))
+          (good-res   (otel:validate-otel-config
+                       (otel:otel-config :service-name "conformance-svc"
+                                         :log-filter "info,conformance=debug"
+                                         :log-routing :effect-logs-only
+                                         :exporter :ring-only
+                                         :trace-event-ring True)))
           (trace-opts (otel:otel-tracing-options "info,conformance=debug"
                                                  :trace-event-ring True
                                                  :console-output False
@@ -231,8 +236,7 @@
                          (do
                            (_ <- (otel:otel-configure-runtime cfg))
                            (_ <- (otel:otel-configure-tracing-full trace-opts))
-                           (sp-opts <- (eff:eff-from-result
-                                        (otel:span-opts "conformance.op" :kind :server :level :info)))
+                           (let sp-opts = (otel:span-opts "conformance.op" :kind :server :level :info))
                            (sp-tp <- (otel:with-otel-span
                                       sp-opts
                                       (fn (sp)
@@ -395,7 +399,8 @@
            %run-domain-20-sql-config-telemetry-conformance
            %run-domain-21-identity-workflows-conformance
            %run-domain-22-html-cms-conformance
-           %run-domain-23-effect-engines-conformance))
+           %run-domain-23-effect-engines-conformance
+           %run-domain-24-fiber-span-context-conformance))
 
 (cl:defun run-all-formal-conformance-tests ()
   (cl:format cl:t "~&=== Running ACL2 Formal Trace Conformance & Kernel Equivalence Suite ===~%")
@@ -589,7 +594,11 @@
   (%run-domain-23-effect-engines-conformance)
   (cl:format cl:t "  [PASS] Group 27: Domain 23 all 8 opt-in zero-cost crates/effect engines (STM, PersistKV, PersistedQueue, RateLimiter, Workflow, Cluster, EventLog, RPC, Reactivity, Schedule, Resolver, ServiceJob; 0 leaks)~%")
 
-  (cl:format cl:t "[PASS] All 27 ACL2 Formal Conformance Groups PASSED!~%")
+  ;; Group 28 (Domain 24): Fiber-Local Active Span Context Stack
+  (%run-domain-24-fiber-span-context-conformance)
+  (cl:format cl:t "  [PASS] Group 28: Domain 24 fiber-local active span context stack (parent inheritance, 5-channel Exit restoration, fork isolation, correlated logs, OTel-off best-effort; 0 leaks)~%")
+
+  (cl:format cl:t "[PASS] All 28 ACL2 Formal Conformance Groups PASSED!~%")
   cl:t)
 
 ;;; Domains 7, 8, 9, 11 Live Cross-FFI Conformance Drivers --------------------
@@ -1279,7 +1288,136 @@
                            "Domain 14 canonical traceparent mismatch: ~S vs ~S"
                            (cl:second acl2-res) rust-canon))))))))
 
-  ;; 6. Full live Coalton `effect-otel` + Rust `OwnedProviders` export snapshot & ordered teardown
+  ;; 6. ACL2 <-> Rust Domain 14 OTLP endpoint & signal-path validation + live OTLP HttpTransport round-trip
+  (cl:let ((ep-vectors
+             (cl:list (cl:list :otlp "https://otlp.conformance.local:4318/" cl:t "https://otlp.conformance.local:4318")
+                      (cl:list :otlp "http://collector.internal:4318/v1/traces" cl:t "http://collector.internal:4318/v1/traces")
+                      (cl:list :otlp "" cl:nil cl:nil)
+                      (cl:list :otlp "ftp://bad.example" cl:nil cl:nil)
+                      (cl:list :otlp "http://" cl:nil cl:nil)
+                      (cl:list :otlp "https:///missing-host" cl:nil cl:nil)
+                      (cl:list :otlp "http://host with spaces" cl:nil cl:nil)
+                      (cl:list :ring-only "" cl:t "")
+                      (cl:list :ring-only "ftp://bad.example" cl:nil cl:nil))))
+    (cl:dolist (v ep-vectors)
+      (cl:destructuring-bind (kind ep expected-ok expected-norm) v
+        (cl:let* ((res (mandrill-formal-kernels:validate-otlp-exporter-endpoint kind ep))
+                  (acl2-ok (cl:eq (cl:first res) :ok)))
+          (cl:assert (cl:eq acl2-ok expected-ok) ()
+                     "Domain 14 ACL2 OTLP endpoint mismatch on (~S ~S): ~S" kind ep res)
+          (cl:when expected-ok
+            (cl:assert (cl:string= (cl:second res) expected-norm) ()
+                       "Domain 14 ACL2 OTLP normalized endpoint mismatch: ~S vs ~S"
+                       (cl:second res) expected-norm))))))
+  (cl:assert (cl:equal (mandrill-formal-kernels:tp-otlp-signal-path "https://collector.example:4318/" :traces)
+                       '(:ok "https://collector.example:4318/v1/traces")))
+  (cl:assert (cl:equal (mandrill-formal-kernels:tp-otlp-signal-path "https://collector.example:4318/v1/traces" :traces)
+                       '(:ok "https://collector.example:4318/v1/traces")))
+  (cl:assert (cl:equal (mandrill-formal-kernels:tp-otlp-signal-path "https://collector.example:4318/" :logs)
+                       '(:ok "https://collector.example:4318/v1/logs")))
+  (cl:assert (cl:equal (mandrill-formal-kernels:tp-otlp-signal-path "https://collector.example:4318/" :metrics)
+                       '(:ok "https://collector.example:4318/v1/metrics")))
+  (cl:assert (cl:eq (cl:first (mandrill-formal-kernels:tp-otlp-signal-path "https://collector.example:4318" :invalid)) :err))
+
+  ;; Live Rust <-> CL OTLP/HTTP round-trip over `effect::HttpTransport` + `OtelExportRequest` (25)
+  (cl:multiple-value-bind (st rt)
+      (effect-internal:ffi-runtime-create *telemetry-conformance-budget*)
+    (cl:assert (cl:= st mandrill-ffi:+mandrill-status-ok+))
+    (cl:unwind-protect
+         (cl:progn
+           ;; Invalid OTLP endpoints fail closed on Rust side matching ACL2 1:1
+           (cl:dolist (bad-ep '("" "ftp://bad" "http://" "https:///no-host" "http://bad host"))
+             (cl:assert (cl:= (mandrill-ffi:otel-configure-runtime
+                               rt
+                               :service-name "cl-otlp-bad"
+                               :exporter-kind mandrill-ffi:+mandrill-otel-exporter-otlp+
+                               :otlp-endpoint bad-ep)
+                              mandrill-ffi:+mandrill-status-invalid-config+)))
+           ;; Valid OTLP exporter activates real `PreparedExport` + `effect::HttpTransport`
+           (cl:assert (cl:= (mandrill-ffi:otel-configure-runtime
+                             rt
+                             :service-name "cl-otlp-conformance"
+                             :filter-directives "info"
+                             :exporter-kind mandrill-ffi:+mandrill-otel-exporter-otlp+
+                             :otlp-endpoint "https://otlp.conformance.local:4318/"
+                             :shutdown-budget-ms 3000
+                             :batch-queue 64
+                             :batch-size 16)
+                            mandrill-ffi:+mandrill-status-ok+))
+           (cl:multiple-value-bind (sst sh _hi _lo _sid)
+               (mandrill-ffi:otel-span-start rt "cl.otlp.op"
+                                             :span-kind mandrill-ffi:+mandrill-otel-span-server+)
+             (cl:declare (cl:ignore _hi _lo _sid))
+             (cl:assert (cl:= sst mandrill-ffi:+mandrill-status-ok+))
+             (cl:assert (cl:= (mandrill-ffi:otel-log-emit
+                               rt mandrill-ffi:+mandrill-otel-log-info+ "cl.otlp" "otlp-roundtrip-log")
+                              mandrill-ffi:+mandrill-status-ok+))
+             (cl:assert (cl:= (mandrill-ffi:otel-record-counter rt "cl.otlp.requests" 1)
+                              mandrill-ffi:+mandrill-status-ok+))
+             (cl:assert (cl:= (mandrill-ffi:otel-span-end
+                               rt sh :status-code mandrill-ffi:+mandrill-status-ok+)
+                              mandrill-ffi:+mandrill-status-ok+)))
+           (cl:assert (cl:= (mandrill-ffi:otel-submit-flush rt 14901)
+                            mandrill-ffi:+mandrill-status-ok+))
+           (cl:let ((saw-traces cl:nil)
+                    (saw-logs cl:nil)
+                    (saw-metrics cl:nil)
+                    (flush-done cl:nil))
+             (cl:loop repeat 60 until flush-done do
+               (cl:multiple-value-bind (wst events)
+                   (mandrill-ffi:runtime-wait-batch rt 16 100)
+                 (cl:when (cl:= wst mandrill-ffi:+mandrill-status-ok+)
+                   (cl:loop for ev across events do
+                     (cl:let ((kind (mandrill-ffi:runtime-event-kind ev))
+                              (op-id (mandrill-ffi:runtime-event-op-id ev))
+                              (res-id (mandrill-ffi:runtime-event-resource-id ev)))
+                       (cl:cond
+                         ((cl:= kind mandrill-ffi:+mandrill-event-otel-export-request+)
+                          (cl:multiple-value-bind (ist packed)
+                              (mandrill-ffi:effect-http-transport-pending-inspect rt op-id)
+                            (cl:assert (cl:= ist mandrill-ffi:+mandrill-status-ok+))
+                            (cl:let ((text (babel:octets-to-string packed :encoding :utf-8 :errorp cl:nil)))
+                              (cl:assert (cl:search "POST" text))
+                              (cl:assert (cl:search "application/json" text))
+                              (cl:assert (cl:search "cl-otlp-conformance" text))
+                              (cl:case res-id
+                                (0 (cl:assert (cl:search "https://otlp.conformance.local:4318/v1/traces" text))
+                                   (cl:assert (cl:search "resourceSpans" text))
+                                   (cl:setf saw-traces cl:t))
+                                (1 (cl:assert (cl:search "https://otlp.conformance.local:4318/v1/logs" text))
+                                   (cl:assert (cl:search "resourceLogs" text))
+                                   (cl:setf saw-logs cl:t))
+                                (2 (cl:assert (cl:search "https://otlp.conformance.local:4318/v1/metrics" text))
+                                   (cl:assert (cl:search "resourceMetrics" text))
+                                   (cl:setf saw-metrics cl:t)))))
+                          (cl:assert (cl:= (mandrill-ffi:effect-http-transport-settle-pending
+                                            rt op-id 200
+                                            :headers '(("content-type" . "application/json"))
+                                            :body (babel:string-to-octets "{}"))
+                                           mandrill-ffi:+mandrill-status-ok+)))
+                         ((cl:and (cl:= kind mandrill-ffi:+mandrill-event-otel-flush-complete+)
+                                  (cl:= op-id 14901))
+                          (cl:assert (cl:= (mandrill-ffi:runtime-event-status ev)
+                                           mandrill-ffi:+mandrill-status-ok+))
+                          (cl:setf flush-done cl:t))))))))
+             (cl:assert flush-done () "Domain 14 OTLP flush did not complete")
+             (cl:assert saw-traces () "Domain 14 OTLP flush did not emit /v1/traces OtelExportRequest")
+             (cl:assert saw-logs () "Domain 14 OTLP flush did not emit /v1/logs OtelExportRequest")
+             (cl:assert saw-metrics () "Domain 14 OTLP flush did not emit /v1/metrics OtelExportRequest"))
+           (cl:multiple-value-bind (snap-st snap)
+               (mandrill-ffi:otel-export-snapshot rt)
+             (cl:assert (cl:= snap-st mandrill-ffi:+mandrill-status-ok+))
+             (cl:assert (cl:search "\"exporter_kind\":\"otlp\"" snap))
+             (cl:assert (cl:search "\"exported_trace_batches\":1" snap))
+             (cl:assert (cl:search "\"exported_log_batches\":1" snap))
+             (cl:assert (cl:search "\"exported_metric_batches\":1" snap))))
+      (cl:multiple-value-bind (dst rep)
+          (effect-internal:ffi-runtime-destroy rt)
+        (cl:assert (cl:= dst mandrill-ffi:+mandrill-status-ok+))
+        (cl:assert (cl:zerop (cl:getf rep :leaked-bytes)))
+        (cl:assert (cl:zerop (cl:getf rep :unsettled-handles))))))
+
+  ;; 7. Full live Coalton `effect-otel` + Rust `OwnedProviders` export snapshot & ordered teardown
   (%assert-coalton-ok (coalton:coalton (%run-domain-14-otel-coalton-conformance))
                       "Domain 14 Coalton OTel provider lifecycle conformance"))
 
@@ -1651,21 +1789,19 @@
                               ((not (match bad-batch-ex ((eff:Failed (eff:RtInvalidArg _)) True) (_ False)))
                                (Err "Domain 16: rayon-submit-raw accepted RayonParallelHashBatch"))
                               (True (Ok Unit))))))))
-              (match (eff:scheduler-config :workers 2 :batch 16 :poll-ms 25)
-                ((Err _) (Err "Domain 16: scheduler-config failed"))
-                ((Ok scfg)
-                 (match (eff:run-budget-with-policy
-                         (lisp (-> eff:RawVal) () *d16-policy-conformance-budget*)
-                         pol scfg make-d16-runtime-env prog)
-                   ((Err _) (Err "Domain 16: run-budget-with-policy failed"))
-                   ((Ok (Tuple ex report))
-                    (cond
-                      ((not (eff:shutdown-report-clean? report))
-                       (Err "Domain 16: run-budget-with-policy leaked memory or handles"))
-                      (True
-                       (match ex
-                         ((eff:Succeeded inner) inner)
-                         (_ (Err "Domain 16: Coalton effect exited abnormally")))))))))))))))))
+              (let ((scfg (eff:scheduler-config :workers 2 :batch 16 :poll-ms 25)))
+                (match (eff:run-budget-with-policy
+                        (lisp (-> eff:RawVal) () *d16-policy-conformance-budget*)
+                        pol scfg make-d16-runtime-env prog)
+                  ((Err _) (Err "Domain 16: run-budget-with-policy failed"))
+                  ((Ok (Tuple ex report))
+                   (cond
+                     ((not (eff:shutdown-report-clean? report))
+                      (Err "Domain 16: run-budget-with-policy leaked memory or handles"))
+                     (True
+                      (match ex
+                        ((eff:Succeeded inner) inner)
+                        (_ (Err "Domain 16: Coalton effect exited abnormally"))))))))))))))))
 
 (cl:defun %run-domain-16-memory-policy-cancel-tokio-rayon-conformance ()
   "Verify ACL2 Domain 16 guard-verified kernels (`validate-budget-config-kernel`,
@@ -3678,31 +3814,29 @@
        (let ((msg (eff:runtime-error-message e)))
          (lisp (-> eff:RawVal) (msg) (cl:cons cl:nil msg))))
       ((Ok pol)
-       (match (eff:scheduler-config :workers 2 :batch 16 :poll-ms 25)
-         ((Err _) (lisp (-> eff:RawVal) () (cl:cons cl:nil "Domain 22: scheduler-config failed")))
-         ((Ok scfg)
-          (match (eff:run-budget-with-policy
-                  (lisp (-> eff:RawVal) () *telemetry-conformance-budget*)
-                  pol
-                  scfg
-                  make-d22-html-env
-                  (html:render-html-to-string (%d22-ui-sdk-29-showcase "UI SDK 29")))
-            ((Err e)
-             (let ((msg (eff:runtime-error-message e)))
-               (lisp (-> eff:RawVal) (msg) (cl:cons cl:nil msg))))
-            ((Ok (Tuple ex report))
-             (cond
-               ((not (eff:shutdown-report-clean? report))
-                (lisp (-> eff:RawVal) () (cl:cons cl:nil "Domain 22: UI SDK 29 render leaked memory or handles")))
-               (True
-                (match ex
-                  ((eff:Succeeded s) (lisp (-> eff:RawVal) (s) (cl:cons cl:t s)))
-                  ((eff:Failed e)
-                   (let ((msg (html:html-error-message e)))
-                     (lisp (-> eff:RawVal) (msg) (cl:cons cl:nil msg))))
-                  ((eff:Defected m)  (lisp (-> eff:RawVal) (m) (cl:cons cl:nil m)))
-                  ((eff:Interrupted) (lisp (-> eff:RawVal) () (cl:cons cl:nil "interrupted")))
-                  ((eff:FinalizationFailed m) (lisp (-> eff:RawVal) (m) (cl:cons cl:nil m))))))))))))))
+       (let ((scfg (eff:scheduler-config :workers 2 :batch 16 :poll-ms 25)))
+         (match (eff:run-budget-with-policy
+                 (lisp (-> eff:RawVal) () *telemetry-conformance-budget*)
+                 pol
+                 scfg
+                 make-d22-html-env
+                 (html:render-html-to-string (%d22-ui-sdk-29-showcase "UI SDK 29")))
+           ((Err e)
+            (let ((msg (eff:runtime-error-message e)))
+              (lisp (-> eff:RawVal) (msg) (cl:cons cl:nil msg))))
+           ((Ok (Tuple ex report))
+            (cond
+              ((not (eff:shutdown-report-clean? report))
+               (lisp (-> eff:RawVal) () (cl:cons cl:nil "Domain 22: UI SDK 29 render leaked memory or handles")))
+              (True
+               (match ex
+                 ((eff:Succeeded s) (lisp (-> eff:RawVal) (s) (cl:cons cl:t s)))
+                 ((eff:Failed e)
+                  (let ((msg (html:html-error-message e)))
+                    (lisp (-> eff:RawVal) (msg) (cl:cons cl:nil msg))))
+                 ((eff:Defected m)  (lisp (-> eff:RawVal) (m) (cl:cons cl:nil m)))
+                 ((eff:Interrupted) (lisp (-> eff:RawVal) () (cl:cons cl:nil "interrupted")))
+                 ((eff:FinalizationFailed m) (lisp (-> eff:RawVal) (m) (cl:cons cl:nil m)))))))))))))
 
 (cl:defun %d22-bytes (str)
   (cl:loop :for ch :across str :collect (cl:char-code ch)))
@@ -3752,6 +3886,31 @@
   (cl:assert (cl:not (fk:hsusp-fault-isolates-p (fk:hsusp-exit-die))))
   (cl:assert (cl:not (fk:hsusp-fault-isolates-p (fk:hsusp-exit-mem-err))))
   (cl:assert (cl:not (fk:hsusp-fault-isolates-p (fk:hsusp-exit-interrupt))))
+  ;; `html-runtime-config-valid-p` & `validate-html-runtime-config` pure kernel vectors
+  (cl:assert (fk:html-runtime-config-valid-p 4 2 4 16384 4096 65536 16384 256))
+  (cl:assert (cl:equal (fk:validate-html-runtime-config 4 2 4 16384 4096 65536 16384 256)
+                       '(:ok 20)))
+  (cl:assert (cl:equal (fk:validate-html-runtime-config 1 1 1 1024 1024 1024 1024 64)
+                       '(:ok 5)))
+  (cl:assert (cl:equal (fk:validate-html-runtime-config 0 2 4 16384 4096 65536 16384 256)
+                       '(:err :invalid-max-concurrent-streams)))
+  (cl:assert (cl:equal (fk:validate-html-runtime-config 4 0 4 16384 4096 65536 16384 256)
+                       '(:err :invalid-max-concurrent-suspense)))
+  (cl:assert (cl:equal (fk:validate-html-runtime-config 4 2 0 16384 4096 65536 16384 256)
+                       '(:err :invalid-max-boundaries-per-suspense)))
+  (cl:assert (cl:equal (fk:validate-html-runtime-config 4 2 4 0 4096 65536 16384 256)
+                       '(:err :invalid-max-prefix-bytes)))
+  (cl:assert (cl:equal (fk:validate-html-runtime-config 4 2 4 16384 0 65536 16384 256)
+                       '(:err :invalid-max-suffix-bytes)))
+  (cl:assert (cl:equal (fk:validate-html-runtime-config 4 2 4 16384 4096 0 16384 256)
+                       '(:err :invalid-max-chunk-bytes)))
+  (cl:assert (cl:equal (fk:validate-html-runtime-config 4 2 4 16384 4096 65536 0 256)
+                       '(:err :invalid-max-sse-frame-bytes)))
+  (cl:assert (cl:equal (fk:validate-html-runtime-config 4 2 4 16384 4096 65536 16384 0)
+                       '(:err :invalid-panic-message-bytes)))
+  (cl:assert (cl:not (fk:html-runtime-config-valid-p -1 2 4 16384 4096 65536 16384 256)))
+  (cl:assert (cl:not (fk:html-runtime-config-valid-p 4294967296 2 4 16384 4096 65536 16384 256)))
+  (cl:assert (cl:not (fk:html-runtime-config-valid-p cl:nil 2 4 16384 4096 65536 16384 256)))
 
   ;; 2. Pure ACL2 Domain 22 `cms-domain-kernel` checks
   (cl:assert (fk:cms-dom-id-segment-safe-p (%d22-bytes "article-42")))
@@ -3798,18 +3957,41 @@
     (cl:assert (cl:= st mandrill-ffi:+mandrill-status-ok+))
     (cl:unwind-protect
          (cl:progn
-           ;; 3a. `HtmlRuntime` configure & stats
-           (cl:let ((hcfg (mandrill-ffi:make-html-runtime-config
-                           :max-concurrent-streams 4
-                           :max-concurrent-suspense 2
-                           :max-boundaries-per-suspense 4)))
-             (cl:assert (cl:= (mandrill-ffi:html-runtime-configure rt hcfg)
-                              mandrill-ffi:+mandrill-status-ok+))
-             (cl:multiple-value-bind (sst hstats) (mandrill-ffi:html-runtime-stats rt)
-               (cl:assert (cl:= sst mandrill-ffi:+mandrill-status-ok+))
-               (cl:assert (cl:= (mandrill-ffi:html-runtime-stats-configured hstats) 1))
-               (cl:assert (cl:= (mandrill-ffi:html-runtime-stats-chunk-pool-capacity hstats)
-                                (fk:hsusp-chunk-slot-demand 4 2 4)))))
+           ;; 3a. `HtmlRuntime` configure & stats (ACL2 `validate-html-runtime-config` <-> Rust `html_runtime_configure` parity)
+           (cl:dolist (vec '((0 2 4 16384 4096 65536 16384 256)
+                             (4 0 4 16384 4096 65536 16384 256)
+                             (4 2 0 16384 4096 65536 16384 256)
+                             (4 2 4 0 4096 65536 16384 256)
+                             (4 2 4 16384 0 65536 16384 256)
+                             (4 2 4 16384 4096 0 16384 256)
+                             (4 2 4 16384 4096 65536 0 256)
+                             (4 2 4 16384 4096 65536 16384 0)
+                             (1 1 1 1024 1024 1024 1024 64)
+                             (4 2 4 16384 4096 65536 16384 256)))
+             (cl:destructuring-bind (mcs msu mb mpr msx mch mse mpm) vec
+               (cl:let* ((acl2-res (fk:validate-html-runtime-config mcs msu mb mpr msx mch mse mpm))
+                         (acl2-ok  (cl:eq (cl:first acl2-res) :ok))
+                         (hcfg     (mandrill-ffi:make-html-runtime-config
+                                    :max-concurrent-streams mcs
+                                    :max-concurrent-suspense msu
+                                    :max-boundaries-per-suspense mb
+                                    :max-prefix-bytes mpr
+                                    :max-suffix-bytes msx
+                                    :max-chunk-bytes mch
+                                    :max-sse-frame-bytes mse
+                                    :panic-message-bytes mpm))
+                         (rust-st  (mandrill-ffi:html-runtime-configure rt hcfg))
+                         (rust-ok  (cl:= rust-st mandrill-ffi:+mandrill-status-ok+)))
+                 (cl:assert (cl:eq acl2-ok rust-ok) ()
+                            "Domain 22 ACL2<->Rust HtmlRuntimeConfig mismatch on ~S: acl2=~S rust-status=~D"
+                            vec acl2-res rust-st)
+                 (cl:if acl2-ok
+                        (cl:multiple-value-bind (sst hstats) (mandrill-ffi:html-runtime-stats rt)
+                          (cl:assert (cl:= sst mandrill-ffi:+mandrill-status-ok+))
+                          (cl:assert (cl:= (mandrill-ffi:html-runtime-stats-configured hstats) 1))
+                          (cl:assert (cl:= (mandrill-ffi:html-runtime-stats-chunk-pool-capacity hstats)
+                                           (cl:second acl2-res))))
+                        (cl:assert (cl:= rust-st mandrill-ffi:+mandrill-status-invalid-config+))))))
 
            ;; 3b. Checked comment / raw-text / LD-JSON / xlink:href & safe-URL predicates
            (cl:multiple-value-bind (ist is-xlink) (mandrill-ffi:html-is-url-attr "xlink:href")
@@ -4046,7 +4228,9 @@
       :max-concurrency 16
       :panic-message-bytes 512
       :process-bytes (effect:bytes 16 mb)
-      :rayon (:workers 2 :admission 8)
+      :event-ring-bytes (effect:bytes 24 mb)
+      :tokio-bytes (effect:bytes 4 mb)
+      :rayon (:workers 2 :admission 8 :bytes (effect:bytes 2 mb))
       :server-pct 15
       :html-pct 5
       :web-pct 5)))
@@ -4485,6 +4669,265 @@
         (cl:assert (cl:= dst mandrill-ffi:+mandrill-status-ok+))
         (cl:assert (cl:zerop (cl:getf rep :leaked-bytes)))
         (cl:assert (cl:zerop (cl:getf rep :unsettled-handles)))))))
+
+;;; Domain 24 Live Conformance: Fiber-Local Active Span Context Stack ---------
+
+(cl:eval-when (:compile-toplevel :load-toplevel :execute)
+  (cl:defparameter *d24-otel-disabled-budget*
+    (effect-budget:verified-budget
+      :memory (effect:bytes 64 mb)
+      :workers 2
+      :max-concurrency 16
+      :panic-message-bytes 512
+      :process-bytes (effect:bytes 8 mb)
+      :server-pct 20
+      :otel-pct 0
+      :tracing-pct 0)))
+
+(coalton-toplevel
+
+  (declare %run-domain-24-live-enabled (Void -> (Result String Unit)))
+  (define (%run-domain-24-live-enabled)
+    (let ((cfg (otel:otel-config :service-name "d24-svc"
+                                 :log-filter "info,d24=debug"
+                                 :log-routing :effect-logs-only
+                                 :exporter :ring-only
+                                 :trace-event-ring False))
+          (trace-opts (otel:otel-tracing-options "info,d24=debug"
+                                                 :trace-event-ring False
+                                                 :console-output False
+                                                 :json-format False))
+          (prog
+            (the (eff:Effect otel:OtelRuntimeEnv eff:RuntimeError (Result String Unit))
+                 (do
+                   (_ <- (otel:otel-configure-runtime cfg))
+                   (_ <- (otel:otel-configure-tracing-full trace-opts))
+                   (outer-res <-
+                    (otel:with-span "d24.outer" :kind :server
+                      (outer-opt <- (otel:current-span))
+                      (match outer-opt
+                        ((None) (eff:eff-succeed (Err "Domain 24: current-span was None inside d24.outer")))
+                        ((Some outer-sp)
+                         (do
+                           (let outer-hi = (otel:otel-span-trace-id-hi outer-sp))
+                           (let outer-lo = (otel:otel-span-trace-id-lo outer-sp))
+                           (let outer-sid = (otel:otel-span-id outer-sp))
+                           (outer-ctx <- (otel:otel-span-context outer-sp))
+                           (let outer-tid-hex = (otel:trace-context-trace-id-hex outer-ctx))
+                           (_ <- (otel:log! :info :target "d24" "outer-correlated-log"))
+                           ;; 2. Nested inner span inherits outer trace ID with a distinct span ID
+                           (inner-ok <-
+                            (otel:with-span "d24.inner" :kind :client
+                              (inner-opt <- (otel:current-span))
+                              (_ <- (otel:log! :info :target "d24" "inner-correlated-log"))
+                              (eff:eff-succeed
+                               (match inner-opt
+                                 ((None) False)
+                                 ((Some inner-sp)
+                                  (and (== (otel:otel-span-trace-id-hi inner-sp) outer-hi)
+                                       (and (== (otel:otel-span-trace-id-lo inner-sp) outer-lo)
+                                            (/= (otel:otel-span-id inner-sp) outer-sid))))))))
+                           ;; 3. Normal inner exit restores outer-sp
+                           (after-inner-opt <- (otel:current-span))
+                           (let restored-after-inner? =
+                             (match after-inner-opt
+                               ((Some sp) (== (otel:otel-span-id sp) outer-sid))
+                               ((None) False)))
+                           ;; 4. Error-polymorphic Failed channel preserves business error & restores outer-sp
+                           (fail-ex <- (eff:eff-exit
+                                        (otel:with-span "d24.fail"
+                                          (the (eff:Effect otel:OtelRuntimeEnv String Unit)
+                                               (eff:eff-fail "biz-err")))))
+                           (let biz-err-preserved? =
+                             (match fail-ex
+                               ((eff:Failed msg) (== msg "biz-err"))
+                               (_ False)))
+                           (after-fail-opt <- (otel:current-span))
+                           (let restored-after-fail? =
+                             (match after-fail-opt
+                               ((Some sp) (== (otel:otel-span-id sp) outer-sid))
+                               ((None) False)))
+                           ;; 5. fork inherits outer-sp context & isolates child nested spans from parent
+                           (fib <- (eff:fork
+                                    (the (eff:Effect otel:OtelRuntimeEnv eff:RuntimeError Boolean)
+                                         (do
+                                           (child-seen <- (otel:current-span))
+                                           (child-nested-ok <-
+                                            (otel:with-span "d24.child.nested"
+                                              (cn <- (otel:current-span))
+                                              (eff:eff-succeed
+                                               (match cn
+                                                 ((Some csp)
+                                                  (and (== (otel:otel-span-trace-id-hi csp) outer-hi)
+                                                       (and (== (otel:otel-span-trace-id-lo csp) outer-lo)
+                                                            (/= (otel:otel-span-id csp) outer-sid))))
+                                                 ((None) False)))))
+                                           (child-after <- (otel:current-span))
+                                           (eff:eff-succeed
+                                            (and child-nested-ok
+                                                 (and (match child-seen
+                                                        ((Some sp)
+                                                         (and (== (otel:otel-span-trace-id-hi sp) outer-hi)
+                                                              (and (== (otel:otel-span-trace-id-lo sp) outer-lo)
+                                                                   (== (otel:otel-span-id sp) outer-sid))))
+                                                        ((None) False))
+                                                      (match child-after
+                                                        ((Some sp) (== (otel:otel-span-id sp) outer-sid))
+                                                        ((None) False)))))))))
+                           (child-ok <- (eff:fiber-join fib))
+                           (after-fork-opt <- (otel:current-span))
+                           (let parent-isolated? =
+                             (match after-fork-opt
+                               ((Some sp) (== (otel:otel-span-id sp) outer-sid))
+                               ((None) False)))
+                           (eff:eff-succeed
+                            (cond
+                              ((not (otel:otel-span-correlated? outer-sp))
+                               (Err "Domain 24: outer-sp has zero trace ID"))
+                              ((not inner-ok)
+                               (Err "Domain 24: inner span did not inherit outer trace ID with distinct span ID"))
+                              ((not restored-after-inner?)
+                               (Err "Domain 24: current-span did not restore outer-sp after inner exit"))
+                              ((not biz-err-preserved?)
+                               (Err "Domain 24: with-span hijacked business Failed \"biz-err\""))
+                              ((not restored-after-fail?)
+                               (Err "Domain 24: current-span did not restore outer-sp after Failed exit"))
+                              ((not child-ok)
+                               (Err "Domain 24: forked child did not inherit/restore outer-sp context"))
+                              ((not parent-isolated?)
+                               (Err "Domain 24: parent current-span was not preserved across child fork"))
+                              (True (Ok outer-tid-hex)))))))))
+                   (after-outer-opt <- (otel:current-span))
+                   (recent-logs <- (otel:otel-read-recent-logs))
+                   (eff:eff-succeed
+                    (match outer-res
+                      ((Err msg) (Err msg))
+                      ((Ok outer-tid-hex)
+                       (let ((outer-log-needle
+                               (lisp (-> String) (outer-tid-hex)
+                                 (cl:format cl:nil "~A~Couter-correlated-log" outer-tid-hex #\Tab)))
+                             (inner-log-needle
+                               (lisp (-> String) (outer-tid-hex)
+                                 (cl:format cl:nil "~A~Cinner-correlated-log" outer-tid-hex #\Tab))))
+                         (cond
+                           ((match after-outer-opt ((None) False) ((Some _) True))
+                            (Err "Domain 24: current-span was not cleared after outer with-span exited"))
+                           ((== outer-tid-hex "00000000000000000000000000000000")
+                            (Err "Domain 24: outer trace ID hex was all zeros"))
+                           ((not (eff:str-contains? recent-logs outer-log-needle))
+                            (Err "Domain 24: recent logs missing outer-correlated-log with outer trace ID"))
+                           ((not (eff:str-contains? recent-logs inner-log-needle))
+                            (Err "Domain 24: recent logs missing inner-correlated-log with outer trace ID"))
+                           (True (Ok Unit)))))))))))
+      (match (eff:run-budget
+              :budget (lisp (-> eff:RawVal) () *telemetry-conformance-budget*)
+              :workers 2
+              :batch 16
+              :poll-ms 25
+              :env otel:make-otel-runtime-env
+              :effect prog)
+        ((Err _) (Err "Domain 24: enabled run-budget failed"))
+        ((Ok (Tuple ex report))
+         (cond
+           ((not (eff:shutdown-report-clean? report))
+            (Err "Domain 24: enabled run-budget leaked memory or handles"))
+           (True
+            (match ex
+              ((eff:Succeeded inner) inner)
+              (_ (Err "Domain 24: enabled Coalton effect exited abnormally")))))))))
+
+  (declare %run-domain-24-live-disabled (Void -> (Result String Unit)))
+  (define (%run-domain-24-live-disabled)
+    (let ((prog
+            (the (eff:Effect otel:OtelRuntimeEnv eff:RuntimeError (Result String Unit))
+                 (do
+                   (ok-ex <- (eff:eff-exit
+                              (otel:with-span "d24.disabled"
+                                (the (eff:Effect otel:OtelRuntimeEnv String I64)
+                                     (eff:eff-succeed 42)))))
+                   (err-ex <- (eff:eff-exit
+                               (otel:with-span "d24.disabled.err"
+                                 (the (eff:Effect otel:OtelRuntimeEnv String I64)
+                                      (eff:eff-fail "keep-me")))))
+                   (eff:eff-succeed
+                    (cond
+                      ((not (match ok-ex ((eff:Succeeded v) (== v 42)) (_ False)))
+                       (Err "Domain 24: disabled OTel with-span did not return Succeeded 42"))
+                      ((not (match err-ex ((eff:Failed m) (== m "keep-me")) (_ False)))
+                       (Err "Domain 24: disabled OTel with-span did not preserve Failed \"keep-me\""))
+                      (True (Ok Unit))))))))
+      (match (eff:run-budget
+              :budget (lisp (-> eff:RawVal) () *d24-otel-disabled-budget*)
+              :workers 2
+              :batch 16
+              :poll-ms 25
+              :env otel:make-otel-runtime-env
+              :effect prog)
+        ((Err _) (Err "Domain 24: disabled run-budget failed"))
+        ((Ok (Tuple ex report))
+         (cond
+           ((not (eff:shutdown-report-clean? report))
+            (Err "Domain 24: disabled run-budget leaked memory or handles"))
+           (True
+            (match ex
+              ((eff:Succeeded inner) inner)
+              (_ (Err "Domain 24: disabled Coalton effect exited abnormally"))))))))))
+
+(cl:defun %run-domain-24-fiber-span-context-conformance ()
+  "Verify ACL2 Domain 24 (`fiber-span-context-kernel`) pure kernel laws across all 5 Exit
+   channels + best-effort OTel-off mode, and live Coalton + Rust OTel fiber-local span
+   inheritance, restoration, fork isolation, trace-correlated logs, and 0-leak teardown."
+  ;; Part A: Pure ACL2 guard-verified kernel checks
+  (cl:let* ((tp1 "00-000000000000006f00000000000000de-000000000000014d-01")
+            (tp2 "00-000000000000006f00000000000000de-00000000000001bc-01")
+            (explicit-tp "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01")
+            (e1 (fk:make-fsc-entry 1 111 222 333 tp1))
+            (e2 (fk:make-fsc-entry 2 111 222 444 tp2))
+            (s1 (fk:fsc-push e1 cl:nil))
+            (s2 (fk:fsc-push e2 s1)))
+    (cl:assert (fk:fsc-entry-p e1))
+    (cl:assert (fk:fsc-entry-p e2))
+    (cl:assert (fk:fsc-stack-p cl:nil))
+    (cl:assert (fk:fsc-stack-p s1))
+    (cl:assert (fk:fsc-stack-p s2))
+    (cl:assert (cl:null (fk:fsc-current cl:nil)))
+    (cl:assert (cl:equal (fk:fsc-current s1) e1))
+    (cl:assert (cl:equal (fk:fsc-current s2) e2))
+    (cl:assert (cl:equal (fk:fsc-pop s2) s1))
+    (cl:assert (cl:null (fk:fsc-pop s1)))
+    (cl:assert (cl:null (fk:fsc-pop cl:nil)))
+    (cl:assert (cl:equal (fk:fsc-active-trace-ids cl:nil) '(0 0)))
+    (cl:assert (cl:equal (fk:fsc-active-trace-ids s1) '(111 222)))
+    (cl:assert (cl:equal (fk:fsc-active-trace-ids s2) '(111 222)))
+    (cl:assert (cl:string= (fk:fsc-resolve-parent-traceparent "" cl:nil) ""))
+    (cl:assert (cl:string= (fk:fsc-resolve-parent-traceparent "" s1) tp1))
+    (cl:assert (cl:string= (fk:fsc-resolve-parent-traceparent explicit-tp s1) explicit-tp))
+    ;; Fork snapshot shares parent context & isolates child push
+    (cl:let* ((snap (fk:fsc-fork-snapshot s1))
+              (child-s2 (fk:fsc-push e2 snap)))
+      (cl:assert (cl:equal snap s1))
+      (cl:assert (cl:equal (fk:fsc-current child-s2) e2))
+      (cl:assert (cl:equal (fk:fsc-current s1) e1)))
+    ;; Span end status & bracket step across all 5 Exit channels (enabled & best-effort)
+    (cl:dolist (ek '(:succeeded :failed :defected :interrupted :finalization-failed))
+      (cl:assert (fk:fsc-exit-kind-p ek))
+      (cl:let ((expected-st (cl:if (cl:eq ek :succeeded) :ok :error)))
+        (cl:assert (cl:eq (fk:fsc-span-end-status ek) expected-st))
+        (cl:let ((step-on (fk:fsc-bracket-step cl:t e2 s1 ek)))
+          (cl:assert (cl:equal (cl:first step-on) s2))
+          (cl:assert (cl:eq (cl:second step-on) expected-st))
+          (cl:assert (cl:equal (cl:third step-on) s1))
+          (cl:assert (cl:eq (cl:fourth step-on) ek)))
+        (cl:let ((step-off (fk:fsc-bracket-step cl:nil e2 s1 ek)))
+          (cl:assert (cl:equal (cl:first step-off) s1))
+          (cl:assert (cl:eq (cl:second step-off) :none))
+          (cl:assert (cl:equal (cl:third step-off) s1))
+          (cl:assert (cl:eq (cl:fourth step-off) ek))))))
+  ;; Part B: Live Coalton + Rust OTel fiber-span conformance (enabled & disabled partitions)
+  (%assert-coalton-ok (coalton:coalton (%run-domain-24-live-enabled))
+                      "Domain 24 live fiber-span conformance (OTel enabled)")
+  (%assert-coalton-ok (coalton:coalton (%run-domain-24-live-disabled))
+                      "Domain 24 live fiber-span conformance (OTel disabled)"))
 
 (cl:eval-when (:execute)
   (cl:when (cl:member "--run" sb-ext:*posix-argv* :test #'cl:string=)

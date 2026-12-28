@@ -130,6 +130,14 @@
           (%resolve-dir-and-prefix static-dir-or-manifest pfx-str)
         (mandrill-ffi:vite-resolve-full-url dir-str effective-prefix key-str))))
 
+  (defun resolve-vite-relative-url (static-dir-or-manifest logical-key)
+    "Verify `<STATIC-DIR>/manifest.json` and resolve LOGICAL-KEY to its raw manifest asset path via Rust."
+    (let ((key-str (%coerce-comptime-string logical-key "logical-key")))
+      (multiple-value-bind (dir-str _prefix)
+          (%resolve-dir-and-prefix static-dir-or-manifest "")
+        (declare (ignore _prefix))
+        (mandrill-ffi:vite-resolve-url dir-str key-str))))
+
   (defun %resolve-active-asset-url (logical-key manifest)
     (let ((target (cond
                     (manifest (or (and (symbolp manifest) (find-vite-manifest manifest)) manifest))

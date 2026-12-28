@@ -26,7 +26,7 @@
 
 (cl:in-package #:full-stack-cafe-smoke-ct)
 
-(def-effect-check verify-cafe-seed ((pool sql:SqlPool))
+(mtest:def-effect-check verify-cafe-seed ((pool sql:SqlPool))
   ;; Run starter seed twice to prove idempotency
   (app:seed-cafe-data! pool)
   (app:seed-cafe-data! pool)
@@ -55,7 +55,7 @@
    (#:web  #:effect-server-web))
   (:import-from #:mer-testing
    #:def-smoke-suite #:def-smoke-check #:with-test-db
-   #:test-get! #:test-post! #:test-call
+   #:test-get! #:test-post! #:test-call #:test-recent-logs #:test-inflight-ops
    #:resp-status #:resp-header #:resp-header-alist #:resp-body
    #:assert-disabled-partitions #:assert-reversible-migrations! #:expect-http)
   (:export #:run-all-cafe-smoke-tests))
@@ -143,6 +143,10 @@
 
 (def-smoke-suite run-all-cafe-smoke-tests (&key db-path)
   (assert-disabled-partitions cafe:*cafe-app* :rayon :cms)
+  (assert (not (null (mer:mer-app-spec-server-config cafe:*cafe-app*))) nil
+          "Expected :server config on *cafe-app*")
+  (assert (not (null (mer:mer-app-spec-html-config cafe:*cafe-app*))) nil
+          "Expected :html config on *cafe-app*")
   (let ((vite-css  (web:asset-url "assets/styles/cafe.css" cafe:*cafe-vite*))
         (vite-home (web:asset-url "assets/js/home.js" cafe:*cafe-vite*))
         (vite-menu (web:asset-url "assets/js/menu.js" cafe:*cafe-vite*)))
@@ -210,7 +214,8 @@
         (expect-http (test-get! app "/live")   :status 200 :body (list "\"role\":\"liveness\"" "\"status\":\"ok\""))
         (expect-http (test-get! app "/ready")  :status 200 :body (list "\"orders-database\"" "\"available\""))
         (expect-http (test-get! app "/health") :status 200 :body (list "\"accepting_traffic\":true"))
-        (expect-http (test-get! app "/metrics") :status 200 :body (list "cafe_http_requests_total")))
+        (expect-http (test-get! app "/metrics") :status 200 :body (list "cafe_http_requests_total"))
+        (assert (search "cafe-request " (test-recent-logs app)) () "Expected CL log in test-recent-logs"))
 
       ;; 5. Auth, strict RBAC isolation, pricing math, strict validation, & order lifecycle
       (let ((alice-cookie nil)
@@ -590,7 +595,20 @@
             (expect-http (%post-json app "/identity/logout" "{}" :cookie op-cookie :csrf lo-csrf)
                          :status 200 :body (list "\"logged_out\":true"))
             (expect-http (test-get! app "/admin/roles" :headers (list (cons "Cookie" op-cookie)))
-                         :status 401)))))))
+                         :status 401)))
+
+        (def-smoke-check "Quiet SRE logging defaults & EventRing in-flight snapshot"
+          (expect-http (test-get! app "/ready") :status 200)
+          (let ((logs (test-recent-logs app))
+                (inflight (test-inflight-ops app)))
+            (assert (search "cafe-request /ready" logs) nil
+                    "Expected CL cafe-request log in Cafe logs, got: ~S" logs)
+            (assert (not (search "mandrill_runtime::event_ring" logs)) nil
+                    "Quiet default telemetry must not spam event_ring debug logs, got: ~S" logs)
+            (assert (not (search "effect::fiber" logs)) nil
+                    "Quiet default telemetry must not spam effect::fiber debug logs, got: ~S" logs)
+            (assert (and (search "ring_depth=" inflight) (search "in_flight=" inflight)) nil
+                    "Expected EventRing inflight TSV snapshot, got: ~S" inflight)))))))
 
 (when (member "--run" sb-ext:*posix-argv* :test #'string=)
   (run-all-cafe-smoke-tests))

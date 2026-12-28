@@ -558,3 +558,91 @@
            (<= (mandrill-formal-kernels::hsusp-chunk-slot-demand ms1 su1 mb1)
                (mandrill-formal-kernels::hsusp-chunk-slot-demand ms2 su2 mb2)))
   :hints (("Goal" :nonlinearp t)))
+
+;;; ===========================================================================
+;;; Part 5: `HtmlRuntimeConfig` 8-Field Validation & Demand Preservation
+;;; ===========================================================================
+
+(defthm html-runtime-config-valid-iff-all-pos-u32
+  (iff (mandrill-formal-kernels::html-runtime-config-valid-p
+        ms su mb mpr msx mch mse mpm)
+       (and (posp ms)  (<= ms  4294967295)
+            (posp su)  (<= su  4294967295)
+            (posp mb)  (<= mb  4294967295)
+            (posp mpr) (<= mpr 4294967295)
+            (posp msx) (<= msx 4294967295)
+            (posp mch) (<= mch 4294967295)
+            (posp mse) (<= mse 4294967295)
+            (posp mpm) (<= mpm 4294967295)))
+  :hints (("Goal" :nonlinearp t)))
+
+(defthm validate-html-runtime-config-ok-iff-valid-and-positive-demand
+  (let ((res (mandrill-formal-kernels::validate-html-runtime-config
+              ms su mb mpr msx mch mse mpm)))
+    (and (iff (equal (car res) :ok)
+              (mandrill-formal-kernels::html-runtime-config-valid-p
+               ms su mb mpr msx mch mse mpm))
+         (implies (equal (car res) :ok)
+                  (and (mandrill-formal-kernels::html-runtime-config-valid-p
+                        ms su mb mpr msx mch mse mpm)
+                       (equal res
+                              (list :ok
+                                    (mandrill-formal-kernels::hsusp-chunk-slot-demand
+                                     ms su mb)))
+                       (posp (cadr res))
+                       (>= (cadr res) 5)
+                       (posp (mandrill-formal-kernels::hsusp-chunk-slot-demand
+                              ms su mb))))))
+  :hints (("Goal" :nonlinearp t)))
+
+(defthm validate-html-runtime-config-rejects-zero-or-invalid-bounds
+  (and ;; Any field <= 0, non-integer, or > u32::MAX is rejected fail-closed
+       (implies (or (not (posp ms))  (> ms  4294967295)
+                    (not (posp su))  (> su  4294967295)
+                    (not (posp mb))  (> mb  4294967295)
+                    (not (posp mpr)) (> mpr 4294967295)
+                    (not (posp msx)) (> msx 4294967295)
+                    (not (posp mch)) (> mch 4294967295)
+                    (not (posp mse)) (> mse 4294967295)
+                    (not (posp mpm)) (> mpm 4294967295))
+                (let ((res (mandrill-formal-kernels::validate-html-runtime-config
+                            ms su mb mpr msx mch mse mpm)))
+                  (and (equal (mandrill-formal-kernels::html-runtime-config-valid-p
+                               ms su mb mpr msx mch mse mpm)
+                              nil)
+                       (equal (car res) :err))))
+       ;; Exact per-field diagnostic error reasons on zero values
+       (equal (mandrill-formal-kernels::validate-html-runtime-config 0 2 4 16384 4096 65536 16384 256)
+              '(:err :invalid-max-concurrent-streams))
+       (equal (mandrill-formal-kernels::validate-html-runtime-config 4 0 4 16384 4096 65536 16384 256)
+              '(:err :invalid-max-concurrent-suspense))
+       (equal (mandrill-formal-kernels::validate-html-runtime-config 4 2 0 16384 4096 65536 16384 256)
+              '(:err :invalid-max-boundaries-per-suspense))
+       (equal (mandrill-formal-kernels::validate-html-runtime-config 4 2 4 0 4096 65536 16384 256)
+              '(:err :invalid-max-prefix-bytes))
+       (equal (mandrill-formal-kernels::validate-html-runtime-config 4 2 4 16384 0 65536 16384 256)
+              '(:err :invalid-max-suffix-bytes))
+       (equal (mandrill-formal-kernels::validate-html-runtime-config 4 2 4 16384 4096 0 16384 256)
+              '(:err :invalid-max-chunk-bytes))
+       (equal (mandrill-formal-kernels::validate-html-runtime-config 4 2 4 16384 4096 65536 0 256)
+              '(:err :invalid-max-sse-frame-bytes))
+       (equal (mandrill-formal-kernels::validate-html-runtime-config 4 2 4 16384 4096 65536 16384 0)
+              '(:err :invalid-panic-message-bytes))))
+
+(defthm validate-html-runtime-config-accepts-canonical-defaults
+  (and (equal (mandrill-formal-kernels::html-runtime-config-valid-p
+               4 2 4 16384 4096 65536 16384 256)
+              t)
+       (equal (mandrill-formal-kernels::validate-html-runtime-config
+               4 2 4 16384 4096 65536 16384 256)
+              '(:ok 20))))
+
+(defthm validate-html-runtime-config-result-shape
+  (let ((res (mandrill-formal-kernels::validate-html-runtime-config
+              ms su mb mpr msx mch mse mpm)))
+    (and (true-listp res)
+         (equal (len res) 2)
+         (or (and (equal (car res) :ok)
+                  (posp (cadr res)))
+             (and (equal (car res) :err)
+                  (keywordp (cadr res)))))))

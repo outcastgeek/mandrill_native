@@ -120,6 +120,7 @@
    #:slot-fault-kind->u32
    #:slot-fault-isolates?
    #:HtmlRuntimeConfig
+   #:html-runtime-config
    #:html-runtime-config-max-concurrent-streams
    #:html-runtime-config-max-concurrent-suspense
    #:html-runtime-config-max-boundaries-per-suspense
@@ -143,6 +144,7 @@
    #:html-runtime-stats-active-suspense-sessions
    #:html-runtime-stats-active-http-suspense-sessions
    #:HtmlSuspenseConfig
+   #:html-suspense-config
    #:default-html-suspense-config
    #:html-suspense-config-shadow-mode
    #:html-suspense-config-delegates-focus?
@@ -151,6 +153,7 @@
    #:html-suspense-config-timeout-ms
    #:html-suspense-config-max-boundaries
    #:HtmlSuspenseSlotV2
+   #:html-suspense-slot-v2
    #:html-suspense-slot-v2-fault-kind
    #:html-suspense-slot-v2-delay-ms
    #:html-suspense-slot-v2-timeout-ms
@@ -159,6 +162,7 @@
    #:html-suspense-slot-v2-err-markup
    #:html-suspense-slot-v2-timeout-markup
    #:DatastarPatchOptions
+   #:datastar-patch-options
    #:datastar-patch-options-mode
    #:datastar-patch-options-use-view-transition?
    #:datastar-patch-options-only-if-missing?
@@ -183,13 +187,16 @@
    #:html-suspense-begin-v2
    #:html-suspense-submit-slot-v2
    #:html-suspense-abort
+   #:with-suspense-v2
    #:html-suspense-v2
    #:html-http-suspense-begin-v2
+   #:with-http-suspense-v2
    #:html-http-suspense-resolve-slot-v2
    #:html-progressive-begin
    #:html-progressive-emit-outlet
    #:html-progressive-finish
    #:html-progressive-abort
+   #:with-progressive
    #:html-progressive-page
    #:datastar-patch-elements-v2
    #:datastar-patch-signals-v2
@@ -252,6 +259,9 @@
 
 (defpackage #:effect-html-internal
   (:use #:cl)
+  (:import-from #:mandrill-ffi
+                #:make-html-runtime-config
+                #:html-runtime-configure)
   (:export #:register-html-expander
            #:register-html-attr-effect-expander
            #:register-html-component
@@ -261,7 +271,10 @@
            #:html-compile-error
            #:compile-html-sequence
            #:parse-html-params
-           #:build-html-fn-type)
+           #:build-html-fn-type
+           ;; Layer-2 HTML runtime bootstrap re-exports for Layer-3 `cl/mer/`
+           #:make-html-runtime-config
+           #:html-runtime-configure)
   (:import-from #:effect-html
                 #:mandrill-html-compile-error
                 #:html-error-diagnostic

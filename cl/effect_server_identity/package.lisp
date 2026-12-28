@@ -298,6 +298,7 @@
    #:SameSiteStrict
    #:SameSiteNone
    #:IdentityConfig
+   #:identity-config
    #:default-identity-config
    #:identity-config-auth-cookie
    #:identity-config-flash-cookie
@@ -309,6 +310,7 @@
    #:identity-config-cookie-secure?
    #:identity-config-lockout-on-failure?
    #:IdentityConfigV2
+   #:identity-config-v2
    #:default-identity-config-v2
    #:identity-config-v2-base
    #:identity-config-v2-password-min-length

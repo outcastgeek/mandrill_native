@@ -633,3 +633,157 @@ and descriptor or per-descriptor series cardinality overflow."
          (if (>= (len registry) max-desc)
              (list :err :descriptor-capacity-reached)
            (list :ok (cons (list name kind unit (list labels)) registry))))))))
+
+;;; 6. OTLP/HTTP Endpoint Validation & Canonical Signal Path Resolution -------
+
+(defun tp-otlp-signal-p (sig)
+  (declare (xargs :guard t :verify-guards t))
+  (if (member-equal sig '(:traces :logs :metrics)) t nil))
+
+(defun tp-otlp-no-ctl-or-space-rec (s idx len)
+  (declare (xargs :guard (and (stringp s) (natp idx) (natp len)
+                              (<= idx len) (equal len (length s)))
+                  :measure (nfix (- (nfix len) (nfix idx)))
+                  :verify-guards t))
+  (if (mbt (and (stringp s) (natp idx) (natp len)
+                (<= idx len) (equal len (length s))))
+      (if (>= idx len)
+          t
+        (let ((code (char-code (char s idx))))
+          (if (and (>= code 33) (<= code 126))
+              (tp-otlp-no-ctl-or-space-rec s (+ idx 1) len)
+            nil)))
+    nil))
+
+(defun tp-otlp-no-ctl-or-space-p (s)
+  (declare (xargs :guard (stringp s) :verify-guards t))
+  (tp-otlp-no-ctl-or-space-rec s 0 (length s)))
+
+(defun tp-otlp-match-at (s sub idx pos slen)
+  (declare (xargs :guard (and (stringp s) (stringp sub)
+                              (natp idx) (natp pos) (natp slen)
+                              (<= pos slen)
+                              (equal slen (length sub))
+                              (<= (+ idx slen) (length s)))
+                  :measure (nfix (- (nfix slen) (nfix pos)))
+                  :verify-guards t))
+  (if (mbt (and (stringp s) (stringp sub)
+                (natp idx) (natp pos) (natp slen)
+                (<= pos slen)
+                (equal slen (length sub))
+                (<= (+ idx slen) (length s))))
+      (if (>= pos slen)
+          t
+        (if (eql (char s (+ idx pos)) (char sub pos))
+            (tp-otlp-match-at s sub idx (+ pos 1) slen)
+          nil))
+    nil))
+
+(defun tp-otlp-has-prefix-p (s prefix)
+  (declare (xargs :guard (and (stringp s) (stringp prefix)) :verify-guards t))
+  (let ((slen (length s))
+        (plen (length prefix)))
+    (if (< slen plen)
+        nil
+      (tp-otlp-match-at s prefix 0 0 plen))))
+
+(defun tp-otlp-has-suffix-p (s suffix)
+  (declare (xargs :guard (and (stringp s) (stringp suffix)) :verify-guards t))
+  (let ((slen (length s))
+        (xlen (length suffix)))
+    (if (< slen xlen)
+        nil
+      (tp-otlp-match-at s suffix (- slen xlen) 0 xlen))))
+
+(defun tp-otlp-trim-right-slash-end (s end)
+  (declare (xargs :guard (and (stringp s) (natp end) (<= end (length s)))
+                  :measure (nfix end)
+                  :verify-guards t))
+  (if (mbt (and (stringp s) (natp end) (<= end (length s))))
+      (if (or (equal end 0)
+              (not (eql (char s (- end 1)) #\/)))
+          end
+        (tp-otlp-trim-right-slash-end s (- end 1)))
+    0))
+
+(local
+ (defthm tp-otlp-trim-right-slash-end-bounds
+   (implies (and (stringp s) (natp end) (<= end (length s)))
+            (and (natp (tp-otlp-trim-right-slash-end s end))
+                 (<= (tp-otlp-trim-right-slash-end s end) end)))))
+
+(defun tp-otlp-strip-trailing-slashes (s)
+  (declare (xargs :guard (stringp s) :verify-guards t))
+  (let ((end (tp-otlp-trim-right-slash-end s (length s))))
+    (subseq s 0 end)))
+
+(defun tp-otlp-endpoint-valid-p (endpoint)
+  "Fail-closed OTLP/HTTP endpoint validator matching Rust `ValidatedRuntimeConfig`:
+- Trimmed string begins with `http://` or `https://`
+- Non-empty authority (first character after scheme is not `/`)
+- Contains strictly printable non-whitespace ASCII (`33..=126`, zero CR/LF/NUL/spaces)."
+  (declare (xargs :guard t :verify-guards t))
+  (if (not (stringp endpoint))
+      nil
+    (let* ((trimmed (tf-trim-string endpoint))
+           (len     (length trimmed)))
+      (and (tp-otlp-no-ctl-or-space-p trimmed)
+           (cond
+             ((and (> len 7)
+                   (tp-otlp-has-prefix-p trimmed "http://")
+                   (not (eql (char trimmed 7) #\/)))
+              t)
+             ((and (> len 8)
+                   (tp-otlp-has-prefix-p trimmed "https://")
+                   (not (eql (char trimmed 8) #\/)))
+              t)
+             (t nil))))))
+
+(defun validate-otlp-exporter-endpoint (exporter-kind endpoint)
+  "Validate `(exporter-kind, endpoint)` fail-closed:
+- `:otlp` REQUIRES `tp-otlp-endpoint-valid-p`
+- `:ring-only`/`:console`/`:json` accept empty endpoint or a valid `http://`/`https://` endpoint."
+  (declare (xargs :guard t :verify-guards t))
+  (cond
+    ((not (tp-exporter-kind-p exporter-kind))
+     (list :err :invalid-exporter-kind))
+    ((not (stringp endpoint))
+     (list :err :invalid-otlp-endpoint))
+    (t
+     (let ((trimmed (tf-trim-string endpoint)))
+       (cond
+         ((eq exporter-kind :otlp)
+          (if (tp-otlp-endpoint-valid-p endpoint)
+              (list :ok (tp-otlp-strip-trailing-slashes trimmed))
+            (list :err :invalid-otlp-endpoint)))
+         ((equal (length trimmed) 0)
+          (list :ok ""))
+         ((tp-otlp-endpoint-valid-p endpoint)
+          (list :ok (tp-otlp-strip-trailing-slashes trimmed)))
+         (t
+          (list :err :invalid-otlp-endpoint)))))))
+
+(defun tp-otlp-signal-suffix (sig)
+  (declare (xargs :guard (tp-otlp-signal-p sig) :verify-guards t))
+  (cond
+    ((eq sig :traces)  "/v1/traces")
+    ((eq sig :logs)    "/v1/logs")
+    ((eq sig :metrics) "/v1/metrics")
+    (t "")))
+
+(defun tp-otlp-signal-path (base-endpoint signal)
+  "Resolve canonical OTLP/HTTP signal URL (`.../v1/traces`, `.../v1/logs`, `.../v1/metrics`)
+without duplicating an already-present signal suffix."
+  (declare (xargs :guard t :verify-guards t))
+  (cond
+    ((not (tp-otlp-signal-p signal))
+     (list :err :invalid-otlp-signal))
+    ((not (tp-otlp-endpoint-valid-p base-endpoint))
+     (list :err :invalid-otlp-endpoint))
+    (t
+     (let* ((trimmed (tf-trim-string base-endpoint))
+            (base    (tp-otlp-strip-trailing-slashes trimmed))
+            (suffix  (tp-otlp-signal-suffix signal)))
+       (if (tp-otlp-has-suffix-p base suffix)
+           (list :ok base)
+         (list :ok (concatenate 'string base suffix)))))))

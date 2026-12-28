@@ -10,7 +10,8 @@
 (defpackage #:ring-hello-smoke
   (:use #:cl)
   (:import-from #:effect-ring
-   #:with-test-server #:get! #:post! #:request! #:expect-http #:resp-header)
+   #:with-test-server #:get! #:post! #:request! #:expect-http #:resp-header
+   #:test-recent-logs #:test-inflight-ops)
   (:export #:run-ring-hello-smoke))
 
 (in-package #:ring-hello-smoke)
@@ -18,6 +19,7 @@
 (defun run-ring-hello-smoke ()
   (with-test-server (srv ring-hello:*ring-hello-app*
                          :budget (ring-hello:ring-hello-budget)
+                         :telemetry (ring-hello:ring-hello-telemetry)
                          :routes ring-hello:*ring-hello-routes*)
     ;; 1. HTML home page with reverse-generated links, custom middleware, X-Headers, & X-Request-ID
     (let ((r-home (expect-http (get! srv :home)
@@ -34,12 +36,22 @@
                                        "/events"))))
       (let ((rid (resp-header r-home :x-request-id)))
         (assert (and (stringp rid) (> (length rid) 16)) () "Expected generated X-Request-ID")))
-    ;; 2. Path capture + query string + default-charset + content-length + ETag / 304
+    ;; 2. Path capture + query string + default-charset + content-length + ETag / 304 + CL->Rust log capture
     (let ((r1 (expect-http (get! srv '(:greet :who "Ada") :query "greeting=Bonjour")
                            :status 200
                            :headers '(:content-type "text/plain; charset=utf-8"
                                       :content-length "13")
                            :body "Bonjour, Ada!")))
+      (let ((logs (test-recent-logs srv))
+            (inflight (test-inflight-ops srv)))
+        (assert (search "greet requested for Ada" logs) ()
+                "Expected CL log in test-recent-logs, got: ~S" logs)
+        (assert (not (search "mandrill_runtime::event_ring" logs)) ()
+                "Quiet default telemetry must not spam event_ring debug logs, got: ~S" logs)
+        (assert (not (search "effect::fiber" logs)) ()
+                "Quiet default telemetry must not spam effect::fiber debug logs, got: ~S" logs)
+        (assert (and (search "ring_depth=" inflight) (search "in_flight=" inflight)) ()
+                "Expected EventRing inflight TSV snapshot, got: ~S" inflight))
       (let ((etag (resp-header r1 :etag)))
         (assert (and (stringp etag) (plusp (length etag))) () "Expected strong ETag")
         (expect-http (get! srv '(:greet :who "Ada")

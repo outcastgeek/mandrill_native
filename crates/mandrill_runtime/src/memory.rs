@@ -786,12 +786,7 @@ fn process_root_alignment() -> Result<usize, MemoryError> {
 
 /// Minimum `process_bytes` matching `ProgramAllocator::prepare_process_root`.
 fn min_process_root_bytes(alignment: usize) -> Result<usize, MemoryError> {
-    let single_partition = [Partition {
-        id: REGION_PROCESS,
-        capacity: Bytes::new(alignment),
-    }];
-    let probe_plan = MemoryPlan::new(Bytes::new(alignment), &single_partition)?.alignment(alignment)?;
-    let proc_control = align_up_usize(probe_plan.control_layout_in::<System>()?.size(), alignment)?;
+    let proc_control = root_control_bytes(1, alignment)?;
     let min_payload = RegionAllocator::fresh_partition_capacity(Layout::new::<u8>())?.get();
     let raw = size_of::<ProgramAllocator>()
         .checked_add(BOOTSTRAP_BYTES)
@@ -825,6 +820,133 @@ pub(crate) fn root_control_bytes(
     let plan = MemoryPlan::new(Bytes::new(total), slice)?.alignment(alignment)?;
     let ctrl = plan.control_layout_in::<System>()?.size();
     align_up_usize(ctrl, alignment)
+}
+
+/// Exact aligned `MemoryPlan` control-header bytes for 1 partition backed by `RegionAllocator<'static>`.
+fn subregion_control_bytes(alignment: usize) -> Result<usize, MemoryError> {
+    let part = [Partition {
+        id: RegionId(0),
+        capacity: Bytes::new(alignment),
+    }];
+    let plan = MemoryPlan::new(Bytes::new(alignment), &part)?.alignment(alignment)?;
+    let ctrl = plan.control_layout_in::<RegionAllocator<'static>>()?.size();
+    align_up_usize(ctrl, alignment)
+}
+
+/// Single-source exact payload demand calculation over `RegionAllocator::fresh_partition_capacity`.
+///
+/// # Errors
+/// Returns `MemoryError` on invalid layout or arithmetic overflow while computing partition overhead.
+pub fn exact_payload_demand(
+    payload: Bytes,
+    allocs: usize,
+    max_align: usize,
+) -> Result<PartitionDemand, MemoryError> {
+    let word_charge = RegionAllocator::fresh_partition_capacity(Layout::new::<usize>())?.get();
+    let header = word_charge
+        .checked_sub(size_of::<usize>())
+        .ok_or(MemoryError::InvalidLayout)?;
+    let align = max_align.max(core::mem::align_of::<usize>());
+    let per_alloc = header
+        .checked_add(align.saturating_sub(1))
+        .ok_or(MemoryError::ArithmeticOverflow)?;
+    let overhead = per_alloc
+        .checked_mul(allocs)
+        .ok_or(MemoryError::ArithmeticOverflow)?;
+    let bytes = payload.checked_add(Bytes::new(overhead))?;
+    Ok(PartitionDemand {
+        bytes,
+        alignment: align,
+        allocations: allocs,
+    })
+}
+
+/// Prepare a single-partition regional `PreparedMemory<'static>` carved strictly inside
+/// an existing budgeted parent partition via `alloc: RegionAllocator<'static>`.
+pub(crate) fn prepare_subregion_with_alloc(
+    alloc: RegionAllocator<'static>,
+    child_region: RegionId,
+    demand: PartitionDemand,
+    policy: MemoryPolicy,
+    label: &'static str,
+) -> BridgeResult<PreparedMemory<'static>> {
+    let align = BASE_ALIGNMENT
+        .max(demand.alignment)
+        .checked_next_power_of_two()
+        .ok_or((MandrillStatus::InvalidConfig, "subregion alignment overflow"))?;
+    prepare_subregion_exact_bytes_with_alloc(
+        alloc,
+        child_region,
+        demand.bytes.get().max(align),
+        align,
+        policy,
+        label,
+    )
+}
+
+/// Prepare a single-partition regional `PreparedMemory<'static>` of `part_bytes` carved
+/// strictly inside an existing budgeted parent partition via `alloc`.
+pub(crate) fn prepare_subregion_exact_bytes_with_alloc(
+    alloc: RegionAllocator<'static>,
+    child_region: RegionId,
+    part_bytes: usize,
+    alignment: usize,
+    policy: MemoryPolicy,
+    label: &'static str,
+) -> BridgeResult<PreparedMemory<'static>> {
+    let map_err = |e| (map_memory_status(e), label);
+    let align = alignment
+        .max(core::mem::align_of::<usize>())
+        .checked_next_power_of_two()
+        .ok_or((MandrillStatus::InvalidConfig, "subregion alignment overflow"))?;
+    let aligned_cap = align_up_usize(part_bytes.max(align), align).map_err(map_err)?;
+    let ctrl = subregion_control_bytes(align).map_err(map_err)?;
+    let total = ctrl
+        .checked_add(aligned_cap)
+        .and_then(|n| align_up_usize(n, align).ok())
+        .ok_or((MandrillStatus::InvalidConfig, "subregion total bytes overflow"))?;
+    let parts = [Partition {
+        id: child_region,
+        capacity: Bytes::new(aligned_cap),
+    }];
+    MemoryPlan::new(Bytes::new(total), &parts)
+        .and_then(|p| p.policy(policy).alignment(align))
+        .and_then(|p| p.prepare_in(alloc))
+        .map_err(map_err)
+}
+
+/// Clone a `RegionAllocator<'static>` fail-closed through `BridgeResult`.
+pub(crate) fn clone_region_alloc(
+    alloc: &RegionAllocator<'static>,
+    label: &'static str,
+) -> BridgeResult<RegionAllocator<'static>> {
+    alloc
+        .try_clone()
+        .map_err(|e| (map_memory_status(e), label))
+}
+
+/// Prepare a single-partition regional `PreparedMemory<'static>` of `part_bytes` carved
+/// strictly inside `parent`'s budgeted `parent_region` (zero `System`/`GLOBAL` sidecars).
+pub(crate) fn prepare_subregion_exact_bytes(
+    parent: &PreparedMemory<'static>,
+    parent_region: RegionId,
+    child_region: RegionId,
+    part_bytes: usize,
+    alignment: usize,
+    policy: MemoryPolicy,
+    label: &'static str,
+) -> BridgeResult<PreparedMemory<'static>> {
+    let alloc = parent
+        .allocator(parent_region)
+        .map_err(|e| (map_memory_status(e), label))?;
+    prepare_subregion_exact_bytes_with_alloc(
+        alloc,
+        child_region,
+        part_bytes,
+        alignment,
+        policy,
+        label,
+    )
 }
 
 /// Activate process-wide `ProgramAllocator` + AWS-LC allocator routing strictly once.

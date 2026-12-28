@@ -135,8 +135,12 @@
             ("20" "effect::Schema"     "20-effect-schema-missing-instance.lisp"       "Unknown instance")
             ("21" "Localized i18n"     "21-i18n-unknown-key-or-arg-mismatch.lisp"     "Unknown message key")
             ("22" "Layer-1 Pipeline"   "22-pipeline-invalid-stage-conflict.lisp"      "Invalid pipeline stage")
-            ("23" "Traversal"          "23-traversal-non-traversable-root.lisp"       "Unknown instance")))
-  "Authoritative 24/24 compile-time and macroexpansion-time negative compile-fail proofs.")
+            ("23" "Traversal"          "23-traversal-non-traversable-root.lisp"       "Unknown instance")
+            ("24" "Server Config"      "invalid-server-config.lisp"                   ":server config rejected by ACL2 Domain 18 validator")
+            ("25" "Web CORS Policy"    "invalid-web-cors-credentials.lisp"            ":web CORS policy rejected by ACL2 Domain 19 validator")
+            ("26" "Security V2 Policy" "invalid-security-v2-password.lisp"            ":security V2 identity policy rejected by ACL2 Domain 21 validator")
+            ("27" "OTel Span Context"  "invalid-otel-with-span.lisp"                  "rejected by ACL2 route-tracing-metadata")))
+  "Authoritative 28/28 compile-time and macroexpansion-time negative compile-fail proofs.")
 
 ;;; ---------------------------------------------------------------------------
 ;;; Isolated SBCL Subprocess Execution Helpers

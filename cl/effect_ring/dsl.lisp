@@ -263,7 +263,13 @@
             => :s * :req -> (eff:Effect :r :e :a)))
   (define (decode-path sch req)
     "Decode `req` path parameters through Malli `eff:Schema :a`."
-    (decode-params sch (.path-params (as-ring-request req)))))
+    (decode-params sch (.path-params (as-ring-request req))))
+
+  (declare %ring-recent-logs (Void -> (eff:Effect RingEnv eff:RuntimeError String)))
+  (define (%ring-recent-logs) (otel:otel-read-recent-logs))
+
+  (declare %ring-inflight-ops (Void -> (eff:Effect RingEnv eff:RuntimeError String)))
+  (define (%ring-inflight-ops) (otel:otel-inflight-ops)))
 
 ;;; Compile-Time Ring Response Map, Destructuring, & Handler/Middleware Compiler
 
@@ -467,7 +473,8 @@
       "SCOPE-ADD-FINALIZER"
       "WS-OPEN?"
       "DECODE-PARAMS" "DECODE-BODY" "DECODE-QUERY" "DECODE-PATH"
-      "RUNTIME-COUNTER-INC!" "RUNTIME-COUNTER-GET" "REQUEST-SET-RENDER-PAYLOAD!"))
+      "RUNTIME-COUNTER-INC!" "RUNTIME-COUNTER-GET" "REQUEST-SET-RENDER-PAYLOAD!"
+      "LOG!" "METRIC!" "CURRENT-SPAN"))
 
   (defparameter *ring-known-effect-tail-names*
     '("EFF-MAP" "EFF-FLAT-MAP" "EFF-MAP-ERROR" "EFF-BRACKET" "EFF-ENSURING"
@@ -488,10 +495,58 @@
          (symbolp (first expr))
          (member (symbol-name (first expr)) *ring-error-poly-effect-names* :test #'string-equal)))
 
+  (defun %do-bind-step-p (form)
+    (and (consp form)
+         (>= (length form) 3)
+         (symbolp (second form))
+         (string= (symbol-name (second form)) "<-")))
+
+  (defun %do-let-step-p (form)
+    (and (consp form)
+         (>= (length form) 4)
+         (symbolp (first form))
+         (string-equal (symbol-name (first form)) "LET")
+         (symbolp (third form))
+         (string= (symbol-name (third form)) "=")))
+
+  (defun %split-with-span-args (args)
+    "Split `(cdr expr)` of `(effect-otel:with-span name ...)` into
+     `(values span-name kw-opts body-forms)`, collecting leading keyword option
+     pairs whose key is in `(:kind :level :parent :attrs)`."
+    (let ((span-name (first args))
+          (rest (rest args))
+          (kw-opts nil))
+      (loop while (and (consp rest)
+                       (consp (cdr rest))
+                       (member (first rest) '(:kind :level :parent :attrs) :test #'eq))
+            do (let ((k (pop rest))
+                     (v (pop rest)))
+                 (push k kw-opts)
+                 (push v kw-opts)))
+      (values span-name (nreverse kw-opts) rest)))
+
+  (defun %lift-body-steps (steps lift-step-fn)
+    "Lift a sequence of `do` steps (`let x = ...`, `v <- rhs`, or bare statements)
+     using LIFT-STEP-FN without forcing a `RingResponse` return type."
+    (mapcar (lambda (step)
+              (cond
+                ((%do-let-step-p step) step)
+                ((%do-bind-step-p step)
+                 (let ((var (first step))
+                       (rhs (third step)))
+                   `(,var coalton:<- ,(%lift-step-rhs rhs lift-step-fn))))
+                (t (%lift-step-rhs step lift-step-fn))))
+            steps))
+
   (defun %lift-step-rhs (rhs lift-step-fn)
     "Wrap a `<-` RHS expression in LIFT-STEP-FN unless it is error-polymorphic (`eff-sync`, `ref-*`, etc.)."
     (cond
       ((%error-poly-effect-form-p rhs) rhs)
+      ((and (consp rhs) (eq (first rhs) 'effect-otel:with-span))
+       (multiple-value-bind (span-name kw-opts body-forms)
+           (%split-with-span-args (rest rhs))
+         `(effect-otel:with-span ,span-name ,@kw-opts
+            ,@(%lift-body-steps body-forms lift-step-fn))))
       ((and (consp rhs) (eq (first rhs) 'effect:eff-when) (= (length rhs) 3))
        `(effect:eff-when ,(second rhs) ,(%lift-step-rhs (third rhs) lift-step-fn)))
       ((and (consp rhs) (eq (first rhs) 'effect:eff-unless) (= (length rhs) 3))
@@ -566,6 +621,13 @@
             (transform-ring-body-exprs (rest expr)
                                        :lift-step-fn lift-step-fn
                                        :lift-return-fn lift-return-fn))
+           ((eq head 'effect-otel:with-span)
+            (multiple-value-bind (span-name kw-opts body-forms)
+                (%split-with-span-args (rest expr))
+              (let ((compiled-body (transform-ring-body-exprs body-forms
+                                                               :lift-step-fn lift-step-fn
+                                                               :lift-return-fn lift-return-fn)))
+                `(effect-otel:with-span ,span-name ,@kw-opts ,compiled-body))))
            ((eq head 'effect:eff-catch-all)
             (destructuring-bind (op body-e handler-e) expr
               `(,op ,(%transform-tail-expr body-e lift-return-fn lift-step-fn)
@@ -579,20 +641,6 @@
            (t
             `(,lift-return-fn ,expr)))))))
 
-  (defun %do-bind-step-p (form)
-    (and (consp form)
-         (>= (length form) 3)
-         (symbolp (second form))
-         (string= (symbol-name (second form)) "<-")))
-
-  (defun %do-let-step-p (form)
-    (and (consp form)
-         (>= (length form) 4)
-         (symbolp (first form))
-         (string-equal (symbol-name (first form)) "LET")
-         (symbolp (third form))
-         (string= (symbol-name (third form)) "=")))
-
   (defun transform-ring-body-exprs (forms &key (prefix-steps nil)
                                                (lift-step-fn 'effect-ring:lift-ring)
                                                (lift-return-fn 'effect-ring:into-ring-return))
@@ -600,19 +648,10 @@
      bare keywordized Ring response map compilation, and automatic return lifting."
     (unless forms
       (error "Handler/middleware body must not be empty"))
-    (let* ((init-forms (butlast forms))
-           (last-form  (car (last forms)))
-           (lift-step
-             (lambda (step)
-               (cond
-                 ((%do-let-step-p step) step)
-                 ((%do-bind-step-p step)
-                  (let ((var (first step))
-                        (rhs (third step)))
-                    `(,var coalton:<- ,(%lift-step-rhs rhs lift-step-fn))))
-                 (t (%lift-step-rhs step lift-step-fn)))))
-           (lifted-prefix (mapcar lift-step prefix-steps))
-           (lifted-init   (mapcar lift-step init-forms))
+    (let* ((init-forms    (butlast forms))
+           (last-form     (car (last forms)))
+           (lifted-prefix (%lift-body-steps prefix-steps lift-step-fn))
+           (lifted-init   (%lift-body-steps init-forms lift-step-fn))
            (lifted-last   (%transform-tail-expr last-form lift-return-fn lift-step-fn))
            (all-steps     (append lifted-prefix lifted-init (list lifted-last))))
       (if (= (length all-steps) 1)

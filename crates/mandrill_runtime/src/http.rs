@@ -2385,6 +2385,50 @@ impl ServerState {
         configure_prepared_server(prepared, &rt.memory, cfg, scope.capacity)
     }
 
+    fn spawn_listener_actor(
+        rt: &MandrillRuntimeInner,
+        host_eff: Effect<PreparedHostResult<(), HttpBridgeError, ServerEnv>, Infallible, ServerEnv>,
+        root_env: Arc<ServerEnv>,
+        server_frames: RunFrames,
+        port_ready_err: Deferred<ServerHost, MandrillStatus>,
+    ) -> crate::runtime::TrackedTask {
+        let env_err = Arc::clone(&rt.env);
+        let (trace_hi, trace_lo, span_id) = rt.env.current_trace_ids();
+        let inflight = crate::event_ring::InFlightGuard::begin_actor(
+            Arc::clone(&rt.env),
+            crate::event_ring::InFlightMeta {
+                op_id: rt.env.next_actor_op_id(),
+                subsystem: "http-live",
+                label: "http_listener",
+                resource_id: 0,
+                trace_id_hi: trace_hi,
+                trace_id_lo: trace_lo,
+                span_id,
+            },
+        );
+        rt.env.spawn_tracked_handle(async move {
+            let _inflight = inflight;
+            let exit = effect! {
+                run_with_frames;
+                program: host_eff,
+                environment: root_env,
+                frames: server_frames,
+            }
+            .await;
+            let err_status = match exit {
+                Exit::Success(res) => {
+                    let st = map_server_host_exit_status(&res);
+                    drop(res);
+                    st
+                }
+                Exit::Fail(never) => match never {},
+                Exit::Interrupted => MandrillStatus::Cancelled,
+                Exit::Die(_) | Exit::FinalizationFailed(_) => MandrillStatus::InternalDefect,
+            };
+            let _ = complete_deferred_framed(&env_err, &port_ready_err, Exit::Fail(err_status));
+        })
+    }
+
     /// Start a real `effect_server::PreparedServer` on `addr_str`.
     pub fn start_listener(&self, rt: &MandrillRuntimeInner, addr_str: &str) -> BridgeResult<u16> {
         let listen = SocketAddr::from_str(addr_str)
@@ -2412,29 +2456,13 @@ impl ServerState {
             stop_for_host,
             Arc::clone(&self.core),
         )?;
-        let env_err = Arc::clone(&rt.env);
-        let port_ready_err = port_ready.clone();
-        let server_frames = scope.server_frames;
-        let join_handle = rt.env.spawn_tracked_handle(async move {
-            let exit = effect! {
-                run_with_frames;
-                program: host_eff,
-                environment: root_env,
-                frames: server_frames,
-            }
-            .await;
-            let err_status = match exit {
-                Exit::Success(res) => {
-                    let st = map_server_host_exit_status(&res);
-                    drop(res);
-                    st
-                }
-                Exit::Fail(never) => match never {},
-                Exit::Interrupted => MandrillStatus::Cancelled,
-                Exit::Die(_) | Exit::FinalizationFailed(_) => MandrillStatus::InternalDefect,
-            };
-            let _ = complete_deferred_framed(&env_err, &port_ready_err, Exit::Fail(err_status));
-        });
+        let join_handle = Self::spawn_listener_actor(
+            rt,
+            host_eff,
+            root_env,
+            scope.server_frames,
+            port_ready.clone(),
+        );
         let wait_cancel = rt
             .env
             .cancellation

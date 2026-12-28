@@ -360,6 +360,7 @@
    #:cms-memory-stats-pending-capability-calls
    #:cms-memory-stats-prepared
    #:CmsPlatformConfig
+   #:cms-platform-config
    #:default-cms-platform-config
    #:cms-platform-config-csrf-field-name
    #:cms-platform-config-default-base-path
@@ -373,6 +374,7 @@
    #:cms-platform-config-max-filter-values
    #:cms-platform-config-max-query-segments
    #:CmsAccessCheckRequest
+   #:cms-access-check-request
    #:cms-access-check-request-kind
    #:cms-access-check-request-user-id
    #:cms-access-check-request-granted-permissions
@@ -391,6 +393,7 @@
    #:cms-access-decision-allowed?
    #:cms-access-decision-requires-csrf?
    #:CmsDashboardFilterRequest
+   #:cms-dashboard-filter-request
    #:cms-dashboard-filter-request-user-id
    #:cms-dashboard-filter-request-granted-permissions
    #:cms-dashboard-filter-request-locale
@@ -398,6 +401,7 @@
    #:cms-dashboard-filter-request-now-unix-secs
    #:cms-dashboard-filter-request-is-authenticated?
    #:CmsRouteResolveRequest
+   #:cms-route-resolve-request
    #:cms-route-resolve-request-kind
    #:cms-route-resolve-request-surface
    #:cms-route-resolve-request-record-id
@@ -406,6 +410,7 @@
    #:cms-route-resolve-request-route-mode
    #:cms-route-resolve-request-manage-view?
    #:CmsMediaUploadSpec
+   #:cms-media-upload-spec
    #:cms-media-upload-spec-filename
    #:cms-media-upload-spec-content-type
    #:cms-media-upload-spec-url
@@ -415,6 +420,7 @@
    #:cms-media-upload-spec-size-bytes
    #:cms-media-upload-spec-max-bytes
    #:CmsMediaPickerQuery
+   #:cms-media-picker-query-spec
    #:cms-media-picker-query-search
    #:cms-media-picker-query-kind
    #:cms-media-picker-query-status

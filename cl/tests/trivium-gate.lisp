@@ -441,7 +441,16 @@
                                            "SCHEDULE-WHILE-INPUT" "SCHEDULE-JITTERED" "EFF-RETRY-WHILE")
                                     :test #'string=))
                    (record-violation :builder-chain-sprawl fq
-                                     "Procedural schedule verb beside data-driven `eff:schedule-spec`"))))
+                                     "Procedural schedule verb beside data-driven `eff:schedule-spec`"))
+                 ;; (k) Deleted verb-heavy OTel family (use canonical `with-span`, `log!`, and `metric!`)
+                 (when (member name '("OTEL-SPAN-INFO" "OTEL-SPAN-WARN" "OTEL-SPAN-ERROR"
+                                      "WITH-OTEL-SPAN-IN" "WITH-CHILD-OTEL-SPAN"
+                                      "WITH-SERVER-OTEL-SPAN" "WITH-CLIENT-OTEL-SPAN"
+                                      "OTEL-TRACE" "OTEL-DEBUG" "OTEL-INFO" "OTEL-WARN" "OTEL-ERROR"
+                                      "OTEL-RECORD-COUNTER" "OTEL-RECORD-LATENCY-MS")
+                               :test #'string=)
+                   (record-violation :legacy-synonym fq
+                                     "Deleted verb-heavy OTel form (use canonical with-span, log!, and metric!)"))))
              exports)))))
 
     ;; 2. Duplicate subsystem package check (`effect-tracing` duplicates `effect-otel`)
@@ -469,6 +478,7 @@
                         (%starts-with-p name "ROUTER-WITH-")
                         (%starts-with-p name "POLICY-WITH-")
                         (%starts-with-p name "LOCALIZED-")
+                        (%starts-with-p name "OTEL-")
                         (member name '("REQUEST-RENDERER-GLOBAL" "ROUTE-PATH" "ROUTE-URL"
                                        "STATIC-HREF" "RENDER-SUSPENSE" "DEF-SUSPENSE-PAGE"
                                        "EXEC-QUERY" "EXEC-QUERY-ONE" "EXEC-QUERY-OPTIONAL" "EXEC-STATEMENT"
@@ -891,6 +901,31 @@
                   (when (string= head "IDENTITY-ADD-ROLE-CLAIM-RAW")
                     (record-violation :leaked-raw-ffi-cap rel
                                       "Calls `identity-add-role-claim-raw` (use unsized `identity-add-role-claim`)"))
+                  ;; First-Imposition anti-leak checks (strictly consumer apps; Layer 2 internals exempt)
+                  (when (string= head "EFF-IGNORE")
+                    (record-violation :silent-error-swallow rel
+                                      "Silent error-swallowing (eff-ignore ...) in app/project (use error-polymorphic observability or explicit error handling)"))
+                  (when (string= head "THE")
+                    (record-violation :second-imposition-type-annotation rel
+                                      "Manual (the Type expr) annotation in app/project (rely on Coalton Hindley-Milner inference)"))
+                  (when (member head '("WITH-OTEL-SPAN" "WITH-OTEL-SPAN-IN" "WITH-CHILD-OTEL-SPAN"
+                                       "WITH-SERVER-OTEL-SPAN" "WITH-CLIENT-OTEL-SPAN"
+                                       "OTEL-SPAN-INFO" "OTEL-SPAN-WARN" "OTEL-SPAN-ERROR")
+                                :test #'string=)
+                    (record-violation :leaky-otel-callback rel
+                                      (format nil "Leaky Second-Imposition OTel form ~A in app/project (use canonical with-span, log!, and metric!)" head)))
+                  (when (and head (%starts-with-p head "OTEL-"))
+                    (record-violation :leaky-otel-prefix rel
+                                      (format nil "Implementation-leaking `~A` in app/project (use First-Imposition `with-span`, `log!`, `metric!`, or declarative `:telemetry`)" head)))
+                  (when (and (string= head "EFF-FROM-RESULT")
+                             (>= (length items) 2))
+                    (let* ((inner (%list-items (second items)))
+                           (inner-head (and inner (%sym-name (first inner)))))
+                      (when (and inner-head
+                                 (member inner-head '("OTEL-CONFIG" "SPAN-OPTS" "SCHEDULER-CONFIG")
+                                         :test #'string=))
+                        (record-violation :leaky-builder-result rel
+                                          (format nil "Redundant eff-from-result around plain config builder ~A (builders return immutable records directly)" inner-head)))))
                   ;; Retired pre-Ring MER verbs forbidden in consumer applications
                   (when (member head '("MER-LIFT" "HTML-OK" "HTML-STATUS" "TEXT-OK"
                                        "REDIRECT-RESPONSE" "RENDER-JSON" "RENDER-DATASTAR-SSE"

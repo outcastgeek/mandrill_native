@@ -39,17 +39,21 @@
   (:audited-partitions :u32)
   (:shutdown-status    :i32 :accessor shutdown-report-status))
 
-(def-record SchedulerConfig (:accessors cl:nil)
-  (:worker-count    :ufix)
-  (:poll-batch-size :ufix)
-  (:poll-timeout-ms :u32))
+(def-record InFlightFiber (:prefix inflight-fiber :eq cl:t)
+  (:id            :u64)
+  (:status        FiberStatus)
+  (:pending-op-id :u64)
+  (:age-ms        :u64)
+  (:trace-id-hi   :u64)
+  (:trace-id-lo   :u64)
+  (:span-depth    :ufix))
 
-(rt:defmacro! scheduler-config (cl:&key workers batch poll-ms)
-  "Data-driven Clojure/Malli builder for `SchedulerConfig` (zero magic defaults):
-     (eff:scheduler-config :workers 2 :batch 16 :poll-ms 25)"
-  (cl:unless (cl:and workers batch poll-ms)
-    (cl:error "scheduler-config requires explicit :workers, :batch, and :poll-ms (zero magic defaults)"))
-  `(effect::%make-scheduler-config ,workers ,batch ,poll-ms))
+(def-record SchedulerConfig
+    (:accessors cl:nil
+     :builder scheduler-config)
+  (:worker-count    :ufix :arg :workers :default 1)
+  (:poll-batch-size :ufix :arg :batch   :default 16)
+  (:poll-timeout-ms :u32  :arg :poll-ms :default (effect:ms 25 ms)))
 
 (coalton-toplevel
 
@@ -83,6 +87,28 @@
                   (lisp (-> I32) (rep) (cl:or (cl:getf rep :status) 0))))
              (Err (RtInternalDefect "runtime-destroy returned empty report")))))))
 
+  (declare with-runtime
+           (RawVal * (RuntimeHandle -> (Effect :r RuntimeError :a))
+            -> (Effect :r RuntimeError (Tuple :a ShutdownReport))))
+  (define (with-runtime budget-plist use-fn)
+    "Bracket creating a `RuntimeHandle` from `budget-plist` and destroying it uninterruptibly on every `Exit`, returning `(Tuple result shutdown-report)`."
+    (do
+      (rep-ref <- (eff-sync (fn () (lisp (-> RawVal) () (rt:make-ref-state cl:nil)))))
+      (res <- (eff-bracket
+               (eff-from-result (runtime-create budget-plist))
+               (fn (rt-h _)
+                 (eff-sync (fn ()
+                             (let ((d-res (runtime-destroy rt-h)))
+                               (lisp (-> Unit) (rep-ref d-res)
+                                 (cl:progn (rt:ref-set rep-ref (cl:cons cl:t d-res)) rt:*coalton-unit*))))))
+               use-fn))
+      (raw-rep <- (eff-sync (fn () (lisp (-> RawVal) (rep-ref) (rt:ref-get rep-ref)))))
+      (if (lisp (-> Boolean) (raw-rep) (cl:not (cl:null raw-rep)))
+          (match (lisp (-> (Result RuntimeError ShutdownReport)) (raw-rep) (cl:cdr raw-rep))
+            ((Ok report) (eff-succeed (Tuple res report)))
+            ((Err d-err) (eff-fail d-err)))
+          (eff-fail (RtInternalDefect "with-runtime: runtime-destroy did not run")))))
+
   (declare runtime-memory-report (RuntimeHandle -> (Result RuntimeError MemoryStats)))
   (define (runtime-memory-report rt-handle)
     (let ((raw (%runtime-handle-raw rt-handle)))
@@ -108,14 +134,6 @@
         ((Err st) (Err (runtime-error-from-status st "runtime-request-shutdown"))))))
 
   ;; Cooperative FiberScheduler ------------------------------------------------
-
-  (declare %make-scheduler-config (UFix * UFix * U32 -> (Result RuntimeError SchedulerConfig)))
-  (define (%make-scheduler-config workers batch-size poll-ms)
-    (cond
-      ((== workers 0)    (Err (RtInvalidConfig "scheduler-config: worker-count must be >= 1")))
-      ((== batch-size 0) (Err (RtInvalidConfig "scheduler-config: poll-batch-size must be >= 1")))
-      ((== poll-ms 0)    (Err (RtInvalidConfig "scheduler-config: poll-timeout-ms must be >= 1")))
-      (True              (Ok (SchedulerConfig workers batch-size poll-ms)))))
 
   (define-type FiberScheduler (%FiberScheduler RawVal))
   (define (%scheduler-raw s) (match s ((%FiberScheduler raw) raw)))
@@ -151,6 +169,11 @@
     (let ((raw (%scheduler-raw sched)))
       (lisp (-> Boolean) (raw) (cl:not (cl:null (rt:scheduler-running-p raw))))))
 
+  (declare scheduler-runtime-handle (FiberScheduler -> RuntimeHandle))
+  (define (scheduler-runtime-handle sched)
+    (let ((raw (%scheduler-raw sched)))
+      (%wrap-runtime-handle (lisp (-> RawVal) (raw) (rt:scheduler-runtime-handle raw)))))
+
   (declare scheduler-run-effect (FiberScheduler * (Effect :r :e :a) * :r -> (Exit :e :a)))
   (define (scheduler-run-effect sched eff env)
     (let ((raw (%scheduler-raw sched)))
@@ -166,6 +189,66 @@
            raw
            (cl:lambda (ev) (coalton:call-coalton-function handler-fn ev))))
         Unit)))
+
+  (declare scheduler-register-otlp-handler (FiberScheduler * (RawVal -> Unit) -> Unit))
+  (define (scheduler-register-otlp-handler sched handler-fn)
+    (let ((raw (%scheduler-raw sched)))
+      (progn
+        (lisp (-> RawVal) (raw handler-fn)
+          (rt:scheduler-register-otlp-handler
+           raw
+           (cl:lambda (ev) (coalton:call-coalton-function handler-fn ev))))
+        Unit)))
+
+  (declare scheduler-set-trace-fibers (FiberScheduler * Boolean -> Unit))
+  (define (scheduler-set-trace-fibers sched enabled?)
+    "Enable or disable trace-correlated `effect::fiber` lifecycle debug logs on SCHED."
+    (let ((raw (%scheduler-raw sched)))
+      (progn
+        (lisp (-> RawVal) (raw enabled?)
+          (rt:scheduler-set-trace-fibers raw enabled?))
+        Unit)))
+
+  (declare %decode-inflight-fiber-rows (RawVal -> (List InFlightFiber)))
+  (define (%decode-inflight-fiber-rows raw-rows)
+    (let ((mk InFlightFiber)
+          (dec-st (fn (c) (opt-or FiberReady (fiber-status-from-code c)))))
+      (lisp (-> (List InFlightFiber)) (raw-rows mk dec-st)
+        (cl:let ((acc (coalton:coalton coalton:Nil)))
+          (cl:dolist (row (cl:reverse raw-rows) acc)
+            (cl:setf acc
+                     (coalton:call-coalton-function
+                      coalton:Cons
+                      (coalton:call-coalton-function
+                       mk
+                       (cl:nth 0 row)
+                       (coalton:call-coalton-function dec-st (cl:nth 1 row))
+                       (cl:nth 2 row)
+                       (cl:nth 3 row)
+                       (cl:nth 4 row)
+                       (cl:nth 5 row)
+                       (cl:nth 6 row))
+                      acc)))))))
+
+  (declare scheduler-inflight-fibers (FiberScheduler -> (List InFlightFiber)))
+  (define (scheduler-inflight-fibers sched)
+    "Snapshot all active in-flight CL fibers/tasks on SCHED."
+    (let ((raw (%scheduler-raw sched)))
+      (%decode-inflight-fiber-rows
+       (lisp (-> RawVal) (raw) (rt:scheduler-inflight-fibers raw)))))
+
+  (declare inflight-fibers (Void -> (Effect :r :e (List InFlightFiber))))
+  (define (inflight-fibers)
+    "Snapshot all active in-flight CL fibers/tasks on the current fiber's active `FiberScheduler`."
+    (let ((dec %decode-inflight-fiber-rows))
+      (lisp (-> (Effect :r :e (List InFlightFiber))) (dec)
+        (rt:wrap-effect
+         (rt:ast-with-fiber-ctx
+          (cl:lambda (fiber)
+            (cl:let* ((sched (rt:fiber-scheduler fiber))
+                      (rows (cl:if sched (rt:scheduler-inflight-fibers sched) cl:nil)))
+              (rt:wrap-effect
+               (rt:ast-pure (coalton:call-coalton-function dec rows))))))))))
 
   (declare await-runtime-op ((:r * U64 -> I32) -> (Effect :r :e AsyncEvent)))
   (define (await-runtime-op submit-fn)
@@ -203,22 +286,10 @@
         ((Tuple (Ok _)        (Err d-err)) (Err d-err))
         ((Tuple (Ok exit-val) (Ok report)) (Ok (Tuple exit-val report))))))
 
-  (define-class (IntoSchedulerConfig :a)
-    "Accept either a validated `SchedulerConfig` or a `(Result RuntimeError SchedulerConfig)` (such as `scheduler-config`)."
-    (resolve-scheduler-config (:a -> (Result RuntimeError SchedulerConfig))))
-
-  (define-instance (IntoSchedulerConfig SchedulerConfig)
-    (define (resolve-scheduler-config cfg) (Ok cfg)))
-
-  (define-instance (IntoSchedulerConfig (Result RuntimeError SchedulerConfig))
-    (define (resolve-scheduler-config res) res))
-
   (declare run-budget-effect (RawVal * UFix * UFix * U32 * (RuntimeHandle * CancellationToken -> :r) * (Effect :r :e :a) -> (Result RuntimeError (Tuple (Exit :e :a) ShutdownReport))))
   (define (run-budget-effect budget-plist workers batch-size poll-ms make-env eff)
     "Create runtime, execute `eff` on cooperative scheduler, destroy cleanly, return `(Tuple exit report)`."
-    (do
-      (cfg <- (%make-scheduler-config workers batch-size poll-ms))
-      (run-budget-with-config budget-plist cfg make-env eff))))
+    (run-budget-with-config budget-plist (SchedulerConfig workers batch-size poll-ms) make-env eff)))
 
 (rt:defmacro! run-budget (cl:&key budget scheduler workers batch poll-ms env effect)
   "Data-driven Clojure/Malli runner creating a runtime from `:budget`, executing `:effect` on
@@ -240,9 +311,7 @@
          (cl:error "run-budget :scheduler plist requires :workers, :batch, and :poll-ms, got ~S" scheduler))
        `(effect:run-budget-effect ,budget ,w ,b ,p ,env ,effect)))
     (scheduler
-     `(coalton:do
-        (,g!cfg coalton:<- (effect:resolve-scheduler-config ,scheduler))
-        (effect:run-budget-with-config ,budget ,g!cfg ,env ,effect)))
+     `(effect:run-budget-with-config ,budget ,scheduler ,env ,effect))
     ((cl:and workers batch poll-ms)
      `(effect:run-budget-effect ,budget ,workers ,batch ,poll-ms ,env ,effect))
     (cl:t

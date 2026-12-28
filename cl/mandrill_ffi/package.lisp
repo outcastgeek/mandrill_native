@@ -95,6 +95,7 @@
    #:+mandrill-event-ping-complete+
    #:+mandrill-event-ws-ping+
    #:+mandrill-event-ws-pong+
+   #:+mandrill-event-otel-export-request+
 
    ;; Enum & flag constants (`structs.lisp`)
    #:+mandrill-event-flag-none+

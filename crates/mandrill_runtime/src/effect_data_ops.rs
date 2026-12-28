@@ -3,7 +3,7 @@
 
 use crate::abi::MandrillStatus;
 use crate::ffi::{BridgeResult, map_defect_status, map_memory_status};
-use crate::memory::{BASE_ALIGNMENT, align_up_usize, root_control_bytes};
+use crate::memory::{BASE_ALIGNMENT, exact_payload_demand, prepare_subregion_with_alloc};
 use crate::runtime::{MandrillRuntimeEnv, MandrillRuntimeInner};
 use effect::encoding::{
     BinaryError, BinaryIdentity, BinaryLimits, BlankLinePolicy, FRAME_HEADER_LENGTH, FinalLinePolicy,
@@ -11,7 +11,7 @@ use effect::encoding::{
     PreparedFrameError, SchemaBinary, encode_frame_into,
 };
 use effect::memory::{
-    Bytes, Memory, MemoryError, MemoryPlan, MemoryPolicy, MetadataLock, Partition, PreparedMemory,
+    Bytes, Memory, MemoryError, MemoryPolicy, MetadataLock, PreparedMemory,
     RegionAllocator, RegionId,
 };
 use effect::{
@@ -34,7 +34,7 @@ use effect::{
     StringLengthUnit, StringPattern, UnknownFields, UtcMillis, codec, export_json_schema,
 };
 use effect_server::partition_demand::{PartitionDemand, frame_pool_demand};
-use std::alloc::{Layout, System};
+use std::alloc::Layout;
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::num::{NonZeroU64, NonZeroUsize};
@@ -58,57 +58,23 @@ const CONFIG_DOC_NAME_BYTES: usize = 4096;
 // Exact Regional Memory Demand Helpers (Zero Magic Cushions)
 // ===========================================================================
 
-/// Convert raw `crates/effect` `::storage_bytes()` + exact allocation count + max alignment
-/// into a mathematically exact `PartitionDemand` derived from `RegionAllocator::fresh_partition_capacity`.
+/// Delegate directly to single-source `crate::memory::exact_payload_demand`.
 pub fn demand_from_storage_bytes(
     payload: Bytes,
     allocations: usize,
     alignment: usize,
 ) -> Result<PartitionDemand, MemoryError> {
-    let eff_align = alignment.max(core::mem::align_of::<usize>());
-    let word_charge = RegionAllocator::fresh_partition_capacity(Layout::new::<usize>())?.get();
-    let header = word_charge
-        .checked_sub(core::mem::size_of::<usize>())
-        .ok_or(MemoryError::InvalidLayout)?;
-    let per_alloc = header
-        .checked_add(eff_align - 1)
-        .ok_or(MemoryError::ArithmeticOverflow)?;
-    let overhead = per_alloc
-        .checked_mul(allocations)
-        .ok_or(MemoryError::ArithmeticOverflow)?;
-    let bytes = payload.checked_add(Bytes::new(overhead))?;
-    Ok(PartitionDemand {
-        bytes,
-        alignment: eff_align,
-        allocations,
-    })
+    exact_payload_demand(payload, allocations, alignment)
 }
 
-/// Prepare a single-partition `PreparedMemory<'static>` directly in `System` matching `demand`.
+/// Prepare a single-partition regional `PreparedMemory<'static>` carved strictly inside `alloc`.
 pub fn prepare_single_partition_memory(
+    alloc: RegionAllocator<'static>,
     region: RegionId,
     demand: PartitionDemand,
     policy: MemoryPolicy,
 ) -> BridgeResult<PreparedMemory<'static>> {
-    let map_mem = |e| (map_memory_status(e), "regional PreparedMemory plan refused");
-    let align = BASE_ALIGNMENT
-        .max(demand.alignment)
-        .checked_next_power_of_two()
-        .ok_or((MandrillStatus::InvalidConfig, "region alignment overflow"))?;
-    let part_cap = align_up_usize(demand.bytes.get().max(align), align).map_err(map_mem)?;
-    let ctrl = root_control_bytes(1, align).map_err(map_mem)?;
-    let total = ctrl
-        .checked_add(part_cap)
-        .and_then(|n| align_up_usize(n, align).ok())
-        .ok_or((MandrillStatus::InvalidConfig, "regional total bytes overflow"))?;
-    let partitions = [Partition {
-        id: region,
-        capacity: Bytes::new(part_cap),
-    }];
-    MemoryPlan::new(Bytes::new(total), &partitions)
-        .and_then(|p| p.policy(policy).alignment(align))
-        .and_then(|p| p.prepare_in(System))
-        .map_err(map_mem)
+    prepare_subregion_with_alloc(alloc, region, demand, policy, "regional PreparedMemory plan refused")
 }
 
 /// Exact `PartitionDemand` for a `PreparedJsonWriterPool` plus its sink frame pool.
@@ -611,14 +577,16 @@ impl ManagedConfigStore {
 
 /// Owned regional `PreparedMemoryConfigSource` stores.
 pub struct ConfigStoreTable {
+    alloc: RegionAllocator<'static>,
     next_id: AtomicU64,
     stores: MetadataLock<BTreeMap<u64, ManagedConfigStore>>,
 }
 
 impl ConfigStoreTable {
     #[must_use]
-    pub const fn new() -> Self {
+    pub const fn new(alloc: RegionAllocator<'static>) -> Self {
         Self {
+            alloc,
             next_id: AtomicU64::new(1),
             stores: MetadataLock::new(BTreeMap::new()),
         }
@@ -639,7 +607,12 @@ impl ConfigStoreTable {
         max_segments: usize,
         key_bytes: usize,
     ) -> BridgeResult<u64> {
-        let store = prepare_managed_config_store(entries, max_segments, key_bytes)?;
+        let alloc = crate::memory::clone_region_alloc(
+            &self.alloc,
+            "config store allocator clone refused",
+        )?;
+        let store =
+            prepare_managed_config_store(alloc, entries, max_segments, key_bytes)?;
         let id = self.next_id.fetch_add(1, AtomicOrdering::Relaxed);
         self.stores.with(|m| {
             let _ = m.insert(id, store);
@@ -816,6 +789,7 @@ fn config_store_caps(
 }
 
 fn prepare_managed_config_store(
+    alloc: RegionAllocator<'static>,
     entries: usize,
     max_segments: usize,
     key_bytes: usize,
@@ -852,6 +826,7 @@ fn prepare_managed_config_store(
     })
     .map_err(map_mem)?;
     let mem = prepare_single_partition_memory(
+        alloc,
         REGION_EFFECT_CONFIG,
         total_demand,
         MemoryPolicy::PreparedReuse,
@@ -939,14 +914,16 @@ pub struct MetricRecordRequest<'a> {
 
 /// Owned regional `PreparedMetricRecorder` instances (`id >= 1`; `0` addresses runtime recorder).
 pub struct MetricRecorderTable {
+    alloc: RegionAllocator<'static>,
     next_id: AtomicU64,
     recorders: MetadataLock<BTreeMap<u64, ManagedMetricRecorder>>,
 }
 
 impl MetricRecorderTable {
     #[must_use]
-    pub const fn new() -> Self {
+    pub const fn new(alloc: RegionAllocator<'static>) -> Self {
         Self {
+            alloc,
             next_id: AtomicU64::new(1),
             recorders: MetadataLock::new(BTreeMap::new()),
         }
@@ -994,7 +971,12 @@ impl MetricRecorderTable {
             .and_then(|n| n.checked_add(drafts.get() * 2 + snapshots.get()))
             .ok_or((MandrillStatus::InvalidConfig, "metric alloc count overflow"))?;
         let demand = demand_from_storage_bytes(raw, allocs, BASE_ALIGNMENT).map_err(map_mem)?;
+        let alloc = crate::memory::clone_region_alloc(
+            &self.alloc,
+            "metric recorder allocator clone refused",
+        )?;
         let mem = prepare_single_partition_memory(
+            alloc,
             REGION_EFFECT_METRICS,
             demand,
             MemoryPolicy::PreparedReuse,
@@ -1549,7 +1531,10 @@ fn encode_prepared_tlv(val: PreparedJsonValue<'_>, out: &mut Vec<u8>) -> BridgeR
 }
 
 /// Strictly parse JSON via regional `PreparedJsonParserPool` + `ParsePolicy` into 7-tag binary TLV.
-pub fn parse_json_ex_to_tlv(req: &JsonParseExRequest<'_>) -> BridgeResult<Vec<u8>> {
+pub fn parse_json_ex_to_tlv(
+    alloc: RegionAllocator<'static>,
+    req: &JsonParseExRequest<'_>,
+) -> BridgeResult<Vec<u8>> {
     let policy = build_parse_policy(req)?;
     let map_mem = |e| (map_memory_status(e), "PreparedJsonParserPool memory refused");
     let text_bytes = req.max_bytes.max(64);
@@ -1593,6 +1578,7 @@ pub fn parse_json_ex_to_tlv(req: &JsonParseExRequest<'_>) -> BridgeResult<Vec<u8
         .and_then(|d| d.checked_add(issue_memory_demand(issue_cap)?))
         .map_err(map_mem)?;
     let mem = prepare_single_partition_memory(
+        alloc,
         REGION_EFFECT_JSON_PARSE,
         total_demand,
         MemoryPolicy::PreparedReuse,
@@ -1998,7 +1984,11 @@ const fn map_frame_err(err: FrameError) -> (MandrillStatus, &'static str) {
 }
 
 /// Encode one length-prefixed frame via regional `Buffer` + `effect::encoding::encode_frame_into`.
-pub fn frame_encode(payload: &[u8], max_payload: usize) -> BridgeResult<Vec<u8>> {
+pub fn frame_encode(
+    alloc: RegionAllocator<'static>,
+    payload: &[u8],
+    max_payload: usize,
+) -> BridgeResult<Vec<u8>> {
     let maximum_payload = NonZeroUsize::new(max_payload)
         .ok_or((MandrillStatus::InvalidConfig, "frame max_payload must be > 0"))?;
     let buf_cap = FRAME_HEADER_LENGTH
@@ -2007,6 +1997,7 @@ pub fn frame_encode(payload: &[u8], max_payload: usize) -> BridgeResult<Vec<u8>>
     let demand = demand_from_storage_bytes(Bytes::new(buf_cap.max(1)), 1, BASE_ALIGNMENT)
         .map_err(|e| (map_memory_status(e), "frame demand overflow"))?;
     let mem = prepare_single_partition_memory(
+        alloc,
         REGION_EFFECT_FRAME,
         demand,
         MemoryPolicy::BoundedAllocation,
@@ -2253,6 +2244,7 @@ const fn map_prepared_key_err(err: PreparedKeyError) -> (MandrillStatus, &'stati
 }
 
 fn encode_with_domain<D: KeyDomain>(
+    alloc: RegionAllocator<'static>,
     namespace: &str,
     segments: &[KeySegmentRef<'_>],
 ) -> BridgeResult<Vec<u8>> {
@@ -2274,6 +2266,7 @@ fn encode_with_domain<D: KeyDomain>(
         .map_err(map_mem)?;
     let demand = demand_from_storage_bytes(raw, 2, BASE_ALIGNMENT).map_err(map_mem)?;
     let mem = prepare_single_partition_memory(
+        alloc,
         REGION_EFFECT_KEYS,
         demand,
         MemoryPolicy::BoundedAllocation,
@@ -2331,6 +2324,7 @@ fn validate_custom_domain_tag(encoded: &[u8], expected_tag: &str) -> BridgeResul
 
 /// Encode a canonical stable key via regional `PreparedKeyPool` / `StableKey`.
 pub fn primary_key_encode(
+    alloc: RegionAllocator<'static>,
     domain_tag: &str,
     namespace: &str,
     segments: &[KeySegmentRef<'_>],
@@ -2339,28 +2333,28 @@ pub fn primary_key_encode(
         return Err((MandrillStatus::InvalidArg, "primary key domain is empty"));
     }
     match domain_tag {
-        "mandrill" => encode_with_domain::<DomainMandrill>(namespace, segments),
-        "app" => encode_with_domain::<DomainApp>(namespace, segments),
-        "cache" => encode_with_domain::<DomainCache>(namespace, segments),
-        "session" => encode_with_domain::<DomainSession>(namespace, segments),
-        "entity" => encode_with_domain::<DomainEntity>(namespace, segments),
-        "workflow" => encode_with_domain::<DomainWorkflow>(namespace, segments),
-        "event" => encode_with_domain::<DomainEvent>(namespace, segments),
-        "rpc" => encode_with_domain::<DomainRpc>(namespace, segments),
-        "queue" => encode_with_domain::<DomainQueue>(namespace, segments),
-        "cluster" => encode_with_domain::<DomainCluster>(namespace, segments),
-        "cms" => encode_with_domain::<DomainCms>(namespace, segments),
-        "sql" => encode_with_domain::<DomainSql>(namespace, segments),
-        "identity" => encode_with_domain::<DomainIdentity>(namespace, segments),
-        "web" => encode_with_domain::<DomainWeb>(namespace, segments),
-        "test" => encode_with_domain::<DomainTest>(namespace, segments),
-        "orders" => encode_with_domain::<DomainOrders>(namespace, segments),
-        "users" => encode_with_domain::<DomainUsers>(namespace, segments),
+        "mandrill" => encode_with_domain::<DomainMandrill>(alloc, namespace, segments),
+        "app" => encode_with_domain::<DomainApp>(alloc, namespace, segments),
+        "cache" => encode_with_domain::<DomainCache>(alloc, namespace, segments),
+        "session" => encode_with_domain::<DomainSession>(alloc, namespace, segments),
+        "entity" => encode_with_domain::<DomainEntity>(alloc, namespace, segments),
+        "workflow" => encode_with_domain::<DomainWorkflow>(alloc, namespace, segments),
+        "event" => encode_with_domain::<DomainEvent>(alloc, namespace, segments),
+        "rpc" => encode_with_domain::<DomainRpc>(alloc, namespace, segments),
+        "queue" => encode_with_domain::<DomainQueue>(alloc, namespace, segments),
+        "cluster" => encode_with_domain::<DomainCluster>(alloc, namespace, segments),
+        "cms" => encode_with_domain::<DomainCms>(alloc, namespace, segments),
+        "sql" => encode_with_domain::<DomainSql>(alloc, namespace, segments),
+        "identity" => encode_with_domain::<DomainIdentity>(alloc, namespace, segments),
+        "web" => encode_with_domain::<DomainWeb>(alloc, namespace, segments),
+        "test" => encode_with_domain::<DomainTest>(alloc, namespace, segments),
+        "orders" => encode_with_domain::<DomainOrders>(alloc, namespace, segments),
+        "users" => encode_with_domain::<DomainUsers>(alloc, namespace, segments),
         other => {
             let mut prefixed = Vec::with_capacity(segments.len().saturating_add(1));
             prefixed.push(KeySegmentRef::Text(other));
             prefixed.extend_from_slice(segments);
-            encode_with_domain::<DomainCustom>(namespace, &prefixed)
+            encode_with_domain::<DomainCustom>(alloc, namespace, &prefixed)
         }
     }
 }

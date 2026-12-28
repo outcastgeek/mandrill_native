@@ -130,7 +130,7 @@
                    clauses)))
       (cl:format cl:nil "~{~A~^; ~}" (cl:nreverse clauses)))))
 
-(cl:defmacro web-security-config (cl:&rest opts)
+(rt:defmacro! web-security-config (cl:&rest opts)
   "Data-driven keyword constructor for `WebSecurityConfig` folding `:flags`, validating
    `:default-locale` via Rust `comptime-canonicalize-bcp47`, and compiling string or data-driven `:csp`:
      (web:web-security-config
@@ -207,6 +207,12 @@
   (:content-range (:opt :string))
   (:headers       (:list srv:HeaderPair))
   (:body          :octets))
+
+(eff:def-record StaticFileMeta (:prefix static-file-meta)
+  (:status     :u16)
+  (:total-size :u64)
+  (:headers    :string)
+  (:body       :octets))
 
 (coalton-toplevel
 
@@ -412,6 +418,33 @@
     "Read a path-safe static file relative to configured `:static-dir` via `ffi:web-read-static-file-full`."
     (web-read-static-file-full None None rel-path range-header if-none-match 0 False))
 
+  (declare web-static-file-meta
+           ((eff:HasWeb :r)
+            => String * (Optional String) * (Optional String)
+            -> (eff:Effect :r WebError StaticFileMeta)))
+  (define (web-static-file-meta rel-path range-header if-none-match)
+    "Read a path-safe static file with authoritative HTTP status, total byte size,
+     text header block (`Name: Value\\n`), and body bytes via `ffi:web-read-static-file-meta`."
+    (let ((range-str (eff:opt-or "" range-header))
+          (inm-str   (eff:opt-or "" if-none-match)))
+      (%web-ffi "web-read-static-file-meta"
+        (fn (rt-raw)
+          (let ((mk StaticFileMeta)
+                (empty-bytes (eff:octets-empty)))
+            (lisp (-> (Result I32 StaticFileMeta))
+                  (rt-raw rel-path range-str inm-str mk empty-bytes)
+              (cl:multiple-value-bind (st http-st total-size headers body)
+                  (ffi:web-read-static-file-meta
+                   rt-raw rel-path
+                   :range-header range-str
+                   :if-none-match inm-str
+                   :as-string cl:nil)
+                (cl:if (cl:zerop st)
+                       (rt:make-result-ok
+                        (coalton:call-coalton-function
+                         mk http-st total-size (cl:or headers "") (cl:or body empty-bytes)))
+                       (rt:make-result-err st)))))))))
+
   (declare web-prometheus-inc-counter ((eff:HasWeb :r) => String * String * U64 -> (eff:Effect :r WebError Unit)))
   (define (web-prometheus-inc-counter name help delta)
     (do
@@ -438,33 +471,33 @@
   (ForwardedStandard :standard :code ffi:+mandrill-forwarded-standard+)
   (ForwardedLegacy   :legacy   :code ffi:+mandrill-forwarded-legacy+))
 
-(eff:def-record WebPolicyConfig (:prefix web-policy :make make-web-policy-config)
-  (:feature-flags                  :u32)
-  (:hsts-include-subdomains        :bool)
-  (:hsts-preload                   :bool)
-  (:cors-credentials               :bool)
-  (:hsts-max-age-secs              :u64)
-  (:max-body-bytes                 :u64)
-  (:cors-max-age-secs              :u64)
-  (:forwarded-header-kind          ForwardedHeaderKind)
-  (:forwarded-max-hops             :u32)
-  (:method-override-form-max-bytes :u64)
-  (:static-append-index            :bool)
-  (:compression-level              :i32)
-  (:csp-policy                     :string)
-  (:referrer-policy                :string)
-  (:frame-options                  :string)
-  (:cors-origins                   :string)
-  (:cors-methods                   :string)
-  (:cors-headers                   :string)
-  (:cors-expose-headers            :string)
-  (:forwarded-peers                :string)
-  (:method-override-methods        :string)
-  (:method-override-header         :string)
-  (:method-override-form-field     :string)
-  (:static-prefix                  :string)
-  (:static-dir                     :string)
-  (:default-locale                 :string))
+(eff:def-record WebPolicyConfig (:prefix web-policy :builder web-policy-config)
+  (:feature-flags                  :u32                :default 0)
+  (:hsts-include-subdomains        :bool               :default coalton:False)
+  (:hsts-preload                   :bool               :default coalton:False)
+  (:cors-credentials               :bool               :default coalton:False)
+  (:hsts-max-age-secs              :u64                :default 0)
+  (:max-body-bytes                 :u64                :default 0)
+  (:cors-max-age-secs              :u64                :default 0)
+  (:forwarded-header-kind          ForwardedHeaderKind :default effect-server-web:ForwardedNone)
+  (:forwarded-max-hops             :u32                :default 0)
+  (:method-override-form-max-bytes :u64                :default 0)
+  (:static-append-index            :bool               :default coalton:False)
+  (:compression-level              :i32                :default 0)
+  (:csp-policy                     :string             :default "")
+  (:referrer-policy                :string             :default "")
+  (:frame-options                  :string             :default "")
+  (:cors-origins                   :string             :default "")
+  (:cors-methods                   :string             :default "")
+  (:cors-headers                   :string             :default "")
+  (:cors-expose-headers            :string             :default "")
+  (:forwarded-peers                :string             :default "")
+  (:method-override-methods        :string             :default "")
+  (:method-override-header         :string             :default "")
+  (:method-override-form-field     :string             :default "")
+  (:static-prefix                  :string             :default "")
+  (:static-dir                     :string             :default "")
+  (:default-locale                 :string             :default ""))
 
 (eff:def-record ForwardingResolution (:prefix forwarding-resolution)
   (:client    :string)

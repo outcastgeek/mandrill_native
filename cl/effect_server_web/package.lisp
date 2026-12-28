@@ -10,6 +10,13 @@
    ;; Re-exported Layer-1 web/Vite/i18n host ops & flags so Layer-3 `cl/mer/`
    ;; never calls `mandrill-ffi:web-*` directly.
    #:web-configure
+   #:make-web-policy-config
+   #:web-configure-policy
+   #:make-prometheus-host-config
+   #:web-prometheus-start-loopback
+   #:web-prometheus-stop-loopback
+   #:web-maintenance-init
+   #:web-maintenance-set-mode
    #:web-load-vite-manifest
    #:web-i18n-load-dir
    #:web-i18n-stage
@@ -23,6 +30,13 @@
   (:export
    ;; Re-exported Layer-1 web/Vite/i18n host ops & flags for Layer-3 `cl/mer/`
    #:web-configure
+   #:make-web-policy-config
+   #:web-configure-policy
+   #:make-prometheus-host-config
+   #:web-prometheus-start-loopback
+   #:web-prometheus-stop-loopback
+   #:web-maintenance-init
+   #:web-maintenance-set-mode
    #:web-load-vite-manifest
    #:web-i18n-load-dir
    #:web-i18n-stage
@@ -52,6 +66,7 @@
    #:with-vite-manifest
    #:find-vite-manifest
    #:resolve-vite-asset-comptime
+   #:resolve-vite-relative-url
    #:resolve-system-subpath
    #:system-subpath
    #:resolve-static-file-size
@@ -116,6 +131,7 @@
    #:with-vite-manifest
    #:find-vite-manifest
    #:resolve-vite-asset-comptime
+   #:resolve-vite-relative-url
    #:resolve-system-subpath
    #:system-subpath
    #:static-file-size
@@ -199,6 +215,11 @@
    #:static-file-headers
    #:static-file-body
    #:static-file-body-string
+   #:StaticFileMeta
+   #:static-file-meta-status
+   #:static-file-meta-total-size
+   #:static-file-meta-headers
+   #:static-file-meta-body
    #:web-configure
    #:web-generate-csp-header
    #:web-check-cors-origin
@@ -206,6 +227,7 @@
    #:web-resolve-vite-asset
    #:web-read-static-file
    #:web-read-static-file-full
+   #:web-static-file-meta
    #:web-canonicalize-locale
    #:web-culture-primary-subtag
    #:web-negotiate-locale
@@ -237,6 +259,7 @@
    #:with-vite-manifest
    #:find-vite-manifest
    #:resolve-vite-asset-comptime
+   #:resolve-vite-relative-url
    #:resolve-system-subpath
    #:system-subpath
    #:static-file-size
@@ -300,7 +323,7 @@
    #:forwarded-header-kind-code
    #:forwarded-header-kind-from-code
    #:WebPolicyConfig
-   #:make-web-policy-config
+   #:web-policy-config
    #:web-policy-feature-flags
    #:web-policy-hsts-include-subdomains
    #:web-policy-hsts-preload
@@ -346,7 +369,7 @@
    #:missing-message-policy-code
    #:missing-message-policy-from-code
    #:I18nLimitsConfig
-   #:make-i18n-limits-config
+   #:i18n-limits-config
    #:i18n-limits-max-resource-bytes
    #:i18n-limits-max-depth
    #:i18n-limits-max-keys
@@ -365,7 +388,7 @@
 
    ;; Phase R12 / Domain 19 OutputCache, Maintenance, Availability, Diagnostics, & Prometheus (`subsystems.lisp`)
    #:OutputCacheConfig
-   #:make-output-cache-config
+   #:output-cache-config
    #:output-cache-config-name
    #:output-cache-config-vary-headers
    #:output-cache-config-response-bytes
@@ -420,14 +443,14 @@
    #:signal-state-code
    #:signal-state-from-code
    #:AvailabilityProbeSpec
-   #:make-availability-probe-spec
+   #:availability-probe
    #:availability-probe-name
    #:availability-probe-role
    #:availability-probe-required
    #:availability-probe-initial-state
    #:availability-probe-simulated-delay-ms
    #:AvailabilityConfig
-   #:make-availability-config
+   #:availability-config
    #:availability-config-service
    #:availability-config-probes
    #:availability-config-per-probe-timeout-ms
@@ -457,7 +480,7 @@
    #:diagnostics-snapshot-managed-thread-pool-available
    #:web-diagnostics-snapshot
    #:PrometheusHostConfig
-   #:make-prometheus-host-config
+   #:prometheus-host-config
    #:prometheus-host-bind-addr
    #:prometheus-host-scrape-path
    #:prometheus-host-max-output-bytes
@@ -469,6 +492,7 @@
    #:web-prometheus-observe-histogram
    #:web-prometheus-start-loopback
    #:web-prometheus-stop-loopback
+   #:with-prometheus-loopback
    ;; Certified Domain 19 ACL2 kernel predicate re-exports (`subsystems.lisp`)
    #:emit-hsts-header?
    #:cors-emit-credentials-and-wildcard?

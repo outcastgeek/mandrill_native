@@ -93,21 +93,24 @@
 (mer:def-tween cms-headers-tween (next req)
   :over  :mer-db/retry-tween
   :under :ingress
-  (resp <- (next req))
-  (match (get resp :body)
-    ((ring:BodySuspense _)      resp)
-    ((ring:BodyStream _)        resp)
-    ((ring:BodySse _)           resp)
-    ((ring:BodyAlreadyStreamed) resp)
-    (_
-     (let* ((r1 (assoc-in resp (:headers :x-mer-cms-tween) "active"))
-            (r2 (match (get-in r1 (:headers :x-mer-renderer))
-                  ((Some _) r1)
-                  ((None)
-                   (match (%renderer-tag-for-ctype (get-in r1 (:headers :content-type) ""))
-                     ((Some tag) (assoc-in r1 (:headers :x-mer-renderer) tag))
-                     ((None)     r1))))))
-       r2))))
+  (with-span "mer_traversal_cms::http" :kind :server
+    (metric! :count :cms_http_requests_total)
+    (resp <- (next req))
+    (log! :info "cms-request " (get req :uri ""))
+    (match (get resp :body)
+      ((ring:BodySuspense _)      resp)
+      ((ring:BodyStream _)        resp)
+      ((ring:BodySse _)           resp)
+      ((ring:BodyAlreadyStreamed) resp)
+      (_
+       (let* ((r1 (assoc-in resp (:headers :x-mer-cms-tween) "active"))
+              (r2 (match (get-in r1 (:headers :x-mer-renderer))
+                    ((Some _) r1)
+                    ((None)
+                     (match (%renderer-tag-for-ctype (get-in r1 (:headers :content-type) ""))
+                       ((Some tag) (assoc-in r1 (:headers :x-mer-renderer) tag))
+                       ((None)     r1))))))
+         r2)))))
 
 ;;; Auth, Principal, Role, Flash, & Visibility Helpers ------------------------
 

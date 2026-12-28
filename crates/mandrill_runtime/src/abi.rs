@@ -164,6 +164,7 @@ pub enum MandrillEventKind {
     PingComplete = 22,
     WsPing = 23,
     WsPong = 24,
+    OtelExportRequest = 25,
 }
 
 #[repr(u32)]

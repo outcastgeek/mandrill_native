@@ -71,11 +71,12 @@
   (href <- (url-path req :batch :slug "ethiopia-yirgacheffe"))
   (pure (home-page "RoastLog" href)))
 
-;; Route without :renderer returns a MerResponse directly (text-ok, html-ok, render-json, etc.)
+;; Route without :renderer returns a Ring bare response map directly
 (def-handler batch-view (req)
-  (let slug = (opt-or "unknown" (match-param req "slug")))
-  (resp <- (text-ok (cat "Roast batch: " slug)))
-  (pure (with-header resp :x-roast-slug slug)))
+  (let slug = (get-in req (:path-params :slug) "unknown"))
+  (:status 200
+   :headers (:x-roast-slug slug)
+   :body (cat "Roast batch: " slug)))
 
 (def-handler list-batches-api (req)
   (q <- (decode-query BatchQueryInput-schema req))
@@ -87,10 +88,9 @@
 (def-handler create-batch-api (req)
   ;; Automatically rejects non-JSON Content-Type (415) and schema violations (400 JSON error)
   (inp <- (decode-body CreateBatchInput-schema req))
-  (item <- (pure (BatchJson 1 (.slug inp) (.origin inp) (.roast-level inp)
-                            (.weight-grams inp) (.cupping-score inp) (.notes inp))))
-  (resp <- (render-json req item))
-  (pure (with-status resp 201)))
+  (let item = (BatchJson 1 (.slug inp) (.origin inp) (.roast-level inp)
+                         (.weight-grams inp) (.cupping-score inp) (.notes inp)))
+  (:status 201 :json item))
 
 ;;;; Testing in the REPL
 

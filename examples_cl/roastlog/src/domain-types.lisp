@@ -28,22 +28,12 @@
   (:items (:list BatchJson))
   (:total :i64))
 
-;; 4. Exhaustive domain error ADT (eff:def-domain-error) + IntoMerError mapping
-(eff:def-domain-error RoastError
-  (BatchNotFound      :string)
-  (DuplicateBatchSlug :string)
-  (InvalidTransition  :string :string)
-  (RoasterOffline     :string))
-
-(coalton-toplevel
-  (define-instance (IntoMerError RoastError)
-    (define (into-mer-error err)
-      (match err
-        ((BatchNotFound slug)         (mer:HttpNotFound (cat "batch_not_found:" slug)))
-        ((DuplicateBatchSlug slug)    (mer:HttpConflict (cat "duplicate_slug:" slug)))
-        ((InvalidTransition from to)  (mer:HttpConflict (cat "cannot_transition:" from "->" to)))
-        ((RoasterOffline name)        (mer:HttpServiceUnavailable (cat "roaster_offline:" name)))
-        ))))
+;; 4. Exhaustive domain error ADT (eff:def-domain-error) with automatic IntoMerError mapping
+(eff:def-domain-error RoastError ()
+  (BatchNotFound      :string         :http :not-found           :message "batch_not_found:")
+  (DuplicateBatchSlug :string         :http :conflict            :message "duplicate_slug:")
+  (InvalidTransition  :string :string :http :conflict            :message "cannot_transition:")
+  (RoasterOffline     :string         :http :service-unavailable :message "roaster_offline:"))
 
 ;; Form 1: Self-defining request input schema (generates CreateBatchInput + CreateBatchInput-schema)
 (def-schema CreateBatchInput

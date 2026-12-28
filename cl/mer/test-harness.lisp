@@ -56,11 +56,17 @@
                  :headers-cap headers-cap
                  :body-cap body-cap
                  :bootstrap-fn (lambda (rt-handle rt-raw cancel-tok route-id->name)
+                                 (bootstrap-app-telemetry-runtime! rt-raw app-spec)
+                                 (bootstrap-app-server-runtime! rt-raw app-spec)
+                                 (bootstrap-app-html-runtime! rt-raw app-spec)
                                  (%register-app-routes-and-pipeline! rt-raw app-spec route-id->name)
                                  (bootstrap-app-web-runtime! rt-raw app-spec)
                                  (bootstrap-app-cms-runtime! rt-handle cancel-tok app-spec))
-                 :env-fn (lambda (rt-handle _rt-raw _sched cancel-tok)
-                           (declare (ignore _rt-raw _sched))
+                 :env-fn (lambda (rt-handle _rt-raw sched cancel-tok)
+                           (declare (ignore _rt-raw))
+                           (let ((tcfg (mer-app-spec-telemetry-config app-spec)))
+                             (when (and tcfg (getf tcfg :trace-event-ring))
+                               (effect-internal:scheduler-set-trace-fibers sched t)))
                            (setf live-router
                                  (or router
                                      (mer:compile-app-router
@@ -100,6 +106,12 @@
 
 (defmethod effect-ring:test-run-effect ((client %test-app-client) coalton-effect)
   (effect-ring:test-run-effect (%test-app-client-ring-client client) coalton-effect))
+
+(defmethod effect-ring:test-recent-logs ((client %test-app-client))
+  (effect-ring:test-run-effect client (coalton:call-coalton-function mer/dsl::%mer-recent-logs)))
+
+(defmethod effect-ring:test-inflight-ops ((client %test-app-client))
+  (effect-ring:test-run-effect client (coalton:call-coalton-function mer/dsl::%mer-inflight-ops)))
 
 (defun mer-testing:test-call (client fn &rest args)
   "Invoke Coalton effect function FN with ARGS and run the resulting `Effect` on `client`."
@@ -209,11 +221,17 @@
                        client
                        (coalton:call-coalton-function #'mer-testing::%test-close-pool pool)))))
                 :env-fn (lambda (rt cancel)
-                          (let ((pair (coalton:call-coalton-function
-                                       #'mer-testing::%test-open-mvcc-pool
-                                       rt cancel resolved-db eff-max-conns eff-locale)))
-                            (setf pool (coalton:call-coalton-function #'coalton-prelude:fst pair))
-                            (coalton:call-coalton-function #'coalton-prelude:snd pair)))
+                          (if (%db-config-extended-p (mer-app-spec-db-config app-spec))
+                              (let* ((rt-raw (coalton:call-coalton-function effect:runtime-handle-raw rt))
+                                     (opened (open-app-sql-pool! rt rt-raw app-spec resolved-db eff-max-conns :enable-mvcc t)))
+                                (setf pool opened)
+                                (coalton:call-coalton-function
+                                 mer::%make-mer-env rt (%opt-some opened) cancel eff-locale))
+                              (let ((pair (coalton:call-coalton-function
+                                           #'mer-testing::%test-open-mvcc-pool
+                                           rt cancel resolved-db eff-max-conns eff-locale)))
+                                (setf pool (coalton:call-coalton-function #'coalton-prelude:fst pair))
+                                (coalton:call-coalton-function #'coalton-prelude:snd pair))))
                 app-keys)
       (when owned-p (%cleanup-test-db-files resolved-db)))))
 

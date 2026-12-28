@@ -16,6 +16,13 @@
    #:server-register-route
    #:server-register-pipeline-stage
    #:server-start-listener
+   #:make-server-config
+   #:server-configure
+   #:make-ws-options
+   #:server-configure-ws-options
+   #:+mandrill-http-proto-http1+
+   #:+mandrill-http-proto-http2+
+   #:+mandrill-http-proto-http1-and-2+
    #:server-query-param
    #:server-cookie-get
    #:server-parse-traversal-segments
@@ -65,6 +72,13 @@
    #:server-register-route
    #:server-register-pipeline-stage
    #:server-start-listener
+   #:make-server-config
+   #:server-configure
+   #:make-ws-options
+   #:server-configure-ws-options
+   #:+mandrill-http-proto-http1+
+   #:+mandrill-http-proto-http2+
+   #:+mandrill-http-proto-http1-and-2+
    #:server-query-param
    #:server-cookie-get
    #:server-parse-traversal-segments
@@ -339,6 +353,7 @@
    #:http-protocol-mode-code
    #:http-protocol-mode-from-code
    #:ServerConfig
+   #:server-config
    #:default-server-config
    #:server-config-protocols
    #:server-config-has-http1-limits
@@ -384,6 +399,7 @@
    #:server-config-enable-native-bytes-pool
    #:server-config-enable-json-writer-pool
    #:WsOptions
+   #:ws-options
    #:default-ws-options
    #:ws-options-read-buffer-bytes
    #:ws-options-write-buffer-bytes
@@ -395,6 +411,7 @@
    #:ws-options-accept-unmasked-frames
    #:ws-options-protocols
    #:MultipartPolicy
+   #:multipart-policy
    #:default-multipart-policy
    #:multipart-policy-body-bytes
    #:multipart-policy-part-bytes
@@ -404,6 +421,7 @@
    #:multipart-policy-field-bytes
    #:multipart-policy-memory-bytes
    #:SsePolicy
+   #:sse-policy
    #:default-sse-policy
    #:sse-policy-frame-bytes
    #:sse-policy-cursor-bytes

@@ -19,8 +19,8 @@ use data::{
     map_schema_issue, prepare_single_partition_memory,
 };
 use effect::memory::{
-    Bytes, FixedVector, Memory, MemoryError, MemoryPolicy, MetadataLock, PreparedMemory, RegionId,
-    RunFrames,
+    Bytes, FixedVector, Memory, MemoryError, MemoryPolicy, MetadataLock, PreparedMemory,
+    RegionAllocator, RegionId, RunFrames,
 };
 use effect::{
     Cache, CacheAdmission, CacheCapacity, CacheConfig, CacheKey, CacheObservation, CacheOptions,
@@ -210,6 +210,7 @@ fn compute_scoped_cache_demand<E: Send + 'static>(
 }
 
 fn prepare_scoped_cache_runtime<E: Send + 'static>(
+    alloc: RegionAllocator<'static>,
     region: RegionId,
     extra_demand: PartitionDemand,
     work_layout: Layout,
@@ -217,7 +218,7 @@ fn prepare_scoped_cache_runtime<E: Send + 'static>(
 ) -> BridgeResult<ScopedCacheRuntime<E>> {
     let map_mem = |e: MemoryError| (map_memory_status(e), "cache scope memory refused");
     let (layout, total_demand) = compute_scoped_cache_demand::<E>(extra_demand, work_layout)?;
-    let mem = prepare_single_partition_memory(region, total_demand, MemoryPolicy::PreparedReuse)?;
+    let mem = prepare_single_partition_memory(alloc, region, total_demand, MemoryPolicy::PreparedReuse)?;
     let recipes = mem.frames(region, 16, layout).map_err(map_mem)?;
     let run_frames = RunFrames::new(
         mem.frames(region, 64, layout).map_err(map_mem)?,
@@ -600,6 +601,7 @@ fn make_cache_loader(
 
 impl LiveCache {
     fn open(
+        alloc: RegionAllocator<'static>,
         env: &Arc<MandrillRuntimeEnv>,
         max_entries: NonZeroUsize,
         max_total_bytes: usize,
@@ -619,6 +621,7 @@ impl LiveCache {
         let work_layout =
             Cache::<Arc<[u8]>, CachedEntry, CacheError>::work_frame_layout().map_err(map_mem)?;
         let scoped = prepare_scoped_cache_runtime(
+            alloc,
             REGION_EFFECT_CACHE,
             extra,
             work_layout,
@@ -870,6 +873,7 @@ struct LiveWeakCache {
 
 impl LiveWeakCache {
     fn open(
+        alloc: RegionAllocator<'static>,
         env: &Arc<MandrillRuntimeEnv>,
         associations: usize,
         active: NonZeroUsize,
@@ -904,6 +908,7 @@ impl LiveWeakCache {
         let work_layout =
             Cache::<Vec<u8>, Arc<[u8]>, CacheError>::work_frame_layout().map_err(map_mem)?;
         let scoped = prepare_scoped_cache_runtime(
+            alloc,
             REGION_EFFECT_WEAK_CACHE,
             extra,
             work_layout,
@@ -1059,6 +1064,7 @@ impl LiveDepCache {
     }
 
     fn open(
+        alloc: RegionAllocator<'static>,
         env: &Arc<MandrillRuntimeEnv>,
         max_entries: NonZeroUsize,
         max_active: NonZeroUsize,
@@ -1078,6 +1084,7 @@ impl LiveDepCache {
             .ok_or((MandrillStatus::InvalidConfig, "dep_cache values invalid"))?;
         let (extra, work_layout) = Self::extra_demand(cache_cap, dep_slots, values_nz, max_deps)?;
         let scoped = prepare_scoped_cache_runtime(
+            alloc,
             REGION_EFFECT_DEP_CACHE,
             extra,
             work_layout,
@@ -1329,6 +1336,7 @@ impl JsonWriterSlot {
 
 /// Core `crates/effect` runtime services state owned by `MandrillRuntimeInner`.
 pub struct EffectOpsState {
+    pub(crate) alloc: RegionAllocator<'static>,
     cache: MetadataLock<Option<LiveCache>>,
     weak_caches: MetadataLock<BTreeMap<u64, LiveWeakCache>>,
     dep_caches: MetadataLock<BTreeMap<u64, LiveDepCache>>,
@@ -1339,17 +1347,25 @@ pub struct EffectOpsState {
 }
 
 impl EffectOpsState {
-    #[must_use]
-    pub const fn new() -> Self {
-        Self {
+    pub fn new(alloc: RegionAllocator<'static>) -> BridgeResult<Self> {
+        let cfg_alloc = crate::memory::clone_region_alloc(
+            &alloc,
+            "config store table allocator clone refused",
+        )?;
+        let met_alloc = crate::memory::clone_region_alloc(
+            &alloc,
+            "metric recorder table allocator clone refused",
+        )?;
+        Ok(Self {
+            config_stores: ConfigStoreTable::new(cfg_alloc),
+            metric_recorders: MetricRecorderTable::new(met_alloc),
+            alloc,
             cache: MetadataLock::new(None),
             weak_caches: MetadataLock::new(BTreeMap::new()),
             dep_caches: MetadataLock::new(BTreeMap::new()),
             writers: MetadataLock::new(BTreeMap::new()),
-            config_stores: ConfigStoreTable::new(),
-            metric_recorders: MetricRecorderTable::new(),
             next_id: AtomicU64::new(1),
-        }
+        })
     }
 
     fn alloc_id(&self) -> u64 {
@@ -1422,7 +1438,18 @@ impl EffectOpsState {
         }
         let active = NonZeroUsize::new(max_active)
             .ok_or((MandrillStatus::InvalidConfig, "cache max_active must be > 0"))?;
-        let next = LiveCache::open(&rt.env, cap, max_total_bytes, default_ttl_ms, active)?;
+        let alloc = crate::memory::clone_region_alloc(
+            &self.alloc,
+            "cache allocator clone refused",
+        )?;
+        let next = LiveCache::open(
+            alloc,
+            &rt.env,
+            cap,
+            max_total_bytes,
+            default_ttl_ms,
+            active,
+        )?;
         let prev = self.cache.with(|slot| slot.replace(next));
         if let Some(old) = prev {
             old.close(&rt.env);
@@ -1650,7 +1677,21 @@ impl EffectOpsState {
             let result_def = Deferred::<CachedEntry, CacheError>::new();
             let env_bg = Arc::clone(&rt.env);
             let key_bg = Arc::clone(&key_arc);
+            let (trace_hi, trace_lo, span_id) = rt.env.current_trace_ids();
+            let inflight = crate::event_ring::InFlightGuard::begin_actor(
+                Arc::clone(&rt.env),
+                crate::event_ring::InFlightMeta {
+                    op_id: rt.env.next_actor_op_id(),
+                    subsystem: "cache",
+                    label: "singleflight_compute",
+                    resource_id: token,
+                    trace_id_hi: trace_hi,
+                    trace_id_lo: trace_lo,
+                    span_id,
+                },
+            );
             let leader_task = rt.env.spawn_tracked_handle(async move {
+                let _inflight = inflight;
                 let eff = cache_handle.get_observed::<MandrillRuntimeEnv>(key_bg);
                 let _ = effect! {
                     run_with_frames;
@@ -1834,7 +1875,11 @@ impl EffectOpsState {
     ) -> BridgeResult<u64> {
         let active_nz = NonZeroUsize::new(active)
             .ok_or((MandrillStatus::InvalidConfig, "weak_cache active must be > 0"))?;
-        let live = LiveWeakCache::open(&rt.env, associations, active_nz)?;
+        let alloc = crate::memory::clone_region_alloc(
+            &self.alloc,
+            "weak_cache allocator clone refused",
+        )?;
+        let live = LiveWeakCache::open(alloc, &rt.env, associations, active_nz)?;
         let id = self.alloc_id();
         self.weak_caches.with(|m| {
             let _ = m.insert(id, live);
@@ -1987,7 +2032,12 @@ impl EffectOpsState {
             .ok_or((MandrillStatus::InvalidConfig, "dep_cache max_active must be > 0"))?;
         let deps_nz = NonZeroUsize::new(max_deps)
             .ok_or((MandrillStatus::InvalidConfig, "dep_cache max_deps must be > 0"))?;
-        let live = LiveDepCache::open(&rt.env, entries_nz, active_nz, deps_nz)?;
+        let alloc = crate::memory::clone_region_alloc(
+            &self.alloc,
+            "dep_cache allocator clone refused",
+        )?;
+        let live =
+            LiveDepCache::open(alloc, &rt.env, entries_nz, active_nz, deps_nz)?;
         let id = self.alloc_id();
         self.dep_caches.with(|m| {
             let _ = m.insert(id, live);
@@ -2298,7 +2348,12 @@ impl EffectOpsState {
         };
         let frame_layout = Layout::new::<usize>();
         let demand = json_writer_pool_demand(wcap, 1, frame_layout).map_err(map_mem)?;
+        let alloc = crate::memory::clone_region_alloc(
+            &self.alloc,
+            "json writer allocator clone refused",
+        )?;
         let mem = prepare_single_partition_memory(
+            alloc,
             REGION_EFFECT_JSON_WRITER,
             demand,
             MemoryPolicy::PreparedReuse,

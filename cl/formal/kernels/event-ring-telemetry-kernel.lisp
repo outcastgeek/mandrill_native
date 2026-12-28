@@ -15,19 +15,25 @@
 ;;; 1. All 13 Subsystem Kinds & W3C Trace Correlation Tuple -------------------
 
 (defun ert-subsystem-p (sub)
-  "All 13 async/background runtime submission paths registered in `EventRing::inflight`."
+  "All 18 runtime/FFI subsystem paths registered in `EventRing::inflight`
+(every sync FFI crate boundary + every async/background actor path)."
   (declare (xargs :guard t :verify-guards t))
   (if (member-equal sub '(:runtime
+                          :memory
+                          :effect
                           :tokio
                           :rayon
+                          :server
                           :sql
                           :sql-tx
                           :identity
+                          :web
                           :cms
                           :html
                           :otel
                           :http-live
                           :http-synth
+                          :http-client
                           :ws
                           :cache))
       t
@@ -517,3 +523,70 @@ Rejects without mutation after shutdown. Returns `(list status next-state)`."
                   :guard-hints (("Goal" :in-theory (enable ert-audit-entry-p ert-trace-ctx-p)))))
   (let ((aud (list :shutdown 0 (make-ert-trace-ctx 0 0 0) :drained)))
     (make-ert-state :shutdown nil 0 nil nil nil (cons aud (ert-audit-log st)))))
+
+;;; 5. Guard-Verified CL In-Flight Fiber/Task Table Kernel --------------------
+
+(defun ft-status-p (s)
+  (declare (xargs :guard t :verify-guards t))
+  (if (member-equal s '(:ready :running :suspended)) t nil))
+
+(defun ft-entry-p (e)
+  "4-tuple `(fiber-id status pending-op-id trace-ctx)`."
+  (declare (xargs :guard t :verify-guards t))
+  (and (true-listp e)
+       (equal (len e) 4)
+       (posp (nth 0 e))
+       (ft-status-p (nth 1 e))
+       (natp (nth 2 e))
+       (ert-trace-ctx-p (nth 3 e))))
+
+(defun ft-table-p (tbl)
+  (declare (xargs :guard t :verify-guards t))
+  (if (atom tbl)
+      (null tbl)
+    (and (ft-entry-p (car tbl))
+         (ft-table-p (cdr tbl)))))
+
+(defun ft-find (fid tbl)
+  (declare (xargs :guard (and (posp fid) (ft-table-p tbl)) :verify-guards t))
+  (cond
+    ((atom tbl) nil)
+    ((equal (nth 0 (car tbl)) fid) (car tbl))
+    (t (ft-find fid (cdr tbl)))))
+
+(defun ft-remove (fid tbl)
+  (declare (xargs :guard (and (posp fid) (ft-table-p tbl)) :verify-guards t))
+  (cond
+    ((atom tbl) nil)
+    ((equal (nth 0 (car tbl)) fid) (ft-remove fid (cdr tbl)))
+    (t (cons (car tbl) (ft-remove fid (cdr tbl))))))
+
+(defun ft-register (tbl fid trace-ctx)
+  "Register a forked CL fiber/task in the active table without duplicate entries."
+  (declare (xargs :guard (and (ft-table-p tbl) (posp fid) (ert-trace-ctx-p trace-ctx))
+                  :verify-guards t))
+  (if (ft-find fid tbl)
+      tbl
+    (cons (list fid :ready 0 trace-ctx) tbl)))
+
+(defun ft-update (tbl fid status pending-op-id)
+  "Update status and active Rust `pending-op-id` of fiber `fid`, preserving its W3C trace context."
+  (declare (xargs :guard (and (ft-table-p tbl) (posp fid) (ft-status-p status) (natp pending-op-id))
+                  :verify-guards t))
+  (cond
+    ((atom tbl) nil)
+    ((equal (nth 0 (car tbl)) fid)
+     (cons (list fid status pending-op-id (nth 3 (car tbl)))
+           (ft-update (cdr tbl) fid status pending-op-id)))
+    (t (cons (car tbl) (ft-update (cdr tbl) fid status pending-op-id)))))
+
+(defun ft-complete (tbl fid)
+  "Atomically remove completed/interrupted fiber `fid` from the active table."
+  (declare (xargs :guard (and (ft-table-p tbl) (posp fid)) :verify-guards t))
+  (ft-remove fid tbl))
+
+(defun ft-shutdown (tbl)
+  "Drain all active fiber entries on scheduler shutdown."
+  (declare (xargs :guard (ft-table-p tbl) :verify-guards t)
+           (ignore tbl))
+  nil)

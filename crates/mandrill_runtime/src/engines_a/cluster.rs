@@ -250,7 +250,10 @@ pub struct ClusterHandle {
 
 impl ClusterHandle {
     /// Prepare a self-contained regional cluster store, activation fence table, and runner memory.
-    pub(crate) fn create(shard_count: u32) -> BridgeResult<Self> {
+    pub(crate) fn create(
+        alloc: effect::memory::RegionAllocator<'static>,
+        shard_count: u32,
+    ) -> BridgeResult<Self> {
         if shard_count == 0 || shard_count > MAX_SHARD_COUNT {
             return Err((
                 MandrillStatus::InvalidConfig,
@@ -280,8 +283,12 @@ impl ClusterHandle {
             .saturating_add(max_pending.get())
             .saturating_add(96);
         let demand = exact_payload_demand(payload, allocs, BASE_ALIGNMENT).map_err(map_mem)?;
-        let prepared =
-            prepare_engine_region(CLUSTER_REGION, demand, "cluster region preparation refused")?;
+        let prepared = prepare_engine_region(
+            alloc,
+            CLUSTER_REGION,
+            demand,
+            "cluster region preparation refused",
+        )?;
         let reserved_bytes = u64::try_from(prepared.report().reserved.get()).unwrap_or(u64::MAX);
         let store = cluster! {
             memory: &prepared,

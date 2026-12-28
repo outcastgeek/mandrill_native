@@ -19,15 +19,12 @@ use crate::engines_b_abi::{
     MandrillEnginesBStats, MandrillHydrationPolicy, MandrillRpcEnvelopeKind,
     MandrillRpcEnvelopeMeta,
 };
-use crate::ffi::{BridgeResult, map_memory_status};
-use crate::memory::{BASE_ALIGNMENT, align_up_usize, root_control_bytes};
+use crate::ffi::BridgeResult;
+pub use crate::memory::exact_payload_demand as exact_region_demand;
+use crate::memory::prepare_subregion_with_alloc;
 use crate::runtime::MandrillRuntimeInner;
-use effect::memory::{
-    Bytes, MemoryError, MemoryPlan, MemoryPolicy, MetadataLock, Partition, PreparedMemory,
-    RegionId,
-};
-use effect_server::partition_demand::{PartitionDemand, sequential_allocation_charge};
-use std::alloc::{Layout, System};
+use effect::memory::{MemoryPolicy, MetadataLock, PreparedMemory, RegionAllocator, RegionId};
+use effect_server::partition_demand::PartitionDemand;
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -73,53 +70,24 @@ pub fn decode_hex(s: &str) -> Result<Vec<u8>, MandrillStatus> {
     Ok(out)
 }
 
-/// Compute exact worst-case regional partition demand from `crates/effect` payload bytes
-/// and regional allocation count using `effect_server::partition_demand::sequential_allocation_charge`.
-pub fn exact_region_demand(
-    payload: Bytes,
-    allocs: usize,
-    max_align: usize,
-) -> Result<PartitionDemand, MemoryError> {
-    let align = max_align.max(BASE_ALIGNMENT);
-    let unit_layout =
-        Layout::from_size_align(align, align).map_err(|_| MemoryError::InvalidLayout)?;
-    let per_alloc_overhead = sequential_allocation_charge(unit_layout)?.get();
-    let overhead = per_alloc_overhead
-        .checked_mul(allocs)
-        .ok_or(MemoryError::ArithmeticOverflow)?;
-    let bytes = payload.checked_add(Bytes::new(overhead))?;
-    Ok(PartitionDemand {
-        bytes,
-        alignment: align,
-        allocations: allocs,
-    })
-}
-
-/// Prepare a single-partition regional `PreparedMemory<'static>` under `MemoryPolicy::PreparedReuse`.
+/// Prepare a single-partition regional `PreparedMemory<'static>` carved strictly inside `alloc`.
 pub fn prepare_engine_region(
+    alloc: RegionAllocator<'static>,
     region: RegionId,
     demand: PartitionDemand,
 ) -> BridgeResult<PreparedMemory<'static>> {
-    let map_err = |e| (map_memory_status(e), "engines_b regional memory plan refused");
-    let align = demand.alignment.max(BASE_ALIGNMENT);
-    let part_bytes = align_up_usize(demand.bytes.get().max(align), align).map_err(map_err)?;
-    let ctrl = root_control_bytes(1, align).map_err(map_err)?;
-    let total = ctrl
-        .checked_add(part_bytes)
-        .and_then(|n| align_up_usize(n, align).ok())
-        .ok_or((MandrillStatus::InvalidConfig, "engines_b region total overflow"))?;
-    let parts = [Partition {
-        id: region,
-        capacity: Bytes::new(part_bytes),
-    }];
-    MemoryPlan::new(Bytes::new(total), &parts)
-        .and_then(|p| p.policy(MemoryPolicy::PreparedReuse).alignment(align))
-        .and_then(|p| p.prepare_in(System))
-        .map_err(map_err)
+    prepare_subregion_with_alloc(
+        alloc,
+        region,
+        demand,
+        MemoryPolicy::PreparedReuse,
+        "engines_b regional memory plan refused",
+    )
 }
 
 /// Runtime-owned registry for opt-in Group B `crates/effect` engine handles.
 pub struct EnginesBState {
+    pub(crate) alloc: RegionAllocator<'static>,
     next_handle: AtomicU64,
     total_reserved_bytes: AtomicU64,
     eventlogs: MetadataLock<BTreeMap<u64, eventlog::LiveEventLog>>,
@@ -127,17 +95,12 @@ pub struct EnginesBState {
     reactivities: MetadataLock<BTreeMap<u64, reactivity::LiveReactivity>>,
 }
 
-impl Default for EnginesBState {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl EnginesBState {
     /// Construct an empty zero-cost Group B state (allocates 0 bytes).
     #[must_use]
-    pub const fn new() -> Self {
+    pub const fn new(alloc: RegionAllocator<'static>) -> Self {
         Self {
+            alloc,
             next_handle: AtomicU64::new(1),
             total_reserved_bytes: AtomicU64::new(0),
             eventlogs: MetadataLock::new(BTreeMap::new()),
@@ -199,7 +162,11 @@ impl EnginesBState {
     // -----------------------------------------------------------------------
 
     pub(crate) fn eventlog_create(&self, max_events: usize) -> BridgeResult<u64> {
-        let live = eventlog::LiveEventLog::create(max_events)?;
+        let alloc = crate::memory::clone_region_alloc(
+            &self.alloc,
+            "eventlog allocator clone refused",
+        )?;
+        let live = eventlog::LiveEventLog::create(alloc, max_events)?;
         let reserved = live.reserved_bytes();
         let id = self.alloc_handle();
         self.eventlogs.with(|m| {
@@ -287,7 +254,11 @@ impl EnginesBState {
         max_payload_bytes: usize,
         max_inflight: usize,
     ) -> BridgeResult<u64> {
-        let live = rpc::LiveRpc::create(max_payload_bytes, max_inflight)?;
+        let alloc = crate::memory::clone_region_alloc(
+            &self.alloc,
+            "rpc allocator clone refused",
+        )?;
+        let live = rpc::LiveRpc::create(alloc, max_payload_bytes, max_inflight)?;
         let reserved = live.reserved_bytes();
         let id = self.alloc_handle();
         self.rpcs.with(|m| {
@@ -368,7 +339,11 @@ impl EnginesBState {
     // -----------------------------------------------------------------------
 
     pub(crate) fn reactivity_create(&self, max_keys: usize, max_depth: usize) -> BridgeResult<u64> {
-        let live = reactivity::LiveReactivity::create(max_keys, max_depth)?;
+        let alloc = crate::memory::clone_region_alloc(
+            &self.alloc,
+            "reactivity allocator clone refused",
+        )?;
+        let live = reactivity::LiveReactivity::create(alloc, max_keys, max_depth)?;
         let reserved = live.reserved_bytes();
         let id = self.alloc_handle();
         self.reactivities.with(|m| {

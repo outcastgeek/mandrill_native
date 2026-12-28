@@ -336,7 +336,11 @@ fn build_rpc_capacities(
 
 impl LiveRpc {
     /// Allocate and seal a dedicated regional `PreparedMemory` for bounded RPC wire + exchanges.
-    pub fn create(max_payload_bytes: usize, max_inflight: usize) -> BridgeResult<Self> {
+    pub fn create(
+        alloc: effect::memory::RegionAllocator<'static>,
+        max_payload_bytes: usize,
+        max_inflight: usize,
+    ) -> BridgeResult<Self> {
         let caps = build_rpc_capacities(max_payload_bytes, max_inflight)?;
         let map_mem = |e| (map_memory_status(e), "rpc regional demand failed");
         let raw_payload = caps
@@ -351,7 +355,7 @@ impl LiveRpc {
         let total_demand = exact_region_demand(raw_payload, caps.allocs, BASE_ALIGNMENT)
             .and_then(|d| d.checked_add(frame_pool_demand(WIRE_FRAME_COUNT, caps.frame_layout)?))
             .map_err(map_mem)?;
-        let prepared = prepare_engine_region(RPC_REGION, total_demand)?;
+        let prepared = prepare_engine_region(alloc, RPC_REGION, total_demand)?;
         let frames = prepared
             .frames(RPC_REGION, WIRE_FRAME_COUNT, caps.frame_layout)
             .map_err(map_mem)?;

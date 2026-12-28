@@ -17,9 +17,16 @@
   (:settings
     :sql-tx-mode :concurrent
     :app-name    "mer_traversal_cms")
+  (:server
+    :protocols        :http1-and-2
+    :drain-timeout-ms (eff:ms 2 s))
+  (:html
+    :max-concurrent-streams 4
+    :max-chunk-bytes        (bytes 32 kb))
   (:telemetry
     :service-name     "mer-traversal-cms"
-    :log-filter       "warn,effect_server=info,effect_sql=info,effect_cms=info"
+    :log-filter       "warn,mer_traversal_cms=info"
+    :console-output   True
     :trace-event-ring False
     :exporter         :ring-only)
   (:db

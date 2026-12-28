@@ -89,11 +89,24 @@
    #:redact-record-atomic
    #:metric-latency-exact
    #:metric-admit-descriptor-series
+   #:tp-otlp-signal-p
+   #:tp-otlp-endpoint-valid-p
+   #:validate-otlp-exporter-endpoint
+   #:tp-otlp-signal-path
    ;; Domain 15: Universal EventRing in-flight tracking & trace correlation kernel
    #:ert-subsystem-p
    #:ert-trace-ctx-p
    #:make-ert-trace-ctx
    #:ert-trace-hi
+   #:ft-status-p
+   #:ft-entry-p
+   #:ft-table-p
+   #:ft-find
+   #:ft-remove
+   #:ft-register
+   #:ft-update
+   #:ft-complete
+   #:ft-shutdown
    #:ert-trace-lo
    #:ert-span-id
    #:ert-event-trace-ctx
@@ -391,6 +404,8 @@
    #:html-sec-shadow-mode-valid-p
    #:hsusp-chunk-slot-demand
    #:hsusp-fault-isolates-p
+   #:html-runtime-config-valid-p
+   #:validate-html-runtime-config
    ;; Domain 22 (Part 2): Full `crates/effect_cms` temporal, access, validation, attachment & SEO kernel
    #:cms-tmp-upcoming
    #:cms-tmp-active
@@ -464,7 +479,26 @@
    #:eng-reactivity-depth-valid-p
    #:eng-hydration-policy-valid-p
    #:eng-schedule-attempt-allowed-p
-   #:eng-optin-zero-cost-p))
+   #:eng-optin-zero-cost-p
+   ;; Domain 24: Fiber-Local Active Span Context Stack kernel
+   #:fsc-u64-limit
+   #:fsc-entry-p
+   #:make-fsc-entry
+   #:fsc-entry-handle
+   #:fsc-entry-trace-hi
+   #:fsc-entry-trace-lo
+   #:fsc-entry-span-id
+   #:fsc-entry-traceparent
+   #:fsc-stack-p
+   #:fsc-push
+   #:fsc-pop
+   #:fsc-current
+   #:fsc-active-trace-ids
+   #:fsc-resolve-parent-traceparent
+   #:fsc-fork-snapshot
+   #:fsc-exit-kind-p
+   #:fsc-span-end-status
+   #:fsc-bracket-step))
 
 #-acl2
 (cl:in-package #:mandrill-formal-kernels)
@@ -479,6 +513,7 @@
   (cl:defmacro defthmd (cl:&rest args) (cl:declare (cl:ignore args)) '(cl:progn))
   (cl:defmacro verify-guards (cl:&rest args) (cl:declare (cl:ignore args)) '(cl:progn))
   (cl:defmacro mbe (cl:&key logic exec) (cl:declare (cl:ignore logic)) exec)
+  (cl:defmacro mbt (x) x)
   (cl:defun natp (x) (cl:and (cl:integerp x) (cl:>= x 0)))
   (cl:defun posp (x) (cl:and (cl:integerp x) (cl:> x 0)))
   (cl:defun nfix (x) (cl:if (cl:and (cl:integerp x) (cl:>= x 0)) x 0))

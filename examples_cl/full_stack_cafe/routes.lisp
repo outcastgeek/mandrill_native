@@ -20,9 +20,19 @@
   (:settings
     :sql-tx-mode :concurrent
     :app-name    "full_stack_cafe")
+  (:server
+    :protocols         :http1-and-2
+    :drain-timeout-ms  (eff:ms 2 s)
+    :ws-max-frame-bytes (bytes 64 kb))
+  (:html
+    :max-concurrent-streams 4
+    :max-prefix-bytes       (bytes 64 kb)
+    :max-suffix-bytes       (bytes 32 kb)
+    :max-chunk-bytes        (bytes 64 kb))
   (:telemetry
     :service-name     "full-stack-cafe"
-    :log-filter       "warn,effect_server=info,effect_sql=info,effect_server_identity=info"
+    :log-filter       "warn,full_stack_cafe=info"
+    :console-output   True
     :trace-event-ring False
     :log-routing      :native-events-as-logs
     :exporter         :ring-only)

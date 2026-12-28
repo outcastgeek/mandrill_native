@@ -882,7 +882,7 @@
     (t
      (error "db-find-or-404 expects `(db-find-or-404 req q :param v :not-found msg)` or `(db-find-or-404 req q params msg)`, got ~S" args))))
 
-;;; 2e. Effect Verification Check Macro (`mer/dsl:def-effect-check`) ----------
+;;; 2e. Effect Verification Check Macro (`mer-testing:def-effect-check`) ------
 
 (eval-when (:compile-toplevel :load-toplevel :execute)
   (defparameter *check-lift-skip-heads*
@@ -902,7 +902,8 @@
       "QUEUE-NEW" "QUEUE-OFFER" "QUEUE-TAKE"
       "WATCH-NEW" "WATCH-SEND" "WATCH-BORROW" "WATCH-CHANGED"
       "SUB-REF-NEW" "SUB-REF-GET" "SUB-REF-MODIFY" "SUB-REF-CHANGES"
-      "IDENTITY-CHECK-PERMISSION"))
+      "IDENTITY-CHECK-PERMISSION"
+      "LOG!" "METRIC!" "CURRENT-SPAN"))
 
   (defun %should-check-lift-p (expr)
     (cond
@@ -950,23 +951,42 @@
         (:result `(effect:result-err->string ,expr))
         (otherwise `(mer/dsl::%check-lift ,expr)))))
 
+  (defun %transform-with-span-form (form)
+    (let* ((span-name (second form))
+           (rest (cddr form))
+           (kw-opts nil))
+      (loop while (and rest (consp (cdr rest))
+                       (member (first rest) '(:kind :level :parent :attrs) :test #'eq))
+            do (push (pop rest) kw-opts)
+               (push (pop rest) kw-opts))
+      `(effect-otel:with-span ,span-name
+         ,@(nreverse kw-opts)
+         ,@(mapcar #'%transform-check-step rest))))
+
   (defun %transform-check-step (step)
     (cond
       ((and (consp step) (symbolp (first step))
             (string-equal (symbol-name (first step)) "LET"))
        step)
+      ((and (consp step) (eq (first step) 'effect-otel:with-span) (consp (cdr step)))
+       (%transform-with-span-form step))
       ((and (consp step) (>= (length step) 3) (symbolp (second step))
             (string= (symbol-name (second step)) "<-"))
        (let ((rhs (third step)))
          `(,(first step) ,(second step)
-           ,(if (%should-check-lift-p rhs) (%wrap-check-lift rhs) rhs))))
+           ,(cond
+              ((and (consp rhs) (eq (first rhs) 'effect-otel:with-span) (consp (cdr rhs)))
+               (%transform-with-span-form rhs))
+              ((%should-check-lift-p rhs) (%wrap-check-lift rhs))
+              (t rhs)))))
       ((%should-check-lift-p step)
        (%wrap-check-lift step))
       (t step))))
 
-(effect-internal:defmacro! mer/dsl:def-effect-check (name params &body clauses-and-body)
-  "Define a typed Coalton smoke/integration check returning `(Effect MerEnv String Unit)` with
-   implicit `do` that automatically lifts `HasErrorMessage` `Effect`s and `Result`s via `check-lift`:
+(effect-internal:defmacro! mer-testing:def-effect-check (name params &body clauses-and-body)
+  "Define a typed Coalton smoke/integration check in `#:mer-testing` returning
+   `(Effect MerEnv String Unit)` with implicit `do` that automatically lifts
+   `HasErrorMessage` `Effect`s and `Result`s via `mer/dsl::%check-lift`:
      (def-effect-check verify-auth ((budget :raw))
        (pol <- (mer:identity-security-policy-from-budget budget))
        (uid <- (id:identity-signup \"a@b.test\" \"StrongPass123!\" (budget-cap :identity *app*)))

@@ -235,6 +235,37 @@ fn allowed_block_on_site(local_crate: &str, caller_path: &str) -> bool {
     }
 }
 
+/// Exact audited `std::alloc::System` sites in `mandrill_runtime`.
+/// ZERO sidecar OS allocations are permitted outside the single root composition root in `memory.rs`.
+fn allowed_system_allocator_site(local_crate: &str, caller_path: &str) -> bool {
+    local_crate == "mandrill_runtime"
+        && matches!(
+            caller_path,
+            "memory::prepare_runtime_memory_with_policy"
+                | "memory::root_control_bytes"
+                | "memory::compute_foundation_demand_with_policy"
+        )
+}
+
+/// Exact audited `MemoryPlan::{new, prepare_in}` and `RegionAllocator::fresh_partition_capacity`
+/// single-source sites in `mandrill_runtime` (strictly inside `memory.rs`).
+fn allowed_memory_plan_site(local_crate: &str, item_name: &str, caller_path: &str) -> bool {
+    if local_crate != "mandrill_runtime" {
+        return true;
+    }
+    match item_name {
+        "prepare" => false, // UNCONDITIONALLY FORBIDDEN (allocates unbudgeted sidecar from GLOBAL)
+        "prepare_in" => matches!(
+            caller_path,
+            "memory::prepare_runtime_memory_with_policy"
+                | "memory::prepare_subregion_with_alloc"
+                | "memory::prepare_subregion_exact_bytes_with_alloc"
+        ),
+        "new" | "fresh_partition_capacity" => caller_path.starts_with("memory::"),
+        _ => true,
+    }
+}
+
 /// Exact audited raw `tracing::event!` diagnostic sites (ZERO in `mandrill_runtime`).
 fn allowed_raw_tracing_site(local_crate: &str, _caller_path: &str) -> bool {
     matches!(local_crate, "effect_tracing_bridge")
@@ -323,6 +354,24 @@ fn classify_forbidden_type(full_path: &str) -> Option<&'static str> {
 
 fn check_adt_type(cx: &LateContext<'_>, local_crate: &str, caller: DefId, span: Span, adt_id: DefId) {
     let full = full_def_path(cx.tcx, adt_id);
+    if local_crate == "mandrill_runtime"
+        && (full == "std::alloc::System" || full.ends_with("::alloc::System"))
+    {
+        let caller_path = def_path(cx.tcx, caller);
+        if !allowed_system_allocator_site(local_crate, &caller_path) {
+            cx.emit_span_lint(
+                BRIDGE_BYPASS_API,
+                span,
+                rustc_errors::DiagDecorator(|diag| {
+                    diag.primary_message(format!(
+                        "`mandrill_runtime` must not reference `std::alloc::System` outside root composition (`{caller_path}`)"
+                    ));
+                    diag.help("carve sub-regions strictly inside the runtime's budgeted root `PreparedMemory` via `crate::memory::prepare_subregion_*` and `RegionAllocator<'static>`");
+                }),
+            );
+        }
+        return;
+    }
     let Some(kind) = classify_forbidden_type(&full) else {
         return;
     };
@@ -508,6 +557,50 @@ impl<'tcx> LateLintPass<'tcx> for BridgeBoundary {
 
         let full = full_def_path(cx.tcx, callee_id);
         let caller_path = def_path(cx.tcx, owner);
+
+        // 1b. Forbid unbudgeted `std::alloc::System`, `MemoryPlan::prepare` (GLOBAL sidecar),
+        // sidecar `MemoryPlan::prepare_in` / `MemoryPlan::new`, and duplicate
+        // `RegionAllocator::fresh_partition_capacity` math outside `memory.rs` in `mandrill_runtime`.
+        if local_name == "mandrill_runtime" {
+            if (full == "std::alloc::System" || full.ends_with("::alloc::System"))
+                && !allowed_system_allocator_site(local_name, &caller_path)
+            {
+                cx.emit_span_lint(
+                    BRIDGE_BYPASS_API,
+                    span,
+                    rustc_errors::DiagDecorator(|diag| {
+                        diag.primary_message(format!(
+                            "`mandrill_runtime` must not use `std::alloc::System` outside root composition (in `{caller_path}`)"
+                        ));
+                        diag.help("carve sub-regions strictly inside the runtime's budgeted root `PreparedMemory` via `crate::memory::prepare_subregion_*` and `RegionAllocator<'static>`");
+                    }),
+                );
+                return;
+            }
+            if cx.tcx.crate_name(callee_id.krate).as_str() == "effect" {
+                let item = cx.tcx.item_name(callee_id);
+                let item_name = item.as_str();
+                let is_plan_op = matches!(item_name, "prepare" | "prepare_in" | "new")
+                    && full.contains("MemoryPlan");
+                let is_fresh_cap = item_name == "fresh_partition_capacity"
+                    && full.contains("RegionAllocator");
+                if (is_plan_op || is_fresh_cap)
+                    && !allowed_memory_plan_site(local_name, item_name, &caller_path)
+                {
+                    cx.emit_span_lint(
+                        BRIDGE_BYPASS_API,
+                        span,
+                        rustc_errors::DiagDecorator(|diag| {
+                            diag.primary_message(format!(
+                                "`mandrill_runtime` bypassed single-source regional budgeting via `{full}` (in `{caller_path}`)"
+                            ));
+                            diag.help("use `crate::memory::{exact_payload_demand, prepare_subregion_with_alloc, prepare_subregion_exact_bytes_with_alloc, prepare_subregion_in, prepare_subregion_exact_bytes}` with `RegionAllocator<'static>` (ZERO `MemoryPlan::prepare` / `System` sidecars or duplicate demand math)");
+                        }),
+                    );
+                    return;
+                }
+            }
+        }
 
         // 2. Forbid unframed `Effect::run` / `Effect::run_cancellable` (even inside `effect! { run; ... }`).
         if full == "effect::program::<impl effect::program::Effect<A, E, R>>::run"

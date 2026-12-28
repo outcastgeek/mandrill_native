@@ -112,13 +112,19 @@
        (write-borrowed-slice! slice-ptr (cffi:null-pointer) 0)
        nil))))
 
+(defconstant +resizable-out-max-retries+ 3
+  "Bounded retry count for live concurrent two-phase output snapshots whose byte length can grow between probe and read.")
+
+(defconstant +resizable-out-concurrent-headroom+ 256
+  "Extra foreign scratch bytes added on retry when a concurrent live snapshot grows between two-phase calls.")
+
 (defun call-with-resizable-out (initial-capacity decoder fn)
-  "Invoke `(FN out-ptr out-cap out-len-ptr)`; retry once with exact `*out_len` on underbudget.
-Validates the two-phase retry contract with ACL2 Domain 9 `mandrill-formal-kernels:write-out-bytes-step`."
+  "Invoke `(FN out-ptr out-cap out-len-ptr)`; retry with `*out_len` (+ bounded headroom on concurrent growth) on underbudget.
+Validates every two-phase retry step with ACL2 Domain 9 `mandrill-formal-kernels:write-out-bytes-step`."
   (declare (type function decoder fn))
   (cffi:with-foreign-object (out-len-ptr 'mandrill-usize)
     (let ((cap (or initial-capacity 0))
-          (retries-left 1))
+          (retries-left +resizable-out-max-retries+))
       (loop
         (setf (cffi:mem-ref out-len-ptr 'mandrill-usize) 0)
         (multiple-value-bind (status value needed)
@@ -132,11 +138,22 @@ Validates the two-phase retry contract with ACL2 Domain 9 `mandrill-formal-kerne
              (return (values status value)))
             ((and (plusp retries-left)
                   (= status +mandrill-status-memory-underbudget+)
+                  (integerp needed)
+                  (>= needed 0)
+                  (integerp cap)
+                  (>= cap 0)
                   (eq (first (mandrill-formal-kernels:write-out-bytes-step
                               needed (plusp cap) cap t))
-                      :memory-underbudget))
-             (decf retries-left)
-             (setf cap needed))
+                      :memory-underbudget)
+                  (let ((driver (mandrill-formal-kernels:two-phase-read-driver needed cap)))
+                    (and (eq (first driver) :ok)
+                         (> (second driver) 1)
+                         (eql (third driver) needed))))
+             (let ((concurrent-growth-p (< retries-left +resizable-out-max-retries+)))
+               (decf retries-left)
+               (setf cap (if concurrent-growth-p
+                             (+ needed +resizable-out-concurrent-headroom+)
+                             needed))))
             (t
              (return (values status nil)))))))))
 

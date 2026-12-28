@@ -20,11 +20,12 @@ use crate::html::HtmlState;
 use crate::http::ServerState;
 use crate::identity::IdentityState;
 use crate::memory::{
-    EventRingShape, REGION_EVENT_RING, REGION_RAYON, REGION_TOKIO, RuntimePolicy,
-    aws_lc_allocation_calls, compute_foundation_demand_with_policy, memory_report_to_abi,
-    memory_usage_to_abi, prepare_runtime_memory_with_policy, process_region_usage,
-    program_allocator_usage, program_allocator_usage_to_abi, run_frames_usage_to_abi,
-    run_frames_work_count, run_frames_work_layout, runtime_region_from_index,
+    EventRingShape, REGION_EVENT_RING, REGION_OTEL, REGION_RAYON, REGION_SERVER, REGION_TOKIO,
+    REGION_TRACING, RuntimePolicy, aws_lc_allocation_calls,
+    compute_foundation_demand_with_policy, memory_report_to_abi, memory_usage_to_abi,
+    prepare_runtime_memory_with_policy, process_region_usage, program_allocator_usage,
+    program_allocator_usage_to_abi, run_frames_usage_to_abi, run_frames_work_count,
+    run_frames_work_layout, runtime_region_from_index,
 };
 use crate::memory_pools::MemoryPoolsState;
 use crate::otel::{OtelState, prepare_tracing_foundation};
@@ -360,6 +361,7 @@ pub struct MandrillRuntimeEnv {
     pub(crate) op_cancellations: MetadataLock<FixedIndex<'static, u64, Cancellation>>,
     pub(crate) deadlines: MetadataLock<FixedIndex<'static, u64, PreparedTokioDeadline>>,
     pub(crate) next_deadline_seq: AtomicU64,
+    pub(crate) next_actor_seq: AtomicU64,
     pub(crate) runtime_instance_id: u64,
     pub(crate) logger: Logger,
     pub(crate) tracer: Tracer,
@@ -398,6 +400,13 @@ pub struct OpEnv {
 }
 
 impl MandrillRuntimeEnv {
+    /// Allocate a non-colliding background actor op ID for `EventRing::inflight`.
+    #[must_use]
+    pub(crate) fn next_actor_op_id(&self) -> u64 {
+        let seq = self.next_actor_seq.fetch_add(1, Ordering::Relaxed);
+        crate::event_ring::EFFECT_ACTOR_OP_BASE | (seq & 0x0FFF_FFFF_FFFF_FFFF)
+    }
+
     /// Return whether cooperative runtime shutdown has been requested.
     #[must_use]
     pub(crate) fn is_shutdown_requested(&self) -> bool {
@@ -458,8 +467,9 @@ impl MandrillRuntimeEnv {
         match cloned {
             Some(Ok(cancel)) => {
                 let _ = cancel.request();
-                self.event_ring
-                    .emit_ring_debug(&format!("event_ring op_cancel requested op_id={op_id}"));
+                self.event_ring.emit_ring_trace_if_enabled(0, 0, 0, || {
+                    format!("event_ring op_cancel requested op_id={op_id}")
+                });
                 Ok(())
             }
             Some(Err(mem)) => Err((map_memory_status(mem), "op cancellation clone refused")),
@@ -823,9 +833,12 @@ impl MandrillRuntimeEnv {
             .cancellation
             .try_clone()
             .map_err(map_memory_status)?;
-        self.tasks
-            .runtime()
-            .block_on(timeout_on_clock(&self.prepared_clock, limit, cancel, future))
+        let dispatch = self.dispatch_slot.as_dispatch();
+        with_tracing_default(&dispatch, || {
+            self.tasks
+                .runtime()
+                .block_on(timeout_on_clock(&self.prepared_clock, limit, cancel, future))
+        })
     }
 }
 
@@ -865,7 +878,7 @@ pub struct MandrillRuntimeInner {
     pub(crate) env: Arc<MandrillRuntimeEnv>,
     pub(crate) effect_ops: EffectOpsState,
     pub(crate) effect_concurrency: EffectConcurrencyState,
-    pub(crate) effect_transport: EffectTransportState,
+    pub(crate) effect_transport: Arc<EffectTransportState>,
     pub(crate) engines_a: EnginesAState,
     pub(crate) engines_b: EnginesBState,
     pub(crate) memory_pools: MemoryPoolsState,
@@ -888,7 +901,20 @@ fn spawn_os_signal_canceller(env: &Arc<MandrillRuntimeEnv>, sleep_frames: FrameP
         return;
     };
     let env_task = Arc::clone(env);
+    let inflight = crate::event_ring::InFlightGuard::begin_actor(
+        Arc::clone(env),
+        crate::event_ring::InFlightMeta {
+            op_id: env.next_actor_op_id(),
+            subsystem: "runtime",
+            label: "os_signal_canceller",
+            resource_id: 0,
+            trace_id_hi: 0,
+            trace_id_lo: 0,
+            span_id: 0,
+        },
+    );
     env.spawn_tracked_task(async move {
+        let _inflight = inflight;
         while !stop.is_requested() && !env_task.is_shutdown_requested() {
             if OS_SIGNAL_RECEIVED.swap(false, Ordering::AcqRel) {
                 env_task.shutdown_requested.store(true, Ordering::Release);
@@ -1070,6 +1096,7 @@ impl MandrillRuntimeInner {
             op_cancellations: MetadataLock::new(tb.op_cancellations),
             deadlines: MetadataLock::new(tb.deadlines),
             next_deadline_seq: AtomicU64::new(1),
+            next_actor_seq: AtomicU64::new(1),
             runtime_instance_id,
             logger,
             tracer,
@@ -1096,6 +1123,26 @@ impl MandrillRuntimeInner {
         tracing_foundation: Option<crate::otel::TracingFoundation>,
         dispatch_slot: SharedDispatch,
     ) -> BridgeResult<Box<Self>> {
+        let map_mem = |e: MemoryError| (map_memory_status(e), "subsystem allocator binding refused");
+        let event_ring_alloc = memory.allocator(REGION_EVENT_RING).map_err(map_mem)?;
+        let transport_region = if cfg.server_bytes > 0 {
+            REGION_SERVER
+        } else {
+            REGION_EVENT_RING
+        };
+        let transport_alloc = memory.allocator(transport_region).map_err(map_mem)?;
+        let otel_alloc = if cfg.otel_bytes > 0 {
+            Some(memory.allocator(REGION_OTEL).map_err(map_mem)?)
+        } else if cfg.tracing_bytes > 0 {
+            Some(memory.allocator(REGION_TRACING).map_err(map_mem)?)
+        } else {
+            None
+        };
+        let effect_transport = Arc::new(EffectTransportState::new(
+            Arc::clone(&env),
+            transport_alloc,
+            otel_alloc,
+        ));
         let server = ServerState::new(Arc::clone(&env));
         let web = Arc::new(WebState::new(Arc::clone(&env)));
         let html = Arc::new(HtmlState::new(Arc::clone(&env)));
@@ -1105,6 +1152,7 @@ impl MandrillRuntimeInner {
             &memory,
             crate::otel::OtelPrepareArgs {
                 env: Arc::clone(&env),
+                effect_transport: Arc::clone(&effect_transport),
                 otel_bytes: cfg.otel_bytes,
                 tracing_bytes: cfg.tracing_bytes,
                 diagnostic_capacity: cfg.diagnostic_capacity,
@@ -1112,26 +1160,34 @@ impl MandrillRuntimeInner {
                 dispatch_slot,
             },
         )?);
-        let otel_for_ring = Arc::clone(&otel);
-        env.event_ring.set_trace_emitter(Some(Arc::new(move |target, msg| {
-            otel_for_ring.emit_internal_debug(target, msg);
-        })));
+        env.event_ring.set_trace_emitter(Some(otel.ring_trace_emitter()));
         let cms = Arc::new(CmsState::new(Arc::clone(&env), Arc::clone(&html), cfg.cms_bytes));
         let web_hooks: Arc<dyn crate::http::WebRequestHooks> = web.clone();
         server.set_web_hooks(web_hooks);
         let html_writer: Arc<dyn crate::web::HtmlTextWriter> = html.clone();
         web.set_html_writer(html_writer);
-        let effect_transport = EffectTransportState::new(Arc::clone(&env));
+        let ops_alloc = crate::memory::clone_region_alloc(
+            &event_ring_alloc,
+            "effect_ops allocator clone refused",
+        )?;
+        let conc_alloc = crate::memory::clone_region_alloc(
+            &event_ring_alloc,
+            "effect_concurrency allocator clone refused",
+        )?;
+        let engines_a_alloc = crate::memory::clone_region_alloc(
+            &event_ring_alloc,
+            "engines_a allocator clone refused",
+        )?;
         Ok(Box::new(Self {
             config: *cfg,
             memory,
             regions,
             env,
-            effect_ops: EffectOpsState::new(),
-            effect_concurrency: EffectConcurrencyState::new(),
+            effect_ops: EffectOpsState::new(ops_alloc)?,
+            effect_concurrency: EffectConcurrencyState::new(conc_alloc),
             effect_transport,
-            engines_a: EnginesAState::new(),
-            engines_b: EnginesBState::new(),
+            engines_a: EnginesAState::new(engines_a_alloc),
+            engines_b: EnginesBState::new(event_ring_alloc),
             memory_pools: MemoryPoolsState::new(),
             test_clocks: PreparedTestClockState::new(),
             server,
@@ -1454,7 +1510,10 @@ impl MandrillRuntimeInner {
             )
         })?;
         for ev in out.iter().take(count) {
-            if ev.op_id != 0 && ev.kind != MandrillEventKind::CmsCapabilityCall as u32 {
+            if ev.op_id != 0
+                && ev.kind != MandrillEventKind::CmsCapabilityCall as u32
+                && ev.kind != MandrillEventKind::OtelExportRequest as u32
+            {
                 self.env.unregister_op_cancellation(ev.op_id);
             }
         }
@@ -1677,9 +1736,9 @@ impl MandrillRuntimeInner {
         self.cms.shutdown();
         self.html.shutdown();
         self.identity.shutdown();
+        self.effect_transport.shutdown();
         self.otel.shutdown();
         self.sql.shutdown();
-        self.effect_transport.shutdown();
         self.engines_a.shutdown();
         self.engines_b.shutdown();
         self.effect_concurrency.shutdown();

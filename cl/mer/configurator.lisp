@@ -94,7 +94,7 @@
                         tweens-ordered derivers-ordered routes views renderers subscribers
                         static-views cms-extensions settings
                         web-config vite-manifest i18n-catalog i18n-locales probes metrics
-                        telemetry-config traverser root-context
+                        telemetry-config server-config html-config traverser root-context
                         exception-views request-methods websockets introspector)))
     (name nil :type symbol)
     (budget-plist nil)
@@ -122,6 +122,8 @@
     (probes nil :type list)
     (metrics nil :type list)
     (telemetry-config nil :type list)
+    (server-config nil :type list)
+    (html-config nil :type list)
     (traverser nil)
     (root-context nil)
     (exception-views nil :type list)
@@ -353,6 +355,8 @@
     (i18n-route-param nil) (i18n-locales nil :type list)
     (probes nil :type list) (metrics nil :type list)
     (telemetry-config nil :type list)
+    (server-config nil :type list)
+    (html-config nil :type list)
     (traverser nil) (root-context nil)
     (exception-views nil :type list) (request-methods nil :type list) (websockets nil :type list)
     (directives-used nil :type list))
@@ -392,28 +396,308 @@
                :initial-value 0))
       (t (%config-error "Invalid :web :flags value ~S" raw-flags))))
 
+  (defun %normalize-comma-list-string (val context)
+    (cond
+      ((stringp val) val)
+      ((keywordp val) (string-upcase (symbol-name val)))
+      ((listp val)
+       (format nil "~{~A~^,~}"
+               (mapcar (lambda (x)
+                         (cond
+                           ((stringp x) x)
+                           ((keywordp x) (symbol-name x))
+                           (t (princ-to-string x))))
+                       val)))
+      (t (%config-error "~A expects a string or list of strings/keywords, got ~S" context val))))
+
+  (defun %maintenance-mode->code (kw)
+    (case kw
+      (:open      0)
+      (:read-only 1)
+      (:draining  2)
+      (otherwise (%config-error ":web :maintenance-mode must be :open, :read-only, or :draining, got ~S" kw))))
+
+  (defun %validate-loopback-bind-addr (addr)
+    (unless (and (stringp addr) (plusp (length addr)))
+      (%config-error ":web :prometheus-bind-addr must be a non-empty string, got ~S" addr))
+    (let* ((is-loopback
+             (or (and (>= (length addr) 10) (string= addr "127.0.0.1:" :end1 10))
+                 (and (>= (length addr) 6)  (string= addr "[::1]:" :end1 6))
+                 (and (>= (length addr) 10) (string-equal addr "localhost:" :end1 10))))
+           (colon-pos (position #\: addr :from-end t))
+           (port-str (when (and colon-pos (< (1+ colon-pos) (length addr)))
+                       (subseq addr (1+ colon-pos))))
+           (port (when (and port-str (every #'digit-char-p port-str))
+                   (ignore-errors (parse-integer port-str))))
+           (port-valid-p (and (integerp port) (>= port 1) (<= port 65535))))
+      (unless (mandrill-formal-kernels:validate-loopback-exposure-p
+               (not (null is-loopback)) (not (null port-valid-p)))
+        (%config-error ":web :prometheus-bind-addr ~S rejected by ACL2 Domain 19 loopback validator (must be 127.0.0.1:<port>, [::1]:<port>, or localhost:<port>)" addr))
+      addr))
+
   (defun %parse-web-config-clause (opts)
     (unless (evenp (length opts))
       (%config-error ":web expects a keyword plist, got ~S" opts))
-    (let ((flags 0) (hsts 0) (max-body 0) (csp "") (cors "") (static-dir "") (def-loc ""))
+    (let ((flags 0) (hsts 0) (has-hsts-max-age nil)
+          (max-body 0) (csp "") (cors "") (static-dir "") (def-loc "")
+          (hsts-include-subdomains nil) (hsts-preload nil)
+          (cors-credentials nil) (cors-methods "") (has-cors-methods nil)
+          (cors-headers "") (cors-max-age-secs 0)
+          (compression-level 0)
+          (maintenance-mode nil) (has-maintenance-mode nil)
+          (prometheus-bind-addr nil)
+          (has-policy-v2 nil) (has-cors-opts nil))
       (loop for (k v) on opts by #'cddr do
         (case k
           (:flags        (setf flags (%web-flags->bitmask v)))
-          (:hsts-max-age (setf hsts (%eval-comptime-data-expr v)))
+          (:hsts-max-age
+           (let ((n (%eval-comptime-data-expr v)))
+             (unless (and (integerp n) (>= n 0))
+               (%config-error ":web :hsts-max-age must be an integer >= 0, got ~S" v))
+             (setf hsts n has-hsts-max-age t)))
+          (:hsts-include-subdomains
+           (setf hsts-include-subdomains (effect-internal:opt-true-p v) has-policy-v2 t))
+          (:hsts-preload
+           (setf hsts-preload (effect-internal:opt-true-p v) has-policy-v2 t))
           (:max-body     (setf max-body (%eval-comptime-data-expr v)))
           (:csp
            (setf csp (if (and (consp v) (keywordp (first v)))
                          (effect-server-web::%compile-csp-plist v)
                          (%eval-comptime-data-expr v))))
           (:cors         (setf cors (%eval-comptime-data-expr v)))
+          (:cors-credentials
+           (setf cors-credentials (effect-internal:opt-true-p v) has-policy-v2 t has-cors-opts t))
+          (:cors-methods
+           (setf cors-methods (%normalize-comma-list-string (%eval-comptime-data-expr v) ":web :cors-methods")
+                 has-cors-methods t has-policy-v2 t has-cors-opts t))
+          (:cors-headers
+           (setf cors-headers (%normalize-comma-list-string (%eval-comptime-data-expr v) ":web :cors-headers")
+                 has-policy-v2 t has-cors-opts t))
+          (:cors-max-age-secs
+           (let ((n (%eval-comptime-data-expr v)))
+             (unless (and (integerp n) (>= n 0))
+               (%config-error ":web :cors-max-age-secs must be an integer >= 0, got ~S" v))
+             (setf cors-max-age-secs n has-policy-v2 t has-cors-opts t)))
+          (:compression-level
+           (let ((n (%eval-comptime-data-expr v)))
+             (unless (integerp n)
+               (%config-error ":web :compression-level must be an integer, got ~S" v))
+             (setf compression-level n has-policy-v2 t)))
+          (:maintenance-mode
+           (setf maintenance-mode (%maintenance-mode->code v) has-maintenance-mode t))
+          (:prometheus-bind-addr
+           (setf prometheus-bind-addr (%validate-loopback-bind-addr (%eval-comptime-data-expr v))))
           (:static-dir   (setf static-dir (%eval-comptime-data-expr v)))
           (:default-locale
            (setf def-loc (if (or (keywordp v) (and (stringp v) (plusp (length v))))
                              (effect-server-web:canonicalize-bcp47-keyword v)
                              (princ-to-string v))))
-          (otherwise (%config-error "Unknown :web option ~S (allowed: :flags :hsts-max-age :max-body :csp :cors :static-dir :default-locale)" k))))
-      (list :feature-flags flags :hsts-max-age-secs hsts :max-body-bytes max-body
-            :csp-policy csp :cors-origin cors :static-dir static-dir :default-locale def-loc)))
+          (otherwise (%config-error "Unknown :web option ~S (allowed: :flags :hsts-max-age :hsts-include-subdomains :hsts-preload :max-body :csp :cors :cors-credentials :cors-methods :cors-headers :cors-max-age-secs :compression-level :maintenance-mode :prometheus-bind-addr :static-dir :default-locale)" k))))
+      ;; ACL2 Domain 19 validation
+      (unless (mandrill-formal-kernels:web-feature-flags-valid-p flags)
+        (%config-error ":web :flags ~S rejected by ACL2 Domain 19 validator" flags))
+      (when (or hsts-include-subdomains hsts-preload (and has-hsts-max-age (> hsts 0)))
+        (unless (mandrill-formal-kernels:validate-hsts-policy-p
+                 hsts (not (null hsts-include-subdomains)) (not (null hsts-preload)))
+          (%config-error ":web HSTS policy (max-age=~D include-subdomains=~S preload=~S) rejected by ACL2 Domain 19 validator"
+                         hsts hsts-include-subdomains hsts-preload)))
+      (when has-cors-opts
+        (let* ((wild-origin (and (stringp cors) (not (null (search "*" cors)))))
+               (eff-methods (if has-cors-methods cors-methods "GET,HEAD,POST,PUT,PATCH,DELETE,OPTIONS"))
+               (methods-nonempty (plusp (length (string-trim '(#\Space #\Tab #\,) eff-methods))))
+               (wild-method (and (stringp cors-methods) (not (null (search "*" cors-methods)))))
+               (wild-header (and (stringp cors-headers) (not (null (search "*" cors-headers))))))
+          (unless (mandrill-formal-kernels:validate-cors-policy-p
+                   (not (null wild-origin))
+                   (not (null cors-credentials))
+                   (not (null methods-nonempty))
+                   (not (null wild-method))
+                   (not (null wild-header))
+                   nil
+                   cors-max-age-secs)
+            (%config-error ":web CORS policy rejected by ACL2 Domain 19 validator (credentials=~S origin=~S methods=~S headers=~S max-age=~D)"
+                           cors-credentials cors cors-methods cors-headers cors-max-age-secs))))
+      (when has-maintenance-mode
+        (unless (mandrill-formal-kernels:validate-maintenance-config-p
+                 maintenance-mode (effect:seconds 1 m))
+          (%config-error ":web :maintenance-mode ~S rejected by ACL2 Domain 19 validator" maintenance-mode)))
+      (append
+       (list :feature-flags flags :hsts-max-age-secs hsts :max-body-bytes max-body
+             :csp-policy csp :cors-origin cors :static-dir static-dir :default-locale def-loc)
+       (when has-policy-v2
+         (list :has-policy-v2 t
+               :hsts-include-subdomains (not (null hsts-include-subdomains))
+               :hsts-preload (not (null hsts-preload))
+               :cors-credentials (not (null cors-credentials))
+               :cors-methods cors-methods
+               :cors-headers cors-headers
+               :cors-max-age-secs cors-max-age-secs
+               :compression-level compression-level))
+       (when has-maintenance-mode
+         (list :maintenance-mode maintenance-mode))
+       (when prometheus-bind-addr
+         (list :prometheus-bind-addr prometheus-bind-addr)))))
+
+  (defun %parse-server-config-clause (opts)
+    "Parse and eagerly validate `(:server ...)` via ACL2 Domain 18 `validate-prepared-server-config`
+     and `validate-websocket-options`."
+    (unless (evenp (length opts))
+      (%config-error ":server expects a keyword plist, got ~S" opts))
+    (let ((protocols effect-server-internal:+mandrill-http-proto-http1-and-2+)
+          (has-h1-limits nil) (h1-max-headers 0) (h1-read-buf (mandrill-formal-kernels:srv-http1-min-read-buffer-bytes))
+          (has-h1-hdr-timeout nil) (h1-hdr-timeout-ms 0)
+          (has-h2-limits nil) (h2-max-hdr-list (effect:bytes 16 kb))
+          (h2-max-frame (mandrill-formal-kernels:srv-http2-min-frame-bytes))
+          (h2-stream-win (effect:bytes 64 kb)) (h2-conn-win (effect:bytes 64 kb))
+          (h2-max-send (effect:bytes 256 kb))
+          (has-first-head nil) (first-head-ms nil)
+          (has-idle nil) (idle-ms nil)
+          (body-frames 64) (body-chunk-bytes (effect:bytes 64 kb))
+          (drain-timeout-ms (effect:ms 2 s))
+          (has-overload nil) (overload-status 503)
+          (has-ws nil)
+          (ws-max-frame (effect:bytes 64 kb))
+          (ws-max-msg (effect:bytes 64 kb))
+          (ws-close-ms (effect:ms 2 s)))
+      (loop for (k v) on opts by #'cddr do
+        (case k
+          (:protocols
+           (setf protocols
+                 (case v
+                   (:http1        effect-server-internal:+mandrill-http-proto-http1+)
+                   (:http2        effect-server-internal:+mandrill-http-proto-http2+)
+                   (:http1-and-2  effect-server-internal:+mandrill-http-proto-http1-and-2+)
+                   (otherwise (%config-error ":server :protocols must be :http1, :http2, or :http1-and-2, got ~S" v)))))
+          (:h1-max-headers
+           (setf h1-max-headers (%eval-comptime-data-expr v) has-h1-limits t))
+          (:h1-read-buffer-bytes
+           (setf h1-read-buf (%eval-comptime-data-expr v) has-h1-limits t))
+          (:h1-header-timeout-ms
+           (setf h1-hdr-timeout-ms (%eval-comptime-data-expr v) has-h1-hdr-timeout t))
+          (:h2-max-header-list-bytes
+           (setf h2-max-hdr-list (%eval-comptime-data-expr v) has-h2-limits t))
+          (:h2-max-frame-bytes
+           (setf h2-max-frame (%eval-comptime-data-expr v) has-h2-limits t))
+          (:h2-stream-window-bytes
+           (setf h2-stream-win (%eval-comptime-data-expr v) has-h2-limits t))
+          (:h2-connection-window-bytes
+           (setf h2-conn-win (%eval-comptime-data-expr v) has-h2-limits t))
+          (:h2-max-send-buffer-bytes
+           (setf h2-max-send (%eval-comptime-data-expr v) has-h2-limits t))
+          (:first-head-timeout-ms
+           (setf first-head-ms (%eval-comptime-data-expr v) has-first-head t))
+          (:idle-timeout-ms
+           (setf idle-ms (%eval-comptime-data-expr v) has-idle t))
+          (:body-frames
+           (setf body-frames (%eval-comptime-data-expr v)))
+          (:body-chunk-bytes
+           (setf body-chunk-bytes (%eval-comptime-data-expr v)))
+          (:drain-timeout-ms
+           (let ((n (%eval-comptime-data-expr v)))
+             (unless (and (integerp n) (>= n 0))
+               (%config-error ":server :drain-timeout-ms must be an integer >= 0, got ~S" v))
+             (setf drain-timeout-ms n)))
+          (:overload-status
+           (setf overload-status (%eval-comptime-data-expr v) has-overload t))
+          (:ws-max-frame-bytes
+           (setf ws-max-frame (%eval-comptime-data-expr v) has-ws t))
+          (:ws-max-message-bytes
+           (setf ws-max-msg (%eval-comptime-data-expr v) has-ws t))
+          (:ws-close-timeout-ms
+           (let ((n (%eval-comptime-data-expr v)))
+             (unless (and (integerp n) (>= n 0))
+               (%config-error ":server :ws-close-timeout-ms must be an integer >= 0, got ~S" v))
+             (setf ws-close-ms n has-ws t)))
+          (otherwise
+           (%config-error "Unknown :server option ~S (allowed: :protocols :h1-max-headers :h1-read-buffer-bytes :h1-header-timeout-ms :h2-max-header-list-bytes :h2-max-frame-bytes :h2-stream-window-bytes :h2-connection-window-bytes :h2-max-send-buffer-bytes :first-head-timeout-ms :idle-timeout-ms :body-frames :body-chunk-bytes :drain-timeout-ms :overload-status :ws-max-frame-bytes :ws-max-message-bytes :ws-close-timeout-ms)" k))))
+      (let ((check (mandrill-formal-kernels:validate-prepared-server-config
+                    protocols
+                    has-h1-limits h1-max-headers h1-read-buf
+                    has-h1-hdr-timeout h1-hdr-timeout-ms
+                    has-h2-limits h2-max-hdr-list h2-max-frame h2-stream-win h2-conn-win h2-max-send
+                    nil 0 0
+                    first-head-ms idle-ms
+                    body-frames body-chunk-bytes
+                    0 0 0 0 0 0
+                    nil 0
+                    overload-status)))
+        (unless (eq (first check) :ok)
+          (%config-error ":server config rejected by ACL2 Domain 18 validator (~S)" (second check))))
+      (when has-ws
+        (let ((ws-check (mandrill-formal-kernels:validate-websocket-options
+                         (effect:bytes 64 kb) (effect:bytes 64 kb) (effect:bytes 256 kb)
+                         ws-max-frame ws-max-msg (effect:bytes 64 kb) nil)))
+          (unless (eq (first ws-check) :ok)
+            (%config-error ":server WebSocket options rejected by ACL2 Domain 18 validator (~S)" (second ws-check)))))
+      (list :protocols protocols
+            :has-http1-limits has-h1-limits
+            :http1-max-headers h1-max-headers
+            :http1-read-buffer-bytes h1-read-buf
+            :has-http1-header-timeout has-h1-hdr-timeout
+            :http1-header-timeout-ms h1-hdr-timeout-ms
+            :has-http2-limits has-h2-limits
+            :http2-max-header-list-bytes h2-max-hdr-list
+            :http2-max-frame-bytes h2-max-frame
+            :http2-stream-window-bytes h2-stream-win
+            :http2-connection-window-bytes h2-conn-win
+            :http2-max-send-buffer-bytes h2-max-send
+            :has-first-head-timeout has-first-head
+            :first-head-timeout-ms (or first-head-ms 0)
+            :has-idle-timeout has-idle
+            :idle-timeout-ms (or idle-ms 0)
+            :body-frames body-frames
+            :body-chunk-bytes body-chunk-bytes
+            :drain-timeout-ms drain-timeout-ms
+            :has-overload-reply has-overload
+            :overload-status overload-status
+            :has-ws-options has-ws
+            :ws-max-frame-bytes ws-max-frame
+            :ws-max-message-bytes ws-max-msg
+            :ws-close-timeout-ms ws-close-ms)))
+
+  (defun %parse-html-config-clause (opts)
+    "Parse and eagerly validate `(:html ...)` via positive-integer checks and ACL2 Domain 22
+     `hsusp-chunk-slot-demand`."
+    (unless (evenp (length opts))
+      (%config-error ":html expects a keyword plist, got ~S" opts))
+    (let ((max-streams 4)
+          (max-suspense 2)
+          (max-boundaries 4)
+          (max-prefix (effect:bytes 16 kb))
+          (max-suffix (effect:bytes 4 kb))
+          (max-chunk (effect:bytes 64 kb))
+          (max-sse (effect:bytes 16 kb))
+          (panic-bytes (effect:bytes 256 b)))
+      (flet ((req-pos (key val)
+               (let ((n (%eval-comptime-data-expr val)))
+                 (unless (and (integerp n) (> n 0))
+                   (%config-error ":html ~S must be a positive integer (> 0), got ~S" key val))
+                 n)))
+        (loop for (k v) on opts by #'cddr do
+          (case k
+            (:max-concurrent-streams      (setf max-streams (req-pos k v)))
+            (:max-concurrent-suspense     (setf max-suspense (req-pos k v)))
+            (:max-boundaries-per-suspense (setf max-boundaries (req-pos k v)))
+            (:max-prefix-bytes            (setf max-prefix (req-pos k v)))
+            (:max-suffix-bytes            (setf max-suffix (req-pos k v)))
+            (:max-chunk-bytes             (setf max-chunk (req-pos k v)))
+            (:max-sse-frame-bytes         (setf max-sse (req-pos k v)))
+            (:panic-message-bytes         (setf panic-bytes (req-pos k v)))
+            (otherwise
+             (%config-error "Unknown :html option ~S (allowed: :max-concurrent-streams :max-concurrent-suspense :max-boundaries-per-suspense :max-prefix-bytes :max-suffix-bytes :max-chunk-bytes :max-sse-frame-bytes :panic-message-bytes)" k)))))
+      (let ((check (mandrill-formal-kernels:validate-html-runtime-config
+                    max-streams max-suspense max-boundaries
+                    max-prefix max-suffix max-chunk max-sse panic-bytes)))
+        (unless (eq (first check) :ok)
+          (%config-error ":html config rejected by ACL2 Domain 22 validator (~S)" (second check))))
+      (list :max-concurrent-streams max-streams
+            :max-concurrent-suspense max-suspense
+            :max-boundaries-per-suspense max-boundaries
+            :max-prefix-bytes max-prefix
+            :max-suffix-bytes max-suffix
+            :max-chunk-bytes max-chunk
+            :max-sse-frame-bytes max-sse
+            :panic-message-bytes panic-bytes)))
 
   (defun %parse-db-config-clause (opts)
     (unless (evenp (length opts))
@@ -421,31 +705,107 @@
     (let ((tx nil) (has-tx nil)
           (retries nil) (has-retries nil)
           (read-only-safe nil) (has-ro nil)
-          (max-conns nil))
-      (loop for (k v) on opts by #'cddr do
-        (case k
-          (:tx
-           (unless (member v '(:concurrent :deferred :immediate :exclusive) :test #'eq)
-             (%config-error ":db :tx must be :concurrent, :deferred, :immediate, or :exclusive, got ~S" v))
-           (setf tx v has-tx t))
-          (:retries
-           (unless (and (integerp v) (>= v 1))
-             (%config-error ":db :retries must be an integer >= 1, got ~S" v))
-           (setf retries v has-retries t))
-          (:read-only-safe
-           (setf read-only-safe (effect-internal:opt-true-p v) has-ro t))
-          (:max-connections
-           (let ((mc (%eval-comptime-data-expr v)))
-             (unless (and (integerp mc) (>= mc 1))
-               (%config-error ":db :max-connections must be an integer >= 1, got ~S" v))
-             (setf max-conns mc)))
-          (otherwise
-           (%config-error "Unknown :db option ~S (allowed: :tx :retries :read-only-safe :max-connections)" k))))
+          (max-conns nil)
+          (min-conns 0)
+          (busy-timeout-ms (effect:ms 5 s))
+          (acquire-timeout-ms 0)
+          (idle-timeout-ms 0)
+          (max-lifetime-ms 0)
+          (read-only nil)
+          (encryption-cipher "")
+          (encryption-hexkey "")
+          (sync-remote-url "")
+          (log-statements nil)
+          (log-slow-statements nil)
+          (has-extended nil))
+      (flet ((req-nonneg (key val)
+               (let ((n (%eval-comptime-data-expr val)))
+                 (unless (and (integerp n) (>= n 0))
+                   (%config-error ":db ~S must be an integer >= 0, got ~S" key val))
+                 n))
+             (req-str (key val)
+               (let ((s (%eval-comptime-data-expr val)))
+                 (unless (stringp s)
+                   (%config-error ":db ~S must be a string, got ~S" key val))
+                 s)))
+        (loop for (k v) on opts by #'cddr do
+          (case k
+            (:tx
+             (unless (member v '(:concurrent :deferred :immediate :exclusive) :test #'eq)
+               (%config-error ":db :tx must be :concurrent, :deferred, :immediate, or :exclusive, got ~S" v))
+             (setf tx v has-tx t))
+            (:retries
+             (unless (and (integerp v) (>= v 1))
+               (%config-error ":db :retries must be an integer >= 1, got ~S" v))
+             (setf retries v has-retries t))
+            (:read-only-safe
+             (setf read-only-safe (effect-internal:opt-true-p v) has-ro t))
+            (:max-connections
+             (let ((mc (%eval-comptime-data-expr v)))
+               (unless (and (integerp mc) (>= mc 1))
+                 (%config-error ":db :max-connections must be an integer >= 1, got ~S" v))
+               (setf max-conns mc)))
+            (:min-connections
+             (setf min-conns (req-nonneg k v) has-extended t))
+            (:busy-timeout-ms
+             (setf busy-timeout-ms (req-nonneg k v) has-extended t))
+            (:acquire-timeout-ms
+             (setf acquire-timeout-ms (req-nonneg k v) has-extended t))
+            (:idle-timeout-ms
+             (setf idle-timeout-ms (req-nonneg k v) has-extended t))
+            (:max-lifetime-ms
+             (setf max-lifetime-ms (req-nonneg k v) has-extended t))
+            (:read-only
+             (setf read-only (effect-internal:opt-true-p v) has-extended t))
+            (:encryption-cipher
+             (setf encryption-cipher (req-str k v) has-extended t))
+            (:encryption-hexkey
+             (setf encryption-hexkey (req-str k v) has-extended t))
+            (:sync-remote-url
+             (setf sync-remote-url (req-str k v) has-extended t))
+            (:log-statements
+             (setf log-statements (effect-internal:opt-true-p v) has-extended t))
+            (:log-slow-statements
+             (setf log-slow-statements (effect-internal:opt-true-p v) has-extended t))
+            (otherwise
+             (%config-error "Unknown :db option ~S (allowed: :tx :retries :read-only-safe :max-connections :min-connections :busy-timeout-ms :acquire-timeout-ms :idle-timeout-ms :max-lifetime-ms :read-only :encryption-cipher :encryption-hexkey :sync-remote-url :log-statements :log-slow-statements)" k)))))
       (unless has-tx (%config-error ":db requires explicit :tx (:concurrent/:deferred/:immediate/:exclusive)"))
       (unless has-retries (%config-error ":db requires explicit :retries (>= 1)"))
       (unless has-ro (%config-error ":db requires explicit :read-only-safe (True/False)"))
+      ;; ACL2 Domain 20 pool/connect/encryption/sync validation
+      (let* ((eff-max (or max-conns 4))
+             (flags (logior
+                     effect-sql-internal:+mandrill-sql-flag-foreign-keys+
+                     (if read-only
+                         effect-sql-internal:+mandrill-sql-flag-read-only+
+                         (logior effect-sql-internal:+mandrill-sql-flag-create-if-missing+
+                                 effect-sql-internal:+mandrill-sql-flag-mvcc+))
+                     (if log-statements effect-sql-internal:+mandrill-sql-flag-log-statements+ 0)
+                     (if log-slow-statements effect-sql-internal:+mandrill-sql-flag-log-slow-statements+ 0)))
+             (cipher-p (plusp (length encryption-cipher)))
+             (hexkey-p (plusp (length encryption-hexkey)))
+             (hexkey-valid-p (every (lambda (ch) (not (null (digit-char-p ch 16)))) encryption-hexkey))
+             (sync-p (plusp (length sync-remote-url))))
+        (unless (mandrill-formal-kernels:sqlcfg-validate-pool-config-p
+                 t nil min-conns eff-max idle-timeout-ms max-lifetime-ms
+                 flags 0 cipher-p hexkey-p hexkey-valid-p (length encryption-hexkey) sync-p)
+          (%config-error ":db pool config rejected by ACL2 Domain 20 validator (min=~D max=~D idle=~D max-lifetime=~D read-only=~S cipher=~S sync=~S)"
+                         min-conns eff-max idle-timeout-ms max-lifetime-ms read-only cipher-p sync-p)))
       (append (list :tx tx :retries retries :read-only-safe read-only-safe)
-              (when max-conns (list :max-connections max-conns)))))
+              (when max-conns (list :max-connections max-conns))
+              (when has-extended
+                (list :has-extended-config t
+                      :min-connections min-conns
+                      :busy-timeout-ms busy-timeout-ms
+                      :acquire-timeout-ms acquire-timeout-ms
+                      :idle-timeout-ms idle-timeout-ms
+                      :max-lifetime-ms max-lifetime-ms
+                      :read-only read-only
+                      :encryption-cipher encryption-cipher
+                      :encryption-hexkey encryption-hexkey
+                      :sync-remote-url sync-remote-url
+                      :log-statements log-statements
+                      :log-slow-statements log-slow-statements)))))
 
   (defun %normalize-telemetry-log-format (val context)
     (let ((kw (cond
@@ -510,15 +870,14 @@
           (:exporter
            (setf exporter (%normalize-telemetry-exporter v ":telemetry")))
           (:otlp-endpoint
-           (let* ((s (%eval-comptime-data-expr v))
-                  (trimmed (and (stringp s) (string-trim '(#\Space #\Tab #\Return #\Newline) s))))
+           (let ((s (%eval-comptime-data-expr v)))
              (unless (stringp s)
                (%config-error ":telemetry :otlp-endpoint must be a string, got ~S" v))
-             (when (and (plusp (length trimmed))
-                        (not (or (and (>= (length trimmed) 7) (string= trimmed "http://" :end1 7))
-                                 (and (>= (length trimmed) 8) (string= trimmed "https://" :end1 8)))))
-               (%config-error ":telemetry :otlp-endpoint must start with http:// or https://, got ~S" s))
-             (setf otlp-endpoint trimmed)))
+             (let ((ep-check (mandrill-formal-kernels:validate-otlp-exporter-endpoint :ring-only s)))
+               (unless (eq (first ep-check) :ok)
+                 (%config-error ":telemetry :otlp-endpoint rejected by ACL2 validator (~S): ~S"
+                                (second ep-check) s))
+               (setf otlp-endpoint (second ep-check)))))
           (:log-routing
            (setf log-routing (%normalize-telemetry-log-routing v ":telemetry")))
           (:shutdown-budget-ms
@@ -544,9 +903,15 @@
                     effect-otel-internal:+default-otel-record-bytes+
                     effect-otel-internal:+default-otel-max-concurrent-exports+
                     effect-otel-internal:+default-otel-metric-interval-ms+
-                    effect-otel-internal:+default-otel-metric-series+)))
+                    effect-otel-internal:+default-otel-metric-series+))
+            (ep-check (mandrill-formal-kernels:validate-otlp-exporter-endpoint
+                       exporter otlp-endpoint)))
         (unless (eq (first check) :ok)
-          (%config-error ":telemetry config rejected by ACL2 validator (~S)" (second check))))
+          (%config-error ":telemetry config rejected by ACL2 validator (~S)" (second check)))
+        (unless (eq (first ep-check) :ok)
+          (%config-error ":telemetry :otlp-endpoint rejected by ACL2 validator (~S)"
+                         (second ep-check)))
+        (setf otlp-endpoint (second ep-check)))
       (list :service-name service-name
             :log-filter log-filter
             :trace-event-ring trace-event-ring
@@ -1202,6 +1567,10 @@
                  (t (ignore-errors (eval raw)))))))
       (:db
        (setf (%cfg-state-db-config state) (%parse-db-config-clause (rest clause))))
+      (:server
+       (setf (%cfg-state-server-config state) (%parse-server-config-clause (rest clause))))
+      (:html
+       (setf (%cfg-state-html-config state) (%parse-html-config-clause (rest clause))))
       (:pipeline
        (dolist (item (rest clause)) (%process-pipeline-item! state item level)))
       (:tweens
@@ -1302,9 +1671,42 @@
                 (setf (getf id-cfg :pbkdf2-iterations) n)))
              (:lockout-on-failure
               (setf (getf id-cfg :lockout-on-failure) (effect-internal:opt-true-p v)))
+             (:password-min-length
+              (let ((n (%eval-comptime-data-expr v)))
+                (unless (integerp n)
+                  (%config-error ":security :password-min-length must be an integer, got ~S" v))
+                (setf (getf id-cfg :password-min-length) n
+                      (getf id-cfg :has-v2-config) t)))
+             (:password-required-unique-chars
+              (let ((n (%eval-comptime-data-expr v)))
+                (unless (integerp n)
+                  (%config-error ":security :password-required-unique-chars must be an integer, got ~S" v))
+                (setf (getf id-cfg :password-required-unique-chars) n
+                      (getf id-cfg :has-v2-config) t)))
+             (:lockout-max-failed-attempts
+              (let ((n (%eval-comptime-data-expr v)))
+                (unless (integerp n)
+                  (%config-error ":security :lockout-max-failed-attempts must be an integer, got ~S" v))
+                (setf (getf id-cfg :lockout-max-failed-attempts) n
+                      (getf id-cfg :has-v2-config) t)))
+             (:lockout-default-secs
+              (let ((n (%eval-comptime-data-expr v)))
+                (unless (integerp n)
+                  (%config-error ":security :lockout-default-secs must be an integer, got ~S" v))
+                (setf (getf id-cfg :lockout-default-secs) n
+                      (getf id-cfg :has-v2-config) t)))
+             (:require-confirmed-email
+              (setf (getf id-cfg :require-confirmed-email) (effect-internal:opt-true-p v)
+                    (getf id-cfg :has-v2-config) t))
+             (:require-unique-email
+              (setf (getf id-cfg :require-unique-email) (effect-internal:opt-true-p v)
+                    (getf id-cfg :has-v2-config) t))
+             (:enable-durable-sessions
+              (setf (getf id-cfg :enable-durable-sessions) (effect-internal:opt-true-p v)
+                    (getf id-cfg :has-v2-config) t))
              (otherwise
-              (%config-error "Unknown :security option ~S (allowed: :policy :session :default-permission :csrf :auth-cookie :flash-cookie :cookie-path :cookie-secure :same-site :session-ttl :recent-auth-window :pbkdf2-iterations :lockout-on-failure)" k))))
-         ;; Eager compile-time RFC 6265bis + NIST SP 800-132 + TTL validation via ACL2 Domain 8 kernel
+              (%config-error "Unknown :security option ~S (allowed: :policy :session :default-permission :csrf :auth-cookie :flash-cookie :cookie-path :cookie-secure :same-site :session-ttl :recent-auth-window :pbkdf2-iterations :lockout-on-failure :password-min-length :password-required-unique-chars :lockout-max-failed-attempts :lockout-default-secs :require-confirmed-email :require-unique-email :enable-durable-sessions)" k))))
+         ;; Eager compile-time RFC 6265bis + NIST SP 800-132 + TTL validation via ACL2 Domain 8 & Domain 21 kernels
          (let ((check (mandrill-formal-kernels:validate-identity-policy-config
                        (or (getf id-cfg :auth-cookie) "")
                        (or (getf id-cfg :flash-cookie) "")
@@ -1315,7 +1717,19 @@
                        (or (getf id-cfg :recent-auth-window-secs) 0)
                        (or (getf id-cfg :pbkdf2-iterations) 0))))
            (unless (eq (first check) :ok)
-             (%config-error ":security identity policy rejected by RFC 6265bis/NIST validator (~S)" (second check))))
+             (%config-error ":security identity policy rejected by RFC 6265bis/NIST validator (~S)" (second check)))
+           (unless (mandrill-formal-kernels:idw-validate-config-v2-p
+                    t
+                    (if (member :password-min-length id-cfg :test #'eq)
+                        (getf id-cfg :password-min-length) 6)
+                    (if (member :password-required-unique-chars id-cfg :test #'eq)
+                        (getf id-cfg :password-required-unique-chars) 1)
+                    (if (member :lockout-max-failed-attempts id-cfg :test #'eq)
+                        (getf id-cfg :lockout-max-failed-attempts) 5)
+                    (if (member :lockout-default-secs id-cfg :test #'eq)
+                        (getf id-cfg :lockout-default-secs) (effect:seconds 5 m))
+                    32 32 4)
+             (%config-error ":security V2 identity policy rejected by ACL2 Domain 21 validator")))
          (setf (%cfg-state-identity-config state) id-cfg)))
       (:web
        (setf (%cfg-state-web-config state) (%parse-web-config-clause (rest clause))))
@@ -1737,6 +2151,8 @@
                   :probes (%cfg-state-probes state)
                   :metrics (%cfg-state-metrics state)
                   :telemetry-config (%cfg-state-telemetry-config state)
+                  :server-config (%cfg-state-server-config state)
+                  :html-config (%cfg-state-html-config state)
                   :traverser (%cfg-state-traverser state)
                   :root-context (%cfg-state-root-context state)
                   :exception-views exception-views
@@ -1897,6 +2313,8 @@
                          :probes ',(mer-app-spec-probes spec)
                          :metrics ',(mer-app-spec-metrics spec)
                          :telemetry-config ',(mer-app-spec-telemetry-config spec)
+                         :server-config ',(mer-app-spec-server-config spec)
+                         :html-config ',(mer-app-spec-html-config spec)
                          :traverser ',(mer-app-spec-traverser spec)
                          :root-context ',(mer-app-spec-root-context spec)
                          :exception-views ',(mer-app-spec-exception-views spec)

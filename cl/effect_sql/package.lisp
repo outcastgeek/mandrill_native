@@ -9,6 +9,8 @@
   (:import-from #:mandrill-ffi
    ;; Re-exported Layer-1 SQL host lifecycle & migration-spec symbols for Layer-3 `cl/mer/`
    #:sql-pool-open
+   #:make-sql-pool-open-config
+   #:sql-pool-open-with-config
    #:sql-pool-close
    #:sql-migrate-up
    #:sql-migrate-down
@@ -17,7 +19,17 @@
    #:sql-migration-spec-up-sql
    #:sql-migration-spec-down-sql
    #:sql-migration-spec-reversible
-   #:sql-migration-spec-no-tx)
+   #:sql-migration-spec-no-tx
+   #:+mandrill-sql-flag-mvcc+
+   #:+mandrill-sql-flag-read-only+
+   #:+mandrill-sql-flag-create-if-missing+
+   #:+mandrill-sql-flag-shared-cache+
+   #:+mandrill-sql-flag-immutable+
+   #:+mandrill-sql-flag-test-before-acquire+
+   #:+mandrill-sql-flag-foreign-keys+
+   #:+mandrill-sql-flag-log-statements+
+   #:+mandrill-sql-flag-log-slow-statements+
+   #:+mandrill-sql-flags-valid-mask+)
   (:export
    #:register-migrations
    #:lookup-migrations
@@ -48,6 +60,8 @@
 
    ;; Layer-2 SQL host lifecycle & migration-spec re-exports for Layer-3 `cl/mer/`
    #:sql-pool-open
+   #:make-sql-pool-open-config
+   #:sql-pool-open-with-config
    #:sql-pool-close
    #:sql-migrate-up
    #:sql-migrate-down
@@ -56,7 +70,17 @@
    #:sql-migration-spec-up-sql
    #:sql-migration-spec-down-sql
    #:sql-migration-spec-reversible
-   #:sql-migration-spec-no-tx))
+   #:sql-migration-spec-no-tx
+   #:+mandrill-sql-flag-mvcc+
+   #:+mandrill-sql-flag-read-only+
+   #:+mandrill-sql-flag-create-if-missing+
+   #:+mandrill-sql-flag-shared-cache+
+   #:+mandrill-sql-flag-immutable+
+   #:+mandrill-sql-flag-test-before-acquire+
+   #:+mandrill-sql-flag-foreign-keys+
+   #:+mandrill-sql-flag-log-statements+
+   #:+mandrill-sql-flag-log-slow-statements+
+   #:+mandrill-sql-flags-valid-mask+))
 
 (defpackage #:effect-sql
   (:use #:coalton #:coalton-prelude)
@@ -124,7 +148,7 @@
    #:sql-pragma-key
    #:sql-pragma-value
    #:SqlPoolOpenConfig
-   #:make-sql-pool-open-config
+   #:sql-pool-open-config
    #:default-sql-pool-open-config
    #:sql-pool-open-config-url
    #:sql-pool-open-config-vfs
@@ -170,7 +194,7 @@
    #:sql-migration-direction-code
    #:sql-migration-direction-from-code
    #:MigrationSpecV2
-   #:make-migration-spec-v2
+   #:migration-spec-v2
    #:migration-spec-v2-version
    #:migration-spec-v2-description
    #:migration-spec-v2-up-sql
@@ -213,7 +237,7 @@
    #:sql-obs-last-operation
    #:sql-obs-op-counts
    #:SqlVerificationQuery
-   #:make-sql-verification-query
+   #:sql-verification-query
    #:sql-verification-query-name
    #:sql-verification-query-sql
    #:sql-verification-query-check-expected-params?

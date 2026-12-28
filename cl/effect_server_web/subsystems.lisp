@@ -101,16 +101,16 @@
 
 ;; 1. Partition-Isolated `OutputCache` & `DependentReadThrough` ----------------
 
-(eff:def-record OutputCacheConfig (:prefix output-cache-config :make make-output-cache-config)
+(eff:def-record OutputCacheConfig (:prefix output-cache-config :builder output-cache-config)
   (:name             :string)
-  (:vary-headers     :string)
+  (:vary-headers     :string :default "")
   (:response-bytes   :u64)
   (:key-bytes        :u64)
   (:entries          :u32)
   (:maximum-active   :u32)
   (:retain-ms        :u64)
-  (:vary-query       :bool)
-  (:max-dependencies :u32))
+  (:vary-query       :bool   :default coalton:False)
+  (:max-dependencies :u32    :default 0))
 
 (eff:def-record OutputCacheStats (:prefix output-cache-stats :eq cl:t)
   (:hits          :u64)
@@ -310,20 +310,20 @@
   (SignalUnavailable :unavailable :code ffi:+mandrill-signal-unavailable+)
   (SignalTimedOut    :timed-out   :code ffi:+mandrill-signal-timed-out+))
 
-(eff:def-record AvailabilityProbeSpec (:prefix availability-probe :make make-availability-probe-spec)
+(eff:def-record AvailabilityProbeSpec (:prefix availability-probe :builder availability-probe)
   (:name               :string)
-  (:role               ProbeRole)
-  (:required           :bool)
-  (:initial-state      SignalState)
-  (:simulated-delay-ms :u32))
+  (:role               ProbeRole   :default effect-server-web:ProbeReadiness)
+  (:required           :bool       :default coalton:True)
+  (:initial-state      SignalState :default effect-server-web:SignalAvailable)
+  (:simulated-delay-ms :u32        :default 0))
 
-(eff:def-record AvailabilityConfig (:prefix availability-config :make make-availability-config)
+(eff:def-record AvailabilityConfig (:prefix availability-config :builder availability-config)
   (:service                       :string)
-  (:probes                        (:list AvailabilityProbeSpec))
+  (:probes                        (:list AvailabilityProbeSpec) :default coalton:Nil)
   (:per-probe-timeout-ms          :u64)
   (:overall-timeout-ms            :u64)
-  (:parallelism                   :u32)
-  (:use-maintenance-traffic-ready :bool))
+  (:parallelism                   :u32                          :default 1)
+  (:use-maintenance-traffic-ready :bool                         :default coalton:False))
 
 (eff:def-record AvailabilityReport (:prefix availability-report)
   (:http-status       :u16)
@@ -458,12 +458,12 @@
 
 ;; 5. Labeled Prometheus Metrics & Loopback Exporter Host ----------------------
 
-(eff:def-record PrometheusHostConfig (:prefix prometheus-host :make make-prometheus-host-config)
+(eff:def-record PrometheusHostConfig (:prefix prometheus-host :builder prometheus-host-config)
   (:bind-addr          :string)
-  (:scrape-path        :string)
-  (:max-output-bytes   :u64)
-  (:concurrent-scrapes :u32)
-  (:protocols          :u32))
+  (:scrape-path        :string :default "/metrics")
+  (:max-output-bytes   :u64    :default (effect:bytes 1 mb))
+  (:concurrent-scrapes :u32    :default 4)
+  (:protocols          :u32    :default (coalton:lisp (coalton:-> coalton:U32) () mandrill-ffi:+mandrill-http-proto-http1+)))
 
 (coalton-toplevel
 
@@ -560,4 +560,15 @@
     (%web-ffi "web-prometheus-stop-loopback"
       (fn (rt-raw)
         (lisp (-> (Result I32 Unit)) (rt-raw)
-          (rt:ffi-status (ffi:web-prometheus-stop-loopback rt-raw)))))))
+          (rt:ffi-status (ffi:web-prometheus-stop-loopback rt-raw))))))
+
+  (declare with-prometheus-loopback
+           ((eff:HasWeb :r)
+            => PrometheusHostConfig * (U16 -> (eff:Effect :r WebError :a))
+            -> (eff:Effect :r WebError :a)))
+  (define (with-prometheus-loopback cfg use-fn)
+    "Bracket starting the isolated loopback Prometheus exporter host and stopping it uninterruptibly on every `Exit`."
+    (eff:eff-bracket
+     (web-prometheus-start-loopback cfg)
+     (fn (_ _) (eff:eff-ignore (web-prometheus-stop-loopback)))
+     use-fn)))

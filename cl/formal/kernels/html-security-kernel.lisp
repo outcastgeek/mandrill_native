@@ -400,3 +400,76 @@ for `Die (3)`, `MemoryError (4)`, `Interrupted (5)`, or any non-isolated exit."
           (eql exit-code (hsusp-exit-timeout)))
       t
     nil))
+
+;;; ===========================================================================
+;;; 4. `HtmlRuntimeConfig` 8-Field Fail-Closed Validator (Zero Clamps)
+;;; ===========================================================================
+
+(defun html-sec-u32-max ()
+  "Maximum unsigned 32-bit integer (`u32::MAX = 2^32 - 1`) for `MandrillHtmlRuntimeConfig`."
+  (declare (xargs :guard t :verify-guards t))
+  4294967295)
+
+(defun html-sec-pos-u32-p (x)
+  "True iff `x` is a positive unsigned 32-bit integer (`1 <= x <= u32::MAX`)."
+  (declare (xargs :guard t :verify-guards t))
+  (if (and (posp x) (<= x (html-sec-u32-max)))
+      t
+    nil))
+
+(defun html-runtime-config-valid-p
+    (max-concurrent-streams max-concurrent-suspense max-boundaries-per-suspense
+     max-prefix-bytes max-suffix-bytes max-chunk-bytes
+     max-sse-frame-bytes panic-message-bytes)
+  "True iff all 8 `HtmlRuntimeConfig` fields are positive `u32` integers (`1 <= field <= u32::MAX`)
+matching `crates/mandrill_runtime/src/html/streaming.rs::parse_html_runtime_config` fail-closed
+with zero silent clamps, and `(hsusp-chunk-slot-demand ...)` is strictly positive."
+  (declare (xargs :guard t :verify-guards t))
+  (if (and (html-sec-pos-u32-p max-concurrent-streams)
+           (html-sec-pos-u32-p max-concurrent-suspense)
+           (html-sec-pos-u32-p max-boundaries-per-suspense)
+           (html-sec-pos-u32-p max-prefix-bytes)
+           (html-sec-pos-u32-p max-suffix-bytes)
+           (html-sec-pos-u32-p max-chunk-bytes)
+           (html-sec-pos-u32-p max-sse-frame-bytes)
+           (html-sec-pos-u32-p panic-message-bytes)
+           (posp (hsusp-chunk-slot-demand max-concurrent-streams
+                                          max-concurrent-suspense
+                                          max-boundaries-per-suspense)))
+      t
+    nil))
+
+(defun validate-html-runtime-config
+    (max-concurrent-streams max-concurrent-suspense max-boundaries-per-suspense
+     max-prefix-bytes max-suffix-bytes max-chunk-bytes
+     max-sse-frame-bytes panic-message-bytes)
+  "Structured fail-closed validator for the 8-field `HtmlRuntimeConfig` matching Rust
+`parse_html_runtime_config` (`MandrillHtmlRuntimeConfig`, zero clamps).
+Returns `(:ok chunk-slot-demand)` where `chunk-slot-demand` is
+`(hsusp-chunk-slot-demand max-concurrent-streams max-concurrent-suspense max-boundaries-per-suspense)`,
+or `(:err reason-keyword)`."
+  (declare (xargs :guard t :verify-guards t))
+  (cond
+    ((not (html-sec-pos-u32-p max-concurrent-streams))
+     (list :err :invalid-max-concurrent-streams))
+    ((not (html-sec-pos-u32-p max-concurrent-suspense))
+     (list :err :invalid-max-concurrent-suspense))
+    ((not (html-sec-pos-u32-p max-boundaries-per-suspense))
+     (list :err :invalid-max-boundaries-per-suspense))
+    ((not (html-sec-pos-u32-p max-prefix-bytes))
+     (list :err :invalid-max-prefix-bytes))
+    ((not (html-sec-pos-u32-p max-suffix-bytes))
+     (list :err :invalid-max-suffix-bytes))
+    ((not (html-sec-pos-u32-p max-chunk-bytes))
+     (list :err :invalid-max-chunk-bytes))
+    ((not (html-sec-pos-u32-p max-sse-frame-bytes))
+     (list :err :invalid-max-sse-frame-bytes))
+    ((not (html-sec-pos-u32-p panic-message-bytes))
+     (list :err :invalid-panic-message-bytes))
+    (t
+     (let ((demand (hsusp-chunk-slot-demand max-concurrent-streams
+                                            max-concurrent-suspense
+                                            max-boundaries-per-suspense)))
+       (if (posp demand)
+           (list :ok demand)
+         (list :err :non-positive-chunk-slot-demand))))))

@@ -45,4 +45,5 @@
    (:file "kernels/identity-workflows-kernel")
    (:file "kernels/html-security-kernel")
    (:file "kernels/cms-domain-kernel")
-   (:file "kernels/effect-engines-kernel")))
+   (:file "kernels/effect-engines-kernel")
+   (:file "kernels/fiber-span-context-kernel")))

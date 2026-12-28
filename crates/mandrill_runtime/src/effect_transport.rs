@@ -7,10 +7,13 @@
 //! `http://loopback/...` or `http://127.0.0.1:<port>/...`.
 
 use crate::abi::{MandrillEvent, MandrillEventKind, MandrillStatus};
+use crate::event_ring::InFlightMeta;
 use crate::ffi::{BridgeResult, map_defect_status, map_memory_status};
 use crate::http::SyntheticHttpRequest;
 use crate::http_helpers::{format_headers_text, pack_headers_binary};
-use crate::memory::{BASE_ALIGNMENT, align_up_usize, root_control_bytes, run_frames_work_layout};
+use crate::memory::{
+    BASE_ALIGNMENT, exact_payload_demand, prepare_subregion_with_alloc, run_frames_work_layout,
+};
 use crate::runtime::{Either, MandrillRuntimeEnv, MandrillRuntimeInner, OpEnv, race_futures};
 use effect::http::{
     FetchFailure, HasHttpTransport, HttpBody, HttpBodyMemory, HttpBodyMemoryCapacity,
@@ -21,8 +24,8 @@ use effect::http::{
     TransportFuture, text as http_text, with_response,
 };
 use effect::memory::{
-    Bytes, FramePool, Memory, MemoryError, MemoryPlan, MemoryPolicy, MetadataLock, Partition,
-    PreparedMemory, RegionAllocator, RegionId, RunFrames, SharedFrameValue,
+    Bytes, FramePool, Memory, MemoryError, MemoryPolicy, MetadataLock, PreparedMemory,
+    RegionAllocator, RegionId, RunFrames, SharedFrameValue,
 };
 use effect::websocket::{
     HasWebSocketTransport, InvalidWebSocketMessage, OwnedWebSocket, WebSocket,
@@ -46,11 +49,11 @@ use effect_server::partition_demand::{
     prepared_cleanup_pool_demand, prepared_panic_pool_demand, run_frames_demand,
 };
 use effect_tokio::{PreparedTokioClockError, TokioClock};
-use std::alloc::{Layout, System};
+use std::alloc::Layout;
 use std::collections::BTreeMap;
 use std::convert::Infallible;
 use std::future::Future;
-use std::mem::{align_of, size_of};
+use std::mem::align_of;
 use std::num::NonZeroUsize;
 use std::pin::Pin;
 use std::str::FromStr;
@@ -61,6 +64,9 @@ use std::time::Duration;
 
 const TRANSPORT_REGION: RegionId = RegionId::named("mandrill.effect.transport");
 const DEFAULT_MAX_RESPONSE_BYTES: usize = 1024 * 1024;
+const OTLP_MAX_RESPONSE_BYTES: usize = 8 * 1024;
+/// High-bit tag for internal OTLP export `op_id`s (fits in 62-bit SBCL fixnum, disjoint from user `op_id`s).
+const OTLP_OP_ID_BASE: u64 = 1_u64 << 60;
 const RESP_HEADER_SLOTS: usize = 32;
 const RESP_HEADER_KEY_BYTES: usize = 128;
 const RESP_HEADER_VAL_BYTES: usize = 1024;
@@ -105,50 +111,18 @@ pub enum WsRecvOutcome {
 // Exact Regional Demand Helpers
 // ===========================================================================
 
-fn word_header_bytes() -> Result<usize, MemoryError> {
-    let word_charge = RegionAllocator::fresh_partition_capacity(Layout::new::<usize>())?.get();
-    word_charge
-        .checked_sub(size_of::<usize>())
-        .ok_or(MemoryError::InvalidLayout)
-}
-
-fn exact_payload_demand(
-    payload: Bytes,
-    allocs: usize,
-    max_align: usize,
-) -> Result<PartitionDemand, MemoryError> {
-    let header = word_header_bytes()?;
-    let align = max_align.max(align_of::<usize>());
-    let per_alloc = header
-        .checked_add(align.saturating_sub(1))
-        .ok_or(MemoryError::ArithmeticOverflow)?;
-    let overhead = per_alloc
-        .checked_mul(allocs)
-        .ok_or(MemoryError::ArithmeticOverflow)?;
-    Ok(PartitionDemand {
-        bytes: payload.checked_add(Bytes::new(overhead))?,
-        alignment: align,
-        allocations: allocs,
-    })
-}
-
-fn prepare_transport_region(demand: PartitionDemand) -> BridgeResult<PreparedMemory<'static>> {
-    let map_err = |e| (map_memory_status(e), "transport regional memory plan refused");
-    let align = demand.alignment.max(BASE_ALIGNMENT);
-    let part_bytes = align_up_usize(demand.bytes.get().max(align), align).map_err(map_err)?;
-    let ctrl = root_control_bytes(1, align).map_err(map_err)?;
-    let total = ctrl
-        .checked_add(part_bytes)
-        .and_then(|n| align_up_usize(n, align).ok())
-        .ok_or((MandrillStatus::InvalidConfig, "transport region size overflow"))?;
-    let parts = [Partition {
-        id: TRANSPORT_REGION,
-        capacity: Bytes::new(part_bytes),
-    }];
-    MemoryPlan::new(Bytes::new(total), &parts)
-        .and_then(|p| p.policy(MemoryPolicy::PreparedReuse).alignment(align))
-        .and_then(|p| p.prepare_in(System))
-        .map_err(map_err)
+fn prepare_transport_region(
+    alloc: &RegionAllocator<'static>,
+    demand: PartitionDemand,
+) -> BridgeResult<PreparedMemory<'static>> {
+    let cloned = crate::memory::clone_region_alloc(alloc, "transport allocator clone refused")?;
+    prepare_subregion_with_alloc(
+        cloned,
+        TRANSPORT_REGION,
+        demand,
+        MemoryPolicy::PreparedReuse,
+        "transport regional memory plan refused",
+    )
 }
 
 fn headers_demand(cap: HttpHeadersCapacity) -> Result<PartitionDemand, MemoryError> {
@@ -632,10 +606,13 @@ struct StagedHttpRegion {
     http_req: HttpRequest,
 }
 
-fn stage_http_region(spec: &HttpClientRequestSpec<'_>) -> BridgeResult<StagedHttpRegion> {
+fn stage_http_region(
+    alloc: &RegionAllocator<'static>,
+    spec: &HttpClientRequestSpec<'_>,
+) -> BridgeResult<StagedHttpRegion> {
     let caps = compute_http_caps(spec)?;
     let map_mem = |e| (map_memory_status(e), "HTTP regional storage preparation refused");
-    let prepared = prepare_transport_region(compute_http_demand(&caps).map_err(map_mem)?)?;
+    let prepared = prepare_transport_region(alloc, compute_http_demand(&caps).map_err(map_mem)?)?;
     let recipes = prepared
         .frames(TRANSPORT_REGION, 48, caps.recipe_layout)
         .map_err(map_mem)?;
@@ -691,6 +668,7 @@ fn stage_http_region(spec: &HttpClientRequestSpec<'_>) -> BridgeResult<StagedHtt
 }
 
 fn prepare_http_bundle(
+    alloc: &RegionAllocator<'static>,
     env: &Arc<MandrillRuntimeEnv>,
     pending: &Arc<MetadataLock<BTreeMap<u64, PendingHttpOp>>>,
     op_id: u64,
@@ -698,7 +676,7 @@ fn prepare_http_bundle(
     spec: &HttpClientRequestSpec<'_>,
 ) -> BridgeResult<PreparedHttpBundle> {
     let map_mem = |e| (map_memory_status(e), "HTTP regional storage preparation refused");
-    let staged = stage_http_region(spec)?;
+    let staged = stage_http_region(alloc, spec)?;
     let scopes = effect::effect_scope! {
         prepare_pool;
         memory: staged.prepared,
@@ -1158,19 +1136,30 @@ const fn map_ws_error(err: &WebSocketError) -> (MandrillStatus, &'static str) {
 /// WebSocket (`WebSocketTransport` + `effect_socket!`) client state.
 pub struct EffectTransportState {
     env: Arc<MandrillRuntimeEnv>,
+    transport_alloc: RegionAllocator<'static>,
+    otel_alloc: Option<RegionAllocator<'static>>,
     next_id: AtomicU64,
+    next_otlp_op_id: AtomicU64,
     pending_http: Arc<MetadataLock<BTreeMap<u64, PendingHttpOp>>>,
     completed_http: Arc<MetadataLock<BTreeMap<u64, CompletedHttpResponse>>>,
     ws_clients: MetadataLock<BTreeMap<u64, ManagedWsClient>>,
 }
 
 impl EffectTransportState {
-    /// Construct outbound HTTP and WebSocket client state bound to `env`.
+    /// Construct outbound HTTP and WebSocket client state budgeted strictly inside
+    /// `transport_alloc` (`REGION_SERVER`/`REGION_EVENT_RING`) and `otel_alloc` (`REGION_OTEL`/`REGION_TRACING`).
     #[must_use]
-    pub fn new(env: Arc<MandrillRuntimeEnv>) -> Self {
+    pub fn new(
+        env: Arc<MandrillRuntimeEnv>,
+        transport_alloc: RegionAllocator<'static>,
+        otel_alloc: Option<RegionAllocator<'static>>,
+    ) -> Self {
         Self {
             env,
+            transport_alloc,
+            otel_alloc,
             next_id: AtomicU64::new(1),
+            next_otlp_op_id: AtomicU64::new(1),
             pending_http: Arc::new(MetadataLock::new(BTreeMap::new())),
             completed_http: Arc::new(MetadataLock::new(BTreeMap::new())),
             ws_clients: MetadataLock::new(BTreeMap::new()),
@@ -1220,8 +1209,14 @@ impl EffectTransportState {
         }
         let loopback_target = parse_http_url(spec.url)?;
         let op_cancel = rt.env.register_op_cancellation(op_id)?;
-        let bundle = match prepare_http_bundle(&rt.env, &self.pending_http, op_id, op_cancel, spec)
-        {
+        let bundle = match prepare_http_bundle(
+            &self.transport_alloc,
+            &rt.env,
+            &self.pending_http,
+            op_id,
+            op_cancel,
+            spec,
+        ) {
             Ok(b) => b,
             Err(err) => {
                 rt.env.unregister_op_cancellation(op_id);
@@ -1283,6 +1278,154 @@ impl EffectTransportState {
             0,
             drive_http_future(fut, ctx),
         )
+    }
+
+    /// Synchronously deliver one OTLP/HTTP JSON batch from `PreparedExport`'s sender callback
+    /// through real `effect::http::with_response` + `effect_otel::PropagatingTransport` carved
+    /// strictly inside `otel_alloc` (`REGION_OTEL`/`REGION_TRACING`), emitting
+    /// `MandrillEventKind::OtelExportRequest` (`25`) for host settlement via
+    /// `http_transport_pending_inspect` + `http_transport_settle_pending`.
+    pub fn dispatch_otlp_batch(
+        &self,
+        signal_code: u64,
+        url: &str,
+        payload: &[u8],
+        timeout: Duration,
+    ) -> Result<u16, MandrillStatus> {
+        if self.env.is_shutdown_requested() {
+            return Err(MandrillStatus::Closed);
+        }
+        let otel_alloc = self
+            .otel_alloc
+            .as_ref()
+            .ok_or(MandrillStatus::SubsystemDisabled)?;
+        let op_id = OTLP_OP_ID_BASE | self.next_otlp_op_id.fetch_add(1, Ordering::Relaxed);
+        let op_cancel = self
+            .env
+            .register_op_cancellation(op_id)
+            .map_err(|(st, _)| st)?;
+        let timeout_ms = u32::try_from(timeout.as_millis()).unwrap_or(5_000).max(1);
+        let headers = [("content-type", "application/json")];
+        let spec = HttpClientRequestSpec {
+            method: "POST",
+            url,
+            headers: &headers,
+            body: payload,
+            timeout_ms,
+            max_response_bytes: OTLP_MAX_RESPONSE_BYTES,
+        };
+        let bundle = match prepare_http_bundle(
+            otel_alloc,
+            &self.env,
+            &self.pending_http,
+            op_id,
+            op_cancel,
+            &spec,
+        ) {
+            Ok(b) => b,
+            Err((st, _)) => {
+                self.env.unregister_op_cancellation(op_id);
+                return Err(st);
+            }
+        };
+        let (trace_hi, trace_lo, span_id) = self.env.current_trace_ids();
+        let mut fut = Box::pin(effect! {
+            run_cancellable_with_frames;
+            program: bundle.program,
+            environment: bundle.transport_env,
+            frames: bundle.frames,
+        });
+        if let Poll::Ready(exit) = poll_once_with_otel(fut.as_mut(), trace_hi, trace_lo, span_id) {
+            drop(fut);
+            let _ = self.pending_http.with(|m| m.remove(&op_id));
+            bundle.memory.close();
+            drop(bundle.memory);
+            self.env.unregister_op_cancellation(op_id);
+            return map_fetch_exit(exit, &bundle.captured_meta, &bundle.verified_bytes)
+                .map(|r| r.status_code);
+        }
+        self.env.event_ring.begin_inflight_with_trace(InFlightMeta {
+            op_id,
+            subsystem: "otel",
+            label: "otlp_export",
+            resource_id: signal_code,
+            trace_id_hi: trace_hi,
+            trace_id_lo: trace_lo,
+            span_id,
+        });
+        let ev = MandrillEvent {
+            kind: MandrillEventKind::OtelExportRequest as u32,
+            status: MandrillStatus::Ok.as_i32(),
+            op_id,
+            resource_id: signal_code,
+            aux_id: u64::try_from(payload.len()).unwrap_or(u64::MAX),
+            trace_id_hi: trace_hi,
+            trace_id_lo: trace_lo,
+            ..MandrillEvent::empty()
+        };
+        self.await_otlp_batch(OtlpAwaitArgs {
+            op_id,
+            ev,
+            timeout,
+            fut,
+            captured_meta: bundle.captured_meta,
+            verified_bytes: bundle.verified_bytes,
+            memory: bundle.memory,
+        })
+    }
+
+    fn await_otlp_batch(&self, args: OtlpAwaitArgs) -> Result<u16, MandrillStatus> {
+        type OtlpCleanup = (
+            Arc<MandrillRuntimeEnv>,
+            Arc<MetadataLock<BTreeMap<u64, PendingHttpOp>>>,
+            u64,
+            Memory<'static>,
+        );
+        let OtlpAwaitArgs {
+            op_id,
+            ev,
+            timeout,
+            fut,
+            captured_meta,
+            verified_bytes,
+            memory,
+        } = args;
+        let env = Arc::clone(&self.env);
+        let pending = Arc::clone(&self.pending_http);
+        let cleanup_fn: fn(OtlpCleanup) = |(env_c, pending_c, id, mem)| {
+            if let Some(op) = pending_c.with(|m| m.remove(&id)) {
+                let _ = env_c
+                    .complete_deferred_now(&op.resolution, Exit::Fail(MandrillStatus::Cancelled));
+            }
+            mem.close();
+            drop(mem);
+            env_c.event_ring.end_inflight(id);
+            env_c.unregister_op_cancellation(id);
+        };
+        let outer_limit = timeout.saturating_add(Duration::from_millis(150));
+        run_with_prepared_timeout(&self.env, outer_limit, async move {
+            let _cleanup = effect_drop_guard! {
+                value: (Arc::clone(&env), Arc::clone(&pending), op_id, memory),
+                cleanup: cleanup_fn,
+            };
+            let fut = fut;
+            if let Err(st) = env.event_ring.push_async(ev).await {
+                drop(fut);
+                return Err(st);
+            }
+            match timeout_with_prepared_clock(&env, timeout, fut).await {
+                Ok(exit) => {
+                    map_fetch_exit(exit, &captured_meta, &verified_bytes).map(|r| r.status_code)
+                }
+                Err(st) => {
+                    if let Some(op) = pending.with(|m| m.remove(&op_id)) {
+                        let _ = env.complete_deferred_now(&op.resolution, Exit::Fail(st));
+                    }
+                    Err(st)
+                }
+            }
+        })
+        .and_then(core::convert::identity)
     }
 
     fn inject_loopback_request(
@@ -1516,8 +1659,15 @@ impl EffectTransportState {
         let inbound = AsyncQueue::<InboundWsFrame>::new(QueueCapacity::Bounded(
             NonZeroUsize::MIN.saturating_add(255),
         ));
-        let (connection, run_frames, release_signal, done, memory) =
-            spawn_ws_client_connection(rt, spec, max_msg, recv_buf, inbound.clone(), loopback_echo)?;
+        let (connection, run_frames, release_signal, done, memory) = spawn_ws_client_connection(
+            &self.transport_alloc,
+            rt,
+            spec,
+            max_msg,
+            recv_buf,
+            inbound.clone(),
+            loopback_echo,
+        )?;
         let conn_id = self.alloc_id();
         self.ws_clients.with(|m| {
             let _ = m.insert(
@@ -1744,6 +1894,16 @@ impl EffectTransportState {
 // ===========================================================================
 // Async Drivers & Binary Helpers
 // ===========================================================================
+
+struct OtlpAwaitArgs {
+    op_id: u64,
+    ev: MandrillEvent,
+    timeout: Duration,
+    fut: Pin<Box<dyn Future<Output = Exit<effect::http::HttpBodyText, FetchFailure>> + Send>>,
+    captured_meta: Arc<CapturedHttpMeta>,
+    verified_bytes: Arc<MetadataLock<Option<Vec<u8>>>>,
+    memory: Memory<'static>,
+}
 
 struct HttpAwaitContext {
     env: Arc<MandrillRuntimeEnv>,
@@ -2027,9 +2187,12 @@ struct StagedWsRegion {
     ws_memory: WebSocketMemory,
 }
 
-fn stage_ws_region(plan: &WsRegionPlan) -> BridgeResult<StagedWsRegion> {
+fn stage_ws_region(
+    alloc: &RegionAllocator<'static>,
+    plan: &WsRegionPlan,
+) -> BridgeResult<StagedWsRegion> {
     let map_mem = |e| (map_memory_status(e), "WebSocket regional storage refused");
-    let prepared = prepare_transport_region(plan.demand)?;
+    let prepared = prepare_transport_region(alloc, plan.demand)?;
     let recipes = prepared
         .frames(TRANSPORT_REGION, 64, plan.recipe_layout)
         .map_err(map_mem)?;
@@ -2079,6 +2242,7 @@ type SpawnedWsClient = (
 );
 
 fn spawn_ws_client_connection(
+    alloc: &RegionAllocator<'static>,
     rt: &MandrillRuntimeInner,
     spec: &WsClientConnectSpec<'_>,
     max_msg: NonZeroUsize,
@@ -2088,7 +2252,7 @@ fn spawn_ws_client_connection(
 ) -> BridgeResult<SpawnedWsClient> {
     let map_mem = |e| (map_memory_status(e), "WebSocket regional storage refused");
     let plan = plan_ws_region(spec, max_msg)?;
-    let staged = stage_ws_region(&plan)?;
+    let staged = stage_ws_region(alloc, &plan)?;
     let scopes = effect::effect_scope! {
         prepare_pool;
         memory: staged.prepared,
@@ -2283,7 +2447,21 @@ fn launch_ws_owner_task(
     let finish_fn: fn(DoneDrop) = |(env, d)| {
         let _ = env.complete_deferred_now(&d, Exit::Success(()));
     };
+    let (trace_hi, trace_lo, span_id) = rt.env.current_trace_ids();
+    let inflight = crate::event_ring::InFlightGuard::begin_actor(
+        Arc::clone(&rt.env),
+        crate::event_ring::InFlightMeta {
+            op_id: rt.env.next_actor_op_id(),
+            subsystem: "ws",
+            label: "client_ws_conn",
+            resource_id: 0,
+            trace_id_hi: trace_hi,
+            trace_id_lo: trace_lo,
+            span_id,
+        },
+    );
     rt.env.spawn_tracked_task(async move {
+        let _inflight = inflight;
         let _done_guard = effect_drop_guard! {
             value: (env_done, done_task),
             cleanup: finish_fn,

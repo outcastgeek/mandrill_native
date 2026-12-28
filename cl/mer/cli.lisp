@@ -157,22 +157,35 @@
              (lambda (rt-handle rt-raw cancel-tok route-id->name)
                (setf rt-raw-ref rt-raw)
                (apply #'mer-internal:bootstrap-app-telemetry-runtime! rt-raw spec telemetry-args)
+               (mer-internal:bootstrap-app-server-runtime! rt-raw spec)
+               (mer-internal:bootstrap-app-html-runtime! rt-raw spec)
                (mer-internal:%register-app-routes-and-pipeline! rt-raw spec route-id->name)
                (mer-internal:bootstrap-app-web-runtime! rt-raw spec)
                (mer-internal:bootstrap-app-cms-runtime! rt-handle cancel-tok spec)))
            (env-fn
              (lambda (rt-handle rt-raw sched cancel-tok)
+               (let* ((tcfg (mer-internal:mer-app-spec-telemetry-config spec))
+                      (eff-trace (if trace-event-ring-supplied
+                                     (not (null trace-event-ring))
+                                     (not (null (and tcfg (getf tcfg :trace-event-ring)))))))
+                 (when eff-trace
+                   (effect-internal:scheduler-set-trace-fibers sched t)))
                (when (and sql-enabled-p (stringp db-url) (plusp (length db-url)))
-                 (let* ((boot-env (coalton:call-coalton-function
-                                   mer::%make-mer-env rt-handle (coalton:coalton coalton-prelude:None) cancel-tok eff-locale))
-                        (ct-mvcc (if enable-mvcc (coalton:coalton coalton:True) (coalton:coalton coalton:False)))
-                        (open-eff (coalton:call-coalton-function mer-db::%cli-pool-open db-url eff-max-conns ct-mvcc))
-                        (open-exit (effect-internal:scheduler-run-effect sched open-eff boot-env)))
-                   (multiple-value-bind (otag opened) (effect-internal:inspect-exit open-exit)
-                     (unless (eq otag :succeeded)
-                       (error "mer-cli:serve: sql-pool-open ~S failed (~A): ~S" db-url otag opened))
-                     (setf pool opened
-                           pool-id (coalton:call-coalton-function effect-sql:sql-pool-id opened))))
+                 (if (mer-internal::%db-config-extended-p (mer-internal:mer-app-spec-db-config spec))
+                     (let ((opened (mer-internal:open-app-sql-pool!
+                                    rt-handle rt-raw spec db-url eff-max-conns :enable-mvcc enable-mvcc)))
+                       (setf pool opened
+                             pool-id (coalton:call-coalton-function effect-sql:sql-pool-id opened)))
+                     (let* ((boot-env (coalton:call-coalton-function
+                                       mer::%make-mer-env rt-handle (coalton:coalton coalton-prelude:None) cancel-tok eff-locale))
+                            (ct-mvcc (if enable-mvcc (coalton:coalton coalton:True) (coalton:coalton coalton:False)))
+                            (open-eff (coalton:call-coalton-function mer-db::%cli-pool-open db-url eff-max-conns ct-mvcc))
+                            (open-exit (effect-internal:scheduler-run-effect sched open-eff boot-env)))
+                       (multiple-value-bind (otag opened) (effect-internal:inspect-exit open-exit)
+                         (unless (eq otag :succeeded)
+                           (error "mer-cli:serve: sql-pool-open ~S failed (~A): ~S" db-url otag opened))
+                         (setf pool opened
+                               pool-id (coalton:call-coalton-function effect-sql:sql-pool-id opened)))))
                  (when id-enabled-p
                    (unless (and (stringp identity-signing-key) (plusp (length identity-signing-key)))
                      (unless shutdown-after-ready
@@ -461,6 +474,7 @@
                                 (t nil)))
               (has-trace-ring (not (null (member "--trace-event-ring" rest-args :test #'string=))))
               (has-console-logs (not (null (member "--console-logs" rest-args :test #'string=))))
+              (has-no-console-logs (not (null (member "--no-console-logs" rest-args :test #'string=))))
               (log-format-raw (%find-flag-value rest-args "--log-format"))
               (exporter-raw (%find-flag-value rest-args "--otel-exporter"))
               (flag-endpoint (%find-flag-value rest-args "--otel-endpoint"))
@@ -479,28 +493,33 @@
               (shutdown-budget-raw (%find-flag-value rest-args "--otel-shutdown-budget-ms")))
          (multiple-value-bind (env-csec env-csec-set)
              (%parse-env-bool (sb-ext:posix-getenv "MER_COOKIE_SECURE"))
-           (apply #'serve-app app
-                  :bind-addr (or (%find-flag-value rest-args "--bind") "127.0.0.1:8080")
-                  :budget-override budget
-                  :db-url serve-db
-                  :identity-signing-key id-key
-                  :reopen-runtime (not (null (member "--reopen-runtime" rest-args :test #'string=)))
-                  :shutdown-after-ready shutdown-after-ready
-                  (append
-                   (when max-conns-raw (list :max-connections (parse-integer max-conns-raw)))
-                   (when eff-log-filter (list :log-filter eff-log-filter))
-                   (when has-trace-ring (list :trace-event-ring t))
-                   (when has-console-logs (list :console-logs t))
-                   (when log-format-raw (list :log-format log-format-raw))
-                   (when exporter-raw (list :otel-exporter exporter-raw))
-                   (when eff-endpoint (list :otlp-endpoint eff-endpoint))
-                   (when eff-svc (list :otel-service-name eff-svc))
-                   (when log-routing-raw (list :otel-log-routing log-routing-raw))
-                   (when shutdown-budget-raw (list :otel-shutdown-budget-ms (parse-integer shutdown-budget-raw)))
-                   (cond
-                     (has-sec-flag   (list :cookie-secure t))
-                     (has-nosec-flag (list :cookie-secure nil))
-                     (env-csec-set   (list :cookie-secure env-csec))))))))
+           (multiple-value-bind (env-clogs env-clogs-set)
+               (%parse-env-bool (sb-ext:posix-getenv "MER_CONSOLE_LOGS"))
+             (apply #'serve-app app
+                    :bind-addr (or (%find-flag-value rest-args "--bind") "127.0.0.1:8080")
+                    :budget-override budget
+                    :db-url serve-db
+                    :identity-signing-key id-key
+                    :reopen-runtime (not (null (member "--reopen-runtime" rest-args :test #'string=)))
+                    :shutdown-after-ready shutdown-after-ready
+                    (append
+                     (when max-conns-raw (list :max-connections (parse-integer max-conns-raw)))
+                     (when eff-log-filter (list :log-filter eff-log-filter))
+                     (when has-trace-ring (list :trace-event-ring t))
+                     (cond
+                       (has-console-logs    (list :console-logs t))
+                       (has-no-console-logs (list :console-logs nil))
+                       (env-clogs-set       (list :console-logs env-clogs)))
+                     (when log-format-raw (list :log-format log-format-raw))
+                     (when exporter-raw (list :otel-exporter exporter-raw))
+                     (when eff-endpoint (list :otlp-endpoint eff-endpoint))
+                     (when eff-svc (list :otel-service-name eff-svc))
+                     (when log-routing-raw (list :otel-log-routing log-routing-raw))
+                     (when shutdown-budget-raw (list :otel-shutdown-budget-ms (parse-integer shutdown-budget-raw)))
+                     (cond
+                       (has-sec-flag   (list :cookie-secure t))
+                       (has-nosec-flag (list :cookie-secure nil))
+                       (env-csec-set   (list :cookie-secure env-csec)))))))))
       ((string= cmd "migrate")
        (migrate budget effective-db migrations))
       ((string= cmd "migrate-down")
@@ -656,7 +675,7 @@
       (format out "  migrate-recover --db-url <path> --step-applied <t|f> Recover dirty migration~%"))
     (when has-seed
       (format out "  seed            --db-url <path> [--identity-signing-key <key>] Idempotently seed application data~%"))
-    (format out "  serve           --bind <host:port> [--db-url <path>] [--max-connections <n>] [--identity-signing-key <key>] [--cookie-secure|--no-cookie-secure] [--log-filter <expr>] [--trace-event-ring] [--console-logs] [--log-format <text|json>] [--otel-exporter <ring-only|console|json|otlp>] [--otel-service-name <name>] [--otel-log-routing <native-events-as-logs|effect-logs-only>] [--otel-shutdown-budget-ms <ms>] [--shutdown-after-ready]~%")))
+    (format out "  serve           --bind <host:port> [--db-url <path>] [--max-connections <n>] [--identity-signing-key <key>] [--cookie-secure|--no-cookie-secure] [--log-filter <expr>] [--trace-event-ring] [--console-logs|--no-console-logs] [--log-format <text|json>] [--otel-exporter <ring-only|console|json|otlp>] [--otel-service-name <name>] [--otel-log-routing <native-events-as-logs|effect-logs-only>] [--otel-shutdown-budget-ms <ms>] [--shutdown-after-ready]~%")))
 
 (defun build-app-binary (&key output name system app migrations cli-main
                               smoke-file smoke-fn (default-smoke nil)

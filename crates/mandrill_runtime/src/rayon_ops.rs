@@ -6,9 +6,9 @@
 
 use crate::abi::{MandrillEvent, MandrillEventKind, MandrillRayonJobKind, MandrillStatus};
 use crate::ffi::{BridgeResult, map_memory_status};
-use crate::memory::{BASE_ALIGNMENT, align_up_usize, root_control_bytes};
+use crate::memory::{BASE_ALIGNMENT, REGION_RAYON, prepare_subregion_exact_bytes};
 use crate::runtime::{MandrillRuntimeInner, OpEnv};
-use effect::memory::{Bytes, FramePool, MemoryError, MemoryPlan, MemoryPolicy, Partition, PreparedMemory, RegionId};
+use effect::memory::{FramePool, MemoryError, MemoryPolicy, PreparedMemory, RegionId};
 use effect::prepared_provider::{
     PreparedCancellation, PreparedDiagnosticLease, ProviderBudget, ProviderDiagnostic,
     ProviderDiagnosticSinkLease, ProviderNativeEnvelope, ProviderRefusal, ProviderSettlement,
@@ -22,7 +22,7 @@ use effect_server_web::native::zstd::zstd_safe::{
     CONTENTSIZE_ERROR, CONTENTSIZE_UNKNOWN, get_frame_content_size,
 };
 use effect_server_web::security::compute_strong_etag;
-use std::alloc::{Layout, System};
+use std::alloc::Layout;
 use std::io::Read as _;
 use std::sync::Arc;
 use std::time::Duration;
@@ -481,23 +481,22 @@ type PreparedCpuJob = Box<dyn FnOnce(PreparedCancellation) -> u64 + Send>;
 /// Execute one regional fixed-worker job via `effect_rayon::RayonCpu::prepare`
 /// and cleanly stop/join/close its regional storage.
 pub fn prepared_rayon_run(rt: &MandrillRuntimeInner, input: u64) -> BridgeResult<u64> {
+    require_rayon_enabled(rt)?;
     let map_mem = |e| (map_memory_status(e), "RayonCpu::prepare memory refused");
     let diag_bytes = frame_pool_demand(3, Layout::new::<RegionalDiagSink>())
         .map_err(map_mem)?
         .bytes
         .get();
-    let part_cap =
-        align_up_usize(diag_bytes.saturating_add(512 * 1024), BASE_ALIGNMENT).map_err(map_mem)?;
-    let ctrl = root_control_bytes(1, BASE_ALIGNMENT).map_err(map_mem)?;
-    let total = align_up_usize(ctrl.saturating_add(part_cap), BASE_ALIGNMENT).map_err(map_mem)?;
-    let partitions = [Partition {
-        id: REGION_PREPARED_RAYON,
-        capacity: Bytes::new(part_cap),
-    }];
-    let mem = MemoryPlan::new(Bytes::new(total), &partitions)
-        .and_then(|p| p.policy(MemoryPolicy::PreparedReuse).alignment(BASE_ALIGNMENT))
-        .and_then(|p| p.prepare_in(System))
-        .map_err(map_mem)?;
+    let part_cap = diag_bytes.saturating_add(64 * 1024);
+    let mem = prepare_subregion_exact_bytes(
+        &rt.memory,
+        REGION_RAYON,
+        REGION_PREPARED_RAYON,
+        part_cap,
+        BASE_ALIGNMENT,
+        MemoryPolicy::PreparedReuse,
+        "RayonCpu::prepare memory refused",
+    )?;
     let diag = prepare_diag_pool(&mem, REGION_PREPARED_RAYON, 3).map_err(map_mem)?;
     let envelope = ProviderNativeEnvelope {
         workers: 1,

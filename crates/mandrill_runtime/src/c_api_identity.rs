@@ -1679,7 +1679,7 @@ pub unsafe extern "C" fn mandrill_identity_render_ui_page(
             let csrf = read_utf8(csrf_token_ptr, csrf_token_len)
                 .map_err(|st| (st, "invalid csrf_token"))?;
             let msg = read_utf8(message_ptr, message_len).map_err(|st| (st, "invalid message"))?;
-            let html_bytes = rt.identity.render_ui_page(page_kind, csrf, msg)?;
+            let html_bytes = rt.identity.render_ui_page(&rt.memory, page_kind, csrf, msg)?;
             write_out_bytes(&html_bytes, out_html_ptr, out_html_cap, out_html_len)
                 .map_err(|st| (st, "render_ui_page HTML output underbudget"))
         })

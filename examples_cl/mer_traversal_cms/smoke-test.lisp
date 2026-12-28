@@ -29,7 +29,7 @@
 
 (cl:in-package #:mer-traversal-cms-smoke-ct)
 
-(def-effect-check verify-cms-seed ((pool sql:SqlPool))
+(mtest:def-effect-check verify-cms-seed ((pool sql:SqlPool))
   ;; Run starter seed twice to prove idempotency
   (app:seed-cms-data! pool)
   (app:seed-cms-data! pool)
@@ -52,7 +52,7 @@
    (#:web  #:effect-server-web))
   (:import-from #:mer-testing
    #:def-smoke-suite #:def-smoke-check #:with-test-db
-   #:test-get! #:test-post! #:test-call #:test-csrf!
+   #:test-get! #:test-post! #:test-call #:test-csrf! #:test-recent-logs #:test-inflight-ops
    #:resp-status #:resp-header #:resp-header-alist #:resp-body
    #:assert-disabled-partitions #:assert-reversible-migrations! #:expect-http)
   (:export #:run-cms-smoke))
@@ -95,6 +95,10 @@
 
 (def-smoke-suite run-cms-smoke (&key db-path)
   (assert-disabled-partitions cms:*cms-app* :rayon)
+  (assert (not (null (mer:mer-app-spec-server-config cms:*cms-app*))) ()
+          "Expected :server config on *cms-app*")
+  (assert (not (null (mer:mer-app-spec-html-config cms:*cms-app*))) ()
+          "Expected :html config on *cms-app*")
   (let ((vite-css-url (web:asset-url "assets/styles/cms.css" cms:*cms-vite*))
         (vite-js-url  (web:asset-url "assets/js/cms.ts" cms:*cms-vite*)))
     (with-test-db (app pool cms:*cms-app*
@@ -117,7 +121,8 @@
                                  vite-css-url
                                  vite-js-url
                                  "Getting Started")
-                     :not-body '("/wiki/admin" "System Settings")))
+                     :not-body '("/wiki/admin" "System Settings"))
+        (assert (search "cms-request " (test-recent-logs app)) () "Expected CL log in test-recent-logs"))
 
       ;; 3. GET /static/* (Vite CSS & JS + ETag / 304 Not Modified)
       (def-smoke-check "GET /static/* Vite CSS & JS + ETag / 304 Not Modified"
@@ -487,7 +492,21 @@
            :status 303)
           (assert (= (resp-status
                       (test-get! app "/admin/cms/pages/admin-created-page" :headers (list :cookie a-cookie)))
-                     404))))))
+                     404))))
+
+      ;; 13. Verify quiet SRE logging defaults & live EventRing in-flight snapshot
+      (def-smoke-check "Quiet SRE logging defaults & EventRing in-flight snapshot"
+        (expect-http (test-get! app "/wiki/docs/getting-started") :status 200)
+        (let ((logs (test-recent-logs app))
+              (inflight (test-inflight-ops app)))
+          (assert (search "cms-request /wiki/docs/getting-started" logs) ()
+                  "Expected CL cms-request log in CMS logs, got: ~S" logs)
+          (assert (not (search "mandrill_runtime::event_ring" logs)) ()
+                  "Quiet default telemetry must not spam event_ring debug logs, got: ~S" logs)
+          (assert (not (search "effect::fiber" logs)) ()
+                  "Quiet default telemetry must not spam effect::fiber debug logs, got: ~S" logs)
+          (assert (and (search "ring_depth=" inflight) (search "in_flight=" inflight)) ()
+                  "Expected EventRing inflight TSV snapshot, got: ~S" inflight)))))
   (format t "[PASS] examples_cl/mer_traversal_cms full 1:1 parity smoke suite succeeded (0 leaks)~%")
   (finish-output)
   t)

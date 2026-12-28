@@ -75,12 +75,17 @@
    #:mer-app-spec-probes
    #:mer-app-spec-metrics
    #:mer-app-spec-telemetry-config
+   #:mer-app-spec-server-config
+   #:mer-app-spec-html-config
    #:mer-app-spec-traverser
    #:mer-app-spec-root-context
    #:mer-app-spec-exception-views
    #:mer-app-spec-request-methods
    #:mer-app-spec-websockets
    #:mer-app-spec-introspector
+   #:bootstrap-app-server-runtime!
+   #:bootstrap-app-html-runtime!
+   #:open-app-sql-pool!
    #:bootstrap-app-telemetry-runtime!
    #:bootstrap-app-web-runtime!
    #:bootstrap-app-cms-runtime!
@@ -137,6 +142,12 @@
    (#:str  #:coalton/string)
    (#:lst  #:coalton/list)
    (#:opt  #:coalton/optional))
+  (:import-from #:mer-internal
+   #:mer-app-spec-server-config
+   #:mer-app-spec-html-config
+   #:bootstrap-app-server-runtime!
+   #:bootstrap-app-html-runtime!
+   #:open-app-sql-pool!)
   (:import-from #:effect-server
    #:PipelineStageSpec
    #:pipeline-stage
@@ -608,6 +619,11 @@
    #:csrf-options
    #:settings-spec
    #:lookup-app
+   #:mer-app-spec-server-config
+   #:mer-app-spec-html-config
+   #:bootstrap-app-server-runtime!
+   #:bootstrap-app-html-runtime!
+   #:open-app-sql-pool!
    #:mandrill-mer-config-error
    #:mer-config-error-diagnostic
    #:mandrill-mer-url-compile-error
@@ -787,6 +803,12 @@
    (#:eff #:effect)
    (#:srv #:effect-server)
    (#:web #:effect-server-web))
+  (:import-from #:mer-internal
+   #:mer-app-spec-server-config
+   #:mer-app-spec-html-config
+   #:bootstrap-app-server-runtime!
+   #:bootstrap-app-html-runtime!
+   #:open-app-sql-pool!)
   (:import-from #:effect-server-web
    #:def-vite-manifest
    #:vite-asset-url
@@ -837,7 +859,9 @@
    #:assert-header
    #:assert-body
    #:expect-http
-   #:test-run-effect)
+   #:test-run-effect
+   #:test-recent-logs
+   #:test-inflight-ops)
   (:local-nicknames
    (#:mi   #:mer-internal)
    (#:eff  #:effect)
@@ -870,12 +894,15 @@
    #:test-get!
    #:test-post!
    #:test-run-effect
+   #:test-recent-logs
+   #:test-inflight-ops
    #:test-login!
    #:test-csrf!
    #:test-call
    #:test-app-policy
    #:def-smoke-check
    #:def-smoke-suite
+   #:def-effect-check
    #:expect-http
    #:run-gc-stress!
    #:test-app-runtime
@@ -938,6 +965,7 @@
    #:HasOtel #:HasClock #:HasRuntime
    #:cat #:bytes #:seconds
    #:def-fn #:def-record #:def-schema
+   #:with-scope
    #:Params #:SchemaError
    #:require #:str-empty? #:non-empty? #:str-trim
    #:str-contains? #:str-starts-with?
@@ -952,16 +980,18 @@
    #:sse-patch-elements #:sse-patch-signals)
   (:reexport-from #:effect-html
    #:def-html #:def-layout #:html-suspense
-   #:each #:when-html #:script-json
-   #:ui-sdk-csp-meta)
+   #:each #:when-html #:script-json)
   (:reexport-from #:effect-sql
    #:def-migrations #:with-migrations #:def-turso-query
+   #:with-tx #:with-savepoint
    #:TxConcurrent)
+  (:reexport-from #:effect-otel
+   #:with-span #:log! #:metric!)
   (:reexport-from #:effect-server-web
    #:def-i18n-catalog)
   (:reexport-from #:mer
    #:def-app #:def-handler #:def-exception-handler #:def-page
-   #:url-path #:url-for
+   #:url-path
    #:MerRequest #:MerError #:MerEnv
    #:Everyone #:acl-allowed? #:json-error-exception-view
    #:request-vhm-root
@@ -984,4 +1014,4 @@
    #:authenticated? #:identity-ctx #:effective-principals #:require-stepup-password!
    #:req-has-permission
    #:maybe-csrf #:csrf-token-for-headers #:remember! #:forget!
-   #:def-effect-check #:assert-true #:assert-eq))
+   #:assert-true #:assert-eq))

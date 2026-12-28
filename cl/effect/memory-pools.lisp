@@ -72,8 +72,8 @@
 (cl:eval-when (:compile-toplevel :load-toplevel :execute)
   (cl:defun %resolve-memory-policy-form (val)
     (cl:case val
-      (:bounded-allocation 'PolicyBoundedAllocation)
-      (:prepared-reuse     'PolicyPreparedReuse)
+      (:bounded-allocation 'effect:PolicyBoundedAllocation)
+      (:prepared-reuse     'effect:PolicyPreparedReuse)
       (cl:otherwise
        (cl:if (cl:keywordp val)
               (cl:error "runtime-policy: unknown :memory-policy ~S (expected :bounded-allocation :prepared-reuse)" val)
@@ -81,8 +81,8 @@
 
   (cl:defun %resolve-panic-overflow-form (val)
     (cl:case val
-      (:utf8-prefix 'PanicOverflowUtf8Prefix)
-      (:summary     'PanicOverflowSummary)
+      (:utf8-prefix 'effect:PanicOverflowUtf8Prefix)
+      (:summary     'effect:PanicOverflowSummary)
       (cl:otherwise
        (cl:if (cl:keywordp val)
               (cl:error "runtime-policy: unknown :panic-message-overflow ~S (expected :utf8-prefix :summary)" val)
@@ -90,8 +90,8 @@
 
   (cl:defun %resolve-diag-overflow-form (val)
     (cl:case val
-      (:discard-oldest 'DiagOverflowDiscardOldest)
-      (:discard-newest 'DiagOverflowDiscardNewest)
+      (:discard-oldest 'effect:DiagOverflowDiscardOldest)
+      (:discard-newest 'effect:DiagOverflowDiscardNewest)
       (cl:otherwise
        (cl:if (cl:keywordp val)
               (cl:error "runtime-policy: unknown :diagnostic-overflow ~S (expected :discard-oldest :discard-newest)" val)
@@ -103,7 +103,7 @@
       ((cl:or (cl:null v) (cl:eq v :false) (cl:eq v 'coalton:False))    'coalton:False)
       (cl:t v))))
 
-(cl:defmacro runtime-policy
+(rt:defmacro! runtime-policy
     (cl:&key (memory-policy :bounded-allocation)
              (custom-alignment 0)
              (provider-drain-observers ffi:+default-provider-drain-observers+)
@@ -123,7 +123,7 @@
              (rayon-thread-name-prefix ""))
   "Data-driven Clojure/Malli builder for `RuntimePolicyConfig`, eagerly validated via ACL2
 Domain 16 `mandrill-formal-kernels:validate-runtime-policy-kernel`."
-  `(%make-runtime-policy-config
+  `(effect::%make-runtime-policy-config
     ,(%resolve-memory-policy-form memory-policy)
     ,custom-alignment
     ,provider-drain-observers
@@ -194,6 +194,20 @@ Domain 16 `mandrill-formal-kernels:validate-runtime-policy-kernel`."
   (:process-allocation-calls   :u64)
   (:process-refused-calls      :u64)
   (:process-live-payload       :u64))
+
+(def-record SlotPoolConfig (:accessors cl:nil :builder slot-pool-config)
+  (:count     :ufix :default 2)
+  (:buf-bytes :ufix :default (effect:bytes 64 b)))
+
+(def-record FramePoolConfig (:accessors cl:nil :builder frame-pool-config)
+  (:count       :ufix :default 2)
+  (:frame-bytes :ufix :default (effect:bytes 64 b))
+  (:align       :ufix :default 8))
+
+(def-record NativeDomainConfig (:accessors cl:nil :builder native-domain-config)
+  (:class-bytes :ufix :default (effect:bytes 64 b))
+  (:align       :ufix :default 8)
+  (:slots       :ufix :default 2))
 
 ;; Nominal Sealed Regional Resource Handles -----------------------------------
 
@@ -590,6 +604,16 @@ Domain 16 `mandrill-formal-kernels:validate-runtime-policy-kernel`."
           (fn () (lisp (-> (Result I32 Unit)) (rt-raw bid)
                    (rt:ffi-status (ffi:memory-buffer-release rt-raw bid))))))))
 
+  (declare with-regional-buffer
+           (HasRuntime :r => MemoryScope * UFix * (RegionalBuffer -> (Effect :r RuntimeError :a))
+            -> (Effect :r RuntimeError :a)))
+  (define (with-regional-buffer scope capacity use-fn)
+    "Bracket allocating a `RegionalBuffer` and releasing it uninterruptibly on every `Exit`."
+    (eff-bracket
+     (regional-buffer-alloc scope capacity)
+     (fn (buf _) (eff-ignore (regional-buffer-release buf)))
+     use-fn))
+
   (declare regional-text-alloc (HasRuntime :r => MemoryScope * UFix -> (Effect :r RuntimeError RegionalText)))
   (define (regional-text-alloc scope capacity)
     (let ((sid (memory-scope-id scope)))
@@ -626,6 +650,16 @@ Domain 16 `mandrill-formal-kernels:validate-runtime-policy-kernel`."
         (from-ffi-rt runtime-error-from-status rt-raw "regional-text-release"
           (fn () (lisp (-> (Result I32 Unit)) (rt-raw tid)
                    (rt:ffi-status (ffi:memory-text-release rt-raw tid))))))))
+
+  (declare with-regional-text
+           (HasRuntime :r => MemoryScope * UFix * (RegionalText -> (Effect :r RuntimeError :a))
+            -> (Effect :r RuntimeError :a)))
+  (define (with-regional-text scope capacity use-fn)
+    "Bracket allocating a `RegionalText` and releasing it uninterruptibly on every `Exit`."
+    (eff-bracket
+     (regional-text-alloc scope capacity)
+     (fn (txt _) (eff-ignore (regional-text-release txt)))
+     use-fn))
 
   ;; Regional `SlotPool<Buffer>` ----------------------------------------------
 
@@ -676,6 +710,17 @@ Domain 16 `mandrill-formal-kernels:validate-runtime-policy-kernel`."
         (from-ffi-rt runtime-error-from-status rt-raw "slot-pool-destroy"
           (fn () (lisp (-> (Result I32 Unit)) (rt-raw pid)
                    (rt:ffi-status (ffi:memory-slot-pool-destroy rt-raw pid))))))))
+
+  (declare with-slot-pool
+           (HasRuntime :r => MemoryScope * SlotPoolConfig * (RegionalSlotPool -> (Effect :r RuntimeError :a))
+            -> (Effect :r RuntimeError :a)))
+  (define (with-slot-pool scope cfg use-fn)
+    "Bracket creating a `RegionalSlotPool`, closing and destroying it uninterruptibly on every `Exit`."
+    (eff-bracket
+     (slot-pool-create scope (.count cfg) (.buf-bytes cfg))
+     (fn (pool _) (eff-ensuring (eff-ignore (slot-pool-close pool))
+                                (eff-ignore (slot-pool-destroy pool))))
+     use-fn))
 
   ;; Regional `FramePool` -----------------------------------------------------
 
@@ -754,6 +799,17 @@ Domain 16 `mandrill-formal-kernels:validate-runtime-policy-kernel`."
           (fn () (lisp (-> (Result I32 Unit)) (rt-raw pid)
                    (rt:ffi-status (ffi:memory-frame-pool-destroy rt-raw pid))))))))
 
+  (declare with-frame-pool
+           (HasRuntime :r => MemoryScope * FramePoolConfig * (RegionalFramePool -> (Effect :r RuntimeError :a))
+            -> (Effect :r RuntimeError :a)))
+  (define (with-frame-pool scope cfg use-fn)
+    "Bracket creating a `RegionalFramePool`, closing and destroying it uninterruptibly on every `Exit`."
+    (eff-bracket
+     (frame-pool-create scope (.count cfg) (.frame-bytes cfg) (.align cfg))
+     (fn (pool _) (eff-ensuring (eff-ignore (frame-pool-close pool))
+                                (eff-ignore (frame-pool-destroy pool))))
+     use-fn))
+
   ;; Regional `NativeAllocationDomain` ----------------------------------------
 
   (declare native-domain-create (HasRuntime :r => MemoryScope * UFix * UFix * UFix -> (Effect :r RuntimeError NativeAllocDomain)))
@@ -803,6 +859,16 @@ Domain 16 `mandrill-formal-kernels:validate-runtime-policy-kernel`."
           (fn () (lisp (-> (Result I32 Unit)) (rt-raw aid)
                    (rt:ffi-status (ffi:memory-native-alloc-release rt-raw aid))))))))
 
+  (declare with-native-alloc
+           (HasRuntime :r => NativeAllocDomain * UFix * UFix * (NativeAlloc -> (Effect :r RuntimeError :a))
+            -> (Effect :r RuntimeError :a)))
+  (define (with-native-alloc domain num-bytes align use-fn)
+    "Bracket allocating a `NativeAlloc` from `domain` and releasing it uninterruptibly on every `Exit`."
+    (eff-bracket
+     (native-domain-alloc domain num-bytes align)
+     (fn (alloc _) (eff-ignore (native-alloc-release alloc)))
+     use-fn))
+
   (declare native-domain-close (HasRuntime :r => NativeAllocDomain -> (Effect :r RuntimeError Unit)))
   (define (native-domain-close domain)
     (let ((did (native-domain-id domain)))
@@ -819,4 +885,15 @@ Domain 16 `mandrill-formal-kernels:validate-runtime-policy-kernel`."
         (rt-raw <- (asks-rt runtime-handle))
         (from-ffi-rt runtime-error-from-status rt-raw "native-domain-destroy"
           (fn () (lisp (-> (Result I32 Unit)) (rt-raw did)
-                   (rt:ffi-status (ffi:memory-native-domain-destroy rt-raw did)))))))))
+                   (rt:ffi-status (ffi:memory-native-domain-destroy rt-raw did))))))))
+
+  (declare with-native-domain
+           (HasRuntime :r => MemoryScope * NativeDomainConfig * (NativeAllocDomain -> (Effect :r RuntimeError :a))
+            -> (Effect :r RuntimeError :a)))
+  (define (with-native-domain scope cfg use-fn)
+    "Bracket creating a `NativeAllocDomain`, closing and destroying it uninterruptibly on every `Exit`."
+    (eff-bracket
+     (native-domain-create scope (.class-bytes cfg) (.align cfg) (.slots cfg))
+     (fn (domain _) (eff-ensuring (eff-ignore (native-domain-close domain))
+                                  (eff-ignore (native-domain-destroy domain))))
+     use-fn)))

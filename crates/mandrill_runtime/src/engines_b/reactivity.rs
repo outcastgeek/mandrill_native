@@ -232,7 +232,11 @@ pub struct LiveReactivity {
 
 impl LiveReactivity {
     /// Allocate and seal a dedicated regional `PreparedMemory` for Reactivity + Hydration.
-    pub fn create(max_keys: usize, max_depth: usize) -> BridgeResult<Self> {
+    pub fn create(
+        alloc: effect::memory::RegionAllocator<'static>,
+        max_keys: usize,
+        max_depth: usize,
+    ) -> BridgeResult<Self> {
         let caps = build_react_capacities(max_keys, max_depth)?;
         let map_mem = |e| (map_memory_status(e), "reactivity regional demand failed");
         let inv_bytes = caps
@@ -249,7 +253,7 @@ impl LiveReactivity {
             .and_then(|d| d.checked_add(prepared_panic_pool_demand(caps.panic_cfg)?))
             .and_then(|d| d.checked_add(frame_pool_demand(SCHEMA_FRAME_COUNT, caps.frame_layout)?))
             .map_err(map_mem)?;
-        let prepared = prepare_engine_region(REACT_REGION, total_demand)?;
+        let prepared = prepare_engine_region(alloc, REACT_REGION, total_demand)?;
         let panics =
             PreparedPanicPool::prepare(&prepared, REACT_REGION, caps.panic_cfg).map_err(map_mem)?;
         let invalidations = Arc::new(

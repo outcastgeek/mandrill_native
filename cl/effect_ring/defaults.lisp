@@ -40,6 +40,75 @@
   (:metrics-prefix     (:opt :string))
   (:timeout            (:opt eff:Duration)))
 
+;;; Data-Driven Clojure Builder (`ring:defaults-config`) ----------------------
+
+(cl:eval-when (:compile-toplevel :load-toplevel :execute)
+  (cl:defparameter *ring-defaults-fields*
+    '((:params             :bool coalton:True)
+      (:nested-params      :bool coalton:False)
+      (:multipart          :opt  coalton-prelude:None)
+      (:method-override    :opt  coalton-prelude:None)
+      (:json-body          :bool coalton:False)
+      (:json-response      :bool coalton:False)
+      (:cookies            :bool coalton:False)
+      (:session-factory    :opt  coalton-prelude:None)
+      (:flash              :bool coalton:False)
+      (:identity           :bool coalton:False)
+      (:anti-forgery       :opt  coalton-prelude:None)
+      (:security-headers   :opt  (coalton-prelude:Some (%default-api-security)))
+      (:x-headers          :opt  coalton-prelude:None)
+      (:csp                :opt  coalton-prelude:None)
+      (:ssl                :opt  coalton-prelude:None)
+      (:proxy-headers      :opt  coalton-prelude:None)
+      (:absolute-redirects :bool coalton:False)
+      (:static             :opt  coalton-prelude:None)
+      (:cache-policy       :opt  coalton-prelude:None)
+      (:content-type       :opt  coalton-prelude:None)
+      (:content-length     :bool coalton:False)
+      (:default-charset    :opt  coalton-prelude:None)
+      (:not-modified       :bool coalton:True)
+      (:head               :bool coalton:True)
+      (:locale             :opt  coalton-prelude:None)
+      (:request-id         :opt  coalton-prelude:None)
+      (:request-size-limit :opt  coalton-prelude:None)
+      (:rate-limit         :opt  coalton-prelude:None)
+      (:logging            :opt  coalton-prelude:None)
+      (:otel-prefix        :opt  coalton-prelude:None)
+      (:metrics-prefix     :opt  coalton-prelude:None)
+      (:timeout            :opt  coalton-prelude:None))
+    "Data-driven field table for `ring:defaults-config` (key, kind, default)."))
+
+(rt:defmacro! defaults-config (cl:&rest opts)
+  "Data-driven Clojure/Malli builder for `RingDefaultsConfig` (zero hidden magic budgets):
+     (ring:defaults-config :params True :json-body True :json-response True
+                           :security-headers (ring:security-headers-config)
+                           :request-id (ring:request-id-config)
+                           :not-modified True :head True)"
+  (cl:unless (cl:evenp (cl:length opts))
+    (cl:error "ring:defaults-config requires an even keyword plist, got ~S" opts))
+  (cl:let ((vals (cl:make-hash-table :test 'cl:eq)))
+    (cl:dolist (entry *ring-defaults-fields*)
+      (cl:setf (cl:gethash (cl:first entry) vals) (cl:third entry)))
+    (cl:labels ((bool-v (v)
+                  (cl:cond
+                    ((cl:member v '(cl:t coalton:True :true) :test #'cl:eq) 'coalton:True)
+                    ((cl:member v '(cl:nil coalton:Nil coalton:False :false) :test #'cl:eq) 'coalton:False)
+                    (cl:t v)))
+                (opt-v (v)
+                  (cl:cond
+                    ((cl:or (cl:null v) (cl:eq v 'coalton-prelude:None) (cl:eq v 'coalton:False)) 'coalton-prelude:None)
+                    ((cl:and (cl:consp v) (cl:eq (cl:first v) 'coalton-prelude:Some)) v)
+                    (cl:t `(coalton-prelude:Some ,v)))))
+      (cl:loop :for (k v) :on opts :by #'cl:cddr :do
+        (cl:let ((desc (cl:assoc k *ring-defaults-fields* :test #'cl:eq)))
+          (cl:unless desc
+            (cl:error "Unknown ring:defaults-config key ~S" k))
+          (cl:setf (cl:gethash k vals)
+                   (cl:if (cl:eq (cl:second desc) :bool) (bool-v v) (opt-v v))))))
+    `(%make-ring-defaults-config
+      ,@(cl:mapcar (cl:lambda (entry) (cl:gethash (cl:first entry) vals))
+                   *ring-defaults-fields*))))
+
 (coalton-toplevel
 
   (declare %default-api-security (Void -> RingSecurityConfig))
@@ -53,20 +122,27 @@
   (declare api-defaults (Void -> (RingDefaultsConfig :r)))
   (define (api-defaults)
     "Standard Ring/Fast-Twitch API defaults: params, JSON body/response, security headers, content-length, head, not-modified."
-    (%make-ring-defaults-config
-     True False None None True True False None False False None
-     (Some (%default-api-security)) None None None None False None None None True None True True
-     None None None None None None None None))
+    (defaults-config
+     :params         True
+     :json-body      True
+     :json-response  True
+     :content-length True))
 
   (declare site-defaults (RingSessionFactory -> (RingDefaultsConfig :r)))
   (define (site-defaults session-factory)
     "Standard Ring/Fast-Twitch browser site defaults: params, nested params, cookies, encrypted `identity_rs`
      session, flash, identity, CSRF anti-forgery, security headers, content-length, head, not-modified."
-    (%make-ring-defaults-config
-     True True None None False False True (Some session-factory) True True
-     (Some (%make-ring-csrf-config "x-csrf-token" "_csrf_token" True))
-     (Some (%default-site-security)) None None None None False None None None True (Some "utf-8") True True
-     None None None None None None None None))
+    (defaults-config
+     :params           True
+     :nested-params    True
+     :cookies          True
+     :session-factory  session-factory
+     :flash            True
+     :identity         True
+     :anti-forgery     (%make-ring-csrf-config "x-csrf-token" "_csrf_token" True)
+     :security-headers (%default-site-security)
+     :content-length   True
+     :default-charset  "utf-8"))
 
   (declare %maybe-wrap
            (Boolean
@@ -137,72 +213,3 @@
              (h31 (%maybe-wrap-opt (ring-defaults-metrics-prefix cfg) wrap-metrics h30))
              (h32 (%maybe-wrap-opt (ring-defaults-otel-prefix cfg) wrap-otel h31)))
         h32))))
-
-;;; Data-Driven Clojure Builder (`ring:defaults-config`) ----------------------
-
-(cl:eval-when (:compile-toplevel :load-toplevel :execute)
-  (cl:defparameter *ring-defaults-fields*
-    '((:params             :bool coalton:True)
-      (:nested-params      :bool coalton:False)
-      (:multipart          :opt  coalton-prelude:None)
-      (:method-override    :opt  coalton-prelude:None)
-      (:json-body          :bool coalton:False)
-      (:json-response      :bool coalton:False)
-      (:cookies            :bool coalton:False)
-      (:session-factory    :opt  coalton-prelude:None)
-      (:flash              :bool coalton:False)
-      (:identity           :bool coalton:False)
-      (:anti-forgery       :opt  coalton-prelude:None)
-      (:security-headers   :opt  (coalton-prelude:Some (%default-api-security)))
-      (:x-headers          :opt  coalton-prelude:None)
-      (:csp                :opt  coalton-prelude:None)
-      (:ssl                :opt  coalton-prelude:None)
-      (:proxy-headers      :opt  coalton-prelude:None)
-      (:absolute-redirects :bool coalton:False)
-      (:static             :opt  coalton-prelude:None)
-      (:cache-policy       :opt  coalton-prelude:None)
-      (:content-type       :opt  coalton-prelude:None)
-      (:content-length     :bool coalton:False)
-      (:default-charset    :opt  coalton-prelude:None)
-      (:not-modified       :bool coalton:True)
-      (:head               :bool coalton:True)
-      (:locale             :opt  coalton-prelude:None)
-      (:request-id         :opt  coalton-prelude:None)
-      (:request-size-limit :opt  coalton-prelude:None)
-      (:rate-limit         :opt  coalton-prelude:None)
-      (:logging            :opt  coalton-prelude:None)
-      (:otel-prefix        :opt  coalton-prelude:None)
-      (:metrics-prefix     :opt  coalton-prelude:None)
-      (:timeout            :opt  coalton-prelude:None))
-    "Data-driven field table for `ring:defaults-config` (key, kind, default)."))
-
-(rt:defmacro! defaults-config (cl:&rest opts)
-  "Data-driven Clojure/Malli builder for `RingDefaultsConfig` (zero hidden magic budgets):
-     (ring:defaults-config :params True :json-body True :json-response True
-                           :security-headers (ring:security-headers-config)
-                           :request-id (ring:request-id-config)
-                           :not-modified True :head True)"
-  (cl:unless (cl:evenp (cl:length opts))
-    (cl:error "ring:defaults-config requires an even keyword plist, got ~S" opts))
-  (cl:let ((vals (cl:make-hash-table :test 'cl:eq)))
-    (cl:dolist (entry *ring-defaults-fields*)
-      (cl:setf (cl:gethash (cl:first entry) vals) (cl:third entry)))
-    (cl:labels ((bool-v (v)
-                  (cl:cond
-                    ((cl:member v '(cl:t coalton:True :true) :test #'cl:eq) 'coalton:True)
-                    ((cl:member v '(cl:nil coalton:Nil coalton:False :false) :test #'cl:eq) 'coalton:False)
-                    (cl:t v)))
-                (opt-v (v)
-                  (cl:cond
-                    ((cl:or (cl:null v) (cl:eq v 'coalton-prelude:None) (cl:eq v 'coalton:False)) 'coalton-prelude:None)
-                    ((cl:and (cl:consp v) (cl:eq (cl:first v) 'coalton-prelude:Some)) v)
-                    (cl:t `(coalton-prelude:Some ,v)))))
-      (cl:loop :for (k v) :on opts :by #'cl:cddr :do
-        (cl:let ((desc (cl:assoc k *ring-defaults-fields* :test #'cl:eq)))
-          (cl:unless desc
-            (cl:error "Unknown ring:defaults-config key ~S" k))
-          (cl:setf (cl:gethash k vals)
-                   (cl:if (cl:eq (cl:second desc) :bool) (bool-v v) (opt-v v))))))
-    `(%make-ring-defaults-config
-      ,@(cl:mapcar (cl:lambda (entry) (cl:gethash (cl:first entry) vals))
-                   *ring-defaults-fields*))))

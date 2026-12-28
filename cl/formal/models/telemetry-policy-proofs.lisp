@@ -802,3 +802,99 @@
                                 (equal (nth 2 entry) unit)
                                 (member-equal labels (nth 3 entry)))
                            (equal res (list :ok registry)))))))
+
+;;; ===========================================================================
+;;; Section 7: OTLP/HTTP Endpoint Validation & Canonical Signal Path Theorems
+;;; ===========================================================================
+
+;; Theorem 14: `validate-otlp-exporter-endpoint` rejects empty, non-HTTP(S),
+;; empty-authority, and whitespace/control-injected OTLP endpoints fail-closed.
+(defthm validate-otlp-exporter-endpoint-sound
+  (and (equal (car (mandrill-formal-kernels::validate-otlp-exporter-endpoint :otlp ""))
+              :err)
+       (equal (car (mandrill-formal-kernels::validate-otlp-exporter-endpoint :otlp "ftp://collector:4318"))
+              :err)
+       (equal (car (mandrill-formal-kernels::validate-otlp-exporter-endpoint :otlp "http://"))
+              :err)
+       (equal (car (mandrill-formal-kernels::validate-otlp-exporter-endpoint :otlp "https:///v1/traces"))
+              :err)
+       (equal (car (mandrill-formal-kernels::validate-otlp-exporter-endpoint :otlp "http://127.0.0.1:4318 bad"))
+              :err)
+       (equal (mandrill-formal-kernels::validate-otlp-exporter-endpoint :ring-only "")
+              '(:ok ""))
+       (equal (mandrill-formal-kernels::validate-otlp-exporter-endpoint :otlp "  http://127.0.0.1:4318/  ")
+              '(:ok "http://127.0.0.1:4318"))
+       (implies (equal (car (mandrill-formal-kernels::validate-otlp-exporter-endpoint :otlp ep)) :ok)
+                (mandrill-formal-kernels::tp-otlp-endpoint-valid-p ep))))
+
+(local
+ (defthm tp-otlp-len-append
+   (equal (len (append x y))
+          (+ (len x) (len y)))))
+
+(local
+ (defthm tp-otlp-nth-append-second
+   (implies (natp pos)
+            (equal (nth (+ pos (len x)) (append x y))
+                   (nth pos y)))
+   :hints (("Goal" :induct (len x)))))
+
+(local
+ (defthm tp-otlp-match-at-append-suffix
+   (implies (and (stringp a) (stringp b)
+                 (natp pos) (<= pos (length b)))
+            (mandrill-formal-kernels::tp-otlp-match-at
+             (concatenate 'string a b)
+             b
+             (length a)
+             pos
+             (length b)))
+   :hints (("Goal" :induct (mandrill-formal-kernels::tp-otlp-match-at
+                            (concatenate 'string a b) b (length a) pos (length b))
+                   :in-theory (enable char)))))
+
+(local
+ (defthm tp-otlp-has-suffix-p-of-concat
+   (implies (and (stringp a) (stringp b))
+            (mandrill-formal-kernels::tp-otlp-has-suffix-p (concatenate 'string a b) b))
+   :hints (("Goal" :in-theory (e/d (mandrill-formal-kernels::tp-otlp-has-suffix-p)
+                                   (mandrill-formal-kernels::tp-otlp-match-at))
+                   :use ((:instance tp-otlp-match-at-append-suffix (pos 0)))))))
+
+(local
+ (defthm stringp-of-tp-otlp-strip-trailing-slashes
+   (implies (stringp s)
+            (stringp (mandrill-formal-kernels::tp-otlp-strip-trailing-slashes s)))))
+
+;; Theorem 15: Any `:ok` result of `tp-otlp-signal-path` ALWAYS ends in the exact
+;; canonical OTLP/HTTP signal suffix (`/v1/traces`, `/v1/logs`, or `/v1/metrics`).
+(defthm tp-otlp-signal-path-suffix-guaranteed
+  (implies (equal (car (mandrill-formal-kernels::tp-otlp-signal-path ep sig)) :ok)
+           (and (stringp (cadr (mandrill-formal-kernels::tp-otlp-signal-path ep sig)))
+                (mandrill-formal-kernels::tp-otlp-has-suffix-p
+                 (cadr (mandrill-formal-kernels::tp-otlp-signal-path ep sig))
+                 (mandrill-formal-kernels::tp-otlp-signal-suffix sig))))
+  :hints (("Goal" :in-theory (disable mandrill-formal-kernels::tp-otlp-has-suffix-p
+                                      mandrill-formal-kernels::tp-otlp-strip-trailing-slashes
+                                      mandrill-formal-kernels::tf-trim-string
+                                      string-append))))
+
+;; Theorem 16: Canonical OTLP/HTTP signal path resolution is idempotent and yields
+;; pairwise-distinct URLs for `:traces`, `:logs`, and `:metrics`.
+(defthm tp-otlp-signal-path-canonical-and-idempotent
+  (and (equal (mandrill-formal-kernels::tp-otlp-signal-path "http://127.0.0.1:4318/" :traces)
+              '(:ok "http://127.0.0.1:4318/v1/traces"))
+       (equal (mandrill-formal-kernels::tp-otlp-signal-path "http://127.0.0.1:4318/v1/traces" :traces)
+              '(:ok "http://127.0.0.1:4318/v1/traces"))
+       (equal (mandrill-formal-kernels::tp-otlp-signal-path "https://otel.example.com" :logs)
+              '(:ok "https://otel.example.com/v1/logs"))
+       (equal (mandrill-formal-kernels::tp-otlp-signal-path "https://otel.example.com/v1/logs/" :logs)
+              '(:ok "https://otel.example.com/v1/logs"))
+       (equal (mandrill-formal-kernels::tp-otlp-signal-path "http://loopback:4318" :metrics)
+              '(:ok "http://loopback:4318/v1/metrics"))
+       (not (equal (cadr (mandrill-formal-kernels::tp-otlp-signal-path "http://127.0.0.1:4318" :traces))
+                   (cadr (mandrill-formal-kernels::tp-otlp-signal-path "http://127.0.0.1:4318" :logs))))
+       (not (equal (cadr (mandrill-formal-kernels::tp-otlp-signal-path "http://127.0.0.1:4318" :traces))
+                   (cadr (mandrill-formal-kernels::tp-otlp-signal-path "http://127.0.0.1:4318" :metrics))))
+       (not (equal (cadr (mandrill-formal-kernels::tp-otlp-signal-path "http://127.0.0.1:4318" :logs))
+                   (cadr (mandrill-formal-kernels::tp-otlp-signal-path "http://127.0.0.1:4318" :metrics))))))

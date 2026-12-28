@@ -109,14 +109,59 @@
     (html-sink-raw-script-json ((json-str :string))
                                (ffi:html-sink-raw-script-json rt-raw sid json-str))
     (html-sink-close-tag       ((tag :string))
-                               (ffi:html-sink-close-tag rt-raw sid tag))
-    (html-sink-rollback        ((checkpoint :u64))
-                               (ffi:html-sink-rollback rt-raw sid checkpoint))))
+                               (ffi:html-sink-close-tag rt-raw sid tag))))
+
+(coalton-toplevel
+
+  (declare %require-sink-checkpoint-step (HtmlSink -> (eff:Effect :r HtmlError Unit)))
+  (define (%require-sink-checkpoint-step sink)
+    (do
+      (released? <- (eff:ref-get (.sink-released sink)))
+      (let sid = (.sink-id sink))
+      (eff:require
+       (lisp (-> Boolean) (sid released?)
+         (cl:and (cl:integerp sid)
+                 (cl:> sid 0)
+                 (cl:eq (cl:first (fk:html-sink-checkpoint-step
+                                   sid
+                                   (cl:if released?
+                                          cl:nil
+                                          (cl:list (cl:cons sid (cl:list 0 cl:nil 0))))))
+                        :ok)))
+       (HtmlNotFound "html-sink-checkpoint: sink already released or invalid handle"))))
+
+  (declare %require-sink-rollback-step (HtmlSink * U64 -> (eff:Effect :r HtmlError Unit)))
+  (define (%require-sink-rollback-step sink checkpoint)
+    (do
+      (released? <- (eff:ref-get (.sink-released sink)))
+      (let sid = (.sink-id sink))
+      (eff:require
+       (lisp (-> Boolean) (sid checkpoint released?)
+         (cl:and (cl:integerp sid)
+                 (cl:> sid 0)
+                 (cl:integerp checkpoint)
+                 (cl:>= checkpoint 0)
+                 (cl:eq (cl:first (fk:html-sink-rollback-step
+                                   sid checkpoint
+                                   (cl:if released?
+                                          cl:nil
+                                          (cl:list (cl:cons sid (cl:list checkpoint cl:nil checkpoint))))))
+                        :ok)))
+       (HtmlNotFound "html-sink-rollback: sink already released or invalid handle")))))
+
+(eff:def-ffi-effect html-sink-rollback ((sink HtmlSink) (checkpoint :u64) -> :unit)
+  :from-handle (sink .sink-rt)
+  :err HtmlError :err-fn html-error-from-status
+  :ctx "html-sink-rollback" :status cl:t
+  :validate ((%require-sink-rollback-step sink checkpoint))
+  :let-binds ((sid (.sink-id sink)))
+  :lisp (ffi:html-sink-rollback rt-raw sid checkpoint))
 
 (eff:def-ffi-effect html-sink-checkpoint ((sink HtmlSink) -> :u64)
   :from-handle (sink .sink-rt)
   :err HtmlError :err-fn html-error-from-status
   :ctx "html-sink-checkpoint"
+  :validate ((%require-sink-checkpoint-step sink))
   :let-binds ((sid (.sink-id sink)))
   :lisp (ffi:html-sink-checkpoint rt-raw sid))
 
@@ -203,13 +248,21 @@
 
   (declare %sink-release-uninterruptible (HtmlSink -> (eff:Effect :r :e Unit)))
   (define (%sink-release-uninterruptible sink)
-    (do
-      (already? <- (eff:ref-modify (.sink-released sink) (fn (r) (Tuple r True))))
-      (if already?
-          (eff:eff-unit)
-          (let ((rt (eff:runtime-handle-raw (.sink-rt sink)))
-                (sid (.sink-id sink)))
-            (eff:eff-sync (fn () (progn (lisp (-> eff:RawVal) (rt sid) (ffi:html-sink-release rt sid)) Unit)))))))
+    (let ((rt (eff:runtime-handle-raw (.sink-rt sink)))
+          (sid (.sink-id sink)))
+      (do
+        (already? <- (eff:ref-modify (.sink-released sink) (fn (r) (Tuple r True))))
+        (if (lisp (-> Boolean) (sid already?)
+              (cl:and (cl:integerp sid)
+                      (cl:> sid 0)
+                      (cl:eq (cl:first (fk:html-sink-release-step
+                                        sid
+                                        (cl:if already?
+                                               cl:nil
+                                               (cl:list (cl:cons sid (cl:list 0 cl:nil 0))))))
+                             :ok)))
+            (eff:eff-sync (fn () (progn (lisp (-> eff:RawVal) (rt sid) (ffi:html-sink-release rt sid)) Unit)))
+            (eff:eff-unit)))))
 
   (declare with-html-sink (eff:HasHtml :r => (HtmlSink -> (eff:Effect :r HtmlError :a)) -> (eff:Effect :r HtmlError :a)))
   (define (with-html-sink use-fn)
@@ -233,6 +286,18 @@
           (sid (.sink-id sink)))
       (eff:eff-uninterruptible
        (do
+         (released? <- (eff:ref-get (.sink-released sink)))
+         (eff:require
+          (lisp (-> Boolean) (sid released?)
+            (cl:and (cl:integerp sid)
+                    (cl:> sid 0)
+                    (cl:eq (cl:first (fk:html-sink-finish-step
+                                      sid 0
+                                      (cl:if released?
+                                             cl:nil
+                                             (cl:list (cl:cons sid (cl:list 0 cl:nil 0))))))
+                           :ok)))
+          (HtmlNotFound "html-sink-finish: sink already released or invalid handle"))
          (html <- (eff:from-ffi-rt html-error-from-status rt "html-sink-finish"
                     (fn () (lisp (-> (Result I32 String)) (rt sid)
                              (rt:ffi-result (ffi:html-sink-finish rt sid))))))
@@ -524,15 +589,15 @@
     (lisp (-> U64) (max-streams max-suspense max-boundaries)
       (fk:hsusp-chunk-slot-demand max-streams max-suspense max-boundaries))))
 
-(eff:def-record HtmlRuntimeConfig (:prefix html-runtime-config)
-  (:max-concurrent-streams      :u32)
-  (:max-concurrent-suspense     :u32)
-  (:max-boundaries-per-suspense :u32)
-  (:max-prefix-bytes            :u32)
-  (:max-suffix-bytes            :u32)
-  (:max-chunk-bytes             :u32)
-  (:max-sse-frame-bytes         :u32)
-  (:panic-message-bytes         :u32))
+(eff:def-record HtmlRuntimeConfig (:prefix html-runtime-config :builder html-runtime-config)
+  (:max-concurrent-streams      :u32 :default 4)
+  (:max-concurrent-suspense     :u32 :default 2)
+  (:max-boundaries-per-suspense :u32 :default 4)
+  (:max-prefix-bytes            :u32 :default (effect:bytes 16 kb))
+  (:max-suffix-bytes            :u32 :default (effect:bytes 4 kb))
+  (:max-chunk-bytes             :u32 :default (effect:bytes 64 kb))
+  (:max-sse-frame-bytes         :u32 :default (effect:bytes 16 kb))
+  (:panic-message-bytes         :u32 :default (effect:bytes 256 b)))
 
 (eff:def-record HtmlRuntimeStats (:prefix html-runtime-stats)
   (:configured                    :u32)
@@ -548,30 +613,30 @@
   (:active-suspense-sessions      :u64)
   (:active-http-suspense-sessions :u64))
 
-(eff:def-record HtmlSuspenseConfig (:prefix html-suspense-config)
-  (:shadow-mode     ShadowRootMode)
-  (:delegates-focus :bool :accessor html-suspense-config-delegates-focus?)
-  (:clonable        :bool :accessor html-suspense-config-clonable?)
-  (:serializable    :bool :accessor html-suspense-config-serializable?)
-  (:timeout-ms      :u64)
-  (:max-boundaries  :u32))
+(eff:def-record HtmlSuspenseConfig (:prefix html-suspense-config :builder html-suspense-config)
+  (:shadow-mode     ShadowRootMode :default effect-html:ShadowRootOpen)
+  (:delegates-focus :bool          :accessor html-suspense-config-delegates-focus? :default coalton:False)
+  (:clonable        :bool          :accessor html-suspense-config-clonable?        :default coalton:False)
+  (:serializable    :bool          :accessor html-suspense-config-serializable?    :default coalton:False)
+  (:timeout-ms      :u64           :default 0)
+  (:max-boundaries  :u32           :default 0))
 
-(eff:def-record HtmlSuspenseSlotV2 (:prefix html-suspense-slot-v2)
-  (:fault-kind     SlotFaultKind)
-  (:delay-ms       :u64)
-  (:timeout-ms     :u64)
+(eff:def-record HtmlSuspenseSlotV2 (:prefix html-suspense-slot-v2 :builder html-suspense-slot-v2)
+  (:fault-kind     SlotFaultKind :default effect-html:SlotFaultOk)
+  (:delay-ms       :u64          :default 0)
+  (:timeout-ms     :u64          :default 0)
   (:name           :string)
-  (:ok-markup      :string)
-  (:err-markup     :string)
-  (:timeout-markup :string))
+  (:ok-markup      :string       :default "")
+  (:err-markup     :string       :default "")
+  (:timeout-markup :string       :default ""))
 
-(eff:def-record DatastarPatchOptions (:prefix datastar-patch-options)
-  (:mode                DatastarMode)
-  (:use-view-transition :bool :accessor datastar-patch-options-use-view-transition?)
-  (:only-if-missing     :bool :accessor datastar-patch-options-only-if-missing?)
-  (:selector            :string)
-  (:event-id            :string)
-  (:if-missing-policy   :string))
+(eff:def-record DatastarPatchOptions (:prefix datastar-patch-options :builder datastar-patch-options)
+  (:mode                DatastarMode :default effect-html:DatastarOuter)
+  (:use-view-transition :bool        :accessor datastar-patch-options-use-view-transition? :default coalton:False)
+  (:only-if-missing     :bool        :accessor datastar-patch-options-only-if-missing?     :default coalton:False)
+  (:selector            :string      :default "")
+  (:event-id            :string      :default "")
+  (:if-missing-policy   :string      :default ""))
 
 (eff:def-record ProgressiveHandle ()
   (:progressive-rt        eff:RuntimeHandle :accessor %progressive-rt)
@@ -581,7 +646,7 @@
 
   (declare default-html-suspense-config (U32 -> HtmlSuspenseConfig))
   (define (default-html-suspense-config max-boundaries)
-    (HtmlSuspenseConfig ShadowRootOpen False False False 0 max-boundaries))
+    (html-suspense-config :max-boundaries max-boundaries))
 
   ;; 1. Regional `HtmlRuntime` configure & stats
   (declare html-runtime-configure ((eff:HasHtml :r) => HtmlRuntimeConfig -> (eff:Effect :r HtmlError Unit)))
@@ -595,6 +660,13 @@
           (mse (html-runtime-config-max-sse-frame-bytes cfg))
           (mpm (html-runtime-config-panic-message-bytes cfg)))
       (do
+        (match (lisp (-> (Result String Unit)) (mcs msu mb mpr msx mch mse mpm)
+                 (cl:let ((res (fk:validate-html-runtime-config mcs msu mb mpr msx mch mse mpm)))
+                   (cl:if (cl:eq (cl:first res) :ok)
+                          (rt:make-result-ok rt:*coalton-unit*)
+                          (rt:make-result-err (cl:format cl:nil "html-runtime-configure rejected by ACL2 Domain 22 validator (~S)" (cl:second res))))))
+          ((Err msg) (eff:eff-fail (HtmlInvalidArg msg)))
+          ((Ok _) (eff:eff-unit)))
         (rt-raw <- (eff:asks-rt eff:html-handle))
         (eff:from-ffi-rt html-error-from-status rt-raw "html-runtime-configure"
           (fn () (lisp (-> (Result I32 Unit)) (rt-raw mcs msu mb mpr msx mch mse mpm)
@@ -822,18 +894,28 @@
        (Cons (html-suspense-submit-slot-v2 handle idx slot)
              (%build-suspense-v2-slot-effects handle (+ idx 1) rest)))))
 
-  (declare html-suspense-v2 (eff:HasHtml :r => HtmlSuspenseConfig * (List HtmlSuspenseSlotV2) -> (eff:Effect :r HtmlError String)))
-  (define (html-suspense-v2 cfg slots)
-    "Execute configurable V2 DSD Suspense slots concurrently with fault isolation and guaranteed abort cleanup."
+  (declare with-suspense-v2
+           ((eff:HasHtml :r) => HtmlSuspenseConfig * (SuspenseHandle -> (eff:Effect :r HtmlError :a))
+            -> (eff:Effect :r HtmlError :a)))
+  (define (with-suspense-v2 cfg use-fn)
+    "Begin a configurable V2 DSD Suspense session with `cfg`, execute `use-fn`, and
+     guarantee `html-suspense-abort` on error, defect, interruption, or incomplete exit
+     (idempotent no-op when already finished via `html-suspense-finish`)."
     (eff:eff-bracket
      (html-suspense-begin-v2 cfg)
      (fn (handle _) (eff:eff-ignore (html-suspense-abort handle)))
-     (fn (handle)
-       (do
-         (match slots
-           ((Nil) (eff:eff-unit))
-           (_     (eff:eff-void (eff:all-concurrent (%build-suspense-v2-slot-effects handle 0 slots)))))
-         (html-suspense-finish handle)))))
+     use-fn))
+
+  (declare html-suspense-v2 (eff:HasHtml :r => HtmlSuspenseConfig * (List HtmlSuspenseSlotV2) -> (eff:Effect :r HtmlError String)))
+  (define (html-suspense-v2 cfg slots)
+    "Execute configurable V2 DSD Suspense slots concurrently with fault isolation and guaranteed abort cleanup."
+    (with-suspense-v2 cfg
+      (fn (handle)
+        (do
+          (match slots
+            ((Nil) (eff:eff-unit))
+            (_     (eff:eff-void (eff:all-concurrent (%build-suspense-v2-slot-effects handle 0 slots)))))
+          (html-suspense-finish handle)))))
 
   (declare html-http-suspense-begin-v2
            (eff:HasHtml :r => U64 * HtmlSink * HtmlSink * U32 * HtmlSuspenseConfig -> (eff:Effect :r HtmlError Unit)))
@@ -858,6 +940,22 @@
                      (ffi:make-html-suspense-config
                       :shadow-mode sm :delegates-focus df :clonable cl
                       :serializable sr :timeout-ms tmo :max-boundaries mb)))))))))
+
+  (declare with-http-suspense-v2
+           ((eff:HasHtml :r) => U64 * HtmlSink * HtmlSink * U32 * HtmlSuspenseConfig
+            * (U64 -> (eff:Effect :r HtmlError :a))
+            -> (eff:Effect :r HtmlError :a)))
+  (define (with-http-suspense-v2 request-id prefix-sink suffix-sink boundary-count cfg use-fn)
+    "Begin an HTTP-streamed out-of-order V2 HTML5 DSD Suspense response on `request-id`
+     with `cfg`, execute `use-fn`, and guarantee `html-http-suspense-abort` on error, defect,
+     interruption, or incomplete exit (idempotent no-op when all slots already settled)."
+    (eff:eff-bracket
+     (do
+       (html-http-suspense-begin-v2 request-id prefix-sink suffix-sink boundary-count cfg)
+       (eff:eff-succeed request-id))
+     (fn (req-id _)
+       (eff:eff-ignore (html-http-suspense-abort req-id)))
+     use-fn))
 
   (declare html-http-suspense-resolve-slot-v2
            (eff:HasHtml :r => U64 * String * HtmlSink * SlotFaultKind -> (eff:Effect :r HtmlError Boolean)))
@@ -925,6 +1023,23 @@
                (html-progressive-emit-outlet handle cs))))
          (%emit-progressive-chunks handle rest)))))
 
+  (declare with-progressive
+           ((eff:HasHtml :r) => U64 * HtmlSink * (ProgressiveHandle -> (eff:Effect :r HtmlError :a))
+            -> (eff:Effect :r HtmlError :a)))
+  (define (with-progressive request-id shell-sink use-fn)
+    "Open a single-tree `ProgressivePage` stream on `request-id` from `shell-sink`, run
+     `use-fn` with the `ProgressiveHandle`, finish the balanced closing suffix via
+     `html-progressive-finish` when `use-fn` succeeds, and guarantee `html-progressive-abort`
+     on any error, defect, interruption, or incomplete exit (idempotent no-op when already finished)."
+    (eff:eff-bracket
+     (html-progressive-begin request-id shell-sink)
+     (fn (h _) (eff:eff-ignore (html-progressive-abort h)))
+     (fn (h)
+       (do
+         (res <- (use-fn h))
+         (html-progressive-finish h)
+         (eff:eff-succeed res)))))
+
   (declare html-progressive-page
            (eff:HasHtml :r => U64 * (HtmlSink -> (eff:Effect :r HtmlError Unit))
             * (List (HtmlSink -> (eff:Effect :r HtmlError Unit)))
@@ -935,13 +1050,8 @@
       (fn (shell-sink)
         (do
           (shell-fn shell-sink)
-          (eff:eff-bracket
-           (html-progressive-begin request-id shell-sink)
-           (fn (h _) (eff:eff-ignore (html-progressive-abort h)))
-           (fn (h)
-             (do
-               (%emit-progressive-chunks h outlet-chunks)
-               (html-progressive-finish h))))))))
+          (with-progressive request-id shell-sink
+            (fn (h) (%emit-progressive-chunks h outlet-chunks)))))))
 
   ;; 6. Datastar v1 V2 (`patch_elements_v2`, `patch_signals_v2`, `remove_elements`)
   (declare datastar-patch-elements-v2 (HtmlSink * DatastarPatchOptions -> (eff:Effect :r HtmlError String)))

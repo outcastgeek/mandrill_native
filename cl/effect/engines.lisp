@@ -162,6 +162,16 @@
   (:unique-count :ufix)
   (:packed       Octets))
 
+(def-record RateLimiterConfig (:accessors cl:nil :builder ratelimiter-config)
+  (:limit     :u64 :default 10)
+  (:window-ms :u64 :default (effect:ms 1 s))
+  (:min-limit :u64 :default 1)
+  (:max-limit :u64 :default 100))
+
+(def-record WorkflowEngineConfig (:accessors cl:nil :builder workflow-engine-config)
+  (:max-steps   :u32 :default 8)
+  (:max-history :u32 :default 16))
+
 ;; ===========================================================================
 ;; Domain 23 Certified ACL2 Kernel Production Wiring (ALL `eng-*` symbols)
 ;; ===========================================================================
@@ -740,7 +750,7 @@
                   (fn () (lisp (-> (Result I32 (Tuple3 U32 U32 String)))
                                (rt-raw hid run-id payload fail-step)
                            (cl:multiple-value-bind (st wfs exec-cnt out)
-                               (ffi:workflow-run rt-raw hid run-id payload :fail-step fail-step :capacity 0)
+                               (ffi:workflow-run rt-raw hid run-id payload :fail-step fail-step)
                              (cl:if (rt:ffi-status-ok-p st)
                                     (rt:make-result-ok (coalton-prelude:Tuple3 wfs exec-cnt out))
                                     (rt:make-result-err st)))))))
@@ -1076,4 +1086,95 @@
         (from-ffi-rt runtime-error-from-status rt-raw "service-job-exec"
           (fn () (lisp (-> (Result I32 Octets)) (rt-raw mcode payload)
                    (rt:ffi-result (ffi:service-job-exec
-                                   rt-raw mcode payload :capacity 0 :as-string cl:nil)))))))))
+                                   rt-raw mcode payload :capacity 0 :as-string cl:nil))))))))
+
+  ;; 12. Scoped Lifecycle Brackets
+  (declare with-stm
+           (HasRuntime :r => (StmHandle -> (Effect :r RuntimeError :a))
+            -> (Effect :r RuntimeError :a)))
+  (define (with-stm use-fn)
+    "Bracket creating a regional `StmHandle` and destroying it uninterruptibly on every `Exit`."
+    (eff-bracket
+     (stm-create)
+     (fn (h _) (eff-ignore (stm-destroy h)))
+     use-fn))
+
+  (declare with-persist-kv
+           (HasRuntime :r => (PersistKvHandle -> (Effect :r RuntimeError :a))
+            -> (Effect :r RuntimeError :a)))
+  (define (with-persist-kv use-fn)
+    "Bracket creating a regional `PersistKvHandle` and destroying it uninterruptibly on every `Exit`."
+    (eff-bracket
+     (persist-kv-create)
+     (fn (h _) (eff-ignore (persist-kv-destroy h)))
+     use-fn))
+
+  (declare with-persist-queue
+           (HasRuntime :r => UFix * (PersistQueueHandle -> (Effect :r RuntimeError :a))
+            -> (Effect :r RuntimeError :a)))
+  (define (with-persist-queue capacity use-fn)
+    "Bracket creating a regional `PersistQueueHandle` and destroying it uninterruptibly on every `Exit`."
+    (eff-bracket
+     (persist-queue-create capacity)
+     (fn (h _) (eff-ignore (persist-queue-destroy h)))
+     use-fn))
+
+  (declare with-ratelimit
+           (HasRuntime :r => RateLimiterConfig * (RateLimitHandle -> (Effect :r RuntimeError :a))
+            -> (Effect :r RuntimeError :a)))
+  (define (with-ratelimit cfg use-fn)
+    "Bracket creating a regional `RateLimitHandle` and destroying it uninterruptibly on every `Exit`."
+    (eff-bracket
+     (ratelimit-create (.limit cfg) (.window-ms cfg) (.min-limit cfg) (.max-limit cfg))
+     (fn (h _) (eff-ignore (ratelimit-destroy h)))
+     use-fn))
+
+  (declare with-workflow-engine
+           (HasRuntime :r => WorkflowEngineConfig * (WorkflowEngineHandle -> (Effect :r RuntimeError :a))
+            -> (Effect :r RuntimeError :a)))
+  (define (with-workflow-engine cfg use-fn)
+    "Bracket creating a regional `WorkflowEngineHandle` and destroying it uninterruptibly on every `Exit`."
+    (eff-bracket
+     (workflow-engine-create (.max-steps cfg) (.max-history cfg))
+     (fn (h _) (eff-ignore (workflow-engine-destroy h)))
+     use-fn))
+
+  (declare with-cluster
+           (HasRuntime :r => U32 * (ClusterHandle -> (Effect :r RuntimeError :a))
+            -> (Effect :r RuntimeError :a)))
+  (define (with-cluster shard-count use-fn)
+    "Bracket creating a regional `ClusterHandle` and destroying it uninterruptibly on every `Exit`."
+    (eff-bracket
+     (cluster-create shard-count)
+     (fn (h _) (eff-ignore (cluster-destroy h)))
+     use-fn))
+
+  (declare with-eventlog
+           (HasRuntime :r => UFix * (EventLogHandle -> (Effect :r RuntimeError :a))
+            -> (Effect :r RuntimeError :a)))
+  (define (with-eventlog max-events use-fn)
+    "Bracket creating a regional `EventLogHandle` and destroying it uninterruptibly on every `Exit`."
+    (eff-bracket
+     (eventlog-create max-events)
+     (fn (h _) (eff-ignore (eventlog-destroy h)))
+     use-fn))
+
+  (declare with-rpc
+           (HasRuntime :r => UFix * UFix * (RpcHandle -> (Effect :r RuntimeError :a))
+            -> (Effect :r RuntimeError :a)))
+  (define (with-rpc max-payload-bytes max-inflight use-fn)
+    "Bracket creating a regional `RpcHandle` and destroying it uninterruptibly on every `Exit`."
+    (eff-bracket
+     (rpc-create max-payload-bytes max-inflight)
+     (fn (h _) (eff-ignore (rpc-destroy h)))
+     use-fn))
+
+  (declare with-reactivity
+           (HasRuntime :r => UFix * UFix * (ReactivityHandle -> (Effect :r RuntimeError :a))
+            -> (Effect :r RuntimeError :a)))
+  (define (with-reactivity max-keys max-depth use-fn)
+    "Bracket creating a regional `ReactivityHandle` and destroying it uninterruptibly on every `Exit`."
+    (eff-bracket
+     (reactivity-create max-keys max-depth)
+     (fn (h _) (eff-ignore (reactivity-destroy h)))
+     use-fn)))

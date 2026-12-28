@@ -725,17 +725,16 @@
       (unless (eq (first check) :ok)
         (error "bootstrap-app-telemetry-runtime! (~S): effective telemetry config rejected (~S)"
                (and app-spec (mer-app-spec-name app-spec)) (second check)))
-      (let ((trimmed-ep (string-trim '(#\Space #\Tab #\Return #\Newline) eff-ep)))
-        (when (and (eq eff-export :otlp)
-                   (not (or (and (>= (length trimmed-ep) 7) (string= trimmed-ep "http://" :end1 7))
-                            (and (>= (length trimmed-ep) 8) (string= trimmed-ep "https://" :end1 8)))))
-          (error "bootstrap-app-telemetry-runtime! (~S): :otlp exporter requires an http:// or https:// endpoint, got ~S"
-                 (and app-spec (mer-app-spec-name app-spec)) eff-ep))
+      (let ((ep-check (mandrill-formal-kernels:validate-otlp-exporter-endpoint
+                       eff-export eff-ep)))
+        (unless (eq (first ep-check) :ok)
+          (error "bootstrap-app-telemetry-runtime! (~S): invalid :otlp-endpoint (~S), got ~S"
+                 (and app-spec (mer-app-spec-name app-spec)) (second ep-check) eff-ep))
         (let ((st (effect-otel-internal:otel-configure-runtime
                    rt-raw
                    :service-name eff-service
                    :filter-directives eff-filter
-                   :otlp-endpoint trimmed-ep
+                   :otlp-endpoint (second ep-check)
                    :log-routing eff-routing
                    :exporter-kind eff-export
                    :shutdown-budget-ms eff-budget
@@ -750,6 +749,113 @@
                    (and app-spec (mer-app-spec-name app-spec)) st))
           st)))))
 
+(defun bootstrap-app-server-runtime! (rt-raw app-spec)
+  "Configure Rust `effect_server` (`PreparedServerConfig` and optional `WebSocketOptions`)
+   from APP-SPEC's `:server` clause via `effect-server-internal`."
+  (let ((scfg (and app-spec (mer-app-spec-server-config app-spec))))
+    (when scfg
+      (let* ((cfg (effect-server-internal:make-server-config
+                   :protocols (getf scfg :protocols effect-server-internal:+mandrill-http-proto-http1-and-2+)
+                   :has-http1-limits (not (null (getf scfg :has-http1-limits)))
+                   :http1-max-headers (or (getf scfg :http1-max-headers) 0)
+                   :http1-read-buffer-bytes (or (getf scfg :http1-read-buffer-bytes) 0)
+                   :has-http1-header-timeout (not (null (getf scfg :has-http1-header-timeout)))
+                   :http1-header-timeout-ms (or (getf scfg :http1-header-timeout-ms) 0)
+                   :has-http2-limits (not (null (getf scfg :has-http2-limits)))
+                   :http2-max-header-list-bytes (or (getf scfg :http2-max-header-list-bytes) 0)
+                   :http2-max-frame-bytes (or (getf scfg :http2-max-frame-bytes) 0)
+                   :http2-stream-window-bytes (or (getf scfg :http2-stream-window-bytes) 0)
+                   :http2-connection-window-bytes (or (getf scfg :http2-connection-window-bytes) 0)
+                   :http2-max-send-buffer-bytes (or (getf scfg :http2-max-send-buffer-bytes) 0)
+                   :has-first-head-timeout (not (null (getf scfg :has-first-head-timeout)))
+                   :first-head-timeout-ms (or (getf scfg :first-head-timeout-ms) 0)
+                   :has-idle-timeout (not (null (getf scfg :has-idle-timeout)))
+                   :idle-timeout-ms (or (getf scfg :idle-timeout-ms) 0)
+                   :body-frames (or (getf scfg :body-frames) 64)
+                   :body-chunk-bytes (or (getf scfg :body-chunk-bytes) (effect:bytes 64 kb))
+                   :drain-timeout-ms (or (getf scfg :drain-timeout-ms) (effect:ms 2 s))
+                   :has-overload-reply (not (null (getf scfg :has-overload-reply)))
+                   :overload-status (or (getf scfg :overload-status) 503)))
+             (st (effect-server-internal:server-configure rt-raw cfg)))
+        (unless (= st effect-internal:+mandrill-status-ok+)
+          (error "bootstrap-app-server-runtime! (~S): server-configure failed (status=~D)"
+                 (mer-app-spec-name app-spec) st))
+        (when (getf scfg :has-ws-options)
+          (let* ((ws-opts (effect-server-internal:make-ws-options
+                           :max-frame-bytes (or (getf scfg :ws-max-frame-bytes) (effect:bytes 64 kb))
+                           :max-message-bytes (or (getf scfg :ws-max-message-bytes) (effect:bytes 64 kb))
+                           :close-timeout-ms (or (getf scfg :ws-close-timeout-ms) (effect:ms 2 s))))
+                 (wst (effect-server-internal:server-configure-ws-options rt-raw ws-opts)))
+            (unless (= wst effect-internal:+mandrill-status-ok+)
+              (error "bootstrap-app-server-runtime! (~S): server-configure-ws-options failed (status=~D)"
+                     (mer-app-spec-name app-spec) wst))))))
+    effect-internal:+mandrill-status-ok+))
+
+(defun bootstrap-app-html-runtime! (rt-raw app-spec)
+  "Configure Rust `effect_html` (`HtmlRuntimeConfig`) from APP-SPEC's `:html` clause
+   when `:html` is configured and `:html-bytes > 0` in the app's budget."
+  (let* ((hcfg (and app-spec (mer-app-spec-html-config app-spec)))
+         (bplist (and app-spec (mer-app-spec-budget-plist app-spec)))
+         (html-bytes (and (listp bplist) (getf bplist :html-bytes 0))))
+    (when (and hcfg (integerp html-bytes) (> html-bytes 0))
+      (let* ((cfg (effect-html-internal:make-html-runtime-config
+                   :max-concurrent-streams (or (getf hcfg :max-concurrent-streams) 4)
+                   :max-concurrent-suspense (or (getf hcfg :max-concurrent-suspense) 2)
+                   :max-boundaries-per-suspense (or (getf hcfg :max-boundaries-per-suspense) 4)
+                   :max-prefix-bytes (or (getf hcfg :max-prefix-bytes) (effect:bytes 16 kb))
+                   :max-suffix-bytes (or (getf hcfg :max-suffix-bytes) (effect:bytes 4 kb))
+                   :max-chunk-bytes (or (getf hcfg :max-chunk-bytes) (effect:bytes 64 kb))
+                   :max-sse-frame-bytes (or (getf hcfg :max-sse-frame-bytes) (effect:bytes 16 kb))
+                   :panic-message-bytes (or (getf hcfg :panic-message-bytes) (effect:bytes 256 b))))
+             (st (effect-html-internal:html-runtime-configure rt-raw cfg)))
+        (unless (= st effect-internal:+mandrill-status-ok+)
+          (error "bootstrap-app-html-runtime! (~S): html-runtime-configure failed (status=~D)"
+                 (mer-app-spec-name app-spec) st))))
+    effect-internal:+mandrill-status-ok+))
+
+(defun %db-config-extended-p (db-cfg)
+  (and (listp db-cfg) (not (null (getf db-cfg :has-extended-config)))))
+
+(defun open-app-sql-pool! (rt-handle rt-raw app-spec db-url max-connections &key (enable-mvcc t))
+  "Open a Turso SQL pool using APP-SPEC's extended `:db` options via
+   `effect-sql-internal:sql-pool-open-with-config` + `make-sql-pool-open-config`,
+   returning a typed Coalton `effect-sql:SqlPool`."
+  (let* ((db-cfg (and app-spec (mer-app-spec-db-config app-spec)))
+         (read-only (not (null (getf db-cfg :read-only))))
+         (eff-mvcc (and enable-mvcc (not read-only)))
+         (flags (logior
+                 effect-sql-internal:+mandrill-sql-flag-foreign-keys+
+                 (if eff-mvcc effect-sql-internal:+mandrill-sql-flag-mvcc+ 0)
+                 (if read-only
+                     effect-sql-internal:+mandrill-sql-flag-read-only+
+                     effect-sql-internal:+mandrill-sql-flag-create-if-missing+)
+                 (if (getf db-cfg :log-statements)
+                     effect-sql-internal:+mandrill-sql-flag-log-statements+ 0)
+                 (if (getf db-cfg :log-slow-statements)
+                     effect-sql-internal:+mandrill-sql-flag-log-slow-statements+ 0)))
+         (cfg (effect-sql-internal:make-sql-pool-open-config
+               :url db-url
+               :max-connections max-connections
+               :min-connections (or (getf db-cfg :min-connections) 0)
+               :busy-timeout-ms (or (getf db-cfg :busy-timeout-ms) (effect:ms 5 s))
+               :acquire-timeout-ms (or (getf db-cfg :acquire-timeout-ms) 0)
+               :idle-timeout-ms (or (getf db-cfg :idle-timeout-ms) 0)
+               :max-lifetime-ms (or (getf db-cfg :max-lifetime-ms) 0)
+               :encryption-cipher (or (getf db-cfg :encryption-cipher) "")
+               :encryption-hexkey (or (getf db-cfg :encryption-hexkey) "")
+               :sync-remote-url (or (getf db-cfg :sync-remote-url) "")
+               :flags flags)))
+    (multiple-value-bind (st pid)
+        (effect-sql-internal:sql-pool-open-with-config rt-raw cfg)
+      (unless (= st effect-internal:+mandrill-status-ok+)
+        (error "open-app-sql-pool! (~S): sql-pool-open-with-config ~S failed (status=~D)"
+               (and app-spec (mer-app-spec-name app-spec)) db-url st))
+      (coalton:call-coalton-function
+       effect-sql::%SqlPool
+       rt-handle pid db-url
+       (if eff-mvcc (coalton:coalton coalton:True) (coalton:coalton coalton:False))
+       (if read-only (coalton:coalton coalton:True) (coalton:coalton coalton:False))))))
+
 (defun bootstrap-app-web-runtime! (rt-raw app-spec)
   "Automatically bootstrap declared `def-app` `:web` security config, `:vite` manifest,
    and `:i18n` catalog (via single `load_dir` or atomic `stage`+`publish`) into Rust."
@@ -757,10 +863,44 @@
         (vite-sym (mer-app-spec-vite-manifest app-spec))
         (i18n-sym (mer-app-spec-i18n-catalog app-spec)))
     (when web-cfg
-      (let ((st (apply #'effect-server-web-internal:web-configure rt-raw web-cfg)))
-        (unless (= st effect-internal:+mandrill-status-ok+)
-          (error "bootstrap-app-web-runtime! (~S): web-configure failed (status=~D)"
-                 (mer-app-spec-name app-spec) st))))
+      (if (getf web-cfg :has-policy-v2)
+          (let* ((pcfg (effect-server-web-internal:make-web-policy-config
+                        :feature-flags (or (getf web-cfg :feature-flags) 0)
+                        :hsts-max-age-secs (or (getf web-cfg :hsts-max-age-secs) 0)
+                        :hsts-include-subdomains (not (null (getf web-cfg :hsts-include-subdomains)))
+                        :hsts-preload (not (null (getf web-cfg :hsts-preload)))
+                        :max-body-bytes (or (getf web-cfg :max-body-bytes) 0)
+                        :csp-policy (or (getf web-cfg :csp-policy) "")
+                        :cors-origins (or (getf web-cfg :cors-origin) "")
+                        :cors-credentials (not (null (getf web-cfg :cors-credentials)))
+                        :cors-methods (or (getf web-cfg :cors-methods) "")
+                        :cors-headers (or (getf web-cfg :cors-headers) "")
+                        :cors-max-age-secs (or (getf web-cfg :cors-max-age-secs) 0)
+                        :compression-level (or (getf web-cfg :compression-level) 0)
+                        :static-dir (or (getf web-cfg :static-dir) "")
+                        :default-locale (or (getf web-cfg :default-locale) "")))
+                 (st (effect-server-web-internal:web-configure-policy rt-raw pcfg)))
+            (unless (= st effect-internal:+mandrill-status-ok+)
+              (error "bootstrap-app-web-runtime! (~S): web-configure-policy failed (status=~D)"
+                     (mer-app-spec-name app-spec) st)))
+          (let ((st (effect-server-web-internal:web-configure
+                     rt-raw
+                     :feature-flags (or (getf web-cfg :feature-flags) 0)
+                     :hsts-max-age-secs (or (getf web-cfg :hsts-max-age-secs) 0)
+                     :max-body-bytes (or (getf web-cfg :max-body-bytes) 0)
+                     :csp-policy (or (getf web-cfg :csp-policy) "")
+                     :cors-origin (or (getf web-cfg :cors-origin) "")
+                     :static-dir (or (getf web-cfg :static-dir) "")
+                     :default-locale (or (getf web-cfg :default-locale) ""))))
+            (unless (= st effect-internal:+mandrill-status-ok+)
+              (error "bootstrap-app-web-runtime! (~S): web-configure failed (status=~D)"
+                     (mer-app-spec-name app-spec) st))))
+      (when (member :maintenance-mode web-cfg :test #'eq)
+        (let ((mst (effect-server-web-internal:web-maintenance-init
+                    rt-raw (getf web-cfg :maintenance-mode) (effect:seconds 30 s))))
+          (unless (= mst effect-internal:+mandrill-status-ok+)
+            (error "bootstrap-app-web-runtime! (~S): web-maintenance-init failed (status=~D)"
+                   (mer-app-spec-name app-spec) mst)))))
     (when vite-sym
       (let* ((mspec (or (effect-server-web-internal:find-vite-manifest vite-sym)
                         (and (symbolp vite-sym) (boundp vite-sym) (symbol-value vite-sym))))
@@ -911,17 +1051,43 @@ Any app-provided `:translations` entries override these defaults per locale and 
     (unless (eq (first check) :ok)
       (error "init-app-identity-runtime!: effective identity policy rejected (~S)" (second check)))
     (let ((csec (mandrill-formal-kernels:idp-cookie-secure (second check))))
-      (effect-server-identity-internal:identity-init-with-config
-       rt-raw pool-id key-octets
-       :auth-cookie auth-c
-       :flash-cookie flash-c
-       :cookie-path cpath
-       :session-ttl-secs sttl
-       :recent-auth-window-secs rwin
-       :pbkdf2-iterations pbkdf2
-       :same-site ss
-       :cookie-secure csec
-       :lockout-on-failure lockout))))
+      (if (getf id-cfg :has-v2-config)
+          (let ((cfg-v2 (effect-server-identity-internal:make-identity-config-v2
+                         :auth-cookie auth-c
+                         :flash-cookie flash-c
+                         :cookie-path cpath
+                         :session-ttl-secs (if (> sttl 0) sttl (effect:seconds 1 d))
+                         :recent-auth-window-secs (if (> rwin 0) rwin (effect:seconds 15 m))
+                         :pbkdf2-iterations (if (> pbkdf2 0) pbkdf2 10000)
+                         :same-site ss
+                         :cookie-secure csec
+                         :lockout-on-failure lockout
+                         :password-min-length (if (member :password-min-length id-cfg :test #'eq)
+                                                  (getf id-cfg :password-min-length) 6)
+                         :password-required-unique-chars (if (member :password-required-unique-chars id-cfg :test #'eq)
+                                                             (getf id-cfg :password-required-unique-chars) 1)
+                         :lockout-max-failed-attempts (if (member :lockout-max-failed-attempts id-cfg :test #'eq)
+                                                          (getf id-cfg :lockout-max-failed-attempts) 5)
+                         :lockout-default-secs (if (member :lockout-default-secs id-cfg :test #'eq)
+                                                   (getf id-cfg :lockout-default-secs) (effect:seconds 5 m))
+                         :require-confirmed-email (not (null (getf id-cfg :require-confirmed-email)))
+                         :require-unique-email (not (null (getf id-cfg :require-unique-email)))
+                         :enable-durable-sessions (if (member :enable-durable-sessions id-cfg :test #'eq)
+                                                      (not (null (getf id-cfg :enable-durable-sessions)))
+                                                      t))))
+            (effect-server-identity-internal:identity-init-with-config-v2
+             rt-raw pool-id key-octets cfg-v2))
+          (effect-server-identity-internal:identity-init-with-config
+           rt-raw pool-id key-octets
+           :auth-cookie auth-c
+           :flash-cookie flash-c
+           :cookie-path cpath
+           :session-ttl-secs sttl
+           :recent-auth-window-secs rwin
+           :pbkdf2-iterations pbkdf2
+           :same-site ss
+           :cookie-secure csec
+           :lockout-on-failure lockout)))))
 
 (defun bootstrap-app-cms-runtime! (rt-handle cancel-tok app-spec)
   "Automatically register all declared `(:includes (:module cms:mer-extension ... :extension ...))`

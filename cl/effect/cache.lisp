@@ -58,12 +58,41 @@
 
   (declare %validate-cache-bounds (UFix * UFix -> (Effect :r RuntimeError Unit)))
   (define (%validate-cache-bounds max-entries max-total-bytes)
-    "Fail-closed validation through ACL2 Domain 17 guard-verified `cache-config-valid-p`."
+    "Fail-closed validation through ACL2 Domain 17 guard-verified `cache-config-valid-p`
+and `cache-reconfigure-step`."
     (require (lisp (-> Boolean) (max-entries max-total-bytes)
-               (cl:not (cl:null (mandrill-formal-kernels:cache-config-valid-p
-                                 max-entries max-total-bytes))))
+               (cl:and (cl:not (cl:null (mandrill-formal-kernels:cache-config-valid-p
+                                         max-entries max-total-bytes)))
+                       (cl:let ((init (mandrill-formal-kernels:make-cache-state
+                                       max-entries max-total-bytes)))
+                         (cl:and (cl:eq (cl:first init) :ok)
+                                 (cl:eq (cl:first
+                                         (mandrill-formal-kernels:cache-reconfigure-step
+                                          (cl:second init) max-entries max-total-bytes 0))
+                                        :ok)))))
              (RtInvalidConfig
-              "cache-configure rejected by ACL2 cache-config-valid-p: max-entries and max-total-bytes must be >= 1")))
+              "cache-configure rejected by ACL2 cache-config-valid-p / cache-reconfigure-step: max-entries and max-total-bytes must be >= 1")))
+
+  (declare %validate-cache-put (RegionalCache * Octets * Octets * U64 -> (Effect :r RuntimeError Unit)))
+  (define (%validate-cache-put cache key val ttl-ms)
+    "Fail-closed admission check through ACL2 Domain 17 `cache-put-step`."
+    (let ((max-v (.cache-max-value-bytes cache)))
+      (eff-from-result
+       (match (lisp (-> (Result String Unit)) (max-v key val ttl-ms)
+                (cl:let* ((val-len (cl:length val))
+                          (cap-bytes (cl:if (cl:> max-v 0) max-v (cl:max val-len 1)))
+                          (init (mandrill-formal-kernels:make-cache-state 1 cap-bytes)))
+                  (cl:if (cl:not (cl:eq (cl:first init) :ok))
+                         (rt:make-result-err "cache-put rejected by ACL2 make-cache-state")
+                         (cl:let ((step (mandrill-formal-kernels:cache-put-step
+                                         (cl:second init) key val-len 0 ttl-ms)))
+                           (cl:if (cl:eq (cl:first step) :ok)
+                                  (rt:make-result-ok rt:*coalton-unit*)
+                                  (rt:make-result-err
+                                   (cl:format cl:nil "cache-put rejected by ACL2 cache-put-step (~S)"
+                                              (cl:second step))))))))
+         ((Ok _)    (Ok Unit))
+         ((Err msg) (Err (RtMemoryUnderbudget msg)))))))
 
   (declare cache-configure (HasRuntime :r => UFix * UFix * UFix -> (Effect :r RuntimeError RegionalCache)))
   (define (cache-configure max-entries max-total-bytes max-value-bytes)
@@ -98,6 +127,7 @@
           (rt-raw (runtime-handle-raw (.cache-rt cache))))
       (do
         (require (> ttl-ms 0) (RtInvalidArg "cache-put: ttl must be >= 1 millisecond"))
+        (%validate-cache-put cache key val ttl-ms)
         (from-ffi-rt runtime-error-from-status rt-raw "cache-put"
           (fn () (lisp (-> (Result I32 Unit)) (rt-raw key val ttl-ms)
                    (rt:ffi-status (rt:ffi-cache-put rt-raw key val ttl-ms))))))))
@@ -109,6 +139,7 @@
           (rt-raw (runtime-handle-raw (.cache-rt cache))))
       (do
         (require (> ttl-ms 0) (RtInvalidArg "cache-refresh: ttl must be >= 1 millisecond"))
+        (%validate-cache-put cache key val ttl-ms)
         (from-ffi-rt runtime-error-from-status rt-raw "cache-refresh"
           (fn () (lisp (-> (Result I32 Unit)) (rt-raw key val ttl-ms)
                    (rt:ffi-status (ffi:effect-cache-refresh rt-raw key val ttl-ms))))))))

@@ -21,16 +21,38 @@
        (funcall (find-symbol "RUN-RING-HELLO-SMOKE" '#:ring-hello-smoke))
        (sb-ext:exit :code 0))
       ((string= cmd "serve")
-       (let ((bind-addr (or (second (member "--bind" args :test #'string=)) "127.0.0.1:8080")))
+       (let* ((bind-addr (or (second (member "--bind" args :test #'string=)) "127.0.0.1:8080"))
+              (telemetry (copy-list (ring-hello:ring-hello-telemetry)))
+              (log-filter (or (second (member "--log-filter" args :test #'string=))
+                              (let ((v (sb-ext:posix-getenv "MER_LOG_FILTER")))
+                                (and v (plusp (length v)) v))
+                              (let ((v (sb-ext:posix-getenv "RUST_LOG")))
+                                (and v (plusp (length v)) v))))
+              (log-format (second (member "--log-format" args :test #'string=)))
+              (exporter   (second (member "--otel-exporter" args :test #'string=))))
+         (when log-filter
+           (setf (getf telemetry :log-filter) log-filter))
+         (when (member "--console-logs" args :test #'string=)
+           (setf (getf telemetry :console-output) t))
+         (when (member "--no-console-logs" args :test #'string=)
+           (setf (getf telemetry :console-output) nil))
+         (when (member "--trace-event-ring" args :test #'string=)
+           (setf (getf telemetry :trace-event-ring) t))
+         (when log-format
+           (setf (getf telemetry :json-format) (string-equal log-format "json")))
+         (when exporter
+           (setf (getf telemetry :exporter) (intern (string-upcase exporter) :keyword)))
          (effect-ring:serve ring-hello:*ring-hello-app*
                             :budget (ring-hello:ring-hello-budget)
+                            :telemetry telemetry
                             :routes ring-hello:*ring-hello-routes*
                             :bind-addr bind-addr
                             :banner-name "ring_hello"
                             :block t)
          (sb-ext:exit :code 0)))
       (t
-       (format *error-output* "Usage: ring_hello [--smoke | serve --bind HOST:PORT]~%")
+       (format *error-output*
+               "Usage: ring_hello [--smoke | serve --bind HOST:PORT [--log-filter EXPR] [--console-logs|--no-console-logs] [--log-format text|json] [--otel-exporter ring-only|console|json|otlp] [--trace-event-ring]]~%")
        (sb-ext:exit :code 2)))))
 
 (let* ((repo-root examples-bootstrap:*workspace-root*)

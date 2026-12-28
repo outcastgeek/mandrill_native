@@ -483,7 +483,21 @@ fn open_output_cache_actor(
     let actor_frames = run_frames.try_clone().map_err(map_mem)?;
     let env_task = Arc::clone(&rt.env);
     let ready_err = ready.clone();
+    let (trace_hi, trace_lo, span_id) = rt.env.current_trace_ids();
+    let inflight = crate::event_ring::InFlightGuard::begin_actor(
+        Arc::clone(&rt.env),
+        crate::event_ring::InFlightMeta {
+            op_id: rt.env.next_actor_op_id(),
+            subsystem: "web",
+            label: "output_cache_actor",
+            resource_id: 0,
+            trace_id_hi: trace_hi,
+            trace_id_lo: trace_lo,
+            span_id,
+        },
+    );
     let join_handle = rt.env.spawn_tracked_handle(async move {
+        let _inflight = inflight;
         let exit = effect! {
             run_with_frames;
             program: lifecycle,
@@ -2491,7 +2505,21 @@ fn start_prepared_prom_host(
     });
     let env_done = Arc::clone(&rt.env);
     let ready_err = port_ready.clone();
+    let (trace_hi, trace_lo, span_id) = rt.env.current_trace_ids();
+    let inflight = crate::event_ring::InFlightGuard::begin_actor(
+        Arc::clone(&rt.env),
+        crate::event_ring::InFlightMeta {
+            op_id: rt.env.next_actor_op_id(),
+            subsystem: "web",
+            label: "prometheus_host_actor",
+            resource_id: 0,
+            trace_id_hi: trace_hi,
+            trace_id_lo: trace_lo,
+            span_id,
+        },
+    );
     let join_handle = rt.env.spawn_tracked_handle(async move {
+        let _inflight = inflight;
         let exit = effect! {
             run_with_frames;
             program: host_eff,

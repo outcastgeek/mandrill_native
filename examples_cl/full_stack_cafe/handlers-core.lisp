@@ -21,16 +21,18 @@
 (mer:def-tween cafe-obs-tween (next req)
   :over  :mer-db/retry-tween
   :under :ingress
-  (_ <- (cafe-inc-requests!))
-  (_ <- (eff:eff-ignore
-         (web:web-prometheus-inc-counter
-          "cafe_http_requests_total"
-          "Total HTTP requests served by Mandrill Cafe"
-          1)))
-  (resp <- (next req))
-  (match (get resp :body)
-    ((ring:BodyAlreadyStreamed) resp)
-    (_ (assoc-in resp (:headers :x-cafe-service) cafe-service-name))))
+  (cafe-inc-requests!)
+  (web:web-prometheus-inc-counter
+   "cafe_http_requests_total"
+   "Total HTTP requests served by Mandrill Cafe"
+   1)
+  (with-span "full_stack_cafe::http" :kind :server
+    (metric! :count :cafe_http_requests_total)
+    (resp <- (next req))
+    (log! :info "cafe-request " (get req :uri ""))
+    (match (get resp :body)
+      ((ring:BodyAlreadyStreamed) resp)
+      (_ (assoc-in resp (:headers :x-cafe-service) cafe-service-name)))))
 
 ;;; Pyramid MultiView Exception Views (`EXCVIEW`) -----------------------------
 

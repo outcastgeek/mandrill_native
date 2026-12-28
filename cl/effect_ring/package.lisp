@@ -59,6 +59,7 @@
    #:new-coalton-cancel-token
    #:register-ring-routes!
    #:bootstrap-ring-web-runtime!
+   #:bootstrap-ring-telemetry-runtime!
    #:resolve-coalton-fn))
 
 (defpackage #:effect-ring
@@ -75,10 +76,20 @@
    (#:web     #:effect-server-web)
    (#:web-int #:effect-server-web-internal)
    (#:otel    #:effect-otel)
+   (#:otel-int #:effect-otel-internal)
    (#:ri      #:effect-ring-internal)
    (#:str     #:coalton/string)
    (#:lst     #:coalton/list))
+  (:import-from #:effect-otel
+   #:with-span
+   #:log!
+   #:metric!)
   (:export
+   ;; Observability re-exports (`effect-otel`)
+   #:with-span
+   #:log!
+   #:metric!
+
    ;; App Package Macro (`dsl.lisp`)
    #:def-ring-package
 
@@ -508,6 +519,8 @@
    ;; Unified Zero-Port Test Adapter (`testing.lisp`)
    #:with-test-server
    #:test-run-effect
+   #:test-recent-logs
+   #:test-inflight-ops
    #:request!
    #:get!
    #:post!
@@ -842,6 +855,8 @@
    #:req
    #:with-test-server
    #:test-run-effect
+   #:test-recent-logs
+   #:test-inflight-ops
    #:request!
    #:get!
    #:post!
@@ -862,6 +877,8 @@
    #:req
    #:with-test-server
    #:test-run-effect
+   #:test-recent-logs
+   #:test-inflight-ops
    #:request!
    #:get!
    #:post!

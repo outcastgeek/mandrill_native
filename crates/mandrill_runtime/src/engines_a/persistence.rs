@@ -113,7 +113,10 @@ pub struct KvHandle {
 }
 
 impl KvHandle {
-    pub(crate) fn create(raw: MandrillPersistKvConfig) -> BridgeResult<Self> {
+    pub(crate) fn create(
+        alloc: effect::memory::RegionAllocator<'static>,
+        raw: MandrillPersistKvConfig,
+    ) -> BridgeResult<Self> {
         let cap = parse_kv_capacity(raw)?;
         let map_mem = |e| (map_memory_status(e), "KV regional storage calculation failed");
         let payload = PreparedMemoryKeyValueStore::storage_bytes(cap).map_err(map_mem)?;
@@ -124,8 +127,12 @@ impl KvHandle {
             .saturating_add(cap.batches.get())
             .saturating_add(32);
         let demand = exact_payload_demand(payload, allocs, BASE_ALIGNMENT).map_err(map_mem)?;
-        let prepared =
-            prepare_engine_region(PERSIST_KV_REGION, demand, "KV region preparation refused")?;
+        let prepared = prepare_engine_region(
+            alloc,
+            PERSIST_KV_REGION,
+            demand,
+            "KV region preparation refused",
+        )?;
         let reserved_bytes = u64::try_from(prepared.report().reserved.get()).unwrap_or(u64::MAX);
         let store = PreparedMemoryKeyValueStore::prepare(&prepared, PERSIST_KV_REGION, cap)
             .map_err(|e| (map_memory_status(e), "PreparedMemoryKeyValueStore prepare refused"))?;

@@ -10,6 +10,7 @@
                "mandrill-ffi"
                "effect"
                "effect-html"
+               "effect-otel"
                "effect-ring")
   :serial t
   :components
