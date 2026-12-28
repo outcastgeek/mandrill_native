@@ -861,7 +861,8 @@
    #:expect-http
    #:test-run-effect
    #:test-recent-logs
-   #:test-inflight-ops)
+   #:test-inflight-ops
+   #:test-inflight-fibers)
   (:local-nicknames
    (#:mi   #:mer-internal)
    (#:eff  #:effect)
@@ -896,6 +897,7 @@
    #:test-run-effect
    #:test-recent-logs
    #:test-inflight-ops
+   #:test-inflight-fibers
    #:test-login!
    #:test-csrf!
    #:test-call

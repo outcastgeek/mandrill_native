@@ -4,9 +4,11 @@
 
 use crate::abi::MandrillStatus;
 use crate::engines_a::{exact_payload_demand, prepare_engine_region};
+use crate::event_ring::StackFmt;
 use crate::ffi::{BridgeResult, map_defect_status, map_memory_status};
 use crate::memory::BASE_ALIGNMENT;
 use crate::runtime::{MandrillRuntimeEnv, MandrillRuntimeInner};
+use core::fmt::Write as _;
 use effect::cluster::{
     AcceptancePolicy, ActivationId, ActivationOutcome, ActivationPhase, ClusterActivationStore,
     ClusterAddress, ClusterDefinition, ClusterEntityId, ClusterEntityType, ClusterObserverId,
@@ -137,20 +139,24 @@ impl PreparedClusterExecutor for FencedEchoExecutor {
         mut delivery: PreparedClusterDelivery,
     ) -> impl Future<Output = Result<(PreparedClusterDelivery, ReplyKind), Self::Error>> + Send
     {
-        let header = format!(
-            "ok:{}:{}:gen={}:",
-            self.entity_type, self.entity_id, self.generation
-        );
-        let req_bytes = delivery.payload().to_vec();
-        async move {
-            let mut full = Vec::with_capacity(header.len().saturating_add(req_bytes.len()));
-            full.extend_from_slice(header.as_bytes());
-            full.extend_from_slice(&req_bytes);
-            if delivery.append_reply(&full).is_err() {
-                let _ = delivery.append_reply(header.as_bytes());
+        let mut gen_buf = StackFmt::<32>::new();
+        let _ = write!(gen_buf, ":gen={}:", self.generation);
+        let _ = delivery.append_reply(b"ok:");
+        let _ = delivery.append_reply(self.entity_type.as_bytes());
+        let _ = delivery.append_reply(b":");
+        let _ = delivery.append_reply(self.entity_id.as_bytes());
+        let _ = delivery.append_reply(gen_buf.as_str().as_bytes());
+        let len = delivery.payload().len();
+        if len > 0 {
+            let mut payload_copy = [0_u8; CLUSTER_PAYLOAD_BYTES];
+            if let (Some(src), Some(dst)) =
+                (delivery.payload().get(..len), payload_copy.get_mut(..len))
+            {
+                dst.copy_from_slice(src);
+                let _ = delivery.append_reply(dst);
             }
-            Ok((delivery, ReplyKind::Success))
         }
+        core::future::ready(Ok((delivery, ReplyKind::Success)))
     }
 }
 

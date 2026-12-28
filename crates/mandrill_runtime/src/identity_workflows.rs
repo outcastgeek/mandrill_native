@@ -2,34 +2,35 @@
 //! and `EffectHtmlIdentityUiRenderer` operations on [`IdentityState`].
 
 use crate::abi::{MandrillIdentityKeyringStatus, MandrillIdentityUiPage, MandrillStatus};
-use crate::cms::write_json_value_to_string;
+use crate::cms::{build_json_string, json_bool_field, json_str_field};
 use crate::effect_ops::parse_json_value;
-use crate::ffi::BridgeResult;
+use crate::event_ring::StackFmt;
+use crate::ffi::{BridgeResult, map_memory_status};
 use crate::identity::{
-    IdentityEngine, IdentityState, authenticate_cookie_session, finish_login_outcome_effect,
-    validate_invocation_policies,
+    IdentityEngine, IdentityState, authenticate_cookie_session_effect,
+    finish_login_outcome_effect, validate_invocation_policies,
 };
 use crate::identity_config::{
-    base64_url_decode, base64_url_encode, check_identity_result, map_record_error, push_str,
-    push_u32,
+    base64_url_decode, base64_url_encode, check_identity_result, push_str, push_u32,
 };
 use crate::identity_keyring::{
-    MandrillExternalEvidence, PersonalDataJobDoc, protect_with_keyring, revoke_keyring_key,
-    rotate_keyring, status_keyring, unprotect_with_keyring,
+    MandrillExternalEvidence, PersonalDataJobDoc, protect_with_keyring, revoke_keyring_key_effect,
+    rotate_keyring_effect, status_keyring_effect, unprotect_with_keyring,
 };
 use crate::memory::{REGION_IDENTITY, prepare_subregion_exact_bytes};
 use effect::memory::{Bytes, MemoryPolicy, PreparedMemory, RegionId};
-use effect::{JsonValue, effect, effect_try_future};
-use effect_html::{SharedHtml, html, render_to_buffer};
-use effect_server_identity::authority::{
-    PermissionDecision, PermissionOperation, PermissionTarget, SelfGrant,
+use effect::{
+    JsonValue, JsonWriter, SchemaIssue, effect, effect_fail, effect_map, memory_write,
 };
+use effect_html::demand::HtmlRenderDemand;
+use effect_html::{SharedHtml, html, render_to_buffer};
+use effect_server_identity::authority::{PermissionOperation, PermissionTarget, SelfGrant};
 use effect_server_identity::definition::{LoginInput, LoginOutcome};
 use effect_server_identity::native::http::StatusCode;
 use effect_server_identity::native::identity::CompletedAuthentication;
 use effect_server_identity::native::identity::models::{
-    EmailAddress, IdentityUser, LoginProvider, PasskeyCredentialId, ProviderKey, RecoveryCode,
-    RoleId, UserId, UserLoginInfo, UserName,
+    EmailAddress, IdentityUser, LoginProvider, PasskeyCredentialId, PhoneNumber, ProviderKey,
+    RecoveryCode, RoleId, UserId, UserLoginInfo, UserName,
 };
 use effect_server_identity::native::identity::passkeys::{
     PasskeyAssertionResponse, PasskeyPolicy, PublicKeyCredentialRequestOptions,
@@ -50,7 +51,6 @@ use effect_server_identity::{
     EffectHtmlIdentityUiConfig, EffectHtmlIdentityUiRenderer, IdentityError,
     evaluate_actor_decision, evaluate_actor_policy, identity,
 };
-use std::collections::BTreeMap;
 use std::num::NonZeroU16;
 use std::sync::Arc;
 
@@ -58,7 +58,6 @@ const MAX_SCOPED_PAGE_LIMIT: u32 = 200;
 const NATIVE_PAGE_CHUNK: u32 = 100;
 const DEFAULT_RECOVERY_CODE_COUNT: usize = 8;
 const UI_PAGE_CAPACITY_BYTES: usize = 64 * 1024;
-const UI_REGION_CAPACITY_BYTES: usize = 128 * 1024;
 
 const fn map_ui_page(page_kind: u32) -> BridgeResult<IdentityUiPage> {
     let page = match page_kind {
@@ -109,37 +108,20 @@ impl IdentityState {
 
     pub fn keyring_rotate(&self) -> BridgeResult<String> {
         let engine = self.require_engine()?;
-        let eff = effect_try_future! {
-            once;
-            body: move |_cancel| async move {
-                let _ = engine.protected_store.inner().configuration();
-                rotate_keyring(engine.key_repo.repo()).await
-            },
-            on_error: core::convert::identity,
-        };
+        let _ = engine.protected_store.inner().configuration();
+        let eff = rotate_keyring_effect(engine.key_repo.clone());
         self.run_sync(&eff, "identity keyring_rotate failed")
     }
 
     pub fn keyring_revoke(&self, key_id: &str) -> BridgeResult<()> {
         let engine = self.require_engine()?;
-        let key_owned = key_id.to_owned();
-        let eff = effect_try_future! {
-            once;
-            body: move |_cancel| async move {
-                revoke_keyring_key(engine.key_repo.repo(), &key_owned).await
-            },
-            on_error: core::convert::identity,
-        };
+        let eff = revoke_keyring_key_effect(engine.key_repo.clone(), key_id.to_owned());
         self.run_sync(&eff, "identity keyring_revoke failed")
     }
 
     pub fn keyring_status(&self) -> BridgeResult<MandrillIdentityKeyringStatus> {
         let engine = self.require_engine()?;
-        let eff = effect_try_future! {
-            once;
-            body: move |_cancel| async move { status_keyring(engine.key_repo.repo()).await },
-            on_error: core::convert::identity,
-        };
+        let eff = status_keyring_effect(engine.key_repo.clone());
         self.run_sync(&eff, "identity keyring_status failed")
     }
 
@@ -488,13 +470,21 @@ impl IdentityState {
             storage: &engine.backing.construction,
             verify_external(evidence),
         };
-        let verified = self
-            .run_sync(&verify_eff, "identity verify_external failed")?
-            .ok_or((MandrillStatus::Unauthorized, "external identity verification rejected"))?;
-        let ext_eff = identity! {
-            identity: &engine.definition,
+        let eng_login = Arc::clone(&engine);
+        let ext_eff = effect! {
+            bind;
             storage: &engine.backing.construction,
-            external_login(verified, false),
+            program: verify_eff,
+            body: move |verified_opt| {
+                verified_opt.map_or_else(
+                    || effect_fail! { error: MandrillStatus::Unauthorized, },
+                    |verified| identity! {
+                        identity: &eng_login.definition,
+                        storage: &eng_login.backing.construction,
+                        external_login(verified, false),
+                    },
+                )
+            },
         };
         self.complete_step_up_to_cookie(engine, ext_eff, "identity external_login failed")
     }
@@ -636,14 +626,21 @@ impl IdentityState {
                 authority.from_completed(&completed).await
             },
         };
-        let actor = self.run_sync(&verify_eff, "identity bearer_logout verify failed")?;
-        let logout_eff = identity! {
-            identity: &engine.definition,
+        let eng_logout = Arc::clone(&engine);
+        let bound = effect! {
+            bind;
             storage: &engine.backing.construction,
-            logout_bearer(actor),
+            program: verify_eff,
+            body: move |actor| {
+                identity! {
+                    identity: &eng_logout.definition,
+                    storage: &eng_logout.backing.construction,
+                    logout_bearer(actor),
+                }
+            },
         };
         drop(engine);
-        self.run_sync(&logout_eff, "identity bearer_logout failed")
+        self.run_sync(&bound, "identity bearer_logout failed")
     }
 
     // -----------------------------------------------------------------------
@@ -689,29 +686,36 @@ impl IdentityState {
         let export_json = encode_personal_data_json(&user, &roles, &claims, &logins)?;
         let job_id = UserId::new().as_uuid();
         let owner_str = user.id().to_string();
-        let eng_accept = Arc::clone(&engine);
-        let accept_eff = effect_try_future! {
-            once;
-            body: move |_cancel| async move {
-                let _ = eng_accept
-                    .jobs
-                    .accept(&owner_str, job_id, None, PersonalDataJobDoc { export_json })
-                    .await
-                    .map_err(|e| map_record_error(&e))?;
-                Ok::<(), MandrillStatus>(())
-            },
-            on_error: core::convert::identity,
-        };
-        self.run_sync(&accept_eff, "identity personal_data accept failed")?;
-
-        let read_eff = identity! {
+        let accept_eff = identity! {
             identity: &engine.definition,
             storage: &engine.backing.construction,
-            personal_data_job(actor, job_id),
+            invoke_capability_once((owner_str, job_id, export_json)),
+            native |storage, _native, (owner, id, json), authority, policies| {
+                let _ = validate_invocation_policies(&authority, &policies)?;
+                let _ = storage
+                    .jobs()?
+                    .accept(&owner, id, None, PersonalDataJobDoc { export_json: json })
+                    .await
+                    .map_err(|r| IdentityError::Record(Box::new(r)))?;
+                Ok(())
+            },
+        };
+        let eng_read = Arc::clone(&engine);
+        let read_bound = effect! {
+            bind;
+            storage: &engine.backing.construction,
+            program: accept_eff,
+            body: move |()| {
+                identity! {
+                    identity: &eng_read.definition,
+                    storage: &eng_read.backing.construction,
+                    personal_data_job(actor.clone(), job_id),
+                }
+            },
         };
         drop(engine);
         let doc = self
-            .run_sync(&read_eff, "identity personal_data_job read failed")?
+            .run_sync(&read_bound, "identity personal_data_job failed")?
             .ok_or((MandrillStatus::NotFound, "personal data export job not found"))?;
         Ok(doc.value.export_json)
     }
@@ -833,12 +837,14 @@ impl IdentityState {
         let page = map_ui_page(page_kind)?;
         let ui_region = RegionId::named("mandrill.identity.ui");
         let page_cap = Bytes::new(UI_PAGE_CAPACITY_BYTES);
+        let demand = HtmlRenderDemand::exact_fit(page_cap)
+            .map_err(|e| (map_memory_status(e), "identity UI demand overflow"))?;
         let ui_mem = prepare_subregion_exact_bytes(
             memory,
             REGION_IDENTITY,
             ui_region,
-            UI_REGION_CAPACITY_BYTES,
-            64,
+            demand.partition_bytes.get(),
+            demand.required_alignment,
             MemoryPolicy::BoundedAllocation,
             "identity UI memory prepare failed",
         )?
@@ -846,9 +852,9 @@ impl IdentityState {
 
         let mut cfg = EffectHtmlIdentityUiConfig::new(ui_mem, ui_region, page_cap, "en");
         if !csrf_token.is_empty() {
-            let csrf_owned = csrf_token.to_owned();
+            let csrf_owned = Arc::<str>::from(csrf_token);
             cfg = cfg.with_head(SharedHtml::from_fn(move |writer| {
-                let tok = csrf_owned.as_str();
+                let tok = csrf_owned.as_ref();
                 writer.emit(&html! { meta name="csrf-token" content=(tok); });
             }));
         }
@@ -879,19 +885,16 @@ impl IdentityState {
         cookie_header: &str,
     ) -> BridgeResult<(Arc<IdentityEngine>, SelfGrant)> {
         let engine = self.require_engine()?;
-        let env = Arc::clone(&self.env);
-        let eng_clone = Arc::clone(&engine);
-        let cookie_owned = cookie_header.to_owned();
-        let eff = effect_try_future! {
-            once;
-            body: move |_cancel| async move {
-                let (actor, _user, _env_data) =
-                    authenticate_cookie_session(&env, &eng_clone, &cookie_owned).await?;
-                Ok::<SelfGrant, MandrillStatus>(actor)
-            },
-            on_error: core::convert::identity,
+        let auth_eff = authenticate_cookie_session_effect(
+            Arc::clone(&self.env),
+            Arc::clone(&engine),
+            cookie_header.to_owned(),
+        );
+        let actor_eff = effect_map! {
+            program: auth_eff,
+            map: |(actor, _session)| actor,
         };
-        let actor = self.run_sync(&eff, "identity cookie authentication failed")?;
+        let actor = self.run_sync(&actor_eff, "identity cookie authentication failed")?;
         Ok((engine, actor))
     }
 
@@ -955,14 +958,16 @@ impl IdentityState {
             let claim_type = claim_type_dec.clone();
             let perm_val = perm_val_dec.clone();
             async move {
-                decide_collection_access(
+                let policy = collection_access_policy(&claim_type, &perm_val);
+                let expires_at = OffsetDateTime::now_utc() + Duration::seconds(300);
+                evaluate_actor_decision(
                     &b,
                     actor_id,
+                    &policy,
                     &c,
-                    &claim_type,
-                    &perm_val,
                     PermissionTarget::Accounts,
                     PermissionOperation::AccountsRead,
+                    expires_at,
                 )
                 .await
             }
@@ -1023,14 +1028,16 @@ impl IdentityState {
             let claim_type = claim_type_dec.clone();
             let perm_val = perm_val_dec.clone();
             async move {
-                decide_collection_access(
+                let policy = collection_access_policy(&claim_type, &perm_val);
+                let expires_at = OffsetDateTime::now_utc() + Duration::seconds(300);
+                evaluate_actor_decision(
                     &b,
                     actor_id,
+                    &policy,
                     &c,
-                    &claim_type,
-                    &perm_val,
                     PermissionTarget::Roles,
                     PermissionOperation::RolesRead,
+                    expires_at,
                 )
                 .await
             }
@@ -1101,14 +1108,16 @@ impl IdentityState {
                         Arc::from(action),
                         Arc::from(resource),
                         move |actor_id, _a, _r| async move {
-                            decide_collection_access(
+                            let policy = collection_access_policy(&perm_claim_type, &required_perm);
+                            let expires_at = OffsetDateTime::now_utc() + Duration::seconds(300);
+                            evaluate_actor_decision(
                                 &backend,
                                 actor_id,
+                                &policy,
                                 &claims,
-                                &perm_claim_type,
-                                &required_perm,
                                 target,
                                 operation,
+                                expires_at,
                             )
                             .await
                         },
@@ -1152,43 +1161,18 @@ struct CollectionScopeSpec<'a> {
 // Scoped Decision, Binary Packing, & Structured JSON Codecs
 // ---------------------------------------------------------------------------
 
-async fn decide_collection_access(
-    backend: &effect_server_identity::SqlxIdentityStore,
-    actor_id: UserId,
-    claims_options: &effect_server_identity::presets::ClaimsIdentityOptions,
+fn collection_access_policy(
     perm_claim_type: &str,
     required_perm: &str,
-    target: PermissionTarget,
-    operation: PermissionOperation,
-) -> Result<PermissionDecision, IdentityError> {
-    let expires_at = OffsetDateTime::now_utc() + Duration::seconds(300);
+) -> RoleClaimAuthorizationPolicy {
     if required_perm.is_empty() {
-        let policy = RoleClaimAuthorizationPolicy::require_authenticated_user();
-        return evaluate_actor_decision(
-            backend,
-            actor_id,
-            &policy,
-            claims_options,
-            target,
-            operation,
-            expires_at,
+        RoleClaimAuthorizationPolicy::require_authenticated_user()
+    } else {
+        RoleClaimAuthorizationPolicy::require_claim(
+            perm_claim_type.to_owned(),
+            required_perm.to_owned(),
         )
-        .await;
     }
-    let policy = RoleClaimAuthorizationPolicy::require_claim(
-        perm_claim_type.to_owned(),
-        required_perm.to_owned(),
-    );
-    evaluate_actor_decision(
-        backend,
-        actor_id,
-        &policy,
-        claims_options,
-        target,
-        operation,
-        expires_at,
-    )
-    .await
 }
 
 fn pack_accounts_page(accounts: &[AccountView], next: Option<UserId>) -> Vec<u8> {
@@ -1228,42 +1212,42 @@ fn pack_roles_page(roles: &[RoleView], next: Option<RoleId>) -> Vec<u8> {
     out
 }
 
+fn json_opt_str_field(
+    w: &mut JsonWriter,
+    key: &str,
+    val: Option<&str>,
+) -> Result<(), SchemaIssue> {
+    w.property(key)?;
+    match val {
+        Some(s) => w.string(s),
+        None => w.null(),
+    }
+}
+
 fn serialize_passkey_request_options(
     options: &PublicKeyCredentialRequestOptions,
 ) -> BridgeResult<String> {
-    let mut root: BTreeMap<String, JsonValue> = BTreeMap::new();
-    let _ = root.insert(
-        String::from("challenge"),
-        JsonValue::String(base64_url_encode(options.challenge().as_bytes())),
-    );
     let timeout_ms = u64::try_from(options.timeout().as_millis()).unwrap_or(300_000);
-    let _ = root.insert(String::from("timeout"), JsonValue::from(timeout_ms));
-    let _ = root.insert(
-        String::from("rpId"),
-        JsonValue::String(options.relying_party_id().to_owned()),
-    );
-    let _ = root.insert(
-        String::from("userVerification"),
-        JsonValue::String(options.user_verification().as_str().to_owned()),
-    );
-    let allow: Vec<JsonValue> = options
-        .allow_credentials()
-        .iter()
-        .map(|desc| {
-            let mut item: BTreeMap<String, JsonValue> = BTreeMap::new();
-            let _ = item.insert(
-                String::from("id"),
-                JsonValue::String(base64_url_encode(desc.id().as_bytes())),
-            );
-            let _ = item.insert(
-                String::from("type"),
-                JsonValue::String(String::from("public-key")),
-            );
-            JsonValue::Object(item.into_iter().collect())
-        })
-        .collect();
-    let _ = root.insert(String::from("allowCredentials"), JsonValue::Array(allow));
-    write_json_value_to_string(&JsonValue::Object(root.into_iter().collect()))
+    let challenge = base64_url_encode(options.challenge().as_bytes());
+    build_json_string(|w| {
+        w.begin_object()?;
+        json_str_field(w, "challenge", &challenge)?;
+        w.property("timeout")?;
+        w.u64(timeout_ms)?;
+        json_str_field(w, "rpId", options.relying_party_id())?;
+        json_str_field(w, "userVerification", options.user_verification().as_str())?;
+        w.property("allowCredentials")?;
+        w.begin_array()?;
+        for desc in options.allow_credentials() {
+            let cred_id = base64_url_encode(desc.id().as_bytes());
+            w.begin_object()?;
+            json_str_field(w, "id", &cred_id)?;
+            json_str_field(w, "type", "public-key")?;
+            w.end_object()?;
+        }
+        w.end_array()?;
+        w.end_object()
+    })
 }
 
 fn parse_passkey_assertion_json(raw: &str) -> BridgeResult<PasskeyAssertionResponse> {
@@ -1324,71 +1308,44 @@ fn encode_personal_data_json(
     claims: &[effect_server_identity::presets::NativeIdentityClaim],
     logins: &[UserLoginInfo],
 ) -> BridgeResult<String> {
-    let mut root: BTreeMap<String, JsonValue> = BTreeMap::new();
-    let _ = root.insert(String::from("user_id"), JsonValue::String(user.id().to_string()));
-    let _ = root.insert(
-        String::from("user_name"),
-        user.user_name()
-            .map_or(JsonValue::Null, |u| JsonValue::String(u.to_string())),
-    );
-    let _ = root.insert(
-        String::from("email"),
-        user.email()
-            .map_or(JsonValue::Null, |e| JsonValue::String(e.to_string())),
-    );
-    let _ = root.insert(
-        String::from("email_confirmed"),
-        JsonValue::Bool(user.email_confirmed()),
-    );
-    let _ = root.insert(
-        String::from("phone_number"),
-        user.phone_number()
-            .map_or(JsonValue::Null, |p| JsonValue::String(p.to_string())),
-    );
-    let _ = root.insert(
-        String::from("phone_number_confirmed"),
-        JsonValue::Bool(user.phone_number_confirmed()),
-    );
-    let _ = root.insert(
-        String::from("two_factor_enabled"),
-        JsonValue::Bool(user.two_factor_enabled()),
-    );
-    let role_vals = roles
-        .iter()
-        .map(|r| JsonValue::String(r.clone()))
-        .collect::<Vec<_>>();
-    let _ = root.insert(String::from("roles"), JsonValue::Array(role_vals));
-    let claim_vals = claims
-        .iter()
-        .map(|c| {
-            let mut obj: BTreeMap<String, JsonValue> = BTreeMap::new();
-            let _ = obj.insert(
-                String::from("type"),
-                JsonValue::String(c.claim_type().as_str().to_owned()),
-            );
-            let _ = obj.insert(
-                String::from("value"),
-                JsonValue::String(c.claim_value().as_str().to_owned()),
-            );
-            JsonValue::Object(obj.into_iter().collect())
-        })
-        .collect::<Vec<_>>();
-    let _ = root.insert(String::from("claims"), JsonValue::Array(claim_vals));
-    let login_vals = logins
-        .iter()
-        .map(|l| {
-            let mut obj: BTreeMap<String, JsonValue> = BTreeMap::new();
-            let _ = obj.insert(
-                String::from("provider"),
-                JsonValue::String(l.login_provider().as_str().to_owned()),
-            );
-            let _ = obj.insert(
-                String::from("provider_key"),
-                JsonValue::String(l.provider_key().as_str().to_owned()),
-            );
-            JsonValue::Object(obj.into_iter().collect())
-        })
-        .collect::<Vec<_>>();
-    let _ = root.insert(String::from("external_logins"), JsonValue::Array(login_vals));
-    write_json_value_to_string(&JsonValue::Object(root.into_iter().collect()))
+    let mut uid_buf = StackFmt::<64>::new();
+    let _ = memory_write! {
+        into: uid_buf,
+        format: format_args!("{}", user.id()),
+    };
+    build_json_string(|w| {
+        w.begin_object()?;
+        json_str_field(w, "user_id", uid_buf.as_str())?;
+        json_opt_str_field(w, "user_name", user.user_name().map(UserName::as_str))?;
+        json_opt_str_field(w, "email", user.email().map(EmailAddress::as_str))?;
+        json_bool_field(w, "email_confirmed", user.email_confirmed())?;
+        json_opt_str_field(w, "phone_number", user.phone_number().map(PhoneNumber::as_str))?;
+        json_bool_field(w, "phone_number_confirmed", user.phone_number_confirmed())?;
+        json_bool_field(w, "two_factor_enabled", user.two_factor_enabled())?;
+        w.property("roles")?;
+        w.begin_array()?;
+        for role in roles {
+            w.string(role)?;
+        }
+        w.end_array()?;
+        w.property("claims")?;
+        w.begin_array()?;
+        for claim in claims {
+            w.begin_object()?;
+            json_str_field(w, "type", claim.claim_type().as_str())?;
+            json_str_field(w, "value", claim.claim_value().as_str())?;
+            w.end_object()?;
+        }
+        w.end_array()?;
+        w.property("external_logins")?;
+        w.begin_array()?;
+        for login in logins {
+            w.begin_object()?;
+            json_str_field(w, "provider", login.login_provider().as_str())?;
+            json_str_field(w, "provider_key", login.provider_key().as_str())?;
+            w.end_object()?;
+        }
+        w.end_array()?;
+        w.end_object()
+    })
 }

@@ -14,18 +14,20 @@ use crate::effect_ops::{EffectOpsState, EnvConfigSource};
 use crate::effect_transport::EffectTransportState;
 use crate::engines_a::EnginesAState;
 use crate::engines_b::EnginesBState;
+pub use crate::event_ring::StackFmt;
 use crate::event_ring::{EventRing, InFlightGuard};
 use crate::ffi::{BridgeResult, RegionalByteStore, map_memory_status};
 use crate::html::HtmlState;
 use crate::http::ServerState;
 use crate::identity::IdentityState;
 use crate::memory::{
-    EventRingShape, REGION_EVENT_RING, REGION_OTEL, REGION_RAYON, REGION_SERVER, REGION_TOKIO,
-    REGION_TRACING, RuntimePolicy, aws_lc_allocation_calls,
-    compute_foundation_demand_with_policy, memory_report_to_abi, memory_usage_to_abi,
-    prepare_runtime_memory_with_policy, process_region_usage, program_allocator_usage,
-    program_allocator_usage_to_abi, run_frames_usage_to_abi, run_frames_work_count,
-    run_frames_work_layout, runtime_region_from_index,
+    EventRingShape, REGION_CMS, REGION_EVENT_RING, REGION_HTML, REGION_IDENTITY, REGION_OTEL,
+    REGION_RAYON, REGION_SERVER, REGION_SQL, REGION_TOKIO, REGION_TRACING, REGION_WEB,
+    RuntimePolicy, aws_lc_allocation_calls, compute_foundation_demand_with_policy,
+    memory_report_to_abi, memory_usage_to_abi, prepare_runtime_memory_with_policy,
+    process_region_usage, program_allocator_usage, program_allocator_usage_to_abi,
+    run_frames_usage_to_abi, run_frames_work_count, run_frames_work_layout,
+    runtime_region_from_index,
 };
 use crate::memory_pools::MemoryPoolsState;
 use crate::otel::{OtelState, prepare_tracing_foundation};
@@ -33,15 +35,15 @@ use crate::sql::SqlState;
 use crate::tokio_ops::PreparedTestClockState;
 use crate::web::WebState;
 use effect::memory::{
-    Buffer, Bytes, FixedIndex, FramePool, MemoryError, MetadataLock, PreparedMemory, RegionId,
-    RunFrames,
+    Buffer, Bytes, FixedIndex, FramePool, MemoryError, MetadataLock, PreparedMemory,
+    RegionAllocator, RegionId, RunFrames,
 };
 use effect::{
     AdmissionCapacity, AsyncQueue, Cancellation, ClockError, CpuExecutor, Defect, Deferred,
     DiagnosticCapacity, Diagnostics, Effect, EffectEnvironment, Exit, Logger, MemoryMetricRecorder,
     MetricCapacity, PreparedCancellationPool, PreparedConsole, ProviderAdmission, QueueError,
     QueueShutdown, ScheduledJob, StandardConsole, TestWallClock, Tracer, UtcMillis, WallClock,
-    effect, effect_future, effect_sync,
+    effect, effect_future, effect_sync, service,
 };
 use effect_rayon::RayonCpu;
 use effect_rayon::native::{ThreadPool as RayonThreadPool, ThreadPoolBuilder as RayonPoolBuilder};
@@ -331,6 +333,10 @@ impl ErrorDetailStore {
     }
 }
 
+/// Composed `effect_otel` + `effect_tracing` structured subsystem log emitter.
+pub type SubsystemLogEmitter =
+    Arc<dyn Fn(effect_otel::Level, &str, &str) + Send + Sync>;
+
 /// Core `Effect<A, E, R>` execution environment backing `MandrillRuntime`.
 #[derive(EffectEnvironment)]
 #[effect_environment(
@@ -375,7 +381,9 @@ pub struct MandrillRuntimeEnv {
     pub(crate) shutdown_requested: AtomicBool,
     pub(crate) signal_stop: Cancellation,
     pub(crate) active_trace: MetadataLock<(u64, u64, u64)>,
-    pub(crate) tracked_tasks: MetadataLock<Vec<TrackedTask>>,
+    pub(crate) subsystem_log: MetadataLock<Option<SubsystemLogEmitter>>,
+    pub(crate) tracked_tasks: MetadataLock<FixedIndex<'static, u64, TrackedTask>>,
+    pub(crate) next_tracked_task_seq: AtomicU64,
 }
 
 /// Per-operation `EffectEnvironment` carrying an independent `Cancellation` token
@@ -413,6 +421,12 @@ impl MandrillRuntimeEnv {
         self.shutdown_requested.load(Ordering::Acquire)
     }
 
+    /// Return the consumer-configured bounded handle slab capacity (`ring.inflight_capacity`).
+    #[must_use]
+    pub(crate) fn handle_capacity(&self) -> usize {
+        self.op_cancellations.with(|idx| idx.capacity())
+    }
+
     /// Read the active W3C trace context `(trace_id_hi, trace_id_lo, span_id)` for this runtime.
     #[must_use]
     pub(crate) fn current_trace_ids(&self) -> (u64, u64, u64) {
@@ -424,6 +438,38 @@ impl MandrillRuntimeEnv {
         self.active_trace.with(|ids| {
             *ids = (trace_id_hi, trace_id_lo, span_id);
         });
+    }
+
+    /// Install or clear the composed `effect_otel` + `effect_tracing` subsystem log emitter.
+    pub(crate) fn set_subsystem_log_emitter(&self, emitter: Option<SubsystemLogEmitter>) {
+        self.subsystem_log.with(|slot| *slot = emitter);
+    }
+
+    /// Emit a structured subsystem log entry through the installed `effect_otel` + `effect_tracing` emitter.
+    pub(crate) fn emit_subsystem_log(
+        &self,
+        level: effect_otel::Level,
+        target: &str,
+        message: &str,
+    ) {
+        let emitter = self.subsystem_log.with(|slot| slot.clone());
+        if let Some(emit) = emitter {
+            emit(level, target, message);
+        }
+    }
+
+    /// Construct a lazy composable `Effect` emitting a structured subsystem log entry
+    /// through the runtime's composed `effect_otel` + `effect_tracing` emitter.
+    pub(crate) fn log_effect(
+        level: effect_otel::Level,
+        target: &'static str,
+        message: &'static str,
+    ) -> Effect<(), MandrillStatus, Self> {
+        service! {
+            env: move |env: &Self| {
+                env.emit_subsystem_log(level, target, message);
+            },
+        }
     }
 
     /// Reserve an independent per-op `Cancellation` from `op_cancel_pool` and index it by `op_id`.
@@ -467,9 +513,11 @@ impl MandrillRuntimeEnv {
         match cloned {
             Some(Ok(cancel)) => {
                 let _ = cancel.request();
-                self.event_ring.emit_ring_trace_if_enabled(0, 0, 0, || {
-                    format!("event_ring op_cancel requested op_id={op_id}")
-                });
+                if self.event_ring.is_trace_enabled() {
+                    let mut buf = StackFmt::<256>::new();
+                    let _ = write!(buf, "event_ring op_cancel requested op_id={op_id}");
+                    self.event_ring.emit_ring_trace_str(0, 0, 0, buf.as_str());
+                }
                 Ok(())
             }
             Some(Err(mem)) => Err((map_memory_status(mem), "op cancellation clone refused")),
@@ -605,25 +653,6 @@ impl MandrillRuntimeEnv {
         }
     }
 
-    /// Offer onto an `effect::AsyncQueue` asynchronously via framed cancellable `Effect` execution.
-    pub(crate) async fn offer_queue<A>(
-        self: &Arc<Self>,
-        queue: &AsyncQueue<A>,
-        value: A,
-        cancel: Cancellation,
-    ) -> Exit<(), QueueError>
-    where
-        A: Send + 'static,
-    {
-        match self
-            .run_cancellable_framed(cancel, queue.offer::<OpEnv>(value))
-            .await
-        {
-            Ok(exit) => exit,
-            Err(mem) => Exit::Die(mem.into()),
-        }
-    }
-
     /// Take from an `effect::AsyncQueue` asynchronously via framed cancellable `Effect` execution.
     pub(crate) async fn take_queue<A>(
         self: &Arc<Self>,
@@ -680,16 +709,17 @@ impl MandrillRuntimeEnv {
         TrackedTask { finished, done }
     }
 
-    /// Spawn a background task and register its `TrackedTask` so `MandrillRuntimeInner::destroy`
-    /// deterministically joins every background task before sealing `PreparedMemory`.
+    /// Spawn a background task and register its `TrackedTask` in `REGION_TOKIO` so
+    /// `MandrillRuntimeInner::destroy` deterministically joins every task before sealing `PreparedMemory`.
     pub(crate) fn spawn_tracked_task<F>(self: &Arc<Self>, future: F)
     where
         F: Future<Output = ()> + Send + 'static,
     {
         let task = self.spawn_tracked_handle(future);
+        let seq = self.next_tracked_task_seq.fetch_add(1, Ordering::Relaxed);
         self.tracked_tasks.with(|tasks| {
-            tasks.retain(|h| !h.is_finished());
-            tasks.push(task);
+            reap_finished_tracked_tasks(tasks);
+            let _ = tasks.insert(seq, task);
         });
     }
 
@@ -740,9 +770,12 @@ impl MandrillRuntimeEnv {
         Ok(())
     }
 
-    /// Take all currently tracked task handles for deterministic teardown drain.
-    pub(crate) fn take_tracked_tasks(&self) -> Vec<TrackedTask> {
-        self.tracked_tasks.with(core::mem::take)
+    /// Remove and return one tracked task handle from `REGION_TOKIO` for deterministic teardown drain.
+    fn take_one_tracked_task(&self) -> Option<TrackedTask> {
+        self.tracked_tasks.with(|tasks| {
+            let key = tasks.entries().first().map(|(k, _)| *k)?;
+            tasks.remove(&key).map(|(_, handle)| handle)
+        })
     }
 
     /// Run a typed `Effect` directly on the shared regional `RunFrames` via `effect!`.
@@ -822,23 +855,29 @@ impl MandrillRuntimeEnv {
             })
         })
     }
+}
 
-    /// Run a bounded future synchronously on the runtime's Tokio executor under timeout `limit`.
-    pub(crate) fn block_on_timeout<F: Future>(
-        &self,
-        limit: Duration,
-        future: F,
-    ) -> Result<F::Output, MandrillStatus> {
-        let cancel = self
-            .cancellation
-            .try_clone()
-            .map_err(map_memory_status)?;
-        let dispatch = self.dispatch_slot.as_dispatch();
-        with_tracing_default(&dispatch, || {
-            self.tasks
-                .runtime()
-                .block_on(timeout_on_clock(&self.prepared_clock, limit, cancel, future))
-        })
+fn reap_finished_tracked_tasks(tasks: &mut FixedIndex<'static, u64, TrackedTask>) {
+    loop {
+        let mut done_keys = [0u64; 32];
+        let mut done_len = 0usize;
+        for (key, handle) in tasks.entries() {
+            if handle.is_finished()
+                && let Some(slot) = done_keys.get_mut(done_len)
+            {
+                *slot = *key;
+                done_len += 1;
+                if done_len == done_keys.len() {
+                    break;
+                }
+            }
+        }
+        if done_len == 0 {
+            break;
+        }
+        for key in done_keys.iter().take(done_len) {
+            let _ = tasks.remove(key);
+        }
     }
 }
 
@@ -854,6 +893,12 @@ struct PreparedTokioBundle {
     op_cancel_pool: PreparedCancellationPool,
     op_cancellations: FixedIndex<'static, u64, Cancellation>,
     deadlines: FixedIndex<'static, u64, PreparedTokioDeadline>,
+    tracked_tasks: FixedIndex<'static, u64, TrackedTask>,
+}
+
+struct RuntimeBuffers {
+    err_buf: Buffer<'static>,
+    diag_drain_buf: Buffer<'static>,
 }
 
 struct RuntimeEnvParts<'a> {
@@ -891,7 +936,7 @@ pub struct MandrillRuntimeInner {
     pub(crate) otel: Arc<OtelState>,
     pub(crate) cms: Arc<CmsState>,
     pub(crate) last_error: MetadataLock<ErrorDetailStore>,
-    pub(crate) pending_diag_drain: MetadataLock<Option<Vec<u8>>>,
+    pub(crate) pending_diag_drain: MetadataLock<(bool, Buffer<'static>)>,
     pub(crate) shutdown_requested: AtomicBool,
 }
 
@@ -913,28 +958,35 @@ fn spawn_os_signal_canceller(env: &Arc<MandrillRuntimeEnv>, sleep_frames: FrameP
             span_id: 0,
         },
     );
-    env.spawn_tracked_task(async move {
-        let _inflight = inflight;
-        while !stop.is_requested() && !env_task.is_shutdown_requested() {
-            if OS_SIGNAL_RECEIVED.swap(false, Ordering::AcqRel) {
-                env_task.shutdown_requested.store(true, Ordering::Release);
-                let _ = env_task.cancellation.request();
-                env_task.cancel_all_ops();
-                break;
+    let program: Effect<(), (), MandrillRuntimeEnv> = effect_future! {
+        once;
+        body: move |_cancel| async move {
+            let _inflight = inflight;
+            while !stop.is_requested() && !env_task.is_shutdown_requested() {
+                if OS_SIGNAL_RECEIVED.swap(false, Ordering::AcqRel) {
+                    env_task.shutdown_requested.store(true, Ordering::Release);
+                    let _ = env_task.cancellation.request();
+                    env_task.cancel_all_ops();
+                    break;
+                }
+                let Ok(sleep_cancel) = stop.try_clone() else {
+                    break;
+                };
+                let Ok(sleep_fut) = effect::Clock::sleep(
+                    &env_task.clock,
+                    Duration::from_millis(50),
+                    sleep_cancel,
+                    Some(&sleep_frames),
+                ) else {
+                    break;
+                };
+                let _ = race_futures(sleep_fut, stop.cancelled()).await;
             }
-            let Ok(sleep_cancel) = env_task.run_frames.reserve_cancellation() else {
-                break;
-            };
-            let Ok(sleep_fut) = effect::Clock::sleep(
-                &env_task.clock,
-                Duration::from_millis(50),
-                sleep_cancel,
-                Some(&sleep_frames),
-            ) else {
-                break;
-            };
-            let _ = race_futures(sleep_fut, stop.cancelled()).await;
-        }
+        },
+    };
+    let env_exec = Arc::clone(env);
+    env.spawn_tracked_task(async move {
+        let _ = env_exec.run_framed(program).await;
     });
 }
 
@@ -973,6 +1025,52 @@ fn prepare_tokio_runtime_owner(
     Ok(RuntimeOwner::Regional(rt_res.initialize_shared(raw_rt)))
 }
 
+struct SubsystemAllocators {
+    event_ring: RegionAllocator<'static>,
+    transport: RegionAllocator<'static>,
+    otel: Option<RegionAllocator<'static>>,
+    server: Option<RegionAllocator<'static>>,
+    web: Option<RegionAllocator<'static>>,
+    html: Option<RegionAllocator<'static>>,
+    cms: Option<RegionAllocator<'static>>,
+    sql: Option<RegionAllocator<'static>>,
+    identity: Option<RegionAllocator<'static>>,
+}
+
+fn prepare_subsystem_allocators(
+    cfg: &MandrillBudgetConfig,
+    memory: &PreparedMemory<'static>,
+) -> BridgeResult<SubsystemAllocators> {
+    let map_mem = |e: MemoryError| (map_memory_status(e), "subsystem allocator binding refused");
+    let event_ring = memory.allocator(REGION_EVENT_RING).map_err(map_mem)?;
+    let transport = memory.allocator(REGION_EVENT_RING).map_err(map_mem)?;
+    let otel = if cfg.otel_bytes > 0 {
+        Some(memory.allocator(REGION_OTEL).map_err(map_mem)?)
+    } else if cfg.tracing_bytes > 0 {
+        Some(memory.allocator(REGION_TRACING).map_err(map_mem)?)
+    } else {
+        None
+    };
+    let opt = |bytes: u64, region: RegionId| -> BridgeResult<Option<RegionAllocator<'static>>> {
+        if bytes > 0 {
+            Ok(Some(memory.allocator(region).map_err(map_mem)?))
+        } else {
+            Ok(None)
+        }
+    };
+    Ok(SubsystemAllocators {
+        event_ring,
+        transport,
+        otel,
+        server: opt(cfg.server_bytes, REGION_SERVER)?,
+        web: opt(cfg.web_bytes, REGION_WEB)?,
+        html: opt(cfg.html_bytes, REGION_HTML)?,
+        cms: opt(cfg.cms_bytes, REGION_CMS)?,
+        sql: opt(cfg.sql_bytes, REGION_SQL)?,
+        identity: opt(cfg.identity_bytes, REGION_IDENTITY)?,
+    })
+}
+
 impl MandrillRuntimeInner {
     /// Provision a runtime with default [`RuntimePolicy`].
     pub(crate) fn create(cfg: &MandrillBudgetConfig) -> BridgeResult<Box<Self>> {
@@ -994,6 +1092,9 @@ impl MandrillRuntimeInner {
             EventRing::prepare(&memory, REGION_EVENT_RING, &ring_shape).map_err(map_mem)?;
         let err_buf = memory
             .buffer(REGION_EVENT_RING, Bytes::new(ring_shape.error_detail_bytes))
+            .map_err(map_mem)?;
+        let diag_drain_buf = memory
+            .buffer(REGION_EVENT_RING, Bytes::new(ring_shape.diag_drain_bytes))
             .map_err(map_mem)?;
         let prepared_console = PreparedConsole::prepare(
             &memory,
@@ -1055,7 +1156,10 @@ impl MandrillRuntimeInner {
             memory,
             regions,
             env,
-            err_buf,
+            RuntimeBuffers {
+                err_buf,
+                diag_drain_buf,
+            },
             tracing_foundation,
             dispatch_slot,
         )
@@ -1110,7 +1214,9 @@ impl MandrillRuntimeInner {
             shutdown_requested: AtomicBool::new(false),
             signal_stop,
             active_trace: MetadataLock::new((0, 0, 0)),
-            tracked_tasks: MetadataLock::new(Vec::new()),
+            subsystem_log: MetadataLock::new(None),
+            tracked_tasks: MetadataLock::new(tb.tracked_tasks),
+            next_tracked_task_seq: AtomicU64::new(1),
         })
     }
 
@@ -1119,35 +1225,16 @@ impl MandrillRuntimeInner {
         memory: PreparedMemory<'static>,
         regions: Vec<RegionId>,
         env: Arc<MandrillRuntimeEnv>,
-        err_buf: Buffer<'static>,
+        buffers: RuntimeBuffers,
         tracing_foundation: Option<crate::otel::TracingFoundation>,
         dispatch_slot: SharedDispatch,
     ) -> BridgeResult<Box<Self>> {
-        let map_mem = |e: MemoryError| (map_memory_status(e), "subsystem allocator binding refused");
-        let event_ring_alloc = memory.allocator(REGION_EVENT_RING).map_err(map_mem)?;
-        let transport_region = if cfg.server_bytes > 0 {
-            REGION_SERVER
-        } else {
-            REGION_EVENT_RING
-        };
-        let transport_alloc = memory.allocator(transport_region).map_err(map_mem)?;
-        let otel_alloc = if cfg.otel_bytes > 0 {
-            Some(memory.allocator(REGION_OTEL).map_err(map_mem)?)
-        } else if cfg.tracing_bytes > 0 {
-            Some(memory.allocator(REGION_TRACING).map_err(map_mem)?)
-        } else {
-            None
-        };
+        let allocs = prepare_subsystem_allocators(cfg, &memory)?;
         let effect_transport = Arc::new(EffectTransportState::new(
             Arc::clone(&env),
-            transport_alloc,
-            otel_alloc,
+            allocs.transport,
+            allocs.otel,
         ));
-        let server = ServerState::new(Arc::clone(&env));
-        let web = Arc::new(WebState::new(Arc::clone(&env)));
-        let html = Arc::new(HtmlState::new(Arc::clone(&env)));
-        let sql = Arc::new(SqlState::new(Arc::clone(&env)));
-        let identity = Arc::new(IdentityState::new(Arc::clone(&env)));
         let otel = Arc::new(OtelState::prepare(
             &memory,
             crate::otel::OtelPrepareArgs {
@@ -1161,34 +1248,49 @@ impl MandrillRuntimeInner {
             },
         )?);
         env.event_ring.set_trace_emitter(Some(otel.ring_trace_emitter()));
-        let cms = Arc::new(CmsState::new(Arc::clone(&env), Arc::clone(&html), cfg.cms_bytes));
+        let server = ServerState::new(Arc::clone(&env), allocs.server, Arc::clone(&otel));
+        let web = Arc::new(WebState::new(Arc::clone(&env), allocs.web));
+        let html = Arc::new(HtmlState::new(Arc::clone(&env), allocs.html));
+        let sql = Arc::new(SqlState::new(Arc::clone(&env), allocs.sql));
+        let identity = Arc::new(IdentityState::new(Arc::clone(&env), allocs.identity));
+        let cms = Arc::new(CmsState::new(
+            Arc::clone(&env),
+            Arc::clone(&html),
+            cfg.cms_bytes,
+            allocs.cms,
+        ));
         let web_hooks: Arc<dyn crate::http::WebRequestHooks> = web.clone();
         server.set_web_hooks(web_hooks);
         let html_writer: Arc<dyn crate::web::HtmlTextWriter> = html.clone();
         web.set_html_writer(html_writer);
         let ops_alloc = crate::memory::clone_region_alloc(
-            &event_ring_alloc,
+            &allocs.event_ring,
             "effect_ops allocator clone refused",
         )?;
         let conc_alloc = crate::memory::clone_region_alloc(
-            &event_ring_alloc,
+            &allocs.event_ring,
             "effect_concurrency allocator clone refused",
         )?;
         let engines_a_alloc = crate::memory::clone_region_alloc(
-            &event_ring_alloc,
+            &allocs.event_ring,
             "engines_a allocator clone refused",
         )?;
+        let pools_alloc = crate::memory::clone_region_alloc(
+            &allocs.event_ring,
+            "memory_pools allocator clone refused",
+        )?;
+        let handle_cap = env.handle_capacity();
         Ok(Box::new(Self {
             config: *cfg,
             memory,
             regions,
             env,
-            effect_ops: EffectOpsState::new(ops_alloc)?,
-            effect_concurrency: EffectConcurrencyState::new(conc_alloc),
+            effect_ops: EffectOpsState::new(ops_alloc, handle_cap)?,
+            effect_concurrency: EffectConcurrencyState::new(conc_alloc, handle_cap),
             effect_transport,
             engines_a: EnginesAState::new(engines_a_alloc),
-            engines_b: EnginesBState::new(event_ring_alloc),
-            memory_pools: MemoryPoolsState::new(),
+            engines_b: EnginesBState::new(allocs.event_ring),
+            memory_pools: MemoryPoolsState::new(pools_alloc, handle_cap),
             test_clocks: PreparedTestClockState::new(),
             server,
             web,
@@ -1197,8 +1299,8 @@ impl MandrillRuntimeInner {
             identity,
             otel,
             cms,
-            last_error: MetadataLock::new(ErrorDetailStore::new(err_buf)),
-            pending_diag_drain: MetadataLock::new(None),
+            last_error: MetadataLock::new(ErrorDetailStore::new(buffers.err_buf)),
+            pending_diag_drain: MetadataLock::new((false, buffers.diag_drain_buf)),
             shutdown_requested: AtomicBool::new(false),
         }))
     }
@@ -1277,6 +1379,11 @@ impl MandrillRuntimeInner {
         let deadlines =
             FixedIndex::prepare(memory.allocator(REGION_TOKIO).map_err(map_mem)?, timers.get())
                 .map_err(map_mem)?;
+        let tracked_tasks = FixedIndex::prepare(
+            memory.allocator(REGION_TOKIO).map_err(map_mem)?,
+            ring.tracked_task_capacity,
+        )
+        .map_err(map_mem)?;
 
         Ok(PreparedTokioBundle {
             tasks,
@@ -1290,6 +1397,7 @@ impl MandrillRuntimeInner {
             op_cancel_pool,
             op_cancellations,
             deadlines,
+            tracked_tasks,
         })
     }
 
@@ -1490,25 +1598,39 @@ impl MandrillRuntimeInner {
         self.spawn_tracked_effect(op_id, "runtime", "ping", 0, eff)
     }
 
-    /// Pull up to `out.len()` events from `EventRing`, waiting at most `timeout_ms`.
+    /// Pull up to `out.len()` events from `EventRing`, waiting at most `timeout_ms`
+    /// through framed `Effect` execution.
     pub(crate) fn wait_batch(
         &self,
         out: &mut [MandrillEvent],
         timeout_ms: u32,
     ) -> BridgeResult<usize> {
-        let cancel = self
+        if out.is_empty() {
+            return Ok(0);
+        }
+        let eff = EventRing::wait_batch_effect(timeout_ms);
+        let first_ev = match self
             .env
-            .cancellation
-            .try_clone()
-            .map_err(|e| (map_memory_status(e), "wait_batch cancellation clone refused"))?;
-        let dispatch = self.env.dispatch_slot.as_dispatch();
-        let count = with_tracing_default(&dispatch, || {
-            self.env.tasks.runtime().block_on(
-                self.env
-                    .event_ring
-                    .wait_batch(&self.env.prepared_clock, cancel, out, timeout_ms),
-            )
-        })?;
+            .block_on_framed(&eff)
+            .map_err(|e| (map_memory_status(e), "wait_batch frame reservation refused"))?
+        {
+            Exit::Success(ev) => ev,
+            Exit::Fail(err) => return Err(err),
+            Exit::Interrupted => {
+                return Err((MandrillStatus::Cancelled, "event ring wait interrupted"));
+            }
+            Exit::Die(d) => {
+                return Err((
+                    d.memory_error()
+                        .map_or(MandrillStatus::InternalDefect, map_memory_status),
+                    "event ring wait defect",
+                ));
+            }
+            Exit::FinalizationFailed(_) => {
+                return Err((MandrillStatus::InternalDefect, "event ring wait defect"));
+            }
+        };
+        let count = self.env.event_ring.finish_wait_batch(first_ev, out)?;
         for ev in out.iter().take(count) {
             if ev.op_id != 0
                 && ev.kind != MandrillEventKind::CmsCapabilityCall as u32
@@ -1520,7 +1642,8 @@ impl MandrillRuntimeInner {
         Ok(count)
     }
 
-    /// Request cooperative runtime shutdown and enqueue `LifespanShutdown` on `EventRing`.
+    /// Request cooperative runtime shutdown and enqueue `LifespanShutdown` on `EventRing`
+    /// via framed `EventRing::push_effect`.
     pub(crate) fn request_shutdown(&self) -> BridgeResult<()> {
         let first = !self.shutdown_requested.swap(true, Ordering::AcqRel);
         self.env.shutdown_requested.store(true, Ordering::Release);
@@ -1528,6 +1651,12 @@ impl MandrillRuntimeInner {
         self.env.cancel_all_ops();
         let _ = self.env.signal_stop.request();
         if first {
+            let log_eff = MandrillRuntimeEnv::log_effect(
+                effect_otel::Level::DEBUG,
+                "mandrill_runtime::runtime",
+                "runtime shutdown requested",
+            );
+            let _ = self.env.poll_once_framed(&log_eff);
             let (trace_id_hi, trace_id_lo, _) = self.env.current_trace_ids();
             let event = MandrillEvent {
                 kind: MandrillEventKind::LifespanShutdown as u32,
@@ -1536,14 +1665,40 @@ impl MandrillRuntimeInner {
                 trace_id_lo,
                 ..MandrillEvent::empty()
             };
-            let dispatch = self.env.dispatch_slot.as_dispatch();
-            with_tracing_default(&dispatch, || {
-                self.env
-                    .tasks
-                    .runtime()
-                    .block_on(self.env.event_ring.push_async(event))
-            })
-            .map_err(|st| (st, "failed to enqueue LifespanShutdown event"))?;
+            let eff = EventRing::push_effect(event);
+            let exit = self.env.block_on_framed(&eff).map_err(|e| {
+                (
+                    map_memory_status(e),
+                    "failed to reserve frames for LifespanShutdown",
+                )
+            })?;
+            match exit {
+                Exit::Success(()) => {}
+                Exit::Fail(QueueError::Shutdown) => {
+                    return Err((
+                        MandrillStatus::Closed,
+                        "failed to enqueue LifespanShutdown event",
+                    ));
+                }
+                Exit::Interrupted => {
+                    return Err((
+                        MandrillStatus::Cancelled,
+                        "failed to enqueue LifespanShutdown event",
+                    ));
+                }
+                Exit::Die(defect) => {
+                    let st = defect
+                        .memory_error()
+                        .map_or(MandrillStatus::InternalDefect, map_memory_status);
+                    return Err((st, "failed to enqueue LifespanShutdown event"));
+                }
+                Exit::FinalizationFailed(_) => {
+                    return Err((
+                        MandrillStatus::InternalDefect,
+                        "failed to enqueue LifespanShutdown event",
+                    ));
+                }
+            }
         }
         Ok(())
     }
@@ -1613,23 +1768,49 @@ impl MandrillRuntimeInner {
         program_allocator_usage_to_abi(program_allocator_usage())
     }
 
-    /// Losslessly drain `Diagnostics` into newline-delimited UTF-8 for two-phase FFI sizing.
+    /// Losslessly drain `Diagnostics` into newline-delimited UTF-8 for two-phase FFI sizing,
+    /// retaining pending bytes inside `REGION_EVENT_RING`.
     pub(crate) fn drain_diagnostics_bytes(&self, out_cap: usize) -> Vec<u8> {
-        self.pending_diag_drain.with(|pending| {
-            if let Some(existing) = pending.as_ref() {
-                if out_cap >= existing.len() {
-                    return pending.take().unwrap_or_default();
+        self.pending_diag_drain.with(|(has_pending, buf)| {
+            if *has_pending {
+                let bytes = buf.as_slice().to_vec();
+                if out_cap >= bytes.len() {
+                    buf.clear();
+                    *has_pending = false;
                 }
-                return existing.clone();
+                return bytes;
             }
+            buf.clear();
             let entries = self.env.diagnostics.drain();
-            let mut text = String::new();
+            let mut overflow: Option<Vec<u8>> = None;
             for defect in entries {
-                let _ = writeln!(text, "{}", defect.message());
+                let msg = defect.message().as_bytes();
+                let needed = buf.len().saturating_add(msg.len()).saturating_add(1);
+                if overflow.is_none() && needed <= buf.capacity().get() {
+                    let _ = buf.extend_from_slice(msg);
+                    let _ = buf.extend_from_slice(b"\n");
+                } else {
+                    let extra = overflow.get_or_insert_with(|| buf.as_slice().to_vec());
+                    extra.extend_from_slice(msg);
+                    extra.push(b'\n');
+                }
             }
-            let bytes = text.into_bytes();
+            if let Some(bytes) = overflow {
+                if out_cap < bytes.len() {
+                    buf.clear();
+                    let cap = buf.capacity().get().min(bytes.len());
+                    if let Some(prefix) = bytes.get(..cap) {
+                        let _ = buf.extend_from_slice(prefix);
+                        *has_pending = true;
+                    }
+                }
+                return bytes;
+            }
+            let bytes = buf.as_slice().to_vec();
             if out_cap < bytes.len() {
-                *pending = Some(bytes.clone());
+                *has_pending = true;
+            } else {
+                buf.clear();
             }
             bytes
         })
@@ -1693,15 +1874,9 @@ impl MandrillRuntimeInner {
         let blocking_drain = self.env.blocking.stop().ok();
         let rayon_drain = self.env.rayon_cpu.as_ref().and_then(|r| r.stop().ok());
         let env = Arc::clone(&self.env);
-        self.env.tasks.runtime().block_on(async move {
-            loop {
-                let batch = env.take_tracked_tasks();
-                if batch.is_empty() {
-                    break;
-                }
-                for handle in batch {
-                    handle.join_bounded(&env, abort_wait).await;
-                }
+        let run_drain = async move {
+            while let Some(handle) = env.take_one_tracked_task() {
+                handle.join_bounded(&env, abort_wait).await;
             }
             if let Some(d) = task_drain
                 && let Ok(c) = Cancellation::try_new()
@@ -1718,10 +1893,19 @@ impl MandrillRuntimeInner {
             {
                 let _ = timeout_on_clock(&env.prepared_clock, drain_limit, c, d.wait()).await;
             }
-            for handle in env.take_tracked_tasks() {
+            while let Some(handle) = env.take_one_tracked_task() {
                 handle.join_bounded(&env, abort_wait).await;
             }
-        });
+        };
+        if let Ok(frames) = self.env.run_frames.try_clone() {
+            let eff: Effect<(), (), MandrillRuntimeEnv> = effect_future! {
+                once;
+                body: move |_cancel| run_drain,
+            };
+            let _ = self.env.block_on_with_frames(&eff, frames);
+        } else {
+            self.env.tasks.runtime().block_on(run_drain);
+        }
     }
 
     /// Deterministically drain providers, release regional handles, and audit all partitions for 0 leaks.
@@ -1748,12 +1932,14 @@ impl MandrillRuntimeInner {
 
         let unsettled_payloads = u64::try_from(self.env.payloads.active_count()).unwrap_or(u64::MAX);
         self.env.event_ring.set_trace_emitter(None);
+        self.env.set_subsystem_log_emitter(None);
         self.env.payloads.clear();
         self.env.event_ring.shutdown();
         self.drain_tasks_and_providers();
         self.env.payloads.clear();
         self.env.deadlines.with(FixedIndex::clear);
         self.env.op_cancellations.with(FixedIndex::clear);
+        self.env.tracked_tasks.with(FixedIndex::clear);
 
         let Self {
             memory,

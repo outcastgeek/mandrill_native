@@ -119,6 +119,9 @@ pub unsafe extern "C" fn mandrill_stm_create(
     // SAFETY: pointer validity guaranteed by caller.
     unsafe {
         run_ffi_rt(runtime, MandrillSubsystem::Runtime, |rt| {
+            if out_handle.is_null() {
+                return Err((MandrillStatus::InvalidArg, "null out_handle pointer"));
+            }
             let cfg = if cfg_ptr.is_null() {
                 MandrillStmConfig::defaults()
             } else {
@@ -130,9 +133,16 @@ pub unsafe extern "C" fn mandrill_stm_create(
             )?;
             let handle = Arc::new(StmHandle::create(alloc, cfg)?);
             let id = rt.engines_a.next_handle_id();
-            rt.engines_a.stm.with(|map| {
-                map.insert(id, handle);
-            });
+            if let Err((st, msg, rejected)) = rt.engines_a.stm.try_insert_in(
+                &rt.engines_a.alloc,
+                rt.env.handle_capacity(),
+                id,
+                handle,
+                "STM handle table refused",
+            ) {
+                rejected.close();
+                return Err((st, msg));
+            }
             write_out_scalar(out_handle, id).map_err(|st| (st, "null out_handle pointer"))
         })
     }
@@ -150,12 +160,11 @@ pub unsafe extern "C" fn mandrill_stm_destroy(
     // SAFETY: pointer validity guaranteed by caller.
     unsafe {
         run_ffi_rt(runtime, MandrillSubsystem::Runtime, |rt| {
-            let removed = rt.engines_a.stm.with(|map| map.remove(&handle));
-            if removed.is_some() {
+            let removed = rt.engines_a.stm.remove(&handle);
+            removed.map_or(Err((MandrillStatus::NotFound, "STM handle not found")), |h| {
+                h.close();
                 Ok(())
-            } else {
-                Err((MandrillStatus::NotFound, "STM handle not found"))
-            }
+            })
         })
     }
 }
@@ -180,7 +189,7 @@ pub unsafe extern "C" fn mandrill_stm_ref_create(
             let stm = rt
                 .engines_a
                 .stm
-                .with(|map| map.get(&handle).cloned())
+                .get_with(&handle, Arc::clone)
                 .ok_or((MandrillStatus::NotFound, "STM handle not found"))?;
             let ref_id = stm.ref_create(initial)?;
             write_out_scalar(out_ref_id, ref_id).map_err(|st| (st, "null out_ref_id pointer"))
@@ -208,7 +217,7 @@ pub unsafe extern "C" fn mandrill_stm_ref_get(
             let stm = rt
                 .engines_a
                 .stm
-                .with(|map| map.get(&handle).cloned())
+                .get_with(&handle, Arc::clone)
                 .ok_or((MandrillStatus::NotFound, "STM handle not found"))?;
             let (ver, bytes) = stm.ref_get(rt, ref_id)?;
             write_out_scalar(out_ver, ver).map_err(|st| (st, "null out_ver pointer"))?;
@@ -240,7 +249,7 @@ pub unsafe extern "C" fn mandrill_stm_tx_commit(
             let stm = rt
                 .engines_a
                 .stm
-                .with(|map| map.get(&handle).cloned())
+                .get_with(&handle, Arc::clone)
                 .ok_or((MandrillStatus::NotFound, "STM handle not found"))?;
             let committed = stm.tx_commit(rt, &reads, &writes)?;
             write_out_scalar(out_committed, u32::from(committed))
@@ -268,7 +277,7 @@ pub unsafe extern "C" fn mandrill_stm_queue_offer(
             let stm = rt
                 .engines_a
                 .stm
-                .with(|map| map.get(&handle).cloned())
+                .get_with(&handle, Arc::clone)
                 .ok_or((MandrillStatus::NotFound, "STM handle not found"))?;
             stm.queue_offer(rt, item)
         })
@@ -293,7 +302,7 @@ pub unsafe extern "C" fn mandrill_stm_queue_take(
             let stm = rt
                 .engines_a
                 .stm
-                .with(|map| map.get(&handle).cloned())
+                .get_with(&handle, Arc::clone)
                 .ok_or((MandrillStatus::NotFound, "STM handle not found"))?;
             let item = stm.queue_take(rt)?;
             write_out_bytes(&item, out_ptr, out_cap, out_len)
@@ -319,6 +328,9 @@ pub unsafe extern "C" fn mandrill_persist_kv_create(
     // SAFETY: pointer validity guaranteed by caller.
     unsafe {
         run_ffi_rt(runtime, MandrillSubsystem::Runtime, |rt| {
+            if out_handle.is_null() {
+                return Err((MandrillStatus::InvalidArg, "null out_handle pointer"));
+            }
             let cfg = if cfg_ptr.is_null() {
                 MandrillPersistKvConfig::defaults()
             } else {
@@ -330,9 +342,16 @@ pub unsafe extern "C" fn mandrill_persist_kv_create(
             )?;
             let kv = Arc::new(KvHandle::create(alloc, cfg)?);
             let id = rt.engines_a.next_handle_id();
-            rt.engines_a.persist_kv.with(|map| {
-                map.insert(id, kv);
-            });
+            if let Err((st, msg, rejected)) = rt.engines_a.persist_kv.try_insert_in(
+                &rt.engines_a.alloc,
+                rt.env.handle_capacity(),
+                id,
+                kv,
+                "persist KV handle table refused",
+            ) {
+                drop(rejected);
+                return Err((st, msg));
+            }
             write_out_scalar(out_handle, id).map_err(|st| (st, "null out_handle pointer"))
         })
     }
@@ -350,7 +369,7 @@ pub unsafe extern "C" fn mandrill_persist_kv_destroy(
     // SAFETY: pointer validity guaranteed by caller.
     unsafe {
         run_ffi_rt(runtime, MandrillSubsystem::Runtime, |rt| {
-            let removed = rt.engines_a.persist_kv.with(|map| map.remove(&handle));
+            let removed = rt.engines_a.persist_kv.remove(&handle);
             if removed.is_some() {
                 Ok(())
             } else {
@@ -383,7 +402,7 @@ pub unsafe extern "C" fn mandrill_persist_kv_put(
             let kv = rt
                 .engines_a
                 .persist_kv
-                .with(|map| map.get(&handle).cloned())
+                .get_with(&handle, Arc::clone)
                 .ok_or((MandrillStatus::NotFound, "persist KV handle not found"))?;
             let rev = kv.put(rt, key, val, ttl_ms)?;
             write_out_scalar(out_rev, rev).map_err(|st| (st, "null out_rev pointer"))
@@ -413,7 +432,7 @@ pub unsafe extern "C" fn mandrill_persist_kv_get(
             let kv = rt
                 .engines_a
                 .persist_kv
-                .with(|map| map.get(&handle).cloned())
+                .get_with(&handle, Arc::clone)
                 .ok_or((MandrillStatus::NotFound, "persist KV handle not found"))?;
             let (rev, bytes) = kv.get(rt, key)?;
             write_out_scalar(out_rev, rev).map_err(|st| (st, "null out_rev pointer"))?;
@@ -449,7 +468,7 @@ pub unsafe extern "C" fn mandrill_persist_kv_cas(
             let kv = rt
                 .engines_a
                 .persist_kv
-                .with(|map| map.get(&handle).cloned())
+                .get_with(&handle, Arc::clone)
                 .ok_or((MandrillStatus::NotFound, "persist KV handle not found"))?;
             let (new_rev, swapped) = kv.cas(rt, key, expected_rev, val, ttl_ms)?;
             write_out_scalar(out_new_rev, new_rev).map_err(|st| (st, "null out_new_rev"))?;
@@ -477,7 +496,7 @@ pub unsafe extern "C" fn mandrill_persist_kv_remove(
             let kv = rt
                 .engines_a
                 .persist_kv
-                .with(|map| map.get(&handle).cloned())
+                .get_with(&handle, Arc::clone)
                 .ok_or((MandrillStatus::NotFound, "persist KV handle not found"))?;
             kv.remove(key)
         })
@@ -500,7 +519,7 @@ pub unsafe extern "C" fn mandrill_persist_kv_cleanup_expired(
             let kv = rt
                 .engines_a
                 .persist_kv
-                .with(|map| map.get(&handle).cloned())
+                .get_with(&handle, Arc::clone)
                 .ok_or((MandrillStatus::NotFound, "persist KV handle not found"))?;
             let removed = kv.cleanup_expired(rt);
             write_out_scalar(out_removed, removed).map_err(|st| (st, "null out_removed pointer"))
@@ -525,11 +544,21 @@ pub unsafe extern "C" fn mandrill_persist_queue_create(
     // SAFETY: pointer validity guaranteed by caller.
     unsafe {
         run_ffi_rt(runtime, MandrillSubsystem::Runtime, |rt| {
+            if out_handle.is_null() {
+                return Err((MandrillStatus::InvalidArg, "null out_handle pointer"));
+            }
             let q = Arc::new(PersistQueueHandle::create(capacity)?);
             let id = rt.engines_a.next_handle_id();
-            rt.engines_a.persist_queue.with(|map| {
-                map.insert(id, q);
-            });
+            if let Err((st, msg, rejected)) = rt.engines_a.persist_queue.try_insert_in(
+                &rt.engines_a.alloc,
+                rt.env.handle_capacity(),
+                id,
+                q,
+                "persist queue handle table refused",
+            ) {
+                rejected.close();
+                return Err((st, msg));
+            }
             write_out_scalar(out_handle, id).map_err(|st| (st, "null out_handle pointer"))
         })
     }
@@ -547,12 +576,14 @@ pub unsafe extern "C" fn mandrill_persist_queue_destroy(
     // SAFETY: pointer validity guaranteed by caller.
     unsafe {
         run_ffi_rt(runtime, MandrillSubsystem::Runtime, |rt| {
-            let removed = rt.engines_a.persist_queue.with(|map| map.remove(&handle));
-            if removed.is_some() {
-                Ok(())
-            } else {
-                Err((MandrillStatus::NotFound, "persist queue handle not found"))
-            }
+            let removed = rt.engines_a.persist_queue.remove(&handle);
+            removed.map_or(
+                Err((MandrillStatus::NotFound, "persist queue handle not found")),
+                |q| {
+                    q.close();
+                    Ok(())
+                },
+            )
         })
     }
 }
@@ -577,7 +608,7 @@ pub unsafe extern "C" fn mandrill_persist_queue_offer(
             let q = rt
                 .engines_a
                 .persist_queue
-                .with(|map| map.get(&handle).cloned())
+                .get_with(&handle, Arc::clone)
                 .ok_or((MandrillStatus::NotFound, "persist queue handle not found"))?;
             let id = q.offer(rt, payload)?;
             write_out_scalar(out_id, id).map_err(|st| (st, "null out_id pointer"))
@@ -608,7 +639,7 @@ pub unsafe extern "C" fn mandrill_persist_queue_claim(
             let q = rt
                 .engines_a
                 .persist_queue
-                .with(|map| map.get(&handle).cloned())
+                .get_with(&handle, Arc::clone)
                 .ok_or((MandrillStatus::NotFound, "persist queue handle not found"))?;
             match q.claim(rt, out_cap)? {
                 QueueClaimResult::Underbudget(needed) => {
@@ -654,7 +685,7 @@ pub unsafe extern "C" fn mandrill_persist_queue_settle(
             let q = rt
                 .engines_a
                 .persist_queue
-                .with(|map| map.get(&handle).cloned())
+                .get_with(&handle, Arc::clone)
                 .ok_or((MandrillStatus::NotFound, "persist queue handle not found"))?;
             q.settle(rt, claim_id, claim_gen, parsed)
         })
@@ -681,13 +712,23 @@ pub unsafe extern "C" fn mandrill_ratelimit_create(
     // SAFETY: pointer validity guaranteed by caller.
     unsafe {
         run_ffi_rt(runtime, MandrillSubsystem::Runtime, |rt| {
+            if out_handle.is_null() {
+                return Err((MandrillStatus::InvalidArg, "null out_handle pointer"));
+            }
             let rl = Arc::new(RateLimitHandle::create(
                 limit, window_ms, min_limit, max_limit,
             )?);
             let id = rt.engines_a.next_handle_id();
-            rt.engines_a.ratelimit.with(|map| {
-                map.insert(id, rl);
-            });
+            if let Err((st, msg, rejected)) = rt.engines_a.ratelimit.try_insert_in(
+                &rt.engines_a.alloc,
+                rt.env.handle_capacity(),
+                id,
+                rl,
+                "ratelimit handle table refused",
+            ) {
+                drop(rejected);
+                return Err((st, msg));
+            }
             write_out_scalar(out_handle, id).map_err(|st| (st, "null out_handle pointer"))
         })
     }
@@ -705,7 +746,7 @@ pub unsafe extern "C" fn mandrill_ratelimit_destroy(
     // SAFETY: pointer validity guaranteed by caller.
     unsafe {
         run_ffi_rt(runtime, MandrillSubsystem::Runtime, |rt| {
-            let removed = rt.engines_a.ratelimit.with(|map| map.remove(&handle));
+            let removed = rt.engines_a.ratelimit.remove(&handle);
             if removed.is_some() {
                 Ok(())
             } else {
@@ -736,7 +777,7 @@ pub unsafe extern "C" fn mandrill_ratelimit_check(
             let rl = rt
                 .engines_a
                 .ratelimit
-                .with(|map| map.get(&handle).cloned())
+                .get_with(&handle, Arc::clone)
                 .ok_or((MandrillStatus::NotFound, "ratelimit handle not found"))?;
             let (allowed, remaining) = rl.check(rt, key)?;
             write_out_scalar(out_allowed, u32::from(allowed))
@@ -769,7 +810,7 @@ pub unsafe extern "C" fn mandrill_ratelimit_feedback(
             let rl = rt
                 .engines_a
                 .ratelimit
-                .with(|map| map.get(&handle).cloned())
+                .get_with(&handle, Arc::clone)
                 .ok_or((MandrillStatus::NotFound, "ratelimit handle not found"))?;
             let new_limit = rl.feedback(rt, key, parsed)?;
             write_out_scalar(out_new_limit, new_limit)
@@ -796,6 +837,9 @@ pub unsafe extern "C" fn mandrill_workflow_engine_create(
     // SAFETY: pointer validity guaranteed by caller.
     unsafe {
         run_ffi_rt(runtime, MandrillSubsystem::Runtime, |rt| {
+            if out_handle.is_null() {
+                return Err((MandrillStatus::InvalidArg, "null out_handle pointer"));
+            }
             let alloc = crate::memory::clone_region_alloc(
                 &rt.engines_a.alloc,
                 "workflow allocator clone refused",
@@ -806,9 +850,16 @@ pub unsafe extern "C" fn mandrill_workflow_engine_create(
                 max_history,
             )?);
             let id = rt.engines_a.next_handle_id();
-            rt.engines_a.workflow.with(|map| {
-                map.insert(id, wf);
-            });
+            if let Err((st, msg, rejected)) = rt.engines_a.workflow.try_insert_in(
+                &rt.engines_a.alloc,
+                rt.env.handle_capacity(),
+                id,
+                wf,
+                "workflow handle table refused",
+            ) {
+                rejected.shutdown();
+                return Err((st, msg));
+            }
             write_out_scalar(out_handle, id).map_err(|st| (st, "null out_handle pointer"))
         })
     }
@@ -826,7 +877,7 @@ pub unsafe extern "C" fn mandrill_workflow_engine_destroy(
     // SAFETY: pointer validity guaranteed by caller.
     unsafe {
         run_ffi_rt(runtime, MandrillSubsystem::Runtime, |rt| {
-            let removed = rt.engines_a.workflow.with(|map| map.remove(&handle));
+            let removed = rt.engines_a.workflow.remove(&handle);
             removed.map_or(
                 Err((MandrillStatus::NotFound, "workflow engine handle not found")),
                 |wf| {
@@ -869,7 +920,7 @@ pub unsafe extern "C" fn mandrill_workflow_run(
             let wf = rt
                 .engines_a
                 .workflow
-                .with(|map| map.get(&handle).cloned())
+                .get_with(&handle, Arc::clone)
                 .ok_or((MandrillStatus::NotFound, "workflow engine handle not found"))?;
             let outcome = wf.run(rt, run_id, payload, fail_step)?;
             write_out_scalar(out_status, outcome.status as u32)
@@ -899,15 +950,25 @@ pub unsafe extern "C" fn mandrill_cluster_create(
     // SAFETY: pointer validity guaranteed by caller.
     unsafe {
         run_ffi_rt(runtime, MandrillSubsystem::Runtime, |rt| {
+            if out_handle.is_null() {
+                return Err((MandrillStatus::InvalidArg, "null out_handle pointer"));
+            }
             let alloc = crate::memory::clone_region_alloc(
                 &rt.engines_a.alloc,
                 "cluster allocator clone refused",
             )?;
             let cl = Arc::new(ClusterHandle::create(alloc, shard_count)?);
             let id = rt.engines_a.next_handle_id();
-            rt.engines_a.cluster.with(|map| {
-                map.insert(id, cl);
-            });
+            if let Err((st, msg, rejected)) = rt.engines_a.cluster.try_insert_in(
+                &rt.engines_a.alloc,
+                rt.env.handle_capacity(),
+                id,
+                cl,
+                "cluster handle table refused",
+            ) {
+                drop(rejected);
+                return Err((st, msg));
+            }
             write_out_scalar(out_handle, id).map_err(|st| (st, "null out_handle pointer"))
         })
     }
@@ -925,7 +986,7 @@ pub unsafe extern "C" fn mandrill_cluster_destroy(
     // SAFETY: pointer validity guaranteed by caller.
     unsafe {
         run_ffi_rt(runtime, MandrillSubsystem::Runtime, |rt| {
-            let removed = rt.engines_a.cluster.with(|map| map.remove(&handle));
+            let removed = rt.engines_a.cluster.remove(&handle);
             if removed.is_some() {
                 Ok(())
             } else {
@@ -964,7 +1025,7 @@ pub unsafe extern "C" fn mandrill_cluster_lease_acquire(
             let cl = rt
                 .engines_a
                 .cluster
-                .with(|map| map.get(&handle).cloned())
+                .get_with(&handle, Arc::clone)
                 .ok_or((MandrillStatus::NotFound, "cluster handle not found"))?;
             let generation = cl.lease_acquire(rt, entity_type, entity_id, owner, ttl_ms)?;
             write_out_scalar(out_gen, generation).map_err(|st| (st, "null out_gen pointer"))
@@ -998,7 +1059,7 @@ pub unsafe extern "C" fn mandrill_cluster_lease_check(
             let cl = rt
                 .engines_a
                 .cluster
-                .with(|map| map.get(&handle).cloned())
+                .get_with(&handle, Arc::clone)
                 .ok_or((MandrillStatus::NotFound, "cluster handle not found"))?;
             let valid = cl.lease_check(rt, entity_type, entity_id, generation, now_ms)?;
             write_out_scalar(out_valid, u32::from(valid))
@@ -1038,7 +1099,7 @@ pub unsafe extern "C" fn mandrill_cluster_dispatch(
             let cl = rt
                 .engines_a
                 .cluster
-                .with(|map| map.get(&handle).cloned())
+                .get_with(&handle, Arc::clone)
                 .ok_or((MandrillStatus::NotFound, "cluster handle not found"))?;
             let reply = cl.dispatch(rt, entity_type, entity_id, generation, payload)?;
             write_out_bytes(&reply, out_ptr, out_cap, out_len)

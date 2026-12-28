@@ -3,9 +3,10 @@
 //! outcome-counter conservation (ACL2 Domain 20).
 
 use crate::abi::{MandrillSqlObservationSnapshot, MandrillSqlOperationKind, MandrillStatus};
+use crate::event_ring::StackFmt;
 use crate::runtime::MandrillRuntimeEnv;
 use effect::memory::MetadataLock;
-use effect::{Defect, Effect, EffectConstruction};
+use effect::{Defect, Effect, EffectConstruction, memory_write};
 use effect_sql::{SqlCompletion, SqlObservation, SqlOperation};
 use std::sync::Arc;
 
@@ -146,15 +147,23 @@ impl SqlObservation for MandrillSqlObserver {
             }
         });
 
-        // Strictly redacted opt-in diagnostic trace (zero formatting/allocation when trace_enabled is off).
+        // Strictly redacted zero-heap telemetry emitted via composed OTel/tracing and opt-in EventRing.
+        let op_name = sql_operation_label(completion.operation);
+        let count_val = completion.result_count.unwrap_or(0);
+        let mut buf = StackFmt::<160>::new();
+        let _ = memory_write! {
+            into: buf,
+            format: format_args!(
+                "sql op={op_name} outcome={outcome_label} duration_ns={dur_ns} count={count_val}"
+            ),
+        };
+        self.env.emit_subsystem_log(
+            effect_otel::Level::DEBUG,
+            "effect_sql::observe",
+            buf.as_str(),
+        );
         if self.env.event_ring.is_trace_enabled() {
-            let op_name = sql_operation_label(completion.operation);
-            let count_val = completion.result_count.unwrap_or(0);
-            self.env.event_ring.emit_ring_trace_if_enabled(0, 0, 0, || {
-                format!(
-                    "sql op={op_name} outcome={outcome_label} duration_ns={dur_ns} count={count_val}"
-                )
-            });
+            self.env.event_ring.emit_ring_trace_str(0, 0, 0, buf.as_str());
         }
     }
 
@@ -162,6 +171,11 @@ impl SqlObservation for MandrillSqlObserver {
         self.counters.with(|c| {
             c.diagnostics_recorded = c.diagnostics_recorded.saturating_add(1);
         });
+        self.env.emit_subsystem_log(
+            effect_otel::Level::WARN,
+            "effect_sql::observe",
+            "sql observer diagnostic recorded",
+        );
         self.env
             .event_ring
             .emit_ring_debug("sql observer diagnostic recorded");

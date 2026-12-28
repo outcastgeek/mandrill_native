@@ -14,12 +14,13 @@ use crate::effect_ops::{
     parse_json_to_tlv,
 };
 use crate::effect_transport::HttpClientRequestSpec;
+use crate::event_ring::StackFmt;
 use crate::ffi::{
     read_bytes, read_slice, read_slice_utf8, read_utf8, run_ffi, run_ffi_rt, write_out_bytes,
     write_out_scalar, write_out_str,
 };
 use crate::{rayon_ops, tokio_ops};
-use effect::{CacheObservation, KeySegmentRef, MetricKind, MetricValue};
+use effect::{CacheObservation, KeySegmentRef, MetricKind, MetricValue, memory_write};
 
 // ===========================================================================
 // `crates/effect`: Cron, Cache, CSPRNG, Metrics, Config, JsonWriter, JsonParse
@@ -1395,10 +1396,11 @@ pub unsafe extern "C" fn mandrill_effect_json_writer_field_f64(
                 return Err((MandrillStatus::InvalidArg, "JSON number must be finite"));
             }
             let key = read_utf8(key_ptr, key_len).map_err(|st| (st, "invalid json key"))?;
-            let formatted = format!("{value}");
+            let mut formatted = StackFmt::<384>::new();
+            let _ = memory_write! { into: formatted, format: format_args!("{value}"), };
             rt.effect_ops.json_writer_mutate(writer_id, |w| {
                 w.property(key)?;
-                w.number(&formatted)
+                w.number(formatted.as_str())
             })
         })
     }

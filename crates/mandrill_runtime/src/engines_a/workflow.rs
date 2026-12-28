@@ -5,9 +5,11 @@
 use crate::abi::MandrillStatus;
 use crate::engines_a::{exact_payload_demand, prepare_engine_region};
 use crate::engines_a_abi::MandrillWorkflowRunStatus;
+use crate::event_ring::StackFmt;
 use crate::ffi::{BridgeResult, map_defect_status, map_memory_status};
 use crate::memory::{BASE_ALIGNMENT, run_frames_work_layout};
 use crate::runtime::{MandrillRuntimeEnv, MandrillRuntimeInner};
+use core::fmt::Write as _;
 use effect::memory::{Bytes, FramePool, Memory, MemoryError, PreparedMemory, RegionId, RunFrames};
 use effect::workflow::{
     ActivityRunError, CompensationRunError, HasWorkflowEngine, PreparedMemoryWorkflowEngine,
@@ -361,11 +363,13 @@ fn build_lifo_compensation_effect(
             error: json_string(),
             limits,
         };
-        let label = format!("{step}");
         let body_fn = move |_cid: WorkflowCompensationId| {
-            let label = label.clone();
             effect_sync! {
-                body: move || Ok::<String, String>(label.clone()),
+                body: move || {
+                    let mut buf = StackFmt::<16>::new();
+                    let _ = write!(buf, "{step}");
+                    Ok::<String, String>(buf.as_str().to_owned())
+                },
             }
         };
         workflow! {
@@ -598,7 +602,8 @@ impl WorkflowHandle {
                 let fallback = fallback.clone();
                 let run_id = run_id.clone();
                 let exec_counter = Arc::clone(&exec_counter);
-                let mut completed_steps: Vec<u32> = Vec::new();
+                let mut completed_steps = [0_u32; MAX_WORKFLOW_STEPS as usize];
+                let mut completed_len = 0_usize;
                 let mut current = input;
                 let mut failed_at: Option<u32> = None;
                 for step in 1..=total_steps {
@@ -615,7 +620,10 @@ impl WorkflowHandle {
                     match step_durable? {
                         Ok(next_val) => {
                             current = next_val;
-                            completed_steps.push(step);
+                            if let Some(slot) = completed_steps.get_mut(completed_len) {
+                                *slot = step;
+                                completed_len += 1;
+                            }
                         }
                         Err(_) => {
                             failed_at = Some(step);
@@ -630,12 +638,19 @@ impl WorkflowHandle {
                         &fallback,
                         &run_id,
                         completed_steps,
+                        completed_len,
                         limits,
                     );
                     let comp_summary = match comp_durable? {
                         Ok(s) | Err(s) => s,
                     };
-                    return Err(format!("failed:step={failed_step};compensated={comp_summary}"));
+                    let mut err_msg =
+                        String::with_capacity(32_usize.saturating_add(comp_summary.len()));
+                    let _ = write!(
+                        err_msg,
+                        "failed:step={failed_step};compensated={comp_summary}"
+                    );
+                    return Err(err_msg);
                 }
                 Ok(current)
             },
@@ -669,8 +684,10 @@ struct StepActivityArgs<'a> {
 fn build_step_activity_inner(
     args: &StepActivityArgs<'_>,
 ) -> effect::workflow::Durable<Result<String, String>, WorkflowBodyErr, WorkflowEnv> {
+    let mut id_buf = StackFmt::<32>::new();
+    let _ = write!(id_buf, "step-{}", args.step);
     let act_def = activity_definition! {
-        id: make_activity_id(args.act_ns, args.fallback, &format!("step-{}", args.step)),
+        id: make_activity_id(args.act_ns, args.fallback, id_buf.as_str()),
         success: json_string(),
         error: json_string(),
         limits: args.limits,
@@ -686,9 +703,13 @@ fn build_step_activity_inner(
             body: move || {
                 counter.fetch_add(1, Ordering::Relaxed);
                 if fail_step == step {
-                    Err(format!("step-{step}-failed"))
+                    let mut err_buf = StackFmt::<32>::new();
+                    let _ = write!(err_buf, "step-{step}-failed");
+                    Err(err_buf.as_str().to_owned())
                 } else {
-                    Ok(format!("{prev}:s{step}"))
+                    let mut out = String::with_capacity(prev.len().saturating_add(16));
+                    let _ = write!(out, "{prev}:s{step}");
+                    Ok(out)
                 }
             },
         }
@@ -710,7 +731,8 @@ fn build_rollback_activity(
     comp_ns: &KeyNamespace<WorkflowDomain>,
     fallback: &StableKey<WorkflowDomain>,
     run_id: &WorkflowRunId,
-    completed_steps: Vec<u32>,
+    completed_steps: [u32; MAX_WORKFLOW_STEPS as usize],
+    completed_len: usize,
     limits: ParseLimits,
 ) -> effect::workflow::Durable<Result<String, String>, WorkflowBodyErr, WorkflowEnv> {
     let comp_act_def = activity_definition! {
@@ -723,9 +745,10 @@ fn build_rollback_activity(
     let comp_ns_inner = comp_ns.clone();
     let fallback_inner = fallback.clone();
     let comp_body_fn = move || {
+        let slice = completed_steps.get(..completed_len).unwrap_or(&[]);
         build_lifo_compensation_effect(
             comp_run.clone(),
-            &completed_steps,
+            slice,
             comp_ns_inner.clone(),
             fallback_inner.clone(),
             limits,

@@ -5,10 +5,11 @@ use crate::abi::{MandrillEvent, MandrillStatus};
 use crate::ffi::{BridgeResult, map_memory_status};
 use crate::memory::EventRingShape;
 use crate::runtime::{MandrillRuntimeEnv, timeout_on_clock};
+use core::fmt::Write as _;
 use effect::memory::{FixedIndex, MemoryError, MetadataLock, PreparedMemory, RegionId};
 use effect::{
     Cancellation, Effect, Exit, PreparedCleanupConfig, PreparedCleanupPool, PreparedPanicPool,
-    PreparedQueue, QueueError, QueueShutdown, effect_future,
+    PreparedQueue, QueueError, QueueShutdown, effect_future, effect_try_future,
 };
 use effect_tokio::PreparedTokioClock;
 use std::future::Future;
@@ -21,6 +22,54 @@ use std::time::{Duration, Instant};
 /// Opt-in trace emitter strictly for `"mandrill_runtime::event_ring"` when `:trace-event-ring`
 /// is explicitly enabled (`trace_enabled == true`), carrying W3C trace context `(hi, lo, span_id)`.
 pub type RingTraceEmitter = Arc<dyn Fn(&str, u64, u64, u64) + Send + Sync>;
+
+/// Fixed-capacity stack UTF-8 formatter (zero heap allocation, zero panics,
+/// truncates cleanly at UTF-8 char boundaries when full).
+pub struct StackFmt<const N: usize> {
+    buf: [u8; N],
+    len: usize,
+}
+
+impl<const N: usize> StackFmt<N> {
+    /// Create an empty stack formatter.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            buf: [0u8; N],
+            len: 0,
+        }
+    }
+
+    /// Borrow the formatted UTF-8 prefix.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        self.buf
+            .get(..self.len)
+            .and_then(|bytes| core::str::from_utf8(bytes).ok())
+            .unwrap_or("")
+    }
+}
+
+impl<const N: usize> core::fmt::Write for StackFmt<N> {
+    fn write_str(&mut self, s: &str) -> core::fmt::Result {
+        let rem = N.saturating_sub(self.len);
+        if rem == 0 {
+            return Ok(());
+        }
+        let mut take = s.len().min(rem);
+        while take > 0 && !s.is_char_boundary(take) {
+            take -= 1;
+        }
+        let end = self.len.saturating_add(take);
+        if let Some(src) = s.as_bytes().get(..take)
+            && let Some(dst) = self.buf.get_mut(self.len..end)
+        {
+            dst.copy_from_slice(src);
+            self.len = end;
+        }
+        Ok(())
+    }
+}
 
 /// Non-colliding internal in-flight operation ID namespaces for long-lived background actors
 /// that do not carry a user-supplied `op_id`.
@@ -156,33 +205,27 @@ impl EventRing {
         self.trace_emitter.with(|slot| *slot = emitter);
     }
 
-    /// Emit an opt-in `mandrill_runtime::event_ring` trace line ONLY when `trace_enabled` is true.
-    pub(crate) fn emit_ring_trace_if_enabled(
+    /// Emit an opt-in `mandrill_runtime::event_ring` trace line from a borrowed `&str`
+    /// ONLY when `trace_enabled` is true (zero heap allocation).
+    pub(crate) fn emit_ring_trace_str(
         &self,
         trace_id_hi: u64,
         trace_id_lo: u64,
         span_id: u64,
-        build_msg: impl FnOnce() -> String,
+        msg: &str,
     ) {
         if !self.trace_enabled.load(Ordering::Relaxed) {
             return;
         }
         let emitter = self.trace_emitter.with(|slot| slot.clone());
         if let Some(emit) = emitter {
-            let msg = build_msg();
-            emit(&msg, trace_id_hi, trace_id_lo, span_id);
+            emit(msg, trace_id_hi, trace_id_lo, span_id);
         }
     }
 
     /// Emit a prebuilt opt-in `mandrill_runtime::event_ring` trace line ONLY when `trace_enabled` is true.
     pub(crate) fn emit_ring_debug(&self, message: &str) {
-        if !self.trace_enabled.load(Ordering::Relaxed) {
-            return;
-        }
-        let emitter = self.trace_emitter.with(|slot| slot.clone());
-        if let Some(emit) = emitter {
-            emit(message, 0, 0, 0);
-        }
+        self.emit_ring_trace_str(0, 0, 0, message);
     }
 
     /// Unified enqueue path conserving `ring_depth` and emitting opt-in enqueue tracing on push.
@@ -198,11 +241,12 @@ impl EventRing {
                 if matches!(exit, Exit::Success(())) {
                     let depth = self.ring_depth.fetch_add(1, Ordering::Relaxed) + 1;
                     if trace {
-                        self.emit_ring_trace_if_enabled(trace_id_hi, trace_id_lo, 0, || {
-                            format!(
-                                "event_ring enqueue op_id={op_id} kind={kind} ring_depth={depth} trace_id_hi={trace_id_hi} trace_id_lo={trace_id_lo}"
-                            )
-                        });
+                        let mut buf = StackFmt::<256>::new();
+                        let _ = write!(
+                            buf,
+                            "event_ring enqueue op_id={op_id} kind={kind} ring_depth={depth} trace_id_hi={trace_id_hi} trace_id_lo={trace_id_lo}"
+                        );
+                        self.emit_ring_trace_str(trace_id_hi, trace_id_lo, 0, buf.as_str());
                     }
                 }
                 exit
@@ -253,12 +297,13 @@ impl EventRing {
             self.end_inflight(ev.op_id);
         }
         if self.trace_enabled.load(Ordering::Relaxed) {
-            self.emit_ring_trace_if_enabled(ev.trace_id_hi, ev.trace_id_lo, 0, || {
-                format!(
-                    "event_ring dequeue op_id={} kind={} ring_depth={depth} trace_id_hi={} trace_id_lo={}",
-                    ev.op_id, ev.kind, ev.trace_id_hi, ev.trace_id_lo
-                )
-            });
+            let mut buf = StackFmt::<256>::new();
+            let _ = write!(
+                buf,
+                "event_ring dequeue op_id={} kind={} ring_depth={depth} trace_id_hi={} trace_id_lo={}",
+                ev.op_id, ev.kind, ev.trace_id_hi, ev.trace_id_lo
+            );
+            self.emit_ring_trace_str(ev.trace_id_hi, ev.trace_id_lo, 0, buf.as_str());
         }
     }
 
@@ -331,34 +376,51 @@ impl EventRing {
 
     fn trace_batch_delivered(&self, count: usize, trace: bool) {
         if trace {
-            self.emit_ring_trace_if_enabled(0, 0, 0, || {
-                format!(
-                    "event_ring wait_batch delivered count={count} ring_depth={}",
-                    self.ring_depth.load(Ordering::Relaxed)
-                )
-            });
+            let mut buf = StackFmt::<256>::new();
+            let _ = write!(
+                buf,
+                "event_ring wait_batch delivered count={count} ring_depth={}",
+                self.ring_depth.load(Ordering::Relaxed)
+            );
+            self.emit_ring_trace_str(0, 0, 0, buf.as_str());
         }
     }
 
-    /// Wait up to `timeout_ms` for at least one event, then drain ready events into `out`.
-    pub(crate) async fn wait_batch(
-        &self,
-        clock: &PreparedTokioClock,
-        cancel: Cancellation,
-        out: &mut [MandrillEvent],
+    /// Construct an `Effect` that waits up to `timeout_ms` for the first ready event from
+    /// `EventRing` using `PreparedTokioClock` and `MandrillRuntimeEnv`'s cancellation.
+    pub(crate) fn wait_batch_effect(
         timeout_ms: u32,
-    ) -> BridgeResult<usize> {
-        if out.is_empty() {
-            return Ok(0);
+    ) -> Effect<MandrillEvent, (MandrillStatus, &'static str), MandrillRuntimeEnv> {
+        effect_try_future! {
+            with_env;
+            body: move |env: Arc<MandrillRuntimeEnv>, _effect_cancel: Cancellation| async move {
+                let cancel = env.cancellation.try_clone().map_err(|e| {
+                    (
+                        map_memory_status(e),
+                        "wait_batch cancellation clone refused",
+                    )
+                })?;
+                let trace = env.event_ring.is_trace_enabled();
+                env.event_ring
+                    .take_first_event(&env.prepared_clock, cancel, timeout_ms, trace)
+                    .await?
+                    .map_or_else(|| Err(env.event_ring.wait_batch_empty_err(trace)), Ok)
+            },
         }
-        let trace = self.trace_enabled.load(Ordering::Relaxed);
-        let Some(first_ev) = self.take_first_event(clock, cancel, timeout_ms, trace).await? else {
-            return Err(self.wait_batch_empty_err(trace));
-        };
+    }
+
+    /// Place `first_ev` into `out[0]`, synchronously drain additional ready events into `out`,
+    /// and emit opt-in batch-delivery tracing.
+    pub(crate) fn finish_wait_batch(
+        &self,
+        first_ev: MandrillEvent,
+        out: &mut [MandrillEvent],
+    ) -> BridgeResult<usize> {
         if let Some(slot) = out.first_mut() {
             *slot = first_ev;
         }
         let count = self.drain_ready_into(out)?;
+        let trace = self.trace_enabled.load(Ordering::Relaxed);
         self.trace_batch_delivered(count, trace);
         Ok(count)
     }
@@ -409,22 +471,23 @@ impl EventRing {
         };
         let _ = self.inflight.with(|idx| idx.insert(meta.op_id, op));
         if self.trace_enabled.load(Ordering::Relaxed) {
-            self.emit_ring_trace_if_enabled(
+            let mut buf = StackFmt::<256>::new();
+            let _ = write!(
+                buf,
+                "event_ring inflight start op_id={} subsystem={} label={} resource_id={} trace_id_hi={} trace_id_lo={} span_id={}",
+                meta.op_id,
+                meta.subsystem,
+                meta.label,
+                meta.resource_id,
+                meta.trace_id_hi,
+                meta.trace_id_lo,
+                meta.span_id
+            );
+            self.emit_ring_trace_str(
                 meta.trace_id_hi,
                 meta.trace_id_lo,
                 meta.span_id,
-                || {
-                    format!(
-                        "event_ring inflight start op_id={} subsystem={} label={} resource_id={} trace_id_hi={} trace_id_lo={} span_id={}",
-                        meta.op_id,
-                        meta.subsystem,
-                        meta.label,
-                        meta.resource_id,
-                        meta.trace_id_hi,
-                        meta.trace_id_lo,
-                        meta.span_id
-                    )
-                },
+                buf.as_str(),
             );
         }
     }
@@ -439,17 +502,18 @@ impl EventRing {
             && self.trace_enabled.load(Ordering::Relaxed)
         {
             let duration_us = u64::try_from(op.started.elapsed().as_micros()).unwrap_or(u64::MAX);
-            self.emit_ring_trace_if_enabled(op.trace_id_hi, op.trace_id_lo, op.span_id, || {
-                format!(
-                    "event_ring inflight complete op_id={op_id} subsystem={} label={} resource_id={} duration_us={duration_us} trace_id_hi={} trace_id_lo={} span_id={}",
-                    op.subsystem,
-                    op.label,
-                    op.resource_id,
-                    op.trace_id_hi,
-                    op.trace_id_lo,
-                    op.span_id
-                )
-            });
+            let mut buf = StackFmt::<256>::new();
+            let _ = write!(
+                buf,
+                "event_ring inflight complete op_id={op_id} subsystem={} label={} resource_id={} duration_us={duration_us} trace_id_hi={} trace_id_lo={} span_id={}",
+                op.subsystem,
+                op.label,
+                op.resource_id,
+                op.trace_id_hi,
+                op.trace_id_lo,
+                op.span_id
+            );
+            self.emit_ring_trace_str(op.trace_id_hi, op.trace_id_lo, op.span_id, buf.as_str());
         }
     }
 
@@ -461,7 +525,6 @@ impl EventRing {
     /// Render active in-flight ops as deterministic 7-column TSV preceded by a `ring_depth`/`in_flight` header.
     #[must_use]
     pub(crate) fn snapshot_inflight_tsv(&self) -> String {
-        use std::fmt::Write as _;
         let now = Instant::now();
         let depth = self.ring_depth.load(Ordering::Relaxed);
         let mut out = String::new();

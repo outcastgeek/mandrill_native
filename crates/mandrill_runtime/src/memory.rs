@@ -478,6 +478,8 @@ pub(crate) struct EventRingShape {
     pub(crate) inflight_capacity: usize,
     pub(crate) payload_slots: usize,
     pub(crate) error_detail_bytes: usize,
+    pub(crate) diag_drain_bytes: usize,
+    pub(crate) tracked_task_capacity: usize,
 }
 
 impl EventRingShape {
@@ -497,12 +499,20 @@ impl EventRingShape {
             .map_err(|_| (MandrillStatus::InvalidConfig, "panic_message_bytes overflow"))?;
         let error_detail_bytes = usize::try_from(cfg.error_detail_bytes)
             .map_err(|_| (MandrillStatus::InvalidConfig, "error_detail_bytes overflow"))?;
-        if producers == 0 || takers == 0 || panic_bytes == 0 || error_detail_bytes == 0 {
+        let diag_cap = usize::try_from(cfg.diagnostic_capacity)
+            .map_err(|_| (MandrillStatus::InvalidConfig, "diagnostic_capacity overflow"))?;
+        let task_adm = usize::try_from(cfg.tokio_task_admission)
+            .map_err(|_| (MandrillStatus::InvalidConfig, "tokio_task_admission overflow"))?;
+        if producers == 0 || takers == 0 || panic_bytes == 0 || error_detail_bytes == 0 || diag_cap == 0 {
             return Err((
                 MandrillStatus::InvalidConfig,
-                "event_ring producers, takers, panic_message_bytes, and error_detail_bytes must be > 0",
+                "event_ring producers, takers, panic_message_bytes, error_detail_bytes, and diagnostic_capacity must be > 0",
             ));
         }
+        let diag_drain_bytes = panic_bytes
+            .checked_add(1)
+            .and_then(|per_entry| diag_cap.checked_mul(per_entry))
+            .ok_or((MandrillStatus::InvalidConfig, "diag_drain_bytes overflow"))?;
         let logical = QueueCapacity::Bounded(cap);
         let capacity = PreparedQueueCapacity {
             payloads: cap.get(),
@@ -530,6 +540,7 @@ impl EventRingShape {
         } else {
             policy.inflight_capacity
         };
+        let tracked_task_capacity = inflight_capacity.max(task_adm);
         Ok(Self {
             logical,
             capacity,
@@ -543,6 +554,8 @@ impl EventRingShape {
             inflight_capacity,
             payload_slots: cap.get(),
             error_detail_bytes,
+            diag_drain_bytes,
+            tracked_task_capacity,
         })
     }
 }
@@ -582,6 +595,8 @@ fn compute_event_ring_demand(ring: &EventRingShape) -> BridgeResult<PartitionDem
     let map_mem = |e: MemoryError| (map_memory_status(e), "demand calculation overflow");
     let err_layout = Layout::from_size_align(ring.error_detail_bytes, 1)
         .map_err(|_| (MandrillStatus::InvalidConfig, "invalid error_detail_bytes"))?;
+    let diag_drain_layout = Layout::from_size_align(ring.diag_drain_bytes, 1)
+        .map_err(|_| (MandrillStatus::InvalidConfig, "invalid diag_drain_bytes"))?;
     let _ = PreparedConsole::storage_bytes(NonZeroUsize::MIN, Bytes::new(ring.error_detail_bytes))
         .map_err(map_mem)?;
     let console_demand = slot_pool_demand::<Text<'static>>(1)
@@ -601,6 +616,8 @@ fn compute_event_ring_demand(ring: &EventRingShape) -> BridgeResult<PartitionDem
         )
         .map_err(map_mem)?
         .checked_add(PartitionDemand::for_layout(err_layout).map_err(map_mem)?)
+        .map_err(map_mem)?
+        .checked_add(PartitionDemand::for_layout(diag_drain_layout).map_err(map_mem)?)
         .map_err(map_mem)?
         .checked_add(console_demand)
         .map_err(map_mem)?
@@ -665,6 +682,11 @@ fn compute_tokio_demand(
         .map_err(map_mem)?
         .checked_add(
             fixed_index_demand::<u64, PreparedTokioDeadline>(timers).map_err(map_mem)?,
+        )
+        .map_err(map_mem)?
+        .checked_add(
+            fixed_index_demand::<u64, crate::runtime::TrackedTask>(ring.tracked_task_capacity)
+                .map_err(map_mem)?,
         )
         .map_err(map_mem)
 }

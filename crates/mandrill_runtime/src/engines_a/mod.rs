@@ -10,12 +10,11 @@ pub mod stm;
 pub mod workflow;
 
 use crate::engines_a_abi::MandrillEnginesAStats;
-use crate::ffi::BridgeResult;
+use crate::ffi::{BridgeResult, RegionalHandleTable};
 pub use crate::memory::exact_payload_demand;
 use crate::memory::prepare_subregion_with_alloc;
-use effect::memory::{MemoryPolicy, MetadataLock, PreparedMemory, RegionAllocator, RegionId};
+use effect::memory::{MemoryPolicy, PreparedMemory, RegionAllocator, RegionId};
 use effect_server::partition_demand::PartitionDemand;
-use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -35,12 +34,12 @@ pub fn prepare_engine_region(
 pub struct EnginesAState {
     pub(crate) alloc: RegionAllocator<'static>,
     next_id: AtomicU64,
-    pub(crate) stm: MetadataLock<BTreeMap<u64, Arc<stm::StmHandle>>>,
-    pub(crate) persist_kv: MetadataLock<BTreeMap<u64, Arc<persistence::KvHandle>>>,
-    pub(crate) persist_queue: MetadataLock<BTreeMap<u64, Arc<persistence::PersistQueueHandle>>>,
-    pub(crate) ratelimit: MetadataLock<BTreeMap<u64, Arc<persistence::RateLimitHandle>>>,
-    pub(crate) workflow: MetadataLock<BTreeMap<u64, Arc<workflow::WorkflowHandle>>>,
-    pub(crate) cluster: MetadataLock<BTreeMap<u64, Arc<cluster::ClusterHandle>>>,
+    pub(crate) stm: RegionalHandleTable<Arc<stm::StmHandle>>,
+    pub(crate) persist_kv: RegionalHandleTable<Arc<persistence::KvHandle>>,
+    pub(crate) persist_queue: RegionalHandleTable<Arc<persistence::PersistQueueHandle>>,
+    pub(crate) ratelimit: RegionalHandleTable<Arc<persistence::RateLimitHandle>>,
+    pub(crate) workflow: RegionalHandleTable<Arc<workflow::WorkflowHandle>>,
+    pub(crate) cluster: RegionalHandleTable<Arc<cluster::ClusterHandle>>,
 }
 
 impl EnginesAState {
@@ -50,12 +49,12 @@ impl EnginesAState {
         Self {
             alloc,
             next_id: AtomicU64::new(1),
-            stm: MetadataLock::new(BTreeMap::new()),
-            persist_kv: MetadataLock::new(BTreeMap::new()),
-            persist_queue: MetadataLock::new(BTreeMap::new()),
-            ratelimit: MetadataLock::new(BTreeMap::new()),
-            workflow: MetadataLock::new(BTreeMap::new()),
-            cluster: MetadataLock::new(BTreeMap::new()),
+            stm: RegionalHandleTable::new(),
+            persist_kv: RegionalHandleTable::new(),
+            persist_queue: RegionalHandleTable::new(),
+            ratelimit: RegionalHandleTable::new(),
+            workflow: RegionalHandleTable::new(),
+            cluster: RegionalHandleTable::new(),
         }
     }
 
@@ -66,35 +65,31 @@ impl EnginesAState {
     /// Snapshot live handle counts and total reserved regional bytes across all Group A engines.
     #[must_use]
     pub fn stats(&self) -> MandrillEnginesAStats {
-        let (stm_count, stm_bytes) = self.stm.with(|m| {
-            let bytes = m
-                .values()
-                .fold(0_u64, |acc, h| acc.saturating_add(h.reserved_bytes()));
-            (u32::try_from(m.len()).unwrap_or(u32::MAX), bytes)
+        let (stm_count, stm_bytes) = self.stm.with_entries(|entries| {
+            let bytes = entries
+                .iter()
+                .fold(0_u64, |acc, (_, h)| acc.saturating_add(h.reserved_bytes()));
+            (u32::try_from(entries.len()).unwrap_or(u32::MAX), bytes)
         });
-        let (kv_count, kv_bytes) = self.persist_kv.with(|m| {
-            let bytes = m
-                .values()
-                .fold(0_u64, |acc, h| acc.saturating_add(h.reserved_bytes()));
-            (u32::try_from(m.len()).unwrap_or(u32::MAX), bytes)
+        let (kv_count, kv_bytes) = self.persist_kv.with_entries(|entries| {
+            let bytes = entries
+                .iter()
+                .fold(0_u64, |acc, (_, h)| acc.saturating_add(h.reserved_bytes()));
+            (u32::try_from(entries.len()).unwrap_or(u32::MAX), bytes)
         });
-        let pq_count = self
-            .persist_queue
-            .with(|m| u32::try_from(m.len()).unwrap_or(u32::MAX));
-        let rl_count = self
-            .ratelimit
-            .with(|m| u32::try_from(m.len()).unwrap_or(u32::MAX));
-        let (wf_count, wf_bytes) = self.workflow.with(|m| {
-            let bytes = m
-                .values()
-                .fold(0_u64, |acc, h| acc.saturating_add(h.reserved_bytes()));
-            (u32::try_from(m.len()).unwrap_or(u32::MAX), bytes)
+        let pq_count = u32::try_from(self.persist_queue.len()).unwrap_or(u32::MAX);
+        let rl_count = u32::try_from(self.ratelimit.len()).unwrap_or(u32::MAX);
+        let (wf_count, wf_bytes) = self.workflow.with_entries(|entries| {
+            let bytes = entries
+                .iter()
+                .fold(0_u64, |acc, (_, h)| acc.saturating_add(h.reserved_bytes()));
+            (u32::try_from(entries.len()).unwrap_or(u32::MAX), bytes)
         });
-        let (cl_count, cl_bytes) = self.cluster.with(|m| {
-            let bytes = m
-                .values()
-                .fold(0_u64, |acc, h| acc.saturating_add(h.reserved_bytes()));
-            (u32::try_from(m.len()).unwrap_or(u32::MAX), bytes)
+        let (cl_count, cl_bytes) = self.cluster.with_entries(|entries| {
+            let bytes = entries
+                .iter()
+                .fold(0_u64, |acc, (_, h)| acc.saturating_add(h.reserved_bytes()));
+            (u32::try_from(entries.len()).unwrap_or(u32::MAX), bytes)
         });
         let active = u64::from(stm_count)
             .saturating_add(u64::from(kv_count))
@@ -120,19 +115,11 @@ impl EnginesAState {
 
     /// Deterministically shut down and release every live Group A handle (0 leaked bytes).
     pub fn shutdown(&self) {
-        let workflows = self.workflow.with(core::mem::take);
-        for (_, handle) in workflows {
-            handle.shutdown();
-        }
-        let clusters = self.cluster.with(core::mem::take);
-        drop(clusters);
-        let stms = self.stm.with(core::mem::take);
-        drop(stms);
-        let kvs = self.persist_kv.with(core::mem::take);
-        drop(kvs);
-        let queues = self.persist_queue.with(core::mem::take);
-        drop(queues);
-        let limiters = self.ratelimit.with(core::mem::take);
-        drop(limiters);
+        self.workflow.drain_each(|_, handle| handle.shutdown());
+        self.cluster.drain_each(|_, handle| drop(handle));
+        self.stm.drain_each(|_, handle| handle.close());
+        self.persist_kv.drain_each(|_, handle| drop(handle));
+        self.persist_queue.drain_each(|_, handle| handle.close());
+        self.ratelimit.drain_each(|_, handle| drop(handle));
     }
 }

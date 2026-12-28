@@ -5,6 +5,8 @@
 //!   entity escaping, checked comments, checked raw-text, script-safe LD-JSON, `LocalizedCatalog`,
 //!   `ShadowRootNode`, `@ui-sdk/web` metadata/CSP meta, URL sanitization (`xlink:href` parity),
 //!   and `AttrEntry` merging
+//! - Regional handle tables (`RegionalHandleTable`) carved strictly from `REGION_HTML` (0 bytes until
+//!   first insert, 100% drained & released in `shutdown()` before `PreparedMemory::seal()`)
 //! - Concurrent out-of-order HTML5 DSD Suspense V1/V2 & HTTP-streamed Suspense (`Cache-Control: no-cache`)
 //! - Single-tree `stream_outlet()` `ProgressivePage` split rendering
 //! - Full Datastar v1 SSE (`patch_elements` V1/V2, `patch_signals` V1/V2, `remove_elements`).
@@ -15,7 +17,8 @@ pub use streaming::{SuspenseSlotSubmit, SuspenseSlotSubmitV2, parse_slot_fault_k
 
 use crate::abi::MandrillStatus;
 use crate::effect_ops::parse_json_value;
-use crate::ffi::{BridgeResult, map_memory_status};
+use crate::event_ring::StackFmt;
+use crate::ffi::{BridgeResult, RegionalHandleTable, map_memory_status};
 use crate::html_abi::{
     MANDRILL_HTML_DEFAULT_CHUNK_BYTES, MandrillHtmlRuntimeConfig, MandrillHtmlRuntimeStats,
     MandrillHtmlSuspenseConfig,
@@ -23,25 +26,29 @@ use crate::html_abi::{
 use crate::memory::REGION_HTML;
 use crate::runtime::{MandrillRuntimeEnv, MandrillRuntimeInner};
 use crate::web::HtmlTextWriter;
-use effect::memory::{Buffer, Bytes as MemBytes, MetadataLock};
-use effect_html::attrs::{BoolAttr, DynamicAttr, HtmlAttr, UrlAttr, emit_attrs, is_url_attr_name};
+use effect::memory::{Buffer, Bytes as MemBytes, MetadataLock, RegionAllocator};
+use effect::memory_write;
+use effect_html::attrs::{
+    BoolAttr, DynamicAttr, HtmlAttr, NoAttrs, UrlAttr, emit_attrs, is_url_attr_name,
+};
+use effect_html::compose::HtmlWriter;
 use effect_html::datastar::{
     DatastarPatchMode, datastar_patch_elements_lease, datastar_remove_elements_lease,
     emit_datastar_patch_elements, emit_datastar_patch_elements_with_missing,
     emit_datastar_patch_raw_signals, emit_datastar_remove_elements,
 };
-use effect_html::elements::{HtmlNode, ScriptLdJsonNode, ShadowRootNode, trusted_html};
+use effect_html::elements::{HtmlNode, VoidElement};
 use effect_html::error::HtmlError;
-use effect_html::localize::{LocalizedCatalog, localized_text};
+use effect_html::html;
+use effect_html::localize::LocalizedCatalog;
 use effect_html::security::{
-    is_safe_url, is_safe_url_bytes, is_valid_html_attr, is_valid_html_tag,
+    eq_ascii_ci, is_safe_url, is_safe_url_bytes, is_valid_html_attr, is_valid_html_tag,
     is_valid_sse_single_line, is_void_tag,
 };
 use effect_html::sink::{HtmlSink, TrustedHtml};
+use effect_html::tags;
 use effect_html::ui_sdk::UiSdkCspMeta;
-use effect_html::html;
 use std::cell::Cell;
-use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use streaming::{
@@ -87,6 +94,84 @@ const UI_SDK_COMPONENT_NAMES: [&str; 34] = [
     "UiNavigationMenuLink",
 ];
 
+type VoidTagBuilder = (&'static str, fn() -> VoidElement<NoAttrs>);
+
+const VOID_TAG_BUILDERS: [VoidTagBuilder; 13] = [
+    ("area", tags::area),
+    ("base", tags::base),
+    ("br", tags::br),
+    ("col", tags::col),
+    ("embed", tags::embed),
+    ("hr", tags::hr),
+    ("img", tags::img),
+    ("input", tags::input),
+    ("link", tags::link),
+    ("meta", tags::meta),
+    ("source", tags::source),
+    ("track", tags::track),
+    ("wbr", tags::wbr),
+];
+
+const RAW_OR_LEGACY_OPEN_TAGS: [&str; 4] = ["script", "style", "textarea", "param"];
+const RAW_CLOSE_TAGS: [&str; 4] = ["script", "style", "title", "textarea"];
+
+fn void_tag_builder(tag: &str) -> Option<VoidElement<NoAttrs>> {
+    VOID_TAG_BUILDERS
+        .iter()
+        .find(|(name, _)| eq_ascii_ci(tag, name))
+        .map(|(_, ctor)| ctor())
+}
+
+fn raw_or_legacy_open_tag(tag: &str) -> Option<&'static str> {
+    RAW_OR_LEGACY_OPEN_TAGS
+        .iter()
+        .copied()
+        .find(|name| eq_ascii_ci(tag, name))
+}
+
+fn raw_close_tag(tag: &str) -> Option<&'static str> {
+    RAW_CLOSE_TAGS
+        .iter()
+        .copied()
+        .find(|name| eq_ascii_ci(tag, name))
+}
+
+fn append_capped(
+    buffer: &mut Buffer<'static>,
+    max_bytes: MemBytes,
+    bytes: &[u8],
+) -> BridgeResult<()> {
+    let next = buffer
+        .len()
+        .checked_add(bytes.len())
+        .ok_or((MandrillStatus::MemoryUnderbudget, "HTML sink byte budget exceeded"))?;
+    if next > max_bytes.get() {
+        return Err((MandrillStatus::MemoryUnderbudget, "HTML sink byte budget exceeded"));
+    }
+    buffer
+        .extend_from_slice(bytes)
+        .map_err(|e| (map_memory_status(e), "HTML regional memory refused"))
+}
+
+fn write_incremental_open_tag(
+    buffer: &mut Buffer<'static>,
+    max_bytes: MemBytes,
+    tag: &'static str,
+    attrs: &PendingAttrList<'_>,
+) -> BridgeResult<()> {
+    let mut prefix = StackFmt::<16>::new();
+    memory_write! {
+        into: prefix,
+        format: format_args!("<{tag}"),
+    }
+    .map_err(|_| (MandrillStatus::InternalDefect, "HTML open tag prefix overflow"))?;
+    append_capped(buffer, max_bytes, prefix.as_str().as_bytes())?;
+    let mut sink = HtmlSink::writing_capped(buffer, max_bytes);
+    emit_attrs(attrs, &mut sink);
+    let _ = sink.finish().map_err(map_html_err)?;
+    append_capped(buffer, max_bytes, b">")
+}
+
 #[derive(Clone)]
 enum PendingAttr {
     Standard(String, String),
@@ -96,7 +181,6 @@ enum PendingAttr {
 
 struct PendingOpenTag {
     tag: String,
-    is_void: bool,
     attrs: Vec<PendingAttr>,
 }
 
@@ -106,12 +190,6 @@ struct LiveHtmlSink {
     pending: Option<PendingOpenTag>,
     seen_outlets: usize,
     outlet_offset: Option<usize>,
-}
-
-/// Extracted balanced `(prefix, suffix)` bytes from a single-outlet shell sink.
-pub struct SplitSinkPayload {
-    pub prefix: Vec<u8>,
-    pub suffix: Vec<u8>,
 }
 
 /// Parameters for `HtmlState::sink_write_localized`.
@@ -249,25 +327,34 @@ impl HtmlAttr for PendingAttrList<'_> {
 }
 
 impl LiveHtmlSink {
+    fn as_bytes(&self) -> &[u8] {
+        self.buffer.as_slice()
+    }
+
     fn flush_pending(&mut self) -> BridgeResult<()> {
         let Some(open) = self.pending.take() else {
             return Ok(());
         };
         let cp = self.buffer.len();
-        let mut sink = HtmlSink::writing_capped(&mut self.buffer, self.max_bytes);
-        let lt = TrustedHtml::new("<").map_err(map_html_err)?;
-        let tag_t = TrustedHtml::new(&open.tag).map_err(map_html_err)?;
-        let gt = TrustedHtml::new(">").map_err(map_html_err)?;
-        sink.write_trusted(lt);
-        sink.write_trusted(tag_t);
-        emit_attrs(&PendingAttrList(&open.attrs), &mut sink);
-        sink.write_trusted(gt);
-        if let Err(err) = sink.finish() {
+        let attrs = PendingAttrList(&open.attrs);
+        let res = if let Some(raw_tag) = raw_or_legacy_open_tag(&open.tag) {
+            write_incremental_open_tag(&mut self.buffer, self.max_bytes, raw_tag, &attrs)
+        } else {
+            let mut sink = HtmlSink::writing_capped(&mut self.buffer, self.max_bytes);
+            if let Some(void_el) = void_tag_builder(&open.tag) {
+                void_el.attrs(attrs).render_into(&mut sink);
+            } else if eq_ascii_ci(&open.tag, "title") {
+                let el = tags::title().attrs(attrs);
+                HtmlWriter::new(&mut sink).write_open_tag_only(&el);
+            } else {
+                HtmlWriter::new(&mut sink).write_custom_open_tag_only(&open.tag, &attrs);
+            }
+            sink.finish().map(|_| ()).map_err(map_html_err)
+        };
+        if res.is_err() {
             self.buffer.truncate(cp);
-            return Err(map_html_err(err));
         }
-        let _ = open.is_void;
-        Ok(())
+        res
     }
 
     fn with_sink(&mut self, f: impl FnOnce(&mut HtmlSink<'_>)) -> BridgeResult<()> {
@@ -286,41 +373,66 @@ impl LiveHtmlSink {
 /// Complete `effect_html` state owned by `MandrillRuntimeInner`.
 pub struct HtmlState {
     env: Arc<MandrillRuntimeEnv>,
+    alloc: Option<RegionAllocator<'static>>,
     live_runtime: MetadataLock<Option<LiveHtmlRuntime>>,
-    sinks: MetadataLock<BTreeMap<u64, LiveHtmlSink>>,
-    suspense: MetadataLock<BTreeMap<u64, SuspenseSession>>,
-    http_suspense: MetadataLock<BTreeMap<u64, HttpSuspenseSession>>,
-    progressive: MetadataLock<BTreeMap<u64, ProgressiveSession>>,
+    sinks: RegionalHandleTable<LiveHtmlSink>,
+    suspense: RegionalHandleTable<SuspenseSession>,
+    http_suspense: RegionalHandleTable<HttpSuspenseSession>,
+    progressive: RegionalHandleTable<ProgressiveSession>,
     next_id: AtomicU64,
 }
 
 impl HtmlState {
     #[must_use]
-    pub const fn new(env: Arc<MandrillRuntimeEnv>) -> Self {
+    pub const fn new(
+        env: Arc<MandrillRuntimeEnv>,
+        alloc: Option<RegionAllocator<'static>>,
+    ) -> Self {
         Self {
             env,
+            alloc,
             live_runtime: MetadataLock::new(None),
-            sinks: MetadataLock::new(BTreeMap::new()),
-            suspense: MetadataLock::new(BTreeMap::new()),
-            http_suspense: MetadataLock::new(BTreeMap::new()),
-            progressive: MetadataLock::new(BTreeMap::new()),
+            sinks: RegionalHandleTable::new(),
+            suspense: RegionalHandleTable::new(),
+            http_suspense: RegionalHandleTable::new(),
+            progressive: RegionalHandleTable::new(),
             next_id: AtomicU64::new(1),
         }
     }
 
-    /// Release all regional `Buffer<'static>` sinks, active streams/Suspense sessions, and
-    /// `HtmlRuntime` pools inside `REGION_HTML` before shutdown leak audit.
+    const fn html_alloc(&self) -> BridgeResult<&RegionAllocator<'static>> {
+        match self.alloc.as_ref() {
+            Some(alloc) => Ok(alloc),
+            None => Err((MandrillStatus::SubsystemDisabled, "html partition disabled")),
+        }
+    }
+
+    fn with_sink_mut<T>(
+        &self,
+        sink_id: u64,
+        f: impl FnOnce(&mut LiveHtmlSink) -> BridgeResult<T>,
+    ) -> BridgeResult<T> {
+        self.sinks
+            .get_mut_with(&sink_id, f)
+            .unwrap_or(Err((MandrillStatus::NotFound, "HTML sink not found")))
+    }
+
+    /// Release all regional `Buffer<'static>` sinks, active streams/Suspense sessions, regional
+    /// handle tables, and `HtmlRuntime` pools inside `REGION_HTML` before shutdown leak audit.
     pub fn shutdown(&self) {
-        self.progressive.with(BTreeMap::clear);
-        self.http_suspense.with(BTreeMap::clear);
-        self.suspense.with(|m| {
-            for (_, sess) in core::mem::take(m) {
-                if let Some(cancel) = sess.cancel {
-                    let _ = cancel.request();
-                }
+        self.progressive.clear_and_release();
+        self.http_suspense.drain_each(|_, sess| {
+            if let Some(cancel) = sess.cancel {
+                let _ = cancel.request();
             }
         });
-        self.sinks.with(BTreeMap::clear);
+        self.suspense.drain_each(|_, sess| {
+            if let Some(cancel) = sess.cancel {
+                let _ = cancel.request();
+            }
+            sess.slots.clear_and_release();
+        });
+        self.sinks.clear_and_release();
         self.live_runtime.with(|slot| {
             *slot = None;
         });
@@ -336,10 +448,11 @@ impl HtmlState {
         rt: &MandrillRuntimeInner,
         raw: &MandrillHtmlRuntimeConfig,
     ) -> BridgeResult<()> {
-        let active_prog = self.progressive.with(|m| m.len());
-        let active_sus = self.suspense.with(|m| m.len());
-        let active_http = self.http_suspense.with(|m| m.len());
-        if active_prog > 0 || active_sus > 0 || active_http > 0 {
+        let _ = self.html_alloc()?;
+        if !self.progressive.is_empty()
+            || !self.suspense.is_empty()
+            || !self.http_suspense.is_empty()
+        {
             return Err((
                 MandrillStatus::Conflict,
                 "cannot reconfigure HtmlRuntime while streams or Suspense sessions are active",
@@ -359,10 +472,9 @@ impl HtmlState {
     /// Snapshot live `HtmlRuntimeDemand`, chunk-pool, Suspense-lane, and active stream stats.
     #[must_use]
     pub fn runtime_stats(&self) -> MandrillHtmlRuntimeStats {
-        let active_prog = u64::try_from(self.progressive.with(|m| m.len())).unwrap_or(u64::MAX);
-        let active_sus = u64::try_from(self.suspense.with(|m| m.len())).unwrap_or(u64::MAX);
-        let active_http =
-            u64::try_from(self.http_suspense.with(|m| m.len())).unwrap_or(u64::MAX);
+        let active_prog = u64::try_from(self.progressive.len()).unwrap_or(u64::MAX);
+        let active_sus = u64::try_from(self.suspense.len()).unwrap_or(u64::MAX);
+        let active_http = u64::try_from(self.http_suspense.len()).unwrap_or(u64::MAX);
         self.live_runtime.with(|slot| {
             slot.as_ref().map_or(
                 MandrillHtmlRuntimeStats {
@@ -416,9 +528,7 @@ impl HtmlState {
     /// Uses explicit `max_bytes` when `> 0`, otherwise `HtmlRuntimeConfig.max_chunk_bytes`
     /// (or explicit default `MANDRILL_HTML_DEFAULT_CHUNK_BYTES` before runtime configure).
     pub fn sink_create(&self, rt: &MandrillRuntimeInner, max_bytes: usize) -> BridgeResult<u64> {
-        if rt.config.html_bytes == 0 {
-            return Err((MandrillStatus::SubsystemDisabled, "REGION_HTML not configured"));
-        }
+        let alloc = self.html_alloc()?;
         let cap = if max_bytes > 0 {
             max_bytes
         } else {
@@ -435,33 +545,30 @@ impl HtmlState {
             .buffer(REGION_HTML, bytes_cap)
             .map_err(|e| (map_memory_status(e), "REGION_HTML buffer checkout refused"))?;
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        self.sinks.with(|m| {
-            let _ = m.insert(
-                id,
-                LiveHtmlSink {
-                    buffer,
-                    max_bytes: bytes_cap,
-                    pending: None,
-                    seen_outlets: 0,
-                    outlet_offset: None,
-                },
-            );
-        });
+        let _ = self.sinks.insert_in(
+            alloc,
+            self.env.handle_capacity(),
+            id,
+            LiveHtmlSink {
+                buffer,
+                max_bytes: bytes_cap,
+                pending: None,
+                seen_outlets: 0,
+                outlet_offset: None,
+            },
+            "HTML sink handle table full",
+        )?;
         Ok(id)
     }
 
-    pub fn sink_open_tag(&self, sink_id: u64, tag: &str, is_void_flag: u32) -> BridgeResult<()> {
+    pub fn sink_open_tag(&self, sink_id: u64, tag: &str, _is_void_flag: u32) -> BridgeResult<()> {
         if !is_valid_html_tag(tag) {
             return Err((MandrillStatus::ProtocolError, "invalid HTML5 tag name"));
         }
-        self.sinks.with(|m| {
-            let sink = m
-                .get_mut(&sink_id)
-                .ok_or((MandrillStatus::NotFound, "HTML sink not found"))?;
+        self.with_sink_mut(sink_id, |sink| {
             sink.flush_pending()?;
             sink.pending = Some(PendingOpenTag {
                 tag: tag.to_owned(),
-                is_void: is_void_flag != 0 || is_void_tag(tag),
                 attrs: Vec::new(),
             });
             Ok(())
@@ -475,10 +582,7 @@ impl HtmlState {
         if is_url_attr_name(name) && !is_safe_url(value) {
             return Err((MandrillStatus::ProtocolError, "unsafe URL attribute rejected"));
         }
-        self.sinks.with(|m| {
-            let sink = m
-                .get_mut(&sink_id)
-                .ok_or((MandrillStatus::NotFound, "HTML sink not found"))?;
+        self.with_sink_mut(sink_id, |sink| {
             let Some(open) = sink.pending.as_mut() else {
                 return Err((MandrillStatus::ProtocolError, "attribute outside open tag"));
             };
@@ -492,10 +596,7 @@ impl HtmlState {
         if !is_valid_html_attr(name) {
             return Err((MandrillStatus::ProtocolError, "invalid boolean HTML attribute"));
         }
-        self.sinks.with(|m| {
-            let sink = m
-                .get_mut(&sink_id)
-                .ok_or((MandrillStatus::NotFound, "HTML sink not found"))?;
+        self.with_sink_mut(sink_id, |sink| {
             let Some(open) = sink.pending.as_mut() else {
                 return Err((MandrillStatus::ProtocolError, "bool attr outside open tag"));
             };
@@ -508,10 +609,7 @@ impl HtmlState {
         if !is_valid_html_attr(name) || url.as_bytes().contains(&0) || !is_safe_url(url) {
             return Err((MandrillStatus::ProtocolError, "unsafe URL attribute rejected"));
         }
-        self.sinks.with(|m| {
-            let sink = m
-                .get_mut(&sink_id)
-                .ok_or((MandrillStatus::NotFound, "HTML sink not found"))?;
+        self.with_sink_mut(sink_id, |sink| {
             let Some(open) = sink.pending.as_mut() else {
                 return Err((MandrillStatus::ProtocolError, "URL attr outside open tag"));
             };
@@ -522,40 +620,28 @@ impl HtmlState {
     }
 
     pub fn sink_text(&self, sink_id: u64, text: &str) -> BridgeResult<()> {
-        self.sinks.with(|m| {
-            let sink = m
-                .get_mut(&sink_id)
-                .ok_or((MandrillStatus::NotFound, "HTML sink not found"))?;
-            sink.with_sink(|s| s.write_escaped_text(text))
+        self.with_sink_mut(sink_id, |sink| {
+            sink.with_sink(|s| html! { (text) }.render_into(s))
         })
     }
 
     pub fn sink_trusted(&self, sink_id: u64, markup: &str) -> BridgeResult<()> {
         let trusted = TrustedHtml::new(markup).map_err(map_html_err)?;
-        self.sinks.with(|m| {
-            let sink = m
-                .get_mut(&sink_id)
-                .ok_or((MandrillStatus::NotFound, "HTML sink not found"))?;
-            sink.with_sink(|s| s.write_trusted(trusted))
+        self.with_sink_mut(sink_id, |sink| {
+            sink.with_sink(|s| html! { @trusted(trusted) }.render_into(s))
         })
     }
 
     pub fn sink_raw_script_json(&self, sink_id: u64, json: &[u8]) -> BridgeResult<()> {
-        self.sinks.with(|m| {
-            let sink = m
-                .get_mut(&sink_id)
-                .ok_or((MandrillStatus::NotFound, "HTML sink not found"))?;
+        self.with_sink_mut(sink_id, |sink| {
             sink.with_sink(|s| s.write_escaped_script_json_bytes(json))
         })
     }
 
     /// Emit a checked HTML5 comment (`<!-- ... -->`), rejecting breakout sequences via `effect_html`.
     pub fn sink_write_comment(&self, sink_id: u64, body: &str) -> BridgeResult<()> {
-        self.sinks.with(|m| {
-            let sink = m
-                .get_mut(&sink_id)
-                .ok_or((MandrillStatus::NotFound, "HTML sink not found"))?;
-            sink.with_sink(|s| s.write_comment_checked(body))
+        self.with_sink_mut(sink_id, |sink| {
+            sink.with_sink(|s| html! { @comment(body) }.render_into(s))
         })
     }
 
@@ -564,30 +650,23 @@ impl HtmlState {
         if !is_valid_html_tag(tag) {
             return Err((MandrillStatus::ProtocolError, "invalid raw-text HTML tag name"));
         }
-        self.sinks.with(|m| {
-            let sink = m
-                .get_mut(&sink_id)
-                .ok_or((MandrillStatus::NotFound, "HTML sink not found"))?;
+        self.with_sink_mut(sink_id, |sink| {
             sink.with_sink(|s| s.write_raw_text_checked(tag, body))
         })
     }
 
-    /// Emit a breakout-safe `<script type="application/ld+json">...</script>` node via `ScriptLdJsonNode`.
+    /// Emit a breakout-safe `<script type="application/ld+json">...</script>` node via `html!`.
     pub fn sink_write_ld_json(&self, sink_id: u64, json: &[u8]) -> BridgeResult<()> {
         let json_str = std::str::from_utf8(json)
             .map_err(|_| (MandrillStatus::InvalidArg, "LD-JSON must be valid UTF-8"))?;
         let _validated = parse_json_value(json_str, 64)
             .map_err(|_| (MandrillStatus::ProtocolError, "invalid LD-JSON payload"))?;
-        let node = ScriptLdJsonNode::new(json_str);
-        self.sinks.with(|m| {
-            let sink = m
-                .get_mut(&sink_id)
-                .ok_or((MandrillStatus::NotFound, "HTML sink not found"))?;
-            sink.with_sink(|s| node.render_into(s))
+        self.with_sink_mut(sink_id, |sink| {
+            sink.with_sink(|s| html! { @ld_json(json_str) }.render_into(s))
         })
     }
 
-    /// Render a Declarative Shadow DOM `<template shadowrootmode="...">` via `ShadowRootNode` into `sink_id`.
+    /// Render a Declarative Shadow DOM `<template shadowrootmode="...">` into `sink_id`.
     pub fn sink_write_shadow_root(
         &self,
         sink_id: u64,
@@ -595,22 +674,22 @@ impl HtmlState {
         inner_sink_id: u64,
     ) -> BridgeResult<()> {
         if sink_id == inner_sink_id {
-            return Err((MandrillStatus::InvalidArg, "shadow root inner_sink_id aliases sink_id"));
+            return Err((
+                MandrillStatus::InvalidArg,
+                "shadow root inner_sink_id aliases sink_id",
+            ));
         }
         let cfg = SuspenseConfig::from_abi(raw_cfg, None)?;
-        let inner_bytes = self.take_sink_bytes(inner_sink_id)?;
-        let inner_str = std::str::from_utf8(&inner_bytes)
+        let inner_sink = self.take_sink(inner_sink_id)?;
+        let inner_str = std::str::from_utf8(inner_sink.as_bytes())
             .map_err(|_| (MandrillStatus::ProtocolError, "non-UTF-8 shadow root markup"))?;
         let inner_trusted = TrustedHtml::new(inner_str).map_err(map_html_err)?;
-        let shadow = ShadowRootNode::new(cfg.shadow_mode, trusted_html(inner_trusted))
+        let shadow = tags::shadow_root(cfg.shadow_mode, html! { @trusted(inner_trusted) })
             .delegates_focus(cfg.delegates_focus)
             .clonable(cfg.clonable)
             .serializable(cfg.serializable);
-        self.sinks.with(|m| {
-            let sink = m
-                .get_mut(&sink_id)
-                .ok_or((MandrillStatus::NotFound, "HTML sink not found"))?;
-            sink.with_sink(|s| shadow.render_into(s))
+        self.with_sink_mut(sink_id, |sink| {
+            sink.with_sink(|s| html! { (shadow) }.render_into(s))
         })
     }
 
@@ -631,11 +710,8 @@ impl HtmlState {
             key: req.key,
             args: req.args,
         };
-        let res = self.sinks.with(|m| {
-            let sink = m
-                .get_mut(&req.sink_id)
-                .ok_or((MandrillStatus::NotFound, "HTML sink not found"))?;
-            sink.with_sink(|s| html! { (localized_text(&catalog, &lookup)) }.render_into(s))
+        let res = self.with_sink_mut(req.sink_id, |sink| {
+            sink.with_sink(|s| html! { @localized(&catalog, &lookup) }.render_into(s))
         });
         if let Some(err) = cat_err.get() {
             return Err(err);
@@ -650,10 +726,7 @@ impl HtmlState {
         nonce: Option<&str>,
     ) -> BridgeResult<()> {
         let opt_nonce = nonce.filter(|n| !n.is_empty());
-        self.sinks.with(|m| {
-            let sink = m
-                .get_mut(&sink_id)
-                .ok_or((MandrillStatus::NotFound, "HTML sink not found"))?;
+        self.with_sink_mut(sink_id, |sink| {
             sink.with_sink(|s| match opt_nonce {
                 Some(n) => html! { UiSdkCspMeta nonce=(n); }.render_into(s),
                 None => html! { UiSdkCspMeta; }.render_into(s),
@@ -663,10 +736,7 @@ impl HtmlState {
 
     /// Mark the single balanced `stream_outlet()` point on `sink_id` for `ProgressivePage` split rendering.
     pub fn sink_stream_outlet(&self, sink_id: u64) -> BridgeResult<()> {
-        self.sinks.with(|m| {
-            let sink = m
-                .get_mut(&sink_id)
-                .ok_or((MandrillStatus::NotFound, "HTML sink not found"))?;
+        self.with_sink_mut(sink_id, |sink| {
             sink.flush_pending()?;
             sink.seen_outlets = sink.seen_outlets.saturating_add(1);
             if sink.seen_outlets == 1 {
@@ -685,30 +755,24 @@ impl HtmlState {
         if !is_valid_html_tag(tag) {
             return Err((MandrillStatus::ProtocolError, "invalid closing HTML tag name"));
         }
-        self.sinks.with(|m| {
-            let sink = m
-                .get_mut(&sink_id)
-                .ok_or((MandrillStatus::NotFound, "HTML sink not found"))?;
+        self.with_sink_mut(sink_id, |sink| {
             sink.flush_pending()?;
             if is_void_tag(tag) {
                 return Ok(());
             }
-            let open_close = TrustedHtml::new("</").map_err(map_html_err)?;
-            let tag_t = TrustedHtml::new(tag).map_err(map_html_err)?;
-            let gt = TrustedHtml::new(">").map_err(map_html_err)?;
             sink.with_sink(|s| {
-                s.write_trusted(open_close);
-                s.write_trusted(tag_t);
-                s.write_trusted(gt);
+                let mut writer = HtmlWriter::new(s);
+                if let Some(static_tag) = raw_close_tag(tag) {
+                    writer.write_close_tag_only(static_tag);
+                } else {
+                    writer.write_custom_close_tag_only(tag);
+                }
             })
         })
     }
 
     pub fn sink_checkpoint(&self, sink_id: u64) -> BridgeResult<u64> {
-        self.sinks.with(|m| {
-            let sink = m
-                .get_mut(&sink_id)
-                .ok_or((MandrillStatus::NotFound, "HTML sink not found"))?;
+        self.with_sink_mut(sink_id, |sink| {
             sink.flush_pending()?;
             u64::try_from(sink.buffer.len())
                 .map_err(|_| (MandrillStatus::InternalDefect, "checkpoint overflow"))
@@ -718,10 +782,7 @@ impl HtmlState {
     pub fn sink_rollback(&self, sink_id: u64, cp: u64) -> BridgeResult<()> {
         let pos = usize::try_from(cp)
             .map_err(|_| (MandrillStatus::InvalidArg, "invalid checkpoint offset"))?;
-        self.sinks.with(|m| {
-            let sink = m
-                .get_mut(&sink_id)
-                .ok_or((MandrillStatus::NotFound, "HTML sink not found"))?;
+        self.with_sink_mut(sink_id, |sink| {
             if pos > sink.buffer.len() {
                 return Err((MandrillStatus::InvalidArg, "checkpoint past sink length"));
             }
@@ -739,10 +800,7 @@ impl HtmlState {
 
     /// Non-destructive two-phase finish: retains `sink_id` on `out_cap` underbudget, consumes on fit.
     pub fn sink_finish(&self, sink_id: u64, out_cap: usize) -> BridgeResult<(Vec<u8>, bool)> {
-        self.sinks.with(|m| {
-            let sink = m
-                .get_mut(&sink_id)
-                .ok_or((MandrillStatus::NotFound, "HTML sink not found"))?;
+        let (bytes, fits) = self.with_sink_mut(sink_id, |sink| {
             sink.flush_pending()?;
             if sink.seen_outlets > 0 {
                 return Err((
@@ -752,65 +810,54 @@ impl HtmlState {
             }
             let bytes = sink.buffer.as_slice().to_vec();
             let fits = out_cap >= bytes.len();
-            if fits {
-                let _ = m.remove(&sink_id);
-            }
             Ok((bytes, fits))
-        })
+        })?;
+        if fits {
+            let _ = self.sinks.remove(&sink_id);
+        }
+        Ok((bytes, fits))
     }
 
-    /// Consume `sink_id` unconditionally and return its rendered bytes.
-    fn take_sink_bytes(&self, sink_id: u64) -> BridgeResult<Vec<u8>> {
-        self.sinks.with(|m| {
-            let mut sink = m
-                .remove(&sink_id)
-                .ok_or((MandrillStatus::NotFound, "HTML sink not found"))?;
-            sink.flush_pending()?;
-            if sink.seen_outlets > 0 {
-                return Err((
-                    MandrillStatus::ProtocolError,
-                    "unexpected stream_outlet marker inside non-split HTML sink",
-                ));
-            }
-            Ok(sink.buffer.as_slice().to_vec())
-        })
+    /// Consume `sink_id` unconditionally, returning its regional `Buffer<'static>` owner (zero heap copy).
+    fn take_sink(&self, sink_id: u64) -> BridgeResult<LiveHtmlSink> {
+        let mut sink = self
+            .sinks
+            .remove(&sink_id)
+            .ok_or((MandrillStatus::NotFound, "HTML sink not found"))?;
+        sink.flush_pending()?;
+        if sink.seen_outlets > 0 {
+            return Err((
+                MandrillStatus::ProtocolError,
+                "unexpected stream_outlet marker inside non-split HTML sink",
+            ));
+        }
+        Ok(sink)
     }
 
     /// Consume a shell sink and enforce `seen_outlets == 1` for single-tree progressive streaming.
-    fn take_split_sink_payload(&self, sink_id: u64) -> BridgeResult<SplitSinkPayload> {
-        self.sinks.with(|m| {
-            let mut sink = m
-                .remove(&sink_id)
-                .ok_or((MandrillStatus::NotFound, "HTML shell sink not found"))?;
-            sink.flush_pending()?;
-            if sink.seen_outlets != 1 {
-                return Err((
-                    MandrillStatus::ProtocolError,
-                    "progressive shell requires exactly one stream_outlet marker",
-                ));
-            }
-            let Some(off) = sink.outlet_offset else {
-                return Err((
-                    MandrillStatus::ProtocolError,
-                    "progressive shell missing stream_outlet offset",
-                ));
-            };
-            let slice = sink.buffer.as_slice();
-            let prefix = slice
-                .get(..off)
-                .ok_or((MandrillStatus::InternalDefect, "split outlet prefix out of bounds"))?
-                .to_vec();
-            let suffix = slice
-                .get(off..)
-                .ok_or((MandrillStatus::InternalDefect, "split outlet suffix out of bounds"))?
-                .to_vec();
-            Ok(SplitSinkPayload { prefix, suffix })
-        })
+    fn take_split_sink(&self, sink_id: u64) -> BridgeResult<(LiveHtmlSink, usize)> {
+        let mut sink = self
+            .sinks
+            .remove(&sink_id)
+            .ok_or((MandrillStatus::NotFound, "HTML shell sink not found"))?;
+        sink.flush_pending()?;
+        if sink.seen_outlets != 1 {
+            return Err((
+                MandrillStatus::ProtocolError,
+                "progressive shell requires exactly one stream_outlet marker",
+            ));
+        }
+        let Some(off) = sink.outlet_offset else {
+            return Err((
+                MandrillStatus::ProtocolError,
+                "progressive shell missing stream_outlet offset",
+            ));
+        };
+        Ok((sink, off))
     }
 
     pub fn sink_release(&self, sink_id: u64) -> BridgeResult<()> {
-        let existed = self.sinks.with(|m| m.remove(&sink_id).is_some());
-        if existed {
+        if self.sinks.remove(&sink_id).is_some() {
             Ok(())
         } else {
             Err((MandrillStatus::NotFound, "HTML sink not found"))
@@ -869,31 +916,59 @@ impl HtmlState {
                 "use_view_transition and if_missing cannot be combined in effect_html::datastar",
             ));
         }
-        let html_bytes = self.sinks.with(|m| {
-            let sink = m
-                .get_mut(&req.sink_id)
-                .ok_or((MandrillStatus::NotFound, "HTML sink not found"))?;
+        let frame = self.with_sink_mut(req.sink_id, |sink| {
             sink.flush_pending()?;
-            Ok(sink.buffer.as_slice().to_vec())
+            let html_bytes = sink.as_bytes();
+            let html_str = std::str::from_utf8(html_bytes)
+                .map_err(|_| (MandrillStatus::ProtocolError, "non-UTF-8 Datastar HTML"))?;
+            let trusted = TrustedHtml::new(html_str).map_err(map_html_err)?;
+            let node = html! { @trusted(trusted) };
+            let meta = DatastarRenderMeta {
+                mode,
+                use_vt,
+                has_missing,
+                html_len: html_bytes.len(),
+            };
+            self.render_datastar_elements_frame(rt, req, meta, &node)
         })?;
-        let html_str = std::str::from_utf8(&html_bytes)
-            .map_err(|_| (MandrillStatus::ProtocolError, "non-UTF-8 Datastar HTML"))?;
-        let trusted = TrustedHtml::new(html_str).map_err(map_html_err)?;
-        let node = trusted_html(trusted);
-        let meta = DatastarRenderMeta {
-            mode,
-            use_vt,
-            has_missing,
-            html_len: html_bytes.len(),
-        };
-        let frame = self.render_datastar_elements_frame(rt, req, meta, &node)?;
         let fits = req.out_cap >= frame.len();
         if fits {
-            self.sinks.with(|m| {
-                let _ = m.remove(&req.sink_id);
-            });
+            let _ = self.sinks.remove(&req.sink_id);
         }
         Ok((frame, fits))
+    }
+
+    fn render_datastar_elements_leased(
+        &self,
+        rt: &MandrillRuntimeInner,
+        selector: Option<&str>,
+        event_id: Option<&str>,
+        meta: DatastarRenderMeta,
+        node: &impl HtmlNode,
+    ) -> BridgeResult<Vec<u8>> {
+        let pooled = self.live_runtime.with(|slot| {
+            slot.as_ref().map(|live| {
+                let cap = MemBytes::new(live.config.max_sse_frame_bytes.get());
+                datastar_patch_elements_lease(
+                    live.runtime.chunk_pool(),
+                    selector,
+                    meta.mode,
+                    meta.use_vt,
+                    event_id,
+                    node,
+                    cap,
+                )
+                .map(|v| v.as_ref().to_vec())
+            })
+        });
+        pooled.map_or_else(
+            || {
+                self.render_sse_frame(rt, meta.html_len, selector.map_or(0, str::len), |s| {
+                    emit_datastar_patch_elements(s, selector, meta.mode, meta.use_vt, event_id, node);
+                })
+            },
+            |res| res.map_err(map_html_err),
+        )
     }
 
     fn render_datastar_elements_frame(
@@ -923,29 +998,7 @@ impl HtmlState {
                 );
             });
         }
-        let pooled = self.live_runtime.with(|slot| {
-            slot.as_ref().map(|live| {
-                let cap = MemBytes::new(live.config.max_sse_frame_bytes.get());
-                datastar_patch_elements_lease(
-                    live.runtime.chunk_pool(),
-                    sel_opt,
-                    meta.mode,
-                    meta.use_vt,
-                    eid_opt,
-                    node,
-                    cap,
-                )
-                .map(|v| v.as_ref().to_vec())
-            })
-        });
-        pooled.map_or_else(
-            || {
-                self.render_sse_frame(rt, meta.html_len, req.selector.len(), |s| {
-                    emit_datastar_patch_elements(s, sel_opt, meta.mode, meta.use_vt, eid_opt, node);
-                })
-            },
-            |res| res.map_err(map_html_err),
-        )
+        self.render_datastar_elements_leased(rt, sel_opt, eid_opt, meta, node)
     }
 
     /// Format a Datastar v1 `datastar-patch-elements` SSE frame from raw trusted HTML
@@ -957,29 +1010,15 @@ impl HtmlState {
         html_str: &str,
     ) -> BridgeResult<Vec<u8>> {
         let trusted = TrustedHtml::new(html_str).map_err(map_html_err)?;
-        let node = trusted_html(trusted);
-        let pooled = rt.html.live_runtime.with(|slot| {
-            slot.as_ref().map(|live| {
-                let cap = MemBytes::new(live.config.max_sse_frame_bytes.get());
-                datastar_patch_elements_lease(
-                    live.runtime.chunk_pool(),
-                    selector,
-                    mode,
-                    false,
-                    None,
-                    &node,
-                    cap,
-                )
-                .map(|v| v.as_ref().to_vec())
-            })
-        });
-        if let Some(res) = pooled {
-            return res.map_err(map_html_err);
-        }
+        let node = html! { @trusted(trusted) };
+        let meta = DatastarRenderMeta {
+            mode,
+            use_vt: false,
+            has_missing: false,
+            html_len: html_str.len(),
+        };
         rt.html
-            .render_sse_frame(rt, html_str.len(), selector.map_or(0, str::len), |s| {
-                emit_datastar_patch_elements(s, selector, mode, false, None, &node);
-            })
+            .render_datastar_elements_leased(rt, selector, None, meta, &node)
     }
 
     /// Format a Datastar v1 `datastar-patch-signals` SSE frame directly via `effect_html::datastar`.
@@ -1023,7 +1062,10 @@ impl HtmlState {
             || !is_valid_sse_single_line(selector.as_bytes())
             || !is_valid_sse_single_line(event_id.as_bytes())
         {
-            return Err((MandrillStatus::ProtocolError, "invalid Datastar remove selector/event_id"));
+            return Err((
+                MandrillStatus::ProtocolError,
+                "invalid Datastar remove selector/event_id",
+            ));
         }
         let eid_opt = (!event_id.is_empty()).then_some(event_id);
         let pooled = self.live_runtime.with(|slot| {

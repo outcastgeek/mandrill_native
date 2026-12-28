@@ -7,14 +7,15 @@
 //! `http://loopback/...` or `http://127.0.0.1:<port>/...`.
 
 use crate::abi::{MandrillEvent, MandrillEventKind, MandrillStatus};
-use crate::event_ring::InFlightMeta;
-use crate::ffi::{BridgeResult, map_defect_status, map_memory_status};
+use crate::event_ring::{EventRing, InFlightMeta};
+use crate::ffi::{BridgeResult, RegionalHandleTable, map_defect_status, map_memory_status};
 use crate::http::SyntheticHttpRequest;
 use crate::http_helpers::{format_headers_text, pack_headers_binary};
 use crate::memory::{
     BASE_ALIGNMENT, exact_payload_demand, prepare_subregion_with_alloc, run_frames_work_layout,
 };
-use crate::runtime::{Either, MandrillRuntimeEnv, MandrillRuntimeInner, OpEnv, race_futures};
+use crate::runtime::{MandrillRuntimeEnv, MandrillRuntimeInner, OpEnv, race_futures};
+use crate::tokio_ops::{await_with_prepared_timeout, map_clock_err};
 use effect::http::{
     FetchFailure, HasHttpTransport, HttpBody, HttpBodyMemory, HttpBodyMemoryCapacity,
     HttpBodyReadError, HttpBodyStorage, HttpHeaders, HttpHeadersCapacity, HttpHeadersMemory,
@@ -24,8 +25,8 @@ use effect::http::{
     TransportFuture, text as http_text, with_response,
 };
 use effect::memory::{
-    Bytes, FramePool, Memory, MemoryError, MemoryPolicy, MetadataLock, PreparedMemory,
-    RegionAllocator, RegionId, RunFrames, SharedFrameValue,
+    Bytes, FramePool, Memory, MemoryError, MemoryPolicy, PreparedMemory, RegionAllocator, RegionId,
+    RunFrames, SharedFrameValue,
 };
 use effect::websocket::{
     HasWebSocketTransport, InvalidWebSocketMessage, OwnedWebSocket, WebSocket,
@@ -35,11 +36,11 @@ use effect::websocket::{
     WebSocketReceive, WebSocketTextStorage, WebSocketTransport, WebSocketTransportError,
 };
 use effect::{
-    AsyncQueue, Cancellation, ClockError, Defect, DefectKind, Deferred, Effect, EffectEnvironment,
-    Exit, LibraryDefect, PanicMessageOverflow, PreparedCleanupConfig, PreparedCleanupPool,
+    AsyncQueue, Cancellation, Defect, DefectKind, Deferred, Effect, EffectEnvironment, Exit,
+    LibraryDefect, PanicMessageOverflow, PreparedCleanupConfig, PreparedCleanupPool,
     PreparedPanicConfig, PreparedPanicPool, PreparedProviderAdmission, PreparedScopeLimits,
     PreparedUtf8DiagnosticPool, QueueCapacity, QueueError, QueueShutdown, ResourceValue, effect,
-    effect_drop_guard, effect_future, effect_socket, effect_try_sync,
+    effect_drop_guard, effect_future, effect_socket, effect_try_future, effect_try_sync,
 };
 use effect_otel::native::TraceContextPropagator;
 use effect_otel::{OtelContext, PropagatingTransport, Propagation};
@@ -48,9 +49,8 @@ use effect_server::partition_demand::{
     PartitionDemand, frame_pool_demand, layout_envelope, prepared_cancellation_pool_demand,
     prepared_cleanup_pool_demand, prepared_panic_pool_demand, run_frames_demand,
 };
-use effect_tokio::{PreparedTokioClockError, TokioClock};
+use effect_tokio::TokioClock;
 use std::alloc::Layout;
-use std::collections::BTreeMap;
 use std::convert::Infallible;
 use std::future::Future;
 use std::mem::align_of;
@@ -153,40 +153,150 @@ fn prepare_cleanup<E: Send + 'static>(
     Ok(PreparedCleanupConfig::new(pool, frames))
 }
 
-const fn map_prepared_clock_error(err: &PreparedTokioClockError) -> MandrillStatus {
-    match err {
-        PreparedTokioClockError::Memory(m) => map_memory_status(*m),
-        PreparedTokioClockError::Clock(ClockError::Interrupted) => MandrillStatus::Cancelled,
-        PreparedTokioClockError::Clock(ClockError::Overflow) => MandrillStatus::InvalidArg,
-        PreparedTokioClockError::Clock(ClockError::Defect(_)) => MandrillStatus::InternalDefect,
+const fn map_table_refusal_to_memory(st: MandrillStatus) -> MemoryError {
+    match st {
+        MandrillStatus::Closed => MemoryError::Closed,
+        MandrillStatus::InvalidConfig => MemoryError::InvalidLayout,
+        MandrillStatus::MemoryUnderbudget => MemoryError::BackingAllocationFailed,
+        MandrillStatus::Ok
+        | MandrillStatus::InvalidArg
+        | MandrillStatus::NoSlot
+        | MandrillStatus::Timeout
+        | MandrillStatus::Cancelled
+        | MandrillStatus::NotFound
+        | MandrillStatus::Conflict
+        | MandrillStatus::Unauthorized
+        | MandrillStatus::Forbidden
+        | MandrillStatus::CommitOutcomeUnknown
+        | MandrillStatus::IoError
+        | MandrillStatus::ProtocolError
+        | MandrillStatus::InternalDefect
+        | MandrillStatus::AbiMismatch
+        | MandrillStatus::SubsystemDisabled
+        | MandrillStatus::RowLimit
+        | MandrillStatus::MaintenanceRequired
+        | MandrillStatus::ReplicaNotAuthoritative
+        | MandrillStatus::RequiresTwoFactor
+        | MandrillStatus::MissingCapability
+        | MandrillStatus::StaleGrant => MemoryError::NoSlot,
     }
 }
 
-async fn timeout_with_prepared_clock<F: Future>(
-    env: &MandrillRuntimeEnv,
-    limit: Duration,
-    future: F,
-) -> Result<F::Output, MandrillStatus> {
-    let sleep = env
-        .prepared_clock
-        .reserve_sleep(limit)
-        .map_err(|e| map_prepared_clock_error(&e))?;
-    match race_futures(future, sleep).await {
-        Either::Left(val) => Ok(val),
-        Either::Right(_) => Err(MandrillStatus::Timeout),
+const fn status_transport_defect_label(st: MandrillStatus) -> &'static str {
+    match st {
+        MandrillStatus::Ok => "http_transport_status:0",
+        MandrillStatus::InvalidArg => "http_transport_status:1",
+        MandrillStatus::InvalidConfig => "http_transport_status:2",
+        MandrillStatus::MemoryUnderbudget => "http_transport_status:3",
+        MandrillStatus::NoSlot => "http_transport_status:4",
+        MandrillStatus::Closed => "http_transport_status:5",
+        MandrillStatus::Timeout => "http_transport_status:6",
+        MandrillStatus::Cancelled => "http_transport_status:7",
+        MandrillStatus::NotFound => "http_transport_status:8",
+        MandrillStatus::Conflict => "http_transport_status:9",
+        MandrillStatus::Unauthorized => "http_transport_status:10",
+        MandrillStatus::Forbidden => "http_transport_status:11",
+        MandrillStatus::CommitOutcomeUnknown => "http_transport_status:12",
+        MandrillStatus::IoError => "http_transport_status:13",
+        MandrillStatus::ProtocolError => "http_transport_status:14",
+        MandrillStatus::InternalDefect => "http_transport_status:15",
+        MandrillStatus::AbiMismatch => "http_transport_status:16",
+        MandrillStatus::SubsystemDisabled => "http_transport_status:17",
+        MandrillStatus::RowLimit => "http_transport_status:18",
+        MandrillStatus::MaintenanceRequired => "http_transport_status:19",
+        MandrillStatus::ReplicaNotAuthoritative => "http_transport_status:20",
+        MandrillStatus::RequiresTwoFactor => "http_transport_status:21",
+        MandrillStatus::MissingCapability => "http_transport_status:22",
+        MandrillStatus::StaleGrant => "http_transport_status:23",
     }
 }
 
-fn run_with_prepared_timeout<F, T>(
+fn run_bounded_future_effect<F, T>(
     env: &Arc<MandrillRuntimeEnv>,
     limit: Duration,
-    fut: F,
+    future: F,
 ) -> Result<T, MandrillStatus>
 where
     F: Future<Output = T> + Send + 'static,
     T: Send + 'static,
 {
-    env.block_on_timeout(limit, fut)
+    let sleep = env
+        .prepared_clock
+        .reserve_sleep(limit)
+        .map_err(|e| map_clock_err(&e))?;
+    let program: Effect<T, MandrillStatus, MandrillRuntimeEnv> = effect_try_future! {
+        once;
+        body: move |cancel: Cancellation| async move {
+            await_with_prepared_timeout(future, sleep, cancel).await
+        },
+        on_error: core::convert::identity,
+    };
+    let exit = env.block_on_framed(&program).map_err(map_memory_status)?;
+    match exit {
+        Exit::Success(val) => Ok(val),
+        Exit::Fail(st) => Err(st),
+        Exit::Interrupted => Err(MandrillStatus::Cancelled),
+        Exit::Die(d) => Err(map_defect_status(&d)),
+        Exit::FinalizationFailed(_) => Err(MandrillStatus::InternalDefect),
+    }
+}
+
+fn run_teardown_bounded_effect<F, T>(
+    env: &Arc<MandrillRuntimeEnv>,
+    limit: Duration,
+    future: F,
+) -> Result<T, MandrillStatus>
+where
+    F: Future<Output = T> + Send + 'static,
+    T: Send + 'static,
+{
+    let sleep = env
+        .prepared_clock
+        .reserve_sleep(limit)
+        .map_err(|e| map_clock_err(&e))?;
+    let timer_cancel = Cancellation::try_new().map_err(map_memory_status)?;
+    let program: Effect<T, MandrillStatus, MandrillRuntimeEnv> = effect_try_future! {
+        once;
+        body: move |_env_cancel: Cancellation| async move {
+            await_with_prepared_timeout(future, sleep, timer_cancel).await
+        },
+        on_error: core::convert::identity,
+    };
+    let exit = env.block_on_framed(&program).map_err(map_memory_status)?;
+    match exit {
+        Exit::Success(val) => Ok(val),
+        Exit::Fail(st) => Err(st),
+        Exit::Interrupted => Err(MandrillStatus::Cancelled),
+        Exit::Die(d) => Err(map_defect_status(&d)),
+        Exit::FinalizationFailed(_) => Err(MandrillStatus::InternalDefect),
+    }
+}
+
+fn take_ready_deferred<A: Send + 'static>(
+    env: &Arc<MandrillRuntimeEnv>,
+    deferred: &Deferred<A, ()>,
+) -> Option<A> {
+    let frames = env.run_frames.try_clone().ok()?;
+    let cancel = Cancellation::try_new().ok()?;
+    let op_env = Arc::new(OpEnv {
+        cancellation: cancel,
+        inner: Arc::clone(env),
+    });
+    let eff = deferred.await_value::<OpEnv>();
+    let fut = effect! {
+        run_cancellable_with_frames;
+        program: eff,
+        environment: op_env,
+        frames: frames,
+    };
+    let mut pinned = core::pin::pin!(fut);
+    match poll_while_woken(pinned.as_mut()) {
+        Poll::Ready(Exit::Success(val)) => Some(val),
+        Poll::Ready(
+            Exit::Fail(()) | Exit::Interrupted | Exit::Die(_) | Exit::FinalizationFailed(_),
+        )
+        | Poll::Pending => None,
+    }
 }
 
 fn parse_http_url(url: &str) -> BridgeResult<Option<(String, String)>> {
@@ -256,9 +366,10 @@ struct CompletedHttpResponse {
 }
 
 struct MandrillHttpBody {
+    env: Arc<MandrillRuntimeEnv>,
     bytes: Vec<u8>,
     aborted: AtomicBool,
-    verified_bytes: Arc<MetadataLock<Option<Vec<u8>>>>,
+    binary_body: Deferred<Vec<u8>, ()>,
 }
 
 impl HttpBody for MandrillHttpBody {
@@ -273,7 +384,12 @@ impl HttpBody for MandrillHttpBody {
         } else {
             match destination.append(&self.bytes) {
                 Ok(()) => {
-                    self.verified_bytes.with(|slot| *slot = Some(self.bytes.clone()));
+                    if core::str::from_utf8(&self.bytes).is_err() {
+                        let _ = self.env.complete_deferred_now(
+                            &self.binary_body,
+                            Exit::Success(self.bytes.clone()),
+                        );
+                    }
                     Ok(destination)
                 }
                 Err(err) => Err(HttpBodyReadError::Memory(err)),
@@ -295,10 +411,11 @@ async fn close_mandrill_http_body(body: SharedFrameValue<MandrillHttpBody>) -> R
 
 struct ScopedHttpTransport {
     env: Arc<MandrillRuntimeEnv>,
+    table_alloc: RegionAllocator<'static>,
     op_id: u64,
-    pending: Arc<MetadataLock<BTreeMap<u64, PendingHttpOp>>>,
+    pending: Arc<RegionalHandleTable<PendingHttpOp>>,
     resolution: Deferred<ResolvedHttpResponse, MandrillStatus>,
-    verified_bytes: Arc<MetadataLock<Option<Vec<u8>>>>,
+    binary_body: Deferred<Vec<u8>, ()>,
 }
 
 fn http_method_name(method: &HttpMethod) -> String {
@@ -315,10 +432,11 @@ fn http_method_name(method: &HttpMethod) -> String {
 }
 
 async fn build_http_response<F, P>(
+    env: Arc<MandrillRuntimeEnv>,
     exit: Exit<ResolvedHttpResponse, MandrillStatus>,
     body_frame: effect::memory::FrameReservation<'static, MandrillHttpBody>,
     close_future: PreparedTransportFuture<SharedFrameValue<MandrillHttpBody>, F, P, (), Defect>,
-    verified: Arc<MetadataLock<Option<Vec<u8>>>>,
+    binary_body: Deferred<Vec<u8>, ()>,
     response_storage: HttpResponseStorage,
 ) -> Result<HttpResponse, HttpTransportError>
 where
@@ -328,9 +446,10 @@ where
     match exit {
         Exit::Success(resolved) => {
             let body = body_frame.initialize_shared(MandrillHttpBody {
+                env,
                 bytes: resolved.body,
                 aborted: AtomicBool::new(false),
-                verified_bytes: verified,
+                binary_body,
             });
             let close_owner = body
                 .try_clone()
@@ -349,15 +468,14 @@ where
             )
             .await
         }
-        Exit::Fail(st) => Err(HttpTransportError::Defect(Defect::new(format!(
-            "http_transport_status:{}",
-            st.as_i32()
-        )))),
+        Exit::Fail(st) => Err(HttpTransportError::Defect(Defect::static_message(
+            status_transport_defect_label(st),
+        ))),
         Exit::Interrupted => Err(HttpTransportError::Defect(
             LibraryDefect::ProviderClosed.into(),
         )),
         Exit::Die(d) => Err(HttpTransportError::Defect(d)),
-        Exit::FinalizationFailed(_) => Err(HttpTransportError::Defect(Defect::new(
+        Exit::FinalizationFailed(_) => Err(HttpTransportError::Defect(Defect::static_message(
             "http transport finalization failed",
         ))),
     }
@@ -382,8 +500,11 @@ impl HttpTransport for ScopedHttpTransport {
             .body
             .as_ref()
             .map_or_else(Vec::new, |b| b.as_ref().to_vec());
-        self.pending.with(|m| {
-            let _ = m.insert(
+        let cap = self.env.handle_capacity();
+        self.pending
+            .try_insert_in(
+                &self.table_alloc,
+                cap,
                 self.op_id,
                 PendingHttpOp {
                     method: http_method_name(&request.options.method),
@@ -393,16 +514,25 @@ impl HttpTransport for ScopedHttpTransport {
                     synth_req_id: 0,
                     resolution: self.resolution.clone(),
                 },
-            );
-        });
+                "pending HTTP transport table refused",
+            )
+            .map_err(|(st, _, _)| map_table_refusal_to_memory(st))?;
         let body_frame = frames.reserve::<MandrillHttpBody>()?;
         let close_future = PreparedTransportFuture::reserve(frames, close_mandrill_http_body)?;
         let env = Arc::clone(&self.env);
         let resolution = self.resolution.clone();
-        let verified = Arc::clone(&self.verified_bytes);
+        let binary_body = self.binary_body.clone();
         TransportFuture::prepare(frames, move || async move {
             let exit = env.await_deferred(&resolution, cancellation).await;
-            build_http_response(exit, body_frame, close_future, verified, response_storage).await
+            build_http_response(
+                env,
+                exit,
+                body_frame,
+                close_future,
+                binary_body,
+                response_storage,
+            )
+            .await
         })
     }
 }
@@ -422,15 +552,15 @@ impl HasHttpTransport for HttpTransportEnv {
     }
 }
 
-type CapturedHttpMeta = MetadataLock<Option<(u16, Vec<(String, String)>)>>;
+type CapturedHttpMeta = Deferred<(u16, Vec<(String, String)>), ()>;
 
 struct PreparedHttpBundle {
     memory: Memory<'static>,
     frames: RunFrames,
     program: Effect<effect::http::HttpBodyText, FetchFailure, HttpTransportEnv>,
     transport_env: Arc<HttpTransportEnv>,
-    captured_meta: Arc<CapturedHttpMeta>,
-    verified_bytes: Arc<MetadataLock<Option<Vec<u8>>>>,
+    captured_meta: CapturedHttpMeta,
+    binary_body: Deferred<Vec<u8>, ()>,
 }
 
 struct HttpCaps {
@@ -668,15 +798,18 @@ fn stage_http_region(
 }
 
 fn prepare_http_bundle(
-    alloc: &RegionAllocator<'static>,
+    region_alloc: &RegionAllocator<'static>,
+    table_alloc: &RegionAllocator<'static>,
     env: &Arc<MandrillRuntimeEnv>,
-    pending: &Arc<MetadataLock<BTreeMap<u64, PendingHttpOp>>>,
+    pending: &Arc<RegionalHandleTable<PendingHttpOp>>,
     op_id: u64,
     op_cancel: Cancellation,
     spec: &HttpClientRequestSpec<'_>,
 ) -> BridgeResult<PreparedHttpBundle> {
     let map_mem = |e| (map_memory_status(e), "HTTP regional storage preparation refused");
-    let staged = stage_http_region(alloc, spec)?;
+    let staged = stage_http_region(region_alloc, spec)?;
+    let table_alloc =
+        crate::memory::clone_region_alloc(table_alloc, "HTTP pending table allocator clone refused")?;
     let scopes = effect::effect_scope! {
         prepare_pool;
         memory: staged.prepared,
@@ -701,19 +834,21 @@ fn prepare_http_bundle(
     .map_err(map_mem)?;
     let propagation =
         Propagation::new(&staged.recipes, TraceContextPropagator::new()).map_err(map_mem)?;
-    let verified_bytes = Arc::new(MetadataLock::new(None));
+    let binary_body = Deferred::<Vec<u8>, ()>::new();
     let raw_transport = Arc::new(ScopedHttpTransport {
         env: Arc::clone(env),
+        table_alloc,
         op_id,
         pending: Arc::clone(pending),
         resolution: Deferred::<ResolvedHttpResponse, MandrillStatus>::new(),
-        verified_bytes: Arc::clone(&verified_bytes),
+        binary_body: binary_body.clone(),
     });
     let decorated = PropagatingTransport::new(raw_transport, propagation, &staged.req_headers_mem)
         .map_err(map_mem)?;
     let sealed = staged.prepared.seal();
-    let captured_meta = Arc::new(MetadataLock::new(None));
-    let meta_writer = Arc::clone(&captured_meta);
+    let captured_meta = Deferred::<(u16, Vec<(String, String)>), ()>::new();
+    let meta_writer = captured_meta.clone();
+    let meta_env = Arc::clone(env);
     let body_storage = storage.try_clone().map_err(map_mem)?;
     let program = with_response(
         &storage,
@@ -733,7 +868,8 @@ fn prepare_http_bundle(
                     .iter()
                     .map(|(k, v)| (k.to_owned(), v.to_owned()))
                     .collect();
-                meta_writer.with(|slot| *slot = Some((r.status().0, hdrs)));
+                let _ = meta_env
+                    .complete_deferred_now(&meta_writer, Exit::Success((r.status().0, hdrs)));
             });
             http_text(&body_storage, resp_res, core::convert::identity)
         },
@@ -747,7 +883,7 @@ fn prepare_http_bundle(
             transport: decorated,
         }),
         captured_meta,
-        verified_bytes,
+        binary_body,
     })
 }
 
@@ -771,11 +907,12 @@ fn stage_http_request(
 }
 
 fn map_fetch_exit(
+    env: &Arc<MandrillRuntimeEnv>,
     exit: Exit<effect::http::HttpBodyText, FetchFailure>,
     captured_meta: &CapturedHttpMeta,
-    verified_bytes: &MetadataLock<Option<Vec<u8>>>,
+    binary_body: &Deferred<Vec<u8>, ()>,
 ) -> Result<CompletedHttpResponse, MandrillStatus> {
-    let meta = captured_meta.with(Option::take);
+    let meta = take_ready_deferred(env, captured_meta);
     match exit {
         Exit::Success(text) => {
             let (status_code, headers) = meta.unwrap_or((200, Vec::new()));
@@ -794,7 +931,7 @@ fn map_fetch_exit(
         Exit::Fail(FetchFailure::Decode(defect))
             if defect.kind() == DefectKind::Library(LibraryDefect::InvalidUtf8) =>
         {
-            if let Some(bytes) = verified_bytes.with(Option::take) {
+            if let Some(bytes) = take_ready_deferred(env, binary_body) {
                 let (status_code, headers) = meta.unwrap_or((200, Vec::new()));
                 return Ok(CompletedHttpResponse {
                     status_code,
@@ -887,7 +1024,7 @@ impl WebSocket for MandrillClientSocket {
             };
             self.env
                 .try_offer_queue_now(&self.inbound, frame)
-                .map_err(|_| Defect::new("ws loopback echo queue full or closed"))
+                .map_err(|_| Defect::static_message("ws loopback echo queue full or closed"))
         } else {
             Ok(())
         };
@@ -936,9 +1073,9 @@ impl WebSocket for MandrillClientSocket {
                     LibraryDefect::ProviderClosed.into(),
                 )),
                 Exit::Die(d) => Err(WebSocketTransportError::Defect(d)),
-                Exit::FinalizationFailed(_) => Err(WebSocketTransportError::Defect(Defect::new(
-                    "ws receive finalization failed",
-                ))),
+                Exit::FinalizationFailed(_) => Err(WebSocketTransportError::Defect(
+                    Defect::static_message("ws receive finalization failed"),
+                )),
             }
         })
     }
@@ -1045,7 +1182,7 @@ impl ManagedWsClient {
         drop(self.run_frames);
         if let Ok(cancel) = Cancellation::try_new() {
             let env_wait = Arc::clone(&env);
-            let _ = run_with_prepared_timeout(&env, Duration::from_secs(5), async move {
+            let _ = run_teardown_bounded_effect(&env, Duration::from_secs(5), async move {
                 let _ = env_wait.await_deferred(&done, cancel).await;
             });
         }
@@ -1140,9 +1277,9 @@ pub struct EffectTransportState {
     otel_alloc: Option<RegionAllocator<'static>>,
     next_id: AtomicU64,
     next_otlp_op_id: AtomicU64,
-    pending_http: Arc<MetadataLock<BTreeMap<u64, PendingHttpOp>>>,
-    completed_http: Arc<MetadataLock<BTreeMap<u64, CompletedHttpResponse>>>,
-    ws_clients: MetadataLock<BTreeMap<u64, ManagedWsClient>>,
+    pending_http: Arc<RegionalHandleTable<PendingHttpOp>>,
+    completed_http: Arc<RegionalHandleTable<CompletedHttpResponse>>,
+    ws_clients: RegionalHandleTable<ManagedWsClient>,
 }
 
 impl EffectTransportState {
@@ -1160,9 +1297,9 @@ impl EffectTransportState {
             otel_alloc,
             next_id: AtomicU64::new(1),
             next_otlp_op_id: AtomicU64::new(1),
-            pending_http: Arc::new(MetadataLock::new(BTreeMap::new())),
-            completed_http: Arc::new(MetadataLock::new(BTreeMap::new())),
-            ws_clients: MetadataLock::new(BTreeMap::new()),
+            pending_http: Arc::new(RegionalHandleTable::new()),
+            completed_http: Arc::new(RegionalHandleTable::new()),
+            ws_clients: RegionalHandleTable::new(),
         }
     }
 
@@ -1172,21 +1309,15 @@ impl EffectTransportState {
 
     /// Deterministically settle/cancel pending HTTP ops and close all outbound WS clients.
     pub fn shutdown(&self) {
-        let pending = self
-            .pending_http
-            .with(|m| core::mem::take(m).into_values().collect::<Vec<_>>());
-        for op in pending {
+        self.pending_http.drain_each(|_, op| {
             let _ = self
                 .env
                 .complete_deferred_now(&op.resolution, Exit::Fail(MandrillStatus::Closed));
-        }
-        self.completed_http.with(BTreeMap::clear);
-        let clients = self
-            .ws_clients
-            .with(|m| core::mem::take(m).into_values().collect::<Vec<_>>());
-        for client in clients {
+        });
+        self.completed_http.clear_and_release();
+        self.ws_clients.drain_each(|_, client| {
             client.teardown();
-        }
+        });
     }
 
     // -----------------------------------------------------------------------
@@ -1209,7 +1340,15 @@ impl EffectTransportState {
         }
         let loopback_target = parse_http_url(spec.url)?;
         let op_cancel = rt.env.register_op_cancellation(op_id)?;
+        let driver_cancel = match op_cancel.try_clone() {
+            Ok(c) => c,
+            Err(mem) => {
+                rt.env.unregister_op_cancellation(op_id);
+                return Err((map_memory_status(mem), "HTTP op cancellation clone refused"));
+            }
+        };
         let bundle = match prepare_http_bundle(
+            &self.transport_alloc,
             &self.transport_alloc,
             &rt.env,
             &self.pending_http,
@@ -1232,6 +1371,7 @@ impl EffectTransportState {
         });
         if let Poll::Ready(exit) = poll_once_with_otel(fut.as_mut(), trace_hi, trace_lo, span_id) {
             drop(fut);
+            let _ = self.pending_http.remove(&op_id);
             bundle.memory.close();
             drop(bundle.memory);
             rt.env.unregister_op_cancellation(op_id);
@@ -1239,44 +1379,95 @@ impl EffectTransportState {
                 op_id,
                 trace_hi,
                 trace_lo,
-                map_fetch_exit(exit, &bundle.captured_meta, &bundle.verified_bytes),
+                map_fetch_exit(&rt.env, exit, &bundle.captured_meta, &bundle.binary_body),
             );
-            let env_push = Arc::clone(&rt.env);
-            return rt
-                .env
-                .spawn_tracked_async_op(op_id, "http_client", "complete", 0, async move {
-                    let _ = env_push.event_ring.push_async(ev).await;
-                });
+            return rt.spawn_tracked_effect(
+                op_id,
+                "http_client",
+                "complete",
+                0,
+                EventRing::push_effect(ev),
+            );
         }
+        self.launch_pending_http_client(
+            rt,
+            PendingHttpLaunch {
+                op_id,
+                timeout_ms: spec.timeout_ms,
+                trace_hi,
+                trace_lo,
+                loopback_target,
+                driver_cancel,
+                fut,
+                captured_meta: bundle.captured_meta,
+                binary_body: bundle.binary_body,
+                memory: bundle.memory,
+            },
+        )
+    }
+
+    fn launch_pending_http_client(
+        &self,
+        rt: &MandrillRuntimeInner,
+        launch: PendingHttpLaunch,
+    ) -> BridgeResult<()> {
+        let PendingHttpLaunch {
+            op_id,
+            timeout_ms,
+            trace_hi,
+            trace_lo,
+            loopback_target,
+            driver_cancel,
+            fut,
+            captured_meta,
+            binary_body,
+            memory,
+        } = launch;
         if let Some((path, query)) = loopback_target
             && let Err(err) = self.inject_loopback_request(rt, op_id, &path, &query)
         {
             self.fail_pending_internal(op_id, err.0);
             drop(fut);
-            bundle.memory.close();
-            drop(bundle.memory);
+            memory.close();
+            drop(memory);
             rt.env.unregister_op_cancellation(op_id);
             return Err(err);
         }
+        let table_alloc = match crate::memory::clone_region_alloc(
+            &self.transport_alloc,
+            "HTTP completed table allocator clone refused",
+        ) {
+            Ok(a) => a,
+            Err(err) => {
+                self.fail_pending_internal(op_id, err.0);
+                drop(fut);
+                memory.close();
+                drop(memory);
+                rt.env.unregister_op_cancellation(op_id);
+                return Err(err);
+            }
+        };
         let ctx = HttpAwaitContext {
             env: Arc::clone(&rt.env),
+            table_alloc,
             pending: Arc::clone(&self.pending_http),
             completed: Arc::clone(&self.completed_http),
+            driver_cancel,
             next_id: self.alloc_id(),
             op_id,
-            timeout_ms: spec.timeout_ms,
+            timeout_ms,
             trace_hi,
             trace_lo,
-            captured_meta: bundle.captured_meta,
-            verified_bytes: bundle.verified_bytes,
-            memory: bundle.memory,
+            captured_meta,
+            binary_body,
+            memory,
         };
-        rt.env.spawn_tracked_async_op(
+        rt.spawn_tracked_effect(
             op_id,
             "http_client",
             "http_transport",
             0,
-            drive_http_future(fut, ctx),
+            drive_http_effect(fut, ctx),
         )
     }
 
@@ -1316,6 +1507,7 @@ impl EffectTransportState {
         };
         let bundle = match prepare_http_bundle(
             otel_alloc,
+            &self.transport_alloc,
             &self.env,
             &self.pending_http,
             op_id,
@@ -1337,11 +1529,11 @@ impl EffectTransportState {
         });
         if let Poll::Ready(exit) = poll_once_with_otel(fut.as_mut(), trace_hi, trace_lo, span_id) {
             drop(fut);
-            let _ = self.pending_http.with(|m| m.remove(&op_id));
+            let _ = self.pending_http.remove(&op_id);
             bundle.memory.close();
             drop(bundle.memory);
             self.env.unregister_op_cancellation(op_id);
-            return map_fetch_exit(exit, &bundle.captured_meta, &bundle.verified_bytes)
+            return map_fetch_exit(&self.env, exit, &bundle.captured_meta, &bundle.binary_body)
                 .map(|r| r.status_code);
         }
         self.env.event_ring.begin_inflight_with_trace(InFlightMeta {
@@ -1369,7 +1561,7 @@ impl EffectTransportState {
             timeout,
             fut,
             captured_meta: bundle.captured_meta,
-            verified_bytes: bundle.verified_bytes,
+            binary_body: bundle.binary_body,
             memory: bundle.memory,
         })
     }
@@ -1377,7 +1569,7 @@ impl EffectTransportState {
     fn await_otlp_batch(&self, args: OtlpAwaitArgs) -> Result<u16, MandrillStatus> {
         type OtlpCleanup = (
             Arc<MandrillRuntimeEnv>,
-            Arc<MetadataLock<BTreeMap<u64, PendingHttpOp>>>,
+            Arc<RegionalHandleTable<PendingHttpOp>>,
             u64,
             Memory<'static>,
         );
@@ -1387,13 +1579,13 @@ impl EffectTransportState {
             timeout,
             fut,
             captured_meta,
-            verified_bytes,
+            binary_body,
             memory,
         } = args;
         let env = Arc::clone(&self.env);
         let pending = Arc::clone(&self.pending_http);
         let cleanup_fn: fn(OtlpCleanup) = |(env_c, pending_c, id, mem)| {
-            if let Some(op) = pending_c.with(|m| m.remove(&id)) {
+            if let Some(op) = pending_c.remove(&id) {
                 let _ = env_c
                     .complete_deferred_now(&op.resolution, Exit::Fail(MandrillStatus::Cancelled));
             }
@@ -1402,30 +1594,51 @@ impl EffectTransportState {
             env_c.event_ring.end_inflight(id);
             env_c.unregister_op_cancellation(id);
         };
-        let outer_limit = timeout.saturating_add(Duration::from_millis(150));
-        run_with_prepared_timeout(&self.env, outer_limit, async move {
-            let _cleanup = effect_drop_guard! {
-                value: (Arc::clone(&env), Arc::clone(&pending), op_id, memory),
-                cleanup: cleanup_fn,
-            };
-            let fut = fut;
-            if let Err(st) = env.event_ring.push_async(ev).await {
+        let sleep = match self.env.prepared_clock.reserve_sleep(timeout) {
+            Ok(s) => s,
+            Err(err) => {
                 drop(fut);
-                return Err(st);
+                cleanup_fn((env, pending, op_id, memory));
+                return Err(map_clock_err(&err));
             }
-            match timeout_with_prepared_clock(&env, timeout, fut).await {
-                Ok(exit) => {
-                    map_fetch_exit(exit, &captured_meta, &verified_bytes).map(|r| r.status_code)
-                }
-                Err(st) => {
-                    if let Some(op) = pending.with(|m| m.remove(&op_id)) {
-                        let _ = env.complete_deferred_now(&op.resolution, Exit::Fail(st));
+        };
+        let program: Effect<u16, MandrillStatus, MandrillRuntimeEnv> = effect_try_future! {
+            once;
+            body: move |cancel: Cancellation| async move {
+                let _cleanup = effect_drop_guard! {
+                    value: (Arc::clone(&env), Arc::clone(&pending), op_id, memory),
+                    cleanup: cleanup_fn,
+                };
+                let outcome = async {
+                    if let Err(st) = env.event_ring.push_async(ev).await {
+                        drop(fut);
+                        return Err(st);
                     }
-                    Err(st)
+                    let exit = await_with_prepared_timeout(fut, sleep, cancel).await?;
+                    map_fetch_exit(&env, exit, &captured_meta, &binary_body)
+                        .map(|r| r.status_code)
                 }
-            }
-        })
-        .and_then(core::convert::identity)
+                .await;
+                if let Err(st) = outcome
+                    && let Some(op) = pending.remove(&op_id)
+                {
+                    let _ = env.complete_deferred_now(&op.resolution, Exit::Fail(st));
+                }
+                outcome
+            },
+            on_error: core::convert::identity,
+        };
+        let exit = self
+            .env
+            .block_on_framed(&program)
+            .map_err(map_memory_status)?;
+        match exit {
+            Exit::Success(code) => Ok(code),
+            Exit::Fail(st) => Err(st),
+            Exit::Interrupted => Err(MandrillStatus::Cancelled),
+            Exit::Die(d) => Err(map_defect_status(&d)),
+            Exit::FinalizationFailed(_) => Err(MandrillStatus::InternalDefect),
+        }
     }
 
     fn inject_loopback_request(
@@ -1435,11 +1648,10 @@ impl EffectTransportState {
         path: &str,
         query: &str,
     ) -> BridgeResult<()> {
-        let snapshot = self.pending_http.with(|m| {
-            m.get(&op_id)
-                .map(|p| (p.method.clone(), p.headers.clone(), p.body.clone()))
-        });
-        let Some((method, headers, body)) = snapshot else {
+        let Some((method, headers, body)) = self
+            .pending_http
+            .get_with(&op_id, |p| (p.method.clone(), p.headers.clone(), p.body.clone()))
+        else {
             return Err((MandrillStatus::NotFound, "pending loopback HTTP op missing"));
         };
         let borrowed: Vec<(&str, &str)> = headers
@@ -1456,16 +1668,14 @@ impl EffectTransportState {
                 body: &body,
             },
         )?;
-        self.pending_http.with(|m| {
-            if let Some(op) = m.get_mut(&op_id) {
-                op.synth_req_id = req_id;
-            }
+        let _ = self.pending_http.get_mut_with(&op_id, |op| {
+            op.synth_req_id = req_id;
         });
         Ok(())
     }
 
     fn fail_pending_internal(&self, op_id: u64, status: MandrillStatus) {
-        if let Some(op) = self.pending_http.with(|m| m.remove(&op_id)) {
+        if let Some(op) = self.pending_http.remove(&op_id) {
             let _ = self
                 .env
                 .complete_deferred_now(&op.resolution, Exit::Fail(status));
@@ -1479,33 +1689,15 @@ impl EffectTransportState {
         trace_lo: u64,
         result: Result<CompletedHttpResponse, MandrillStatus>,
     ) -> MandrillEvent {
-        match result {
-            Ok(resp) => {
-                let status_code = resp.status_code;
-                let handle_id = self.alloc_id();
-                self.completed_http.with(|m| {
-                    let _ = m.insert(handle_id, resp);
-                });
-                MandrillEvent {
-                    kind: MandrillEventKind::HttpClientComplete as u32,
-                    status: MandrillStatus::Ok.as_i32(),
-                    op_id,
-                    resource_id: handle_id,
-                    aux_id: u64::from(status_code),
-                    trace_id_hi: trace_hi,
-                    trace_id_lo: trace_lo,
-                    ..MandrillEvent::empty()
-                }
-            }
-            Err(st) => MandrillEvent {
-                kind: MandrillEventKind::HttpClientComplete as u32,
-                status: st.as_i32(),
-                op_id,
-                trace_id_hi: trace_hi,
-                trace_id_lo: trace_lo,
-                ..MandrillEvent::empty()
-            },
-        }
+        store_completed_http_event(
+            &self.completed_http,
+            &self.transport_alloc,
+            self.env.handle_capacity(),
+            self.alloc_id(),
+            op_id,
+            (trace_hi, trace_lo),
+            result,
+        )
     }
 
     /// Non-destructive two-phase read of a completed HTTP client response (`handle_id` stays
@@ -1514,22 +1706,20 @@ impl EffectTransportState {
         &self,
         handle_id: u64,
     ) -> BridgeResult<(u16, String, Vec<u8>)> {
-        self.completed_http.with(|m| {
-            let resp = m
-                .get(&handle_id)
-                .ok_or((MandrillStatus::NotFound, "HTTP client response handle not found"))?;
-            Ok((
-                resp.status_code,
-                format_headers_text(&resp.headers),
-                resp.body.clone(),
-            ))
-        })
+        self.completed_http
+            .get_with(&handle_id, |resp| {
+                (
+                    resp.status_code,
+                    format_headers_text(&resp.headers),
+                    resp.body.clone(),
+                )
+            })
+            .ok_or((MandrillStatus::NotFound, "HTTP client response handle not found"))
     }
 
     /// Release a completed HTTP client response handle.
     pub fn http_client_release(&self, handle_id: u64) -> BridgeResult<()> {
-        let existed = self.completed_http.with(|m| m.remove(&handle_id).is_some());
-        if existed {
+        if self.completed_http.remove(&handle_id).is_some() {
             Ok(())
         } else {
             Err((MandrillStatus::NotFound, "HTTP client response handle not found"))
@@ -1539,31 +1729,30 @@ impl EffectTransportState {
     /// Binary-pack the captured outgoing propagated HTTP request for `op_id`:
     /// `[u32 method_len][method][u32 url_len][url][packed_headers][u32 body_len][body][u64 synth_req_id]`.
     pub fn http_transport_pending_inspect(&self, op_id: u64) -> BridgeResult<Vec<u8>> {
-        self.pending_http.with(|m| {
-            let op = m
-                .get(&op_id)
-                .ok_or((MandrillStatus::NotFound, "pending HTTP transport op not found"))?;
-            let packed_hdrs = pack_headers_binary(&op.headers)
-                .map_err(|st| (st, "pending HTTP header packing failed"))?;
-            let mlen = u32::try_from(op.method.len())
-                .map_err(|_| (MandrillStatus::MemoryUnderbudget, "method len overflow"))?;
-            let ulen = u32::try_from(op.url.len())
-                .map_err(|_| (MandrillStatus::MemoryUnderbudget, "url len overflow"))?;
-            let blen = u32::try_from(op.body.len())
-                .map_err(|_| (MandrillStatus::MemoryUnderbudget, "body len overflow"))?;
-            let mut out = Vec::with_capacity(
-                20 + op.method.len() + op.url.len() + packed_hdrs.len() + op.body.len(),
-            );
-            out.extend_from_slice(&mlen.to_le_bytes());
-            out.extend_from_slice(op.method.as_bytes());
-            out.extend_from_slice(&ulen.to_le_bytes());
-            out.extend_from_slice(op.url.as_bytes());
-            out.extend_from_slice(&packed_hdrs);
-            out.extend_from_slice(&blen.to_le_bytes());
-            out.extend_from_slice(&op.body);
-            out.extend_from_slice(&op.synth_req_id.to_le_bytes());
-            Ok(out)
-        })
+        self.pending_http
+            .get_with(&op_id, |op| -> BridgeResult<Vec<u8>> {
+                let packed_hdrs = pack_headers_binary(&op.headers)
+                    .map_err(|st| (st, "pending HTTP header packing failed"))?;
+                let mlen = u32::try_from(op.method.len())
+                    .map_err(|_| (MandrillStatus::MemoryUnderbudget, "method len overflow"))?;
+                let ulen = u32::try_from(op.url.len())
+                    .map_err(|_| (MandrillStatus::MemoryUnderbudget, "url len overflow"))?;
+                let blen = u32::try_from(op.body.len())
+                    .map_err(|_| (MandrillStatus::MemoryUnderbudget, "body len overflow"))?;
+                let mut out = Vec::with_capacity(
+                    20 + op.method.len() + op.url.len() + packed_hdrs.len() + op.body.len(),
+                );
+                out.extend_from_slice(&mlen.to_le_bytes());
+                out.extend_from_slice(op.method.as_bytes());
+                out.extend_from_slice(&ulen.to_le_bytes());
+                out.extend_from_slice(op.url.as_bytes());
+                out.extend_from_slice(&packed_hdrs);
+                out.extend_from_slice(&blen.to_le_bytes());
+                out.extend_from_slice(&op.body);
+                out.extend_from_slice(&op.synth_req_id.to_le_bytes());
+                Ok(out)
+            })
+            .ok_or((MandrillStatus::NotFound, "pending HTTP transport op not found"))?
     }
 
     /// Settle a pending CL-handled `HttpTransport` operation with an HTTP response.
@@ -1577,7 +1766,7 @@ impl EffectTransportState {
         }
         let op = self
             .pending_http
-            .with(|m| m.remove(&op_id))
+            .remove(&op_id)
             .ok_or((MandrillStatus::NotFound, "pending HTTP transport op not found"))?;
         let headers = spec
             .headers
@@ -1605,11 +1794,10 @@ impl EffectTransportState {
         rt: &MandrillRuntimeInner,
         op_id: u64,
     ) -> BridgeResult<()> {
-        let synth_req_id = self.pending_http.with(|m| {
-            m.get(&op_id)
-                .map(|op| op.synth_req_id)
-                .ok_or((MandrillStatus::NotFound, "pending HTTP transport op not found"))
-        })?;
+        let synth_req_id = self
+            .pending_http
+            .get_with(&op_id, |op| op.synth_req_id)
+            .ok_or((MandrillStatus::NotFound, "pending HTTP transport op not found"))?;
         if synth_req_id == 0 {
             return Err((
                 MandrillStatus::InvalidArg,
@@ -1669,21 +1857,26 @@ impl EffectTransportState {
             loopback_echo,
         )?;
         let conn_id = self.alloc_id();
-        self.ws_clients.with(|m| {
-            let _ = m.insert(
-                conn_id,
-                ManagedWsClient {
-                    connection,
-                    run_frames,
-                    inbound,
-                    pending_recv: None,
-                    release_signal,
-                    done,
-                    env: Arc::clone(&rt.env),
-                    memory,
-                },
-            );
-        });
+        let client = ManagedWsClient {
+            connection,
+            run_frames,
+            inbound,
+            pending_recv: None,
+            release_signal,
+            done,
+            env: Arc::clone(&rt.env),
+            memory,
+        };
+        if let Err((st, msg, rejected)) = self.ws_clients.try_insert_in(
+            &self.transport_alloc,
+            self.env.handle_capacity(),
+            conn_id,
+            client,
+            "WebSocket client handle table refused",
+        ) {
+            rejected.teardown();
+            return Err((st, msg));
+        }
         emit_ws_client_event(&rt.env, op_id, conn_id, 1);
         Ok(conn_id)
     }
@@ -1735,10 +1928,8 @@ impl EffectTransportState {
         let exit = drive_ws_recv(&rt.env, &conn, ws_frames, timeout_ms)?;
         let outcome = map_ws_recv_exit(exit)?;
         if ws_outcome_len(&outcome) > out_cap {
-            self.ws_clients.with(|m| {
-                if let Some(c) = m.get_mut(&conn_id) {
-                    c.pending_recv = Some(clone_ws_outcome(&outcome));
-                }
+            let _ = self.ws_clients.get_mut_with(&conn_id, |c| {
+                c.pending_recv = Some(clone_ws_outcome(&outcome));
             });
         }
         Ok(outcome)
@@ -1749,19 +1940,17 @@ impl EffectTransportState {
         conn_id: u64,
         out_cap: usize,
     ) -> BridgeResult<Option<WsRecvOutcome>> {
-        self.ws_clients.with(|m| {
-            let client = m
-                .get_mut(&conn_id)
-                .ok_or((MandrillStatus::NotFound, "WebSocket client not found"))?;
-            if let Some(pending) = client.pending_recv.as_ref() {
-                return if out_cap >= ws_outcome_len(pending) {
-                    Ok(client.pending_recv.take())
-                } else {
-                    Ok(Some(clone_ws_outcome(pending)))
-                };
-            }
-            Ok(None)
-        })
+        self.ws_clients
+            .get_mut_with(&conn_id, |client| {
+                if let Some(pending) = client.pending_recv.as_ref() {
+                    if out_cap >= ws_outcome_len(pending) {
+                        return client.pending_recv.take();
+                    }
+                    return Some(clone_ws_outcome(pending));
+                }
+                None
+            })
+            .ok_or((MandrillStatus::NotFound, "WebSocket client not found"))
     }
 
     /// Perform graceful WebSocket close via `WebSocketConnection::close`.
@@ -1772,20 +1961,20 @@ impl EffectTransportState {
         code: u16,
         reason: &str,
     ) -> BridgeResult<()> {
-        let (conn, ws_frames, inbound) = self.ws_clients.with(|m| {
-            let c = m
-                .get(&conn_id)
-                .ok_or((MandrillStatus::NotFound, "WebSocket client not found"))?;
-            let cloned = c
-                .connection
-                .try_clone()
-                .map_err(|e| (map_memory_status(e), "WebSocketConnection clone refused"))?;
-            let frames = c
-                .run_frames
-                .try_clone()
-                .map_err(|e| (map_memory_status(e), "WebSocket RunFrames clone refused"))?;
-            Ok((cloned, frames, c.inbound.clone()))
-        })?;
+        let (conn, ws_frames, inbound) = self
+            .ws_clients
+            .get_with(&conn_id, |c| -> BridgeResult<_> {
+                let cloned = c
+                    .connection
+                    .try_clone()
+                    .map_err(|e| (map_memory_status(e), "WebSocketConnection clone refused"))?;
+                let frames = c
+                    .run_frames
+                    .try_clone()
+                    .map_err(|e| (map_memory_status(e), "WebSocket RunFrames clone refused"))?;
+                Ok((cloned, frames, c.inbound.clone()))
+            })
+            .ok_or((MandrillStatus::NotFound, "WebSocket client not found"))??;
         let _ = rt.env.try_offer_queue_now(
             &inbound,
             InboundWsFrame::Close {
@@ -1808,12 +1997,9 @@ impl EffectTransportState {
 
     /// Inspect the negotiated subprotocol on `WebSocketConnection::subprotocol`.
     pub fn ws_client_subprotocol(&self, conn_id: u64) -> BridgeResult<Option<String>> {
-        self.ws_clients.with(|m| {
-            let c = m
-                .get(&conn_id)
-                .ok_or((MandrillStatus::NotFound, "WebSocket client not found"))?;
-            Ok(c.connection.subprotocol().map(str::to_owned))
-        })
+        self.ws_clients
+            .get_with(&conn_id, |c| c.connection.subprotocol().map(str::to_owned))
+            .ok_or((MandrillStatus::NotFound, "WebSocket client not found"))
     }
 
     /// Push a peer inbound frame (`kind`: `0=Text`, `1=Binary`, `2=Continuation`, `3=Close`)
@@ -1852,11 +2038,10 @@ impl EffectTransportState {
             }
             _ => return Err((MandrillStatus::InvalidArg, "invalid ws_client_peer_push kind")),
         };
-        let inbound = self.ws_clients.with(|m| {
-            m.get(&conn_id)
-                .map(|c| c.inbound.clone())
-                .ok_or((MandrillStatus::NotFound, "WebSocket client not found"))
-        })?;
+        let inbound = self
+            .ws_clients
+            .get_with(&conn_id, |c| c.inbound.clone())
+            .ok_or((MandrillStatus::NotFound, "WebSocket client not found"))?;
         self.env
             .try_offer_queue_now(&inbound, frame)
             .map_err(|st| (st, "ws peer push queue full or closed"))
@@ -1866,7 +2051,7 @@ impl EffectTransportState {
     pub fn ws_client_release(&self, rt: &MandrillRuntimeInner, conn_id: u64) -> BridgeResult<()> {
         let client = self
             .ws_clients
-            .with(|m| m.remove(&conn_id))
+            .remove(&conn_id)
             .ok_or((MandrillStatus::NotFound, "WebSocket client not found"))?;
         client.teardown();
         emit_ws_client_event(&rt.env, 0, conn_id, 0);
@@ -1874,20 +2059,19 @@ impl EffectTransportState {
     }
 
     fn clone_ws_connection(&self, conn_id: u64) -> BridgeResult<(WebSocketConnection, RunFrames)> {
-        self.ws_clients.with(|m| {
-            let c = m
-                .get(&conn_id)
-                .ok_or((MandrillStatus::NotFound, "WebSocket client not found"))?;
-            let conn = c
-                .connection
-                .try_clone()
-                .map_err(|e| (map_memory_status(e), "WebSocketConnection clone refused"))?;
-            let frames = c
-                .run_frames
-                .try_clone()
-                .map_err(|e| (map_memory_status(e), "WebSocket RunFrames clone refused"))?;
-            Ok((conn, frames))
-        })
+        self.ws_clients
+            .get_with(&conn_id, |c| -> BridgeResult<_> {
+                let conn = c
+                    .connection
+                    .try_clone()
+                    .map_err(|e| (map_memory_status(e), "WebSocketConnection clone refused"))?;
+                let frames = c
+                    .run_frames
+                    .try_clone()
+                    .map_err(|e| (map_memory_status(e), "WebSocket RunFrames clone refused"))?;
+                Ok((conn, frames))
+            })
+            .ok_or((MandrillStatus::NotFound, "WebSocket client not found"))?
     }
 }
 
@@ -1895,27 +2079,42 @@ impl EffectTransportState {
 // Async Drivers & Binary Helpers
 // ===========================================================================
 
+struct PendingHttpLaunch {
+    op_id: u64,
+    timeout_ms: u32,
+    trace_hi: u64,
+    trace_lo: u64,
+    loopback_target: Option<(String, String)>,
+    driver_cancel: Cancellation,
+    fut: Pin<Box<dyn Future<Output = Exit<effect::http::HttpBodyText, FetchFailure>> + Send>>,
+    captured_meta: CapturedHttpMeta,
+    binary_body: Deferred<Vec<u8>, ()>,
+    memory: Memory<'static>,
+}
+
 struct OtlpAwaitArgs {
     op_id: u64,
     ev: MandrillEvent,
     timeout: Duration,
     fut: Pin<Box<dyn Future<Output = Exit<effect::http::HttpBodyText, FetchFailure>> + Send>>,
-    captured_meta: Arc<CapturedHttpMeta>,
-    verified_bytes: Arc<MetadataLock<Option<Vec<u8>>>>,
+    captured_meta: CapturedHttpMeta,
+    binary_body: Deferred<Vec<u8>, ()>,
     memory: Memory<'static>,
 }
 
 struct HttpAwaitContext {
     env: Arc<MandrillRuntimeEnv>,
-    pending: Arc<MetadataLock<BTreeMap<u64, PendingHttpOp>>>,
-    completed: Arc<MetadataLock<BTreeMap<u64, CompletedHttpResponse>>>,
+    table_alloc: RegionAllocator<'static>,
+    pending: Arc<RegionalHandleTable<PendingHttpOp>>,
+    completed: Arc<RegionalHandleTable<CompletedHttpResponse>>,
+    driver_cancel: Cancellation,
     next_id: u64,
     op_id: u64,
     timeout_ms: u32,
     trace_hi: u64,
     trace_lo: u64,
-    captured_meta: Arc<CapturedHttpMeta>,
-    verified_bytes: Arc<MetadataLock<Option<Vec<u8>>>>,
+    captured_meta: CapturedHttpMeta,
+    binary_body: Deferred<Vec<u8>, ()>,
     memory: Memory<'static>,
 }
 
@@ -1977,8 +2176,8 @@ fn emit_ws_client_event(env: &Arc<MandrillRuntimeEnv>, op_id: u64, conn_id: u64,
         ..MandrillEvent::empty()
     };
     let env_push = Arc::clone(env);
-    let _ = run_with_prepared_timeout(env, Duration::from_millis(50), async move {
-        let _ = env_push.event_ring.push_async(ev).await;
+    let _ = run_bounded_future_effect(env, Duration::from_millis(50), async move {
+        let _ = env_push.run_framed(EventRing::push_effect(ev)).await;
     });
 }
 
@@ -2016,24 +2215,48 @@ fn drive_ws_recv(
         }
     } else {
         let limit = Duration::from_millis(timeout_ms);
+        let sleep = env
+            .prepared_clock
+            .reserve_sleep(limit)
+            .map_err(|e| (map_clock_err(&e), "ws_client_recv timer refused"))?;
         let env_timer = Arc::clone(env);
-        run_with_prepared_timeout(env, limit + Duration::from_millis(100), async move {
-            let mut pinned = core::pin::pin!(recv_fut);
-            match timeout_with_prepared_clock(&env_timer, limit, pinned.as_mut()).await {
-                Ok(out) => Ok(out),
-                Err(st) => {
-                    let _ = recv_cancel_stop.request();
-                    let _ = timeout_with_prepared_clock(
-                        &env_timer,
-                        Duration::from_millis(50),
-                        pinned,
-                    )
-                    .await;
-                    Err(st)
+        let program: Effect<
+            Exit<WebSocketReceive, WebSocketError>,
+            MandrillStatus,
+            MandrillRuntimeEnv,
+        > = effect_try_future! {
+            once;
+            body: move |cancel: Cancellation| async move {
+                let mut pinned = core::pin::pin!(recv_fut);
+                match await_with_prepared_timeout(pinned.as_mut(), sleep, cancel).await {
+                    Ok(out) => Ok(out),
+                    Err(st) => {
+                        let _ = recv_cancel_stop.request();
+                        if let Ok(drain_sleep) = env_timer
+                            .prepared_clock
+                            .reserve_sleep(Duration::from_millis(50))
+                            && let Ok(drain_cancel) = Cancellation::try_new()
+                        {
+                            let _ =
+                                await_with_prepared_timeout(pinned, drain_sleep, drain_cancel)
+                                    .await;
+                        }
+                        Err(st)
+                    }
                 }
-            }
-        })
-        .and_then(core::convert::identity)
+            },
+            on_error: core::convert::identity,
+        };
+        match env
+            .block_on_framed(&program)
+            .map_err(|e| (map_memory_status(e), "ws_client_recv frame refused"))?
+        {
+            Exit::Success(out) => Ok(out),
+            Exit::Fail(st) => Err(st),
+            Exit::Interrupted => Err(MandrillStatus::Cancelled),
+            Exit::Die(d) => Err(map_defect_status(&d)),
+            Exit::FinalizationFailed(_) => Err(MandrillStatus::InternalDefect),
+        }
     };
     res.map_err(|st| (st, "ws_client_recv timed out"))
 }
@@ -2062,62 +2285,159 @@ fn map_ws_recv_exit(exit: Exit<WebSocketReceive, WebSocketError>) -> BridgeResul
     }
 }
 
-async fn drive_http_future(
-    fut: Pin<Box<dyn Future<Output = Exit<effect::http::HttpBodyText, FetchFailure>> + Send>>,
-    ctx: HttpAwaitContext,
-) {
-    let result = if ctx.timeout_ms > 0 {
-        match timeout_with_prepared_clock(
-            &ctx.env,
-            Duration::from_millis(u64::from(ctx.timeout_ms)),
-            fut,
-        )
-        .await
-        {
-            Ok(exit) => map_fetch_exit(exit, &ctx.captured_meta, &ctx.verified_bytes),
-            Err(st) => {
-                if let Some(op) = ctx.pending.with(|m| m.remove(&ctx.op_id)) {
-                    let _ = ctx
-                        .env
-                        .complete_deferred_now(&op.resolution, Exit::Fail(st));
-                }
-                Err(st)
-            }
-        }
-    } else {
-        map_fetch_exit(fut.await, &ctx.captured_meta, &ctx.verified_bytes)
-    };
-    let _ = ctx.pending.with(|m| m.remove(&ctx.op_id));
-    ctx.memory.close();
-    drop(ctx.memory);
-    let ev = match result {
+fn store_completed_http_event(
+    completed: &RegionalHandleTable<CompletedHttpResponse>,
+    table_alloc: &RegionAllocator<'static>,
+    table_cap: usize,
+    handle_id: u64,
+    op_id: u64,
+    trace_ids: (u64, u64),
+    result: Result<CompletedHttpResponse, MandrillStatus>,
+) -> MandrillEvent {
+    let (trace_hi, trace_lo) = trace_ids;
+    match result {
         Ok(resp) => {
             let status_code = resp.status_code;
-            let handle_id = ctx.next_id;
-            ctx.completed.with(|m| {
-                let _ = m.insert(handle_id, resp);
-            });
-            MandrillEvent {
-                kind: MandrillEventKind::HttpClientComplete as u32,
-                status: MandrillStatus::Ok.as_i32(),
-                op_id: ctx.op_id,
-                resource_id: handle_id,
-                aux_id: u64::from(status_code),
-                trace_id_hi: ctx.trace_hi,
-                trace_id_lo: ctx.trace_lo,
-                ..MandrillEvent::empty()
+            match completed.try_insert_in(
+                table_alloc,
+                table_cap,
+                handle_id,
+                resp,
+                "completed HTTP response table refused",
+            ) {
+                Ok(_) => MandrillEvent {
+                    kind: MandrillEventKind::HttpClientComplete as u32,
+                    status: MandrillStatus::Ok.as_i32(),
+                    op_id,
+                    resource_id: handle_id,
+                    aux_id: u64::from(status_code),
+                    trace_id_hi: trace_hi,
+                    trace_id_lo: trace_lo,
+                    ..MandrillEvent::empty()
+                },
+                Err((st, _, _)) => MandrillEvent {
+                    kind: MandrillEventKind::HttpClientComplete as u32,
+                    status: st.as_i32(),
+                    op_id,
+                    trace_id_hi: trace_hi,
+                    trace_id_lo: trace_lo,
+                    ..MandrillEvent::empty()
+                },
             }
         }
         Err(st) => MandrillEvent {
             kind: MandrillEventKind::HttpClientComplete as u32,
             status: st.as_i32(),
-            op_id: ctx.op_id,
-            trace_id_hi: ctx.trace_hi,
-            trace_id_lo: ctx.trace_lo,
+            op_id,
+            trace_id_hi: trace_hi,
+            trace_id_lo: trace_lo,
             ..MandrillEvent::empty()
         },
+    }
+}
+
+async fn await_http_body_outcome(
+    fut: Pin<Box<dyn Future<Output = Exit<effect::http::HttpBodyText, FetchFailure>> + Send>>,
+    env: &Arc<MandrillRuntimeEnv>,
+    pending: &Arc<RegionalHandleTable<PendingHttpOp>>,
+    driver_cancel: Cancellation,
+    op_id: u64,
+    timeout_ms: u32,
+    meta: (&CapturedHttpMeta, &Deferred<Vec<u8>, ()>),
+) -> Result<CompletedHttpResponse, MandrillStatus> {
+    let (captured_meta, binary_body) = meta;
+    if timeout_ms == 0 {
+        return map_fetch_exit(env, fut.await, captured_meta, binary_body);
+    }
+    let sleep = match env
+        .prepared_clock
+        .reserve_sleep(Duration::from_millis(u64::from(timeout_ms)))
+    {
+        Ok(s) => s,
+        Err(err) => {
+            drop(fut);
+            let st = map_clock_err(&err);
+            if let Some(op) = pending.remove(&op_id) {
+                let _ = env.complete_deferred_now(&op.resolution, Exit::Fail(st));
+            }
+            return Err(st);
+        }
     };
-    let _ = ctx.env.event_ring.push_async(ev).await;
+    match await_with_prepared_timeout(fut, sleep, driver_cancel).await {
+        Ok(exit) => map_fetch_exit(env, exit, captured_meta, binary_body),
+        Err(st) => {
+            if let Some(op) = pending.remove(&op_id) {
+                let _ = env.complete_deferred_now(&op.resolution, Exit::Fail(st));
+            }
+            Err(st)
+        }
+    }
+}
+
+fn drive_http_effect(
+    fut: Pin<Box<dyn Future<Output = Exit<effect::http::HttpBodyText, FetchFailure>> + Send>>,
+    ctx: HttpAwaitContext,
+) -> Effect<(), (), MandrillRuntimeEnv> {
+    type HttpMemCleanup = (
+        Arc<MandrillRuntimeEnv>,
+        Arc<RegionalHandleTable<PendingHttpOp>>,
+        u64,
+        Memory<'static>,
+    );
+    let cleanup_fn: fn(HttpMemCleanup) = |(env_c, pending_c, id, mem)| {
+        if let Some(op) = pending_c.remove(&id) {
+            let _ = env_c
+                .complete_deferred_now(&op.resolution, Exit::Fail(MandrillStatus::Cancelled));
+        }
+        mem.close();
+        drop(mem);
+    };
+    effect_future! {
+        once;
+        body: move |_env_cancel: Cancellation| async move {
+            let HttpAwaitContext {
+                env,
+                table_alloc,
+                pending,
+                completed,
+                driver_cancel,
+                next_id,
+                op_id,
+                timeout_ms,
+                trace_hi,
+                trace_lo,
+                captured_meta,
+                binary_body,
+                memory,
+            } = ctx;
+            let result = {
+                let _mem_guard = effect_drop_guard! {
+                    value: (Arc::clone(&env), Arc::clone(&pending), op_id, memory),
+                    cleanup: cleanup_fn,
+                };
+                await_http_body_outcome(
+                    fut,
+                    &env,
+                    &pending,
+                    driver_cancel,
+                    op_id,
+                    timeout_ms,
+                    (&captured_meta, &binary_body),
+                )
+                .await
+            };
+            let ev = store_completed_http_event(
+                &completed,
+                &table_alloc,
+                env.handle_capacity(),
+                next_id,
+                op_id,
+                (trace_hi, trace_lo),
+                result,
+            );
+            let _ = env.run_framed(EventRing::push_effect(ev)).await;
+        },
+    }
 }
 
 struct WsRegionPlan {
@@ -2380,7 +2700,7 @@ fn await_ws_ready_connection(
         .try_clone()
         .map_err(|e| (map_memory_status(e), "ws ready Cancellation clone refused"))?;
     let env_wait = Arc::clone(env);
-    let ready_exit = run_with_prepared_timeout(env, Duration::from_secs(5), async move {
+    let ready_exit = run_bounded_future_effect(env, Duration::from_secs(5), async move {
         env_wait.await_deferred(&ready, wait_cancel).await
     })
     .map_err(|st| (st, "ws_client_connect timed out"))?;

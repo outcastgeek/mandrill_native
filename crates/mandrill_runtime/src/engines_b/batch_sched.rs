@@ -6,18 +6,19 @@
 use crate::abi::MandrillStatus;
 use crate::engines_b::{exact_region_demand, prepare_engine_region};
 use crate::engines_b_abi::MandrillServiceJobMode;
-use crate::ffi::{BridgeResult, map_memory_status};
+use crate::ffi::{BridgeResult, RegionalVec, map_memory_status};
 use crate::memory::{BASE_ALIGNMENT, run_frames_work_layout};
 use crate::runtime::{MandrillRuntimeEnv, MandrillRuntimeInner};
-use effect::memory::{Bytes, MetadataLock, PreparedMemory, RegionId, RunFrames};
+use crate::tokio_ops::{await_with_prepared_timeout, map_clock_err};
+use effect::memory::{Bytes, PreparedMemory, RegionAllocator, RegionId, RunFrames};
 use effect::{
     Cancellation, Defect, Effect, EffectConstruction, EffectEnvironment, Exit, HasRequestScope,
     KeyDomain, KeyNamespace, KeySegment, PanicMessageOverflow, PreparedCleanupConfig,
     PreparedCleanupPool, PreparedPanicConfig, PreparedPanicPool, PreparedResolverCapacity,
-    PreparedResolverIndex, PreparedScopeLimits, PreparedScopedExecution, Request, RequestGroup,
-    RequestKey, RequestResolverError, RequestScope, Schedule, ScheduleDecision, Scope, StableKey,
-    effect, effect_fail, effect_scope, effect_sync, effect_try_blocking, effect_try_cpu,
-    request_resolver, schedule, service,
+    PreparedResolverIndex, PreparedScopeAdmissionError, PreparedScopeLimits, PreparedScopePool,
+    Request, RequestGroup, RequestKey, RequestResolverError, RequestScope, Schedule,
+    ScheduleDecision, StableKey, effect, effect_fail, effect_scope, effect_sync,
+    effect_try_blocking, effect_try_cpu, effect_try_future, request_resolver, schedule, service,
 };
 use effect_server::partition_demand::{
     frame_pool_demand, layout_envelope, prepared_cleanup_pool_demand, prepared_panic_pool_demand,
@@ -57,7 +58,7 @@ struct ResolverEnv {
     cancellation: Cancellation,
     inner: Arc<MandrillRuntimeEnv>,
     request_scope: RequestScope,
-    recorded: Arc<MetadataLock<Vec<Vec<u8>>>>,
+    recorded: Arc<RegionalVec<Vec<u8>>>,
 }
 
 impl HasRequestScope for ResolverEnv {
@@ -167,7 +168,7 @@ fn pack_keys(keys: &[Vec<u8>]) -> BridgeResult<Vec<u8>> {
 struct ResolverScopeParts {
     index: PreparedResolverIndex<Vec<u8>, Vec<u8>, MandrillStatus>,
     construction: EffectConstruction<ResolverEnv, RequestResolverError<MandrillStatus>>,
-    execution: PreparedScopedExecution<RequestResolverError<MandrillStatus>>,
+    scope_pool: PreparedScopePool<RequestResolverError<MandrillStatus>>,
     run_frames: RunFrames,
 }
 
@@ -274,12 +275,6 @@ fn prepare_resolver_parts(
         panic_diagnostics: panics,
     }
     .map_err(map_mem)?;
-    let execution = effect_scope! {
-        prepare_execution;
-        scopes: &scope_pool,
-        frames: &run_frames,
-    }
-    .map_err(map_mem)?;
     let construction = effect! {
         construction;
         pool: &recipes,
@@ -289,74 +284,121 @@ fn prepare_resolver_parts(
     Ok(ResolverScopeParts {
         index,
         construction,
-        execution,
+        scope_pool,
         run_frames,
     })
 }
 
-fn build_dedup_program(
-    construction: &EffectConstruction<ResolverEnv, RequestResolverError<MandrillStatus>>,
-    execution: &PreparedScopedExecution<RequestResolverError<MandrillStatus>>,
+const fn map_scope_admission_err(err: &PreparedScopeAdmissionError) -> MandrillStatus {
+    match err {
+        PreparedScopeAdmissionError::Memory(m) => map_memory_status(*m),
+        PreparedScopeAdmissionError::Defect(_) => MandrillStatus::InternalDefect,
+    }
+}
+
+struct DedupProgramArgs {
+    construction: EffectConstruction<ResolverEnv, RequestResolverError<MandrillStatus>>,
     index: PreparedResolverIndex<Vec<u8>, Vec<u8>, MandrillStatus>,
     requests: Vec<Request<Vec<u8>, Vec<u8>, MandrillStatus>>,
-) -> Effect<usize, RequestResolverError<MandrillStatus>, ResolverEnv> {
-    let index_slot = Arc::new(MetadataLock::new(Some(index)));
-    let reqs_slot = Arc::new(MetadataLock::new(Some(requests)));
+    resolver_env: Arc<ResolverEnv>,
+    frames_init: RunFrames,
+    frames_resolve: RunFrames,
+    record_alloc: RegionAllocator<'static>,
+    record_cap: usize,
+}
+
+fn unwrap_resolver_exit<T>(
+    exit: Exit<T, RequestResolverError<MandrillStatus>>,
+) -> Result<T, RequestResolverError<MandrillStatus>> {
+    match exit {
+        Exit::Success(val) => Ok(val),
+        Exit::Fail(err) => Err(err),
+        Exit::Interrupted => Err(RequestResolverError::Closed),
+        Exit::Die(_) | Exit::FinalizationFailed(_) => Err(RequestResolverError::Uncompleted),
+    }
+}
+
+fn build_dedup_program(
+    scope_pool: &PreparedScopePool<RequestResolverError<MandrillStatus>>,
+    args: DedupProgramArgs,
+) -> Result<Effect<usize, RequestResolverError<MandrillStatus>, ResolverEnv>, MandrillStatus> {
+    let DedupProgramArgs {
+        construction,
+        index,
+        requests,
+        resolver_env,
+        frames_init,
+        frames_resolve,
+        record_alloc,
+        record_cap,
+    } = args;
     effect_scope! {
-        storage: construction,
-        execution: execution,
-        body: move |scope: Scope<RequestResolverError<MandrillStatus>>| {
-            let idx_slot = Arc::clone(&index_slot);
-            let rq_slot = Arc::clone(&reqs_slot);
-            let read_recorded = service! { env: |env: &ResolverEnv| Arc::clone(&env.recorded), };
-            effect! {
-                bind;
-                program: read_recorded,
-                body: move |recorded| {
-                    let Some(idx) = idx_slot.with(Option::take) else {
-                        return effect_fail! { error: RequestResolverError::InputConsumed };
-                    };
-                    let scope_clone = match scope.try_clone() {
-                        Ok(s) => s,
-                        Err(e) => return effect_fail! { error: RequestResolverError::Memory(e) },
-                    };
-                    let resolver_eff = request_resolver! {
-                        scope: scope_clone,
-                        memory: idx,
-                        on_capacity: RequestResolverError::Memory,
-                        run: move |_group, batch: Vec<Vec<u8>>| {
-                            let rec = Arc::clone(&recorded);
-                            effect_sync! {
-                                once;
-                                body: move || {
-                                    rec.with(|out| out.extend(batch.iter().cloned()));
-                                    batch.into_iter().map(Exit::Success).collect::<Vec<_>>()
-                                },
+        admitted_pool;
+        pool: scope_pool,
+        body: move |prepared_scope| {
+            let scope = match effect_scope! {
+                from_prepared;
+                scope: prepared_scope,
+                storage: &construction,
+            } {
+                Ok(s) => s,
+                Err(e) => return effect_fail! { error: RequestResolverError::Memory(e) },
+            };
+            let recorded = Arc::clone(&resolver_env.recorded);
+            let resolver_eff = request_resolver! {
+                scope: scope,
+                memory: index,
+                on_capacity: RequestResolverError::Memory,
+                run: move |_group, batch: Vec<Vec<u8>>| {
+                    let rec = Arc::clone(&recorded);
+                    let alloc = record_alloc.try_clone();
+                    effect_sync! {
+                        once;
+                        body: move || {
+                            if let Ok(a) = alloc {
+                                for item in &batch {
+                                    let _ = rec.push_in(
+                                        &a,
+                                        record_cap,
+                                        item.clone(),
+                                        "resolver recorded batch",
+                                    );
+                                }
                             }
-                        },
-                    };
-                    let rq_inner = Arc::clone(&rq_slot);
-                    effect! {
-                        bind;
-                        program: resolver_eff,
-                        body: move |resolver| {
-                            let Some(reqs) = rq_inner.with(Option::take) else {
-                                return effect_fail! { error: RequestResolverError::InputConsumed };
-                            };
-                            effect! {
-                                bind;
-                                program: resolver.resolve_many(reqs),
-                                body: move |results| {
-                                    let n = results.len();
-                                    effect_sync! { body: move || n, }
-                                },
-                            }
+                            batch.into_iter().map(Exit::Success).collect::<Vec<_>>()
                         },
                     }
                 },
+            };
+            effect_try_future! {
+                once;
+                body: move |_cancel| async move {
+                    let resolver = unwrap_resolver_exit(
+                        effect! {
+                            run_with_frames;
+                            program: &resolver_eff,
+                            environment: Arc::clone(&resolver_env),
+                            frames: frames_init,
+                        }
+                        .await,
+                    )?;
+                    let many_eff = resolver.resolve_many(requests);
+                    let results = unwrap_resolver_exit(
+                        effect! {
+                            run_with_frames;
+                            program: &many_eff,
+                            environment: resolver_env,
+                            frames: frames_resolve,
+                        }
+                        .await,
+                    )?;
+                    Ok(results.len())
+                },
+                on_error: core::convert::identity,
             }
         },
     }
+    .map_err(|err| map_scope_admission_err(&err))
 }
 
 const fn map_resolver_error(
@@ -409,53 +451,90 @@ pub fn resolver_batch_dedup(
         &rt.engines_b.alloc,
         "batch resolver allocator clone refused",
     )?;
+    let record_cap = requests.len().max(1);
+    let record_alloc = crate::memory::clone_region_alloc(
+        &rt.engines_b.alloc,
+        "batch resolver recorded allocator clone refused",
+    )?;
     let (mem, parts) = prepare_resolver_memory_and_parts(
         alloc,
         requests.len(),
         max_key_bytes,
     )?;
     let sealed = mem.seal();
-    let recorded = Arc::new(MetadataLock::new(Vec::<Vec<u8>>::new()));
-    let exit = {
-        let ResolverScopeParts {
-            index,
-            construction,
-            execution,
-            run_frames,
-        } = parts;
-        let program = build_dedup_program(&construction, &execution, index, requests);
-        let cancel = Cancellation::try_new()
-            .map_err(|e| (map_memory_status(e), "resolver cancellation init failed"))?;
-        let env = Arc::new(ResolverEnv {
-            cancellation: cancel,
-            inner: Arc::clone(&rt.env),
-            request_scope: RequestScope::new(),
-            recorded: Arc::clone(&recorded),
-        });
-        let fut = effect! {
-            run_with_frames;
-            program: &program,
-            environment: env,
-            frames: run_frames,
-        };
-        rt.env
-            .block_on_timeout(Duration::from_secs(5), fut)
-            .map_err(|st| (st, "resolver batch timed out or cancelled"))?
-    };
+    let recorded = Arc::new(RegionalVec::<Vec<u8>>::new());
+    let run_res = run_dedup_with_timeout(rt, parts, requests, Arc::clone(&recorded), record_alloc, record_cap);
     sealed.close();
-    match exit {
-        Exit::Success(_) => {
-            let unique = recorded.with(core::mem::take);
-            let count = unique.len();
-            let packed = pack_keys(&unique)?;
-            Ok((count, packed))
-        }
-        Exit::Fail(err) => Err(map_resolver_error(&err)),
-        Exit::Interrupted => Err((MandrillStatus::Cancelled, "resolver batch interrupted")),
-        Exit::Die(_) | Exit::FinalizationFailed(_) => {
-            Err((MandrillStatus::InternalDefect, "resolver batch defect"))
-        }
-    }
+    let packed_res = match run_res {
+        Ok(_) => recorded.with_slice(|unique| Ok((unique.len(), pack_keys(unique)?))),
+        Err(err) => Err(err),
+    };
+    recorded.clear_and_release();
+    packed_res
+}
+
+fn run_dedup_with_timeout(
+    rt: &MandrillRuntimeInner,
+    parts: ResolverScopeParts,
+    requests: Vec<Request<Vec<u8>, Vec<u8>, MandrillStatus>>,
+    recorded: Arc<RegionalVec<Vec<u8>>>,
+    record_alloc: RegionAllocator<'static>,
+    record_cap: usize,
+) -> BridgeResult<usize> {
+    let timeout_sleep = rt
+        .env
+        .prepared_clock
+        .reserve_sleep(Duration::from_secs(5))
+        .map_err(|err| (map_clock_err(&err), "resolver timeout sleep refused"))?;
+    let env_inner = Arc::clone(&rt.env);
+    let ResolverScopeParts {
+        index,
+        construction,
+        scope_pool,
+        run_frames,
+    } = parts;
+    let eff: Effect<usize, MandrillStatus, MandrillRuntimeEnv> = effect_try_future! {
+        once;
+        body: move |cancel| async move {
+            let inner_cancel = cancel.try_clone().map_err(map_memory_status)?;
+            let frames_init = run_frames.try_clone().map_err(map_memory_status)?;
+            let frames_resolve = run_frames.try_clone().map_err(map_memory_status)?;
+            let resolver_env = Arc::new(ResolverEnv {
+                cancellation: inner_cancel,
+                inner: env_inner,
+                request_scope: RequestScope::new(),
+                recorded,
+            });
+            let program = build_dedup_program(
+                &scope_pool,
+                DedupProgramArgs {
+                    construction,
+                    index,
+                    requests,
+                    resolver_env: Arc::clone(&resolver_env),
+                    frames_init,
+                    frames_resolve,
+                    record_alloc,
+                    record_cap,
+                },
+            )?;
+            let run_fut = effect! {
+                run_with_frames;
+                program: &program,
+                environment: resolver_env,
+                frames: run_frames,
+            };
+            let exit = await_with_prepared_timeout(run_fut, timeout_sleep, cancel).await?;
+            match exit {
+                Exit::Success(n) => Ok(n),
+                Exit::Fail(err) => Err(map_resolver_error(&err).0),
+                Exit::Interrupted => Err(MandrillStatus::Cancelled),
+                Exit::Die(_) | Exit::FinalizationFailed(_) => Err(MandrillStatus::InternalDefect),
+            }
+        },
+        on_error: core::convert::identity,
+    };
+    rt.run_sync_effect(&eff, "resolver batch dedup failed")
 }
 
 /// Execute a typed `service!` projection or `effect::job` (`effect_try_blocking!` / `effect_try_cpu!`)

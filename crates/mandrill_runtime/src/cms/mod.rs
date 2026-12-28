@@ -2,7 +2,8 @@
 //! - Resource definition registration (`ResourceDefinition`, `ResourceFormSectionDefinition`,
 //!   `ResourceRelationDefinition`, `ResourceSEODefinition`, `ResourceSitemapDefinition`)
 //! - Populated Tier-1 `@ui-sdk/web` rendering (`render.rs`) + Tier-2 `SharedHtml` overrides
-//! - Reverse `CmsCapabilityCall` async workflows strictly over `EventRing` + `effect! { run_with_frames; ... }`
+//! - Reverse `CmsCapabilityCall` async workflows strictly over `EventRing` + pure `Effect<A, E, R>`
+//!   run via `run_cancellable_framed` / `run_framed`
 //! - Complete `effect_cms` pure domain engines (`domain.rs`: content, attachments, media,
 //!   localization, authoring, queries, relations, validation, temporal, SEO, sitemaps).
 
@@ -19,11 +20,18 @@ use crate::abi::{
     MandrillEventKind, MandrillStatus,
 };
 use crate::effect_ops::parse_json_value;
-use crate::ffi::{BridgeResult, map_memory_status, read_utf8};
+use crate::event_ring::{EventRing, StackFmt};
+use crate::ffi::{
+    BridgeResult, RegionalHandleTable, RegionalMap, map_defect_status, map_memory_status, read_utf8,
+};
 use crate::html::HtmlState;
-use crate::runtime::MandrillRuntimeEnv;
-use effect::memory::{MetadataLock, PreparedMemory, RunFrames};
-use effect::{Deferred, Exit, JsonValue, JsonWriter, JsonWriterPolicy, effect, effect_try_future};
+use crate::runtime::{MandrillRuntimeEnv, OpEnv};
+use effect::memory::{MetadataLock, PreparedMemory, RegionAllocator};
+use effect::{
+    Deferred, Effect, Exit, JsonValue, JsonWriter, JsonWriterPolicy, SchemaIssue,
+    effect, effect_drop_guard, effect_resource, effect_sync, effect_try_sync,
+    memory_write,
+};
 use effect_cms::definitions::{
     DashboardActionLocation, LocalizedWidgetVM, ResourceAction,
     ResourceDashboardActionDefinition, ResourceDashboardSectionDefinition,
@@ -37,12 +45,12 @@ use effect_cms::definitions::{
     SEOPageType, SharedList, SitemapChangeFrequency,
 };
 use effect_html::SharedHtml;
-use std::collections::BTreeMap;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 const JSON_DEPTH: u32 = 32;
+const MIN_CMS_TRANSLATION_ENTRIES: usize = 256;
 
 /// Stored resource metadata + `effect_cms::definitions::ResourceDefinition` + Tier-2 overrides.
 #[derive(Clone)]
@@ -52,9 +60,35 @@ pub struct RegisteredResource {
     pub plural_label: String,
     pub permission_prefix: String,
     pub default_page_size: u32,
-    pub form_defaults: BTreeMap<String, FormFieldExtras>,
-    pub typed_editors: BTreeMap<String, SharedHtml>,
+    pub form_defaults: Vec<(String, FormFieldExtras)>,
+    pub typed_editors: Vec<(String, SharedHtml)>,
     pub page_overrides: [Option<SharedHtml>; 4],
+}
+
+impl RegisteredResource {
+    #[must_use]
+    pub fn form_default(&self, name: &str) -> Option<&FormFieldExtras> {
+        self.form_defaults
+            .iter()
+            .find(|(k, _)| k == name)
+            .map(|(_, v)| v)
+    }
+
+    #[must_use]
+    pub fn typed_editor(&self, key: &str) -> Option<&SharedHtml> {
+        self.typed_editors
+            .iter()
+            .find(|(k, _)| k == key)
+            .map(|(_, v)| v)
+    }
+
+    fn set_typed_editor(&mut self, key: String, html: SharedHtml) {
+        if let Some((_, existing)) = self.typed_editors.iter_mut().find(|(k, _)| k == &key) {
+            *existing = html;
+        } else {
+            self.typed_editors.push((key, html));
+        }
+    }
 }
 
 /// Extra form metadata carried across `MandrillCmsFormFieldSpec` that extends `ResourceFormFieldDefinition`.
@@ -72,18 +106,19 @@ struct PendingCapabilityCall {
     reply: Deferred<Vec<u8>, MandrillStatus>,
 }
 
-/// Complete `effect_cms` state owned by `MandrillRuntimeInner`.
+/// Complete `effect_cms` state owned by `MandrillRuntimeInner` and backed strictly by `REGION_CMS`.
 pub struct CmsState {
     env: Arc<MandrillRuntimeEnv>,
     html: Arc<HtmlState>,
     cms_bytes: u64,
+    alloc: Option<RegionAllocator<'static>>,
     enabled: bool,
     platform_config: MetadataLock<CmsPlatformConfig>,
     prepared: MetadataLock<Option<PreparedCmsBundle>>,
-    resources: MetadataLock<BTreeMap<String, RegisteredResource>>,
-    translations: MetadataLock<BTreeMap<String, BTreeMap<String, String>>>,
+    resources: RegionalMap<String, RegisteredResource>,
+    translations: RegionalMap<String, RegionalMap<String, String>>,
     layout: MetadataLock<Option<(String, String)>>,
-    pending_calls: MetadataLock<BTreeMap<u64, PendingCapabilityCall>>,
+    pending_calls: RegionalHandleTable<PendingCapabilityCall>,
     next_call_id: AtomicU64,
 }
 
@@ -98,47 +133,102 @@ pub struct DetailPageRequest<'a> {
     pub manage_view: bool,
 }
 
-struct CapabilityTaskArgs {
-    env: Arc<MandrillRuntimeEnv>,
-    frames: RunFrames,
-    op_id: u64,
+fn retire_pending_call((cms, call_id): (Arc<CmsState>, u64)) {
+    let _ = cms.pending_calls.remove(&call_id);
+}
+
+fn build_capability_workflow_effect(
+    cms: Arc<CmsState>,
     call_id: u64,
-    call_kind: MandrillCmsCapabilityKind,
-    trace_hi: u64,
-    trace_lo: u64,
-    reply: Deferred<Vec<u8>, MandrillStatus>,
+    reply: &Deferred<Vec<u8>, MandrillStatus>,
+    on_settled: impl FnOnce(&CmsState, Vec<u8>) -> BridgeResult<String> + Send + 'static,
+) -> Effect<String, MandrillStatus, OpEnv> {
+    let on_settled_slot = MetadataLock::new(Some(on_settled));
+    let cms_settle = Arc::clone(&cms);
+    let core_work: Effect<String, MandrillStatus, OpEnv> = effect! {
+        bind;
+        program: reply.await_value::<OpEnv>(),
+        body: move |settled: Vec<u8>| {
+            let cms_settle = Arc::clone(&cms_settle);
+            let cb = on_settled_slot.with(Option::take);
+            effect_try_sync! {
+                once;
+                body: move || {
+                    let f = cb.ok_or(MandrillStatus::InternalDefect)?;
+                    f(&cms_settle, settled).map_err(|(s, _)| s)
+                },
+                on_error: core::convert::identity,
+            }
+        },
+    };
+    effect_resource! {
+        ensuring;
+        program: core_work,
+        release: move |_primary: effect::PrimaryOutcomeRef<'_, MandrillStatus>| {
+            let cms_rel = Arc::clone(&cms);
+            effect_sync! {
+                body: move || {
+                    let _ = cms_rel.pending_calls.remove(&call_id);
+                },
+            }
+        },
+    }
 }
 
 impl CmsState {
     #[must_use]
-    pub fn new(env: Arc<MandrillRuntimeEnv>, html: Arc<HtmlState>, cms_bytes: u64) -> Self {
+    pub fn new(
+        env: Arc<MandrillRuntimeEnv>,
+        html: Arc<HtmlState>,
+        cms_bytes: u64,
+        alloc: Option<RegionAllocator<'static>>,
+    ) -> Self {
         Self {
             env,
             html,
             cms_bytes,
+            alloc,
             enabled: cms_bytes > 0,
             platform_config: MetadataLock::new(CmsPlatformConfig::default()),
             prepared: MetadataLock::new(None),
-            resources: MetadataLock::new(BTreeMap::new()),
-            translations: MetadataLock::new(BTreeMap::new()),
+            resources: RegionalMap::new(),
+            translations: RegionalMap::new(),
             layout: MetadataLock::new(None),
-            pending_calls: MetadataLock::new(BTreeMap::new()),
+            pending_calls: RegionalHandleTable::new(),
             next_call_id: AtomicU64::new(1),
         }
     }
 
     pub fn shutdown(&self) {
-        self.pending_calls.with(|m| {
-            for (_, call) in core::mem::take(m) {
-                let _ = self
-                    .env
-                    .complete_deferred_now(&call.reply, Exit::Fail(MandrillStatus::Closed));
-            }
+        self.pending_calls.drain_each(|_, call| {
+            let _ = self
+                .env
+                .complete_deferred_now(&call.reply, Exit::Fail(MandrillStatus::Closed));
         });
-        self.resources.with(BTreeMap::clear);
-        self.translations.with(BTreeMap::clear);
+        self.resources.clear_and_release();
+        self.translations.drain_each(|_, inner| {
+            inner.clear_and_release();
+        });
         self.layout.with(|slot| *slot = None);
         self.prepared.with(|slot| *slot = None);
+    }
+
+    const fn require_cms_alloc(&self) -> BridgeResult<&RegionAllocator<'static>> {
+        match self.alloc.as_ref() {
+            Some(alloc) => Ok(alloc),
+            None => Err((MandrillStatus::SubsystemDisabled, "cms partition disabled")),
+        }
+    }
+
+    fn update_resource(
+        &self,
+        kind: &str,
+        f: impl FnOnce(&mut RegisteredResource),
+    ) -> BridgeResult<()> {
+        let key = kind.to_owned();
+        self.resources
+            .get_mut_with(&key, f)
+            .ok_or((MandrillStatus::NotFound, "unknown CMS resource kind"))
     }
 
     pub fn with_prepared_bundle<T>(
@@ -175,7 +265,7 @@ impl CmsState {
 
     #[must_use]
     pub fn platform_config(&self) -> CmsPlatformConfig {
-        self.platform_config.with(|cfg| cfg.clone())
+        self.platform_config.with(|v| v.clone())
     }
 
     pub fn set_platform_config(&self, cfg: CmsPlatformConfig) {
@@ -220,17 +310,18 @@ impl CmsState {
 
     #[must_use]
     pub fn resource_count(&self) -> usize {
-        self.resources.with(|m| m.len())
+        self.resources.len()
     }
 
     #[must_use]
     pub fn pending_call_count(&self) -> usize {
-        self.pending_calls.with(|m| m.len())
+        self.pending_calls.len()
     }
 
     #[must_use]
     pub fn all_registered_resources(&self) -> Vec<RegisteredResource> {
-        self.resources.with(|m| m.values().cloned().collect())
+        self.resources
+            .with_entries(|entries| entries.iter().map(|(_, v)| v.clone()).collect())
     }
 
     pub const fn require_enabled(&self) -> BridgeResult<()> {
@@ -243,49 +334,108 @@ impl CmsState {
 
     pub fn lookup_resource(&self, kind: &str) -> BridgeResult<RegisteredResource> {
         self.require_enabled()?;
-        self.resources.with(|m| {
-            m.get(kind)
-                .cloned()
-                .ok_or((MandrillStatus::NotFound, "unknown CMS resource kind"))
+        self.resources
+            .with_entries(|entries| {
+                entries
+                    .iter()
+                    .find(|(k, _)| k == kind)
+                    .map(|(_, v)| v.clone())
+            })
+            .ok_or((MandrillStatus::NotFound, "unknown CMS resource kind"))
+    }
+
+    #[must_use]
+    pub fn all_definitions(&self) -> Vec<effect_cms::definitions::ResourceDefinition> {
+        self.resources.with_entries(|entries| {
+            entries
+                .iter()
+                .map(|(_, r)| r.definition.clone())
+                .collect()
         })
     }
 
-    pub fn all_definitions(&self) -> Vec<effect_cms::definitions::ResourceDefinition> {
-        self.resources
-            .with(|m| m.values().map(|r| r.definition.clone()).collect())
+    #[must_use]
+    pub fn document_layout(&self) -> Option<(String, String)> {
+        self.layout.with(|v| v.clone())
     }
 
-    pub fn document_layout(&self) -> Option<(String, String)> {
-        self.layout.with(|slot| slot.clone())
+    fn lookup_translation_in(table: &RegionalMap<String, String>, key: &str) -> Option<String> {
+        table.with_entries(|entries| {
+            entries
+                .iter()
+                .find(|(k, _)| k == key)
+                .map(|(_, v)| v.clone())
+        })
     }
 
     /// Translate `key` strictly from caller-supplied `translations` (zero hardcoded English table).
     #[must_use]
     pub fn translate(&self, locale: &str, key: &str) -> String {
         let loc = locale.trim();
-        self.translations.with(|m| {
+        self.translations.with_entries(|locales| {
             if !loc.is_empty() {
-                if let Some(v) = m.get(loc).and_then(|t| t.get(key)) {
-                    return v.clone();
+                if let Some((_, t)) = locales.iter().find(|(l, _)| l == loc)
+                    && let Some(v) = Self::lookup_translation_in(t, key)
+                {
+                    return v;
                 }
                 if let Some((base, _)) = loc.split_once(['-', '_'])
-                    && let Some(v) = m.get(base).and_then(|t| t.get(key))
+                    && let Some((_, t)) = locales.iter().find(|(l, _)| l == base)
+                    && let Some(v) = Self::lookup_translation_in(t, key)
                 {
-                    return v.clone();
+                    return v;
                 }
             }
-            if let Some(v) = m.get("").and_then(|t| t.get(key)) {
-                return v.clone();
+            if let Some((_, t)) = locales.iter().find(|(l, _)| l.is_empty())
+                && let Some(v) = Self::lookup_translation_in(t, key)
+            {
+                return v;
             }
             key.to_owned()
         })
     }
 
-    /// Register a CMS resource definition.
+    fn merge_locale_entries(out: &mut Vec<(String, String)>, table: &RegionalMap<String, String>) {
+        table.with_entries(|entries| {
+            for (k, v) in entries {
+                if let Some((_, slot)) = out.iter_mut().find(|(ek, _)| ek == k) {
+                    v.clone_into(slot);
+                } else {
+                    out.push((k.clone(), v.clone()));
+                }
+            }
+        });
+    }
+
+    /// Collect merged `(key, value)` pairs for `locale` with `""` < `base` < `locale` precedence.
+    #[must_use]
+    pub fn collect_translations_for_locale(&self, locale: &str) -> Vec<(String, String)> {
+        let loc = locale.trim();
+        let mut merged = Vec::new();
+        self.translations.with_entries(|locales| {
+            if let Some((_, t)) = locales.iter().find(|(l, _)| l.is_empty()) {
+                Self::merge_locale_entries(&mut merged, t);
+            }
+            if let Some((base, _)) = loc.split_once(['-', '_'])
+                && let Some((_, t)) = locales.iter().find(|(l, _)| l == base)
+            {
+                Self::merge_locale_entries(&mut merged, t);
+            }
+            if !loc.is_empty()
+                && let Some((_, t)) = locales.iter().find(|(l, _)| l == loc)
+            {
+                Self::merge_locale_entries(&mut merged, t);
+            }
+        });
+        merged
+    }
+
+    /// Register a CMS resource definition in `REGION_CMS`.
     ///
     /// # Safety
     /// `spec` must point to a valid `MandrillCmsResourceSpec`.
     pub unsafe fn register_resource(&self, spec: &MandrillCmsResourceSpec) -> BridgeResult<()> {
+        let alloc = self.require_cms_alloc()?;
         self.require_enabled()?;
         // SAFETY: caller guarantees valid slices in `spec`.
         let kind = unsafe { read_utf8(spec.kind.data, spec.kind.length) }
@@ -293,7 +443,10 @@ impl CmsState {
             .trim()
             .to_owned();
         if kind.is_empty() {
-            return Err((MandrillStatus::InvalidArg, "CMS resource kind must not be empty"));
+            return Err((
+                MandrillStatus::InvalidArg,
+                "CMS resource kind must not be empty",
+            ));
         }
         // SAFETY: caller guarantees valid slices in `spec`.
         let singular = unsafe { read_utf8(spec.singular_label.data, spec.singular_label.length) }
@@ -309,52 +462,28 @@ impl CmsState {
                 .map_err(|st| (st, "invalid permission prefix"))?
                 .trim()
                 .to_owned();
-        let existing_display = self
-            .resources
-            .with(|m| m.get(&kind).map(|r| r.definition.display.clone()));
-        let mut def = effect_cms::definitions::ResourceDefinition {
-            kind: ResourceKind::new(kind.clone()),
-            ..Default::default()
-        };
-        if let Some(prev) = existing_display {
-            def.display = prev;
-        }
-        if def.display.list_title_key.is_empty() {
-            def.display.list_title_key.clone_from(&plural);
-        }
-        if def.display.detail_title_key.is_empty() {
-            def.display.detail_title_key.clone_from(&singular);
-        }
-        if def.display.new_title_key.is_empty() {
-            def.display.new_title_key = format!("New {singular}");
-        }
-        if def.display.edit_title_key.is_empty() {
-            def.display.edit_title_key = format!("Edit {singular}");
-        }
-        def.actions = SharedList::new(vec![
-            ResourceAction::new("create"),
-            ResourceAction::new("update"),
-            ResourceAction::new("delete"),
-        ]);
-        if (spec.flags & 0b0100) != 0 {
-            def.seo.indexable_list = true;
-            def.seo.indexable_detail = true;
-            def.sitemap.enabled = true;
-            def.sitemap.route_name = format!("/sitemap-{kind}.xml");
-        }
-        let rec = RegisteredResource {
-            definition: def,
-            singular_label: singular,
-            plural_label: plural,
-            permission_prefix: perm_prefix,
-            default_page_size: spec.default_page_size.max(1),
-            form_defaults: BTreeMap::new(),
-            typed_editors: BTreeMap::new(),
-            page_overrides: [None, None, None, None],
-        };
-        self.resources.with(|m| {
-            let _ = m.insert(kind, rec);
+        let existing_display = self.resources.with_entries(|entries| {
+            entries
+                .iter()
+                .find(|(k, _)| k == &kind)
+                .map(|(_, r)| r.definition.display.clone())
         });
+        let rec = build_registered_resource(
+            &kind,
+            singular,
+            plural,
+            perm_prefix,
+            spec.flags,
+            spec.default_page_size,
+            existing_display,
+        );
+        let _ = self.resources.insert_in(
+            alloc,
+            self.env.handle_capacity(),
+            kind,
+            rec,
+            "cms resources capacity exhausted",
+        )?;
         Ok(())
     }
 
@@ -368,56 +497,55 @@ impl CmsState {
         fields: &[MandrillCmsFormFieldSpec],
     ) -> BridgeResult<()> {
         self.require_enabled()?;
-        let mut sections_order: Vec<String> = Vec::new();
-        let mut sections_map: BTreeMap<String, (String, String, Vec<ResourceFormFieldDefinition>)> =
-            BTreeMap::new();
-        let mut extras: BTreeMap<String, FormFieldExtras> = BTreeMap::new();
-        let mut inline_editors: BTreeMap<String, SharedHtml> = BTreeMap::new();
+        let mut sections: Vec<(String, String, String, Vec<ResourceFormFieldDefinition>)> =
+            Vec::new();
+        let mut extras: Vec<(String, FormFieldExtras)> = Vec::with_capacity(fields.len());
+        let mut inline_editors: Vec<(String, SharedHtml)> = Vec::new();
 
         for f in fields {
             // SAFETY: caller guarantees valid slices inside each `MandrillCmsFormFieldSpec`.
             let parsed = unsafe { parse_form_field_spec(kind, f)? };
             if f.editor_sink_id > 0 {
                 let html_str = self.take_sink_html(f.editor_sink_id)?;
-                let _ = inline_editors
-                    .insert(parsed.key.clone(), SharedHtml::from_trusted_owned(html_str));
+                inline_editors.push((parsed.key, SharedHtml::from_trusted_owned(html_str)));
             }
-            if !sections_map.contains_key(&parsed.section_key) {
-                sections_order.push(parsed.section_key.clone());
-                let _ = sections_map.insert(
-                    parsed.section_key.clone(),
-                    (parsed.section_title, parsed.section_desc, Vec::new()),
-                );
+            if let Some((_, _, _, flds)) =
+                sections.iter_mut().find(|(sk, _, _, _)| sk == &parsed.section_key)
+            {
+                flds.push(parsed.field_def);
+            } else {
+                sections.push((
+                    parsed.section_key,
+                    parsed.section_title,
+                    parsed.section_desc,
+                    vec![parsed.field_def],
+                ));
             }
-            if let Some(entry) = sections_map.get_mut(&parsed.section_key) {
-                entry.2.push(parsed.field_def);
+            if let Some((_, existing)) =
+                extras.iter_mut().find(|(ek, _)| ek == &parsed.effective_name)
+            {
+                *existing = parsed.extras;
+            } else {
+                extras.push((parsed.effective_name, parsed.extras));
             }
-            let _ = extras.insert(parsed.effective_name, parsed.extras);
         }
 
-        let built_sections: Vec<ResourceFormSectionDefinition> = sections_order
+        let built_sections: Vec<ResourceFormSectionDefinition> = sections
             .into_iter()
-            .filter_map(|sk| {
-                let (title, desc, flds) = sections_map.remove(&sk)?;
-                Some(ResourceFormSectionDefinition {
-                    key: ResourceSectionKey::new(sk),
-                    title_key: title,
-                    description_key: desc,
-                    fields: SharedList::new(flds),
-                })
+            .map(|(sk, title, desc, flds)| ResourceFormSectionDefinition {
+                key: ResourceSectionKey::new(sk),
+                title_key: title,
+                description_key: desc,
+                fields: SharedList::new(flds),
             })
             .collect();
 
-        self.resources.with(|m| {
-            let rec = m
-                .get_mut(kind)
-                .ok_or((MandrillStatus::NotFound, "unknown CMS resource kind"))?;
+        self.update_resource(kind, |rec| {
             rec.definition.form.sections = SharedList::new(built_sections);
             rec.form_defaults = extras;
             for (k, v) in inline_editors {
-                let _ = rec.typed_editors.insert(k, v);
+                rec.set_typed_editor(k, v);
             }
-            Ok(())
         })
     }
 
@@ -427,14 +555,7 @@ impl CmsState {
         let val = parse_json_value(model_json, JSON_DEPTH)
             .map_err(|st| (st, "invalid resource model JSON"))?;
         let obj = j_as_obj(&val).ok_or((MandrillStatus::InvalidArg, "model JSON must be object"))?;
-
-        self.resources.with(|m| {
-            let rec = m
-                .get_mut(kind)
-                .ok_or((MandrillStatus::NotFound, "unknown CMS resource kind"))?;
-            apply_model_config(&mut rec.definition, obj);
-            Ok(())
-        })
+        self.update_resource(kind, |rec| apply_model_config(&mut rec.definition, obj))
     }
 
     pub fn set_field_typed_editor(
@@ -446,39 +567,68 @@ impl CmsState {
         self.require_enabled()?;
         let html_str = self.take_sink_html(sink_id)?;
         let shared = SharedHtml::from_trusted_owned(html_str);
-        self.resources.with(|m| {
-            let rec = m
-                .get_mut(kind)
-                .ok_or((MandrillStatus::NotFound, "unknown CMS resource kind"))?;
-            let _ = rec.typed_editors.insert(field_key.to_owned(), shared);
+        self.update_resource(kind, |rec| rec.set_typed_editor(field_key.to_owned(), shared))
+    }
+
+    pub fn set_translations(&self, locale: &str, entries: &[(String, String)]) -> BridgeResult<()> {
+        let alloc = self.require_cms_alloc()?;
+        self.require_enabled()?;
+        if entries.is_empty() {
+            return Ok(());
+        }
+        let loc = locale.trim();
+        let locale_cap = self.env.handle_capacity().max(16);
+        let entry_cap = entries.len().max(locale_cap).max(MIN_CMS_TRANSLATION_ENTRIES);
+        let exists = self
+            .translations
+            .with_entries(|locales| locales.iter().any(|(l, _)| l == loc));
+        if !exists {
+            let _ = self.translations.insert_in(
+                alloc,
+                locale_cap,
+                loc.to_owned(),
+                RegionalMap::new(),
+                "cms translations locale capacity exhausted",
+            )?;
+        }
+        self.translations.with_entries(|locales| {
+            let Some((_, table)) = locales.iter().find(|(l, _)| l == loc) else {
+                return Err((MandrillStatus::NotFound, "cms translation locale missing"));
+            };
+            for (k, v) in entries {
+                let _ = table.insert_in(
+                    alloc,
+                    entry_cap,
+                    k.clone(),
+                    v.clone(),
+                    "cms translations entry capacity exhausted",
+                )?;
+            }
             Ok(())
         })
     }
 
-    pub fn set_translations(&self, locale: &str, entries: &[(String, String)]) -> BridgeResult<()> {
-        self.require_enabled()?;
-        self.translations.with(|m| {
-            let table = m.entry(locale.trim().to_owned()).or_default();
-            for (k, v) in entries {
-                let _ = table.insert(k.clone(), v.clone());
-            }
-        });
-        Ok(())
-    }
-
     #[must_use]
     pub fn list_synced_permissions(&self) -> String {
-        self.resources.with(|m| {
-            let mut perms: Vec<String> = Vec::new();
-            for rec in m.values() {
+        self.resources.with_entries(|entries| {
+            let mut out = String::new();
+            let mut first = true;
+            for (_, rec) in entries {
                 if rec.permission_prefix.is_empty() {
                     continue;
                 }
                 for suffix in ["view", "create", "edit", "delete"] {
-                    perms.push(format!("{}:{suffix}", rec.permission_prefix));
+                    if !first {
+                        out.push('\n');
+                    }
+                    first = false;
+                    let _ = memory_write! {
+                        into: out,
+                        format: format_args!("{}:{suffix}", rec.permission_prefix),
+                    };
                 }
             }
-            perms.join("\n")
+            out
         })
     }
 
@@ -492,28 +642,20 @@ impl CmsState {
         let idx = page_kind_index(page_kind)?;
         let html_str = self.take_sink_html(sink_id)?;
         let shared = SharedHtml::from_trusted_owned(html_str);
-        self.resources.with(|m| {
-            let rec = m
-                .get_mut(kind)
-                .ok_or((MandrillStatus::NotFound, "unknown CMS resource kind"))?;
+        self.update_resource(kind, |rec| {
             if let Some(slot) = rec.page_overrides.get_mut(idx) {
                 *slot = Some(shared);
             }
-            Ok(())
         })
     }
 
     pub fn clear_page_override(&self, kind: &str, page_kind: u32) -> BridgeResult<()> {
         self.require_enabled()?;
         let idx = page_kind_index(page_kind)?;
-        self.resources.with(|m| {
-            let rec = m
-                .get_mut(kind)
-                .ok_or((MandrillStatus::NotFound, "unknown CMS resource kind"))?;
+        self.update_resource(kind, |rec| {
             if let Some(slot) = rec.page_overrides.get_mut(idx) {
                 *slot = None;
             }
-            Ok(())
         })
     }
 
@@ -545,16 +687,15 @@ impl CmsState {
         call_id: u64,
     ) -> BridgeResult<(u32, String, Vec<u8>)> {
         self.require_enabled()?;
-        self.pending_calls.with(|m| {
-            let call = m
-                .get(&call_id)
-                .ok_or((MandrillStatus::NotFound, "unknown CMS capability call_id"))?;
-            Ok((
-                call.call_kind as u32,
-                call.resource_kind.clone(),
-                call.payload.clone(),
-            ))
-        })
+        self.pending_calls
+            .get_with(&call_id, |call| {
+                (
+                    call.call_kind as u32,
+                    call.resource_kind.clone(),
+                    call.payload.clone(),
+                )
+            })
+            .ok_or((MandrillStatus::NotFound, "unknown CMS capability call_id"))
     }
 
     pub fn complete_capability_call(
@@ -565,18 +706,16 @@ impl CmsState {
     ) -> BridgeResult<()> {
         self.require_enabled()?;
         let st = status_from_i32(status);
-        let reply = self.pending_calls.with(|m| {
-            let call = m
-                .remove(&call_id)
-                .ok_or((MandrillStatus::NotFound, "unknown CMS capability call_id"))?;
-            Ok::<_, (MandrillStatus, &'static str)>(call.reply)
-        })?;
+        let call = self
+            .pending_calls
+            .remove(&call_id)
+            .ok_or((MandrillStatus::NotFound, "unknown CMS capability call_id"))?;
         if st == MandrillStatus::Ok {
             let _ = self
                 .env
-                .complete_deferred_now(&reply, Exit::Success(payload.to_vec()));
+                .complete_deferred_now(&call.reply, Exit::Success(payload.to_vec()));
         } else {
-            let _ = self.env.complete_deferred_now(&reply, Exit::Fail(st));
+            let _ = self.env.complete_deferred_now(&call.reply, Exit::Fail(st));
         }
         Ok(())
     }
@@ -709,73 +848,6 @@ impl CmsState {
         )
     }
 
-    async fn run_capability_workflow_task(
-        self: Arc<Self>,
-        args: CapabilityTaskArgs,
-        on_settled: impl FnOnce(&Self, Vec<u8>) -> BridgeResult<String> + Send + 'static,
-    ) {
-        let CapabilityTaskArgs {
-            env,
-            frames,
-            op_id,
-            call_id,
-            call_kind,
-            trace_hi,
-            trace_lo,
-            reply,
-        } = args;
-        let env_for_eff = Arc::clone(&env);
-        let cms_for_eff = Arc::clone(&self);
-        let prog = effect_try_future! {
-            once;
-            body: move |cancel| async move {
-                env_for_eff
-                    .event_ring
-                    .push_async(MandrillEvent {
-                        kind: MandrillEventKind::CmsCapabilityCall as u32,
-                        status: MandrillStatus::Ok.as_i32(),
-                        op_id,
-                        resource_id: call_id,
-                        aux_id: u64::from(call_kind as u32),
-                        trace_id_hi: trace_hi,
-                        trace_id_lo: trace_lo,
-                        ..MandrillEvent::empty()
-                    })
-                    .await?;
-                let settled = match env_for_eff.await_deferred(&reply, cancel).await {
-                    Exit::Success(bytes) => bytes,
-                    Exit::Fail(st) => return Err(st),
-                    Exit::Interrupted => return Err(MandrillStatus::Cancelled),
-                    Exit::Die(_) | Exit::FinalizationFailed(_) => {
-                        return Err(MandrillStatus::InternalDefect);
-                    }
-                };
-                on_settled(&cms_for_eff, settled).map_err(|(s, _)| s)
-            },
-            on_error: core::convert::identity,
-        };
-        let exit = effect! {
-            run_with_frames;
-            program: prog,
-            environment: Arc::clone(&env),
-            frames: frames,
-        }
-        .await;
-        // ACL2 Domain 10: guarantee 0 orphaned `pending_calls` on push failure or cancellation.
-        self.pending_calls.with(|m| {
-            let _ = m.remove(&call_id);
-        });
-        let ev = cms_reply_event_from_exit(&env, op_id, trace_hi, trace_lo, exit);
-        let pinned_id = if ev.status == MandrillStatus::Ok.as_i32() {
-            ev.resource_id
-        } else {
-            0
-        };
-        if env.event_ring.push_async(ev).await.is_err() && pinned_id > 0 {
-            let _ = env.payloads.release(pinned_id);
-        }
-    }
-
     fn spawn_capability_workflow(
         self: &Arc<Self>,
         op_id: u64,
@@ -784,31 +856,49 @@ impl CmsState {
         cap_payload: Vec<u8>,
         on_settled: impl FnOnce(&Self, Vec<u8>) -> BridgeResult<String> + Send + 'static,
     ) -> BridgeResult<()> {
+        let alloc = self.require_cms_alloc()?;
+        self.require_enabled()?;
         if self.env.is_shutdown_requested() {
             return Err((MandrillStatus::Closed, "runtime shutdown requested"));
         }
-        let env = Arc::clone(&self.env);
-        let cms = Arc::clone(self);
-        let frames = self
-            .env
-            .run_frames
-            .try_clone()
-            .map_err(|e| (map_memory_status(e), "RunFrames clone refused"))?;
+        let op_cancel = self.env.register_op_cancellation(op_id)?;
         let call_id = self.next_call_id.fetch_add(1, Ordering::Relaxed);
         let reply = Deferred::<Vec<u8>, MandrillStatus>::new();
-        self.pending_calls.with(|m| {
-            let _ = m.insert(
-                call_id,
-                PendingCapabilityCall {
-                    call_kind,
-                    resource_kind,
-                    payload: cap_payload,
-                    reply: reply.clone(),
-                },
-            );
-        });
+        if let Err(err) = self.pending_calls.insert_in(
+            alloc,
+            self.env.handle_capacity(),
+            call_id,
+            PendingCapabilityCall {
+                call_kind,
+                resource_kind,
+                payload: cap_payload,
+                reply: reply.clone(),
+            },
+            "cms pending_calls capacity exhausted",
+        ) {
+            self.env.unregister_op_cancellation(op_id);
+            return Err(err);
+        }
 
         let (trace_hi, trace_lo, span_id) = self.env.current_trace_ids();
+        let cap_event = MandrillEvent {
+            kind: MandrillEventKind::CmsCapabilityCall as u32,
+            status: MandrillStatus::Ok.as_i32(),
+            op_id,
+            resource_id: call_id,
+            aux_id: u64::from(call_kind as u32),
+            trace_id_hi: trace_hi,
+            trace_id_lo: trace_lo,
+            ..MandrillEvent::empty()
+        };
+        let workflow_eff = build_capability_workflow_effect(
+            Arc::clone(self),
+            call_id,
+            &reply,
+            on_settled,
+        );
+        let env_task = Arc::clone(&self.env);
+        let cms_guard = Arc::clone(self);
         let spawned = self.env.spawn_tracked_async_op_with_trace(
             crate::event_ring::InFlightMeta {
                 op_id,
@@ -819,24 +909,36 @@ impl CmsState {
                 trace_id_lo: trace_lo,
                 span_id,
             },
-            cms.run_capability_workflow_task(
-                CapabilityTaskArgs {
-                    env,
-                    frames,
-                    op_id,
-                    call_id,
-                    call_kind,
-                    trace_hi,
-                    trace_lo,
-                    reply,
-                },
-                on_settled,
-            ),
+            async move {
+                let _orphan_guard = effect_drop_guard! {
+                    value: (cms_guard, call_id),
+                    cleanup: retire_pending_call as fn((Arc<Self>, u64)),
+                };
+                let exit = match env_task.event_ring.push_async(cap_event).await {
+                    Ok(()) => match env_task.run_cancellable_framed(op_cancel, workflow_eff).await {
+                        Ok(ex) => ex,
+                        Err(mem) => Exit::Fail(map_memory_status(mem)),
+                    },
+                    Err(st) => Exit::Fail(st),
+                };
+                let ev = cms_reply_event_from_exit(&env_task, op_id, trace_hi, trace_lo, exit);
+                let pinned_id = if ev.status == MandrillStatus::Ok.as_i32() {
+                    ev.resource_id
+                } else {
+                    0
+                };
+                let push_ok = matches!(
+                    env_task.run_framed(EventRing::push_effect(ev)).await,
+                    Ok(Exit::Success(()))
+                );
+                if !push_ok && pinned_id > 0 {
+                    let _ = env_task.payloads.release(pinned_id);
+                }
+            },
         );
         if let Err(err) = spawned {
-            self.pending_calls.with(|m| {
-                let _ = m.remove(&call_id);
-            });
+            let _ = self.pending_calls.remove(&call_id);
+            self.env.unregister_op_cancellation(op_id);
             return Err(err);
         }
         Ok(())
@@ -853,7 +955,12 @@ impl CmsState {
         } else if page_title.is_empty() {
             site_name
         } else {
-            format!("{page_title} — {site_name}")
+            let mut buf = String::with_capacity(page_title.len() + site_name.len() + 5);
+            let _ = memory_write! {
+                into: buf,
+                format: format_args!("{page_title} — {site_name}"),
+            };
+            buf
         };
         let inner = body.clone();
         let doc = SharedHtml::from_node(effect_html::elements::doctype(effect_html::html! {
@@ -874,8 +981,65 @@ impl CmsState {
 }
 
 // ---------------------------------------------------------------------------
-// Typed `effect::JsonValue` + `effect::JsonWriter` Helpers (ZERO `serde_json`!)
+// Typed `effect::JsonValue` + Streaming `effect::JsonWriter` Helpers (ZERO `serde_json`!)
 // ---------------------------------------------------------------------------
+
+fn build_registered_resource(
+    kind: &str,
+    singular: String,
+    plural: String,
+    perm_prefix: String,
+    flags: u32,
+    default_page_size: u32,
+    existing_display: Option<effect_cms::definitions::ResourceDisplayDefinition>,
+) -> RegisteredResource {
+    let mut def = effect_cms::definitions::ResourceDefinition {
+        kind: ResourceKind::new(kind),
+        ..Default::default()
+    };
+    if let Some(prev) = existing_display {
+        def.display = prev;
+    }
+    if def.display.list_title_key.is_empty() {
+        def.display.list_title_key.clone_from(&plural);
+    }
+    if def.display.detail_title_key.is_empty() {
+        def.display.detail_title_key.clone_from(&singular);
+    }
+    if def.display.new_title_key.is_empty() {
+        let mut buf = String::with_capacity(4 + singular.len());
+        let _ = memory_write! { into: buf, format: format_args!("New {singular}"), };
+        def.display.new_title_key = buf;
+    }
+    if def.display.edit_title_key.is_empty() {
+        let mut buf = String::with_capacity(5 + singular.len());
+        let _ = memory_write! { into: buf, format: format_args!("Edit {singular}"), };
+        def.display.edit_title_key = buf;
+    }
+    def.actions = SharedList::new(vec![
+        ResourceAction::new("create"),
+        ResourceAction::new("update"),
+        ResourceAction::new("delete"),
+    ]);
+    if (flags & 0b0100) != 0 {
+        def.seo.indexable_list = true;
+        def.seo.indexable_detail = true;
+        def.sitemap.enabled = true;
+        let mut route = String::with_capacity(13 + kind.len());
+        let _ = memory_write! { into: route, format: format_args!("/sitemap-{kind}.xml"), };
+        def.sitemap.route_name = route;
+    }
+    RegisteredResource {
+        definition: def,
+        singular_label: singular,
+        plural_label: plural,
+        permission_prefix: perm_prefix,
+        default_page_size: default_page_size.max(1),
+        form_defaults: Vec::new(),
+        typed_editors: Vec::new(),
+        page_overrides: [None, None, None, None],
+    }
+}
 
 fn cms_reply_event_from_exit(
     env: &MandrillRuntimeEnv,
@@ -909,10 +1073,12 @@ fn cms_reply_event_from_exit(
         },
         Exit::Fail(st) => err_ev(st),
         Exit::Interrupted => err_ev(MandrillStatus::Cancelled),
-        Exit::Die(_) | Exit::FinalizationFailed(_) => err_ev(MandrillStatus::InternalDefect),
+        Exit::Die(d) => err_ev(map_defect_status(&d)),
+        Exit::FinalizationFailed(_) => err_ev(MandrillStatus::InternalDefect),
     }
 }
 
+#[must_use]
 pub fn j_as_obj(v: &JsonValue) -> Option<&JsonValue> {
     v.is_object().then_some(v)
 }
@@ -925,48 +1091,76 @@ pub fn j_for_each_entry(v: &JsonValue, mut f: impl FnMut(&str, &JsonValue)) {
     }
 }
 
-pub fn json_obj(map: BTreeMap<String, JsonValue>) -> JsonValue {
-    JsonValue::Object(map.into_iter().collect())
-}
-
+#[must_use]
 pub fn j_as_arr(v: &JsonValue) -> Option<&[JsonValue]> {
     v.as_array().map(Vec::as_slice)
 }
 
+#[must_use]
 pub fn j_str<'a>(obj: &'a JsonValue, key: &str) -> Option<&'a str> {
     obj.get(key).and_then(JsonValue::as_str)
 }
 
+#[must_use]
+pub fn j_str_or_ref<'a>(obj: &'a JsonValue, key: &str, default: &'a str) -> &'a str {
+    j_str(obj, key).unwrap_or(default)
+}
+
+#[must_use]
 pub fn j_str_or(obj: &JsonValue, key: &str, default: &str) -> String {
     j_str(obj, key).map_or_else(|| default.to_owned(), ToOwned::to_owned)
 }
 
+#[must_use]
 pub fn j_bool(obj: &JsonValue, key: &str) -> Option<bool> {
     obj.get(key).and_then(JsonValue::as_bool)
 }
 
+#[must_use]
 pub fn j_i64(obj: &JsonValue, key: &str) -> Option<i64> {
     obj.get(key).and_then(JsonValue::as_i64)
 }
 
+#[must_use]
 pub fn j_f64(obj: &JsonValue, key: &str) -> Option<f64> {
     obj.get(key).and_then(JsonValue::as_f64)
 }
 
-pub fn write_json_value_to_string(value: &JsonValue) -> BridgeResult<String> {
+/// Stream a JSON document directly through `effect::JsonWriter` (zero intermediate `BTreeMap`/`Vec<JsonValue>`).
+pub fn build_json_string(
+    f: impl FnOnce(&mut JsonWriter) -> Result<(), SchemaIssue>,
+) -> BridgeResult<String> {
     let policy = JsonWriterPolicy {
         bytes: NonZeroUsize::MIN.saturating_add(4 * 1024 * 1024 - 1),
         depth: NonZeroUsize::MIN.saturating_add(63),
     };
     let mut writer = JsonWriter::new(policy);
-    writer
-        .tree(value)
-        .map_err(|_| (MandrillStatus::InternalDefect, "JsonWriter write error"))?;
+    f(&mut writer).map_err(|_| (MandrillStatus::InternalDefect, "JsonWriter write error"))?;
     let bytes = writer
         .finish()
         .map_err(|_| (MandrillStatus::InternalDefect, "JsonWriter finish failed"))?;
     String::from_utf8(bytes)
         .map_err(|_| (MandrillStatus::InternalDefect, "JsonWriter non-UTF-8 output"))
+}
+
+pub fn json_str_field(w: &mut JsonWriter, key: &str, val: &str) -> Result<(), SchemaIssue> {
+    w.property(key)?;
+    w.string(val)
+}
+
+pub fn json_bool_field(w: &mut JsonWriter, key: &str, val: bool) -> Result<(), SchemaIssue> {
+    w.property(key)?;
+    w.boolean(val)
+}
+
+pub fn json_i64_field(w: &mut JsonWriter, key: &str, val: i64) -> Result<(), SchemaIssue> {
+    w.property(key)?;
+    w.i64(val)
+}
+
+pub fn json_usize_field(w: &mut JsonWriter, key: &str, val: usize) -> Result<(), SchemaIssue> {
+    w.property(key)?;
+    w.usize(val)
 }
 
 fn inject_request_meta(
@@ -976,26 +1170,44 @@ fn inject_request_meta(
     csrf_token: &str,
     manage_view: bool,
 ) -> BridgeResult<String> {
-    let mut val = parse_json_value(raw_json, JSON_DEPTH)
-        .unwrap_or_else(|_| json_obj(BTreeMap::new()));
-    if let JsonValue::Object(ref mut map) = val {
-        if !locale.is_empty() && !map.contains_key("locale") {
-            let _ = map.insert("locale".to_owned(), JsonValue::String(locale.to_owned()));
+    let parsed = parse_json_value(raw_json, JSON_DEPTH).ok();
+    build_json_string(|w| {
+        if let Some(JsonValue::Object(map)) = parsed.as_ref() {
+            w.begin_object()?;
+            for (k, v) in map {
+                w.property(k.as_str())?;
+                w.tree(v)?;
+            }
+            if !locale.is_empty() && !map.contains_key("locale") {
+                json_str_field(w, "locale", locale)?;
+            }
+            if !base_path.is_empty() && !map.contains_key("base_path") {
+                json_str_field(w, "base_path", base_path)?;
+            }
+            if !csrf_token.is_empty() && !map.contains_key("csrf_token") {
+                json_str_field(w, "csrf_token", csrf_token)?;
+            }
+            if !map.contains_key("manage_view") {
+                json_bool_field(w, "manage_view", manage_view)?;
+            }
+            w.end_object()
+        } else if let Some(val) = parsed.as_ref() {
+            w.tree(val)
+        } else {
+            w.begin_object()?;
+            if !locale.is_empty() {
+                json_str_field(w, "locale", locale)?;
+            }
+            if !base_path.is_empty() {
+                json_str_field(w, "base_path", base_path)?;
+            }
+            if !csrf_token.is_empty() {
+                json_str_field(w, "csrf_token", csrf_token)?;
+            }
+            json_bool_field(w, "manage_view", manage_view)?;
+            w.end_object()
         }
-        if !base_path.is_empty() && !map.contains_key("base_path") {
-            let _ = map.insert("base_path".to_owned(), JsonValue::String(base_path.to_owned()));
-        }
-        if !csrf_token.is_empty() && !map.contains_key("csrf_token") {
-            let _ = map.insert(
-                "csrf_token".to_owned(),
-                JsonValue::String(csrf_token.to_owned()),
-            );
-        }
-        if !map.contains_key("manage_view") {
-            let _ = map.insert("manage_view".to_owned(), JsonValue::Bool(manage_view));
-        }
-    }
-    write_json_value_to_string(&val)
+    })
 }
 
 const fn page_kind_index(page_kind: u32) -> BridgeResult<usize> {
@@ -1004,7 +1216,10 @@ const fn page_kind_index(page_kind: u32) -> BridgeResult<usize> {
         1 => Ok(1),
         2 => Ok(2),
         3 => Ok(3),
-        _ => Err((MandrillStatus::InvalidArg, "invalid CMS page_kind (expected 0..=3)")),
+        _ => Err((
+            MandrillStatus::InvalidArg,
+            "invalid CMS page_kind (expected 0..=3)",
+        )),
     }
 }
 
@@ -1043,10 +1258,10 @@ unsafe fn parse_field_options(
     ptr: *const crate::abi::MandrillHeaderPair,
     len: usize,
 ) -> BridgeResult<Vec<(String, String)>> {
-    let mut opts = Vec::new();
     if len == 0 || ptr.is_null() {
-        return Ok(opts);
+        return Ok(Vec::new());
     }
+    let mut opts = Vec::with_capacity(len);
     // SAFETY: caller guarantees `ptr..len` is valid.
     let slice = unsafe { core::slice::from_raw_parts(ptr, len) };
     for pair in slice {
@@ -1115,7 +1330,12 @@ unsafe fn parse_form_field_spec(
         name.trim().to_owned()
     };
     let effective_id = if input_id.trim().is_empty() {
-        format!("cms-{kind}-{effective_name}")
+        let mut id_buf = StackFmt::<160>::new();
+        let _ = memory_write! {
+            into: id_buf,
+            format: format_args!("cms-{kind}-{effective_name}"),
+        };
+        id_buf.as_str().to_owned()
     } else {
         input_id.trim().to_owned()
     };
@@ -1147,10 +1367,7 @@ unsafe fn parse_form_field_spec(
     })
 }
 
-fn apply_model_config(
-    def: &mut effect_cms::definitions::ResourceDefinition,
-    obj: &JsonValue,
-) {
+fn apply_model_config(def: &mut effect_cms::definitions::ResourceDefinition, obj: &JsonValue) {
     if let Some(rm) = j_str(obj, "management_route_mode") {
         def.management_route_mode = ResourceManagementRouteMode::new(rm);
     }
@@ -1220,12 +1437,12 @@ fn apply_display_dashboard_routes(
                 .iter()
                 .filter_map(j_as_obj)
                 .map(|m| ResourceDashboardSectionDefinition {
-                    key: ResourceSectionKey::new(j_str_or(m, "key", "metrics")),
-                    title_key: j_str_or(m, "title_key", &j_str_or(m, "title", "")),
+                    key: ResourceSectionKey::new(j_str_or_ref(m, "key", "metrics")),
+                    title_key: j_str_or(m, "title_key", j_str_or_ref(m, "title", "")),
                     description_key: j_str_or(
                         m,
                         "description_key",
-                        &j_str_or(m, "description", ""),
+                        j_str_or_ref(m, "description", ""),
                     ),
                 })
                 .collect();
@@ -1236,10 +1453,10 @@ fn apply_display_dashboard_routes(
                 .iter()
                 .filter_map(j_as_obj)
                 .map(|m| ResourceDashboardActionDefinition {
-                    location: DashboardActionLocation::new(j_str_or(m, "location", "header")),
-                    label_key: j_str_or(m, "label_key", &j_str_or(m, "label", "")),
+                    location: DashboardActionLocation::new(j_str_or_ref(m, "location", "header")),
+                    label_key: j_str_or(m, "label_key", j_str_or_ref(m, "label", "")),
                     icon: j_str_or(m, "icon", ""),
-                    route_slot: ResourceRouteSlot::new(j_str_or(m, "route_slot", "")),
+                    route_slot: ResourceRouteSlot::new(j_str_or_ref(m, "route_slot", "")),
                     route_name: j_str_or(m, "route_name", ""),
                     filters: SharedList::default(),
                 })
@@ -1274,7 +1491,7 @@ fn apply_list_and_detail_config(
                         })
                         .or_else(|| {
                             j_as_obj(v).map(|_| ResourceListSectionDefinition {
-                                key: ResourceSectionKey::new(j_str_or(v, "key", "results")),
+                                key: ResourceSectionKey::new(j_str_or_ref(v, "key", "results")),
                                 title_key: j_str_or(v, "title", ""),
                                 description_key: j_str_or(v, "description", ""),
                             })
@@ -1295,17 +1512,17 @@ fn apply_list_and_detail_config(
                     arr.iter()
                         .filter_map(j_as_obj)
                         .map(|f| {
-                            let k = j_str_or(f, "key", "");
+                            let k = j_str_or_ref(f, "key", "");
                             ResourceDetailFieldDefinition {
-                                key: ResourceFieldKey::new(k.as_str()),
-                                name: j_str_or(f, "name", &k),
-                                label_key: j_str_or(f, "label", &k),
+                                key: ResourceFieldKey::new(k),
+                                name: j_str_or(f, "name", k),
+                                label_key: j_str_or(f, "label", k),
                             }
                         })
                         .collect::<Vec<_>>()
                 });
                 ResourceDetailSectionDefinition {
-                    key: ResourceSectionKey::new(j_str_or(m, "key", "overview")),
+                    key: ResourceSectionKey::new(j_str_or_ref(m, "key", "overview")),
                     title_key: j_str_or(m, "title", ""),
                     description_key: j_str_or(m, "description", ""),
                     fields: SharedList::new(fields),
@@ -1325,7 +1542,7 @@ fn apply_filters_actions_widgets(
             .iter()
             .filter_map(j_as_obj)
             .map(|m| {
-                let key = j_str_or(m, "key", "");
+                let key = j_str_or_ref(m, "key", "");
                 let allowed = m.get("allowed").and_then(j_as_arr).map_or_default(|a| {
                     a.iter()
                         .filter_map(|v| v.as_str().map(ResourceFilterValue::new))
@@ -1335,19 +1552,19 @@ fn apply_filters_actions_widgets(
                     a.iter()
                         .filter_map(j_as_obj)
                         .map(|o| {
-                            let val = j_str_or(o, "value", "");
+                            let val = j_str_or_ref(o, "value", "");
                             ResourceFilterOptionDefinition {
-                                value: ResourceFilterValue::new(val.as_str()),
-                                label_key: j_str_or(o, "label", &val),
+                                value: ResourceFilterValue::new(val),
+                                label_key: j_str_or(o, "label", val),
                             }
                         })
                         .collect::<Vec<_>>()
                 });
                 ResourceFilterDefinition {
-                    key: ResourceFilterKey::new(key.as_str()),
-                    param: j_str_or(m, "param", &key),
-                    mode: ResourceFilterMode::new(j_str_or(m, "mode", "single")),
-                    label_key: j_str_or(m, "label", &key),
+                    key: ResourceFilterKey::new(key),
+                    param: j_str_or(m, "param", key),
+                    mode: ResourceFilterMode::new(j_str_or_ref(m, "mode", "single")),
+                    label_key: j_str_or(m, "label", key),
                     allowed: SharedList::new(allowed),
                     options: SharedList::new(options),
                     ..Default::default()
@@ -1424,8 +1641,8 @@ fn parse_relation_def(m: &JsonValue) -> ResourceRelationDefinition {
         arr.iter()
             .filter_map(j_as_obj)
             .map(|k| ResourceRelationKeyDefinition {
-                source: ResourceFieldKey::new(j_str_or(k, "source", "id")),
-                target: ResourceFieldKey::new(j_str_or(k, "target", "id")),
+                source: ResourceFieldKey::new(j_str_or_ref(k, "source", "id")),
+                target: ResourceFieldKey::new(j_str_or_ref(k, "target", "id")),
                 r#type: j_str_or(k, "type", "string"),
             })
             .collect()
@@ -1440,7 +1657,7 @@ fn parse_relation_def(m: &JsonValue) -> ResourceRelationDefinition {
             .map(|t| ResourceRelationTargetDefinition {
                 scope: j_str_or(t, "scope", ""),
                 tag: j_str_or(t, "tag", ""),
-                target: ResourceKind::new(j_str_or(t, "target", "")),
+                target: ResourceKind::new(j_str_or_ref(t, "target", "")),
                 keys: t
                     .get("keys")
                     .and_then(j_as_arr)
@@ -1452,8 +1669,8 @@ fn parse_relation_def(m: &JsonValue) -> ResourceRelationDefinition {
         ResourceRelationEditorDefinition {
             control: j_str_or(e, "control", ""),
             save_mode: j_str_or(e, "save_mode", "patch"),
-            label_field: ResourceFieldKey::new(j_str_or(e, "label_field", "")),
-            order_field: ResourceFieldKey::new(j_str_or(e, "order_field", "")),
+            label_field: ResourceFieldKey::new(j_str_or_ref(e, "label_field", "")),
+            order_field: ResourceFieldKey::new(j_str_or_ref(e, "order_field", "")),
             minimum: j_i64(e, "minimum"),
             maximum: j_i64(e, "maximum"),
             ..Default::default()
@@ -1479,8 +1696,8 @@ fn parse_relation_def(m: &JsonValue) -> ResourceRelationDefinition {
     ResourceRelationDefinition {
         name: j_str_or(m, "name", ""),
         cardinality: j_str_or(m, "cardinality", "many_to_many"),
-        target: ResourceKind::new(j_str_or(m, "target", "")),
-        discriminator: ResourceFieldKey::new(j_str_or(m, "discriminator", "")),
+        target: ResourceKind::new(j_str_or_ref(m, "target", "")),
+        discriminator: ResourceFieldKey::new(j_str_or_ref(m, "discriminator", "")),
         targets,
         keys,
         operations,

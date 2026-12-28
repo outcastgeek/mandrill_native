@@ -521,6 +521,7 @@
    #:test-run-effect
    #:test-recent-logs
    #:test-inflight-ops
+   #:test-inflight-fibers
    #:request!
    #:get!
    #:post!
@@ -857,6 +858,7 @@
    #:test-run-effect
    #:test-recent-logs
    #:test-inflight-ops
+   #:test-inflight-fibers
    #:request!
    #:get!
    #:post!
@@ -879,6 +881,7 @@
    #:test-run-effect
    #:test-recent-logs
    #:test-inflight-ops
+   #:test-inflight-fibers
    #:request!
    #:get!
    #:post!

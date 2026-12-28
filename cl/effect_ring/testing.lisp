@@ -198,6 +198,12 @@
 (defmethod effect-ring:test-inflight-ops ((client ring-test-client))
   (effect-ring:test-run-effect client (coalton:call-coalton-function effect-ring::%ring-inflight-ops)))
 
+(defgeneric effect-ring:test-inflight-fibers (client)
+  (:documentation "Snapshot active CL cooperative fiber tasks (`eff:inflight-fibers`) on `client`'s scheduler."))
+
+(defmethod effect-ring:test-inflight-fibers ((client ring-test-client))
+  (effect-ring:test-run-effect client (coalton:call-coalton-function effect-ring::%ring-inflight-fibers)))
+
 (defun effect-ring:request! (client method path-or-route &key (query "") headers (body "")
                                                               request-transform-fn)
   "Inject a zero-port synthetic HTTP request through Rust Layer-1 `Pipeline` and `client`'s

@@ -4,20 +4,25 @@
 //!   backed by `PreparedCmsMemory::validation_results()` in `REGION_CMS`, preserving ALL issues.
 //! - `cms_execute_command_checked`: W7 `execute_resource_mutation` enforcing validation-before-mutation
 //!   and pre-cancellation (0 command executor invocations on validation failure or cancellation).
-//! - `cms_validate_relations_v2` & `cms_validate_relation_rows_via_service`: W20 `RelationValidationService`.
+//! - `cms_validate_relations_v2`: W20 `RelationValidationService`.
 //! - `cms_mutate_relations`: W20 -> W21 `RelationValidationService` -> `RelationMutationService`.
 //! - `cms_form_evaluate`: W5 `forms::Service::rehydrate` + multi-issue validation + CSRF + optional HTML.
 
 use super::platform::{CmsBridgeError, build_definition_services};
 use super::{
-    JSON_DEPTH, RegisteredResource, j_as_arr, j_as_obj, j_bool, j_for_each_entry, j_i64, j_str_or,
-    json_obj, render, write_json_value_to_string,
+    JSON_DEPTH, RegisteredResource, build_json_string, j_as_arr, j_as_obj, j_bool,
+    j_for_each_entry, j_i64, j_str, j_str_or, j_str_or_ref, json_bool_field, json_i64_field,
+    json_str_field, json_usize_field, render,
 };
 use crate::abi::MandrillStatus;
 use crate::effect_ops::parse_json_value;
+use crate::event_ring::StackFmt;
 use crate::ffi::{BridgeResult, map_memory_status};
 use crate::runtime::{MandrillRuntimeEnv, MandrillRuntimeInner};
-use effect::{AtomicRef, Exit, JsonValue, effect, effect_fail, effect_from_result, effect_sync};
+use effect::{
+    AtomicRef, Exit, JsonValue, JsonWriter, SchemaIssue, effect, effect_fail, effect_from_result,
+    effect_sync, memory_write,
+};
 use effect_cms::CMSRequestContext;
 use effect_cms::commands::{
     CommandInput, InputBytes, MutationResult, ResourceCommandBindings, ResourceCommandExecutor,
@@ -56,7 +61,7 @@ use effect_cms::validation::{
 };
 use effect_html::security::is_safe_url;
 use effect_server::Request;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -70,15 +75,17 @@ fn encode_form_pairs(values_obj: Option<&JsonValue>) -> String {
     };
     let mut qv: QueryValues = BTreeMap::new();
     j_for_each_entry(map, |k, v| {
-        let text = match v {
-            JsonValue::String(s) => s.clone(),
-            JsonValue::Bool(b) => b.to_string(),
-            JsonValue::Number(n) => n.to_string(),
-            JsonValue::Null | JsonValue::Array(_) | JsonValue::Object(_) => String::new(),
+        let entry = match v {
+            JsonValue::String(s) => InputBytes::from(s.as_str()),
+            JsonValue::Bool(b) => InputBytes::from(if *b { "true" } else { "false" }),
+            JsonValue::Number(n) => {
+                let mut nbuf = StackFmt::<48>::new();
+                let _ = memory_write! { into: nbuf, format: format_args!("{n}"), };
+                InputBytes::from(nbuf.as_str())
+            }
+            JsonValue::Null | JsonValue::Array(_) | JsonValue::Object(_) => InputBytes::from(""),
         };
-        qv.entry(InputBytes::from(k))
-            .or_default()
-            .push(InputBytes::from(text));
+        qv.entry(InputBytes::from(k)).or_default().push(entry);
     });
     let encoded = append_encoded_query("", &qv);
     encoded.strip_prefix('?').unwrap_or(&encoded).to_owned()
@@ -90,10 +97,14 @@ fn build_form_post_request(
     values_obj: Option<&JsonValue>,
     cancelled: bool,
 ) -> BridgeResult<Request> {
-    let mut uri = format!("/admin/cms/{kind}");
+    let mut uri = String::with_capacity(11 + kind.len());
+    let _ = memory_write! { into: uri, format: format_args!("/admin/cms/{kind}"), };
     if !record_id.trim().is_empty() {
         let mut qv: QueryValues = BTreeMap::new();
-        let _ = qv.insert(InputBytes::from("id"), vec![InputBytes::from(record_id.trim())]);
+        let _ = qv.insert(
+            InputBytes::from("id"),
+            vec![InputBytes::from(record_id.trim())],
+        );
         uri = append_encoded_query(&uri, &qv);
     }
     let body = encode_form_pairs(values_obj);
@@ -102,9 +113,18 @@ fn build_form_post_request(
         .uri(&uri)
         .header("content-type", "application/x-www-form-urlencoded")
         .body(effect_server::native::axum::body::Body::from(body))
-        .map_err(|_| (MandrillStatus::InvalidArg, "invalid synthetic CMS form request"))?;
-    let cancel = effect::Cancellation::try_new()
-        .map_err(|_| (MandrillStatus::InternalDefect, "cancellation allocation failed"))?;
+        .map_err(|_| {
+            (
+                MandrillStatus::InvalidArg,
+                "invalid synthetic CMS form request",
+            )
+        })?;
+    let cancel = effect::Cancellation::try_new().map_err(|_| {
+        (
+            MandrillStatus::InternalDefect,
+            "cancellation allocation failed",
+        )
+    })?;
     if cancelled {
         let _ = cancel.request();
     }
@@ -116,8 +136,12 @@ fn make_field_issue(
     section_key: &str,
     fd: &effect_cms::definitions::ResourceFormFieldDefinition,
     code: &str,
-    message: String,
+    suffix: &str,
 ) -> ValidationIssue {
+    let mut msg_key = StackFmt::<96>::new();
+    let _ = memory_write! { into: msg_key, format: format_args!("validation.{code}"), };
+    let mut msg = StackFmt::<160>::new();
+    let _ = memory_write! { into: msg, format: format_args!("{} {suffix}", fd.name), };
     ValidationIssue {
         code: ValidationIssueCode::new(code),
         source: ValidationIssueSource::new(VALIDATION_ISSUE_SOURCE_MANUAL),
@@ -127,9 +151,9 @@ fn make_field_issue(
         field_id: fd.input_id.clone(),
         field_key: fd.key.as_str().to_owned(),
         section_key: section_key.to_owned(),
-        message_key: format!("validation.{code}"),
+        message_key: msg_key.as_str().to_owned(),
         args: BTreeMap::new(),
-        message,
+        message: msg.as_str().to_owned(),
     }
 }
 
@@ -138,30 +162,34 @@ fn collect_resource_field_issues(
     values: &BTreeMap<InputBytes, InputBytes>,
 ) -> Vec<ValidationIssue> {
     let mut issues = Vec::new();
-    for sec in rec.definition.form.sections.to_vec() {
-        let sk = sec.key.as_str();
-        for fd in sec.fields.to_vec() {
-            let raw = values
-                .get(fd.name.as_bytes())
-                .or_else(|| values.get(fd.key.as_str().as_bytes()))
-                .and_then(|v| v.to_str().ok())
-                .unwrap_or("")
-                .trim();
-            if fd.required && raw.is_empty() {
-                issues.push(make_field_issue(
-                    sk,
-                    &fd,
-                    VALIDATION_ISSUE_REQUIRED,
-                    format!("{} is required", fd.name),
-                ));
-                continue;
-            }
-            if raw.is_empty() {
-                continue;
-            }
-            validate_non_empty_field_value(rec, sk, &fd, raw, &mut issues);
+    rec.definition.form.sections.with(|secs| {
+        for sec in secs {
+            let sk = sec.key.as_str();
+            sec.fields.with(|flds| {
+                for fd in flds {
+                    let raw = values
+                        .get(fd.name.as_bytes())
+                        .or_else(|| values.get(fd.key.as_str().as_bytes()))
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("")
+                        .trim();
+                    if fd.required && raw.is_empty() {
+                        issues.push(make_field_issue(
+                            sk,
+                            fd,
+                            VALIDATION_ISSUE_REQUIRED,
+                            "is required",
+                        ));
+                        continue;
+                    }
+                    if raw.is_empty() {
+                        continue;
+                    }
+                    validate_non_empty_field_value(rec, sk, fd, raw, &mut issues);
+                }
+            });
         }
-    }
+    });
     issues
 }
 
@@ -172,7 +200,7 @@ fn validate_non_empty_field_value(
     raw: &str,
     issues: &mut Vec<ValidationIssue>,
 ) {
-    if let Some(extras) = rec.form_defaults.get(&fd.name)
+    if let Some(extras) = rec.form_default(&fd.name)
         && !extras.options.is_empty()
         && !extras.options.iter().any(|(ov, _)| ov == raw)
     {
@@ -180,7 +208,7 @@ fn validate_non_empty_field_value(
             sk,
             fd,
             VALIDATION_ISSUE_INVALID_OPTION,
-            format!("{} has an invalid option", fd.name),
+            "has an invalid option",
         ));
     }
     match fd.kind.as_str() {
@@ -188,19 +216,19 @@ fn validate_non_empty_field_value(
             sk,
             fd,
             VALIDATION_ISSUE_INVALID_URL,
-            format!("{} must be a safe URL", fd.name),
+            "must be a safe URL",
         )),
         "duration" if parse_duration_minutes(raw).is_none() => issues.push(make_field_issue(
             sk,
             fd,
             VALIDATION_ISSUE_INVALID_DURATION,
-            format!("{} must be a valid duration", fd.name),
+            "must be a valid duration",
         )),
         "timezone" if TemporalZone::iana(raw).is_none() => issues.push(make_field_issue(
             sk,
             fd,
             VALIDATION_ISSUE_INVALID_TIMEZONE,
-            format!("{} must be a valid IANA timezone", fd.name),
+            "must be a valid IANA timezone",
         )),
         "datetime" => {
             let (_, _, code) = normalize_date_time_form_values(raw, "UTC");
@@ -209,7 +237,7 @@ fn validate_non_empty_field_value(
                     sk,
                     fd,
                     VALIDATION_ISSUE_INVALID_DATETIME,
-                    format!("{} must be a valid date-time", fd.name),
+                    "must be a valid date-time",
                 ));
             }
         }
@@ -242,56 +270,58 @@ fn build_multi_issue_validator(
     })
 }
 
-fn validation_issue_to_json(issue: &ValidationIssue) -> JsonValue {
-    let mut o = BTreeMap::new();
-    let _ = o.insert("code".to_owned(), JsonValue::String(issue.code.as_str().to_owned()));
-    let _ = o.insert("source".to_owned(), JsonValue::String(issue.source.as_str().to_owned()));
-    let _ = o.insert("scope".to_owned(), JsonValue::String(issue.scope.as_str().to_owned()));
-    let _ = o.insert("path".to_owned(), JsonValue::String(issue.path.clone()));
-    let _ = o.insert("field".to_owned(), JsonValue::String(issue.field.clone()));
-    let _ = o.insert("field_id".to_owned(), JsonValue::String(issue.field_id.clone()));
-    let _ = o.insert("field_key".to_owned(), JsonValue::String(issue.field_key.clone()));
-    let _ = o.insert("section_key".to_owned(), JsonValue::String(issue.section_key.clone()));
-    let _ = o.insert("message_key".to_owned(), JsonValue::String(issue.message_key.clone()));
-    let _ = o.insert("message".to_owned(), JsonValue::String(issue.message.clone()));
-    json_obj(o)
+fn write_validation_issue_json(
+    w: &mut JsonWriter,
+    issue: &ValidationIssue,
+) -> Result<(), SchemaIssue> {
+    w.begin_object()?;
+    json_str_field(w, "code", issue.code.as_str())?;
+    json_str_field(w, "source", issue.source.as_str())?;
+    json_str_field(w, "scope", issue.scope.as_str())?;
+    json_str_field(w, "path", &issue.path)?;
+    json_str_field(w, "field", &issue.field)?;
+    json_str_field(w, "field_id", &issue.field_id)?;
+    json_str_field(w, "field_key", &issue.field_key)?;
+    json_str_field(w, "section_key", &issue.section_key)?;
+    json_str_field(w, "message_key", &issue.message_key)?;
+    json_str_field(w, "message", &issue.message)?;
+    w.end_object()
 }
 
-fn prepared_validation_result_to_json(res: &PreparedValidationResult, valid: bool) -> JsonValue {
-    let issues: Vec<JsonValue> = res
-        .issues()
-        .map(|iss| {
-            let mut o = BTreeMap::new();
-            let _ = o.insert("code".to_owned(), JsonValue::String(iss.code.to_owned()));
-            let _ = o.insert("source".to_owned(), JsonValue::String(iss.source.to_owned()));
-            let _ = o.insert("scope".to_owned(), JsonValue::String(iss.scope.to_owned()));
-            let _ = o.insert("path".to_owned(), JsonValue::String(iss.path.to_owned()));
-            let _ = o.insert("field".to_owned(), JsonValue::String(iss.field.to_owned()));
-            let _ = o.insert("field_id".to_owned(), JsonValue::String(iss.field_id.to_owned()));
-            let _ = o.insert("field_key".to_owned(), JsonValue::String(iss.field_key.to_owned()));
-            let _ = o.insert("section_key".to_owned(), JsonValue::String(iss.section_key.to_owned()));
-            let _ = o.insert("message_key".to_owned(), JsonValue::String(iss.message_key.to_owned()));
-            let _ = o.insert("message".to_owned(), JsonValue::String(iss.message.to_owned()));
-            json_obj(o)
-        })
-        .collect();
-    let mut root = BTreeMap::new();
-    let _ = root.insert("valid".to_owned(), JsonValue::Bool(valid));
-    let _ = root.insert("action".to_owned(), JsonValue::String(res.action().to_owned()));
-    let _ = root.insert("code".to_owned(), JsonValue::String(res.code().to_owned()));
-    let _ = root.insert("message".to_owned(), JsonValue::String(res.message().to_owned()));
-    let _ = root.insert("http_status".to_owned(), JsonValue::from(if valid { 200 } else { 422 }));
-    let _ = root.insert("submit_disabled".to_owned(), JsonValue::Bool(res.submit_disabled));
-    let _ = root.insert(
-        "requires_rehydrate".to_owned(),
-        JsonValue::Bool(res.requires_rehydrate),
-    );
-    let _ = root.insert(
-        "issue_count".to_owned(),
-        JsonValue::from(i64::try_from(issues.len()).unwrap_or(i64::MAX)),
-    );
-    let _ = root.insert("issues".to_owned(), JsonValue::Array(issues));
-    json_obj(root)
+fn serialize_prepared_validation_result(
+    res: &PreparedValidationResult,
+    valid: bool,
+) -> BridgeResult<String> {
+    let issue_count = res.issues().count();
+    build_json_string(|w| {
+        w.begin_object()?;
+        json_bool_field(w, "valid", valid)?;
+        json_str_field(w, "action", res.action())?;
+        json_str_field(w, "code", res.code())?;
+        json_str_field(w, "message", res.message())?;
+        json_i64_field(w, "http_status", if valid { 200 } else { 422 })?;
+        json_bool_field(w, "submit_disabled", res.submit_disabled)?;
+        json_bool_field(w, "requires_rehydrate", res.requires_rehydrate)?;
+        json_usize_field(w, "issue_count", issue_count)?;
+        w.property("issues")?;
+        w.begin_array()?;
+        for iss in res.issues() {
+            w.begin_object()?;
+            json_str_field(w, "code", iss.code)?;
+            json_str_field(w, "source", iss.source)?;
+            json_str_field(w, "scope", iss.scope)?;
+            json_str_field(w, "path", iss.path)?;
+            json_str_field(w, "field", iss.field)?;
+            json_str_field(w, "field_id", iss.field_id)?;
+            json_str_field(w, "field_key", iss.field_key)?;
+            json_str_field(w, "section_key", iss.section_key)?;
+            json_str_field(w, "message_key", iss.message_key)?;
+            json_str_field(w, "message", iss.message)?;
+            w.end_object()?;
+        }
+        w.end_array()?;
+        w.end_object()
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -309,16 +339,21 @@ pub fn cms_validate_action_multi(
     let rec = rt.cms.lookup_resource(kind)?;
     let parsed = parse_json_value(payload_json, JSON_DEPTH)
         .map_err(|st| (st, "invalid action validation payload JSON"))?;
-    let obj = j_as_obj(&parsed).ok_or((MandrillStatus::InvalidArg, "payload must be JSON object"))?;
-    let record_id = j_str_or(obj, "record_id", &j_str_or(obj, "id", ""));
+    let obj =
+        j_as_obj(&parsed).ok_or((MandrillStatus::InvalidArg, "payload must be JSON object"))?;
+    let record_id = j_str_or_ref(obj, "record_id", j_str_or_ref(obj, "id", ""));
     let values_obj = obj.get("values").and_then(j_as_obj).or(Some(obj));
     let cancelled = j_bool(obj, "cancelled").unwrap_or(false);
-    let req = build_form_post_request(kind, &record_id, values_obj, cancelled)?;
+    let req = build_form_post_request(kind, record_id, values_obj, cancelled)?;
 
     let rk = ResourceKind::new(kind);
     let ra = ResourceAction::new(action);
     let bindings = Bindings::default();
-    bindings.set(rk.clone(), ra.clone(), Some(build_multi_issue_validator(rec)));
+    bindings.set(
+        rk.clone(),
+        ra.clone(),
+        Some(build_multi_issue_validator(rec)),
+    );
     let cfg = rt.cms.platform_config();
     let services = build_definition_services(
         rt.cms.all_definitions(),
@@ -332,21 +367,24 @@ pub fn cms_validate_action_multi(
     let eff = services
         .validation
         .validate_action_input_prepared(Some(&req), &rk, &ra, results_pool);
-    let exit = rt
-        .env
-        .block_on_framed(&eff)
-        .map_err(|e| (map_memory_status(e), "ActionValidationService execution refused"))?;
+    let exit = rt.env.block_on_framed(&eff).map_err(|e| {
+        (
+            map_memory_status(e),
+            "ActionValidationService execution refused",
+        )
+    })?;
     match exit {
         Exit::Success(PreparedActionValidationOutcome::Accepted { result, .. }) => {
-            write_json_value_to_string(&prepared_validation_result_to_json(&result, true))
+            serialize_prepared_validation_result(&result, true)
         }
         Exit::Success(
             PreparedActionValidationOutcome::Rejected { result, .. }
             | PreparedActionValidationOutcome::Stopped { result, .. },
-        ) => write_json_value_to_string(&prepared_validation_result_to_json(&result, false)),
-        Exit::Fail(PreparedActionValidationError::Memory(mem)) => {
-            Err((map_memory_status(mem), "REGION_CMS validation results pool refused"))
-        }
+        ) => serialize_prepared_validation_result(&result, false),
+        Exit::Fail(PreparedActionValidationError::Memory(mem)) => Err((
+            map_memory_status(mem),
+            "REGION_CMS validation results pool refused",
+        )),
         Exit::Fail(PreparedActionValidationError::Validation(_)) => {
             Err((MandrillStatus::InvalidArg, "action validation failed"))
         }
@@ -361,22 +399,23 @@ pub fn cms_validate_action_multi(
 // 2. W7 Checked Command Execution (`execute_resource_mutation`)
 // ---------------------------------------------------------------------------
 
-fn validation_result_summary_json(vr: &ValidationResult) -> JsonValue {
-    let issues: Vec<JsonValue> = vr.issues.iter().map(validation_issue_to_json).collect();
-    let mut o = BTreeMap::new();
-    let _ = o.insert("code".to_owned(), JsonValue::String(vr.code.as_str().to_owned()));
-    let _ = o.insert("message".to_owned(), JsonValue::String(vr.message.clone()));
-    let _ = o.insert("submit_disabled".to_owned(), JsonValue::Bool(vr.submit_disabled));
-    let _ = o.insert(
-        "requires_rehydrate".to_owned(),
-        JsonValue::Bool(vr.requires_rehydrate),
-    );
-    let _ = o.insert(
-        "issue_count".to_owned(),
-        JsonValue::from(i64::try_from(issues.len()).unwrap_or(i64::MAX)),
-    );
-    let _ = o.insert("issues".to_owned(), JsonValue::Array(issues));
-    json_obj(o)
+fn write_validation_result_summary_json(
+    w: &mut JsonWriter,
+    vr: &ValidationResult,
+) -> Result<(), SchemaIssue> {
+    w.begin_object()?;
+    json_str_field(w, "code", vr.code.as_str())?;
+    json_str_field(w, "message", &vr.message)?;
+    json_bool_field(w, "submit_disabled", vr.submit_disabled)?;
+    json_bool_field(w, "requires_rehydrate", vr.requires_rehydrate)?;
+    json_usize_field(w, "issue_count", vr.issues.len())?;
+    w.property("issues")?;
+    w.begin_array()?;
+    for iss in &vr.issues {
+        write_validation_issue_json(w, iss)?;
+    }
+    w.end_array()?;
+    w.end_object()
 }
 
 fn serialize_command_outcome(
@@ -388,25 +427,19 @@ fn serialize_command_outcome(
     redirect_route: &str,
     validation: &ValidationResult,
 ) -> BridgeResult<String> {
-    let mut root = BTreeMap::new();
-    let _ = root.insert("outcome".to_owned(), JsonValue::String(outcome.to_owned()));
-    let _ = root.insert("http_status".to_owned(), JsonValue::from(http_status));
-    let _ = root.insert(
-        "command_calls".to_owned(),
-        JsonValue::from(i64::try_from(exec_calls).unwrap_or(i64::MAX)),
-    );
-    let _ = root.insert(
-        "executor_calls".to_owned(),
-        JsonValue::from(i64::try_from(exec_calls).unwrap_or(i64::MAX)),
-    );
-    let _ = root.insert("kind".to_owned(), JsonValue::String(kind.to_owned()));
-    let _ = root.insert("action".to_owned(), JsonValue::String(action.to_owned()));
-    let _ = root.insert(
-        "redirect_route".to_owned(),
-        JsonValue::String(redirect_route.to_owned()),
-    );
-    let _ = root.insert("validation".to_owned(), validation_result_summary_json(validation));
-    write_json_value_to_string(&json_obj(root))
+    build_json_string(|w| {
+        w.begin_object()?;
+        json_str_field(w, "outcome", outcome)?;
+        json_i64_field(w, "http_status", http_status)?;
+        json_usize_field(w, "command_calls", exec_calls)?;
+        json_usize_field(w, "executor_calls", exec_calls)?;
+        json_str_field(w, "kind", kind)?;
+        json_str_field(w, "action", action)?;
+        json_str_field(w, "redirect_route", redirect_route)?;
+        w.property("validation")?;
+        write_validation_result_summary_json(w, validation)?;
+        w.end_object()
+    })
 }
 
 fn make_counting_command_executor(
@@ -445,17 +478,29 @@ pub fn cms_execute_command_checked(
     let rec = rt.cms.lookup_resource(kind)?;
     let parsed = parse_json_value(payload_json, JSON_DEPTH)
         .map_err(|st| (st, "invalid command payload JSON"))?;
-    let obj = j_as_obj(&parsed).ok_or((MandrillStatus::InvalidArg, "payload must be JSON object"))?;
-    let record_id = j_str_or(obj, "record_id", &j_str_or(obj, "id", ""));
-    let redirect = j_str_or(obj, "redirect_route", &format!("/admin/cms/{kind}"));
+    let obj =
+        j_as_obj(&parsed).ok_or((MandrillStatus::InvalidArg, "payload must be JSON object"))?;
+    let record_id = j_str_or_ref(obj, "record_id", j_str_or_ref(obj, "id", ""));
+    let redirect = j_str(obj, "redirect_route").map_or_else(
+        || {
+            let mut s = String::with_capacity(11 + kind.len());
+            let _ = memory_write! { into: s, format: format_args!("/admin/cms/{kind}"), };
+            s
+        },
+        ToOwned::to_owned,
+    );
     let values_obj = obj.get("values").and_then(j_as_obj).or(Some(obj));
     let cancelled = j_bool(obj, "cancelled").unwrap_or(false);
-    let req = build_form_post_request(kind, &record_id, values_obj, cancelled)?;
+    let req = build_form_post_request(kind, record_id, values_obj, cancelled)?;
 
     let rk = ResourceKind::new(kind);
     let ra = ResourceAction::new(action);
     let val_bindings = Bindings::default();
-    val_bindings.set(rk.clone(), ra.clone(), Some(build_multi_issue_validator(rec)));
+    val_bindings.set(
+        rk.clone(),
+        ra.clone(),
+        Some(build_multi_issue_validator(rec)),
+    );
     let exec_count = Arc::new(AtomicUsize::new(0));
     let cmd_bindings = ResourceCommandBindings::default();
     cmd_bindings.set(
@@ -482,7 +527,15 @@ pub fn cms_execute_command_checked(
             let route = applied
                 .result()
                 .map_or(redirect.as_str(), |r| r.redirect_route.as_str());
-            serialize_command_outcome("applied", 200, calls, kind, action, route, applied.validation())
+            serialize_command_outcome(
+                "applied",
+                200,
+                calls,
+                kind,
+                action,
+                route,
+                applied.validation(),
+            )
         }
         Exit::Fail(MutationFailure::Rejected(rej)) => {
             let (label, code) = if req.cancellation().is_requested() {
@@ -504,9 +557,10 @@ pub fn cms_execute_command_checked(
             );
             serialize_command_outcome("cancelled", 499, calls, kind, action, "", &vr)
         }
-        Exit::Die(_) | Exit::FinalizationFailed(_) => {
-            Err((MandrillStatus::InternalDefect, "execute_resource_mutation defect"))
-        }
+        Exit::Die(_) | Exit::FinalizationFailed(_) => Err((
+            MandrillStatus::InternalDefect,
+            "execute_resource_mutation defect",
+        )),
     }
 }
 
@@ -526,29 +580,35 @@ fn parse_one_relation_row(
     desc: &effect_cms::definitions::ResourceRelationDescriptor,
     parse_issues: &mut Vec<RelationRowIssue>,
 ) -> Option<RelationRowInput> {
+    let mut default_row = StackFmt::<32>::new();
+    let _ = memory_write! { into: default_row, format: format_args!("row-{idx}"), };
     let Some(rm) = j_as_obj(item) else {
+        let mut msg = StackFmt::<48>::new();
+        let _ = memory_write! { into: msg, format: format_args!("row {idx}: must be object"), };
         parse_issues.push(RelationRowIssue {
-            row: format!("row-{idx}"),
+            row: default_row.as_str().to_owned(),
             field: ResourceFieldKey::default(),
             code: "invalid_row".to_owned(),
-            message: format!("row {idx}: must be object"),
+            message: msg.as_str().to_owned(),
         });
         return None;
     };
-    let key = j_str_or(rm, "key", &format!("row-{idx}"));
+    let key = j_str_or(rm, "key", default_row.as_str());
     let row_op = j_str_or(rm, "operation", "");
-    let tok = j_str_or(rm, "selection", "");
+    let tok = j_str_or_ref(rm, "selection", "");
     let selection = if tok.trim().is_empty() {
         RelationSelection::default()
     } else {
-        match parse_relation_selection(desc, &tok) {
+        match parse_relation_selection(desc, tok) {
             Ok(sel) => sel,
             Err(e) => {
+                let mut msg = StackFmt::<160>::new();
+                let _ = memory_write! { into: msg, format: format_args!("row {idx}: {e}"), };
                 parse_issues.push(RelationRowIssue {
                     row: key.clone(),
                     field: ResourceFieldKey::new("selection"),
                     code: "invalid_target".to_owned(),
-                    message: format!("row {idx}: {e}"),
+                    message: msg.as_str().to_owned(),
                 });
                 RelationSelection::default()
             }
@@ -613,13 +673,19 @@ fn normalize_relation_def(def: &ResourceRelationDefinition) -> ResourceRelationD
             r#type: "string".to_owned(),
         });
     }
-    let mut seen: BTreeSet<String> = BTreeSet::new();
-    let mut ops = Vec::new();
+    let mut seen: [&'static str; 8] = [""; 8];
+    let mut seen_len = 0usize;
+    let mut ops = Vec::with_capacity(8);
     for raw in &out.operations {
-        if let Some(norm) = normalize_relation_op(raw)
-            && seen.insert(norm.to_owned())
-        {
-            ops.push(norm.to_owned());
+        if let Some(norm) = normalize_relation_op(raw) {
+            let prefix = seen.get(..seen_len).unwrap_or(&[]);
+            if !prefix.contains(&norm) {
+                if let Some(slot) = seen.get_mut(seen_len) {
+                    *slot = norm;
+                    seen_len += 1;
+                }
+                ops.push(norm.to_owned());
+            }
         }
     }
     if ops.is_empty() {
@@ -667,16 +733,17 @@ fn parse_relation_payload(
         .map_err(|_| (MandrillStatus::InvalidConfig, "invalid relation descriptor"))?;
     let parsed = parse_json_value(payload_json, JSON_DEPTH)
         .map_err(|st| (st, "invalid relation payload JSON"))?;
-    let obj = j_as_obj(&parsed).ok_or((MandrillStatus::InvalidArg, "payload must be JSON object"))?;
+    let obj =
+        j_as_obj(&parsed).ok_or((MandrillStatus::InvalidArg, "payload must be JSON object"))?;
     let rows_arr = obj
         .get("rows")
         .and_then(j_as_arr)
         .ok_or((MandrillStatus::InvalidArg, "missing rows array"))?;
 
     let default_op = rel_def.operations.first().map_or("replace", String::as_str);
-    let raw_op = j_str_or(obj, "operation", default_op);
-    let operation = normalize_relation_op(&raw_op).map_or_else(|| raw_op.clone(), str::to_owned);
-    let save_mode = normalize_save_mode(&j_str_or(obj, "save_mode", &rel_def.editor.save_mode));
+    let raw_op = j_str_or_ref(obj, "operation", default_op);
+    let operation = normalize_relation_op(raw_op).map_or_else(|| raw_op.to_owned(), str::to_owned);
+    let save_mode = normalize_save_mode(j_str_or_ref(obj, "save_mode", &rel_def.editor.save_mode));
     let source_id = j_str_or(obj, "source_id", "src-1");
     let revision = j_str_or(obj, "revision", "rev-1");
     let cancelled = j_bool(obj, "cancelled").unwrap_or(false);
@@ -705,6 +772,72 @@ fn parse_relation_payload(
     })
 }
 
+fn check_relation_rows_draft(
+    draft: &RelationRowsDraft,
+) -> effect_cms::validation::RelationRowsObservation<CmsBridgeError> {
+    let mut issues = Vec::new();
+    let rows = draft.rows();
+    let mut seen: Vec<String> = Vec::with_capacity(rows.len());
+    for row in &rows {
+        if row.selection.is_valid() {
+            let ident = row.selection.identity();
+            if seen.iter().any(|s| s == &ident) {
+                let mut msg = StackFmt::<128>::new();
+                let _ = memory_write! {
+                    into: msg,
+                    format: format_args!("row {}: duplicate relation selection", row.key),
+                };
+                issues.push(RelationRowIssue {
+                    row: row.key.clone(),
+                    field: ResourceFieldKey::new("selection"),
+                    code: "duplicate".to_owned(),
+                    message: msg.as_str().to_owned(),
+                });
+            } else {
+                seen.push(ident);
+            }
+        }
+    }
+    if let Some(def) = draft.descriptor().definition() {
+        let count = i64::try_from(rows.len()).unwrap_or(i64::MAX);
+        if let Some(min) = def.editor.minimum
+            && count < min
+        {
+            let mut msg = StackFmt::<64>::new();
+            let _ = memory_write! {
+                into: msg,
+                format: format_args!("minimum {min} rows required"),
+            };
+            issues.push(RelationRowIssue {
+                row: String::new(),
+                field: ResourceFieldKey::default(),
+                code: "min_rows".to_owned(),
+                message: msg.as_str().to_owned(),
+            });
+        }
+        if let Some(max) = def.editor.maximum
+            && count > max
+        {
+            let mut msg = StackFmt::<64>::new();
+            let _ = memory_write! {
+                into: msg,
+                format: format_args!("maximum {max} rows allowed"),
+            };
+            issues.push(RelationRowIssue {
+                row: String::new(),
+                field: ResourceFieldKey::default(),
+                code: "max_rows".to_owned(),
+                message: msg.as_str().to_owned(),
+            });
+        }
+    }
+    if issues.is_empty() {
+        observe_relation_rows_validated(draft.clone()).unwrap_or_default()
+    } else {
+        observe_relation_rows_rejected(draft.clone(), issues, None)
+    }
+}
+
 fn build_relation_validation_service(
     definitions: Vec<effect_cms::definitions::ResourceDefinition>,
     source: ResourceKind,
@@ -712,66 +845,40 @@ fn build_relation_validation_service(
 ) -> BridgeResult<RelationValidationService<CmsBridgeError, MandrillRuntimeEnv>> {
     let check = Arc::new(|draft: RelationRowsDraft| {
         effect_sync! {
-            body: move || {
-                let mut issues = Vec::new();
-                let mut seen: BTreeSet<String> = BTreeSet::new();
-                let rows = draft.rows();
-                for row in &rows {
-                    if row.selection.is_valid() && !seen.insert(row.selection.identity()) {
-                        issues.push(RelationRowIssue {
-                            row: row.key.clone(),
-                            field: ResourceFieldKey::new("selection"),
-                            code: "duplicate".to_owned(),
-                            message: format!("row {}: duplicate relation selection", row.key),
-                        });
-                    }
-                }
-                if let Some(def) = draft.descriptor().definition() {
-                    let count = i64::try_from(rows.len()).unwrap_or(i64::MAX);
-                    if let Some(min) = def.editor.minimum && count < min {
-                        issues.push(RelationRowIssue {
-                            row: String::new(),
-                            field: ResourceFieldKey::default(),
-                            code: "min_rows".to_owned(),
-                            message: format!("minimum {min} rows required"),
-                        });
-                    }
-                    if let Some(max) = def.editor.maximum && count > max {
-                        issues.push(RelationRowIssue {
-                            row: String::new(),
-                            field: ResourceFieldKey::default(),
-                            code: "max_rows".to_owned(),
-                            message: format!("maximum {max} rows allowed"),
-                        });
-                    }
-                }
-                if issues.is_empty() {
-                    observe_relation_rows_validated(draft.clone()).unwrap_or_default()
-                } else {
-                    observe_relation_rows_rejected(draft.clone(), issues, None)
-                }
-            },
+            body: move || check_relation_rows_draft(&draft),
         }
     });
     let app_validator = Arc::new(|_draft: RelationRowsDraft| {
         effect_sync! { body: RelationRowsApplicationResult::default, }
     });
     let binding = new_relation_validation_binding(source, relation_name, check, app_validator)
-        .map_err(|_| (MandrillStatus::InvalidConfig, "relation validation binding failed"))?;
+        .map_err(|_| {
+            (
+                MandrillStatus::InvalidConfig,
+                "relation validation binding failed",
+            )
+        })?;
     let registry = Arc::new(DefinitionRegistry::new(normalize_definitions_for_relations(
         definitions,
     )));
-    new_relation_validation_service(registry, binding)
-        .map_err(|_| (MandrillStatus::InvalidConfig, "RelationValidationService build failed"))
+    new_relation_validation_service(registry, binding).map_err(|_| {
+        (
+            MandrillStatus::InvalidConfig,
+            "RelationValidationService build failed",
+        )
+    })
 }
 
-fn relation_issue_to_json(iss: &RelationRowIssue) -> JsonValue {
-    let mut o = BTreeMap::new();
-    let _ = o.insert("row".to_owned(), JsonValue::String(iss.row.clone()));
-    let _ = o.insert("field".to_owned(), JsonValue::String(iss.field.as_str().to_owned()));
-    let _ = o.insert("code".to_owned(), JsonValue::String(iss.code.clone()));
-    let _ = o.insert("message".to_owned(), JsonValue::String(iss.message.clone()));
-    json_obj(o)
+fn write_relation_issue_json(
+    w: &mut JsonWriter,
+    iss: &RelationRowIssue,
+) -> Result<(), SchemaIssue> {
+    w.begin_object()?;
+    json_str_field(w, "row", &iss.row)?;
+    json_str_field(w, "field", iss.field.as_str())?;
+    json_str_field(w, "code", &iss.code)?;
+    json_str_field(w, "message", &iss.message)?;
+    w.end_object()
 }
 
 fn run_relation_validation(
@@ -779,7 +886,11 @@ fn run_relation_validation(
     kind: &str,
     relation_name: &str,
     payload_json: &str,
-) -> BridgeResult<(Option<RelationValidationOutcome<CmsBridgeError>>, Vec<RelationRowIssue>, usize)> {
+) -> BridgeResult<(
+    Option<RelationValidationOutcome<CmsBridgeError>>,
+    Vec<RelationRowIssue>,
+    usize,
+)> {
     let rec = rt.cms.lookup_resource(kind)?;
     let built = parse_relation_payload(&rec, relation_name, payload_json)?;
     if !built.parse_issues.is_empty() {
@@ -791,10 +902,12 @@ fn run_relation_validation(
         relation_name.trim(),
     )?;
     let eff = service.validate(built.input);
-    let exit = rt
-        .env
-        .block_on_framed(&eff)
-        .map_err(|e| (map_memory_status(e), "RelationValidationService execution refused"))?;
+    let exit = rt.env.block_on_framed(&eff).map_err(|e| {
+        (
+            map_memory_status(e),
+            "RelationValidationService execution refused",
+        )
+    })?;
     match exit {
         Exit::Success(outcome) => Ok((outcome, Vec::new(), built.row_count)),
         Exit::Fail(_) => Err((MandrillStatus::InvalidArg, "relation validation failed")),
@@ -814,48 +927,58 @@ pub fn cms_validate_relations_v2(
 ) -> BridgeResult<String> {
     let (outcome, parse_issues, count) =
         run_relation_validation(rt, kind, relation_name, payload_json)?;
-    let mut out = BTreeMap::new();
-    let _ = out.insert(
-        "count".to_owned(),
-        JsonValue::from(i64::try_from(count).unwrap_or(i64::MAX)),
-    );
     if !parse_issues.is_empty() {
-        let _ = out.insert("valid".to_owned(), JsonValue::Bool(false));
-        let _ = out.insert("status".to_owned(), JsonValue::String("rejected".to_owned()));
-        let _ = out.insert(
-            "issues".to_owned(),
-            JsonValue::Array(parse_issues.iter().map(relation_issue_to_json).collect()),
-        );
-        return write_json_value_to_string(&json_obj(out));
+        return build_json_string(|w| {
+            w.begin_object()?;
+            json_usize_field(w, "count", count)?;
+            json_bool_field(w, "valid", false)?;
+            json_str_field(w, "status", "rejected")?;
+            w.property("issues")?;
+            w.begin_array()?;
+            for iss in &parse_issues {
+                write_relation_issue_json(w, iss)?;
+            }
+            w.end_array()?;
+            w.end_object()
+        });
     }
-    match outcome {
-        Some(RelationValidationOutcome::Accepted(_)) => {
-            let _ = out.insert("valid".to_owned(), JsonValue::Bool(true));
-            let _ = out.insert("status".to_owned(), JsonValue::String("accepted".to_owned()));
-            let _ = out.insert("issues".to_owned(), JsonValue::Array(Vec::new()));
-        }
-        Some(RelationValidationOutcome::Rejected(rej)) => {
-            let is_cancel = matches!(rej.cause(), Some(RelationValidationCause::Cancelled));
-            let _ = out.insert("valid".to_owned(), JsonValue::Bool(false));
-            let _ = out.insert(
-                "status".to_owned(),
-                JsonValue::String(if is_cancel { "cancelled" } else { "rejected" }.to_owned()),
-            );
-            let _ = out.insert(
-                "issues".to_owned(),
-                JsonValue::Array(rej.issues().iter().map(relation_issue_to_json).collect()),
-            );
-            if let Some(c) = rej.cause() {
-                let _ = out.insert("cause".to_owned(), JsonValue::String(c.to_string()));
+    build_json_string(|w| {
+        w.begin_object()?;
+        json_usize_field(w, "count", count)?;
+        match outcome.as_ref() {
+            Some(RelationValidationOutcome::Accepted(_)) => {
+                json_bool_field(w, "valid", true)?;
+                json_str_field(w, "status", "accepted")?;
+                w.property("issues")?;
+                w.begin_array()?;
+                w.end_array()?;
+            }
+            Some(RelationValidationOutcome::Rejected(rej)) => {
+                let is_cancel = matches!(rej.cause(), Some(RelationValidationCause::Cancelled));
+                json_bool_field(w, "valid", false)?;
+                json_str_field(w, "status", if is_cancel { "cancelled" } else { "rejected" })?;
+                w.property("issues")?;
+                w.begin_array()?;
+                for iss in &rej.issues() {
+                    write_relation_issue_json(w, iss)?;
+                }
+                w.end_array()?;
+                if let Some(c) = rej.cause() {
+                    let mut cbuf = StackFmt::<160>::new();
+                    let _ = memory_write! { into: cbuf, format: format_args!("{c}"), };
+                    json_str_field(w, "cause", cbuf.as_str())?;
+                }
+            }
+            None => {
+                json_bool_field(w, "valid", false)?;
+                json_str_field(w, "status", "rejected")?;
+                w.property("issues")?;
+                w.begin_array()?;
+                w.end_array()?;
             }
         }
-        None => {
-            let _ = out.insert("valid".to_owned(), JsonValue::Bool(false));
-            let _ = out.insert("status".to_owned(), JsonValue::String("rejected".to_owned()));
-            let _ = out.insert("issues".to_owned(), JsonValue::Array(Vec::new()));
-        }
-    }
-    write_json_value_to_string(&json_obj(out))
+        w.end_object()
+    })
 }
 
 fn serialize_relation_mutation_outcome(
@@ -865,31 +988,26 @@ fn serialize_relation_mutation_outcome(
     revision: &str,
     row_count: usize,
     issues: &[RelationRowIssue],
-    cause: Option<String>,
+    cause: Option<&str>,
 ) -> BridgeResult<String> {
-    let mut out = BTreeMap::new();
-    let _ = out.insert("outcome".to_owned(), JsonValue::String(outcome.to_owned()));
-    let _ = out.insert(
-        "before_calls".to_owned(),
-        JsonValue::from(i64::try_from(before_calls).unwrap_or(i64::MAX)),
-    );
-    let _ = out.insert(
-        "executor_calls".to_owned(),
-        JsonValue::from(i64::try_from(executor_calls).unwrap_or(i64::MAX)),
-    );
-    let _ = out.insert("revision".to_owned(), JsonValue::String(revision.to_owned()));
-    let _ = out.insert(
-        "row_count".to_owned(),
-        JsonValue::from(i64::try_from(row_count).unwrap_or(i64::MAX)),
-    );
-    let _ = out.insert(
-        "issues".to_owned(),
-        JsonValue::Array(issues.iter().map(relation_issue_to_json).collect()),
-    );
-    if let Some(c) = cause {
-        let _ = out.insert("cause".to_owned(), JsonValue::String(c));
-    }
-    write_json_value_to_string(&json_obj(out))
+    build_json_string(|w| {
+        w.begin_object()?;
+        json_str_field(w, "outcome", outcome)?;
+        json_usize_field(w, "before_calls", before_calls)?;
+        json_usize_field(w, "executor_calls", executor_calls)?;
+        json_str_field(w, "revision", revision)?;
+        json_usize_field(w, "row_count", row_count)?;
+        w.property("issues")?;
+        w.begin_array()?;
+        for iss in issues {
+            write_relation_issue_json(w, iss)?;
+        }
+        w.end_array()?;
+        if let Some(c) = cause {
+            json_str_field(w, "cause", c)?;
+        }
+        w.end_object()
+    })
 }
 
 fn encode_relation_mutation_exit(
@@ -900,9 +1018,18 @@ fn encode_relation_mutation_exit(
 ) -> BridgeResult<String> {
     match exit {
         Exit::Success(Some(RelationMutationOutcome::Applied(app))) => {
-            serialize_relation_mutation_outcome("applied", bc_val, ec_val, &app.revision(), row_count, &[], None)
+            serialize_relation_mutation_outcome(
+                "applied",
+                bc_val,
+                ec_val,
+                &app.revision(),
+                row_count,
+                &[],
+                None,
+            )
         }
         Exit::Success(Some(RelationMutationOutcome::Rejected(rej))) => {
+            let cause = rej.cause().map(ToString::to_string);
             serialize_relation_mutation_outcome(
                 "rejected",
                 bc_val,
@@ -910,10 +1037,11 @@ fn encode_relation_mutation_exit(
                 "",
                 row_count,
                 &rej.issues(),
-                rej.cause().map(ToString::to_string),
+                cause.as_deref(),
             )
         }
         Exit::Success(Some(RelationMutationOutcome::Failed(f))) => {
+            let cause = f.cause().to_string();
             serialize_relation_mutation_outcome(
                 "failed",
                 bc_val,
@@ -921,10 +1049,11 @@ fn encode_relation_mutation_exit(
                 "",
                 row_count,
                 &[],
-                Some(f.cause().to_string()),
+                Some(&cause),
             )
         }
         Exit::Success(Some(RelationMutationOutcome::Unresolved(u))) => {
+            let cause = u.cause().to_string();
             serialize_relation_mutation_outcome(
                 "unresolved",
                 bc_val,
@@ -932,7 +1061,7 @@ fn encode_relation_mutation_exit(
                 "",
                 row_count,
                 &[],
-                Some(u.cause().to_string()),
+                Some(&cause),
             )
         }
         Exit::Success(None) => serialize_relation_mutation_outcome(
@@ -942,7 +1071,7 @@ fn encode_relation_mutation_exit(
             "",
             row_count,
             &[],
-            Some("zero mutation outcome".to_owned()),
+            Some("zero mutation outcome"),
         ),
         Exit::Fail(_) => Err((MandrillStatus::InvalidArg, "relation mutation failed")),
         Exit::Interrupted => Err((MandrillStatus::Cancelled, "relation mutation cancelled")),
@@ -989,10 +1118,19 @@ fn run_relation_mutation_service(
         before,
         execute,
     )
-    .map_err(|_| (MandrillStatus::InvalidConfig, "RelationMutationBinding failed"))?;
+    .map_err(|_| {
+        (
+            MandrillStatus::InvalidConfig,
+            "RelationMutationBinding failed",
+        )
+    })?;
     let service: RelationMutationService<CmsBridgeError, MandrillRuntimeEnv> =
-        new_relation_mutation_service(binding)
-            .map_err(|_| (MandrillStatus::InvalidConfig, "RelationMutationService failed"))?;
+        new_relation_mutation_service(binding).map_err(|_| {
+            (
+                MandrillStatus::InvalidConfig,
+                "RelationMutationService failed",
+            )
+        })?;
     let draft = validated.draft();
     let eff = service.execute(RelationMutationInput {
         source: ResourceKind::new(kind),
@@ -1001,10 +1139,12 @@ fn run_relation_mutation_service(
         revision: draft.revision(),
         rows: validated,
     });
-    let exit = rt
-        .env
-        .block_on_framed(&eff)
-        .map_err(|e| (map_memory_status(e), "RelationMutationService execution refused"))?;
+    let exit = rt.env.block_on_framed(&eff).map_err(|e| {
+        (
+            map_memory_status(e),
+            "RelationMutationService execution refused",
+        )
+    })?;
     encode_relation_mutation_exit(
         exit,
         before_calls.load(Ordering::SeqCst),
@@ -1030,7 +1170,7 @@ pub fn cms_mutate_relations(
             "",
             row_count,
             &parse_issues,
-            Some("relation selection parse failed".to_owned()),
+            Some("relation selection parse failed"),
         );
     }
     let validated = match val_outcome {
@@ -1041,6 +1181,7 @@ pub fn cms_mutate_relations(
             } else {
                 "rejected"
             };
+            let cause = rej.cause().map(ToString::to_string);
             return serialize_relation_mutation_outcome(
                 label,
                 0,
@@ -1048,7 +1189,7 @@ pub fn cms_mutate_relations(
                 "",
                 row_count,
                 &rej.issues(),
-                rej.cause().map(ToString::to_string),
+                cause.as_deref(),
             );
         }
         None => {
@@ -1059,7 +1200,7 @@ pub fn cms_mutate_relations(
                 "",
                 row_count,
                 &[],
-                Some("relation validation produced zero outcome".to_owned()),
+                Some("relation validation produced zero outcome"),
             );
         }
     };
@@ -1078,8 +1219,8 @@ fn check_form_csrf_issue(obj: &JsonValue, issues: &mut Vec<ValidationIssue>) -> 
     if !j_bool(obj, "require_csrf").unwrap_or(false) {
         return false;
     }
-    let sub = j_str_or(obj, "submitted_csrf", &j_str_or(obj, "csrf_token", ""));
-    let exp = j_str_or(obj, "expected_csrf", "");
+    let sub = j_str_or_ref(obj, "submitted_csrf", j_str_or_ref(obj, "csrf_token", ""));
+    let exp = j_str_or_ref(obj, "expected_csrf", "");
     let mut diff = u8::from(sub.is_empty() || sub.len() != exp.len());
     for (&a, &b) in sub.as_bytes().iter().zip(exp.as_bytes().iter()) {
         diff |= a ^ b;
@@ -1104,11 +1245,11 @@ fn check_form_csrf_issue(obj: &JsonValue, issues: &mut Vec<ValidationIssue>) -> 
 }
 
 fn serialize_form_evaluation(
-    page_vm: effect_cms::forms::ResourceFormPageVM,
+    page_vm: &effect_cms::forms::ResourceFormPageVM,
     action: &ResourceAction,
     issues: &[ValidationIssue],
     csrf_failed: bool,
-    html_opt: Option<String>,
+    html_opt: Option<&str>,
 ) -> BridgeResult<String> {
     let valid = page_vm.status.code.as_str() == CODE_VALID && issues.is_empty();
     let http_status = if valid {
@@ -1118,37 +1259,66 @@ fn serialize_form_evaluation(
     } else {
         422
     };
-    let issues_json: Vec<JsonValue> = issues.iter().map(validation_issue_to_json).collect();
-    let mut out = BTreeMap::new();
-    let _ = out.insert("valid".to_owned(), JsonValue::Bool(valid));
-    let _ = out.insert("http_status".to_owned(), JsonValue::from(http_status));
-    let _ = out.insert(
-        "mode".to_owned(),
-        JsonValue::String(page_vm.mode.as_str().to_owned()),
-    );
-    let _ = out.insert("action".to_owned(), JsonValue::String(action.as_str().to_owned()));
-    let _ = out.insert("title".to_owned(), JsonValue::String(page_vm.title));
-    let _ = out.insert(
-        "code".to_owned(),
-        JsonValue::String(page_vm.status.code.as_str().to_owned()),
-    );
-    let _ = out.insert(
-        "submit_disabled".to_owned(),
-        JsonValue::Bool(page_vm.status.submit_disabled),
-    );
-    let _ = out.insert(
-        "requires_rehydrate".to_owned(),
-        JsonValue::Bool(page_vm.status.requires_rehydrate),
-    );
-    let _ = out.insert(
-        "issue_count".to_owned(),
-        JsonValue::from(i64::try_from(issues_json.len()).unwrap_or(i64::MAX)),
-    );
-    let _ = out.insert("issues".to_owned(), JsonValue::Array(issues_json));
-    if let Some(html_str) = html_opt {
-        let _ = out.insert("html".to_owned(), JsonValue::String(html_str));
+    build_json_string(|w| {
+        w.begin_object()?;
+        json_bool_field(w, "valid", valid)?;
+        json_i64_field(w, "http_status", http_status)?;
+        json_str_field(w, "mode", page_vm.mode.as_str())?;
+        json_str_field(w, "action", action.as_str())?;
+        json_str_field(w, "title", &page_vm.title)?;
+        json_str_field(w, "code", page_vm.status.code.as_str())?;
+        json_bool_field(w, "submit_disabled", page_vm.status.submit_disabled)?;
+        json_bool_field(w, "requires_rehydrate", page_vm.status.requires_rehydrate)?;
+        json_usize_field(w, "issue_count", issues.len())?;
+        w.property("issues")?;
+        w.begin_array()?;
+        for iss in issues {
+            write_validation_issue_json(w, iss)?;
+        }
+        w.end_array()?;
+        if let Some(html_str) = html_opt {
+            json_str_field(w, "html", html_str)?;
+        }
+        w.end_object()
+    })
+}
+
+fn build_form_validation_result(
+    rec: &RegisteredResource,
+    obj: &JsonValue,
+    values_obj: Option<&JsonValue>,
+    action: &ResourceAction,
+) -> (Vec<ValidationIssue>, bool, ValidationResult) {
+    let mut raw_values: BTreeMap<InputBytes, InputBytes> = BTreeMap::new();
+    if let Some(vm) = values_obj {
+        j_for_each_entry(vm, |k, v| {
+            if let Some(s) = v.as_str() {
+                let _ = raw_values.insert(InputBytes::from(k), InputBytes::from(s));
+            }
+        });
     }
-    write_json_value_to_string(&json_obj(out))
+    let mut issues = Vec::new();
+    let csrf_failed = check_form_csrf_issue(obj, &mut issues);
+    issues.extend(collect_resource_field_issues(rec, &raw_values));
+    let val_result = if issues.is_empty() {
+        success_validation_result(action.clone())
+    } else {
+        invalid_validation_result_with_issues(
+            action.clone(),
+            ValidationCode::new(if csrf_failed {
+                "invalid_csrf"
+            } else {
+                "invalid"
+            }),
+            if csrf_failed {
+                "CSRF validation failed"
+            } else {
+                "Form validation failed"
+            },
+            &issues,
+        )
+    };
+    (issues, csrf_failed, val_result)
 }
 
 /// Evaluate a CMS form submission through `effect_cms::forms::Service::rehydrate`
@@ -1161,38 +1331,15 @@ pub fn cms_form_evaluate(
     let rec = rt.cms.lookup_resource(kind)?;
     let parsed = parse_json_value(payload_json, JSON_DEPTH)
         .map_err(|st| (st, "invalid form evaluation payload JSON"))?;
-    let obj = j_as_obj(&parsed).ok_or((MandrillStatus::InvalidArg, "payload must be JSON object"))?;
-    let mode_str = j_str_or(obj, "mode", RESOURCE_VIEW_MODE_NEW);
-    let record_id = j_str_or(obj, "record_id", &j_str_or(obj, "id", ""));
+    let obj =
+        j_as_obj(&parsed).ok_or((MandrillStatus::InvalidArg, "payload must be JSON object"))?;
+    let mode_str = j_str_or_ref(obj, "mode", RESOURCE_VIEW_MODE_NEW);
+    let record_id = j_str_or_ref(obj, "record_id", j_str_or_ref(obj, "id", ""));
     let values_obj = obj.get("values").and_then(j_as_obj);
 
-    let mut raw_values: BTreeMap<InputBytes, InputBytes> = BTreeMap::new();
-    if let Some(vm) = values_obj {
-        j_for_each_entry(vm, |k, v| {
-            if let Some(s) = v.as_str() {
-                let _ = raw_values.insert(InputBytes::from(k), InputBytes::from(s));
-            }
-        });
-    }
-    let mut issues = Vec::new();
-    let csrf_failed = check_form_csrf_issue(obj, &mut issues);
-    issues.extend(collect_resource_field_issues(&rec, &raw_values));
-
-    let decision = decide_mode(&ResourceViewMode::new(&mode_str));
-    let val_result = if issues.is_empty() {
-        success_validation_result(decision.action.clone())
-    } else {
-        invalid_validation_result_with_issues(
-            decision.action.clone(),
-            ValidationCode::new(if csrf_failed { "invalid_csrf" } else { "invalid" }),
-            if csrf_failed {
-                "CSRF validation failed"
-            } else {
-                "Form validation failed"
-            },
-            &issues,
-        )
-    };
+    let decision = decide_mode(&ResourceViewMode::new(mode_str));
+    let (issues, csrf_failed, val_result) =
+        build_form_validation_result(&rec, obj, values_obj, &decision.action);
 
     let cfg = rt.cms.platform_config();
     let services = build_definition_services(
@@ -1201,7 +1348,7 @@ pub fn cms_form_evaluate(
         Bindings::default(),
         ResourceCommandBindings::default(),
     );
-    let req = build_form_post_request(kind, &record_id, values_obj, false)?;
+    let req = build_form_post_request(kind, record_id, values_obj, false)?;
     let ctx_req = req
         .try_clone()
         .map_err(|e| (map_memory_status(e), "form Request clone refused"))?;
@@ -1227,9 +1374,19 @@ pub fn cms_form_evaluate(
         }
     };
     let html_opt = if j_bool(obj, "render_html").unwrap_or(false) {
-        Some(render::render_form_page_with_state(&rt.cms, kind, payload_json)?)
+        Some(render::render_form_page_with_state(
+            &rt.cms,
+            kind,
+            payload_json,
+        )?)
     } else {
         None
     };
-    serialize_form_evaluation(page_vm, &decision.action, &issues, csrf_failed, html_opt)
+    serialize_form_evaluation(
+        &page_vm,
+        &decision.action,
+        &issues,
+        csrf_failed,
+        html_opt.as_deref(),
+    )
 }

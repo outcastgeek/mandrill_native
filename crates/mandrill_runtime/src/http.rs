@@ -1,10 +1,10 @@
 //! Thin C-ABI export of `crates/effect_server` (`PreparedServer`, `server!`, `router!`, `route!`,
-//! `endpoint!`, `reply!`, `stream!`, `WebSocketPolicy`, `ResourceValidators`, and real
-//! `axum::Router` synthetic parity).
+//! `endpoint!`, `reply!`, `stream!`, `WebSocketPolicy`, `ResourceValidators`) composed with
+//! `crates/effect_otel::server` (`RequestHooks`, `otel! { install_request_hooks; ... }`).
 //!
-//! Live TCP/H1/H2/WS listeners AND zero-port synthetic requests execute through the SAME
-//! `effect_server` route table, 4-phase (`Before`/`Preconditions`/`After`/`OnExit`) pipeline,
-//! RFC 9110 range/trailer semantics, and linear one-shot `ClResponse` settlement handle.
+//! Live TCP/H1/H2/WS listeners AND zero-port synthetic requests execute through ONE SINGLE
+//! authoritative `effect_server` `Router` + `PreparedServer` + `Effect` pipeline backed by
+//! regional tables in `REGION_SERVER` — zero duplicate router, zero global-heap registries.
 
 use crate::abi::{
     MANDRILL_RESPONSE_FLAG_SSE, MANDRILL_RESPONSE_FLAG_STREAM, MANDRILL_ROUTE_FLAG_TRAVERSE,
@@ -12,59 +12,66 @@ use crate::abi::{
     MandrillHttpRequestHead, MandrillMultipartPolicy, MandrillPipelinePhase, MandrillServerConfig,
     MandrillSsePolicy, MandrillStatus, MandrillWsOptions,
 };
-use crate::ffi::{BridgeResult, map_memory_status};
+use crate::event_ring::StackFmt;
+use crate::ffi::{BridgeResult, RegionalHandleTable, RegionalMap, RegionalVec, map_memory_status};
 use crate::http_helpers::{encode_url_part, format_url, string_scalar};
 use crate::memory::REGION_SERVER;
-use crate::runtime::{
-    Either, MandrillRuntimeEnv, MandrillRuntimeInner, TrackedTask, race_futures, timeout_on_clock,
+use crate::otel::OtelState;
+use crate::runtime::{Either, MandrillRuntimeEnv, MandrillRuntimeInner, TrackedTask, race_futures};
+use crate::tokio_ops::{await_with_prepared_timeout, map_clock_err};
+use effect::memory::{
+    Bytes as MemBytes, FramePool, MemoryError, MetadataLock, PreparedMemory, RegionAllocator,
+    RunFrames,
 };
-use effect::memory::{Bytes as MemBytes, FramePool, MemoryError, MetadataLock, PreparedMemory, RunFrames};
 use effect::{
     AsyncQueue, Cancellation, Deferred, Effect, EffectConstruction, EffectEnvironment, Exit,
-    PanicMessageOverflow, PreparedCleanupConfig, PreparedCleanupPool, PreparedJsonWriterCapacity,
-    PreparedJsonWriterPool, PreparedPanicConfig, PreparedPanicPool, PreparedScopedExecution,
-    PreparedSemaphore, QueueCapacity, QueueError, QueueShutdown, ResourceValue, WebSocketConnection,
-    WebSocketError, WebSocketLimits, WebSocketMemory, WebSocketMemoryCapacity, WebSocketMessage,
-    WebSocketMetadataCapacity, WebSocketMetadataMemory, WebSocketReceive, effect, effect_future,
-    effect_scope, effect_sync, effect_try_future, effect_try_sync,
+    Logger, PanicMessageOverflow, PreparedCleanupConfig, PreparedCleanupPool,
+    PreparedJsonWriterCapacity, PreparedJsonWriterPool, PreparedPanicConfig, PreparedPanicPool,
+    PreparedScopedExecution, PreparedSemaphore, QueueCapacity, QueueError, QueueShutdown,
+    ResourceValue, SpanOutcome, Tracer, WebSocketConnection, WebSocketError, WebSocketLimits,
+    WebSocketMemory, WebSocketMemoryCapacity, WebSocketMessage, WebSocketMetadataCapacity,
+    WebSocketMetadataMemory, WebSocketReceive, effect, effect_future, effect_map,
+    effect_map_error, effect_recover, effect_scope, effect_sync, effect_try_future,
+    effect_try_sync,
 };
+use effect_otel::server::{RequestHooks, RequestObservation, RequestSpan};
+use effect_otel::{KeyValue, Level, NativeError, Otel, OtelBackend, Propagation, otel};
 use effect_server::native::axum::Router as AxumRouter;
 use effect_server::native::axum::body::{Body, to_bytes};
-use effect_server::native::axum::extract::{FromRequestParts, Path as AxumPath};
 use effect_server::native::bytes::Bytes;
 use effect_server::native::headers::ETag;
 use effect_server::native::http::header::{
-    ACCEPT_RANGES, ALLOW, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, HeaderName, HeaderValue,
-    IF_RANGE, RANGE,
+    ACCEPT_RANGES, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, HeaderName, HeaderValue, IF_RANGE,
+    RANGE,
 };
-use effect_server::native::http::{self, HeaderMap, Method, StatusCode};
-use effect_server::native::tower::{Service, service_fn};
+use effect_server::native::http::{self, HeaderMap, Method, StatusCode, Version};
+use effect_server::native::tower::Service;
 use effect_server::partition_demand::{
-    frame_pool_demand, layout_envelope, prepared_cleanup_pool_demand,
-    prepared_panic_pool_demand, run_frames_demand,
+    fixed_index_demand, fixed_vector_demand, frame_pool_demand, layout_envelope,
+    prepared_cleanup_pool_demand, prepared_panic_pool_demand, run_frames_demand,
 };
 use effect_server::{
     BodyLimit, BodyOutcome, BodyPolicy, BodyStatus, ByteRangeOutcome, ConditionalOutcome,
-    HasRequest, HostPolicy, HttpMethodSet, HttpProtocols, HttpStatus, MultipartPolicy,
+    HasRequest, HasTokio, HostPolicy, HttpMethodSet, HttpProtocols, MultipartPolicy,
     PreparedBodyChannelCapacity, PreparedHostCapacity, PreparedHostExecutionDemand,
     PreparedHostResult, PreparedHttp1Limits, PreparedHttp2Limits, PreparedHttp2ResetLimits,
     PreparedHttpLimits, PreparedHttpTimeouts, PreparedNativeBytesCapacity, PreparedNativeBytesPool,
     PreparedRequestControlCapacity, PreparedRequestStorageCapacity, PreparedRequestStoragePool,
     PreparedResponseHeadersPool, PreparedResponseLimits, PreparedServer, Reply, Request,
-    RequestCompletion, ResourceValidators, Route, Router, RoutingRequest, Server, ServerError,
-    ServerHost, ServerPolicy, SsePolicy, StaticOverloadReply, UpgradeSlot, WebSocketOptions,
-    WebSocketPolicy, WebSocketUpgradeMemory, endpoint, reply, resolve_single_byte_range, route,
-    router, server, stream,
+    RequestCompletion, ResourceValidators, ResponseHeaders, Route, Router, RoutingRequest, Server,
+    ServerError, ServerHost, ServerPolicy, SsePolicy, StaticOverloadReply, UpgradeSlot,
+    WebSocketOptions, WebSocketPolicy, WebSocketUpgradeMemory, endpoint, reply,
+    resolve_single_byte_range, route, router, server, stream,
 };
 use effect_tokio::{TokioBlocking, TokioClock, TokioTasks};
 use std::alloc::Layout;
-use std::collections::BTreeMap;
 use std::convert::Infallible;
+use std::fmt::Write as _;
 use std::future::Future;
-use std::io::SeekFrom;
-use std::net::SocketAddr;
+use std::io::{Read as _, Seek as _, SeekFrom};
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::num::NonZeroUsize;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::pin::{Pin, pin};
 use std::str::FromStr;
 use std::sync::Arc;
@@ -75,6 +82,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 const DEFAULT_HTTP_MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
 /// Minimum HTTP/1 incomplete-head read buffer required by `effect_server::host`.
 const MIN_HTTP1_READ_BUFFER_BYTES: usize = 8_192;
+const MIN_ROUTE_CAPACITY: usize = 256;
 /// Minimum HTTP/2 max frame size per RFC 9113 §4.2.
 const MIN_HTTP2_MAX_FRAME_BYTES: u32 = 16_384;
 /// Maximum HTTP/2 max frame size per RFC 9113 §4.2.
@@ -176,6 +184,15 @@ struct RequestMetaExt {
 /// Extension linking an authorized WebSocket request to its `conn_id` inside `session`.
 #[derive(Clone, Copy)]
 struct WsConnIdExt(u64);
+
+/// Extension carried by in-process synthetic requests through the single `effect_server` pipeline.
+#[derive(Clone)]
+struct SynthRequestExt {
+    req_id: u64,
+    ready_gate: Deferred<(), ()>,
+    on_exit_gate: Deferred<(), ()>,
+    entered_boundary: Arc<AtomicBool>,
+}
 
 /// Validated request-queue parameters for `PreparedServer::with_request_queue`.
 #[derive(Clone, Copy)]
@@ -404,6 +421,34 @@ fn parse_capacity_and_queue_config(
     Ok((host_capacity, request_queue))
 }
 
+fn parse_response_and_overload(
+    raw: &MandrillServerConfig,
+) -> BridgeResult<(Option<PreparedResponseLimits>, Option<StaticOverloadReply>)> {
+    let response_limits =
+        if parse_bool_u32(raw.has_response_limits, "has_response_limits must be 0 or 1")? {
+            Some(PreparedResponseLimits {
+                head_fields: raw.resp_head_fields,
+                head_bytes: raw.resp_head_bytes,
+                data_frame_bytes: raw.resp_data_frame_bytes,
+                trailer_fields: raw.resp_trailer_fields,
+                trailer_bytes: raw.resp_trailer_bytes,
+            })
+        } else {
+            None
+        };
+    let overload_reply =
+        if parse_bool_u32(raw.has_overload_reply, "has_overload_reply must be 0 or 1")? {
+            let code = StatusCode::from_u16(raw.overload_status)
+                .map_err(|_| (MandrillStatus::InvalidConfig, "invalid overload_status"))?;
+            let bs = BodyStatus::new(code)
+                .map_err(|_| (MandrillStatus::InvalidConfig, "body-forbidden overload_status"))?;
+            Some(StaticOverloadReply::new(bs, parse_overload_body(raw.overload_body_preset)?))
+        } else {
+            None
+        };
+    Ok((response_limits, overload_reply))
+}
+
 impl ServerConfig {
     fn from_abi(raw: &MandrillServerConfig) -> BridgeResult<Self> {
         let protocols = match raw.protocols {
@@ -435,28 +480,7 @@ impl ServerConfig {
         if raw.drain_timeout_ms == 0 {
             return Err((MandrillStatus::InvalidConfig, "drain_timeout_ms must be > 0"));
         }
-        let response_limits =
-            if parse_bool_u32(raw.has_response_limits, "has_response_limits must be 0 or 1")? {
-                Some(PreparedResponseLimits {
-                    head_fields: raw.resp_head_fields,
-                    head_bytes: raw.resp_head_bytes,
-                    data_frame_bytes: raw.resp_data_frame_bytes,
-                    trailer_fields: raw.resp_trailer_fields,
-                    trailer_bytes: raw.resp_trailer_bytes,
-                })
-            } else {
-                None
-            };
-        let overload_reply =
-            if parse_bool_u32(raw.has_overload_reply, "has_overload_reply must be 0 or 1")? {
-                let code = StatusCode::from_u16(raw.overload_status)
-                    .map_err(|_| (MandrillStatus::InvalidConfig, "invalid overload_status"))?;
-                let bs = BodyStatus::new(code)
-                    .map_err(|_| (MandrillStatus::InvalidConfig, "body-forbidden overload_status"))?;
-                Some(StaticOverloadReply::new(bs, parse_overload_body(raw.overload_body_preset)?))
-            } else {
-                None
-            };
+        let (response_limits, overload_reply) = parse_response_and_overload(raw)?;
         let (host_capacity, request_queue) = parse_capacity_and_queue_config(raw)?;
         let enable_body_channels =
             parse_bool_u32(raw.enable_body_channels, "enable_body_channels must be 0 or 1")?;
@@ -548,92 +572,52 @@ const fn is_ws_protocol_tchar(b: u8) -> bool {
         )
 }
 
-/// Self-wake tracker for driving synchronous multi-step `Effect` trampolines (`Step::More` -> `Step::Done`)
-/// through `effect! { run_with_frames; ... }` without invoking `Runtime::block_on`.
-struct SyncWake(AtomicBool);
-
-impl std::task::Wake for SyncWake {
-    fn wake(self: Arc<Self>) {
-        self.0.store(true, Ordering::Release);
-    }
-
-    fn wake_by_ref(self: &Arc<Self>) {
-        self.0.store(true, Ordering::Release);
+fn http_version_str(version: Version) -> &'static str {
+    if version == Version::HTTP_09 {
+        "HTTP/0.9"
+    } else if version == Version::HTTP_10 {
+        "HTTP/1.0"
+    } else if version == Version::HTTP_2 {
+        "HTTP/2.0"
+    } else if version == Version::HTTP_3 {
+        "HTTP/3.0"
+    } else {
+        "HTTP/1.1"
     }
 }
 
-fn poll_sync_framed<A, E>(
-    env: &Arc<MandrillRuntimeEnv>,
-    program: &Effect<A, E, MandrillRuntimeEnv>,
-) -> Option<Exit<A, E>>
-where
-    A: Send + 'static,
-    E: Send + 'static,
-{
-    let frames = env.run_frames.try_clone().ok()?;
-    let mut fut = pin!(effect! {
-        run_with_frames;
-        program: program,
-        environment: Arc::clone(env),
-        frames: frames,
-    });
-    let flag = Arc::new(SyncWake(AtomicBool::new(false)));
-    let waker = std::task::Waker::from(Arc::clone(&flag));
-    let mut cx = std::task::Context::from_waker(&waker);
-    for _ in 0..16 {
-        flag.0.store(false, Ordering::Release);
-        match fut.as_mut().poll(&mut cx) {
-            std::task::Poll::Ready(exit) => return Some(exit),
-            std::task::Poll::Pending => {
-                if !flag.0.load(Ordering::Acquire) {
-                    return None;
-                }
-            }
-        }
-    }
-    None
-}
-
-fn complete_deferred_framed<A, E>(
+/// Await `deferred` synchronously under a regional `PreparedTokioClock` deadline strictly
+/// via typed `Effect` execution (`effect_try_future!` + `MandrillRuntimeEnv::block_on_framed`).
+fn await_deferred_bounded<A, E>(
     env: &Arc<MandrillRuntimeEnv>,
     deferred: &Deferred<A, E>,
-    exit: Exit<A, E>,
-) -> bool
+    limit: Duration,
+) -> Result<Exit<A, E>, MandrillStatus>
 where
     A: Send + 'static,
     E: Send + 'static,
 {
-    let eff = deferred.complete::<MandrillRuntimeEnv>(exit);
-    matches!(poll_sync_framed(env, &eff), Some(Exit::Success(true)))
-}
-
-fn try_offer_queue_framed<A>(
-    env: &Arc<MandrillRuntimeEnv>,
-    queue: &AsyncQueue<A>,
-    value: A,
-) -> Result<(), MandrillStatus>
-where
-    A: Send + 'static,
-{
-    let eff = queue.offer::<MandrillRuntimeEnv>(value);
-    match poll_sync_framed(env, &eff) {
-        Some(Exit::Success(())) => Ok(()),
-        Some(Exit::Fail(QueueError::Shutdown)) => Err(MandrillStatus::Closed),
-        Some(Exit::Interrupted) => Err(MandrillStatus::Cancelled),
-        Some(Exit::Die(_) | Exit::FinalizationFailed(_)) => Err(MandrillStatus::InternalDefect),
-        None => Err(MandrillStatus::NoSlot),
+    if env.cancellation.is_requested() {
+        return Err(MandrillStatus::Cancelled);
     }
-}
-
-fn shutdown_queue_framed<A>(
-    env: &Arc<MandrillRuntimeEnv>,
-    queue: &AsyncQueue<A>,
-    mode: QueueShutdown,
-) where
-    A: Send + 'static,
-{
-    let eff = queue.shutdown::<MandrillRuntimeEnv>(mode);
-    let _ = poll_sync_framed(env, &eff);
+    let sleep = env.prepared_clock.reserve_sleep(limit).map_err(|e| map_clock_err(&e))?;
+    let wait_cancel = env.cancellation.try_clone().map_err(map_memory_status)?;
+    let timer_cancel = env.cancellation.try_clone().map_err(map_memory_status)?;
+    let target = deferred.clone();
+    let rt_env = Arc::clone(env);
+    let eff: Effect<Exit<A, E>, MandrillStatus, MandrillRuntimeEnv> = effect_try_future! {
+        once;
+        body: move |_cancel| async move {
+            await_with_prepared_timeout(rt_env.await_deferred(&target, wait_cancel), sleep, timer_cancel).await
+        },
+        on_error: core::convert::identity,
+    };
+    match env.block_on_framed(&eff).map_err(map_memory_status)? {
+        Exit::Success(inner_exit) => Ok(inner_exit),
+        Exit::Fail(st) => Err(st),
+        Exit::Interrupted => Err(MandrillStatus::Cancelled),
+        Exit::Die(_) | Exit::FinalizationFailed(_) => Err(MandrillStatus::InternalDefect),
+    }
 }
 
 impl WsConfig {
@@ -784,9 +768,18 @@ impl RegisteredRoute {
         for seg in segments {
             r = match seg {
                 RouteSegment::Literal(lit) => {
-                    let slash = format!("/{lit}");
-                    route! { prefix(r), literal(&slash) }
-                        .map_err(|_| (MandrillStatus::InvalidArg, "invalid literal route segment"))?
+                    if lit.len() < 255 {
+                        let mut buf = StackFmt::<256>::new();
+                        let _ = write!(buf, "/{lit}");
+                        route! { prefix(r), literal(buf.as_str()) }
+                            .map_err(|_| (MandrillStatus::InvalidArg, "invalid literal route segment"))?
+                    } else {
+                        let mut slash = String::with_capacity(1 + lit.len());
+                        slash.push('/');
+                        slash.push_str(lit);
+                        route! { prefix(r), literal(&slash) }
+                            .map_err(|_| (MandrillStatus::InvalidArg, "invalid literal route segment"))?
+                    }
                 }
                 RouteSegment::Capture(cap) => route! { prefix(r), capture(cap, string_scalar()) }
                     .map_err(|_| (MandrillStatus::InvalidArg, "invalid route capture name"))?
@@ -817,30 +810,6 @@ impl RegisteredRoute {
         let bare = Self::build_effect_route(segments)?;
         route! { prefix(bare), literal("/") }
             .map_err(|_| (MandrillStatus::InvalidArg, "invalid trailing slash route"))
-    }
-
-    fn axum_pattern(segments: &[RouteSegment]) -> String {
-        if segments.is_empty() {
-            return String::from("/");
-        }
-        let mut out = String::new();
-        for seg in segments {
-            out.push('/');
-            match seg {
-                RouteSegment::Literal(lit) => out.push_str(lit),
-                RouteSegment::Capture(name) => {
-                    out.push('{');
-                    out.push_str(name);
-                    out.push('}');
-                }
-                RouteSegment::CatchAll(name) => {
-                    out.push_str("{*");
-                    out.push_str(name);
-                    out.push('}');
-                }
-            }
-        }
-        out
     }
 
     fn reverse_path(&self, params: &[(&str, &str)]) -> BridgeResult<String> {
@@ -1006,7 +975,7 @@ struct SettledSyntheticResponse {
     body: Vec<u8>,
 }
 
-/// Complete `EffectEnvironment` for running `effect_server::PreparedServer` and `Router::websocket`.
+/// Complete `EffectEnvironment` for `effect_server::PreparedServer` when `effect_otel` is inactive.
 #[derive(EffectEnvironment)]
 #[effect_environment(
     request = request,
@@ -1016,39 +985,165 @@ struct SettledSyntheticResponse {
     task_spawner(provider = TokioTasks, get = tasks),
     blocking_executor(provider = TokioBlocking, get = blocking),
     clock(provider = TokioClock, get = clock),
+    logger = logger,
+    tracer = tracer,
 )]
 struct ServerEnv {
     cancellation: Cancellation,
     tasks: TokioTasks,
     blocking: TokioBlocking,
     clock: TokioClock,
+    logger: Logger,
+    tracer: Tracer,
     request: Request,
+}
+
+/// Complete `EffectEnvironment` with `HasOtel` + `HasTracer` + `HasLogger` for composing
+/// `effect_otel::server::RequestHooks` (`otel! { install_request_hooks; ... }`) onto `PreparedServer`.
+#[derive(EffectEnvironment)]
+#[effect_environment(
+    request = request,
+    tokio = self.tasks.runtime().handle(),
+    server_error(error = HttpBridgeError, map = HttpBridgeError::Server),
+    cancellation = cancellation,
+    task_spawner(provider = TokioTasks, get = tasks),
+    blocking_executor(provider = TokioBlocking, get = blocking),
+    clock(provider = TokioClock, get = clock),
+    logger = logger,
+    tracer = tracer,
+    otel = otel,
+)]
+struct OtelServerEnv {
+    cancellation: Cancellation,
+    tasks: TokioTasks,
+    blocking: TokioBlocking,
+    clock: TokioClock,
+    logger: Logger,
+    tracer: Tracer,
+    otel: OtelBackend,
+    request: Request,
+}
+
+/// Unified capability trait implemented by both [`ServerEnv`] and [`OtelServerEnv`]
+/// so one single `effect_server` router/endpoint/WS/host pipeline drives both.
+trait HttpServerEnv:
+    Sized
+    + HasRequest
+    + HasTokio
+    + effect_server::HasServerError<Error = HttpBridgeError>
+    + effect::HasCancellation
+    + effect::HasTaskSpawner
+    + effect::HasBlockingExecutor
+    + effect::HasClock
+    + effect::HasTracer
+    + effect::HasLogger
+    + Send
+    + Sync
+    + 'static
+{
+    type Context: Send + Sync + 'static;
+
+    fn build_env(
+        rt_env: &Arc<MandrillRuntimeEnv>,
+        req: Request,
+        ctx: &Self::Context,
+    ) -> Result<Arc<Self>, MemoryError>;
+
+    fn install_otel_hooks(
+        _storage: &EffectConstruction<Self, HttpBridgeError>,
+        srv: Server<HttpBridgeError, Self>,
+        _propagation: Option<Propagation>,
+    ) -> BridgeResult<Server<HttpBridgeError, Self>> {
+        Ok(srv)
+    }
+}
+
+impl HttpServerEnv for ServerEnv {
+    type Context = ();
+
+    fn build_env(
+        rt_env: &Arc<MandrillRuntimeEnv>,
+        req: Request,
+        _ctx: &Self::Context,
+    ) -> Result<Arc<Self>, MemoryError> {
+        Ok(Arc::new(Self {
+            cancellation: req.cancellation().try_clone()?,
+            tasks: rt_env.tasks.try_clone()?,
+            blocking: rt_env.blocking.try_clone()?,
+            clock: rt_env.clock.try_clone()?,
+            logger: rt_env.logger.try_clone()?,
+            tracer: rt_env.tracer.try_clone()?,
+            request: req,
+        }))
+    }
+}
+
+impl HttpServerEnv for OtelServerEnv {
+    type Context = (OtelBackend, Tracer);
+
+    fn build_env(
+        rt_env: &Arc<MandrillRuntimeEnv>,
+        req: Request,
+        ctx: &Self::Context,
+    ) -> Result<Arc<Self>, MemoryError> {
+        Ok(Arc::new(Self {
+            cancellation: req.cancellation().try_clone()?,
+            tasks: rt_env.tasks.try_clone()?,
+            blocking: rt_env.blocking.try_clone()?,
+            clock: rt_env.clock.try_clone()?,
+            logger: rt_env.logger.try_clone()?,
+            tracer: ctx.1.try_clone()?,
+            otel: ctx.0.try_clone()?,
+            request: req,
+        }))
+    }
+
+    fn install_otel_hooks(
+        storage: &EffectConstruction<Self, HttpBridgeError>,
+        srv: Server<HttpBridgeError, Self>,
+        propagation: Option<Propagation>,
+    ) -> BridgeResult<Server<HttpBridgeError, Self>> {
+        if let Some(prop) = propagation {
+            install_otel_server_hooks(storage, srv, prop)
+        } else {
+            Ok(srv)
+        }
+    }
 }
 
 struct LiveServer {
     host: ServerHost,
+    mounted_router: AxumRouter,
+    routes_version: u64,
+    otel_active: bool,
+    port: u16,
+    synth_dispatched: usize,
+    synth_max_dispatches: usize,
     stop_signal: Cancellation,
     join_handle: Option<TrackedTask>,
 }
 
 struct SharedServerCore {
     env: Arc<MandrillRuntimeEnv>,
+    server_alloc: Option<RegionAllocator<'static>>,
+    otel: Arc<OtelState>,
     server_config: MetadataLock<ServerConfig>,
     ws_config: MetadataLock<WsConfig>,
     multipart_policy: MetadataLock<Option<MultipartPolicy>>,
     sse_policy: MetadataLock<Option<SsePolicy>>,
-    routes: MetadataLock<Vec<RegisteredRoute>>,
-    route_validators: MetadataLock<BTreeMap<u32, ResourceValidators>>,
-    stages: MetadataLock<Vec<PipelineStage>>,
-    on_exit_log: MetadataLock<Vec<OnExitRecord>>,
+    routes: RegionalVec<RegisteredRoute>,
+    route_validators: RegionalMap<u32, ResourceValidators>,
+    stages: RegionalVec<PipelineStage>,
+    on_exit_log: RegionalVec<OnExitRecord>,
     on_exit_count: AtomicU64,
+    routes_version: AtomicU64,
     web_hooks: MetadataLock<Option<Arc<dyn WebRequestHooks>>>,
-    active_requests: MetadataLock<BTreeMap<u64, ActiveHttpRequest>>,
-    active_streams: MetadataLock<BTreeMap<u64, AsyncQueue<StreamItem>>>,
-    active_ws: MetadataLock<BTreeMap<u64, AsyncQueue<OutboundWsCmd>>>,
-    synthetic_responses: MetadataLock<BTreeMap<u64, SettledSyntheticResponse>>,
-    synthetic_pending: MetadataLock<BTreeMap<u64, Deferred<(), ()>>>,
-    synthetic_tasks: MetadataLock<Vec<TrackedTask>>,
+    active_requests: RegionalHandleTable<ActiveHttpRequest>,
+    active_streams: RegionalHandleTable<AsyncQueue<StreamItem>>,
+    active_ws: RegionalHandleTable<AsyncQueue<OutboundWsCmd>>,
+    synthetic_responses: RegionalHandleTable<SettledSyntheticResponse>,
+    synthetic_pending: RegionalHandleTable<Deferred<(), ()>>,
+    synthetic_tasks: RegionalHandleTable<TrackedTask>,
     next_req_id: AtomicU64,
     bound_port: AtomicU64,
     shutting_down: AtomicBool,
@@ -1061,14 +1156,15 @@ struct WsPreparedBundle {
     config: WsConfig,
 }
 
-struct PreparedHostScope {
-    storage: EffectConstruction<ServerEnv, HttpBridgeError>,
+struct PreparedHostScope<R: HttpServerEnv> {
+    storage: EffectConstruction<R, HttpBridgeError>,
     execution: PreparedScopedExecution<HttpBridgeError>,
     server_frames: RunFrames,
     result_frames: FramePool<'static>,
     cleanup: PreparedCleanupConfig<HttpBridgeError>,
     capacity: PreparedHostCapacity,
     controls: PreparedRequestControlCapacity,
+    synth_max_dispatches: usize,
     ws: Option<WsPreparedBundle>,
 }
 
@@ -1125,9 +1221,54 @@ fn evaluate_validators_short_circuit(
     }
 }
 
+enum StreamStep {
+    Data(Bytes),
+    Trailers(HeaderMap),
+    Disconnected,
+    Eof,
+}
+
+struct OpenFileReplyArgs<'a> {
+    file: std::fs::File,
+    method: &'a Method,
+    req_headers: &'a HeaderMap,
+    content_type: &'a str,
+    headers: Vec<(String, String)>,
+}
+
+struct ActiveRequestBuildArgs<'a> {
+    req_id: u64,
+    route_id: u32,
+    req: &'a Request,
+    meta: RequestMetaExt,
+    captures: Vec<(String, String)>,
+    body: Vec<u8>,
+    is_websocket: bool,
+    is_synthetic: bool,
+    responder: Deferred<ClResponse, MandrillStatus>,
+}
+
+type StagedRequestDispatch = Result<
+    (
+        u64,
+        MandrillEvent,
+        Deferred<ClResponse, MandrillStatus>,
+        Option<SynthRequestExt>,
+        Option<crate::event_ring::InFlightGuard>,
+    ),
+    StatusCode,
+>;
+
 impl SharedServerCore {
+    const fn require_alloc(&self) -> BridgeResult<&RegionAllocator<'static>> {
+        match self.server_alloc.as_ref() {
+            Some(alloc) => Ok(alloc),
+            None => Err((MandrillStatus::SubsystemDisabled, "server partition disabled")),
+        }
+    }
+
     fn snapshot_stages(&self, phase: MandrillPipelinePhase) -> Vec<PipelineStage> {
-        self.stages.with(|list| {
+        self.stages.with_slice(|list| {
             let mut filtered: Vec<PipelineStage> =
                 list.iter().filter(|s| s.phase == phase).cloned().collect();
             filtered.sort_by_key(|s| s.order);
@@ -1138,7 +1279,8 @@ impl SharedServerCore {
     fn resolve_validators(&self, route_id: u32) -> Option<ResourceValidators> {
         if let Some(v) = self
             .route_validators
-            .with(|m| m.get(&route_id).or_else(|| m.get(&0)).cloned())
+            .get_with(&route_id, Clone::clone)
+            .or_else(|| self.route_validators.get_with(&0, Clone::clone))
         {
             return Some(v);
         }
@@ -1194,8 +1336,6 @@ impl SharedServerCore {
     }
 
     fn apply_after_stages(&self, ctx: &WebResponseContext<'_>, response: &mut http::Response<Body>) {
-        // Apply `effect_server_web::Security` defaults first so app-declared `After` pipeline stages
-        // override targeted headers cleanly while preserving sibling defaults.
         if let Some(h) = self.web_hooks.with(|v| v.clone()) {
             h.apply_response_headers(ctx, response);
         }
@@ -1229,19 +1369,32 @@ impl SharedServerCore {
             .map(|s| s.key)
             .collect();
         self.on_exit_count.fetch_add(1, Ordering::Relaxed);
-        self.on_exit_log.with(|log| {
-            if log.len() >= 1024 {
-                let _ = log.remove(0);
-            }
-            log.push(OnExitRecord {
-                method,
-                path,
-                outcome,
-                body_outcome,
-                committed,
-                stage_keys,
+        let Ok(alloc) = self.require_alloc() else {
+            return;
+        };
+        let record = OnExitRecord {
+            method,
+            path,
+            outcome,
+            body_outcome,
+            committed,
+            stage_keys,
+        };
+        let cap = self.env.handle_capacity();
+        if self
+            .on_exit_log
+            .push_in(alloc, cap, record.clone(), "on_exit_log")
+            .is_err()
+        {
+            self.on_exit_log.with_mut_slice(|slice| {
+                if !slice.is_empty() {
+                    slice.rotate_left(1);
+                    if let Some(last) = slice.last_mut() {
+                        *last = record;
+                    }
+                }
             });
-        });
+        }
     }
 
     fn effective_max_body_bytes(&self) -> usize {
@@ -1251,12 +1404,12 @@ impl SharedServerCore {
             .unwrap_or(DEFAULT_HTTP_MAX_BODY_BYTES)
     }
 
-    fn mount_ws_route(
+    fn mount_ws_route<R: HttpServerEnv>(
         self: &Arc<Self>,
-        r: Router<HttpBridgeError, ServerEnv>,
+        r: Router<HttpBridgeError, R>,
         reg: &RegisteredRoute,
-        scope: &PreparedHostScope,
-    ) -> BridgeResult<Router<HttpBridgeError, ServerEnv>> {
+        scope: &PreparedHostScope<R>,
+    ) -> BridgeResult<Router<HttpBridgeError, R>> {
         let ws = scope.ws.as_ref().ok_or((
             MandrillStatus::InternalDefect,
             "WebSocket regional bundle missing for WebSocket route",
@@ -1286,12 +1439,11 @@ impl SharedServerCore {
         };
         let auth_core = Arc::clone(self);
         let route_id = reg.route_id;
-        let flags = reg.flags;
         let policy = WebSocketPolicy::new(
             &resources,
             &ws.upgrades,
             ws_opts,
-            move |req: Request| authorize_ws_request(Arc::clone(&auth_core), req, route_id, flags),
+            move |req: Request| authorize_ws_request::<R>(&auth_core, req, route_id),
             HttpBridgeError::WebSocket,
             HttpBridgeError::Server,
         )
@@ -1301,56 +1453,67 @@ impl SharedServerCore {
         router! {
             source: r,
             websocket(&literal, policy, move |socket: ResourceValue<WebSocketConnection>| {
-                drive_effect_ws_session(Arc::clone(&sess_core), &socket)
+                drive_effect_ws_session::<R>(Arc::clone(&sess_core), &socket)
             });
         }
         .map_err(|err| map_server_config_error(&err))
     }
 
-    fn mount_http_route(
+    fn mount_http_route<R: HttpServerEnv>(
         self: &Arc<Self>,
-        mut r: Router<HttpBridgeError, ServerEnv>,
+        mut r: Router<HttpBridgeError, R>,
         routes: &[RegisteredRoute],
         reg: &RegisteredRoute,
-    ) -> BridgeResult<Router<HttpBridgeError, ServerEnv>> {
+    ) -> BridgeResult<Router<HttpBridgeError, R>> {
         let method_set = parse_method_set(&reg.method)?;
         let eff_route = RegisteredRoute::build_effect_route(&reg.segments)?;
         let core = Arc::clone(self);
         let route_id = reg.route_id;
-        let flags = reg.flags;
         let cap_names = Arc::new(reg.capture_names.clone());
-        r = r.methods(method_set.clone(), eff_route, move |vals: Vec<String>| {
-            let pairs: Vec<(String, String)> = cap_names.iter().cloned().zip(vals).collect();
-            make_cl_endpoint(Arc::clone(&core), route_id, flags, pairs)
-        });
-        if (flags & MANDRILL_ROUTE_FLAG_TRAVERSE) == 0 {
+        r = router! {
+            source: r,
+            methods(method_set.clone(), eff_route, move |vals: Vec<String>| {
+                let pairs: Vec<(String, String)> = cap_names.iter().cloned().zip(vals).collect();
+                make_cl_endpoint::<R>(Arc::clone(&core), route_id, pairs)
+            }),
+        }
+        .map_err(|err| map_server_config_error(&err))?;
+        if (reg.flags & MANDRILL_ROUTE_FLAG_TRAVERSE) == 0 {
             return Ok(r);
         }
+        self.mount_traverse_variants(r, routes, reg, method_set)
+    }
+
+    fn mount_traverse_variants<R: HttpServerEnv>(
+        self: &Arc<Self>,
+        mut r: Router<HttpBridgeError, R>,
+        routes: &[RegisteredRoute],
+        reg: &RegisteredRoute,
+        method_set: HttpMethodSet,
+    ) -> BridgeResult<Router<HttpBridgeError, R>> {
+        let route_id = reg.route_id;
         if let Some((RouteSegment::CatchAll(tail_name), prefix_segs)) = reg.segments.split_last() {
             if !has_matching_bare_route(routes, reg, prefix_segs) && !prefix_segs.is_empty() {
-                if let Ok(bare_route) = RegisteredRoute::build_effect_route(prefix_segs) {
-                    let core = Arc::clone(self);
-                    let cap_names = Arc::new(reg.capture_names.clone());
-                    let tail = tail_name.clone();
-                    r = r.methods(method_set.clone(), bare_route, move |vals: Vec<String>| {
-                        let mut pairs: Vec<(String, String)> =
-                            cap_names.iter().cloned().zip(vals).collect();
-                        pairs.push((tail.clone(), String::new()));
-                        make_cl_endpoint(Arc::clone(&core), route_id, flags, pairs)
-                    });
-                }
-                if let Ok(slash_route) =
-                    RegisteredRoute::build_effect_route_trailing_slash(prefix_segs)
+                for variant in [
+                    RegisteredRoute::build_effect_route(prefix_segs),
+                    RegisteredRoute::build_effect_route_trailing_slash(prefix_segs),
+                ]
+                .into_iter()
+                .flatten()
                 {
                     let core = Arc::clone(self);
                     let cap_names = Arc::new(reg.capture_names.clone());
                     let tail = tail_name.clone();
-                    r = r.methods(method_set, slash_route, move |vals: Vec<String>| {
-                        let mut pairs: Vec<(String, String)> =
-                            cap_names.iter().cloned().zip(vals).collect();
-                        pairs.push((tail.clone(), String::new()));
-                        make_cl_endpoint(Arc::clone(&core), route_id, flags, pairs)
-                    });
+                    r = router! {
+                        source: r,
+                        methods(method_set.clone(), variant, move |vals: Vec<String>| {
+                            let mut pairs: Vec<(String, String)> =
+                                cap_names.iter().cloned().zip(vals).collect();
+                            pairs.push((tail.clone(), String::new()));
+                            make_cl_endpoint::<R>(Arc::clone(&core), route_id, pairs)
+                        }),
+                    }
+                    .map_err(|err| map_server_config_error(&err))?;
                 }
             }
         } else {
@@ -1361,21 +1524,26 @@ impl SharedServerCore {
                 let mut names = reg.capture_names.clone();
                 names.push(String::from("subpath"));
                 let cap_names = Arc::new(names);
-                r = r.methods(method_set, trav_route, move |vals: Vec<String>| {
-                    let pairs: Vec<(String, String)> = cap_names.iter().cloned().zip(vals).collect();
-                    make_cl_endpoint(Arc::clone(&core), route_id, flags, pairs)
-                });
+                r = router! {
+                    source: r,
+                    methods(method_set, trav_route, move |vals: Vec<String>| {
+                        let pairs: Vec<(String, String)> =
+                            cap_names.iter().cloned().zip(vals).collect();
+                        make_cl_endpoint::<R>(Arc::clone(&core), route_id, pairs)
+                    }),
+                }
+                .map_err(|err| map_server_config_error(&err))?;
             }
         }
         Ok(r)
     }
 
-    fn build_effect_router(
+    fn build_effect_router<R: HttpServerEnv>(
         self: &Arc<Self>,
-        scope: &PreparedHostScope,
-    ) -> BridgeResult<Router<HttpBridgeError, ServerEnv>> {
-        let routes = self.routes.with(|v| v.clone());
-        let mut r: Router<HttpBridgeError, ServerEnv> = router! {}
+        scope: &PreparedHostScope<R>,
+    ) -> BridgeResult<Router<HttpBridgeError, R>> {
+        let routes = self.routes.with_slice(<[RegisteredRoute]>::to_vec);
+        let mut r: Router<HttpBridgeError, R> = router! {}
             .map_err(|_| (MandrillStatus::InternalDefect, "effect_server router init failed"))?;
         for reg in &routes {
             if (reg.flags & MANDRILL_ROUTE_FLAG_WEBSOCKET) != 0 {
@@ -1385,43 +1553,121 @@ impl SharedServerCore {
             }
         }
         let fallback_core = Arc::clone(self);
-        r = r.fallback(make_cl_endpoint(fallback_core, 0, 0, Vec::new()));
-        Ok(r)
+        router! {
+            source: r,
+            fallback(make_cl_endpoint::<R>(fallback_core, 0, Vec::new())),
+        }
+        .map_err(|err| map_server_config_error(&err))
     }
 
-    async fn read_cl_request_body(
-        &self,
-        req: &Request,
+    fn build_active_request(&self, args: ActiveRequestBuildArgs<'_>) -> ActiveHttpRequest {
+        let peer = args
+            .req
+            .with_extensions(|ext| ext.get::<SocketAddr>().copied())
+            .or(args.meta.peer_addr);
+        let secure_transport = self.resolve_secure_transport(peer, args.req.headers());
+        let remote_addr = peer.map_or_else(
+            || {
+                if args.is_synthetic {
+                    String::from("127.0.0.1")
+                } else {
+                    String::new()
+                }
+            },
+            |addr| addr.ip().to_string(),
+        );
+        ActiveHttpRequest {
+            request_id: args.req_id,
+            route_id: args.route_id,
+            method: args.req.method().as_str().to_owned(),
+            path: args.req.uri().path().to_owned(),
+            query: args.req.uri().query().unwrap_or("").to_owned(),
+            csp_nonce: args.meta.csp_nonce,
+            locale_tag: args.meta.locale_tag,
+            trace_hi: args.meta.trace_hi,
+            trace_lo: args.meta.trace_lo,
+            headers: collect_http_headers(args.req.headers()),
+            captures: args.captures,
+            body: args.body,
+            server_port: args.meta.server_port,
+            is_websocket: args.is_websocket,
+            secure_transport,
+            remote_addr,
+            protocol: String::from(http_version_str(args.req.version())),
+            responder: Some(args.responder),
+        }
+    }
+
+    fn read_body_effect<R: HttpServerEnv>(
+        self: &Arc<Self>,
+        req: Request,
         is_websocket: bool,
-    ) -> Result<Vec<u8>, StatusCode> {
-        if is_websocket {
-            return Ok(Vec::new());
-        }
-        let max_bytes = self.effective_max_body_bytes();
-        let limit = BodyLimit::new(NonZeroUsize::new(max_bytes).unwrap_or(NonZeroUsize::MIN));
-        match req.read_bytes(limit).await {
-            Ok(b) => Ok(b.to_vec()),
-            Err(ServerError::Limit(_)) => Err(StatusCode::PAYLOAD_TOO_LARGE),
-            Err(_) => Ok(Vec::new()),
+    ) -> Effect<Vec<u8>, StatusCode, R> {
+        let core = Arc::clone(self);
+        effect_try_future! {
+            once;
+            body: move |_cancel| async move {
+                if is_websocket {
+                    return Ok(Vec::new());
+                }
+                let max_bytes = core.effective_max_body_bytes();
+                let limit =
+                    BodyLimit::new(NonZeroUsize::new(max_bytes).unwrap_or(NonZeroUsize::MIN));
+                match req.read_bytes(limit).await {
+                    Ok(b) => Ok(b.to_vec()),
+                    Err(ServerError::Limit(_)) => Err(StatusCode::PAYLOAD_TOO_LARGE),
+                    Err(_) => Ok(Vec::new()),
+                }
+            },
+            on_error: core::convert::identity,
         }
     }
 
-    async fn push_cl_request_event(
-        &self,
+    fn reserve_request_cancel(&self, req: &Request) -> Result<Cancellation, StatusCode> {
+        req.cancellation()
+            .try_clone()
+            .or_else(|_| self.env.op_cancel_pool.reserve())
+            .or_else(|_| self.env.cancellation.try_clone())
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)
+    }
+
+    fn register_active_cl_request(
+        self: &Arc<Self>,
         req: &Request,
-        req_id: u64,
         route_id: u32,
+        captures: Vec<(String, String)>,
+        body: Vec<u8>,
         is_websocket: bool,
-        trace_hi: u64,
-        trace_lo: u64,
-    ) -> bool {
-        let ev_kind = if is_websocket {
-            MandrillEventKind::WsConnect
-        } else {
-            MandrillEventKind::HttpRequest
-        };
+    ) -> StagedRequestDispatch {
+        if self.shutting_down.load(Ordering::Acquire) {
+            return Err(StatusCode::SERVICE_UNAVAILABLE);
+        }
+        let synth = req.with_extensions(|ext| ext.get::<SynthRequestExt>().cloned());
+        let req_id = synth
+            .as_ref()
+            .map_or_else(|| self.next_req_id.fetch_add(1, Ordering::Relaxed), |s| s.req_id);
+        let meta = req
+            .with_extensions(|ext| ext.get::<RequestMetaExt>().cloned())
+            .unwrap_or_default();
+        let (trace_hi, trace_lo, span_id) = (meta.trace_hi, meta.trace_lo, meta.trace_span_id);
+        let responder = Deferred::<ClResponse, MandrillStatus>::new();
+        let active = self.build_active_request(ActiveRequestBuildArgs {
+            req_id,
+            route_id,
+            req,
+            meta,
+            captures,
+            body,
+            is_websocket,
+            is_synthetic: synth.is_some(),
+            responder: responder.clone(),
+        });
+        let alloc = self.require_alloc().map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+        self.active_requests
+            .insert_in(alloc, self.env.handle_capacity(), req_id, active, "active_requests")
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
         let event = MandrillEvent {
-            kind: ev_kind as u32,
+            kind: if is_websocket { MandrillEventKind::WsConnect } else { MandrillEventKind::HttpRequest } as u32,
             status: MandrillStatus::Ok.as_i32(),
             resource_id: req_id,
             aux_id: u64::from(route_id),
@@ -1429,322 +1675,664 @@ impl SharedServerCore {
             trace_id_lo: trace_lo,
             ..MandrillEvent::empty()
         };
-        match req.cancellation().try_cancelled() {
-            Ok(cancelled) => matches!(
-                race_futures(self.env.event_ring.push_async(event), cancelled).await,
-                Either::Left(Ok(()))
-            ),
-            Err(_) => self.env.event_ring.push_async(event).await.is_ok(),
-        }
+        let live_guard = synth.is_none().then(|| {
+            crate::event_ring::InFlightGuard::begin(
+                Arc::clone(&self.env),
+                crate::event_ring::InFlightMeta {
+                    op_id: crate::event_ring::HTTP_LIVE_OP_BASE | req_id,
+                    subsystem: "http",
+                    label: if is_websocket { "ws_request" } else { "live_request" },
+                    resource_id: req_id,
+                    trace_id_hi: trace_hi,
+                    trace_id_lo: trace_lo,
+                    span_id,
+                },
+            )
+        });
+        Ok((req_id, event, responder, synth, live_guard))
     }
 
-    async fn dispatch_cl_request(
+    fn dispatch_cl_request_effect<R: HttpServerEnv>(
         self: &Arc<Self>,
         req: Request,
         route_id: u32,
         captures: Vec<(String, String)>,
         is_websocket: bool,
-    ) -> Result<(u64, ClResponse), StatusCode> {
-        if self.shutting_down.load(Ordering::Acquire) {
-            return Err(StatusCode::SERVICE_UNAVAILABLE);
-        }
-        let req_id = self.next_req_id.fetch_add(1, Ordering::Relaxed);
-        let meta = req
-            .with_extensions(|ext| ext.get::<RequestMetaExt>().cloned())
-            .unwrap_or_default();
-        let peer = req
-            .with_extensions(|ext| ext.get::<SocketAddr>().copied())
-            .or(meta.peer_addr);
-        let secure_transport = self.resolve_secure_transport(peer, req.headers());
-        let remote_addr = peer.map_or_else(String::new, |addr| addr.ip().to_string());
-        let _inflight = crate::event_ring::InFlightGuard::begin(
-            Arc::clone(&self.env),
-            crate::event_ring::InFlightMeta {
-                op_id: crate::event_ring::HTTP_LIVE_OP_BASE | req_id,
-                subsystem: "http",
-                label: if is_websocket { "ws_request" } else { "live_request" },
-                resource_id: req_id,
-                trace_id_hi: meta.trace_hi,
-                trace_id_lo: meta.trace_lo,
-                span_id: meta.trace_span_id,
+    ) -> Effect<(u64, ClResponse), StatusCode, R> {
+        let Ok(body_req) = req.try_clone() else {
+            return fail_status_effect(StatusCode::SERVICE_UNAVAILABLE);
+        };
+        let core = Arc::clone(self);
+        effect! {
+            bind;
+            program: self.read_body_effect::<R>(body_req, is_websocket),
+            body: move |body| {
+                let Ok(req) = req.try_clone() else {
+                    return fail_status_effect(StatusCode::SERVICE_UNAVAILABLE);
+                };
+                let reg = match core.register_active_cl_request(
+                    &req,
+                    route_id,
+                    captures.clone(),
+                    body,
+                    is_websocket,
+                ) {
+                    Ok(v) => v,
+                    Err(st) => return fail_status_effect(st),
+                };
+                let (req_id, event, responder, synth, live_guard) = reg;
+                let core = Arc::clone(&core);
+                effect_try_future! {
+                    once;
+                    body: move |_cancel| async move {
+                        let _guard = live_guard;
+                        let outcome = if let Some(s) = synth {
+                            let _ = core.env.complete_deferred_now(&s.ready_gate, Exit::Success(()));
+                            let c = core.reserve_request_cancel(&req)?;
+                            match race_futures(
+                                core.env.await_deferred(&responder, c),
+                                core.env.event_ring.push_async(event),
+                            )
+                            .await
+                            {
+                                Either::Left(exit) => exit,
+                                Either::Right(Ok(())) => {
+                                    let c2 = core.reserve_request_cancel(&req)?;
+                                    core.env.await_deferred(&responder, c2).await
+                                }
+                                Either::Right(Err(_)) => Exit::Fail(MandrillStatus::Closed),
+                            }
+                        } else {
+                            let pushed = match req.cancellation().try_cancelled() {
+                                Ok(cancelled) => matches!(
+                                    race_futures(core.env.event_ring.push_async(event), cancelled).await,
+                                    Either::Left(Ok(()))
+                                ),
+                                Err(_) => core.env.event_ring.push_async(event).await.is_ok(),
+                            };
+                            if !pushed {
+                                let _ = core.active_requests.remove(&req_id);
+                                return Err(StatusCode::SERVICE_UNAVAILABLE);
+                            }
+                            let c = core.reserve_request_cancel(&req)?;
+                            core.env.await_deferred(&responder, c).await
+                        };
+                        let _ = core.active_requests.remove(&req_id);
+                        match outcome {
+                            Exit::Success(cl_resp) => Ok((req_id, cl_resp)),
+                            Exit::Fail(_)
+                            | Exit::Interrupted
+                            | Exit::Die(_)
+                            | Exit::FinalizationFailed(_) => Err(StatusCode::INTERNAL_SERVER_ERROR),
+                        }
+                    },
+                    on_error: core::convert::identity,
+                }
             },
-        );
-        let body = self.read_cl_request_body(&req, is_websocket).await?;
-        let responder = Deferred::<ClResponse, MandrillStatus>::new();
-        let active = ActiveHttpRequest {
-            request_id: req_id,
-            route_id,
-            method: req.method().as_str().to_owned(),
-            path: req.uri().path().to_owned(),
-            query: req.uri().query().unwrap_or("").to_owned(),
-            csp_nonce: meta.csp_nonce,
-            locale_tag: meta.locale_tag,
-            trace_hi: meta.trace_hi,
-            trace_lo: meta.trace_lo,
-            headers: collect_http_headers(req.headers()),
-            captures,
-            body,
-            server_port: meta.server_port,
-            is_websocket,
-            secure_transport,
-            remote_addr,
-            protocol: format!("{:?}", req.version()),
-            responder: Some(responder.clone()),
-        };
-        self.active_requests.with(|m| {
-            let _ = m.insert(req_id, active);
-        });
-        if !self
-            .push_cl_request_event(&req, req_id, route_id, is_websocket, meta.trace_hi, meta.trace_lo)
-            .await
-        {
-            self.active_requests.with(|m| {
-                let _ = m.remove(&req_id);
-            });
-            return Err(StatusCode::SERVICE_UNAVAILABLE);
         }
-        let wait_cancel = req
-            .cancellation()
-            .try_clone()
-            .or_else(|_| self.env.op_cancel_pool.reserve())
-            .or_else(|_| self.env.cancellation.try_clone())
-            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-        let response = self.env.await_deferred(&responder, wait_cancel).await;
-        self.active_requests.with(|m| {
-            let _ = m.remove(&req_id);
-        });
-        let Exit::Success(cl_resp) = response else {
-            return Err(StatusCode::INTERNAL_SERVER_ERROR);
-        };
-        Ok((req_id, cl_resp))
     }
 
-    async fn handle_request(
+    fn handle_request_effect<R: HttpServerEnv>(
         self: Arc<Self>,
         req: Request,
         route_id: u32,
         captures: Vec<(String, String)>,
-    ) -> Result<Reply<HttpBridgeError, ServerEnv>, HttpBridgeError> {
+    ) -> Effect<Reply<HttpBridgeError, R>, HttpBridgeError, R> {
+        let is_synthetic = req.with_extensions(|ext| ext.get::<SynthRequestExt>().is_some());
         if let Some(validators) = self.resolve_validators(route_id)
             && let Some(short_resp) =
                 evaluate_validators_short_circuit(&validators, req.method(), req.headers())
         {
-            return Ok(reply! { native(short_resp) });
+            return effect_sync! { once; body: move || reply! { native(short_resp) }, };
         }
         let hooks = self.web_hooks.with(|v| v.clone());
-        if let Some(h) = &hooks
-            && let Some(short_resp) = h
-                .check_before_request(
-                    req.method(),
-                    req.uri().path(),
-                    req.uri().query(),
-                    req.headers(),
-                )
-                .await
-        {
-            return Ok(reply! { native(short_resp) });
+        let req_info = Arc::new(RequestReplyMeta::from_request(&req, is_synthetic));
+        let pre_check = precheck_web_hooks_effect::<R>(hooks.clone(), Arc::clone(&req_info));
+        let core_dispatch = Arc::clone(&self);
+        effect! {
+            bind;
+            program: pre_check,
+            body: move |short| {
+                if let Some(short_resp) = short {
+                    return effect_sync! { once; body: move || reply! { native(short_resp) }, };
+                }
+                let Ok(req_cloned) = req.try_clone() else {
+                    return native_status_reply_effect(StatusCode::SERVICE_UNAVAILABLE);
+                };
+                let dispatch = effect_map_error! {
+                    program: effect_recover! {
+                        program: effect_map! {
+                            program: core_dispatch.dispatch_cl_request_effect::<R>(
+                                req_cloned,
+                                route_id,
+                                captures.clone(),
+                                false,
+                            ),
+                            map: Ok::<_, StatusCode>,
+                        },
+                        recover: |st: StatusCode| effect_sync! { once; body: move || Err(st), },
+                    },
+                    map: |st: StatusCode| {
+                        HttpBridgeError::Server(ServerError::Invalid(st.as_str().to_owned()))
+                    },
+                };
+                let (core_reply, hooks, req_info) =
+                    (Arc::clone(&core_dispatch), hooks.clone(), Arc::clone(&req_info));
+                effect! {
+                    bind;
+                    program: dispatch,
+                    body: move |settled| {
+                        settle_cl_reply_effect::<R>(
+                            Arc::clone(&core_reply),
+                            hooks.clone(),
+                            Arc::clone(&req_info),
+                            settled,
+                        )
+                    },
+                }
+            },
         }
-        let req_method = req.method().clone();
-        let req_path = req.uri().path().to_owned();
-        let req_query = req.uri().query().map(str::to_owned);
-        let req_headers = req.headers().clone();
+    }
+}
+
+fn fail_status_effect<T: Send + 'static, R: HttpServerEnv>(
+    status: StatusCode,
+) -> Effect<T, StatusCode, R> {
+    effect_try_sync! { once; body: move || Err(status), on_error: core::convert::identity, }
+}
+
+fn native_status_reply_effect<R: HttpServerEnv>(
+    status: StatusCode,
+) -> Effect<Reply<HttpBridgeError, R>, HttpBridgeError, R> {
+    effect_sync! {
+        once;
+        body: move || reply! { native(build_native_bytes_response(status, &[], "", Bytes::new())) },
+    }
+}
+
+fn resolve_media_header(content_type: &str, default_media: &'static str) -> HeaderValue {
+    let media_str = if content_type.is_empty() { default_media } else { content_type };
+    HeaderValue::from_str(media_str)
+        .unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream"))
+}
+
+struct RequestReplyMeta {
+    method: Method,
+    path: String,
+    query: Option<String>,
+    headers: HeaderMap,
+    nonce: String,
+    peer_addr: Option<SocketAddr>,
+    is_synthetic: bool,
+}
+
+impl RequestReplyMeta {
+    fn from_request(req: &Request, is_synthetic: bool) -> Self {
         let meta = req
             .with_extensions(|ext| ext.get::<RequestMetaExt>().cloned())
             .unwrap_or_default();
         let peer_addr = req
             .with_extensions(|ext| ext.get::<SocketAddr>().copied())
             .or(meta.peer_addr);
-        let (req_id, mut cl_resp) =
-            match self.dispatch_cl_request(req, route_id, captures, false).await {
-                Ok(settled) => settled,
+        Self {
+            method: req.method().clone(),
+            path: req.uri().path().to_owned(),
+            query: req.uri().query().map(str::to_owned),
+            headers: req.headers().clone(),
+            nonce: meta.csp_nonce,
+            peer_addr,
+            is_synthetic,
+        }
+    }
+}
+
+fn precheck_web_hooks_effect<R: HttpServerEnv>(
+    hooks: Option<Arc<dyn WebRequestHooks>>,
+    info: Arc<RequestReplyMeta>,
+) -> Effect<Option<http::Response<Body>>, HttpBridgeError, R> {
+    effect_try_future! {
+        once;
+        body: move |_cancel| async move {
+            match &hooks {
+                Some(h) => Ok(h
+                    .check_before_request(&info.method, &info.path, info.query.as_deref(), &info.headers)
+                    .await),
+                None => Ok(None),
+            }
+        },
+        on_error: core::convert::identity,
+    }
+}
+
+fn settle_cl_reply_effect<R: HttpServerEnv>(
+    core: Arc<SharedServerCore>,
+    hooks: Option<Arc<dyn WebRequestHooks>>,
+    info: Arc<RequestReplyMeta>,
+    settled: Result<(u64, ClResponse), StatusCode>,
+) -> Effect<Reply<HttpBridgeError, R>, HttpBridgeError, R> {
+    effect_try_future! {
+        once;
+        body: move |_cancel| async move {
+            let (req_id, mut cl_resp) = match settled {
+                Ok(pair) => pair,
                 Err(status) => {
                     return Ok(reply! {
                         native(build_native_bytes_response(status, &[], "", Bytes::new()))
                     });
                 }
             };
-        if let Some(h) = &hooks
-            && let ClResponse::Bytes {
-                status,
-                headers,
-                content_type,
-                body,
-                trailers,
-            } = &mut cl_resp
-            && trailers.is_empty()
-        {
-            let ctx = WebResponseContext {
-                nonce: &meta.csp_nonce,
-                method: &req_method,
-                path: &req_path,
-                query: req_query.as_deref(),
-                req_headers: &req_headers,
-                peer_addr,
-            };
-            h.postprocess_finite_response(&ctx, status, headers, content_type, body)
-                .await;
-        }
-        Ok(build_reply_from_cl(self, req_id, cl_resp))
+            if let Some(h) = &hooks
+                && let ClResponse::Bytes { status, headers, content_type, body, trailers } = &mut cl_resp
+                && trailers.is_empty()
+            {
+                let ctx = WebResponseContext {
+                    nonce: &info.nonce,
+                    method: &info.method,
+                    path: &info.path,
+                    query: info.query.as_deref(),
+                    req_headers: &info.headers,
+                    peer_addr: info.peer_addr,
+                };
+                h.postprocess_finite_response(&ctx, status, headers, content_type, body).await;
+            }
+            Ok(build_reply_from_cl(core, req_id, cl_resp, &info.method, &info.headers, info.is_synthetic))
+        },
+        on_error: core::convert::identity,
     }
 }
 
-fn build_reply_from_cl(
+fn apply_reply_headers<R: HttpServerEnv>(
+    mut rep: Reply<HttpBridgeError, R>,
+    headers: Vec<(String, String)>,
+    content_type: &str,
+) -> Reply<HttpBridgeError, R> {
+    let has_explicit_ct = headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("content-type"));
+    for (k, v) in headers {
+        if let (Ok(hn), Ok(hv)) = (HeaderName::from_bytes(k.as_bytes()), HeaderValue::from_str(&v)) {
+            rep = if hn == CONTENT_TYPE {
+                reply! { header(hn, hv), source(rep) }
+            } else {
+                reply! { append_header(hn, hv), source(rep) }
+            };
+        }
+    }
+    if content_type.is_empty() && !has_explicit_ct {
+        rep = reply! { remove_header(CONTENT_TYPE), source(rep) };
+    }
+    rep
+}
+
+fn append_extra_headers<R: HttpServerEnv>(
+    mut rep: Reply<HttpBridgeError, R>,
+    headers: Vec<(String, String)>,
+) -> Reply<HttpBridgeError, R> {
+    for (k, v) in headers {
+        if let (Ok(hn), Ok(hv)) = (HeaderName::from_bytes(k.as_bytes()), HeaderValue::from_str(&v)) {
+            rep = reply! { append_header(hn, hv), source(rep) };
+        }
+    }
+    rep
+}
+
+fn read_open_file_range(
+    file: &mut std::fs::File,
+    method: &Method,
+    start: u64,
+    span: usize,
+) -> Option<Bytes> {
+    if *method == Method::HEAD {
+        return Some(Bytes::new());
+    }
+    let mut buf = vec![0_u8; span];
+    if span > 0 && (file.seek(SeekFrom::Start(start)).is_err() || file.read_exact(&mut buf).is_err()) {
+        return None;
+    }
+    Some(Bytes::from(buf))
+}
+
+fn build_open_file_reply<R: HttpServerEnv>(args: OpenFileReplyArgs<'_>) -> Reply<HttpBridgeError, R> {
+    let OpenFileReplyArgs { mut file, method, req_headers, content_type, headers } = args;
+    let Ok(meta) = file.metadata() else {
+        return reply! { native(build_native_bytes_response(StatusCode::INTERNAL_SERVER_ERROR, &[], "", Bytes::new())) };
+    };
+    let length = meta.len();
+    let media = resolve_media_header(content_type, "application/octet-stream");
+    let range_outcome = if *method == Method::GET {
+        resolve_single_byte_range(req_headers.get(RANGE), req_headers.get(IF_RANGE), None, None, length)
+    } else {
+        Ok(ByteRangeOutcome::Full)
+    };
+    let (status_code, start, end, partial) = match range_outcome {
+        Ok(ByteRangeOutcome::Full) => (StatusCode::OK, 0_u64, length, false),
+        Ok(ByteRangeOutcome::Partial { start, end_inclusive }) => {
+            (StatusCode::PARTIAL_CONTENT, start, end_inclusive.saturating_add(1), true)
+        }
+        Ok(ByteRangeOutcome::Unsatisfiable) => {
+            let mut range_buf = StackFmt::<64>::new();
+            let _ = write!(range_buf, "bytes */{length}");
+            let bs = BodyStatus::new(StatusCode::RANGE_NOT_SATISFIABLE).unwrap_or(BodyStatus::Ok);
+            let mut rep = reply! { status(bs), bytes(Bytes::new(), media) };
+            if let Ok(hv) = HeaderValue::from_str(range_buf.as_str()) {
+                rep = reply! { header(CONTENT_RANGE, hv), source(rep) };
+            }
+            return rep;
+        }
+        Err(_) => {
+            return reply! { native(build_native_bytes_response(StatusCode::BAD_REQUEST, &[], "text/plain", Bytes::new())) };
+        }
+    };
+    let span = usize::try_from(end.saturating_sub(start)).unwrap_or(0);
+    let Some(body) = read_open_file_range(&mut file, method, start, span) else {
+        return reply! { native(build_native_bytes_response(StatusCode::INTERNAL_SERVER_ERROR, &[], "", Bytes::new())) };
+    };
+    let bs = BodyStatus::new(status_code).unwrap_or(BodyStatus::Ok);
+    let mut rep = reply! {
+        status(bs),
+        header(ACCEPT_RANGES, HeaderValue::from_static("bytes")),
+        header(CONTENT_LENGTH, HeaderValue::from(span)),
+        bytes(body, media)
+    };
+    if partial {
+        let mut range_buf = StackFmt::<64>::new();
+        let _ = write!(range_buf, "bytes {start}-{}/{length}", end.saturating_sub(1));
+        if let Ok(hv) = HeaderValue::from_str(range_buf.as_str()) {
+            rep = reply! { header(CONTENT_RANGE, hv), source(rep) };
+        }
+    }
+    append_extra_headers(rep, headers)
+}
+
+fn build_reply_from_cl<R: HttpServerEnv>(
     core: Arc<SharedServerCore>,
     req_id: u64,
     cl_resp: ClResponse,
-) -> Reply<HttpBridgeError, ServerEnv> {
+    req_method: &Method,
+    req_headers: &HeaderMap,
+    is_synthetic: bool,
+) -> Reply<HttpBridgeError, R> {
     match cl_resp {
-        ClResponse::Bytes {
-            status,
-            headers,
-            content_type,
-            body,
-            trailers,
-        } => {
-            if trailers.is_empty() {
-                return reply! {
-                    native(build_native_bytes_response(status, &headers, &content_type, body))
-                };
-            }
-            let Ok(bs) = HttpStatus::new(status) else {
-                return reply! {
-                    native(build_native_bytes_response(status, &headers, &content_type, body))
-                };
+        ClResponse::Bytes { status, headers, content_type, body, trailers } => {
+            let Ok(bs) = BodyStatus::new(status) else {
+                return reply! { native(build_native_bytes_response(status, &headers, &content_type, body)) };
             };
-            let media_str = if content_type.is_empty() {
-                "application/octet-stream"
+            let media = resolve_media_header(&content_type, "application/octet-stream");
+            let rep = if trailers.is_empty() {
+                reply! { status(bs), bytes(body, media) }
             } else {
-                content_type.as_str()
+                let body_prog = stream! {
+                    body |writer| {
+                        let body = body.clone();
+                        let trailers = trailers.clone();
+                        if !body.is_empty() {
+                            stream! { write; writer: writer, bytes: body }?;
+                        }
+                        writer.trailers(trailers)?;
+                        ()
+                    }
+                };
+                reply! { status(bs), stream(body_prog, media) }
             };
-            let media = HeaderValue::from_str(media_str)
-                .unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream"));
-            let mut rep = reply! { status(bs), bytes(body, media) };
-            for (k, v) in headers {
-                if let (Ok(hn), Ok(hv)) =
-                    (HeaderName::from_bytes(k.as_bytes()), HeaderValue::from_str(&v))
-                {
-                    rep = reply! { append_header(hn, hv), source(rep) };
-                }
-            }
-            for (k, v) in &trailers {
-                rep = reply! { trailer(k.clone(), v.clone()), source(rep) };
-            }
-            rep
+            apply_reply_headers(rep, headers, &content_type)
         }
-        ClResponse::Stream {
-            status,
-            flags,
-            headers,
-            content_type,
-            rx,
-        } => build_stream_reply(core, req_id, status, flags, headers, content_type, rx),
-        ClResponse::File {
-            path,
-            content_type,
-            headers,
-            ..
-        } => {
-            let media_str = if content_type.is_empty() {
-                "application/octet-stream"
-            } else {
-                content_type.as_str()
-            };
-            let media = HeaderValue::from_str(media_str)
-                .unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream"));
-            let mut rep = reply! { file_path(path, media) };
-            for (k, v) in headers {
-                if let (Ok(hn), Ok(hv)) =
-                    (HeaderName::from_bytes(k.as_bytes()), HeaderValue::from_str(&v))
-                {
-                    rep = reply! { append_header(hn, hv), source(rep) };
-                }
+        ClResponse::Stream { status, flags, headers, content_type, rx } => {
+            build_stream_reply(core, req_id, status, flags, headers, &content_type, rx)
+        }
+        ClResponse::File { path, opened_file, content_type, headers } => {
+            if let Some(file) = opened_file && (is_synthetic || !path.exists()) {
+                return build_open_file_reply(OpenFileReplyArgs {
+                    file,
+                    method: req_method,
+                    req_headers,
+                    content_type: &content_type,
+                    headers,
+                });
             }
-            rep
+            let media = resolve_media_header(&content_type, "application/octet-stream");
+            append_extra_headers(reply! { file_path(path, media) }, headers)
         }
     }
 }
 
-fn authorize_ws_request(
-    core: Arc<SharedServerCore>,
+fn authorize_ws_request<R: HttpServerEnv>(
+    core: &Arc<SharedServerCore>,
     req: Request,
     route_id: u32,
-    _flags: u32,
-) -> Effect<(), HttpBridgeError, ServerEnv> {
-    effect_future! {
-        exit_with_context;
-        body: move |_env: Arc<ServerEnv>, _ctx| {
-            let core = Arc::clone(&core);
-            let req = req.try_clone();
-            async move {
-                let Ok(req) = req else {
-                    return Exit::Fail(HttpBridgeError::Server(ServerError::Invalid(
-                        "WS request clone failed".into(),
-                    )));
-                };
-                if let Some(validators) = core.resolve_validators(route_id)
-                    && let Some(short_resp) =
-                        evaluate_validators_short_circuit(&validators, req.method(), req.headers())
-                {
-                    return Exit::Fail(HttpBridgeError::WsRejected(Box::new(short_resp)));
-                }
-                let is_upgrade =
-                    req.with_extensions(|ext| ext.get::<UpgradeSlot>().is_some());
-                let (req_id, cl_resp) = match core
-                    .dispatch_cl_request(
-                        match req.try_clone() {
-                            Ok(r) => r,
-                            Err(e) => return Exit::Fail(HttpBridgeError::Server(ServerError::Memory(e))),
-                        },
-                        route_id,
-                        Vec::new(),
-                        is_upgrade,
-                    )
-                    .await
-                {
-                    Ok(v) => v,
-                    Err(status) => {
-                        return Exit::Fail(HttpBridgeError::WsRejected(Box::new(
-                            build_native_bytes_response(status, &[], "", Bytes::new()),
-                        )));
+) -> Effect<(), HttpBridgeError, R> {
+    if let Some(validators) = core.resolve_validators(route_id)
+        && let Some(short_resp) =
+            evaluate_validators_short_circuit(&validators, req.method(), req.headers())
+    {
+        return effect_try_sync! {
+            once;
+            body: move || Err(HttpBridgeError::WsRejected(Box::new(short_resp))),
+            on_error: core::convert::identity,
+        };
+    }
+    let is_upgrade = req.with_extensions(|ext| ext.get::<UpgradeSlot>().is_some());
+    let Ok(req_for_ext) = req.try_clone() else {
+        return effect_try_sync! {
+            once;
+            body: || Err(HttpBridgeError::Server(ServerError::Memory(MemoryError::Closed))),
+            on_error: core::convert::identity,
+        };
+    };
+    let dispatch = effect_map_error! {
+        program: core.dispatch_cl_request_effect::<R>(req, route_id, Vec::new(), is_upgrade),
+        map: |st: StatusCode| HttpBridgeError::WsRejected(Box::new(build_native_bytes_response(st, &[], "", Bytes::new()))),
+    };
+    effect! {
+        bind;
+        program: dispatch,
+        body: move |(req_id, cl_resp)| {
+            let req_for_ext = req_for_ext.try_clone();
+            effect_try_sync! {
+                once;
+                body: move || match cl_resp {
+                    ClResponse::Bytes { status: StatusCode::SWITCHING_PROTOCOLS, .. } if is_upgrade => {
+                        let ext = req_for_ext.map_err(|e| HttpBridgeError::Server(ServerError::Memory(e)))?;
+                        ext.insert_extension(WsConnIdExt(req_id));
+                        Ok(())
                     }
-                };
-                match cl_resp {
-                    ClResponse::Bytes {
-                        status: StatusCode::SWITCHING_PROTOCOLS,
-                        ..
-                    } if is_upgrade => {
-                        req.insert_extension(WsConnIdExt(req_id));
-                        Exit::Success(())
-                    }
-                    ClResponse::Bytes {
-                        status,
-                        headers,
-                        content_type,
-                        body,
-                        ..
-                    } => Exit::Fail(HttpBridgeError::WsRejected(Box::new(
-                        build_native_bytes_response(status, &headers, &content_type, body),
+                    ClResponse::Bytes { status, headers, content_type, body, .. } => Err(
+                        HttpBridgeError::WsRejected(Box::new(build_native_bytes_response(status, &headers, &content_type, body))),
+                    ),
+                    ClResponse::Stream { .. } | ClResponse::File { .. } => Err(HttpBridgeError::WsRejected(Box::new(
+                        build_native_bytes_response(StatusCode::BAD_REQUEST, &[], "text/plain", Bytes::from_static(b"invalid WebSocket authorization reply")),
                     ))),
-                    ClResponse::Stream { .. } | ClResponse::File { .. } => {
-                        Exit::Fail(HttpBridgeError::WsRejected(Box::new(
-                            build_native_bytes_response(
-                                StatusCode::BAD_REQUEST,
-                                &[],
-                                "text/plain",
-                                Bytes::from_static(b"invalid WebSocket authorization reply"),
-                            ),
-                        )))
-                    }
-                }
+                },
+                on_error: core::convert::identity,
             }
         },
     }
 }
 
-fn drive_effect_ws_session(
+fn ws_outbound_effect<R: HttpServerEnv>(
+    socket: &ResourceValue<WebSocketConnection>,
+    cmd: OutboundWsCmd,
+) -> Option<Effect<(), WebSocketError, R>> {
+    match cmd {
+        OutboundWsCmd::Text(text) => socket
+            .with(|c| c.send::<R>(WebSocketMessage::Text(text.into())))
+            .ok(),
+        OutboundWsCmd::Binary(bin) => socket
+            .with(|c| c.send::<R>(WebSocketMessage::Binary(bin.into())))
+            .ok(),
+        OutboundWsCmd::Close => socket.with(WebSocketConnection::close::<R>).ok(),
+    }
+}
+
+fn ws_emit_payload_effect<R: HttpServerEnv>(
+    core: Arc<SharedServerCore>,
+    conn_id: u64,
+    msg: WebSocketMessage,
+) -> Effect<(), Infallible, R> {
+    effect_future! {
+        once;
+        body: move |cancel| async move {
+            if core.shutting_down.load(Ordering::Acquire) {
+                return;
+            }
+            let (kind, bytes): (MandrillEventKind, &[u8]) = match &msg {
+                WebSocketMessage::Text(text) => (MandrillEventKind::WsMessageText, text.as_bytes()),
+                WebSocketMessage::Binary(bin) => (MandrillEventKind::WsMessageBytes, bin.as_ref()),
+            };
+            let (aux_id, payload_ptr, payload_len) = core
+                .env
+                .payloads
+                .pin(bytes)
+                .unwrap_or((0, core::ptr::null(), 0));
+            let ev = MandrillEvent {
+                kind: kind as u32,
+                status: MandrillStatus::Ok.as_i32(),
+                op_id: 0,
+                resource_id: conn_id,
+                aux_id,
+                payload_len,
+                payload_ptr,
+                ..MandrillEvent::empty()
+            };
+            let pushed = match cancel.try_cancelled() {
+                Ok(cancelled) => matches!(
+                    race_futures(core.env.event_ring.push_async(ev), cancelled).await,
+                    Either::Left(Ok(()))
+                ),
+                Err(_) => core.env.event_ring.push_async(ev).await.is_ok(),
+            };
+            if !pushed && aux_id > 0 {
+                let _ = core.env.payloads.release(aux_id);
+            }
+        },
+    }
+}
+
+fn ws_register_outbound(core: &SharedServerCore, conn_id: u64) -> Option<AsyncQueue<OutboundWsCmd>> {
+    if conn_id == 0 {
+        return None;
+    }
+    let alloc = core.require_alloc().ok()?;
+    let cap = NonZeroUsize::new(core.env.handle_capacity()).unwrap_or(NonZeroUsize::MIN);
+    let outbound = AsyncQueue::<OutboundWsCmd>::new(QueueCapacity::Bounded(cap));
+    core.active_ws
+        .insert_in(alloc, core.env.handle_capacity(), conn_id, outbound.clone(), "active_ws")
+        .ok()?;
+    Some(outbound)
+}
+
+fn emit_disconnect_effect<E: Send + 'static, R: HttpServerEnv>(
+    core: Arc<SharedServerCore>,
+    kind: MandrillEventKind,
+    resource_id: u64,
+    only_if_stream_open: bool,
+) -> Effect<(), E, R> {
+    effect_future! {
+        once;
+        body: move |_cancel| async move {
+            let should_emit = if only_if_stream_open {
+                core.active_streams.remove(&resource_id).is_some()
+            } else {
+                let _ = core.active_ws.remove(&resource_id);
+                true
+            };
+            if should_emit
+                && !core.shutting_down.load(Ordering::Acquire)
+                && let Ok(sleep) = core.env.prepared_clock.reserve_sleep(Duration::from_millis(25))
+                && let Ok(timer_cancel) = core.env.cancellation.try_clone()
+            {
+                let ev = MandrillEvent {
+                    kind: kind as u32,
+                    status: MandrillStatus::Ok.as_i32(),
+                    resource_id,
+                    ..MandrillEvent::empty()
+                };
+                let _ = await_with_prepared_timeout(
+                    core.env.event_ring.push_async(ev),
+                    sleep,
+                    timer_cancel,
+                )
+                .await;
+            }
+        },
+    }
+}
+
+fn run_ws_session_body<R: HttpServerEnv>(
+    core: Arc<SharedServerCore>,
+    socket: ResourceValue<WebSocketConnection>,
+    env: Arc<R>,
+    ctx: effect::NativeContext,
+) -> Pin<Box<dyn Future<Output = Exit<(), HttpBridgeError>> + Send>> {
+    Box::pin(async move {
+        let conn_id = env
+            .request()
+            .with_extensions(|ext| ext.get::<WsConnIdExt>().map(|c| c.0))
+            .unwrap_or(0);
+        let Some(outbound) = ws_register_outbound(&core, conn_id) else {
+            return Exit::Success(());
+        };
+        let mut pending_close = false;
+        'session: loop {
+            let Ok(recv_eff) = socket.with(WebSocketConnection::receive::<R>) else {
+                break;
+            };
+            let mut recv_fut = pin!(effect! {
+                run_in_context; context: ctx, program: recv_eff, environment: Arc::clone(&env),
+            });
+            loop {
+                let Ok(step_cancel) = core.reserve_request_cancel(env.request()) else {
+                    break 'session;
+                };
+                match race_futures(core.env.take_queue(&outbound, step_cancel), &mut recv_fut).await {
+                    Either::Left(Exit::Success(OutboundWsCmd::Close)) => {
+                        pending_close = true;
+                        break 'session;
+                    }
+                    Either::Left(Exit::Success(cmd)) => {
+                        let Some(send_eff) = ws_outbound_effect::<R>(&socket, cmd) else {
+                            break 'session;
+                        };
+                        let sent = effect! {
+                            run_in_context; context: ctx, program: send_eff, environment: Arc::clone(&env),
+                        }
+                        .await;
+                        if !matches!(sent, Exit::Success(())) {
+                            break 'session;
+                        }
+                    }
+                    Either::Left(_)
+                    | Either::Right(
+                        Exit::Success(WebSocketReceive::Closed(_))
+                        | Exit::Fail(_)
+                        | Exit::Die(_)
+                        | Exit::Interrupted
+                        | Exit::FinalizationFailed(_),
+                    ) => break 'session,
+                    Either::Right(Exit::Success(WebSocketReceive::Message(msg))) => {
+                        let emit_eff = ws_emit_payload_effect::<R>(Arc::clone(&core), conn_id, msg);
+                        let _ = effect! {
+                            run_in_context; context: ctx, program: emit_eff, environment: Arc::clone(&env),
+                        }
+                        .await;
+                        break;
+                    }
+                }
+            }
+        }
+        if pending_close && let Some(close_eff) = ws_outbound_effect::<R>(&socket, OutboundWsCmd::Close) {
+            let _ = effect! {
+                run_in_context; context: ctx, program: close_eff, environment: Arc::clone(&env),
+            }
+            .await;
+        }
+        let disc_eff = emit_disconnect_effect::<Infallible, R>(core, MandrillEventKind::WsDisconnect, conn_id, false);
+        let _ = effect! { run_in_context; context: ctx, program: disc_eff, environment: env }.await;
+        Exit::Success(())
+    })
+}
+
+fn drive_effect_ws_session<R: HttpServerEnv>(
     core: Arc<SharedServerCore>,
     socket: &ResourceValue<WebSocketConnection>,
-) -> Effect<(), HttpBridgeError, ServerEnv> {
+) -> Effect<(), HttpBridgeError, R> {
     let socket = match socket.try_clone() {
         Ok(s) => s,
         Err(err) => {
@@ -1757,316 +2345,91 @@ fn drive_effect_ws_session(
     };
     effect_future! {
         exit_with_context;
-        body: move |env: Arc<ServerEnv>, ctx| {
+        body: move |env: Arc<R>, ctx| {
             let core = Arc::clone(&core);
             let socket = socket.try_clone();
             async move {
-                let Ok(socket) = socket else {
-                    return Exit::Success(());
-                };
-                let conn_id = env
-                    .request()
-                    .with_extensions(|ext| ext.get::<WsConnIdExt>().map(|c| c.0))
-                    .unwrap_or(0);
-                if conn_id == 0 {
-                    return Exit::Success(());
+                match socket {
+                    Ok(sock) => run_ws_session_body(core, sock, env, ctx).await,
+                    Err(_) => Exit::Success(()),
                 }
-                run_ws_duplex_loop(&core, conn_id, &socket, &env, ctx).await;
-                Exit::Success(())
             }
         },
     }
 }
 
-async fn run_ws_duplex_loop(
-    core: &SharedServerCore,
-    conn_id: u64,
-    socket: &ResourceValue<WebSocketConnection>,
-    env: &Arc<ServerEnv>,
-    ctx: effect::NativeContext,
-) {
-    let outbound = AsyncQueue::<OutboundWsCmd>::new(QueueCapacity::Bounded(
-        NonZeroUsize::MIN.saturating_add(255),
-    ));
-    core.active_ws.with(|m| {
-        let _ = m.insert(conn_id, outbound.clone());
-    });
-    let mut pending_close = false;
-    'session: loop {
-        let Ok(recv_eff) = socket.with(WebSocketConnection::receive::<ServerEnv>) else {
-            break;
-        };
-        let recv_ctx = ctx.clone();
-        let recv_fut = effect! {
-            run_in_context;
-            context: recv_ctx,
-            program: recv_eff,
-            environment: Arc::clone(env),
-        };
-        let mut recv_fut = pin!(recv_fut);
-        loop {
-            let Ok(step_cancel) = env
-                .request()
-                .cancellation()
-                .try_clone()
-                .or_else(|_| core.env.op_cancel_pool.reserve())
-                .or_else(|_| core.env.cancellation.try_clone())
-            else {
-                break 'session;
-            };
-            let take_fut = core.env.take_queue(&outbound, step_cancel);
-            match race_futures(take_fut, &mut recv_fut).await {
-                Either::Left(Exit::Success(OutboundWsCmd::Close)) => {
-                    pending_close = true;
-                    break 'session;
-                }
-                Either::Left(Exit::Success(cmd)) => {
-                    if !handle_ws_outbound_cmd(socket, env, ctx.clone(), cmd).await {
-                        break 'session;
-                    }
-                }
-                Either::Left(_)
-                | Either::Right(
-                    Exit::Success(WebSocketReceive::Closed(_))
-                    | Exit::Fail(_)
-                    | Exit::Die(_)
-                    | Exit::Interrupted
-                    | Exit::FinalizationFailed(_),
-                ) => break 'session,
-                Either::Right(Exit::Success(WebSocketReceive::Message(msg))) => {
-                    emit_ws_received_message(core, conn_id, env.request().cancellation(), msg)
-                        .await;
-                    break;
-                }
-            }
-        }
-    }
-    if pending_close {
-        let _ = handle_ws_outbound_cmd(socket, env, ctx, OutboundWsCmd::Close).await;
-    }
-    core.active_ws.with(|m| {
-        let _ = m.remove(&conn_id);
-    });
-    if !core.shutting_down.load(Ordering::Acquire) {
-        let ev = MandrillEvent {
-            kind: MandrillEventKind::WsDisconnect as u32,
-            status: MandrillStatus::Ok.as_i32(),
-            resource_id: conn_id,
-            ..MandrillEvent::empty()
-        };
-        if let Ok(timer_cancel) = Cancellation::try_new() {
-            let _ = timeout_on_clock(
-                &core.env.prepared_clock,
-                Duration::from_millis(25),
-                timer_cancel,
-                core.env.event_ring.push_async(ev),
-            )
-            .await;
-        }
-    }
-}
-
-async fn emit_ws_received_message(
-    core: &SharedServerCore,
-    conn_id: u64,
-    cancel: &Cancellation,
-    msg: WebSocketMessage,
-) {
-    match msg {
-        WebSocketMessage::Text(text) => {
-            emit_ws_payload(
-                core,
-                conn_id,
-                cancel,
-                MandrillEventKind::WsMessageText,
-                text.as_bytes(),
-            )
-            .await;
-        }
-        WebSocketMessage::Binary(bin) => {
-            emit_ws_payload(
-                core,
-                conn_id,
-                cancel,
-                MandrillEventKind::WsMessageBytes,
-                &bin,
-            )
-            .await;
-        }
-    }
-}
-
-async fn handle_ws_outbound_cmd(
-    socket: &ResourceValue<WebSocketConnection>,
-    env: &Arc<ServerEnv>,
-    ctx: effect::NativeContext,
-    cmd: OutboundWsCmd,
-) -> bool {
-    match cmd {
-        OutboundWsCmd::Text(text) => {
-            let Ok(eff) = socket.with(|c| c.send::<ServerEnv>(WebSocketMessage::Text(text.into())))
-            else {
-                return false;
-            };
-            matches!(
-                effect! { run_in_context; context: ctx, program: eff, environment: Arc::clone(env), }
-                    .await,
-                Exit::Success(())
-            )
-        }
-        OutboundWsCmd::Binary(bin) => {
-            let Ok(eff) =
-                socket.with(|c| c.send::<ServerEnv>(WebSocketMessage::Binary(bin.into())))
-            else {
-                return false;
-            };
-            matches!(
-                effect! { run_in_context; context: ctx, program: eff, environment: Arc::clone(env), }
-                    .await,
-                Exit::Success(())
-            )
-        }
-        OutboundWsCmd::Close => {
-            if let Ok(eff) = socket.with(WebSocketConnection::close::<ServerEnv>) {
-                let _ = effect! {
-                    run_in_context;
-                    context: ctx,
-                    program: eff,
-                    environment: Arc::clone(env),
-                }
-                .await;
-            }
-            false
-        }
-    }
-}
-
-async fn notify_stream_disconnect(core: &SharedServerCore, req_id: u64) {
-    let was_open = core.active_streams.with(|m| m.remove(&req_id).is_some());
-    if was_open && !core.shutting_down.load(Ordering::Acquire) {
-        let ev = MandrillEvent {
-            kind: MandrillEventKind::HttpClientDisconnect as u32,
-            status: MandrillStatus::Ok.as_i32(),
-            resource_id: req_id,
-            ..MandrillEvent::empty()
-        };
-        if let Ok(timer_cancel) = Cancellation::try_new() {
-            let _ = timeout_on_clock(
-                &core.env.prepared_clock,
-                Duration::from_millis(25),
-                timer_cancel,
-                core.env.event_ring.push_async(ev),
-            )
-            .await;
-        }
-    }
-}
-
-fn build_stream_reply(
+fn build_stream_reply<R: HttpServerEnv>(
     core: Arc<SharedServerCore>,
     req_id: u64,
     status: StatusCode,
     flags: u16,
     headers: Vec<(String, String)>,
-    content_type: String,
+    content_type: &str,
     rx: AsyncQueue<StreamItem>,
-) -> Reply<HttpBridgeError, ServerEnv> {
+) -> Reply<HttpBridgeError, R> {
     let rx = Arc::new(rx);
     let body_prog = stream! {
         body |writer| {
-            let core = Arc::clone(&core);
-            let rx = Arc::clone(&rx);
+            let (core, rx) = (Arc::clone(&core), Arc::clone(&rx));
             loop {
-                let core_wait = Arc::clone(&core);
-                let rx_wait = (*rx).clone();
-                let item = effect_try_future! {
+                let (core_wait, rx_wait) = (Arc::clone(&core), (*rx).clone());
+                let step = effect_try_future! {
                     once;
                     body: move |cancel| async move {
-                        let next = match core_wait.env.take_queue(&rx_wait, cancel).await {
-                            Exit::Success(val) => Some(val),
-                            Exit::Interrupted => {
-                                notify_stream_disconnect(&core_wait, req_id).await;
-                                None
-                            }
-                            Exit::Fail(_) | Exit::Die(_) | Exit::FinalizationFailed(_) => None,
-                        };
-                        Ok::<_, HttpBridgeError>(next)
+                        Ok::<_, HttpBridgeError>(match core_wait.env.take_queue(&rx_wait, cancel).await {
+                            Exit::Success(StreamItem::Data(bytes)) => StreamStep::Data(bytes),
+                            Exit::Success(StreamItem::Trailers(t)) => StreamStep::Trailers(t),
+                            Exit::Interrupted => StreamStep::Disconnected,
+                            Exit::Fail(_) | Exit::Die(_) | Exit::FinalizationFailed(_) => StreamStep::Eof,
+                        })
                     },
                     on_error: core::convert::identity,
                 }?;
-                match item {
-                    Some(StreamItem::Data(bytes)) => {
+                match step {
+                    StreamStep::Data(bytes) => {
                         stream! { write; writer: writer, bytes: bytes }?;
                     }
-                    Some(StreamItem::Trailers(trailers)) => {
+                    StreamStep::Trailers(trailers) => {
                         writer.trailers(trailers)?;
                         break;
                     }
-                    None => break,
+                    StreamStep::Disconnected => {
+                        emit_disconnect_effect::<HttpBridgeError, R>(
+                            Arc::clone(&core),
+                            MandrillEventKind::HttpClientDisconnect,
+                            req_id,
+                            true,
+                        )?;
+                        break;
+                    }
+                    StreamStep::Eof => break,
                 }
             }
             ()
         }
     };
     let is_sse = (flags & MANDRILL_RESPONSE_FLAG_SSE) != 0;
-    let media_str = if !content_type.is_empty() {
-        content_type
-    } else if is_sse {
-        String::from("text/event-stream; charset=utf-8")
-    } else {
-        String::from("application/octet-stream")
+    let default_media = if is_sse { "text/event-stream; charset=utf-8" } else { "application/octet-stream" };
+    let media = resolve_media_header(content_type, default_media);
+    let body_reply = if is_sse { reply! { sse(body_prog) } } else { reply! { stream(body_prog, media) } };
+    let final_reply = match BodyStatus::new(status) {
+        Ok(bs) => reply! { status(bs); source(body_reply); },
+        Err(_) => body_reply,
     };
-    let media = HeaderValue::from_str(&media_str)
-        .unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream"));
-    let body_reply = if is_sse {
-        reply! { sse(body_prog) }
-    } else {
-        reply! { stream(body_prog, media) }
-    };
-    let mut final_reply = if let Ok(bs) = HttpStatus::new(status) {
-        reply! { status(bs); source(body_reply); }
-    } else {
-        body_reply
-    };
-    for (k, v) in headers {
-        if let (Ok(hn), Ok(hv)) =
-            (HeaderName::from_bytes(k.as_bytes()), HeaderValue::from_str(&v))
-        {
-            final_reply = reply! { append_header(hn, hv); source(final_reply); };
-        }
-    }
-    final_reply
+    append_extra_headers(final_reply, headers)
 }
 
-fn make_cl_endpoint(
+fn make_cl_endpoint<R: HttpServerEnv>(
     core: Arc<SharedServerCore>,
     route_id: u32,
-    _flags: u32,
     captures: Vec<(String, String)>,
-) -> effect_server::Endpoint<HttpBridgeError, ServerEnv> {
+) -> effect_server::Endpoint<HttpBridgeError, R> {
     let captures = Arc::new(captures);
     endpoint! {
         let core = Arc::clone(&core);
         let captures = Arc::clone(&captures);
-        effect_future! {
-            exit_with_context;
-            body: move |env: Arc<ServerEnv>, _ctx| {
-                let core = Arc::clone(&core);
-                let captures = Arc::clone(&captures);
-                let req = env.request().try_clone().ok();
-                async move {
-                    let Some(req) = req else {
-                        return Exit::Fail(HttpBridgeError::Server(ServerError::Invalid(
-                            "request clone failed in ServerEnv".into(),
-                        )));
-                    };
-                    match core.handle_request(req, route_id, (*captures).clone()).await {
-                        Ok(reply) => Exit::Success(reply),
-                        Err(err) => Exit::Fail(err),
-                    }
-                }
-            },
-        }?
+        let req = server! { request; }?;
+        core.handle_request_effect::<R>(req, route_id, (*captures).clone())?
     }
 }
 
@@ -2094,44 +2457,6 @@ fn build_native_bytes_response(
     resp
 }
 
-async fn emit_ws_payload(
-    core: &SharedServerCore,
-    conn_id: u64,
-    cancel: &Cancellation,
-    kind: MandrillEventKind,
-    data: &[u8],
-) {
-    if core.shutting_down.load(Ordering::Acquire) {
-        return;
-    }
-    let (aux_id, payload_ptr, payload_len) = core
-        .env
-        .payloads
-        .pin(data)
-        .unwrap_or((0, core::ptr::null(), 0));
-    let ev = MandrillEvent {
-        kind: kind as u32,
-        status: MandrillStatus::Ok.as_i32(),
-        op_id: 0,
-        resource_id: conn_id,
-        aux_id,
-        payload_len,
-        payload_ptr,
-        ..MandrillEvent::empty()
-    };
-    let pushed = match cancel.try_cancelled() {
-        Ok(cancelled) => matches!(
-            race_futures(core.env.event_ring.push_async(ev), cancelled).await,
-            Either::Left(Ok(()))
-        ),
-        Err(_) => core.env.event_ring.push_async(ev).await.is_ok(),
-    };
-    // ACL2 Domain 12: release pinned WS payload if EventRing push fails (e.g., shutdown).
-    if !pushed && aux_id > 0 {
-        let _ = core.env.payloads.release(aux_id);
-    }
-}
-
 fn parse_header_map(pairs: &[(String, String)], label: &'static str) -> BridgeResult<HeaderMap> {
     let mut map = HeaderMap::new();
     for (k, v) in pairs {
@@ -2146,6 +2471,7 @@ fn parse_header_map(pairs: &[(String, String)], label: &'static str) -> BridgeRe
 pub struct ServerState {
     core: Arc<SharedServerCore>,
     live: MetadataLock<Option<LiveServer>>,
+    synth_host: MetadataLock<Option<LiveServer>>,
 }
 
 /// Finite HTTP response payload for `respond_with_trailers`.
@@ -2162,33 +2488,63 @@ pub struct ResponsePayload {
     pub body: Vec<u8>,
 }
 
+struct HostStartSpec<'a> {
+    listen: SocketAddr,
+    cfg: &'a ServerConfig,
+    ws_cfg: &'a WsConfig,
+    ws_routes: usize,
+    routes_version: u64,
+    is_live_listener: bool,
+    observers: usize,
+}
+
+struct SynthTaskSpec {
+    core: Arc<SharedServerCore>,
+    mounted_router: AxumRouter,
+    http_req: http::Request<Body>,
+    req_id: u64,
+    csp_nonce: String,
+    ready_gate: Deferred<(), ()>,
+    done_gate: Deferred<(), ()>,
+    on_exit_gate: Deferred<(), ()>,
+    entered_boundary: Arc<AtomicBool>,
+}
+
 impl ServerState {
     #[must_use]
-    pub fn new(env: Arc<MandrillRuntimeEnv>) -> Self {
+    pub fn new(
+        env: Arc<MandrillRuntimeEnv>,
+        alloc: Option<RegionAllocator<'static>>,
+        otel: Arc<OtelState>,
+    ) -> Self {
         Self {
             core: Arc::new(SharedServerCore {
                 env,
+                server_alloc: alloc,
+                otel,
                 server_config: MetadataLock::new(ServerConfig::default()),
                 ws_config: MetadataLock::new(WsConfig::default()),
                 multipart_policy: MetadataLock::new(None),
                 sse_policy: MetadataLock::new(None),
-                routes: MetadataLock::new(Vec::new()),
-                route_validators: MetadataLock::new(BTreeMap::new()),
-                stages: MetadataLock::new(Vec::new()),
-                on_exit_log: MetadataLock::new(Vec::new()),
+                routes: RegionalVec::new(),
+                route_validators: RegionalMap::new(),
+                stages: RegionalVec::new(),
+                on_exit_log: RegionalVec::new(),
                 on_exit_count: AtomicU64::new(0),
+                routes_version: AtomicU64::new(1),
                 web_hooks: MetadataLock::new(None),
-                active_requests: MetadataLock::new(BTreeMap::new()),
-                active_streams: MetadataLock::new(BTreeMap::new()),
-                active_ws: MetadataLock::new(BTreeMap::new()),
-                synthetic_responses: MetadataLock::new(BTreeMap::new()),
-                synthetic_pending: MetadataLock::new(BTreeMap::new()),
-                synthetic_tasks: MetadataLock::new(Vec::new()),
+                active_requests: RegionalHandleTable::new(),
+                active_streams: RegionalHandleTable::new(),
+                active_ws: RegionalHandleTable::new(),
+                synthetic_responses: RegionalHandleTable::new(),
+                synthetic_pending: RegionalHandleTable::new(),
+                synthetic_tasks: RegionalHandleTable::new(),
                 next_req_id: AtomicU64::new(1),
                 bound_port: AtomicU64::new(0),
                 shutting_down: AtomicBool::new(false),
             }),
             live: MetadataLock::new(None),
+            synth_host: MetadataLock::new(None),
         }
     }
 
@@ -2199,12 +2555,37 @@ impl ServerState {
         });
     }
 
+    fn stop_server_instance(&self, mut server: LiveServer, emit_log: bool) {
+        let port = server.port;
+        let _ = server.stop_signal.request();
+        server.host.stop();
+        let join_handle = server.join_handle.take();
+        drop(server);
+        if let Some(join) = join_handle {
+            self.core.env.join_task_sync(&join, Duration::from_secs(10));
+        }
+        if emit_log {
+            let mut msg = StackFmt::<128>::new();
+            let _ = write!(msg, "listener stopped port={port}");
+            self.core
+                .env
+                .emit_subsystem_log(Level::DEBUG, "effect_server::host", msg.as_str());
+        }
+    }
+
+    fn stop_synth_host(&self) {
+        if let Some(synth) = self.synth_host.with(Option::take) {
+            self.stop_server_instance(synth, false);
+        }
+    }
+
     /// Validate and store `PreparedServer` configuration fail-closed before `start_listener`.
     pub fn configure_server(&self, cfg: &MandrillServerConfig) -> BridgeResult<()> {
         if self.live.with(|o| o.is_some()) {
             return Err((MandrillStatus::Conflict, "server listener already running"));
         }
         let validated = ServerConfig::from_abi(cfg)?;
+        self.stop_synth_host();
         self.core.server_config.with(|slot| {
             *slot = validated;
         });
@@ -2227,6 +2608,7 @@ impl ServerState {
             return Err((MandrillStatus::Conflict, "server listener already running"));
         }
         let validated = WsConfig::from_abi(opts, protocols)?;
+        self.stop_synth_host();
         self.core.ws_config.with(|slot| {
             *slot = validated;
         });
@@ -2259,6 +2641,7 @@ impl ServerState {
         etag: Option<&str>,
         last_modified_unix_secs: Option<i64>,
     ) -> BridgeResult<()> {
+        let alloc = self.core.require_alloc()?;
         let parsed_etag = match etag {
             Some(s) if !s.is_empty() => Some(
                 s.parse::<ETag>()
@@ -2267,23 +2650,27 @@ impl ServerState {
             Some(_) | None => None,
         };
         let last_modified = last_modified_unix_secs.map(parse_unix_secs_time);
-        self.core.route_validators.with(|map| {
-            let _ = map.insert(
-                route_id,
-                ResourceValidators {
-                    exists,
-                    etag: parsed_etag,
-                    last_modified,
-                },
-            );
-        });
+        let _ = self.core.route_validators.insert_in(
+            alloc,
+            self.core.env.handle_capacity().max(MIN_ROUTE_CAPACITY),
+            route_id,
+            ResourceValidators {
+                exists,
+                etag: parsed_etag,
+                last_modified,
+            },
+            "route_validators",
+        )?;
         Ok(())
     }
 
     /// Drain recorded `OnExit` audit entries collected by `ServerPolicy::on_exit`.
     #[must_use]
     pub fn drain_on_exit_log(&self) -> Vec<OnExitRecord> {
-        self.core.on_exit_log.with(core::mem::take)
+        let mut out = Vec::new();
+        self.core.on_exit_log.drain_each(|rec| out.push(rec));
+        out.reverse();
+        out
     }
 
     /// Return total number of `OnExit` completions observed so far.
@@ -2300,10 +2687,17 @@ impl ServerState {
         pattern: &str,
         method: &str,
     ) -> BridgeResult<()> {
+        let alloc = self.core.require_alloc()?;
         let reg = RegisteredRoute::parse(route_id, flags, name, pattern, method)?;
-        self.core.routes.with(|list| {
-            list.push(reg);
-        });
+        self.core
+            .routes
+            .push_in(
+                alloc,
+                self.core.env.handle_capacity().max(MIN_ROUTE_CAPACITY),
+                reg,
+                "routes",
+            )?;
+        let _ = self.core.routes_version.fetch_add(1, Ordering::AcqRel);
         Ok(())
     }
 
@@ -2311,7 +2705,7 @@ impl ServerState {
         let found = self
             .core
             .routes
-            .with(|list| list.iter().find(|r| r.name == name).cloned())
+            .with_slice(|list| list.iter().find(|r| r.name == name).cloned())
             .ok_or((MandrillStatus::NotFound, "route name not registered"))?;
         found.reverse_path(params)
     }
@@ -2337,6 +2731,7 @@ impl ServerState {
         key: &str,
         value: &str,
     ) -> BridgeResult<()> {
+        let alloc = self.core.require_alloc()?;
         let phase = match phase_raw {
             0 => MandrillPipelinePhase::Before,
             1 => MandrillPipelinePhase::Preconditions,
@@ -2344,26 +2739,39 @@ impl ServerState {
             3 => MandrillPipelinePhase::OnExit,
             _ => return Err((MandrillStatus::InvalidArg, "invalid pipeline phase")),
         };
-        self.core.stages.with(|list| {
-            list.push(PipelineStage {
+        self.core.stages.push_in(
+            alloc,
+            self.core.env.handle_capacity(),
+            PipelineStage {
                 phase,
                 order,
                 key: key.to_owned(),
                 value: value.to_owned(),
-            });
-        });
-        Ok(())
+            },
+            "stages",
+        )
     }
 
-    fn assemble_prepared_server(
+    fn assemble_prepared_server<R: HttpServerEnv>(
         &self,
         rt: &MandrillRuntimeInner,
-        listen: SocketAddr,
-        cfg: &ServerConfig,
-        scope: &PreparedHostScope,
-    ) -> BridgeResult<PreparedServer<HttpBridgeError, ServerEnv>> {
-        let eff_router = self.core.build_effect_router(scope)?;
-        let eff_server = build_inert_server(&self.core, rt, listen, cfg, eff_router)?;
+        spec: &HostStartSpec<'_>,
+        scope: &PreparedHostScope<R>,
+        ctx: Arc<R::Context>,
+        propagation: Option<Propagation>,
+        router_slot: Arc<MetadataLock<Option<AxumRouter>>>,
+    ) -> BridgeResult<PreparedServer<HttpBridgeError, R>> {
+        let eff_router = self.core.build_effect_router::<R>(scope)?;
+        let inert = build_inert_server::<R>(
+            &self.core,
+            rt,
+            spec.listen,
+            spec.cfg,
+            eff_router,
+            ctx,
+            router_slot,
+        )?;
+        let eff_server = R::install_otel_hooks(&scope.storage, inert, propagation)?;
         let cleanup = scope
             .cleanup
             .try_clone()
@@ -2382,30 +2790,33 @@ impl ServerState {
             request_controls: scope.controls,
         }
         .map_err(|err| map_server_config_error(&err))?;
-        configure_prepared_server(prepared, &rt.memory, cfg, scope.capacity)
+        configure_prepared_server(prepared, &rt.memory, spec.cfg, scope.capacity)
     }
 
-    fn spawn_listener_actor(
+    fn spawn_listener_actor<R: HttpServerEnv>(
         rt: &MandrillRuntimeInner,
-        host_eff: Effect<PreparedHostResult<(), HttpBridgeError, ServerEnv>, Infallible, ServerEnv>,
-        root_env: Arc<ServerEnv>,
+        host_eff: Effect<PreparedHostResult<(), HttpBridgeError, R>, Infallible, R>,
+        root_env: Arc<R>,
         server_frames: RunFrames,
-        port_ready_err: Deferred<ServerHost, MandrillStatus>,
-    ) -> crate::runtime::TrackedTask {
+        port_ready_err: Deferred<(ServerHost, AxumRouter), MandrillStatus>,
+        is_live_listener: bool,
+    ) -> TrackedTask {
         let env_err = Arc::clone(&rt.env);
-        let (trace_hi, trace_lo, span_id) = rt.env.current_trace_ids();
-        let inflight = crate::event_ring::InFlightGuard::begin_actor(
-            Arc::clone(&rt.env),
-            crate::event_ring::InFlightMeta {
-                op_id: rt.env.next_actor_op_id(),
-                subsystem: "http-live",
-                label: "http_listener",
-                resource_id: 0,
-                trace_id_hi: trace_hi,
-                trace_id_lo: trace_lo,
-                span_id,
-            },
-        );
+        let inflight = is_live_listener.then(|| {
+            let (trace_hi, trace_lo, span_id) = rt.env.current_trace_ids();
+            crate::event_ring::InFlightGuard::begin_actor(
+                Arc::clone(&rt.env),
+                crate::event_ring::InFlightMeta {
+                    op_id: rt.env.next_actor_op_id(),
+                    subsystem: "http-live",
+                    label: "http_listener",
+                    resource_id: 0,
+                    trace_id_hi: trace_hi,
+                    trace_id_lo: trace_lo,
+                    span_id,
+                },
+            )
+        });
         rt.env.spawn_tracked_handle(async move {
             let _inflight = inflight;
             let exit = effect! {
@@ -2425,68 +2836,57 @@ impl ServerState {
                 Exit::Interrupted => MandrillStatus::Cancelled,
                 Exit::Die(_) | Exit::FinalizationFailed(_) => MandrillStatus::InternalDefect,
             };
-            let _ = complete_deferred_framed(&env_err, &port_ready_err, Exit::Fail(err_status));
+            let _ = env_err.complete_deferred_now(&port_ready_err, Exit::Fail(err_status));
         })
     }
 
-    /// Start a real `effect_server::PreparedServer` on `addr_str`.
-    pub fn start_listener(&self, rt: &MandrillRuntimeInner, addr_str: &str) -> BridgeResult<u16> {
-        let listen = SocketAddr::from_str(addr_str)
-            .map_err(|_| (MandrillStatus::InvalidArg, "invalid listen socket address"))?;
-        let cfg = self.core.server_config.with(|v| v.clone());
-        let ws_cfg = self.core.ws_config.with(|v| v.clone());
-        let ws_routes = self
-            .core
-            .routes
-            .with(|list| list.iter().filter(|r| (r.flags & MANDRILL_ROUTE_FLAG_WEBSOCKET) != 0).count());
-        let scope = prepare_server_scope_memory(rt, &cfg, &ws_cfg, ws_routes)?;
-        let prepared = self.assemble_prepared_server(rt, listen, &cfg, &scope)?;
-        let port_ready = Deferred::<ServerHost, MandrillStatus>::new();
+    fn start_host_typed<R: HttpServerEnv>(
+        &self,
+        rt: &MandrillRuntimeInner,
+        spec: &HostStartSpec<'_>,
+        ctx: &Arc<R::Context>,
+        propagation: Option<Propagation>,
+    ) -> BridgeResult<LiveServer> {
+        let scope = prepare_server_scope_memory::<R>(rt, &self.core, spec)?;
+        let router_slot = Arc::new(MetadataLock::new(None));
+        let otel_active = propagation.is_some();
+        let prepared = self.assemble_prepared_server::<R>(
+            rt, spec, &scope, Arc::clone(ctx), propagation, Arc::clone(&router_slot),
+        )?;
+        let port_ready = Deferred::<(ServerHost, AxumRouter), MandrillStatus>::new();
         let stop_signal = Cancellation::try_new()
             .map_err(|e| (map_memory_status(e), "server stop Cancellation refused"))?;
         let stop_for_host = stop_signal
             .try_clone()
             .map_err(|e| (map_memory_status(e), "server stop Cancellation clone refused"))?;
-        let root_env = build_root_server_env(rt)?;
-        let host_eff = build_prepared_host_effect(
+        let root_env = build_root_server_env::<R>(rt, ctx)?;
+        let host_eff = build_prepared_host_effect::<R>(
             prepared,
             &scope.storage,
             &scope.execution,
-            port_ready.clone(),
-            stop_for_host,
-            Arc::clone(&self.core),
+            HostReadyControls {
+                port_ready: port_ready.clone(),
+                router_slot,
+                stop_signal: stop_for_host,
+                core: Arc::clone(&self.core),
+                update_bound_port: spec.is_live_listener,
+            },
         )?;
-        let join_handle = Self::spawn_listener_actor(
-            rt,
-            host_eff,
-            root_env,
-            scope.server_frames,
-            port_ready.clone(),
+        let join_handle = Self::spawn_listener_actor::<R>(
+            rt, host_eff, root_env, scope.server_frames, port_ready.clone(), spec.is_live_listener,
         );
-        let wait_cancel = rt
-            .env
-            .cancellation
-            .try_clone()
-            .map_err(|e| (map_memory_status(e), "Cancellation clone refused"))?;
-        let bound_res = rt
-            .env
-            .block_on_timeout(
-                Duration::from_secs(5),
-                rt.env.await_deferred(&port_ready, wait_cancel),
-            )
-            .map_err(|_| (MandrillStatus::Timeout, "effect_server listener startup timed out"))
+        let bound_res = await_deferred_bounded(&rt.env, &port_ready, Duration::from_secs(5))
+            .map_err(|st| (st, "effect_server listener startup timed out"))
             .and_then(|bound_exit| match bound_exit {
-                Exit::Success(h) => Ok(h),
+                Exit::Success(pair) => Ok(pair),
                 Exit::Fail(st) => Err((st, "effect_server listener startup failed")),
-                Exit::Interrupted => {
-                    Err((MandrillStatus::Cancelled, "effect_server startup cancelled"))
-                }
+                Exit::Interrupted => Err((MandrillStatus::Cancelled, "effect_server startup cancelled")),
                 Exit::Die(_) | Exit::FinalizationFailed(_) => {
                     Err((MandrillStatus::IoError, "effect_server listener failed to bind"))
                 }
             });
-        let bound_host = match bound_res {
-            Ok(h) => h,
+        let (bound_host, mounted_router) = match bound_res {
+            Ok(pair) => pair,
             Err(err) => {
                 let _ = stop_signal.request();
                 rt.env.join_task_sync(&join_handle, Duration::from_secs(2));
@@ -2494,17 +2894,96 @@ impl ServerState {
             }
         };
         let port = bound_host.address.port();
-        self.live.with(|slot| {
-            *slot = Some(LiveServer {
-                host: bound_host,
-                stop_signal,
-                join_handle: Some(join_handle),
-            });
+        Ok(LiveServer {
+            host: bound_host,
+            mounted_router,
+            routes_version: spec.routes_version,
+            otel_active,
+            port,
+            synth_dispatched: 0,
+            synth_max_dispatches: scope.synth_max_dispatches,
+            stop_signal,
+            join_handle: Some(join_handle),
+        })
+    }
+
+    fn start_host_inner(
+        &self,
+        rt: &MandrillRuntimeInner,
+        listen: SocketAddr,
+        is_live_listener: bool,
+    ) -> BridgeResult<LiveServer> {
+        let cfg = self.core.server_config.with(|v| v.clone());
+        let ws_cfg = self.core.ws_config.with(|v| v.clone());
+        let ws_routes = self.core.routes.with_slice(|list| {
+            list.iter().filter(|r| (r.flags & MANDRILL_ROUTE_FLAG_WEBSOCKET) != 0).count()
         });
+        let mut spec = HostStartSpec {
+            listen,
+            cfg: &cfg,
+            ws_cfg: &ws_cfg,
+            ws_routes,
+            routes_version: self.core.routes_version.load(Ordering::Acquire),
+            is_live_listener,
+            observers: 1,
+        };
+        if let Some((backend, propagation)) = self.core.otel.active_backend_and_propagation() {
+            let tracer = backend
+                .tracer()
+                .map_err(|e| (map_memory_status(e), "OTel server tracer control frame refused"))?;
+            spec.observers = 2;
+            self.start_host_typed::<OtelServerEnv>(rt, &spec, &Arc::new((backend, tracer)), Some(propagation))
+        } else {
+            self.start_host_typed::<ServerEnv>(rt, &spec, &Arc::new(()), None)
+        }
+    }
+
+    fn ensure_mounted_router(&self, rt: &MandrillRuntimeInner) -> BridgeResult<AxumRouter> {
+        let version = self.core.routes_version.load(Ordering::Acquire);
+        let otel_active = self.core.otel.active_backend_and_propagation().is_some();
+        let reused = self.synth_host.with(|slot| {
+            let h = slot.as_mut()?;
+            if h.routes_version == version
+                && h.otel_active == otel_active
+                && h.synth_dispatched < h.synth_max_dispatches
+            {
+                h.synth_dispatched = h.synth_dispatched.saturating_add(1);
+                Some(h.mounted_router.clone())
+            } else {
+                None
+            }
+        });
+        if let Some(router) = reused {
+            return Ok(router);
+        }
+        reap_finished_synthetic_tasks(&self.core);
+        self.stop_synth_host();
+        let listen = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0));
+        let mut started = self.start_host_inner(rt, listen, false)?;
+        started.synth_dispatched = 1;
+        let router = started.mounted_router.clone();
+        self.synth_host.with(|slot| *slot = Some(started));
+        Ok(router)
+    }
+
+    /// Start a real `effect_server::PreparedServer` on `addr_str`.
+    pub fn start_listener(&self, rt: &MandrillRuntimeInner, addr_str: &str) -> BridgeResult<u16> {
+        let listen = SocketAddr::from_str(addr_str)
+            .map_err(|_| (MandrillStatus::InvalidArg, "invalid listen socket address"))?;
+        self.stop_synth_host();
+        let started = self.start_host_inner(rt, listen, true)?;
+        let port = started.port;
+        if let Some(old) = self.live.with(|slot| slot.replace(started)) {
+            self.stop_server_instance(old, true);
+        }
+        let mut msg = StackFmt::<128>::new();
+        let _ = write!(msg, "listener started port={port}");
+        self.core.env.emit_subsystem_log(Level::DEBUG, "effect_server::host", msg.as_str());
         Ok(port)
     }
 
-    /// Inject a zero-port synthetic HTTP request executed through a real `axum::Router` + 4-phase pipeline.
+    /// Inject a zero-port synthetic HTTP request executed through the single authoritative
+    /// `effect_server` `Router` + `PreparedServer` + `Effect` pipeline.
     pub fn inject_synthetic_request(
         &self,
         rt: &MandrillRuntimeInner,
@@ -2513,29 +2992,47 @@ impl ServerState {
         if rt.env.is_shutdown_requested() || self.core.shutting_down.load(Ordering::Acquire) {
             return Err((MandrillStatus::Closed, "runtime shutdown requested"));
         }
+        let alloc = self.core.require_alloc()?;
+        let cap = self.core.env.handle_capacity();
         let mut http_req =
             build_synthetic_http_request(req.method, req.path, req.query, req.headers, req.body)?;
+        let mounted_router = self.ensure_mounted_router(rt)?;
         let (csp_nonce, locale_tag, trace_hi, trace_lo, trace_span_id) =
             self.core.apply_before_stages(http_req.headers_mut());
         let req_id = self.core.next_req_id.fetch_add(1, Ordering::Relaxed);
-        let ready_gate = Deferred::<(), ()>::new();
-        let done_gate = Deferred::<(), ()>::new();
-        self.core.synthetic_pending.with(|m| {
-            let _ = m.insert(req_id, done_gate.clone());
+        let (ready_gate, done_gate, on_exit_gate) =
+            (Deferred::new(), Deferred::new(), Deferred::new());
+        let entered_boundary = Arc::new(AtomicBool::new(false));
+        let exts = http_req.extensions_mut();
+        exts.insert(RequestMetaExt {
+            csp_nonce: csp_nonce.clone(),
+            locale_tag,
+            trace_hi,
+            trace_lo,
+            trace_span_id,
+            server_port: 0,
+            peer_addr: None,
         });
-        let synth_router = build_synthetic_axum_router(
-            &self.core,
-            SynthDispatchMeta {
-                req_id,
-                csp_nonce: csp_nonce.clone(),
-                locale_tag,
-                trace_hi,
-                trace_lo,
-                ready_gate: ready_gate.clone(),
-            },
-        )?;
-        let core = Arc::clone(&self.core);
-        let ready_on_done = ready_gate.clone();
+        exts.insert(ResponseHeaders::default());
+        exts.insert(SynthRequestExt {
+            req_id,
+            ready_gate: ready_gate.clone(),
+            on_exit_gate: on_exit_gate.clone(),
+            entered_boundary: Arc::clone(&entered_boundary),
+        });
+        reap_finished_synthetic_tasks(&self.core);
+        let _ = self.core.synthetic_pending.insert_in(alloc, cap, req_id, done_gate.clone(), "synthetic_pending")?;
+        let synth_eff = build_synthetic_request_effect(SynthTaskSpec {
+            core: Arc::clone(&self.core),
+            mounted_router,
+            http_req,
+            req_id,
+            csp_nonce,
+            ready_gate: ready_gate.clone(),
+            done_gate,
+            on_exit_gate,
+            entered_boundary,
+        });
         let guard = crate::event_ring::InFlightGuard::begin(
             Arc::clone(&rt.env),
             crate::event_ring::InFlightMeta {
@@ -2548,29 +3045,19 @@ impl ServerState {
                 span_id: trace_span_id,
             },
         );
+        let env_run = Arc::clone(&rt.env);
         let task = rt.env.spawn_tracked_handle(async move {
             let _guard = guard;
-            run_synthetic_through_axum(
-                core,
-                synth_router,
-                http_req,
-                req_id,
-                csp_nonce,
-                ready_on_done,
-                done_gate,
-            )
-            .await;
+            let _ = env_run.run_framed(synth_eff).await;
         });
-        self.core.synthetic_tasks.with(|tasks| {
-            tasks.retain(|t| !t.is_finished());
-            tasks.push(task);
-        });
-        if let Ok(wait_cancel) = rt.env.cancellation.try_clone() {
-            let _ = rt.env.block_on_timeout(
-                Duration::from_secs(5),
-                rt.env.await_deferred(&ready_gate, wait_cancel),
-            );
+        if let Err((st, msg, rejected_task)) =
+            self.core.synthetic_tasks.try_insert_in(alloc, cap, req_id, task, "synthetic_tasks")
+        {
+            let _ = self.core.synthetic_pending.remove(&req_id);
+            rt.env.join_task_sync(&rejected_task, Duration::from_secs(2));
+            return Err((st, msg));
         }
+        let _ = await_deferred_bounded(&rt.env, &ready_gate, Duration::from_secs(5));
         Ok(req_id)
     }
 
@@ -2582,40 +3069,44 @@ impl ServerState {
         headers_cap: usize,
         body_cap: usize,
     ) -> BridgeResult<(u16, Vec<u8>, Vec<u8>, bool)> {
-        if let Some(done) = self.core.synthetic_pending.with(|m| m.remove(&request_id))
-            && let Ok(wait_cancel) = self.core.env.cancellation.try_clone()
-        {
-            let _ = self.core.env.block_on_timeout(
-                Duration::from_secs(5),
-                self.core.env.await_deferred(&done, wait_cancel),
-            );
+        if let Some(done) = self.core.synthetic_pending.remove(&request_id) {
+            let _ = await_deferred_bounded(&self.core.env, &done, Duration::from_secs(5));
         }
-        self.core.synthetic_responses.with(|m| {
-            let Some(resp) = m.get(&request_id) else {
-                return Err((MandrillStatus::NotFound, "synthetic response not found"));
-            };
-            let hdr_bytes = if packed {
-                crate::http_helpers::pack_headers_binary(&resp.headers)
-                    .map_err(|st| (st, "packed header encoding failed"))?
-            } else {
-                crate::http_helpers::format_headers_text(&resp.headers).into_bytes()
-            };
-            let fits = headers_cap >= hdr_bytes.len() && body_cap >= resp.body.len();
-            let status = resp.status;
-            let body = resp.body.clone();
-            if fits {
-                let _ = m.remove(&request_id);
-            }
-            Ok((status, hdr_bytes, body, fits))
-        })
+        reap_finished_synthetic_tasks(&self.core);
+        let result = self
+            .core
+            .synthetic_responses
+            .get_with(&request_id, |resp| {
+                let hdr_bytes = if packed {
+                    crate::http_helpers::pack_headers_binary(&resp.headers)
+                        .map_err(|st| (st, "packed header encoding failed"))?
+                } else {
+                    crate::http_helpers::format_headers_text(&resp.headers).into_bytes()
+                };
+                let fits = headers_cap >= hdr_bytes.len() && body_cap >= resp.body.len();
+                Ok((resp.status, hdr_bytes, resp.body.clone(), fits))
+            })
+            .ok_or((MandrillStatus::NotFound, "synthetic response not found"))??;
+        if result.3 {
+            let _ = self.core.synthetic_responses.remove(&request_id);
+        }
+        Ok(result)
+    }
+
+    /// Wait for an aborted/discarded synthetic request to finish settling so its
+    /// `PreparedRequestStoragePool`, `Scope`, and response slots are released deterministically.
+    pub fn drain_synthetic_request(&self, request_id: u64) {
+        if let Some(done) = self.core.synthetic_pending.remove(&request_id) {
+            let _ = await_deferred_bounded(&self.core.env, &done, Duration::from_secs(5));
+        }
+        let _ = self.core.synthetic_responses.remove(&request_id);
+        reap_finished_synthetic_tasks(&self.core);
     }
 
     pub fn request_head(&self, request_id: u64) -> BridgeResult<MandrillHttpRequestHead> {
-        self.core.active_requests.with(|m| {
-            let req = m
-                .get(&request_id)
-                .ok_or((MandrillStatus::NotFound, "active HTTP request not found"))?;
-            Ok(MandrillHttpRequestHead {
+        self.core
+            .active_requests
+            .get_with(&request_id, |req| MandrillHttpRequestHead {
                 request_id: req.request_id,
                 route_id: req.route_id,
                 header_count: u32::try_from(req.headers.len()).unwrap_or(u32::MAX),
@@ -2627,74 +3118,69 @@ impl ServerState {
                 trace_id_hi: req.trace_hi,
                 trace_id_lo: req.trace_lo,
             })
-        })
+            .ok_or((MandrillStatus::NotFound, "active HTTP request not found"))
     }
 
     pub fn request_header(&self, request_id: u64, index: u32) -> BridgeResult<MandrillHeaderPair> {
-        self.core.active_requests.with(|m| {
-            let req = m
-                .get(&request_id)
-                .ok_or((MandrillStatus::NotFound, "active HTTP request not found"))?;
-            let idx = usize::try_from(index).map_err(|_| (MandrillStatus::InvalidArg, "index"))?;
-            let (k, v) = req
-                .headers
-                .get(idx)
-                .ok_or((MandrillStatus::NotFound, "header index out of bounds"))?;
-            Ok(MandrillHeaderPair {
-                name: native_interop::BorrowedSlice::from_slice(k.as_bytes()),
-                value: native_interop::BorrowedSlice::from_slice(v.as_bytes()),
+        let idx = usize::try_from(index).map_err(|_| (MandrillStatus::InvalidArg, "index"))?;
+        self.core
+            .active_requests
+            .get_with(&request_id, |req| {
+                req.headers.get(idx).map(|(k, v)| MandrillHeaderPair {
+                    name: native_interop::BorrowedSlice::from_slice(k.as_bytes()),
+                    value: native_interop::BorrowedSlice::from_slice(v.as_bytes()),
+                })
             })
-        })
+            .ok_or((MandrillStatus::NotFound, "active HTTP request not found"))?
+            .ok_or((MandrillStatus::NotFound, "header index out of bounds"))
     }
 
     pub fn request_route_param(&self, request_id: u64, key: &str) -> BridgeResult<String> {
-        self.core.active_requests.with(|m| {
-            let req = m
-                .get(&request_id)
-                .ok_or((MandrillStatus::NotFound, "active HTTP request not found"))?;
-            req.captures
-                .iter()
-                .find(|(k, _)| k == key)
-                .map(|(_, v)| v.clone())
-                .ok_or((MandrillStatus::NotFound, "route capture not found"))
-        })
+        self.core
+            .active_requests
+            .get_with(&request_id, |req| {
+                req.captures
+                    .iter()
+                    .find(|(k, _)| k == key)
+                    .map(|(_, v)| v.clone())
+            })
+            .ok_or((MandrillStatus::NotFound, "active HTTP request not found"))?
+            .ok_or((MandrillStatus::NotFound, "route capture not found"))
     }
 
     pub fn request_body(&self, request_id: u64) -> BridgeResult<Vec<u8>> {
-        self.core.active_requests.with(|m| {
-            let req = m
-                .get(&request_id)
-                .ok_or((MandrillStatus::NotFound, "active HTTP request not found"))?;
-            Ok(req.body.clone())
-        })
+        self.core
+            .active_requests
+            .get_with(&request_id, |req| req.body.clone())
+            .ok_or((MandrillStatus::NotFound, "active HTTP request not found"))
     }
 
     /// Pack the complete active request snapshot matching `cl/mandrill_ffi/http.lisp:%decode-request-snapshot`.
     pub fn request_snapshot(&self, request_id: u64) -> BridgeResult<Vec<u8>> {
-        self.core.active_requests.with(|m| {
-            let req = m
-                .get(&request_id)
-                .ok_or((MandrillStatus::NotFound, "active HTTP request not found"))?;
-            let mut out = Vec::with_capacity(256 + req.body.len());
-            out.extend_from_slice(&req.request_id.to_le_bytes());
-            out.extend_from_slice(&req.route_id.to_le_bytes());
-            out.extend_from_slice(&req.trace_hi.to_le_bytes());
-            out.extend_from_slice(&req.trace_lo.to_le_bytes());
-            push_len_str(&mut out, &req.method);
-            push_len_str(&mut out, &req.path);
-            push_len_str(&mut out, &req.query);
-            push_len_str(&mut out, &req.csp_nonce);
-            push_len_str(&mut out, &req.locale_tag);
-            push_pairs(&mut out, &req.headers);
-            push_pairs(&mut out, &req.captures);
-            push_len_bytes(&mut out, &req.body);
-            out.extend_from_slice(&req.server_port.to_le_bytes());
-            out.push(u8::from(req.is_websocket));
-            out.push(u8::from(req.secure_transport));
-            push_len_str(&mut out, &req.remote_addr);
-            push_len_str(&mut out, &req.protocol);
-            Ok(out)
-        })
+        self.core
+            .active_requests
+            .get_with(&request_id, |req| {
+                let mut out = Vec::with_capacity(256 + req.body.len());
+                out.extend_from_slice(&req.request_id.to_le_bytes());
+                out.extend_from_slice(&req.route_id.to_le_bytes());
+                out.extend_from_slice(&req.trace_hi.to_le_bytes());
+                out.extend_from_slice(&req.trace_lo.to_le_bytes());
+                push_len_str(&mut out, &req.method);
+                push_len_str(&mut out, &req.path);
+                push_len_str(&mut out, &req.query);
+                push_len_str(&mut out, &req.csp_nonce);
+                push_len_str(&mut out, &req.locale_tag);
+                push_pairs(&mut out, &req.headers);
+                push_pairs(&mut out, &req.captures);
+                push_len_bytes(&mut out, &req.body);
+                out.extend_from_slice(&req.server_port.to_le_bytes());
+                out.push(u8::from(req.is_websocket));
+                out.push(u8::from(req.secure_transport));
+                push_len_str(&mut out, &req.remote_addr);
+                push_len_str(&mut out, &req.protocol);
+                out
+            })
+            .ok_or((MandrillStatus::NotFound, "active HTTP request not found"))
     }
 
     /// Linearly settle an active request with a finite byte body (or 101 WebSocket upgrade).
@@ -2743,13 +3229,13 @@ impl ServerState {
                 "body-forbidden status cannot emit trailers",
             ));
         }
-        let responder = self.core.active_requests.with(|m| {
-            m.get_mut(&request_id)
-                .and_then(|req| req.responder.take())
-                .ok_or((MandrillStatus::Closed, "HTTP request handle already settled or missing"))
-        })?;
-        if complete_deferred_framed(
-            &self.core.env,
+        let responder = self
+            .core
+            .active_requests
+            .get_mut_with(&request_id, |req| req.responder.take())
+            .flatten()
+            .ok_or((MandrillStatus::Closed, "HTTP request handle already settled or missing"))?;
+        if self.core.env.complete_deferred_now(
             &responder,
             Exit::Success(ClResponse::Bytes {
                 status,
@@ -2780,15 +3266,15 @@ impl ServerState {
             return Err((MandrillStatus::InvalidArg, "invalid file content_type"));
         }
         let _validated = parse_header_map(&headers, "invalid file response header")?;
-        let responder = self.core.active_requests.with(|m| {
-            m.get_mut(&request_id)
-                .and_then(|req| req.responder.take())
-                .ok_or((MandrillStatus::Closed, "HTTP request handle already settled or missing"))
-        })?;
+        let responder = self
+            .core
+            .active_requests
+            .get_mut_with(&request_id, |req| req.responder.take())
+            .flatten()
+            .ok_or((MandrillStatus::Closed, "HTTP request handle already settled or missing"))?;
         let path_buf = PathBuf::from(path);
         let opened_file = std::fs::File::open(&path_buf).ok();
-        if complete_deferred_framed(
-            &self.core.env,
+        if self.core.env.complete_deferred_now(
             &responder,
             Exit::Success(ClResponse::File {
                 path: path_buf,
@@ -2812,22 +3298,30 @@ impl ServerState {
         headers: Vec<(String, String)>,
         content_type: String,
     ) -> BridgeResult<()> {
+        let alloc = self.core.require_alloc()?;
         let status = StatusCode::from_u16(status_code)
             .map_err(|_| (MandrillStatus::InvalidArg, "invalid HTTP status code"))?;
-        let responder = self.core.active_requests.with(|m| {
-            m.get_mut(&request_id)
-                .and_then(|req| req.responder.take())
-                .ok_or((MandrillStatus::Closed, "HTTP request handle already settled or missing"))
-        })?;
-        let chunk_queue = AsyncQueue::<StreamItem>::new(QueueCapacity::Bounded(
-            NonZeroUsize::MIN.saturating_add(63),
-        ));
-        self.core.active_streams.with(|m| {
-            let _ = m.insert(request_id, chunk_queue.clone());
-        });
+        let responder = self
+            .core
+            .active_requests
+            .get_mut_with(&request_id, |req| req.responder.take())
+            .flatten()
+            .ok_or((MandrillStatus::Closed, "HTTP request handle already settled or missing"))?;
+        let queue_cap = self.core.server_config.with(|cfg| cfg.body_frames);
+        let chunk_queue = AsyncQueue::<StreamItem>::new(QueueCapacity::Bounded(queue_cap));
+        if let Err((st, msg, rejected)) = self.core.active_streams.try_insert_in(
+            alloc,
+            self.core.env.handle_capacity(),
+            request_id,
+            chunk_queue.clone(),
+            "active_streams",
+        ) {
+            self.core.env.shutdown_queue_now(&rejected, QueueShutdown::Discard);
+            let _ = self.core.env.complete_deferred_now(&responder, Exit::Fail(st));
+            return Err((st, msg));
+        }
         let stream_flags = flags | MANDRILL_RESPONSE_FLAG_STREAM;
-        if complete_deferred_framed(
-            &self.core.env,
+        if self.core.env.complete_deferred_now(
             &responder,
             Exit::Success(ClResponse::Stream {
                 status,
@@ -2839,11 +3333,9 @@ impl ServerState {
         ) {
             Ok(())
         } else {
-            self.core.active_streams.with(|m| {
-                if let Some(q) = m.remove(&request_id) {
-                    shutdown_queue_framed(&self.core.env, &q, QueueShutdown::Discard);
-                }
-            });
+            if let Some(q) = self.core.active_streams.remove(&request_id) {
+                self.core.env.shutdown_queue_now(&q, QueueShutdown::Discard);
+            }
             Err((MandrillStatus::Closed, "HTTP stream client disconnected"))
         }
     }
@@ -2852,20 +3344,18 @@ impl ServerState {
         let queue = self
             .core
             .active_streams
-            .with(|m| m.get(&request_id).cloned())
+            .get_with(&request_id, Clone::clone)
             .ok_or((MandrillStatus::NotFound, "HTTP stream handle not found"))?;
-        try_offer_queue_framed(
-            &self.core.env,
-            &queue,
-            StreamItem::Data(Bytes::copy_from_slice(data)),
-        )
-        .map_err(|st| {
-            if st == MandrillStatus::NoSlot {
-                (st, "HTTP stream backpressure full")
-            } else {
-                (st, "HTTP stream closed")
-            }
-        })
+        self.core
+            .env
+            .try_offer_queue_now(&queue, StreamItem::Data(Bytes::copy_from_slice(data)))
+            .map_err(|st| {
+                if st == MandrillStatus::NoSlot {
+                    (st, "HTTP stream backpressure full")
+                } else {
+                    (st, "HTTP stream closed")
+                }
+            })
     }
 
     pub fn stream_finish(&self, request_id: u64) -> BridgeResult<()> {
@@ -2879,14 +3369,16 @@ impl ServerState {
         trailers: &[(String, String)],
     ) -> BridgeResult<()> {
         let trailer_map = parse_header_map(trailers, "invalid stream trailer")?;
-        let removed = self.core.active_streams.with(|m| m.remove(&request_id));
-        let Some(queue) = removed else {
+        let Some(queue) = self.core.active_streams.remove(&request_id) else {
             return Err((MandrillStatus::NotFound, "HTTP stream handle not found"));
         };
         if !trailer_map.is_empty() {
-            let _ = try_offer_queue_framed(&self.core.env, &queue, StreamItem::Trailers(trailer_map));
+            let _ = self
+                .core
+                .env
+                .try_offer_queue_now(&queue, StreamItem::Trailers(trailer_map));
         }
-        shutdown_queue_framed(&self.core.env, &queue, QueueShutdown::Drain);
+        self.core.env.shutdown_queue_now(&queue, QueueShutdown::Drain);
         Ok(())
     }
 
@@ -2895,21 +3387,17 @@ impl ServerState {
         let queue = self
             .core
             .active_ws
-            .with(|m| m.get(&conn_id).cloned())
+            .get_with(&conn_id, Clone::clone)
             .ok_or((MandrillStatus::NotFound, "WebSocket connection not found"))?;
-        try_offer_queue_framed(&self.core.env, &queue, cmd).map_err(|st| {
+        self.core.env.try_offer_queue_now(&queue, cmd).map_err(|st| {
             if st == MandrillStatus::NoSlot {
                 (st, "WebSocket outbound queue full")
             } else {
                 (st, "WebSocket connection closed")
             }
         })?;
-        if is_close {
-            self.core.active_ws.with(|m| {
-                if let Some(q) = m.remove(&conn_id) {
-                    shutdown_queue_framed(&self.core.env, &q, QueueShutdown::Drain);
-                }
-            });
+        if is_close && let Some(q) = self.core.active_ws.remove(&conn_id) {
+            self.core.env.shutdown_queue_now(&q, QueueShutdown::Drain);
         }
         Ok(())
     }
@@ -2946,138 +3434,229 @@ impl ServerState {
         self.ws_send_cmd(conn_id, OutboundWsCmd::Close)
     }
 
-    /// Gracefully stop any running `effect_server::PreparedServer` and clear active state before leak audit.
+    /// Gracefully stop any running `effect_server::PreparedServer` and drain/release all 10
+    /// regional tables in `REGION_SERVER` before `PreparedMemory::seal().close()`.
     pub fn shutdown(&self) {
         self.core.shutting_down.store(true, Ordering::Release);
-        for q in self
-            .core
+        self.core
             .active_ws
-            .with(|m| core::mem::take(m).into_values().collect::<Vec<_>>())
-        {
-            shutdown_queue_framed(&self.core.env, &q, QueueShutdown::Discard);
-        }
-        for q in self
-            .core
+            .drain_each(|_, q| self.core.env.shutdown_queue_now(&q, QueueShutdown::Discard));
+        self.core
             .active_streams
-            .with(|m| core::mem::take(m).into_values().collect::<Vec<_>>())
-        {
-            shutdown_queue_framed(&self.core.env, &q, QueueShutdown::Discard);
-        }
-        for req in self
-            .core
-            .active_requests
-            .with(|m| core::mem::take(m).into_values().collect::<Vec<_>>())
-        {
+            .drain_each(|_, q| self.core.env.shutdown_queue_now(&q, QueueShutdown::Discard));
+        self.core.active_requests.drain_each(|_, req| {
             if let Some(responder) = req.responder {
-                let _ = complete_deferred_framed(
-                    &self.core.env,
-                    &responder,
-                    Exit::Fail(MandrillStatus::Closed),
-                );
+                let _ = self
+                    .core
+                    .env
+                    .complete_deferred_now(&responder, Exit::Fail(MandrillStatus::Closed));
             }
-        }
-        if let Some(mut live) = self.live.with(Option::take) {
-            let _ = live.stop_signal.request();
-            live.host.stop();
-            let join_handle = live.join_handle.take();
-            drop(live);
-            if let Some(join) = join_handle {
-                self.core.env.join_task_sync(&join, Duration::from_secs(10));
-            }
-        }
-        for task in self.core.synthetic_tasks.with(core::mem::take) {
+        });
+        self.core.synthetic_pending.drain_each(|_, done| {
+            let _ = self.core.env.complete_deferred_now(&done, Exit::Fail(()));
+        });
+        self.core.synthetic_tasks.drain_each(|_, task| {
             self.core.env.join_task_sync(&task, Duration::from_secs(5));
+        });
+        if let Some(live) = self.live.with(Option::take) {
+            self.stop_server_instance(live, true);
         }
-        for done in self
-            .core
-            .synthetic_pending
-            .with(|m| core::mem::take(m).into_values().collect::<Vec<_>>())
-        {
-            let _ = complete_deferred_framed(&self.core.env, &done, Exit::Fail(()));
-        }
-        self.core.synthetic_responses.with(BTreeMap::clear);
+        self.stop_synth_host();
+        self.core.active_ws.clear_and_release();
+        self.core.active_streams.clear_and_release();
+        self.core.active_requests.clear_and_release();
+        self.core.synthetic_pending.clear_and_release();
+        self.core.synthetic_tasks.clear_and_release();
+        self.core.synthetic_responses.clear_and_release();
+        self.core.on_exit_log.clear_and_release();
+        self.core.stages.clear_and_release();
+        self.core.route_validators.clear_and_release();
+        self.core.routes.clear_and_release();
     }
 }
 
-fn build_root_server_env(rt: &MandrillRuntimeInner) -> BridgeResult<Arc<ServerEnv>> {
-    let cancel = rt
+fn reap_finished_synthetic_tasks(core: &SharedServerCore) {
+    loop {
+        let done_id = core.synthetic_tasks.with_entries(|entries| {
+            entries
+                .iter()
+                .find(|(_, task)| task.is_finished())
+                .map(|(id, _)| *id)
+        });
+        let Some(id) = done_id else {
+            break;
+        };
+        let _ = core.synthetic_tasks.remove(&id);
+    }
+}
+
+fn build_synthetic_request_effect(spec: SynthTaskSpec) -> Effect<(), Infallible, MandrillRuntimeEnv> {
+    effect_future! {
+        once;
+        body: move |_cancel| async move {
+            let SynthTaskSpec {
+                core, mut mounted_router, http_req, req_id, csp_nonce,
+                ready_gate, done_gate, on_exit_gate, entered_boundary,
+            } = spec;
+            let req_method = http_req.method().clone();
+            let (method_str, path_str) = (req_method.as_str().to_owned(), http_req.uri().path().to_owned());
+            let query_str = http_req.uri().query().map(str::to_owned);
+            let req_headers = http_req.headers().clone();
+            let peer_addr = http_req.extensions().get::<SocketAddr>().copied();
+            let mut resp = match mounted_router.call(http_req).await { Ok(r) => r, Err(never) => match never {} };
+            let ctx = WebResponseContext {
+                nonce: &csp_nonce, method: &req_method, path: &path_str,
+                query: query_str.as_deref(), req_headers: &req_headers, peer_addr,
+            };
+            core.apply_after_stages(&ctx, &mut resp);
+            let status = resp.status().as_u16();
+            let resp_headers = collect_http_headers(resp.headers());
+            let body_bytes = to_bytes(resp.into_body(), DEFAULT_HTTP_MAX_BODY_BYTES).await.map_or_default(|b| b.to_vec());
+            if let Ok(alloc) = core.require_alloc() {
+                let _ = core.synthetic_responses.insert_in(
+                    alloc, core.env.handle_capacity(), req_id,
+                    SettledSyntheticResponse { status, headers: resp_headers, body: body_bytes },
+                    "synthetic_responses",
+                );
+            }
+            if entered_boundary.load(Ordering::Acquire) {
+                if let Ok(sleep) = core.env.prepared_clock.reserve_sleep(Duration::from_secs(2))
+                    && let Ok(tc) = core.env.cancellation.try_clone()
+                    && let Ok(wc) = core.env.cancellation.try_clone()
+                {
+                    let _ = await_with_prepared_timeout(core.env.await_deferred(&on_exit_gate, wc), sleep, tc).await;
+                }
+            } else {
+                core.record_on_exit(method_str, path_str, "success", "completed", true);
+            }
+            let _ = core.env.complete_deferred_now(&ready_gate, Exit::Success(()));
+            let _ = core.env.complete_deferred_now(&done_gate, Exit::Success(()));
+        },
+    }
+}
+
+fn install_otel_server_hooks(
+    storage: &EffectConstruction<OtelServerEnv, HttpBridgeError>,
+    srv: Server<HttpBridgeError, OtelServerEnv>,
+    propagation: Propagation,
+) -> BridgeResult<Server<HttpBridgeError, OtelServerEnv>> {
+    let hooks_storage = storage
+        .try_clone()
+        .map_err(|e| (map_memory_status(e), "OTel RequestHooks storage clone refused"))?;
+    let hooks = RequestHooks::new(
+        storage,
+        |req: &Request| {
+            let mut name = StackFmt::<128>::new();
+            let _ = write!(name, "{} {}", req.method().as_str(), req.uri().path());
+            RequestSpan {
+                name: Arc::<str>::from(name.as_str()),
+                attributes: vec![
+                    KeyValue::new("http.request.method", req.method().as_str().to_owned()),
+                    KeyValue::new("url.path", req.uri().path().to_owned()),
+                ],
+            }
+        },
+        move |obs: RequestObservation| {
+            let outcome = match obs.primary {
+                SpanOutcome::Succeeded => "succeeded",
+                SpanOutcome::Failed => "failed",
+                SpanOutcome::Defected => "defected",
+                SpanOutcome::Interrupted => "interrupted",
+                SpanOutcome::Abandoned => "abandoned",
+            };
+            let body_state = match obs.body {
+                BodyOutcome::Open => "open",
+                BodyOutcome::Completed => "completed",
+                BodyOutcome::Disconnected => "disconnected",
+                BodyOutcome::Failed => "failed",
+            };
+            let attrs = vec![
+                KeyValue::new("http.outcome", outcome),
+                KeyValue::new("http.body_outcome", body_state),
+                KeyValue::new("http.committed", obs.committed),
+                KeyValue::new("http.cleanup_failed", obs.cleanup_failed),
+            ];
+            otel! { event; storage: &hooks_storage, name: "http.request.completed", attributes: attrs, }
+        },
+        |err: NativeError| match err {
+            NativeError::Memory(mem) => HttpBridgeError::Server(ServerError::Memory(mem)),
+            NativeError::Native(defect) => HttpBridgeError::Server(ServerError::Transport(defect)),
+            NativeError::NoActiveSpan => HttpBridgeError::Server(ServerError::Invalid(String::from("no active OTel span"))),
+            NativeError::Parent(msg) => HttpBridgeError::Server(ServerError::Invalid(msg.as_ref().to_owned())),
+            NativeError::ProviderClosed => HttpBridgeError::Server(ServerError::Invalid(String::from("OTel provider closed"))),
+        },
+    )
+    .map_err(|e| (map_memory_status(e), "OTel RequestHooks construction refused"))?;
+    otel! { install_request_hooks; hooks: hooks, server: srv, propagation: propagation, }
+        .map_err(|e| (map_memory_status(e), "OTel server request hooks install refused"))
+}
+
+fn build_root_server_env<R: HttpServerEnv>(
+    rt: &MandrillRuntimeInner,
+    ctx: &R::Context,
+) -> BridgeResult<Arc<R>> {
+    let req_cancel = rt
         .env
         .cancellation
-        .try_clone()
-        .map_err(|e| (map_memory_status(e), "Cancellation clone refused"))?;
-    let req_cancel = cancel
         .try_clone()
         .map_err(|e| (map_memory_status(e), "root request Cancellation clone refused"))?;
     let request = Request::from_native(http::Request::new(Body::empty()), req_cancel)
         .map_err(|e| (map_memory_status(e), "root placeholder Request refused"))?;
-    Ok(Arc::new(ServerEnv {
-        cancellation: cancel,
-        tasks: rt
-            .env
-            .tasks
-            .try_clone()
-            .map_err(|e| (map_memory_status(e), "TokioTasks clone refused"))?,
-        blocking: rt
-            .env
-            .blocking
-            .try_clone()
-            .map_err(|e| (map_memory_status(e), "TokioBlocking clone refused"))?,
-        clock: rt
-            .env
-            .clock
-            .try_clone()
-            .map_err(|e| (map_memory_status(e), "TokioClock clone refused"))?,
-        request,
-    }))
+    R::build_env(&rt.env, request, ctx)
+        .map_err(|e| (map_memory_status(e), "root server environment construction refused"))
 }
 
-fn build_server_policy(
+fn render_bridge_error_reply<R: HttpServerEnv>(err: HttpBridgeError) -> Reply<HttpBridgeError, R> {
+    match err {
+        HttpBridgeError::WsRejected(resp) => reply! { native(*resp) },
+        HttpBridgeError::Server(e) => {
+            let mut msg = StackFmt::<256>::new();
+            let _ = write!(msg, "{e}");
+            reply! {
+                native(build_native_bytes_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    &[],
+                    "text/plain",
+                    Bytes::copy_from_slice(msg.as_str().as_bytes()),
+                ))
+            }
+        }
+        HttpBridgeError::WebSocket(e) => {
+            let mut msg = StackFmt::<256>::new();
+            let _ = write!(msg, "{e:?}");
+            reply! {
+                native(build_native_bytes_response(
+                    StatusCode::BAD_REQUEST,
+                    &[],
+                    "text/plain",
+                    Bytes::copy_from_slice(msg.as_str().as_bytes()),
+                ))
+            }
+        }
+    }
+}
+
+fn build_server_policy<R: HttpServerEnv>(
     core: &Arc<SharedServerCore>,
     cfg: &ServerConfig,
-) -> ServerPolicy<HttpBridgeError, ServerEnv> {
+) -> ServerPolicy<HttpBridgeError, R> {
     let base = server! {
         policy;
-        body_policy: BodyPolicy {
-            frames: cfg.body_frames,
-            chunk_bytes: cfg.body_chunk_bytes,
-        },
-        host_policy: HostPolicy {
-            drain: cfg.drain_timeout,
-        },
+        body_policy: BodyPolicy { frames: cfg.body_frames, chunk_bytes: cfg.body_chunk_bytes },
+        host_policy: HostPolicy { drain: cfg.drain_timeout },
         native_error: HttpBridgeError::Server,
-        on_error: |err: HttpBridgeError| {
-            effect_sync! {
-                once;
-                body: move || match err {
-                    HttpBridgeError::WsRejected(resp) => reply! { native(*resp) },
-                    HttpBridgeError::Server(e) => reply! {
-                        native(build_native_bytes_response(
-                            StatusCode::INTERNAL_SERVER_ERROR,
-                            &[],
-                            "text/plain",
-                            Bytes::from(format!("{e}")),
-                        ))
-                    },
-                    HttpBridgeError::WebSocket(e) => reply! {
-                        native(build_native_bytes_response(
-                            StatusCode::BAD_REQUEST,
-                            &[],
-                            "text/plain",
-                            Bytes::from(format!("{e:?}")),
-                        ))
-                    },
-                },
-            }
-        },
+        on_error: |err: HttpBridgeError| effect_sync! { once; body: move || render_bridge_error_reply(err), },
     };
     let core_exit = Arc::clone(core);
     server! {
         policy;
         source: base,
-        on_exit: move |_env: &ServerEnv, req: &Request, completion: &RequestCompletion<HttpBridgeError>| {
+        on_exit: move |_env: &R, req: &Request, completion: &RequestCompletion<HttpBridgeError>| {
             let core = Arc::clone(&core_exit);
             let method = req.method().as_str().to_owned();
             let path = req.uri().path().to_owned();
+            let on_exit_gate =
+                req.with_extensions(|ext| ext.get::<SynthRequestExt>().map(|s| s.on_exit_gate.clone()));
             let outcome = match &completion.exit {
                 Exit::Success(()) => "success",
                 Exit::Fail(_) => "fail",
@@ -3096,60 +3675,43 @@ fn build_server_policy(
                 once;
                 body: move || {
                     core.record_on_exit(method, path, outcome, body_outcome, committed);
+                    if let Some(gate) = on_exit_gate {
+                        let _ = core.env.complete_deferred_now(&gate, Exit::Success(()));
+                    }
                 },
             }
         },
     }
 }
 
-fn build_inert_server(
+fn build_inert_server<R: HttpServerEnv>(
     core: &Arc<SharedServerCore>,
     rt: &MandrillRuntimeInner,
     listen: SocketAddr,
     cfg: &ServerConfig,
-    eff_router: Router<HttpBridgeError, ServerEnv>,
-) -> BridgeResult<Server<HttpBridgeError, ServerEnv>> {
+    eff_router: Router<HttpBridgeError, R>,
+    ctx: Arc<R::Context>,
+    router_slot: Arc<MetadataLock<Option<AxumRouter>>>,
+) -> BridgeResult<Server<HttpBridgeError, R>> {
     let core_before = Arc::clone(core);
     let core_after = Arc::clone(core);
-    let tasks = rt
-        .env
-        .tasks
-        .try_clone()
-        .map_err(|e| (map_memory_status(e), "TokioTasks clone refused"))?;
-    let blocking = rt
-        .env
-        .blocking
-        .try_clone()
-        .map_err(|e| (map_memory_status(e), "TokioBlocking clone refused"))?;
-    let clock = rt
-        .env
-        .clock
-        .try_clone()
-        .map_err(|e| (map_memory_status(e), "TokioClock clone refused"))?;
-    let policy = build_server_policy(core, cfg);
+    let rt_env = Arc::clone(&rt.env);
+    let policy = build_server_policy::<R>(core, cfg);
     let binding = server! {
         request_binding;
         body: move |req: Request| {
-            let tasks = tasks.try_clone();
-            let blocking = blocking.try_clone();
-            let clock = clock.try_clone();
+            let rt_env = Arc::clone(&rt_env);
+            let ctx = Arc::clone(&ctx);
             effect_try_sync! {
                 once;
                 body: move || {
-                    let tasks = tasks.map_err(|e| HttpBridgeError::Server(ServerError::Memory(e)))?;
-                    let blocking = blocking.map_err(|e| HttpBridgeError::Server(ServerError::Memory(e)))?;
-                    let clock = clock.map_err(|e| HttpBridgeError::Server(ServerError::Memory(e)))?;
-                    let cancellation = req
-                        .cancellation()
-                        .try_clone()
-                        .map_err(|e| HttpBridgeError::Server(ServerError::Memory(e)))?;
-                    Ok(Arc::new(ServerEnv {
-                        cancellation,
-                        tasks,
-                        blocking,
-                        clock,
-                        request: req,
-                    }))
+                    req.with_extensions(|ext| {
+                        if let Some(s) = ext.get::<SynthRequestExt>() {
+                            s.entered_boundary.store(true, Ordering::Release);
+                        }
+                    });
+                    R::build_env(&rt_env, req, &ctx)
+                        .map_err(|e| HttpBridgeError::Server(ServerError::Memory(e)))
                 },
                 on_error: core::convert::identity,
             }
@@ -3175,6 +3737,10 @@ fn build_inert_server(
                 body: move || apply_after_response(&core, &req, resp),
             }
         },
+        configure_app: move |app: AxumRouter| {
+            router_slot.with(|slot| *slot = Some(app.clone()));
+            Ok(app)
+        },
     }
     .map_err(|err| map_server_config_error(&err))?;
     if let Some(h1_to) = cfg.http1_header_timeout {
@@ -3186,27 +3752,31 @@ fn build_inert_server(
     Ok(srv)
 }
 
-fn configure_prepared_server(
-    mut prepared: PreparedServer<HttpBridgeError, ServerEnv>,
+fn configure_prepared_server<R: HttpServerEnv>(
+    mut prepared: PreparedServer<HttpBridgeError, R>,
     mem: &PreparedMemory<'static>,
     cfg: &ServerConfig,
     capacity: PreparedHostCapacity,
-) -> BridgeResult<PreparedServer<HttpBridgeError, ServerEnv>> {
+) -> BridgeResult<PreparedServer<HttpBridgeError, R>> {
     let map_mem = |e: MemoryError| (map_memory_status(e), "PreparedServer storage preparation failed");
     let requests = capacity.connections.saturating_mul(capacity.requests_per_connection).max(1);
-    let snapshots = PreparedRequestStorageCapacity::builtin_snapshots_for(requests)
+    let storage_requests = requests.saturating_add(1);
+    let snapshots = PreparedRequestStorageCapacity::builtin_snapshots_for(storage_requests)
         .map_err(map_mem)?
-        .saturating_add(requests.saturating_mul(2));
+        .saturating_add(storage_requests.saturating_mul(2));
     let req_storage = PreparedRequestStoragePool::prepare(
         mem,
         REGION_SERVER,
-        PreparedRequestStorageCapacity { requests, snapshots },
+        PreparedRequestStorageCapacity {
+            requests: storage_requests,
+            snapshots,
+        },
     )
     .map_err(map_mem)?;
     prepared = server! { prepared_configure; source: prepared, request_storage(req_storage) }
         .map_err(map_mem)?;
     let resp_headers = Arc::new(
-        PreparedResponseHeadersPool::prepare(mem, REGION_SERVER, requests).map_err(map_mem)?,
+        PreparedResponseHeadersPool::prepare(mem, REGION_SERVER, storage_requests).map_err(map_mem)?,
     );
     prepared = server! { prepared_configure; source: prepared, response_headers_pool(resp_headers) };
     if cfg.http1_limits.is_some() || cfg.http2_limits.is_some() {
@@ -3244,12 +3814,59 @@ fn configure_prepared_server(
     Ok(prepared)
 }
 
-fn install_prepared_body_pools(
-    mut prepared: PreparedServer<HttpBridgeError, ServerEnv>,
+fn install_optional_body_pools<R: HttpServerEnv>(
+    mut prepared: PreparedServer<HttpBridgeError, R>,
     mem: &PreparedMemory<'static>,
     cfg: &ServerConfig,
     requests: usize,
-) -> BridgeResult<PreparedServer<HttpBridgeError, ServerEnv>> {
+) -> BridgeResult<PreparedServer<HttpBridgeError, R>> {
+    let map_mem = |e: MemoryError| (map_memory_status(e), "PreparedServer body pool setup failed");
+    if cfg.enable_native_bytes_pool {
+        let nb = PreparedNativeBytesPool::prepare(
+            mem,
+            REGION_SERVER,
+            PreparedNativeBytesCapacity {
+                buffers: requests.max(2),
+                bytes_per_buffer: cfg.body_chunk_bytes.get(),
+            },
+        )
+        .map_err(map_mem)?;
+        prepared = server! { prepared_configure; source: prepared, native_bytes_pool(nb) }
+            .map_err(map_mem)?;
+    }
+    if cfg.enable_json_writer_pool {
+        let jw_cap = PreparedJsonWriterCapacity {
+            writers: requests.max(1),
+            output_bytes: 0,
+            name_bytes: 1024,
+            names: 32,
+            depth: 32,
+            tree_frames: 32,
+            boundaries: 8,
+        };
+        let sink_frames = mem
+            .frames(
+                REGION_SERVER,
+                requests.max(1),
+                PreparedServer::<HttpBridgeError, R>::json_writer_sink_layout(),
+            )
+            .map_err(map_mem)?;
+        let jw = Arc::new(
+            PreparedJsonWriterPool::prepare(mem, REGION_SERVER, jw_cap, sink_frames)
+                .map_err(map_mem)?,
+        );
+        prepared = server! { prepared_configure; source: prepared, json_writer_pool(jw) }
+            .map_err(map_mem)?;
+    }
+    Ok(prepared)
+}
+
+fn install_prepared_body_pools<R: HttpServerEnv>(
+    mut prepared: PreparedServer<HttpBridgeError, R>,
+    mem: &PreparedMemory<'static>,
+    cfg: &ServerConfig,
+    requests: usize,
+) -> BridgeResult<PreparedServer<HttpBridgeError, R>> {
     let map_mem = |e: MemoryError| (map_memory_status(e), "PreparedServer body pool setup failed");
     let bc_cap = PreparedBodyChannelCapacity {
         channels: requests,
@@ -3296,44 +3913,7 @@ fn install_prepared_body_pools(
         body_channels(mem, REGION_SERVER, bc_cap, &q_cleanup, &q_panic_pool)
     }
     .map_err(map_mem)?;
-    if cfg.enable_native_bytes_pool {
-        let nb = PreparedNativeBytesPool::prepare(
-            mem,
-            REGION_SERVER,
-            PreparedNativeBytesCapacity {
-                buffers: requests.max(2),
-                bytes_per_buffer: cfg.body_chunk_bytes.get(),
-            },
-        )
-        .map_err(map_mem)?;
-        prepared = server! { prepared_configure; source: prepared, native_bytes_pool(nb) }
-            .map_err(map_mem)?;
-    }
-    if cfg.enable_json_writer_pool {
-        let jw_cap = PreparedJsonWriterCapacity {
-            writers: requests.max(1),
-            output_bytes: 0,
-            name_bytes: 1024,
-            names: 32,
-            depth: 32,
-            tree_frames: 32,
-            boundaries: 8,
-        };
-        let sink_frames = mem
-            .frames(
-                REGION_SERVER,
-                requests.max(1),
-                PreparedServer::<HttpBridgeError, ServerEnv>::json_writer_sink_layout(),
-            )
-            .map_err(map_mem)?;
-        let jw = Arc::new(
-            PreparedJsonWriterPool::prepare(mem, REGION_SERVER, jw_cap, sink_frames)
-                .map_err(map_mem)?,
-        );
-        prepared = server! { prepared_configure; source: prepared, json_writer_pool(jw) }
-            .map_err(map_mem)?;
-    }
-    Ok(prepared)
+    install_optional_body_pools(prepared, mem, cfg, requests)
 }
 
 fn apply_before_routing(core: &SharedServerCore, mut routing: RoutingRequest) -> RoutingRequest {
@@ -3381,14 +3961,27 @@ fn apply_after_response(
     resp
 }
 
-fn build_prepared_host_effect(
-    prepared: PreparedServer<HttpBridgeError, ServerEnv>,
-    storage: &EffectConstruction<ServerEnv, HttpBridgeError>,
-    execution: &PreparedScopedExecution<HttpBridgeError>,
-    port_ready: Deferred<ServerHost, MandrillStatus>,
+struct HostReadyControls {
+    port_ready: Deferred<(ServerHost, AxumRouter), MandrillStatus>,
+    router_slot: Arc<MetadataLock<Option<AxumRouter>>>,
     stop_signal: Cancellation,
-    core_port: Arc<SharedServerCore>,
-) -> BridgeResult<Effect<PreparedHostResult<(), HttpBridgeError, ServerEnv>, Infallible, ServerEnv>> {
+    core: Arc<SharedServerCore>,
+    update_bound_port: bool,
+}
+
+fn build_prepared_host_effect<R: HttpServerEnv>(
+    prepared: PreparedServer<HttpBridgeError, R>,
+    storage: &EffectConstruction<R, HttpBridgeError>,
+    execution: &PreparedScopedExecution<HttpBridgeError>,
+    ready: HostReadyControls,
+) -> BridgeResult<Effect<PreparedHostResult<(), HttpBridgeError, R>, Infallible, R>> {
+    let HostReadyControls {
+        port_ready,
+        router_slot,
+        stop_signal,
+        core,
+        update_bound_port,
+    } = ready;
     server! {
         with_host;
         source: prepared,
@@ -3396,14 +3989,28 @@ fn build_prepared_host_effect(
         execution: execution,
         body: move |host: ServerHost| {
             let port_ready = port_ready.clone();
+            let router_slot = Arc::clone(&router_slot);
             let stop_signal = stop_signal.try_clone().ok();
-            let core_port = Arc::clone(&core_port);
+            let core = Arc::clone(&core);
             let wait_host = host.try_clone();
             effect_try_future! {
                 once;
                 body: move |cancel| async move {
-                    core_port.bound_port.store(u64::from(host.address.port()), Ordering::Relaxed);
-                    let _ = complete_deferred_framed(&core_port.env, &port_ready, Exit::Success(host));
+                    if update_bound_port {
+                        core.bound_port
+                            .store(u64::from(host.address.port()), Ordering::Relaxed);
+                    }
+                    let mounted = router_slot.with(Option::take);
+                    if let Some(router) = mounted {
+                        let _ = core
+                            .env
+                            .complete_deferred_now(&port_ready, Exit::Success((host, router)));
+                    } else {
+                        let _ = core.env.complete_deferred_now(
+                            &port_ready,
+                            Exit::Fail(MandrillStatus::InternalDefect),
+                        );
+                    }
                     if let Some(sig) = stop_signal {
                         let _ = race_futures(cancel.cancelled(), sig.cancelled()).await;
                     } else {
@@ -3508,12 +4115,12 @@ struct WsBundleShape {
     mem_cap: WebSocketMemoryCapacity,
 }
 
-fn ws_bundle_shape(
+fn ws_bundle_shape<R: HttpServerEnv>(
     ws_cfg: &WsConfig,
     ws_conns: usize,
     ws_routes: usize,
 ) -> Result<WsBundleShape, MemoryError> {
-    let layouts = WebSocketPolicy::<HttpBridgeError, ServerEnv>::frame_layouts()?;
+    let layouts = WebSocketPolicy::<HttpBridgeError, R>::frame_layouts()?;
     let min_transport = Layout::from_size_align(1024, 64).map_err(|_| MemoryError::InvalidLayout)?;
     let transport_layout = layout_envelope(&[layouts.transport_frame, min_transport])?;
     let recipe_frames = ws_conns
@@ -3549,7 +4156,7 @@ fn ws_bundle_shape(
     })
 }
 
-fn ws_extra_partition_bytes(
+fn ws_extra_partition_bytes<R: HttpServerEnv>(
     ws_cfg: &WsConfig,
     ws_conns: usize,
     ws_routes: usize,
@@ -3557,7 +4164,7 @@ fn ws_extra_partition_bytes(
     if ws_routes == 0 {
         return Ok(0);
     }
-    let shape = ws_bundle_shape(ws_cfg, ws_conns, ws_routes)?;
+    let shape = ws_bundle_shape::<R>(ws_cfg, ws_conns, ws_routes)?;
     let d = WebSocketUpgradeMemory::partition_demand(ws_conns, 4)?
         .checked_add(frame_pool_demand(shape.recipe_frames, shape.transport_layout)?)?
         .checked_add(prepared_cleanup_pool_demand::<WebSocketError>(
@@ -3571,33 +4178,37 @@ fn ws_extra_partition_bytes(
     Ok(d.bytes
         .get()
         .saturating_add(WebSocketMetadataMemory::storage_bytes(shape.meta_cap)?.get())
-        .saturating_add(WebSocketMemory::storage_bytes(shape.mem_cap)?.get())
-        .saturating_add(8 * 1024))
+        .saturating_add(WebSocketMemory::storage_bytes(shape.mem_cap)?.get()))
 }
 
-fn estimate_plan_bytes(
+fn estimate_plan_bytes<R: HttpServerEnv>(
     plan: &SelectedHostPlan,
     cfg: &ServerConfig,
     ws_cfg: &WsConfig,
     ws_routes: usize,
+    observers: usize,
 ) -> Result<usize, MemoryError> {
     let requests = plan
         .capacity
         .connections
         .saturating_mul(plan.capacity.requests_per_connection)
         .max(1);
-    let snapshots = PreparedRequestStorageCapacity::builtin_snapshots_for(requests)?
-        .saturating_add(requests.saturating_mul(2));
+    let storage_requests = requests.saturating_add(1);
+    let snapshots = PreparedRequestStorageCapacity::builtin_snapshots_for(storage_requests)?
+        .saturating_add(storage_requests.saturating_mul(2));
     let scope_demand = plan.exec.scope_limits.pool_demand::<HttpBridgeError>(plan.exec.scopes)?;
-    let mut d = PreparedServer::<HttpBridgeError, ServerEnv>::host_partition_demand_with_request_controls(
+    let mut d = PreparedServer::<HttpBridgeError, R>::host_partition_demand_with_request_controls(
         plan.capacity,
         plan.controls,
-        1,
+        observers,
     )?
     .checked_add(PreparedRequestStoragePool::partition_demand(
-        PreparedRequestStorageCapacity { requests, snapshots },
+        PreparedRequestStorageCapacity {
+            requests: storage_requests,
+            snapshots,
+        },
     )?)?
-    .checked_add(PreparedResponseHeadersPool::partition_demand(requests)?)?
+    .checked_add(PreparedResponseHeadersPool::partition_demand(storage_requests)?)?
     .checked_add(frame_pool_demand(plan.exec.result_frames, plan.exec.result_frame_layout)?)?
     .checked_add(frame_pool_demand(plan.exec.recipe_frames, plan.recipe_layout)?)?
     .checked_add(frame_pool_demand(plan.exec.scope_callback_frames, plan.cb_layout)?)?
@@ -3643,8 +4254,7 @@ fn estimate_plan_bytes(
         .bytes
         .get()
         .saturating_add(scope_demand.storage_payload.get())
-        .saturating_add(ws_extra_partition_bytes(ws_cfg, plan.ws_conns, ws_routes)?)
-        .saturating_add(16 * 1024);
+        .saturating_add(ws_extra_partition_bytes::<R>(ws_cfg, plan.ws_conns, ws_routes)?);
     if let Some(q) = cfg.request_queue {
         total = total.saturating_add(PreparedSemaphore::storage_bytes(q.waiters)?.get());
     }
@@ -3654,9 +4264,33 @@ fn estimate_plan_bytes(
     Ok(total)
 }
 
-fn build_host_plan_for_capacity(
+fn compute_plan_layouts<R: HttpServerEnv>(
+    exec: &PreparedHostExecutionDemand,
+    ws_routes: usize,
+    observers: usize,
+) -> Result<(Layout, Layout, Layout), MemoryError> {
+    let min_work = Layout::from_size_align(2048, 64).map_err(|_| MemoryError::InvalidLayout)?;
+    let sleep_layout = TokioClock::sleep_frame_layout();
+    let work_layout = layout_envelope(&[exec.work_frame_layout, sleep_layout, min_work])?;
+    let cleanup_layout = layout_envelope(&[exec.cleanup_run_frame_layout, sleep_layout, min_work])?;
+    let mut recipe_layout = exec.recipe_frame_layout;
+    let min_recipe = Layout::from_size_align(1024, 64).map_err(|_| MemoryError::InvalidLayout)?;
+    if observers > 1 {
+        recipe_layout =
+            layout_envelope(&[recipe_layout, Otel::span_hook_frame_layout(), min_recipe])?;
+    }
+    if ws_routes > 0 {
+        let ws_layouts = WebSocketPolicy::<HttpBridgeError, R>::frame_layouts()?;
+        recipe_layout = layout_envelope(&[recipe_layout, ws_layouts.policy_capture, min_recipe])?;
+    }
+    Ok((work_layout, cleanup_layout, recipe_layout))
+}
+
+fn build_host_plan_for_capacity<R: HttpServerEnv>(
     cap: PreparedHostCapacity,
     ws_routes: usize,
+    observers: usize,
+    is_live_listener: bool,
 ) -> Result<SelectedHostPlan, MemoryError> {
     let requests = cap
         .connections
@@ -3664,50 +4298,43 @@ fn build_host_plan_for_capacity(
         .ok_or(MemoryError::ArithmeticOverflow)?;
     let controls = build_request_controls(requests);
     let mut exec =
-        PreparedServer::<HttpBridgeError, ServerEnv>::host_execution_demand::<()>(cap, controls, 1)?;
+        PreparedServer::<HttpBridgeError, R>::host_execution_demand::<()>(cap, controls, observers)?;
     let ws_conns = if ws_routes > 0 { cap.connections } else { 0 };
-    let ws_extra_recipes = ws_routes
-        .saturating_mul(6)
-        .saturating_add(ws_conns.saturating_mul(6));
-    exec.recipe_frames = exec
-        .recipe_frames
-        .saturating_add(requests * 2 + 4 + ws_extra_recipes);
-    let extra_frames = if ws_routes > 0 {
-        ws_conns.saturating_mul(4).saturating_add(2)
+    let otel_recipes = if observers > 1 { requests.saturating_mul(10).saturating_add(6) } else { 0 };
+    let otel_frames = if observers > 1 { requests.saturating_mul(6).saturating_add(4) } else { 0 };
+    let ws_extra_recipes = ws_routes.saturating_mul(6).saturating_add(ws_conns.saturating_mul(6));
+    exec.recipe_frames = exec.recipe_frames.saturating_add(requests * 2 + 4 + ws_extra_recipes + otel_recipes);
+    if is_live_listener {
+        let ws_frames = if ws_routes > 0 { ws_conns.saturating_mul(4).saturating_add(2) } else { 2 };
+        exec.work_frames = exec.work_frames.saturating_add(ws_frames);
+        exec.cleanup_run_frames = exec
+            .cleanup_run_frames
+            .saturating_add(ws_frames)
+            .saturating_add(otel_frames);
     } else {
-        2
-    };
-    exec.work_frames = exec.work_frames.saturating_add(extra_frames);
-    exec.cleanup_run_frames = exec.cleanup_run_frames.saturating_add(extra_frames);
+        // Synthetic requests invoke `mounted_router.call(http_req)` directly on `boundary.context`
+        // (`cleanup == false`), drawing request frames from `RunFrames::work` instead of
+        // `RunFrames::cleanup`, while zero TCP connections enter `serve_connections`.
+        let unused_conn_work = cap.connections.saturating_mul(17);
+        let synth_req_work = requests.saturating_mul(92).saturating_add(otel_frames);
+        let synth_cleanup = 56usize.saturating_add(requests.saturating_mul(16));
+        exec.work_frames = exec
+            .work_frames
+            .saturating_sub(unused_conn_work)
+            .saturating_add(synth_req_work);
+        exec.cleanup_run_frames = exec.cleanup_run_frames.min(synth_cleanup);
+    }
     exec.scopes = exec.scopes.saturating_add(ws_conns);
-    exec.scope_callback_frames = exec
-        .scope_callback_frames
-        .saturating_add(ws_conns.saturating_mul(2).saturating_add(4));
+    exec.scope_callback_frames = exec.scope_callback_frames.saturating_add(ws_conns.saturating_mul(2).saturating_add(4));
     let extra_cancels = requests.saturating_add(ws_conns.saturating_mul(2)).saturating_add(2);
     exec.detached_cancellation_slots = exec.detached_cancellation_slots.saturating_add(extra_cancels);
     exec.child_cancellation_nodes = exec.child_cancellation_nodes.saturating_add(extra_cancels);
     exec.child_cancellation_groups = exec.child_cancellation_groups.saturating_add(ws_conns + 2);
-    exec.child_cancellation_links_per_group = exec
-        .child_cancellation_links_per_group
-        .saturating_add(extra_cancels);
+    exec.child_cancellation_links_per_group = exec.child_cancellation_links_per_group.saturating_add(extra_cancels);
     exec.cancellation_listeners_per_slot = exec.cancellation_listeners_per_slot.max(8);
-    exec.cleanup_buffers = exec
-        .cleanup_buffers
-        .saturating_add(ws_conns.saturating_mul(2).saturating_add(2));
-    exec.panic_slots = exec
-        .panic_slots
-        .saturating_add(ws_conns.saturating_mul(4).saturating_add(4));
-    let min_work = Layout::from_size_align(2048, 64).map_err(|_| MemoryError::InvalidLayout)?;
-    let sleep_layout = TokioClock::sleep_frame_layout();
-    let work_layout = layout_envelope(&[exec.work_frame_layout, sleep_layout, min_work])?;
-    let cleanup_layout = layout_envelope(&[exec.cleanup_run_frame_layout, sleep_layout, min_work])?;
-    let mut recipe_layout = exec.recipe_frame_layout;
-    if ws_routes > 0 {
-        let ws_layouts = WebSocketPolicy::<HttpBridgeError, ServerEnv>::frame_layouts()?;
-        let min_ws_recipe =
-            Layout::from_size_align(1024, 64).map_err(|_| MemoryError::InvalidLayout)?;
-        recipe_layout = layout_envelope(&[recipe_layout, ws_layouts.policy_capture, min_ws_recipe])?;
-    }
+    exec.cleanup_buffers = exec.cleanup_buffers.saturating_add(ws_conns.saturating_mul(2).saturating_add(2));
+    exec.panic_slots = exec.panic_slots.saturating_add(ws_conns.saturating_mul(4).saturating_add(4));
+    let (work_layout, cleanup_layout, recipe_layout) = compute_plan_layouts::<R>(&exec, ws_routes, observers)?;
     let cb_layout = exec.scope_callback_frame_layout;
     let panic_cfg = PreparedPanicConfig {
         slots: exec.panic_slots.max(4),
@@ -3727,16 +4354,36 @@ fn build_host_plan_for_capacity(
     })
 }
 
-fn select_server_host_plan(
+fn unallocated_tables_bytes(core: &SharedServerCore) -> usize {
+    let cap = core.env.handle_capacity();
+    let add = |empty: bool, d: Result<effect_server::partition_demand::PartitionDemand, MemoryError>| {
+        if empty { d.map_or(0, |x| x.bytes.get()) } else { 0 }
+    };
+    add(core.routes.len() == 0, fixed_vector_demand::<RegisteredRoute>(cap))
+        .saturating_add(add(core.route_validators.is_empty(), fixed_index_demand::<u32, ResourceValidators>(cap)))
+        .saturating_add(add(core.stages.len() == 0, fixed_vector_demand::<PipelineStage>(cap)))
+        .saturating_add(add(core.on_exit_log.len() == 0, fixed_vector_demand::<OnExitRecord>(cap)))
+        .saturating_add(add(core.active_requests.is_empty(), fixed_index_demand::<u64, ActiveHttpRequest>(cap)))
+        .saturating_add(add(core.active_streams.is_empty(), fixed_index_demand::<u64, AsyncQueue<StreamItem>>(cap)))
+        .saturating_add(add(core.active_ws.is_empty(), fixed_index_demand::<u64, AsyncQueue<OutboundWsCmd>>(cap)))
+        .saturating_add(add(core.synthetic_responses.is_empty(), fixed_index_demand::<u64, SettledSyntheticResponse>(cap)))
+        .saturating_add(add(core.synthetic_pending.is_empty(), fixed_index_demand::<u64, Deferred<(), ()>>(cap)))
+        .saturating_add(add(core.synthetic_tasks.is_empty(), fixed_index_demand::<u64, TrackedTask>(cap)))
+}
+
+fn select_server_host_plan<R: HttpServerEnv>(
     server_budget: usize,
-    cfg: &ServerConfig,
-    ws_cfg: &WsConfig,
-    ws_routes: usize,
+    spec: &HostStartSpec<'_>,
 ) -> BridgeResult<SelectedHostPlan> {
-    if let Some(explicit_cap) = cfg.host_capacity {
-        let plan = build_host_plan_for_capacity(explicit_cap, ws_routes)
-            .map_err(|e| (map_memory_status(e), "explicit host capacity overflow"))?;
-        let need = estimate_plan_bytes(&plan, cfg, ws_cfg, ws_routes)
+    if let Some(explicit_cap) = spec.cfg.host_capacity {
+        let plan = build_host_plan_for_capacity::<R>(
+            explicit_cap,
+            spec.ws_routes,
+            spec.observers,
+            spec.is_live_listener,
+        )
+        .map_err(|e| (map_memory_status(e), "explicit host capacity overflow"))?;
+        let need = estimate_plan_bytes::<R>(&plan, spec.cfg, spec.ws_cfg, spec.ws_routes, spec.observers)
             .map_err(|e| (map_memory_status(e), "explicit host demand overflow"))?;
         if need <= server_budget {
             return Ok(plan);
@@ -3759,9 +4406,13 @@ fn select_server_host_plan(
             children_per_connection: 2,
             terminal_origins: connections.saturating_add(1),
         };
-        if let Ok(plan) = build_host_plan_for_capacity(cap, ws_routes)
-            && estimate_plan_bytes(&plan, cfg, ws_cfg, ws_routes)
-                .is_ok_and(|need| need <= server_budget)
+        if let Ok(plan) = build_host_plan_for_capacity::<R>(
+            cap,
+            spec.ws_routes,
+            spec.observers,
+            spec.is_live_listener,
+        ) && estimate_plan_bytes::<R>(&plan, spec.cfg, spec.ws_cfg, spec.ws_routes, spec.observers)
+            .is_ok_and(|need| need <= server_budget)
         {
             return Ok(plan);
         }
@@ -3810,13 +4461,13 @@ fn prepare_server_run_frames(
     })
 }
 
-fn prepare_ws_bundle(
+fn prepare_ws_bundle<R: HttpServerEnv>(
     mem: &PreparedMemory<'static>,
     ws_cfg: &WsConfig,
     ws_conns: usize,
     ws_routes: usize,
 ) -> Result<WsPreparedBundle, MemoryError> {
-    let shape = ws_bundle_shape(ws_cfg, ws_conns, ws_routes)?;
+    let shape = ws_bundle_shape::<R>(ws_cfg, ws_conns, ws_routes)?;
     let ws_recipes = mem.frames(REGION_SERVER, shape.recipe_frames, shape.transport_layout)?;
     let ws_cleanup = PreparedCleanupConfig::new(
         PreparedCleanupPool::<WebSocketError>::prepare(
@@ -3849,32 +4500,11 @@ fn prepare_ws_bundle(
     })
 }
 
-fn prepare_server_scope_memory(
-    rt: &MandrillRuntimeInner,
-    cfg: &ServerConfig,
-    ws_cfg: &WsConfig,
-    ws_routes: usize,
-) -> BridgeResult<PreparedHostScope> {
-    if rt.config.server_bytes == 0 {
-        return Err((
-            MandrillStatus::SubsystemDisabled,
-            "server subsystem disabled (server_bytes == 0)",
-        ));
-    }
-    let map_mem = |e: MemoryError| (map_memory_status(e), "server scope memory refused");
-    let usage = rt.memory.usage(REGION_SERVER).map_err(map_mem)?;
-    let server_budget = usage.committed.get().saturating_sub(usage.active_backing.get());
-    let plan = select_server_host_plan(server_budget, cfg, ws_cfg, ws_routes)?;
-    let mem = &rt.memory;
-    let recipes = mem
-        .frames(REGION_SERVER, plan.exec.recipe_frames, plan.recipe_layout)
-        .map_err(map_mem)?;
-    let server_frames =
-        prepare_server_run_frames(mem, &plan.exec, plan.work_layout, plan.cleanup_layout)
-            .map_err(map_mem)?;
-    let result_frames = mem
-        .frames(REGION_SERVER, plan.exec.result_frames, plan.exec.result_frame_layout)
-        .map_err(map_mem)?;
+fn prepare_scope_cleanup_and_execution(
+    mem: &PreparedMemory<'static>,
+    plan: &SelectedHostPlan,
+    server_frames: &RunFrames,
+) -> Result<(PreparedCleanupConfig<HttpBridgeError>, PreparedScopedExecution<HttpBridgeError>), MemoryError> {
     let listeners = plan.exec.cleanup_return_listeners.max(2);
     let cleanup = PreparedCleanupConfig::new(
         PreparedCleanupPool::<HttpBridgeError>::prepare_with_return_listeners(
@@ -3883,47 +4513,78 @@ fn prepare_server_scope_memory(
             plan.exec.cleanup_buffers,
             plan.exec.cleanup_entries_per_buffer,
             listeners,
-        )
-        .map_err(map_mem)?,
+        )?,
         mem.frames_with_return_listeners(
             REGION_SERVER,
             plan.exec.cleanup_buffers,
             plan.exec.cleanup_frame_layout,
             listeners,
-        )
-        .map_err(map_mem)?,
+        )?,
     );
-    let panics = PreparedPanicPool::prepare(mem, REGION_SERVER, plan.panic_cfg).map_err(map_mem)?;
+    let panics = PreparedPanicPool::prepare(mem, REGION_SERVER, plan.panic_cfg)?;
     let pool = effect_scope! {
         prepare_pool;
         memory: mem,
         metadata: REGION_SERVER,
         scopes: plan.exec.scopes,
         limits: plan.exec.scope_limits,
-        callbacks: mem
-            .frames(REGION_SERVER, plan.exec.scope_callback_frames, plan.cb_layout)
-            .map_err(map_mem)?,
-        cleanup: cleanup.try_clone().map_err(map_mem)?,
+        callbacks: mem.frames(REGION_SERVER, plan.exec.scope_callback_frames, plan.cb_layout)?,
+        cleanup: cleanup.try_clone()?,
         panic_diagnostics: panics,
+    }?;
+    let execution = effect_scope! { prepare_execution; scopes: &pool, frames: server_frames, }?;
+    Ok((cleanup, execution))
+}
+
+fn prepare_server_scope_memory<R: HttpServerEnv>(
+    rt: &MandrillRuntimeInner,
+    core: &SharedServerCore,
+    spec: &HostStartSpec<'_>,
+) -> BridgeResult<PreparedHostScope<R>> {
+    if rt.config.server_bytes == 0 {
+        return Err((MandrillStatus::SubsystemDisabled, "server subsystem disabled (server_bytes == 0)"));
     }
-    .map_err(map_mem)?;
-    let execution = effect_scope! {
-        prepare_execution;
-        scopes: &pool,
-        frames: &server_frames,
-    }
-    .map_err(map_mem)?;
+    let map_mem = |e: MemoryError| (map_memory_status(e), "server scope memory refused");
+    let usage = rt.memory.usage(REGION_SERVER).map_err(map_mem)?;
+    let raw_budget = usage.committed.get().saturating_sub(usage.active_backing.get());
+    let plan = if spec.cfg.host_capacity.is_some() {
+        select_server_host_plan::<R>(raw_budget, spec)?
+    } else {
+        let headroom = raw_budget.saturating_sub(unallocated_tables_bytes(core));
+        select_server_host_plan::<R>(headroom, spec)
+            .or_else(|_| select_server_host_plan::<R>(raw_budget, spec))?
+    };
+    let mem = &rt.memory;
+    let recipes = mem.frames(REGION_SERVER, plan.exec.recipe_frames, plan.recipe_layout).map_err(map_mem)?;
+    let server_frames = prepare_server_run_frames(mem, &plan.exec, plan.work_layout, plan.cleanup_layout).map_err(map_mem)?;
+    let result_frames = mem.frames(REGION_SERVER, plan.exec.result_frames, plan.exec.result_frame_layout).map_err(map_mem)?;
+    let (cleanup, execution) = prepare_scope_cleanup_and_execution(mem, &plan, &server_frames).map_err(map_mem)?;
     let storage = effect! {
         construction;
         pool: &recipes,
         on_capacity: |e| HttpBridgeError::Server(ServerError::Memory(e)),
     }
     .map_err(map_mem)?;
-    let ws = if ws_routes > 0 {
-        Some(prepare_ws_bundle(mem, ws_cfg, plan.ws_conns, ws_routes).map_err(map_mem)?)
+    let ws = if spec.ws_routes > 0 {
+        Some(prepare_ws_bundle::<R>(mem, spec.ws_cfg, plan.ws_conns, spec.ws_routes).map_err(map_mem)?)
     } else {
         None
     };
+    // Each synthetic `mounted_router.call` forks onto the host scope, which retains one fiber +
+    // `CleanupReservation` until epoch close; recycle cleanly after `2 * requests` dispatches
+    // (capped at `finalizers - 2`) so long-running suites never exhaust host-scope cleanup frames.
+    let synth_requests = plan
+        .capacity
+        .connections
+        .saturating_mul(plan.capacity.requests_per_connection)
+        .max(1);
+    let synth_max_dispatches = plan
+        .exec
+        .scope_limits
+        .finalizers
+        .saturating_sub(2)
+        .min(synth_requests.saturating_mul(2))
+        .max(1);
     Ok(PreparedHostScope {
         storage,
         execution,
@@ -3932,584 +4593,9 @@ fn prepare_server_scope_memory(
         cleanup,
         capacity: plan.capacity,
         controls: plan.controls,
+        synth_max_dispatches,
         ws,
     })
-}
-
-#[derive(Clone)]
-struct SynthRouteEntry {
-    route_id: u32,
-    methods: HttpMethodSet,
-    capture_names: Vec<String>,
-    empty_tail: Option<String>,
-}
-
-#[derive(Clone)]
-struct SynthDispatchMeta {
-    req_id: u64,
-    csp_nonce: String,
-    locale_tag: String,
-    trace_hi: u64,
-    trace_lo: u64,
-    ready_gate: Deferred<(), ()>,
-}
-
-fn collect_synth_route_groups(
-    routes: &[RegisteredRoute],
-) -> BridgeResult<BTreeMap<String, Vec<SynthRouteEntry>>> {
-    let mut groups: BTreeMap<String, Vec<SynthRouteEntry>> = BTreeMap::new();
-    for reg in routes {
-        let methods = parse_method_set(&reg.method)?;
-        let pattern = RegisteredRoute::axum_pattern(&reg.segments);
-        groups.entry(pattern).or_default().push(SynthRouteEntry {
-            route_id: reg.route_id,
-            methods: methods.clone(),
-            capture_names: reg.capture_names.clone(),
-            empty_tail: None,
-        });
-        if (reg.flags & MANDRILL_ROUTE_FLAG_TRAVERSE) == 0 {
-            continue;
-        }
-        if let Some((RouteSegment::CatchAll(tail), prefix)) = reg.segments.split_last() {
-            if !has_matching_bare_route(routes, reg, prefix) && !prefix.is_empty() {
-                let bare_pat = RegisteredRoute::axum_pattern(prefix);
-                let mut base_caps = reg.capture_names.clone();
-                let _ = base_caps.pop();
-                let bare_entry = SynthRouteEntry {
-                    route_id: reg.route_id,
-                    methods,
-                    capture_names: base_caps,
-                    empty_tail: Some(tail.clone()),
-                };
-                groups.entry(bare_pat.clone()).or_default().push(bare_entry.clone());
-                groups.entry(format!("{bare_pat}/")).or_default().push(bare_entry);
-            }
-        } else {
-            let mut trav_segs = reg.segments.clone();
-            trav_segs.push(RouteSegment::CatchAll(String::from("subpath")));
-            let mut names = reg.capture_names.clone();
-            names.push(String::from("subpath"));
-            let trav_pat = RegisteredRoute::axum_pattern(&trav_segs);
-            groups.entry(trav_pat).or_default().push(SynthRouteEntry {
-                route_id: reg.route_id,
-                methods,
-                capture_names: names,
-                empty_tail: None,
-            });
-        }
-    }
-    Ok(groups)
-}
-
-fn format_allow_header(entries: &[SynthRouteEntry]) -> String {
-    const ORDER: &[Method] = &[
-        Method::GET,
-        Method::HEAD,
-        Method::POST,
-        Method::PUT,
-        Method::PATCH,
-        Method::DELETE,
-        Method::OPTIONS,
-    ];
-    let mut allowed = Vec::new();
-    for m in ORDER {
-        if entries.iter().any(|e| e.methods.methods().contains(m)) {
-            allowed.push(m.as_str());
-        }
-    }
-    allowed.join(", ")
-}
-
-fn build_synthetic_axum_router(
-    core: &Arc<SharedServerCore>,
-    meta: SynthDispatchMeta,
-) -> BridgeResult<AxumRouter> {
-    let routes = core.routes.with(|v| v.clone());
-    let groups = collect_synth_route_groups(&routes)?;
-    let mut axum_router = AxumRouter::new();
-    for (pattern, entries) in groups {
-        let entries = Arc::new(entries);
-        let svc_core = Arc::clone(core);
-        let svc_meta = meta.clone();
-        axum_router = axum_router.route_service(
-            &pattern,
-            service_fn(move |req: http::Request<Body>| {
-                let core = Arc::clone(&svc_core);
-                let entries = Arc::clone(&entries);
-                let meta = svc_meta.clone();
-                async move {
-                    Ok::<_, Infallible>(handle_synthetic_matched(core, entries, meta, req).await)
-                }
-            }),
-        );
-    }
-    let fb_core = Arc::clone(core);
-    let fb_meta = meta;
-    axum_router = axum_router.fallback_service(service_fn(move |req: http::Request<Body>| {
-        let core = Arc::clone(&fb_core);
-        let meta = fb_meta.clone();
-        async move {
-            Ok::<_, Infallible>(
-                dispatch_synthetic_cl(core, 0, Vec::new(), meta, req, false).await,
-            )
-        }
-    }));
-    Ok(axum_router)
-}
-
-async fn handle_synthetic_matched(
-    core: Arc<SharedServerCore>,
-    entries: Arc<Vec<SynthRouteEntry>>,
-    meta: SynthDispatchMeta,
-    req: http::Request<Body>,
-) -> http::Response<Body> {
-    let method = req.method().clone();
-    let Some(entry) = entries.iter().find(|e| e.methods.methods().contains(&method)) else {
-        let allow = format_allow_header(&entries);
-        let mut resp = http::Response::new(Body::empty());
-        *resp.status_mut() = StatusCode::METHOD_NOT_ALLOWED;
-        if let Ok(hv) = HeaderValue::from_str(&allow) {
-            resp.headers_mut().insert(ALLOW, hv);
-        }
-        return resp;
-    };
-    let (mut parts, body) = req.into_parts();
-    let extracted = if entry.capture_names.is_empty() {
-        Ok(AxumPath(BTreeMap::new()))
-    } else {
-        AxumPath::<BTreeMap<String, String>>::from_request_parts(&mut parts, &()).await
-    };
-    let Ok(AxumPath(cap_map)) = extracted else {
-        return build_native_bytes_response(StatusCode::BAD_REQUEST, &[], "", Bytes::new());
-    };
-    let mut captures: Vec<(String, String)> = entry
-        .capture_names
-        .iter()
-        .filter_map(|name| cap_map.get(name).map(|val| (name.clone(), val.clone())))
-        .collect();
-    if let Some(tail) = &entry.empty_tail {
-        captures.push((tail.clone(), String::new()));
-    }
-    let rebuilt = http::Request::from_parts(parts, body);
-    let suppress_head_body = method == Method::HEAD;
-    dispatch_synthetic_cl(core, entry.route_id, captures, meta, rebuilt, suppress_head_body).await
-}
-
-async fn postprocess_synthetic_cl(
-    hooks: Option<&Arc<dyn WebRequestHooks>>,
-    cl_resp: &mut Option<ClResponse>,
-    ctx: &WebResponseContext<'_>,
-) {
-    if let Some(h) = hooks
-        && let Some(ClResponse::Bytes {
-            status,
-            headers,
-            content_type,
-            body,
-            trailers,
-        }) = cl_resp
-        && trailers.is_empty()
-    {
-        h.postprocess_finite_response(ctx, status, headers, content_type, body)
-            .await;
-    }
-}
-
-async fn suppress_head_body_if_needed(
-    mut resp: http::Response<Body>,
-    suppress_head_body: bool,
-) -> http::Response<Body> {
-    if suppress_head_body {
-        let len = resp.headers().get(CONTENT_LENGTH).cloned();
-        let (mut rparts, rbody) = resp.into_parts();
-        if len.is_none()
-            && let Ok(b) = to_bytes(rbody, 16 * 1024 * 1024).await
-            && !b.is_empty()
-        {
-            rparts
-                .headers
-                .insert(CONTENT_LENGTH, HeaderValue::from(b.len()));
-        }
-        resp = http::Response::from_parts(rparts, Body::empty());
-    }
-    resp
-}
-
-fn build_synthetic_active_request(
-    core: &SharedServerCore,
-    route_id: u32,
-    captures: Vec<(String, String)>,
-    meta: SynthDispatchMeta,
-    parts: &http::request::Parts,
-    body_bytes: &[u8],
-    responder: Deferred<ClResponse, MandrillStatus>,
-) -> ActiveHttpRequest {
-    let peer = parts.extensions.get::<SocketAddr>().copied();
-    let secure_transport = core.resolve_secure_transport(peer, &parts.headers);
-    let remote_addr = peer.map_or_else(|| String::from("127.0.0.1"), |a| a.ip().to_string());
-    ActiveHttpRequest {
-        request_id: meta.req_id,
-        route_id,
-        method: parts.method.as_str().to_owned(),
-        path: parts.uri.path().to_owned(),
-        query: parts.uri.query().unwrap_or("").to_owned(),
-        csp_nonce: meta.csp_nonce,
-        locale_tag: meta.locale_tag,
-        trace_hi: meta.trace_hi,
-        trace_lo: meta.trace_lo,
-        headers: collect_http_headers(&parts.headers),
-        captures,
-        body: body_bytes.to_vec(),
-        server_port: 0,
-        is_websocket: false,
-        secure_transport,
-        remote_addr,
-        protocol: format!("{:?}", parts.version),
-        responder: Some(responder),
-    }
-}
-
-async fn dispatch_synthetic_cl(
-    core: Arc<SharedServerCore>,
-    route_id: u32,
-    captures: Vec<(String, String)>,
-    meta: SynthDispatchMeta,
-    req: http::Request<Body>,
-    suppress_head_body: bool,
-) -> http::Response<Body> {
-    if let Some(validators) = core.resolve_validators(route_id)
-        && let Some(short_resp) =
-            evaluate_validators_short_circuit(&validators, req.method(), req.headers())
-    {
-        return short_resp;
-    }
-    let hooks = core.web_hooks.with(|v| v.clone());
-    if let Some(h) = &hooks
-        && let Some(short_resp) = h
-            .check_before_request(
-                req.method(),
-                req.uri().path(),
-                req.uri().query(),
-                req.headers(),
-            )
-            .await
-    {
-        let _ = complete_deferred_framed(&core.env, &meta.ready_gate, Exit::Success(()));
-        return short_resp;
-    }
-    let max_bytes = core.effective_max_body_bytes();
-    let (parts, body) = req.into_parts();
-    let Ok(body_bytes) = to_bytes(body, max_bytes).await else {
-        return build_native_bytes_response(StatusCode::PAYLOAD_TOO_LARGE, &[], "", Bytes::new());
-    };
-    let peer = parts.extensions.get::<SocketAddr>().copied();
-    let responder = Deferred::<ClResponse, MandrillStatus>::new();
-    let req_headers = parts.headers.clone();
-    let req_method = parts.method.clone();
-    let req_path = parts.uri.path().to_owned();
-    let req_query = parts.uri.query().map(str::to_owned);
-    let nonce_for_post = meta.csp_nonce.clone();
-    let req_id = meta.req_id;
-    let trace_hi = meta.trace_hi;
-    let trace_lo = meta.trace_lo;
-    let ready_gate = meta.ready_gate.clone();
-    let active = build_synthetic_active_request(
-        &core,
-        route_id,
-        captures,
-        meta,
-        &parts,
-        &body_bytes,
-        responder.clone(),
-    );
-    core.active_requests.with(|m| {
-        let _ = m.insert(req_id, active);
-    });
-    let _ = complete_deferred_framed(&core.env, &ready_gate, Exit::Success(()));
-    let event = MandrillEvent {
-        kind: MandrillEventKind::HttpRequest as u32,
-        status: MandrillStatus::Ok.as_i32(),
-        resource_id: req_id,
-        aux_id: u64::from(route_id),
-        trace_id_hi: trace_hi,
-        trace_id_lo: trace_lo,
-        ..MandrillEvent::empty()
-    };
-    let mut cl_resp = await_synthetic_cl_response(&core, &responder, event).await;
-    core.active_requests.with(|m| {
-        let _ = m.remove(&req_id);
-    });
-    let ctx = WebResponseContext {
-        nonce: &nonce_for_post,
-        method: &req_method,
-        path: &req_path,
-        query: req_query.as_deref(),
-        req_headers: &req_headers,
-        peer_addr: peer,
-    };
-    postprocess_synthetic_cl(hooks.as_ref(), &mut cl_resp, &ctx).await;
-    let resp = settle_synthetic_cl_body(&core, cl_resp, &req_method, &req_headers).await;
-    suppress_head_body_if_needed(resp, suppress_head_body).await
-}
-
-async fn await_synthetic_cl_response(
-    core: &SharedServerCore,
-    responder: &Deferred<ClResponse, MandrillStatus>,
-    event: MandrillEvent,
-) -> Option<ClResponse> {
-    let cancel = core
-        .env
-        .op_cancel_pool
-        .reserve()
-        .or_else(|_| core.env.cancellation.try_clone())
-        .ok()?;
-    let resp_fut = core.env.await_deferred(responder, cancel);
-    match race_futures(resp_fut, core.env.event_ring.push_async(event)).await {
-        Either::Left(Exit::Success(resp)) => Some(resp),
-        Either::Left(_) | Either::Right(Err(_)) => None,
-        Either::Right(Ok(())) => {
-            let c = core
-                .env
-                .op_cancel_pool
-                .reserve()
-                .or_else(|_| core.env.cancellation.try_clone())
-                .ok()?;
-            match core.env.await_deferred(responder, c).await {
-                Exit::Success(r) => Some(r),
-                Exit::Fail(_)
-                | Exit::Die(_)
-                | Exit::Interrupted
-                | Exit::FinalizationFailed(_) => None,
-            }
-        }
-    }
-}
-
-async fn settle_synthetic_cl_body(
-    core: &SharedServerCore,
-    cl_resp: Option<ClResponse>,
-    req_method: &Method,
-    req_headers: &HeaderMap,
-) -> http::Response<Body> {
-    match cl_resp {
-        Some(ClResponse::Bytes {
-            status,
-            headers,
-            content_type,
-            body,
-            trailers,
-        }) => {
-            let mut resp = build_native_bytes_response(status, &headers, &content_type, body);
-            for (k, v) in trailers {
-                if let Some(name) = k {
-                    resp.headers_mut().append(name, v);
-                }
-            }
-            resp
-        }
-        Some(ClResponse::Stream {
-            status,
-            flags,
-            headers,
-            content_type,
-            rx,
-        }) => {
-            let mut collected = Vec::new();
-            let mut trailers = HeaderMap::new();
-            while let Ok(c) = core.env.cancellation.try_clone() {
-                match core.env.take_queue(&rx, c).await {
-                    Exit::Success(StreamItem::Data(chunk)) => collected.extend_from_slice(&chunk),
-                    Exit::Success(StreamItem::Trailers(t)) => {
-                        trailers = t;
-                        break;
-                    }
-                    Exit::Fail(_)
-                    | Exit::Die(_)
-                    | Exit::Interrupted
-                    | Exit::FinalizationFailed(_) => break,
-                }
-            }
-            let is_sse = (flags & MANDRILL_RESPONSE_FLAG_SSE) != 0;
-            let media_str = if !content_type.is_empty() {
-                content_type
-            } else if is_sse {
-                String::from("text/event-stream; charset=utf-8")
-            } else {
-                String::from("application/octet-stream")
-            };
-            let mut resp =
-                build_native_bytes_response(status, &headers, &media_str, Bytes::from(collected));
-            for (k, v) in trailers {
-                if let Some(name) = k {
-                    resp.headers_mut().append(name, v);
-                }
-            }
-            resp
-        }
-        Some(ClResponse::File {
-            path,
-            opened_file,
-            content_type,
-            headers,
-        }) => serve_synthetic_file(
-            &path,
-            opened_file,
-            &content_type,
-            &headers,
-            req_method,
-            req_headers,
-        ),
-        None => build_native_bytes_response(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            &[],
-            "",
-            Bytes::new(),
-        ),
-    }
-}
-
-fn serve_synthetic_file(
-    path: &Path,
-    opened_file: Option<std::fs::File>,
-    content_type: &str,
-    headers: &[(String, String)],
-    req_method: &Method,
-    req_headers: &HeaderMap,
-) -> http::Response<Body> {
-    let Some(mut file) = opened_file.or_else(|| std::fs::File::open(path).ok()) else {
-        return build_native_bytes_response(StatusCode::NOT_FOUND, &[], "text/plain", Bytes::new());
-    };
-    let Ok(meta) = file.metadata() else {
-        return build_native_bytes_response(StatusCode::INTERNAL_SERVER_ERROR, &[], "", Bytes::new());
-    };
-    let length = meta.len();
-    let media = if content_type.is_empty() {
-        "application/octet-stream"
-    } else {
-        content_type
-    };
-    let range_outcome = if *req_method == Method::GET {
-        resolve_single_byte_range(
-            req_headers.get(RANGE),
-            req_headers.get(IF_RANGE),
-            None,
-            None,
-            length,
-        )
-    } else {
-        Ok(ByteRangeOutcome::Full)
-    };
-    let (status, start, end, partial) = match range_outcome {
-        Ok(ByteRangeOutcome::Full) => (StatusCode::OK, 0_u64, length, false),
-        Ok(ByteRangeOutcome::Partial {
-            start,
-            end_inclusive,
-        }) => (
-            StatusCode::PARTIAL_CONTENT,
-            start,
-            end_inclusive.saturating_add(1),
-            true,
-        ),
-        Ok(ByteRangeOutcome::Unsatisfiable) => {
-            let mut resp = build_native_bytes_response(
-                StatusCode::RANGE_NOT_SATISFIABLE,
-                headers,
-                media,
-                Bytes::new(),
-            );
-            if let Ok(hv) = HeaderValue::from_str(&format!("bytes */{length}")) {
-                resp.headers_mut().insert(CONTENT_RANGE, hv);
-            }
-            return resp;
-        }
-        Err(_) => {
-            return build_native_bytes_response(
-                StatusCode::BAD_REQUEST,
-                &[],
-                "text/plain",
-                Bytes::new(),
-            );
-        }
-    };
-    let span = usize::try_from(end.saturating_sub(start)).unwrap_or(0);
-    let mut buf = vec![0_u8; span];
-    if *req_method != Method::HEAD
-        && span > 0
-        && (std::io::Seek::seek(&mut file, SeekFrom::Start(start)).is_err()
-            || std::io::Read::read_exact(&mut file, &mut buf).is_err())
-    {
-        return build_native_bytes_response(StatusCode::INTERNAL_SERVER_ERROR, &[], "", Bytes::new());
-    }
-    let body = if *req_method == Method::HEAD {
-        Bytes::new()
-    } else {
-        Bytes::from(buf)
-    };
-    let mut resp = build_native_bytes_response(status, headers, media, body);
-    resp.headers_mut()
-        .insert(ACCEPT_RANGES, HeaderValue::from_static("bytes"));
-    resp.headers_mut()
-        .insert(CONTENT_LENGTH, HeaderValue::from(span));
-    if partial && let Ok(hv) = HeaderValue::from_str(&format!("bytes {start}-{}/{length}", end.saturating_sub(1))) {
-        resp.headers_mut().insert(CONTENT_RANGE, hv);
-    }
-    resp
-}
-
-async fn run_synthetic_through_axum(
-    core: Arc<SharedServerCore>,
-    mut router: AxumRouter,
-    http_req: http::Request<Body>,
-    req_id: u64,
-    csp_nonce: String,
-    ready_gate: Deferred<(), ()>,
-    done_gate: Deferred<(), ()>,
-) {
-    let req_method = http_req.method().clone();
-    let method_str = req_method.as_str().to_owned();
-    let path_str = http_req.uri().path().to_owned();
-    let query_str = http_req.uri().query().map(str::to_owned);
-    let req_headers = http_req.headers().clone();
-    let peer_addr = http_req.extensions().get::<SocketAddr>().copied();
-    let mut resp = match router.call(http_req).await {
-        Ok(r) => r,
-        Err(never) => match never {},
-    };
-    if resp.status() == StatusCode::NOT_FOUND
-        && let Some(h) = core.web_hooks.with(|v| v.clone())
-        && let Some(short_resp) = h
-            .check_before_request(&req_method, &path_str, query_str.as_deref(), &req_headers)
-            .await
-    {
-        resp = short_resp;
-    }
-    let ctx = WebResponseContext {
-        nonce: &csp_nonce,
-        method: &req_method,
-        path: &path_str,
-        query: query_str.as_deref(),
-        req_headers: &req_headers,
-        peer_addr,
-    };
-    core.apply_after_stages(&ctx, &mut resp);
-    let status = resp.status().as_u16();
-    let resp_headers = collect_http_headers(resp.headers());
-    let body_bytes = to_bytes(resp.into_body(), 16 * 1024 * 1024)
-        .await
-        .map_or_default(|b| b.to_vec());
-    core.synthetic_responses.with(|m| {
-        let _ = m.insert(
-            req_id,
-            SettledSyntheticResponse {
-                status,
-                headers: resp_headers,
-                body: body_bytes,
-            },
-        );
-    });
-    core.record_on_exit(method_str, path_str, "success", "completed", true);
-    let _ = complete_deferred_framed(&core.env, &ready_gate, Exit::Success(()));
-    let _ = complete_deferred_framed(&core.env, &done_gate, Exit::Success(()));
 }
 
 fn build_synthetic_http_request(
@@ -4521,13 +4607,21 @@ fn build_synthetic_http_request(
 ) -> BridgeResult<http::Request<Body>> {
     let http_method = Method::from_str(&method.to_ascii_uppercase())
         .map_err(|_| (MandrillStatus::InvalidArg, "invalid synthetic HTTP method"))?;
-    let uri_str = if query.is_empty() {
-        path.to_owned()
+    let uri = if query.is_empty() {
+        http::Uri::from_str(path)
+    } else if path.len().saturating_add(query.len()).saturating_add(1) <= 512 {
+        let mut buf = StackFmt::<512>::new();
+        let _ = write!(buf, "{path}?{query}");
+        http::Uri::from_str(buf.as_str())
     } else {
-        format!("{path}?{query}")
-    };
-    let uri = http::Uri::from_str(&uri_str)
-        .map_err(|_| (MandrillStatus::InvalidArg, "invalid synthetic URI"))?;
+        let mut s =
+            String::with_capacity(path.len().saturating_add(query.len()).saturating_add(1));
+        s.push_str(path);
+        s.push('?');
+        s.push_str(query);
+        http::Uri::from_str(&s)
+    }
+    .map_err(|_| (MandrillStatus::InvalidArg, "invalid synthetic URI"))?;
     let mut req_builder = http::Request::builder().method(http_method).uri(uri);
     for &(k, v) in headers {
         let hn = HeaderName::from_bytes(k.as_bytes())

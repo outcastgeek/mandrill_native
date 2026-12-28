@@ -7,38 +7,37 @@
 //! `effect_server::partition_demand` — zero magic cushions and zero leaks on `shutdown()`.
 
 use crate::abi::MandrillStatus;
-use crate::ffi::{BridgeResult, map_defect_status, map_memory_status};
+use crate::ffi::{BridgeResult, RegionalHandleTable, map_defect_status, map_memory_status};
 use crate::memory::{
     BASE_ALIGNMENT, exact_payload_demand, prepare_subregion_with_alloc, run_frames_work_layout,
 };
-use crate::runtime::{Either, MandrillRuntimeEnv, MandrillRuntimeInner, race_futures};
+use crate::runtime::{MandrillRuntimeEnv, MandrillRuntimeInner, race_futures};
+use crate::tokio_ops::{await_with_prepared_timeout, map_clock_err};
 use effect::memory::{
-    Bytes, Memory, MemoryError, MemoryPolicy, MetadataLock, PreparedMemory, RegionAllocator,
-    RegionId, RunFrames,
+    Bytes, Memory, MemoryError, MemoryPolicy, PreparedMemory, RegionAllocator, RegionId, RunFrames,
 };
 use effect::{
     CallbackContention, CallbackDrop, CallbackOverflow, CallbackPubSubOptions, CallbackPublish,
-    Cancellation, ClockError, Deferred, DynamicRunContract, Effect, EffectConstruction, Exit,
-    LibraryDefect, PanicMessageOverflow, Pool, PoolEndStatus, PoolLease, PreparedAtomicRef,
+    Cancellation, Deferred, DynamicRunContract, Effect, EffectConstruction, Exit, LibraryDefect,
+    PanicMessageOverflow, Pool, PoolEndStatus, PoolLease, PreparedAtomicRef,
     PreparedCallbackPubSub, PreparedCancellation, PreparedChunkPool, PreparedCleanupConfig,
     PreparedCleanupPool, PreparedDeferred, PreparedDeferredError, PreparedFoldPool, PreparedGate,
     PreparedLatch, PreparedPanicConfig, PreparedPanicPool, PreparedPartitionedSemaphore,
     PreparedPayloadView, PreparedPoolStorage, PreparedPubSub, PreparedPubSubCapacity,
     PreparedPubSubError, PreparedQueue, PreparedQueueCapacity, PreparedScopeLimits,
-    PreparedScopedExecution, PreparedSemaphore, PreparedSemaphoreError, PreparedSemaphorePermit,
+    PreparedScopeOwner, PreparedSemaphore, PreparedSemaphoreError, PreparedSemaphorePermit,
     PreparedSubscription, PreparedSubscriptionEvent, PreparedSubscriptionRef,
     PreparedSynchronizedRef, PreparedWatchClosed, PreparedWatchPool, PreparedWatchReceiver,
     PreparedWatchSender, PubSubError, PubSubOptions, PubSubOverflow, PubSubShutdown, QueueCapacity,
     QueueError, QueueShutdown, ReplayPolicy, Scope, SemaphoreError, effect, effect_drop_guard,
-    effect_fail, effect_future, effect_prepare, effect_scope, effect_sync, pool, sink, stream,
+    effect_fail, effect_future, effect_prepare, effect_scope, effect_sync, effect_try_future, pool,
+    sink, stream,
 };
 use effect_server::partition_demand::{
     PartitionDemand, frame_pool_demand, layout_envelope, prepared_cleanup_pool_demand,
     prepared_panic_pool_demand, prepared_queue_demand, run_frames_demand,
 };
-use effect_tokio::PreparedTokioClockError;
 use std::alloc::Layout;
-use std::collections::BTreeMap;
 use std::future::Future;
 use std::mem::align_of;
 use std::num::NonZeroUsize;
@@ -127,30 +126,6 @@ fn prepare_cleanup<E: Send + 'static>(
     Ok(PreparedCleanupConfig::new(pool, frames))
 }
 
-const fn map_prepared_clock_error(err: &PreparedTokioClockError) -> MandrillStatus {
-    match err {
-        PreparedTokioClockError::Memory(m) => map_memory_status(*m),
-        PreparedTokioClockError::Clock(ClockError::Interrupted) => MandrillStatus::Cancelled,
-        PreparedTokioClockError::Clock(ClockError::Overflow) => MandrillStatus::InvalidArg,
-        PreparedTokioClockError::Clock(ClockError::Defect(_)) => MandrillStatus::InternalDefect,
-    }
-}
-
-async fn timeout_with_prepared_clock<F: Future>(
-    env: &MandrillRuntimeEnv,
-    limit: Duration,
-    future: F,
-) -> Result<F::Output, MandrillStatus> {
-    let sleep = env
-        .prepared_clock
-        .reserve_sleep(limit)
-        .map_err(|e| map_prepared_clock_error(&e))?;
-    match race_futures(future, sleep).await {
-        Either::Left(val) => Ok(val),
-        Either::Right(_) => Err(MandrillStatus::Timeout),
-    }
-}
-
 struct FlagWaker(AtomicBool);
 
 impl std::task::Wake for FlagWaker {
@@ -181,7 +156,7 @@ fn poll_while_woken<F: Future>(mut fut: std::pin::Pin<&mut F>) -> Poll<F::Output
     Poll::Pending
 }
 
-fn run_with_optional_timeout<F, T>(
+fn run_framed_with_optional_timeout<F, T>(
     env: &Arc<MandrillRuntimeEnv>,
     timeout_ms: u64,
     fut: F,
@@ -197,22 +172,16 @@ where
             Poll::Pending => Err(MandrillStatus::Timeout),
         };
     }
-    let limit = Duration::from_millis(timeout_ms);
-    let slot = MetadataLock::new(Some(fut));
-    let eff: Effect<T, MandrillStatus, MandrillRuntimeEnv> = effect_future! {
-        exit_with_context;
-        body: move |run_env: Arc<MandrillRuntimeEnv>, _ctx| {
-            let taken = slot.with(Option::take);
-            async move {
-                let Some(inner) = taken else {
-                    return Exit::Fail(MandrillStatus::Closed);
-                };
-                match timeout_with_prepared_clock(&run_env, limit, inner).await {
-                    Ok(val) => Exit::Success(val),
-                    Err(st) => Exit::Fail(st),
-                }
-            }
+    let sleep = env
+        .prepared_clock
+        .reserve_sleep(Duration::from_millis(timeout_ms))
+        .map_err(|e| map_clock_err(&e))?;
+    let eff: Effect<T, MandrillStatus, MandrillRuntimeEnv> = effect_try_future! {
+        once;
+        body: move |cancel| async move {
+            await_with_prepared_timeout(fut, sleep, cancel).await
         },
+        on_error: core::convert::identity,
     };
     let exit = env.block_on_framed(&eff).map_err(map_memory_status)?;
     match exit {
@@ -344,7 +313,7 @@ fn cancel_demand(listeners: usize) -> Result<PartitionDemand, MemoryError> {
 struct PubSubPublishEnv {
     hub: PreparedPubSub<Vec<u8>>,
     cleanup: PreparedCleanupConfig<MandrillStatus>,
-    payload: MetadataLock<Option<Vec<u8>>>,
+    payload: Vec<u8>,
 }
 
 trait PubSubPublishRunner: Send + Sync {
@@ -361,7 +330,7 @@ trait PubSubPublishRunner: Send + Sync {
 
 struct AtomicSwapEnv {
     reference: PreparedAtomicRef<Vec<u8>>,
-    next: MetadataLock<Option<Vec<u8>>>,
+    next: Vec<u8>,
 }
 
 trait AtomicSwapRunner: Send + Sync {
@@ -376,7 +345,7 @@ trait AtomicSwapRunner: Send + Sync {
 
 struct SyncRefUpdateEnv {
     reference: PreparedSynchronizedRef<Vec<u8>>,
-    next: MetadataLock<Option<Vec<u8>>>,
+    next: Vec<u8>,
 }
 
 trait SyncRefUpdateRunner: Send + Sync {
@@ -397,14 +366,7 @@ struct SubRefReadEnv {
 struct SubRefSetEnv {
     reference: PreparedSubscriptionRef<Vec<u8>>,
     cleanup: PreparedCleanupConfig<MandrillStatus>,
-    next: MetadataLock<Option<Vec<u8>>>,
-}
-
-type SubRefSubscribeSlot = MetadataLock<Option<(Vec<u8>, PreparedSubscription<Vec<u8>>)>>;
-
-struct SubRefSubscribeEnv {
-    reference: PreparedSubscriptionRef<Vec<u8>>,
-    out: SubRefSubscribeSlot,
+    next: Vec<u8>,
 }
 
 trait SubRefOpsRunner: Send + Sync {
@@ -421,11 +383,6 @@ trait SubRefOpsRunner: Send + Sync {
         next: Vec<u8>,
         timeout_ms: u64,
     ) -> BridgeResult<(usize, usize)>;
-    fn subscribe(
-        &self,
-        env: &Arc<MandrillRuntimeEnv>,
-        reference: PreparedSubscriptionRef<Vec<u8>>,
-    ) -> BridgeResult<(Vec<u8>, PreparedSubscription<Vec<u8>>)>;
     fn close(&self);
 }
 
@@ -473,12 +430,29 @@ struct ManagedQueue {
     memory: Memory<'static>,
 }
 
+impl ManagedQueue {
+    fn close(self) {
+        let _ = self.queue.shutdown_now(QueueShutdown::Discard);
+        self.memory.close();
+        drop(self);
+    }
+}
+
 struct ManagedPubSub {
     hub: PreparedPubSub<Vec<u8>>,
     cleanup: PreparedCleanupConfig<MandrillStatus>,
     cancel: PreparedCancellation,
-    runner: Box<dyn PubSubPublishRunner>,
+    runner: Arc<dyn PubSubPublishRunner>,
     memory: Arc<Memory<'static>>,
+}
+
+impl ManagedPubSub {
+    fn close(self) {
+        self.runner.close();
+        let _ = self.hub.shutdown_now(PubSubShutdown::Discard);
+        self.memory.close();
+        drop(self);
+    }
 }
 
 struct ManagedCallbackPubSub {
@@ -486,6 +460,14 @@ struct ManagedCallbackPubSub {
     cancel: PreparedCancellation,
     drop_newest: bool,
     memory: Arc<Memory<'static>>,
+}
+
+impl ManagedCallbackPubSub {
+    fn close(self) {
+        let _ = self.hub.hub().shutdown_now(PubSubShutdown::Discard);
+        self.memory.close();
+        drop(self);
+    }
 }
 
 struct ManagedSubscription {
@@ -496,11 +478,26 @@ struct ManagedSubscription {
     _memory: Arc<Memory<'static>>,
 }
 
+impl ManagedSubscription {
+    fn close(mut self) {
+        let _ = self.sub.close_now();
+        drop(self);
+    }
+}
+
 struct ManagedWatch {
     sender: PreparedWatchSender<Vec<u8>>,
-    receiver: Arc<MetadataLock<Option<PreparedWatchReceiver<Vec<u8>>>>>,
+    receiver: Option<PreparedWatchReceiver<Vec<u8>>>,
     _pool: PreparedWatchPool<Vec<u8>>,
     memory: Memory<'static>,
+}
+
+impl ManagedWatch {
+    fn close(mut self) {
+        drop(self.receiver.take());
+        self.memory.close();
+        drop(self);
+    }
 }
 
 struct ManagedSemaphore {
@@ -508,9 +505,25 @@ struct ManagedSemaphore {
     memory: Arc<Memory<'static>>,
 }
 
+impl ManagedSemaphore {
+    fn close(self) {
+        let _ = self.sem.close_now();
+        self.memory.close();
+        drop(self);
+    }
+}
+
 struct ManagedGate {
     gate: PreparedGate,
     memory: Arc<Memory<'static>>,
+}
+
+impl ManagedGate {
+    fn close(self) {
+        let _ = self.gate.close_now();
+        self.memory.close();
+        drop(self);
+    }
 }
 
 struct ManagedPartSem {
@@ -518,6 +531,14 @@ struct ManagedPartSem {
     panics: PreparedPanicPool,
     cleanup: PreparedCleanupConfig<SemaphoreError>,
     memory: Arc<Memory<'static>>,
+}
+
+impl ManagedPartSem {
+    fn close(self) {
+        let _ = self.sem.close_now(&self.panics, &self.cleanup);
+        self.memory.close();
+        drop(self);
+    }
 }
 
 struct ManagedPermit {
@@ -531,29 +552,69 @@ struct ManagedDeferred {
     memory: Memory<'static>,
 }
 
+impl ManagedDeferred {
+    fn close(self) {
+        self.memory.close();
+        drop(self);
+    }
+}
+
 struct ManagedLatch {
     latch: PreparedLatch,
     memory: Memory<'static>,
 }
 
+impl ManagedLatch {
+    fn close(self) {
+        let _ = self.latch.open_now();
+        self.memory.close();
+        drop(self);
+    }
+}
+
 struct ManagedAtomicRef {
     reference: PreparedAtomicRef<Vec<u8>>,
-    runner: Box<dyn AtomicSwapRunner>,
+    runner: Arc<dyn AtomicSwapRunner>,
     memory: Memory<'static>,
+}
+
+impl ManagedAtomicRef {
+    fn close(self) {
+        self.runner.close();
+        self.memory.close();
+        drop(self);
+    }
 }
 
 struct ManagedSyncRef {
     reference: PreparedSynchronizedRef<Vec<u8>>,
-    runner: Box<dyn SyncRefUpdateRunner>,
+    runner: Arc<dyn SyncRefUpdateRunner>,
     memory: Memory<'static>,
+}
+
+impl ManagedSyncRef {
+    fn close(self) {
+        self.runner.close();
+        self.memory.close();
+        drop(self);
+    }
 }
 
 struct ManagedSubRef {
     reference: PreparedSubscriptionRef<Vec<u8>>,
     cleanup: PreparedCleanupConfig<MandrillStatus>,
     cancel: PreparedCancellation,
-    runner: Box<dyn SubRefOpsRunner>,
+    runner: Arc<dyn SubRefOpsRunner>,
     memory: Arc<Memory<'static>>,
+}
+
+impl ManagedSubRef {
+    fn close(self) {
+        self.runner.close();
+        let _ = self.reference.shutdown_now(PubSubShutdown::Discard);
+        self.memory.close();
+        drop(self);
+    }
 }
 
 struct ManagedPool {
@@ -573,11 +634,26 @@ impl ManagedPool {
         let done = self.done;
         drop(self.pool);
         drop(self.scope);
-        if let Ok(cancel) = Cancellation::try_new() {
+        if let Ok(cancel) = Cancellation::try_new()
+            && let Ok(sleep) = env.prepared_clock.reserve_sleep(Duration::from_millis(
+                u64::from(env.policy.teardown_drain_timeout_ms),
+            ))
+        {
             let env_wait = Arc::clone(&env);
-            let _ = run_with_optional_timeout(&env, 5_000, async move {
-                let _ = env_wait.await_deferred(&done, cancel).await;
-            });
+            let wait_eff: Effect<(), MandrillStatus, MandrillRuntimeEnv> = effect_try_future! {
+                once;
+                body: move |run_cancel| async move {
+                    let _ = await_with_prepared_timeout(
+                        env_wait.await_deferred(&done, cancel),
+                        sleep,
+                        run_cancel,
+                    )
+                    .await?;
+                    Ok(())
+                },
+                on_error: core::convert::identity,
+            };
+            let _ = env.block_on_framed(&wait_eff);
         }
         if let Some(arc_mem) = mem
             && let Ok(prepared) = Arc::try_unwrap(arc_mem)
@@ -598,52 +674,54 @@ struct ManagedPoolLease {
 // `EffectConcurrencyState`
 // ===========================================================================
 
-/// Runtime-owned handle tables for all `crates/effect` regional `Prepared*`
+/// Runtime-owned regional handle tables for all `crates/effect` `Prepared*`
 /// concurrency, pub/sub, synchronization, ref, pool, and stream primitives.
 pub struct EffectConcurrencyState {
     alloc: RegionAllocator<'static>,
+    handle_capacity: usize,
     next_id: AtomicU64,
-    queues: MetadataLock<BTreeMap<u64, ManagedQueue>>,
-    pubsubs: MetadataLock<BTreeMap<u64, ManagedPubSub>>,
-    callback_pubsubs: MetadataLock<BTreeMap<u64, ManagedCallbackPubSub>>,
-    subscriptions: MetadataLock<BTreeMap<u64, ManagedSubscription>>,
-    watches: MetadataLock<BTreeMap<u64, ManagedWatch>>,
-    semaphores: MetadataLock<BTreeMap<u64, ManagedSemaphore>>,
-    gates: MetadataLock<BTreeMap<u64, ManagedGate>>,
-    part_sems: MetadataLock<BTreeMap<u64, ManagedPartSem>>,
-    permits: MetadataLock<BTreeMap<u64, ManagedPermit>>,
-    deferreds: MetadataLock<BTreeMap<u64, ManagedDeferred>>,
-    latches: MetadataLock<BTreeMap<u64, ManagedLatch>>,
-    atomic_refs: MetadataLock<BTreeMap<u64, ManagedAtomicRef>>,
-    sync_refs: MetadataLock<BTreeMap<u64, ManagedSyncRef>>,
-    sub_refs: MetadataLock<BTreeMap<u64, ManagedSubRef>>,
-    pools: MetadataLock<BTreeMap<u64, ManagedPool>>,
-    pool_leases: MetadataLock<BTreeMap<u64, ManagedPoolLease>>,
+    queues: RegionalHandleTable<ManagedQueue>,
+    pubsubs: RegionalHandleTable<ManagedPubSub>,
+    callback_pubsubs: RegionalHandleTable<ManagedCallbackPubSub>,
+    subscriptions: RegionalHandleTable<ManagedSubscription>,
+    watches: RegionalHandleTable<ManagedWatch>,
+    semaphores: RegionalHandleTable<ManagedSemaphore>,
+    gates: RegionalHandleTable<ManagedGate>,
+    part_sems: RegionalHandleTable<ManagedPartSem>,
+    permits: RegionalHandleTable<ManagedPermit>,
+    deferreds: RegionalHandleTable<ManagedDeferred>,
+    latches: RegionalHandleTable<ManagedLatch>,
+    atomic_refs: RegionalHandleTable<ManagedAtomicRef>,
+    sync_refs: RegionalHandleTable<ManagedSyncRef>,
+    sub_refs: RegionalHandleTable<ManagedSubRef>,
+    pools: RegionalHandleTable<ManagedPool>,
+    pool_leases: RegionalHandleTable<ManagedPoolLease>,
 }
 
 impl EffectConcurrencyState {
     /// Construct empty regional concurrency handle tables budgeted strictly inside `alloc`.
     #[must_use]
-    pub const fn new(alloc: RegionAllocator<'static>) -> Self {
+    pub const fn new(alloc: RegionAllocator<'static>, handle_capacity: usize) -> Self {
         Self {
             alloc,
+            handle_capacity,
             next_id: AtomicU64::new(1),
-            queues: MetadataLock::new(BTreeMap::new()),
-            pubsubs: MetadataLock::new(BTreeMap::new()),
-            callback_pubsubs: MetadataLock::new(BTreeMap::new()),
-            subscriptions: MetadataLock::new(BTreeMap::new()),
-            watches: MetadataLock::new(BTreeMap::new()),
-            semaphores: MetadataLock::new(BTreeMap::new()),
-            gates: MetadataLock::new(BTreeMap::new()),
-            part_sems: MetadataLock::new(BTreeMap::new()),
-            permits: MetadataLock::new(BTreeMap::new()),
-            deferreds: MetadataLock::new(BTreeMap::new()),
-            latches: MetadataLock::new(BTreeMap::new()),
-            atomic_refs: MetadataLock::new(BTreeMap::new()),
-            sync_refs: MetadataLock::new(BTreeMap::new()),
-            sub_refs: MetadataLock::new(BTreeMap::new()),
-            pools: MetadataLock::new(BTreeMap::new()),
-            pool_leases: MetadataLock::new(BTreeMap::new()),
+            queues: RegionalHandleTable::new(),
+            pubsubs: RegionalHandleTable::new(),
+            callback_pubsubs: RegionalHandleTable::new(),
+            subscriptions: RegionalHandleTable::new(),
+            watches: RegionalHandleTable::new(),
+            semaphores: RegionalHandleTable::new(),
+            gates: RegionalHandleTable::new(),
+            part_sems: RegionalHandleTable::new(),
+            permits: RegionalHandleTable::new(),
+            deferreds: RegionalHandleTable::new(),
+            latches: RegionalHandleTable::new(),
+            atomic_refs: RegionalHandleTable::new(),
+            sync_refs: RegionalHandleTable::new(),
+            sub_refs: RegionalHandleTable::new(),
+            pools: RegionalHandleTable::new(),
+            pool_leases: RegionalHandleTable::new(),
         }
     }
 
@@ -653,90 +731,30 @@ impl EffectConcurrencyState {
 
     /// Deterministically tear down every leaf handle before closing every backing `Memory`.
     pub fn shutdown(&self) {
-        self.pool_leases.with(BTreeMap::clear);
-        for pool in self.pools.with(|m| core::mem::take(m).into_values().collect::<Vec<_>>()) {
-            pool.teardown();
-        }
-        self.permits.with(BTreeMap::clear);
-        for mut sub in self
-            .subscriptions
-            .with(|m| core::mem::take(m).into_values().collect::<Vec<_>>())
-        {
-            let _ = sub.sub.close_now();
-            drop(sub);
-        }
+        self.pool_leases.clear_and_release();
+        self.pools.drain_each(|_, pool| pool.teardown());
+        self.permits.clear_and_release();
+        self.subscriptions.drain_each(|_, sub| sub.close());
         self.shutdown_messaging();
         self.shutdown_sync_and_refs();
     }
 
     fn shutdown_messaging(&self) {
-        for ps in self.pubsubs.with(|m| core::mem::take(m).into_values().collect::<Vec<_>>()) {
-            ps.runner.close();
-            let _ = ps.hub.shutdown_now(PubSubShutdown::Discard);
-            ps.memory.close();
-            drop(ps);
-        }
-        for cb in self
-            .callback_pubsubs
-            .with(|m| core::mem::take(m).into_values().collect::<Vec<_>>())
-        {
-            let _ = cb.hub.hub().shutdown_now(PubSubShutdown::Discard);
-            cb.memory.close();
-            drop(cb);
-        }
-        for sr in self.sub_refs.with(|m| core::mem::take(m).into_values().collect::<Vec<_>>()) {
-            sr.runner.close();
-            let _ = sr.reference.shutdown_now(PubSubShutdown::Discard);
-            sr.memory.close();
-            drop(sr);
-        }
-        for q in self.queues.with(|m| core::mem::take(m).into_values().collect::<Vec<_>>()) {
-            let _ = q.queue.shutdown_now(QueueShutdown::Discard);
-            q.memory.close();
-            drop(q);
-        }
+        self.pubsubs.drain_each(|_, ps| ps.close());
+        self.callback_pubsubs.drain_each(|_, cb| cb.close());
+        self.sub_refs.drain_each(|_, sr| sr.close());
+        self.queues.drain_each(|_, q| q.close());
     }
 
     fn shutdown_sync_and_refs(&self) {
-        for w in self.watches.with(|m| core::mem::take(m).into_values().collect::<Vec<_>>()) {
-            w.receiver.with(Option::take);
-            w.memory.close();
-            drop(w);
-        }
-        for s in self.semaphores.with(|m| core::mem::take(m).into_values().collect::<Vec<_>>()) {
-            let _ = s.sem.close_now();
-            s.memory.close();
-            drop(s);
-        }
-        for g in self.gates.with(|m| core::mem::take(m).into_values().collect::<Vec<_>>()) {
-            let _ = g.gate.close_now();
-            g.memory.close();
-            drop(g);
-        }
-        for ps in self.part_sems.with(|m| core::mem::take(m).into_values().collect::<Vec<_>>()) {
-            let _ = ps.sem.close_now(&ps.panics, &ps.cleanup);
-            ps.memory.close();
-            drop(ps);
-        }
-        for d in self.deferreds.with(|m| core::mem::take(m).into_values().collect::<Vec<_>>()) {
-            d.memory.close();
-            drop(d);
-        }
-        for l in self.latches.with(|m| core::mem::take(m).into_values().collect::<Vec<_>>()) {
-            let _ = l.latch.open_now();
-            l.memory.close();
-            drop(l);
-        }
-        for r in self.atomic_refs.with(|m| core::mem::take(m).into_values().collect::<Vec<_>>()) {
-            r.runner.close();
-            r.memory.close();
-            drop(r);
-        }
-        for r in self.sync_refs.with(|m| core::mem::take(m).into_values().collect::<Vec<_>>()) {
-            r.runner.close();
-            r.memory.close();
-            drop(r);
-        }
+        self.watches.drain_each(|_, w| w.close());
+        self.semaphores.drain_each(|_, s| s.close());
+        self.gates.drain_each(|_, g| g.close());
+        self.part_sems.drain_each(|_, ps| ps.close());
+        self.deferreds.drain_each(|_, d| d.close());
+        self.latches.drain_each(|_, l| l.close());
+        self.atomic_refs.drain_each(|_, r| r.close());
+        self.sync_refs.drain_each(|_, r| r.close());
     }
 
     // -----------------------------------------------------------------------
@@ -793,16 +811,20 @@ impl EffectConcurrencyState {
         let queue = PreparedQueue::prepare(&prepared, CONC_REGION, logical, phys, &cleanup, &panics)
             .map_err(map_mem)?;
         let id = self.alloc_id();
-        self.queues.with(|m| {
-            let _ = m.insert(
-                id,
-                ManagedQueue {
-                    queue,
-                    pending_take: None,
-                    memory: prepared.seal(),
-                },
-            );
-        });
+        if let Err((st, msg, rejected)) = self.queues.try_insert_in(
+            &self.alloc,
+            self.handle_capacity,
+            id,
+            ManagedQueue {
+                queue,
+                pending_take: None,
+                memory: prepared.seal(),
+            },
+            "PreparedQueue handle table capacity exhausted",
+        ) {
+            rejected.close();
+            return Err((st, msg));
+        }
         Ok(id)
     }
 
@@ -813,19 +835,18 @@ impl EffectConcurrencyState {
         bytes: Vec<u8>,
         timeout_ms: u64,
     ) -> BridgeResult<()> {
-        let queue = self.queues.with(|m| {
-            m.get(&id)
-                .ok_or((MandrillStatus::NotFound, "PreparedQueue not found"))
-                .and_then(|q| {
-                    q.queue
-                        .try_clone()
-                        .map_err(|e| (map_memory_status(e), "PreparedQueue clone refused"))
-                })
-        })?;
+        let queue = self
+            .queues
+            .get_with(&id, |q| {
+                q.queue
+                    .try_clone()
+                    .map_err(|e| (map_memory_status(e), "PreparedQueue clone refused"))
+            })
+            .ok_or((MandrillStatus::NotFound, "PreparedQueue not found"))??;
         let offer = queue
             .offer_native(move || bytes)
             .map_err(|(e, _)| (map_memory_status(e), "PreparedQueue offer admission refused"))?;
-        let exit = run_with_optional_timeout(&rt.env, timeout_ms, offer)
+        let exit = run_framed_with_optional_timeout(&rt.env, timeout_ms, offer)
             .map_err(|st| (st, "PreparedQueue offer timed out"))?;
         match exit {
             Exit::Success(()) => Ok(()),
@@ -845,43 +866,42 @@ impl EffectConcurrencyState {
         timeout_ms: u64,
         out_cap: usize,
     ) -> BridgeResult<Vec<u8>> {
-        if let Some(cached) = self.queues.with(|m| -> BridgeResult<Option<Vec<u8>>> {
-            let entry = m
-                .get_mut(&id)
-                .ok_or((MandrillStatus::NotFound, "PreparedQueue not found"))?;
-            if let Some(bytes) = entry.pending_take.as_ref() {
-                return if out_cap >= bytes.len() {
-                    Ok(entry.pending_take.take())
+        if let Some(cached) = self
+            .queues
+            .get_mut_with(&id, |entry| {
+                let take_owned = entry
+                    .pending_take
+                    .as_ref()
+                    .is_some_and(|bytes| out_cap >= bytes.len());
+                if take_owned {
+                    entry.pending_take.take()
                 } else {
-                    Ok(Some(bytes.clone()))
-                };
-            }
-            Ok(None)
-        })? {
+                    entry.pending_take.clone()
+                }
+            })
+            .ok_or((MandrillStatus::NotFound, "PreparedQueue not found"))?
+        {
             return Ok(cached);
         }
-        let queue = self.queues.with(|m| {
-            m.get(&id)
-                .ok_or((MandrillStatus::NotFound, "PreparedQueue not found"))
-                .and_then(|q| {
-                    q.queue
-                        .try_clone()
-                        .map_err(|e| (map_memory_status(e), "PreparedQueue clone refused"))
-                })
-        })?;
+        let queue = self
+            .queues
+            .get_with(&id, |q| {
+                q.queue
+                    .try_clone()
+                    .map_err(|e| (map_memory_status(e), "PreparedQueue clone refused"))
+            })
+            .ok_or((MandrillStatus::NotFound, "PreparedQueue not found"))??;
         let take = queue
             .take_native()
             .map_err(|e| (map_memory_status(e), "PreparedQueue take admission refused"))?;
-        let exit = run_with_optional_timeout(&rt.env, timeout_ms, take)
+        let exit = run_framed_with_optional_timeout(&rt.env, timeout_ms, take)
             .map_err(|st| (st, "PreparedQueue take timed out"))?;
         match exit {
             Exit::Success(item) => {
                 let bytes = item.into_inner();
                 if out_cap < bytes.len() {
-                    self.queues.with(|m| {
-                        if let Some(entry) = m.get_mut(&id) {
-                            entry.pending_take = Some(bytes.clone());
-                        }
+                    let _ = self.queues.get_mut_with(&id, |entry| {
+                        entry.pending_take = Some(bytes.clone());
                     });
                 }
                 Ok(bytes)
@@ -896,38 +916,32 @@ impl EffectConcurrencyState {
     }
 
     pub fn queue_size(&self, id: u64) -> BridgeResult<usize> {
-        self.queues.with(|m| {
-            m.get(&id)
-                .map(|q| q.queue.size_now())
-                .ok_or((MandrillStatus::NotFound, "PreparedQueue not found"))
-        })
+        self.queues
+            .get_with(&id, |q| q.queue.size_now())
+            .ok_or((MandrillStatus::NotFound, "PreparedQueue not found"))
     }
 
     pub fn queue_rearm(&self, id: u64) -> BridgeResult<()> {
-        self.queues.with(|m| {
-            let entry = m
-                .get_mut(&id)
-                .ok_or((MandrillStatus::NotFound, "PreparedQueue not found"))?;
-            entry.queue.rearm_quiescent().map_err(|e| {
-                if matches!(e, MemoryError::Busy) {
-                    (
-                        MandrillStatus::Conflict,
-                        "PreparedQueue is not quiescent (must be closed and drained)",
-                    )
-                } else {
-                    (map_memory_status(e), "PreparedQueue rearm refused")
-                }
+        self.queues
+            .get_mut_with(&id, |entry| {
+                entry.queue.rearm_quiescent().map_err(|e| {
+                    if matches!(e, MemoryError::Busy) {
+                        (
+                            MandrillStatus::Conflict,
+                            "PreparedQueue is not quiescent (must be closed and drained)",
+                        )
+                    } else {
+                        (map_memory_status(e), "PreparedQueue rearm refused")
+                    }
+                })
             })
-        })
+            .ok_or((MandrillStatus::NotFound, "PreparedQueue not found"))?
     }
 
     pub fn queue_shutdown(&self, id: u64, mode_raw: u32) -> BridgeResult<()> {
         let mode = parse_queue_shutdown(mode_raw)?;
-        self.queues.with(|m| {
-            let entry = m
-                .get(&id)
-                .ok_or((MandrillStatus::NotFound, "PreparedQueue not found"))?;
-            match entry.queue.shutdown_now(mode) {
+        self.queues
+            .get_with(&id, |entry| match entry.queue.shutdown_now(mode) {
                 Ok(Exit::Success(())) => Ok(()),
                 Ok(
                     Exit::Fail(_)
@@ -936,18 +950,15 @@ impl EffectConcurrencyState {
                     | Exit::FinalizationFailed(_),
                 ) => Err((MandrillStatus::InternalDefect, "PreparedQueue shutdown defect")),
                 Err(e) => Err((map_memory_status(e), "PreparedQueue shutdown refused")),
-            }
-        })
+            })
+            .ok_or((MandrillStatus::NotFound, "PreparedQueue not found"))?
     }
 
     pub fn queue_destroy(&self, id: u64) -> BridgeResult<()> {
-        let removed = self.queues.with(|m| m.remove(&id));
-        removed.map_or(
+        self.queues.remove(&id).map_or(
             Err((MandrillStatus::NotFound, "PreparedQueue not found")),
             |entry| {
-                let _ = entry.queue.shutdown_now(QueueShutdown::Discard);
-                entry.memory.close();
-                drop(entry);
+                entry.close();
                 Ok(())
             },
         )
@@ -990,81 +1001,93 @@ impl EffectConcurrencyState {
         let (hub, cleanup, cancel, runner, sealed) =
             prepare_managed_pubsub(&self.alloc, options, phys, spec.retain_current)?;
         let id = self.alloc_id();
-        self.pubsubs.with(|m| {
-            let _ = m.insert(
-                id,
-                ManagedPubSub {
-                    hub,
-                    cleanup,
-                    cancel,
-                    runner,
-                    memory: Arc::new(sealed),
-                },
-            );
-        });
+        if let Err((st, msg, rejected)) = self.pubsubs.try_insert_in(
+            &self.alloc,
+            self.handle_capacity,
+            id,
+            ManagedPubSub {
+                hub,
+                cleanup,
+                cancel,
+                runner,
+                memory: Arc::new(sealed),
+            },
+            "PreparedPubSub handle table capacity exhausted",
+        ) {
+            rejected.close();
+            return Err((st, msg));
+        }
         Ok(id)
     }
 
     pub fn pubsub_subscribe(&self, id: u64) -> BridgeResult<u64> {
-        let (sub, cancel, memory) = self.pubsubs.with(|m| {
-            let ps = m
-                .get(&id)
-                .ok_or((MandrillStatus::NotFound, "PreparedPubSub not found"))?;
-            let sub = ps
-                .hub
-                .subscribe()
-                .map_err(|e| (map_prep_pubsub_error(&e), "PreparedPubSub subscribe refused"))?;
-            let cancel = ps
-                .cancel
-                .try_clone()
-                .map_err(|e| (map_memory_status(e), "PreparedPubSub cancel clone refused"))?;
-            Ok((sub, cancel, Arc::clone(&ps.memory)))
-        })?;
+        let (sub, cancel, memory) = self
+            .pubsubs
+            .get_with(&id, |ps| {
+                let sub = ps
+                    .hub
+                    .subscribe()
+                    .map_err(|e| (map_prep_pubsub_error(&e), "PreparedPubSub subscribe refused"))?;
+                let cancel = ps
+                    .cancel
+                    .try_clone()
+                    .map_err(|e| (map_memory_status(e), "PreparedPubSub cancel clone refused"))?;
+                Ok((sub, cancel, Arc::clone(&ps.memory)))
+            })
+            .ok_or((MandrillStatus::NotFound, "PreparedPubSub not found"))??;
         let sub_id = self.alloc_id();
-        self.subscriptions.with(|m| {
-            let _ = m.insert(
-                sub_id,
-                ManagedSubscription {
-                    sub,
-                    cancel,
-                    skip_lagged: false,
-                    pending_item: None,
-                    _memory: memory,
-                },
-            );
-        });
+        if let Err((st, msg, rejected)) = self.subscriptions.try_insert_in(
+            &self.alloc,
+            self.handle_capacity,
+            sub_id,
+            ManagedSubscription {
+                sub,
+                cancel,
+                skip_lagged: false,
+                pending_item: None,
+                _memory: memory,
+            },
+            "PreparedSubscription handle table capacity exhausted",
+        ) {
+            rejected.close();
+            return Err((st, msg));
+        }
         Ok(sub_id)
     }
 
     pub fn pubsub_subscribe_current(&self, id: u64) -> BridgeResult<(Vec<u8>, u64)> {
-        let (current, sub, cancel, memory) = self.pubsubs.with(|m| {
-            let ps = m
-                .get(&id)
-                .ok_or((MandrillStatus::NotFound, "PreparedPubSub not found"))?;
-            let (view, sub) = ps.hub.subscribe_current().map_err(|e| {
-                (map_prep_pubsub_error(&e), "PreparedPubSub subscribe_current refused")
-            })?;
-            let bytes = (*view).clone();
-            drop(view);
-            let cancel = ps
-                .cancel
-                .try_clone()
-                .map_err(|e| (map_memory_status(e), "PreparedPubSub cancel clone refused"))?;
-            Ok((bytes, sub, cancel, Arc::clone(&ps.memory)))
-        })?;
+        let (current, sub, cancel, memory) = self
+            .pubsubs
+            .get_with(&id, |ps| {
+                let (view, sub) = ps.hub.subscribe_current().map_err(|e| {
+                    (map_prep_pubsub_error(&e), "PreparedPubSub subscribe_current refused")
+                })?;
+                let bytes = (*view).clone();
+                drop(view);
+                let cancel = ps
+                    .cancel
+                    .try_clone()
+                    .map_err(|e| (map_memory_status(e), "PreparedPubSub cancel clone refused"))?;
+                Ok((bytes, sub, cancel, Arc::clone(&ps.memory)))
+            })
+            .ok_or((MandrillStatus::NotFound, "PreparedPubSub not found"))??;
         let sub_id = self.alloc_id();
-        self.subscriptions.with(|m| {
-            let _ = m.insert(
-                sub_id,
-                ManagedSubscription {
-                    sub,
-                    cancel,
-                    skip_lagged: false,
-                    pending_item: None,
-                    _memory: memory,
-                },
-            );
-        });
+        if let Err((st, msg, rejected)) = self.subscriptions.try_insert_in(
+            &self.alloc,
+            self.handle_capacity,
+            sub_id,
+            ManagedSubscription {
+                sub,
+                cancel,
+                skip_lagged: false,
+                pending_item: None,
+                _memory: memory,
+            },
+            "PreparedSubscription handle table capacity exhausted",
+        ) {
+            rejected.close();
+            return Err((st, msg));
+        }
         Ok((current, sub_id))
     }
 
@@ -1075,26 +1098,21 @@ impl EffectConcurrencyState {
         bytes: Vec<u8>,
         timeout_ms: u64,
     ) -> BridgeResult<(usize, usize)> {
-        let entry = self
+        let (hub, cleanup, runner) = self
             .pubsubs
-            .with(|m| m.remove(&id))
-            .ok_or((MandrillStatus::NotFound, "PreparedPubSub not found"))?;
-        let hub = entry
-            .hub
-            .try_clone()
-            .map_err(|e| (map_memory_status(e), "PreparedPubSub clone refused"));
-        let cleanup = entry
-            .cleanup
-            .try_clone()
-            .map_err(|e| (map_memory_status(e), "PreparedPubSub cleanup clone refused"));
-        let res = match (hub, cleanup) {
-            (Ok(h), Ok(c)) => entry.runner.publish(&rt.env, h, c, bytes, timeout_ms),
-            (Err(err), _) | (_, Err(err)) => Err(err),
-        };
-        self.pubsubs.with(|m| {
-            let _ = m.insert(id, entry);
-        });
-        res
+            .get_with(&id, |entry| {
+                let hub = entry
+                    .hub
+                    .try_clone()
+                    .map_err(|e| (map_memory_status(e), "PreparedPubSub clone refused"))?;
+                let cleanup = entry
+                    .cleanup
+                    .try_clone()
+                    .map_err(|e| (map_memory_status(e), "PreparedPubSub cleanup clone refused"))?;
+                Ok((hub, cleanup, Arc::clone(&entry.runner)))
+            })
+            .ok_or((MandrillStatus::NotFound, "PreparedPubSub not found"))??;
+        runner.publish(&rt.env, hub, cleanup, bytes, timeout_ms)
     }
 
     pub fn pubsub_sub_take(
@@ -1104,43 +1122,43 @@ impl EffectConcurrencyState {
         timeout_ms: u64,
         out_cap: usize,
     ) -> BridgeResult<PubSubTakeOutcome> {
-        if let Some(cached) = self.subscriptions.with(|m| -> BridgeResult<Option<Vec<u8>>> {
-            let entry = m
-                .get_mut(&sub_id)
-                .ok_or((MandrillStatus::NotFound, "PreparedSubscription not found"))?;
-            if let Some(bytes) = entry.pending_item.as_ref() {
-                return if out_cap >= bytes.len() {
-                    Ok(entry.pending_item.take())
+        if let Some(cached) = self
+            .subscriptions
+            .get_mut_with(&sub_id, |entry| {
+                let take_owned = entry
+                    .pending_item
+                    .as_ref()
+                    .is_some_and(|bytes| out_cap >= bytes.len());
+                if take_owned {
+                    entry.pending_item.take()
                 } else {
-                    Ok(Some(bytes.clone()))
-                };
-            }
-            Ok(None)
-        })? {
+                    entry.pending_item.clone()
+                }
+            })
+            .ok_or((MandrillStatus::NotFound, "PreparedSubscription not found"))?
+        {
             return Ok(PubSubTakeOutcome::Item(cached));
         }
         loop {
-            let (take_fut, skip_lagged) = self.subscriptions.with(|m| {
-                let entry = m
-                    .get(&sub_id)
-                    .ok_or((MandrillStatus::NotFound, "PreparedSubscription not found"))?;
-                let fut = entry
-                    .sub
-                    .take(&entry.cancel)
-                    .map_err(|e| (map_memory_status(e), "PreparedSubscription take refused"))?;
-                Ok((fut, entry.skip_lagged))
-            })?;
-            let exit = run_with_optional_timeout(&rt.env, timeout_ms, take_fut)
+            let (take_fut, skip_lagged) = self
+                .subscriptions
+                .get_with(&sub_id, |entry| {
+                    let fut = entry
+                        .sub
+                        .take(&entry.cancel)
+                        .map_err(|e| (map_memory_status(e), "PreparedSubscription take refused"))?;
+                    Ok((fut, entry.skip_lagged))
+                })
+                .ok_or((MandrillStatus::NotFound, "PreparedSubscription not found"))??;
+            let exit = run_framed_with_optional_timeout(&rt.env, timeout_ms, take_fut)
                 .map_err(|st| (st, "PreparedSubscription take timed out"))?;
             match exit {
                 Exit::Success(PreparedSubscriptionEvent::Item(view)) => {
                     let bytes = (*view).clone();
                     drop(view);
                     if out_cap < bytes.len() {
-                        self.subscriptions.with(|m| {
-                            if let Some(entry) = m.get_mut(&sub_id) {
-                                entry.pending_item = Some(bytes.clone());
-                            }
+                        let _ = self.subscriptions.get_mut_with(&sub_id, |entry| {
+                            entry.pending_item = Some(bytes.clone());
                         });
                     }
                     return Ok(PubSubTakeOutcome::Item(bytes));
@@ -1172,12 +1190,10 @@ impl EffectConcurrencyState {
     }
 
     pub fn pubsub_sub_close(&self, sub_id: u64) -> BridgeResult<()> {
-        let removed = self.subscriptions.with(|m| m.remove(&sub_id));
-        removed.map_or(
+        self.subscriptions.remove(&sub_id).map_or(
             Err((MandrillStatus::NotFound, "PreparedSubscription not found")),
-            |mut entry| {
-                let _ = entry.sub.close_now();
-                drop(entry);
+            |entry| {
+                entry.close();
                 Ok(())
             },
         )
@@ -1185,25 +1201,20 @@ impl EffectConcurrencyState {
 
     pub fn pubsub_shutdown(&self, id: u64, mode_raw: u32) -> BridgeResult<bool> {
         let mode = parse_pubsub_shutdown(mode_raw)?;
-        self.pubsubs.with(|m| {
-            let ps = m
-                .get(&id)
-                .ok_or((MandrillStatus::NotFound, "PreparedPubSub not found"))?;
-            ps.hub
-                .shutdown_now(mode)
-                .map_err(|e| (map_memory_status(e), "PreparedPubSub shutdown refused"))
-        })
+        self.pubsubs
+            .get_with(&id, |ps| {
+                ps.hub
+                    .shutdown_now(mode)
+                    .map_err(|e| (map_memory_status(e), "PreparedPubSub shutdown refused"))
+            })
+            .ok_or((MandrillStatus::NotFound, "PreparedPubSub not found"))?
     }
 
     pub fn pubsub_destroy(&self, id: u64) -> BridgeResult<()> {
-        let removed = self.pubsubs.with(|m| m.remove(&id));
-        removed.map_or(
+        self.pubsubs.remove(&id).map_or(
             Err((MandrillStatus::NotFound, "PreparedPubSub not found")),
             |entry| {
-                entry.runner.close();
-                let _ = entry.hub.shutdown_now(PubSubShutdown::Discard);
-                entry.memory.close();
-                drop(entry);
+                entry.close();
                 Ok(())
             },
         )
@@ -1229,17 +1240,21 @@ impl EffectConcurrencyState {
             .map_err(|e| (map_prep_pubsub_error(&e), "CallbackPubSub prepare refused"))?;
         let drop_newest = matches!(cb_opts.overflow, CallbackOverflow::DropNewest);
         let id = self.alloc_id();
-        self.callback_pubsubs.with(|m| {
-            let _ = m.insert(
-                id,
-                ManagedCallbackPubSub {
-                    hub,
-                    cancel,
-                    drop_newest,
-                    memory: Arc::new(prepared.seal()),
-                },
-            );
-        });
+        if let Err((st, msg, rejected)) = self.callback_pubsubs.try_insert_in(
+            &self.alloc,
+            self.handle_capacity,
+            id,
+            ManagedCallbackPubSub {
+                hub,
+                cancel,
+                drop_newest,
+                memory: Arc::new(prepared.seal()),
+            },
+            "PreparedCallbackPubSub handle table capacity exhausted",
+        ) {
+            rejected.close();
+            return Err((st, msg));
+        }
         Ok(id)
     }
 
@@ -1248,11 +1263,8 @@ impl EffectConcurrencyState {
         id: u64,
         bytes: Vec<u8>,
     ) -> BridgeResult<(u32, usize, usize)> {
-        self.callback_pubsubs.with(|m| {
-            let entry = m
-                .get(&id)
-                .ok_or((MandrillStatus::NotFound, "PreparedCallbackPubSub not found"))?;
-            match entry.hub.try_publish(bytes) {
+        self.callback_pubsubs
+            .get_with(&id, |entry| match entry.hub.try_publish(bytes) {
                 Ok(Ok(CallbackPublish::Accepted(r))) => Ok((0, r.delivered, r.dropped)),
                 Ok(Ok(CallbackPublish::Dropped(CallbackDrop::Full(r)))) => {
                     Ok((1, r.delivered, r.dropped))
@@ -1261,48 +1273,49 @@ impl EffectConcurrencyState {
                 Ok(Ok(CallbackPublish::Closed)) => Ok((3, 0, 0)),
                 Ok(Err(e)) => Err((map_pubsub_error(e), "PreparedCallbackPubSub publish rejected")),
                 Err((e, _)) => Err((map_memory_status(e), "PreparedCallbackPubSub admission refused")),
-            }
-        })
+            })
+            .ok_or((MandrillStatus::NotFound, "PreparedCallbackPubSub not found"))?
     }
 
     pub fn callback_pubsub_subscribe(&self, id: u64) -> BridgeResult<u64> {
-        let (sub, cancel, skip_lagged, memory) = self.callback_pubsubs.with(|m| {
-            let entry = m
-                .get(&id)
-                .ok_or((MandrillStatus::NotFound, "PreparedCallbackPubSub not found"))?;
-            let sub = entry.hub.hub().subscribe().map_err(|e| {
-                (map_prep_pubsub_error(&e), "PreparedCallbackPubSub subscribe refused")
-            })?;
-            let cancel = entry
-                .cancel
-                .try_clone()
-                .map_err(|e| (map_memory_status(e), "CallbackPubSub cancel clone refused"))?;
-            Ok((sub, cancel, entry.drop_newest, Arc::clone(&entry.memory)))
-        })?;
+        let (sub, cancel, skip_lagged, memory) = self
+            .callback_pubsubs
+            .get_with(&id, |entry| {
+                let sub = entry.hub.hub().subscribe().map_err(|e| {
+                    (map_prep_pubsub_error(&e), "PreparedCallbackPubSub subscribe refused")
+                })?;
+                let cancel = entry
+                    .cancel
+                    .try_clone()
+                    .map_err(|e| (map_memory_status(e), "CallbackPubSub cancel clone refused"))?;
+                Ok((sub, cancel, entry.drop_newest, Arc::clone(&entry.memory)))
+            })
+            .ok_or((MandrillStatus::NotFound, "PreparedCallbackPubSub not found"))??;
         let sub_id = self.alloc_id();
-        self.subscriptions.with(|m| {
-            let _ = m.insert(
-                sub_id,
-                ManagedSubscription {
-                    sub,
-                    cancel,
-                    skip_lagged,
-                    pending_item: None,
-                    _memory: memory,
-                },
-            );
-        });
+        if let Err((st, msg, rejected)) = self.subscriptions.try_insert_in(
+            &self.alloc,
+            self.handle_capacity,
+            sub_id,
+            ManagedSubscription {
+                sub,
+                cancel,
+                skip_lagged,
+                pending_item: None,
+                _memory: memory,
+            },
+            "PreparedSubscription handle table capacity exhausted",
+        ) {
+            rejected.close();
+            return Err((st, msg));
+        }
         Ok(sub_id)
     }
 
     pub fn callback_pubsub_destroy(&self, id: u64) -> BridgeResult<()> {
-        let removed = self.callback_pubsubs.with(|m| m.remove(&id));
-        removed.map_or(
+        self.callback_pubsubs.remove(&id).map_or(
             Err((MandrillStatus::NotFound, "PreparedCallbackPubSub not found")),
             |entry| {
-                let _ = entry.hub.hub().shutdown_now(PubSubShutdown::Discard);
-                entry.memory.close();
-                drop(entry);
+                entry.close();
                 Ok(())
             },
         )
@@ -1337,52 +1350,59 @@ impl EffectConcurrencyState {
             .try_watch(initial)
             .map_err(|(e, _)| (map_memory_status(e), "PreparedWatch initial reservation refused"))?;
         let id = self.alloc_id();
-        self.watches.with(|m| {
-            let _ = m.insert(
-                id,
-                ManagedWatch {
-                    sender,
-                    receiver: Arc::new(MetadataLock::new(Some(rx))),
-                    _pool: pool,
-                    memory: sealed,
-                },
-            );
-        });
+        if let Err((st, msg, rejected)) = self.watches.try_insert_in(
+            &self.alloc,
+            self.handle_capacity,
+            id,
+            ManagedWatch {
+                sender,
+                receiver: Some(rx),
+                _pool: pool,
+                memory: sealed,
+            },
+            "PreparedWatch handle table capacity exhausted",
+        ) {
+            rejected.close();
+            return Err((st, msg));
+        }
         Ok(id)
     }
 
     pub fn watch_publish(&self, id: u64, next: Vec<u8>) -> BridgeResult<()> {
-        self.watches.with(|m| {
-            let w = m
-                .get(&id)
-                .ok_or((MandrillStatus::NotFound, "PreparedWatch not found"))?;
-            w.sender
-                .publish_retained(next)
-                .map_err(|(e, _)| (map_memory_status(e), "PreparedWatch publish refused"))
-        })
+        self.watches
+            .get_with(&id, |w| {
+                w.sender
+                    .publish_retained(next)
+                    .map_err(|(e, _)| (map_memory_status(e), "PreparedWatch publish refused"))
+            })
+            .ok_or((MandrillStatus::NotFound, "PreparedWatch not found"))?
     }
 
     pub fn watch_borrow(&self, id: u64) -> BridgeResult<Vec<u8>> {
-        let rx_slot = self.watches.with(|m| {
-            m.get(&id)
-                .map(|w| Arc::clone(&w.receiver))
-                .ok_or((MandrillStatus::NotFound, "PreparedWatch not found"))
-        })?;
-        rx_slot.with(|slot| {
-            let rx = slot
-                .as_mut()
-                .ok_or((MandrillStatus::Conflict, "PreparedWatch receiver busy in changed()"))?;
-            let view = rx
-                .borrow_and_update()
-                .map_err(|e| (map_memory_status(e), "PreparedWatch borrow refused"))?
-                .ok_or((MandrillStatus::Closed, "PreparedWatch has no current value"))?;
-            let out = view
-                .borrow()
-                .and_then(|g| g.get().cloned())
-                .ok_or((MandrillStatus::Closed, "PreparedWatch version unavailable"))?;
-            drop(view);
-            Ok(out)
-        })
+        self.watches
+            .get_mut_with(&id, |w| {
+                let rx = w
+                    .receiver
+                    .as_mut()
+                    .ok_or((MandrillStatus::Conflict, "PreparedWatch receiver busy in changed()"))?;
+                let view = rx
+                    .borrow_and_update()
+                    .map_err(|e| (map_memory_status(e), "PreparedWatch borrow refused"))?
+                    .ok_or((MandrillStatus::Closed, "PreparedWatch has no current value"))?;
+                let out = view
+                    .borrow()
+                    .and_then(|g| g.get().cloned())
+                    .ok_or((MandrillStatus::Closed, "PreparedWatch version unavailable"))?;
+                drop(view);
+                Ok(out)
+            })
+            .ok_or((MandrillStatus::NotFound, "PreparedWatch not found"))?
+    }
+
+    fn restore_watch_receiver(&self, id: u64, rx: PreparedWatchReceiver<Vec<u8>>) {
+        let _ = self.watches.get_mut_with(&id, |w| {
+            w.receiver = Some(rx);
+        });
     }
 
     pub fn watch_changed(
@@ -1391,48 +1411,75 @@ impl EffectConcurrencyState {
         id: u64,
         timeout_ms: u64,
     ) -> BridgeResult<()> {
-        type WatchRestore = (
-            Arc<MetadataLock<Option<PreparedWatchReceiver<Vec<u8>>>>>,
-            PreparedWatchReceiver<Vec<u8>>,
-        );
-        let rx_slot = self.watches.with(|m| {
-            m.get(&id)
-                .map(|w| Arc::clone(&w.receiver))
-                .ok_or((MandrillStatus::NotFound, "PreparedWatch not found"))
-        })?;
-        let rx = rx_slot
-            .with(Option::take)
+        type WatchChangedEffect = Effect<
+            (PreparedWatchReceiver<Vec<u8>>, Result<(), MandrillStatus>),
+            MandrillStatus,
+            MandrillRuntimeEnv,
+        >;
+        let mut rx = self
+            .watches
+            .get_mut_with(&id, |w| w.receiver.take())
+            .ok_or((MandrillStatus::NotFound, "PreparedWatch not found"))?
             .ok_or((MandrillStatus::Conflict, "PreparedWatch receiver already waiting"))?;
-        let restore_slot = Arc::clone(&rx_slot);
-        let restore_fn: fn(WatchRestore) = |(slot, receiver)| {
-            slot.with(|s| {
-                *s = Some(receiver);
-            });
-        };
-        let wait_fut = async move {
-            let mut guard = effect_drop_guard! {
-                value: (restore_slot, rx),
-                cleanup: restore_fn,
+        if timeout_ms == 0 {
+            let res = match poll_while_woken(pin!(rx.changed())) {
+                Poll::Ready(Ok(())) => Ok(()),
+                Poll::Ready(Err(PreparedWatchClosed)) => {
+                    Err((MandrillStatus::Closed, "PreparedWatch senders closed"))
+                }
+                Poll::Pending => Err((MandrillStatus::Timeout, "PreparedWatch changed timed out")),
             };
-            guard.1.changed().await
-        };
-        match run_with_optional_timeout(&rt.env, timeout_ms, wait_fut) {
-            Ok(Ok(())) => Ok(()),
-            Ok(Err(PreparedWatchClosed)) => {
-                Err((MandrillStatus::Closed, "PreparedWatch senders closed"))
+            self.restore_watch_receiver(id, rx);
+            return res;
+        }
+        let sleep = match rt
+            .env
+            .prepared_clock
+            .reserve_sleep(Duration::from_millis(timeout_ms))
+        {
+            Ok(s) => s,
+            Err(err) => {
+                self.restore_watch_receiver(id, rx);
+                return Err((map_clock_err(&err), "PreparedWatch timeout sleep refused"));
             }
-            Err(st) => Err((st, "PreparedWatch changed timed out")),
+        };
+        let frames = match rt.env.run_frames.try_clone() {
+            Ok(f) => f,
+            Err(err) => {
+                self.restore_watch_receiver(id, rx);
+                return Err((map_memory_status(err), "PreparedWatch changed frames refused"));
+            }
+        };
+        let eff: WatchChangedEffect = effect_future! {
+            once;
+            body: move |cancel| async move {
+                let res = match await_with_prepared_timeout(rx.changed(), sleep, cancel).await {
+                    Ok(Ok(())) => Ok(()),
+                    Ok(Err(PreparedWatchClosed)) => Err(MandrillStatus::Closed),
+                    Err(st) => Err(st),
+                };
+                (rx, res)
+            },
+        };
+        match rt.env.block_on_with_frames(&eff, frames) {
+            Exit::Success((returned_rx, res)) => {
+                self.restore_watch_receiver(id, returned_rx);
+                res.map_err(|st| (st, "PreparedWatch changed timed out"))
+            }
+            Exit::Fail(st) => Err((st, "PreparedWatch changed failed")),
+            Exit::Interrupted => Err((MandrillStatus::Cancelled, "PreparedWatch changed cancelled")),
+            Exit::Die(d) => Err((map_defect_status(&d), "PreparedWatch changed defect")),
+            Exit::FinalizationFailed(_) => {
+                Err((MandrillStatus::InternalDefect, "PreparedWatch changed finalization failed"))
+            }
         }
     }
 
     pub fn watch_destroy(&self, id: u64) -> BridgeResult<()> {
-        let removed = self.watches.with(|m| m.remove(&id));
-        removed.map_or(
+        self.watches.remove(&id).map_or(
             Err((MandrillStatus::NotFound, "PreparedWatch not found")),
             |entry| {
-                entry.receiver.with(Option::take);
-                entry.memory.close();
-                drop(entry);
+                entry.close();
                 Ok(())
             },
         )
@@ -1457,40 +1504,44 @@ impl EffectConcurrencyState {
         let sem = PreparedSemaphore::prepare(&prepared, CONC_REGION, cap, initial, waiters)
             .map_err(|e| (map_prep_sem_error(&e), "PreparedSemaphore prepare refused"))?;
         let id = self.alloc_id();
-        self.semaphores.with(|m| {
-            let _ = m.insert(
-                id,
-                ManagedSemaphore {
-                    sem,
-                    memory: Arc::new(prepared.seal()),
-                },
-            );
-        });
+        if let Err((st, msg, rejected)) = self.semaphores.try_insert_in(
+            &self.alloc,
+            self.handle_capacity,
+            id,
+            ManagedSemaphore {
+                sem,
+                memory: Arc::new(prepared.seal()),
+            },
+            "PreparedSemaphore handle table capacity exhausted",
+        ) {
+            rejected.close();
+            return Err((st, msg));
+        }
         Ok(id)
     }
 
     pub fn semaphore_available(&self, id: u64) -> BridgeResult<usize> {
-        self.semaphores.with(|m| {
-            m.get(&id)
-                .map(|s| s.sem.available_now())
-                .ok_or((MandrillStatus::NotFound, "PreparedSemaphore not found"))
-        })
+        self.semaphores
+            .get_with(&id, |s| s.sem.available_now())
+            .ok_or((MandrillStatus::NotFound, "PreparedSemaphore not found"))
     }
 
     pub fn semaphore_try_acquire(&self, id: u64, count: usize) -> BridgeResult<u64> {
         let n = NonZeroUsize::new(count)
             .ok_or((MandrillStatus::InvalidArg, "permit count must be > 0"))?;
-        let acquired = self.semaphores.with(|m| {
-            let entry = m
-                .get(&id)
-                .ok_or((MandrillStatus::NotFound, "PreparedSemaphore not found"))?;
-            let opt = entry
-                .sem
-                .try_acquire_now(n)
-                .map_err(|e| (map_prep_sem_error(&e), "PreparedSemaphore try_acquire failed"))?;
-            Ok(opt.map(|permit| (permit, Arc::clone(&entry.memory))))
-        })?;
-        Ok(acquired.map_or(0, |(permit, memory)| self.insert_permit(permit, memory)))
+        let acquired = self
+            .semaphores
+            .get_with(&id, |entry| {
+                let opt = entry
+                    .sem
+                    .try_acquire_now(n)
+                    .map_err(|e| (map_prep_sem_error(&e), "PreparedSemaphore try_acquire failed"))?;
+                Ok(opt.map(|permit| (permit, Arc::clone(&entry.memory))))
+            })
+            .ok_or((MandrillStatus::NotFound, "PreparedSemaphore not found"))??;
+        acquired.map_or(Ok(0), |(permit, memory)| {
+            self.insert_permit(permit, memory, self.handle_capacity)
+        })
     }
 
     pub fn semaphore_acquire(
@@ -1502,39 +1553,47 @@ impl EffectConcurrencyState {
     ) -> BridgeResult<u64> {
         let n = NonZeroUsize::new(count)
             .ok_or((MandrillStatus::InvalidArg, "permit count must be > 0"))?;
-        let (acq, memory) = self.semaphores.with(|m| {
-            let entry = m
-                .get(&id)
-                .ok_or((MandrillStatus::NotFound, "PreparedSemaphore not found"))?;
-            let acq = entry
-                .sem
-                .acquire(n)
-                .map_err(|e| (map_prep_sem_error(&e), "PreparedSemaphore acquire refused"))?;
-            Ok((acq, Arc::clone(&entry.memory)))
-        })?;
-        let res = run_with_optional_timeout(&rt.env, timeout_ms, acq)
+        let (acq, memory) = self
+            .semaphores
+            .get_with(&id, |entry| {
+                let acq = entry
+                    .sem
+                    .acquire(n)
+                    .map_err(|e| (map_prep_sem_error(&e), "PreparedSemaphore acquire refused"))?;
+                Ok((acq, Arc::clone(&entry.memory)))
+            })
+            .ok_or((MandrillStatus::NotFound, "PreparedSemaphore not found"))??;
+        let res = run_framed_with_optional_timeout(&rt.env, timeout_ms, acq)
             .map_err(|st| (st, "PreparedSemaphore acquire timed out"))?;
         let permit = res.map_err(|e| (map_sem_error(e), "PreparedSemaphore acquire failed"))?;
-        Ok(self.insert_permit(permit, memory))
+        self.insert_permit(permit, memory, rt.env.handle_capacity())
     }
 
-    fn insert_permit(&self, permit: PreparedSemaphorePermit, memory: Arc<Memory<'static>>) -> u64 {
+    fn insert_permit(
+        &self,
+        permit: PreparedSemaphorePermit,
+        memory: Arc<Memory<'static>>,
+        cap: usize,
+    ) -> BridgeResult<u64> {
         let permit_id = self.alloc_id();
-        self.permits.with(|m| {
-            let _ = m.insert(
-                permit_id,
-                ManagedPermit {
-                    _permit: permit,
-                    _memory: memory,
-                },
-            );
-        });
-        permit_id
+        if let Err((st, msg, rejected)) = self.permits.try_insert_in(
+            &self.alloc,
+            cap,
+            permit_id,
+            ManagedPermit {
+                _permit: permit,
+                _memory: memory,
+            },
+            "semaphore permit handle table capacity exhausted",
+        ) {
+            drop(rejected);
+            return Err((st, msg));
+        }
+        Ok(permit_id)
     }
 
     pub fn semaphore_permit_release(&self, permit_id: u64) -> BridgeResult<()> {
-        let removed = self.permits.with(|m| m.remove(&permit_id));
-        if removed.is_some() {
+        if self.permits.remove(&permit_id).is_some() {
             Ok(())
         } else {
             Err((MandrillStatus::NotFound, "semaphore permit not found"))
@@ -1544,33 +1603,27 @@ impl EffectConcurrencyState {
     pub fn semaphore_add_permits(&self, id: u64, count: usize) -> BridgeResult<()> {
         let n = NonZeroUsize::new(count)
             .ok_or((MandrillStatus::InvalidArg, "add_permits count must be > 0"))?;
-        self.semaphores.with(|m| {
-            let entry = m
-                .get(&id)
-                .ok_or((MandrillStatus::NotFound, "PreparedSemaphore not found"))?;
-            entry
-                .sem
-                .add_permits_now(n)
-                .map_err(|e| (map_sem_error(e), "PreparedSemaphore add_permits failed"))
-        })
+        self.semaphores
+            .get_with(&id, |entry| {
+                entry
+                    .sem
+                    .add_permits_now(n)
+                    .map_err(|e| (map_sem_error(e), "PreparedSemaphore add_permits failed"))
+            })
+            .ok_or((MandrillStatus::NotFound, "PreparedSemaphore not found"))?
     }
 
     pub fn semaphore_close(&self, id: u64) -> BridgeResult<bool> {
-        self.semaphores.with(|m| {
-            m.get(&id)
-                .map(|s| s.sem.close_now())
-                .ok_or((MandrillStatus::NotFound, "PreparedSemaphore not found"))
-        })
+        self.semaphores
+            .get_with(&id, |s| s.sem.close_now())
+            .ok_or((MandrillStatus::NotFound, "PreparedSemaphore not found"))
     }
 
     pub fn semaphore_destroy(&self, id: u64) -> BridgeResult<()> {
-        let removed = self.semaphores.with(|m| m.remove(&id));
-        removed.map_or(
+        self.semaphores.remove(&id).map_or(
             Err((MandrillStatus::NotFound, "PreparedSemaphore not found")),
             |entry| {
-                let _ = entry.sem.close_now();
-                entry.memory.close();
-                drop(entry);
+                entry.close();
                 Ok(())
             },
         )
@@ -1584,15 +1637,19 @@ impl EffectConcurrencyState {
         let gate = PreparedGate::prepare(&prepared, CONC_REGION, waiters)
             .map_err(|e| (map_prep_sem_error(&e), "PreparedGate prepare refused"))?;
         let id = self.alloc_id();
-        self.gates.with(|m| {
-            let _ = m.insert(
-                id,
-                ManagedGate {
-                    gate,
-                    memory: Arc::new(prepared.seal()),
-                },
-            );
-        });
+        if let Err((st, msg, rejected)) = self.gates.try_insert_in(
+            &self.alloc,
+            self.handle_capacity,
+            id,
+            ManagedGate {
+                gate,
+                memory: Arc::new(prepared.seal()),
+            },
+            "PreparedGate handle table capacity exhausted",
+        ) {
+            rejected.close();
+            return Err((st, msg));
+        }
         Ok(id)
     }
 
@@ -1602,38 +1659,33 @@ impl EffectConcurrencyState {
         id: u64,
         timeout_ms: u64,
     ) -> BridgeResult<u64> {
-        let (acq, memory) = self.gates.with(|m| {
-            let entry = m
-                .get(&id)
-                .ok_or((MandrillStatus::NotFound, "PreparedGate not found"))?;
-            let acq = entry
-                .gate
-                .enter()
-                .map_err(|e| (map_prep_sem_error(&e), "PreparedGate enter refused"))?;
-            Ok((acq, Arc::clone(&entry.memory)))
-        })?;
-        let res = run_with_optional_timeout(&rt.env, timeout_ms, acq)
+        let (acq, memory) = self
+            .gates
+            .get_with(&id, |entry| {
+                let acq = entry
+                    .gate
+                    .enter()
+                    .map_err(|e| (map_prep_sem_error(&e), "PreparedGate enter refused"))?;
+                Ok((acq, Arc::clone(&entry.memory)))
+            })
+            .ok_or((MandrillStatus::NotFound, "PreparedGate not found"))??;
+        let res = run_framed_with_optional_timeout(&rt.env, timeout_ms, acq)
             .map_err(|st| (st, "PreparedGate enter timed out"))?;
         let permit = res.map_err(|e| (map_sem_error(e), "PreparedGate enter failed"))?;
-        Ok(self.insert_permit(permit, memory))
+        self.insert_permit(permit, memory, rt.env.handle_capacity())
     }
 
     pub fn gate_close(&self, id: u64) -> BridgeResult<bool> {
-        self.gates.with(|m| {
-            m.get(&id)
-                .map(|g| g.gate.close_now())
-                .ok_or((MandrillStatus::NotFound, "PreparedGate not found"))
-        })
+        self.gates
+            .get_with(&id, |g| g.gate.close_now())
+            .ok_or((MandrillStatus::NotFound, "PreparedGate not found"))
     }
 
     pub fn gate_destroy(&self, id: u64) -> BridgeResult<()> {
-        let removed = self.gates.with(|m| m.remove(&id));
-        removed.map_or(
+        self.gates.remove(&id).map_or(
             Err((MandrillStatus::NotFound, "PreparedGate not found")),
             |entry| {
-                let _ = entry.gate.close_now();
-                entry.memory.close();
-                drop(entry);
+                entry.close();
                 Ok(())
             },
         )
@@ -1692,47 +1744,50 @@ impl EffectConcurrencyState {
         )
         .map_err(map_mem)?;
         let id = self.alloc_id();
-        self.part_sems.with(|m| {
-            let _ = m.insert(
-                id,
-                ManagedPartSem {
-                    sem,
-                    panics,
-                    cleanup,
-                    memory: Arc::new(prepared.seal()),
-                },
-            );
-        });
+        if let Err((st, msg, rejected)) = self.part_sems.try_insert_in(
+            &self.alloc,
+            self.handle_capacity,
+            id,
+            ManagedPartSem {
+                sem,
+                panics,
+                cleanup,
+                memory: Arc::new(prepared.seal()),
+            },
+            "PreparedPartitionedSemaphore handle table capacity exhausted",
+        ) {
+            rejected.close();
+            return Err((st, msg));
+        }
         Ok(id)
     }
 
     pub fn part_sem_try_acquire(&self, id: u64, key: &str, count: usize) -> BridgeResult<u64> {
         let n = NonZeroUsize::new(count)
             .ok_or((MandrillStatus::InvalidArg, "permit count must be > 0"))?;
-        let acquired = self.part_sems.with(|m| {
-            let entry = m
-                .get(&id)
-                .ok_or((MandrillStatus::NotFound, "PreparedPartitionedSemaphore not found"))?;
-            let part_sem = entry.sem.partition(key.to_owned()).map_err(|(e, _)| {
-                (map_memory_status(e), "PreparedPartitionedSemaphore partition refused")
-            })?;
-            let opt = part_sem
-                .try_acquire_now(n)
-                .map_err(|e| (map_prep_sem_error(&e), "partition try_acquire failed"))?;
-            // Drop transient `PreparedSemaphore` clone immediately so releasing the
-            // permit leaves `state.is_unique() == true` for `prune_idle`.
-            drop(part_sem);
-            Ok(opt.map(|permit| (permit, Arc::clone(&entry.memory))))
-        })?;
-        Ok(acquired.map_or(0, |(permit, memory)| self.insert_permit(permit, memory)))
+        let acquired = self
+            .part_sems
+            .get_with(&id, |entry| {
+                let part_sem = entry.sem.partition(key.to_owned()).map_err(|(e, _)| {
+                    (map_memory_status(e), "PreparedPartitionedSemaphore partition refused")
+                })?;
+                let opt = part_sem
+                    .try_acquire_now(n)
+                    .map_err(|e| (map_prep_sem_error(&e), "partition try_acquire failed"))?;
+                // Drop transient `PreparedSemaphore` clone immediately so releasing the
+                // permit leaves `state.is_unique() == true` for `prune_idle`.
+                drop(part_sem);
+                Ok(opt.map(|permit| (permit, Arc::clone(&entry.memory))))
+            })
+            .ok_or((MandrillStatus::NotFound, "PreparedPartitionedSemaphore not found"))??;
+        acquired.map_or(Ok(0), |(permit, memory)| {
+            self.insert_permit(permit, memory, self.handle_capacity)
+        })
     }
 
     pub fn part_sem_prune_idle(&self, id: u64) -> BridgeResult<usize> {
-        self.part_sems.with(|m| {
-            let entry = m
-                .get(&id)
-                .ok_or((MandrillStatus::NotFound, "PreparedPartitionedSemaphore not found"))?;
-            match entry.sem.prune_idle(&entry.panics, &entry.cleanup) {
+        self.part_sems
+            .get_with(&id, |entry| match entry.sem.prune_idle(&entry.panics, &entry.cleanup) {
                 Ok(Exit::Success(count)) => Ok(count),
                 Ok(Exit::Fail(e)) => Err((map_sem_error(e), "part_sem prune_idle failed")),
                 Ok(Exit::Interrupted | Exit::Die(_) | Exit::FinalizationFailed(_)) => {
@@ -1745,16 +1800,13 @@ impl EffectConcurrencyState {
                         Err((map_memory_status(e), "part_sem prune_idle refused"))
                     }
                 }
-            }
-        })
+            })
+            .ok_or((MandrillStatus::NotFound, "PreparedPartitionedSemaphore not found"))?
     }
 
     pub fn part_sem_close(&self, id: u64) -> BridgeResult<bool> {
-        self.part_sems.with(|m| {
-            let entry = m
-                .get(&id)
-                .ok_or((MandrillStatus::NotFound, "PreparedPartitionedSemaphore not found"))?;
-            match entry.sem.close_now(&entry.panics, &entry.cleanup) {
+        self.part_sems
+            .get_with(&id, |entry| match entry.sem.close_now(&entry.panics, &entry.cleanup) {
                 Ok(Exit::Success(first)) => Ok(first),
                 Ok(Exit::Fail(e)) => Err((map_sem_error(e), "part_sem close failed")),
                 Ok(Exit::Interrupted | Exit::Die(_) | Exit::FinalizationFailed(_)) => {
@@ -1767,18 +1819,15 @@ impl EffectConcurrencyState {
                         Err((map_memory_status(e), "part_sem close refused"))
                     }
                 }
-            }
-        })
+            })
+            .ok_or((MandrillStatus::NotFound, "PreparedPartitionedSemaphore not found"))?
     }
 
     pub fn part_sem_destroy(&self, id: u64) -> BridgeResult<()> {
-        let removed = self.part_sems.with(|m| m.remove(&id));
-        removed.map_or(
+        self.part_sems.remove(&id).map_or(
             Err((MandrillStatus::NotFound, "PreparedPartitionedSemaphore not found")),
             |entry| {
-                let _ = entry.sem.close_now(&entry.panics, &entry.cleanup);
-                entry.memory.close();
-                drop(entry);
+                entry.close();
                 Ok(())
             },
         )
@@ -1797,16 +1846,20 @@ impl EffectConcurrencyState {
         let deferred = PreparedDeferred::prepare(&prepared, CONC_REGION, listeners)
             .map_err(map_mem)?;
         let id = self.alloc_id();
-        self.deferreds.with(|m| {
-            let _ = m.insert(
-                id,
-                ManagedDeferred {
-                    deferred,
-                    cached: None,
-                    memory: prepared.seal(),
-                },
-            );
-        });
+        if let Err((st, msg, rejected)) = self.deferreds.try_insert_in(
+            &self.alloc,
+            self.handle_capacity,
+            id,
+            ManagedDeferred {
+                deferred,
+                cached: None,
+                memory: prepared.seal(),
+            },
+            "PreparedDeferred handle table capacity exhausted",
+        ) {
+            rejected.close();
+            return Err((st, msg));
+        }
         Ok(id)
     }
 
@@ -1816,15 +1869,14 @@ impl EffectConcurrencyState {
         } else {
             Exit::Fail(status_from_i32(status_code))
         };
-        self.deferreds.with(|m| {
-            let entry = m
-                .get(&id)
-                .ok_or((MandrillStatus::NotFound, "PreparedDeferred not found"))?;
-            entry
-                .deferred
-                .publish_now(outcome)
-                .map_err(|_| (MandrillStatus::Conflict, "PreparedDeferred already completed"))
-        })
+        self.deferreds
+            .get_with(&id, |entry| {
+                entry
+                    .deferred
+                    .publish_now(outcome)
+                    .map_err(|_| (MandrillStatus::Conflict, "PreparedDeferred already completed"))
+            })
+            .ok_or((MandrillStatus::NotFound, "PreparedDeferred not found"))?
     }
 
     pub fn deferred_try_take(
@@ -1832,48 +1884,50 @@ impl EffectConcurrencyState {
         id: u64,
         out_cap: usize,
     ) -> BridgeResult<DeferredTakeOutcome> {
-        self.deferreds.with(|m| {
-            let entry = m
-                .get_mut(&id)
-                .ok_or((MandrillStatus::NotFound, "PreparedDeferred not found"))?;
-            let take_owned = entry
-                .cached
-                .as_ref()
-                .is_some_and(|(_, bytes)| out_cap >= bytes.len());
-            if take_owned
-                && let Some((st, owned)) = entry.cached.take()
-            {
-                return Ok(DeferredTakeOutcome::Ready {
-                    status_code: st,
-                    bytes: owned,
-                });
-            }
-            if let Some((status_code, bytes)) = entry.cached.as_ref() {
-                return Ok(DeferredTakeOutcome::Ready {
-                    status_code: *status_code,
-                    bytes: bytes.clone(),
-                });
-            }
-            match entry.deferred.try_take_owned() {
-                Ok(None) => Ok(DeferredTakeOutcome::Pending),
-                Ok(Some(exit)) => {
-                    let (status_code, bytes) = unpack_deferred_exit(&exit);
-                    if out_cap < bytes.len() {
-                        entry.cached = Some((status_code, bytes.clone()));
-                    }
-                    Ok(DeferredTakeOutcome::Ready { status_code, bytes })
+        self.deferreds
+            .get_mut_with(&id, |entry| {
+                let take_owned = entry
+                    .cached
+                    .as_ref()
+                    .is_some_and(|(_, bytes)| out_cap >= bytes.len());
+                if take_owned
+                    && let Some((st, owned)) = entry.cached.take()
+                {
+                    return Ok(DeferredTakeOutcome::Ready {
+                        status_code: st,
+                        bytes: owned,
+                    });
                 }
-                Err(defect) => {
-                    if defect == LibraryDefect::DeferredOutcomeConsumed {
-                        Err((MandrillStatus::Closed, "PreparedDeferred already consumed"))
-                    } else if defect == LibraryDefect::DeferredOutcomeShared {
-                        Err((MandrillStatus::Conflict, "PreparedDeferred shared outcome still held"))
-                    } else {
-                        Err((MandrillStatus::InternalDefect, "PreparedDeferred take defect"))
+                if let Some((status_code, bytes)) = entry.cached.as_ref() {
+                    return Ok(DeferredTakeOutcome::Ready {
+                        status_code: *status_code,
+                        bytes: bytes.clone(),
+                    });
+                }
+                match entry.deferred.try_take_owned() {
+                    Ok(None) => Ok(DeferredTakeOutcome::Pending),
+                    Ok(Some(exit)) => {
+                        let (status_code, bytes) = unpack_deferred_exit(&exit);
+                        if out_cap < bytes.len() {
+                            entry.cached = Some((status_code, bytes.clone()));
+                        }
+                        Ok(DeferredTakeOutcome::Ready { status_code, bytes })
+                    }
+                    Err(defect) => {
+                        if defect == LibraryDefect::DeferredOutcomeConsumed {
+                            Err((MandrillStatus::Closed, "PreparedDeferred already consumed"))
+                        } else if defect == LibraryDefect::DeferredOutcomeShared {
+                            Err((
+                                MandrillStatus::Conflict,
+                                "PreparedDeferred shared outcome still held",
+                            ))
+                        } else {
+                            Err((MandrillStatus::InternalDefect, "PreparedDeferred take defect"))
+                        }
                     }
                 }
-            }
-        })
+            })
+            .ok_or((MandrillStatus::NotFound, "PreparedDeferred not found"))?
     }
 
     pub fn deferred_wait(
@@ -1882,21 +1936,21 @@ impl EffectConcurrencyState {
         id: u64,
         timeout_ms: u64,
     ) -> BridgeResult<(i32, Vec<u8>)> {
-        let (wait_fut, cloned) = self.deferreds.with(|m| {
-            let entry = m
-                .get(&id)
-                .ok_or((MandrillStatus::NotFound, "PreparedDeferred not found"))?;
-            let w = entry
-                .deferred
-                .wait()
-                .map_err(|e| (map_memory_status(e), "PreparedDeferred wait refused"))?;
-            let c = entry
-                .deferred
-                .try_clone()
-                .map_err(|e| (map_memory_status(e), "PreparedDeferred clone refused"))?;
-            Ok((w, c))
-        })?;
-        run_with_optional_timeout(&rt.env, timeout_ms, wait_fut)
+        let (wait_fut, cloned) = self
+            .deferreds
+            .get_with(&id, |entry| {
+                let w = entry
+                    .deferred
+                    .wait()
+                    .map_err(|e| (map_memory_status(e), "PreparedDeferred wait refused"))?;
+                let c = entry
+                    .deferred
+                    .try_clone()
+                    .map_err(|e| (map_memory_status(e), "PreparedDeferred clone refused"))?;
+                Ok((w, c))
+            })
+            .ok_or((MandrillStatus::NotFound, "PreparedDeferred not found"))??;
+        run_framed_with_optional_timeout(&rt.env, timeout_ms, wait_fut)
             .map_err(|st| (st, "PreparedDeferred wait timed out"))?;
         let shared = cloned
             .try_share()
@@ -1918,12 +1972,10 @@ impl EffectConcurrencyState {
     }
 
     pub fn deferred_destroy(&self, id: u64) -> BridgeResult<()> {
-        let removed = self.deferreds.with(|m| m.remove(&id));
-        removed.map_or(
+        self.deferreds.remove(&id).map_or(
             Err((MandrillStatus::NotFound, "PreparedDeferred not found")),
             |entry| {
-                entry.memory.close();
-                drop(entry);
+                entry.close();
                 Ok(())
             },
         )
@@ -1936,24 +1988,26 @@ impl EffectConcurrencyState {
         let prepared = prepare_exact_region(&self.alloc, demand)?;
         let latch = PreparedLatch::prepare(&prepared, CONC_REGION, capacity).map_err(map_mem)?;
         let id = self.alloc_id();
-        self.latches.with(|m| {
-            let _ = m.insert(
-                id,
-                ManagedLatch {
-                    latch,
-                    memory: prepared.seal(),
-                },
-            );
-        });
+        if let Err((st, msg, rejected)) = self.latches.try_insert_in(
+            &self.alloc,
+            self.handle_capacity,
+            id,
+            ManagedLatch {
+                latch,
+                memory: prepared.seal(),
+            },
+            "PreparedLatch handle table capacity exhausted",
+        ) {
+            rejected.close();
+            return Err((st, msg));
+        }
         Ok(id)
     }
 
     pub fn latch_open(&self, id: u64) -> BridgeResult<bool> {
-        self.latches.with(|m| {
-            m.get(&id)
-                .map(|l| l.latch.open_now())
-                .ok_or((MandrillStatus::NotFound, "PreparedLatch not found"))
-        })
+        self.latches
+            .get_with(&id, |l| l.latch.open_now())
+            .ok_or((MandrillStatus::NotFound, "PreparedLatch not found"))
     }
 
     pub fn latch_wait(
@@ -1962,45 +2016,41 @@ impl EffectConcurrencyState {
         id: u64,
         timeout_ms: u64,
     ) -> BridgeResult<()> {
-        let wait_fut = self.latches.with(|m| {
-            let entry = m
-                .get(&id)
-                .ok_or((MandrillStatus::NotFound, "PreparedLatch not found"))?;
-            entry
-                .latch
-                .wait()
-                .map_err(|e| (map_memory_status(e), "PreparedLatch wait refused"))
-        })?;
-        run_with_optional_timeout(&rt.env, timeout_ms, wait_fut)
+        let wait_fut = self
+            .latches
+            .get_with(&id, |entry| {
+                entry
+                    .latch
+                    .wait()
+                    .map_err(|e| (map_memory_status(e), "PreparedLatch wait refused"))
+            })
+            .ok_or((MandrillStatus::NotFound, "PreparedLatch not found"))??;
+        run_framed_with_optional_timeout(&rt.env, timeout_ms, wait_fut)
             .map_err(|st| (st, "PreparedLatch wait timed out"))
     }
 
     pub fn latch_reset(&self, id: u64) -> BridgeResult<()> {
-        self.latches.with(|m| {
-            let entry = m
-                .get_mut(&id)
-                .ok_or((MandrillStatus::NotFound, "PreparedLatch not found"))?;
-            entry.latch.reset().map_err(|e| {
-                if matches!(e, MemoryError::Busy) {
-                    (
-                        MandrillStatus::Conflict,
-                        "PreparedLatch reset refused while waiters remain",
-                    )
-                } else {
-                    (map_memory_status(e), "PreparedLatch reset refused")
-                }
+        self.latches
+            .get_mut_with(&id, |entry| {
+                entry.latch.reset().map_err(|e| {
+                    if matches!(e, MemoryError::Busy) {
+                        (
+                            MandrillStatus::Conflict,
+                            "PreparedLatch reset refused while waiters remain",
+                        )
+                    } else {
+                        (map_memory_status(e), "PreparedLatch reset refused")
+                    }
+                })
             })
-        })
+            .ok_or((MandrillStatus::NotFound, "PreparedLatch not found"))?
     }
 
     pub fn latch_destroy(&self, id: u64) -> BridgeResult<()> {
-        let removed = self.latches.with(|m| m.remove(&id));
-        removed.map_or(
+        self.latches.remove(&id).map_or(
             Err((MandrillStatus::NotFound, "PreparedLatch not found")),
             |entry| {
-                let _ = entry.latch.open_now();
-                entry.memory.close();
-                drop(entry);
+                entry.close();
                 Ok(())
             },
         )
@@ -2013,35 +2063,35 @@ impl EffectConcurrencyState {
     pub fn atomic_ref_create(&self, initial: Vec<u8>) -> BridgeResult<u64> {
         let (reference, runner, sealed) = prepare_managed_atomic_ref(&self.alloc, initial)?;
         let id = self.alloc_id();
-        self.atomic_refs.with(|m| {
-            let _ = m.insert(
-                id,
-                ManagedAtomicRef {
-                    reference,
-                    runner,
-                    memory: sealed,
-                },
-            );
-        });
+        if let Err((st, msg, rejected)) = self.atomic_refs.try_insert_in(
+            &self.alloc,
+            self.handle_capacity,
+            id,
+            ManagedAtomicRef {
+                reference,
+                runner,
+                memory: sealed,
+            },
+            "PreparedAtomicRef handle table capacity exhausted",
+        ) {
+            rejected.close();
+            return Err((st, msg));
+        }
         Ok(id)
     }
 
     pub fn atomic_ref_get(&self, id: u64) -> BridgeResult<Vec<u8>> {
-        self.atomic_refs.with(|m| {
-            m.get(&id)
-                .map(|r| r.reference.get_now())
-                .ok_or((MandrillStatus::NotFound, "PreparedAtomicRef not found"))
-        })
+        self.atomic_refs
+            .get_with(&id, |r| r.reference.get_now())
+            .ok_or((MandrillStatus::NotFound, "PreparedAtomicRef not found"))
     }
 
     pub fn atomic_ref_set(&self, id: u64, bytes: Vec<u8>) -> BridgeResult<()> {
-        self.atomic_refs.with(|m| {
-            let entry = m
-                .get(&id)
-                .ok_or((MandrillStatus::NotFound, "PreparedAtomicRef not found"))?;
-            entry.reference.set_with_now(move || bytes);
-            Ok(())
-        })
+        self.atomic_refs
+            .get_with(&id, |entry| {
+                entry.reference.set_with_now(move || bytes);
+            })
+            .ok_or((MandrillStatus::NotFound, "PreparedAtomicRef not found"))
     }
 
     pub fn atomic_ref_swap(
@@ -2050,29 +2100,24 @@ impl EffectConcurrencyState {
         id: u64,
         bytes: Vec<u8>,
     ) -> BridgeResult<Vec<u8>> {
-        let entry = self
+        let (reference, runner) = self
             .atomic_refs
-            .with(|m| m.remove(&id))
-            .ok_or((MandrillStatus::NotFound, "PreparedAtomicRef not found"))?;
-        let res = entry
-            .reference
-            .try_clone()
-            .map_err(|e| (map_memory_status(e), "PreparedAtomicRef clone refused"))
-            .and_then(|r| entry.runner.swap(&rt.env, r, bytes));
-        self.atomic_refs.with(|m| {
-            let _ = m.insert(id, entry);
-        });
-        res
+            .get_with(&id, |entry| {
+                let reference = entry
+                    .reference
+                    .try_clone()
+                    .map_err(|e| (map_memory_status(e), "PreparedAtomicRef clone refused"))?;
+                Ok((reference, Arc::clone(&entry.runner)))
+            })
+            .ok_or((MandrillStatus::NotFound, "PreparedAtomicRef not found"))??;
+        runner.swap(&rt.env, reference, bytes)
     }
 
     pub fn atomic_ref_destroy(&self, id: u64) -> BridgeResult<()> {
-        let removed = self.atomic_refs.with(|m| m.remove(&id));
-        removed.map_or(
+        self.atomic_refs.remove(&id).map_or(
             Err((MandrillStatus::NotFound, "PreparedAtomicRef not found")),
             |entry| {
-                entry.runner.close();
-                entry.memory.close();
-                drop(entry);
+                entry.close();
                 Ok(())
             },
         )
@@ -2093,32 +2138,35 @@ impl EffectConcurrencyState {
         let (reference, runner, sealed) =
             prepare_managed_sync_ref(&self.alloc, versions, waiters, initial)?;
         let id = self.alloc_id();
-        self.sync_refs.with(|m| {
-            let _ = m.insert(
-                id,
-                ManagedSyncRef {
-                    reference,
-                    runner,
-                    memory: sealed,
-                },
-            );
-        });
+        if let Err((st, msg, rejected)) = self.sync_refs.try_insert_in(
+            &self.alloc,
+            self.handle_capacity,
+            id,
+            ManagedSyncRef {
+                reference,
+                runner,
+                memory: sealed,
+            },
+            "PreparedSynchronizedRef handle table capacity exhausted",
+        ) {
+            rejected.close();
+            return Err((st, msg));
+        }
         Ok(id)
     }
 
     pub fn sync_ref_read(&self, id: u64) -> BridgeResult<Vec<u8>> {
-        self.sync_refs.with(|m| {
-            let entry = m
-                .get(&id)
-                .ok_or((MandrillStatus::NotFound, "PreparedSynchronizedRef not found"))?;
-            let view = entry
-                .reference
-                .read_now()
-                .map_err(|e| (map_memory_status(e), "PreparedSynchronizedRef read refused"))?;
-            let out = (*view).clone();
-            drop(view);
-            Ok(out)
-        })
+        self.sync_refs
+            .get_with(&id, |entry| {
+                let view = entry
+                    .reference
+                    .read_now()
+                    .map_err(|e| (map_memory_status(e), "PreparedSynchronizedRef read refused"))?;
+                let out = (*view).clone();
+                drop(view);
+                Ok(out)
+            })
+            .ok_or((MandrillStatus::NotFound, "PreparedSynchronizedRef not found"))?
     }
 
     pub fn sync_ref_update(
@@ -2128,29 +2176,24 @@ impl EffectConcurrencyState {
         bytes: Vec<u8>,
         timeout_ms: u64,
     ) -> BridgeResult<Vec<u8>> {
-        let entry = self
+        let (reference, runner) = self
             .sync_refs
-            .with(|m| m.remove(&id))
-            .ok_or((MandrillStatus::NotFound, "PreparedSynchronizedRef not found"))?;
-        let res = entry
-            .reference
-            .try_clone()
-            .map_err(|e| (map_memory_status(e), "PreparedSynchronizedRef clone refused"))
-            .and_then(|r| entry.runner.update(&rt.env, r, bytes, timeout_ms));
-        self.sync_refs.with(|m| {
-            let _ = m.insert(id, entry);
-        });
-        res
+            .get_with(&id, |entry| {
+                let reference = entry
+                    .reference
+                    .try_clone()
+                    .map_err(|e| (map_memory_status(e), "PreparedSynchronizedRef clone refused"))?;
+                Ok((reference, Arc::clone(&entry.runner)))
+            })
+            .ok_or((MandrillStatus::NotFound, "PreparedSynchronizedRef not found"))??;
+        runner.update(&rt.env, reference, bytes, timeout_ms)
     }
 
     pub fn sync_ref_destroy(&self, id: u64) -> BridgeResult<()> {
-        let removed = self.sync_refs.with(|m| m.remove(&id));
-        removed.map_or(
+        self.sync_refs.remove(&id).map_or(
             Err((MandrillStatus::NotFound, "PreparedSynchronizedRef not found")),
             |entry| {
-                entry.runner.close();
-                entry.memory.close();
-                drop(entry);
+                entry.close();
                 Ok(())
             },
         )
@@ -2177,35 +2220,37 @@ impl EffectConcurrencyState {
         let (reference, cleanup, cancel, runner, sealed) =
             prepare_managed_sub_ref(&self.alloc, cap, overflow, subscribers, initial)?;
         let id = self.alloc_id();
-        self.sub_refs.with(|m| {
-            let _ = m.insert(
-                id,
-                ManagedSubRef {
-                    reference,
-                    cleanup,
-                    cancel,
-                    runner,
-                    memory: Arc::new(sealed),
-                },
-            );
-        });
+        if let Err((st, msg, rejected)) = self.sub_refs.try_insert_in(
+            &self.alloc,
+            self.handle_capacity,
+            id,
+            ManagedSubRef {
+                reference,
+                cleanup,
+                cancel,
+                runner,
+                memory: Arc::new(sealed),
+            },
+            "PreparedSubscriptionRef handle table capacity exhausted",
+        ) {
+            rejected.close();
+            return Err((st, msg));
+        }
         Ok(id)
     }
 
     pub fn sub_ref_read(&self, rt: &MandrillRuntimeInner, id: u64) -> BridgeResult<Vec<u8>> {
-        let entry = self
+        let (reference, runner) = self
             .sub_refs
-            .with(|m| m.remove(&id))
-            .ok_or((MandrillStatus::NotFound, "PreparedSubscriptionRef not found"))?;
-        let res = entry
-            .reference
-            .try_clone()
-            .map_err(|e| (map_memory_status(e), "PreparedSubscriptionRef clone refused"))
-            .and_then(|r| entry.runner.read(&rt.env, r));
-        self.sub_refs.with(|m| {
-            let _ = m.insert(id, entry);
-        });
-        res
+            .get_with(&id, |entry| {
+                let reference = entry
+                    .reference
+                    .try_clone()
+                    .map_err(|e| (map_memory_status(e), "PreparedSubscriptionRef clone refused"))?;
+                Ok((reference, Arc::clone(&entry.runner)))
+            })
+            .ok_or((MandrillStatus::NotFound, "PreparedSubscriptionRef not found"))??;
+        runner.read(&rt.env, reference)
     }
 
     pub fn sub_ref_set(
@@ -2215,26 +2260,20 @@ impl EffectConcurrencyState {
         bytes: Vec<u8>,
         timeout_ms: u64,
     ) -> BridgeResult<(usize, usize)> {
-        let entry = self
+        let (reference, cleanup, runner) = self
             .sub_refs
-            .with(|m| m.remove(&id))
-            .ok_or((MandrillStatus::NotFound, "PreparedSubscriptionRef not found"))?;
-        let cloned_ref = entry
-            .reference
-            .try_clone()
-            .map_err(|e| (map_memory_status(e), "PreparedSubscriptionRef clone refused"));
-        let cloned_cleanup = entry
-            .cleanup
-            .try_clone()
-            .map_err(|e| (map_memory_status(e), "PreparedSubscriptionRef cleanup clone refused"));
-        let res = match (cloned_ref, cloned_cleanup) {
-            (Ok(r), Ok(c)) => entry.runner.set(&rt.env, r, c, bytes, timeout_ms),
-            (Err(err), _) | (_, Err(err)) => Err(err),
-        };
-        self.sub_refs.with(|m| {
-            let _ = m.insert(id, entry);
-        });
-        res
+            .get_with(&id, |entry| {
+                let reference = entry
+                    .reference
+                    .try_clone()
+                    .map_err(|e| (map_memory_status(e), "PreparedSubscriptionRef clone refused"))?;
+                let cleanup = entry.cleanup.try_clone().map_err(|e| {
+                    (map_memory_status(e), "PreparedSubscriptionRef cleanup clone refused")
+                })?;
+                Ok((reference, cleanup, Arc::clone(&entry.runner)))
+            })
+            .ok_or((MandrillStatus::NotFound, "PreparedSubscriptionRef not found"))??;
+        runner.set(&rt.env, reference, cleanup, bytes, timeout_ms)
     }
 
     pub fn sub_ref_subscribe(
@@ -2242,50 +2281,45 @@ impl EffectConcurrencyState {
         rt: &MandrillRuntimeInner,
         id: u64,
     ) -> BridgeResult<(Vec<u8>, u64)> {
-        let entry = self
+        let (bytes, sub, cancel, mem) = self
             .sub_refs
-            .with(|m| m.remove(&id))
-            .ok_or((MandrillStatus::NotFound, "PreparedSubscriptionRef not found"))?;
-        let mem = Arc::clone(&entry.memory);
-        let cancel_res = entry
-            .cancel
-            .try_clone()
-            .map_err(|e| (map_memory_status(e), "PreparedSubscriptionRef cancel clone refused"));
-        let sub_res = entry
-            .reference
-            .try_clone()
-            .map_err(|e| (map_memory_status(e), "PreparedSubscriptionRef clone refused"))
-            .and_then(|r| entry.runner.subscribe(&rt.env, r));
-        self.sub_refs.with(|m| {
-            let _ = m.insert(id, entry);
-        });
-        let cancel = cancel_res?;
-        let (bytes, sub) = sub_res?;
+            .get_with(&id, |entry| {
+                let snap = entry.reference.subscribe_now().map_err(|e| {
+                    (map_prep_pubsub_error(&e), "PreparedSubscriptionRef subscribe refused")
+                })?;
+                let bytes = (*snap.current).clone();
+                drop(snap.current);
+                let cancel = entry.cancel.try_clone().map_err(|e| {
+                    (map_memory_status(e), "PreparedSubscriptionRef cancel clone refused")
+                })?;
+                Ok((bytes, snap.changes, cancel, Arc::clone(&entry.memory)))
+            })
+            .ok_or((MandrillStatus::NotFound, "PreparedSubscriptionRef not found"))??;
         let sub_id = self.alloc_id();
-        self.subscriptions.with(|m| {
-            let _ = m.insert(
-                sub_id,
-                ManagedSubscription {
-                    sub,
-                    cancel,
-                    skip_lagged: false,
-                    pending_item: None,
-                    _memory: mem,
-                },
-            );
-        });
+        if let Err((st, msg, rejected)) = self.subscriptions.try_insert_in(
+            &self.alloc,
+            rt.env.handle_capacity(),
+            sub_id,
+            ManagedSubscription {
+                sub,
+                cancel,
+                skip_lagged: false,
+                pending_item: None,
+                _memory: mem,
+            },
+            "PreparedSubscription handle table capacity exhausted",
+        ) {
+            rejected.close();
+            return Err((st, msg));
+        }
         Ok((bytes, sub_id))
     }
 
     pub fn sub_ref_destroy(&self, id: u64) -> BridgeResult<()> {
-        let removed = self.sub_refs.with(|m| m.remove(&id));
-        removed.map_or(
+        self.sub_refs.remove(&id).map_or(
             Err((MandrillStatus::NotFound, "PreparedSubscriptionRef not found")),
             |entry| {
-                entry.runner.close();
-                let _ = entry.reference.shutdown_now(PubSubShutdown::Discard);
-                entry.memory.close();
-                drop(entry);
+                entry.close();
                 Ok(())
             },
         )
@@ -2332,33 +2366,37 @@ impl EffectConcurrencyState {
         let (pool_val, scope_val, close_signal, done) =
             spawn_managed_pool(rt, storage, scope_parts, idle_ttl)?;
         let id = self.alloc_id();
-        self.pools.with(|m| {
-            let _ = m.insert(
-                id,
-                ManagedPool {
-                    pool: pool_val,
-                    scope: scope_val,
-                    close_signal,
-                    done,
-                    env: Arc::clone(&rt.env),
-                    memory: Some(prepared_mem),
-                },
-            );
-        });
+        if let Err((st, msg, rejected)) = self.pools.try_insert_in(
+            &self.alloc,
+            rt.env.handle_capacity(),
+            id,
+            ManagedPool {
+                pool: pool_val,
+                scope: scope_val,
+                close_signal,
+                done,
+                env: Arc::clone(&rt.env),
+                memory: Some(prepared_mem),
+            },
+            "Pool handle table capacity exhausted",
+        ) {
+            rejected.teardown();
+            return Err((st, msg));
+        }
         Ok(id)
     }
 
     pub fn pool_acquire(&self, rt: &MandrillRuntimeInner, id: u64) -> BridgeResult<(u64, u64)> {
-        let (pool_clone, scope_clone) = self.pools.with(|m| {
-            let entry = m
-                .get(&id)
-                .ok_or((MandrillStatus::NotFound, "Pool not found"))?;
-            let scope = entry
-                .scope
-                .try_clone()
-                .map_err(|e| (map_memory_status(e), "Pool scope clone refused"))?;
-            Ok((entry.pool.clone(), scope))
-        })?;
+        let (pool_clone, scope_clone) = self
+            .pools
+            .get_with(&id, |entry| {
+                let scope = entry
+                    .scope
+                    .try_clone()
+                    .map_err(|e| (map_memory_status(e), "Pool scope clone refused"))?;
+                Ok((entry.pool.clone(), scope))
+            })
+            .ok_or((MandrillStatus::NotFound, "Pool not found"))??;
         let eff: Effect<PoolLease<u64, MandrillStatus>, MandrillStatus, MandrillRuntimeEnv> =
             pool! { acquire; pool: pool_clone, scope: scope_clone, };
         let exit = rt
@@ -2378,9 +2416,18 @@ impl EffectConcurrencyState {
             .with(|v| *v)
             .map_err(|d| (map_defect_status(&d), "Pool lease inspection failed"))?;
         let lease_id = self.alloc_id();
-        self.pool_leases.with(|m| {
-            let _ = m.insert(lease_id, ManagedPoolLease { pool_id: id, lease });
-        });
+        if let Err((st, msg, rejected)) = self.pool_leases.try_insert_in(
+            &self.alloc,
+            rt.env.handle_capacity(),
+            lease_id,
+            ManagedPoolLease { pool_id: id, lease },
+            "PoolLease handle table capacity exhausted",
+        ) {
+            let release_eff: Effect<PoolEndStatus, MandrillStatus, MandrillRuntimeEnv> =
+                pool! { release; lease: rejected.lease, };
+            let _ = rt.env.block_on_framed(&release_eff);
+            return Err((st, msg));
+        }
         Ok((lease_id, token))
     }
 
@@ -2391,7 +2438,7 @@ impl EffectConcurrencyState {
     ) -> BridgeResult<()> {
         let removed = self
             .pool_leases
-            .with(|m| m.remove(&lease_id))
+            .remove(&lease_id)
             .ok_or((MandrillStatus::NotFound, "PoolLease not found"))?;
         let eff: Effect<PoolEndStatus, MandrillStatus, MandrillRuntimeEnv> =
             pool! { release; lease: removed.lease, };
@@ -2410,7 +2457,7 @@ impl EffectConcurrencyState {
     ) -> BridgeResult<()> {
         let removed = self
             .pool_leases
-            .with(|m| m.remove(&lease_id))
+            .remove(&lease_id)
             .ok_or((MandrillStatus::NotFound, "PoolLease not found"))?;
         let eff: Effect<PoolEndStatus, MandrillStatus, MandrillRuntimeEnv> =
             removed.lease.discard();
@@ -2423,11 +2470,10 @@ impl EffectConcurrencyState {
     }
 
     pub fn pool_shutdown(&self, rt: &MandrillRuntimeInner, id: u64) -> BridgeResult<()> {
-        let pool_clone = self.pools.with(|m| {
-            m.get(&id)
-                .map(|p| p.pool.clone())
-                .ok_or((MandrillStatus::NotFound, "Pool not found"))
-        })?;
+        let pool_clone = self
+            .pools
+            .get_with(&id, |p| p.pool.clone())
+            .ok_or((MandrillStatus::NotFound, "Pool not found"))?;
         let eff: Effect<PoolEndStatus, MandrillStatus, MandrillRuntimeEnv> = pool_clone.shutdown();
         map_pool_end_exit(
             rt.env
@@ -2438,10 +2484,30 @@ impl EffectConcurrencyState {
     }
 
     pub fn pool_destroy(&self, id: u64) -> BridgeResult<()> {
-        self.pool_leases
-            .with(|m| m.retain(|_, lease| lease.pool_id != id));
-        let removed = self.pools.with(|m| m.remove(&id));
-        removed.map_or(
+        loop {
+            let mut matching = [0u64; 32];
+            let mut count = 0usize;
+            self.pool_leases.with_entries(|entries| {
+                for (lease_id, lease) in entries {
+                    if lease.pool_id == id
+                        && let Some(slot) = matching.get_mut(count)
+                    {
+                        *slot = *lease_id;
+                        count += 1;
+                        if count == matching.len() {
+                            break;
+                        }
+                    }
+                }
+            });
+            if count == 0 {
+                break;
+            }
+            for lease_id in matching.iter().take(count) {
+                let _ = self.pool_leases.remove(lease_id);
+            }
+        }
+        self.pools.remove(&id).map_or(
             Err((MandrillStatus::NotFound, "Pool not found")),
             |entry| {
                 entry.teardown();
@@ -2557,48 +2623,42 @@ fn build_stream_fold_effect(
     rechunk_pool: PreparedChunkPool<u8>,
     fold_pool: PreparedFoldPool<Vec<u8>>,
 ) -> Effect<Vec<u8>, MandrillStatus, MandrillRuntimeEnv> {
-    let slot = MetadataLock::new(Some((input, source_pool, rechunk_pool, fold_pool)));
-    effect_future! {
-        exit_with_context;
-        body: move |_env: Arc<MandrillRuntimeEnv>, _ctx| {
-            let taken = slot.with(Option::take);
-            async move {
-                let Some((bytes, src_pool, dst_pool, sink_pool)) = taken else {
-                    return Exit::Fail(MandrillStatus::Closed);
-                };
-                let src = stream! {
-                    iterable_prepared;
-                    iterable: bytes.into_iter(),
-                    memory: src_pool,
-                    on_capacity: map_memory_status,
-                };
-                let mut rechunked = stream! {
-                    rechunk;
-                    stream: src,
-                    memory: dst_pool,
-                    on_capacity: map_memory_status,
-                };
-                let folded = sink! {
-                    fold_prepared;
-                    stream: &mut rechunked,
-                    memory: &sink_pool,
-                    initial: Vec::<u8>::new,
-                    step: |acc: &mut Vec<u8>, b: u8| {
-                        acc.push(b);
-                        Ok(())
-                    },
-                    on_capacity: map_memory_status,
-                }
-                .await;
-                match folded {
-                    Exit::Success(val) => Exit::Success(val.value().clone()),
-                    Exit::Fail(st) => Exit::Fail(st),
-                    Exit::Interrupted => Exit::Interrupted,
-                    Exit::Die(d) => Exit::Die(d),
-                    Exit::FinalizationFailed(f) => Exit::FinalizationFailed(f),
-                }
+    effect_try_future! {
+        once;
+        body: move |_cancel| async move {
+            let src = stream! {
+                iterable_prepared;
+                iterable: input.into_iter(),
+                memory: source_pool,
+                on_capacity: map_memory_status,
+            };
+            let mut rechunked = stream! {
+                rechunk;
+                stream: src,
+                memory: rechunk_pool,
+                on_capacity: map_memory_status,
+            };
+            let folded = sink! {
+                fold_prepared;
+                stream: &mut rechunked,
+                memory: &fold_pool,
+                initial: Vec::<u8>::new,
+                step: |acc: &mut Vec<u8>, b: u8| {
+                    acc.push(b);
+                    Ok(())
+                },
+                on_capacity: map_memory_status,
+            }
+            .await;
+            match folded {
+                Exit::Success(val) => Ok(val.value().clone()),
+                Exit::Fail(st) => Err(st),
+                Exit::Interrupted => Err(MandrillStatus::Cancelled),
+                Exit::Die(d) => Err(map_defect_status(&d)),
+                Exit::FinalizationFailed(_) => Err(MandrillStatus::InternalDefect),
             }
         },
+        on_error: core::convert::identity,
     }
 }
 
@@ -2682,7 +2742,7 @@ where
         let run_env = Arc::new(PubSubPublishEnv {
             hub,
             cleanup,
-            payload: MetadataLock::new(Some(payload)),
+            payload,
         });
         let inv = effect_prepare! {
             admit;
@@ -2690,7 +2750,7 @@ where
             environment: run_env,
         }
         .map_err(|e| (map_memory_status(e), "PreparedPubSub publish admission refused"))?;
-        let output = run_with_optional_timeout(
+        let output = run_framed_with_optional_timeout(
             env,
             timeout_ms,
             effect_prepare! { run; invocation: inv, },
@@ -2757,7 +2817,7 @@ type ManagedPubSubBundle = (
     PreparedPubSub<Vec<u8>>,
     PreparedCleanupConfig<MandrillStatus>,
     PreparedCancellation,
-    Box<dyn PubSubPublishRunner>,
+    Arc<dyn PubSubPublishRunner>,
     Memory<'static>,
 );
 
@@ -2776,7 +2836,7 @@ fn prepare_managed_pubsub(
                 cleanup |env: &PubSubPublishEnv| { &env.cleanup },
                 on_capacity |e: MemoryError| { map_memory_status(e) },
                 on_error |e: PreparedPubSubError| { map_prep_pubsub_error(&e) },
-                body |env: &PubSubPublishEnv| { env.payload.with(Option::take).unwrap_or_default() },
+                body |env: &PubSubPublishEnv| { env.payload.clone() },
             }?;
             (report.delivered, report.dropped)
         },
@@ -2821,7 +2881,7 @@ fn prepare_managed_pubsub(
         frames: frames,
     }
     .map_err(map_mem)?;
-    Ok((hub, cleanup, cancel, Box::new(ConcretePubSubRunner(run)), prepared.seal()))
+    Ok((hub, cleanup, cancel, Arc::new(ConcretePubSubRunner(run)), prepared.seal()))
 }
 
 struct ConcreteAtomicSwapRunner<F, D: effect::__private::prepared_graph::Description>(
@@ -2843,18 +2903,16 @@ where
         reference: PreparedAtomicRef<Vec<u8>>,
         next: Vec<u8>,
     ) -> BridgeResult<Vec<u8>> {
-        let run_env = Arc::new(AtomicSwapEnv {
-            reference,
-            next: MetadataLock::new(Some(next)),
-        });
+        let run_env = Arc::new(AtomicSwapEnv { reference, next });
         let inv = effect_prepare! {
             admit;
             run: &self.0,
             environment: run_env,
         }
         .map_err(|e| (map_memory_status(e), "PreparedAtomicRef swap admission refused"))?;
-        let output = run_with_optional_timeout(env, 0, effect_prepare! { run; invocation: inv, })
-            .map_err(|st| (st, "PreparedAtomicRef swap stalled"))?;
+        let output =
+            run_framed_with_optional_timeout(env, 0, effect_prepare! { run; invocation: inv, })
+                .map_err(|st| (st, "PreparedAtomicRef swap stalled"))?;
         let leased = output
             .map(|exit| extract_graph_exit(exit, "PreparedAtomicRef swap failed"))
             .map_err(|_| {
@@ -2870,7 +2928,7 @@ where
 
 type ManagedAtomicRefBundle = (
     PreparedAtomicRef<Vec<u8>>,
-    Box<dyn AtomicSwapRunner>,
+    Arc<dyn AtomicSwapRunner>,
     Memory<'static>,
 );
 
@@ -2882,7 +2940,7 @@ fn prepare_managed_atomic_ref(
         graph;
         program: effect! {
             let next = service! {
-                env |env: &AtomicSwapEnv| { env.next.with(Option::take).unwrap_or_default() },
+                env |env: &AtomicSwapEnv| { env.next.clone() },
             }?;
             let prev = effect_ref! {
                 prepared_modify;
@@ -2932,7 +2990,7 @@ fn prepare_managed_atomic_ref(
         frames: frames,
     }
     .map_err(map_mem)?;
-    Ok((reference, Box::new(ConcreteAtomicSwapRunner(run)), prepared.seal()))
+    Ok((reference, Arc::new(ConcreteAtomicSwapRunner(run)), prepared.seal()))
 }
 
 struct ConcreteSyncRefRunner<F, D: effect::__private::prepared_graph::Description>(
@@ -2955,17 +3013,14 @@ where
         next: Vec<u8>,
         timeout_ms: u64,
     ) -> BridgeResult<Vec<u8>> {
-        let run_env = Arc::new(SyncRefUpdateEnv {
-            reference,
-            next: MetadataLock::new(Some(next)),
-        });
+        let run_env = Arc::new(SyncRefUpdateEnv { reference, next });
         let inv = effect_prepare! {
             admit;
             run: &self.0,
             environment: run_env,
         }
         .map_err(|e| (map_memory_status(e), "PreparedSynchronizedRef update admission refused"))?;
-        let output = run_with_optional_timeout(
+        let output = run_framed_with_optional_timeout(
             env,
             timeout_ms,
             effect_prepare! { run; invocation: inv, },
@@ -3013,7 +3068,7 @@ fn compute_sync_ref_demand(
 
 type ManagedSyncRefBundle = (
     PreparedSynchronizedRef<Vec<u8>>,
-    Box<dyn SyncRefUpdateRunner>,
+    Arc<dyn SyncRefUpdateRunner>,
     Memory<'static>,
 );
 
@@ -3027,7 +3082,7 @@ fn prepare_managed_sync_ref(
         graph;
         program: effect! {
             let next = service! {
-                env |env: &SyncRefUpdateEnv| { env.next.with(Option::take).unwrap_or_default() },
+                env |env: &SyncRefUpdateEnv| { env.next.clone() },
             }?;
             let prev = effect_ref! {
                 prepared_synchronized_pure;
@@ -3079,21 +3134,19 @@ fn prepare_managed_sync_ref(
         frames: frames,
     }
     .map_err(map_mem)?;
-    Ok((reference, Box::new(ConcreteSyncRefRunner(run)), prepared.seal()))
+    Ok((reference, Arc::new(ConcreteSyncRefRunner(run)), prepared.seal()))
 }
 
-struct ConcreteSubRefRunner<FR, DR, FS, DS, FU, DU>
+struct ConcreteSubRefRunner<FR, DR, FS, DS>
 where
     DR: effect::__private::prepared_graph::Description,
     DS: effect::__private::prepared_graph::Description,
-    DU: effect::__private::prepared_graph::Description,
 {
     read: effect::__private::prepared_graph::PreparedGraph<FR, DR>,
     set: effect::__private::prepared_graph::PreparedGraph<FS, DS>,
-    sub: effect::__private::prepared_graph::PreparedGraph<FU, DU>,
 }
 
-impl<FR, DR, FS, DS, FU, DU> SubRefOpsRunner for ConcreteSubRefRunner<FR, DR, FS, DS, FU, DU>
+impl<FR, DR, FS, DS> SubRefOpsRunner for ConcreteSubRefRunner<FR, DR, FS, DS>
 where
     FR: Fn() -> DR + Send + Sync + 'static,
     DR: effect::__private::prepared_graph::Description<
@@ -3107,12 +3160,6 @@ where
             Error = MandrillStatus,
             Env = SubRefSetEnv,
         >,
-    FU: Fn() -> DU + Send + Sync + 'static,
-    DU: effect::__private::prepared_graph::Description<
-            Value = (),
-            Error = MandrillStatus,
-            Env = SubRefSubscribeEnv,
-        >,
 {
     fn read(
         &self,
@@ -3125,8 +3172,9 @@ where
             environment: Arc::new(SubRefReadEnv { reference }),
         }
         .map_err(|e| (map_memory_status(e), "PreparedSubscriptionRef read refused"))?;
-        let output = run_with_optional_timeout(env, 0, effect_prepare! { run; invocation: inv, })
-            .map_err(|st| (st, "PreparedSubscriptionRef read stalled"))?;
+        let output =
+            run_framed_with_optional_timeout(env, 0, effect_prepare! { run; invocation: inv, })
+                .map_err(|st| (st, "PreparedSubscriptionRef read stalled"))?;
         let leased = output
             .map(|exit| extract_graph_exit(exit, "PreparedSubscriptionRef read failed"))
             .map_err(|_| {
@@ -3149,11 +3197,11 @@ where
             environment: Arc::new(SubRefSetEnv {
                 reference,
                 cleanup,
-                next: MetadataLock::new(Some(next)),
+                next,
             }),
         }
         .map_err(|e| (map_memory_status(e), "PreparedSubscriptionRef set refused"))?;
-        let output = run_with_optional_timeout(
+        let output = run_framed_with_optional_timeout(
             env,
             timeout_ms,
             effect_prepare! { run; invocation: inv, },
@@ -3167,44 +3215,9 @@ where
         *leased
     }
 
-    fn subscribe(
-        &self,
-        env: &Arc<MandrillRuntimeEnv>,
-        reference: PreparedSubscriptionRef<Vec<u8>>,
-    ) -> BridgeResult<(Vec<u8>, PreparedSubscription<Vec<u8>>)> {
-        let run_env = Arc::new(SubRefSubscribeEnv {
-            reference,
-            out: MetadataLock::new(None),
-        });
-        let inv = effect_prepare! {
-            admit;
-            run: &self.sub,
-            environment: Arc::clone(&run_env),
-        }
-        .map_err(|e| (map_memory_status(e), "PreparedSubscriptionRef subscribe refused"))?;
-        let output = run_with_optional_timeout(env, 0, effect_prepare! { run; invocation: inv, })
-            .map_err(|st| (st, "PreparedSubscriptionRef subscribe stalled"))?;
-        let leased = output
-            .map(|exit| extract_graph_exit(exit, "PreparedSubscriptionRef subscribe failed"))
-            .map_err(|_| {
-                (
-                    MandrillStatus::InternalDefect,
-                    "PreparedSubscriptionRef subscribe output conflict",
-                )
-            })?;
-        let status = *leased;
-        drop(leased);
-        status?;
-        run_env
-            .out
-            .with(Option::take)
-            .ok_or((MandrillStatus::InternalDefect, "subscription snapshot missing"))
-    }
-
     fn close(&self) {
         self.read.close();
         self.set.close();
-        self.sub.close();
     }
 }
 
@@ -3219,7 +3232,7 @@ struct SubRefPlanSpec {
 
 fn sub_ref_region_demand(
     spec: &SubRefPlanSpec,
-    [d0, d1, d2]: [PartitionDemand; 3],
+    [d0, d1]: [PartitionDemand; 2],
 ) -> BridgeResult<PartitionDemand> {
     let map_mem = |e| (map_memory_status(e), "PreparedSubscriptionRef demand refused");
     let srd = PreparedSubscriptionRef::<Vec<u8>>::demand(spec.cap, spec.overflow, spec.phys)
@@ -3230,7 +3243,6 @@ fn sub_ref_region_demand(
     exact_payload_demand(srd.region_bytes, sr_allocs, BASE_ALIGNMENT)
         .and_then(|d| d.checked_add(d0))
         .and_then(|d| d.checked_add(d1))
-        .and_then(|d| d.checked_add(d2))
         .and_then(|d| d.checked_add(prepared_panic_pool_demand(pcfg)?))
         .and_then(|d| {
             d.checked_add(prepared_cleanup_pool_demand::<MandrillStatus>(
@@ -3242,17 +3254,16 @@ fn sub_ref_region_demand(
         .map_err(map_mem)
 }
 
-fn prepare_sub_ref_graphs<FR, DR, FS, DS, FU, DU>(
+fn prepare_sub_ref_graphs<FR, DR, FS, DS>(
     prepared: &PreparedMemory<'static>,
     panics: PreparedPanicPool,
     cleanup: &PreparedCleanupConfig<MandrillStatus>,
     plans: (
         effect::__private::prepared_graph::PreparedGraphPlan<FR, DR>,
         effect::__private::prepared_graph::PreparedGraphPlan<FS, DS>,
-        effect::__private::prepared_graph::PreparedGraphPlan<FU, DU>,
     ),
-    layouts: [(usize, Layout); 3],
-) -> BridgeResult<Box<dyn SubRefOpsRunner>>
+    layouts: [(usize, Layout); 2],
+) -> BridgeResult<Arc<dyn SubRefOpsRunner>>
 where
     FR: Fn() -> DR + Send + Sync + 'static,
     DR: effect::__private::prepared_graph::Description<
@@ -3266,16 +3277,10 @@ where
             Error = MandrillStatus,
             Env = SubRefSetEnv,
         >,
-    FU: Fn() -> DU + Send + Sync + 'static,
-    DU: effect::__private::prepared_graph::Description<
-            Value = (),
-            Error = MandrillStatus,
-            Env = SubRefSubscribeEnv,
-        >,
 {
     let map_mem = |e| (map_memory_status(e), "PreparedSubscriptionRef graph prepare refused");
-    let (read_plan, set_plan, sub_plan) = plans;
-    let [(read_count, read_layout), (set_count, set_layout), (sub_count, sub_layout)] = layouts;
+    let (read_plan, set_plan) = plans;
+    let [(read_count, read_layout), (set_count, set_layout)] = layouts;
     let read_run = effect_prepare! {
         prepare;
         plan: read_plan
@@ -3291,28 +3296,16 @@ where
         prepare;
         plan: set_plan
             .with_cleanup(cleanup.try_clone().map_err(map_mem)?)
-            .with_panic_diagnostics(panics.try_clone().map_err(map_mem)?),
+            .with_panic_diagnostics(panics),
         memory: prepared,
         region: CONC_REGION,
         capacity: 1,
         frames: prepared.frames(CONC_REGION, set_count, set_layout).map_err(map_mem)?,
     }
     .map_err(map_mem)?;
-    let sub_run = effect_prepare! {
-        prepare;
-        plan: sub_plan
-            .with_cleanup(cleanup.try_clone().map_err(map_mem)?)
-            .with_panic_diagnostics(panics),
-        memory: prepared,
-        region: CONC_REGION,
-        capacity: 1,
-        frames: prepared.frames(CONC_REGION, sub_count, sub_layout).map_err(map_mem)?,
-    }
-    .map_err(map_mem)?;
-    Ok(Box::new(ConcreteSubRefRunner {
+    Ok(Arc::new(ConcreteSubRefRunner {
         read: read_run,
         set: set_run,
-        sub: sub_run,
     }))
 }
 
@@ -3340,20 +3333,20 @@ type SubRefCoreBundle = (
     PreparedSubscriptionRef<Vec<u8>>,
 );
 
-type SubRefSpecAndDemands = (SubRefPlanSpec, [PartitionDemand; 3], [(usize, Layout); 3]);
+type SubRefSpecAndDemands = (SubRefPlanSpec, [PartitionDemand; 2], [(usize, Layout); 2]);
 
 type ManagedSubRefBundle = (
     PreparedSubscriptionRef<Vec<u8>>,
     PreparedCleanupConfig<MandrillStatus>,
     PreparedCancellation,
-    Box<dyn SubRefOpsRunner>,
+    Arc<dyn SubRefOpsRunner>,
     Memory<'static>,
 );
 
 fn prepare_sub_ref_core(
     alloc: &RegionAllocator<'static>,
     spec: &SubRefPlanSpec,
-    g_demands: [PartitionDemand; 3],
+    g_demands: [PartitionDemand; 2],
     initial: Vec<u8>,
 ) -> BridgeResult<SubRefCoreBundle> {
     let map_mem = |e| (map_memory_status(e), "PreparedSubscriptionRef prepare refused");
@@ -3380,18 +3373,17 @@ fn build_sub_ref_spec_and_demands(
     cap: NonZeroUsize,
     overflow: PubSubOverflow,
     subscribers: usize,
-    demands: &[GraphDemandInfo; 3],
+    demands: &[GraphDemandInfo; 2],
 ) -> BridgeResult<SubRefSpecAndDemands> {
     let map_mem = |e| (map_memory_status(e), "PreparedSubscriptionRef demand refused");
-    let [dr, ds, du] = demands;
+    let [dr, ds] = demands;
     let phys = sub_ref_capacity(cap, subscribers)?;
     let spec = SubRefPlanSpec {
         cap,
         overflow,
         phys,
-        panic_slots: dr.panic_sites + ds.panic_sites + du.panic_sites + phys.publishers,
-        cleanup_count: (dr.cleanup_sites + ds.cleanup_sites + du.cleanup_sites + phys.publishers)
-            .max(4),
+        panic_slots: dr.panic_sites + ds.panic_sites + phys.publishers,
+        cleanup_count: (dr.cleanup_sites + ds.cleanup_sites + phys.publishers).max(4),
         listeners: subscribers.saturating_mul(2).saturating_add(2),
     };
     let g_demands = [
@@ -3399,13 +3391,10 @@ fn build_sub_ref_spec_and_demands(
             .map_err(map_mem)?,
         graph_demand_for(ds.record_payload, ds.frames_per_run, ds.frame_layout, 1)
             .map_err(map_mem)?,
-        graph_demand_for(du.record_payload, du.frames_per_run, du.frame_layout, 1)
-            .map_err(map_mem)?,
     ];
     let layouts = [
         (dr.frames_per_run, dr.frame_layout),
         (ds.frames_per_run, ds.frame_layout),
-        (du.frames_per_run, du.frame_layout),
     ];
     Ok((spec, g_demands, layouts))
 }
@@ -3464,46 +3453,22 @@ fn prepare_managed_sub_ref(
                 cleanup |env: &SubRefSetEnv| { &env.cleanup },
                 on_capacity |e: MemoryError| { map_memory_status(e) },
                 on_error |e: PreparedPubSubError| { map_prep_pubsub_error(&e) },
-                body |env: &SubRefSetEnv| { env.next.with(Option::take).unwrap_or_default() },
+                body |env: &SubRefSetEnv| { env.next.clone() },
             }?;
             (report.delivered, report.dropped)
-        },
-        contract: contract,
-    };
-    let sub_plan = effect_prepare! {
-        graph;
-        program: effect! {
-            let snap = effect_ref! {
-                prepared_subscription_snapshot;
-                reference |env: &SubRefSubscribeEnv| { &env.reference },
-                on_error |e: PreparedPubSubError| { map_prep_pubsub_error(&e) },
-            }?;
-            let () = service! {
-                env |env: &SubRefSubscribeEnv| {
-                    let bytes = (*snap.current).clone();
-                    env.out.with(|slot| *slot = Some((bytes, snap.changes)));
-                },
-            }?;
-            ()
         },
         contract: contract,
     };
     let raw_demands = [
         to_graph_demand_info(&read_plan, 1)?,
         to_graph_demand_info(&set_plan, 1)?,
-        to_graph_demand_info(&sub_plan, 1)?,
     ];
     let (spec, g_demands, layouts) =
         build_sub_ref_spec_and_demands(cap, overflow, subscribers, &raw_demands)?;
     let (prepared, panics, cleanup, cancel, reference) =
         prepare_sub_ref_core(alloc, &spec, g_demands, initial)?;
-    let runner = prepare_sub_ref_graphs(
-        &prepared,
-        panics,
-        &cleanup,
-        (read_plan, set_plan, sub_plan),
-        layouts,
-    )?;
+    let runner =
+        prepare_sub_ref_graphs(&prepared, panics, &cleanup, (read_plan, set_plan), layouts)?;
     Ok((reference, cleanup, cancel, runner, prepared.seal()))
 }
 
@@ -3520,7 +3485,7 @@ const POOL_SCOPE_PANIC_CFG: PreparedPanicConfig = PreparedPanicConfig {
 
 struct PoolScopeParts {
     construction: EffectConstruction<MandrillRuntimeEnv, MandrillStatus>,
-    execution: PreparedScopedExecution<MandrillStatus>,
+    scope_owner: PreparedScopeOwner<MandrillStatus>,
     run_frames: RunFrames,
 }
 
@@ -3556,7 +3521,7 @@ fn prepare_pool_region_and_scope(
     let layout = layout_envelope(&[base_layout, run_frames_work_layout().map_err(map_mem)?])
         .map_err(map_mem)?;
     let scope_demand = POOL_SCOPE_LIMITS
-        .pool_demand::<MandrillStatus>(2)
+        .pool_demand::<MandrillStatus>(1)
         .map_err(map_mem)?;
     let total_demand = pool_demand
         .checked_add(frame_pool_demand(16, layout).map_err(map_mem)?)
@@ -3610,21 +3575,14 @@ fn prepare_pool_scope_parts(
     );
     let panics =
         PreparedPanicPool::prepare(mem, CONC_REGION, POOL_SCOPE_PANIC_CFG).map_err(map_mem)?;
-    let scope_pool = effect_scope! {
-        prepare_pool;
+    let scope_owner = effect_scope! {
+        prepare;
         memory: mem,
         metadata: CONC_REGION,
-        scopes: 2,
         limits: POOL_SCOPE_LIMITS,
         callbacks: mem.frames(CONC_REGION, 16, layout).map_err(map_mem)?,
         cleanup: cleanup,
         panic_diagnostics: panics,
-    }
-    .map_err(map_mem)?;
-    let execution = effect_scope! {
-        prepare_execution;
-        scopes: &scope_pool,
-        frames: &run_frames,
     }
     .map_err(map_mem)?;
     let construction = effect! {
@@ -3635,7 +3593,7 @@ fn prepare_pool_scope_parts(
     .map_err(map_mem)?;
     Ok(PoolScopeParts {
         construction,
-        execution,
+        scope_owner,
         run_frames,
     })
 }
@@ -3644,23 +3602,40 @@ fn pool_dispose_entry(_val: u64) -> Effect<(), MandrillStatus, MandrillRuntimeEn
     effect_sync! { body: || (), }
 }
 
-fn build_pool_scope_effect(
+struct PoolScopeArgs {
     storage: PreparedPoolStorage<MandrillStatus>,
-    construction: &EffectConstruction<MandrillRuntimeEnv, MandrillStatus>,
-    execution: &PreparedScopedExecution<MandrillStatus>,
+    construction: EffectConstruction<MandrillRuntimeEnv, MandrillStatus>,
+    scope_owner: PreparedScopeOwner<MandrillStatus>,
     idle_ttl: Option<Duration>,
     ready_ok: Deferred<(Pool<u64, MandrillStatus>, Scope<MandrillStatus>), MandrillStatus>,
     close_wait: Cancellation,
     env_for_task: Arc<MandrillRuntimeEnv>,
-) -> Effect<(), MandrillStatus, MandrillRuntimeEnv> {
-    let storage_slot = MetadataLock::new(Some(storage));
+}
+
+fn build_pool_scope_effect(
+    args: PoolScopeArgs,
+) -> BridgeResult<Effect<(), MandrillStatus, MandrillRuntimeEnv>> {
+    let PoolScopeArgs {
+        storage,
+        construction,
+        scope_owner,
+        idle_ttl,
+        ready_ok,
+        close_wait,
+        env_for_task,
+    } = args;
     let next_token = Arc::new(AtomicU64::new(1));
     effect_scope! {
-        storage: construction,
-        execution: execution,
-        body: move |scope| {
-            let Some(pool_storage) = storage_slot.with(Option::take) else {
-                return effect_fail! { error: MandrillStatus::Closed };
+        prepared;
+        owner: scope_owner,
+        body: move |prepared_scope| {
+            let scope = match effect_scope! {
+                from_prepared;
+                scope: prepared_scope,
+                storage: &construction,
+            } {
+                Ok(s) => s,
+                Err(mem) => return effect_fail! { error: map_memory_status(mem) },
             };
             let scope_for_pool = match scope.try_clone() {
                 Ok(s) => s,
@@ -3670,27 +3645,24 @@ fn build_pool_scope_effect(
                 Ok(s) => s,
                 Err(mem) => return effect_fail! { error: map_memory_status(mem) },
             };
-            let tok = Arc::clone(&next_token);
             let create_eff: Effect<u64, MandrillStatus, MandrillRuntimeEnv> = effect_sync! {
-                body: move || tok.fetch_add(1, Ordering::Relaxed),
+                body: move || next_token.fetch_add(1, Ordering::Relaxed),
             };
             let open_pool_eff = pool! {
                 scope: scope_for_pool,
-                memory: pool_storage,
+                memory: storage,
                 idle_ttl: idle_ttl,
                 create: create_eff,
                 validate: |_val: &u64| effect_sync! { body: || true, },
                 dispose: pool_dispose_entry,
             };
-            let ready_pub = ready_ok.clone();
-            let env_pub = Arc::clone(&env_for_task);
             let cw_outer = close_wait.try_clone().ok();
             effect! {
                 bind;
                 program: open_pool_eff,
                 body: move |created| {
-                    let ready_inner = ready_pub.clone();
-                    let env_inner = Arc::clone(&env_pub);
+                    let ready_inner = ready_ok.clone();
+                    let env_inner = Arc::clone(&env_for_task);
                     let caller_scope = scope_for_caller.try_clone();
                     let cw = cw_outer.as_ref().and_then(|c| c.try_clone().ok());
                     effect_future! {
@@ -3722,6 +3694,7 @@ fn build_pool_scope_effect(
             }
         },
     }
+    .map_err(|e| (map_memory_status(e), "Pool scope admission refused"))
 }
 
 type SpawnedPoolBundle = (
@@ -3748,15 +3721,15 @@ fn spawn_managed_pool(
         .try_clone()
         .map_err(|e| (map_memory_status(e), "Pool close Cancellation clone refused"))?;
     let task_frames = scope_parts.run_frames;
-    let scope_prog = build_pool_scope_effect(
+    let scope_prog = build_pool_scope_effect(PoolScopeArgs {
         storage,
-        &scope_parts.construction,
-        &scope_parts.execution,
+        construction: scope_parts.construction,
+        scope_owner: scope_parts.scope_owner,
         idle_ttl,
-        ready.clone(),
+        ready_ok: ready.clone(),
         close_wait,
-        Arc::clone(&rt.env),
-    );
+        env_for_task: Arc::clone(&rt.env),
+    })?;
     let env_run = Arc::clone(&rt.env);
     let env_for_err = Arc::clone(&rt.env);
     let env_for_done = Arc::clone(&rt.env);
@@ -3797,16 +3770,48 @@ fn spawn_managed_pool(
         };
         let _ = env_for_err.complete_deferred_now(&ready_err, Exit::Fail(err_st));
     });
+    await_managed_pool_ready(rt, &ready, close_signal, done)
+}
+
+type PoolReadyEffect = Effect<
+    Exit<(Pool<u64, MandrillStatus>, Scope<MandrillStatus>), MandrillStatus>,
+    MandrillStatus,
+    MandrillRuntimeEnv,
+>;
+
+fn await_managed_pool_ready(
+    rt: &MandrillRuntimeInner,
+    ready: &Deferred<(Pool<u64, MandrillStatus>, Scope<MandrillStatus>), MandrillStatus>,
+    close_signal: Cancellation,
+    done: Deferred<(), ()>,
+) -> BridgeResult<SpawnedPoolBundle> {
     let wait_cancel = rt
         .env
         .cancellation
         .try_clone()
         .map_err(|e| (map_memory_status(e), "Pool ready wait Cancellation refused"))?;
+    let sleep = rt
+        .env
+        .prepared_clock
+        .reserve_sleep(Duration::from_millis(u64::from(
+            rt.env.policy.teardown_drain_timeout_ms,
+        )))
+        .map_err(|e| (map_clock_err(&e), "Pool ready timeout sleep refused"))?;
     let env_wait = Arc::clone(&rt.env);
-    let ready_exit = run_with_optional_timeout(&rt.env, 5_000, async move {
-        env_wait.await_deferred(&ready, wait_cancel).await
-    })
-    .map_err(|st| (st, "Pool creation timed out"))?;
+    let ready_wait = ready.clone();
+    let ready_eff: PoolReadyEffect = effect_try_future! {
+        once;
+        body: move |cancel| async move {
+            await_with_prepared_timeout(
+                env_wait.await_deferred(&ready_wait, wait_cancel),
+                sleep,
+                cancel,
+            )
+            .await
+        },
+        on_error: core::convert::identity,
+    };
+    let ready_exit = rt.run_sync_effect(&ready_eff, "Pool creation timed out")?;
     match ready_exit {
         Exit::Success((p, s)) => Ok((p, s, close_signal, done)),
         Exit::Fail(st) => Err((st, "Pool creation failed")),

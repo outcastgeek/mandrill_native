@@ -473,6 +473,7 @@
                                 ((and telemetry-budgeted-p env-rust-log (plusp (length env-rust-log))) env-rust-log)
                                 (t nil)))
               (has-trace-ring (not (null (member "--trace-event-ring" rest-args :test #'string=))))
+              (has-no-trace-ring (not (null (member "--no-trace-event-ring" rest-args :test #'string=))))
               (has-console-logs (not (null (member "--console-logs" rest-args :test #'string=))))
               (has-no-console-logs (not (null (member "--no-console-logs" rest-args :test #'string=))))
               (log-format-raw (%find-flag-value rest-args "--log-format"))
@@ -505,7 +506,9 @@
                     (append
                      (when max-conns-raw (list :max-connections (parse-integer max-conns-raw)))
                      (when eff-log-filter (list :log-filter eff-log-filter))
-                     (when has-trace-ring (list :trace-event-ring t))
+                     (cond
+                       (has-trace-ring    (list :trace-event-ring t))
+                       (has-no-trace-ring (list :trace-event-ring nil)))
                      (cond
                        (has-console-logs    (list :console-logs t))
                        (has-no-console-logs (list :console-logs nil))

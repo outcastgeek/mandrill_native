@@ -296,7 +296,14 @@ impl LiveEventLog {
         let entries = read.entries();
         let count_u32 = u32::try_from(entries.len())
             .map_err(|_| (MandrillStatus::InternalDefect, "read count overflow"))?;
-        let mut out = Vec::new();
+        let total_bytes = entries.iter().try_fold(4_usize, |acc, entry| {
+            acc.checked_add(16)
+                .and_then(|n| n.checked_add(entry.header.tag.as_str().len()))
+                .and_then(|n| n.checked_add(entry.payload.as_ref().len()))
+        });
+        let total_bytes = total_bytes
+            .ok_or((MandrillStatus::InternalDefect, "eventlog packed length overflow"))?;
+        let mut out = Vec::with_capacity(total_bytes);
         out.extend_from_slice(&count_u32.to_le_bytes());
         for entry in entries {
             let tag_bytes = entry.header.tag.as_str().as_bytes();

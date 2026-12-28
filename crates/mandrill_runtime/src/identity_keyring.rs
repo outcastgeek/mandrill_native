@@ -2,9 +2,13 @@
 //! ticket/token providers, passkey/external policies, and full `MandrillNativeComponents`.
 
 use crate::abi::{MandrillIdentityKeyringStatus, MandrillStatus};
+use crate::event_ring::StackFmt;
 use crate::identity_config::{
     base64_std_encode, base64_url_decode, base64_url_encode, map_record_error,
 };
+use crate::runtime::MandrillRuntimeEnv;
+use core::fmt::Write as _;
+use effect::{Effect, effect_try_future, memory_write};
 use effect_server_identity::authority::IdentityClock;
 use effect_server_identity::capabilities::{NativeBackend, StorageBound, StorageConfiguration};
 use effect_server_identity::components::{
@@ -69,7 +73,6 @@ use effect_server_identity::presets::{
 use effect_server_identity::store::components::{KeyDocument, KeyRepository, KeyRingSnapshot};
 use effect_server_identity::store::records::{RecordCodec, RecordError, RecordPolicy};
 use effect_server_identity::{IdentityError, SqlxIdentityStore};
-use std::fmt::Write as _;
 use std::num::{NonZeroU16, NonZeroU64, NonZeroUsize};
 use std::sync::Arc;
 use std::time::Duration as StdDuration;
@@ -719,29 +722,69 @@ pub fn open_key_repository(backend: SqlxIdentityStore) -> Result<SharedKeyReposi
     )))
 }
 
+const KEYRING_XML_STACK_CAP: usize = 8192;
+
+struct XmlEscaped<'a>(&'a str);
+
+impl core::fmt::Display for XmlEscaped<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        if self.0.as_bytes().contains(&0) {
+            return Err(core::fmt::Error);
+        }
+        for ch in self.0.chars() {
+            match ch {
+                '&' => f.write_str("&amp;")?,
+                '<' => f.write_str("&lt;")?,
+                '>' => f.write_str("&gt;")?,
+                '"' => f.write_str("&quot;")?,
+                '\'' => f.write_str("&#39;")?,
+                other => f.write_char(other)?,
+            }
+        }
+        Ok(())
+    }
+}
+
 fn format_rfc3339(dt: OffsetDateTime) -> Result<String, MandrillStatus> {
     dt.format(&Rfc3339).map_err(|_| MandrillStatus::InternalDefect)
 }
 
-fn append_key_xml(
-    out: &mut String,
+fn append_key_xml<const N: usize>(
+    out: &mut StackFmt<N>,
     id: &str,
     creation: &str,
     activation: &str,
     expiration: &str,
     master_key_b64: &str,
-) {
-    let _ = write!(
-        out,
-        r#"<key id="{id}" version="1"><creationDate>{creation}</creationDate><activationDate>{activation}</activationDate><expirationDate>{expiration}</expirationDate><descriptor deserializerType="AuthenticatedEncryptorDescriptorDeserializer"><descriptor><encryption algorithm="AES_256_CBC"/><validation algorithm="HMACSHA256"/><masterKey><value>{master_key_b64}</value></masterKey></descriptor></descriptor></key>"#
-    );
+) -> Result<(), MandrillStatus> {
+    memory_write! {
+        into: *out,
+        format: format_args!(
+            r#"<key id="{}" version="1"><creationDate>{}</creationDate><activationDate>{}</activationDate><expirationDate>{}</expirationDate><descriptor deserializerType="AuthenticatedEncryptorDescriptorDeserializer"><descriptor><encryption algorithm="AES_256_CBC"/><validation algorithm="HMACSHA256"/><masterKey><value>{}</value></masterKey></descriptor></descriptor></key>"#,
+            XmlEscaped(id),
+            XmlEscaped(creation),
+            XmlEscaped(activation),
+            XmlEscaped(expiration),
+            XmlEscaped(master_key_b64),
+        ),
+    }
+    .map_err(|_| MandrillStatus::InvalidArg)
 }
 
-fn append_revocation_xml(out: &mut String, id: &str, revoked_at: &str) {
-    let _ = write!(
-        out,
-        r#"<revocation version="1"><revocationDate>{revoked_at}</revocationDate><key id="{id}"/></revocation>"#
-    );
+fn append_revocation_xml<const N: usize>(
+    out: &mut StackFmt<N>,
+    id: &str,
+    revoked_at: &str,
+) -> Result<(), MandrillStatus> {
+    memory_write! {
+        into: *out,
+        format: format_args!(
+            r#"<revocation version="1"><revocationDate>{}</revocationDate><key id="{}"/></revocation>"#,
+            XmlEscaped(revoked_at),
+            XmlEscaped(id),
+        ),
+    }
+    .map_err(|_| MandrillStatus::InvalidArg)
 }
 
 fn render_keyring_xml(
@@ -751,7 +794,12 @@ fn render_keyring_xml(
     new_key: Option<(&str, &[u8], OffsetDateTime)>,
     now: OffsetDateTime,
 ) -> Result<String, MandrillStatus> {
-    let mut xml = String::from("<repository>");
+    let mut xml = StackFmt::<KEYRING_XML_STACK_CAP>::new();
+    memory_write! {
+        into: xml,
+        format: format_args!("<repository>"),
+    }
+    .map_err(|_| MandrillStatus::InternalDefect)?;
     let now_rfc = format_rfc3339(now)?;
     let demote_exp = demote_active_at
         .map(|t| format_rfc3339(t - Duration::seconds(1)))
@@ -771,7 +819,7 @@ fn render_keyring_xml(
             |exp| Ok(exp.to_owned()),
         )?;
         let mk_b64 = base64_std_encode(&key.descriptor.master_key);
-        append_key_xml(&mut xml, &id_str, &creation, &activation, &expiration, &mk_b64);
+        append_key_xml(&mut xml, &id_str, &creation, &activation, &expiration, &mk_b64)?;
         if key.is_revoked || revoke_id.is_some_and(|r| r == id_str) {
             revoked_ids.push(id_str);
         }
@@ -780,117 +828,179 @@ fn render_keyring_xml(
         let created = format_rfc3339(ts - Duration::seconds(1))?;
         let expires = format_rfc3339(ts + Duration::days(KEYRING_LIFETIME_DAYS))?;
         let mk_b64 = base64_std_encode(raw_key);
-        append_key_xml(&mut xml, new_id, &created, &created, &expires, &mk_b64);
+        append_key_xml(&mut xml, new_id, &created, &created, &expires, &mk_b64)?;
     }
     for rid in &revoked_ids {
-        append_revocation_xml(&mut xml, rid, &now_rfc);
+        append_revocation_xml(&mut xml, rid, &now_rfc)?;
     }
-    xml.push_str("</repository>");
-    Ok(xml)
+    memory_write! {
+        into: xml,
+        format: format_args!("</repository>"),
+    }
+    .map_err(|_| MandrillStatus::InternalDefect)?;
+    let rendered = xml.as_str();
+    if !rendered.ends_with("</repository>") {
+        return Err(MandrillStatus::MemoryUnderbudget);
+    }
+    Ok(rendered.to_owned())
 }
 
-/// Reload persisted keyring from SQL if present, or bootstrap & persist initial active key.
-pub async fn bootstrap_or_reload_keyring(
-    repo: &KeyRepository,
-    seed_key: &[u8],
-) -> Result<KeyRingSnapshot, MandrillStatus> {
-    let now = OffsetDateTime::now_utc();
-    match repo.reload(now).await {
-        Ok(snap) => Ok(snap),
-        Err(RecordError::Conflict) => {
+/// Lazy `Effect` reloading persisted keyring from SQL if present, or bootstrapping & persisting initial active key.
+pub fn bootstrap_or_reload_keyring_effect(
+    repo: SharedKeyRepository,
+    seed_key: Vec<u8>,
+) -> Effect<KeyRingSnapshot, MandrillStatus, MandrillRuntimeEnv> {
+    effect_try_future! {
+        once;
+        body: move |_cancel| async move {
+            let now = OffsetDateTime::now_utc();
+            match repo.repo().reload(now).await {
+                Ok(snap) => Ok(snap),
+                Err(RecordError::Conflict) => {
+                    let new_id = UserId::new().to_string();
+                    let xml = render_keyring_xml(
+                        &[],
+                        None,
+                        None,
+                        Some((&new_id, &seed_key, now)),
+                        now,
+                    )?;
+                    let doc = KeyDocument::parse(xml).map_err(|_| MandrillStatus::InternalDefect)?;
+                    repo.repo()
+                        .persist(None, doc)
+                        .await
+                        .map_err(|e| map_record_error(&e))
+                }
+                Err(other) => Err(map_record_error(&other)),
+            }
+        },
+        on_error: core::convert::identity,
+    }
+}
+
+/// Lazy `Effect` demoting active keys to `DecryptOnly` and generating & persisting a new CSPRNG `Active` key.
+pub fn rotate_keyring_effect(
+    repo: SharedKeyRepository,
+) -> Effect<String, MandrillStatus, MandrillRuntimeEnv> {
+    effect_try_future! {
+        once;
+        body: move |_cancel| async move {
+            let now = OffsetDateTime::now_utc();
+            let snap = repo
+                .repo()
+                .reload(now)
+                .await
+                .map_err(|e| map_record_error(&e))?;
+            let prev_rev = snap.revision();
+            let ring = snap.key_ring().map_err(|_| MandrillStatus::InternalDefect)?;
             let new_id = UserId::new().to_string();
-            let xml = render_keyring_xml(&[], None, None, Some((&new_id, seed_key, now)), now)?;
+            let mut raw_key = [0_u8; 64];
+            OsRandomBytes
+                .fill_bytes(&mut raw_key)
+                .map_err(|_| MandrillStatus::InternalDefect)?;
+            let xml = render_keyring_xml(
+                ring.keys(),
+                Some(now),
+                None,
+                Some((&new_id, &raw_key, now)),
+                now,
+            );
+            scrub_bytes(&mut raw_key);
+            let doc = KeyDocument::parse(xml?).map_err(|_| MandrillStatus::InternalDefect)?;
+            let _ = repo
+                .repo()
+                .persist(Some(prev_rev), doc)
+                .await
+                .map_err(|e| map_record_error(&e))?;
+            Ok(new_id)
+        },
+        on_error: core::convert::identity,
+    }
+}
+
+/// Lazy `Effect` transitioning `key_id` to terminal `Revoked` state in durable SQL `KeyRepository`.
+pub fn revoke_keyring_key_effect(
+    repo: SharedKeyRepository,
+    key_id: String,
+) -> Effect<(), MandrillStatus, MandrillRuntimeEnv> {
+    effect_try_future! {
+        once;
+        body: move |_cancel| async move {
+            let target_uuid = UserId::parse(&key_id)
+                .map_err(|_| MandrillStatus::InvalidArg)?
+                .as_uuid();
+            let target_str = target_uuid.to_string();
+            let now = OffsetDateTime::now_utc();
+            let snap = repo
+                .repo()
+                .reload(now)
+                .await
+                .map_err(|e| map_record_error(&e))?;
+            let prev_rev = snap.revision();
+            let ring = snap.key_ring().map_err(|_| MandrillStatus::InternalDefect)?;
+            if !ring.keys().iter().any(|k| k.id == target_uuid) {
+                return Err(MandrillStatus::NotFound);
+            }
+            let xml = render_keyring_xml(ring.keys(), None, Some(&target_str), None, now)?;
             let doc = KeyDocument::parse(xml).map_err(|_| MandrillStatus::InternalDefect)?;
-            repo.persist(None, doc).await.map_err(|e| map_record_error(&e))
-        }
-        Err(other) => Err(map_record_error(&other)),
+            let _ = repo
+                .repo()
+                .persist(Some(prev_rev), doc)
+                .await
+                .map_err(|e| map_record_error(&e))?;
+            Ok(())
+        },
+        on_error: core::convert::identity,
     }
 }
 
-/// Demote active keys to `DecryptOnly`, generate & persist a new CSPRNG `Active` key.
-pub async fn rotate_keyring(repo: &KeyRepository) -> Result<String, MandrillStatus> {
-    let now = OffsetDateTime::now_utc();
-    let snap = repo.reload(now).await.map_err(|e| map_record_error(&e))?;
-    let prev_rev = snap.revision();
-    let ring = snap.key_ring().map_err(|_| MandrillStatus::InternalDefect)?;
-    let new_id = UserId::new().to_string();
-    let mut raw_key = [0_u8; 64];
-    OsRandomBytes
-        .fill_bytes(&mut raw_key)
-        .map_err(|_| MandrillStatus::InternalDefect)?;
-    let xml = render_keyring_xml(
-        ring.keys(),
-        Some(now),
-        None,
-        Some((&new_id, &raw_key, now)),
-        now,
-    );
-    scrub_bytes(&mut raw_key);
-    let doc = KeyDocument::parse(xml?).map_err(|_| MandrillStatus::InternalDefect)?;
-    let _ = repo
-        .persist(Some(prev_rev), doc)
-        .await
-        .map_err(|e| map_record_error(&e))?;
-    Ok(new_id)
-}
-
-/// Transition `key_id` to terminal `Revoked` state in durable SQL `KeyRepository`.
-pub async fn revoke_keyring_key(repo: &KeyRepository, key_id: &str) -> Result<(), MandrillStatus> {
-    let target_uuid = UserId::parse(key_id)
-        .map_err(|_| MandrillStatus::InvalidArg)?
-        .as_uuid();
-    let target_str = target_uuid.to_string();
-    let now = OffsetDateTime::now_utc();
-    let snap = repo.reload(now).await.map_err(|e| map_record_error(&e))?;
-    let prev_rev = snap.revision();
-    let ring = snap.key_ring().map_err(|_| MandrillStatus::InternalDefect)?;
-    if !ring.keys().iter().any(|k| k.id == target_uuid) {
-        return Err(MandrillStatus::NotFound);
+/// Lazy `Effect` inspecting durable keyring status (active key ID, counts by state, total rotations).
+pub fn status_keyring_effect(
+    repo: SharedKeyRepository,
+) -> Effect<MandrillIdentityKeyringStatus, MandrillStatus, MandrillRuntimeEnv> {
+    effect_try_future! {
+        once;
+        body: move |_cancel| async move {
+            let now = OffsetDateTime::now_utc();
+            let snap = repo
+                .repo()
+                .reload(now)
+                .await
+                .map_err(|e| map_record_error(&e))?;
+            let ring = snap.key_ring().map_err(|_| MandrillStatus::InternalDefect)?;
+            let mut out = MandrillIdentityKeyringStatus::empty();
+            let mut active_count: u32 = 0;
+            let mut decrypt_only_count: u32 = 0;
+            let mut revoked_count: u32 = 0;
+            for key in ring.keys() {
+                if key.is_revoked {
+                    revoked_count = revoked_count.saturating_add(1);
+                } else if key.is_active_at(now) {
+                    active_count = active_count.saturating_add(1);
+                } else {
+                    decrypt_only_count = decrypt_only_count.saturating_add(1);
+                }
+            }
+            if let Ok(active_key) = ring.default_key(now) {
+                let id_str = active_key.id.to_string();
+                let id_bytes = id_str.as_bytes();
+                let copy_len = id_bytes.len().min(out.active_key_id.len());
+                if let (Some(dst), Some(src)) =
+                    (out.active_key_id.get_mut(..copy_len), id_bytes.get(..copy_len))
+                {
+                    dst.copy_from_slice(src);
+                    out.active_key_id_len = u32::try_from(copy_len).unwrap_or(0);
+                }
+            }
+            out.active_count = active_count;
+            out.decrypt_only_count = decrypt_only_count;
+            out.revoked_count = revoked_count;
+            out.total_rotations =
+                u64::try_from(ring.keys().len().saturating_sub(1)).unwrap_or(0);
+            Ok(out)
+        },
+        on_error: core::convert::identity,
     }
-    let xml = render_keyring_xml(ring.keys(), None, Some(&target_str), None, now)?;
-    let doc = KeyDocument::parse(xml).map_err(|_| MandrillStatus::InternalDefect)?;
-    let _ = repo
-        .persist(Some(prev_rev), doc)
-        .await
-        .map_err(|e| map_record_error(&e))?;
-    Ok(())
-}
-
-/// Inspect durable keyring status (active key ID, counts by state, total rotations).
-pub async fn status_keyring(
-    repo: &KeyRepository,
-) -> Result<MandrillIdentityKeyringStatus, MandrillStatus> {
-    let now = OffsetDateTime::now_utc();
-    let snap = repo.reload(now).await.map_err(|e| map_record_error(&e))?;
-    let ring = snap.key_ring().map_err(|_| MandrillStatus::InternalDefect)?;
-    let mut out = MandrillIdentityKeyringStatus::empty();
-    let mut active_count: u32 = 0;
-    let mut decrypt_only_count: u32 = 0;
-    let mut revoked_count: u32 = 0;
-    for key in ring.keys() {
-        if key.is_revoked {
-            revoked_count = revoked_count.saturating_add(1);
-        } else if key.is_active_at(now) {
-            active_count = active_count.saturating_add(1);
-        } else {
-            decrypt_only_count = decrypt_only_count.saturating_add(1);
-        }
-    }
-    if let Ok(active_key) = ring.default_key(now) {
-        let id_str = active_key.id.to_string();
-        let id_bytes = id_str.as_bytes();
-        let copy_len = id_bytes.len().min(out.active_key_id.len());
-        if let (Some(dst), Some(src)) = (out.active_key_id.get_mut(..copy_len), id_bytes.get(..copy_len))
-        {
-            dst.copy_from_slice(src);
-            out.active_key_id_len = u32::try_from(copy_len).unwrap_or(0);
-        }
-    }
-    out.active_count = active_count;
-    out.decrypt_only_count = decrypt_only_count;
-    out.revoked_count = revoked_count;
-    out.total_rotations = u64::try_from(ring.keys().len().saturating_sub(1)).unwrap_or(0);
-    Ok(out)
 }
 
 /// Encrypt `plaintext` strictly under the newest `Active` key in `DataProtectionKeyRing`.

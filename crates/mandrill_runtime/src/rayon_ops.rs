@@ -5,17 +5,20 @@
 //! and uses `effect_server_web::native::zstd` (pinned `with-rust-allocator` for `ProgramAllocator`).
 
 use crate::abi::{MandrillEvent, MandrillEventKind, MandrillRayonJobKind, MandrillStatus};
+use crate::event_ring::EventRing;
 use crate::ffi::{BridgeResult, map_memory_status};
 use crate::memory::{BASE_ALIGNMENT, REGION_RAYON, prepare_subregion_exact_bytes};
-use crate::runtime::{MandrillRuntimeInner, OpEnv};
+use crate::runtime::{MandrillRuntimeEnv, MandrillRuntimeInner, OpEnv};
+use crate::tokio_ops::{await_with_prepared_timeout, map_clock_err};
 use effect::memory::{FramePool, MemoryError, MemoryPolicy, PreparedMemory, RegionId};
 use effect::prepared_provider::{
-    PreparedCancellation, PreparedDiagnosticLease, ProviderBudget, ProviderDiagnostic,
-    ProviderDiagnosticSinkLease, ProviderNativeEnvelope, ProviderRefusal, ProviderSettlement,
-    ProviderStartupError, ProviderWorkingSet,
+    PreparedCancellation, PreparedDiagnosticLease, PreparedReceipt, ProviderBudget,
+    ProviderDiagnostic, ProviderDiagnosticSinkLease, ProviderNativeEnvelope, ProviderRefusal,
+    ProviderSettlement, ProviderStartupError, ProviderWorkingSet,
 };
-use effect::{Cancellation, Effect, Exit, effect_try_cpu};
+use effect::{Cancellation, Effect, Exit, effect_try_cpu, effect_try_future};
 use effect_rayon::RayonCpu;
+use effect_server::native::http::HeaderValue;
 use effect_server::partition_demand::frame_pool_demand;
 use effect_server_web::native::zstd;
 use effect_server_web::native::zstd::zstd_safe::{
@@ -134,14 +137,25 @@ fn validate_zstd_level(level: i32) -> BridgeResult<()> {
     Ok(())
 }
 
+struct SingleHeader(Option<HeaderValue>);
+
+impl Extend<HeaderValue> for SingleHeader {
+    fn extend<T: IntoIterator<Item = HeaderValue>>(&mut self, iter: T) {
+        if self.0.is_none() {
+            self.0 = iter.into_iter().next();
+        }
+    }
+}
+
 /// Compute raw 32-byte SHA-256 digest via `effect_server_web::security::compute_strong_etag`.
 pub fn sha256_digest(bytes: &[u8]) -> Result<[u8; 32], MandrillStatus> {
     use effect_server::native::headers::Header;
     let etag = compute_strong_etag(bytes).map_err(|_| MandrillStatus::InternalDefect)?;
-    let mut encoded = Vec::with_capacity(1);
+    let mut encoded = SingleHeader(None);
     etag.encode(&mut encoded);
     let raw = encoded
-        .first()
+        .0
+        .as_ref()
         .and_then(|v| v.to_str().ok())
         .ok_or(MandrillStatus::InternalDefect)?;
     let hex = raw.trim_start_matches("W/").trim_matches('"');
@@ -234,20 +248,36 @@ fn zstd_decompress_bounded(
     Ok(out)
 }
 
+enum RayonOutput {
+    Digest([u8; 32]),
+    Bytes(Vec<u8>),
+}
+
+impl RayonOutput {
+    const fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Digest(digest) => digest.as_slice(),
+            Self::Bytes(bytes) => bytes.as_slice(),
+        }
+    }
+}
+
 fn run_single_cpu_job(
     kind: MandrillRayonJobKind,
     input: &[u8],
     max_output_bytes: usize,
     cancel: &Cancellation,
-) -> Result<Vec<u8>, MandrillStatus> {
+) -> Result<RayonOutput, MandrillStatus> {
     if cancel.is_requested() {
         return Err(MandrillStatus::Cancelled);
     }
     let result = match kind {
-        MandrillRayonJobKind::Sha256 => Ok(sha256_digest(input)?.to_vec()),
-        MandrillRayonJobKind::ZstdCompress => zstd_compress_with_optional_dict(input, 3, &[]),
+        MandrillRayonJobKind::Sha256 => Ok(RayonOutput::Digest(sha256_digest(input)?)),
+        MandrillRayonJobKind::ZstdCompress => {
+            zstd_compress_with_optional_dict(input, 3, &[]).map(RayonOutput::Bytes)
+        }
         MandrillRayonJobKind::ZstdDecompress => {
-            zstd_decompress_bounded(input, max_output_bytes, &[])
+            zstd_decompress_bounded(input, max_output_bytes, &[]).map(RayonOutput::Bytes)
         }
         MandrillRayonJobKind::ParallelHashBatch => Err(MandrillStatus::InvalidArg),
     }?;
@@ -257,68 +287,94 @@ fn run_single_cpu_job(
     Ok(result)
 }
 
-fn dispatch_rayon_effect(
-    rt: &MandrillRuntimeInner,
+fn build_rayon_event(
+    env: &MandrillRuntimeEnv,
     op_id: u64,
-    label: &'static str,
-    cpu_eff: Effect<Vec<u8>, MandrillStatus, OpEnv>,
-) -> BridgeResult<()> {
-    let (trace_id_hi, trace_id_lo, _) = rt.env.current_trace_ids();
-    rt.spawn_cancellable_driver(op_id, "rayon", label, 0, move |env, op_cancel| async move {
-        let outcome = env.run_cancellable_framed(op_cancel, cpu_eff).await;
-        let mut event = match outcome {
-            Ok(Exit::Success(bytes)) => match env.payloads.pin(&bytes) {
-                Ok((resource_id, payload_ptr, payload_len)) => MandrillEvent {
-                    kind: MandrillEventKind::RayonCpuComplete as u32,
-                    status: MandrillStatus::Ok.as_i32(),
-                    op_id,
-                    resource_id,
-                    payload_len,
-                    payload_ptr,
-                    ..MandrillEvent::empty()
-                },
-                Err(st) => MandrillEvent {
-                    kind: MandrillEventKind::RayonCpuComplete as u32,
-                    status: st.as_i32(),
-                    op_id,
-                    ..MandrillEvent::empty()
-                },
+    trace_id_hi: u64,
+    trace_id_lo: u64,
+    outcome: Result<Exit<RayonOutput, MandrillStatus>, MemoryError>,
+) -> MandrillEvent {
+    let mut event = match outcome {
+        Ok(Exit::Success(output)) => match env.payloads.pin(output.as_slice()) {
+            Ok((resource_id, payload_ptr, payload_len)) => MandrillEvent {
+                kind: MandrillEventKind::RayonCpuComplete as u32,
+                status: MandrillStatus::Ok.as_i32(),
+                op_id,
+                resource_id,
+                payload_len,
+                payload_ptr,
+                ..MandrillEvent::empty()
             },
-            Ok(Exit::Fail(st)) => MandrillEvent {
+            Err(st) => MandrillEvent {
                 kind: MandrillEventKind::RayonCpuComplete as u32,
                 status: st.as_i32(),
                 op_id,
                 ..MandrillEvent::empty()
             },
-            Ok(Exit::Interrupted) => MandrillEvent {
-                kind: MandrillEventKind::RayonCpuComplete as u32,
-                status: MandrillStatus::Cancelled.as_i32(),
-                op_id,
-                ..MandrillEvent::empty()
-            },
-            Ok(Exit::Die(_) | Exit::FinalizationFailed(_)) => MandrillEvent {
-                kind: MandrillEventKind::RayonCpuComplete as u32,
-                status: MandrillStatus::InternalDefect.as_i32(),
-                op_id,
-                ..MandrillEvent::empty()
-            },
-            Err(mem) => MandrillEvent {
-                kind: MandrillEventKind::RayonCpuComplete as u32,
-                status: map_memory_status(mem).as_i32(),
-                op_id,
-                ..MandrillEvent::empty()
-            },
-        };
-        event.trace_id_hi = trace_id_hi;
-        event.trace_id_lo = trace_id_lo;
-        let pinned_id = if event.status == MandrillStatus::Ok.as_i32() {
-            event.resource_id
-        } else {
-            0
-        };
-        if env.event_ring.push_async(event).await.is_err() && pinned_id > 0 {
-            let _ = env.payloads.release(pinned_id);
-        }
+        },
+        Ok(Exit::Fail(st)) => MandrillEvent {
+            kind: MandrillEventKind::RayonCpuComplete as u32,
+            status: st.as_i32(),
+            op_id,
+            ..MandrillEvent::empty()
+        },
+        Ok(Exit::Interrupted) => MandrillEvent {
+            kind: MandrillEventKind::RayonCpuComplete as u32,
+            status: MandrillStatus::Cancelled.as_i32(),
+            op_id,
+            ..MandrillEvent::empty()
+        },
+        Ok(Exit::Die(_) | Exit::FinalizationFailed(_)) => MandrillEvent {
+            kind: MandrillEventKind::RayonCpuComplete as u32,
+            status: MandrillStatus::InternalDefect.as_i32(),
+            op_id,
+            ..MandrillEvent::empty()
+        },
+        Err(mem) => MandrillEvent {
+            kind: MandrillEventKind::RayonCpuComplete as u32,
+            status: map_memory_status(mem).as_i32(),
+            op_id,
+            ..MandrillEvent::empty()
+        },
+    };
+    event.trace_id_hi = trace_id_hi;
+    event.trace_id_lo = trace_id_lo;
+    event
+}
+
+async fn run_rayon_effect_and_emit(
+    env: Arc<MandrillRuntimeEnv>,
+    op_cancel: Cancellation,
+    cpu_eff: Effect<RayonOutput, MandrillStatus, OpEnv>,
+    op_id: u64,
+    trace_id_hi: u64,
+    trace_id_lo: u64,
+) {
+    let outcome = env.run_cancellable_framed(op_cancel, cpu_eff).await;
+    let event = build_rayon_event(&env, op_id, trace_id_hi, trace_id_lo, outcome);
+    let pinned_id = if event.status == MandrillStatus::Ok.as_i32() {
+        event.resource_id
+    } else {
+        0
+    };
+    let pushed = matches!(
+        env.run_framed(EventRing::push_effect(event)).await,
+        Ok(Exit::Success(()))
+    );
+    if !pushed && pinned_id > 0 {
+        let _ = env.payloads.release(pinned_id);
+    }
+}
+
+fn dispatch_rayon_effect(
+    rt: &MandrillRuntimeInner,
+    op_id: u64,
+    label: &'static str,
+    cpu_eff: Effect<RayonOutput, MandrillStatus, OpEnv>,
+) -> BridgeResult<()> {
+    let (trace_id_hi, trace_id_lo, _) = rt.env.current_trace_ids();
+    rt.spawn_cancellable_driver(op_id, "rayon", label, 0, move |env, op_cancel| {
+        run_rayon_effect_and_emit(env, op_cancel, cpu_eff, op_id, trace_id_hi, trace_id_lo)
     })
 }
 
@@ -366,7 +422,7 @@ pub fn submit_zstd_compress_ex(
             if cancel.is_requested() {
                 return Err(MandrillStatus::Cancelled);
             }
-            Ok(out)
+            Ok(RayonOutput::Bytes(out))
         },
         on_error: core::convert::identity,
     };
@@ -399,7 +455,7 @@ pub fn submit_zstd_decompress_ex(
             if cancel.is_requested() {
                 return Err(MandrillStatus::Cancelled);
             }
-            Ok(out)
+            Ok(RayonOutput::Bytes(out))
         },
         on_error: core::convert::identity,
     };
@@ -415,8 +471,14 @@ pub fn submit_hash_batch(
     require_rayon_enabled(rt)?;
     let items = Arc::new(items);
     let cpu_eff = effect_try_cpu! {
-        body: move |cancel| -> Result<Vec<u8>, MandrillStatus> {
-            let mut out = Vec::with_capacity(items.len().saturating_mul(32));
+        body: move |cancel| -> Result<RayonOutput, MandrillStatus> {
+            let cap = items
+                .len()
+                .checked_mul(32)
+                .ok_or(MandrillStatus::MemoryUnderbudget)?;
+            let mut out = Vec::new();
+            out.try_reserve_exact(cap)
+                .map_err(|_| MandrillStatus::MemoryUnderbudget)?;
             for slice in items.iter() {
                 if cancel.is_requested() {
                     return Err(MandrillStatus::Cancelled);
@@ -427,7 +489,7 @@ pub fn submit_hash_batch(
             if cancel.is_requested() {
                 return Err(MandrillStatus::Cancelled);
             }
-            Ok(out)
+            Ok(RayonOutput::Bytes(out))
         },
         on_error: core::convert::identity,
     };
@@ -446,8 +508,11 @@ pub fn submit_compress_batch(
     require_rayon_enabled(rt)?;
     let items = Arc::new(items);
     let cpu_eff = effect_try_cpu! {
-        body: move |cancel| -> Result<Vec<u8>, MandrillStatus> {
-            let mut compressed = Vec::with_capacity(items.len());
+        body: move |cancel| -> Result<RayonOutput, MandrillStatus> {
+            let mut compressed = Vec::new();
+            compressed
+                .try_reserve_exact(items.len())
+                .map_err(|_| MandrillStatus::MemoryUnderbudget)?;
             for slice in items.iter() {
                 if cancel.is_requested() {
                     return Err(MandrillStatus::Cancelled);
@@ -462,14 +527,16 @@ pub fn submit_compress_batch(
                 .iter()
                 .try_fold(4_usize, |acc, b| acc.checked_add(4)?.checked_add(b.len()))
                 .ok_or(MandrillStatus::MemoryUnderbudget)?;
-            let mut out = Vec::with_capacity(total_bytes);
+            let mut out = Vec::new();
+            out.try_reserve_exact(total_bytes)
+                .map_err(|_| MandrillStatus::MemoryUnderbudget)?;
             out.extend_from_slice(&count_u32.to_le_bytes());
             for item in compressed {
                 let len_u32 = u32::try_from(item.len()).map_err(|_| MandrillStatus::InvalidArg)?;
                 out.extend_from_slice(&len_u32.to_le_bytes());
                 out.extend_from_slice(&item);
             }
-            Ok(out)
+            Ok(RayonOutput::Bytes(out))
         },
         on_error: core::convert::identity,
     };
@@ -477,6 +544,43 @@ pub fn submit_compress_batch(
 }
 
 type PreparedCpuJob = Box<dyn FnOnce(PreparedCancellation) -> u64 + Send>;
+
+fn settle_prepared_receipt<J: Send + 'static>(
+    rt: &MandrillRuntimeInner,
+    receipt: PreparedReceipt<J, u64, PreparedWork>,
+    timeout: Duration,
+) -> BridgeResult<u64> {
+    let sleep = rt
+        .env
+        .prepared_clock
+        .reserve_sleep(timeout)
+        .map_err(|err| (map_clock_err(&err), "RayonCpu::prepare timeout sleep refused"))?;
+    let eff: Effect<u64, MandrillStatus, MandrillRuntimeEnv> = effect_try_future! {
+        once;
+        body: move |cancel| async move {
+            let mut receipt = receipt;
+            let outcome = await_with_prepared_timeout(receipt.settled(), sleep, cancel).await;
+            let result = match outcome {
+                Ok(()) => receipt
+                    .result()
+                    .and_then(|r| {
+                        r.settlement().and_then(|s| match s {
+                            ProviderSettlement::Returned(v) => Some(*v),
+                            ProviderSettlement::Panicked(_) => None,
+                        })
+                    })
+                    .ok_or(MandrillStatus::InternalDefect),
+                Err(st) => Err(st),
+            };
+            drop(receipt);
+            result
+        },
+        on_error: core::convert::identity,
+    };
+    let res = rt.run_sync_effect(&eff, "RayonCpu::prepare failed");
+    drop(eff);
+    res
+}
 
 /// Execute one regional fixed-worker job via `effect_rayon::RayonCpu::prepare`
 /// and cleanly stop/join/close its regional storage.
@@ -513,7 +617,7 @@ pub fn prepared_rayon_run(rt: &MandrillRuntimeInner, input: u64) -> BridgeResult
     let sealed = mem.seal();
     let submitter = provider.submitter().map_err(map_mem)?;
     let accepted = submitter.reserve().map_err(map_provider_refusal)?;
-    let mut receipt = accepted
+    let receipt = accepted
         .submit(
             || reserve_diag_budget(&diag),
             |_, cancel| {
@@ -527,20 +631,7 @@ pub fn prepared_rayon_run(rt: &MandrillRuntimeInner, input: u64) -> BridgeResult
         )
         .map_err(|_| (MandrillStatus::NoSlot, "RayonCpu::prepare submit refused"))?;
     let timeout = Duration::from_millis(u64::from(rt.env.policy.teardown_drain_timeout_ms));
-    let settled = rt.env.block_on_timeout(timeout, receipt.settled());
-    let result = match settled {
-        Ok(()) => receipt
-            .result()
-            .and_then(|r| {
-                r.settlement().and_then(|s| match s {
-                    ProviderSettlement::Returned(v) => Some(*v),
-                    ProviderSettlement::Panicked(_) => None,
-                })
-            })
-            .ok_or((MandrillStatus::InternalDefect, "RayonCpu::prepare job panicked")),
-        Err(_) => Err((MandrillStatus::Timeout, "RayonCpu::prepare timed out")),
-    };
-    drop(receipt);
+    let result = settle_prepared_receipt(rt, receipt, timeout);
     drop(submitter);
     provider.stop();
     provider.join();

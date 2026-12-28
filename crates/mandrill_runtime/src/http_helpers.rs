@@ -1,9 +1,10 @@
 //! Stateless HTTP/URL/Cookie/Accept/Authority helpers standing strictly on `crates/effect_server`.
 
 use crate::abi::MandrillStatus;
+use crate::event_ring::StackFmt;
 use crate::ffi::{map_defect_status, map_memory_status};
 use crate::runtime::{MandrillRuntimeEnv, MandrillRuntimeInner};
-use effect::{Cancellation, Effect, Exit, effect_try_future};
+use effect::{Cancellation, Effect, Exit, effect, effect_from_result, effect_try_future};
 use effect_server::native::axum::body::Body;
 use effect_server::native::headers::{ETag, LastModified};
 use effect_server::native::http::header::{ACCEPT, CONTENT_TYPE, COOKIE, HeaderName};
@@ -18,7 +19,9 @@ use effect_server::{
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
+use std::future::Future;
 use std::num::NonZeroUsize;
+use std::pin::Pin;
 use std::str::FromStr;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -351,7 +354,10 @@ pub fn parse_set_cookie_pair(set_cookie: &str) -> Result<String, MandrillStatus>
     if name.is_empty() {
         return Err(MandrillStatus::InvalidArg);
     }
-    Ok(format!("{name}={}", val.trim()))
+    let trimmed_val = val.trim();
+    let mut out = String::with_capacity(name.len() + 1 + trimmed_val.len());
+    let _ = write!(out, "{name}={trimmed_val}");
+    Ok(out)
 }
 
 /// Negotiate winning media offer index per RFC 9110 §12.5.1 via `effect_server::select_representation_from_headers`.
@@ -363,8 +369,15 @@ pub fn negotiate_accept(accept_header: &str, offers: &[(&str, &str)]) -> Result<
     }
     let mut prepared = Vec::with_capacity(offers.len());
     for &(ty, sub) in offers {
-        let combined = format!("{ty}/{sub}");
-        let hv = HeaderValue::from_str(&combined).map_err(|_| MandrillStatus::InvalidArg)?;
+        let mut buf = StackFmt::<128>::new();
+        let hv = if ty.len().saturating_add(1).saturating_add(sub.len()) <= 128 {
+            let _ = write!(buf, "{ty}/{sub}");
+            HeaderValue::from_str(buf.as_str()).map_err(|_| MandrillStatus::InvalidArg)?
+        } else {
+            let mut combined = String::with_capacity(ty.len() + 1 + sub.len());
+            let _ = write!(combined, "{ty}/{sub}");
+            HeaderValue::from_str(&combined).map_err(|_| MandrillStatus::InvalidArg)?
+        };
         prepared.push((hv, None));
     }
     let winner = select_representation_from_headers(&prepared, &headers)
@@ -643,7 +656,10 @@ pub fn negotiate_representation(
         let lang_hv = lang
             .map(|tag| HeaderValue::from_str(tag).map_err(|_| MandrillStatus::InvalidArg))
             .transpose()?;
-        let key = (format!("{}/{}", ty.to_ascii_lowercase(), sub.to_ascii_lowercase()), norm_lang);
+        let mut norm_media = String::with_capacity(ty.len() + 1 + sub.len());
+        let _ = write!(norm_media, "{ty}/{sub}");
+        norm_media.make_ascii_lowercase();
+        let key = (norm_media, norm_lang);
         if !seen.insert(key) {
             return Err(MandrillStatus::InvalidConfig);
         }
@@ -975,20 +991,28 @@ pub fn resolve_file_byte_range(
         ByteRangeOutcome::Partial {
             start,
             end_inclusive,
-        } => Ok(ByteRangeResolution {
-            kind: 1,
-            start,
-            end: end_inclusive,
-            total_len,
-            content_range: format!("bytes {start}-{end_inclusive}/{total_len}"),
-        }),
-        ByteRangeOutcome::Unsatisfiable => Ok(ByteRangeResolution {
-            kind: 2,
-            start: 0,
-            end: 0,
-            total_len,
-            content_range: format!("bytes */{total_len}"),
-        }),
+        } => {
+            let mut range_buf = StackFmt::<64>::new();
+            let _ = write!(range_buf, "bytes {start}-{end_inclusive}/{total_len}");
+            Ok(ByteRangeResolution {
+                kind: 1,
+                start,
+                end: end_inclusive,
+                total_len,
+                content_range: range_buf.as_str().to_owned(),
+            })
+        }
+        ByteRangeOutcome::Unsatisfiable => {
+            let mut range_buf = StackFmt::<64>::new();
+            let _ = write!(range_buf, "bytes */{total_len}");
+            Ok(ByteRangeResolution {
+                kind: 2,
+                start: 0,
+                end: 0,
+                total_len,
+                content_range: range_buf.as_str().to_owned(),
+            })
+        }
     }
 }
 
@@ -1044,80 +1068,88 @@ const fn build_multipart_policy(bounds: MultipartBounds) -> Result<MultipartPoli
     })
 }
 
-async fn read_multipart_part(
-    mut part: MultipartPart<'_>,
+fn read_multipart_part_fut<'a>(
+    mut part: MultipartPart<'a>,
     policy: MultipartPolicy,
     remaining_mem: usize,
-) -> Result<MultipartRecord, ServerError> {
-    let name = part.name().unwrap_or("").to_owned();
-    let file_name = part.file_name().unwrap_or("").to_owned();
-    let is_file = !file_name.is_empty();
-    let meta_len = name
-        .len()
-        .checked_add(file_name.len())
-        .ok_or_else(|| ServerError::Limit("multipart memory".into()))?;
-    if meta_len > remaining_mem {
-        return Err(ServerError::Limit("multipart memory".into()));
-    }
-    let mut data = Vec::new();
-    while let Some(chunk) = part.chunk().await? {
-        let next_len = data
+) -> Pin<Box<dyn Future<Output = Result<MultipartRecord, ServerError>> + Send + 'a>> {
+    Box::pin(async move {
+        let name = part.name().unwrap_or("").to_owned();
+        let file_name = part.file_name().unwrap_or("").to_owned();
+        let is_file = !file_name.is_empty();
+        let meta_len = name
             .len()
-            .checked_add(chunk.len())
-            .ok_or_else(|| ServerError::Limit("multipart part".into()))?;
-        if !is_file && next_len > policy.field_bytes.get() {
-            return Err(ServerError::Limit("multipart field".into()));
-        }
-        let part_total = meta_len
-            .checked_add(next_len)
+            .checked_add(file_name.len())
             .ok_or_else(|| ServerError::Limit("multipart memory".into()))?;
-        if part_total > remaining_mem {
+        if meta_len > remaining_mem {
             return Err(ServerError::Limit("multipart memory".into()));
         }
-        data.extend_from_slice(&chunk);
-    }
-    Ok(MultipartRecord {
-        name,
-        file_name,
-        content_type: String::new(),
-        data,
+        let mut data = Vec::new();
+        while let Some(chunk) = part.chunk().await? {
+            let next_len = data
+                .len()
+                .checked_add(chunk.len())
+                .ok_or_else(|| ServerError::Limit("multipart part".into()))?;
+            if !is_file && next_len > policy.field_bytes.get() {
+                return Err(ServerError::Limit("multipart field".into()));
+            }
+            let part_total = meta_len
+                .checked_add(next_len)
+                .ok_or_else(|| ServerError::Limit("multipart memory".into()))?;
+            if part_total > remaining_mem {
+                return Err(ServerError::Limit("multipart memory".into()));
+            }
+            data.extend_from_slice(&chunk);
+        }
+        Ok(MultipartRecord {
+            name,
+            file_name,
+            content_type: String::new(),
+            data,
+        })
     })
 }
 
-async fn collect_multipart_parts(
+fn collect_multipart_effect(
     req: Request,
     policy: MultipartPolicy,
-) -> Result<Vec<MultipartRecord>, MandrillStatus> {
-    req.with_multipart(policy, move |mut reader| async move {
-        let mut parts = Vec::new();
-        let mut mem_used = 0usize;
-        loop {
-            let remaining_mem = policy.memory_bytes.get().saturating_sub(mem_used);
-            let Some(part) = reader
-                .next(move |part| Box::pin(read_multipart_part(part, policy, remaining_mem)))
-                .await?
-            else {
-                break;
-            };
-            let part_mem = part
-                .name
-                .len()
-                .checked_add(part.file_name.len())
-                .and_then(|n| n.checked_add(part.content_type.len()))
-                .and_then(|n| n.checked_add(part.data.len()))
-                .ok_or_else(|| ServerError::Limit("multipart memory".into()))?;
-            mem_used = mem_used
-                .checked_add(part_mem)
-                .ok_or_else(|| ServerError::Limit("multipart memory".into()))?;
-            if mem_used > policy.memory_bytes.get() {
-                return Err(ServerError::Limit("multipart memory".into()));
-            }
-            parts.push(part);
-        }
-        Ok(parts)
-    })
-    .await
-    .map_err(|e| map_server_error(&e))
+) -> Effect<Vec<MultipartRecord>, MandrillStatus, MandrillRuntimeEnv> {
+    effect_try_future! {
+        once;
+        body: move |_cancel| async move {
+            req.with_multipart(policy, move |mut reader| async move {
+                let mut parts = Vec::new();
+                let mut mem_used = 0usize;
+                loop {
+                    let remaining_mem = policy.memory_bytes.get().saturating_sub(mem_used);
+                    let Some(part) = reader
+                        .next(move |part| read_multipart_part_fut(part, policy, remaining_mem))
+                        .await?
+                    else {
+                        break;
+                    };
+                    let part_mem = part
+                        .name
+                        .len()
+                        .checked_add(part.file_name.len())
+                        .and_then(|n| n.checked_add(part.content_type.len()))
+                        .and_then(|n| n.checked_add(part.data.len()))
+                        .ok_or_else(|| ServerError::Limit("multipart memory".into()))?;
+                    mem_used = mem_used
+                        .checked_add(part_mem)
+                        .ok_or_else(|| ServerError::Limit("multipart memory".into()))?;
+                    if mem_used > policy.memory_bytes.get() {
+                        return Err(ServerError::Limit("multipart memory".into()));
+                    }
+                    parts.push(part);
+                }
+                Ok(parts)
+            })
+            .await
+            .map_err(|e| map_server_error(&e))
+        },
+        on_error: core::convert::identity,
+    }
 }
 
 fn push_len_prefixed(out: &mut Vec<u8>, bytes: &[u8]) -> Result<(), MandrillStatus> {
@@ -1157,15 +1189,16 @@ pub fn parse_multipart_packed(
     }
     let mut http_req = http::Request::new(Body::from(body.to_vec()));
     http_req.headers_mut().insert(CONTENT_TYPE, ct_hv);
-    let cancel = Cancellation::try_new().map_err(|_| MandrillStatus::InternalDefect)?;
+    let cancel = rt
+        .env
+        .cancellation
+        .try_clone()
+        .map_err(map_memory_status)?;
     let req = Request::from_native(http_req, cancel).map_err(|_| MandrillStatus::InternalDefect)?;
-    let eff: Effect<Vec<u8>, MandrillStatus, MandrillRuntimeEnv> = effect_try_future! {
-        once;
-        body: move |_cancel| async move {
-            let parts = collect_multipart_parts(req, policy).await?;
-            pack_multipart_parts(&parts)
-        },
-        on_error: core::convert::identity,
+    let eff: Effect<Vec<u8>, MandrillStatus, MandrillRuntimeEnv> = effect! {
+        bind;
+        program: collect_multipart_effect(req, policy),
+        body: move |parts| effect_from_result! { once; result: pack_multipart_parts(&parts), },
     };
     let exit = rt.env.block_on_framed(&eff).map_err(map_memory_status)?;
     match exit {

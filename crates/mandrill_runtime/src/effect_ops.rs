@@ -11,9 +11,13 @@ pub mod data;
 pub use data::{parse_json_to_tlv, parse_json_value};
 
 use crate::abi::MandrillStatus;
-use crate::ffi::{BridgeResult, map_defect_status, map_memory_status};
+use crate::event_ring::StackFmt;
+use crate::ffi::{
+    BridgeResult, RegionalHandleTable, RegionalMap, map_defect_status, map_memory_status,
+};
 use crate::memory::BASE_ALIGNMENT;
 use crate::runtime::{MandrillRuntimeEnv, MandrillRuntimeInner, TrackedTask};
+use crate::tokio_ops::{await_with_prepared_timeout, map_clock_err};
 use data::{
     ConfigStoreTable, MetricRecorderTable, demand_from_storage_bytes, json_writer_pool_demand,
     map_schema_issue, prepare_single_partition_memory,
@@ -33,7 +37,8 @@ use effect::{
     PreparedJsonWriterCapacity, PreparedJsonWriterPool, PreparedPanicConfig, PreparedPanicPool,
     PreparedScopeLimits, PreparedWeakCacheCapacity, PreparedWeakCacheStorage, SchemaIssue,
     SharedValue, WeakCache, WeakCacheValue, cache, dependency_cache, effect, effect_fail,
-    effect_future, effect_scope, effect_sync, effect_try_sync, json_string, weak_cache,
+    effect_future, effect_scope, effect_sync, effect_try_future, effect_try_sync, json_string,
+    memory_write, weak_cache,
 };
 use effect_server::partition_demand::{
     PartitionDemand, fixed_vector_demand, frame_pool_demand, layout_envelope,
@@ -41,7 +46,6 @@ use effect_server::partition_demand::{
 };
 use effect_server_identity::presets::{NativeOsRandomBytes, NativeRandomBytes};
 use std::alloc::Layout;
-use std::collections::BTreeMap;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -166,7 +170,7 @@ fn build_cache_capacity(
 struct ScopedCacheRuntime<E: Send + 'static> {
     memory: PreparedMemory<'static>,
     storage: effect::EffectConstruction<MandrillRuntimeEnv, SharedValue<E>>,
-    execution: effect::PreparedScopedExecution<SharedValue<E>>,
+    owner: effect::PreparedScopeOwner<SharedValue<E>>,
     run_frames: RunFrames,
 }
 
@@ -246,21 +250,14 @@ fn prepare_scoped_cache_runtime<E: Send + 'static>(
         .map_err(map_mem)?,
     );
     let panics = PreparedPanicPool::prepare(&mem, region, SCOPE_PANIC_CFG).map_err(map_mem)?;
-    let pool = effect_scope! {
-        prepare_pool;
+    let owner = effect_scope! {
+        prepare;
         memory: &mem,
         metadata: region,
-        scopes: 2,
         limits: SCOPE_LIMITS,
         callbacks: mem.frames(region, 16, layout).map_err(map_mem)?,
         cleanup: cleanup,
         panic_diagnostics: panics,
-    }
-    .map_err(map_mem)?;
-    let execution = effect_scope! {
-        prepare_execution;
-        scopes: &pool,
-        frames: &run_frames,
     }
     .map_err(map_mem)?;
     let storage = effect! {
@@ -272,7 +269,7 @@ fn prepare_scoped_cache_runtime<E: Send + 'static>(
     Ok(ScopedCacheRuntime {
         memory: mem,
         storage,
-        execution,
+        owner,
         run_frames,
     })
 }
@@ -292,6 +289,47 @@ fn map_scope_open_exit<E: Send + 'static>(
             MandrillStatus::InternalDefect,
             "cache scope exited before sending handle",
         ),
+    }
+}
+
+fn await_deferred_bounded<A, E>(
+    env: &Arc<MandrillRuntimeEnv>,
+    deferred: &Deferred<A, E>,
+    limit: Duration,
+    timeout_msg: &'static str,
+) -> BridgeResult<Exit<A, E>>
+where
+    A: Send + 'static,
+    E: Send + 'static,
+{
+    let sleep = env
+        .prepared_clock
+        .reserve_sleep(limit)
+        .map_err(|err| (map_clock_err(&err), timeout_msg))?;
+    let deferred = deferred.clone();
+    let env_wait = Arc::clone(env);
+    let program: Effect<Exit<A, E>, MandrillStatus, MandrillRuntimeEnv> = effect_try_future! {
+        once;
+        body: move |cancel: Cancellation| async move {
+            let defer_cancel = cancel.try_clone().map_err(map_memory_status)?;
+            await_with_prepared_timeout(
+                env_wait.await_deferred(&deferred, defer_cancel),
+                sleep,
+                cancel,
+            )
+            .await
+        },
+        on_error: core::convert::identity,
+    };
+    let exit = env
+        .block_on_framed(&program)
+        .map_err(|e| (map_memory_status(e), timeout_msg))?;
+    match exit {
+        Exit::Success(inner) => Ok(inner),
+        Exit::Fail(st) => Err((st, timeout_msg)),
+        Exit::Interrupted => Err((MandrillStatus::Cancelled, timeout_msg)),
+        Exit::Die(d) => Err((map_defect_status(&d), timeout_msg)),
+        Exit::FinalizationFailed(_) => Err((MandrillStatus::InternalDefect, timeout_msg)),
     }
 }
 
@@ -345,13 +383,12 @@ fn spawn_scoped_actor<H: Send + 'static, E: Send + 'static>(
         keep_mem.close();
         drop(keep_mem);
     });
-    let wait_cancel = env
-        .cancellation
-        .try_clone()
-        .map_err(|e| (map_memory_status(e), "cache wait cancellation clone refused"))?;
-        let open_exit = env
-        .block_on_timeout(Duration::from_secs(3), env.await_deferred(ready, wait_cancel))
-        .map_err(|_| (MandrillStatus::Timeout, "timed out opening cache scope"))?;
+    let open_exit = await_deferred_bounded(
+        env,
+        ready,
+        Duration::from_secs(3),
+        "timed out opening cache scope",
+    )?;
     let handle = match open_exit {
         Exit::Success(h) => h,
         Exit::Fail(err) => return Err(err),
@@ -541,7 +578,7 @@ struct InFlightCompute {
     leader_task: Option<TrackedTask>,
 }
 
-type InFlightMap = Arc<MetadataLock<BTreeMap<Arc<[u8]>, InFlightCompute>>>;
+type InFlightMap = Arc<RegionalMap<Arc<[u8]>, InFlightCompute>>;
 type RuntimeCache = Cache<Arc<[u8]>, CachedEntry, CacheError>;
 
 struct LiveCache {
@@ -574,10 +611,8 @@ fn make_cache_loader(
 + Sync
 + 'static {
     move |key: CacheKey<Arc<[u8]>>| {
-        let found = inflight.with(|m| {
-            m.get(key.as_ref())
-                .map(|f| (f.started.clone(), f.result.clone()))
-        });
+        let key_ref: &Arc<[u8]> = &key;
+        let found = inflight.get_with(key_ref, |f| (f.started.clone(), f.result.clone()));
         let Some((started, result_def)) = found else {
             return effect_fail! { error: CacheError::Miss };
         };
@@ -645,10 +680,10 @@ impl LiveCache {
             .try_clone()
             .map_err(|e| (map_memory_status(e), "cache close cancellation clone refused"))?;
         let ready = Deferred::<RuntimeCache, (MandrillStatus, &'static str)>::new();
-        let inflight: InFlightMap = Arc::new(MetadataLock::new(BTreeMap::new()));
+        let inflight: InFlightMap = Arc::new(RegionalMap::new());
         let lifecycle = Self::build_lifecycle(
-            &scoped.storage,
-            &scoped.execution,
+            scoped.storage,
+            scoped.owner,
             CacheBuildConfig {
                 max_entries,
                 default_ttl_ms,
@@ -658,7 +693,7 @@ impl LiveCache {
                 ready: ready.clone(),
                 close_signal: close_for_actor,
             },
-        );
+        )?;
         let sealed_mem = scoped.memory.seal();
         let (cache, join_handle) = spawn_scoped_actor(
             env,
@@ -688,10 +723,10 @@ impl LiveCache {
     }
 
     fn build_lifecycle(
-        storage: &effect::EffectConstruction<MandrillRuntimeEnv, SharedValue<CacheError>>,
-        execution: &effect::PreparedScopedExecution<SharedValue<CacheError>>,
+        storage: effect::EffectConstruction<MandrillRuntimeEnv, SharedValue<CacheError>>,
+        owner: effect::PreparedScopeOwner<SharedValue<CacheError>>,
         build: CacheBuildConfig,
-    ) -> Effect<(), SharedValue<CacheError>, MandrillRuntimeEnv> {
+    ) -> BridgeResult<Effect<(), SharedValue<CacheError>, MandrillRuntimeEnv>> {
         let CacheBuildConfig {
             max_entries,
             default_ttl_ms,
@@ -715,23 +750,26 @@ impl LiveCache {
                 capacity_error: Arc::new(|| CacheError::ActiveLimit),
             },
         };
-        let prepared_slot = Arc::new(MetadataLock::new(Some(prepared)));
         effect_scope! {
-            storage: storage,
-            execution: execution,
-            body: move |scope| {
-                let ready = ready.clone();
-                let close_signal = close_signal.try_clone().ok();
-                let inflight = Arc::clone(&inflight);
-                let Some(cache_mem) = prepared_slot.with(Option::take) else {
-                    return effect_fail! { error: SharedValue::new(CacheError::Aborted) };
+            prepared;
+            owner: owner,
+            body: move |prepared_scope| {
+                let scope = match effect_scope! {
+                    from_prepared;
+                    scope: prepared_scope,
+                    storage: &storage,
+                } {
+                    Ok(s) => s,
+                    Err(mem) => {
+                        return effect_fail! { error: SharedValue::new(CacheError::Capacity(mem)) };
+                    }
                 };
                 let loader = make_cache_loader(inflight);
                 let cache_eff = cache! {
                     scope: scope,
-                    config: cfg.clone(),
-                    options: options.clone(),
-                    memory: cache_mem,
+                    config: cfg,
+                    options: options,
+                    memory: prepared,
                     on_capacity: CacheError::Capacity,
                     load_shared: loader,
                 };
@@ -740,13 +778,14 @@ impl LiveCache {
                     program: cache_eff,
                     body: move |cache_handle| {
                         let ready = ready.clone();
-                        let close_signal = close_signal.as_ref().and_then(|c| c.try_clone().ok());
+                        let close_signal = close_signal.try_clone().ok();
                         effect_future! {
                             exit_with_context;
                             body: move |env: Arc<MandrillRuntimeEnv>, _ctx| {
                                 let ready = ready.clone();
                                 let cloned = cache_handle.try_clone();
-                                let close_signal = close_signal.as_ref().and_then(|c| c.try_clone().ok());
+                                let close_signal =
+                                    close_signal.as_ref().and_then(|c| c.try_clone().ok());
                                 async move {
                                     match cloned {
                                         Ok(c) => {
@@ -773,6 +812,7 @@ impl LiveCache {
                 }
             },
         }
+        .map_err(|e| (map_memory_status(e), "cache prepared scope effect refused"))
     }
 
     fn clone_handle(&self) -> Result<(RuntimeCache, RunFrames), MandrillStatus> {
@@ -801,17 +841,14 @@ impl LiveCache {
     }
 
     fn abort_all_inflight(&self, env: &Arc<MandrillRuntimeEnv>) {
-        let flights: Vec<InFlightCompute> = self
-            .inflight
-            .with(|m| core::mem::take(m).into_values().collect());
-        for mut f in flights {
+        self.inflight.drain_each(|_, mut f| {
             let _ = env.complete_deferred_now(&f.started, Exit::Success(()));
             let _ = env.complete_deferred_now(&f.result, Exit::Fail(CacheError::Aborted));
             if let Some(task) = f.leader_task.take() {
                 let timeout = Duration::from_millis(u64::from(env.policy.teardown_drain_timeout_ms));
                 env.join_task_sync(&task, timeout);
             }
-        }
+        });
     }
 
     fn close(mut self, env: &Arc<MandrillRuntimeEnv>) {
@@ -860,13 +897,14 @@ fn map_cache_shared_err(err: &SharedValue<CacheError>) -> (MandrillStatus, &'sta
 
 type RuntimeWeakCache = WeakCache<Vec<u8>, Arc<[u8]>, CacheError>;
 type RetainedWeakEntry = WeakCacheValue<Vec<u8>, Arc<[u8]>, CacheError>;
-type WeakRetainedMap = BTreeMap<(Option<String>, Vec<u8>), RetainedWeakEntry>;
+type WeakRetainedKey = (Option<String>, Vec<u8>);
 
 struct LiveWeakCache {
     cache: Option<RuntimeWeakCache>,
     op_frames: Option<RunFrames>,
-    keys: MetadataLock<BTreeMap<Vec<u8>, Arc<Vec<u8>>>>,
-    retained: MetadataLock<WeakRetainedMap>,
+    associations: usize,
+    keys: RegionalMap<Vec<u8>, Arc<Vec<u8>>>,
+    retained: RegionalMap<WeakRetainedKey, RetainedWeakEntry>,
     close_signal: Cancellation,
     join_handle: Option<TrackedTask>,
 }
@@ -928,12 +966,12 @@ impl LiveWeakCache {
             .map_err(|e| (map_memory_status(e), "weak_cache close cancellation clone refused"))?;
         let ready = Deferred::<RuntimeWeakCache, (MandrillStatus, &'static str)>::new();
         let lifecycle = Self::build_lifecycle(
-            &scoped.storage,
-            &scoped.execution,
+            scoped.storage,
+            scoped.owner,
             prepared_storage,
             ready.clone(),
             close_for_actor,
-        );
+        )?;
         let sealed_mem = scoped.memory.seal();
         let (cache, join_handle) = spawn_scoped_actor(
             env,
@@ -946,33 +984,38 @@ impl LiveWeakCache {
         Ok(Self {
             cache: Some(cache),
             op_frames: Some(op_frames),
-            keys: MetadataLock::new(BTreeMap::new()),
-            retained: MetadataLock::new(BTreeMap::new()),
+            associations,
+            keys: RegionalMap::new(),
+            retained: RegionalMap::new(),
             close_signal,
             join_handle: Some(join_handle),
         })
     }
 
     fn build_lifecycle(
-        storage: &effect::EffectConstruction<MandrillRuntimeEnv, SharedValue<CacheError>>,
-        execution: &effect::PreparedScopedExecution<SharedValue<CacheError>>,
+        storage: effect::EffectConstruction<MandrillRuntimeEnv, SharedValue<CacheError>>,
+        owner: effect::PreparedScopeOwner<SharedValue<CacheError>>,
         prepared: PreparedWeakCacheStorage<Vec<u8>, Arc<[u8]>, CacheError>,
         ready: Deferred<RuntimeWeakCache, (MandrillStatus, &'static str)>,
         close_signal: Cancellation,
-    ) -> Effect<(), SharedValue<CacheError>, MandrillRuntimeEnv> {
-        let slot = Arc::new(MetadataLock::new(Some(prepared)));
+    ) -> BridgeResult<Effect<(), SharedValue<CacheError>, MandrillRuntimeEnv>> {
         effect_scope! {
-            storage: storage,
-            execution: execution,
-            body: move |scope| {
-                let ready = ready.clone();
-                let close_signal = close_signal.try_clone().ok();
-                let Some(mem) = slot.with(Option::take) else {
-                    return effect_fail! { error: SharedValue::new(CacheError::Aborted) };
+            prepared;
+            owner: owner,
+            body: move |prepared_scope| {
+                let scope = match effect_scope! {
+                    from_prepared;
+                    scope: prepared_scope,
+                    storage: &storage,
+                } {
+                    Ok(s) => s,
+                    Err(mem) => {
+                        return effect_fail! { error: SharedValue::new(CacheError::Capacity(mem)) };
+                    }
                 };
                 let eff = weak_cache! {
                     scope: scope,
-                    memory: mem,
+                    memory: prepared,
                     on_capacity: CacheError::Capacity,
                 };
                 effect! {
@@ -980,13 +1023,14 @@ impl LiveWeakCache {
                     program: eff,
                     body: move |wc| {
                         let ready = ready.clone();
-                        let close_signal = close_signal.as_ref().and_then(|c| c.try_clone().ok());
+                        let close_signal = close_signal.try_clone().ok();
                         effect_future! {
                             exit_with_context;
                             body: move |env: Arc<MandrillRuntimeEnv>, _ctx| {
                                 let ready = ready.clone();
                                 let wc = wc.clone();
-                                let close_signal = close_signal.as_ref().and_then(|c| c.try_clone().ok());
+                                let close_signal =
+                                    close_signal.as_ref().and_then(|c| c.try_clone().ok());
                                 async move {
                                     let _ = env.complete_deferred_now(&ready, Exit::Success(wc));
                                     if let Some(sig) = close_signal {
@@ -1000,11 +1044,12 @@ impl LiveWeakCache {
                 }
             },
         }
+        .map_err(|e| (map_memory_status(e), "weak_cache prepared scope effect refused"))
     }
 
     fn close(mut self, env: &Arc<MandrillRuntimeEnv>) {
-        self.retained.with(BTreeMap::clear);
-        self.keys.with(BTreeMap::clear);
+        self.retained.clear_and_release();
+        self.keys.clear_and_release();
         drop(self.op_frames.take());
         drop(self.cache.take());
         close_actor_bounded(env, &self.close_signal, self.join_handle.take());
@@ -1118,8 +1163,8 @@ impl LiveDepCache {
             .map_err(|e| (map_memory_status(e), "dep_cache close cancellation clone refused"))?;
         let ready = Deferred::<RuntimeDepCache, (MandrillStatus, &'static str)>::new();
         let lifecycle = Self::build_lifecycle(
-            &scoped.storage,
-            &scoped.execution,
+            scoped.storage,
+            scoped.owner,
             DepCacheBuildConfig {
                 max_entries,
                 max_active,
@@ -1128,7 +1173,7 @@ impl LiveDepCache {
                 ready: ready.clone(),
                 close_signal: close_for_actor,
             },
-        );
+        )?;
         let sealed_mem = scoped.memory.seal();
         let (cache, join_handle) = spawn_scoped_actor(
             env,
@@ -1172,10 +1217,10 @@ impl LiveDepCache {
     }
 
     fn build_lifecycle(
-        storage: &effect::EffectConstruction<MandrillRuntimeEnv, SharedValue<DepErr>>,
-        execution: &effect::PreparedScopedExecution<SharedValue<DepErr>>,
+        storage: effect::EffectConstruction<MandrillRuntimeEnv, SharedValue<DepErr>>,
+        owner: effect::PreparedScopeOwner<SharedValue<DepErr>>,
         build: DepCacheBuildConfig,
-    ) -> Effect<(), SharedValue<DepErr>, MandrillRuntimeEnv> {
+    ) -> BridgeResult<Effect<(), SharedValue<DepErr>, MandrillRuntimeEnv>> {
         let DepCacheBuildConfig {
             max_entries,
             max_active,
@@ -1185,27 +1230,26 @@ impl LiveDepCache {
             close_signal,
         } = build;
         let policy = Self::make_policy(max_entries, max_active);
-        let storage_slot = Arc::new(MetadataLock::new(Some(dep_storage)));
         effect_scope! {
-            storage: storage,
-            execution: execution,
-            body: move |scope| {
-                let ready = ready.clone();
-                let close_signal = close_signal.try_clone().ok();
-                let dep_pool = Arc::clone(&dep_pool);
-                let Some(mem) = storage_slot.with(Option::take) else {
-                    return effect_fail! {
-                        error: SharedValue::new(DependencyCacheError::Load(CacheError::Aborted))
-                    };
+            prepared;
+            owner: owner,
+            body: move |prepared_scope| {
+                let scope = match effect_scope! {
+                    from_prepared;
+                    scope: prepared_scope,
+                    storage: &storage,
+                } {
+                    Ok(s) => s,
+                    Err(mem) => {
+                        return effect_fail! {
+                            error: SharedValue::new(DependencyCacheError::Memory(mem))
+                        };
+                    }
                 };
                 let eff = dependency_cache! {
                     scope: scope,
-                    policy: PreparedDependencyPolicy {
-                        config: policy.config.clone(),
-                        options: policy.options.clone(),
-                        dependency_equal: Arc::clone(&policy.dependency_equal),
-                    },
-                    memory: mem,
+                    policy: policy,
+                    memory: dep_storage,
                     dependency_pool: dep_pool,
                     load: |_key, _writer| effect_fail! { error: CacheError::Miss },
                 };
@@ -1214,13 +1258,14 @@ impl LiveDepCache {
                     program: eff,
                     body: move |dc| {
                         let ready = ready.clone();
-                        let close_signal = close_signal.as_ref().and_then(|c| c.try_clone().ok());
+                        let close_signal = close_signal.try_clone().ok();
                         effect_future! {
                             exit_with_context;
                             body: move |env: Arc<MandrillRuntimeEnv>, _ctx| {
                                 let ready = ready.clone();
                                 let cloned = dc.try_clone();
-                                let close_signal = close_signal.as_ref().and_then(|c| c.try_clone().ok());
+                                let close_signal =
+                                    close_signal.as_ref().and_then(|c| c.try_clone().ok());
                                 async move {
                                     match cloned {
                                         Ok(c) => {
@@ -1247,6 +1292,7 @@ impl LiveDepCache {
                 }
             },
         }
+        .map_err(|e| (map_memory_status(e), "dep_cache prepared scope effect refused"))
     }
 
     fn clone_handle(&self) -> Result<(RuntimeDepCache, RunFrames), MandrillStatus> {
@@ -1338,16 +1384,17 @@ impl JsonWriterSlot {
 pub struct EffectOpsState {
     pub(crate) alloc: RegionAllocator<'static>,
     cache: MetadataLock<Option<LiveCache>>,
-    weak_caches: MetadataLock<BTreeMap<u64, LiveWeakCache>>,
-    dep_caches: MetadataLock<BTreeMap<u64, LiveDepCache>>,
-    writers: MetadataLock<BTreeMap<u64, JsonWriterSlot>>,
+    weak_caches: RegionalHandleTable<LiveWeakCache>,
+    dep_caches: RegionalHandleTable<LiveDepCache>,
+    writers: RegionalHandleTable<JsonWriterSlot>,
     pub config_stores: ConfigStoreTable,
     pub metric_recorders: MetricRecorderTable,
     next_id: AtomicU64,
+    handle_capacity: usize,
 }
 
 impl EffectOpsState {
-    pub fn new(alloc: RegionAllocator<'static>) -> BridgeResult<Self> {
+    pub fn new(alloc: RegionAllocator<'static>, handle_capacity: usize) -> BridgeResult<Self> {
         let cfg_alloc = crate::memory::clone_region_alloc(
             &alloc,
             "config store table allocator clone refused",
@@ -1357,19 +1404,28 @@ impl EffectOpsState {
             "metric recorder table allocator clone refused",
         )?;
         Ok(Self {
-            config_stores: ConfigStoreTable::new(cfg_alloc),
-            metric_recorders: MetricRecorderTable::new(met_alloc),
+            config_stores: ConfigStoreTable::new(cfg_alloc, handle_capacity),
+            metric_recorders: MetricRecorderTable::new(met_alloc, handle_capacity),
             alloc,
             cache: MetadataLock::new(None),
-            weak_caches: MetadataLock::new(BTreeMap::new()),
-            dep_caches: MetadataLock::new(BTreeMap::new()),
-            writers: MetadataLock::new(BTreeMap::new()),
+            weak_caches: RegionalHandleTable::new(),
+            dep_caches: RegionalHandleTable::new(),
+            writers: RegionalHandleTable::new(),
             next_id: AtomicU64::new(1),
+            handle_capacity,
         })
     }
 
     fn alloc_id(&self) -> u64 {
         self.next_id.fetch_add(1, Ordering::Relaxed)
+    }
+
+    const fn record_handle_cap(&self, _rt: &MandrillRuntimeInner) -> usize {
+        self.handle_capacity
+    }
+
+    const fn writer_handle_cap(&self) -> usize {
+        self.handle_capacity
     }
 
     /// Deterministically close every active regional cache, config store, metric recorder,
@@ -1378,24 +1434,9 @@ impl EffectOpsState {
         if let Some(live) = self.cache.with(Option::take) {
             live.close(env);
         }
-        let weaks: Vec<LiveWeakCache> = self
-            .weak_caches
-            .with(|m| core::mem::take(m).into_values().collect());
-        for wc in weaks {
-            wc.close(env);
-        }
-        let deps: Vec<LiveDepCache> = self
-            .dep_caches
-            .with(|m| core::mem::take(m).into_values().collect());
-        for dc in deps {
-            dc.close(env);
-        }
-        let writers: Vec<JsonWriterSlot> = self
-            .writers
-            .with(|m| core::mem::take(m).into_values().collect());
-        for w in writers {
-            w.close_and_drop();
-        }
+        self.weak_caches.drain_each(|_, wc| wc.close(env));
+        self.dep_caches.drain_each(|_, dc| dc.close(env));
+        self.writers.drain_each(|_, w| w.close_and_drop());
         self.config_stores.shutdown();
         self.metric_recorders.shutdown();
     }
@@ -1661,20 +1702,33 @@ impl EffectOpsState {
             let live = slot
                 .as_ref()
                 .ok_or((MandrillStatus::Closed, "cache unavailable"))?;
-            let already_active = live.inflight.with(|m| m.contains_key(&key_arc));
-            if already_active {
+            if live.inflight.contains_key(&key_arc) {
                 return Ok(None);
             }
             let (cache_handle, frames) = live
                 .clone_handle()
                 .map_err(|st| (st, "cache clone refused"))?;
-            let active_now = live.inflight.with(|m| m.len());
-            if active_now >= live.max_active {
+            if live.inflight.len() >= live.max_active {
                 return Err((MandrillStatus::NoSlot, "cache active admission limit reached"));
             }
             let token = live.next_flight_token.fetch_add(1, Ordering::Relaxed);
             let started = Deferred::<(), ()>::new();
             let result_def = Deferred::<CachedEntry, CacheError>::new();
+            if let Err((st, msg, _)) = live.inflight.try_insert_in(
+                &self.alloc,
+                live.max_active,
+                Arc::clone(&key_arc),
+                InFlightCompute {
+                    token,
+                    key: Arc::clone(&key_arc),
+                    started: started.clone(),
+                    result: result_def,
+                    leader_task: None,
+                },
+                "cache inflight compute map refused",
+            ) {
+                return Err((st, msg));
+            }
             let env_bg = Arc::clone(&rt.env);
             let key_bg = Arc::clone(&key_arc);
             let (trace_hi, trace_lo, span_id) = rt.env.current_trace_ids();
@@ -1701,29 +1755,17 @@ impl EffectOpsState {
                 }
                 .await;
             });
-            live.inflight.with(|m| {
-                let _ = m.insert(
-                    Arc::clone(&key_arc),
-                    InFlightCompute {
-                        token,
-                        key: Arc::clone(&key_arc),
-                        started: started.clone(),
-                        result: result_def,
-                        leader_task: Some(leader_task),
-                    },
-                );
+            let _ = live.inflight.get_mut_with(&key_arc, |entry| {
+                entry.leader_task = Some(leader_task);
             });
             Ok(Some((token, started)))
         })?;
         if let Some((token, started)) = action {
-            let cancel = rt
-                .env
-                .cancellation
-                .try_clone()
-                .map_err(|e| (map_memory_status(e), "cache flight cancel clone refused"))?;
-            let _ = rt.env.block_on_timeout(
+            let _ = await_deferred_bounded(
+                &rt.env,
+                &started,
                 Duration::from_secs(2),
-                rt.env.await_deferred(&started, cancel),
+                "timed out waiting for cache compute flight start",
             );
             return Ok(ComputeBeginOutcome::Leader { token });
         }
@@ -1745,12 +1787,12 @@ impl EffectOpsState {
             let live = slot
                 .as_ref()
                 .ok_or((MandrillStatus::Closed, "cache unavailable"))?;
-            let flight = live.inflight.with(|m| {
-                let key_opt = m
+            let key_opt = live.inflight.with_entries(|entries| {
+                entries
                     .iter()
-                    .find_map(|(k, v)| (v.token == token).then(|| Arc::clone(k)));
-                key_opt.and_then(|k| m.remove(&k))
+                    .find_map(|(k, v)| (v.token == token).then(|| Arc::clone(k)))
             });
+            let flight = key_opt.and_then(|k| live.inflight.remove(&k));
             let Some(flight) = flight else {
                 return Err((MandrillStatus::NotFound, "cache compute flight token not found"));
             };
@@ -1806,12 +1848,13 @@ impl EffectOpsState {
 
     /// Invalidate one key through `effect::Cache::invalidate` + exact ACL2 byte subtraction.
     pub fn cache_invalidate(&self, rt: &MandrillRuntimeInner, key: &[u8]) -> BridgeResult<()> {
+        let key_arc: Arc<[u8]> = Arc::from(key);
         let Some((was_present, flight_opt, cache_clone)) = self.cache.with(|slot| {
             slot.as_ref().map(|live| {
                 let removed = live
                     .ledger
                     .with(|l| l.as_mut().is_some_and(|led| led.remove_key(key)));
-                let flight = live.inflight.with(|m| m.remove(key));
+                let flight = live.inflight.remove(&key_arc);
                 (removed, flight, live.clone_handle())
             })
         }) else {
@@ -1826,7 +1869,7 @@ impl EffectOpsState {
             }
         }
         let (cache_handle, frames) = cache_clone.map_err(|st| (st, "cache clone refused"))?;
-        let eff = cache_handle.invalidate::<MandrillRuntimeEnv>(Arc::from(key));
+        let eff = cache_handle.invalidate::<MandrillRuntimeEnv>(key_arc);
         match rt.env.block_on_with_frames(&eff, frames) {
             Exit::Success(()) if was_present => Ok(()),
             Exit::Success(()) => Err((MandrillStatus::NotFound, "cache key not found")),
@@ -1880,10 +1923,18 @@ impl EffectOpsState {
             "weak_cache allocator clone refused",
         )?;
         let live = LiveWeakCache::open(alloc, &rt.env, associations, active_nz)?;
+        let cap = self.record_handle_cap(rt);
         let id = self.alloc_id();
-        self.weak_caches.with(|m| {
-            let _ = m.insert(id, live);
-        });
+        if let Err((st, msg, rejected)) = self.weak_caches.try_insert_in(
+            &self.alloc,
+            cap,
+            id,
+            live,
+            "weak_cache handle table refused",
+        ) {
+            rejected.close(&rt.env);
+            return Err((st, msg));
+        }
         Ok(id)
     }
 
@@ -1895,29 +1946,37 @@ impl EffectOpsState {
         key: &[u8],
         val: &[u8],
     ) -> BridgeResult<Arc<[u8]>> {
-        let (wc, frames, key_arc) = self.weak_caches.with(|m| -> BridgeResult<_> {
-            let live = m
-                .get(&id)
-                .ok_or((MandrillStatus::NotFound, "weak_cache handle not found"))?;
-            let wc = live
-                .cache
-                .as_ref()
-                .ok_or((MandrillStatus::Closed, "weak_cache closed"))?
-                .clone();
-            let frames = live
-                .op_frames
-                .as_ref()
-                .ok_or((MandrillStatus::Closed, "weak_cache closed"))?
-                .try_clone()
-                .map_err(|e| (map_memory_status(e), "weak_cache frames clone refused"))?;
-            let key_arc = live.keys.with(|km| {
-                Arc::clone(
-                    km.entry(key.to_vec())
-                        .or_insert_with(|| Arc::new(key.to_vec())),
-                )
-            });
-            Ok((wc, frames, key_arc))
-        })?;
+        let (wc, frames, key_arc) = self
+            .weak_caches
+            .get_with(&id, |live| -> BridgeResult<_> {
+                let wc = live
+                    .cache
+                    .as_ref()
+                    .ok_or((MandrillStatus::Closed, "weak_cache closed"))?
+                    .clone();
+                let frames = live
+                    .op_frames
+                    .as_ref()
+                    .ok_or((MandrillStatus::Closed, "weak_cache closed"))?
+                    .try_clone()
+                    .map_err(|e| (map_memory_status(e), "weak_cache frames clone refused"))?;
+                let key_vec = key.to_vec();
+                let key_arc = if let Some(existing) = live.keys.get_with(&key_vec, Arc::clone) {
+                    existing
+                } else {
+                    let created = Arc::new(key_vec.clone());
+                    let _ = live.keys.insert_in(
+                        &self.alloc,
+                        live.associations,
+                        key_vec,
+                        Arc::clone(&created),
+                        "weak_cache key table refused",
+                    )?;
+                    created
+                };
+                Ok((wc, frames, key_arc))
+            })
+            .ok_or((MandrillStatus::NotFound, "weak_cache handle not found"))??;
         let part = if partition.is_empty() {
             CachePartition::Default
         } else {
@@ -1949,13 +2008,17 @@ impl EffectOpsState {
             .with(Arc::clone)
             .map_err(|d| (map_defect_status(&d), "weak_cache value read defect"))?;
         let part_key = (!partition.is_empty()).then(|| partition.to_owned());
-        self.weak_caches.with(|m| {
-            if let Some(live) = m.get(&id) {
-                live.retained.with(|rm| {
-                    let _ = rm.insert((part_key, key.to_vec()), weak_val);
-                });
-            }
-        });
+        if let Some(res) = self.weak_caches.get_with(&id, |live| {
+            live.retained.insert_in(
+                &self.alloc,
+                live.associations,
+                (part_key, key.to_vec()),
+                weak_val,
+                "weak_cache retained table refused",
+            )
+        }) {
+            let _ = res?;
+        }
         Ok(bytes)
     }
 
@@ -1965,30 +2028,40 @@ impl EffectOpsState {
         id: u64,
         key: &[u8],
     ) -> BridgeResult<()> {
-        let (wc, frames, key_arc) = self.weak_caches.with(|m| -> BridgeResult<_> {
-            let live = m
-                .get(&id)
-                .ok_or((MandrillStatus::NotFound, "weak_cache handle not found"))?;
-            let wc = live
-                .cache
-                .as_ref()
-                .ok_or((MandrillStatus::Closed, "weak_cache closed"))?
-                .clone();
-            let frames = live
-                .op_frames
-                .as_ref()
-                .ok_or((MandrillStatus::Closed, "weak_cache closed"))?
-                .try_clone()
-                .map_err(|e| (map_memory_status(e), "weak_cache frames clone refused"))?;
-            let key_arc = live
-                .keys
-                .with(|km| km.remove(key))
-                .ok_or((MandrillStatus::NotFound, "weak_cache key not found"))?;
-            live.retained.with(|rm| {
-                rm.retain(|(_, k), _| k.as_slice() != key);
-            });
-            Ok((wc, frames, key_arc))
-        })?;
+        let key_vec = key.to_vec();
+        let (wc, frames, key_arc) = self
+            .weak_caches
+            .get_with(&id, |live| -> BridgeResult<_> {
+                let wc = live
+                    .cache
+                    .as_ref()
+                    .ok_or((MandrillStatus::Closed, "weak_cache closed"))?
+                    .clone();
+                let frames = live
+                    .op_frames
+                    .as_ref()
+                    .ok_or((MandrillStatus::Closed, "weak_cache closed"))?
+                    .try_clone()
+                    .map_err(|e| (map_memory_status(e), "weak_cache frames clone refused"))?;
+                let key_arc = live
+                    .keys
+                    .remove(&key_vec)
+                    .ok_or((MandrillStatus::NotFound, "weak_cache key not found"))?;
+                loop {
+                    let matching = live.retained.with_entries(|entries| {
+                        entries
+                            .iter()
+                            .find(|((_, k), _)| k.as_slice() == key)
+                            .map(|(rk, _)| rk.clone())
+                    });
+                    let Some(rk) = matching else {
+                        break;
+                    };
+                    let _ = live.retained.remove(&rk);
+                }
+                Ok((wc, frames, key_arc))
+            })
+            .ok_or((MandrillStatus::NotFound, "weak_cache handle not found"))??;
         let eff = wc.invalidate::<MandrillRuntimeEnv>(&key_arc);
         match rt.env.block_on_with_frames(&eff, frames) {
             Exit::Success(()) => Ok(()),
@@ -2005,8 +2078,7 @@ impl EffectOpsState {
     }
 
     pub fn weak_cache_destroy(&self, rt: &MandrillRuntimeInner, id: u64) -> BridgeResult<()> {
-        let removed = self.weak_caches.with(|m| m.remove(&id));
-        removed.map_or(
+        self.weak_caches.remove(&id).map_or(
             Err((MandrillStatus::NotFound, "weak_cache handle not found")),
             |live| {
                 live.close(&rt.env);
@@ -2018,6 +2090,16 @@ impl EffectOpsState {
     // -----------------------------------------------------------------------
     // Regional `PreparedDependencyCache` Operations
     // -----------------------------------------------------------------------
+
+    fn clone_dep_cache(&self, id: u64) -> BridgeResult<(RuntimeDepCache, RunFrames, usize)> {
+        self.dep_caches
+            .get_with(&id, |live| {
+                live.clone_handle()
+                    .map(|(c, f)| (c, f, live.max_deps))
+                    .map_err(|st| (st, "dep_cache clone refused"))
+            })
+            .ok_or((MandrillStatus::NotFound, "dep_cache handle not found"))?
+    }
 
     pub fn dep_cache_create(
         &self,
@@ -2036,12 +2118,19 @@ impl EffectOpsState {
             &self.alloc,
             "dep_cache allocator clone refused",
         )?;
-        let live =
-            LiveDepCache::open(alloc, &rt.env, entries_nz, active_nz, deps_nz)?;
+        let live = LiveDepCache::open(alloc, &rt.env, entries_nz, active_nz, deps_nz)?;
+        let cap = self.record_handle_cap(rt);
         let id = self.alloc_id();
-        self.dep_caches.with(|m| {
-            let _ = m.insert(id, live);
-        });
+        if let Err((st, msg, rejected)) = self.dep_caches.try_insert_in(
+            &self.alloc,
+            cap,
+            id,
+            live,
+            "dep_cache handle table refused",
+        ) {
+            rejected.close(&rt.env);
+            return Err((st, msg));
+        }
         Ok(id)
     }
 
@@ -2053,15 +2142,7 @@ impl EffectOpsState {
         val: &[u8],
         deps: &[Vec<u8>],
     ) -> BridgeResult<()> {
-        let (dc, frames, max_deps) = self.dep_caches.with(|m| -> BridgeResult<_> {
-            let live = m
-                .get(&id)
-                .ok_or((MandrillStatus::NotFound, "dep_cache handle not found"))?;
-            let (c, f) = live
-                .clone_handle()
-                .map_err(|st| (st, "dep_cache clone refused"))?;
-            Ok((c, f, live.max_deps))
-        })?;
+        let (dc, frames, max_deps) = self.clone_dep_cache(id)?;
         if deps.len() > max_deps {
             return Err((MandrillStatus::NoSlot, "dependency count exceeds max_deps"));
         }
@@ -2092,13 +2173,7 @@ impl EffectOpsState {
         id: u64,
         key: &[u8],
     ) -> BridgeResult<Arc<[u8]>> {
-        let (dc, frames) = self.dep_caches.with(|m| -> BridgeResult<_> {
-            let live = m
-                .get(&id)
-                .ok_or((MandrillStatus::NotFound, "dep_cache handle not found"))?;
-            live.clone_handle()
-                .map_err(|st| (st, "dep_cache clone refused"))
-        })?;
+        let (dc, frames, _) = self.clone_dep_cache(id)?;
         let eff = dc.try_get::<MandrillRuntimeEnv>(key.to_vec());
         let found = match rt.env.block_on_with_frames(&eff, frames) {
             Exit::Success(opt) => opt,
@@ -2127,13 +2202,7 @@ impl EffectOpsState {
         id: u64,
         key: &[u8],
     ) -> BridgeResult<()> {
-        let (dc, frames) = self.dep_caches.with(|m| -> BridgeResult<_> {
-            let live = m
-                .get(&id)
-                .ok_or((MandrillStatus::NotFound, "dep_cache handle not found"))?;
-            live.clone_handle()
-                .map_err(|st| (st, "dep_cache clone refused"))
-        })?;
+        let (dc, frames, _) = self.clone_dep_cache(id)?;
         let eff = dc.invalidate::<MandrillRuntimeEnv>(key.to_vec());
         match rt.env.block_on_with_frames(&eff, frames) {
             Exit::Success(()) => Ok(()),
@@ -2155,13 +2224,7 @@ impl EffectOpsState {
         id: u64,
         dep: &[u8],
     ) -> BridgeResult<()> {
-        let (dc, frames) = self.dep_caches.with(|m| -> BridgeResult<_> {
-            let live = m
-                .get(&id)
-                .ok_or((MandrillStatus::NotFound, "dep_cache handle not found"))?;
-            live.clone_handle()
-                .map_err(|st| (st, "dep_cache clone refused"))
-        })?;
+        let (dc, frames, _) = self.clone_dep_cache(id)?;
         let eff = dc.invalidate_dependency::<MandrillRuntimeEnv>(dep.to_vec());
         match rt.env.block_on_with_frames(&eff, frames) {
             Exit::Success(()) => Ok(()),
@@ -2179,13 +2242,7 @@ impl EffectOpsState {
     }
 
     pub fn dep_cache_clear(&self, rt: &MandrillRuntimeInner, id: u64) -> BridgeResult<()> {
-        let (dc, frames) = self.dep_caches.with(|m| -> BridgeResult<_> {
-            let live = m
-                .get(&id)
-                .ok_or((MandrillStatus::NotFound, "dep_cache handle not found"))?;
-            live.clone_handle()
-                .map_err(|st| (st, "dep_cache clone refused"))
-        })?;
+        let (dc, frames, _) = self.clone_dep_cache(id)?;
         let eff = dc.clear::<MandrillRuntimeEnv>();
         match rt.env.block_on_with_frames(&eff, frames) {
             Exit::Success(()) => Ok(()),
@@ -2200,8 +2257,7 @@ impl EffectOpsState {
     }
 
     pub fn dep_cache_destroy(&self, rt: &MandrillRuntimeInner, id: u64) -> BridgeResult<()> {
-        let removed = self.dep_caches.with(|m| m.remove(&id));
-        removed.map_or(
+        self.dep_caches.remove(&id).map_or(
             Err((MandrillStatus::NotFound, "dep_cache handle not found")),
             |live| {
                 live.close(&rt.env);
@@ -2317,10 +2373,18 @@ impl EffectOpsState {
             .ok_or((MandrillStatus::InvalidConfig, "json writer max_bytes must be > 0"))?;
         let depth = NonZeroUsize::MIN.saturating_add(63);
         let writer = JsonWriter::new(JsonWriterPolicy { bytes, depth });
+        let cap = self.record_handle_cap(rt);
         let id = self.alloc_id();
-        self.writers.with(|m| {
-            let _ = m.insert(id, JsonWriterSlot::OpenOrdinary(Box::new(writer)));
-        });
+        if let Err((st, msg, rejected)) = self.writers.try_insert_in(
+            &self.alloc,
+            cap,
+            id,
+            JsonWriterSlot::OpenOrdinary(Box::new(writer)),
+            "json writer handle table refused",
+        ) {
+            rejected.close_and_drop();
+            return Err((st, msg));
+        }
         Ok(id)
     }
 
@@ -2373,17 +2437,22 @@ impl EffectOpsState {
                 return Err(map_mem(e));
             }
         };
+        let cap = self.writer_handle_cap();
         let id = self.alloc_id();
-        self.writers.with(|m| {
-            let _ = m.insert(
-                id,
-                JsonWriterSlot::OpenPrepared {
-                    writer: Box::new(writer),
-                    pool: Box::new(pool),
-                    sealed_memory,
-                },
-            );
-        });
+        if let Err((st, msg, rejected)) = self.writers.try_insert_in(
+            &self.alloc,
+            cap,
+            id,
+            JsonWriterSlot::OpenPrepared {
+                writer: Box::new(writer),
+                pool: Box::new(pool),
+                sealed_memory,
+            },
+            "json writer handle table refused",
+        ) {
+            rejected.close_and_drop();
+            return Err((st, msg));
+        }
         Ok(id)
     }
 
@@ -2392,33 +2461,34 @@ impl EffectOpsState {
         writer_id: u64,
         op: impl FnOnce(&mut JsonWriter) -> Result<(), SchemaIssue>,
     ) -> BridgeResult<()> {
-        self.writers.with(|m| {
-            let Some(slot) = m.get_mut(&writer_id) else {
-                return Err((MandrillStatus::NotFound, "json writer handle not found"));
-            };
-            let writer = match slot {
-                JsonWriterSlot::OpenOrdinary(w) | JsonWriterSlot::OpenPrepared { writer: w, .. } => {
-                    w.as_mut()
-                }
-                JsonWriterSlot::Finished(_) => {
-                    return Err((MandrillStatus::Closed, "json writer already finished"));
-                }
-            };
-            op(writer).map_err(|e| map_schema_issue(&e))
-        })
+        self.writers
+            .get_mut_with(&writer_id, |slot| {
+                let writer = match slot {
+                    JsonWriterSlot::OpenOrdinary(w)
+                    | JsonWriterSlot::OpenPrepared { writer: w, .. } => w.as_mut(),
+                    JsonWriterSlot::Finished(_) => {
+                        return Err((MandrillStatus::Closed, "json writer already finished"));
+                    }
+                };
+                op(writer).map_err(|e| map_schema_issue(&e))
+            })
+            .unwrap_or(Err((
+                MandrillStatus::NotFound,
+                "json writer handle not found",
+            )))
     }
 
     pub fn json_writer_f64(&self, writer_id: u64, value: f64) -> BridgeResult<()> {
         if !value.is_finite() {
             return Err((MandrillStatus::InvalidArg, "JSON number must be finite"));
         }
-        let formatted = format!("{value}");
-        self.json_writer_mutate(writer_id, |w| w.number(&formatted))
+        let mut buf = StackFmt::<512>::new();
+        let _ = memory_write! { into: buf, format: format_args!("{value}"), };
+        self.json_writer_mutate(writer_id, |w| w.number(buf.as_str()))
     }
 
     pub fn json_writer_release(&self, writer_id: u64) -> BridgeResult<()> {
-        let removed = self.writers.with(|m| m.remove(&writer_id));
-        removed.map_or(
+        self.writers.remove(&writer_id).map_or(
             Err((MandrillStatus::NotFound, "json writer handle not found")),
             |slot| {
                 slot.close_and_drop();
@@ -2433,36 +2503,48 @@ impl EffectOpsState {
         writer_id: u64,
         out_cap: usize,
     ) -> BridgeResult<(Vec<u8>, bool)> {
-        self.writers.with(|m| {
-            let Some(slot) = m.remove(&writer_id) else {
-                return Err((MandrillStatus::NotFound, "json writer handle not found"));
-            };
-            let bytes = match slot {
-                JsonWriterSlot::OpenOrdinary(w) => {
-                    w.finish().map_err(|e| map_schema_issue(&e))?
+        let finish_res = self
+            .writers
+            .get_mut_with(&writer_id, |slot| -> BridgeResult<(Vec<u8>, bool)> {
+                let current = core::mem::replace(slot, JsonWriterSlot::Finished(Vec::new()));
+                let bytes = match current {
+                    JsonWriterSlot::OpenOrdinary(w) => {
+                        w.finish().map_err(|e| map_schema_issue(&e))?
+                    }
+                    JsonWriterSlot::OpenPrepared {
+                        writer,
+                        pool,
+                        sealed_memory,
+                    } => {
+                        let out_res = writer
+                            .finish_prepared()
+                            .map(|o| o.as_bytes().to_vec())
+                            .map_err(|e| map_schema_issue(&e));
+                        drop(pool);
+                        sealed_memory.close();
+                        drop(sealed_memory);
+                        out_res?
+                    }
+                    JsonWriterSlot::Finished(cached) => cached,
+                };
+                if out_cap >= bytes.len() {
+                    return Ok((bytes, true));
                 }
-                JsonWriterSlot::OpenPrepared {
-                    writer,
-                    pool,
-                    sealed_memory,
-                } => {
-                    let out_res = writer
-                        .finish_prepared()
-                        .map(|o| o.as_bytes().to_vec())
-                        .map_err(|e| map_schema_issue(&e));
-                    drop(pool);
-                    sealed_memory.close();
-                    drop(sealed_memory);
-                    out_res?
-                }
-                JsonWriterSlot::Finished(cached) => cached,
-            };
-            if out_cap >= bytes.len() {
-                return Ok((bytes, true));
+                *slot = JsonWriterSlot::Finished(bytes.clone());
+                Ok((bytes, false))
+            });
+        let (bytes, consumed) = match finish_res {
+            Some(Ok(pair)) => pair,
+            Some(Err(err)) => {
+                let _ = self.writers.remove(&writer_id);
+                return Err(err);
             }
-            let _ = m.insert(writer_id, JsonWriterSlot::Finished(bytes.clone()));
-            Ok((bytes, false))
-        })
+            None => return Err((MandrillStatus::NotFound, "json writer handle not found")),
+        };
+        if consumed {
+            let _ = self.writers.remove(&writer_id);
+        }
+        Ok((bytes, consumed))
     }
 }
 

@@ -3,16 +3,17 @@
 //! `TokioTasks`, and cancel-aware `TokioBlocking` filesystem operations.
 
 use crate::abi::{MandrillEvent, MandrillEventKind, MandrillStatus};
+use crate::event_ring::EventRing;
 use crate::ffi::{BridgeResult, map_memory_status};
 use crate::memory::{BASE_ALIGNMENT, REGION_TOKIO, prepare_subregion_exact_bytes};
-use crate::runtime::{MandrillRuntimeEnv, MandrillRuntimeInner, OpEnv};
-use effect::memory::{Memory, MemoryPolicy, MetadataLock, RegionId};
+use crate::runtime::{Either, MandrillRuntimeEnv, MandrillRuntimeInner, OpEnv, race_futures};
+use core::fmt::Write as _;
+use effect::memory::{FixedIndex, Memory, MemoryPolicy, MetadataLock, RegionId};
 use effect::{
-    Cancellation, ClockError, Exit, PreparedClockCapacity, PreparedClockError, PreparedTestClock,
-    effect_future, effect_try_blocking,
+    Cancellation, ClockError, Effect, Exit, PreparedClockCapacity, PreparedClockError,
+    PreparedTestClock, effect_try_blocking, effect_try_future,
 };
 use effect_tokio::{PreparedTokioClockError, PreparedTokioSleep};
-use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::future::Future;
 use std::io::{Read as _, Write as _};
@@ -25,17 +26,107 @@ use std::time::{Duration, UNIX_EPOCH};
 
 const REGION_TEST_CLOCK: RegionId = RegionId::named("mandrill.test_clock");
 const BLOCKING_IO_CHUNK_BYTES: usize = 16 * 1024;
+const TMP_PATH_STACK_BYTES: usize = 1024;
+const TMP_PATH_EXTRA_BYTES: usize = 80;
+const METADATA_STACK_BYTES: usize = 128;
 static ATOMIC_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+struct StackBuf<const N: usize> {
+    buf: [u8; N],
+    len: usize,
+}
+
+impl<const N: usize> StackBuf<N> {
+    const fn new() -> Self {
+        Self {
+            buf: [0_u8; N],
+            len: 0,
+        }
+    }
+
+    fn as_bytes(&self) -> &[u8] {
+        self.buf.get(..self.len).unwrap_or(&[])
+    }
+
+    fn as_str(&self) -> Result<&str, MandrillStatus> {
+        core::str::from_utf8(self.as_bytes()).map_err(|_| MandrillStatus::InternalDefect)
+    }
+}
+
+impl<const N: usize> core::fmt::Write for StackBuf<N> {
+    fn write_str(&mut self, s: &str) -> core::fmt::Result {
+        let src = s.as_bytes();
+        let end = self.len.checked_add(src.len()).ok_or(core::fmt::Error)?;
+        let dst = self.buf.get_mut(self.len..end).ok_or(core::fmt::Error)?;
+        dst.copy_from_slice(src);
+        self.len = end;
+        Ok(())
+    }
+}
+
+struct TmpPath {
+    stack: StackBuf<TMP_PATH_STACK_BYTES>,
+    overflow: Option<String>,
+}
+
+impl TmpPath {
+    fn as_str(&self) -> Result<&str, MandrillStatus> {
+        self.overflow.as_deref().map_or_else(|| self.stack.as_str(), Ok)
+    }
+}
+
+enum BlockingPayload {
+    Empty,
+    Inline(StackBuf<METADATA_STACK_BYTES>),
+    Bytes(Vec<u8>),
+}
+
+impl BlockingPayload {
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Empty => &[],
+            Self::Inline(buf) => buf.as_bytes(),
+            Self::Bytes(vec) => vec.as_slice(),
+        }
+    }
+}
 
 struct ManagedTestClock {
     clock: PreparedTestClock,
     sealed_memory: Memory<'static>,
 }
 
-/// Owned `effect::PreparedTestClock` handles released cleanly before runtime memory seal.
+fn close_managed_test_clock(entry: ManagedTestClock) {
+    drop(entry.clock);
+    entry.sealed_memory.close();
+    drop(entry.sealed_memory);
+}
+
+fn ensure_clocks_index<'a>(
+    slot: &'a mut Option<FixedIndex<'static, u64, ManagedTestClock>>,
+    rt: &MandrillRuntimeInner,
+) -> BridgeResult<&'a mut FixedIndex<'static, u64, ManagedTestClock>> {
+    if slot.is_none() {
+        let capacity = usize::try_from(rt.config.tokio_timers)
+            .ok()
+            .filter(|&n| n > 0)
+            .ok_or((MandrillStatus::InvalidConfig, "tokio_timers must be > 0"))?;
+        let alloc = rt
+            .memory
+            .allocator(REGION_TOKIO)
+            .map_err(|e| (map_memory_status(e), "PreparedTestClock index allocator refused"))?;
+        let idx = FixedIndex::prepare(alloc, capacity)
+            .map_err(|e| (map_memory_status(e), "PreparedTestClock index refused"))?;
+        *slot = Some(idx);
+    }
+    slot.as_mut()
+        .ok_or((MandrillStatus::InternalDefect, "PreparedTestClock index missing"))
+}
+
+/// Owned `effect::PreparedTestClock` handles stored lazily in `REGION_TOKIO` and released before seal.
 pub struct PreparedTestClockState {
     next_id: AtomicU64,
-    clocks: MetadataLock<BTreeMap<u64, ManagedTestClock>>,
+    clocks: MetadataLock<Option<FixedIndex<'static, u64, ManagedTestClock>>>,
 }
 
 impl PreparedTestClockState {
@@ -43,18 +134,20 @@ impl PreparedTestClockState {
     pub const fn new() -> Self {
         Self {
             next_id: AtomicU64::new(1),
-            clocks: MetadataLock::new(BTreeMap::new()),
+            clocks: MetadataLock::new(None),
         }
     }
 
     pub fn shutdown(&self) {
-        let entries: Vec<ManagedTestClock> =
-            self.clocks.with(|m| core::mem::take(m).into_values().collect());
-        for entry in entries {
-            drop(entry.clock);
-            entry.sealed_memory.close();
-            drop(entry.sealed_memory);
+        let Some(mut idx) = self.clocks.with(Option::take) else {
+            return;
+        };
+        while let Some(id) = idx.entries().last().map(|(k, _)| *k) {
+            if let Some((_, entry)) = idx.remove(&id) {
+                close_managed_test_clock(entry);
+            }
         }
+        drop(idx);
     }
 }
 
@@ -97,12 +190,25 @@ pub fn blocking_active(rt: &MandrillRuntimeInner) -> usize {
     rt.env.blocking.active()
 }
 
-const fn map_clock_err(err: &PreparedTokioClockError) -> MandrillStatus {
+pub const fn map_clock_err(err: &PreparedTokioClockError) -> MandrillStatus {
     match err {
         PreparedTokioClockError::Memory(m) => map_memory_status(*m),
         PreparedTokioClockError::Clock(ClockError::Interrupted) => MandrillStatus::Cancelled,
         PreparedTokioClockError::Clock(ClockError::Overflow) => MandrillStatus::InvalidArg,
         PreparedTokioClockError::Clock(ClockError::Defect(_)) => MandrillStatus::InternalDefect,
+    }
+}
+
+/// Race `future` against a regional `PreparedTokioSleep` and cooperative `Cancellation`.
+pub async fn await_with_prepared_timeout<F: Future>(
+    future: F,
+    sleep: PreparedTokioSleep,
+    cancel: Cancellation,
+) -> Result<F::Output, MandrillStatus> {
+    match race_futures(future, await_prepared_sleep_cancellable(sleep, &cancel)).await {
+        Either::Left(val) => Ok(val),
+        Either::Right(MandrillStatus::Ok) => Err(MandrillStatus::Timeout),
+        Either::Right(st) => Err(st),
     }
 }
 
@@ -146,6 +252,34 @@ pub async fn await_prepared_sleep_cancellable(
     }
 }
 
+async fn run_timer_effect_and_emit(
+    env: Arc<MandrillRuntimeEnv>,
+    op_cancel: Cancellation,
+    program: Effect<(), MandrillStatus, OpEnv>,
+    op_id: u64,
+    aux_id: u64,
+    trace_id_hi: u64,
+    trace_id_lo: u64,
+) {
+    let status = match env.run_cancellable_framed(op_cancel, program).await {
+        Ok(Exit::Success(())) => MandrillStatus::Ok,
+        Ok(Exit::Fail(st)) => st,
+        Ok(Exit::Interrupted) => MandrillStatus::Cancelled,
+        Ok(Exit::Die(_) | Exit::FinalizationFailed(_)) => MandrillStatus::InternalDefect,
+        Err(mem) => map_memory_status(mem),
+    };
+    let event = MandrillEvent {
+        kind: MandrillEventKind::TimerFired as u32,
+        status: status.as_i32(),
+        op_id,
+        aux_id,
+        trace_id_hi,
+        trace_id_lo,
+        ..MandrillEvent::empty()
+    };
+    let _ = env.run_framed(EventRing::push_effect(event)).await;
+}
+
 fn submit_prepared_sleep(
     rt: &MandrillRuntimeInner,
     op_id: u64,
@@ -153,36 +287,20 @@ fn submit_prepared_sleep(
     label: &'static str,
 ) -> BridgeResult<()> {
     let (trace_id_hi, trace_id_lo, _) = rt.env.current_trace_ids();
-    let sleep_slot = Arc::new(MetadataLock::new(Some(sleep)));
-    let program = effect_future! {
-        exit_with_context;
-        body: move |env: Arc<OpEnv>, _ctx| {
-            let sleep = sleep_slot.with(Option::take);
-            async move {
-                let status = match sleep {
-                    None => MandrillStatus::InternalDefect,
-                    Some(s) => await_prepared_sleep_cancellable(s, &env.cancellation).await,
-                };
-                Exit::Success(status)
+    let program: Effect<(), MandrillStatus, OpEnv> = effect_try_future! {
+        once;
+        body: move |cancel| async move {
+            let status = await_prepared_sleep_cancellable(sleep, &cancel).await;
+            if status == MandrillStatus::Ok {
+                Ok(())
+            } else {
+                Err(status)
             }
         },
+        on_error: core::convert::identity,
     };
-    rt.spawn_cancellable_driver(op_id, "tokio", label, 0, move |env, op_cancel| async move {
-        let status = match env.run_cancellable_framed(op_cancel, program).await {
-            Ok(Exit::Success(st) | Exit::Fail(st)) => st,
-            Ok(Exit::Interrupted) => MandrillStatus::Cancelled,
-            Ok(Exit::Die(_) | Exit::FinalizationFailed(_)) => MandrillStatus::InternalDefect,
-            Err(mem) => map_memory_status(mem),
-        };
-        let event = MandrillEvent {
-            kind: MandrillEventKind::TimerFired as u32,
-            status: status.as_i32(),
-            op_id,
-            trace_id_hi,
-            trace_id_lo,
-            ..MandrillEvent::empty()
-        };
-        let _ = env.event_ring.push_async(event).await;
+    rt.spawn_cancellable_driver(op_id, "tokio", label, 0, move |env, op_cancel| {
+        run_timer_effect_and_emit(env, op_cancel, program, op_id, 0, trace_id_hi, trace_id_lo)
     })
 }
 
@@ -321,6 +439,16 @@ pub fn test_clock_create(
         timers: timers_nz,
         advances: advances_nz,
     };
+    rt.test_clocks.clocks.with(|slot| {
+        let idx = ensure_clocks_index(slot, rt)?;
+        if idx.len() >= idx.capacity() {
+            return Err((
+                MandrillStatus::NoSlot,
+                "PreparedTestClock index capacity exhausted",
+            ));
+        }
+        Ok(())
+    })?;
     let map_mem = |e| (map_memory_status(e), "PreparedTestClock memory refused");
     let raw_bytes = cap.storage_bytes().map_err(map_mem)?.get();
     let part_cap = raw_bytes.saturating_mul(2).saturating_add(16 * 1024);
@@ -338,17 +466,26 @@ pub fn test_clock_create(
             .map_err(map_mem)?;
     let sealed_memory = mem.seal();
     let id = rt.test_clocks.next_id.fetch_add(1, Ordering::Relaxed);
-    rt.test_clocks.clocks.with(|m| {
-        let _ = m.insert(id, ManagedTestClock { clock, sealed_memory });
+    let inserted = rt.test_clocks.clocks.with(|slot| {
+        let idx = ensure_clocks_index(slot, rt)?;
+        idx.insert(id, ManagedTestClock { clock, sealed_memory })
+            .map_err(|(_, dropped)| {
+                close_managed_test_clock(dropped);
+                (
+                    MandrillStatus::NoSlot,
+                    "PreparedTestClock index capacity exhausted",
+                )
+            })
     });
-    Ok(id)
+    inserted.map(|_| id)
 }
 
 /// Observe current virtual time (ns) of `PreparedTestClock`.
 pub fn test_clock_now_ns(rt: &MandrillRuntimeInner, clock_id: u64) -> BridgeResult<u64> {
     rt.test_clocks.clocks.with(|m| {
         let entry = m
-            .get(&clock_id)
+            .as_ref()
+            .and_then(|idx| idx.get(&clock_id))
             .ok_or((MandrillStatus::NotFound, "PreparedTestClock not found"))?;
         Ok(u64::try_from(entry.clock.now().as_nanos()).unwrap_or(u64::MAX))
     })
@@ -358,7 +495,8 @@ pub fn test_clock_now_ns(rt: &MandrillRuntimeInner, clock_id: u64) -> BridgeResu
 pub fn test_clock_pending(rt: &MandrillRuntimeInner, clock_id: u64) -> BridgeResult<usize> {
     rt.test_clocks.clocks.with(|m| {
         let entry = m
-            .get(&clock_id)
+            .as_ref()
+            .and_then(|idx| idx.get(&clock_id))
             .ok_or((MandrillStatus::NotFound, "PreparedTestClock not found"))?;
         Ok(entry.clock.pending())
     })
@@ -372,7 +510,8 @@ pub fn test_clock_advance_ns(
 ) -> BridgeResult<u64> {
     let clock = rt.test_clocks.clocks.with(|m| {
         let entry = m
-            .get(&clock_id)
+            .as_ref()
+            .and_then(|idx| idx.get(&clock_id))
             .ok_or((MandrillStatus::NotFound, "PreparedTestClock not found"))?;
         entry
             .clock
@@ -383,12 +522,21 @@ pub fn test_clock_advance_ns(
         .advance(Duration::from_nanos(delta_ns))
         .map_err(|e| map_prepared_test_clock_err(&e))?;
     let timeout = Duration::from_millis(u64::from(rt.env.policy.teardown_drain_timeout_ms));
-    let outcome = rt
+    let sleep = rt
         .env
-        .block_on_timeout(timeout, advance)
-        .map_err(|_| (MandrillStatus::Timeout, "PreparedTestClock advance timed out"))?;
-    outcome.map_err(|e| map_prepared_test_clock_err(&e))?;
-    Ok(u64::try_from(clock.now().as_nanos()).unwrap_or(u64::MAX))
+        .prepared_clock
+        .reserve_sleep(timeout)
+        .map_err(|err| (map_clock_err(&err), "PreparedTestClock timeout sleep refused"))?;
+    let eff: Effect<u64, MandrillStatus, MandrillRuntimeEnv> = effect_try_future! {
+        once;
+        body: move |cancel| async move {
+            let outcome = await_with_prepared_timeout(advance, sleep, cancel).await?;
+            outcome.map_err(|e| map_prepared_test_clock_err(&e).0)?;
+            Ok(u64::try_from(clock.now().as_nanos()).unwrap_or(u64::MAX))
+        },
+        on_error: core::convert::identity,
+    };
+    rt.run_sync_effect(&eff, "PreparedTestClock advance failed")
 }
 
 const fn map_prepared_test_clock_err(err: &PreparedClockError) -> (MandrillStatus, &'static str) {
@@ -415,7 +563,8 @@ pub fn test_clock_submit_sleep_ns(
 ) -> BridgeResult<()> {
     let wait = rt.test_clocks.clocks.with(|m| {
         let entry = m
-            .get(&clock_id)
+            .as_ref()
+            .and_then(|idx| idx.get(&clock_id))
             .ok_or((MandrillStatus::NotFound, "PreparedTestClock not found"))?;
         entry
             .clock
@@ -423,43 +572,45 @@ pub fn test_clock_submit_sleep_ns(
             .map_err(|e| map_prepared_test_clock_err(&e))
     })?;
     let (trace_id_hi, trace_id_lo, _) = rt.env.current_trace_ids();
+    let program: Effect<(), MandrillStatus, OpEnv> = effect_try_future! {
+        once;
+        body: move |cancel| async move {
+            let tick = wait
+                .with_cancellation(cancel)
+                .await
+                .map_err(|err| map_prepared_test_clock_err(&err).0)?;
+            drop(tick);
+            Ok(())
+        },
+        on_error: core::convert::identity,
+    };
     rt.spawn_cancellable_driver(
         op_id,
         "tokio",
         "test_clock_sleep",
         clock_id,
-        move |env, op_cancel| async move {
-            let status = match wait.with_cancellation(op_cancel).await {
-                Ok(tick) => {
-                    drop(tick);
-                    MandrillStatus::Ok
-                }
-                Err(ref err) => map_prepared_test_clock_err(err).0,
-            };
-            let event = MandrillEvent {
-                kind: MandrillEventKind::TimerFired as u32,
-                status: status.as_i32(),
+        move |env, op_cancel| {
+            run_timer_effect_and_emit(
+                env,
+                op_cancel,
+                program,
                 op_id,
-                aux_id: clock_id,
+                clock_id,
                 trace_id_hi,
                 trace_id_lo,
-                ..MandrillEvent::empty()
-            };
-            let _ = env.event_ring.push_async(event).await;
+            )
         },
     )
 }
 
 /// Destroy a `PreparedTestClock` handle and release its sealed memory.
 pub fn test_clock_destroy(rt: &MandrillRuntimeInner, clock_id: u64) -> BridgeResult<()> {
-    let entry = rt
+    let (_, entry) = rt
         .test_clocks
         .clocks
-        .with(|m| m.remove(&clock_id))
+        .with(|m| m.as_mut().and_then(|idx| idx.remove(&clock_id)))
         .ok_or((MandrillStatus::NotFound, "PreparedTestClock not found"))?;
-    drop(entry.clock);
-    entry.sealed_memory.close();
-    drop(entry.sealed_memory);
+    close_managed_test_clock(entry);
     Ok(())
 }
 
@@ -518,6 +669,29 @@ fn read_bounded_file_cancellable(
     Ok(out)
 }
 
+fn format_tmp_path(path: &str, pid: u32, op_id: u64, seq: u64) -> Result<TmpPath, MandrillStatus> {
+    let mut stack = StackBuf::<TMP_PATH_STACK_BYTES>::new();
+    if write!(stack, "{path}.mandrill-tmp-{pid}-{op_id}-{seq}").is_ok() {
+        return Ok(TmpPath {
+            stack,
+            overflow: None,
+        });
+    }
+    let cap = path
+        .len()
+        .checked_add(TMP_PATH_EXTRA_BYTES)
+        .ok_or(MandrillStatus::InvalidArg)?;
+    let mut heap = String::new();
+    heap.try_reserve_exact(cap)
+        .map_err(|_| MandrillStatus::MemoryUnderbudget)?;
+    write!(heap, "{path}.mandrill-tmp-{pid}-{op_id}-{seq}")
+        .map_err(|_| MandrillStatus::InternalDefect)?;
+    Ok(TmpPath {
+        stack: StackBuf::<TMP_PATH_STACK_BYTES>::new(),
+        overflow: Some(heap),
+    })
+}
+
 fn write_atomic_file_cancellable(
     path: &str,
     data: &[u8],
@@ -529,9 +703,10 @@ fn write_atomic_file_cancellable(
     }
     let seq = ATOMIC_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let pid = std::process::id();
-    let tmp_path = format!("{path}.mandrill-tmp-{pid}-{op_id}-{seq}");
+    let tmp_path = format_tmp_path(path, pid, op_id, seq)?;
+    let tmp_str = tmp_path.as_str()?;
     let write_res = (|| -> Result<(), MandrillStatus> {
-        let mut file = File::create(&tmp_path).map_err(|e| map_io_err(&e))?;
+        let mut file = File::create(tmp_str).map_err(|e| map_io_err(&e))?;
         for chunk in data.chunks(BLOCKING_IO_CHUNK_BYTES) {
             if cancel.is_requested() {
                 return Err(MandrillStatus::Cancelled);
@@ -546,16 +721,19 @@ fn write_atomic_file_cancellable(
         if cancel.is_requested() {
             return Err(MandrillStatus::Cancelled);
         }
-        fs::rename(&tmp_path, path).map_err(|e| map_io_err(&e))
+        fs::rename(tmp_str, path).map_err(|e| map_io_err(&e))
     })();
     if write_res.is_err() {
-        let _ = fs::remove_file(&tmp_path);
+        let _ = fs::remove_file(tmp_str);
     }
     write_res?;
     Ok(u64::try_from(data.len()).unwrap_or(u64::MAX))
 }
 
-fn read_metadata_cancellable(path: &str, cancel: &Cancellation) -> Result<(u64, Vec<u8>), MandrillStatus> {
+fn read_metadata_cancellable(
+    path: &str,
+    cancel: &Cancellation,
+) -> Result<(u64, BlockingPayload), MandrillStatus> {
     if cancel.is_requested() {
         return Err(MandrillStatus::Cancelled);
     }
@@ -571,10 +749,25 @@ fn read_metadata_cancellable(path: &str, cancel: &Cancellation) -> Result<(u64, 
             Ok(d) => i64::try_from(d.as_millis()).unwrap_or(i64::MAX),
             Err(e) => -i64::try_from(e.duration().as_millis()).unwrap_or(i64::MAX),
         });
-    let payload = format!(
+    let mut payload = StackBuf::<METADATA_STACK_BYTES>::new();
+    write!(
+        payload,
         "size={size}\tis_file={is_file}\tis_dir={is_dir}\treadonly={readonly}\tmodified_ms={modified_ms}"
-    );
-    Ok((size, payload.into_bytes()))
+    )
+    .map_err(|_| MandrillStatus::InternalDefect)?;
+    Ok((size, BlockingPayload::Inline(payload)))
+}
+
+async fn run_blocking_effect_and_emit(
+    env: Arc<MandrillRuntimeEnv>,
+    op_cancel: Cancellation,
+    program: Effect<(u64, BlockingPayload), MandrillStatus, OpEnv>,
+    op_id: u64,
+    trace_id_hi: u64,
+    trace_id_lo: u64,
+) {
+    let outcome = env.run_cancellable_framed(op_cancel, program).await;
+    push_blocking_bytes_event(&env, op_id, 0, trace_id_hi, trace_id_lo, outcome).await;
 }
 
 async fn push_blocking_bytes_event(
@@ -583,10 +776,11 @@ async fn push_blocking_bytes_event(
     aux_id: u64,
     trace_id_hi: u64,
     trace_id_lo: u64,
-    outcome: Result<Exit<(u64, Vec<u8>), MandrillStatus>, effect::memory::MemoryError>,
+    outcome: Result<Exit<(u64, BlockingPayload), MandrillStatus>, effect::memory::MemoryError>,
 ) {
     let mut event = match outcome {
-        Ok(Exit::Success((resolved_aux, bytes))) => {
+        Ok(Exit::Success((resolved_aux, payload))) => {
+            let bytes = payload.as_slice();
             if bytes.is_empty() {
                 MandrillEvent {
                     kind: MandrillEventKind::BlockingOpComplete as u32,
@@ -596,7 +790,7 @@ async fn push_blocking_bytes_event(
                     ..MandrillEvent::empty()
                 }
             } else {
-                match env.payloads.pin(&bytes) {
+                match env.payloads.pin(bytes) {
                     Ok((resource_id, payload_ptr, payload_len)) => MandrillEvent {
                         kind: MandrillEventKind::BlockingOpComplete as u32,
                         status: MandrillStatus::Ok.as_i32(),
@@ -648,7 +842,11 @@ async fn push_blocking_bytes_event(
     } else {
         0
     };
-    if env.event_ring.push_async(event).await.is_err() && pinned_id > 0 {
+    let pushed = matches!(
+        env.run_framed(EventRing::push_effect(event)).await,
+        Ok(Exit::Success(()))
+    );
+    if !pushed && pinned_id > 0 {
         let _ = env.payloads.release(pinned_id);
     }
 }
@@ -670,7 +868,8 @@ pub fn submit_blocking_file_read(
     let path_owned = path.to_owned();
     let read_eff = effect_try_blocking! {
         body: move |cancel| {
-            read_bounded_file_cancellable(&path_owned, max_bytes, &cancel).map(|b| (0, b))
+            read_bounded_file_cancellable(&path_owned, max_bytes, &cancel)
+                .map(|b| (0, BlockingPayload::Bytes(b)))
         },
         on_error: core::convert::identity,
     };
@@ -679,9 +878,8 @@ pub fn submit_blocking_file_read(
         "tokio",
         "blocking_file_read",
         0,
-        move |env, op_cancel| async move {
-            let outcome = env.run_cancellable_framed(op_cancel, read_eff).await;
-            push_blocking_bytes_event(&env, op_id, 0, trace_id_hi, trace_id_lo, outcome).await;
+        move |env, op_cancel| {
+            run_blocking_effect_and_emit(env, op_cancel, read_eff, op_id, trace_id_hi, trace_id_lo)
         },
     )
 }
@@ -702,7 +900,7 @@ pub fn submit_blocking_file_write_atomic(
     let write_eff = effect_try_blocking! {
         body: move |cancel| {
             write_atomic_file_cancellable(&path_owned, &data, op_id, &cancel)
-                .map(|written| (written, Vec::new()))
+                .map(|written| (written, BlockingPayload::Empty))
         },
         on_error: core::convert::identity,
     };
@@ -711,9 +909,8 @@ pub fn submit_blocking_file_write_atomic(
         "tokio",
         "blocking_file_write_atomic",
         0,
-        move |env, op_cancel| async move {
-            let outcome = env.run_cancellable_framed(op_cancel, write_eff).await;
-            push_blocking_bytes_event(&env, op_id, 0, trace_id_hi, trace_id_lo, outcome).await;
+        move |env, op_cancel| {
+            run_blocking_effect_and_emit(env, op_cancel, write_eff, op_id, trace_id_hi, trace_id_lo)
         },
     )
 }
@@ -738,9 +935,8 @@ pub fn submit_blocking_file_metadata(
         "tokio",
         "blocking_file_metadata",
         0,
-        move |env, op_cancel| async move {
-            let outcome = env.run_cancellable_framed(op_cancel, meta_eff).await;
-            push_blocking_bytes_event(&env, op_id, 0, trace_id_hi, trace_id_lo, outcome).await;
+        move |env, op_cancel| {
+            run_blocking_effect_and_emit(env, op_cancel, meta_eff, op_id, trace_id_hi, trace_id_lo)
         },
     )
 }

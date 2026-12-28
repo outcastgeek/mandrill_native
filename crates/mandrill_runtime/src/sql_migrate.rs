@@ -205,17 +205,15 @@ impl MaintenanceProvider for RuntimeMaintenanceProvider {
 }
 
 /// Run real `effect_sql::verifier::SqlVerifier` on a migration catalog and query list.
-#[expect(
-    clippy::result_large_err,
-    reason = "preserves effect_sql::SqlError across verifier boundary"
-)]
 pub async fn verify_catalog_async(
     catalog: MigrationCatalog,
     queries: Vec<SqlVerificationQuery>,
     verify_reversibility: bool,
-) -> Result<MandrillSqlVerificationReport, SqlError> {
+) -> Result<MandrillSqlVerificationReport, MandrillStatus> {
     let report =
-        SqlVerifier::verify_catalog_and_queries(catalog, &queries, verify_reversibility).await?;
+        SqlVerifier::verify_catalog_and_queries(catalog, &queries, verify_reversibility)
+            .await
+            .map_err(|e| crate::sql::map_sql_error(&e))?;
     Ok(MandrillSqlVerificationReport {
         migrations_applied: u64::try_from(report.migrations_applied).unwrap_or(u64::MAX),
         queries_verified: u64::try_from(report.queries_verified).unwrap_or(u64::MAX),

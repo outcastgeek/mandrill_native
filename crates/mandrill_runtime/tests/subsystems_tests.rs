@@ -13323,6 +13323,38 @@ fn verify_quiet_sync_ffi_and_selective_target_filtering(
             && !logs1.contains("mandrill_runtime::event_ring"),
         "quiet SRE mode must not leak unselected targets or hot-loop sync FFI/ring spam:\n{logs1}"
     );
+
+    // Dynamically enable real per-crate Rust tracing (`effect_sql=debug,effect_server_web=debug`)
+    // from outside Rust with EventRing trace OFF (bit 0 = 0): real `crates/effect*` events must fire.
+    let per_crate = "off,effect_sql=debug,effect_server_web=debug";
+    // SAFETY: live runtime and valid UTF-8 filter slice.
+    check_ok(
+        unsafe { mandrill_otel_configure_tracing(rt, per_crate.as_ptr(), per_crate.len(), 0) },
+        "configure real per-crate Rust filter",
+    )?;
+    let mut obs_pool_id: u64 = 0;
+    // SAFETY: live runtime and valid pointers.
+    check_ok(
+        unsafe { mandrill_sql_pool_open(rt, url.as_ptr(), url.len(), 2, 1, &raw mut obs_pool_id) },
+        "sql_pool_open for real effect_sql::client log",
+    )?;
+    // SAFETY: close second SQL pool cleanly.
+    check_ok(unsafe { mandrill_sql_pool_close(rt, obs_pool_id) }, "sql_pool_close 2")?;
+    let bad_origin = "http://bad origin";
+    // SAFETY: live runtime; invalid origin triggers real `effect_server_web::security` debug log.
+    let _ = unsafe { mandrill_web_check_cors_origin(rt, bad_origin.as_ptr(), bad_origin.len()) };
+
+    let logs_crate = read_recent_logs_str(rt)?;
+    assert!(
+        logs_crate.contains("effect_sql::client")
+            && logs_crate.contains("sql pool client initialized"),
+        "expected genuine effect_sql::client tracing event under `{per_crate}`:\n{logs_crate}"
+    );
+    assert!(
+        logs_crate.contains("effect_server_web::security")
+            && logs_crate.contains("cors origin rejected"),
+        "expected genuine effect_server_web::security tracing event under `{per_crate}`:\n{logs_crate}"
+    );
     Ok(pool_id)
 }
 

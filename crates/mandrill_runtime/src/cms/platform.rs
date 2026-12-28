@@ -11,6 +11,7 @@ use crate::ffi::{BridgeResult, map_memory_status, read_slice_utf8};
 use crate::memory::REGION_CMS;
 use crate::runtime::{MandrillRuntimeEnv, MandrillRuntimeInner};
 use effect::memory::{Buffer, Bytes, MemoryError, PreparedMemory, SlotPool};
+use effect::memory_write;
 use effect_cms::commands::ResourceCommandBindings;
 use effect_cms::content::{PreparedShortcodeRenderer, ShortcodeRenderLimits};
 use effect_cms::definitions::{
@@ -26,7 +27,9 @@ use effect_cms::validation::{
     ActionFormPolicy, Bindings, ValidationError, ValidationResultCapacity,
 };
 use effect_cms::{DefinitionServiceSet, DefinitionServiceSetOptions, cms, compose_platform};
+use effect_server::partition_demand::{PartitionDemand, slot_pool_demand};
 use effect_server::{BodyLimit, ByteFieldBounds, ByteFormPolicy};
+use std::alloc::Layout;
 use std::fmt;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
@@ -55,7 +58,10 @@ impl fmt::Display for CmsBridgeError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Validation(err) => fmt::Display::fmt(err, f),
-            Self::Status { status, message } => write!(f, "{message} (status={})", *status as i32),
+            Self::Status { status, message } => memory_write! {
+                into: *f,
+                format: format_args!("{message} (status={})", *status as i32),
+            },
         }
     }
 }
@@ -309,6 +315,24 @@ fn try_prepare_profile(
     })
 }
 
+fn profile_exact_demand_bytes(profile: CmsProfile) -> Result<u64, MemoryError> {
+    let cms_demand = PreparedCmsMemory::partition_demand(profile.capacity)?;
+    let sc_demand = PreparedShortcodeRenderer::partition_demand(
+        profile.shortcode_calls,
+        profile.shortcode_limits,
+    )?;
+    let scratch_pool = slot_pool_demand::<Buffer<'static>>(profile.scratch_slots)?;
+    let scratch_buf_layout =
+        Layout::array::<u8>(profile.scratch_bytes).map_err(|_| MemoryError::InvalidLayout)?;
+    let scratch_bufs =
+        PartitionDemand::for_repeated_layout(scratch_buf_layout, profile.scratch_slots)?;
+    let total = cms_demand
+        .checked_add(sc_demand)?
+        .checked_add(scratch_pool)?
+        .checked_add(scratch_bufs)?;
+    Ok(u64::try_from(total.bytes.get()).unwrap_or(u64::MAX))
+}
+
 /// Allocate `PreparedCmsMemory`, `PreparedShortcodeRenderer`, and scratch XML buffers in `REGION_CMS`.
 pub fn prepare_cms_bundle(
     memory: &PreparedMemory<'static>,
@@ -318,20 +342,18 @@ pub fn prepare_cms_bundle(
         return Err((MandrillStatus::SubsystemDisabled, "CMS subsystem disabled"));
     }
     let std_profile = standard_cms_profile();
-    let std_needed = PreparedCmsMemory::partition_demand(std_profile.capacity)
-        .and_then(|d| {
-            let sc = PreparedShortcodeRenderer::partition_demand(
-                std_profile.shortcode_calls,
-                std_profile.shortcode_limits,
-            )?;
-            d.checked_add(sc)
-        })
+    let std_total = profile_exact_demand_bytes(std_profile)
         .map_err(|e| (map_memory_status(e), "CMS demand calculation failed"))?;
-    let std_total = u64::try_from(std_needed.bytes.get())
-        .unwrap_or(u64::MAX)
-        .saturating_add(u64::try_from(std_profile.scratch_slots * std_profile.scratch_bytes).unwrap_or(u64::MAX))
-        .saturating_add(16_384);
-    let selected = if cms_bytes >= std_total {
+    let available = memory.usage(REGION_CMS).map_or(cms_bytes, |usage| {
+        u64::try_from(
+            usage
+                .reserved
+                .get()
+                .saturating_sub(usage.active_backing.get()),
+        )
+        .unwrap_or(0)
+    });
+    let selected = if available >= std_total {
         std_profile
     } else {
         compact_cms_profile()

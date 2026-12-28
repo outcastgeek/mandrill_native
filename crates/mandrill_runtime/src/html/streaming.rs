@@ -2,36 +2,42 @@
 //! HTTP-streamed DSD Suspense (`Cache-Control: no-cache`), and single-tree `stream_outlet()`
 //! `ProgressivePage` split rendering inside `REGION_HTML`.
 
-use super::{HtmlState, SplitSinkPayload, checkout_html_temp_buffer, map_html_err};
+use super::{HtmlState, checkout_html_temp_buffer, map_html_err};
 use crate::abi::{MandrillEvent, MandrillEventKind, MandrillStatus};
-use crate::ffi::{BridgeResult, map_memory_status};
+use crate::event_ring::{EventRing, InFlightMeta};
+use crate::ffi::{BridgeResult, RegionalVec, map_memory_status};
 use crate::html_abi::{
     MANDRILL_HTML_SLOT_FLAG_ERR_FALLBACK, MANDRILL_HTML_SLOT_FLAG_NONE,
     MANDRILL_HTML_SLOT_FLAG_TIMEOUT_FALLBACK, MandrillHtmlRuntimeConfig,
     MandrillHtmlSlotFaultKind, MandrillHtmlSuspenseConfig, MandrillShadowRootMode,
 };
 use crate::memory::REGION_HTML;
-use crate::runtime::{MandrillRuntimeEnv, MandrillRuntimeInner, timeout_on_clock};
-use effect::memory::{Buffer, BufferView, Bytes as MemBytes, FramePool, MemoryError};
+use crate::runtime::{MandrillRuntimeEnv, MandrillRuntimeInner, OpEnv};
+use crate::tokio_ops::{
+    await_prepared_sleep_cancellable, await_with_prepared_timeout, map_clock_err,
+};
+use effect::memory::{Buffer, BufferView, Bytes as MemBytes, FramePool, MemoryError, MetadataLock};
 use effect::{
-    Cancellation, Effect, EffectEnvironment, PreparedCleanupPool, PreparedScopeClose, effect,
-    effect_try_future,
+    Cancellation, Effect, EffectEnvironment, Exit, PreparedCleanupPool, PreparedScopeClose, effect,
+    effect_future, effect_map, effect_try_future,
 };
 use effect_html::effect_render::{measure_split_html, render_split_into_pooled_leases};
-use effect_html::elements::{
-    HtmlNode, ShadowRootMode, ShadowRootNode, stream_outlet, trusted_html,
-};
+use effect_html::elements::{HtmlNode, ShadowRootMode};
 use effect_html::error::HtmlError;
 use effect_html::html;
 use effect_html::runtime::{HasHtmlRuntime, HtmlRuntime, HtmlRuntimeConfig, HtmlRuntimeDemand};
 use effect_html::sink::{HtmlSink, TrustedHtml};
+use effect_html::tags::shadow_root;
 use effect_server::partition_demand::layout_envelope;
-use effect_tokio::{TokioClock, TokioTasks};
+use effect_tokio::{PreparedTokioSleep, TokioClock, TokioTasks};
 use std::alloc::Layout;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
+
+const HTML_STREAM_CONTENT_TYPE: &str = "text/html; charset=utf-8";
+const HTML_NO_CACHE_HEADER: (&str, &str) = ("Cache-Control", "no-cache");
 
 /// Framed `EffectEnvironment` carrying `HtmlRuntime<HtmlError, Self>` inside `R`.
 #[derive(EffectEnvironment)]
@@ -49,6 +55,28 @@ pub struct HtmlExecEnv {
 impl HasHtmlRuntime<HtmlError> for HtmlExecEnv {
     fn html_runtime(&self) -> &HtmlRuntime<HtmlError, Self> {
         &self.html_runtime
+    }
+}
+
+trait HasMandrillEnv: Send + Sync + 'static {
+    fn runtime_env(&self) -> &Arc<MandrillRuntimeEnv>;
+
+    fn on_slot_start(&self) {}
+}
+
+impl HasMandrillEnv for OpEnv {
+    fn runtime_env(&self) -> &Arc<MandrillRuntimeEnv> {
+        &self.inner
+    }
+}
+
+impl HasMandrillEnv for HtmlExecEnv {
+    fn runtime_env(&self) -> &Arc<MandrillRuntimeEnv> {
+        &self.inner
+    }
+
+    fn on_slot_start(&self) {
+        let _ = self.html_runtime().chunk_pool_usage();
     }
 }
 
@@ -79,13 +107,13 @@ impl LiveHtmlRuntime {
     }
 }
 
-/// Regional storage for a retained Suspense/Progressive closing suffix.
-pub enum SuffixStorage {
+/// Regional storage for rendered HTML slices and retained Suspense/Progressive closing suffixes.
+pub enum RegionalHtmlBytes {
     Pooled(BufferView<'static>),
     Regional(Buffer<'static>),
 }
 
-impl SuffixStorage {
+impl RegionalHtmlBytes {
     #[must_use]
     pub fn as_slice(&self) -> &[u8] {
         match self {
@@ -167,20 +195,21 @@ pub struct SuspenseSession {
     pub config: SuspenseConfig,
     pub cancel: Option<Cancellation>,
     pub submitted: usize,
-    pub slots: Vec<SettledSuspenseSlot>,
+    pub slot_capacity: usize,
+    pub slots: RegionalVec<SettledSuspenseSlot>,
     pub fatal_status: Option<(MandrillStatus, &'static str)>,
-    pub cached_html: Option<Vec<u8>>,
+    pub cached_html: Option<RegionalHtmlBytes>,
 }
 
 pub struct HttpSuspenseSession {
-    pub suffix: SuffixStorage,
+    pub suffix: RegionalHtmlBytes,
     pub remaining: u32,
     pub cancel: Option<Cancellation>,
 }
 
 pub struct ProgressiveSession {
     pub request_id: u64,
-    pub suffix: SuffixStorage,
+    pub suffix: RegionalHtmlBytes,
     pub first_error: Option<(MandrillStatus, &'static str)>,
     pub max_chunk_bytes: Option<usize>,
 }
@@ -209,11 +238,17 @@ pub struct SuspenseSlotSubmitV2<'a> {
     pub timeout_markup: &'a str,
 }
 
-#[derive(Clone)]
-struct SlotV2TaskArgs {
+#[derive(Clone, Copy)]
+struct SlotEventMeta {
     stream_id: u64,
     op_id: u64,
     slot_index: u32,
+    trace_hi: u64,
+    trace_lo: u64,
+}
+
+struct SlotV2TaskArgs {
+    meta: SlotEventMeta,
     fault_kind: MandrillHtmlSlotFaultKind,
     delay_ms: u64,
     effective_timeout_ms: u64,
@@ -221,8 +256,6 @@ struct SlotV2TaskArgs {
     ok_markup: String,
     err_markup: String,
     timeout_markup: String,
-    trace_hi: u64,
-    trace_lo: u64,
 }
 
 struct SlotBodyNode<'a> {
@@ -234,11 +267,11 @@ impl HtmlNode for SlotBodyNode<'_> {
     fn render_into(&self, sink: &mut HtmlSink<'_>) {
         if self.trusted {
             match TrustedHtml::new(self.body) {
-                Ok(t) => sink.write_trusted(t),
+                Ok(t) => html! { @trusted(t) }.render_into(sink),
                 Err(err) => sink.record_error(err),
             }
         } else {
-            sink.write_escaped_text(self.body);
+            html! { (self.body) }.render_into(sink);
         }
     }
 }
@@ -269,6 +302,37 @@ pub const fn parse_slot_fault_kind(raw: u32) -> BridgeResult<MandrillHtmlSlotFau
         }
         _ => Err((MandrillStatus::InvalidArg, "invalid MandrillHtmlSlotFaultKind")),
     }
+}
+
+fn validate_trusted_markup(markup: &str) -> BridgeResult<()> {
+    let trusted = TrustedHtml::new(markup).map_err(map_html_err)?;
+    let _ = effect_html::measure(html! { @trusted(trusted) }, MemBytes::new(markup.len()))
+        .map_err(map_html_err)?;
+    Ok(())
+}
+
+fn start_html_stream_with_prefix(
+    rt: &MandrillRuntimeInner,
+    request_id: u64,
+    prefix: &[u8],
+) -> BridgeResult<()> {
+    rt.server.stream_begin(
+        request_id,
+        200,
+        0,
+        vec![(
+            HTML_NO_CACHE_HEADER.0.to_owned(),
+            HTML_NO_CACHE_HEADER.1.to_owned(),
+        )],
+        HTML_STREAM_CONTENT_TYPE.to_owned(),
+    )?;
+    if !prefix.is_empty()
+        && let Err(err) = rt.server.stream_push_chunk(request_id, prefix)
+    {
+        let _ = rt.server.stream_finish(request_id);
+        return Err(err);
+    }
+    Ok(())
 }
 
 fn non_zero_u32_cfg(value: u32, label: &'static str) -> BridgeResult<NonZeroUsize> {
@@ -327,7 +391,7 @@ pub fn prepare_live_html_runtime(
     raw: &MandrillHtmlRuntimeConfig,
 ) -> BridgeResult<LiveHtmlRuntime> {
     if rt.config.html_bytes == 0 {
-        return Err((MandrillStatus::SubsystemDisabled, "REGION_HTML not configured"));
+        return Err((MandrillStatus::SubsystemDisabled, "html partition disabled"));
     }
     let config = parse_html_runtime_config(raw)?;
     let map_mem = |e: MemoryError| (map_memory_status(e), "HtmlRuntime preparation refused");
@@ -365,7 +429,7 @@ fn render_node_into_runtime_or_region(
     rt: &MandrillRuntimeInner,
     node: &impl HtmlNode,
     est_bytes: usize,
-) -> BridgeResult<Vec<u8>> {
+) -> BridgeResult<RegionalHtmlBytes> {
     let pooled = state.live_runtime.with(|slot| {
         slot.as_ref().map(|live| {
             let cap = MemBytes::new(live.config.max_buffer_bytes().get());
@@ -378,7 +442,7 @@ fn render_node_into_runtime_or_region(
                     let mut sink = HtmlSink::writing_capped(&mut lease, cap);
                     node.render_into(&mut sink);
                     let _ = sink.finish()?;
-                    Ok(lease.as_slice().to_vec())
+                    Ok(RegionalHtmlBytes::Pooled(BufferView::new(lease.share())))
                 })
         })
     });
@@ -389,7 +453,7 @@ fn render_node_into_runtime_or_region(
     let mut sink = HtmlSink::writing(&mut buf);
     node.render_into(&mut sink);
     let _ = sink.finish().map_err(map_html_err)?;
-    Ok(buf.as_slice().to_vec())
+    Ok(RegionalHtmlBytes::Regional(buf))
 }
 
 fn render_dsd_suspense_document(
@@ -397,13 +461,13 @@ fn render_dsd_suspense_document(
     rt: &MandrillRuntimeInner,
     cfg: &SuspenseConfig,
     slots: &[SettledSuspenseSlot],
-) -> BridgeResult<Vec<u8>> {
+) -> BridgeResult<RegionalHtmlBytes> {
     let est: usize = slots
         .iter()
         .map(|s| s.name.len() * 2 + s.body.len() * 2 + 128)
         .sum::<usize>()
         .saturating_add(512);
-    let shadow = ShadowRootNode::new(
+    let shadow = shadow_root(
         cfg.shadow_mode,
         html! {
             @for s in slots {
@@ -432,14 +496,14 @@ fn render_http_suspense_slot_chunk(
     rt: &MandrillRuntimeInner,
     slot_name: &str,
     chunk_markup: &str,
-) -> BridgeResult<Vec<u8>> {
+) -> BridgeResult<RegionalHtmlBytes> {
     let trusted = TrustedHtml::new(chunk_markup).map_err(map_html_err)?;
     let est = chunk_markup
         .len()
         .saturating_add(slot_name.len())
         .saturating_add(128);
     let node = html! {
-        div slot=(slot_name) { (trusted_html(trusted)) }
+        div slot=(slot_name) { @trusted(trusted) }
     };
     render_node_into_runtime_or_region(state, rt, &node, est)
 }
@@ -448,7 +512,7 @@ fn store_suffix_in_region(
     state: &HtmlState,
     rt: &MandrillRuntimeInner,
     suffix_bytes: &[u8],
-) -> BridgeResult<SuffixStorage> {
+) -> BridgeResult<RegionalHtmlBytes> {
     let pooled = state.live_runtime.with(|slot| {
         slot.as_ref().map(|live| {
             let max_suffix = live.config.max_suffix_bytes.get();
@@ -458,7 +522,7 @@ fn store_suffix_in_region(
             let mut lease = live.runtime.chunk_pool().try_checkout()?;
             lease.clear();
             lease.extend_from_slice(suffix_bytes)?;
-            Ok(SuffixStorage::Pooled(BufferView::new(lease.share())))
+            Ok(RegionalHtmlBytes::Pooled(BufferView::new(lease.share())))
         })
     });
     if let Some(res) = pooled {
@@ -467,25 +531,26 @@ fn store_suffix_in_region(
     let mut buf = checkout_html_temp_buffer(rt, suffix_bytes.len())?;
     buf.extend_from_slice(suffix_bytes)
         .map_err(|e| (map_memory_status(e), "REGION_HTML suffix buffer overflow"))?;
-    Ok(SuffixStorage::Regional(buf))
+    Ok(RegionalHtmlBytes::Regional(buf))
 }
 
 fn split_shell_with_effect_html(
     state: &HtmlState,
     rt: &MandrillRuntimeInner,
-    payload: &SplitSinkPayload,
-) -> BridgeResult<(SuffixStorage, SuffixStorage)> {
-    let prefix_str = std::str::from_utf8(&payload.prefix)
+    prefix: &[u8],
+    suffix: &[u8],
+) -> BridgeResult<(RegionalHtmlBytes, RegionalHtmlBytes)> {
+    let prefix_str = std::str::from_utf8(prefix)
         .map_err(|_| (MandrillStatus::ProtocolError, "non-UTF-8 progressive prefix"))?;
-    let suffix_str = std::str::from_utf8(&payload.suffix)
+    let suffix_str = std::str::from_utf8(suffix)
         .map_err(|_| (MandrillStatus::ProtocolError, "non-UTF-8 progressive suffix"))?;
     let prefix_t = TrustedHtml::new(prefix_str).map_err(map_html_err)?;
     let suffix_t = TrustedHtml::new(suffix_str).map_err(map_html_err)?;
-    let split_node = (
-        trusted_html(prefix_t),
-        stream_outlet(),
-        trusted_html(suffix_t),
-    );
+    let split_node = html! {
+        @trusted(prefix_t)
+        @outlet
+        @trusted(suffix_t)
+    };
     let pooled = state.live_runtime.with(|slot| {
         slot.as_ref().map(|live| {
             let max_prefix = MemBytes::new(live.config.max_prefix_bytes.get());
@@ -496,14 +561,19 @@ fn split_shell_with_effect_html(
                 max_prefix,
                 max_suffix,
             )
-            .map(|s| (SuffixStorage::Pooled(s.prefix), SuffixStorage::Pooled(s.suffix)))
+            .map(|s| {
+                (
+                    RegionalHtmlBytes::Pooled(s.prefix),
+                    RegionalHtmlBytes::Pooled(s.suffix),
+                )
+            })
         })
     });
     if let Some(res) = pooled {
         return res.map_err(map_html_err);
     }
-    let max_prefix = MemBytes::new(payload.prefix.len().max(1));
-    let max_suffix = MemBytes::new(payload.suffix.len().max(1));
+    let max_prefix = MemBytes::new(prefix.len().max(1));
+    let max_suffix = MemBytes::new(suffix.len().max(1));
     let metrics =
         measure_split_html(&split_node, max_prefix, max_suffix).map_err(map_html_err)?;
     let mut prefix_buf = rt
@@ -523,11 +593,12 @@ fn split_shell_with_effect_html(
     split_node.render_into(&mut sink);
     let _ = sink.finish_split().map_err(map_html_err)?;
     Ok((
-        SuffixStorage::Regional(prefix_buf),
-        SuffixStorage::Regional(suffix_buf),
+        RegionalHtmlBytes::Regional(prefix_buf),
+        RegionalHtmlBytes::Regional(suffix_buf),
     ))
 }
 
+#[derive(Clone, Copy)]
 enum SlotWaitStatus {
     Ready,
     TimedOut,
@@ -544,66 +615,96 @@ enum SlotV2Outcome {
     Fatal(MandrillStatus, &'static str),
 }
 
-async fn wait_slot_v2_delay(
-    env: &MandrillRuntimeEnv,
-    cancel: &Cancellation,
-    delay_ms: u64,
-    effective_timeout_ms: u64,
-) -> SlotWaitStatus {
-    if cancel.is_requested() {
-        return SlotWaitStatus::Fatal(MandrillStatus::Cancelled, "Suspense slot cancelled");
-    }
-    if delay_ms == 0 {
-        return SlotWaitStatus::Ready;
-    }
-    let Ok(race_cancel) = cancel.try_clone() else {
-        return SlotWaitStatus::Fatal(
-            MandrillStatus::MemoryUnderbudget,
-            "Suspense cancellation clone refused",
-        );
-    };
-    let sleep_dur = Duration::from_millis(delay_ms);
-    if effective_timeout_ms == 0 {
-        return match timeout_on_clock(
-            &env.prepared_clock,
-            sleep_dur,
-            race_cancel,
-            core::future::pending::<()>(),
-        )
-        .await
-        {
-            Ok(()) | Err(MandrillStatus::Timeout) => SlotWaitStatus::Ready,
-            Err(st) => SlotWaitStatus::Fatal(st, "Suspense slot interrupted"),
-        };
-    }
-    let Ok(sleep_fut) = env.prepared_clock.reserve_sleep(sleep_dur) else {
-        return SlotWaitStatus::Fatal(MandrillStatus::NoSlot, "Suspense timer slot exhausted");
-    };
-    match timeout_on_clock(
-        &env.prepared_clock,
-        Duration::from_millis(effective_timeout_ms),
-        race_cancel,
-        sleep_fut,
-    )
-    .await
-    {
-        Ok(_) => SlotWaitStatus::Ready,
-        Err(MandrillStatus::Timeout) => SlotWaitStatus::TimedOut,
-        Err(st) => SlotWaitStatus::Fatal(st, "Suspense slot interrupted"),
+fn slot_v1_delay_effect(
+    sleep_res: Option<PreparedTokioSleep>,
+) -> Effect<(), MandrillStatus, OpEnv> {
+    effect_try_future! {
+        once;
+        body: move |cancel: Cancellation| async move {
+            if let Some(sleep) = sleep_res {
+                let st = await_prepared_sleep_cancellable(sleep, &cancel).await;
+                if st != MandrillStatus::Ok {
+                    return Err(st);
+                }
+            }
+            Ok(())
+        },
     }
 }
 
-async fn evaluate_slot_v2(
-    env: &MandrillRuntimeEnv,
-    cancel: &Cancellation,
-    args: &SlotV2TaskArgs,
-) -> SlotV2Outcome {
-    match wait_slot_v2_delay(env, cancel, args.delay_ms, args.effective_timeout_ms).await {
+fn slot_v2_delay_effect<R: HasMandrillEnv>(
+    delay_ms: u64,
+    effective_timeout_ms: u64,
+) -> Effect<SlotWaitStatus, MandrillStatus, R> {
+    effect_future! {
+        with_env;
+        body: move |env: Arc<R>, cancel: Cancellation| async move {
+            env.on_slot_start();
+            if cancel.is_requested() {
+                return SlotWaitStatus::Fatal(MandrillStatus::Cancelled, "Suspense slot cancelled");
+            }
+            if delay_ms == 0 {
+                return SlotWaitStatus::Ready;
+            }
+            let Ok(race_cancel) = cancel.try_clone() else {
+                return SlotWaitStatus::Fatal(
+                    MandrillStatus::MemoryUnderbudget,
+                    "Suspense cancellation clone refused",
+                );
+            };
+            let clock = &env.runtime_env().prepared_clock;
+            let Ok(sleep) = clock.reserve_sleep(Duration::from_millis(delay_ms)) else {
+                return SlotWaitStatus::Fatal(
+                    MandrillStatus::NoSlot,
+                    "Suspense timer slot exhausted",
+                );
+            };
+            if effective_timeout_ms == 0 {
+                let st = await_prepared_sleep_cancellable(sleep, &race_cancel).await;
+                return if st == MandrillStatus::Ok {
+                    SlotWaitStatus::Ready
+                } else {
+                    SlotWaitStatus::Fatal(st, "Suspense slot interrupted")
+                };
+            }
+            let Ok(timeout_sleep) =
+                clock.reserve_sleep(Duration::from_millis(effective_timeout_ms))
+            else {
+                return SlotWaitStatus::Fatal(
+                    MandrillStatus::NoSlot,
+                    "Suspense timer slot exhausted",
+                );
+            };
+            match await_with_prepared_timeout(sleep, timeout_sleep, race_cancel).await {
+                Ok(Ok(_)) => {
+                    if cancel.is_requested() {
+                        SlotWaitStatus::Fatal(MandrillStatus::Cancelled, "Suspense slot cancelled")
+                    } else {
+                        SlotWaitStatus::Ready
+                    }
+                }
+                Ok(Err(err)) => {
+                    SlotWaitStatus::Fatal(map_clock_err(&err), "Suspense slot interrupted")
+                }
+                Err(st) => {
+                    if st == MandrillStatus::Timeout {
+                        SlotWaitStatus::TimedOut
+                    } else {
+                        SlotWaitStatus::Fatal(st, "Suspense slot interrupted")
+                    }
+                }
+            }
+        },
+    }
+}
+
+fn resolve_slot_v2_outcome(args: SlotV2TaskArgs, wait: SlotWaitStatus) -> SlotV2Outcome {
+    match wait {
         SlotWaitStatus::Ready => {}
         SlotWaitStatus::TimedOut => {
             return SlotV2Outcome::Settled {
-                name: args.slot_name.clone(),
-                body: args.timeout_markup.clone(),
+                name: args.slot_name,
+                body: args.timeout_markup,
                 trusted: true,
                 event_flags: MANDRILL_HTML_SLOT_FLAG_TIMEOUT_FALLBACK,
             };
@@ -612,20 +713,20 @@ async fn evaluate_slot_v2(
     }
     match args.fault_kind {
         MandrillHtmlSlotFaultKind::Ok => SlotV2Outcome::Settled {
-            name: args.slot_name.clone(),
-            body: args.ok_markup.clone(),
+            name: args.slot_name,
+            body: args.ok_markup,
             trusted: true,
             event_flags: MANDRILL_HTML_SLOT_FLAG_NONE,
         },
         MandrillHtmlSlotFaultKind::ExpectedError => SlotV2Outcome::Settled {
-            name: args.slot_name.clone(),
-            body: args.err_markup.clone(),
+            name: args.slot_name,
+            body: args.err_markup,
             trusted: true,
             event_flags: MANDRILL_HTML_SLOT_FLAG_ERR_FALLBACK,
         },
         MandrillHtmlSlotFaultKind::Timeout => SlotV2Outcome::Settled {
-            name: args.slot_name.clone(),
-            body: args.timeout_markup.clone(),
+            name: args.slot_name,
+            body: args.timeout_markup,
             trusted: true,
             event_flags: MANDRILL_HTML_SLOT_FLAG_TIMEOUT_FALLBACK,
         },
@@ -642,11 +743,133 @@ async fn evaluate_slot_v2(
     }
 }
 
-async fn apply_slot_v2_outcome(
+fn build_slot_v2_effect<R: HasMandrillEnv>(
+    args: SlotV2TaskArgs,
+) -> Effect<SlotV2Outcome, MandrillStatus, R> {
+    let delay_eff = slot_v2_delay_effect::<R>(args.delay_ms, args.effective_timeout_ms);
+    let owned = MetadataLock::new(Some(args));
+    effect_map! {
+        program: delay_eff,
+        map: move |wait| {
+            owned.with(Option::take).map_or(
+                SlotV2Outcome::Fatal(MandrillStatus::InternalDefect, "Suspense slot consumed"),
+                |task_args| resolve_slot_v2_outcome(task_args, wait),
+            )
+        },
+    }
+}
+
+fn map_slot_v2_exit(
+    outcome: Result<Exit<SlotV2Outcome, MandrillStatus>, MemoryError>,
+) -> SlotV2Outcome {
+    match outcome {
+        Ok(Exit::Success(res)) => res,
+        Ok(Exit::Fail(st)) => SlotV2Outcome::Fatal(st, "Suspense slot failed"),
+        Ok(Exit::Interrupted) => {
+            SlotV2Outcome::Fatal(MandrillStatus::Cancelled, "Suspense slot cancelled")
+        }
+        Ok(Exit::Die(_) | Exit::FinalizationFailed(_)) => {
+            SlotV2Outcome::Fatal(MandrillStatus::InternalDefect, "Suspense slot defect")
+        }
+        Err(mem) => SlotV2Outcome::Fatal(map_memory_status(mem), "Suspense run frames refused"),
+    }
+}
+
+fn abort_suspense_session_fatal(
     html_state: &HtmlState,
-    args: &SlotV2TaskArgs,
-    outcome: SlotV2Outcome,
+    stream_id: u64,
+    status: MandrillStatus,
+    msg: &'static str,
 ) {
+    let cancel_to_fire = html_state
+        .suspense
+        .get_mut_with(&stream_id, |sess| {
+            if sess.fatal_status.is_none() {
+                sess.fatal_status = Some((status, msg));
+            }
+            sess.slots.clear_and_release();
+            sess.cached_html = None;
+            sess.cancel.as_ref().and_then(|c| c.try_clone().ok())
+        })
+        .flatten();
+    if let Some(cancel) = cancel_to_fire {
+        let _ = cancel.request();
+    }
+}
+
+fn slot_ready_event(
+    meta: SlotEventMeta,
+    status: MandrillStatus,
+    flags: u32,
+) -> MandrillEvent {
+    MandrillEvent {
+        kind: MandrillEventKind::HtmlSuspenseSlotReady as u32,
+        status: status.as_i32(),
+        op_id: meta.op_id,
+        resource_id: meta.stream_id,
+        aux_id: u64::from(meta.slot_index),
+        flags,
+        trace_id_hi: meta.trace_hi,
+        trace_id_lo: meta.trace_lo,
+        ..MandrillEvent::empty()
+    }
+}
+
+fn push_settled_slot(
+    html_state: &HtmlState,
+    stream_id: u64,
+    slot: SettledSuspenseSlot,
+    skip_if_fatal: bool,
+) -> BridgeResult<()> {
+    let alloc = html_state.html_alloc()?;
+    html_state
+        .suspense
+        .get_mut_with(&stream_id, |sess| {
+            if skip_if_fatal && sess.fatal_status.is_some() {
+                return Ok(());
+            }
+            sess.slots.push_in(
+                alloc,
+                sess.slot_capacity,
+                slot,
+                "Suspense settled slot table full",
+            )
+        })
+        .unwrap_or(Ok(()))
+}
+
+fn apply_slot_v1_exit(
+    html_state: &HtmlState,
+    meta: SlotEventMeta,
+    name: String,
+    body: String,
+    outcome: &Result<Exit<(), MandrillStatus>, MemoryError>,
+) -> MandrillEvent {
+    let status = match outcome {
+        Ok(Exit::Success(())) => {
+            let slot = SettledSuspenseSlot {
+                name,
+                body,
+                trusted: false,
+            };
+            match push_settled_slot(html_state, meta.stream_id, slot, false) {
+                Ok(()) => MandrillStatus::Ok,
+                Err((st, _)) => st,
+            }
+        }
+        Ok(Exit::Fail(st)) => *st,
+        Ok(Exit::Interrupted) => MandrillStatus::Cancelled,
+        Ok(Exit::Die(_) | Exit::FinalizationFailed(_)) => MandrillStatus::InternalDefect,
+        Err(mem) => map_memory_status(*mem),
+    };
+    slot_ready_event(meta, status, MANDRILL_HTML_SLOT_FLAG_NONE)
+}
+
+fn apply_slot_v2_state(
+    html_state: &HtmlState,
+    meta: SlotEventMeta,
+    outcome: SlotV2Outcome,
+) -> MandrillEvent {
     let (status, flags) = match outcome {
         SlotV2Outcome::Settled {
             name,
@@ -654,51 +877,25 @@ async fn apply_slot_v2_outcome(
             trusted,
             event_flags,
         } => {
-            html_state.suspense.with(|m| {
-                if let Some(sess) = m.get_mut(&args.stream_id)
-                    && sess.fatal_status.is_none()
-                {
-                    sess.slots.push(SettledSuspenseSlot {
-                        name,
-                        body,
-                        trusted,
-                    });
+            let slot = SettledSuspenseSlot {
+                name,
+                body,
+                trusted,
+            };
+            match push_settled_slot(html_state, meta.stream_id, slot, true) {
+                Ok(()) => (MandrillStatus::Ok, event_flags),
+                Err((st, msg)) => {
+                    abort_suspense_session_fatal(html_state, meta.stream_id, st, msg);
+                    (st, MANDRILL_HTML_SLOT_FLAG_NONE)
                 }
-            });
-            (MandrillStatus::Ok, event_flags)
+            }
         }
         SlotV2Outcome::Fatal(st, msg) => {
-            let cancel_to_fire = html_state.suspense.with(|m| {
-                m.get_mut(&args.stream_id).and_then(|sess| {
-                    if sess.fatal_status.is_none() {
-                        sess.fatal_status = Some((st, msg));
-                    }
-                    sess.slots.clear();
-                    sess.cached_html = None;
-                    sess.cancel.as_ref().and_then(|c| c.try_clone().ok())
-                })
-            });
-            if let Some(cancel) = cancel_to_fire {
-                let _ = cancel.request();
-            }
+            abort_suspense_session_fatal(html_state, meta.stream_id, st, msg);
             (st, MANDRILL_HTML_SLOT_FLAG_NONE)
         }
     };
-    let _ = html_state
-        .env
-        .event_ring
-        .push_async(MandrillEvent {
-            kind: MandrillEventKind::HtmlSuspenseSlotReady as u32,
-            status: status.as_i32(),
-            op_id: args.op_id,
-            resource_id: args.stream_id,
-            aux_id: u64::from(args.slot_index),
-            flags,
-            trace_id_hi: args.trace_hi,
-            trace_id_lo: args.trace_lo,
-            ..MandrillEvent::empty()
-        })
-        .await;
+    slot_ready_event(meta, status, flags)
 }
 
 impl HtmlState {
@@ -743,40 +940,74 @@ impl HtmlState {
                 "boundary_count exceeds Suspense max_boundaries",
             ));
         }
-        if let Some(limit) = max_conc {
-            let active = self.http_suspense.with(|m| m.len());
-            if active >= limit {
-                return Err((MandrillStatus::NoSlot, "max_concurrent_suspense reached"));
-            }
+        if let Some(limit) = max_conc
+            && self.http_suspense.len() >= limit
+        {
+            return Err((MandrillStatus::NoSlot, "max_concurrent_suspense reached"));
         }
         let prefix_str = std::str::from_utf8(prefix)
             .map_err(|_| (MandrillStatus::ProtocolError, "non-UTF-8 Suspense prefix"))?;
         let suffix_str = std::str::from_utf8(suffix)
             .map_err(|_| (MandrillStatus::ProtocolError, "non-UTF-8 Suspense suffix"))?;
-        let _ = TrustedHtml::new(prefix_str).map_err(map_html_err)?;
-        let _ = TrustedHtml::new(suffix_str).map_err(map_html_err)?;
-        self.live_runtime.with(|slot| {
-            if let Some(live) = slot.as_ref() {
-                if prefix.len() > live.config.max_prefix_bytes.get() {
-                    return Err((
-                        MandrillStatus::MemoryUnderbudget,
-                        "Suspense prefix exceeds max_prefix_bytes",
-                    ));
-                }
-                if suffix.len() > live.config.max_suffix_bytes.get() {
-                    return Err((
-                        MandrillStatus::MemoryUnderbudget,
-                        "Suspense suffix exceeds max_suffix_bytes",
-                    ));
-                }
-            }
-            Ok(())
-        })
+        let prefix_t = TrustedHtml::new(prefix_str).map_err(map_html_err)?;
+        let suffix_t = TrustedHtml::new(suffix_str).map_err(map_html_err)?;
+        let (max_prefix, max_suffix) = self.live_runtime.with(|slot| {
+            slot.as_ref().map_or_else(
+                || (MemBytes::new(prefix.len()), MemBytes::new(suffix.len())),
+                |live| {
+                    (
+                        MemBytes::new(live.config.max_prefix_bytes.get()),
+                        MemBytes::new(live.config.max_suffix_bytes.get()),
+                    )
+                },
+            )
+        });
+        let split_node = html! {
+            @trusted(prefix_t)
+            @outlet
+            @trusted(suffix_t)
+        };
+        let _ = measure_split_html(&split_node, max_prefix, max_suffix).map_err(map_html_err)?;
+        Ok(())
     }
 
     // -----------------------------------------------------------------------
     // Out-of-Order HTML5 DSD Suspense V1 & V2
     // -----------------------------------------------------------------------
+
+    fn insert_suspense_session(
+        &self,
+        max_conc: Option<usize>,
+        config: SuspenseConfig,
+        cancel: Option<Cancellation>,
+    ) -> BridgeResult<u64> {
+        let alloc = self.html_alloc()?;
+        if let Some(limit) = max_conc
+            && self.suspense.len() >= limit
+        {
+            return Err((MandrillStatus::NoSlot, "max_concurrent_suspense reached"));
+        }
+        let slot_capacity = config
+            .max_boundaries
+            .unwrap_or_else(|| self.env.handle_capacity());
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let _ = self.suspense.insert_in(
+            alloc,
+            self.env.handle_capacity(),
+            id,
+            SuspenseSession {
+                config,
+                cancel,
+                submitted: 0,
+                slot_capacity,
+                slots: RegionalVec::new(),
+                fatal_status: None,
+                cached_html: None,
+            },
+            "Suspense session handle table full",
+        )?;
+        Ok(id)
+    }
 
     pub fn suspense_begin(&self, boundary_count: u32) -> BridgeResult<u64> {
         let cap = usize::try_from(boundary_count)
@@ -790,59 +1021,25 @@ impl HtmlState {
                 "boundary_count exceeds HtmlRuntimeConfig.max_boundaries_per_suspense",
             ));
         }
-        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        self.suspense.with(|m| {
-            if let Some(limit) = max_conc
-                && m.len() >= limit
-            {
-                return Err((MandrillStatus::NoSlot, "max_concurrent_suspense reached"));
-            }
-            let max_b = if cap > 0 { Some(cap) } else { max_bounds };
-            let _ = m.insert(
-                id,
-                SuspenseSession {
-                    config: SuspenseConfig::open_default(max_b),
-                    cancel: None,
-                    submitted: 0,
-                    slots: Vec::with_capacity(cap),
-                    fatal_status: None,
-                    cached_html: None,
-                },
-            );
-            Ok(())
-        })?;
-        Ok(id)
+        let max_b = if cap > 0 { Some(cap) } else { max_bounds };
+        self.insert_suspense_session(max_conc, SuspenseConfig::open_default(max_b), None)
     }
 
     pub fn suspense_begin_v2(&self, raw_cfg: &MandrillHtmlSuspenseConfig) -> BridgeResult<u64> {
+        let _ = self.html_alloc()?;
         let (max_conc, max_bounds) = self.runtime_suspense_limits();
         let cfg = SuspenseConfig::from_abi(raw_cfg, max_bounds)?;
+        if let Some(limit) = max_conc
+            && self.suspense.len() >= limit
+        {
+            return Err((MandrillStatus::NoSlot, "max_concurrent_suspense reached"));
+        }
         let cancel = self
             .env
             .op_cancel_pool
             .reserve()
             .map_err(|e| (map_memory_status(e), "Suspense cancellation pool exhausted"))?;
-        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        self.suspense.with(|m| {
-            if let Some(limit) = max_conc
-                && m.len() >= limit
-            {
-                return Err((MandrillStatus::NoSlot, "max_concurrent_suspense reached"));
-            }
-            let _ = m.insert(
-                id,
-                SuspenseSession {
-                    config: cfg,
-                    cancel: Some(cancel),
-                    submitted: 0,
-                    slots: Vec::with_capacity(cfg.max_boundaries.unwrap_or(0)),
-                    fatal_status: None,
-                    cached_html: None,
-                },
-            );
-            Ok(())
-        })?;
-        Ok(id)
+        self.insert_suspense_session(max_conc, cfg, Some(cancel))
     }
 
     pub fn suspense_submit_slot(
@@ -852,7 +1049,7 @@ impl HtmlState {
         if req.slot_name.is_empty() {
             return Err((MandrillStatus::InvalidArg, "empty Suspense slot_name"));
         }
-        if !self.suspense.with(|m| m.contains_key(&req.stream_id)) {
+        if !self.suspense.contains_key(&req.stream_id) {
             return Err((MandrillStatus::NotFound, "Suspense stream not found"));
         }
         let sleep_res = if req.delay_ms > 0 {
@@ -865,63 +1062,37 @@ impl HtmlState {
         } else {
             None
         };
-        let frames = self
+        let cancel = self
             .env
-            .run_frames
+            .cancellation
             .try_clone()
-            .map_err(|e| (map_memory_status(e), "RunFrames clone refused"))?;
+            .map_err(|e| (map_memory_status(e), "Cancellation clone refused"))?;
         let (trace_hi, trace_lo, span_id) = self.env.current_trace_ids();
-        let html_state = Arc::clone(self);
-        let env = Arc::clone(&self.env);
-        let (stream_id, op_id, slot_index) = (req.stream_id, req.op_id, req.slot_index);
-        let (name, body) = (req.slot_name.to_owned(), req.body_text.to_owned());
-        let prog = effect_try_future! {
-            once;
-            body: move |_cancel| async move {
-                if let Some(sleep) = sleep_res {
-                    let _ = sleep.await;
-                }
-                html_state.suspense.with(|m| {
-                    if let Some(sess) = m.get_mut(&stream_id) {
-                        sess.slots.push(SettledSuspenseSlot { name, body, trusted: false });
-                    }
-                });
-                let _ = html_state
-                    .env
-                    .event_ring
-                    .push_async(MandrillEvent {
-                        kind: MandrillEventKind::HtmlSuspenseSlotReady as u32,
-                        status: MandrillStatus::Ok.as_i32(),
-                        op_id,
-                        resource_id: stream_id,
-                        aux_id: u64::from(slot_index),
-                        trace_id_hi: trace_hi,
-                        trace_id_lo: trace_lo,
-                        ..MandrillEvent::empty()
-                    })
-                    .await;
-                Ok::<(), MandrillStatus>(())
-            },
-            on_error: core::convert::identity,
+        let meta = SlotEventMeta {
+            stream_id: req.stream_id,
+            op_id: req.op_id,
+            slot_index: req.slot_index,
+            trace_hi,
+            trace_lo,
         };
+        let delay_eff = slot_v1_delay_effect(sleep_res);
+        let html_state = Arc::clone(self);
+        let runner_env = Arc::clone(&self.env);
+        let (name, body) = (req.slot_name.to_owned(), req.body_text.to_owned());
         self.env.spawn_tracked_async_op_with_trace(
-            crate::event_ring::InFlightMeta {
-                op_id,
+            InFlightMeta {
+                op_id: req.op_id,
                 subsystem: "html",
                 label: "suspense_slot",
-                resource_id: stream_id,
+                resource_id: req.stream_id,
                 trace_id_hi: trace_hi,
                 trace_id_lo: trace_lo,
                 span_id,
             },
             async move {
-                let _ = effect! {
-                    run_with_frames;
-                    program: prog,
-                    environment: env,
-                    frames: frames,
-                }
-                .await;
+                let outcome = runner_env.run_cancellable_framed(cancel, delay_eff).await;
+                let event = apply_slot_v1_exit(&html_state, meta, name, body, &outcome);
+                let _ = runner_env.run_framed(EventRing::push_effect(event)).await;
             },
         )
     }
@@ -933,34 +1104,34 @@ impl HtmlState {
         if req.slot_name.is_empty() {
             return Err((MandrillStatus::InvalidArg, "empty Suspense slot_name"));
         }
-        let _ = TrustedHtml::new(req.ok_markup).map_err(map_html_err)?;
-        let _ = TrustedHtml::new(req.err_markup).map_err(map_html_err)?;
-        let _ = TrustedHtml::new(req.timeout_markup).map_err(map_html_err)?;
-        let (session_timeout_ms, session_cancel) = self.suspense.with(|m| {
-            let sess = m
-                .get_mut(&req.stream_id)
-                .ok_or((MandrillStatus::NotFound, "Suspense stream not found"))?;
-            if let Some(fatal) = sess.fatal_status {
-                return Err(fatal);
-            }
-            if let Some(max_b) = sess.config.max_boundaries
-                && sess.submitted >= max_b
-            {
-                return Err((
-                    MandrillStatus::MemoryUnderbudget,
-                    "Suspense slot count exceeds max_boundaries",
-                ));
-            }
-            sess.submitted = sess.submitted.saturating_add(1);
-            let cloned_cancel = match &sess.cancel {
-                Some(c) => Some(
-                    c.try_clone()
-                        .map_err(|e| (map_memory_status(e), "Suspense cancel clone refused"))?,
-                ),
-                None => None,
-            };
-            Ok((sess.config.timeout_ms, cloned_cancel))
-        })?;
+        validate_trusted_markup(req.ok_markup)?;
+        validate_trusted_markup(req.err_markup)?;
+        validate_trusted_markup(req.timeout_markup)?;
+        let (session_timeout_ms, session_cancel) = self
+            .suspense
+            .get_mut_with(&req.stream_id, |sess| {
+                if let Some(fatal) = sess.fatal_status {
+                    return Err(fatal);
+                }
+                if let Some(max_b) = sess.config.max_boundaries
+                    && sess.submitted >= max_b
+                {
+                    return Err((
+                        MandrillStatus::MemoryUnderbudget,
+                        "Suspense slot count exceeds max_boundaries",
+                    ));
+                }
+                sess.submitted = sess.submitted.saturating_add(1);
+                let cloned_cancel = match &sess.cancel {
+                    Some(c) => Some(
+                        c.try_clone()
+                            .map_err(|e| (map_memory_status(e), "Suspense cancel clone refused"))?,
+                    ),
+                    None => None,
+                };
+                Ok((sess.config.timeout_ms, cloned_cancel))
+            })
+            .ok_or((MandrillStatus::NotFound, "Suspense stream not found"))??;
         let effective_timeout_ms = if req.timeout_ms > 0 {
             req.timeout_ms
         } else {
@@ -976,9 +1147,13 @@ impl HtmlState {
         };
         let (trace_hi, trace_lo, span_id) = self.env.current_trace_ids();
         let args = SlotV2TaskArgs {
-            stream_id: req.stream_id,
-            op_id: req.op_id,
-            slot_index: req.slot_index,
+            meta: SlotEventMeta {
+                stream_id: req.stream_id,
+                op_id: req.op_id,
+                slot_index: req.slot_index,
+                trace_hi,
+                trace_lo,
+            },
             fault_kind: req.fault_kind,
             delay_ms: req.delay_ms,
             effective_timeout_ms,
@@ -986,8 +1161,6 @@ impl HtmlState {
             ok_markup: req.ok_markup.to_owned(),
             err_markup: req.err_markup.to_owned(),
             timeout_markup: req.timeout_markup.to_owned(),
-            trace_hi,
-            trace_lo,
         };
         let exec_env_opt = self.live_runtime.with(|slot| {
             slot.as_ref()
@@ -1010,14 +1183,15 @@ impl HtmlState {
         span_id: u64,
     ) -> BridgeResult<()> {
         let html_state = Arc::clone(self);
-        let env = Arc::clone(&self.env);
-        let meta = crate::event_ring::InFlightMeta {
-            op_id: args.op_id,
+        let runner_env = Arc::clone(&self.env);
+        let event_meta = args.meta;
+        let inflight = InFlightMeta {
+            op_id: event_meta.op_id,
             subsystem: "html",
             label: "suspense_slot_v2",
-            resource_id: args.stream_id,
-            trace_id_hi: args.trace_hi,
-            trace_id_lo: args.trace_lo,
+            resource_id: event_meta.stream_id,
+            trace_id_hi: event_meta.trace_hi,
+            trace_id_lo: event_meta.trace_lo,
             span_id,
         };
         if let Some(exec_env) = exec_env_opt {
@@ -1026,124 +1200,83 @@ impl HtmlState {
                 .run_frames
                 .try_clone()
                 .map_err(|e| (map_memory_status(e), "RunFrames clone refused"))?;
-            let prog: Effect<(), MandrillStatus, HtmlExecEnv> = effect_try_future! {
-                with_env;
-                body: move |exec: Arc<HtmlExecEnv>, cancel| {
-                    let html_state = Arc::clone(&html_state);
-                    let args_inner = args.clone();
-                    async move {
-                        let _ = exec.html_runtime().chunk_pool_usage();
-                        let outcome =
-                            evaluate_slot_v2(&exec.inner, &cancel, &args_inner).await;
-                        apply_slot_v2_outcome(&html_state, &args_inner, outcome).await;
-                        Ok::<(), MandrillStatus>(())
-                    }
-                },
-                on_error: core::convert::identity,
-            };
-            self.env.spawn_tracked_async_op_with_trace(meta, async move {
-                let _ = effect! {
+            let prog = build_slot_v2_effect::<HtmlExecEnv>(args);
+            self.env.spawn_tracked_async_op_with_trace(inflight, async move {
+                let exit = effect! {
                     run_cancellable_with_frames;
                     program: prog,
                     environment: exec_env,
                     frames: frames,
                 }
                 .await;
+                let event =
+                    apply_slot_v2_state(&html_state, event_meta, map_slot_v2_exit(Ok(exit)));
+                let _ = runner_env.run_framed(EventRing::push_effect(event)).await;
             })
         } else {
-            let prog = effect_try_future! {
-                once;
-                body: move |cancel| async move {
-                    let outcome = evaluate_slot_v2(&env, &cancel, &args).await;
-                    apply_slot_v2_outcome(&html_state, &args, outcome).await;
-                    Ok::<(), MandrillStatus>(())
-                },
-                on_error: core::convert::identity,
-            };
-            let runner_env = Arc::clone(&self.env);
-            self.env.spawn_tracked_async_op_with_trace(meta, async move {
-                let _ = runner_env.run_cancellable_framed(slot_cancel, prog).await;
+            let prog = build_slot_v2_effect::<OpEnv>(args);
+            self.env.spawn_tracked_async_op_with_trace(inflight, async move {
+                let outcome = runner_env.run_cancellable_framed(slot_cancel, prog).await;
+                let event =
+                    apply_slot_v2_state(&html_state, event_meta, map_slot_v2_exit(outcome));
+                let _ = runner_env.run_framed(EventRing::push_effect(event)).await;
             })
         }
     }
 
     pub fn suspense_abort(&self, stream_id: u64) {
-        let removed = self.suspense.with(|m| m.remove(&stream_id));
-        if let Some(sess) = removed
-            && let Some(cancel) = sess.cancel
-        {
-            let _ = cancel.request();
+        if let Some(sess) = self.suspense.remove(&stream_id) {
+            if let Some(cancel) = sess.cancel {
+                let _ = cancel.request();
+            }
+            sess.slots.clear_and_release();
+            drop(sess.cached_html);
         }
     }
 
-    /// Render settled DSD Suspense slots via `effect_html::html!` + `ShadowRootNode` (two-phase).
+    /// Render settled DSD Suspense slots via `effect_html::html!` + `shadow_root` (two-phase).
     pub fn suspense_finish(
         &self,
         rt: &MandrillRuntimeInner,
         stream_id: u64,
         out_cap: usize,
     ) -> BridgeResult<(Vec<u8>, bool)> {
-        enum FinishPlan {
+        enum FinishOutcome {
             Fatal((MandrillStatus, &'static str)),
-            Cached(Vec<u8>),
-            Render {
-                config: SuspenseConfig,
-                slots: Vec<(String, String, bool)>,
-            },
+            Ready(Vec<u8>, bool),
         }
-        let plan = self.suspense.with(|m| {
-            let fatal = m
-                .get(&stream_id)
-                .ok_or((MandrillStatus::NotFound, "Suspense stream not found"))?
-                .fatal_status;
-            if let Some(err) = fatal {
-                let _ = m.remove(&stream_id);
-                return Ok(FinishPlan::Fatal(err));
-            }
-            let sess = m
-                .get(&stream_id)
-                .ok_or((MandrillStatus::NotFound, "Suspense stream not found"))?;
-            if let Some(cached) = &sess.cached_html {
-                return Ok(FinishPlan::Cached(cached.clone()));
-            }
-            let slots = sess
-                .slots
-                .iter()
-                .map(|s| (s.name.clone(), s.body.clone(), s.trusted))
-                .collect();
-            Ok(FinishPlan::Render {
-                config: sess.config,
-                slots,
+        let outcome = self
+            .suspense
+            .get_mut_with(&stream_id, |sess| {
+                if let Some(err) = sess.fatal_status {
+                    return Ok(FinishOutcome::Fatal(err));
+                }
+                if sess.cached_html.is_none() {
+                    let rendered = sess.slots.with_slice(|slots| {
+                        render_dsd_suspense_document(self, rt, &sess.config, slots)
+                    })?;
+                    sess.cached_html = Some(rendered);
+                }
+                let slice = sess
+                    .cached_html
+                    .as_ref()
+                    .map_or(&[][..], RegionalHtmlBytes::as_slice);
+                let fits = out_cap >= slice.len();
+                Ok(FinishOutcome::Ready(slice.to_vec(), fits))
             })
-        })?;
-        let rendered = match plan {
-            FinishPlan::Fatal(err) => return Err(err),
-            FinishPlan::Cached(bytes) => bytes,
-            FinishPlan::Render { config, slots } => {
-                let settled: Vec<SettledSuspenseSlot> = slots
-                    .into_iter()
-                    .map(|(name, body, trusted)| SettledSuspenseSlot {
-                        name,
-                        body,
-                        trusted,
-                    })
-                    .collect();
-                let bytes = render_dsd_suspense_document(self, rt, &config, &settled)?;
-                self.suspense.with(|m| {
-                    if let Some(sess) = m.get_mut(&stream_id) {
-                        sess.cached_html = Some(bytes.clone());
-                    }
-                });
-                bytes
+            .ok_or((MandrillStatus::NotFound, "Suspense stream not found"))??;
+        match outcome {
+            FinishOutcome::Fatal(err) => {
+                let _ = self.suspense.remove(&stream_id);
+                Err(err)
             }
-        };
-        let fits = out_cap >= rendered.len();
-        if fits {
-            self.suspense.with(|m| {
-                let _ = m.remove(&stream_id);
-            });
+            FinishOutcome::Ready(bytes, fits) => {
+                if fits {
+                    let _ = self.suspense.remove(&stream_id);
+                }
+                Ok((bytes, fits))
+            }
         }
-        Ok((rendered, fits))
     }
 
     // -----------------------------------------------------------------------
@@ -1178,21 +1311,17 @@ impl HtmlState {
         boundary_count: u32,
         raw_cfg: &MandrillHtmlSuspenseConfig,
     ) -> BridgeResult<()> {
-        let prefix = self.take_sink_bytes(prefix_sink_id)?;
-        let suffix = self.take_sink_bytes(suffix_sink_id)?;
-        self.validate_http_suspense_precommit(boundary_count, raw_cfg, &prefix, &suffix)?;
-        let stored_suffix = store_suffix_in_region(self, rt, &suffix)?;
+        let alloc = self.html_alloc()?;
+        let prefix_sink = self.take_sink(prefix_sink_id)?;
+        let suffix_sink = self.take_sink(suffix_sink_id)?;
+        let prefix = prefix_sink.as_bytes();
+        let suffix = suffix_sink.as_bytes();
+        self.validate_http_suspense_precommit(boundary_count, raw_cfg, prefix, suffix)?;
+        let stored_suffix = store_suffix_in_region(self, rt, suffix)?;
+        drop(suffix_sink);
         let cancel = self.env.op_cancel_pool.reserve().ok();
-        rt.server.stream_begin(
-            request_id,
-            200,
-            0,
-            vec![(String::from("Cache-Control"), String::from("no-cache"))],
-            String::from("text/html; charset=utf-8"),
-        )?;
-        if !prefix.is_empty() {
-            rt.server.stream_push_chunk(request_id, &prefix)?;
-        }
+        start_html_stream_with_prefix(rt, request_id, prefix)?;
+        drop(prefix_sink);
         if boundary_count == 0 {
             if !stored_suffix.as_slice().is_empty() {
                 rt.server
@@ -1201,16 +1330,20 @@ impl HtmlState {
             rt.server.stream_finish(request_id)?;
             return Ok(());
         }
-        self.http_suspense.with(|m| {
-            let _ = m.insert(
-                request_id,
-                HttpSuspenseSession {
-                    suffix: stored_suffix,
-                    remaining: boundary_count,
-                    cancel,
-                },
-            );
-        });
+        if let Err(err) = self.http_suspense.insert_in(
+            alloc,
+            self.env.handle_capacity(),
+            request_id,
+            HttpSuspenseSession {
+                suffix: stored_suffix,
+                remaining: boundary_count,
+                cancel,
+            },
+            "HTTP Suspense session handle table full",
+        ) {
+            let _ = rt.server.stream_finish(request_id);
+            return Err(err);
+        }
         Ok(())
     }
 
@@ -1265,26 +1398,24 @@ impl HtmlState {
             self.http_suspense_abort(rt, request_id);
             return Err(err);
         }
-        let chunk_bytes = self.take_sink_bytes(chunk_sink_id)?;
-        let chunk_str = std::str::from_utf8(&chunk_bytes)
+        let chunk_sink = self.take_sink(chunk_sink_id)?;
+        let chunk_str = std::str::from_utf8(chunk_sink.as_bytes())
             .map_err(|_| (MandrillStatus::ProtocolError, "non-UTF-8 Suspense slot chunk"))?;
         let wrapped = render_http_suspense_slot_chunk(self, rt, slot_name, chunk_str)?;
-        if let Err(err) = rt.server.stream_push_chunk(request_id, &wrapped) {
+        drop(chunk_sink);
+        if let Err(err) = rt.server.stream_push_chunk(request_id, wrapped.as_slice()) {
             self.http_suspense_abort(rt, request_id);
             return Err(err);
         }
-        let maybe_done = self.http_suspense.with(|m| {
-            let sess = m
-                .get_mut(&request_id)
-                .ok_or((MandrillStatus::NotFound, "HTTP Suspense session not found"))?;
-            sess.remaining = sess.remaining.saturating_sub(1);
-            if sess.remaining == 0 {
-                Ok(m.remove(&request_id))
-            } else {
-                Ok(None)
-            }
-        })?;
-        if let Some(done) = maybe_done {
+        drop(wrapped);
+        let is_last = self
+            .http_suspense
+            .get_mut_with(&request_id, |sess| {
+                sess.remaining = sess.remaining.saturating_sub(1);
+                sess.remaining == 0
+            })
+            .ok_or((MandrillStatus::NotFound, "HTTP Suspense session not found"))?;
+        if is_last && let Some(done) = self.http_suspense.remove(&request_id) {
             if !done.suffix.as_slice().is_empty() {
                 rt.server
                     .stream_push_chunk(request_id, done.suffix.as_slice())?;
@@ -1296,13 +1427,13 @@ impl HtmlState {
     }
 
     pub fn http_suspense_abort(&self, rt: &MandrillRuntimeInner, request_id: u64) {
-        let removed = self.http_suspense.with(|m| m.remove(&request_id));
-        if let Some(sess) = removed {
+        if let Some(sess) = self.http_suspense.remove(&request_id) {
             if let Some(cancel) = sess.cancel {
                 let _ = cancel.request();
             }
             drop(sess.suffix);
             let _ = rt.server.stream_finish(request_id);
+            rt.server.drain_synthetic_request(request_id);
         }
     }
 
@@ -1316,42 +1447,41 @@ impl HtmlState {
         request_id: u64,
         shell_sink_id: u64,
     ) -> BridgeResult<u64> {
+        let alloc = self.html_alloc()?;
         let (max_streams, max_chunk_bytes) = self.runtime_stream_limit();
-        if let Some(limit) = max_streams {
-            let active = self.progressive.with(|m| m.len());
-            if active >= limit {
-                return Err((MandrillStatus::NoSlot, "max_concurrent_streams reached"));
-            }
-        }
-        let split_payload = self.take_split_sink_payload(shell_sink_id)?;
-        let (prefix_store, suffix_store) = split_shell_with_effect_html(self, rt, &split_payload)?;
-        rt.server.stream_begin(
-            request_id,
-            200,
-            0,
-            vec![(String::from("Cache-Control"), String::from("no-cache"))],
-            String::from("text/html; charset=utf-8"),
-        )?;
-        if !prefix_store.as_slice().is_empty()
-            && let Err(err) = rt
-                .server
-                .stream_push_chunk(request_id, prefix_store.as_slice())
+        if let Some(limit) = max_streams
+            && self.progressive.len() >= limit
         {
+            return Err((MandrillStatus::NoSlot, "max_concurrent_streams reached"));
+        }
+        let (shell_sink, outlet_offset) = self.take_split_sink(shell_sink_id)?;
+        let slice = shell_sink.as_bytes();
+        let prefix = slice
+            .get(..outlet_offset)
+            .ok_or((MandrillStatus::InternalDefect, "split outlet prefix out of bounds"))?;
+        let suffix = slice
+            .get(outlet_offset..)
+            .ok_or((MandrillStatus::InternalDefect, "split outlet suffix out of bounds"))?;
+        let (prefix_store, suffix_store) = split_shell_with_effect_html(self, rt, prefix, suffix)?;
+        drop(shell_sink);
+        start_html_stream_with_prefix(rt, request_id, prefix_store.as_slice())?;
+        drop(prefix_store);
+        let stream_id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        if let Err(err) = self.progressive.insert_in(
+            alloc,
+            self.env.handle_capacity(),
+            stream_id,
+            ProgressiveSession {
+                request_id,
+                suffix: suffix_store,
+                first_error: None,
+                max_chunk_bytes,
+            },
+            "Progressive stream handle table full",
+        ) {
             let _ = rt.server.stream_finish(request_id);
             return Err(err);
         }
-        let stream_id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        self.progressive.with(|m| {
-            let _ = m.insert(
-                stream_id,
-                ProgressiveSession {
-                    request_id,
-                    suffix: suffix_store,
-                    first_error: None,
-                    max_chunk_bytes,
-                },
-            );
-        });
         Ok(stream_id)
     }
 
@@ -1361,23 +1491,24 @@ impl HtmlState {
         stream_id: u64,
         chunk_sink_id: u64,
     ) -> BridgeResult<()> {
-        let (request_id, sticky, max_chunk_bytes) = self.progressive.with(|m| {
-            let sess = m
-                .get(&stream_id)
-                .ok_or((MandrillStatus::NotFound, "Progressive stream not found"))?;
-            Ok((sess.request_id, sess.first_error, sess.max_chunk_bytes))
-        })?;
+        let (request_id, sticky, max_chunk_bytes) = self
+            .progressive
+            .get_with(&stream_id, |sess| {
+                (sess.request_id, sess.first_error, sess.max_chunk_bytes)
+            })
+            .ok_or((MandrillStatus::NotFound, "Progressive stream not found"))?;
         if let Some(err) = sticky {
             let _ = self.sink_release(chunk_sink_id);
             return Err(err);
         }
-        let chunk_bytes = match self.take_sink_bytes(chunk_sink_id) {
-            Ok(b) => b,
+        let chunk_sink = match self.take_sink(chunk_sink_id) {
+            Ok(s) => s,
             Err(err) => {
                 self.latch_progressive_error(stream_id, err);
                 return Err(err);
             }
         };
+        let chunk_bytes = chunk_sink.as_bytes();
         if let Some(limit) = max_chunk_bytes
             && chunk_bytes.len() > limit
         {
@@ -1388,15 +1519,16 @@ impl HtmlState {
             self.latch_progressive_error(stream_id, err);
             return Err(err);
         }
-        let rendered = match self.render_progressive_chunk(rt, &chunk_bytes) {
+        let rendered = match self.render_progressive_chunk(rt, chunk_bytes) {
             Ok(bytes) => bytes,
             Err(err) => {
                 self.latch_progressive_error(stream_id, err);
                 return Err(err);
             }
         };
-        if !rendered.is_empty()
-            && let Err(err) = rt.server.stream_push_chunk(request_id, &rendered)
+        drop(chunk_sink);
+        if !rendered.as_slice().is_empty()
+            && let Err(err) = rt.server.stream_push_chunk(request_id, rendered.as_slice())
         {
             self.latch_progressive_error(stream_id, err);
             return Err(err);
@@ -1408,11 +1540,11 @@ impl HtmlState {
         &self,
         rt: &MandrillRuntimeInner,
         chunk_bytes: &[u8],
-    ) -> BridgeResult<Vec<u8>> {
+    ) -> BridgeResult<RegionalHtmlBytes> {
         let chunk_str = std::str::from_utf8(chunk_bytes)
             .map_err(|_| (MandrillStatus::ProtocolError, "non-UTF-8 progressive outlet chunk"))?;
         let trusted = TrustedHtml::new(chunk_str).map_err(map_html_err)?;
-        let node = trusted_html(trusted);
+        let node = html! { @trusted(trusted) };
         render_node_into_runtime_or_region(self, rt, &node, chunk_bytes.len())
     }
 
@@ -1423,7 +1555,7 @@ impl HtmlState {
     ) -> BridgeResult<()> {
         let sess = self
             .progressive
-            .with(|m| m.remove(&stream_id))
+            .remove(&stream_id)
             .ok_or((MandrillStatus::NotFound, "Progressive stream not found"))?;
         if let Some(err) = sess.first_error {
             let _ = rt.server.stream_finish(sess.request_id);
@@ -1437,17 +1569,16 @@ impl HtmlState {
     }
 
     pub fn progressive_abort(&self, rt: &MandrillRuntimeInner, stream_id: u64) {
-        if let Some(sess) = self.progressive.with(|m| m.remove(&stream_id)) {
+        if let Some(sess) = self.progressive.remove(&stream_id) {
             drop(sess.suffix);
             let _ = rt.server.stream_finish(sess.request_id);
+            rt.server.drain_synthetic_request(sess.request_id);
         }
     }
 
     fn latch_progressive_error(&self, stream_id: u64, err: (MandrillStatus, &'static str)) {
-        self.progressive.with(|m| {
-            if let Some(sess) = m.get_mut(&stream_id)
-                && sess.first_error.is_none()
-            {
+        let _ = self.progressive.get_mut_with(&stream_id, |sess| {
+            if sess.first_error.is_none() {
                 sess.first_error = Some(err);
             }
         });

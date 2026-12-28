@@ -2,7 +2,8 @@
 //! and primary-key services standing strictly on `crates/effect` regional memory.
 
 use crate::abi::MandrillStatus;
-use crate::ffi::{BridgeResult, map_defect_status, map_memory_status};
+use crate::event_ring::StackFmt;
+use crate::ffi::{BridgeResult, RegionalHandleTable, map_defect_status, map_memory_status};
 use crate::memory::{BASE_ALIGNMENT, exact_payload_demand, prepare_subregion_with_alloc};
 use crate::runtime::{MandrillRuntimeEnv, MandrillRuntimeInner};
 use effect::encoding::{
@@ -11,8 +12,7 @@ use effect::encoding::{
     PreparedFrameError, SchemaBinary, encode_frame_into,
 };
 use effect::memory::{
-    Bytes, Memory, MemoryError, MemoryPolicy, MetadataLock, PreparedMemory,
-    RegionAllocator, RegionId,
+    Bytes, Memory, MemoryError, MemoryPolicy, PreparedMemory, RegionAllocator, RegionId,
 };
 use effect::{
     CalendarOccurrence, CalendarTimeError, CalendarTransitionPolicy, CalendarZone, CheckedPattern,
@@ -32,6 +32,7 @@ use effect::{
     RepresentationError, RepresentationLimits, SchemaAst, SchemaErrorMode, SchemaIssue,
     SchemaIssueKind, SchemaPolicy, SchemaProperty, SchemaShape, SharedPreparedJsonValue, StableKey,
     StringLengthUnit, StringPattern, UnknownFields, UtcMillis, codec, export_json_schema,
+    memory_write,
 };
 use effect_server::partition_demand::{PartitionDemand, frame_pool_demand};
 use std::alloc::Layout;
@@ -578,27 +579,26 @@ impl ManagedConfigStore {
 /// Owned regional `PreparedMemoryConfigSource` stores.
 pub struct ConfigStoreTable {
     alloc: RegionAllocator<'static>,
+    handle_capacity: usize,
     next_id: AtomicU64,
-    stores: MetadataLock<BTreeMap<u64, ManagedConfigStore>>,
+    stores: RegionalHandleTable<ManagedConfigStore>,
 }
 
 impl ConfigStoreTable {
     #[must_use]
-    pub const fn new(alloc: RegionAllocator<'static>) -> Self {
+    pub const fn new(alloc: RegionAllocator<'static>, handle_capacity: usize) -> Self {
         Self {
             alloc,
+            handle_capacity,
             next_id: AtomicU64::new(1),
-            stores: MetadataLock::new(BTreeMap::new()),
+            stores: RegionalHandleTable::new(),
         }
     }
 
     pub fn shutdown(&self) {
-        let drained: Vec<ManagedConfigStore> = self
-            .stores
-            .with(|m| core::mem::take(m).into_values().collect());
-        for store in drained {
+        self.stores.drain_each(|_, store| {
             store.close_and_drop();
-        }
+        });
     }
 
     pub fn create(
@@ -614,50 +614,62 @@ impl ConfigStoreTable {
         let store =
             prepare_managed_config_store(alloc, entries, max_segments, key_bytes)?;
         let id = self.next_id.fetch_add(1, AtomicOrdering::Relaxed);
-        self.stores.with(|m| {
-            let _ = m.insert(id, store);
-        });
-        Ok(id)
+        match self.stores.try_insert_in(
+            &self.alloc,
+            self.handle_capacity,
+            id,
+            store,
+            "config store table capacity exceeded",
+        ) {
+            Ok(prev) => {
+                if let Some(old) = prev {
+                    old.close_and_drop();
+                }
+                Ok(id)
+            }
+            Err((st, msg, rejected)) => {
+                rejected.close_and_drop();
+                Err((st, msg))
+            }
+        }
     }
 
     pub fn set_json(&self, id: u64, segments: &[String], json: &str) -> BridgeResult<()> {
         let path = build_config_path(segments)?;
         let policy = ManagedConfigStore::parse_policy()?;
-        self.stores.with(|m| {
-            let store = m
-                .get(&id)
-                .ok_or((MandrillStatus::NotFound, "config store handle not found"))?;
-            let doc = store
-                .parser
-                .parse(json, policy)
-                .map_err(|e| map_schema_issue(&e))?;
-            match store.source.try_set(&path, doc.share()) {
-                Ok(prev) => {
-                    drop(prev);
-                    Ok(())
+        self.stores
+            .get_with(&id, |store| {
+                let doc = store
+                    .parser
+                    .parse(json, policy)
+                    .map_err(|e| map_schema_issue(&e))?;
+                match store.source.try_set(&path, doc.share()) {
+                    Ok(prev) => {
+                        drop(prev);
+                        Ok(())
+                    }
+                    Err((mem_err, rejected)) => {
+                        drop(rejected);
+                        Err((map_memory_status(mem_err), "config store set refused"))
+                    }
                 }
-                Err((mem_err, rejected)) => {
-                    drop(rejected);
-                    Err((map_memory_status(mem_err), "config store set refused"))
-                }
-            }
-        })
+            })
+            .ok_or((MandrillStatus::NotFound, "config store handle not found"))?
     }
 
     pub fn remove(&self, id: u64, segments: &[String]) -> BridgeResult<()> {
         let path = build_config_path(segments)?;
-        self.stores.with(|m| {
-            let store = m
-                .get(&id)
-                .ok_or((MandrillStatus::NotFound, "config store handle not found"))?;
-            store.source.remove(&path).map_or(
-                Err((MandrillStatus::NotFound, "config path not found")),
-                |old| {
-                    drop(old);
-                    Ok(())
-                },
-            )
-        })
+        self.stores
+            .get_with(&id, |store| {
+                store.source.remove(&path).map_or(
+                    Err((MandrillStatus::NotFound, "config path not found")),
+                    |old| {
+                        drop(old);
+                        Ok(())
+                    },
+                )
+            })
+            .ok_or((MandrillStatus::NotFound, "config store handle not found"))?
     }
 
     pub fn get(
@@ -669,60 +681,59 @@ impl ConfigStoreTable {
         let path = build_config_path(segments)?;
         let schema_policy = ManagedConfigStore::schema_policy()?;
         let parse_policy = schema_policy.parse;
-        self.stores.with(|m| {
-            let store = m
-                .get(&id)
-                .ok_or((MandrillStatus::NotFound, "config store handle not found"))?;
-            let writers_for_decode = Arc::clone(&store.writers);
-            let parser_for_encode = Arc::clone(&store.parser);
-            let parser_for_validate = Arc::clone(&store.parser);
-            let writer_policy = JsonWriterPolicy {
-                bytes: parse_policy.limits.bytes,
-                depth: parse_policy.limits.depth,
-            };
-            let json_bytes_codec = codec! {
-                pure;
-                decode: move |val: &SharedPreparedJsonValue| {
-                    let mut w = writers_for_decode
-                        .admit_buffered(writer_policy)
-                        .map_err(|e| SchemaIssue::new(SchemaIssueKind::Memory(e)))?;
-                    val.view().write_to(&mut w)?;
-                    let out = w.finish_prepared()?;
-                    Ok(out.as_bytes().to_vec())
-                },
-                encode: move |raw: &Vec<u8>| {
-                    let doc = parser_for_encode.parse_bytes(raw, parse_policy)?;
-                    Ok(doc.share())
-                },
-            }
-            .with_type_validator(move |raw: &Vec<u8>| {
-                let doc = parser_for_validate.parse_bytes(raw, parse_policy)?;
-                drop(doc);
-                Ok(())
-            });
-            let mut cfg = PreparedConfig::new(path, json_bytes_codec);
-            if let Some(def) = default_json {
-                let owned = def.as_bytes().to_vec();
-                cfg = cfg.with_default(move || owned.clone());
-            }
-            let ctx = store
-                .contexts
-                .try_json_context(schema_policy)
-                .map_err(|e| (map_memory_status(e), "config parse context refused"))?;
-            cfg.try_load(&store.source, &ctx).map_err(|err| match err {
-                ConfigError::Missing { .. } => {
-                    (MandrillStatus::NotFound, "config path missing")
+        self.stores
+            .get_with(&id, |store| {
+                let writers_for_decode = Arc::clone(&store.writers);
+                let parser_for_encode = Arc::clone(&store.parser);
+                let parser_for_validate = Arc::clone(&store.parser);
+                let writer_policy = JsonWriterPolicy {
+                    bytes: parse_policy.limits.bytes,
+                    depth: parse_policy.limits.depth,
+                };
+                let json_bytes_codec = codec! {
+                    pure;
+                    decode: move |val: &SharedPreparedJsonValue| {
+                        let mut w = writers_for_decode
+                            .admit_buffered(writer_policy)
+                            .map_err(|e| SchemaIssue::new(SchemaIssueKind::Memory(e)))?;
+                        val.view().write_to(&mut w)?;
+                        let out = w.finish_prepared()?;
+                        Ok(out.as_bytes().to_vec())
+                    },
+                    encode: move |raw: &Vec<u8>| {
+                        let doc = parser_for_encode.parse_bytes(raw, parse_policy)?;
+                        Ok(doc.share())
+                    },
                 }
-                ConfigError::Source { error, .. } => {
-                    (map_memory_status(error), "config store source error")
+                .with_type_validator(move |raw: &Vec<u8>| {
+                    let doc = parser_for_validate.parse_bytes(raw, parse_policy)?;
+                    drop(doc);
+                    Ok(())
+                });
+                let mut cfg = PreparedConfig::new(path, json_bytes_codec);
+                if let Some(def) = default_json {
+                    let owned = def.as_bytes().to_vec();
+                    cfg = cfg.with_default(move || owned.clone());
                 }
-                ConfigError::Invalid { issue, .. } => map_schema_issue(&issue),
+                let ctx = store
+                    .contexts
+                    .try_json_context(schema_policy)
+                    .map_err(|e| (map_memory_status(e), "config parse context refused"))?;
+                cfg.try_load(&store.source, &ctx).map_err(|err| match err {
+                    ConfigError::Missing { .. } => {
+                        (MandrillStatus::NotFound, "config path missing")
+                    }
+                    ConfigError::Source { error, .. } => {
+                        (map_memory_status(error), "config store source error")
+                    }
+                    ConfigError::Invalid { issue, .. } => map_schema_issue(&issue),
+                })
             })
-        })
+            .ok_or((MandrillStatus::NotFound, "config store handle not found"))?
     }
 
     pub fn destroy(&self, id: u64) -> BridgeResult<()> {
-        let removed = self.stores.with(|m| m.remove(&id));
+        let removed = self.stores.remove(&id);
         removed.map_or(
             Err((MandrillStatus::NotFound, "config store handle not found")),
             |store| {
@@ -915,27 +926,26 @@ pub struct MetricRecordRequest<'a> {
 /// Owned regional `PreparedMetricRecorder` instances (`id >= 1`; `0` addresses runtime recorder).
 pub struct MetricRecorderTable {
     alloc: RegionAllocator<'static>,
+    handle_capacity: usize,
     next_id: AtomicU64,
-    recorders: MetadataLock<BTreeMap<u64, ManagedMetricRecorder>>,
+    recorders: RegionalHandleTable<ManagedMetricRecorder>,
 }
 
 impl MetricRecorderTable {
     #[must_use]
-    pub const fn new(alloc: RegionAllocator<'static>) -> Self {
+    pub const fn new(alloc: RegionAllocator<'static>, handle_capacity: usize) -> Self {
         Self {
             alloc,
+            handle_capacity,
             next_id: AtomicU64::new(1),
-            recorders: MetadataLock::new(BTreeMap::new()),
+            recorders: RegionalHandleTable::new(),
         }
     }
 
     pub fn shutdown(&self) {
-        let drained: Vec<ManagedMetricRecorder> = self
-            .recorders
-            .with(|m| core::mem::take(m).into_values().collect());
-        for rec in drained {
+        self.recorders.drain_each(|_, rec| {
             rec.close_and_drop();
-        }
+        });
     }
 
     pub fn create(
@@ -985,16 +995,28 @@ impl MetricRecorderTable {
             PreparedMetricRecorder::prepare(&mem, REGION_EFFECT_METRICS, cap).map_err(map_mem)?;
         let sealed_memory = mem.seal();
         let id = self.next_id.fetch_add(1, AtomicOrdering::Relaxed);
-        self.recorders.with(|m| {
-            let _ = m.insert(
-                id,
-                ManagedMetricRecorder {
-                    recorder,
-                    sealed_memory,
-                },
-            );
-        });
-        Ok(id)
+        let managed = ManagedMetricRecorder {
+            recorder,
+            sealed_memory,
+        };
+        match self.recorders.try_insert_in(
+            &self.alloc,
+            self.handle_capacity,
+            id,
+            managed,
+            "metric recorder table capacity exceeded",
+        ) {
+            Ok(prev) => {
+                if let Some(old) = prev {
+                    old.close_and_drop();
+                }
+                Ok(id)
+            }
+            Err((st, msg, rejected)) => {
+                rejected.close_and_drop();
+                Err((st, msg))
+            }
+        }
     }
 
     pub fn record_labeled(
@@ -1007,24 +1029,23 @@ impl MetricRecorderTable {
         if req.recorder_id == 0 {
             return record_on_runtime_metrics(rt, req.name, kind, domain, req.labels, value);
         }
-        self.recorders.with(|m| {
-            let entry = m
-                .get(&req.recorder_id)
-                .ok_or((MandrillStatus::NotFound, "metric recorder handle not found"))?;
-            let mut draft = entry
-                .recorder
-                .reserve_series(format_args!("{}", req.name), kind, domain)
-                .map_err(map_prepared_metric_err)?;
-            for (k, v) in req.labels {
-                draft
-                    .push_label(k, format_args!("{v}"))
+        self.recorders
+            .get_with(&req.recorder_id, |entry| {
+                let mut draft = entry
+                    .recorder
+                    .reserve_series(format_args!("{}", req.name), kind, domain)
                     .map_err(map_prepared_metric_err)?;
-            }
-            entry
-                .recorder
-                .record_prepared(&draft, value)
-                .map_err(map_prepared_metric_err)
-        })
+                for (k, v) in req.labels {
+                    draft
+                        .push_label(k, format_args!("{v}"))
+                        .map_err(map_prepared_metric_err)?;
+                }
+                entry
+                    .recorder
+                    .record_prepared(&draft, value)
+                    .map_err(map_prepared_metric_err)
+            })
+            .ok_or((MandrillStatus::NotFound, "metric recorder handle not found"))?
     }
 
     pub fn series_count(
@@ -1035,12 +1056,9 @@ impl MetricRecorderTable {
         if recorder_id == 0 {
             return Ok(rt.env.metrics.series_count());
         }
-        self.recorders.with(|m| {
-            let entry = m
-                .get(&recorder_id)
-                .ok_or((MandrillStatus::NotFound, "metric recorder handle not found"))?;
-            Ok(entry.recorder.series_count())
-        })
+        self.recorders
+            .get_with(&recorder_id, |entry| entry.recorder.series_count())
+            .ok_or((MandrillStatus::NotFound, "metric recorder handle not found"))
     }
 
     pub fn snapshot_json(
@@ -1052,16 +1070,15 @@ impl MetricRecorderTable {
             let snap = rt.env.metrics.snapshot();
             return serialize_memory_metrics_json(&snap);
         }
-        self.recorders.with(|m| {
-            let entry = m
-                .get(&recorder_id)
-                .ok_or((MandrillStatus::NotFound, "metric recorder handle not found"))?;
-            let snap = entry
-                .recorder
-                .snapshot()
-                .map_err(map_prepared_metric_err)?;
-            serialize_prepared_metrics_json(snap.series())
-        })
+        self.recorders
+            .get_with(&recorder_id, |entry| {
+                let snap = entry
+                    .recorder
+                    .snapshot()
+                    .map_err(map_prepared_metric_err)?;
+                serialize_prepared_metrics_json(snap.series())
+            })
+            .ok_or((MandrillStatus::NotFound, "metric recorder handle not found"))?
     }
 
     pub(crate) fn destroy(&self, recorder_id: u64) -> BridgeResult<()> {
@@ -1071,7 +1088,7 @@ impl MetricRecorderTable {
                 "cannot destroy runtime default metric recorder 0",
             ));
         }
-        let removed = self.recorders.with(|m| m.remove(&recorder_id));
+        let removed = self.recorders.remove(&recorder_id);
         removed.map_or(
             Err((MandrillStatus::NotFound, "metric recorder handle not found")),
             |rec| {
@@ -1233,22 +1250,28 @@ fn write_metric_aggregate(
     w.begin_object()?;
     match aggregate {
         MetricAggregate::Counter(total) => {
+            let mut buf = StackFmt::<48>::new();
+            let _ = memory_write! { into: buf, format: format_args!("{total}"), };
             w.property("type")?;
             w.string("counter")?;
             w.property("total")?;
-            w.number(&total.to_string())?;
+            w.number(buf.as_str())?;
         }
         MetricAggregate::Gauge(GaugeValue::Integer(val)) => {
+            let mut buf = StackFmt::<48>::new();
+            let _ = memory_write! { into: buf, format: format_args!("{val}"), };
             w.property("type")?;
             w.string("gauge_int")?;
             w.property("value")?;
-            w.number(&val.to_string())?;
+            w.number(buf.as_str())?;
         }
         MetricAggregate::Gauge(GaugeValue::Float(val)) => {
+            let mut buf = StackFmt::<384>::new();
+            let _ = memory_write! { into: buf, format: format_args!("{val}"), };
             w.property("type")?;
             w.string("gauge_float")?;
             w.property("value")?;
-            w.number(&format!("{val}"))?;
+            w.number(buf.as_str())?;
         }
         MetricAggregate::Latency {
             count,
@@ -1256,16 +1279,22 @@ fn write_metric_aggregate(
             minimum,
             maximum,
         } => {
+            let mut total_buf = StackFmt::<48>::new();
+            let _ = memory_write! { into: total_buf, format: format_args!("{}", total.as_nanos()), };
+            let mut min_buf = StackFmt::<48>::new();
+            let _ = memory_write! { into: min_buf, format: format_args!("{}", minimum.as_nanos()), };
+            let mut max_buf = StackFmt::<48>::new();
+            let _ = memory_write! { into: max_buf, format: format_args!("{}", maximum.as_nanos()), };
             w.property("type")?;
             w.string("latency")?;
             w.property("count")?;
             w.u64(count)?;
             w.property("total_ns")?;
-            w.number(&total.as_nanos().to_string())?;
+            w.number(total_buf.as_str())?;
             w.property("min_ns")?;
-            w.number(&minimum.as_nanos().to_string())?;
+            w.number(min_buf.as_str())?;
             w.property("max_ns")?;
-            w.number(&maximum.as_nanos().to_string())?;
+            w.number(max_buf.as_str())?;
         }
     }
     w.end_object()

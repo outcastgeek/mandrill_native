@@ -113,6 +113,9 @@
 (defmethod effect-ring:test-inflight-ops ((client %test-app-client))
   (effect-ring:test-run-effect client (coalton:call-coalton-function mer/dsl::%mer-inflight-ops)))
 
+(defmethod effect-ring:test-inflight-fibers ((client %test-app-client))
+  (effect-ring:test-run-effect client (coalton:call-coalton-function mer/dsl::%mer-inflight-fibers)))
+
 (defun mer-testing:test-call (client fn &rest args)
   "Invoke Coalton effect function FN with ARGS and run the resulting `Effect` on `client`."
   (let* ((callable (if (symbolp fn)

@@ -11,7 +11,7 @@
   (:use #:cl)
   (:import-from #:effect-ring
    #:with-test-server #:get! #:post! #:request! #:expect-http #:resp-header
-   #:test-recent-logs #:test-inflight-ops)
+   #:test-recent-logs #:test-inflight-ops #:test-inflight-fibers)
   (:export #:run-ring-hello-smoke))
 
 (in-package #:ring-hello-smoke)
@@ -43,7 +43,8 @@
                                       :content-length "13")
                            :body "Bonjour, Ada!")))
       (let ((logs (test-recent-logs srv))
-            (inflight (test-inflight-ops srv)))
+            (inflight (test-inflight-ops srv))
+            (fibers (test-inflight-fibers srv)))
         (assert (search "greet requested for Ada" logs) ()
                 "Expected CL log in test-recent-logs, got: ~S" logs)
         (assert (not (search "mandrill_runtime::event_ring" logs)) ()
@@ -51,7 +52,9 @@
         (assert (not (search "effect::fiber" logs)) ()
                 "Quiet default telemetry must not spam effect::fiber debug logs, got: ~S" logs)
         (assert (and (search "ring_depth=" inflight) (search "in_flight=" inflight)) ()
-                "Expected EventRing inflight TSV snapshot, got: ~S" inflight))
+                "Expected EventRing inflight TSV snapshot, got: ~S" inflight)
+        (assert (and (listp fibers) (plusp (length fibers))) ()
+                "Expected active CL fiber task snapshot via test-inflight-fibers, got: ~S" fibers))
       (let ((etag (resp-header r1 :etag)))
         (assert (and (stringp etag) (plusp (length etag))) () "Expected strong ETag")
         (expect-http (get! srv '(:greet :who "Ada")

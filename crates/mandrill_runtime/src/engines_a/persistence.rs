@@ -8,11 +8,11 @@ use crate::engines_a::{exact_payload_demand, prepare_engine_region};
 use crate::engines_a_abi::{
     MandrillPersistKvConfig, MandrillQueueSettleAction, MandrillRateLimitSignal,
 };
-use crate::ffi::{BridgeResult, map_defect_status, map_memory_status};
+use crate::ffi::{BridgeResult, RegionalMap, map_defect_status, map_memory_status};
 use crate::memory::BASE_ALIGNMENT;
 use crate::runtime::{MandrillRuntimeEnv, MandrillRuntimeInner};
 use effect::encoding::{BinaryIdentity, BinaryLimits};
-use effect::memory::{Bytes, Memory, MetadataLock, RegionId};
+use effect::memory::{Bytes, Memory, RegionId};
 use effect::persistence::{
     AdaptiveFeedback, AdaptiveSignal, AdaptiveWindowPolicy, CompareExchange, FeedbackOutcome,
     HasPersistedQueueStore, HasRateLimitStore, MemoryPersistedQueueStore, MemoryQueueStoreError,
@@ -27,7 +27,6 @@ use effect::{
     Exit, KeyDomain, KeyNamespace, KeySegment, StableKey, UtcMillis, effect_provide_some,
     json_bytes, persisted_queue,
 };
-use std::collections::BTreeMap;
 use std::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -285,10 +284,16 @@ pub struct PersistQueueHandle {
     namespace: KeyNamespace<PersistQueueDomain>,
     owner: QueueOwner,
     next_msg_id: AtomicU64,
-    key_to_id: MetadataLock<BTreeMap<Arc<[u8]>, u64>>,
+    capacity: usize,
+    key_to_id: RegionalMap<Arc<[u8]>, u64>,
 }
 
 impl PersistQueueHandle {
+    /// Release the regional key-to-id index prior to runtime memory seal.
+    pub(crate) fn close(&self) {
+        self.key_to_id.clear_and_release();
+    }
+
     pub(crate) fn create(capacity: usize) -> BridgeResult<Self> {
         if capacity == 0 || capacity > MAX_QUEUE_CAPACITY {
             return Err((
@@ -336,7 +341,8 @@ impl PersistQueueHandle {
             namespace,
             owner,
             next_msg_id: AtomicU64::new(1),
-            key_to_id: MetadataLock::new(BTreeMap::new()),
+            capacity,
+            key_to_id: RegionalMap::new(),
         })
     }
 
@@ -383,9 +389,13 @@ impl PersistQueueHandle {
         )?;
         match outcome {
             QueueOfferOutcome::Accepted { .. } => {
-                self.key_to_id.with(|map| {
-                    map.insert(key_bytes, id);
-                });
+                let _ = self.key_to_id.insert_in(
+                    &rt.engines_a.alloc,
+                    self.capacity,
+                    key_bytes,
+                    id,
+                    "persist queue key_to_id refused",
+                )?;
                 Ok(id)
             }
             QueueOfferOutcome::Duplicate { .. } | QueueOfferOutcome::ConflictingId => {
@@ -427,7 +437,12 @@ impl PersistQueueHandle {
         let id_bytes = decoded.claim.token.id().as_bytes();
         let claim_id = self
             .key_to_id
-            .with(|map| map.get(id_bytes).copied())
+            .with_entries(|entries| {
+                entries
+                    .iter()
+                    .find(|(k, _)| k.as_ref() == id_bytes)
+                    .map(|(_, id)| *id)
+            })
             .ok_or((MandrillStatus::InternalDefect, "claimed queue key untracked"))?;
         Ok(QueueClaimResult::Claimed {
             claim_id,
@@ -481,9 +496,7 @@ impl PersistQueueHandle {
                     action,
                     MandrillQueueSettleAction::Ack | MandrillQueueSettleAction::DeadLetter
                 ) {
-                    self.key_to_id.with(|map| {
-                        map.remove(key_bytes.as_ref());
-                    });
+                    let _ = self.key_to_id.remove(&key_bytes);
                 }
                 Ok(())
             }

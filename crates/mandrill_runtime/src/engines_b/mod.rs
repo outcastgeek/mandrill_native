@@ -19,13 +19,12 @@ use crate::engines_b_abi::{
     MandrillEnginesBStats, MandrillHydrationPolicy, MandrillRpcEnvelopeKind,
     MandrillRpcEnvelopeMeta,
 };
-use crate::ffi::BridgeResult;
+use crate::ffi::{BridgeResult, RegionalHandleTable};
 pub use crate::memory::exact_payload_demand as exact_region_demand;
 use crate::memory::prepare_subregion_with_alloc;
 use crate::runtime::MandrillRuntimeInner;
-use effect::memory::{MemoryPolicy, MetadataLock, PreparedMemory, RegionAllocator, RegionId};
+use effect::memory::{MemoryPolicy, PreparedMemory, RegionAllocator, RegionId};
 use effect_server::partition_demand::PartitionDemand;
-use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 const HEX_DIGITS: &[u8; 16] = b"0123456789abcdef";
@@ -90,9 +89,9 @@ pub struct EnginesBState {
     pub(crate) alloc: RegionAllocator<'static>,
     next_handle: AtomicU64,
     total_reserved_bytes: AtomicU64,
-    eventlogs: MetadataLock<BTreeMap<u64, eventlog::LiveEventLog>>,
-    rpcs: MetadataLock<BTreeMap<u64, rpc::LiveRpc>>,
-    reactivities: MetadataLock<BTreeMap<u64, reactivity::LiveReactivity>>,
+    eventlogs: RegionalHandleTable<eventlog::LiveEventLog>,
+    rpcs: RegionalHandleTable<rpc::LiveRpc>,
+    reactivities: RegionalHandleTable<reactivity::LiveReactivity>,
 }
 
 impl EnginesBState {
@@ -103,18 +102,18 @@ impl EnginesBState {
             alloc,
             next_handle: AtomicU64::new(1),
             total_reserved_bytes: AtomicU64::new(0),
-            eventlogs: MetadataLock::new(BTreeMap::new()),
-            rpcs: MetadataLock::new(BTreeMap::new()),
-            reactivities: MetadataLock::new(BTreeMap::new()),
+            eventlogs: RegionalHandleTable::new(),
+            rpcs: RegionalHandleTable::new(),
+            reactivities: RegionalHandleTable::new(),
         }
     }
 
     /// Snapshot active handle counts and total committed regional bytes (`0` when unused).
     #[must_use]
     pub fn stats(&self) -> MandrillEnginesBStats {
-        let ev = u64::try_from(self.eventlogs.with(|m| m.len())).unwrap_or(u64::MAX);
-        let rp = u64::try_from(self.rpcs.with(|m| m.len())).unwrap_or(u64::MAX);
-        let re = u64::try_from(self.reactivities.with(|m| m.len())).unwrap_or(u64::MAX);
+        let ev = u64::try_from(self.eventlogs.len()).unwrap_or(u64::MAX);
+        let rp = u64::try_from(self.rpcs.len()).unwrap_or(u64::MAX);
+        let re = u64::try_from(self.reactivities.len()).unwrap_or(u64::MAX);
         MandrillEnginesBStats {
             active_handles: ev.saturating_add(rp).saturating_add(re),
             total_reserved_bytes: self.total_reserved_bytes.load(Ordering::Acquire),
@@ -126,18 +125,9 @@ impl EnginesBState {
 
     /// Deterministically close and release all live Group B engine handles and their sealed regions.
     pub fn shutdown(&self) {
-        let evs = self.eventlogs.with(core::mem::take);
-        for (_, live) in evs {
-            live.close();
-        }
-        let rpcs = self.rpcs.with(core::mem::take);
-        for (_, live) in rpcs {
-            live.close();
-        }
-        let reacts = self.reactivities.with(core::mem::take);
-        for (_, live) in reacts {
-            live.close();
-        }
+        self.eventlogs.drain_each(|_, live| live.close());
+        self.rpcs.drain_each(|_, live| live.close());
+        self.reactivities.drain_each(|_, live| live.close());
         self.total_reserved_bytes.store(0, Ordering::Release);
     }
 
@@ -161,7 +151,11 @@ impl EnginesBState {
     // EventLog & Projections
     // -----------------------------------------------------------------------
 
-    pub(crate) fn eventlog_create(&self, max_events: usize) -> BridgeResult<u64> {
+    pub(crate) fn eventlog_create(
+        &self,
+        max_events: usize,
+        handle_capacity: usize,
+    ) -> BridgeResult<u64> {
         let alloc = crate::memory::clone_region_alloc(
             &self.alloc,
             "eventlog allocator clone refused",
@@ -169,9 +163,16 @@ impl EnginesBState {
         let live = eventlog::LiveEventLog::create(alloc, max_events)?;
         let reserved = live.reserved_bytes();
         let id = self.alloc_handle();
-        self.eventlogs.with(|m| {
-            let _ = m.insert(id, live);
-        });
+        if let Err((st, msg, rejected)) = self.eventlogs.try_insert_in(
+            &self.alloc,
+            handle_capacity,
+            id,
+            live,
+            "eventlog handle table refused",
+        ) {
+            rejected.close();
+            return Err((st, msg));
+        }
         self.add_reserved(reserved);
         Ok(id)
     }
@@ -179,7 +180,7 @@ impl EnginesBState {
     pub(crate) fn eventlog_destroy(&self, handle: u64) -> BridgeResult<()> {
         let live = self
             .eventlogs
-            .with(|m| m.remove(&handle))
+            .remove(&handle)
             .ok_or((MandrillStatus::NotFound, "eventlog handle not found"))?;
         let reserved = live.reserved_bytes();
         live.close();
@@ -194,12 +195,9 @@ impl EnginesBState {
         event_type: &str,
         payload: &[u8],
     ) -> BridgeResult<(u64, bool)> {
-        self.eventlogs.with(|m| {
-            let live = m
-                .get(&handle)
-                .ok_or((MandrillStatus::NotFound, "eventlog handle not found"))?;
-            live.append(event_id, event_type, payload)
-        })
+        self.eventlogs
+            .get_with(&handle, |live| live.append(event_id, event_type, payload))
+            .ok_or((MandrillStatus::NotFound, "eventlog handle not found"))?
     }
 
     pub(crate) fn eventlog_read_from(
@@ -208,12 +206,9 @@ impl EnginesBState {
         from_seq: u64,
         max_items: usize,
     ) -> BridgeResult<Vec<u8>> {
-        self.eventlogs.with(|m| {
-            let live = m
-                .get(&handle)
-                .ok_or((MandrillStatus::NotFound, "eventlog handle not found"))?;
-            live.read_from_packed(from_seq, max_items)
-        })
+        self.eventlogs
+            .get_with(&handle, |live| live.read_from_packed(from_seq, max_items))
+            .ok_or((MandrillStatus::NotFound, "eventlog handle not found"))?
     }
 
     pub(crate) fn eventlog_projection_advance(
@@ -222,12 +217,9 @@ impl EnginesBState {
         proj_name: &str,
         target_seq: u64,
     ) -> BridgeResult<u64> {
-        self.eventlogs.with(|m| {
-            let live = m
-                .get(&handle)
-                .ok_or((MandrillStatus::NotFound, "eventlog handle not found"))?;
-            live.projection_advance(proj_name, target_seq)
-        })
+        self.eventlogs
+            .get_with(&handle, |live| live.projection_advance(proj_name, target_seq))
+            .ok_or((MandrillStatus::NotFound, "eventlog handle not found"))?
     }
 
     pub(crate) fn eventlog_compact(
@@ -237,12 +229,11 @@ impl EnginesBState {
         min_retained_seq: u64,
         has_permit: bool,
     ) -> BridgeResult<usize> {
-        self.eventlogs.with(|m| {
-            let live = m
-                .get(&handle)
-                .ok_or((MandrillStatus::NotFound, "eventlog handle not found"))?;
-            live.compact(compact_up_to, min_retained_seq, has_permit)
-        })
+        self.eventlogs
+            .get_with(&handle, |live| {
+                live.compact(compact_up_to, min_retained_seq, has_permit)
+            })
+            .ok_or((MandrillStatus::NotFound, "eventlog handle not found"))?
     }
 
     // -----------------------------------------------------------------------
@@ -253,6 +244,7 @@ impl EnginesBState {
         &self,
         max_payload_bytes: usize,
         max_inflight: usize,
+        handle_capacity: usize,
     ) -> BridgeResult<u64> {
         let alloc = crate::memory::clone_region_alloc(
             &self.alloc,
@@ -261,9 +253,16 @@ impl EnginesBState {
         let live = rpc::LiveRpc::create(alloc, max_payload_bytes, max_inflight)?;
         let reserved = live.reserved_bytes();
         let id = self.alloc_handle();
-        self.rpcs.with(|m| {
-            let _ = m.insert(id, live);
-        });
+        if let Err((st, msg, rejected)) = self.rpcs.try_insert_in(
+            &self.alloc,
+            handle_capacity,
+            id,
+            live,
+            "rpc handle table refused",
+        ) {
+            rejected.close();
+            return Err((st, msg));
+        }
         self.add_reserved(reserved);
         Ok(id)
     }
@@ -271,7 +270,7 @@ impl EnginesBState {
     pub(crate) fn rpc_destroy(&self, handle: u64) -> BridgeResult<()> {
         let live = self
             .rpcs
-            .with(|m| m.remove(&handle))
+            .remove(&handle)
             .ok_or((MandrillStatus::NotFound, "rpc handle not found"))?;
         let reserved = live.reserved_bytes();
         live.close();
@@ -288,12 +287,11 @@ impl EnginesBState {
         op_name: &str,
         payload: &[u8],
     ) -> BridgeResult<Vec<u8>> {
-        self.rpcs.with(|m| {
-            let live = m
-                .get(&handle)
-                .ok_or((MandrillStatus::NotFound, "rpc handle not found"))?;
-            live.encode_envelope(kind, version, call_id, op_name, payload)
-        })
+        self.rpcs
+            .get_with(&handle, |live| {
+                live.encode_envelope(kind, version, call_id, op_name, payload)
+            })
+            .ok_or((MandrillStatus::NotFound, "rpc handle not found"))?
     }
 
     pub(crate) fn rpc_decode_envelope(
@@ -301,12 +299,9 @@ impl EnginesBState {
         handle: u64,
         wire_bytes: &[u8],
     ) -> BridgeResult<(MandrillRpcEnvelopeMeta, Vec<u8>)> {
-        self.rpcs.with(|m| {
-            let live = m
-                .get(&handle)
-                .ok_or((MandrillStatus::NotFound, "rpc handle not found"))?;
-            live.decode_envelope(wire_bytes)
-        })
+        self.rpcs
+            .get_with(&handle, |live| live.decode_envelope(wire_bytes))
+            .ok_or((MandrillStatus::NotFound, "rpc handle not found"))?
     }
 
     pub(crate) fn rpc_call_inprocess(
@@ -316,29 +311,29 @@ impl EnginesBState {
         op_name: &str,
         payload: &[u8],
     ) -> BridgeResult<Vec<u8>> {
-        let snapshot = self.rpcs.with(|m| {
-            let live = m
-                .get(&handle)
-                .ok_or((MandrillStatus::NotFound, "rpc handle not found"))?;
-            live.snapshot_for_call()
-        })?;
+        let snapshot = self
+            .rpcs
+            .get_with(&handle, rpc::LiveRpc::snapshot_for_call)
+            .ok_or((MandrillStatus::NotFound, "rpc handle not found"))??;
         snapshot.call_inprocess(rt, op_name, payload)
     }
 
     pub(crate) fn rpc_stream_cancel(&self, handle: u64, call_id: &str) -> BridgeResult<bool> {
-        self.rpcs.with(|m| {
-            let live = m
-                .get(&handle)
-                .ok_or((MandrillStatus::NotFound, "rpc handle not found"))?;
-            live.stream_cancel(call_id)
-        })
+        self.rpcs
+            .get_with(&handle, |live| live.stream_cancel(call_id))
+            .ok_or((MandrillStatus::NotFound, "rpc handle not found"))?
     }
 
     // -----------------------------------------------------------------------
     // Reactivity
     // -----------------------------------------------------------------------
 
-    pub(crate) fn reactivity_create(&self, max_keys: usize, max_depth: usize) -> BridgeResult<u64> {
+    pub(crate) fn reactivity_create(
+        &self,
+        max_keys: usize,
+        max_depth: usize,
+        handle_capacity: usize,
+    ) -> BridgeResult<u64> {
         let alloc = crate::memory::clone_region_alloc(
             &self.alloc,
             "reactivity allocator clone refused",
@@ -346,9 +341,16 @@ impl EnginesBState {
         let live = reactivity::LiveReactivity::create(alloc, max_keys, max_depth)?;
         let reserved = live.reserved_bytes();
         let id = self.alloc_handle();
-        self.reactivities.with(|m| {
-            let _ = m.insert(id, live);
-        });
+        if let Err((st, msg, rejected)) = self.reactivities.try_insert_in(
+            &self.alloc,
+            handle_capacity,
+            id,
+            live,
+            "reactivity handle table refused",
+        ) {
+            rejected.close();
+            return Err((st, msg));
+        }
         self.add_reserved(reserved);
         Ok(id)
     }
@@ -356,7 +358,7 @@ impl EnginesBState {
     pub(crate) fn reactivity_destroy(&self, handle: u64) -> BridgeResult<()> {
         let live = self
             .reactivities
-            .with(|m| m.remove(&handle))
+            .remove(&handle)
             .ok_or((MandrillStatus::NotFound, "reactivity handle not found"))?;
         let reserved = live.reserved_bytes();
         live.close();
@@ -370,30 +372,21 @@ impl EnginesBState {
         key: &str,
         val: &[u8],
     ) -> BridgeResult<u64> {
-        self.reactivities.with(|m| {
-            let live = m
-                .get_mut(&handle)
-                .ok_or((MandrillStatus::NotFound, "reactivity handle not found"))?;
-            live.atom_set(key, val)
-        })
+        self.reactivities
+            .get_mut_with(&handle, |live| live.atom_set(key, val))
+            .ok_or((MandrillStatus::NotFound, "reactivity handle not found"))?
     }
 
     pub(crate) fn reactivity_atom_get(&self, handle: u64, key: &str) -> BridgeResult<(u64, Vec<u8>)> {
-        self.reactivities.with(|m| {
-            let live = m
-                .get(&handle)
-                .ok_or((MandrillStatus::NotFound, "reactivity handle not found"))?;
-            live.atom_get(key)
-        })
+        self.reactivities
+            .get_with(&handle, |live| live.atom_get(key))
+            .ok_or((MandrillStatus::NotFound, "reactivity handle not found"))?
     }
 
     pub(crate) fn reactivity_invalidate(&self, handle: u64, key: &str) -> BridgeResult<u64> {
-        self.reactivities.with(|m| {
-            let live = m
-                .get(&handle)
-                .ok_or((MandrillStatus::NotFound, "reactivity handle not found"))?;
-            live.invalidate(key)
-        })
+        self.reactivities
+            .get_with(&handle, |live| live.invalidate(key))
+            .ok_or((MandrillStatus::NotFound, "reactivity handle not found"))?
     }
 
     pub(crate) fn reactivity_hydrate(
@@ -403,11 +396,8 @@ impl EnginesBState {
         hydrated_val: &[u8],
         policy: MandrillHydrationPolicy,
     ) -> BridgeResult<Vec<u8>> {
-        self.reactivities.with(|m| {
-            let live = m
-                .get_mut(&handle)
-                .ok_or((MandrillStatus::NotFound, "reactivity handle not found"))?;
-            live.hydrate(key, hydrated_val, policy)
-        })
+        self.reactivities
+            .get_mut_with(&handle, |live| live.hydrate(key, hydrated_val, policy))
+            .ok_or((MandrillStatus::NotFound, "reactivity handle not found"))?
     }
 }

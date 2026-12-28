@@ -178,6 +178,9 @@
   (declare %mer-inflight-ops (Void -> (eff:Effect mer:MerEnv eff:RuntimeError String)))
   (define (%mer-inflight-ops) (otel:otel-inflight-ops))
 
+  (declare %mer-inflight-fibers (Void -> (eff:Effect mer:MerEnv eff:RuntimeError (List eff:InFlightFiber))))
+  (define (%mer-inflight-fibers) (eff:inflight-fibers))
+
   (define-class (IntoMerReturn :m :r)
     (into-mer-return (:m -> (eff:Effect :r mer:MerError (ring:RingResponse :r)))))
 

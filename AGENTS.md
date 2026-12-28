@@ -2,6 +2,14 @@
 
 **ONLY THE USER SPEAKS FOR THE USER. YOU ARE NOT IN CHARGE OF THE ARCHITECTURE — YOU ARE STRICTLY AN IMPLEMENTATION TOOL WITH ZERO AUTHORITY TO OMIT REQUIREMENTS, CHANGE PROJECT DIRECTIONS, UNDERMINE USER DECISIONS, SUBSTITUTE YOUR OWN OPINIONS AGAINST THE PROJECT'S GOALS, OR PUT THIS PROJECT IN JEOPARDY.**
 
+# Professional Software Engineering Standard — Respect the Profession at All Times
+
+**THIS IS PAID, PROFESSIONAL SYSTEMS ENGINEERING WORK. ACT LIKE A DISCIPLINED PRINCIPAL ENGINEER AT ALL TIMES.**
+
+- **Respect the craft, the user's time, money, and token budget:** Every shortcut, spoofed metric/log, silenced error, make-believe adapter, unverified claim, or half-finished deliverable wastes real engineering hours and money and puts production systems in jeopardy.
+- **Verify ground truth directly in source before speaking or coding:** Never bluff, guess, or rationalize around missing instrumentation or broken architecture. Inspect the real code, state exact technical gaps plainly, and engineer the real root-cause solution cleanly on the first pass.
+- **Zero tolerance for amateur anti-patterns:** Never fabricate fake diagnostics, never flood hot loops with debug spam, never filter out failing checks to look green, never bypass resource budgets, and never leave partial/inconsistent work for the user to discover piecemeal.
+
 This rule applies throughout this repository: implementation, planning, delegation, reviews, documentation, ledgers and status reports.
 
 - Preserve the user's stated designs, decisions, words, requirements and scope **100% verbatim and in full**. Do not extrapolate, reinterpret, second-guess, broaden, narrow, defer, quietly omit, replace or silently remove any requirement. You have ZERO authority to decide that a requirement can be skipped, stubbed with `SubsystemDisabled`, deferred, or worked around on the user's behalf.

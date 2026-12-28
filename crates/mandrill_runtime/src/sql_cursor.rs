@@ -1,13 +1,206 @@
-//! True streaming `effect_sql::NativeCursor` actor, quote-aware `sql!` statement
-//! assembly, row cell extraction, and cursor linearity enforcement (ACL2 Domain 20).
+//! True streaming `effect_sql::NativeCursor` actor, regional `PreparedQueue` actor
+//! transport, quote-aware `sql!` statement assembly, row cell extraction, and cursor
+//! linearity enforcement (ACL2 Domain 20).
 
 use crate::abi::MandrillStatus;
+use crate::ffi::map_memory_status;
+use crate::memory::{clone_region_alloc, prepare_subregion_with_alloc};
 use crate::runtime::MandrillRuntimeEnv;
 use crate::sql::{OwnedSqlCell, OwnedSqlParam, SqlRowset, map_sql_error};
-use effect::{AsyncQueue, Cancellation, Deferred, Exit, QueueError};
+use effect::memory::{Bytes, Memory, MemoryPolicy, RegionAllocator, RegionId};
+use effect::{
+    Cancellation, Deferred, Exit, PanicMessageOverflow, PreparedCleanupConfig,
+    PreparedCleanupPool, PreparedPanicConfig, PreparedPanicPool, PreparedQueue,
+    PreparedQueueCapacity, QueueCapacity, QueueError, QueueShutdown,
+};
+use effect_server::partition_demand::{
+    prepared_cleanup_pool_demand, prepared_panic_pool_demand, prepared_queue_demand,
+};
 use effect_sql::sqlx::{Column, Row, TursoRow, TypeInfo, ValueRef};
 use effect_sql::{NativeCursor, NativeSession, SqlError, SqlStatement, sql};
+use std::future::Future;
+use std::num::NonZeroUsize;
+use std::pin::pin;
 use std::sync::Arc;
+use std::task::Poll;
+
+const SQL_ACTOR_PANIC_MSG_BYTES: usize = 128;
+const SQL_ACTOR_CLEANUP_ENTRIES: usize = 4;
+
+/// Configuration for preparing a regional `PreparedQueue` inside `REGION_SQL`.
+#[derive(Clone, Copy)]
+pub struct ActorQueueSpec {
+    pub region: RegionId,
+    pub capacity: NonZeroUsize,
+    pub producers: usize,
+    pub takers: usize,
+    pub label: &'static str,
+}
+
+/// Regional actor command queue carved strictly from `REGION_SQL` via `PreparedQueue<T>`.
+/// Field drop order retires `queue` before `memory` so all slots release back to the
+/// subregion before the subregion frees its backing to `REGION_SQL`.
+pub struct RegionalActorQueue<T: Send + 'static> {
+    pub queue: PreparedQueue<T>,
+    memory: Memory<'static>,
+}
+
+impl<T: Send + 'static> RegionalActorQueue<T> {
+    /// Prepare a bounded regional `PreparedQueue<T>` inside a `REGION_SQL` subregion.
+    pub fn prepare(
+        alloc: &RegionAllocator<'static>,
+        spec: ActorQueueSpec,
+    ) -> Result<Self, MandrillStatus> {
+        let logical = QueueCapacity::Bounded(spec.capacity);
+        let payloads = spec
+            .capacity
+            .get()
+            .checked_add(spec.producers)
+            .and_then(|n| n.checked_add(spec.takers))
+            .ok_or(MandrillStatus::InvalidConfig)?;
+        let phys = PreparedQueueCapacity {
+            payloads,
+            producers: spec.producers,
+            takers: spec.takers,
+        };
+        let qd = PreparedQueue::<T>::demand(logical, phys).map_err(map_memory_status)?;
+        let panic_slots = qd
+            .shutdown_panic_slots
+            .checked_add(
+                spec.producers
+                    .checked_mul(qd.offer_panic_slots)
+                    .ok_or(MandrillStatus::InvalidConfig)?,
+            )
+            .and_then(|n| n.checked_add(spec.takers.checked_mul(qd.take_panic_slots)?))
+            .ok_or(MandrillStatus::InvalidConfig)?;
+        let cleanup_count = 2_usize
+            .checked_add(spec.producers)
+            .and_then(|n| n.checked_add(spec.takers))
+            .ok_or(MandrillStatus::InvalidConfig)?;
+        let panic_cfg = PreparedPanicConfig {
+            slots: panic_slots.max(1),
+            bytes_per_message: Bytes::new(SQL_ACTOR_PANIC_MSG_BYTES),
+            overflow: PanicMessageOverflow::Utf8Prefix,
+        };
+        let demand = prepared_queue_demand::<T>(logical, phys)
+            .and_then(|d| d.checked_add(prepared_panic_pool_demand(panic_cfg)?))
+            .and_then(|d| {
+                d.checked_add(prepared_cleanup_pool_demand::<QueueError>(
+                    cleanup_count,
+                    SQL_ACTOR_CLEANUP_ENTRIES,
+                )?)
+            })
+            .map_err(map_memory_status)?;
+        let cloned = clone_region_alloc(alloc, spec.label).map_err(|(st, _)| st)?;
+        let prepared = prepare_subregion_with_alloc(
+            cloned,
+            spec.region,
+            demand,
+            MemoryPolicy::PreparedReuse,
+            spec.label,
+        )
+        .map_err(|(st, _)| st)?;
+        let panics = PreparedPanicPool::prepare(&prepared, spec.region, panic_cfg)
+            .map_err(map_memory_status)?;
+        let cleanup_pool = PreparedCleanupPool::<QueueError>::prepare(
+            &prepared,
+            spec.region,
+            cleanup_count,
+            SQL_ACTOR_CLEANUP_ENTRIES,
+        )
+        .map_err(map_memory_status)?;
+        let cleanup_frames = prepared
+            .frames(
+                spec.region,
+                cleanup_count,
+                PreparedCleanupPool::<QueueError>::frame_layout(),
+            )
+            .map_err(map_memory_status)?;
+        let cleanup = PreparedCleanupConfig::new(cleanup_pool, cleanup_frames);
+        let queue =
+            PreparedQueue::prepare(&prepared, spec.region, logical, phys, &cleanup, &panics)
+                .map_err(map_memory_status)?;
+        Ok(Self {
+            queue,
+            memory: prepared.seal(),
+        })
+    }
+
+    /// Share ownership of this regional queue and its subregion backing without heap allocation.
+    pub fn try_clone(&self) -> Result<Self, MandrillStatus> {
+        let queue = self.queue.try_clone().map_err(map_memory_status)?;
+        let memory = self.memory.try_clone().map_err(map_memory_status)?;
+        Ok(Self { queue, memory })
+    }
+
+    /// Shut down the regional queue, close subregion admission, and release handles in drop order.
+    pub fn close(self) {
+        let _ = self.queue.shutdown_now(QueueShutdown::Discard);
+        self.memory.close();
+        drop(self);
+    }
+}
+
+/// Offer a command onto a regional `PreparedQueue<T>` cooperatively honoring `cancel`.
+pub async fn offer_prepared_command<T: Send + 'static>(
+    queue: &PreparedQueue<T>,
+    cmd: T,
+    cancel: &Cancellation,
+) -> Result<(), MandrillStatus> {
+    if cancel.is_requested() {
+        return Err(MandrillStatus::Cancelled);
+    }
+    let offer = queue
+        .offer_native(move || cmd)
+        .map_err(|(err, _)| map_memory_status(err))?;
+    let mut cancelled = cancel.reserve_wait_owned().map_err(map_memory_status)?;
+    let mut offer = pin!(offer);
+    let outcome = core::future::poll_fn(|cx| {
+        if let Poll::Ready(exit) = offer.as_mut().poll(cx) {
+            return Poll::Ready(Some(exit));
+        }
+        if cancel.is_requested() || cancelled.poll_wait(cx).is_ready() {
+            return Poll::Ready(None);
+        }
+        Poll::Pending
+    })
+    .await;
+    match outcome {
+        Some(Exit::Success(())) => Ok(()),
+        Some(Exit::Fail(QueueError::Shutdown)) => Err(MandrillStatus::Closed),
+        Some(Exit::Interrupted) | None => Err(MandrillStatus::Cancelled),
+        Some(Exit::Die(_) | Exit::FinalizationFailed(_)) => Err(MandrillStatus::InternalDefect),
+    }
+}
+
+/// Take the next command from a regional `PreparedQueue<T>` cooperatively honoring `cancel`.
+pub async fn take_prepared_command<T: Send + 'static>(
+    queue: &PreparedQueue<T>,
+    cancel: &Cancellation,
+) -> Result<T, MandrillStatus> {
+    if cancel.is_requested() {
+        return Err(MandrillStatus::Cancelled);
+    }
+    let take = queue.take_native().map_err(map_memory_status)?;
+    let mut cancelled = cancel.reserve_wait_owned().map_err(map_memory_status)?;
+    let mut take = pin!(take);
+    let outcome = core::future::poll_fn(|cx| {
+        if let Poll::Ready(exit) = take.as_mut().poll(cx) {
+            return Poll::Ready(Some(exit));
+        }
+        if cancel.is_requested() || cancelled.poll_wait(cx).is_ready() {
+            return Poll::Ready(None);
+        }
+        Poll::Pending
+    })
+    .await;
+    match outcome {
+        Some(Exit::Success(item)) => Ok(item.into_inner()),
+        Some(Exit::Fail(QueueError::Shutdown)) => Err(MandrillStatus::Closed),
+        Some(Exit::Interrupted) | None => Err(MandrillStatus::Cancelled),
+        Some(Exit::Die(_) | Exit::FinalizationFailed(_)) => Err(MandrillStatus::InternalDefect),
+    }
+}
 
 /// Command sent to a live streaming `NativeCursor` actor.
 pub enum CursorCommand {
@@ -23,7 +216,7 @@ pub enum CursorCommand {
 pub struct LiveCursorEntry {
     pub pool_id: u64,
     pub tx_id: u64,
-    pub queue: AsyncQueue<CursorCommand>,
+    pub queue: RegionalActorQueue<CursorCommand>,
 }
 
 #[derive(Clone, Copy)]
@@ -33,18 +226,16 @@ struct PlaceholderSpan {
     param_idx: usize,
 }
 
-/// Build an `effect_sql::SqlStatement` via the `sql!` DSL macro supporting both anonymous `?`
-/// and numbered `?N` placeholders (skipping quoted literals and comments).
-#[expect(
-    clippy::result_large_err,
-    reason = "preserves effect_sql::SqlError across statement construction"
-)]
+/// Build an `effect_sql::SqlStatement` via the `sql!` DSL macro supporting anonymous `?`,
+/// numbered `?N`, and `$N` placeholders (skipping quoted literals and comments).
 pub fn try_build_sql_statement(
     sql_text: &str,
     params: &[OwnedSqlParam],
-) -> Result<Option<SqlStatement>, SqlError> {
+) -> Result<Option<SqlStatement>, MandrillStatus> {
     if params.is_empty() {
-        return sql! { text(sql_text); }.map(Some);
+        return sql! { text(sql_text); }
+            .map(Some)
+            .map_err(|e| map_sql_error(&e));
     }
     let Some(spans) = find_unquoted_placeholders(sql_text, params.len()) else {
         return Ok(None);
@@ -102,6 +293,15 @@ fn find_unquoted_placeholders(sql_text: &str, param_count: usize) -> Option<Vec<
                 param_idx,
             });
             i = end;
+        } else if b == b'$' && bytes.get(i + 1).is_some_and(u8::is_ascii_digit) {
+            let (end, param_idx) = parse_dollar_placeholder_at(sql_text, bytes, i, param_count)?;
+            any_numbered = true;
+            out.push(PlaceholderSpan {
+                start: i,
+                end,
+                param_idx,
+            });
+            i = end;
         } else {
             i += 1;
         }
@@ -110,6 +310,23 @@ fn find_unquoted_placeholders(sql_text: &str, param_count: usize) -> Option<Vec<
         return None;
     }
     Some(out)
+}
+
+fn parse_dollar_placeholder_at(
+    sql_text: &str,
+    bytes: &[u8],
+    start: usize,
+    param_count: usize,
+) -> Option<(usize, usize)> {
+    let mut end = start + 1;
+    while bytes.get(end).is_some_and(u8::is_ascii_digit) {
+        end += 1;
+    }
+    let n = sql_text.get(start + 1..end)?.parse::<usize>().ok()?;
+    if n == 0 || n > param_count {
+        return None;
+    }
+    Some((end, n - 1))
 }
 
 fn parse_placeholder_at(
@@ -175,50 +392,40 @@ fn skip_block_comment(bytes: &[u8], mut i: usize) -> usize {
     bytes.len()
 }
 
-#[expect(
-    clippy::result_large_err,
-    reason = "preserves effect_sql::SqlError from sql! macro"
-)]
 fn build_initial_param_statement(
     head: &str,
     param: &OwnedSqlParam,
     tail: &str,
-) -> Result<SqlStatement, SqlError> {
-    match param {
+) -> Result<SqlStatement, MandrillStatus> {
+    let res = match param {
         OwnedSqlParam::Null => sql! { text(head); param(Option::<i64>::None); text(tail); },
         OwnedSqlParam::Int64(v) => sql! { text(head); param(*v); text(tail); },
         OwnedSqlParam::Float64(v) => sql! { text(head); param(*v); text(tail); },
         OwnedSqlParam::Bool(v) => sql! { text(head); param(*v); text(tail); },
         OwnedSqlParam::Text(s) => sql! { text(head); param(s.clone()); text(tail); },
         OwnedSqlParam::Blob(b) => sql! { text(head); param(b.clone()); text(tail); },
-    }
+    };
+    res.map_err(|e| map_sql_error(&e))
 }
 
-#[expect(
-    clippy::result_large_err,
-    reason = "preserves effect_sql::SqlError from sql! macro"
-)]
 fn append_param_statement(
     prev: SqlStatement,
     param: &OwnedSqlParam,
     tail: &str,
-) -> Result<SqlStatement, SqlError> {
-    match param {
+) -> Result<SqlStatement, MandrillStatus> {
+    let res = match param {
         OwnedSqlParam::Null => sql! { fragment(prev); param(Option::<i64>::None); text(tail); },
         OwnedSqlParam::Int64(v) => sql! { fragment(prev); param(*v); text(tail); },
         OwnedSqlParam::Float64(v) => sql! { fragment(prev); param(*v); text(tail); },
         OwnedSqlParam::Bool(v) => sql! { fragment(prev); param(*v); text(tail); },
         OwnedSqlParam::Text(s) => sql! { fragment(prev); param(s.clone()); text(tail); },
         OwnedSqlParam::Blob(b) => sql! { fragment(prev); param(b.clone()); text(tail); },
-    }
+    };
+    res.map_err(|e| map_sql_error(&e))
 }
 
 /// Extract a single `TursoRow` into a 1-row `SqlRowset` without buffering any subsequent rows.
-#[expect(
-    clippy::result_large_err,
-    reason = "preserves effect_sql::SqlError across row extraction"
-)]
-pub fn extract_single_row(row: &TursoRow) -> Result<SqlRowset, SqlError> {
+pub fn extract_single_row(row: &TursoRow) -> Result<SqlRowset, MandrillStatus> {
     let col_names: Vec<String> = row.columns().iter().map(|c| c.name().to_owned()).collect();
     let mut cells = Vec::with_capacity(row.len());
     for col_idx in 0..row.len() {
@@ -231,12 +438,10 @@ pub fn extract_single_row(row: &TursoRow) -> Result<SqlRowset, SqlError> {
 }
 
 /// Extract one typed cell from `row` at `idx`.
-#[expect(
-    clippy::result_large_err,
-    reason = "preserves effect_sql::SqlError across native cell decode"
-)]
-pub fn extract_cell(row: &TursoRow, idx: usize) -> Result<OwnedSqlCell, SqlError> {
-    let raw = row.try_get_raw(idx).map_err(SqlError::Provider)?;
+pub fn extract_cell(row: &TursoRow, idx: usize) -> Result<OwnedSqlCell, MandrillStatus> {
+    let raw = row
+        .try_get_raw(idx)
+        .map_err(|e| map_sql_error(&SqlError::Provider(e)))?;
     if raw.is_null() {
         return Ok(OwnedSqlCell::Null);
     }
@@ -270,38 +475,46 @@ pub fn extract_cell(row: &TursoRow, idx: usize) -> Result<OwnedSqlCell, SqlError
     if let Ok(v) = row.try_get::<f64, _>(idx) {
         return Ok(OwnedSqlCell::Float64(v));
     }
-    let blob = row.try_get::<Vec<u8>, _>(idx).map_err(SqlError::Provider)?;
+    let blob = row
+        .try_get::<Vec<u8>, _>(idx)
+        .map_err(|e| map_sql_error(&SqlError::Provider(e)))?;
     Ok(OwnedSqlCell::Blob(blob.into_boxed_slice()))
 }
 
-/// Drain a `NativeCursor` into a `SqlRowset`, enforcing optional `max_rows` (`SqlError::RowLimit`).
-#[expect(
-    clippy::result_large_err,
-    reason = "preserves effect_sql::SqlError including RowLimit"
-)]
+/// Drain a `NativeCursor` into a `SqlRowset`, enforcing optional `max_rows` (`MandrillStatus::RowLimit`).
 pub async fn collect_cursor_rowset(
     mut cursor: NativeCursor,
     max_rows: usize,
-) -> Result<SqlRowset, SqlError> {
+) -> Result<SqlRowset, MandrillStatus> {
     let mut col_names: Vec<String> = Vec::new();
     let mut rows: Vec<Vec<OwnedSqlCell>> = Vec::new();
     let res = loop {
         match cursor.next_row().await {
             Ok(Some(row)) => {
                 if max_rows > 0 && rows.len() >= max_rows {
-                    break Err(SqlError::RowLimit { limit: max_rows });
+                    break Err(MandrillStatus::RowLimit);
                 }
                 if col_names.is_empty() {
                     col_names = row.columns().iter().map(|c| c.name().to_owned()).collect();
                 }
                 let mut cells = Vec::with_capacity(row.len());
+                let mut cell_err = None;
                 for col_idx in 0..row.len() {
-                    cells.push(extract_cell(&row, col_idx)?);
+                    match extract_cell(&row, col_idx) {
+                        Ok(cell) => cells.push(cell),
+                        Err(st) => {
+                            cell_err = Some(st);
+                            break;
+                        }
+                    }
+                }
+                if let Some(st) = cell_err {
+                    break Err(st);
                 }
                 rows.push(cells);
             }
             Ok(None) => break Ok(SqlRowset { col_names, rows }),
-            Err(e) => break Err(e),
+            Err(e) => break Err(map_sql_error(&e)),
         }
     };
     let _ = cursor.close().await;
@@ -315,16 +528,13 @@ pub async fn drive_cursor_actor(
     mut cursor: NativeCursor,
     owned_session: Option<NativeSession>,
     max_rows: usize,
-    cmd_rx: &AsyncQueue<CursorCommand>,
+    cmd_rx: &PreparedQueue<CursorCommand>,
     cancel: &Cancellation,
 ) -> u64 {
     let mut yielded: u64 = 0;
     let mut close_reply: Option<Deferred<(), MandrillStatus>> = None;
     loop {
-        let Ok(step_cancel) = cancel.try_clone() else {
-            break;
-        };
-        let Exit::Success(cmd) = env.take_queue(cmd_rx, step_cancel).await else {
+        let Ok(cmd) = take_prepared_command(cmd_rx, cancel).await else {
             break;
         };
         match cmd {
@@ -363,7 +573,7 @@ async fn pull_one_cursor_row(
             if max_rows > 0 && *yielded >= max_u64 {
                 return Err(MandrillStatus::RowLimit);
             }
-            let rowset = extract_single_row(&row).map_err(|e| map_sql_error(&e))?;
+            let rowset = extract_single_row(&row)?;
             *yielded = yielded.saturating_add(1);
             Ok(Some(rowset))
         }
@@ -372,17 +582,11 @@ async fn pull_one_cursor_row(
     }
 }
 
-/// Offer a `CursorCommand` onto a cursor actor's `AsyncQueue`.
+/// Offer a `CursorCommand` onto a cursor actor's regional `PreparedQueue`.
 pub async fn offer_cursor_command(
-    env: &Arc<MandrillRuntimeEnv>,
-    queue: &AsyncQueue<CursorCommand>,
+    queue: &PreparedQueue<CursorCommand>,
     cmd: CursorCommand,
-    cancel: Cancellation,
+    cancel: &Cancellation,
 ) -> Result<(), MandrillStatus> {
-    match env.offer_queue(queue, cmd, cancel).await {
-        Exit::Success(()) => Ok(()),
-        Exit::Fail(QueueError::Shutdown) => Err(MandrillStatus::Closed),
-        Exit::Interrupted => Err(MandrillStatus::Cancelled),
-        Exit::Die(_) | Exit::FinalizationFailed(_) => Err(MandrillStatus::InternalDefect),
-    }
+    offer_prepared_command(queue, cmd, cancel).await
 }

@@ -53,7 +53,12 @@ pub unsafe extern "C" fn mandrill_eventlog_create(
     // SAFETY: pointer validity guaranteed by caller.
     unsafe {
         run_ffi_rt(runtime, MandrillSubsystem::Runtime, |rt| {
-            let id = rt.engines_b.eventlog_create(max_events)?;
+            if out_handle.is_null() {
+                return Err((MandrillStatus::InvalidArg, "null out_handle pointer"));
+            }
+            let id = rt
+                .engines_b
+                .eventlog_create(max_events, rt.env.handle_capacity())?;
             write_out_scalar(out_handle, id).map_err(|st| (st, "null out_handle pointer"))
         })
     }
@@ -211,7 +216,14 @@ pub unsafe extern "C" fn mandrill_rpc_create(
     // SAFETY: pointer validity guaranteed by caller.
     unsafe {
         run_ffi_rt(runtime, MandrillSubsystem::Runtime, |rt| {
-            let id = rt.engines_b.rpc_create(max_payload_bytes, max_inflight)?;
+            if out_handle.is_null() {
+                return Err((MandrillStatus::InvalidArg, "null out_handle pointer"));
+            }
+            let id = rt.engines_b.rpc_create(
+                max_payload_bytes,
+                max_inflight,
+                rt.env.handle_capacity(),
+            )?;
             write_out_scalar(out_handle, id).map_err(|st| (st, "null out_handle pointer"))
         })
     }
@@ -374,7 +386,14 @@ pub unsafe extern "C" fn mandrill_reactivity_create(
     // SAFETY: pointer validity guaranteed by caller.
     unsafe {
         run_ffi_rt(runtime, MandrillSubsystem::Runtime, |rt| {
-            let id = rt.engines_b.reactivity_create(max_keys, max_depth)?;
+            if out_handle.is_null() {
+                return Err((MandrillStatus::InvalidArg, "null out_handle pointer"));
+            }
+            let id = rt.engines_b.reactivity_create(
+                max_keys,
+                max_depth,
+                rt.env.handle_capacity(),
+            )?;
             write_out_scalar(out_handle, id).map_err(|st| (st, "null out_handle pointer"))
         })
     }

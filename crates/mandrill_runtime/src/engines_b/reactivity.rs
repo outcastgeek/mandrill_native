@@ -6,7 +6,7 @@ use crate::engines_b::{decode_hex, encode_hex, exact_region_demand, prepare_engi
 use crate::engines_b_abi::MandrillHydrationPolicy;
 use crate::ffi::{BridgeResult, map_memory_status};
 use crate::memory::BASE_ALIGNMENT;
-use effect::memory::{Bytes, Memory, RegionId};
+use effect::memory::{Bytes, FixedIndex, Memory, RegionId};
 use effect::persistence::RecordVersion;
 use effect::reactivity::{
     AtomId, AtomKind, AtomRegistryError, HydrationError, InvalidationKey, PreparedAtomOwner,
@@ -22,9 +22,10 @@ use effect::{
     PreparedSchemaMemoryCapacity, PubSubShutdown, ReplayPolicy, SchemaIssue, SchemaIssueKind,
     StableKey,
 };
-use effect_server::partition_demand::{frame_pool_demand, prepared_panic_pool_demand};
+use effect_server::partition_demand::{
+    fixed_index_demand, frame_pool_demand, prepared_panic_pool_demand,
+};
 use std::alloc::Layout;
-use std::collections::BTreeMap;
 use std::num::{NonZeroU64, NonZeroUsize};
 use std::sync::Arc;
 
@@ -212,14 +213,13 @@ fn build_react_capacities(max_keys: usize, max_depth: usize) -> BridgeResult<Rea
 }
 
 struct AtomEntry {
-    atom_id: AtomId,
     owner: PreparedAtomOwner,
     value: Vec<u8>,
 }
 
 /// Live per-handle Reactivity engine backed by a sealed regional `Memory<'static>`.
 pub struct LiveReactivity {
-    entries: BTreeMap<String, AtomEntry>,
+    entries: FixedIndex<'static, AtomId, AtomEntry>,
     atoms: PreparedAtomRegistry,
     invalidations: Arc<PreparedInvalidationRegistry>,
     schema_memory: PreparedSchemaMemory,
@@ -252,8 +252,14 @@ impl LiveReactivity {
         let total_demand = exact_region_demand(combined, 128, BASE_ALIGNMENT)
             .and_then(|d| d.checked_add(prepared_panic_pool_demand(caps.panic_cfg)?))
             .and_then(|d| d.checked_add(frame_pool_demand(SCHEMA_FRAME_COUNT, caps.frame_layout)?))
+            .and_then(|d| d.checked_add(fixed_index_demand::<AtomId, AtomEntry>(max_keys)?))
             .map_err(map_mem)?;
         let prepared = prepare_engine_region(alloc, REACT_REGION, total_demand)?;
+        let entries = FixedIndex::prepare(
+            prepared.allocator(REACT_REGION).map_err(map_mem)?,
+            max_keys,
+        )
+        .map_err(map_mem)?;
         let panics =
             PreparedPanicPool::prepare(&prepared, REACT_REGION, caps.panic_cfg).map_err(map_mem)?;
         let invalidations = Arc::new(
@@ -287,7 +293,7 @@ impl LiveReactivity {
             issues: NonZeroUsize::MIN.saturating_add(3),
         };
         Ok(Self {
-            entries: BTreeMap::new(),
+            entries,
             atoms,
             invalidations,
             schema_memory,
@@ -337,7 +343,7 @@ impl LiveReactivity {
             return Err((MandrillStatus::InvalidArg, "atom value exceeds 4096 bytes"));
         }
         let atom_id = self.stable_atom_id(key)?;
-        if let Some(entry) = self.entries.get_mut(key) {
+        if let Some(entry) = self.entries.get_mut(&atom_id) {
             self.atoms
                 .changed(&entry.owner)
                 .map_err(|e| map_atom_error(&e))?;
@@ -352,14 +358,16 @@ impl LiveReactivity {
                 let _ = self.atoms.remove(&owner);
                 return Err(map_atom_error(&err));
             }
-            let _ = self.entries.insert(
-                key.to_owned(),
+            if let Err((_, rejected)) = self.entries.insert(
+                atom_id.clone(),
                 AtomEntry {
-                    atom_id: atom_id.clone(),
                     owner,
                     value: val.to_vec(),
                 },
-            );
+            ) {
+                let _ = self.atoms.remove(&rejected.owner);
+                return Err((MandrillStatus::NoSlot, "reactivity atom index capacity reached"));
+            }
         }
         let rev = self
             .invalidations
@@ -370,14 +378,14 @@ impl LiveReactivity {
 
     /// Read an atom's current committed revision and value bytes.
     pub fn atom_get(&self, key: &str) -> BridgeResult<(u64, Vec<u8>)> {
-        let _ = self.stable_atom_id(key)?;
+        let atom_id = self.stable_atom_id(key)?;
         let entry = self
             .entries
-            .get(key)
+            .get(&atom_id)
             .ok_or((MandrillStatus::NotFound, "reactivity atom not found"))?;
         let rev = self
             .invalidations
-            .revision_of(&[entry.atom_id.invalidation_key()])
+            .revision_of(&[atom_id.invalidation_key()])
             .map_or(0, NonZeroU64::get);
         Ok((rev, entry.value.clone()))
     }
@@ -407,8 +415,8 @@ impl LiveReactivity {
             return Err((MandrillStatus::InvalidArg, "hydrated value exceeds 4096 bytes"));
         }
         let atom_id = self.stable_atom_id(key)?;
-        let validated = self.roundtrip_hydration_value(atom_id, hydrated_val)?;
-        let existing = self.entries.get(key).map(|e| e.value.clone());
+        let validated = self.roundtrip_hydration_value(atom_id.clone(), hydrated_val)?;
+        let existing = self.entries.get(&atom_id).map(|e| e.value.clone());
         match (existing, policy) {
             (
                 None,

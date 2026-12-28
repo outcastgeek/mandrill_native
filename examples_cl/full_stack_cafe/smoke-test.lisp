@@ -56,6 +56,7 @@
   (:import-from #:mer-testing
    #:def-smoke-suite #:def-smoke-check #:with-test-db
    #:test-get! #:test-post! #:test-call #:test-recent-logs #:test-inflight-ops
+   #:test-inflight-fibers
    #:resp-status #:resp-header #:resp-header-alist #:resp-body
    #:assert-disabled-partitions #:assert-reversible-migrations! #:expect-http)
   (:export #:run-all-cafe-smoke-tests))
@@ -600,7 +601,8 @@
         (def-smoke-check "Quiet SRE logging defaults & EventRing in-flight snapshot"
           (expect-http (test-get! app "/ready") :status 200)
           (let ((logs (test-recent-logs app))
-                (inflight (test-inflight-ops app)))
+                (inflight (test-inflight-ops app))
+                (fibers (test-inflight-fibers app)))
             (assert (search "cafe-request /ready" logs) nil
                     "Expected CL cafe-request log in Cafe logs, got: ~S" logs)
             (assert (not (search "mandrill_runtime::event_ring" logs)) nil
@@ -608,7 +610,9 @@
             (assert (not (search "effect::fiber" logs)) nil
                     "Quiet default telemetry must not spam effect::fiber debug logs, got: ~S" logs)
             (assert (and (search "ring_depth=" inflight) (search "in_flight=" inflight)) nil
-                    "Expected EventRing inflight TSV snapshot, got: ~S" inflight)))))))
+                    "Expected EventRing inflight TSV snapshot, got: ~S" inflight)
+            (assert (and (listp fibers) (plusp (length fibers))) nil
+                    "Expected active CL fiber task snapshot via test-inflight-fibers, got: ~S" fibers)))))))
 
 (when (member "--run" sb-ext:*posix-argv* :test #'string=)
   (run-all-cafe-smoke-tests))

@@ -578,10 +578,10 @@ fn prepare_sql_obs_run_frames(
     work_layout: Layout,
 ) -> BridgeResult<RunFrames> {
     let map_mem = |e: MemoryError| (map_memory_status(e), "REGION_SQL obs RunFrames underbudget");
-    let raw_ops = usize::try_from(max_connections).unwrap_or(2);
+    let raw_ops = usize::try_from(max_connections).unwrap_or(4);
     let ops = match raw_ops {
-        0..=2 => 2,
-        3..=7 => raw_ops,
+        0..=4 => 4,
+        5..=7 => raw_ops,
         8.. => 8,
     };
     let work_count = ops.saturating_mul(SQL_OBS_FRAMES_PER_OP);
@@ -824,16 +824,12 @@ pub fn assemble_sql_client(
 }
 
 /// Connect a Turso pool using validated connect and pool options.
-#[expect(
-    clippy::result_large_err,
-    reason = "preserves effect_sql::SqlError across pool connection boundary"
-)]
 pub async fn connect_turso_pool(
     pool_options: TursoPoolOptions,
     connect_options: TursoConnectOptions,
-) -> Result<TursoPool, SqlError> {
+) -> Result<TursoPool, MandrillStatus> {
     pool_options
         .connect_with(connect_options)
         .await
-        .map_err(SqlError::Provider)
+        .map_err(|e| crate::sql::map_sql_error(&SqlError::Provider(e)))
 }

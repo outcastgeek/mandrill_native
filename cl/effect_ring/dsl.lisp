@@ -269,7 +269,10 @@
   (define (%ring-recent-logs) (otel:otel-read-recent-logs))
 
   (declare %ring-inflight-ops (Void -> (eff:Effect RingEnv eff:RuntimeError String)))
-  (define (%ring-inflight-ops) (otel:otel-inflight-ops)))
+  (define (%ring-inflight-ops) (otel:otel-inflight-ops))
+
+  (declare %ring-inflight-fibers (Void -> (eff:Effect RingEnv eff:RuntimeError (List eff:InFlightFiber))))
+  (define (%ring-inflight-fibers) (eff:inflight-fibers)))
 
 ;;; Compile-Time Ring Response Map, Destructuring, & Handler/Middleware Compiler
 

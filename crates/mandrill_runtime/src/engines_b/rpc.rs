@@ -6,11 +6,13 @@ use crate::engines_b::{decode_hex, encode_hex, exact_region_demand, prepare_engi
 use crate::engines_b_abi::{
     MANDRILL_RPC_META_BUF_LEN, MandrillRpcEnvelopeKind, MandrillRpcEnvelopeMeta,
 };
-use crate::ffi::{BridgeResult, map_memory_status};
+use crate::event_ring::StackFmt;
+use crate::ffi::{BridgeResult, RegionalMap, map_memory_status};
 use crate::memory::BASE_ALIGNMENT;
 use crate::runtime::{MandrillRuntimeEnv, MandrillRuntimeInner};
+use core::fmt::Write as _;
 use effect::encoding::{FRAME_HEADER_LENGTH, FramePolicy};
-use effect::memory::{Buffer, Bytes, Memory, MetadataLock, RegionId, SlotPool};
+use effect::memory::{Buffer, Bytes, Memory, RegionAllocator, RegionId, SlotPool};
 use effect::rpc::{
     OperationId, PreparedInProcessRpcChannel, PreparedRpcCapacity, PreparedRpcClient,
     PreparedRpcClientError, PreparedRpcEnvelope, PreparedRpcHandler, PreparedRpcHeader,
@@ -26,7 +28,6 @@ use effect::{
 };
 use effect_server::partition_demand::frame_pool_demand;
 use std::alloc::Layout;
-use std::collections::BTreeSet;
 use std::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -235,12 +236,9 @@ impl RpcCallSnapshot {
         let eff: Effect<String, MandrillStatus, MandrillRuntimeEnv> = effect_try_future! {
             once;
             body: move |_cancel| async move {
-                client
-                    .call(&channel, &encoded_req, &call_id, &[])
-                    .await
-                    .map_err(|err| map_client_error(&err))
+                client.call(&channel, &encoded_req, &call_id, &[]).await
             },
-            on_error: core::convert::identity,
+            on_error: |err| map_client_error(&err),
         };
         let reply = rt.run_sync_effect(&eff, "rpc call_inprocess")?;
         if is_hex {
@@ -261,8 +259,10 @@ pub struct LiveRpc {
     policy: RpcEnvelopePolicy,
     payload_limits: ParseLimits,
     max_payload_bytes: usize,
+    max_inflight: usize,
     next_call_seq: AtomicU64,
-    cancelled_calls: MetadataLock<BTreeSet<String>>,
+    cancel_alloc: RegionAllocator<'static>,
+    cancelled_calls: RegionalMap<String, ()>,
     reserved_bytes: u64,
     memory: Memory<'static>,
 }
@@ -342,6 +342,10 @@ impl LiveRpc {
         max_inflight: usize,
     ) -> BridgeResult<Self> {
         let caps = build_rpc_capacities(max_payload_bytes, max_inflight)?;
+        let cancel_alloc = crate::memory::clone_region_alloc(
+            &alloc,
+            "rpc cancelled_calls allocator clone refused",
+        )?;
         let map_mem = |e| (map_memory_status(e), "rpc regional demand failed");
         let raw_payload = caps
             .writer
@@ -393,8 +397,10 @@ impl LiveRpc {
             policy,
             payload_limits,
             max_payload_bytes,
+            max_inflight,
             next_call_seq: AtomicU64::new(1),
-            cancelled_calls: MetadataLock::new(BTreeSet::new()),
+            cancel_alloc,
+            cancelled_calls: RegionalMap::new(),
             reserved_bytes,
             memory,
         })
@@ -421,11 +427,14 @@ impl LiveRpc {
             validation,
             rpc_memory,
             encode_buffers,
+            cancel_alloc,
             cancelled_calls,
             memory,
             ..
         } = self;
+        cancelled_calls.clear_and_release();
         drop(cancelled_calls);
+        drop(cancel_alloc);
         drop(encode_buffers);
         drop(rpc_memory);
         drop(validation);
@@ -510,7 +519,9 @@ impl LiveRpc {
     /// Clone lock-free handles to execute `PreparedRpcClient::call` outside the handle table lock.
     pub fn snapshot_for_call(&self) -> BridgeResult<RpcCallSnapshot> {
         let seq = self.next_call_seq.fetch_add(1, Ordering::Relaxed);
-        let call_id = RpcCallId::new(format!("call-{seq}"))
+        let mut id_buf = StackFmt::<32>::new();
+        let _ = write!(id_buf, "call-{seq}");
+        let call_id = RpcCallId::new(id_buf.as_str())
             .map_err(|_| (MandrillStatus::InternalDefect, "generated invalid call_id"))?;
         let rpc_memory = self
             .rpc_memory
@@ -532,9 +543,9 @@ impl LiveRpc {
     pub fn stream_cancel(&self, call_id: &str) -> BridgeResult<bool> {
         let validated = RpcCallId::new(call_id)
             .map_err(|_| (MandrillStatus::InvalidArg, "invalid rpc call_id"))?;
-        let already = self
-            .cancelled_calls
-            .with(|set| set.contains(validated.as_str()));
+        let already = self.cancelled_calls.with_entries(|entries| {
+            entries.iter().any(|(k, ())| k.as_str() == validated.as_str())
+        });
         if already {
             return Ok(false);
         }
@@ -545,10 +556,14 @@ impl LiveRpc {
             "stream.cancel",
             b"",
         )?;
-        let inserted = self
-            .cancelled_calls
-            .with(|set| set.insert(validated.as_str().to_owned()));
-        Ok(inserted)
+        let prev = self.cancelled_calls.insert_in(
+            &self.cancel_alloc,
+            self.max_inflight,
+            validated.as_str().to_owned(),
+            (),
+            "rpc cancelled_calls table refused",
+        )?;
+        Ok(prev.is_none())
     }
 }
 

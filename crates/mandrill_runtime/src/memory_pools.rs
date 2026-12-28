@@ -5,19 +5,18 @@
 use crate::abi::{
     MandrillMemoryReportFull, MandrillRegionUsage, MandrillSlotPoolUsage, MandrillStatus,
 };
-use crate::ffi::{BridgeResult, map_memory_status};
+use crate::ffi::{BridgeResult, RegionalHandleTable, map_memory_status};
 use crate::memory::{
     BASE_ALIGNMENT, REGION_EVENT_RING, memory_report_to_abi, memory_usage_to_abi,
     prepare_subregion_exact_bytes, slot_pool_usage_to_abi,
 };
 use effect::memory::{
-    Buffer, BufferLease, Bytes, FramePool, Memory, MemoryPolicy, MetadataLock,
-    NativeAllocation, NativeAllocationClass, NativeAllocationDomain, NativeDomain as _,
-    NativeRefusal, PinnedValue, PreparedMemory, RegionId, SharedBuffer, SlotPool, Text,
+    Buffer, BufferLease, Bytes, FramePool, Memory, MemoryPolicy, NativeAllocation,
+    NativeAllocationClass, NativeAllocationDomain, NativeDomain as _, NativeRefusal, PinnedValue,
+    PreparedMemory, RegionAllocator, RegionId, SharedBuffer, SlotPool, Text,
 };
 use effect_server::partition_demand::layout_envelope;
 use std::alloc::Layout;
-use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 const SCOPE_REGION_0: RegionId = RegionId::named("mandrill.scope.0");
@@ -291,30 +290,34 @@ const fn map_native_refusal(refusal: NativeRefusal) -> (MandrillStatus, &'static
 
 /// Owned regional memory scopes, typed buffer/text/frame pools, and native domains.
 pub struct MemoryPoolsState {
+    alloc: RegionAllocator<'static>,
+    cap: usize,
     next_id: AtomicU64,
-    scopes: MetadataLock<BTreeMap<u64, ManagedScope>>,
-    buffers: MetadataLock<BTreeMap<u64, BufferHandle>>,
-    texts: MetadataLock<BTreeMap<u64, Text<'static>>>,
-    slot_pools: MetadataLock<BTreeMap<u64, SlotPool<'static, Buffer<'static>>>>,
-    frame_pools: MetadataLock<BTreeMap<u64, ManagedFramePool>>,
-    frames: MetadataLock<BTreeMap<u64, ManagedFrameEntry>>,
-    native_domains: MetadataLock<BTreeMap<u64, NativeAllocationDomain>>,
-    native_allocs: MetadataLock<BTreeMap<u64, NativeAllocation>>,
+    scopes: RegionalHandleTable<ManagedScope>,
+    buffers: RegionalHandleTable<BufferHandle>,
+    texts: RegionalHandleTable<Text<'static>>,
+    slot_pools: RegionalHandleTable<SlotPool<'static, Buffer<'static>>>,
+    frame_pools: RegionalHandleTable<ManagedFramePool>,
+    frames: RegionalHandleTable<ManagedFrameEntry>,
+    native_domains: RegionalHandleTable<NativeAllocationDomain>,
+    native_allocs: RegionalHandleTable<NativeAllocation>,
 }
 
 impl MemoryPoolsState {
     #[must_use]
-    pub const fn new() -> Self {
+    pub const fn new(alloc: RegionAllocator<'static>, cap: usize) -> Self {
         Self {
+            alloc,
+            cap,
             next_id: AtomicU64::new(1),
-            scopes: MetadataLock::new(BTreeMap::new()),
-            buffers: MetadataLock::new(BTreeMap::new()),
-            texts: MetadataLock::new(BTreeMap::new()),
-            slot_pools: MetadataLock::new(BTreeMap::new()),
-            frame_pools: MetadataLock::new(BTreeMap::new()),
-            frames: MetadataLock::new(BTreeMap::new()),
-            native_domains: MetadataLock::new(BTreeMap::new()),
-            native_allocs: MetadataLock::new(BTreeMap::new()),
+            scopes: RegionalHandleTable::new(),
+            buffers: RegionalHandleTable::new(),
+            texts: RegionalHandleTable::new(),
+            slot_pools: RegionalHandleTable::new(),
+            frame_pools: RegionalHandleTable::new(),
+            frames: RegionalHandleTable::new(),
+            native_domains: RegionalHandleTable::new(),
+            native_allocs: RegionalHandleTable::new(),
         }
     }
 
@@ -322,35 +325,44 @@ impl MemoryPoolsState {
         self.next_id.fetch_add(1, Ordering::Relaxed)
     }
 
+    fn insert_handle<V: 'static>(
+        &self,
+        table: &RegionalHandleTable<V>,
+        id: u64,
+        value: V,
+        label: &'static str,
+        on_reject: impl FnOnce(V),
+    ) -> BridgeResult<()> {
+        table
+            .try_insert_in(&self.alloc, self.cap, id, value, label)
+            .map(|_| ())
+            .map_err(|(st, msg, rejected)| {
+                on_reject(rejected);
+                (st, msg)
+            })
+    }
+
     /// Release every managed allocation, pool, domain, and scope in leaf-to-root order.
     pub fn shutdown(&self) {
-        self.native_allocs.with(BTreeMap::clear);
-        self.frames.with(BTreeMap::clear);
-        self.buffers.with(BTreeMap::clear);
-        self.texts.with(BTreeMap::clear);
-        self.native_domains.with(|m| {
-            for domain in m.values() {
-                domain.close();
-            }
-            m.clear();
+        self.native_allocs.clear_and_release();
+        self.frames.clear_and_release();
+        self.buffers.clear_and_release();
+        self.texts.clear_and_release();
+        self.native_domains.drain_each(|_, domain| {
+            domain.close();
+            drop(domain);
         });
-        self.frame_pools.with(|m| {
-            for pool in m.values() {
-                pool.pool.close();
-            }
-            m.clear();
+        self.frame_pools.drain_each(|_, pool| {
+            pool.pool.close();
+            drop(pool);
         });
-        self.slot_pools.with(|m| {
-            for pool in m.values() {
-                pool.close();
-            }
-            m.clear();
+        self.slot_pools.drain_each(|_, pool| {
+            pool.close();
+            drop(pool);
         });
-        self.scopes.with(|m| {
-            for scope in m.values_mut() {
-                let _ = scope.close();
-            }
-            m.clear();
+        self.scopes.drain_each(|_, mut scope| {
+            let _ = scope.close();
+            drop(scope);
         });
     }
 
@@ -398,56 +410,49 @@ impl MemoryPoolsState {
             "MemoryScope preparation refused",
         )?;
         let id = self.alloc_id();
-        self.scopes.with(|m| {
-            let _ = m.insert(
-                id,
-                ManagedScope {
-                    phase: Some(ScopePhase::Prepared(prepared)),
-                    region: SCOPE_REGION_0,
-                },
-            );
-        });
+        let scope = ManagedScope {
+            phase: Some(ScopePhase::Prepared(prepared)),
+            region: SCOPE_REGION_0,
+        };
+        self.insert_handle(
+            &self.scopes,
+            id,
+            scope,
+            "memory scope table insert refused",
+            |mut rejected| {
+                let _ = rejected.close();
+                drop(rejected);
+            },
+        )?;
         Ok(id)
     }
 
     pub fn scope_seal(&self, scope_id: u64) -> BridgeResult<()> {
-        self.scopes.with(|m| {
-            let scope = m
-                .get_mut(&scope_id)
-                .ok_or((MandrillStatus::NotFound, "memory scope not found"))?;
-            scope.seal()
-        })
+        self.scopes
+            .get_mut_with(&scope_id, ManagedScope::seal)
+            .unwrap_or(Err((MandrillStatus::NotFound, "memory scope not found")))
     }
 
     pub fn scope_report(&self, scope_id: u64) -> BridgeResult<MandrillMemoryReportFull> {
-        self.scopes.with(|m| {
-            let scope = m
-                .get(&scope_id)
-                .ok_or((MandrillStatus::NotFound, "memory scope not found"))?;
-            scope.report()
-        })
+        self.scopes
+            .get_with(&scope_id, ManagedScope::report)
+            .unwrap_or(Err((MandrillStatus::NotFound, "memory scope not found")))
     }
 
     pub fn scope_usage(&self, scope_id: u64, region_idx: u32) -> BridgeResult<MandrillRegionUsage> {
-        self.scopes.with(|m| {
-            let scope = m
-                .get(&scope_id)
-                .ok_or((MandrillStatus::NotFound, "memory scope not found"))?;
-            scope.usage(region_idx)
-        })
+        self.scopes
+            .get_with(&scope_id, |scope| scope.usage(region_idx))
+            .unwrap_or(Err((MandrillStatus::NotFound, "memory scope not found")))
     }
 
     pub fn scope_close(&self, scope_id: u64) -> BridgeResult<()> {
-        self.scopes.with(|m| {
-            let scope = m
-                .get_mut(&scope_id)
-                .ok_or((MandrillStatus::NotFound, "memory scope not found"))?;
-            scope.close()
-        })
+        self.scopes
+            .get_mut_with(&scope_id, ManagedScope::close)
+            .unwrap_or(Err((MandrillStatus::NotFound, "memory scope not found")))
     }
 
     pub fn scope_destroy(&self, scope_id: u64) -> BridgeResult<()> {
-        let removed = self.scopes.with(|m| m.remove(&scope_id));
+        let removed = self.scopes.remove(&scope_id);
         removed.map_or(
             Err((MandrillStatus::NotFound, "memory scope not found")),
             |mut scope| {
@@ -466,83 +471,95 @@ impl MemoryPoolsState {
         if capacity == 0 {
             return Err((MandrillStatus::InvalidArg, "buffer capacity must be > 0"));
         }
-        let buf = self.scopes.with(|m| {
-            let scope = m
-                .get(&scope_id)
-                .ok_or((MandrillStatus::NotFound, "memory scope not found"))?;
-            scope.alloc_buffer(capacity)
-        })?;
+        let buf = self
+            .scopes
+            .get_with(&scope_id, |scope| scope.alloc_buffer(capacity))
+            .unwrap_or(Err((MandrillStatus::NotFound, "memory scope not found")))?;
         let id = self.alloc_id();
-        self.buffers.with(|m| {
-            let _ = m.insert(id, BufferHandle::Unique(buf));
-        });
+        self.insert_handle(
+            &self.buffers,
+            id,
+            BufferHandle::Unique(buf),
+            "buffer handle table insert refused",
+            drop,
+        )?;
         Ok(id)
     }
 
     pub fn buffer_write(&self, buf_id: u64, bytes: &[u8]) -> BridgeResult<()> {
-        self.buffers.with(|m| {
-            let handle = m
-                .get_mut(&buf_id)
-                .ok_or((MandrillStatus::NotFound, "buffer handle not found"))?;
-            let target = match handle {
-                BufferHandle::Unique(b) => b,
-                BufferHandle::PooledLease(lease) => &mut **lease,
-                BufferHandle::Shared(_) => {
-                    return Err((MandrillStatus::InvalidArg, "SharedBuffer is immutable"));
-                }
-            };
-            target.clear();
-            target
-                .extend_from_slice(bytes)
-                .map_err(|e| (map_memory_status(e), "buffer write exceeds capacity"))
-        })
+        self.buffers
+            .get_mut_with(&buf_id, |handle| {
+                let target = match handle {
+                    BufferHandle::Unique(b) => b,
+                    BufferHandle::PooledLease(lease) => &mut **lease,
+                    BufferHandle::Shared(_) => {
+                        return Err((MandrillStatus::InvalidArg, "SharedBuffer is immutable"));
+                    }
+                };
+                target.clear();
+                target
+                    .extend_from_slice(bytes)
+                    .map_err(|e| (map_memory_status(e), "buffer write exceeds capacity"))
+            })
+            .unwrap_or(Err((MandrillStatus::NotFound, "buffer handle not found")))
     }
 
     pub fn buffer_read<R>(&self, buf_id: u64, f: impl FnOnce(&[u8]) -> R) -> BridgeResult<R> {
-        self.buffers.with(|m| {
-            let handle = m
-                .get(&buf_id)
-                .ok_or((MandrillStatus::NotFound, "buffer handle not found"))?;
-            let slice = match handle {
-                BufferHandle::Unique(b) => b.as_slice(),
-                BufferHandle::PooledLease(lease) => lease.as_slice(),
-                BufferHandle::Shared(shared) => shared.as_slice(),
-            };
-            Ok(f(slice))
-        })
+        self.buffers
+            .get_with(&buf_id, |handle| {
+                let slice = match handle {
+                    BufferHandle::Unique(b) => b.as_slice(),
+                    BufferHandle::PooledLease(lease) => lease.as_slice(),
+                    BufferHandle::Shared(shared) => shared.as_slice(),
+                };
+                f(slice)
+            })
+            .ok_or((MandrillStatus::NotFound, "buffer handle not found"))
     }
 
     pub fn buffer_share(&self, buf_id: u64) -> BridgeResult<u64> {
-        let shared = self.buffers.with(|m| {
-            let is_pooled = matches!(m.get(&buf_id), Some(BufferHandle::PooledLease(_)));
-            if !is_pooled {
-                return if m.contains_key(&buf_id) {
-                    Err((
-                        MandrillStatus::InvalidArg,
-                        "only a SlotPool BufferLease can be converted to SharedBuffer",
-                    ))
-                } else {
-                    Err((MandrillStatus::NotFound, "buffer handle not found"))
-                };
-            }
-            let Some(BufferHandle::PooledLease(lease)) = m.remove(&buf_id) else {
-                return Err((MandrillStatus::NotFound, "buffer handle not found"));
-            };
-            Ok(lease.share())
-        })?;
+        let is_pooled = self
+            .buffers
+            .get_with(&buf_id, |h| matches!(h, BufferHandle::PooledLease(_)))
+            .ok_or((MandrillStatus::NotFound, "buffer handle not found"))?;
+        if !is_pooled {
+            return Err((
+                MandrillStatus::InvalidArg,
+                "only a SlotPool BufferLease can be converted to SharedBuffer",
+            ));
+        }
+        let Some(removed) = self.buffers.remove(&buf_id) else {
+            return Err((MandrillStatus::NotFound, "buffer handle not found"));
+        };
+        let BufferHandle::PooledLease(lease) = removed else {
+            self.insert_handle(
+                &self.buffers,
+                buf_id,
+                removed,
+                "buffer handle table restore refused",
+                drop,
+            )?;
+            return Err((
+                MandrillStatus::InvalidArg,
+                "only a SlotPool BufferLease can be converted to SharedBuffer",
+            ));
+        };
+        let shared = lease.share();
         let new_id = self.alloc_id();
-        self.buffers.with(|m| {
-            let _ = m.insert(new_id, BufferHandle::Shared(shared));
-        });
+        self.insert_handle(
+            &self.buffers,
+            new_id,
+            BufferHandle::Shared(shared),
+            "buffer handle table insert refused",
+            drop,
+        )?;
         Ok(new_id)
     }
 
     pub fn buffer_share_clone(&self, shared_id: u64) -> BridgeResult<u64> {
-        let cloned = self.buffers.with(|m| {
-            let handle = m
-                .get(&shared_id)
-                .ok_or((MandrillStatus::NotFound, "shared buffer handle not found"))?;
-            match handle {
+        let cloned = self
+            .buffers
+            .get_with(&shared_id, |handle| match handle {
                 BufferHandle::Shared(shared) => shared
                     .try_clone()
                     .map_err(|e| (map_memory_status(e), "SharedBuffer clone refused")),
@@ -550,18 +567,24 @@ impl MemoryPoolsState {
                     MandrillStatus::InvalidArg,
                     "handle is not a SharedBuffer",
                 )),
-            }
-        })?;
+            })
+            .unwrap_or(Err((
+                MandrillStatus::NotFound,
+                "shared buffer handle not found",
+            )))?;
         let new_id = self.alloc_id();
-        self.buffers.with(|m| {
-            let _ = m.insert(new_id, BufferHandle::Shared(cloned));
-        });
+        self.insert_handle(
+            &self.buffers,
+            new_id,
+            BufferHandle::Shared(cloned),
+            "buffer handle table insert refused",
+            drop,
+        )?;
         Ok(new_id)
     }
 
     pub fn buffer_release(&self, buf_id: u64) -> BridgeResult<()> {
-        let existed = self.buffers.with(|m| m.remove(&buf_id).is_some());
-        if existed {
+        if self.buffers.remove(&buf_id).is_some() {
             Ok(())
         } else {
             Err((MandrillStatus::NotFound, "buffer handle not found"))
@@ -572,41 +595,38 @@ impl MemoryPoolsState {
         if capacity == 0 {
             return Err((MandrillStatus::InvalidArg, "text capacity must be > 0"));
         }
-        let text = self.scopes.with(|m| {
-            let scope = m
-                .get(&scope_id)
-                .ok_or((MandrillStatus::NotFound, "memory scope not found"))?;
-            scope.alloc_text(capacity)
-        })?;
+        let text = self
+            .scopes
+            .get_with(&scope_id, |scope| scope.alloc_text(capacity))
+            .unwrap_or(Err((MandrillStatus::NotFound, "memory scope not found")))?;
         let id = self.alloc_id();
-        self.texts.with(|m| {
-            let _ = m.insert(id, text);
-        });
+        self.insert_handle(
+            &self.texts,
+            id,
+            text,
+            "text handle table insert refused",
+            drop,
+        )?;
         Ok(id)
     }
 
     pub fn text_push(&self, text_id: u64, s: &str) -> BridgeResult<()> {
-        self.texts.with(|m| {
-            let text = m
-                .get_mut(&text_id)
-                .ok_or((MandrillStatus::NotFound, "text handle not found"))?;
-            text.try_push_str(s)
-                .map_err(|e| (map_memory_status(e), "text append exceeds capacity"))
-        })
+        self.texts
+            .get_mut_with(&text_id, |text| {
+                text.try_push_str(s)
+                    .map_err(|e| (map_memory_status(e), "text append exceeds capacity"))
+            })
+            .unwrap_or(Err((MandrillStatus::NotFound, "text handle not found")))
     }
 
     pub fn text_read<R>(&self, text_id: u64, f: impl FnOnce(&str) -> R) -> BridgeResult<R> {
-        self.texts.with(|m| {
-            let text = m
-                .get(&text_id)
-                .ok_or((MandrillStatus::NotFound, "text handle not found"))?;
-            Ok(f(text.as_str()))
-        })
+        self.texts
+            .get_with(&text_id, |text| f(text.as_str()))
+            .ok_or((MandrillStatus::NotFound, "text handle not found"))
     }
 
     pub fn text_release(&self, text_id: u64) -> BridgeResult<()> {
-        let existed = self.texts.with(|m| m.remove(&text_id).is_some());
-        if existed {
+        if self.texts.remove(&text_id).is_some() {
             Ok(())
         } else {
             Err((MandrillStatus::NotFound, "text handle not found"))
@@ -629,58 +649,62 @@ impl MemoryPoolsState {
                 "slot_pool count and buf_bytes must be > 0",
             ));
         }
-        let pool = self.scopes.with(|m| {
-            let scope = m
-                .get(&scope_id)
-                .ok_or((MandrillStatus::NotFound, "memory scope not found"))?;
-            scope
-                .prepared()?
-                .buffers(scope.region, count, Bytes::new(buf_bytes))
-                .map_err(|e| (map_memory_status(e), "SlotPool<Buffer> preparation refused"))
-        })?;
+        let pool = self
+            .scopes
+            .get_with(&scope_id, |scope| {
+                scope
+                    .prepared()?
+                    .buffers(scope.region, count, Bytes::new(buf_bytes))
+                    .map_err(|e| (map_memory_status(e), "SlotPool<Buffer> preparation refused"))
+            })
+            .unwrap_or(Err((MandrillStatus::NotFound, "memory scope not found")))?;
         let id = self.alloc_id();
-        self.slot_pools.with(|m| {
-            let _ = m.insert(id, pool);
-        });
+        self.insert_handle(
+            &self.slot_pools,
+            id,
+            pool,
+            "slot pool table insert refused",
+            |rejected| {
+                rejected.close();
+                drop(rejected);
+            },
+        )?;
         Ok(id)
     }
 
     pub fn slot_pool_checkout(&self, pool_id: u64) -> BridgeResult<u64> {
-        let lease = self.slot_pools.with(|m| {
-            let pool = m
-                .get(&pool_id)
-                .ok_or((MandrillStatus::NotFound, "slot pool not found"))?;
-            pool.try_checkout()
-                .map_err(|e| (map_memory_status(e), "SlotPool checkout refused"))
-        })?;
+        let lease = self
+            .slot_pools
+            .get_with(&pool_id, |pool| {
+                pool.try_checkout()
+                    .map_err(|e| (map_memory_status(e), "SlotPool checkout refused"))
+            })
+            .unwrap_or(Err((MandrillStatus::NotFound, "slot pool not found")))?;
         let buf_id = self.alloc_id();
-        self.buffers.with(|m| {
-            let _ = m.insert(buf_id, BufferHandle::PooledLease(lease));
-        });
+        self.insert_handle(
+            &self.buffers,
+            buf_id,
+            BufferHandle::PooledLease(lease),
+            "buffer handle table insert refused",
+            drop,
+        )?;
         Ok(buf_id)
     }
 
     pub fn slot_pool_usage(&self, pool_id: u64) -> BridgeResult<MandrillSlotPoolUsage> {
-        self.slot_pools.with(|m| {
-            let pool = m
-                .get(&pool_id)
-                .ok_or((MandrillStatus::NotFound, "slot pool not found"))?;
-            Ok(slot_pool_usage_to_abi(pool.usage()))
-        })
+        self.slot_pools
+            .get_with(&pool_id, |pool| slot_pool_usage_to_abi(pool.usage()))
+            .ok_or((MandrillStatus::NotFound, "slot pool not found"))
     }
 
     pub fn slot_pool_close(&self, pool_id: u64) -> BridgeResult<()> {
-        self.slot_pools.with(|m| {
-            let pool = m
-                .get(&pool_id)
-                .ok_or((MandrillStatus::NotFound, "slot pool not found"))?;
-            pool.close();
-            Ok(())
-        })
+        self.slot_pools
+            .get_with(&pool_id, SlotPool::close)
+            .ok_or((MandrillStatus::NotFound, "slot pool not found"))
     }
 
     pub fn slot_pool_destroy(&self, pool_id: u64) -> BridgeResult<()> {
-        let removed = self.slot_pools.with(|m| m.remove(&pool_id));
+        let removed = self.slot_pools.remove(&pool_id);
         removed.map_or(
             Err((MandrillStatus::NotFound, "slot pool not found")),
             |pool| {
@@ -706,68 +730,69 @@ impl MemoryPoolsState {
             return Err((MandrillStatus::InvalidConfig, "frame_pool count must be > 0"));
         }
         let (tier, layout) = FrameTier::select(frame_bytes, frame_align)?;
-        let pool = self.scopes.with(|m| {
-            let scope = m
-                .get(&scope_id)
-                .ok_or((MandrillStatus::NotFound, "memory scope not found"))?;
-            scope
-                .prepared()?
-                .frames(scope.region, count, layout)
-                .map_err(|e| (map_memory_status(e), "FramePool preparation refused"))
-        })?;
+        let pool = self
+            .scopes
+            .get_with(&scope_id, |scope| {
+                scope
+                    .prepared()?
+                    .frames(scope.region, count, layout)
+                    .map_err(|e| (map_memory_status(e), "FramePool preparation refused"))
+            })
+            .unwrap_or(Err((MandrillStatus::NotFound, "memory scope not found")))?;
         let id = self.alloc_id();
-        self.frame_pools.with(|m| {
-            let _ = m.insert(
-                id,
-                ManagedFramePool {
-                    tier,
-                    max_payload: frame_bytes,
-                    pool,
-                },
-            );
-        });
+        self.insert_handle(
+            &self.frame_pools,
+            id,
+            ManagedFramePool {
+                tier,
+                max_payload: frame_bytes,
+                pool,
+            },
+            "frame pool table insert refused",
+            |rejected| {
+                rejected.pool.close();
+                drop(rejected);
+            },
+        )?;
         Ok(id)
     }
 
     pub fn frame_pool_reserve(&self, pool_id: u64) -> BridgeResult<u64> {
-        let entry = self.frame_pools.with(|m| {
-            let pool = m
-                .get(&pool_id)
-                .ok_or((MandrillStatus::NotFound, "frame pool not found"))?;
-            let frame = pool.tier.reserve(&pool.pool)?;
-            Ok(ManagedFrameEntry {
-                max_payload: pool.max_payload,
-                frame,
+        let entry = self
+            .frame_pools
+            .get_with(&pool_id, |pool| {
+                let frame = pool.tier.reserve(&pool.pool)?;
+                Ok(ManagedFrameEntry {
+                    max_payload: pool.max_payload,
+                    frame,
+                })
             })
-        })?;
+            .unwrap_or(Err((MandrillStatus::NotFound, "frame pool not found")))?;
         let frame_id = self.alloc_id();
-        self.frames.with(|m| {
-            let _ = m.insert(frame_id, entry);
-        });
+        self.insert_handle(
+            &self.frames,
+            frame_id,
+            entry,
+            "frame handle table insert refused",
+            drop,
+        )?;
         Ok(frame_id)
     }
 
     pub fn frame_write(&self, frame_id: u64, bytes: &[u8]) -> BridgeResult<()> {
-        self.frames.with(|m| {
-            let entry = m
-                .get_mut(&frame_id)
-                .ok_or((MandrillStatus::NotFound, "frame handle not found"))?;
-            entry.write(bytes)
-        })
+        self.frames
+            .get_mut_with(&frame_id, |entry| entry.write(bytes))
+            .unwrap_or(Err((MandrillStatus::NotFound, "frame handle not found")))
     }
 
     pub fn frame_read<R>(&self, frame_id: u64, f: impl FnOnce(&[u8]) -> R) -> BridgeResult<R> {
-        self.frames.with(|m| {
-            let entry = m
-                .get(&frame_id)
-                .ok_or((MandrillStatus::NotFound, "frame handle not found"))?;
-            Ok(f(entry.as_slice()))
-        })
+        self.frames
+            .get_with(&frame_id, |entry| f(entry.as_slice()))
+            .ok_or((MandrillStatus::NotFound, "frame handle not found"))
     }
 
     pub fn frame_release(&self, frame_id: u64) -> BridgeResult<()> {
-        let existed = self.frames.with(|m| m.remove(&frame_id).is_some());
-        if existed {
+        if self.frames.remove(&frame_id).is_some() {
             Ok(())
         } else {
             Err((MandrillStatus::NotFound, "frame handle not found"))
@@ -775,26 +800,19 @@ impl MemoryPoolsState {
     }
 
     pub fn frame_pool_usage(&self, pool_id: u64) -> BridgeResult<MandrillSlotPoolUsage> {
-        self.frame_pools.with(|m| {
-            let pool = m
-                .get(&pool_id)
-                .ok_or((MandrillStatus::NotFound, "frame pool not found"))?;
-            Ok(slot_pool_usage_to_abi(pool.pool.usage()))
-        })
+        self.frame_pools
+            .get_with(&pool_id, |pool| slot_pool_usage_to_abi(pool.pool.usage()))
+            .ok_or((MandrillStatus::NotFound, "frame pool not found"))
     }
 
     pub fn frame_pool_close(&self, pool_id: u64) -> BridgeResult<()> {
-        self.frame_pools.with(|m| {
-            let pool = m
-                .get(&pool_id)
-                .ok_or((MandrillStatus::NotFound, "frame pool not found"))?;
-            pool.pool.close();
-            Ok(())
-        })
+        self.frame_pools
+            .get_with(&pool_id, |pool| pool.pool.close())
+            .ok_or((MandrillStatus::NotFound, "frame pool not found"))
     }
 
     pub fn frame_pool_destroy(&self, pool_id: u64) -> BridgeResult<()> {
-        let removed = self.frame_pools.with(|m| m.remove(&pool_id));
+        let removed = self.frame_pools.remove(&pool_id);
         match removed {
             Some(pool) => {
                 pool.pool.close();
@@ -829,22 +847,29 @@ impl MemoryPoolsState {
         };
         let layout = Layout::from_size_align(class_bytes, align)
             .map_err(|_| (MandrillStatus::InvalidConfig, "invalid native domain class layout"))?;
-        let domain = self.scopes.with(|m| {
-            let scope = m
-                .get(&scope_id)
-                .ok_or((MandrillStatus::NotFound, "memory scope not found"))?;
-            let classes = [NativeAllocationClass {
-                region: scope.region,
-                layout,
-                slots,
-            }];
-            NativeAllocationDomain::prepare(scope.prepared()?, scope.region, &classes)
-                .map_err(|e| (map_memory_status(e), "NativeAllocationDomain preparation refused"))
-        })?;
+        let domain = self
+            .scopes
+            .get_with(&scope_id, |scope| {
+                let classes = [NativeAllocationClass {
+                    region: scope.region,
+                    layout,
+                    slots,
+                }];
+                NativeAllocationDomain::prepare(scope.prepared()?, scope.region, &classes)
+                    .map_err(|e| (map_memory_status(e), "NativeAllocationDomain preparation refused"))
+            })
+            .unwrap_or(Err((MandrillStatus::NotFound, "memory scope not found")))?;
         let id = self.alloc_id();
-        self.native_domains.with(|m| {
-            let _ = m.insert(id, domain);
-        });
+        self.insert_handle(
+            &self.native_domains,
+            id,
+            domain,
+            "native domain table insert refused",
+            |rejected| {
+                rejected.close();
+                drop(rejected);
+            },
+        )?;
         Ok(id)
     }
 
@@ -860,46 +885,54 @@ impl MemoryPoolsState {
         let eff_align = if align == 0 { 1 } else { align };
         let layout = Layout::from_size_align(bytes, eff_align)
             .map_err(|_| (MandrillStatus::InvalidConfig, "invalid native allocation layout"))?;
-        let alloc = self.native_domains.with(|m| {
-            let domain = m
-                .get(&domain_id)
-                .ok_or((MandrillStatus::NotFound, "native allocation domain not found"))?;
-            domain.try_allocate(layout).map_err(map_native_refusal)
-        })?;
+        let alloc = self
+            .native_domains
+            .get_with(&domain_id, |domain| {
+                domain.try_allocate(layout).map_err(map_native_refusal)
+            })
+            .unwrap_or(Err((
+                MandrillStatus::NotFound,
+                "native allocation domain not found",
+            )))?;
         let id = self.alloc_id();
-        self.native_allocs.with(|m| {
-            let _ = m.insert(id, alloc);
-        });
+        self.insert_handle(
+            &self.native_allocs,
+            id,
+            alloc,
+            "native allocation table insert refused",
+            drop,
+        )?;
         Ok(id)
     }
 
     pub fn native_alloc_write(&self, alloc_id: u64, bytes: &[u8]) -> BridgeResult<()> {
-        self.native_allocs.with(|m| {
-            let alloc = m
-                .get_mut(&alloc_id)
-                .ok_or((MandrillStatus::NotFound, "native allocation handle not found"))?;
-            let dst = alloc.as_mut_slice();
-            let target = dst.get_mut(..bytes.len()).ok_or((
-                MandrillStatus::MemoryUnderbudget,
-                "native allocation write exceeds layout size",
-            ))?;
-            target.copy_from_slice(bytes);
-            Ok(())
-        })
+        self.native_allocs
+            .get_mut_with(&alloc_id, |alloc| {
+                let dst = alloc.as_mut_slice();
+                let target = dst.get_mut(..bytes.len()).ok_or((
+                    MandrillStatus::MemoryUnderbudget,
+                    "native allocation write exceeds layout size",
+                ))?;
+                target.copy_from_slice(bytes);
+                Ok(())
+            })
+            .unwrap_or(Err((
+                MandrillStatus::NotFound,
+                "native allocation handle not found",
+            )))
     }
 
     pub fn native_alloc_read<R>(&self, alloc_id: u64, f: impl FnOnce(&[u8]) -> R) -> BridgeResult<R> {
-        self.native_allocs.with(|m| {
-            let alloc = m
-                .get(&alloc_id)
-                .ok_or((MandrillStatus::NotFound, "native allocation handle not found"))?;
-            Ok(f(alloc.as_slice()))
-        })
+        self.native_allocs
+            .get_with(&alloc_id, |alloc| f(alloc.as_slice()))
+            .ok_or((
+                MandrillStatus::NotFound,
+                "native allocation handle not found",
+            ))
     }
 
     pub fn native_alloc_release(&self, alloc_id: u64) -> BridgeResult<()> {
-        let existed = self.native_allocs.with(|m| m.remove(&alloc_id).is_some());
-        if existed {
+        if self.native_allocs.remove(&alloc_id).is_some() {
             Ok(())
         } else {
             Err((MandrillStatus::NotFound, "native allocation handle not found"))
@@ -907,19 +940,21 @@ impl MemoryPoolsState {
     }
 
     pub fn native_domain_close(&self, domain_id: u64) -> BridgeResult<()> {
-        self.native_domains.with(|m| {
-            let domain = m
-                .get(&domain_id)
-                .ok_or((MandrillStatus::NotFound, "native allocation domain not found"))?;
-            domain.close();
-            Ok(())
-        })
+        self.native_domains
+            .get_with(&domain_id, NativeAllocationDomain::close)
+            .ok_or((
+                MandrillStatus::NotFound,
+                "native allocation domain not found",
+            ))
     }
 
     pub fn native_domain_destroy(&self, domain_id: u64) -> BridgeResult<()> {
-        let removed = self.native_domains.with(|m| m.remove(&domain_id));
+        let removed = self.native_domains.remove(&domain_id);
         removed.map_or(
-            Err((MandrillStatus::NotFound, "native allocation domain not found")),
+            Err((
+                MandrillStatus::NotFound,
+                "native allocation domain not found",
+            )),
             |domain| {
                 domain.close();
                 drop(domain);

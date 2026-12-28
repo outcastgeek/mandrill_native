@@ -8,15 +8,16 @@
 
 use super::domain::synthetic_request;
 use super::{
-    CmsState, JSON_DEPTH, j_as_arr, j_as_obj, j_for_each_entry, j_str, j_str_or, json_obj,
-    write_json_value_to_string,
+    CmsState, JSON_DEPTH, build_json_string, j_as_arr, j_as_obj, j_for_each_entry, j_str,
+    j_str_or, j_str_or_ref, json_bool_field, json_i64_field, json_str_field, json_usize_field,
 };
 use crate::abi::MandrillStatus;
 use crate::cms_abi::{MandrillCmsMediaPickerQuery, MandrillCmsMediaUploadSpec};
 use crate::effect_ops::parse_json_value;
+use crate::event_ring::StackFmt;
 use crate::ffi::{BridgeResult, map_memory_status, read_slice_utf8};
 use crate::runtime::{MandrillRuntimeEnv, MandrillRuntimeInner};
-use effect::{Exit, JsonValue, effect_sync};
+use effect::{Exit, JsonValue, effect_sync, memory_write};
 use effect_cms::attachments::{
     MediaAttachmentInput, MediaAttachmentRoleOptions, promote_attachment_input,
 };
@@ -66,11 +67,11 @@ pub fn cms_media_promote_hero(
         .iter()
         .filter_map(j_as_obj)
         .map(|m| MediaAttachmentInput {
-            asset_id: InputBytes::from(j_str_or(m, "asset_id", "")),
-            role: InputBytes::from(j_str_or(m, "role", "")),
-            title_override: InputBytes::from(j_str_or(m, "title_override", "")),
-            caption: InputBytes::from(j_str_or(m, "caption", "")),
-            alt_override: InputBytes::from(j_str_or(m, "alt_override", "")),
+            asset_id: InputBytes::from(j_str_or_ref(m, "asset_id", "")),
+            role: InputBytes::from(j_str_or_ref(m, "role", "")),
+            title_override: InputBytes::from(j_str_or_ref(m, "title_override", "")),
+            caption: InputBytes::from(j_str_or_ref(m, "caption", "")),
+            alt_override: InputBytes::from(j_str_or_ref(m, "alt_override", "")),
         })
         .collect();
     let opts = MediaAttachmentRoleOptions {
@@ -80,41 +81,39 @@ pub fn cms_media_promote_hero(
     };
     let promoted = promote_attachment_input(&inputs, asset_id.trim(), &opts);
     let mut hero_count: i64 = 0;
-    let mut hero_asset_id = String::new();
-    let items_json: Vec<JsonValue> = promoted
-        .into_iter()
-        .map(|a| {
-            let aid = a.asset_id.to_str().unwrap_or("").to_owned();
-            let role = a.role.to_str().unwrap_or("").to_owned();
-            if role == "hero" {
-                hero_count = hero_count.saturating_add(1);
-                if hero_asset_id.is_empty() {
-                    hero_asset_id.clone_from(&aid);
-                }
+    let mut hero_asset_id: &str = "";
+    for a in &promoted {
+        if a.role.to_str().unwrap_or("") == "hero" {
+            hero_count = hero_count.saturating_add(1);
+            if hero_asset_id.is_empty() {
+                hero_asset_id = a.asset_id.to_str().unwrap_or("");
             }
-            let mut o = BTreeMap::new();
-            let _ = o.insert("asset_id".to_owned(), JsonValue::String(aid));
-            let _ = o.insert("role".to_owned(), JsonValue::String(role));
-            let _ = o.insert(
-                "title_override".to_owned(),
-                JsonValue::String(a.title_override.to_str().unwrap_or("").to_owned()),
-            );
-            let _ = o.insert(
-                "caption".to_owned(),
-                JsonValue::String(a.caption.to_str().unwrap_or("").to_owned()),
-            );
-            let _ = o.insert(
-                "alt_override".to_owned(),
-                JsonValue::String(a.alt_override.to_str().unwrap_or("").to_owned()),
-            );
-            json_obj(o)
-        })
-        .collect();
-    let mut root = BTreeMap::new();
-    let _ = root.insert("hero_asset_id".to_owned(), JsonValue::String(hero_asset_id));
-    let _ = root.insert("hero_count".to_owned(), JsonValue::from(hero_count));
-    let _ = root.insert("attachments".to_owned(), JsonValue::Array(items_json));
-    write_json_value_to_string(&json_obj(root))
+        }
+    }
+    build_json_string(|w| {
+        w.begin_object()?;
+        json_str_field(w, "hero_asset_id", hero_asset_id)?;
+        json_i64_field(w, "hero_count", hero_count)?;
+        w.property("attachments")?;
+        w.begin_array()?;
+        for a in &promoted {
+            w.begin_object()?;
+            json_str_field(w, "asset_id", a.asset_id.to_str().unwrap_or(""))?;
+            json_str_field(w, "role", a.role.to_str().unwrap_or(""))?;
+            json_str_field(w, "title_override", a.title_override.to_str().unwrap_or(""))?;
+            json_str_field(w, "caption", a.caption.to_str().unwrap_or(""))?;
+            json_str_field(w, "alt_override", a.alt_override.to_str().unwrap_or(""))?;
+            w.end_object()?;
+        }
+        w.end_array()?;
+        w.end_object()
+    })
+}
+
+fn starts_with_ignore_ascii_case(s: &str, prefix: &str) -> bool {
+    s.as_bytes()
+        .get(..prefix.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(prefix.as_bytes()))
 }
 
 fn validate_upload_fields(
@@ -136,7 +135,12 @@ fn validate_upload_fields(
         issues.push("filename must not contain path separators, '..', or NUL".to_owned());
     }
     if max_bytes > 0 && size_bytes > max_bytes {
-        issues.push(format!("upload size {size_bytes} exceeds max_bytes {max_bytes}"));
+        let mut msg = StackFmt::<96>::new();
+        let _ = memory_write! {
+            into: msg,
+            format: format_args!("upload size {size_bytes} exceeds max_bytes {max_bytes}"),
+        };
+        issues.push(msg.as_str().to_owned());
     }
     let form_input = MediaAssetFormInput {
         url: InputBytes::from(url),
@@ -148,18 +152,25 @@ fn validate_upload_fields(
     } else if !is_safe_url(url.trim()) {
         issues.push("media url uses an unsafe scheme".to_owned());
     }
-    let ct = content_type.trim().to_ascii_lowercase();
+    let ct = content_type.trim();
     if !ct.is_empty() {
         let ct_matches = match kind {
-            MEDIA_KIND_IMAGE => ct.starts_with("image/"),
-            MEDIA_KIND_VIDEO => ct.starts_with("video/"),
+            MEDIA_KIND_IMAGE => starts_with_ignore_ascii_case(ct, "image/"),
+            MEDIA_KIND_VIDEO => starts_with_ignore_ascii_case(ct, "video/"),
             MEDIA_KIND_DOCUMENT => {
-                ct.starts_with("application/") || ct.starts_with("text/")
+                starts_with_ignore_ascii_case(ct, "application/")
+                    || starts_with_ignore_ascii_case(ct, "text/")
             }
             _ => false,
         };
         if !ct_matches {
-            issues.push(format!("content_type '{ct}' does not match media kind '{kind}'"));
+            let ct_low = ct.to_ascii_lowercase();
+            let mut msg = StackFmt::<160>::new();
+            let _ = memory_write! {
+                into: msg,
+                format: format_args!("content_type '{ct_low}' does not match media kind '{kind}'"),
+            };
+            issues.push(msg.as_str().to_owned());
         }
     }
     issues
@@ -210,21 +221,22 @@ pub unsafe fn cms_media_validate_upload(
         raw.max_bytes,
     );
 
-    let mut root = BTreeMap::new();
-    let _ = root.insert("valid".to_owned(), JsonValue::Bool(issues.is_empty()));
-    let _ = root.insert("kind".to_owned(), JsonValue::String(kind));
-    let _ = root.insert("source_kind".to_owned(), JsonValue::String(source_kind));
-    let _ = root.insert("status".to_owned(), JsonValue::String(status));
-    let _ = root.insert(
-        "provider".to_owned(),
-        JsonValue::String(provider.to_str().unwrap_or("").to_owned()),
-    );
-    let _ = root.insert("renderable_as_image".to_owned(), JsonValue::Bool(renderable));
-    let _ = root.insert(
-        "issues".to_owned(),
-        JsonValue::Array(issues.into_iter().map(JsonValue::String).collect()),
-    );
-    write_json_value_to_string(&json_obj(root))
+    build_json_string(|w| {
+        w.begin_object()?;
+        json_bool_field(w, "valid", issues.is_empty())?;
+        json_str_field(w, "kind", &kind)?;
+        json_str_field(w, "source_kind", &source_kind)?;
+        json_str_field(w, "status", &status)?;
+        json_str_field(w, "provider", provider.to_str().unwrap_or(""))?;
+        json_bool_field(w, "renderable_as_image", renderable)?;
+        w.property("issues")?;
+        w.begin_array()?;
+        for iss in &issues {
+            w.string(iss)?;
+        }
+        w.end_array()?;
+        w.end_object()
+    })
 }
 
 /// Validate and normalize a media picker query via `effect_cms::media::assets::normalize_media_query`.
@@ -255,34 +267,18 @@ pub unsafe fn cms_media_picker_query(
     })
     .map_err(|_| (MandrillStatus::InvalidArg, "invalid media picker query"))?;
 
-    let mut root = BTreeMap::new();
-    let _ = root.insert(
-        "search".to_owned(),
-        JsonValue::String(normalized.search.to_str().unwrap_or("").to_owned()),
-    );
-    let _ = root.insert(
-        "kind".to_owned(),
-        JsonValue::String(normalized.kind.to_str().unwrap_or("").to_owned()),
-    );
-    let _ = root.insert(
-        "status".to_owned(),
-        JsonValue::String(normalized.status.to_str().unwrap_or("").to_owned()),
-    );
-    let _ = root.insert(
-        "sort".to_owned(),
-        JsonValue::String(normalized.sort.to_str().unwrap_or("").to_owned()),
-    );
-    let _ = root.insert("limit".to_owned(), JsonValue::from(normalized.limit));
-    let _ = root.insert("offset".to_owned(), JsonValue::from(normalized.offset));
-    let _ = root.insert(
-        "picker_root_id".to_owned(),
-        JsonValue::String(DEFAULT_MEDIA_PICKER_ROOT_ID.to_owned()),
-    );
-    let _ = root.insert(
-        "create_root_id".to_owned(),
-        JsonValue::String(DEFAULT_MEDIA_CREATE_ROOT_ID.to_owned()),
-    );
-    write_json_value_to_string(&json_obj(root))
+    build_json_string(|w| {
+        w.begin_object()?;
+        json_str_field(w, "search", normalized.search.to_str().unwrap_or(""))?;
+        json_str_field(w, "kind", normalized.kind.to_str().unwrap_or(""))?;
+        json_str_field(w, "status", normalized.status.to_str().unwrap_or(""))?;
+        json_str_field(w, "sort", normalized.sort.to_str().unwrap_or(""))?;
+        json_i64_field(w, "limit", normalized.limit)?;
+        json_i64_field(w, "offset", normalized.offset)?;
+        json_str_field(w, "picker_root_id", DEFAULT_MEDIA_PICKER_ROOT_ID)?;
+        json_str_field(w, "create_root_id", DEFAULT_MEDIA_CREATE_ROOT_ID)?;
+        w.end_object()
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -300,18 +296,20 @@ pub fn cms_authoring_translate_key(
 ) -> BridgeResult<String> {
     rt.cms.require_enabled()?;
     if key.trim().is_empty() {
-        return Err((MandrillStatus::InvalidArg, "translation key must not be empty"));
+        return Err((
+            MandrillStatus::InvalidArg,
+            "translation key must not be empty",
+        ));
     }
     if op_id != 0 {
-        let mut payload = BTreeMap::new();
-        let _ = payload.insert("locale".to_owned(), JsonValue::String(locale.trim().to_owned()));
-        let _ = payload.insert("key".to_owned(), JsonValue::String(key.trim().to_owned()));
-        let encoded = write_json_value_to_string(&json_obj(payload))?;
-        rt.cms.request_translate_key_capability(
-            op_id,
-            kind,
-            encoded.as_bytes(),
-        )?;
+        let encoded = build_json_string(|w| {
+            w.begin_object()?;
+            json_str_field(w, "locale", locale.trim())?;
+            json_str_field(w, "key", key.trim())?;
+            w.end_object()
+        })?;
+        rt.cms
+            .request_translate_key_capability(op_id, kind, encoded.as_bytes())?;
         return Ok(String::new());
     }
     let syn_req = synthetic_request("/")?;
@@ -326,25 +324,27 @@ pub fn cms_authoring_translate_key(
 // 3. `PreparedShortcodeRenderer` (`REGION_CMS`) + `ContentLinkShortcodeCatalog`
 // ---------------------------------------------------------------------------
 
-type TargetMap = Arc<BTreeMap<String, (String, String)>>;
+type TargetList = Arc<[(String, String, String)]>;
+type ResolverList = Vec<(
+    String,
+    Arc<dyn ShortcodeResolver<MandrillStatus, MandrillRuntimeEnv>>,
+)>;
 
-fn parse_link_targets(val: Option<&JsonValue>) -> TargetMap {
-    let mut map = BTreeMap::new();
+fn parse_link_targets(val: Option<&JsonValue>) -> TargetList {
+    let mut list = Vec::new();
     if let Some(obj) = val.and_then(j_as_obj) {
         j_for_each_entry(obj, |id, entry| {
             if let Some(em) = j_as_obj(entry) {
                 let href = j_str_or(em, "href", "");
                 let label = j_str_or(em, "label", "");
-                let _ = map.insert(id.to_owned(), (href, label));
+                list.push((id.to_owned(), href, label));
             }
         });
     }
-    Arc::new(map)
+    Arc::from(list)
 }
 
-fn build_shortcode_resolvers(
-    targets: TargetMap,
-) -> BTreeMap<String, Arc<dyn ShortcodeResolver<MandrillStatus, MandrillRuntimeEnv>>> {
+fn build_shortcode_resolvers(targets: TargetList) -> ResolverList {
     let link_resolver = ContentLinkShortcodeResolverOptions {
         name: "link".to_owned(),
         value_keys: vec!["id".to_owned(), "href".to_owned(), "slug".to_owned()],
@@ -356,14 +356,17 @@ fn build_shortcode_resolvers(
                     body: move || {
                         let id = req.arg(&["id"]);
                         let explicit_href = req.arg(&["href", "url"]);
-                        let lookup = targets.get(&id).or_else(|| targets.get(&req.value));
+                        let lookup = targets
+                            .iter()
+                            .find(|(k, _, _)| k == &id)
+                            .or_else(|| targets.iter().find(|(k, _, _)| k == &req.value));
                         let href = if explicit_href.is_empty() {
-                            lookup.map_or_else(String::new, |(h, _)| h.clone())
+                            lookup.map_or_else(String::new, |(_, h, _)| h.clone())
                         } else {
                             explicit_href
                         };
                         let default_label = lookup
-                            .map(|(_, l)| l.clone())
+                            .map(|(_, _, l)| l.clone())
                             .filter(|l| !l.is_empty())
                             .unwrap_or_else(|| {
                                 if id.is_empty() { req.value.clone() } else { id }
@@ -384,29 +387,34 @@ fn build_shortcode_resolvers(
         links: vec![link_resolver],
         include_presentation: true,
     });
-    let mut by_name = BTreeMap::new();
-    for resolver in catalog.resolvers() {
-        let _ = by_name.insert(resolver.name().to_ascii_lowercase(), resolver);
-    }
-    by_name
+    catalog
+        .resolvers()
+        .into_iter()
+        .map(|resolver| (resolver.name().to_ascii_lowercase(), resolver))
+        .collect()
 }
 
 fn resolve_one_prepared_token(
     rt: &MandrillRuntimeInner,
     renderer: &Arc<PreparedShortcodeRenderer>,
-    resolvers: &BTreeMap<String, Arc<dyn ShortcodeResolver<MandrillStatus, MandrillRuntimeEnv>>>,
+    resolvers: &ResolverList,
     token: ShortcodeToken,
     options: ContentRenderOptions,
 ) -> BridgeResult<Option<PreparedContentFragment>> {
-    let key = token.name.trim().to_ascii_lowercase();
-    let Some(resolver) = resolvers.get(&key) else {
+    let key = token.name.trim();
+    let Some((_, resolver)) = resolvers
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case(key))
+    else {
         return Ok(None);
     };
     let eff = renderer.resolve(Arc::clone(resolver), token, options, map_memory_status);
-    let exit = rt
-        .env
-        .block_on_framed(&eff)
-        .map_err(|e| (map_memory_status(e), "PreparedShortcodeRenderer execution refused"))?;
+    let exit = rt.env.block_on_framed(&eff).map_err(|e| {
+        (
+            map_memory_status(e),
+            "PreparedShortcodeRenderer execution refused",
+        )
+    })?;
     match exit {
         Exit::Success(frag) => Ok(Some(frag)),
         Exit::Fail(st) => Err((st, "PreparedShortcodeRenderer failed")),
@@ -444,17 +452,15 @@ fn tokenize_bracket_body(inner: &str) -> ShortcodeToken {
         }
         rest = next_rest.trim_start();
     }
-    ShortcodeToken {
-        raw: format!("[[{inner}]]"),
-        name,
-        args,
-    }
+    let mut raw = String::with_capacity(inner.len() + 4);
+    let _ = memory_write! { into: raw, format: format_args!("[[{inner}]]"), };
+    ShortcodeToken { raw, name, args }
 }
 
 fn expand_text_with_prepared_renderer(
     rt: &MandrillRuntimeInner,
     renderer: &Arc<PreparedShortcodeRenderer>,
-    resolvers: &BTreeMap<String, Arc<dyn ShortcodeResolver<MandrillStatus, MandrillRuntimeEnv>>>,
+    resolvers: &ResolverList,
     text: &str,
     options: &ContentRenderOptions,
 ) -> BridgeResult<(String, usize)> {
@@ -540,9 +546,17 @@ fn parse_explicit_token(m: &JsonValue) -> ShortcodeToken {
     }
     ShortcodeToken {
         raw: j_str_or(m, "raw", ""),
-        name: j_str_or(m, "name", "").to_ascii_lowercase(),
+        name: j_str_or_ref(m, "name", "").to_ascii_lowercase(),
         args,
     }
+}
+
+struct RenderedFragmentRecord {
+    name: String,
+    html: String,
+    block: bool,
+    cache_key: String,
+    no_cache: bool,
 }
 
 /// Resolve structured shortcode tokens and/or raw shortcode text strictly via
@@ -554,7 +568,8 @@ pub fn cms_render_shortcodes_prepared(
     rt.cms.require_enabled()?;
     let parsed = parse_json_value(payload_json, JSON_DEPTH)
         .map_err(|st| (st, "invalid shortcode payload JSON"))?;
-    let obj = j_as_obj(&parsed).ok_or((MandrillStatus::InvalidArg, "payload must be JSON object"))?;
+    let obj =
+        j_as_obj(&parsed).ok_or((MandrillStatus::InvalidArg, "payload must be JSON object"))?;
     let options = parse_render_options(obj);
     let targets = parse_link_targets(obj.get("targets"));
     let resolvers = build_shortcode_resolvers(targets);
@@ -562,9 +577,8 @@ pub fn cms_render_shortcodes_prepared(
         .cms
         .with_prepared_bundle(&rt.memory, |b| Ok(Arc::clone(&b.shortcodes)))?;
 
-    let mut root = BTreeMap::new();
     if let Some(tokens_arr) = obj.get("tokens").and_then(j_as_arr) {
-        let mut frags_json = Vec::with_capacity(tokens_arr.len());
+        let mut frags = Vec::with_capacity(tokens_arr.len());
         let mut combined = String::new();
         for item in tokens_arr.iter().filter_map(j_as_obj) {
             let tok = parse_explicit_token(item);
@@ -575,34 +589,46 @@ pub fn cms_render_shortcodes_prepared(
                 let html_str = core::str::from_utf8(frag.html.as_ref())
                     .map_err(|_| (MandrillStatus::InternalDefect, "shortcode HTML non-UTF-8"))?;
                 combined.push_str(html_str);
-                let mut fo = BTreeMap::new();
-                let _ = fo.insert("name".to_owned(), JsonValue::String(tok_name));
-                let _ = fo.insert("html".to_owned(), JsonValue::String(html_str.to_owned()));
-                let _ = fo.insert("block".to_owned(), JsonValue::Bool(frag.block));
-                let _ = fo.insert("cache_key".to_owned(), JsonValue::String(frag.cache_key));
-                let _ = fo.insert("no_cache".to_owned(), JsonValue::Bool(frag.no_cache));
-                frags_json.push(json_obj(fo));
+                frags.push(RenderedFragmentRecord {
+                    name: tok_name,
+                    html: html_str.to_owned(),
+                    block: frag.block,
+                    cache_key: frag.cache_key,
+                    no_cache: frag.no_cache,
+                });
             }
         }
-        let _ = root.insert("rendered".to_owned(), JsonValue::String(combined));
-        let _ = root.insert(
-            "resolved_count".to_owned(),
-            JsonValue::from(i64::try_from(frags_json.len()).unwrap_or(i64::MAX)),
-        );
-        let _ = root.insert("fragments".to_owned(), JsonValue::Array(frags_json));
-    } else if let Some(text) = j_str(obj, "text") {
+        return build_json_string(|w| {
+            w.begin_object()?;
+            json_str_field(w, "rendered", &combined)?;
+            json_usize_field(w, "resolved_count", frags.len())?;
+            w.property("fragments")?;
+            w.begin_array()?;
+            for f in &frags {
+                w.begin_object()?;
+                json_str_field(w, "name", &f.name)?;
+                json_str_field(w, "html", &f.html)?;
+                json_bool_field(w, "block", f.block)?;
+                json_str_field(w, "cache_key", &f.cache_key)?;
+                json_bool_field(w, "no_cache", f.no_cache)?;
+                w.end_object()?;
+            }
+            w.end_array()?;
+            w.end_object()
+        });
+    }
+    if let Some(text) = j_str(obj, "text") {
         let (expanded, count) =
             expand_text_with_prepared_renderer(rt, &renderer, &resolvers, text, &options)?;
-        let _ = root.insert("rendered".to_owned(), JsonValue::String(expanded));
-        let _ = root.insert(
-            "resolved_count".to_owned(),
-            JsonValue::from(i64::try_from(count).unwrap_or(i64::MAX)),
-        );
-    } else {
-        return Err((
-            MandrillStatus::InvalidArg,
-            "shortcode payload must include 'tokens' array or 'text' string",
-        ));
+        return build_json_string(|w| {
+            w.begin_object()?;
+            json_str_field(w, "rendered", &expanded)?;
+            json_usize_field(w, "resolved_count", count)?;
+            w.end_object()
+        });
     }
-    write_json_value_to_string(&json_obj(root))
+    Err((
+        MandrillStatus::InvalidArg,
+        "shortcode payload must include 'tokens' array or 'text' string",
+    ))
 }

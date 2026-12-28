@@ -4,7 +4,7 @@
 use crate::abi::{MandrillRuntime, MandrillStatus, MandrillSubsystem};
 use crate::runtime::MandrillRuntimeInner;
 use effect::Defect;
-use effect::memory::{Allocation, FixedIndex, MemoryError, MetadataLock, RegionAllocator};
+use effect::memory::{Allocation, FixedIndex, FixedVector, MemoryError, MetadataLock, RegionAllocator};
 use effect_tracing::native::with_default as with_tracing_default;
 use native_interop::{BorrowedSlice, catch_ffi};
 use std::alloc::Layout;
@@ -317,6 +317,236 @@ impl RegionalByteStore {
     /// Clear all remaining pinned payloads prior to shutdown leak audit.
     pub fn clear(&self) {
         self.entries.with(FixedIndex::clear);
+    }
+}
+
+/// Lazy-prepared regional key-value map backed strictly by `FixedIndex<'static, K, V>`
+/// carved from a consumer-budgeted `RegionAllocator<'static>` (`R`).
+///
+/// Allocates **0 bytes** until first insertion and releases 100% of its backing via
+/// [`Self::drain_each`] or [`Self::clear_and_release`] prior to `PreparedMemory::seal()`.
+pub struct RegionalMap<K: Eq + 'static, V: 'static> {
+    entries: MetadataLock<Option<FixedIndex<'static, K, V>>>,
+}
+
+/// Regional handle table keyed by `u64` handle IDs, backed strictly by `FixedIndex` in `R`.
+pub type RegionalHandleTable<V> = RegionalMap<u64, V>;
+
+impl<K: Eq + 'static, V: 'static> RegionalMap<K, V> {
+    /// Construct an empty zero-cost regional map (0 allocated bytes).
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            entries: MetadataLock::new(None),
+        }
+    }
+
+    /// Lazily prepare backing in `alloc` (on first insert) and insert `(key, value)`.
+    /// On refusal (`NoSlot` or `MemoryUnderbudget`), returns ownership of `value` so callers
+    /// can deterministically close/teardown regional resources without leaking.
+    ///
+    /// # Errors
+    /// Returns `(status, label, value)` on allocator clone, backing refusal, or full capacity.
+    pub fn try_insert_in(
+        &self,
+        alloc: &RegionAllocator<'static>,
+        capacity: usize,
+        key: K,
+        value: V,
+        label: &'static str,
+    ) -> Result<Option<V>, (MandrillStatus, &'static str, V)> {
+        self.entries.with(|slot| {
+            if slot.is_none() {
+                if capacity == 0 {
+                    return Err((MandrillStatus::InvalidConfig, label, value));
+                }
+                let cloned = match alloc.try_clone() {
+                    Ok(a) => a,
+                    Err(err) => return Err((map_memory_status(err), label, value)),
+                };
+                match FixedIndex::prepare(cloned, capacity) {
+                    Ok(idx) => *slot = Some(idx),
+                    Err(err) => return Err((map_memory_status(err), label, value)),
+                }
+            }
+            let Some(idx) = slot.as_mut() else {
+                return Err((MandrillStatus::Closed, label, value));
+            };
+            match idx.insert(key, value) {
+                Ok(prev) => Ok(prev),
+                Err((_, rejected)) => Err((MandrillStatus::NoSlot, label, rejected)),
+            }
+        })
+    }
+
+    /// Lazily prepare backing in `alloc` and insert `(key, value)`, dropping `value` on refusal.
+    pub fn insert_in(
+        &self,
+        alloc: &RegionAllocator<'static>,
+        capacity: usize,
+        key: K,
+        value: V,
+        label: &'static str,
+    ) -> BridgeResult<Option<V>> {
+        self.try_insert_in(alloc, capacity, key, value, label)
+            .map_err(|(st, msg, _)| (st, msg))
+    }
+
+    /// Borrow `&V` for `key` under the metadata lock.
+    pub fn get_with<R>(&self, key: &K, f: impl FnOnce(&V) -> R) -> Option<R> {
+        self.entries
+            .with(|slot| slot.as_ref().and_then(|idx| idx.get(key)).map(f))
+    }
+
+    /// Mutably borrow `&mut V` for `key` under the metadata lock.
+    pub fn get_mut_with<R>(&self, key: &K, f: impl FnOnce(&mut V) -> R) -> Option<R> {
+        self.entries
+            .with(|slot| slot.as_mut().and_then(|idx| idx.get_mut(key)).map(f))
+    }
+
+    /// Check whether `key` is currently present.
+    #[must_use]
+    pub fn contains_key(&self, key: &K) -> bool {
+        self.entries
+            .with(|slot| slot.as_ref().is_some_and(|idx| idx.get(key).is_some()))
+    }
+
+    /// Remove and return the value stored under `key`, if present.
+    pub fn remove(&self, key: &K) -> Option<V> {
+        self.entries
+            .with(|slot| slot.as_mut().and_then(|idx| idx.remove(key)).map(|(_, v)| v))
+    }
+
+    /// Return the current number of occupied entries.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.entries
+            .with(|slot| slot.as_ref().map_or(0, FixedIndex::len))
+    }
+
+    /// Report whether no entries are currently stored.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Inspect all stored entries as a contiguous slice under the metadata lock.
+    pub fn with_entries<R>(&self, f: impl FnOnce(&[(K, V)]) -> R) -> R {
+        self.entries
+            .with(|slot| f(slot.as_ref().map_or(&[], FixedIndex::entries)))
+    }
+
+    /// Pop one arbitrary entry without heap allocation (requires `K: Clone`).
+    pub fn pop_first(&self) -> Option<(K, V)>
+    where
+        K: Clone,
+    {
+        self.entries.with(|slot| {
+            let idx = slot.as_mut()?;
+            let key = idx.entries().first().map(|(k, _)| k.clone())?;
+            idx.remove(&key)
+        })
+    }
+
+    /// Deterministically drain every entry outside the lock (zero heap `Vec`),
+    /// then release the underlying `FixedIndex` allocation back to its region.
+    pub fn drain_each(&self, mut on_entry: impl FnMut(K, V))
+    where
+        K: Clone,
+    {
+        while let Some((k, v)) = self.pop_first() {
+            on_entry(k, v);
+        }
+        self.clear_and_release();
+    }
+
+    /// Drop all entries and release the underlying `FixedIndex` backing to its region.
+    pub fn clear_and_release(&self) {
+        self.entries.with(|slot| {
+            *slot = None;
+        });
+    }
+}
+
+/// Lazy-prepared bounded regional vector backed strictly by `FixedVector<'static, T>` in `R`.
+pub struct RegionalVec<T: 'static> {
+    items: MetadataLock<Option<FixedVector<'static, T>>>,
+}
+
+impl<T: 'static> RegionalVec<T> {
+    /// Construct an empty zero-cost regional vector (0 allocated bytes).
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            items: MetadataLock::new(None),
+        }
+    }
+
+    /// Lazily prepare backing in `alloc` (on first push) and append `value`.
+    pub fn push_in(
+        &self,
+        alloc: &RegionAllocator<'static>,
+        capacity: usize,
+        value: T,
+        label: &'static str,
+    ) -> BridgeResult<()> {
+        self.items.with(|slot| {
+            if slot.is_none() {
+                if capacity == 0 {
+                    return Err((MandrillStatus::InvalidConfig, label));
+                }
+                let cloned = alloc
+                    .try_clone()
+                    .map_err(|err| (map_memory_status(err), label))?;
+                let vec = FixedVector::prepare(cloned, capacity)
+                    .map_err(|err| (map_memory_status(err), label))?;
+                *slot = Some(vec);
+            }
+            let Some(vec) = slot.as_mut() else {
+                return Err((MandrillStatus::Closed, label));
+            };
+            vec.push(value).map_err(|_| (MandrillStatus::NoSlot, label))
+        })
+    }
+
+    /// Borrow all stored elements as a slice under the metadata lock.
+    pub fn with_slice<R>(&self, f: impl FnOnce(&[T]) -> R) -> R {
+        self.items
+            .with(|slot| f(slot.as_ref().map_or(&[], FixedVector::as_slice)))
+    }
+
+    /// Mutably borrow all stored elements as a slice under the metadata lock.
+    pub fn with_mut_slice<R>(&self, f: impl FnOnce(&mut [T]) -> R) -> R {
+        self.items
+            .with(|slot| f(slot.as_mut().map_or(&mut [], FixedVector::as_mut_slice)))
+    }
+
+    /// Pop the last element without heap allocation.
+    pub fn pop(&self) -> Option<T> {
+        self.items
+            .with(|slot| slot.as_mut().and_then(FixedVector::pop))
+    }
+
+    /// Return the current number of stored elements.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.items
+            .with(|slot| slot.as_ref().map_or(0, FixedVector::len))
+    }
+
+    /// Deterministically drain every element outside the lock and release the regional backing.
+    pub fn drain_each(&self, mut on_item: impl FnMut(T)) {
+        while let Some(item) = self.pop() {
+            on_item(item);
+        }
+        self.clear_and_release();
+    }
+
+    /// Drop all elements and release the underlying `FixedVector` backing to its region.
+    pub fn clear_and_release(&self) {
+        self.items.with(|slot| {
+            *slot = None;
+        });
     }
 }
 

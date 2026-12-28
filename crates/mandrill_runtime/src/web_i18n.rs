@@ -6,17 +6,20 @@
 //! - Zero-heap `effect::PreparedJsonReaderPool` JSON catalog flattening enforcing `CatalogLimits`.
 
 use crate::abi::{MandrillI18nLimitsConfig, MandrillMissingMessagePolicy, MandrillStatus};
-use crate::ffi::{BridgeResult, map_memory_status};
+use crate::event_ring::StackFmt;
+use crate::ffi::{BridgeResult, RegionalMap, RegionalVec, map_memory_status};
 use crate::memory::REGION_WEB;
 use crate::runtime::{MandrillRuntimeEnv, MandrillRuntimeInner, TrackedTask};
-use effect::memory::{Bytes, MemoryError, MetadataLock, PreparedMemory, RunFrames};
+use crate::tokio_ops::{await_with_prepared_timeout, map_clock_err};
+use effect::memory::{Bytes, MemoryError, MetadataLock, PreparedMemory, RegionAllocator, RunFrames};
 use effect::{
     Cancellation, Deferred, Effect, EffectConstruction, Exit, PanicMessageOverflow, ParseLimits,
     PreparedCleanupConfig, PreparedCleanupPool, PreparedIssueMemory, PreparedIssueMemoryCapacity,
     PreparedJsonArrayCapacity, PreparedJsonKind, PreparedJsonParserCapacity,
     PreparedJsonParserPool, PreparedJsonReaderPool, PreparedJsonValue, PreparedPanicConfig,
     PreparedPanicPool, PreparedScopeLimits, PreparedScopedExecution, SchemaIssue, SchemaIssueKind,
-    SemaphoreMemory, effect, effect_fail, effect_future, effect_scope, effect_sync,
+    SemaphoreMemory, effect, effect_from_result, effect_future, effect_scope, effect_sync,
+    effect_try_future, memory_write,
 };
 use effect_server::Request;
 use effect_server::native::axum::body::Body;
@@ -33,10 +36,13 @@ use effect_server_web::{localization, message_arguments};
 use std::alloc::Layout;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::future::Future;
 use std::num::NonZeroUsize;
 use std::path::PathBuf;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 const I18N_SCOPE_LIMITS: PreparedScopeLimits = PreparedScopeLimits {
@@ -56,7 +62,7 @@ struct GenerationMetaContract;
 
 impl MessageContract for GenerationMetaContract {
     type Catalogue = MandrillCatalogFamily;
-    type Arguments = NamedArgument<String, ()>;
+    type Arguments = NamedArgument<u64, ()>;
     const CATALOGUE: &'static str = "mandrill";
     const KEY: &'static str = "_meta.generation";
     const FIELDS: &'static [&'static str] = &["gen"];
@@ -175,6 +181,7 @@ struct LiveCatalogActor {
     close_signal: Cancellation,
     join_handle: Option<TrackedTask>,
     run_frames: RunFrames,
+    startup: EffectConstruction<MandrillRuntimeEnv, LocalizationError>,
 }
 
 struct PublishedCatalog {
@@ -190,30 +197,39 @@ struct I18nInner {
     config: ValidatedI18nConfig,
     actor: Option<LiveCatalogActor>,
     active_gen: u64,
-    generations: BTreeMap<u64, Arc<PublishedCatalog>>,
-    staged: Vec<(CultureId, String, Template)>,
     last_dir: Option<PathBuf>,
 }
 
 /// Real `effect_server_web::localization` state owned by `WebState`.
 pub struct I18nSubsystem {
     env: Arc<MandrillRuntimeEnv>,
+    alloc: Option<RegionAllocator<'static>>,
     state: MetadataLock<I18nInner>,
+    generations: RegionalMap<u64, Arc<PublishedCatalog>>,
+    staged: RegionalVec<(CultureId, String, Template)>,
 }
 
 impl I18nSubsystem {
     #[must_use]
-    pub fn new(env: Arc<MandrillRuntimeEnv>) -> Self {
+    pub fn new(env: Arc<MandrillRuntimeEnv>, alloc: Option<RegionAllocator<'static>>) -> Self {
         Self {
             env,
+            alloc,
             state: MetadataLock::new(I18nInner {
                 config: ValidatedI18nConfig::defaults(),
                 actor: None,
                 active_gen: 0,
-                generations: BTreeMap::new(),
-                staged: Vec::new(),
                 last_dir: None,
             }),
+            generations: RegionalMap::new(),
+            staged: RegionalVec::new(),
+        }
+    }
+
+    const fn require_alloc(&self) -> BridgeResult<&RegionAllocator<'static>> {
+        match self.alloc.as_ref() {
+            Some(a) => Ok(a),
+            None => Err((MandrillStatus::SubsystemDisabled, "web partition disabled")),
         }
     }
 
@@ -224,8 +240,8 @@ impl I18nSubsystem {
         default_locale: &str,
     ) -> BridgeResult<()> {
         let validated = ValidatedI18nConfig::from_abi(cfg)?;
+        self.generations.clear_and_release();
         let old_actor = self.state.with(|st| {
-            st.generations.clear();
             st.active_gen = 0;
             st.config = validated;
             st.actor.take()
@@ -256,12 +272,15 @@ impl I18nSubsystem {
     }
 
     pub fn stage(&self, locale: &str, key: &str, message: &str) -> BridgeResult<()> {
+        let alloc = self.require_alloc()?;
         let limits = self.state.with(|st| st.config.limits);
         let (culture, tmpl) = validate_entry(locale, key, message, limits)?;
-        self.state.with(|st| {
-            st.staged.push((culture, key.to_owned(), tmpl));
-        });
-        Ok(())
+        self.staged.push_in(
+            alloc,
+            self.env.handle_capacity(),
+            (culture, key.to_owned(), tmpl),
+            "i18n staged entries regional capacity refused",
+        )
     }
 
     pub fn publish(
@@ -270,7 +289,9 @@ impl I18nSubsystem {
         default_locale: &str,
     ) -> BridgeResult<u64> {
         self.ensure_actor_if_region_available(rt, default_locale)?;
-        let drained = self.state.with(|st| core::mem::take(&mut st.staged));
+        let mut drained = Vec::new();
+        self.staged.drain_each(|entry| drained.push(entry));
+        drained.reverse();
         self.publish_delta(drained, default_locale, false)
     }
 
@@ -324,9 +345,8 @@ impl I18nSubsystem {
         explicit_locale: &str,
         default_locale: &str,
     ) -> BridgeResult<(u64, String)> {
-        let (gen_id, catalog) = self
-            .state
-            .with(|st| (st.active_gen, st.generations.get(&st.active_gen).cloned()));
+        let gen_id = self.state.with(|st| st.active_gen);
+        let catalog = self.generations.get_with(&gen_id, Arc::clone);
         if let Some(cat) = &catalog
             && let Some(pinned) = &cat.pinned
         {
@@ -361,10 +381,12 @@ impl I18nSubsystem {
         args: &[(&str, &str)],
         default_locale: &str,
     ) -> BridgeResult<(String, String)> {
-        let catalog = self.state.with(|st| {
-            let target = if gen_id == 0 { st.active_gen } else { gen_id };
-            st.generations.get(&target).cloned()
-        });
+        let target = if gen_id == 0 {
+            self.state.with(|st| st.active_gen)
+        } else {
+            gen_id
+        };
+        let catalog = self.generations.get_with(&target, Arc::clone);
         let Some(cat) = catalog else {
             return Err((MandrillStatus::NotFound, "i18n catalog generation not found"));
         };
@@ -412,18 +434,17 @@ impl I18nSubsystem {
         accept_language: &str,
         default_locale: &str,
     ) -> String {
-        self.state.with(|st| {
-            st.generations.get(&st.active_gen).map_or_else(
-                || default_locale.to_owned(),
-                |cat| negotiate_from_pairs(accept_language, &cat.supported_pairs, default_locale),
-            )
+        let active = self.state.with(|st| st.active_gen);
+        self.generations.get_with(&active, |cat| {
+            negotiate_from_pairs(accept_language, &cat.supported_pairs, default_locale)
         })
+        .unwrap_or_else(|| default_locale.to_owned())
     }
 
     pub fn shutdown(&self) {
+        self.generations.clear_and_release();
+        self.staged.clear_and_release();
         let actor = self.state.with(|st| {
-            st.generations.clear();
-            st.staged.clear();
             st.active_gen = 0;
             st.actor.take()
         });
@@ -458,22 +479,22 @@ impl I18nSubsystem {
         default_locale: &str,
         replace_all: bool,
     ) -> BridgeResult<u64> {
-        let (mut templates, limits, missing, max_keep, prev_gen) = self.state.with(|st| {
-            let base = if replace_all {
-                BTreeMap::new()
-            } else {
-                st.generations
-                    .get(&st.active_gen)
-                    .map_or_else(BTreeMap::new, |g| g.templates.clone())
-            };
+        let alloc = self.require_alloc()?;
+        let (limits, missing, max_keep, prev_gen) = self.state.with(|st| {
             (
-                base,
                 st.config.limits,
                 st.config.missing,
                 st.config.max_generations.get(),
                 st.active_gen,
             )
         });
+        let mut templates = if replace_all {
+            BTreeMap::new()
+        } else {
+            self.generations
+                .get_with(&prev_gen, |g| g.templates.clone())
+                .unwrap_or_default()
+        };
         for (culture, key, tmpl) in entries {
             let _ = templates.entry(culture).or_default().insert(key, tmpl);
         }
@@ -488,20 +509,41 @@ impl I18nSubsystem {
             missing,
             pinned,
         });
-        self.state.with(|st| {
-            let _ = st.generations.insert(next_gen, published);
-            st.active_gen = next_gen;
-            while st.generations.len() > max_keep {
-                let oldest = st.generations.keys().next().copied();
-                if let Some(id) = oldest
-                    && id != st.active_gen
-                {
-                    let _ = st.generations.remove(&id);
-                } else {
-                    break;
-                }
+        let cap = self.env.handle_capacity();
+        if self.generations.len() >= cap {
+            let oldest = self.generations.with_entries(|es| {
+                es.iter()
+                    .filter(|(id, _)| *id != prev_gen)
+                    .map(|(id, _)| *id)
+                    .min()
+            });
+            if let Some(id) = oldest {
+                let _ = self.generations.remove(&id);
             }
+        }
+        let _ = self.generations.insert_in(
+            alloc,
+            cap,
+            next_gen,
+            published,
+            "i18n generations regional map refused",
+        )?;
+        self.state.with(|st| {
+            st.active_gen = next_gen;
         });
+        while self.generations.len() > max_keep {
+            let oldest = self.generations.with_entries(|es| {
+                es.iter()
+                    .filter(|(id, _)| *id != next_gen)
+                    .map(|(id, _)| *id)
+                    .min()
+            });
+            if let Some(id) = oldest {
+                let _ = self.generations.remove(&id);
+            } else {
+                break;
+            }
+        }
         Ok(next_gen)
     }
 
@@ -515,51 +557,55 @@ impl I18nSubsystem {
                     a.runtime.try_clone(),
                     Arc::clone(&a.version),
                     a.run_frames.try_clone(),
+                    a.startup.try_clone(),
                 )
             })
         });
-        let Some((rt_res, ver, frames_res)) = handle else {
+        let Some((rt_res, ver, frames_res, startup_res)) = handle else {
             return Ok(None);
         };
         let catalog = rt_res.map_err(|e| (map_memory_status(e), "i18n catalog clone refused"))?;
+        let catalog_pin = catalog
+            .try_clone()
+            .map_err(|e| (map_memory_status(e), "i18n catalog pin clone refused"))?;
         let frames = frames_res.map_err(|e| (map_memory_status(e), "i18n frames clone refused"))?;
+        let startup =
+            startup_res.map_err(|e| (map_memory_status(e), "i18n startup clone refused"))?;
+        let fail_storage = startup
+            .try_clone()
+            .map_err(|e| (map_memory_status(e), "i18n fail storage clone refused"))?;
         ver.store(next_gen, Ordering::Release);
-        let reload_eff = localization! { reload; catalog: catalog, };
-        match self.env.block_on_with_frames(&reload_eff, frames) {
-            Exit::Success(()) => {}
-            Exit::Fail(e) => return Err(map_i18n_err(&e)),
-            Exit::Interrupted => return Err((MandrillStatus::Cancelled, "i18n reload cancelled")),
-            Exit::Die(_) | Exit::FinalizationFailed(_) => {
-                return Err((MandrillStatus::InternalDefect, "i18n reload defect"));
-            }
-        }
-        let pin_frames = self.state.with(|st| {
-            st.actor
-                .as_ref()
-                .map(|a| a.run_frames.try_clone())
-                .transpose()
-        });
-        let Some(pin_frames) =
-            pin_frames.map_err(|e| (map_memory_status(e), "i18n pin frames clone refused"))?
-        else {
-            return Ok(None);
-        };
         let req_cancel = Cancellation::try_new()
             .map_err(|e| (map_memory_status(e), "i18n request cancel failed"))?;
         let req = Request::from_native(http::Request::new(Body::empty()), req_cancel)
             .map_err(|_| (MandrillStatus::InternalDefect, "i18n pin request failed"))?;
-        let pin_eff = catalog.for_request(req);
-        let pinned = match self.env.block_on_with_frames(&pin_eff, pin_frames) {
+        let req_slot = MetadataLock::new(Some(req));
+        let reload_and_pin = effect! {
+            bind;
+            storage: &startup,
+            program: localization! { reload; catalog: catalog, },
+            body: move |()| {
+                let Some(req) = req_slot.with(Option::take) else {
+                    return effect_from_result! {
+                        once;
+                        storage: &fail_storage,
+                        result: Err(LocalizationError::Admission),
+                    };
+                };
+                catalog_pin.for_request(req)
+            },
+        };
+        let pinned = match self.env.block_on_with_frames(&reload_and_pin, frames) {
             Exit::Success(p) => p,
             Exit::Fail(e) => return Err(map_i18n_err(&e)),
-            Exit::Interrupted => return Err((MandrillStatus::Cancelled, "i18n pin cancelled")),
+            Exit::Interrupted => return Err((MandrillStatus::Cancelled, "i18n reload/pin cancelled")),
             Exit::Die(_) | Exit::FinalizationFailed(_) => {
-                return Err((MandrillStatus::InternalDefect, "i18n pin defect"));
+                return Err((MandrillStatus::InternalDefect, "i18n reload/pin defect"));
             }
         };
         let bound = message_arguments! {
             message: Message::<GenerationMetaContract>::new(),
-            field("gen", next_gen.to_string());
+            field("gen", next_gen);
         }
         .map_err(|e| map_i18n_err(&e))?;
         let _ = pinned.text(&bound).map_err(|e| map_i18n_err(&e))?;
@@ -825,7 +871,13 @@ fn walk_regional_json(
                 let next_prefix = if prefix.is_empty() {
                     name.to_owned()
                 } else {
-                    format!("{prefix}.{name}")
+                    let cap = prefix.len().saturating_add(name.len()).saturating_add(1);
+                    let mut buf = String::with_capacity(cap);
+                    let _ = memory_write! {
+                        into: buf,
+                        format: format_args!("{prefix}.{name}"),
+                    };
+                    buf
                 };
                 if next_prefix.len() > limits.key_bytes.get() {
                     return Err((MandrillStatus::InvalidArg, "i18n key exceeds key_bytes"));
@@ -867,12 +919,12 @@ fn prepare_i18n_scope(
     let base_layout = Layout::from_size_align(8192, 64)
         .map_err(|_| (MandrillStatus::InvalidConfig, "invalid i18n frame layout"))?;
     let layout = layout_envelope(&[base_layout]).map_err(map_mem)?;
-    let recipes = memory.frames(REGION_WEB, 48, layout).map_err(map_mem)?;
+    let recipes = memory.frames(REGION_WEB, 64, layout).map_err(map_mem)?;
     let run_frames = RunFrames::new(
         memory.frames(REGION_WEB, 96, layout).map_err(map_mem)?,
-        memory.frames(REGION_WEB, 24, layout).map_err(map_mem)?,
+        memory.frames(REGION_WEB, 64, layout).map_err(map_mem)?,
     )
-    .and_then(|rf| rf.with_cancellation(memory, REGION_WEB, 16, 8))
+    .and_then(|rf| rf.with_cancellation(memory, REGION_WEB, 24, 8))
     .map_err(map_mem)?;
     let cleanup = PreparedCleanupConfig::new(
         PreparedCleanupPool::<LocalizationError>::prepare(memory, REGION_WEB, 16, 8)
@@ -1006,7 +1058,14 @@ fn build_sentinel_localization(
             let v = ver_load.load(Ordering::Acquire);
             effect_sync! {
                 once;
-                body: move || HttpBytes::from(format!("{{\"_meta\":{{\"generation\":\"v{v}:{{gen}}\"}}}}")),
+                body: move || {
+                    let mut buf = StackFmt::<96>::new();
+                    let _ = memory_write! {
+                        into: buf,
+                        format: format_args!("{{\"_meta\":{{\"generation\":\"v{v}:{{gen}}\"}}}}"),
+                    };
+                    HttpBytes::copy_from_slice(buf.as_str().as_bytes())
+                },
             }
         }),
     };
@@ -1037,18 +1096,76 @@ fn build_sentinel_localization(
     .map_err(|e| map_i18n_err(&e))
 }
 
+struct ActorExitFuture<F, OnExit> {
+    run: Pin<Box<F>>,
+    on_exit: Option<OnExit>,
+    _inflight: crate::event_ring::InFlightGuard,
+}
+
+impl<F, OnExit> Future for ActorExitFuture<F, OnExit>
+where
+    F: Future,
+    OnExit: FnOnce(F::Output) + Unpin,
+{
+    type Output = ();
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        match self.run.as_mut().poll(cx) {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(exit) => {
+                if let Some(finish) = self.on_exit.take() {
+                    finish(exit);
+                }
+                Poll::Ready(())
+            }
+        }
+    }
+}
+
 fn await_actor_ready<H: Send + 'static>(
     env: &Arc<MandrillRuntimeEnv>,
     ready: &Deferred<H, (MandrillStatus, &'static str)>,
 ) -> BridgeResult<H> {
-    let wait_cancel = env
-        .cancellation
-        .try_clone()
-        .map_err(|e| (map_memory_status(e), "i18n wait cancel clone failed"))?;
-    let open_exit = env
-        .block_on_timeout(Duration::from_secs(3), env.await_deferred(ready, wait_cancel))
-        .map_err(|_| (MandrillStatus::Timeout, "timed out opening i18n catalog scope"))?;
-    match open_exit {
+    let sleep = env
+        .prepared_clock
+        .reserve_sleep(Duration::from_secs(3))
+        .map_err(|err| (map_clock_err(&err), "i18n startup timeout sleep refused"))?;
+    let ready_wait = ready.clone();
+    let env_wait = Arc::clone(env);
+    let eff: Effect<H, (MandrillStatus, &'static str), MandrillRuntimeEnv> = effect_try_future! {
+        once;
+        body: move |cancel| async move {
+            let wait_cancel = cancel
+                .try_clone()
+                .map_err(|e| (map_memory_status(e), "i18n wait cancel clone failed"))?;
+            let open_exit = await_with_prepared_timeout(
+                env_wait.await_deferred(&ready_wait, wait_cancel),
+                sleep,
+                cancel,
+            )
+            .await
+            .map_err(|st| {
+                if st == MandrillStatus::Cancelled {
+                    (MandrillStatus::Cancelled, "i18n actor interrupted")
+                } else {
+                    (MandrillStatus::Timeout, "timed out opening i18n catalog scope")
+                }
+            })?;
+            match open_exit {
+                Exit::Success(rt_handle) => Ok(rt_handle),
+                Exit::Fail(err) => Err(err),
+                Exit::Interrupted => Err((MandrillStatus::Cancelled, "i18n actor interrupted")),
+                Exit::Die(_) | Exit::FinalizationFailed(_) => {
+                    Err((MandrillStatus::InternalDefect, "i18n actor startup defect"))
+                }
+            }
+        },
+        on_error: core::convert::identity,
+    };
+    let exit = env
+        .block_on_framed(&eff)
+        .map_err(|e| (map_memory_status(e), "i18n startup frame reservation refused"))?;
+    match exit {
         Exit::Success(rt_handle) => Ok(rt_handle),
         Exit::Fail(err) => Err(err),
         Exit::Interrupted => Err((MandrillStatus::Cancelled, "i18n actor interrupted")),
@@ -1080,6 +1197,10 @@ fn spawn_catalog_actor(
         .startup
         .try_clone()
         .map_err(|e| (map_memory_status(e), "i18n startup clone failed"))?;
+    let actor_startup = args
+        .startup
+        .try_clone()
+        .map_err(|e| (map_memory_status(e), "i18n actor startup clone failed"))?;
     let actor_frames = args
         .run_frames
         .try_clone()
@@ -1110,24 +1231,26 @@ fn spawn_catalog_actor(
             span_id,
         },
     );
-    let join_handle = env.spawn_tracked_handle(async move {
-        let _inflight = inflight;
-        let exit = effect! {
-            run_with_frames;
-            program: lifecycle,
-            environment: Arc::clone(&env_task),
-            frames: actor_frames,
-        }
-        .await;
-        let err = match exit {
-            Exit::Success(()) => (MandrillStatus::Closed, "i18n catalog actor closed early"),
-            Exit::Fail(e) => map_i18n_err(&e),
-            Exit::Interrupted => (MandrillStatus::Cancelled, "i18n catalog actor interrupted"),
-            Exit::Die(_) | Exit::FinalizationFailed(_) => {
-                (MandrillStatus::InternalDefect, "i18n catalog actor defect")
-            }
-        };
-        let _ = env_task.complete_deferred_now(&ready_err, Exit::Fail(err));
+    let run_fut = effect! {
+        run_with_frames;
+        program: lifecycle,
+        environment: Arc::clone(&env_task),
+        frames: actor_frames,
+    };
+    let join_handle = env.spawn_tracked_handle(ActorExitFuture {
+        run: Box::pin(run_fut),
+        on_exit: Some(move |exit| {
+            let err = match exit {
+                Exit::Success(()) => (MandrillStatus::Closed, "i18n catalog actor closed early"),
+                Exit::Fail(e) => map_i18n_err(&e),
+                Exit::Interrupted => (MandrillStatus::Cancelled, "i18n catalog actor interrupted"),
+                Exit::Die(_) | Exit::FinalizationFailed(_) => {
+                    (MandrillStatus::InternalDefect, "i18n catalog actor defect")
+                }
+            };
+            let _ = env_task.complete_deferred_now(&ready_err, Exit::Fail(err));
+        }),
+        _inflight: inflight,
     });
     let runtime = match await_actor_ready(env, &ready) {
         Ok(rt_handle) => rt_handle,
@@ -1144,6 +1267,7 @@ fn spawn_catalog_actor(
         close_signal,
         join_handle: Some(join_handle),
         run_frames: args.run_frames,
+        startup: actor_startup,
     })
 }
 
@@ -1171,6 +1295,7 @@ fn build_catalog_lifecycle(
     close_signal: Cancellation,
 ) -> Effect<(), LocalizationError, MandrillRuntimeEnv> {
     let slot = MetadataLock::new(Some((loc, loc_mem, startup)));
+    let body_storage = outer_storage.try_clone().ok();
     effect_scope! {
         storage: outer_storage,
         execution: execution,
@@ -1178,10 +1303,28 @@ fn build_catalog_lifecycle(
             let ready = ready.clone();
             let close_signal = close_signal.try_clone().ok();
             let Some((loc, loc_mem, startup)) = slot.with(Option::take) else {
-                return effect_fail! { error: LocalizationError::Admission };
+                return body_storage.as_ref().map_or_else(
+                    || effect_from_result! { once; result: Err(LocalizationError::Admission), },
+                    |st| effect_from_result! {
+                        once;
+                        storage: st,
+                        result: Err(LocalizationError::Admission),
+                    },
+                );
+            };
+            let bind_storage = match startup.try_clone() {
+                Ok(st) => st,
+                Err(e) => {
+                    return effect_from_result! {
+                        once;
+                        storage: &startup,
+                        result: Err(LocalizationError::Memory(e)),
+                    };
+                }
             };
             effect! {
                 bind;
+                storage: &bind_storage,
                 program: loc.scoped(scope, core::convert::identity, &loc_mem, &startup),
                 body: move |runtime| {
                     let ready = ready.clone();

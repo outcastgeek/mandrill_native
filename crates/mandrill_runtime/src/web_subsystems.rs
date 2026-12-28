@@ -14,16 +14,19 @@ use crate::abi::{
     MandrillSignalState, MandrillStatus,
 };
 use crate::effect_ops::parse_json_value;
-use crate::ffi::{BridgeResult, map_memory_status, read_slice_utf8};
+use crate::event_ring::StackFmt;
+use crate::ffi::{BridgeResult, RegionalMap, map_memory_status, read_slice_utf8};
 use crate::memory::REGION_WEB;
 use crate::runtime::{MandrillRuntimeEnv, MandrillRuntimeInner, TrackedTask};
-use effect::memory::{Bytes, MemoryError, MetadataLock, PreparedMemory, RunFrames};
+use crate::tokio_ops::{await_with_prepared_timeout, map_clock_err};
+use effect::memory::{Bytes, MemoryError, MetadataLock, PreparedMemory, RegionAllocator, RunFrames};
 use effect::{
     CacheCapacity, Cancellation, Deferred, DependencyCacheError, Effect, EffectConstruction,
     EffectEnvironment, Exit, JsonValue, PanicMessageOverflow, PreparedCacheCapacity,
     PreparedCacheRefusals, PreparedCleanupConfig, PreparedCleanupPool, PreparedPanicConfig,
     PreparedPanicPool, PreparedScopeLimits, PreparedScopedExecution, SharedValue, effect,
-    effect_fail, effect_future, effect_scope, effect_sync,
+    effect_fail, effect_future, effect_map, effect_scope, effect_sync, effect_try_future,
+    memory_write,
 };
 use effect_server::native::bytes::Bytes as HttpBytes;
 use effect_server::native::http::{self, HeaderMap, HeaderName, Method, StatusCode};
@@ -58,11 +61,13 @@ use effect_server_web::output_cache::{FiniteOutputPolicy, OutputCacheDefinition}
 use effect_server_web::{WebError, availability, dependent_read_through, web};
 use effect_tokio::{TokioClock, TokioTasks};
 use std::alloc::Layout;
-use std::collections::BTreeMap;
+use std::future::Future;
 use std::net::SocketAddr;
 use std::num::{NonZeroU64, NonZeroUsize};
+use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::task::{Context, Poll};
 use std::time::{Duration, UNIX_EPOCH};
 
 const WEB_SCOPE_LIMITS: PreparedScopeLimits = PreparedScopeLimits {
@@ -93,6 +98,11 @@ struct OutputCacheKey {
     vary_values: Vec<(String, Vec<String>)>,
 }
 
+pub type OutputCacheLookupEffect = (
+    Effect<Option<CachedHttpResponse>, OutputCacheError, MandrillRuntimeEnv>,
+    RunFrames,
+);
+
 /// Cached finite HTTP response stored inside regional `DependentReadThrough`.
 #[derive(Clone)]
 pub struct CachedHttpResponse {
@@ -112,10 +122,33 @@ struct LiveOutputCache {
     join_handle: Option<TrackedTask>,
 }
 
-/// Partition-isolated regional `OutputCache` + `DependentReadThrough` subsystem.
-pub struct OutputCacheSubsystem {
-    env: Arc<MandrillRuntimeEnv>,
-    live: MetadataLock<Option<LiveOutputCache>>,
+struct ActorExitFuture<F, OnExit> {
+    run: Pin<Box<F>>,
+    on_exit: Option<OnExit>,
+    _inflight: crate::event_ring::InFlightGuard,
+}
+
+impl<F, OnExit> Future for ActorExitFuture<F, OnExit>
+where
+    F: Future,
+    OnExit: FnOnce(F::Output) + Unpin,
+{
+    type Output = ();
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        match self.run.as_mut().poll(cx) {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(exit) => {
+                if let Some(finish) = self.on_exit.take() {
+                    finish(exit);
+                }
+                Poll::Ready(())
+            }
+        }
+    }
+}
+
+struct OutputCacheCounters {
     hits: AtomicU64,
     misses: AtomicU64,
     bypasses: AtomicU64,
@@ -124,18 +157,33 @@ pub struct OutputCacheSubsystem {
     generation: AtomicU64,
 }
 
-impl OutputCacheSubsystem {
-    #[must_use]
-    pub const fn new(env: Arc<MandrillRuntimeEnv>) -> Self {
+impl OutputCacheCounters {
+    const fn new() -> Self {
         Self {
-            env,
-            live: MetadataLock::new(None),
             hits: AtomicU64::new(0),
             misses: AtomicU64::new(0),
             bypasses: AtomicU64::new(0),
             invalidations: AtomicU64::new(0),
             entries_approx: AtomicU64::new(0),
             generation: AtomicU64::new(0),
+        }
+    }
+}
+
+/// Partition-isolated regional `OutputCache` + `DependentReadThrough` subsystem.
+pub struct OutputCacheSubsystem {
+    env: Arc<MandrillRuntimeEnv>,
+    live: MetadataLock<Option<LiveOutputCache>>,
+    counters: Arc<OutputCacheCounters>,
+}
+
+impl OutputCacheSubsystem {
+    #[must_use]
+    pub fn new(env: Arc<MandrillRuntimeEnv>) -> Self {
+        Self {
+            env,
+            live: MetadataLock::new(None),
+            counters: Arc::new(OutputCacheCounters::new()),
         }
     }
 
@@ -163,24 +211,24 @@ impl OutputCacheSubsystem {
         self.live.with(|slot| {
             *slot = Some(next);
         });
-        self.hits.store(0, Ordering::Release);
-        self.misses.store(0, Ordering::Release);
-        self.bypasses.store(0, Ordering::Release);
-        self.invalidations.store(0, Ordering::Release);
-        self.entries_approx.store(0, Ordering::Release);
-        let _ = self.generation.fetch_add(1, Ordering::AcqRel);
+        self.counters.hits.store(0, Ordering::Release);
+        self.counters.misses.store(0, Ordering::Release);
+        self.counters.bypasses.store(0, Ordering::Release);
+        self.counters.invalidations.store(0, Ordering::Release);
+        self.counters.entries_approx.store(0, Ordering::Release);
+        let _ = self.counters.generation.fetch_add(1, Ordering::AcqRel);
         Ok(())
     }
 
     #[must_use]
     pub fn stats(&self) -> MandrillOutputCacheStats {
         MandrillOutputCacheStats {
-            hits: self.hits.load(Ordering::Acquire),
-            misses: self.misses.load(Ordering::Acquire),
-            bypasses: self.bypasses.load(Ordering::Acquire),
-            invalidations: self.invalidations.load(Ordering::Acquire),
-            entries: self.entries_approx.load(Ordering::Acquire),
-            generation: self.generation.load(Ordering::Acquire),
+            hits: self.counters.hits.load(Ordering::Acquire),
+            misses: self.counters.misses.load(Ordering::Acquire),
+            bypasses: self.counters.bypasses.load(Ordering::Acquire),
+            invalidations: self.counters.invalidations.load(Ordering::Acquire),
+            entries: self.counters.entries_approx.load(Ordering::Acquire),
+            generation: self.counters.generation.load(Ordering::Acquire),
         }
     }
 
@@ -206,8 +254,8 @@ impl OutputCacheSubsystem {
         };
         match self.env.block_on_with_frames(&eff, frames) {
             Exit::Success(()) => {
-                let _ = self.invalidations.fetch_add(1, Ordering::AcqRel);
-                let _ = self.generation.fetch_add(1, Ordering::AcqRel);
+                let _ = self.counters.invalidations.fetch_add(1, Ordering::AcqRel);
+                let _ = self.counters.generation.fetch_add(1, Ordering::AcqRel);
                 Ok(())
             }
             Exit::Fail(_) => Err((MandrillStatus::InternalDefect, "cache invalidation failed")),
@@ -218,57 +266,53 @@ impl OutputCacheSubsystem {
         }
     }
 
-    pub async fn lookup_request_async(
+    /// Construct a lazy `Effect` checking `DependentReadThrough` for a cached HTTP response.
+    #[must_use]
+    pub fn lookup_request_effect(
         &self,
         method: &Method,
         path: &str,
         query: Option<&str>,
         headers: &HeaderMap,
-    ) -> Option<CachedHttpResponse> {
+    ) -> Option<OutputCacheLookupEffect> {
         let handle = self.live.with(|slot| {
             slot.as_ref()
                 .map(|l| (l.policy.clone(), l.cache.try_clone(), l.run_frames.try_clone()))
         })?;
         let (policy, cache_res, frames_res) = handle;
         if !is_request_cache_eligible(&policy, method, query, headers) {
-            let _ = self.bypasses.fetch_add(1, Ordering::AcqRel);
+            let _ = self.counters.bypasses.fetch_add(1, Ordering::AcqRel);
             return None;
         }
         let key = build_output_key(&policy, path, query, headers)?;
         let cache = cache_res.ok()?;
         let frames = frames_res.ok()?;
-        let eff = cache.try_get(key);
-        let exit = effect! {
-            run_with_frames;
-            program: eff,
-            environment: Arc::clone(&self.env),
-            frames: frames,
-        }
-        .await;
-        match exit {
-            Exit::Success(Some(shared)) => {
-                if let Ok(resp) = shared.with(Clone::clone) {
-                    let _ = self.hits.fetch_add(1, Ordering::AcqRel);
-                    return Some(resp);
-                }
-                None
-            }
-            Exit::Success(None)
-            | Exit::Fail(_)
-            | Exit::Interrupted
-            | Exit::Die(_)
-            | Exit::FinalizationFailed(_) => None,
-        }
+        let counters = Arc::clone(&self.counters);
+        let eff = effect_map! {
+            program: cache.try_get(key),
+            map: move |found: Option<SharedValue<CachedHttpResponse>>| {
+                let shared = found?;
+                let resp = shared.with(Clone::clone).ok()?;
+                let _ = counters.hits.fetch_add(1, Ordering::AcqRel);
+                Some(resp)
+            },
+        };
+        Some((eff, frames))
     }
 
-    pub async fn store_response_async(
+    /// Construct a lazy `Effect` storing a cache-eligible finite HTTP response with dependencies.
+    #[must_use]
+    pub fn store_response_effect(
         &self,
         method: &Method,
         path: &str,
         query: Option<&str>,
         req_headers: &HeaderMap,
         resp: &CachedHttpResponse,
-    ) {
+    ) -> Option<(
+        Effect<(), OutputCacheError, MandrillRuntimeEnv>,
+        RunFrames,
+    )> {
         let handle = self.live.with(|slot| {
             slot.as_ref().map(|l| {
                 (
@@ -278,40 +322,35 @@ impl OutputCacheSubsystem {
                     l.run_frames.try_clone(),
                 )
             })
-        });
-        let Some((policy, max_deps, cache_res, frames_res)) = handle else {
-            return;
-        };
+        })?;
+        let (policy, max_deps, cache_res, frames_res) = handle;
         if !is_request_cache_eligible(&policy, method, query, req_headers)
             || !is_response_cache_eligible(&policy, resp)
         {
-            let _ = self.bypasses.fetch_add(1, Ordering::AcqRel);
-            return;
+            let _ = self.counters.bypasses.fetch_add(1, Ordering::AcqRel);
+            return None;
         }
         let Some(key) = build_output_key(&policy, path, query, req_headers) else {
-            let _ = self.bypasses.fetch_add(1, Ordering::AcqRel);
-            return;
+            let _ = self.counters.bypasses.fetch_add(1, Ordering::AcqRel);
+            return None;
         };
-        let (Ok(cache), Ok(frames)) = (cache_res, frames_res) else {
-            return;
+        let cache = cache_res.ok()?;
+        let frames = frames_res.ok()?;
+        let deps =
+            collect_response_dependencies(policy.name.as_ref(), path, &resp.headers, max_deps);
+        let counters = Arc::clone(&self.counters);
+        let max_e = u64::try_from(policy.entries.get()).unwrap_or(u64::MAX);
+        let eff = effect_map! {
+            program: cache.set(key, resp.clone(), deps),
+            map: move |()| {
+                let _ = counters.misses.fetch_add(1, Ordering::AcqRel);
+                let cur = counters.entries_approx.load(Ordering::Acquire);
+                if cur < max_e {
+                    let _ = counters.entries_approx.fetch_add(1, Ordering::AcqRel);
+                }
+            },
         };
-        let deps = collect_response_dependencies(policy.name.as_ref(), path, &resp.headers, max_deps);
-        let eff = cache.set(key, resp.clone(), deps);
-        let exit = effect! {
-            run_with_frames;
-            program: eff,
-            environment: Arc::clone(&self.env),
-            frames: frames,
-        }
-        .await;
-        if matches!(exit, Exit::Success(())) {
-            let _ = self.misses.fetch_add(1, Ordering::AcqRel);
-            let max_e = u64::try_from(policy.entries.get()).unwrap_or(u64::MAX);
-            let cur = self.entries_approx.load(Ordering::Acquire);
-            if cur < max_e {
-                let _ = self.entries_approx.fetch_add(1, Ordering::AcqRel);
-            }
-        }
+        Some((eff, frames))
     }
 
     pub fn shutdown(&self) {
@@ -413,22 +452,7 @@ fn await_actor_startup<H: Send + 'static>(
     cancel_msg: &'static str,
     defect_msg: &'static str,
 ) -> BridgeResult<H> {
-    let wait_res = env
-        .cancellation
-        .try_clone()
-        .map_err(|e| (map_memory_status(e), "actor startup cancel clone failed"))
-        .and_then(|wait_cancel| {
-            env.block_on_timeout(Duration::from_secs(3), env.await_deferred(ready, wait_cancel))
-                .map_err(|_| (MandrillStatus::Timeout, timeout_msg))
-        })
-        .and_then(|exit| match exit {
-            Exit::Success(val) => Ok(val),
-            Exit::Fail(err) => Err(err),
-            Exit::Interrupted => Err((MandrillStatus::Cancelled, cancel_msg)),
-            Exit::Die(_) | Exit::FinalizationFailed(_) => {
-                Err((MandrillStatus::InternalDefect, defect_msg))
-            }
-        });
+    let wait_res = await_deferred_framed(env, ready, timeout_msg, cancel_msg, defect_msg);
     match wait_res {
         Ok(val) => Ok(val),
         Err(err) => {
@@ -436,6 +460,62 @@ fn await_actor_startup<H: Send + 'static>(
             let timeout = Duration::from_millis(u64::from(env.policy.teardown_drain_timeout_ms));
             env.join_task_sync(join_handle, timeout);
             Err(err)
+        }
+    }
+}
+
+fn await_deferred_framed<H: Send + 'static>(
+    env: &Arc<MandrillRuntimeEnv>,
+    ready: &Deferred<H, (MandrillStatus, &'static str)>,
+    timeout_msg: &'static str,
+    cancel_msg: &'static str,
+    defect_msg: &'static str,
+) -> BridgeResult<H> {
+    let sleep = env
+        .prepared_clock
+        .reserve_sleep(Duration::from_secs(3))
+        .map_err(|err| (map_clock_err(&err), "actor startup timeout sleep refused"))?;
+    let ready_wait = ready.clone();
+    let env_wait = Arc::clone(env);
+    let eff: Effect<H, (MandrillStatus, &'static str), MandrillRuntimeEnv> = effect_try_future! {
+        once;
+        body: move |cancel| async move {
+            let wait_cancel = cancel
+                .try_clone()
+                .map_err(|e| (map_memory_status(e), "actor startup cancel clone failed"))?;
+            let open_exit = await_with_prepared_timeout(
+                env_wait.await_deferred(&ready_wait, wait_cancel),
+                sleep,
+                cancel,
+            )
+            .await
+            .map_err(|st| {
+                if st == MandrillStatus::Cancelled {
+                    (MandrillStatus::Cancelled, cancel_msg)
+                } else {
+                    (MandrillStatus::Timeout, timeout_msg)
+                }
+            })?;
+            match open_exit {
+                Exit::Success(val) => Ok(val),
+                Exit::Fail(err) => Err(err),
+                Exit::Interrupted => Err((MandrillStatus::Cancelled, cancel_msg)),
+                Exit::Die(_) | Exit::FinalizationFailed(_) => {
+                    Err((MandrillStatus::InternalDefect, defect_msg))
+                }
+            }
+        },
+        on_error: core::convert::identity,
+    };
+    let exit = env
+        .block_on_framed(&eff)
+        .map_err(|e| (map_memory_status(e), "actor startup frame reservation refused"))?;
+    match exit {
+        Exit::Success(val) => Ok(val),
+        Exit::Fail(err) => Err(err),
+        Exit::Interrupted => Err((MandrillStatus::Cancelled, cancel_msg)),
+        Exit::Die(_) | Exit::FinalizationFailed(_) => {
+            Err((MandrillStatus::InternalDefect, defect_msg))
         }
     }
 }
@@ -496,24 +576,26 @@ fn open_output_cache_actor(
             span_id,
         },
     );
-    let join_handle = rt.env.spawn_tracked_handle(async move {
-        let _inflight = inflight;
-        let exit = effect! {
-            run_with_frames;
-            program: lifecycle,
-            environment: Arc::clone(&env_task),
-            frames: actor_frames,
-        }
-        .await;
-        let msg = match exit {
-            Exit::Success(()) => (MandrillStatus::Closed, "output cache actor exited early"),
-            Exit::Fail(_) => (MandrillStatus::InternalDefect, "output cache scope failed"),
-            Exit::Interrupted => (MandrillStatus::Cancelled, "output cache actor interrupted"),
-            Exit::Die(_) | Exit::FinalizationFailed(_) => {
-                (MandrillStatus::InternalDefect, "output cache actor defect")
-            }
-        };
-        let _ = env_task.complete_deferred_now(&ready_err, Exit::Fail(msg));
+    let run_fut = effect! {
+        run_with_frames;
+        program: lifecycle,
+        environment: Arc::clone(&env_task),
+        frames: actor_frames,
+    };
+    let join_handle = rt.env.spawn_tracked_handle(ActorExitFuture {
+        run: Box::pin(run_fut),
+        on_exit: Some(move |exit| {
+            let msg = match exit {
+                Exit::Success(()) => (MandrillStatus::Closed, "output cache actor exited early"),
+                Exit::Fail(_) => (MandrillStatus::InternalDefect, "output cache scope failed"),
+                Exit::Interrupted => (MandrillStatus::Cancelled, "output cache actor interrupted"),
+                Exit::Die(_) | Exit::FinalizationFailed(_) => {
+                    (MandrillStatus::InternalDefect, "output cache actor defect")
+                }
+            };
+            let _ = env_task.complete_deferred_now(&ready_err, Exit::Fail(msg));
+        }),
+        _inflight: inflight,
     });
     let cache = await_actor_startup(
         &rt.env,
@@ -535,7 +617,7 @@ fn open_output_cache_actor(
     })
 }
 
-type OutputCacheError = SharedValue<DependencyCacheError<WebError>>;
+pub type OutputCacheError = SharedValue<DependencyCacheError<WebError>>;
 type OutputCacheHandle = DependentReadThrough<
     OutputCacheKey,
     String,
@@ -836,11 +918,19 @@ fn collect_response_dependencies(
             }
         }
     }
-    let path_dep = format!("path:{path}");
+    let mut path_dep = String::with_capacity(path.len().saturating_add(5));
+    let _ = memory_write! {
+        into: path_dep,
+        format: format_args!("path:{path}"),
+    };
     if deps.len() < limit && !deps.iter().any(|d| d == &path_dep) {
         deps.push(path_dep);
     }
-    let policy_dep = format!("policy:{policy_name}");
+    let mut policy_dep = String::with_capacity(policy_name.len().saturating_add(7));
+    let _ = memory_write! {
+        into: policy_dep,
+        format: format_args!("policy:{policy_name}"),
+    };
     if deps.len() < limit && !deps.iter().any(|d| d == &policy_dep) {
         deps.push(policy_dep);
     }
@@ -1077,6 +1167,15 @@ pub struct AvailabilityReportResult {
     pub json: String,
 }
 
+/// Lazy hook action for standard availability probe endpoints (`/health`, `/ready`, `/live`).
+pub enum AvailabilityHookAction {
+    Ready(AvailabilityReportResult),
+    Run(
+        Effect<BridgeResult<AvailabilityReportResult>, AvailabilityError, MandrillRuntimeEnv>,
+        RunFrames,
+    ),
+}
+
 /// Real `effect_server_web::availability` subsystem backed by `REGION_WEB`.
 pub struct AvailabilitySubsystem {
     env: Arc<MandrillRuntimeEnv>,
@@ -1127,20 +1226,11 @@ impl AvailabilitySubsystem {
         self.collect_role_report(role)
     }
 
-    pub async fn report_for_standard_path_async(
-        &self,
-        path: &str,
-    ) -> Option<AvailabilityReportResult> {
+    /// Construct a lazy `Effect` (or immediate healthy report) for a standard availability path.
+    #[must_use]
+    pub fn standard_path_effect(&self, path: &str) -> Option<AvailabilityHookAction> {
         let paths = AvailabilityPaths::standard();
         let (_, role) = paths.entries().into_iter().find(|(p, _)| *p == path)?;
-        let is_configured = self.live.with(|slot| slot.is_some());
-        if !is_configured {
-            return None;
-        }
-        self.collect_role_report_async(role).await.ok()
-    }
-
-    async fn collect_role_report_async(&self, role: ProbeRole) -> BridgeResult<AvailabilityReportResult> {
         let snapshot = self.live.with(|slot| {
             slot.as_ref().map(|a| {
                 let target = match role {
@@ -1150,24 +1240,20 @@ impl AvailabilitySubsystem {
                 };
                 (target, a.service.clone(), a.run_frames.try_clone())
             })
-        });
-        let Some((target_opt, service, frames_res)) = snapshot else {
-            return Err((MandrillStatus::NotFound, "availability not configured"));
-        };
+        })?;
+        let (target_opt, service, frames_res) = snapshot;
         let Some(avail_res) = target_opt else {
-            return Ok(empty_healthy_report(&service, role));
+            return Some(AvailabilityHookAction::Ready(empty_healthy_report(
+                &service, role,
+            )));
         };
-        let avail = avail_res.map_err(|e| (map_memory_status(e), "availability clone refused"))?;
-        let frames = frames_res.map_err(|e| (map_memory_status(e), "availability frames refused"))?;
-        let reply_eff = avail.reply(role);
-        let exit = effect! {
-            run_with_frames;
-            program: reply_eff,
-            environment: Arc::clone(&self.env),
-            frames: frames,
-        }
-        .await;
-        decode_availability_exit(exit)
+        let avail = avail_res.ok()?;
+        let frames = frames_res.ok()?;
+        let eff = effect_map! {
+            program: avail.reply(role),
+            map: decode_availability_reply,
+        };
+        Some(AvailabilityHookAction::Run(eff, frames))
     }
 
     fn collect_role_report(&self, role: ProbeRole) -> BridgeResult<AvailabilityReportResult> {
@@ -1670,9 +1756,13 @@ fn empty_healthy_report(service: &str, role: ProbeRole) -> AvailabilityReportRes
         ProbeRole::Readiness => "readiness",
         ProbeRole::Liveness => "liveness",
     };
-    let json = format!(
-        "{{\"service\":\"{service}\",\"role\":\"{role_name}\",\"acceptingTraffic\":true,\"degraded\":false,\"signals\":[]}}"
-    );
+    let mut json = String::with_capacity(service.len().saturating_add(96));
+    let _ = memory_write! {
+        into: json,
+        format: format_args!(
+            "{{\"service\":\"{service}\",\"role\":\"{role_name}\",\"acceptingTraffic\":true,\"degraded\":false,\"signals\":[]}}"
+        ),
+    };
     AvailabilityReportResult {
         http_status: 200,
         accepting_traffic: true,
@@ -1681,17 +1771,9 @@ fn empty_healthy_report(service: &str, role: ProbeRole) -> AvailabilityReportRes
     }
 }
 
-fn decode_availability_exit(
-    exit: Exit<effect_server::Reply<AvailabilityError, MandrillRuntimeEnv>, AvailabilityError>,
+fn decode_availability_reply(
+    rep: effect_server::Reply<AvailabilityError, MandrillRuntimeEnv>,
 ) -> BridgeResult<AvailabilityReportResult> {
-    let rep = match exit {
-        Exit::Success(r) => r,
-        Exit::Fail(e) => return Err(map_availability_err(&e)),
-        Exit::Interrupted => return Err((MandrillStatus::Cancelled, "availability cancelled")),
-        Exit::Die(_) | Exit::FinalizationFailed(_) => {
-            return Err((MandrillStatus::InternalDefect, "availability report defect"));
-        }
-    };
     let max_bytes = NonZeroUsize::MIN.saturating_add(65_535);
     let finite = rep
         .into_finite(max_bytes)
@@ -1706,6 +1788,20 @@ fn decode_availability_exit(
         degraded,
         json,
     })
+}
+
+fn decode_availability_exit(
+    exit: Exit<effect_server::Reply<AvailabilityError, MandrillRuntimeEnv>, AvailabilityError>,
+) -> BridgeResult<AvailabilityReportResult> {
+    let rep = match exit {
+        Exit::Success(r) => r,
+        Exit::Fail(e) => return Err(map_availability_err(&e)),
+        Exit::Interrupted => return Err((MandrillStatus::Cancelled, "availability cancelled")),
+        Exit::Die(_) | Exit::FinalizationFailed(_) => {
+            return Err((MandrillStatus::InternalDefect, "availability report defect"));
+        }
+    };
+    decode_availability_reply(rep)
 }
 
 fn extract_degraded_flag(json: &str) -> bool {
@@ -1815,44 +1911,42 @@ struct LivePromHost {
     join_handle: Option<TrackedTask>,
 }
 
-struct PromMetrics {
-    registry: Registry,
-    counters: BTreeMap<String, IntCounter>,
-    counter_vecs: BTreeMap<String, (Vec<String>, IntCounterVec)>,
-    gauges: BTreeMap<String, Gauge>,
-    gauge_vecs: BTreeMap<String, (Vec<String>, GaugeVec)>,
-    histograms: BTreeMap<String, Histogram>,
-    histogram_vecs: BTreeMap<String, (Vec<String>, HistogramVec)>,
-}
-
-impl PromMetrics {
-    fn new() -> Self {
-        Self {
-            registry: Registry::new(),
-            counters: BTreeMap::new(),
-            counter_vecs: BTreeMap::new(),
-            gauges: BTreeMap::new(),
-            gauge_vecs: BTreeMap::new(),
-            histograms: BTreeMap::new(),
-            histogram_vecs: BTreeMap::new(),
-        }
-    }
-}
-
-/// Prometheus registry (unlabeled + labeled counters/gauges/histograms) & loopback scrape host.
+/// Prometheus registry (unlabeled + labeled counters/gauges/histograms) & loopback scrape host,
+/// with all 6 metric registries backed strictly by `RegionalMap` in `REGION_WEB`.
 pub struct PrometheusSubsystem {
     env: Arc<MandrillRuntimeEnv>,
-    metrics: MetadataLock<PromMetrics>,
+    alloc: Option<RegionAllocator<'static>>,
+    registry: MetadataLock<Registry>,
+    counters: RegionalMap<String, IntCounter>,
+    counter_vecs: RegionalMap<String, (Vec<String>, IntCounterVec)>,
+    gauges: RegionalMap<String, Gauge>,
+    gauge_vecs: RegionalMap<String, (Vec<String>, GaugeVec)>,
+    histograms: RegionalMap<String, Histogram>,
+    histogram_vecs: RegionalMap<String, (Vec<String>, HistogramVec)>,
     host: MetadataLock<Option<LivePromHost>>,
 }
 
 impl PrometheusSubsystem {
     #[must_use]
-    pub fn new(env: Arc<MandrillRuntimeEnv>) -> Self {
+    pub fn new(env: Arc<MandrillRuntimeEnv>, alloc: Option<RegionAllocator<'static>>) -> Self {
         Self {
             env,
-            metrics: MetadataLock::new(PromMetrics::new()),
+            alloc,
+            registry: MetadataLock::new(Registry::new()),
+            counters: RegionalMap::new(),
+            counter_vecs: RegionalMap::new(),
+            gauges: RegionalMap::new(),
+            gauge_vecs: RegionalMap::new(),
+            histograms: RegionalMap::new(),
+            histogram_vecs: RegionalMap::new(),
             host: MetadataLock::new(None),
+        }
+    }
+
+    const fn require_alloc(&self) -> BridgeResult<&RegionAllocator<'static>> {
+        match self.alloc.as_ref() {
+            Some(a) => Ok(a),
+            None => Err((MandrillStatus::SubsystemDisabled, "web partition disabled")),
         }
     }
 
@@ -1860,19 +1954,45 @@ impl PrometheusSubsystem {
         if name.is_empty() {
             return Err((MandrillStatus::InvalidArg, "empty Prometheus metric name"));
         }
-        self.metrics.with(|st| {
-            if let Some(counter) = st.counters.get(name) {
-                counter.inc_by(delta);
+        let hit = self.counters.with_entries(|entries| {
+            entries.iter().find(|(k, _)| k == name).map(|(_, c)| {
+                c.inc_by(delta);
+            })
+        });
+        if hit.is_some() {
+            return Ok(());
+        }
+        let alloc = self.require_alloc()?;
+        let cap = self.env.handle_capacity();
+        self.registry.with(|registry| {
+            if self
+                .counters
+                .with_entries(|entries| {
+                    entries.iter().find(|(k, _)| k == name).map(|(_, c)| {
+                        c.inc_by(delta);
+                    })
+                })
+                .is_some()
+            {
                 return Ok(());
             }
             let help_str = if help.is_empty() { name } else { help };
             let counter = IntCounter::with_opts(Opts::new(name, help_str))
                 .map_err(|_| (MandrillStatus::InvalidArg, "invalid Prometheus metric name"))?;
-            st.registry
+            registry
                 .register(Box::new(counter.clone()))
                 .map_err(|_| (MandrillStatus::Conflict, "Prometheus metric already registered"))?;
+            if let Err(err) = self.counters.insert_in(
+                alloc,
+                cap,
+                name.to_owned(),
+                counter.clone(),
+                "Prometheus counter regional map refused",
+            ) {
+                let _ = registry.unregister(Box::new(counter));
+                return Err(err);
+            }
             counter.inc_by(delta);
-            let _ = st.counters.insert(name.to_owned(), counter);
             Ok(())
         })
     }
@@ -1888,29 +2008,37 @@ impl PrometheusSubsystem {
             return self.inc_counter(name, help, delta);
         }
         let (names, vals) = extract_metric_labels(name, labels)?;
-        self.metrics.with(|st| {
-            if let Some((expected, vec)) = st.counter_vecs.get(name) {
-                if !labels_match(expected, &names) {
-                    return Err((MandrillStatus::InvalidArg, "mismatched Prometheus label names"));
-                }
-                let metric = vec
-                    .get_metric_with_label_values(&vals)
-                    .map_err(|_| (MandrillStatus::InvalidArg, "invalid Prometheus label values"))?;
-                metric.inc_by(delta);
-                return Ok(());
+        if let Some(res) = apply_labeled_counter(&self.counter_vecs, name, &names, &vals, delta) {
+            return res;
+        }
+        let alloc = self.require_alloc()?;
+        let cap = self.env.handle_capacity();
+        self.registry.with(|registry| {
+            if let Some(res) = apply_labeled_counter(&self.counter_vecs, name, &names, &vals, delta)
+            {
+                return res;
             }
             let help_str = if help.is_empty() { name } else { help };
             let vec = IntCounterVec::new(Opts::new(name, help_str), &names)
                 .map_err(|_| (MandrillStatus::InvalidArg, "invalid Prometheus counter vec"))?;
-            st.registry
-                .register(Box::new(vec.clone()))
-                .map_err(|_| (MandrillStatus::Conflict, "Prometheus metric already registered"))?;
             let metric = vec
                 .get_metric_with_label_values(&vals)
                 .map_err(|_| (MandrillStatus::InvalidArg, "invalid Prometheus label values"))?;
-            metric.inc_by(delta);
+            registry
+                .register(Box::new(vec.clone()))
+                .map_err(|_| (MandrillStatus::Conflict, "Prometheus metric already registered"))?;
             let owned_names = names.into_iter().map(str::to_owned).collect();
-            let _ = st.counter_vecs.insert(name.to_owned(), (owned_names, vec));
+            if let Err(err) = self.counter_vecs.insert_in(
+                alloc,
+                cap,
+                name.to_owned(),
+                (owned_names, vec.clone()),
+                "Prometheus counter vec regional map refused",
+            ) {
+                let _ = registry.unregister(Box::new(vec));
+                return Err(err);
+            }
+            metric.inc_by(delta);
             Ok(())
         })
     }
@@ -1926,46 +2054,94 @@ impl PrometheusSubsystem {
             return Err((MandrillStatus::InvalidArg, "invalid Prometheus gauge name or value"));
         }
         if labels.is_empty() {
-            return self.metrics.with(|st| {
-                if let Some(g) = st.gauges.get(name) {
-                    g.set(value);
-                    return Ok(());
-                }
-                let help_str = if help.is_empty() { name } else { help };
-                let g = Gauge::with_opts(Opts::new(name, help_str))
-                    .map_err(|_| (MandrillStatus::InvalidArg, "invalid Prometheus gauge name"))?;
-                st.registry
-                    .register(Box::new(g.clone()))
-                    .map_err(|_| (MandrillStatus::Conflict, "Prometheus gauge already registered"))?;
-                g.set(value);
-                let _ = st.gauges.insert(name.to_owned(), g);
-                Ok(())
-            });
+            self.set_gauge_unlabeled(name, help, value)
+        } else {
+            self.set_gauge_labeled(name, help, labels, value)
         }
-        let (names, vals) = extract_metric_labels(name, labels)?;
-        self.metrics.with(|st| {
-            if let Some((expected, vec)) = st.gauge_vecs.get(name) {
-                if !labels_match(expected, &names) {
-                    return Err((MandrillStatus::InvalidArg, "mismatched Prometheus gauge labels"));
-                }
-                let m = vec
-                    .get_metric_with_label_values(&vals)
-                    .map_err(|_| (MandrillStatus::InvalidArg, "invalid Prometheus gauge values"))?;
-                m.set(value);
+    }
+
+    fn set_gauge_unlabeled(&self, name: &str, help: &str, value: f64) -> BridgeResult<()> {
+        let hit = self.gauges.with_entries(|entries| {
+            entries.iter().find(|(k, _)| k == name).map(|(_, g)| {
+                g.set(value);
+            })
+        });
+        if hit.is_some() {
+            return Ok(());
+        }
+        let alloc = self.require_alloc()?;
+        let cap = self.env.handle_capacity();
+        self.registry.with(|registry| {
+            if self
+                .gauges
+                .with_entries(|entries| {
+                    entries.iter().find(|(k, _)| k == name).map(|(_, g)| {
+                        g.set(value);
+                    })
+                })
+                .is_some()
+            {
                 return Ok(());
+            }
+            let help_str = if help.is_empty() { name } else { help };
+            let g = Gauge::with_opts(Opts::new(name, help_str))
+                .map_err(|_| (MandrillStatus::InvalidArg, "invalid Prometheus gauge name"))?;
+            registry
+                .register(Box::new(g.clone()))
+                .map_err(|_| (MandrillStatus::Conflict, "Prometheus gauge already registered"))?;
+            if let Err(err) = self.gauges.insert_in(
+                alloc,
+                cap,
+                name.to_owned(),
+                g.clone(),
+                "Prometheus gauge regional map refused",
+            ) {
+                let _ = registry.unregister(Box::new(g));
+                return Err(err);
+            }
+            g.set(value);
+            Ok(())
+        })
+    }
+
+    fn set_gauge_labeled(
+        &self,
+        name: &str,
+        help: &str,
+        labels: &[(&str, &str)],
+        value: f64,
+    ) -> BridgeResult<()> {
+        let (names, vals) = extract_metric_labels(name, labels)?;
+        if let Some(res) = apply_labeled_gauge(&self.gauge_vecs, name, &names, &vals, value) {
+            return res;
+        }
+        let alloc = self.require_alloc()?;
+        let cap = self.env.handle_capacity();
+        self.registry.with(|registry| {
+            if let Some(res) = apply_labeled_gauge(&self.gauge_vecs, name, &names, &vals, value) {
+                return res;
             }
             let help_str = if help.is_empty() { name } else { help };
             let vec = GaugeVec::new(Opts::new(name, help_str), &names)
                 .map_err(|_| (MandrillStatus::InvalidArg, "invalid Prometheus gauge vec"))?;
-            st.registry
-                .register(Box::new(vec.clone()))
-                .map_err(|_| (MandrillStatus::Conflict, "Prometheus gauge already registered"))?;
             let m = vec
                 .get_metric_with_label_values(&vals)
                 .map_err(|_| (MandrillStatus::InvalidArg, "invalid Prometheus gauge values"))?;
-            m.set(value);
+            registry
+                .register(Box::new(vec.clone()))
+                .map_err(|_| (MandrillStatus::Conflict, "Prometheus gauge already registered"))?;
             let owned_names = names.into_iter().map(str::to_owned).collect();
-            let _ = st.gauge_vecs.insert(name.to_owned(), (owned_names, vec));
+            if let Err(err) = self.gauge_vecs.insert_in(
+                alloc,
+                cap,
+                name.to_owned(),
+                (owned_names, vec.clone()),
+                "Prometheus gauge vec regional map refused",
+            ) {
+                let _ = registry.unregister(Box::new(vec));
+                return Err(err);
+            }
+            m.set(value);
             Ok(())
         })
     }
@@ -1986,37 +2162,54 @@ impl PrometheusSubsystem {
         }
         validate_histogram_buckets(buckets)?;
         if labels.is_empty() {
-            return self.observe_histogram_unlabeled(name, help, buckets, value);
+            self.observe_histogram_unlabeled(name, help, buckets, value)
+        } else {
+            self.observe_histogram_labeled(name, help, labels, buckets, value)
         }
+    }
+
+    fn observe_histogram_labeled(
+        &self,
+        name: &str,
+        help: &str,
+        labels: &[(&str, &str)],
+        buckets: &[f64],
+        value: f64,
+    ) -> BridgeResult<()> {
         let (names, vals) = extract_metric_labels(name, labels)?;
-        self.metrics.with(|st| {
-            if let Some((expected, vec)) = st.histogram_vecs.get(name) {
-                if !labels_match(expected, &names) {
-                    return Err((
-                        MandrillStatus::InvalidArg,
-                        "mismatched Prometheus histogram labels",
-                    ));
-                }
-                let m = vec
-                    .get_metric_with_label_values(&vals)
-                    .map_err(|_| (MandrillStatus::InvalidArg, "invalid histogram label values"))?;
-                m.observe(value);
-                return Ok(());
+        if let Some(res) = apply_labeled_histogram(&self.histogram_vecs, name, &names, &vals, value)
+        {
+            return res;
+        }
+        let alloc = self.require_alloc()?;
+        let cap = self.env.handle_capacity();
+        self.registry.with(|registry| {
+            if let Some(res) =
+                apply_labeled_histogram(&self.histogram_vecs, name, &names, &vals, value)
+            {
+                return res;
             }
             let opts = build_histogram_opts(name, help, buckets);
             let vec = HistogramVec::new(opts, &names)
                 .map_err(|_| (MandrillStatus::InvalidArg, "invalid Prometheus histogram vec"))?;
-            st.registry
-                .register(Box::new(vec.clone()))
-                .map_err(|_| (MandrillStatus::Conflict, "Prometheus histogram registered"))?;
             let m = vec
                 .get_metric_with_label_values(&vals)
                 .map_err(|_| (MandrillStatus::InvalidArg, "invalid histogram label values"))?;
-            m.observe(value);
+            registry
+                .register(Box::new(vec.clone()))
+                .map_err(|_| (MandrillStatus::Conflict, "Prometheus histogram registered"))?;
             let owned_names = names.into_iter().map(str::to_owned).collect();
-            let _ = st
-                .histogram_vecs
-                .insert(name.to_owned(), (owned_names, vec));
+            if let Err(err) = self.histogram_vecs.insert_in(
+                alloc,
+                cap,
+                name.to_owned(),
+                (owned_names, vec.clone()),
+                "Prometheus histogram vec regional map refused",
+            ) {
+                let _ = registry.unregister(Box::new(vec));
+                return Err(err);
+            }
+            m.observe(value);
             Ok(())
         })
     }
@@ -2028,25 +2221,51 @@ impl PrometheusSubsystem {
         buckets: &[f64],
         value: f64,
     ) -> BridgeResult<()> {
-        self.metrics.with(|st| {
-            if let Some(h) = st.histograms.get(name) {
+        let hit = self.histograms.with_entries(|entries| {
+            entries.iter().find(|(k, _)| k == name).map(|(_, h)| {
                 h.observe(value);
+            })
+        });
+        if hit.is_some() {
+            return Ok(());
+        }
+        let alloc = self.require_alloc()?;
+        let cap = self.env.handle_capacity();
+        self.registry.with(|registry| {
+            if self
+                .histograms
+                .with_entries(|entries| {
+                    entries.iter().find(|(k, _)| k == name).map(|(_, h)| {
+                        h.observe(value);
+                    })
+                })
+                .is_some()
+            {
                 return Ok(());
             }
             let opts = build_histogram_opts(name, help, buckets);
             let h = Histogram::with_opts(opts)
                 .map_err(|_| (MandrillStatus::InvalidArg, "invalid Prometheus histogram"))?;
-            st.registry
+            registry
                 .register(Box::new(h.clone()))
                 .map_err(|_| (MandrillStatus::Conflict, "Prometheus histogram registered"))?;
+            if let Err(err) = self.histograms.insert_in(
+                alloc,
+                cap,
+                name.to_owned(),
+                h.clone(),
+                "Prometheus histogram regional map refused",
+            ) {
+                let _ = registry.unregister(Box::new(h));
+                return Err(err);
+            }
             h.observe(value);
-            let _ = st.histograms.insert(name.to_owned(), h);
             Ok(())
         })
     }
 
     pub fn scrape(&self) -> BridgeResult<String> {
-        let families = self.metrics.with(|st| st.registry.gather());
+        let families = self.registry.with(|r| r.gather());
         let mut buf = Vec::new();
         TextEncoder::new()
             .encode(&families, &mut buf)
@@ -2074,7 +2293,7 @@ impl PrometheusSubsystem {
         if rt.memory.allocator(REGION_WEB).is_err() {
             return Err((MandrillStatus::SubsystemDisabled, "REGION_WEB is disabled"));
         }
-        let registry = self.metrics.with(|st| st.registry.clone());
+        let registry = self.registry.with(|r| r.clone());
         let (live, port) = start_prepared_prom_host(
             rt,
             PromHostLaunchArgs {
@@ -2106,7 +2325,82 @@ impl PrometheusSubsystem {
 
     pub fn shutdown(&self) {
         self.stop_loopback();
+        self.counters.clear_and_release();
+        self.counter_vecs.clear_and_release();
+        self.gauges.clear_and_release();
+        self.gauge_vecs.clear_and_release();
+        self.histograms.clear_and_release();
+        self.histogram_vecs.clear_and_release();
     }
+}
+
+fn apply_labeled_counter(
+    map: &RegionalMap<String, (Vec<String>, IntCounterVec)>,
+    name: &str,
+    names: &[&str],
+    vals: &[&str],
+    delta: u64,
+) -> Option<BridgeResult<()>> {
+    map.with_entries(|entries| {
+        let (_, (expected, vec)) = entries.iter().find(|(k, _)| k == name)?;
+        if !labels_match(expected, names) {
+            return Some(Err((
+                MandrillStatus::InvalidArg,
+                "mismatched Prometheus label names",
+            )));
+        }
+        Some(
+            vec.get_metric_with_label_values(vals)
+                .map_err(|_| (MandrillStatus::InvalidArg, "invalid Prometheus label values"))
+                .map(|m| m.inc_by(delta)),
+        )
+    })
+}
+
+fn apply_labeled_gauge(
+    map: &RegionalMap<String, (Vec<String>, GaugeVec)>,
+    name: &str,
+    names: &[&str],
+    vals: &[&str],
+    value: f64,
+) -> Option<BridgeResult<()>> {
+    map.with_entries(|entries| {
+        let (_, (expected, vec)) = entries.iter().find(|(k, _)| k == name)?;
+        if !labels_match(expected, names) {
+            return Some(Err((
+                MandrillStatus::InvalidArg,
+                "mismatched Prometheus gauge labels",
+            )));
+        }
+        Some(
+            vec.get_metric_with_label_values(vals)
+                .map_err(|_| (MandrillStatus::InvalidArg, "invalid Prometheus gauge values"))
+                .map(|m| m.set(value)),
+        )
+    })
+}
+
+fn apply_labeled_histogram(
+    map: &RegionalMap<String, (Vec<String>, HistogramVec)>,
+    name: &str,
+    names: &[&str],
+    vals: &[&str],
+    value: f64,
+) -> Option<BridgeResult<()>> {
+    map.with_entries(|entries| {
+        let (_, (expected, vec)) = entries.iter().find(|(k, _)| k == name)?;
+        if !labels_match(expected, names) {
+            return Some(Err((
+                MandrillStatus::InvalidArg,
+                "mismatched Prometheus histogram labels",
+            )));
+        }
+        Some(
+            vec.get_metric_with_label_values(vals)
+                .map_err(|_| (MandrillStatus::InvalidArg, "invalid histogram label values"))
+                .map(|m| m.observe(value)),
+        )
+    })
 }
 
 fn extract_metric_labels<'a>(
@@ -2432,8 +2726,13 @@ fn build_prom_host_effect(
             effect_sync! {
                 once;
                 body: move || {
+                    let mut buf = StackFmt::<256>::new();
+                    let _ = memory_write! {
+                        into: buf,
+                        format: format_args!("{err}"),
+                    };
                     let mut resp = http::Response::new(effect_server::native::axum::body::Body::from(
-                        HttpBytes::from(format!("{err}")),
+                        HttpBytes::copy_from_slice(buf.as_str().as_bytes()),
                     ));
                     *resp.status_mut() = StatusCode::INTERNAL_SERVER_ERROR;
                     reply! { native(resp) }
@@ -2518,24 +2817,26 @@ fn start_prepared_prom_host(
             span_id,
         },
     );
-    let join_handle = rt.env.spawn_tracked_handle(async move {
-        let _inflight = inflight;
-        let exit = effect! {
-            run_with_frames;
-            program: host_eff,
-            environment: host_env,
-            frames: run_frames,
-        }
-        .await;
-        let err = match exit {
-            Exit::Success(()) => (MandrillStatus::Closed, "Prometheus host exited early"),
-            Exit::Fail(_) => (MandrillStatus::IoError, "Prometheus host bind/serve failed"),
-            Exit::Interrupted => (MandrillStatus::Cancelled, "Prometheus host interrupted"),
-            Exit::Die(_) | Exit::FinalizationFailed(_) => {
-                (MandrillStatus::InternalDefect, "Prometheus host defect")
-            }
-        };
-        let _ = env_done.complete_deferred_now(&ready_err, Exit::Fail(err));
+    let run_fut = effect! {
+        run_with_frames;
+        program: host_eff,
+        environment: host_env,
+        frames: run_frames,
+    };
+    let join_handle = rt.env.spawn_tracked_handle(ActorExitFuture {
+        run: Box::pin(run_fut),
+        on_exit: Some(move |exit| {
+            let err = match exit {
+                Exit::Success(()) => (MandrillStatus::Closed, "Prometheus host exited early"),
+                Exit::Fail(_) => (MandrillStatus::IoError, "Prometheus host bind/serve failed"),
+                Exit::Interrupted => (MandrillStatus::Cancelled, "Prometheus host interrupted"),
+                Exit::Die(_) | Exit::FinalizationFailed(_) => {
+                    (MandrillStatus::InternalDefect, "Prometheus host defect")
+                }
+            };
+            let _ = env_done.complete_deferred_now(&ready_err, Exit::Fail(err));
+        }),
+        _inflight: inflight,
     });
     let bound_port = await_actor_startup(
         &rt.env,

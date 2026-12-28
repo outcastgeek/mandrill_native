@@ -16,17 +16,22 @@ use crate::abi::{
     MandrillWebSecurityConfig,
 };
 use crate::effect_ops::parse_json_value as parse_effect_json;
-use crate::ffi::{BridgeResult, read_slice_utf8};
+use crate::event_ring::StackFmt;
+use crate::ffi::{BridgeResult, RegionalMap, read_slice_utf8};
 use crate::http::{WebRequestHooks, WebResponseContext};
 use crate::http_helpers::encode_url_part;
 use crate::runtime::{MandrillRuntimeEnv, MandrillRuntimeInner};
+use crate::tokio_ops::await_with_prepared_timeout;
 use crate::web_i18n::I18nSubsystem;
 use crate::web_subsystems::{
-    AvailabilityReportResult, AvailabilitySubsystem, CachedHttpResponse, DiagnosticsSubsystem,
-    MaintenanceSubsystem, OutputCacheSubsystem, PrometheusSubsystem,
+    AvailabilityHookAction, AvailabilityReportResult, AvailabilitySubsystem, CachedHttpResponse,
+    DiagnosticsSubsystem, MaintenanceSubsystem, OutputCacheError, OutputCacheSubsystem,
+    PrometheusSubsystem,
 };
-use effect::memory::MetadataLock;
-use effect::{JsonValue, effect_try_sync};
+use effect::memory::{MetadataLock, RegionAllocator};
+use effect::{
+    Effect, Exit, JsonValue, effect, effect_try_future, effect_try_sync, memory_write,
+};
 use effect_server::native::axum::body::Body;
 use effect_server::native::bytes::Bytes as HttpBytes;
 use effect_server::native::headers::ETag;
@@ -42,6 +47,7 @@ use effect_server::{
     if_none_match_matches, resolve_single_byte_range,
 };
 use effect_server_identity::presets::{NativeOsRandomBytes, NativeRandomBytes};
+use effect_server_web::availability::AvailabilityError;
 use effect_server_web::csp::{Csp, CspDirective, CspSource, CspSources, ResponseNonce};
 use effect_server_web::localization::{CultureId, negotiate_accept_language};
 use effect_server_web::native::zstd;
@@ -50,7 +56,6 @@ use effect_server_web::security::{
     MethodOverride, Security, StaticAssets, TrustedForwarding, compute_strong_etag,
 };
 use effect_server_web::{csp, security};
-use std::collections::BTreeMap;
 use std::convert::Infallible;
 use std::fs;
 use std::future::Future;
@@ -119,9 +124,32 @@ pub struct StaticFileRequest<'a> {
     pub immutable: bool,
 }
 
+fn clone_opt_alloc(
+    alloc: Option<&RegionAllocator<'static>>,
+) -> Option<RegionAllocator<'static>> {
+    alloc.and_then(|a| a.try_clone().ok())
+}
+
+struct MapExitFuture<F: Future, O> {
+    fut: Pin<Box<F>>,
+    map: fn(F::Output) -> O,
+}
+
+impl<F: Future, O> Future for MapExitFuture<F, O> {
+    type Output = O;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        match self.fut.as_mut().poll(cx) {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(out) => Poll::Ready((self.map)(out)),
+        }
+    }
+}
+
 /// Complete `effect_server_web` state owned by `MandrillRuntimeInner`.
 pub struct WebState {
     env: Arc<MandrillRuntimeEnv>,
+    alloc: Option<RegionAllocator<'static>>,
     sec: MetadataLock<SecurityConfigState>,
     i18n: I18nSubsystem,
     output_cache: OutputCacheSubsystem,
@@ -129,23 +157,26 @@ pub struct WebState {
     availability: AvailabilitySubsystem,
     diagnostics: DiagnosticsSubsystem,
     prom: PrometheusSubsystem,
-    vite: MetadataLock<BTreeMap<String, String>>,
+    vite: RegionalMap<String, String>,
     html_writer: MetadataLock<Option<Arc<dyn HtmlTextWriter>>>,
 }
 
 impl WebState {
     #[must_use]
-    pub fn new(env: Arc<MandrillRuntimeEnv>) -> Self {
+    pub fn new(env: Arc<MandrillRuntimeEnv>, alloc: Option<RegionAllocator<'static>>) -> Self {
+        let i18n_alloc = clone_opt_alloc(alloc.as_ref());
+        let prom_alloc = clone_opt_alloc(alloc.as_ref());
         Self {
-            i18n: I18nSubsystem::new(Arc::clone(&env)),
+            i18n: I18nSubsystem::new(Arc::clone(&env), i18n_alloc),
             output_cache: OutputCacheSubsystem::new(Arc::clone(&env)),
             maintenance: MaintenanceSubsystem::new(Arc::clone(&env)),
             availability: AvailabilitySubsystem::new(Arc::clone(&env)),
             diagnostics: DiagnosticsSubsystem::new(),
-            prom: PrometheusSubsystem::new(Arc::clone(&env)),
+            prom: PrometheusSubsystem::new(Arc::clone(&env), prom_alloc),
             env,
+            alloc,
             sec: MetadataLock::new(SecurityConfigState::default()),
-            vite: MetadataLock::new(BTreeMap::new()),
+            vite: RegionalMap::new(),
             html_writer: MetadataLock::new(None),
         }
     }
@@ -157,6 +188,7 @@ impl WebState {
         self.availability.shutdown();
         self.maintenance.shutdown();
         self.i18n.shutdown();
+        self.vite.clear_and_release();
     }
 
     /// Install the `effect_html` sink hook.
@@ -221,8 +253,14 @@ impl WebState {
 
     /// Check `origin` against configured `effect_server_web::security::CorsOrigin` allowlist.
     pub fn check_cors_origin(&self, origin: &str) -> BridgeResult<()> {
-        let parsed = CorsOrigin::new(origin)
-            .map_err(|_| (MandrillStatus::Forbidden, "invalid or disallowed CORS origin"))?;
+        let Ok(parsed) = CorsOrigin::new(origin) else {
+            self.env.emit_subsystem_log(
+                effect_otel::Level::DEBUG,
+                "effect_server_web::security",
+                "cors origin rejected",
+            );
+            return Err((MandrillStatus::Forbidden, "invalid or disallowed CORS origin"));
+        };
         let allowed = self.sec.with(|st| {
             let enabled = (st.feature_flags & MANDRILL_WEB_FLAG_CORS) != 0
                 || st.cors_wildcard
@@ -232,6 +270,11 @@ impl WebState {
         if allowed {
             Ok(())
         } else {
+            self.env.emit_subsystem_log(
+                effect_otel::Level::DEBUG,
+                "effect_server_web::security",
+                "cors origin rejected",
+            );
             Err((MandrillStatus::Forbidden, "CORS origin not in allowlist"))
         }
     }
@@ -497,6 +540,10 @@ impl WebState {
 
     /// Load a Vite manifest (`.vite/manifest.json` or `manifest.json`) using `effect::codec!`.
     pub fn load_vite_manifest(&self, static_dir: &str) -> BridgeResult<usize> {
+        let alloc = self
+            .alloc
+            .as_ref()
+            .ok_or((MandrillStatus::SubsystemDisabled, "web partition disabled"))?;
         let dir = Path::new(static_dir);
         let candidate_dot = dir.join(".vite").join("manifest.json");
         let candidate_root = dir.join("manifest.json");
@@ -514,27 +561,32 @@ impl WebState {
         let JsonValue::Object(entries) = val else {
             return Err((MandrillStatus::InvalidArg, "Vite manifest root must be JSON object"));
         };
-        let mut map = BTreeMap::new();
+        let cap = self.env.handle_capacity();
+        self.vite.clear_and_release();
         for (k, v) in entries {
             if let JsonValue::Object(fields) = v
                 && let Some((_, JsonValue::String(file))) =
                     fields.iter().find(|(fk, _)| *fk == "file")
             {
-                let _ = map.insert(k, file.clone());
+                let _ = self.vite.insert_in(
+                    alloc,
+                    cap,
+                    k,
+                    file.clone(),
+                    "Vite manifest regional capacity refused",
+                )?;
             }
         }
-        let count = map.len();
-        self.vite.with(|slot| {
-            *slot = map;
-        });
-        Ok(count)
+        Ok(self.vite.len())
     }
 
     /// Resolve a Vite logical asset key to its hashed output path.
     pub fn resolve_vite_asset(&self, key: &str) -> BridgeResult<String> {
-        self.vite.with(|m| {
-            m.get(key)
-                .cloned()
+        self.vite.with_entries(|entries| {
+            entries
+                .iter()
+                .find(|(k, _)| k == key)
+                .map(|(_, v)| v.clone())
                 .ok_or((MandrillStatus::NotFound, "Vite asset key not found"))
         })
     }
@@ -650,46 +702,52 @@ impl WebRequestHooks for WebState {
         query: Option<&'a str>,
         headers: &'a HeaderMap,
     ) -> Pin<Box<dyn Future<Output = Option<http::Response<Body>>> + Send + 'a>> {
-        Box::pin(async move {
-            if *method == Method::GET
-                && let Some(rep) = self.availability.report_for_standard_path_async(path).await
-            {
-                let mut resp = http::Response::new(Body::from(HttpBytes::from(rep.json)));
-                *resp.status_mut() = StatusCode::from_u16(rep.http_status)
-                    .unwrap_or(StatusCode::SERVICE_UNAVAILABLE);
-                resp.headers_mut()
-                    .insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
-                resp.headers_mut()
-                    .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
-                return Some(resp);
-            }
-            if let Some(rej_hdrs) = self.maintenance.check_http_request(method) {
-                let mut resp = http::Response::new(Body::from(HttpBytes::from_static(
-                    b"Service Unavailable",
-                )));
-                *resp.status_mut() = StatusCode::SERVICE_UNAVAILABLE;
-                resp.headers_mut().insert(
-                    CONTENT_TYPE,
-                    HeaderValue::from_static("text/plain; charset=utf-8"),
-                );
-                for (k, v) in &rej_hdrs {
-                    resp.headers_mut().insert(k.clone(), v.clone());
+        if *method == Method::GET
+            && let Some(action) = self.availability.standard_path_effect(path)
+        {
+            return match action {
+                AvailabilityHookAction::Ready(rep) => {
+                    Box::pin(core::future::ready(Some(build_availability_http_response(rep))))
                 }
-                return Some(resp);
-            }
-            let cache_on = self
-                .sec
-                .with(|st| (st.feature_flags & MANDRILL_WEB_FLAG_OUTPUT_CACHE) != 0);
-            if cache_on
-                && let Some(cached) = self
-                    .output_cache
-                    .lookup_request_async(method, path, query, headers)
-                    .await
-            {
-                return Some(build_cached_http_response(cached));
-            }
-            None
-        })
+                AvailabilityHookAction::Run(eff, frames) => {
+                    let run_fut = effect! {
+                        run_with_frames;
+                        program: eff,
+                        environment: Arc::clone(&self.env),
+                        frames: frames,
+                    };
+                    Box::pin(MapExitFuture {
+                        fut: Box::pin(run_fut),
+                        map: exit_to_availability_response,
+                    })
+                }
+            };
+        }
+        if let Some(rej_hdrs) = self.maintenance.check_http_request(method) {
+            return Box::pin(core::future::ready(Some(build_maintenance_http_response(
+                &rej_hdrs,
+            ))));
+        }
+        let cache_on = self
+            .sec
+            .with(|st| (st.feature_flags & MANDRILL_WEB_FLAG_OUTPUT_CACHE) != 0);
+        if cache_on
+            && let Some((eff, frames)) =
+                self.output_cache
+                    .lookup_request_effect(method, path, query, headers)
+        {
+            let run_fut = effect! {
+                run_with_frames;
+                program: eff,
+                environment: Arc::clone(&self.env),
+                frames: frames,
+            };
+            return Box::pin(MapExitFuture {
+                fut: Box::pin(run_fut),
+                map: exit_to_cached_response,
+            });
+        }
+        Box::pin(core::future::ready(None))
     }
 
     fn postprocess_finite_response<'a>(
@@ -700,55 +758,39 @@ impl WebRequestHooks for WebState {
         content_type: &'a str,
         body: &'a mut HttpBytes,
     ) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
-        Box::pin(async move {
-            let (flags, comp_level) = self.sec.with(|st| (st.feature_flags, st.compression_level));
-            if (flags & MANDRILL_WEB_FLAG_OUTPUT_CACHE) != 0 {
-                let snapshot = CachedHttpResponse {
-                    status: status.as_u16(),
-                    content_type: content_type.to_owned(),
-                    headers: headers.clone(),
-                    body: body.to_vec(),
-                };
-                self.output_cache
-                    .store_response_async(
-                        ctx.method,
-                        ctx.path,
-                        ctx.query,
-                        ctx.req_headers,
-                        &snapshot,
-                    )
-                    .await;
-            }
-            if (flags & MANDRILL_WEB_FLAG_ETAG) != 0
-                && *status == StatusCode::OK
-                && !headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("etag"))
-                && let Ok(etag) = compute_strong_etag(body)
-                && let Ok(etag_str) = format_etag_string(&etag)
-            {
-                headers.push((String::from("ETag"), etag_str));
-                if let Some(inm) = ctx.req_headers.get(IF_NONE_MATCH).and_then(|v| v.to_str().ok())
-                    && if_none_match_matches(inm, &etag).unwrap_or(false)
-                {
-                    *status = StatusCode::NOT_MODIFIED;
-                    *body = HttpBytes::new();
-                }
-            }
-            if (flags & MANDRILL_WEB_FLAG_COMPRESSION) != 0 {
-                ensure_vary_accept_encoding(headers);
-                if *status != StatusCode::NO_CONTENT
-                    && *status != StatusCode::NOT_MODIFIED
-                    && !body.is_empty()
-                    && !headers
-                        .iter()
-                        .any(|(k, _)| k.eq_ignore_ascii_case("content-encoding"))
-                    && accepts_zstd(ctx.req_headers)
-                    && let Ok(compressed) = zstd::bulk::compress(body, comp_level)
-                {
-                    *body = HttpBytes::from(compressed);
-                    headers.push((String::from("Content-Encoding"), String::from("zstd")));
-                }
-            }
-        })
+        let (flags, comp_level) = self.sec.with(|st| (st.feature_flags, st.compression_level));
+        let store_task = if (flags & MANDRILL_WEB_FLAG_OUTPUT_CACHE) != 0 {
+            let snapshot = CachedHttpResponse {
+                status: status.as_u16(),
+                content_type: content_type.to_owned(),
+                headers: headers.clone(),
+                body: body.to_vec(),
+            };
+            self.output_cache.store_response_effect(
+                ctx.method,
+                ctx.path,
+                ctx.query,
+                ctx.req_headers,
+                &snapshot,
+            )
+        } else {
+            None
+        };
+        apply_etag_and_compression(flags, comp_level, ctx.req_headers, status, headers, body);
+        if let Some((eff, frames)) = store_task {
+            let run_fut = effect! {
+                run_with_frames;
+                program: eff,
+                environment: Arc::clone(&self.env),
+                frames: frames,
+            };
+            Box::pin(MapExitFuture {
+                fut: Box::pin(run_fut),
+                map: discard_store_exit,
+            })
+        } else {
+            Box::pin(core::future::ready(()))
+        }
     }
 
     fn apply_response_headers(&self, ctx: &WebResponseContext<'_>, response: &mut http::Response<Body>) {
@@ -814,9 +856,7 @@ unsafe fn build_security_state(cfg: &MandrillWebPolicyConfig) -> BridgeResult<Se
         parts.method_override,
         parts.static_files,
     )?;
-    sec.hsts = parts.hsts;
-    sec.cors = parts.cors;
-    sec.forwarded_from = parts.forwarded_from;
+    attach_transport_policies(&mut sec, parts.hsts, parts.cors, parts.forwarded_from)?;
     Ok(SecurityConfigState {
         feature_flags: cfg.feature_flags,
         security: Some(sec),
@@ -902,7 +942,7 @@ fn assemble_security_via_macro(
     if let Some(mo) = method_override {
         let checked: Security<ServerError, ()> = security! {
             body_limit: body_limit,
-            method_override: mo.clone(),
+            method_override: mo,
         }
         .map_err(|_| {
             (
@@ -920,6 +960,36 @@ fn assemble_security_via_macro(
         sec.static_files = checked.static_files;
     }
     Ok(sec)
+}
+
+fn attach_transport_policies(
+    sec: &mut Security<ServerError, ()>,
+    hsts: Option<HstsPolicy>,
+    cors: Option<CorsPolicy>,
+    forwarded_from: Option<TrustedForwarding>,
+) -> BridgeResult<()> {
+    if let Some(hsts_val) = hsts {
+        let checked: Security<ServerError, ()> = security! { hsts: hsts_val, }
+            .map_err(|_| (MandrillStatus::InvalidConfig, "hsts failed Security::validate"))?;
+        sec.hsts = checked.hsts;
+    }
+    if let Some(cors_val) = cors {
+        let checked: Security<ServerError, ()> = security! { cors: cors_val, }
+            .map_err(|_| (MandrillStatus::InvalidConfig, "cors failed Security::validate"))?;
+        sec.cors = checked.cors;
+    }
+    if let Some(tf_val) = forwarded_from {
+        let checked: Security<ServerError, ()> = security! { forwarded_from: tf_val, }.map_err(
+            |_| {
+                (
+                    MandrillStatus::InvalidConfig,
+                    "forwarded_from failed Security::validate",
+                )
+            },
+        )?;
+        sec.forwarded_from = checked.forwarded_from;
+    }
+    Ok(())
 }
 
 fn build_security_core(
@@ -1394,23 +1464,133 @@ fn resolve_static_mime_via_serve_dir(
     else {
         return String::from("application/octet-stream");
     };
-    let mut svc = assets.native();
-    let Ok(Ok(resp)) = env.block_on_timeout(Duration::from_secs(2), async move {
-        let _ = core::future::poll_fn(|cx| {
-            <_ as Service<http::Request<Body>>>::poll_ready(&mut svc, cx)
-        })
-        .await;
-        Service::call(&mut svc, req).await
-    }) else {
+    let Ok(sleep) = env.prepared_clock.reserve_sleep(Duration::from_secs(2)) else {
         return String::from("application/octet-stream");
     };
-    resp.headers()
-        .get(CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .map_or_else(
-            || String::from("application/octet-stream"),
-            str::to_owned,
+    let mut svc = assets.native();
+    let eff: Effect<Option<String>, MandrillStatus, MandrillRuntimeEnv> = effect_try_future! {
+        once;
+        body: move |cancel| async move {
+            let fut = async move {
+                let _ = core::future::poll_fn(|cx| {
+                    <_ as Service<http::Request<Body>>>::poll_ready(&mut svc, cx)
+                })
+                .await;
+                Service::call(&mut svc, req).await
+            };
+            let resp = await_with_prepared_timeout(fut, sleep, cancel)
+                .await?
+                .map_err(|_| MandrillStatus::IoError)?;
+            Ok(resp
+                .headers()
+                .get(CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_owned))
+        },
+        on_error: core::convert::identity,
+    };
+    match env.block_on_framed(&eff) {
+        Ok(Exit::Success(Some(mime))) => mime,
+        Ok(
+            Exit::Success(None)
+            | Exit::Fail(_)
+            | Exit::Interrupted
+            | Exit::Die(_)
+            | Exit::FinalizationFailed(_),
         )
+        | Err(_) => String::from("application/octet-stream"),
+    }
+}
+
+fn build_availability_http_response(report: AvailabilityReportResult) -> http::Response<Body> {
+    let mut resp = http::Response::new(Body::from(HttpBytes::from(report.json)));
+    *resp.status_mut() =
+        StatusCode::from_u16(report.http_status).unwrap_or(StatusCode::SERVICE_UNAVAILABLE);
+    resp.headers_mut()
+        .insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+    resp.headers_mut()
+        .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    resp
+}
+
+fn build_maintenance_http_response(rej_hdrs: &HeaderMap) -> http::Response<Body> {
+    let mut resp = http::Response::new(Body::from(HttpBytes::from_static(b"Service Unavailable")));
+    *resp.status_mut() = StatusCode::SERVICE_UNAVAILABLE;
+    resp.headers_mut().insert(
+        CONTENT_TYPE,
+        HeaderValue::from_static("text/plain; charset=utf-8"),
+    );
+    for (k, v) in rej_hdrs {
+        resp.headers_mut().insert(k.clone(), v.clone());
+    }
+    resp
+}
+
+fn exit_to_availability_response(
+    exit: Exit<BridgeResult<AvailabilityReportResult>, AvailabilityError>,
+) -> Option<http::Response<Body>> {
+    match exit {
+        Exit::Success(Ok(rep)) => Some(build_availability_http_response(rep)),
+        Exit::Success(Err(_))
+        | Exit::Fail(_)
+        | Exit::Interrupted
+        | Exit::Die(_)
+        | Exit::FinalizationFailed(_) => None,
+    }
+}
+
+fn exit_to_cached_response(
+    exit: Exit<Option<CachedHttpResponse>, OutputCacheError>,
+) -> Option<http::Response<Body>> {
+    match exit {
+        Exit::Success(Some(cached)) => Some(build_cached_http_response(cached)),
+        Exit::Success(None)
+        | Exit::Fail(_)
+        | Exit::Interrupted
+        | Exit::Die(_)
+        | Exit::FinalizationFailed(_) => None,
+    }
+}
+
+fn discard_store_exit(_exit: Exit<(), OutputCacheError>) {}
+
+fn apply_etag_and_compression(
+    flags: u32,
+    comp_level: i32,
+    req_headers: &HeaderMap,
+    status: &mut StatusCode,
+    headers: &mut Vec<(String, String)>,
+    body: &mut HttpBytes,
+) {
+    if (flags & MANDRILL_WEB_FLAG_ETAG) != 0
+        && *status == StatusCode::OK
+        && !headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("etag"))
+        && let Ok(etag) = compute_strong_etag(body)
+        && let Ok(etag_str) = format_etag_string(&etag)
+    {
+        headers.push((String::from("ETag"), etag_str));
+        if let Some(inm) = req_headers.get(IF_NONE_MATCH).and_then(|v| v.to_str().ok())
+            && if_none_match_matches(inm, &etag).unwrap_or(false)
+        {
+            *status = StatusCode::NOT_MODIFIED;
+            *body = HttpBytes::new();
+        }
+    }
+    if (flags & MANDRILL_WEB_FLAG_COMPRESSION) != 0 {
+        ensure_vary_accept_encoding(headers);
+        if *status != StatusCode::NO_CONTENT
+            && *status != StatusCode::NOT_MODIFIED
+            && !body.is_empty()
+            && !headers
+                .iter()
+                .any(|(k, _)| k.eq_ignore_ascii_case("content-encoding"))
+            && accepts_zstd(req_headers)
+            && let Ok(compressed) = zstd::bulk::compress(body, comp_level)
+        {
+            *body = HttpBytes::from(compressed);
+            headers.push((String::from("Content-Encoding"), String::from("zstd")));
+        }
+    }
 }
 
 fn accepts_zstd(headers: &HeaderMap) -> bool {
@@ -1505,10 +1685,12 @@ fn apply_static_byte_range(
             let s = usize::try_from(start).unwrap_or(bytes.len());
             let e = usize::try_from(end_inclusive.saturating_add(1)).unwrap_or(bytes.len());
             let slice = bytes.get(s..e).unwrap_or(&[]).to_vec();
-            headers.push((
-                String::from("Content-Range"),
-                format!("bytes {start}-{end_inclusive}/{total_size}"),
-            ));
+            let mut range_fmt = StackFmt::<64>::new();
+            let _ = memory_write! {
+                into: range_fmt,
+                format: format_args!("bytes {start}-{end_inclusive}/{total_size}"),
+            };
+            headers.push((String::from("Content-Range"), range_fmt.as_str().to_owned()));
             Ok(StaticFileResult {
                 status: 206,
                 total_size,
@@ -1517,7 +1699,12 @@ fn apply_static_byte_range(
             })
         }
         ByteRangeOutcome::Unsatisfiable => {
-            headers.push((String::from("Content-Range"), format!("bytes */{total_size}")));
+            let mut range_fmt = StackFmt::<64>::new();
+            let _ = memory_write! {
+                into: range_fmt,
+                format: format_args!("bytes */{total_size}"),
+            };
+            headers.push((String::from("Content-Range"), range_fmt.as_str().to_owned()));
             Ok(StaticFileResult {
                 status: 416,
                 total_size,
@@ -1675,10 +1862,19 @@ fn validate_safe_rel_path(rel: &str) -> BridgeResult<PathBuf> {
 
 fn format_cache_control(max_age_secs: u32, immutable: bool) -> String {
     if max_age_secs == 0 {
-        String::from("no-cache")
-    } else if immutable {
-        format!("public, max-age={max_age_secs}, immutable")
-    } else {
-        format!("public, max-age={max_age_secs}")
+        return String::from("no-cache");
     }
+    let mut buf = StackFmt::<64>::new();
+    let _ = if immutable {
+        memory_write! {
+            into: buf,
+            format: format_args!("public, max-age={max_age_secs}, immutable"),
+        }
+    } else {
+        memory_write! {
+            into: buf,
+            format: format_args!("public, max-age={max_age_secs}"),
+        }
+    };
+    buf.as_str().to_owned()
 }

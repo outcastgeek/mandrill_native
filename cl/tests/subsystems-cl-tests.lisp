@@ -1376,9 +1376,9 @@
   (%run-bool-workflow
    budget-plist
    (do
-     ;; 1. Opt-in diagnostic EventRing & CL fiber tracing configured from CL (ZERO MER!)
+     ;; 1. Real per-crate Rust runtime logging (`effect_sql::*`) + opt-in EventRing & CL fiber tracing from CL (ZERO MER!)
      (otel:otel-configure-tracing
-      "off,effect::fiber=debug,mandrill_runtime::event_ring=debug"
+      "off,effect_sql=debug,effect::fiber=debug,mandrill_runtime::event_ring=debug"
       True)
      ;; Verify live CL in-flight fiber/task snapshot (`eff:inflight-fibers`) + opt-in `effect::fiber` logs
      (fiber-obs-ok <-
@@ -1419,6 +1419,13 @@
            (sql-logs <- (otel:otel-read-recent-logs))
            (eff:eff-succeed
             (and sql-ok
+                 ;; Real Rust `crates/effect_sql` native tracing logs (not spoofed!)
+                 (eff:str-contains? sql-logs "effect_sql::client")
+                 (eff:str-contains? sql-logs "sql pool client initialized")
+                 (eff:str-contains? sql-logs "effect_sql::kernel")
+                 (eff:str-contains? sql-logs "sql transaction begun")
+                 (eff:str-contains? sql-logs "sql transaction committed")
+                 ;; Opt-in EventRing async in-flight traces
                  (eff:str-contains? sql-logs "mandrill_runtime::event_ring")
                  (eff:str-contains? sql-logs "subsystem=sql")
                  (eff:str-contains? sql-logs "inflight start")

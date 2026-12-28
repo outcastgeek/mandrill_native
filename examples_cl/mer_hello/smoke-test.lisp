@@ -11,7 +11,7 @@
   (:use #:cl)
   (:import-from #:mer-testing
    #:def-smoke-suite #:with-test-app #:test-get! #:test-recent-logs #:test-inflight-ops
-   #:assert-disabled-partitions #:expect-http)
+   #:test-inflight-fibers #:assert-disabled-partitions #:expect-http)
   (:export #:run-hello-smoke))
 (in-package #:mer-hello-smoke)
 
@@ -32,7 +32,8 @@
                  :status 200
                  :body "Hello, world!")
     (let ((logs (test-recent-logs app))
-          (inflight (test-inflight-ops app)))
+          (inflight (test-inflight-ops app))
+          (fibers (test-inflight-fibers app)))
       (assert (search "hello requested for world" logs) ()
               "Expected CL log in test-recent-logs, got: ~S" logs)
       (assert (not (search "mandrill_runtime::event_ring" logs)) ()
@@ -40,7 +41,9 @@
       (assert (not (search "effect::fiber" logs)) ()
               "Quiet default telemetry must not spam effect::fiber debug logs, got: ~S" logs)
       (assert (and (search "ring_depth=" inflight) (search "in_flight=" inflight)) ()
-              "Expected EventRing inflight TSV snapshot, got: ~S" inflight)))
+              "Expected EventRing inflight TSV snapshot, got: ~S" inflight)
+      (assert (and (listp fibers) (plusp (length fibers))) ()
+              "Expected active CL fiber task snapshot via test-inflight-fibers, got: ~S" fibers)))
   (format t "[PASS] examples_cl/mer_hello smoke verification succeeded (HTTP 200 + OTel + 0 leaks)~%")
   (finish-output)
   t)

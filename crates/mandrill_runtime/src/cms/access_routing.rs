@@ -9,16 +9,20 @@ use super::domain::synthetic_request;
 use super::platform::{
     build_definition_services, classify_freshness, parse_route_mode, route_mode_to_cms,
 };
-use super::{CmsState, RegisteredResource, json_obj, write_json_value_to_string};
+use super::{
+    CmsState, RegisteredResource, build_json_string, json_bool_field, json_str_field,
+    json_usize_field,
+};
 use crate::abi::MandrillStatus;
 use crate::cms_abi::{
     MANDRILL_CMS_ROUTE_MODE_DEFAULT, MandrillCmsAccessAction, MandrillCmsAccessCheckRequest,
     MandrillCmsAccessDecision, MandrillCmsAccessDecisionKind, MandrillCmsDashboardFilterRequest,
     MandrillCmsRouteMode, MandrillCmsRouteResolveRequest,
 };
+use crate::event_ring::StackFmt;
 use crate::ffi::{BridgeResult, map_memory_status, read_slice_utf8};
 use crate::runtime::{MandrillRuntimeEnv, MandrillRuntimeInner};
-use effect::{Exit, JsonValue, effect_sync};
+use effect::{Exit, effect_sync, memory_write};
 use effect_cms::access::{
     AccessPrincipal, ManagementAccessPolicyOptions, ManagementAccessRoles, PrincipalAccessOptions,
     PrincipalResolver, new_management_access_policy, principal_has_any_role,
@@ -32,16 +36,20 @@ use effect_cms::definitions::{
 use effect_cms::routing::{resource_mode_title, route_set_for_mode};
 use effect_cms::validation::Bindings;
 use std::collections::BTreeMap;
-use std::fmt::Write as _;
 use std::sync::Arc;
 
-const fn parse_access_action(raw: u32) -> BridgeResult<(MandrillCmsAccessAction, &'static str, bool)> {
+const fn parse_access_action(
+    raw: u32,
+) -> BridgeResult<(MandrillCmsAccessAction, &'static str, bool)> {
     match raw {
         0 => Ok((MandrillCmsAccessAction::View, "view", false)),
         1 => Ok((MandrillCmsAccessAction::Create, "create", true)),
         2 => Ok((MandrillCmsAccessAction::Edit, "edit", true)),
         3 => Ok((MandrillCmsAccessAction::Delete, "delete", true)),
-        _ => Err((MandrillStatus::InvalidArg, "invalid CMS access action discriminant")),
+        _ => Err((
+            MandrillStatus::InvalidArg,
+            "invalid CMS access action discriminant",
+        )),
     }
 }
 
@@ -131,6 +139,12 @@ fn finalize_allowed_decision(
     )
 }
 
+fn format_permission_role(prefix: &str, suffix: &str) -> String {
+    let mut out = String::with_capacity(prefix.len() + 1 + suffix.len());
+    let _ = memory_write! { into: out, format: format_args!("{prefix}:{suffix}"), };
+    out
+}
+
 /// Evaluate CMS resource access strictly via `effect_cms::access::require_managed_principal_access`
 /// plus TOCTOU revision check and constant-time CSRF verification on mutating actions.
 ///
@@ -164,7 +178,7 @@ pub unsafe fn cms_access_check_resource(
     let rule = if rec.permission_prefix.is_empty() {
         principal_has_any_role(&[])
     } else {
-        principal_has_any_role(&[format!("{}:{action_suffix}", rec.permission_prefix)])
+        principal_has_any_role(&[format_permission_role(&rec.permission_prefix, action_suffix)])
     };
     let resolver = make_principal_resolver(is_auth, user_id, perms);
     let syn_req = synthetic_request("/")?;
@@ -198,14 +212,16 @@ pub unsafe fn cms_access_check_resource(
         ));
     }
     if !outcome.proceeds() {
-        let kind_dec = if !is_auth || user_id.trim().is_empty() {
+        let (kind_dec, status) = if !is_auth || user_id.trim().is_empty() {
             (MandrillCmsAccessDecisionKind::Unauthorized, 401)
         } else {
             (MandrillCmsAccessDecisionKind::ForbiddenRbac, 403)
         };
-        return Ok(make_decision(kind_dec.0, kind_dec.1, false, needs_csrf));
+        return Ok(make_decision(kind_dec, status, false, needs_csrf));
     }
-    Ok(finalize_allowed_decision(raw, sub_csrf, exp_csrf, needs_csrf))
+    Ok(finalize_allowed_decision(
+        raw, sub_csrf, exp_csrf, needs_csrf,
+    ))
 }
 
 fn filter_viewable_resources(
@@ -221,7 +237,7 @@ fn filter_viewable_resources(
         if !rec.permission_prefix.is_empty() {
             let _ = role_map.insert(
                 rec.definition.kind.clone(),
-                vec![format!("{}:view", rec.permission_prefix)],
+                vec![format_permission_role(&rec.permission_prefix, "view")],
             );
         }
     }
@@ -239,7 +255,12 @@ fn filter_viewable_resources(
         },
         resolver,
     )
-    .map_err(|_| (MandrillStatus::InternalDefect, "ManagementAccessPolicy build failed"))?;
+    .map_err(|_| {
+        (
+            MandrillStatus::InternalDefect,
+            "ManagementAccessPolicy build failed",
+        )
+    })?;
 
     let syn_req = synthetic_request("/")?;
     let mut visible = Vec::new();
@@ -276,39 +297,34 @@ pub unsafe fn cms_dashboard_filter_resources(
     let perms = unsafe { read_slice_utf8(raw.granted_permissions) }
         .map_err(|st| (st, "invalid granted_permissions"))?;
     let visible = filter_viewable_resources(rt, raw.is_authenticated != 0, user_id, perms)?;
-    let arr: Vec<JsonValue> = visible
-        .into_iter()
-        .map(|rec| {
-            let mut o = BTreeMap::new();
-            let _ = o.insert(
-                "kind".to_owned(),
-                JsonValue::String(rec.definition.kind.as_str().to_owned()),
-            );
-            let _ = o.insert(
-                "singular_label".to_owned(),
-                JsonValue::String(rec.singular_label),
-            );
-            let _ = o.insert(
-                "plural_label".to_owned(),
-                JsonValue::String(rec.plural_label),
-            );
-            let _ = o.insert(
-                "permission_prefix".to_owned(),
-                JsonValue::String(rec.permission_prefix.clone()),
-            );
-            let _ = o.insert(
-                "required_permission".to_owned(),
-                JsonValue::String(format!("{}:view", rec.permission_prefix)),
-            );
-            json_obj(o)
-        })
-        .collect();
-    write_json_value_to_string(&JsonValue::Array(arr))
+    build_json_string(|w| {
+        w.begin_array()?;
+        for rec in &visible {
+            let mut req_perm = StackFmt::<128>::new();
+            let _ = memory_write! {
+                into: req_perm,
+                format: format_args!("{}:view", rec.permission_prefix),
+            };
+            w.begin_object()?;
+            json_str_field(w, "kind", rec.definition.kind.as_str())?;
+            json_str_field(w, "singular_label", &rec.singular_label)?;
+            json_str_field(w, "plural_label", &rec.plural_label)?;
+            json_str_field(w, "permission_prefix", &rec.permission_prefix)?;
+            json_str_field(w, "required_permission", req_perm.as_str())?;
+            w.end_object()?;
+        }
+        w.end_array()
+    })
+}
+
+fn join_path_segment(prefix: &str, tail: &str) -> String {
+    let mut out = String::with_capacity(prefix.len() + 1 + tail.len());
+    let _ = memory_write! { into: out, format: format_args!("{prefix}/{tail}"), };
+    out
 }
 
 fn ensure_dashboard_routes(def: &mut ResourceDefinition, base: &str) {
-    let kind = def.kind.as_str();
-    let res_base = format!("{base}/{kind}");
+    let res_base = join_path_segment(base, def.kind.as_str());
     if def.management_routes.dashboard.trim().is_empty() {
         def.management_routes.dashboard.clone_from(&res_base);
     }
@@ -319,52 +335,48 @@ fn ensure_dashboard_routes(def: &mut ResourceDefinition, base: &str) {
 
 fn serialize_dashboard_summary(
     cms: &CmsState,
-    cards: Vec<effect_cms::dashboards::DashboardCardVM>,
-    perm_map: &BTreeMap<String, String>,
+    cards: &[effect_cms::dashboards::DashboardCardVM],
+    visible: &[RegisteredResource],
     locale: &str,
     is_auth: bool,
     total_registered: usize,
-    freshness_check: Option<String>,
+    freshness_check: Option<&str>,
 ) -> BridgeResult<String> {
-    let cards_json: Vec<JsonValue> = cards
-        .into_iter()
-        .map(|card| {
-            let kind_str = card.kind.as_str().to_owned();
-            let prefix = perm_map.get(&kind_str).cloned().unwrap_or_default();
-            let mut o = BTreeMap::new();
-            let _ = o.insert("kind".to_owned(), JsonValue::String(kind_str));
-            let _ = o.insert(
-                "title".to_owned(),
-                JsonValue::String(cms.translate(locale, &card.title)),
-            );
-            let _ = o.insert(
-                "description".to_owned(),
-                JsonValue::String(cms.translate(locale, &card.description)),
-            );
-            let _ = o.insert("href".to_owned(), JsonValue::String(card.href));
-            let _ = o.insert("permission_prefix".to_owned(), JsonValue::String(prefix.clone()));
-            let _ = o.insert(
-                "required_permission".to_owned(),
-                JsonValue::String(format!("{prefix}:view")),
-            );
-            json_obj(o)
-        })
-        .collect();
-    let mut root = BTreeMap::new();
-    let _ = root.insert("authenticated".to_owned(), JsonValue::Bool(is_auth));
-    let _ = root.insert(
-        "total_registered".to_owned(),
-        JsonValue::from(i64::try_from(total_registered).unwrap_or(i64::MAX)),
-    );
-    let _ = root.insert(
-        "visible_count".to_owned(),
-        JsonValue::from(i64::try_from(cards_json.len()).unwrap_or(i64::MAX)),
-    );
-    if let Some(freshness) = freshness_check {
-        let _ = root.insert("freshness_check".to_owned(), JsonValue::String(freshness));
-    }
-    let _ = root.insert("cards".to_owned(), JsonValue::Array(cards_json));
-    write_json_value_to_string(&json_obj(root))
+    build_json_string(|w| {
+        w.begin_object()?;
+        json_bool_field(w, "authenticated", is_auth)?;
+        json_usize_field(w, "total_registered", total_registered)?;
+        json_usize_field(w, "visible_count", cards.len())?;
+        if let Some(freshness) = freshness_check {
+            json_str_field(w, "freshness_check", freshness)?;
+        }
+        w.property("cards")?;
+        w.begin_array()?;
+        for card in cards {
+            let kind_str = card.kind.as_str();
+            let prefix = visible
+                .iter()
+                .find(|r| r.definition.kind.as_str() == kind_str)
+                .map_or("", |r| r.permission_prefix.as_str());
+            let mut req_perm = StackFmt::<128>::new();
+            let _ = memory_write! {
+                into: req_perm,
+                format: format_args!("{prefix}:view"),
+            };
+            let title = cms.translate(locale, &card.title);
+            let desc = cms.translate(locale, &card.description);
+            w.begin_object()?;
+            json_str_field(w, "kind", kind_str)?;
+            json_str_field(w, "title", &title)?;
+            json_str_field(w, "description", &desc)?;
+            json_str_field(w, "href", &card.href)?;
+            json_str_field(w, "permission_prefix", prefix)?;
+            json_str_field(w, "required_permission", req_perm.as_str())?;
+            w.end_object()?;
+        }
+        w.end_array()?;
+        w.end_object()
+    })
 }
 
 /// Build an RBAC-filtered dashboard summary via `effect_cms::dashboards::DashboardService::cards`
@@ -396,11 +408,9 @@ pub unsafe fn cms_dashboard_summary(
     let base_trimmed = base.trim_end_matches('/');
 
     let mut defs_for_service: Vec<ResourceDefinition> = Vec::with_capacity(visible.len());
-    let mut perm_map: BTreeMap<String, String> = BTreeMap::new();
     for rec in &visible {
         let mut d = rec.definition.clone();
         ensure_dashboard_routes(&mut d, base_trimmed);
-        let _ = perm_map.insert(d.kind.as_str().to_owned(), rec.permission_prefix.clone());
         defs_for_service.push(d);
     }
     let services = build_definition_services(
@@ -425,18 +435,22 @@ pub unsafe fn cms_dashboard_summary(
     };
     let freshness_check = if raw.now_unix_secs > 0 {
         let policy = cfg.freshness_policy()?;
-        Some(classify_freshness(raw.now_unix_secs, raw.now_unix_secs, policy)?)
+        Some(classify_freshness(
+            raw.now_unix_secs,
+            raw.now_unix_secs,
+            policy,
+        )?)
     } else {
         None
     };
     serialize_dashboard_summary(
         &rt.cms,
-        cards,
-        &perm_map,
+        &cards,
+        &visible,
         locale,
         is_auth,
         total_registered,
-        freshness_check,
+        freshness_check.as_deref(),
     )
 }
 
@@ -452,7 +466,8 @@ pub fn encode_rfc3986_id_segment(raw: &str) -> BridgeResult<String> {
             "record_id must not be a dot path-traversal segment",
         ));
     }
-    for &b in raw.as_bytes() {
+    let bytes = raw.as_bytes();
+    for &b in bytes {
         if b == 0 || b == b'/' || b == b'\\' {
             return Err((
                 MandrillStatus::InvalidArg,
@@ -460,20 +475,24 @@ pub fn encode_rfc3986_id_segment(raw: &str) -> BridgeResult<String> {
             ));
         }
     }
-    let lower = raw.to_ascii_lowercase();
-    if lower.contains("%2f") || lower.contains("%5c") || lower.contains("%00") {
-        return Err((
-            MandrillStatus::InvalidArg,
-            "record_id must not contain percent-encoded slash, backslash, or NUL",
-        ));
+    for win in bytes.windows(3) {
+        if matches!(
+            win,
+            [b'%', b'2', b'f' | b'F'] | [b'%', b'5', b'c' | b'C'] | [b'%', b'0', b'0']
+        ) {
+            return Err((
+                MandrillStatus::InvalidArg,
+                "record_id must not contain percent-encoded slash, backslash, or NUL",
+            ));
+        }
     }
-    let mut out = String::with_capacity(raw.len());
-    for &b in raw.as_bytes() {
+    let mut out = String::with_capacity(bytes.len());
+    for &b in bytes {
         let is_unreserved = b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~');
         if is_unreserved {
             out.push(char::from(b));
         } else {
-            let _ = write!(out, "%{b:02X}");
+            let _ = memory_write! { into: out, format: format_args!("%{b:02X}"), };
         }
     }
     Ok(out)
@@ -486,7 +505,7 @@ fn fill_default_route_set(
     unified: bool,
     encoded_id: &str,
 ) -> ResourceRouteSet {
-    let prefix = format!("{base}/{kind}");
+    let prefix = join_path_segment(base, kind);
     let id_seg = if encoded_id.is_empty() {
         "{id}"
     } else {
@@ -503,31 +522,34 @@ fn fill_default_route_set(
     let list = if unified {
         dashboard.clone()
     } else {
-        pick(&set.list, format!("{prefix}/list"))
+        pick(&set.list, join_path_segment(&prefix, "list"))
     };
+    let detail_fallback = join_path_segment(&prefix, id_seg);
+    let edit_fallback = join_path_segment(&detail_fallback, "edit");
+    let delete_fallback = join_path_segment(&detail_fallback, "delete");
     ResourceRouteSet {
         dashboard,
         list,
-        detail: pick(&set.detail, format!("{prefix}/{id_seg}")),
-        new: pick(&set.new, format!("{prefix}/new")),
-        new_post: pick(&set.new_post, prefix.clone()),
-        edit: pick(&set.edit, format!("{prefix}/{id_seg}/edit")),
-        edit_post: pick(&set.edit_post, format!("{prefix}/{id_seg}")),
-        delete: pick(&set.delete, format!("{prefix}/{id_seg}/delete")),
+        detail: pick(&set.detail, detail_fallback.clone()),
+        new: pick(&set.new, join_path_segment(&prefix, "new")),
+        new_post: pick(&set.new_post, prefix),
+        edit: pick(&set.edit, edit_fallback),
+        edit_post: pick(&set.edit_post, detail_fallback),
+        delete: pick(&set.delete, delete_fallback),
         aux: set.aux.clone(),
     }
 }
 
-fn pick_surface_path(routes: &ResourceRouteSet, surface: &str) -> String {
+fn pick_surface_path<'a>(routes: &'a ResourceRouteSet, surface: &str) -> &'a str {
     match surface {
-        "dashboard" => routes.dashboard.clone(),
-        "detail" => routes.detail.clone(),
-        "new" => routes.new.clone(),
-        "new-post" | "new_post" => routes.new_post.clone(),
-        "edit" => routes.edit.clone(),
-        "edit-post" | "edit_post" => routes.edit_post.clone(),
-        "delete" => routes.delete.clone(),
-        _ => routes.list.clone(),
+        "dashboard" => &routes.dashboard,
+        "detail" => &routes.detail,
+        "new" => &routes.new,
+        "new-post" | "new_post" => &routes.new_post,
+        "edit" => &routes.edit,
+        "edit-post" | "edit_post" => &routes.edit_post,
+        "delete" => &routes.delete,
+        _ => &routes.list,
     }
 }
 
@@ -535,30 +557,29 @@ fn serialize_resolved_route_set(
     kind: &str,
     unified: bool,
     surface: &str,
-    selected: ResourceRouteSet,
-    resolved_path: String,
-    encoded_id: String,
-    title: String,
+    selected: &ResourceRouteSet,
+    resolved_path: &str,
+    encoded_id: &str,
+    title: &str,
 ) -> BridgeResult<String> {
-    let mut out = BTreeMap::new();
-    let _ = out.insert("kind".to_owned(), JsonValue::String(kind.to_owned()));
-    let _ = out.insert(
-        "route_mode".to_owned(),
-        JsonValue::String(if unified { "unified" } else { "split" }.to_owned()),
-    );
-    let _ = out.insert("surface".to_owned(), JsonValue::String(surface.to_owned()));
-    let _ = out.insert("dashboard".to_owned(), JsonValue::String(selected.dashboard));
-    let _ = out.insert("list".to_owned(), JsonValue::String(selected.list));
-    let _ = out.insert("detail".to_owned(), JsonValue::String(selected.detail));
-    let _ = out.insert("new".to_owned(), JsonValue::String(selected.new));
-    let _ = out.insert("new_post".to_owned(), JsonValue::String(selected.new_post));
-    let _ = out.insert("edit".to_owned(), JsonValue::String(selected.edit));
-    let _ = out.insert("edit_post".to_owned(), JsonValue::String(selected.edit_post));
-    let _ = out.insert("delete".to_owned(), JsonValue::String(selected.delete));
-    let _ = out.insert("resolved_path".to_owned(), JsonValue::String(resolved_path));
-    let _ = out.insert("encoded_id".to_owned(), JsonValue::String(encoded_id));
-    let _ = out.insert("title".to_owned(), JsonValue::String(title));
-    write_json_value_to_string(&json_obj(out))
+    build_json_string(|w| {
+        w.begin_object()?;
+        json_str_field(w, "kind", kind)?;
+        json_str_field(w, "route_mode", if unified { "unified" } else { "split" })?;
+        json_str_field(w, "surface", surface)?;
+        json_str_field(w, "dashboard", &selected.dashboard)?;
+        json_str_field(w, "list", &selected.list)?;
+        json_str_field(w, "detail", &selected.detail)?;
+        json_str_field(w, "new", &selected.new)?;
+        json_str_field(w, "new_post", &selected.new_post)?;
+        json_str_field(w, "edit", &selected.edit)?;
+        json_str_field(w, "edit_post", &selected.edit_post)?;
+        json_str_field(w, "delete", &selected.delete)?;
+        json_str_field(w, "resolved_path", resolved_path)?;
+        json_str_field(w, "encoded_id", encoded_id)?;
+        json_str_field(w, "title", title)?;
+        w.end_object()
+    })
 }
 
 /// Resolve `ResourceRouteSet` for a registered resource honoring unified vs split route mode
@@ -613,7 +634,11 @@ pub unsafe fn cms_route_set_resolve(
     def.public_routes = fill_default_route_set(&def.public_routes, "", kind, false, &encoded_id);
 
     let surface = if surface_raw.trim().is_empty() {
-        if raw.manage_view != 0 { "manage" } else { "list" }
+        if raw.manage_view != 0 {
+            "manage"
+        } else {
+            "list"
+        }
     } else {
         surface_raw.trim()
     };
@@ -627,8 +652,16 @@ pub unsafe fn cms_route_set_resolve(
     let syn_req = synthetic_request(if resolved_path.is_empty() {
         "/"
     } else {
-        &resolved_path
+        resolved_path
     })?;
     let title = cms.translate(locale, &resource_mode_title(&syn_req, &def, &view_mode, None));
-    serialize_resolved_route_set(kind, unified, surface, selected, resolved_path, encoded_id, title)
+    serialize_resolved_route_set(
+        kind,
+        unified,
+        surface,
+        &selected,
+        resolved_path,
+        &encoded_id,
+        &title,
+    )
 }

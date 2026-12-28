@@ -8,14 +8,14 @@ use crate::engines_a_abi::MandrillStmConfig;
 use crate::ffi::{BridgeResult, map_defect_status, map_memory_status};
 use crate::memory::BASE_ALIGNMENT;
 use crate::runtime::{MandrillRuntimeEnv, MandrillRuntimeInner};
-use effect::memory::{Memory, MetadataLock, RegionId};
+use effect::memory::{FixedIndex, FixedVector, Memory, MetadataLock, RegionId};
 use effect::transactional::{
     HasTransactionDomain, PreparedTransactionCapacity, PreparedTxQueue, PreparedTxQueueCapacity,
     PreparedTxQueueStorage, PreparedTxRef, PreparedTxValue, PreparedTxValuePool, Transaction,
     TransactionDomain, TransactionDomainError, TransactionError, TransactionPolicy, TxValue,
 };
 use effect::{Exit, effect_provide_some, transaction};
-use std::collections::BTreeMap;
+use effect_server::partition_demand::fixed_index_demand;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -31,6 +31,9 @@ pub struct VersionedBytes {
 }
 
 impl TxValue for VersionedBytes {}
+
+type StmReadTxList =
+    Option<FixedVector<'static, (Transaction<PreparedTxValue<VersionedBytes>, MandrillStatus>, u64)>>;
 
 struct StmEnv(Arc<TransactionDomain>);
 
@@ -149,7 +152,7 @@ const fn map_tx_error(err: &TransactionError<MandrillStatus>) -> MandrillStatus 
 ///
 /// Field declaration order guarantees every regional handle drops BEFORE `_memory`.
 pub struct StmHandle {
-    refs: MetadataLock<BTreeMap<u64, PreparedTxRef<VersionedBytes>>>,
+    refs: MetadataLock<FixedIndex<'static, u64, PreparedTxRef<VersionedBytes>>>,
     queue: PreparedTxQueue<Vec<u8>>,
     value_pool: PreparedTxValuePool<VersionedBytes>,
     domain: Arc<TransactionDomain>,
@@ -186,10 +189,22 @@ impl StmHandle {
             .saturating_add(cfg.queue_cap.items.get())
             .saturating_add(cfg.queue_cap.snapshots.get().saturating_mul(2))
             .saturating_add(64);
-        let demand = exact_payload_demand(payload, allocs, BASE_ALIGNMENT).map_err(map_mem)?;
+        let refs_demand =
+            fixed_index_demand::<u64, PreparedTxRef<VersionedBytes>>(cfg.value_slots.get())
+                .map_err(map_mem)?;
+        let demand = exact_payload_demand(payload, allocs, BASE_ALIGNMENT)
+            .and_then(|d| d.checked_add(refs_demand))
+            .map_err(map_mem)?;
         let prepared =
             prepare_engine_region(alloc, STM_REGION, demand, "STM region preparation refused")?;
         let reserved_bytes = u64::try_from(prepared.report().reserved.get()).unwrap_or(u64::MAX);
+        let refs = FixedIndex::prepare(
+            prepared
+                .allocator(STM_REGION)
+                .map_err(|e| (map_memory_status(e), "STM refs allocator refused"))?,
+            cfg.value_slots.get(),
+        )
+        .map_err(|e| (map_memory_status(e), "STM refs FixedIndex prepare refused"))?;
         let domain = transaction! {
             prepare_domain;
             memory: &prepared,
@@ -207,7 +222,7 @@ impl StmHandle {
             .map_err(|e| (map_domain_error(e), "STM PreparedTxQueue creation refused"))?;
         let memory = prepared.seal();
         Ok(Self {
-            refs: MetadataLock::new(BTreeMap::new()),
+            refs: MetadataLock::new(refs),
             queue,
             value_pool,
             domain: Arc::new(domain),
@@ -216,6 +231,11 @@ impl StmHandle {
             reserved_bytes,
             _memory: memory,
         })
+    }
+
+    /// Clear all retained ref entries before releasing regional memory.
+    pub(crate) fn close(&self) {
+        self.refs.with(FixedIndex::clear);
     }
 
     #[must_use]
@@ -270,10 +290,14 @@ impl StmHandle {
             )
             .map_err(|e| (map_domain_error(e), "STM ref creation refused"))?;
         let id = self.next_ref_id.fetch_add(1, Ordering::Relaxed);
-        self.refs.with(|map| {
-            map.insert(id, cell);
-        });
-        Ok(id)
+        let inserted = self.refs.with(|map| map.insert(id, cell));
+        match inserted {
+            Ok(_) => Ok(id),
+            Err((_, dropped)) => {
+                drop(dropped);
+                Err((MandrillStatus::NoSlot, "STM ref table capacity exhausted"))
+            }
+        }
     }
 
     /// Atomically read `(version, bytes)` from a registered `PreparedTxRef`.
@@ -291,20 +315,43 @@ impl StmHandle {
         self.run_tx(rt, &tx, "STM ref_get failed")
     }
 
-    /// Atomically validate every `(ref_id, expected_ver)` read and commit all staged writes.
-    pub(crate) fn tx_commit(
+    fn prepare_read_txs(
         &self,
         rt: &MandrillRuntimeInner,
         reads: &[(u64, u64)],
-        writes: &[(u64, Vec<u8>)],
-    ) -> BridgeResult<bool> {
-        let mut read_txs: Vec<(Transaction<PreparedTxValue<VersionedBytes>, MandrillStatus>, u64)> =
-            Vec::with_capacity(reads.len());
+    ) -> BridgeResult<StmReadTxList> {
+        if reads.is_empty() {
+            return Ok(None);
+        }
+        let alloc = crate::memory::clone_region_alloc(
+            &rt.engines_a.alloc,
+            "STM tx_commit read allocator clone refused",
+        )?;
+        let mut read_txs = FixedVector::prepare(alloc, reads.len())
+            .map_err(|e| (map_memory_status(e), "STM tx_commit read vector refused"))?;
         for &(ref_id, expected_ver) in reads {
             let cell = self.clone_ref(ref_id)?;
-            read_txs.push((cell.read::<MandrillStatus>(), expected_ver));
+            read_txs
+                .push((cell.read::<MandrillStatus>(), expected_ver))
+                .map_err(|_| (MandrillStatus::NoSlot, "STM tx_commit read vector full"))?;
         }
-        let mut write_txs: Vec<Transaction<(), MandrillStatus>> = Vec::with_capacity(writes.len());
+        Ok(Some(read_txs))
+    }
+
+    fn prepare_write_txs(
+        &self,
+        rt: &MandrillRuntimeInner,
+        writes: &[(u64, Vec<u8>)],
+    ) -> BridgeResult<Option<FixedVector<'static, Transaction<(), MandrillStatus>>>> {
+        if writes.is_empty() {
+            return Ok(None);
+        }
+        let alloc = crate::memory::clone_region_alloc(
+            &rt.engines_a.alloc,
+            "STM tx_commit write allocator clone refused",
+        )?;
+        let mut write_txs = FixedVector::prepare(alloc, writes.len())
+            .map_err(|e| (map_memory_status(e), "STM tx_commit write vector refused"))?;
         for (ref_id, payload) in writes {
             let cell = self.clone_ref(*ref_id)?;
             let next_data = payload.clone();
@@ -323,16 +370,30 @@ impl StmHandle {
                     ))
                 })
                 .map_err(|e| (map_memory_status(e), "STM tx write prepare refused"))?;
-            write_txs.push(update_tx);
+            write_txs
+                .push(update_tx)
+                .map_err(|_| (MandrillStatus::NoSlot, "STM tx_commit write vector full"))?;
         }
+        Ok(Some(write_txs))
+    }
+
+    /// Atomically validate every `(ref_id, expected_ver)` read and commit all staged writes.
+    pub(crate) fn tx_commit(
+        &self,
+        rt: &MandrillRuntimeInner,
+        reads: &[(u64, u64)],
+        writes: &[(u64, Vec<u8>)],
+    ) -> BridgeResult<bool> {
+        let read_txs = self.prepare_read_txs(rt, reads)?;
+        let write_txs = self.prepare_write_txs(rt, writes)?;
         let tx: Transaction<bool, MandrillStatus> = transaction! {
-            for (read_tx, expected_ver) in &read_txs {
+            for (read_tx, expected_ver) in read_txs.as_ref().map_or(&[][..], FixedVector::as_slice) {
                 let current = read_tx.clone()?;
                 if current.ver != *expected_ver {
                     return false;
                 }
             }
-            for write_tx in &write_txs {
+            for write_tx in write_txs.as_ref().map_or(&[][..], FixedVector::as_slice) {
                 write_tx.clone()?;
             }
             true
