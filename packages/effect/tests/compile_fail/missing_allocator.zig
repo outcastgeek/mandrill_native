@@ -1,12 +1,8 @@
 const fx = @import("effect");
-const P = fx.Effect(u16, u32, void);
-fn body(_: u16) P {
-    return P.succeed(3);
-}
-fn release(_: u16, _: fx.PrimaryOutcome(u32)) fx.Effect(void, u32, void) {
-    return .succeed({});
-}
+const Env = struct { dummy: u8 };
+const P = fx.Effect(u16, u32, Env);
 pub fn main() void {
-    const program = comptime P.succeed(3).acquireRelease(body, release);
+    const env: Env = .{ .dummy = 1 };
+    const program = P.fromOwnedOutcome(&env, .{ .success = 3 });
     _ = program;
 }

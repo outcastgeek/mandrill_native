@@ -1,22 +1,17 @@
-const std = @import("std");
 const fx = @import("effect");
 const p = fx.dsl.program;
 const E = enum { expected };
-const R = struct { allocator: std.mem.Allocator, io: std.Io };
-const P = fx.Effect(u32, E, R);
-fn first(_: *const R) P {
-    return P.succeed(1);
+const Other = enum { other };
+const R = void;
+fn fallible(_: anytype) error{Boom}!u32 {
+    return 1;
 }
-fn next(value: *const u32, _: *const R) P {
-    return P.succeed(value.* + 1);
+fn wrongErr(_: error{Boom}) Other {
+    return .other;
 }
-fn always(_: *const R) bool {
-    return true;
-}
-const WrongE = enum { other };
-fn other(_: *const R) fx.Effect(u32, WrongE, R) {
-    return fx.Effect(u32, WrongE, R).succeed(2);
-}
+const Prog = p.compile(void, E, R, .{
+    p.tryStep("answer", .{ .run = fallible, .on_error = wrongErr }),
+});
 pub fn main() void {
-    _ = p.build(E, R, .{p.branch("answer", .{}, always, first, other)});
+    _ = Prog;
 }

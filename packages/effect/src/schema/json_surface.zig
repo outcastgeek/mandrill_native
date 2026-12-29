@@ -1,7 +1,7 @@
 //! Explicit, independent input, preparation, issue and output budgets.
 const std = @import("std");
-const outcomes = @import("../outcome.zig");
-const effects = @import("../effect.zig");
+const outcomes = @import("../core/outcome.zig");
+const effects = @import("../core/effect.zig");
 const Issue = @import("schema_issue.zig").Issue;
 const structural = @import("internal/structural.zig");
 const writer = @import("json_writer.zig");
@@ -64,7 +64,7 @@ pub fn inspect(env: anytype, value: *const std.json.Value, limits: writer.Limits
                 var issue = checked.fail;
                 issue.prependIndex(index) catch {
                     issue.deinit();
-                    return .{ .die = outcomes.Defect.out_of_memory };
+                    return .{ .die = outcomes.Defect.out_of_memory("json_surface issue path allocation failed") };
                 };
                 return .{ .fail = issue };
             }
@@ -80,7 +80,7 @@ pub fn inspect(env: anytype, value: *const std.json.Value, limits: writer.Limits
                     var issue = checked.fail;
                     issue.prependField(item.key_ptr.*) catch {
                         issue.deinit();
-                        return .{ .die = outcomes.Defect.out_of_memory };
+                        return .{ .die = outcomes.Defect.out_of_memory("json_surface issue path allocation failed") };
                     };
                     return .{ .fail = issue };
                 }
@@ -266,20 +266,21 @@ pub fn WithLimits(comptime C: type, comptime select: anytype) type {
                 const ready = prepare(env, policy);
                 if (ready != .success) return outcomes.castFailure(outcomes.OwnedSlice(u8), ready);
             }
-            var output = writer.Writer.init(env, limits);
+            var output = writer.Writer.init(env, limits) catch return .{ .die = outcomes.Defect.out_of_memory("json_surface encode requires R.memory and work_region") };
             defer output.deinit();
             if (comptime supports_direct_writer) {
                 const encoded = C.writeJson(env, value, &output);
                 if (encoded != .success) return outcomes.castFailure(outcomes.OwnedSlice(u8), encoded);
             } else {
-                var arena = std.heap.ArenaAllocator.init(env.allocator);
-                defer arena.deinit();
-                var traversal: structural.EncodeState = .{ .scratch = arena.allocator(), .maximum_depth = if (bounded_input) policy.schema.max_depth else null };
+                const scratch = structural.scratchAllocator(env) orelse return .{ .die = outcomes.Defect.out_of_memory("json_surface encode requires R.memory/work_region or R.scratch") };
+                var tracked = structural.TrackedScratch.init(scratch);
+                defer tracked.deinit();
+                var traversal: structural.EncodeState = .{ .scratch = tracked.allocator(), .maximum_depth = if (bounded_input) policy.schema.max_depth else null };
                 const encoded = C.encodeWithin(env, value, &traversal);
                 if (encoded != .success) return outcomes.castFailure(outcomes.OwnedSlice(u8), encoded);
                 output.json(&encoded.success) catch |problem| return writer.failureWith(env, .encode, problem, &output);
             }
-            return .{ .success = output.finish() catch return .{ .die = outcomes.Defect.out_of_memory } };
+            return .{ .success = output.finish() catch return .{ .die = outcomes.Defect.out_of_memory("json_surface finish allocation failed") } };
         }
         /// Lazy encoding adapter; borrow the value until join and release successful bytes with deinit.
         pub fn encodeBytes(value: *const Decoded) effects.Effect(outcomes.OwnedSlice(u8), Issue, R) {

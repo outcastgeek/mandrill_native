@@ -1,6 +1,6 @@
 const std = @import("std");
 const fx = @import("effect");
-const Env = struct { allocator: std.mem.Allocator };
+const Env = struct { memory: fx.memory.Memory, work_region: fx.memory.RegionId = fx.memory.RegionId.named("work") };
 const P = fx.Effect(u16, u16, Env);
 
 fn wrong(_: u16) fx.Effect(u16, u32, Env) {
@@ -8,7 +8,7 @@ fn wrong(_: u16) fx.Effect(u16, u32, Env) {
 }
 
 pub fn main() void {
-    const env: Env = .{ .allocator = std.heap.page_allocator };
+    const env: Env = .{ .memory = undefined };
     var source = P.succeed(7);
-    _ = source.flatMapOwned(&env, wrong);
+    _ = source.flatMapOwned(&env, u16, wrong);
 }

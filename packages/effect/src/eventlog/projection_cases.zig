@@ -1,8 +1,9 @@
 //! Typed cases derive native handlers, decoder associations and pure folds
 //! from the same definitions. Native replay remains the cursor authority.
 const std = @import("std");
-const effects = @import("../effect.zig");
-const outcomes = @import("../outcome.zig");
+const effects = @import("../core/effect.zig");
+const outcomes = @import("../core/outcome.zig");
+const provision = @import("../core/provision.zig");
 const events = @import("event.zig");
 const journal = @import("event_journal.zig");
 const projections = @import("projection.zig");
@@ -140,14 +141,14 @@ pub fn projection(comptime supplied: anytype) type {
                 described.* = undefined;
                 return moved;
             }
-            if (comptime Source.Environment == void) return described.provideSomeAllocated(env.allocator, R, struct {
+            if (comptime Source.Environment == void) return provision.provideSomeOwned(described, R, env, struct {
                 fn project(_: *const R) *const void {
                     return &{};
                 }
             }.project);
             const CaseType = caseFor(handler, cases);
             if (comptime @TypeOf(CaseType.decoder_environment) == @TypeOf(null)) @compileError("event case needs an explicit directional environment projection in caseWith");
-            return described.provideSomeAllocated(env.allocator, R, CaseType.decoder_environment);
+            return provision.provideSomeOwned(described, R, env, CaseType.decoder_environment);
         }
         fn decodeEffect(comptime handler: anytype, env: *const R, bytes: []const u8) effects.Effect(payloadOwner(handler), Issue, R) {
             const D = @TypeOf(handler).EventDefinition;
@@ -183,7 +184,7 @@ pub fn projection(comptime supplied: anytype) type {
                     }.identity);
                 }
             }.document);
-            return parsing.flatMapOwned(env, struct {
+            return parsing.flatMapOwned(env, payloadOwner(handler), struct {
                 fn parsed(document: Document, current: *const R) Out {
                     var seed = effects.Effect(void, Issue, R).succeed({});
                     return seed.flatMapCapturedOwned(current, payloadOwner(handler), document, struct {

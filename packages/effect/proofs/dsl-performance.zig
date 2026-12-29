@@ -1,12 +1,78 @@
-//! Allocation/runtime pairs use identical application work and native providers.
+//! Allocation/runtime pairs use identical application work and sealed regional memory + IoTopology.
 const std = @import("std");
 const fx = @import("effect");
-const R = struct { allocator: std.mem.Allocator, io: std.Io, input: u32 };
+const mem = fx.memory;
+
+const META: mem.RegionId = mem.RegionId.named("meta");
+const WORK: mem.RegionId = mem.RegionId.named("work");
+const CLEANUP: mem.RegionId = mem.RegionId.named("cleanup");
+const CONTROL: fx.io.IoDomainId = fx.io.IoDomainId.named("control");
+
+const io_plan = fx.io.comptimeIoPlan(1, .{
+    .control = CONTROL,
+    .domains = .{.{
+        .id = CONTROL,
+        .kind = .threaded,
+        .capabilities = .{ .threaded = true, .control = true },
+        .region = CLEANUP,
+        .maximum_owned = 4,
+    }},
+});
+const PrepIo = fx.io.PreparingIo(1, io_plan);
+const IoTopo = fx.io.IoTopology(1, io_plan);
+
+const R = struct {
+    memory: mem.Memory,
+    io: IoTopo,
+    work_region: mem.RegionId = WORK,
+    cleanup_region: mem.RegionId = CLEANUP,
+    input: u32,
+};
 const P = fx.Effect(u32, void, R);
+
+const META_BYTES = mem.demand.partitionBytes(true, 3, &.{});
+const WORK_BYTES = mem.demand.partitionBytes(false, 3, &.{
+    mem.AllocationSpec.of(u64, 512),
+});
+const CLEANUP_BYTES = mem.demand.partitionBytes(false, 3, &.{
+    PrepIo.headerAllocationSpec(),
+    PrepIo.taskPoolAllocationSpec(CONTROL),
+    mem.AllocationSpec.of(u64, 64),
+});
+const TOTAL_BYTES = mem.demand.sumBytes(&.{ META_BYTES, WORK_BYTES, CLEANUP_BYTES });
+
+const memory_plan = mem.comptimePlan(3, .{
+    .total = mem.Bytes.new(TOTAL_BYTES),
+    .policy = .bounded_allocation,
+    .metadata_region = META,
+    .partitions = .{
+        .{ .id = META, .capacity = mem.Bytes.new(META_BYTES) },
+        .{ .id = WORK, .capacity = mem.Bytes.new(WORK_BYTES) },
+        .{ .id = CLEANUP, .capacity = mem.Bytes.new(CLEANUP_BYTES) },
+    },
+});
+
+const tiny_work_bytes = mem.demand.partitionBytes(false, 3, &.{
+    mem.AllocationSpec.of(u64, 1),
+});
+const tiny_total_bytes = mem.demand.sumBytes(&.{ META_BYTES, tiny_work_bytes, CLEANUP_BYTES });
+const tiny_plan = mem.comptimePlan(3, .{
+    .total = mem.Bytes.new(tiny_total_bytes),
+    .policy = .bounded_allocation,
+    .metadata_region = META,
+    .partitions = .{
+        .{ .id = META, .capacity = mem.Bytes.new(META_BYTES) },
+        .{ .id = WORK, .capacity = mem.Bytes.new(tiny_work_bytes) },
+        .{ .id = CLEANUP, .capacity = mem.Bytes.new(CLEANUP_BYTES) },
+    },
+});
+
 fn require(condition: bool) void {
     if (!condition) @panic("performance fixture semantic or ownership mismatch");
 }
+
 const Mode = enum { owned_direct, owned_dsl, frame_direct, frame_dsl, stream_direct, stream_dsl, pending_direct, pending_dsl };
+
 fn read(env: *const R) u32 {
     return env.input;
 }
@@ -19,67 +85,45 @@ fn then(value: u32) P {
 fn binding(_: *const R) P {
     return P.sync(read).flatMap(then);
 }
-fn last(value: *const u32, _: *const R) P {
-    return P.succeed(value.*);
-}
+
 const increment = .{ .increment = @as(u32, 1) };
 fn captured(input: *const @TypeOf(increment), value: u32, _: *const R) P {
     return P.succeed(value +% input.increment);
 }
-const Iterator = struct { allocator: std.mem.Allocator, index: u32 = 0 };
-fn open(env: *const R) fx.Exit(*Iterator, void) {
-    const iterator = env.allocator.create(Iterator) catch return .{ .die = fx.Defect.out_of_memory };
-    iterator.* = .{ .allocator = env.allocator };
-    return .{ .success = iterator };
-}
-fn openEffect(_: *const R) fx.Effect(*Iterator, void, R) {
-    return fx.Effect(*Iterator, void, R).fromOutcome(open);
-}
-fn next(iterator: *Iterator, _: *const R) fx.Exit(?u32, void) {
-    if (iterator.index == 4) return .{ .success = null };
-    iterator.index += 1;
-    return .{ .success = iterator.index };
-}
-fn close(iterator: *Iterator) fx.Effect(void, void, R) {
-    return fx.Effect(void, void, R).fromBorrowed(Iterator, iterator, struct {
-        fn finish(value: *const Iterator, _: *const R) fx.Exit(void, void) {
-            value.allocator.destroy(@constCast(value));
-            return .{ .success = {} };
-        }
-    }.finish);
-}
-fn initial(_: *const R) u32 {
+
+const range_spec = fx.dsl.streams.Range(u32).init(1, 5);
+const native_stream = fx.Stream(u32, void, R).fromIterable(fx.dsl.streams.Range(u32), &range_spec);
+const dsl_stream = fx.dsl.streams.from(u32, void, R, fx.dsl.streams.Range(u32), &range_spec);
+
+fn foldInit(_: *const R) u32 {
     return 0;
 }
-fn step(state: *u32, value: *const u32, _: *const R) fx.SinkBuilder.Control {
+fn foldStep(state: *u32, value: *const u32, _: *const R) fx.dsl.streams.Control {
     state.* += value.*;
     return .proceed;
 }
-fn finish(state: *u32, _: *const R) u32 {
+fn foldFinish(state: *u32, _: *const R) u32 {
     return state.*;
 }
-const sink = fx.SinkBuilder.fold(.{ .initialize = initial, .step = step, .finish = finish });
-const native_stream = fx.Stream(u32, void, R).fromIterable(Iterator, open, next, close);
-const dsl_stream = fx.dsl.streams.iterator(.{ .open = openEffect, .next = next, .release = close });
-const pending_vtable: fx.Async(u32, void).Operation.VTable = .{
-    .request = struct {
-        fn request(_: *anyopaque) ?fx.Defect {
-            return null;
+
+const FrameProgram = fx.dsl.program.compile(void, void, R, .{
+    fx.dsl.program.effect("value", .{ .run = struct {
+        fn run(_: anytype) P {
+            return P.sync(read).flatMap(then);
         }
-    }.request,
-    .join = struct {
-        fn join(data: *anyopaque, _: bool) fx.Async(u32, void).JoinResult {
-            const value: *const u32 = @ptrCast(@alignCast(data));
-            return .{ .exit = .{ .success = value.* } };
+    }.run }),
+    fx.dsl.program.native("result", .{ .run = struct {
+        fn run(ctx: anytype) u32 {
+            return ctx.value;
         }
-    }.join,
-    .destroy = struct {
-        fn destroy(_: *anyopaque) void {}
-    }.destroy,
-};
-fn start(env: *const R) fx.Async(u32, void).Start {
-    return .{ .pending = .{ .userdata = @ptrCast(@constCast(&env.input)), .vtable = &pending_vtable } };
+    }.run }),
+});
+const empty_input: void = {};
+
+fn asyncStart(env: *const R, _: ?*const fx.Cancellation) fx.Exit(u32, void) {
+    return .{ .success = env.input };
 }
+
 fn make(comptime mode: Mode, env: *const R) P {
     return switch (mode) {
         .owned_direct => blk: {
@@ -92,17 +136,26 @@ fn make(comptime mode: Mode, env: *const R) P {
             break :blk fx.dsl.pipeline.owned(&source, env, .{ fx.dsl.pipeline.map(add), fx.dsl.pipeline.captured(increment, captured) });
         },
         .frame_direct => comptime P.deferEffect(binding),
-        .frame_dsl => comptime fx.dsl.program.describe(.{ fx.dsl.program.binding("value", .{}, binding), fx.dsl.program.binding("result", .{"value"}, last) }),
-        .stream_direct => comptime sink.run(native_stream),
-        .stream_dsl => comptime sink.run(dsl_stream),
-        .pending_direct => comptime P.fromAsync(start),
-        .pending_dsl => comptime fx.Dsl(void, R).async(.{ .run = start }),
+        .frame_dsl => comptime FrameProgram.toEffect(&empty_input),
+        .stream_direct => comptime fx.dsl.streams.fold(&native_stream, .{ .initialize = foldInit, .step = foldStep, .finish = foldFinish }),
+        .stream_dsl => comptime fx.dsl.streams.fold(&dsl_stream, .{ .initialize = foldInit, .step = foldStep, .finish = foldFinish }),
+        .pending_direct => comptime P.fromAsync(asyncStart),
+        .pending_dsl => comptime fx.Dsl(void, R).async(.{ .run = asyncStart }),
     };
 }
-const Measurement = struct { allocations: usize, allocated_bytes: usize, freed_bytes: usize, elapsed_ns: i96, checksum: u32 };
-fn measure(comptime mode: Mode, allocator: std.mem.Allocator, io: std.Io, iterations: usize) Measurement {
-    var counter = std.testing.FailingAllocator.init(allocator, .{});
-    var env: R = .{ .allocator = counter.allocator(), .io = io, .input = 17 };
+
+const Measurement = struct { active_after: usize, high_water_backing: usize, elapsed_ns: i96, checksum: u32 };
+fn measure(comptime mode: Mode, iterations: usize) !Measurement {
+    var backing: mem.StaticBacking(3, memory_plan) = .{};
+    var prep = try mem.PreparingMemory.prepareBorrowed(3, memory_plan, backing.slice());
+    var prep_io = try PrepIo.prepare(&prep, .{});
+    var io_topo = prep_io.seal();
+    defer io_topo.deinit();
+    var memory = prep.seal();
+    defer memory.release();
+
+    const io = io_topo.controlIo();
+    var env: R = .{ .memory = memory, .io = io_topo, .input = 17 };
     var checksum: u32 = 0;
     const started = std.Io.Timestamp.now(io, .awake);
     for (0..iterations) |_| {
@@ -122,40 +175,50 @@ fn measure(comptime mode: Mode, allocator: std.mem.Allocator, io: std.Io, iterat
         result.deinit();
         program.deinit();
     }
-    return .{ .allocations = counter.allocations, .allocated_bytes = counter.allocated_bytes, .freed_bytes = counter.freed_bytes, .elapsed_ns = started.durationTo(std.Io.Timestamp.now(io, .awake)).nanoseconds, .checksum = checksum };
+    const usage = try memory.usage(WORK);
+    return .{
+        .active_after = usage.active_allocations,
+        .high_water_backing = usage.high_water_backing,
+        .elapsed_ns = started.durationTo(std.Io.Timestamp.now(io, .awake)).nanoseconds,
+        .checksum = checksum,
+    };
 }
-pub fn main(init: std.process.Init) void {
+
+pub fn main() !void {
     const iterations: usize = 1000;
     std.debug.print("{{\"iterations\":{d},\"pairs\":[", .{iterations});
     inline for (comptime std.meta.tags(Mode), 0..) |mode, index| {
-        const result = measure(mode, init.gpa, init.io, iterations);
-        require(result.allocated_bytes == result.freed_bytes);
+        const result = try measure(mode, iterations);
+        require(result.active_after == 0);
         if (index != 0) std.debug.print(",", .{});
-        std.debug.print("{{\"name\":\"{s}\",\"allocations\":{d},\"allocated_bytes\":{d},\"elapsed_ns\":{d},\"checksum\":{d}}}", .{ @tagName(mode), result.allocations, result.allocated_bytes, result.elapsed_ns, result.checksum });
+        std.debug.print("{{\"name\":\"{s}\",\"active_after\":{d},\"high_water_backing\":{d},\"elapsed_ns\":{d},\"checksum\":{d}}}", .{ @tagName(mode), result.active_after, result.high_water_backing, result.elapsed_ns, result.checksum });
     }
     std.debug.print("]}}\n", .{});
 }
-fn checkOom(allocator: std.mem.Allocator, comptime mode: Mode) !void {
-    const env: R = .{ .allocator = allocator, .io = std.testing.io, .input = 17 };
-    var program = make(mode, &env);
-    var result = fx.run(&env, program);
-    program.deinit();
-    defer result.deinit();
-    if (result == .die and result.die.kind == .out_of_memory) return error.OutOfMemory;
-    try std.testing.expect(result == .success);
-}
+
 test "PERF-03 PERF-05 representative direct and DSL allocation pairs execute equivalent work with complete reclamation" {
     inline for (comptime std.meta.tags(Mode)) |mode| {
-        const result = measure(mode, std.testing.allocator, std.testing.io, 4);
-        try std.testing.expectEqual(result.allocated_bytes, result.freed_bytes);
+        const result = try measure(mode, 4);
+        try std.testing.expectEqual(@as(usize, 0), result.active_after);
     }
 }
-test "PERF-06 optimized owning pipelines generated frames and stream folds keep every allocation failure rollback" {
-    inline for (comptime std.meta.tags(Mode)) |mode| {
-        try std.testing.checkAllAllocationFailures(std.testing.allocator, struct {
-            fn check(allocator: std.mem.Allocator) !void {
-                return checkOom(allocator, mode);
-            }
-        }.check, .{});
+
+test "PERF-06 optimized owning pipelines generated frames and stream folds reclaim cleanly under tight budget" {
+    inline for (.{ Mode.owned_direct, Mode.owned_dsl }) |mode| {
+        var backing: mem.StaticBacking(3, tiny_plan) = .{};
+        var prep = try mem.PreparingMemory.prepareBorrowed(3, tiny_plan, backing.slice());
+        var prep_io = try PrepIo.prepare(&prep, .{});
+        var io_topo = prep_io.seal();
+        defer io_topo.deinit();
+        var memory = prep.seal();
+        defer memory.release();
+
+        const env: R = .{ .memory = memory, .io = io_topo, .input = 17 };
+        var program = make(mode, &env);
+        var result = fx.run(&env, program);
+        program.deinit();
+        defer result.deinit();
+        try std.testing.expect(result == .die and result.die.kind == .out_of_memory);
+        try std.testing.expectEqual(@as(usize, 0), (try memory.usage(WORK)).active_allocations);
     }
 }

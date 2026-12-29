@@ -1,32 +1,40 @@
-//! Inferred Ref operations use its existing mutex, state and scope authority.
+//! Inferred Ref operations use the canonical domain-tagged `primitives/refs.zig`
+//! mutex, state, and `core/scope.zig` authorities backed strictly by `R.memory`.
 const std = @import("std");
-const effects = @import("../effect.zig");
-const primitives = @import("../primitives.zig");
-const scopes = @import("../scope.zig");
-const outcomes = @import("../outcome.zig");
-const asynchronous = @import("../async.zig");
-const rt = @import("../internal/runtime.zig");
+const effects = @import("../core/effect.zig");
+const refs = @import("../primitives/refs.zig");
+const scopes = @import("../core/scope.zig");
+const core_resources = @import("../core/resources.zig");
+const outcomes = @import("../core/outcome.zig");
+const cancel = @import("../core/cancellation.zig");
+const rt = @import("../runtime/state.zig");
+const native_op = @import("../runtime/native_operation.zig");
+const diagnostics = @import("../runtime/diagnostics.zig");
 const inference = @import("inference.zig");
 const roles = @import("roles.zig");
 const ownership = @import("ownership.zig");
+const dsl_resources = @import("resources.zig");
 
 fn StateOf(comptime P: type) type {
     if (@typeInfo(P) != .pointer or @typeInfo(P).pointer.size != .one or @typeInfo(P).pointer.attrs.@"const") @compileError("Ref operation requires a mutable borrowed Ref pointer");
     const Core = @typeInfo(P).pointer.child;
-    if (@typeInfo(Core) != .@"struct" or !@hasField(Core, "value")) @compileError("Ref operation requires the existing Ref authority");
+    if (@typeInfo(Core) != .@"struct" or !@hasField(Core, "value") or !@hasDecl(Core, "io_domain")) @compileError("Ref operation requires the canonical domain-tagged Ref authority");
     const A = @FieldType(Core, "value");
     if (ownership.containsOwned(A)) @compileError("Ref state must contain borrowed handles or ordinary copyable values");
-    if (Core != primitives.Ref(A)) @compileError("Ref operation rejects forged Ref evidence");
+    if (Core != refs.Ref(A, Core.io_domain)) @compileError("Ref operation rejects forged Ref evidence");
     return A;
+}
+
+fn RefDomainOf(comptime P: type) @import("../io/types.zig").IoDomainId {
+    return @typeInfo(P).pointer.child.io_domain;
 }
 
 fn ScopeError(comptime P: type) type {
     if (@typeInfo(P) != .pointer or @typeInfo(P).pointer.size != .one or @typeInfo(P).pointer.attrs.@"const") @compileError("Ref.make requires a mutable Scope owner");
     const Scope = @typeInfo(P).pointer.child;
-    if (@typeInfo(Scope) != .@"struct" or !@hasField(Scope, "result")) @compileError("Ref.make requires the existing Scope authority");
-    const Exit = @FieldType(Scope, "result");
-    if (!inference.isExit(Exit) or Scope != scopes.Scope(Exit.Error)) @compileError("Ref.make rejects forged Scope evidence");
-    return Exit.Error;
+    if (@typeInfo(Scope) != .@"struct" or !@hasDecl(Scope, "io_domain") or !@hasDecl(Scope, "Error")) @compileError("Ref.make requires the canonical core.scope.Scope authority");
+    if (Scope != scopes.Scope(Scope.Error, Scope.io_domain)) @compileError("Ref.make rejects forged Scope evidence");
+    return Scope.Error;
 }
 
 /// A native result/replacement record. Generated ownership covers result
@@ -54,7 +62,8 @@ fn Result(comptime C: type, comptime A: type) type {
     if (@typeInfo(C).@"struct".field_names.len != 2 or @FieldType(C, "value") != A) @compileError("Ref transition must return result and a replacement matching its state type");
     const B = @FieldType(C, "result");
     ownership.validate(B);
-    if (outcomes.ownsPayload(C) and C != Change(A, B)) @compileError("Ref transition owning records require the generated RefChange contract");
+    const declares_owned = ownership.declaresOwned(C);
+    if (declares_owned and C != Change(A, B)) @compileError("Ref transition owning records require the generated RefChange contract");
     return B;
 }
 
@@ -71,28 +80,45 @@ fn InitialState(comptime T: type, comptime E: type, comptime R: type, comptime s
     return A;
 }
 
-pub fn make(env: anytype, scope: anytype, capture: anytype, comptime supplied: anytype) effects.Effect(*primitives.Ref(InitialState(@TypeOf(capture), ScopeError(@TypeOf(scope)), @typeInfo(@TypeOf(env)).pointer.child, supplied)), ScopeError(@TypeOf(scope)), @typeInfo(@TypeOf(env)).pointer.child) {
+pub fn make(
+    env: anytype,
+    scope: anytype,
+    capture: anytype,
+    comptime supplied: anytype,
+) effects.Effect(
+    *refs.Ref(
+        InitialState(@TypeOf(capture), ScopeError(@TypeOf(scope)), @typeInfo(@TypeOf(env)).pointer.child, supplied),
+        core_resources.scopeDomainFor(@typeInfo(@TypeOf(env)).pointer.child),
+    ),
+    ScopeError(@TypeOf(scope)),
+    @typeInfo(@TypeOf(env)).pointer.child,
+) {
     const T = @TypeOf(capture);
     const E = ScopeError(@TypeOf(scope));
     const R = @typeInfo(@TypeOf(env)).pointer.child;
+    const domain = comptime core_resources.scopeDomainFor(R);
     const A = InitialState(T, E, R, supplied);
-    const Core = primitives.Ref(A);
+    const Core = refs.Ref(A, domain);
     const Acquire = effects.Effect(*Core, E, R);
     const Initial = inference.result(roles.get("initialize", supplied), &.{ *const T, *const R }, "Ref.initialize");
     const Adapter = struct {
-        fn allocate(current: *const R, value: A) outcomes.Exit(*Core, E) {
-            const core = current.allocator.create(Core) catch return .{ .die = outcomes.Defect.out_of_memory };
-            core.* = Core.init(current, value);
+        fn allocate(current: *const R, value: A, active_services: rt.Services) outcomes.Exit(*Core, E) {
+            const alloc = effects.resolveWorkAllocator(R, current, active_services) orelse
+                return .{ .die = outcomes.Defect.init(.invalid_configuration, diagnostics.missing_runtime_storage) };
+            const io = active_services.io orelse rt.services(R, current).io orelse
+                return .{ .die = outcomes.Defect.init(.provider_unavailable, diagnostics.provider_unavailable) };
+            const core = alloc.create(Core) catch return .{ .die = outcomes.Defect.out_of_memory(diagnostics.allocation_failed) };
+            core.* = Core.init(io, value);
             return .{ .success = core };
         }
         fn acquire(stored: *const T, current: *const R) Acquire {
             if (comptime inference.isEffect(Initial)) {
                 var initialized = roles.get("initialize", supplied)(stored, current);
-                return initialized.flatMapOwned(current, struct {
+                return initialized.flatMapOwned(current, *Core, struct {
                     fn next(value: A, execution_env: *const R) Acquire {
                         return Acquire.fromOwned(execution_env, value, struct {
                             fn create(snapshot: *const A, selected: *const R) outcomes.Exit(*Core, E) {
-                                return allocate(selected, snapshot.*);
+                                return allocate(selected, snapshot.*, rt.services(R, selected));
                             }
                         }.create);
                     }
@@ -101,26 +127,35 @@ pub fn make(env: anytype, scope: anytype, capture: anytype, comptime supplied: a
                 fn create(inputs: *const T, selected: *const R) outcomes.Exit(*Core, E) {
                     const initialized = roles.get("initialize", supplied)(inputs, selected);
                     if (comptime inference.isExit(Initial)) {
-                        if (initialized != .success) return outcomes.castFailure(*Core, initialized);
-                        return allocate(selected, initialized.success);
-                    } else return allocate(selected, initialized);
+                        if (initialized != .success) return effects.recastFailureExit(*Core, E, initialized);
+                        return allocate(selected, initialized.success, rt.services(R, selected));
+                    } else return allocate(selected, initialized, rt.services(R, selected));
                 }
             }.create);
         }
         fn release(_: *const T, core: *Core, _: *const R) effects.Effect(void, E, R) {
             return effects.Effect(void, E, R).fromBorrowed(Core, core, struct {
                 fn dispose(value: *const Core, selected: *const R) outcomes.Exit(void, E) {
-                    selected.allocator.destroy(@constCast(value));
+                    const alloc = effects.resolveWorkAllocator(R, selected, rt.services(R, selected)) orelse
+                        return .{ .die = outcomes.Defect.init(.invalid_configuration, diagnostics.missing_runtime_storage) };
+                    alloc.destroy(@constCast(value));
                     return .{ .success = {} };
                 }
             }.dispose);
         }
     };
-    return @import("resources.zig").acquire(env, scope, capture, .{ .acquire = Adapter.acquire, .release = Adapter.release });
+    return dsl_resources.acquire(env, scope, capture, .{ .acquire = Adapter.acquire, .release = Adapter.release });
 }
 
 pub fn get(comptime E: type, comptime R: type, reference: anytype) effects.Effect(StateOf(@TypeOf(reference)), E, R) {
-    return effects.EffectRef(StateOf(@TypeOf(reference)), E, R).get(reference);
+    const A = StateOf(@TypeOf(reference));
+    const Core = refs.Ref(A, RefDomainOf(@TypeOf(reference)));
+    const Out = effects.Effect(A, E, R);
+    return Out.fromBorrowed(Core, reference, struct {
+        fn read(value: *const Core, _: *const R) outcomes.Exit(A, E) {
+            return .{ .success = @constCast(value).get() };
+        }
+    }.read);
 }
 
 fn NativeChange(comptime A: type, comptime R: type, comptime supplied: anytype) type {
@@ -129,17 +164,25 @@ fn NativeChange(comptime A: type, comptime R: type, comptime supplied: anytype) 
     _ = Result(C, A);
     return C;
 }
-pub fn modify(comptime E: type, comptime R: type, reference: anytype, comptime supplied: anytype) effects.Effect(ownership.Moved(Result(NativeChange(StateOf(@TypeOf(reference)), R, supplied), StateOf(@TypeOf(reference)))), E, R) {
+
+pub fn modify(
+    comptime E: type,
+    comptime R: type,
+    reference: anytype,
+    comptime supplied: anytype,
+) effects.Effect(ownership.Moved(Result(NativeChange(StateOf(@TypeOf(reference)), R, supplied), StateOf(@TypeOf(reference)))), E, R) {
     const A = StateOf(@TypeOf(reference));
-    const Core = primitives.Ref(A);
+    const Core = refs.Ref(A, RefDomainOf(@TypeOf(reference)));
     const C = NativeChange(A, R, supplied);
     const Out = effects.Effect(ownership.Moved(Result(C, A)), E, R);
+    const ModifyOut = struct { result: Result(C, A), replacement: A };
     return Out.fromBorrowed(Core, reference, struct {
-        fn update(_: *const void, value: A, current: *const R) C {
-            return inference.call(roles.get("run", supplied), value, current);
+        fn update(env: *const R, value: A) ModifyOut {
+            const next = inference.call(roles.get("run", supplied), value, env);
+            return .{ .result = next.result, .replacement = next.value };
         }
         fn run(value: *const Core, current: *const R) outcomes.Exit(Out.Success, E) {
-            return .{ .success = ownership.move(@constCast(value).modifyContext(@as(*const void, &{}), current, update)) };
+            return .{ .success = ownership.move(@constCast(value).modify(current, update)) };
         }
     }.run);
 }
@@ -150,23 +193,36 @@ fn CapturedChange(comptime A: type, comptime T: type, comptime R: type, comptime
     _ = Result(C, A);
     return C;
 }
-pub fn modifyCaptured(comptime E: type, env: anytype, reference: anytype, capture: anytype, comptime supplied: anytype) effects.Effect(ownership.Moved(Result(CapturedChange(StateOf(@TypeOf(reference)), @TypeOf(capture), @typeInfo(@TypeOf(env)).pointer.child, supplied), StateOf(@TypeOf(reference)))), E, @typeInfo(@TypeOf(env)).pointer.child) {
+
+pub fn modifyCaptured(
+    comptime E: type,
+    env: anytype,
+    reference: anytype,
+    capture: anytype,
+    comptime supplied: anytype,
+) effects.Effect(
+    ownership.Moved(Result(CapturedChange(StateOf(@TypeOf(reference)), @TypeOf(capture), @typeInfo(@TypeOf(env)).pointer.child, supplied), StateOf(@TypeOf(reference)))),
+    E,
+    @typeInfo(@TypeOf(env)).pointer.child,
+) {
     const T = @TypeOf(capture);
     const A = StateOf(@TypeOf(reference));
     const R = @typeInfo(@TypeOf(env)).pointer.child;
     const C = CapturedChange(A, T, R, supplied);
     const Out = effects.Effect(ownership.Moved(Result(C, A)), E, R);
     const Stored = struct { reference: @TypeOf(reference), inputs: T };
-    return @import("../dsl.zig").owned(env, Stored{ .reference = reference, .inputs = capture }, struct {
-        fn body(stored: *const Stored, _: *const R) Out {
-            return Out.fromBorrowed(Stored, stored, struct {
-                fn run(value: *const Stored, current: *const R) outcomes.Exit(Out.Success, E) {
-                    const next = value.reference.modifyContext(&value.inputs, current, roles.get("run", supplied));
-                    return .{ .success = ownership.move(next) };
-                }
-            }.run);
+    const ModifyOut = struct { result: Result(C, A), replacement: A };
+    const Ctx = struct { inputs: *const T, env: *const R };
+    return Out.fromOwned(env, Stored{ .reference = reference, .inputs = capture }, struct {
+        fn update(ctx: Ctx, value: A) ModifyOut {
+            const next = roles.get("run", supplied)(ctx.inputs, value, ctx.env);
+            return .{ .result = next.result, .replacement = next.value };
         }
-    }.body);
+        fn run(stored: *const Stored, current: *const R) outcomes.Exit(Out.Success, E) {
+            const ctx: Ctx = .{ .inputs = &stored.inputs, .env = current };
+            return .{ .success = ownership.move(stored.reference.modify(ctx, update)) };
+        }
+    }.run);
 }
 
 fn EffectChange(comptime A: type, comptime T: type, comptime R: type, comptime supplied: anytype) type {
@@ -178,80 +234,55 @@ fn EffectChange(comptime A: type, comptime T: type, comptime R: type, comptime s
     if (ownership.containsOwned(B) and P.Success != Change(A, B)) @compileError("Ref.modifyEffect owning transition results require canonical RefChange(A,B) before composition");
     return P;
 }
-pub fn modifyEffect(env: anytype, reference: anytype, capture: anytype, comptime supplied: anytype) effects.Effect(ownership.Moved(Result(EffectChange(StateOf(@TypeOf(reference)), @TypeOf(capture), @typeInfo(@TypeOf(env)).pointer.child, supplied).Success, StateOf(@TypeOf(reference)))), EffectChange(StateOf(@TypeOf(reference)), @TypeOf(capture), @typeInfo(@TypeOf(env)).pointer.child, supplied).Error, @typeInfo(@TypeOf(env)).pointer.child) {
+
+pub fn modifyEffect(
+    env: anytype,
+    reference: anytype,
+    capture: anytype,
+    comptime supplied: anytype,
+) effects.Effect(
+    ownership.Moved(Result(EffectChange(StateOf(@TypeOf(reference)), @TypeOf(capture), @typeInfo(@TypeOf(env)).pointer.child, supplied).Success, StateOf(@TypeOf(reference)))),
+    EffectChange(StateOf(@TypeOf(reference)), @TypeOf(capture), @typeInfo(@TypeOf(env)).pointer.child, supplied).Error,
+    @typeInfo(@TypeOf(env)).pointer.child,
+) {
     const T = @TypeOf(capture);
     const A = StateOf(@TypeOf(reference));
     const R = @typeInfo(@TypeOf(env)).pointer.child;
-    const Core = primitives.Ref(A);
+    const Core = refs.Ref(A, RefDomainOf(@TypeOf(reference)));
     const Body = EffectChange(A, T, R, supplied);
     const C = Body.Success;
     const E = Body.Error;
     const Out = effects.Effect(ownership.Moved(Result(C, A)), E, R);
-    const Acquire = effects.Effect(void, E, R);
     const Stored = struct { reference: *Core, inputs: T };
-    const Adapter = struct {
-        const NativeEnv = struct { allocator: std.mem.Allocator, io: std.Io };
-        const Frame = struct {
-            allocator: std.mem.Allocator,
-            parent: *Out.RuntimeAdapter.Job,
-            stored: *const Stored,
-            native_env: NativeEnv,
-            acquiring: Acquire.RuntimeAdapter.Job = undefined,
-            acquired: outcomes.Exit(void, E) = undefined,
-            locked: bool = false,
-            child: Body.RuntimeAdapter.Job = undefined,
-            result: outcomes.Exit(C, E) = undefined,
-            fn acquiredStep(state: *rt.State, data: ?*anyopaque) rt.Step {
-                const frame: *@This() = @ptrCast(@alignCast(data.?));
-                if (frame.acquired != .success) return frame.finish(outcomes.castFailure(Out.Success, frame.acquired));
-                frame.locked = true;
-                if (state.cancelled()) return frame.finish(.interrupted);
-                state.committed_delivery = false;
-                const program = roles.get("run", supplied)(&frame.stored.inputs, frame.stored.reference.value, frame.parent.env);
-                frame.child = .{ .program = program, .owned = program.ownership, .inherited = state.services, .env = frame.parent.env, .sink = .{ .output = &frame.result, .next_step = .{ .data = frame, .advance = complete } } };
-                return frame.child.adapterStep();
-            }
-            fn complete(state: *rt.State, data: ?*anyopaque) rt.Step {
-                const frame: *@This() = @ptrCast(@alignCast(data.?));
-                state.committed_delivery = false;
-                if (frame.result != .success) return frame.finish(outcomes.castFailure(Out.Success, frame.result));
-                var next = frame.result.success;
-                if (state.cancelled()) {
-                    ownership.discard(&next.result);
-                    return frame.finish(.interrupted);
-                }
-                frame.stored.reference.value = next.value;
-                return frame.finish(.{ .success = ownership.move(next.result) });
-            }
-            fn finish(frame: *@This(), result: outcomes.Exit(Out.Success, E)) rt.Step {
-                if (frame.locked) frame.stored.reference.mutex.unlock(frame.stored.reference.io);
-                const parent = frame.parent;
-                frame.allocator.destroy(frame);
-                return parent.adapterFinish(result);
-            }
-        };
-        fn start(state: *rt.State, parent: *Out.RuntimeAdapter.Job) rt.Step {
-            const stored: *const Stored = @ptrCast(@alignCast(parent.program.value.borrowed));
-            const allocator = state.services.allocatorValue() orelse return parent.adapterFinish(.{ .die = outcomes.Defect.out_of_memory });
-            const frame = allocator.create(Frame) catch return parent.adapterFinish(.{ .die = outcomes.Defect.out_of_memory });
-            frame.* = .{ .allocator = allocator, .parent = parent, .stored = stored, .native_env = .{ .allocator = allocator, .io = stored.reference.io } };
-            const acquire = Acquire.fromAsyncBorrowed(Frame, frame, struct {
-                fn start(value: *const Frame, _: *const R) asynchronous.Async(void, E).Start {
-                    return asynchronous.Async(void, E).nativeCancellable(&value.native_env, value.stored.reference, struct {
-                        fn lock(core: *Core, _: *const NativeEnv, token: ?*const rt.Cancellation) outcomes.Exit(void, E) {
-                            if (token) |cancellation| if (cancellation.isRequested()) return .interrupted;
-                            core.mutex.lock(core.io) catch return .interrupted;
-                            return .{ .success = {} };
-                        }
-                    }.lock);
-                }
-            }.start);
-            frame.acquiring = .{ .program = acquire, .inherited = state.services, .env = parent.env, .sink = .{ .output = &frame.acquired, .next_step = .{ .data = frame, .advance = Frame.acquiredStep } } };
-            return frame.acquiring.adapterStep();
+
+    return Out.fromOwnedCancellable(env, Stored{ .reference = reference, .inputs = capture }, struct {
+        fn lockWorker(core: *Core, tok: ?*const cancel.Cancellation) outcomes.Exit(void, E) {
+            if (tok) |cancellation| if (cancellation.isRequested()) return .interrupted;
+            core.mutex.lock(core.io) catch return .interrupted;
+            return .{ .success = {} };
         }
-        fn body(stored: *const Stored, _: *const R) Out {
-            return .{ .value = .{ .borrowed = stored }, .start = start };
+        fn run(stored: *const Stored, current: *const R, branch_tok: ?*const cancel.Cancellation) outcomes.Exit(Out.Success, E) {
+            var state: rt.State = .{ .services = rt.services(R, current), .branch_cancellation = branch_tok };
+            const tok = effects.activeCancellation(&state);
+            var op = native_op.NativeOperation(void, E).start(stored.reference.io, lockWorker, .{ stored.reference, tok });
+            defer op.deinit();
+            if (tok) |active_tok| op.attachCancellation(active_tok);
+            const acquired = op.await();
+            if (acquired != .success) return effects.recastFailureExit(Out.Success, E, acquired);
+            defer stored.reference.mutex.unlock(stored.reference.io);
+
+            if (state.cancelled()) return .interrupted;
+            var program = roles.get("run", supplied)(&stored.inputs, stored.reference.value, current);
+            defer program.deinit();
+            const result = program.runWithState(current, &state);
+            if (result != .success) return effects.recastFailureExit(Out.Success, E, result);
+            var next = result.success;
+            if (state.cancelled()) {
+                ownership.discard(&next.result);
+                return .interrupted;
+            }
+            stored.reference.value = next.value;
+            return .{ .success = ownership.move(next.result) };
         }
-    };
-    return @import("../dsl.zig").owned(env, Stored{ .reference = reference, .inputs = capture }, Adapter.body);
+    }.run);
 }

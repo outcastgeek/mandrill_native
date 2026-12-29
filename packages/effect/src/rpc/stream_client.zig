@@ -1,8 +1,11 @@
 //! Typed streaming RPC client. A handle owns its registered correlation and
 //! retains each decoded frame through the corresponding payload Effect.
 const std = @import("std");
-const outcomes = @import("../outcome.zig");
-const effects = @import("../effect.zig");
+const outcomes = @import("../core/outcome.zig");
+const effects = @import("../core/effect.zig");
+const streams = @import("../core/stream.zig");
+const rt = @import("../runtime/state.zig");
+const diagnostics = @import("../runtime/diagnostics.zig");
 const envelope = @import("envelope.zig");
 const framing = @import("framing.zig");
 const transport = @import("session.zig");
@@ -45,7 +48,7 @@ pub fn StreamClient(
     comptime terminal_wire: wire.WireCodec(@TypeOf(operation).Terminal, R),
     comptime failure_wire: wire.WireCodec(@TypeOf(operation).DomainError, R),
     comptime select_session: fn (*const R) *const transport.Session(R, ProviderError),
-    comptime select_registry: fn (*const R) *registry_module.StreamRegistry(R),
+    comptime select_registry: anytype,
     comptime select_policy: fn (*const R) transport.Policy,
     comptime select_correlation: fn (*const R, *const @TypeOf(operation).Request) envelope.Correlation,
     comptime select_metadata: fn (*const R, *const @TypeOf(operation).Request) []const envelope.View.Entry,
@@ -54,10 +57,13 @@ pub fn StreamClient(
     comptime {
         if (!@hasDecl(Op, "Chunk") or !@hasDecl(Op, "Terminal") or !@hasDecl(Op, "Event"))
             @compileError("StreamClient requires a streaming RPC operation");
-        if (!@hasField(R, "allocator") or @FieldType(R, "allocator") != std.mem.Allocator or
-            !@hasField(R, "io") or @FieldType(R, "io") != std.Io)
-            @compileError("StreamClient requires allocator and io in R");
+        if (@hasField(R, "allocator"))
+            @compileError(diagnostics.allocator_removed);
+        effects.requireWorkMemory(R, "rpc.StreamClient");
+        if (!@hasField(R, "io"))
+            @compileError(diagnostics.io_field);
     }
+    const stream_domain = comptime registry_module.streamDomainOfSelector(R, select_registry, "rpc.StreamClient");
     return struct {
         const Self = @This();
         /// Typed request payload or request record for this operation.
@@ -77,10 +83,10 @@ pub fn StreamClient(
         /// `effects.Effect(Event, Failure, R)`.
         pub const Next = effects.Effect(Event, Failure, R);
         /// Typed stream of RPC chunk and terminal events.
-        pub const Stream = effects.Stream(Event, Failure, R);
-        const StreamPull = effects.Effect(effects.Chunk(Event), Failure, R);
+        pub const Stream = streams.Stream(Event, Failure, R);
+        const StreamPull = effects.Effect(streams.Chunk(Event), Failure, R);
         const Unit = effects.Effect(void, Failure, R);
-        const Registry = registry_module.StreamRegistry(R);
+        const Registry = registry_module.StreamRegistry(R, stream_domain);
         const Pending = Registry.Pending;
         const Bytes = outcomes.OwnedSlice(u8);
         const Registered = struct {
@@ -188,10 +194,11 @@ pub fn StreamClient(
         };
 
         fn finishPull(handle: Handle, primary: outcomes.PrimaryOutcome(Failure), env: *const R) effects.Effect(void, Failure, R) {
-            handle.shared.mutex.lockUncancelable(env.io);
+            const io = rt.services(R, env).io.?;
+            handle.shared.mutex.lockUncancelable(io);
             handle.shared.pulling = false;
             if (primary != .succeeded) handle.shared.cancelled = true;
-            handle.shared.mutex.unlock(env.io);
+            handle.shared.mutex.unlock(io);
             const correlation = handle.shared.pending.correlation;
             var owned = handle;
             owned.deinit();
@@ -204,18 +211,20 @@ pub fn StreamClient(
         }
 
         fn pull(handle: Handle, env: *const R) Next {
-            handle.shared.mutex.lockUncancelable(env.io);
+            const io = rt.services(R, env).io.?;
+            handle.shared.mutex.lockUncancelable(io);
             const sequence = handle.shared.pending_ack;
-            handle.shared.mutex.unlock(env.io);
+            handle.shared.mutex.unlock(io);
             if (sequence) |ack| {
                 const session = select_session(env);
                 var acknowledging = session.vtable.acknowledge(session.userdata, env, handle.shared.pending.correlation, ack);
                 var mapped = acknowledging.mapErrorOwned(env, sessionFailure);
                 return mapped.flatMapCapturedOwned(env, Event, handle.shared, struct {
                     fn done(captured: *const *Shared, _: void, supplied: *const R) Next {
-                        captured.*.mutex.lockUncancelable(supplied.io);
+                        const supplied_io = rt.services(R, supplied).io.?;
+                        captured.*.mutex.lockUncancelable(supplied_io);
                         captured.*.pending_ack = null;
-                        captured.*.mutex.unlock(supplied.io);
+                        captured.*.mutex.unlock(supplied_io);
                         return takeNext(captured.*, supplied);
                     }
                 }.done);
@@ -231,19 +240,24 @@ pub fn StreamClient(
 
         fn decodeReply(shared: *const *Shared, reply: envelope.Envelope, env: *const R) Next {
             var owned = reply;
+            const io = rt.services(R, env).io.?;
             if (owned.kind != .stream_chunk) {
-                shared.*.mutex.lockUncancelable(env.io);
+                shared.*.mutex.lockUncancelable(io);
                 shared.*.terminal_seen = true;
-                shared.*.mutex.unlock(env.io);
+                shared.*.mutex.unlock(io);
             }
+            const alloc = effects.resolveWorkAllocator(R, env, .{}) orelse {
+                owned.deinit();
+                return Next.die(outcomes.Defect.out_of_memory(diagnostics.missing_runtime_storage));
+            };
             switch (owned.kind) {
                 .response_defect => {
-                    const decoded = defect_wire.decode(env, owned.payload.items);
+                    const decoded = defect_wire.decode(alloc, owned.payload.items);
                     owned.deinit();
                     return switch (decoded) {
                         .success => |value| Next.fromOwnedOutcome(env, .{ .fail = .{ .remote_defect = value } }),
                         .fail => |problem| Next.fromOwnedOutcome(env, .{ .fail = protocolFailure(problem) }),
-                        else => Next.fromOwnedOutcome(env, outcomes.mapError(Failure, outcomes.castFailure(Event, decoded), env.allocator, protocolFailure)),
+                        else => Next.fromOwnedOutcome(env, outcomes.mapError(Failure, outcomes.castFailure(Event, decoded), alloc, protocolFailure)),
                     };
                 },
                 .response_interrupted => {
@@ -256,20 +270,21 @@ pub fn StreamClient(
                     return Next.fromOwnedOutcome(env, .{ .fail = protocolFailure(.malformed_envelope) });
                 },
             }
-            const holder = env.allocator.create(envelope.Envelope) catch {
+            const holder = alloc.create(envelope.Envelope) catch {
                 owned.deinit();
-                return Next.die(outcomes.Defect.out_of_memory);
+                return Next.die(outcomes.Defect.out_of_memory(diagnostics.allocation_failed));
             };
             holder.* = owned;
-            const capture: ReplyOwner = .{ .value = holder, .allocator = env.allocator, .shared = shared.* };
+            const capture: ReplyOwner = .{ .value = holder, .allocator = alloc, .shared = shared.* };
             if (holder.kind == .stream_chunk) {
                 var decoded = chunk_wire.decode(&holder.payload);
                 var mapped = decoded.mapErrorOwned(env, serialization);
                 return mapped.flatMapCapturedOwned(env, Event, capture, struct {
                     fn done(owner: *const ReplyOwner, value: Op.Chunk, supplied: *const R) Next {
-                        owner.shared.mutex.lockUncancelable(supplied.io);
+                        const supplied_io = rt.services(R, supplied).io.?;
+                        owner.shared.mutex.lockUncancelable(supplied_io);
                         owner.shared.pending_ack = owner.value.sequence;
-                        owner.shared.mutex.unlock(supplied.io);
+                        owner.shared.mutex.unlock(supplied_io);
                         return Next.fromOwnedSuccess(supplied, .{ .chunk = value });
                     }
                 }.done);
@@ -279,9 +294,10 @@ pub fn StreamClient(
                 var mapped = decoded.mapErrorOwned(env, serialization);
                 return mapped.flatMapCapturedOwned(env, Event, capture, struct {
                     fn done(owner: *const ReplyOwner, value: Op.Terminal, supplied: *const R) Next {
-                        owner.shared.mutex.lockUncancelable(supplied.io);
+                        const supplied_io = rt.services(R, supplied).io.?;
+                        owner.shared.mutex.lockUncancelable(supplied_io);
                         owner.shared.terminal_seen = true;
-                        owner.shared.mutex.unlock(supplied.io);
+                        owner.shared.mutex.unlock(supplied_io);
                         return Next.fromOwnedSuccess(supplied, .{ .terminal = value });
                     }
                 }.done);
@@ -318,6 +334,8 @@ pub fn StreamClient(
         }
 
         fn frameRequest(env: *const R, registered: Registered, payload: []const u8) outcomes.Exit(Bytes, Failure) {
+            const alloc = effects.resolveWorkAllocator(R, env, .{}) orelse
+                return .{ .die = outcomes.Defect.out_of_memory(diagnostics.missing_runtime_storage) };
             const application = select_metadata(env, registered.request);
             const idempotency = switch (operation.key(registered.request)) {
                 .ok => |key| key,
@@ -328,30 +346,32 @@ pub fn StreamClient(
                     return .{ .fail = .{ .protocol = .malformed_envelope } };
             }
             var metadata: ?[]envelope.View.Entry = null;
-            defer if (metadata) |items| env.allocator.free(items);
+            defer if (metadata) |items| alloc.free(items);
             const entries: []const envelope.View.Entry = if (idempotency) |key| blk: {
                 const count = std.math.add(usize, application.len, 1) catch
                     return .{ .fail = .{ .protocol = .frame_too_large } };
-                const items = env.allocator.alloc(envelope.View.Entry, count) catch
-                    return .{ .die = outcomes.Defect.out_of_memory };
+                const items = alloc.alloc(envelope.View.Entry, count) catch
+                    return .{ .die = outcomes.Defect.out_of_memory(diagnostics.allocation_failed) };
                 std.mem.copyForwards(envelope.View.Entry, items[0..application.len], application);
                 items[application.len] = .{ .key = protocol.idempotency_metadata_key, .value = key };
                 metadata = items;
                 break :blk items;
             } else application;
-            const encoded = envelope.encode(env.allocator, .{ .version = operation.version, .kind = .request, .correlation = registered.pending.correlation, .operation = operation.name, .metadata = entries, .payload = payload }, registered.policy.envelope_limits);
+            const encoded = envelope.encode(alloc, .{ .version = operation.version, .kind = .request, .correlation = registered.pending.correlation, .operation = operation.name, .metadata = entries, .payload = payload }, registered.policy.envelope_limits);
             var body = switch (encoded) {
                 .success => |value| value,
                 .fail => |problem| return .{ .fail = .{ .protocol = problem } },
-                else => return outcomes.mapError(Failure, outcomes.castFailure(Bytes, encoded), env.allocator, protocolFailure),
+                else => return outcomes.mapError(Failure, outcomes.castFailure(Bytes, encoded), alloc, protocolFailure),
             };
             defer body.deinit();
-            return outcomes.mapError(Failure, framing.encodeOne(env, body.items, registered.policy.frame_limits), env.allocator, protocolFailure);
+            return outcomes.mapError(Failure, framing.encodeOne(alloc, body.items, registered.policy.frame_limits), alloc, protocolFailure);
         }
 
         fn afterSend(capture: *const SendCapture, _: transport.SendAcknowledgement, env: *const R) Open {
-            const shared = env.allocator.create(Shared) catch return Open.die(outcomes.Defect.out_of_memory);
-            shared.* = .{ .allocator = env.allocator, .registry = capture.registered.registry, .pending = capture.registered.pending };
+            const alloc = effects.resolveWorkAllocator(R, env, .{}) orelse
+                return Open.die(outcomes.Defect.out_of_memory(diagnostics.missing_runtime_storage));
+            const shared = alloc.create(Shared) catch return Open.die(outcomes.Defect.out_of_memory(diagnostics.allocation_failed));
+            shared.* = .{ .allocator = alloc, .registry = capture.registered.registry, .pending = capture.registered.pending };
             return Open.fromOwnedSuccess(env, .{ .shared = shared });
         }
 
@@ -391,12 +411,13 @@ pub fn StreamClient(
             const Acquire = effects.Effect(Handle, Failure, R);
             const acquisition = comptime Acquire.fromOutcome(struct {
                 fn enter(env: *const R) outcomes.Exit(Handle, Failure) {
+                    const io = rt.services(R, env).io.?;
                     const handle = select_handle(env);
-                    handle.shared.mutex.lockUncancelable(env.io);
-                    defer handle.shared.mutex.unlock(env.io);
+                    handle.shared.mutex.lockUncancelable(io);
+                    defer handle.shared.mutex.unlock(io);
                     if (handle.shared.cancelled or handle.shared.terminal_seen or handle.shared.pulling)
                         return .{ .fail = protocolFailure(.stream_sequence) };
-                    const retained = handle.clone() catch return .{ .die = outcomes.Defect.out_of_memory };
+                    const retained = handle.clone() catch return .{ .die = outcomes.Defect.out_of_memory(diagnostics.allocation_failed) };
                     handle.shared.pulling = true;
                     return .{ .success = retained };
                 }
@@ -412,10 +433,11 @@ pub fn StreamClient(
         pub fn close(comptime select_handle: fn (*const R) *Handle) effects.Effect(void, Failure, R) {
             return Unit.deferEffect(struct {
                 fn run(env: *const R) Unit {
+                    const io = rt.services(R, env).io.?;
                     const handle = select_handle(env);
-                    handle.shared.mutex.lockUncancelable(env.io);
+                    handle.shared.mutex.lockUncancelable(io);
                     handle.shared.cancelled = true;
-                    handle.shared.mutex.unlock(env.io);
+                    handle.shared.mutex.unlock(io);
                     const session = select_session(env);
                     var cancelling = session.vtable.cancel(session.userdata, env, handle.shared.pending.correlation);
                     return cancelling.mapErrorOwned(env, sessionFailure);
@@ -443,7 +465,11 @@ pub fn StreamClient(
                     return switch (registered) {
                         .success => |pending| .{ .success = .{ .pending = pending, .registry = registry, .request = request, .policy = policy } },
                         .fail => |problem| .{ .fail = registryFailure(problem) },
-                        else => outcomes.mapError(Failure, outcomes.castFailure(Registered, registered), env.allocator, registryFailure),
+                        else => blk: {
+                            const alloc = effects.resolveWorkAllocator(R, env, .{}) orelse
+                                break :blk .{ .die = outcomes.Defect.out_of_memory(diagnostics.missing_runtime_storage) };
+                            break :blk outcomes.mapError(Failure, outcomes.castFailure(Registered, registered), alloc, registryFailure);
+                        },
                     };
                 }
             }.register);
@@ -451,39 +477,46 @@ pub fn StreamClient(
         }
 
         fn streamPulled(shared: *const *Shared, outcome: outcomes.Exit(Event, Failure), env: *const R) StreamPull {
-            shared.*.mutex.lockUncancelable(env.io);
+            const io = rt.services(R, env).io.?;
+            shared.*.mutex.lockUncancelable(io);
             shared.*.pulling = false;
             if (outcome != .success) shared.*.cancelled = true;
-            shared.*.mutex.unlock(env.io);
+            shared.*.mutex.unlock(io);
             return switch (outcome) {
                 .success => |event| blk: {
-                    const single = [_]Event{event};
-                    const values = env.allocator.dupe(Event, &single) catch {
+                    const alloc = effects.resolveWorkAllocator(R, env, .{}) orelse {
                         var discarded = event;
                         discarded.deinit();
-                        break :blk StreamPull.die(outcomes.Defect.out_of_memory);
+                        break :blk StreamPull.die(outcomes.Defect.out_of_memory(diagnostics.missing_runtime_storage));
                     };
-                    break :blk StreamPull.fromOwnedSuccess(env, effects.Chunk(Event).owned(.{ .items = values, .allocator = env.allocator }));
+                    const single = [_]Event{event};
+                    const values = alloc.dupe(Event, &single) catch {
+                        var discarded = event;
+                        discarded.deinit();
+                        break :blk StreamPull.die(outcomes.Defect.out_of_memory(diagnostics.allocation_failed));
+                    };
+                    break :blk StreamPull.fromOwnedSuccess(env, streams.Chunk(Event).owned(.{ .items = values, .allocator = alloc }));
                 },
-                else => StreamPull.fromOwnedOutcome(env, outcomes.castFailure(effects.Chunk(Event), outcome)),
+                else => StreamPull.fromOwnedOutcome(env, outcomes.castFailure(streams.Chunk(Event), outcome)),
             };
         }
 
         fn pullStream(shared: *Shared) StreamPull {
             return StreamPull.deferBorrowed(Shared, shared, struct {
                 fn run(borrowed: *const Shared, env: *const R) StreamPull {
+                    const io = rt.services(R, env).io.?;
                     const current = @constCast(borrowed);
-                    current.mutex.lockUncancelable(env.io);
+                    current.mutex.lockUncancelable(io);
                     if (current.terminal_seen) {
-                        current.mutex.unlock(env.io);
+                        current.mutex.unlock(io);
                         return StreamPull.fromOwnedSuccess(env, .end);
                     }
                     if (current.cancelled or current.pulling) {
-                        current.mutex.unlock(env.io);
+                        current.mutex.unlock(io);
                         return StreamPull.fromOwnedOutcome(env, .{ .fail = protocolFailure(.stream_sequence) });
                     }
                     current.pulling = true;
-                    current.mutex.unlock(env.io);
+                    current.mutex.unlock(io);
                     var next_event = pull(.{ .shared = current }, env);
                     var settled = next_event.materializeOwned(env);
                     var aligned = settled.mapErrorOwned(env, struct {
@@ -491,7 +524,7 @@ pub fn StreamClient(
                             unreachable;
                         }
                     }.impossible);
-                    return aligned.flatMapCapturedOwned(env, effects.Chunk(Event), current, streamPulled);
+                    return aligned.flatMapCapturedOwned(env, streams.Chunk(Event), current, streamPulled);
                 }
             }.run);
         }
@@ -505,11 +538,12 @@ pub fn StreamClient(
         fn releaseStream(shared: *Shared) Unit {
             return Unit.deferBorrowed(Shared, shared, struct {
                 fn run(borrowed: *const Shared, env: *const R) Unit {
+                    const io = rt.services(R, env).io.?;
                     const current = @constCast(borrowed);
-                    current.mutex.lockUncancelable(env.io);
+                    current.mutex.lockUncancelable(io);
                     const finished = current.terminal_seen;
                     current.cancelled = true;
-                    current.mutex.unlock(env.io);
+                    current.mutex.unlock(io);
                     var cancellation = if (finished) Unit.fromOwnedSuccess(env, {}) else blk: {
                         const session = select_session(env);
                         var cancelling = session.vtable.cancel(session.userdata, env, current.pending.correlation);

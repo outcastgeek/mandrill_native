@@ -1,11 +1,11 @@
 //! Checked, staged event construction. A handler can only be attached after
 //! all three codecs have been supplied; the codec types determine the handler
 //! signature at comptime.
-const effects = @import("../effect.zig");
+const effects = @import("../core/effect.zig");
 const events = @import("event.zig");
 const journal = @import("event_journal.zig");
 const projections = @import("projection.zig");
-const outcomes = @import("../outcome.zig");
+const outcomes = @import("../core/outcome.zig");
 const codec_contract = @import("../schema/internal/codec_contract.zig");
 
 /// Begins a stable event tag/version definition; payload, result, error, and handler follow.

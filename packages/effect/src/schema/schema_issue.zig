@@ -1,8 +1,8 @@
 //! Owned, structured codec failures. Field names in paths are copied so an
 //! issue can outlive the JSON document or frame from which it was produced.
 const std = @import("std");
-const outcomes = @import("../outcome.zig");
-const runtime = @import("../internal/runtime.zig");
+const outcomes = @import("../core/outcome.zig");
+const structural = @import("internal/structural.zig");
 
 /// `Direction` cases: `definition`, `decode`, `encode`, `representation`.
 pub const Direction = enum { definition, decode, encode, representation };
@@ -52,6 +52,7 @@ pub const PathElement = union(enum) {
     /// Ownership marker read by `Exit`/`Result` cleanup helpers; this payload implements `deinit` and
     /// must be released after use.
     pub const effect_owned_payload = true;
+    pub const effect_output_owner_witness = true;
 
     /// Release resources owned by this value.
     /// Parameters:
@@ -159,6 +160,7 @@ pub const Issue = struct {
     /// Ownership marker read by `Exit`/`Result` cleanup helpers; this payload implements `deinit` and
     /// must be released after use.
     pub const effect_owned_payload = true;
+    pub const effect_output_owner_witness = true;
     /// Zig error set for path error, distinct from Effect’s typed `Exit` failure channel.
     pub const PathError = error{ OutOfMemory, MissingAllocator };
     direction: Direction,
@@ -181,11 +183,7 @@ pub const Issue = struct {
     /// - `kind: Kind`: Discriminator selecting the operation or issue variant.
     /// Returns (`Issue`): A typed schema issue carrying direction, path, and failure kind.
     pub fn init(env: anytype, direction: Direction, kind: Kind) Issue {
-        const R = @typeInfo(@TypeOf(env)).pointer.child;
-        const Field = @tagName(runtime.EnvironmentField.allocator);
-        if (R == void or !@hasField(R, Field)) @compileError("SchemaIssue requires the caller allocator in R");
-        if (@FieldType(R, Field) != std.mem.Allocator) @compileError("R.allocator must be std.mem.Allocator");
-        return .{ .direction = direction, .kind = kind, .allocator = env.allocator };
+        return .{ .direction = direction, .kind = kind, .allocator = structural.workAllocator(env) };
     }
 
     /// A pure codec can report a root issue without allocating. A composing
@@ -205,11 +203,7 @@ pub const Issue = struct {
     /// - `env: anytype`: Borrowed caller environment supplying allocator, I/O, and selected capabilities.
     /// Returns (`void`): no value.
     pub fn bindAllocator(self: *Issue, env: anytype) void {
-        const R = @typeInfo(@TypeOf(env)).pointer.child;
-        const Field = @tagName(runtime.EnvironmentField.allocator);
-        if (R == void or !@hasField(R, Field)) @compileError("SchemaIssue requires the caller allocator in R");
-        if (@FieldType(R, Field) != std.mem.Allocator) @compileError("R.allocator must be std.mem.Allocator");
-        if (self.allocator == null) self.allocator = env.allocator;
+        if (self.allocator == null) self.allocator = structural.workAllocator(env);
     }
 
     /// Construct a custom typed validation issue.

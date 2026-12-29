@@ -1,6 +1,7 @@
 //! Transactional permit accounting. Blocked acquisitions return `waiting`;
 //! their enclosing transaction chooses retry on the observed reference.
 const tx = @import("transaction.zig");
+const outcomes = @import("../core/outcome.zig");
 
 /// `ConfigurationError` cases: `initial_exceeds_maximum`.
 pub const ConfigurationError = enum { initial_exceeds_maximum };
@@ -20,8 +21,8 @@ pub const Semaphore = struct {
     /// - `domain: *tx.Domain`: Transaction domain containing the cells and journal for this operation.
     /// - `initial: usize`: Number of permits initially available; it must not exceed `maximum`.
     /// - `maximum: usize`: upper bound on permits; `initial` must not exceed it.
-    /// Returns (`@import("../outcome.zig").Result(Self, ConfigurationError)`): An ok/err Result; owned payloads must be released according to their type contract.
-    pub fn init(domain: *tx.Domain, initial: usize, maximum: usize) @import("../outcome.zig").Result(Self, ConfigurationError) {
+    /// Returns (`outcomes.Result(Self, ConfigurationError)`): An ok/err Result; owned payloads must be released according to their type contract.
+    pub fn init(domain: *tx.Domain, initial: usize, maximum: usize) outcomes.Result(Self, ConfigurationError) {
         if (initial > maximum) return .{ .err = .initial_exceeds_maximum };
         return .{ .ok = .{ .reference = tx.Ref(State).init(domain, .{
             .available = initial,

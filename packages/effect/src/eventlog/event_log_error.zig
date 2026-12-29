@@ -1,5 +1,5 @@
 //! Event journal authority is distinct from notifications and handler effects.
-const outcomes = @import("../outcome.zig");
+const outcomes = @import("../core/outcome.zig");
 
 /// Specialize the typed eventlog error channel from its compile-time error type.
 /// Parameters:

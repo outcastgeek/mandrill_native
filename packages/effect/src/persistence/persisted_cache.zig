@@ -2,11 +2,12 @@
 //! The memory cache has its own TTL; shared persistence alone does not provide
 //! a cross-process single-flight guarantee.
 const std = @import("std");
-const effects = @import("../effect.zig");
-const outcomes = @import("../outcome.zig");
-const cache = @import("../cache.zig");
+const effects = @import("../core/effect.zig");
+const outcomes = @import("../core/outcome.zig");
+const cache = @import("../primitives/cache.zig");
 const storage = @import("key_value_store.zig");
-const Cancellation = @import("../internal/runtime.zig").Cancellation;
+const Cancellation = @import("../core/cancellation.zig").Cancellation;
+const diagnostics = @import("../runtime/diagnostics.zig");
 
 /// Specialize the typed read outcome for persistence operations.
 /// Parameters:
@@ -184,10 +185,12 @@ pub fn PersistedCache(
     const Loaded = Value(A);
     const Memory = cache.Cache(Key, Loaded, E);
     comptime {
-        if (!@hasField(R, "allocator") or @FieldType(R, "allocator") != std.mem.Allocator or
-            !@hasField(R, "io") or @FieldType(R, "io") != std.Io or
-            !@hasField(R, "async_engine"))
-            @compileError("PersistedCache requires allocator, io and an async engine in R");
+        if (@hasField(R, "allocator"))
+            @compileError(diagnostics.allocator_removed);
+        if (!effects.hasMemoryCapability(R))
+            @compileError(diagnostics.memory_field);
+        if (!@hasField(R, "io"))
+            @compileError(diagnostics.io_field);
     }
     return struct {
         const Self = @This();
@@ -266,25 +269,27 @@ pub fn PersistedCache(
         ///   is installed.
         /// Returns (`outcomes.Exit(Self, E)`): Carries `Self` on `.success` or `E` on `.fail`; `.die`, `.interrupt`, and `.cleanup` preserve other terminal causes.
         pub fn create(env: *const R, config: cache.Config(Key, E)) outcomes.Exit(Self, E) {
-            const context = env.allocator.create(Context) catch return .{ .die = outcomes.Defect.out_of_memory };
-            context.* = .{ .allocator = env.allocator, .env = env };
+            const alloc = effects.resolveWorkAllocator(R, env, .{}) orelse
+                return .{ .die = outcomes.Defect.out_of_memory(diagnostics.missing_runtime_storage) };
+            const context = alloc.create(Context) catch return .{ .die = outcomes.Defect.out_of_memory(diagnostics.allocation_failed) };
+            context.* = .{ .allocator = alloc, .env = env };
             const initialized = Memory.create(env, config, .{ .userdata = context, .run = Context.load, .deinit = Context.deinit });
             return switch (initialized) {
                 .success => |owner| .{ .success = .{ .memory = owner, .context = context } },
                 .fail => |problem| blk: {
-                    env.allocator.destroy(context);
+                    alloc.destroy(context);
                     break :blk .{ .fail = problem };
                 },
                 .die => |defect| blk: {
-                    env.allocator.destroy(context);
+                    alloc.destroy(context);
                     break :blk .{ .die = defect };
                 },
                 .interrupted => blk: {
-                    env.allocator.destroy(context);
+                    alloc.destroy(context);
                     break :blk .interrupted;
                 },
                 .finalization_failed => |failure| blk: {
-                    env.allocator.destroy(context);
+                    alloc.destroy(context);
                     break :blk .{ .finalization_failed = failure };
                 },
             };

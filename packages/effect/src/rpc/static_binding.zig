@@ -1,5 +1,6 @@
 //! Retain the exact original static handler in runtime registry metadata.
-const effects = @import("../effect.zig");
+const effects = @import("../core/effect.zig");
+const streams = @import("../core/stream.zig");
 const protocol = @import("protocol.zig");
 
 pub fn Binding(comptime source: anytype) type {
@@ -16,7 +17,7 @@ pub fn Binding(comptime source: anytype) type {
         pub const static_rpc_binding = struct {
             pub const handler = source;
         };
-        pub const Result = if (unary) effects.Effect(Op.Success, Op.DomainError, R) else effects.Stream(Op.Event, Op.DomainError, R);
+        pub const Result = if (unary) effects.Effect(Op.Success, Op.DomainError, R) else streams.Stream(Op.Event, Op.DomainError, R);
         comptime operation: Op = source.operation,
         pub fn invoke(_: *const @This(), request: *const Op.Request) Result {
             if (!unary) @compileError("a streaming operation needs the streaming invocation path");

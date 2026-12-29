@@ -140,7 +140,7 @@ export fn pure_write_boolean(value: bool, writer: *fx.JsonWriter.Writer) bool {
     return fx.JsonCodec.boolean.writeJson(&value, writer) == .success;
 }
 const Tagged = union(enum) { integer: i64, boolean: bool };
-const TaggedEnv = struct { allocator: std.mem.Allocator };
+const TaggedEnv = struct { memory: fx.memory.Memory };
 const TaggedSchema = fx.VariantSchema.Variant(Tagged, TaggedEnv, "kind", "value", .{ fx.VariantSchema.taggedCase("integer", "integer", fx.JsonCodec.signed_integer), fx.VariantSchema.taggedCase("boolean", "boolean", fx.JsonCodec.boolean) });
 export fn handwritten_tagged_integer(value: i64) i64 {
     const tagged: Tagged = .{ .integer = value };
@@ -174,13 +174,25 @@ export fn dsl_pipeline(input: u32) u32 {
 export fn dsl_structured(input: u32) u32 {
     const env: Env = .{ .input = input };
     const p = fx.dsl.program;
-    const Steps = struct {
-        fn twice(value: *const u32, _: *const Env) u32 {
-            return double(value.*);
-        }
-    };
-    const described = comptime p.describe(.{ p.native("a", .{}, read), p.native("b", .{"a"}, Steps.twice), p.native("result", .{"b"}, Steps.twice) });
-    return fx.run(&env, described).success;
+    const compiled = comptime p.compile(void, void, Env, .{
+        p.native("a", .{ .run = struct {
+            fn step(ctx: anytype) u32 {
+                return read(ctx.env);
+            }
+        }.step }),
+        p.native("b", .{ .run = struct {
+            fn step(ctx: anytype) u32 {
+                return double(ctx.a);
+            }
+        }.step }),
+        p.native("result", .{ .run = struct {
+            fn step(ctx: anytype) u32 {
+                return double(ctx.b);
+            }
+        }.step }),
+    });
+    const empty: void = {};
+    return compiled.run(&env, &empty).success;
 }
 
 export fn handwritten_sixteen(input: u32) u32 {
@@ -189,11 +201,88 @@ export fn handwritten_sixteen(input: u32) u32 {
 export fn dsl_structured_sixteen(input: u32) u32 {
     const env: Env = .{ .input = input };
     const p = fx.dsl.program;
-    const Steps = struct {
-        fn twice(value: *const u32, _: *const Env) u32 {
-            return double(value.*);
-        }
-    };
-    const described = comptime p.describe(.{ p.native("s0", .{}, read), p.native("s1", .{"s0"}, Steps.twice), p.native("s2", .{"s1"}, Steps.twice), p.native("s3", .{"s2"}, Steps.twice), p.native("s4", .{"s3"}, Steps.twice), p.native("s5", .{"s4"}, Steps.twice), p.native("s6", .{"s5"}, Steps.twice), p.native("s7", .{"s6"}, Steps.twice), p.native("s8", .{"s7"}, Steps.twice), p.native("s9", .{"s8"}, Steps.twice), p.native("s10", .{"s9"}, Steps.twice), p.native("s11", .{"s10"}, Steps.twice), p.native("s12", .{"s11"}, Steps.twice), p.native("s13", .{"s12"}, Steps.twice), p.native("s14", .{"s13"}, Steps.twice), p.native("s15", .{"s14"}, Steps.twice) });
-    return fx.run(&env, described).success;
+    const compiled = comptime p.compile(void, void, Env, .{
+        p.native("s0", .{ .run = struct {
+            fn step(ctx: anytype) u32 {
+                return read(ctx.env);
+            }
+        }.step }),
+        p.native("s1", .{ .run = struct {
+            fn step(ctx: anytype) u32 {
+                return double(ctx.s0);
+            }
+        }.step }),
+        p.native("s2", .{ .run = struct {
+            fn step(ctx: anytype) u32 {
+                return double(ctx.s1);
+            }
+        }.step }),
+        p.native("s3", .{ .run = struct {
+            fn step(ctx: anytype) u32 {
+                return double(ctx.s2);
+            }
+        }.step }),
+        p.native("s4", .{ .run = struct {
+            fn step(ctx: anytype) u32 {
+                return double(ctx.s3);
+            }
+        }.step }),
+        p.native("s5", .{ .run = struct {
+            fn step(ctx: anytype) u32 {
+                return double(ctx.s4);
+            }
+        }.step }),
+        p.native("s6", .{ .run = struct {
+            fn step(ctx: anytype) u32 {
+                return double(ctx.s5);
+            }
+        }.step }),
+        p.native("s7", .{ .run = struct {
+            fn step(ctx: anytype) u32 {
+                return double(ctx.s6);
+            }
+        }.step }),
+        p.native("s8", .{ .run = struct {
+            fn step(ctx: anytype) u32 {
+                return double(ctx.s7);
+            }
+        }.step }),
+        p.native("s9", .{ .run = struct {
+            fn step(ctx: anytype) u32 {
+                return double(ctx.s8);
+            }
+        }.step }),
+        p.native("s10", .{ .run = struct {
+            fn step(ctx: anytype) u32 {
+                return double(ctx.s9);
+            }
+        }.step }),
+        p.native("s11", .{ .run = struct {
+            fn step(ctx: anytype) u32 {
+                return double(ctx.s10);
+            }
+        }.step }),
+        p.native("s12", .{ .run = struct {
+            fn step(ctx: anytype) u32 {
+                return double(ctx.s11);
+            }
+        }.step }),
+        p.native("s13", .{ .run = struct {
+            fn step(ctx: anytype) u32 {
+                return double(ctx.s12);
+            }
+        }.step }),
+        p.native("s14", .{ .run = struct {
+            fn step(ctx: anytype) u32 {
+                return double(ctx.s13);
+            }
+        }.step }),
+        p.native("s15", .{ .run = struct {
+            fn step(ctx: anytype) u32 {
+                return double(ctx.s14);
+            }
+        }.step }),
+    });
+    const empty: void = {};
+    return compiled.run(&env, &empty).success;
 }

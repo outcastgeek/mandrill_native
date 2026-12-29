@@ -1,6 +1,6 @@
 //! Domain failures retain their typed channel and every non-fail Exit case.
-const outcomes = @import("../outcome.zig");
-const effects = @import("../effect.zig");
+const outcomes = @import("../core/outcome.zig");
+const effects = @import("../core/effect.zig");
 const Issue = @import("schema_issue.zig").Issue;
 /// Pair lazy representation-generic callbacks with domain failure E and independent D/W environments.
 /// Inputs are borrowed through join; the codec does not add an allocator or executor outside R.

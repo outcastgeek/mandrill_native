@@ -1,7 +1,7 @@
 //! Public, provider-neutral encoded WorkflowEngine contract. It does not
 //! depend on Cluster or expose a database object to workflow definitions.
-const effects = @import("../effect.zig");
-const outcomes = @import("../outcome.zig");
+const effects = @import("../core/effect.zig");
+const outcomes = @import("../core/outcome.zig");
 const types = @import("workflow_types.zig");
 const workflow_error = @import("workflow_error.zig");
 
@@ -250,7 +250,7 @@ pub fn WorkflowEngine(comptime R: type, comptime ProviderError: type, comptime g
             return ControlEffect.deferEffect(struct {
                 fn start(env: *const R) ControlEffect {
                     var observed = poll(select_engine, select_execution);
-                    return observed.flatMapOwned(env, struct {
+                    return observed.flatMapOwned(env, types.ControlResult, struct {
                         fn resumeObserved(state: types.ExecutionState, current: *const R) ControlEffect {
                             var owned = state;
                             defer owned.deinit();

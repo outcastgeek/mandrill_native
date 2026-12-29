@@ -1,5 +1,5 @@
 //! Event roles infer the existing definition and handler from one declaration.
-const effects = @import("../effect.zig");
+const effects = @import("../core/effect.zig");
 const events = @import("../eventlog/event.zig");
 const roles = @import("roles.zig");
 const inference = @import("inference.zig");

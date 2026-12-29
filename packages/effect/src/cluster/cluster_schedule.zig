@@ -1,10 +1,10 @@
 //! Logical recurring entity occurrences. A schedule describes calendar and
 //! overlap policy only; it neither reads the clock nor launches an OS timer.
 const std = @import("std");
-const outcomes = @import("../outcome.zig");
-const deadlines = @import("../deadline.zig");
-const keys = @import("../primary_key.zig");
-const cron = @import("../cron.zig");
+const outcomes = @import("../core/outcome.zig");
+const deadlines = @import("../services/deadline.zig");
+const keys = @import("../services/primary_key.zig");
+const cron = @import("../services/cron.zig");
 const types = @import("cluster_types.zig");
 
 /// Policy for missed scheduled firings, including bounded replay.

@@ -2,10 +2,11 @@
 //! A persisted record owns a versioned full Exit wire value. Missing, expiry,
 //! malformed bytes and incompatible schema versions remain distinct outcomes.
 const std = @import("std");
-const outcomes = @import("../outcome.zig");
-const effects = @import("../effect.zig");
-const keys = @import("../primary_key.zig");
-const deadlines = @import("../deadline.zig");
+const outcomes = @import("../core/outcome.zig");
+const effects = @import("../core/effect.zig");
+const keys = @import("../services/primary_key.zig");
+const deadlines = @import("../services/deadline.zig");
+const diagnostics = @import("../runtime/diagnostics.zig");
 const wire = @import("../schema/outcome_codec.zig");
 const typed = @import("../schema/typed_outcome_codec.zig");
 const Issue = @import("../schema/schema_issue.zig").Issue;
@@ -174,13 +175,17 @@ pub fn Persistable(
         }
 
         fn ownKey(comptime self: Self, env: *const R) outcomes.Exit(outcomes.OwnedSlice(u8), Failure) {
+            const alloc = effects.resolveWorkAllocator(R, env, .{}) orelse
+                return .{ .die = outcomes.Defect.out_of_memory(diagnostics.missing_runtime_storage) };
             const borrowed = self.select_key(env);
             if (keys.inspectEncoded(borrowed) == .err) return .{ .fail = .malformed };
-            const copied = env.allocator.dupe(u8, borrowed) catch return .{ .die = outcomes.Defect.out_of_memory };
-            return .{ .success = .{ .items = copied, .allocator = env.allocator } };
+            const copied = alloc.dupe(u8, borrowed) catch return .{ .die = outcomes.Defect.out_of_memory(diagnostics.allocation_failed) };
+            return .{ .success = .{ .items = copied, .allocator = alloc } };
         }
 
         fn readBytes(comptime self: Self, env: *const R, encoded: []const u8) outcomes.Exit(Read, Failure) {
+            _ = effects.resolveWorkAllocator(R, env, .{}) orelse
+                return .{ .die = outcomes.Defect.out_of_memory(diagnostics.missing_runtime_storage) };
             if (encoded.len < Header.schema_version_bytes) return .{ .fail = .{ .schema = Issue.init(env, .decode, .invalid_value) } };
             var actual_version: u32 = 0;
             for (encoded[0..Header.schema_version_bytes]) |digit| actual_version = (actual_version << @bitSizeOf(u8)) | digit;
@@ -191,32 +196,34 @@ pub fn Persistable(
             const raw = wire.decode(env, encoded[Header.schema_version_bytes..], self.limits);
             const parsed = switch (raw) {
                 .success => |value| value,
-                else => return outcomes.mapError(Failure, outcomes.castFailure(Read, raw), env.allocator, mapIssue),
+                else => return outcomes.mapError(Read, Issue, Failure, outcomes.castFailure(Read, raw), mapIssue),
             };
             const decoded = self.codec.decodeDirect(self.select_decode_environment(env), parsed);
             const result: outcomes.Exit(Read, Issue) = switch (decoded) {
                 .success => |value| .{ .success = .{ .found = value } },
                 else => outcomes.castFailure(Read, decoded),
             };
-            return outcomes.mapError(Failure, result, env.allocator, mapIssue);
+            return outcomes.mapError(Read, Issue, Failure, result, mapIssue);
         }
 
         fn encodeBytes(comptime self: Self, env: *const R, source: *const Outcome) outcomes.Exit(outcomes.OwnedSlice(u8), Failure) {
+            const alloc = effects.resolveWorkAllocator(R, env, .{}) orelse
+                return .{ .die = outcomes.Defect.out_of_memory(diagnostics.missing_runtime_storage) };
             const prepared = self.codec.encodeDirect(self.select_encode_environment(env), source);
             var representation = switch (prepared) {
                 .success => |value| value,
-                else => return outcomes.mapError(Failure, outcomes.castFailure(outcomes.OwnedSlice(u8), prepared), env.allocator, mapIssue),
+                else => return outcomes.mapError(outcomes.OwnedSlice(u8), Issue, Failure, outcomes.castFailure(outcomes.OwnedSlice(u8), prepared), mapIssue),
             };
             defer representation.deinit();
             const encoded = wire.encode(env, &representation, self.limits);
             var bytes = switch (encoded) {
                 .success => |value| value,
-                else => return outcomes.mapError(Failure, encoded, env.allocator, mapIssue),
+                else => return outcomes.mapError(outcomes.OwnedSlice(u8), Issue, Failure, encoded, mapIssue),
             };
             defer bytes.deinit();
             const total = std.math.add(usize, Header.schema_version_bytes, bytes.items.len) catch
                 return .{ .fail = .{ .schema = Issue.init(env, .encode, .size_limit) } };
-            const buffer = env.allocator.alloc(u8, total) catch return .{ .die = outcomes.Defect.out_of_memory };
+            const buffer = alloc.alloc(u8, total) catch return .{ .die = outcomes.Defect.out_of_memory(diagnostics.allocation_failed) };
             var version = self.schema_version;
             var index = Header.schema_version_bytes;
             while (index > 0) {
@@ -225,7 +232,7 @@ pub fn Persistable(
                 version >>= @bitSizeOf(u8);
             }
             std.mem.copyForwards(u8, buffer[Header.schema_version_bytes..], bytes.items);
-            return .{ .success = .{ .items = buffer, .allocator = env.allocator } };
+            return .{ .success = .{ .items = buffer, .allocator = alloc } };
         }
 
         fn prepareWrite(comptime self: Self, env: *const R, source: *const Outcome) outcomes.Exit(WriteRequest, Failure) {
@@ -272,7 +279,7 @@ pub fn Persistable(
                     return effects.Effect(void, Failure, R).succeed({});
                 }
             }.release);
-            return loaded.flatMapOwned(construction_env, struct {
+            return loaded.flatMapOwned(construction_env, Read, struct {
                 fn decode(found: storage.Read, env: *const R) effects.Effect(Read, Failure, R) {
                     const Out = effects.Effect(Read, Failure, R);
                     return switch (found) {

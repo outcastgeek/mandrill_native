@@ -2,7 +2,7 @@
 //! constraints; it is not a witness that can construct an arbitrary Zig type.
 //! Typed constructors, projections and codecs supply that separate proof.
 const std = @import("std");
-const outcomes = @import("../outcome.zig");
+const outcomes = @import("../core/outcome.zig");
 
 /// Wire-level primitive kind. It describes representation, not a Zig value constructor.
 pub const Primitive = enum {

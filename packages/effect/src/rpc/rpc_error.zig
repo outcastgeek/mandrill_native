@@ -1,5 +1,5 @@
 //! RPC keeps domain, middleware, payload and session failures separate.
-const outcomes = @import("../outcome.zig");
+const outcomes = @import("../core/outcome.zig");
 const Issue = @import("../schema/schema_issue.zig").Issue;
 
 /// Defect information received from a remote peer without recasting it as domain `E`.

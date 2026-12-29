@@ -2,8 +2,8 @@
 //! A schema factory is evaluated at comptime only when an operation uses it;
 //! the box breaks the otherwise infinite type-level expansion.
 const std = @import("std");
-const outcomes = @import("../outcome.zig");
-const effects = @import("../effect.zig");
+const outcomes = @import("../core/outcome.zig");
+const effects = @import("../core/effect.zig");
 const Issue = @import("schema_issue.zig").Issue;
 const structural = @import("internal/structural.zig");
 const parser = @import("internal/parser.zig");
@@ -21,28 +21,30 @@ pub fn OwnedBox(comptime T: type) type {
         /// Ownership marker read by `Exit`/`Result` cleanup helpers; this payload implements `deinit`
         /// and must be released after use.
         pub const effect_owned_payload = true;
+        pub const effect_output_owner_witness = true;
         value: *T,
         allocator: std.mem.Allocator,
 
         /// Consumes `item`, including when the caller allocator cannot retain
-        /// it. The allocator is taken from R, never passed separately.
+        /// it. The allocator is taken from `R.memory`, never passed separately.
         ///
         /// Parameters:
-        /// - `env: anytype`: Borrowed caller environment supplying allocator, I/O, and selected
-        ///   capabilities.
+        /// - `env: anytype`: Borrowed caller environment supplying sealed `memory` and `work_region`.
         /// - `item: T`: Typed item inserted into the collection.
         /// Returns (`outcomes.Exit(Self, Issue)`): Carries `Self` on `.success` or `Issue` on `.fail`; `.die`, `.interrupt`, and `.cleanup` preserve other terminal causes.
         pub fn init(env: anytype, item: T) outcomes.Exit(Self, Issue) {
-            const R = @typeInfo(@TypeOf(env)).pointer.child;
-            if (!@hasField(R, "allocator") or @FieldType(R, "allocator") != std.mem.Allocator)
-                @compileError("OwnedBox requires R.allocator");
-            const storage = env.allocator.create(T) catch {
+            const alloc = structural.workAllocator(env) orelse {
                 var discarded = item;
                 outcomes.discardPayload(&discarded);
-                return .{ .die = outcomes.Defect.out_of_memory };
+                return .{ .die = outcomes.Defect.out_of_memory("OwnedBox requires R.memory and work_region") };
+            };
+            const storage = alloc.create(T) catch {
+                var discarded = item;
+                outcomes.discardPayload(&discarded);
+                return .{ .die = outcomes.Defect.out_of_memory("OwnedBox allocation failed") };
             };
             storage.* = item;
-            return .{ .success = .{ .value = storage, .allocator = env.allocator } };
+            return .{ .success = .{ .value = storage, .allocator = alloc } };
         }
 
         /// Release resources owned by this value.
@@ -60,7 +62,7 @@ pub fn OwnedBox(comptime T: type) type {
         /// Parameters:
         /// - `self: *const Self`: Borrowed receiver; the caller keeps the referenced object alive through this call, and this pointer cannot mutate it.
         /// Returns (`error{OutOfMemory}!Self`): copied value on success; `OutOfMemory` if owned storage could not be cloned. The source remains valid.
-        pub fn clone(self: *const Self) error{OutOfMemory}!Self {
+        pub fn clone(self: *const Self) outcomes.CloneError!Self {
             const copied = try self.allocator.create(T);
             errdefer self.allocator.destroy(copied);
             copied.* = try outcomes.clonePayload(self.value.*);
@@ -76,6 +78,7 @@ pub fn InferredOwnedBox(comptime T: type) type {
     return struct {
         const Self = @This();
         pub const effect_owned_payload = true;
+        pub const effect_output_owner_witness = true;
         value: *T,
         allocator: std.mem.Allocator,
 
@@ -95,7 +98,7 @@ pub fn InferredOwnedBox(comptime T: type) type {
             owner.deinit();
             self.* = undefined;
         }
-        pub fn clone(self: *const Self) error{OutOfMemory}!Self {
+        pub fn clone(self: *const Self) outcomes.CloneError!Self {
             const owner = try self.borrowedOwner().clone();
             return .{ .value = &owner.value.value, .allocator = owner.allocator };
         }
@@ -128,8 +131,7 @@ fn BoxWithOwner(comptime T: type, comptime R: type, comptime max_depth: usize, c
         if (max_depth == 0) @compileError("recursive schema depth must permit at least one box");
         if (reference_name.len == 0 or !std.unicode.utf8ValidateSlice(reference_name))
             @compileError("recursive schema requires a stable named reference");
-        if (!@hasField(R, "allocator") or @FieldType(R, "allocator") != std.mem.Allocator)
-            @compileError("recursive schema requires R.allocator");
+        structural.requireMemoryEnvironment(R, "recursive schema");
     }
     return struct {
         const Self = @This();
@@ -224,30 +226,32 @@ fn BoxWithOwner(comptime T: type, comptime R: type, comptime max_depth: usize, c
         ///   joined it.
         /// Returns (`outcomes.Exit(outcomes.OwnedSlice(u8), Issue)`): Carries `outcomes.OwnedSlice(u8)` on `.success` or `Issue` on `.fail`; `.die`, `.interrupt`, and `.cleanup` preserve other terminal causes.
         pub fn encodeBytesDirect(env: *const R, value: *const Decoded) outcomes.Exit(outcomes.OwnedSlice(u8), Issue) {
-            var arena = std.heap.ArenaAllocator.init(env.allocator);
-            defer arena.deinit();
-            var state: structural.EncodeState = .{ .scratch = arena.allocator() };
+            const alloc = structural.workAllocator(env) orelse return .{ .die = outcomes.Defect.out_of_memory("recursive encodeBytesDirect requires R.memory and work_region") };
+            const scratch = structural.scratchAllocator(env) orelse return .{ .die = outcomes.Defect.out_of_memory("recursive encodeBytesDirect requires R.memory/work_region or R.scratch") };
+            var tracked = structural.TrackedScratch.init(scratch);
+            defer tracked.deinit();
+            var state: structural.EncodeState = .{ .scratch = tracked.allocator() };
             const encoded = encodeWithin(env, value, &state);
             const json = switch (encoded) {
                 .success => |item| item,
                 else => return outcomes.castFailure(outcomes.OwnedSlice(u8), encoded),
             };
-            const bytes = std.json.Stringify.valueAlloc(env.allocator, json, .{}) catch
-                return .{ .die = outcomes.Defect.out_of_memory };
-            return .{ .success = .{ .items = bytes, .allocator = env.allocator } };
+            const bytes = std.json.Stringify.valueAlloc(alloc, json, .{}) catch
+                return .{ .die = outcomes.Defect.out_of_memory("recursive encodeBytesDirect stringify allocation failed") };
+            return .{ .success = .{ .items = bytes, .allocator = alloc } };
         }
 
         /// Validate input immediately against this schema.
         /// Parameters:
-        /// - `env: *const R`: Borrowed caller environment supplying allocator, I/O, and selected
-        ///   capabilities.
+        /// - `env: *const R`: Borrowed caller environment supplying sealed `memory`, `work_region`, and optional `scratch`.
         /// - `value: *const Decoded`: Borrowed input; keep its owner alive until the operation has copied or
         ///   joined it.
         /// Returns (`outcomes.Exit(void, Issue)`): Carries no value on `.success` or `Issue` on `.fail`; `.die`, `.interrupt`, and `.cleanup` preserve other terminal causes.
         pub fn validateDirect(env: *const R, value: *const Decoded) outcomes.Exit(void, Issue) {
-            var arena = std.heap.ArenaAllocator.init(env.allocator);
-            defer arena.deinit();
-            var state: structural.EncodeState = .{ .scratch = arena.allocator() };
+            const scratch = structural.scratchAllocator(env) orelse return .{ .die = outcomes.Defect.out_of_memory("recursive validateDirect requires R.memory/work_region or R.scratch") };
+            var tracked = structural.TrackedScratch.init(scratch);
+            defer tracked.deinit();
+            var state: structural.EncodeState = .{ .scratch = tracked.allocator() };
             const checked = encodeWithin(env, value, &state);
             return switch (checked) {
                 .success => .{ .success = {} },

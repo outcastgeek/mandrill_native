@@ -1,8 +1,8 @@
 //! Process-local resource acquisition for one entity activation. The owner
 //! token is durable contract data; the live resource is never persisted.
 //! Each new activation reacquires it and its finalizer runs exactly once.
-const effects = @import("../effect.zig");
-const outcomes = @import("../outcome.zig");
+const effects = @import("../core/effect.zig");
+const outcomes = @import("../core/outcome.zig");
 const capabilities = @import("cluster_capabilities.zig");
 
 /// Specialize scoped acquisition and release of an entity resource.

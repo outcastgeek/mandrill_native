@@ -1,5 +1,49 @@
 const std = @import("std");
 const fx = @import("effect");
+const mem = fx.memory;
+
+const META: mem.RegionId = mem.RegionId.named("metadata");
+const WORK: mem.RegionId = mem.RegionId.named("work");
+const REPLAY: mem.RegionId = mem.RegionId.named("replay");
+const CONTROL: fx.io.IoDomainId = fx.io.IoDomainId.named("control");
+
+const io_plan = fx.io.comptimeIoPlan(1, .{
+    .control = CONTROL,
+    .domains = .{
+        .{
+            .id = CONTROL,
+            .kind = .threaded,
+            .capabilities = .{ .threaded = true, .control = true },
+            .region = WORK,
+            .maximum_owned = 4,
+        },
+    },
+});
+const PrepIo = fx.io.PreparingIo(1, io_plan);
+const IoTopo = fx.io.IoTopology(1, io_plan);
+
+const META_BYTES = mem.demand.partitionBytes(true, 3, &.{});
+const WORK_BYTES = mem.demand.partitionBytes(false, 3, &.{
+    PrepIo.headerAllocationSpec(),
+    PrepIo.taskPoolAllocationSpec(CONTROL),
+    mem.AllocationSpec.slice(u8, 65536, 16),
+});
+const REPLAY_BYTES = mem.demand.partitionBytes(false, 3, &.{
+    mem.AllocationSpec.slice(u8, 8192, 16),
+});
+const TOTAL_BYTES = mem.demand.sumBytes(&.{ META_BYTES, WORK_BYTES, REPLAY_BYTES });
+
+const memory_plan = mem.comptimePlan(3, .{
+    .total = mem.Bytes.new(TOTAL_BYTES),
+    .policy = .bounded_allocation,
+    .metadata_region = META,
+    .partitions = .{
+        .{ .id = META, .capacity = mem.Bytes.new(META_BYTES) },
+        .{ .id = WORK, .capacity = mem.Bytes.new(WORK_BYTES) },
+        .{ .id = REPLAY, .capacity = mem.Bytes.new(REPLAY_BYTES) },
+    },
+});
+
 const E = enum { provider };
 const W = fx.WorkflowBuilder(E, R);
 const Clock = fx.WorkflowDurableClock(R, void, .@"volatile");
@@ -9,6 +53,7 @@ const Child = fx.WorkflowChildStore(R, void, .@"volatile");
 const Engine = fx.WorkflowEngine(R, void, .@"volatile");
 const Parallel = fx.WorkflowDurableParallel;
 const Journal = Parallel.Journal(R, void, .@"volatile");
+
 fn Arg(comptime F: type, comptime index: usize) type {
     return @typeInfo(@typeInfo(F).pointer.child).@"fn".param_types[index].?;
 }
@@ -17,11 +62,14 @@ const ClaimPolicy = Arg(@FieldType(Clock.VTable, "claim_due"), 2);
 const Token = Arg(@FieldType(Clock.VTable, "acknowledge"), 2);
 const Submission = Arg(@FieldType(Queue.VTable, "offer"), 2);
 const Identity = Arg(@FieldType(Deferred.VTable, "observe"), 2);
+
 const R = struct {
-    allocator: std.mem.Allocator,
-    io: std.Io = std.testing.io,
+    memory: mem.Memory,
+    work_region: mem.RegionId = WORK,
+    replay_region: mem.RegionId = REPLAY,
+    io: IoTopo,
     timer_store: *const Clock = undefined,
-    clock: fx.Clock = fx.Clock.fromIo(&std.testing.io),
+    clock: fx.Clock = undefined,
     queue: *const Queue = undefined,
     deferred: *const Deferred = undefined,
     children: *const Child = undefined,
@@ -30,9 +78,9 @@ const R = struct {
     execution: fx.WorkflowTypes.ExecutionId = undefined,
     child: fx.WorkflowTypes.ExecutionId = undefined,
     now: i96 = 1,
-    replay_arena: *std.heap.ArenaAllocator = undefined,
     token: ?Token = null,
 };
+
 const Roles = struct {
     fn now(env: *const R) fx.WallInstant {
         return .{ .unix_nanoseconds = env.now };
@@ -106,50 +154,87 @@ const Roles = struct {
         return .provider;
     }
 };
+
 const scheduled = W.clockSchedule(void, .@"volatile", Roles.clock, Roles.schedule, Roles.clockError);
 const claimed = W.clockClaimDue(void, .@"volatile", Roles.clock, Roles.policy, Roles.clockError);
 const acknowledged = W.clockAcknowledge(void, .@"volatile", Roles.clock, Roles.token, Roles.clockError);
 const offered = W.queueOfferAndObserve(void, void, .@"volatile", .@"volatile", Roles.queue, Roles.deferred, Roles.submission, Roles.identity, Roles.queueError);
 const completed = W.childCompleteAndWake(void, void, .@"volatile", .@"volatile", Roles.children, Roles.engine, Roles.link, Roles.exit, Roles.childFailure);
 const reconciled = W.childReconcile(void, void, .@"volatile", .@"volatile", Roles.children, Roles.engine, Roles.execution, Roles.childFailure);
+
 fn run(env: *const R, comptime step: anytype) fx.Exit(@TypeOf(step).Success, E) {
     var description = W.run(step);
     defer description.deinit();
     return fx.run(env, description);
 }
+
 test "WF-06 durable queue clock and child recovery keep native deduplication leases and pending completion authority" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    var env: R = .{ .allocator = std.testing.allocator, .replay_arena = &arena };
-    var parallel_memory = fx.MemoryWorkflowParallelJournal(R).init(&env);
+    var backing: mem.StaticBacking(3, memory_plan) = .{};
+    var prep = try mem.PreparingMemory.prepareBorrowed(3, memory_plan, backing.slice());
+    var prep_io = try PrepIo.prepare(&prep, .{});
+    var io_topo = prep_io.seal();
+    defer io_topo.deinit();
+    var memory = prep.seal();
+    defer memory.release();
+
+    var ctrl_io = io_topo.controlIo();
+    const IoClockAdapter = struct {
+        const SleepResult = @typeInfo(@typeInfo(@FieldType(fx.Clock.VTable, "sleep")).pointer.child).@"fn".return_type.?;
+        const vtable: fx.Clock.VTable = .{
+            .now = nowImpl,
+            .sleep = sleepImpl,
+        };
+        fn nowImpl(raw: ?*anyopaque) std.Io.Timestamp {
+            const io_ptr: *const std.Io = @ptrCast(@alignCast(raw.?));
+            return std.Io.Clock.awake.now(io_ptr.*);
+        }
+        fn sleepImpl(raw: ?*anyopaque, delay: std.Io.Duration, token: ?*const fx.Cancellation) SleepResult {
+            const io_ptr: *const std.Io = @ptrCast(@alignCast(raw.?));
+            if (delay.nanoseconds < 0) return .{ .err = error.NegativeDuration };
+            if (token) |tok| if (tok.isRequested()) return .{ .err = error.Canceled };
+            if (delay.nanoseconds == 0) return .{ .ok = {} };
+            io_ptr.sleep(delay, .awake) catch return .{ .err = error.Canceled };
+            if (token) |tok| if (tok.isRequested()) return .{ .err = error.Canceled };
+            return .{ .ok = {} };
+        }
+    };
+    const work_alloc = try memory.allocator(WORK);
+    var env: R = .{
+        .memory = memory,
+        .work_region = WORK,
+        .replay_region = REPLAY,
+        .io = io_topo,
+        .clock = fx.Clock.fromProvider(&ctrl_io, &IoClockAdapter.vtable),
+    };
+    var parallel_memory = fx.MemoryWorkflowParallelJournal(R).init(work_alloc, ctrl_io);
     defer parallel_memory.deinit();
     const parallel_cap = parallel_memory.capability();
     env.journal = &parallel_cap;
-    var clock = fx.MemoryWorkflowDurableClock(R, Roles.now).init(&env);
+    var clock = fx.MemoryWorkflowDurableClock(R, Roles.now).init(work_alloc, ctrl_io);
     defer clock.deinit();
     const clock_cap = clock.capability();
     env.timer_store = &clock_cap;
-    var queue = fx.MemoryPersistedQueue(R, Roles.now).init(&env);
+    var queue = fx.MemoryPersistedQueue(R, Roles.now).init(&env, work_alloc);
     defer queue.deinit();
     const queue_cap = queue.capability();
     env.queue = &queue_cap;
-    var deferred = fx.MemoryWorkflowDurableDeferred(R).init(&env);
+    var deferred = fx.MemoryWorkflowDurableDeferred(R).init(work_alloc, ctrl_io);
     defer deferred.deinit();
     const deferred_cap = deferred.capability();
     env.deferred = &deferred_cap;
-    var children = fx.MemoryWorkflowChildStore(R).init(&env);
+    var children = fx.MemoryWorkflowChildStore(R).init(work_alloc, ctrl_io);
     defer children.deinit();
     const child_cap = children.capability();
     env.children = &child_cap;
-    var engine = fx.MemoryWorkflowEngine(R, Roles.now).init(&env);
+    var engine = fx.MemoryWorkflowEngine(R, Roles.now).init(work_alloc, ctrl_io);
     defer engine.deinit();
     const engine_cap = engine.capability();
     env.engine = &engine_cap;
-    var execution = fx.PrimaryKey.encodeDirect(&env, "recovery", &.{.{ .text = "parent" }});
+    var execution = fx.PrimaryKey.encodeDirect(work_alloc, "recovery", &.{.{ .text = "parent" }});
     defer execution.deinit();
     try std.testing.expect(execution == .success);
     env.execution = .{ .encoded = execution.success.items };
-    var child = fx.PrimaryKey.encodeDirect(&env, "recovery", &.{.{ .text = "child" }});
+    var child = fx.PrimaryKey.encodeDirect(work_alloc, "recovery", &.{.{ .text = "child" }});
     defer child.deinit();
     try std.testing.expect(child == .success);
     env.child = .{ .encoded = child.success.items };
@@ -190,29 +275,74 @@ test "WF-06 durable queue clock and child recovery keep native deduplication lea
     var registered = fx.run(&env, registering);
     defer registered.deinit();
     try std.testing.expect(registered == .success);
-    var completion = run(&env, completed);
+    var completion_eff = W.run(completed);
+    var completion_ok = completion_eff.mapOwned(&env, struct {
+        fn ok(report: @TypeOf(completion_eff).Success) bool {
+            var owned = report;
+            defer owned.deinit();
+            return true;
+        }
+    }.ok);
+    defer completion_ok.deinit();
+    var completion = fx.run(&env, completion_ok);
     defer completion.deinit();
-    try std.testing.expect(completion == .success);
-    var recovered = run(&env, reconciled);
+    try std.testing.expect(completion == .success and completion.success);
+    var recovered_eff = W.run(reconciled);
+    var recovered_count = recovered_eff.mapOwned(&env, struct {
+        fn count(report: @TypeOf(recovered_eff).Success) usize {
+            var owned = report;
+            defer owned.deinit();
+            return owned.pending_count;
+        }
+    }.count);
+    defer recovered_count.deinit();
+    var recovered = fx.run(&env, recovered_count);
     defer recovered.deinit();
     try std.testing.expect(recovered == .success);
-    try std.testing.expectEqual(@as(usize, 1), recovered.success.pending_count);
+    try std.testing.expectEqual(@as(usize, 1), recovered.success);
     var acknowledging = child_cap.vtable.acknowledge(child_cap.userdata, &env, Roles.link(&env));
     defer acknowledging.deinit();
     var child_ack = fx.run(&env, acknowledging);
     defer child_ack.deinit();
     try std.testing.expect(child_ack == .success);
-    var after_ack = run(&env, reconciled);
+    var after_eff = W.run(reconciled);
+    var after_count = after_eff.mapOwned(&env, struct {
+        fn count(report: @TypeOf(after_eff).Success) usize {
+            var owned = report;
+            defer owned.deinit();
+            return owned.pending_count;
+        }
+    }.count);
+    defer after_count.deinit();
+    var after_ack = fx.run(&env, after_count);
     defer after_ack.deinit();
     try std.testing.expect(after_ack == .success);
-    try std.testing.expectEqual(@as(usize, 0), after_ack.success.pending_count);
-    var branch = run(&env, recorded_branch);
+    try std.testing.expectEqual(@as(usize, 0), after_ack.success);
+    var branch_eff = W.run(recorded_branch);
+    var branch_summary = branch_eff.mapOwned(&env, struct {
+        fn summarize(rec: @TypeOf(branch_eff).Success) struct { is_executed: bool, val: u32 } {
+            var owned = rec;
+            defer owned.deinit();
+            return .{ .is_executed = owned.source == .executed, .val = if (owned.exit == .success) owned.exit.success else 0 };
+        }
+    }.summarize);
+    defer branch_summary.deinit();
+    var branch = fx.run(&env, branch_summary);
     defer branch.deinit();
-    try std.testing.expect(branch == .success and branch.success.source == .executed);
-    var replay = run(&env, recorded_branch);
+    try std.testing.expect(branch == .success and branch.success.is_executed);
+    var replay_eff = W.run(recorded_branch);
+    var replay_summary = replay_eff.mapOwned(&env, struct {
+        fn summarize(rec: @TypeOf(replay_eff).Success) struct { is_replayed: bool, val: u32 } {
+            var owned = rec;
+            defer owned.deinit();
+            return .{ .is_replayed = owned.source == .replayed, .val = if (owned.exit == .success) owned.exit.success else 0 };
+        }
+    }.summarize);
+    defer replay_summary.deinit();
+    var replay = fx.run(&env, replay_summary);
     defer replay.deinit();
-    try std.testing.expect(replay == .success and replay.success.source == .replayed);
-    try std.testing.expectEqual(@as(u32, 19), replay.success.exit.success);
+    try std.testing.expect(replay == .success and replay.success.is_replayed);
+    try std.testing.expectEqual(@as(u32, 19), replay.success.val);
     const retry = comptime W.retryBranch(u32, .{ .concurrency = 1, .max_attempts = 2 }, W.fail(u32, .provider));
     var exhausted = run(&env, retry);
     defer exhausted.deinit();
@@ -225,12 +355,14 @@ const codec = fx.TypedOutcomeCodec(u32, E, R, R).init(Codec.integer, Codec.failu
 const Codec = struct {
     const limits: fx.StoredOutcome.Limits = .{ .max_payload_bytes = 256, .max_cleanup_records = 8, .max_total_bytes = 1024 };
     fn integer(value: *const u32, env: *const R) fx.Exit(fx.OwnedSlice(u8), Issue) {
-        const bytes = env.allocator.alloc(u8, 4) catch return .{ .die = fx.Defect.out_of_memory };
+        const alloc = env.memory.allocator(WORK) catch return .{ .die = fx.Defect.out_of_memory("missing work region") };
+        const bytes = alloc.alloc(u8, 4) catch return .{ .die = fx.Defect.out_of_memory("codec integer allocation failed") };
         std.mem.writeInt(u32, @ptrCast(bytes.ptr), value.*, .little);
-        return .{ .success = .{ .items = bytes, .allocator = env.allocator } };
+        return .{ .success = .{ .items = bytes, .allocator = alloc } };
     }
     fn failure(_: *const E, env: *const R) fx.Exit(fx.OwnedSlice(u8), Issue) {
-        return .{ .success = .{ .items = env.allocator.alloc(u8, 0) catch return .{ .die = fx.Defect.out_of_memory }, .allocator = env.allocator } };
+        const alloc = env.memory.allocator(WORK) catch return .{ .die = fx.Defect.out_of_memory("missing work region") };
+        return .{ .success = .{ .items = alloc.alloc(u8, 0) catch return .{ .die = fx.Defect.out_of_memory("codec failure allocation failed") }, .allocator = alloc } };
     }
     fn readInteger(bytes: []const u8, _: *const R) fx.Exit(u32, Issue) {
         return if (bytes.len == 4) .{ .success = std.mem.readInt(u32, @ptrCast(bytes.ptr), .little) } else .{ .fail = Issue.pure(.decode, .invalid_value) };
@@ -256,7 +388,7 @@ const Codec = struct {
     }
     fn decode(bytes: []const u8, env: *const R) fx.Exit(IntegerExit, Issue) {
         var decoding = env.*;
-        decoding.allocator = env.replay_arena.allocator();
+        decoding.work_region = env.replay_region;
         const parsed = fx.StoredOutcome.decode(&decoding, bytes, limits);
         if (parsed != .success) return cast(IntegerExit, parsed);
         const decoded = codec.decodeDirect(&decoding, parsed.success);

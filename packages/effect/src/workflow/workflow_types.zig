@@ -1,9 +1,9 @@
 //! Data-only workflow identities and states. Code is registered separately;
 //! execution and activity histories never contain live functions or handles.
 const std = @import("std");
-const keys = @import("../primary_key.zig");
-const outcomes = @import("../outcome.zig");
-const deadlines = @import("../deadline.zig");
+const keys = @import("../services/primary_key.zig");
+const outcomes = @import("../core/outcome.zig");
+const deadlines = @import("../services/deadline.zig");
 
 /// Owned bytes buffer paired with its allocator; release it with `deinit`.
 pub const Bytes = outcomes.OwnedSlice(u8);

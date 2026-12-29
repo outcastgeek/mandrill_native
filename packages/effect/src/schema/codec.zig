@@ -1,8 +1,8 @@
 //! Bidirectional typed codecs. Decoded and encoded values, and the two
 //! dependency environments, remain independent type parameters.
 const std = @import("std");
-const outcomes = @import("../outcome.zig");
-const effects = @import("../effect.zig");
+const outcomes = @import("../core/outcome.zig");
+const effects = @import("../core/effect.zig");
 const legacy = @import("../schema.zig");
 const Issue = @import("schema_issue.zig").Issue;
 const Ast = @import("schema_ast.zig");

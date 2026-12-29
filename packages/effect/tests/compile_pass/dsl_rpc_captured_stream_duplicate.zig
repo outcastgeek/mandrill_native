@@ -8,11 +8,19 @@ const fx = fixture.fx;
 const Op = @TypeOf(fixture.operation);
 const Stream = fx.Stream(Op.Event, i64, fixture.Env);
 fn handle(_: anytype, _: *const i64, _: *const fixture.Env) Stream {
-    return .{ .open_fn = struct {
-        fn open(_: *fx.Scope(i64)) fx.Effect(fx.StreamReader(Op.Event, i64, fixture.Env), i64, fixture.Env) {
-            return fx.Effect(fx.StreamReader(Op.Event, i64, fixture.Env), i64, fixture.Env).die(fx.Defect.init("fixture"));
+    return Stream.fromManagedPull(fx.Effect(void, i64, fixture.Env).succeed({}), struct {
+        fn next(_: void) fx.Effect(fx.Chunk(Op.Event), i64, fixture.Env) {
+            return fx.Effect(fx.Chunk(Op.Event), i64, fixture.Env).fromOutcome(struct {
+                fn done(_: *const fixture.Env) fx.Exit(fx.Chunk(Op.Event), i64) {
+                    return .{ .success = .end };
+                }
+            }.done);
         }
-    }.open };
+    }.next, struct {
+        fn release(_: void) fx.Effect(void, i64, fixture.Env) {
+            return fx.Effect(void, i64, fixture.Env).succeed({});
+        }
+    }.release);
 }
 
 fn use(registry: anytype, inputs: anytype, _: *const fixture.Env) @TypeOf(registry.open(inputs.scope, fixture.operation, inputs.request)) {
@@ -20,7 +28,7 @@ fn use(registry: anytype, inputs: anytype, _: *const fixture.Env) @TypeOf(regist
 }
 pub fn main() void {
     const env = fixture.environment();
-    var scope: fx.Scope(i64) = .init(&env);
+    var scope: fx.Scope(i64, fixture.CONTROL) = undefined;
     var described = fx.dsl.withRpcRegistry(&env, .{
         .definition = fx.dsl.declareMetadata(.{ .use = use }),
         .inputs = .{ .bindings = .{ .{ .definition = fx.dsl.declareMetadata(.{ .operation = fixture.operation, .handler = handle }), .inputs = .{} }, .{ .definition = fx.dsl.declareMetadata(.{ .operation = other, .handler = handle }), .inputs = .{} } }, .scope = &scope, .request = @as(i64, 1) },

@@ -1,8 +1,9 @@
 //! Typed RPC middleware acquires a service in the caller's R, projects a
 //! handler environment, and preserves domain and middleware failures apart.
 const std = @import("std");
-const outcomes = @import("../outcome.zig");
-const effects = @import("../effect.zig");
+const outcomes = @import("../core/outcome.zig");
+const effects = @import("../core/effect.zig");
+const diagnostics = @import("../runtime/diagnostics.zig");
 const variants = @import("../schema/variant_schema.zig");
 const protocol = @import("protocol.zig");
 
@@ -228,12 +229,18 @@ pub fn Middleware(comptime Service: type, comptime MiddlewareError: type, compti
             const Projection = @import("../dsl/inference.zig").result(connect, &.{ *const Request, *const Service, *const R }, "RPC middleware.project");
             if (Projection != HandlerEnv and Projection != outcomes.Result(HandlerEnv, MiddlewareError) and Projection != effects.Effect(HandlerEnv, MiddlewareError, R)) @compileError("RPC middleware.project requires HandlerEnv, exact Result(HandlerEnv,MiddlewareError), or exact Effect(HandlerEnv,MiddlewareError,R)");
             comptime {
-                if (!@hasField(R, "allocator") or @FieldType(R, "allocator") != std.mem.Allocator or
-                    !@hasField(R, "io") or @FieldType(R, "io") != std.Io)
-                    @compileError("RPC middleware requires allocator and io in R");
-                if (!@hasField(HandlerEnv, "allocator") or @FieldType(HandlerEnv, "allocator") != std.mem.Allocator or
-                    !@hasField(HandlerEnv, "io") or @FieldType(HandlerEnv, "io") != std.Io)
-                    @compileError("RPC handler environment must preserve allocator and io capabilities");
+                if (@hasField(R, "allocator"))
+                    @compileError(diagnostics.allocator_removed);
+                if (!effects.hasMemoryCapability(R))
+                    @compileError(diagnostics.memory_field);
+                if (!@hasField(R, "io"))
+                    @compileError(diagnostics.io_field);
+                if (@hasField(HandlerEnv, "allocator"))
+                    @compileError(diagnostics.allocator_removed);
+                if (!effects.hasMemoryCapability(HandlerEnv))
+                    @compileError(diagnostics.memory_field);
+                if (!@hasField(HandlerEnv, "io"))
+                    @compileError(diagnostics.io_field);
             }
             const Source = struct {
                 pub const effect_owned_payload = true;
@@ -289,9 +296,18 @@ pub fn Middleware(comptime Service: type, comptime MiddlewareError: type, compti
                     return self.handle(current);
                 }
                 fn handle(self: *const @This(), current: *const R) Program {
-                    var handled = handler(self.request, &self.inner.projected.?);
-                    var provided = handled.provideOwned(&self.inner.projected.?, R, current);
-                    return provided.mapErrorOwned(current, struct {
+                    const RegionSelf = @This();
+                    const rt_mod = @import("../runtime/state.zig");
+                    var direct = effects.Effect(Output, DomainError, R).fromOwned(current, self, struct {
+                        fn run(s_ptr: *const *const RegionSelf, _: *const R) outcomes.Exit(Output, DomainError) {
+                            const inner_env = &s_ptr.*.inner.projected.?;
+                            var st: rt_mod.State = .{ .services = rt_mod.services(HandlerEnv, inner_env) };
+                            var inner = handler(s_ptr.*.request, inner_env);
+                            defer inner.deinit();
+                            return inner.runWithState(inner_env, &st);
+                        }
+                    }.run);
+                    return direct.mapErrorOwned(current, struct {
                         fn domainError(problem: DomainError) Combined {
                             return .{ .domain = problem };
                         }
@@ -316,10 +332,72 @@ pub fn Middleware(comptime Service: type, comptime MiddlewareError: type, compti
             var seed = Unit.succeed({});
             return seed.flatMapCapturedOwned(env, Output, source, struct {
                 fn run(stored: *const Source, _: void, current: *const R) Program {
-                    const pointer = current.allocator.create(Region.Inner) catch return Program.die(outcomes.Defect.out_of_memory);
+                    const alloc = effects.resolveWorkAllocator(R, current, .{}) orelse return Program.die(outcomes.Defect.out_of_memory(diagnostics.missing_runtime_storage));
+                    const pointer = alloc.create(Region.Inner) catch return Program.die(outcomes.Defect.out_of_memory(diagnostics.allocation_failed));
                     pointer.* = .{};
-                    const region: Region = .{ .allocator = current.allocator, .request = stored.request, .acquisition = stored.acquisition.borrow(), .inner = pointer };
-                    return Acquisition.acquireReleaseFactoryCapturedOwned(current, region, Region.acquire, Region.use, Region.close);
+                    const region: Region = .{ .allocator = alloc, .request = stored.request, .acquisition = stored.acquisition.borrow(), .inner = pointer };
+                    const Node = struct {
+                        header: @import("../runtime/state.zig").DescriptionNode,
+                        payload: Region,
+
+                        fn destroy(header: *@import("../runtime/state.zig").DescriptionNode) void {
+                            const node: *@This() = @alignCast(@fieldParentPtr("header", header));
+                            outcomes.discardPayload(&node.payload);
+                            header.allocator.destroy(node);
+                        }
+
+                        fn ready(run_env: *const R, val: Program.Value, state: *@import("../runtime/state.zig").State) outcomes.Exit(Output, Combined) {
+                            const node: *const @This() = @ptrCast(@alignCast(val.borrowed));
+                            const reg = &node.payload;
+
+                            state.protection += 1;
+                            var acq_eff = Region.acquire(reg, run_env);
+                            defer acq_eff.deinit();
+                            const acq_exit = acq_eff.runWithState(run_env, state);
+                            state.protection -= 1;
+                            if (acq_exit != .success) return effects.recastFailureExit(Output, Combined, acq_exit);
+
+                            const service = acq_exit.success;
+                            var use_eff = Region.use(reg, service, run_env);
+                            defer use_eff.deinit();
+                            const use_exit = use_eff.runWithState(run_env, state);
+
+                            state.protection += 1;
+                            const primary = use_exit.primaryOutcome();
+                            var close_eff = Region.close(reg, service, &primary, run_env);
+                            defer close_eff.deinit();
+                            var close_exit = close_eff.runWithState(run_env, state);
+                            state.protection -= 1;
+
+                            if (close_exit == .success) return use_exit;
+                            var cleanup = outcomes.CleanupStorage(Combined).init(allocFor(run_env, state));
+                            cleanup.appendExit(void, &close_exit);
+                            return @import("../core/async_run.zig").mergeCleanupIntoExit(Output, Combined, use_exit, &cleanup);
+                        }
+
+                        fn allocFor(run_env: *const R, state: *@import("../runtime/state.zig").State) ?std.mem.Allocator {
+                            return effects.resolveCleanupAllocator(R, run_env, state.services);
+                        }
+                    };
+                    const node = alloc.create(Node) catch {
+                        var abandoned = region;
+                        outcomes.discardPayload(&abandoned);
+                        return Program.die(outcomes.Defect.out_of_memory(diagnostics.allocation_failed));
+                    };
+                    node.* = .{
+                        .header = .{
+                            .previous = null,
+                            .allocator = alloc,
+                            .destroy = Node.destroy,
+                            .origin = .effect,
+                        },
+                        .payload = region,
+                    };
+                    return .{
+                        .value = .{ .borrowed = @ptrCast(node) },
+                        .ready = Node.ready,
+                        .ownership = &node.header,
+                    };
                 }
             }.run);
         }

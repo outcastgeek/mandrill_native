@@ -1,12 +1,14 @@
 //! Runtime storage uses the same closed protocol admission and identity rules.
 const std = @import("std");
 const protocol = @import("protocol.zig");
-const storage = @import("../internal/capture_owner.zig");
+const storage = @import("../runtime/capture_owner.zig");
 const captured = @import("captured_handler.zig");
 const static = @import("static_binding.zig");
-const effects = @import("../effect.zig");
-const outcomes = @import("../outcome.zig");
-const rt = @import("../internal/runtime.zig");
+const effects = @import("../core/effect.zig");
+const streams = @import("../core/stream.zig");
+const outcomes = @import("../core/outcome.zig");
+const rt = @import("../runtime/state.zig");
+const diagnostics = @import("../runtime/diagnostics.zig");
 const ownership = @import("../dsl/ownership.zig");
 
 fn Binding(comptime T: type) type {
@@ -14,7 +16,7 @@ fn Binding(comptime T: type) type {
     const held = captured.isCanonical(T) or stream_held;
     if (held or static.isCanonical(T)) return struct {
         pub const Prototype = T;
-        pub const Program = if (stream_held) effects.Stream(T.Descriptor.Event, T.Descriptor.DomainError, T.Environment) else T.Result;
+        pub const Program = if (stream_held) streams.Stream(T.Descriptor.Event, T.Descriptor.DomainError, T.Environment) else T.Result;
         pub const wrapped = held and !stream_held;
         pub const Configuration = void;
         pub const direct_static = !held;
@@ -72,7 +74,7 @@ pub fn Registry(comptime Inputs: type) type {
             return .{ .owner = try Storage.create(allocator, inputs) };
         }
         pub fn retain(self: Self) Self {
-            return .{ .owner = self.owner.retain() };
+            return .{ .owner = self.owner.retainClone() };
         }
         pub fn clone(self: *const Self) error{OutOfMemory}!Self {
             return self.retain();
@@ -163,7 +165,7 @@ pub fn Registry(comptime Inputs: type) type {
                     }
                     fn complete(_: *rt.State, data: ?*anyopaque) rt.Step {
                         const frame: *@This() = @ptrCast(@alignCast(data.?));
-                        const mapped = outcomes.mapErrorCaptured(E, frame.outcome, frame.allocator, frame.capture.*, failure);
+                        const mapped = outcomes.mapErrorCaptured(P.Success, P.Error, E, frame.outcome, frame.capture.*, failure);
                         const result: outcomes.Exit(A, E) = switch (mapped) {
                             .success => |value| .{ .success = success(frame.capture.*, value) },
                             else => outcomes.castFailure(A, mapped),
@@ -173,10 +175,9 @@ pub fn Registry(comptime Inputs: type) type {
                         return parent.adapterFinish(result);
                     }
                 };
-                fn start(state: *rt.State, parent: *Out.RuntimeAdapter.Job) rt.Step {
-                    const cap: *const CallStorage = @ptrCast(@alignCast(parent.program.value.borrowed));
-                    const allocator = state.services.allocatorValue() orelse return parent.adapterFinish(.{ .die = outcomes.Defect.out_of_memory });
-                    const frame = allocator.create(Frame) catch return parent.adapterFinish(.{ .die = outcomes.Defect.out_of_memory });
+                fn start(state: *rt.State, parent: *Out.RuntimeAdapter.Job, cap: *const CallStorage) rt.Step {
+                    const allocator = effects.resolveWorkAllocator(Environment, parent.env, state.services) orelse return parent.adapterFinish(.{ .die = outcomes.Defect.out_of_memory(diagnostics.missing_runtime_storage) });
+                    const frame = allocator.create(Frame) catch return parent.adapterFinish(.{ .die = outcomes.Defect.out_of_memory(diagnostics.allocation_failed) });
                     frame.* = .{ .allocator = allocator, .parent = parent, .capture = cap };
                     const context = cap.borrow();
                     const program = if (comptime B.direct_static)
@@ -197,13 +198,41 @@ pub fn Registry(comptime Inputs: type) type {
                     else
                         .{ .value = @as(Op.Request, request) };
                     const configuration: B.Configuration = if (comptime B.declaration) @field(owner.borrow().bindings, info.@"struct".field_names[Selection.slot]).inputs else {};
-                    const call = CallStorage.create(owner.allocator(), .{ .registry = owner.retain(), .configuration = configuration, .context = context, .request = slot }) catch return Out.die(outcomes.Defect.out_of_memory);
-                    var seed = effects.Effect(void, E, Environment).succeed({});
-                    return seed.flatMapCapturedAllocated(owner.allocator(), A, call, struct {
-                        fn next(cap: *const CallStorage, _: void, _: *const Environment) Out {
-                            return .{ .value = .{ .borrowed = cap }, .start = start };
+                    const alloc = owner.allocator();
+                    var call = CallStorage.create(alloc, .{ .registry = owner.retainClone(), .configuration = configuration, .context = context, .request = slot }) catch return Out.die(outcomes.Defect.out_of_memory(diagnostics.allocation_failed));
+                    const Node = struct {
+                        header: rt.DescriptionNode,
+                        cap: CallStorage,
+
+                        fn destroy(header: *rt.DescriptionNode) void {
+                            const node: *@This() = @alignCast(@fieldParentPtr("header", header));
+                            node.cap.deinit();
+                            header.allocator.destroy(node);
                         }
-                    }.next);
+
+                        fn launch(state: *rt.State, parent: *Out.RuntimeAdapter.Job) rt.Step {
+                            const node: *const @This() = @ptrCast(@alignCast(parent.program.value.borrowed));
+                            return start(state, parent, &node.cap);
+                        }
+                    };
+                    const node = alloc.create(Node) catch {
+                        call.deinit();
+                        return Out.die(outcomes.Defect.out_of_memory(diagnostics.allocation_failed));
+                    };
+                    node.* = .{
+                        .header = .{
+                            .previous = null,
+                            .allocator = alloc,
+                            .destroy = Node.destroy,
+                            .origin = .runtime,
+                        },
+                        .cap = call,
+                    };
+                    return .{
+                        .value = .{ .borrowed = @ptrCast(node) },
+                        .start = Node.launch,
+                        .ownership = &node.header,
+                    };
                 }
             };
         }
@@ -213,7 +242,7 @@ pub fn Registry(comptime Inputs: type) type {
             const Op = @TypeOf(operation);
             const Context = CallContext(Op.Request, B.Configuration);
             const CallStorage = storage.Owner(Context);
-            const Stream = effects.Stream(Op.Event, Op.DomainError, Environment);
+            const Stream = streams.Stream(Op.Event, Op.DomainError, Environment);
             const Adapter = struct {
                 fn build(stored: *const CallStorage, _: *const protocol.Context, _: *const Op.Request, env: *const Environment) Stream {
                     const context = stored.borrow();
@@ -226,12 +255,12 @@ pub fn Registry(comptime Inputs: type) type {
             const Handler = @import("captured_stream_handler.zig").Streaming(operation, CallStorage, Environment, Adapter.build);
             return struct {
                 const Result = Handler.Open;
-                fn make(owner: Storage, scope: *@import("../scope.zig").Scope(Op.DomainError), context: protocol.Context, request: anytype) Result {
+                fn make(owner: Storage, scope: *@import("../core/resources.zig").ScopeFor(Op.DomainError, Environment), context: protocol.Context, request: anytype) Result {
                     const Given = @TypeOf(request);
                     const slot: @FieldType(Context, "request") = if (Given == *const Op.Request or Given == *Op.Request) .{ .borrowed = request } else .{ .value = @as(Op.Request, request) };
                     const configuration: B.Configuration = if (comptime B.declaration) @field(owner.borrow().bindings, info.@"struct".field_names[Selection.slot]).inputs else {};
-                    const call = CallStorage.create(owner.allocator(), .{ .registry = owner.retain(), .configuration = configuration, .context = context, .request = slot }) catch return Result.die(outcomes.Defect.out_of_memory);
-                    var handler = Handler.create(owner.allocator(), call) catch return Result.die(outcomes.Defect.out_of_memory);
+                    const call = CallStorage.create(owner.allocator(), .{ .registry = owner.retainClone(), .configuration = configuration, .context = context, .request = slot }) catch return Result.die(outcomes.Defect.out_of_memory(diagnostics.allocation_failed));
+                    var handler = Handler.create(owner.allocator(), call) catch return Result.die(outcomes.Defect.out_of_memory(diagnostics.allocation_failed));
                     const result = handler.openWith(scope, context, call.borrow().pointer());
                     handler.deinit();
                     return result;
@@ -246,7 +275,13 @@ pub fn Registry(comptime Inputs: type) type {
             return self.openWith(scope, operation, protocol.Context.empty, request);
         }
         pub fn openWith(self: *const Self, scope: anytype, comptime operation: anytype, context: protocol.Context, request: anytype) StreamingInvocation(operation).Result {
-            if (@TypeOf(scope) != *@import("../scope.zig").Scope(@TypeOf(operation).DomainError)) @compileError("runtime RPC stream opening requires the operation's existing Scope(Error)");
+            const ScopePtr = @TypeOf(scope);
+            const scope_mod = @import("../core/scope.zig");
+            if (@typeInfo(ScopePtr) != .pointer or @typeInfo(ScopePtr).pointer.size != .one)
+                @compileError("runtime RPC stream opening requires the operation's existing Scope(Error, domain)");
+            const S = @typeInfo(ScopePtr).pointer.child;
+            if (@typeInfo(S) != .@"struct" or !@hasDecl(S, "io_domain") or S != scope_mod.Scope(@TypeOf(operation).DomainError, S.io_domain))
+                @compileError("runtime RPC stream opening requires the operation's existing Scope(Error, domain)");
             return StreamingInvocation(operation).make(self.owner, scope, context, request);
         }
         /// Value requests move into owned call storage. Pointer requests remain

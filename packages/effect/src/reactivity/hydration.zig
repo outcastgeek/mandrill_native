@@ -1,7 +1,11 @@
 //! Encoded reactive state transfer. Snapshots contain stable identity and
 //! schema-versioned bytes, never tasks, subscriptions, services or closures.
 const std = @import("std");
-const outcomes = @import("../outcome.zig");
+const io_types = @import("../io/types.zig");
+const outcomes = @import("../core/outcome.zig");
+const effects = @import("../core/effect.zig");
+const rt = @import("../runtime/state.zig");
+const diagnostics = @import("../runtime/diagnostics.zig");
 const atom_ref = @import("atom_ref.zig");
 const registry = @import("atom_registry.zig");
 const Issue = @import("../schema/schema_issue.zig").Issue;
@@ -30,8 +34,8 @@ pub const Snapshot = struct {
     /// borrowed fields retain their original lifetime.
     /// Parameters:
     /// - `self: *const @This()`: Borrowed receiver; the caller keeps the referenced object alive through this call, and this pointer cannot mutate it.
-    /// Returns (`error{OutOfMemory}!@This()`): copied value on success; `OutOfMemory` if owned storage could not be cloned. The source remains valid.
-    pub fn clone(self: *const @This()) error{OutOfMemory}!@This() {
+    /// Returns (`outcomes.CloneError!@This()`): copied value on success; error if owned storage could not be cloned. The source remains valid.
+    pub fn clone(self: *const @This()) outcomes.CloneError!@This() {
         var key = try self.key.clone();
         errdefer key.deinit();
         return .{ .key = key, .schema_version = self.schema_version, .revision = self.revision, .bytes = try self.bytes.clone() };
@@ -70,8 +74,8 @@ pub fn Error(comptime T: type) type {
         /// borrowed fields retain their original lifetime.
         /// Parameters:
         /// - `self: *const Self`: Borrowed receiver; the caller keeps the referenced object alive through this call, and this pointer cannot mutate it.
-        /// Returns (`error{OutOfMemory}!Self`): copied value on success; `OutOfMemory` if owned storage could not be cloned. The source remains valid.
-        pub fn clone(self: *const Self) error{OutOfMemory}!Self {
+        /// Returns (`outcomes.CloneError!Self`): copied value on success; error if owned storage could not be cloned. The source remains valid.
+        pub fn clone(self: *const Self) outcomes.CloneError!Self {
             return switch (self.*) {
                 .codec => |issue| .{ .codec = try issue.clone() },
                 else => self.*,
@@ -97,38 +101,37 @@ pub const ImportResult = union(enum) {
 /// - `version: comptime u32`: Compile-time stable version used to reject incompatible encoded or replayed data.
 /// - `Codec: comptime type`: Compile-time codec type with a decoded value and encoded representation.
 /// Returns (`type`): hydrated observable value with revision and source identity.
-pub fn State(comptime T: type, comptime R: type, comptime version: u32, comptime Codec: type) type {
+pub fn State(comptime T: type, comptime R: type, comptime domain: io_types.IoDomainId, comptime version: u32, comptime Codec: type) type {
+    const AtomRegistry = registry.Registry(domain);
+    const AtomRefType = atom_ref.AtomRef(T, domain);
     comptime {
         if (version == 0) @compileError("hydration schema version must be nonzero");
-        if (!@hasField(R, "allocator") or @FieldType(R, "allocator") != std.mem.Allocator or
-            !@hasField(R, "io") or @FieldType(R, "io") != std.Io)
-            @compileError("hydration requires allocator and io in R");
+        effects.requireWorkMemory(R, "hydration.State");
+        if (!@hasField(R, "io"))
+            @compileError("hydration requires caller io in R");
         if (!@hasDecl(Codec, "encode") or !@hasDecl(Codec, "decode"))
             @compileError("hydration requires typed encoded-value codec methods");
     }
     return struct {
         const Self = @This();
+        pub const io_domain: io_types.IoDomainId = domain;
         /// Typed failure channel combining domain and provider errors.
         pub const Failure = Error(T);
+        allocator: std.mem.Allocator,
         io: std.Io,
         mutex: std.Io.Mutex = .init,
-        atom: atom_ref.AtomRef(T),
+        atom: AtomRefType,
         revision: u64,
 
         /// Create a hydrated observable value from its source, key, and initial revision.
-        /// Parameters:
-        /// - `env: *const R`: Borrowed caller environment supplying allocator, I/O, and selected
-        ///   capabilities.
-        /// - `source: *registry.Registry`: Mutable input or buffer; ownership transfer is specified by the returned
-        ///   type.
-        /// - `key: []const u8`: Stable identity used for matching, deduplication, or replay.
-        /// - `initial: T`: Value restored from the serialized state into the hydrated reference.
-        /// - `capacity: usize`: buffer capacity for this hydrated value’s change notices.
-        /// - `initial_revision: u64`: Starting revision for optimistic concurrency checks.
-        /// Returns (`outcomes.Exit(Self, Failure)`): Carries `Self` on `.success` or `Failure` on `.fail`; `.die`, `.interrupt`, and `.cleanup` preserve other terminal causes.
-        pub fn init(env: *const R, source: *registry.Registry, key: []const u8, initial: T, capacity: usize, initial_revision: u64) outcomes.Exit(Self, Failure) {
-            return switch (atom_ref.AtomRef(T).init(env, source, key, initial, capacity)) {
-                .success => |atom| .{ .success = .{ .io = env.io, .atom = atom, .revision = initial_revision } },
+        pub fn init(env: *const R, source: *AtomRegistry, key: []const u8, initial: T, capacity: usize, max_subscribers: usize, initial_revision: u64) outcomes.Exit(Self, Failure) {
+            const svcs = rt.services(R, env);
+            const allocator = effects.resolveWorkAllocator(R, env, svcs) orelse
+                return .{ .die = outcomes.Defect.init(.invalid_configuration, diagnostics.missing_runtime_storage) };
+            const io = svcs.io orelse
+                return .{ .die = outcomes.Defect.init(.provider_unavailable, diagnostics.provider_unavailable) };
+            return switch (AtomRefType.initWithAllocator(allocator, io, source, key, initial, capacity, max_subscribers)) {
+                .success => |atom| .{ .success = .{ .allocator = allocator, .io = io, .atom = atom, .revision = initial_revision } },
                 .fail => |problem| .{ .fail = .{ .atom = problem } },
                 .die => |defect| .{ .die = defect },
                 .interrupted => .interrupted,
@@ -136,18 +139,20 @@ pub fn State(comptime T: type, comptime R: type, comptime version: u32, comptime
             };
         }
 
-        /// Read the current observable state.
-        /// Parameters:
-        /// - `self: *Self`: Mutable borrowed receiver; this method may change or invalidate its state, as specified in the operation contract.
-        /// Returns (`outcomes.Exit(*atom_ref.AtomRef(T).Observation, Failure)`): Carries `*atom_ref.AtomRef(T).Observation` on `.success` or `Failure` on `.fail`; `.die`, `.interrupt`, and `.cleanup` preserve other terminal causes.
-        pub fn observe(self: *Self) outcomes.Exit(*atom_ref.AtomRef(T).Observation, Failure) {
-            return switch (self.atom.observe()) {
+        /// Subscribe to committed atom value updates.
+        pub fn subscribe(self: *Self) outcomes.Exit(AtomRefType.Subscription, Failure) {
+            return switch (self.atom.subscribe()) {
                 .success => |value| .{ .success = value },
                 .fail => |problem| .{ .fail = .{ .atom = problem } },
                 .die => |defect| .{ .die = defect },
                 .interrupted => .interrupted,
                 .finalization_failed => unreachable,
             };
+        }
+
+        /// Unsubscribe a previously opened subscription handle.
+        pub fn unsubscribe(self: *Self, sub: AtomRefType.Subscription) void {
+            self.atom.unsubscribe(sub);
         }
 
         fn publish(self: *Self, value: T) outcomes.Exit(atom_ref.Write, Failure) {
@@ -201,12 +206,12 @@ pub fn State(comptime T: type, comptime R: type, comptime version: u32, comptime
                 .interrupted => return .interrupted,
                 .finalization_failed => unreachable,
             };
-            const key = env.allocator.dupe(u8, self.atom.key.items) catch {
+            const key = self.allocator.dupe(u8, self.atom.key.items) catch {
                 var abandoned = bytes;
                 abandoned.deinit();
-                return .{ .die = outcomes.Defect.out_of_memory };
+                return .{ .die = outcomes.Defect.out_of_memory(diagnostics.allocation_failed) };
             };
-            return .{ .success = .{ .key = .{ .items = key, .allocator = env.allocator }, .schema_version = version, .revision = self.revision, .bytes = bytes } };
+            return .{ .success = .{ .key = .{ .items = key, .allocator = self.allocator }, .schema_version = version, .revision = self.revision, .bytes = bytes } };
         }
 
         /// Restore state from the supplied snapshot or checkpoint.

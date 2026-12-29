@@ -1,9 +1,9 @@
 //! Provider-neutral atomic rate admission. A memory implementation is local
 //! only; sharing a limit across processes requires a conforming shared store.
-const outcomes = @import("../outcome.zig");
-const effects = @import("../effect.zig");
-const deadlines = @import("../deadline.zig");
-const keys = @import("../primary_key.zig");
+const outcomes = @import("../core/outcome.zig");
+const effects = @import("../core/effect.zig");
+const deadlines = @import("../services/deadline.zig");
+const keys = @import("../services/primary_key.zig");
 
 /// Fixed-window limit and duration chosen by the caller.
 pub const FixedWindow = struct {

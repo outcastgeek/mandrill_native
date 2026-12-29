@@ -6,7 +6,7 @@ const domains = @import("../schema/domain_codec.zig");
 const Issue = @import("../schema/schema_issue.zig").Issue;
 const Ast = @import("../schema/schema_ast.zig");
 const Writer = @import("../schema/json_writer.zig").Writer;
-const outcomes = @import("../outcome.zig");
+const outcomes = @import("../core/outcome.zig");
 const inference = @import("inference.zig");
 const roles = @import("roles.zig");
 const ownership = @import("ownership.zig");
@@ -18,7 +18,7 @@ const Channels = struct { value: type, err: type, environment: type };
 pub fn validateContextualChannels(comptime A: type, comptime Rep: type, comptime E: type) void {
     inline for (.{ A, Rep, E }) |T| {
         ownership.validate(T);
-        if (ownership.containsOwned(T) and !outcomes.ownsPayload(T)) @compileError("contextual codec owning channels require declared payload ownership before Effect composition");
+        if (ownership.containsOwned(T) and !ownership.declaresOwned(T)) @compileError("contextual codec owning channels require declared payload ownership before Effect composition");
     }
 }
 
@@ -87,7 +87,7 @@ fn Definition(comptime supplied: anytype) type {
     if (!decoding_pure and !encoding_pure) validateContextualChannels(A.?, Rep.?, D.err);
     inline for (.{ A.?, Rep.?, D.err }, .{ !decoding_pure, !encoding_pure, !(decoding_pure and encoding_pure) }) |T, must_be_declared| {
         ownership.validate(T);
-        if (must_be_declared and ownership.containsOwned(T) and !outcomes.ownsPayload(T)) @compileError("contextual codec owning channels require declared payload ownership before Effect composition");
+        if (must_be_declared and ownership.containsOwned(T) and !ownership.declaresOwned(T)) @compileError("contextual codec owning channels require declared payload ownership before Effect composition");
     }
     const RawValue = A.?;
     const RawRepresentation = Rep.?;

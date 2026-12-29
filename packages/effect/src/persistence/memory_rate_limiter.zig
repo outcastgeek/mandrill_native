@@ -1,10 +1,12 @@
 //! Process-local atomic rate-limit provider. It obeys the public Store
 //! contract but does not claim shared or restart-stable enforcement.
 const std = @import("std");
-const outcomes = @import("../outcome.zig");
-const deadlines = @import("../deadline.zig");
+const outcomes = @import("../core/outcome.zig");
+const deadlines = @import("../services/deadline.zig");
+const rt = @import("../runtime/state.zig");
+const diagnostics = @import("../runtime/diagnostics.zig");
 const rate = @import("rate_limiter.zig");
-const keys = @import("../primary_key.zig");
+const keys = @import("../services/primary_key.zig");
 
 /// Construct an in-memory rate limiter provider with caller-owned runtime resources.
 /// Parameters:
@@ -54,17 +56,15 @@ pub fn MemoryRateLimiter(comptime R: type) type {
         entries: std.StringHashMap(Entry),
         closed: bool = false,
 
-        /// Create an in-memory rate-limit state provider using the caller environment.
-        /// Parameters:
-        /// - `env: *const R`: Borrowed caller environment supplying allocator, I/O, and selected
-        ///   capabilities.
-        /// Returns (`Self`): a rate-limit provider bound to the supplied environment.
-        pub fn init(env: *const R) Self {
-            if (R == void or !@hasField(R, "allocator") or @FieldType(R, "allocator") != std.mem.Allocator)
-                @compileError("MemoryRateLimiter requires caller allocator in R");
-            if (R == void or !@hasField(R, "io") or @FieldType(R, "io") != std.Io)
-                @compileError("MemoryRateLimiter requires caller io in R");
-            return .{ .allocator = env.allocator, .io = env.io, .entries = std.StringHashMap(Entry).init(env.allocator) };
+        /// Create an in-memory rate-limit state provider using an explicit
+        /// regional allocator (drawn from `R.memory`) and the caller environment's `io`.
+        pub fn init(env: *const R, allocator: std.mem.Allocator) Self {
+            if (R == void or @hasField(R, "allocator"))
+                @compileError(diagnostics.allocator_removed);
+            if (R == void or !@hasField(R, "io"))
+                @compileError(diagnostics.io_field);
+            const svcs = rt.services(R, env);
+            return .{ .allocator = allocator, .io = svcs.io.?, .entries = std.StringHashMap(Entry).init(allocator) };
         }
 
         /// Expose this implementation through its capability interface.
@@ -243,7 +243,7 @@ pub fn MemoryRateLimiter(comptime R: type) type {
                 return result;
             }
             self.mutex.unlock(self.io);
-            const owned_key = self.allocator.dupe(u8, key) catch return .{ .die = outcomes.Defect.out_of_memory };
+            const owned_key = self.allocator.dupe(u8, key) catch return .{ .die = outcomes.Defect.out_of_memory(diagnostics.allocation_failed) };
             var keep_key = false;
             defer if (!keep_key) self.allocator.free(owned_key);
             self.mutex.lockUncancelable(self.io);
@@ -255,7 +255,7 @@ pub fn MemoryRateLimiter(comptime R: type) type {
             var next = initialState(policy, instant);
             const decision = apply(policy, &next, cost, instant);
             if (decision != .success) return decision;
-            self.entries.ensureUnusedCapacity(1) catch return .{ .die = outcomes.Defect.out_of_memory };
+            self.entries.ensureUnusedCapacity(1) catch return .{ .die = outcomes.Defect.out_of_memory(diagnostics.allocation_failed) };
             self.entries.putAssumeCapacity(owned_key, .{ .key = owned_key, .policy = policy, .state = next });
             keep_key = true;
             return decision;
@@ -278,7 +278,7 @@ pub fn MemoryRateLimiter(comptime R: type) type {
             }
             self.mutex.unlock(self.io);
             const owned_key = self.allocator.dupe(u8, key) catch
-                return .{ .die = outcomes.Defect.out_of_memory };
+                return .{ .die = outcomes.Defect.out_of_memory(diagnostics.allocation_failed) };
             var keep_key = false;
             defer if (!keep_key) self.allocator.free(owned_key);
             self.mutex.lockUncancelable(self.io);
@@ -287,7 +287,7 @@ pub fn MemoryRateLimiter(comptime R: type) type {
             if (self.entries.getPtr(key)) |existing|
                 return applyFeedback(existing, policy, feedback, instant);
             self.entries.ensureUnusedCapacity(1) catch
-                return .{ .die = outcomes.Defect.out_of_memory };
+                return .{ .die = outcomes.Defect.out_of_memory(diagnostics.allocation_failed) };
             self.entries.putAssumeCapacity(owned_key, .{
                 .key = owned_key,
                 .policy = policy,

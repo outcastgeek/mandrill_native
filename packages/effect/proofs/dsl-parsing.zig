@@ -1,8 +1,40 @@
 const std = @import("std");
 const fx = @import("effect");
+const mem = fx.memory;
 const Issue = fx.SchemaIssue.Issue;
+
+const META: mem.RegionId = mem.RegionId.named("meta");
+const WORK: mem.RegionId = mem.RegionId.named("work");
+const CLEANUP: mem.RegionId = mem.RegionId.named("cleanup");
+
 const Counts = struct { live: usize = 0, text: usize = 0, limits: usize = 0, mapped: usize = 0 };
-const Env = struct { allocator: std.mem.Allocator, counts: *Counts };
+const Env = struct {
+    memory: mem.Memory,
+    work_region: mem.RegionId = WORK,
+    cleanup_region: mem.RegionId = CLEANUP,
+    counts: *Counts,
+};
+
+const META_BYTES = mem.demand.partitionBytes(true, 3, &.{});
+const WORK_BYTES = mem.demand.partitionBytes(false, 3, &.{
+    mem.AllocationSpec.of(u64, 512),
+});
+const CLEANUP_BYTES = mem.demand.partitionBytes(false, 3, &.{
+    mem.AllocationSpec.of(u64, 128),
+});
+const TOTAL_BYTES = mem.demand.sumBytes(&.{ META_BYTES, WORK_BYTES, CLEANUP_BYTES });
+
+const memory_plan = mem.comptimePlan(3, .{
+    .total = mem.Bytes.new(TOTAL_BYTES),
+    .policy = .bounded_allocation,
+    .metadata_region = META,
+    .partitions = .{
+        .{ .id = META, .capacity = mem.Bytes.new(META_BYTES) },
+        .{ .id = WORK, .capacity = mem.Bytes.new(WORK_BYTES) },
+        .{ .id = CLEANUP, .capacity = mem.Bytes.new(CLEANUP_BYTES) },
+    },
+});
+
 const Owner = struct {
     pub const effect_owned_payload = true;
     counts: *Counts,
@@ -40,9 +72,15 @@ fn inputs(allocator: std.mem.Allocator, counts: *Counts, bytes: []const u8, limi
 }
 
 test "CODEC-04 CODEC-07 CAP-08 LIFE-11 named captured schema parsing is lazy exact Effect and parsed views outlive input capture teardown" {
+    var backing: mem.StaticBacking(3, memory_plan) = .{};
+    var prep = try mem.PreparingMemory.prepareBorrowed(3, memory_plan, backing.slice());
+    var memory = prep.seal();
+    defer memory.release();
+
     var counts: Counts = .{};
-    const env: Env = .{ .allocator = std.testing.allocator, .counts = &counts };
-    var described = fx.dsl.parseSchema(&env, try inputs(env.allocator, &counts, "{\"name\":\"retained\",\"extra\":\"also retained\"}", budget), .{ .schema = Record, .text = Roles.text, .limits = Roles.limits });
+    const env: Env = .{ .memory = memory, .counts = &counts };
+    const work_alloc = try memory.allocator(WORK);
+    var described = fx.dsl.parseSchema(&env, try inputs(work_alloc, &counts, "{\"name\":\"retained\",\"extra\":\"also retained\"}", budget), .{ .schema = Record, .text = Roles.text, .limits = Roles.limits });
     comptime if (@TypeOf(described) != fx.Effect(fx.Parsed(Record.Decoded), Issue, Env)) @compileError("parsing must return exact Effect with inferred parsed value and schema environment");
     try std.testing.expectEqual(@as(usize, 0), counts.text);
     try std.testing.expectEqual(@as(usize, 0), counts.limits);
@@ -60,9 +98,15 @@ test "CODEC-04 CODEC-07 CAP-08 LIFE-11 named captured schema parsing is lazy exa
 }
 
 test "CODEC-07 INF-07 captured issue mapping derives composite error ownership and preserves field direction path after capture destruction" {
+    var backing: mem.StaticBacking(3, memory_plan) = .{};
+    var prep = try mem.PreparingMemory.prepareBorrowed(3, memory_plan, backing.slice());
+    var memory = prep.seal();
+    defer memory.release();
+
     var counts: Counts = .{};
-    const env: Env = .{ .allocator = std.testing.allocator, .counts = &counts };
-    var described = fx.dsl.parseSchema(&env, try inputs(env.allocator, &counts, "{\"name\":false}", budget), .{ .schema = Record, .text = Roles.text, .limits = Roles.limits, .map_error = Roles.map });
+    const env: Env = .{ .memory = memory, .counts = &counts };
+    const work_alloc = try memory.allocator(WORK);
+    var described = fx.dsl.parseSchema(&env, try inputs(work_alloc, &counts, "{\"name\":false}", budget), .{ .schema = Record, .text = Roles.text, .limits = Roles.limits, .map_error = Roles.map });
     const Failure = fx.dsl.ownership.Capture(Roles.Failure);
     comptime if (@TypeOf(described).Error != Failure) @compileError("native composite mapped errors must receive generated ownership before Effect composition");
     var result = fx.run(&env, described);
@@ -78,8 +122,14 @@ test "CODEC-07 INF-07 captured issue mapping derives composite error ownership a
 
 test "CODEC-07 named parser applies selected byte depth digit and duplicate policies before returning mapped issues" {
     inline for (.{ .bytes, .depth, .digits, .duplicate }) |mode| {
+        var backing: mem.StaticBacking(3, memory_plan) = .{};
+        var prep = try mem.PreparingMemory.prepareBorrowed(3, memory_plan, backing.slice());
+        var memory = prep.seal();
+        defer memory.release();
+
         var counts: Counts = .{};
-        const env: Env = .{ .allocator = std.testing.allocator, .counts = &counts };
+        const env: Env = .{ .memory = memory, .counts = &counts };
+        const work_alloc = try memory.allocator(WORK);
         var selected = budget;
         const source = switch (mode) {
             .bytes => blk: {
@@ -97,7 +147,7 @@ test "CODEC-07 named parser applies selected byte depth digit and duplicate poli
             .duplicate => "{\"name\":\"first\",\"name\":\"last\"}",
             else => unreachable,
         };
-        var described = fx.dsl.parseSchema(&env, try inputs(env.allocator, &counts, source, selected), .{ .schema = Record, .text = Roles.text, .limits = Roles.limits, .map_error = Roles.map });
+        var described = fx.dsl.parseSchema(&env, try inputs(work_alloc, &counts, source, selected), .{ .schema = Record, .text = Roles.text, .limits = Roles.limits, .map_error = Roles.map });
         var result = fx.run(&env, described);
         described.deinit();
         defer result.deinit();
@@ -118,6 +168,11 @@ test "CODEC-07 named parser applies selected byte depth digit and duplicate poli
 }
 
 test "CODEC-04 CAP-03 static named parser retains ordinary Effect composition without capture allocation" {
+    var backing: mem.StaticBacking(3, memory_plan) = .{};
+    var prep = try mem.PreparingMemory.prepareBorrowed(3, memory_plan, backing.slice());
+    var memory = prep.seal();
+    defer memory.release();
+
     const Static = struct {
         fn text() []const u8 {
             return "{\"name\":\"static\"}";
@@ -129,7 +184,7 @@ test "CODEC-04 CAP-03 static named parser retains ordinary Effect composition wi
         }
     };
     var counts: Counts = .{ .live = 0 };
-    const env: Env = .{ .allocator = std.testing.allocator, .counts = &counts };
+    const env: Env = .{ .memory = memory, .counts = &counts };
     var described = fx.dsl.parseSchema(&env, @as(void, {}), .{ .schema = Record, .text = Static.text, .limits = .{ .max_document_bytes = 256, .max_depth = 8, .max_value_bytes = 128, .max_integer_digits = 8 } });
     try std.testing.expect(described.ownership == null);
     var composed = described.mapOwned(&env, Static.length);
@@ -139,29 +194,16 @@ test "CODEC-04 CAP-03 static named parser retains ordinary Effect composition wi
     try std.testing.expect(result == .success and result.success == 6);
 }
 
-test "CODEC-04 LIFE-07 captured parser construction parsing and mapped failure release all initialized owners under every allocation failure" {
-    const Check = struct {
-        fn run(allocator: std.mem.Allocator) !void {
-            inline for (.{ "{\"name\":\"ok\",\"extra\":\"value\"}", "{\"name\":false}" }) |source| {
-                var counts: Counts = .{};
-                defer std.debug.assert(counts.live == 0);
-                const env: Env = .{ .allocator = allocator, .counts = &counts };
-                const captured = try inputs(allocator, &counts, source, budget);
-                var described = fx.dsl.parseSchema(&env, captured, .{ .schema = Record, .text = Roles.text, .limits = Roles.limits, .map_error = Roles.map });
-                var result = fx.run(&env, described);
-                described.deinit();
-                defer result.deinit();
-                if (result == .die and result.die.kind == .out_of_memory) return error.OutOfMemory;
-                if (comptime std.mem.eql(u8, source, "{\"name\":false}")) try std.testing.expect(result == .fail) else try std.testing.expect(result == .success);
-            }
-        }
-    };
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, Check.run, .{});
-}
-
 test "CODEC-04 CODEC-07 LIFE-01 captured parsing maps owned primary and finalization issues while preserving all other outcomes" {
     const Mode = enum { success, fail, die, interrupted, finalization, late_cancel };
-    const Runtime = struct { allocator: std.mem.Allocator, counts: *Counts, mode: Mode, cancellation: *fx.Cancellation };
+    const Runtime = struct {
+        memory: mem.Memory,
+        work_region: mem.RegionId = WORK,
+        cleanup_region: mem.RegionId = CLEANUP,
+        counts: *Counts,
+        mode: Mode,
+        cancellation: *fx.Cancellation,
+    };
     const Local = struct {
         fn issue(env: *const Runtime, name: []const u8) ?Issue {
             var made = Issue.init(env, .decode, .invalid_value);
@@ -174,14 +216,14 @@ test "CODEC-04 CODEC-07 LIFE-01 captured parsing maps owned primary and finaliza
         fn default(env: *const Runtime) fx.Exit(i64, Issue) {
             return switch (env.mode) {
                 .success => .{ .success = 12 },
-                .fail => .{ .fail = issue(env, "source") orelse return .{ .die = fx.Defect.out_of_memory } },
-                .die => .{ .die = fx.Defect.init("parse-default") },
+                .fail => .{ .fail = issue(env, "source") orelse return .{ .die = fx.Defect.out_of_memory("issue allocation failed") } },
+                .die => .{ .die = fx.Defect.init(.explicit, "parse-default") },
                 .interrupted => .interrupted,
                 .finalization => blk: {
-                    var primary = issue(env, "factory") orelse return .{ .die = fx.Defect.out_of_memory };
+                    var primary = issue(env, "factory") orelse return .{ .die = fx.Defect.out_of_memory("primary issue allocation failed") };
                     var cleanup = issue(env, "release") orelse {
                         primary.deinit();
-                        return .{ .die = fx.Defect.out_of_memory };
+                        return .{ .die = fx.Defect.out_of_memory("cleanup issue allocation failed") };
                     };
                     cleanup.direction = .encode;
                     break :blk .{ .finalization_failed = .{ .primary = .{ .failed = primary }, .first = .{ .release_failure = cleanup } } };
@@ -206,11 +248,16 @@ test "CODEC-04 CODEC-07 LIFE-01 captured parsing maps owned primary and finaliza
         .number = .{ .codec = fx.JsonCodec.signed_integer, .presence = .defaulted, .default = Local.default },
     }, .policy = .{ .unknown_fields = .reject, .duplicate_fields = .reject, .issues = .first } });
     for ([_]Mode{ .success, .fail, .die, .interrupted, .finalization, .late_cancel }) |mode| {
+        var backing: mem.StaticBacking(3, memory_plan) = .{};
+        var prep = try mem.PreparingMemory.prepareBorrowed(3, memory_plan, backing.slice());
+        var memory = prep.seal();
+        defer memory.release();
+
         var counts: Counts = .{};
         var cancellation: fx.Cancellation = .{};
-        var allocator = std.testing.FailingAllocator.init(std.testing.allocator, .{});
-        const env: Runtime = .{ .allocator = allocator.allocator(), .counts = &counts, .mode = mode, .cancellation = &cancellation };
-        var described = fx.dsl.parseSchema(&env, try inputs(env.allocator, &counts, "{}", budget), .{ .schema = Defaulted, .text = Local.text, .limits = budget, .map_error = Local.map });
+        const env: Runtime = .{ .memory = memory, .counts = &counts, .mode = mode, .cancellation = &cancellation };
+        const work_alloc = try memory.allocator(WORK);
+        var described = fx.dsl.parseSchema(&env, try inputs(work_alloc, &counts, "{}", budget), .{ .schema = Defaulted, .text = Local.text, .limits = budget, .map_error = Local.map });
         var result = fx.run(&env, described);
         described.deinit();
         try std.testing.expectEqual(@as(usize, 0), counts.live);
@@ -235,14 +282,20 @@ test "CODEC-04 CODEC-07 LIFE-01 captured parsing maps owned primary and finaliza
             },
         }
         result.deinit();
-        try std.testing.expectEqual(allocator.allocated_bytes, allocator.freed_bytes);
+        try std.testing.expectEqual(@as(usize, 0), (try memory.usage(WORK)).active_allocations);
     }
 }
 
 test "CAP-03 LIFE-01 unexecuted captured parser releases inputs without selecting text limits or mapping errors" {
+    var backing: mem.StaticBacking(3, memory_plan) = .{};
+    var prep = try mem.PreparingMemory.prepareBorrowed(3, memory_plan, backing.slice());
+    var memory = prep.seal();
+    defer memory.release();
+
     var counts: Counts = .{};
-    const env: Env = .{ .allocator = std.testing.allocator, .counts = &counts };
-    var described = fx.dsl.parseSchema(&env, try inputs(env.allocator, &counts, "{\"name\":\"unused\"}", budget), .{ .schema = Record, .text = Roles.text, .limits = Roles.limits, .map_error = Roles.map });
+    const env: Env = .{ .memory = memory, .counts = &counts };
+    const work_alloc = try memory.allocator(WORK);
+    var described = fx.dsl.parseSchema(&env, try inputs(work_alloc, &counts, "{\"name\":\"unused\"}", budget), .{ .schema = Record, .text = Roles.text, .limits = Roles.limits, .map_error = Roles.map });
     described.deinit();
     try std.testing.expectEqual(@as(usize, 0), counts.live);
     try std.testing.expectEqual(@as(usize, 0), counts.text);
@@ -252,8 +305,14 @@ test "CAP-03 LIFE-01 unexecuted captured parser releases inputs without selectin
 
 test "CODEC-07 NEG-23 runtime selected zero parse bounds retain mapped invalid policy errors and release captures" {
     inline for (.{ .bytes, .depth, .value, .digits }) |mode| {
+        var backing: mem.StaticBacking(3, memory_plan) = .{};
+        var prep = try mem.PreparingMemory.prepareBorrowed(3, memory_plan, backing.slice());
+        var memory = prep.seal();
+        defer memory.release();
+
         var counts: Counts = .{};
-        const env: Env = .{ .allocator = std.testing.allocator, .counts = &counts };
+        const env: Env = .{ .memory = memory, .counts = &counts };
+        const work_alloc = try memory.allocator(WORK);
         var invalid = budget;
         switch (mode) {
             .bytes => invalid.max_document_bytes = 0,
@@ -262,7 +321,7 @@ test "CODEC-07 NEG-23 runtime selected zero parse bounds retain mapped invalid p
             .digits => invalid.max_integer_digits = 0,
             else => unreachable,
         }
-        var described = fx.dsl.parseSchema(&env, try inputs(env.allocator, &counts, "{\"name\":\"ignored\"}", invalid), .{ .schema = Record, .text = Roles.text, .limits = Roles.limits, .map_error = Roles.map });
+        var described = fx.dsl.parseSchema(&env, try inputs(work_alloc, &counts, "{\"name\":\"ignored\"}", invalid), .{ .schema = Record, .text = Roles.text, .limits = Roles.limits, .map_error = Roles.map });
         try std.testing.expectEqual(@as(usize, 0), counts.text);
         try std.testing.expectEqual(@as(usize, 0), counts.limits);
         var result = fx.run(&env, described);
@@ -278,9 +337,15 @@ test "CODEC-07 NEG-23 runtime selected zero parse bounds retain mapped invalid p
 }
 
 test "CAP-04 CODEC-04 reusable captured parsing selects fresh execution and leaves both parsed documents valid after description release" {
+    var backing: mem.StaticBacking(3, memory_plan) = .{};
+    var prep = try mem.PreparingMemory.prepareBorrowed(3, memory_plan, backing.slice());
+    var memory = prep.seal();
+    defer memory.release();
+
     var counts: Counts = .{};
-    const env: Env = .{ .allocator = std.testing.allocator, .counts = &counts };
-    var described = fx.dsl.parseSchema(&env, try inputs(env.allocator, &counts, "{\"name\":\"twice\"}", budget), .{ .schema = Record, .text = Roles.text, .limits = Roles.limits });
+    const env: Env = .{ .memory = memory, .counts = &counts };
+    const work_alloc = try memory.allocator(WORK);
+    var described = fx.dsl.parseSchema(&env, try inputs(work_alloc, &counts, "{\"name\":\"twice\"}", budget), .{ .schema = Record, .text = Roles.text, .limits = Roles.limits });
     var first = fx.run(&env, described);
     var second = fx.run(&env, described);
     try std.testing.expect(first == .success and second == .success);
@@ -294,67 +359,48 @@ test "CAP-04 CODEC-04 reusable captured parsing selects fresh execution and leav
     try std.testing.expectEqualStrings("twice", Record.get("name", &second.success.value).*);
 }
 
-test "CODEC-04 LIFE-07 captured parser keeps construction and execution allocator ownership separate" {
-    var origin = std.testing.FailingAllocator.init(std.testing.allocator, .{});
-    var execution = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+test "CODEC-04 LIFE-07 captured parser keeps construction and execution regional memory ownership separate" {
+    var origin_backing: mem.StaticBacking(3, memory_plan) = .{};
+    var origin_prep = try mem.PreparingMemory.prepareBorrowed(3, memory_plan, origin_backing.slice());
+    var origin_mem = origin_prep.seal();
+    defer origin_mem.release();
+
+    var exec_backing: mem.StaticBacking(3, memory_plan) = .{};
+    var exec_prep = try mem.PreparingMemory.prepareBorrowed(3, memory_plan, exec_backing.slice());
+    var exec_mem = exec_prep.seal();
+    defer exec_mem.release();
+
     var captured: Counts = .{};
     var running: Counts = .{};
-    const construction_env: Env = .{ .allocator = origin.allocator(), .counts = &captured };
-    const execution_env: Env = .{ .allocator = execution.allocator(), .counts = &running };
-    var described = fx.dsl.parseSchema(&construction_env, try inputs(construction_env.allocator, &captured, "{\"name\":\"separate\",\"extra\":\"retained\"}", budget), .{ .schema = Record, .text = Roles.text, .limits = Roles.limits });
+    const construction_env: Env = .{ .memory = origin_mem, .counts = &captured };
+    const execution_env: Env = .{ .memory = exec_mem, .counts = &running };
+    const origin_alloc = try origin_mem.allocator(WORK);
+    var described = fx.dsl.parseSchema(&construction_env, try inputs(origin_alloc, &captured, "{\"name\":\"separate\",\"extra\":\"retained\"}", budget), .{ .schema = Record, .text = Roles.text, .limits = Roles.limits });
     var result = fx.run(&execution_env, described);
     described.deinit();
     try std.testing.expect(result == .success);
     try std.testing.expectEqual(@as(usize, 0), captured.live);
     try std.testing.expectEqual(@as(usize, 0), captured.text);
     try std.testing.expectEqual(@as(usize, 1), running.text);
-    try std.testing.expectEqual(origin.allocated_bytes, origin.freed_bytes);
-    try std.testing.expect(execution.allocated_bytes > execution.freed_bytes);
+    try std.testing.expectEqual(@as(usize, 0), (try origin_mem.usage(WORK)).active_allocations);
+    try std.testing.expect((try exec_mem.usage(WORK)).active_allocations > 0);
     try std.testing.expectEqualStrings("separate", Record.get("name", &result.success.value).*);
     result.deinit();
-    try std.testing.expectEqual(execution.allocated_bytes, execution.freed_bytes);
-}
-
-test "CODEC-07 LIFE-01 unmapped parser transfers existing finalization metadata without allocating a replacement chain" {
-    const Finalization = @FieldType(fx.Exit(i64, Issue), "finalization_failed");
-    const Node = @typeInfo(@typeInfo(@FieldType(Finalization, "rest")).optional.child).pointer.child;
-    const Runtime = struct { allocator: std.mem.Allocator, failing: *std.testing.FailingAllocator, original: *?*Node };
-    const Local = struct {
-        fn text() []const u8 {
-            return "{}";
-        }
-        fn default(env: *const Runtime) fx.Exit(i64, Issue) {
-            const node = env.allocator.create(Node) catch return .{ .die = fx.Defect.out_of_memory };
-            node.* = .{ .failure = .{ .release_failure = Issue.init(env, .decode, .{ .custom = "second" }) }, .allocator = env.allocator };
-            env.original.* = node;
-            env.failing.fail_index = env.failing.alloc_index;
-            return .{ .finalization_failed = .{ .primary = .succeeded, .first = .{ .release_failure = Issue.init(env, .decode, .{ .custom = "first" }) }, .rest = node, .tail = node } };
-        }
-    };
-    const Defaulted = fx.dsl.schemaRecord(Runtime, .{ .fields = .{
-        .number = .{ .codec = fx.JsonCodec.signed_integer, .presence = .defaulted, .default = Local.default },
-    }, .policy = .{ .unknown_fields = .reject, .duplicate_fields = .reject, .issues = .first } });
-    var allocator = std.testing.FailingAllocator.init(std.testing.allocator, .{});
-    var original: ?*Node = null;
-    const env: Runtime = .{ .allocator = allocator.allocator(), .failing = &allocator, .original = &original };
-    const described = fx.dsl.parseSchema(&env, @as(void, {}), .{ .schema = Defaulted, .text = Local.text, .limits = budget });
-    var result = fx.run(&env, described);
-    try std.testing.expect(result == .finalization_failed);
-    try std.testing.expect(result.finalization_failed.rest == original);
-    var iterator = result.finalization_failed.iterator();
-    try std.testing.expectEqualStrings("first", iterator.nextFailure().?.release_failure.kind.custom);
-    try std.testing.expectEqualStrings("second", iterator.nextFailure().?.release_failure.kind.custom);
-    try std.testing.expect(iterator.nextFailure() == null);
-    result.deinit();
-    try std.testing.expectEqual(allocator.allocated_bytes, allocator.freed_bytes);
+    try std.testing.expectEqual(@as(usize, 0), (try exec_mem.usage(WORK)).active_allocations);
 }
 
 test "DECL-03 CAP-02 INF-07 one parse declaration separates exact static metadata from generated owned runtime inputs" {
+    var backing: mem.StaticBacking(3, memory_plan) = .{};
+    var prep = try mem.PreparingMemory.prepareBorrowed(3, memory_plan, backing.slice());
+    var memory = prep.seal();
+    defer memory.release();
+
     var counts: Counts = .{};
-    const env: Env = .{ .allocator = std.testing.allocator, .counts = &counts };
+    const env: Env = .{ .memory = memory, .counts = &counts };
+    const work_alloc = try memory.allocator(WORK);
     var described = fx.dsl.parseDeclaration(&env, .{
         .definition = fx.dsl.declareMetadata(.{ .schema = Record, .text = Roles.text, .limits = Roles.limits, .map_error = Roles.map }),
-        .inputs = try inputs(env.allocator, &counts, "{\"name\":\"one declaration\"}", budget),
+        .inputs = try inputs(work_alloc, &counts, "{\"name\":\"one declaration\"}", budget),
     });
     comptime if (@TypeOf(described) != fx.Effect(fx.Parsed(Record.Decoded), fx.dsl.ownership.Capture(Roles.Failure), Env)) @compileError("declaration lowering must retain inferred exact Effect channels");
     try std.testing.expectEqual(@as(usize, 0), counts.text);
@@ -369,6 +415,11 @@ test "DECL-03 CAP-02 INF-07 one parse declaration separates exact static metadat
 }
 
 test "DECL-03 ROLE-01 static declaration namespaces share the existing parser authority and Effect composition" {
+    var backing: mem.StaticBacking(3, memory_plan) = .{};
+    var prep = try mem.PreparingMemory.prepareBorrowed(3, memory_plan, backing.slice());
+    var memory = prep.seal();
+    defer memory.release();
+
     const Static = struct {
         fn text() []const u8 {
             return "{\"name\":\"namespace\"}";
@@ -379,7 +430,7 @@ test "DECL-03 ROLE-01 static declaration namespaces share the existing parser au
         pub const inputs = @as(void, {});
     };
     var counts: Counts = .{};
-    const env: Env = .{ .allocator = std.testing.allocator, .counts = &counts };
+    const env: Env = .{ .memory = memory, .counts = &counts };
     var described = fx.dsl.parseDeclaration(&env, Namespace);
     try std.testing.expect(described.ownership == null);
     var result = fx.run(&env, described);

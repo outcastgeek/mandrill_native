@@ -1,7 +1,10 @@
 const std = @import("std");
 const fx = @import("effect");
 const E = enum { expected };
-const Env = struct { allocator: std.mem.Allocator, io: std.Io, parallel_engine: fx.Executor };
+const CLEANUP = fx.memory.RegionId.named("cleanup");
+const CPU = fx.io.IoDomainId.named("cpu");
+const io_plan = fx.io.comptimeIoPlan(1, .{ .control = CPU, .domains = .{.{ .id = CPU, .kind = .threaded, .capabilities = .{ .threaded = true, .control = true, .cpu_parallel = true }, .region = CLEANUP, .maximum_owned = 2 }} });
+const Env = struct { memory: fx.memory.Memory, work_region: fx.memory.RegionId = CLEANUP, cleanup_region: fx.memory.RegionId = CLEANUP, io: fx.io.IoTopology(1, io_plan) };
 const Shared = struct {
     refs: usize = 1,
     fn retain(self: *@This()) *@This() {
@@ -24,5 +27,5 @@ pub fn main() !void {
     const value = .{ .retained = fx.dsl.ownership.retained(&shared, .{ .retain = Shared.retain, .release = Shared.release, .synchronization = fx.dsl.ownership.Synchronization.single_thread }) };
     const owner = try fx.dsl.captures.OneShot(@TypeOf(value)).create(std.heap.page_allocator, value);
     defer owner.deinit();
-    _ = owner.handle().onCpu(Worker.run);
+    _ = owner.handle().onCpu(CPU, Worker.run);
 }

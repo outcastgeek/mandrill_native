@@ -1,8 +1,8 @@
 //! Statically checked JSON record composition. Field names, codecs, presence,
 //! and default constructors are definition data, resolved at comptime.
 const std = @import("std");
-const outcomes = @import("../outcome.zig");
-const effects = @import("../effect.zig");
+const outcomes = @import("../core/outcome.zig");
+const effects = @import("../core/effect.zig");
 const ast = @import("schema_ast.zig");
 const Issue = @import("schema_issue.zig").Issue;
 const legacy = @import("../schema.zig");
@@ -222,8 +222,7 @@ pub fn Record(comptime T: type, comptime R: type, comptime fields: anytype, comp
         if (info != .@"struct" or info.@"struct".is_tuple) @compileError("SchemaBuilder.Record requires a named Zig struct");
         if (@typeInfo(@TypeOf(fields)) != .@"struct" or !@typeInfo(@TypeOf(fields)).@"struct".is_tuple)
             @compileError("SchemaBuilder.Record fields must be a tuple");
-        if (!@hasField(R, "allocator") or @FieldType(R, "allocator") != std.mem.Allocator)
-            @compileError("SchemaBuilder.Record requires R.allocator");
+        structural.requireMemoryEnvironment(R, "SchemaBuilder.Record");
         if (fields.len != info.@"struct".field_names.len)
             @compileError("each Zig record field needs exactly one schema field");
         var extensions_count: usize = 0;
@@ -376,7 +375,7 @@ pub fn Record(comptime T: type, comptime R: type, comptime fields: anytype, comp
             issue.bindAllocator(env);
             issue.prependField(name) catch {
                 issue.deinit();
-                return .{ .die = outcomes.Defect.out_of_memory };
+                return .{ .die = outcomes.Defect.out_of_memory("record issue path allocation failed") };
             };
             return .{ .fail = issue };
         }
@@ -405,7 +404,7 @@ pub fn Record(comptime T: type, comptime R: type, comptime fields: anytype, comp
             }
 
             fn finish(self: *Collector, env: *const R) outcomes.Exit(T, Issue) {
-                const owned = self.list.toOwnedSlice() catch return .{ .die = outcomes.Defect.out_of_memory };
+                const owned = self.list.toOwnedSlice() catch return .{ .die = outcomes.Defect.out_of_memory("record issue collector allocation failed") };
                 return .{ .fail = Issue.many(env, .decode, owned, self.limit_reached) };
             }
         };
@@ -413,12 +412,13 @@ pub fn Record(comptime T: type, comptime R: type, comptime fields: anytype, comp
         fn noteFailure(env: *const R, collector: *Collector, failure: outcomes.Exit(T, Issue)) ?outcomes.Exit(T, Issue) {
             if (comptime policy.issues == .first) return failure;
             if (failure != .fail) return failure;
-            collector.add(failure.fail) catch return .{ .die = outcomes.Defect.out_of_memory };
+            collector.add(failure.fail) catch return .{ .die = outcomes.Defect.out_of_memory("record issue collector allocation failed") };
             if (collector.limit_reached) return collector.finish(env);
             return null;
         }
 
         fn collectExtensions(env: *const R, json: *const std.json.Value) outcomes.Exit(UnknownFields, Issue) {
+            const alloc = structural.workAllocator(env) orelse return .{ .die = outcomes.Defect.out_of_memory("record extensions require R.memory and work_region") };
             var values: std.json.ObjectMap = .{};
             for (json.object.keys()) |key| {
                 var recognized = false;
@@ -427,15 +427,15 @@ pub fn Record(comptime T: type, comptime R: type, comptime fields: anytype, comp
                 }
                 if (recognized) continue;
                 if (!std.unicode.utf8ValidateSlice(key)) {
-                    values.deinit(env.allocator);
+                    values.deinit(alloc);
                     return .{ .fail = Issue.init(env, .decode, .invalid_utf8) };
                 }
-                values.put(env.allocator, key, json.object.get(key).?) catch {
-                    values.deinit(env.allocator);
-                    return .{ .die = outcomes.Defect.out_of_memory };
+                values.put(alloc, key, json.object.get(key).?) catch {
+                    values.deinit(alloc);
+                    return .{ .die = outcomes.Defect.out_of_memory("record extensions map allocation failed") };
                 };
             }
-            return .{ .success = .{ .values = values, .allocator = env.allocator } };
+            return .{ .success = .{ .values = values, .allocator = alloc } };
         }
 
         fn decodeField(comptime field: anytype, env: *const R, encoded: *const std.json.Value, state: *structural.DecodeState) outcomes.Exit(codecType(field).Decoded, Issue) {
@@ -468,8 +468,9 @@ pub fn Record(comptime T: type, comptime R: type, comptime fields: anytype, comp
         /// - `state: *structural.DecodeState`: Mutable operation state, retained for the duration of this call.
         /// Returns (`outcomes.Exit(T, Issue)`): Carries `T` on `.success` or `Issue` on `.fail`; `.die`, `.interrupted`, and `.finalization_failed` preserve other terminal causes.
         pub fn decodeWithin(env: *const R, json: *const std.json.Value, state: *structural.DecodeState) outcomes.Exit(T, Issue) {
+            const alloc = structural.workAllocator(env) orelse return .{ .die = outcomes.Defect.out_of_memory("record decode requires R.memory and work_region") };
             if (json.* != .object) return .{ .fail = Issue.init(env, .decode, .{ .expected = .object }) };
-            var collector = Collector.init(env.allocator, state.maximum_issues);
+            var collector = Collector.init(alloc, state.maximum_issues);
             defer collector.deinit();
             if (policy.unknown_fields == .reject) {
                 for (json.object.keys()) |key| {
@@ -666,7 +667,7 @@ pub fn Record(comptime T: type, comptime R: type, comptime fields: anytype, comp
                             if (!known.extension and std.mem.eql(u8, key, known.name)) collision = true;
                         }
                         if (collision) return outcomes.castFailure(std.json.Value, fieldFailure(env, key, Issue.init(env, .encode, .duplicate_field)));
-                        object.put(state.scratch, key, json_value) catch return .{ .die = outcomes.Defect.out_of_memory };
+                        object.put(state.scratch, key, json_value) catch return .{ .die = outcomes.Defect.out_of_memory("record encode extension allocation failed") };
                     }
                     continue;
                 }
@@ -675,7 +676,7 @@ pub fn Record(comptime T: type, comptime R: type, comptime fields: anytype, comp
                     const field_value = if (comptime field.presence == .optional) @field(record_value.get(value).*, field.name).? else @field(record_value.get(value).*, field.name);
                     const encoded = encodeField(field, env, &field_value, state);
                     switch (encoded) {
-                        .success => |json_value| object.put(state.scratch, field.name, json_value) catch return .{ .die = outcomes.Defect.out_of_memory },
+                        .success => |json_value| object.put(state.scratch, field.name, json_value) catch return .{ .die = outcomes.Defect.out_of_memory("record encode field allocation failed") },
                         .fail => |issue| return outcomes.castFailure(std.json.Value, fieldFailure(env, field.name, issue)),
                         else => return outcomes.castFailure(std.json.Value, encoded),
                     }
@@ -684,42 +685,42 @@ pub fn Record(comptime T: type, comptime R: type, comptime fields: anytype, comp
             return .{ .success = .{ .object = object } };
         }
 
-        /// Encodes into caller-owned bytes. The temporary JSON object and any
-        /// nested representation storage are freed before this returns.
+        /// Encodes into caller-owned bytes using `R.memory` and `R.scratch`.
         ///
         /// Parameters:
-        /// - `env: *const R`: Borrowed caller environment supplying allocator, I/O, and selected
-        ///   capabilities.
+        /// - `env: *const R`: Borrowed caller environment supplying sealed `memory`, `work_region`, and optional `scratch`.
         /// - `value: *const T`: Borrowed input; keep its owner alive until the operation has copied or
         ///   joined it.
         /// Returns (`outcomes.Exit(outcomes.OwnedSlice(u8), Issue)`): Carries `outcomes.OwnedSlice(u8)` on `.success` or `Issue` on `.fail`; `.die`, `.interrupted`, and `.finalization_failed` preserve other terminal causes.
         pub fn encodeBytesDirect(env: *const R, value: *const T) outcomes.Exit(outcomes.OwnedSlice(u8), Issue) {
-            var arena = std.heap.ArenaAllocator.init(env.allocator);
-            defer arena.deinit();
-            var state: structural.EncodeState = .{ .scratch = arena.allocator() };
+            const alloc = structural.workAllocator(env) orelse return .{ .die = outcomes.Defect.out_of_memory("record encodeBytesDirect requires R.memory and work_region") };
+            const scratch = structural.scratchAllocator(env) orelse return .{ .die = outcomes.Defect.out_of_memory("record encodeBytesDirect requires R.memory/work_region or R.scratch") };
+            var tracked = structural.TrackedScratch.init(scratch);
+            defer tracked.deinit();
+            var state: structural.EncodeState = .{ .scratch = tracked.allocator() };
             const encoded = encodeWithin(env, value, &state);
             const json = switch (encoded) {
                 .success => |item| item,
                 else => return outcomes.castFailure(outcomes.OwnedSlice(u8), encoded),
             };
-            const bytes = std.json.Stringify.valueAlloc(env.allocator, json, .{}) catch
-                return .{ .die = outcomes.Defect.out_of_memory };
-            return .{ .success = .{ .items = bytes, .allocator = env.allocator } };
+            const bytes = std.json.Stringify.valueAlloc(alloc, json, .{}) catch
+                return .{ .die = outcomes.Defect.out_of_memory("record encodeBytesDirect stringify allocation failed") };
+            return .{ .success = .{ .items = bytes, .allocator = alloc } };
         }
 
         /// Checks the application-side value through every field encoder,
         /// without decoding input or executing default constructors.
         ///
         /// Parameters:
-        /// - `env: *const R`: Borrowed caller environment supplying allocator, I/O, and selected
-        ///   capabilities.
+        /// - `env: *const R`: Borrowed caller environment supplying sealed `memory`, `work_region`, and optional `scratch`.
         /// - `value: *const T`: Borrowed input; keep its owner alive until the operation has copied or
         ///   joined it.
         /// Returns (`outcomes.Exit(void, Issue)`): Carries no value on `.success` or `Issue` on `.fail`; `.die`, `.interrupted`, and `.finalization_failed` preserve other terminal causes.
         pub fn validateDirect(env: *const R, value: *const T) outcomes.Exit(void, Issue) {
-            var arena = std.heap.ArenaAllocator.init(env.allocator);
-            defer arena.deinit();
-            var state: structural.EncodeState = .{ .scratch = arena.allocator() };
+            const scratch = structural.scratchAllocator(env) orelse return .{ .die = outcomes.Defect.out_of_memory("record validateDirect requires R.memory/work_region or R.scratch") };
+            var tracked = structural.TrackedScratch.init(scratch);
+            defer tracked.deinit();
+            var state: structural.EncodeState = .{ .scratch = tracked.allocator() };
             const checked = encodeWithin(env, value, &state);
             return switch (checked) {
                 .success => .{ .success = {} },

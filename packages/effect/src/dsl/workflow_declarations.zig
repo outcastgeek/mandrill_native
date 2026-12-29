@@ -1,5 +1,5 @@
 //! Named durable declarations reuse the existing completed staged builders.
-const effects = @import("../effect.zig");
+const effects = @import("../core/effect.zig");
 const roles = @import("roles.zig");
 const inference = @import("inference.zig");
 const contract = @import("../schema/internal/codec_contract.zig");

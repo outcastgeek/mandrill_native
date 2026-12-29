@@ -1,8 +1,8 @@
 const std = @import("std");
 const fx = @import("effect");
 const Cfg = struct { offset: i64 };
-const Creation = struct { allocator: std.mem.Allocator };
-const Env = struct { allocator: std.mem.Allocator };
+const Creation = struct { memory: fx.memory.Memory, work_region: fx.memory.RegionId = fx.memory.RegionId.named("work"), cleanup_region: fx.memory.RegionId = fx.memory.RegionId.named("cleanup") };
+const Env = struct { memory: fx.memory.Memory, work_region: fx.memory.RegionId = fx.memory.RegionId.named("work"), cleanup_region: fx.memory.RegionId = fx.memory.RegionId.named("cleanup") };
 const Functions = struct {
     fn decode(_: *const Cfg, input: *const std.json.Value) fx.Result(i64, fx.SchemaIssue.Issue) {
         return fx.JsonCodec.signed_integer.decodeDirect(input);
@@ -22,8 +22,8 @@ const Functions = struct {
     }
 };
 pub fn main() void {
-    const creation: Creation = .{ .allocator = std.heap.page_allocator };
-    const env: Env = .{ .allocator = std.heap.page_allocator };
+    const creation: Creation = .{ .memory = undefined };
+    const env: Env = .{ .memory = undefined };
     var description = fx.dsl.makeCodec(&creation, .{ .definition = fx.dsl.declareMetadata(.{ .kind = fx.dsl.CodecKind.pure, .decode = Functions.decode, .encode = Functions.encode, .shape = fx.JsonCodec.signed_integer.encoded_shape, .writer = Functions.write }), .inputs = Cfg{ .offset = 3 } });
     defer description.deinit();
     var made = fx.run(&creation, description);

@@ -4,7 +4,8 @@ const std = @import("std");
 const schemas = @import("../schema/schema_builder.zig");
 const native = @import("../schema/native_codec.zig");
 const Issue = @import("../schema/schema_issue.zig").Issue;
-const outcomes = @import("../outcome.zig");
+const effects = @import("../core/effect.zig");
+const outcomes = @import("../core/outcome.zig");
 const inference = @import("inference.zig");
 const roles = @import("roles.zig");
 const ownership = @import("ownership.zig");
@@ -56,7 +57,7 @@ fn Value(comptime supplied: anytype, comptime is_native: bool) type {
         } else {
             const C = Child(descriptor, is_native);
             ownership.validate(C.Decoded);
-            if (ownership.containsOwned(C.Decoded) and !outcomes.ownsPayload(C.Decoded)) @compileError("record field owning decoded values require a declared or generated codec ownership contract");
+            if (ownership.containsOwned(C.Decoded) and !ownership.declaresOwned(C.Decoded)) @compileError("record field owning decoded values require a declared or generated codec ownership contract");
             types[index] = if (fieldPresence(descriptor) == .optional) ?C.Decoded else C.Decoded;
         }
     }
@@ -102,7 +103,7 @@ fn Default(comptime Expected: type, comptime R: type, comptime selected: anytype
             const f = inference.info(selected, "record.default");
             const value = if (comptime f.param_types.len == 0) selected() else selected(env);
             if (comptime inference.isExit(Result)) {
-                return if (value == .success) .{ .success = adapted(Expected, value.success) } else outcomes.castFailure(Expected, value);
+                return if (value == .success) .{ .success = adapted(Expected, value.success) } else effects.recastFailureExit(Expected, Issue, value);
             }
             return .{ .success = adapted(Expected, value) };
         }

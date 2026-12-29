@@ -1,9 +1,10 @@
 //! std.json-backed bounded UTF-8 emission. Effect retains policy/error conversion
 //! and exact-number validation; std owns escaping, scalar spelling and punctuation.
-//! State is per invocation. Returned bytes retain R.allocator, not stack scratch.
+//! State is per invocation. Returned bytes retain `R.memory`'s work allocator, not stack scratch.
 const std = @import("std");
-const outcomes = @import("../outcome.zig");
+const outcomes = @import("../core/outcome.zig");
 const Issue = @import("schema_issue.zig").Issue;
+const structural = @import("internal/structural.zig");
 const Sink = @import("internal/json_sink.zig").Sink(Writer, Error, Writer.write);
 
 /// Inclusive budgets for one encoded JSON document. All limits must be positive.
@@ -48,9 +49,10 @@ pub const Writer = struct {
     depth: usize = 0,
     /// Borrowable primitive limit detail from the latest bound failure; no allocated text is retained.
     resource_failure: ?@import("schema_issue.zig").Detail = null,
-    /// Borrow the caller allocator for output. Validate limits before starting a public encode operation.
-    pub fn init(env: anytype, limits: Limits) Writer {
-        return .{ .output = .init(env.allocator), .limits = limits };
+    /// Borrow the caller work-region allocator for output. Validate limits before starting a public encode operation.
+    pub fn init(env: anytype, limits: Limits) error{OutOfMemory}!Writer {
+        const alloc = structural.workAllocator(env) orelse return error.OutOfMemory;
+        return .{ .output = .init(alloc), .limits = limits };
     }
     /// Release retained output storage; bytes already transferred by finish remain owned by its result.
     pub fn deinit(self: *Writer) void {
@@ -190,7 +192,7 @@ pub const Writer = struct {
 /// Map a native writer failure to a typed Issue; OutOfMemory uses .die instead of typed validation failure.
 pub fn failure(env: anytype, direction: @import("schema_issue.zig").Direction, problem: Error) outcomes.Exit(outcomes.OwnedSlice(u8), Issue) {
     return switch (problem) {
-        error.OutOfMemory => .{ .die = outcomes.Defect.out_of_memory },
+        error.OutOfMemory => .{ .die = outcomes.Defect.out_of_memory("json_writer allocation failed") },
         error.SizeLimit => .{ .fail = Issue.init(env, direction, .size_limit) },
         error.DepthLimit => .{ .fail = Issue.init(env, direction, .depth_limit) },
         error.InvalidUnicode => .{ .fail = Issue.init(env, direction, .invalid_utf8) },
@@ -220,13 +222,13 @@ pub fn requireWriter(comptime child: anytype) type {
     if (@TypeOf(child) != type and @hasField(C, "writer") and child.writer == null) @compileError("codec has no direct JSON writer evidence");
     return struct {
         /// Borrow value until this lazy operation joins; select bounds from the current R on each run.
-        /// R supplies allocator and child services. Success owns its bytes; all child Exit failure/cleanup channels survive.
-        pub fn writeWith(comptime R: type, value: *const C.Decoded, comptime select: fn (*const R) Limits) @import("../effect.zig").Effect(outcomes.OwnedSlice(u8), Issue, R) {
-            return @import("../effect.zig").Effect(outcomes.OwnedSlice(u8), Issue, R).fromBorrowed(C.Decoded, value, struct {
+        /// R supplies sealed memory and child services. Success owns its bytes; all child Exit failure/cleanup channels survive.
+        pub fn writeWith(comptime R: type, value: *const C.Decoded, comptime select: fn (*const R) Limits) @import("../core/effect.zig").Effect(outcomes.OwnedSlice(u8), Issue, R) {
+            return @import("../core/effect.zig").Effect(outcomes.OwnedSlice(u8), Issue, R).fromBorrowed(C.Decoded, value, struct {
                 fn run(input: *const C.Decoded, env: *const R) outcomes.Exit(outcomes.OwnedSlice(u8), Issue) {
                     const limits = select(env);
                     if (!limits.valid()) return .{ .fail = Issue.init(env, .encode, .invalid_value) };
-                    var writer = Writer.init(env, limits);
+                    var writer = Writer.init(env, limits) catch return .{ .die = outcomes.Defect.out_of_memory("json_writer requires R.memory and work_region") };
                     defer writer.deinit();
                     if (@TypeOf(child) == type) {
                         const checked = C.writeJson(env, input, &writer);
@@ -235,7 +237,7 @@ pub fn requireWriter(comptime child: anytype) type {
                         const checked = child.writeJson(input, &writer);
                         if (checked != .success) return outcomes.castFailure(outcomes.OwnedSlice(u8), checked);
                     }
-                    return .{ .success = writer.finish() catch return .{ .die = outcomes.Defect.out_of_memory } };
+                    return .{ .success = writer.finish() catch return .{ .die = outcomes.Defect.out_of_memory("json_writer finish allocation failed") } };
                 }
             }.run);
         }

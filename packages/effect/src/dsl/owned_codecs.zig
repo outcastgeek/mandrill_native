@@ -1,16 +1,19 @@
 //! Runtime codec configuration is retained by descriptions and returned values.
-//! Directional work remains on the existing Effect trampoline and services.
+//! Directional work remains on the existing Effect trampoline and services,
+//! backed strictly by sealed `R.memory`.
 const std = @import("std");
-const effects = @import("../effect.zig");
-const outcomes = @import("../outcome.zig");
-const rt = @import("../internal/runtime.zig");
-const storage = @import("../internal/capture_owner.zig");
+const effects = @import("../core/effect.zig");
+const outcomes = @import("../core/outcome.zig");
+const rt = @import("../runtime/state.zig");
+const storage = @import("../runtime/capture_owner.zig");
+const diagnostics = @import("../runtime/diagnostics.zig");
 const inference = @import("inference.zig");
 const roles = @import("roles.zig");
 const ownership = @import("ownership.zig");
 const declarations = @import("declarations.zig");
 const codecs = @import("codecs.zig");
 const json_writer = @import("../schema/json_writer.zig");
+const structural = @import("../schema/internal/structural.zig");
 const Issue = @import("../schema/schema_issue.zig").Issue;
 
 fn pointed(comptime P: type, comptime operation: []const u8) type {
@@ -122,10 +125,40 @@ fn Definition(comptime C: type, comptime supplied: anytype) type {
     if (D.Argument != Rep or W.Argument != A or W.Program.Error != E) @compileError("codec directions disagree on value representation or error type; use an explicit typed mapper");
     inline for (.{ A, Rep, E }, .{ !decoding_pure, !encoding_pure, !(decoding_pure and encoding_pure) }) |T, effect_channel| {
         ownership.validate(T);
-        if (effect_channel and ownership.containsOwned(T) and !outcomes.ownsPayload(T)) @compileError("contextual codec owning channels require declared payload ownership before Effect composition");
+        if (effect_channel and ownership.containsOwned(T) and !ownership.declaresOwned(T)) @compileError("contextual codec owning channels require declared payload ownership before Effect composition");
     }
     ownership.validate(C);
     const Storage = storage.Owner(C);
+
+    const HeldPayload = struct {
+        fn Type(comptime Payload: type) type {
+            return struct {
+                const HeldSelf = @This();
+                pub const effect_output_owner_witness = true;
+                pub const effect_owned_payload = true;
+                pub const Value = Payload;
+
+                value: Payload,
+                owner: Storage,
+
+                pub fn clone(self: *const HeldSelf) outcomes.CloneError!HeldSelf {
+                    var cloned_val = try outcomes.clonePayload(self.value);
+                    errdefer outcomes.discardPayload(&cloned_val);
+                    return .{
+                        .value = cloned_val,
+                        .owner = try self.owner.clone(),
+                    };
+                }
+
+                pub fn deinit(self: *HeldSelf) void {
+                    outcomes.discardPayload(&self.value);
+                    self.owner.deinit();
+                    self.* = undefined;
+                }
+            };
+        }
+    };
+
     return struct {
         pub const Result = struct {
             const Self = @This();
@@ -135,9 +168,10 @@ fn Definition(comptime C: type, comptime supplied: anytype) type {
                 pub const definition = supplied;
                 pub const Payload: ?type = null;
             };
-            pub const Decoded = Storage.Held(A);
-            pub const Representation = Storage.Held(Rep);
-            pub const Error = Storage.Held(E);
+            pub const Decoded = HeldPayload.Type(A);
+            pub const effect_output_owner_witness = true;
+            pub const Representation = HeldPayload.Type(Rep);
+            pub const Error = HeldPayload.Type(E);
             pub const RawDecoded = A;
             pub const RawRepresentation = Rep;
             pub const DecodingEnvironment = D.Program.Environment;
@@ -148,13 +182,20 @@ fn Definition(comptime C: type, comptime supplied: anytype) type {
             encoded_shape: ?*const @import("../schema/schema_ast.zig").Node = if (roles.has(roles.recordType(supplied), "shape")) roles.get("shape", supplied) else null,
             capture: Storage,
 
+            fn retainOwner(owner: Storage) Storage {
+                owner.retain();
+                return owner;
+            }
             fn retained(self: Self) Self {
                 var result = self;
-                result.capture = self.capture.retain();
+                result.capture.retain();
                 return result;
             }
-            pub fn clone(self: *const Self) error{OutOfMemory}!Self {
-                return self.retained();
+            pub fn clone(self: *const Self) outcomes.CloneError!Self {
+                return .{
+                    .encoded_shape = self.encoded_shape,
+                    .capture = try self.capture.clone(),
+                };
             }
             pub fn deinit(self: *Self) void {
                 self.capture.deinit();
@@ -162,11 +203,11 @@ fn Definition(comptime C: type, comptime supplied: anytype) type {
             }
             /// Move a representation into the codec's generated owner.
             pub fn representation(self: Self, value_: Rep) Representation {
-                return .{ .value = value_, .owner = self.capture.retain() };
+                return .{ .value = value_, .owner = retainOwner(self.capture) };
             }
             /// Move an application value into the codec's generated owner.
             pub fn value(self: Self, value_: A) Decoded {
-                return .{ .value = value_, .owner = self.capture.retain() };
+                return .{ .value = value_, .owner = retainOwner(self.capture) };
             }
             pub fn decode(self: Self, input: *const Representation) effects.Effect(Decoded, Error, DecodingEnvironment) {
                 return Operation(true).make(self, &input.value);
@@ -177,8 +218,8 @@ fn Definition(comptime C: type, comptime supplied: anytype) type {
             pub const decodeDirect = if (decoding_pure) struct {
                 fn run(self: Self, input: *const Representation) outcomes.Result(Decoded, Error) {
                     return switch (decode_callback(self.capture.borrow(), &input.value)) {
-                        .ok => |value_| .{ .ok = .{ .value = value_, .owner = self.capture.retain() } },
-                        .err => |err| .{ .err = .{ .value = err, .owner = self.capture.retain() } },
+                        .ok => |value_| .{ .ok = .{ .value = value_, .owner = retainOwner(self.capture) } },
+                        .err => |err| .{ .err = .{ .value = err, .owner = retainOwner(self.capture) } },
                     };
                 }
             }.run else struct {
@@ -189,8 +230,8 @@ fn Definition(comptime C: type, comptime supplied: anytype) type {
             pub const encodeDirect = if (encoding_pure) struct {
                 fn run(self: Self, input: *const Decoded) outcomes.Result(Representation, Error) {
                     return switch (encode_callback(self.capture.borrow(), &input.value)) {
-                        .ok => |value_| .{ .ok = .{ .value = value_, .owner = self.capture.retain() } },
-                        .err => |err| .{ .err = .{ .value = err, .owner = self.capture.retain() } },
+                        .ok => |value_| .{ .ok = .{ .value = value_, .owner = retainOwner(self.capture) } },
+                        .err => |err| .{ .err = .{ .value = err, .owner = retainOwner(self.capture) } },
                     };
                 }
             }.run else struct {
@@ -213,32 +254,116 @@ fn Definition(comptime C: type, comptime supplied: anytype) type {
             }
             /// Execute encoding once and release its generated representation.
             pub fn validate(self: Self, input: *const Decoded) effects.Effect(void, Error, EncodingEnvironment) {
+                const Out = effects.Effect(void, Error, EncodingEnvironment);
+                const Enc = effects.Effect(Representation, Error, EncodingEnvironment);
+                const alloc = self.capture.allocator();
                 var described = self.encode(input);
-                return described.mapAllocated(self.capture.allocator(), struct {
-                    fn discard(encoded: Representation) void {
-                        var owned = encoded;
-                        owned.deinit();
+                const Node = struct {
+                    header: rt.DescriptionNode,
+                    source_prog: Enc,
+
+                    fn destroy(header: *rt.DescriptionNode) void {
+                        const node: *@This() = @alignCast(@fieldParentPtr("header", header));
+                        header.allocator.destroy(node);
                     }
-                }.discard);
+
+                    fn ready(env: *const EncodingEnvironment, stored: Out.Value, state: *rt.State) outcomes.Exit(void, Error) {
+                        const node: *const @This() = @ptrCast(@alignCast(stored.borrowed));
+                        var child_state = state.*;
+                        const res = node.source_prog.borrow().runWithState(env, &child_state);
+                        return switch (res) {
+                            .success => |encoded| blk: {
+                                var owned = encoded;
+                                owned.deinit();
+                                break :blk .{ .success = {} };
+                            },
+                            else => effects.recastFailureExit(void, Error, res),
+                        };
+                    }
+                };
+                const node = alloc.create(Node) catch {
+                    described.deinit();
+                    return Out.die(outcomes.Defect.out_of_memory(diagnostics.allocation_failed));
+                };
+                node.* = .{
+                    .header = .{
+                        .concurrent_safe = described.concurrentSafe(),
+                        .previous = described.ownership,
+                        .allocator = alloc,
+                        .destroy = Node.destroy,
+                        .origin = .effect,
+                    },
+                    .source_prog = described,
+                };
+                return .{
+                    .value = .{ .borrowed = @ptrCast(node) },
+                    .ready = Node.ready,
+                    .ownership = &node.header,
+                };
             }
             pub fn decodeIn(self: Self, input: *const Representation, comptime project: anytype) effects.Effect(Decoded, Error, inference.environment(project, "codec.decodeIn")) {
                 const R = inference.environment(project, "codec.decodeIn");
-                var described = self.decode(input);
-                return described.provideSomeAllocated(self.capture.allocator(), R, project);
+                return projectOwned(self.capture.allocator(), self.decode(input), R, project);
             }
             pub fn encodeIn(self: Self, input: *const Decoded, comptime project: anytype) effects.Effect(Representation, Error, inference.environment(project, "codec.encodeIn")) {
                 const R = inference.environment(project, "codec.encodeIn");
-                var described = self.encode(input);
-                return described.provideSomeAllocated(self.capture.allocator(), R, project);
+                return projectOwned(self.capture.allocator(), self.encode(input), R, project);
+            }
+            fn projectOwned(
+                alloc: std.mem.Allocator,
+                source_prog: anytype,
+                comptime R: type,
+                comptime project: anytype,
+            ) effects.Effect(@TypeOf(source_prog).Success, @TypeOf(source_prog).Error, R) {
+                const Source = @TypeOf(source_prog);
+                const Out = effects.Effect(Source.Success, Source.Error, R);
+                var owned_src = source_prog;
+                const Node = struct {
+                    header: rt.DescriptionNode,
+                    source_prog: Source,
+
+                    fn destroy(header: *rt.DescriptionNode) void {
+                        const node: *@This() = @alignCast(@fieldParentPtr("header", header));
+                        header.allocator.destroy(node);
+                    }
+
+                    fn ready(outer_env: *const R, stored: Out.Value, state: *rt.State) outcomes.Exit(Source.Success, Source.Error) {
+                        const node: *const @This() = @ptrCast(@alignCast(stored.borrowed));
+                        const inner_ptr = project(outer_env);
+                        var child_state = state.*;
+                        const outer_svcs = state.services.inherit(rt.services(R, outer_env));
+                        child_state.services = outer_svcs.inherit(rt.services(Source.Environment, inner_ptr));
+                        return node.source_prog.borrow().runWithState(inner_ptr, &child_state);
+                    }
+                };
+                const node = alloc.create(Node) catch {
+                    owned_src.deinit();
+                    return Out.die(outcomes.Defect.out_of_memory(diagnostics.allocation_failed));
+                };
+                node.* = .{
+                    .header = .{
+                        .concurrent_safe = owned_src.concurrentSafe(),
+                        .previous = owned_src.ownership,
+                        .allocator = alloc,
+                        .destroy = Node.destroy,
+                        .origin = .effect,
+                    },
+                    .source_prog = owned_src,
+                };
+                return .{
+                    .value = .{ .borrowed = @ptrCast(node) },
+                    .ready = Node.ready,
+                    .ownership = &node.header,
+                };
             }
             /// Borrow input/output for this direct call; retain configuration in
             /// every returned writer failure and its cleanup metadata.
             pub fn writeJson(self: Self, input: *const Decoded, writer: *json_writer.Writer) outcomes.Exit(void, Error) {
                 if (comptime !has_writer) @compileError("codec has no direct JSON writer evidence");
                 const raw = roles.get("writer", supplied)(self.capture.borrow(), &input.value, writer);
-                return outcomes.mapErrorCaptured(Error, raw, writer.output.allocator, self, struct {
+                return outcomes.mapErrorCaptured(void, Issue, Error, raw, self, struct {
                     fn wrap(owner: Self, problem: Issue) Error {
-                        return .{ .value = problem, .owner = owner.capture.retain() };
+                        return .{ .value = problem, .owner = retainOwner(owner.capture) };
                     }
                 }.wrap);
             }
@@ -252,7 +377,7 @@ fn Definition(comptime C: type, comptime supplied: anytype) type {
                 if (!has_writer) @compileError("codec has no direct JSON writer evidence");
                 const R = inference.environment(select_limits, "makeCodec.writeWith");
                 if (inference.unary(select_limits, *const R, "makeCodec.writeWith") != json_writer.Limits) @compileError("makeCodec.writeWith selector requires native JSON writer Limits");
-                if (R == void or !@hasField(R, "allocator") or @FieldType(R, "allocator") != std.mem.Allocator) @compileError("makeCodec.writeWith requires caller environment allocator");
+                structural.requireMemoryEnvironment(R, "makeCodec.writeWith");
                 const Bytes = outcomes.OwnedSlice(u8);
                 const P = effects.Effect(Bytes, Issue, R);
                 return struct {
@@ -265,8 +390,6 @@ fn Definition(comptime C: type, comptime supplied: anytype) type {
                             self.owner.deinit();
                         }
                     };
-                    // This private adapter receives explicit writer evidence
-                    // only after the declaration and native signature validate.
                     const Adapter = struct {
                         pub const supports_direct_writer = true;
                         pub const Decoded = Capture;
@@ -276,37 +399,65 @@ fn Definition(comptime C: type, comptime supplied: anytype) type {
                     };
                     const Frame = struct {
                         allocator: std.mem.Allocator,
-                        parent: *Out.RuntimeAdapter.Job,
+                        parent: *Out.Job,
                         capture: *const Capture,
-                        child: P.RuntimeAdapter.Job = undefined,
+                        child: P.Job = undefined,
                         result: outcomes.Exit(Bytes, Issue) = undefined,
                         fn wrap(owner: Self, problem: Issue) Error {
-                            return .{ .value = problem, .owner = owner.capture.retain() };
+                            return .{ .value = problem, .owner = retainOwner(owner.capture) };
                         }
                         fn complete(_: *rt.State, data: ?*anyopaque) rt.Step {
                             const frame: *@This() = @ptrCast(@alignCast(data.?));
-                            const result = outcomes.mapErrorCaptured(Error, frame.result, frame.allocator, frame.capture.owner, wrap);
+                            const result = outcomes.mapErrorCaptured(Bytes, Issue, Error, frame.result, frame.capture.owner, wrap);
                             const parent = frame.parent;
                             frame.allocator.destroy(frame);
                             return parent.adapterFinish(result);
                         }
                     };
-                    fn start(state: *rt.State, parent: *Out.RuntimeAdapter.Job) rt.Step {
-                        const capture: *const Capture = @ptrCast(@alignCast(parent.program.value.borrowed));
-                        const allocator = state.services.allocatorValue() orelse return parent.adapterFinish(.{ .die = outcomes.Defect.out_of_memory });
-                        const frame = allocator.create(Frame) catch return parent.adapterFinish(.{ .die = outcomes.Defect.out_of_memory });
+                    fn start(state: *rt.State, parent: *Out.Job, capture: *const Capture) rt.Step {
+                        const allocator = state.services.workAllocator() orelse return parent.adapterFinish(.{ .die = outcomes.Defect.out_of_memory(diagnostics.allocation_failed) });
+                        const frame = allocator.create(Frame) catch return parent.adapterFinish(.{ .die = outcomes.Defect.out_of_memory(diagnostics.allocation_failed) });
                         frame.* = .{ .allocator = allocator, .parent = parent, .capture = capture };
                         const program = json_writer.requireWriter(Adapter).writeWith(R, capture, select_limits);
                         frame.child = .{ .program = program, .owned = program.ownership, .env = parent.env, .inherited = state.services, .sink = .{ .output = &frame.result, .next_step = .{ .data = frame, .advance = Frame.complete } } };
                         return frame.child.adapterStep();
                     }
                     fn make(owner: Self, input: *const Decoded) Out {
-                        var seed = effects.Effect(void, Error, R).succeed({});
-                        return seed.flatMapCapturedAllocated(owner.capture.allocator(), Bytes, Capture{ .owner = owner.retained(), .input = input }, struct {
-                            fn next(stored: *const Capture, _: void, _: *const R) Out {
-                                return .{ .value = .{ .borrowed = stored }, .start = start };
+                        const alloc = owner.capture.allocator();
+                        const Node = struct {
+                            header: rt.DescriptionNode,
+                            payload: Capture,
+
+                            fn destroy(header: *rt.DescriptionNode) void {
+                                const node: *@This() = @alignCast(@fieldParentPtr("header", header));
+                                node.payload.deinit();
+                                header.allocator.destroy(node);
                             }
-                        }.next);
+
+                            fn begin(state: *rt.State, parent: *Out.Job) rt.Step {
+                                const node: *const @This() = @ptrCast(@alignCast(parent.program.value.borrowed));
+                                return start(state, parent, &node.payload);
+                            }
+                        };
+                        const node = alloc.create(Node) catch {
+                            var abandoned = owner.retained();
+                            abandoned.deinit();
+                            return Out.die(outcomes.Defect.out_of_memory(diagnostics.allocation_failed));
+                        };
+                        node.* = .{
+                            .header = .{
+                                .previous = null,
+                                .allocator = alloc,
+                                .destroy = Node.destroy,
+                                .origin = .effect,
+                            },
+                            .payload = .{ .owner = owner.retained(), .input = input },
+                        };
+                        return .{
+                            .value = .{ .borrowed = @ptrCast(node) },
+                            .start = Node.begin,
+                            .ownership = &node.header,
+                        };
                     }
                 };
             }
@@ -327,37 +478,36 @@ fn Definition(comptime C: type, comptime supplied: anytype) type {
                     };
                     const Frame = struct {
                         allocator: std.mem.Allocator,
-                        parent: *Out.RuntimeAdapter.Job,
+                        parent: *Out.Job,
                         capture: *const Capture,
-                        child: P.RuntimeAdapter.Job = undefined,
+                        child: P.Job = undefined,
                         result: outcomes.Exit(P.Success, E) = undefined,
                         fn mapError(owner: Self, err: E) Error {
-                            return .{ .value = err, .owner = owner.capture.retain() };
+                            return .{ .value = err, .owner = retainOwner(owner.capture) };
                         }
                         fn complete(_: *rt.State, data: ?*anyopaque) rt.Step {
                             const frame: *@This() = @ptrCast(@alignCast(data.?));
-                            const mapped = outcomes.mapErrorCaptured(Error, frame.result, frame.allocator, frame.capture.owner, mapError);
+                            const mapped = outcomes.mapErrorCaptured(P.Success, E, Error, frame.result, frame.capture.owner, mapError);
                             const result: outcomes.Exit(Output, Error) = switch (mapped) {
-                                .success => |raw| .{ .success = .{ .value = raw, .owner = frame.capture.owner.capture.retain() } },
-                                else => outcomes.castFailure(Output, mapped),
+                                .success => |raw| .{ .success = .{ .value = raw, .owner = retainOwner(frame.capture.owner.capture) } },
+                                else => effects.recastFailureExit(Output, Error, mapped),
                             };
                             const parent = frame.parent;
                             frame.allocator.destroy(frame);
                             return parent.adapterFinish(result);
                         }
                     };
-                    fn start(state: *rt.State, parent: *Out.RuntimeAdapter.Job) rt.Step {
-                        const capture: *const Capture = @ptrCast(@alignCast(parent.program.value.borrowed));
+                    fn start(state: *rt.State, parent: *Out.Job, capture: *const Capture) rt.Step {
                         const callback = if (decoding) decode_callback else encode_callback;
                         if (comptime (if (decoding) decoding_pure else encoding_pure)) {
                             const result: outcomes.Exit(Output, Error) = switch (callback(capture.owner.capture.borrow(), capture.input)) {
-                                .ok => |value_| .{ .success = .{ .value = value_, .owner = capture.owner.capture.retain() } },
-                                .err => |err| .{ .fail = .{ .value = err, .owner = capture.owner.capture.retain() } },
+                                .ok => |value_| .{ .success = .{ .value = value_, .owner = retainOwner(capture.owner.capture) } },
+                                .err => |err| .{ .fail = .{ .value = err, .owner = retainOwner(capture.owner.capture) } },
                             };
                             return parent.adapterFinish(result);
                         } else {
-                            const allocator = state.services.allocatorValue() orelse return parent.adapterFinish(.{ .die = outcomes.Defect.out_of_memory });
-                            const frame = allocator.create(Frame) catch return parent.adapterFinish(.{ .die = outcomes.Defect.out_of_memory });
+                            const allocator = state.services.workAllocator() orelse return parent.adapterFinish(.{ .die = outcomes.Defect.out_of_memory(diagnostics.allocation_failed) });
+                            const frame = allocator.create(Frame) catch return parent.adapterFinish(.{ .die = outcomes.Defect.out_of_memory(diagnostics.allocation_failed) });
                             frame.* = .{ .allocator = allocator, .parent = parent, .capture = capture };
                             const program = callback(capture.owner.capture.borrow(), capture.input, parent.env);
                             frame.child = .{ .program = program, .owned = program.ownership, .env = parent.env, .inherited = state.services, .sink = .{ .output = &frame.result, .next_step = .{ .data = frame, .advance = Frame.complete } } };
@@ -365,12 +515,41 @@ fn Definition(comptime C: type, comptime supplied: anytype) type {
                         }
                     }
                     fn make(owner: Self, input: *const Input) Out {
-                        var seed = effects.Effect(void, Error, R).succeed({});
-                        return seed.flatMapCapturedAllocated(owner.capture.allocator(), Output, Capture{ .owner = owner.retained(), .input = input }, struct {
-                            fn next(capture: *const Capture, _: void, _: *const R) Out {
-                                return .{ .value = .{ .borrowed = capture }, .start = start };
+                        const alloc = owner.capture.allocator();
+                        const Node = struct {
+                            header: rt.DescriptionNode,
+                            payload: Capture,
+
+                            fn destroy(header: *rt.DescriptionNode) void {
+                                const node: *@This() = @alignCast(@fieldParentPtr("header", header));
+                                node.payload.deinit();
+                                header.allocator.destroy(node);
                             }
-                        }.next);
+
+                            fn begin(state: *rt.State, parent: *Out.Job) rt.Step {
+                                const node: *const @This() = @ptrCast(@alignCast(parent.program.value.borrowed));
+                                return start(state, parent, &node.payload);
+                            }
+                        };
+                        const node = alloc.create(Node) catch {
+                            var abandoned = owner.retained();
+                            abandoned.deinit();
+                            return Out.die(outcomes.Defect.out_of_memory(diagnostics.allocation_failed));
+                        };
+                        node.* = .{
+                            .header = .{
+                                .previous = null,
+                                .allocator = alloc,
+                                .destroy = Node.destroy,
+                                .origin = .effect,
+                            },
+                            .payload = .{ .owner = owner.retained(), .input = input },
+                        };
+                        return .{
+                            .value = .{ .borrowed = @ptrCast(node) },
+                            .start = Node.begin,
+                            .ownership = &node.header,
+                        };
                     }
                 };
             }
@@ -406,13 +585,13 @@ pub fn make(env: anytype, input: anytype) effects.Effect(Info(if (@TypeOf(input)
     const Selected = Info(Carrier).Selected;
     const R = @typeInfo(@TypeOf(env)).pointer.child;
     const Out = effects.Effect(Selected.Result, Selected.Result.Error, R);
-    const allocator = rt.services(R, env).allocatorValue() orelse {
+    const alloc = effects.resolveWorkAllocator(R, env, rt.services(R, env)) orelse {
         var abandoned = roles.get("inputs", input);
         ownership.discard(&abandoned);
-        return Out.die(.{ .kind = .invalid_configuration, .message = "makeCodec requires construction environment allocator" });
+        return Out.die(outcomes.Defect.init(.invalid_configuration, diagnostics.missing_runtime_storage));
     };
-    const owner = Selected.make(allocator, roles.get("inputs", input)) catch return Out.die(outcomes.Defect.out_of_memory);
-    return Out.fromOwnedAllocated(allocator, owner, struct {
+    const owner = Selected.make(alloc, roles.get("inputs", input)) catch return Out.die(outcomes.Defect.out_of_memory(diagnostics.allocation_failed));
+    return Out.fromOwned(env, owner, struct {
         fn run(stored: *const Selected.Result, _: *const R) outcomes.Exit(Selected.Result, Selected.Result.Error) {
             return .{ .success = stored.retained() };
         }

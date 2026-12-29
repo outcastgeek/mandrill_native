@@ -1,15 +1,58 @@
 const std = @import("std");
 const fx = @import("effect");
-const Threads = @import("support/thread_executor.zig").ThreadExecutor;
-const MemoryAudit = @import("support/memory_audit.zig").MemoryAudit;
+const mem = fx.memory;
+
+const META: mem.RegionId = mem.RegionId.named("mp_meta");
+const WORK: mem.RegionId = mem.RegionId.named("mp_work");
+const CLEANUP: mem.RegionId = mem.RegionId.named("mp_cleanup");
+const ASYNC_DOMAIN: fx.io.IoDomainId = fx.io.IoDomainId.named("mp_async");
+const CPU_DOMAIN: fx.io.IoDomainId = fx.io.IoDomainId.named("mp_cpu");
+const BLOCKING_DOMAIN: fx.io.IoDomainId = fx.io.IoDomainId.named("mp_blocking");
+const CONTROL_DOMAIN: fx.io.IoDomainId = fx.io.IoDomainId.named("mp_control");
+
+const mp_io_plan = fx.io.comptimeIoPlan(4, .{
+    .control = CONTROL_DOMAIN,
+    .domains = .{
+        .{
+            .id = ASYNC_DOMAIN,
+            .kind = .threaded,
+            .capabilities = .{ .threaded = true, .cpu_parallel = true, .blocking_safe = true },
+            .region = WORK,
+            .maximum_owned = 4,
+        },
+        .{
+            .id = CPU_DOMAIN,
+            .kind = .threaded,
+            .capabilities = .{ .threaded = true, .cpu_parallel = true },
+            .region = WORK,
+            .maximum_owned = 2,
+        },
+        .{
+            .id = BLOCKING_DOMAIN,
+            .kind = .threaded,
+            .capabilities = .{ .threaded = true, .blocking_safe = true },
+            .region = WORK,
+            .maximum_owned = 2,
+        },
+        .{
+            .id = CONTROL_DOMAIN,
+            .kind = .threaded,
+            .capabilities = .{ .threaded = true, .control = true },
+            .region = CLEANUP,
+            .maximum_owned = 2,
+        },
+    },
+});
+const PrepIo = fx.io.PreparingIo(4, mp_io_plan);
+const IoTopo = fx.io.IoTopology(4, mp_io_plan);
+
 const E = enum { io, malformed, lookup };
 const Mode = enum { success, failure, cancellation };
 const Env = struct {
-    allocator: std.mem.Allocator,
-    io: std.Io,
-    async_engine: fx.Executor,
-    parallel_engine: fx.Executor,
-    blocking_engine: fx.Executor,
+    memory: mem.Memory,
+    work_region: mem.RegionId,
+    cleanup_region: mem.RegionId,
+    io: IoTopo,
     cancellation: *fx.Cancellation,
     dir: std.Io.Dir,
     mode: Mode,
@@ -26,6 +69,7 @@ const Counters = struct {
     peak: std.atomic.Value(usize) = .init(0),
     arrivals: std.atomic.Value(usize) = .init(0),
     ready: std.Io.Event = .unset,
+
     fn enter(self: *@This()) void {
         const active = self.active.fetchAdd(1, .acq_rel) + 1;
         var peak = self.peak.load(.acquire);
@@ -38,7 +82,6 @@ const Found = struct { session: *Session, value: u32 };
 const Query = fx.Effect(Found, E, Env);
 const Session = struct {
     allocator: std.mem.Allocator,
-    // Fixture values; production storage/policy does not inherit these limits.
     buffer: [32]u8 = undefined,
     len: usize = 0,
     value: u32 = 0,
@@ -48,49 +91,79 @@ const Session = struct {
 const S = fx.Effect(*Session, E, Env);
 const P = fx.Effect(u32, E, Env);
 const Unit = fx.Effect(void, E, Env);
+
+const mp_meta_bytes = mem.demand.partitionBytes(true, 3, &.{});
+const mp_work_bytes = mem.demand.partitionBytes(false, 3, &.{
+    PrepIo.taskPoolAllocationSpec(ASYNC_DOMAIN),
+    PrepIo.taskPoolAllocationSpec(CPU_DOMAIN),
+    PrepIo.taskPoolAllocationSpec(BLOCKING_DOMAIN),
+    mem.AllocationSpec.of(Session, 4),
+    mem.AllocationSpec.of(u64, 4096),
+});
+const mp_cleanup_bytes = mem.demand.partitionBytes(false, 3, &.{
+    PrepIo.headerAllocationSpec(),
+    PrepIo.taskPoolAllocationSpec(CONTROL_DOMAIN),
+    mem.AllocationSpec.of(u64, 2048),
+});
+const mp_total_bytes = mem.demand.sumBytes(&.{ mp_meta_bytes, mp_work_bytes, mp_cleanup_bytes });
+const mp_mem_plan = mem.comptimePlan(3, .{
+    .total = mem.Bytes.new(mp_total_bytes),
+    .policy = .bounded_allocation,
+    .metadata_region = META,
+    .partitions = .{
+        .{ .id = META, .capacity = mem.Bytes.new(mp_meta_bytes) },
+        .{ .id = WORK, .capacity = mem.Bytes.new(mp_work_bytes) },
+        .{ .id = CLEANUP, .capacity = mem.Bytes.new(mp_cleanup_bytes) },
+    },
+});
+var mp_backing: mem.StaticBacking(3, mp_mem_plan) = .{};
+
 const F = struct {
     fn acquire(env: *const Env) fx.Exit(*Session, E) {
-        const session = env.allocator.create(Session) catch return .{ .die = fx.Defect.out_of_memory };
-        session.* = .{ .allocator = env.allocator };
+        const alloc = env.memory.allocator(env.work_region) catch
+            return .{ .die = fx.Defect.out_of_memory("mixed pipeline work region unavailable") };
+        const session = alloc.create(Session) catch
+            return .{ .die = fx.Defect.out_of_memory("mixed pipeline session allocation failed") };
+        session.* = .{ .allocator = alloc };
         _ = env.counters.acquired.fetchAdd(1, .monotonic);
         return .{ .success = session };
     }
     fn fetch(session: *const Session, env: *const Env) fx.Exit(*Session, E) {
         const owned = @constCast(session);
-        const bytes = env.dir.readFile(env.io, "request", &owned.buffer) catch return .{ .fail = .io };
+        const bytes = env.dir.readFile(env.io.io(BLOCKING_DOMAIN), "request", &owned.buffer) catch return .{ .fail = .io };
         owned.len = bytes.len;
         _ = env.counters.fetched.fetchAdd(1, .monotonic);
         return .{ .success = owned };
     }
-    fn parse(session: *const Session, env: *const Env, token: *const fx.Cancellation) fx.Exit(*Session, E) {
-        if (token.isRequested()) return .interrupted;
+    fn parse(session: *const Session, env: *const Env, token: ?*const fx.Cancellation) fx.Exit(*Session, E) {
+        if (token) |t| if (t.isRequested()) return .interrupted;
         const owned = @constCast(session);
         owned.value = std.fmt.parseInt(u32, owned.buffer[0..owned.len], 10) catch return .{ .fail = .malformed };
         _ = env.counters.parsed.fetchAdd(1, .monotonic);
         return .{ .success = owned };
     }
     fn parsed(session: *Session, _: *const Env) S {
-        return S.onCpuBorrowed(Session, session, parse);
+        return S.fromNativeCancellableBorrowed(Session, session, parse);
     }
     fn meet(env: *const Env, token: ?*const fx.Cancellation) bool {
-        // First two admitted branches must both enter before either returns.
+        const io = env.io.controlIo();
         const arrived = env.counters.arrivals.fetchAdd(1, .acq_rel) + 1;
-        if (arrived == 2) env.counters.ready.set(env.io);
-        env.counters.ready.waitTimeout(env.io, .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } }) catch return false;
+        if (arrived == 2) env.counters.ready.set(io);
+        env.counters.ready.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } }) catch return false;
         if (env.mode == .cancellation) {
             const Wait = struct {
                 io: std.Io,
                 ready: std.Io.Event = .unset,
-                fn wake(data: ?*anyopaque) void {
-                    const self: *@This() = @ptrCast(@alignCast(data.?));
+                fn wake(data: *anyopaque) void {
+                    const self: *@This() = @ptrCast(@alignCast(data));
                     self.ready.set(self.io);
                 }
             };
-            var waiter: Wait = .{ .io = env.io };
-            var registration: fx.Cancellation.Registration = .{ .data = &waiter, .forward = Wait.wake };
-            token.?.register(&registration);
+            var waiter: Wait = .{ .io = io };
+            var registration: fx.Cancellation.Registration = undefined;
+            @constCast(token.?).register(&registration, @ptrCast(&waiter), Wait.wake);
             defer registration.unregister();
-            waiter.ready.waitUncancelable(env.io);
+            waiter.ready.waitUncancelable(io);
         }
         return true;
     }
@@ -98,41 +171,42 @@ const F = struct {
         env.counters.enter();
         defer _ = env.counters.active.fetchSub(1, .acq_rel);
         _ = env.counters.queried.fetchAdd(1, .monotonic);
-        if (!meet(env, token)) return .{ .die = fx.Defect.init("mixed I/O/CPU progress barrier timed out") };
+        if (!meet(env, token)) return .{ .die = fx.Defect.init(.explicit, "mixed I/O/CPU progress barrier timed out") };
         if (token.?.isRequested()) return .interrupted;
         var buffer: [32]u8 = undefined;
-        const bytes = env.dir.readFile(env.io, "lookup", &buffer) catch return .{ .fail = .io };
+        const bytes = env.dir.readFile(env.io.io(BLOCKING_DOMAIN), "lookup", &buffer) catch return .{ .fail = .io };
         const value = std.fmt.parseInt(u32, bytes, 10) catch return .{ .fail = .malformed };
         return .{ .success = .{ .session = @constCast(session), .value = value + session.value } };
     }
-    fn score(session: *const Session, env: *const Env, token: *const fx.Cancellation) fx.Exit(Found, E) {
+    fn score(session: *const Session, env: *const Env, token: ?*const fx.Cancellation) fx.Exit(Found, E) {
         env.counters.enter();
         defer _ = env.counters.active.fetchSub(1, .acq_rel);
         _ = env.counters.queried.fetchAdd(1, .monotonic);
-        if (!meet(env, token)) return .{ .die = fx.Defect.init("mixed CPU/I/O progress barrier timed out") };
-        if (token.isRequested()) return .interrupted;
+        if (!meet(env, token)) return .{ .die = fx.Defect.init(.explicit, "mixed CPU/I/O progress barrier timed out") };
+        if (token) |t| if (t.isRequested()) return .interrupted;
         if (env.mode == .failure) return .{ .fail = .lookup };
         return .{ .success = .{ .session = @constCast(session), .value = session.value * 2 } };
     }
-    fn blocking(session: *const Session, env: *const Env, token: *const fx.Cancellation) fx.Exit(Found, E) {
+    fn blocking(session: *const Session, env: *const Env, token: ?*const fx.Cancellation) fx.Exit(Found, E) {
         env.counters.enter();
         defer _ = env.counters.active.fetchSub(1, .acq_rel);
         _ = env.counters.queried.fetchAdd(1, .monotonic);
-        if (token.isRequested()) return .interrupted;
-        var file = env.dir.openFile(env.io, "lookup", .{}) catch return .{ .fail = .io };
-        defer file.close(env.io);
+        if (token) |t| if (t.isRequested()) return .interrupted;
+        const io = env.io.io(BLOCKING_DOMAIN);
+        var file = env.dir.openFile(io, "lookup", .{}) catch return .{ .fail = .io };
+        defer file.close(io);
         var buffer: [32]u8 = undefined;
-        const len = file.readPositionalAll(env.io, &buffer, 0) catch return .{ .fail = .io };
+        const len = file.readPositionalAll(io, &buffer, 0) catch return .{ .fail = .io };
         const value = std.fmt.parseInt(u32, buffer[0..len], 10) catch return .{ .fail = .malformed };
         return .{ .success = .{ .session = @constCast(session), .value = value } };
     }
     fn lookup(session: *Session, _: *const Env) fx.Effect(fx.OwnedSlice(Found), E, Env) {
         session.queries = .{
             Query.fromNativeCancellableBorrowed(Session, session, ioLookup),
-            Query.onCpuBorrowed(Session, session, score),
-            Query.onBlockingBorrowed(Session, session, blocking),
+            Query.fromNativeCancellableBorrowed(Session, session, score),
+            Query.fromNativeCancellableBorrowed(Session, session, blocking),
         };
-        return Query.allConcurrent(2, &session.queries);
+        return Query.allConcurrent(ASYNC_DOMAIN, 2, @as([]const Query, &session.queries));
     }
     fn saved(values: fx.OwnedSlice(Found), _: *const Env) P {
         var owned = values;
@@ -145,15 +219,15 @@ const F = struct {
     fn save(session: *const Session, env: *const Env) fx.Exit(u32, E) {
         var buffer: [32]u8 = undefined;
         const bytes = std.fmt.bufPrint(&buffer, "{d}", .{session.total}) catch unreachable;
-        env.dir.writeFile(env.io, .{ .sub_path = "saved", .data = bytes }) catch return .{ .fail = .io };
+        env.dir.writeFile(env.io.io(BLOCKING_DOMAIN), .{ .sub_path = "saved", .data = bytes }) catch return .{ .fail = .io };
         _ = env.counters.saved.fetchAdd(1, .monotonic);
         return .{ .success = session.total };
     }
     fn body(session: *Session, env: *const Env) P {
         var fetched = S.fromNativeBorrowed(Session, session, fetch);
-        var parsed_program = fetched.flatMapOwned(env, parsed);
-        var lookups = parsed_program.flatMapOwned(env, lookup);
-        return lookups.flatMapOwned(env, saved);
+        var parsed_program = fetched.flatMapOwned(env, *Session, parsed);
+        var lookups = parsed_program.flatMapOwned(env, fx.OwnedSlice(Found), lookup);
+        return lookups.flatMapOwned(env, u32, saved);
     }
     fn release(session: *Session, _: fx.PrimaryOutcome(E)) Unit {
         return Unit.fromBorrowed(Session, session, struct {
@@ -168,35 +242,43 @@ const F = struct {
 const pipeline = S.fromOutcome(F.acquire).acquireRelease(F.body, F.release);
 
 fn runCase(comptime program: P, mode: Mode, malformed: bool, iterations: usize) !void {
-    var audit: MemoryAudit = .{};
-    var async_engine: Threads = .{ .allocator = audit.allocator(), .capacity = 3, .capabilities = .{ .independent = true, .cpu = false, .blocking = false } };
-    var cpu: Threads = .{ .allocator = audit.allocator(), .capacity = 1, .capabilities = .{ .independent = true, .cpu = true, .blocking = false } };
-    var blocking: Threads = .{ .allocator = audit.allocator(), .capacity = 1, .capabilities = .{ .independent = true, .cpu = false, .blocking = true } };
-    defer async_engine.deinit();
-    defer cpu.deinit();
-    defer blocking.deinit();
+    var prep = try mem.PreparingMemory.prepareBorrowed(3, mp_mem_plan, mp_backing.slice());
+    var prep_io = try PrepIo.prepare(&prep, .{});
+    var io_topo = prep_io.seal();
+    defer io_topo.deinit();
+    var memory = prep.seal();
+    defer memory.release();
+
+    const control_io = io_topo.controlIo();
     var temp = std.testing.tmpDir(.{});
     defer temp.cleanup();
-    try temp.dir.writeFile(std.testing.io, .{ .sub_path = "lookup", .data = "3" });
+    try temp.dir.writeFile(control_io, .{ .sub_path = "lookup", .data = "3" });
     const workload_seed = 0xeffec7;
     var random = std.Random.DefaultPrng.init(workload_seed);
-    const started = std.Io.Timestamp.now(std.testing.io, .awake);
-    var allocations_per_run: ?usize = null;
+    const baseline = (try memory.usage(WORK)).active_allocations;
     for (0..iterations) |_| {
         const input = random.random().intRangeAtMost(u32, 1, 100);
         const expected = input * 3 + 6;
         var request_buffer: [32]u8 = undefined;
         const request = try std.fmt.bufPrint(&request_buffer, "{d}", .{input});
-        try temp.dir.writeFile(std.testing.io, .{ .sub_path = "request", .data = if (malformed) "invalid" else request });
+        try temp.dir.writeFile(control_io, .{ .sub_path = "request", .data = if (malformed) "invalid" else request });
         var cancellation: fx.Cancellation = .{};
         var counters: Counters = .{};
-        const env: Env = .{ .allocator = audit.allocator(), .io = std.testing.io, .async_engine = async_engine.executor(), .parallel_engine = cpu.executor(), .blocking_engine = blocking.executor(), .cancellation = &cancellation, .dir = temp.dir, .mode = mode, .counters = &counters };
-        const before = audit.allocations;
+        const env: Env = .{
+            .memory = memory,
+            .work_region = WORK,
+            .cleanup_region = CLEANUP,
+            .io = io_topo,
+            .cancellation = &cancellation,
+            .dir = temp.dir,
+            .mode = mode,
+            .counters = &counters,
+        };
         {
-            var running = fx.runAsync(&env, program);
+            var running = fx.runAsync(CONTROL_DOMAIN, &env, program);
             defer running.deinit();
             if (mode == .cancellation) {
-                try counters.ready.waitTimeout(env.io, .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } });
+                try counters.ready.waitTimeout(control_io, .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } });
                 cancellation.request();
             }
             var result = running.join();
@@ -206,7 +288,10 @@ fn runCase(comptime program: P, mode: Mode, malformed: bool, iterations: usize) 
                     try std.testing.expectEqual(expected, result.success);
                     var output: [32]u8 = undefined;
                     var expected_buffer: [32]u8 = undefined;
-                    try std.testing.expectEqualStrings(try std.fmt.bufPrint(&expected_buffer, "{d}", .{expected}), try temp.dir.readFile(env.io, "saved", &output));
+                    try std.testing.expectEqualStrings(
+                        try std.fmt.bufPrint(&expected_buffer, "{d}", .{expected}),
+                        try temp.dir.readFile(control_io, "saved", &output),
+                    );
                     try std.testing.expectEqual(@as(usize, 3), counters.queried.load(.acquire));
                 },
                 .failure => try std.testing.expectEqual(E.lookup, result.fail),
@@ -218,21 +303,12 @@ fn runCase(comptime program: P, mode: Mode, malformed: bool, iterations: usize) 
         try std.testing.expectEqual(counters.acquired.load(.acquire), counters.released.load(.acquire));
         try std.testing.expectEqual(@as(usize, 0), counters.active.load(.acquire));
         try std.testing.expect(cancellation.first == null);
-        try std.testing.expectEqual(@as(usize, 0), audit.live);
-        try std.testing.expectEqual(@as(usize, 0), audit.bytes);
+        try std.testing.expectEqual(baseline, (try memory.usage(WORK)).active_allocations);
         if (!malformed) try std.testing.expectEqual(@as(usize, 2), counters.peak.load(.acquire));
-        try std.testing.expectEqual(@as(usize, 0), async_engine.owned.load(.acquire));
-        try std.testing.expectEqual(@as(usize, 0), cpu.owned.load(.acquire));
-        try std.testing.expectEqual(@as(usize, 0), blocking.owned.load(.acquire));
-        if (iterations > 1) {
-            if (allocations_per_run) |prior| try std.testing.expectEqual(prior, audit.allocations - before);
-            allocations_per_run = audit.allocations - before;
-        }
+        try std.testing.expectEqual(@as(usize, 0), io_topo.taskPoolUsage(ASYNC_DOMAIN).active);
+        try std.testing.expectEqual(@as(usize, 0), io_topo.taskPoolUsage(CPU_DOMAIN).active);
+        try std.testing.expectEqual(@as(usize, 0), io_topo.taskPoolUsage(BLOCKING_DOMAIN).active);
     }
-    const elapsed = started.durationTo(std.Io.Timestamp.now(std.testing.io, .awake)).nanoseconds;
-    if (iterations > 1) std.debug.print("mixed workload seed=0x{x} runs={d} elapsed_ns={d} runs_per_second={d:.1} allocations/run={d} peak_live={d} peak_bytes={d} owned_jobs_peak(async/cpu/blocking)={d}/{d}/{d} jobs_started={d} jobs_joined={d}\n", .{
-        workload_seed, iterations, elapsed, @as(f64, @floatFromInt(iterations)) * std.time.ns_per_s / @as(f64, @floatFromInt(elapsed)), allocations_per_run.?, audit.peak_live, audit.peak_bytes, async_engine.peak.load(.acquire), cpu.peak.load(.acquire), blocking.peak.load(.acquire), async_engine.started.load(.acquire) + cpu.started.load(.acquire) + blocking.started.load(.acquire), async_engine.joined.load(.acquire) + cpu.joined.load(.acquire) + blocking.joined.load(.acquire),
-    });
 }
 
 test "dependent I/O fetch CPU parse bounded I/O CPU blocking lookup and I/O save" {

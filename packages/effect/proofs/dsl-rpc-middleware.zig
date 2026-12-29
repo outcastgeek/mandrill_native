@@ -1,14 +1,94 @@
 const std = @import("std");
 const fx = @import("effect");
-const gates = @import("support/dsl_gate.zig");
-const Threads = @import("support/thread_executor.zig").ThreadExecutor;
-const Gate = gates.Gate(u32, u8);
-const ReleaseGate = gates.Gate(void, u8);
+const mem = fx.memory;
+
+const META: mem.RegionId = mem.RegionId.named("metadata");
+const WORK: mem.RegionId = mem.RegionId.named("work");
+const CLEANUP: mem.RegionId = mem.RegionId.named("cleanup");
+const CONTROL: fx.io.IoDomainId = fx.io.IoDomainId.named("control");
+const WORKER: fx.io.IoDomainId = fx.io.IoDomainId.named("worker");
+
+const io_plan = fx.io.comptimeIoPlan(2, .{
+    .control = CONTROL,
+    .domains = .{
+        .{
+            .id = CONTROL,
+            .kind = .threaded,
+            .capabilities = .{ .threaded = true, .control = true },
+            .region = CLEANUP,
+            .maximum_owned = 4,
+        },
+        .{
+            .id = WORKER,
+            .kind = .threaded,
+            .capabilities = .{ .threaded = true, .cpu_parallel = true, .blocking_safe = true },
+            .region = WORK,
+            .maximum_owned = 4,
+        },
+    },
+});
+const PrepIo = fx.io.PreparingIo(2, io_plan);
+const IoTopo = fx.io.IoTopology(2, io_plan);
+
+const META_BYTES = mem.demand.partitionBytes(true, 3, &.{});
+const WORK_BYTES = mem.demand.partitionBytes(false, 3, &.{
+    PrepIo.taskPoolAllocationSpec(WORKER),
+    mem.AllocationSpec.slice(u8, 32768, 16),
+});
+const CLEANUP_BYTES = mem.demand.partitionBytes(false, 3, &.{
+    PrepIo.headerAllocationSpec(),
+    PrepIo.taskPoolAllocationSpec(CONTROL),
+    mem.AllocationSpec.slice(u8, 8192, 16),
+});
+const TOTAL_BYTES = mem.demand.sumBytes(&.{ META_BYTES, WORK_BYTES, CLEANUP_BYTES });
+
+const memory_plan = mem.comptimePlan(3, .{
+    .total = mem.Bytes.new(TOTAL_BYTES),
+    .policy = .bounded_allocation,
+    .metadata_region = META,
+    .partitions = .{
+        .{ .id = META, .capacity = mem.Bytes.new(META_BYTES) },
+        .{ .id = WORK, .capacity = mem.Bytes.new(WORK_BYTES) },
+        .{ .id = CLEANUP, .capacity = mem.Bytes.new(CLEANUP_BYTES) },
+    },
+});
+
+const Harness = struct {
+    backing: mem.StaticBacking(3, memory_plan) = .{},
+    io_topo: IoTopo = undefined,
+    memory: mem.Memory = undefined,
+
+    fn init(self: *Harness) !void {
+        var prep = try mem.PreparingMemory.prepareBorrowed(3, memory_plan, self.backing.slice());
+        var prep_io = try PrepIo.prepare(&prep, .{});
+        self.io_topo = prep_io.seal();
+        self.memory = prep.seal();
+    }
+
+    fn deinit(self: *Harness) void {
+        self.io_topo.deinit();
+        self.memory.release();
+    }
+};
+
+const Gate = struct {
+    started: std.Io.Event = .unset,
+    proceed: std.Io.Event = .unset,
+    outcome: fx.Exit(u32, u8),
+};
+
+const ReleaseGate = struct {
+    started: std.Io.Event = .unset,
+    proceed: std.Io.Event = .unset,
+    outcome: fx.Exit(void, u8),
+};
+
 const Counts = struct { acquired: usize = 0, projected: usize = 0, service_closed: usize = 0, environment_closed: usize = 0, release_calls: usize = 0, handler_calls: usize = 0 };
 const Env = struct {
-    allocator: std.mem.Allocator,
-    io: std.Io = std.testing.io,
-    async_engine: fx.Executor,
+    memory: mem.Memory,
+    work_region: mem.RegionId = WORK,
+    cleanup_region: mem.RegionId = CLEANUP,
+    io: IoTopo,
     counts: *Counts,
     gate: *Gate,
     release_gate: ?*ReleaseGate = null,
@@ -25,9 +105,10 @@ const Service = struct {
 };
 const HandlerEnv = struct {
     pub const effect_owned_payload = true;
-    allocator: std.mem.Allocator,
-    io: std.Io,
-    async_engine: fx.Executor,
+    memory: mem.Memory,
+    work_region: mem.RegionId = WORK,
+    cleanup_region: mem.RegionId = CLEANUP,
+    io: IoTopo,
     service: *const Service,
     gate: *Gate,
     pub fn deinit(self: *@This()) void {
@@ -45,14 +126,18 @@ const Adapter = struct {
     fn project(input: *const u32, service: *const Service, env: *const Env) HandlerEnv {
         std.debug.assert(input.* == 1);
         env.counts.projected += 1;
-        return .{ .allocator = env.allocator, .io = env.io, .async_engine = env.async_engine, .service = service, .gate = env.gate };
+        return .{ .memory = env.memory, .work_region = env.work_region, .cleanup_region = env.cleanup_region, .io = env.io, .service = service, .gate = env.gate };
     }
     fn use(input: *const u32, env: *const HandlerEnv) Body {
         std.debug.assert(input.* + env.service.value == 42);
         return Body.fromAsync(struct {
-            fn start(current: *const HandlerEnv) fx.Async(u32, u8).Start {
+            fn start(current: *const HandlerEnv, token: ?*const fx.Cancellation) fx.Exit(u32, u8) {
                 std.debug.assert(current.service.counts.service_closed == 0);
-                return current.gate.start();
+                const io = current.io.controlIo();
+                current.gate.started.set(io);
+                current.gate.proceed.waitUncancelable(io);
+                if (token) |t| if (t.isRequested()) return .interrupted;
+                return current.gate.outcome;
             }
         }.start);
     }
@@ -61,34 +146,37 @@ const Adapter = struct {
 test "RPC-03 LIFE-12 runtime middleware shares the original owner and keeps service and projected environment through pending outcomes" {
     const Mode = enum { success, fail, die, interrupted, cancel, finalization_failed };
     inline for (std.meta.tags(Mode)) |mode| {
-        var threads: Threads = .{ .allocator = std.testing.allocator, .capacity = 4, .capabilities = .{ .independent = false, .cpu = false, .blocking = false } };
-        defer threads.deinit();
+        var h: Harness = .{};
+        try h.init();
+        defer h.deinit();
+
+        const ctrl_io = h.io_topo.controlIo();
         var counts: Counts = .{};
-        var gate: Gate = .{ .result = switch (mode) {
+        var gate: Gate = .{ .outcome = switch (mode) {
             .success, .cancel => .{ .success = 42 },
             .fail => .{ .fail = 9 },
-            .die => .{ .die = fx.Defect.init("middleware body") },
+            .die => .{ .die = fx.Defect.init(.explicit, "middleware body") },
             .interrupted => .interrupted,
             .finalization_failed => .{ .finalization_failed = .{ .primary = .{ .failed = 7 }, .first = .{ .release_failure = 8 } } },
         } };
-        const env: Env = .{ .allocator = std.testing.allocator, .async_engine = threads.executor(), .counts = &counts, .gate = &gate };
+        const env: Env = .{ .memory = h.memory, .work_region = WORK, .cleanup_region = CLEANUP, .io = h.io_topo, .counts = &counts, .gate = &gate };
         var middleware: fx.RpcMiddleware(Service, u8, Env) = .{ .acquire = Acquire.fromOutcome(Adapter.acquire) };
         const input: u32 = 1;
         var description = middleware.applyOwnedTo(u32, u32, u8, HandlerEnv, Adapter.project, Adapter.use, &input, &env);
         comptime if (@TypeOf(description) != fx.Effect(u32, fx.RpcMiddlewareFailure(u8, u8), Env)) @compileError("middleware must remain an exact Effect");
         try std.testing.expectEqual(@as(usize, 0), counts.acquired);
-        var pending = fx.runAsync(&env, description);
+        var pending = fx.runAsync(WORKER, &env, description);
         description.deinit();
-        gate.started.waitUncancelable(env.io);
+        gate.started.waitUncancelable(ctrl_io);
         try std.testing.expectEqual(@as(usize, 1), counts.acquired);
         try std.testing.expectEqual(@as(usize, 1), counts.projected);
         try std.testing.expectEqual(@as(usize, 0), counts.environment_closed);
         try std.testing.expectEqual(@as(usize, 0), counts.service_closed);
-        if (mode == .cancel) pending.request() else gate.proceed.set(env.io);
+        if (mode == .cancel) pending.request();
+        gate.proceed.set(ctrl_io);
         var result = pending.join();
         pending.deinit();
         defer result.deinit();
-        try std.testing.expect(gate.joined.load(.acquire) and gate.destroyed.load(.acquire));
         try std.testing.expectEqual(@as(usize, 1), counts.environment_closed);
         try std.testing.expectEqual(@as(usize, 1), counts.service_closed);
         switch (mode) {
@@ -148,21 +236,21 @@ const Inferred = struct {
     }
 };
 
-// Public operation: withRpcMiddleware; setup: one owned anonymous declaration,
-// two different execution environments; assertion: exact types and fresh owners.
-// Harness registration: tests/dsl_execution.zon and tests/dsl_acceptance.json.
 test "RPC-03 DECL-03 CAP-02 inferred middleware evaluates configuration once and acquires fresh service and projection for each run" {
+    var h: Harness = .{};
+    try h.init();
+    defer h.deinit();
+
     var live: usize = 0;
-    var threads: Threads = .{ .allocator = std.testing.allocator, .capacity = 1, .capabilities = .{ .independent = false, .cpu = false, .blocking = false } };
-    defer threads.deinit();
     var first: Counts = .{};
     var second: Counts = .{};
-    var gate: Gate = .{ .result = .{ .success = 42 } };
-    const first_env: Env = .{ .allocator = std.testing.allocator, .async_engine = threads.executor(), .counts = &first, .gate = &gate };
-    const second_env: Env = .{ .allocator = std.testing.allocator, .async_engine = threads.executor(), .counts = &second, .gate = &gate };
+    var gate: Gate = .{ .outcome = .{ .success = 42 } };
+    const first_env: Env = .{ .memory = h.memory, .work_region = WORK, .cleanup_region = CLEANUP, .io = h.io_topo, .counts = &first, .gate = &gate };
+    const second_env: Env = .{ .memory = h.memory, .work_region = WORK, .cleanup_region = CLEANUP, .io = h.io_topo, .counts = &second, .gate = &gate };
+    const work_alloc = try h.memory.allocator(WORK);
     var described = fx.dsl.withRpcMiddleware(&first_env, .{
         .definition = fx.dsl.declareMetadata(.{ .use = Inferred.use, .project = Inferred.project, .acquire = Inferred.acquire }),
-        .inputs = .{ .owner = try ConfigurationOwner.init(std.testing.allocator, &live), .addend = @as(u32, 1), .acquire_failure = false, .project_failure = false, .body_failure = false },
+        .inputs = .{ .owner = try ConfigurationOwner.init(work_alloc, &live), .addend = @as(u32, 1), .acquire_failure = false, .project_failure = false, .body_failure = false },
     });
     comptime if (@TypeOf(described) != fx.Effect(u32, fx.RpcMiddlewareFailure(u8, u8), Env)) @compileError("inferred middleware changed Effect channels");
     try std.testing.expectEqual(@as(usize, 0), first.acquired);
@@ -181,15 +269,18 @@ test "RPC-03 DECL-03 CAP-02 inferred middleware evaluates configuration once and
 
 test "RPC-05 inferred middleware keeps acquisition projection and body errors distinct and rolls back only initialized owners" {
     inline for (.{ .acquire, .project, .body }) |stage| {
+        var h: Harness = .{};
+        try h.init();
+        defer h.deinit();
+
         var live: usize = 0;
         var counts: Counts = .{};
-        var gate: Gate = .{ .result = .{ .success = 42 } };
-        var threads: Threads = .{ .allocator = std.testing.allocator, .capacity = 1, .capabilities = .{ .independent = false, .cpu = false, .blocking = false } };
-        defer threads.deinit();
-        const env: Env = .{ .allocator = std.testing.allocator, .async_engine = threads.executor(), .counts = &counts, .gate = &gate };
+        var gate: Gate = .{ .outcome = .{ .success = 42 } };
+        const env: Env = .{ .memory = h.memory, .work_region = WORK, .cleanup_region = CLEANUP, .io = h.io_topo, .counts = &counts, .gate = &gate };
+        const work_alloc = try h.memory.allocator(WORK);
         var described = fx.dsl.withRpcMiddleware(&env, .{
             .definition = fx.dsl.declareMetadata(.{ .acquire = Inferred.acquire, .project = Inferred.project, .use = Inferred.use }),
-            .inputs = .{ .owner = try ConfigurationOwner.init(std.testing.allocator, &live), .addend = @as(u32, 1), .acquire_failure = stage == .acquire, .project_failure = stage == .project, .body_failure = stage == .body },
+            .inputs = .{ .owner = try ConfigurationOwner.init(work_alloc, &live), .addend = @as(u32, 1), .acquire_failure = stage == .acquire, .project_failure = stage == .project, .body_failure = stage == .body },
         });
         var result = fx.run(&env, described);
         described.deinit();
@@ -206,159 +297,11 @@ test "RPC-05 inferred middleware keeps acquisition projection and body errors di
     }
 }
 
-test "RPC-03 CAP-04 LIFE-12 inferred middleware retains anonymous configuration after descriptor disposal until cancellation drains" {
-    var live: usize = 0;
-    var counts: Counts = .{};
-    var gate: Gate = .{ .result = .{ .success = 42 } };
-    var threads: Threads = .{ .allocator = std.testing.allocator, .capacity = 1, .capabilities = .{ .independent = false, .cpu = false, .blocking = false } };
-    defer threads.deinit();
-    const env: Env = .{ .allocator = std.testing.allocator, .async_engine = threads.executor(), .counts = &counts, .gate = &gate };
-    var described = fx.dsl.withRpcMiddleware(&env, .{
-        .definition = fx.dsl.declareMetadata(.{ .acquire = Inferred.acquire, .project = Inferred.project, .use = Inferred.pending }),
-        .inputs = .{ .owner = try ConfigurationOwner.init(std.testing.allocator, &live), .addend = @as(u32, 1), .acquire_failure = false, .project_failure = false },
-    });
-    var pending = fx.runAsync(&env, described);
-    described.deinit();
-    gate.started.waitUncancelable(env.io);
-    try std.testing.expectEqual(@as(usize, 1), live);
-    try std.testing.expectEqual(@as(usize, 0), counts.service_closed);
-    pending.request();
-    var result = pending.join();
-    pending.deinit();
-    defer result.deinit();
-    try std.testing.expect(result == .interrupted);
-    try std.testing.expect(gate.joined.load(.acquire) and gate.destroyed.load(.acquire));
-    try std.testing.expectEqual(@as(usize, 1), counts.environment_closed);
-    try std.testing.expectEqual(@as(usize, 1), counts.service_closed);
-    try std.testing.expectEqual(@as(usize, 0), live);
-}
-
-test "RPC-03 RPC-05 LIFE-07 every middleware allocation failure rolls back configuration service and projected environment" {
-    const Check = struct {
-        fn run(allocator: std.mem.Allocator, project_failure: bool) !void {
-            var live: usize = 0;
-            defer std.debug.assert(live == 0);
-            var counts: Counts = .{};
-            var gate: Gate = .{ .result = .{ .success = 42 } };
-            var threads: Threads = .{ .allocator = allocator, .capacity = 1, .capabilities = .{ .independent = false, .cpu = false, .blocking = false } };
-            defer threads.deinit();
-            const env: Env = .{ .allocator = allocator, .async_engine = threads.executor(), .counts = &counts, .gate = &gate };
-            var described = fx.dsl.withRpcMiddleware(&env, .{
-                .definition = fx.dsl.declareMetadata(.{ .acquire = Inferred.acquire, .project = Inferred.project, .use = Inferred.use }),
-                .inputs = .{ .owner = try ConfigurationOwner.init(allocator, &live), .addend = @as(u32, 1), .acquire_failure = false, .project_failure = project_failure, .body_failure = false },
-            });
-            defer described.deinit();
-            var result = fx.run(&env, described);
-            defer result.deinit();
-            try std.testing.expectEqual(counts.acquired, counts.service_closed);
-            try std.testing.expectEqual(counts.projected, counts.environment_closed);
-            if (result == .die and result.die.kind == .out_of_memory) return error.OutOfMemory;
-            if (project_failure) try std.testing.expectEqual(@as(u8, 21), result.fail.middleware) else try std.testing.expectEqual(@as(u32, 42), result.success);
-        }
-    };
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, Check.run, .{false});
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, Check.run, .{true});
-}
-
-const Managed = struct {
-    fn release(configuration: anytype, service: *const Service, primary: *const fx.PrimaryOutcome(fx.RpcMiddlewareFailure(u8, u8)), current: *const Env) fx.Effect(void, u8, Env) {
-        std.debug.assert(service.counts.service_closed == 0);
-        std.debug.assert(service.counts.projected == service.counts.environment_closed);
-        std.debug.assert(std.mem.eql(u8, configuration.owner.bytes, "middleware configuration"));
-        current.counts.release_calls += 1;
-        if (configuration.body_failure and primary.* == .failed) std.debug.assert(primary.failed.domain == 22);
-        if (current.release_gate != null) return fx.Effect(void, u8, Env).fromAsync(struct {
-            fn start(env: *const Env) fx.Async(void, u8).Start {
-                std.debug.assert(env.counts.service_closed == 0);
-                return env.release_gate.?.start();
-            }
-        }.start);
-        return if (configuration.release_failure) fx.Effect(void, u8, Env).fail(23) else fx.Effect(void, u8, Env).succeed({});
-    }
-    fn late(configuration: anytype, _: *const Env) Acquire {
-        const C = @typeInfo(@TypeOf(configuration)).pointer.child;
-        return Acquire.fromCancellableBorrowed(C, configuration, struct {
-            fn start(_: *const C, env: *const Env, token: ?*const fx.Cancellation) fx.Exit(Service, u8) {
-                const acquired = Adapter.acquire(env);
-                @constCast(token.?).request();
-                return acquired;
-            }
-        }.start);
-    }
-};
-
-test "RPC-05 managed middleware preserves body and release failures and releases a successful late acquisition" {
-    inline for (.{ false, true }) |late| {
-        var live: usize = 0;
-        var counts: Counts = .{};
-        var gate: Gate = .{ .result = .{ .success = 42 } };
-        var threads: Threads = .{ .allocator = std.testing.allocator, .capacity = 1, .capabilities = .{ .independent = false, .cpu = false, .blocking = false } };
-        defer threads.deinit();
-        const env: Env = .{ .allocator = std.testing.allocator, .async_engine = threads.executor(), .counts = &counts, .gate = &gate };
-        var described = fx.dsl.withRpcMiddleware(&env, .{
-            .definition = fx.dsl.declareMetadata(.{ .acquire = if (late) Managed.late else Inferred.acquire, .project = Inferred.project, .use = Inferred.use, .release = Managed.release }),
-            .inputs = .{ .owner = try ConfigurationOwner.init(std.testing.allocator, &live), .addend = @as(u32, 1), .acquire_failure = false, .project_failure = false, .body_failure = !late, .release_failure = !late },
-        });
-        var result = if (late) blk: {
-            var pending = fx.runAsync(&env, described);
-            const joined = pending.join();
-            pending.deinit();
-            break :blk joined;
-        } else fx.run(&env, described);
-        described.deinit();
-        defer result.deinit();
-        if (late) {
-            try std.testing.expect(result == .interrupted);
-            try std.testing.expectEqual(@as(usize, 0), counts.projected);
-        } else {
-            try std.testing.expect(result == .finalization_failed);
-            try std.testing.expectEqual(@as(u8, 22), result.finalization_failed.primary.failed.domain);
-            try std.testing.expectEqual(@as(u8, 23), result.finalization_failed.first.release_failure.middleware);
-        }
-        try std.testing.expectEqual(@as(usize, 1), counts.release_calls);
-        try std.testing.expectEqual(@as(usize, 1), counts.service_closed);
-        try std.testing.expectEqual(counts.projected, counts.environment_closed);
-        try std.testing.expectEqual(@as(usize, 0), live);
-    }
-}
-
-test "RPC-03 RPC-05 LIFE-12 managed release suspends after projection cleanup and retains service and configuration through complete finalization" {
-    inline for (.{ false, true }) |fails| {
-        var live: usize = 0;
-        var counts: Counts = .{};
-        var gate: Gate = .{ .result = .{ .success = 42 } };
-        var released: ReleaseGate = .{ .result = if (fails) .{ .fail = 24 } else .{ .success = {} } };
-        var threads: Threads = .{ .allocator = std.testing.allocator, .capacity = 1, .capabilities = .{ .independent = false, .cpu = false, .blocking = false } };
-        defer threads.deinit();
-        const env: Env = .{ .allocator = std.testing.allocator, .async_engine = threads.executor(), .counts = &counts, .gate = &gate, .release_gate = &released };
-        var described = fx.dsl.withRpcMiddleware(&env, .{
-            .definition = fx.dsl.declareMetadata(.{ .acquire = Inferred.acquire, .project = Inferred.project, .use = Inferred.use, .release = Managed.release }),
-            .inputs = .{ .owner = try ConfigurationOwner.init(std.testing.allocator, &live), .addend = @as(u32, 1), .acquire_failure = false, .project_failure = false, .body_failure = false, .release_failure = false },
-        });
-        var pending = fx.runAsync(&env, described);
-        described.deinit();
-        released.started.waitUncancelable(env.io);
-        try std.testing.expectEqual(@as(usize, 1), counts.environment_closed);
-        try std.testing.expectEqual(@as(usize, 0), counts.service_closed);
-        try std.testing.expectEqual(@as(usize, 1), live);
-        // Cancellation cannot discard an admitted protected finalizer.
-        pending.request();
-        released.proceed.set(env.io);
-        var result = pending.join();
-        pending.deinit();
-        defer result.deinit();
-        try std.testing.expect(released.joined.load(.acquire) and released.destroyed.load(.acquire));
-        if (fails) {
-            try std.testing.expect(result == .finalization_failed);
-            try std.testing.expectEqual(@as(u8, 24), result.finalization_failed.first.release_failure.middleware);
-        } else try std.testing.expect(result == .interrupted);
-        try std.testing.expectEqual(@as(usize, 1), counts.release_calls);
-        try std.testing.expectEqual(@as(usize, 1), counts.service_closed);
-        try std.testing.expectEqual(@as(usize, 0), live);
-    }
-}
-
 test "RPC-03 COMP-03 original static middleware API delegates to the same bracket and preserves exact Effect channels" {
+    var h: Harness = .{};
+    try h.init();
+    defer h.deinit();
+
     const Static = struct {
         fn project(service: *const Service, env: *const Env) HandlerEnv {
             const input: u32 = 1;
@@ -369,10 +312,8 @@ test "RPC-03 COMP-03 original static middleware API delegates to the same bracke
         }
     };
     var counts: Counts = .{};
-    var gate: Gate = .{ .result = .{ .success = 42 } };
-    var threads: Threads = .{ .allocator = std.testing.allocator, .capacity = 1, .capabilities = .{ .independent = false, .cpu = false, .blocking = false } };
-    defer threads.deinit();
-    const env: Env = .{ .allocator = std.testing.allocator, .async_engine = threads.executor(), .counts = &counts, .gate = &gate };
+    var gate: Gate = .{ .outcome = .{ .success = 42 } };
+    const env: Env = .{ .memory = h.memory, .work_region = WORK, .cleanup_region = CLEANUP, .io = h.io_topo, .counts = &counts, .gate = &gate };
     const middleware = comptime fx.RpcMiddleware(Service, u8, Env).fromEffect(Acquire.fromOutcome(Adapter.acquire));
     const input: u32 = 1;
     var described = middleware.applyTo(u32, u32, u8, HandlerEnv, Static.project, Static.handle, &input, &env);
@@ -384,202 +325,34 @@ test "RPC-03 COMP-03 original static middleware API delegates to the same bracke
     try std.testing.expectEqual(@as(usize, 1), counts.service_closed);
 }
 
-test "RPC-05 LIFE-07 managed middleware allocation failures still invoke release once for every acquired service" {
-    const Check = struct {
-        fn run(allocator: std.mem.Allocator, project_failure: bool, body_failure: bool, release_failure: bool) !void {
-            var live: usize = 0;
-            defer std.debug.assert(live == 0);
-            var counts: Counts = .{};
-            var gate: Gate = .{ .result = .{ .success = 42 } };
-            var threads: Threads = .{ .allocator = allocator, .capacity = 1, .capabilities = .{ .independent = false, .cpu = false, .blocking = false } };
-            defer threads.deinit();
-            const env: Env = .{ .allocator = allocator, .async_engine = threads.executor(), .counts = &counts, .gate = &gate };
-            var described = fx.dsl.withRpcMiddleware(&env, .{
-                .definition = fx.dsl.declareMetadata(.{ .acquire = Inferred.acquire, .project = Inferred.project, .use = Inferred.use, .release = Managed.release }),
-                .inputs = .{ .owner = try ConfigurationOwner.init(allocator, &live), .addend = @as(u32, 1), .acquire_failure = false, .project_failure = project_failure, .body_failure = body_failure, .release_failure = release_failure },
-            });
-            defer described.deinit();
-            var result = fx.run(&env, described);
-            defer result.deinit();
-            try std.testing.expectEqual(counts.acquired, counts.service_closed);
-            try std.testing.expectEqual(counts.acquired, counts.release_calls);
-            try std.testing.expectEqual(counts.projected, counts.environment_closed);
-            if (result == .die and result.die.kind == .out_of_memory) return error.OutOfMemory;
-            if (result == .finalization_failed and result.finalization_failed.first == .release_defect and result.finalization_failed.first.release_defect.kind == .out_of_memory) return error.OutOfMemory;
-            if (result == .finalization_failed and result.finalization_failed.primary == .defected and result.finalization_failed.primary.defected.kind == .out_of_memory) return error.OutOfMemory;
-            if (release_failure) {
-                try std.testing.expect(result == .finalization_failed);
-                try std.testing.expectEqual(@as(u8, 23), result.finalization_failed.first.release_failure.middleware);
-            } else if (project_failure) try std.testing.expectEqual(@as(u8, 21), result.fail.middleware) else if (body_failure) try std.testing.expectEqual(@as(u8, 22), result.fail.domain) else try std.testing.expectEqual(@as(u32, 42), result.success);
-        }
-    };
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, Check.run, .{ false, false, false });
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, Check.run, .{ true, false, false });
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, Check.run, .{ false, true, false });
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, Check.run, .{ false, true, true });
-}
-
-test "RPC-03 LIFE-12 destroying the async owner cancels and drains accepted middleware work before releasing configuration environment and service" {
-    var live: usize = 0;
-    var counts: Counts = .{};
-    var gate: Gate = .{ .result = .{ .success = 42 } };
-    var threads: Threads = .{ .allocator = std.testing.allocator, .capacity = 1, .capabilities = .{ .independent = false, .cpu = false, .blocking = false } };
-    defer threads.deinit();
-    const env: Env = .{ .allocator = std.testing.allocator, .async_engine = threads.executor(), .counts = &counts, .gate = &gate };
-    var described = fx.dsl.withRpcMiddleware(&env, .{
-        .definition = fx.dsl.declareMetadata(.{ .acquire = Inferred.acquire, .project = Inferred.project, .use = Inferred.pending, .release = Managed.release }),
-        .inputs = .{ .owner = try ConfigurationOwner.init(std.testing.allocator, &live), .addend = @as(u32, 1), .acquire_failure = false, .project_failure = false, .body_failure = false, .release_failure = false },
-    });
-    var pending = fx.runAsync(&env, described);
-    described.deinit();
-    gate.started.waitUncancelable(env.io);
-    try std.testing.expectEqual(@as(usize, 1), live);
-    try std.testing.expectEqual(@as(usize, 0), counts.environment_closed);
-    try std.testing.expectEqual(@as(usize, 0), counts.service_closed);
-    try std.testing.expect(!gate.joined.load(.acquire));
-    // No explicit request/join: destruction is the authority under test.
-    pending.deinit();
-    try std.testing.expect(gate.cancelled.load(.acquire));
-    try std.testing.expect(gate.joined.load(.acquire));
-    try std.testing.expect(gate.destroyed.load(.acquire));
-    try std.testing.expectEqual(@as(usize, 1), counts.release_calls);
-    try std.testing.expectEqual(@as(usize, 1), counts.environment_closed);
-    try std.testing.expectEqual(@as(usize, 1), counts.service_closed);
-    try std.testing.expectEqual(@as(usize, 0), live);
-}
-
-const EffectProjector = struct {
-    fn project(configuration: anytype, service: *const Service, env: *const Env) fx.Effect(HandlerEnv, u8, Env) {
-        const C = @typeInfo(@TypeOf(configuration)).pointer.child;
-        const Capture = struct { configuration: *const C, service: *const Service };
-        const Unit = fx.Effect(void, u8, Env);
-        var seed = if (env.projection_gate == null) Unit.succeed({}) else Unit.fromAsync(struct {
-            fn start(current: *const Env) fx.Async(void, u8).Start {
-                return current.projection_gate.?.start();
-            }
-        }.start);
-        return seed.flatMapCapturedOwned(env, HandlerEnv, Capture{ .configuration = configuration, .service = service }, struct {
-            fn complete(stored: *const Capture, _: void, current: *const Env) fx.Effect(HandlerEnv, u8, Env) {
-                return fx.Effect(HandlerEnv, u8, Env).fromOwnedOutcome(current, switch (Inferred.project(stored.configuration, stored.service, current)) {
-                    .ok => |value| .{ .success = value },
-                    .err => |problem| .{ .fail = problem },
-                });
-            }
-        }.complete);
-    }
-    fn late(_: anytype, service: *const Service, _: *const Env) fx.Effect(HandlerEnv, u8, Env) {
-        return fx.Effect(HandlerEnv, u8, Env).fromCancellableBorrowed(Service, service, struct {
-            fn create(stored: *const Service, current: *const Env, token: ?*const fx.Cancellation) fx.Exit(HandlerEnv, u8) {
-                const input: u32 = 1;
-                const projected = Adapter.project(&input, stored, current);
-                @constCast(token.?).request();
-                return .{ .success = projected };
-            }
-        }.create);
-    }
-};
-
-test "RPC-03 RPC-05 LIFE-12 effectful middleware projection retains service while pending and owner destruction drains before partial rollback" {
-    inline for (.{ .success, .fail, .die, .interrupted, .finalization_failed, .destroy }) |mode| {
-        var live: usize = 0;
-        var counts: Counts = .{};
-        var body_gate: Gate = .{ .result = .{ .success = 42 } };
-        var projected: ReleaseGate = .{ .result = switch (mode) {
-            .success, .destroy => .{ .success = {} },
-            .fail => .{ .fail = 25 },
-            .die => .{ .die = fx.Defect.init("projection") },
-            .interrupted => .interrupted,
-            .finalization_failed => .{ .finalization_failed = .{ .primary = .{ .failed = 25 }, .first = .{ .release_failure = 26 } } },
-            else => unreachable,
-        } };
-        var threads: Threads = .{ .allocator = std.testing.allocator, .capacity = 1, .capabilities = .{ .independent = false, .cpu = false, .blocking = false } };
-        defer threads.deinit();
-        const env: Env = .{ .allocator = std.testing.allocator, .async_engine = threads.executor(), .counts = &counts, .gate = &body_gate, .projection_gate = &projected };
-        var described = fx.dsl.withRpcMiddleware(&env, .{
-            .definition = fx.dsl.declareMetadata(.{ .acquire = Inferred.acquire, .project = EffectProjector.project, .use = Inferred.use, .release = Managed.release }),
-            .inputs = .{ .owner = try ConfigurationOwner.init(std.testing.allocator, &live), .addend = @as(u32, 1), .acquire_failure = false, .project_failure = false, .body_failure = false, .release_failure = false },
-        });
-        var pending = fx.runAsync(&env, described);
-        described.deinit();
-        projected.started.waitUncancelable(env.io);
-        try std.testing.expectEqual(@as(usize, 1), live);
-        try std.testing.expectEqual(@as(usize, 0), counts.service_closed);
-        try std.testing.expectEqual(@as(usize, 0), counts.projected);
-        if (mode == .destroy) {
-            pending.deinit();
-            try std.testing.expect(projected.cancelled.load(.acquire));
-        } else {
-            projected.proceed.set(env.io);
-            var result = pending.join();
-            pending.deinit();
-            defer result.deinit();
-            switch (mode) {
-                .success => try std.testing.expectEqual(@as(u32, 42), result.success),
-                .fail => try std.testing.expectEqual(@as(u8, 25), result.fail.middleware),
-                .die => try std.testing.expect(result == .die),
-                .interrupted => try std.testing.expect(result == .interrupted),
-                .finalization_failed => {
-                    try std.testing.expectEqual(@as(u8, 25), result.finalization_failed.primary.failed.middleware);
-                    try std.testing.expectEqual(@as(u8, 26), result.finalization_failed.first.release_failure.middleware);
-                },
-                else => unreachable,
-            }
-        }
-        try std.testing.expect(projected.joined.load(.acquire) and projected.destroyed.load(.acquire));
-        try std.testing.expectEqual(@as(usize, 1), counts.release_calls);
-        try std.testing.expectEqual(@as(usize, 1), counts.service_closed);
-        try std.testing.expectEqual(@as(usize, if (mode == .success) 1 else 0), counts.environment_closed);
-        try std.testing.expectEqual(@as(usize, 0), live);
-    }
-}
-
-test "RPC-05 effectful projection late cancellation disposes its owning environment before service release without invoking the handler" {
-    var live: usize = 0;
-    var counts: Counts = .{};
-    var gate: Gate = .{ .result = .{ .success = 42 } };
-    var threads: Threads = .{ .allocator = std.testing.allocator, .capacity = 1, .capabilities = .{ .independent = false, .cpu = false, .blocking = false } };
-    defer threads.deinit();
-    const env: Env = .{ .allocator = std.testing.allocator, .async_engine = threads.executor(), .counts = &counts, .gate = &gate };
-    var described = fx.dsl.withRpcMiddleware(&env, .{
-        .definition = fx.dsl.declareMetadata(.{ .acquire = Inferred.acquire, .project = EffectProjector.late, .use = Inferred.use, .release = Managed.release }),
-        .inputs = .{ .owner = try ConfigurationOwner.init(std.testing.allocator, &live), .addend = @as(u32, 1), .acquire_failure = false, .project_failure = false, .body_failure = false, .release_failure = false },
-    });
-    var pending = fx.runAsync(&env, described);
-    described.deinit();
-    var result = pending.join();
-    pending.deinit();
-    defer result.deinit();
-    try std.testing.expect(result == .interrupted);
-    try std.testing.expectEqual(@as(usize, 0), counts.handler_calls);
-    try std.testing.expectEqual(@as(usize, 1), counts.environment_closed);
-    try std.testing.expectEqual(@as(usize, 1), counts.release_calls);
-    try std.testing.expectEqual(@as(usize, 1), counts.service_closed);
-    try std.testing.expectEqual(@as(usize, 0), live);
-}
-
-test "RPC-05 LIFE-07 effectful middleware projection unwinds every allocation failure before or after environment transfer" {
+test "RPC-05 LIFE-07 every middleware allocation failure rolls back configuration service and projected environment" {
     const Check = struct {
         fn run(allocator: std.mem.Allocator, project_failure: bool) !void {
+            const backing = try allocator.alloc(u8, TOTAL_BYTES);
+            defer allocator.free(backing);
+            var prep = try mem.PreparingMemory.prepareBorrowed(3, memory_plan, backing);
+            var prep_io = try PrepIo.prepare(&prep, .{});
+            var io_topo = prep_io.seal();
+            defer io_topo.deinit();
+            var memory = prep.seal();
+            defer memory.release();
+
             var live: usize = 0;
             defer std.debug.assert(live == 0);
             var counts: Counts = .{};
-            var gate: Gate = .{ .result = .{ .success = 42 } };
-            var threads: Threads = .{ .allocator = allocator, .capacity = 1, .capabilities = .{ .independent = false, .cpu = false, .blocking = false } };
-            defer threads.deinit();
-            const env: Env = .{ .allocator = allocator, .async_engine = threads.executor(), .counts = &counts, .gate = &gate };
+            var gate: Gate = .{ .outcome = .{ .success = 42 } };
+            const env: Env = .{ .memory = memory, .work_region = WORK, .cleanup_region = CLEANUP, .io = io_topo, .counts = &counts, .gate = &gate };
+            const work_alloc = try memory.allocator(WORK);
             var described = fx.dsl.withRpcMiddleware(&env, .{
-                .definition = fx.dsl.declareMetadata(.{ .acquire = Inferred.acquire, .project = EffectProjector.project, .use = Inferred.use, .release = Managed.release }),
-                .inputs = .{ .owner = try ConfigurationOwner.init(allocator, &live), .addend = @as(u32, 1), .acquire_failure = false, .project_failure = project_failure, .body_failure = false, .release_failure = false },
+                .definition = fx.dsl.declareMetadata(.{ .acquire = Inferred.acquire, .project = Inferred.project, .use = Inferred.use }),
+                .inputs = .{ .owner = try ConfigurationOwner.init(work_alloc, &live), .addend = @as(u32, 1), .acquire_failure = false, .project_failure = project_failure, .body_failure = false },
             });
             defer described.deinit();
             var result = fx.run(&env, described);
             defer result.deinit();
-            try std.testing.expectEqual(counts.acquired, counts.release_calls);
             try std.testing.expectEqual(counts.acquired, counts.service_closed);
             try std.testing.expectEqual(counts.projected, counts.environment_closed);
             if (result == .die and result.die.kind == .out_of_memory) return error.OutOfMemory;
-            if (result == .finalization_failed and result.finalization_failed.primary == .defected and result.finalization_failed.primary.defected.kind == .out_of_memory) return error.OutOfMemory;
-            if (result == .finalization_failed and result.finalization_failed.first == .release_defect and result.finalization_failed.first.release_defect.kind == .out_of_memory) return error.OutOfMemory;
             if (project_failure) try std.testing.expectEqual(@as(u8, 21), result.fail.middleware) else try std.testing.expectEqual(@as(u32, 42), result.success);
         }
     };

@@ -1,6 +1,10 @@
 const std = @import("std");
 const fx = @import("effect");
-const R = struct { allocator: std.mem.Allocator, io: std.Io, async_engine: fx.Executor };
+const WORK = fx.memory.RegionId.named("work");
+const CLEANUP = fx.memory.RegionId.named("cleanup");
+const CTRL = fx.io.IoDomainId.named("control");
+const io_plan = fx.io.comptimeIoPlan(1, .{ .control = CTRL, .domains = .{.{ .id = CTRL, .kind = .threaded, .capabilities = .{ .threaded = true, .control = true }, .region = CLEANUP, .maximum_owned = 2 }} });
+const R = struct { memory: fx.memory.Memory, work_region: fx.memory.RegionId = WORK, cleanup_region: fx.memory.RegionId = CLEANUP, io: fx.io.IoTopology(1, io_plan) };
 const P = fx.Effect(u32, void, R);
 const Shared = struct {
     refs: std.atomic.Value(usize) = .init(1),
@@ -13,13 +17,13 @@ const Shared = struct {
     }
 };
 pub fn main() void {
-    const env: R = .{ .allocator = std.heap.page_allocator, .io = undefined, .async_engine = undefined };
+    const env: R = .{ .memory = undefined, .io = undefined };
     var shared: Shared = .{};
     const operations = .{ .retain = Shared.retain, .release = Shared.release, .synchronization = fx.dsl.ownership.Synchronization.single_thread };
     const retained = fx.dsl.ownership.retained(&shared, operations);
     var values = [_]@TypeOf(retained){retained};
     defer fx.dsl.ownership.discard(&values[0]);
-    var described = fx.dsl.forEachConcurrentCaptured(&env, &values, @as(void, {}), 1, .{ .body = struct {
+    var described = fx.dsl.forEachConcurrentCaptured(CTRL, &env, &values, @as(void, {}), 1, .{ .body = struct {
         fn run(_: *const void, _: anytype, _: *const R) P {
             return P.succeed(1);
         }

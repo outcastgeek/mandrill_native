@@ -1,16 +1,20 @@
-//! Pull-demand composition using the existing Stream, Scope and Effect kernel.
+//! Pull-demand composition using the canonical `core/stream.zig`, `core/scope.zig`,
+//! and `core/effect.zig` kernel backed strictly by `R.memory`.
 const std = @import("std");
-const effects = @import("../effect.zig");
-const outcomes = @import("../outcome.zig");
-const rt = @import("../internal/runtime.zig");
-const scopes = @import("../scope.zig");
+const effects = @import("../core/effect.zig");
+const core_stream = @import("../core/stream.zig");
+const core_resources = @import("../core/resources.zig");
+const outcomes = @import("../core/outcome.zig");
+const rt = @import("../runtime/state.zig");
+const scopes = @import("../core/scope.zig");
+const diagnostics = @import("../runtime/diagnostics.zig");
 const inference = @import("inference.zig");
 const ownership = @import("ownership.zig");
 const roles = @import("roles.zig");
 
 pub fn requireStream(comptime T: type) void {
     if (@typeInfo(T) != .@"struct" or !@hasDecl(T, "Item") or !@hasDecl(T, "Error") or !@hasDecl(T, "Environment")) @compileError("stream plan requires an exact Stream(Item,E,R)");
-    if (T != effects.Stream(T.Item, T.Error, T.Environment)) @compileError("stream plan requires an exact Stream(Item,E,R)");
+    if (T != core_stream.Stream(T.Item, T.Error, T.Environment)) @compileError("stream plan requires an exact Stream(Item,E,R)");
 }
 
 /// Append inert stream descriptions. Only the demanded member opens; each
@@ -33,6 +37,7 @@ pub fn append(comptime sources: anytype) AppendType(sources) {
         }
     }.next);
 }
+
 fn AppendType(comptime sources: anytype) type {
     if (sources.len == 0) @compileError("stream append requires a source to infer Item/E/R");
     const Source = @TypeOf(sources[0]);
@@ -64,119 +69,110 @@ pub fn unfold(comptime initialize: anytype, comptime next: anytype) NextStream(i
     const E = Source.Error;
     const R = Source.Environment;
     const S = inference.unary(initialize, *const R, "stream.unfold.initialize");
-    const Reader = effects.StreamReader(A, E, R);
-    const Pull = effects.Effect(effects.Chunk(A), E, R);
-    const Open = effects.Effect(Reader, E, R);
-    const Unit = effects.Effect(void, E, R);
-    const Next = effects.Effect(?Source, E, R);
+    const ChunkType = core_stream.Chunk(A);
+    const Reader = core_stream.StreamReader(A, E, R);
     const NextResult = inference.result(next, &.{ *S, *const R }, "stream.unfold.next");
-    const Scope = scopes.Scope(E);
+    const ScopeT = scopes.Scope(E, core_resources.scopeDomainFor(R));
+
     const Frame = struct {
         const Self = @This();
         allocator: std.mem.Allocator,
+        io: std.Io,
         state: S,
-        scope: Scope,
+        scope: ScopeT,
         ended: bool = false,
         reader: ?Reader = null,
-        parent: *Pull.RuntimeAdapter.Job = undefined,
-        selecting: Next.RuntimeAdapter.Job = undefined,
-        selected: outcomes.Exit(?Source, E) = undefined,
-        opening: Open.RuntimeAdapter.Job = undefined,
-        opened: outcomes.Exit(Reader, E) = undefined,
-        pulling: Pull.RuntimeAdapter.Job = undefined,
-        pulled: outcomes.Exit(effects.Chunk(A), E) = undefined,
-        closing: Unit.RuntimeAdapter.Job = undefined,
-        closed: outcomes.Exit(void, E) = undefined,
-        releasing: *Unit.RuntimeAdapter.Job = undefined,
-        const Acquire = effects.Effect(*Self, E, R);
-        fn allocate(env: *const R) outcomes.Exit(*Self, E) {
-            const frame = env.allocator.create(Self) catch return .{ .die = outcomes.Defect.out_of_memory };
-            frame.* = .{ .allocator = env.allocator, .state = initialize(env), .scope = Scope.init(env) };
-            return .{ .success = frame };
-        }
-        fn pull(frame: *Self) Pull {
-            return .{ .value = .{ .borrowed = frame }, .start = start };
-        }
-        fn start(active: *rt.State, parent: *Pull.RuntimeAdapter.Job) rt.Step {
-            const frame: *Self = @ptrCast(@alignCast(@constCast(parent.program.value.borrowed)));
-            frame.parent = parent;
-            return frame.demand(active);
-        }
-        fn demand(frame: *Self, active: *rt.State) rt.Step {
-            if (active.cancelled()) return frame.parent.adapterFinish(.interrupted);
-            if (frame.ended) return frame.parent.adapterFinish(.{ .success = .end });
-            if (frame.reader != null) return frame.read(active);
-            const described = if (comptime inference.isEffect(NextResult)) next(&frame.state, frame.parent.env) else Next.fromBorrowed(S, &frame.state, struct {
-                fn select(state: *const S, env: *const R) outcomes.Exit(?Source, E) {
-                    return .{ .success = next(@constCast(state), env) };
-                }
-            }.select);
-            frame.selecting = .{ .program = described, .owned = described.ownership, .env = frame.parent.env, .inherited = active.services, .sink = .{ .output = &frame.selected, .next_step = .{ .data = frame, .advance = selectedStep } } };
-            return frame.selecting.adapterStep();
-        }
-        fn selectedStep(active: *rt.State, data: ?*anyopaque) rt.Step {
-            const frame: *Self = @ptrCast(@alignCast(data.?));
-            const selected = active.publish(frame.selected);
-            if (selected != .success) return frame.parent.adapterFinish(outcomes.castFailure(effects.Chunk(A), selected));
-            const source = selected.success orelse {
-                frame.ended = true;
-                return frame.parent.adapterFinish(.{ .success = .end });
+
+        fn open(_: ?*const anyopaque, env: *const R, active: *rt.State) outcomes.Exit(Reader, E) {
+            const alloc = effects.resolveWorkAllocator(R, env, active.services) orelse
+                return .{ .die = outcomes.Defect.init(.invalid_configuration, diagnostics.missing_runtime_storage) };
+            const io = active.services.io orelse rt.services(R, env).io orelse
+                return .{ .die = outcomes.Defect.init(.provider_unavailable, diagnostics.provider_unavailable) };
+            const frame = alloc.create(Self) catch
+                return .{ .die = outcomes.Defect.out_of_memory(diagnostics.allocation_failed) };
+            frame.* = .{
+                .allocator = alloc,
+                .io = io,
+                .state = initialize(env),
+                .scope = ScopeT.init(alloc, io),
             };
-            const described = source.open(&frame.scope);
-            frame.opening = .{ .program = described, .owned = described.ownership, .env = frame.parent.env, .inherited = active.services, .sink = .{ .output = &frame.opened, .next_step = .{ .data = frame, .advance = openedStep } } };
-            return frame.opening.adapterStep();
+            return .{
+                .success = .{
+                    .data = @ptrCast(frame),
+                    .pull_fn = pull,
+                    .deinit_fn = drop,
+                    .clone_fn = null,
+                },
+            };
         }
-        fn openedStep(active: *rt.State, data: ?*anyopaque) rt.Step {
-            const frame: *Self = @ptrCast(@alignCast(data.?));
-            const value = active.publish(frame.opened);
-            if (value != .success) return frame.parent.adapterFinish(outcomes.castFailure(effects.Chunk(A), value));
-            frame.reader = value.success;
-            return frame.read(active);
+
+        fn pull(raw: ?*anyopaque, env: *const R, active: *rt.State) outcomes.Exit(ChunkType, E) {
+            const frame: *Self = @ptrCast(@alignCast(raw.?));
+            while (true) {
+                if (active.cancelled()) return .interrupted;
+                if (frame.ended) return .{ .success = .end };
+
+                if (frame.reader) |*active_reader| {
+                    const chunk_exit = active_reader.pullDirect(env, active);
+                    if (chunk_exit != .success or !chunk_exit.success.isEnd()) {
+                        return chunk_exit;
+                    }
+                    // Current reader ended: close reader and drain lexical child scope before advancing.
+                    active_reader.deinit();
+                    frame.reader = null;
+
+                    const cleanup_alloc = effects.resolveCleanupAllocator(R, env, active.services) orelse frame.allocator;
+                    var storage = outcomes.CleanupStorage(E).init(cleanup_alloc);
+                    active.protection += 1;
+                    frame.scope.drain(&storage);
+                    active.protection -= 1;
+                    frame.scope.deinit();
+                    frame.scope = ScopeT.init(frame.allocator, frame.io);
+
+                    if (!storage.isEmpty()) {
+                        return .{ .finalization_failed = storage.intoFinalization(.succeeded) };
+                    }
+                }
+
+                const maybe_source: ?Source = if (comptime inference.isEffect(NextResult)) blk: {
+                    var sel_prog = next(&frame.state, env);
+                    defer sel_prog.deinit();
+                    const sel_exit = sel_prog.runWithState(env, active);
+                    if (sel_exit != .success) return effects.recastFailureExit(ChunkType, E, sel_exit);
+                    break :blk sel_exit.success;
+                } else next(&frame.state, env);
+
+                const source = maybe_source orelse {
+                    frame.ended = true;
+                    return .{ .success = .end };
+                };
+
+                const open_exit = source.openDirect(env, active);
+                if (open_exit != .success) return effects.recastFailureExit(ChunkType, E, open_exit);
+                frame.reader = open_exit.success;
+            }
         }
-        fn read(frame: *Self, active: *rt.State) rt.Step {
-            frame.pulling = .{ .program = frame.reader.?.pull.borrow(), .env = frame.parent.env, .inherited = active.services, .sink = .{ .output = &frame.pulled, .next_step = .{ .data = frame, .advance = pulledStep } } };
-            return frame.pulling.adapterStep();
-        }
-        fn pulledStep(active: *rt.State, data: ?*anyopaque) rt.Step {
-            const frame: *Self = @ptrCast(@alignCast(data.?));
-            const value = active.publish(frame.pulled);
-            if (value != .success or value.success != .end) return frame.parent.adapterFinish(value);
-            const described = Unit.closeScope(&frame.scope);
-            frame.closing = .{ .program = described, .env = frame.parent.env, .inherited = active.services, .sink = .{ .output = &frame.closed, .next_step = .{ .data = frame, .advance = closedStep } } };
-            return frame.closing.adapterStep();
-        }
-        fn closedStep(active: *rt.State, data: ?*anyopaque) rt.Step {
-            const frame: *Self = @ptrCast(@alignCast(data.?));
-            frame.reader.?.deinit();
-            frame.reader = null;
-            frame.scope.deinit();
-            const value = frame.closed;
-            frame.scope = Scope.init(frame.parent.env);
-            if (value != .success) return frame.parent.adapterFinish(outcomes.castFailure(effects.Chunk(A), value));
-            return frame.demand(active);
-        }
-        fn release(frame: *Self) Unit {
-            return .{ .value = .{ .borrowed = frame }, .start = releaseStart };
-        }
-        fn releaseStart(active: *rt.State, parent: *Unit.RuntimeAdapter.Job) rt.Step {
-            const frame: *Self = @ptrCast(@alignCast(@constCast(parent.program.value.borrowed)));
-            frame.releasing = parent;
-            const described = Unit.closeScope(&frame.scope);
-            frame.closing = .{ .program = described, .env = parent.env, .inherited = active.services, .sink = .{ .output = &frame.closed, .next_step = .{ .data = frame, .advance = releasedStep } } };
-            return frame.closing.adapterStep();
-        }
-        fn releasedStep(_: *rt.State, data: ?*anyopaque) rt.Step {
-            const frame: *Self = @ptrCast(@alignCast(data.?));
-            const parent = frame.releasing;
-            const value = frame.closed;
-            if (frame.reader) |*reader| reader.deinit();
+
+        fn drop(raw: ?*anyopaque) void {
+            const frame: *Self = @ptrCast(@alignCast(raw orelse return));
+            if (frame.reader) |*r| {
+                r.deinit();
+                frame.reader = null;
+            }
+            var storage = outcomes.CleanupStorage(E).init(frame.allocator);
+            frame.scope.drain(&storage);
+            storage.deinit();
             frame.scope.deinit();
             ownership.discard(&frame.state);
-            frame.allocator.destroy(frame);
-            return parent.adapterFinish(value);
+            const alloc = frame.allocator;
+            alloc.destroy(frame);
         }
     };
-    return Source.fromPull(comptime Frame.Acquire.fromOutcome(Frame.allocate), Frame.pull, Frame.release);
+
+    return .{
+        .ctx = null,
+        .open_fn = Frame.open,
+    };
 }
 
 fn LoopStream(comptime supplied: anytype) type {
@@ -274,55 +270,72 @@ pub fn branch(comptime condition: anytype, comptime when_true: anytype, comptime
     }.select);
 }
 
-/// Yield one value on demand. The generated binding owns it until the yielded
-/// chunk has been consumed and the lexical child reader has closed.
 fn YieldType(comptime Source: type) type {
     inference.requireEffect(Source, "stream.yield");
-    return effects.Stream(Source.Success, Source.Error, Source.Environment);
+    return core_stream.Stream(Source.Success, Source.Error, Source.Environment);
 }
+
+/// Yield one value on demand using zero-allocation `Chunk(A).inline_one`.
+/// The generated binding owns the value until the yielded chunk is consumed
+/// and the lexical child reader closes.
 pub fn yieldEffect(comptime source: anytype) YieldType(@TypeOf(source)) {
     const Effect = @TypeOf(source);
     comptime inference.requireEffect(Effect, "stream.yield");
     const A = Effect.Success;
     const E = Effect.Error;
     const R = Effect.Environment;
-    const Stream = effects.Stream(A, E, R);
-    const Cursor = struct { allocator: std.mem.Allocator, item: *const A, emitted: bool = false };
-    const Acquire = effects.Effect(*Cursor, E, R);
-    const Pull = effects.Effect(effects.Chunk(A), E, R);
-    const Unit = effects.Effect(void, E, R);
-    const Roles = struct {
-        fn open(value: *const A, _: *const R) Acquire {
-            return Acquire.fromBorrowed(A, value, struct {
-                fn allocate(item: *const A, env: *const R) outcomes.Exit(*Cursor, E) {
-                    const cursor = env.allocator.create(Cursor) catch return .{ .die = outcomes.Defect.out_of_memory };
-                    cursor.* = .{ .allocator = env.allocator, .item = item };
-                    return .{ .success = cursor };
-                }
-            }.allocate);
+    const Stream = core_stream.Stream(A, E, R);
+    const ChunkType = core_stream.Chunk(A);
+    const Reader = core_stream.StreamReader(A, E, R);
+
+    const Cursor = struct {
+        alloc: std.mem.Allocator,
+        item: *const A,
+        emitted: bool = false,
+
+        fn open(ctx_raw: ?*const anyopaque, env: *const R, active: *rt.State) outcomes.Exit(Reader, E) {
+            const alloc = effects.resolveWorkAllocator(R, env, active.services) orelse
+                return .{ .die = outcomes.Defect.init(.invalid_configuration, diagnostics.missing_runtime_storage) };
+            const cursor = alloc.create(@This()) catch
+                return .{ .die = outcomes.Defect.out_of_memory(diagnostics.allocation_failed) };
+            cursor.* = .{
+                .alloc = alloc,
+                .item = @ptrCast(@alignCast(ctx_raw.?)),
+                .emitted = false,
+            };
+            return .{
+                .success = .{
+                    .data = @ptrCast(cursor),
+                    .pull_fn = pull,
+                    .deinit_fn = drop,
+                    .clone_fn = null,
+                },
+            };
         }
-        fn pull(_: *const A, cursor: *Cursor, _: *const R) Pull {
-            return Pull.fromBorrowed(Cursor, cursor, struct {
-                fn produce(value: *const Cursor, _: *const R) outcomes.Exit(effects.Chunk(A), E) {
-                    if (value.emitted) return .{ .success = .end };
-                    @constCast(value).emitted = true;
-                    const one: *const [1]A = @ptrCast(value.item);
-                    return .{ .success = effects.Chunk(A).borrowed(one) };
-                }
-            }.produce);
+
+        fn pull(raw: ?*anyopaque, _: *const R, active: *rt.State) outcomes.Exit(ChunkType, E) {
+            if (active.cancelled()) return .interrupted;
+            const cursor: *@This() = @ptrCast(@alignCast(raw.?));
+            if (cursor.emitted) return .{ .success = .end };
+            cursor.emitted = true;
+            const cloned = outcomes.clonePayload(cursor.item.*) catch
+                return .{ .die = outcomes.Defect.out_of_memory(diagnostics.allocation_failed) };
+            return .{ .success = .{ .inline_one = cloned } };
         }
-        fn release(_: *const A, cursor: *Cursor, _: *const R) Unit {
-            return Unit.fromBorrowed(Cursor, cursor, struct {
-                fn destroy(value: *const Cursor, _: *const R) outcomes.Exit(void, E) {
-                    value.allocator.destroy(@constCast(value));
-                    return .{ .success = {} };
-                }
-            }.destroy);
+
+        fn drop(raw: ?*anyopaque) void {
+            const cursor: *@This() = @ptrCast(@alignCast(raw orelse return));
+            const alloc = cursor.alloc;
+            alloc.destroy(cursor);
         }
     };
+
     return bind(source, struct {
         fn select(value: *const A, _: *const R) Stream {
-            return @import("streams.zig").borrowed(value, .{ .open = Roles.open, .pull = Roles.pull, .release = Roles.release });
+            return .{
+                .ctx = @ptrCast(value),
+                .open_fn = Cursor.open,
+            };
         }
     }.select);
 }

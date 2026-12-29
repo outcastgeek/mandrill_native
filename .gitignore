@@ -14,6 +14,7 @@ scratch/
 .zbscanhelper.zig
 .DS_Store
 examples/*/public/static/
+__pycache__/
 *.mojoc
 *.db
 *.db-shm

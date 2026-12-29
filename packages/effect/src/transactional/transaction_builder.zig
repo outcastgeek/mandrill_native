@@ -1,7 +1,7 @@
 //! Comptime transaction descriptions. The only runner is Domain.atomically;
 //! descriptions can read/write its journal but cannot bind an arbitrary Effect.
-const effects = @import("../effect.zig");
-const outcomes = @import("../outcome.zig");
+const effects = @import("../core/effect.zig");
+const outcomes = @import("../core/outcome.zig");
 const tx = @import("transaction.zig");
 const inference = @import("../dsl/inference.zig");
 const TransactionError = @import("transaction_error.zig").Error;

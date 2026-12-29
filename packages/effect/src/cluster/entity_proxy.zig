@@ -1,9 +1,9 @@
 //! Typed entity routing over an existing RPC operation. The original request
 //! type, constructor and key extractors stay intact; routing adds an address
 //! instead of rebuilding the business request as an untyped envelope.
-const effects = @import("../effect.zig");
-const outcomes = @import("../outcome.zig");
-const deadlines = @import("../deadline.zig");
+const effects = @import("../core/effect.zig");
+const outcomes = @import("../core/outcome.zig");
+const deadlines = @import("../services/deadline.zig");
 const types = @import("cluster_types.zig");
 const messages = @import("message_store.zig");
 

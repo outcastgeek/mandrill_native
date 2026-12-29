@@ -1,8 +1,9 @@
 //! Volatile logical ownership implementation. The message store is a
 //! separate capability; this provider only fences entity activations.
 const std = @import("std");
-const outcomes = @import("../outcome.zig");
-const deadlines = @import("../deadline.zig");
+const effects = @import("../core/effect.zig");
+const outcomes = @import("../core/outcome.zig");
+const deadlines = @import("../services/deadline.zig");
 const capabilities = @import("cluster_capabilities.zig");
 const messages = @import("message_store.zig");
 
@@ -48,17 +49,13 @@ pub fn MemoryOwnership(comptime R: type, comptime now: fn (*const R) deadlines.W
         items: std.array_list.Managed(Item),
         closed: bool = false,
 
-        /// Create an in-memory cluster provider using the caller environment.
+        /// Create an in-memory cluster provider using explicit regional storage and I/O.
         /// Parameters:
-        /// - `env: *const R`: Borrowed caller environment supplying allocator, I/O, and selected
-        ///   capabilities.
-        /// Returns (`Self`): a cluster provider whose state is owned by this instance.
-        pub fn init(env: *const R) Self {
-            if (R == void or !@hasField(R, "allocator") or @FieldType(R, "allocator") != std.mem.Allocator)
-                @compileError("memory cluster ownership requires caller allocator in R");
-            if (R == void or !@hasField(R, "io") or @FieldType(R, "io") != std.Io)
-                @compileError("memory cluster ownership requires caller I/O in R");
-            return .{ .allocator = env.allocator, .io = env.io, .items = std.array_list.Managed(Item).init(env.allocator) };
+        /// - `allocator: std.mem.Allocator`: Explicit allocator drawn from sealed `R.memory`.
+        /// - `io: std.Io`: Caller I/O handle drawn from `R.io`.
+        /// Returns (`Self`): a cluster provider bound to the supplied allocator and I/O.
+        pub fn init(allocator: std.mem.Allocator, io: std.Io) Self {
+            return .{ .allocator = allocator, .io = io, .items = std.array_list.Managed(Item).init(allocator) };
         }
 
         /// Expose this implementation through its capability interface.
@@ -132,7 +129,8 @@ pub fn MemoryOwnership(comptime R: type, comptime now: fn (*const R) deadlines.W
             const owner: *Self = @ptrCast(@alignCast(data.?));
             return Service.AcquireEffect.fromOwned(env, AcquireCapture{ .owner = owner, .address = address, .owner_id = owner_id, .policy = policy }, struct {
                 fn run(capture: *const AcquireCapture, supplied: *const R) outcomes.Exit(capabilities.Acquisition, Failure) {
-                    return capture.owner.acquireNow(supplied.allocator, capture.*, now(supplied));
+                    const allocator = effects.resolveWorkAllocator(R, supplied, .{}) orelse return .{ .die = outcomes.Defect.out_of_memory("missing R.memory work allocator") };
+                    return capture.owner.acquireNow(allocator, capture.*, now(supplied));
                 }
             }.run);
         }
@@ -149,27 +147,27 @@ pub fn MemoryOwnership(comptime R: type, comptime now: fn (*const R) deadlines.W
                 if (item.active and !item.until.isDue(instant)) {
                     if (!std.mem.eql(u8, item.owner_id.items, request.owner_id))
                         return .{ .success = .unavailable };
-                    const returned = lease(allocator, item) catch return .{ .die = outcomes.Defect.out_of_memory };
+                    const returned = lease(allocator, item) catch return .{ .die = outcomes.Defect.out_of_memory("out of memory") };
                     return .{ .success = .{ .acquired = returned } };
                 }
                 const generation = std.math.add(u64, item.generation, 1) catch
                     return .{ .fail = .{ .operation = .generation_exhausted } };
                 var stored_owner = copy(self.allocator, request.owner_id) catch
-                    return .{ .die = outcomes.Defect.out_of_memory };
+                    return .{ .die = outcomes.Defect.out_of_memory("out of memory") };
                 var returned_group = copy(allocator, item.group.items) catch {
                     stored_owner.deinit();
-                    return .{ .die = outcomes.Defect.out_of_memory };
+                    return .{ .die = outcomes.Defect.out_of_memory("out of memory") };
                 };
                 var returned_key = copy(allocator, item.entity_key.items) catch {
                     stored_owner.deinit();
                     returned_group.deinit();
-                    return .{ .die = outcomes.Defect.out_of_memory };
+                    return .{ .die = outcomes.Defect.out_of_memory("out of memory") };
                 };
                 const returned_owner = copy(allocator, request.owner_id) catch {
                     stored_owner.deinit();
                     returned_group.deinit();
                     returned_key.deinit();
-                    return .{ .die = outcomes.Defect.out_of_memory };
+                    return .{ .die = outcomes.Defect.out_of_memory("out of memory") };
                 };
                 item.owner_id.deinit();
                 item.owner_id = stored_owner;
@@ -179,26 +177,26 @@ pub fn MemoryOwnership(comptime R: type, comptime now: fn (*const R) deadlines.W
                 return .{ .success = .{ .acquired = .{ .group = returned_group, .entity_key = returned_key, .owner_id = returned_owner, .generation = generation, .until = request.policy.until } } };
             }
             const first_generation: u64 = 1;
-            var group = copy(self.allocator, request.address.group) catch return .{ .die = outcomes.Defect.out_of_memory };
+            var group = copy(self.allocator, request.address.group) catch return .{ .die = outcomes.Defect.out_of_memory("out of memory") };
             var entity_key = copy(self.allocator, request.address.entity_key) catch {
                 group.deinit();
-                return .{ .die = outcomes.Defect.out_of_memory };
+                return .{ .die = outcomes.Defect.out_of_memory("out of memory") };
             };
             const stored_owner = copy(self.allocator, request.owner_id) catch {
                 group.deinit();
                 entity_key.deinit();
-                return .{ .die = outcomes.Defect.out_of_memory };
+                return .{ .die = outcomes.Defect.out_of_memory("out of memory") };
             };
             var item = Item{ .group = group, .entity_key = entity_key, .owner_id = stored_owner, .generation = first_generation, .until = request.policy.until, .active = true };
             const returned = lease(allocator, &item) catch {
                 item.deinit();
-                return .{ .die = outcomes.Defect.out_of_memory };
+                return .{ .die = outcomes.Defect.out_of_memory("out of memory") };
             };
             self.items.append(item) catch {
                 var discarded = returned;
                 discarded.deinit();
                 item.deinit();
-                return .{ .die = outcomes.Defect.out_of_memory };
+                return .{ .die = outcomes.Defect.out_of_memory("out of memory") };
             };
             return .{ .success = .{ .acquired = returned } };
         }
@@ -254,7 +252,8 @@ pub fn MemoryOwnership(comptime R: type, comptime now: fn (*const R) deadlines.W
             const owner: *Self = @ptrCast(@alignCast(data.?));
             return Service.ReadEffect.fromOwned(env, ReadCapture{ .owner = owner, .address = address }, struct {
                 fn run(capture: *const ReadCapture, supplied: *const R) outcomes.Exit(?capabilities.Lease, Failure) {
-                    return capture.owner.readNow(supplied.allocator, capture.address, now(supplied));
+                    const allocator = effects.resolveWorkAllocator(R, supplied, .{}) orelse return .{ .die = outcomes.Defect.out_of_memory("missing R.memory work allocator") };
+                    return capture.owner.readNow(allocator, capture.address, now(supplied));
                 }
             }.run);
         }
@@ -267,7 +266,7 @@ pub fn MemoryOwnership(comptime R: type, comptime now: fn (*const R) deadlines.W
             const item = self.find(address) orelse return .{ .success = null };
             if (!item.active or item.until.isDue(instant)) return .{ .success = null };
             return .{ .success = lease(allocator, item) catch
-                return .{ .die = outcomes.Defect.out_of_memory } };
+                return .{ .die = outcomes.Defect.out_of_memory("out of memory") } };
         }
 
         /// Stop the capability and release its retained resources.

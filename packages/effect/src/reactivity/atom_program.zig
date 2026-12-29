@@ -2,16 +2,18 @@
 //! Tracked descriptions admit only generated nodes. Their legal evaluation
 //! boundary returns the ordinary exact Effect(Published(A),E,R).
 const std = @import("std");
-const effects = @import("../effect.zig");
-const outcomes = @import("../outcome.zig");
+const effects = @import("../core/effect.zig");
+const outcomes = @import("../core/outcome.zig");
 const registry_module = @import("atom_registry.zig");
 const inference = @import("../dsl/inference.zig");
-const rt = @import("../internal/runtime.zig");
+const rt = @import("../runtime/state.zig");
+const diagnostics = @import("../runtime/diagnostics.zig");
 const ownership = @import("../dsl/ownership.zig");
-const Registry = registry_module.Registry;
+const io_types = @import("../io/types.zig");
 
 pub fn Published(comptime A: type) type {
     return struct {
+        pub const effect_output_owner_witness = true;
         pub const effect_owned_payload = true;
         value: union(enum) { current: A, stale },
         update: ?registry_module.DependencyUpdate = null,
@@ -19,7 +21,7 @@ pub fn Published(comptime A: type) type {
             if (self.value == .current) ownership.discard(&self.value.current);
             if (self.update) |*update| update.deinit();
         }
-        pub fn clone(self: *const @This()) error{OutOfMemory}!@This() {
+        pub fn clone(self: *const @This()) outcomes.CloneError!@This() {
             var copied: @This() = .{ .value = if (self.value == .current) .{ .current = try ownership.cloneValue(self.value.current) } else .stale };
             errdefer copied.deinit();
             if (self.update) |update| copied.update = try update.clone();
@@ -27,7 +29,8 @@ pub fn Published(comptime A: type) type {
         }
     };
 }
-fn Context(comptime E: type, comptime R: type, comptime map_error: anytype) type {
+fn Context(comptime domain: io_types.IoDomainId, comptime E: type, comptime R: type, comptime map_error: anytype) type {
+    const Registry = registry_module.Registry(domain);
     return struct {
         const Self = @This();
         allocator: std.mem.Allocator,
@@ -55,10 +58,10 @@ fn Context(comptime E: type, comptime R: type, comptime map_error: anytype) type
                 return .{ .success = {} };
             };
             if (self.observations.items.len == self.registry.graph.limits.max_dependencies_per_node) return .{ .fail = map_error(.{ .graph = .dependency_limit }) };
-            const copy = self.allocator.dupe(u8, key) catch return .{ .die = outcomes.Defect.out_of_memory };
+            const copy = self.allocator.dupe(u8, key) catch return .{ .die = outcomes.Defect.out_of_memory(diagnostics.allocation_failed) };
             self.observations.append(self.allocator, .{ .key = copy, .revision = revision }) catch {
                 self.allocator.free(copy);
-                return .{ .die = outcomes.Defect.out_of_memory };
+                return .{ .die = outcomes.Defect.out_of_memory(diagnostics.allocation_failed) };
             };
             return .{ .success = {} };
         }
@@ -108,15 +111,12 @@ fn Read(comptime atom: anytype) type {
             pub const kind = .read;
             pub const definition = AtomValue;
         };
-        fn lower(_: @This(), ctx: anytype, _: *const R) effects.Effect(A, E, R) {
-            const C = @typeInfo(@TypeOf(ctx)).pointer.child;
-            return effects.Effect(A, E, R).deferBorrowed(C, ctx, struct {
-                fn start(context: *const C, env: *const R) effects.Effect(A, E, R) {
-                    const recorded = @constCast(context).record(atom.select_key(env));
-                    if (recorded != .success) return effects.Effect(A, E, R).fromOwnedOutcome(env, outcomes.castFailure(A, recorded));
-                    return atom.read();
-                }
-            }.start);
+        fn eval(_: @This(), ctx: anytype, env: *const R, active: *rt.State) outcomes.Exit(A, E) {
+            const recorded = ctx.record(atom.select_key(env));
+            if (recorded != .success) return effects.recastFailureExit(A, E, recorded);
+            var body = atom.read();
+            defer body.deinit();
+            return body.runWithState(env, active);
         }
     };
 }
@@ -138,9 +138,12 @@ fn Mapped(comptime S: type, comptime callback: anytype) type {
             pub const operation = callback;
         };
         source: S,
-        fn lower(self: @This(), ctx: anytype, env: *const R) effects.Effect(B, E, R) {
-            var source = self.source.lower(ctx, env);
-            return source.mapOwned(env, callback);
+        fn eval(self: @This(), ctx: anytype, env: *const R, active: *rt.State) outcomes.Exit(B, E) {
+            const res = self.source.eval(ctx, env, active);
+            return switch (res) {
+                .success => |value| .{ .success = callback(value) },
+                else => effects.recastFailureExit(B, E, res),
+            };
         }
     };
 }
@@ -162,16 +165,12 @@ fn Bound(comptime S: type, comptime callback: anytype) type {
             pub const operation = callback;
         };
         source: S,
-        fn lower(self: @This(), ctx: anytype, env: *const S.Environment) effects.Effect(N.Success, S.Error, S.Environment) {
-            const C = @typeInfo(@TypeOf(ctx)).pointer.child;
-            const Out = effects.Effect(N.Success, S.Error, S.Environment);
-            var source = self.source.lower(ctx, env);
-            return source.flatMapCapturedOwned(env, N.Success, ctx, struct {
-                fn next(context: *const *C, value: S.Success, current: *const S.Environment) Out {
-                    const produced = callback(value);
-                    return produced.lower(context.*, current);
-                }
-            }.next);
+        fn eval(self: @This(), ctx: anytype, env: *const S.Environment, active: *rt.State) outcomes.Exit(N.Success, S.Error) {
+            const res = self.source.eval(ctx, env, active);
+            return switch (res) {
+                .success => |value| callback(value).eval(ctx, env, active),
+                else => effects.recastFailureExit(N.Success, S.Error, res),
+            };
         }
     };
 }
@@ -196,16 +195,12 @@ fn Branch(comptime P: type, comptime L: type, comptime R: type) type {
         predicate: P,
         left: L,
         right: R,
-        fn lower(self: @This(), ctx: anytype, env: *const L.Environment) effects.Effect(L.Success, L.Error, L.Environment) {
-            const C = @typeInfo(@TypeOf(ctx)).pointer.child;
-            const Out = effects.Effect(L.Success, L.Error, L.Environment);
-            const Capture = struct { context: *C, left: L, right: R };
-            var source = self.predicate.lower(ctx, env);
-            return source.flatMapCapturedOwned(env, L.Success, Capture{ .context = ctx, .left = self.left, .right = self.right }, struct {
-                fn next(selected: *const Capture, value: bool, current: *const L.Environment) Out {
-                    return if (value) selected.left.lower(selected.context, current) else selected.right.lower(selected.context, current);
-                }
-            }.next);
+        fn eval(self: @This(), ctx: anytype, env: *const L.Environment, active: *rt.State) outcomes.Exit(L.Success, L.Error) {
+            const res = self.predicate.eval(ctx, env, active);
+            return switch (res) {
+                .success => |flag| if (flag) self.left.eval(ctx, env, active) else self.right.eval(ctx, env, active),
+                else => effects.recastFailureExit(L.Success, L.Error, res),
+            };
         }
     };
 }
@@ -219,13 +214,26 @@ pub fn evaluate(comptime definition: anytype, comptime program: anytype, comptim
     const E = Program.Error;
     const R = Program.Environment;
     const A = Program.Success;
-    if (comptime @TypeOf(definition).Success != A or @TypeOf(definition).DomainError != E or @TypeOf(definition).Environment != R) @compileError("tracked evaluation definition/result/context mismatch");
-    if (comptime inference.unary(map_registry_error, registry_module.Error, "tracked.registry_error") != E) @compileError("tracked registry error mapper must produce the program E");
-    const C = Context(E, R, map_registry_error);
+    comptime {
+        if (@TypeOf(definition).Success != A or @TypeOf(definition).DomainError != E or @TypeOf(definition).Environment != R)
+            @compileError("tracked evaluation definition/result/context mismatch");
+        if (inference.unary(map_registry_error, registry_module.Error, "tracked.registry_error") != E)
+            @compileError("tracked registry error mapper must produce the program E");
+        effects.requireWorkMemory(R, "tracked.evaluate");
+        if (!@hasField(R, "io"))
+            @compileError("tracked evaluation requires caller io in R");
+    }
+    const domain = comptime registry_module.domainOfSelector(R, select_registry, "tracked.evaluate");
+    const C = Context(domain, E, R, map_registry_error);
     const Acquire = effects.Effect(*C, E, R);
     const Out = effects.Effect(Published(A), E, R);
     const Adapter = struct {
         fn acquire(env: *const R) outcomes.Exit(*C, E) {
+            const svcs = rt.services(R, env);
+            const allocator = effects.resolveWorkAllocator(R, env, svcs) orelse
+                return .{ .die = outcomes.Defect.init(.invalid_configuration, diagnostics.missing_runtime_storage) };
+            const io = svcs.io orelse
+                return .{ .die = outcomes.Defect.init(.provider_unavailable, diagnostics.provider_unavailable) };
             const owner = select_registry(env);
             const name = definition.select_key(env);
             const ticket = switch (owner.beginEvaluation(name)) {
@@ -235,72 +243,54 @@ pub fn evaluate(comptime definition: anytype, comptime program: anytype, comptim
                 .interrupted => return .interrupted,
                 .finalization_failed => unreachable,
             };
-            const context = env.allocator.create(C) catch return .{ .die = outcomes.Defect.out_of_memory };
-            const copied = env.allocator.dupe(u8, name) catch {
-                env.allocator.destroy(context);
-                return .{ .die = outcomes.Defect.out_of_memory };
+            const context = allocator.create(C) catch return .{ .die = outcomes.Defect.out_of_memory(diagnostics.allocation_failed) };
+            const copied = allocator.dupe(u8, name) catch {
+                allocator.destroy(context);
+                return .{ .die = outcomes.Defect.out_of_memory(diagnostics.allocation_failed) };
             };
-            context.* = .{ .allocator = env.allocator, .io = env.io, .registry = owner, .key = copied, .ticket = ticket };
+            context.* = .{ .allocator = allocator, .io = io, .registry = owner, .key = copied, .ticket = ticket };
             return .{ .success = context };
         }
         fn use(ctx: *C, _: *const R) Out {
-            const Body = effects.Effect(A, E, R);
-            const Frame = struct {
-                const Self = @This();
-                allocator: std.mem.Allocator,
-                parent: *Out.RuntimeAdapter.Job,
-                context: *C,
-                child: Body.RuntimeAdapter.Job = undefined,
-                value: outcomes.Exit(A, E) = undefined,
-                fn complete(state: *rt.State, data: ?*anyopaque) rt.Step {
-                    const frame: *Self = @ptrCast(@alignCast(data.?));
-                    const parent = frame.parent;
-                    const active = frame.context;
-                    const evaluated = frame.value;
+            return .{ .value = .{ .borrowed = ctx }, .ready = struct {
+                fn ready(env: *const R, stored: Out.Value, state: *rt.State) outcomes.Exit(Published(A), E) {
+                    const active: *C = @ptrCast(@alignCast(@constCast(stored.borrowed)));
+                    const evaluated = program.eval(active, env, state);
                     if (evaluated == .success and state.cancelled()) {
                         var abandoned = evaluated.success;
                         ownership.discard(&abandoned);
-                        frame.allocator.destroy(frame);
-                        return parent.adapterFinish(.interrupted);
+                        return .interrupted;
                     }
-                    frame.allocator.destroy(frame);
-                    if (evaluated != .success) return parent.adapterFinish(outcomes.castFailure(Published(A), evaluated));
+                    if (evaluated != .success) return effects.recastFailureExit(Published(A), E, evaluated);
                     active.mutex.lockUncancelable(active.io);
                     defer active.mutex.unlock(active.io);
                     active.active = false;
                     if (active.conflicted) {
                         var abandoned = evaluated.success;
                         ownership.discard(&abandoned);
-                        return parent.adapterFinish(.{ .success = .{ .value = .stale } });
+                        return .{ .success = .{ .value = .stale } };
                     }
                     const publication = active.registry.publishEvaluation(active.key, active.ticket, active.observations.items);
                     if (publication != .success) {
                         var abandoned = evaluated.success;
                         ownership.discard(&abandoned);
-                        return parent.adapterFinish(outcomes.mapError(E, outcomes.castFailure(Published(A), publication), parent.env.allocator, map_registry_error));
+                        return outcomes.mapError(
+                            Published(A),
+                            registry_module.Error,
+                            E,
+                            effects.recastFailureExit(Published(A), registry_module.Error, publication),
+                            map_registry_error,
+                        );
                     }
                     if (publication.success == .stale) {
                         var abandoned = evaluated.success;
                         ownership.discard(&abandoned);
-                        return parent.adapterFinish(.{ .success = .{ .value = .stale } });
+                        return .{ .success = .{ .value = .stale } };
                     }
-                    // No allocation or generated factory follows the commit.
-                    // Protected cleanup carries this acknowledged domain commit
-                    // to the operation's completion boundary.
                     state.committed_delivery = true;
-                    return parent.adapterFinish(.{ .success = .{ .value = .{ .current = evaluated.success }, .update = publication.success.committed } });
+                    return .{ .success = .{ .value = .{ .current = evaluated.success }, .update = publication.success.committed } };
                 }
-            };
-            return .{ .value = .{ .borrowed = ctx }, .start = struct {
-                fn start(state: *rt.State, parent: *Out.RuntimeAdapter.Job) rt.Step {
-                    const context: *C = @ptrCast(@alignCast(@constCast(parent.program.value.borrowed)));
-                    const frame = parent.env.allocator.create(Frame) catch return parent.adapterFinish(.{ .die = outcomes.Defect.out_of_memory });
-                    frame.* = .{ .allocator = parent.env.allocator, .parent = parent, .context = context };
-                    const body = program.lower(context, parent.env);
-                    frame.child = .{ .program = body, .owned = body.ownership, .env = parent.env, .inherited = state.services, .sink = .{ .output = &frame.value, .next_step = .{ .data = frame, .advance = Frame.complete } } };
-                    return frame.child.adapterStep();
-                }
-            }.start };
+            }.ready };
         }
 
         fn release(ctx: *C, _: outcomes.PrimaryOutcome(E)) effects.Effect(void, E, R) {

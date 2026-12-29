@@ -2,10 +2,10 @@
 //! Worker execution remains with the caller's Effect parallel capability;
 //! this journal only supplies replay authority for completed branches.
 const std = @import("std");
-const effects = @import("../effect.zig");
-const outcomes = @import("../outcome.zig");
+const effects = @import("../core/effect.zig");
+const outcomes = @import("../core/outcome.zig");
 const types = @import("workflow_types.zig");
-const schedules = @import("../schedule.zig");
+const schedules = @import("../services/schedule.zig");
 
 /// Recorded identity and definition of one durable parallel branch.
 pub const Branch = struct {
@@ -256,7 +256,7 @@ pub fn retryBranch(comptime A: type, comptime E: type, comptime R: type, comptim
     if (policy.max_attempts == 1) return program;
     const retries = std.math.cast(usize, policy.max_attempts - 1) orelse
         @compileError("durable branch retry count exceeds target usize");
-    return program.retry(schedules.recurs(E, retries));
+    return program.retry(schedules.Schedule.recurs(retries));
 }
 
 /// Specialize the workflow failure variants from their typed channels.
@@ -433,20 +433,18 @@ pub fn runRecorded(
             var owned = record;
             const decoded = decode_exit(owned.encoded_exit.items, env);
             owned.deinit();
-            const mapped = outcomes.mapError(Failure, decoded, env.allocator, codecError);
+            const mapped = outcomes.mapError(outcomes.Exit(A, E), CodecError, Failure, decoded, codecError);
             return switch (mapped) {
                 .success => |exit| Out.fromOwnedSuccess(env, .{ .source = .replayed, .exit = exit }),
-                else => Out.fromOwnedOutcome(env, outcomes.castFailure(Recorded(A, E), mapped)),
+                else => Out.fromOwnedOutcome(env, effects.recastFailureExit(Recorded(A, E), Failure, mapped)),
             };
         }
 
         fn committed(captured: *const Capture, status: Commit, env: *const R) Out {
             return switch (status) {
                 .recorded, .already_recorded => blk: {
-                    const copy = captured.outcome.clone();
-                    if (copy == .die and copy.die.kind == .out_of_memory and
-                        !(captured.outcome == .die and captured.outcome.die.kind == .out_of_memory))
-                        break :blk Out.die(outcomes.Defect.out_of_memory);
+                    const copy = captured.outcome.clone() catch
+                        break :blk Out.die(outcomes.Defect.out_of_memory("out of memory"));
                     break :blk Out.fromOwnedSuccess(env, .{ .source = .executed, .exit = copy });
                 },
                 .conflicting_result => Out.fromOwnedOutcome(env, .{ .fail = .conflicting_result }),
@@ -462,8 +460,8 @@ pub fn runRecorded(
                 .success => |bytes| bytes,
                 else => {
                     owned.deinit();
-                    const mapped = outcomes.mapError(Failure, outcomes.castFailure(Encoded, encoded_result), env.allocator, codecError);
-                    return Out.fromOwnedOutcome(env, outcomes.castFailure(Recorded(A, E), mapped));
+                    const mapped = outcomes.mapError(Recorded(A, E), CodecError, Failure, effects.recastFailureExit(Recorded(A, E), CodecError, encoded_result), codecError);
+                    return Out.fromOwnedOutcome(env, mapped);
                 },
             };
             const capture: Capture = .{ .outcome = owned, .encoded = encoded };
@@ -479,7 +477,7 @@ pub fn runRecorded(
             var running = program;
             var settled = running.materializeOwned(env);
             var aligned = settled.mapErrorOwned(env, impossible);
-            return aligned.flatMapOwned(env, executed);
+            return aligned.flatMapOwned(env, Recorded(A, E), executed);
         }
     };
     return Out.deferEffect(struct {
@@ -490,7 +488,7 @@ pub fn runRecorded(
             const store = select_journal(env);
             var reading = store.vtable.lookup_branch(store.userdata, env, branch);
             var mapped = reading.mapErrorOwned(env, Adapter.journalError);
-            return mapped.flatMapOwned(env, Adapter.loaded);
+            return mapped.flatMapOwned(env, Recorded(A, E), Adapter.loaded);
         }
     }.start);
 }
@@ -734,10 +732,10 @@ pub fn durableRace(
                 return Out.fromOwnedOutcome(env, .{ .fail = .conflicting_winner });
             }
             const decoded = decode_exit(owned.encoded_exit.items, env);
-            const mapped = outcomes.mapError(Failure, decoded, env.allocator, codecError);
+            const mapped = outcomes.mapError(outcomes.Exit(A, E), CodecError, Failure, decoded, codecError);
             if (mapped != .success) {
                 owned.deinit();
-                return Out.fromOwnedOutcome(env, outcomes.castFailure(RaceOutcome(A, E), mapped));
+                return Out.fromOwnedOutcome(env, effects.recastFailureExit(RaceOutcome(A, E), Failure, mapped));
             }
             const branch_name = owned.branch_name;
             owned.encoded_exit.deinit();
@@ -751,19 +749,17 @@ pub fn durableRace(
                         select_left(env)
                     else
                         select_right(env);
-                    const name = env.allocator.dupe(u8, branch.name) catch
-                        break :blk Out.die(outcomes.Defect.out_of_memory);
-                    const exit = capture.tagged.recorded.exit.clone();
-                    if (exit == .die and exit.die.kind == .out_of_memory and
-                        !(capture.tagged.recorded.exit == .die and
-                            capture.tagged.recorded.exit.die.kind == .out_of_memory))
-                    {
-                        env.allocator.free(name);
-                        break :blk Out.die(outcomes.Defect.out_of_memory);
-                    }
+                    const allocator = effects.resolveWorkAllocator(R, env, .{}) orelse
+                        break :blk Out.die(outcomes.Defect.out_of_memory("missing R.memory work allocator"));
+                    const name = allocator.dupe(u8, branch.name) catch
+                        break :blk Out.die(outcomes.Defect.out_of_memory("out of memory"));
+                    const exit = capture.tagged.recorded.exit.clone() catch {
+                        allocator.free(name);
+                        break :blk Out.die(outcomes.Defect.out_of_memory("out of memory"));
+                    };
                     break :blk Out.fromOwnedSuccess(env, .{
                         .source = .executed,
-                        .branch_name = .{ .items = name, .allocator = env.allocator },
+                        .branch_name = .{ .items = name, .allocator = allocator },
                         .branch_version = branch.version,
                         .exit = exit,
                     });
@@ -781,8 +777,8 @@ pub fn durableRace(
                 .success => |bytes| bytes,
                 else => {
                     owned.deinit();
-                    const mapped = outcomes.mapError(Failure, outcomes.castFailure(Encoded, encoded_result), env.allocator, codecError);
-                    return Out.fromOwnedOutcome(env, outcomes.castFailure(RaceOutcome(A, E), mapped));
+                    const mapped = outcomes.mapError(RaceOutcome(A, E), CodecError, Failure, effects.recastFailureExit(RaceOutcome(A, E), CodecError, encoded_result), codecError);
+                    return Out.fromOwnedOutcome(env, mapped);
                 },
             };
             const capture: Capture = .{ .tagged = owned, .encoded = encoded };
@@ -820,7 +816,7 @@ pub fn durableRace(
             const store = select_journal(env);
             var finding = store.vtable.lookup_winner(store.userdata, env, execution, race_name);
             var mapped = finding.mapErrorOwned(env, Adapter.journalError);
-            return mapped.flatMapOwned(env, Adapter.loaded);
+            return mapped.flatMapOwned(env, RaceOutcome(A, E), Adapter.loaded);
         }
     }.start);
 }

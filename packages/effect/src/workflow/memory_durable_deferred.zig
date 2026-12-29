@@ -1,6 +1,7 @@
 //! Volatile deferred records with atomic observe/complete transitions.
 const std = @import("std");
-const outcomes = @import("../outcome.zig");
+const effects = @import("../core/effect.zig");
+const outcomes = @import("../core/outcome.zig");
 const deferred = @import("durable_deferred.zig");
 const workflow = @import("workflow_types.zig");
 
@@ -39,17 +40,13 @@ pub fn MemoryDurableDeferred(comptime R: type) type {
         items: std.array_list.Managed(Item),
         closed: bool = false,
 
-        /// Create an in-memory durable-deferred store using the caller environment.
+        /// Create an in-memory durable-deferred store using explicit regional storage and I/O.
         /// Parameters:
-        /// - `env: *const R`: Borrowed caller environment supplying allocator, I/O, and selected
-        ///   capabilities.
-        /// Returns (`Self`): a durable-deferred store bound to the supplied environment.
-        pub fn init(env: *const R) Self {
-            if (R == void or !@hasField(R, "allocator") or @FieldType(R, "allocator") != std.mem.Allocator)
-                @compileError("memory durable deferred requires caller allocator in R");
-            if (R == void or !@hasField(R, "io") or @FieldType(R, "io") != std.Io)
-                @compileError("memory durable deferred requires caller I/O in R");
-            return .{ .allocator = env.allocator, .io = env.io, .items = std.array_list.Managed(Item).init(env.allocator) };
+        /// - `allocator: std.mem.Allocator`: Explicit allocator drawn from sealed `R.memory`.
+        /// - `io: std.Io`: Caller I/O handle drawn from `R.io`.
+        /// Returns (`Self`): a durable-deferred store bound to the supplied allocator and I/O.
+        pub fn init(allocator: std.mem.Allocator, io: std.Io) Self {
+            return .{ .allocator = allocator, .io = io, .items = std.array_list.Managed(Item).init(allocator) };
         }
 
         /// Expose this implementation through its capability interface.
@@ -91,14 +88,15 @@ pub fn MemoryDurableDeferred(comptime R: type) type {
             const owner: *Self = @ptrCast(@alignCast(data.?));
             return Store.ObserveEffect.fromOwned(env, IdentityCapture{ .owner = owner, .identity = identity }, struct {
                 fn run(capture: *const IdentityCapture, read_env: *const R) outcomes.Exit(deferred.Observed, Failure) {
-                    return capture.owner.observeNow(read_env.allocator, capture.identity);
+                    const allocator = effects.resolveWorkAllocator(R, read_env, .{}) orelse return .{ .die = outcomes.Defect.out_of_memory("missing R.memory work allocator") };
+                    return capture.owner.observeNow(allocator, capture.identity);
                 }
             }.run);
         }
 
         fn observeNow(self: *Self, allocator: std.mem.Allocator, identity: deferred.Identity) outcomes.Exit(deferred.Observed, Failure) {
             if (!identity.valid()) return .{ .fail = .{ .operation = .invalid_identity } };
-            var candidate = self.prepared(identity) catch return .{ .die = outcomes.Defect.out_of_memory };
+            var candidate = self.prepared(identity) catch return .{ .die = outcomes.Defect.out_of_memory("out of memory") };
             var keep_candidate = false;
             defer if (!keep_candidate) candidate.deinit();
             self.mutex.lockUncancelable(self.io);
@@ -106,22 +104,22 @@ pub fn MemoryDurableDeferred(comptime R: type) type {
             if (self.closed) return .{ .fail = .{ .operation = .unavailable } };
             if (self.find(identity)) |item| {
                 if (item.result) |*value| return .{ .success = .{ .ready = value.clone() catch
-                    return .{ .die = outcomes.Defect.out_of_memory } } };
+                    return .{ .die = outcomes.Defect.out_of_memory("out of memory") } } };
                 const next_generation = std.math.add(u64, item.generation, 1) catch
                     return .{ .fail = .{ .operation = .generation_exhausted } };
                 const token = registration(allocator, identity, next_generation) catch
-                    return .{ .die = outcomes.Defect.out_of_memory };
+                    return .{ .die = outcomes.Defect.out_of_memory("out of memory") };
                 item.generation = next_generation;
                 item.waiting = true;
                 return .{ .success = .{ .waiting = token } };
             }
             const first_generation: u64 = 1;
             const token = registration(allocator, identity, first_generation) catch
-                return .{ .die = outcomes.Defect.out_of_memory };
+                return .{ .die = outcomes.Defect.out_of_memory("out of memory") };
             self.items.append(candidate) catch {
                 var abandoned = token;
                 abandoned.deinit();
-                return .{ .die = outcomes.Defect.out_of_memory };
+                return .{ .die = outcomes.Defect.out_of_memory("out of memory") };
             };
             keep_candidate = true;
             const item = &self.items.items[self.items.items.len - 1];
@@ -141,10 +139,10 @@ pub fn MemoryDurableDeferred(comptime R: type) type {
 
         fn completeNow(self: *Self, identity: deferred.Identity, encoded: []const u8) outcomes.Exit(deferred.Completion, Failure) {
             if (!identity.valid()) return .{ .fail = .{ .operation = .invalid_identity } };
-            var candidate = self.prepared(identity) catch return .{ .die = outcomes.Defect.out_of_memory };
+            var candidate = self.prepared(identity) catch return .{ .die = outcomes.Defect.out_of_memory("out of memory") };
             var keep_candidate = false;
             defer if (!keep_candidate) candidate.deinit();
-            var result_bytes = copy(self.allocator, encoded) catch return .{ .die = outcomes.Defect.out_of_memory };
+            var result_bytes = copy(self.allocator, encoded) catch return .{ .die = outcomes.Defect.out_of_memory("out of memory") };
             var keep_result = false;
             defer if (!keep_result) result_bytes.deinit();
             self.mutex.lockUncancelable(self.io);
@@ -166,7 +164,7 @@ pub fn MemoryDurableDeferred(comptime R: type) type {
             self.items.append(candidate) catch {
                 keep_result = false;
                 candidate.result = null;
-                return .{ .die = outcomes.Defect.out_of_memory };
+                return .{ .die = outcomes.Defect.out_of_memory("out of memory") };
             };
             keep_candidate = true;
             return .{ .success = .{ .recorded = .{ .wake_registered_execution = false } } };

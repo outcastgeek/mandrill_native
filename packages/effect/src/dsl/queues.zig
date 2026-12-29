@@ -1,17 +1,22 @@
 //! Typed queue declarations keep delivery, claim fencing and acknowledgements
-//! in the existing PersistedQueue capability and schema-binary envelope.
+//! in the existing PersistedQueue capability and schema-binary envelope,
+//! backed strictly by `R.memory`.
 const std = @import("std");
-const effects = @import("../effect.zig");
-const outcomes = @import("../outcome.zig");
+const effects = @import("../core/effect.zig");
+const outcomes = @import("../core/outcome.zig");
+const core_resources = @import("../core/resources.zig");
 const queue = @import("../persistence/persisted_queue.zig");
 const binary = @import("../encoding/schema_binary.zig");
-const deadlines = @import("../deadline.zig");
+const deadlines = @import("../services/deadline.zig");
 const Issue = @import("../schema/schema_issue.zig").Issue;
+const rt = @import("../runtime/state.zig");
+const diagnostics = @import("../runtime/diagnostics.zig");
 const inference = @import("inference.zig");
 const roles = @import("roles.zig");
 const ownership = @import("ownership.zig");
 const declarations = @import("declarations.zig");
-const owners = @import("../internal/capture_owner.zig");
+const owners = @import("../runtime/capture_owner.zig");
+
 fn Role(comptime callback: anytype, comptime C: type, comptime R: type, comptime operation: []const u8) type {
     return if (inference.info(callback, operation).param_types.len == 1) inference.unary(callback, *const R, operation) else inference.result(callback, &.{ *const C, *const R }, operation);
 }
@@ -74,7 +79,7 @@ fn describe(comptime C: type, comptime supplied: anytype) type {
             return self.owner.borrow().item.token();
         }
         pub fn clone(self: *const @This()) error{OutOfMemory}!@This() {
-            return .{ .owner = self.owner.retain() };
+            return .{ .owner = try self.owner.clone() };
         }
         pub fn deinit(self: *@This()) void {
             self.owner.deinit();
@@ -101,31 +106,35 @@ fn describe(comptime C: type, comptime supplied: anytype) type {
                         owned.value.deinit();
                     }
                 };
-                const Encoded = effects.Effect(outcomes.OwnedSlice(u8), Failure, R);
-                var seed = Unit.succeed({});
-                return seed.flatMapCapturedOwned(env, queue.OfferResult, Inputs{ .view = self, .value = .{ .value = payload } }, struct {
-                    fn start(input: *const Inputs, _: void, current: *const R) Store.OfferEffect {
-                        var encoding = Encoded.fromBorrowed(Inputs, input, struct {
-                            fn encode(value: *const Inputs, latest: *const R) outcomes.Exit(outcomes.OwnedSlice(u8), Failure) {
-                                return outcomes.mapError(Failure, Wire.encodeDirect(latest, &value.value.value, limits), latest.allocator, mapIssue);
-                            }
-                        }.encode);
-                        return encoding.acquireReleaseCapturedOwned(current, input, struct {
-                            fn use(pointer: *const *const Inputs, bytes: outcomes.OwnedSlice(u8), latest: *const R) Store.OfferEffect {
-                                const input_value = pointer.*;
-                                const config = &input_value.view.input;
-                                const provider = call(selector, config, latest);
-                                return provider.offerValue(latest, .{ .queue_key = call(roles.get("key", supplied), config, latest), .offer_key = roles.get("offer_key", supplied)(config, &input_value.value.value, latest), .encoded_payload = bytes.items, .visible_at = call(roles.get("visible_at", supplied), config, latest), .retention_until = call(roles.get("retention_until", supplied), config, latest) });
-                            }
-                        }.use, struct {
-                            fn release(_: *const *const Inputs, bytes: outcomes.OwnedSlice(u8), _: outcomes.PrimaryOutcome(Failure), _: *const R) Unit {
-                                var owned = bytes;
-                                owned.deinit();
-                                return Unit.succeed({});
-                            }
-                        }.release);
+                return Store.OfferEffect.fromOwned(env, Inputs{ .view = self, .value = .{ .value = payload } }, struct {
+                    fn run(input: *const Inputs, latest: *const R) outcomes.Exit(queue.OfferResult, Failure) {
+                        const alloc = effects.resolveWorkAllocator(R, latest, rt.services(R, latest)) orelse {
+                            return .{ .die = outcomes.Defect.init(.invalid_configuration, diagnostics.missing_runtime_storage) };
+                        };
+                        var encoded = outcomes.mapError(
+                            outcomes.OwnedSlice(u8),
+                            Issue,
+                            Failure,
+                            Wire.encodeDirect(alloc, &input.value.value, limits),
+                            mapIssue,
+                        );
+                        if (encoded != .success) return effects.recastFailureExit(queue.OfferResult, Failure, encoded);
+                        defer encoded.success.deinit();
+
+                        const config = &input.view.input;
+                        const provider = call(selector, config, latest);
+                        var offer_prog = provider.offerValue(latest, .{
+                            .queue_key = call(roles.get("key", supplied), config, latest),
+                            .offer_key = roles.get("offer_key", supplied)(config, &input.value.value, latest),
+                            .encoded_payload = encoded.success.items,
+                            .visible_at = call(roles.get("visible_at", supplied), config, latest),
+                            .retention_until = call(roles.get("retention_until", supplied), config, latest),
+                        });
+                        defer offer_prog.deinit();
+                        var state: rt.State = .{ .services = rt.services(R, latest) };
+                        return offer_prog.runWithState(latest, &state);
                     }
-                }.start);
+                }.run);
             }
             pub fn claim(self: *const Self, env: *const R) Store.ClaimEffect {
                 var seed = Unit.succeed({});
@@ -143,15 +152,21 @@ fn describe(comptime C: type, comptime supplied: anytype) type {
             pub fn decode(_: *const Self, env: *const R, item: queue.ClaimedItem) effects.Effect(Decoded, Failure, R) {
                 const Out = effects.Effect(Decoded, Failure, R);
                 var source = effects.Effect(queue.ClaimedItem, Failure, R).fromOwnedSuccess(env, item);
-                return source.flatMapOwned(env, struct {
+                return source.flatMapOwned(env, Decoded, struct {
                     fn decoded(value: queue.ClaimedItem, current: *const R) Out {
-                        const parsed = Wire.decodeDirect(current, value.encoded_payload.items, limits);
+                        const parsed = Wire.decodeDirect(value.encoded_payload.items, limits);
                         if (parsed != .success) {
                             var abandoned = value;
                             abandoned.deinit();
-                            return Out.fromOwnedOutcome(current, outcomes.mapError(Failure, outcomes.castFailure(Decoded, parsed), current.allocator, mapIssue));
+                            return Out.fromOwnedOutcome(current, outcomes.mapError(Decoded, Issue, Failure, effects.recastFailureExit(Decoded, Issue, parsed), mapIssue));
                         }
-                        const owner = Owner.create(current.allocator, Fields{ .value = parsed.success, .item = value }) catch return Out.die(outcomes.Defect.out_of_memory);
+                        const alloc = effects.resolveWorkAllocator(R, current, rt.services(R, current)) orelse {
+                            var abandoned = value;
+                            abandoned.deinit();
+                            return Out.die(outcomes.Defect.init(.invalid_configuration, diagnostics.missing_runtime_storage));
+                        };
+                        const owner = Owner.create(alloc, Fields{ .value = parsed.success, .item = value }) catch
+                            return Out.die(outcomes.Defect.out_of_memory(diagnostics.allocation_failed));
                         return Out.fromOwnedSuccess(current, Decoded{ .owner = owner });
                     }
                 }.decoded);
@@ -202,9 +217,10 @@ fn Result(comptime C: type, comptime supplied: anytype) type {
 pub fn scoped(env: anytype, capture: anytype, comptime supplied: anytype) Result(@TypeOf(capture), supplied) {
     const Selected = Info(@TypeOf(capture), supplied);
     const Out = Result(@TypeOf(capture), supplied);
+    const ScopeT = core_resources.ScopeFor(Out.Error, Selected.Environment);
     const Capture = ownership.Capture(Selected.View);
-    return Out.scopedCaptured(env, Capture{ .value = .{ .input = capture } }, struct {
-        fn body(stored: *const Capture, _: *@import("../scope.zig").Scope(Out.Error), current: *const Selected.Environment) Out {
+    return core_resources.scopedCaptured(Out.Success, Out.Error, Selected.Environment, env, Capture{ .value = .{ .input = capture } }, struct {
+        fn body(stored: *const Capture, _: *ScopeT, current: *const Selected.Environment) Out {
             return roles.get("body", supplied)(&stored.value, current);
         }
     }.body);

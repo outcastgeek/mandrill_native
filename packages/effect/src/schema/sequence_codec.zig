@@ -1,8 +1,8 @@
 //! Generic collection composition with shared-runtime child execution.
 const std = @import("std");
-const outcomes = @import("../outcome.zig");
-const effects = @import("../effect.zig");
-const rt = @import("../internal/runtime.zig");
+const outcomes = @import("../core/outcome.zig");
+const effects = @import("../core/effect.zig");
+const rt = @import("../runtime/state.zig");
 /// S provides Representation, count, at, Builder, init, append, finish,
 /// discard; bounds and shape failures use the child's typed error E.
 pub fn Sequence(comptime child: anytype, comptime S: type, comptime D: type, comptime W: type, comptime E: type, comptime maximum: usize, comptime capacity_error: fn () E, comptime encode_capacity_error: fn () E) type {
@@ -43,7 +43,8 @@ pub fn Sequence(comptime child: anytype, comptime S: type, comptime D: type, com
             }
             fn complete(state: *rt.State, data: ?*anyopaque) rt.Step {
                 const frame: *@This() = @ptrCast(@alignCast(data.?));
-                const result = state.publish(frame.result);
+                state.publish(.ordinary);
+                const result = frame.result;
                 if (result != .success) return frame.fail(outcomes.castFailure(Decoded, result));
                 frame.items[frame.count] = result.success;
                 frame.count += 1;
@@ -67,11 +68,11 @@ pub fn Sequence(comptime child: anytype, comptime S: type, comptime D: type, com
             const input: *const Rep = @ptrCast(@alignCast(parent.program.value.borrowed));
             const count = S.count(input);
             if (count > maximum) return parent.adapterFinish(.{ .fail = capacity_error() });
-            const allocator = state.services.allocatorValue() orelse return parent.adapterFinish(.{ .die = outcomes.Defect.out_of_memory });
-            const frame = allocator.create(DecodeFrame) catch return parent.adapterFinish(.{ .die = outcomes.Defect.out_of_memory });
+            const allocator = state.services.workAllocator() orelse return parent.adapterFinish(.{ .die = outcomes.Defect.out_of_memory("sequence_codec decode requires R.memory and work_region") });
+            const frame = allocator.create(DecodeFrame) catch return parent.adapterFinish(.{ .die = outcomes.Defect.out_of_memory("sequence_codec decode frame allocation failed") });
             const items = allocator.alloc(A, count) catch {
                 allocator.destroy(frame);
-                return parent.adapterFinish(.{ .die = outcomes.Defect.out_of_memory });
+                return parent.adapterFinish(.{ .die = outcomes.Defect.out_of_memory("sequence_codec decode items allocation failed") });
             };
             frame.* = .{ .parent = parent, .allocator = allocator, .input = input, .items = items };
             return .{ .data = frame, .advance = DecodeFrame.advance };
@@ -97,7 +98,8 @@ pub fn Sequence(comptime child: anytype, comptime S: type, comptime D: type, com
             }
             fn complete(state: *rt.State, data: ?*anyopaque) rt.Step {
                 const frame: *@This() = @ptrCast(@alignCast(data.?));
-                var result = state.publish(frame.result);
+                state.publish(.ordinary);
+                var result = frame.result;
                 if (result != .success) return frame.fail(outcomes.castFailure(Rep, result));
                 const appended = S.append(frame.parent.env, &frame.builder, &result.success);
                 outcomes.discardPayload(&result.success);
@@ -125,15 +127,15 @@ pub fn Sequence(comptime child: anytype, comptime S: type, comptime D: type, com
             if (input.items.len > maximum) return parent.adapterFinish(.{ .fail = encode_capacity_error() });
             const initialized = S.init(parent.env, input.items.len);
             if (initialized != .success) return parent.adapterFinish(outcomes.castFailure(Rep, initialized));
-            const allocator = state.services.allocatorValue() orelse {
+            const allocator = state.services.workAllocator() orelse {
                 var builder = initialized.success;
                 S.discard(&builder);
-                return parent.adapterFinish(.{ .die = outcomes.Defect.out_of_memory });
+                return parent.adapterFinish(.{ .die = outcomes.Defect.out_of_memory("sequence_codec encode requires R.memory and work_region") });
             };
             const frame = allocator.create(EncodeFrame) catch {
                 var builder = initialized.success;
                 S.discard(&builder);
-                return parent.adapterFinish(.{ .die = outcomes.Defect.out_of_memory });
+                return parent.adapterFinish(.{ .die = outcomes.Defect.out_of_memory("sequence_codec encode frame allocation failed") });
             };
             frame.* = .{ .parent = parent, .allocator = allocator, .input = input, .builder = initialized.success };
             return .{ .data = frame, .advance = EncodeFrame.advance };

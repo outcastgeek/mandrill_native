@@ -2,12 +2,13 @@
 //! sole effectful boundary is an ordinary Effect; providers retain fencing and
 //! delivery authority. No activation resource is serialized by this module.
 const std = @import("std");
-const effects = @import("../effect.zig");
-const outcomes = @import("../outcome.zig");
+const effects = @import("../core/effect.zig");
+const outcomes = @import("../core/outcome.zig");
+const resources_core = @import("../core/resources.zig");
 const capabilities = @import("cluster_capabilities.zig");
 const resources = @import("entity_resource.zig");
-const deadlines = @import("../deadline.zig");
-const scopes = @import("../scope.zig");
+const deadlines = @import("../services/deadline.zig");
+const scopes = @import("../core/scope.zig");
 const inference = @import("../dsl/inference.zig");
 const ownership = @import("../dsl/ownership.zig");
 const roles = @import("../dsl/roles.zig");
@@ -49,7 +50,7 @@ fn Acquisition(comptime select: anytype) type {
     const E = Acquire.Error;
     const R = Acquire.Environment;
     return struct {
-        pub const Success = effects.ResourceValue(A);
+        pub const Success = resources_core.ResourceValue(A);
         pub const Error = E;
         pub const Environment = R;
         pub const activation_shape = struct {
@@ -60,23 +61,67 @@ fn Acquisition(comptime select: anytype) type {
             const C = @TypeOf(context);
             const Tail = @TypeOf(tail);
             const Out = Tail.Result;
-            const Unit = effects.Effect(void, E, R);
             const Captured = struct { context: C, tail: Tail, provider: *const Service };
-            return Acquire.acquireReleaseFactoryCapturedOwned(env, Captured{ .context = context, .tail = tail, .provider = select(env) }, struct {
-                fn start(stored: *const Captured, current: *const R) Acquire {
+            const rt_mod = @import("../runtime/state.zig");
+            const async_run = @import("../core/async_run.zig");
+            const alloc = effects.resolveWorkAllocator(R, env, rt_mod.services(R, env)) orelse {
+                return Out.die(outcomes.Defect.out_of_memory("missing work region allocator"));
+            };
+            const Node = struct {
+                header: rt_mod.DescriptionNode,
+                payload: Captured,
+
+                fn destroy(header: *rt_mod.DescriptionNode) void {
+                    const node: *@This() = @alignCast(@fieldParentPtr("header", header));
+                    header.allocator.destroy(node);
+                }
+
+                fn ready(current: *const R, val: Out.Value, state: *rt_mod.State) outcomes.Exit(Out.Success, E) {
+                    const node: *const @This() = @ptrCast(@alignCast(val.borrowed));
+                    const stored = &node.payload;
                     const valid = stored.context.check(current);
-                    if (valid != .success) return Acquire.fromOwnedOutcome(current, outcomes.castFailure(A, valid));
-                    return stored.provider.vtable.acquire(stored.provider.userdata, current, stored.context.token);
+                    if (valid != .success) return outcomes.castFailure(Out.Success, valid);
+
+                    state.protection += 1;
+                    var acq_eff = stored.provider.vtable.acquire(stored.provider.userdata, current, stored.context.token);
+                    defer acq_eff.deinit();
+                    const acq_exit = acq_eff.runWithState(current, state);
+                    state.protection -= 1;
+                    if (acq_exit != .success) return outcomes.castFailure(Out.Success, acq_exit);
+
+                    const value = acq_exit.success;
+                    var use_eff = stored.tail.call(Success{ .value = value }, stored.context, current);
+                    defer use_eff.deinit();
+                    const use_exit = use_eff.runWithState(current, state);
+
+                    state.protection += 1;
+                    const primary = use_exit.primaryOutcome();
+                    var rel_eff = stored.provider.vtable.release(stored.provider.userdata, current, value, primary);
+                    defer rel_eff.deinit();
+                    var rel_exit = rel_eff.runWithState(current, state);
+                    state.protection -= 1;
+
+                    if (rel_exit == .success) return use_exit;
+                    var cleanup = outcomes.CleanupStorage(E).init(effects.resolveCleanupAllocator(R, current, state.services));
+                    cleanup.appendExit(void, &rel_exit);
+                    return async_run.mergeCleanupIntoExit(Out.Success, E, use_exit, &cleanup);
                 }
-            }.start, struct {
-                fn use(stored: *const Captured, value: A, current: *const R) Out {
-                    return stored.tail.call(Success{ .value = value }, stored.context, current);
-                }
-            }.use, struct {
-                fn release(stored: *const Captured, value: A, primary: outcomes.PrimaryOutcome(E), current: *const R) Unit {
-                    return stored.provider.vtable.release(stored.provider.userdata, current, value, primary);
-                }
-            }.release);
+            };
+            const node = alloc.create(Node) catch return Out.die(outcomes.Defect.out_of_memory("out of memory"));
+            node.* = .{
+                .header = .{
+                    .previous = null,
+                    .allocator = alloc,
+                    .destroy = Node.destroy,
+                    .origin = .effect,
+                },
+                .payload = .{ .context = context, .tail = tail, .provider = select(env) },
+            };
+            return .{
+                .value = .{ .borrowed = @ptrCast(node) },
+                .ready = Node.ready,
+                .ownership = &node.header,
+            };
         }
     };
 }
@@ -229,7 +274,7 @@ fn Branch(comptime P: type, comptime L: type, comptime N: type) type {
 pub fn containsResource(comptime T: type) bool {
     return switch (@typeInfo(T)) {
         .@"struct" => |s| blk: {
-            if (@hasDecl(T, "AlreadyOwnedResource") and T == effects.ResourceValue(T.AlreadyOwnedResource)) break :blk true;
+            if (@hasDecl(T, "AlreadyOwnedResource") and T == resources_core.ResourceValue(T.AlreadyOwnedResource)) break :blk true;
             inline for (s.field_types) |Field| if (containsResource(Field)) break :blk true;
             break :blk false;
         },
@@ -264,7 +309,7 @@ pub fn run(env: anytype, capture: anytype, plan: anytype, comptime supplied: any
     const Stored = struct { inputs: ownership.Capture(C), plan: ownership.Capture(P) };
     const Context = struct {
         allocator: std.mem.Allocator,
-        scope: *scopes.Scope(E),
+        scope: *resources_core.ScopeFor(E, R),
         stored: *const Stored,
         token: capabilities.Token,
         fence: capabilities.Fence,
@@ -291,12 +336,13 @@ pub fn run(env: anytype, capture: anytype, plan: anytype, comptime supplied: any
     };
     const Acquire = effects.Effect(*Context, E, R);
     return Out.scopedCaptured(env, ownership.Capture(Stored){ .value = .{ .inputs = .{ .value = capture }, .plan = .{ .value = plan } } }, struct {
-        fn body(stored: *const ownership.Capture(Stored), scope: *scopes.Scope(E), current: *const R) Out {
-            const Inputs = struct { stored: *const Stored, scope: *scopes.Scope(E) };
+        fn body(stored: *const ownership.Capture(Stored), scope: *resources_core.ScopeFor(E, R), current: *const R) Out {
+            const Inputs = struct { stored: *const Stored, scope: *resources_core.ScopeFor(E, R) };
             var acquisition = Acquire.fromOwned(current, Inputs{ .stored = &stored.value, .scope = scope }, struct {
                 fn allocate(input: *const Inputs, latest: *const R) outcomes.Exit(*Context, E) {
-                    const ctx = latest.allocator.create(Context) catch return .{ .die = outcomes.Defect.out_of_memory };
-                    ctx.* = .{ .allocator = latest.allocator, .scope = input.scope, .stored = input.stored, .token = roles.get("token", supplied)(&input.stored.inputs.value, latest), .fence = roles.get("fence", supplied)(&input.stored.inputs.value, latest) };
+                    const alloc = effects.resolveWorkAllocator(R, latest, .{}) orelse return .{ .die = outcomes.Defect.out_of_memory("out of memory") };
+                    const ctx = alloc.create(Context) catch return .{ .die = outcomes.Defect.out_of_memory("out of memory") };
+                    ctx.* = .{ .allocator = alloc, .scope = input.scope, .stored = input.stored, .token = roles.get("token", supplied)(&input.stored.inputs.value, latest), .fence = roles.get("fence", supplied)(&input.stored.inputs.value, latest) };
                     return .{ .success = ctx };
                 }
             }.allocate);

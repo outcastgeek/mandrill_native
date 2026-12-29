@@ -1,18 +1,13 @@
-const std = @import("std");
 const fx = @import("effect");
 const p = fx.dsl.program;
 const E = enum { expected };
-const R = struct { allocator: std.mem.Allocator, io: std.Io };
-const P = fx.Effect(u32, E, R);
-fn first(_: *const R) P {
-    return P.succeed(1);
+const R = void;
+fn ok(_: anytype) fx.Exit(u32, E) {
+    return .{ .success = 1 };
 }
-fn next(value: *const u32, _: *const R) P {
-    return P.succeed(value.* + 1);
-}
-fn always(_: *const R) bool {
-    return true;
-}
+const Prog = p.compile(void, E, R, .{
+    p.native("answer", .{ .run = ok }),
+});
 pub fn main() void {
-    _ = p.build(E, R, .{p.branch("answer", .{}, always, first, first)});
+    _ = Prog;
 }

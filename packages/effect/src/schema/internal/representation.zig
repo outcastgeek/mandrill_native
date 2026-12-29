@@ -1,7 +1,7 @@
 //! Encoded-shape metadata attached to codecs rather than inferred from Zig
 //! application types. Only known built-in codecs get built-in witnesses.
 const std = @import("std");
-const outcomes = @import("../../outcome.zig");
+const outcomes = @import("../../core/outcome.zig");
 const ast = @import("../schema_ast.zig");
 const json = @import("../json_codec.zig");
 const Issue = @import("../schema_issue.zig").Issue;
@@ -97,7 +97,7 @@ pub fn Nullable(comptime child: anytype) type {
             if (value.*) |*present| return child.writeJson(present, writer);
             const absent: std.json.Value = .null;
             writer.json(&absent) catch |problem| {
-                if (problem == error.OutOfMemory) return .{ .die = outcomes.Defect.out_of_memory };
+                if (problem == error.OutOfMemory) return .{ .die = outcomes.Defect.out_of_memory("nullable JSON write allocation failed") };
                 var failure = Issue.pure(.encode, if (problem == error.DepthLimit) .depth_limit else .size_limit);
                 failure.detail = writer.resource_failure;
                 return .{ .fail = failure };

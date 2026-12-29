@@ -1,53 +1,94 @@
 //! Owning JSON document used by alternatives and representation-preserving codecs.
 const std = @import("std");
-const outcomes = @import("../outcome.zig");
-/// Independent deep-copied JSON tree. Its arena owns all keys, tokens, strings and containers; deinit invalidates views.
+const outcomes = @import("../core/outcome.zig");
+const structural = @import("internal/structural.zig");
+/// Independent deep-copied JSON tree. Its allocator owns all keys, tokens, strings and containers; deinit frees every node recursively.
 pub const Owned = struct {
     /// Exit/Result cleanup owns this value; release it once or clone it for an independent observation.
     pub const effect_owned_payload = true;
-    /// Root borrowed through this owner’s arena lifetime.
+    pub const effect_output_owner_witness = true;
+    /// Root owned through this owner's allocator lifetime.
     value: std.json.Value,
-    /// Owns every descendant allocation, including keys and lexical number bytes.
-    arena: *std.heap.ArenaAllocator,
-    /// Originating allocator for destroying the arena itself.
+    /// Regional allocator for all descendant allocations.
     allocator: std.mem.Allocator,
-    /// Deep-copy a borrowed DOM using env.allocator for the arena and its storage; release the returned owner once.
+    /// Deep-copy a borrowed DOM using `R.memory`'s work allocator; release the returned owner once.
     pub fn copy(env: anytype, input: *const std.json.Value) error{OutOfMemory}!Owned {
-        const arena = try env.allocator.create(std.heap.ArenaAllocator);
-        arena.* = .init(env.allocator);
-        errdefer {
-            arena.deinit();
-            env.allocator.destroy(arena);
-        }
-        return .{ .value = try copyValue(arena.allocator(), input.*), .arena = arena, .allocator = env.allocator };
+        const alloc = structural.workAllocator(env) orelse return error.OutOfMemory;
+        return copyFrom(alloc, input);
     }
-    /// Destroy the document arena and its allocation with the originating allocator.
+    /// Deep-copy a borrowed DOM using an explicit regional allocator; release the returned owner once.
+    pub fn copyFrom(allocator: std.mem.Allocator, input: *const std.json.Value) error{OutOfMemory}!Owned {
+        return .{ .value = try copyValue(allocator, input.*), .allocator = allocator };
+    }
+    /// Recursively free the document tree with its originating allocator.
     pub fn deinit(self: *Owned) void {
-        self.arena.deinit();
-        self.allocator.destroy(self.arena);
+        freeValue(self.allocator, self.value);
         self.* = undefined;
     }
-    /// Deep-copy this document into a new independent arena; the source survives allocation failure.
+    /// Deep-copy this document into an independent copy; the source survives allocation failure.
     pub fn clone(self: *const Owned) error{OutOfMemory}!Owned {
-        const Env = struct { allocator: std.mem.Allocator };
-        return copy(&Env{ .allocator = self.allocator }, &self.value);
+        return copyFrom(self.allocator, &self.value);
     }
 };
-/// Deep-copy JSON keys, strings/tokens and containers into an existing arena/scratch allocator.
-/// This returns no owner; the caller owns that allocation scope and releases partial allocations on failure.
+/// Recursively free a JSON value previously created by `copyValue` or structural encoding with `allocator`.
+pub fn freeValue(allocator: std.mem.Allocator, input: std.json.Value) void {
+    switch (input) {
+        .string => |text| allocator.free(text),
+        .number_string => |text| allocator.free(text),
+        .array => |array| {
+            for (array.items) |item| freeValue(allocator, item);
+            var owned = array;
+            owned.deinit();
+        },
+        .object => |object| {
+            var owned = object;
+            var iterator = owned.iterator();
+            while (iterator.next()) |item| {
+                allocator.free(item.key_ptr.*);
+                freeValue(allocator, item.value_ptr.*);
+            }
+            owned.deinit(allocator);
+        },
+        else => {},
+    }
+}
+/// Deep-copy JSON keys, strings/tokens and containers into `allocator`.
+/// Partial allocations are freed on failure.
 pub fn copyValue(allocator: std.mem.Allocator, input: std.json.Value) error{OutOfMemory}!std.json.Value {
     return switch (input) {
         .string => |text| .{ .string = try allocator.dupe(u8, text) },
         .number_string => |text| .{ .number_string = try allocator.dupe(u8, text) },
         .array => |array| blk: {
             var result = std.json.Array.init(allocator);
-            for (array.items) |item| try result.append(try copyValue(allocator, item));
+            errdefer {
+                for (result.items) |item| freeValue(allocator, item);
+                result.deinit();
+            }
+            for (array.items) |item| {
+                const copied = try copyValue(allocator, item);
+                errdefer freeValue(allocator, copied);
+                try result.append(copied);
+            }
             break :blk .{ .array = result };
         },
         .object => |object| blk: {
             var result: std.json.ObjectMap = .{};
+            errdefer {
+                var iter = result.iterator();
+                while (iter.next()) |item| {
+                    allocator.free(item.key_ptr.*);
+                    freeValue(allocator, item.value_ptr.*);
+                }
+                result.deinit(allocator);
+            }
             var iterator = object.iterator();
-            while (iterator.next()) |item| try result.put(allocator, try allocator.dupe(u8, item.key_ptr.*), try copyValue(allocator, item.value_ptr.*));
+            while (iterator.next()) |item| {
+                const key = try allocator.dupe(u8, item.key_ptr.*);
+                errdefer allocator.free(key);
+                const val = try copyValue(allocator, item.value_ptr.*);
+                errdefer freeValue(allocator, val);
+                try result.put(allocator, key, val);
+            }
             break :blk .{ .object = result };
         },
         else => input,

@@ -1,12 +1,14 @@
 //! Transport-independent unary server execution. Session providers retain
 //! control of receiving, sending, cancellation and their own I/O engine.
 const std = @import("std");
-const outcomes = @import("../outcome.zig");
-const effects = @import("../effect.zig");
+const outcomes = @import("../core/outcome.zig");
+const effects = @import("../core/effect.zig");
+const diagnostics = @import("../runtime/diagnostics.zig");
 const transport = @import("session.zig");
 const wire = @import("wire_codec.zig");
 const dispatch = @import("internal/dispatch.zig");
-const Semaphore = @import("../semaphore.zig").Semaphore;
+const semaphore_mod = @import("../primitives/semaphore.zig");
+const Semaphore = semaphore_mod.Semaphore;
 
 /// Specialize a unary RPC server for a closed protocol and caller environment.
 /// Parameters:
@@ -101,9 +103,9 @@ pub fn BoundedServer(
         /// Typed result channel described by `Base.Result`.
         pub const Result = Base.Result;
 
-        fn admissionFailure(problem: @import("../semaphore.zig").Error) Failure {
+        fn admissionFailure(problem: semaphore_mod.SemaphoreError) Failure {
             return switch (problem) {
-                .shutdown => .{ .session = .disconnected },
+                .closed => .{ .session = .disconnected },
                 .invalid_capacity, .invalid_release => .{ .session = .invalid_configuration },
             };
         }
@@ -156,9 +158,12 @@ pub fn EncodedServer(
 ) type {
     const R = Dispatcher.Environment;
     comptime {
-        if (!@hasField(R, "allocator") or @FieldType(R, "allocator") != std.mem.Allocator or
-            !@hasField(R, "io") or @FieldType(R, "io") != std.Io)
-            @compileError("RPC server requires allocator and io in R");
+        if (@hasField(R, "allocator"))
+            @compileError(diagnostics.allocator_removed);
+        if (!effects.hasMemoryCapability(R))
+            @compileError(diagnostics.memory_field);
+        if (!@hasField(R, "io"))
+            @compileError(diagnostics.io_field);
     }
     const Session = transport.Session(R, ProviderError);
     return struct {

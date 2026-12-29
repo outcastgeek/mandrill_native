@@ -1,7 +1,7 @@
 //! Transport-neutral event history contracts. Notifications can wake readers;
 //! this journal and its cursors remain the authority for committed progress.
-const outcomes = @import("../outcome.zig");
-const effects = @import("../effect.zig");
+const outcomes = @import("../core/outcome.zig");
+const effects = @import("../core/effect.zig");
 const EventError = @import("event_log_error.zig").Error;
 
 /// Owned bytes buffer paired with its allocator; release it with `deinit`.
@@ -40,8 +40,8 @@ pub const Entry = struct {
     /// borrowed fields retain their original lifetime.
     /// Parameters:
     /// - `self: *const @This()`: Borrowed receiver; the caller keeps the referenced object alive through this call, and this pointer cannot mutate it.
-    /// Returns (`error{OutOfMemory}!@This()`): copied value on success; `OutOfMemory` if owned storage could not be cloned. The source remains valid.
-    pub fn clone(self: *const @This()) error{OutOfMemory}!@This() {
+    /// Returns (`outcomes.CloneError!@This()`): copied value on success; error if owned storage could not be cloned. The source remains valid.
+    pub fn clone(self: *const @This()) outcomes.CloneError!@This() {
         var tag = try self.tag.clone();
         errdefer tag.deinit();
         var event_id = try self.event_id.clone();
@@ -89,8 +89,8 @@ pub const ReadPage = struct {
     /// borrowed fields retain their original lifetime.
     /// Parameters:
     /// - `self: *const @This()`: Borrowed receiver; the caller keeps the referenced object alive through this call, and this pointer cannot mutate it.
-    /// Returns (`error{OutOfMemory}!@This()`): copied value on success; `OutOfMemory` if owned storage could not be cloned. The source remains valid.
-    pub fn clone(self: *const @This()) error{OutOfMemory}!@This() {
+    /// Returns (`outcomes.CloneError!@This()`): copied value on success; error if owned storage could not be cloned. The source remains valid.
+    pub fn clone(self: *const @This()) outcomes.CloneError!@This() {
         return .{ .entries = try self.entries.clone(), .next = self.next, .more = self.more };
     }
 };

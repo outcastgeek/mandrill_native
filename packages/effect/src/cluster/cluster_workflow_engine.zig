@@ -2,9 +2,9 @@
 //! reply protocol. Workflow progress remains with the selected WorkflowEngine;
 //! this composition introduces no journal or storage provider of its own.
 const std = @import("std");
-const effects = @import("../effect.zig");
-const outcomes = @import("../outcome.zig");
-const deadlines = @import("../deadline.zig");
+const effects = @import("../core/effect.zig");
+const outcomes = @import("../core/outcome.zig");
+const deadlines = @import("../services/deadline.zig");
 const cluster_types = @import("cluster_types.zig");
 const message_store = @import("message_store.zig");
 const workflow_types = @import("../workflow/workflow_types.zig");
@@ -205,9 +205,9 @@ pub fn ClusterWorkflowEngine(
     comptime {
         if (group.len == 0 or !std.unicode.utf8ValidateSlice(group) or version == 0)
             @compileError("cluster workflow identity requires a nonempty group and version");
-        if (!@hasField(R, "allocator") or @FieldType(R, "allocator") != std.mem.Allocator or
+        if (!effects.hasMemoryCapability(R) or
             !@hasField(R, "io") or @FieldType(R, "io") != std.Io)
-            @compileError("ClusterWorkflowEngine requires allocator and io in R");
+            @compileError("ClusterWorkflowEngine requires sealed R.memory and io in R");
         if (!@hasDecl(Codec, "encodeCommand") or !@hasDecl(Codec, "decodeCommand") or
             !@hasDecl(Codec, "encodeOutcome") or !@hasDecl(Codec, "decodeOutcome"))
             @compileError("cluster workflow codec must encode commands and full typed outcomes");
@@ -343,7 +343,7 @@ pub fn ClusterWorkflowEngine(
                             const decoded_outcome = Codec.decodeOutcome(bytes.items, supplied);
                             break :blk switch (decoded_outcome) {
                                 .success => |value| Send.fromOwnedSuccess(supplied, .{ .completed = value }),
-                                else => Send.fromOwnedOutcome(supplied, outcomes.mapError(Error, outcomes.castFailure(Exchange, decoded_outcome), supplied.allocator, codecError)),
+                                else => Send.fromOwnedOutcome(supplied, outcomes.mapError(Exchange, CodecError, Error, effects.recastFailureExit(Exchange, CodecError, decoded_outcome), codecError)),
                             };
                         },
                         .pending => Send.fromOwnedSuccess(supplied, if (state.* == .possibly_accepted) .uncertain else .accepted),
@@ -389,7 +389,7 @@ pub fn ClusterWorkflowEngine(
             const encoded = Codec.encodeCommand(&command, env);
             const bytes = switch (encoded) {
                 .success => |value| value,
-                else => return Send.fromOwnedOutcome(env, outcomes.mapError(Error, outcomes.castFailure(Exchange, encoded), env.allocator, codecError)),
+                else => return Send.fromOwnedOutcome(env, outcomes.mapError(Exchange, CodecError, Error, effects.recastFailureExit(Exchange, CodecError, encoded), codecError)),
             };
             const capture: SubmissionOwner = .{ .bytes = bytes, .located = located };
             const store = select_store(env);
@@ -435,7 +435,7 @@ pub fn ClusterWorkflowEngine(
             owned.deinit();
             const bytes = switch (encoded) {
                 .success => |value| value,
-                else => return Complete.fromOwnedOutcome(env, outcomes.mapError(Error, outcomes.castFailure(message_store.Completion, encoded), env.allocator, codecError)),
+                else => return Complete.fromOwnedOutcome(env, outcomes.mapError(message_store.Completion, CodecError, Error, effects.recastFailureExit(message_store.Completion, CodecError, encoded), codecError)),
             };
             const store = select_store(env);
             const capture: CompletionOwner = .{ .bytes = bytes, .claim = claim.* };
@@ -462,7 +462,7 @@ pub fn ClusterWorkflowEngine(
                     const decoded = Codec.decodeCommand(claim.encoded_request.items, env);
                     const command = switch (decoded) {
                         .success => |value| value,
-                        else => return Complete.fromOwnedOutcome(env, outcomes.mapError(Error, outcomes.castFailure(message_store.Completion, decoded), env.allocator, codecError)),
+                        else => return Complete.fromOwnedOutcome(env, outcomes.mapError(message_store.Completion, CodecError, Error, effects.recastFailureExit(message_store.Completion, CodecError, decoded), codecError)),
                     };
                     const located = switch (address(&command)) {
                         .ok => |value| value,

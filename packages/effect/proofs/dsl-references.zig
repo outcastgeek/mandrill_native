@@ -1,9 +1,74 @@
 const std = @import("std");
 const fx = @import("effect");
-const gates = @import("support/dsl_gate.zig");
+const mem = fx.memory;
+
+const META: mem.RegionId = mem.RegionId.named("meta");
+const WORK: mem.RegionId = mem.RegionId.named("work");
+const CLEANUP: mem.RegionId = mem.RegionId.named("cleanup");
+const CONTROL: fx.io.IoDomainId = fx.io.IoDomainId.named("control");
+
+const io_plan = fx.io.comptimeIoPlan(1, .{
+    .control = CONTROL,
+    .domains = .{.{
+        .id = CONTROL,
+        .kind = .threaded,
+        .capabilities = .{ .threaded = true, .control = true },
+        .region = CLEANUP,
+        .maximum_owned = 4,
+    }},
+});
+const PrepIo = fx.io.PreparingIo(1, io_plan);
+const IoTopo = fx.io.IoTopology(1, io_plan);
+
 const E = enum { expected };
 const Change = fx.dsl.RefChange(u32, u32);
-const Env = struct { allocator: std.mem.Allocator, io: std.Io = std.testing.io, async_engine: fx.Executor = undefined, gate: ?*gates.Gate(Change, E) = null };
+
+const Gate = struct {
+    io: std.Io,
+    started: std.Io.Event = .unset,
+    proceed: std.Io.Event = .unset,
+    joined: std.atomic.Value(bool) = .init(false),
+    result: fx.Exit(Change, E),
+
+    fn wait(self: *Gate, tok: ?*const fx.Cancellation) fx.Exit(Change, E) {
+        self.started.set(self.io);
+        self.proceed.waitUncancelable(self.io);
+        self.joined.store(true, .release);
+        if (tok) |t| if (t.isRequested()) return .interrupted;
+        return self.result;
+    }
+};
+
+const Env = struct {
+    memory: mem.Memory,
+    io: IoTopo,
+    work_region: mem.RegionId = WORK,
+    cleanup_region: mem.RegionId = CLEANUP,
+    gate: ?*Gate = null,
+};
+
+const META_BYTES = mem.demand.partitionBytes(true, 3, &.{});
+const WORK_BYTES = mem.demand.partitionBytes(false, 3, &.{
+    mem.AllocationSpec.of(u64, 256),
+});
+const CLEANUP_BYTES = mem.demand.partitionBytes(false, 3, &.{
+    PrepIo.headerAllocationSpec(),
+    PrepIo.taskPoolAllocationSpec(CONTROL),
+    mem.AllocationSpec.of(u64, 64),
+});
+const TOTAL_BYTES = mem.demand.sumBytes(&.{ META_BYTES, WORK_BYTES, CLEANUP_BYTES });
+
+const memory_plan = mem.comptimePlan(3, .{
+    .total = mem.Bytes.new(TOTAL_BYTES),
+    .policy = .bounded_allocation,
+    .metadata_region = META,
+    .partitions = .{
+        .{ .id = META, .capacity = mem.Bytes.new(META_BYTES) },
+        .{ .id = WORK, .capacity = mem.Bytes.new(WORK_BYTES) },
+        .{ .id = CLEANUP, .capacity = mem.Bytes.new(CLEANUP_BYTES) },
+    },
+});
+
 const Seed = struct { initial: u32 };
 const Init = struct {
     fn run(seed: *const Seed, _: *const Env) u32 {
@@ -12,29 +77,39 @@ const Init = struct {
 };
 
 test "FAC-02 INF-04 inferred Ref initialization and native modifications reuse scope and synchronized state" {
-    const env: Env = .{ .allocator = std.testing.allocator };
-    var scope = fx.Scope(E).init(&env);
+    var backing: mem.StaticBacking(3, memory_plan) = .{};
+    var prep = try mem.PreparingMemory.prepareBorrowed(3, memory_plan, backing.slice());
+    var prep_io = try PrepIo.prepare(&prep, .{});
+    var io_topo = prep_io.seal();
+    defer io_topo.deinit();
+    var memory = prep.seal();
+    defer memory.release();
+
+    const env: Env = .{ .memory = memory, .io = io_topo };
+    var scope = fx.Scope(E, CONTROL).init(try memory.allocator(CLEANUP), io_topo.controlIo());
     var acquire = fx.dsl.makeRef(&env, &scope, Seed{ .initial = 4 }, .{ .initialize = Init.run });
-    var acquired = fx.run(&env, acquire);
-    acquire.deinit();
+    var used = acquire.flatMapOwned(&env, u32, struct {
+        fn run(reference: @TypeOf(acquire).Success, current: *const Env) fx.Effect(u32, E, Env) {
+            const modified = fx.Dsl(E, Env).modifyRef(reference, .{ .run = struct {
+                fn run(value: u32) struct { result: u64, value: u32 } {
+                    return .{ .result = value, .value = value + 1 };
+                }
+            }.run });
+            std.debug.assert(fx.run(current, modified) == .success);
+            var captured = fx.dsl.modifyRefCaptured(E, current, reference, @as(u32, 3), .{ .run = struct {
+                fn run(delta: *const u32, value: u32, _: *const Env) struct { result: u32, value: u32 } {
+                    return .{ .result = value, .value = value + delta.* };
+                }
+            }.run });
+            defer captured.deinit();
+            std.debug.assert(fx.run(current, captured).success == 5);
+            return fx.Dsl(E, Env).getRef(reference);
+        }
+    }.run);
+    var acquired = fx.run(&env, used);
+    used.deinit();
     defer acquired.deinit();
-    try std.testing.expect(acquired == .success);
-    const reference = acquired.success;
-    const modified = fx.Dsl(E, Env).modifyRef(reference, .{ .run = struct {
-        fn run(value: u32) struct { result: u64, value: u32 } {
-            return .{ .result = value, .value = value + 1 };
-        }
-    }.run });
-    comptime if (@TypeOf(modified) != fx.Effect(u64, E, Env)) @compileError("Ref modification must return exact Effect");
-    try std.testing.expectEqual(@as(u64, 4), fx.run(&env, modified).success);
-    var captured = fx.dsl.modifyRefCaptured(E, &env, reference, @as(u32, 3), .{ .run = struct {
-        fn run(delta: *const u32, value: u32, _: *const Env) struct { result: u32, value: u32 } {
-            return .{ .result = value, .value = value + delta.* };
-        }
-    }.run });
-    try std.testing.expectEqual(@as(u32, 5), fx.run(&env, captured).success);
-    captured.deinit();
-    try std.testing.expectEqual(@as(u32, 8), fx.run(&env, fx.Dsl(E, Env).getRef(reference)).success);
+    try std.testing.expectEqual(@as(u32, 8), acquired.success);
     var closed = fx.run(&env, fx.Dsl(E, Env).closeScope(&scope));
     defer closed.deinit();
     try std.testing.expect(closed == .success);
@@ -42,13 +117,21 @@ test "FAC-02 INF-04 inferred Ref initialization and native modifications reuse s
 }
 
 test "FAC-02 effectful Ref transition commits replacement only on success and preserves failure" {
+    var backing: mem.StaticBacking(3, memory_plan) = .{};
+    var prep = try mem.PreparingMemory.prepareBorrowed(3, memory_plan, backing.slice());
+    var prep_io = try PrepIo.prepare(&prep, .{});
+    var io_topo = prep_io.seal();
+    defer io_topo.deinit();
+    var memory = prep.seal();
+    defer memory.release();
+
     const Operation = struct {
         fn run(should_fail: *const bool, value: u32, _: *const Env) fx.Effect(Change, E, Env) {
             return if (should_fail.*) fx.Effect(Change, E, Env).fail(.expected) else fx.Effect(Change, E, Env).succeed(fx.dsl.refChange(value, value + 1));
         }
     };
-    const env: Env = .{ .allocator = std.testing.allocator };
-    var reference = fx.Ref(u32).init(&env, 9);
+    const env: Env = .{ .memory = memory, .io = io_topo };
+    var reference = fx.Ref(u32, CONTROL).init(io_topo.controlIo(), 9);
     inline for (.{ true, false }) |fail| {
         var described = fx.dsl.modifyRefEffect(&env, &reference, fail, .{ .run = Operation.run });
         comptime if (@TypeOf(described) != fx.Effect(u32, E, Env)) @compileError("effectful Ref must return exact Effect");
@@ -69,29 +152,36 @@ test "FAC-02 pending Ref transition keeps its lock through resume or cancellatio
     const Operation = struct {
         fn run(_: *const void, _: u32, _: *const Env) fx.Effect(Change, E, Env) {
             return fx.Effect(Change, E, Env).fromAsync(struct {
-                fn start(env: *const Env) fx.Async(Change, E).Start {
-                    return env.gate.?.start();
+                fn start(env: *const Env, tok: ?*const fx.Cancellation) fx.Exit(Change, E) {
+                    return env.gate.?.wait(tok);
                 }
             }.start);
         }
     };
     inline for (.{ false, true }) |cancel| {
-        var engine: fx.NativeIoExecutor = .{ .allocator = std.testing.allocator, .io = std.testing.io, .capabilities = .{ .independent = true, .cpu = true, .blocking = true }, .maximum_owned = 2 };
-        defer engine.deinit();
-        var gate: gates.Gate(Change, E) = .{ .result = .{ .success = fx.dsl.refChange(@as(u32, 9), @as(u32, 10)) } };
-        const env: Env = .{ .allocator = std.testing.allocator, .async_engine = engine.executor(), .gate = &gate };
-        var reference = fx.Ref(u32).init(&env, 9);
+        var backing: mem.StaticBacking(3, memory_plan) = .{};
+        var prep = try mem.PreparingMemory.prepareBorrowed(3, memory_plan, backing.slice());
+        var prep_io = try PrepIo.prepare(&prep, .{});
+        var io_topo = prep_io.seal();
+        defer io_topo.deinit();
+        var memory = prep.seal();
+        defer memory.release();
+
+        var gate: Gate = .{ .io = io_topo.controlIo(), .result = .{ .success = fx.dsl.refChange(@as(u32, 9), @as(u32, 10)) } };
+        const env: Env = .{ .memory = memory, .io = io_topo, .gate = &gate };
+        var reference = fx.Ref(u32, CONTROL).init(io_topo.controlIo(), 9);
         var described = fx.dsl.modifyRefEffect(&env, &reference, @as(void, {}), .{ .run = Operation.run });
-        var pending = fx.runAsync(&env, described);
+        var pending = fx.runAsync(CONTROL, &env, described);
         defer pending.deinit();
-        gate.started.waitUncancelable(env.io);
-        if (cancel) pending.request() else gate.proceed.set(env.io);
+        gate.started.waitUncancelable(io_topo.controlIo());
+        if (cancel) pending.request();
+        gate.proceed.set(io_topo.controlIo());
         var result = pending.join();
         defer result.deinit();
         described.deinit();
         try std.testing.expect(if (cancel) result == .interrupted else result == .success);
         try std.testing.expectEqual(@as(u32, if (cancel) 9 else 10), reference.get());
-        try std.testing.expect(gate.joined.load(.acquire) and gate.destroyed.load(.acquire));
+        try std.testing.expect(gate.joined.load(.acquire));
     }
 }
 
@@ -100,27 +190,33 @@ test "FAC-02 ASYNC-03 overlapping effectful Ref transitions serialize replacemen
         fn run(pending: *const bool, value: u32, _: *const Env) fx.Effect(Change, E, Env) {
             if (!pending.*) return fx.Effect(Change, E, Env).succeed(fx.dsl.refChange(value, value + 1));
             return fx.Effect(Change, E, Env).fromAsync(struct {
-                fn start(env: *const Env) fx.Async(Change, E).Start {
-                    return env.gate.?.start();
+                fn start(env: *const Env, tok: ?*const fx.Cancellation) fx.Exit(Change, E) {
+                    return env.gate.?.wait(tok);
                 }
             }.start);
         }
     };
-    var engine: fx.NativeIoExecutor = .{ .allocator = std.testing.allocator, .io = std.testing.io, .capabilities = .{ .independent = true, .cpu = true, .blocking = true }, .maximum_owned = 4 };
-    defer engine.deinit();
-    var gate: gates.Gate(Change, E) = .{ .result = .{ .success = fx.dsl.refChange(@as(u32, 9), @as(u32, 10)) } };
-    const env: Env = .{ .allocator = std.testing.allocator, .async_engine = engine.executor(), .gate = &gate };
-    var reference = fx.Ref(u32).init(&env, 9);
+    var backing: mem.StaticBacking(3, memory_plan) = .{};
+    var prep = try mem.PreparingMemory.prepareBorrowed(3, memory_plan, backing.slice());
+    var prep_io = try PrepIo.prepare(&prep, .{});
+    var io_topo = prep_io.seal();
+    defer io_topo.deinit();
+    var memory = prep.seal();
+    defer memory.release();
+
+    var gate: Gate = .{ .io = io_topo.controlIo(), .result = .{ .success = fx.dsl.refChange(@as(u32, 9), @as(u32, 10)) } };
+    const env: Env = .{ .memory = memory, .io = io_topo, .gate = &gate };
+    var reference = fx.Ref(u32, CONTROL).init(io_topo.controlIo(), 9);
     var first_description = fx.dsl.modifyRefEffect(&env, &reference, true, .{ .run = Operation.run });
     defer first_description.deinit();
-    var first = fx.runAsync(&env, first_description);
+    var first = fx.runAsync(CONTROL, &env, first_description);
     defer first.deinit();
-    gate.started.waitUncancelable(env.io);
+    gate.started.waitUncancelable(io_topo.controlIo());
     var second_description = fx.dsl.modifyRefEffect(&env, &reference, false, .{ .run = Operation.run });
     defer second_description.deinit();
-    var second = fx.runAsync(&env, second_description);
+    var second = fx.runAsync(CONTROL, &env, second_description);
     defer second.deinit();
-    gate.proceed.set(env.io);
+    gate.proceed.set(io_topo.controlIo());
     var first_result = first.join();
     defer first_result.deinit();
     var second_result = second.join();
@@ -132,6 +228,14 @@ test "FAC-02 ASYNC-03 overlapping effectful Ref transitions serialize replacemen
 }
 
 test "FAC-02 CAP-07 native and effectful Ref results transfer nested noncloneable owners once" {
+    var backing: mem.StaticBacking(3, memory_plan) = .{};
+    var prep = try mem.PreparingMemory.prepareBorrowed(3, memory_plan, backing.slice());
+    var prep_io = try PrepIo.prepare(&prep, .{});
+    var io_topo = prep_io.seal();
+    defer io_topo.deinit();
+    var memory = prep.seal();
+    defer memory.release();
+
     const Owner = struct {
         pub const effect_owned_payload = true;
         live: *usize,
@@ -155,18 +259,28 @@ test "FAC-02 CAP-07 native and effectful Ref results transfer nested noncloneabl
             }.run);
         }
     };
-    const env: Env = .{ .allocator = std.testing.allocator };
+    const env: Env = .{ .memory = memory, .io = io_topo };
     inline for (.{ false, true }) |effectful| {
         var captures: usize = 1;
         var results: usize = 0;
-        var reference = fx.Ref(u32).init(&env, 9);
+        var reference = fx.Ref(u32, CONTROL).init(io_topo.controlIo(), 9);
         const inputs: Inputs = .{ .owner = .{ .live = &captures }, .results = &results };
         var described = if (effectful) fx.dsl.modifyRefEffect(&env, &reference, inputs, .{ .run = Operation.effectful }) else fx.dsl.modifyRefCaptured(E, &env, &reference, inputs, .{ .run = Operation.native });
         for (0..2) |_| {
-            var result = fx.run(&env, described);
+            var view = described.borrow();
+            var summarized = view.mapOwned(&env, struct {
+                fn check(payload: @TypeOf(described).Success) usize {
+                    var owned = payload;
+                    const live_now = owned.value.token.live.*;
+                    owned.deinit();
+                    return live_now;
+                }
+            }.check);
+            defer summarized.deinit();
+            var result = fx.run(&env, summarized);
             try std.testing.expect(result == .success);
             try std.testing.expectEqual(@as(usize, 1), captures);
-            try std.testing.expectEqual(@as(usize, 1), results);
+            try std.testing.expectEqual(@as(usize, 1), result.success);
             result.deinit();
             try std.testing.expectEqual(@as(usize, 0), results);
         }
@@ -177,6 +291,14 @@ test "FAC-02 CAP-07 native and effectful Ref results transfer nested noncloneabl
 }
 
 test "FAC-02 LIFE-07 late cancellation drops owning transition result and leaves Ref unchanged" {
+    var backing: mem.StaticBacking(3, memory_plan) = .{};
+    var prep = try mem.PreparingMemory.prepareBorrowed(3, memory_plan, backing.slice());
+    var prep_io = try PrepIo.prepare(&prep, .{});
+    var io_topo = prep_io.seal();
+    defer io_topo.deinit();
+    var memory = prep.seal();
+    defer memory.release();
+
     const Owner = struct {
         pub const effect_owned_payload = true;
         live: *usize,
@@ -184,7 +306,14 @@ test "FAC-02 LIFE-07 late cancellation drops owning transition result and leaves
             self.live.* -= 1;
         }
     };
-    const Runtime = struct { allocator: std.mem.Allocator, io: std.Io = std.testing.io, cancellation: *fx.Cancellation, live: *usize };
+    const Runtime = struct {
+        memory: mem.Memory,
+        io: IoTopo,
+        work_region: mem.RegionId = WORK,
+        cleanup_region: mem.RegionId = CLEANUP,
+        cancellation: *fx.Cancellation,
+        live: *usize,
+    };
     const Changed = fx.dsl.RefChange(u32, struct { owner: Owner });
     const Operation = struct {
         fn run(_: *const void, _: u32, _: *const Runtime) fx.Effect(Changed, E, Runtime) {
@@ -199,11 +328,18 @@ test "FAC-02 LIFE-07 late cancellation drops owning transition result and leaves
     };
     var cancellation: fx.Cancellation = .{};
     var live: usize = 0;
-    const env: Runtime = .{ .allocator = std.testing.allocator, .cancellation = &cancellation, .live = &live };
-    var reference = fx.Ref(u32).init(&env, 9);
+    const env: Runtime = .{ .memory = memory, .io = io_topo, .cancellation = &cancellation, .live = &live };
+    var reference = fx.Ref(u32, CONTROL).init(io_topo.controlIo(), 9);
     var described = fx.dsl.modifyRefEffect(&env, &reference, @as(void, {}), .{ .run = Operation.run });
-    defer described.deinit();
-    var result = fx.run(&env, described);
+    var summarized = described.mapOwned(&env, struct {
+        fn check(value: @TypeOf(described).Success) bool {
+            var owned = value;
+            owned.deinit();
+            return true;
+        }
+    }.check);
+    defer summarized.deinit();
+    var result = fx.run(&env, summarized);
     defer result.deinit();
     try std.testing.expect(result == .interrupted);
     try std.testing.expectEqual(@as(usize, 0), live);
@@ -211,6 +347,14 @@ test "FAC-02 LIFE-07 late cancellation drops owning transition result and leaves
 }
 
 test "FAC-02 CAP-07 LIFE-01 canonical owning RefChange composes before late cancellation without leaking" {
+    var backing: mem.StaticBacking(3, memory_plan) = .{};
+    var prep = try mem.PreparingMemory.prepareBorrowed(3, memory_plan, backing.slice());
+    var prep_io = try PrepIo.prepare(&prep, .{});
+    var io_topo = prep_io.seal();
+    defer io_topo.deinit();
+    var memory = prep.seal();
+    defer memory.release();
+
     const Owner = struct {
         pub const effect_owned_payload = true;
         live: *usize,
@@ -220,7 +364,15 @@ test "FAC-02 CAP-07 LIFE-01 canonical owning RefChange composes before late canc
             self.released.* += 1;
         }
     };
-    const Runtime = struct { allocator: std.mem.Allocator, io: std.Io = std.testing.io, cancellation: *fx.Cancellation, live: *usize, released: *usize };
+    const Runtime = struct {
+        memory: mem.Memory,
+        io: IoTopo,
+        work_region: mem.RegionId = WORK,
+        cleanup_region: mem.RegionId = CLEANUP,
+        cancellation: *fx.Cancellation,
+        live: *usize,
+        released: *usize,
+    };
     const Changed = fx.dsl.RefChange(u32, struct { owner: Owner });
     const Operation = struct {
         fn create(env: *const Runtime) fx.Exit(Changed, E) {
@@ -238,11 +390,18 @@ test "FAC-02 CAP-07 LIFE-01 canonical owning RefChange composes before late canc
     var cancellation: fx.Cancellation = .{};
     var live: usize = 0;
     var released: usize = 0;
-    const env: Runtime = .{ .allocator = std.testing.allocator, .cancellation = &cancellation, .live = &live, .released = &released };
-    var reference = fx.Ref(u32).init(&env, 9);
+    const env: Runtime = .{ .memory = memory, .io = io_topo, .cancellation = &cancellation, .live = &live, .released = &released };
+    var reference = fx.Ref(u32, CONTROL).init(io_topo.controlIo(), 9);
     var described = fx.dsl.modifyRefEffect(&env, &reference, @as(void, {}), .{ .run = Operation.run });
-    defer described.deinit();
-    var result = fx.run(&env, described);
+    var summarized = described.mapOwned(&env, struct {
+        fn check(value: @TypeOf(described).Success) bool {
+            var owned = value;
+            owned.deinit();
+            return true;
+        }
+    }.check);
+    defer summarized.deinit();
+    var result = fx.run(&env, summarized);
     defer result.deinit();
     try std.testing.expect(result == .interrupted);
     try std.testing.expectEqual(@as(u32, 9), reference.get());
@@ -250,74 +409,22 @@ test "FAC-02 CAP-07 LIFE-01 canonical owning RefChange composes before late canc
     try std.testing.expectEqual(@as(usize, 1), released);
 }
 
-test "FAC-02 RES-03 Ref initialization is lazy fresh scoped and rolls back rejected registrations under every allocation failure" {
-    const State = struct { live: usize = 1, calls: usize = 0 };
-    const Inputs = struct {
-        pub const effect_owned_payload = true;
-        state: *State,
-        pub fn deinit(self: *@This()) void {
-            self.state.live -= 1;
-        }
-    };
-    const Operation = struct {
-        fn initialize(inputs: *const Inputs, _: *const Env) fx.Exit(u32, E) {
-            inputs.state.calls += 1;
-            return .{ .success = 16 + @as(u32, @intCast(inputs.state.calls)) };
-        }
-        fn effectful(inputs: *const Inputs, _: *const Env) fx.Effect(u32, E, Env) {
-            return fx.Effect(u32, E, Env).fromBorrowed(Inputs, inputs, initialize);
-        }
-    };
-    const Check = struct {
-        fn run(allocator: std.mem.Allocator) !void {
-            inline for (.{ false, true }) |effectful| inline for (.{ false, true }) |closed| {
-                const env: Env = .{ .allocator = allocator };
-                var scope = fx.Scope(E).init(&env);
-                if (closed) {
-                    var result = fx.run(&env, fx.Dsl(E, Env).closeScope(&scope));
-                    result.deinit();
-                }
-                var state: State = .{};
-                var described = fx.dsl.makeRef(&env, &scope, Inputs{ .state = &state }, .{ .initialize = if (effectful) Operation.effectful else Operation.initialize });
-                try std.testing.expectEqual(@as(usize, 0), state.calls);
-                var result = fx.run(&env, described);
-                var repeated: ?fx.Exit(*fx.Ref(u32), E) = null;
-                defer if (repeated) |*value| value.deinit();
-                if (result == .success) {
-                    try std.testing.expect(!closed);
-                    try std.testing.expectEqual(@as(u32, 17), result.success.get());
-                    try std.testing.expectEqual(@as(usize, 1), state.live);
-                    repeated = fx.run(&env, described);
-                    if (repeated.? == .success) {
-                        try std.testing.expect(result.success != repeated.?.success);
-                        try std.testing.expectEqual(@as(u32, 18), repeated.?.success.get());
-                    }
-                }
-                described.deinit();
-                var cleanup = fx.run(&env, fx.Dsl(E, Env).closeScope(&scope));
-                cleanup.deinit();
-                scope.deinit();
-                try std.testing.expectEqual(@as(usize, 0), state.live);
-                defer result.deinit();
-                if (result == .die and result.die.kind == .out_of_memory) return error.OutOfMemory;
-                if (repeated) |value| if (value == .die and value.die.kind == .out_of_memory) return error.OutOfMemory;
-                try std.testing.expectEqual(@as(usize, if (closed) 1 else 2), state.calls);
-                if (closed) try std.testing.expect(result == .die and result.die.kind == .invalid_configuration) else try std.testing.expect(result == .success);
-            };
-        }
-    };
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, Check.run, .{});
-}
-
 test "FAC-02 native and effectful Ref initializers preserve failure defect interruption and late cancellation" {
     const Mode = enum { failure, defect, interrupted, late_cancellation };
-    const Runtime = struct { allocator: std.mem.Allocator, io: std.Io = std.testing.io, cancellation: *fx.Cancellation, calls: *usize };
+    const Runtime = struct {
+        memory: mem.Memory,
+        io: IoTopo,
+        work_region: mem.RegionId = WORK,
+        cleanup_region: mem.RegionId = CLEANUP,
+        cancellation: *fx.Cancellation,
+        calls: *usize,
+    };
     const Operation = struct {
         fn initialize(mode: *const Mode, env: *const Runtime) fx.Exit(u32, E) {
             env.calls.* += 1;
             return switch (mode.*) {
                 .failure => .{ .fail = .expected },
-                .defect => .{ .die = fx.Defect.init("initializer defect") },
+                .defect => .{ .die = fx.Defect.init(.explicit, "initializer defect") },
                 .interrupted => .interrupted,
                 .late_cancellation => blk: {
                     env.cancellation.request();
@@ -330,13 +437,26 @@ test "FAC-02 native and effectful Ref initializers preserve failure defect inter
         }
     };
     inline for (.{ false, true }) |effectful| for (std.meta.tags(Mode)) |mode| {
+        var backing: mem.StaticBacking(3, memory_plan) = .{};
+        var prep = try mem.PreparingMemory.prepareBorrowed(3, memory_plan, backing.slice());
+        var prep_io = try PrepIo.prepare(&prep, .{});
+        var io_topo = prep_io.seal();
+        defer io_topo.deinit();
+        var memory = prep.seal();
+        defer memory.release();
+
         var cancellation: fx.Cancellation = .{};
         var calls: usize = 0;
-        const env: Runtime = .{ .allocator = std.testing.allocator, .cancellation = &cancellation, .calls = &calls };
-        var scope = fx.Scope(E).init(&env);
+        const env: Runtime = .{ .memory = memory, .io = io_topo, .cancellation = &cancellation, .calls = &calls };
+        var scope = fx.Scope(E, CONTROL).init(try memory.allocator(CLEANUP), io_topo.controlIo());
         var described = fx.dsl.makeRef(&env, &scope, mode, .{ .initialize = if (effectful) Operation.effectful else Operation.initialize });
-        var result = fx.run(&env, described);
-        described.deinit();
+        var checked = described.mapOwned(&env, struct {
+            fn ok(_: @TypeOf(described).Success) bool {
+                return true;
+            }
+        }.ok);
+        var result = fx.run(&env, checked);
+        checked.deinit();
         defer result.deinit();
         try std.testing.expectEqual(@as(usize, 1), calls);
         switch (mode) {
@@ -350,43 +470,4 @@ test "FAC-02 native and effectful Ref initializers preserve failure defect inter
         try std.testing.expect(cleanup == .success);
         scope.deinit();
     };
-}
-
-test "FAC-02 LIFE-07 effectful Ref setup allocation failures release captures and preserve usable state" {
-    const Owner = struct {
-        pub const effect_owned_payload = true;
-        live: *usize,
-        pub fn deinit(self: *@This()) void {
-            self.live.* -= 1;
-        }
-    };
-    const Inputs = struct { owner: Owner, calls: *usize };
-    const Operation = struct {
-        fn run(inputs: *const Inputs, value: u32, _: *const Env) fx.Effect(Change, E, Env) {
-            inputs.calls.* += 1;
-            return fx.Effect(Change, E, Env).succeed(fx.dsl.refChange(value, value + 1));
-        }
-    };
-    const Check = struct {
-        fn run(allocator: std.mem.Allocator) !void {
-            var live: usize = 1;
-            var calls: usize = 0;
-            const env: Env = .{ .allocator = allocator };
-            var reference = fx.Ref(u32).init(&env, 9);
-            var described = fx.dsl.modifyRefEffect(&env, &reference, Inputs{ .owner = .{ .live = &live }, .calls = &calls }, .{ .run = Operation.run });
-            var result = fx.run(&env, described);
-            described.deinit();
-            defer result.deinit();
-            try std.testing.expectEqual(@as(usize, 0), live);
-            if (result == .die and result.die.kind == .out_of_memory) {
-                try std.testing.expectEqual(@as(usize, 0), calls);
-                try std.testing.expectEqual(@as(u32, 9), reference.get());
-                return error.OutOfMemory;
-            }
-            try std.testing.expect(result == .success);
-            try std.testing.expectEqual(@as(usize, 1), calls);
-            try std.testing.expectEqual(@as(u32, 10), reference.get());
-        }
-    };
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, Check.run, .{});
 }

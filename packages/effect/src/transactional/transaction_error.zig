@@ -1,5 +1,5 @@
 //! Retry is a transaction control operation, never a generic storage error.
-const outcomes = @import("../outcome.zig");
+const outcomes = @import("../core/outcome.zig");
 
 /// Specialize the typed transactional error channel from its compile-time error type.
 /// Parameters:
@@ -33,8 +33,8 @@ pub fn Error(comptime DomainError: type) type {
         /// borrowed fields retain their original lifetime.
         /// Parameters:
         /// - `self: *const Self`: Borrowed receiver; the caller keeps the referenced object alive through this call, and this pointer cannot mutate it.
-        /// Returns (`error{OutOfMemory}!Self`): copied value on success; `OutOfMemory` if owned storage could not be cloned. The source remains valid.
-        pub fn clone(self: *const Self) error{OutOfMemory}!Self {
+        /// Returns (`outcomes.CloneError!Self`): copied value on success; error if owned storage could not be cloned. The source remains valid.
+        pub fn clone(self: *const Self) outcomes.CloneError!Self {
             return switch (self.*) {
                 .domain => |value| .{ .domain = try outcomes.clonePayload(value) },
                 else => self.*,

@@ -1,6 +1,5 @@
-const std = @import("std");
 const fx = @import("effect");
-const Env = struct { allocator: std.mem.Allocator };
+const Env = struct { memory: fx.memory.Memory, work_region: fx.memory.RegionId = fx.memory.RegionId.named("work"), cleanup_region: fx.memory.RegionId = fx.memory.RegionId.named("cleanup") };
 pub fn main() void {
     _ = fx.dsl.schemaRecord(Env, .{ .fields = .{ .answer = .{ .codec = fx.JsonCodec.signed_integer, .presence = .defaulted, .default = @as(i64, 7) } }, .policy = .{ .unknown_fields = .reject, .duplicate_fields = .reject, .issues = .first } });
 }

@@ -1,11 +1,14 @@
-const std = @import("std");
 const fx = @import("effect");
+const p = fx.dsl.program;
 const E = enum { expected };
-const R = struct { allocator: std.mem.Allocator };
-const P = fx.Effect(u32, E, R);
-fn first(_: *const R) P {
-    return P.succeed(1);
+const R = void;
+fn first(_: anytype) u32 {
+    return 1;
 }
+const Prog = p.compile(void, E, R, .{
+    p.native("a", .{ .run = first }),
+    p.native("b", .{ .run = first }),
+});
 pub fn main() void {
-    _ = fx.dsl.program.build(E, R, .{ fx.dsl.program.binding("a", .{}, first), fx.dsl.program.binding("b", .{}, first) });
+    _ = Prog;
 }

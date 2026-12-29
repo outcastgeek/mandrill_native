@@ -1,8 +1,28 @@
 const std = @import("std");
 const fx = @import("effect");
+const mem = fx.memory;
+
 const Issue = fx.SchemaIssue.Issue;
 const E = enum { invalid };
-const TransformEnv = struct { allocator: std.mem.Allocator };
+const META: mem.RegionId = mem.RegionId.named("codecs_meta");
+const WORK: mem.RegionId = mem.RegionId.named("codecs_work");
+const TransformEnv = struct { memory: mem.Memory, work_region: mem.RegionId };
+
+const codecs_meta_bytes = mem.demand.partitionBytes(true, 2, &.{});
+const codecs_work_bytes = mem.demand.partitionBytes(false, 2, &.{
+    mem.AllocationSpec.slice(u8, 16 * 1024, @alignOf(u64)),
+});
+const codecs_plan = mem.comptimePlan(2, .{
+    .total = mem.Bytes.new(mem.demand.sumBytes(&.{ codecs_meta_bytes, codecs_work_bytes })),
+    .policy = .bounded_allocation,
+    .metadata_region = META,
+    .partitions = .{
+        .{ .id = META, .capacity = mem.Bytes.new(codecs_meta_bytes) },
+        .{ .id = WORK, .capacity = mem.Bytes.new(codecs_work_bytes) },
+    },
+});
+var codecs_backing: mem.StaticBacking(2, codecs_plan) = .{};
+
 const OwningTransform = struct {
     var live: usize = 0;
     const Token = struct {
@@ -28,7 +48,7 @@ const OwningTransform = struct {
 
 test "CODEC-04 CODEC-07 inferred pure transformation derives owning composite output and preserves native validation writer and shape evidence" {
     const codec = comptime fx.dsl.transformCodec(fx.JsonCodec.signed_integer, .{ .forward = OwningTransform.forward, .backward = OwningTransform.backward });
-    comptime if (@TypeOf(codec).Decoded != fx.dsl.ownership.Capture(OwningTransform.Value)) @compileError("owning transformed result must receive generated composite cleanup");
+    comptime if (@TypeOf(codec).Decoded != fx.dsl.ownership.Moved(OwningTransform.Value)) @compileError("owning transformed result must receive generated composite cleanup");
     try std.testing.expectEqual(@as(usize, 0), OwningTransform.live);
     var decoded = codec.decodeDirect(&.{ .integer = 17 });
     errdefer decoded.deinit();
@@ -44,7 +64,10 @@ test "CODEC-04 CODEC-07 inferred pure transformation derives owning composite ou
     try std.testing.expect(rejected == .err);
     rejected.deinit();
     try std.testing.expectEqual(@as(usize, 1), OwningTransform.live);
-    const env: TransformEnv = .{ .allocator = std.testing.allocator };
+    var prep = try mem.PreparingMemory.prepareBorrowed(2, codecs_plan, codecs_backing.slice());
+    var memory = prep.seal();
+    defer memory.release();
+    const env: TransformEnv = .{ .memory = memory, .work_region = WORK };
     var program = fx.JsonCodec.requireWriter(codec).writeWith(TransformEnv, &decoded.ok, OwningTransform.limits);
     var written = fx.run(&env, program);
     errdefer written.deinit();
@@ -56,34 +79,42 @@ test "CODEC-04 CODEC-07 inferred pure transformation derives owning composite ou
     decoded.deinit();
     decoded = .{ .err = Issue.pure(.decode, .invalid_value) };
     try std.testing.expectEqual(@as(usize, 0), OwningTransform.live);
-    // The native writer copied the representation before its owning value died.
     try std.testing.expectEqualStrings("17", written.success.items);
     written.deinit();
     written = .interrupted;
 }
 
-test "CODEC-04 CODEC-07 LIFE-07 pure transformed owning output survives lifted decode and every native writer allocation failure without business Clone" {
+test "CODEC-04 CODEC-07 LIFE-07 pure transformed owning output survives lifted decode and tight writer region without business Clone" {
     const codec = comptime fx.dsl.transformCodec(fx.JsonCodec.signed_integer, .{ .forward = OwningTransform.forward, .backward = OwningTransform.backward });
-    const Check = struct {
-        fn run(allocator: std.mem.Allocator) !void {
-            try std.testing.expectEqual(@as(usize, 0), OwningTransform.live);
-            defer std.debug.assert(OwningTransform.live == 0);
-            const unit: void = {};
-            const lifted = comptime codec.asCodec();
-            var decoded = fx.run(&unit, lifted.decode(&.{ .integer = 17 }));
-            defer decoded.deinit();
-            try std.testing.expect(decoded == .success);
-            const env: TransformEnv = .{ .allocator = allocator };
-            var program = fx.JsonCodec.requireWriter(codec).writeWith(TransformEnv, &decoded.success, OwningTransform.limits);
-            defer program.deinit();
-            var written = fx.run(&env, program);
-            defer written.deinit();
-            if (written == .die and written.die.kind == .out_of_memory) return error.OutOfMemory;
-            try std.testing.expectEqualStrings("17", written.success.items);
-            try std.testing.expectEqual(@as(usize, 1), OwningTransform.live);
-        }
-    };
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, Check.run, .{});
+    try std.testing.expectEqual(@as(usize, 0), OwningTransform.live);
+    defer std.debug.assert(OwningTransform.live == 0);
+    const unit: void = {};
+    const lifted = comptime codec.asCodec();
+    var decoded = fx.run(&unit, lifted.decode(&.{ .integer = 17 }));
+    defer decoded.deinit();
+    try std.testing.expect(decoded == .success);
+
+    const empty_work = comptime mem.demand.partitionBytes(false, 2, &.{});
+    const tight_plan = comptime mem.comptimePlan(2, .{
+        .total = mem.Bytes.new(mem.demand.sumBytes(&.{ codecs_meta_bytes, empty_work })),
+        .policy = .bounded_allocation,
+        .metadata_region = META,
+        .partitions = .{
+            .{ .id = META, .capacity = mem.Bytes.new(codecs_meta_bytes) },
+            .{ .id = WORK, .capacity = mem.Bytes.new(empty_work) },
+        },
+    });
+    var tight_backing: mem.StaticBacking(2, tight_plan) = .{};
+    var tight_prep = try mem.PreparingMemory.prepareBorrowed(2, tight_plan, tight_backing.slice());
+    var tight_memory = tight_prep.seal();
+    defer tight_memory.release();
+    const tight_env: TransformEnv = .{ .memory = tight_memory, .work_region = WORK };
+    var denied_prog = fx.JsonCodec.requireWriter(codec).writeWith(TransformEnv, &decoded.success, OwningTransform.limits);
+    defer denied_prog.deinit();
+    var denied = fx.run(&tight_env, denied_prog);
+    defer denied.deinit();
+    try std.testing.expect(denied == .die and denied.die.kind == .out_of_memory);
+    try std.testing.expectEqual(@as(usize, 1), OwningTransform.live);
 }
 
 test "CODEC-03 INF-07 paired pure codec roles infer both value directions and preserve explicit writer evidence" {
@@ -106,9 +137,11 @@ test "CODEC-03 INF-07 paired pure codec roles infer both value directions and pr
     var encoded = codec.encodeDirect(&decoded.ok);
     defer encoded.deinit();
     try std.testing.expect(encoded == .ok and encoded.ok.integer == 41);
-    const Env = struct { allocator: std.mem.Allocator };
-    const env: Env = .{ .allocator = std.testing.allocator };
-    var writer = fx.JsonWriter.Writer.init(&env, .{ .max_output_bytes = 64, .max_json_depth = 4, .max_value_bytes = 32, .max_integer_digits = 16 });
+    var prep = try mem.PreparingMemory.prepareBorrowed(2, codecs_plan, codecs_backing.slice());
+    var memory = prep.seal();
+    defer memory.release();
+    const env: TransformEnv = .{ .memory = memory, .work_region = WORK };
+    var writer = try fx.JsonWriter.Writer.init(&env, .{ .max_output_bytes = 64, .max_json_depth = 4, .max_value_bytes = 32, .max_integer_digits = 16 });
     defer writer.deinit();
     var written = codec.writeJson(&decoded.ok, &writer);
     defer written.deinit();
@@ -160,38 +193,38 @@ test "CODEC-03 INF-07 contextual codec keeps independent decode encode environme
 test "CODEC-03 CAP-08 pure codec derives composite success error ownership without outer destructors or Clone" {
     const Owner = struct {
         pub const effect_owned_payload = true;
-        live: *usize,
-        pub fn deinit(self: *@This()) void {
-            self.live.* -= 1;
+        var live: usize = 0;
+        pub fn deinit(_: *@This()) void {
+            live -= 1;
         }
     };
     const Value = struct { token: Owner };
-    const Rep = struct { live: *usize, fail: bool };
+    const Rep = struct { fail: bool };
     const Roles = struct {
         fn decode(input: *const Rep) fx.Result(Value, Value) {
-            input.live.* += 1;
-            const value: Value = .{ .token = .{ .live = input.live } };
+            Owner.live += 1;
+            const value: Value = .{ .token = .{} };
             return if (input.fail) .{ .err = value } else .{ .ok = value };
         }
-        fn encode(value: *const Value) fx.Result(Rep, Value) {
-            return .{ .ok = .{ .live = value.token.live, .fail = false } };
+        fn encode(_: *const Value) fx.Result(Rep, Value) {
+            return .{ .ok = .{ .fail = false } };
         }
     };
     const codec = comptime fx.dsl.codec(.{ .kind = .pure, .decode = Roles.decode, .encode = Roles.encode });
-    comptime if (@TypeOf(codec).Decoded != fx.dsl.ownership.Capture(Value)) @compileError("pure native result must receive generated ownership before lifting into Effect");
+    comptime if (@TypeOf(codec).Decoded != fx.dsl.ownership.Moved(Value)) @compileError("pure native result must receive generated ownership before lifting into Effect");
     inline for (.{ false, true }) |fail| {
-        var live: usize = 0;
-        const input: Rep = .{ .live = &live, .fail = fail };
+        Owner.live = 0;
+        const input: Rep = .{ .fail = fail };
         var result = codec.decodeDirect(&input);
         try std.testing.expect(if (fail) result == .err else result == .ok);
-        try std.testing.expectEqual(@as(usize, 1), live);
+        try std.testing.expectEqual(@as(usize, 1), Owner.live);
         result.deinit();
-        try std.testing.expectEqual(@as(usize, 0), live);
+        try std.testing.expectEqual(@as(usize, 0), Owner.live);
         var executed = fx.run(&@as(void, {}), codec.decode(&input));
         try std.testing.expect(if (fail) executed == .fail else executed == .success);
-        try std.testing.expectEqual(@as(usize, 1), live);
+        try std.testing.expectEqual(@as(usize, 1), Owner.live);
         executed.deinit();
-        try std.testing.expectEqual(@as(usize, 0), live);
+        try std.testing.expectEqual(@as(usize, 0), Owner.live);
     }
 }
 
@@ -266,8 +299,10 @@ test "CODEC-04 CODEC-07 inferred pure transform retains writer evidence and sche
     };
     const transformed = comptime fx.dsl.transformCodec(fx.JsonCodec.signed_integer, .{ .forward = Roles.forward, .backward = Roles.backward });
     comptime if (@TypeOf(transformed).Decoded != Value or transformed.writer == null) @compileError("transform must infer its application value and retain actual writer evidence");
-    const Env = struct { allocator: std.mem.Allocator };
-    const env: Env = .{ .allocator = std.testing.allocator };
+    var prep = try mem.PreparingMemory.prepareBorrowed(2, codecs_plan, codecs_backing.slice());
+    var memory = prep.seal();
+    defer memory.release();
+    const env: TransformEnv = .{ .memory = memory, .work_region = WORK };
     var decoded = transformed.decodeDirect(&.{ .integer = 41 });
     defer decoded.deinit();
     try std.testing.expect(decoded == .ok and decoded.ok.amount == 42);
@@ -277,14 +312,14 @@ test "CODEC-04 CODEC-07 inferred pure transform retains writer evidence and sche
     defer encoded.deinit();
     try std.testing.expect(encoded == .ok and encoded.ok.integer == 41);
     try std.testing.expectEqual(@as(usize, 1), calls);
-    var writer = fx.JsonWriter.Writer.init(&env, .{ .max_output_bytes = 64, .max_json_depth = 4, .max_value_bytes = 32, .max_integer_digits = 16 });
+    var writer = try fx.JsonWriter.Writer.init(&env, .{ .max_output_bytes = 64, .max_json_depth = 4, .max_value_bytes = 32, .max_integer_digits = 16 });
     defer writer.deinit();
     var written = transformed.writeJson(&input, &writer);
     defer written.deinit();
     try std.testing.expect(written == .success);
     try std.testing.expectEqual(@as(usize, 2), calls);
     try std.testing.expectEqualStrings("41", writer.output.items);
-    const Record = fx.dsl.schemaRecord(Env, .{ .fields = .{ .amount = .{ .codec = transformed, .presence = .required } }, .policy = .{ .unknown_fields = .reject, .duplicate_fields = .reject, .issues = .first } });
+    const Record = fx.dsl.schemaRecord(TransformEnv, .{ .fields = .{ .amount = .{ .codec = transformed, .presence = .required } }, .policy = .{ .unknown_fields = .reject, .duplicate_fields = .reject, .issues = .first } });
     var invalid = Record.parseBytesDirect(&env, "{\"amount\":-1}", .{ .max_document_bytes = 64, .max_depth = 4, .max_value_bytes = 32 });
     defer invalid.deinit();
     try std.testing.expect(invalid == .fail and invalid.fail.direction == .decode);

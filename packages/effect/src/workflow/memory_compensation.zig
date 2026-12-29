@@ -2,7 +2,8 @@
 //! Ordering, identity deduplication and result recording are atomic under
 //! one short provider lock; no user action executes while it is held.
 const std = @import("std");
-const outcomes = @import("../outcome.zig");
+const effects = @import("../core/effect.zig");
+const outcomes = @import("../core/outcome.zig");
 const types = @import("workflow_types.zig");
 const compensation = @import("compensation.zig");
 
@@ -42,17 +43,13 @@ pub fn MemoryCompensation(comptime R: type) type {
         items: std.array_list.Managed(Item),
         closed: bool = false,
 
-        /// Create an in-memory compensation journal using the caller environment.
+        /// Create an in-memory compensation journal using explicit regional storage and I/O.
         /// Parameters:
-        /// - `env: *const R`: Borrowed caller environment supplying allocator, I/O, and selected
-        ///   capabilities.
-        /// Returns (`Self`): a compensation journal bound to the supplied environment.
-        pub fn init(env: *const R) Self {
-            if (R == void or !@hasField(R, "allocator") or @FieldType(R, "allocator") != std.mem.Allocator)
-                @compileError("memory compensation requires caller allocator in R");
-            if (R == void or !@hasField(R, "io") or @FieldType(R, "io") != std.Io)
-                @compileError("memory compensation requires caller I/O in R");
-            return .{ .allocator = env.allocator, .io = env.io, .items = std.array_list.Managed(Item).init(env.allocator) };
+        /// - `allocator: std.mem.Allocator`: Explicit allocator drawn from sealed `R.memory`.
+        /// - `io: std.Io`: Caller I/O handle drawn from `R.io`.
+        /// Returns (`Self`): a compensation journal bound to the supplied allocator and I/O.
+        pub fn init(allocator: std.mem.Allocator, io: std.Io) Self {
+            return .{ .allocator = allocator, .io = io, .items = std.array_list.Managed(Item).init(allocator) };
         }
 
         /// Expose this implementation through its capability interface.
@@ -108,10 +105,10 @@ pub fn MemoryCompensation(comptime R: type) type {
             }
             const ordinal = std.math.add(u64, last, 1) catch
                 return .{ .fail = .{ .operation = .ordinal_exhausted } };
-            var item = self.makeItem(identity, ordinal) catch return .{ .die = outcomes.Defect.out_of_memory };
+            var item = self.makeItem(identity, ordinal) catch return .{ .die = outcomes.Defect.out_of_memory("out of memory") };
             self.items.append(item) catch {
                 item.deinit();
-                return .{ .die = outcomes.Defect.out_of_memory };
+                return .{ .die = outcomes.Defect.out_of_memory("out of memory") };
             };
             return .{ .success = .{ .registered = ordinal } };
         }
@@ -120,7 +117,8 @@ pub fn MemoryCompensation(comptime R: type) type {
             const owner: *Self = @ptrCast(@alignCast(data.?));
             return Journal.LookupEffect.fromOwned(env, AttemptCapture{ .owner = owner, .attempt = attempt }, struct {
                 fn run(capture: *const AttemptCapture, read_env: *const R) outcomes.Exit(?compensation.Recorded, Failure) {
-                    return capture.owner.lookupNow(read_env.allocator, capture.attempt);
+                    const allocator = effects.resolveWorkAllocator(R, read_env, .{}) orelse return .{ .die = outcomes.Defect.out_of_memory("missing R.memory work allocator") };
+                    return capture.owner.lookupNow(allocator, capture.attempt);
                 }
             }.run);
         }
@@ -138,7 +136,7 @@ pub fn MemoryCompensation(comptime R: type) type {
             if (item.encoded_exit) |encoded| return .{ .success = .{
                 .ordinal = item.ordinal,
                 .attempt = item.attempt,
-                .encoded_exit = copy(allocator, encoded.items) catch return .{ .die = outcomes.Defect.out_of_memory },
+                .encoded_exit = copy(allocator, encoded.items) catch return .{ .die = outcomes.Defect.out_of_memory("out of memory") },
             } };
             return .{ .success = null };
         }
@@ -169,7 +167,7 @@ pub fn MemoryCompensation(comptime R: type) type {
                 else
                     .conflicting_outcome };
             }
-            const candidate = copy(self.allocator, encoded) catch return .{ .die = outcomes.Defect.out_of_memory };
+            const candidate = copy(self.allocator, encoded) catch return .{ .die = outcomes.Defect.out_of_memory("out of memory") };
             item.attempt = attempt.attempt;
             item.encoded_exit = candidate;
             return .{ .success = .recorded };
@@ -179,7 +177,8 @@ pub fn MemoryCompensation(comptime R: type) type {
             const owner: *Self = @ptrCast(@alignCast(data.?));
             return Journal.PendingEffect.fromOwned(env, ListCapture{ .owner = owner, .execution = execution, .before = before, .limit = limit }, struct {
                 fn run(capture: *const ListCapture, read_env: *const R) outcomes.Exit(compensation.Page, Failure) {
-                    return capture.owner.pendingNow(read_env.allocator, capture.execution, capture.before, capture.limit);
+                    const allocator = effects.resolveWorkAllocator(R, read_env, .{}) orelse return .{ .die = outcomes.Defect.out_of_memory("missing R.memory work allocator") };
+                    return capture.owner.pendingNow(allocator, capture.execution, capture.before, capture.limit);
                 }
             }.run);
         }
@@ -211,21 +210,21 @@ pub fn MemoryCompensation(comptime R: type) type {
                 const name = copy(allocator, item.name.items) catch {
                     for (result.items) |*pending| pending.deinit();
                     result.deinit();
-                    return .{ .die = outcomes.Defect.out_of_memory };
+                    return .{ .die = outcomes.Defect.out_of_memory("out of memory") };
                 };
                 result.append(.{ .name = name, .version = item.version, .ordinal = item.ordinal, .attempt = item.attempt }) catch {
                     var discarded = name;
                     discarded.deinit();
                     for (result.items) |*pending| pending.deinit();
                     result.deinit();
-                    return .{ .die = outcomes.Defect.out_of_memory };
+                    return .{ .die = outcomes.Defect.out_of_memory("out of memory") };
                 };
                 ceiling = item.ordinal;
             }
             return .{ .success = .{ .items = .{ .items = result.toOwnedSlice() catch {
                 for (result.items) |*pending| pending.deinit();
                 result.deinit();
-                return .{ .die = outcomes.Defect.out_of_memory };
+                return .{ .die = outcomes.Defect.out_of_memory("out of memory") };
             }, .allocator = allocator }, .more = more } };
         }
 

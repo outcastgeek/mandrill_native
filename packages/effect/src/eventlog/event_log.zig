@@ -1,9 +1,9 @@
 //! Typed handler-to-journal sequencing. A handler runs before append; its
 //! external effects are never described as rolled back if append is rejected
 //! or ambiguous. Only a committed journal acknowledgement is authoritative.
-const outcomes = @import("../outcome.zig");
-const effects = @import("../effect.zig");
-const keys = @import("../primary_key.zig");
+const outcomes = @import("../core/outcome.zig");
+const effects = @import("../core/effect.zig");
+const keys = @import("../services/primary_key.zig");
 const std = @import("std");
 const journal = @import("event_journal.zig");
 const journal_error = @import("event_log_error.zig");
@@ -119,7 +119,7 @@ fn appendSuccessful(
     }.translate);
     return mapped.flatMapCapturedOwned(env, Result, successful, struct {
         fn finish(result: *const Success, acknowledgement: journal.AppendAcknowledgement, supplied: *const R) Out {
-            const copied = outcomes.clonePayload(result.*) catch return Out.die(outcomes.Defect.out_of_memory);
+            const copied = outcomes.clonePayload(result.*) catch return Out.die(outcomes.Defect.out_of_memory("out of memory"));
             const acknowledged: Result = switch (acknowledgement) {
                 .committed => |cursor| .{ .committed = .{ .cursor = cursor, .result = copied } },
                 .accepted => .{ .accepted = copied },
@@ -166,7 +166,7 @@ pub fn handleAndAppend(
         fn accepted(value: outcomes.Exit(Success, DomainError), env: *const R) Out {
             const successful = switch (value) {
                 .success => |result| result,
-                else => return Out.fromOwnedOutcome(env, outcomes.mapError(Failure, outcomes.castFailure(Result, value), env.allocator, handlerError)),
+                else => return Out.fromOwnedOutcome(env, outcomes.mapError(Result, DomainError, Failure, effects.recastFailureExit(Result, DomainError, value), handlerError)),
             };
             const proposal = select_proposal(env);
             if (!std.mem.eql(u8, proposal.tag, handler.definition.tag) or
@@ -189,9 +189,13 @@ pub fn handleAndAppend(
                 keys.inspectEncoded(proposal.event_id) == .err)
                 return Out.fromOwnedOutcome(env, .{ .fail = .{ .journal = .invalid_identity } });
             var body = handler.handle(select_payload(env), env);
-            var observed = body.exitOwned(env);
-            var mapped = observed.mapErrorOwned(env, Adapter.handlerError);
-            return mapped.flatMapOwned(env, Adapter.accepted);
+            var observed = body.materializeOwned(env);
+            var mapped = observed.mapErrorOwned(env, struct {
+                fn impossible(_: void) Failure {
+                    unreachable;
+                }
+            }.impossible);
+            return mapped.flatMapOwned(env, Result, Adapter.accepted);
         }
     }.start);
 }
@@ -255,15 +259,19 @@ pub fn handleAndAppendEncoded(
                 .encoded = bytes.items,
             };
             var handler_effect = handler.handle(select_payload(env), env);
-            var invoked = handler_effect.exitOwned(env);
-            var mapped = invoked.mapErrorOwned(env, handlerError);
+            var invoked = handler_effect.materializeOwned(env);
+            var mapped = invoked.mapErrorOwned(env, struct {
+                fn impossible(_: void) Failure {
+                    unreachable;
+                }
+            }.impossible);
             return mapped.flatMapCapturedOwned(env, Result, proposal, accepted);
         }
 
         fn accepted(proposal: *const journal.Proposal, value: outcomes.Exit(Success, DomainError), env: *const R) Out {
             const successful = switch (value) {
                 .success => |result| result,
-                else => return Out.fromOwnedOutcome(env, outcomes.mapError(Failure, outcomes.castFailure(Result, value), env.allocator, handlerError)),
+                else => return Out.fromOwnedOutcome(env, outcomes.mapError(Result, DomainError, Failure, effects.recastFailureExit(Result, DomainError, value), handlerError)),
             };
             const store = select_journal(env);
             return appendSuccessful(Success, DomainError, R, ProviderError, env, store, proposal.*, successful);

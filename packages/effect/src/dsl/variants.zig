@@ -2,7 +2,7 @@
 //! the existing Variant schema remains the validation/execution authority.
 const std = @import("std");
 const variants = @import("../schema/variant_schema.zig");
-const outcomes = @import("../outcome.zig");
+const outcomes = @import("../core/outcome.zig");
 const roles = @import("roles.zig");
 const ownership = @import("ownership.zig");
 
@@ -11,7 +11,7 @@ fn Child(comptime descriptor: anytype) type {
     const C = if (@TypeOf(descriptor.codec) == type) descriptor.codec else @TypeOf(descriptor.codec);
     if (!@hasDecl(C, "Decoded")) @compileError("variant case requires a completed typed codec");
     ownership.validate(C.Decoded);
-    if (ownership.containsOwned(C.Decoded) and !outcomes.ownsPayload(C.Decoded)) @compileError("variant owning case requires a declared or generated codec ownership contract");
+    if (ownership.containsOwned(C.Decoded) and !ownership.declaresOwned(C.Decoded)) @compileError("variant owning case requires a declared or generated codec ownership contract");
     return C;
 }
 fn Value(comptime supplied: anytype) type {

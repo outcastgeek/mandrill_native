@@ -1,7 +1,8 @@
 //! Volatile deadline store with atomic local claim and acknowledgement.
 const std = @import("std");
-const outcomes = @import("../outcome.zig");
-const deadlines = @import("../deadline.zig");
+const effects = @import("../core/effect.zig");
+const outcomes = @import("../core/outcome.zig");
+const deadlines = @import("../services/deadline.zig");
 const clock = @import("durable_clock.zig");
 const workflow = @import("workflow_types.zig");
 
@@ -45,17 +46,13 @@ pub fn MemoryDurableClock(comptime R: type, comptime now: fn (*const R) deadline
         items: std.array_list.Managed(Item),
         closed: bool = false,
 
-        /// Create an in-memory workflow clock provider using the caller environment.
+        /// Create an in-memory workflow clock provider using explicit regional storage and I/O.
         /// Parameters:
-        /// - `env: *const R`: Borrowed caller environment supplying allocator, I/O, and selected
-        ///   capabilities.
-        /// Returns (`Self`): a clock provider bound to the supplied environment.
-        pub fn init(env: *const R) Self {
-            if (R == void or !@hasField(R, "allocator") or @FieldType(R, "allocator") != std.mem.Allocator)
-                @compileError("memory durable clock requires caller allocator in R");
-            if (R == void or !@hasField(R, "io") or @FieldType(R, "io") != std.Io)
-                @compileError("memory durable clock requires caller I/O in R");
-            return .{ .allocator = env.allocator, .io = env.io, .items = std.array_list.Managed(Item).init(env.allocator) };
+        /// - `allocator: std.mem.Allocator`: Explicit allocator drawn from sealed `R.memory`.
+        /// - `io: std.Io`: Caller I/O handle drawn from `R.io`.
+        /// Returns (`Self`): a clock provider bound to the supplied allocator and I/O.
+        pub fn init(allocator: std.mem.Allocator, io: std.Io) Self {
+            return .{ .allocator = allocator, .io = io, .items = std.array_list.Managed(Item).init(allocator) };
         }
 
         /// Expose this implementation through its capability interface.
@@ -87,10 +84,10 @@ pub fn MemoryDurableClock(comptime R: type, comptime now: fn (*const R) deadline
 
         fn scheduleNow(self: *Self, value: clock.Schedule) outcomes.Exit(clock.ScheduleResult, Failure) {
             if (!value.identity.valid()) return .{ .fail = .{ .operation = .malformed } };
-            var execution_key = copy(self.allocator, value.identity.execution.encoded) catch return .{ .die = outcomes.Defect.out_of_memory };
+            var execution_key = copy(self.allocator, value.identity.execution.encoded) catch return .{ .die = outcomes.Defect.out_of_memory("out of memory") };
             var keep_execution = false;
             defer if (!keep_execution) execution_key.deinit();
-            var occurrence = copy(self.allocator, value.identity.occurrence) catch return .{ .die = outcomes.Defect.out_of_memory };
+            var occurrence = copy(self.allocator, value.identity.occurrence) catch return .{ .die = outcomes.Defect.out_of_memory("out of memory") };
             var keep_occurrence = false;
             defer if (!keep_occurrence) occurrence.deinit();
             self.mutex.lockUncancelable(self.io);
@@ -103,7 +100,7 @@ pub fn MemoryDurableClock(comptime R: type, comptime now: fn (*const R) deadline
                 return .{ .success = .already_scheduled };
             }
             self.items.append(.{ .execution_key = execution_key, .occurrence = occurrence, .due_at = value.due_at }) catch
-                return .{ .die = outcomes.Defect.out_of_memory };
+                return .{ .die = outcomes.Defect.out_of_memory("out of memory") };
             keep_execution = true;
             keep_occurrence = true;
             return .{ .success = .scheduled };
@@ -134,7 +131,8 @@ pub fn MemoryDurableClock(comptime R: type, comptime now: fn (*const R) deadline
             const owner: *Self = @ptrCast(@alignCast(data.?));
             return Store.ClaimEffect.fromOwned(env, ClaimCapture{ .owner = owner, .policy = policy }, struct {
                 fn run(capture: *const ClaimCapture, read_env: *const R) outcomes.Exit(clock.ClaimResult, Failure) {
-                    return capture.owner.claimNow(read_env.allocator, capture.policy, now(read_env));
+                    const allocator = effects.resolveWorkAllocator(R, read_env, .{}) orelse return .{ .die = outcomes.Defect.out_of_memory("missing R.memory work allocator") };
+                    return capture.owner.claimNow(allocator, capture.policy, now(read_env));
                 }
             }.run);
         }
@@ -179,9 +177,9 @@ pub fn MemoryDurableClock(comptime R: type, comptime now: fn (*const R) deadline
                 return .{ .success = .none_due };
             }
             const Staged = struct { index: usize, owner_id: Bytes };
-            const staged = self.allocator.alloc(Staged, count) catch return .{ .die = outcomes.Defect.out_of_memory };
+            const staged = self.allocator.alloc(Staged, count) catch return .{ .die = outcomes.Defect.out_of_memory("out of memory") };
             defer self.allocator.free(staged);
-            const claimed = allocator.alloc(clock.Claimed, count) catch return .{ .die = outcomes.Defect.out_of_memory };
+            const claimed = allocator.alloc(clock.Claimed, count) catch return .{ .die = outcomes.Defect.out_of_memory("out of memory") };
             var prepared: usize = 0;
             var committed = false;
             defer if (!committed) {
@@ -192,11 +190,11 @@ pub fn MemoryDurableClock(comptime R: type, comptime now: fn (*const R) deadline
             for (self.items.items, 0..) |*item, index| {
                 if (!eligible(item, policy, instant)) continue;
                 if (item.attempt == std.math.maxInt(u64)) return .{ .fail = .{ .operation = .attempt_exhausted } };
-                const owner_id = copy(self.allocator, policy.owner_id) catch return .{ .die = outcomes.Defect.out_of_memory };
+                const owner_id = copy(self.allocator, policy.owner_id) catch return .{ .die = outcomes.Defect.out_of_memory("out of memory") };
                 claimed[prepared] = claimCopy(allocator, item, policy) catch {
                     var abandoned = owner_id;
                     abandoned.deinit();
-                    return .{ .die = outcomes.Defect.out_of_memory };
+                    return .{ .die = outcomes.Defect.out_of_memory("out of memory") };
                 };
                 staged[prepared] = .{ .index = index, .owner_id = owner_id };
                 prepared += 1;

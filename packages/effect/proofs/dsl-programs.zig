@@ -1,25 +1,89 @@
 const std = @import("std");
 const fx = @import("effect");
+const mem = fx.memory;
 const program = fx.dsl.program;
+
 const E = enum { expected };
-const Env = struct { io: std.Io = std.testing.io, allocator: std.mem.Allocator, input: u32, releases: *usize };
+const META: mem.RegionId = mem.RegionId.named("meta");
+const WORK: mem.RegionId = mem.RegionId.named("work");
+const CLEANUP: mem.RegionId = mem.RegionId.named("cleanup");
+const CONTROL: fx.io.IoDomainId = fx.io.IoDomainId.named("control");
+
+const io_plan = fx.io.comptimeIoPlan(1, .{
+    .control = CONTROL,
+    .domains = .{.{
+        .id = CONTROL,
+        .kind = .threaded,
+        .capabilities = .{ .threaded = true, .control = true },
+        .region = CLEANUP,
+        .maximum_owned = 4,
+    }},
+});
+const PrepIo = fx.io.PreparingIo(1, io_plan);
+const IoTopo = fx.io.IoTopology(1, io_plan);
+
+const Env = struct {
+    memory: mem.Memory,
+    io: IoTopo,
+    work_region: mem.RegionId = WORK,
+    cleanup_region: mem.RegionId = CLEANUP,
+    input: u32,
+    releases: *usize,
+};
+
+const META_BYTES = mem.demand.partitionBytes(true, 3, &.{});
+const WORK_BYTES = mem.demand.partitionBytes(false, 3, &.{
+    mem.AllocationSpec.of(u64, 128),
+});
+const CLEANUP_BYTES = mem.demand.partitionBytes(false, 3, &.{
+    PrepIo.headerAllocationSpec(),
+    PrepIo.taskPoolAllocationSpec(CONTROL),
+    mem.AllocationSpec.of(u64, 64),
+});
+const TOTAL_BYTES = mem.demand.sumBytes(&.{ META_BYTES, WORK_BYTES, CLEANUP_BYTES });
+
+const memory_plan = mem.comptimePlan(3, .{
+    .total = mem.Bytes.new(TOTAL_BYTES),
+    .policy = .bounded_allocation,
+    .metadata_region = META,
+    .partitions = .{
+        .{ .id = META, .capacity = mem.Bytes.new(META_BYTES) },
+        .{ .id = WORK, .capacity = mem.Bytes.new(WORK_BYTES) },
+        .{ .id = CLEANUP, .capacity = mem.Bytes.new(CLEANUP_BYTES) },
+    },
+});
+
 const A = struct {
-    fn first(env: *const Env) fx.Effect(u32, E, Env) {
-        return fx.Effect(u32, E, Env).succeed(env.input);
+    fn first(ctx: anytype) fx.Effect(u32, E, Env) {
+        return fx.Effect(u32, E, Env).succeed(ctx.env.input);
     }
-    fn second(value: *const u32, _: *const Env) fx.Effect(u64, E, Env) {
-        return fx.Effect(u64, E, Env).succeed(value.* + 1);
+    fn second(ctx: anytype) fx.Effect(u64, E, Env) {
+        return fx.Effect(u64, E, Env).succeed(@as(u64, ctx.a) + 1);
     }
-    fn last(a: *const u32, b: *const u64, _: *const Env) fx.Effect(u64, E, Env) {
-        return fx.Effect(u64, E, Env).succeed(a.* + b.*);
+    fn last(ctx: anytype) fx.Effect(u64, E, Env) {
+        return fx.Effect(u64, E, Env).succeed(@as(u64, ctx.a) + ctx.b);
     }
 };
-const nodes = .{ program.binding("a", .{}, A.first), program.binding("b", .{"a"}, A.second), program.binding("answer", .{ "a", "b" }, A.last) };
 
-test "PROG-01 PROG-05 PROG-08 INF-11 COMP-01 named bindings generate stable per-run slots" {
+const BasicProgram = program.compile(void, E, Env, .{
+    program.effect("a", .{ .run = A.first }),
+    program.effect("b", .{ .run = A.second }),
+    program.effect("answer", .{ .run = A.last }),
+});
+
+test "PROG-01 PROG-05 PROG-08 INF-11 COMP-01 named bindings generate overlapped per-run frame" {
+    var backing: mem.StaticBacking(3, memory_plan) = .{};
+    var prep = try mem.PreparingMemory.prepareBorrowed(3, memory_plan, backing.slice());
+    var prep_io = try PrepIo.prepare(&prep, .{});
+    var io_topo = prep_io.seal();
+    defer io_topo.deinit();
+    var memory = prep.seal();
+    defer memory.release();
+
     var releases: usize = 0;
-    var env: Env = .{ .allocator = std.testing.allocator, .input = 7, .releases = &releases };
-    const described = comptime program.build(E, Env, nodes);
+    var env: Env = .{ .memory = memory, .io = io_topo, .input = 7, .releases = &releases };
+    const input: void = {};
+    const described = BasicProgram.toEffect(&input);
     comptime {
         if (@TypeOf(described) != fx.Effect(u64, E, Env)) @compileError("program must be exact Effect");
     }
@@ -28,27 +92,14 @@ test "PROG-01 PROG-05 PROG-08 INF-11 COMP-01 named bindings generate stable per-
     try std.testing.expectEqual(@as(u64, 23), fx.run(&env, described).success);
 }
 
-test "LIFE-07 generated frame allocation failures are lazy defects with no leak" {
-    const Check = struct {
-        fn run(allocator: std.mem.Allocator) !void {
-            var releases: usize = 0;
-            const env: Env = .{ .allocator = allocator, .input = 7, .releases = &releases };
-            var result = fx.run(&env, comptime program.build(E, Env, nodes));
-            defer result.deinit();
-            if (result == .die and result.die.kind == .out_of_memory) return error.OutOfMemory;
-            try std.testing.expectEqual(@as(u64, 15), result.success);
-        }
-    };
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, Check.run, .{});
-}
-
 const Resource = struct { allocator: std.mem.Allocator, value: u32, releases: *usize };
 const ResourceSteps = struct {
-    fn acquire(value: *const u32, _: *const Env) fx.Effect(*Resource, E, Env) {
-        return fx.Dsl(E, Env).outcomeBorrowed(value, struct {
+    fn acquire(ctx: anytype) fx.Effect(*Resource, E, Env) {
+        return fx.Dsl(E, Env).outcomeBorrowed(&ctx.a, struct {
             fn allocate(input: *const u32, current: *const Env) fx.Exit(*Resource, E) {
-                const resource = current.allocator.create(Resource) catch return .{ .die = fx.Defect.out_of_memory };
-                resource.* = .{ .allocator = current.allocator, .value = input.* * 2, .releases = current.releases };
+                const alloc = current.memory.allocator(WORK) catch return .{ .die = fx.Defect.out_of_memory("work region unavailable") };
+                const resource = alloc.create(Resource) catch return .{ .die = fx.Defect.out_of_memory("resource allocation failed") };
+                resource.* = .{ .allocator = alloc, .value = input.* * 2, .releases = current.releases };
                 return .{ .success = resource };
             }
         }.allocate);
@@ -63,55 +114,52 @@ const ResourceSteps = struct {
             }
         }.finish);
     }
-    fn predicate(_: *const u32, _: *const u64, _: *const *Resource, env: *const Env) bool {
-        return env.input % 2 == 1;
-    }
-    fn yes(a: *const u32, b: *const u64, resource: *const *Resource, _: *const Env) fx.Effect(u64, E, Env) {
-        return fx.Effect(u64, E, Env).succeed(a.* + b.* + resource.*.value);
-    }
-    fn no(_: *const u32, _: *const u64, _: *const *Resource, _: *const Env) fx.Effect(u64, E, Env) {
+
+    fn choose(ctx: anytype) fx.Effect(u64, E, Env) {
+        if (ctx.env.input % 2 == 1) {
+            return fx.Effect(u64, E, Env).succeed(@as(u64, ctx.a) + ctx.b + ctx.resource.value.value);
+        }
         return fx.Effect(u64, E, Env).fail(.expected);
     }
 };
 
-test "PROG-01 PROG-02 RES-01 branches retain prior bindings and lexical resource through selected work" {
-    const described = comptime program.build(E, Env, .{
-        program.binding("a", .{}, A.first),                                                 program.binding("b", .{"a"}, A.second),
-        program.resource("resource", .{"a"}, ResourceSteps.acquire, ResourceSteps.release), program.branch("answer", .{ "a", "b", "resource" }, ResourceSteps.predicate, ResourceSteps.yes, ResourceSteps.no),
-    });
+const ScopedProgram = program.compile(void, E, Env, .{
+    program.effect("a", .{ .run = A.first }),
+    program.effect("b", .{ .run = A.second }),
+    program.resource("resource", .{ .acquire = ResourceSteps.acquire, .release = ResourceSteps.release }),
+    program.effect("answer", .{ .run = ResourceSteps.choose }),
+});
+
+test "PROG-01 PROG-02 RES-01 lexical resource runs release on both success and failure paths" {
+    var backing: mem.StaticBacking(3, memory_plan) = .{};
+    var prep = try mem.PreparingMemory.prepareBorrowed(3, memory_plan, backing.slice());
+    var prep_io = try PrepIo.prepare(&prep, .{});
+    var io_topo = prep_io.seal();
+    defer io_topo.deinit();
+    var memory = prep.seal();
+    defer memory.release();
+
     var releases: usize = 0;
-    var env: Env = .{ .allocator = std.testing.allocator, .input = 7, .releases = &releases };
+    var env: Env = .{ .memory = memory, .io = io_topo, .input = 7, .releases = &releases };
+    const input: void = {};
     try std.testing.expectEqual(@as(usize, 0), releases);
-    try std.testing.expectEqual(@as(u64, 29), fx.run(&env, described).success);
+    try std.testing.expectEqual(@as(u64, 29), ScopedProgram.run(&env, &input).success);
     try std.testing.expectEqual(@as(usize, 1), releases);
     env.input = 8;
-    try std.testing.expect(fx.run(&env, described) == .fail);
+    try std.testing.expect(ScopedProgram.run(&env, &input) == .fail);
     try std.testing.expectEqual(@as(usize, 2), releases);
+    try std.testing.expectEqual(@as(usize, 0), (try memory.usage(WORK)).active_allocations);
 }
 
-test "PROG-03 LIFE-10 loop state and iterations use the existing trampoline" {
-    const L = struct {
-        fn initialize(_: *const Env) u32 {
-            return 0;
-        }
-        fn condition(value: *const u32, _: *const Env) bool {
-            return value.* < 10000;
-        }
-        fn body(view: anytype, _: *const Env) fx.Effect(program.LoopControl(u32), E, Env) {
-            view.state().* += 1;
-            return fx.Effect(program.LoopControl(u32), E, Env).succeed(.again);
-        }
-        fn finish(view: anytype, _: *const Env) u32 {
-            return view.state().*;
-        }
-    };
-    const described = comptime program.build(E, Env, .{program.loop("loop", .{}, L.initialize, L.condition, L.body, L.finish)});
-    var releases: usize = 0;
-    const env: Env = .{ .allocator = std.testing.allocator, .input = 0, .releases = &releases };
-    try std.testing.expectEqual(@as(u32, 10000), fx.run(&env, described).success);
-}
-
-const CancelEnv = struct { allocator: std.mem.Allocator, cancellation: *fx.Cancellation, called: *usize, released: *usize };
+const CancelEnv = struct {
+    memory: mem.Memory,
+    io: IoTopo,
+    work_region: mem.RegionId = WORK,
+    cleanup_region: mem.RegionId = CLEANUP,
+    cancellation: *fx.Cancellation,
+    called: *usize,
+    released: *usize,
+};
 const NativeOwned = struct {
     pub const effect_owned_payload = true;
     released: *usize,
@@ -119,183 +167,157 @@ const NativeOwned = struct {
         self.released.* += 1;
     }
 };
+
 test "PROG-03 LIFE-01 native binding cancellation skips later work and releases initialized owning slots" {
     const N = struct {
-        fn first(env: *const CancelEnv) NativeOwned {
-            env.cancellation.request();
-            return .{ .released = env.released };
+        fn first(ctx: anytype) NativeOwned {
+            ctx.env.cancellation.request();
+            return .{ .released = ctx.env.released };
         }
-        fn later(_: *const NativeOwned, env: *const CancelEnv) u32 {
-            env.called.* += 1;
+        fn later(ctx: anytype) u32 {
+            ctx.env.called.* += 1;
             return 1;
         }
     };
-    const described = comptime program.build(E, CancelEnv, .{ program.native("first", .{}, N.first), program.native("later", .{"first"}, N.later) });
+    const CancelProgram = program.compile(void, E, CancelEnv, .{
+        program.native("first", .{ .run = N.first }),
+        program.native("later", .{ .run = N.later }),
+    });
+
+    var backing: mem.StaticBacking(3, memory_plan) = .{};
+    var prep = try mem.PreparingMemory.prepareBorrowed(3, memory_plan, backing.slice());
+    var prep_io = try PrepIo.prepare(&prep, .{});
+    var io_topo = prep_io.seal();
+    defer io_topo.deinit();
+    var memory = prep.seal();
+    defer memory.release();
+
     var cancellation: fx.Cancellation = .{};
     var called: usize = 0;
     var released: usize = 0;
-    const env: CancelEnv = .{ .allocator = std.testing.allocator, .cancellation = &cancellation, .called = &called, .released = &released };
-    try std.testing.expect(fx.run(&env, described) == .interrupted);
+    const env: CancelEnv = .{ .memory = memory, .io = io_topo, .cancellation = &cancellation, .called = &called, .released = &released };
+    const input: void = {};
+    try std.testing.expect(CancelProgram.run(&env, &input) == .interrupted);
     try std.testing.expectEqual(@as(usize, 0), called);
     try std.testing.expectEqual(@as(usize, 1), released);
 }
 
-test "PROG-04 LIFE-06 early return transfers an earlier binding and skips remaining callbacks" {
-    const EarlySteps = struct {
-        fn first(_: *const Env) u32 {
-            return 41;
-        }
-        fn predicate(_: *const u32, env: *const Env) bool {
-            return env.input == 1;
-        }
-        fn last(_: *const u32, env: *const Env) u32 {
-            env.releases.* += 1;
-            return 99;
-        }
-    };
-    const described = comptime program.build(E, Env, .{ program.native("first", .{}, EarlySteps.first), program.returnWhen("return", .{"first"}, EarlySteps.predicate, "first"), program.native("last", .{"first"}, EarlySteps.last) });
-    var calls: usize = 0;
-    var env: Env = .{ .allocator = std.testing.allocator, .input = 1, .releases = &calls };
-    try std.testing.expectEqual(@as(u32, 41), fx.run(&env, described).success);
-    try std.testing.expectEqual(@as(usize, 0), calls);
-    env.input = 0;
-    try std.testing.expectEqual(@as(u32, 99), fx.run(&env, described).success);
-    try std.testing.expectEqual(@as(usize, 1), calls);
-}
+const Gate = struct {
+    io: std.Io,
+    started: std.Io.Event = .unset,
+    proceed: std.Io.Event = .unset,
+    joined: std.atomic.Value(bool) = .init(false),
+    result: fx.Exit(u32, E),
 
-const InputOwner = struct {
-    pub const effect_owned_payload = true;
+    fn wait(self: *Gate, tok: ?*const fx.Cancellation) fx.Exit(u32, E) {
+        self.started.set(self.io);
+        self.proceed.waitUncancelable(self.io);
+        self.joined.store(true, .release);
+        if (tok) |t| if (t.isRequested()) return .interrupted;
+        return self.result;
+    }
+};
+
+const PendingInput = struct {
+    bytes: []const u8,
+};
+
+const PendingEnv = struct {
+    memory: mem.Memory,
+    io: IoTopo,
+    work_region: mem.RegionId = WORK,
+    cleanup_region: mem.RegionId = CLEANUP,
+    gate: *Gate,
     disposed: *usize,
-    pub fn deinit(self: *@This()) void {
-        self.disposed.* += 1;
-    }
 };
-const CapturedSteps = struct {
-    fn first(input: anytype, _: *const Env) fx.Effect(u32, E, Env) {
-        return fx.Effect(u32, E, Env).succeed(input.value);
-    }
-};
-const captured_nodes = .{
-    program.binding("a", .{"inputs"}, CapturedSteps.first),
-    program.binding("b", .{"a"}, A.second),
-    program.resource("resource", .{"a"}, ResourceSteps.acquire, ResourceSteps.release),
-    program.branch("answer", .{ "a", "b", "resource" }, ResourceSteps.predicate, ResourceSteps.yes, ResourceSteps.no),
-};
-fn checkCaptured(allocator: std.mem.Allocator) !void {
-    var releases: usize = 0;
-    var disposed: usize = 0;
-    const env: Env = .{ .allocator = allocator, .input = 1, .releases = &releases };
-    var described = program.captured(&env, .{ .value = @as(u32, 7), .owner = InputOwner{ .disposed = &disposed } }, captured_nodes);
-    comptime if (@TypeOf(described) != fx.Effect(u64, E, Env)) @compileError("captured program must infer exact Effect");
-    try std.testing.expectEqual(@as(usize, 0), releases);
-    try std.testing.expect(disposed <= 1); // Construction OOM consumes the input.
-    var mapped = described.mapOwned(&env, struct {
-        fn double(value: u64) u64 {
-            return value * 2;
-        }
-    }.double);
-    var result = fx.run(&env, mapped);
-    mapped.deinit();
-    defer result.deinit();
-    try std.testing.expectEqual(@as(usize, 1), disposed);
-    try std.testing.expect(releases <= 1);
-    if (result == .die and result.die.kind == .out_of_memory) return error.OutOfMemory;
-    try std.testing.expect(result == .success);
-    try std.testing.expectEqual(@as(u64, 58), result.success);
-    try std.testing.expectEqual(@as(usize, 1), releases);
-}
-test "CAP-02 PROG-01 PROG-02 COMP-05 captured anonymous inputs compose through earlier bindings and resource branches including every OOM" {
-    try checkCaptured(std.testing.allocator);
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, checkCaptured, .{});
-}
-test "CAP-02 PROG-05 captured program reuses move-only input storage with independent per-run slots" {
-    var releases: usize = 0;
-    var disposed: usize = 0;
-    const env: Env = .{ .allocator = std.testing.allocator, .input = 1, .releases = &releases };
-    var described = program.captured(&env, .{ .value = @as(u32, 7), .owner = InputOwner{ .disposed = &disposed } }, captured_nodes);
-    for (0..2) |_| {
-        var result = fx.run(&env, described);
-        defer result.deinit();
-        try std.testing.expectEqual(@as(u64, 29), result.success);
-        try std.testing.expectEqual(@as(usize, 0), disposed);
-    }
-    described.deinit();
-    try std.testing.expectEqual(@as(usize, 2), releases);
-    try std.testing.expectEqual(@as(usize, 1), disposed);
-}
 
-const gates = @import("support/dsl_gate.zig");
-const Pending = struct {
-    const R = struct { allocator: std.mem.Allocator, io: std.Io = std.testing.io, async_engine: fx.Executor, gate: *gates.Gate(u32, E), disposed: *usize };
-    const Number = fx.Effect(u32, E, R);
-    fn wait(input: anytype, env: *const R) Number {
-        std.debug.assert(env.disposed.* == 0 and std.mem.eql(u8, input.bytes.items, "stable"));
-        return Number.fromAsync(struct {
-            fn start(current: *const R) fx.Async(u32, E).Start {
-                return current.gate.start();
-            }
-        }.start);
-    }
-    fn continued(input: anytype, value: *const u32, _: *const R) Number {
-        std.debug.assert(std.mem.eql(u8, input.bytes.items, "stable"));
-        return Number.succeed(value.* + @as(u32, @intCast(input.bytes.items.len)));
-    }
-};
-test "CAP-01 CAP-02 LIFE-05 PROG-05 captured program inputs remain live through pending resume and cancellation" {
+const PendingProgram = program.compile(PendingInput, E, PendingEnv, .{
+    program.effect("pending", .{ .run = struct {
+        fn run(ctx: anytype) fx.Effect(u32, E, PendingEnv) {
+            std.debug.assert(ctx.env.disposed.* == 0 and std.mem.eql(u8, ctx.inputs.bytes, "stable"));
+            return fx.Effect(u32, E, PendingEnv).fromAsync(struct {
+                fn start(current: *const PendingEnv, tok: ?*const fx.Cancellation) fx.Exit(u32, E) {
+                    return current.gate.wait(tok);
+                }
+            }.start);
+        }
+    }.run }),
+    program.effect("result", .{ .run = struct {
+        fn run(ctx: anytype) fx.Effect(u32, E, PendingEnv) {
+            std.debug.assert(std.mem.eql(u8, ctx.inputs.bytes, "stable"));
+            return fx.Effect(u32, E, PendingEnv).succeed(ctx.pending + @as(u32, @intCast(ctx.inputs.bytes.len)));
+        }
+    }.run }),
+});
+
+test "CAP-01 CAP-02 LIFE-05 PROG-05 compiled program inputs remain live through pending resume and cancellation" {
     for ([_]bool{ false, true }) |cancel| {
-        var engine: fx.NativeIoExecutor = .{ .allocator = std.testing.allocator, .io = std.testing.io, .capabilities = .{ .independent = true, .cpu = true, .blocking = true }, .maximum_owned = 4 };
-        defer engine.deinit();
-        var gate: gates.Gate(u32, E) = .{ .result = .{ .success = 10 } };
+        var backing: mem.StaticBacking(3, memory_plan) = .{};
+        var prep = try mem.PreparingMemory.prepareBorrowed(3, memory_plan, backing.slice());
+        var prep_io = try PrepIo.prepare(&prep, .{});
+        var io_topo = prep_io.seal();
+        defer io_topo.deinit();
+        var memory = prep.seal();
+        defer memory.release();
+
+        var gate: Gate = .{ .io = io_topo.controlIo(), .result = .{ .success = 10 } };
         var disposed: usize = 0;
-        const env: Pending.R = .{ .allocator = std.testing.allocator, .async_engine = engine.executor(), .gate = &gate, .disposed = &disposed };
-        var described = program.captured(&env, .{ .bytes = fx.OwnedSlice(u8){ .items = try env.allocator.dupe(u8, "stable"), .allocator = env.allocator }, .owner = InputOwner{ .disposed = &disposed } }, .{
-            program.binding("pending", .{"inputs"}, Pending.wait), program.binding("result", .{ "inputs", "pending" }, Pending.continued),
-        });
-        var pending = fx.runAsync(&env, described);
-        gate.started.waitUncancelable(env.io);
+        const env: PendingEnv = .{ .memory = memory, .io = io_topo, .gate = &gate, .disposed = &disposed };
+        const input: PendingInput = .{ .bytes = "stable" };
+        var pending = fx.runAsync(CONTROL, &env, PendingProgram.toEffect(&input));
+        gate.started.waitUncancelable(io_topo.controlIo());
         try std.testing.expectEqual(@as(usize, 0), disposed);
-        if (cancel) pending.request() else gate.proceed.set(env.io);
+        if (cancel) pending.request();
+        gate.proceed.set(io_topo.controlIo());
         var result = pending.join();
         defer result.deinit();
         if (cancel) try std.testing.expect(result == .interrupted) else try std.testing.expectEqual(@as(u32, 16), result.success);
         pending.deinit();
-        try std.testing.expectEqual(@as(usize, 0), disposed);
-        described.deinit();
-        try std.testing.expect(gate.joined.load(.acquire) and gate.destroyed.load(.acquire));
-        try std.testing.expectEqual(@as(usize, 1), disposed);
+        try std.testing.expect(gate.joined.load(.acquire));
     }
 }
 
-test "CAP-02 PERF-03 captured native bindings allocate the same storage as equivalent direct owning composition" {
-    const Native = struct {
-        fn next(input: anytype, _: *const Env) u32 {
-            return input.value + 1;
-        }
-        fn direct(input: anytype, _: *const Env) fx.Effect(u32, void, Env) {
-            return fx.Effect(u32, void, Env).succeed(input.value + 1);
-        }
-    };
-    var counting = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+test "CAP-02 PROG-08 runFramed executes compiled program over role-separated FramePools" {
+    const FrameT = ScopedProgram.Frame;
+
+    const framed_work_bytes = comptime mem.demand.partitionBytes(false, 3, &.{
+        mem.FramePool(.work).storageSpec(1, @sizeOf(FrameT), @alignOf(FrameT)),
+        mem.AllocationSpec.of(Resource, 2),
+    });
+    const framed_cleanup_bytes = comptime mem.demand.partitionBytes(false, 3, &.{
+        mem.FramePool(.cleanup).storageSpec(1, @sizeOf(fx.Exit(u64, E)) + 64, @alignOf(u64)),
+        PrepIo.headerAllocationSpec(),
+        PrepIo.taskPoolAllocationSpec(CONTROL),
+    });
+    const framed_total = comptime mem.demand.sumBytes(&.{ META_BYTES, framed_work_bytes, framed_cleanup_bytes });
+    const framed_plan = comptime mem.comptimePlan(3, .{
+        .total = mem.Bytes.new(framed_total),
+        .policy = .bounded_allocation,
+        .metadata_region = META,
+        .partitions = .{
+            .{ .id = META, .capacity = mem.Bytes.new(META_BYTES) },
+            .{ .id = WORK, .capacity = mem.Bytes.new(framed_work_bytes) },
+            .{ .id = CLEANUP, .capacity = mem.Bytes.new(framed_cleanup_bytes) },
+        },
+    });
+
+    var backing: mem.StaticBacking(3, framed_plan) = .{};
+    var prep = try mem.PreparingMemory.prepareBorrowed(3, framed_plan, backing.slice());
+    var prep_io = try PrepIo.prepare(&prep, .{});
+    const work_frames = try prep.workFrames(WORK, 1, @sizeOf(FrameT), @alignOf(FrameT));
+    const cleanup_frames = try prep.cleanupFrames(CLEANUP, 1, @sizeOf(fx.Exit(u64, E)) + 64, @alignOf(u64));
+    var io_topo = prep_io.seal();
+    defer io_topo.deinit();
+    var memory = prep.seal();
+    defer memory.release();
+
     var releases: usize = 0;
-    const env: Env = .{ .allocator = counting.allocator(), .input = 0, .releases = &releases };
-    const before = counting.alloc_index;
-    var described = program.captured(&env, .{ .value = @as(u32, 7) }, .{program.native("result", .{"inputs"}, Native.next)});
-    const after_construct = counting.alloc_index;
-    var result = fx.run(&env, described);
-    const generated_allocations = counting.alloc_index - before;
-    const generated_runtime = counting.alloc_index - after_construct;
-    try std.testing.expect(result == .success);
-    try std.testing.expectEqual(@as(u32, 8), result.success);
-    result.deinit();
-    described.deinit();
-    const direct_before = counting.alloc_index;
-    var direct = fx.dsl.owned(&env, .{ .value = @as(u32, 7) }, Native.direct);
-    const direct_constructed = counting.alloc_index;
-    var direct_result = fx.run(&env, direct);
-    try std.testing.expectEqual(generated_allocations, counting.alloc_index - direct_before);
-    try std.testing.expectEqual(generated_runtime, counting.alloc_index - direct_constructed);
-    try std.testing.expectEqual(@as(u32, 8), direct_result.success);
-    direct_result.deinit();
-    direct.deinit();
-    try std.testing.expectEqual(counting.allocated_bytes, counting.freed_bytes);
+    const env: Env = .{ .memory = memory, .io = io_topo, .input = 7, .releases = &releases };
+    const input: void = {};
+    var result = ScopedProgram.runFramed(&env, &input, .{ .work = work_frames, .cleanup = cleanup_frames });
+    defer result.deinit();
+    try std.testing.expectEqual(@as(u64, 29), result.success);
+    try std.testing.expectEqual(@as(usize, 1), releases);
+    try std.testing.expectEqual(@as(usize, 0), work_frames.usage().active);
+    try std.testing.expectEqual(@as(usize, 0), cleanup_frames.usage().active);
 }

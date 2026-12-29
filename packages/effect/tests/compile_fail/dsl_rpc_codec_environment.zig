@@ -1,7 +1,6 @@
-const std = @import("std");
 const fx = @import("effect");
-const Env = struct { allocator: std.mem.Allocator, offset: i64 };
-const Other = struct { allocator: std.mem.Allocator, distinct: bool };
+const Env = struct { memory: fx.memory.Memory, work_region: fx.memory.RegionId = fx.memory.RegionId.named("work"), cleanup_region: fx.memory.RegionId = fx.memory.RegionId.named("cleanup"), offset: i64 };
+const Other = struct { memory: fx.memory.Memory, work_region: fx.memory.RegionId = fx.memory.RegionId.named("work"), cleanup_region: fx.memory.RegionId = fx.memory.RegionId.named("cleanup"), distinct: bool };
 const policy = .{ .unknown_fields = .reject, .duplicate_fields = .reject, .issues = .first };
 const Request = fx.dsl.schemaRecord(Env, .{ .fields = .{ .value = .{ .codec = fx.JsonCodec.signed_integer, .presence = .required } }, .policy = policy });
 const Success = fx.dsl.schemaRecord(Other, .{ .fields = .{ .value = .{ .codec = fx.JsonCodec.signed_integer, .presence = .required } }, .policy = policy });

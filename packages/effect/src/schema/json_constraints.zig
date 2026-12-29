@@ -1,8 +1,8 @@
 //! Static constraint plans, invocation-local candidate state and bounded
 //! provider-supplied pattern execution. No regex runtime is selected by core.
 const std = @import("std");
-const outcomes = @import("../outcome.zig");
-const effects = @import("../effect.zig");
+const outcomes = @import("../core/outcome.zig");
+const effects = @import("../core/effect.zig");
 const Issue = @import("schema_issue.zig").Issue;
 const ast = @import("schema_ast.zig");
 const values = @import("json_value.zig");
@@ -39,21 +39,22 @@ pub fn PatternCapability(comptime R: type) type {
         /// Preserve defects, interruption and finalization failures; successful false is an ordinary non-match.
         pub fn matches(self: @This(), env: *const R, pattern: Pattern, text: []const u8, direction: @import("schema_issue.zig").Direction) outcomes.Exit(bool, Issue) {
             if (pattern.dialect.len == 0 or pattern.maximum_steps == 0 or pattern.timeout.nanoseconds <= 0) return .{ .fail = Issue.init(env, direction, .invalid_value) };
+            const alloc = state.workAllocator(env) orelse return .{ .die = outcomes.Defect.out_of_memory("json_constraints PatternCapability requires R.memory and work_region") };
             const result = self.match(env, pattern, text);
             return switch (result) {
                 .success => |matched| .{ .success = matched },
                 .fail => |problem| blk: {
-                    const dialect = env.allocator.dupe(u8, pattern.dialect) catch break :blk .{ .die = outcomes.Defect.out_of_memory };
-                    const source = env.allocator.dupe(u8, pattern.source) catch {
-                        env.allocator.free(dialect);
-                        break :blk .{ .die = outcomes.Defect.out_of_memory };
+                    const dialect = alloc.dupe(u8, pattern.dialect) catch break :blk .{ .die = outcomes.Defect.out_of_memory("json_constraints pattern dialect allocation failed") };
+                    const source = alloc.dupe(u8, pattern.source) catch {
+                        alloc.free(dialect);
+                        break :blk .{ .die = outcomes.Defect.out_of_memory("json_constraints pattern source allocation failed") };
                     };
                     var issue = Issue.init(env, direction, if (problem == .timeout) .pattern_timeout else .pattern_failure);
-                    issue.detail = .{ .pattern = .{ .dialect = .{ .items = dialect, .allocator = env.allocator }, .source = .{ .items = source, .allocator = env.allocator }, .timeout_nanoseconds = pattern.timeout.nanoseconds } };
+                    issue.detail = .{ .pattern = .{ .dialect = .{ .items = dialect, .allocator = alloc }, .source = .{ .items = source, .allocator = alloc }, .timeout_nanoseconds = pattern.timeout.nanoseconds } };
                     break :blk .{ .fail = issue };
                 },
                 else => switch (direction) {
-                    inline else => |selected| outcomes.mapError(Issue, result, env.allocator, struct {
+                    inline else => |selected| outcomes.mapError(Issue, result, alloc, struct {
                         fn map(problem: PatternError) Issue {
                             return Issue.pure(selected, if (problem == .timeout) .pattern_timeout else .pattern_failure);
                         }
@@ -64,18 +65,19 @@ pub fn PatternCapability(comptime R: type) type {
     };
 }
 fn constraintIssue(env: anytype, direction: @import("schema_issue.zig").Direction, name: []const u8, expected: []const u8, actual: []const u8) outcomes.Exit(void, Issue) {
-    const owned_name = env.allocator.dupe(u8, name) catch return .{ .die = outcomes.Defect.out_of_memory };
-    const owned_expected = env.allocator.dupe(u8, expected) catch {
-        env.allocator.free(owned_name);
-        return .{ .die = outcomes.Defect.out_of_memory };
+    const alloc = state.workAllocator(env) orelse return .{ .die = outcomes.Defect.out_of_memory("json_constraints constraintIssue requires R.memory and work_region") };
+    const owned_name = alloc.dupe(u8, name) catch return .{ .die = outcomes.Defect.out_of_memory("json_constraints constraint allocation failed") };
+    const owned_expected = alloc.dupe(u8, expected) catch {
+        alloc.free(owned_name);
+        return .{ .die = outcomes.Defect.out_of_memory("json_constraints constraint allocation failed") };
     };
-    const owned_actual = env.allocator.dupe(u8, actual) catch {
-        env.allocator.free(owned_expected);
-        env.allocator.free(owned_name);
-        return .{ .die = outcomes.Defect.out_of_memory };
+    const owned_actual = alloc.dupe(u8, actual) catch {
+        alloc.free(owned_expected);
+        alloc.free(owned_name);
+        return .{ .die = outcomes.Defect.out_of_memory("json_constraints constraint allocation failed") };
     };
     var issue = Issue.init(env, direction, .constraint);
-    issue.detail = .{ .constraint = .{ .name = .{ .items = owned_name, .allocator = env.allocator }, .expected = .{ .items = owned_expected, .allocator = env.allocator }, .actual = .{ .items = owned_actual, .allocator = env.allocator } } };
+    issue.detail = .{ .constraint = .{ .name = .{ .items = owned_name, .allocator = alloc }, .expected = .{ .items = owned_expected, .allocator = alloc }, .actual = .{ .items = owned_actual, .allocator = alloc } } };
     return .{ .fail = issue };
 }
 fn atIndex(comptime A: type, env: anytype, result: outcomes.Exit(A, Issue), index: usize) outcomes.Exit(A, Issue) {
@@ -84,7 +86,7 @@ fn atIndex(comptime A: type, env: anytype, result: outcomes.Exit(A, Issue), inde
     issue.bindAllocator(env);
     issue.prependIndex(index) catch {
         issue.deinit();
-        return .{ .die = outcomes.Defect.out_of_memory };
+        return .{ .die = outcomes.Defect.out_of_memory("json_constraints issue path allocation failed") };
     };
     return .{ .fail = issue };
 }
@@ -94,7 +96,7 @@ fn atField(comptime A: type, env: anytype, result: outcomes.Exit(A, Issue), name
     issue.bindAllocator(env);
     issue.prependField(name) catch {
         issue.deinit();
-        return .{ .die = outcomes.Defect.out_of_memory };
+        return .{ .die = outcomes.Defect.out_of_memory("json_constraints issue path allocation failed") };
     };
     return .{ .fail = issue };
 }
@@ -262,7 +264,8 @@ pub fn Enumeration(comptime R: type, comptime known: []const []const u8, comptim
                 matched = index;
             };
             if (matched == null and unknown == .reject) return .{ .fail = Issue.init(env, .decode, .constraint) };
-            return .{ .success = .{ .text = .{ .items = env.allocator.dupe(u8, input.string) catch return .{ .die = outcomes.Defect.out_of_memory }, .allocator = env.allocator }, .known_index = matched } };
+            const alloc = state.workAllocator(env) orelse return .{ .die = outcomes.Defect.out_of_memory("json_constraints enum decode requires R.memory and work_region") };
+            return .{ .success = .{ .text = .{ .items = alloc.dupe(u8, input.string) catch return .{ .die = outcomes.Defect.out_of_memory("json_constraints enum decode allocation failed") }, .allocator = alloc }, .known_index = matched } };
         }
         /// Encode using the caller’s scratch scope; preserve input owners while borrowed string/number views are in use.
         pub fn encodeWithin(env: *const R, input: *const Decoded, _: *state.EncodeState) outcomes.Exit(std.json.Value, Issue) {
@@ -363,7 +366,7 @@ pub fn Prefix(comptime R: type, comptime prefix: anytype, comptime rest: anytype
             const items = input.array.items;
             if (items.len < policy.minimum or items.len > policy.maximum or (!has_rest and items.len > prefix.len)) return .{ .fail = Issue.init(env, .decode, .constraint) };
             if (policy.unique) for (items, 0..) |*item, index| for (items[0..index]) |*prior| if (values.equal(item, prior)) return .{ .fail = Issue.init(env, .decode, .constraint) };
-            var result: Decoded = .{ .original = values.Owned.copy(env, input) catch return .{ .die = outcomes.Defect.out_of_memory }, .prefix_values = undefined, .rest_values = null };
+            var result: Decoded = .{ .original = values.Owned.copy(env, input) catch return .{ .die = outcomes.Defect.out_of_memory("json_constraints prefix copy failed") }, .prefix_values = undefined, .rest_values = null };
             inline for (0..prefix.len) |index| result.prefix_values[index] = null;
             var transferred = false;
             defer if (!transferred) result.deinit();
@@ -377,20 +380,21 @@ pub fn Prefix(comptime R: type, comptime prefix: anytype, comptime rest: anytype
                 }
             }
             if (comptime has_rest) {
+                const alloc = state.workAllocator(env) orelse return .{ .die = outcomes.Defect.out_of_memory("json_constraints prefix rest requires R.memory and work_region") };
                 const tail = result.original.value.array.items[@min(items.len, prefix.len)..];
-                const decoded = env.allocator.alloc(Rest, tail.len) catch return .{ .die = outcomes.Defect.out_of_memory };
+                const decoded = alloc.alloc(Rest, tail.len) catch return .{ .die = outcomes.Defect.out_of_memory("json_constraints prefix rest allocation failed") };
                 var count: usize = 0;
                 for (tail, decoded) |*item, *slot| {
                     const checked = atIndex(Rest, env, decodeChild(rest, env, item, traversal), prefix.len + count);
                     if (checked != .success) {
                         for (decoded[0..count]) |*value| outcomes.discardPayload(value);
-                        env.allocator.free(decoded);
+                        alloc.free(decoded);
                         return outcomes.castFailure(Decoded, checked);
                     }
                     slot.* = checked.success;
                     count += 1;
                 }
-                result.rest_values = .{ .items = decoded, .allocator = env.allocator };
+                result.rest_values = .{ .items = decoded, .allocator = alloc };
             }
             transferred = true;
             return .{ .success = result };
@@ -404,7 +408,7 @@ pub fn Prefix(comptime R: type, comptime prefix: anytype, comptime rest: anytype
                     if (absent_seen) return .{ .fail = Issue.init(env, .encode, .missing_field) };
                     const encoded = atIndex(std.json.Value, env, encodeChild(element.codec, env, value, traversal), index);
                     if (encoded != .success) return encoded;
-                    array.append(encoded.success) catch return .{ .die = outcomes.Defect.out_of_memory };
+                    array.append(encoded.success) catch return .{ .die = outcomes.Defect.out_of_memory("json_constraints prefix encode allocation failed") };
                 } else {
                     if (element.required) return atIndex(std.json.Value, env, .{ .fail = Issue.init(env, .encode, .missing_field) }, index);
                     absent_seen = true;
@@ -415,7 +419,7 @@ pub fn Prefix(comptime R: type, comptime prefix: anytype, comptime rest: anytype
                 for (tail.items, 0..) |*item, tail_index| {
                     const encoded = atIndex(std.json.Value, env, encodeChild(rest, env, item, traversal), prefix.len + tail_index);
                     if (encoded != .success) return encoded;
-                    array.append(encoded.success) catch return .{ .die = outcomes.Defect.out_of_memory };
+                    array.append(encoded.success) catch return .{ .die = outcomes.Defect.out_of_memory("json_constraints prefix rest encode allocation failed") };
                 }
             };
             if (array.items.len < policy.minimum or array.items.len > policy.maximum) return .{ .fail = Issue.init(env, .encode, .constraint) };
@@ -553,7 +557,7 @@ pub fn Object(comptime R: type, comptime properties: anytype, comptime name_code
                     issue.bindAllocator(env);
                     issue.prependPropertyName(name) catch {
                         issue.deinit();
-                        return .{ .die = outcomes.Defect.out_of_memory };
+                        return .{ .die = outcomes.Defect.out_of_memory("json_constraints property name issue allocation failed") };
                     };
                     return .{ .fail = issue };
                 }
@@ -563,20 +567,21 @@ pub fn Object(comptime R: type, comptime properties: anytype, comptime name_code
         }
         /// Decode using existing invocation-local traversal. String results borrow input; composite results retain owned documents/children.
         pub fn decodeWithin(env: *const R, input: *const std.json.Value, traversal: *state.DecodeState) outcomes.Exit(Decoded, Issue) {
+            const alloc = state.workAllocator(env) orelse return .{ .die = outcomes.Defect.out_of_memory("json_constraints object decode requires R.memory and work_region") };
             if (input.* != .object) return .{ .fail = Issue.init(env, .decode, .{ .expected = .object }) };
             const count = input.object.count();
             if (count < policy.minimum_properties or count > policy.maximum_properties) return .{ .fail = Issue.init(env, .decode, .constraint) };
             inline for (properties) |property| if (property.required and !input.object.contains(property.name)) return atField(Decoded, env, .{ .fail = Issue.init(env, .decode, .missing_field) }, property.name);
-            var original = values.Owned.copy(env, input) catch return .{ .die = outcomes.Defect.out_of_memory };
-            const entries = env.allocator.alloc(Entry, count) catch {
+            var original = values.Owned.copy(env, input) catch return .{ .die = outcomes.Defect.out_of_memory("json_constraints object copy failed") };
+            const entries = alloc.alloc(Entry, count) catch {
                 original.deinit();
-                return .{ .die = outcomes.Defect.out_of_memory };
+                return .{ .die = outcomes.Defect.out_of_memory("json_constraints object entries allocation failed") };
             };
             var initialized: usize = 0;
             var transferred = false;
             defer if (!transferred) {
                 for (entries[0..initialized]) |*entry| entry.deinit();
-                env.allocator.free(entries);
+                alloc.free(entries);
                 original.deinit();
             };
             var iterator = original.value.object.iterator();
@@ -584,7 +589,7 @@ pub fn Object(comptime R: type, comptime properties: anytype, comptime name_code
                 const checked_name = nameCheck(env, item.key_ptr.*, .decode);
                 if (checked_name != .success) return outcomes.castFailure(Decoded, checked_name);
                 const entry = &entries[initialized];
-                entry.* = .{ .name = .{ .items = env.allocator.dupe(u8, item.key_ptr.*) catch return .{ .die = outcomes.Defect.out_of_memory }, .allocator = env.allocator }, .known = undefined, .pattern = undefined };
+                entry.* = .{ .name = .{ .items = alloc.dupe(u8, item.key_ptr.*) catch return .{ .die = outcomes.Defect.out_of_memory("json_constraints object key allocation failed") }, .allocator = alloc }, .known = undefined, .pattern = undefined };
                 inline for (0..properties.len) |index| entry.known[index] = null;
                 inline for (0..patterns.len) |index| entry.pattern[index] = null;
                 initialized += 1;
@@ -614,7 +619,7 @@ pub fn Object(comptime R: type, comptime properties: anytype, comptime name_code
                 }
             }
             transferred = true;
-            return .{ .success = .{ .original = original, .entries = entries, .allocator = env.allocator } };
+            return .{ .success = .{ .original = original, .entries = entries, .allocator = alloc } };
         }
         fn combine(env: *const R, selected: *?std.json.Value, encoded: outcomes.Exit(std.json.Value, Issue)) outcomes.Exit(void, Issue) {
             if (encoded != .success) return outcomes.castFailure(void, encoded);
@@ -652,7 +657,7 @@ pub fn Object(comptime R: type, comptime properties: anytype, comptime name_code
                     if (encoded != .success) return atField(std.json.Value, env, encoded, entry.name.items);
                     selected = encoded.success;
                 };
-                result.object.put(traversal.scratch, entry.name.items, selected orelse return .{ .fail = Issue.init(env, .encode, .unknown_field) }) catch return .{ .die = outcomes.Defect.out_of_memory };
+                result.object.put(traversal.scratch, entry.name.items, selected orelse return .{ .fail = Issue.init(env, .encode, .unknown_field) }) catch return .{ .die = outcomes.Defect.out_of_memory("json_constraints object encode allocation failed") };
             }
             inline for (properties) |property| if (property.required and !result.object.contains(property.name)) return atField(std.json.Value, env, .{ .fail = Issue.init(env, .encode, .missing_field) }, property.name);
             return .{ .success = result };

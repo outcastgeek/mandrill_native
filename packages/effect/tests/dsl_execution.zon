@@ -31,6 +31,7 @@
     "examples/dsl/activation_projection.zig",
     "examples/dsl/order.zig",
     "examples/dsl/withdrawal.zig",
+    "examples/dsl/bounded_cafe_receipt.zig",
     "proofs/dsl-resource-lifetime.zig",
     "proofs/dsl-resources.zig",
     "proofs/dsl-layers-permits.zig",

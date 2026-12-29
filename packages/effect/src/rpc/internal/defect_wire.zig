@@ -1,38 +1,24 @@
 //! Explicit remote-defect payload: one kind discriminator followed by UTF-8
 //! diagnostic bytes. The envelope's payload bound applies before decoding.
 const std = @import("std");
-const outcomes = @import("../../outcome.zig");
+const outcomes = @import("../../core/outcome.zig");
+const diagnostics = @import("../../runtime/diagnostics.zig");
 const Protocol = @import("../rpc_error.zig").Protocol;
 const RemoteDefect = @import("../rpc_error.zig").RemoteDefect;
 
-/// Encode a value into its wire representation.
-/// Parameters:
-/// - `env: anytype`: Borrowed caller environment supplying allocator, I/O, and selected capabilities.
-/// - `defect: outcomes.Defect`: Unexpected failure represented separately from typed errors.
-/// - `max_payload_bytes: usize`: Maximum permitted encoded payload size.
-/// Returns (`outcomes.Exit(outcomes.OwnedSlice(u8), Protocol)`): Carries `outcomes.OwnedSlice(u8)` on `.success` or `Protocol` on `.fail`; `.die`, `.interrupt`, and `.cleanup` preserve other terminal causes.
-pub fn encode(env: anytype, defect: outcomes.Defect, max_payload_bytes: usize) outcomes.Exit(outcomes.OwnedSlice(u8), Protocol) {
-    const R = @typeInfo(@TypeOf(env)).pointer.child;
-    if (!@hasField(R, "allocator") or @FieldType(R, "allocator") != std.mem.Allocator)
-        @compileError("RPC defect wire requires R.allocator");
+/// Encode a defect payload using an explicit regional allocator (drawn from `R.memory`).
+pub fn encode(allocator: std.mem.Allocator, defect: outcomes.Defect, max_payload_bytes: usize) outcomes.Exit(outcomes.OwnedSlice(u8), Protocol) {
     if (!std.unicode.utf8ValidateSlice(defect.message)) return .{ .fail = .malformed_envelope };
     const size = std.math.add(usize, @sizeOf(u8), defect.message.len) catch return .{ .fail = .frame_too_large };
     if (size > max_payload_bytes) return .{ .fail = .frame_too_large };
-    const bytes = env.allocator.alloc(u8, size) catch return .{ .die = outcomes.Defect.out_of_memory };
+    const bytes = allocator.alloc(u8, size) catch return .{ .die = outcomes.Defect.out_of_memory(diagnostics.allocation_failed) };
     bytes[0] = @backingInt(defect.kind);
     std.mem.copyForwards(u8, bytes[@sizeOf(u8)..], defect.message);
-    return .{ .success = .{ .items = bytes, .allocator = env.allocator } };
+    return .{ .success = .{ .items = bytes, .allocator = allocator } };
 }
 
-/// Decode a value from its wire representation.
-/// Parameters:
-/// - `env: anytype`: Borrowed caller environment supplying allocator, I/O, and selected capabilities.
-/// - `bytes: []const u8`: Borrowed input; keep its owner alive until the operation has copied or joined it.
-/// Returns (`outcomes.Exit(RemoteDefect, Protocol)`): Carries `RemoteDefect` on `.success` or `Protocol` on `.fail`; `.die`, `.interrupt`, and `.cleanup` preserve other terminal causes.
-pub fn decode(env: anytype, bytes: []const u8) outcomes.Exit(RemoteDefect, Protocol) {
-    const R = @typeInfo(@TypeOf(env)).pointer.child;
-    if (!@hasField(R, "allocator") or @FieldType(R, "allocator") != std.mem.Allocator)
-        @compileError("RPC defect wire requires R.allocator");
+/// Decode a defect payload using an explicit regional allocator (drawn from `R.memory`).
+pub fn decode(allocator: std.mem.Allocator, bytes: []const u8) outcomes.Exit(RemoteDefect, Protocol) {
     if (bytes.len < @sizeOf(u8)) return .{ .fail = .malformed_envelope };
     const kind_info = @typeInfo(outcomes.Defect.Kind).@"enum";
     var known_kind = false;
@@ -43,6 +29,6 @@ pub fn decode(env: anytype, bytes: []const u8) outcomes.Exit(RemoteDefect, Proto
     const kind: outcomes.Defect.Kind = @fromBackingInt(@as(kind_info.tag_type, @intCast(bytes[0])));
     const text = bytes[@sizeOf(u8)..];
     if (!std.unicode.utf8ValidateSlice(text)) return .{ .fail = .malformed_envelope };
-    const copied = env.allocator.dupe(u8, text) catch return .{ .die = outcomes.Defect.out_of_memory };
-    return .{ .success = .{ .kind = kind, .diagnostic = .{ .items = copied, .allocator = env.allocator } } };
+    const copied = allocator.dupe(u8, text) catch return .{ .die = outcomes.Defect.out_of_memory(diagnostics.allocation_failed) };
+    return .{ .success = .{ .kind = kind, .diagnostic = .{ .items = copied, .allocator = allocator } } };
 }

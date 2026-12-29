@@ -1,6 +1,6 @@
 //! Inferred runtime activity inputs reuse the native record/replay authority.
-const effects = @import("../effect.zig");
-const outcomes = @import("../outcome.zig");
+const effects = @import("../core/effect.zig");
+const outcomes = @import("../core/outcome.zig");
 const roles = @import("../dsl/roles.zig");
 const inference = @import("../dsl/inference.zig");
 const execution = @import("activity_execution.zig");

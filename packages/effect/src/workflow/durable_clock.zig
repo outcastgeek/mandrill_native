@@ -1,9 +1,9 @@
 //! Recoverable deadline contract. Wall deadlines are data; local monotonic
 //! sleeps remain the caller's runtime concern. Due work is claimed and fenced.
 const std = @import("std");
-const effects = @import("../effect.zig");
-const outcomes = @import("../outcome.zig");
-const deadlines = @import("../deadline.zig");
+const effects = @import("../core/effect.zig");
+const outcomes = @import("../core/outcome.zig");
+const deadlines = @import("../services/deadline.zig");
 const workflow = @import("workflow_types.zig");
 
 /// Stable key of a durable workflow timer.

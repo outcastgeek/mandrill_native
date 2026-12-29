@@ -1,7 +1,7 @@
 //! Named tagged unions with compile-time checked Zig constructors and tags.
 const std = @import("std");
-const outcomes = @import("../outcome.zig");
-const effects = @import("../effect.zig");
+const outcomes = @import("../core/outcome.zig");
+const effects = @import("../core/effect.zig");
 const Issue = @import("schema_issue.zig").Issue;
 const legacy = @import("../schema.zig");
 const structural = @import("internal/structural.zig");
@@ -74,8 +74,7 @@ pub fn Variant(
             !std.unicode.utf8ValidateSlice(discriminator) or !std.unicode.utf8ValidateSlice(payload_name) or
             std.mem.eql(u8, discriminator, payload_name))
             @compileError("Variant discriminator and payload keys must be distinct nonempty UTF-8");
-        if (!@hasField(R, "allocator") or @FieldType(R, "allocator") != std.mem.Allocator)
-            @compileError("Variant requires R.allocator");
+        structural.requireMemoryEnvironment(R, "Variant");
         for (cases, 0..) |item, index| {
             if (!@hasField(Fields, item.field_name)) @compileError("Variant case is not a Zig union field");
             if (item.wire_tag.len == 0 or !std.unicode.utf8ValidateSlice(item.wire_tag))
@@ -133,7 +132,7 @@ pub fn Variant(
                     issue.bindAllocator(env);
                     issue.prependField(payload_name) catch {
                         issue.deinit();
-                        return .{ .die = outcomes.Defect.out_of_memory };
+                        return .{ .die = outcomes.Defect.out_of_memory("variant writeJson issue path allocation failed") };
                     };
                     return .{ .fail = issue };
                 }
@@ -146,20 +145,21 @@ pub fn Variant(
         pub fn encodeBytesWith(env: *const R, value: *const T, limits: @import("json_writer.zig").Limits) outcomes.Exit(outcomes.OwnedSlice(u8), Issue) {
             const W = @import("json_writer.zig");
             if (!limits.valid()) return .{ .fail = Issue.init(env, .encode, .invalid_value) };
-            var writer = W.Writer.init(env, limits);
+            var writer = W.Writer.init(env, limits) catch return .{ .die = outcomes.Defect.out_of_memory("variant encodeBytesWith requires R.memory and work_region") };
             defer writer.deinit();
             if (comptime supports_direct_writer) {
                 const checked = writeJson(env, value, &writer);
                 if (checked != .success) return outcomes.castFailure(outcomes.OwnedSlice(u8), checked);
             } else {
-                var arena = std.heap.ArenaAllocator.init(env.allocator);
-                defer arena.deinit();
-                var state: structural.EncodeState = .{ .scratch = arena.allocator() };
+                const scratch = structural.scratchAllocator(env) orelse return .{ .die = outcomes.Defect.out_of_memory("variant encodeBytesWith requires R.memory/work_region or R.scratch") };
+                var tracked = structural.TrackedScratch.init(scratch);
+                defer tracked.deinit();
+                var state: structural.EncodeState = .{ .scratch = tracked.allocator() };
                 const encoded = encodeWithin(env, value, &state);
                 if (encoded != .success) return outcomes.castFailure(outcomes.OwnedSlice(u8), encoded);
                 writer.json(&encoded.success) catch |problem| return W.failureWith(env, .encode, problem, &writer);
             }
-            return .{ .success = writer.finish() catch return .{ .die = outcomes.Defect.out_of_memory } };
+            return .{ .success = writer.finish() catch return .{ .die = outcomes.Defect.out_of_memory("variant encodeBytesWith finish allocation failed") } };
         }
 
         fn encodedCases() [cases.len]ast.Case {
@@ -218,7 +218,7 @@ pub fn Variant(
             var problem = Issue.init(env, .decode, kind);
             problem.prependField(name) catch {
                 problem.deinit();
-                return .{ .die = outcomes.Defect.out_of_memory };
+                return .{ .die = outcomes.Defect.out_of_memory("variant issue path allocation failed") };
             };
             return .{ .fail = problem };
         }
@@ -277,7 +277,7 @@ pub fn Variant(
                             issue.bindAllocator(env);
                             issue.prependField(payload_name) catch {
                                 issue.deinit();
-                                break :blk .{ .die = outcomes.Defect.out_of_memory };
+                                break :blk .{ .die = outcomes.Defect.out_of_memory("variant decode issue path allocation failed") };
                             };
                             break :blk .{ .fail = issue };
                         },
@@ -329,18 +329,18 @@ pub fn Variant(
             inline for (cases) |item| {
                 if (std.mem.eql(u8, active, item.field_name)) {
                     object.put(state.scratch, discriminator, .{ .string = item.wire_tag }) catch
-                        return .{ .die = outcomes.Defect.out_of_memory };
+                        return .{ .die = outcomes.Defect.out_of_memory("variant encode discriminator allocation failed") };
                     const payload = @field(record_value.get(value).*, item.field_name);
                     const encoded = encodeCase(item, env, &payload, state);
                     switch (encoded) {
                         .success => |json_payload| object.put(state.scratch, payload_name, json_payload) catch
-                            return .{ .die = outcomes.Defect.out_of_memory },
+                            return .{ .die = outcomes.Defect.out_of_memory("variant encode payload allocation failed") },
                         .fail => |original| {
                             var issue = original;
                             issue.bindAllocator(env);
                             issue.prependField(payload_name) catch {
                                 issue.deinit();
-                                return .{ .die = outcomes.Defect.out_of_memory };
+                                return .{ .die = outcomes.Defect.out_of_memory("variant encode issue path allocation failed") };
                             };
                             return .{ .fail = issue };
                         },
@@ -354,36 +354,37 @@ pub fn Variant(
 
         /// Encode directly into owned bytes.
         /// Parameters:
-        /// - `env: *const R`: Borrowed caller environment supplying allocator, I/O, and selected
-        ///   capabilities.
+        /// - `env: *const R`: Borrowed caller environment supplying sealed `memory`, `work_region`, and optional `scratch`.
         /// - `value: *const T`: Borrowed input; keep its owner alive until the operation has copied or
         ///   joined it.
         /// Returns (`outcomes.Exit(outcomes.OwnedSlice(u8), Issue)`): Carries `outcomes.OwnedSlice(u8)` on `.success` or `Issue` on `.fail`; `.die`, `.interrupted`, and `.finalization_failed` preserve other terminal causes.
         pub fn encodeBytesDirect(env: *const R, value: *const T) outcomes.Exit(outcomes.OwnedSlice(u8), Issue) {
-            var arena = std.heap.ArenaAllocator.init(env.allocator);
-            defer arena.deinit();
-            var state: structural.EncodeState = .{ .scratch = arena.allocator() };
+            const alloc = structural.workAllocator(env) orelse return .{ .die = outcomes.Defect.out_of_memory("variant encodeBytesDirect requires R.memory and work_region") };
+            const scratch = structural.scratchAllocator(env) orelse return .{ .die = outcomes.Defect.out_of_memory("variant encodeBytesDirect requires R.memory/work_region or R.scratch") };
+            var tracked = structural.TrackedScratch.init(scratch);
+            defer tracked.deinit();
+            var state: structural.EncodeState = .{ .scratch = tracked.allocator() };
             const encoded = encodeWithin(env, value, &state);
             const json = switch (encoded) {
                 .success => |item| item,
                 else => return outcomes.castFailure(outcomes.OwnedSlice(u8), encoded),
             };
-            const bytes = std.json.Stringify.valueAlloc(env.allocator, json, .{}) catch
-                return .{ .die = outcomes.Defect.out_of_memory };
-            return .{ .success = .{ .items = bytes, .allocator = env.allocator } };
+            const bytes = std.json.Stringify.valueAlloc(alloc, json, .{}) catch
+                return .{ .die = outcomes.Defect.out_of_memory("variant encodeBytesDirect stringify allocation failed") };
+            return .{ .success = .{ .items = bytes, .allocator = alloc } };
         }
 
         /// Validate input immediately against this schema.
         /// Parameters:
-        /// - `env: *const R`: Borrowed caller environment supplying allocator, I/O, and selected
-        ///   capabilities.
+        /// - `env: *const R`: Borrowed caller environment supplying sealed `memory`, `work_region`, and optional `scratch`.
         /// - `value: *const T`: Borrowed input; keep its owner alive until the operation has copied or
         ///   joined it.
         /// Returns (`outcomes.Exit(void, Issue)`): Carries no value on `.success` or `Issue` on `.fail`; `.die`, `.interrupted`, and `.finalization_failed` preserve other terminal causes.
         pub fn validateDirect(env: *const R, value: *const T) outcomes.Exit(void, Issue) {
-            var arena = std.heap.ArenaAllocator.init(env.allocator);
-            defer arena.deinit();
-            var state: structural.EncodeState = .{ .scratch = arena.allocator() };
+            const scratch = structural.scratchAllocator(env) orelse return .{ .die = outcomes.Defect.out_of_memory("variant validateDirect requires R.memory/work_region or R.scratch") };
+            var tracked = structural.TrackedScratch.init(scratch);
+            defer tracked.deinit();
+            var state: structural.EncodeState = .{ .scratch = tracked.allocator() };
             const checked = encodeWithin(env, value, &state);
             return switch (checked) {
                 .success => .{ .success = {} },

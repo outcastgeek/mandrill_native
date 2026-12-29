@@ -1,4 +1,4 @@
-const effects = @import("../effect.zig");
+const effects = @import("../core/effect.zig");
 
 pub fn borrow(comptime E: type, comptime R: type, comptime name: []const u8) effects.Effect(*const @FieldType(R, name), E, R) {
     return effects.Effect(*const @FieldType(R, name), E, R).sync(struct {

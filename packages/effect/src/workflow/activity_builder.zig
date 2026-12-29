@@ -1,5 +1,5 @@
 //! Completed activity declarations pair codecs, body and stable identity.
-const effects = @import("../effect.zig");
+const effects = @import("../core/effect.zig");
 const activities = @import("activity.zig");
 
 /// Pairs a stable activity identity and payload/outcome codecs with an

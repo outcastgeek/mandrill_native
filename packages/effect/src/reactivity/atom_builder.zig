@@ -1,7 +1,7 @@
 //! Compile-time atom declarations keep names, dependencies, write capability
 //! and Effect result types checked at definition time.
 const atoms = @import("atom.zig");
-const effects = @import("../effect.zig");
+const effects = @import("../core/effect.zig");
 
 /// Comptime atom builder for a stable identity, key selector, dependencies,
 /// and typed read body. `readOnly` omits mutation; `writable` requires a
@@ -84,10 +84,10 @@ pub fn AtomBuilder(comptime A: type, comptime E: type, comptime R: type) type {
         ///   replayed data.
         /// - `key: comptime fn (*const R) []const u8`: Compile-time stable identity used for matching, deduplication, or replay.
         /// - `dependencies: comptime []const Defined.KeySelector`: Compile-time dependency selectors required to construct this component.
-        /// - `read: comptime fn (*const R) @import("../effect.zig").Effect(A, E, R)`: Compile-time typed function selected at comptime; no runtime callback lookup
+        /// - `read: comptime fn (*const R) effects.Effect(A, E, R)`: Compile-time typed function selected at comptime; no runtime callback lookup
         ///   is required.
         /// Returns (`Defined`): The completed statically checked definition from this builder.
-        pub fn readOnly(comptime name: []const u8, comptime version: u32, comptime key: fn (*const R) []const u8, comptime dependencies: []const Defined.KeySelector, comptime read: fn (*const R) @import("../effect.zig").Effect(A, E, R)) Defined {
+        pub fn readOnly(comptime name: []const u8, comptime version: u32, comptime key: fn (*const R) []const u8, comptime dependencies: []const Defined.KeySelector, comptime read: fn (*const R) effects.Effect(A, E, R)) Defined {
             return Defined.readOnly(name, version, key, dependencies, read);
         }
 
@@ -100,12 +100,12 @@ pub fn AtomBuilder(comptime A: type, comptime E: type, comptime R: type) type {
         ///   replayed data.
         /// - `key: comptime fn (*const R) []const u8`: Compile-time stable identity used for matching, deduplication, or replay.
         /// - `dependencies: comptime []const Defined.KeySelector`: Compile-time dependency selectors required to construct this component.
-        /// - `read: comptime fn (*const R) @import("../effect.zig").Effect(A, E, R)`: Compile-time typed function selected at comptime; no runtime callback lookup
+        /// - `read: comptime fn (*const R) effects.Effect(A, E, R)`: Compile-time typed function selected at comptime; no runtime callback lookup
         ///   is required.
-        /// - `write: comptime fn (*const A, *const R) @import("../effect.zig").Effect(void, E, R)`: Compile-time typed function selected at comptime; no runtime callback lookup
+        /// - `write: comptime fn (*const A, *const R) effects.Effect(void, E, R)`: Compile-time typed function selected at comptime; no runtime callback lookup
         ///   is required.
         /// Returns (`Defined`): The completed statically checked definition from this builder.
-        pub fn writable(comptime name: []const u8, comptime version: u32, comptime key: fn (*const R) []const u8, comptime dependencies: []const Defined.KeySelector, comptime read: fn (*const R) @import("../effect.zig").Effect(A, E, R), comptime write: fn (*const A, *const R) @import("../effect.zig").Effect(void, E, R)) Defined {
+        pub fn writable(comptime name: []const u8, comptime version: u32, comptime key: fn (*const R) []const u8, comptime dependencies: []const Defined.KeySelector, comptime read: fn (*const R) effects.Effect(A, E, R), comptime write: fn (*const A, *const R) effects.Effect(void, E, R)) Defined {
             return Defined.writable(name, version, key, dependencies, read, write);
         }
     };

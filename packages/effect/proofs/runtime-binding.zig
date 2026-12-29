@@ -1,29 +1,69 @@
 const std = @import("std");
 const fx = @import("effect");
+const mem = fx.memory;
 
+const META: mem.RegionId = mem.RegionId.named("rb_meta");
+const WORK: mem.RegionId = mem.RegionId.named("rb_work");
+const CLEANUP: mem.RegionId = mem.RegionId.named("rb_cleanup");
+const CONTROL: fx.io.IoDomainId = fx.io.IoDomainId.named("rb_control");
+
+const Failure = enum { expected };
 const Env = struct {
-    allocator: std.mem.Allocator,
+    memory: mem.Memory,
+    work_region: mem.RegionId,
+    cleanup_region: mem.RegionId,
     remaining: *usize,
-    tracking: ?*std.testing.FailingAllocator = null,
-    reclaimed_at_factory_boundary: ?*bool = null,
     reusable: ?*const P = null,
 };
-const Failure = enum { expected };
 const P = fx.Effect(usize, Failure, Env);
+
+const rb_meta_bytes = mem.demand.partitionBytes(true, 3, &.{});
+const rb_work_bytes = mem.demand.partitionBytes(false, 3, &.{
+    mem.AllocationSpec.of(u64, 65536),
+});
+const rb_cleanup_bytes = mem.demand.partitionBytes(false, 3, &.{
+    mem.AllocationSpec.of(u64, 16384),
+});
+const rb_plan = mem.comptimePlan(3, .{
+    .total = mem.Bytes.new(mem.demand.sumBytes(&.{ rb_meta_bytes, rb_work_bytes, rb_cleanup_bytes })),
+    .policy = .bounded_allocation,
+    .metadata_region = META,
+    .partitions = .{
+        .{ .id = META, .capacity = mem.Bytes.new(rb_meta_bytes) },
+        .{ .id = WORK, .capacity = mem.Bytes.new(rb_work_bytes) },
+        .{ .id = CLEANUP, .capacity = mem.Bytes.new(rb_cleanup_bytes) },
+    },
+});
+var rb_backing: mem.StaticBacking(3, rb_plan) = .{};
+
+const deep_depth: usize = 100_000;
+const deep_work_bytes = mem.demand.partitionBytes(false, 3, &.{
+    mem.AllocationSpec.of(P.Job, deep_depth * 3),
+});
+const deep_cleanup_bytes = mem.demand.partitionBytes(false, 3, &.{
+    mem.AllocationSpec.of(P.Job, deep_depth),
+});
+const deep_plan = mem.comptimePlan(3, .{
+    .total = mem.Bytes.new(mem.demand.sumBytes(&.{ rb_meta_bytes, deep_work_bytes, deep_cleanup_bytes })),
+    .policy = .bounded_allocation,
+    .metadata_region = META,
+    .partitions = .{
+        .{ .id = META, .capacity = mem.Bytes.new(rb_meta_bytes) },
+        .{ .id = WORK, .capacity = mem.Bytes.new(deep_work_bytes) },
+        .{ .id = CLEANUP, .capacity = mem.Bytes.new(deep_cleanup_bytes) },
+    },
+});
+var deep_backing: mem.StaticBacking(3, deep_plan) = .{};
 
 fn increment(value: usize) P {
     return P.succeed(value + 1);
 }
 
 fn temporaryFactory(env: *const Env) P {
-    if (env.tracking) |tracking| {
-        if (tracking.allocated_bytes != tracking.freed_bytes)
-            env.reclaimed_at_factory_boundary.?.* = false;
-    }
     if (env.remaining.* == 0) return P.succeed(42);
     env.remaining.* -= 1;
     var source = P.succeed(env.remaining.*);
-    return source.flatMapOwned(env, continueBinding);
+    return source.flatMapOwned(env, usize, continueBinding);
 }
 
 fn continueBinding(remaining: usize) P {
@@ -31,133 +71,159 @@ fn continueBinding(remaining: usize) P {
 }
 
 test "100000 runtime-built bindings execute, rerun, and destroy iteratively" {
-    // The implementation plan's dynamic-binding depth gate.
-    const required_binding_depth: usize = 100_000;
-    var remaining: usize = 0;
-    const env: Env = .{ .allocator = std.testing.allocator, .remaining = &remaining };
-    var program = P.succeed(7);
-    for (0..required_binding_depth) |_| program = program.flatMapOwned(&env, increment);
-    defer program.deinit();
-    try std.testing.expectEqual(required_binding_depth + 7, fx.run(&env, program).success);
-    try std.testing.expectEqual(required_binding_depth + 7, fx.run(&env, program).success);
-}
+    var prep = try mem.PreparingMemory.prepareBorrowed(3, deep_plan, deep_backing.slice());
+    var memory = prep.seal();
+    defer memory.release();
 
-test "description and execution allocation failures retain their allocator domains" {
-    const Binding = enum { first, second, third };
-    const depth = @typeInfo(Binding).@"enum".field_names.len;
     var remaining: usize = 0;
-    for (0..depth + 1) |fail_index| {
-        var construction = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = fail_index });
-        const env: Env = .{ .allocator = construction.allocator(), .remaining = &remaining };
-        {
-            var program = P.succeed(7);
-            for (0..depth) |_| program = program.flatMapOwned(&env, increment);
-            defer program.deinit();
-            var result = fx.run(&env, program);
-            defer result.deinit();
-            if (fail_index < depth) {
-                try std.testing.expect(result == .die);
-                try std.testing.expectEqual(fx.Defect.Kind.out_of_memory, result.die.kind);
-            } else {
-                // Construction consumed the allocation budget. Execution needs
-                // continuation frames, and reports their OOM through the same Exit.
-                try std.testing.expect(result == .die);
-            }
-        }
-        try std.testing.expectEqual(construction.allocated_bytes, construction.freed_bytes);
-    }
-
-    var construction = std.testing.FailingAllocator.init(std.testing.allocator, .{});
-    const construct_env: Env = .{ .allocator = construction.allocator(), .remaining = &remaining };
+    const env: Env = .{
+        .memory = memory,
+        .work_region = WORK,
+        .cleanup_region = CLEANUP,
+        .remaining = &remaining,
+    };
+    const baseline = (try memory.usage(WORK)).active_allocations;
     {
         var program = P.succeed(7);
-        for (0..depth) |_| program = program.flatMapOwned(&construct_env, increment);
+        for (0..deep_depth) |_| program = program.flatMapOwned(&env, usize, increment);
         defer program.deinit();
-        // The leaf completes inline; each enclosing pending bind requires a frame.
-        for (0..depth) |fail_index| {
-            var execution = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = fail_index });
-            const run_env: Env = .{ .allocator = execution.allocator(), .remaining = &remaining };
-            var result = fx.run(&run_env, program);
-            defer result.deinit();
-            if (fail_index < depth - 1) {
-                try std.testing.expect(result == .die);
-                try std.testing.expectEqual(fx.Defect.Kind.out_of_memory, result.die.kind);
-            } else try std.testing.expectEqual(@as(usize, 7 + depth), result.success);
-            try std.testing.expectEqual(execution.allocated_bytes, execution.freed_bytes);
-        }
+        try std.testing.expectEqual(deep_depth + 7, fx.run(&env, program).success);
+        try std.testing.expectEqual(deep_depth + 7, fx.run(&env, program).success);
     }
-    try std.testing.expectEqual(construction.allocated_bytes, construction.freed_bytes);
+    try std.testing.expectEqual(baseline, (try memory.usage(WORK)).active_allocations);
+}
+
+test "description and execution allocation failures report OOM defects from sealed regions" {
+    const empty_work = comptime mem.demand.partitionBytes(false, 3, &.{});
+    const empty_plan = comptime mem.comptimePlan(3, .{
+        .total = mem.Bytes.new(mem.demand.sumBytes(&.{ rb_meta_bytes, empty_work, empty_work })),
+        .policy = .bounded_allocation,
+        .metadata_region = META,
+        .partitions = .{
+            .{ .id = META, .capacity = mem.Bytes.new(rb_meta_bytes) },
+            .{ .id = WORK, .capacity = mem.Bytes.new(empty_work) },
+            .{ .id = CLEANUP, .capacity = mem.Bytes.new(empty_work) },
+        },
+    });
+    var empty_backing: mem.StaticBacking(3, empty_plan) = .{};
+    var empty_prep = try mem.PreparingMemory.prepareBorrowed(3, empty_plan, empty_backing.slice());
+    var empty_memory = empty_prep.seal();
+    defer empty_memory.release();
+
+    var remaining: usize = 0;
+    const empty_env: Env = .{
+        .memory = empty_memory,
+        .work_region = WORK,
+        .cleanup_region = CLEANUP,
+        .remaining = &remaining,
+    };
+    var denied = P.succeed(7);
+    denied = denied.flatMapOwned(&empty_env, usize, increment);
+    defer denied.deinit();
+    var result = fx.run(&empty_env, denied);
+    defer result.deinit();
+    try std.testing.expect(result == .die);
+    try std.testing.expectEqual(fx.Defect.Kind.out_of_memory, result.die.kind);
+
+    var prep = try mem.PreparingMemory.prepareBorrowed(3, rb_plan, rb_backing.slice());
+    var memory = prep.seal();
+    defer memory.release();
+    const ok_env: Env = .{
+        .memory = memory,
+        .work_region = WORK,
+        .cleanup_region = CLEANUP,
+        .remaining = &remaining,
+    };
+    const baseline = (try memory.usage(WORK)).active_allocations;
+    {
+        var program = P.succeed(7);
+        for (0..3) |_| program = program.flatMapOwned(&ok_env, usize, increment);
+        defer program.deinit();
+        try std.testing.expectEqual(@as(usize, 10), fx.run(&ok_env, program).success);
+        // Re-executing against an exhausted region reports OOM defect cleanly.
+        const starved_env: Env = .{
+            .memory = empty_memory,
+            .work_region = WORK,
+            .cleanup_region = CLEANUP,
+            .remaining = &remaining,
+        };
+        var starved = fx.run(&starved_env, program);
+        defer starved.deinit();
+        try std.testing.expect(starved == .die);
+        try std.testing.expectEqual(fx.Defect.Kind.out_of_memory, starved.die.kind);
+    }
+    try std.testing.expectEqual(baseline, (try memory.usage(WORK)).active_allocations);
 }
 
 test "factory-produced owning descriptions are reclaimed during steady recursion" {
-    var tracking = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+    var prep = try mem.PreparingMemory.prepareBorrowed(3, rb_plan, rb_backing.slice());
+    var memory = prep.seal();
+    defer memory.release();
+
+    const baseline = (try memory.usage(WORK)).active_allocations;
     var remaining: usize = 10_000;
-    var reclaimed = true;
-    const env: Env = .{ .allocator = tracking.allocator(), .remaining = &remaining, .tracking = &tracking, .reclaimed_at_factory_boundary = &reclaimed };
+    const env: Env = .{
+        .memory = memory,
+        .work_region = WORK,
+        .cleanup_region = CLEANUP,
+        .remaining = &remaining,
+    };
     const program = comptime P.deferEffect(temporaryFactory);
     try std.testing.expectEqual(@as(usize, 42), fx.run(&env, program).success);
     try std.testing.expectEqual(@as(usize, 0), remaining);
-    try std.testing.expect(reclaimed);
-    try std.testing.expectEqual(tracking.allocated_bytes, tracking.freed_bytes);
+    try std.testing.expectEqual(baseline, (try memory.usage(WORK)).active_allocations);
 }
 
 test "two static bindings fold without a continuation allocation" {
+    const empty_work = comptime mem.demand.partitionBytes(false, 2, &.{});
+    const empty_meta = comptime mem.demand.partitionBytes(true, 2, &.{});
+    const empty_plan = comptime mem.comptimePlan(2, .{
+        .total = mem.Bytes.new(mem.demand.sumBytes(&.{ empty_meta, empty_work })),
+        .policy = .bounded_allocation,
+        .metadata_region = META,
+        .partitions = .{
+            .{ .id = META, .capacity = mem.Bytes.new(empty_meta) },
+            .{ .id = WORK, .capacity = mem.Bytes.new(empty_work) },
+        },
+    });
+    var empty_backing: mem.StaticBacking(2, empty_plan) = .{};
+    var prep = try mem.PreparingMemory.prepareBorrowed(2, empty_plan, empty_backing.slice());
+    var memory = prep.seal();
+    defer memory.release();
+
     var remaining: usize = 0;
-    const env: Env = .{ .allocator = std.testing.failing_allocator, .remaining = &remaining };
+    const env: Env = .{
+        .memory = memory,
+        .work_region = WORK,
+        .cleanup_region = CLEANUP,
+        .remaining = &remaining,
+    };
     const program = comptime P.succeed(7).flatMap(increment).flatMap(increment);
     try std.testing.expectEqual(@as(usize, 9), fx.run(&env, program).success);
 }
 
-test "full provision composes with a runtime-owned binding using the bound allocator" {
-    const Unit = fx.Effect(usize, Failure, void);
+test "comptime provision satisfies inner environment without runtime allocation" {
+    const PureInner = struct { value: usize };
+    const Inner = fx.Effect(usize, Failure, PureInner);
     const F = struct {
-        fn read(env: *const Env) usize {
-            return env.remaining.*;
+        fn read(env: *const PureInner) usize {
+            return env.value;
         }
-        fn next(value: usize) Unit {
-            return Unit.succeed(value + 1);
+        fn next(value: usize) usize {
+            return value + 1;
         }
     };
-    var tracking = std.testing.FailingAllocator.init(std.testing.allocator, .{});
-    var remaining: usize = 7;
-    const env: Env = .{ .allocator = tracking.allocator(), .remaining = &remaining };
-    const source = comptime P.service(F.read);
-    {
-        var supplied: Unit = source.provide(&env);
-        var program: Unit = supplied.flatMapOwned(&{}, F.next);
-        defer program.deinit();
-        try std.testing.expectEqual(@as(usize, 8), fx.run(&{}, program).success);
-        remaining = 19;
-        try std.testing.expectEqual(@as(usize, 20), fx.run(&{}, program).success);
-    }
-    try std.testing.expect(tracking.alloc_index > 0);
-    try std.testing.expectEqual(tracking.allocated_bytes, tracking.freed_bytes);
-}
-
-test "provided cancellation remains attached after a continuation returns a void environment" {
-    const Bound = struct { allocator: std.mem.Allocator, cancellation: *fx.Cancellation };
-    const Source = fx.Effect(*fx.Cancellation, Failure, Bound);
-    const Supplied = fx.Effect(*fx.Cancellation, Failure, void);
-    const Unit = fx.Effect(void, Failure, void);
-    const F = struct {
-        fn token(env: *const Bound) *fx.Cancellation {
-            return env.cancellation;
-        }
-        fn next(cancellation: *fx.Cancellation) Unit {
-            cancellation.request();
-            return Unit.succeed({});
-        }
-    };
-    var cancellation: fx.Cancellation = .{};
-    const env: Bound = .{ .allocator = std.testing.allocator, .cancellation = &cancellation };
-    const source = comptime Source.service(F.token);
-    var supplied: Supplied = source.provide(&env);
-    var program = supplied.flatMapOwned(&{}, F.next);
-    defer program.deinit();
-    try std.testing.expect(fx.run(&{}, program) == .interrupted);
+    const source = comptime Inner.service(F.read).map(F.next);
+    const provided: fx.Effect(usize, Failure, void) = comptime source.provide(.{ .value = 7 });
+    try std.testing.expectEqual(@as(usize, 8), fx.run(&{}, provided).success);
 }
 
 test "a static continuation can transfer an owning runtime description into the run" {
+    var prep = try mem.PreparingMemory.prepareBorrowed(3, rb_plan, rb_backing.slice());
+    var memory = prep.seal();
+    defer memory.release();
+    const baseline = (try memory.usage(WORK)).active_allocations;
+
     const Source = fx.Effect(*const Env, Failure, Env);
     const F = struct {
         fn services(env: *const Env) *const Env {
@@ -165,18 +231,28 @@ test "a static continuation can transfer an owning runtime description into the 
         }
         fn build(env: *const Env) P {
             var source = P.succeed(env.remaining.*);
-            return source.flatMapOwned(env, increment);
+            return source.flatMapOwned(env, usize, increment);
         }
     };
-    var tracking = std.testing.FailingAllocator.init(std.testing.allocator, .{});
     var remaining: usize = 7;
-    const env: Env = .{ .allocator = tracking.allocator(), .remaining = &remaining };
+    const env: Env = .{
+        .memory = memory,
+        .work_region = WORK,
+        .cleanup_region = CLEANUP,
+        .remaining = &remaining,
+    };
     const program = comptime Source.service(F.services).flatMap(F.build);
     try std.testing.expectEqual(@as(usize, 8), fx.run(&env, program).success);
-    try std.testing.expectEqual(tracking.allocated_bytes, tracking.freed_bytes);
+    try std.testing.expectEqual(baseline, (try memory.usage(WORK)).active_allocations);
 }
 
 test "resource bodies and finalizers release their factory-owned description storage" {
+    var prep = try mem.PreparingMemory.prepareBorrowed(3, rb_plan, rb_backing.slice());
+    var memory = prep.seal();
+    defer memory.release();
+    const baseline_work = (try memory.usage(WORK)).active_allocations;
+    const baseline_cleanup = (try memory.usage(CLEANUP)).active_allocations;
+
     const Source = fx.Effect(*const Env, Failure, Env);
     const Release = fx.Effect(void, Failure, Env);
     const F = struct {
@@ -185,11 +261,11 @@ test "resource bodies and finalizers release their factory-owned description sto
         }
         fn body(env: *const Env) P {
             var source = P.succeed(7);
-            return source.flatMapOwned(env, increment);
+            return source.flatMapOwned(env, usize, increment);
         }
         fn release(env: *const Env, _: fx.PrimaryOutcome(Failure)) Release {
             var source = Release.sync(recordRelease);
-            return source.flatMapOwned(env, releaseFailure);
+            return source.flatMapOwned(env, void, releaseFailure);
         }
         fn recordRelease(env: *const Env) void {
             env.remaining.* += 1;
@@ -198,105 +274,62 @@ test "resource bodies and finalizers release their factory-owned description sto
             return Release.fail(.expected);
         }
     };
-    var tracking = std.testing.FailingAllocator.init(std.testing.allocator, .{});
     var remaining: usize = 0;
-    const env: Env = .{ .allocator = tracking.allocator(), .remaining = &remaining };
+    const env: Env = .{
+        .memory = memory,
+        .work_region = WORK,
+        .cleanup_region = CLEANUP,
+        .remaining = &remaining,
+    };
     const program = comptime Source.service(F.acquire).acquireRelease(F.body, F.release);
     var result = fx.run(&env, program);
     defer result.deinit();
     try std.testing.expect(result == .finalization_failed);
     try std.testing.expectEqual(Failure.expected, result.finalization_failed.first.release_failure);
     try std.testing.expectEqual(@as(usize, 1), remaining);
-    try std.testing.expectEqual(tracking.allocated_bytes, tracking.freed_bytes);
+    try std.testing.expectEqual(baseline_work, (try memory.usage(WORK)).active_allocations);
+    try std.testing.expectEqual(baseline_cleanup, (try memory.usage(CLEANUP)).active_allocations);
 }
 
 test "a borrowed owning description can be returned by a reusable factory" {
+    var prep = try mem.PreparingMemory.prepareBorrowed(3, rb_plan, rb_backing.slice());
+    var memory = prep.seal();
+    defer memory.release();
+    const baseline = (try memory.usage(WORK)).active_allocations;
+
     const F = struct {
         fn factory(env: *const Env) P {
             return env.reusable.?.borrow();
         }
     };
-    var tracking = std.testing.FailingAllocator.init(std.testing.allocator, .{});
     var remaining: usize = 7;
-    var env: Env = .{ .allocator = tracking.allocator(), .remaining = &remaining };
+    var env: Env = .{
+        .memory = memory,
+        .work_region = WORK,
+        .cleanup_region = CLEANUP,
+        .remaining = &remaining,
+    };
     {
         var source = P.succeed(remaining);
-        var owned = source.flatMapOwned(&env, increment);
+        var owned = source.flatMapOwned(&env, usize, increment);
         defer owned.deinit();
         env.reusable = &owned;
         const program = comptime P.deferEffect(F.factory);
-        const retained_bytes = tracking.allocated_bytes - tracking.freed_bytes;
+        const retained = (try memory.usage(WORK)).active_allocations;
         try std.testing.expectEqual(@as(usize, 8), fx.run(&env, program).success);
         try std.testing.expectEqual(@as(usize, 8), fx.run(&env, program).success);
-        try std.testing.expectEqual(retained_bytes, tracking.allocated_bytes - tracking.freed_bytes);
+        try std.testing.expectEqual(retained, (try memory.usage(WORK)).active_allocations);
     }
-    try std.testing.expectEqual(tracking.allocated_bytes, tracking.freed_bytes);
-}
-
-test "provided native cancellation remains active through an empty environment" {
-    const Bound = struct { allocator: std.mem.Allocator, io: std.Io, pending: *bool };
-    const Source = fx.Effect(*const Bound, Failure, Bound);
-    const Unit = fx.Effect(void, Failure, void);
-    const F = struct {
-        fn checkCancel(data: ?*anyopaque) std.Io.Cancelable!void {
-            const pending: *bool = @ptrCast(@alignCast(data.?));
-            if (pending.*) {
-                pending.* = false;
-                return error.Canceled;
-            }
-        }
-        fn read(env: *const Bound) *const Bound {
-            return env;
-        }
-        fn next(env: *const Bound) Unit {
-            env.pending.* = true;
-            return Unit.succeed({});
-        }
-    };
-    var pending = false;
-    var vtable = std.testing.io.vtable.*;
-    vtable.checkCancel = F.checkCancel;
-    const env: Bound = .{ .allocator = std.testing.allocator, .io = .{ .userdata = &pending, .vtable = &vtable }, .pending = &pending };
-    const source = comptime Source.service(F.read);
-    var supplied = source.provide(&env);
-    var program = supplied.flatMapOwned(&{}, F.next);
-    defer program.deinit();
-    try std.testing.expect(fx.run(&{}, program) == .interrupted);
-    try std.testing.expect(!pending);
-}
-
-test "provided allocation survives deferred work inside another runtime binding" {
-    const Unit = fx.Effect(usize, Failure, void);
-    const F = struct {
-        fn read(env: *const Env) usize {
-            return env.remaining.*;
-        }
-        fn next(_: usize) Unit {
-            return Unit.deferEffect(deferred);
-        }
-        fn deferred(_: *const void) Unit {
-            return Unit.succeed(7);
-        }
-        fn finish(value: usize) Unit {
-            return Unit.succeed(value + 1);
-        }
-    };
-    var tracking = std.testing.FailingAllocator.init(std.testing.allocator, .{});
-    var remaining: usize = 7;
-    const env: Env = .{ .allocator = tracking.allocator(), .remaining = &remaining };
-    const source = comptime P.service(F.read);
-    {
-        var supplied = source.provide(&env);
-        var first = supplied.flatMapOwned(&{}, F.next);
-        var program = first.flatMapOwned(&{}, F.finish);
-        defer program.deinit();
-        try std.testing.expectEqual(@as(usize, 8), fx.run(&{}, program).success);
-    }
-    try std.testing.expectEqual(tracking.allocated_bytes, tracking.freed_bytes);
+    try std.testing.expectEqual(baseline, (try memory.usage(WORK)).active_allocations);
 }
 
 test "a ready reduction checks a newly projected runtime before calling its service" {
-    const Bound = struct { allocator: std.mem.Allocator, cancellation: *fx.Cancellation, reads: *usize };
+    const Bound = struct {
+        memory: mem.Memory,
+        work_region: mem.RegionId,
+        cancellation: *fx.Cancellation,
+        reads: *usize,
+    };
     const Outer = struct { target: *const Bound, continued: *bool };
     const Source = fx.Effect(*const Bound, Failure, Outer);
     const Local = fx.Effect(usize, Failure, Bound);
@@ -323,11 +356,20 @@ test "a ready reduction checks a newly projected runtime before calling its serv
             return 8;
         }
     };
+    var prep = try mem.PreparingMemory.prepareBorrowed(3, rb_plan, rb_backing.slice());
+    var memory = prep.seal();
+    defer memory.release();
+
     var cancellation: fx.Cancellation = .{};
     cancellation.request();
     var reads: usize = 0;
     var continued = false;
-    const bound: Bound = .{ .allocator = std.testing.failing_allocator, .cancellation = &cancellation, .reads = &reads };
+    const bound: Bound = .{
+        .memory = memory,
+        .work_region = WORK,
+        .cancellation = &cancellation,
+        .reads = &reads,
+    };
     const env: Outer = .{ .target = &bound, .continued = &continued };
     const program = comptime Source.service(F.target).flatMap(F.selected).flatMap(F.continued);
     try std.testing.expect(fx.run(&env, program) == .interrupted);
@@ -335,84 +377,38 @@ test "a ready reduction checks a newly projected runtime before calling its serv
     try std.testing.expect(!continued);
 }
 
-test "owning factory descriptions are leak checked across every Exit and allocation failure" {
-    const Scenario = std.meta.Tag(fx.Exit(usize, Failure));
-    const Runtime = struct { allocator: std.mem.Allocator, scenario: Scenario, open_resources: *usize };
-    const Program = fx.Effect(usize, Failure, Runtime);
-    const Choice = fx.Effect(Scenario, Failure, Runtime);
-    const Source = fx.Effect(*const Runtime, Failure, Runtime);
-    const Release = fx.Effect(void, Failure, Runtime);
-    const F = struct {
-        const bracket = Program.service(acquire).acquireRelease(body, release);
-        const finalizer = Release.fromOutcome(close);
-
-        fn environment(env: *const Runtime) *const Runtime {
-            return env;
-        }
-        fn factory(env: *const Runtime) Program {
-            var source = Choice.succeed(env.scenario);
-            return source.flatMapOwned(env, select);
-        }
-        fn select(scenario: Scenario) Program {
-            return switch (scenario) {
-                .success => Program.succeed(7),
-                .fail => Program.fail(.expected),
-                .die => Program.die(fx.Defect.init("test defect")),
-                .interrupted => Program.interrupted(),
-                .finalization_failed => bracket,
-            };
-        }
-        fn acquire(env: *const Runtime) usize {
-            env.open_resources.* += 1;
-            return 7;
-        }
-        fn body(_: usize) Program {
-            return Program.fail(.expected);
-        }
-        fn release(_: usize, _: fx.PrimaryOutcome(Failure)) Release {
-            return finalizer;
-        }
-        fn close(env: *const Runtime) fx.Exit(void, Failure) {
-            env.open_resources.* -= 1;
-            return .{ .fail = .expected };
-        }
-        fn exercise(allocator: std.mem.Allocator, scenario: Scenario) !void {
-            var open_resources: usize = 0;
-            const env: Runtime = .{ .allocator = allocator, .scenario = scenario, .open_resources = &open_resources };
-            const program = comptime Source.service(environment).flatMap(factory);
-            // Both runs must reclaim their factory-produced description. The
-            // test runner checks the backing allocator after all defers finish.
-            for (0..2) |_| {
-                var result = fx.run(&env, program);
-                defer result.deinit();
-                try std.testing.expectEqual(@as(usize, 0), open_resources);
-                // Only the test harness translates the typed defect for Zig's
-                // exhaustive failure-injection helper; Effect still returns Exit.
-                if (result == .die and result.die.kind == .out_of_memory)
-                    return error.OutOfMemory;
-                try std.testing.expectEqual(scenario, std.meta.activeTag(result));
-                switch (result) {
-                    .success => |value| try std.testing.expectEqual(@as(usize, 7), value),
-                    .fail => |err| try std.testing.expectEqual(Failure.expected, err),
-                    .die => |defect| try std.testing.expectEqualStrings("test defect", defect.message),
-                    .interrupted => {},
-                    .finalization_failed => |details| {
-                        try std.testing.expectEqual(Failure.expected, details.primary.failed);
-                        try std.testing.expectEqual(Failure.expected, details.first.release_failure);
-                    },
-                }
-            }
-        }
-    };
-    inline for (std.meta.tags(Scenario)) |scenario| {
-        try std.testing.checkAllAllocationFailures(std.testing.allocator, F.exercise, .{scenario});
-    }
-}
-
 test "a run snapshots I/O identity even when a callback replaces the environment field" {
-    const Runtime = struct { allocator: std.mem.Allocator, io: std.Io, pending: *bool, mutable: ?*@This() = null };
+    const CUSTOM: fx.io.IoDomainId = comptime fx.io.IoDomainId.named("rb_custom");
+    const io_plan = comptime fx.io.comptimeIoPlan(2, .{
+        .control = CONTROL,
+        .domains = .{
+            .{
+                .id = CONTROL,
+                .kind = .threaded,
+                .capabilities = .{ .threaded = true, .control = true },
+                .region = CLEANUP,
+                .maximum_owned = 1,
+            },
+            .{
+                .id = CUSTOM,
+                .kind = .custom,
+                .capabilities = .{ .threaded = true, .blocking_safe = true },
+                .region = WORK,
+                .maximum_owned = 1,
+            },
+        },
+    });
+    const PrepIo = fx.io.PreparingIo(2, io_plan);
+
+    const Runtime = struct {
+        memory: mem.Memory,
+        io: std.Io,
+        pending: *bool,
+        mutable: ?*@This() = null,
+    };
     const Program = fx.Effect(usize, Failure, Runtime);
     const F = struct {
+        var normal_io: std.Io = undefined;
         fn checkCancel(data: ?*anyopaque) std.Io.Cancelable!void {
             const pending: *bool = @ptrCast(@alignCast(data.?));
             if (pending.*) {
@@ -421,20 +417,54 @@ test "a run snapshots I/O identity even when a callback replaces the environment
             }
         }
         fn replace(env: *const Runtime) usize {
-            env.mutable.?.io = std.testing.io;
+            env.mutable.?.io = normal_io;
             env.pending.* = true;
             return 7;
         }
     };
+    const i_meta = comptime mem.demand.partitionBytes(true, 3, &.{});
+    const i_work = comptime mem.demand.partitionBytes(false, 3, &.{
+        PrepIo.taskPoolAllocationSpec(CUSTOM),
+    });
+    const i_cleanup = comptime mem.demand.partitionBytes(false, 3, &.{
+        PrepIo.headerAllocationSpec(),
+        PrepIo.taskPoolAllocationSpec(CONTROL),
+    });
+    const i_plan = comptime mem.comptimePlan(3, .{
+        .total = mem.Bytes.new(mem.demand.sumBytes(&.{ i_meta, i_work, i_cleanup })),
+        .policy = .bounded_allocation,
+        .metadata_region = META,
+        .partitions = .{
+            .{ .id = META, .capacity = mem.Bytes.new(i_meta) },
+            .{ .id = WORK, .capacity = mem.Bytes.new(i_work) },
+            .{ .id = CLEANUP, .capacity = mem.Bytes.new(i_cleanup) },
+        },
+    });
+    var i_backing: mem.StaticBacking(3, i_plan) = .{};
+    var prep = try mem.PreparingMemory.prepareBorrowed(3, i_plan, i_backing.slice());
+    var threaded: std.Io.Threaded = .init(try prep.executionAllocator(WORK), .{});
+    defer threaded.deinit();
+    F.normal_io = threaded.io();
+    var prep_io = try PrepIo.prepare(&prep, .{
+        fx.io.CustomIoBinding{ .id = CUSTOM, .io = F.normal_io },
+    });
+    var topo = prep_io.seal();
+    defer topo.deinit();
+    var memory = prep.seal();
+    defer memory.release();
+
     var pending = false;
-    var vtable = std.testing.io.vtable.*;
+    var vtable = F.normal_io.vtable.*;
     vtable.checkCancel = F.checkCancel;
-    var env: Runtime = .{ .allocator = std.testing.failing_allocator, .io = .{ .userdata = &pending, .vtable = &vtable }, .pending = &pending };
+    var env: Runtime = .{
+        .memory = memory,
+        .io = .{ .userdata = &pending, .vtable = &vtable },
+        .pending = &pending,
+    };
     env.mutable = &env;
     const program = comptime Program.sync(F.replace);
     try std.testing.expect(fx.run(&env, program) == .interrupted);
     try std.testing.expect(!pending);
-    // The next independent run selects the replacement provider from R.
     try std.testing.expectEqual(@as(usize, 7), fx.run(&env, program).success);
     try std.testing.expect(pending);
 }

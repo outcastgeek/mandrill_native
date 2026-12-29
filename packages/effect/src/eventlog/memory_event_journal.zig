@@ -2,9 +2,9 @@
 //! It implements the same public Journal contract as an external provider but
 //! makes no physical-durability claim.
 const std = @import("std");
-const effects = @import("../effect.zig");
-const outcomes = @import("../outcome.zig");
-const keys = @import("../primary_key.zig");
+const effects = @import("../core/effect.zig");
+const outcomes = @import("../core/outcome.zig");
+const keys = @import("../services/primary_key.zig");
 const journal = @import("event_journal.zig");
 const EventError = @import("event_log_error.zig").Error;
 
@@ -27,21 +27,17 @@ pub fn MemoryEventJournal(comptime R: type) type {
         entries: std.array_list.Managed(journal.Entry),
         by_id: std.StringHashMap(usize),
 
-        /// Create an in-memory event journal using the caller environment.
+        /// Create an in-memory event journal using explicit regional storage and I/O.
         /// Parameters:
-        /// - `env: *const R`: Borrowed caller environment supplying allocator, I/O, and selected
-        ///   capabilities.
-        /// Returns (`Self`): an event journal bound to the supplied environment.
-        pub fn init(env: *const R) Self {
-            if (R == void or !@hasField(R, "allocator") or @FieldType(R, "allocator") != std.mem.Allocator)
-                @compileError("MemoryEventJournal requires caller allocator in R");
-            if (R == void or !@hasField(R, "io") or @FieldType(R, "io") != std.Io)
-                @compileError("MemoryEventJournal requires caller io in R");
+        /// - `allocator: std.mem.Allocator`: Explicit allocator drawn from sealed `R.memory`.
+        /// - `io: std.Io`: Caller I/O handle drawn from `R.io`.
+        /// Returns (`Self`): an event journal bound to the supplied allocator and I/O.
+        pub fn init(allocator: std.mem.Allocator, io: std.Io) Self {
             return .{
-                .allocator = env.allocator,
-                .io = env.io,
-                .entries = std.array_list.Managed(journal.Entry).init(env.allocator),
-                .by_id = std.StringHashMap(usize).init(env.allocator),
+                .allocator = allocator,
+                .io = io,
+                .entries = std.array_list.Managed(journal.Entry).init(allocator),
+                .by_id = std.StringHashMap(usize).init(allocator),
             };
         }
 
@@ -70,7 +66,8 @@ pub fn MemoryEventJournal(comptime R: type) type {
             const owner: *Self = @ptrCast(@alignCast(data.?));
             return Store.ReadEffect.fromOwned(env, ReadCapture{ .owner = owner, .cursor = cursor, .policy = policy }, struct {
                 fn run(capture: *const ReadCapture, read_env: *const R) outcomes.Exit(journal.ReadPage, Failure) {
-                    return capture.owner.readNow(read_env.allocator, capture.cursor, capture.policy);
+                    const allocator = effects.resolveWorkAllocator(R, read_env, .{}) orelse return .{ .die = outcomes.Defect.out_of_memory("missing R.memory work allocator") };
+                    return capture.owner.readNow(allocator, capture.cursor, capture.policy);
                 }
             }.run);
         }
@@ -79,7 +76,8 @@ pub fn MemoryEventJournal(comptime R: type) type {
             const owner: *Self = @ptrCast(@alignCast(data.?));
             return Store.LookupEffect.fromOwned(env, FindCapture{ .owner = owner, .event_id = event_id }, struct {
                 fn run(capture: *const FindCapture, read_env: *const R) outcomes.Exit(?journal.Entry, Failure) {
-                    return capture.owner.findNow(read_env.allocator, capture.event_id);
+                    const allocator = effects.resolveWorkAllocator(R, read_env, .{}) orelse return .{ .die = outcomes.Defect.out_of_memory("missing R.memory work allocator") };
+                    return capture.owner.findNow(allocator, capture.event_id);
                 }
             }.run);
         }
@@ -87,13 +85,13 @@ pub fn MemoryEventJournal(comptime R: type) type {
         fn appendNow(self: *Self, proposal: journal.Proposal) outcomes.Exit(journal.AppendAcknowledgement, Failure) {
             if (keys.inspectEncoded(proposal.event_id) == .err or proposal.tag.len == 0 or
                 !std.unicode.utf8ValidateSlice(proposal.tag)) return .{ .fail = .invalid_identity };
-            var owned_tag: journal.Bytes = .{ .items = self.allocator.dupe(u8, proposal.tag) catch return .{ .die = outcomes.Defect.out_of_memory }, .allocator = self.allocator };
+            var owned_tag: journal.Bytes = .{ .items = self.allocator.dupe(u8, proposal.tag) catch return .{ .die = outcomes.Defect.out_of_memory("out of memory") }, .allocator = self.allocator };
             var keep_tag = false;
             defer if (!keep_tag) owned_tag.deinit();
-            var owned_id: journal.Bytes = .{ .items = self.allocator.dupe(u8, proposal.event_id) catch return .{ .die = outcomes.Defect.out_of_memory }, .allocator = self.allocator };
+            var owned_id: journal.Bytes = .{ .items = self.allocator.dupe(u8, proposal.event_id) catch return .{ .die = outcomes.Defect.out_of_memory("out of memory") }, .allocator = self.allocator };
             var keep_id = false;
             defer if (!keep_id) owned_id.deinit();
-            var owned_encoded: journal.Bytes = .{ .items = self.allocator.dupe(u8, proposal.encoded) catch return .{ .die = outcomes.Defect.out_of_memory }, .allocator = self.allocator };
+            var owned_encoded: journal.Bytes = .{ .items = self.allocator.dupe(u8, proposal.encoded) catch return .{ .die = outcomes.Defect.out_of_memory("out of memory") }, .allocator = self.allocator };
             var keep_encoded = false;
             defer if (!keep_encoded) owned_encoded.deinit();
 
@@ -110,8 +108,8 @@ pub fn MemoryEventJournal(comptime R: type) type {
             const index = self.entries.items.len;
             const sequence_index = std.math.cast(u64, index) orelse return .{ .fail = .cursor_exhausted };
             const sequence = std.math.add(u64, sequence_index, 1) catch return .{ .fail = .cursor_exhausted };
-            self.entries.ensureUnusedCapacity(1) catch return .{ .die = outcomes.Defect.out_of_memory };
-            self.by_id.ensureUnusedCapacity(1) catch return .{ .die = outcomes.Defect.out_of_memory };
+            self.entries.ensureUnusedCapacity(1) catch return .{ .die = outcomes.Defect.out_of_memory("out of memory") };
+            self.by_id.ensureUnusedCapacity(1) catch return .{ .die = outcomes.Defect.out_of_memory("out of memory") };
 
             self.entries.appendAssumeCapacity(.{
                 .tag = owned_tag,
@@ -149,13 +147,13 @@ pub fn MemoryEventJournal(comptime R: type) type {
                 count += 1;
             }
 
-            const copied = allocator.alloc(journal.Entry, count) catch return .{ .die = outcomes.Defect.out_of_memory };
+            const copied = allocator.alloc(journal.Entry, count) catch return .{ .die = outcomes.Defect.out_of_memory("out of memory") };
             var initialized: usize = 0;
             while (initialized < count) : (initialized += 1) {
                 copied[initialized] = cloneEntry(allocator, &self.entries.items[start + initialized]) catch {
                     for (copied[0..initialized]) |*entry| entry.deinit();
                     allocator.free(copied);
-                    return .{ .die = outcomes.Defect.out_of_memory };
+                    return .{ .die = outcomes.Defect.out_of_memory("out of memory") };
                 };
             }
             const next_sequence = if (count == 0) cursor.sequence else copied[count - 1].cursor.sequence;
@@ -170,7 +168,7 @@ pub fn MemoryEventJournal(comptime R: type) type {
             self.mutex.lockUncancelable(self.io);
             defer self.mutex.unlock(self.io);
             const index = self.by_id.get(event_id) orelse return .{ .success = null };
-            return .{ .success = cloneEntry(allocator, &self.entries.items[index]) catch return .{ .die = outcomes.Defect.out_of_memory } };
+            return .{ .success = cloneEntry(allocator, &self.entries.items[index]) catch return .{ .die = outcomes.Defect.out_of_memory("out of memory") } };
         }
 
         fn cloneEntry(allocator: std.mem.Allocator, source: *const journal.Entry) error{OutOfMemory}!journal.Entry {

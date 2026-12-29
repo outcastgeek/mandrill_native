@@ -1,6 +1,7 @@
 //! Staged, compile-time RPC declaration. Operations enter a protocol only
 //! after their schemas and typed handlers have been paired.
-const effects = @import("../effect.zig");
+const effects = @import("../core/effect.zig");
+const streams = @import("../core/stream.zig");
 const rpc = @import("protocol.zig");
 
 /// Staged unary/streaming RPC builder. Each operation receives request,
@@ -83,7 +84,7 @@ pub fn ProtocolBuilder(comptime E: type, comptime R: type) type {
                 ///   where static.
                 /// Returns (`rpc.StreamHandler(Operation, R)`): A completed typed handler binding its operation to the selected environment.
                 pub fn handledBy(
-                    comptime handler: fn (*const Operation.Request, *const R) effects.Stream(Operation.Event, E, R),
+                    comptime handler: fn (*const Operation.Request, *const R) streams.Stream(Operation.Event, E, R),
                 ) rpc.StreamHandler(Operation, R) {
                     return defined.handledBy(R, handler);
                 }
@@ -91,11 +92,11 @@ pub fn ProtocolBuilder(comptime E: type, comptime R: type) type {
                 /// Completes an operation with a handler that also receives RPC metadata.
                 ///
                 /// Parameters:
-                /// - `handler: comptime fn (rpc.Context, *const Operation.Request, *const R) effects.Stream(Operation.Event, E, R)`: Compile-time typed callback; its signature is checked at comptime
+                /// - `handler: comptime fn (rpc.Context, *const Operation.Request, *const R) streams.Stream(Operation.Event, E, R)`: Compile-time typed callback; its signature is checked at comptime
                 ///   where static.
                 /// Returns (`rpc.StreamHandler(Operation, R)`): A completed typed handler binding its operation to the selected environment.
                 pub fn handledByContext(
-                    comptime handler: fn (rpc.Context, *const Operation.Request, *const R) effects.Stream(Operation.Event, E, R),
+                    comptime handler: fn (rpc.Context, *const Operation.Request, *const R) streams.Stream(Operation.Event, E, R),
                 ) rpc.StreamHandler(Operation, R) {
                     return defined.handledByContext(R, handler);
                 }

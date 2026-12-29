@@ -1,8 +1,9 @@
 //! Bounded, lazy preparation of dynamic schema graphs. Static typed codecs do
 //! not enter this path; runtime definitions are checked once per definition set.
 const std = @import("std");
-const outcomes = @import("../../outcome.zig");
+const outcomes = @import("../../core/outcome.zig");
 const ast = @import("../schema_ast.zig");
+const structural = @import("structural.zig");
 
 /// Bounds on schema definition preparation and recursive expansion.
 pub const Limits = struct {
@@ -75,13 +76,11 @@ pub const Definitions = struct {
     }
 
     fn prepareCold(self: *const Definitions, env: anytype) Verdict {
-        const R = @typeInfo(@TypeOf(env)).pointer.child;
-        if (!@hasField(R, "allocator") or @FieldType(R, "allocator") != std.mem.Allocator)
-            @compileError("dynamic Schema preparation requires R.allocator");
+        const alloc = structural.workAllocator(env) orelse return .{ .die = outcomes.Defect.out_of_memory("dynamic Schema preparation requires R.memory and work_region") };
         if (!self.limits.valid() or self.definitions.len == 0) return .{ .fail = .invalid_limits };
         if (self.definitions.len > self.limits.max_nodes) return .{ .fail = .node_limit };
 
-        var names = std.StringHashMap(*const ast.Node).init(env.allocator);
+        var names = std.StringHashMap(*const ast.Node).init(alloc);
         defer names.deinit();
         for (self.definitions, 0..) |definition, index| {
             switch (ast.validateDefinition(definition)) {
@@ -89,22 +88,22 @@ pub const Definitions = struct {
                 .ok => {},
             }
             if (names.contains(definition.name)) return .{ .fail = .{ .duplicate_definition = index } };
-            names.put(definition.name, definition.root) catch return .{ .die = outcomes.Defect.out_of_memory };
+            names.put(definition.name, definition.root) catch return .{ .die = outcomes.Defect.out_of_memory("schema preparation name table allocation failed") };
         }
 
-        var seen = std.AutoHashMap(*const ast.Node, void).init(env.allocator);
+        var seen = std.AutoHashMap(*const ast.Node, void).init(alloc);
         defer seen.deinit();
-        var pending = std.array_list.Managed(Frame).init(env.allocator);
+        var pending = std.array_list.Managed(Frame).init(alloc);
         defer pending.deinit();
         for (self.definitions) |definition| {
-            pending.append(.{ .node = definition.root, .depth = 0 }) catch return .{ .die = outcomes.Defect.out_of_memory };
+            pending.append(.{ .node = definition.root, .depth = 0 }) catch return .{ .die = outcomes.Defect.out_of_memory("schema preparation queue allocation failed") };
         }
         var edges: usize = 0;
         while (pending.pop()) |frame| {
             if (seen.contains(frame.node)) continue;
             if (frame.depth >= self.limits.max_depth) return .{ .fail = .depth_limit };
             if (seen.count() >= self.limits.max_nodes) return .{ .fail = .node_limit };
-            seen.put(frame.node, {}) catch return .{ .die = outcomes.Defect.out_of_memory };
+            seen.put(frame.node, {}) catch return .{ .die = outcomes.Defect.out_of_memory("schema preparation visited set allocation failed") };
             switch (ast.validateLocal(frame.node)) {
                 .err => |issue| return .{ .fail = .{ .invalid_node = issue } },
                 .ok => {},
@@ -115,45 +114,45 @@ pub const Definitions = struct {
                 .alternatives => |value| for (value.branches) |child| {
                     if (edges >= self.limits.max_edges) return .{ .fail = .edge_limit };
                     edges += 1;
-                    pending.append(.{ .node = child, .depth = child_depth }) catch return .{ .die = outcomes.Defect.out_of_memory };
+                    pending.append(.{ .node = child, .depth = child_depth }) catch return .{ .die = outcomes.Defect.out_of_memory("schema preparation queue allocation failed") };
                 },
                 .prefix_array => |value| {
                     for (value.elements) |element| {
                         if (edges >= self.limits.max_edges) return .{ .fail = .edge_limit };
                         edges += 1;
-                        pending.append(.{ .node = element.schema, .depth = child_depth }) catch return .{ .die = outcomes.Defect.out_of_memory };
+                        pending.append(.{ .node = element.schema, .depth = child_depth }) catch return .{ .die = outcomes.Defect.out_of_memory("schema preparation queue allocation failed") };
                     }
                     if (value.rest) |child| {
                         if (edges >= self.limits.max_edges) return .{ .fail = .edge_limit };
                         edges += 1;
-                        pending.append(.{ .node = child, .depth = child_depth }) catch return .{ .die = outcomes.Defect.out_of_memory };
+                        pending.append(.{ .node = child, .depth = child_depth }) catch return .{ .die = outcomes.Defect.out_of_memory("schema preparation queue allocation failed") };
                     }
                 },
                 .object => |value| {
                     if (edges >= self.limits.max_edges) return .{ .fail = .edge_limit };
                     edges += 1;
-                    pending.append(.{ .node = value.base, .depth = child_depth }) catch return .{ .die = outcomes.Defect.out_of_memory };
+                    pending.append(.{ .node = value.base, .depth = child_depth }) catch return .{ .die = outcomes.Defect.out_of_memory("schema preparation queue allocation failed") };
                     for (.{ value.property_names, value.additional }) |optional_child| if (optional_child) |child| {
                         if (edges >= self.limits.max_edges) return .{ .fail = .edge_limit };
                         edges += 1;
-                        pending.append(.{ .node = child, .depth = child_depth }) catch return .{ .die = outcomes.Defect.out_of_memory };
+                        pending.append(.{ .node = child, .depth = child_depth }) catch return .{ .die = outcomes.Defect.out_of_memory("schema preparation queue allocation failed") };
                     };
                     for (value.patterns) |pattern| {
                         if (edges >= self.limits.max_edges) return .{ .fail = .edge_limit };
                         edges += 1;
-                        pending.append(.{ .node = pattern.schema, .depth = child_depth }) catch return .{ .die = outcomes.Defect.out_of_memory };
+                        pending.append(.{ .node = pattern.schema, .depth = child_depth }) catch return .{ .die = outcomes.Defect.out_of_memory("schema preparation queue allocation failed") };
                     }
                 },
                 .nullable, .array => |child| {
                     if (edges >= self.limits.max_edges) return .{ .fail = .edge_limit };
                     edges += 1;
-                    pending.append(.{ .node = child, .depth = child_depth }) catch return .{ .die = outcomes.Defect.out_of_memory };
+                    pending.append(.{ .node = child, .depth = child_depth }) catch return .{ .die = outcomes.Defect.out_of_memory("schema preparation queue allocation failed") };
                 },
                 .record => |record| {
                     for (record.fields) |field| {
                         if (edges >= self.limits.max_edges) return .{ .fail = .edge_limit };
                         edges += 1;
-                        pending.append(.{ .node = field.schema, .depth = child_depth }) catch return .{ .die = outcomes.Defect.out_of_memory };
+                        pending.append(.{ .node = field.schema, .depth = child_depth }) catch return .{ .die = outcomes.Defect.out_of_memory("schema preparation queue allocation failed") };
                     }
                 },
                 .tagged_union => |tagged| {
@@ -161,7 +160,7 @@ pub const Definitions = struct {
                         if (item.payload) |child| {
                             if (edges >= self.limits.max_edges) return .{ .fail = .edge_limit };
                             edges += 1;
-                            pending.append(.{ .node = child, .depth = child_depth }) catch return .{ .die = outcomes.Defect.out_of_memory };
+                            pending.append(.{ .node = child, .depth = child_depth }) catch return .{ .die = outcomes.Defect.out_of_memory("schema preparation queue allocation failed") };
                         }
                     }
                 },
@@ -169,12 +168,12 @@ pub const Definitions = struct {
                     const target = names.get(name) orelse return .{ .fail = .{ .missing_reference = name } };
                     if (edges >= self.limits.max_edges) return .{ .fail = .edge_limit };
                     edges += 1;
-                    pending.append(.{ .node = target, .depth = child_depth }) catch return .{ .die = outcomes.Defect.out_of_memory };
+                    pending.append(.{ .node = target, .depth = child_depth }) catch return .{ .die = outcomes.Defect.out_of_memory("schema preparation queue allocation failed") };
                 },
                 .constrained => |constrained| {
                     if (edges >= self.limits.max_edges) return .{ .fail = .edge_limit };
                     edges += 1;
-                    pending.append(.{ .node = constrained.base, .depth = child_depth }) catch return .{ .die = outcomes.Defect.out_of_memory };
+                    pending.append(.{ .node = constrained.base, .depth = child_depth }) catch return .{ .die = outcomes.Defect.out_of_memory("schema preparation queue allocation failed") };
                 },
             }
         }

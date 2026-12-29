@@ -6,7 +6,8 @@
 //! caller-supplied stable schema name identifies that exact shape on the wire.
 //! Changing a field type/order requires a new name or a caller migration.
 const std = @import("std");
-const outcomes = @import("../outcome.zig");
+const outcomes = @import("../core/outcome.zig");
+const mem_buffer = @import("../memory/buffer.zig");
 const Issue = @import("../schema/schema_issue.zig").Issue;
 const frame = @import("schema_binary.zig");
 
@@ -55,12 +56,12 @@ fn supported(comptime T: type) bool {
     };
 }
 
-fn appendByte(out: *std.array_list.Managed(u8), byte: u8, max: usize) error{ OutOfMemory, Limit }!void {
+fn appendByte(out: *std.ArrayList(u8), allocator: std.mem.Allocator, byte: u8, max: usize) error{ OutOfMemory, Limit }!void {
     if (out.items.len >= max) return error.Limit;
-    try out.append(byte);
+    try out.append(allocator, byte);
 }
 
-fn appendUnsigned(out: *std.array_list.Managed(u8), value: anytype, max: usize) error{ OutOfMemory, Limit }!void {
+fn appendUnsigned(out: *std.ArrayList(u8), allocator: std.mem.Allocator, value: anytype, max: usize) error{ OutOfMemory, Limit }!void {
     const U = @TypeOf(value);
     const width = @sizeOf(U);
     const next = std.math.add(usize, out.items.len, width) catch return error.Limit;
@@ -68,24 +69,24 @@ fn appendUnsigned(out: *std.array_list.Managed(u8), value: anytype, max: usize) 
     var index: usize = width;
     while (index > 0) {
         index -= 1;
-        try out.append(@truncate(value >> @intCast(index * @bitSizeOf(u8))));
+        try out.append(allocator, @truncate(value >> @intCast(index * @bitSizeOf(u8))));
     }
 }
 
-fn encodeValue(comptime T: type, value: T, out: *std.array_list.Managed(u8), limits: Limits, depth: usize) error{ OutOfMemory, Limit, InvalidValue }!void {
+fn encodeValue(comptime T: type, value: T, out: *std.ArrayList(u8), allocator: std.mem.Allocator, limits: Limits, depth: usize) error{ OutOfMemory, Limit, InvalidValue }!void {
     if (depth >= limits.max_depth) return error.Limit;
     switch (@typeInfo(T)) {
         .void => {},
-        .bool => try appendByte(out, if (value) 1 else 0, limits.frame.max_payload_bytes),
+        .bool => try appendByte(out, allocator, if (value) 1 else 0, limits.frame.max_payload_bytes),
         .int => |info| {
             const U = @Int(.unsigned, info.bits);
             const bits: U = if (info.signedness == .signed) @bitCast(value) else value;
-            try appendUnsigned(out, bits, limits.frame.max_payload_bytes);
+            try appendUnsigned(out, allocator, bits, limits.frame.max_payload_bytes);
         },
         .float => |info| {
             if (!std.math.isFinite(value)) return error.InvalidValue;
             const U = @Int(.unsigned, info.bits);
-            try appendUnsigned(out, @as(U, @bitCast(value)), limits.frame.max_payload_bytes);
+            try appendUnsigned(out, allocator, @as(U, @bitCast(value)), limits.frame.max_payload_bytes);
         },
         .@"enum" => |info| {
             const tag = @backingInt(value);
@@ -96,29 +97,30 @@ fn encodeValue(comptime T: type, value: T, out: *std.array_list.Managed(u8), lim
                 };
                 if (!valid) return error.InvalidValue;
             }
-            try appendUnsigned(out, @as(u32, @intCast(tag)), limits.frame.max_payload_bytes);
+            try appendUnsigned(out, allocator, @as(u32, @intCast(tag)), limits.frame.max_payload_bytes);
         },
         .optional => |info| {
             if (value) |present| {
-                try appendByte(out, 1, limits.frame.max_payload_bytes);
-                try encodeValue(info.child, present, out, limits, depth + 1);
-            } else try appendByte(out, 0, limits.frame.max_payload_bytes);
+                try appendByte(out, allocator, 1, limits.frame.max_payload_bytes);
+                try encodeValue(info.child, present, out, allocator, limits, depth + 1);
+            } else try appendByte(out, allocator, 0, limits.frame.max_payload_bytes);
         },
         .array => |info| {
             if (info.len > limits.max_collection_items) return error.Limit;
-            for (value) |item| try encodeValue(info.child, item, out, limits, depth + 1);
+            for (value) |item| try encodeValue(info.child, item, out, allocator, limits, depth + 1);
         },
         .pointer => |info| {
             if (value.len > limits.max_collection_items or value.len > std.math.maxInt(Count)) return error.Limit;
-            try appendUnsigned(out, @as(Count, @intCast(value.len)), limits.frame.max_payload_bytes);
-            for (value) |item| try encodeValue(info.child, item, out, limits, depth + 1);
+            try appendUnsigned(out, allocator, @as(Count, @intCast(value.len)), limits.frame.max_payload_bytes);
+            for (value) |item| try encodeValue(info.child, item, out, allocator, limits, depth + 1);
         },
-        .@"struct" => |info| inline for (info.field_names, info.field_types) |field_name, Field|
-            try encodeValue(Field, @field(value, field_name), out, limits, depth + 1),
+        .@"struct" => |info| inline for (info.field_names, info.field_types, info.field_attrs) |field_name, Field, attrs| {
+            if (!attrs.@"comptime") try encodeValue(Field, @field(value, field_name), out, allocator, limits, depth + 1);
+        },
         .@"union" => |info| {
-            try encodeValue(info.tag_type.?, std.meta.activeTag(value), out, limits, depth + 1);
+            try encodeValue(info.tag_type.?, std.meta.activeTag(value), out, allocator, limits, depth + 1);
             switch (value) {
-                inline else => |payload| try encodeValue(@TypeOf(payload), payload, out, limits, depth + 1),
+                inline else => |payload| try encodeValue(@TypeOf(payload), payload, out, allocator, limits, depth + 1),
             }
         },
         else => unreachable,
@@ -182,20 +184,45 @@ fn decodeValue(comptime T: type, allocator: std.mem.Allocator, cursor: *Cursor, 
         .array => |info| blk: {
             if (info.len > limits.max_collection_items) return error.Invalid;
             var result: T = undefined;
-            for (&result) |*slot| slot.* = try decodeValue(info.child, allocator, cursor, limits, depth + 1);
+            var decoded_count: usize = 0;
+            errdefer {
+                for (result[0..decoded_count]) |item| freeValue(info.child, item, allocator);
+            }
+            for (&result) |*slot| {
+                slot.* = try decodeValue(info.child, allocator, cursor, limits, depth + 1);
+                decoded_count += 1;
+            }
             break :blk result;
         },
         .pointer => |info| blk: {
             const count: usize = try readUnsigned(Count, cursor);
             if (count > limits.max_collection_items) return error.Invalid;
             const items = try allocator.alloc(info.child, count);
-            for (items) |*slot| slot.* = try decodeValue(info.child, allocator, cursor, limits, depth + 1);
+            var decoded_count: usize = 0;
+            errdefer {
+                for (items[0..decoded_count]) |item| freeValue(info.child, item, allocator);
+                allocator.free(items);
+            }
+            for (items) |*slot| {
+                slot.* = try decodeValue(info.child, allocator, cursor, limits, depth + 1);
+                decoded_count += 1;
+            }
             break :blk items;
         },
         .@"struct" => |info| blk: {
             var result: T = undefined;
-            inline for (info.field_names, info.field_types) |field_name, Field| @field(result, field_name) =
-                try decodeValue(Field, allocator, cursor, limits, depth + 1);
+            inline for (info.field_names, info.field_types, info.field_attrs, 0..) |field_name, Field, attrs, idx| {
+                if (!attrs.@"comptime") {
+                    errdefer {
+                        inline for (info.field_names, info.field_types, info.field_attrs, 0..) |prev_name, PrevField, prev_attrs, prev_idx| {
+                            if (prev_idx < idx and !prev_attrs.@"comptime") {
+                                freeValue(PrevField, @field(result, prev_name), allocator);
+                            }
+                        }
+                    }
+                    @field(result, field_name) = try decodeValue(Field, allocator, cursor, limits, depth + 1);
+                }
+            }
             break :blk result;
         },
         .@"union" => |info| blk: {
@@ -212,45 +239,64 @@ fn decodeValue(comptime T: type, allocator: std.mem.Allocator, cursor: *Cursor, 
     };
 }
 
-/// All variable-size fields borrow this arena, which is released with the
-/// decoded value. Move the owner as a unit; do not retain fields after deinit.
+fn freeValue(comptime T: type, value: T, allocator: std.mem.Allocator) void {
+    switch (@typeInfo(T)) {
+        .void, .bool, .int, .float, .@"enum" => {},
+        .optional => |info| if (value) |item| freeValue(info.child, item, allocator),
+        .array => |info| {
+            for (value) |item| freeValue(info.child, item, allocator);
+        },
+        .pointer => |info| {
+            for (value) |item| freeValue(info.child, item, allocator);
+            allocator.free(value);
+        },
+        .@"struct" => |info| inline for (info.field_names, info.field_types, info.field_attrs) |field_name, Field, attrs| {
+            if (!attrs.@"comptime") freeValue(Field, @field(value, field_name), allocator);
+        },
+        .@"union" => switch (value) {
+            inline else => |payload| freeValue(@TypeOf(payload), payload, allocator),
+        },
+        else => unreachable,
+    }
+}
+
+/// All variable-size fields are allocated explicitly from the caller-supplied
+/// `allocator` (drawn from sealed `R.memory` or a caller-owned
+/// `std.heap.FixedBufferAllocator`) and released recursively by `deinit()`.
+/// Move the owner as a unit; do not retain fields after `deinit()`.
 ///
 /// Parameters:
 /// - `T: comptime type`: Value type stored or transported by the returned component.
-/// Returns (`type`): decoded value owner retaining the arena for variable-size fields.
+/// Returns (`type`): decoded value owner retaining the explicit allocator for variable-size fields.
 pub fn Decoded(comptime T: type) type {
     return struct {
         const Self = @This();
+        /// Ownership witness permitting safely owned decoded values to escape an Effect root channel.
+        pub const effect_output_owner_witness = true;
         /// Ownership marker read by `Exit`/`Result` cleanup helpers; this payload implements `deinit`
         /// and must be released after use.
         pub const effect_owned_payload = true;
         value: T,
-        arena: *std.heap.ArenaAllocator,
         allocator: std.mem.Allocator,
 
-        /// Release resources owned by this value.
+        /// Release all variable-size allocations owned by this value.
         /// Parameters:
         /// - `self: *Self`: Mutable borrowed receiver; this method may change or invalidate its state, as specified in the operation contract.
         /// Returns (`void`): no value.
         pub fn deinit(self: *Self) void {
-            self.arena.deinit();
-            self.allocator.destroy(self.arena);
+            freeValue(T, self.value, self.allocator);
             self.* = undefined;
         }
 
-        /// Duplicate this value; marked owning payloads are cloned, while ordinary
-        /// borrowed fields retain their original lifetime.
+        /// Duplicate this value into its explicit allocator; marked owning payloads are cloned recursively.
         /// Parameters:
         /// - `self: *const Self`: Borrowed receiver; the caller keeps the referenced object alive through this call, and this pointer cannot mutate it.
         /// Returns (`error{OutOfMemory}!Self`): copied value on success; `OutOfMemory` if owned storage could not be cloned. The source remains valid.
         pub fn clone(self: *const Self) error{OutOfMemory}!Self {
-            const target = try self.allocator.create(std.heap.ArenaAllocator);
-            target.* = std.heap.ArenaAllocator.init(self.allocator);
-            errdefer {
-                target.deinit();
-                self.allocator.destroy(target);
-            }
-            return .{ .value = try cloneValue(T, self.value, target.allocator()), .arena = target, .allocator = self.allocator };
+            return .{
+                .value = try cloneValue(T, self.value, self.allocator),
+                .allocator = self.allocator,
+            };
         }
     };
 }
@@ -261,18 +307,43 @@ fn cloneValue(comptime T: type, value: T, allocator: std.mem.Allocator) error{Ou
         .optional => |info| if (value) |item| try cloneValue(info.child, item, allocator) else null,
         .array => |info| blk: {
             var result: T = undefined;
-            for (value, 0..) |item, index| result[index] = try cloneValue(info.child, item, allocator);
+            var copied: usize = 0;
+            errdefer {
+                for (result[0..copied]) |item| freeValue(info.child, item, allocator);
+            }
+            for (value, 0..) |item, index| {
+                result[index] = try cloneValue(info.child, item, allocator);
+                copied += 1;
+            }
             break :blk result;
         },
         .pointer => |info| blk: {
             const items = try allocator.alloc(info.child, value.len);
-            for (value, items) |item, *slot| slot.* = try cloneValue(info.child, item, allocator);
+            var copied: usize = 0;
+            errdefer {
+                for (items[0..copied]) |item| freeValue(info.child, item, allocator);
+                allocator.free(items);
+            }
+            for (value, items) |item, *slot| {
+                slot.* = try cloneValue(info.child, item, allocator);
+                copied += 1;
+            }
             break :blk items;
         },
         .@"struct" => |info| blk: {
             var result: T = undefined;
-            inline for (info.field_names, info.field_types) |field_name, Field| @field(result, field_name) =
-                try cloneValue(Field, @field(value, field_name), allocator);
+            inline for (info.field_names, info.field_types, info.field_attrs, 0..) |field_name, Field, attrs, idx| {
+                if (!attrs.@"comptime") {
+                    errdefer {
+                        inline for (info.field_names, info.field_types, info.field_attrs, 0..) |prev_name, PrevField, prev_attrs, prev_idx| {
+                            if (prev_idx < idx and !prev_attrs.@"comptime") {
+                                freeValue(PrevField, @field(result, prev_name), allocator);
+                            }
+                        }
+                    }
+                    @field(result, field_name) = try cloneValue(Field, @field(value, field_name), allocator);
+                }
+            }
             break :blk result;
         },
         .@"union" => switch (value) {
@@ -297,57 +368,69 @@ pub fn Codec(comptime T: type, comptime schema_name: []const u8) type {
     return struct {
         /// Encode a value into its wire representation.
         /// Parameters:
-        /// - `env: anytype`: Borrowed caller environment supplying allocator, I/O, and selected
-        ///   capabilities.
+        /// - `allocator: std.mem.Allocator`: Explicit allocator drawn from sealed `R.memory` or caller-owned bounded scratch storage.
         /// - `value: *const T`: Borrowed input; keep its owner alive until the operation has copied or
         ///   joined it.
         /// - `limits: Limits`: Caller-selected, validated behavior or resource bounds; no hidden default
         ///   is installed.
         /// Returns (`outcomes.Exit(outcomes.OwnedSlice(u8), Issue)`): Carries `outcomes.OwnedSlice(u8)` on `.success` or `Issue` on `.fail`; `.die`, `.interrupt`, and `.cleanup` preserve other terminal causes.
-        pub fn encode(env: anytype, value: *const T, limits: Limits) outcomes.Exit(outcomes.OwnedSlice(u8), Issue) {
-            if (!limits.valid()) return .{ .fail = Issue.init(env, .definition, .size_limit) };
-            var payload = std.array_list.Managed(u8).init(env.allocator);
-            defer payload.deinit();
-            encodeValue(T, value.*, &payload, limits, 0) catch |problem| return switch (problem) {
-                error.OutOfMemory => .{ .die = outcomes.Defect.out_of_memory },
-                error.Limit => .{ .fail = Issue.init(env, .encode, .size_limit) },
-                error.InvalidValue => .{ .fail = Issue.init(env, .encode, .invalid_number) },
+        pub fn encode(allocator: std.mem.Allocator, value: *const T, limits: Limits) outcomes.Exit(outcomes.OwnedSlice(u8), Issue) {
+            if (!limits.valid()) return .{ .fail = Issue.pure(.definition, .size_limit) };
+            var payload: std.ArrayList(u8) = .empty;
+            defer payload.deinit(allocator);
+            encodeValue(T, value.*, &payload, allocator, limits, 0) catch |problem| return switch (problem) {
+                error.OutOfMemory => .{ .die = outcomes.Defect.out_of_memory("typed_binary encode allocation failed") },
+                error.Limit => .{ .fail = Issue.pure(.encode, .size_limit) },
+                error.InvalidValue => .{ .fail = Issue.pure(.encode, .invalid_number) },
             };
-            return frame.encode(env, schema_name, payload.items, limits.frame);
+            return frame.encode(allocator, schema_name, payload.items, limits.frame);
         }
 
-        /// Decode a value from its wire representation.
+        /// Decode a value from its wire representation into `allocator` (drawn from
+        /// sealed `R.memory` or a caller-owned `std.heap.FixedBufferAllocator`).
         /// Parameters:
-        /// - `env: anytype`: Borrowed caller environment supplying allocator, I/O, and selected
-        ///   capabilities.
-        /// - `bytes: []const u8`: Borrowed input; keep its owner alive until the operation has copied or
-        ///   joined it.
+        /// - `allocator: std.mem.Allocator`: Explicit allocator owning all variable-size decoded slices.
+        /// - `bytes: []const u8`: Borrowed input; keep its owner alive until decode returns.
         /// - `limits: Limits`: Caller-selected, validated behavior or resource bounds; no hidden default
         ///   is installed.
         /// Returns (`outcomes.Exit(Decoded(T), Issue)`): Carries `Decoded(T)` on `.success` or `Issue` on `.fail`; `.die`, `.interrupt`, and `.cleanup` preserve other terminal causes.
-        pub fn decode(env: anytype, bytes: []const u8, limits: Limits) outcomes.Exit(Decoded(T), Issue) {
-            if (!limits.valid()) return .{ .fail = Issue.init(env, .definition, .size_limit) };
+        pub fn decode(allocator: std.mem.Allocator, bytes: []const u8, limits: Limits) outcomes.Exit(Decoded(T), Issue) {
+            if (!limits.valid()) return .{ .fail = Issue.pure(.definition, .size_limit) };
             const view = switch (frame.inspect(bytes, limits.frame)) {
                 .ok => |value| value,
                 .err => |problem| return .{ .fail = problem },
             };
             if (!std.mem.eql(u8, view.schema_name, schema_name))
-                return .{ .fail = Issue.init(env, .decode, .incompatible_version) };
-            const arena = env.allocator.create(std.heap.ArenaAllocator) catch return .{ .die = outcomes.Defect.out_of_memory };
-            arena.* = std.heap.ArenaAllocator.init(env.allocator);
-            var keep = false;
-            defer if (!keep) {
-                arena.deinit();
-                env.allocator.destroy(arena);
-            };
+                return .{ .fail = Issue.pure(.decode, .incompatible_version) };
             var cursor: Cursor = .{ .bytes = view.payload };
-            const decoded = decodeValue(T, arena.allocator(), &cursor, limits, 0) catch |problem| return switch (problem) {
-                error.OutOfMemory => .{ .die = outcomes.Defect.out_of_memory },
-                error.Invalid => .{ .fail = Issue.init(env, .decode, .invalid_value) },
+            const decoded = decodeValue(T, allocator, &cursor, limits, 0) catch |problem| return switch (problem) {
+                error.OutOfMemory => .{ .die = outcomes.Defect.out_of_memory("typed_binary decode allocation failed") },
+                error.Invalid => .{ .fail = Issue.pure(.decode, .invalid_value) },
             };
-            if (cursor.index != view.payload.len) return .{ .fail = Issue.init(env, .decode, .invalid_value) };
-            keep = true;
-            return .{ .success = .{ .value = decoded, .arena = arena, .allocator = env.allocator } };
+            if (cursor.index != view.payload.len) {
+                freeValue(T, decoded, allocator);
+                return .{ .fail = Issue.pure(.decode, .invalid_value) };
+            }
+            return .{ .success = .{ .value = decoded, .allocator = allocator } };
+        }
+
+        /// Decode directly from a borrowed `BufferLease` without copying the encoded frame.
+        pub fn decodeFromBufferLease(
+            allocator: std.mem.Allocator,
+            lease: *const mem_buffer.BufferLease,
+            limits: Limits,
+        ) outcomes.Exit(Decoded(T), Issue) {
+            return decode(allocator, lease.asSlice(), limits);
+        }
+
+        /// Decode using a caller-owned `std.heap.FixedBufferAllocator` scratch allocator.
+        /// The caller must keep `fba` alive until `Decoded(T).deinit()` completes.
+        pub fn decodeFromFba(
+            fba: *std.heap.FixedBufferAllocator,
+            bytes: []const u8,
+            limits: Limits,
+        ) outcomes.Exit(Decoded(T), Issue) {
+            return decode(fba.allocator(), bytes, limits);
         }
     };
 }

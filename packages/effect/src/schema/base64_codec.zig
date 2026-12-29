@@ -1,10 +1,11 @@
 //! Canonical RFC 4648 base64 with padding. Encoded text and decoded bytes are
 //! independently owned by the allocator selected through each direction's R.
 const std = @import("std");
-const outcomes = @import("../outcome.zig");
-const effects = @import("../effect.zig");
+const outcomes = @import("../core/outcome.zig");
+const effects = @import("../core/effect.zig");
 const Issue = @import("schema_issue.zig").Issue;
 const Codec = @import("codec.zig").Codec;
+const structural = @import("internal/structural.zig");
 
 const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 const input_group_bytes: usize = 3;
@@ -16,6 +17,7 @@ pub const Base64Text = struct {
     /// Ownership marker read by `Exit`/`Result` cleanup helpers; this payload implements `deinit` and
     /// must be released after use.
     pub const effect_owned_payload = true;
+    pub const effect_output_owner_witness = true;
     bytes: outcomes.OwnedSlice(u8),
 
     /// Borrow the represented byte slice.
@@ -56,7 +58,7 @@ fn encode(allocator: std.mem.Allocator, input: []const u8) outcomes.Exit(Base64T
     const rounded = std.math.add(usize, input.len, input_group_bytes - 1) catch return .{ .fail = Issue.pure(.encode, .size_limit) };
     const groups = rounded / input_group_bytes;
     const output_size = std.math.mul(usize, groups, output_group_bytes) catch return .{ .fail = Issue.pure(.encode, .size_limit) };
-    const output = allocator.alloc(u8, output_size) catch return .{ .die = outcomes.Defect.out_of_memory };
+    const output = allocator.alloc(u8, output_size) catch return .{ .die = outcomes.Defect.out_of_memory("base64 allocation failed") };
     var source: usize = 0;
     var target: usize = 0;
     while (source < input.len) {
@@ -82,7 +84,7 @@ fn decode(allocator: std.mem.Allocator, input: []const u8) outcomes.Exit(outcome
     const full_size = std.math.mul(usize, groups, input_group_bytes) catch return .{ .fail = Issue.pure(.decode, .size_limit) };
     if (padded > full_size) return .{ .fail = Issue.pure(.decode, .invalid_value) };
     const output_size = full_size - padded;
-    const output = allocator.alloc(u8, output_size) catch return .{ .die = outcomes.Defect.out_of_memory };
+    const output = allocator.alloc(u8, output_size) catch return .{ .die = outcomes.Defect.out_of_memory("base64 allocation failed") };
     var keep = false;
     defer if (!keep) allocator.free(output);
     var target: usize = 0;
@@ -122,7 +124,8 @@ pub fn codec(comptime DecodeR: type, comptime EncodeR: type) Codec(outcomes.Owne
         fn run(encoded: *const Base64Text) effects.Effect(Bytes, Issue, DecodeR) {
             return effects.Effect(Bytes, Issue, DecodeR).fromBorrowed(Base64Text, encoded, struct {
                 fn read(source: *const Base64Text, env: *const DecodeR) outcomes.Exit(Bytes, Issue) {
-                    return decode(env.allocator, source.slice());
+                    const alloc = structural.workAllocator(env) orelse return .{ .die = outcomes.Defect.out_of_memory("base64 decode requires R.memory and work_region") };
+                    return decode(alloc, source.slice());
                 }
             }.read);
         }
@@ -130,7 +133,8 @@ pub fn codec(comptime DecodeR: type, comptime EncodeR: type) Codec(outcomes.Owne
         fn run(value: *const Bytes) effects.Effect(Base64Text, Issue, EncodeR) {
             return effects.Effect(Base64Text, Issue, EncodeR).fromBorrowed(Bytes, value, struct {
                 fn write(source: *const Bytes, env: *const EncodeR) outcomes.Exit(Base64Text, Issue) {
-                    return encode(env.allocator, source.items);
+                    const alloc = structural.workAllocator(env) orelse return .{ .die = outcomes.Defect.out_of_memory("base64 encode requires R.memory and work_region") };
+                    return encode(alloc, source.items);
                 }
             }.write);
         }

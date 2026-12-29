@@ -1,13 +1,18 @@
 //! Inferred persistence declarations reuse Persistable's wire/version/expiry
 //! and provider authority. Runtime keys/configuration live in generated storage.
 const std = @import("std");
-const effects = @import("../effect.zig");
-const outcomes = @import("../outcome.zig");
+const effects = @import("../core/effect.zig");
+const combinators = @import("../core/combinators.zig");
+const provision = @import("../core/provision.zig");
+const resources = @import("../core/resources.zig");
+const outcomes = @import("../core/outcome.zig");
+const mem = @import("../memory/memory.zig");
+const rt = @import("../runtime/state.zig");
 const storage = @import("../persistence/key_value_store.zig");
 const persisted = @import("../persistence/persistable.zig");
 const typed = @import("../schema/typed_outcome_codec.zig");
 const wire = @import("../schema/outcome_codec.zig");
-const deadlines = @import("../deadline.zig");
+const deadlines = @import("../services/deadline.zig");
 const inference = @import("inference.zig");
 const roles = @import("roles.zig");
 const ownership = @import("ownership.zig");
@@ -146,7 +151,8 @@ fn Info(comptime C: type, comptime supplied: anytype, comptime is_scoped: bool) 
             }.select);
         }
         const Bridge = struct {
-            allocator: std.mem.Allocator,
+            memory: mem.Memory,
+            work_region: mem.RegionId,
             io: std.Io,
             original: *const R,
             input: *const C,
@@ -161,17 +167,17 @@ fn Info(comptime C: type, comptime supplied: anytype, comptime is_scoped: bool) 
             fn read(_: ?*anyopaque, env: *const Bridge, key: []const u8) BridgeStore.ReadEffect {
                 const provider = call(roles.get("store", supplied), env.input, env.original);
                 var source = provider.vtable.read(provider.userdata, env.original, key);
-                return source.provideSomeAllocated(env.allocator, Bridge, original);
+                return provision.provideSomeOwned(&source, Bridge, env, original);
             }
             fn write(_: ?*anyopaque, env: *const Bridge, key: []const u8, bytes: []const u8, expiry: deadlines.Deadline) BridgeStore.WriteEffect {
                 const provider = call(roles.get("store", supplied), env.input, env.original);
                 var source = provider.vtable.write(provider.userdata, env.original, key, bytes, expiry);
-                return source.provideSomeAllocated(env.allocator, Bridge, original);
+                return provision.provideSomeOwned(&source, Bridge, env, original);
             }
             fn remove(_: ?*anyopaque, env: *const Bridge, key: []const u8) BridgeStore.WriteEffect {
                 const provider = call(roles.get("store", supplied), env.input, env.original);
                 var source = provider.vtable.remove(provider.userdata, env.original, key);
-                return source.provideSomeAllocated(env.allocator, Bridge, original);
+                return provision.provideSomeOwned(&source, Bridge, env, original);
             }
             fn store(env: *const Bridge) *const BridgeStore {
                 return &env.provider;
@@ -194,15 +200,32 @@ fn Info(comptime C: type, comptime supplied: anytype, comptime is_scoped: bool) 
             const Self = @This();
             input: C,
             fn bridge(self: *const Self, env: *const R) Bridge {
-                return .{ .allocator = env.allocator, .io = env.io, .original = env, .input = &self.input, .provider = BridgeStore.fromProvider(null, &.{ .read = Forward.read, .write = Forward.write, .remove = Forward.remove }) };
+                comptime if (R == void or @typeInfo(R) != .@"struct" or !@hasField(R, "work_region")) {
+                    @compileError("dsl.persistence requires consumer environment R to declare work_region: RegionId");
+                };
+                const svcs = rt.services(R, env);
+                return .{
+                    .memory = svcs.memory.?,
+                    .work_region = svcs.work_region.?,
+                    .io = svcs.io.?,
+                    .original = env,
+                    .input = &self.input,
+                    .provider = BridgeStore.fromProvider(null, &.{ .read = Forward.read, .write = Forward.write, .remove = Forward.remove }),
+                };
             }
             pub fn read(self: *const Self, env: *const R) effects.Effect(Read, Failure, R) {
                 const Out = effects.Effect(Read, Failure, R);
                 var seed = effects.Effect(void, Failure, R).succeed({});
-                return seed.flatMapCapturedOwned(env, Read, self.bridge(env), struct {
-                    fn start(context: *const Bridge, _: void, current: *const R) Out {
-                        var source = native.read(context);
-                        return source.provideOwned(context, R, current);
+                return combinators.flatMapCapturedOwned(&seed, env, Read, self.bridge(env), struct {
+                    fn start(context: *const Bridge, _: void, _: *const R) Out {
+                        return Out.fromBorrowed(Bridge, context, struct {
+                            fn run(ctx: *const Bridge, run_env: *const R) outcomes.Exit(Read, Failure) {
+                                var source = native.read(ctx);
+                                defer source.deinit();
+                                var child_state: rt.State = .{ .services = rt.services(R, run_env) };
+                                return source.runWithState(ctx, &child_state);
+                            }
+                        }.run);
                     }
                 }.start);
             }
@@ -219,20 +242,32 @@ fn Info(comptime C: type, comptime supplied: anytype, comptime is_scoped: bool) 
                     }
                 };
                 var seed = effects.Effect(void, Failure, R).succeed({});
-                return seed.flatMapCapturedOwned(env, Out.Success, Inputs{ .context = self.bridge(env), .value = value }, struct {
-                    fn start(input: *const Inputs, _: void, current: *const R) Out {
-                        var source = native.writeValue(&input.context, &input.value);
-                        return source.provideOwned(&input.context, R, current);
+                return combinators.flatMapCapturedOwned(&seed, env, Out.Success, Inputs{ .context = self.bridge(env), .value = value }, struct {
+                    fn start(input: *const Inputs, _: void, _: *const R) Out {
+                        return Out.fromBorrowed(Inputs, input, struct {
+                            fn run(ctx: *const Inputs, run_env: *const R) outcomes.Exit(Out.Success, Failure) {
+                                var source = native.writeValue(&ctx.context, &ctx.value);
+                                defer source.deinit();
+                                var child_state: rt.State = .{ .services = rt.services(R, run_env) };
+                                return source.runWithState(&ctx.context, &child_state);
+                            }
+                        }.run);
                     }
                 }.start);
             }
             pub fn remove(self: *const Self, env: *const R) effects.Effect(Store.WriteEffect.Success, Failure, R) {
                 const Out = effects.Effect(Store.WriteEffect.Success, Failure, R);
                 var seed = effects.Effect(void, Failure, R).succeed({});
-                return seed.flatMapCapturedOwned(env, Out.Success, self.bridge(env), struct {
-                    fn start(context: *const Bridge, _: void, current: *const R) Out {
-                        var source = native.remove();
-                        return source.provideOwned(context, R, current);
+                return combinators.flatMapCapturedOwned(&seed, env, Out.Success, self.bridge(env), struct {
+                    fn start(context: *const Bridge, _: void, _: *const R) Out {
+                        return Out.fromBorrowed(Bridge, context, struct {
+                            fn run(ctx: *const Bridge, run_env: *const R) outcomes.Exit(Out.Success, Failure) {
+                                var source = native.remove();
+                                defer source.deinit();
+                                var child_state: rt.State = .{ .services = rt.services(R, run_env) };
+                                return source.runWithState(ctx, &child_state);
+                            }
+                        }.run);
                     }
                 }.start);
             }
@@ -255,8 +290,8 @@ pub fn scoped(env: anytype, capture: anytype, comptime supplied: anytype) Scoped
     const Selected = Info(C, supplied, true);
     const Out = ScopedResult(C, supplied);
     const Capture = ownership.Capture(Selected.View);
-    return Out.scopedCaptured(env, Capture{ .value = .{ .input = capture } }, struct {
-        fn body(stored: *const Capture, _: *@import("../scope.zig").Scope(Out.Error), current: *const Selected.Environment) Out {
+    return resources.scopedCaptured(Out.Success, Out.Error, Selected.Environment, env, Capture{ .value = .{ .input = capture } }, struct {
+        fn body(stored: *const Capture, _: *resources.ScopeFor(Out.Error, Selected.Environment), current: *const Selected.Environment) Out {
             return roles.get("body", supplied)(&stored.value, current);
         }
     }.body);

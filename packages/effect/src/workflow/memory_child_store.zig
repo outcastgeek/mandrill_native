@@ -1,7 +1,8 @@
 //! Volatile parent/child link and wake-reason store. Every state transition is
 //! serialized under one caller-supplied I/O mutex; callbacks run outside it.
 const std = @import("std");
-const outcomes = @import("../outcome.zig");
+const effects = @import("../core/effect.zig");
+const outcomes = @import("../core/outcome.zig");
 const types = @import("workflow_types.zig");
 const contract = @import("child_store.zig");
 
@@ -38,18 +39,13 @@ pub fn MemoryChildStore(comptime R: type) type {
         items: std.array_list.Managed(Item),
         closed: bool = false,
 
-        /// Create an in-memory durable child store using the caller environment.
+        /// Create an in-memory durable child store using explicit regional storage and I/O.
         /// Parameters:
-        /// - `env: *const R`: Borrowed caller environment supplying allocator, I/O, and selected
-        ///   capabilities.
-        /// Returns (`Self`): a child store bound to the supplied allocation and I/O capabilities.
-        pub fn init(env: *const R) Self {
-            if (R == void or !@hasField(R, "allocator") or
-                @FieldType(R, "allocator") != std.mem.Allocator)
-                @compileError("memory child store requires R.allocator");
-            if (R == void or !@hasField(R, "io") or @FieldType(R, "io") != std.Io)
-                @compileError("memory child store requires R.io");
-            return .{ .allocator = env.allocator, .io = env.io, .items = std.array_list.Managed(Item).init(env.allocator) };
+        /// - `allocator: std.mem.Allocator`: Explicit allocator drawn from sealed `R.memory`.
+        /// - `io: std.Io`: Caller I/O handle drawn from `R.io`.
+        /// Returns (`Self`): a child store bound to the supplied allocator and I/O.
+        pub fn init(allocator: std.mem.Allocator, io: std.Io) Self {
+            return .{ .allocator = allocator, .io = io, .items = std.array_list.Managed(Item).init(allocator) };
         }
 
         /// Expose this implementation through its capability interface.
@@ -83,11 +79,11 @@ pub fn MemoryChildStore(comptime R: type) type {
         fn registerNow(self: *Self, link: contract.Link) outcomes.Exit(contract.RegisterResult, Failure) {
             if (!link.valid()) return .{ .fail = .invalid_identity };
             var parent = copy(self.allocator, link.parent.encoded) catch
-                return .{ .die = outcomes.Defect.out_of_memory };
+                return .{ .die = outcomes.Defect.out_of_memory("out of memory") };
             var keep_parent = false;
             defer if (!keep_parent) parent.deinit();
             var child = copy(self.allocator, link.child.encoded) catch
-                return .{ .die = outcomes.Defect.out_of_memory };
+                return .{ .die = outcomes.Defect.out_of_memory("out of memory") };
             var keep_child = false;
             defer if (!keep_child) child.deinit();
             self.mutex.lockUncancelable(self.io);
@@ -97,7 +93,7 @@ pub fn MemoryChildStore(comptime R: type) type {
                 return .{ .success = if (std.mem.eql(u8, existing.parent.items, link.parent.encoded)) .already_registered else .conflicting_parent };
             }
             self.items.append(.{ .parent = parent, .child = child }) catch
-                return .{ .die = outcomes.Defect.out_of_memory };
+                return .{ .die = outcomes.Defect.out_of_memory("out of memory") };
             keep_parent = true;
             keep_child = true;
             return .{ .success = .registered };
@@ -119,7 +115,7 @@ pub fn MemoryChildStore(comptime R: type) type {
         fn completeNow(self: *Self, link: contract.Link, encoded_exit: []const u8) outcomes.Exit(contract.CompleteResult, Failure) {
             if (!link.valid()) return .{ .fail = .invalid_identity };
             var prepared = copy(self.allocator, encoded_exit) catch
-                return .{ .die = outcomes.Defect.out_of_memory };
+                return .{ .die = outcomes.Defect.out_of_memory("out of memory") };
             var keep = false;
             defer if (!keep) prepared.deinit();
             self.mutex.lockUncancelable(self.io);
@@ -144,7 +140,8 @@ pub fn MemoryChildStore(comptime R: type) type {
                 .parent = parent,
             }, struct {
                 fn run(capture: *const ParentCapture, supplied: *const R) outcomes.Exit(outcomes.OwnedSlice(contract.Pending), Failure) {
-                    return capture.owner.pendingNow(supplied.allocator, capture.parent);
+                    const allocator = effects.resolveWorkAllocator(R, supplied, .{}) orelse return .{ .die = outcomes.Defect.out_of_memory("missing R.memory work allocator") };
+                    return capture.owner.pendingNow(allocator, capture.parent);
                 }
             }.run);
         }
@@ -160,7 +157,7 @@ pub fn MemoryChildStore(comptime R: type) type {
                     std.mem.eql(u8, item.parent.items, parent.encoded)) count += 1;
             }
             const pending = allocator.alloc(contract.Pending, count) catch
-                return .{ .die = outcomes.Defect.out_of_memory };
+                return .{ .die = outcomes.Defect.out_of_memory("out of memory") };
             var filled: usize = 0;
             for (self.items.items) |item| {
                 if (item.acknowledged or item.encoded_exit == null or
@@ -168,13 +165,13 @@ pub fn MemoryChildStore(comptime R: type) type {
                 var child = copy(allocator, item.child.items) catch {
                     for (pending[0..filled]) |*entry| entry.deinit();
                     allocator.free(pending);
-                    return .{ .die = outcomes.Defect.out_of_memory };
+                    return .{ .die = outcomes.Defect.out_of_memory("out of memory") };
                 };
                 const encoded = copy(allocator, item.encoded_exit.?.items) catch {
                     child.deinit();
                     for (pending[0..filled]) |*entry| entry.deinit();
                     allocator.free(pending);
-                    return .{ .die = outcomes.Defect.out_of_memory };
+                    return .{ .die = outcomes.Defect.out_of_memory("out of memory") };
                 };
                 pending[filled] = .{ .child = child, .encoded_exit = encoded };
                 filled += 1;

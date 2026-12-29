@@ -1,10 +1,11 @@
 //! Version-one owned SchemaIssue JSON envelopes. Earlier envelopes without
 //! optional detail remain readable; retained runtime strings and paths are copied.
 const std = @import("std");
-const outcomes = @import("../outcome.zig");
+const outcomes = @import("../core/outcome.zig");
 const issues = @import("schema_issue.zig");
 const Issue = issues.Issue;
 const json_writer = @import("json_writer.zig");
+const structural = @import("internal/structural.zig");
 /// Independent budgets for a version-one owned Issue envelope, including related issues and diagnostic text.
 pub const Limits = struct {
     /// Inclusive UTF-8 envelope byte budget before DOM parsing.
@@ -107,7 +108,25 @@ fn number(value: *const std.json.Value, name: []const u8) Error!usize {
 fn copied(allocator: std.mem.Allocator, source: []const u8) error{OutOfMemory}!outcomes.OwnedSlice(u8) {
     return .{ .items = try allocator.dupe(u8, source), .allocator = allocator };
 }
+fn freeEncodedIssue(allocator: std.mem.Allocator, value: std.json.Value) void {
+    switch (value) {
+        .number_string => |text| allocator.free(text),
+        .array => |array| {
+            for (array.items) |item| freeEncodedIssue(allocator, item);
+            var owned = array;
+            owned.deinit();
+        },
+        .object => |obj| {
+            var owned = obj;
+            var iterator = owned.iterator();
+            while (iterator.next()) |item| freeEncodedIssue(allocator, item.value_ptr.*);
+            owned.deinit(allocator);
+        },
+        else => {},
+    }
+}
 fn decodeIssue(env: anytype, value: *const std.json.Value, limits: Limits, depth: usize, count: *usize) Error!Issue {
+    const alloc = structural.workAllocator(env) orelse return error.MissingAllocator;
     if (depth >= limits.issue_depth or count.* >= limits.issue_count) return error.Limit;
     count.* += 1;
     const direction = std.meta.stringToEnum(issues.Direction, try memberText(value, "direction")) orelse return error.Invalid;
@@ -115,7 +134,7 @@ fn decodeIssue(env: anytype, value: *const std.json.Value, limits: Limits, depth
     var result = Issue.init(env, direction, .invalid_value);
     errdefer result.deinit();
     if (std.mem.eql(u8, kind, "expected")) result.kind = .{ .expected = std.meta.stringToEnum(issues.Expected, try memberText(value, "expected")) orelse return error.Invalid } else if (std.mem.eql(u8, kind, "custom")) {
-        result.owned_custom = try copied(env.allocator, try memberText(value, "custom"));
+        result.owned_custom = try copied(alloc, try memberText(value, "custom"));
         result.kind = .{ .custom = result.owned_custom.?.items };
     } else {
         const shape = @typeInfo(issues.Kind).@"union";
@@ -144,16 +163,16 @@ fn decodeIssue(env: anytype, value: *const std.json.Value, limits: Limits, depth
         const detail = &detail_;
         const tag = try memberText(detail, "type");
         if (std.mem.eql(u8, tag, "constraint")) {
-            var name = try copied(env.allocator, try memberText(detail, "name"));
+            var name = try copied(alloc, try memberText(detail, "name"));
             errdefer name.deinit();
-            var expected = try copied(env.allocator, try memberText(detail, "expected"));
+            var expected = try copied(alloc, try memberText(detail, "expected"));
             errdefer expected.deinit();
-            result.detail = .{ .constraint = .{ .name = name, .expected = expected, .actual = try copied(env.allocator, try memberText(detail, "actual")) } };
+            result.detail = .{ .constraint = .{ .name = name, .expected = expected, .actual = try copied(alloc, try memberText(detail, "actual")) } };
         } else if (std.mem.eql(u8, tag, "alternatives")) {
             const matches = detail.object.get("matches") orelse return error.Invalid;
             if (matches != .array) return error.Invalid;
-            const items = try env.allocator.alloc(usize, matches.array.items.len);
-            errdefer env.allocator.free(items);
+            const items = try alloc.alloc(usize, matches.array.items.len);
+            errdefer alloc.free(items);
             for (matches.array.items, items) |item, *slot| {
                 slot.* = switch (item) {
                     .integer => |n| std.math.cast(usize, n) orelse return error.Invalid,
@@ -161,14 +180,14 @@ fn decodeIssue(env: anytype, value: *const std.json.Value, limits: Limits, depth
                     else => return error.Invalid,
                 };
             }
-            result.detail = .{ .alternatives = .{ .items = items, .allocator = env.allocator } };
+            result.detail = .{ .alternatives = .{ .items = items, .allocator = alloc } };
         } else if (std.mem.eql(u8, tag, "resource")) result.detail = .{ .resource = .{ .resource = std.meta.stringToEnum(issues.Detail.Resource, try memberText(detail, "resource")) orelse return error.Invalid, .limit = try number(detail, "limit"), .actual = try number(detail, "actual") } } else if (std.mem.eql(u8, tag, "integer_digits")) {
             const required = detail.object.get("required") orelse .null;
             result.detail = .{ .integer_digits = .{ .limit = try number(detail, "limit"), .required = if (required == .null) null else try number(detail, "required") } };
         } else if (std.mem.eql(u8, tag, "pattern")) {
-            var dialect = try copied(env.allocator, try memberText(detail, "dialect"));
+            var dialect = try copied(alloc, try memberText(detail, "dialect"));
             errdefer dialect.deinit();
-            var source = try copied(env.allocator, try memberText(detail, "source"));
+            var source = try copied(alloc, try memberText(detail, "source"));
             errdefer source.deinit();
             const timeout = detail.object.get("timeout_nanoseconds") orelse return error.Invalid;
             const nanos: i96 = switch (timeout) {
@@ -181,11 +200,11 @@ fn decodeIssue(env: anytype, value: *const std.json.Value, limits: Limits, depth
     }
     if (value.object.get("related")) |children| {
         if (children != .array) return error.Invalid;
-        const owned = try env.allocator.alloc(Issue, children.array.items.len);
+        const owned = try alloc.alloc(Issue, children.array.items.len);
         var completed: usize = 0;
         errdefer {
             for (owned[0..completed]) |*child| child.deinit();
-            env.allocator.free(owned);
+            alloc.free(owned);
         }
         for (children.array.items, owned) |*child, *slot| {
             slot.* = try decodeIssue(env, child, limits, depth + 1, count);
@@ -196,38 +215,41 @@ fn decodeIssue(env: anytype, value: *const std.json.Value, limits: Limits, depth
     return result;
 }
 /// Borrow an Issue and encode its versioned envelope into caller-owned bytes.
-/// R supplies allocator; temporary JSON representation is released before return. OOM is .die, validation/limits are .fail.
+/// R supplies memory/scratch; temporary JSON representation is released before return. OOM is .die, validation/limits are .fail.
 pub fn encodeDirect(env: anytype, input: *const Issue, limits: Limits) outcomes.Exit(outcomes.OwnedSlice(u8), Issue) {
-    var arena = std.heap.ArenaAllocator.init(env.allocator);
-    defer arena.deinit();
-    const allocator = arena.allocator();
+    const scratch = structural.scratchAllocator(env) orelse return .{ .die = outcomes.Defect.out_of_memory("issue_codec.encodeDirect requires R.memory/work_region or R.scratch") };
     var count: usize = 0;
     var root = object();
-    put(allocator, &root, "version", .{ .integer = 1 }) catch return .{ .die = outcomes.Defect.out_of_memory };
-    const encoded = encodeIssue(allocator, input, limits, 0, &count) catch |problem| return if (problem == error.OutOfMemory) .{ .die = outcomes.Defect.out_of_memory } else .{ .fail = Issue.init(env, .encode, .size_limit) };
-    put(allocator, &root, "issue", encoded) catch return .{ .die = outcomes.Defect.out_of_memory };
-    var writer = json_writer.Writer.init(env, limits.json);
+    defer freeEncodedIssue(scratch, root);
+    put(scratch, &root, "version", .{ .integer = 1 }) catch return .{ .die = outcomes.Defect.out_of_memory("issue_codec.encodeDirect allocation failed") };
+    const encoded = encodeIssue(scratch, input, limits, 0, &count) catch |problem| return if (problem == error.OutOfMemory) .{ .die = outcomes.Defect.out_of_memory("issue_codec.encodeDirect allocation failed") } else .{ .fail = Issue.init(env, .encode, .size_limit) };
+    put(scratch, &root, "issue", encoded) catch {
+        freeEncodedIssue(scratch, encoded);
+        return .{ .die = outcomes.Defect.out_of_memory("issue_codec.encodeDirect allocation failed") };
+    };
+    var writer = json_writer.Writer.init(env, limits.json) catch return .{ .die = outcomes.Defect.out_of_memory("issue_codec.encodeDirect requires R.memory and work_region") };
     defer writer.deinit();
     writer.json(&root) catch |problem| return json_writer.failureWith(env, .encode, problem, &writer);
-    return .{ .success = writer.finish() catch return .{ .die = outcomes.Defect.out_of_memory } };
+    return .{ .success = writer.finish() catch return .{ .die = outcomes.Defect.out_of_memory("issue_codec.encodeDirect finish allocation failed") } };
 }
 /// Read a bounded version-one envelope through std.json and copy every retained path/detail string.
 /// Returned Issue owns its diagnostics and outlives input; envelopes omitting optional detail remain accepted.
 pub fn decodeDirect(env: anytype, input: []const u8, limits: Limits) outcomes.Exit(Issue, Issue) {
+    const alloc = structural.workAllocator(env) orelse return .{ .die = outcomes.Defect.out_of_memory("issue_codec.decodeDirect requires R.memory and work_region") };
     if (input.len > limits.input_bytes) return .{ .fail = Issue.init(env, .decode, .size_limit) };
-    var scanner = std.json.Scanner.initCompleteInput(env.allocator, input);
+    var scanner = std.json.Scanner.initCompleteInput(alloc, input);
     defer scanner.deinit();
     while (true) {
-        const token = scanner.next() catch |problem| return if (problem == error.OutOfMemory) .{ .die = outcomes.Defect.out_of_memory } else .{ .fail = Issue.init(env, .decode, .invalid_value) };
+        const token = scanner.next() catch |problem| return if (problem == error.OutOfMemory) .{ .die = outcomes.Defect.out_of_memory("issue_codec.decodeDirect scanner allocation failed") } else .{ .fail = Issue.init(env, .decode, .invalid_value) };
         if (scanner.stackHeight() > limits.json.max_json_depth) return .{ .fail = Issue.init(env, .decode, .depth_limit) };
         if (token == .end_of_document) break;
     }
-    var document = std.json.parseFromSlice(std.json.Value, env.allocator, input, .{ .allocate = .alloc_always, .parse_numbers = false, .max_value_len = limits.json.max_value_bytes, .duplicate_field_behavior = .@"error" }) catch |problem| return if (problem == error.OutOfMemory) .{ .die = outcomes.Defect.out_of_memory } else .{ .fail = Issue.init(env, .decode, .invalid_value) };
+    var document = std.json.parseFromSlice(std.json.Value, alloc, input, .{ .allocate = .alloc_always, .parse_numbers = false, .max_value_len = limits.json.max_value_bytes, .duplicate_field_behavior = .@"error" }) catch |problem| return if (problem == error.OutOfMemory) .{ .die = outcomes.Defect.out_of_memory("issue_codec.decodeDirect parse allocation failed") } else .{ .fail = Issue.init(env, .decode, .invalid_value) };
     defer document.deinit();
     if (document.value != .object) return .{ .fail = Issue.init(env, .decode, .invalid_value) };
     const version = number(&document.value, "version") catch return .{ .fail = Issue.init(env, .decode, .incompatible_version) };
     if (version != 1) return .{ .fail = Issue.init(env, .decode, .incompatible_version) };
     const issue = document.value.object.get("issue") orelse return .{ .fail = Issue.init(env, .decode, .invalid_value) };
     var count: usize = 0;
-    return .{ .success = decodeIssue(env, &issue, limits, 0, &count) catch |problem| return if (problem == error.OutOfMemory) .{ .die = outcomes.Defect.out_of_memory } else .{ .fail = Issue.init(env, .decode, if (problem == error.Limit) .size_limit else .invalid_value) } };
+    return .{ .success = decodeIssue(env, &issue, limits, 0, &count) catch |problem| return if (problem == error.OutOfMemory or problem == error.MissingAllocator) .{ .die = outcomes.Defect.out_of_memory("issue_codec.decodeDirect decode allocation failed") } else .{ .fail = Issue.init(env, .decode, if (problem == error.Limit) .size_limit else .invalid_value) } };
 }

@@ -1,7 +1,25 @@
-//! Checked Zig-native role adapters. All effectful results are the existing
-//! Effect(A,E,R), executed by the existing kernel and selected providers.
-const effects = @import("effect.zig");
-const outcomes = @import("outcome.zig");
+//! Checked Zig-native role adapters. All effectful results are the canonical
+//! `core.effect.Effect(A, E, R)` executed over sealed `R.memory` and `R.io`.
+const std = @import("std");
+const effects = @import("core/effect.zig");
+const outcomes = @import("core/outcome.zig");
+const scopes = @import("core/scope.zig");
+const core_resources = @import("core/resources.zig");
+const cancel = @import("core/cancellation.zig");
+const rt = @import("runtime/state.zig");
+const io_types = @import("io/types.zig");
+const io_dispatch = @import("io/dispatch.zig");
+
+pub const leaves = @import("dsl/leaves.zig");
+pub const outcomeCaptured = leaves.outcomeCaptured;
+pub const nativeCaptured = leaves.nativeCaptured;
+pub const cpuCaptured = leaves.cpuCaptured;
+pub const env = @import("dsl/env.zig");
+pub const err = @import("dsl/err.zig");
+pub const memory = @import("dsl/memory.zig");
+pub const io = @import("dsl/io.zig");
+pub const loop = @import("dsl/loop.zig");
+
 pub const inference = @import("dsl/inference.zig");
 pub const roles = @import("dsl/roles.zig");
 pub const captures = @import("dsl/capture.zig");
@@ -64,7 +82,9 @@ pub const repeat = policies.repeat;
 pub const retryOwned = policies.retryOwned;
 pub const repeatOwned = policies.repeatOwned;
 pub const race = policies.race;
+pub const raceOn = policies.raceOn;
 pub const timeout = policies.timeout;
+pub const timeoutOn = policies.timeoutOn;
 pub const uninterruptible = policies.uninterruptible;
 pub const references = @import("dsl/references.zig");
 pub const makeRef = references.make;
@@ -127,6 +147,26 @@ fn callback(comptime supplied: anytype, comptime operation: []const u8) callback
     return roles.get("run", supplied);
 }
 
+fn validateScopePtr(comptime ScopePtr: type, comptime E: type, comptime op: []const u8) type {
+    comptime {
+        const ptr_info = switch (@typeInfo(ScopePtr)) {
+            .pointer => |p| p,
+            else => @compileError(op ++ " requires mutable *core.scope.Scope(E, domain)"),
+        };
+        if (ptr_info.size != .one or ptr_info.attrs.@"const") {
+            @compileError(op ++ " requires mutable *core.scope.Scope(E, domain)");
+        }
+        const S = ptr_info.child;
+        if (@typeInfo(S) != .@"struct" or !@hasDecl(S, "io_domain") or !@hasDecl(S, "Error")) {
+            @compileError(op ++ " requires *core.scope.Scope(E, domain)");
+        }
+        if (S != scopes.Scope(E, S.io_domain)) {
+            @compileError(op ++ " scope error type mismatch");
+        }
+        return S;
+    }
+}
+
 /// Explicit E/R anchor for leaves whose result alone cannot determine them.
 /// Source-driven composition infers this context from the supplied Effect.
 pub fn Dsl(comptime E: type, comptime R: type) type {
@@ -149,18 +189,59 @@ pub fn Dsl(comptime E: type, comptime R: type) type {
             comptime roles.validate(roles.recordType(supplied), "trySync", &.{ "run", "map_error" }, &.{});
             return effects.Effect(nativePayload(supplied, R), E, R).trySync(roles.get("run", supplied), roles.get("map_error", supplied));
         }
+
         pub fn async(comptime supplied: anytype) effects.Effect(asyncSuccess(supplied, R), E, R) {
             const run = callback(supplied, "async");
-            const Out = effects.Effect(asyncSuccess(supplied, R), E, R);
-            return Out.fromAsync(run);
+            return effects.Effect(asyncSuccess(supplied, R), E, R).fromAsync(run);
         }
-        pub fn cpu(comptime supplied: anytype) effects.Effect(workerSuccess(supplied, R), E, R) {
+
+        pub fn cpu(comptime domain: io_types.IoDomainId, comptime supplied: anytype) effects.Effect(workerSuccess(supplied, R, "cpu"), E, R) {
             const run = callback(supplied, "cpu");
-            return effects.Effect(workerSuccess(supplied, R), E, R).onCpu(run);
+            const Out = effects.Effect(workerSuccess(supplied, R, "cpu"), E, R);
+            return dispatchWorker(domain, .cpu_parallel, Out, run, "cpu");
         }
-        pub fn blocking(comptime supplied: anytype) effects.Effect(workerSuccess(supplied, R), E, R) {
+
+        pub fn blocking(comptime domain: io_types.IoDomainId, comptime supplied: anytype) effects.Effect(workerSuccess(supplied, R, "blocking"), E, R) {
             const run = callback(supplied, "blocking");
-            return effects.Effect(workerSuccess(supplied, R), E, R).onBlocking(run);
+            const Out = effects.Effect(workerSuccess(supplied, R, "blocking"), E, R);
+            return dispatchWorker(domain, .blocking_safe, Out, run, "blocking");
+        }
+
+        fn dispatchWorker(
+            comptime domain: io_types.IoDomainId,
+            comptime cap: std.meta.FieldEnum(io_types.IoCapabilities),
+            comptime Out: type,
+            comptime run: anytype,
+            comptime op: []const u8,
+        ) Out {
+            comptime {
+                if (R == void or @typeInfo(R) != .@"struct" or !@hasField(R, "io")) {
+                    @compileError(op ++ " requires environment R with an IoTopology `io` field");
+                }
+                @FieldType(R, "io").requireCapability(domain, cap);
+            }
+            return Out.fromBorrowed(void, &{}, struct {
+                fn invoke(_: *const void, current: *const R) outcomes.Exit(Out.Success, E) {
+                    const Ctx = struct {
+                        env: *const R,
+                        out: outcomes.Exit(Out.Success, E) = .interrupted,
+                        fn exec(raw: *anyopaque) void {
+                            const self: *@This() = @ptrCast(@alignCast(raw));
+                            self.out = run(self.env, null);
+                        }
+                    };
+                    var ctx: Ctx = .{ .env = current };
+                    const job: io_types.TaskJob = .{ .data = @ptrCast(&ctx), .run = Ctx.exec };
+                    var task = (switch (comptime cap) {
+                        .cpu_parallel => io_dispatch.onCpu(domain, current.io, job),
+                        .blocking_safe => io_dispatch.onBlocking(domain, current.io, job),
+                        else => unreachable,
+                    }) catch return .{ .die = outcomes.Defect.init(.provider_unavailable, "I/O domain unavailable") };
+                    task.await();
+                    task.deinit();
+                    return ctx.out;
+                }
+            }.invoke);
         }
 
         pub fn native(comptime supplied: anytype) effects.Effect(nativePayload(supplied, R), E, R) {
@@ -179,27 +260,26 @@ pub fn Dsl(comptime E: type, comptime R: type) type {
             return Out.deferEffect(run);
         }
 
-        /// Move a runtime record into generated stable storage. Application
-        /// fields are supplied once; ownership follows declared field evidence.
-        pub fn owned(env: *const R, capture: anytype, comptime run: anytype) inference.result(run, &.{ *const @TypeOf(capture), *const R }, "owned.run") {
+        /// Move a runtime record into generated stable storage backed strictly by `R.memory`.
+        pub fn owned(env_ptr: *const R, capture: anytype, comptime run: anytype) inference.result(run, &.{ *const @TypeOf(capture), *const R }, "owned.run") {
             const T = @TypeOf(capture);
             const Out = inference.result(run, &.{ *const T, *const R }, "owned.run");
             comptime checkContext(Out, E, R, "owned.run");
             const Stored = ownership.Capture(T);
             var seed = effects.Effect(void, E, R).succeed({});
-            return seed.flatMapCapturedOwned(env, Out.Success, Stored{ .value = capture }, struct {
+            return seed.flatMapCapturedOwned(env_ptr, Out.Success, Stored{ .value = capture }, struct {
                 fn next(stored: *const Stored, _: void, current: *const R) Out {
                     return run(&stored.value, current);
                 }
             }.next);
         }
 
-        pub fn syncOwned(env: *const R, capture: anytype, comptime run: anytype) effects.Effect(inference.result(run, &.{ *const @TypeOf(capture), *const R }, "syncOwned.run"), E, R) {
+        pub fn syncOwned(env_ptr: *const R, capture: anytype, comptime run: anytype) effects.Effect(inference.result(run, &.{ *const @TypeOf(capture), *const R }, "syncOwned.run"), E, R) {
             const T = @TypeOf(capture);
             const A = inference.result(run, &.{ *const T, *const R }, "syncOwned.run");
             comptime rejectEffectValue(A, "syncOwned.run");
             const Stored = ownership.Capture(T);
-            return effects.Effect(A, E, R).fromOwned(env, Stored{ .value = capture }, struct {
+            return effects.Effect(A, E, R).fromOwned(env_ptr, Stored{ .value = capture }, struct {
                 fn invoke(stored: *const Stored, current: *const R) outcomes.Exit(A, E) {
                     return .{ .success = run(&stored.value, current) };
                 }
@@ -208,8 +288,8 @@ pub fn Dsl(comptime E: type, comptime R: type) type {
 
         /// Method objects use the same stable owned capture path; the receiver
         /// is never the address of the constructing function's parameter.
-        pub fn object(env: *const R, supplied: anytype) inference.result(@TypeOf(supplied).call, &.{ *const @TypeOf(supplied), *const R }, "object.call") {
-            return @This().owned(env, supplied, @TypeOf(supplied).call);
+        pub fn object(env_ptr: *const R, supplied: anytype) inference.result(@TypeOf(supplied).call, &.{ *const @TypeOf(supplied), *const R }, "object.call") {
+            return @This().owned(env_ptr, supplied, @TypeOf(supplied).call);
         }
 
         /// Infer the capture and Exit types of a borrowed native leaf.
@@ -220,6 +300,7 @@ pub fn Dsl(comptime E: type, comptime R: type) type {
             if (comptime @typeInfo(P) != .pointer or !@typeInfo(P).pointer.attrs.@"const") @compileError("outcomeBorrowed requires a stable *const capture pointer");
             return effects.Effect(Exit.Success, E, R).fromBorrowed(@typeInfo(P).pointer.child, pointer, run);
         }
+
         pub fn asyncBorrowed(pointer: anytype, comptime run: anytype) effects.Effect(borrowedAsync(run, @TypeOf(pointer), R).Success, E, R) {
             const P = @TypeOf(pointer);
             const Exit = borrowedAsync(run, P, R);
@@ -240,12 +321,11 @@ pub fn Dsl(comptime E: type, comptime R: type) type {
             return selectors.borrow(E, R, name);
         }
 
-        /// Named resource roles preserve the existing bracket's outcome and
-        /// protected cleanup contracts. Result/resource types come from acquire.
+        /// Named resource roles delegate to `core/resources.zig` `acquireRelease`.
         pub fn resource(comptime supplied: anytype) resourceResult(supplied) {
             const acquire = roles.get("acquire", supplied);
             comptime checkContext(@TypeOf(acquire), E, R, "resource.acquire");
-            return acquire.acquireRelease(roles.get("body", supplied), ResourceRelease(supplied).release);
+            return core_resources.acquireRelease(acquire, roles.get("body", supplied), ResourceRelease(supplied).release);
         }
 
         pub inline fn using(resource_value: anytype, comptime supplied: anytype) @TypeOf(resources.using(resource_value, supplied)) {
@@ -254,19 +334,36 @@ pub fn Dsl(comptime E: type, comptime R: type) type {
             return resources.using(resource_value, supplied);
         }
 
-        pub fn closeScope(scope: *@import("scope.zig").Scope(E)) effects.Effect(void, E, R) {
-            return effects.Effect(void, E, R).closeScope(scope);
+        pub fn closeScope(scope: anytype) effects.Effect(void, E, R) {
+            const ScopeT = comptime validateScopePtr(@TypeOf(scope), E, "closeScope");
+            return .{
+                .value = .{ .borrowed = @ptrCast(scope) },
+                .ready = struct {
+                    fn ready(current: *const R, stored: effects.Effect(void, E, R).Value, state: *rt.State) outcomes.Exit(void, E) {
+                        const sc: *ScopeT = @ptrCast(@alignCast(@constCast(stored.borrowed)));
+                        const cleanup_alloc = effects.resolveCleanupAllocator(R, current, state.services);
+                        var storage = outcomes.CleanupStorage(E).init(cleanup_alloc);
+                        state.protection += 1;
+                        sc.drain(&storage);
+                        state.protection -= 1;
+                        if (storage.isEmpty()) return .{ .success = {} };
+                        return .{ .finalization_failed = storage.intoFinalization(.succeeded) };
+                    }
+                }.ready,
+            };
         }
 
-        pub fn scoped(comptime supplied: anytype) inference.continuation(scopedBody(supplied), *@import("scope.zig").Scope(E), R, "scoped.body") {
-            const Out = inference.continuation(scopedBody(supplied), *@import("scope.zig").Scope(E), R, "scoped.body");
+        pub fn scoped(comptime supplied: anytype) inference.continuation(scopedBody(supplied), *core_resources.ScopeFor(E, R), R, "scoped.body") {
+            const ScopeT = core_resources.ScopeFor(E, R);
+            const Out = inference.continuation(scopedBody(supplied), *ScopeT, R, "scoped.body");
             comptime checkContext(Out, E, R, "scoped.body");
-            return Out.scoped(scopedBody(supplied));
+            return core_resources.scoped(Out.Success, E, R, scopedBody(supplied));
         }
 
         pub fn getRef(reference: anytype) @TypeOf(references.get(E, R, reference)) {
             return references.get(E, R, reference);
         }
+
         pub fn modifyRef(reference: anytype, comptime supplied: anytype) @TypeOf(references.modify(E, R, reference, supplied)) {
             return references.modify(E, R, reference, supplied);
         }
@@ -282,6 +379,7 @@ fn resourceResult(comptime supplied: anytype) type {
     _ = ResourceRelease(supplied);
     return Out;
 }
+
 fn ResourceRelease(comptime supplied: anytype) type {
     const Acquire = @TypeOf(roles.get("acquire", supplied));
     const E = Acquire.Error;
@@ -293,8 +391,8 @@ fn ResourceRelease(comptime supplied: anytype) type {
     const Unit = effects.Effect(void, E, R);
     if (inference.result(callback_release, if (with_env) &.{ A, Primary, *const R } else &.{ A, Primary }, "resource.release") != Unit) @compileError("resource.release requires exact Effect(void,E,R)");
     return struct {
-        fn release(value: A, primary: Primary, env: *const R) Unit {
-            return if (comptime with_env) callback_release(value, primary, env) else callback_release(value, primary);
+        fn release(value: A, primary: Primary, current: *const R) Unit {
+            return if (comptime with_env) callback_release(value, primary, current) else callback_release(value, primary);
         }
     };
 }
@@ -358,13 +456,19 @@ pub fn factory(comptime supplied: anytype) inference.unary(callback(supplied, "f
 }
 
 fn asyncSuccess(comptime supplied: anytype, comptime R: type) type {
-    const T = inference.unary(callback(supplied, "async"), *const R, "async.run");
-    if (@typeInfo(T) != .@"union" or !@hasField(T, "completed")) @compileError("async.run requires the provider Async.Start result");
-    return @FieldType(T, "completed").Success;
+    const run = callback(supplied, "async");
+    const info = inference.info(run, "async.run");
+    const T = if (info.param_types.len == 1)
+        inference.unary(run, *const R, "async.run")
+    else
+        inference.result(run, &.{ *const R, ?*const cancel.Cancellation }, "async.run");
+    if (!inference.isExit(T)) @compileError("async.run requires exact Exit(A,E)");
+    return T.Success;
 }
-fn workerSuccess(comptime supplied: anytype, comptime R: type) type {
-    const T = inference.result(callback(supplied, "worker"), &.{ *const R, *const @import("internal/runtime.zig").Cancellation }, "worker.run");
-    if (@typeInfo(T) != .@"union" or !@hasDecl(T, "Success")) @compileError("worker.run requires exact Exit(A,E)");
+
+fn workerSuccess(comptime supplied: anytype, comptime R: type, comptime op: []const u8) type {
+    const T = inference.result(callback(supplied, op), &.{ *const R, ?*const cancel.Cancellation }, op ++ ".run");
+    if (!inference.isExit(T)) @compileError(op ++ ".run requires exact Exit(A,E)");
     return T.Success;
 }
 
@@ -372,11 +476,13 @@ fn workerSuccess(comptime supplied: anytype, comptime R: type) type {
 pub fn sync(comptime E: type, comptime supplied: anytype) effects.Effect(inference.unary(callback(supplied, "sync"), *const inference.environment(callback(supplied, "sync"), "sync"), "sync.run"), E, inference.environment(callback(supplied, "sync"), "sync")) {
     return Dsl(E, inference.environment(callback(supplied, "sync"), "sync")).sync(supplied);
 }
-pub fn owned(env: anytype, supplied: anytype, comptime run: anytype) inference.result(run, &.{ *const @TypeOf(supplied), @TypeOf(env) }, "owned.run") {
-    const Out = inference.result(run, &.{ *const @TypeOf(supplied), @TypeOf(env) }, "owned.run");
+
+pub fn owned(env_ptr: anytype, supplied: anytype, comptime run: anytype) inference.result(run, &.{ *const @TypeOf(supplied), @TypeOf(env_ptr) }, "owned.run") {
+    const Out = inference.result(run, &.{ *const @TypeOf(supplied), @TypeOf(env_ptr) }, "owned.run");
     inference.requireEffect(Out, "owned.run");
-    return Dsl(Out.Error, Out.Environment).owned(env, supplied, run);
+    return Dsl(Out.Error, Out.Environment).owned(env_ptr, supplied, run);
 }
+
 pub fn outcome(comptime supplied: anytype) effects.Effect(inference.unary(callback(supplied, "outcome"), *const inference.environment(callback(supplied, "outcome"), "outcome"), "outcome.run").Success, inference.unary(callback(supplied, "outcome"), *const inference.environment(callback(supplied, "outcome"), "outcome"), "outcome.run").Error, inference.environment(callback(supplied, "outcome"), "outcome")) {
     const R = inference.environment(callback(supplied, "outcome"), "outcome");
     const Exit = inference.unary(callback(supplied, "outcome"), *const R, "outcome.run");
@@ -385,17 +491,18 @@ pub fn outcome(comptime supplied: anytype) effects.Effect(inference.unary(callba
 
 /// Store an explicitly dynamic, fully typed callback pointer as runtime data.
 /// Only the static adapter is specialized; invocation selects the stored pointer.
-pub fn syncPointer(comptime E: type, env: anytype, pointer: anytype) effects.Effect(pointerResult(@TypeOf(pointer), @typeInfo(@TypeOf(env)).pointer.child), E, @typeInfo(@TypeOf(env)).pointer.child) {
-    const R = @typeInfo(@TypeOf(env)).pointer.child;
+pub fn syncPointer(comptime E: type, env_ptr: anytype, pointer: anytype) effects.Effect(pointerResult(@TypeOf(pointer), @typeInfo(@TypeOf(env_ptr)).pointer.child), E, @typeInfo(@TypeOf(env_ptr)).pointer.child) {
+    const R = @typeInfo(@TypeOf(env_ptr)).pointer.child;
     const A = pointerResult(@TypeOf(pointer), R);
     comptime rejectEffectValue(A, "syncPointer.run");
     const Capture = struct { callback: @TypeOf(pointer) };
-    return effects.Effect(A, E, R).fromOwned(env, Capture{ .callback = pointer }, struct {
+    return effects.Effect(A, E, R).fromOwned(env_ptr, Capture{ .callback = pointer }, struct {
         fn invoke(stored: *const Capture, current: *const R) outcomes.Exit(A, E) {
             return .{ .success = stored.callback(current) };
         }
     }.invoke);
 }
+
 fn pointerResult(comptime T: type, comptime R: type) type {
     if (@typeInfo(T) != .pointer or @typeInfo(@typeInfo(T).pointer.child) != .@"fn") @compileError("syncPointer.run requires a typed runtime function pointer");
     const f = @typeInfo(@typeInfo(T).pointer.child).@"fn";
@@ -410,6 +517,7 @@ pub fn sequence(comptime factories: anytype) Sequence(factories) {
     inline for (factories, 0..) |factory_function, index| values[index] = factory_function();
     return values;
 }
+
 fn Sequence(comptime factories: anytype) type {
     var types: [factories.len]type = undefined;
     inline for (factories, 0..) |factory_function, index| {
@@ -424,10 +532,9 @@ fn borrowedExit(comptime run: anytype, comptime P: type, comptime R: type) type 
     if (!inference.isExit(T)) @compileError("outcomeBorrowed.run requires exact Exit(A,E)");
     return T;
 }
+
 fn borrowedAsync(comptime run: anytype, comptime P: type, comptime R: type) type {
-    const T = inference.result(run, &.{ P, *const R }, "asyncBorrowed.run");
-    if (@typeInfo(T) != .@"union" or !@hasField(T, "completed")) @compileError("asyncBorrowed.run requires exact Async.Start");
-    const Exit = @FieldType(T, "completed");
-    if (!inference.isExit(Exit) or T != @import("async.zig").Async(Exit.Success, Exit.Error).Start) @compileError("asyncBorrowed.run requires exact Async.Start");
-    return Exit;
+    const T = inference.result(run, &.{ P, *const R, ?*const cancel.Cancellation }, "asyncBorrowed.run");
+    if (!inference.isExit(T)) @compileError("asyncBorrowed.run requires exact Exit(A,E)");
+    return T;
 }

@@ -2,8 +2,8 @@
 //! parent has been woken and explicitly acknowledges it. A lost notification
 //! can therefore be reconciled by reading pending completions again.
 const std = @import("std");
-const effects = @import("../effect.zig");
-const outcomes = @import("../outcome.zig");
+const effects = @import("../core/effect.zig");
+const outcomes = @import("../core/outcome.zig");
 const types = @import("workflow_types.zig");
 const workflow_engine = @import("workflow_engine.zig");
 

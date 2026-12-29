@@ -1,9 +1,8 @@
-const std = @import("std");
 const fx = @import("effect");
 const E = enum { expected };
-const R = struct { allocator: std.mem.Allocator, io: std.Io };
-const Number = fx.Effect(u32, E, R);
-const source = fx.dsl.streams.yieldEffect(Number.succeed(1));
+const R = void;
+const r1 = fx.dsl.streams.Range(u32).init(0, 2);
+const s1 = fx.dsl.streams.range(u32, E, R, &r1);
 pub fn main() void {
-    _ = source.runCollect(-1);
+    _ = fx.dsl.streams.take(&s1, -1);
 }

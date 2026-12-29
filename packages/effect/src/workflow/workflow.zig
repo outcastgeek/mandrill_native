@@ -2,7 +2,7 @@
 //! The body is registered in process; only its name, versions and encoded
 //! payload/outcome cross the engine boundary.
 const std = @import("std");
-const effects = @import("../effect.zig");
+const effects = @import("../core/effect.zig");
 const types = @import("workflow_types.zig");
 const codec_contract = @import("../schema/internal/codec_contract.zig");
 

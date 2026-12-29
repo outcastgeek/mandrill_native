@@ -2,17 +2,20 @@
 //! Invalidation follows successful publication; a failed notification is
 //! visible as a committed write requiring generation-based reconciliation.
 const std = @import("std");
-const outcomes = @import("../outcome.zig");
-const effects = @import("../effect.zig");
-const keys = @import("../primary_key.zig");
-const pubsub = @import("../pub_sub.zig");
-const subscription_ref = @import("../subscription_ref.zig");
+const outcomes = @import("../core/outcome.zig");
+const effects = @import("../core/effect.zig");
+const rt = @import("../runtime/state.zig");
+const diagnostics = @import("../runtime/diagnostics.zig");
+const io_types = @import("../io/types.zig");
+const keys = @import("../services/primary_key.zig");
+const pubsub = @import("../primitives/pubsub.zig");
+const subscription_ref = @import("../primitives/refs.zig");
 const atom_registry = @import("atom_registry.zig");
 
 /// Typed atom-reference failure during write and notification operations.
 pub const Error = union(enum) {
     invalid_key,
-    publication: pubsub.Error,
+    publication: pubsub.PubSubError,
 };
 
 /// Typed reason a committed atom update could not notify observers.
@@ -30,58 +33,91 @@ pub const Write = union(enum) {
     committed_without_invalidation: InvalidationFailure,
 };
 
-/// Specialize a reactive atom reference by value and environment types.
+/// Specialize a reactive atom reference by value type and consumer-chosen `domain`.
 /// Parameters:
 /// - `T: comptime type`: Value type stored or transported by the returned component.
-/// Returns (`type`): reactive reference bound to an atom definition, registry, and environment.
-pub fn AtomRef(comptime T: type) type {
+/// - `domain: comptime io_types.IoDomainId`: Consumer-selected I/O domain tag.
+/// Returns (`type`): reactive reference bound to an atom definition and registry.
+pub fn AtomRef(comptime T: type, comptime domain: io_types.IoDomainId) type {
+    const RegistryType = atom_registry.Registry(domain);
     return struct {
         const Self = @This();
-        const Ref = subscription_ref.SubscriptionRef(T);
-        /// Subscription snapshot type emitted by this reference.
-        pub const Observation = Ref.Observation;
+        pub const io_domain: io_types.IoDomainId = domain;
+        const Ref = subscription_ref.SubscriptionRef(T, domain);
+        /// Subscription handle type emitted by this reference.
+        pub const Subscription = Ref.Subscription;
 
+        allocator: std.mem.Allocator,
         values: Ref,
-        registry: *atom_registry.Registry,
+        registry: *RegistryType,
         key: outcomes.OwnedSlice(u8),
 
-        /// `initial` is cloned into the subscription ref; its caller retains
-        /// the original ownership. The key is copied from the caller's R.
+        /// Initialize an `AtomRef` using an explicit regional `allocator` and `io`.
+        pub fn initWithAllocator(
+            allocator: std.mem.Allocator,
+            io: std.Io,
+            registry: *RegistryType,
+            key: []const u8,
+            initial: T,
+            capacity: usize,
+            max_subscribers: usize,
+        ) outcomes.Exit(Self, Error) {
+            if (keys.inspectEncoded(key) == .err) return .{ .fail = .invalid_key };
+            const owned_key = allocator.dupe(u8, key) catch
+                return .{ .die = outcomes.Defect.out_of_memory(diagnostics.allocation_failed) };
+            const values = Ref.prepare(allocator, io, initial, capacity, max_subscribers, .drop_oldest) catch |err| {
+                allocator.free(owned_key);
+                return switch (err) {
+                    error.InvalidCapacity => .{ .fail = .{ .publication = error.InvalidCapacity } },
+                    error.Shutdown => .{ .fail = .{ .publication = error.Shutdown } },
+                    error.Full => .{ .fail = .{ .publication = error.Full } },
+                    error.Busy => .{ .fail = .{ .publication = error.Busy } },
+                    error.InvalidSubscriber => .{ .fail = .{ .publication = error.InvalidSubscriber } },
+                    error.Interrupted => .interrupted,
+                    else => .{ .die = outcomes.Defect.out_of_memory(diagnostics.allocation_failed) },
+                };
+            };
+            return .{ .success = .{
+                .allocator = allocator,
+                .values = values,
+                .registry = registry,
+                .key = .{ .items = owned_key, .allocator = allocator },
+            } };
+        }
+
+        /// `initial` is moved into the subscription ref. The key is copied into
+        /// sealed `R.memory`'s work allocator.
         ///
         /// Parameters:
-        /// - `env: anytype`: Borrowed caller environment supplying allocator, I/O, and selected
+        /// - `env: anytype`: Borrowed caller environment supplying sealed `memory`, `io`, and selected
         ///   capabilities.
-        /// - `registry: *atom_registry.Registry`: Caller-supplied capability or scoped state; no concrete backend is
+        /// - `registry: *RegistryType`: Caller-supplied capability or scoped state; no concrete backend is
         ///   selected here.
         /// - `key: []const u8`: Stable identity used for matching, deduplication, or replay.
         /// - `initial: T`: Initial atom value, owned by the created reference.
         /// - `capacity: usize`: buffer capacity for atom change notifications.
+        /// - `max_subscribers: usize`: maximum concurrent subscriptions.
         /// Returns (`outcomes.Exit(Self, Error)`): Carries `Self` on `.success` or `Error` on `.fail`; `.die`, `.interrupt`, and `.cleanup` preserve other terminal causes.
-        pub fn init(env: anytype, registry: *atom_registry.Registry, key: []const u8, initial: T, capacity: usize) outcomes.Exit(Self, Error) {
-            if (keys.inspectEncoded(key) == .err) return .{ .fail = .invalid_key };
-            const owned_key = env.allocator.dupe(u8, key) catch
-                return .{ .die = outcomes.Defect.out_of_memory };
-            const prepared = Ref.init(env, initial, capacity);
-            return switch (prepared) {
-                .success => |values| .{ .success = .{
-                    .values = values,
-                    .registry = registry,
-                    .key = .{ .items = owned_key, .allocator = env.allocator },
-                } },
-                .fail => |problem| blk: {
-                    env.allocator.free(owned_key);
-                    break :blk .{ .fail = .{ .publication = problem } };
-                },
-                .die => |defect| blk: {
-                    env.allocator.free(owned_key);
-                    break :blk .{ .die = defect };
-                },
-                .interrupted => blk: {
-                    env.allocator.free(owned_key);
-                    break :blk .interrupted;
-                },
-                .finalization_failed => unreachable,
-            };
+        pub fn init(
+            env: anytype,
+            registry: *RegistryType,
+            key: []const u8,
+            initial: T,
+            capacity: usize,
+            max_subscribers: usize,
+        ) outcomes.Exit(Self, Error) {
+            const R = @typeInfo(@TypeOf(env)).pointer.child;
+            comptime {
+                effects.requireWorkMemory(R, "AtomRef.init");
+                if (!@hasField(R, "io"))
+                    @compileError("AtomRef requires caller io in R");
+            }
+            const svcs = rt.services(R, env);
+            const allocator = effects.resolveWorkAllocator(R, env, svcs) orelse
+                return .{ .die = outcomes.Defect.init(.invalid_configuration, diagnostics.missing_runtime_storage) };
+            const io = svcs.io orelse
+                return .{ .die = outcomes.Defect.init(.provider_unavailable, diagnostics.provider_unavailable) };
+            return initWithAllocator(allocator, io, registry, key, initial, capacity, max_subscribers);
         }
 
         /// Look up the selected value.
@@ -89,27 +125,23 @@ pub fn AtomRef(comptime T: type) type {
         /// - `self: *Self`: Mutable borrowed receiver; this method may change or invalidate its state, as specified in the operation contract.
         /// Returns (`outcomes.Exit(T, Error)`): Carries `T` on `.success` or `Error` on `.fail`; `.die`, `.interrupt`, and `.cleanup` preserve other terminal causes.
         pub fn get(self: *Self) outcomes.Exit(T, Error) {
-            return switch (self.values.get()) {
-                .success => |value| .{ .success = value },
-                .fail => |problem| .{ .fail = .{ .publication = problem } },
-                .die => |defect| .{ .die = defect },
-                .interrupted => .interrupted,
-                .finalization_failed => unreachable,
-            };
+            if (comptime outcomes.ownsPayload(T)) {
+                const value = self.values.get() catch
+                    return .{ .die = outcomes.Defect.out_of_memory(diagnostics.allocation_failed) };
+                return .{ .success = value };
+            }
+            return .{ .success = self.values.get() };
         }
 
-        /// Read the current observable state.
-        /// Parameters:
-        /// - `self: *Self`: Mutable borrowed receiver; this method may change or invalidate its state, as specified in the operation contract.
-        /// Returns (`outcomes.Exit(*Observation, Error)`): Carries `*Observation` on `.success` or `Error` on `.fail`; `.die`, `.interrupt`, and `.cleanup` preserve other terminal causes.
-        pub fn observe(self: *Self) outcomes.Exit(*Observation, Error) {
-            return switch (self.values.observe()) {
-                .success => |value| .{ .success = value },
-                .fail => |problem| .{ .fail = .{ .publication = problem } },
-                .die => |defect| .{ .die = defect },
-                .interrupted => .interrupted,
-                .finalization_failed => unreachable,
-            };
+        /// Subscribe to committed atom value updates.
+        pub fn subscribe(self: *Self) outcomes.Exit(Subscription, Error) {
+            const sub = self.values.subscribe() catch |problem| return .{ .fail = .{ .publication = problem } };
+            return .{ .success = sub };
+        }
+
+        /// Unsubscribe a previously opened subscription handle.
+        pub fn unsubscribe(self: *Self, sub: Subscription) void {
+            self.values.unsubscribe(sub);
         }
 
         /// Set the atom value immediately and publish the change.
@@ -118,15 +150,18 @@ pub fn AtomRef(comptime T: type) type {
         /// - `value: T`: new atom value committed before observer notification.
         /// Returns (`outcomes.Exit(Write, Error)`): Carries `Write` on `.success` or `Error` on `.fail`; `.die`, `.interrupt`, and `.cleanup` preserve other terminal causes.
         pub fn setNow(self: *Self, value: T) outcomes.Exit(Write, Error) {
-            const published = self.values.bus.publishImmediate(value);
-            switch (published) {
-                .success => |result| if (result == .dropped)
-                    return .{ .fail = .{ .publication = .full } },
-                .fail => |problem| return .{ .fail = .{ .publication = problem } },
-                .die => |defect| return .{ .die = defect },
-                .interrupted => return .interrupted,
-                .finalization_failed => unreachable,
-            }
+            const published = self.values.set(value, null) catch |err| {
+                return switch (err) {
+                    error.Shutdown => .{ .fail = .{ .publication = error.Shutdown } },
+                    error.Full => .{ .fail = .{ .publication = error.Full } },
+                    error.Busy => .{ .fail = .{ .publication = error.Busy } },
+                    error.InvalidCapacity => .{ .fail = .{ .publication = error.InvalidCapacity } },
+                    error.InvalidSubscriber => .{ .fail = .{ .publication = error.InvalidSubscriber } },
+                    error.Interrupted => .interrupted,
+                    else => .{ .die = outcomes.Defect.out_of_memory(diagnostics.allocation_failed) },
+                };
+            };
+            if (!published) return .{ .fail = .{ .publication = error.Full } };
             const changed = self.registry.invalidateBatch(&.{self.key.items});
             return switch (changed) {
                 .success => |result| switch (result) {
@@ -162,7 +197,7 @@ pub fn AtomRef(comptime T: type) type {
         /// - `self: *Self`: Mutable borrowed receiver; this method may change or invalidate its state, as specified in the operation contract.
         /// Returns (`void`): no value.
         pub fn shutdown(self: *Self) void {
-            self.values.shutdown();
+            self.values.close();
         }
 
         /// Release resources owned by this value.
@@ -170,7 +205,7 @@ pub fn AtomRef(comptime T: type) type {
         /// - `self: *Self`: Mutable borrowed receiver; this method may change or invalidate its state, as specified in the operation contract.
         /// Returns (`void`): no value.
         pub fn deinit(self: *Self) void {
-            self.values.deinit();
+            self.values.deinit(self.allocator);
             self.key.deinit();
             self.* = undefined;
         }

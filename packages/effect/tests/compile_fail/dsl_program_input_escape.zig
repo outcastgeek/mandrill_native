@@ -1,15 +1,17 @@
-const std = @import("std");
 const fx = @import("effect");
 const p = fx.dsl.program;
-const R = struct { allocator: std.mem.Allocator, io: std.Io };
-fn value(input: *const u32, _: *const R) u32 {
-    return input.*;
+
+const E = enum { expected };
+const R = void;
+
+fn escapeInput(_: anytype) p.BorrowedInput(u32) {
+    return .{ .value = 7 };
 }
-fn predicate(_: *const u32, _: *const R) bool {
-    return true;
-}
+
+const Escaping = p.compile(void, E, R, .{
+    p.native("leak", .{ .run = escapeInput }),
+});
+
 pub fn main() void {
-    const env: R = .{ .allocator = std.heap.page_allocator, .io = undefined };
-    var described = p.captured(&env, @as(u32, 1), .{ p.native("value", .{"inputs"}, value), p.returnWhen("stop", .{"value"}, predicate, "inputs"), p.native("answer", .{"value"}, value) });
-    described.deinit();
+    _ = Escaping;
 }

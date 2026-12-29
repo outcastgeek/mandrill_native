@@ -1,6 +1,6 @@
 const fixture = @import("support/dsl_rpc_session.zig");
 const fx = fixture.fx;
-fn wrong(_: anytype, _: *fx.Scope(i64), _: *const fixture.Env) u32 {
+fn wrong(_: anytype, _: *fx.Scope(i64, fixture.CONTROL), _: *const fixture.Env) u32 {
     return 1;
 }
 pub fn main() void {

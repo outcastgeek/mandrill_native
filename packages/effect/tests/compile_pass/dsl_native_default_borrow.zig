@@ -1,6 +1,6 @@
 const std = @import("std");
 const fx = @import("effect");
-const Env = struct { allocator: std.mem.Allocator };
+const Env = struct { memory: fx.memory.Memory, work_region: fx.memory.RegionId = fx.memory.RegionId.named("work") };
 const Object = struct {
     pub const Representation = std.json.Value;
     pub const Builder = struct { allocator: std.mem.Allocator, values: std.json.ObjectMap = .{} };
@@ -14,10 +14,10 @@ const Object = struct {
         return if (input.* == .object) input.object.getPtr(name) else null;
     }
     pub fn init(env: *const Env, _: usize) fx.Exit(Builder, fx.SchemaIssue.Issue) {
-        return .{ .success = .{ .allocator = env.allocator } };
+        return .{ .success = .{ .allocator = env.memory.allocator(env.work_region) catch return .{ .die = fx.Defect.out_of_memory("oom") } } };
     }
     pub fn put(_: *const Env, builder: *Builder, name: []const u8, value: *const Representation) fx.Exit(void, fx.SchemaIssue.Issue) {
-        builder.values.put(builder.allocator, name, value.*) catch return .{ .die = fx.Defect.out_of_memory };
+        builder.values.put(builder.allocator, name, value.*) catch return .{ .die = fx.Defect.out_of_memory("oom") };
         return .{ .success = {} };
     }
     pub fn finish(_: *const Env, builder: *Builder) fx.Exit(Representation, fx.SchemaIssue.Issue) {
@@ -34,8 +34,9 @@ const codec = fx.dsl.codec(.{ .kind = .contextual, .decode = struct {
     fn decode(input: *const std.json.Value) fx.Effect(Bytes, fx.SchemaIssue.Issue, Env) {
         return fx.Effect(Bytes, fx.SchemaIssue.Issue, Env).fromBorrowed(std.json.Value, input, struct {
             fn run(value: *const std.json.Value, env: *const Env) fx.Exit(Bytes, fx.SchemaIssue.Issue) {
-                const bytes = env.allocator.dupe(u8, value.string) catch return .{ .die = fx.Defect.out_of_memory };
-                return .{ .success = .{ .items = bytes, .allocator = env.allocator } };
+                const alloc = env.memory.allocator(env.work_region) catch return .{ .die = fx.Defect.out_of_memory("oom") };
+                const bytes = alloc.dupe(u8, value.string) catch return .{ .die = fx.Defect.out_of_memory("oom") };
+                return .{ .success = .{ .items = bytes, .allocator = alloc } };
             }
         }.run);
     }
@@ -55,7 +56,7 @@ pub fn main() void {
     const Record = fx.dsl.nativeRecord(Object, .{ .fields = .{
         .answer = .{ .codec = codec, .presence = .defaulted, .default = default },
     }, .reject_unknown = true });
-    const env: Env = .{ .allocator = std.heap.page_allocator };
+    const env: Env = .{ .memory = undefined };
     const input: std.json.Value = .{ .object = .{} };
     var result = fx.run(&env, Record.decode(&input));
     result.deinit();

@@ -1,9 +1,10 @@
 //! Captured schema parsing uses the schema's existing bounded parser and the
 //! shared outcome mapper. Selection and parsing run at the ordinary Effect root.
 const std = @import("std");
-const effects = @import("../effect.zig");
-const outcomes = @import("../outcome.zig");
+const effects = @import("../core/effect.zig");
+const outcomes = @import("../core/outcome.zig");
 const schemas = @import("../schema/schema_builder.zig");
+const structural = @import("../schema/internal/structural.zig");
 const Parsed = @import("../schema.zig").Parsed;
 const Issue = @import("../schema/schema_issue.zig").Issue;
 const inference = @import("inference.zig");
@@ -61,7 +62,7 @@ fn Definition(comptime Env: type, comptime Inputs: type, comptime supplied: anyt
     if (@typeInfo(S) != .@"struct" or !@hasDecl(S, "Decoded") or !@hasDecl(S, "Environment") or !@hasDecl(S, "parseBytesDirect")) @compileError("parseSchema.schema requires a completed structural schema type");
     const R = S.Environment;
     if (@typeInfo(Env) != .pointer or @typeInfo(Env).pointer.size != .one or @typeInfo(Env).pointer.child != R) @compileError("parseSchema construction environment must match the selected schema environment");
-    if (!@hasField(R, "allocator") or @FieldType(R, "allocator") != std.mem.Allocator) @compileError("parseSchema requires the schema environment allocator");
+    structural.requireMemoryEnvironment(R, "parseSchema");
     const A = Parsed(S.Decoded);
     if (@TypeOf(S.parseBytesDirect(@as(*const R, undefined), @as([]const u8, undefined), @as(schemas.ParseLimits, undefined))) != outcomes.Exit(A, Issue)) @compileError("parseSchema.schema parsing must return exact Exit(Parsed(Decoded),Issue)");
     const text = roles.get("text", supplied);
@@ -99,7 +100,7 @@ fn Definition(comptime Env: type, comptime Inputs: type, comptime supplied: anyt
             const selected = if (comptime dynamic_limits) select(limits, inputs, env, "parseSchema.limits") else static_limits.?;
             const parsed = S.parseBytesDirect(env, bytes, selected);
             if (comptime !has_mapper) return parsed;
-            return outcomes.mapErrorCaptured(E, parsed, env.allocator, Context{ .inputs = inputs, .env = env }, map);
+            return outcomes.mapErrorCaptured(A, Issue, E, parsed, Context{ .inputs = inputs, .env = env }, map);
         }
         fn run(capture: *const Capture, env: *const R) outcomes.Exit(A, E) {
             return execute(&capture.value, env);

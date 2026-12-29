@@ -1,7 +1,7 @@
 //! Logical identities and ownership data, independent of physical topology.
 const std = @import("std");
-const keys = @import("../primary_key.zig");
-const outcomes = @import("../outcome.zig");
+const keys = @import("../services/primary_key.zig");
+const outcomes = @import("../core/outcome.zig");
 
 /// Validation failure for entity, group, operation, or request identity.
 pub const IdentityError = union(enum) {

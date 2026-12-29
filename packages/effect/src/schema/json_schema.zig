@@ -3,7 +3,8 @@
 //! Exact definitions reject policies the dialect cannot express; conservative
 //! definitions may omit only restrictions that would otherwise overconstrain.
 const std = @import("std");
-const outcomes = @import("../outcome.zig");
+const outcomes = @import("../core/outcome.zig");
+const structural = @import("internal/structural.zig");
 const ast = @import("schema_ast.zig");
 const Issue = @import("schema_issue.zig").Issue;
 
@@ -402,8 +403,8 @@ pub fn exportSchema(
     comptime dialect: Dialect,
 ) outcomes.Exit(outcomes.OwnedSlice(u8), Issue) {
     const R = @typeInfo(@TypeOf(env)).pointer.child;
-    if (R == void or !@hasField(R, "allocator") or @FieldType(R, "allocator") != std.mem.Allocator)
-        @compileError("JSON Schema export requires the caller allocator in R");
+    structural.requireMemoryEnvironment(R, "JSON Schema export");
+    const alloc = structural.workAllocator(env) orelse return .{ .die = outcomes.Defect.out_of_memory("JSON Schema export requires R.memory and work_region") };
     if (!limits.valid() or definitions.len == 0) return .{ .fail = Issue.init(env, .representation, .invalid_value) };
     if (dialect != .draft_2020_12) @compileError("unsupported JSON Schema dialect");
     for (definitions, 0..) |definition, index| {
@@ -413,7 +414,7 @@ pub fn exportSchema(
                 return .{ .fail = Issue.init(env, .representation, .invalid_value) };
         }
     }
-    var emitter = Emitter.init(env.allocator, limits, definitions);
+    var emitter = Emitter.init(alloc, limits, definitions);
     defer emitter.output.deinit();
     if (emitter.find(root_name) == null) return .{ .fail = Issue.init(env, .representation, .invalid_value) };
     const generated: ?EmitError = blk: {
@@ -422,13 +423,13 @@ pub fn exportSchema(
     };
     if (generated) |problem| {
         return switch (problem) {
-            error.OutOfMemory => .{ .die = outcomes.Defect.out_of_memory },
+            error.OutOfMemory => .{ .die = outcomes.Defect.out_of_memory("JSON Schema export allocation failed") },
             error.TooLarge => .{ .fail = Issue.init(env, .representation, .size_limit) },
             error.Depth => .{ .fail = Issue.init(env, .representation, .depth_limit) },
             error.Unsupported => .{ .fail = Issue.init(env, .representation, .unsupported_representation) },
             error.Invalid => .{ .fail = Issue.init(env, .representation, .invalid_value) },
         };
     }
-    const owned = env.allocator.dupe(u8, emitter.output.items) catch return .{ .die = outcomes.Defect.out_of_memory };
-    return .{ .success = .{ .items = owned, .allocator = env.allocator } };
+    const owned = alloc.dupe(u8, emitter.output.items) catch return .{ .die = outcomes.Defect.out_of_memory("JSON Schema export output allocation failed") };
+    return .{ .success = .{ .items = owned, .allocator = alloc } };
 }

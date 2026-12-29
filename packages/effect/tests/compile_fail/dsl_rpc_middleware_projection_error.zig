@@ -8,7 +8,7 @@ fn acquire(_: anytype, _: *const R) fx.Effect(S, u8, R) {
     return fx.Effect(S, u8, R).succeed(41);
 }
 fn project(_: anytype, _: *const S, _: *const R) fx.Effect(H, u16, R) {
-    return fx.Effect(H, u16, R).die(fx.Defect.init("fixture"));
+    return fx.Effect(H, u16, R).die(fx.Defect.init(.explicit, "fixture"));
 }
 fn use(config: anytype, _: *const H) fx.Effect(u32, u8, H) {
     return fx.Effect(u32, u8, H).succeed(config.answer);

@@ -1,8 +1,11 @@
 //! Provider-neutral batched request resolution. Results are positionally
 //! aligned with submitted jobs, and every item has its own typed Exit.
-const outcomes = @import("outcome.zig");
-const effects = @import("effect.zig");
-const keys = @import("primary_key.zig");
+const outcomes = @import("core/outcome.zig");
+const effects = @import("core/effect.zig");
+const resources = @import("core/resources.zig");
+const rt = @import("runtime/state.zig");
+const diagnostics = @import("runtime/diagnostics.zig");
+const keys = @import("services/primary_key.zig");
 const std = @import("std");
 
 /// `BatchError` is a tagged choice.
@@ -63,8 +66,8 @@ pub fn Resolver(comptime Definition: type, comptime R: type, comptime ProviderEr
             /// borrowed fields retain their original lifetime.
             /// Parameters:
             /// - `self: *const Own`: Borrowed receiver; the caller keeps the referenced object alive through this call, and this pointer cannot mutate it.
-            /// Returns (`error{OutOfMemory}!Own`): A `Own` on success; `OutOfMemory` if required allocation fails.
-            pub fn clone(self: *const Own) error{OutOfMemory}!Own {
+            /// Returns (`outcomes.CloneError!Own`): A `Own` on success; error if required allocation fails.
+            pub fn clone(self: *const Own) outcomes.CloneError!Own {
                 return switch (self.*) {
                     .provider => |value| .{ .provider = try outcomes.clonePayload(value) },
                     else => self.*,
@@ -79,14 +82,6 @@ pub fn Resolver(comptime Definition: type, comptime R: type, comptime ProviderEr
             key: []const u8,
             input: *const Input,
         };
-
-        /// Scoped single-flight resolution for individual jobs. The existing
-        /// Effect cache owns and joins the load through its supplied scope;
-        /// cancelling one observer only stops that observer's wait. Its key
-        /// policy must retain the input for the lifetime of an in-flight load
-        /// and compare both identity and any payload semantics that can vary
-        /// under the same key. Batch resolution remains available separately.
-        pub const SharedPending = effects.EffectCache(Job, Success, DomainError, R);
 
         userdata: ?*anyopaque,
         vtable: *const VTable,
@@ -177,8 +172,9 @@ pub fn Resolver(comptime Definition: type, comptime R: type, comptime ProviderEr
         /// result validation on the same batch authority.
         pub fn resolveBatchCaptured(env: *const R, inputs: anytype, comptime select_jobs: fn (*const @TypeOf(inputs), *const R) []const Job, comptime resolve_batch: fn (*const @TypeOf(inputs), []const Job, *const R) BatchEffect) BatchEffect {
             const Inputs = @TypeOf(inputs);
-            return @import("dsl.zig").owned(env, inputs, struct {
-                fn body(stored: *const Inputs, _: *const R) BatchEffect {
+            var seed = effects.Effect(void, Failure, R).succeed({});
+            return seed.flatMapCapturedOwned(env, Results, inputs, struct {
+                fn body(stored: *const Inputs, _: void, _: *const R) BatchEffect {
                     return batch(Inputs, stored, CapturedProvider(Inputs, resolve_batch).select, select_jobs);
                 }
             }.body);
@@ -223,10 +219,11 @@ pub fn Resolver(comptime Definition: type, comptime R: type, comptime ProviderEr
             const Inputs = @TypeOf(inputs);
             const Adapter = Grouped(Inputs, CapturedProvider(Inputs, resolve_batch).select, select_jobs, select_group);
             const Acquire = effects.Effect(*Adapter.FrameState, Failure, R);
-            return @import("dsl.zig").owned(env, inputs, struct {
-                fn body(stored: *const Inputs, current: *const R) BatchEffect {
+            var seed = effects.Effect(void, Failure, R).succeed({});
+            return seed.flatMapCapturedOwned(env, Results, inputs, struct {
+                fn body(stored: *const Inputs, _: void, current: *const R) BatchEffect {
                     var acquire = Acquire.fromBorrowed(Inputs, stored, Adapter.prepare);
-                    return acquire.acquireReleaseOwned(current, Adapter.use, Adapter.release);
+                    return resources.acquireReleaseOwned(&acquire, current, Adapter.use, Adapter.release);
                 }
             }.body);
         }
@@ -234,26 +231,27 @@ pub fn Resolver(comptime Definition: type, comptime R: type, comptime ProviderEr
         fn Grouped(comptime Inputs: type, comptime select_resolver: fn (*const Inputs, *const R) Self, comptime select_jobs: fn (*const Inputs, *const R) []const Job, comptime select_group: fn (*const Inputs, *const Job, *const R) []const u8) type {
             const Group = struct {
                 key: []const u8,
-                jobs: std.array_list.Managed(Job),
-                positions: std.array_list.Managed(usize),
+                jobs: std.ArrayList(Job),
+                positions: std.ArrayList(usize),
 
-                fn deinit(self: *@This()) void {
-                    self.jobs.deinit();
-                    self.positions.deinit();
+                fn deinit(self: *@This(), allocator: std.mem.Allocator) void {
+                    self.jobs.deinit(allocator);
+                    self.positions.deinit(allocator);
                 }
             };
             const State = struct {
                 inputs: *const Inputs,
                 allocator: std.mem.Allocator,
-                groups: std.array_list.Managed(Group),
+                groups: std.ArrayList(Group),
                 results: []?ItemExit,
 
                 fn deinit(self: *@This()) void {
+                    const allocator = self.allocator;
                     for (self.results) |*result| if (result.*) |*value| value.deinit();
-                    self.allocator.free(self.results);
-                    for (self.groups.items) |*group| group.deinit();
-                    self.groups.deinit();
-                    self.allocator.destroy(self);
+                    allocator.free(self.results);
+                    for (self.groups.items) |*group| group.deinit(allocator);
+                    self.groups.deinit(allocator);
+                    allocator.destroy(self);
                 }
             };
             const Position = struct { state: *State, group_index: usize };
@@ -261,19 +259,22 @@ pub fn Resolver(comptime Definition: type, comptime R: type, comptime ProviderEr
             const Adapter = struct {
                 pub const FrameState = State;
                 fn prepareDefault(env: *const R) outcomes.Exit(*State, Failure) {
-                    return prepare(&{}, env);
+                    const empty_inputs: void = {};
+                    return prepare(&empty_inputs, env);
                 }
                 fn prepare(inputs: *const Inputs, env: *const R) outcomes.Exit(*State, Failure) {
                     const jobs = select_jobs(inputs, env);
                     if (jobs.len == 0) return .{ .fail = .{ .operation = .empty_batch } };
-                    const state = env.allocator.create(State) catch return .{ .die = outcomes.Defect.out_of_memory };
+                    const alloc = effects.resolveWorkAllocator(R, env, rt.services(R, env)) orelse
+                        return .{ .die = outcomes.Defect.init(.invalid_configuration, diagnostics.missing_runtime_storage) };
+                    const state = alloc.create(State) catch return .{ .die = outcomes.Defect.out_of_memory("resolver state allocation failed") };
                     state.* = .{
                         .inputs = inputs,
-                        .allocator = env.allocator,
-                        .groups = std.array_list.Managed(Group).init(env.allocator),
-                        .results = env.allocator.alloc(?ItemExit, jobs.len) catch {
-                            env.allocator.destroy(state);
-                            return .{ .die = outcomes.Defect.out_of_memory };
+                        .allocator = alloc,
+                        .groups = .empty,
+                        .results = alloc.alloc(?ItemExit, jobs.len) catch {
+                            alloc.destroy(state);
+                            return .{ .die = outcomes.Defect.out_of_memory("resolver results allocation failed") };
                         },
                     };
                     @memset(state.results, null);
@@ -291,16 +292,16 @@ pub fn Resolver(comptime Definition: type, comptime R: type, comptime ProviderEr
                             }
                         }
                         if (selected == null) {
-                            state.groups.append(.{
+                            state.groups.append(alloc, .{
                                 .key = group_key,
-                                .jobs = std.array_list.Managed(Job).init(env.allocator),
-                                .positions = std.array_list.Managed(usize).init(env.allocator),
-                            }) catch return .{ .die = outcomes.Defect.out_of_memory };
+                                .jobs = .empty,
+                                .positions = .empty,
+                            }) catch return .{ .die = outcomes.Defect.out_of_memory("resolver group allocation failed") };
                             selected = state.groups.items.len - 1;
                         }
                         const group = &state.groups.items[selected.?];
-                        group.jobs.append(job) catch return .{ .die = outcomes.Defect.out_of_memory };
-                        group.positions.append(index) catch return .{ .die = outcomes.Defect.out_of_memory };
+                        group.jobs.append(alloc, job) catch return .{ .die = outcomes.Defect.out_of_memory("resolver group job allocation failed") };
+                        group.positions.append(alloc, index) catch return .{ .die = outcomes.Defect.out_of_memory("resolver group position allocation failed") };
                     }
                     keep = true;
                     return .{ .success = state };
@@ -322,13 +323,15 @@ pub fn Resolver(comptime Definition: type, comptime R: type, comptime ProviderEr
 
                 fn resolve(state: *State, group_index: usize, env: *const R) BatchEffect {
                     if (group_index == state.groups.items.len) {
-                        const ordered = env.allocator.alloc(ItemExit, state.results.len) catch
-                            return BatchEffect.die(outcomes.Defect.out_of_memory);
+                        const alloc = effects.resolveWorkAllocator(R, env, rt.services(R, env)) orelse
+                            return BatchEffect.die(outcomes.Defect.init(.invalid_configuration, diagnostics.missing_runtime_storage));
+                        const ordered = alloc.alloc(ItemExit, state.results.len) catch
+                            return BatchEffect.die(outcomes.Defect.out_of_memory("resolver ordered results allocation failed"));
                         for (state.results, ordered) |*result, *slot| {
                             slot.* = result.*.?;
                             result.* = null;
                         }
-                        return BatchEffect.fromOwnedSuccess(env, .{ .items = ordered, .allocator = env.allocator });
+                        return BatchEffect.fromOwnedSuccess(env, .{ .items = ordered, .allocator = alloc });
                     }
                     const resolver = select_resolver(state.inputs, env);
                     var running = resolver.vtable.resolve_batch(resolver.userdata, env, state.groups.items[group_index].jobs.items);

@@ -1,7 +1,7 @@
 const std = @import("std");
 const fx = @import("effect");
 const Cfg = struct { offset: u8 };
-const Env = struct { allocator: std.mem.Allocator };
+const Env = struct { memory: fx.memory.Memory, work_region: fx.memory.RegionId = fx.memory.RegionId.named("work"), cleanup_region: fx.memory.RegionId = fx.memory.RegionId.named("cleanup") };
 const E = enum { invalid };
 const Other = enum { invalid };
 const Functions = struct {
@@ -19,7 +19,7 @@ const Functions = struct {
     }
 };
 pub fn main() void {
-    const env: Env = .{ .allocator = std.heap.page_allocator };
+    const env: Env = .{ .memory = undefined };
     var description = fx.dsl.makeCodec(&env, .{ .definition = fx.dsl.declareMetadata(.{ .kind = fx.dsl.CodecKind.pure, .decode = Functions.decodePure, .encode = Functions.encodePure }), .inputs = Cfg{ .offset = 2 } });
     defer description.deinit();
     var made = fx.run(&env, description);

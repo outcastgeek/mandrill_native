@@ -1,8 +1,8 @@
 //! Projection state and its journal cursor form one atomic checkpoint. A
 //! projection without this capability may rebuild from journal history, but
 //! it cannot claim an atomic durable state/cursor transition.
-const effects = @import("../effect.zig");
-const outcomes = @import("../outcome.zig");
+const effects = @import("../core/effect.zig");
+const outcomes = @import("../core/outcome.zig");
 const journal = @import("event_journal.zig");
 const EventError = @import("event_log_error.zig").Error;
 

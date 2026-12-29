@@ -1,7 +1,7 @@
 //! Typed payload codecs for encoded RPC. Envelope framing is separate; this
 //! adapter keeps each codec's decode and encode environments projected from R.
-const outcomes = @import("../outcome.zig");
-const effects = @import("../effect.zig");
+const outcomes = @import("../core/outcome.zig");
+const effects = @import("../core/effect.zig");
 const Issue = @import("../schema/schema_issue.zig").Issue;
 
 /// Owned bytes buffer paired with its allocator; release it with `deinit`.

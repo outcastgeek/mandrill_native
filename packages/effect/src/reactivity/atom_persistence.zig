@@ -1,15 +1,16 @@
 //! Persisted atom composition keeps storage acknowledgement distinct from
 //! local invalidation. A local notice is only a hint; persisted state remains
 //! authoritative after ambiguous writes or lost notifications.
-const effects = @import("../effect.zig");
-const outcomes = @import("../outcome.zig");
+const effects = @import("../core/effect.zig");
+const outcomes = @import("../core/outcome.zig");
+const rt = @import("../runtime/state.zig");
 const persistence = @import("../persistence/persistable.zig");
 const storage = @import("../persistence/key_value_store.zig");
 const persistence_error = @import("../persistence/persistence_error.zig");
 const registry = @import("atom_registry.zig");
 const invalidation = @import("invalidation_registry.zig");
 const query = @import("query.zig");
-const services = @import("../services.zig");
+const services = @import("../services/clock.zig");
 
 /// Outcome of persisting an atom revision and notifying observers.
 pub const SaveReport = struct {
@@ -33,8 +34,8 @@ pub const SaveReport = struct {
     /// borrowed fields retain their original lifetime.
     /// Parameters:
     /// - `self: *const @This()`: Borrowed receiver; the caller keeps the referenced object alive through this call, and this pointer cannot mutate it.
-    /// Returns (`error{OutOfMemory}!@This()`): copied value on success; `OutOfMemory` if owned storage could not be cloned. The source remains valid.
-    pub fn clone(self: *const @This()) error{OutOfMemory}!@This() {
+    /// Returns (`outcomes.CloneError!@This()`): copied value on success; error if owned storage could not be cloned. The source remains valid.
+    pub fn clone(self: *const @This()) outcomes.CloneError!@This() {
         if (self.invalidation) |value| {
             const copy = value.clone();
             if (copy == .die and copy.die.kind == .out_of_memory and
@@ -66,7 +67,7 @@ pub fn refresh(
     comptime DecodeR: type,
     comptime EncodeR: type,
     comptime definition: persistence.Persistable(A, E, R, ProviderError, DecodeR, EncodeR),
-    comptime select_state: fn (*const R) *query.State(persistence.ReadResult(A, E), persistence_error.Error(ProviderError)),
+    comptime select_state: anytype,
 ) effects.Effect(void, query.Error(persistence_error.Error(ProviderError)), R) {
     const Failure = persistence_error.Error(ProviderError);
     return query.refresh(persistence.ReadResult(A, E), Failure, R, select_state, struct {
@@ -99,7 +100,7 @@ pub fn refreshIfStale(
     comptime DecodeR: type,
     comptime EncodeR: type,
     comptime definition: persistence.Persistable(A, E, R, ProviderError, DecodeR, EncodeR),
-    comptime select_state: fn (*const R) *query.State(persistence.ReadResult(A, E), persistence_error.Error(ProviderError)),
+    comptime select_state: anytype,
     comptime select_clock: fn (*const R) services.Clock,
     comptime force: bool,
 ) effects.Effect(void, query.Error(persistence_error.Error(ProviderError)), R) {
@@ -138,25 +139,27 @@ pub fn save(
     comptime EncodeR: type,
     comptime definition: persistence.Persistable(A, E, R, ProviderError, DecodeR, EncodeR),
     comptime select_outcome: fn (*const R) *const outcomes.Exit(A, E),
-    comptime select_registry: fn (*const R) *registry.Registry,
+    comptime select_registry: anytype,
     comptime select_key: fn (*const R) []const u8,
 ) effects.Effect(SaveReport, persistence_error.Error(ProviderError), R) {
+    comptime _ = registry.domainOfSelector(R, select_registry, "atom_persistence.write");
     const Failure = persistence_error.Error(ProviderError);
     const Out = effects.Effect(SaveReport, Failure, R);
-    return Out.deferEffect(struct {
-        fn start(env: *const R) Out {
+    return .{ .ready = struct {
+        fn ready(env: *const R, _: Out.Value, active: *rt.State) outcomes.Exit(SaveReport, Failure) {
             var writing = definition.write(select_outcome);
-            return writing.flatMapOwned(env, struct {
-                fn after(acknowledgement: storage.WriteAcknowledgement, current: *const R) Out {
-                    return Out.fromOwnedSuccess(current, .{
-                        .acknowledgement = acknowledgement,
-                        .invalidation = if (acknowledgement == .committed)
-                            select_registry(current).invalidate(select_key(current))
-                        else
-                            null,
-                    });
-                }
-            }.after);
+            defer writing.deinit();
+            const res = writing.runWithState(env, active);
+            return switch (res) {
+                .success => |acknowledgement| .{ .success = .{
+                    .acknowledgement = acknowledgement,
+                    .invalidation = if (acknowledgement == .committed)
+                        select_registry(env).invalidate(select_key(env))
+                    else
+                        null,
+                } },
+                else => effects.recastFailureExit(SaveReport, Failure, res),
+            };
         }
-    }.start);
+    }.ready };
 }

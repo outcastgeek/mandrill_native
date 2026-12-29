@@ -1,9 +1,14 @@
 //! Managed HTTP requests over a caller-provided transport and I/O environment.
-const diagnostics = @import("internal/diagnostics.zig");
+const diagnostics = @import("runtime/diagnostics.zig");
 const std = @import("std");
-const outcomes = @import("outcome.zig");
-const Cancellation = @import("internal/runtime.zig").Cancellation;
-const native_operation = @import("internal/native_operation.zig");
+const outcomes = @import("core/outcome.zig");
+const effects = @import("core/effect.zig");
+const rt = @import("runtime/state.zig");
+const Cancellation = @import("core/cancellation.zig").Cancellation;
+const native_operation = @import("runtime/native_operation.zig");
+
+const err_http_buffers_empty: []const u8 = "HTTP transfer and redirect buffers must be non-empty";
+const err_invalid_http_header: []const u8 = "invalid HTTP header";
 
 /// Typed failure channel combining domain and provider errors.
 pub const Failure = union(enum) { transport: outcomes.Defect, http: std.http.Status, decode: outcomes.Defect };
@@ -66,26 +71,19 @@ pub const Response = struct {
     closing: std.Io.Mutex = .init,
     changed: std.Io.Condition = .init,
     lifetime: Cancellation = .{},
-    registration: Cancellation.Registration = .{ .data = null, .forward = cancelNative },
+    registration: Cancellation.Registration = undefined,
     cancel_failure: ?outcomes.Defect = null,
     active: usize = 0,
     closed: bool = false,
     disposed: bool = false,
     body: ?outcomes.Exit(outcomes.OwnedSlice(u8), Failure) = null,
     result: outcomes.Exit(void, Failure) = .{ .success = {} },
-    metadata: *Metadata,
-    const Metadata = struct {
-        allocator: std.mem.Allocator,
-        storage: outcomes.CleanupStorage(Failure),
-        fn destroy(data: *anyopaque) void {
-            const self: *@This() = @ptrCast(@alignCast(data));
-            self.allocator.destroy(self);
-        }
-    };
 
     /// Acquire a resource from the selected capability.
+    /// Allocates strictly from sealed `R.memory` and extracts `std.Io` from either
+    /// `R.io: std.Io` or an `IoTopology` exposing `controlIo()`.
     /// Parameters:
-    /// - `env: anytype`: Borrowed caller environment supplying allocator, I/O, and selected capabilities.
+    /// - `env: anytype`: Borrowed caller environment supplying sealed `memory: Memory`, `io`, and selected capabilities.
     /// - `transport: Transport`: Caller-supplied capability or scoped state; no concrete backend is selected
     ///   here.
     /// - `request: Request`: HTTP request borrowed through response acquisition and cleanup.
@@ -93,22 +91,21 @@ pub const Response = struct {
     ///   work.
     /// Returns (`outcomes.Exit(*Self, Failure)`): Carries `*Self` on `.success` or `Failure` on `.fail`; `.die`, `.interrupt`, and `.cleanup` preserve other terminal causes.
     pub fn acquire(env: anytype, transport: Transport, request: Request, token: ?*const Cancellation) outcomes.Exit(*Self, Failure) {
-        const response = env.allocator.create(Self) catch return .{ .die = outcomes.Defect.out_of_memory };
-        const metadata = env.allocator.create(Metadata) catch {
-            env.allocator.destroy(response);
-            return .{ .die = outcomes.Defect.out_of_memory };
-        };
-        metadata.* = .{ .allocator = env.allocator, .storage = .{ .allocator = env.allocator, .owner = metadata, .release = Metadata.destroy } };
-        response.* = .{ .allocator = env.allocator, .io = env.io, .metadata = metadata };
+        const R = @typeInfo(@TypeOf(env)).pointer.child;
+        const svcs = rt.services(R, env);
+        const alloc = effects.resolveWorkAllocator(R, env, svcs) orelse
+            return .{ .die = outcomes.Defect.init(.invalid_configuration, diagnostics.missing_runtime_storage) };
+        const io = svcs.io orelse
+            return .{ .die = outcomes.Defect.init(.provider_unavailable, diagnostics.provider_unavailable) };
+        const response = alloc.create(Self) catch return .{ .die = outcomes.Defect.out_of_memory("HTTP response allocation failed") };
+        response.* = .{ .allocator = alloc, .io = io };
         const received = transport.send(transport.userdata, request, token);
         if (received != .success) {
-            env.allocator.destroy(metadata);
-            env.allocator.destroy(response);
-            return outcomes.castFailure(*Self, received);
+            alloc.destroy(response);
+            return effects.recastFailureExit(*Self, Failure, received);
         }
         response.native = received.success;
-        response.registration.data = response;
-        response.lifetime.register(&response.registration);
+        response.lifetime.register(&response.registration, @ptrCast(response), cancelNative);
         return .{ .success = response };
     }
     /// Read the HTTP response status.
@@ -118,8 +115,8 @@ pub const Response = struct {
     pub fn status(self: *const Self) std.http.Status {
         return self.native.status;
     }
-    fn cancelNative(data: ?*anyopaque) void {
-        const self: *Self = @ptrCast(@alignCast(data.?));
+    fn cancelNative(data: *anyopaque) void {
+        const self: *Self = @ptrCast(@alignCast(data));
         self.cancel_failure = self.native.vtable.cancel(self.native.userdata);
     }
     /// Read response bytes while observing cancellation.
@@ -146,28 +143,30 @@ pub const Response = struct {
         defer self.reading.unlock(self.io);
         var local: Cancellation = .{};
         const Link = struct {
-            fn cancel(data: ?*anyopaque) void {
-                const cancellation: *Cancellation = @ptrCast(@alignCast(data.?));
+            fn cancel(data: *anyopaque) void {
+                const cancellation: *Cancellation = @ptrCast(@alignCast(data));
                 cancellation.request();
             }
         };
-        var lifetime: Cancellation.Registration = .{ .data = &local, .forward = Link.cancel };
-        var caller: Cancellation.Registration = .{ .data = self, .forward = struct {
-            fn abort(data: ?*anyopaque) void {
-                const response: *Self = @ptrCast(@alignCast(data.?));
-                response.lifetime.request();
-            }
-        }.abort };
-        self.lifetime.register(&lifetime);
-        if (token) |origin| origin.register(&caller);
+        var lifetime: Cancellation.Registration = undefined;
+        var caller: Cancellation.Registration = undefined;
+        self.lifetime.register(&lifetime, @ptrCast(&local), Link.cancel);
+        if (token) |origin| {
+            @constCast(origin).register(&caller, @ptrCast(self), struct {
+                fn abort(data: *anyopaque) void {
+                    const response: *Self = @ptrCast(@alignCast(data));
+                    response.lifetime.request();
+                }
+            }.abort);
+        }
         defer {
-            caller.unregister();
+            if (token != null) caller.unregister();
             lifetime.unregister();
         }
         if (local.isRequested()) return .interrupted;
         if (self.body == null) self.body = self.native.vtable.read(self.native.userdata, &local);
         if (local.isRequested()) return .interrupted;
-        return self.body.?.clone();
+        return self.body.?.clone() catch .{ .die = outcomes.Defect.out_of_memory("failed to clone HTTP response body") };
     }
     /// Close this scoped resource.
     /// Parameters:
@@ -178,7 +177,7 @@ pub const Response = struct {
         defer _ = self.io.swapCancelProtection(protection);
         self.closing.lockUncancelable(self.io);
         defer self.closing.unlock(self.io);
-        if (self.disposed) return self.result.clone();
+        if (self.disposed) return self.result.clone() catch .{ .die = outcomes.Defect.out_of_memory("failed to clone HTTP close result") };
         self.mutex.lockUncancelable(self.io);
         self.closed = true;
         self.mutex.unlock(self.io);
@@ -187,10 +186,19 @@ pub const Response = struct {
         while (self.active != 0) self.changed.waitUncancelable(self.io, &self.mutex);
         self.mutex.unlock(self.io);
         self.registration.unregister();
-        if (self.cancel_failure) |defect| self.metadata.storage.append(&self.result, .{ .release_defect = defect });
-        self.metadata.storage.appendExit(&self.result, self.native.vtable.dispose(self.native.userdata));
+        var storage = outcomes.CleanupStorage(Failure).init(self.allocator);
+        if (self.cancel_failure) |defect| {
+            storage.append(.{ .release_defect = defect });
+        }
+        var dispose_exit = self.native.vtable.dispose(self.native.userdata);
+        storage.appendExit(void, &dispose_exit);
+        if (!storage.isEmpty()) {
+            self.result = .{ .finalization_failed = storage.intoFinalization(.succeeded) };
+        } else {
+            self.result = .{ .success = {} };
+        }
         self.disposed = true;
-        return self.result.clone();
+        return self.result.clone() catch .{ .die = outcomes.Defect.out_of_memory("failed to clone HTTP close result") };
     }
     /// Release resources owned by this value.
     /// Parameters:
@@ -199,15 +207,42 @@ pub const Response = struct {
     pub fn deinit(self: *Self) void {
         std.debug.assert(self.disposed and self.active == 0);
         if (self.body) |*body| body.deinit();
-        const retained = self.metadata.storage.retained();
         self.result.deinit();
-        if (!retained) self.allocator.destroy(self.metadata);
         self.allocator.destroy(self);
     }
 };
 
+fn freeHeaders(allocator: std.mem.Allocator, headers: []std.http.Header) void {
+    for (headers) |header| {
+        allocator.free(header.name);
+        allocator.free(header.value);
+    }
+    allocator.free(headers);
+}
+
+fn cloneHeaders(allocator: std.mem.Allocator, headers: []const std.http.Header) error{OutOfMemory}![]std.http.Header {
+    const owned = try allocator.alloc(std.http.Header, headers.len);
+    var copied: usize = 0;
+    errdefer {
+        for (owned[0..copied]) |header| {
+            allocator.free(header.name);
+            allocator.free(header.value);
+        }
+        allocator.free(owned);
+    }
+    for (headers, owned) |header, *dst| {
+        const name = try allocator.dupe(u8, header.name);
+        errdefer allocator.free(name);
+        const value = try allocator.dupe(u8, header.value);
+        dst.* = .{ .name = name, .value = value };
+        copied += 1;
+    }
+    return owned;
+}
+
 /// Native HTTP policy is entirely consumer supplied. Its Client carries the
-/// consumer allocator and I/O provider; no hidden client or redirect policy.
+/// consumer allocator (drawn from sealed `R.memory` or bounded scratch) and
+/// I/O provider; no hidden client, arena, or redirect policy.
 pub const Native = struct {
     client: *std.http.Client,
     options: std.http.Client.RequestOptions,
@@ -224,19 +259,19 @@ pub const Native = struct {
     }
     const Owner = struct {
         adapter: *Native,
+        allocator: std.mem.Allocator,
         request: std.http.Client.Request = undefined,
         response: std.http.Client.Response = undefined,
         redirects: []u8,
         transfers: []u8,
         payload: ?[]u8,
-        arena: std.heap.ArenaAllocator,
         io: std.Io,
         cancelled: std.atomic.Value(bool) = .init(false),
-        uri: []const u8,
+        uri: []u8,
         method: std.http.Method,
-        headers: []const std.http.Header,
+        headers: []std.http.Header,
 
-        fn sendBody(self: *@This(), _: *const @This()) outcomes.Exit(NativeResponse, Failure) {
+        fn sendBody(self: *@This()) outcomes.Exit(NativeResponse, Failure) {
             const uri = std.Uri.parse(self.uri) catch |err| return transportFailure(NativeResponse, err);
             var options = self.adapter.options;
             options.extra_headers = self.headers;
@@ -254,11 +289,14 @@ pub const Native = struct {
         fn read(data: *anyopaque, token: ?*const Cancellation) outcomes.Exit(outcomes.OwnedSlice(u8), Failure) {
             const self: *@This() = @ptrCast(@alignCast(data));
             if (self.cancelled.load(.acquire)) return .interrupted;
-            return native_operation.run(self, self, token, readBody);
+            var op = native_operation.NativeOperation(outcomes.OwnedSlice(u8), Failure).start(self.io, readBody, .{self});
+            defer op.deinit();
+            if (token) |tok| op.attachCancellation(tok);
+            return op.await();
         }
-        fn readBody(self: *@This(), _: *@This()) outcomes.Exit(outcomes.OwnedSlice(u8), Failure) {
-            const bytes = self.response.reader(self.transfers).allocRemaining(self.adapter.client.allocator, .limited(self.adapter.maximum_body_bytes)) catch |err| return decodeFailure(err);
-            return .{ .success = .{ .items = bytes, .allocator = self.adapter.client.allocator } };
+        fn readBody(self: *@This()) outcomes.Exit(outcomes.OwnedSlice(u8), Failure) {
+            const bytes = self.response.reader(self.transfers).allocRemaining(self.allocator, .limited(self.adapter.maximum_body_bytes)) catch |err| return decodeFailure(err);
+            return .{ .success = .{ .items = bytes, .allocator = self.allocator } };
         }
         fn cancel(data: *anyopaque) ?outcomes.Defect {
             const self: *@This() = @ptrCast(@alignCast(data));
@@ -272,85 +310,72 @@ pub const Native = struct {
             return .{ .success = {} };
         }
         fn destroy(self: *@This()) void {
-            const allocator = self.adapter.client.allocator;
-            self.arena.deinit();
+            const allocator = self.allocator;
+            freeHeaders(allocator, self.headers);
+            allocator.free(self.uri);
             allocator.free(self.redirects);
             allocator.free(self.transfers);
             if (self.payload) |body| allocator.free(body);
             allocator.destroy(self);
         }
     };
+    fn createOwner(
+        self: *Native,
+        allocator: std.mem.Allocator,
+        request: Request,
+    ) error{OutOfMemory}!*Owner {
+        const owner = try allocator.create(Owner);
+        errdefer allocator.destroy(owner);
+        const redirects = try allocator.alloc(u8, self.redirect_buffer_bytes);
+        errdefer allocator.free(redirects);
+        const transfers = try allocator.alloc(u8, self.transfer_buffer_bytes);
+        errdefer allocator.free(transfers);
+        const payload: ?[]u8 = if (request.body) |body|
+            try allocator.dupe(u8, body)
+        else
+            null;
+        errdefer if (payload) |body| allocator.free(body);
+        const uri = try allocator.dupe(u8, request.uri);
+        errdefer allocator.free(uri);
+        const headers = try cloneHeaders(allocator, request.headers);
+        errdefer freeHeaders(allocator, headers);
+
+        owner.* = .{
+            .adapter = self,
+            .allocator = allocator,
+            .redirects = redirects,
+            .transfers = transfers,
+            .payload = payload,
+            .io = self.client.io,
+            .uri = uri,
+            .method = request.method,
+            .headers = headers,
+        };
+        return owner;
+    }
     fn send(data: *anyopaque, request: Request, token: ?*const Cancellation) outcomes.Exit(NativeResponse, Failure) {
         const self: *Native = @ptrCast(@alignCast(data));
-        if (self.transfer_buffer_bytes == 0 or self.redirect_buffer_bytes == 0) return .{ .fail = .{ .transport = .{ .kind = .invalid_configuration, .message = diagnostics.http_transfer_and_redirect_buffers_must_be_non_empty } } };
+        if (self.transfer_buffer_bytes == 0 or self.redirect_buffer_bytes == 0) return .{ .fail = .{ .transport = .{ .kind = .invalid_configuration, .message = err_http_buffers_empty } } };
         for (request.headers) |header| {
-            if (header.name.len == 0 or std.mem.indexOfAny(u8, header.name, ":\r\n") != null or std.mem.indexOfAny(u8, header.value, "\r\n") != null) return .{ .fail = .{ .transport = .{ .kind = .invalid_configuration, .message = diagnostics.invalid_http_header } } };
+            if (header.name.len == 0 or std.mem.indexOfAny(u8, header.name, ":\r\n") != null or std.mem.indexOfAny(u8, header.value, "\r\n") != null) return .{ .fail = .{ .transport = .{ .kind = .invalid_configuration, .message = err_invalid_http_header } } };
         }
-        const allocator = self.client.allocator;
-        const owner = allocator.create(Owner) catch return .{ .die = outcomes.Defect.out_of_memory };
-        const redirects = allocator.alloc(u8, self.redirect_buffer_bytes) catch {
-            allocator.destroy(owner);
-            return .{ .die = outcomes.Defect.out_of_memory };
-        };
-        const transfers = allocator.alloc(u8, self.transfer_buffer_bytes) catch {
-            allocator.free(redirects);
-            allocator.destroy(owner);
-            return .{ .die = outcomes.Defect.out_of_memory };
-        };
-        const payload: ?[]u8 = if (request.body) |body| allocator.dupe(u8, body) catch {
-            allocator.free(transfers);
-            allocator.free(redirects);
-            allocator.destroy(owner);
-            return .{ .die = outcomes.Defect.out_of_memory };
-        } else null;
-        var arena = std.heap.ArenaAllocator.init(allocator);
-        const memory = arena.allocator();
-        const uri = memory.dupe(u8, request.uri) catch {
-            arena.deinit();
-            if (payload) |body| allocator.free(body);
-            allocator.free(transfers);
-            allocator.free(redirects);
-            allocator.destroy(owner);
-            return .{ .die = outcomes.Defect.out_of_memory };
-        };
-        const headers = memory.alloc(std.http.Header, request.headers.len) catch {
-            arena.deinit();
-            if (payload) |body| allocator.free(body);
-            allocator.free(transfers);
-            allocator.free(redirects);
-            allocator.destroy(owner);
-            return .{ .die = outcomes.Defect.out_of_memory };
-        };
-        for (request.headers, headers) |header, *owned| {
-            owned.* = .{ .name = memory.dupe(u8, header.name) catch {
-                arena.deinit();
-                if (payload) |body| allocator.free(body);
-                allocator.free(transfers);
-                allocator.free(redirects);
-                allocator.destroy(owner);
-                return .{ .die = outcomes.Defect.out_of_memory };
-            }, .value = memory.dupe(u8, header.value) catch {
-                arena.deinit();
-                if (payload) |body| allocator.free(body);
-                allocator.free(transfers);
-                allocator.free(redirects);
-                allocator.destroy(owner);
-                return .{ .die = outcomes.Defect.out_of_memory };
-            } };
-        }
-        owner.* = .{ .arena = arena, .adapter = self, .redirects = redirects, .transfers = transfers, .payload = payload, .io = self.client.io, .uri = uri, .method = request.method, .headers = headers };
-        const received = native_operation.run(owner, owner, token, Owner.sendBody);
+        const owner = self.createOwner(self.client.allocator, request) catch
+            return .{ .die = outcomes.Defect.out_of_memory("HTTP request state allocation failed") };
+        var op = native_operation.NativeOperation(NativeResponse, Failure).start(owner.io, Owner.sendBody, .{owner});
+        defer op.deinit();
+        if (token) |tok| op.attachCancellation(tok);
+        const received = op.await();
         if (received != .success) Owner.destroy(owner);
         return received;
     }
 };
 fn transportFailure(comptime A: type, err: anyerror) outcomes.Exit(A, Failure) {
     if (err == error.Canceled) return .interrupted;
-    if (err == error.OutOfMemory) return .{ .die = outcomes.Defect.out_of_memory };
+    if (err == error.OutOfMemory) return .{ .die = outcomes.Defect.out_of_memory("HTTP transport out of memory") };
     return .{ .fail = .{ .transport = .{ .kind = .native_failure, .message = @errorName(err) } } };
 }
 fn decodeFailure(err: anyerror) outcomes.Exit(outcomes.OwnedSlice(u8), Failure) {
     if (err == error.Canceled) return .interrupted;
-    if (err == error.OutOfMemory) return .{ .die = outcomes.Defect.out_of_memory };
+    if (err == error.OutOfMemory) return .{ .die = outcomes.Defect.out_of_memory("HTTP decode out of memory") };
     return .{ .fail = .{ .decode = .{ .kind = .native_failure, .message = @errorName(err) } } };
 }

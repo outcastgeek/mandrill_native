@@ -2,7 +2,8 @@
 //! length prefix; operation identity, correlation and application metadata
 //! remain independent of HTTP or any other transport.
 const std = @import("std");
-const outcomes = @import("../outcome.zig");
+const outcomes = @import("../core/outcome.zig");
+const diagnostics = @import("../runtime/diagnostics.zig");
 const Protocol = @import("rpc_error.zig").Protocol;
 
 /// Transport-neutral wire message kind, including unary requests/responses, stream events,
@@ -232,26 +233,26 @@ pub fn encode(allocator: std.mem.Allocator, value: View, limits: Limits) outcome
     if (encoded_bytes > limits.max_envelope_bytes) return .{ .fail = .frame_too_large };
     var buffer = std.array_list.Managed(u8).init(allocator);
     defer buffer.deinit();
-    buffer.ensureTotalCapacity(encoded_bytes) catch return .{ .die = outcomes.Defect.out_of_memory };
-    appendInteger(&buffer, Version, value.version) catch return .{ .die = outcomes.Defect.out_of_memory };
-    buffer.append(@backingInt(value.kind)) catch return .{ .die = outcomes.Defect.out_of_memory };
-    appendInteger(&buffer, Correlation, value.correlation) catch return .{ .die = outcomes.Defect.out_of_memory };
+    buffer.ensureTotalCapacity(encoded_bytes) catch return .{ .die = outcomes.Defect.out_of_memory(diagnostics.allocation_failed) };
+    appendInteger(&buffer, Version, value.version) catch return .{ .die = outcomes.Defect.out_of_memory(diagnostics.allocation_failed) };
+    buffer.append(@backingInt(value.kind)) catch return .{ .die = outcomes.Defect.out_of_memory(diagnostics.allocation_failed) };
+    appendInteger(&buffer, Correlation, value.correlation) catch return .{ .die = outcomes.Defect.out_of_memory(diagnostics.allocation_failed) };
     if (value.sequence) |sequence| appendInteger(&buffer, Sequence, sequence) catch
-        return .{ .die = outcomes.Defect.out_of_memory };
-    appendInteger(&buffer, Length, @intCast(value.operation.len)) catch return .{ .die = outcomes.Defect.out_of_memory };
-    appendInteger(&buffer, Count, @intCast(value.metadata.len)) catch return .{ .die = outcomes.Defect.out_of_memory };
-    appendInteger(&buffer, Length, @intCast(value.payload.len)) catch return .{ .die = outcomes.Defect.out_of_memory };
-    buffer.appendSlice(value.operation) catch return .{ .die = outcomes.Defect.out_of_memory };
+        return .{ .die = outcomes.Defect.out_of_memory(diagnostics.allocation_failed) };
+    appendInteger(&buffer, Length, @intCast(value.operation.len)) catch return .{ .die = outcomes.Defect.out_of_memory(diagnostics.allocation_failed) };
+    appendInteger(&buffer, Count, @intCast(value.metadata.len)) catch return .{ .die = outcomes.Defect.out_of_memory(diagnostics.allocation_failed) };
+    appendInteger(&buffer, Length, @intCast(value.payload.len)) catch return .{ .die = outcomes.Defect.out_of_memory(diagnostics.allocation_failed) };
+    buffer.appendSlice(value.operation) catch return .{ .die = outcomes.Defect.out_of_memory(diagnostics.allocation_failed) };
     for (value.metadata) |entry| {
-        appendInteger(&buffer, Length, @intCast(entry.key.len)) catch return .{ .die = outcomes.Defect.out_of_memory };
-        appendInteger(&buffer, Length, @intCast(entry.value.len)) catch return .{ .die = outcomes.Defect.out_of_memory };
-        buffer.appendSlice(entry.key) catch return .{ .die = outcomes.Defect.out_of_memory };
-        buffer.appendSlice(entry.value) catch return .{ .die = outcomes.Defect.out_of_memory };
+        appendInteger(&buffer, Length, @intCast(entry.key.len)) catch return .{ .die = outcomes.Defect.out_of_memory(diagnostics.allocation_failed) };
+        appendInteger(&buffer, Length, @intCast(entry.value.len)) catch return .{ .die = outcomes.Defect.out_of_memory(diagnostics.allocation_failed) };
+        buffer.appendSlice(entry.key) catch return .{ .die = outcomes.Defect.out_of_memory(diagnostics.allocation_failed) };
+        buffer.appendSlice(entry.value) catch return .{ .die = outcomes.Defect.out_of_memory(diagnostics.allocation_failed) };
         if (buffer.items.len > limits.max_envelope_bytes) return .{ .fail = .frame_too_large };
     }
-    buffer.appendSlice(value.payload) catch return .{ .die = outcomes.Defect.out_of_memory };
+    buffer.appendSlice(value.payload) catch return .{ .die = outcomes.Defect.out_of_memory(diagnostics.allocation_failed) };
     if (buffer.items.len > limits.max_envelope_bytes) return .{ .fail = .frame_too_large };
-    const owned = buffer.toOwnedSlice() catch return .{ .die = outcomes.Defect.out_of_memory };
+    const owned = buffer.toOwnedSlice() catch return .{ .die = outcomes.Defect.out_of_memory(diagnostics.allocation_failed) };
     return .{ .success = .{ .items = owned, .allocator = allocator } };
 }
 
@@ -283,10 +284,10 @@ pub fn decode(allocator: std.mem.Allocator, input: []const u8, limits: Limits) o
     if (!validText(operation_view)) return .{ .fail = .malformed_envelope };
     if (metadata_count > (input.len - cursor) / metadata_header_bytes)
         return .{ .fail = .malformed_envelope };
-    var operation = copy(allocator, operation_view) catch return .{ .die = outcomes.Defect.out_of_memory };
+    var operation = copy(allocator, operation_view) catch return .{ .die = outcomes.Defect.out_of_memory(diagnostics.allocation_failed) };
     var keep_operation = false;
     defer if (!keep_operation) operation.deinit();
-    const metadata = allocator.alloc(Metadata, metadata_count) catch return .{ .die = outcomes.Defect.out_of_memory };
+    const metadata = allocator.alloc(Metadata, metadata_count) catch return .{ .die = outcomes.Defect.out_of_memory(diagnostics.allocation_failed) };
     var copied: usize = 0;
     var keep_metadata = false;
     defer if (!keep_metadata) {
@@ -303,17 +304,17 @@ pub fn decode(allocator: std.mem.Allocator, input: []const u8, limits: Limits) o
         const key_view = take(input, &cursor, key_len) orelse return .{ .fail = .malformed_envelope };
         const value_view = take(input, &cursor, value_len) orelse return .{ .fail = .malformed_envelope };
         if (!validText(key_view)) return .{ .fail = .malformed_envelope };
-        var key = copy(allocator, key_view) catch return .{ .die = outcomes.Defect.out_of_memory };
+        var key = copy(allocator, key_view) catch return .{ .die = outcomes.Defect.out_of_memory(diagnostics.allocation_failed) };
         const value = copy(allocator, value_view) catch {
             key.deinit();
-            return .{ .die = outcomes.Defect.out_of_memory };
+            return .{ .die = outcomes.Defect.out_of_memory(diagnostics.allocation_failed) };
         };
         metadata[copied] = .{ .key = key, .value = value };
         copied += 1;
     }
     const payload_view = take(input, &cursor, payload_len) orelse return .{ .fail = .malformed_envelope };
     if (cursor != input.len) return .{ .fail = .malformed_envelope };
-    const payload = copy(allocator, payload_view) catch return .{ .die = outcomes.Defect.out_of_memory };
+    const payload = copy(allocator, payload_view) catch return .{ .die = outcomes.Defect.out_of_memory(diagnostics.allocation_failed) };
     keep_operation = true;
     keep_metadata = true;
     return .{ .success = .{

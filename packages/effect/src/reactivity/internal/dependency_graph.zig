@@ -2,8 +2,11 @@
 //! one checked transition, and cycles are rejected before publication.
 //! Caller limits bound nodes, edges and traversal storage.
 const std = @import("std");
-const outcomes = @import("../../outcome.zig");
-const keys = @import("../../primary_key.zig");
+const outcomes = @import("../../core/outcome.zig");
+const effects = @import("../../core/effect.zig");
+const rt = @import("../../runtime/state.zig");
+const diagnostics = @import("../../runtime/diagnostics.zig");
+const keys = @import("../../services/primary_key.zig");
 
 /// Explicit maximum graph nodes and dependencies per node.
 pub const Limits = struct {
@@ -50,32 +53,44 @@ pub const Graph = struct {
     io: std.Io,
     mutex: std.Io.Mutex = .init,
     limits: Limits,
-    entries: std.array_list.Managed(Entry),
+    entries: std.ArrayList(Entry),
     visited: []bool,
     work: []usize,
     generation: u64 = 0,
     closed: bool = false,
 
-    /// Create a bounded dependency graph using the caller environment.
+    /// Create a bounded dependency graph using an explicit regional `allocator` and `io`.
+    pub fn initWithAllocator(allocator: std.mem.Allocator, io: std.Io, limits: Limits) outcomes.Exit(Self, Error) {
+        if (!limits.valid()) return .{ .fail = .invalid_policy };
+        const visited = allocator.alloc(bool, limits.max_nodes) catch
+            return .{ .die = outcomes.Defect.out_of_memory(diagnostics.allocation_failed) };
+        const work = allocator.alloc(usize, limits.max_nodes) catch {
+            allocator.free(visited);
+            return .{ .die = outcomes.Defect.out_of_memory(diagnostics.allocation_failed) };
+        };
+        return .{ .success = .{ .allocator = allocator, .io = io, .limits = limits, .entries = .empty, .visited = visited, .work = work } };
+    }
+
+    /// Create a bounded dependency graph using sealed `R.memory` and `R.io`.
     /// Parameters:
-    /// - `env: anytype`: Borrowed caller environment supplying allocator, I/O, and selected capabilities.
+    /// - `env: anytype`: Borrowed caller environment supplying sealed `memory`, `io`, and selected capabilities.
     /// - `limits: Limits`: Caller-selected, validated behavior or resource bounds; no hidden default is
     ///   installed.
     /// Returns (`outcomes.Exit(Self, Error)`): Carries `Self` on `.success` or `Error` on `.fail`; `.die`, `.interrupt`, and `.cleanup` preserve other terminal causes.
     pub fn init(env: anytype, limits: Limits) outcomes.Exit(Self, Error) {
         const R = @typeInfo(@TypeOf(env)).pointer.child;
-        if (R == void or !@hasField(R, "allocator") or @FieldType(R, "allocator") != std.mem.Allocator)
-            @compileError("dependency graph requires caller allocator in R");
-        if (R == void or !@hasField(R, "io") or @FieldType(R, "io") != std.Io)
-            @compileError("dependency graph requires caller I/O in R");
-        if (!limits.valid()) return .{ .fail = .invalid_policy };
-        const visited = env.allocator.alloc(bool, limits.max_nodes) catch
-            return .{ .die = outcomes.Defect.out_of_memory };
-        const work = env.allocator.alloc(usize, limits.max_nodes) catch {
-            env.allocator.free(visited);
-            return .{ .die = outcomes.Defect.out_of_memory };
-        };
-        return .{ .success = .{ .allocator = env.allocator, .io = env.io, .limits = limits, .entries = std.array_list.Managed(Entry).init(env.allocator), .visited = visited, .work = work } };
+        comptime {
+            if (R == void or !effects.hasMemoryCapability(R))
+                @compileError("dependency graph requires sealed R.memory");
+            if (!@hasField(R, "io"))
+                @compileError("dependency graph requires caller I/O in R");
+        }
+        const svcs = rt.services(R, env);
+        const allocator = effects.resolveWorkAllocator(R, env, svcs) orelse
+            return .{ .die = outcomes.Defect.init(.invalid_configuration, diagnostics.missing_runtime_storage) };
+        const io = svcs.io orelse
+            return .{ .die = outcomes.Defect.init(.provider_unavailable, diagnostics.provider_unavailable) };
+        return initWithAllocator(allocator, io, limits);
     }
 
     fn copy(self: *Self, bytes: []const u8) error{OutOfMemory}!Bytes {
@@ -95,8 +110,6 @@ pub const Graph = struct {
     }
 
     fn reaches(self: *Self, start: []const u8, target: []const u8) bool {
-        self.entries.lockPointers();
-        defer self.entries.unlockPointers();
         if (std.mem.eql(u8, start, target)) return true;
         const first = self.indexOf(start) orelse return false;
         @memset(self.visited, false);
@@ -145,7 +158,7 @@ pub const Graph = struct {
             if (self.reaches(dependency, key)) return .{ .fail = .cycle };
         }
         const copied = self.allocator.alloc(Bytes, dependencies.len) catch
-            return .{ .die = outcomes.Defect.out_of_memory };
+            return .{ .die = outcomes.Defect.out_of_memory(diagnostics.allocation_failed) };
         var completed: usize = 0;
         var installed = false;
         defer if (!installed) {
@@ -154,7 +167,7 @@ pub const Graph = struct {
         };
         for (dependencies) |dependency| {
             copied[completed] = self.copy(dependency) catch
-                return .{ .die = outcomes.Defect.out_of_memory };
+                return .{ .die = outcomes.Defect.out_of_memory(diagnostics.allocation_failed) };
             completed += 1;
         }
         const next = self.generation + 1;
@@ -165,10 +178,10 @@ pub const Graph = struct {
             old.deinit();
         } else {
             var owned_key = self.copy(key) catch
-                return .{ .die = outcomes.Defect.out_of_memory };
-            self.entries.append(.{ .key = owned_key, .dependencies = .{ .items = copied, .allocator = self.allocator } }) catch {
+                return .{ .die = outcomes.Defect.out_of_memory(diagnostics.allocation_failed) };
+            self.entries.append(self.allocator, .{ .key = owned_key, .dependencies = .{ .items = copied, .allocator = self.allocator } }) catch {
                 owned_key.deinit();
-                return .{ .die = outcomes.Defect.out_of_memory };
+                return .{ .die = outcomes.Defect.out_of_memory(diagnostics.allocation_failed) };
             };
             installed = true;
         }
@@ -208,13 +221,13 @@ pub const Graph = struct {
             }
         }
         const copied = self.allocator.alloc(Bytes, tail) catch
-            return .{ .die = outcomes.Defect.out_of_memory };
+            return .{ .die = outcomes.Defect.out_of_memory(diagnostics.allocation_failed) };
         var completed: usize = 0;
         while (completed < tail) : (completed += 1) {
             copied[completed] = self.copy(self.entries.items[self.work[completed]].key.items) catch {
                 for (copied[0..completed]) |*entry| entry.deinit();
                 self.allocator.free(copied);
-                return .{ .die = outcomes.Defect.out_of_memory };
+                return .{ .die = outcomes.Defect.out_of_memory(diagnostics.allocation_failed) };
             };
         }
         return .{ .success = .{ .items = copied, .allocator = self.allocator } };
@@ -237,7 +250,7 @@ pub const Graph = struct {
     pub fn deinit(self: *Self) void {
         self.shutdown();
         for (self.entries.items) |*entry| entry.deinit();
-        self.entries.deinit();
+        self.entries.deinit(self.allocator);
         self.allocator.free(self.visited);
         self.allocator.free(self.work);
         self.* = undefined;

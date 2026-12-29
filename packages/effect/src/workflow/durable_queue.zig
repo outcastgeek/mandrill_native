@@ -1,9 +1,9 @@
 //! Workflow queue composition over Persistence.PersistedQueue and a typed
 //! durable-deferred result. This module owns no second queue or delivery
 //! authority. An ambiguous offer remains explicit for caller reconciliation.
-const outcomes = @import("../outcome.zig");
-const effects = @import("../effect.zig");
-const keys = @import("../primary_key.zig");
+const outcomes = @import("../core/outcome.zig");
+const effects = @import("../core/effect.zig");
+const keys = @import("../services/primary_key.zig");
 const queue = @import("../persistence/persisted_queue.zig");
 const deferred = @import("durable_deferred.zig");
 

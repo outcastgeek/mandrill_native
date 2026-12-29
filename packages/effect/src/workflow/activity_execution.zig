@@ -1,7 +1,7 @@
 //! Replays completed activity outcomes through a caller-supplied engine, or
 //! executes and records one full typed Exit under a fenced activation.
-const outcomes = @import("../outcome.zig");
-const effects = @import("../effect.zig");
+const outcomes = @import("../core/outcome.zig");
+const effects = @import("../core/effect.zig");
 const engine_module = @import("workflow_engine.zig");
 const types = @import("workflow_types.zig");
 
@@ -62,6 +62,7 @@ pub fn Recorded(comptime A: type, comptime E: type) type {
         const Self = @This();
         /// Ownership marker read by `Exit`/`Result` cleanup helpers; this payload implements `deinit`
         /// and must be released after use.
+        pub const effect_output_owner_witness = true;
         pub const effect_owned_payload = true;
         source: enum { executed, replayed },
         exit: outcomes.Exit(A, E),
@@ -171,6 +172,7 @@ pub fn runRecordedCaptured(
     const Capture = struct {
         /// Ownership marker read by `Exit`/`Result` cleanup helpers; this payload implements `deinit`
         /// and must be released after use.
+        pub const effect_output_owner_witness = true;
         pub const effect_owned_payload = true;
         inputs: *const C,
         outcome: outcomes.Exit(A, E),
@@ -222,20 +224,17 @@ pub fn runRecordedCaptured(
             }
             const decoded = decode_exit(owned.outcome.items, env);
             owned.deinit();
-            const mapped = outcomes.mapError(Failure, decoded, env.allocator, codecError);
+            const mapped = outcomes.mapError(outcomes.Exit(A, E), CodecError, Failure, decoded, codecError);
             return switch (mapped) {
                 .success => |exit| Out.fromOwnedSuccess(env, .{ .source = .replayed, .exit = exit }),
-                else => Out.fromOwnedOutcome(env, outcomes.castFailure(Output, mapped)),
+                else => Out.fromOwnedOutcome(env, effects.recastFailureExit(Output, Failure, mapped)),
             };
         }
 
         fn committed(captured: *const Capture, status: types.RecordResult, env: *const R) Out {
             return switch (status) {
                 .recorded, .already_recorded => blk: {
-                    const copy = captured.outcome.clone();
-                    if (copy == .die and copy.die.kind == .out_of_memory and
-                        !(captured.outcome == .die and captured.outcome.die.kind == .out_of_memory))
-                        break :blk Out.die(outcomes.Defect.out_of_memory);
+                    const copy = captured.outcome.clone() catch break :blk Out.die(outcomes.Defect.out_of_memory("out of memory"));
                     break :blk Out.fromOwnedSuccess(env, .{ .source = .executed, .exit = copy });
                 },
                 .conflicting_record => Out.fromOwnedOutcome(env, .{ .fail = .conflicting_record }),
@@ -254,8 +253,8 @@ pub fn runRecordedCaptured(
                 .success => |bytes| bytes,
                 else => {
                     owned.deinit();
-                    const mapped = outcomes.mapError(Failure, outcomes.castFailure(Encoded, prepared), env.allocator, codecError);
-                    return Out.fromOwnedOutcome(env, outcomes.castFailure(Output, mapped));
+                    const mapped = outcomes.mapError(Output, CodecError, Failure, effects.recastFailureExit(Output, CodecError, prepared), codecError);
+                    return Out.fromOwnedOutcome(env, mapped);
                 },
             };
             const capture: Capture = .{ .inputs = input.*, .outcome = owned, .encoded = encoded };

@@ -3,12 +3,12 @@
 const std = @import("std");
 const ownership = @import("../dsl/ownership.zig");
 const inference = @import("../dsl/inference.zig");
-const effects = @import("../effect.zig");
+const effects = @import("../core/effect.zig");
 const workflows = @import("workflow.zig");
 const types = @import("workflow_types.zig");
 const activity_execution = @import("activity_execution.zig");
 const engine_module = @import("workflow_engine.zig");
-const outcomes = @import("../outcome.zig");
+const outcomes = @import("../core/outcome.zig");
 const deferred = @import("durable_deferred.zig");
 const clock = @import("durable_clock.zig");
 const queue = @import("durable_queue.zig");
@@ -98,12 +98,14 @@ pub fn WorkflowBuilder(comptime E: type, comptime R: type) type {
                         if (!self.claimed.load(.acquire)) self.program.deinit();
                     }
                 };
-                const Storage = @import("../internal/capture_owner.zig").Owner(Control);
+                const Storage = @import("../runtime/capture_owner.zig").Owner(Control);
                 control: *const RuntimeToken(A),
                 fn store(env: *const R, program: Out) Owner {
-                    const owner = Storage.create(env.allocator, .{ .program = program }) catch
+                    const allocator = effects.resolveWorkAllocator(R, env, .{}) orelse
                         return .{ .control = @ptrCast(failedControl()) };
-                    return .{ .control = @ptrCast(owner.state) };
+                    const owner = Storage.create(allocator, .{ .program = program }) catch
+                        return .{ .control = @ptrCast(failedControl()) };
+                    return .{ .control = @ptrCast(owner.control.?) };
                 }
                 // Allocation failure is represented by an immutable nominal token,
                 // recognized before any control memory or ownership is accessed.
@@ -118,10 +120,10 @@ pub fn WorkflowBuilder(comptime E: type, comptime R: type) type {
                     return .{ .storage = .{ .runtime = self.control } };
                 }
                 fn ownerView(pointer: *const RuntimeToken(A)) Storage {
-                    return .{ .state = @ptrCast(@alignCast(@constCast(pointer))) };
+                    return .{ .control = @ptrCast(@alignCast(@constCast(pointer))) };
                 }
                 fn take(pointer: *const RuntimeToken(A)) Out {
-                    if (failed(pointer)) return Out.die(outcomes.Defect.out_of_memory);
+                    if (failed(pointer)) return Out.die(outcomes.Defect.out_of_memory("out of memory"));
                     const control = @constCast(ownerView(pointer).borrow());
                     if (control.claimed.swap(true, .acq_rel)) return Out.die(.{ .kind = .invalid_configuration, .message = "runtime workflow Step has already been consumed" });
                     const program = control.program;
@@ -387,7 +389,7 @@ pub fn WorkflowBuilder(comptime E: type, comptime R: type) type {
         pub fn fail(comptime A: type, comptime err: E) Step(A) {
             return described(effects.Effect(A, E, R).fromOutcome(struct {
                 fn run(_: *const R) outcomes.Exit(A, E) {
-                    return .{ .fail = outcomes.clonePayload(err) catch return .{ .die = outcomes.Defect.out_of_memory } };
+                    return .{ .fail = outcomes.clonePayload(err) catch return .{ .die = outcomes.Defect.out_of_memory("out of memory") } };
                 }
             }.run));
         }

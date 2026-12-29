@@ -1,6 +1,5 @@
 const fx = @import("effect");
-const std = @import("std");
-const R = struct { allocator: std.mem.Allocator };
+const R = struct { memory: fx.memory.Memory, work_region: fx.memory.RegionId = fx.memory.RegionId.named("work"), cleanup_region: fx.memory.RegionId = fx.memory.RegionId.named("cleanup") };
 const E = enum { invalid };
 const W = fx.WorkflowBuilder(E, R);
 const Row = struct { id: []const u8 };
@@ -15,6 +14,6 @@ fn map(_: W.TraversalError) E {
     return .invalid;
 }
 pub fn main() void {
-    const env: R = .{ .allocator = undefined };
+    const env: R = .{ .memory = undefined };
     _ = W.forEach(&env, {}, .{ .name = "rows", .version = 1, .key_field = "id", .execution = execution, .static_items = rows, .body = body, .map_error = map });
 }

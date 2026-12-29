@@ -1,8 +1,11 @@
-//! Inferred runtime middleware declarations lower to the existing RPC owner.
-const std = @import("std");
-const effects = @import("../effect.zig");
-const outcomes = @import("../outcome.zig");
-const runtime = @import("../internal/runtime.zig");
+//! Inferred runtime middleware declarations lower to the existing RPC owner,
+//! backed strictly by `R.memory`.
+const effects = @import("../core/effect.zig");
+const outcomes = @import("../core/outcome.zig");
+const scopes = @import("../core/scope.zig");
+const core_resources = @import("../core/resources.zig");
+const runtime = @import("../runtime/state.zig");
+const diagnostics = @import("../runtime/diagnostics.zig");
 const middleware = @import("../rpc/middleware.zig");
 const declarations = @import("declarations.zig");
 const roles = @import("roles.zig");
@@ -14,7 +17,7 @@ fn Environment(comptime P: type) type {
     return @typeInfo(P).pointer.child;
 }
 fn requireChannel(comptime T: type) void {
-    if (ownership.containsOwned(T) and !outcomes.ownsPayload(T)) @compileError("RPC middleware owning channels require declared ownership before Effect composition");
+    if (ownership.containsOwned(T) and !ownership.declaresOwned(T)) @compileError("RPC middleware owning channels require declared ownership before Effect composition");
 }
 fn Declaration(comptime P: type, comptime Carrier: type) type {
     return struct {
@@ -81,13 +84,13 @@ fn Declaration(comptime P: type, comptime Carrier: type) type {
 /// stream escaping this use region requires a session owner.
 pub fn scoped(env: anytype, input: anytype) Declaration(@TypeOf(env), @TypeOf(input)).Result {
     const Selected = Declaration(@TypeOf(env), @TypeOf(input));
-    const allocator: std.mem.Allocator = runtime.services(Selected.R, env).allocatorValue() orelse {
+    if (effects.resolveWorkAllocator(Selected.R, env, runtime.services(Selected.R, env)) == null) {
         var abandoned = roles.get("inputs", input);
         ownership.discard(&abandoned);
-        return Selected.Result.die(.{ .kind = .invalid_configuration, .message = "withRpcMiddleware requires construction environment allocator" });
-    };
+        return Selected.Result.die(outcomes.Defect.init(.invalid_configuration, diagnostics.missing_runtime_storage));
+    }
     var seed = effects.Effect(void, Selected.Result.Error, Selected.R).succeed({});
-    return seed.flatMapCapturedAllocated(allocator, Selected.Result.Success, Selected.Stored{ .value = roles.get("inputs", input) }, Selected.run);
+    return seed.flatMapCapturedOwned(env, Selected.Result.Success, Selected.Stored{ .value = roles.get("inputs", input) }, Selected.run);
 }
 
 fn SessionDeclaration(comptime P: type, comptime Carrier: type) type {
@@ -105,7 +108,7 @@ fn SessionDeclaration(comptime P: type, comptime Carrier: type) type {
         const C = Info.Inputs;
         const H = Server.Environment;
         const D = Server.DomainError;
-        const Scope = @import("../scope.zig").Scope(D);
+        const Scope = scopes.Scope(D, core_resources.scopeDomainFor(H));
         const use = roles.get("use", supplied);
         const Body = inference.result(use, &.{ *const C, *Scope, *const H }, "withRpcSession.use");
         comptime {
@@ -115,11 +118,47 @@ fn SessionDeclaration(comptime P: type, comptime Carrier: type) type {
         fn scopeError(problem: D) Server.Failure {
             return .{ .domain = problem };
         }
-        fn inScope(stored: *const *const C, scope: *Scope, current: *const H) Body {
-            return use(stored.*, scope, current);
-        }
         fn managedUse(configuration: *const C, current: *const H) Body {
-            return Body.scopedErrorCaptured(D, current, configuration, scopeError, inScope);
+            return Body.fromOwned(current, configuration, struct {
+                fn run(stored: *const *const C, run_env: *const H) outcomes.Exit(Body.Success, Server.Failure) {
+                    const svcs = runtime.services(H, run_env);
+                    const io = svcs.io orelse return .{ .die = outcomes.Defect.init(.provider_unavailable, diagnostics.provider_unavailable) };
+                    const cleanup_alloc = effects.resolveCleanupAllocator(H, run_env, svcs) orelse
+                        return .{ .die = outcomes.Defect.init(.invalid_configuration, diagnostics.missing_runtime_storage) };
+
+                    var scope_inst = Scope.init(cleanup_alloc, io);
+                    defer scope_inst.deinit();
+
+                    var state: runtime.State = .{ .services = svcs };
+                    var body_prog = use(stored.*, &scope_inst, run_env);
+                    defer body_prog.deinit();
+                    const body_exit = body_prog.runWithState(run_env, &state);
+
+                    state.protection += 1;
+                    var cleanup_storage = outcomes.CleanupStorage(D).init(cleanup_alloc);
+                    scope_inst.drain(&cleanup_storage);
+                    state.protection -= 1;
+
+                    if (cleanup_storage.isEmpty()) return body_exit;
+                    var mapped_storage = outcomes.CleanupStorage(Server.Failure).init(cleanup_alloc);
+                    const domain_final = cleanup_storage.intoFinalization(.succeeded);
+                    const domain_exit = outcomes.Exit(void, D){ .finalization_failed = domain_final };
+                    var mapped_exit = outcomes.mapError(void, D, Server.Failure, domain_exit, scopeError);
+                    mapped_storage.appendExit(void, &mapped_exit);
+
+                    var primary_body = body_exit;
+                    return switch (primary_body) {
+                        .success => |*v| blk: {
+                            outcomes.discardPayload(v);
+                            break :blk .{ .finalization_failed = mapped_storage.intoFinalization(.succeeded) };
+                        },
+                        .fail => |e| .{ .finalization_failed = mapped_storage.intoFinalization(.{ .failed = e }) },
+                        .die => |d| .{ .finalization_failed = mapped_storage.intoFinalization(.{ .defected = d }) },
+                        .interrupted => .{ .finalization_failed = mapped_storage.intoFinalization(.was_interrupted) },
+                        .finalization_failed => primary_body,
+                    };
+                }
+            }.run);
         }
         const lower_definition = if (roles.has(roles.recordType(supplied), "release")) declarations.metadata(.{
             .acquire = roles.get("acquire", supplied),

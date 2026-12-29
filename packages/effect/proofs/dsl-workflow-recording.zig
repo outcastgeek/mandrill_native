@@ -1,9 +1,49 @@
 const std = @import("std");
 const fx = @import("effect");
+const mem = fx.memory;
+
+const META: mem.RegionId = mem.RegionId.named("metadata");
+const WORK: mem.RegionId = mem.RegionId.named("work");
+const CONTROL: fx.io.IoDomainId = fx.io.IoDomainId.named("control");
+
+const io_plan = fx.io.comptimeIoPlan(1, .{
+    .control = CONTROL,
+    .domains = .{
+        .{
+            .id = CONTROL,
+            .kind = .threaded,
+            .capabilities = .{ .threaded = true, .control = true },
+            .region = WORK,
+            .maximum_owned = 4,
+        },
+    },
+});
+const PrepIo = fx.io.PreparingIo(1, io_plan);
+const IoTopo = fx.io.IoTopology(1, io_plan);
+
+const META_BYTES = mem.demand.partitionBytes(true, 2, &.{});
+const WORK_BYTES = mem.demand.partitionBytes(false, 2, &.{
+    PrepIo.headerAllocationSpec(),
+    PrepIo.taskPoolAllocationSpec(CONTROL),
+    mem.AllocationSpec.slice(u8, 32768, 16),
+});
+const TOTAL_BYTES = mem.demand.sumBytes(&.{ META_BYTES, WORK_BYTES });
+
+const memory_plan = mem.comptimePlan(2, .{
+    .total = mem.Bytes.new(TOTAL_BYTES),
+    .policy = .bounded_allocation,
+    .metadata_region = META,
+    .partitions = .{
+        .{ .id = META, .capacity = mem.Bytes.new(META_BYTES) },
+        .{ .id = WORK, .capacity = mem.Bytes.new(WORK_BYTES) },
+    },
+});
+
 const Mode = enum { success, failure, defect, interrupted };
 const Env = struct {
-    allocator: std.mem.Allocator,
-    io: std.Io = std.testing.io,
+    memory: mem.Memory,
+    work_region: mem.RegionId = WORK,
+    io: IoTopo,
     engine: ?*const fx.WorkflowEngine(@This(), void, .@"volatile") = null,
     activation: ?fx.WorkflowTypes.Activation = null,
     activity: fx.WorkflowTypes.ActivityId = .{ .encoded = "", .attempt = 1 },
@@ -19,6 +59,7 @@ const Failure = fx.WorkflowActivityRunError(Engine.Failure, CodecError);
 const Output = fx.WorkflowRecordedActivity(i64, void);
 const W = fx.WorkflowBuilder(Failure, Env);
 const limits: fx.StoredOutcome.Limits = .{ .max_payload_bytes = 256, .max_cleanup_records = 8, .max_total_bytes = 512 };
+
 fn failure(comptime A: type, value: anytype) fx.Exit(A, CodecError) {
     return switch (value) {
         .success => unreachable,
@@ -28,6 +69,7 @@ fn failure(comptime A: type, value: anytype) fx.Exit(A, CodecError) {
         .finalization_failed => |problem| .{ .finalization_failed = problem },
     };
 }
+
 const Calls = struct {
     fn now(_: *const Env) fx.WallInstant {
         return .{ .unix_nanoseconds = 1 };
@@ -49,22 +91,24 @@ const Calls = struct {
         return switch (env.mode) {
             .success => fx.Effect(i64, void, Env).succeed(input.*),
             .failure => fx.Effect(i64, void, Env).fail({}),
-            .defect => fx.Effect(i64, void, Env).die(fx.Defect.init("recorded defect")),
+            .defect => fx.Effect(i64, void, Env).die(fx.Defect.init(.explicit, "recorded defect")),
             .interrupted => fx.Effect(i64, void, Env).interrupted(),
         };
     }
     fn encodeInteger(value: *const i64, env: *const Env) fx.Exit(fx.OwnedSlice(u8), CodecError) {
-        const bytes = env.allocator.alloc(u8, 8) catch return .{ .die = fx.Defect.out_of_memory };
+        const alloc = env.memory.allocator(WORK) catch return .{ .die = fx.Defect.out_of_memory("missing work region") };
+        const bytes = alloc.alloc(u8, 8) catch return .{ .die = fx.Defect.out_of_memory("encodeInteger allocation failed") };
         std.mem.writeInt(i64, @ptrCast(bytes.ptr), value.*, .little);
-        return .{ .success = .{ .items = bytes, .allocator = env.allocator } };
+        return .{ .success = .{ .items = bytes, .allocator = alloc } };
     }
     fn decodeInteger(bytes: []const u8, _: *const Env) fx.Exit(i64, CodecError) {
         if (bytes.len != 8) return .{ .fail = CodecError.pure(.decode, .invalid_value) };
         return .{ .success = std.mem.readInt(i64, @ptrCast(bytes.ptr), .little) };
     }
     fn encodeVoid(_: *const void, env: *const Env) fx.Exit(fx.OwnedSlice(u8), CodecError) {
-        const bytes = env.allocator.alloc(u8, 0) catch return .{ .die = fx.Defect.out_of_memory };
-        return .{ .success = .{ .items = bytes, .allocator = env.allocator } };
+        const alloc = env.memory.allocator(WORK) catch return .{ .die = fx.Defect.out_of_memory("missing work region") };
+        const bytes = alloc.alloc(u8, 0) catch return .{ .die = fx.Defect.out_of_memory("encodeVoid allocation failed") };
+        return .{ .success = .{ .items = bytes, .allocator = alloc } };
     }
     fn decodeVoid(bytes: []const u8, _: *const Env) fx.Exit(void, CodecError) {
         if (bytes.len != 0) return .{ .fail = CodecError.pure(.decode, .invalid_value) };
@@ -88,24 +132,35 @@ const Calls = struct {
         // through inspection of every replay Exit derived from that view.
         std.debug.assert(env.decoded.* == null);
         env.decoded.* = decoded.success;
-        return .{ .success = env.decoded.*.?.value.clone() };
+        const cloned = env.decoded.*.?.value.clone() catch return .{ .die = fx.Defect.out_of_memory("replay outcome clone failed") };
+        return .{ .success = cloned };
     }
 };
+
 const declared = fx.dsl.activity(.{ .name = "dsl.recorded", .version = 2, .payload = fx.JsonCodec.signed_integer, .success = fx.JsonCodec.signed_integer, .failure = fx.JsonCodec.null_value, .handler = Calls.body });
 const step = W.activity(declared, void, CodecError, .@"volatile", Calls.engine, Calls.activation, Calls.activity, Calls.payload, Calls.encode, Calls.decode);
 const program = W.run(step);
 
 fn checkRecorded(mode: Mode) !void {
     comptime if (@TypeOf(program) != fx.Effect(Output, Failure, Env)) @compileError("recorded declaration must compose as the existing exact Effect");
+    var backing: mem.StaticBacking(2, memory_plan) = .{};
+    var prep = try mem.PreparingMemory.prepareBorrowed(2, memory_plan, backing.slice());
+    var prep_io = try PrepIo.prepare(&prep, .{});
+    var io_topo = prep_io.seal();
+    defer io_topo.deinit();
+    var memory = prep.seal();
+    defer memory.release();
+
+    const work_alloc = try memory.allocator(WORK);
     var calls: usize = 0;
     var decoded: ?fx.DecodedStoredOutcome(i64, void) = null;
     defer if (decoded) |*owner| owner.deinit();
-    var env: Env = .{ .allocator = std.testing.allocator, .calls = &calls, .mode = mode, .decoded = &decoded };
-    var memory = fx.MemoryWorkflowEngine(Env, Calls.now).init(&env);
-    defer memory.deinit();
-    const engine = memory.capability();
+    var env: Env = .{ .memory = memory, .work_region = WORK, .io = io_topo, .calls = &calls, .mode = mode, .decoded = &decoded };
+    var engine_mem = fx.MemoryWorkflowEngine(Env, Calls.now).init(work_alloc, io_topo.controlIo());
+    defer engine_mem.deinit();
+    const engine = engine_mem.capability();
     env.engine = &engine;
-    var execution_key = fx.PrimaryKey.encodeDirect(&env, "dsl-workflow", &.{.{ .text = "run" }});
+    var execution_key = fx.PrimaryKey.encodeDirect(work_alloc, "dsl-workflow", &.{.{ .text = "run" }});
     defer execution_key.deinit();
     try std.testing.expect(execution_key == .success);
     const execution: fx.WorkflowTypes.ExecutionId = .{ .encoded = execution_key.success.items };
@@ -121,7 +176,7 @@ fn checkRecorded(mode: Mode) !void {
     defer activated.deinit();
     try std.testing.expect(activated == .success and activated.success == .activated);
     env.activation = activated.success.activated.activation();
-    var activity_key = fx.PrimaryKey.encodeDirect(&env, "dsl-activity", &.{.{ .text = "step" }});
+    var activity_key = fx.PrimaryKey.encodeDirect(work_alloc, "dsl-activity", &.{.{ .text = "step" }});
     defer activity_key.deinit();
     try std.testing.expect(activity_key == .success);
     env.activity = .{ .encoded = activity_key.success.items, .attempt = 1 };
@@ -170,6 +225,7 @@ fn checkOutcome(mode: Mode, value: *const ActivityExit) !void {
         .interrupted => try std.testing.expect(value.* == .interrupted),
     }
 }
+
 test "WF-04 DECL-03 named activity executes once and replays the recorded outcome through the existing workflow engine and exact Effect boundary" {
     inline for (.{ Mode.success, Mode.failure, Mode.defect, Mode.interrupted }) |mode| try checkRecorded(mode);
 }

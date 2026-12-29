@@ -1,6 +1,6 @@
 //! A completed entity pairs request, result and error codecs with its Effect
 //! handler before it can enter the compile-time registry.
-const effects = @import("../effect.zig");
+const effects = @import("../core/effect.zig");
 const entities = @import("entity.zig");
 
 /// Staged logical-entity definition. A versioned group, codecs, and typed

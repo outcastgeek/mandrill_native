@@ -1,5 +1,6 @@
 //! Named layer roles preserve the existing scoped acquisition authority.
-const effects = @import("../effect.zig");
+const effects = @import("../core/effect.zig");
+const layers_core = @import("../core/layer.zig");
 const inference = @import("inference.zig");
 const roles = @import("roles.zig");
 const ownership = @import("ownership.zig");
@@ -14,16 +15,16 @@ fn buildType(comptime supplied: anytype) type {
     }
     return Build;
 }
-pub fn from(comptime supplied: anytype) effects.Layer(buildType(supplied).Environment, buildType(supplied).Error, buildType(supplied).Success) {
+pub fn from(comptime supplied: anytype) layers_core.Layer(buildType(supplied).Environment, buildType(supplied).Error, buildType(supplied).Success) {
     const Build = buildType(supplied);
-    const Layer = effects.Layer(Build.Environment, Build.Error, Build.Success);
+    const Layer = layers_core.Layer(Build.Environment, Build.Error, Build.Success);
     if (comptime roles.has(roles.recordType(supplied), "release")) return Layer.scoped(roles.get("acquire", supplied), roles.get("release", supplied));
     return Layer.fromEffect(roles.get("acquire", supplied));
 }
 
 fn requireLayer(comptime T: type, comptime operation: []const u8) void {
     if (@typeInfo(T) != .@"struct" or !@hasDecl(T, "Service") or !@hasDecl(T, "Error") or !@hasDecl(T, "Environment")) @compileError(operation ++ " requires the existing Layer definition");
-    if (T != effects.Layer(T.Environment, T.Error, T.Service)) @compileError(operation ++ " rejects forged Layer evidence");
+    if (T != layers_core.Layer(T.Environment, T.Error, T.Service)) @compileError(operation ++ " rejects forged Layer evidence");
     if (ownership.containsOwned(T.Service)) @compileError("layer services must be borrowed dependency records or handles");
 }
 
@@ -35,7 +36,7 @@ fn mergedType(comptime Left: type, comptime Right: type, comptime supplied: anyt
     const Combined = inference.result(roles.get("combine", supplied), &.{ Left.Service, Right.Service }, "mergeLayers.combine");
     if (inference.isEffect(Combined) or inference.isExit(Combined) or @typeInfo(Combined) == .error_union) @compileError("mergeLayers.combine requires a native borrowed service value");
     if (ownership.containsOwned(Combined)) @compileError("mergeLayers cannot expose owning services without their scope owner");
-    return effects.Layer(Left.Environment, Left.Error, Combined);
+    return layers_core.Layer(Left.Environment, Left.Error, Combined);
 }
 pub fn merge(comptime left: anytype, comptime right: anytype, comptime supplied: anytype) mergedType(@TypeOf(left), @TypeOf(right), supplied) {
     return left.merge(right, roles.get("combine", supplied));
@@ -47,7 +48,7 @@ pub fn provide(comptime layer: anytype, comptime program: anytype) effects.Effec
     return layer.provideTo(program);
 }
 
-pub fn compose(comptime first: anytype, comptime second: anytype) effects.Layer(@TypeOf(first).Environment, @TypeOf(first).Error, @TypeOf(second).Service) {
+pub fn compose(comptime first: anytype, comptime second: anytype) layers_core.Layer(@TypeOf(first).Environment, @TypeOf(first).Error, @TypeOf(second).Service) {
     comptime requireLayer(@TypeOf(first), "composeLayers.first");
     comptime requireLayer(@TypeOf(second), "composeLayers.second");
     return first.provide(second);

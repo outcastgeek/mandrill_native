@@ -1,6 +1,6 @@
 //! Option is an explicit tagged representation, distinct from JSON null and
 //! from an absent record field.
-const outcomes = @import("../outcome.zig");
+const outcomes = @import("../core/outcome.zig");
 const Issue = @import("schema_issue.zig").Issue;
 const PureCodec = @import("codec.zig").PureCodec;
 

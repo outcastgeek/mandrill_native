@@ -2,11 +2,65 @@
 //! The journal is the sole path for reads/writes; callbacks are repeatable,
 //! synchronous descriptions and cannot bind arbitrary Effect or native I/O.
 const std = @import("std");
-const effects = @import("../effect.zig");
-const outcomes = @import("../outcome.zig");
-const Cancellation = @import("../internal/runtime.zig").Cancellation;
-const Waiter = @import("../internal/waiter.zig").Waiter;
+const effects = @import("../core/effect.zig");
+const outcomes = @import("../core/outcome.zig");
+const Cancellation = @import("../core/cancellation.zig").Cancellation;
+const rt = @import("../runtime/state.zig");
+const diagnostics = @import("../runtime/diagnostics.zig");
 const TransactionError = @import("transaction_error.zig").Error;
+
+/// Stack-allocated intrusive waiter linking a waiting transaction retry attempt
+/// to a domain waiter list and optional cooperative cancellation token.
+pub const Waiter = struct {
+    io: std.Io,
+    event: std.Io.Event = .unset,
+    registration: Cancellation.Registration = .{
+        .data = undefined,
+        .forward = signalOpaque,
+    },
+    previous: ?*Waiter = null,
+    next: ?*Waiter = null,
+    detached: bool = false,
+
+    fn signalOpaque(raw: *anyopaque) void {
+        const self: *Waiter = @ptrCast(@alignCast(raw));
+        self.event.set(self.io);
+    }
+
+    pub fn register(self: *Waiter, head: *?*Waiter, token: ?*const Cancellation) void {
+        self.previous = null;
+        self.next = head.*;
+        self.detached = false;
+        if (head.*) |first| first.previous = self;
+        head.* = self;
+        if (token) |tok| {
+            @constCast(tok).register(&self.registration, @ptrCast(self), signalOpaque);
+        }
+    }
+
+    pub fn remove(self: *Waiter, head: *?*Waiter) void {
+        if (self.previous) |prev| {
+            prev.next = self.next;
+        } else if (head.* == self) {
+            head.* = self.next;
+        }
+        if (self.next) |nxt| {
+            nxt.previous = self.previous;
+        }
+        self.previous = null;
+        self.next = null;
+        self.detached = true;
+    }
+
+    pub fn signalAll(head: ?*Waiter) void {
+        var current = head;
+        while (current) |waiter| {
+            const nxt = waiter.next;
+            waiter.event.set(waiter.io);
+            current = nxt;
+        }
+    }
+};
 
 /// Read the committed value without exposing mutable storage.
 /// Parameters:
@@ -138,7 +192,7 @@ pub const Domain = struct {
         pub const Fault = enum { out_of_memory, cross_domain };
         /// Committed value and revision snapshot used by observers.
         pub const Checkpoint = struct {
-            entries: std.array_list.Managed(Entry),
+            entries: std.ArrayList(Entry),
             allocator: std.mem.Allocator,
 
             /// Release resources owned by this value.
@@ -147,27 +201,27 @@ pub const Domain = struct {
             /// Returns (`void`): no value.
             pub fn deinit(self: *Checkpoint) void {
                 for (self.entries.items) |*entry| entry.deinit(self.allocator);
-                self.entries.deinit();
+                self.entries.deinit(self.allocator);
                 self.* = undefined;
             }
         };
 
         domain: *Self,
         allocator: std.mem.Allocator,
-        entries: std.array_list.Managed(Entry),
+        entries: std.ArrayList(Entry),
         fault: ?Fault = null,
 
         fn init(domain: *Self, allocator: std.mem.Allocator) Journal {
             return .{
                 .domain = domain,
                 .allocator = allocator,
-                .entries = std.array_list.Managed(Entry).init(allocator),
+                .entries = .empty,
             };
         }
 
         fn deinit(self: *Journal) void {
             for (self.entries.items) |*entry| entry.deinit(self.allocator);
-            self.entries.deinit();
+            self.entries.deinit(self.allocator);
             self.* = undefined;
         }
 
@@ -180,11 +234,11 @@ pub const Domain = struct {
         /// Returns (`error{OutOfMemory}!Checkpoint`): A `Checkpoint` on success; `OutOfMemory` if required allocation fails.
         pub fn checkpoint(self: *Journal) error{OutOfMemory}!Checkpoint {
             var saved: Checkpoint = .{
-                .entries = std.array_list.Managed(Entry).init(self.allocator),
+                .entries = .empty,
                 .allocator = self.allocator,
             };
             errdefer saved.deinit();
-            try saved.entries.ensureTotalCapacity(self.entries.items.len);
+            try saved.entries.ensureTotalCapacity(self.allocator, self.entries.items.len);
             for (self.entries.items) |*entry| {
                 const copy = try entry.clone(self.allocator);
                 saved.entries.appendAssumeCapacity(copy);
@@ -199,9 +253,9 @@ pub const Domain = struct {
         /// Returns (`void`): no value.
         pub fn restore(self: *Journal, saved: *Checkpoint) void {
             for (self.entries.items) |*entry| entry.deinit(self.allocator);
-            self.entries.deinit();
+            self.entries.deinit(self.allocator);
             self.entries = saved.entries;
-            saved.entries = std.array_list.Managed(Entry).init(saved.allocator);
+            saved.entries = .empty;
         }
 
         fn find(self: *Journal, identity: *anyopaque) ?*Entry {
@@ -233,7 +287,7 @@ pub const Domain = struct {
             snapshot.* = reference.value;
             const observed = reference.version;
             self.domain.mutex.unlock(self.domain.io);
-            self.entries.append(.{
+            self.entries.append(self.allocator, .{
                 .identity = reference,
                 .version = &reference.version,
                 .observed = observed,
@@ -337,15 +391,23 @@ pub const Domain = struct {
     active_waiters: usize = 0,
     closed: bool = false,
 
+    /// Create a transaction domain using an explicit `std.Io`.
+    pub fn initWithIo(io: std.Io) Self {
+        return .{ .io = io };
+    }
+
     /// Create a transaction domain using the caller environment.
     /// Parameters:
-    /// - `env: anytype`: Borrowed caller environment supplying allocator, I/O, and selected capabilities.
+    /// - `env: anytype`: Borrowed caller environment supplying `io` and selected capabilities.
     /// Returns (`Self`): a domain that owns its synchronized journal state.
     pub fn init(env: anytype) Self {
         const R = @typeInfo(@TypeOf(env)).pointer.child;
-        if (R == void or !@hasField(R, "io") or @FieldType(R, "io") != std.Io)
-            @compileError("transaction domain requires caller I/O in R");
-        return .{ .io = env.io };
+        comptime {
+            if (R == void or !@hasField(R, "io"))
+                @compileError("transaction domain requires caller I/O in R");
+        }
+        const svcs = rt.services(R, env);
+        return .{ .io = svcs.io.? };
     }
 
     /// Stop the capability and release its retained resources.
@@ -467,20 +529,24 @@ pub const Domain = struct {
         comptime evaluate: fn (*const Capture, *Journal) Decision(A, E),
     ) effects.Effect(A, TransactionError(E), R) {
         const Failure = TransactionError(E);
-        if (R == void or !@hasField(R, "allocator") or @FieldType(R, "allocator") != std.mem.Allocator)
-            @compileError("transaction execution requires caller allocator in R");
+        comptime {
+            if (R == void or !effects.hasMemoryCapability(R))
+                @compileError("transaction execution requires sealed R.memory");
+        }
         return effects.Effect(A, Failure, R).fromNativeCancellableBorrowed(Capture, capture, struct {
             fn run(input: *const Capture, env: *const R, token: ?*const Cancellation) outcomes.Exit(A, Failure) {
                 const domain = select_domain(env);
+                const allocator = effects.resolveWorkAllocator(R, env, rt.services(R, env)) orelse
+                    return .{ .die = outcomes.Defect.init(.invalid_configuration, diagnostics.missing_runtime_storage) };
                 while (true) {
                     if (token) |cancellation| if (cancellation.isRequested()) return .interrupted;
-                    var journal = Journal.init(domain, env.allocator);
+                    var journal = Journal.init(domain, allocator);
                     var decision = evaluate(input, &journal);
                     if (journal.fault) |fault| {
                         decision.deinit();
                         journal.deinit();
                         return switch (fault) {
-                            .out_of_memory => .{ .die = outcomes.Defect.out_of_memory },
+                            .out_of_memory => .{ .die = outcomes.Defect.out_of_memory(diagnostics.allocation_failed) },
                             .cross_domain => .{ .fail = .cross_domain },
                         };
                     }

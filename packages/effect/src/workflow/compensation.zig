@@ -2,8 +2,8 @@
 //! recorded workflow action, never an automatic rollback of an external side
 //! effect. Uncertain recordings require lookup before another attempt.
 const std = @import("std");
-const effects = @import("../effect.zig");
-const outcomes = @import("../outcome.zig");
+const effects = @import("../core/effect.zig");
+const outcomes = @import("../core/outcome.zig");
 const types = @import("workflow_types.zig");
 
 /// Stable identity for one workflow compensation sequence.
@@ -380,6 +380,7 @@ pub fn Resolution(comptime OriginalSuccess: type, comptime OriginalError: type, 
     return struct {
         /// Ownership marker read by `Exit`/`Result` cleanup helpers; this payload implements `deinit`
         /// and must be released after use.
+        pub const effect_output_owner_witness = true;
         pub const effect_owned_payload = true;
         original: outcomes.Exit(OriginalSuccess, OriginalError),
         compensation: outcomes.Exit(void, CompensationError),
@@ -468,6 +469,7 @@ pub fn Completed(comptime E: type) type {
     return struct {
         /// Ownership marker read by `Exit`/`Result` cleanup helpers; this payload implements `deinit`
         /// and must be released after use.
+        pub const effect_output_owner_witness = true;
         pub const effect_owned_payload = true;
         source: enum { executed, replayed },
         exit: outcomes.Exit(void, E),
@@ -505,6 +507,7 @@ pub fn PendingStep(comptime E: type) type {
         const Self = @This();
         /// Ownership marker read by `Exit`/`Result` cleanup helpers; this payload implements `deinit`
         /// and must be released after use.
+        pub const effect_output_owner_witness = true;
         pub const effect_owned_payload = true;
         none,
         completed: struct { ordinal: u64, outcome: Completed(E) },
@@ -704,6 +707,7 @@ pub fn runRecorded(
     const Capture = struct {
         /// Ownership marker read by `Exit`/`Result` cleanup helpers; this payload implements `deinit`
         /// and must be released after use.
+        pub const effect_output_owner_witness = true;
         pub const effect_owned_payload = true;
         exit: outcomes.Exit(void, E),
         encoded: Encoded,
@@ -754,20 +758,17 @@ pub fn runRecorded(
             var owned = record;
             const decoded = decode_exit(owned.encoded_exit.items, env);
             owned.deinit();
-            const mapped = outcomes.mapError(Failure, decoded, env.allocator, codecError);
+            const mapped = outcomes.mapError(outcomes.Exit(void, E), CodecError, Failure, decoded, codecError);
             return switch (mapped) {
                 .success => |exit| Out.fromOwnedSuccess(env, .{ .source = .replayed, .exit = exit }),
-                else => Out.fromOwnedOutcome(env, outcomes.castFailure(Completed(E), mapped)),
+                else => Out.fromOwnedOutcome(env, effects.recastFailureExit(Completed(E), Failure, mapped)),
             };
         }
 
         fn committed(captured: *const Capture, status: Recording, env: *const R) Out {
             return switch (status) {
                 .recorded, .already_recorded => blk: {
-                    const copy = captured.exit.clone();
-                    if (copy == .die and copy.die.kind == .out_of_memory and
-                        !(captured.exit == .die and captured.exit.die.kind == .out_of_memory))
-                        break :blk Out.die(outcomes.Defect.out_of_memory);
+                    const copy = captured.exit.clone() catch break :blk Out.die(outcomes.Defect.out_of_memory("out of memory"));
                     break :blk Out.fromOwnedSuccess(env, .{ .source = .executed, .exit = copy });
                 },
                 .conflicting_outcome => Out.fromOwnedOutcome(env, .{ .fail = .conflicting_outcome }),
@@ -783,8 +784,8 @@ pub fn runRecorded(
                 .success => |bytes| bytes,
                 else => {
                     owned.deinit();
-                    const mapped = outcomes.mapError(Failure, outcomes.castFailure(Encoded, encoded_result), env.allocator, codecError);
-                    return Out.fromOwnedOutcome(env, outcomes.castFailure(Completed(E), mapped));
+                    const mapped = outcomes.mapError(Completed(E), CodecError, Failure, effects.recastFailureExit(Completed(E), CodecError, encoded_result), codecError);
+                    return Out.fromOwnedOutcome(env, mapped);
                 },
             };
             const capture: Capture = .{ .exit = owned, .encoded = encoded };
@@ -799,7 +800,7 @@ pub fn runRecorded(
             var running = program;
             var settled = running.materializeOwned(env);
             var aligned = settled.mapErrorOwned(env, impossible);
-            return aligned.flatMapOwned(env, executed);
+            return aligned.flatMapOwned(env, Completed(E), executed);
         }
 
         fn registered(status: Registration, env: *const R) Out {
@@ -814,7 +815,7 @@ pub fn runRecorded(
             const store = select_journal(env);
             var reading = store.vtable.lookup(store.userdata, env, attempt);
             var mapped = reading.mapErrorOwned(env, journalError);
-            return mapped.flatMapOwned(env, loaded);
+            return mapped.flatMapOwned(env, Completed(E), loaded);
         }
     };
     return Out.deferEffect(struct {
@@ -825,7 +826,7 @@ pub fn runRecorded(
             const store = select_journal(env);
             var registering = store.vtable.register(store.userdata, env, attempt.identity);
             var mapped = registering.mapErrorOwned(env, Adapter.journalError);
-            return mapped.flatMapOwned(env, Adapter.registered);
+            return mapped.flatMapOwned(env, Completed(E), Adapter.registered);
         }
     }.start);
 }

@@ -1,14 +1,18 @@
 //! Bounded correlation registry for a transport-neutral RPC session. A single
 //! session receiver can deliver owned response envelopes to concurrent calls.
 const std = @import("std");
-const outcomes = @import("../../outcome.zig");
-const effects = @import("../../effect.zig");
-const primitives = @import("../../primitives.zig");
+const outcomes = @import("../../core/outcome.zig");
+const effects = @import("../../core/effect.zig");
+const deferred_mod = @import("../../primitives/deferred.zig");
+const queue_mod = @import("../../primitives/queue.zig");
 const envelope = @import("../envelope.zig");
 const framing = @import("../framing.zig");
 const transport = @import("../session.zig");
 const Protocol = @import("../rpc_error.zig").Protocol;
-const Cancellation = @import("../../internal/runtime.zig").Cancellation;
+const Cancellation = @import("../../core/cancellation.zig").Cancellation;
+const io_types = @import("../../io/types.zig");
+const rt = @import("../../runtime/state.zig");
+const diagnostics = @import("../../runtime/diagnostics.zig");
 
 /// Session failure for closure, exhausted capacity, correlation conflict, or unexpected reply.
 pub const Error = enum { closed, capacity_exhausted, correlation_conflict, unexpected_response };
@@ -76,7 +80,7 @@ pub fn Registry(comptime R: type) type {
             operation: []u8,
             version: envelope.Version,
             allocator: std.mem.Allocator,
-            response: primitives.Deferred(envelope.Envelope, Error),
+            response: deferred_mod.Deferred(envelope.Envelope, Error),
 
             /// Wait for the response paired with this RPC correlation.
             /// Parameters:
@@ -100,22 +104,20 @@ pub fn Registry(comptime R: type) type {
         pending: std.AutoHashMap(envelope.Correlation, *Pending),
         closed: bool = false,
 
-        /// Create a unary RPC session with an explicit in-flight call bound.
-        /// Parameters:
-        /// - `env: *const R`: Borrowed caller environment supplying allocator, I/O, and selected
-        ///   capabilities.
-        /// - `max_inflight: usize`: maximum simultaneously pending calls.
-        /// Returns (`outcomes.Exit(Self, Error)`): Carries `Self` on `.success` or `Error` on `.fail`; `.die`, `.interrupt`, and `.cleanup` preserve other terminal causes.
-        pub fn init(env: *const R, max_inflight: usize) outcomes.Exit(Self, Error) {
-            if (!@hasField(R, "allocator") or @FieldType(R, "allocator") != std.mem.Allocator or
-                !@hasField(R, "io") or @FieldType(R, "io") != std.Io)
-                @compileError("RPC session registry requires allocator and io in R");
+        /// Create a unary RPC session with an explicit regional allocator (drawn from `R.memory`)
+        /// and in-flight call bound.
+        pub fn init(env: *const R, allocator: std.mem.Allocator, max_inflight: usize) outcomes.Exit(Self, Error) {
+            if (@hasField(R, "allocator"))
+                @compileError(diagnostics.allocator_removed);
+            if (!@hasField(R, "io"))
+                @compileError(diagnostics.io_field);
             if (max_inflight == 0) return .{ .fail = .capacity_exhausted };
+            const svcs = rt.services(R, env);
             return .{ .success = .{
-                .allocator = env.allocator,
-                .io = env.io,
+                .allocator = allocator,
+                .io = svcs.io.?,
                 .max_inflight = max_inflight,
-                .pending = std.AutoHashMap(envelope.Correlation, *Pending).init(env.allocator),
+                .pending = std.AutoHashMap(envelope.Correlation, *Pending).init(allocator),
             } };
         }
 
@@ -128,10 +130,10 @@ pub fn Registry(comptime R: type) type {
         /// Returns (`outcomes.Exit(*Pending, Error)`): Carries `*Pending` on `.success` or `Error` on `.fail`; `.die`, `.interrupt`, and `.cleanup` preserve other terminal causes.
         pub fn register(self: *Self, correlation: envelope.Correlation, operation: []const u8, version: envelope.Version) outcomes.Exit(*Pending, Error) {
             if (operation.len == 0 or !std.unicode.utf8ValidateSlice(operation)) return .{ .fail = .unexpected_response };
-            const name = self.allocator.dupe(u8, operation) catch return .{ .die = outcomes.Defect.out_of_memory };
+            const name = self.allocator.dupe(u8, operation) catch return .{ .die = outcomes.Defect.out_of_memory(diagnostics.allocation_failed) };
             var retain_name = false;
             defer if (!retain_name) self.allocator.free(name);
-            const slot = self.allocator.create(Pending) catch return .{ .die = outcomes.Defect.out_of_memory };
+            const slot = self.allocator.create(Pending) catch return .{ .die = outcomes.Defect.out_of_memory(diagnostics.allocation_failed) };
             var retain_slot = false;
             defer if (!retain_slot) self.allocator.destroy(slot);
             slot.* = .{ .correlation = correlation, .operation = name, .version = version, .allocator = self.allocator, .response = .{ .io = self.io } };
@@ -141,7 +143,7 @@ pub fn Registry(comptime R: type) type {
             if (self.closed) return .{ .fail = .closed };
             if (self.pending.contains(correlation)) return .{ .fail = .correlation_conflict };
             if (self.pending.count() >= self.max_inflight) return .{ .fail = .capacity_exhausted };
-            self.pending.put(correlation, slot) catch return .{ .die = outcomes.Defect.out_of_memory };
+            self.pending.put(correlation, slot) catch return .{ .die = outcomes.Defect.out_of_memory(diagnostics.allocation_failed) };
             retain_name = true;
             retain_slot = true;
             return .{ .success = slot };
@@ -280,15 +282,17 @@ pub fn receiveOne(
                         .frame => |frame| blk: {
                             var owned = frame;
                             defer owned.deinit();
+                            const alloc = effects.resolveWorkAllocator(R, supplied, .{}) orelse
+                                break :blk Out.die(outcomes.Defect.out_of_memory(diagnostics.missing_runtime_storage));
                             const payload = switch (framing.inspectOne(owned.items, capture.policy.frame_limits)) {
                                 .ok => |bytes| bytes,
                                 .err => |problem| break :blk Out.fromOwnedOutcome(supplied, .{ .fail = .{ .protocol = problem } }),
                             };
-                            const decoded = envelope.decode(supplied.allocator, payload, capture.policy.envelope_limits);
+                            const decoded = envelope.decode(alloc, payload, capture.policy.envelope_limits);
                             const message = switch (decoded) {
                                 .success => |item| item,
                                 else => {
-                                    const mapped = outcomes.mapError(Failure, outcomes.castFailure(Delivery, decoded), supplied.allocator, struct {
+                                    const mapped = outcomes.mapError(Failure, outcomes.castFailure(Delivery, decoded), alloc, struct {
                                         fn map(problem: Protocol) Failure {
                                             return .{ .protocol = problem };
                                         }
@@ -311,9 +315,10 @@ pub fn receiveOne(
 /// Parameters:
 /// - `R: comptime type`: Caller-defined environment type that supplies dependencies and runtime capabilities when work executes.
 /// Returns (`type`): bounded registry for pending streaming responses and their frames.
-pub fn StreamRegistry(comptime R: type) type {
+pub fn StreamRegistry(comptime R: type, comptime domain: io_types.IoDomainId) type {
     return struct {
         const Self = @This();
+        pub const io_domain: io_types.IoDomainId = domain;
         /// `StreamError` cases: `closed`, `capacity_exhausted`, `correlation_conflict`,
         /// `unexpected_response`, `stream_sequence`, `pending_full`, `concurrent_pull`.
         pub const StreamError = enum {
@@ -331,19 +336,16 @@ pub fn StreamRegistry(comptime R: type) type {
             operation: []u8,
             version: envelope.Version,
             allocator: std.mem.Allocator,
-            queue: primitives.Queue(envelope.Envelope),
+            queue: queue_mod.Queue(envelope.Envelope, domain),
             expected: envelope.Sequence = 0,
             terminal: bool = false,
             pulling: std.atomic.Value(bool) = .init(false),
 
-            fn queueFailure(_: primitives.QueueError) StreamError {
+            fn queueFailure(_: queue_mod.QueueError) StreamError {
                 return .closed;
             }
 
             /// Take one item or permit from the selected capability.
-            /// Parameters:
-            /// - `self: *Pending`: Mutable borrowed receiver; this method may change or invalidate its state, as specified in the operation contract.
-            /// Returns (`effects.Effect(envelope.Envelope, StreamError, R)`): next pending streaming response frame.
             pub fn take(self: *Pending) effects.Effect(envelope.Envelope, StreamError, R) {
                 return effects.Effect(envelope.Envelope, StreamError, R).fromNativeCancellableBorrowed(Pending, self, struct {
                     fn run(borrowed: *const Pending, _: *const R, token: ?*const Cancellation) outcomes.Exit(envelope.Envelope, StreamError) {
@@ -351,15 +353,19 @@ pub fn StreamRegistry(comptime R: type) type {
                         if (pending.pulling.cmpxchgStrong(false, true, .acq_rel, .acquire) != null)
                             return .{ .fail = .concurrent_pull };
                         defer pending.pulling.store(false, .release);
-                        const taken = pending.queue.takeToken(token);
-                        return outcomes.mapError(StreamError, taken, pending.allocator, queueFailure);
+                        const item = pending.queue.take(token) catch |err| switch (err) {
+                            error.Closed => return if (token != null and token.?.isRequested()) .interrupted else .{ .fail = .closed },
+                            error.Shutdown, error.Empty, error.Full => return .{ .fail = .closed },
+                            else => return .{ .die = outcomes.Defect.out_of_memory(diagnostics.allocation_failed) },
+                        };
+                        return .{ .success = item };
                     }
                 }.run);
             }
 
             fn deinit(self: *Pending) void {
                 self.queue.shutdown(false);
-                self.queue.deinit();
+                self.queue.deinit(self.allocator);
                 self.allocator.free(self.operation);
                 self.allocator.destroy(self);
             }
@@ -373,57 +379,44 @@ pub fn StreamRegistry(comptime R: type) type {
         pending: std.AutoHashMap(envelope.Correlation, *Pending),
         closed: bool = false,
 
-        /// Create a stream RPC session with in-flight and pending bounds.
-        /// Parameters:
-        /// - `env: *const R`: Borrowed caller environment supplying allocator, I/O, and selected
-        ///   capabilities.
-        /// - `max_inflight: usize`: maximum simultaneously pending calls.
-        /// - `pending_capacity: usize`: maximum buffered frames for pending stream calls.
-        /// Returns (`outcomes.Exit(Self, StreamError)`): Carries `Self` on `.success` or `StreamError` on `.fail`; `.die`, `.interrupt`, and `.cleanup` preserve other terminal causes.
-        pub fn init(env: *const R, max_inflight: usize, pending_capacity: usize) outcomes.Exit(Self, StreamError) {
-            if (!@hasField(R, "allocator") or @FieldType(R, "allocator") != std.mem.Allocator or
-                !@hasField(R, "io") or @FieldType(R, "io") != std.Io)
-                @compileError("RPC stream registry requires allocator and io in R");
+        /// Create a stream RPC session with an explicit regional allocator (drawn from `R.memory`),
+        /// in-flight bound, and pending frame capacity.
+        pub fn init(env: *const R, allocator: std.mem.Allocator, max_inflight: usize, pending_capacity: usize) outcomes.Exit(Self, StreamError) {
+            comptime {
+                if (@hasField(R, "allocator"))
+                    @compileError(diagnostics.allocator_removed);
+                effects.requireWorkMemory(R, "rpc.StreamRegistry.init");
+                if (!@hasField(R, "io"))
+                    @compileError(diagnostics.io_field);
+            }
             if (max_inflight == 0 or pending_capacity == 0) return .{ .fail = .capacity_exhausted };
-            return .{ .success = .{ .allocator = env.allocator, .io = env.io, .max_inflight = max_inflight, .pending_capacity = pending_capacity, .pending = std.AutoHashMap(envelope.Correlation, *Pending).init(env.allocator) } };
+            const svcs = rt.services(R, env);
+            return .{ .success = .{ .allocator = allocator, .io = svcs.io.?, .max_inflight = max_inflight, .pending_capacity = pending_capacity, .pending = std.AutoHashMap(envelope.Correlation, *Pending).init(allocator) } };
         }
 
         /// Register a definition or subscription with its owner.
-        /// Parameters:
-        /// - `self: *Self`: Mutable borrowed receiver; this method may change or invalidate its state, as specified in the operation contract.
-        /// - `correlation: envelope.Correlation`: Identifier pairing a request with its response.
-        /// - `operation: []const u8`: Typed operation definition selected for this call.
-        /// - `version: envelope.Version`: Stable version used to reject incompatible encoded or replayed data.
-        /// Returns (`outcomes.Exit(*Pending, StreamError)`): Carries `*Pending` on `.success` or `StreamError` on `.fail`; `.die`, `.interrupt`, and `.cleanup` preserve other terminal causes.
         pub fn register(self: *Self, correlation: envelope.Correlation, operation: []const u8, version: envelope.Version) outcomes.Exit(*Pending, StreamError) {
             if (operation.len == 0 or !std.unicode.utf8ValidateSlice(operation))
                 return .{ .fail = .unexpected_response };
-            const name = self.allocator.dupe(u8, operation) catch return .{ .die = outcomes.Defect.out_of_memory };
+            const name = self.allocator.dupe(u8, operation) catch return .{ .die = outcomes.Defect.out_of_memory(diagnostics.allocation_failed) };
             var retain_name = false;
             defer if (!retain_name) self.allocator.free(name);
-            const slot = self.allocator.create(Pending) catch return .{ .die = outcomes.Defect.out_of_memory };
+            const slot = self.allocator.create(Pending) catch return .{ .die = outcomes.Defect.out_of_memory(diagnostics.allocation_failed) };
             var retain_slot = false;
             defer if (!retain_slot) self.allocator.destroy(slot);
-            const provider = struct { allocator: std.mem.Allocator, io: std.Io }{ .allocator = self.allocator, .io = self.io };
-            const created = primitives.Queue(envelope.Envelope).init(&provider, self.pending_capacity);
-            const queue = switch (created) {
-                .success => |value| value,
-                .fail => return .{ .fail = .capacity_exhausted },
-                else => return outcomes.mapError(StreamError, outcomes.castFailure(*Pending, created), self.allocator, struct {
-                    fn map(_: primitives.QueueError) StreamError {
-                        return .capacity_exhausted;
-                    }
-                }.map),
+            const queue = queue_mod.Queue(envelope.Envelope, domain).prepare(self.allocator, self.io, self.pending_capacity, self.pending_capacity) catch |err| switch (err) {
+                error.InvalidLayout, error.BudgetExceeded, error.CollectionReservationFailed, error.CapacityExceeded => return .{ .fail = .capacity_exhausted },
+                else => return .{ .die = outcomes.Defect.out_of_memory(diagnostics.allocation_failed) },
             };
             slot.* = .{ .correlation = correlation, .operation = name, .version = version, .allocator = self.allocator, .queue = queue };
             var retain_queue = false;
-            defer if (!retain_queue) slot.queue.deinit();
+            defer if (!retain_queue) slot.queue.deinit(self.allocator);
             self.mutex.lockUncancelable(self.io);
             defer self.mutex.unlock(self.io);
             if (self.closed) return .{ .fail = .closed };
             if (self.pending.contains(correlation)) return .{ .fail = .correlation_conflict };
             if (self.pending.count() >= self.max_inflight) return .{ .fail = .capacity_exhausted };
-            self.pending.put(correlation, slot) catch return .{ .die = outcomes.Defect.out_of_memory };
+            self.pending.put(correlation, slot) catch return .{ .die = outcomes.Defect.out_of_memory(diagnostics.allocation_failed) };
             retain_name = true;
             retain_slot = true;
             retain_queue = true;
@@ -475,28 +468,13 @@ pub fn StreamRegistry(comptime R: type) type {
                     return .{ .fail = .stream_sequence };
                 },
             }
-            const offered = slot.queue.tryOfferOwned(&owned);
-            switch (offered) {
-                .success => |state| switch (state) {
-                    .accepted => {},
-                    .full => {
-                        owned.deinit();
-                        return .{ .fail = .pending_full };
-                    },
-                    .closed => {
-                        owned.deinit();
-                        return .{ .fail = .closed };
-                    },
-                },
-                else => {
-                    owned.deinit();
-                    return outcomes.mapError(StreamError, outcomes.castFailure(Delivery, offered), self.allocator, struct {
-                        fn map(_: primitives.QueueError) StreamError {
-                            return .closed;
-                        }
-                    }.map);
-                },
-            }
+            slot.queue.tryOffer(owned) catch |err| {
+                owned.deinit();
+                return switch (err) {
+                    error.Full => .{ .fail = .pending_full },
+                    error.Shutdown, error.Closed, error.Empty => .{ .fail = .closed },
+                };
+            };
             if (terminal) slot.terminal = true else slot.expected += 1;
             return .{ .success = .accepted };
         }
@@ -572,17 +550,32 @@ pub fn StreamRegistry(comptime R: type) type {
 /// - `select_policy: comptime fn (*const R) transport.Policy`: Compile-time typed selector from the current environment; its result must
 ///   remain valid through use.
 /// Returns (`effects.Effect(Delivery, ReceiveError(ProviderError), R)`): one framed response dispatched to its pending stream owner.
+pub fn streamDomainOfSelector(comptime R: type, comptime select_registry: anytype, comptime op: []const u8) io_types.IoDomainId {
+    const Ret = effects.unaryResult(select_registry, *const R, op);
+    const p = switch (@typeInfo(Ret)) {
+        .pointer => |info| info,
+        else => @compileError(op ++ " stream registry selector must return *StreamRegistry(R, domain)"),
+    };
+    if (p.size != .one or p.attrs.@"const") @compileError(op ++ " stream registry selector must return mutable *StreamRegistry(R, domain)");
+    const Child = p.child;
+    if (@typeInfo(Child) != .@"struct" or !@hasDecl(Child, "io_domain") or Child != StreamRegistry(R, Child.io_domain)) {
+        @compileError(op ++ " stream registry selector must return canonical *StreamRegistry(R, domain)");
+    }
+    return Child.io_domain;
+}
+
 pub fn receiveStreamOne(
     comptime R: type,
     comptime ProviderError: type,
     comptime select_session: fn (*const R) *const transport.Session(R, ProviderError),
-    comptime select_registry: fn (*const R) *StreamRegistry(R),
+    comptime select_registry: anytype,
     comptime select_policy: fn (*const R) transport.Policy,
 ) effects.Effect(Delivery, ReceiveError(ProviderError), R) {
+    const domain = comptime streamDomainOfSelector(R, select_registry, "rpc.receiveStreamOne");
     const Session = transport.Session(R, ProviderError);
     const Failure = ReceiveError(ProviderError);
     const Out = effects.Effect(Delivery, Failure, R);
-    const StreamRegistryType = StreamRegistry(R);
+    const StreamRegistryType = StreamRegistry(R, domain);
     const Capture = struct { registry: *StreamRegistryType, policy: transport.Policy };
     return Out.deferEffect(struct {
         fn start(env: *const R) Out {
@@ -605,15 +598,17 @@ pub fn receiveStreamOne(
                         .frame => |frame| blk: {
                             var owned = frame;
                             defer owned.deinit();
+                            const alloc = effects.resolveWorkAllocator(R, supplied, .{}) orelse
+                                break :blk Out.die(outcomes.Defect.out_of_memory(diagnostics.missing_runtime_storage));
                             const payload = switch (framing.inspectOne(owned.items, capture.policy.frame_limits)) {
                                 .ok => |bytes| bytes,
                                 .err => |problem| break :blk Out.fromOwnedOutcome(supplied, .{ .fail = .{ .protocol = problem } }),
                             };
-                            const decoded = envelope.decode(supplied.allocator, payload, capture.policy.envelope_limits);
+                            const decoded = envelope.decode(alloc, payload, capture.policy.envelope_limits);
                             const message = switch (decoded) {
                                 .success => |item| item,
                                 else => {
-                                    const mapped = outcomes.mapError(Failure, outcomes.castFailure(Delivery, decoded), supplied.allocator, struct {
+                                    const mapped = outcomes.mapError(Failure, outcomes.castFailure(Delivery, decoded), alloc, struct {
                                         fn map(problem: Protocol) Failure {
                                             return .{ .protocol = problem };
                                         }
@@ -622,8 +617,8 @@ pub fn receiveStreamOne(
                                 },
                             };
                             const delivered = capture.registry.deliver(message);
-                            const mapped = outcomes.mapError(Failure, delivered, supplied.allocator, struct {
-                                fn map(problem: Registry.StreamError) Failure {
+                            const mapped = outcomes.mapError(Failure, delivered, alloc, struct {
+                                fn map(problem: StreamRegistryType.StreamError) Failure {
                                     return switch (problem) {
                                         .closed => .{ .session = .disconnected },
                                         .capacity_exhausted => .{ .session = .capacity_exhausted },
@@ -662,15 +657,16 @@ pub fn receiveAnyOne(
     comptime ProviderError: type,
     comptime select_session: fn (*const R) *const transport.Session(R, ProviderError),
     comptime select_unary: fn (*const R) *Registry(R),
-    comptime select_stream: fn (*const R) *StreamRegistry(R),
+    comptime select_stream: anytype,
     comptime select_policy: fn (*const R) transport.Policy,
 ) effects.Effect(Delivery, ReceiveError(ProviderError), R) {
+    const domain = comptime streamDomainOfSelector(R, select_stream, "rpc.receiveAnyOne");
     const Session = transport.Session(R, ProviderError);
     const Failure = ReceiveError(ProviderError);
     const Out = effects.Effect(Delivery, Failure, R);
     const Capture = struct {
         unary: *Registry(R),
-        stream: *StreamRegistry(R),
+        stream: *StreamRegistry(R, domain),
         policy: transport.Policy,
     };
     return Out.deferEffect(struct {
@@ -696,14 +692,16 @@ pub fn receiveAnyOne(
                         .frame => |frame| blk: {
                             var owned = frame;
                             defer owned.deinit();
+                            const alloc = effects.resolveWorkAllocator(R, supplied, .{}) orelse
+                                break :blk Out.die(outcomes.Defect.out_of_memory(diagnostics.missing_runtime_storage));
                             const payload = switch (framing.inspectOne(owned.items, targets.policy.frame_limits)) {
                                 .ok => |bytes| bytes,
                                 .err => |problem| break :blk Out.fromOwnedOutcome(supplied, .{ .fail = .{ .protocol = problem } }),
                             };
-                            const decoded = envelope.decode(supplied.allocator, payload, targets.policy.envelope_limits);
+                            const decoded = envelope.decode(alloc, payload, targets.policy.envelope_limits);
                             const message = switch (decoded) {
                                 .success => |item| item,
-                                else => break :blk Out.fromOwnedOutcome(supplied, outcomes.mapError(Failure, outcomes.castFailure(Delivery, decoded), supplied.allocator, struct {
+                                else => break :blk Out.fromOwnedOutcome(supplied, outcomes.mapError(Failure, outcomes.castFailure(Delivery, decoded), alloc, struct {
                                     fn toFailure(problem: Protocol) Failure {
                                         return .{ .protocol = problem };
                                     }
@@ -719,7 +717,7 @@ pub fn receiveAnyOne(
                             if (unary) break :blk Out.fromOwnedSuccess(supplied, targets.unary.deliver(message));
                             if (stream) {
                                 const delivered = targets.stream.deliver(message);
-                                break :blk Out.fromOwnedOutcome(supplied, outcomes.mapError(Failure, delivered, supplied.allocator, struct {
+                                break :blk Out.fromOwnedOutcome(supplied, outcomes.mapError(Failure, delivered, alloc, struct {
                                     fn toFailure(problem: StreamRegistry(R).StreamError) Failure {
                                         return switch (problem) {
                                             .closed => .{ .session = .disconnected },

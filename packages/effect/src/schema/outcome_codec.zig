@@ -3,7 +3,8 @@
 //! defect diagnostics, interruption and ordered cleanup failures. It never
 //! persists process pointers, functions, scopes or live runtime objects.
 const std = @import("std");
-const outcomes = @import("../outcome.zig");
+const outcomes = @import("../core/outcome.zig");
+const structural = @import("internal/structural.zig");
 const Issue = @import("schema_issue.zig").Issue;
 
 /// Owned bytes buffer paired with its allocator; release it with `deinit`.
@@ -39,6 +40,7 @@ const DefectTag = enum(u8) {
     native_failure = 3,
     provider_unavailable = 4,
     invalid_configuration = 5,
+    cleanup_overflow = 6,
 };
 
 /// Serializable defect kind and message preserved across outcome encoding.
@@ -233,6 +235,7 @@ const Writer = struct {
             .native_failure => .native_failure,
             .provider_unavailable => .provider_unavailable,
             .invalid_configuration => .invalid_configuration,
+            .cleanup_overflow => .cleanup_overflow,
         };
         try self.byte(@backingInt(tag));
         try self.payload(value.diagnostic.items);
@@ -314,6 +317,7 @@ const Reader = struct {
             .native_failure => .native_failure,
             .provider_unavailable => .provider_unavailable,
             .invalid_configuration => .invalid_configuration,
+            .cleanup_overflow => .cleanup_overflow,
         };
         return .{ .kind = kind, .diagnostic = try self.payload() };
     }
@@ -341,7 +345,7 @@ const Reader = struct {
 
 fn formatFailure(env: anytype, problem: FormatError, direction: @import("schema_issue.zig").Direction) outcomes.Exit(StoredExit, Issue) {
     return switch (problem) {
-        error.OutOfMemory => .{ .die = outcomes.Defect.out_of_memory },
+        error.OutOfMemory => .{ .die = outcomes.Defect.out_of_memory("outcome_codec allocation failed") },
         error.TooLarge => .{ .fail = Issue.init(env, direction, .size_limit) },
         error.IncompatibleVersion => .{ .fail = Issue.init(env, direction, .incompatible_version) },
         error.Invalid => .{ .fail = Issue.init(env, direction, .invalid_value) },
@@ -350,16 +354,17 @@ fn formatFailure(env: anytype, problem: FormatError, direction: @import("schema_
 
 /// Encode a value into its wire representation.
 /// Parameters:
-/// - `env: anytype`: Borrowed caller environment supplying allocator, I/O, and selected capabilities.
+/// - `env: anytype`: Borrowed caller environment supplying sealed `memory` and `work_region`.
 /// - `stored: *const StoredExit`: Borrowed stored Exit consulted during replay.
 /// - `limits: Limits`: Caller-selected, validated behavior or resource bounds; no hidden default is
 ///   installed.
 /// Returns (`outcomes.Exit(Bytes, Issue)`): Carries `Bytes` on `.success` or `Issue` on `.fail`; `.die`, `.interrupt`, and `.cleanup` preserve other terminal causes.
 pub fn encode(env: anytype, stored: *const StoredExit, limits: Limits) outcomes.Exit(Bytes, Issue) {
+    const alloc = structural.workAllocator(env) orelse return .{ .die = outcomes.Defect.out_of_memory("outcome_codec.encode requires R.memory and work_region") };
     if (!limits.valid() or !stored.valid() or stored.cleanup.items.len > limits.max_cleanup_records or
         stored.cleanup.items.len > std.math.maxInt(u32))
         return .{ .fail = Issue.init(env, .encode, .invalid_value) };
-    var writer = Writer.init(env.allocator, limits);
+    var writer = Writer.init(alloc, limits);
     defer writer.bytes.deinit();
     const failure: ?FormatError = blk: {
         writer.unsigned(u16, @backingInt(Version.first)) catch |problem| break :blk problem;
@@ -369,25 +374,26 @@ pub fn encode(env: anytype, stored: *const StoredExit, limits: Limits) outcomes.
         break :blk null;
     };
     if (failure) |problem| return switch (problem) {
-        error.OutOfMemory => .{ .die = outcomes.Defect.out_of_memory },
+        error.OutOfMemory => .{ .die = outcomes.Defect.out_of_memory("outcome_codec.encode allocation failed") },
         error.TooLarge => .{ .fail = Issue.init(env, .encode, .size_limit) },
         else => .{ .fail = Issue.init(env, .encode, .invalid_value) },
     };
-    const owned = env.allocator.dupe(u8, writer.bytes.items) catch return .{ .die = outcomes.Defect.out_of_memory };
-    return .{ .success = .{ .items = owned, .allocator = env.allocator } };
+    const owned = alloc.dupe(u8, writer.bytes.items) catch return .{ .die = outcomes.Defect.out_of_memory("outcome_codec.encode output allocation failed") };
+    return .{ .success = .{ .items = owned, .allocator = alloc } };
 }
 
 /// Decode a value from its wire representation.
 /// Parameters:
-/// - `env: anytype`: Borrowed caller environment supplying allocator, I/O, and selected capabilities.
+/// - `env: anytype`: Borrowed caller environment supplying sealed `memory` and `work_region`.
 /// - `encoded: []const u8`: Borrowed input; keep its owner alive until the operation has copied or joined it.
 /// - `limits: Limits`: Caller-selected, validated behavior or resource bounds; no hidden default is
 ///   installed.
 /// Returns (`outcomes.Exit(StoredExit, Issue)`): Carries `StoredExit` on `.success` or `Issue` on `.fail`; `.die`, `.interrupt`, and `.cleanup` preserve other terminal causes.
 pub fn decode(env: anytype, encoded: []const u8, limits: Limits) outcomes.Exit(StoredExit, Issue) {
+    const alloc = structural.workAllocator(env) orelse return .{ .die = outcomes.Defect.out_of_memory("outcome_codec.decode requires R.memory and work_region") };
     if (!limits.valid()) return .{ .fail = Issue.init(env, .decode, .invalid_value) };
     if (encoded.len > limits.max_total_bytes) return .{ .fail = Issue.init(env, .decode, .size_limit) };
-    var reader: Reader = .{ .allocator = env.allocator, .source = encoded, .limits = limits };
+    var reader: Reader = .{ .allocator = alloc, .source = encoded, .limits = limits };
     const wire_version = reader.unsigned(u16) catch |problem| return formatFailure(env, problem, .decode);
     if (wire_version != @backingInt(Version.first)) return formatFailure(env, error.IncompatibleVersion, .decode);
     var primary = reader.primary() catch |problem| return formatFailure(env, problem, .decode);
@@ -395,19 +401,19 @@ pub fn decode(env: anytype, encoded: []const u8, limits: Limits) outcomes.Exit(S
     defer if (!keep_primary) primary.deinit();
     const cleanup_count = reader.unsigned(u32) catch |problem| return formatFailure(env, problem, .decode);
     if (cleanup_count > limits.max_cleanup_records) return formatFailure(env, error.TooLarge, .decode);
-    const cleanup = env.allocator.alloc(Cleanup, cleanup_count) catch return formatFailure(env, error.OutOfMemory, .decode);
+    const cleanup = alloc.alloc(Cleanup, cleanup_count) catch return formatFailure(env, error.OutOfMemory, .decode);
     var initialized: usize = 0;
     var keep_cleanup = false;
     defer if (!keep_cleanup) {
         for (cleanup[0..initialized]) |*entry| entry.deinit();
-        env.allocator.free(cleanup);
+        alloc.free(cleanup);
     };
     for (cleanup) |*entry| {
         entry.* = reader.cleanup() catch |problem| return formatFailure(env, problem, .decode);
         initialized += 1;
     }
     if (reader.offset != reader.source.len) return formatFailure(env, error.Invalid, .decode);
-    const stored: StoredExit = .{ .primary = primary, .cleanup = .{ .items = cleanup, .allocator = env.allocator } };
+    const stored: StoredExit = .{ .primary = primary, .cleanup = .{ .items = cleanup, .allocator = alloc } };
     if (!stored.valid()) return formatFailure(env, error.Invalid, .decode);
     keep_primary = true;
     keep_cleanup = true;

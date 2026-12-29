@@ -2,7 +2,7 @@
 //! remains distinct from the request codec/version fingerprint and any local
 //! hash used by an implementation for indexing.
 const std = @import("std");
-const keys = @import("primary_key.zig");
+const keys = @import("services/primary_key.zig");
 
 /// Define a typed request from three codec types. This is a structural
 /// comptime interface: each codec must expose `Decoded`, or compilation fails.

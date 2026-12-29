@@ -1,13 +1,14 @@
 //! Named RPC declarations lower to the existing completed staged builders.
-const effects = @import("../effect.zig");
+const effects = @import("../core/effect.zig");
+const core_stream = @import("../core/stream.zig");
 const protocol = @import("../rpc/protocol.zig");
 const builder = @import("../rpc/protocol_builder.zig");
 const codec_contract = @import("../schema/internal/codec_contract.zig");
 const roles = @import("roles.zig");
 const inference = @import("inference.zig");
-const std = @import("std");
-const rt = @import("../internal/runtime.zig");
-const outcomes = @import("../outcome.zig");
+const rt = @import("../runtime/state.zig");
+const diagnostics = @import("../runtime/diagnostics.zig");
+const outcomes = @import("../core/outcome.zig");
 const ownership = @import("ownership.zig");
 const declarations = @import("declarations.zig");
 const captured_handlers = @import("../rpc/captured_handler.zig");
@@ -57,7 +58,7 @@ fn Definition(comptime supplied: anytype, comptime is_stream: bool) type {
         Build.unary(roles.get("name", supplied), roles.get("version", supplied)).request(request).success(codec(roles.get("success", supplied))).failure(failure);
     const Stage = if (roles.has(roles.recordType(supplied), "idempotency")) Initial.idempotent(KeyAdapter(Initial.OperationType.Request, roles.get("idempotency", supplied)).run) else Initial;
     const Operation = Stage.OperationType;
-    const Expected = if (is_stream) effects.Stream(Operation.Event, E, R) else effects.Effect(Operation.Success, E, R);
+    const Expected = if (is_stream) core_stream.Stream(Operation.Event, E, R) else effects.Effect(Operation.Success, E, R);
     const contextual = inference.info(handler, name ++ ".handler").param_types.len == 3;
     const Returned = inference.result(handler, if (contextual) &.{ protocol.Context, *const Operation.Request, *const R } else &.{ *const Operation.Request, *const R }, name ++ ".handler");
     if (Returned != Expected) @compileError(name ++ ".handler must return the exact declared " ++ (if (is_stream) "Stream(Event,E,R)" else "Effect(Success,E,R)"));
@@ -123,7 +124,7 @@ fn Pair(comptime supplied: anytype) type {
     } else .{
         .{ .codec = operation.request, .decoding = true }, .{ .codec = operation.success, .decoding = false }, .{ .codec = operation.failure, .decoding = false },
     }, "rpcHandled.handler", false);
-    const Expected = if (stream) effects.Stream(Operation.Event, Operation.DomainError, R) else effects.Effect(Operation.Success, Operation.DomainError, R);
+    const Expected = if (stream) core_stream.Stream(Operation.Event, Operation.DomainError, R) else effects.Effect(Operation.Success, Operation.DomainError, R);
     const contextual = inference.info(handler, "rpcHandled.handler").param_types.len == 3;
     if (inference.result(handler, if (contextual) &.{ protocol.Context, *const Operation.Request, *const R } else &.{ *const Operation.Request, *const R }, "rpcHandled.handler") != Expected) @compileError("rpcHandled.handler category or channels do not match its definition");
     return struct {
@@ -175,15 +176,15 @@ pub fn make(env: anytype, input: anytype) effects.Effect(Captured(if (@TypeOf(in
     const Selected = Captured(Carrier);
     const R = ConstructionEnvironment(@TypeOf(env));
     const Out = effects.Effect(Selected.Handler, Selected.Handler.Error, R);
-    const allocator: std.mem.Allocator = rt.services(R, env).allocatorValue() orelse {
+    const allocator = effects.resolveWorkAllocator(R, env, rt.services(R, env)) orelse {
         var abandoned = roles.get("inputs", input);
         ownership.discard(&abandoned);
-        return Out.die(.{ .kind = .invalid_configuration, .message = "makeRpcHandler requires construction environment allocator" });
+        return Out.die(outcomes.Defect.init(.invalid_configuration, diagnostics.missing_runtime_storage));
     };
-    const owner = Selected.Handler.create(allocator, roles.get("inputs", input)) catch return Out.die(outcomes.Defect.out_of_memory);
-    return Out.fromOwnedAllocated(allocator, owner, struct {
+    const owner = Selected.Handler.create(allocator, roles.get("inputs", input)) catch return Out.die(outcomes.Defect.out_of_memory(diagnostics.allocation_failed));
+    return Out.fromOwned(env, owner, struct {
         fn run(stored: *const Selected.Handler, _: *const R) outcomes.Exit(Selected.Handler, Selected.Handler.Error) {
-            return .{ .success = stored.clone() catch return .{ .die = outcomes.Defect.out_of_memory } };
+            return .{ .success = stored.clone() catch return .{ .die = outcomes.Defect.out_of_memory(diagnostics.allocation_failed) } };
         }
     }.run);
 }
@@ -220,13 +221,18 @@ pub fn scopedRegistry(env: anytype, input: anytype) ScopedRegistry(@TypeOf(env),
     const Carrier = if (@TypeOf(input) == type) input else @TypeOf(input);
     const Selected = ScopedRegistry(@TypeOf(env), Carrier);
     const Out = Selected.Result;
-    const allocator = rt.services(Out.Environment, env).allocatorValue() orelse {
+    const allocator = effects.resolveWorkAllocator(Out.Environment, env, rt.services(Out.Environment, env)) orelse {
         var abandoned = roles.get("inputs", input);
         ownership.discard(&abandoned);
-        return Out.die(.{ .kind = .invalid_configuration, .message = "withRpcRegistry requires construction environment allocator" });
+        return Out.die(outcomes.Defect.init(.invalid_configuration, diagnostics.missing_runtime_storage));
     };
-    const registry_value = Selected.Registry.create(allocator, roles.get("inputs", input)) catch return Out.die(outcomes.Defect.out_of_memory);
-    return @import("../dsl.zig").owned(env, registry_value, Selected.run);
+    const registry_value = Selected.Registry.create(allocator, roles.get("inputs", input)) catch return Out.die(outcomes.Defect.out_of_memory(diagnostics.allocation_failed));
+    var seed = effects.Effect(void, Out.Error, Out.Environment).succeed({});
+    return seed.flatMapCapturedOwned(env, Out.Success, registry_value, struct {
+        fn run(stored: *const Selected.Registry, _: void, current: *const Out.Environment) Out {
+            return Selected.run(stored, current);
+        }
+    }.run);
 }
 pub const staticBinding = @import("../rpc/static_binding.zig").from;
 pub const registry = protocol.Protocol;

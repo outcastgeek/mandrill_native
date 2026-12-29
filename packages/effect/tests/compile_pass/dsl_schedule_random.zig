@@ -1,6 +1,6 @@
 const std = @import("std");
 const fx = @import("effect");
-const R = struct { allocator: std.mem.Allocator, io: std.Io, random: fx.Random };
+const R = struct { memory: fx.memory.Memory, work_region: fx.memory.RegionId = fx.memory.RegionId.named("work"), cleanup_region: fx.memory.RegionId = fx.memory.RegionId.named("cleanup"), io: std.Io, random: fx.Random };
 fn initialize(_: *const R) u8 {
     return 0;
 }

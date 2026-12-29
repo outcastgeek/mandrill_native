@@ -1,5 +1,5 @@
 //! Persistence failures distinguish absence, bad data and unknown commit state.
-const outcomes = @import("../outcome.zig");
+const outcomes = @import("../core/outcome.zig");
 const Issue = @import("../schema/schema_issue.zig").Issue;
 
 /// Typed version conflict record; release owned state with `deinit`.

@@ -29,9 +29,15 @@ pub fn build(b: *std.Build) void {
     docs_evidence.step.dependOn(&install_docs.step);
     b.step("docs", "Generate Effect API documentation in zig-out/docs").dependOn(&docs_evidence.step);
     const tests = b.addTest(.{ .root_module = effect });
+    const audit = b.addSystemCommand(&.{ "python3", "-B" });
+    audit.addFileArg2(b.path("tests/audit.py"), .{});
+    const audit_step = b.step("audit", "Enforce zero ambient allocators, ArenaAllocator sidecars, legacy env.allocator, or duplicate demand math");
+    audit_step.dependOn(&audit.step);
     const test_step = b.step("test", "Run typed outcome and representation tests");
+    test_step.dependOn(&audit.step);
     test_step.dependOn(boundedTests(b, tests, "root"));
     const dsl_step = b.step("dsl-test", "Run all DSL correctness, public-consumer, and coverage gates");
+    dsl_step.dependOn(&audit.step);
     const dsl_coverage = b.addSystemCommand(&.{ "python3", "-B" });
     dsl_coverage.addFileArg2(b.path("tests/check_dsl_coverage.py"), .{});
     dsl_coverage.addArgs(&.{ "--execution", @tagName(optimize), "--self-test" });
@@ -42,7 +48,7 @@ pub fn build(b: *std.Build) void {
     const provider_step = b.step("provider-test", "Run external facility, native I/O and mixed-provider lifecycle tests");
     const examples_step = b.step("example", "Run public consumer examples");
     const dsl_sources = @import("tests/dsl_execution.zon");
-    for ([_][]const u8{ "proofs/void-binding.zig", "proofs/runtime-binding.zig", "proofs/codegen.zig", "proofs/facilities.zig", "proofs/concurrency-contracts.zig", "proofs/mixed-pipeline.zig", "proofs/lifecycle-contracts.zig", "proofs/new-compositions.zig", "proofs/reference-update.zig" } ++ @as([dsl_sources.len][]const u8, dsl_sources)) |source| {
+    for ([_][]const u8{ "proofs/void-binding.zig", "proofs/runtime-binding.zig", "proofs/codegen.zig", "proofs/facilities.zig", "proofs/concurrency-contracts.zig", "proofs/mixed-pipeline.zig", "proofs/lifecycle-contracts.zig", "proofs/new-compositions.zig", "proofs/reference-update.zig", "proofs/budgeted-memory.zig" } ++ @as([dsl_sources.len][]const u8, dsl_sources)) |source| {
         const consumer_tests = b.addTest(.{ .root_module = b.createModule(.{
             .root_source_file = b.path(source),
             .target = target,

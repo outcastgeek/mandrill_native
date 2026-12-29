@@ -1,9 +1,20 @@
 //! Managed WebSocket session operations over a caller-provided transport.
-const diagnostics = @import("internal/diagnostics.zig");
+const diagnostics = @import("runtime/diagnostics.zig");
 const std = @import("std");
-const outcomes = @import("outcome.zig");
-const providers = @import("services.zig");
-const Cancellation = @import("internal/runtime.zig").Cancellation;
+const outcomes = @import("core/outcome.zig");
+const effects = @import("core/effect.zig");
+const rt = @import("runtime/state.zig");
+const providers = @import("services/clock.zig");
+const Cancellation = @import("core/cancellation.zig").Cancellation;
+
+const err_ws_limits: []const u8 = "WebSocket message and receive buffer limits must be positive; buffer must fit a message";
+const err_ws_close_timeout: []const u8 = "WebSocket close_timeout must be positive";
+const err_ws_must_be_open: []const u8 = "acquired WebSocket must be open";
+const err_ws_invalid_utf8: []const u8 = "invalid UTF-8 text";
+const err_ws_fragment_overflow: []const u8 = "WebSocket provider returned a fragment larger than its receive buffer";
+const err_ws_type_changed: []const u8 = "WebSocket message type changed during fragmentation";
+const err_ws_close_handshake_progress: []const u8 = "WebSocket close requires independent handshake progress";
+const err_ws_close_timeout_clock: []const u8 = "WebSocket close requires an independent timeout clock";
 
 /// `Operation` cases: `connect`, `send`, `receive`, `close_output`, `close`, `abort`, `dispose`,
 /// `sub_protocol`.
@@ -48,8 +59,8 @@ pub const OwnedMessage = union(enum) {
     /// borrowed fields retain their original lifetime.
     /// Parameters:
     /// - `self: *const @This()`: Borrowed receiver; the caller keeps the referenced object alive through this call, and this pointer cannot mutate it.
-    /// Returns (`error{OutOfMemory}!@This()`): copied value on success; `OutOfMemory` if owned storage could not be cloned. The source remains valid.
-    pub fn clone(self: *const @This()) error{OutOfMemory}!@This() {
+    /// Returns (`outcomes.CloneError!@This()`): copied value on success; error if owned storage could not be cloned. The source remains valid.
+    pub fn clone(self: *const @This()) outcomes.CloneError!@This() {
         return switch (self.*) {
             .text => |bytes| .{ .text = try bytes.clone() },
             .binary => |bytes| .{ .binary = try bytes.clone() },
@@ -78,8 +89,8 @@ pub const Receive = union(enum) {
     /// borrowed fields retain their original lifetime.
     /// Parameters:
     /// - `self: *const @This()`: Borrowed receiver; the caller keeps the referenced object alive through this call, and this pointer cannot mutate it.
-    /// Returns (`error{OutOfMemory}!@This()`): copied value on success; `OutOfMemory` if owned storage could not be cloned. The source remains valid.
-    pub fn clone(self: *const @This()) error{OutOfMemory}!@This() {
+    /// Returns (`outcomes.CloneError!@This()`): copied value on success; error if owned storage could not be cloned. The source remains valid.
+    pub fn clone(self: *const @This()) outcomes.CloneError!@This() {
         return switch (self.*) {
             .message => |message| .{ .message = try message.clone() },
             .closed => |info| .{ .closed = .{ .status = info.status, .description = if (info.description) |description| try description.clone() else null } },
@@ -165,8 +176,8 @@ pub const NativeSocket = struct {
 ///   installed.
 /// Returns (`outcomes.Exit(void, Error)`): Carries no value on `.success` or `Error` on `.fail`; `.die`, `.interrupt`, and `.cleanup` preserve other terminal causes.
 pub fn validate(limits: Limits) outcomes.Exit(void, Error) {
-    if (limits.maximum_message_bytes == 0 or limits.receive_buffer_bytes == 0 or limits.receive_buffer_bytes > limits.maximum_message_bytes) return .{ .fail = .{ .invalid_options = diagnostics.message_and_receive_buffer_limits_must_be_positive_buffer_must_fit_a } };
-    if (limits.close_timeout.nanoseconds <= 0) return .{ .fail = .{ .invalid_options = diagnostics.close_timeout_must_be_positive } };
+    if (limits.maximum_message_bytes == 0 or limits.receive_buffer_bytes == 0 or limits.receive_buffer_bytes > limits.maximum_message_bytes) return .{ .fail = .{ .invalid_options = err_ws_limits } };
+    if (limits.close_timeout.nanoseconds <= 0) return .{ .fail = .{ .invalid_options = err_ws_close_timeout } };
     return .{ .success = {} };
 }
 /// Managed WebSocket connection owning its transport state and in-flight operations; close it to drain work.
@@ -175,6 +186,7 @@ pub const Connection = struct {
     const Lifetime = enum(u8) { open, closing, ended };
     allocator: std.mem.Allocator,
     io: std.Io,
+    io_clock: providers.IoClock,
     clock: providers.Clock,
     native: NativeSocket,
     limits: Limits,
@@ -191,21 +203,36 @@ pub const Connection = struct {
     disposed: bool = false,
 
     /// Acquire a resource from the selected capability.
+    /// Allocates strictly from sealed `R.memory` and extracts `std.Io` from either
+    /// `R.io: std.Io` or an `IoTopology` exposing `controlIo()`.
     /// Parameters:
-    /// - `env: anytype`: Borrowed caller environment supplying allocator, I/O, and selected capabilities.
+    /// - `env: anytype`: Borrowed caller environment supplying sealed `memory: Memory`, `io`, and selected capabilities.
     /// - `native: NativeSocket`: Owned native socket being wrapped by the managed connection.
     /// - `limits: Limits`: Caller-selected, validated behavior or resource bounds; no hidden default is
     ///   installed.
     /// Returns (`outcomes.Exit(*Self, Error)`): Carries `*Self` on `.success` or `Error` on `.fail`; `.die`, `.interrupt`, and `.cleanup` preserve other terminal causes.
     pub fn acquire(env: anytype, native: NativeSocket, limits: Limits) outcomes.Exit(*Self, Error) {
         const valid = validate(limits);
-        if (valid != .success) return outcomes.castFailure(*Self, valid);
-        const self = env.allocator.create(Self) catch return .{ .die = outcomes.Defect.out_of_memory };
-        self.* = .{ .allocator = env.allocator, .io = env.io, .clock = undefined, .native = native, .limits = limits };
-        if (comptime @hasField(@typeInfo(@TypeOf(env)).pointer.child, "clock")) self.clock = env.clock else self.clock = providers.Clock.fromIo(&self.io);
+        if (valid != .success) return effects.recastFailureExit(*Self, Error, valid);
+        const R = @typeInfo(@TypeOf(env)).pointer.child;
+        const svcs = rt.services(R, env);
+        const alloc = effects.resolveWorkAllocator(R, env, svcs) orelse
+            return .{ .die = outcomes.Defect.init(.invalid_configuration, diagnostics.missing_runtime_storage) };
+        const io = svcs.io orelse
+            return .{ .die = outcomes.Defect.init(.provider_unavailable, diagnostics.provider_unavailable) };
+        const self = alloc.create(Self) catch return .{ .die = outcomes.Defect.out_of_memory("WebSocket connection allocation failed") };
+        self.* = .{
+            .allocator = alloc,
+            .io = io,
+            .io_clock = providers.IoClock.init(io),
+            .clock = undefined,
+            .native = native,
+            .limits = limits,
+        };
+        if (comptime @hasField(R, "clock")) self.clock = env.clock else self.clock = self.io_clock.clock();
         if (!native.vtable.is_open(native.userdata)) {
             self.allocator.destroy(self);
-            return .{ .fail = .{ .invalid_options = diagnostics.acquired_websocket_must_be_open } };
+            return .{ .fail = .{ .invalid_options = err_ws_must_be_open } };
         }
         return .{ .success = self };
     }
@@ -222,8 +249,8 @@ pub const Connection = struct {
         self.drained.broadcast(self.io);
         self.gate.unlock(self.io);
     }
-    fn cancel(data: ?*anyopaque) void {
-        const self: *Self = @ptrCast(@alignCast(data.?));
+    fn cancel(data: *anyopaque) void {
+        const self: *Self = @ptrCast(@alignCast(data));
         self.requestAbort();
     }
     fn requestAbort(self: *Self) void {
@@ -251,9 +278,9 @@ pub const Connection = struct {
     pub fn sendToken(self: *Self, message: Message, token: ?*const Cancellation) outcomes.Exit(void, Error) {
         if (!self.admit()) return .{ .fail = .closed };
         defer self.finish();
-        var registration: Cancellation.Registration = .{ .data = self, .forward = cancel };
-        if (token) |origin| origin.register(&registration);
-        defer registration.unregister();
+        var registration: Cancellation.Registration = undefined;
+        if (token) |origin| @constCast(origin).register(&registration, @ptrCast(self), cancel);
+        defer if (token != null) registration.unregister();
         self.sending.lock(self.io) catch {
             self.requestAbort();
             return .interrupted;
@@ -264,8 +291,8 @@ pub const Connection = struct {
             .text, .binary => |value| value,
         };
         if (bytes.len > self.limits.maximum_message_bytes) return .{ .fail = .{ .message_too_large = self.limits.maximum_message_bytes } };
-        if (message == .text and !std.unicode.utf8ValidateSlice(bytes)) return .{ .fail = .{ .invalid_message = diagnostics.invalid_utf_8_text } };
-        const snapshot = self.allocator.dupe(u8, bytes) catch return .{ .die = outcomes.Defect.out_of_memory };
+        if (message == .text and !std.unicode.utf8ValidateSlice(bytes)) return .{ .fail = .{ .invalid_message = err_ws_invalid_utf8 } };
+        const snapshot = self.allocator.dupe(u8, bytes) catch return .{ .die = outcomes.Defect.out_of_memory("WebSocket send snapshot allocation failed") };
         defer self.allocator.free(snapshot);
         const result = self.native.vtable.send(self.native.userdata, if (message == .text) .text else .binary, snapshot, token);
         if (result != .success) self.requestAbort();
@@ -280,16 +307,16 @@ pub const Connection = struct {
     pub fn receiveToken(self: *Self, token: ?*const Cancellation) outcomes.Exit(Receive, Error) {
         if (!self.admit()) return .{ .fail = .closed };
         defer self.finish();
-        var registration: Cancellation.Registration = .{ .data = self, .forward = cancel };
-        if (token) |origin| origin.register(&registration);
-        defer registration.unregister();
+        var registration: Cancellation.Registration = undefined;
+        if (token) |origin| @constCast(origin).register(&registration, @ptrCast(self), cancel);
+        defer if (token != null) registration.unregister();
         self.receiving.lock(self.io) catch {
             self.requestAbort();
             return .interrupted;
         };
         defer self.receiving.unlock(self.io);
         if (self.lifetime.load(.acquire) != .open) return .{ .fail = .closed };
-        const buffer = self.allocator.alloc(u8, self.limits.receive_buffer_bytes) catch return .{ .die = outcomes.Defect.out_of_memory };
+        const buffer = self.allocator.alloc(u8, self.limits.receive_buffer_bytes) catch return .{ .die = outcomes.Defect.out_of_memory("WebSocket receive buffer allocation failed") };
         defer self.allocator.free(buffer);
         var output: std.ArrayList(u8) = .empty;
         defer output.deinit(self.allocator);
@@ -298,22 +325,22 @@ pub const Connection = struct {
         defer if (!successful) self.requestAbort();
         while (true) {
             const received = self.native.vtable.receive(self.native.userdata, buffer, token);
-            if (received != .success) return outcomes.castFailure(Receive, received);
+            if (received != .success) return effects.recastFailureExit(Receive, Error, received);
             const frame = received.success;
-            if (frame.count > buffer.len) return .{ .die = .{ .kind = .invalid_configuration, .message = diagnostics.websocket_provider_returned_a_fragment_larger_than_its_receive_buffer } };
+            if (frame.count > buffer.len) return .{ .die = .{ .kind = .invalid_configuration, .message = err_ws_fragment_overflow } };
             if (frame.kind == .close) {
                 _ = self.lifetime.cmpxchgStrong(.open, .closing, .acq_rel, .acquire);
-                const description: ?outcomes.OwnedSlice(u8) = if (frame.close.description) |text| .{ .items = self.allocator.dupe(u8, text) catch return .{ .die = outcomes.Defect.out_of_memory }, .allocator = self.allocator } else null;
+                const description: ?outcomes.OwnedSlice(u8) = if (frame.close.description) |text| .{ .items = self.allocator.dupe(u8, text) catch return .{ .die = outcomes.Defect.out_of_memory("WebSocket close description copy failed") }, .allocator = self.allocator } else null;
                 successful = true;
                 return .{ .success = .{ .closed = .{ .status = frame.close.status, .description = description } } };
             }
-            if (kind != null and kind.? != frame.kind) return .{ .fail = .{ .invalid_message = diagnostics.message_type_changed_during_fragmentation } };
+            if (kind != null and kind.? != frame.kind) return .{ .fail = .{ .invalid_message = err_ws_type_changed } };
             if (frame.count > self.limits.maximum_message_bytes - output.items.len) return .{ .fail = .{ .message_too_large = self.limits.maximum_message_bytes } };
-            output.appendSlice(self.allocator, buffer[0..frame.count]) catch return .{ .die = outcomes.Defect.out_of_memory };
+            output.appendSlice(self.allocator, buffer[0..frame.count]) catch return .{ .die = outcomes.Defect.out_of_memory("WebSocket message assembly allocation failed") };
             kind = frame.kind;
             if (!frame.end_of_message) continue;
-            if (frame.kind == .text and !std.unicode.utf8ValidateSlice(output.items)) return .{ .fail = .{ .invalid_message = diagnostics.invalid_utf_8_text } };
-            const bytes: outcomes.OwnedSlice(u8) = .{ .items = output.toOwnedSlice(self.allocator) catch return .{ .die = outcomes.Defect.out_of_memory }, .allocator = self.allocator };
+            if (frame.kind == .text and !std.unicode.utf8ValidateSlice(output.items)) return .{ .fail = .{ .invalid_message = err_ws_invalid_utf8 } };
+            const bytes: outcomes.OwnedSlice(u8) = .{ .items = output.toOwnedSlice(self.allocator) catch return .{ .die = outcomes.Defect.out_of_memory("WebSocket message finalization allocation failed") }, .allocator = self.allocator };
             successful = true;
             return .{ .success = .{ .message = if (frame.kind == .text) .{ .text = bytes } else .{ .binary = bytes } } };
         }
@@ -338,7 +365,7 @@ pub const Connection = struct {
             // Timeout/interruption is the primary result; the losing handshake's
             // existing cleanup chain transfers directly without a new allocation.
             var details = handshake.finalization_failed;
-            details.primary = primary.primary();
+            details.primary = primary.primaryOutcome();
             return .{ .finalization_failed = details };
         }
         var discarded = handshake;
@@ -364,7 +391,7 @@ pub const Connection = struct {
             event: std.Io.Event = .unset,
             winner: ?enum { handshake, timer } = null,
             handshake_result: outcomes.Exit(void, Error) = .interrupted,
-            timer_result: providers.Clock.SleepResult = .interrupted,
+            timer_result: outcomes.Result(void, providers.ClockError) = .{ .err = error.Canceled },
             fn publish(race: *@This(), winner: @TypeOf(race.winner.?)) void {
                 race.mutex.lockUncancelable(race.connection.io);
                 if (race.winner == null) {
@@ -393,21 +420,21 @@ pub const Connection = struct {
                 race.publish(.handshake);
             }
             fn timer(race: *@This()) void {
-                race.timer_result = race.connection.clock.sleep(race.connection.limits.close_timeout);
+                race.timer_result = race.connection.clock.sleep(race.connection.limits.close_timeout, null);
                 race.publish(.timer);
             }
         };
         var race: Race = .{ .connection = self };
         var handshake = self.io.concurrent(Race.handshake, .{&race}) catch {
             self.requestAbort();
-            return .{ .die = .{ .kind = .provider_unavailable, .message = diagnostics.websocket_close_requires_independent_handshake_progress } };
+            return .{ .die = .{ .kind = .provider_unavailable, .message = err_ws_close_handshake_progress } };
         };
         var timer = self.io.concurrent(Race.timer, .{&race}) catch {
             self.requestAbort();
             const protection = self.io.swapCancelProtection(.blocked);
             defer _ = self.io.swapCancelProtection(protection);
             handshake.cancel(self.io);
-            return retainHandshakeCleanup(.{ .die = .{ .kind = .provider_unavailable, .message = diagnostics.websocket_close_requires_an_independent_timeout_clock } }, race.handshake_result);
+            return retainHandshakeCleanup(.{ .die = .{ .kind = .provider_unavailable, .message = err_ws_close_timeout_clock } }, race.handshake_result);
         };
         var interrupted = false;
         race.event.wait(self.io) catch {
@@ -420,9 +447,11 @@ pub const Connection = struct {
             handshake.cancel(self.io);
             timer.cancel(self.io);
             const primary: outcomes.Exit(void, Error) = if (interrupted) .interrupted else switch (race.timer_result) {
-                .done => .{ .fail = .close_timeout },
-                .interrupted => .interrupted,
-                .defect => |defect| .{ .die = defect },
+                .ok => .{ .fail = .close_timeout },
+                .err => |err| switch (err) {
+                    error.Canceled => .interrupted,
+                    else => .{ .die = outcomes.Defect.init(.native_failure, @errorName(err)) },
+                },
             };
             return retainHandshakeCleanup(primary, race.handshake_result);
         }

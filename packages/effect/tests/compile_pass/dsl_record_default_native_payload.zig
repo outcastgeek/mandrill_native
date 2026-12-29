@@ -1,6 +1,5 @@
-const std = @import("std");
 const fx = @import("effect");
-const Env = struct { allocator: std.mem.Allocator };
+const Env = struct { memory: fx.memory.Memory, work_region: fx.memory.RegionId = fx.memory.RegionId.named("work"), cleanup_region: fx.memory.RegionId = fx.memory.RegionId.named("cleanup") };
 fn default(_: *const Env) i64 {
     return 7;
 }

@@ -1,8 +1,11 @@
-const std = @import("std");
 const fx = @import("effect");
 const A = fx.ClusterEntityResourcePlan;
 const E = enum { expected };
-const R = struct { allocator: std.mem.Allocator, io: std.Io };
+const WORK = fx.memory.RegionId.named("work");
+const CLEANUP = fx.memory.RegionId.named("cleanup");
+const CTRL = fx.io.IoDomainId.named("control");
+const io_plan = fx.io.comptimeIoPlan(1, .{ .control = CTRL, .domains = .{.{ .id = CTRL, .kind = .threaded, .capabilities = .{ .threaded = true, .control = true }, .region = CLEANUP, .maximum_owned = 2 }} });
+const R = struct { memory: fx.memory.Memory, work_region: fx.memory.RegionId = WORK, cleanup_region: fx.memory.RegionId = CLEANUP, io: fx.io.IoTopology(1, io_plan) };
 const Number = fx.Effect(u32, E, R);
 const Unit = fx.Effect(void, E, R);
 const Service = fx.ClusterEntityResource(u32, E, R);
@@ -41,8 +44,8 @@ const Helpers = struct {
 };
 const service = Service.fromProvider(null, &.{ .acquire = Helpers.acquire, .release = Helpers.release });
 const source = A.use(@as(u32, 1), Helpers.value);
-pub fn main(init: std.process.Init) void {
-    const env: R = .{ .allocator = std.heap.page_allocator, .io = init.io };
+pub fn main() void {
+    const env: R = .{ .memory = undefined, .io = undefined };
     var effect = A.run(&env, @as(void, {}), A.bind(A.acquire(Helpers.provider), Helpers.finish), .{ .token = Helpers.token, .fence = Helpers.fence, .now = Helpers.now, .map_error = Helpers.mapError });
     effect.deinit();
 }

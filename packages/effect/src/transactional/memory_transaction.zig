@@ -3,10 +3,12 @@
 //! publication happen atomically under the domain lock. Retry sleeps through
 //! the caller's I/O implementation and is woken by a commit or cancellation.
 const std = @import("std");
-const effects = @import("../effect.zig");
-const outcomes = @import("../outcome.zig");
-const Cancellation = @import("../internal/runtime.zig").Cancellation;
-const Waiter = @import("../internal/waiter.zig").Waiter;
+const effects = @import("../core/effect.zig");
+const outcomes = @import("../core/outcome.zig");
+const Cancellation = @import("../core/cancellation.zig").Cancellation;
+const rt = @import("../runtime/state.zig");
+const diagnostics = @import("../runtime/diagnostics.zig");
+const Waiter = @import("transaction.zig").Waiter;
 const TransactionError = @import("transaction_error.zig").Error;
 
 /// Specialize the typed decision outcome for transactional operations.
@@ -74,15 +76,16 @@ pub fn Domain(comptime T: type) type {
             const Fault = enum { out_of_memory, cross_domain };
 
             domain: *Self,
-            entries: std.array_list.Managed(Entry),
+            allocator: std.mem.Allocator,
+            entries: std.ArrayList(Entry),
             fault: ?Fault = null,
 
             fn init(domain: *Self, allocator: std.mem.Allocator) Journal {
-                return .{ .domain = domain, .entries = std.array_list.Managed(Entry).init(allocator) };
+                return .{ .domain = domain, .allocator = allocator, .entries = .empty };
             }
 
             fn deinit(self: *Journal) void {
-                self.entries.deinit();
+                self.entries.deinit(self.allocator);
                 self.* = undefined;
             }
 
@@ -110,7 +113,7 @@ pub fn Domain(comptime T: type) type {
                 const current = cell.value;
                 const version = cell.version;
                 self.domain.mutex.unlock(self.domain.io);
-                self.entries.append(.{ .cell = cell, .observed = version, .snapshot = current }) catch {
+                self.entries.append(self.allocator, .{ .cell = cell, .observed = version, .snapshot = current }) catch {
                     self.fault = .out_of_memory;
                     return null;
                 };
@@ -149,16 +152,24 @@ pub fn Domain(comptime T: type) type {
         waiters: ?*Waiter = null,
         closed: bool = false,
 
+        /// Create a memory-backed transaction domain using an explicit `std.Io`.
+        pub fn initWithIo(io: std.Io) Self {
+            return .{ .io = io };
+        }
+
         /// Create a memory-backed transaction domain using caller-provided capabilities.
         /// Parameters:
-        /// - `env: anytype`: Borrowed caller environment supplying allocator, I/O, and selected
+        /// - `env: anytype`: Borrowed caller environment supplying `io` and selected
         ///   capabilities.
         /// Returns (`Self`): a domain containing synchronized transactional state.
         pub fn init(env: anytype) Self {
             const R = @typeInfo(@TypeOf(env)).pointer.child;
-            if (R == void or !@hasField(R, "io") or @FieldType(R, "io") != std.Io)
-                @compileError("transaction domain requires the caller io in R");
-            return .{ .io = env.io };
+            comptime {
+                if (R == void or !@hasField(R, "io"))
+                    @compileError("transaction domain requires the caller io in R");
+            }
+            const svcs = rt.services(R, env);
+            return .{ .io = svcs.io.? };
         }
 
         /// Stop the capability and release its retained resources.
@@ -254,18 +265,24 @@ pub fn Domain(comptime T: type) type {
             comptime evaluate: fn (*const Capture, *Journal) Decision(A, E),
         ) effects.Effect(A, TransactionError(E), R) {
             const Failure = TransactionError(E);
+            comptime {
+                if (R == void or !effects.hasMemoryCapability(R))
+                    @compileError("memory transaction execution requires sealed R.memory");
+            }
             return effects.Effect(A, Failure, R).fromNativeCancellableBorrowed(Capture, capture, struct {
                 fn run(input: *const Capture, env: *const R, token: ?*const Cancellation) outcomes.Exit(A, Failure) {
                     const domain = select(env);
+                    const allocator = effects.resolveWorkAllocator(R, env, rt.services(R, env)) orelse
+                        return .{ .die = outcomes.Defect.init(.invalid_configuration, diagnostics.missing_runtime_storage) };
                     while (true) {
                         if (token) |cancellation| if (cancellation.isRequested()) return .interrupted;
-                        var journal = Journal.init(domain, env.allocator);
+                        var journal = Journal.init(domain, allocator);
                         var decision = evaluate(input, &journal);
                         if (journal.fault) |fault| {
                             decision.deinit();
                             journal.deinit();
                             return switch (fault) {
-                                .out_of_memory => .{ .die = outcomes.Defect.out_of_memory },
+                                .out_of_memory => .{ .die = outcomes.Defect.out_of_memory(diagnostics.allocation_failed) },
                                 .cross_domain => .{ .fail = .cross_domain },
                             };
                         }

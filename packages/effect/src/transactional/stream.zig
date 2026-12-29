@@ -2,8 +2,11 @@
 //! from an atomic initial read; a commit between that read and this stream's
 //! first pull is seen by the transactional retry boundary.
 const std = @import("std");
-const outcomes = @import("../outcome.zig");
-const effects = @import("../effect.zig");
+const outcomes = @import("../core/outcome.zig");
+const effects = @import("../core/effect.zig");
+const core_stream = @import("../core/stream.zig");
+const rt = @import("../runtime/state.zig");
+const diagnostics = @import("../runtime/diagnostics.zig");
 const tx = @import("transaction.zig");
 const subscriptions = @import("tx_subscription_ref.zig");
 const TxError = @import("transaction_error.zig").Error;
@@ -16,105 +19,97 @@ const TxError = @import("transaction_error.zig").Error;
 ///   remain valid through use.
 /// - `select_domain: comptime fn (*const R) *tx.Domain`: Compile-time typed selector from the current environment; its result must
 ///   remain valid through use.
-/// Returns (`effects.Stream(tx.Observed(T), TxError(void), R)`): A lazy typed Stream; the caller consumes it under its scope and handles terminal Exit.
+/// Returns (`core_stream.Stream(tx.Observed(T), TxError(void), R)`): A lazy typed Stream; the caller consumes it under its scope and handles terminal Exit.
 pub fn changesAfter(
     comptime T: type,
     comptime R: type,
     comptime select_capture: fn (*const R) *const subscriptions.SubscriptionRef(T).AwaitCapture,
     comptime select_domain: fn (*const R) *tx.Domain,
-) effects.Stream(tx.Observed(T), TxError(void), R) {
+) core_stream.Stream(tx.Observed(T), TxError(void), R) {
     const Observed = tx.Observed(T);
     const Failure = TxError(void);
-    const Stream = effects.Stream(Observed, Failure, R);
-    const Pull = effects.Effect(effects.Chunk(Observed), Failure, R);
-    const Unit = effects.Effect(void, Failure, R);
+    const ChunkType = core_stream.Chunk(Observed);
+    const Reader = core_stream.StreamReader(Observed, Failure, R);
     const State = struct {
         allocator: std.mem.Allocator,
         io: std.Io,
         mutex: std.Io.Mutex = .init,
         reference: *subscriptions.SubscriptionRef(T),
         version: u64,
-    };
-    const Acquire = effects.Effect(*State, Failure, R);
-    const Waiting = struct {
-        /// Ownership marker read by `Exit`/`Result` cleanup helpers; this payload implements `deinit`
-        /// and must be released after use.
-        pub const effect_owned_payload = true;
-        allocator: std.mem.Allocator,
-        state: *State,
-        capture: *subscriptions.SubscriptionRef(T).AwaitCapture,
+        refs: std.atomic.Value(usize) = .init(1),
 
-        /// Release resources owned by this value.
-        /// Parameters:
-        /// - `self: *@This()`: Mutable borrowed receiver; this method may change or invalidate its state, as specified in the operation contract.
-        /// Returns (`void`): no value.
-        pub fn deinit(self: *@This()) void {
-            self.allocator.destroy(self.capture);
-            self.* = undefined;
+        fn pull(raw: ?*anyopaque, env: *const R, active: *rt.State) outcomes.Exit(ChunkType, Failure) {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            while (true) {
+                if (active.cancelled()) return .interrupted;
+                self.mutex.lockUncancelable(self.io);
+                const version = self.version;
+                self.mutex.unlock(self.io);
+                const capture: subscriptions.SubscriptionRef(T).AwaitCapture = .{
+                    .reference = self.reference,
+                    .version = version,
+                };
+                var awaiting = subscriptions.SubscriptionRef(T).awaitAfter(R, &capture, select_domain);
+                defer awaiting.deinit();
+                const awaited = awaiting.runWithState(env, active);
+                switch (awaited) {
+                    .success => |observed| {
+                        self.mutex.lockUncancelable(self.io);
+                        if (observed.version <= self.version) {
+                            self.mutex.unlock(self.io);
+                            continue;
+                        }
+                        self.version = observed.version;
+                        self.mutex.unlock(self.io);
+                        return .{ .success = .{ .inline_one = observed } };
+                    },
+                    else => return effects.recastFailureExit(ChunkType, Failure, awaited),
+                }
+            }
         }
 
-        /// Duplicate this value; marked owning payloads are cloned, while ordinary
-        /// borrowed fields retain their original lifetime.
-        /// Parameters:
-        /// - `self: *const @This()`: Borrowed receiver; the caller keeps the referenced object alive through this call, and this pointer cannot mutate it.
-        /// Returns (`error{OutOfMemory}!@This()`): copied value on success; `OutOfMemory` if owned storage could not be cloned. The source remains valid.
-        pub fn clone(self: *const @This()) error{OutOfMemory}!@This() {
-            const copy = try self.allocator.create(subscriptions.SubscriptionRef(T).AwaitCapture);
-            copy.* = self.capture.*;
-            return .{ .allocator = self.allocator, .state = self.state, .capture = copy };
+        fn deinit(raw: ?*anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            if (self.refs.fetchSub(1, .acq_rel) == 1) {
+                const allocator = self.allocator;
+                self.* = undefined;
+                allocator.destroy(self);
+            }
+        }
+
+        fn clone(raw: ?*anyopaque) outcomes.CloneError!?*anyopaque {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            _ = self.refs.fetchAdd(1, .monotonic);
+            return raw;
         }
     };
     const Adapter = struct {
-        fn allocate(env: *const R) outcomes.Exit(*State, Failure) {
+        fn open(_: ?*const anyopaque, env: *const R, active: *rt.State) outcomes.Exit(Reader, Failure) {
+            const svcs = rt.services(R, env).inherit(active.services);
+            const allocator = effects.resolveWorkAllocator(R, env, svcs) orelse {
+                return .{ .die = outcomes.Defect.init(.invalid_configuration, diagnostics.missing_runtime_storage) };
+            };
+            const io = svcs.io orelse {
+                return .{ .die = outcomes.Defect.init(.provider_unavailable, diagnostics.provider_unavailable) };
+            };
             const capture = select_capture(env);
-            const state = env.allocator.create(State) catch return .{ .die = outcomes.Defect.out_of_memory };
+            const state = allocator.create(State) catch return .{ .die = outcomes.Defect.out_of_memory(diagnostics.allocation_failed) };
             state.* = .{
-                .allocator = env.allocator,
-                .io = env.io,
+                .allocator = allocator,
+                .io = io,
                 .reference = capture.reference,
                 .version = capture.version,
             };
-            return .{ .success = state };
-        }
-
-        fn received(waiting: *const Waiting, observed: Observed, env: *const R) Pull {
-            const state = waiting.state;
-            state.mutex.lockUncancelable(state.io);
-            if (observed.version <= state.version) {
-                state.mutex.unlock(state.io);
-                return pullNow(state, env);
-            }
-            state.version = observed.version;
-            state.mutex.unlock(state.io);
-            const values = env.allocator.alloc(Observed, 1) catch return Pull.die(outcomes.Defect.out_of_memory);
-            values[0] = observed;
-            return Pull.fromOwnedSuccess(env, effects.Chunk(Observed).owned(.{ .items = values, .allocator = env.allocator }));
-        }
-
-        fn pullNow(state: *State, env: *const R) Pull {
-            state.mutex.lockUncancelable(state.io);
-            const version = state.version;
-            state.mutex.unlock(state.io);
-            const capture = env.allocator.create(subscriptions.SubscriptionRef(T).AwaitCapture) catch
-                return Pull.die(outcomes.Defect.out_of_memory);
-            capture.* = .{ .reference = state.reference, .version = version };
-            const owner: Waiting = .{ .allocator = env.allocator, .state = state, .capture = capture };
-            var awaiting = subscriptions.SubscriptionRef(T).awaitAfter(R, capture, select_domain);
-            return awaiting.flatMapCapturedOwned(env, effects.Chunk(Observed), owner, received);
-        }
-
-        fn pull(state: *State) Pull {
-            return Pull.deferBorrowed(State, state, struct {
-                fn run(current: *const State, env: *const R) Pull {
-                    return pullNow(@constCast(current), env);
-                }
-            }.run);
-        }
-
-        fn release(state: *State) Unit {
-            state.allocator.destroy(state);
-            return Unit.succeed({});
+            return .{ .success = .{
+                .data = @ptrCast(state),
+                .pull_fn = State.pull,
+                .deinit_fn = State.deinit,
+                .clone_fn = State.clone,
+            } };
         }
     };
-    return Stream.fromPull(comptime Acquire.fromOutcome(Adapter.allocate), Adapter.pull, Adapter.release);
+    return .{
+        .ctx = null,
+        .open_fn = Adapter.open,
+    };
 }

@@ -1,6 +1,6 @@
 //! Compile-time construction for a persisted typed Exit. Every required
 //! capability and codec projection must be supplied before build succeeds.
-const deadlines = @import("../deadline.zig");
+const deadlines = @import("../services/deadline.zig");
 const outcome_wire = @import("../schema/outcome_codec.zig");
 const typed = @import("../schema/typed_outcome_codec.zig");
 const stores = @import("key_value_store.zig");

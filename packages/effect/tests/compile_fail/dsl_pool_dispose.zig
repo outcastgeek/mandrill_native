@@ -1,15 +1,11 @@
-const std = @import("std");
 const fx = @import("effect");
-const Env = struct { allocator: std.mem.Allocator, io: std.Io, async_engine: fx.Executor };
-const Owner = struct {
-    pub const effect_owned_payload = true;
-    pub fn deinit(_: *@This()) void {}
-    pub fn clone(self: *const @This()) error{OutOfMemory}!@This() {
-        return self.*;
-    }
-};
+const WORK = fx.memory.RegionId.named("work");
+const CLEANUP = fx.memory.RegionId.named("cleanup");
+const CTRL = fx.io.IoDomainId.named("control");
+const io_plan = fx.io.comptimeIoPlan(1, .{ .control = CTRL, .domains = .{.{ .id = CTRL, .kind = .threaded, .capabilities = .{ .threaded = true, .control = true }, .region = CLEANUP, .maximum_owned = 2 }} });
+const Env = struct { memory: fx.memory.Memory, work_region: fx.memory.RegionId = WORK, cleanup_region: fx.memory.RegionId = CLEANUP, io: fx.io.IoTopology(1, io_plan) };
 fn configure(_: *const void, _: *const Env) fx.PoolConfig {
-    return .{ .capacity = 1, .idle_time_to_live = null };
+    return .{ .capacity = 1, .idle_ttl_ns = null };
 }
 fn create(_: *const void, _: *const Env) fx.Effect(u32, void, Env) {
     return fx.Effect(u32, void, Env).succeed(7);
@@ -21,8 +17,8 @@ fn dispose(_: *const void, _: u32, _: *const Env) fx.Effect(u32, void, Env) {
     return fx.Effect(u32, void, Env).succeed(7);
 }
 pub fn main() void {
-    const env: Env = .{ .allocator = std.heap.page_allocator, .io = undefined, .async_engine = undefined };
-    var scope = fx.Scope(void).init(&env);
+    const env: Env = .{ .memory = undefined, .io = undefined };
+    var scope: fx.Scope(void, CTRL) = undefined;
     var described = fx.dsl.makePool(&env, &scope, @as(void, {}), .{ .configure = configure, .create = create, .validate = validate, .dispose = dispose });
     described.deinit();
 }

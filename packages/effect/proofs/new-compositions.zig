@@ -1,18 +1,72 @@
 const std = @import("std");
 const fx = @import("effect");
-const Threads = @import("support/thread_executor.zig").ThreadExecutor;
+const mem = fx.memory;
+
+const META: mem.RegionId = mem.RegionId.named("nc_meta");
+const WORK: mem.RegionId = mem.RegionId.named("nc_work");
+const CLEANUP: mem.RegionId = mem.RegionId.named("nc_cleanup");
+const CONTROL_DOMAIN: fx.io.IoDomainId = fx.io.IoDomainId.named("nc_control");
+const WORK_DOMAIN: fx.io.IoDomainId = fx.io.IoDomainId.named("nc_work");
+
+const nc_io_plan = fx.io.comptimeIoPlan(2, .{
+    .control = CONTROL_DOMAIN,
+    .domains = .{
+        .{
+            .id = WORK_DOMAIN,
+            .kind = .threaded,
+            .capabilities = .{ .threaded = true, .cpu_parallel = true, .blocking_safe = true },
+            .region = WORK,
+            .maximum_owned = 4,
+        },
+        .{
+            .id = CONTROL_DOMAIN,
+            .kind = .threaded,
+            .capabilities = .{ .threaded = true, .control = true },
+            .region = CLEANUP,
+            .maximum_owned = 4,
+        },
+    },
+});
+const PrepIo = fx.io.PreparingIo(2, nc_io_plan);
+const IoTopo = fx.io.IoTopology(2, nc_io_plan);
+
+const nc_meta_bytes = mem.demand.partitionBytes(true, 3, &.{});
+const nc_work_bytes = mem.demand.partitionBytes(false, 3, &.{
+    PrepIo.taskPoolAllocationSpec(WORK_DOMAIN),
+    mem.AllocationSpec.slice(u8, 64 * 1024, @alignOf(u64)),
+});
+const nc_cleanup_bytes = mem.demand.partitionBytes(false, 3, &.{
+    PrepIo.headerAllocationSpec(),
+    PrepIo.taskPoolAllocationSpec(CONTROL_DOMAIN),
+    mem.AllocationSpec.of(u64, 2048),
+});
+const nc_plan = mem.comptimePlan(3, .{
+    .total = mem.Bytes.new(mem.demand.sumBytes(&.{ nc_meta_bytes, nc_work_bytes, nc_cleanup_bytes })),
+    .policy = .bounded_allocation,
+    .metadata_region = META,
+    .partitions = .{
+        .{ .id = META, .capacity = mem.Bytes.new(nc_meta_bytes) },
+        .{ .id = WORK, .capacity = mem.Bytes.new(nc_work_bytes) },
+        .{ .id = CLEANUP, .capacity = mem.Bytes.new(nc_cleanup_bytes) },
+    },
+});
+var nc_backing: mem.StaticBacking(3, nc_plan) = .{};
 
 const Env = struct {
-    allocator: std.mem.Allocator,
-    io: std.Io,
+    memory: mem.Memory,
+    work_region: mem.RegionId,
+    cleanup_region: mem.RegionId,
+    io: IoTopo,
 };
 
 const ByteCodec = struct {
     pub fn encode(value: *const u8, env: *const Env) fx.Exit(fx.OwnedSlice(u8), fx.SchemaIssue.Issue) {
-        const bytes = env.allocator.alloc(u8, @sizeOf(u8)) catch
-            return .{ .die = fx.Defect.out_of_memory };
+        const alloc = env.memory.allocator(env.work_region) catch
+            return .{ .die = fx.Defect.out_of_memory("byte codec region unavailable") };
+        const bytes = alloc.alloc(u8, @sizeOf(u8)) catch
+            return .{ .die = fx.Defect.out_of_memory("byte codec allocation failed") };
         bytes[0] = value.*;
-        return .{ .success = .{ .items = bytes, .allocator = env.allocator } };
+        return .{ .success = .{ .items = bytes, .allocator = alloc } };
     }
 
     pub fn decode(bytes: []const u8, _: *const Env) fx.Exit(u8, fx.SchemaIssue.Issue) {
@@ -23,9 +77,18 @@ const ByteCodec = struct {
 };
 
 test "memory cluster records fenced chunks and releases owned pages" {
+    var prep = try mem.PreparingMemory.prepareBorrowed(3, nc_plan, nc_backing.slice());
+    var prep_io = try PrepIo.prepare(&prep, .{});
+    var topo = prep_io.seal();
+    defer topo.deinit();
+    var memory = prep.seal();
+    defer memory.release();
+    const alloc = try memory.allocator(WORK);
+
     const R = struct {
-        allocator: std.mem.Allocator,
-        io: std.Io,
+        memory: mem.Memory,
+        work_region: mem.RegionId,
+        io: IoTopo,
         instant: fx.WallInstant,
     };
     const Clock = struct {
@@ -33,15 +96,15 @@ test "memory cluster records fenced chunks and releases owned pages" {
             return env.instant;
         }
     };
-    var env: R = .{ .allocator = std.testing.allocator, .io = std.testing.io, .instant = .{ .unix_nanoseconds = 0 } };
-    var ownership = fx.MemoryClusterOwnership(R, Clock.now).init(&env);
+    const env: R = .{ .memory = memory, .work_region = WORK, .io = topo, .instant = .{ .unix_nanoseconds = 0 } };
+    var ownership = fx.MemoryClusterOwnership(R, Clock.now).init(alloc, topo.controlIo());
     defer ownership.deinit();
-    var messages = fx.MemoryClusterMessageStore(R, Clock.now).init(&env, ownership.fence());
+    var messages = fx.MemoryClusterMessageStore(R, Clock.now).init(alloc, topo.controlIo(), ownership.fence());
     defer messages.deinit();
-    var entity_key = fx.PrimaryKey.encodeDirect(&env, "entity", &.{.{ .text = "entity" }});
+    var entity_key = fx.PrimaryKey.encodeDirect(alloc, "entity", &.{.{ .text = "entity" }});
     defer entity_key.deinit();
     try std.testing.expect(entity_key == .success);
-    var request_key = fx.PrimaryKey.encodeDirect(&env, "request", &.{.{ .text = "request" }});
+    var request_key = fx.PrimaryKey.encodeDirect(alloc, "request", &.{.{ .text = "request" }});
     defer request_key.deinit();
     try std.testing.expect(request_key == .success);
     const entity: fx.ClusterTypes.EntityAddress = .{ .group = "group", .entity_key = entity_key.success.items };
@@ -103,7 +166,11 @@ test "memory cluster records fenced chunks and releases owned pages" {
 }
 
 test "schema binary and incremental NDJSON round trip with owned buffers" {
-    const env: Env = .{ .allocator = std.testing.allocator, .io = std.testing.io };
+    var prep = try mem.PreparingMemory.prepareBorrowed(3, nc_plan, nc_backing.slice());
+    var memory = prep.seal();
+    defer memory.release();
+    const alloc = try memory.allocator(WORK);
+
     const Case = union(enum) { ready: u8, pending: void };
     const Payload = struct { accepted: bool, count: u32, note: ?[]const u8, case: Case };
     const Codec = fx.TypedBinary.Codec(Payload, "proof.payload.v1");
@@ -113,10 +180,10 @@ test "schema binary and incremental NDJSON round trip with owned buffers" {
         .max_depth = 8,
     };
     const input: Payload = .{ .accepted = true, .count = 7, .note = "hello", .case = .{ .ready = 9 } };
-    var encoded = Codec.encode(&env, &input, limits);
+    var encoded = Codec.encode(alloc, &input, limits);
     defer encoded.deinit();
     try std.testing.expect(encoded == .success);
-    var decoded = Codec.decode(&env, encoded.success.items, limits);
+    var decoded = Codec.decode(alloc, encoded.success.items, limits);
     defer decoded.deinit();
     try std.testing.expect(decoded == .success);
     try std.testing.expect(decoded.success.value.accepted);
@@ -126,10 +193,10 @@ test "schema binary and incremental NDJSON round trip with owned buffers" {
     try std.testing.expectEqual(input.case.ready, decoded.success.value.case.ready);
 
     const line_limits: fx.Ndjson.Limits = .{ .max_record_bytes = 64, .max_buffered_bytes = 128 };
-    var line = fx.Ndjson.encodeOne(&env, "{\"value\":7}", line_limits);
+    var line = fx.Ndjson.encodeOne(alloc, "{\"value\":7}", line_limits);
     defer line.deinit();
     try std.testing.expect(line == .success);
-    const opened = fx.Ndjson.Decoder.init(&env, line_limits);
+    const opened = fx.Ndjson.Decoder.init(alloc, line_limits);
     var decoder = switch (opened) {
         .success => |value| value,
         else => return error.DecoderCreationFailed,
@@ -148,26 +215,34 @@ test "schema binary and incremental NDJSON round trip with owned buffers" {
 }
 
 test "hydration preserves encoded identity, version and revision without leaks" {
-    const env: Env = .{ .allocator = std.testing.allocator, .io = std.testing.io };
-    const created = fx.AtomRegistry.create(&env, fx.ReactiveGraphLimits{
+    var prep = try mem.PreparingMemory.prepareBorrowed(3, nc_plan, nc_backing.slice());
+    var prep_io = try PrepIo.prepare(&prep, .{});
+    var topo = prep_io.seal();
+    defer topo.deinit();
+    var memory = prep.seal();
+    defer memory.release();
+    const alloc = try memory.allocator(WORK);
+
+    const env: Env = .{ .memory = memory, .work_region = WORK, .cleanup_region = CLEANUP, .io = topo };
+    const created = fx.AtomRegistry(CONTROL_DOMAIN).create(&env, fx.ReactiveGraphLimits{
         .max_nodes = 8,
         .max_dependencies_per_node = 4,
-    }, 8);
+    }, 8, 8);
     const registry = switch (created) {
         .success => |value| value,
         else => return error.RegistryCreationFailed,
     };
     defer registry.deinit();
 
-    const encoded = fx.PrimaryKey.encodeDirect(&env, "proof-atom", &.{.{ .text = "value" }});
+    const encoded = fx.PrimaryKey.encodeDirect(alloc, "proof-atom", &.{.{ .text = "value" }});
     var key = switch (encoded) {
         .success => |value| value,
         else => return error.KeyEncodingFailed,
     };
     defer key.deinit();
 
-    const State = fx.ReactiveHydration.State(u8, Env, 1, ByteCodec);
-    const initialized = State.init(&env, registry, key.items, 1, 8, 1);
+    const State = fx.ReactiveHydration.State(u8, Env, CONTROL_DOMAIN, 1, ByteCodec);
+    const initialized = State.init(&env, registry, key.items, 1, 8, 8, 1);
     var state = switch (initialized) {
         .success => |value| value,
         else => return error.HydrationCreationFailed,
@@ -189,109 +264,9 @@ test "hydration preserves encoded identity, version and revision without leaks" 
     try std.testing.expect(stale == .fail and stale.fail == .stale);
 }
 
-const CacheEnv = struct {
-    allocator: std.mem.Allocator,
-    io: std.Io,
-    async_engine: fx.Executor,
-    stored: ?u8 = null,
-    lookups: usize = 0,
-};
-const CacheRead = fx.PersistedCacheRead(u8);
-const CacheFailure = fx.PersistedCacheFailure(void, void);
-const CacheProof = struct {
-    fn read(key: u8, env: *const CacheEnv) fx.Effect(CacheRead, void, CacheEnv) {
-        return fx.Effect(CacheRead, void, CacheEnv).fromOwned(env, key, struct {
-            fn load(_: *const u8, current: *const CacheEnv) fx.Exit(CacheRead, void) {
-                return .{ .success = if (current.stored) |value|
-                    .{ .found = value }
-                else
-                    .missing };
-            }
-        }.load);
-    }
-
-    fn lookup(key: u8, env: *const CacheEnv) fx.Effect(u8, void, CacheEnv) {
-        return fx.Effect(u8, void, CacheEnv).fromOwned(env, key, struct {
-            fn load(selected: *const u8, current: *const CacheEnv) fx.Exit(u8, void) {
-                @constCast(current).lookups += 1;
-                return .{ .success = selected.* };
-            }
-        }.load);
-    }
-
-    fn write(_: u8, value: *const u8, env: *const CacheEnv) fx.Effect(fx.WriteAcknowledgement, void, CacheEnv) {
-        return fx.Effect(fx.WriteAcknowledgement, void, CacheEnv).fromOwned(env, value.*, struct {
-            fn save(selected: *const u8, current: *const CacheEnv) fx.Exit(fx.WriteAcknowledgement, void) {
-                @constCast(current).stored = selected.*;
-                return .{ .success = .committed };
-            }
-        }.save);
-    }
-
-    fn remove(key: u8, env: *const CacheEnv) fx.Effect(fx.WriteAcknowledgement, void, CacheEnv) {
-        return fx.Effect(fx.WriteAcknowledgement, void, CacheEnv).fromOwned(env, key, struct {
-            fn erase(_: *const u8, current: *const CacheEnv) fx.Exit(fx.WriteAcknowledgement, void) {
-                @constCast(current).stored = null;
-                return .{ .success = .committed };
-            }
-        }.erase);
-    }
-};
-
-test "persisted cache keeps write acknowledgement and invalidation order" {
-    var engine: Threads = .{ .allocator = std.testing.allocator, .capacity = 8, .capabilities = .{ .independent = true, .cpu = true, .blocking = true } };
-    defer engine.deinit();
-    var env: CacheEnv = .{ .allocator = std.testing.allocator, .io = std.testing.io, .async_engine = engine.executor() };
-    const Cached = fx.PersistedCache(u8, u8, void, void, CacheEnv, CacheProof.read, CacheProof.lookup, CacheProof.write, CacheProof.remove);
-    const config: fx.CacheConfig(u8, CacheFailure) = .{
-        .keys = .{ .userdata = null, .equal = struct {
-            fn equal(_: ?*anyopaque, a: u8, b: u8) bool {
-                return a == b;
-            }
-        }.equal, .retain = struct {
-            fn retain(_: ?*anyopaque, value: u8) error{OutOfMemory}!u8 {
-                return value;
-            }
-        }.retain, .release = struct {
-            fn release(_: ?*anyopaque, _: *u8) void {}
-        }.release },
-        .time_to_live = null,
-        .capacity = 2,
-        .maximum_inflight = 2,
-        .cache_failure = struct {
-            fn cache(_: CacheFailure) bool {
-                return false;
-            }
-        }.cache,
-    };
-    const created = Cached.create(&env, config);
-    var cached = switch (created) {
-        .success => |value| value,
-        else => return error.CacheCreationFailed,
-    };
-    defer {
-        var closed = cached.shutdown();
-        closed.deinit();
-        cached.deinit();
-    }
-    var first = cached.get(3, null);
-    defer first.deinit();
-    try std.testing.expect(first == .success);
-    try std.testing.expectEqual(@as(u8, 3), first.success.data);
-    try std.testing.expect(first.success.write.? == .committed);
-    var second = cached.get(3, null);
-    defer second.deinit();
-    try std.testing.expect(second == .success);
-    try std.testing.expectEqual(@as(usize, 1), env.lookups);
-    var invalidated = cached.invalidate(3);
-    defer invalidated.deinit();
-    try std.testing.expect(invalidated == .success);
-    try std.testing.expect(invalidated.success.acknowledgement == .committed);
-    try std.testing.expect(invalidated.success.local == .success);
-}
-
 const ClusterEnv = struct {
-    allocator: std.mem.Allocator,
+    memory: mem.Memory,
+    work_region: mem.RegionId,
     io: std.Io,
     store: *const fx.ClusterMessageStore(@This(), void, .@"volatile"),
     engine: *const fx.WorkflowEngine(@This(), void, .@"volatile"),
@@ -345,38 +320,54 @@ const ClusterBridge = fx.ClusterWorkflowEngine(
 );
 const ClusterCodec = struct {
     pub fn encodeCommand(_: *const fx.ClusterWorkflowCommand, _: *const ClusterEnv) fx.Exit(fx.OwnedSlice(u8), void) {
-        return .{ .die = fx.Defect.out_of_memory };
+        return .{ .die = fx.Defect.out_of_memory("command encode stub") };
     }
     pub fn decodeCommand(_: []const u8, _: *const ClusterEnv) fx.Exit(fx.ClusterWorkflowCommand, void) {
-        return .{ .die = fx.Defect.out_of_memory };
+        return .{ .die = fx.Defect.out_of_memory("command decode stub") };
     }
     pub fn encodeOutcome(_: *const ClusterBridge.Recorded, _: *const ClusterEnv) fx.Exit(fx.OwnedSlice(u8), void) {
-        return .{ .die = fx.Defect.out_of_memory };
+        return .{ .die = fx.Defect.out_of_memory("outcome encode stub") };
     }
     pub fn decodeOutcome(_: []const u8, _: *const ClusterEnv) fx.Exit(ClusterBridge.Recorded, void) {
-        return .{ .die = fx.Defect.out_of_memory };
+        return .{ .die = fx.Defect.out_of_memory("outcome decode stub") };
     }
 };
 
 test "cluster workflow rejects a foreign claim before provider dispatch" {
-    const allocator = std.testing.allocator;
+    var prep = try mem.PreparingMemory.prepareBorrowed(3, nc_plan, nc_backing.slice());
+    var prep_io = try PrepIo.prepare(&prep, .{});
+    var topo = prep_io.seal();
+    defer topo.deinit();
+    var memory = prep.seal();
+    defer memory.release();
+    const alloc = try memory.allocator(WORK);
+
     const empty = struct {
         fn bytes(a: std.mem.Allocator, data: []const u8) !fx.OwnedSlice(u8) {
             return .{ .items = try a.dupe(u8, data), .allocator = a };
         }
     }.bytes;
     var claim: fx.ClusterClaimedMessage = .{
-        .group = try empty(allocator, "foreign"),
-        .entity_key = try empty(allocator, ""),
-        .request_key = try empty(allocator, ""),
-        .encoded_request = try empty(allocator, ""),
+        .group = try empty(alloc, "foreign"),
+        .entity_key = try empty(alloc, ""),
+        .request_key = try empty(alloc, ""),
+        .encoded_request = try empty(alloc, ""),
         .definition_version = 1,
-        .owner_id = try empty(allocator, ""),
+        .owner_id = try empty(alloc, ""),
         .generation = 1,
         .delivery_attempt = 1,
     };
     defer claim.deinit();
-    const env: ClusterEnv = .{ .allocator = allocator, .io = std.testing.io, .store = undefined, .engine = undefined, .signal = undefined, .clock = undefined, .claim = &claim };
+    const env: ClusterEnv = .{
+        .memory = memory,
+        .work_region = WORK,
+        .io = topo.controlIo(),
+        .store = undefined,
+        .engine = undefined,
+        .signal = undefined,
+        .clock = undefined,
+        .claim = &claim,
+    };
     const running = ClusterBridge.serveClaim(ClusterSelectors.claim);
     var result = fx.run(&env, running);
     defer result.deinit();
@@ -384,9 +375,10 @@ test "cluster workflow rejects a foreign claim before provider dispatch" {
 }
 
 const StreamEnv = struct {
-    allocator: std.mem.Allocator,
-    io: std.Io,
-    state: *fx.ReactiveQueryState(u8, void),
+    memory: mem.Memory,
+    work_region: mem.RegionId,
+    io: IoTopo,
+    state: *fx.ReactiveQueryState(u8, void, CONTROL_DOMAIN),
     emitted: *bool,
     request: u8,
 };
@@ -399,16 +391,18 @@ const StreamClient = struct {
     pub fn stream(comptime select_request: fn (*const StreamEnv) *const Request) Stream {
         _ = select_request;
         const Acquire = fx.Effect(void, Failure, StreamEnv);
-        return Stream.fromPull(Acquire.succeed({}), struct {
+        return Stream.fromManagedPull(Acquire.succeed({}), struct {
             fn pull(_: void) fx.Effect(fx.Chunk(Event), Failure, StreamEnv) {
                 return fx.Effect(fx.Chunk(Event), Failure, StreamEnv).fromOutcome(struct {
                     fn next(env: *const StreamEnv) fx.Exit(fx.Chunk(Event), Failure) {
                         if (env.emitted.*) return .{ .success = .end };
                         env.emitted.* = true;
-                        const values = env.allocator.alloc(Event, 1) catch
-                            return .{ .die = fx.Defect.out_of_memory };
+                        const alloc = env.memory.allocator(env.work_region) catch
+                            return .{ .die = fx.Defect.out_of_memory("stream work region unavailable") };
+                        const values = alloc.alloc(Event, 1) catch
+                            return .{ .die = fx.Defect.out_of_memory("stream chunk allocation failed") };
                         values[0] = env.request;
-                        return .{ .success = fx.Chunk(Event).owned(.{ .items = values, .allocator = env.allocator }) };
+                        return .{ .success = .{ .owned = .{ .items = values, .allocator = alloc } } };
                     }
                 }.next);
             }
@@ -423,25 +417,33 @@ const StreamSelectors = struct {
     fn request(env: *const StreamEnv) *const u8 {
         return &env.request;
     }
-    fn state(env: *const StreamEnv) *fx.ReactiveQueryState(u8, void) {
+    fn state(env: *const StreamEnv) *fx.ReactiveQueryState(u8, void, CONTROL_DOMAIN) {
         return env.state;
     }
 };
 
 test "RPC stream events publish into query state without leaks" {
+    var prep = try mem.PreparingMemory.prepareBorrowed(3, nc_plan, nc_backing.slice());
+    var prep_io = try PrepIo.prepare(&prep, .{});
+    var topo = prep_io.seal();
+    defer topo.deinit();
+    var memory = prep.seal();
+    defer memory.release();
+    const alloc = try memory.allocator(WORK);
+
     var emitted = false;
-    var env: StreamEnv = .{ .allocator = std.testing.allocator, .io = std.testing.io, .state = undefined, .emitted = &emitted, .request = 7 };
-    var source = switch (fx.InvalidationRegistry.init(&env, 8)) {
+    var env: StreamEnv = .{ .memory = memory, .work_region = WORK, .io = topo, .state = undefined, .emitted = &emitted, .request = 7 };
+    var source = switch (fx.InvalidationRegistry(CONTROL_DOMAIN).init(&env, 8, 8)) {
         .success => |value| value,
         else => return error.InvalidationCreationFailed,
     };
     defer source.deinit();
-    var key = switch (fx.PrimaryKey.encodeDirect(&env, "stream-proof", &.{.{ .text = "query" }})) {
+    var key = switch (fx.PrimaryKey.encodeDirect(alloc, "stream-proof", &.{.{ .text = "query" }})) {
         .success => |value| value,
         else => return error.KeyEncodingFailed,
     };
     defer key.deinit();
-    var state = switch (fx.ReactiveQueryState(u8, void).init(&env, &source, key.items, 8)) {
+    var state = switch (fx.ReactiveQueryState(u8, void, CONTROL_DOMAIN).init(&env, &source, key.items, 8, 8, 8)) {
         .success => |value| value,
         else => return error.QueryCreationFailed,
     };

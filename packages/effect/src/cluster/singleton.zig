@@ -1,8 +1,8 @@
 //! Logical singleton execution using an injected ownership capability. This
 //! grants one active lease, not exactly-once external side effects; callers
 //! use stable request identities and saved results for replay safety.
-const effects = @import("../effect.zig");
-const outcomes = @import("../outcome.zig");
+const effects = @import("../core/effect.zig");
+const outcomes = @import("../core/outcome.zig");
 const ownership = @import("cluster_capabilities.zig");
 
 /// Run work under a fenced singleton lease.

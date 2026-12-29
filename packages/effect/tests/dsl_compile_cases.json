@@ -25,7 +25,7 @@
     "case": "NEG-23"
   },
   "dsl_schedule_owned_reuse": {
-    "diagnostic": "owning schedule state requires a fresh retryFrom policy factory",
+    "diagnostic": "owning schedule state requires a fresh policy factory",
     "valid_companion": "tests/compile_pass/dsl_schedule_owned_reuse.zig",
     "case": "NEG-26"
   },
@@ -95,12 +95,12 @@
     "case": "NEG-37"
   },
   "dsl_unknown_binding": {
-    "diagnostic": "program binding 'missing' is unknown",
+    "diagnostic": "no field named 'missing'",
     "valid_companion": "tests/compile_pass/dsl_unknown_binding.zig",
     "case": "NEG-20"
   },
   "dsl_duplicate_binding": {
-    "diagnostic": "program duplicate binding 'a'",
+    "diagnostic": "dsl.program contains duplicate step name 'a'",
     "valid_companion": "tests/compile_pass/dsl_duplicate_binding.zig",
     "case": "NEG-21"
   },
@@ -580,7 +580,7 @@
     "case": "RPC-06"
   },
   "dsl_rpc_middleware_capabilities": {
-    "diagnostic": "RPC handler environment must preserve allocator and io capabilities",
+    "diagnostic": "environment field 'io' must have type std.Io or expose 'pub fn controlIo(@This()) std.Io'",
     "valid_companion": "tests/compile_pass/dsl_rpc_middleware_capabilities.zig",
     "case": "RPC-06"
   },
@@ -650,7 +650,7 @@
     "case": "RPC-06"
   },
   "dsl_rpc_captured_stream_scope": {
-    "diagnostic": "runtime RPC stream opening requires the operation's existing Scope(Error)",
+    "diagnostic": "runtime RPC stream opening requires the operation's existing Scope(Error, domain)",
     "valid_companion": "tests/compile_pass/dsl_rpc_captured_stream_scope.zig",
     "case": "RPC-06"
   },
@@ -685,7 +685,7 @@
     "case": "RPC-06"
   },
   "dsl_reader_retention_ownership": {
-    "diagnostic": "reader retention requires declared native capture ownership",
+    "diagnostic": "capture ownership requires public deinit(*T) void evidence",
     "valid_companion": "tests/compile_pass/dsl_reader_retention_ownership.zig",
     "case": "NEG-19"
   },
@@ -725,7 +725,7 @@
     "case": "CODEC-07"
   },
   "dsl_owned_codec_writer_environment": {
-    "diagnostic": "makeCodec.writeWith requires caller environment allocator",
+    "diagnostic": "makeCodec.writeWith requires sealed memory: Memory in R",
     "valid_companion": "tests/compile_pass/dsl_owned_codec_writer_environment.zig",
     "case": "CODEC-07"
   },
@@ -735,22 +735,22 @@
     "case": "CODEC-04"
   },
   "dsl_program_forward": {
-    "diagnostic": "program binding 'future' is unknown",
+    "diagnostic": "no field named 'future'",
     "valid_companion": "tests/compile_pass/dsl_program_forward.zig",
     "case": "NEG-20"
   },
   "dsl_program_branch_join": {
-    "diagnostic": "program branch 'answer' has incompatible result/ownership joins",
+    "diagnostic": "dsl.program.native Exit error type mismatch",
     "valid_companion": "tests/compile_pass/dsl_program_branch_join.zig",
     "case": "NEG-22"
   },
   "dsl_program_branch_context": {
-    "diagnostic": "program branch else error type mismatch",
+    "diagnostic": "dsl.program.tryStep .on_error must return",
     "valid_companion": "tests/compile_pass/dsl_program_branch_context.zig",
     "case": "NEG-22"
   },
   "dsl_program_region_binding": {
-    "diagnostic": "program binding 'inside' is unknown",
+    "diagnostic": "no field named 'inside'",
     "valid_companion": "tests/compile_pass/dsl_program_region_binding.zig",
     "case": "NEG-21"
   },
@@ -760,37 +760,37 @@
     "case": "NEG-26"
   },
   "dsl_program_inference_environment": {
-    "diagnostic": "program.describe needs an environment anchor",
+    "diagnostic": "dsl.program.native callback must accept exactly one context parameter",
     "valid_companion": "tests/compile_pass/dsl_program_inference_environment.zig",
     "case": "INF-13"
   },
   "dsl_program_inference_environment_conflict": {
-    "diagnostic": "program callback environment evidence conflicts",
+    "diagnostic": "dsl.program.effect: effect environment type",
     "valid_companion": "tests/compile_pass/dsl_program_inference_environment_conflict.zig",
     "case": "INF-11"
   },
   "dsl_program_inference_error_conflict": {
-    "diagnostic": "program callback error evidence conflicts",
+    "diagnostic": "dsl.program.effect: effect error types do not match",
     "valid_companion": "tests/compile_pass/dsl_program_inference_error_conflict.zig",
     "case": "INF-11"
   },
   "dsl_program_inference_anchor": {
-    "diagnostic": "program.describeWith unknown role 'allocator'",
+    "diagnostic": "dsl.program.native unknown role 'allocator'",
     "valid_companion": "tests/compile_pass/dsl_program_inference_anchor.zig",
     "case": "INF-13"
   },
   "dsl_program_condition_environment": {
-    "diagnostic": "program callback environment evidence conflicts",
+    "diagnostic": "dsl.program.lease: environment",
     "valid_companion": "tests/compile_pass/dsl_program_condition_environment.zig",
     "case": "INF-13"
   },
   "dsl_program_release_environment": {
-    "diagnostic": "program callback environment evidence conflicts",
+    "diagnostic": "dsl.program.resource.release: effect environment type",
     "valid_companion": "tests/compile_pass/dsl_program_release_environment.zig",
     "case": "INF-13"
   },
   "dsl_program_release_error": {
-    "diagnostic": "program callback error evidence conflicts",
+    "diagnostic": "dsl.program.resource.release: effect error types do not match",
     "valid_companion": "tests/compile_pass/dsl_program_release_error.zig",
     "case": "INF-13"
   },
@@ -810,27 +810,27 @@
     "case": "WF-07"
   },
   "dsl_stream_append": {
-    "diagnostic": "stream append item/error/environment mismatch",
+    "diagnostic": "found '*const core.stream.Stream(u64",
     "valid_companion": "tests/compile_pass/dsl_stream_append.zig"
   },
   "dsl_stream_yield": {
-    "diagnostic": "stream.yield requires the exact Effect(A,E,R)",
+    "diagnostic": "dsl.streams.map callback return type must match",
     "valid_companion": "tests/compile_pass/dsl_stream_yield.zig"
   },
   "dsl_stream_bind": {
-    "diagnostic": "stream plan requires an exact Stream(Item,E,R)",
+    "diagnostic": "dsl.streams.filter expects *const Stream(A, E, R)",
     "valid_companion": "tests/compile_pass/dsl_stream_bind.zig"
   },
   "dsl_stream_lifecycle": {
-    "diagnostic": "stream missing required role 'release'",
+    "diagnostic": "dsl.streams.filter predicate must return bool or Effect(bool, E, R)",
     "valid_companion": "tests/compile_pass/dsl_stream_lifecycle.zig"
   },
   "dsl_stream_environment": {
-    "diagnostic": "stream.pull error/environment mismatch; use explicit mapping/projection",
+    "diagnostic": "dsl.streams.map callback expected parameter *const dsl_stream_environment.R; got *const dsl_stream_environment.Other",
     "valid_companion": "tests/compile_pass/dsl_stream_environment.zig"
   },
   "dsl_stream_bound": {
-    "diagnostic": "type 'usize' cannot represent value '-1'",
+    "diagnostic": "type 'usize' cannot represent integer value '-1'",
     "valid_companion": "tests/compile_pass/dsl_stream_bound.zig"
   },
   "dsl_activation_effect": {
@@ -862,7 +862,7 @@
     "valid_companion": "tests/compile_pass/dsl_projection_effectful_fold.zig"
   },
   "dsl_program_input_escape": {
-    "diagnostic": "program captured input storage cannot escape its scope",
+    "diagnostic": "dsl.program Success cannot escape BorrowedInput(",
     "valid_companion": "tests/compile_pass/dsl_program_input_escape.zig"
   },
   "dsl_workflow_traversal_duplicate": {
@@ -896,7 +896,7 @@
     "case": "NEG-30"
   },
   "dsl_sink_transition": {
-    "diagnostic": "fold.step expected Control or exact Effect(Control,E,R)",
+    "diagnostic": "fold.step must return sink.Control or Effect(sink.Control, E, R)",
     "valid_companion": "tests/compile_pass/dsl_sink_transition.zig",
     "case": "NEG-29"
   },

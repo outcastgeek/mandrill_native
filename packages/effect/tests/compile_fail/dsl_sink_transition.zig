@@ -1,17 +1,16 @@
 const fx = @import("effect");
-const std = @import("std");
-const R = struct { allocator: std.mem.Allocator, io: std.Io };
-const P = fx.Effect(u32, void, R);
+const R = struct { memory: fx.memory.Memory, work_region: fx.memory.RegionId = fx.memory.RegionId.named("work") };
 fn initialize(_: *const R) u32 {
     return 0;
 }
 fn finish(value: *u32, _: *const R) u32 {
     return value.*;
 }
-const source = fx.dsl.streams.yieldEffect(P.succeed(1));
-fn step(_: *u32, _: *const u32, _: *const R) bool {
+fn step(_: *u32, _: u32, _: *const R) bool {
     return true;
 }
+const range = fx.dsl.streams.Range(u32).init(0, 3);
+const source = fx.dsl.streams.range(u32, void, R, &range);
 pub fn main() void {
-    _ = fx.SinkBuilder.fold(.{ .initialize = initialize, .step = step, .finish = finish }).run(source);
+    _ = fx.dsl.streams.fold(&source, .{ .initialize = initialize, .step = step, .finish = finish });
 }

@@ -1,9 +1,9 @@
 //! Typed event definitions. A stable tag and version pair owns its payload,
 //! success and domain-error schema relationships at comptime.
 const std = @import("std");
-const effects = @import("../effect.zig");
-const keys = @import("../primary_key.zig");
-const outcomes = @import("../outcome.zig");
+const effects = @import("../core/effect.zig");
+const keys = @import("../services/primary_key.zig");
+const outcomes = @import("../core/outcome.zig");
 const Issue = @import("../schema/schema_issue.zig").Issue;
 const journal = @import("event_journal.zig");
 const log = @import("event_log.zig");

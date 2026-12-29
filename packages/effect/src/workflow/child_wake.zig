@@ -2,8 +2,8 @@
 //! encoded Exit independently of the wake attempt. A failed or lost wake is
 //! reconciled from pending completions; acknowledgement is a separate step
 //! performed only after the parent consumes the recorded reason.
-const outcomes = @import("../outcome.zig");
-const effects = @import("../effect.zig");
+const outcomes = @import("../core/outcome.zig");
+const effects = @import("../core/effect.zig");
 const children = @import("child_store.zig");
 const workflow = @import("workflow_engine.zig");
 const types = @import("workflow_types.zig");
@@ -122,7 +122,7 @@ pub fn completeAndWake(
     return Out.deferEffect(struct {
         fn start(env: *const R) Out {
             var recorded = Child.complete(select_children, select_link, select_exit);
-            return recorded.flatMapOwned(env, struct {
+            return recorded.flatMapOwned(env, Report, struct {
                 fn after(completion: children.CompleteResult, current: *const R) Out {
                     if (completion != .recorded and completion != .already_recorded)
                         return Out.fromOwnedSuccess(current, .{ .completion = completion, .wake = null });
@@ -179,7 +179,7 @@ pub fn reconcile(
     return Out.deferEffect(struct {
         fn start(env: *const R) Out {
             var reading = Child.pending(select_children, select_parent);
-            return reading.flatMapOwned(env, struct {
+            return reading.flatMapOwned(env, Report, struct {
                 fn after(pending: outcomes.OwnedSlice(children.Pending), current: *const R) Out {
                     var owned = pending;
                     const count = owned.items.len;

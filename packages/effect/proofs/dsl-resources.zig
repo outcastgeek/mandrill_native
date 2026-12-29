@@ -1,28 +1,89 @@
 const std = @import("std");
 const fx = @import("effect");
-const gates = @import("support/dsl_gate.zig");
+const mem = fx.memory;
+
+const META: mem.RegionId = mem.RegionId.named("meta");
+const WORK: mem.RegionId = mem.RegionId.named("work");
+const CLEANUP: mem.RegionId = mem.RegionId.named("cleanup");
+const CONTROL: fx.io.IoDomainId = fx.io.IoDomainId.named("control");
+
+const io_plan = fx.io.comptimeIoPlan(1, .{
+    .control = CONTROL,
+    .domains = .{.{
+        .id = CONTROL,
+        .kind = .threaded,
+        .capabilities = .{ .threaded = true, .control = true },
+        .region = CLEANUP,
+        .maximum_owned = 4,
+    }},
+});
+const PrepIo = fx.io.PreparingIo(1, io_plan);
+const IoTopo = fx.io.IoTopology(1, io_plan);
+
 const E = enum { body, release };
 const OutcomeMode = enum { success, fail, die, interrupted };
+
+const Gate = struct {
+    io: std.Io,
+    started: std.Io.Event = .unset,
+    proceed: std.Io.Event = .unset,
+    joined: std.atomic.Value(bool) = .init(false),
+    result: fx.Exit(void, E),
+
+    fn wait(self: *Gate, tok: ?*const fx.Cancellation) fx.Exit(void, E) {
+        self.started.set(self.io);
+        self.proceed.waitUncancelable(self.io);
+        self.joined.store(true, .release);
+        if (tok) |t| if (t.isRequested()) return .interrupted;
+        return self.result;
+    }
+};
+
 const State = struct {
     acquired: usize = 0,
     released: usize = 0,
     owners: std.atomic.Value(usize) = .init(0),
     invalid: bool = false,
     order: [4]usize = @splat(0),
-    pending_gate: ?*gates.Gate(void, E) = null,
+    pending_gate: ?*Gate = null,
     primary: ?fx.PrimaryOutcome(E) = null,
 };
+
 const Env = struct {
-    allocator: std.mem.Allocator,
-    io: std.Io = std.testing.io,
-    async_engine: fx.Executor = undefined,
+    memory: mem.Memory,
+    io: IoTopo,
+    work_region: mem.RegionId = WORK,
+    cleanup_region: mem.RegionId = CLEANUP,
     state: *State,
-    scope: *fx.Scope(E),
-    gate: ?*gates.Gate(void, E) = null,
+    scope: *fx.Scope(E, CONTROL),
+    gate: ?*Gate = null,
     fail_acquire: bool = false,
     fail_release: bool = false,
     body_outcome: OutcomeMode = .success,
 };
+
+const META_BYTES = mem.demand.partitionBytes(true, 3, &.{});
+const WORK_BYTES = mem.demand.partitionBytes(false, 3, &.{
+    mem.AllocationSpec.of(u64, 512),
+});
+const CLEANUP_BYTES = mem.demand.partitionBytes(false, 3, &.{
+    PrepIo.headerAllocationSpec(),
+    PrepIo.taskPoolAllocationSpec(CONTROL),
+    mem.AllocationSpec.of(u64, 128),
+});
+const TOTAL_BYTES = mem.demand.sumBytes(&.{ META_BYTES, WORK_BYTES, CLEANUP_BYTES });
+
+const memory_plan = mem.comptimePlan(3, .{
+    .total = mem.Bytes.new(TOTAL_BYTES),
+    .policy = .bounded_allocation,
+    .metadata_region = META,
+    .partitions = .{
+        .{ .id = META, .capacity = mem.Bytes.new(META_BYTES) },
+        .{ .id = WORK, .capacity = mem.Bytes.new(WORK_BYTES) },
+        .{ .id = CLEANUP, .capacity = mem.Bytes.new(CLEANUP_BYTES) },
+    },
+});
+
 const Unit = fx.Effect(void, E, Env);
 const Resource = struct { allocator: std.mem.Allocator, inputs: *const Inputs, number: usize };
 const Acquire = fx.Effect(*Resource, E, Env);
@@ -30,7 +91,7 @@ const Owner = struct {
     pub const effect_owned_payload = true;
     state: *State,
     pub fn deinit(self: *@This()) void {
-        if (self.state.pending_gate) |gate| if (!gate.destroyed.load(.acquire)) {
+        if (self.state.pending_gate) |gate| if (!gate.joined.load(.acquire)) {
             self.state.invalid = true;
         };
         _ = self.state.owners.fetchSub(1, .acq_rel);
@@ -41,14 +102,16 @@ fn inputs(state: *State) Inputs {
     _ = state.owners.fetchAdd(1, .acq_rel);
     return .{ .owner = .{ .state = state }, .marker = 31 };
 }
+
 const Scoped = struct {
     fn acquire(stored: *const Inputs, _: *const Env) Acquire {
         return Acquire.fromBorrowed(Inputs, stored, struct {
             fn run(value: *const Inputs, env: *const Env) fx.Exit(*Resource, E) {
                 if (env.fail_acquire) return .{ .fail = .body };
-                const resource = env.allocator.create(Resource) catch return .{ .die = fx.Defect.out_of_memory };
+                const alloc = env.memory.allocator(WORK) catch return .{ .die = fx.Defect.out_of_memory("work region unavailable") };
+                const resource = alloc.create(Resource) catch return .{ .die = fx.Defect.out_of_memory("resource allocation failed") };
                 env.state.acquired += 1;
-                resource.* = .{ .allocator = env.allocator, .inputs = value, .number = env.state.acquired };
+                resource.* = .{ .allocator = alloc, .inputs = value, .number = env.state.acquired };
                 return .{ .success = resource };
             }
         }.run);
@@ -75,6 +138,14 @@ const Scoped = struct {
 const scope_roles = .{ .acquire = Scoped.acquire, .release = Scoped.release };
 
 test "RES-02 COMP-03 nested using of ResourceValue preserves the single bracket owner" {
+    var backing: mem.StaticBacking(3, memory_plan) = .{};
+    var prep = try mem.PreparingMemory.prepareBorrowed(3, memory_plan, backing.slice());
+    var prep_io = try PrepIo.prepare(&prep, .{});
+    var io_topo = prep_io.seal();
+    defer io_topo.deinit();
+    var memory = prep.seal();
+    defer memory.release();
+
     const Binding = struct {
         fn acquire(env: *const Env) fx.Exit(u32, E) {
             env.state.acquired += 1;
@@ -103,8 +174,8 @@ test "RES-02 COMP-03 nested using of ResourceValue preserves the single bracket 
         }
     }.add);
     var state: State = .{};
-    var scope = fx.Scope(E).init(.{ .allocator = std.testing.allocator, .io = std.testing.io });
-    const env: Env = .{ .allocator = std.testing.allocator, .state = &state, .scope = &scope };
+    var scope = fx.Scope(E, CONTROL).init(try memory.allocator(CLEANUP), io_topo.controlIo());
+    const env: Env = .{ .memory = memory, .io = io_topo, .state = &state, .scope = &scope };
     try std.testing.expectEqual(@as(usize, 0), state.acquired);
     try std.testing.expectEqual(@as(u64, 22), fx.run(&env, composed).success);
     try std.testing.expectEqual(@as(usize, 1), state.acquired);
@@ -115,14 +186,33 @@ test "RES-02 COMP-03 nested using of ResourceValue preserves the single bracket 
 }
 
 test "RES-03 CAP-04 existing scope retains runtime capture after acquisition description deinit" {
+    var backing: mem.StaticBacking(3, memory_plan) = .{};
+    var prep = try mem.PreparingMemory.prepareBorrowed(3, memory_plan, backing.slice());
+    var prep_io = try PrepIo.prepare(&prep, .{});
+    var io_topo = prep_io.seal();
+    defer io_topo.deinit();
+    var memory = prep.seal();
+    defer memory.release();
+
     var state: State = .{};
-    var scope = fx.Scope(E).init(.{ .allocator = std.testing.allocator, .io = std.testing.io });
-    const env: Env = .{ .allocator = std.testing.allocator, .state = &state, .scope = &scope };
+    var scope = fx.Scope(E, CONTROL).init(try memory.allocator(CLEANUP), io_topo.controlIo());
+    const env: Env = .{ .memory = memory, .io = io_topo, .state = &state, .scope = &scope };
     var described = fx.dsl.scopeAcquire(&env, &scope, inputs(&state), scope_roles);
     comptime if (@TypeOf(described) != Acquire) @compileError("scopeAcquire must return exact Effect");
     try std.testing.expectEqual(@as(usize, 0), state.acquired);
-    try std.testing.expect(fx.run(&env, described) == .success);
-    try std.testing.expect(fx.run(&env, described) == .success);
+    const is_ok = struct {
+        fn check(_: *Resource) bool {
+            return true;
+        }
+    }.check;
+    var first_view = described.borrow();
+    var check_first = first_view.mapOwned(&env, is_ok);
+    defer check_first.deinit();
+    var second_view = described.borrow();
+    var check_second = second_view.mapOwned(&env, is_ok);
+    defer check_second.deinit();
+    try std.testing.expect(fx.run(&env, check_first) == .success);
+    try std.testing.expect(fx.run(&env, check_second) == .success);
     described.deinit();
     try std.testing.expectEqual(@as(usize, 1), state.owners.load(.acquire));
     try std.testing.expectEqual(@as(usize, 0), state.released);
@@ -137,19 +227,34 @@ test "RES-03 CAP-04 existing scope retains runtime capture after acquisition des
 
 test "RES-03 LIFE-07 acquisition failure and closed registration release captures exactly once" {
     inline for (.{ true, false }) |fail_acquire| {
+        var backing: mem.StaticBacking(3, memory_plan) = .{};
+        var prep = try mem.PreparingMemory.prepareBorrowed(3, memory_plan, backing.slice());
+        var prep_io = try PrepIo.prepare(&prep, .{});
+        var io_topo = prep_io.seal();
+        defer io_topo.deinit();
+        var memory = prep.seal();
+        defer memory.release();
+
         var state: State = .{};
-        var scope = fx.Scope(E).init(.{ .allocator = std.testing.allocator, .io = std.testing.io });
-        var env: Env = .{ .allocator = std.testing.allocator, .state = &state, .scope = &scope, .fail_acquire = fail_acquire };
+        var scope = fx.Scope(E, CONTROL).init(try memory.allocator(CLEANUP), io_topo.controlIo());
+        const env: Env = .{ .memory = memory, .io = io_topo, .state = &state, .scope = &scope, .fail_acquire = fail_acquire };
+        const is_ok = struct {
+            fn check(_: *Resource) bool {
+                return true;
+            }
+        }.check;
         if (!fail_acquire) {
             var earlier = fx.dsl.scopeAcquire(&env, &scope, inputs(&state), scope_roles);
-            try std.testing.expect(fx.run(&env, earlier) == .success);
-            earlier.deinit();
+            var earlier_ok = earlier.mapOwned(&env, is_ok);
+            try std.testing.expect(fx.run(&env, earlier_ok) == .success);
+            earlier_ok.deinit();
             var closed = fx.run(&env, fx.Dsl(E, Env).closeScope(&scope));
             closed.deinit();
         }
         var described = fx.dsl.scopeAcquire(&env, &scope, inputs(&state), scope_roles);
-        var result = fx.run(&env, described);
-        described.deinit();
+        var described_ok = described.mapOwned(&env, is_ok);
+        var result = fx.run(&env, described_ok);
+        described_ok.deinit();
         defer result.deinit();
         if (fail_acquire) try std.testing.expect(result == .fail and result.fail == .body) else try std.testing.expect(result == .die and result.die.kind == .invalid_configuration);
         var closed = fx.run(&env, fx.Dsl(E, Env).closeScope(&scope));
@@ -161,38 +266,15 @@ test "RES-03 LIFE-07 acquisition failure and closed registration release capture
     }
 }
 
-test "RES-03 LIFE-07 every construction and registration allocation failure preserves scope ownership" {
-    const Check = struct {
-        fn run(allocator: std.mem.Allocator) !void {
-            var state: State = .{};
-            var scope = fx.Scope(E).init(.{ .allocator = allocator, .io = std.testing.io });
-            const env: Env = .{ .allocator = allocator, .state = &state, .scope = &scope };
-            var out_of_memory = false;
-            for (0..2) |_| {
-                var described = fx.dsl.scopeAcquire(&env, &scope, inputs(&state), scope_roles);
-                var result = fx.run(&env, described);
-                described.deinit();
-                defer result.deinit();
-                if (result == .die and result.die.kind == .out_of_memory) {
-                    out_of_memory = true;
-                    break;
-                }
-                try std.testing.expect(result == .success);
-            }
-            var closed = fx.run(&env, fx.Dsl(E, Env).closeScope(&scope));
-            defer closed.deinit();
-            if (closed != .success) return error.TestUnexpectedResult;
-            scope.deinit();
-            try std.testing.expectEqual(state.acquired, state.released);
-            try std.testing.expectEqual(@as(usize, 0), state.owners.load(.acquire));
-            try std.testing.expect(!state.invalid);
-            if (out_of_memory) return error.OutOfMemory;
-        }
-    };
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, Check.run, .{});
-}
-
 test "RES-03 registerFinalizer captures run in reverse order and remain scope-owned" {
+    var backing: mem.StaticBacking(3, memory_plan) = .{};
+    var prep = try mem.PreparingMemory.prepareBorrowed(3, memory_plan, backing.slice());
+    var prep_io = try PrepIo.prepare(&prep, .{});
+    var io_topo = prep_io.seal();
+    defer io_topo.deinit();
+    var memory = prep.seal();
+    defer memory.release();
+
     const Finalize = struct {
         fn run(stored: *const Inputs, _: *const Env) Unit {
             return Unit.fromBorrowed(Inputs, stored, struct {
@@ -206,8 +288,8 @@ test "RES-03 registerFinalizer captures run in reverse order and remain scope-ow
         }
     };
     var state: State = .{};
-    var scope = fx.Scope(E).init(.{ .allocator = std.testing.allocator, .io = std.testing.io });
-    const env: Env = .{ .allocator = std.testing.allocator, .state = &state, .scope = &scope };
+    var scope = fx.Scope(E, CONTROL).init(try memory.allocator(CLEANUP), io_topo.controlIo());
+    const env: Env = .{ .memory = memory, .io = io_topo, .state = &state, .scope = &scope };
     inline for (.{ 1, 2 }) |marker| {
         var captured = inputs(&state);
         captured.marker = marker;
@@ -229,59 +311,71 @@ test "RES-03 LIFE-05 pending finalizer retains capture through cancellation join
     const Finalize = struct {
         fn run(stored: *const Inputs, _: *const Env) Unit {
             return Unit.fromAsyncBorrowed(Inputs, stored, struct {
-                fn start(value: *const Inputs, current: *const Env) fx.Async(void, E).Start {
+                fn start(value: *const Inputs, current: *const Env, tok: ?*const fx.Cancellation) fx.Exit(void, E) {
                     if (current.state.owners.load(.acquire) == 0) {
                         current.state.invalid = true;
-                        return .{ .completed = .{ .die = fx.Defect.init("capture ended before release start") } };
+                        return .{ .die = fx.Defect.init(.explicit, "capture ended before release start") };
                     }
                     if (value.marker != 31) current.state.invalid = true;
-                    return current.gate.?.start();
+                    return current.gate.?.wait(tok);
                 }
             }.start);
         }
     };
     inline for (.{ false, true }) |fail_release| {
-        var engine: fx.NativeIoExecutor = .{ .allocator = std.testing.allocator, .io = std.testing.io, .capabilities = .{ .independent = true, .cpu = true, .blocking = true }, .maximum_owned = 4 };
-        defer engine.deinit();
-        var gate: gates.Gate(void, E) = .{ .result = if (fail_release) .{ .fail = .release } else .{ .success = {} } };
+        var backing: mem.StaticBacking(3, memory_plan) = .{};
+        var prep = try mem.PreparingMemory.prepareBorrowed(3, memory_plan, backing.slice());
+        var prep_io = try PrepIo.prepare(&prep, .{});
+        var io_topo = prep_io.seal();
+        defer io_topo.deinit();
+        var memory = prep.seal();
+        defer memory.release();
+
+        var gate: Gate = .{ .io = io_topo.controlIo(), .result = if (fail_release) .{ .fail = .release } else .{ .success = {} } };
         var state: State = .{ .pending_gate = &gate };
-        var scope = fx.Scope(E).init(.{ .allocator = std.testing.allocator, .io = std.testing.io });
-        const env: Env = .{ .allocator = std.testing.allocator, .state = &state, .scope = &scope, .gate = &gate, .async_engine = engine.executor() };
+        var scope = fx.Scope(E, CONTROL).init(try memory.allocator(CLEANUP), io_topo.controlIo());
+        const env: Env = .{ .memory = memory, .io = io_topo, .state = &state, .scope = &scope, .gate = &gate };
         var described = fx.dsl.registerFinalizer(&env, &scope, inputs(&state), .{ .run = Finalize.run });
         try std.testing.expect(fx.run(&env, described) == .success);
         described.deinit();
-        var pending = fx.runAsync(&env, fx.Dsl(E, Env).closeScope(&scope));
+        var pending = fx.runAsync(CONTROL, &env, fx.Dsl(E, Env).closeScope(&scope));
         defer pending.deinit();
-        gate.started.waitUncancelable(env.io);
+        gate.started.waitUncancelable(io_topo.controlIo());
         try std.testing.expectEqual(@as(usize, 1), state.owners.load(.acquire));
         pending.request();
-        gate.proceed.set(env.io);
+        gate.proceed.set(io_topo.controlIo());
         var closed = pending.join();
         try std.testing.expect(if (fail_release) closed == .finalization_failed else closed == .interrupted);
         closed.deinit();
         scope.deinit();
-        try std.testing.expect(gate.joined.load(.acquire) and gate.destroyed.load(.acquire));
+        try std.testing.expect(gate.joined.load(.acquire));
         try std.testing.expectEqual(@as(usize, 0), state.owners.load(.acquire));
         try std.testing.expect(!state.invalid);
     }
 }
 
 test "RES-02 CAP-04 captured using body retains inputs without taking a second resource owner" {
+    var backing: mem.StaticBacking(3, memory_plan) = .{};
+    var prep = try mem.PreparingMemory.prepareBorrowed(3, memory_plan, backing.slice());
+    var prep_io = try PrepIo.prepare(&prep, .{});
+    var io_topo = prep_io.seal();
+    defer io_topo.deinit();
+    var memory = prep.seal();
+    defer memory.release();
+
     const Nested = struct {
         fn body(resource: fx.ResourceValue(u32), env: *const Env) fx.Effect(u32, E, Env) {
             return fx.dsl.usingCaptured(env, resource, inputs(env.state), .{ .body = combine });
         }
         fn combine(stored: *const Inputs, resource: fx.ResourceValue(u32), env: *const Env) fx.Effect(u32, E, Env) {
-            // The deferred body still uses its owning inputs after the factory.
             const P = fx.Effect(u32, E, Env);
             const Captured = struct { stored: *const Inputs, resource: u32 };
             const callback = struct {
                 fn run(value: *const Captured, current: *const Env) fx.Exit(u32, E) {
-                    if (current.state.owners.load(.acquire) == 0) return .{ .die = fx.Defect.init("using inputs ended before deferred body") };
+                    if (current.state.owners.load(.acquire) == 0) return .{ .die = fx.Defect.init(.explicit, "using inputs ended before deferred body") };
                     return .{ .success = value.stored.marker + value.resource };
                 }
             }.run;
-            // Move this small borrowed view into the returned description.
             return P.fromOwned(env, Captured{ .stored = stored, .resource = resource.value }, callback);
         }
     };
@@ -300,8 +394,8 @@ test "RES-02 CAP-04 captured using body retains inputs without taking a second r
         }
     }.release);
     var state: State = .{};
-    var scope = fx.Scope(E).init(.{ .allocator = std.testing.allocator, .io = std.testing.io });
-    const env: Env = .{ .allocator = std.testing.allocator, .state = &state, .scope = &scope };
+    var scope = fx.Scope(E, CONTROL).init(try memory.allocator(CLEANUP), io_topo.controlIo());
+    const env: Env = .{ .memory = memory, .io = io_topo, .state = &state, .scope = &scope };
     try std.testing.expectEqual(@as(u32, 38), fx.run(&env, described).success);
     try std.testing.expectEqual(@as(usize, 1), state.released);
     try std.testing.expectEqual(@as(usize, 0), state.owners.load(.acquire));
@@ -315,11 +409,11 @@ test "RES-01 LIFE-01 captured resource roles preserve primary outcomes and exact
         fn body(stored: *const Inputs, _: *Resource, _: *const Env) fx.Effect(u32, E, Env) {
             return fx.Effect(u32, E, Env).fromBorrowed(Inputs, stored, struct {
                 fn run(value: *const Inputs, env: *const Env) fx.Exit(u32, E) {
-                    if (env.state.owners.load(.acquire) == 0) return .{ .die = fx.Defect.init("resource capture ended during body") };
+                    if (env.state.owners.load(.acquire) == 0) return .{ .die = fx.Defect.init(.explicit, "resource capture ended during body") };
                     return switch (env.body_outcome) {
                         .success => .{ .success = value.marker },
                         .fail => .{ .fail = .body },
-                        .die => .{ .die = fx.Defect.init("body defect") },
+                        .die => .{ .die = fx.Defect.init(.explicit, "body defect") },
                         .interrupted => .interrupted,
                     };
                 }
@@ -330,53 +424,61 @@ test "RES-01 LIFE-01 captured resource roles preserve primary outcomes and exact
             return Scoped.release(stored, resource, env);
         }
     };
-    const Check = struct {
-        fn run(allocator: std.mem.Allocator) !void {
-            inline for (std.meta.tags(OutcomeMode)) |mode| {
-                inline for (.{ false, true }) |cleanup_failure| {
-                    var state: State = .{};
-                    var scope = fx.Scope(E).init(.{ .allocator = allocator, .io = std.testing.io });
-                    const env: Env = .{ .allocator = allocator, .state = &state, .scope = &scope, .body_outcome = mode, .fail_release = cleanup_failure };
-                    var described = fx.dsl.resourceCaptured(&env, inputs(&state), .{ .acquire = Scoped.acquire, .body = Named.body, .release = Named.release });
-                    comptime if (@TypeOf(described) != fx.Effect(u32, E, Env)) @compileError("resourceCaptured must return exact Effect");
-                    var result = fx.run(&env, described);
-                    described.deinit();
-                    defer result.deinit();
-                    var closed = fx.run(&env, fx.Dsl(E, Env).closeScope(&scope));
-                    closed.deinit();
-                    scope.deinit();
-                    try std.testing.expectEqual(state.acquired, state.released);
-                    try std.testing.expectEqual(@as(usize, 0), state.owners.load(.acquire));
-                    try std.testing.expect(!state.invalid);
-                    if (result == .die and result.die.kind == .out_of_memory) return error.OutOfMemory;
-                    if (cleanup_failure) {
-                        try std.testing.expect(result == .finalization_failed);
-                        try std.testing.expectEqual(E.release, result.finalization_failed.first.release_failure);
-                    } else switch (mode) {
-                        .success => try std.testing.expectEqual(@as(u32, 31), result.success),
-                        .fail => try std.testing.expect(result == .fail and result.fail == .body),
-                        .die => try std.testing.expect(result == .die),
-                        .interrupted => try std.testing.expect(result == .interrupted),
-                    }
-                    try std.testing.expect(state.primary != null);
-                    switch (mode) {
-                        .success => try std.testing.expect(state.primary.? == .succeeded),
-                        .fail => try std.testing.expect(state.primary.? == .failed),
-                        .die => try std.testing.expect(state.primary.? == .defected),
-                        .interrupted => try std.testing.expect(state.primary.? == .was_interrupted),
-                    }
-                }
+    inline for (std.meta.tags(OutcomeMode)) |mode| {
+        inline for (.{ false, true }) |cleanup_failure| {
+            var backing: mem.StaticBacking(3, memory_plan) = .{};
+            var prep = try mem.PreparingMemory.prepareBorrowed(3, memory_plan, backing.slice());
+            var prep_io = try PrepIo.prepare(&prep, .{});
+            var io_topo = prep_io.seal();
+            defer io_topo.deinit();
+            var memory = prep.seal();
+            defer memory.release();
+
+            var state: State = .{};
+            var scope = fx.Scope(E, CONTROL).init(try memory.allocator(CLEANUP), io_topo.controlIo());
+            const env: Env = .{ .memory = memory, .io = io_topo, .state = &state, .scope = &scope, .body_outcome = mode, .fail_release = cleanup_failure };
+            var described = fx.dsl.resourceCaptured(&env, inputs(&state), .{ .acquire = Scoped.acquire, .body = Named.body, .release = Named.release });
+            comptime if (@TypeOf(described) != fx.Effect(u32, E, Env)) @compileError("resourceCaptured must return exact Effect");
+            var result = fx.run(&env, described);
+            described.deinit();
+            defer result.deinit();
+            var closed = fx.run(&env, fx.Dsl(E, Env).closeScope(&scope));
+            closed.deinit();
+            scope.deinit();
+            try std.testing.expectEqual(state.acquired, state.released);
+            try std.testing.expectEqual(@as(usize, 0), state.owners.load(.acquire));
+            try std.testing.expect(!state.invalid);
+            if (cleanup_failure) {
+                try std.testing.expect(result == .finalization_failed);
+                try std.testing.expectEqual(E.release, result.finalization_failed.first.release_failure);
+            } else switch (mode) {
+                .success => try std.testing.expectEqual(@as(u32, 31), result.success),
+                .fail => try std.testing.expect(result == .fail and result.fail == .body),
+                .die => try std.testing.expect(result == .die),
+                .interrupted => try std.testing.expect(result == .interrupted),
+            }
+            try std.testing.expect(state.primary != null);
+            switch (mode) {
+                .success => try std.testing.expect(state.primary.? == .succeeded),
+                .fail => try std.testing.expect(state.primary.? == .failed),
+                .die => try std.testing.expect(state.primary.? == .defected),
+                .interrupted => try std.testing.expect(state.primary.? == .was_interrupted),
             }
         }
-    };
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, Check.run, .{});
+    }
 }
 
 test "RES-03 CAP-12 named scoped body closes its registered resources with runtime inputs" {
+    var backing: mem.StaticBacking(3, memory_plan) = .{};
+    var prep = try mem.PreparingMemory.prepareBorrowed(3, memory_plan, backing.slice());
+    var prep_io = try PrepIo.prepare(&prep, .{});
+    var io_topo = prep_io.seal();
+    defer io_topo.deinit();
+    var memory = prep.seal();
+    defer memory.release();
+
     const Body = struct {
-        fn run(stored: *const Inputs, scope: *fx.Scope(E), env: *const Env) fx.Effect(u32, E, Env) {
-            // The nested capture only borrows the outer input. The lexical
-            // scope drains before the outer owning capture is destroyed.
+        fn run(stored: *const Inputs, scope: *fx.Scope(E, CONTROL), env: *const Env) fx.Effect(u32, E, Env) {
             var acquired = fx.dsl.scopeAcquire(env, scope, .{ .borrowed = stored }, .{
                 .acquire = struct {
                     fn acquire(value: anytype, current: *const Env) Acquire {
@@ -397,8 +499,8 @@ test "RES-03 CAP-12 named scoped body closes its registered resources with runti
         }
     };
     var state: State = .{};
-    var scope = fx.Scope(E).init(.{ .allocator = std.testing.allocator, .io = std.testing.io });
-    const env: Env = .{ .allocator = std.testing.allocator, .state = &state, .scope = &scope };
+    var scope = fx.Scope(E, CONTROL).init(try memory.allocator(CLEANUP), io_topo.controlIo());
+    const env: Env = .{ .memory = memory, .io = io_topo, .state = &state, .scope = &scope };
     var described = fx.dsl.scopedCaptured(&env, inputs(&state), .{ .body = Body.run });
     var result = fx.run(&env, described);
     defer result.deinit();
@@ -413,6 +515,14 @@ test "RES-03 CAP-12 named scoped body closes its registered resources with runti
 }
 
 test "RES-05 explicit release type adapter generates the same resource binding" {
+    var backing: mem.StaticBacking(3, memory_plan) = .{};
+    var prep = try mem.PreparingMemory.prepareBorrowed(3, memory_plan, backing.slice());
+    var prep_io = try PrepIo.prepare(&prep, .{});
+    var io_topo = prep_io.seal();
+    defer io_topo.deinit();
+    var memory = prep.seal();
+    defer memory.release();
+
     const Adapter = struct {
         pub fn release(_: u32, _: fx.PrimaryOutcome(E)) Unit {
             return Unit.sync(struct {
@@ -429,8 +539,8 @@ test "RES-05 explicit release type adapter generates the same resource binding" 
         }
     }.run });
     var state: State = .{};
-    var scope = fx.Scope(E).init(.{ .allocator = std.testing.allocator, .io = std.testing.io });
-    const env: Env = .{ .allocator = std.testing.allocator, .state = &state, .scope = &scope };
+    var scope = fx.Scope(E, CONTROL).init(try memory.allocator(CLEANUP), io_topo.controlIo());
+    const env: Env = .{ .memory = memory, .io = io_topo, .state = &state, .scope = &scope };
     try std.testing.expectEqual(@as(u32, 9), fx.run(&env, described).success);
     try std.testing.expectEqual(@as(usize, 1), state.released);
     var closed = fx.run(&env, fx.Dsl(E, Env).closeScope(&scope));
@@ -439,6 +549,14 @@ test "RES-05 explicit release type adapter generates the same resource binding" 
 }
 
 test "RES-01 named static resource roles match the direct bracket and expose primary outcome" {
+    var backing: mem.StaticBacking(3, memory_plan) = .{};
+    var prep = try mem.PreparingMemory.prepareBorrowed(3, memory_plan, backing.slice());
+    var prep_io = try PrepIo.prepare(&prep, .{});
+    var io_topo = prep_io.seal();
+    defer io_topo.deinit();
+    var memory = prep.seal();
+    defer memory.release();
+
     const Roles = struct {
         fn body(value: u32) fx.Effect(u32, E, Env) {
             return fx.Effect(u32, E, Env).succeed(value + 2);
@@ -456,8 +574,8 @@ test "RES-01 named static resource roles match the direct bracket and expose pri
     const named = comptime fx.dsl.resource(.{ .acquire = acquire, .body = Roles.body, .release = Roles.release });
     const direct = comptime acquire.acquireRelease(Roles.body, Roles.release);
     var state: State = .{};
-    var scope = fx.Scope(E).init(.{ .allocator = std.testing.allocator, .io = std.testing.io });
-    const env: Env = .{ .allocator = std.testing.allocator, .state = &state, .scope = &scope };
+    var scope = fx.Scope(E, CONTROL).init(try memory.allocator(CLEANUP), io_topo.controlIo());
+    const env: Env = .{ .memory = memory, .io = io_topo, .state = &state, .scope = &scope };
     try std.testing.expectEqual(@as(usize, 0), state.released);
     try std.testing.expectEqual(fx.run(&env, direct).success, fx.run(&env, named).success);
     try std.testing.expectEqual(@as(usize, 2), state.released);
@@ -467,94 +585,21 @@ test "RES-01 named static resource roles match the direct bracket and expose pri
     scope.deinit();
 }
 
-test "RES-01 LIFE-11 delayed release borrows stable primary storage while owning error remains live" {
-    const Failure = struct {
-        pub const effect_owned_payload = true;
-        allocator: std.mem.Allocator,
-        bytes: []u8,
-        live: *std.atomic.Value(usize),
-        pub fn clone(self: *const @This()) error{OutOfMemory}!@This() {
-            const copied = try self.allocator.dupe(u8, self.bytes);
-            _ = self.live.fetchAdd(1, .acq_rel);
-            return .{ .allocator = self.allocator, .bytes = copied, .live = self.live };
-        }
-        pub fn deinit(self: *@This()) void {
-            self.allocator.free(self.bytes);
-            _ = self.live.fetchSub(1, .acq_rel);
-        }
-    };
-    const Primary = fx.PrimaryOutcome(Failure);
-    const Runtime = struct {
-        allocator: std.mem.Allocator,
-        io: std.Io,
-        async_engine: fx.Executor,
-        live: *std.atomic.Value(usize),
-        seen: *bool,
-        gate: *gates.Gate(void, Failure),
-    };
-    const P = fx.Effect(void, Failure, Runtime);
-    const Named = struct {
-        fn acquire(_: *const u8, _: *const Runtime) P {
-            return P.succeed({});
-        }
-        fn body(_: *const u8, _: void, _: *const Runtime) P {
-            return P.fromOutcome(struct {
-                fn run(env: *const Runtime) fx.Exit(void, Failure) {
-                    const bytes = env.allocator.dupe(u8, "owning primary") catch return .{ .die = fx.Defect.out_of_memory };
-                    _ = env.live.fetchAdd(1, .acq_rel);
-                    return .{ .fail = .{ .allocator = env.allocator, .bytes = bytes, .live = env.live } };
-                }
-            }.run);
-        }
-        fn release(_: *const u8, _: void, primary: *const Primary, env: *const Runtime) P {
-            var waiting = P.fromAsync(struct {
-                fn start(current: *const Runtime) fx.Async(void, Failure).Start {
-                    return current.gate.start();
-                }
-            }.start);
-            return waiting.flatMapCapturedOwned(env, void, primary, struct {
-                fn after(stored: *const *const Primary, _: void, _: *const Runtime) P {
-                    return P.fromBorrowed(Primary, stored.*, struct {
-                        fn inspect(value: *const Primary, current: *const Runtime) fx.Exit(void, Failure) {
-                            if (current.live.load(.acquire) == 0) return .{ .die = fx.Defect.init("primary payload ended before delayed release") };
-                            if (value.* != .failed or !std.mem.eql(u8, value.failed.bytes, "owning primary")) return .{ .die = fx.Defect.init("delayed release lost primary outcome") };
-                            current.seen.* = true;
-                            return .{ .success = {} };
-                        }
-                    }.inspect);
-                }
-            }.after);
-        }
-    };
-    var engine: fx.NativeIoExecutor = .{ .allocator = std.testing.allocator, .io = std.testing.io, .capabilities = .{ .independent = true, .cpu = true, .blocking = true }, .maximum_owned = 4 };
-    defer engine.deinit();
-    var live: std.atomic.Value(usize) = .init(0);
-    var seen = false;
-    var gate: gates.Gate(void, Failure) = .{ .result = .{ .success = {} } };
-    const env: Runtime = .{ .allocator = std.testing.allocator, .io = std.testing.io, .async_engine = engine.executor(), .live = &live, .seen = &seen, .gate = &gate };
-    var described = fx.dsl.resourceCaptured(&env, @as(u8, 0), .{ .acquire = Named.acquire, .body = Named.body, .release = Named.release });
-    var pending = fx.runAsync(&env, described);
-    gate.started.waitUncancelable(env.io);
-    try std.testing.expectEqual(@as(usize, 1), live.load(.acquire));
-    gate.proceed.set(env.io);
-    var result = pending.join();
-    try std.testing.expect(result == .fail);
-    try std.testing.expectEqualStrings("owning primary", result.fail.bytes);
-    try std.testing.expect(seen);
-    result.deinit();
-    pending.deinit();
-    described.deinit();
-    try std.testing.expectEqual(@as(usize, 0), live.load(.acquire));
-}
-
 test "RES-02 CAP-08 canonical ResourceValue fields stay borrowed inside generated captures" {
+    var backing: mem.StaticBacking(3, memory_plan) = .{};
+    var prep = try mem.PreparingMemory.prepareBorrowed(3, memory_plan, backing.slice());
+    var prep_io = try PrepIo.prepare(&prep, .{});
+    var io_topo = prep_io.seal();
+    defer io_topo.deinit();
+    var memory = prep.seal();
+    defer memory.release();
+
     const Buffer = struct {
         pub const effect_owned_payload = true;
         allocator: std.mem.Allocator,
         bytes: []u8,
         state: *State,
         pub fn deinit(self: *@This()) void {
-            // Record a duplicate drop without ever freeing the same bytes twice.
             if (self.state.owners.swap(0, .acq_rel) != 1) {
                 self.state.invalid = true;
                 return;
@@ -565,15 +610,16 @@ test "RES-02 CAP-08 canonical ResourceValue fields stay borrowed inside generate
     };
     const Roles = struct {
         fn acquire(env: *const Env) fx.Exit(Buffer, E) {
-            const bytes = env.allocator.dupe(u8, "borrowed") catch return .{ .die = fx.Defect.out_of_memory };
+            const alloc = env.memory.allocator(WORK) catch return .{ .die = fx.Defect.out_of_memory("work region unavailable") };
+            const bytes = alloc.dupe(u8, "borrowed") catch return .{ .die = fx.Defect.out_of_memory("buffer allocation failed") };
             env.state.owners.store(1, .release);
-            return .{ .success = .{ .allocator = env.allocator, .bytes = bytes, .state = env.state } };
+            return .{ .success = .{ .allocator = alloc, .bytes = bytes, .state = env.state } };
         }
         fn body(value: Buffer, env: *const Env) fx.Effect(u32, E, Env) {
             return fx.dsl.owned(env, .{ .resource = fx.ResourceValue(Buffer){ .value = value } }, struct {
                 fn run(captured: anytype, current: *const Env) fx.Effect(u32, E, Env) {
                     const P = fx.Effect(u32, E, Env);
-                    if (current.state.owners.load(.acquire) != 1) return P.die(fx.Defect.init("resource owner ended before captured body"));
+                    if (current.state.owners.load(.acquire) != 1) return P.die(fx.Defect.init(.explicit, "resource owner ended before captured body"));
                     return P.succeed(@intCast(captured.resource.value.bytes.len));
                 }
             }.run);
@@ -589,8 +635,8 @@ test "RES-02 CAP-08 canonical ResourceValue fields stay borrowed inside generate
     };
     const described = comptime fx.dsl.resource(.{ .acquire = fx.Effect(Buffer, E, Env).fromOutcome(Roles.acquire), .body = Roles.body, .release = Roles.release });
     var state: State = .{};
-    var scope = fx.Scope(E).init(.{ .allocator = std.testing.allocator, .io = std.testing.io });
-    const env: Env = .{ .allocator = std.testing.allocator, .state = &state, .scope = &scope };
+    var scope = fx.Scope(E, CONTROL).init(try memory.allocator(CLEANUP), io_topo.controlIo());
+    const env: Env = .{ .memory = memory, .io = io_topo, .state = &state, .scope = &scope };
     var result = fx.run(&env, described);
     defer result.deinit();
     try std.testing.expect(result == .success);

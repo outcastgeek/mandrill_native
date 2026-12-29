@@ -1,31 +1,28 @@
 // This bounded TTL cache keeps key values until eviction, expiry or
 // invalidation. It supplies no weak-key, GC or ephemeron semantics.
-const std = @import("std");
 const fx = @import("effect");
-const Env = struct { allocator: std.mem.Allocator, io: std.Io, async_engine: fx.Executor };
+const WORK = fx.memory.RegionId.named("work");
+const CLEANUP = fx.memory.RegionId.named("cleanup");
+const CTRL = fx.io.IoDomainId.named("control");
+const io_plan = fx.io.comptimeIoPlan(1, .{ .control = CTRL, .domains = .{.{ .id = CTRL, .kind = .threaded, .capabilities = .{ .threaded = true, .control = true }, .region = CLEANUP, .maximum_owned = 2 }} });
+const Env = struct { memory: fx.memory.Memory, work_region: fx.memory.RegionId = WORK, cleanup_region: fx.memory.RegionId = CLEANUP, io: fx.io.IoTopology(1, io_plan) };
 fn configure(_: *const void, _: *const Env) fx.CacheConfig(u32, void) {
-    return .{ .keys = .{ .userdata = null, .equal = struct {
-        fn equal(_: ?*anyopaque, a: u32, b: u32) bool {
-            return a == b;
-        }
-    }.equal, .retain = struct {
-        fn retain(_: ?*anyopaque, key: u32) error{OutOfMemory}!u32 {
-            return key;
-        }
-    }.retain, .release = struct {
-        fn release(_: ?*anyopaque, _: *u32) void {}
-    }.release }, .time_to_live = .fromSeconds(30), .capacity = 1, .maximum_inflight = 1, .cache_failure = struct {
-        fn cache(_: void) bool {
-            return false;
-        }
-    }.cache };
+    return .{
+        .capacity = 1,
+        .ttl_ns = 30_000_000_000,
+        .key_eql = struct {
+            fn equal(a: u32, b: u32) bool {
+                return a == b;
+            }
+        }.equal,
+    };
 }
 fn load(_: *const void, key: u32, _: *const Env) fx.Effect(u32, void, Env) {
     return fx.Effect(u32, void, Env).succeed(key);
 }
 pub fn main() void {
-    const env: Env = .{ .allocator = std.heap.page_allocator, .io = undefined, .async_engine = undefined };
-    var scope = fx.Scope(void).init(&env);
-    var described = fx.dsl.makeCache(&env, &scope, @as(void, {}), .{ .configure = configure, .load = load });
+    const env: Env = .{ .memory = undefined, .io = undefined };
+    var scope: fx.Scope(void, CTRL) = undefined;
+    var described = fx.dsl.makeCache(CTRL, &env, &scope, @as(void, {}), .{ .configure = configure, .load = load });
     described.deinit();
 }

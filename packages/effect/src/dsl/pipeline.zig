@@ -1,7 +1,13 @@
 //! Heterogeneous compile-time stage recursion; owned stages consume their
-//! sources and use the ordinary Effect description ownership chain.
+//! sources and use the ordinary Effect description ownership chain backed by
+//! sealed `R.memory`.
 const std = @import("std");
-const effects = @import("../effect.zig");
+const effects = @import("../core/effect.zig");
+const combinators = @import("../core/combinators.zig");
+const provision = @import("../core/provision.zig");
+const outcomes = @import("../core/outcome.zig");
+const rt = @import("../runtime/state.zig");
+const diagnostics = @import("../runtime/diagnostics.zig");
 const inference = @import("inference.zig");
 const ownership = @import("ownership.zig");
 
@@ -35,14 +41,243 @@ fn Stage(comptime kind: Kind, comptime run: anytype, comptime label: []const u8)
                 .map_error => source.mapError(run),
             };
         }
-        pub fn owned(_: @This(), source: anytype, allocator: std.mem.Allocator) Output(@TypeOf(source.*)) {
+        pub fn owned(_: @This(), source: anytype, env: anytype) Output(@TypeOf(source.*)) {
+            const Source = @TypeOf(source.*);
+            const Out = Output(Source);
+            const BuildR = @typeInfo(@TypeOf(env)).pointer.child;
+            const alloc = effects.resolveWorkAllocator(BuildR, env, .{}) orelse {
+                source.deinit();
+                return Out.die(outcomes.Defect.init(.invalid_configuration, diagnostics.missing_runtime_storage));
+            };
             return switch (kind) {
-                .map => source.mapAllocated(allocator, run),
-                .bind => source.flatMapAllocated(allocator, run),
-                .recover => source.catchAllAllocated(allocator, run),
-                .map_error => source.mapErrorAllocated(allocator, run),
+                .map => ownedMapOrBind(Source, Out, source, alloc, false, run),
+                .bind => ownedMapOrBind(Source, Out, source, alloc, true, run),
+                .recover => ownedRecoverOrMapError(Source, Out, source, alloc, true, run),
+                .map_error => ownedRecoverOrMapError(Source, Out, source, alloc, false, run),
             };
         }
+    };
+}
+
+fn ownedMapOrBind(
+    comptime Source: type,
+    comptime Out: type,
+    source: *Source,
+    alloc: std.mem.Allocator,
+    comptime is_bind: bool,
+    comptime run: anytype,
+) Out {
+    const R = Source.Environment;
+    const Node = struct {
+        header: rt.DescriptionNode,
+        source_prog: Source,
+
+        fn destroy(header: *rt.DescriptionNode) void {
+            const node: *@This() = @alignCast(@fieldParentPtr("header", header));
+            header.allocator.destroy(node);
+        }
+
+        fn resolve(run_env: *const R, stored: Out.Value) rt.Services {
+            const node: *const @This() = @ptrCast(@alignCast(stored.borrowed));
+            return node.source_prog.resolveServices(run_env);
+        }
+
+        const Frame = struct {
+            cell: effects.WorkCell(@This()) = undefined,
+            parent: *Out.Job,
+            child: Source.Job = undefined,
+            result: outcomes.Exit(Source.Success, Source.Error) = undefined,
+
+            fn done(state: *rt.State, raw: ?*anyopaque) rt.Step {
+                const frame: *@This() = @ptrCast(@alignCast(raw.?));
+                const parent = frame.parent;
+                const src_exit = frame.result;
+                var cell = frame.cell;
+                cell.deinit();
+
+                if (src_exit != .success) {
+                    return parent.finish(effects.recastFailureExit(Out.Success, Out.Error, src_exit));
+                }
+                if (state.cancelled()) {
+                    var dropped = src_exit;
+                    dropped.deinit();
+                    return parent.finish(.interrupted);
+                }
+                if (comptime is_bind) {
+                    const info = comptime inference.info(run, "pipeline.bind");
+                    const next_prog = if (comptime info.param_types.len == 2)
+                        run(src_exit.success, parent.env)
+                    else
+                        run(src_exit.success);
+                    parent.replace(next_prog);
+                    return parent.step();
+                } else {
+                    return parent.finish(.{ .success = run(src_exit.success) });
+                }
+            }
+        };
+
+        fn start(state: *rt.State, parent: *Out.Job) rt.Step {
+            const node: *const @This() = @ptrCast(@alignCast(parent.program.value.borrowed));
+            const cell = effects.WorkCell(Frame).allocate(R, parent.env, state.services, .{
+                .parent = parent,
+            }) catch |err| {
+                const defect = switch (err) {
+                    error.OutOfMemory => outcomes.Defect.out_of_memory(diagnostics.allocation_failed),
+                    error.MissingRuntimeStorage => outcomes.Defect.init(.invalid_configuration, diagnostics.missing_runtime_storage),
+                };
+                return parent.finish(.{ .die = defect });
+            };
+            const frame = cell.ptr();
+            frame.cell = cell;
+            frame.child = .{
+                .program = node.source_prog.borrow(),
+                .inherited = state.services,
+                .owned = node.source_prog.ownership,
+                .env = parent.env,
+                .sink = .{
+                    .output = &frame.result,
+                    .next_step = .{
+                        .data = @ptrCast(frame),
+                        .advance = Frame.done,
+                    },
+                },
+            };
+            if (node.source_prog.ownership) |own| own.retain();
+            return frame.child.step();
+        }
+    };
+
+    const node = alloc.create(Node) catch {
+        source.deinit();
+        return Out.die(outcomes.Defect.out_of_memory(diagnostics.allocation_failed));
+    };
+    node.* = .{
+        .header = .{
+            .concurrent_safe = source.concurrentSafe(),
+            .previous = source.ownership,
+            .allocator = alloc,
+            .destroy = Node.destroy,
+            .origin = .effect,
+        },
+        .source_prog = source.*,
+    };
+    source.* = undefined;
+    return .{
+        .value = .{ .borrowed = @ptrCast(node) },
+        .resolve = Node.resolve,
+        .start = Node.start,
+        .ownership = &node.header,
+    };
+}
+
+fn ownedRecoverOrMapError(
+    comptime Source: type,
+    comptime Out: type,
+    source: *Source,
+    alloc: std.mem.Allocator,
+    comptime is_recover: bool,
+    comptime run: anytype,
+) Out {
+    const R = Source.Environment;
+
+    const Node = struct {
+        header: rt.DescriptionNode,
+        source_prog: Source,
+
+        fn destroy(header: *rt.DescriptionNode) void {
+            const node: *@This() = @alignCast(@fieldParentPtr("header", header));
+            header.allocator.destroy(node);
+        }
+
+        fn resolve(run_env: *const R, stored: Out.Value) rt.Services {
+            const node: *const @This() = @ptrCast(@alignCast(stored.borrowed));
+            return node.source_prog.resolveServices(run_env);
+        }
+
+        const Frame = struct {
+            cell: effects.WorkCell(@This()) = undefined,
+            parent: *Out.Job,
+            child: Source.Job = undefined,
+            result: outcomes.Exit(Source.Success, Source.Error) = undefined,
+
+            fn done(state: *rt.State, raw: ?*anyopaque) rt.Step {
+                const frame: *@This() = @ptrCast(@alignCast(raw.?));
+                const parent = frame.parent;
+                const src_exit = frame.result;
+                var cell = frame.cell;
+                cell.deinit();
+
+                if (comptime is_recover) {
+                    if (src_exit != .fail) {
+                        return parent.finish(effects.recastFailureExit(Out.Success, Out.Error, src_exit));
+                    }
+                    if (state.cancelled()) {
+                        var dropped = src_exit;
+                        dropped.deinit();
+                        return parent.finish(.interrupted);
+                    }
+                    const next_prog = run(src_exit.fail);
+                    parent.replace(next_prog);
+                    return parent.step();
+                } else {
+                    const mapped = outcomes.mapError(Source.Success, Source.Error, Out.Error, src_exit, run);
+                    return parent.finish(mapped);
+                }
+            }
+        };
+
+        fn start(state: *rt.State, parent: *Out.Job) rt.Step {
+            const node: *const @This() = @ptrCast(@alignCast(parent.program.value.borrowed));
+            const cell = effects.WorkCell(Frame).allocate(R, parent.env, state.services, .{
+                .parent = parent,
+            }) catch |err| {
+                const defect = switch (err) {
+                    error.OutOfMemory => outcomes.Defect.out_of_memory(diagnostics.allocation_failed),
+                    error.MissingRuntimeStorage => outcomes.Defect.init(.invalid_configuration, diagnostics.missing_runtime_storage),
+                };
+                return parent.finish(.{ .die = defect });
+            };
+            const frame = cell.ptr();
+            frame.cell = cell;
+            frame.child = .{
+                .program = node.source_prog.borrow(),
+                .inherited = state.services,
+                .owned = node.source_prog.ownership,
+                .env = parent.env,
+                .sink = .{
+                    .output = &frame.result,
+                    .next_step = .{
+                        .data = @ptrCast(frame),
+                        .advance = Frame.done,
+                    },
+                },
+            };
+            if (node.source_prog.ownership) |own| own.retain();
+            return frame.child.step();
+        }
+    };
+
+    const node = alloc.create(Node) catch {
+        source.deinit();
+        return Out.die(outcomes.Defect.out_of_memory(diagnostics.allocation_failed));
+    };
+    node.* = .{
+        .header = .{
+            .concurrent_safe = source.concurrentSafe(),
+            .previous = source.ownership,
+            .allocator = alloc,
+            .destroy = Node.destroy,
+            .origin = .effect,
+        },
+        .source_prog = source.*,
+    };
+    source.* = undefined;
+    return .{
+        .value = .{ .borrowed = @ptrCast(node) },
+        .resolve = Node.resolve,
+        .start = Node.start,
+        .ownership = &node.header,
     };
 }
 
@@ -75,8 +310,108 @@ fn Project(comptime run: anytype) type {
         pub fn static(_: @This(), comptime source: anytype) Output(@TypeOf(source)) {
             return source.provideSome(Large, run);
         }
-        pub fn owned(_: @This(), source: anytype, allocator: std.mem.Allocator) Output(@TypeOf(source.*)) {
-            return source.provideSomeAllocated(allocator, Large, run);
+        pub fn owned(_: @This(), source: anytype, env: anytype) Output(@TypeOf(source.*)) {
+            const Source = @TypeOf(source.*);
+            const Out = Output(Source);
+            const BuildR = @typeInfo(@TypeOf(env)).pointer.child;
+            const alloc = effects.resolveWorkAllocator(BuildR, env, .{}) orelse {
+                source.deinit();
+                return Out.die(outcomes.Defect.init(.invalid_configuration, diagnostics.missing_runtime_storage));
+            };
+            const Node = struct {
+                header: rt.DescriptionNode,
+                source_prog: Source,
+
+                fn destroy(header: *rt.DescriptionNode) void {
+                    const node: *@This() = @alignCast(@fieldParentPtr("header", header));
+                    header.allocator.destroy(node);
+                }
+
+                fn resolve(outer_env: *const Large, stored: Out.Value) rt.Services {
+                    const node: *const @This() = @ptrCast(@alignCast(stored.borrowed));
+                    const outer_svcs = rt.services(Large, outer_env);
+                    const inner_env = run(outer_env);
+                    const inner_svcs = if (comptime @typeInfo(@TypeOf(inner_env)) == .pointer)
+                        node.source_prog.resolveServices(inner_env)
+                    else
+                        node.source_prog.resolveServices(&inner_env);
+                    return inner_svcs.inherit(outer_svcs);
+                }
+
+                const Frame = struct {
+                    cell: effects.WorkCell(@This()) = undefined,
+                    parent: *Out.Job,
+                    child: Source.Job = undefined,
+                    result: outcomes.Exit(Source.Success, Source.Error) = undefined,
+                    inner_val: if (@typeInfo(inference.unary(run, *const Large, "pipeline.project")) == .pointer) void else Source.Environment = undefined,
+
+                    fn done(_: *rt.State, raw: ?*anyopaque) rt.Step {
+                        const frame: *@This() = @ptrCast(@alignCast(raw.?));
+                        const parent = frame.parent;
+                        const src_exit = frame.result;
+                        var cell = frame.cell;
+                        cell.deinit();
+                        return parent.finish(src_exit);
+                    }
+                };
+
+                fn start(state: *rt.State, parent: *Out.Job) rt.Step {
+                    const node: *const @This() = @ptrCast(@alignCast(parent.program.value.borrowed));
+                    const cell = effects.WorkCell(Frame).allocate(Large, parent.env, state.services, .{
+                        .parent = parent,
+                    }) catch |err| {
+                        const defect = switch (err) {
+                            error.OutOfMemory => outcomes.Defect.out_of_memory(diagnostics.allocation_failed),
+                            error.MissingRuntimeStorage => outcomes.Defect.init(.invalid_configuration, diagnostics.missing_runtime_storage),
+                        };
+                        return parent.finish(.{ .die = defect });
+                    };
+                    const frame = cell.ptr();
+                    frame.cell = cell;
+                    const inner_ptr: *const Source.Environment = if (comptime @typeInfo(inference.unary(run, *const Large, "pipeline.project")) == .pointer)
+                        run(parent.env)
+                    else blk: {
+                        frame.inner_val = run(parent.env);
+                        break :blk &frame.inner_val;
+                    };
+                    frame.child = .{
+                        .program = node.source_prog.borrow(),
+                        .inherited = state.services,
+                        .owned = node.source_prog.ownership,
+                        .env = inner_ptr,
+                        .sink = .{
+                            .output = &frame.result,
+                            .next_step = .{
+                                .data = @ptrCast(frame),
+                                .advance = Frame.done,
+                            },
+                        },
+                    };
+                    if (node.source_prog.ownership) |own| own.retain();
+                    return frame.child.step();
+                }
+            };
+            const node = alloc.create(Node) catch {
+                source.deinit();
+                return Out.die(outcomes.Defect.out_of_memory(diagnostics.allocation_failed));
+            };
+            node.* = .{
+                .header = .{
+                    .concurrent_safe = source.concurrentSafe(),
+                    .previous = source.ownership,
+                    .allocator = alloc,
+                    .destroy = Node.destroy,
+                    .origin = .effect,
+                },
+                .source_prog = source.*,
+            };
+            source.* = undefined;
+            return .{
+                .value = .{ .borrowed = @ptrCast(node) },
+                .resolve = Node.resolve,
+                .start = Node.start,
+                .ownership = &node.header,
+            };
         }
     };
 }
@@ -92,11 +427,11 @@ fn Captured(comptime C: type, comptime run: anytype) type {
             @import("../dsl.zig").checkContext(Out, Source.Error, Source.Environment, "pipeline.captured");
             return Out;
         }
-        pub fn owned(self: @This(), source: anytype, allocator: std.mem.Allocator) Output(@TypeOf(source.*)) {
+        pub fn owned(self: @This(), source: anytype, env: anytype) Output(@TypeOf(source.*)) {
             const Source = @TypeOf(source.*);
             const Out = Output(Source);
             const Stored = ownership.Capture(C);
-            return source.flatMapCapturedAllocated(allocator, Out.Success, Stored{ .value = self.capture }, struct {
+            return combinators.flatMapCapturedOwned(source, env, Out.Success, Stored{ .value = self.capture }, struct {
                 fn next(value: *const Stored, input: Source.Success, current: *const Source.Environment) Out {
                     return run(&value.value, input, current);
                 }
@@ -134,12 +469,12 @@ fn staticValue(comptime source: anytype, comptime stages: anytype, comptime inde
 pub fn owned(source: anytype, env: anytype, stages: anytype) Result(@TypeOf(source.*), @TypeOf(stages), 0) {
     if (@typeInfo(@TypeOf(source)).pointer.attrs.@"const") @compileError("owned pipeline requires a mutable consuming source");
     if (stages.len == 0) @compileError("empty consuming pipeline cannot copy an owner; use explicit transfer");
-    return ownedAt(source, env.allocator, stages, 0);
+    return ownedAt(source, env, stages, 0);
 }
-fn ownedAt(source: anytype, allocator: std.mem.Allocator, stages: anytype, comptime index: usize) Result(@TypeOf(source.*), @TypeOf(stages), index) {
+fn ownedAt(source: anytype, env: anytype, stages: anytype, comptime index: usize) Result(@TypeOf(source.*), @TypeOf(stages), index) {
     if (index == stages.len) return transfer(source);
-    var next = stages[index].owned(source, allocator);
-    return ownedAt(&next, allocator, stages, index + 1);
+    var next = stages[index].owned(source, env);
+    return ownedAt(&next, env, stages, index + 1);
 }
 
 /// Explicit move for an empty chain. Invalidates the original description.

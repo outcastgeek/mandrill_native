@@ -1,8 +1,9 @@
 //! Transport-independent typed unary RPC client. The application supplies
 //! session, correlation registry, policy, metadata, and execution through R.
 const std = @import("std");
-const outcomes = @import("../outcome.zig");
-const effects = @import("../effect.zig");
+const outcomes = @import("../core/outcome.zig");
+const effects = @import("../core/effect.zig");
+const diagnostics = @import("../runtime/diagnostics.zig");
 const envelope = @import("envelope.zig");
 const framing = @import("framing.zig");
 const transport = @import("session.zig");
@@ -52,9 +53,12 @@ pub fn UnaryClient(
     comptime {
         if (!@hasDecl(Op, "Success") or !@hasDecl(Op, "DomainError"))
             @compileError("UnaryClient requires a unary RPC operation");
-        if (!@hasField(R, "allocator") or @FieldType(R, "allocator") != std.mem.Allocator or
-            !@hasField(R, "io") or @FieldType(R, "io") != std.Io)
-            @compileError("UnaryClient requires allocator and io in R");
+        if (@hasField(R, "allocator"))
+            @compileError(diagnostics.allocator_removed);
+        if (!effects.hasMemoryCapability(R))
+            @compileError(diagnostics.memory_field);
+        if (!@hasField(R, "io"))
+            @compileError(diagnostics.io_field);
     }
     return struct {
         const Self = @This();
@@ -152,6 +156,8 @@ pub fn UnaryClient(
         }
 
         fn frameRequest(env: *const R, lease: Lease, payload: []const u8) outcomes.Exit(Bytes, Failure) {
+            const alloc = effects.resolveWorkAllocator(R, env, .{}) orelse
+                return .{ .die = outcomes.Defect.out_of_memory(diagnostics.missing_runtime_storage) };
             const application = select_metadata(env, lease.request);
             const idempotency = switch (operation.key(lease.request)) {
                 .ok => |key| key,
@@ -162,12 +168,12 @@ pub fn UnaryClient(
                     return .{ .fail = .{ .protocol = .malformed_envelope } };
             }
             var metadata: ?[]envelope.View.Entry = null;
-            defer if (metadata) |items| env.allocator.free(items);
+            defer if (metadata) |items| alloc.free(items);
             const entries: []const envelope.View.Entry = if (idempotency) |key| blk: {
                 const count = std.math.add(usize, application.len, 1) catch
                     return .{ .fail = .{ .protocol = .frame_too_large } };
-                const items = env.allocator.alloc(envelope.View.Entry, count) catch
-                    return .{ .die = outcomes.Defect.out_of_memory };
+                const items = alloc.alloc(envelope.View.Entry, count) catch
+                    return .{ .die = outcomes.Defect.out_of_memory(diagnostics.allocation_failed) };
                 std.mem.copyForwards(envelope.View.Entry, items[0..application.len], application);
                 items[application.len] = .{ .key = protocol.idempotency_metadata_key, .value = key };
                 metadata = items;
@@ -181,31 +187,35 @@ pub fn UnaryClient(
                 .metadata = entries,
                 .payload = payload,
             };
-            const encoded = envelope.encode(env.allocator, view, lease.policy.envelope_limits);
+            const encoded = envelope.encode(alloc, view, lease.policy.envelope_limits);
             var bytes = switch (encoded) {
                 .success => |value| value,
                 .fail => |problem| return .{ .fail = .{ .protocol = problem } },
-                else => return outcomes.mapError(Failure, outcomes.castFailure(Bytes, encoded), env.allocator, protocolFailure),
+                else => return outcomes.mapError(Failure, outcomes.castFailure(Bytes, encoded), alloc, protocolFailure),
             };
             defer bytes.deinit();
-            const framed = framing.encodeOne(env, bytes.items, lease.policy.frame_limits);
+            const framed = framing.encodeOne(alloc, bytes.items, lease.policy.frame_limits);
             return switch (framed) {
                 .success => |value| .{ .success = value },
                 .fail => |problem| .{ .fail = .{ .protocol = problem } },
-                else => outcomes.mapError(Failure, outcomes.castFailure(Bytes, framed), env.allocator, protocolFailure),
+                else => outcomes.mapError(Failure, outcomes.castFailure(Bytes, framed), alloc, protocolFailure),
             };
         }
 
         fn decodeReply(reply: envelope.Envelope, env: *const R) Result {
             var owned = reply;
+            const alloc = effects.resolveWorkAllocator(R, env, .{}) orelse {
+                owned.deinit();
+                return Result.die(outcomes.Defect.out_of_memory(diagnostics.missing_runtime_storage));
+            };
             switch (owned.kind) {
                 .response_defect => {
-                    const decoded = defect_wire.decode(env, owned.payload.items);
+                    const decoded = defect_wire.decode(alloc, owned.payload.items);
                     owned.deinit();
                     return switch (decoded) {
                         .success => |value| Result.fromOwnedOutcome(env, .{ .fail = .{ .remote_defect = value } }),
                         .fail => |problem| Result.fromOwnedOutcome(env, .{ .fail = .{ .protocol = problem } }),
-                        else => Result.fromOwnedOutcome(env, outcomes.mapError(Failure, outcomes.castFailure(Success, decoded), env.allocator, protocolFailure)),
+                        else => Result.fromOwnedOutcome(env, outcomes.mapError(Failure, outcomes.castFailure(Success, decoded), alloc, protocolFailure)),
                     };
                 },
                 .response_interrupted => {
@@ -218,12 +228,12 @@ pub fn UnaryClient(
                     return Result.fromOwnedOutcome(env, .{ .fail = .{ .protocol = .malformed_envelope } });
                 },
             }
-            const holder = env.allocator.create(envelope.Envelope) catch {
+            const holder = alloc.create(envelope.Envelope) catch {
                 owned.deinit();
-                return Result.die(outcomes.Defect.out_of_memory);
+                return Result.die(outcomes.Defect.out_of_memory(diagnostics.allocation_failed));
             };
             holder.* = owned;
-            const capture: ReplyOwner = .{ .value = holder, .allocator = env.allocator };
+            const capture: ReplyOwner = .{ .value = holder, .allocator = alloc };
             if (holder.kind == .response) {
                 var decoded = success_wire.decode(&holder.payload);
                 var mapped = decoded.mapErrorOwned(env, serialization);
@@ -297,7 +307,11 @@ pub fn UnaryClient(
                     return switch (registered) {
                         .success => |pending| .{ .success = .{ .pending = pending, .registry = registry, .request = request, .policy = policy } },
                         .fail => |problem| .{ .fail = registryFailure(problem) },
-                        else => outcomes.mapError(Failure, outcomes.castFailure(Lease, registered), env.allocator, registryFailure),
+                        else => blk: {
+                            const alloc = effects.resolveWorkAllocator(R, env, .{}) orelse
+                                break :blk .{ .die = outcomes.Defect.out_of_memory(diagnostics.missing_runtime_storage) };
+                            break :blk outcomes.mapError(Failure, outcomes.castFailure(Lease, registered), alloc, registryFailure);
+                        },
                     };
                 }
             }.register);

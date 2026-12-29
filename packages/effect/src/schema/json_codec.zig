@@ -1,7 +1,7 @@
 //! Primitive JSON codecs. Structural codecs compose these without changing
 //! the distinction between decoded application values and encoded JSON data.
 const std = @import("std");
-const outcomes = @import("../outcome.zig");
+const outcomes = @import("../core/outcome.zig");
 const issue = @import("schema_issue.zig");
 const PureCodec = @import("codec.zig").PureCodec;
 const Ast = @import("schema_ast.zig");
@@ -253,7 +253,7 @@ fn scalarWriter(comptime codec: anytype) @TypeOf(codec) {
             const representation_value = encoded.ok;
             const written = if (comptime @TypeOf(codec).Decoded == bool) writer.boolean(representation_value.bool) else writer.json(&representation_value);
             written catch |problem| {
-                if (problem == error.OutOfMemory) return .{ .die = outcomes.Defect.out_of_memory };
+                if (problem == error.OutOfMemory) return .{ .die = outcomes.Defect.out_of_memory("json_codec write allocation failed") };
                 var failure = issue.Issue.pure(.encode, switch (problem) {
                     error.OutOfMemory => .resource_limit,
                     error.SizeLimit => .size_limit,

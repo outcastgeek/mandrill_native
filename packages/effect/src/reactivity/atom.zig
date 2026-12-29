@@ -2,8 +2,9 @@
 //! scoped registry for dependency/invalidation state; descriptions themselves
 //! allocate nothing and carry no process-global runtime.
 const std = @import("std");
-const effects = @import("../effect.zig");
-const outcomes = @import("../outcome.zig");
+const effects = @import("../core/effect.zig");
+const outcomes = @import("../core/outcome.zig");
+const rt = @import("../runtime/state.zig");
 const registry = @import("atom_registry.zig");
 const invalidation = @import("invalidation_registry.zig");
 
@@ -96,7 +97,8 @@ pub fn Atom(comptime A: type, comptime E: type, comptime R: type) type {
         /// - `select_registry: comptime fn (*const R) *registry.Registry`: Compile-time typed selector from the current environment; its
         ///   result must remain valid through use.
         /// Returns (`effects.Effect(registry.DependencyUpdate, registry.Error, R)`): typed atom definition registered under its stable identity.
-        pub fn register(comptime self: Self, comptime select_registry: fn (*const R) *registry.Registry) effects.Effect(registry.DependencyUpdate, registry.Error, R) {
+        pub fn register(comptime self: Self, comptime select_registry: anytype) effects.Effect(registry.DependencyUpdate, registry.Error, R) {
+            comptime _ = registry.domainOfSelector(R, select_registry, "atom.register");
             self.validate();
             const Program = effects.Effect(registry.DependencyUpdate, registry.Error, R);
             return Program.fromOutcome(struct {
@@ -133,16 +135,19 @@ pub fn Atom(comptime A: type, comptime E: type, comptime R: type) type {
         /// - `select_registry: comptime fn (*const R) *registry.Registry`: Compile-time typed selector from the current environment; its
         ///   result must remain valid through use.
         /// Returns (`effects.Effect(Mutation, E, R)`): typed mutation result from the writable atom body.
-        pub fn write(comptime self: Self, comptime select_value: fn (*const R) *const A, comptime select_registry: fn (*const R) *registry.Registry) effects.Effect(Mutation, E, R) {
+        pub fn write(comptime self: Self, comptime select_value: fn (*const R) *const A, comptime select_registry: anytype) effects.Effect(Mutation, E, R) {
+            comptime _ = registry.domainOfSelector(R, select_registry, "atom.write");
             self.validate();
             if (self.write_fn == null) @compileError("a read-only atom cannot be written");
             const Program = effects.Effect(Mutation, E, R);
-            return Program.deferEffect(struct {
-                fn start(env: *const R) Program {
+            return .{ .ready = struct {
+                fn ready(env: *const R, _: Program.Value, active: *rt.State) outcomes.Exit(Mutation, E) {
                     var written = self.write_fn.?(select_value(env), env);
-                    return written.flatMapOwned(env, struct {
-                        fn afterCommit(_: void, supplied: *const R) Program {
-                            const notice = select_registry(supplied).invalidate(self.select_key(supplied));
+                    defer written.deinit();
+                    const res = written.runWithState(env, active);
+                    switch (res) {
+                        .success => {
+                            const notice = select_registry(env).invalidate(self.select_key(env));
                             const result: Mutation = switch (notice) {
                                 .success => |value| .{ .committed = value },
                                 .fail => |problem| .{ .committed_invalidation_failed = problem },
@@ -150,11 +155,12 @@ pub fn Atom(comptime A: type, comptime E: type, comptime R: type) type {
                                 .interrupted => .committed_invalidation_interrupted,
                                 .finalization_failed => unreachable,
                             };
-                            return Program.fromOwnedSuccess(supplied, result);
-                        }
-                    }.afterCommit);
+                            return .{ .success = result };
+                        },
+                        else => return effects.recastFailureExit(Mutation, E, res),
+                    }
                 }
-            }.start);
+            }.ready };
         }
 
         /// The derived atom's direct edge is the source atom. Transitive
@@ -178,8 +184,19 @@ pub fn Atom(comptime A: type, comptime E: type, comptime R: type) type {
             self.validate();
             return Atom(B, E, R).readOnly(name, version, select_derived_key, &.{self.select_key}, struct {
                 fn evaluate(env: *const R) effects.Effect(B, E, R) {
-                    var source = self.read_fn(env);
-                    return source.mapOwned(env, transform);
+                    const Derived = effects.Effect(B, E, R);
+                    _ = env;
+                    return .{ .ready = struct {
+                        fn ready(run_env: *const R, _: Derived.Value, active: *rt.State) outcomes.Exit(B, E) {
+                            var source = self.read_fn(run_env);
+                            defer source.deinit();
+                            const res = source.runWithState(run_env, active);
+                            return switch (res) {
+                                .success => |val| .{ .success = transform(val) },
+                                else => effects.recastFailureExit(B, E, res),
+                            };
+                        }
+                    }.ready };
                 }
             }.evaluate);
         }

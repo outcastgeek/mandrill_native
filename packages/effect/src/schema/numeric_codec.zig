@@ -1,10 +1,10 @@
 //! Canonical base-ten integer representation with storage derived from T's
 //! bit width. No locale, heap allocation or runtime numeric policy is used.
 const std = @import("std");
-const outcomes = @import("../outcome.zig");
+const outcomes = @import("../core/outcome.zig");
 const Issue = @import("schema_issue.zig").Issue;
 const PureCodec = @import("codec.zig").PureCodec;
-const deadlines = @import("../deadline.zig");
+const deadlines = @import("../services/deadline.zig");
 
 /// Specialize validated decimal text for the selected numeric value type.
 /// Parameters:

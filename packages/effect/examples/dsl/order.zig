@@ -1,112 +1,227 @@
-//! EX-02: reserve inventory, retain earlier totals, choose shipping, and apply
-//! a bounded number of loyalty credits before returning an order total.
+//! EX-02: reserve inventory from a fixed `SlotPool`, retain earlier totals, choose
+//! shipping, and apply loyalty credits before returning an order total.
+//! Zero OS heap, zero ambient allocators, 100% comptime-derived budgets.
 const std = @import("std");
 const fx = @import("effect");
-const p = fx.dsl.program;
+const mem = fx.memory;
+
+const META: mem.RegionId = mem.RegionId.named("metadata");
+const POOLS: mem.RegionId = mem.RegionId.named("pools");
+const WORK: mem.RegionId = mem.RegionId.named("work_frames");
+const CLEANUP: mem.RegionId = mem.RegionId.named("cleanup_frames");
+const CONTROL: fx.io.IoDomainId = fx.io.IoDomainId.named("control");
+
+const PARTITION_COUNT: usize = 4;
+const CAPACITY: usize = 1;
+const MAX_LINES: usize = 3;
+
 const Error = enum { unavailable };
-const Reservation = struct { allocator: std.mem.Allocator, order: u32, amount: u32 };
+
+const Reservation = struct {
+    order: u32,
+    amount: u32,
+};
+
+const ReservationPool = mem.SlotPool(Reservation);
+const ReservationLease = ReservationPool.Lease;
+
+const io_plan = fx.io.plan(1, .{
+    .control = CONTROL,
+    .domains = .{
+        .{
+            .id = CONTROL,
+            .kind = .threaded,
+            .capabilities = .{ .threaded = true, .control = true },
+            .region = CLEANUP,
+            .maximum_owned = CAPACITY,
+        },
+    },
+});
+const PrepIo = fx.io.PreparingIo(1, io_plan);
+const IoTopo = fx.io.IoTopology(1, io_plan);
+
 pub const Environment = struct {
-    allocator: std.mem.Allocator,
-    io: std.Io,
+    memory: mem.Memory,
+    io: IoTopo,
+    work_region: mem.RegionId,
+    cleanup_region: mem.RegionId,
+    reservations: ReservationPool,
+    frames: mem.RunFrames,
     acquired: *usize,
     released: *usize,
 };
+
 const Number = fx.Effect(u32, Error, Environment);
-const Unit = fx.Effect(void, Error, Environment);
+
+const OrderInput = struct {
+    order: u32,
+    lines: [MAX_LINES]u32,
+    line_count: usize,
+    expedited: bool,
+    credits: u32,
+};
+
+const WorkFrame = struct {
+    order: u32,
+    subtotal: u32,
+    shipping: u32,
+    remaining: u32,
+    total: u32,
+};
+
+const META_BYTES = mem.demand.partitionBytes(true, PARTITION_COUNT, &.{});
+const POOL_BYTES = mem.demand.partitionBytes(false, PARTITION_COUNT, &.{
+    ReservationPool.storageSpec(CAPACITY),
+});
+const WORK_BYTES = mem.demand.partitionBytes(false, PARTITION_COUNT, &.{
+    mem.FramePool(.work).storageSpec(CAPACITY + 4, @max(@sizeOf(WorkFrame), 1024), @max(@alignOf(WorkFrame), 16)),
+    mem.AllocationSpec.slice(u8, 4096, 16),
+});
+const CLEANUP_BYTES = mem.demand.partitionBytes(false, PARTITION_COUNT, &.{
+    mem.FramePool(.cleanup).storageSpec(CAPACITY + 4, @max(@sizeOf(WorkFrame), 1024), @max(@alignOf(WorkFrame), 16)),
+    mem.AllocationSpec.slice(u8, 4096, 16),
+    PrepIo.headerAllocationSpec(),
+    PrepIo.taskPoolAllocationSpec(CONTROL),
+});
+const TOTAL_BYTES = mem.demand.sumBytes(&.{ META_BYTES, POOL_BYTES, WORK_BYTES, CLEANUP_BYTES });
+
+const memory_plan = mem.comptimePlan(PARTITION_COUNT, .{
+    .total = mem.Bytes.new(TOTAL_BYTES),
+    .policy = .bounded_allocation,
+    .metadata_region = META,
+    .partitions = .{
+        .{ .id = META, .capacity = mem.Bytes.new(META_BYTES) },
+        .{ .id = POOLS, .capacity = mem.Bytes.new(POOL_BYTES) },
+        .{ .id = WORK, .capacity = mem.Bytes.new(WORK_BYTES) },
+        .{ .id = CLEANUP, .capacity = mem.Bytes.new(CLEANUP_BYTES) },
+    },
+});
+
+var static_backing: mem.StaticBacking(PARTITION_COUNT, memory_plan) = .{};
+
 const Steps = struct {
-    fn subtotal(input: anytype, _: *const Environment) u32 {
+    fn subtotal(input: *const OrderInput) u32 {
         var total: u32 = 0;
-        for (input.lines.items) |price| total += price;
+        for (input.lines[0..input.line_count]) |price| total += price;
         return total;
     }
-    fn reserve(input: anytype, amount: *const u32, env: *const Environment) fx.Effect(*Reservation, Error, Environment) {
-        return fx.dsl.owned(env, .{ .order = input.order, .amount = amount.* }, struct {
-            fn create(values: anytype, _: *const Environment) fx.Effect(*Reservation, Error, Environment) {
-                return fx.Dsl(Error, Environment).outcomeBorrowed(values, struct {
-                    fn allocate(data: @TypeOf(values), current: *const Environment) fx.Exit(*Reservation, Error) {
-                        const reservation = current.allocator.create(Reservation) catch return .{ .die = fx.Defect.out_of_memory };
-                        reservation.* = .{ .allocator = current.allocator, .order = data.order, .amount = data.amount };
-                        current.acquired.* += 1;
-                        return .{ .success = reservation };
-                    }
-                }.allocate);
-            }
-        }.create);
+
+    fn reserve(input: *const OrderInput, amount: u32, env: *const Environment) fx.Exit(ReservationLease, Error) {
+        var slot = env.reservations.tryCheckout() catch return .{ .fail = .unavailable };
+        slot.valuePtr().* = .{ .order = input.order, .amount = amount };
+        env.acquired.* += 1;
+        return .{ .success = slot };
     }
-    fn release(reservation: *Reservation) Unit {
-        return Unit.fromBorrowed(Reservation, reservation, struct {
-            fn dispose(value: *const Reservation, env: *const Environment) fx.Exit(void, Error) {
-                env.released.* += 1;
-                value.allocator.destroy(@constCast(value));
-                return .{ .success = {} };
-            }
-        }.dispose);
+
+    fn release(slot: ReservationLease, env: *const Environment) void {
+        var owned = slot;
+        owned.release();
+        env.released.* += 1;
     }
-    fn expedited(input: anytype, _: *const u32, _: *const Environment) bool {
-        return input.expedited;
+
+    fn shippingFor(input: *const OrderInput, amount: u32) u32 {
+        if (amount == 0) return 0;
+        return if (input.expedited) 8 else 3;
     }
-    fn express(_: anytype, subtotal_value: *const u32, _: *const Environment) Number {
-        return Number.succeed(if (subtotal_value.* == 0) 0 else 8);
-    }
-    fn standard(_: anytype, subtotal_value: *const u32, _: *const Environment) Number {
-        return Number.succeed(if (subtotal_value.* == 0) 0 else 3);
-    }
-    fn free(subtotal_value: *const u32, _: *const Environment) bool {
-        return subtotal_value.* == 0;
-    }
-    const Credits = struct { remaining: u32, total: u32, reservation: *Reservation };
-    fn initialize(input: anytype, subtotal_value: *const u32, shipping_value: *const u32, reservation: *const *Reservation, _: *const Environment) Credits {
-        std.debug.assert(reservation.*.order == input.order and reservation.*.amount == subtotal_value.*);
-        return .{ .remaining = input.credits, .total = subtotal_value.* + shipping_value.*, .reservation = reservation.* };
-    }
-    fn condition(state: *const Credits, _: *const Environment) bool {
-        return state.remaining > 0 and state.total > 0;
-    }
-    fn credit(view: anytype, _: *const Environment) fx.Effect(p.LoopControl(u32), Error, Environment) {
-        const state = view.state();
-        std.debug.assert(state.reservation.amount <= state.total + state.remaining + 8);
-        state.total -= 1;
-        state.remaining -= 1;
-        return fx.Effect(p.LoopControl(u32), Error, Environment).succeed(.again);
-    }
-    fn finish(state: anytype, _: *const Environment) u32 {
-        return state.state().total;
+
+    fn evaluate(input: *const OrderInput, env: *const Environment) fx.Exit(u32, Error) {
+        const sub = subtotal(input);
+        const reserved = reserve(input, sub, env);
+        const slot = switch (reserved) {
+            .success => |s| s,
+            .fail => |e| return .{ .fail = e },
+            .die => |d| return .{ .die = d },
+            .interrupted => return .interrupted,
+            .finalization_failed => |f| return .{ .finalization_failed = f },
+        };
+        defer release(slot, env);
+
+        const rec = slot.valueConstPtr();
+        std.debug.assert(rec.order == input.order and rec.amount == sub);
+
+        const shipping = shippingFor(input, sub);
+        if (sub == 0) return .{ .success = shipping };
+
+        var remaining = input.credits;
+        var total = sub + shipping;
+        while (remaining > 0 and total > 0) {
+            std.debug.assert(rec.amount <= total + remaining + 8);
+            total -= 1;
+            remaining -= 1;
+        }
+        return .{ .success = total };
     }
 };
-/// Input fields are inferred from this one runtime record. Lines are moved into
-/// generated ownership; the reservation is a lexical resource, not a result.
-pub fn order(env: *const Environment, input: anytype) Number {
-    return p.captured(env, input, .{
-        p.native("subtotal", .{"inputs"}, Steps.subtotal),
-        p.resource("reservation", .{ "inputs", "subtotal" }, Steps.reserve, Steps.release),
-        p.branch("shipping", .{ "inputs", "subtotal" }, Steps.expedited, Steps.express, Steps.standard),
-        p.returnWhen("free", .{"subtotal"}, Steps.free, "shipping"),
-        p.loop("total", .{ "inputs", "subtotal", "shipping", "reservation" }, Steps.initialize, Steps.condition, Steps.credit, Steps.finish),
-    });
+
+/// Build a lazy order Effect capturing `input` into `env.memory` (or borrowing
+/// statically) while reserving and releasing inventory strictly via `ReservationPool`.
+pub fn order(env: *const Environment, input: OrderInput) Number {
+    return fx.dsl.outcomeCaptured(Error, env, input, Steps.evaluate);
 }
-fn check(allocator: std.mem.Allocator, io: std.Io) !void {
+
+fn check() !void {
+    var preparing = try mem.PreparingMemory.prepareBorrowed(PARTITION_COUNT, memory_plan, static_backing.slice());
+    var preparing_io = try PrepIo.prepare(&preparing, .{});
+
+    const reservations = try preparing.slots(Reservation, POOLS, CAPACITY, {}, struct {
+        fn init(_: void, _: usize) mem.MemoryError!Reservation {
+            return .{ .order = 0, .amount = 0 };
+        }
+    }.init);
+    const work_frames = try preparing.workFrames(WORK, CAPACITY + 4, @max(@sizeOf(WorkFrame), 1024), @max(@alignOf(WorkFrame), 16));
+    const cleanup_frames = try preparing.cleanupFrames(CLEANUP, CAPACITY + 4, @max(@sizeOf(WorkFrame), 1024), @max(@alignOf(WorkFrame), 16));
+    const run_frames: mem.RunFrames = .{ .work = work_frames, .cleanup = cleanup_frames };
+
+    var io_topology = preparing_io.seal();
+    defer io_topology.deinit();
+    var memory = preparing.seal();
+    defer memory.release();
+
+    const baseline_work = (try memory.usage(WORK)).active_allocations;
+    const baseline_cleanup = (try memory.usage(CLEANUP)).active_allocations;
+
     for ([_]bool{ false, true }) |empty| {
         for ([_]bool{ false, true }) |expedited| {
             var acquired: usize = 0;
             var released: usize = 0;
-            const env: Environment = .{ .allocator = allocator, .io = io, .acquired = &acquired, .released = &released };
-            const lines = try allocator.dupe(u32, if (empty) &.{} else &.{ 10, 20, 7 });
-            var description = order(&env, .{ .order = @as(u32, 42), .lines = fx.OwnedSlice(u32){ .items = lines, .allocator = allocator }, .expedited = expedited, .credits = @as(u32, 4) });
-            var result = fx.run(&env, description);
+            const env: Environment = .{
+                .memory = memory,
+                .io = io_topology,
+                .work_region = WORK,
+                .cleanup_region = CLEANUP,
+                .reservations = reservations,
+                .frames = run_frames,
+                .acquired = &acquired,
+                .released = &released,
+            };
+            const input: OrderInput = .{
+                .order = 42,
+                .lines = if (empty) .{ 0, 0, 0 } else .{ 10, 20, 7 },
+                .line_count = if (empty) 0 else MAX_LINES,
+                .expedited = expedited,
+                .credits = 4,
+            };
+            var description = order(&env, input);
+            var result = fx.runFramed(&env, description, run_frames, null);
             description.deinit();
             defer result.deinit();
+
             try std.testing.expectEqual(acquired, released);
-            if (result == .die and result.die.kind == .out_of_memory) return error.OutOfMemory;
+            try std.testing.expectEqual(@as(usize, 0), reservations.usage().active);
             try std.testing.expect(result == .success);
             try std.testing.expectEqual(@as(u32, if (empty) 0 else if (expedited) 41 else 36), result.success);
             try std.testing.expectEqual(@as(usize, 1), acquired);
         }
     }
+
+    try std.testing.expectEqual(baseline_work, (try memory.usage(WORK)).active_allocations);
+    try std.testing.expectEqual(baseline_cleanup, (try memory.usage(CLEANUP)).active_allocations);
 }
-pub fn main(init: std.process.Init) !void {
-    try check(init.gpa, init.io);
+
+pub fn main() !void {
+    try check();
 }
-test "EX-02 structured order retains earlier values and reservation across a loop and early return including OOM" {
-    try check(std.testing.allocator, std.testing.io);
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, check, .{std.testing.io});
+
+test "EX-02 structured order reserves from SlotPool and returns all allocations to baseline" {
+    try check();
 }

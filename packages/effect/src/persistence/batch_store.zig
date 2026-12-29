@@ -2,8 +2,8 @@
 //! every request retains its original index, and unattempted items remain
 //! distinguishable from missing records and failed operations.
 const std = @import("std");
-const outcomes = @import("../outcome.zig");
-const effects = @import("../effect.zig");
+const outcomes = @import("../core/outcome.zig");
+const effects = @import("../core/effect.zig");
 const storage = @import("key_value_store.zig");
 const PersistenceError = @import("persistence_error.zig").Error;
 

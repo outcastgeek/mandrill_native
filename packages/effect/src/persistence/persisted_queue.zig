@@ -2,10 +2,10 @@
 //! is retained until the caller's retention rule permits cleanup. A worker's
 //! external side effect can happen before acknowledgement; retry may repeat it.
 const std = @import("std");
-const outcomes = @import("../outcome.zig");
-const effects = @import("../effect.zig");
-const deadlines = @import("../deadline.zig");
-const keys = @import("../primary_key.zig");
+const outcomes = @import("../core/outcome.zig");
+const effects = @import("../core/effect.zig");
+const deadlines = @import("../services/deadline.zig");
+const keys = @import("../services/primary_key.zig");
 const PersistenceError = @import("persistence_error.zig").Error;
 
 /// Owned bytes buffer paired with its allocator; release it with `deinit`.

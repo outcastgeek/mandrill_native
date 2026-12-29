@@ -3,8 +3,9 @@
 //! authoritative progress. Concurrent pulls reconcile against the latest
 //! cursor instead of holding a lock across an Effectful provider read.
 const std = @import("std");
-const effects = @import("../effect.zig");
-const outcomes = @import("../outcome.zig");
+const effects = @import("../core/effect.zig");
+const outcomes = @import("../core/outcome.zig");
+const streams = @import("../core/stream.zig");
 const journals = @import("event_journal.zig");
 
 /// Replay journal entries before following live events.
@@ -17,19 +18,19 @@ const journals = @import("event_journal.zig");
 ///   remain valid through use.
 /// - `select_policy: comptime fn (*const R) journals.ReadPolicy`: Compile-time typed selector from the current environment; its result must
 ///   remain valid through use.
-/// Returns (`effects.Stream(journals.ReadPage, journals.Journal(R, ProviderError).Failure, R)`): A lazy typed Stream; the caller consumes it under its scope and handles terminal Exit.
+/// Returns (`streams.Stream(journals.ReadPage, journals.Journal(R, ProviderError).Failure, R)`): A lazy typed Stream; the caller consumes it under its scope and handles terminal Exit.
 pub fn catchUp(
     comptime R: type,
     comptime ProviderError: type,
     comptime select_journal: fn (*const R) *const journals.Journal(R, ProviderError),
     comptime select_cursor: fn (*const R) journals.Cursor,
     comptime select_policy: fn (*const R) journals.ReadPolicy,
-) effects.Stream(journals.ReadPage, journals.Journal(R, ProviderError).Failure, R) {
+) streams.Stream(journals.ReadPage, journals.Journal(R, ProviderError).Failure, R) {
     const Store = journals.Journal(R, ProviderError);
     const Failure = Store.Failure;
     const Page = journals.ReadPage;
-    const Stream = effects.Stream(Page, Failure, R);
-    const Pull = effects.Effect(effects.Chunk(Page), Failure, R);
+    const Stream = streams.Stream(Page, Failure, R);
+    const Pull = effects.Effect(streams.Chunk(Page), Failure, R);
     const Unit = effects.Effect(void, Failure, R);
     const State = struct {
         allocator: std.mem.Allocator,
@@ -46,10 +47,11 @@ pub fn catchUp(
         fn allocate(env: *const R) outcomes.Exit(*State, Failure) {
             const policy = select_policy(env);
             if (!policy.valid()) return .{ .fail = .invalid_policy };
-            const state = env.allocator.create(State) catch return .{ .die = outcomes.Defect.out_of_memory };
+            const allocator = effects.resolveWorkAllocator(R, env, .{}) orelse return .{ .die = outcomes.Defect.out_of_memory("missing R.memory work allocator") };
+            const state = allocator.create(State) catch return .{ .die = outcomes.Defect.out_of_memory("out of memory") };
             state.* = .{
-                .allocator = env.allocator,
-                .io = env.io,
+                .allocator = allocator,
+                .io = @import("../runtime/state.zig").services(R, env).io.?,
                 .cursor = select_cursor(env),
                 .policy = policy,
                 .store = select_journal(env),
@@ -94,13 +96,18 @@ pub fn catchUp(
             }
             state.cursor = page.next;
             state.mutex.unlock(state.io);
-            const values = env.allocator.alloc(Page, 1) catch {
+            const allocator = effects.resolveWorkAllocator(R, env, .{}) orelse {
                 var abandoned = page;
                 abandoned.deinit();
-                return Pull.die(outcomes.Defect.out_of_memory);
+                return Pull.die(outcomes.Defect.out_of_memory("missing R.memory work allocator"));
+            };
+            const values = allocator.alloc(Page, 1) catch {
+                var abandoned = page;
+                abandoned.deinit();
+                return Pull.die(outcomes.Defect.out_of_memory("out of memory"));
             };
             values[0] = page;
-            return Pull.fromOwnedSuccess(env, effects.Chunk(Page).owned(.{ .items = values, .allocator = env.allocator }));
+            return Pull.fromOwnedSuccess(env, .{ .owned = .{ .items = values, .allocator = allocator } });
         }
 
         fn nextPage(state: *State, env: *const R) Pull {
@@ -112,7 +119,7 @@ pub fn catchUp(
             const cursor = state.cursor;
             state.mutex.unlock(state.io);
             var reading = state.store.vtable.read_after(state.store.userdata, env, cursor, state.policy);
-            return reading.flatMapCapturedOwned(env, effects.Chunk(Page), Snapshot{ .state = state, .cursor = cursor }, accepted);
+            return reading.flatMapCapturedOwned(env, streams.Chunk(Page), Snapshot{ .state = state, .cursor = cursor }, accepted);
         }
 
         fn pull(state: *State) Pull {
@@ -128,5 +135,5 @@ pub fn catchUp(
             return Unit.succeed({});
         }
     };
-    return Stream.fromPull(comptime Acquire.fromOutcome(Adapter.allocate), Adapter.pull, Adapter.release);
+    return Stream.fromManagedPull(comptime Acquire.fromOutcome(Adapter.allocate), Adapter.pull, Adapter.release);
 }

@@ -1,9 +1,9 @@
 //! Atomic acceptance, claim and reply contracts for logical entity delivery.
 //! Plain persistence get/set cannot implement these guarantees by naming a
 //! callback `transaction`; a provider must supply the specified transitions.
-const effects = @import("../effect.zig");
-const outcomes = @import("../outcome.zig");
-const deadlines = @import("../deadline.zig");
+const effects = @import("../core/effect.zig");
+const outcomes = @import("../core/outcome.zig");
+const deadlines = @import("../services/deadline.zig");
 const types = @import("cluster_types.zig");
 const ClusterError = @import("cluster_error.zig").Error;
 
@@ -71,7 +71,7 @@ pub const ClaimedMessage = struct {
     /// Parameters:
     /// - `self: *const @This()`: Borrowed receiver; the caller keeps the referenced object alive through this call, and this pointer cannot mutate it.
     /// Returns (`error{OutOfMemory}!@This()`): copied value on success; `OutOfMemory` if owned storage could not be cloned. The source remains valid.
-    pub fn clone(self: *const @This()) error{OutOfMemory}!@This() {
+    pub fn clone(self: *const @This()) outcomes.CloneError!@This() {
         var group = try self.group.clone();
         errdefer group.deinit();
         var entity_key = try self.entity_key.clone();
@@ -133,7 +133,7 @@ pub const ClaimResult = union(enum) {
     /// Parameters:
     /// - `self: *const @This()`: Borrowed receiver; the caller keeps the referenced object alive through this call, and this pointer cannot mutate it.
     /// Returns (`error{OutOfMemory}!@This()`): copied value on success; `OutOfMemory` if owned storage could not be cloned. The source remains valid.
-    pub fn clone(self: *const @This()) error{OutOfMemory}!@This() {
+    pub fn clone(self: *const @This()) outcomes.CloneError!@This() {
         return switch (self.*) {
             .claimed => |batch| .{ .claimed = try batch.clone() },
             else => self.*,
@@ -165,7 +165,7 @@ pub const Reply = union(enum) {
     /// Parameters:
     /// - `self: *const @This()`: Borrowed receiver; the caller keeps the referenced object alive through this call, and this pointer cannot mutate it.
     /// Returns (`error{OutOfMemory}!@This()`): copied value on success; `OutOfMemory` if owned storage could not be cloned. The source remains valid.
-    pub fn clone(self: *const @This()) error{OutOfMemory}!@This() {
+    pub fn clone(self: *const @This()) outcomes.CloneError!@This() {
         return switch (self.*) {
             .completed => |bytes| .{ .completed = try bytes.clone() },
             else => self.*,
@@ -204,7 +204,7 @@ pub const SavedChunk = struct {
     /// Parameters:
     /// - `self: *const @This()`: Borrowed receiver; the caller keeps the referenced object alive through this call, and this pointer cannot mutate it.
     /// Returns (`error{OutOfMemory}!@This()`): copied value on success; `OutOfMemory` if owned storage could not be cloned. The source remains valid.
-    pub fn clone(self: *const @This()) error{OutOfMemory}!@This() {
+    pub fn clone(self: *const @This()) outcomes.CloneError!@This() {
         return .{ .sequence = self.sequence, .encoded = try self.encoded.clone() };
     }
 };
@@ -247,7 +247,7 @@ pub const ChunkPage = struct {
     /// Parameters:
     /// - `self: *const @This()`: Borrowed receiver; the caller keeps the referenced object alive through this call, and this pointer cannot mutate it.
     /// Returns (`error{OutOfMemory}!@This()`): copied value on success; `OutOfMemory` if owned storage could not be cloned. The source remains valid.
-    pub fn clone(self: *const @This()) error{OutOfMemory}!@This() {
+    pub fn clone(self: *const @This()) outcomes.CloneError!@This() {
         return .{ .chunks = try self.chunks.clone(), .next_sequence = self.next_sequence, .more = self.more, .completed = self.completed };
     }
 };
@@ -275,7 +275,7 @@ pub const ChunkRead = union(enum) {
     /// Parameters:
     /// - `self: *const @This()`: Borrowed receiver; the caller keeps the referenced object alive through this call, and this pointer cannot mutate it.
     /// Returns (`error{OutOfMemory}!@This()`): copied value on success; `OutOfMemory` if owned storage could not be cloned. The source remains valid.
-    pub fn clone(self: *const @This()) error{OutOfMemory}!@This() {
+    pub fn clone(self: *const @This()) outcomes.CloneError!@This() {
         return switch (self.*) {
             .available => |value| .{ .available = try value.clone() },
             else => self.*,

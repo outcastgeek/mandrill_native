@@ -1,8 +1,8 @@
 //! Provider-neutral, fenced local delivery of accepted Cluster messages.
 //! Bounded batches use Effect's injected concurrent traversal; this runner
 //! owns no scheduler, thread pool or network host.
-const outcomes = @import("../outcome.zig");
-const effects = @import("../effect.zig");
+const outcomes = @import("../core/outcome.zig");
+const effects = @import("../core/effect.zig");
 const store_module = @import("message_store.zig");
 const types = @import("cluster_types.zig");
 
@@ -284,7 +284,7 @@ fn serveAt(
             owned.deinit();
             const bytes = switch (encoded) {
                 .success => |value| value,
-                else => return Out.fromOwnedOutcome(env, outcomes.mapError(Failure, outcomes.castFailure(store_module.Completion, encoded), env.allocator, codecError)),
+                else => return Out.fromOwnedOutcome(env, outcomes.mapError(store_module.Completion, CodecError, Failure, effects.recastFailureExit(store_module.Completion, CodecError, encoded), codecError)),
             };
             const store = select_store(env);
             const capture: Owner = .{ .claim = claim.*, .bytes = bytes };

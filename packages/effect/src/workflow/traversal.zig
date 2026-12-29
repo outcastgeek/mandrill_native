@@ -1,9 +1,9 @@
 //! Deterministic traversal identities are encoded from execution, declaration
 //! and business row keys. The existing collection owner drives all children.
 const std = @import("std");
-const effects = @import("../effect.zig");
-const outcomes = @import("../outcome.zig");
-const keys = @import("../primary_key.zig");
+const effects = @import("../core/effect.zig");
+const outcomes = @import("../core/outcome.zig");
+const keys = @import("../services/primary_key.zig");
 const types = @import("workflow_types.zig");
 const roles = @import("../dsl/roles.zig");
 const inference = @import("../dsl/inference.zig");
@@ -71,13 +71,14 @@ pub fn Description(comptime C: type, comptime R: type, comptime E: type, comptim
                 if (id.len == 0 or !std.unicode.utf8ValidateSlice(id)) return .{ .fail = roles.get("map_error", supplied)(.invalid_identity) };
                 for (values[0..index]) |previous| if (std.mem.eql(u8, @field(previous, field), id)) return .{ .fail = roles.get("map_error", supplied)(.duplicate_identity) };
             }
-            const rows = env.allocator.alloc(Row, values.len) catch return .{ .die = outcomes.Defect.out_of_memory };
+            const allocator = effects.resolveWorkAllocator(R, env, .{}) orelse return .{ .die = outcomes.Defect.out_of_memory("missing R.memory work allocator") };
+            const rows = allocator.alloc(Row, values.len) catch return .{ .die = outcomes.Defect.out_of_memory("out of memory") };
             var initialized: usize = 0;
             while (initialized < rows.len) : (initialized += 1) {
-                const encoded = keys.encodeDirect(env, "workflow-traversal", &.{ .{ .bytes = execution.encoded }, .{ .text = name }, .{ .unsigned = version }, .{ .text = @field(values[initialized], field) } });
+                const encoded = keys.encodeDirect(allocator, "workflow-traversal", &.{ .{ .bytes = execution.encoded }, .{ .text = name }, .{ .unsigned = version }, .{ .text = @field(values[initialized], field) } });
                 if (encoded != .success) {
                     for (rows[0..initialized]) |*row| row.deinit();
-                    env.allocator.free(rows);
+                    allocator.free(rows);
                     return switch (encoded) {
                         .die => |defect| .{ .die = defect },
                         else => .{ .fail = roles.get("map_error", supplied)(.invalid_identity) },
@@ -85,7 +86,7 @@ pub fn Description(comptime C: type, comptime R: type, comptime E: type, comptim
                 }
                 rows[initialized] = .{ .item = &values[initialized], .encoded = encoded.success, .iteration = .{ .index = initialized, .key = encoded.success.items } };
             }
-            return .{ .success = .{ .items = rows, .allocator = env.allocator } };
+            return .{ .success = .{ .items = rows, .allocator = allocator } };
         }
         pub fn run(input: *const C, env: *const R) Out {
             var preparing = effects.Effect(Rows, E, R).fromBorrowed(C, input, prepare);

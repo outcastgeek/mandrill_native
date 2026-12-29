@@ -2,8 +2,9 @@
 //! completion and reply acknowledgement are local atomic transitions. A
 //! recoverable provider implements the same MessageStore contract separately.
 const std = @import("std");
-const outcomes = @import("../outcome.zig");
-const deadlines = @import("../deadline.zig");
+const effects = @import("../core/effect.zig");
+const outcomes = @import("../core/outcome.zig");
+const deadlines = @import("../services/deadline.zig");
 const types = @import("cluster_types.zig");
 const ownership_contract = @import("cluster_capabilities.zig");
 const messages = @import("message_store.zig");
@@ -74,22 +75,18 @@ pub fn MemoryMessageStore(
         items: std.array_list.Managed(Item),
         closed: bool = false,
 
-        /// Create an in-memory message store with the supplied ownership fence.
+        /// Create an in-memory message store with explicit regional storage, I/O, and ownership fence.
         /// Parameters:
-        /// - `env: *const R`: Borrowed caller environment supplying allocator, I/O, and selected
-        ///   capabilities.
+        /// - `allocator: std.mem.Allocator`: Explicit allocator drawn from sealed `R.memory`.
+        /// - `io: std.Io`: Caller I/O handle drawn from `R.io`.
         /// - `fence: ownership_contract.Fence`: Ownership fence checked before applying this transition.
-        /// Returns (`Self`): a store bound to the caller environment and fence.
-        pub fn init(env: *const R, fence: ownership_contract.Fence) Self {
-            if (R == void or !@hasField(R, "allocator") or @FieldType(R, "allocator") != std.mem.Allocator)
-                @compileError("MemoryMessageStore requires caller allocator in R");
-            if (R == void or !@hasField(R, "io") or @FieldType(R, "io") != std.Io)
-                @compileError("MemoryMessageStore requires caller io in R");
+        /// Returns (`Self`): a store bound to the supplied allocator, I/O, and fence.
+        pub fn init(allocator: std.mem.Allocator, io: std.Io, fence: ownership_contract.Fence) Self {
             return .{
-                .allocator = env.allocator,
-                .io = env.io,
+                .allocator = allocator,
+                .io = io,
                 .fence = fence,
-                .items = std.array_list.Managed(Item).init(env.allocator),
+                .items = std.array_list.Managed(Item).init(allocator),
             };
         }
 
@@ -155,10 +152,10 @@ pub fn MemoryMessageStore(
                     return .{ .fail = .conflicting_request };
                 return .{ .success = if (item.state == .completed) .already_completed else .already_accepted };
             }
-            var prepared = self.acceptedItem(submission) catch return .{ .die = outcomes.Defect.out_of_memory };
+            var prepared = self.acceptedItem(submission) catch return .{ .die = outcomes.Defect.out_of_memory("out of memory") };
             var keep = false;
             defer if (!keep) prepared.deinit();
-            self.items.append(prepared) catch return .{ .die = outcomes.Defect.out_of_memory };
+            self.items.append(prepared) catch return .{ .die = outcomes.Defect.out_of_memory("out of memory") };
             keep = true;
             return .{ .success = .accepted };
         }
@@ -167,7 +164,8 @@ pub fn MemoryMessageStore(
             const store: *Self = @ptrCast(@alignCast(data.?));
             return Store.ClaimEffect.fromOwned(env, ClaimCapture{ .owner = store, .address = address, .ownership = owner, .policy = policy }, struct {
                 fn run(capture: *const ClaimCapture, read_env: *const R) outcomes.Exit(messages.ClaimResult, Failure) {
-                    return capture.owner.claimNow(read_env.allocator, capture.address, capture.ownership, capture.policy, now(read_env));
+                    const allocator = effects.resolveWorkAllocator(R, read_env, .{}) orelse return .{ .die = outcomes.Defect.out_of_memory("missing R.memory work allocator") };
+                    return capture.owner.claimNow(allocator, capture.address, capture.ownership, capture.policy, now(read_env));
                 }
             }.run);
         }
@@ -262,9 +260,9 @@ pub fn MemoryMessageStore(
                 return .{ .success = .none_available };
             }
             const Prepared = struct { index: usize, owner_id: Bytes };
-            const staged = self.allocator.alloc(Prepared, count) catch return .{ .die = outcomes.Defect.out_of_memory };
+            const staged = self.allocator.alloc(Prepared, count) catch return .{ .die = outcomes.Defect.out_of_memory("out of memory") };
             defer self.allocator.free(staged);
-            const claimed = allocator.alloc(messages.ClaimedMessage, count) catch return .{ .die = outcomes.Defect.out_of_memory };
+            const claimed = allocator.alloc(messages.ClaimedMessage, count) catch return .{ .die = outcomes.Defect.out_of_memory("out of memory") };
             var copied: usize = 0;
             var committed = false;
             defer if (!committed) {
@@ -277,11 +275,11 @@ pub fn MemoryMessageStore(
                 if (item.delivery_attempt == std.math.maxInt(u64)) return .{ .fail = .malformed };
                 staged[copied] = .{
                     .index = index,
-                    .owner_id = bytes(self.allocator, ownership.owner_id) catch return .{ .die = outcomes.Defect.out_of_memory },
+                    .owner_id = bytes(self.allocator, ownership.owner_id) catch return .{ .die = outcomes.Defect.out_of_memory("out of memory") },
                 };
                 claimed[copied] = cloneClaim(allocator, item, ownership, item.delivery_attempt + 1) catch {
                     staged[copied].owner_id.deinit();
-                    return .{ .die = outcomes.Defect.out_of_memory };
+                    return .{ .die = outcomes.Defect.out_of_memory("out of memory") };
                 };
                 copied += 1;
                 if (copied == count) break;
@@ -333,7 +331,7 @@ pub fn MemoryMessageStore(
                     if (std.mem.eql(u8, item.reply.?.items, reply)) return .{ .success = .already_committed };
                     return .{ .fail = .conflicting_request };
                 }
-                const copied = bytes(self.allocator, reply) catch return .{ .die = outcomes.Defect.out_of_memory };
+                const copied = bytes(self.allocator, reply) catch return .{ .die = outcomes.Defect.out_of_memory("out of memory") };
                 item.reply = copied;
                 item.state = .completed;
                 return .{ .success = .committed };
@@ -383,10 +381,10 @@ pub fn MemoryMessageStore(
                 if (item.state == .completed) return .{ .success = .stale_claim };
                 const next = std.math.add(u64, existing_count, 1) catch return .{ .fail = .invalid_chunk_sequence };
                 if (sequence != next) return .{ .fail = .invalid_chunk_sequence };
-                var copied = bytes(self.allocator, encoded) catch return .{ .die = outcomes.Defect.out_of_memory };
+                var copied = bytes(self.allocator, encoded) catch return .{ .die = outcomes.Defect.out_of_memory("out of memory") };
                 item.chunks.append(.{ .sequence = sequence, .encoded = copied }) catch {
                     copied.deinit();
-                    return .{ .die = outcomes.Defect.out_of_memory };
+                    return .{ .die = outcomes.Defect.out_of_memory("out of memory") };
                 };
                 return .{ .success = .recorded };
             }
@@ -397,7 +395,8 @@ pub fn MemoryMessageStore(
             const owner: *Self = @ptrCast(@alignCast(data.?));
             return Store.ChunkReadEffect.fromOwned(env, ChunkReadCapture{ .owner = owner, .address = address, .after = after, .policy = policy }, struct {
                 fn run(capture: *const ChunkReadCapture, read_env: *const R) outcomes.Exit(messages.ChunkRead, Failure) {
-                    return capture.owner.readChunksNow(read_env.allocator, capture.address, capture.after, capture.policy, now(read_env));
+                    const allocator = effects.resolveWorkAllocator(R, read_env, .{}) orelse return .{ .die = outcomes.Defect.out_of_memory("missing R.memory work allocator") };
+                    return capture.owner.readChunksNow(allocator, capture.address, capture.after, capture.policy, now(read_env));
                 }
             }.run);
         }
@@ -433,15 +432,15 @@ pub fn MemoryMessageStore(
                         more = true;
                         break;
                     }
-                    var copied = chunk.clone() catch return .{ .die = outcomes.Defect.out_of_memory };
+                    var copied = chunk.clone() catch return .{ .die = outcomes.Defect.out_of_memory("out of memory") };
                     selected.append(copied) catch {
                         copied.deinit();
-                        return .{ .die = outcomes.Defect.out_of_memory };
+                        return .{ .die = outcomes.Defect.out_of_memory("out of memory") };
                     };
                     next = chunk.sequence;
                     encoded_bytes = new_bytes;
                 }
-                const owned = selected.toOwnedSlice() catch return .{ .die = outcomes.Defect.out_of_memory };
+                const owned = selected.toOwnedSlice() catch return .{ .die = outcomes.Defect.out_of_memory("out of memory") };
                 keep = true;
                 return .{ .success = .{ .available = .{
                     .chunks = .{ .items = owned, .allocator = allocator },
@@ -482,7 +481,8 @@ pub fn MemoryMessageStore(
             const owner: *Self = @ptrCast(@alignCast(data.?));
             return Store.ReplyEffect.fromOwned(env, AddressCapture{ .owner = owner, .address = address }, struct {
                 fn run(capture: *const AddressCapture, read_env: *const R) outcomes.Exit(messages.Reply, Failure) {
-                    return capture.owner.readReplyNow(read_env.allocator, capture.address, now(read_env));
+                    const allocator = effects.resolveWorkAllocator(R, read_env, .{}) orelse return .{ .die = outcomes.Defect.out_of_memory("missing R.memory work allocator") };
+                    return capture.owner.readReplyNow(allocator, capture.address, now(read_env));
                 }
             }.run);
         }
@@ -498,7 +498,7 @@ pub fn MemoryMessageStore(
                 if (item.acknowledged and item.retention_until.isDue(instant))
                     return .{ .success = .expired };
                 const copied = bytes(allocator, item.reply.?.items) catch
-                    return .{ .die = outcomes.Defect.out_of_memory };
+                    return .{ .die = outcomes.Defect.out_of_memory("out of memory") };
                 return .{ .success = .{ .completed = copied } };
             }
             return .{ .success = .missing };

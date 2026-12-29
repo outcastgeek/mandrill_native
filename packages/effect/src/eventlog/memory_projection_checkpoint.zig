@@ -2,7 +2,8 @@
 //! provider for contract tests and explicitly ephemeral applications; it
 //! makes no claim of durability across process restarts.
 const std = @import("std");
-const outcomes = @import("../outcome.zig");
+const effects = @import("../core/effect.zig");
+const outcomes = @import("../core/outcome.zig");
 const contract = @import("projection_checkpoint.zig");
 const journal = @import("event_journal.zig");
 const EventError = @import("event_log_error.zig").Error;
@@ -33,17 +34,13 @@ pub fn MemoryProjectionCheckpoint(comptime R: type) type {
         checkpoints: std.StringHashMap(Stored),
         closed: bool = false,
 
-        /// Create an in-memory projection checkpoint store using the caller environment.
+        /// Create an in-memory projection checkpoint store using explicit regional storage and I/O.
         /// Parameters:
-        /// - `env: *const R`: Borrowed caller environment supplying allocator, I/O, and selected
-        ///   capabilities.
-        /// Returns (`Self`): a checkpoint store bound to the supplied environment.
-        pub fn init(env: *const R) Self {
-            if (R == void or !@hasField(R, "allocator") or @FieldType(R, "allocator") != std.mem.Allocator)
-                @compileError("MemoryProjectionCheckpoint requires caller allocator in R");
-            if (R == void or !@hasField(R, "io") or @FieldType(R, "io") != std.Io)
-                @compileError("MemoryProjectionCheckpoint requires caller io in R");
-            return .{ .allocator = env.allocator, .io = env.io, .checkpoints = std.StringHashMap(Stored).init(env.allocator) };
+        /// - `allocator: std.mem.Allocator`: Explicit allocator drawn from sealed `R.memory`.
+        /// - `io: std.Io`: Caller I/O handle drawn from `R.io`.
+        /// Returns (`Self`): a checkpoint store bound to the supplied allocator and I/O.
+        pub fn init(allocator: std.mem.Allocator, io: std.Io) Self {
+            return .{ .allocator = allocator, .io = io, .checkpoints = std.StringHashMap(Stored).init(allocator) };
         }
 
         /// Expose this implementation through its capability interface.
@@ -58,7 +55,8 @@ pub fn MemoryProjectionCheckpoint(comptime R: type) type {
             const owner: *Self = @ptrCast(@alignCast(data.?));
             return Provider.ReadEffect.fromOwned(env, ReadCapture{ .owner = owner, .id = id }, struct {
                 fn run(capture: *const ReadCapture, read_env: *const R) outcomes.Exit(?contract.Checkpoint, Failure) {
-                    return capture.owner.readNow(read_env.allocator, capture.id);
+                    const allocator = effects.resolveWorkAllocator(R, read_env, .{}) orelse return .{ .die = outcomes.Defect.out_of_memory("missing R.memory work allocator") };
+                    return capture.owner.readNow(allocator, capture.id);
                 }
             }.run);
         }
@@ -76,7 +74,7 @@ pub fn MemoryProjectionCheckpoint(comptime R: type) type {
                     return .{ .success = null };
                 };
                 self.mutex.unlock(self.io);
-                const bytes = allocator.alloc(u8, size) catch return .{ .die = outcomes.Defect.out_of_memory };
+                const bytes = allocator.alloc(u8, size) catch return .{ .die = outcomes.Defect.out_of_memory("out of memory") };
                 self.mutex.lockUncancelable(self.io);
                 if (self.closed) {
                     self.mutex.unlock(self.io);
@@ -132,10 +130,10 @@ pub fn MemoryProjectionCheckpoint(comptime R: type) type {
         fn publishNow(self: *Self, request: PublishCapture) outcomes.Exit(contract.CommitResult, Failure) {
             if (request.id.len == 0) return .{ .fail = .invalid_identity };
             if (request.next.sequence == journal.Cursor.before_first.sequence) return .{ .fail = .invalid_policy };
-            const key = self.allocator.dupe(u8, request.id) catch return .{ .die = outcomes.Defect.out_of_memory };
+            const key = self.allocator.dupe(u8, request.id) catch return .{ .die = outcomes.Defect.out_of_memory("out of memory") };
             var keep_key = false;
             defer if (!keep_key) self.allocator.free(key);
-            const state = self.allocator.dupe(u8, request.bytes) catch return .{ .die = outcomes.Defect.out_of_memory };
+            const state = self.allocator.dupe(u8, request.bytes) catch return .{ .die = outcomes.Defect.out_of_memory("out of memory") };
             var keep_state = false;
             defer if (!keep_state) self.allocator.free(state);
             var replaced: ?outcomes.OwnedSlice(u8) = null;
@@ -160,7 +158,7 @@ pub fn MemoryProjectionCheckpoint(comptime R: type) type {
                 };
                 keep_state = true;
             } else {
-                self.checkpoints.ensureUnusedCapacity(1) catch return .{ .die = outcomes.Defect.out_of_memory };
+                self.checkpoints.ensureUnusedCapacity(1) catch return .{ .die = outcomes.Defect.out_of_memory("out of memory") };
                 self.checkpoints.putAssumeCapacity(key, .{ .key = key, .checkpoint = .{
                     .cursor = request.next,
                     .state_schema_version = request.schema_version,

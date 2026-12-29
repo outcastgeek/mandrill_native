@@ -1,8 +1,43 @@
 //! Separate-package coverage: every dependency below comes from the public module.
 const std = @import("std");
 const fx = @import("effect");
+
+pub const control_id: fx.io.IoDomainId = fx.io.IoDomainId.named("control");
+pub const meta_region: fx.memory.RegionId = fx.memory.RegionId.named("meta");
+pub const work_region: fx.memory.RegionId = fx.memory.RegionId.named("work");
+pub const cleanup_region: fx.memory.RegionId = fx.memory.RegionId.named("cleanup");
+
+pub const io_plan = fx.io.comptimeIoPlan(1, .{
+    .domains = .{
+        .{
+            .id = control_id,
+            .kind = .custom,
+            .capabilities = .{ .control = true },
+            .region = work_region,
+            .maximum_owned = 16,
+        },
+    },
+    .control = control_id,
+});
+
+pub const ConsumerIo = fx.io.IoTopology(1, io_plan);
+
+pub fn workAlloc(env: anytype) std.mem.Allocator {
+    return env.memory.allocator(env.work_region) catch @panic("consumer work region unavailable");
+}
+
+pub fn cleanupAlloc(env: anytype) std.mem.Allocator {
+    return env.memory.allocator(env.cleanup_region) catch @panic("consumer cleanup region unavailable");
+}
+
 const Counts = struct { live: usize = 0, opened: usize = 0, closed: usize = 0, environments: usize = 0, releases: usize = 0, services: usize = 0, answer: i64 = 0 };
-const Root = struct { allocator: std.mem.Allocator, io: std.Io, counts: *Counts };
+const Root = struct {
+    memory: fx.memory.Memory,
+    work_region: fx.memory.RegionId,
+    cleanup_region: fx.memory.RegionId,
+    io: ConsumerIo,
+    counts: *Counts,
+};
 const Service = struct {
     pub const effect_owned_payload = true;
     counts: *Counts,
@@ -13,8 +48,10 @@ const Service = struct {
 };
 const Env = struct {
     pub const effect_owned_payload = true;
-    allocator: std.mem.Allocator,
-    io: std.Io,
+    memory: fx.memory.Memory,
+    work_region: fx.memory.RegionId,
+    cleanup_region: fx.memory.RegionId,
+    io: ConsumerIo,
     service: *const Service,
     pub fn deinit(self: *@This()) void {
         std.debug.assert(self.service.counts.closed == self.service.counts.opened);
@@ -36,7 +73,7 @@ const Iterator = struct { events: [2]Event, emitted: bool = false };
 const Native = struct {
     fn create(env: *const Env) fx.Exit(*Iterator, i64) {
         std.debug.assert(env.service.counts.live == 1);
-        const iterator = env.allocator.create(Iterator) catch return .{ .die = fx.Defect.out_of_memory };
+        const iterator = workAlloc(env).create(Iterator) catch return .{ .die = fx.Defect.out_of_memory("Iterator allocation failed") };
         iterator.* = .{ .events = .{ .{ .chunk = env.service.counts.answer }, .{ .terminal = {} } } };
         env.service.counts.opened += 1;
         return .{ .success = iterator };
@@ -46,7 +83,7 @@ const Native = struct {
             fn read(current: *const Iterator, _: *const Env) fx.Exit(fx.Chunk(Event), i64) {
                 if (current.emitted) return .{ .success = .end };
                 @constCast(current).emitted = true;
-                return .{ .success = fx.Chunk(Event).borrowed(&current.events) };
+                return .{ .success = .{ .borrowed = &current.events } };
             }
         }.read);
     }
@@ -55,13 +92,13 @@ const Native = struct {
             fn release(current: *const Iterator, env: *const Env) fx.Exit(void, i64) {
                 std.debug.assert(env.service.counts.live == 1 and env.service.counts.environments == 0);
                 env.service.counts.closed += 1;
-                env.allocator.destroy(@constCast(current));
+                workAlloc(env).destroy(@constCast(current));
                 return .{ .success = {} };
             }
         }.release);
     }
     fn stream(_: *const i64, _: *const Env) Stream {
-        return Stream.fromPull(fx.Effect(*Iterator, i64, Env).fromOutcome(create), pull, close);
+        return Stream.fromManagedPull(fx.Effect(*Iterator, i64, Env).fromOutcome(create), pull, close);
     }
     fn captured(configuration: anytype, context: *const fx.RpcContext, request: *const i64, env: *const Env) Stream {
         std.debug.assert(context.correlation == 43 and configuration.owner.live.* == 1);
@@ -83,8 +120,9 @@ fn Wire(comptime T: type) type {
         fn encode(input: *const T) fx.Effect(fx.OwnedSlice(u8), fx.SchemaIssue.Issue, Env) {
             return fx.Effect(fx.OwnedSlice(u8), fx.SchemaIssue.Issue, Env).fromBorrowed(T, input, struct {
                 fn write(supplied: *const T, env: *const Env) fx.Exit(fx.OwnedSlice(u8), fx.SchemaIssue.Issue) {
-                    const output = (if (T == void) env.allocator.dupe(u8, "null") else std.fmt.allocPrint(env.allocator, "{d}", .{supplied.*})) catch return .{ .die = fx.Defect.out_of_memory };
-                    return .{ .success = .{ .items = output, .allocator = env.allocator } };
+                    const alloc = workAlloc(env);
+                    const output = (if (T == void) alloc.dupe(u8, "null") else std.fmt.allocPrint(alloc, "{d}", .{supplied.*})) catch return .{ .die = fx.Defect.out_of_memory("RPC wire encode failed") };
+                    return .{ .success = .{ .items = output, .allocator = alloc } };
                 }
             }.write);
         }
@@ -109,29 +147,29 @@ const Registry = struct {
                 return .{ .domain = value };
             }
         }.domain);
-        return mapped.acquireReleaseCapturedOwned(env, {}, struct {
+        return mapped.flatMapCapturedOwned(env, i64, {}, struct {
             fn read(_: *const void, reader: Server.Reader, current: *const Env) Body {
-                var pull = reader.pull.borrow();
-                var aligned = pull.mapErrorOwned(current, struct {
-                    fn domain(value: i64) Server.Failure {
-                        return .{ .domain = value };
+                return Body.fromOwned(current, reader, struct {
+                    fn step(cap: *const Server.Reader, env_inner: *const Env) fx.Exit(i64, Server.Failure) {
+                        var pull = cap.pull();
+                        var aligned = pull.mapErrorOwned(env_inner, struct {
+                            fn domain(value: i64) Server.Failure {
+                                return .{ .domain = value };
+                            }
+                        }.domain);
+                        var mapped_answer = aligned.mapOwned(env_inner, struct {
+                            fn answer(chunk: fx.Chunk(Event)) i64 {
+                                var owned_chunk = chunk;
+                                defer owned_chunk.deinit();
+                                return owned_chunk.slice()[0].chunk;
+                            }
+                        }.answer);
+                        defer mapped_answer.deinit();
+                        return fx.run(env_inner, mapped_answer);
                     }
-                }.domain);
-                return aligned.mapOwned(current, struct {
-                    fn answer(chunk: fx.Chunk(Event)) i64 {
-                        var owned = chunk;
-                        defer owned.deinit();
-                        return owned.items.values[0].chunk;
-                    }
-                }.answer);
+                }.step);
             }
-        }.read, struct {
-            fn close(_: *const void, reader: Server.Reader, _: fx.PrimaryOutcome(Server.Failure), _: *const Env) Server.Unit {
-                var owned = reader;
-                owned.deinit();
-                return Server.Unit.succeed({});
-            }
-        }.close);
+        }.read);
     }
 };
 const Managed = struct {
@@ -143,9 +181,15 @@ const Managed = struct {
         }.create);
     }
     fn project(_: anytype, service: *const Service, env: *const Root) Env {
-        return .{ .allocator = env.allocator, .io = env.io, .service = service };
+        return .{
+            .memory = env.memory,
+            .work_region = env.work_region,
+            .cleanup_region = env.cleanup_region,
+            .io = env.io,
+            .service = service,
+        };
     }
-    fn use(configuration: anytype, scope: *fx.Scope(i64), env: *const Env) Body {
+    fn use(configuration: anytype, scope: *fx.Scope(i64, control_id), env: *const Env) Body {
         env.service.counts.live += 1;
         var context = fx.RpcContext.empty;
         context.correlation = 43;
@@ -158,12 +202,18 @@ const Managed = struct {
     }
 };
 
-pub fn exercise(allocator: std.mem.Allocator, io: std.Io) void {
-    exerciseCodecs(allocator);
-    exerciseWriter(allocator);
-    exercisePrograms(allocator, io);
+pub fn exercise(memory: fx.memory.Memory, io_topo: ConsumerIo) void {
+    exerciseCodecs(memory);
+    exerciseWriter(memory);
+    exercisePrograms(memory, io_topo);
     var counts: Counts = .{};
-    const env: Root = .{ .allocator = allocator, .io = io, .counts = &counts };
+    const env: Root = .{
+        .memory = memory,
+        .work_region = work_region,
+        .cleanup_region = cleanup_region,
+        .io = io_topo,
+        .counts = &counts,
+    };
     var program = fx.dsl.withRpcSession(&env, .{ .definition = fx.dsl.declareMetadata(.{ .server = Server, .acquire = Managed.acquire, .project = Managed.project, .use = Managed.use, .release = Managed.release }), .inputs = .{ .offset = @as(i64, @intCast(counts.opened + 25)) } });
     comptime if (@TypeOf(program) != fx.Effect(i64, fx.RpcMiddlewareFailure(Server.Failure, u8), Root)) @compileError("public managed session must remain the exact existing Effect");
     std.debug.assert(counts.opened == 0);
@@ -174,8 +224,12 @@ pub fn exercise(allocator: std.mem.Allocator, io: std.Io) void {
     std.debug.assert(counts.live == 0 and counts.closed == 1 and counts.environments == 1 and counts.releases == 1 and counts.services == 1);
 }
 
-fn exerciseCodecs(allocator: std.mem.Allocator) void {
-    const CodecEnv = struct { allocator: std.mem.Allocator };
+fn exerciseCodecs(memory: fx.memory.Memory) void {
+    const CodecEnv = struct {
+        memory: fx.memory.Memory,
+        work_region: fx.memory.RegionId,
+        cleanup_region: fx.memory.RegionId,
+    };
     const E = enum { invalid };
     const Functions = struct {
         fn decode(configuration: anytype, input: anytype) fx.Result(u16, E) {
@@ -186,7 +240,11 @@ fn exerciseCodecs(allocator: std.mem.Allocator) void {
         }
     };
     var live: usize = 1;
-    const env: CodecEnv = .{ .allocator = allocator };
+    const env: CodecEnv = .{
+        .memory = memory,
+        .work_region = work_region,
+        .cleanup_region = cleanup_region,
+    };
     var description = fx.dsl.makeCodec(&env, .{ .definition = fx.dsl.declareMetadata(.{ .kind = fx.dsl.CodecKind.pure_decode, .decode = Functions.decode, .encode = Functions.encode }), .inputs = .{ .owner = Owner{ .live = &live }, .offset = @as(u16, @intCast(live + 2)) } });
     var made = fx.run(&env, description);
     std.debug.assert(made == .success);
@@ -214,8 +272,12 @@ fn exerciseCodecs(allocator: std.mem.Allocator) void {
     std.debug.assert(live == 0);
 }
 
-fn exerciseWriter(allocator: std.mem.Allocator) void {
-    const WriterEnv = struct { allocator: std.mem.Allocator };
+fn exerciseWriter(memory: fx.memory.Memory) void {
+    const WriterEnv = struct {
+        memory: fx.memory.Memory,
+        work_region: fx.memory.RegionId,
+        cleanup_region: fx.memory.RegionId,
+    };
     const Functions = struct {
         fn decode(_: anytype, input: *const std.json.Value) fx.Result(i64, fx.SchemaIssue.Issue) {
             return fx.JsonCodec.signed_integer.decodeDirect(input);
@@ -232,7 +294,11 @@ fn exerciseWriter(allocator: std.mem.Allocator) void {
         }
     };
     var live: usize = 1;
-    const env: WriterEnv = .{ .allocator = allocator };
+    const env: WriterEnv = .{
+        .memory = memory,
+        .work_region = work_region,
+        .cleanup_region = cleanup_region,
+    };
     var description = fx.dsl.makeCodec(&env, .{ .definition = fx.dsl.declareMetadata(.{ .kind = fx.dsl.CodecKind.pure, .decode = Functions.decode, .encode = Functions.encode, .writer = Functions.write }), .inputs = .{ .owner = Owner{ .live = &live }, .offset = @as(i64, @intCast(live + 2)) } });
     var made = fx.run(&env, description);
     std.debug.assert(made == .success);
@@ -254,8 +320,15 @@ fn exerciseWriter(allocator: std.mem.Allocator) void {
     output.deinit();
 }
 
-fn exercisePrograms(allocator: std.mem.Allocator, io: std.Io) void {
-    const R = struct { allocator: std.mem.Allocator, io: std.Io, live: *usize, cancellation: *fx.Cancellation };
+fn exercisePrograms(memory: fx.memory.Memory, io_topo: ConsumerIo) void {
+    const R = struct {
+        memory: fx.memory.Memory,
+        work_region: fx.memory.RegionId,
+        cleanup_region: fx.memory.RegionId,
+        io: ConsumerIo,
+        live: *usize,
+        cancellation: *fx.Cancellation,
+    };
     const E = enum { invalid };
     const Token = struct {
         pub const effect_owned_payload = true;
@@ -266,43 +339,58 @@ fn exercisePrograms(allocator: std.mem.Allocator, io: std.Io) void {
     };
     const State = struct { token: Token, number: u32 };
     const Functions = struct {
-        fn source(_: *const R) fx.Effect(State, E, R) {
-            return fx.Effect(State, E, R).fromOutcome(struct {
-                fn create(env: *const R) fx.Exit(State, E) {
+        fn acquire(ctx: anytype) fx.Effect(State, E, R) {
+            return fx.Effect(State, E, R).fromBorrowed(R, ctx.env, struct {
+                fn create(env: *const R, _: *const R) fx.Exit(State, E) {
                     env.live.* += 1;
                     return .{ .success = .{ .token = .{ .live = env.live }, .number = 41 } };
                 }
             }.create);
         }
-        fn number(value: *const State, _: *const R) fx.Effect(u32, E, R) {
-            return fx.Effect(u32, E, R).succeed(value.number);
+        fn project(ctx: anytype) u32 {
+            return ctx.owned.number;
         }
-        fn early(_: *const R) bool {
-            return true;
+        fn immediate(ctx: anytype) fx.Effect(u32, E, R) {
+            ctx.env.cancellation.request();
+            return fx.Effect(u32, E, R).succeed(1);
         }
-        fn immediate(env: *const R) fx.Effect(State, E, R) {
-            env.live.* += 1;
-            env.cancellation.request();
-            return fx.Effect(State, E, R).succeed(.{ .token = .{ .live = env.live }, .number = 1 });
-        }
-        const transferred = fx.dsl.program.describe(.{ fx.dsl.program.binding("owned", .{}, source), fx.dsl.program.returnWhen("early", .{}, early, "owned"), fx.dsl.program.binding("fallback", .{}, source) });
-        const projected = fx.dsl.program.describe(.{ fx.dsl.program.binding("owned", .{}, source), fx.dsl.program.binding("number", .{"owned"}, number) });
-        const interrupted_branch = fx.dsl.program.describe(.{fx.dsl.program.branch("answer", .{}, early, immediate, immediate)});
+        const projected = fx.dsl.program.compile(void, E, R, .{
+            fx.dsl.program.effect("owned", .{ .run = acquire }),
+            fx.dsl.program.native("number", .{ .run = project }),
+        });
+        const interrupted_prog = fx.dsl.program.compile(void, E, R, .{
+            fx.dsl.program.effect("first", .{ .run = immediate }),
+            fx.dsl.program.native("after", .{ .run = struct {
+                fn run(_: anytype) u32 {
+                    return 2;
+                }
+            }.run }),
+        });
     };
-    comptime if (@TypeOf(Functions.transferred) != fx.Effect(fx.dsl.ownership.Capture(State), E, R)) @compileError("public program must generate native ownership while retaining exact Effect");
     var live: usize = 0;
     var normal_cancellation: fx.Cancellation = .{};
-    const env: R = .{ .allocator = allocator, .io = io, .live = &live, .cancellation = &normal_cancellation };
-    var transferred = fx.run(&env, Functions.transferred);
-    std.debug.assert(transferred == .success and transferred.success.value.number == 41 and live == 1);
-    transferred.deinit();
-    std.debug.assert(live == 0);
-    var projected = fx.run(&env, Functions.projected);
+    const unit: void = {};
+    const env: R = .{
+        .memory = memory,
+        .work_region = work_region,
+        .cleanup_region = cleanup_region,
+        .io = io_topo,
+        .live = &live,
+        .cancellation = &normal_cancellation,
+    };
+    var projected = Functions.projected.run(&env, &unit);
     std.debug.assert(projected == .success and projected.success == 41 and live == 0);
     projected.deinit();
     var cancellation: fx.Cancellation = .{};
-    const cancelled_env: R = .{ .allocator = allocator, .io = io, .live = &live, .cancellation = &cancellation };
-    var interrupted = fx.run(&cancelled_env, Functions.interrupted_branch);
+    const cancelled_env: R = .{
+        .memory = memory,
+        .work_region = work_region,
+        .cleanup_region = cleanup_region,
+        .io = io_topo,
+        .live = &live,
+        .cancellation = &cancellation,
+    };
+    var interrupted = Functions.interrupted_prog.run(&cancelled_env, &unit);
     std.debug.assert(interrupted == .interrupted and live == 0);
     interrupted.deinit();
     std.debug.assert(live == 0);

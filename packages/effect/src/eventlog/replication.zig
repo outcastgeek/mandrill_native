@@ -2,8 +2,8 @@
 //! safe after uncertain acknowledgements; source progress advances only after
 //! every event in the batch is known committed.
 const std = @import("std");
-const outcomes = @import("../outcome.zig");
-const effects = @import("../effect.zig");
+const outcomes = @import("../core/outcome.zig");
+const effects = @import("../core/effect.zig");
 const journal = @import("event_journal.zig");
 const message = @import("event_log_message.zig");
 const remote = @import("event_log_remote.zig");

@@ -1,9 +1,9 @@
 //! Representation-generic typed records. Child Effects execute on the shared
 //! trampoline; decoding and encoding environments remain separate.
 const std = @import("std");
-const outcomes = @import("../outcome.zig");
-const effects = @import("../effect.zig");
-const rt = @import("../internal/runtime.zig");
+const outcomes = @import("../core/outcome.zig");
+const effects = @import("../core/effect.zig");
+const rt = @import("../runtime/state.zig");
 const Issue = @import("schema_issue.zig").Issue;
 const codecs = @import("codec.zig");
 const record_value = @import("record_value.zig");
@@ -140,27 +140,28 @@ pub fn Record(comptime T: type, comptime O: type, comptime DecodeEnv: type, comp
                             owns_default: bool = false,
                             fn complete(next_state: *rt.State, slot_data: ?*anyopaque) rt.Step {
                                 const slot: *@This() = @ptrCast(@alignCast(slot_data.?));
-                                const current = slot.frame;
-                                const result = next_state.publish(slot.result);
+                                const decode_frame = slot.frame;
+                                next_state.publish(.ordinary);
+                                const result = slot.result;
                                 if (slot.owns_default) outcomes.discardPayload(&slot.default_storage);
-                                current.allocator.destroy(slot);
+                                decode_frame.allocator.destroy(slot);
                                 switch (result) {
                                     .success => |value| {
-                                        @field(record_value.get(&current.value).*, field.name) = value;
-                                        current.initialized[index] = true;
-                                        current.index += 1;
-                                        return .{ .data = current, .advance = DecodeFrame.advance };
+                                        @field(record_value.get(&decode_frame.value).*, field.name) = value;
+                                        decode_frame.initialized[index] = true;
+                                        decode_frame.index += 1;
+                                        return .{ .data = decode_frame, .advance = DecodeFrame.advance };
                                     },
                                     .fail => |original| {
                                         var issue = original;
-                                        issue.bindAllocator(current.parent.env);
+                                        issue.bindAllocator(decode_frame.parent.env);
                                         issue.prependField(field.name) catch {
                                             issue.deinit();
-                                            return current.fail(.{ .die = outcomes.Defect.out_of_memory });
+                                            return decode_frame.fail(.{ .die = outcomes.Defect.out_of_memory("native_codec issue path allocation failed") });
                                         };
-                                        return current.fail(.{ .fail = issue });
+                                        return decode_frame.fail(.{ .fail = issue });
                                     },
-                                    else => return current.fail(outcomes.castFailure(T, result)),
+                                    else => return decode_frame.fail(outcomes.castFailure(T, result)),
                                 }
                             }
                         };
@@ -172,14 +173,14 @@ pub fn Record(comptime T: type, comptime O: type, comptime DecodeEnv: type, comp
                             return .{ .data = frame, .advance = DecodeFrame.advance };
                         }
                         if (found == null and field.presence == .required) return frame.fail(outcomes.castFailure(T, atField(frame.parent.env, field.name, Issue.init(frame.parent.env, .decode, .missing_field))));
-                        const slot = frame.allocator.create(Slot) catch return frame.fail(.{ .die = outcomes.Defect.out_of_memory });
+                        const slot = frame.allocator.create(Slot) catch return frame.fail(.{ .die = outcomes.Defect.out_of_memory("native_codec decode slot allocation failed") });
                         slot.* = .{ .frame = frame };
                         var selected = found;
                         if (comptime field.presence == .defaulted) if (selected == null) {
                             if (@TypeOf(field.default) == Rep) {
                                 slot.default_storage = outcomes.clonePayload(field.default) catch {
                                     frame.allocator.destroy(slot);
-                                    return frame.fail(.{ .die = outcomes.Defect.out_of_memory });
+                                    return frame.fail(.{ .die = outcomes.Defect.out_of_memory("native_codec default clone failed") });
                                 };
                                 slot.owns_default = outcomes.ownsPayload(Rep);
                             } else {
@@ -216,8 +217,8 @@ pub fn Record(comptime T: type, comptime O: type, comptime DecodeEnv: type, comp
                     if (!known) return parent.adapterFinish(.{ .fail = Issue.init(parent.env, .decode, .unknown_field) });
                 }
             }
-            const allocator = state.services.allocatorValue() orelse return parent.adapterFinish(.{ .die = outcomes.Defect.out_of_memory });
-            const frame = allocator.create(DecodeFrame) catch return parent.adapterFinish(.{ .die = outcomes.Defect.out_of_memory });
+            const allocator = state.services.workAllocator() orelse return parent.adapterFinish(.{ .die = outcomes.Defect.out_of_memory("native_codec decode requires R.memory and work_region") });
+            const frame = allocator.create(DecodeFrame) catch return parent.adapterFinish(.{ .die = outcomes.Defect.out_of_memory("native_codec decode frame allocation failed") });
             frame.* = .{ .parent = parent, .allocator = allocator, .input = input };
             return .{ .data = frame, .advance = DecodeFrame.advance };
         }
@@ -252,22 +253,23 @@ pub fn Record(comptime T: type, comptime O: type, comptime DecodeEnv: type, comp
                             result: outcomes.Exit(Rep, Issue) = undefined,
                             fn complete(next_state: *rt.State, slot_data: ?*anyopaque) rt.Step {
                                 const slot: *@This() = @ptrCast(@alignCast(slot_data.?));
-                                const current = slot.frame;
-                                var result = next_state.publish(slot.result);
-                                current.allocator.destroy(slot);
+                                const encode_frame = slot.frame;
+                                next_state.publish(.ordinary);
+                                var result = slot.result;
+                                encode_frame.allocator.destroy(slot);
                                 if (result != .success) {
-                                    if (result == .fail) return current.fail(outcomes.castFailure(Rep, atField(current.parent.env, field.name, result.fail)));
-                                    return current.fail(outcomes.castFailure(Rep, result));
+                                    if (result == .fail) return encode_frame.fail(outcomes.castFailure(Rep, atField(encode_frame.parent.env, field.name, result.fail)));
+                                    return encode_frame.fail(outcomes.castFailure(Rep, result));
                                 }
                                 // put borrows the encoded value; the contract owns its copy.
-                                const inserted = O.put(current.parent.env, &current.builder, field.name, &result.success);
+                                const inserted = O.put(encode_frame.parent.env, &encode_frame.builder, field.name, &result.success);
                                 outcomes.discardPayload(&result.success);
                                 if (inserted != .success) {
-                                    if (inserted == .fail) return current.fail(outcomes.castFailure(Rep, atField(current.parent.env, field.name, inserted.fail)));
-                                    return current.fail(outcomes.castFailure(Rep, inserted));
+                                    if (inserted == .fail) return encode_frame.fail(outcomes.castFailure(Rep, atField(encode_frame.parent.env, field.name, inserted.fail)));
+                                    return encode_frame.fail(outcomes.castFailure(Rep, inserted));
                                 }
-                                current.index += 1;
-                                return .{ .data = current, .advance = EncodeFrame.advance };
+                                encode_frame.index += 1;
+                                return .{ .data = encode_frame, .advance = EncodeFrame.advance };
                             }
                         };
                         if (comptime field.presence == .optional) if (@field(record_value.get(frame.input).*, field.name) == null) {
@@ -275,7 +277,7 @@ pub fn Record(comptime T: type, comptime O: type, comptime DecodeEnv: type, comp
                             return .{ .data = frame, .advance = EncodeFrame.advance };
                         };
                         const value = if (field.presence == .optional) &@field(record_value.get(frame.input).*, field.name).? else &@field(record_value.get(frame.input).*, field.name);
-                        const slot = frame.allocator.create(Slot) catch return frame.fail(.{ .die = outcomes.Defect.out_of_memory });
+                        const slot = frame.allocator.create(Slot) catch return frame.fail(.{ .die = outcomes.Defect.out_of_memory("native_codec encode slot allocation failed") });
                         slot.* = .{ .frame = frame };
                         const program = child.encode(value);
                         slot.child = .{ .program = program, .owned = program.ownership, .env = if (C.EncodingEnvironment == void) &{} else frame.parent.env, .inherited = state.services, .sink = .{ .output = &slot.result, .next_step = .{ .data = slot, .advance = Slot.complete } } };
@@ -293,15 +295,15 @@ pub fn Record(comptime T: type, comptime O: type, comptime DecodeEnv: type, comp
             const input: *const T = @ptrCast(@alignCast(parent.program.value.borrowed));
             const initialized = O.init(parent.env, fields.len);
             if (initialized != .success) return parent.adapterFinish(outcomes.castFailure(Rep, initialized));
-            const allocator = state.services.allocatorValue() orelse {
+            const allocator = state.services.workAllocator() orelse {
                 var builder = initialized.success;
                 O.discard(&builder);
-                return parent.adapterFinish(.{ .die = outcomes.Defect.out_of_memory });
+                return parent.adapterFinish(.{ .die = outcomes.Defect.out_of_memory("native_codec encode requires R.memory and work_region") });
             };
             const frame = allocator.create(EncodeFrame) catch {
                 var builder = initialized.success;
                 O.discard(&builder);
-                return parent.adapterFinish(.{ .die = outcomes.Defect.out_of_memory });
+                return parent.adapterFinish(.{ .die = outcomes.Defect.out_of_memory("native_codec encode frame allocation failed") });
             };
             frame.* = .{ .parent = parent, .allocator = allocator, .input = input, .builder = initialized.success };
             return .{ .data = frame, .advance = EncodeFrame.advance };
@@ -368,7 +370,7 @@ fn atField(env: anytype, name: []const u8, original: Issue) outcomes.Exit(void, 
     issue.bindAllocator(env);
     issue.prependField(name) catch {
         issue.deinit();
-        return .{ .die = outcomes.Defect.out_of_memory };
+        return .{ .die = outcomes.Defect.out_of_memory("native_codec issue path allocation failed") };
     };
     return .{ .fail = issue };
 }

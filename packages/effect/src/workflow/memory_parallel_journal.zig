@@ -1,7 +1,8 @@
 //! Volatile branch and race replay authority. Branch outcomes and winners are
 //! immutable once recorded, so reruns observe the same full encoded Exit.
 const std = @import("std");
-const outcomes = @import("../outcome.zig");
+const effects = @import("../core/effect.zig");
+const outcomes = @import("../core/outcome.zig");
 const types = @import("workflow_types.zig");
 const parallel = @import("durable_parallel.zig");
 
@@ -56,18 +57,13 @@ pub fn MemoryParallelJournal(comptime R: type) type {
         winners: std.array_list.Managed(WinnerItem),
         closed: bool = false,
 
-        /// Create an in-memory parallel-work journal using the caller environment.
+        /// Create an in-memory parallel-work journal using explicit regional storage and I/O.
         /// Parameters:
-        /// - `env: *const R`: Borrowed caller environment supplying allocator, I/O, and selected
-        ///   capabilities.
-        /// Returns (`Self`): a parallel-work journal bound to the supplied environment.
-        pub fn init(env: *const R) Self {
-            if (R == void or !@hasField(R, "allocator") or
-                @FieldType(R, "allocator") != std.mem.Allocator)
-                @compileError("memory parallel journal requires R.allocator");
-            if (R == void or !@hasField(R, "io") or @FieldType(R, "io") != std.Io)
-                @compileError("memory parallel journal requires R.io");
-            return .{ .allocator = env.allocator, .io = env.io, .branches = std.array_list.Managed(BranchItem).init(env.allocator), .winners = std.array_list.Managed(WinnerItem).init(env.allocator) };
+        /// - `allocator: std.mem.Allocator`: Explicit allocator drawn from sealed `R.memory`.
+        /// - `io: std.Io`: Caller I/O handle drawn from `R.io`.
+        /// Returns (`Self`): a parallel-work journal bound to the supplied allocator and I/O.
+        pub fn init(allocator: std.mem.Allocator, io: std.Io) Self {
+            return .{ .allocator = allocator, .io = io, .branches = std.array_list.Managed(BranchItem).init(allocator), .winners = std.array_list.Managed(WinnerItem).init(allocator) };
         }
 
         /// Expose this implementation through its capability interface.
@@ -111,7 +107,8 @@ pub fn MemoryParallelJournal(comptime R: type) type {
                 .branch = branch,
             }, struct {
                 fn run(capture: *const BranchCapture, supplied: *const R) outcomes.Exit(?parallel.BranchResult, Failure) {
-                    return capture.owner.lookupBranchNow(supplied.allocator, capture.branch);
+                    const allocator = effects.resolveWorkAllocator(R, supplied, .{}) orelse return .{ .die = outcomes.Defect.out_of_memory("missing R.memory work allocator") };
+                    return capture.owner.lookupBranchNow(allocator, capture.branch);
                 }
             }.run);
         }
@@ -123,7 +120,7 @@ pub fn MemoryParallelJournal(comptime R: type) type {
             if (self.closed) return .{ .fail = .{ .operation = .unavailable } };
             const item = self.findBranch(branch) orelse return .{ .success = null };
             return .{ .success = .{ .attempt = item.attempt, .encoded_exit = copy(allocator, item.encoded_exit.items) catch
-                return .{ .die = outcomes.Defect.out_of_memory } } };
+                return .{ .die = outcomes.Defect.out_of_memory("out of memory") } } };
         }
 
         fn commitBranchEffect(data: ?*anyopaque, env: *const R, branch: parallel.Branch, attempt: u64, encoded_exit: []const u8) Journal.CommitEffect {
@@ -144,15 +141,15 @@ pub fn MemoryParallelJournal(comptime R: type) type {
             if (!branch.valid() or attempt == 0)
                 return .{ .fail = .{ .operation = .invalid_branch } };
             var execution = copy(self.allocator, branch.execution.encoded) catch
-                return .{ .die = outcomes.Defect.out_of_memory };
+                return .{ .die = outcomes.Defect.out_of_memory("out of memory") };
             var keep_execution = false;
             defer if (!keep_execution) execution.deinit();
             var name = copy(self.allocator, branch.name) catch
-                return .{ .die = outcomes.Defect.out_of_memory };
+                return .{ .die = outcomes.Defect.out_of_memory("out of memory") };
             var keep_name = false;
             defer if (!keep_name) name.deinit();
             var encoded = copy(self.allocator, encoded_exit) catch
-                return .{ .die = outcomes.Defect.out_of_memory };
+                return .{ .die = outcomes.Defect.out_of_memory("out of memory") };
             var keep_encoded = false;
             defer if (!keep_encoded) encoded.deinit();
             self.mutex.lockUncancelable(self.io);
@@ -166,7 +163,7 @@ pub fn MemoryParallelJournal(comptime R: type) type {
                 return .{ .success = .conflicting_result };
             }
             self.branches.append(.{ .execution = execution, .name = name, .version = branch.version, .attempt = attempt, .encoded_exit = encoded }) catch
-                return .{ .die = outcomes.Defect.out_of_memory };
+                return .{ .die = outcomes.Defect.out_of_memory("out of memory") };
             keep_execution = true;
             keep_name = true;
             keep_encoded = true;
@@ -181,7 +178,8 @@ pub fn MemoryParallelJournal(comptime R: type) type {
                 .race_name = race_name,
             }, struct {
                 fn run(capture: *const RaceCapture, supplied: *const R) outcomes.Exit(?parallel.Winner, Failure) {
-                    return capture.owner.lookupWinnerNow(supplied.allocator, capture.execution, capture.race_name);
+                    const allocator = effects.resolveWorkAllocator(R, supplied, .{}) orelse return .{ .die = outcomes.Defect.out_of_memory("missing R.memory work allocator") };
+                    return capture.owner.lookupWinnerNow(allocator, capture.execution, capture.race_name);
                 }
             }.run);
         }
@@ -200,10 +198,10 @@ pub fn MemoryParallelJournal(comptime R: type) type {
             const item = self.findWinner(execution, race_name) orelse
                 return .{ .success = null };
             var branch_name = copy(allocator, item.branch_name.items) catch
-                return .{ .die = outcomes.Defect.out_of_memory };
+                return .{ .die = outcomes.Defect.out_of_memory("out of memory") };
             const encoded = copy(allocator, item.encoded_exit.items) catch {
                 branch_name.deinit();
-                return .{ .die = outcomes.Defect.out_of_memory };
+                return .{ .die = outcomes.Defect.out_of_memory("out of memory") };
             };
             return .{ .success = .{ .branch_name = branch_name, .branch_version = item.branch_version, .encoded_exit = encoded } };
         }
@@ -228,19 +226,19 @@ pub fn MemoryParallelJournal(comptime R: type) type {
                 !std.mem.eql(u8, branch.execution.encoded, execution.encoded))
                 return .{ .fail = .{ .operation = .invalid_branch } };
             var execution_copy = copy(self.allocator, execution.encoded) catch
-                return .{ .die = outcomes.Defect.out_of_memory };
+                return .{ .die = outcomes.Defect.out_of_memory("out of memory") };
             var keep_execution = false;
             defer if (!keep_execution) execution_copy.deinit();
             var race_copy = copy(self.allocator, race_name) catch
-                return .{ .die = outcomes.Defect.out_of_memory };
+                return .{ .die = outcomes.Defect.out_of_memory("out of memory") };
             var keep_race = false;
             defer if (!keep_race) race_copy.deinit();
             var branch_copy = copy(self.allocator, branch.name) catch
-                return .{ .die = outcomes.Defect.out_of_memory };
+                return .{ .die = outcomes.Defect.out_of_memory("out of memory") };
             var keep_branch = false;
             defer if (!keep_branch) branch_copy.deinit();
             var encoded = copy(self.allocator, encoded_exit) catch
-                return .{ .die = outcomes.Defect.out_of_memory };
+                return .{ .die = outcomes.Defect.out_of_memory("out of memory") };
             var keep_encoded = false;
             defer if (!keep_encoded) encoded.deinit();
             self.mutex.lockUncancelable(self.io);
@@ -254,7 +252,7 @@ pub fn MemoryParallelJournal(comptime R: type) type {
                 return .{ .success = .conflicting_result };
             }
             self.winners.append(.{ .execution = execution_copy, .race_name = race_copy, .branch_name = branch_copy, .branch_version = branch.version, .encoded_exit = encoded }) catch
-                return .{ .die = outcomes.Defect.out_of_memory };
+                return .{ .die = outcomes.Defect.out_of_memory("out of memory") };
             keep_execution = true;
             keep_race = true;
             keep_branch = true;

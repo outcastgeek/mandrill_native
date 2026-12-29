@@ -1,5 +1,5 @@
 //! Named entity declarations retain the existing definition/registry authority.
-const effects = @import("../effect.zig");
+const effects = @import("../core/effect.zig");
 const entities = @import("../cluster/entity.zig");
 const roles = @import("roles.zig");
 const inference = @import("inference.zig");

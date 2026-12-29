@@ -1,11 +1,13 @@
 //! RPC-backed query and mutation composition. Network/session behavior remains
 //! with the caller's RPC client; this module only connects typed observations
 //! to the scoped atom registry after a successful mutation.
-const effects = @import("../effect.zig");
-const outcomes = @import("../outcome.zig");
+const effects = @import("../core/effect.zig");
+const outcomes = @import("../core/outcome.zig");
+const rt = @import("../runtime/state.zig");
+const diagnostics = @import("../runtime/diagnostics.zig");
 const registry = @import("atom_registry.zig");
 const query = @import("query.zig");
-const services = @import("../services.zig");
+const services = @import("../services/clock.zig");
 
 /// Specialize the typed mutation report outcome for reactivity operations.
 /// Parameters:
@@ -33,8 +35,8 @@ pub fn MutationReport(comptime A: type) type {
         /// borrowed fields retain their original lifetime.
         /// Parameters:
         /// - `self: *const @This()`: Borrowed receiver; the caller keeps the referenced object alive through this call, and this pointer cannot mutate it.
-        /// Returns (`error{OutOfMemory}!@This()`): copied value on success; `OutOfMemory` if owned storage could not be cloned. The source remains valid.
-        pub fn clone(self: *const @This()) error{OutOfMemory}!@This() {
+        /// Returns (`outcomes.CloneError!@This()`): copied value on success; error if owned storage could not be cloned. The source remains valid.
+        pub fn clone(self: *const @This()) outcomes.CloneError!@This() {
             var reply = try outcomes.clonePayload(self.reply);
             errdefer outcomes.discardPayload(&reply);
             const copied = self.invalidation.clone();
@@ -61,7 +63,7 @@ pub fn refresh(
     comptime Client: type,
     comptime R: type,
     comptime select_request: fn (*const R) *const Client.Request,
-    comptime select_state: fn (*const R) *query.State(Client.Success, Client.Failure),
+    comptime select_state: anytype,
 ) effects.Effect(void, query.Error(Client.Failure), R) {
     return query.refresh(Client.Success, Client.Failure, R, select_state, struct {
         fn evaluate(_: *const R) Client.Result {
@@ -86,7 +88,7 @@ pub fn refreshIfStale(
     comptime Client: type,
     comptime R: type,
     comptime select_request: fn (*const R) *const Client.Request,
-    comptime select_state: fn (*const R) *query.State(Client.Success, Client.Failure),
+    comptime select_state: anytype,
     comptime select_clock: fn (*const R) services.Clock,
     comptime force: bool,
 ) effects.Effect(void, query.Error(Client.Failure), R) {
@@ -115,82 +117,96 @@ pub fn streamIntoQuery(
     comptime Client: type,
     comptime R: type,
     comptime select_request: fn (*const R) *const Client.Request,
-    comptime select_state: fn (*const R) *query.State(Client.Event, Client.Failure),
+    comptime select_state: anytype,
 ) effects.Effect(StreamRun, query.Error(Client.Failure), R) {
+    comptime _ = query.domainOfStateSelector(Client.Event, Client.Failure, R, select_state, "atom_rpc.streamIntoQuery");
     const Failure = query.Error(Client.Failure);
-    const Unit = effects.Effect(void, Failure, R);
     const Out = effects.Effect(StreamRun, Failure, R);
-    return Out.deferEffect(struct {
-        fn start(env: *const R) Out {
-            var beginning = Unit.fromOutcome(struct {
-                fn begin(current: *const R) outcomes.Exit(void, Failure) {
-                    return select_state(current).beginStream();
+    return .{ .ready = struct {
+        fn ready(env: *const R, _: Out.Value, active: *rt.State) outcomes.Exit(StreamRun, Failure) {
+            const state_ptr = select_state(env);
+            const begun = state_ptr.beginStream();
+            if (begun != .success) return effects.recastFailureExit(StreamRun, Failure, begun);
+            const source = Client.stream(select_request);
+            var reader = switch (source.openDirect(env, active)) {
+                .success => |r| r,
+                .fail => |problem| {
+                    const copy = outcomes.clonePayload(problem) catch
+                        return .{ .die = outcomes.Defect.out_of_memory(diagnostics.allocation_failed) };
+                    var recorded = state_ptr.acceptStreamEvent(.{ .fail = copy });
+                    recorded.deinit();
+                    return .{ .fail = .{ .evaluation = problem } };
+                },
+                .die => |defect| {
+                    var recorded = state_ptr.acceptStreamEvent(.{ .die = defect });
+                    recorded.deinit();
+                    return .{ .die = defect };
+                },
+                .interrupted => {
+                    var recorded = state_ptr.acceptStreamEvent(.interrupted);
+                    recorded.deinit();
+                    return .interrupted;
+                },
+                .finalization_failed => |fin| return .{ .die = outcomes.Defect.init(.invalid_configuration, blk: {
+                    var abandoned = fin;
+                    abandoned.deinit();
+                    break :blk "unexpected finalization failure opening rpc stream";
+                }) },
+            };
+            defer reader.deinit();
+
+            while (true) {
+                if (active.cancelled()) {
+                    var recorded = state_ptr.acceptStreamEvent(.interrupted);
+                    recorded.deinit();
+                    return .interrupted;
                 }
-            }.begin);
-            return beginning.flatMapOwned(env, struct {
-                fn consume(_: void, current: *const R) Out {
-                    const source = comptime Client.stream(select_request).mapError(struct {
-                        fn rpc(problem: Client.Failure) Failure {
-                            return .{ .evaluation = problem };
+                var pull_exit = reader.pullDirect(env, active);
+                switch (pull_exit) {
+                    .success => |*chunk| {
+                        defer chunk.deinit();
+                        if (chunk.isEnd()) return .{ .success = .completed };
+                        for (chunk.slice()) |item| {
+                            if (active.cancelled()) {
+                                var recorded = state_ptr.acceptStreamEvent(.interrupted);
+                                recorded.deinit();
+                                return .interrupted;
+                            }
+                            const copy = outcomes.clonePayload(item) catch
+                                return .{ .die = outcomes.Defect.out_of_memory(diagnostics.allocation_failed) };
+                            const published = state_ptr.acceptStreamEvent(.{ .success = copy });
+                            switch (published) {
+                                .success => |obsolete| if (obsolete) return .{ .success = .refresh_required },
+                                else => return effects.recastFailureExit(StreamRun, Failure, published),
+                            }
                         }
-                    }.rpc);
-                    var running = source.runForEach(struct {
-                        fn event(value: Client.Event, supplied: *const R) Unit {
-                            return Unit.fromOwned(supplied, value, struct {
-                                fn publish(owned: *const Client.Event, environment: *const R) outcomes.Exit(void, Failure) {
-                                    const copy = outcomes.clonePayload(owned.*) catch
-                                        return .{ .die = outcomes.Defect.out_of_memory };
-                                    const published = select_state(environment).acceptStreamEvent(.{ .success = copy });
-                                    return switch (published) {
-                                        .success => |obsolete| if (obsolete)
-                                            .{ .fail = .refresh_required }
-                                        else
-                                            .{ .success = {} },
-                                        else => outcomes.castFailure(void, published),
-                                    };
-                                }
-                            }.publish);
-                        }
-                    }.event);
-                    var settled = running.materializeOwned(current);
-                    var aligned = settled.mapErrorOwned(current, struct {
-                        fn impossible(_: void) Failure {
-                            unreachable;
-                        }
-                    }.impossible);
-                    return aligned.flatMapOwned(current, struct {
-                        fn finished(result: outcomes.Exit(void, Failure), environment: *const R) Out {
-                            return switch (result) {
-                                .success => Out.fromOwnedSuccess(environment, .completed),
-                                .fail => |problem| blk: {
-                                    if (problem == .refresh_required)
-                                        break :blk Out.fromOwnedSuccess(environment, .refresh_required);
-                                    if (problem == .evaluation) {
-                                        const copy = outcomes.clonePayload(problem.evaluation) catch
-                                            return Out.die(outcomes.Defect.out_of_memory);
-                                        var recorded = select_state(environment).acceptStreamEvent(.{ .fail = copy });
-                                        recorded.deinit();
-                                    }
-                                    break :blk Out.fromOwnedOutcome(environment, .{ .fail = problem });
-                                },
-                                .die => |defect| blk: {
-                                    var recorded = select_state(environment).acceptStreamEvent(.{ .die = defect });
-                                    recorded.deinit();
-                                    break :blk Out.fromOwnedOutcome(environment, .{ .die = defect });
-                                },
-                                .interrupted => blk: {
-                                    var recorded = select_state(environment).acceptStreamEvent(.interrupted);
-                                    recorded.deinit();
-                                    break :blk Out.fromOwnedOutcome(environment, .interrupted);
-                                },
-                                .finalization_failed => Out.fromOwnedOutcome(environment, outcomes.castFailure(StreamRun, result)),
-                            };
-                        }
-                    }.finished);
+                    },
+                    .fail => |problem| {
+                        const copy = outcomes.clonePayload(problem) catch
+                            return .{ .die = outcomes.Defect.out_of_memory(diagnostics.allocation_failed) };
+                        var recorded = state_ptr.acceptStreamEvent(.{ .fail = copy });
+                        recorded.deinit();
+                        return .{ .fail = .{ .evaluation = problem } };
+                    },
+                    .die => |defect| {
+                        var recorded = state_ptr.acceptStreamEvent(.{ .die = defect });
+                        recorded.deinit();
+                        return .{ .die = defect };
+                    },
+                    .interrupted => {
+                        var recorded = state_ptr.acceptStreamEvent(.interrupted);
+                        recorded.deinit();
+                        return .interrupted;
+                    },
+                    .finalization_failed => |fin| {
+                        var abandoned = fin;
+                        abandoned.deinit();
+                        return .{ .die = outcomes.Defect.init(.invalid_configuration, "unexpected finalization failure pulling rpc stream") };
+                    },
                 }
-            }.consume);
+            }
         }
-    }.start);
+    }.ready };
 }
 
 /// A successful remote reply is kept even if local invalidation fails. The
@@ -210,22 +226,24 @@ pub fn mutate(
     comptime Client: type,
     comptime R: type,
     comptime select_request: fn (*const R) *const Client.Request,
-    comptime select_registry: fn (*const R) *registry.Registry,
+    comptime select_registry: anytype,
     comptime select_key: fn (*const R) []const u8,
 ) effects.Effect(MutationReport(Client.Success), Client.Failure, R) {
+    comptime _ = registry.domainOfSelector(R, select_registry, "atom_rpc.mutate");
     const Report = MutationReport(Client.Success);
     const Out = effects.Effect(Report, Client.Failure, R);
-    return Out.deferEffect(struct {
-        fn start(env: *const R) Out {
+    return .{ .ready = struct {
+        fn ready(env: *const R, _: Out.Value, active: *rt.State) outcomes.Exit(Report, Client.Failure) {
             var called = Client.call(select_request);
-            return called.flatMapOwned(env, struct {
-                fn after(reply: Client.Success, current: *const R) Out {
-                    return Out.fromOwnedSuccess(current, .{
-                        .reply = reply,
-                        .invalidation = select_registry(current).invalidate(select_key(current)),
-                    });
-                }
-            }.after);
+            defer called.deinit();
+            const res = called.runWithState(env, active);
+            return switch (res) {
+                .success => |reply| .{ .success = .{
+                    .reply = reply,
+                    .invalidation = select_registry(env).invalidate(select_key(env)),
+                } },
+                else => effects.recastFailureExit(Report, Client.Failure, res),
+            };
         }
-    }.start);
+    }.ready };
 }

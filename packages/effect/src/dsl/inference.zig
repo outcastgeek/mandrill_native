@@ -1,7 +1,8 @@
 //! Type discovery never evaluates application callbacks. Known input evidence
 //! specializes generic functions through Zig's unevaluated @TypeOf expression.
 const std = @import("std");
-const effects = @import("../effect.zig");
+const effects = @import("../core/effect.zig");
+const outcomes = @import("../core/outcome.zig");
 
 pub fn info(comptime callback: anytype, comptime operation: []const u8) std.lang.Type.Fn {
     const T = @TypeOf(callback);
@@ -64,14 +65,14 @@ pub fn isEffect(comptime T: type) bool {
     return @typeInfo(T) == .@"struct" and @hasDecl(T, "Success") and @hasDecl(T, "Error") and @hasDecl(T, "Environment") and T == effects.Effect(T.Success, T.Error, T.Environment);
 }
 pub fn isExit(comptime T: type) bool {
-    return @typeInfo(T) == .@"union" and @hasDecl(T, "Success") and @hasDecl(T, "Error") and T == @import("../outcome.zig").Exit(T.Success, T.Error);
+    return @typeInfo(T) == .@"union" and @hasDecl(T, "Success") and @hasDecl(T, "Error") and T == outcomes.Exit(T.Success, T.Error);
 }
 
 /// Primary outcomes passed by value are callback-local borrows. The explicit
 /// const-pointer role borrows bracket-frame storage through delayed cleanup.
 pub fn primaryInput(comptime callback: anytype, comptime index: usize, comptime E: type) type {
     const f = info(callback, "resource.release");
-    const Primary = @import("../outcome.zig").PrimaryOutcome(E);
+    const Primary = outcomes.PrimaryOutcome(E);
     if (f.param_types.len <= index) @compileError("resource.release callback arity mismatch");
     return if (f.param_types[index] == *const Primary) *const Primary else Primary;
 }

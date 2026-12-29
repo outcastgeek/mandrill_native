@@ -1,9 +1,10 @@
 //! Exact decimal JSON numbers. Comparisons use sign, decimal digits and scale;
 //! floating-point conversion is never part of the exact-number contract.
 const std = @import("std");
-const outcomes = @import("../outcome.zig");
+const outcomes = @import("../core/outcome.zig");
 const Issue = @import("schema_issue.zig").Issue;
-const effects = @import("../effect.zig");
+const effects = @import("../core/effect.zig");
+const structural = @import("internal/structural.zig");
 /// Invalid JSON decimal syntax or an exponent/scale outside the bounded i128 metadata representation.
 pub const ParseError = error{ InvalidNumber, ExponentLimit };
 /// Borrowed exact decimal view. text must outlive this value; no floating conversion or allocation occurs in parse/order.
@@ -144,26 +145,27 @@ pub const Number = struct {
         // use modular exponentiation, never exponent-sized decimal buffers.
         if (self.scale < divisor.scale) return false;
         if (self.digits > maximum_digits or divisor.digits > maximum_digits) return error.IntegerDigits;
-        const left_text = try env.allocator.alloc(u8, self.digits);
-        defer env.allocator.free(left_text);
-        const right_text = try env.allocator.alloc(u8, divisor.digits);
-        defer env.allocator.free(right_text);
+        const alloc = structural.workAllocator(env) orelse return error.OutOfMemory;
+        const left_text = try alloc.alloc(u8, self.digits);
+        defer alloc.free(left_text);
+        const right_text = try alloc.alloc(u8, divisor.digits);
+        defer alloc.free(right_text);
         for (left_text, 0..) |*slot, index| slot.* = self.digit(index);
         for (right_text, 0..) |*slot, index| slot.* = divisor.digit(index);
         const Big = std.math.big.int.Managed;
-        var left = try Big.init(env.allocator);
+        var left = try Big.init(alloc);
         defer left.deinit();
-        var right = try Big.init(env.allocator);
+        var right = try Big.init(alloc);
         defer right.deinit();
-        var quotient = try Big.init(env.allocator);
+        var quotient = try Big.init(alloc);
         defer quotient.deinit();
-        var remainder = try Big.init(env.allocator);
+        var remainder = try Big.init(alloc);
         defer remainder.deinit();
-        var power = try Big.init(env.allocator);
+        var power = try Big.init(alloc);
         defer power.deinit();
-        var product = try Big.init(env.allocator);
+        var product = try Big.init(alloc);
         defer product.deinit();
-        var reduced = try Big.init(env.allocator);
+        var reduced = try Big.init(alloc);
         defer reduced.deinit();
         left.setString(10, left_text) catch return error.OutOfMemory;
         right.setString(10, right_text) catch return error.OutOfMemory;
@@ -280,16 +282,17 @@ pub fn exact(comptime R: type, comptime constraints: Constraints) type {
             };
             if (constraints.multiple_of) |text_| {
                 const multiple = value.multipleOf(Number.parse(text_) catch unreachable, env, constraints.maximum_value_bytes) catch |problem| {
-                    if (problem == error.OutOfMemory) return .{ .die = outcomes.Defect.out_of_memory };
+                    if (problem == error.OutOfMemory) return .{ .die = outcomes.Defect.out_of_memory("json_number_codec multipleOf allocation failed") };
                     return .{ .fail = Issue.init(env, direction, .integer_digits) };
                 };
                 if (!multiple) return constraintFailure(env, direction, "multipleOf", text_, text);
             }
             return .{ .success = {} };
         }
-        /// Validate an integer or number_string DOM token and copy its original spelling into R.allocator.
+        /// Validate an integer or number_string DOM token and copy its original spelling into `R.memory`'s work region.
         /// Float DOM values are rejected rather than treated as exact decimals.
         pub fn decodeDirect(env: *const R, input: *const std.json.Value) outcomes.Exit(OwnedNumber, Issue) {
+            const alloc = structural.workAllocator(env) orelse return .{ .die = outcomes.Defect.out_of_memory("json_number_codec decode requires R.memory and work_region") };
             var buffer: [std.fmt.count("{d}", .{std.math.minInt(i64)})]u8 = undefined;
             const text = switch (input.*) {
                 .number_string => |text| text,
@@ -298,8 +301,8 @@ pub fn exact(comptime R: type, comptime constraints: Constraints) type {
             };
             const checked = check(env, text, .decode);
             if (checked != .success) return outcomes.castFailure(OwnedNumber, checked);
-            const owned = env.allocator.dupe(u8, text) catch return .{ .die = outcomes.Defect.out_of_memory };
-            return .{ .success = .{ .lexical = .{ .items = owned, .allocator = env.allocator } } };
+            const owned = alloc.dupe(u8, text) catch return .{ .die = outcomes.Defect.out_of_memory("json_number_codec decode allocation failed") };
+            return .{ .success = .{ .lexical = .{ .items = owned, .allocator = alloc } } };
         }
         /// Lazy borrowed-DOM decoding; input remains alive through join and success owns its lexical bytes.
         pub fn decode(input: *const std.json.Value) effects.Effect(OwnedNumber, Issue, R) {
@@ -341,17 +344,18 @@ pub fn exact(comptime R: type, comptime constraints: Constraints) type {
 }
 
 fn constraintFailure(env: anytype, direction: @import("schema_issue.zig").Direction, name: []const u8, expected: []const u8, actual: []const u8) outcomes.Exit(void, Issue) {
-    const owned_name = env.allocator.dupe(u8, name) catch return .{ .die = outcomes.Defect.out_of_memory };
-    const owned_expected = env.allocator.dupe(u8, expected) catch {
-        env.allocator.free(owned_name);
-        return .{ .die = outcomes.Defect.out_of_memory };
+    const alloc = structural.workAllocator(env) orelse return .{ .die = outcomes.Defect.out_of_memory("json_number_codec constraintFailure requires R.memory and work_region") };
+    const owned_name = alloc.dupe(u8, name) catch return .{ .die = outcomes.Defect.out_of_memory("json_number_codec constraint allocation failed") };
+    const owned_expected = alloc.dupe(u8, expected) catch {
+        alloc.free(owned_name);
+        return .{ .die = outcomes.Defect.out_of_memory("json_number_codec constraint allocation failed") };
     };
-    const owned_actual = env.allocator.dupe(u8, actual) catch {
-        env.allocator.free(owned_expected);
-        env.allocator.free(owned_name);
-        return .{ .die = outcomes.Defect.out_of_memory };
+    const owned_actual = alloc.dupe(u8, actual) catch {
+        alloc.free(owned_expected);
+        alloc.free(owned_name);
+        return .{ .die = outcomes.Defect.out_of_memory("json_number_codec constraint allocation failed") };
     };
     var issue = Issue.init(env, direction, .constraint);
-    issue.detail = .{ .constraint = .{ .name = .{ .items = owned_name, .allocator = env.allocator }, .expected = .{ .items = owned_expected, .allocator = env.allocator }, .actual = .{ .items = owned_actual, .allocator = env.allocator } } };
+    issue.detail = .{ .constraint = .{ .name = .{ .items = owned_name, .allocator = alloc }, .expected = .{ .items = owned_expected, .allocator = alloc }, .actual = .{ .items = owned_actual, .allocator = alloc } } };
     return .{ .fail = issue };
 }

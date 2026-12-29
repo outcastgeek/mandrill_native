@@ -1,13 +1,13 @@
 const fx = @import("effect");
+const p = fx.dsl.program;
 const E = enum { expected };
-const R = struct {};
-const P = fx.Effect(u32, E, R);
-fn value(_: *const R) u32 {
-    return 1;
+const R = void;
+fn read(ctx: anytype) u32 {
+    return ctx.missing;
 }
-fn read(_: *const u32, _: *const R) P {
-    return P.succeed(1);
-}
+const Prog = p.compile(void, E, R, .{
+    p.native("a", .{ .run = read }),
+});
 pub fn main() void {
-    _ = fx.dsl.program.build(E, R, .{fx.dsl.program.binding("a", .{"missing"}, read)});
+    _ = Prog;
 }

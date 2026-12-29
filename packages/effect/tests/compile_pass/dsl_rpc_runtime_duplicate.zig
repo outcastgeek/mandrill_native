@@ -1,6 +1,5 @@
-const std = @import("std");
 const fx = @import("effect");
-const Env = struct { allocator: std.mem.Allocator };
+const Env = struct { memory: fx.memory.Memory, work_region: fx.memory.RegionId = fx.memory.RegionId.named("work"), cleanup_region: fx.memory.RegionId = fx.memory.RegionId.named("cleanup") };
 const operation = fx.dsl.rpcUnaryDefinition(.{ .name = "runtime.contract", .version = 1, .request = fx.JsonCodec.signed_integer, .success = fx.JsonCodec.borrowed_string, .failure = fx.JsonCodec.borrowed_string });
 const foreign = fx.dsl.rpcUnaryDefinition(.{ .name = "unpaired", .version = 1, .request = fx.JsonCodec.signed_integer, .success = fx.JsonCodec.borrowed_string, .failure = fx.JsonCodec.borrowed_string });
 fn handle(_: anytype, _: *const i64, _: *const Env) fx.Effect([]const u8, []const u8, Env) {
@@ -12,7 +11,7 @@ const Use = struct {
     }
 };
 pub fn main() void {
-    const env: Env = .{ .allocator = std.heap.page_allocator };
+    const env: Env = .{ .memory = undefined };
     const entry = .{ .definition = fx.dsl.declareMetadata(.{ .operation = operation, .handler = handle }), .inputs = .{} };
     var described = fx.dsl.withRpcRegistry(&env, .{ .definition = fx.dsl.declareMetadata(.{ .use = Use.run }), .inputs = .{ .bindings = .{entry}, .request = @as(i64, 11) } });
     described.deinit();

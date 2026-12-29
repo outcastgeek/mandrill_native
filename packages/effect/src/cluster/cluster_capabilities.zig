@@ -1,9 +1,9 @@
 //! Logical ownership capability, independent of membership, placement and
 //! transport. MessageStore remains the separate authority for requests and
 //! replies; an expired or replaced lease cannot complete its old claims.
-const effects = @import("../effect.zig");
-const outcomes = @import("../outcome.zig");
-const deadlines = @import("../deadline.zig");
+const effects = @import("../core/effect.zig");
+const outcomes = @import("../core/outcome.zig");
+const deadlines = @import("../services/deadline.zig");
 const messages = @import("message_store.zig");
 const types = @import("cluster_types.zig");
 

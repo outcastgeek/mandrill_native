@@ -1,5 +1,5 @@
 //! Accessing the engine can fail without changing a completed workflow Exit.
-const outcomes = @import("../outcome.zig");
+const outcomes = @import("../core/outcome.zig");
 
 /// `OperationError` is a tagged choice.
 pub const OperationError = union(enum) {

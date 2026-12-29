@@ -1,8 +1,8 @@
 //! Typed logical entity definitions. An entity group names a handler family;
 //! the physical owner and message store remain separate capabilities.
 const std = @import("std");
-const effects = @import("../effect.zig");
-const outcomes = @import("../outcome.zig");
+const effects = @import("../core/effect.zig");
+const outcomes = @import("../core/outcome.zig");
 const codec_contract = @import("../schema/internal/codec_contract.zig");
 
 /// Define a typed clustered entity operation and its handler contract.

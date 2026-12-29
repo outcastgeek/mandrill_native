@@ -1,9 +1,9 @@
 //! Typed RPC-facing Workflow call descriptor. It retains the original
 //! request/payload type and operation descriptor while deriving a durable
 //! execution identity; transport and hosting remain caller capabilities.
-const outcomes = @import("../outcome.zig");
-const keys = @import("../primary_key.zig");
-const effects = @import("../effect.zig");
+const outcomes = @import("../core/outcome.zig");
+const keys = @import("../services/primary_key.zig");
+const effects = @import("../core/effect.zig");
 const types = @import("workflow_types.zig");
 const workflows = @import("workflow.zig");
 

@@ -1,10 +1,10 @@
 //! Volatile atomic replica progress. Imported event history remains in the
 //! separate journal; this store only tracks acknowledged source cursors.
 const std = @import("std");
-const outcomes = @import("../outcome.zig");
+const outcomes = @import("../core/outcome.zig");
 const journal = @import("event_journal.zig");
 const remote = @import("event_log_remote.zig");
-const keys = @import("../primary_key.zig");
+const keys = @import("../services/primary_key.zig");
 
 /// Construct an in-memory replica cursor provider with caller-owned runtime resources.
 /// Parameters:
@@ -24,17 +24,13 @@ pub fn MemoryReplicaCursor(comptime R: type) type {
         cursors: std.StringHashMap(journal.Cursor),
         closed: bool = false,
 
-        /// Create an in-memory replica cursor store using the caller environment.
+        /// Create an in-memory replica cursor store using explicit regional storage and I/O.
         /// Parameters:
-        /// - `env: *const R`: Borrowed caller environment supplying allocator, I/O, and selected
-        ///   capabilities.
-        /// Returns (`Self`): a replica cursor store bound to the supplied environment.
-        pub fn init(env: *const R) Self {
-            if (R == void or !@hasField(R, "allocator") or @FieldType(R, "allocator") != std.mem.Allocator)
-                @compileError("memory replica cursor requires caller allocator in R");
-            if (R == void or !@hasField(R, "io") or @FieldType(R, "io") != std.Io)
-                @compileError("memory replica cursor requires caller I/O in R");
-            return .{ .allocator = env.allocator, .io = env.io, .cursors = std.StringHashMap(journal.Cursor).init(env.allocator) };
+        /// - `allocator: std.mem.Allocator`: Explicit allocator drawn from sealed `R.memory`.
+        /// - `io: std.Io`: Caller I/O handle drawn from `R.io`.
+        /// Returns (`Self`): a replica cursor store bound to the supplied allocator and I/O.
+        pub fn init(allocator: std.mem.Allocator, io: std.Io) Self {
+            return .{ .allocator = allocator, .io = io, .cursors = std.StringHashMap(journal.Cursor).init(allocator) };
         }
 
         /// Expose this implementation through its capability interface.
@@ -79,7 +75,7 @@ pub fn MemoryReplicaCursor(comptime R: type) type {
         fn advanceNow(self: *Self, source: []const u8, expected: journal.Cursor, next: journal.Cursor) outcomes.Exit(remote.Advance, Failure) {
             if (keys.inspectEncoded(source) == .err or next.sequence < expected.sequence)
                 return .{ .fail = .malformed };
-            const copied = self.allocator.dupe(u8, source) catch return .{ .die = outcomes.Defect.out_of_memory };
+            const copied = self.allocator.dupe(u8, source) catch return .{ .die = outcomes.Defect.out_of_memory("out of memory") };
             var retain_key = false;
             defer if (!retain_key) self.allocator.free(copied);
             self.mutex.lockUncancelable(self.io);
@@ -91,7 +87,7 @@ pub fn MemoryReplicaCursor(comptime R: type) type {
             if (self.cursors.getPtr(source)) |existing| {
                 existing.* = next;
             } else {
-                self.cursors.ensureUnusedCapacity(1) catch return .{ .die = outcomes.Defect.out_of_memory };
+                self.cursors.ensureUnusedCapacity(1) catch return .{ .die = outcomes.Defect.out_of_memory("out of memory") };
                 self.cursors.putAssumeCapacity(copied, next);
                 retain_key = true;
             }

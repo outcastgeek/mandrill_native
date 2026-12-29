@@ -1,6 +1,6 @@
 //! Versioned observation of committed transactional values. Initial read and
 //! the next-change wait use the same journal/commit synchronization boundary.
-const effects = @import("../effect.zig");
+const effects = @import("../core/effect.zig");
 const tx = @import("transaction.zig");
 const TransactionError = @import("transaction_error.zig").Error;
 

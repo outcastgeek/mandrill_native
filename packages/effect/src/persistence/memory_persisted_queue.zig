@@ -2,9 +2,12 @@
 //! It is suitable for scoped applications and conformance work, not for a
 //! restart-stable queue; a recoverable provider must uphold the same contract.
 const std = @import("std");
-const outcomes = @import("../outcome.zig");
-const deadlines = @import("../deadline.zig");
-const keys = @import("../primary_key.zig");
+const outcomes = @import("../core/outcome.zig");
+const effects = @import("../core/effect.zig");
+const deadlines = @import("../services/deadline.zig");
+const keys = @import("../services/primary_key.zig");
+const rt = @import("../runtime/state.zig");
+const diagnostics = @import("../runtime/diagnostics.zig");
 const queue = @import("persisted_queue.zig");
 const PersistenceError = @import("persistence_error.zig").Error;
 
@@ -68,20 +71,18 @@ pub fn MemoryPersistedQueue(
         next_sequence: u64 = queue.Cursor.before_first.sequence + 1,
         closed: bool = false,
 
-        /// Create an in-memory persisted-queue provider using the caller environment.
-        /// Parameters:
-        /// - `env: *const R`: Borrowed caller environment supplying allocator, I/O, and selected
-        ///   capabilities.
-        /// Returns (`Self`): a queue provider bound to the supplied environment.
-        pub fn init(env: *const R) Self {
-            if (R == void or !@hasField(R, "allocator") or @FieldType(R, "allocator") != std.mem.Allocator)
-                @compileError("MemoryPersistedQueue requires caller allocator in R");
-            if (R == void or !@hasField(R, "io") or @FieldType(R, "io") != std.Io)
-                @compileError("MemoryPersistedQueue requires caller io in R");
+        /// Create an in-memory persisted-queue provider using an explicit
+        /// regional allocator (drawn from `R.memory`) and the caller environment's `io`.
+        pub fn init(env: *const R, allocator: std.mem.Allocator) Self {
+            if (R == void or @hasField(R, "allocator"))
+                @compileError(diagnostics.allocator_removed);
+            if (R == void or !@hasField(R, "io"))
+                @compileError(diagnostics.io_field);
+            const svcs = rt.services(R, env);
             return .{
-                .allocator = env.allocator,
-                .io = env.io,
-                .items = std.array_list.Managed(Item).init(env.allocator),
+                .allocator = allocator,
+                .io = svcs.io.?,
+                .items = std.array_list.Managed(Item).init(allocator),
             };
         }
 
@@ -154,7 +155,7 @@ pub fn MemoryPersistedQueue(
             if (keys.inspectEncoded(submission.queue_key) == .err or keys.inspectEncoded(submission.offer_key) == .err)
                 return .{ .fail = .malformed };
             if (submission.retention_until.isDue(instant)) return .{ .fail = .invalid_policy };
-            var prepared = self.preparedOffer(submission) catch return .{ .die = outcomes.Defect.out_of_memory };
+            var prepared = self.preparedOffer(submission) catch return .{ .die = outcomes.Defect.out_of_memory(diagnostics.allocation_failed) };
             var keep = false;
             defer if (!keep) prepared.deinit();
             self.mutex.lockUncancelable(self.io);
@@ -167,7 +168,7 @@ pub fn MemoryPersistedQueue(
             }
             if (self.next_sequence == std.math.maxInt(u64)) return .{ .fail = .revision_exhausted };
             prepared.sequence = self.next_sequence;
-            self.items.append(prepared) catch return .{ .die = outcomes.Defect.out_of_memory };
+            self.items.append(prepared) catch return .{ .die = outcomes.Defect.out_of_memory(diagnostics.allocation_failed) };
             self.next_sequence += 1;
             keep = true;
             return .{ .success = .accepted };
@@ -183,7 +184,9 @@ pub fn MemoryPersistedQueue(
                 .policy = policy,
             }, struct {
                 fn run(capture: *const ClaimCapture, read_env: *const R) outcomes.Exit(queue.ClaimResult, Failure) {
-                    return capture.owner.claimNow(read_env.allocator, capture.*, now(read_env));
+                    const alloc = effects.resolveWorkAllocator(R, read_env, .{}) orelse
+                        return .{ .die = outcomes.Defect.out_of_memory(diagnostics.missing_runtime_storage) };
+                    return capture.owner.claimNow(alloc, capture.*, now(read_env));
                 }
             }.run);
         }
@@ -241,9 +244,9 @@ pub fn MemoryPersistedQueue(
                 return .{ .success = .none_available };
             }
             const Prepared = struct { index: usize, owner: Bytes };
-            const staged = self.allocator.alloc(Prepared, count) catch return .{ .die = outcomes.Defect.out_of_memory };
+            const staged = self.allocator.alloc(Prepared, count) catch return .{ .die = outcomes.Defect.out_of_memory(diagnostics.allocation_failed) };
             defer self.allocator.free(staged);
-            const claimed = allocator.alloc(queue.ClaimedItem, count) catch return .{ .die = outcomes.Defect.out_of_memory };
+            const claimed = allocator.alloc(queue.ClaimedItem, count) catch return .{ .die = outcomes.Defect.out_of_memory(diagnostics.allocation_failed) };
             var copied: usize = 0;
             var committed = false;
             defer if (!committed) {
@@ -256,11 +259,11 @@ pub fn MemoryPersistedQueue(
                 if (item.attempt == std.math.maxInt(u64)) return .{ .fail = .revision_exhausted };
                 staged[copied] = .{
                     .index = index,
-                    .owner = bytes(self.allocator, request.owner_id) catch return .{ .die = outcomes.Defect.out_of_memory },
+                    .owner = bytes(self.allocator, request.owner_id) catch return .{ .die = outcomes.Defect.out_of_memory(diagnostics.allocation_failed) },
                 };
                 claimed[copied] = claimedCopy(allocator, item, request) catch {
                     staged[copied].owner.deinit();
-                    return .{ .die = outcomes.Defect.out_of_memory };
+                    return .{ .die = outcomes.Defect.out_of_memory(diagnostics.allocation_failed) };
                 };
                 copied += 1;
                 if (copied == count) break;
@@ -335,7 +338,7 @@ pub fn MemoryPersistedQueue(
 
         fn deadNow(self: *Self, token: queue.ClaimToken, reason_code: []const u8, instant: deadlines.WallInstant) outcomes.Exit(queue.DeadLetterResult, Failure) {
             if (!validToken(token) or reason_code.len == 0 or !std.unicode.utf8ValidateSlice(reason_code)) return .{ .fail = .malformed };
-            var reason = bytes(self.allocator, reason_code) catch return .{ .die = outcomes.Defect.out_of_memory };
+            var reason = bytes(self.allocator, reason_code) catch return .{ .die = outcomes.Defect.out_of_memory(diagnostics.allocation_failed) };
             var keep = false;
             defer if (!keep) reason.deinit();
             self.mutex.lockUncancelable(self.io);
@@ -358,7 +361,9 @@ pub fn MemoryPersistedQueue(
             const owner: *Self = @ptrCast(@alignCast(data.?));
             return Store.ReadEffect.fromOwned(env, ReadCapture{ .owner = owner, .queue_key = queue_key, .after = after, .policy = policy }, struct {
                 fn run(capture: *const ReadCapture, read_env: *const R) outcomes.Exit(queue.DeadLetterPage, Failure) {
-                    return capture.owner.readNow(read_env.allocator, capture.queue_key, capture.after, capture.policy);
+                    const alloc = effects.resolveWorkAllocator(R, read_env, .{}) orelse
+                        return .{ .die = outcomes.Defect.out_of_memory(diagnostics.missing_runtime_storage) };
+                    return capture.owner.readNow(alloc, capture.queue_key, capture.after, capture.policy);
                 }
             }.run);
         }
@@ -397,7 +402,7 @@ pub fn MemoryPersistedQueue(
                 used += size;
                 count += 1;
             }
-            const copies = allocator.alloc(queue.DeadLetter, count) catch return .{ .die = outcomes.Defect.out_of_memory };
+            const copies = allocator.alloc(queue.DeadLetter, count) catch return .{ .die = outcomes.Defect.out_of_memory(diagnostics.allocation_failed) };
             var copied: usize = 0;
             var keep = false;
             defer if (!keep) {
@@ -409,7 +414,7 @@ pub fn MemoryPersistedQueue(
                 if (copied == count) break;
                 if (item.sequence <= after.sequence or item.state != .dead_letter or
                     !std.mem.eql(u8, item.queue_key.items, queue_key)) continue;
-                copies[copied] = deadCopy(allocator, item) catch return .{ .die = outcomes.Defect.out_of_memory };
+                copies[copied] = deadCopy(allocator, item) catch return .{ .die = outcomes.Defect.out_of_memory(diagnostics.allocation_failed) };
                 copied += 1;
                 next = .{ .sequence = item.sequence };
             }

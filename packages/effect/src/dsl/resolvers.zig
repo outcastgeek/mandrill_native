@@ -1,6 +1,6 @@
 //! Inferred provider roles use the existing typed resolver as their anchor.
 const resolvers = @import("../request_resolver.zig");
-const outcomes = @import("../outcome.zig");
+const outcomes = @import("../core/outcome.zig");
 const inference = @import("inference.zig");
 const roles = @import("roles.zig");
 const ownership = @import("ownership.zig");
@@ -13,7 +13,7 @@ fn Factory(comptime Resolver: type, comptime T: type, comptime R: type, comptime
     ownership.validate(T);
     inline for (.{ Resolver.Success, Resolver.DomainError, Resolver.ProviderFailure }) |A| {
         ownership.validate(A);
-        if (ownership.containsOwned(A) and !outcomes.ownsPayload(A)) @compileError("resolver owning result/error channels require declared payload ownership before composition");
+        if (ownership.containsOwned(A) and !ownership.declaresOwned(A)) @compileError("resolver owning result/error channels require declared payload ownership before composition");
     }
     const SelectedJobs = inference.result(roles.get("jobs", supplied), &.{ *const T, *const R }, "resolver.jobs");
     if (SelectedJobs != []const Resolver.Job and SelectedJobs != []Resolver.Job) @compileError("resolver.jobs requires a borrowed slice of the selected resolver Job");

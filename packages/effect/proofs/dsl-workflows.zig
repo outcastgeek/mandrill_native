@@ -1,20 +1,71 @@
 const std = @import("std");
 const fx = @import("effect");
+const mem = fx.memory;
+
+const META: mem.RegionId = mem.RegionId.named("metadata");
+const WORK: mem.RegionId = mem.RegionId.named("work");
+
+const META_BYTES = mem.demand.partitionBytes(true, 2, &.{});
+const WORK_BYTES = mem.demand.partitionBytes(false, 2, &.{
+    mem.AllocationSpec.slice(u8, 8192, 16),
+});
+const TOTAL_BYTES = mem.demand.sumBytes(&.{ META_BYTES, WORK_BYTES });
+
+const memory_plan = mem.comptimePlan(2, .{
+    .total = mem.Bytes.new(TOTAL_BYTES),
+    .policy = .bounded_allocation,
+    .metadata_region = META,
+    .partitions = .{
+        .{ .id = META, .capacity = mem.Bytes.new(META_BYTES) },
+        .{ .id = WORK, .capacity = mem.Bytes.new(WORK_BYTES) },
+    },
+});
+
 const E = enum { expected };
-const R = struct { allocator: std.mem.Allocator, input: u32 };
+const R = struct {
+    memory: mem.Memory,
+    work_region: mem.RegionId = WORK,
+    input: u32,
+};
 const W = fx.WorkflowBuilder(E, R);
 
+const Harness = struct {
+    backing: mem.StaticBacking(2, memory_plan) = .{},
+    memory: mem.Memory = undefined,
+
+    fn init(self: *Harness) !void {
+        var prep = try mem.PreparingMemory.prepareBorrowed(2, memory_plan, self.backing.slice());
+        self.memory = prep.seal();
+    }
+
+    fn deinit(self: *Harness) void {
+        self.memory.release();
+    }
+
+    fn env(self: *const Harness, input: u32) R {
+        return .{ .memory = self.memory, .work_region = WORK, .input = input };
+    }
+};
+
 test "WF-02 INF-06 environment-aware durable bind forwards exact current R" {
+    var h: Harness = .{};
+    try h.init();
+    defer h.deinit();
+
     const program = comptime W.bind(W.succeed(@as(u32, 3)), struct {
         fn next(value: u32, env: *const R) W.Step(u64) {
             return W.succeed(@as(u64, value + env.input));
         }
     }.next);
-    const env: R = .{ .allocator = std.testing.allocator, .input = 9 };
+    const env = h.env(9);
     try std.testing.expectEqual(@as(u64, 12), fx.run(&env, comptime W.run(program)).success);
 }
 
 test "WF-02 WF-09 CAP-11 runtime inputs stay in typed captures and lower to exact Effect" {
+    var h: Harness = .{};
+    try h.init();
+    defer h.deinit();
+
     const C = struct {
         fn next(input: anytype, _: *const R) W.Step(u32) {
             return W.succeed(input.number);
@@ -25,7 +76,7 @@ test "WF-02 WF-09 CAP-11 runtime inputs stay in typed captures and lower to exac
             return W.succeed(@as(u64, value + input.extra + env.input));
         }
     };
-    const env: R = .{ .allocator = std.testing.allocator, .input = 7 };
+    const env = h.env(7);
     var first_owner = W.captureOwner(&env, .{ .number = @as(u32, 11) }, C.next);
     defer first_owner.deinit();
     var first = first_owner.step();
@@ -41,12 +92,16 @@ test "WF-02 WF-09 CAP-11 runtime inputs stay in typed captures and lower to exac
 }
 
 test "CAP-10 WF-09 live runtime Step owner checks copied handles after consumption" {
+    var h: Harness = .{};
+    try h.init();
+    defer h.deinit();
+
     const C = struct {
         fn next(input: anytype, _: *const R) W.Step(u32) {
             return W.succeed(input.number);
         }
     };
-    const env: R = .{ .allocator = std.testing.allocator, .input = 1 };
+    const env = h.env(1);
     var owner = W.captureOwner(&env, .{ .number = @as(u32, 31) }, C.next);
     defer owner.deinit();
     var first = owner.step();
@@ -61,12 +116,16 @@ test "CAP-10 WF-09 live runtime Step owner checks copied handles after consumpti
 }
 
 test "COMP-02 CAP-12 scoped captured durable operation returns an ordinary reusable Effect" {
+    var h: Harness = .{};
+    try h.init();
+    defer h.deinit();
+
     const C = struct {
         fn next(input: anytype, _: *const R) W.Step(u32) {
             return W.succeed(input.number);
         }
     };
-    const env: R = .{ .allocator = std.testing.allocator, .input = 1 };
+    const env = h.env(1);
     var effect = W.captured(&env, .{ .number = @as(u32, 17) }, C.next);
     defer effect.deinit();
     for (0..2) |_| try std.testing.expectEqual(@as(u32, 17), fx.run(&env, effect).success);
@@ -84,11 +143,17 @@ test "CAP-10 LIFE-07 workflow shared owner retains the program and releases its 
         }
     };
     const Check = struct {
-        fn run(memory: std.mem.Allocator) !void {
+        fn run(allocator: std.mem.Allocator) !void {
             var drops: usize = 0;
             var exhausted = false;
             {
-                const env: R = .{ .allocator = memory, .input = 1 };
+                const backing = try allocator.alloc(u8, TOTAL_BYTES);
+                defer allocator.free(backing);
+                var prep = try mem.PreparingMemory.prepareBorrowed(2, memory_plan, backing);
+                var memory = prep.seal();
+                defer memory.release();
+
+                const env: R = .{ .memory = memory, .work_region = WORK, .input = 1 };
                 var owner = W.captureOwner(&env, Inputs{ .drops = &drops }, Inputs.next);
                 var retained = owner.retain();
                 owner.deinit();

@@ -2,21 +2,23 @@
 //! supplies success/error codecs for the two directions; the stored format
 //! owns every defect diagnostic, and decoded Exit views stay inside an owner.
 const std = @import("std");
-const outcomes = @import("../outcome.zig");
-const effects = @import("../effect.zig");
+const outcomes = @import("../core/outcome.zig");
+const effects = @import("../core/effect.zig");
 const generic_codec = @import("codec.zig");
 const stored = @import("outcome_codec.zig");
 const Issue = @import("schema_issue.zig").Issue;
+const structural = @import("internal/structural.zig");
 
 fn borrowedDefect(value: stored.DefectData) outcomes.Defect {
     return .{ .kind = value.kind, .message = value.diagnostic.items };
 }
 
 fn copyDefect(env: anytype, value: outcomes.Defect) outcomes.Exit(stored.DefectData, Issue) {
-    const diagnostic = env.allocator.dupe(u8, value.message) catch return .{ .die = outcomes.Defect.out_of_memory };
+    const alloc = structural.workAllocator(env) orelse return .{ .die = outcomes.Defect.out_of_memory("typed_outcome_codec copyDefect requires R.memory and work_region") };
+    const diagnostic = alloc.dupe(u8, value.message) catch return .{ .die = outcomes.Defect.out_of_memory("typed_outcome_codec defect diagnostic allocation failed") };
     return .{ .success = .{
         .kind = value.kind,
-        .diagnostic = .{ .items = diagnostic, .allocator = env.allocator },
+        .diagnostic = .{ .items = diagnostic, .allocator = alloc },
     } };
 }
 
@@ -230,16 +232,17 @@ pub fn PayloadCodec(
                     node = current.next;
                 }
             }
-            const cleanup = env.allocator.alloc(stored.Cleanup, cleanup_count) catch return .{ .die = outcomes.Defect.out_of_memory };
+            const alloc = structural.workAllocator(env) orelse return .{ .die = outcomes.Defect.out_of_memory("typed_outcome_codec encodeDirect requires R.memory and work_region") };
+            const cleanup = alloc.alloc(stored.Cleanup, cleanup_count) catch return .{ .die = outcomes.Defect.out_of_memory("typed_outcome_codec cleanup slice allocation failed") };
             var initialized: usize = 0;
             var keep_cleanup = false;
             defer if (!keep_cleanup) {
                 for (cleanup[0..initialized]) |*entry| entry.deinit();
-                env.allocator.free(cleanup);
+                alloc.free(cleanup);
             };
             if (value.* == .finalization_failed) {
                 var iterator = value.finalization_failed.iterator();
-                while (iterator.nextFailure()) |failure| {
+                while (iterator.next()) |failure| {
                     const encoded_cleanup = self.encodeCleanup(env, failure);
                     cleanup[initialized] = switch (encoded_cleanup) {
                         .success => |encoded| encoded,
@@ -252,7 +255,7 @@ pub fn PayloadCodec(
             keep_cleanup = true;
             return .{ .success = .{
                 .primary = primary,
-                .cleanup = .{ .items = cleanup, .allocator = env.allocator },
+                .cleanup = .{ .items = cleanup, .allocator = alloc },
             } };
         }
 
@@ -319,7 +322,8 @@ pub fn PayloadCodec(
                     return outcomes.castFailure(Decoded, decoded_first);
                 },
             };
-            var decoded: outcomes.Exit(A, E) = .{ .finalization_failed = .{ .primary = primary, .first = first } };
+            const alloc = structural.workAllocator(env) orelse return .{ .die = outcomes.Defect.out_of_memory("typed_outcome_codec decodeDirect requires R.memory and work_region") };
+            var decoded: outcomes.Exit(A, E) = .{ .finalization_failed = .{ .primary = primary, .first = first, .allocator = alloc } };
             var keep_decoded = false;
             defer if (!keep_decoded) decoded.deinit();
             for (owned.cleanup.items[1..]) |entry| {
@@ -328,11 +332,11 @@ pub fn PayloadCodec(
                     .success => |value| value,
                     else => return outcomes.castFailure(Decoded, decoded_cleanup),
                 };
-                const node = env.allocator.create(outcomes.CleanupNode(E)) catch {
+                const node = alloc.create(outcomes.CleanupNode(E)) catch {
                     discardCleanup(E, &failure);
-                    return .{ .die = outcomes.Defect.out_of_memory };
+                    return .{ .die = outcomes.Defect.out_of_memory("typed_outcome_codec cleanup node allocation failed") };
                 };
-                node.* = .{ .failure = failure, .allocator = env.allocator };
+                node.* = .{ .failure = failure };
                 if (decoded.finalization_failed.tail) |tail| tail.next = node else decoded.finalization_failed.rest = node;
                 decoded.finalization_failed.tail = node;
             }
@@ -351,7 +355,7 @@ pub fn PayloadCodec(
                 fn decode(encoded: *const Encoded) effects.Effect(Decoded, Issue, DecodeR) {
                     return effects.Effect(Decoded, Issue, DecodeR).fromBorrowed(Encoded, encoded, struct {
                         fn run(source: *const Encoded, env: *const DecodeR) outcomes.Exit(Decoded, Issue) {
-                            const copy = source.clone() catch return .{ .die = outcomes.Defect.out_of_memory };
+                            const copy = source.clone() catch return .{ .die = outcomes.Defect.out_of_memory("typed_outcome_codec clone failed") };
                             return self.decodeDirect(env, copy);
                         }
                     }.run);

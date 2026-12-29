@@ -1,5 +1,5 @@
 //! Logical delivery, ownership and observer states are not interchangeable.
-const outcomes = @import("../outcome.zig");
+const outcomes = @import("../core/outcome.zig");
 
 /// Typed ownership conflict record; release owned state with `deinit`.
 pub const OwnershipConflict = struct { expected_generation: u64, actual_generation: u64 };

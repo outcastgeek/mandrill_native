@@ -1,8 +1,8 @@
 //! An RPC session is supplied by the application environment. The core
 //! protocol never constructs a socket, transport loop or execution engine.
 const std = @import("std");
-const outcomes = @import("../outcome.zig");
-const effects = @import("../effect.zig");
+const outcomes = @import("../core/outcome.zig");
+const effects = @import("../core/effect.zig");
 const envelope = @import("envelope.zig");
 
 /// Specialize the typed rpc error channel from its compile-time error type.

@@ -1,8 +1,9 @@
 //! Encoded unary dispatch is private to RPC. Public handlers remain typed;
 //! request and response codecs are selected with the operation at comptime.
 const std = @import("std");
-const outcomes = @import("../../outcome.zig");
-const effects = @import("../../effect.zig");
+const outcomes = @import("../../core/outcome.zig");
+const effects = @import("../../core/effect.zig");
+const diagnostics = @import("../../runtime/diagnostics.zig");
 const protocol = @import("../protocol.zig");
 const envelope = @import("../envelope.zig");
 const framing = @import("../framing.zig");
@@ -172,8 +173,8 @@ pub fn UnaryRoute(
     const Request = Op.Request;
     comptime {
         if (!@hasDecl(Op, "Success")) @compileError("encoded unary route requires a unary operation");
-        if (!@hasField(R, "allocator") or @FieldType(R, "allocator") != std.mem.Allocator)
-            @compileError("encoded RPC route requires allocator in R");
+        if (@hasField(R, "allocator")) @compileError(diagnostics.allocator_removed);
+        if (!effects.hasMemoryCapability(R)) @compileError(diagnostics.memory_field);
     }
     return struct {
         const Self = @This();
@@ -205,16 +206,17 @@ pub fn UnaryRoute(
         fn pack(comptime kind: envelope.Kind, correlation: envelope.Correlation, payload: Bytes, env: *const R) Result {
             var owned = payload;
             defer owned.deinit();
+            const alloc = effects.resolveWorkAllocator(R, env, .{}) orelse return Result.die(outcomes.Defect.out_of_memory(diagnostics.missing_runtime_storage));
             const policy = select_policy(env);
-            const encoded = envelope.encode(env.allocator, .{ .version = operation.version, .kind = kind, .correlation = correlation, .operation = operation.name, .metadata = &.{}, .payload = owned.items }, policy.envelope_limits);
+            const encoded = envelope.encode(alloc, .{ .version = operation.version, .kind = kind, .correlation = correlation, .operation = operation.name, .metadata = &.{}, .payload = owned.items }, policy.envelope_limits);
             var body = switch (encoded) {
                 .success => |value| value,
                 .fail => |problem| return Result.fromOwnedOutcome(env, .{ .fail = .{ .protocol = problem } }),
-                else => return Result.fromOwnedOutcome(env, outcomes.mapError(Failure, outcomes.castFailure(Bytes, encoded), env.allocator, protocolFailure)),
+                else => return Result.fromOwnedOutcome(env, outcomes.mapError(Failure, outcomes.castFailure(Bytes, encoded), alloc, protocolFailure)),
             };
             defer body.deinit();
-            const framed = framing.encodeOne(env, body.items, policy.frame_limits);
-            return Result.fromOwnedOutcome(env, outcomes.mapError(Failure, framed, env.allocator, protocolFailure));
+            const framed = framing.encodeOne(alloc, body.items, policy.frame_limits);
+            return Result.fromOwnedOutcome(env, outcomes.mapError(Failure, framed, alloc, protocolFailure));
         }
 
         fn encodeValue(
@@ -225,8 +227,9 @@ pub fn UnaryRoute(
             value: T,
             env: *const R,
         ) Result {
-            const capture = ResponseValue(T).init(env.allocator, correlation, value) catch
-                return Result.die(outcomes.Defect.out_of_memory);
+            const alloc = effects.resolveWorkAllocator(R, env, .{}) orelse return Result.die(outcomes.Defect.out_of_memory(diagnostics.missing_runtime_storage));
+            const capture = ResponseValue(T).init(alloc, correlation, value) catch
+                return Result.die(outcomes.Defect.out_of_memory(diagnostics.allocation_failed));
             var encoded = codec.encode(capture.value);
             var mapped = encoded.mapErrorOwned(env, serialization);
             return mapped.flatMapCapturedOwned(env, Bytes, capture, struct {
@@ -237,31 +240,34 @@ pub fn UnaryRoute(
         }
 
         fn encodeDefect(correlation: envelope.Correlation, defect: outcomes.Defect, env: *const R) Result {
+            const alloc = effects.resolveWorkAllocator(R, env, .{}) orelse return Result.die(outcomes.Defect.out_of_memory(diagnostics.missing_runtime_storage));
             const policy = select_policy(env);
-            const payload = defect_wire.encode(env, defect, policy.envelope_limits.max_payload_bytes);
+            const payload = defect_wire.encode(alloc, defect, policy.envelope_limits.max_payload_bytes);
             return switch (payload) {
                 .success => |bytes| pack(.response_defect, correlation, bytes, env),
                 .fail => |problem| Result.fromOwnedOutcome(env, .{ .fail = .{ .protocol = problem } }),
-                else => Result.fromOwnedOutcome(env, outcomes.mapError(Failure, outcomes.castFailure(Bytes, payload), env.allocator, protocolFailure)),
+                else => Result.fromOwnedOutcome(env, outcomes.mapError(Failure, outcomes.castFailure(Bytes, payload), alloc, protocolFailure)),
             };
         }
 
         fn afterHandler(owner: *const RequestOwner, outcome: outcomes.Exit(Success, DomainError), env: *const R) Result {
+            const alloc = effects.resolveWorkAllocator(R, env, .{}) orelse return Result.die(outcomes.Defect.out_of_memory(diagnostics.missing_runtime_storage));
             const correlation = owner.inner.context.correlation.?;
             return switch (outcome) {
                 .success => |value| encodeValue(Success, success_wire, .response, correlation, value, env),
                 .fail => |problem| encodeValue(DomainError, failure_wire, .response_failure, correlation, problem, env),
                 .die => |defect| encodeDefect(correlation, defect, env),
-                .interrupted => pack(.response_interrupted, correlation, .{ .items = env.allocator.alloc(u8, 0) catch return Result.die(outcomes.Defect.out_of_memory), .allocator = env.allocator }, env),
+                .interrupted => pack(.response_interrupted, correlation, .{ .items = alloc.alloc(u8, 0) catch return Result.die(outcomes.Defect.out_of_memory(diagnostics.allocation_failed)), .allocator = alloc }, env),
                 .finalization_failed => |details| blk: {
                     var abandoned: outcomes.Exit(Success, DomainError) = .{ .finalization_failed = details };
                     abandoned.deinit();
-                    break :blk encodeDefect(correlation, .{ .kind = .explicit, .message = @import("../../internal/diagnostics.zig").rpc_handler_finalization_failed }, env);
+                    break :blk encodeDefect(correlation, .{ .kind = .explicit, .message = "RPC handler finalization failed" }, env);
                 },
             };
         }
 
         fn afterDecode(message: *const MessageOwner, request: Request, env: *const R) Result {
+            const alloc = effects.resolveWorkAllocator(R, env, .{}) orelse return Result.die(outcomes.Defect.out_of_memory(diagnostics.missing_runtime_storage));
             var owned_request = request;
             const expected_key = switch (operation.key(&owned_request)) {
                 .ok => |key| key,
@@ -285,8 +291,8 @@ pub fn UnaryRoute(
                 outcomes.discardPayload(&owned_request);
                 return Result.fromOwnedOutcome(env, .{ .fail = .{ .protocol = .invalid_idempotency_key } });
             }
-            const capture = RequestOwner.init(env.allocator, owned_request, message.value) catch
-                return Result.die(outcomes.Defect.out_of_memory);
+            const capture = RequestOwner.init(alloc, owned_request, message.value) catch
+                return Result.die(outcomes.Defect.out_of_memory(diagnostics.allocation_failed));
             var invoked = handler.invokeWith(&capture.inner.context, &capture.inner.request, env);
             var exited = invoked.materializeOwned(env);
             var mapped = exited.mapErrorOwned(env, impossibleHandlerFailure);
@@ -303,6 +309,10 @@ pub fn UnaryRoute(
         /// Returns (`Result`): The typed operation result or description selected by this API.
         pub fn serve(message: envelope.Envelope, env: *const R) Result {
             var owned = message;
+            const alloc = effects.resolveWorkAllocator(R, env, .{}) orelse {
+                owned.deinit();
+                return Result.die(outcomes.Defect.out_of_memory(diagnostics.missing_runtime_storage));
+            };
             const policy = select_policy(env);
             if (!policy.valid() or owned.kind != .request or owned.version != operation.version or
                 !std.mem.eql(u8, owned.operation.items, operation.name))
@@ -310,7 +320,7 @@ pub fn UnaryRoute(
                 owned.deinit();
                 return Result.fromOwnedOutcome(env, .{ .fail = .{ .protocol = .malformed_envelope } });
             }
-            const capture = MessageOwner.init(env.allocator, owned) catch return Result.die(outcomes.Defect.out_of_memory);
+            const capture = MessageOwner.init(alloc, owned) catch return Result.die(outcomes.Defect.out_of_memory(diagnostics.allocation_failed));
             var decoded = request_wire.decode(&capture.value.payload);
             var mapped = decoded.mapErrorOwned(env, serialization);
             return mapped.flatMapCapturedOwned(env, Bytes, capture, afterDecode);
@@ -323,17 +333,18 @@ pub fn UnaryRoute(
         ///   capabilities.
         /// Returns (`Result`): The typed operation result or description selected by this API.
         pub fn serveFrame(frame: []const u8, env: *const R) Result {
+            const alloc = effects.resolveWorkAllocator(R, env, .{}) orelse return Result.die(outcomes.Defect.out_of_memory(diagnostics.missing_runtime_storage));
             const policy = select_policy(env);
             if (!policy.valid()) return Result.fromOwnedOutcome(env, .{ .fail = .{ .protocol = .malformed_envelope } });
             const encoded = switch (framing.inspectOne(frame, policy.frame_limits)) {
                 .ok => |body| body,
                 .err => |problem| return Result.fromOwnedOutcome(env, .{ .fail = .{ .protocol = problem } }),
             };
-            const decoded = envelope.decode(env.allocator, encoded, policy.envelope_limits);
+            const decoded = envelope.decode(alloc, encoded, policy.envelope_limits);
             return switch (decoded) {
                 .success => |message| serve(message, env),
                 .fail => |problem| Result.fromOwnedOutcome(env, .{ .fail = .{ .protocol = problem } }),
-                else => Result.fromOwnedOutcome(env, outcomes.mapError(Failure, outcomes.castFailure(Bytes, decoded), env.allocator, protocolFailure)),
+                else => Result.fromOwnedOutcome(env, outcomes.mapError(Failure, outcomes.castFailure(Bytes, decoded), alloc, protocolFailure)),
             };
         }
     };
@@ -418,17 +429,18 @@ pub fn EncodedProtocol(
         ///   capabilities.
         /// Returns (`Result`): The typed operation result or description selected by this API.
         pub fn serveFrame(frame: []const u8, env: *const R) Result {
+            const alloc = effects.resolveWorkAllocator(R, env, .{}) orelse return Result.die(outcomes.Defect.out_of_memory(diagnostics.missing_runtime_storage));
             const policy = select_policy(env);
             if (!policy.valid()) return Result.fromOwnedOutcome(env, .{ .fail = .{ .session = .invalid_configuration } });
             const encoded = switch (framing.inspectOne(frame, policy.frame_limits)) {
                 .ok => |body| body,
                 .err => |problem| return Result.fromOwnedOutcome(env, .{ .fail = .{ .protocol = problem } }),
             };
-            const decoded = envelope.decode(env.allocator, encoded, policy.envelope_limits);
+            const decoded = envelope.decode(alloc, encoded, policy.envelope_limits);
             return switch (decoded) {
                 .success => |message| serve(message, env),
                 .fail => |problem| Result.fromOwnedOutcome(env, .{ .fail = .{ .protocol = problem } }),
-                else => Result.fromOwnedOutcome(env, outcomes.mapError(Failure, outcomes.castFailure(Bytes, decoded), env.allocator, protocolFailure)),
+                else => Result.fromOwnedOutcome(env, outcomes.mapError(Failure, outcomes.castFailure(Bytes, decoded), alloc, protocolFailure)),
             };
         }
     };

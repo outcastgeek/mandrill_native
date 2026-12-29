@@ -10,7 +10,7 @@ const Callbacks = struct {
         return .{ .success = 7 };
     }
     fn encode(_: *const Cfg, _: *const u32, _: *const W) fx.Effect(u16, E, W) {
-        return fx.Effect(u16, E, W).die(fx.Defect.init("explicit codec test"));
+        return fx.Effect(u16, E, W).die(fx.Defect.init(.explicit, "explicit codec test"));
     }
 };
 pub fn main() void {

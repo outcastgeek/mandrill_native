@@ -1,7 +1,8 @@
 //! Transport-neutral, length-prefixed RPC framing. The caller chooses both
 //! limits; this module never creates a socket, listener or execution runtime.
 const std = @import("std");
-const outcomes = @import("../outcome.zig");
+const outcomes = @import("../core/outcome.zig");
+const diagnostics = @import("../runtime/diagnostics.zig");
 const Protocol = @import("rpc_error.zig").Protocol;
 
 /// FrameLength uses `u32` as its stable representation in this module.
@@ -76,39 +77,21 @@ pub fn inspectOne(bytes: []const u8, limits: Limits) outcomes.Result([]const u8,
     return .{ .ok = bytes[header_bytes..] };
 }
 
-/// Decode one length-framed RPC message.
-/// Parameters:
-/// - `env: anytype`: Borrowed caller environment supplying allocator, I/O, and selected capabilities.
-/// - `bytes: []const u8`: Borrowed input; keep its owner alive until the operation has copied or joined it.
-/// - `limits: Limits`: Caller-selected, validated behavior or resource bounds; no hidden default is
-///   installed.
-/// Returns (`outcomes.Exit(outcomes.OwnedSlice(u8), Protocol)`): Carries `outcomes.OwnedSlice(u8)` on `.success` or `Protocol` on `.fail`; `.die`, `.interrupt`, and `.cleanup` preserve other terminal causes.
-pub fn decodeOne(env: anytype, bytes: []const u8, limits: Limits) outcomes.Exit(outcomes.OwnedSlice(u8), Protocol) {
-    const R = @typeInfo(@TypeOf(env)).pointer.child;
-    if (!@hasField(R, "allocator") or @FieldType(R, "allocator") != std.mem.Allocator)
-        @compileError("RPC frame decoding requires R.allocator");
+/// Decode one length-framed RPC message using an explicit regional allocator (drawn from `R.memory`).
+pub fn decodeOne(allocator: std.mem.Allocator, bytes: []const u8, limits: Limits) outcomes.Exit(outcomes.OwnedSlice(u8), Protocol) {
     const payload_view = switch (inspectOne(bytes, limits)) {
         .ok => |value| value,
         .err => |problem| return .{ .fail = problem },
     };
-    const payload = env.allocator.dupe(u8, payload_view) catch return .{ .die = outcomes.Defect.out_of_memory };
-    return .{ .success = .{ .items = payload, .allocator = env.allocator } };
+    const payload = allocator.dupe(u8, payload_view) catch return .{ .die = outcomes.Defect.out_of_memory(diagnostics.allocation_failed) };
+    return .{ .success = .{ .items = payload, .allocator = allocator } };
 }
 
-/// Encode one framed record using the selected codec.
-/// Parameters:
-/// - `env: anytype`: Borrowed caller environment supplying allocator, I/O, and selected capabilities.
-/// - `payload: []const u8`: Borrowed input; keep its owner alive until the operation has copied or joined it.
-/// - `limits: Limits`: Caller-selected, validated behavior or resource bounds; no hidden default is
-///   installed.
-/// Returns (`outcomes.Exit(outcomes.OwnedSlice(u8), Protocol)`): Carries `outcomes.OwnedSlice(u8)` on `.success` or `Protocol` on `.fail`; `.die`, `.interrupt`, and `.cleanup` preserve other terminal causes.
-pub fn encodeOne(env: anytype, payload: []const u8, limits: Limits) outcomes.Exit(outcomes.OwnedSlice(u8), Protocol) {
-    const R = @typeInfo(@TypeOf(env)).pointer.child;
-    if (!@hasField(R, "allocator") or @FieldType(R, "allocator") != std.mem.Allocator)
-        @compileError("RPC frame encoding requires R.allocator");
+/// Encode one framed record using an explicit regional allocator (drawn from `R.memory`).
+pub fn encodeOne(allocator: std.mem.Allocator, payload: []const u8, limits: Limits) outcomes.Exit(outcomes.OwnedSlice(u8), Protocol) {
     if (!limits.valid() or payload.len > limits.max_frame_bytes) return .{ .fail = .frame_too_large };
     const total = std.math.add(usize, header_bytes, payload.len) catch return .{ .fail = .frame_too_large };
-    const frame = env.allocator.alloc(u8, total) catch return .{ .die = outcomes.Defect.out_of_memory };
+    const frame = allocator.alloc(u8, total) catch return .{ .die = outcomes.Defect.out_of_memory(diagnostics.allocation_failed) };
     var remaining: FrameLength = @intCast(payload.len);
     var index = header_bytes;
     while (index > 0) {
@@ -117,7 +100,7 @@ pub fn encodeOne(env: anytype, payload: []const u8, limits: Limits) outcomes.Exi
         remaining >>= @bitSizeOf(u8);
     }
     std.mem.copyForwards(u8, frame[header_bytes..], payload);
-    return .{ .success = .{ .items = frame, .allocator = env.allocator } };
+    return .{ .success = .{ .items = frame, .allocator = allocator } };
 }
 
 /// Incremental frame parser retaining buffered bytes until an entire length-prefixed frame is available.
@@ -129,21 +112,13 @@ pub const Framer = struct {
     limits: Limits,
     buffer: std.array_list.Managed(u8),
 
-    /// Create a bounded frame parser using the caller allocator and configured limits.
-    /// Parameters:
-    /// - `env: anytype`: Borrowed caller environment supplying allocator, I/O, and selected capabilities.
-    /// - `limits: Limits`: Caller-selected, validated behavior or resource bounds; no hidden default is
-    ///   installed.
-    /// Returns (`outcomes.Exit(Framer, Protocol)`): Carries `Framer` on `.success` or `Protocol` on `.fail`; `.die`, `.interrupt`, and `.cleanup` preserve other terminal causes.
-    pub fn init(env: anytype, limits: Limits) outcomes.Exit(Framer, Protocol) {
-        const R = @typeInfo(@TypeOf(env)).pointer.child;
-        if (R == void or !@hasField(R, "allocator") or @FieldType(R, "allocator") != std.mem.Allocator)
-            @compileError("RPC framing requires the caller allocator in R");
+    /// Create a bounded frame parser using an explicit regional allocator (drawn from `R.memory`).
+    pub fn init(allocator: std.mem.Allocator, limits: Limits) outcomes.Exit(Framer, Protocol) {
         if (!limits.valid()) return .{ .fail = .frame_too_large };
         return .{ .success = .{
-            .allocator = env.allocator,
+            .allocator = allocator,
             .limits = limits,
-            .buffer = std.array_list.Managed(u8).init(env.allocator),
+            .buffer = std.array_list.Managed(u8).init(allocator),
         } };
     }
 
@@ -180,7 +155,7 @@ pub const Framer = struct {
     pub fn encode(self: *const Framer, payload: []const u8) outcomes.Exit(outcomes.OwnedSlice(u8), Protocol) {
         if (payload.len > self.limits.max_frame_bytes) return .{ .fail = .frame_too_large };
         const total = std.math.add(usize, header_bytes, payload.len) catch return .{ .fail = .frame_too_large };
-        const result = self.allocator.alloc(u8, total) catch return .{ .die = outcomes.Defect.out_of_memory };
+        const result = self.allocator.alloc(u8, total) catch return .{ .die = outcomes.Defect.out_of_memory(diagnostics.allocation_failed) };
         var remaining: FrameLength = @intCast(payload.len);
         var index = header_bytes;
         while (index > 0) {
@@ -203,7 +178,7 @@ pub const Framer = struct {
     pub fn feed(self: *Framer, chunk: []const u8) outcomes.Exit(void, Protocol) {
         const length = std.math.add(usize, self.buffer.items.len, chunk.len) catch return .{ .fail = .frame_too_large };
         if (length > self.limits.max_buffered_bytes) return .{ .fail = .frame_too_large };
-        self.buffer.appendSlice(chunk) catch return .{ .die = outcomes.Defect.out_of_memory };
+        self.buffer.appendSlice(chunk) catch return .{ .die = outcomes.Defect.out_of_memory(diagnostics.allocation_failed) };
         return .{ .success = {} };
     }
 
@@ -221,7 +196,7 @@ pub const Framer = struct {
         if (payload_length > self.limits.max_frame_bytes) return .{ .fail = .frame_too_large };
         const total = std.math.add(usize, header_bytes, payload_length) catch return .{ .fail = .frame_too_large };
         if (self.buffer.items.len < total) return .{ .success = .need_more };
-        const frame = self.allocator.dupe(u8, self.buffer.items[header_bytes..total]) catch return .{ .die = outcomes.Defect.out_of_memory };
+        const frame = self.allocator.dupe(u8, self.buffer.items[header_bytes..total]) catch return .{ .die = outcomes.Defect.out_of_memory(diagnostics.allocation_failed) };
         const leftover = self.buffer.items.len - total;
         std.mem.copyForwards(u8, self.buffer.items[0..leftover], self.buffer.items[total..]);
         self.buffer.shrinkRetainingCapacity(leftover);

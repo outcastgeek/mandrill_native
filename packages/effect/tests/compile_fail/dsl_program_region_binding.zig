@@ -1,21 +1,24 @@
-const std = @import("std");
 const fx = @import("effect");
 const p = fx.dsl.program;
 const E = enum { expected };
-const R = struct { allocator: std.mem.Allocator, io: std.Io };
-const P = fx.Effect(u32, E, R);
-fn first(_: *const R) P {
-    return P.succeed(1);
+const R = void;
+fn inside(_: anytype) u32 {
+    return 1;
 }
-fn next(value: *const u32, _: *const R) P {
-    return P.succeed(value.* + 1);
+const Nested = p.compile(void, E, R, .{
+    p.native("inside", .{ .run = inside }),
+});
+fn runNested(_: anytype) fx.Effect(u32, E, R) {
+    const empty: void = {};
+    return Nested.toEffect(&empty);
 }
-fn always(_: *const R) bool {
-    return true;
+fn readInside(ctx: anytype) u32 {
+    return ctx.inside + 1;
 }
-fn nested(_: *const R) P {
-    return p.build(E, R, .{p.binding("inside", .{}, first)});
-}
+const Outer = p.compile(void, E, R, .{
+    p.effect("nested", .{ .run = runNested }),
+    p.native("answer", .{ .run = readInside }),
+});
 pub fn main() void {
-    _ = p.build(E, R, .{ p.binding("nested", .{}, nested), p.binding("answer", .{"inside"}, next) });
+    _ = Outer;
 }

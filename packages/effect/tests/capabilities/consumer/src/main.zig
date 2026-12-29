@@ -1,15 +1,27 @@
 //! Independent public-module consumer for native typed contracts.
 const std = @import("std");
 const fx = @import("effect");
+const rpc_dsl = @import("rpc_dsl.zig");
+
+const control_id = rpc_dsl.control_id;
+const meta_region = rpc_dsl.meta_region;
+const work_region = rpc_dsl.work_region;
+const cleanup_region = rpc_dsl.cleanup_region;
+const io_plan = rpc_dsl.io_plan;
+const ConsumerIo = rpc_dsl.ConsumerIo;
+const workAlloc = rpc_dsl.workAlloc;
+const cleanupAlloc = rpc_dsl.cleanupAlloc;
 
 const Env = struct {
-    allocator: std.mem.Allocator,
-    io: std.Io,
+    memory: fx.memory.Memory,
+    work_region: fx.memory.RegionId,
+    cleanup_region: fx.memory.RegionId,
+    io: ConsumerIo,
     value: u8,
     instant: fx.WallInstant,
     store: ?*const fx.KeyValueStore(@This(), void) = null,
     transaction: ?*fx.MemoryTransaction(u8) = null,
-    atom_registry: ?*fx.AtomRegistry = null,
+    atom_registry: ?*fx.AtomRegistry(control_id) = null,
     atom_key: []const u8 = "",
     event_journal: ?*const fx.EventJournal(@This(), void) = null,
     event_id: []const u8 = "",
@@ -73,9 +85,10 @@ fn encodeEventPayload(codec: *const @TypeOf(EventValueCodec), value: *const u8, 
         .ok => |byte| byte,
         .err => |problem| return Out.fromOwnedOutcome(env, .{ .fail = problem }),
     };
-    const bytes = env.allocator.alloc(u8, @sizeOf(u8)) catch return Out.die(fx.Defect.out_of_memory);
+    const alloc = workAlloc(env);
+    const bytes = alloc.alloc(u8, @sizeOf(u8)) catch return Out.die(fx.Defect.out_of_memory("event payload allocation failed"));
     bytes[0] = encoded;
-    return Out.fromOwnedSuccess(env, .{ .items = bytes, .allocator = env.allocator });
+    return Out.fromOwnedSuccess(env, .{ .items = bytes, .allocator = alloc });
 }
 const CompletedEvent = fx.EventBuilder.event("consumer.created", 1)
     .payload(EventValueCodec)
@@ -157,8 +170,10 @@ const GroupedRequest = struct {
     pub const DomainError = void;
 };
 const ResolverEnv = struct {
-    allocator: std.mem.Allocator,
-    io: std.Io,
+    memory: fx.memory.Memory,
+    work_region: fx.memory.RegionId,
+    cleanup_region: fx.memory.RegionId,
+    io: ConsumerIo,
     resolver: *const fx.RequestResolver(GroupedRequest, @This(), void),
     jobs: []const fx.RequestResolver(GroupedRequest, @This(), void).Job,
     calls: *usize,
@@ -183,10 +198,11 @@ const ResolverFixture = struct {
                 current.calls.* += 1;
                 const first_group = selected_jobs.*[0].input.group;
                 for (selected_jobs.*) |job| std.debug.assert(std.mem.eql(u8, first_group, job.input.group));
-                const results = current.allocator.alloc(GroupedResolver.ItemExit, selected_jobs.len) catch
-                    return .{ .die = fx.Defect.out_of_memory };
+                const alloc = workAlloc(current);
+                const results = alloc.alloc(GroupedResolver.ItemExit, selected_jobs.len) catch
+                    return .{ .die = fx.Defect.out_of_memory("resolver batch allocation failed") };
                 for (selected_jobs.*, results) |job, *result| result.* = .{ .success = job.input.value };
-                return .{ .success = .{ .items = results, .allocator = current.allocator } };
+                return .{ .success = .{ .items = results, .allocator = alloc } };
             }
         }.run);
     }
@@ -194,8 +210,10 @@ const ResolverFixture = struct {
 
 const TxSubscription = fx.TransactionSubscriptionRef(u8);
 const TxEnv = struct {
-    allocator: std.mem.Allocator,
-    io: std.Io,
+    memory: fx.memory.Memory,
+    work_region: fx.memory.RegionId,
+    cleanup_region: fx.memory.RegionId,
+    io: ConsumerIo,
     domain: *fx.TransactionDomain,
     capture: *const TxSubscription.AwaitCapture,
 };
@@ -215,8 +233,15 @@ const TxFixture = struct {
     }
 };
 
-fn exerciseCommittedStream(allocator: std.mem.Allocator, io: std.Io) void {
-    var tx_env: TxEnv = .{ .allocator = allocator, .io = io, .domain = undefined, .capture = undefined };
+fn exerciseCommittedStream(memory: fx.memory.Memory, io_topo: ConsumerIo) void {
+    var tx_env: TxEnv = .{
+        .memory = memory,
+        .work_region = work_region,
+        .cleanup_region = cleanup_region,
+        .io = io_topo,
+        .domain = undefined,
+        .capture = undefined,
+    };
     var domain = fx.TransactionDomain.init(&tx_env);
     defer domain.deinit();
     tx_env.domain = &domain;
@@ -230,19 +255,19 @@ fn exerciseCommittedStream(allocator: std.mem.Allocator, io: std.Io) void {
     std.debug.assert(updated == .success and updated.success == 2);
 
     const Failure = fx.TransactionError(void);
-    var scope = fx.Scope(Failure).init(&tx_env);
+    var scope = fx.Scope(Failure, control_id).init(cleanupAlloc(&tx_env), io_topo.controlIo());
     const stream = comptime fx.TransactionChangesAfter(u8, TxEnv, TxFixture.capture, TxFixture.domain);
-    var opened = fx.run(&tx_env, stream.open(&scope));
+    var opened = fx.run(&tx_env, stream.open());
     std.debug.assert(opened == .success);
-    var observed = fx.run(&tx_env, opened.success.pull.borrow());
-    std.debug.assert(observed == .success and observed.success == .items);
-    std.debug.assert(observed.success.items.values.len == 1);
-    std.debug.assert(observed.success.items.values[0].value == 2 and observed.success.items.values[0].version == 1);
+    var observed = fx.run(&tx_env, opened.success.pull());
+    std.debug.assert(observed == .success and !observed.success.isEnd());
+    const observed_items = observed.success.slice();
+    std.debug.assert(observed_items.len == 1);
+    std.debug.assert(observed_items[0].value == 2 and observed_items[0].version == 1);
     observed.deinit();
     opened.deinit();
-    var closed = fx.run(&tx_env, fx.Effect(void, Failure, TxEnv).closeScope(&scope));
-    std.debug.assert(closed == .success);
-    closed.deinit();
+    var cleanup_buf = fx.CleanupBuffer(Failure, 8).init();
+    scope.drainIntoBuffer(8, &cleanup_buf);
     scope.deinit();
 }
 
@@ -265,17 +290,19 @@ fn expiry(_: *const Env) fx.Deadline {
     return .never;
 }
 fn encodeByte(value: *const u8, env: *const Env) fx.Exit(fx.OwnedSlice(u8), fx.SchemaIssue.Issue) {
-    const bytes = env.allocator.alloc(u8, @sizeOf(u8)) catch return .{ .die = fx.Defect.out_of_memory };
+    const alloc = workAlloc(env);
+    const bytes = alloc.alloc(u8, @sizeOf(u8)) catch return .{ .die = fx.Defect.out_of_memory("byte encode allocation failed") };
     bytes[0] = value.*;
-    return .{ .success = .{ .items = bytes, .allocator = env.allocator } };
+    return .{ .success = .{ .items = bytes, .allocator = alloc } };
 }
 fn decodeByte(bytes: []const u8, _: *const Env) fx.Exit(u8, fx.SchemaIssue.Issue) {
     if (bytes.len != @sizeOf(u8)) return .{ .fail = fx.SchemaIssue.Issue.pure(.decode, .invalid_value) };
     return .{ .success = bytes[0] };
 }
 fn encodeVoid(_: *const void, env: *const Env) fx.Exit(fx.OwnedSlice(u8), fx.SchemaIssue.Issue) {
-    const bytes = env.allocator.alloc(u8, 0) catch return .{ .die = fx.Defect.out_of_memory };
-    return .{ .success = .{ .items = bytes, .allocator = env.allocator } };
+    const alloc = workAlloc(env);
+    const bytes = alloc.alloc(u8, 0) catch return .{ .die = fx.Defect.out_of_memory("void encode allocation failed") };
+    return .{ .success = .{ .items = bytes, .allocator = alloc } };
 }
 fn decodeVoid(bytes: []const u8, _: *const Env) fx.Exit(void, fx.SchemaIssue.Issue) {
     if (bytes.len != 0) return .{ .fail = fx.SchemaIssue.Issue.pure(.decode, .invalid_value) };
@@ -322,10 +349,7 @@ fn decodeClusterExit(bytes: []const u8, env: *const Env) fx.Exit(fx.Exit(u8, voi
         .success => |value| blk: {
             var owned = value;
             defer owned.deinit();
-            const copy = owned.value.clone();
-            if (copy == .die and copy.die.kind == .out_of_memory and
-                !(owned.value == .die and owned.value.die.kind == .out_of_memory))
-                break :blk .{ .die = fx.Defect.out_of_memory };
+            const copy = owned.value.clone() catch break :blk .{ .die = fx.Defect.out_of_memory("cluster exit clone failed") };
             break :blk .{ .success = copy };
         },
         else => issueFailure(fx.Exit(u8, void), decoded),
@@ -349,7 +373,7 @@ fn clusterHandler(claim: *const fx.ClusterClaimedMessage, _: *const Env) fx.Effe
 fn transaction(env: *const Env) *fx.MemoryTransaction(u8) {
     return env.transaction.?;
 }
-fn registry(env: *const Env) *fx.AtomRegistry {
+fn registry(env: *const Env) *fx.AtomRegistry(control_id) {
     return env.atom_registry.?;
 }
 fn atomKey(env: *const Env) []const u8 {
@@ -381,7 +405,7 @@ fn emptyBuiltStream(_: *const i64, _: *const Env) fx.Stream(BuiltStreaming.Opera
     const Event = BuiltStreaming.OperationType.Event;
     const Pull = fx.Effect(fx.Chunk(Event), void, Env);
     const Unit = fx.Effect(void, void, Env);
-    return comptime fx.Stream(Event, void, Env).fromPull(Unit.succeed({}), struct {
+    return comptime fx.Stream(Event, void, Env).fromManagedPull(Unit.succeed({}), struct {
         fn next(_: void) Pull {
             return Pull.fromOutcome(struct {
                 fn end(_: *const Env) fx.Exit(fx.Chunk(Event), void) {
@@ -425,10 +449,48 @@ fn increment(cell: *const *Cell, journal: *fx.MemoryTransaction(u8).Journal) fx.
 
 pub fn main(init: std.process.Init) void {
     var checked = std.heap.SafeAllocator.init(init.gpa, .{});
-    // This defer runs after all program, provider and outcome owners below.
     defer std.debug.assert(checked.deinit() == 0);
-    const allocator = checked.allocator();
-    @import("rpc_dsl.zig").exercise(allocator, init.io);
+    const backing_alloc = checked.allocator();
+
+    const meta_bytes = comptime fx.memory.demand.partitionBytes(true, 3, &.{});
+    const work_bytes = comptime fx.memory.demand.partitionBytes(false, 3, &.{
+        fx.memory.AllocationSpec.of([64]u8, 4096),
+        fx.io.PreparingIo(1, io_plan).headerAllocationSpec(),
+        fx.io.PreparingIo(1, io_plan).taskPoolAllocationSpec(control_id),
+    });
+    const cleanup_bytes = comptime fx.memory.demand.partitionBytes(false, 3, &.{
+        fx.memory.AllocationSpec.of([64]u8, 512),
+    });
+    const total_bytes = comptime fx.memory.demand.sumBytes(&.{ meta_bytes, work_bytes, cleanup_bytes });
+
+    const mem_plan = comptime fx.memory.comptimePlan(3, .{
+        .total = fx.memory.Bytes.new(total_bytes),
+        .alignment = 64,
+        .policy = .bounded_allocation,
+        .metadata_region = meta_region,
+        .partitions = .{
+            .{ .id = meta_region, .capacity = fx.memory.Bytes.new(meta_bytes) },
+            .{ .id = work_region, .capacity = fx.memory.Bytes.new(work_bytes) },
+            .{ .id = cleanup_region, .capacity = fx.memory.Bytes.new(cleanup_bytes) },
+        },
+    });
+
+    const backing = backing_alloc.alignedAlloc(u8, .fromByteUnits(64), total_bytes) catch @panic("consumer backing allocation failed");
+    defer backing_alloc.free(backing);
+
+    var prep_mem = fx.memory.PreparingMemory.prepareBorrowed(3, mem_plan, backing) catch @panic("PreparingMemory failed");
+    var prep_io = fx.io.PreparingIo(1, io_plan).prepare(&prep_mem, fx.io.CustomIoBinding{
+        .id = control_id,
+        .io = init.io,
+    }) catch @panic("PreparingIo failed");
+    var io_topo = prep_io.seal();
+    defer io_topo.deinit();
+    var mem = prep_mem.seal();
+    defer mem.release();
+
+    const allocator = mem.allocator(work_region) catch @panic("consumer work allocator failed");
+
+    rpc_dsl.exercise(mem, io_topo);
     _ = ConsumerRecordSchema.encodedNode();
     const event_resolution = EventGroup.resolve("consumer.created", 1);
     std.debug.assert(event_resolution == .ok and event_resolution.ok == 0);
@@ -436,8 +498,16 @@ pub fn main(init: std.process.Init) void {
     std.debug.assert(entity_resolution == .ok and entity_resolution.ok == 0);
     std.debug.assert(WorkflowRegistry.resolve("consumer.workflow", 1).? == 0);
     std.debug.assert(ActivityRegistry.resolve("consumer.activity", 1).? == 0);
-    exerciseCommittedStream(allocator, init.io);
-    var env: Env = .{ .allocator = allocator, .io = init.io, .value = 7, .instant = .{ .unix_nanoseconds = 0 } };
+    exerciseCommittedStream(mem, io_topo);
+
+    var env: Env = .{
+        .memory = mem,
+        .work_region = work_region,
+        .cleanup_region = cleanup_region,
+        .io = io_topo,
+        .value = 7,
+        .instant = .{ .unix_nanoseconds = 0 },
+    };
     exerciseReferenceUpdate(&env);
     const integer_codec = comptime fx.IntegerCodec(i16);
     const option_codec = comptime fx.OptionCodec.option(integer_codec);
@@ -488,15 +558,15 @@ pub fn main(init: std.process.Init) void {
     defer result.deinit();
     std.debug.assert(result == .success and result.success == env.value);
 
-    var group_a = fx.PrimaryKey.encodeDirect(&env, "consumer-group", &.{.{ .text = "a" }});
+    var group_a = fx.PrimaryKey.encodeDirect(allocator, "consumer-group", &.{.{ .text = "a" }});
     defer group_a.deinit();
-    var group_b = fx.PrimaryKey.encodeDirect(&env, "consumer-group", &.{.{ .text = "b" }});
+    var group_b = fx.PrimaryKey.encodeDirect(allocator, "consumer-group", &.{.{ .text = "b" }});
     defer group_b.deinit();
-    var request_a = fx.PrimaryKey.encodeDirect(&env, "consumer-request", &.{.{ .text = "a" }});
+    var request_a = fx.PrimaryKey.encodeDirect(allocator, "consumer-request", &.{.{ .text = "a" }});
     defer request_a.deinit();
-    var request_b = fx.PrimaryKey.encodeDirect(&env, "consumer-request", &.{.{ .text = "b" }});
+    var request_b = fx.PrimaryKey.encodeDirect(allocator, "consumer-request", &.{.{ .text = "b" }});
     defer request_b.deinit();
-    var request_c = fx.PrimaryKey.encodeDirect(&env, "consumer-request", &.{.{ .text = "c" }});
+    var request_c = fx.PrimaryKey.encodeDirect(allocator, "consumer-request", &.{.{ .text = "c" }});
     defer request_c.deinit();
     std.debug.assert(group_a == .success and group_b == .success and request_a == .success and request_b == .success and request_c == .success);
     const resolver_inputs = [_]GroupedRequest.Input{
@@ -511,7 +581,15 @@ pub fn main(init: std.process.Init) void {
     };
     const grouped_provider = GroupedResolver.fromProvider(null, &.{ .resolve_batch = ResolverFixture.resolve });
     var grouped_calls: usize = 0;
-    const resolver_env: ResolverEnv = .{ .allocator = allocator, .io = init.io, .resolver = &grouped_provider, .jobs = &resolver_jobs, .calls = &grouped_calls };
+    const resolver_env: ResolverEnv = .{
+        .memory = mem,
+        .work_region = work_region,
+        .cleanup_region = cleanup_region,
+        .io = io_topo,
+        .resolver = &grouped_provider,
+        .jobs = &resolver_jobs,
+        .calls = &grouped_calls,
+    };
     const grouped_program = GroupedResolver.resolveGrouped(ResolverFixture.selected, ResolverFixture.jobs, ResolverFixture.group);
     var grouped_result = fx.run(&resolver_env, grouped_program);
     defer grouped_result.deinit();
@@ -529,16 +607,16 @@ pub fn main(init: std.process.Init) void {
         .max_depth = 8,
     };
     const value: BinaryValue = .{ .answer = env.value, .valid = true };
-    var encoded = Binary.encode(&env, &value, limits);
+    var encoded = Binary.encode(allocator, &value, limits);
     defer encoded.deinit();
     std.debug.assert(encoded == .success);
-    var decoded = Binary.decode(&env, encoded.success.items, limits);
+    var decoded = Binary.decode(allocator, encoded.success.items, limits);
     defer decoded.deinit();
     std.debug.assert(decoded == .success and decoded.success.value.answer == env.value);
 
-    var memory = fx.MemoryPersistence(Env, now).init(&env);
-    defer memory.deinit();
-    var capability = memory.keyValue();
+    var kv_memory = fx.MemoryPersistence(Env, now).init(&env, allocator);
+    defer kv_memory.deinit();
+    var capability = kv_memory.keyValue();
     env.store = &capability;
     const Store = fx.KeyValueStore(Env, void);
     var written = fx.run(&env, Store.write(store, key, payload, expiry));
@@ -560,7 +638,7 @@ pub fn main(init: std.process.Init) void {
     std.debug.assert(committed == .success and committed.success == env.value + 1);
     std.debug.assert(cell.value == committed.success);
 
-    var identity = fx.PrimaryKey.encodeDirect(&env, "consumer-atom", &.{.{ .text = "value" }});
+    var identity = fx.PrimaryKey.encodeDirect(allocator, "consumer-atom", &.{.{ .text = "value" }});
     defer identity.deinit();
     std.debug.assert(identity == .success);
     env.atom_key = identity.success.items;
@@ -580,12 +658,21 @@ pub fn main(init: std.process.Init) void {
     defer persist_result.deinit();
     std.debug.assert(persist_result == .success and persist_result.success == .committed);
     var persist_read = persisted.read(&env);
-    defer persist_read.deinit();
-    var read_result = fx.run(&env, persist_read);
+    var read_summary = persist_read.mapOwned(&env, struct {
+        fn summarize(res: @TypeOf(persist_read).Success) struct { found: bool, ok: bool, val: u8 } {
+            var owned = res;
+            defer owned.deinit();
+            return switch (owned) {
+                .found => |f| .{ .found = true, .ok = f.value == .success, .val = if (f.value == .success) f.value.success else 0 },
+                else => .{ .found = false, .ok = false, .val = 0 },
+            };
+        }
+    }.summarize);
+    defer read_summary.deinit();
+    var read_result = fx.run(&env, read_summary);
     defer read_result.deinit();
-    std.debug.assert(read_result == .success and read_result.success == .found);
-    std.debug.assert(read_result.success.found.value == .success and read_result.success.found.value.success == env.value);
-    const opened = fx.AtomRegistry.create(&env, .{ .max_nodes = 8, .max_dependencies_per_node = 4 }, 8);
+    std.debug.assert(read_result == .success and read_result.success.found and read_result.success.ok and read_result.success.val == env.value);
+    const opened = fx.AtomRegistry(control_id).create(&env, .{ .max_nodes = 8, .max_dependencies_per_node = 4 }, 8, 8);
     const atom_registry = switch (opened) {
         .success => |created_registry| created_registry,
         else => unreachable,
@@ -597,20 +684,29 @@ pub fn main(init: std.process.Init) void {
         .dependsOn(&.{})
         .fromEffect(readAtom)
         .readOnly();
-    var registered = fx.run(&env, comptime atom.register(registry));
+    var reg_effect = comptime atom.register(registry);
+    var reg_ok = reg_effect.mapOwned(&env, struct {
+        fn check(update: @TypeOf(reg_effect).Success) bool {
+            var owned = update;
+            defer owned.deinit();
+            return true;
+        }
+    }.check);
+    defer reg_ok.deinit();
+    var registered = fx.run(&env, reg_ok);
     defer registered.deinit();
-    std.debug.assert(registered == .success);
+    std.debug.assert(registered == .success and registered.success);
     var observed = fx.run(&env, comptime atom.read());
     defer observed.deinit();
     std.debug.assert(observed == .success and observed.success == env.value);
 
-    var event_identity = fx.PrimaryKey.encodeDirect(&env, "consumer-event", &.{.{ .text = "created" }});
+    var event_identity = fx.PrimaryKey.encodeDirect(allocator, "consumer-event", &.{.{ .text = "created" }});
     defer event_identity.deinit();
     std.debug.assert(event_identity == .success);
     env.event_id = event_identity.success.items;
     const event_bytes = [_]u8{event_encoded.ok};
     env.event_payload = &event_bytes;
-    var event_memory = fx.MemoryEventJournal(Env).init(&env);
+    var event_memory = fx.MemoryEventJournal(Env).init(allocator, io_topo.controlIo());
     defer event_memory.deinit();
     const event_capability = event_memory.capability();
     env.event_journal = &event_capability;
@@ -631,7 +727,7 @@ pub fn main(init: std.process.Init) void {
     defer caught_up.deinit();
     std.debug.assert(caught_up == .success and caught_up.success.items.len == 1);
     std.debug.assert(caught_up.success.items[0].entries.items.len == 1);
-    var typed_event_identity = fx.PrimaryKey.encodeDirect(&env, "consumer-event", &.{.{ .text = "typed" }});
+    var typed_event_identity = fx.PrimaryKey.encodeDirect(allocator, "consumer-event", &.{.{ .text = "typed" }});
     defer typed_event_identity.deinit();
     std.debug.assert(typed_event_identity == .success);
     env.event_id = typed_event_identity.success.items;
@@ -640,7 +736,7 @@ pub fn main(init: std.process.Init) void {
     defer typed_appended.deinit();
     std.debug.assert(typed_appended == .success and typed_appended.success == .committed);
     std.debug.assert(typed_appended.success.committed.result == env.value);
-    var legacy_event_identity = fx.PrimaryKey.encodeDirect(&env, "consumer-event", &.{.{ .text = "legacy" }});
+    var legacy_event_identity = fx.PrimaryKey.encodeDirect(allocator, "consumer-event", &.{.{ .text = "legacy" }});
     defer legacy_event_identity.deinit();
     std.debug.assert(legacy_event_identity == .success);
     env.event_id = legacy_event_identity.success.items;
@@ -675,11 +771,11 @@ pub fn main(init: std.process.Init) void {
     var named_workflow = fx.run(&env, comptime NamedWorkflow.run(eventValue));
     std.debug.assert(named_workflow == .success and named_workflow.success == env.value);
     named_workflow.deinit();
-    var workflow_identity = fx.PrimaryKey.encodeDirect(&env, "consumer-workflow", &.{.{ .text = "run" }});
+    var workflow_identity = fx.PrimaryKey.encodeDirect(allocator, "consumer-workflow", &.{.{ .text = "run" }});
     defer workflow_identity.deinit();
     std.debug.assert(workflow_identity == .success);
     env.execution_key = workflow_identity.success.items;
-    var workflow_memory = fx.MemoryWorkflowEngine(Env, now).init(&env);
+    var workflow_memory = fx.MemoryWorkflowEngine(Env, now).init(allocator, io_topo.controlIo());
     defer workflow_memory.deinit();
     const workflow_capability = workflow_memory.capability();
     env.workflow_engine = &workflow_capability;
@@ -687,14 +783,23 @@ pub fn main(init: std.process.Init) void {
     var submitted = fx.run(&env, comptime Workflow.submit(workflowEngine, submission));
     defer submitted.deinit();
     std.debug.assert(submitted == .success and submitted.success == .accepted);
-    var workflow_state = fx.run(&env, comptime Workflow.poll(workflowEngine, execution));
+    var poll_eff = comptime Workflow.poll(workflowEngine, execution);
+    var is_queued = poll_eff.mapOwned(&env, struct {
+        fn check(st: @TypeOf(poll_eff).Success) bool {
+            var owned = st;
+            defer owned.deinit();
+            return owned == .queued;
+        }
+    }.check);
+    defer is_queued.deinit();
+    var workflow_state = fx.run(&env, is_queued);
     defer workflow_state.deinit();
-    std.debug.assert(workflow_state == .success and workflow_state.success == .queued);
+    std.debug.assert(workflow_state == .success and workflow_state.success);
     var activated = fx.run(&env, comptime Workflow.activate(workflowEngine, execution, workflowOwner, workflowActivationPolicy));
     defer activated.deinit();
     std.debug.assert(activated == .success and activated.success == .activated);
     env.workflow_activation = activated.success.activated.activation();
-    var activity_identity = fx.PrimaryKey.encodeDirect(&env, "consumer-activity", &.{.{ .text = "run" }});
+    var activity_identity = fx.PrimaryKey.encodeDirect(allocator, "consumer-activity", &.{.{ .text = "run" }});
     defer activity_identity.deinit();
     std.debug.assert(activity_identity == .success);
     env.workflow_activity = .{ .encoded = activity_identity.success.items, .attempt = 1 };
@@ -734,22 +839,34 @@ pub fn main(init: std.process.Init) void {
     var failed_saved = fx.run(&env, finish_failed);
     defer failed_saved.deinit();
     std.debug.assert(failed_saved == .success and failed_saved.success == .committed);
-    var failed_observation = fx.run(&env, comptime Workflow.poll(workflowEngine, execution));
+    var failed_poll = comptime Workflow.poll(workflowEngine, execution);
+    var failed_obs_eff = failed_poll.mapOwned(&env, struct {
+        fn extract(st: @TypeOf(failed_poll).Success) struct { ok: bool, revision: u64, items: ?fx.OwnedSlice(u8) } {
+            var owned = st;
+            defer owned.deinit();
+            return switch (owned) {
+                .completed => |cp| .{ .ok = true, .revision = cp.revision, .items = .{ .items = cp.allocator.dupe(u8, cp.items) catch @panic("clone failed"), .allocator = cp.allocator } },
+                else => .{ .ok = false, .revision = 0, .items = null },
+            };
+        }
+    }.extract);
+    defer failed_obs_eff.deinit();
+    var failed_observation = fx.run(&env, failed_obs_eff);
     defer failed_observation.deinit();
-    std.debug.assert(failed_observation == .success and failed_observation.success == .completed);
-    var typed_failure = decodeClusterExit(failed_observation.success.completed.items, &env);
+    std.debug.assert(failed_observation == .success and failed_observation.success.ok);
+    const observed_failure = failed_observation.success;
+    var typed_failure = decodeClusterExit(observed_failure.items.?.items, &env);
     defer typed_failure.deinit();
     std.debug.assert(typed_failure == .success and typed_failure.success == .fail);
     var plain_resume = fx.run(&env, comptime Workflow.resumeExecution(workflowEngine, execution));
     defer plain_resume.deinit();
     std.debug.assert(plain_resume == .success and plain_resume.success == .already_recorded);
-    const observed_failure = failed_observation.success.completed;
     var wrong_terminal = workflow_capability.vtable.resume_execution(workflow_capability.userdata, &env, .{ .execution = execution(&env), .expected_revision = observed_failure.revision, .expected_terminal_reply = "different" });
     defer wrong_terminal.deinit();
     var wrong_result = fx.run(&env, wrong_terminal);
     defer wrong_result.deinit();
     std.debug.assert(wrong_result == .success and wrong_result.success == .stale_revision);
-    var reset_failed = workflow_capability.vtable.resume_execution(workflow_capability.userdata, &env, .{ .execution = execution(&env), .expected_revision = observed_failure.revision, .expected_terminal_reply = observed_failure.items });
+    var reset_failed = workflow_capability.vtable.resume_execution(workflow_capability.userdata, &env, .{ .execution = execution(&env), .expected_revision = observed_failure.revision, .expected_terminal_reply = observed_failure.items.?.items });
     defer reset_failed.deinit();
     var reset_saved = fx.run(&env, reset_failed);
     defer reset_saved.deinit();
@@ -764,7 +881,7 @@ pub fn main(init: std.process.Init) void {
     std.debug.assert(replay_after_reset.success.exit == .success and replay_after_reset.success.exit.success == env.value);
     std.debug.assert(activity_calls == 1);
 
-    var interrupted_identity = fx.PrimaryKey.encodeDirect(&env, "consumer-activity", &.{.{ .text = "interrupted" }});
+    var interrupted_identity = fx.PrimaryKey.encodeDirect(allocator, "consumer-activity", &.{.{ .text = "interrupted" }});
     defer interrupted_identity.deinit();
     std.debug.assert(interrupted_identity == .success);
     env.workflow_activity = .{ .encoded = interrupted_identity.success.items, .attempt = 1 };
@@ -788,7 +905,7 @@ pub fn main(init: std.process.Init) void {
     std.debug.assert(resumed_activity == .success and resumed_activity.success.source == .executed);
     std.debug.assert(activity_calls == 2);
 
-    var ownership_memory = fx.MemoryClusterOwnership(Env, now).init(&env);
+    var ownership_memory = fx.MemoryClusterOwnership(Env, now).init(allocator, io_topo.controlIo());
     defer ownership_memory.deinit();
     const ownership = ownership_memory.capability();
     const address: fx.ClusterTypes.EntityAddress = .{ .group = "consumer.entity", .entity_key = env.atom_key };
@@ -797,7 +914,7 @@ pub fn main(init: std.process.Init) void {
     var acquired = fx.run(&env, acquire);
     defer acquired.deinit();
     std.debug.assert(acquired == .success and acquired.success == .acquired);
-    var message_memory = fx.MemoryClusterMessageStore(Env, now).init(&env, ownership_memory.fence());
+    var message_memory = fx.MemoryClusterMessageStore(Env, now).init(allocator, io_topo.controlIo(), ownership_memory.fence());
     defer message_memory.deinit();
     const message_capability = message_memory.capability();
     env.cluster_store = &message_capability;
@@ -857,13 +974,22 @@ pub fn main(init: std.process.Init) void {
 }
 
 fn exerciseReferenceUpdate(env: *const Env) void {
-    const Imported = fx.requireOwnedPayload(@import("owned_fixture.zig").Payload);
-    const imported = Imported.init(env.allocator) catch @panic("imported owner allocation failed");
+    const Imported = @import("owned_fixture.zig").Payload;
+    comptime fx.requireOwnedPayload(Imported);
+    const alloc = workAlloc(env);
+    const imported = Imported.init(alloc) catch @panic("imported owner allocation failed");
     var owning = fx.Effect(Imported, void, Env).fromOwnedSuccess(env, imported);
-    defer owning.deinit();
-    var transferred = fx.run(env, owning);
+    var checked = owning.mapOwned(env, struct {
+        fn check(item: Imported) bool {
+            var owned = item;
+            defer owned.deinit();
+            return std.mem.eql(u8, owned.bytes, "imported owner");
+        }
+    }.check);
+    defer checked.deinit();
+    var transferred = fx.run(env, checked);
     defer transferred.deinit();
-    std.debug.assert(transferred == .success and std.mem.eql(u8, transferred.success.bytes, "imported owner"));
+    std.debug.assert(transferred == .success and transferred.success);
     const Limits = struct {
         fn surface(env_: *const Env) fx.JsonSurface.Limits {
             return .{ .input = .{ .max_document_bytes = 1024, .max_depth = 16, .max_value_bytes = 256 }, .schema = .{ .max_nodes = 32, .max_edges = 32, .max_depth = 16 }, .maximum_issues = 4, .maximum_integer_digits = 32, .output = select(env_) };

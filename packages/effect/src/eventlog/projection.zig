@@ -1,12 +1,12 @@
 //! Typed replay over authoritative journal pages. Pure folds are separate
 //! from event handlers and never publish a checkpoint on partial failure.
 const std = @import("std");
-const outcomes = @import("../outcome.zig");
+const outcomes = @import("../core/outcome.zig");
 const events = @import("event.zig");
 const journal = @import("event_journal.zig");
 const Issue = @import("../schema/schema_issue.zig").Issue;
-const effects = @import("../effect.zig");
-const rt = @import("../internal/runtime.zig");
+const effects = @import("../core/effect.zig");
+const rt = @import("../runtime/state.zig");
 
 fn selectEntry(comptime Failure: type, comptime Group: type, cursor: journal.Cursor, entry: *const journal.Entry) outcomes.Result(usize, Failure) {
     const expected = std.math.add(u64, cursor.sequence, 1) catch return .{ .err = .history_gap };
@@ -127,9 +127,9 @@ pub fn replayPage(
 ) outcomes.Exit(Replayed(State), Error(FoldError)) {
     const Failure = Error(FoldError);
     const Group = events.Group(handlers);
-    if (R == void or !@hasField(R, "allocator") or @FieldType(R, "allocator") != std.mem.Allocator)
-        @compileError("projection replay requires caller allocator in R");
-    var state = outcomes.clonePayload(initial.*) catch return .{ .die = outcomes.Defect.out_of_memory };
+    if (comptime !effects.hasMemoryCapability(R))
+        @compileError("projection replay requires sealed R.memory");
+    var state = outcomes.clonePayload(initial.*) catch return .{ .die = outcomes.Defect.out_of_memory("out of memory") };
     var keep_state = false;
     defer if (!keep_state) outcomes.discardPayload(&state);
     var cursor = after;
@@ -152,7 +152,7 @@ pub fn replayPage(
                     .fail => |problem| return .{ .fail = .{ .schema = problem } },
                     .die => |defect| return .{ .die = defect },
                     .interrupted => return .interrupted,
-                    .finalization_failed => return outcomes.mapError(Failure, outcomes.castFailure(Replayed(State), decoded), env.allocator, struct {
+                    .finalization_failed => return outcomes.mapError(Replayed(State), Issue, Failure, effects.recastFailureExit(Replayed(State), Issue, decoded), struct {
                         fn map(problem: Issue) Failure {
                             return .{ .schema = problem };
                         }
@@ -239,8 +239,9 @@ pub fn replayPageEffect(
                 self.jobs[i] = .{ .program = described, .owned = described.ownership, .env = self.parent.env, .inherited = active.services, .sink = .{ .output = &self.exits[i], .next_step = .{ .data = self, .advance = struct {
                     fn complete(current: *rt.State, ptr: ?*anyopaque) rt.Step {
                         const frame: *Self = @ptrCast(@alignCast(ptr.?));
-                        var decoded = current.publish(frame.exits[i]);
-                        if (decoded != .success) return frame.finish(outcomes.mapError(Failure, outcomes.castFailure(Replayed(State), decoded), frame.allocator, struct {
+                        current.publish(.ordinary);
+                        var decoded = frame.exits[i];
+                        if (decoded != .success) return frame.finish(outcomes.mapError(Replayed(State), Issue, Failure, effects.recastFailureExit(Replayed(State), Issue, decoded), struct {
                             fn map(issue: Issue) Failure {
                                 return .{ .schema = issue };
                             }
@@ -259,14 +260,15 @@ pub fn replayPageEffect(
             };
             unreachable;
         }
-        fn start(_: *rt.State, parent: *Out.RuntimeAdapter.Job) rt.Step {
+        fn start(active: *rt.State, parent: *Out.RuntimeAdapter.Job) rt.Step {
             const input: *const Inputs = @ptrCast(@alignCast(parent.program.value.borrowed));
-            const frame = parent.env.allocator.create(Self) catch return parent.adapterFinish(.{ .die = outcomes.Defect.out_of_memory });
+            const allocator = effects.resolveWorkAllocator(R, parent.env, active.services) orelse return parent.adapterFinish(.{ .die = outcomes.Defect.out_of_memory("missing R.memory work allocator") });
+            const frame = allocator.create(Self) catch return parent.adapterFinish(.{ .die = outcomes.Defect.out_of_memory("out of memory") });
             const state = outcomes.clonePayload(input.initial.*) catch {
-                parent.env.allocator.destroy(frame);
-                return parent.adapterFinish(.{ .die = outcomes.Defect.out_of_memory });
+                allocator.destroy(frame);
+                return parent.adapterFinish(.{ .die = outcomes.Defect.out_of_memory("out of memory") });
             };
-            frame.* = .{ .allocator = parent.env.allocator, .parent = parent, .input = input, .state = state, .cursor = input.after };
+            frame.* = .{ .allocator = allocator, .parent = parent, .input = input, .state = state, .cursor = input.after };
             return .{ .data = frame, .advance = next };
         }
     };

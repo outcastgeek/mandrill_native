@@ -1,8 +1,8 @@
 //! Replaceable replication, cursor, session and protection boundaries. None
 //! constructs a transport, clock, crypto backend or persistence engine.
 const std = @import("std");
-const outcomes = @import("../outcome.zig");
-const effects = @import("../effect.zig");
+const outcomes = @import("../core/outcome.zig");
+const effects = @import("../core/effect.zig");
 const journal = @import("event_journal.zig");
 const message = @import("event_log_message.zig");
 

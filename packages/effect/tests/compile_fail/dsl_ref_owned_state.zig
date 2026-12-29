@@ -1,12 +1,13 @@
 const std = @import("std");
 const fx = @import("effect");
-const Env = struct { allocator: std.mem.Allocator, io: std.Io };
+const CTRL = fx.io.IoDomainId.named("control");
+const Env = struct { io: std.Io };
 const Owner = struct {
     pub const effect_owned_payload = true;
     pub fn deinit(_: *@This()) void {}
 };
 pub fn main() void {
-    const env: Env = .{ .allocator = std.heap.page_allocator, .io = undefined };
-    var reference = fx.Ref(struct { owner: Owner }).init(&env, .{ .owner = .{} });
+    const env: Env = .{ .io = undefined };
+    var reference = fx.Ref(struct { owner: Owner }, CTRL).init(env.io, .{ .owner = .{} });
     _ = fx.Dsl(void, Env).getRef(&reference);
 }

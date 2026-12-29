@@ -1,7 +1,7 @@
 //! Fixed-arity tuples compose pure codecs without allocating or erasing any
 //! element's decoded, represented, or ownership type.
 const std = @import("std");
-const outcomes = @import("../outcome.zig");
+const outcomes = @import("../core/outcome.zig");
 const Issue = @import("schema_issue.zig").Issue;
 const PureCodec = @import("codec.zig").PureCodec;
 

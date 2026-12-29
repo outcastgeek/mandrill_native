@@ -1,9 +1,11 @@
 //! Captured unary handlers retain typed configuration on the existing kernel.
 const std = @import("std");
-const effects = @import("../effect.zig");
-const outcomes = @import("../outcome.zig");
-const rt = @import("../internal/runtime.zig");
-const storage = @import("../internal/capture_owner.zig");
+const effects = @import("../core/effect.zig");
+const streams = @import("../core/stream.zig");
+const outcomes = @import("../core/outcome.zig");
+const rt = @import("../runtime/state.zig");
+const diagnostics = @import("../runtime/diagnostics.zig");
+const storage = @import("../runtime/capture_owner.zig");
 const protocol = @import("protocol.zig");
 const inference = @import("../dsl/inference.zig");
 const ownership = @import("../dsl/ownership.zig");
@@ -21,7 +23,7 @@ pub fn Unary(comptime source_operation: anytype, comptime C: type, comptime R: t
     if (Body != effects.Effect(Operation.Success, Operation.DomainError, R)) @compileError("captured RPC handler must return the definition's exact Effect(Success,Error,R)");
     inline for (.{ Operation.Success, Operation.DomainError }) |T| {
         ownership.validate(T);
-        if (ownership.containsOwned(T) and !outcomes.ownsPayload(T)) @compileError("captured RPC owning channels require declared ownership before Effect composition");
+        if (ownership.containsOwned(T) and !ownership.declaresOwned(T)) @compileError("captured RPC owning channels require declared ownership before Effect composition");
     }
     const Storage = storage.Owner(C);
     return struct {
@@ -47,7 +49,7 @@ pub fn Unary(comptime source_operation: anytype, comptime C: type, comptime R: t
             return self.retain();
         }
         pub fn retain(self: Self) Self {
-            return .{ .capture = self.capture.retain() };
+            return .{ .capture = self.capture.retainClone() };
         }
         pub fn deinit(self: *Self) void {
             self.capture.deinit();
@@ -72,7 +74,7 @@ pub fn Unary(comptime source_operation: anytype, comptime C: type, comptime R: t
             }
             fn complete(_: *rt.State, data: ?*anyopaque) rt.Step {
                 const frame: *@This() = @ptrCast(@alignCast(data.?));
-                const mapped = outcomes.mapErrorCaptured(Error, frame.outcome, frame.allocator, frame.capture.owner, mapError);
+                const mapped = outcomes.mapErrorCaptured(Operation.Success, Operation.DomainError, Error, frame.outcome, frame.capture.owner, mapError);
                 const result: outcomes.Exit(Success, Error) = switch (mapped) {
                     .success => |value| .{ .success = frame.capture.owner.keep(value) },
                     else => outcomes.castFailure(Success, mapped),
@@ -82,10 +84,9 @@ pub fn Unary(comptime source_operation: anytype, comptime C: type, comptime R: t
                 return parent.adapterFinish(result);
             }
         };
-        fn start(state: *rt.State, parent: *Result.RuntimeAdapter.Job) rt.Step {
-            const captured: *const Capture = @ptrCast(@alignCast(parent.program.value.borrowed));
-            const allocator = state.services.allocatorValue() orelse return parent.adapterFinish(.{ .die = outcomes.Defect.out_of_memory });
-            const frame = allocator.create(Frame) catch return parent.adapterFinish(.{ .die = outcomes.Defect.out_of_memory });
+        fn start(state: *rt.State, parent: *Result.RuntimeAdapter.Job, captured: *const Capture) rt.Step {
+            const allocator = effects.resolveWorkAllocator(R, parent.env, state.services) orelse return parent.adapterFinish(.{ .die = outcomes.Defect.out_of_memory(diagnostics.missing_runtime_storage) });
+            const frame = allocator.create(Frame) catch return parent.adapterFinish(.{ .die = outcomes.Defect.out_of_memory(diagnostics.allocation_failed) });
             frame.* = .{ .allocator = allocator, .parent = parent, .capture = captured };
             const program = if (contextual)
                 callback(captured.owner.borrow(), if (ContextInput == protocol.Context) captured.context else &captured.context, captured.request, parent.env)
@@ -101,12 +102,43 @@ pub fn Unary(comptime source_operation: anytype, comptime C: type, comptime R: t
         /// Metadata entries remain caller borrows through join. The context
         /// record itself has stable generated storage for pointer callbacks.
         pub fn invokeWith(self: Self, context: protocol.Context, request: *const Operation.Request) Result {
-            var seed = effects.Effect(void, Error, R).succeed({});
-            return seed.flatMapCapturedAllocated(self.capture.allocator(), Success, Capture{ .owner = self.capture.retain(), .context = context, .request = request }, struct {
-                fn next(captured: *const Capture, _: void, _: *const R) Result {
-                    return .{ .value = .{ .borrowed = captured }, .start = start };
+            const alloc = self.capture.allocator();
+            const Node = struct {
+                header: rt.DescriptionNode,
+                capture: Capture,
+
+                fn destroy(header: *rt.DescriptionNode) void {
+                    const node: *@This() = @alignCast(@fieldParentPtr("header", header));
+                    node.capture.deinit();
+                    header.allocator.destroy(node);
                 }
-            }.next);
+
+                fn launch(state: *rt.State, parent: *Result.RuntimeAdapter.Job) rt.Step {
+                    const node: *const @This() = @ptrCast(@alignCast(parent.program.value.borrowed));
+                    return start(state, parent, &node.capture);
+                }
+            };
+            const node = alloc.create(Node) catch {
+                return Result.die(outcomes.Defect.out_of_memory(diagnostics.allocation_failed));
+            };
+            node.* = .{
+                .header = .{
+                    .previous = null,
+                    .allocator = alloc,
+                    .destroy = Node.destroy,
+                    .origin = .runtime,
+                },
+                .capture = .{
+                    .owner = self.capture.retainClone(),
+                    .context = context,
+                    .request = request,
+                },
+            };
+            return .{
+                .value = .{ .borrowed = @ptrCast(node) },
+                .start = Node.launch,
+                .ownership = &node.header,
+            };
         }
     };
 }
@@ -138,7 +170,7 @@ pub fn Declared(comptime Entry: type) type {
             .{ .codec = operation.request, .decoding = true }, .{ .codec = operation.success, .decoding = false }, .{ .codec = operation.failure, .decoding = false },
         }, "RPC runtime binding.handler", true);
         pub const Prototype = if (stream) @import("captured_stream_handler.zig").Streaming(operation, Info.Inputs, R, definition.handler) else Unary(operation, Info.Inputs, R, definition.handler);
-        pub const Program = if (stream) effects.Stream(Op.Event, Op.DomainError, R) else effects.Effect(Op.Success, Op.DomainError, R);
+        pub const Program = if (stream) streams.Stream(Op.Event, Op.DomainError, R) else effects.Effect(Op.Success, Op.DomainError, R);
         pub const Configuration = Info.Inputs;
         const callback_info = inference.info(definition.handler, "RPC runtime binding.handler");
         const contextual = callback_info.param_types.len == 4;

@@ -1,26 +1,22 @@
-const std = @import("std");
 const fx = @import("effect");
 const p = fx.dsl.program;
 const E = enum { expected };
-const R = struct { allocator: std.mem.Allocator, io: std.Io, input: u32 };
-const Other = struct { allocator: std.mem.Allocator, io: std.Io, input: u32 };
-fn EnvOf(comptime T: type) type {
-    return @typeInfo(T).pointer.child;
+const R = struct {
+    pub const FakePool = struct {
+        pub fn tryCheckout(_: *const @This()) error{Empty}!u32 {
+            return 1;
+        }
+        pub fn release(_: *@This(), _: u32) void {}
+    };
+    pool: FakePool,
+};
+fn read(ctx: anytype) u32 {
+    return ctx.slot;
 }
-fn initialize(env: anytype) u32 {
-    _ = env;
-    return 0;
-}
-fn condition(value: *const u32, env: *const R) bool {
-    return value.* < env.input;
-}
-fn body(view: anytype, _: *const R) fx.Effect(p.LoopControl(u32), E, R) {
-    view.state().* += 1;
-    return fx.Effect(p.LoopControl(u32), E, R).succeed(.again);
-}
-fn finish(view: anytype, _: anytype) u32 {
-    return view.state().*;
-}
+const Prog = p.compile(void, E, R, .{
+    p.lease("slot", .{ .pool = "pool", .on_capacity = E.expected }),
+    p.native("answer", .{ .run = read }),
+});
 pub fn main() void {
-    _ = p.describe(.{p.loop("answer", .{}, initialize, condition, body, finish)});
+    _ = Prog;
 }

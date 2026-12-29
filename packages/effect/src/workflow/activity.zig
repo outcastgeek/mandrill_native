@@ -1,7 +1,7 @@
 //! Durable activity definitions pair payload, result and error codecs with
 //! one typed Effect body. Replay records the entire Exit for a stable attempt.
 const std = @import("std");
-const effects = @import("../effect.zig");
+const effects = @import("../core/effect.zig");
 const codec_contract = @import("../schema/internal/codec_contract.zig");
 
 /// Define a typed, versioned workflow activity and handler contract.

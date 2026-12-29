@@ -1,8 +1,8 @@
 //! Data-only replica protocol. A batch carries journal cursors and original
 //! event identities; notifications are never treated as history authority.
 const std = @import("std");
-const outcomes = @import("../outcome.zig");
-const keys = @import("../primary_key.zig");
+const outcomes = @import("../core/outcome.zig");
+const keys = @import("../services/primary_key.zig");
 const journal = @import("event_journal.zig");
 const Bytes = outcomes.OwnedSlice(u8);
 

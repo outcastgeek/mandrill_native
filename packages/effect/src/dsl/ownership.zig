@@ -1,6 +1,9 @@
 //! Composite capture ownership follows declared payload evidence, never pointer
 //! shape or disposal method names. Plain pointers remain explicit borrows.
-const outcomes = @import("../outcome.zig");
+const outcomes = @import("../core/outcome.zig");
+const effects = @import("../core/effect.zig");
+const resources = @import("../core/resources.zig");
+const capture_owner = @import("../runtime/capture_owner.zig");
 
 // Description lifetime is distinct from success/error payload ownership.
 // Recognize the exact existing Effect constructor before descending into its
@@ -8,25 +11,32 @@ const outcomes = @import("../outcome.zig");
 fn effectDescription(comptime T: type) bool {
     if (@typeInfo(T) != .@"struct" or !@hasDecl(T, "Success") or !@hasDecl(T, "Error") or !@hasDecl(T, "Environment")) return false;
     if (@TypeOf(T.Success) != type or @TypeOf(T.Error) != type or @TypeOf(T.Environment) != type) return false;
-    return T == @import("../effect.zig").Effect(T.Success, T.Error, T.Environment);
+    return T == effects.Effect(T.Success, T.Error, T.Environment);
 }
 
 fn borrowedResourceValue(comptime T: type) bool {
     if (@typeInfo(T) == .@"struct" and @hasDecl(T, "AlreadyOwnedResource")) {
         const A = T.AlreadyOwnedResource;
         if (@TypeOf(A) != type) @compileError("capture rejects forged ResourceValue borrowing evidence");
-        if (T != @import("../effect.zig").ResourceValue(A)) @compileError("capture rejects forged ResourceValue borrowing evidence");
+        if (T != resources.ResourceValue(A)) @compileError("capture rejects forged ResourceValue borrowing evidence");
         return true;
     }
     return false;
 }
 
+pub fn declaresOwned(comptime T: type) bool {
+    return switch (@typeInfo(T)) {
+        .@"struct", .@"union", .@"enum" => @hasDecl(T, "effect_owned_payload") and T.effect_owned_payload,
+        else => false,
+    };
+}
+
 pub fn validate(comptime T: type) void {
+    @setEvalBranchQuota(20_000);
     if (comptime borrowedResourceValue(T)) return;
     if (comptime effectDescription(T)) return;
     if (comptime !containsOwned(T)) return;
-    if (outcomes.ownsPayload(T)) {
-        if (@typeInfo(T) == .optional) return validate(@typeInfo(T).optional.child);
+    if (declaresOwned(T)) {
         if (!@hasDecl(T, "deinit") or @TypeOf(T.deinit) != fn (*T) void)
             @compileError("capture ownership requires public deinit(*T) void evidence; actual " ++ @typeName(T));
     } else switch (@typeInfo(T)) {
@@ -46,7 +56,7 @@ pub fn discard(value: anytype) void {
     if (comptime borrowedResourceValue(T)) return;
     if (comptime effectDescription(T)) return value.deinit();
     if (comptime !containsOwned(T)) return;
-    if (comptime outcomes.ownsPayload(T)) return outcomes.discardPayload(value);
+    if (comptime declaresOwned(T)) return outcomes.discardPayload(value);
     switch (@typeInfo(T)) {
         .@"struct" => |s| inline for (0..s.field_names.len) |index| {
             const reversed = s.field_names.len - index - 1;
@@ -73,7 +83,7 @@ fn CaptureType(comptime T: type) type {
     return struct {
         pub const effect_owned_payload = true;
         value: T,
-        pub fn clone(self: *const @This()) error{OutOfMemory}!@This() {
+        pub fn clone(self: *const @This()) outcomes.CloneError!@This() {
             return .{ .value = try cloneValue(self.value) };
         }
         pub fn deinit(self: *@This()) void {
@@ -117,7 +127,7 @@ fn ownedMembers(comptime T: type) bool {
         else => false,
     };
 }
-pub fn cloneValue(value: anytype) error{OutOfMemory}!@TypeOf(value) {
+pub fn cloneValue(value: anytype) outcomes.CloneError!@TypeOf(value) {
     const T = @TypeOf(value);
     if (comptime borrowedResourceValue(T)) return value;
     if (comptime effectDescription(T)) {
@@ -125,7 +135,7 @@ pub fn cloneValue(value: anytype) error{OutOfMemory}!@TypeOf(value) {
         return value;
     }
     if (comptime !containsOwned(T)) return value;
-    if (comptime outcomes.ownsPayload(T)) return outcomes.clonePayload(value);
+    if (comptime declaresOwned(T)) return outcomes.clonePayload(value);
     switch (@typeInfo(T)) {
         .@"struct" => |s| {
             var copied: T = undefined;
@@ -161,7 +171,7 @@ pub fn cloneValue(value: anytype) error{OutOfMemory}!@TypeOf(value) {
 /// A generated ownership adapter is needed only when the outer application
 /// record lacks its own contract but its members already declare ownership.
 pub fn Moved(comptime T: type) type {
-    return if (!outcomes.ownsPayload(T) and containsOwned(T)) Capture(T) else T;
+    return if (!declaresOwned(T) and containsOwned(T)) Capture(T) else T;
 }
 pub fn move(value: anytype) Moved(@TypeOf(value)) {
     return if (comptime Moved(@TypeOf(value)) == @TypeOf(value)) value else .{ .value = value };
@@ -190,19 +200,27 @@ fn Retained(comptime T: type, comptime operations: anytype) type {
         pub fn deinit(self: *@This()) void {
             operations.release(&self.value);
         }
-        pub fn clone(self: *const @This()) error{OutOfMemory}!@This() {
+        pub fn clone(self: *const @This()) outcomes.CloneError!@This() {
             return .{ .value = operations.retain(self.value) };
         }
     };
+}
+
+fn ownerPayloadType(comptime T: type) ?type {
+    if (@typeInfo(T) != .@"struct" or !@hasDecl(T, "Value") or !@hasDecl(T, "effect_output_owner_witness")) return null;
+    const V = T.Value;
+    if (@TypeOf(V) != type) return null;
+    if (T == capture_owner.Owner(V) or T == capture_owner.Held(V)) return V;
+    if (@hasDecl(T, "CaptureOwner") and T == T.CaptureOwner.Held(V)) return V;
+    return null;
 }
 
 /// Reject only explicitly declared shared modes that cannot cross this
 /// boundary. Ordinary pointers and uniquely moved payloads are not classified
 /// by guessed pointee ownership or a blanket cloning requirement.
 pub fn requireConcurrent(comptime T: type, comptime operation: []const u8) void {
-    if (@import("../internal/capture_owner.zig").concurrencyShape(T)) |Shape| {
-        requireConcurrent(Shape.Configuration, operation);
-        if (Shape.Payload) |Payload| requireConcurrent(Payload, operation);
+    if (ownerPayloadType(T)) |Payload| {
+        requireConcurrent(Payload, operation);
         return;
     }
     if (@import("owned_codecs.zig").concurrencyShape(T)) |Shape| {
@@ -230,10 +248,7 @@ pub fn requireConcurrent(comptime T: type, comptime operation: []const u8) void 
 pub fn concurrentValue(value: anytype) bool {
     const T = @typeInfo(@TypeOf(value)).pointer.child;
     if (comptime effectDescription(T)) return value.concurrentSafe();
-    if (comptime @import("../internal/capture_owner.zig").concurrencyShape(T)) |Shape| {
-        if (comptime Shape.Payload != null) return concurrentValue(&value.value) and concurrentValue(&value.owner);
-        return concurrentValue(value.borrow());
-    }
+    if (comptime ownerPayloadType(T)) |_| return concurrentValue(value.borrow());
     if (comptime @import("owned_codecs.zig").concurrencyShape(T)) |Shape| return concurrentType(Shape.Configuration) and (if (Shape.Payload) |Payload| concurrentType(Payload) else true);
     if (comptime @typeInfo(T) == .@"struct" and @hasDecl(T, "retained_shape")) {
         const Shape = T.retained_shape;
@@ -259,7 +274,7 @@ pub fn concurrentValue(value: anytype) bool {
 }
 fn concurrentType(comptime T: type) bool {
     if (effectDescription(T)) return true; // Runtime description metadata decides.
-    if (@import("../internal/capture_owner.zig").concurrencyShape(T)) |Shape| return concurrentType(Shape.Configuration) and (if (Shape.Payload) |Payload| concurrentType(Payload) else true);
+    if (ownerPayloadType(T)) |Payload| return concurrentType(Payload);
     if (@typeInfo(T) == .@"struct" and @hasDecl(T, "retained_shape")) return T.synchronization == .thread_safe;
     switch (@typeInfo(T)) {
         .@"struct" => |info| inline for (info.field_types) |Field| {

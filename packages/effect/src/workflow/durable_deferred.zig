@@ -1,8 +1,8 @@
 //! Durable-deferred data boundary. Registration and read are one atomic
 //! provider operation; a lost wakeup is repaired by a later observe/reconcile.
 const std = @import("std");
-const effects = @import("../effect.zig");
-const outcomes = @import("../outcome.zig");
+const effects = @import("../core/effect.zig");
+const outcomes = @import("../core/outcome.zig");
 const workflow = @import("workflow_types.zig");
 const codec_contract = @import("../schema/internal/codec_contract.zig");
 

@@ -7,10 +7,10 @@ const E = enum { expected };
 
 const Callbacks = struct {
     fn decode(_: *const Cfg, _: *const u16, _: *const D) fx.Effect(u32, E, D) {
-        return fx.Effect(u32, E, D).die(fx.Defect.init("explicit codec test"));
+        return fx.Effect(u32, E, D).die(fx.Defect.init(.explicit, "explicit codec test"));
     }
     fn encode(_: *const Cfg, _: *const u64, _: *const W) fx.Effect(u16, E, W) {
-        return fx.Effect(u16, E, W).die(fx.Defect.init("explicit codec test"));
+        return fx.Effect(u16, E, W).die(fx.Defect.init(.explicit, "explicit codec test"));
     }
 };
 pub fn main() void {

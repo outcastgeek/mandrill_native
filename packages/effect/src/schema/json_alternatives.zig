@@ -1,7 +1,7 @@
 //! Distinct oneOf/anyOf/allOf semantics. Each run owns its candidates, decoded
 //! branch values, raw input, and structured branch issues.
 const std = @import("std");
-const outcomes = @import("../outcome.zig");
+const outcomes = @import("../core/outcome.zig");
 const Issue = @import("schema_issue.zig").Issue;
 const ast = @import("schema_ast.zig");
 const values = @import("json_value.zig");
@@ -46,6 +46,7 @@ pub fn Alternatives(comptime R: type, comptime branches: anytype, comptime mode:
         pub const Decoded = struct {
             /// Exit/Result cleanup owns this value; release it once or clone it for an independent observation.
             pub const effect_owned_payload = true;
+            pub const effect_output_owner_witness = true;
             /// Owned deep copy anchoring borrowed decoded branch views.
             original: values.Owned,
             /// Optional decoded payload per branch; each marked owner is released by this result.
@@ -63,7 +64,7 @@ pub fn Alternatives(comptime R: type, comptime branches: anytype, comptime mode:
                 self.* = undefined;
             }
             /// Clone all owners and rebase borrowed child strings into the copied original document.
-            pub fn clone(self: *const @This()) error{OutOfMemory}!@This() {
+            pub fn clone(self: *const @This()) outcomes.CloneError!@This() {
                 var result: @This() = .{ .original = try self.original.clone(), .successful = undefined, .matches = undefined, .combined = null };
                 inline for (0..branches.len) |index| result.successful[index] = null;
                 errdefer {
@@ -81,16 +82,17 @@ pub fn Alternatives(comptime R: type, comptime branches: anytype, comptime mode:
         };
         /// Check input budgets, run each branch once and retain the mode’s accepted results with their copied document.
         pub fn decodeWithin(env: *const R, input: *const std.json.Value, traversal: *structural.DecodeState) outcomes.Exit(Decoded, Issue) {
+            const alloc = structural.workAllocator(env) orelse return .{ .die = outcomes.Defect.out_of_memory("alternatives decode requires R.memory and work_region") };
             const checked_input = @import("json_surface.zig").inspect(env, input, policy.limits, 0, .decode);
             if (checked_input != .success) return outcomes.castFailure(Decoded, checked_input);
-            var original = values.Owned.copy(env, input) catch return .{ .die = outcomes.Defect.out_of_memory };
+            var original = values.Owned.copy(env, input) catch return .{ .die = outcomes.Defect.out_of_memory("alternatives original copy failed") };
             var owns_original = true;
             defer if (owns_original) original.deinit();
             var decoded: Types(branches) = undefined;
             inline for (0..branches.len) |index| decoded[index] = null;
-            var matches = std.array_list.Managed(usize).init(env.allocator);
+            var matches = std.array_list.Managed(usize).init(alloc);
             defer matches.deinit();
-            var issues = std.array_list.Managed(Issue).init(env.allocator);
+            var issues = std.array_list.Managed(Issue).init(alloc);
             defer {
                 for (issues.items) |*issue| issue.deinit();
                 issues.deinit();
@@ -104,18 +106,18 @@ pub fn Alternatives(comptime R: type, comptime branches: anytype, comptime mode:
                 switch (result) {
                     .success => |value| {
                         decoded[index] = value;
-                        matches.append(index) catch return .{ .die = outcomes.Defect.out_of_memory };
+                        matches.append(index) catch return .{ .die = outcomes.Defect.out_of_memory("alternatives match list allocation failed") };
                     },
                     .fail => |branch_issue| {
                         var issue = branch_issue;
                         issue.bindAllocator(env);
                         issue.prependAlternative(index) catch {
                             issue.deinit();
-                            return .{ .die = outcomes.Defect.out_of_memory };
+                            return .{ .die = outcomes.Defect.out_of_memory("alternatives issue path allocation failed") };
                         };
                         if (issues.items.len < @min(policy.maximum_issues, traversal.maximum_issues orelse policy.maximum_issues)) issues.append(issue) catch {
                             issue.deinit();
-                            return .{ .die = outcomes.Defect.out_of_memory };
+                            return .{ .die = outcomes.Defect.out_of_memory("alternatives issue list allocation failed") };
                         } else issue.deinit();
                     },
                     else => return outcomes.castFailure(Decoded, result),
@@ -127,20 +129,21 @@ pub fn Alternatives(comptime R: type, comptime branches: anytype, comptime mode:
                 .all => matches.items.len == branches.len,
             };
             if (!accepted) {
-                const owned_issues = issues.toOwnedSlice() catch return .{ .die = outcomes.Defect.out_of_memory };
+                const owned_issues = issues.toOwnedSlice() catch return .{ .die = outcomes.Defect.out_of_memory("alternatives issues slice allocation failed") };
                 var issue = Issue.many(env, .decode, owned_issues, owned_issues.len == @min(policy.maximum_issues, traversal.maximum_issues orelse policy.maximum_issues) and matches.items.len + owned_issues.len < branches.len);
                 issue.kind = .alternatives;
                 issue.detail = .{ .alternatives = .{ .items = matches.toOwnedSlice() catch {
                     issue.deinit();
-                    return .{ .die = outcomes.Defect.out_of_memory };
-                }, .allocator = env.allocator } };
+                    return .{ .die = outcomes.Defect.out_of_memory("alternatives matches slice allocation failed") };
+                }, .allocator = alloc } };
                 return .{ .fail = issue };
             }
             var combined: ?values.Owned = null;
             if (mode == .all) {
-                var arena = std.heap.ArenaAllocator.init(env.allocator);
-                defer arena.deinit();
-                var encoding: structural.EncodeState = .{ .scratch = arena.allocator() };
+                const scratch = structural.scratchAllocator(env) orelse return .{ .die = outcomes.Defect.out_of_memory("alternatives allOf encode requires R.memory/work_region or R.scratch") };
+                var tracked = structural.TrackedScratch.init(scratch);
+                defer tracked.deinit();
+                var encoding: structural.EncodeState = .{ .scratch = tracked.allocator() };
                 inline for (branches, 0..) |branch, index| {
                     const encoded = if (@TypeOf(branch) == type) branch.encodeWithin(env, &decoded[index].?, &encoding) else blk: {
                         const result = branch.encodeDirect(&decoded[index].?);
@@ -154,22 +157,22 @@ pub fn Alternatives(comptime R: type, comptime branches: anytype, comptime mode:
                         return outcomes.castFailure(Decoded, encoded);
                     }
                     if (combined) |*value| {
-                        merge(value.arena.allocator(), &value.value, &encoded.success) catch |problem| {
+                        merge(value.allocator, &value.value, &encoded.success) catch |problem| {
                             value.deinit();
-                            return if (problem == error.OutOfMemory) .{ .die = outcomes.Defect.out_of_memory } else .{ .fail = Issue.init(env, .decode, .conflict) };
+                            return if (problem == error.OutOfMemory) .{ .die = outcomes.Defect.out_of_memory("alternatives allOf merge allocation failed") } else .{ .fail = Issue.init(env, .decode, .conflict) };
                         };
                     } else combined = values.Owned.copy(env, &encoded.success) catch {
-                        return .{ .die = outcomes.Defect.out_of_memory };
+                        return .{ .die = outcomes.Defect.out_of_memory("alternatives allOf copy failed") };
                     };
                 }
             }
             const owned_matches = matches.toOwnedSlice() catch {
                 if (combined) |*value| value.deinit();
-                return .{ .die = outcomes.Defect.out_of_memory };
+                return .{ .die = outcomes.Defect.out_of_memory("alternatives matches slice allocation failed") };
             };
             transferred = true;
             owns_original = false;
-            return .{ .success = .{ .original = original, .successful = decoded, .matches = .{ .items = owned_matches, .allocator = env.allocator }, .combined = combined } };
+            return .{ .success = .{ .original = original, .successful = decoded, .matches = .{ .items = owned_matches, .allocator = alloc }, .combined = combined } };
         }
         /// Decode with fresh traversal/candidate state; independent and concurrent runs share no mutable parse state.
         pub fn decodeDirect(env: *const R, input: *const std.json.Value) outcomes.Exit(Decoded, Issue) {
@@ -192,8 +195,8 @@ pub fn Alternatives(comptime R: type, comptime branches: anytype, comptime mode:
                 if (encoded != .success) return encoded;
                 if (mode == .one) return encoded;
                 if (combined) |*representation| merge(traversal.scratch, representation, &encoded.success) catch |problem| {
-                    return if (problem == error.OutOfMemory) .{ .die = outcomes.Defect.out_of_memory } else .{ .fail = Issue.init(env, .encode, .conflict) };
-                } else combined = values.copyValue(traversal.scratch, encoded.success) catch return .{ .die = outcomes.Defect.out_of_memory };
+                    return if (problem == error.OutOfMemory) .{ .die = outcomes.Defect.out_of_memory("alternatives encode merge allocation failed") } else .{ .fail = Issue.init(env, .encode, .conflict) };
+                } else combined = values.copyValue(traversal.scratch, encoded.success) catch return .{ .die = outcomes.Defect.out_of_memory("alternatives encode copy failed") };
             };
             return if (combined) |representation| .{ .success = representation } else .{ .fail = Issue.init(env, .encode, .alternatives) };
         }

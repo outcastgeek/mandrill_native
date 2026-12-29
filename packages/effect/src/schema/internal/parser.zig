@@ -1,9 +1,10 @@
 //! Caller-bounded JSON parsing shared by typed structural schemas.
 const std = @import("std");
-const outcomes = @import("../../outcome.zig");
+const outcomes = @import("../../core/outcome.zig");
 const legacy = @import("../../schema.zig");
 const ast = @import("../schema_ast.zig");
 const Issue = @import("../schema_issue.zig").Issue;
+const structural = @import("structural.zig");
 
 /// Explicit parser bounds used before JSON input is allocated or decoded.
 pub const Limits = struct {
@@ -41,11 +42,12 @@ pub fn parseWith(
         issue.detail = .{ .resource = .{ .resource = .input_bytes, .limit = limits.max_document_bytes, .actual = bytes.len } };
         return .{ .fail = issue };
     }
-    var scanner = std.json.Scanner.initCompleteInput(env.allocator, bytes);
+    const alloc = structural.workAllocator(env) orelse return .{ .die = outcomes.Defect.out_of_memory("schema parser requires R.memory and work_region") };
+    var scanner = std.json.Scanner.initCompleteInput(alloc, bytes);
     defer scanner.deinit();
     while (true) {
         const token = scanner.next() catch |err| {
-            if (err == error.OutOfMemory) return .{ .die = outcomes.Defect.out_of_memory };
+            if (err == error.OutOfMemory) return .{ .die = outcomes.Defect.out_of_memory("schema parser scanner allocation failed") };
             return .{ .fail = Issue.init(env, .decode, .invalid_value) };
         };
         const scalar = switch (token) {
@@ -79,7 +81,7 @@ pub fn parseWith(
         }
         if (token == .end_of_document) break;
     }
-    var document = std.json.parseFromSlice(std.json.Value, env.allocator, bytes, .{
+    var document = std.json.parseFromSlice(std.json.Value, alloc, bytes, .{
         .allocate = .alloc_always,
         .parse_numbers = false,
         .max_value_len = limits.max_value_bytes,
@@ -89,7 +91,7 @@ pub fn parseWith(
             .last_wins => .use_last,
         },
     }) catch |err| {
-        if (err == error.OutOfMemory) return .{ .die = outcomes.Defect.out_of_memory };
+        if (err == error.OutOfMemory) return .{ .die = outcomes.Defect.out_of_memory("schema parser document allocation failed") };
         return .{ .fail = Issue.init(env, .decode, if (err == error.DuplicateField) .duplicate_field else .invalid_value) };
     };
     const decoded = decode_value(env, &document.value);
@@ -97,11 +99,11 @@ pub fn parseWith(
         document.deinit();
         return outcomes.castFailure(legacy.Parsed(T), decoded);
     }
-    const result = legacy.Parsed(T).init(env.allocator, document, decoded.success) catch {
+    const result = legacy.Parsed(T).init(alloc, document, decoded.success) catch {
         var discarded = decoded.success;
         outcomes.discardPayload(&discarded);
         document.deinit();
-        return .{ .die = outcomes.Defect.out_of_memory };
+        return .{ .die = outcomes.Defect.out_of_memory("schema parser owner allocation failed") };
     };
     return .{ .success = result };
 }

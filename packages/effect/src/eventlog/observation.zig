@@ -1,8 +1,8 @@
 //! Journal/cursor progress remains authoritative; reactive invalidation is a
 //! recoverable hint emitted only after an import is known applied or already
 //! applied. Repeating an import repairs a notification lost after commit.
-const outcomes = @import("../outcome.zig");
-const effects = @import("../effect.zig");
+const outcomes = @import("../core/outcome.zig");
+const effects = @import("../core/effect.zig");
 const journal = @import("event_journal.zig");
 const message = @import("event_log_message.zig");
 const atom_registry = @import("../reactivity/atom_registry.zig");
@@ -68,9 +68,10 @@ pub fn importAndInvalidate(
     comptime E: type,
     comptime R: type,
     comptime import_effect: effects.Effect(message.ImportResult, E, R),
-    comptime select_registry: fn (*const R) *atom_registry.Registry,
+    comptime select_registry: anytype,
     comptime select_key: fn (*const R) []const u8,
 ) effects.Effect(message.ImportResult, Error(E), R) {
+    comptime _ = atom_registry.domainOfSelector(R, select_registry, "eventlog.observation.importAndInvalidate");
     const Out = effects.Effect(message.ImportResult, Error(E), R);
     const Adapter = struct {
         fn sourceError(problem: E) Error(E) {
@@ -164,9 +165,10 @@ pub fn appendAndInvalidate(
     comptime E: type,
     comptime R: type,
     comptime append_effect: effects.Effect(local.AppendResult(Success), E, R),
-    comptime select_registry: fn (*const R) *atom_registry.Registry,
+    comptime select_registry: anytype,
     comptime select_key: fn (*const R) []const u8,
 ) effects.Effect(local.AppendResult(Success), AppendObservationError(E, Success), R) {
+    comptime _ = atom_registry.domainOfSelector(R, select_registry, "eventlog.observation.appendAndInvalidate");
     const Result = local.AppendResult(Success);
     const Failure = AppendObservationError(E, Success);
     const Out = effects.Effect(Result, Failure, R);

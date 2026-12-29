@@ -2,8 +2,11 @@
 //! with reads and writes under one local commit gate; they do not claim
 //! cross-process durability or multi-key atomicity.
 const std = @import("std");
-const outcomes = @import("../outcome.zig");
-const deadlines = @import("../deadline.zig");
+const outcomes = @import("../core/outcome.zig");
+const effects = @import("../core/effect.zig");
+const deadlines = @import("../services/deadline.zig");
+const rt = @import("../runtime/state.zig");
+const diagnostics = @import("../runtime/diagnostics.zig");
 const contracts = @import("key_value_store.zig");
 const batches = @import("batch_store.zig");
 const PersistenceError = @import("persistence_error.zig").Error;
@@ -36,17 +39,15 @@ pub fn MemoryPersistence(comptime R: type, comptime now: fn (*const R) deadlines
         data: std.StringHashMap(Entry),
         next_revision: u64 = 0,
 
-        /// Create an in-memory key/value persistence provider using the caller environment.
-        /// Parameters:
-        /// - `env: *const R`: Borrowed caller environment supplying allocator, I/O, and selected
-        ///   capabilities.
-        /// Returns (`Self`): a persistence provider bound to the supplied environment.
-        pub fn init(env: *const R) Self {
-            if (R == void or !@hasField(R, "allocator") or @FieldType(R, "allocator") != std.mem.Allocator)
-                @compileError("MemoryPersistence requires caller allocator in R");
-            if (R == void or !@hasField(R, "io") or @FieldType(R, "io") != std.Io)
-                @compileError("MemoryPersistence requires caller io in R");
-            return .{ .allocator = env.allocator, .io = env.io, .data = std.StringHashMap(Entry).init(env.allocator) };
+        /// Create an in-memory key/value persistence provider using an explicit
+        /// regional allocator (drawn from `R.memory`) and the caller environment's `io`.
+        pub fn init(env: *const R, allocator: std.mem.Allocator) Self {
+            if (R == void or @hasField(R, "allocator"))
+                @compileError(diagnostics.allocator_removed);
+            if (R == void or !@hasField(R, "io"))
+                @compileError(diagnostics.io_field);
+            const svcs = rt.services(R, env);
+            return .{ .allocator = allocator, .io = svcs.io.?, .data = std.StringHashMap(Entry).init(allocator) };
         }
 
         /// Expose the in-memory key-value-store capability.
@@ -80,15 +81,17 @@ pub fn MemoryPersistence(comptime R: type, comptime now: fn (*const R) deadlines
             const owner: *Self = @ptrCast(@alignCast(data.?));
             return Batch.ReadEffect.fromOwned(env, BatchKeys{ .owner = owner, .keys = keys }, struct {
                 fn run(capture: *const BatchKeys, read_env: *const R) outcomes.Exit(Batch.ReadReport, Failure) {
-                    const items = read_env.allocator.alloc(batches.Item(contracts.Read, Failure), capture.keys.len) catch
-                        return .{ .die = outcomes.Defect.out_of_memory };
+                    const alloc = effects.resolveWorkAllocator(R, read_env, .{}) orelse
+                        return .{ .die = outcomes.Defect.out_of_memory(diagnostics.missing_runtime_storage) };
+                    const items = alloc.alloc(batches.Item(contracts.Read, Failure), capture.keys.len) catch
+                        return .{ .die = outcomes.Defect.out_of_memory(diagnostics.allocation_failed) };
                     for (items) |*item| item.* = .not_attempted;
                     for (capture.keys, 0..) |key, index| {
-                        const result = capture.owner.readNow(read_env.allocator, key, now(read_env));
+                        const result = capture.owner.readNow(alloc, key, now(read_env));
                         items[index] = .{ .attempted = result };
                         if (result != .success) break;
                     }
-                    return .{ .success = .{ .items = items, .allocator = read_env.allocator } };
+                    return .{ .success = .{ .items = items, .allocator = alloc } };
                 }
             }.run);
         }
@@ -97,15 +100,17 @@ pub fn MemoryPersistence(comptime R: type, comptime now: fn (*const R) deadlines
             const owner: *Self = @ptrCast(@alignCast(data.?));
             return Batch.WriteEffect.fromOwned(env, BatchWrites{ .owner = owner, .writes = writes }, struct {
                 fn run(capture: *const BatchWrites, read_env: *const R) outcomes.Exit(Batch.WriteReport, Failure) {
-                    const items = read_env.allocator.alloc(batches.Item(contracts.WriteAcknowledgement, Failure), capture.writes.len) catch
-                        return .{ .die = outcomes.Defect.out_of_memory };
+                    const alloc = effects.resolveWorkAllocator(R, read_env, .{}) orelse
+                        return .{ .die = outcomes.Defect.out_of_memory(diagnostics.missing_runtime_storage) };
+                    const items = alloc.alloc(batches.Item(contracts.WriteAcknowledgement, Failure), capture.writes.len) catch
+                        return .{ .die = outcomes.Defect.out_of_memory(diagnostics.allocation_failed) };
                     for (items) |*item| item.* = .not_attempted;
                     for (capture.writes, 0..) |write, index| {
                         const result = capture.owner.writeNow(write.key, write.bytes, write.expiry);
                         items[index] = .{ .attempted = result };
                         if (result != .success) break;
                     }
-                    return .{ .success = .{ .items = items, .allocator = read_env.allocator } };
+                    return .{ .success = .{ .items = items, .allocator = alloc } };
                 }
             }.run);
         }
@@ -114,15 +119,17 @@ pub fn MemoryPersistence(comptime R: type, comptime now: fn (*const R) deadlines
             const owner: *Self = @ptrCast(@alignCast(data.?));
             return Batch.WriteEffect.fromOwned(env, BatchKeys{ .owner = owner, .keys = keys }, struct {
                 fn run(capture: *const BatchKeys, read_env: *const R) outcomes.Exit(Batch.WriteReport, Failure) {
-                    const items = read_env.allocator.alloc(batches.Item(contracts.WriteAcknowledgement, Failure), capture.keys.len) catch
-                        return .{ .die = outcomes.Defect.out_of_memory };
+                    const alloc = effects.resolveWorkAllocator(R, read_env, .{}) orelse
+                        return .{ .die = outcomes.Defect.out_of_memory(diagnostics.missing_runtime_storage) };
+                    const items = alloc.alloc(batches.Item(contracts.WriteAcknowledgement, Failure), capture.keys.len) catch
+                        return .{ .die = outcomes.Defect.out_of_memory(diagnostics.allocation_failed) };
                     for (items) |*item| item.* = .not_attempted;
                     for (capture.keys, 0..) |key, index| {
                         const result = capture.owner.removeNow(key);
                         items[index] = .{ .attempted = result };
                         if (result != .success) break;
                     }
-                    return .{ .success = .{ .items = items, .allocator = read_env.allocator } };
+                    return .{ .success = .{ .items = items, .allocator = alloc } };
                 }
             }.run);
         }
@@ -131,7 +138,9 @@ pub fn MemoryPersistence(comptime R: type, comptime now: fn (*const R) deadlines
             const owner: *Self = @ptrCast(@alignCast(data.?));
             return Plain.ReadEffect.fromOwned(env, ReadCapture{ .owner = owner, .key = key }, struct {
                 fn run(capture: *const ReadCapture, read_env: *const R) outcomes.Exit(contracts.Read, Failure) {
-                    return capture.owner.readNow(read_env.allocator, capture.key, now(read_env));
+                    const alloc = effects.resolveWorkAllocator(R, read_env, .{}) orelse
+                        return .{ .die = outcomes.Defect.out_of_memory(diagnostics.missing_runtime_storage) };
+                    return capture.owner.readNow(alloc, capture.key, now(read_env));
                 }
             }.run);
         }
@@ -158,7 +167,9 @@ pub fn MemoryPersistence(comptime R: type, comptime now: fn (*const R) deadlines
             const owner: *Self = @ptrCast(@alignCast(data.?));
             return Conditional.ReadEffect.fromOwned(env, ReadCapture{ .owner = owner, .key = key }, struct {
                 fn run(capture: *const ReadCapture, read_env: *const R) outcomes.Exit(contracts.ReadVersioned, Failure) {
-                    return capture.owner.readVersionedNow(read_env.allocator, capture.key, now(read_env));
+                    const alloc = effects.resolveWorkAllocator(R, read_env, .{}) orelse
+                        return .{ .die = outcomes.Defect.out_of_memory(diagnostics.missing_runtime_storage) };
+                    return capture.owner.readVersionedNow(alloc, capture.key, now(read_env));
                 }
             }.run);
         }
@@ -181,7 +192,7 @@ pub fn MemoryPersistence(comptime R: type, comptime now: fn (*const R) deadlines
                 self.discardKey(key);
                 return .{ .success = .expired };
             }
-            const copy = allocator.dupe(u8, entry.value) catch return .{ .die = outcomes.Defect.out_of_memory };
+            const copy = allocator.dupe(u8, entry.value) catch return .{ .die = outcomes.Defect.out_of_memory(diagnostics.allocation_failed) };
             return .{ .success = .{ .found = .{ .items = copy, .allocator = allocator } } };
         }
 
@@ -194,16 +205,16 @@ pub fn MemoryPersistence(comptime R: type, comptime now: fn (*const R) deadlines
                 self.discardKey(key);
                 return .{ .success = .expired };
             }
-            const copy = allocator.dupe(u8, entry.value) catch return .{ .die = outcomes.Defect.out_of_memory };
+            const copy = allocator.dupe(u8, entry.value) catch return .{ .die = outcomes.Defect.out_of_memory(diagnostics.allocation_failed) };
             return .{ .success = .{ .found = .{ .bytes = .{ .items = copy, .allocator = allocator }, .revision = .{ .present = entry.revision } } } };
         }
 
         fn writeNow(self: *Self, key: []const u8, value: []const u8, expiry: deadlines.Deadline) outcomes.Exit(contracts.WriteAcknowledgement, Failure) {
             if (key.len == 0) return .{ .fail = .malformed };
-            const key_copy = self.allocator.dupe(u8, key) catch return .{ .die = outcomes.Defect.out_of_memory };
+            const key_copy = self.allocator.dupe(u8, key) catch return .{ .die = outcomes.Defect.out_of_memory(diagnostics.allocation_failed) };
             var use_key = false;
             defer if (!use_key) self.allocator.free(key_copy);
-            const value_copy = self.allocator.dupe(u8, value) catch return .{ .die = outcomes.Defect.out_of_memory };
+            const value_copy = self.allocator.dupe(u8, value) catch return .{ .die = outcomes.Defect.out_of_memory(diagnostics.allocation_failed) };
             var use_value = false;
             defer if (!use_value) self.allocator.free(value_copy);
 
@@ -216,7 +227,7 @@ pub fn MemoryPersistence(comptime R: type, comptime now: fn (*const R) deadlines
                 existing.expiry = expiry;
                 existing.revision = revision;
             } else {
-                self.data.ensureUnusedCapacity(1) catch return .{ .die = outcomes.Defect.out_of_memory };
+                self.data.ensureUnusedCapacity(1) catch return .{ .die = outcomes.Defect.out_of_memory(diagnostics.allocation_failed) };
                 self.data.putAssumeCapacity(key_copy, .{ .key = key_copy, .value = value_copy, .expiry = expiry, .revision = revision });
                 use_key = true;
             }
@@ -235,10 +246,10 @@ pub fn MemoryPersistence(comptime R: type, comptime now: fn (*const R) deadlines
 
         fn compareNow(self: *Self, key: []const u8, expected: contracts.Revision, replacement: ?[]const u8, expiry: deadlines.Deadline, observed_at: deadlines.WallInstant) outcomes.Exit(contracts.ConditionalAcknowledgement, Failure) {
             if (key.len == 0) return .{ .fail = .malformed };
-            const key_copy = self.allocator.dupe(u8, key) catch return .{ .die = outcomes.Defect.out_of_memory };
+            const key_copy = self.allocator.dupe(u8, key) catch return .{ .die = outcomes.Defect.out_of_memory(diagnostics.allocation_failed) };
             var use_key = false;
             defer if (!use_key) self.allocator.free(key_copy);
-            const value_copy: ?[]u8 = if (replacement) |bytes| self.allocator.dupe(u8, bytes) catch return .{ .die = outcomes.Defect.out_of_memory } else null;
+            const value_copy: ?[]u8 = if (replacement) |bytes| self.allocator.dupe(u8, bytes) catch return .{ .die = outcomes.Defect.out_of_memory(diagnostics.allocation_failed) } else null;
             var use_value = false;
             defer if (!use_value) if (value_copy) |bytes| self.allocator.free(bytes);
 
@@ -255,7 +266,7 @@ pub fn MemoryPersistence(comptime R: type, comptime now: fn (*const R) deadlines
                     existing.expiry = expiry;
                     existing.revision = revision;
                 } else {
-                    self.data.ensureUnusedCapacity(1) catch return .{ .die = outcomes.Defect.out_of_memory };
+                    self.data.ensureUnusedCapacity(1) catch return .{ .die = outcomes.Defect.out_of_memory(diagnostics.allocation_failed) };
                     self.data.putAssumeCapacity(key_copy, .{ .key = key_copy, .value = bytes, .expiry = expiry, .revision = revision });
                     use_key = true;
                 }

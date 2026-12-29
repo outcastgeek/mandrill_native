@@ -1,7 +1,8 @@
 //! Compatibility decoder API and parsed-document ownership for typed schemas.
 const std = @import("std");
-const outcomes = @import("outcome.zig");
-const effects = @import("effect.zig");
+const outcomes = @import("core/outcome.zig");
+const effects = @import("core/effect.zig");
+const structural = @import("schema/internal/structural.zig");
 
 const Document = struct {
     source: std.json.Parsed(std.json.Value),
@@ -18,6 +19,7 @@ pub fn Parsed(comptime A: type) type {
         /// Ownership marker read by `Exit`/`Result` cleanup helpers; this payload implements `deinit`
         /// and must be released after use.
         pub const effect_owned_payload = true;
+        pub const effect_output_owner_witness = true;
         value: A,
         document: *Document,
 
@@ -56,7 +58,7 @@ pub fn Parsed(comptime A: type) type {
         /// Parameters:
         /// - `self: *const @This()`: Borrowed receiver; the caller keeps the referenced object alive through this call, and this pointer cannot mutate it.
         /// Returns (`error{OutOfMemory}!@This()`): copied value on success; `OutOfMemory` if owned storage could not be cloned. The source remains valid.
-        pub fn clone(self: *const @This()) error{OutOfMemory}!@This() {
+        pub fn clone(self: *const @This()) outcomes.CloneError!@This() {
             const value = try outcomes.clonePayload(self.value);
             _ = self.document.references.fetchAdd(1, .monotonic);
             return .{ .value = value, .document = self.document };
@@ -184,19 +186,20 @@ pub fn Schema(comptime A: type, comptime E: type) type {
         ///   static.
         /// Returns (`outcomes.Exit(Parsed(A), E)`): Carries `Parsed(A)` on `.success` or `E` on `.fail`; `.die`, `.interrupt`, and `.cleanup` preserve other terminal causes.
         pub fn parseBytes(comptime self: Self, env: anytype, bytes: []const u8, comptime on_syntax: fn (std.json.ParseError(std.json.Scanner)) E) outcomes.Exit(Parsed(A), E) {
-            var document = std.json.parseFromSlice(std.json.Value, env.allocator, bytes, .{ .allocate = .alloc_always }) catch |err| {
-                if (err == error.OutOfMemory) return .{ .die = outcomes.Defect.out_of_memory };
+            const alloc = structural.workAllocator(env) orelse return .{ .die = outcomes.Defect.out_of_memory("schema parseBytes requires R.memory and work_region") };
+            var document = std.json.parseFromSlice(std.json.Value, alloc, bytes, .{ .allocate = .alloc_always }) catch |err| {
+                if (err == error.OutOfMemory) return .{ .die = outcomes.Defect.out_of_memory("schema parseBytes allocation failed") };
                 return .{ .fail = on_syntax(err) };
             };
             const value = self.decoder(document.value);
             if (value == .success) {
-                const owner = env.allocator.create(Document) catch {
+                const owner = alloc.create(Document) catch {
                     var discarded = value;
                     discarded.deinit();
                     document.deinit();
-                    return .{ .die = outcomes.Defect.out_of_memory };
+                    return .{ .die = outcomes.Defect.out_of_memory("schema parseBytes document allocation failed") };
                 };
-                owner.* = .{ .source = document, .allocator = env.allocator };
+                owner.* = .{ .source = document, .allocator = alloc };
                 return .{ .success = .{ .value = value.success, .document = owner } };
             }
             // Declared errors must own their data or borrow independent input;

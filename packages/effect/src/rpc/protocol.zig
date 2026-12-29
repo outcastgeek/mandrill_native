@@ -1,10 +1,11 @@
 //! Closed typed RPC definitions. A request is paired with its own result,
 //! domain error and handler before a protocol can be completed.
 const std = @import("std");
-const effects = @import("../effect.zig");
-const outcomes = @import("../outcome.zig");
+const effects = @import("../core/effect.zig");
+const streams = @import("../core/stream.zig");
+const outcomes = @import("../core/outcome.zig");
 const ProtocolError = @import("rpc_error.zig").Protocol;
-const keys = @import("../primary_key.zig");
+const keys = @import("../services/primary_key.zig");
 const envelope = @import("envelope.zig");
 const codec_contract = @import("../schema/internal/codec_contract.zig");
 
@@ -231,7 +232,7 @@ pub fn UnaryHandler(comptime Operation: type, comptime R: type) type {
             const Input = struct { context: *const Context, request_value: *const Operation.Request };
             const InputEffect = effects.Effect(Input, Operation.DomainError, R);
             var selected = InputEffect.fromOwnedSuccess(env, .{ .context = context, .request_value = request_value });
-            return selected.flatMapOwned(env, struct {
+            return selected.flatMapOwned(env, Operation.Success, struct {
                 fn start(input: Input, supplied: *const R) Program {
                     return self.handler(input.context.*, input.request_value, supplied);
                 }
@@ -289,8 +290,8 @@ pub fn Streaming(comptime RequestCodec: type, comptime ChunkCodec: type, comptim
             /// borrowed fields retain their original lifetime.
             /// Parameters:
             /// - `self: *const @This()`: Borrowed receiver; the caller keeps the referenced object alive through this call, and this pointer cannot mutate it.
-            /// Returns (`error{OutOfMemory}!@This()`): copied value on success; `OutOfMemory` if owned storage could not be cloned. The source remains valid.
-            pub fn clone(self: *const @This()) error{OutOfMemory}!@This() {
+            /// Returns (`outcomes.CloneError!@This()`): copied value on success; error if owned storage could not be cloned. The source remains valid.
+            pub fn clone(self: *const @This()) outcomes.CloneError!@This() {
                 return switch (self.*) {
                     .chunk => |value| .{ .chunk = try outcomes.clonePayload(value) },
                     .terminal => |value| .{ .terminal = try outcomes.clonePayload(value) },
@@ -378,10 +379,10 @@ pub fn Streaming(comptime RequestCodec: type, comptime ChunkCodec: type, comptim
         pub fn handledBy(
             comptime self: Self,
             comptime R: type,
-            comptime handler: fn (*const Request, *const R) effects.Stream(Event, DomainError, R),
+            comptime handler: fn (*const Request, *const R) streams.Stream(Event, DomainError, R),
         ) StreamHandler(Self, R) {
             return self.handledByContext(R, struct {
-                fn invoke(_: Context, request_value: *const Request, env: *const R) effects.Stream(Event, DomainError, R) {
+                fn invoke(_: Context, request_value: *const Request, env: *const R) streams.Stream(Event, DomainError, R) {
                     return handler(request_value, env);
                 }
             }.invoke);
@@ -392,13 +393,13 @@ pub fn Streaming(comptime RequestCodec: type, comptime ChunkCodec: type, comptim
         /// - `self: comptime Self`: Compile-time current value passed by value; ownership follows this
         ///   operation’s contract.
         /// - `R: comptime type`: Caller-defined environment type supplying the dependencies needed by this operation.
-        /// - `handler: comptime fn (Context, *const Request, *const R) effects.Stream(Event, DomainError, R)`: Compile-time typed callback; its signature is checked at comptime where
+        /// - `handler: comptime fn (Context, *const Request, *const R) streams.Stream(Event, DomainError, R)`: Compile-time typed callback; its signature is checked at comptime where
         ///   static.
         /// Returns (`StreamHandler(Self, R)`): A completed typed handler binding its operation to the selected environment.
         pub fn handledByContext(
             comptime self: Self,
             comptime R: type,
-            comptime handler: fn (Context, *const Request, *const R) effects.Stream(Event, DomainError, R),
+            comptime handler: fn (Context, *const Request, *const R) streams.Stream(Event, DomainError, R),
         ) StreamHandler(Self, R) {
             self.validate();
             return .{ .operation = self, .handler = handler };
@@ -420,7 +421,7 @@ pub fn StreamHandler(comptime Operation: type, comptime R: type) type {
         /// Exact caller environment type required when the description runs.
         pub const Environment = R;
         operation: Operation,
-        handler: *const fn (Context, *const Operation.Request, *const R) effects.Stream(Operation.Event, Operation.DomainError, R),
+        handler: *const fn (Context, *const Operation.Request, *const R) streams.Stream(Operation.Event, Operation.DomainError, R),
 
         /// Open the selected scoped resource or stream.
         /// Parameters:
@@ -430,8 +431,8 @@ pub fn StreamHandler(comptime Operation: type, comptime R: type) type {
         ///   joined it.
         /// - `env: *const R`: Borrowed caller environment supplying allocator, I/O, and selected
         ///   capabilities.
-        /// Returns (`effects.Stream(Operation.Event, Operation.DomainError, R)`): A lazy typed Stream; the caller consumes it under its scope and handles terminal Exit.
-        pub fn open(comptime self: Self, request: *const Operation.Request, env: *const R) effects.Stream(Operation.Event, Operation.DomainError, R) {
+        /// Returns (`streams.Stream(Operation.Event, Operation.DomainError, R)`): A lazy typed Stream; the caller consumes it under its scope and handles terminal Exit.
+        pub fn open(comptime self: Self, request: *const Operation.Request, env: *const R) streams.Stream(Operation.Event, Operation.DomainError, R) {
             self.operation.validate();
             return self.handler(Context.empty, request, env);
         }
@@ -445,13 +446,13 @@ pub fn StreamHandler(comptime Operation: type, comptime R: type) type {
         ///   joined it.
         /// - `env: *const R`: Borrowed caller environment supplying allocator, I/O, and selected
         ///   capabilities.
-        /// Returns (`effects.Stream(Operation.Event, Operation.DomainError, R)`): A lazy typed Stream; the caller consumes it under its scope and handles terminal Exit.
+        /// Returns (`streams.Stream(Operation.Event, Operation.DomainError, R)`): A lazy typed Stream; the caller consumes it under its scope and handles terminal Exit.
         pub fn openWith(
             comptime self: Self,
             context: Context,
             request: *const Operation.Request,
             env: *const R,
-        ) effects.Stream(Operation.Event, Operation.DomainError, R) {
+        ) streams.Stream(Operation.Event, Operation.DomainError, R) {
             self.operation.validate();
             return self.handler(context, request, env);
         }
@@ -656,7 +657,7 @@ pub fn Protocol(comptime handlers: anytype) type {
             comptime operation: anytype,
             request: *const @TypeOf(operation).Request,
             env: *const R,
-        ) effects.Stream(@TypeOf(operation).Event, @TypeOf(operation).DomainError, R) {
+        ) streams.Stream(@TypeOf(operation).Event, @TypeOf(operation).DomainError, R) {
             inline for (handlers) |handler| {
                 if (comptime @TypeOf(handler.operation) == @TypeOf(operation) and
                     std.mem.eql(u8, handler.operation.name, operation.name) and

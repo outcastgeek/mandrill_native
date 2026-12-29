@@ -1,8 +1,13 @@
 //! Collection descriptions delegate ordering, bounded admission and draining
-//! to the existing traversal authority. Runtime rows only retain typed inputs.
+//! to the existing traversal authority. Runtime rows only retain typed inputs
+//! allocated strictly from sealed `R.memory`.
 const std = @import("std");
-const effects = @import("../effect.zig");
-const outcomes = @import("../outcome.zig");
+const effects = @import("../core/effect.zig");
+const combinators = @import("../core/combinators.zig");
+const outcomes = @import("../core/outcome.zig");
+const io_types = @import("../io/types.zig");
+const rt = @import("../runtime/state.zig");
+const diagnostics = @import("../runtime/diagnostics.zig");
 const inference = @import("inference.zig");
 const roles = @import("roles.zig");
 const ownership = @import("ownership.zig");
@@ -42,26 +47,35 @@ pub fn allOf(comptime P: type, comptime programs: anytype) Collected(P) {
         }
         break :blk values;
     };
-    return P.all(&stored);
+    return P.forEach(P, &stored, struct {
+        fn run(item: P) P {
+            return item.borrow();
+        }
+    }.run);
 }
 pub fn allBorrowed(programs: anytype) Collected(Program(@TypeOf(programs))) {
-    return Program(@TypeOf(programs)).all(programs);
+    const P = Program(@TypeOf(programs));
+    return P.forEach(P, programs, struct {
+        fn run(item: P) P {
+            return item.borrow();
+        }
+    }.run);
 }
-pub fn allConcurrent(comptime programs: anytype, concurrency: usize) Collected(Program(@TypeOf(programs))) {
+pub fn allConcurrent(comptime domain: io_types.IoDomainId, comptime programs: anytype, concurrency: usize) Collected(Program(@TypeOf(programs))) {
     const P = Program(@TypeOf(programs));
     const stored = comptime blk: {
         var values: [programs.len]P = undefined;
         for (programs, 0..) |program, index| values[index] = program;
         break :blk values;
     };
-    return P.allConcurrent(concurrency, &stored);
+    return P.allConcurrent(domain, concurrency, @as([]const P, &stored));
 }
-pub fn allConcurrentStatic(comptime programs: anytype, comptime concurrency: usize) Collected(Program(@TypeOf(programs))) {
+pub fn allConcurrentStatic(comptime domain: io_types.IoDomainId, comptime programs: anytype, comptime concurrency: usize) Collected(Program(@TypeOf(programs))) {
     if (concurrency == 0) @compileError("allConcurrent concurrency must be positive");
-    return allConcurrent(programs, concurrency);
+    return allConcurrent(domain, programs, concurrency);
 }
-pub fn allConcurrentBorrowed(programs: anytype, concurrency: usize) Collected(Program(@TypeOf(programs))) {
-    return Program(@TypeOf(programs)).allConcurrent(concurrency, programs);
+pub fn allConcurrentBorrowed(comptime domain: io_types.IoDomainId, programs: anytype, concurrency: usize) Collected(Program(@TypeOf(programs))) {
+    return Program(@TypeOf(programs)).allConcurrent(domain, concurrency, programs);
 }
 
 /// Consume both an owning descriptions slice and each description it stores.
@@ -120,18 +134,18 @@ pub fn forEach(env: anytype, values: anytype, comptime supplied: anytype) Collec
         }
     }.run });
 }
-pub fn forEachConcurrent(env: anytype, values: anytype, concurrency: usize, comptime supplied: anytype) Collected(PlainBody(Item(@TypeOf(values)), @typeInfo(@TypeOf(env)).pointer.child, supplied)) {
+pub fn forEachConcurrent(comptime domain: io_types.IoDomainId, env: anytype, values: anytype, concurrency: usize, comptime supplied: anytype) Collected(PlainBody(Item(@TypeOf(values)), @typeInfo(@TypeOf(env)).pointer.child, supplied)) {
     const R = @typeInfo(@TypeOf(env)).pointer.child;
     const Input = Item(@TypeOf(values));
     const P = PlainBody(Input, R, supplied);
-    return forEachConcurrentCaptured(env, values, @as(void, {}), concurrency, .{ .body = struct {
+    return forEachConcurrentCaptured(domain, env, values, @as(void, {}), concurrency, .{ .body = struct {
         fn run(_: *const void, item: *const Input, current: *const R) P {
             return roles.get("body", supplied)(item, current);
         }
     }.run });
 }
 
-fn build(env: anytype, values: anytype, capture: anytype, owned_values: anytype, concurrency: ?usize, comptime concurrent: bool, comptime supplied: anytype) Collected(Body(@TypeOf(capture), Item(@TypeOf(values)), @typeInfo(@TypeOf(env)).pointer.child, supplied)) {
+fn build(comptime domain: ?io_types.IoDomainId, env: anytype, values: anytype, capture: anytype, owned_values: anytype, concurrency: ?usize, comptime concurrent: bool, comptime supplied: anytype) Collected(Body(@TypeOf(capture), Item(@TypeOf(values)), @typeInfo(@TypeOf(env)).pointer.child, supplied)) {
     const T = @TypeOf(capture);
     const Input = Item(@TypeOf(values));
     const InputOwner = @TypeOf(owned_values);
@@ -169,9 +183,9 @@ fn build(env: anytype, values: anytype, capture: anytype, owned_values: anytype,
         fn transform(row: Storage.Row) P {
             return P.deferBorrowed(Storage.Row, &row.storage.rows[row.index], body);
         }
-        fn collection(owner: *const Owner, _: *const R) Out {
+        fn collection(owner: *const Owner, _: void, _: *const R) Out {
             const storage = owner.storage;
-            if (comptime concurrent) return P.forEachConcurrent(Storage.Row, storage.concurrency.?, storage.rows, transform);
+            if (comptime concurrent) return P.forEachConcurrent(domain.?, Storage.Row, storage.concurrency.?, storage.rows, transform);
             return P.forEach(Storage.Row, storage.rows, transform);
         }
     };
@@ -180,7 +194,7 @@ fn build(env: anytype, values: anytype, capture: anytype, owned_values: anytype,
     if (comptime concurrent) if (concurrency.? == 0) {
         inputs.deinit();
         ownership.discard(&owned_items);
-        return Out.die(.{ .kind = .invalid_configuration, .message = @import("../internal/diagnostics.zig").concurrency_must_be_positive });
+        return Out.die(.{ .kind = .invalid_configuration, .message = diagnostics.concurrency_must_be_positive });
     };
     if (comptime concurrent) {
         var permitted = ownership.concurrentValue(&capture);
@@ -191,35 +205,41 @@ fn build(env: anytype, values: anytype, capture: anytype, owned_values: anytype,
             return Out.die(.{ .kind = .invalid_configuration, .message = "forEachConcurrent single_thread retained capture cannot cross a concurrent worker boundary" });
         }
     }
-    const storage = env.allocator.create(Storage) catch {
+    const alloc = effects.resolveWorkAllocator(R, env, rt.services(R, env)) orelse {
         inputs.deinit();
         ownership.discard(&owned_items);
-        return Out.die(outcomes.Defect.out_of_memory);
+        return Out.die(outcomes.Defect.init(.invalid_configuration, diagnostics.missing_runtime_storage));
     };
-    const rows = env.allocator.alloc(Storage.Row, values.len) catch {
+    const storage = alloc.create(Storage) catch {
         inputs.deinit();
         ownership.discard(&owned_items);
-        env.allocator.destroy(storage);
-        return Out.die(outcomes.Defect.out_of_memory);
+        return Out.die(outcomes.Defect.out_of_memory(diagnostics.allocation_failed));
     };
-    storage.* = .{ .allocator = env.allocator, .inputs = inputs, .owned_items = owned_items, .values = values, .rows = rows, .concurrency = concurrency };
+    const rows = alloc.alloc(Storage.Row, values.len) catch {
+        inputs.deinit();
+        ownership.discard(&owned_items);
+        alloc.destroy(storage);
+        return Out.die(outcomes.Defect.out_of_memory(diagnostics.allocation_failed));
+    };
+    storage.* = .{ .allocator = alloc, .inputs = inputs, .owned_items = owned_items, .values = values, .rows = rows, .concurrency = concurrency };
     for (rows, 0..) |*row, index| row.* = .{ .storage = storage, .index = index };
-    return @import("../dsl.zig").owned(env, Owner{ .storage = storage }, Adapter.collection);
+    var seed = effects.Effect(void, P.Error, R).succeed({});
+    return combinators.flatMapCapturedOwned(&seed, env, Out.Success, Owner{ .storage = storage }, Adapter.collection);
 }
 
 /// Input pointers are borrows. The supplied collection outlives every run,
 /// including suspended item bodies and their finalizers.
 pub fn forEachCaptured(env: anytype, values: anytype, capture: anytype, comptime supplied: anytype) Collected(Body(@TypeOf(capture), Item(@TypeOf(values)), @typeInfo(@TypeOf(env)).pointer.child, supplied)) {
-    return build(env, values, capture, @as(void, {}), null, false, supplied);
+    return build(null, env, values, capture, @as(void, {}), null, false, supplied);
 }
-pub fn forEachConcurrentCaptured(env: anytype, values: anytype, capture: anytype, concurrency: usize, comptime supplied: anytype) Collected(Body(@TypeOf(capture), Item(@TypeOf(values)), @typeInfo(@TypeOf(env)).pointer.child, supplied)) {
+pub fn forEachConcurrentCaptured(comptime domain: io_types.IoDomainId, env: anytype, values: anytype, capture: anytype, concurrency: usize, comptime supplied: anytype) Collected(Body(@TypeOf(capture), Item(@TypeOf(values)), @typeInfo(@TypeOf(env)).pointer.child, supplied)) {
     comptime ownership.requireConcurrent(@TypeOf(capture), "forEachConcurrent");
     comptime ownership.requireConcurrent(Item(@TypeOf(values)), "forEachConcurrent.item");
-    return build(env, values, capture, @as(void, {}), concurrency, true, supplied);
+    return build(domain, env, values, capture, @as(void, {}), concurrency, true, supplied);
 }
-pub fn forEachConcurrentCapturedStatic(env: anytype, values: anytype, capture: anytype, comptime concurrency: usize, comptime supplied: anytype) Collected(Body(@TypeOf(capture), Item(@TypeOf(values)), @typeInfo(@TypeOf(env)).pointer.child, supplied)) {
+pub fn forEachConcurrentCapturedStatic(comptime domain: io_types.IoDomainId, env: anytype, values: anytype, capture: anytype, comptime concurrency: usize, comptime supplied: anytype) Collected(Body(@TypeOf(capture), Item(@TypeOf(values)), @typeInfo(@TypeOf(env)).pointer.child, supplied)) {
     if (concurrency == 0) @compileError("forEachConcurrent concurrency must be positive");
-    return forEachConcurrentCaptured(env, values, capture, concurrency, supplied);
+    return forEachConcurrentCaptured(domain, env, values, capture, concurrency, supplied);
 }
 
 fn ownedItem(comptime T: type) type {
@@ -230,12 +250,12 @@ fn ownedItem(comptime T: type) type {
     return @typeInfo(Items).pointer.child;
 }
 pub fn forEachOwned(env: anytype, values: anytype, capture: anytype, comptime supplied: anytype) Collected(Body(@TypeOf(capture), ownedItem(@TypeOf(values)), @typeInfo(@TypeOf(env)).pointer.child, supplied)) {
-    return build(env, values.items, capture, values, null, false, supplied);
+    return build(null, env, values.items, capture, values, null, false, supplied);
 }
-pub fn forEachConcurrentOwned(env: anytype, values: anytype, capture: anytype, concurrency: usize, comptime supplied: anytype) Collected(Body(@TypeOf(capture), ownedItem(@TypeOf(values)), @typeInfo(@TypeOf(env)).pointer.child, supplied)) {
+pub fn forEachConcurrentOwned(comptime domain: io_types.IoDomainId, env: anytype, values: anytype, capture: anytype, concurrency: usize, comptime supplied: anytype) Collected(Body(@TypeOf(capture), ownedItem(@TypeOf(values)), @typeInfo(@TypeOf(env)).pointer.child, supplied)) {
     comptime ownership.requireConcurrent(@TypeOf(capture), "forEachConcurrent");
     comptime ownership.requireConcurrent(ownedItem(@TypeOf(values)), "forEachConcurrent.item");
-    return build(env, values.items, capture, values, concurrency, true, supplied);
+    return build(domain, env, values.items, capture, values, concurrency, true, supplied);
 }
 
 fn Factory(comptime T: type, comptime R: type, comptime supplied: anytype) type {
@@ -258,8 +278,8 @@ fn Factory(comptime T: type, comptime R: type, comptime supplied: anytype) type 
                 }
             }.run });
         }
-        fn parallel(stored: *const T, items: Acquire.Success, env: *const R, concurrency: usize) Out {
-            return forEachConcurrentCaptured(env, items.items, stored, concurrency, .{ .body = struct {
+        fn parallel(comptime domain: io_types.IoDomainId, stored: *const T, items: Acquire.Success, env: *const R, concurrency: usize) Out {
+            return forEachConcurrentCaptured(domain, env, items.items, stored, concurrency, .{ .body = struct {
                 fn run(pointer: *const *const T, item: *const Input, current: *const R) P {
                     return roles.get("body", supplied)(pointer.*, item, current);
                 }
@@ -282,7 +302,7 @@ pub fn forEachFactory(env: anytype, capture: anytype, comptime supplied: anytype
     return @import("resources.zig").bracket(env, capture, .{ .acquire = Spec.acquire, .body = Spec.body, .release = Spec.release });
 }
 
-pub fn forEachFactoryConcurrent(env: anytype, capture: anytype, concurrency: usize, comptime supplied: anytype) Factory(@TypeOf(capture), @typeInfo(@TypeOf(env)).pointer.child, supplied).Out {
+pub fn forEachFactoryConcurrent(comptime domain: io_types.IoDomainId, env: anytype, capture: anytype, concurrency: usize, comptime supplied: anytype) Factory(@TypeOf(capture), @typeInfo(@TypeOf(env)).pointer.child, supplied).Out {
     const T = @TypeOf(capture);
     const R = @typeInfo(@TypeOf(env)).pointer.child;
     const Spec = Factory(T, R, supplied);
@@ -290,7 +310,7 @@ pub fn forEachFactoryConcurrent(env: anytype, capture: anytype, concurrency: usi
     if (concurrency == 0) {
         var abandoned = ownership.Capture(T){ .value = capture };
         abandoned.deinit();
-        return Spec.Out.die(.{ .kind = .invalid_configuration, .message = @import("../internal/diagnostics.zig").concurrency_must_be_positive });
+        return Spec.Out.die(.{ .kind = .invalid_configuration, .message = diagnostics.concurrency_must_be_positive });
     }
     const Capture = struct { inputs: T, concurrency: usize };
     const Adapter = struct {
@@ -298,7 +318,7 @@ pub fn forEachFactoryConcurrent(env: anytype, capture: anytype, concurrency: usi
             return Spec.acquire(&stored.inputs, current);
         }
         fn body(stored: *const Capture, items: Spec.Items, current: *const R) Spec.Out {
-            return Spec.parallel(&stored.inputs, items, current, stored.concurrency);
+            return Spec.parallel(domain, &stored.inputs, items, current, stored.concurrency);
         }
         fn release(stored: *const Capture, items: Spec.Items, primary: outcomes.PrimaryOutcome(Spec.Out.Error), current: *const R) effects.Effect(void, Spec.Out.Error, R) {
             return Spec.release(&stored.inputs, items, primary, current);

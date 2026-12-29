@@ -2,8 +2,9 @@
 //! data, while application code stays in typed registries outside the engine.
 //! A recoverable engine must supply its own durable atomic transitions.
 const std = @import("std");
-const outcomes = @import("../outcome.zig");
-const deadlines = @import("../deadline.zig");
+const effects = @import("../core/effect.zig");
+const outcomes = @import("../core/outcome.zig");
+const deadlines = @import("../services/deadline.zig");
 const types = @import("workflow_types.zig");
 const contract = @import("workflow_engine.zig");
 
@@ -88,21 +89,17 @@ pub fn MemoryWorkflowEngine(
         activities: std.array_list.Managed(Activity),
         closed: bool = false,
 
-        /// Create an in-memory workflow engine using the caller environment.
+        /// Create an in-memory workflow engine using explicit regional storage and I/O.
         /// Parameters:
-        /// - `env: *const R`: Borrowed caller environment supplying allocator, I/O, and selected
-        ///   capabilities.
-        /// Returns (`Self`): a workflow engine whose state uses the supplied capabilities.
-        pub fn init(env: *const R) Self {
-            if (R == void or !@hasField(R, "allocator") or @FieldType(R, "allocator") != std.mem.Allocator)
-                @compileError("MemoryWorkflowEngine requires caller allocator in R");
-            if (R == void or !@hasField(R, "io") or @FieldType(R, "io") != std.Io)
-                @compileError("MemoryWorkflowEngine requires caller io in R");
+        /// - `allocator: std.mem.Allocator`: Explicit allocator drawn from sealed `R.memory`.
+        /// - `io: std.Io`: Caller I/O handle drawn from `R.io`.
+        /// Returns (`Self`): a workflow engine bound to the supplied allocator and I/O.
+        pub fn init(allocator: std.mem.Allocator, io: std.Io) Self {
             return .{
-                .allocator = env.allocator,
-                .io = env.io,
-                .executions = std.array_list.Managed(Item).init(env.allocator),
-                .activities = std.array_list.Managed(Activity).init(env.allocator),
+                .allocator = allocator,
+                .io = io,
+                .executions = std.array_list.Managed(Item).init(allocator),
+                .activities = std.array_list.Managed(Activity).init(allocator),
             };
         }
 
@@ -190,10 +187,10 @@ pub fn MemoryWorkflowEngine(
                 if (!sameSubmission(existing, submission)) return .{ .fail = .{ .operation = .definition_conflict } };
                 return .{ .success = .already_present };
             }
-            var prepared = self.submitted(submission) catch return .{ .die = outcomes.Defect.out_of_memory };
+            var prepared = self.submitted(submission) catch return .{ .die = outcomes.Defect.out_of_memory("out of memory") };
             var keep = false;
             defer if (!keep) prepared.deinit();
-            self.executions.append(prepared) catch return .{ .die = outcomes.Defect.out_of_memory };
+            self.executions.append(prepared) catch return .{ .die = outcomes.Defect.out_of_memory("out of memory") };
             keep = true;
             return .{ .success = .accepted };
         }
@@ -202,7 +199,8 @@ pub fn MemoryWorkflowEngine(
             const owner: *Self = @ptrCast(@alignCast(data.?));
             return Engine.PollEffect.fromOwned(env, ExecutionCapture{ .owner = owner, .execution = execution }, struct {
                 fn run(capture: *const ExecutionCapture, read_env: *const R) outcomes.Exit(types.ExecutionState, Failure) {
-                    return capture.owner.pollNow(read_env.allocator, capture.execution);
+                    const allocator = effects.resolveWorkAllocator(R, read_env, .{}) orelse return .{ .die = outcomes.Defect.out_of_memory("missing R.memory work allocator") };
+                    return capture.owner.pollNow(allocator, capture.execution);
                 }
             }.run);
         }
@@ -244,7 +242,7 @@ pub fn MemoryWorkflowEngine(
             }
             const copied = bytes(allocator, item.completed.?.items) catch {
                 self.mutex.unlock(self.io);
-                return .{ .die = outcomes.Defect.out_of_memory };
+                return .{ .die = outcomes.Defect.out_of_memory("out of memory") };
             };
             const revision = item.checkpoint_revision;
             self.mutex.unlock(self.io);
@@ -339,7 +337,8 @@ pub fn MemoryWorkflowEngine(
             const owner: *Self = @ptrCast(@alignCast(data.?));
             return Engine.ActivationEffect.fromOwned(env, ActivateCapture{ .owner = owner, .execution = execution, .owner_id = owner_id, .policy = policy }, struct {
                 fn run(capture: *const ActivateCapture, read_env: *const R) outcomes.Exit(types.ActivationResult, Failure) {
-                    return capture.owner.activateNow(read_env.allocator, capture.*, now(read_env));
+                    const allocator = effects.resolveWorkAllocator(R, read_env, .{}) orelse return .{ .die = outcomes.Defect.out_of_memory("missing R.memory work allocator") };
+                    return capture.owner.activateNow(allocator, capture.*, now(read_env));
                 }
             }.run);
         }
@@ -359,13 +358,13 @@ pub fn MemoryWorkflowEngine(
                 return .{ .success = .already_terminal };
             }
             if (item.generation == std.math.maxInt(u64) or item.checkpoint_revision == std.math.maxInt(u64)) return .{ .fail = .{ .operation = .generation_exhausted } };
-            var stored_owner = bytes(self.allocator, request.owner_id) catch return .{ .die = outcomes.Defect.out_of_memory };
+            var stored_owner = bytes(self.allocator, request.owner_id) catch return .{ .die = outcomes.Defect.out_of_memory("out of memory") };
             var keep_owner = false;
             defer if (!keep_owner) stored_owner.deinit();
-            var returned_key = bytes(allocator, request.execution.encoded) catch return .{ .die = outcomes.Defect.out_of_memory };
+            var returned_key = bytes(allocator, request.execution.encoded) catch return .{ .die = outcomes.Defect.out_of_memory("out of memory") };
             var keep_key = false;
             defer if (!keep_key) returned_key.deinit();
-            var returned_owner = bytes(allocator, request.owner_id) catch return .{ .die = outcomes.Defect.out_of_memory };
+            var returned_owner = bytes(allocator, request.owner_id) catch return .{ .die = outcomes.Defect.out_of_memory("out of memory") };
             var keep_returned_owner = false;
             defer if (!keep_returned_owner) returned_owner.deinit();
             if (item.owner_id) |*old| old.deinit();
@@ -403,7 +402,8 @@ pub fn MemoryWorkflowEngine(
             const owner: *Self = @ptrCast(@alignCast(data.?));
             return Engine.ActivityEffect.fromOwned(env, ActivityCapture{ .owner = owner, .execution = execution, .activity = activity }, struct {
                 fn run(capture: *const ActivityCapture, read_env: *const R) outcomes.Exit(?types.RecordedActivity, Failure) {
-                    return capture.owner.lookupNow(read_env.allocator, capture.execution, capture.activity);
+                    const allocator = effects.resolveWorkAllocator(R, read_env, .{}) orelse return .{ .die = outcomes.Defect.out_of_memory("missing R.memory work allocator") };
+                    return capture.owner.lookupNow(allocator, capture.execution, capture.activity);
                 }
             }.run);
         }
@@ -425,7 +425,7 @@ pub fn MemoryWorkflowEngine(
             };
             const copied = bytes(allocator, record.encoded_outcome.items) catch {
                 self.mutex.unlock(self.io);
-                return .{ .die = outcomes.Defect.out_of_memory };
+                return .{ .die = outcomes.Defect.out_of_memory("out of memory") };
             };
             const version = record.version;
             self.mutex.unlock(self.io);
@@ -479,10 +479,10 @@ pub fn MemoryWorkflowEngine(
                 }
                 return .{ .success = .conflicting_record };
             }
-            var prepared = self.preparedActivity(request) catch return .{ .die = outcomes.Defect.out_of_memory };
+            var prepared = self.preparedActivity(request) catch return .{ .die = outcomes.Defect.out_of_memory("out of memory") };
             var keep = false;
             defer if (!keep) prepared.deinit();
-            self.activities.append(prepared) catch return .{ .die = outcomes.Defect.out_of_memory };
+            self.activities.append(prepared) catch return .{ .die = outcomes.Defect.out_of_memory("out of memory") };
             keep = true;
             if (item.cancel_requested) settleCancellation(item);
             return .{ .success = .recorded };
@@ -514,7 +514,7 @@ pub fn MemoryWorkflowEngine(
                 return .{ .success = .stale_activation };
             }
             if (item.checkpoint_revision == std.math.maxInt(u64)) return .{ .fail = .{ .operation = .generation_exhausted } };
-            var prepared = bytes(self.allocator, outcome) catch return .{ .die = outcomes.Defect.out_of_memory };
+            var prepared = bytes(self.allocator, outcome) catch return .{ .die = outcomes.Defect.out_of_memory("out of memory") };
             var keep = false;
             defer if (!keep) prepared.deinit();
             item.completed = prepared;
